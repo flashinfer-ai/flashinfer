@@ -205,7 +205,7 @@ def _(sf, rows, cols, scaling_vector_size=16):
     padded_rows, padded_sf_cols = compute_swizzled_sf_shape(rows, sf_cols)
     num_partitions = sf.numel() // (padded_rows * padded_sf_cols)
     total_rows = num_partitions * rows
-    sz = round_up(total_rows, 128) * round_up(cols, 4)
+    sz = round_up(total_rows, 128) * round_up(sf_cols, 4)
     return sf.new_empty(sz)
 
 
