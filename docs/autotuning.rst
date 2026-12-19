@@ -681,7 +681,7 @@ with ``torchrun``), you could use separate output files per rank and merge them 
    semantics.  FlashInfer's cubin caching also relies on this guarantee.
 
 Seeding a fresh worker without shared storage
---------------------------------------------
+---------------------------------------------
 
 With the experimental managed cache, a worker can send the runner selections
 it used during warmup to another worker. The framework supplies the transport.
@@ -705,7 +705,9 @@ Exchange these bytes only with trusted peers.
 Pass the same optional ``measurement_policy`` to both warmups and to installation.
 For ``cache_scope="context"``, export inside the source context. Export includes
 the active identity's runner winners since the last clear or reload. It omits
-entries merely preloaded from disk and custom tuning protocols.
+entries merely preloaded from disk, hits found only through a read-only legacy
+alias, and custom tuning protocols. The destination can tune those profiles
+during its own warmup.
 
 Install before first attaching the destination store. It returns the number
 of new entries, leaving local files in place. An incompatible environment or

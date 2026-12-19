@@ -344,7 +344,9 @@ def _decode_key_fields(obj: Any) -> Optional[Any]:
         if v is None or isinstance(v, (bool, int, float, str)):
             return v
         if isinstance(v, dict):
-            if "__dtype__" in v:
+            if len(v) != 1:
+                return _UNENCODABLE
+            if isinstance(v.get("__dtype__"), str):
                 # Lazy import: decoding is the only place this module needs
                 # torch, and it only runs when a store is actually read.
                 try:
@@ -353,7 +355,7 @@ def _decode_key_fields(obj: Any) -> Optional[Any]:
                     return _UNENCODABLE
                 dt = getattr(torch, v["__dtype__"], None)
                 return dt if isinstance(dt, torch.dtype) else _UNENCODABLE
-            if "__tuple__" in v:
+            if isinstance(v.get("__tuple__"), list):
                 items = [dec(i) for i in v["__tuple__"]]
                 return (
                     _UNENCODABLE
@@ -884,7 +886,8 @@ def export_autotune_cache() -> bytes:
 
     Call after warmup, before clearing or reloading the winners. For a
     context-scoped store, call inside the context. Entries merely preloaded
-    from disk and delegated tuning protocols are excluded.
+    from disk, hits found only through a read-only legacy alias, and
+    delegated tuning protocols are excluded.
     """
     from .autotuner import AutoTuner, _tactic_to_json
 
@@ -960,10 +963,26 @@ def install_autotune_cache(
             or "tactic" not in entry
         ):
             raise ValueError("invalid autotune cache entry")
+        # Preload uses these fields as a dictionary key. A nested JSON list
+        # can survive the string check but would abort hydration.
+        try:
+            hash(fields)
+        except TypeError as exc:
+            raise ValueError("invalid autotune cache entry") from exc
 
     tuner = AutoTuner.get()
     with tuner._lock:
-        if (str(store.root), _canonical_json(store.manifest)) in tuner._managed_stores:
+        # Resolve aliases only on install. Normal attachment keeps its
+        # existing identity and does not need filesystem probes.
+        roots = [
+            registered.root
+            for registered in tuner._managed_stores.values()
+            if registered.manifest == store.manifest
+        ]
+        if roots and (
+            store.root in roots
+            or store.root.resolve() in (root.resolve() for root in roots)
+        ):
             raise RuntimeError("install before attaching the target autotune_v2 store")
         if entries:
             store._ensure_dirs()

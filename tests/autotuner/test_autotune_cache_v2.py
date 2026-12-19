@@ -10,6 +10,7 @@ No GPU is required — profiling is monkeypatched and inputs are CPU tensors.
 """
 
 import contextlib
+import hashlib
 import json
 from dataclasses import replace
 
@@ -1209,8 +1210,11 @@ def test_transfer_used_winners_only(cache_root, monkeypatch):
             2,
         )
         assert sorted(t for t in calls if t != -1) == [0, 1, 2]
-    with pytest.raises(RuntimeError, match="before attaching"):
-        install_autotune_cache(payload, cache_root=replica)
+    alias = cache_root / "alias"
+    alias.symlink_to(replica, target_is_directory=True)
+    for target in (replica, alias, replica / "v2" / ".."):
+        with pytest.raises(RuntimeError, match="before attaching"):
+            install_autotune_cache(payload, cache_root=target)
 
 
 def test_transfer_validates_before_publication(cache_root, monkeypatch):
@@ -1219,6 +1223,21 @@ def test_transfer_validates_before_publication(cache_root, monkeypatch):
     replica = cache_root / "replica"
     with pytest.raises(ValueError, match="checksum"):
         install_autotune_cache(payload[:-1], cache_root=replica)
+    # A malformed second record must fail before even the first is published.
+    bundle = json.loads(payload[hashlib.sha256().digest_size :])
+    (entry,) = bundle["entries"]
+    bad_key = ("invalid", entry["runner"], (), ([],))
+    for fields in (
+        {"__tuple__": None},
+        {"__dtype__": None},
+        autotune_cache_module._encode_key_fields(bad_key),
+    ):
+        bundle["entries"] = [entry, dict(entry, key=str(bad_key), key_fields=fields)]
+        raw = json.dumps(bundle).encode()
+        malformed = hashlib.sha256(raw).digest() + raw
+        with pytest.raises(ValueError, match="invalid autotune cache entry"):
+            install_autotune_cache(malformed, cache_root=replica)
+        assert not replica.exists()
     with pytest.raises(ValueError, match="policy mismatch"):
         install_autotune_cache(
             payload,

@@ -444,8 +444,9 @@ Persistence and orchestration stay separate responsibilities.
 - **No shared filesystem**: `export_autotune_cache()` snapshots the ordinary runner winners
   used by this process under the active managed identity. It preserves the portable tactic,
   measurement provenance and candidate set. It excludes untouched disk entries, v1 records,
-  delegated protocols and keys that lack a structural encoding. The snapshot can span several
-  warmups in one process. Export before reload or clearing the in-memory winners.
+  hits found only through a read-only legacy alias, delegated protocols and keys that cannot
+  round-trip through the structural encoding. The snapshot can span several warmups in one
+  process. Export before reload or clearing the in-memory winners.
   The framework transports the opaque bytes to a trusted peer. Before the destination's first
   attachment, `install_autotune_cache()` checks the checksum and the complete local manifest,
   including the measurement policy and schema. It publishes missing entries individually
