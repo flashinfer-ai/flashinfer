@@ -6945,12 +6945,18 @@ def _cudnn_gemm_fp8_runner():
             a, b, _, _, out, _ = inputs
             return (a.dtype, b.dtype, out.dtype)
 
-        def _get_override_graph(self, a, b, out, tactic=-1):
+        def _get_override_graph(self, a, b, out, tactic=-1, shared=False):
             batch = a.shape[0]
             actual_m = a.shape[-2]
             k = a.shape[-1]
             n = b.shape[-1]
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            # Tuning enumerates and times tactics on one all-plans graph per
+            # (n, k, dtypes) instead of one per M bucket; serving still builds
+            # the winner at the bucket's cache_m.
+            if shared:
+                cache_m, tactic = _OVERRIDE_SHAPE_CACHE_M, 0
+            else:
+                cache_m = _effective_cache_m(self._tuning_config, actual_m)
 
             return _get_cudnn_override_graph(
                 build_cudnn_gemm_fp8_graph_override_shape,
@@ -6971,9 +6977,8 @@ def _cudnn_gemm_fp8_runner():
             profile: OptimizationProfile,
         ) -> List[tuple]:
             a, b, _, _, out, _ = inputs
-            # build all plans by setting tactic=0
             if self._use_override_shape:
-                graph = self._get_override_graph(a, b, out, tactic=0)
+                graph = self._get_override_graph(a, b, out, shared=True)
             else:
                 graph = build_cudnn_gemm_fp8_graph(
                     a_shape=a.shape,
@@ -6998,7 +7003,14 @@ def _cudnn_gemm_fp8_runner():
             a, b, scale_a, scale_b, out, workspace_buffer = inputs
             try:
                 if self._use_override_shape:
-                    graph = self._get_override_graph(a, b, out, tactic=tactic)
+                    graph = self._get_override_graph(
+                        a,
+                        b,
+                        out,
+                        tactic=tactic,
+                        shared=is_in_profile_measurement()
+                        and _is_cudnn_engine_knob_tactic(tactic),
+                    )
                     execute_cudnn_gemm_fp8_graph_override_shape(
                         graph,
                         a,
