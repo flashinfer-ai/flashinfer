@@ -33,9 +33,22 @@ def _noise(seed, rows, ROUNDS: tl.constexpr, BLOCK_V: tl.constexpr):
 
 @triton.jit
 def _pool_tile(ptr):
-    # Match the reduction tree for FP16 and FP32 pools. Both pool layouts
-    # guarantee four-element alignment even when head rows are padded.
+    # Both pool layouts guarantee four-element alignment even for padded heads.
     return tl.reshape(ptr, (ptr.shape[0], 32, 4))
+
+
+@triton.jit
+def _row_dot(state, vector):
+    # Add the four FP32 products at each lane's stride in a fixed order.
+    # A flat reduction can choose a different tree for 16-bit pool stores.
+    products = state * vector[None, :]
+    lo, hi = tl.split(
+        tl.permute(tl.reshape(products, (state.shape[0], 2, 64)), (0, 2, 1))
+    )
+    even, odd = tl.split(
+        tl.permute(tl.reshape(lo + hi, (state.shape[0], 2, 32)), (0, 2, 1))
+    )
+    return tl.sum(even + odd, 1)
 
 
 @triton.jit
@@ -132,7 +145,7 @@ def decode(
             gate = tl.load(B + row * sb[0] + t * sb[1] + j * sb[2] + h * sb[3]).to(
                 tl.float32
             )
-            residual = (value - tl.sum(state * key[None, :], 1)) * tl.sigmoid(gate)
+            residual = (value - _row_dot(state, key)) * tl.sigmoid(gate)
             state = tl.fma(residual[:, None], key[None, :], state)
 
         query = tl.load(Q + row * sq[0] + t * sq[1] + h * sq[2] + vk * sq[3]).to(
@@ -140,7 +153,7 @@ def decode(
         )
         if NORM:
             query *= tl.rsqrt(tl.sum(query * query, 0) + 1e-6)
-        result = tl.sum(state * query[None, :], 1) * scale
+        result = _row_dot(state, query) * scale
         tl.store(Out + row * so[0] + t * so[1] + h * so[2] + vv * so[3], result)
         if Scatter is not None:
             dst = tl.load(Scatter + row * sc[0] + t * sc[1]).to(tl.int64)
