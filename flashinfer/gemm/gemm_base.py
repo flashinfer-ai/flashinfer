@@ -10828,16 +10828,14 @@ def _cutedsl_low_latency_gemm_fp4_requirement(
 def _b12x_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
-    a_descale: torch.Tensor,  # unused
-    b_descale: torch.Tensor,  # unused
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,  # unused
-    out: Optional[torch.Tensor] = None,  # unused
+    out: Optional[torch.Tensor] = None,
     block_size: int = 16,  # unused
     use_8x4_sf_layout: bool = False,
-    backend: Literal[
-        "cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"
-    ] = "auto",  # unused
+    backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"] = "auto",
     use_nvfp4: bool = True,
     enable_pdl: bool = True,  # unused
     batch_invariant: bool = False,  # unused
@@ -10861,6 +10859,38 @@ def _b12x_gemm_fp4_requirement(
         raise ValueError(
             "b12x FP4 GEMM requires the contraction dim K to be a multiple of 32 "
             f"(TMA 16-byte alignment). Got K={real_k}."
+        )
+    # The kernel reconstructs packed layouts from pointers, ignoring strides.
+    # Swizzled scales may be passed as a dense buffer or its transpose.
+    if not (
+        a.is_contiguous()
+        and b.T.is_contiguous()
+        and (a_descale.is_contiguous() or a_descale.T.is_contiguous())
+        and (b_descale.is_contiguous() or b_descale.T.is_contiguous())
+    ):
+        if backend != "b12x":
+            return False
+        raise ValueError(
+            "b12x FP4 GEMM requires contiguous a and b.T and packed scale buffers."
+        )
+    if out is not None and not out.is_contiguous():
+        if backend != "b12x":
+            return False
+        raise ValueError("b12x FP4 GEMM requires a contiguous output tensor.")
+    # A contiguous slice can start at a misaligned storage offset. Match the
+    # compact tensor and scale pointer declarations in _compile_block_scaled_gemm.
+    if (
+        a.data_ptr() % 32
+        or b.data_ptr() % 32
+        or a_descale.data_ptr() % 16
+        or b_descale.data_ptr() % 16
+        or (out is not None and out.data_ptr() % 16)
+    ):
+        if backend != "b12x":
+            return False
+        raise ValueError(
+            "b12x FP4 GEMM requires 32-byte alignment for a and b "
+            "and 16-byte alignment for scales and output."
         )
     _check_cute_dsl_availability()
     return True
@@ -12079,7 +12109,9 @@ def _b12x_gemm_fp4_runner(
                 use_tma_store is not False and n % (128 // c_cutlass_dtype.width) == 0
             )
 
-            kernel_a, kernel_b = a, b.T
+            # The compiled signature expects bytes for both packed FP4 dtypes.
+            kernel_a = a if a.dtype == torch.uint8 else a.view(torch.uint8)
+            kernel_b = b.T if b.dtype == torch.uint8 else b.T.view(torch.uint8)
             kernel_a_sf, kernel_b_sf = a_descale, b_descale.T
 
             sf_m = (m + 127) // 128
@@ -12174,12 +12206,13 @@ def _heuristic_func_mm_fp4(
     batch_invariant: bool = False,
 ):
     r"""
-    Heuristic function for mm_fp4 backend selection. Routes to either cudnn or cutlass.
+    Order eligible mm_fp4 backends for automatic selection.
     Note: trtllm is not considered in the backend selection because it requires a specific
     input quantization (swizzling/shuffling) that differs from the preparation used
     for cudnn and cutlass backends.
 
-    Logic for which comes first:
+    Prefer eligible b12x kernels on SM120 and for NVFP4 on SM121.
+    For the cuDNN and CUTLASS candidates:
     - If cuda version is 12 - use cutlass.
     - If cuda version is 13 and cudnn version is less than 9.15 - use cutlass.
     - If cuda version is 13 and cudnn version is 9.15 or greater:
@@ -12214,15 +12247,12 @@ def _heuristic_func_mm_fp4(
         return ["cute-dsl"]
 
     cuda_version = get_cuda_version()
-    # Get compute capability to distinguish between SM100 (10.0) and SM103 (10.3)
     major, minor = get_compute_capability(a.device)
     is_sm107 = major == 10 and minor == 7
     is_sm103 = major == 10 and minor == 3
     is_sm120 = major == 12 and minor == 0
 
     # SM120 prefers b12x from CUDA 12.9 for NVFP4 and CUDA 13 for MXFP4.
-    # SM121 (GB10) is intentionally excluded from automatic selection because
-    # cutlass/cudnn are faster in most cases; b12x remains explicitly selectable.
     b12x_cuda_supported = (
         cuda_version >= _MIN_B12X_CUDA_VERSION
         if use_nvfp4
@@ -12253,6 +12283,10 @@ def _heuristic_func_mm_fp4(
         candidate_backends = ("cutlass", "cudnn")
     if CUTE_DSL_AVAILABLE and "cutedsl_low_latency" in suitable_backends:
         candidate_backends = (*candidate_backends, "cutedsl_low_latency")
+    # GB10 measurements in #3170 cover NVFP4 only. Keep the existing
+    # fallback order when b12x is ineligible (e.g. 8x4 scale factors).
+    if (major, minor) == (12, 1) and use_nvfp4 and b12x_cuda_supported:
+        candidate_backends = ("b12x", *candidate_backends)
     # Filter and return only supported backends
     return [c for c in candidate_backends if c in suitable_backends]
 
@@ -12498,6 +12532,36 @@ _BMM_MXFP8_CUDNN_TUNING_CONFIG = TuningConfig(
 )
 
 
+# Keep the full candidate order for tuning. The decorator's diagnostic
+# attribute is shared and can change between selection and runner construction.
+_fp4_auto_choices = ContextVar("fp4_auto_choices", default=None)
+
+
+def _select_fp4_auto_backends(*args, **kwargs):
+    choices = _heuristic_func_mm_fp4(*args, **kwargs)
+    _fp4_auto_choices.set(tuple(choices))
+    return choices
+
+
+def _scope_fp4_auto_choices(fn):
+    @functools.wraps(fn)
+    def scoped(*args, **kwargs):
+        backend = args[9] if len(args) > 9 else kwargs.get("backend", "auto")
+        if backend != "auto" or kwargs.get("batch_invariant", False):
+            return fn(*args, **kwargs)
+        # Auto always needs a fresh selection, even with skip_check=True.
+        kwargs.pop("skip_check", None)
+        token = _fp4_auto_choices.set(None)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _fp4_auto_choices.reset(token)
+
+    scoped.__dict__ = fn.__dict__
+    return scoped
+
+
+@_scope_fp4_auto_choices
 @backend_requirement(
     {
         "cudnn": _cudnn_gemm_fp4_requirement,
@@ -12509,7 +12573,7 @@ _BMM_MXFP8_CUDNN_TUNING_CONFIG = TuningConfig(
         "cake": cake_mm_fp4_requirement,
     },
     common_check=_check_mm_fp4_problem_size,
-    heuristic_func=_heuristic_func_mm_fp4,  # result stored in mm_fp4.suitable_auto_backends
+    heuristic_func=_select_fp4_auto_backends,
     bypass=_batch_invariant_requested,
 )
 @flashinfer_api(trace=mm_fp4_trace, pdl_static=("b", "b_descale"))
@@ -12568,6 +12632,8 @@ def mm_fp4(
 
     out: Optional[torch.Tensor]
         Out tensor, shape (m, n), bf16 or fp16, defaults to ``None``.
+        Must be contiguous for ``backend="b12x"``. For strided outputs,
+        ``backend="auto"`` skips b12x.
         Must be contiguous for ``backend="cudnn"`` when the cuDNN override-shape
         path is unavailable (cuDNN < 9.23.1); ``backend="auto"`` then skips cuDNN.
 
@@ -12579,9 +12645,11 @@ def mm_fp4(
 
     backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "cutedsl_low_latency", "b12x", "cake", "auto"]
         Backend to use, defaults to ``"auto"``. On SM120, ``"auto"`` prefers
-        ``"b12x"`` (NVFP4 only), then ``"cutlass"``, then ``"cudnn"``. On other
-        architectures, ``"auto"`` selects between ``"cudnn"`` and ``"cutlass"``
-        based on the current CUDA and cuDNN versions. The ``"trtllm"`` and
+        eligible ``"b12x"`` kernels (NVFP4 from CUDA 12.9, MXFP4 from CUDA 13),
+        then ``"cutlass"``, then ``"cudnn"``. On SM121 (GB10), ``"auto"`` prefers
+        ``"b12x"`` for eligible NVFP4 inputs only. The usual CUDA and cuDNN
+        version checks order the remaining cuDNN and CUTLASS candidates.
+        The ``"trtllm"`` and
         ``"cute-dsl"`` backends are never auto-selected because they require
         different weight preparation. The ``"cutedsl_low_latency"`` backend is the last
         heuristic candidate for eligible SM100/SM103 problems and requires
@@ -12630,6 +12698,10 @@ def mm_fp4(
 
     Notes
     -----
+    The ``"b12x"`` backend requires contiguous ``a`` and ``b.T`` and packed
+    scale buffers without gaps. The starting addresses of ``a`` and ``b`` must
+    be 32-byte aligned, and scales and output must be 16-byte aligned.
+    ``"auto"`` skips b12x for other layouts, even with ``skip_check=True``.
     When the cudnn/cutlass backend is used, both a and b should use the 128x4 scale factor layout: nvfp4_quantize(..., do_shuffle=False) when use_nvfp4=True, or mxfp4_quantize(...) when use_nvfp4=False.
     When trtllm backend is used, b must be quantized with 128x4 layout and `do_shuffle=True`. a can be quantized with either 128x4 or 8x4 layout (controlled by `use_8x4_sf_layout`) and `do_shuffle=False`.
     When cute_dsl backend is used, both a and b should be quantized with 128x4 scale factor layout:
@@ -12690,7 +12762,9 @@ def mm_fp4(
 
     # Auto-select the best backend
     if backend == "auto":
-        backends = mm_fp4.suitable_auto_backends
+        backends = _fp4_auto_choices.get()
+        if not backends:
+            raise ValueError("No auto backend resolved for this mm_fp4 call")
     else:
         backends = [backend]
 
