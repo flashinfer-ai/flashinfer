@@ -121,7 +121,11 @@ _BATCH_DECODE_PLAN_LEGACY_POS_ARGS = (
 
 
 def _check_split_kv_headroom(split_kv_headroom: Any, wrapper: Any) -> None:
-    """Refuse a ``split_kv_headroom`` the wrapper cannot honor (only the fa2 tensor-core planner reads it)."""
+    """Refuse a ``split_kv_headroom`` of the wrong type or range, or under ``batch_invariant=True``.
+
+    CUDA-core decode, which has no split planner, is refused where each entry point checks ``disable_split_kv``,
+    once the plan's kernel path is known (``use_token_head_sf`` moves a plan to tensor cores; cuDNN ignores it).
+    """
     if isinstance(split_kv_headroom, bool) or not isinstance(split_kv_headroom, int):
         raise TypeError(
             f"split_kv_headroom must be an int, got {type(split_kv_headroom).__name__}"
@@ -137,11 +141,12 @@ def _check_split_kv_headroom(split_kv_headroom: Any, wrapper: Any) -> None:
         raise ValueError(
             "split_kv_headroom changes how the KV is split and is not available with batch_invariant=True"
         )
-    if not wrapper.use_tensor_cores:
-        raise ValueError(
-            "split_kv_headroom is only supported by tensor-core decode; "
-            "use use_tensor_cores=True with backend='fa2'."
-        )
+
+
+_SPLIT_KV_HEADROOM_CUDA_CORE = (
+    "split_kv_headroom is not supported by CUDA-core decode; "
+    "use use_tensor_cores=True with backend='fa2'."
+)
 
 
 def _merge_deprecated_plan_kwargs(
@@ -2195,6 +2200,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 "disable_split_kv is not supported by CUDA-core decode; "
                 "use use_tensor_cores=True with backend='fa2'."
             )
+        if split_kv_headroom and not self.use_tensor_cores:
+            raise ValueError(_SPLIT_KV_HEADROOM_CUDA_CORE)
 
         if fixed_split_size is not None and not self.use_tensor_cores:
             raise ValueError(
@@ -2840,16 +2847,18 @@ class BatchDecodeWithPagedKVCacheWrapper:
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
         )
-        if (
-            disable_split_kv
-            and not self.use_tensor_cores
+        cuda_core_decode = (
+            not self.use_tensor_cores
             and not (self._backend == "cudnn" or cudnn_auto)
             and self._backend != "cutile"
-        ):
+        )
+        if disable_split_kv and cuda_core_decode:
             raise ValueError(
                 "disable_split_kv is not supported by CUDA-core decode; "
                 "use use_tensor_cores=True with backend='fa2'."
             )
+        if split_kv_headroom and cuda_core_decode:
+            raise ValueError(_SPLIT_KV_HEADROOM_CUDA_CORE)
         if self.is_cuda_graph_enabled:
             # The resolved backend is part of the frozen CUDA-graph shape: a
             # captured graph replays the kernels it was captured with, and
@@ -6369,6 +6378,8 @@ def fast_decode_plan(
             "disable_split_kv is not supported by CUDA-core decode; "
             "use use_tensor_cores=True with backend='fa2'."
         )
+    if split_kv_headroom and not self.use_tensor_cores:
+        raise ValueError(_SPLIT_KV_HEADROOM_CUDA_CORE)
     if q_len_per_req < 1:
         raise ValueError(f"q_len_per_req must be >= 1, got {q_len_per_req}")
     if q_len_per_req > 1 and not self.use_tensor_cores:

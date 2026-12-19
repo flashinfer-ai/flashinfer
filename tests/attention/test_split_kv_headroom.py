@@ -11,6 +11,7 @@ import pytest
 import torch
 
 import flashinfer
+import flashinfer.cudnn.decode as cudnn_decode
 from flashinfer.decode import fast_decode_plan
 
 PAGE_SIZE = 16
@@ -260,6 +261,49 @@ def test_headroom_workspace_size_covers_the_plan():
     torch.testing.assert_close(
         wrapper.run(problem[3], problem[4]), o_ref, rtol=2e-3, atol=2e-3
     )
+
+
+def test_headroom_with_token_head_scales():
+    """``use_token_head_sf`` moves a plan of a CUDA-core wrapper to tensor cores, where the headroom applies."""
+    num_kv_heads, num_qo_heads = 8, 32
+    batch_size = _budget(num_kv_heads) + 4
+    problem = _problem(batch_size, num_qo_heads, num_kv_heads, long_at=1, long_len=8192)
+    wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(_workspace(), "NHD")
+    wrapper.plan(
+        *_plan_args(problem, num_qo_heads, num_kv_heads),
+        q_data_type=DTYPE,
+        kv_data_type=torch.float8_e4m3fn,
+        use_token_head_sf=True,
+        split_kv_headroom=HEADROOM,
+    )
+    assert wrapper.use_tensor_cores
+    assert _chunks_per_request(wrapper, batch_size)[1] >= 3
+
+
+@pytest.mark.skipif(
+    not cudnn_decode.CUDNN_AVAILABLE,
+    reason="requires the cudnn-frontend python package (cuDNN graph backend)",
+)
+def test_headroom_ignored_by_cudnn():
+    """``backend="cudnn"`` runs without tensor-core decode and has no fa2 planner: the headroom is accepted and
+    ignored."""
+    num_kv_heads, num_qo_heads = 8, 32
+    problem = _problem(8, num_qo_heads, num_kv_heads, long_at=1, long_len=4096)
+    outputs = []
+    for headroom in (0, HEADROOM):
+        wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            _workspace(), "NHD", backend="cudnn"
+        )
+        wrapper.plan(
+            *_plan_args(problem, num_qo_heads, num_kv_heads),
+            q_data_type=DTYPE,
+            kv_data_type=DTYPE,
+            split_kv_headroom=headroom,
+        )
+        assert wrapper._uses_cudnn
+        outputs.append(wrapper.run(problem[3], problem[4]))
+    # Not bit-for-bit: two cuDNN wrappers with the same plan can differ in the last fp16 bit here.
+    torch.testing.assert_close(outputs[0], outputs[1], rtol=2e-3, atol=2e-3)
 
 
 def test_headroom_rejected():
