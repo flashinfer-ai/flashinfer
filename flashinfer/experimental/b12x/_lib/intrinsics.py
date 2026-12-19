@@ -3199,7 +3199,17 @@ def nvfp4_pair_to_bf16x2_sm120(
 def mxfp8_pair_to_bf16x2_sm120(
     packed: Uint32, scale: Uint32, *, loc=None, ip=None
 ) -> Uint32:
-    """Decode E4M3 pairs and an unmodified UE8M0 byte on SM120a."""
+    """Decode E4M3 pairs and an unmodified UE8M0 byte on SM120a.
+
+    The BF16x2 scale factor is built with integer ops instead of
+    ``cvt.rn.bf16x2.ue8m0x2`` and is the same as the cvt gives for all 256
+    bytes: byte * 0x00800080, with 0x00 -> 0x00400040 (2**-127) and
+    0xFF -> 0x7FFF7FFF (NaN). In a vLLM serving workload on RTX 5090 the cvt
+    sometimes returned a wrong factor in a few lanes for a whole CTA, which
+    gave wrong columns from the A16 split-K GEMM
+    (https://github.com/vllm-project/vllm/issues/75335). The cause is not
+    known, so keep this until the cvt is shown to be safe here.
+    """
     return Uint32(
         llvm.inline_asm(
             T.i32(),
@@ -3209,14 +3219,16 @@ def mxfp8_pair_to_bf16x2_sm120(
             ],
             """
         {
-            .reg .b16 q, sf;
-            .reg .b32 values, factors, sf_pair;
+            .reg .b16 q;
+            .reg .b32 values, sf, factors;
+            .reg .pred is_nan;
             cvt.u16.u32 q, $1;
             cvt.rn.bf16x2.e4m3x2 values, q;
-            shl.b32 sf_pair, $2, 8;
-            or.b32 sf_pair, $2, sf_pair;
-            cvt.u16.u32 sf, sf_pair;
-            cvt.rn.bf16x2.ue8m0x2 factors, sf;
+            and.b32 sf, $2, 255;
+            mul.lo.u32 factors, sf, 0x00800080;
+            max.u32 factors, factors, 0x00400040;
+            setp.eq.u32 is_nan, sf, 255;
+            selp.b32 factors, 0x7FFF7FFF, factors, is_nan;
             mul.bf16x2 $0, values, factors;
         }
         """,
