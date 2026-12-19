@@ -34,7 +34,7 @@ def require_batch_invariant_stage_layout(hidden_states, topk_ids, topk_weights):
         or topk_ids.shape[1] > 32
         or topk_ids.dtype not in (torch.int32, torch.int64)
         or any(
-            not t.is_cuda or not t.is_contiguous() or t.data_ptr() % 16
+            not t.is_cuda or not t.is_contiguous() or t.data_ptr() % 4
             for t in (topk_ids, topk_weights)
         )
         or topk_weights.dtype not in (torch.float16, torch.bfloat16, torch.float32)
@@ -101,8 +101,8 @@ def stage_mega_moe_inputs(
         and topk_ids.shape[1] <= 128
         and topk_ids.is_contiguous()
         and topk_weights.is_contiguous()
-        and topk_ids.data_ptr() % 16 == 0
-        and topk_weights.data_ptr() % 16 == 0
+        and topk_ids.data_ptr() % 4 == 0
+        and topk_weights.data_ptr() % 4 == 0
         and topk_weights.dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
     if (
