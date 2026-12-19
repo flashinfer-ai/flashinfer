@@ -1963,6 +1963,36 @@ cudaError_t BatchQKApplyRotaryInPlace(DType* __restrict__ q, DType* __restrict__
       k_stride_h, interleave, rope_scale, rope_theta, stream, nnz);
 }
 
+inline void ValidateLlama31RopeFactors(float rope_scale, float rope_theta, float low_freq_factor,
+                                       float high_freq_factor, float old_context_length) {
+  if (!std::isfinite(rope_scale) || rope_scale <= 0.0f) {
+    std::ostringstream err_msg;
+    err_msg << "rope_scale (" << rope_scale << ") must be finite and > 0";
+    FLASHINFER_ERROR(err_msg.str());
+  }
+  if (!std::isfinite(rope_theta) || rope_theta <= 0.0f) {
+    std::ostringstream err_msg;
+    err_msg << "rope_theta (" << rope_theta << ") must be finite and > 0";
+    FLASHINFER_ERROR(err_msg.str());
+  }
+  if (!std::isfinite(low_freq_factor) || low_freq_factor <= 0.0f) {
+    std::ostringstream err_msg;
+    err_msg << "low_freq_factor (" << low_freq_factor << ") must be finite and > 0";
+    FLASHINFER_ERROR(err_msg.str());
+  }
+  if (!std::isfinite(high_freq_factor) || high_freq_factor <= low_freq_factor) {
+    std::ostringstream err_msg;
+    err_msg << "high_freq_factor (" << high_freq_factor
+            << ") must be finite and > low_freq_factor (" << low_freq_factor << ")";
+    FLASHINFER_ERROR(err_msg.str());
+  }
+  if (!std::isfinite(old_context_length) || old_context_length <= 0.0f) {
+    std::ostringstream err_msg;
+    err_msg << "old_context_length (" << old_context_length << ") must be finite and > 0";
+    FLASHINFER_ERROR(err_msg.str());
+  }
+}
+
 template <typename DType, typename IdType>
 #ifdef _WIN32
 cudaError_t BatchQKApplyLlama31Rotary(
@@ -1989,6 +2019,8 @@ cudaError_t BatchQKApplyLlama31Rotary(
     err_msg << "head_dim (" << head_dim << ") must be >= rotary_dim (" << rotary_dim << ")";
     FLASHINFER_ERROR(err_msg.str());
   }
+  ValidateLlama31RopeFactors(rope_scale, rope_theta, low_freq_factor, high_freq_factor,
+                             old_context_length);
 
   float rope_rcp_scale = 1.0f / rope_scale;
   float rope_rcp_theta = 1.0f / rope_theta;
@@ -2057,6 +2089,8 @@ cudaError_t BatchQKApplyLlama31RotaryPosIds(
     err_msg << "head_dim (" << head_dim << ") must be >= rotary_dim (" << rotary_dim << ")";
     FLASHINFER_ERROR(err_msg.str());
   }
+  ValidateLlama31RopeFactors(rope_scale, rope_theta, low_freq_factor, high_freq_factor,
+                             old_context_length);
 
   float rope_rcp_scale = 1.0f / rope_scale;
   float rope_rcp_theta = 1.0f / rope_theta;
