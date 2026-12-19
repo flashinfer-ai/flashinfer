@@ -37,11 +37,29 @@ _SUPPORTED_OUTPUT_TILES = (16, 32)
 _SUPPORTED_TOKEN_TILES = (8, 16, 32)
 _SUPPORTED_K_TILES = (128, 256)
 _SUPPORTED_B_LOADER_WARPS = (1, 2)
-_SMEM_CAPACITY = cutlass.utils.get_smem_capacity_in_bytes("sm_100")
 # Per-SM shared memory is the per-CTA maximum plus the 1 KB the driver reserves
 # for every resident CTA; residency estimates must include that reservation.
 _CTA_RESERVED_SMEM = 1024
-_SM_SMEM_BYTES = _SMEM_CAPACITY + _CTA_RESERVED_SMEM
+
+
+@functools.cache
+def _smem_capacity_of(device_index: int) -> int:
+    # SM12x allows 99 KB per CTA; every other device keeps the SM100 bound.
+    major, _ = _torch.cuda.get_device_capability(device_index)
+    return cutlass.utils.get_smem_capacity_in_bytes(
+        "sm_120" if major == 12 else "sm_100"
+    )
+
+
+def _smem_capacity() -> int:
+    """Per-CTA SMEM capacity of the current device, which the tactics must fit."""
+    return _smem_capacity_of(_torch.cuda.current_device())
+
+
+def _sm_smem_bytes() -> int:
+    return _smem_capacity() + _CTA_RESERVED_SMEM
+
+
 _MAILBOX_GROUP_VALUES = 32
 _MAILBOX_PADDED_GROUP_VALUES = 34
 # Peer-store kernels keyed without addresses; functools.cache would key on the launch arguments.
@@ -248,13 +266,14 @@ def _legal_stages(
     k_tile_count = k // k_tile
     if k_tile_count > _MAX_K_TILES or not _k_tile_count_supported(k_tile, k_tile_count):
         return ()
+    capacity = _smem_capacity()
     return tuple(
         stages
         for stages in range(_min_stages(k, k_tile), min(_MAX_STAGES, k_tile_count) + 1)
         if _smem_bytes(
             WarpSplitKTactic(output_tile, token_tile, k_tile, stages, b_loader_warps)
         )
-        <= _SMEM_CAPACITY
+        <= capacity
     )
 
 
@@ -293,7 +312,7 @@ def validate_tactic(tactic: WarpSplitKTactic, m: int, n: int, k: int) -> None:
     ):
         raise ValueError(f"invalid stages={tactic.stages}")
     required_smem = _smem_bytes(tactic)
-    if required_smem > _SMEM_CAPACITY:
+    if required_smem > _smem_capacity():
         raise ValueError(f"tactic requires {required_smem} bytes of shared memory")
 
 
@@ -387,7 +406,7 @@ def default_tactic(m: int, n: int, k: int) -> WarpSplitKTactic:
             )
             + _CTA_RESERVED_SMEM
         )
-        <= _SM_SMEM_BYTES
+        <= _sm_smem_bytes()
     )
     stages = max(resident_stages or legal_stages)
     tactic = WarpSplitKTactic(output_tile, token_tile, k_tile, stages, b_loader_warps)
@@ -464,7 +483,7 @@ def _resident_ring(output_tile, token_tile, k_tile, stages, ctas_per_sm):
             _smem_bytes(WarpSplitKTactic(output_tile, token_tile, k_tile, s, 1))
             + _CTA_RESERVED_SMEM
         )
-        <= _SM_SMEM_BYTES
+        <= _sm_smem_bytes()
     ]
     return max(fit) if fit else min(stages)
 
@@ -1294,10 +1313,11 @@ def _compile(
 
 def run_warp_splitk_dense(a, b, out, pdl: bool, tactic: WarpSplitKTactic, bias=None):
     m, n, k = validate_inputs(a, b, out, bias)
-    validate_tactic(tactic, m, n, k)
     device_index = a.device.index
     assert device_index is not None
     with _torch.cuda.device(a.device):
+        # The SMEM bound is the device's.
+        validate_tactic(tactic, m, n, k)
         compiled = _compile(device_index, a.dtype, n, k, tactic, pdl, bias is not None)
         # Without bias the kernel never reads its bias argument; pass a row of
         # ``out`` so the launch signature stays fixed.
@@ -1328,7 +1348,8 @@ def run_warp_splitk_dense_peer_store(
 ) -> None:
     """``run_warp_splitk_dense`` (no bias) storing into peer buffers (``LamportPeerStoreConfig``); ``out`` is not written."""
     m, n, k = validate_inputs(a, b, out)
-    validate_tactic(tactic, m, n, k)
+    with _torch.cuda.device(a.device):
+        validate_tactic(tactic, m, n, k)
     peer_store = make_lamport_peer_store_config(
         peer_ptrs=peer_ptrs,
         multicast_ptr=multicast_ptr,
