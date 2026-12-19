@@ -138,6 +138,57 @@ def test_fp4_swiglu_and_packed_output_contract():
         fp4_linear(a, a_sf, 1.0, w, w_sf, 1.0, out_dtype=torch.uint8)
 
 
+@pytest.mark.parametrize(
+    "epilogue,out_dtype",
+    [
+        ("linear", torch.bfloat16),
+        ("linear", torch.float8_e4m3fn),
+        ("swiglu", torch.bfloat16),
+        ("swiglu", torch.float8_e4m3fn),
+        ("swiglu", torch.uint8),
+    ],
+)
+def test_fp4_bias_added_after_global_scales(epilogue, out_dtype):
+    """The bias is in output units, not scaled by the global scales (#9965)."""
+    _require_gemm_gpu()
+    m, n, k = 256, 512, 1024
+    a, a_scale, w, w_scale = _fp4_problem(m, n, k)
+    a_sf, w_sf = _swizzled(a_scale, w_scale)
+    # Non-unit global scales, as a real quantizer produces. With 1.0 a bias
+    # added before the dequant multiply would be indistinguishable.
+    # alpha = 1/8 brings the GEMM to about the bias magnitude.
+    a_gs, w_gs = 0.5, 0.25
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+    linear = (
+        F.linear(dequantize_nvfp4(a, a_scale, a_gs), dequantize_nvfp4(w, w_scale, w_gs))
+        + bias.float()
+    )
+    expected = (
+        linear if epilogue == "linear" else linear[:, 0::2] * F.silu(linear[:, 1::2])
+    )
+    fn = fp4_linear if epilogue == "linear" else fp4_linear_swiglu
+    prepare = prepare_fp4_linear if epilogue == "linear" else prepare_fp4_linear_swiglu
+    options = {"out_dtype": out_dtype}
+    if out_dtype != torch.bfloat16:
+        fmt_max = 448.0 * 6.0 if out_dtype == torch.uint8 else 448.0
+        options["output_quant_scale"] = (fmt_max / expected.abs().amax()).reshape(1)
+    actual = fn(a, a_sf, a_gs, w, w_sf, w_gs, bias, **options)
+    if out_dtype == torch.bfloat16:
+        prepared = prepare(w, w_sf, a_gs, w_gs, bias)(a, a_sf)
+        torch.testing.assert_close(actual.float(), expected, atol=0.5, rtol=4e-2)
+        torch.testing.assert_close(prepared, actual)
+        return
+    encode = options["output_quant_scale"]
+    if out_dtype == torch.uint8:
+        decoded = dequantize_nvfp4_128x4(actual[0], actual[1], encode)
+        prepared = prepare(w, w_sf, a_gs, w_gs, bias, **options)(a, a_sf)
+        torch.testing.assert_close(prepared[0], actual[0])
+    else:
+        decoded = actual.float() / encode
+    cos = F.cosine_similarity(decoded.reshape(-1), expected.reshape(-1), dim=0)
+    assert cos > 0.99
+
+
 @pytest.mark.parametrize("enable_pdl", [False, True])
 def test_fp4_qkv_qknorm_rope_bf16(enable_pdl):
     _require_gemm_gpu()
@@ -313,11 +364,10 @@ def test_nvfp4_3x_persistent_tail_and_graph(tile_k, scheduler):
     a.bitwise_xor_(0x88)
     for _ in range(3):
         graph.replay()
-    # The low-level scalar epilogue scales the biased accumulator.
+    # The bias is added after the per-tensor scale dequantizes the accumulator.
     expected = (
-        (dequantize_nvfp4(a, a_scale, 1.0) @ dequantize_nvfp4(b, b_scale, 1.0).T)
-        + bias.float()
-    ) * 0.375
+        dequantize_nvfp4(a, a_scale, 1.0) @ dequantize_nvfp4(b, b_scale, 1.0).T
+    ) * 0.375 + bias.float()
     torch.testing.assert_close(out.float(), expected, atol=2e-3, rtol=4e-3)
 
 
@@ -415,8 +465,7 @@ def test_nvfp4_overlap_persistent_graph(mma_k, k, scheduler, cluster_n):
     def check():
         expected = (
             dequantize_nvfp4(a, asf, 1.0) @ dequantize_nvfp4(b, bsf, 1.0).T
-            + bias.float()
-        ) * 0.375
+        ) * 0.375 + bias.float()
         torch.testing.assert_close(out.float(), expected, atol=2e-3, rtol=4e-3)
 
     run()
