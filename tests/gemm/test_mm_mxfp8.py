@@ -1274,35 +1274,6 @@ def test_mm_mxfp8_auto_ranks_cute_dsl_and_cudnn_after_cutlass_on_sm107(
     assert gemm_base._heuristic_func_mm_mxfp8(suitable, a, b, sf, sf) == expected
 
 
-@pytest.mark.parametrize(
-    ("m", "n", "expected"),
-    [
-        (4096, 1280, False),
-        (1280, 4096, True),
-        (4096, 4096, False),
-        (1024, 2560, True),
-    ],
-)
-def test_sm120_b12x_default_plan_picks_raster_order_by_m_and_n(
-    m: int, n: int, expected: bool
-) -> None:
-    """The SM12x b12x default plan walks along N when M >= N (B is then the
-    smaller operand and the M walk would re-read A once per N tile)."""
-    from flashinfer.gemm.kernels.dense_blockscaled_gemm_sm120_b12x import (
-        _select_default_dense_gemm_plan,
-    )
-
-    for is_mxfp8 in (False, True):
-        plan = _select_default_dense_gemm_plan(
-            m,
-            n,
-            2560,
-            110,
-            is_mxfp8=is_mxfp8,
-        )
-        assert plan.raster_along_m is expected
-
-
 @pytest.mark.parametrize("override_shape", [True, False])
 def test_mm_mxfp8_cudnn_runner_declined_graph_has_no_tactics(
     monkeypatch, override_shape

@@ -136,7 +136,6 @@ class _DenseGemmPlan:
     mma_tiler_mn: Tuple[int, int]
     load_path: Literal["tma", "cpasync"]
     swap_ab: bool
-    raster_along_m: bool = True
 
 
 # @dsl_user_op on PersistentTileSchedulerParams.__init__ can rename attributes
@@ -290,9 +289,6 @@ class DenseGemmKernel:
         self.load_path = load_path
         self.swap_ab = swap_ab
         self.use_tma_store = use_tma_store
-        # Tile traversal order: True walks along M (the historical default),
-        # False walks along N.  It affects which operand a wave re-reads, so the
-        # host plan picks it from M and N (see _select_default_dense_gemm_plan).
         self.raster_along_m = raster_along_m
         if not use_tma_store and split_k_slices != 1:
             raise ValueError("Non-TMA output stores require split_k_slices=1")
@@ -3148,6 +3144,12 @@ def _select_default_mma_tiler_mn(
     return coarse_tile
 
 
+def _default_raster_along_m(m: int, n: int) -> bool:
+    # Walking along M re-reads A for each column of tiles, along N re-reads B
+    # for each row. Use the actual launch shape even for a cached tactic.
+    return m < n
+
+
 def _select_default_dense_gemm_plan(
     m: int,
     n: int,
@@ -3171,10 +3173,6 @@ def _select_default_dense_gemm_plan(
         mma_tiler_mn=tile,
         load_path="tma",
         swap_ab=(not is_mxfp8 and tile[1] < 64),
-        # Walking along M re-reads A (M x K) once per N tile; walking along N
-        # re-reads B (N x K) once per M tile.  Walk along N when B is the
-        # smaller operand (M >= N), otherwise keep the M walk.
-        raster_along_m=(m < n),
     )
 
 

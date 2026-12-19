@@ -11904,6 +11904,7 @@ def _b12x_gemm_fp4_runner(
 
     from .kernels.dense_blockscaled_gemm_sm120_b12x import (
         Sm120B12xBlockScaledDenseGemmKernel,
+        _default_raster_along_m,
         _select_default_dense_gemm_plan,
     )
 
@@ -12036,7 +12037,7 @@ def _b12x_gemm_fp4_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
-            raster_along_m = m < n
+            raster_along_m = _default_raster_along_m(m, n)
 
             cache_key = (
                 sf_vec_size,
