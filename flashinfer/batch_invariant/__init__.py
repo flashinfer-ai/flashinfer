@@ -11,6 +11,7 @@ next to this file is the contract: the guarantee (R1-R4), the flag semantics, th
 
 from __future__ import annotations
 
+import functools
 from typing import Callable, Dict, NamedTuple, Optional, Sequence, Union
 
 import torch
@@ -175,6 +176,11 @@ def _attention_fingerprint(
     sinks: bool = False,
     kv_dtype: Union[torch.dtype, str, None] = None,
     use_token_head_sf: bool = False,
+    device=None,
+    dtype=None,
+    window_left: int = -1,
+    page_size: Optional[int] = None,
+    ragged: bool = False,
 ) -> str:
     """The attention class at ``head_dim`` under a mask mode and a KV cache format; ``causal=None`` is the causal class (the
     decode wrapper's ``is_causal=None``), never a truth value. ``custom_mask=True`` names the explicit-key-set class a
@@ -183,6 +189,66 @@ def _attention_fingerprint(
     ``sinks`` name the class's LSE and sink members: the causal and the non-causal class have both, for every cache format
     with a receipt each, the explicit-key-set class the LSE member alone. The explicit-key-set class is a bf16-KV class:
     ``custom_mask=True`` with a low-bit ``kv_dtype`` (or ``use_token_head_sf``) names no class and raises."""
+    # ``device`` selects the class as the wrappers' ``batch_invariant=True`` delegate does (``routes_to_cudnn``): a device of
+    # an architecture FlashInfer's class does not serve names cuDNN's class (``attention.cudnn``). Without it the receipt is
+    # FlashInfer's class, independent of the machine: a caller that may run on such an architecture passes its device.
+    # ``dtype`` is the Q / K / V / O dtype, which only cuDNN's class takes other than bf16
+    # on SM100 / SM103 a windowed layer (``window_left >= 0``) at head_dim 256 and an NVFP4 or per-(token, KV head) fp8
+    # KV cache at head_dim 256, and a per-tensor fp8 one with pages of fewer than 8 tokens (``page_size``
+    # of the layer's paged cache, required for such a layer), run FlashInfer's class (``auto_keeps_flashinfer_class``)
+    from ..attention.batch_invariant import cudnn as cudnn_class
+    from ..attention.batch_invariant.wrappers import (
+        _low_bit_kv_fmt,
+        auto_class_needs_page_size,
+        auto_keeps_flashinfer_class,
+        routes_to_cudnn,
+    )
+    from .support import compute_capability
+
+    if (
+        page_size is None
+        and device is not None
+        and routes_to_cudnn("auto", device)
+        and auto_class_needs_page_size(
+            compute_capability(torch.device(device)),
+            head_dim,
+            _low_bit_kv_fmt(kv_dtype, use_token_head_sf),
+            custom_mask,
+            window_left,
+        )
+    ):
+        raise ValueError(
+            "fingerprint(<attention wrapper>): page_size (the layer's paged-cache page size) is required for this layer "
+            "(head_dim 256, per-tensor fp8 KV on SM100 / SM103 with device=): the class follows it"
+        )
+    if (
+        device is not None
+        and routes_to_cudnn("auto", device)
+        and not auto_keeps_flashinfer_class(
+            compute_capability(torch.device(device)),
+            head_dim,
+            _low_bit_kv_fmt(kv_dtype, use_token_head_sf),
+            custom_mask,
+            window_left,
+            page_size,
+        )
+    ):
+        return cudnn_class.fingerprint(
+            head_dim,
+            causal=causal,
+            custom_mask=custom_mask,
+            lse_base=lse_base,
+            sinks=sinks,
+            kv_dtype=kv_dtype,
+            use_token_head_sf=use_token_head_sf,
+            dtype=dtype,
+            device=device,
+            ragged=ragged,
+        )
+    if dtype is not None and dtype not in (torch.bfloat16, "bf16", "bfloat16"):
+        raise ValueError(
+            f"fingerprint(<attention wrapper>): FlashInfer's attention classes are bf16; dtype {dtype!r} names no class"
+        )
     from ..attention.batch_invariant.spec import (
         MASK_KEY_SET,
         TH_KV_FMTS,
@@ -1152,7 +1218,17 @@ CLASSES: Dict[str, ClassInfo] = {
         "attention.bf16",
         ("head_dim",),
         _attention_fingerprint,
-        ("causal", "lse_base", "sinks", "kv_dtype", "use_token_head_sf"),
+        (
+            "causal",
+            "lse_base",
+            "sinks",
+            "kv_dtype",
+            "use_token_head_sf",
+            "device",
+            "dtype",
+            "window_left",
+            "page_size",
+        ),
     ),
     # a prefill plan with a custom mask runs the explicit-key-set class (`custom_mask=True`): a token's output depends on its own
     # mask row (ANDed with the window), its head and its request's keys alone; `causal` is not a dimension of that class (the
@@ -1161,15 +1237,35 @@ CLASSES: Dict[str, ClassInfo] = {
         "attention.bf16",
         ("head_dim", "causal"),
         _attention_fingerprint,
-        ("custom_mask", "lse_base", "sinks", "kv_dtype", "use_token_head_sf"),
+        (
+            "custom_mask",
+            "lse_base",
+            "sinks",
+            "kv_dtype",
+            "use_token_head_sf",
+            "device",
+            "dtype",
+            "window_left",
+            "page_size",
+        ),
         note=_PREFILL_CAUSAL_NOTE,
         waived=(("custom_mask", "causal"),),
     ),
     "BatchPrefillWithRaggedKVCacheWrapper": ClassInfo(
         "attention.bf16",
         ("head_dim", "causal"),
-        _attention_fingerprint,
-        ("custom_mask", "lse_base", "sinks", "kv_dtype", "use_token_head_sf"),
+        functools.partial(_attention_fingerprint, ragged=True),
+        (
+            "custom_mask",
+            "lse_base",
+            "sinks",
+            "kv_dtype",
+            "use_token_head_sf",
+            "device",
+            "dtype",
+            "window_left",
+            "page_size",
+        ),
         note=_PREFILL_CAUSAL_NOTE,
         waived=(("custom_mask", "causal"),),
     ),
@@ -1328,7 +1424,7 @@ def fingerprint(op: str, **dims) -> str:
 
     The attention wrappers take ``head_dim`` and the mask mode ``causal``: the tile and chunk grid, the online-softmax step
     and the chunk merge are functions of the head dim alone; the batch, the sequence lengths, the page size, the KV layout
-    and the configuration do not enter it, and ``BatchPrefillWithPagedKVCacheWrapper``,
+    and the configuration do not enter a class's arithmetic (the page size can select the class, below), and ``BatchPrefillWithPagedKVCacheWrapper``,
     ``BatchDecodeWithPagedKVCacheWrapper`` and ``BatchPrefillWithRaggedKVCacheWrapper`` share the fingerprint of a mode
     (their outputs for one token are the same bits). ``causal=True`` names the causal class, ``causal=False`` the non-causal
     class (prefill with ``causal=False``, decode with ``q_len_per_req > 1`` and ``is_causal=False``): every token sees its
@@ -1345,7 +1441,13 @@ def fingerprint(op: str, **dims) -> str:
     position-derived keys, so ``causal`` is neither required nor read with ``custom_mask=True`` (as ``plan()`` does not read it
     with a mask). The mask is data of that class, like the KV position of the causal one: one receipt covers every mask; a mask
     row whose visible keys (after the window) are a causal range gives the causal class's bits, and a row that sees every
-    key of its request (an all-ones mask row with no window cutting it) the non-causal class's.
+    key of its request (an all-ones mask row with no window cutting it) the non-causal class's. With ``device`` on SM100 /
+    SM103, where ``backend="auto"`` runs cuDNN's class, ``window_left >= 0`` (a windowed layer) and a low-bit ``kv_dtype``
+    other than per-tensor fp8, both at head_dim 256, name FlashInfer's class, which every plan of such a layer runs; so
+    does a per-tensor fp8 cache at head_dim 256 when the layer's paged cache has pages of fewer than 8 tokens. For such a
+    per-tensor fp8 layer (no window, a cuDNN-FE whose D256 row takes fp8) the page size selects the class, so
+    ``fingerprint(..., device=..., page_size=...)`` and the ragged wrapper's ``plan(kv_page_size=...)`` take the layer's
+    page size and raise ``ValueError`` without it. FlashInfer's class takes bf16 queries and outputs only.
     ``BatchPrefillWithCausalBidirectionalRangesWrapper`` takes ``head_dim`` alone (it has one mask mode) and names the ranged
     class (``attn-bf16-d<D>-br-*``): the same tiles, chunks, softmax step and merge over the causal keys united with the token's
     bidirectional key range. The ranges and the two windows are per-call inputs like the KV position; a token without a
@@ -1485,6 +1587,19 @@ ATTENTION_CUDA_GRAPH_WRAPPERS = (
 #: mask buffer, or a mask, in that mode. Engines test membership here.
 ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS = ("BatchPrefillWithPagedKVCacheWrapper",)
 
+
+def set_attention_class(mode: Optional[str]) -> Optional[str]:
+    """Select the class of ``backend="auto", batch_invariant=True`` attention for wrappers built and receipts named from here
+    on: ``"flashinfer"`` keeps FlashInfer's own class on every architecture (e.g. for mixed-length masked prefill under
+    ``use_cuda_graph=True``, which cuDNN's class declines), ``"auto"`` the routing rule. Precedence: a value set here
+    overrides the ``FLASHINFER_BI_ATTENTION_CLASS`` environment variable; ``None`` clears it, so the variable applies
+    again (``"auto"`` when unset). One process-wide policy, read when a wrapper is built (no per-plan choice), so every
+    wrapper of a layer and ``fingerprint()`` name one class. Returns the previous value set here."""
+    from ..attention.batch_invariant.wrappers import set_attention_class as _set
+
+    return _set(mode)
+
+
 __all__ = [
     "ATTENTION_CUDA_GRAPH_CUSTOM_MASK_WRAPPERS",
     "ATTENTION_CUDA_GRAPH_WRAPPERS",
@@ -1495,6 +1610,7 @@ __all__ = [
     "class_name",
     "fingerprint",
     "is_supported_device",
+    "set_attention_class",
 ]
 
 # The quantization, sampling, GDN and KDA classes register themselves here (their modules keep the mode's registry generic).
