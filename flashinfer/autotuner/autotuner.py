@@ -1038,6 +1038,15 @@ class TunableRunner(ABC):
         """Return a cross-rank algorithm identity, excluding local execution state."""
         return tactic
 
+    def can_batch_cache_lookups(self) -> bool:
+        """Whether grouped tuning may probe several in-memory hits ahead.
+
+        Opt in only when the cache key, validation, resolution and identity
+        hooks are repeatable, side-effect free and cannot enter nested tuning
+        or collectives. A peer's miss can cause every lookup to run again.
+        """
+        return False
+
     def can_resolve_tactic(self, inputs, tactic) -> bool:
         """Whether this runner can remap a cached tactic to a local descriptor.
 
@@ -1783,17 +1792,32 @@ def _tuning_group_agreement(
 
 
 def _check_tuning_group_phase(
-    phase, selection=(), error=None, identity_runner=None, selection_kind=None
-):
+    phase,
+    selection=(),
+    error=None,
+    identity_runner=None,
+    selection_kind=None,
+    *,
+    batch_ready=False,
+) -> bool:
+    """Check the plan even when a rank opts out of an optional next step."""
     if _tune_process_group is None:
-        return
-    _, agreed = _tuning_group_agreement(
-        phase, selection, 2 if error else 0, error, identity_runner, selection_kind
+        return False
+    # MAX yields -1 only if every rank explicitly opts in. Older ranks
+    # send 0 for success and continue with per-profile cache agreement.
+    status, agreed = _tuning_group_agreement(
+        phase,
+        selection,
+        2 if error else -int(batch_ready),
+        error,
+        identity_runner,
+        selection_kind,
     )
     if not agreed:
         raise _TuningGroupError(
             f"Autotune group plan mismatch at {phase!r}: local selection={repr(selection)[:512]}"
         )
+    return status == -1
 
 
 def _sync_oom_across_tune_group(
@@ -1825,6 +1849,15 @@ def _sync_oom_across_tune_group(
     return False
 
 
+def _cache_hit_identity(selection, identity_runner, selection_kind):
+    # Check the persisted form even if the identity hook would mask it.
+    json.dumps(_tactic_to_json(selection), allow_nan=False)
+    if identity_runner is None:
+        return selection
+    runner, inputs = identity_runner
+    return _tactic_identity(runner, inputs, selection, selection_kind)
+
+
 def _all_ranks_hit_cache(
     local_hit: bool,
     selection: Any = None,
@@ -1839,10 +1872,7 @@ def _all_ranks_hit_cache(
     if local_hit:
         try:
             # Invalid persisted selections remain cache misses, not fatal plans.
-            json.dumps(_tactic_to_json(selection), allow_nan=False)
-            if identity_runner is not None:
-                runner, inputs = identity_runner
-                selection = _tactic_identity(runner, inputs, selection, selection_kind)
+            selection = _cache_hit_identity(selection, identity_runner, selection_kind)
         except Exception:
             local_hit = False
     status, agreed = _tuning_group_agreement(
@@ -2667,7 +2697,7 @@ class AutoTuner:
         inputs,
         tactic: Any,
         custom_op: str,
-        source: str,
+        source: str | None,
         *,
         legacy_key: bool = False,
         validation_profile: OptimizationProfile | None = None,
@@ -2707,7 +2737,7 @@ class AutoTuner:
             )
         except Exception:
             ok = False
-        if not ok:
+        if not ok and source is not None:
             key = (custom_op, runner.__class__.__name__, source)
             if key not in self._logged_invalid_tactic:
                 self._logged_invalid_tactic.add(key)
@@ -3120,6 +3150,7 @@ class AutoTuner:
         profiling_candidates: _ProfilingCandidates | None = None,
         nearest_profile: tuple[tuple[int, ...], ...] | None = None,
         validation_profile: OptimizationProfile | None = None,
+        memory_only: bool = False,
     ) -> tuple[bool, int, Any, OptimizationProfile | None]:
         """Search sources 1-4 of :meth:`search_cache` for one profile.
 
@@ -3189,7 +3220,7 @@ class AutoTuner:
                         inputs,
                         stored_tactic,
                         custom_op,
-                        "memory",
+                        None if memory_only else "memory",
                         validation_profile=validation_profile,
                     ):
                         if (
@@ -3229,6 +3260,10 @@ class AutoTuner:
                             tactic=tactic,
                         )
                     return True, r_id, tactic, stored_profile
+
+            if memory_only:
+                # A speculative lookup must not load, promote or retire entries.
+                return False, 0, -1, None
 
             if not policies_first:
                 requested_policy = self._profiling_policy(tuning_config)
@@ -3685,6 +3720,47 @@ class AutoTuner:
                 self.stats.cache_misses += 1
             return result.value
 
+    def _batch_cache_hits(
+        self, custom_op, runners, inputs, config, profiles, candidates
+    ):
+        """Return ordered algorithm identities and the last local winner, or a miss."""
+        if (
+            len(profiles) < 2
+            # Use the tuner's own bucket mapper, never speculate through a
+            # caller's custom mapping function.
+            or self._override_tuning_buckets is None
+            or not self._winner_partitions.get(self._winner_cache_identity())
+            or not all(r.can_batch_cache_lookups() for r in runners)
+        ):
+            return None
+        identities = []
+        for profile in profiles:
+            hit, runner_id, tactic, _ = self._search_cache_impl(
+                custom_op,
+                runners,
+                profile.get_opt_shapes(),
+                config,
+                inputs,
+                require_profiling_policy=True,
+                profiling_candidates=candidates,
+                validation_profile=profile,
+                memory_only=True,
+            )
+            if not hit:
+                return None
+            runner = runners[runner_id]
+            try:
+                identities.append(
+                    _cache_hit_identity(
+                        (runner_id, type(runner).__name__, tactic),
+                        (runner, inputs),
+                        "winner",
+                    )
+                )
+            except Exception:
+                return None
+        return identities, runner_id, tactic
+
     def choose_one(
         self,
         custom_op: str,
@@ -3875,6 +3951,7 @@ class AutoTuner:
             plan_error = None
             profiles = []
             profiling_candidates = None
+            batch = None
             # Signatures read before enumeration; coverage keeps them even if
             # preparation changes a runner's pool (see get_tactic_cache_key).
             tactic_keys = None
@@ -3884,16 +3961,28 @@ class AutoTuner:
                 profiling_candidates = _ProfilingCandidates.from_runners(
                     runners, inputs, tactic_keys, race_default=race_default
                 )
+                if _tune_process_group is not None and self._in_v2_context:
+                    batch = self._batch_cache_hits(
+                        custom_op,
+                        runners,
+                        inputs,
+                        tuning_config,
+                        profiles,
+                        profiling_candidates,
+                    )
             except (_TuningGroupError, _StickyCudaError):
                 raise
             except Exception as exc:
                 if _tune_process_group is None:
                     raise
                 plan_error = f"{type(exc).__name__}: {exc}"
-            _check_tuning_group_phase(
+            # Use the existing plan reduction to avoid an extra collective
+            # when any rank cannot reuse every profile from memory.
+            batch_ready = _check_tuning_group_phase(
                 ("profiles", custom_op),
                 (len(profiles), self._profiling_policy(tuning_config)),
                 plan_error,
+                batch_ready=batch is not None,
             )
             # Record the total configs to try
             self.stats.tuned_op_total_configs[custom_op] = len(profiles)
@@ -3905,6 +3994,19 @@ class AutoTuner:
 
             incomplete_winner: tuple[int, Any] | None = None
             pbar = None
+            if batch_ready:
+                assert batch is not None
+                identities, last_runner, last_tactic = batch
+                # Each persisted tactic was already checked. Encode its
+                # identity only once, as it can itself be an iterator.
+                _, agreed = _tuning_group_agreement(
+                    ("cache_batch", custom_op), identities
+                )
+                if agreed:
+                    # Keep the last measurement gate and runtime selection.
+                    # A disagreement takes the original per-profile path.
+                    runner_id, tactic = last_runner, last_tactic
+                    profiles = []
             for _step, p in enumerate(profiles):
                 tensors = None
                 prepared_input_batches = None
