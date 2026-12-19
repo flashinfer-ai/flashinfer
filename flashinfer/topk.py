@@ -834,7 +834,8 @@ def is_cub_page_table_transform_beneficial(
     fused page-table transform call. Based on benchmarks collected from
     `bench_topk.py` on a B200. See
     https://gist.github.com/NaderAlAwar/4038e4c44365b93737a55add0e6ec1b5
-    for benchmark results.
+    for benchmark results. The CUDA-graph thresholds were re-measured with CCCL
+    a9f01e74 (kernel time, k = 256/1024/2048, 1 to 256 rows, d = 256 to 524288).
     """
     if algo == "cub":
         return True
@@ -845,24 +846,34 @@ def is_cub_page_table_transform_beneficial(
     if dsa_graph_safe or torch.cuda.is_current_stream_capturing():
         if tie:
             # Tie-break wins at both ends of the d range with a losing pocket in
-            # the middle; larger batches enter the pocket earlier and leave later
-            # (single fp32 rows also lose the low-k mid-d cells, so their small-d
-            # window is narrower)
+            # the middle, which larger batches leave later (single fp32 rows also
+            # lose the low-k mid-d cells, so their small-d window is narrower, and
+            # below 32 rows the pocket already starts at d = 4096)
             if fp32:
                 if num_rows == 1:
                     return d <= 512 or d >= 16384
+                if num_rows < 32:
+                    return d <= 2048 or d >= 16384
                 if num_rows < 128:
                     return d <= 4096 or d >= 16384
                 if num_rows < 256:
                     return d <= 4096 or d >= 262144
-                return d >= 262144
+                return d <= 8192 or d >= 262144
 
-            return (num_rows < 128 and (d <= 256 or d >= 32768)) or d >= 262144
+            # 16-bit rows: CUB wins the shortest rows below 128 rows (from 128 rows
+            # on only when k == d) and, from 256 rows on, d = 4096 to 8192
+            return (
+                (num_rows < 128 and (d <= 256 or d >= 32768))
+                or (num_rows >= 256 and 4096 <= d <= 8192)
+                or d >= 65536
+            )
 
         if fp32:
-            return d >= (32768 if num_rows < 128 else 262144)
+            if num_rows < 128:
+                return d >= 16384
+            return (num_rows >= 256 and d <= 8192) or d >= 262144
 
-        return (num_rows < 128 and d >= 65536) or d >= 524288
+        return (num_rows < 128 and d >= 32768) or d >= 262144
 
     # When the clusters backend is available (SM100, eager, non-deterministic,
     # no tie-break, clusters-compatible arguments), it beats CUB on nearly every
@@ -904,7 +915,9 @@ def is_cub_ragged_transform_beneficial(
     fused ragged transform call. Based on benchmarks collected from
     `bench_topk.py` on a B200. See
     https://gist.github.com/NaderAlAwar/4038e4c44365b93737a55add0e6ec1b5
-    for the benchmark results.
+    for the benchmark results. The CUDA-graph thresholds were re-measured with
+    CCCL a9f01e74 (kernel time, k = 256/1024/2048, 1 to 256 rows, d = 256 to
+    524288).
     """
     if algo == "cub":
         return True
@@ -919,18 +932,19 @@ def is_cub_ragged_transform_beneficial(
                     return d <= 256 or d >= 4096
                 if num_rows < 128:
                     return True
-                return d <= 8192 or (num_rows <= 256 and d >= 65536)
+                return num_rows <= 256 or d <= 8192
             return (
                 d <= 256
-                or (num_rows == 1 and d >= 16384)
-                or (1 < num_rows < 128 and d >= 8192)
-                or (128 <= num_rows <= 256 and d >= 65536)
+                or (num_rows <= 256 and d >= 16384)
+                or (num_rows >= 256 and 4096 <= d <= 8192)
             )
 
         if num_rows < 128:
-            return d >= 32768
+            return d >= 16384
 
-        return num_rows <= 256 and d >= (131072 if dtype == torch.float16 else 65536)
+        if fp32:
+            return (num_rows <= 256 and d >= 16384) or (num_rows >= 256 and d <= 8192)
+        return num_rows <= 256 and d >= 65536
 
     # When the clusters backend is available (SM100, eager, non-deterministic,
     # no tie-break, clusters-compatible arguments), it beats CUB on nearly every
@@ -1326,7 +1340,11 @@ def top_k_page_table_transform(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
+    # Like a graph-safe call, a tie-break call has only FilteredTopK on the native
+    # side, so it goes to CUB when FilteredTopK cannot serve it
+    if not use_cub and (
+        dsa_graph_safe or (cub_supported and tie_break != TopKTieBreak.NONE)
+    ):
         use_cub = _resolve_graph_safe_backend(
             "top_k_page_table_transform", k, algo, cub_supported, device
         )
@@ -1521,10 +1539,22 @@ def top_k_ragged_transform(
         dsa_graph_safe,
         clusters_eligible,
     )
-    if dsa_graph_safe and not use_cub:
+    # Like a graph-safe call, a tie-break call has only FilteredTopK on the native
+    # side, so it goes to CUB when FilteredTopK cannot serve it
+    if not use_cub and (
+        dsa_graph_safe or (cub_supported and tie_break != TopKTieBreak.NONE)
+    ):
         use_cub = _resolve_graph_safe_backend(
             "top_k_ragged_transform", k, algo, cub_supported, device
         )
+    # The native ragged kernels need a contiguous input, CUB also reads padded rows
+    if (
+        not use_cub
+        and cub_supported
+        and not clusters_eligible
+        and not input.is_contiguous()
+    ):
+        use_cub = True
 
     if use_cub:
         topk_module = get_topk_module()
