@@ -1217,6 +1217,31 @@ def test_transfer_used_winners_only(cache_root, monkeypatch):
             install_autotune_cache(payload, cache_root=target)
 
 
+def test_transfer_skips_rejected_current_record_on_alias_hit(cache_root, monkeypatch):
+    class AliasRunner(DummyRunnerWithExtras):
+        def legacy_cache_key_extras(self, inputs):
+            return (("legacy",),)
+
+        def validate_cached_tactic(self, inputs, tactic):
+            return tactic == 1
+
+    inputs = [torch.zeros(8, 16)]
+    current = AliasRunner(("current",), (0,))
+    legacy = AliasRunner(("legacy",), (1,))
+    _install_fake_profile(monkeypatch, {-1: 3.0, 0: 2.0, 1: 1.0})
+    with autotune_v2():
+        tuner = AutoTuner.get()
+        for runner, tactic in ((current, 0), (legacy, 1)):
+            assert tuner.choose_one(_OP, [runner], _CONFIG, inputs)[1] == tactic
+
+    tuner = _fresh_process()
+    monkeypatch.setattr(tuner._blocklist, "is_blocked", lambda op, name, t: t == 0)
+    with autotune_v2(mode="replay"):
+        assert tuner.choose_one(_OP, [current], _CONFIG, inputs)[1] == 1
+        payload = export_autotune_cache()
+    assert install_autotune_cache(payload, cache_root=cache_root / "replica") == 0
+
+
 def test_transfer_validates_before_publication(cache_root, monkeypatch):
     _tune_once(monkeypatch, {0: 3.0, 1: 1.0, 2: 2.0})
     payload = export_autotune_cache()

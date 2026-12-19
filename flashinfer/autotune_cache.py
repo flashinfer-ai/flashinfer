@@ -404,6 +404,13 @@ class ManagedCacheEntry(NamedTuple):
         )
 
 
+class _ManagedAliasWinner(NamedTuple):
+    """A runtime (tactic, profile) pair promoted from a read-only legacy key."""
+
+    tactic: Any
+    profile: None = None
+
+
 class _ManagedCacheRecord(NamedTuple):
     runner: str
     tactic: Any
@@ -900,7 +907,11 @@ def export_autotune_cache() -> bytes:
         # The selected tactic may have been resolved to a process-local
         # descriptor. Only the original managed record can travel.
         entries = {}
-        for key in tuner._winner_cache():
+        for key, winner in tuner._winner_cache().items():
+            # On an alias hit the current key can still have a decoded record
+            # that failed validation or was blocked in this process.
+            if isinstance(winner, _ManagedAliasWinner):
+                continue
             record = tuner._managed_decoded.get((*identity, key.key_fields))
             file_key = key.file_key
             if record is None or file_key in entries:

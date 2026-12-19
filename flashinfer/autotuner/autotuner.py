@@ -33,7 +33,7 @@ import torch
 from packaging.version import InvalidVersion, Version
 
 from flashinfer.api_logging import cake_auto_candidates_enabled
-from flashinfer.autotune_cache import _ManagedCacheRecord
+from flashinfer.autotune_cache import _ManagedAliasWinner, _ManagedCacheRecord
 from flashinfer.tllm_utils import delay_kernel, get_trtllm_utils_module
 from flashinfer.utils import (
     next_positive_power_of_2,
@@ -3419,7 +3419,11 @@ class AutoTuner:
                         continue
                     # Promote winner and provenance together within this store's
                     # partition; replay may promote entries of unknown policy.
-                    winners[cache_key] = (tactic, None)
+                    winners[cache_key] = (
+                        (tactic, None)
+                        if stored_key is cache_key
+                        else _ManagedAliasWinner(tactic)
+                    )
                     self._profiling_cache_policies[(winner_identity, cache_key)] = (
                         hit.profiling_policy
                     )
