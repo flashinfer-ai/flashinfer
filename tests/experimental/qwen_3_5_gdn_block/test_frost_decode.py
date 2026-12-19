@@ -96,7 +96,9 @@ def test_decode_matches_reference(frost_device, rows):
     _check(
         case,
         *_two_calls(
-            lambda t, out: qwen_3_5_gdn_block_decode(**t, geometry=GEOMETRY, out=out),
+            lambda t, out: qwen_3_5_gdn_block_decode(
+                **t, geometry=GEOMETRY, out=out, backend="frost"
+            ),
             case,
             rows,
             frost_device,
@@ -116,11 +118,13 @@ def test_decode_fp32_params_and_dim_first_conv_pool(frost_device):
         conv_dim_first=True,
     )
     ssm, conv = case.ssm_state.clone(), case.conv_state.clone()
-    q = qwen_3_5_gdn_block_decode(**_tensors(case, ssm, conv), geometry=GEOMETRY)
+    q = qwen_3_5_gdn_block_decode(
+        **_tensors(case, ssm, conv), geometry=GEOMETRY, backend="frost"
+    )
     _, y = _outputs(4, frost_device)
     tensors = _tensors(case, case.ssm_state.clone(), case.conv_state.clone())
     tensors["out_scale"] = None
-    qwen_3_5_gdn_block_decode(**tensors, geometry=GEOMETRY, out=y)
+    qwen_3_5_gdn_block_decode(**tensors, geometry=GEOMETRY, out=y, backend="frost")
     torch.cuda.synchronize()
     assert q.dtype == torch.float8_e4m3fn
     _check(case, q, y, ssm, conv)
@@ -144,7 +148,11 @@ def test_decode_cuda_graph_replay_matches_eager(frost_device):
     rows = 4
     case = make_case(rows, 1, seed=11, device=frost_device, form="decode")
     plan = prepare_qwen_3_5_gdn_block(
-        "decode", geometry=GEOMETRY, device=frost_device, requests=rows
+        "decode",
+        geometry=GEOMETRY,
+        device=frost_device,
+        requests=rows,
+        backend="frost",
     )
     q_a, out_a, ssm_a, conv_a = _two_calls(
         lambda t, out: plan.run(**t, out=out), case, rows, frost_device

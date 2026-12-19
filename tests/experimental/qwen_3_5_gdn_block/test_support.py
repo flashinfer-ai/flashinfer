@@ -170,6 +170,199 @@ def test_plan_time_errors_are_typed():
         )
 
 
+# --------------------------------------------------------------------------- backend=None: the automatic choice
+
+AUTO_GEOMETRIES = {
+    "27b": FROST,
+    "27b_sigmoid": Qwen35GdnGeometry(**QWEN38_27B, output_gate="sigmoid"),
+    "35b": Qwen35GdnGeometry(**QWEN36_35B_A3B),
+    "other": Qwen35GdnGeometry(**dict(QWEN38_27B, d_model=4096)),
+}
+
+
+@pytest.fixture
+def both_as(monkeypatch):
+    """Both built-in admissions as they read on a 148-SM part of compute capability ``cc``, CuTe DSL installed."""
+
+    def patch(cc):
+        for module in (admission, cutedsl_admission):
+            monkeypatch.setattr(module, "device_cc", lambda device: cc)
+        monkeypatch.setattr(admission, "_sm_count", lambda device: 148)
+        for probe in ("is_cute_dsl_available", "is_cute_dsl_experimental_available"):
+            monkeypatch.setattr(
+                f"flashinfer.cute_dsl.availability.{probe}", lambda: True
+            )
+
+    return patch
+
+
+@pytest.mark.parametrize("cc", [(10, 0), (10, 3), (9, 0)], ids=str)
+@pytest.mark.parametrize("out_bf16", [False, True], ids=["one_out", "out_bf16"])
+@pytest.mark.parametrize("ba_input", [False, True], ids=["hidden", "ba"])
+@pytest.mark.parametrize(
+    "form, requests, tokens",
+    [
+        ("decode", None, None),
+        ("decode", 1, 1),
+        ("decode", 128, 1),
+        ("decode", 129, 1),
+        ("verify", 1, 6),
+        ("verify", 4, 6),
+        ("verify", 5, 6),
+    ],
+)
+@pytest.mark.parametrize("geometry", list(AUTO_GEOMETRIES))
+def test_auto_picks_the_first_backend_that_serves(
+    both_as, cc, geometry, form, requests, tokens, ba_input, out_bf16
+):
+    both_as(cc)
+    g = AUTO_GEOMETRIES[geometry]
+    shape = dict(requests=requests, tokens_per_request=tokens, ba_input=ba_input)
+    binding = dict(out_bf16=torch.empty(0)) if out_bf16 else None
+    serving = [
+        name
+        for name in api.AUTO_BACKENDS
+        if qwen_3_5_gdn_block_support("cuda:0", g, form, name, **shape).served
+        and not (
+            binding is not None
+            and api.get_backend(name).binding_fn is not None
+            and api.get_backend(name).binding_fn(binding) is not None
+        )
+    ]
+    static = [
+        name
+        for name in api.AUTO_BACKENDS
+        if qwen_3_5_gdn_block_support("cuda:0", g, form, name, **shape).served
+    ]
+    if static and not serving:  # each backend that serves the step declines the tensors
+        with pytest.raises(NotImplementedError, match="no backend serves"):
+            api.select_backend("cuda:0", g, form, binding=binding, **shape)
+        return
+    pick = api.select_backend("cuda:0", g, form, binding=binding, **shape)
+    # a backend that serves the step whenever one does; else frost, whose decline prepare then raises
+    assert pick == (serving[0] if serving else "frost")
+    probe = qwen_3_5_gdn_block_support("cuda:0", g, form, None, **shape)
+    assert probe.backend == (static[0] if static else "frost")
+    assert probe.served == bool(static)
+    if (
+        pick == "cutedsl"
+    ):  # never outside cutedsl's envelope, nor for a call that also wants out_bf16
+        assert cc == (10, 0) and form == "decode" and not out_bf16
+        assert requests is None or requests <= cutedsl_admission.DECODE_MAX_BATCH_SIZE
+
+
+def test_backend_none_resolves_through_auto_backends(fake_backend, monkeypatch):
+    monkeypatch.setattr(api, "AUTO_BACKENDS", ("unregistered", "frost", "fake"))
+    t = _tensors(SMALL, 3, 1, "decode")
+    qwen_3_5_gdn_block_decode(**t, geometry=SMALL)  # frost declines SMALL on the CPU
+    assert [r.spec.backend for r in fake_backend] == ["fake"]
+    plan = prepare_qwen_3_5_gdn_block("decode", geometry=SMALL, device=CPU, requests=3)
+    assert plan.spec.backend == "fake"
+    monkeypatch.setattr(api, "AUTO_BACKENDS", ("frost",))
+    with pytest.raises(NotImplementedError, match="FROST"):
+        prepare_qwen_3_5_gdn_block("decode", geometry=SMALL, device=CPU, requests=3)
+
+
+def test_backend_none_passes_over_a_declined_binding(fake_backend, monkeypatch):
+    """A functional call without a plan skips a backend whose binding_fn declines the call's tensors; an explicit
+    backend or plan does not consult binding_fn."""
+    asked = []
+
+    def picky(tensors):
+        asked.append(sorted(k for k, v in tensors.items() if v is not None))
+        if tensors.get("out_bf16") is not None:
+            return Qwen35GdnDecline("argument", "picky writes one output")
+        return None
+
+    support = api.get_backend("fake").support_fn
+    api.register_backend(
+        "picky", support, lambda spec: fake_backend[0], binding_fn=picky
+    )
+    try:
+        monkeypatch.setattr(api, "AUTO_BACKENDS", ("picky", "fake"))
+        t = _tensors(SMALL, 3, 1, "decode")
+        q8 = torch.empty(3, 4, 16, dtype=torch.float8_e4m3fn)
+        y = torch.empty(3, 4, 16, dtype=torch.bfloat16)
+        qwen_3_5_gdn_block_decode(**t, geometry=SMALL, out=q8, out_bf16=y)
+        assert [r.spec.backend for r in fake_backend] == ["fake"]
+        assert fake_backend[-1].ran[-1].out_bf16 is y
+        assert asked == [["conv_state", "out_bf16", "qkv", "z"]]
+        with pytest.raises(ValueError, match="binding_fn must be callable"):
+            api.register_backend("bad", support, lambda spec: None, binding_fn=1)
+    finally:
+        api.unregister_backend("picky")
+
+
+def test_backend_none_keeps_a_binding_decline_no_backend_overrides(fake_backend):
+    """A replacement frost that serves verify but declines the call's tensors: backend=None raises its decline
+    instead of returning "frost", before building or running a plan, cold or cached."""
+
+    def picky(tensors):
+        if tensors.get("out_bf16") is not None:
+            return Qwen35GdnDecline("argument", "picky writes one output")
+        return None
+
+    fake, builtin = api.get_backend("fake"), api.get_backend("frost")
+    assert api.AUTO_BACKENDS[-1] == "frost"
+    api.register_backend(
+        "frost", fake.support_fn, fake.build_fn, replace=True, binding_fn=picky
+    )
+    try:
+        tv = _tensors(SMALL, 2, 4, "verify")
+        q8 = torch.empty(8, 4, 16, dtype=torch.float8_e4m3fn)
+        y = torch.empty(8, 4, 16, dtype=torch.bfloat16)
+        with pytest.raises(NotImplementedError, match="frost: picky writes one output"):
+            qwen_3_5_gdn_block_verify(**tv, geometry=SMALL, out=q8, out_bf16=y)
+        assert fake_backend == []
+        qwen_3_5_gdn_block_verify(**tv, geometry=SMALL, out=q8)  # caches a frost plan
+        assert [(r.spec.backend, len(r.ran)) for r in fake_backend] == [("frost", 1)]
+        with pytest.raises(NotImplementedError, match="frost: picky writes one output"):
+            qwen_3_5_gdn_block_verify(**tv, geometry=SMALL, out=q8, out_bf16=y)
+        assert [(r.spec.backend, len(r.ran)) for r in fake_backend] == [("frost", 1)]
+    finally:
+        api.register_backend(
+            "frost",
+            builtin.support_fn,
+            builtin.build_fn,
+            replace=True,
+            ba_input=builtin.ba_input,
+            binding_fn=builtin.binding_fn,
+        )
+
+
+def test_support_probe_with_backend_none(fake_backend, monkeypatch):
+    """backend=None probes the backend the functional calls and prepare(backend=None) pick for the step."""
+    monkeypatch.setattr(api, "AUTO_BACKENDS", ("frost", "fake"))
+    sup = qwen_3_5_gdn_block_support(CPU, SMALL, "decode", None, requests=3)
+    assert sup.served and sup.backend == "fake"
+    plan = prepare_qwen_3_5_gdn_block("decode", geometry=SMALL, device=CPU, requests=3)
+    assert plan.spec.backend == sup.backend
+    monkeypatch.setattr(api, "AUTO_BACKENDS", ("frost",))
+    sup = qwen_3_5_gdn_block_support(CPU, SMALL, "decode", None)
+    assert not sup.served and sup.backend == "frost"
+
+
+def test_cutedsl_binding_mirrors_the_kernel_layouts():
+    """cutedsl's binding_fn accepts the two conv pool layouts the kernel reads (gdn.conv_layout_of) and declines
+    out_bf16, a broadcast row and any other conv pool."""
+    slots, rows, c = 5, 4, 10240
+    qkv = torch.zeros(rows, c, dtype=torch.bfloat16)
+    ok = dict(qkv=qkv, z=qkv, conv_state=torch.zeros(slots, c, 3, dtype=torch.bfloat16))
+    channel_last = torch.zeros(slots, 3, c, dtype=torch.bfloat16).transpose(1, 2)
+    assert cutedsl_admission.binding(ok) is None
+    assert cutedsl_admission.binding(dict(ok, conv_state=channel_last)) is None
+    declined = {
+        "out_bf16": dict(ok, out_bf16=torch.zeros(rows, 48, 128, dtype=torch.bfloat16)),
+        "row stride": dict(ok, qkv=qkv[:1].expand(rows, -1)),
+        "conv pool": dict(
+            ok, conv_state=torch.zeros(slots, c, 6, dtype=torch.bfloat16)[:, :, ::2]
+        ),
+    }
+    for match, tensors in declined.items():
+        sup = cutedsl_admission.binding(tensors)
+        assert sup is not None and sup.kind == "argument" and match in sup.reason, sup
+
+
 # --------------------------------------------------------------------------- the registry with a fake backend
 
 SMALL = Qwen35GdnGeometry(
@@ -536,6 +729,8 @@ import torch
 g = q.Qwen35GdnGeometry(d_model=5120, num_v_heads=48, num_k_heads=16, head_k_dim=128, head_v_dim=128, conv_kernel=4)
 sup = q.qwen_3_5_gdn_block_support(torch.device("cpu"), g, "verify")
 assert not sup.served and sup.kind == "device", sup
+sup = q.qwen_3_5_gdn_block_support(torch.device("cpu"), g, "decode", None)
+assert not sup.served and sup.backend == "frost" and sup.kind == "device", sup
 loaded = {k for k in sys.modules if k.startswith("flashinfer.experimental.qwen_3_5_gdn_block")}
 for heavy in ("runner", "gdn", "gdn_verify"):
     assert f"flashinfer.experimental.qwen_3_5_gdn_block.backends.frost.{heavy}" not in loaded, sorted(loaded)

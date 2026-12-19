@@ -19,13 +19,18 @@ from __future__ import annotations
 import collections
 import threading
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Protocol, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple
 
 import torch
 
 from .backends.cutedsl import admission as _cutedsl_admission
 from .backends.frost import admission as _frost_admission
-from .support import Qwen35GdnDecline, Qwen35GdnGeometry, require_served
+from .support import (
+    Qwen35GdnDecline,
+    Qwen35GdnGeometry,
+    check_decline,
+    require_served,
+)
 
 __all__ = [
     "DEFAULT_PARAM_DTYPES",
@@ -128,6 +133,8 @@ class Qwen35GdnRunner(Protocol):
 # backend registered with ba_input=True
 SupportFn = Callable[..., Optional[Qwen35GdnDecline]]
 BuildFn = Callable[[Qwen35GdnPlanSpec], Qwen35GdnRunner]
+# binding_fn(tensors): tensors maps qkv, z, ba, conv_state, out_bf16 to the call's (unchecked) arguments
+BindingFn = Callable[[Mapping[str, Any]], Optional[Qwen35GdnDecline]]
 
 
 @dataclass(frozen=True)
@@ -141,13 +148,15 @@ class Qwen35GdnBackend:
     CUDA-graph capture, after ``support_fn`` admitted the spec, and may compile and allocate. ``ba_input``: whether
     the backend serves plans that take b and a precomputed; for such a plan ``support_fn`` is called with the keyword
     ``ba_input=True``, and a backend registered without the capability declines it (kind ``"form"``) without being
-    asked.
+    asked. ``binding_fn(tensors)`` (optional): a decline for a call's tensors the backend's runner would refuse; only
+    ``backend=None`` consults it, to pass over such a backend. Cheap, no kernel import, should not raise.
     """
 
     name: str
     support_fn: SupportFn
     build_fn: BuildFn
     ba_input: bool = False
+    binding_fn: Optional[BindingFn] = None
 
 
 _BACKENDS: Dict[str, Qwen35GdnBackend] = {}
@@ -161,8 +170,9 @@ def register_backend(
     *,
     replace: bool = False,
     ba_input: bool = False,
+    binding_fn: Optional[BindingFn] = None,
 ) -> None:
-    """Register a backend under ``name`` (see :class:`Qwen35GdnBackend` for the two callables' contract);
+    """Register a backend under ``name`` (see :class:`Qwen35GdnBackend` for the callables' contract);
     ``ba_input=True`` declares that it serves plans that take b and a precomputed.
 
     Re-registering a name needs ``replace=True``, which also drops that backend's cached plans."""
@@ -172,12 +182,16 @@ def register_backend(
         raise ValueError("support_fn and build_fn must be callable")
     if not isinstance(ba_input, bool):
         raise ValueError(f"ba_input must be a bool, got {ba_input!r}")
+    if binding_fn is not None and not callable(binding_fn):
+        raise ValueError("binding_fn must be callable or None")
     with _BACKENDS_LOCK:
         if name in _BACKENDS and not replace:
             raise ValueError(
                 f"a Qwen 3.5 GDN block backend named {name!r} is already registered; pass replace=True"
             )
-        _BACKENDS[name] = Qwen35GdnBackend(name, support_fn, build_fn, ba_input)
+        _BACKENDS[name] = Qwen35GdnBackend(
+            name, support_fn, build_fn, ba_input, binding_fn
+        )
     _drop_backend_plans(name)
 
 
@@ -196,6 +210,53 @@ def registered_backends() -> Tuple[str, ...]:
 def get_backend(name: str) -> Optional[Qwen35GdnBackend]:
     with _BACKENDS_LOCK:
         return _BACKENDS.get(name)
+
+
+#: ``backend=None`` takes the first of these that serves the step. On a 1000 W B200, cutedsl was faster than frost on
+#: every decode shape both serve (BS 1-128, FP8 and BF16 output), so the order alone decides; frost serves the rest.
+AUTO_BACKENDS: Tuple[str, ...] = ("cutedsl", "frost")
+
+
+def select_backend(
+    device,
+    geometry,
+    form: str,
+    *,
+    requests: Optional[int] = None,
+    tokens_per_request: Optional[int] = None,
+    ba_input: bool = False,
+    binding: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """The backend ``backend=None`` resolves to: the first of :data:`AUTO_BACKENDS` that is registered, serves the
+    step and (given a call's ``binding`` tensors) does not decline them, else ``"frost"`` (whose decline then names
+    what is missing). ``NotImplementedError`` when every backend that serves the step declines the binding."""
+    refused = []
+    for name in AUTO_BACKENDS:
+        entry = get_backend(name)
+        if entry is None or check_decline(
+            device,
+            geometry,
+            form,
+            name,
+            requests=requests,
+            tokens_per_request=tokens_per_request,
+            ba_input=ba_input,
+        ):
+            continue
+        decline = (
+            entry.binding_fn(binding)
+            if binding is not None and entry.binding_fn is not None
+            else None
+        )
+        if decline is None:
+            return name
+        refused.append(f"{name}: {decline.reason}")
+    if refused:
+        raise NotImplementedError(
+            f"qwen_3_5_gdn_block (backend=None, {form}): no backend serves this call's tensors; "
+            + "; ".join(refused)
+        )
+    return "frost"
 
 
 # --------------------------------------------------------------------------- argument checks (host-side, no device read)
@@ -505,14 +566,24 @@ def prepare(
     device,
     requests: int,
     tokens_per_request: int = 1,
-    backend: str = "frost",
+    backend: Optional[str] = None,
     param_dtypes: ParamDtypes = DEFAULT_PARAM_DTYPES,
     ba_input: bool = False,
 ) -> Qwen35GdnPlan:
     """Build a plan outside CUDA-graph capture (not cached). ``ValueError`` for a malformed argument,
-    ``NotImplementedError`` naming what the backend does not serve, ``RuntimeError`` under capture."""
+    ``NotImplementedError`` naming what the backend does not serve, ``RuntimeError`` under capture. ``backend=None``:
+    :func:`select_backend`."""
     _check_not_capturing("prepare")
     dev = _device_of(device)
+    if backend is None:
+        backend = select_backend(
+            dev,
+            geometry,
+            form,
+            requests=requests,
+            tokens_per_request=tokens_per_request,
+            ba_input=ba_input,
+        )
     dtypes = _param_dtypes(param_dtypes)
     require_served(
         dev,
@@ -644,6 +715,7 @@ def _resolve_plan(
     tokens_per_request: int,
     param_dtypes,
     ba_input: bool = False,
+    binding: Optional[Mapping[str, Any]] = None,
 ) -> Qwen35GdnPlan:
     if plan is None:
         return cached_plan(
@@ -652,7 +724,17 @@ def _resolve_plan(
             device=device,
             requests=requests,
             tokens_per_request=tokens_per_request,
-            backend="frost" if backend is None else backend,
+            backend=backend
+            if backend is not None
+            else select_backend(
+                device,
+                geometry,
+                form,
+                requests=requests,
+                tokens_per_request=tokens_per_request,
+                ba_input=ba_input,
+                binding=binding,
+            ),
             param_dtypes=param_dtypes,
             ba_input=ba_input,
         )
@@ -720,6 +802,7 @@ def decode(
         1,
         dtypes,
         ba_input,
+        dict(qkv=qkv, z=z, ba=ba, conv_state=conv_state, out_bf16=out_bf16),
     )
     return plan.run(
         qkv=qkv,
@@ -780,6 +863,7 @@ def verify(
         requests,
         tokens,
         dtypes,
+        binding=dict(qkv=qkv, z=z, conv_state=conv_state, out_bf16=out_bf16),
     )
     return plan.run(
         qkv=qkv,
@@ -819,4 +903,10 @@ def _build_cutedsl(spec: Qwen35GdnPlanSpec) -> Qwen35GdnRunner:
     return build(spec)
 
 
-register_backend("cutedsl", _cutedsl_admission.support, _build_cutedsl, ba_input=True)
+register_backend(
+    "cutedsl",
+    _cutedsl_admission.support,
+    _build_cutedsl,
+    ba_input=True,
+    binding_fn=_cutedsl_admission.binding,
+)

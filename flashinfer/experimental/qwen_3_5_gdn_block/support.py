@@ -249,13 +249,24 @@ def qwen_3_5_gdn_block_support(
     device,
     geometry,
     form: str,
-    backend: str = "frost",
+    backend: Optional[str] = "frost",
     *,
     requests: Optional[int] = None,
     tokens_per_request: Optional[int] = None,
     ba_input: bool = False,
 ) -> Qwen35GdnSupport:
     """See :func:`flashinfer.qwen_3_5_gdn_block.qwen_3_5_gdn_block_support` (the public, decorated entry)."""
+    if backend is None:
+        from . import api
+
+        backend = api.select_backend(
+            device,
+            geometry,
+            form,
+            requests=requests,
+            tokens_per_request=tokens_per_request,
+            ba_input=ba_input,
+        )
     decline = check_decline(
         device,
         geometry,
