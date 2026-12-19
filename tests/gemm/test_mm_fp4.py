@@ -250,8 +250,28 @@ def test_mm_fp4_b12x_rejects_invalid_views(monkeypatch, operand, misaligned):
         b_descale=sf.T,
         out=torch.empty(128, 128, dtype=torch.bfloat16),
     )
-    check = gemm_base._b12x_gemm_fp4_requirement
-    assert check(**args, backend="auto")
+    monkeypatch.setattr("flashinfer.utils.get_compute_capability", lambda _: (12, 1))
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _: (12, 1))
+    monkeypatch.setattr(
+        gemm_base, "_cudnn_available_or_raise_for_backend", lambda _: False
+    )
+
+    # Observe the candidates after auto handles both False and ValueError.
+    # Stop before ranking or allocating a CUDA workspace on this CPU lane.
+    class Candidates(Exception):
+        pass
+
+    def capture(backends, *args, **kwargs):
+        raise Candidates(backends)
+
+    monkeypatch.setattr(gemm_base, "_heuristic_func_mm_fp4", capture)
+
+    def eligible():
+        with pytest.raises(Candidates) as result:
+            mm_fp4(**args, backend="auto")
+        return "b12x" in result.value.args[0]
+
+    assert eligible()
 
     x = args[operand]
     if misaligned:
@@ -264,9 +284,9 @@ def test_mm_fp4_b12x_rejects_invalid_views(monkeypatch, operand, misaligned):
         args[operand] = x.new_empty((128, 2 * x.size(0)))[:, : x.size(0)].T
     else:
         args[operand] = x.new_empty((128, 2 * x.size(1)))[:, : x.size(1)]
-    assert not check(**args, backend="auto")
+    assert not eligible()
     with pytest.raises(ValueError, match="align" if misaligned else "contiguous"):
-        check(**args, backend="b12x")
+        mm_fp4(**args, backend="b12x")
 
 
 def test_mm_fp4_b12x_native_operands():
