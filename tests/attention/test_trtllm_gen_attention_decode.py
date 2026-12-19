@@ -1245,6 +1245,151 @@ def test_trtllm_batch_decode_same_dtype_gqa_grouping(q_len_per_req: int):
     )
 
 
+@pytest.mark.parametrize(
+    (
+        "q_dtype",
+        "kv_dtype",
+        "num_qo_heads",
+        "num_kv_heads",
+        "q_len_per_req",
+        "entry",
+        "refused",
+    ),
+    [
+        ("bf16", "bf16", 128, 1, 1, "function", False),
+        ("bf16", "bf16", 256, 2, 1, "function", False),
+        ("bf16", "bf16", 128, 1, 2, "function", False),
+        ("fp16", "fp8", 16, 1, 1, "function", False),
+        ("bf16", "bf16", 128, 1, 1, "wrapper", False),
+        ("bf16", "bf16", 256, 1, 1, "function", True),
+        ("bf16", "bf16", 512, 2, 1, "function", True),
+        ("bf16", "bf16", 384, 2, 1, "function", True),
+        ("bf16", "bf16", 256, 1, 2, "function", True),
+        ("fp16", "fp8", 32, 1, 1, "function", True),
+        ("fp8", "nvfp4", 32, 1, 1, "function", True),
+        ("bf16", "bf16", 256, 1, 1, "wrapper", True),
+        ("fp16", "fp8", 32, 1, 1, "wrapper", True),
+    ],
+)
+def test_trtllm_batch_decode_query_heads_per_kv_head(
+    q_dtype: str,
+    kv_dtype: str,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    q_len_per_req: int,
+    entry: str,
+    refused: bool,
+):
+    # A generation kernel holds all query heads of a KV head in one CTA: up to 128, and up to
+    # 16 for the FP16-query / FP8-KV and single-token NVFP4-KV kernels. A larger group used to
+    # be split across CTAs, which faulted the device or returned wrong heads. It is refused
+    # before the launch; groups that fit still match the reference.
+    if get_compute_capability(torch.device(GPU_DEVICE))[0] != 10:
+        pytest.skip("trtllm-gen decode requires SM100 or SM103 GPUs")
+    torch.manual_seed(0)
+    head_dim, page_size = 128, 16
+    kv_lens = [37, 300, 5, 160]
+    batch_size = len(kv_lens)
+    pages_per_seq = [ceil_div(kv_len, page_size) for kv_len in kv_lens]
+    num_pages = sum(pages_per_seq) + 3
+    page_offsets = [0]
+    for n in pages_per_seq:
+        page_offsets.append(page_offsets[-1] + n)
+    kv_indptr = torch.tensor(page_offsets, dtype=torch.int32, device=GPU_DEVICE)
+    kv_indices = torch.randperm(num_pages, device=GPU_DEVICE).to(torch.int32)
+    kv_indices = kv_indices[: page_offsets[-1]]
+    block_tables = torch.zeros(
+        batch_size, max(pages_per_seq), dtype=torch.int32, device=GPU_DEVICE
+    )
+    for b in range(batch_size):
+        block_tables[b, : pages_per_seq[b]] = kv_indices[
+            page_offsets[b] : page_offsets[b + 1]
+        ]
+    seq_lens = torch.tensor(kv_lens, dtype=torch.int32, device=GPU_DEVICE)
+    cache_shape = (num_pages, num_kv_heads, page_size, head_dim)
+    k_cache = torch.randn(cache_shape, device=GPU_DEVICE)
+    v_cache = torch.randn(cache_shape, device=GPU_DEVICE)
+    query = torch.randn(
+        batch_size * q_len_per_req, num_qo_heads, head_dim, device=GPU_DEVICE
+    ).to(DTYPE_MAP[q_dtype])
+    sm_scale = 1.0 / math.sqrt(head_dim)
+    out_dtype = DTYPE_MAP[q_dtype]
+    extra = {}
+    if kv_dtype == "nvfp4":
+        kv_cache, extra["kv_cache_sf"], k_scale, v_scale = (
+            nvfp4_quantize_paged_kv_cache(
+                k_cache.bfloat16(), v_cache.bfloat16(), kv_layout="HND"
+            )
+        )
+    else:
+        k_cache = k_cache.to(DTYPE_MAP[kv_dtype])
+        v_cache = v_cache.to(DTYPE_MAP[kv_dtype])
+        kv_cache, k_scale, v_scale = (k_cache, v_cache), 1.0, 1.0
+    workspace_buffer = create_workspace_buffers(GPU_DEVICE)[0]
+
+    def run():
+        if entry == "function":
+            return flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                query,
+                kv_cache,
+                workspace_buffer,
+                block_tables,
+                seq_lens,
+                max(kv_lens),
+                bmm1_scale=float(k_scale) * sm_scale,
+                bmm2_scale=float(v_scale),
+                out_dtype=out_dtype,
+                backend="trtllm-gen",
+                q_len_per_req=q_len_per_req,
+                **extra,
+            )
+        wrapper = flashinfer.decode.BatchDecodeWithPagedKVCacheWrapper(
+            workspace_buffer, "HND", backend="trtllm-gen"
+        )
+        last_page_len = [
+            kv_len - (pages_per_seq[b] - 1) * page_size
+            for b, kv_len in enumerate(kv_lens)
+        ]
+        wrapper.plan(
+            kv_indptr,
+            kv_indices,
+            torch.tensor(last_page_len, dtype=torch.int32, device=GPU_DEVICE),
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            q_data_type=query.dtype,
+            kv_data_type=k_cache.dtype,
+            o_data_type=out_dtype,
+        )
+        return wrapper.run(query, kv_cache)
+
+    if refused:
+        with pytest.raises(RuntimeError, match="query heads per KV head"):
+            run()
+        torch.cuda.synchronize()
+        return
+
+    output = run().float()
+    reference = []
+    for b, kv_len in enumerate(kv_lens):
+        pages = block_tables[b, : pages_per_seq[b]].long()
+        k = k_cache[pages].float().transpose(1, 2).reshape(-1, num_kv_heads, head_dim)
+        v = v_cache[pages].float().transpose(1, 2).reshape(-1, num_kv_heads, head_dim)
+        q = query[b * q_len_per_req : (b + 1) * q_len_per_req].float()
+        q = q.view(q_len_per_req, num_kv_heads, -1, head_dim)
+        scores = torch.einsum("qhgd,khd->hgqk", q, k[:kv_len]) * sm_scale
+        q_pos = torch.arange(kv_len - q_len_per_req, kv_len, device=GPU_DEVICE)
+        causal = torch.arange(kv_len, device=GPU_DEVICE)[None, :] > q_pos[:, None]
+        probs = scores.masked_fill(causal, float("-inf")).softmax(-1)
+        reference.append(
+            torch.einsum("hgqk,khd->qhgd", probs, v[:kv_len]).reshape(
+                q_len_per_req, num_qo_heads, head_dim
+            )
+        )
+    torch.testing.assert_close(output, torch.cat(reference), atol=2e-2, rtol=2e-2)
+
+
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("enable_pdl", [False, True])
 @pytest.mark.parametrize(
