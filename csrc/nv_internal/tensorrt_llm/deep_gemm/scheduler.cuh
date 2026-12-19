@@ -44,6 +44,12 @@ __device__ __forceinline__ void get_swizzled_block_idx(const uint32_t num_m_bloc
                                                        uint32_t& n_block_idx) {
   DG_STATIC_ASSERT(kNumNBlocksPerGroup % kNumTMAMulticast == 0, "Invalid group size");
 
+  if (num_m_blocks == 1) {
+    m_block_idx = 0;
+    n_block_idx = block_idx;
+    return;
+  }
+
   // Swizzle for better L2 usages
   auto num_blocks_per_group = num_m_blocks * kNumNBlocksPerGroup;
   auto group_idx = block_idx / num_blocks_per_group;
@@ -355,8 +361,8 @@ __host__ __device__ __forceinline__ T_offset compute_padded_offset(T_offset offs
                                                                    T_index problem_idx) {
   // This formulation ensures that padded_offset[i + 1] - padded_offset[i] >= offset[i + 1] -
   // offset[i].
-  constexpr T_offset alignment = 32;
-  return (offset + problem_idx * (alignment - 1)) / alignment * alignment;
+  return static_cast<T_offset>(
+      (static_cast<uint64_t>(offset) + static_cast<uint64_t>(problem_idx) * 31ULL) & ~31ULL);
 }
 
 template <uint32_t SHAPE_N, uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t kNumGroups,
@@ -366,8 +372,9 @@ struct GroupedWithOffsetScheduler {
   static constexpr GemmType gemm_type = GemmType::GroupedWithOffset;
 
   int current_iter = -1;
-  uint32_t curr_group_idx;
-  uint32_t curr_cumsum;
+  uint32_t curr_group_idx = ~0u;
+  uint32_t curr_group_num_blocks = 0;
+  uint32_t curr_group_end_block = 0;
   int64_t m_offset;
   int64_t m_padded_4_offset;
   int64_t m_boundary;
@@ -380,8 +387,7 @@ struct GroupedWithOffsetScheduler {
 
   __device__ __forceinline__ GroupedWithOffsetScheduler(Input& input) {
     this->problem_m_offsets = input.problem_m_offsets;
-    curr_group_idx = 0;
-    curr_cumsum = 0;
+    m_boundary = kNumGroups ? __ldg(problem_m_offsets) : 0;
   }
 
   __device__ __forceinline__ uint32_t get_global_m_idx(uint32_t const& block_idx) {
@@ -409,26 +415,22 @@ struct GroupedWithOffsetScheduler {
   __device__ __forceinline__ bool get_next_block(uint32_t& m_block_idx, uint32_t& n_block_idx) {
     ++current_iter;
     auto const next_block_idx = current_iter * gridDim.x + blockIdx.x;
-    uint32_t num_m_blocks;
-    while (true) {
-      // End of the task
-      if (curr_group_idx == kNumGroups) return false;
-      m_offset = __ldg(problem_m_offsets + curr_group_idx);
-      m_boundary = __ldg(problem_m_offsets + curr_group_idx + 1);
+    if (next_block_idx >= curr_group_end_block) {
+      // Each end offset is also the next start. Skip empty and intervening groups
+      // without computing their scale offsets.
+      do {
+        if (++curr_group_idx >= kNumGroups) return false;
+        m_offset = m_boundary;
+        m_boundary = __ldg(problem_m_offsets + curr_group_idx + 1);
+        curr_group_num_blocks = ceil_div(static_cast<uint32_t>(m_boundary - m_offset), BLOCK_M);
+        curr_group_end_block += curr_group_num_blocks * kNumNBlocks;
+      } while (next_block_idx >= curr_group_end_block);
       m_padded_4_offset = compute_padded_offset(m_offset, curr_group_idx);
-      auto m = m_boundary - m_offset;
-      // Within current group
-      num_m_blocks = ceil_div(m, static_cast<int64_t>(BLOCK_M));
-      auto current_m_block_cumsum = curr_cumsum + num_m_blocks;
-      if (next_block_idx < current_m_block_cumsum * kNumNBlocks) break;
-
-      // Move to check the next group
-      curr_group_idx++;
-      curr_cumsum = current_m_block_cumsum;
     }
 
+    auto const group_start = curr_group_end_block - curr_group_num_blocks * kNumNBlocks;
     get_swizzled_block_idx<kNumTMAMulticast, kNumNBlocks, kNumNBlocksPerGroup>(
-        num_m_blocks, next_block_idx - curr_cumsum * kNumNBlocks, m_block_idx, n_block_idx);
+        curr_group_num_blocks, next_block_idx - group_start, m_block_idx, n_block_idx);
     return true;
   }
 };
@@ -440,8 +442,9 @@ struct GroupedWithOffsetSchedulerSwapAB {
   static constexpr GemmType gemm_type = GemmType::GroupedWithOffset;
 
   int current_iter = -1;
-  uint32_t curr_group_idx;
-  uint32_t curr_cumsum;
+  uint32_t curr_group_idx = ~0u;
+  uint32_t curr_group_num_blocks = 0;
+  uint32_t curr_group_end_block = 0;
   int64_t n_offset;
   int64_t n_padded_4_offset;
   int64_t n_boundary;
@@ -454,8 +457,7 @@ struct GroupedWithOffsetSchedulerSwapAB {
 
   __device__ __forceinline__ GroupedWithOffsetSchedulerSwapAB(Input& input) {
     this->problem_n_offsets = input.problem_n_offsets;
-    curr_group_idx = 0;
-    curr_cumsum = 0;
+    n_boundary = kNumGroups ? __ldg(problem_n_offsets) : 0;
   }
 
   // weight
@@ -487,26 +489,22 @@ struct GroupedWithOffsetSchedulerSwapAB {
   __device__ __forceinline__ bool get_next_block(uint32_t& m_block_idx, uint32_t& n_block_idx) {
     ++current_iter;
     auto const next_block_idx = current_iter * gridDim.x + blockIdx.x;
-    uint32_t num_n_blocks;
-    while (true) {
-      // End of the task
-      if (curr_group_idx == kNumGroups) return false;
-      n_offset = __ldg(problem_n_offsets + curr_group_idx);
-      n_boundary = __ldg(problem_n_offsets + curr_group_idx + 1);
+    if (next_block_idx >= curr_group_end_block) {
+      // Each end offset is also the next start. Skip empty and intervening groups
+      // without computing their scale offsets.
+      do {
+        if (++curr_group_idx >= kNumGroups) return false;
+        n_offset = n_boundary;
+        n_boundary = __ldg(problem_n_offsets + curr_group_idx + 1);
+        curr_group_num_blocks = ceil_div(static_cast<uint32_t>(n_boundary - n_offset), BLOCK_N);
+        curr_group_end_block += curr_group_num_blocks * kNumMBlocks;
+      } while (next_block_idx >= curr_group_end_block);
       n_padded_4_offset = compute_padded_offset(n_offset, curr_group_idx);
-      auto n = n_boundary - n_offset;
-      // Within current group
-      num_n_blocks = ceil_div(n, static_cast<int64_t>(BLOCK_N));
-      auto current_n_block_cumsum = curr_cumsum + num_n_blocks;
-      if (next_block_idx < current_n_block_cumsum * kNumMBlocks) break;
-
-      // Move to check the next group
-      curr_group_idx++;
-      curr_cumsum = current_n_block_cumsum;
     }
 
+    auto const group_start = curr_group_end_block - curr_group_num_blocks * kNumMBlocks;
     get_swizzled_block_idx<kNumTMAMulticast, kNumMBlocks, kNumMBlocksPerGroup>(
-        num_n_blocks, next_block_idx - curr_cumsum * kNumMBlocks, n_block_idx, m_block_idx);
+        curr_group_num_blocks, next_block_idx - group_start, n_block_idx, m_block_idx);
     return true;
   }
 };

@@ -40,6 +40,16 @@ CASES = [
         2, 256, 256, [132, 124], "per-expert M not 128-aligned", id="unaligned-M"
     ),
     pytest.param(2, 512, 1024, [128, 256], None, id="larger-NK"),
+    # Schedule enough work for persistent CTAs to wrap the input ring and reuse D.
+    pytest.param(32, 3072, 256, [1] * 32, None, id="swap-ab-32-short-k"),
+    pytest.param(
+        16, 4096, 384, [64, 0, 1, 63, 32, 0, 16, 16] + [8] * 8, None, id="h20-256-odd-k"
+    ),
+    pytest.param(16, 3072, 384, [128, 0, 65, 127] * 4, None, id="split-n-mixed-stores"),
+    pytest.param(
+        16, 2560, 128, [128, 0, 1, 3] * 4, None, id="single-k-block-mixed-stores"
+    ),
+    pytest.param(16, 2560, 640, [8] * 16, None, id="nonuniform-scale-tail"),
 ]
 
 

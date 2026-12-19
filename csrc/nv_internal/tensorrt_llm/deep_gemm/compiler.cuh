@@ -134,6 +134,18 @@ inline void setJitIncludeDirs(std::vector<std::filesystem::path> const& dirs) {
   includeDirs = dirs;
 }
 
+// Version the shared-memory layout. RuntimeCache parses the GEMM type after the last '_'.
+inline std::string get_kernel_cache_name(uint32_t shape_n, uint32_t shape_k, uint32_t block_m,
+                                         uint32_t block_n, uint32_t block_k, uint32_t num_groups,
+                                         uint32_t num_stages, uint32_t num_tma_multicast,
+                                         GemmType gemm_type, bool swapAB) {
+  return std::string(swapAB ? "gemm_swapAB_" : "gemm_") + std::to_string(shape_n) + "_" +
+         std::to_string(shape_k) + "_" + std::to_string(block_m) + "_" + std::to_string(block_n) +
+         "_" + std::to_string(block_k) + "_" + std::to_string(num_groups) + "_" +
+         std::to_string(num_stages) + "_" + std::to_string(num_tma_multicast) + "_v2_" +
+         gemm_type_to_string(gemm_type);
+}
+
 inline std::string generateKernel(uint32_t const shape_n, uint32_t const shape_k,
                                   uint32_t const block_m, uint32_t const block_n,
                                   uint32_t const block_k, uint32_t const num_groups,
@@ -258,13 +270,9 @@ class Compiler {
           sm_version);
     }
 
-    // Build signature - simplified, no MD5 calculation
-    std::string name = std::string(swapAB ? "gemm_swapAB_" : "gemm_") + std::to_string(shape_n) +
-                       "_" + std::to_string(shape_k) + "_" + std::to_string(block_m) + "_" +
-                       std::to_string(block_n) + "_" + std::to_string(block_k) + "_" +
-                       std::to_string(num_groups) + "_" + std::to_string(num_stages) +
-                       std::to_string(num_groups) + "_" + std::to_string(num_stages) + "_" +
-                       std::to_string(num_tma_multicast) + "_" + gemm_type_to_string(gemm_type);
+    std::string const name =
+        get_kernel_cache_name(shape_n, shape_k, block_m, block_n, block_k, num_groups, num_stages,
+                              num_tma_multicast, gemm_type, swapAB);
     std::filesystem::path path = getCacheDir() / name;
 
     // Check runtime cache or file system hit

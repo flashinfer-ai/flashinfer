@@ -35,9 +35,10 @@
 namespace deep_gemm {
 
 struct SM90_64x16x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float& d00, float& d01, float& d02, float& d03,
+                                               float& d04, float& d05, float& d06, float& d07,
+                                               bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -52,8 +53,8 @@ struct SM90_64x16x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], scale_d);
   }
 
@@ -64,10 +65,11 @@ struct SM90_64x16x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x24x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, float& d08, float& d09, float& d10,
-                               float& d11, bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float& d00, float& d01, float& d02, float& d03,
+                                               float& d04, float& d05, float& d06, float& d07,
+                                               float& d08, float& d09, float& d10, float& d11,
+                                               bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -84,8 +86,8 @@ struct SM90_64x24x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           scale_d);
   }
@@ -97,11 +99,12 @@ struct SM90_64x24x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x32x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, float& d08, float& d09, float& d10,
-                               float& d11, float& d12, float& d13, float& d14, float& d15,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float& d00, float& d01, float& d02, float& d03,
+                                               float& d04, float& d05, float& d06, float& d07,
+                                               float& d08, float& d09, float& d10, float& d11,
+                                               float& d12, float& d13, float& d14, float& d15,
+                                               bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -118,8 +121,8 @@ struct SM90_64x32x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], scale_d);
   }
@@ -131,11 +134,13 @@ struct SM90_64x32x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x40x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, float& d08, float& d09, float& d10,
-                               float& d11, float& d12, float& d13, float& d14, float& d15,
-                               float& d16, float& d17, float& d18, float& d19, bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float& d00, float& d01, float& d02, float& d03,
+                                               float& d04, float& d05, float& d06, float& d07,
+                                               float& d08, float& d09, float& d10, float& d11,
+                                               float& d12, float& d13, float& d14, float& d15,
+                                               float& d16, float& d17, float& d18, float& d19,
+                                               bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -154,8 +159,8 @@ struct SM90_64x40x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], scale_d);
   }
@@ -167,12 +172,14 @@ struct SM90_64x40x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x48x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, float& d08, float& d09, float& d10,
-                               float& d11, float& d12, float& d13, float& d14, float& d15,
-                               float& d16, float& d17, float& d18, float& d19, float& d20,
-                               float& d21, float& d22, float& d23, bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float& d00, float& d01, float& d02, float& d03,
+                                               float& d04, float& d05, float& d06, float& d07,
+                                               float& d08, float& d09, float& d10, float& d11,
+                                               float& d12, float& d13, float& d14, float& d15,
+                                               float& d16, float& d17, float& d18, float& d19,
+                                               float& d20, float& d21, float& d22, float& d23,
+                                               bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -191,8 +198,8 @@ struct SM90_64x48x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23],
           scale_d);
@@ -205,13 +212,12 @@ struct SM90_64x48x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x56x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, float& d08, float& d09, float& d10,
-                               float& d11, float& d12, float& d13, float& d14, float& d15,
-                               float& d16, float& d17, float& d18, float& d19, float& d20,
-                               float& d21, float& d22, float& d23, float& d24, float& d25,
-                               float& d26, float& d27, bool scale_d) {
+  __device__ __forceinline__ static void wgmma(
+      uint64_t const& desc_a, uint64_t const& desc_b, float& d00, float& d01, float& d02,
+      float& d03, float& d04, float& d05, float& d06, float& d07, float& d08, float& d09,
+      float& d10, float& d11, float& d12, float& d13, float& d14, float& d15, float& d16,
+      float& d17, float& d18, float& d19, float& d20, float& d21, float& d22, float& d23,
+      float& d24, float& d25, float& d26, float& d27, bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -232,8 +238,8 @@ struct SM90_64x56x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23], d[24],
           d[25], d[26], d[27], scale_d);
@@ -246,14 +252,13 @@ struct SM90_64x56x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x64x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, float& d08, float& d09, float& d10,
-                               float& d11, float& d12, float& d13, float& d14, float& d15,
-                               float& d16, float& d17, float& d18, float& d19, float& d20,
-                               float& d21, float& d22, float& d23, float& d24, float& d25,
-                               float& d26, float& d27, float& d28, float& d29, float& d30,
-                               float& d31, bool scale_d) {
+  __device__ __forceinline__ static void wgmma(
+      uint64_t const& desc_a, uint64_t const& desc_b, float& d00, float& d01, float& d02,
+      float& d03, float& d04, float& d05, float& d06, float& d07, float& d08, float& d09,
+      float& d10, float& d11, float& d12, float& d13, float& d14, float& d15, float& d16,
+      float& d17, float& d18, float& d19, float& d20, float& d21, float& d22, float& d23,
+      float& d24, float& d25, float& d26, float& d27, float& d28, float& d29, float& d30,
+      float& d31, bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -274,8 +279,8 @@ struct SM90_64x64x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23], d[24],
           d[25], d[26], d[27], d[28], d[29], d[30], d[31], scale_d);
@@ -288,15 +293,13 @@ struct SM90_64x64x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x72x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, float& d08, float& d09, float& d10,
-                               float& d11, float& d12, float& d13, float& d14, float& d15,
-                               float& d16, float& d17, float& d18, float& d19, float& d20,
-                               float& d21, float& d22, float& d23, float& d24, float& d25,
-                               float& d26, float& d27, float& d28, float& d29, float& d30,
-                               float& d31, float& d32, float& d33, float& d34, float& d35,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(
+      uint64_t const& desc_a, uint64_t const& desc_b, float& d00, float& d01, float& d02,
+      float& d03, float& d04, float& d05, float& d06, float& d07, float& d08, float& d09,
+      float& d10, float& d11, float& d12, float& d13, float& d14, float& d15, float& d16,
+      float& d17, float& d18, float& d19, float& d20, float& d21, float& d22, float& d23,
+      float& d24, float& d25, float& d26, float& d27, float& d28, float& d29, float& d30,
+      float& d31, float& d32, float& d33, float& d34, float& d35, bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -319,8 +322,8 @@ struct SM90_64x72x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23], d[24],
           d[25], d[26], d[27], d[28], d[29], d[30], d[31], d[32], d[33], d[34], d[35], scale_d);
@@ -333,15 +336,14 @@ struct SM90_64x72x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x80x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, float& d08, float& d09, float& d10,
-                               float& d11, float& d12, float& d13, float& d14, float& d15,
-                               float& d16, float& d17, float& d18, float& d19, float& d20,
-                               float& d21, float& d22, float& d23, float& d24, float& d25,
-                               float& d26, float& d27, float& d28, float& d29, float& d30,
-                               float& d31, float& d32, float& d33, float& d34, float& d35,
-                               float& d36, float& d37, float& d38, float& d39, bool scale_d) {
+  __device__ __forceinline__ static void wgmma(
+      uint64_t const& desc_a, uint64_t const& desc_b, float& d00, float& d01, float& d02,
+      float& d03, float& d04, float& d05, float& d06, float& d07, float& d08, float& d09,
+      float& d10, float& d11, float& d12, float& d13, float& d14, float& d15, float& d16,
+      float& d17, float& d18, float& d19, float& d20, float& d21, float& d22, float& d23,
+      float& d24, float& d25, float& d26, float& d27, float& d28, float& d29, float& d30,
+      float& d31, float& d32, float& d33, float& d34, float& d35, float& d36, float& d37,
+      float& d38, float& d39, bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -364,8 +366,8 @@ struct SM90_64x80x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23], d[24],
           d[25], d[26], d[27], d[28], d[29], d[30], d[31], d[32], d[33], d[34], d[35], d[36], d[37],
@@ -379,16 +381,14 @@ struct SM90_64x80x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x88x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, float& d08, float& d09, float& d10,
-                               float& d11, float& d12, float& d13, float& d14, float& d15,
-                               float& d16, float& d17, float& d18, float& d19, float& d20,
-                               float& d21, float& d22, float& d23, float& d24, float& d25,
-                               float& d26, float& d27, float& d28, float& d29, float& d30,
-                               float& d31, float& d32, float& d33, float& d34, float& d35,
-                               float& d36, float& d37, float& d38, float& d39, float& d40,
-                               float& d41, float& d42, float& d43, bool scale_d) {
+  __device__ __forceinline__ static void wgmma(
+      uint64_t const& desc_a, uint64_t const& desc_b, float& d00, float& d01, float& d02,
+      float& d03, float& d04, float& d05, float& d06, float& d07, float& d08, float& d09,
+      float& d10, float& d11, float& d12, float& d13, float& d14, float& d15, float& d16,
+      float& d17, float& d18, float& d19, float& d20, float& d21, float& d22, float& d23,
+      float& d24, float& d25, float& d26, float& d27, float& d28, float& d29, float& d30,
+      float& d31, float& d32, float& d33, float& d34, float& d35, float& d36, float& d37,
+      float& d38, float& d39, float& d40, float& d41, float& d42, float& d43, bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -413,8 +413,8 @@ struct SM90_64x88x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23], d[24],
           d[25], d[26], d[27], d[28], d[29], d[30], d[31], d[32], d[33], d[34], d[35], d[36], d[37],
@@ -428,17 +428,15 @@ struct SM90_64x88x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x96x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, float& d08, float& d09, float& d10,
-                               float& d11, float& d12, float& d13, float& d14, float& d15,
-                               float& d16, float& d17, float& d18, float& d19, float& d20,
-                               float& d21, float& d22, float& d23, float& d24, float& d25,
-                               float& d26, float& d27, float& d28, float& d29, float& d30,
-                               float& d31, float& d32, float& d33, float& d34, float& d35,
-                               float& d36, float& d37, float& d38, float& d39, float& d40,
-                               float& d41, float& d42, float& d43, float& d44, float& d45,
-                               float& d46, float& d47, bool scale_d) {
+  __device__ __forceinline__ static void wgmma(
+      uint64_t const& desc_a, uint64_t const& desc_b, float& d00, float& d01, float& d02,
+      float& d03, float& d04, float& d05, float& d06, float& d07, float& d08, float& d09,
+      float& d10, float& d11, float& d12, float& d13, float& d14, float& d15, float& d16,
+      float& d17, float& d18, float& d19, float& d20, float& d21, float& d22, float& d23,
+      float& d24, float& d25, float& d26, float& d27, float& d28, float& d29, float& d30,
+      float& d31, float& d32, float& d33, float& d34, float& d35, float& d36, float& d37,
+      float& d38, float& d39, float& d40, float& d41, float& d42, float& d43, float& d44,
+      float& d45, float& d46, float& d47, bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -463,8 +461,8 @@ struct SM90_64x96x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23], d[24],
           d[25], d[26], d[27], d[28], d[29], d[30], d[31], d[32], d[33], d[34], d[35], d[36], d[37],
@@ -478,18 +476,16 @@ struct SM90_64x96x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x104x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, float& d08, float& d09, float& d10,
-                               float& d11, float& d12, float& d13, float& d14, float& d15,
-                               float& d16, float& d17, float& d18, float& d19, float& d20,
-                               float& d21, float& d22, float& d23, float& d24, float& d25,
-                               float& d26, float& d27, float& d28, float& d29, float& d30,
-                               float& d31, float& d32, float& d33, float& d34, float& d35,
-                               float& d36, float& d37, float& d38, float& d39, float& d40,
-                               float& d41, float& d42, float& d43, float& d44, float& d45,
-                               float& d46, float& d47, float& d48, float& d49, float& d50,
-                               float& d51, bool scale_d) {
+  __device__ __forceinline__ static void wgmma(
+      uint64_t const& desc_a, uint64_t const& desc_b, float& d00, float& d01, float& d02,
+      float& d03, float& d04, float& d05, float& d06, float& d07, float& d08, float& d09,
+      float& d10, float& d11, float& d12, float& d13, float& d14, float& d15, float& d16,
+      float& d17, float& d18, float& d19, float& d20, float& d21, float& d22, float& d23,
+      float& d24, float& d25, float& d26, float& d27, float& d28, float& d29, float& d30,
+      float& d31, float& d32, float& d33, float& d34, float& d35, float& d36, float& d37,
+      float& d38, float& d39, float& d40, float& d41, float& d42, float& d43, float& d44,
+      float& d45, float& d46, float& d47, float& d48, float& d49, float& d50, float& d51,
+      bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -516,8 +512,8 @@ struct SM90_64x104x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23], d[24],
           d[25], d[26], d[27], d[28], d[29], d[30], d[31], d[32], d[33], d[34], d[35], d[36], d[37],
@@ -532,7 +528,7 @@ struct SM90_64x104x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x112x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(
+  __device__ __forceinline__ static void wgmma(
       uint64_t const& desc_a, uint64_t const& desc_b, float& d00, float& d01, float& d02,
       float& d03, float& d04, float& d05, float& d06, float& d07, float& d08, float& d09,
       float& d10, float& d11, float& d12, float& d13, float& d14, float& d15, float& d16,
@@ -568,8 +564,8 @@ struct SM90_64x112x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23], d[24],
           d[25], d[26], d[27], d[28], d[29], d[30], d[31], d[32], d[33], d[34], d[35], d[36], d[37],
@@ -584,19 +580,17 @@ struct SM90_64x112x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x120x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float& d00,
-                               float& d01, float& d02, float& d03, float& d04, float& d05,
-                               float& d06, float& d07, float& d08, float& d09, float& d10,
-                               float& d11, float& d12, float& d13, float& d14, float& d15,
-                               float& d16, float& d17, float& d18, float& d19, float& d20,
-                               float& d21, float& d22, float& d23, float& d24, float& d25,
-                               float& d26, float& d27, float& d28, float& d29, float& d30,
-                               float& d31, float& d32, float& d33, float& d34, float& d35,
-                               float& d36, float& d37, float& d38, float& d39, float& d40,
-                               float& d41, float& d42, float& d43, float& d44, float& d45,
-                               float& d46, float& d47, float& d48, float& d49, float& d50,
-                               float& d51, float& d52, float& d53, float& d54, float& d55,
-                               float& d56, float& d57, float& d58, float& d59, bool scale_d) {
+  __device__ __forceinline__ static void wgmma(
+      uint64_t const& desc_a, uint64_t const& desc_b, float& d00, float& d01, float& d02,
+      float& d03, float& d04, float& d05, float& d06, float& d07, float& d08, float& d09,
+      float& d10, float& d11, float& d12, float& d13, float& d14, float& d15, float& d16,
+      float& d17, float& d18, float& d19, float& d20, float& d21, float& d22, float& d23,
+      float& d24, float& d25, float& d26, float& d27, float& d28, float& d29, float& d30,
+      float& d31, float& d32, float& d33, float& d34, float& d35, float& d36, float& d37,
+      float& d38, float& d39, float& d40, float& d41, float& d42, float& d43, float& d44,
+      float& d45, float& d46, float& d47, float& d48, float& d49, float& d50, float& d51,
+      float& d52, float& d53, float& d54, float& d55, float& d56, float& d57, float& d58,
+      float& d59, bool scale_d) {
     asm volatile(
         "{\n"
         ".reg .pred p;\n"
@@ -625,8 +619,8 @@ struct SM90_64x120x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23], d[24],
           d[25], d[26], d[27], d[28], d[29], d[30], d[31], d[32], d[33], d[34], d[35], d[36], d[37],
@@ -641,7 +635,7 @@ struct SM90_64x120x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x128x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(
+  __device__ __forceinline__ static void wgmma(
       uint64_t const& desc_a, uint64_t const& desc_b, float& d00, float& d01, float& d02,
       float& d03, float& d04, float& d05, float& d06, float& d07, float& d08, float& d09,
       float& d10, float& d11, float& d12, float& d13, float& d14, float& d15, float& d16,
@@ -680,8 +674,8 @@ struct SM90_64x128x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23], d[24],
           d[25], d[26], d[27], d[28], d[29], d[30], d[31], d[32], d[33], d[34], d[35], d[36], d[37],
@@ -697,7 +691,7 @@ struct SM90_64x128x32_F32E4M3E4M3_SS {
 };
 
 struct SM90_64x192x32_F32E4M3E4M3_SS {
-  __device__ static void wgmma(
+  __device__ __forceinline__ static void wgmma(
       uint64_t const& desc_a, uint64_t const& desc_b, float& d00, float& d01, float& d02,
       float& d03, float& d04, float& d05, float& d06, float& d07, float& d08, float& d09,
       float& d10, float& d11, float& d12, float& d13, float& d14, float& d15, float& d16,
@@ -749,8 +743,8 @@ struct SM90_64x192x32_F32E4M3E4M3_SS {
         : "l"(desc_a), "l"(desc_b), "r"(int32_t(scale_d)));
   }
 
-  __device__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b, float* d,
-                               bool scale_d) {
+  __device__ __forceinline__ static void wgmma(uint64_t const& desc_a, uint64_t const& desc_b,
+                                               float* d, bool scale_d) {
     wgmma(desc_a, desc_b, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
           d[12], d[13], d[14], d[15], d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23], d[24],
           d[25], d[26], d[27], d[28], d[29], d[30], d[31], d[32], d[33], d[34], d[35], d[36], d[37],
@@ -813,17 +807,21 @@ struct SM90_U32x4_STSM_T {
   }
 };
 
-__device__ void warpgroup_arrive() { asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory"); }
+__device__ __forceinline__ void warpgroup_arrive() {
+  asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+}
 
-__device__ void warpgroup_commit_batch() {
+__device__ __forceinline__ void warpgroup_commit_batch() {
   asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
 }
 
-__device__ void warpgroup_fence_operand(float& reg) { asm volatile("" : "+f"(reg)::"memory"); }
+__device__ __forceinline__ void warpgroup_fence_operand(float& reg) {
+  asm volatile("" : "+f"(reg)::"memory");
+}
 
 __forceinline__ __device__ uint32_t get_lane_id() {
   uint32_t lane_id;
-  asm("mov.u32 %0, %laneid;" : "=r"(lane_id));
+  asm("mov.u32 %0, %%laneid;" : "=r"(lane_id));
   return lane_id;
 }
 
@@ -862,7 +860,7 @@ __device__ __forceinline__ void st_shared(uint32_t const* ptr, uint32_t val) {
 }
 
 template <int N>
-__device__ void warpgroup_wait() {
+__device__ __forceinline__ void warpgroup_wait() {
   DG_STATIC_ASSERT(N >= 0 and N <= 7, "WGMMA wait: N must be in range [0, 7]");
   asm volatile("wgmma.wait_group.sync.aligned %0;\n" ::"n"(N) : "memory");
 }
@@ -903,9 +901,9 @@ union GmmaDescriptor {
 };
 
 template <class PointerType>
-__device__ GmmaDescriptor make_smem_desc(PointerType smem_ptr, int layout_type,
-                                         int leading_byte_offset = 0,
-                                         int stride_byte_offset = 1024) {
+__device__ __forceinline__ GmmaDescriptor make_smem_desc(PointerType smem_ptr, int layout_type,
+                                                         int leading_byte_offset = 0,
+                                                         int stride_byte_offset = 1024) {
   GmmaDescriptor desc;
   auto uint_ptr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
   desc.bitfield.start_address_ = uint_ptr >> 4;
