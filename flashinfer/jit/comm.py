@@ -476,6 +476,7 @@ def gen_nvlink_one_sided_alltoall_module() -> JitSpec:
         [
             jit_env.FLASHINFER_CSRC_DIR / "nvlink_one_sided_alltoall.cu",
             jit_env.FLASHINFER_CSRC_DIR / "nvlink_one_sided_sentinel.cu",
+            jit_env.FLASHINFER_CSRC_DIR / "nvlink_one_sided_fused_dispatch_finalize.cu",
             nv_internal
             / "tensorrt_llm"
             / "kernels"

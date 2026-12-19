@@ -15,6 +15,92 @@ SYNC_PROTOCOLS = ("auto", "fence", "sentinel")
 # tokens take the sentinel protocol and larger steps the fence protocol.
 AUTO_SENTINEL_MAX_TOKENS = 256
 
+# Fused NVFP4 sentinel dispatch + routing and fused finalize + combine limits.
+FUSED_DISPATCH_SUPPORTED_TOP_K = (4, 6, 8)
+FUSED_DISPATCH_SUPPORTED_TILE_SIZES = (16, 32, 64, 128, 256)
+FUSED_DISPATCH_SUPPORTED_THREADS = (128, 256)
+FUSED_DISPATCH_MAX_LOCAL_EXPERTS = 128
+FUSED_DISPATCH_NUM_BUFFERS = 3
+FUSED_FINALIZE_SUPPORTED_TOP_K = (1, 2, 4, 6, 8)
+FUSED_FINALIZE_SUPPORTED_SOURCE_LANES = (1, 2, 4)
+
+
+def select_fused_dispatch_route_ctas(ep_size: int, override: int = 0) -> int:
+    """Return the cooperative routing CTA count for fused NVFP4 sentinel dispatch.
+
+    The returned count always divides ``ep_size`` so each routing CTA owns an
+    equal stripe of source ranks.
+    """
+    if ep_size <= 0:
+        raise ValueError(f"ep_size must be positive, got {ep_size}")
+    if override < 0:
+        raise ValueError(
+            f"fused_nvfp4_dispatch_route_ctas must be >= 0, got {override}"
+        )
+    if override > 0:
+        if ep_size % override == 0:
+            return int(override)
+        raise ValueError(
+            f"fused_nvfp4_dispatch_route_ctas={override} must divide ep_size={ep_size}"
+        )
+    for cand in (8, 16, 4, 2, 1):
+        if cand <= ep_size and (ep_size % cand) == 0:
+            return cand
+    return 1
+
+
+def select_fused_finalize_source_lanes(
+    ep_size: int,
+    tokens_per_rank: int,
+    hidden_size: int,
+    override: int = 0,
+    max_resident_ctas: int = 1216,
+) -> int:
+    """Select the wave-0 source-lane split for fused finalize + sentinel combine."""
+    if override not in (0, *FUSED_FINALIZE_SUPPORTED_SOURCE_LANES):
+        raise ValueError(
+            "fused_finalize_source_lanes must be 0 or one of "
+            f"{FUSED_FINALIZE_SUPPORTED_SOURCE_LANES}, got {override}"
+        )
+    if tokens_per_rank <= 0 or hidden_size <= 0 or ep_size <= 0:
+        return 1
+    chunks_per_cta = 2 if tokens_per_rank > 64 else 1
+    ctas_per_tok = max(1, (hidden_size // 1024) // chunks_per_cta)
+
+    def _safe(lanes: int) -> int:
+        while lanes > 1 and lanes * ctas_per_tok * tokens_per_rank > max_resident_ctas:
+            lanes //= 2
+        return lanes
+
+    if override > 0:
+        return _safe(int(override))
+    if ep_size <= 4:
+        return 1
+    if ep_size <= 16:
+        return _safe(2)
+    return _safe(4 if tokens_per_rank <= 64 else 1)
+
+
+def assign_fused_dispatch_slots(num_slots: int, count: int) -> tuple[int, ...]:
+    """Assign rotating buffer slots to ``count`` sequential layers.
+
+    Consecutive layers never share a slot, and when ``num_slots >= 3`` and
+    ``count >= 2``, the last layer is also guaranteed to differ from the first
+    layer so consecutive graph replays do not collide at the boundary.
+    """
+    if num_slots <= 0:
+        raise ValueError(f"num_slots must be positive, got {num_slots}")
+    if count <= 0:
+        return ()
+    slots = [i % num_slots for i in range(count)]
+    if count >= 2 and num_slots >= 3 and slots[-1] == slots[0]:
+        prev_slot = slots[-2]
+        slots[-1] = next(
+            s for s in range(num_slots) if s != slots[0] and s != prev_slot
+        )
+    return tuple(slots)
+
+
 # Deprecated fields and what each one does now.
 _DEPRECATED_FIELDS = {
     "cft": "CFT counted writes are not available; cft=True selects "
@@ -121,12 +207,42 @@ class NVLinkOneSidedConfig:
     timeout_sec: int = 300
     enable_pdl: Optional[bool] = None
     sync_protocol: SyncProtocol = field(default="auto", kw_only=True)
+    fused_nvfp4_dispatch: bool = field(default=False, kw_only=True)
+    fused_nvfp4_dispatch_max_tokens: int = field(default=256, kw_only=True)
+    fused_nvfp4_dispatch_route_ctas: int = field(default=0, kw_only=True)
+    fused_nvfp4_dispatch_threads: int = field(default=256, kw_only=True)
+    fused_finalize_source_lanes: int = field(default=0, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.sync_protocol not in SYNC_PROTOCOLS:
             raise ValueError(
                 f"sync_protocol must be one of {SYNC_PROTOCOLS}, "
                 f"got {self.sync_protocol!r}"
+            )
+        if self.fused_nvfp4_dispatch_max_tokens < 0:
+            raise ValueError(
+                "fused_nvfp4_dispatch_max_tokens must be >= 0, "
+                f"got {self.fused_nvfp4_dispatch_max_tokens}"
+            )
+        if self.fused_nvfp4_dispatch_route_ctas < 0:
+            raise ValueError(
+                "fused_nvfp4_dispatch_route_ctas must be >= 0, "
+                f"got {self.fused_nvfp4_dispatch_route_ctas}"
+            )
+        if self.fused_nvfp4_dispatch_threads not in FUSED_DISPATCH_SUPPORTED_THREADS:
+            raise ValueError(
+                "fused_nvfp4_dispatch_threads must be one of "
+                f"{FUSED_DISPATCH_SUPPORTED_THREADS}, "
+                f"got {self.fused_nvfp4_dispatch_threads}"
+            )
+        if self.fused_finalize_source_lanes not in (
+            0,
+            *FUSED_FINALIZE_SUPPORTED_SOURCE_LANES,
+        ):
+            raise ValueError(
+                "fused_finalize_source_lanes must be 0 or one of "
+                f"{FUSED_FINALIZE_SUPPORTED_SOURCE_LANES}, "
+                f"got {self.fused_finalize_source_lanes}"
             )
         for name, note in _DEPRECATED_FIELDS.items():
             if getattr(self, name) is not None:
