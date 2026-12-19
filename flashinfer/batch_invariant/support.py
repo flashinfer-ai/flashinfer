@@ -73,13 +73,22 @@ def _arch_names(archs: Iterable[Tuple[int, int]]) -> str:
 
 def is_supported_device(device: torch.device, archs: Iterable[Tuple[int, int]]) -> bool:
     """Whether ``device`` is a CUDA device of one of the compute capabilities ``archs`` that the installed CuTe DSL can
-    target. Each class states its own ``archs``."""
+    target. Each class states its own ``archs``. Cached per ``(device, archs)``."""
     if device.type != "cuda":
         return False
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return _is_supported_device_cached(device, tuple(archs))
+
+
+@functools.lru_cache(maxsize=None)
+def _is_supported_device_cached(
+    device: torch.device, archs: Tuple[Tuple[int, int], ...]
+) -> bool:
     from ..utils import get_compute_capability
 
     cc = get_compute_capability(device)
-    if cc not in tuple(archs):
+    if cc not in archs:
         return False
     from ..cute_dsl.availability import (
         is_cute_dsl_arch_supported,
