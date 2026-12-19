@@ -90,7 +90,7 @@ struct constants {
   // Repeat the compact activation tile across the physical M64 operand.
   static constexpr int X_SDBO = BM == 8 ? 0 : 64;
   static constexpr int BK2 = BK;
-  static constexpr int X_BLOCK_SIZE = std::min(LOCAL_M, 16);
+  static constexpr int X_BLOCK_SIZE = BM <= 64 ? 8 : 16;
   static_assert(LOCAL_M % X_BLOCK_SIZE == 0);
   static constexpr int TMA_TILES_DOWN = BK2 / 64;
   static constexpr int TILE_COLS_UP = MMA_N_UP / CTA_GROUP;
@@ -307,6 +307,11 @@ __device__ __forceinline__ void fused_moe_bf16_wgmma_up_down_acc_body(
     while (is_valid) {
       // The host grid is an upper bound; cancelled padding CTAs have no token tile.
       const int current_block = local_block;
+      // Sorted routes precede padding. A padded ninth row lets a BM64 tile
+      // use two gather4 loads without changing the routing or MMA layout.
+      const bool compact = C::BM == 64 && sorted_token_ids[current_block * C::BM + 8] >= M * top_k;
+      const bool gather = has_gather && (!compact || gather_idx < 2);
+      const int x_elems = compact ? 8 * C::BK : C::XS;
       // Fallback M128 halves share the expert entry of one routed M256 tile.
       const int exp_idx = expert_ids[current_block * C::BM / C::ROUTING_BM];
 
@@ -329,19 +334,19 @@ __device__ __forceinline__ void fused_moe_bf16_wgmma_up_down_acc_body(
           const bool load_x = !reuse_x || load_stage >= C::STAGES;
 
           // Idle warps can miss a phase when the pipeline advances without them.
-          if (producer_wid == 0 || (load_x && has_gather))
+          if (producer_wid == 0 || (load_x && gather))
             wait<C::CLUSTERS>(bar + C::STAGES + smem_stage, p);
 
           if (producer_wid == 0 && elect_sync()) {
             if (group_rank == 0)
               expect_bytes(bar + smem_stage,
-                           C::CTA_GROUP * (C::WS + (load_x ? C::XS : 0)) * sizeof(bf16));
+                           C::CTA_GROUP * (C::WS + (load_x ? x_elems : 0)) * sizeof(bf16));
             load_async_4d<C::CTA_GROUP, C::EVICT_WEIGHTS>(
                 s.w + smem_stage * C::WS, &tensor_map_w, bar + smem_stage, 0,
                 n_off + group_rank * C::TILE_COLS_UP, off / 64, exp_idx);
           }
 
-          if (load_x && has_gather) {
+          if (load_x && gather) {
             int idx = gather_idx;
             bf16* dst = s.x + x_cursor.stage * C::XS + idx * 4 * C::BK;
             load_async_2d_gather4<C::CLUSTERS, C::CTA_GROUP>(dst, &tensor_map_x, bar + smem_stage,
@@ -554,6 +559,9 @@ __device__ __forceinline__ void fused_moe_bf16_wgmma_up_down_acc_body(
 
       const int epilogue_wid = (epilogue_tid / 32) % 4;
       const int epilogue_wgid = epilogue_tid / 128;
+      // Only warp zero of each warpgroup owns live rows on compact tiles.
+      // All warps still participate in the pipeline barriers.
+      const bool skip_rows = C::BM == 64 && epilogue_wid != 0 && local_token_ids[8] >= M * top_k;
       const int epilogue_row_base =
           (C::SPLIT_N_TMEM ? epilogue_wid % 2 : epilogue_wid) * C::EP_ROWS_PER_WARP;
       const int epilogue_col_base = C::SPLIT_N_TMEM ? (epilogue_wid / 2) * C::EP_COLS_PER_WARP : 0;
@@ -587,6 +595,7 @@ __device__ __forceinline__ void fused_moe_bf16_wgmma_up_down_acc_body(
         float acc[up_cols_per_load / 2];
         for (int row_off_tmem = 0; row_off_tmem < C::EP_ROWS_PER_WARP; row_off_tmem += 16) {
           // Warp groups share the TMEM rows and consume disjoint columns.
+          if (skip_rows) break;
           const int token = token_dst[row_off_tmem / 16];
           for (int tn = epilogue_wgid * up_cols_per_load; tn < C::EP_COLS_PER_WARP;
                tn += C::EPILOGUE_WARPGROUPS * up_cols_per_load) {
@@ -651,6 +660,10 @@ __device__ __forceinline__ void fused_moe_bf16_wgmma_up_down_acc_body(
         float acc[values_per_read];
         nv_bfloat162 tile_res[values_per_read / 2];
         for (int row_off = 0; row_off < C::EP_ROWS_PER_WARP; row_off += 16) {
+          if (skip_rows) {
+            arrive_mma_leader<C::CTA_GROUP>(e_to_c_bar + epilogue_stage, cta_rank);
+            break;
+          }
           const int token = token_dst[row_off / 16];
           const int tile_col = compute_stage * C::BN2 + epilogue_col_base;
           if constexpr (!C::RED_STORE) {

@@ -1,3 +1,4 @@
+import math
 from dataclasses import asdict
 from functools import partial
 from typing import ClassVar
@@ -8,7 +9,7 @@ import torch
 
 from ....autotuner import DynamicTensorSpec, TuningConfig, is_in_profile_measurement
 from ....tllm_utils import delay_kernel
-from ....utils import resolve_enable_pdl
+from ....utils import ceil_div, get_device_sm_count, resolve_enable_pdl
 from ...api import (
     ClampedReLU2,
     ColonelsBf16Config,
@@ -36,14 +37,16 @@ def _tuning_logits(shape, dtype, device, *, source):
     ):
         return source
 
-    # Vary the share of variance due to common expert preferences from
-    # nearly independent to nearly identical routes within one timed batch.
+    # Draw expert popularity once per batch. Exponential weights normalized
+    # across experts follow Dirichlet(1). Independent Gumbel noise per token
+    # gives weighted top-k sampling without replacement.
     generator = torch.Generator(device=device).manual_seed(0)
-    noise = torch.randn(shape, device=device, dtype=torch.float32, generator=generator)
-    bias = torch.randn(experts, device=device, dtype=torch.float32, generator=generator)
-    order = torch.randperm(tokens, device=device, generator=generator)
-    share = (order.float().unsqueeze(1) + 0.5) / tokens
-    return noise.mul_((1 - share).sqrt()).addcmul_(bias, share.sqrt()).to(dtype)
+    popularity = torch.empty(experts, device=device, dtype=torch.float32)
+    noise = torch.empty(shape, device=device, dtype=torch.float32)
+    popularity.exponential_(generator=generator)
+    noise.exponential_(generator=generator)
+    # The log ratio is logistic. Keep unit variance for biased routing.
+    return (popularity / noise).log_().mul_(math.sqrt(3) / math.pi).to(dtype)
 
 
 class _Inputs(list):
@@ -361,9 +364,13 @@ class ColonelsRunner(MoERunner):
         if act.routing_input_mode == RoutingInputMode.FromLogits:
             # Consecutive layers read different expert weights during decode.
             tuning.use_cold_l2_cache = True
-            tuning.tensor_initializers = (
-                (2, partial(_tuning_logits, source=routing_input)),
-            )
+
+            # Profiles are deep-copied. A closure preserves the identity of
+            # real logits without cloning the source for every bucket.
+            def init_logits(shape, dtype, device):
+                return _tuning_logits(shape, dtype, device, source=routing_input)
+
+            tuning.tensor_initializers = ((2, init_logits),)
         else:
             tuning.inputs_pre_hook = partial(
                 self._prepare_tuning_inputs,
@@ -504,13 +511,44 @@ class ColonelsRunner(MoERunner):
             )
         )
 
+    def _tuning_candidates(self, num_tokens, hidden_size):
+        candidates = self._candidate_tactics(num_tokens, hidden_size)
+        # Four-CTA GMEM can win on large prefills even across multiple waves.
+        if (
+            not self.automatic_tactics
+            or num_tokens > 256
+            or get_device_sm_count(self.device) != 152
+        ):
+            return list(candidates)
+
+        routes = num_tokens * self.config.routing.top_k
+        active = min(self.local_experts, routes)
+
+        def max_tiles(bm):
+            # The first route opens a tile. Each additional tile costs BM
+            # routes, with at most one route per token to any expert.
+            extra = min((routes - active) // bm, active * ((num_tokens - 1) // bm))
+            return active + extra + self.shared_experts * ceil_div(num_tokens, bm)
+
+        # On a 152-SM GB300, cluster placement limits four-CTA GMEM to 36
+        # tiles per wave. Keep it when even one CTA per tile could spill.
+        return [
+            t
+            for t in candidates
+            if not (
+                t.variant == "bf16_sm100_gmem_persistent"
+                and t.clusters == 4
+                and 36 < max_tiles(t.block_m) <= 152
+            )
+        ]
+
     def get_valid_tactics(self, inputs, profile):
         self._require_built()
         key = (*inputs[1].shape, inputs[2].dtype != torch.int32)
         if key not in self._valid:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Warm Colonels before CUDA graph capture")
-            candidates = list(self._candidate_tactics(*inputs[1].shape))
+            candidates = self._tuning_candidates(*inputs[1].shape)
             if key[0]:
                 self.runtime.precompile_kernels(candidates, self.kind, self.arch)
             self._valid[key] = [

@@ -82,10 +82,9 @@ __global__ __launch_bounds__((WARPS + 1) * 32, 1) void up_activation(
   cuda::ptx::fence_proxy_async(cuda::ptx::space_shared);
   __syncthreads();
 
-  // DOWN prefetches by expert ID before waiting for UP. Finish waiting for
-  // routing before signaling DOWN, even for masked routes.
   cudaGridDependencySynchronize();
-  cudaTriggerProgrammaticLaunchCompletion();
+  // If all K tiles fit, there is no first refill.
+  if (K <= BK * STAGES) cudaTriggerProgrammaticLaunchCompletion();
   // DOWN waits for all UP blocks. Clear before any exits, even for fully masked rows.
   if (out_to_clear) {
     const size_t block = size_t(blockIdx.y) * gridDim.x + blockIdx.x;
@@ -110,7 +109,11 @@ __global__ __launch_bounds__((WARPS + 1) * 32, 1) void up_activation(
       const uint64_t tma_policy = tma_cache_policy(weight_eviction);
       for (int tile = 0; tile < tiles; ++tile) {
         const int stage = tile % STAGES;
-        if (tile >= STAGES) wait(empty + stage, ((tile / STAGES) - 1) & 1);
+        if (tile >= STAGES) {
+          wait(empty + stage, ((tile / STAGES) - 1) & 1);
+          // Release DOWN when the first UP stage is available for reuse.
+          if (tile == STAGES) cudaTriggerProgrammaticLaunchCompletion();
+        }
         unsigned char* stage_weights_ptr = storage + stage * (BN * BK * sizeof(bf16));
         stage_weights<BN, BK, BLOCKED_WEIGHTS>(stage_weights_ptr, &tensor_map_w13, full + stage,
                                                block_row, tile, expert, tma_policy);
