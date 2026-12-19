@@ -23,7 +23,7 @@ import torch
 
 from .api_logging import flashinfer_api
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
-from .jit.sampling import gen_sampling_module
+from .jit.sampling import gen_cluster_top_p_sampling_module, gen_sampling_module
 from .topk import _get_row_states_buffer
 from ._top_p_renorm_specialized import (
     top_p_renorm_probs_specialized as _top_p_renorm_probs_specialized,
@@ -3320,3 +3320,250 @@ def softcap_sampling_from_logits(
     if rows:
         launch.run(logits, temperature, seed, float(softcap), *out)
     return tuple(out)
+
+
+CLUSTER_TOP_P_MAX_VOCAB = 8 * 1024 * 32  # 262144
+CLUSTER_TOP_P_MAX_ROWS = 65535
+CLUSTER_TOP_P_STATE_SLOTS = 4
+
+_CLUSTER_TOP_P_STATES: dict[int, torch.Tensor] = {}
+_cluster_top_p_state_lock = Lock()
+
+
+def _get_cluster_top_p_state(device: torch.device) -> torch.Tensor:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    with _cluster_top_p_state_lock:
+        state = _CLUSTER_TOP_P_STATES.get(index)
+        if state is not None:
+            return state
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "cluster_top_p_sampling_from_logits requires a preallocated "
+                "state tensor or a prior eager call before CUDA graph capture"
+            )
+        state = torch.zeros(
+            (CLUSTER_TOP_P_STATE_SLOTS,), dtype=torch.int64, device=device
+        )
+        _CLUSTER_TOP_P_STATES[index] = state
+        return state
+
+
+@functools.cache
+def _cluster_top_p_capability(device_index: int) -> Tuple[int, int]:
+    return torch.cuda.get_device_capability(device_index)
+
+
+def _validate_per_request_fp32(
+    tensor: torch.Tensor,
+    name: str,
+    device: torch.device,
+    expected_bs: Optional[int] = None,
+) -> int:
+    if not tensor.is_cuda or tensor.device != device:
+        raise ValueError(f"{name} must be a CUDA tensor on the same device")
+    if tensor.dtype != torch.float32:
+        raise ValueError(f"{name} must have dtype float32, got {tensor.dtype}")
+    if not (tensor.dim() == 1 or (tensor.dim() == 2 and tensor.shape[1] == 1)):
+        raise ValueError(
+            f"{name} must have shape (batch_size,) or (batch_size, 1), "
+            f"got {tuple(tensor.shape)}"
+        )
+    if expected_bs is not None and tensor.shape[0] != expected_bs:
+        raise ValueError(
+            f"{name} batch_size ({tensor.shape[0]}) must match temperatures "
+            f"({expected_bs})"
+        )
+    return tensor.shape[0]
+
+
+def _to_signed_int64(seed: int) -> int:
+    masked = int(seed) & ((1 << 64) - 1)
+    return masked - (1 << 64) if masked >= (1 << 63) else masked
+
+
+@functools.cache
+def get_cluster_top_p_sampling_module():
+    module = gen_cluster_top_p_sampling_module().build_and_load()
+
+    @register_custom_op(
+        "flashinfer::cluster_top_p_sampling_from_logits",
+        mutates_args=("tokens", "maybe_argmax", "state"),
+    )
+    def _cluster_top_p_sampling_from_logits(
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        maybe_top_ps: Optional[torch.Tensor],
+        tokens: torch.Tensor,
+        maybe_argmax: Optional[torch.Tensor],
+        state: torch.Tensor,
+        group_size: int,
+        seed: int,
+        enable_pdl: bool,
+    ) -> None:
+        module.cluster_top_p_sampling_from_logits(
+            logits,
+            temperatures,
+            maybe_top_ps,
+            tokens,
+            maybe_argmax,
+            state,
+            group_size,
+            seed,
+            enable_pdl,
+        )
+
+    @register_fake_op("flashinfer::cluster_top_p_sampling_from_logits")
+    def _fake_cluster_top_p_sampling_from_logits(
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+        maybe_top_ps: Optional[torch.Tensor],
+        tokens: torch.Tensor,
+        maybe_argmax: Optional[torch.Tensor],
+        state: torch.Tensor,
+        group_size: int,
+        seed: int,
+        enable_pdl: bool,
+    ) -> None:
+        return None
+
+    return SimpleNamespace(
+        cluster_top_p_sampling_from_logits=_cluster_top_p_sampling_from_logits,
+    )
+
+
+@flashinfer_api
+def cluster_top_p_sampling_from_logits(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ps: Optional[torch.Tensor] = None,
+    *,
+    group_size: int = 1,
+    seed: int = 0,
+    state: Optional[torch.Tensor] = None,
+    return_argmax: bool = False,
+    enable_pdl: Optional[bool] = None,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    r"""Deterministic 8-CTA thread-block-cluster top-p sampling from FP32 logits.
+
+    Samples one token per row from ``top_p(softmax(logits / temperatures))`` in a
+    single SM90+ cluster kernel using fixed-order DSMEM reductions and Philox4x32-10
+    coins keyed by ``seed`` and a persistent device step counter. Because every
+    reduction and inverse-CDF scan follows a fixed ``(cta, thread, item)`` order,
+    identical inputs and state produce bitwise-identical outputs across devices or
+    tensor-parallel ranks, both eagerly and under CUDA-graph replay.
+
+    Parameters
+    ----------
+    logits : torch.Tensor
+        CUDA FP32 tensor of shape ``(rows, vocab_size)`` with unit last-dimension
+        stride, ``1 <= vocab_size <= 262144``, and ``rows <= 65535``.
+    temperatures : torch.Tensor
+        CUDA FP32 tensor of shape ``(batch_size,)`` or ``(batch_size, 1)`` on the
+        same device as ``logits``, where ``rows == batch_size * group_size``.
+    top_ps : Optional[torch.Tensor]
+        Optional CUDA FP32 tensor of shape ``(batch_size,)`` or ``(batch_size, 1)``
+        on the same device as ``logits``. When ``None``, ``top_p = 1.0`` on every
+        row.
+    group_size : int
+        Number of consecutive rows sharing each request's temperature and ``top_p``
+        (``request = row // group_size``). Defaults to ``1``; set to ``num_draft``
+        for speculative-decoding verification chains.
+    seed : int
+        64-bit Philox key. Defaults to ``0``.
+    state : Optional[torch.Tensor]
+        Optional persistent contiguous CUDA ``int64`` tensor of length at least 4
+        holding ``[step, arrive, multi_round_rows, capped_rows]`` (zero-initialized
+        before first use). When ``None``, a per-device persistent buffer is used.
+    return_argmax : bool
+        When ``True``, also return the raw-logit ``argmax`` (``torch.argmax`` tie
+        and NaN order) for each row.
+    enable_pdl : Optional[bool]
+        Whether to enable Programmatic Dependent Launch (PDL). Defaults to
+        ``device_support_pdl(logits.device)``.
+
+    Returns
+    -------
+    torch.Tensor or Tuple[torch.Tensor, torch.Tensor]
+        ``tokens`` of shape ``(rows,)`` (``int32``) when ``return_argmax=False``,
+        or ``(tokens, argmax)`` when ``return_argmax=True``.
+    """
+    if not logits.is_cuda:
+        raise ValueError(f"logits must be a CUDA tensor, got device={logits.device}")
+    if logits.dim() != 2:
+        raise ValueError(f"logits must be 2D, got shape={tuple(logits.shape)}")
+    if logits.dtype != torch.float32:
+        raise ValueError(f"logits must have dtype float32, got {logits.dtype}")
+    if logits.stride(-1) != 1:
+        raise ValueError(
+            f"logits last dimension must have stride 1, got {logits.stride(-1)}"
+        )
+
+    rows, vocab = logits.shape
+    if vocab <= 0 or vocab > CLUSTER_TOP_P_MAX_VOCAB:
+        raise ValueError(
+            f"vocab size must be in [1, {CLUSTER_TOP_P_MAX_VOCAB}], got {vocab}"
+        )
+    if rows > CLUSTER_TOP_P_MAX_ROWS:
+        raise ValueError(f"rows must be <= {CLUSTER_TOP_P_MAX_ROWS}, got {rows}")
+    if group_size <= 0:
+        raise ValueError(f"group_size must be positive, got {group_size}")
+
+    bs = _validate_per_request_fp32(temperatures, "temperatures", logits.device)
+    if bs * group_size != rows:
+        raise ValueError(
+            f"logits rows ({rows}) must equal temperatures batch_size ({bs}) * "
+            f"group_size ({group_size})"
+        )
+
+    if top_ps is not None:
+        _validate_per_request_fp32(top_ps, "top_ps", logits.device, expected_bs=bs)
+
+    if state is not None:
+        if not state.is_cuda or state.device != logits.device:
+            raise ValueError("state must be a CUDA tensor on the same device")
+        if state.dtype != torch.int64:
+            raise ValueError(f"state must have dtype int64, got {state.dtype}")
+        if state.dim() != 1 or not state.is_contiguous():
+            raise ValueError("state must be a contiguous 1D tensor")
+        if state.numel() < CLUSTER_TOP_P_STATE_SLOTS:
+            raise ValueError(
+                f"state must have at least {CLUSTER_TOP_P_STATE_SLOTS} elements, "
+                f"got {state.numel()}"
+            )
+
+    device_index = logits.device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    major, minor = _cluster_top_p_capability(device_index)
+    if major < 9:
+        raise RuntimeError(
+            "cluster_top_p_sampling_from_logits requires compute capability >= 9.0 "
+            f"(SM90+ thread-block clusters), got SM{major}{minor}"
+        )
+
+    tokens = torch.empty((rows,), dtype=torch.int32, device=logits.device)
+    argmax = (
+        torch.empty((rows,), dtype=torch.int32, device=logits.device)
+        if return_argmax
+        else None
+    )
+    if rows == 0:
+        return (tokens, argmax) if return_argmax else tokens
+
+    if state is None:
+        state = _get_cluster_top_p_state(logits.device)
+    if enable_pdl is None:
+        enable_pdl = device_support_pdl(logits.device)
+
+    get_cluster_top_p_sampling_module().cluster_top_p_sampling_from_logits(
+        logits,
+        temperatures,
+        top_ps,
+        tokens,
+        argmax,
+        state,
+        group_size,
+        _to_signed_int64(seed),
+        bool(enable_pdl),
+    )
+    return (tokens, argmax) if return_argmax else tokens
