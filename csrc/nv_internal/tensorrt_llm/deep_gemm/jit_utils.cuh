@@ -91,43 +91,9 @@ inline std::string gemm_type_to_string(deep_gemm::GemmType gemm_type) {
 
 inline int div_up(int a, int b) { return (a + b - 1) / b; }
 
-inline int get_smem_size(int num_stages, int k, int block_m, int block_n, int block_k = 128,
+inline int get_smem_size(int num_stages, int /*k*/, int block_m, int block_n, int block_k = 128,
                          bool swap_ab = false) {
-  if (!swap_ab) {
-    int smem_d = block_m * block_n * 2;
-    int smem_a_per_stage = block_m * block_k;
-    int smem_scales_a_per_stage = block_m * 4;
-    int smem_b_per_stage = block_n * block_k;
-    int smem_scales_b = div_up(k, block_k) * 4;
-    int smem_barrier = num_stages * 8 * 2;
-
-    int smem_size = 0;
-    smem_size += smem_d;
-    smem_size += num_stages * smem_a_per_stage;
-    smem_size += num_stages * smem_scales_a_per_stage;
-    smem_size += num_stages * smem_b_per_stage;
-    smem_size += div_up(smem_scales_b * (block_k % block_n == 0 ? 1 : 2), 8) * 8;
-    smem_size += smem_barrier;
-
-    return smem_size;
-  } else {
-    int smem_d = block_n * block_m * 2;
-    int smem_a_per_stage = block_m * block_k;              // weight
-    int smem_scales_a_per_stage = div_up(k, block_k) * 4;  // weight scales
-    int smem_b_per_stage = block_n * block_k;              // act
-    int smem_scales_b = div_up(block_n * 4, 128) * 128;    // act scales,tma 128B alignment
-    int smem_barrier = num_stages * 8 * 2;
-
-    int smem_size = 0;
-    smem_size += smem_d;
-    smem_size += num_stages * smem_a_per_stage;
-    smem_size += num_stages * smem_scales_b;
-    smem_size += num_stages * smem_b_per_stage;
-    smem_size += div_up(smem_scales_a_per_stage, 8) * 8;
-    smem_size += smem_barrier;
-
-    return smem_size;
-  }
+  return GemmSmemLayout(num_stages, block_m, block_n, block_k, swap_ab).size();
 }
 
 inline bool is_tma_multicast_legal(int n, int block_n, int num_tma_multicast, int num_sms) {
@@ -146,7 +112,9 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
 
   // Candidate block sizes for N dimension
   std::vector<int> block_ns;
-  for (int i = 16; i <= 128; i += 8) {
+  int const max_block_n =
+      (swap_ab && num_device_sms == 78 && num_groups > 1 && shape_n > 64) ? 64 : 128;
+  for (int i = 16; i <= max_block_n; i += 8) {
     block_ns.push_back(i);
   }
 
@@ -196,10 +164,9 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
   // Find best number of stages
   int best_num_stages = 0;
   int best_smem_size = 0;
-  constexpr int sm90_capacity = 232448;
 
   std::vector<int> stage_candidates;
-  if (128 % best_block_n != 0) {
+  if (!swap_ab && 128 % best_block_n != 0) {
     stage_candidates = {6, 5, 4};
   } else {
     stage_candidates = {8, 7, 6, 5, 4};
@@ -207,7 +174,7 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
 
   for (int num_stages : stage_candidates) {
     int smem_size = get_smem_size(num_stages, shape_k, best_block_m, best_block_n, 128, swap_ab);
-    if (smem_size <= sm90_capacity) {
+    if (smem_size <= GemmSmemLayout::kCapacity) {
       best_num_stages = num_stages;
       best_smem_size = smem_size;
       break;

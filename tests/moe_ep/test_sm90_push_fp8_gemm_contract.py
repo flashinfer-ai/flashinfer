@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import shutil
 import subprocess
 import sys
 from importlib import resources as importlib_resources
@@ -119,25 +120,27 @@ def test_private_fp8_jit_checks_exact_caches_before_nvcc() -> None:
     assert "fp8_moe_fc1_fused_jit_cache_ready" in launcher
 
     compiler = _csrc_source("nv_internal/tensorrt_llm/deep_gemm/compiler.cuh")
-    upstream_start = compiler.index(
-        'std::string name = std::string(swapAB ? "gemm_swapAB_" : "gemm_")'
-    )
-    private_start = jit.index(
-        "std::string const name =", jit.index("grouped_kernel_cache_path")
-    )
-    upstream_key = compiler[upstream_start : compiler.index(";", upstream_start) + 1]
-    private_key = jit[private_start : jit.index(";", private_start) + 1]
-
-    def normalize_key(source: str) -> str:
-        return (
-            "".join(source.split())
-            .replace("const", "")
-            .replace("swap_ab", "swapAB")
-            .replace("gemm_type_to_string(gemm_type)", '"GroupedWithOffset"')
-            .replace('+"_"+"GroupedWithOffset"', '+"_GroupedWithOffset"')
+    cache_name = compiler[
+        compiler.index("inline std::string get_kernel_cache_name(") : compiler.index(
+            "inline std::string generateKernel("
         )
+    ]
+    assert 'swapAB ? "gemm_swapAB_" : "gemm_"' in cache_name
+    assert "".join(cache_name.split()).endswith(
+        '+"_v2_"+gemm_type_to_string(gemm_type);}'
+    )
 
-    assert normalize_key(private_key) == normalize_key(upstream_key)
+    def cache_key_args(source: str) -> str:
+        start = source.index("get_kernel_cache_name(")
+        return "".join(source[start : source.index(");", start)].split())
+
+    build = compiler[compiler.index("Runtime* build(") :]
+    grouped_probe = jit[jit.index("grouped_kernel_cache_path(") :]
+    assert cache_key_args(grouped_probe) == cache_key_args(build).replace(
+        "gemm_type", "deep_gemm::GemmType::GroupedWithOffset"
+    ).replace("swapAB", "swap_ab")
+    assert "getCacheDir() / name" in build
+    assert "getCacheDir() / name" in grouped_probe.split("}", 1)[0]
 
     _assert_in_order(
         runner,
@@ -184,7 +187,7 @@ def test_private_fp8_jit_tactic_probe_matches_grouped_dispatch() -> None:
         == normalized_upstream.count("constexpruint32_tblock_k=128;")
         == 1
     )
-    threshold = "m_per_expert_threshold=num_device_sms==78?64:32;"
+    threshold = "m_per_expert_threshold=num_device_sms==78?257:33;"
     assert threshold in normalized_upstream
     assert threshold in normalized_private
     assert "if(expected_m>=m_per_expert_threshold)" in normalized_upstream
@@ -195,6 +198,137 @@ def test_private_fp8_jit_tactic_probe_matches_grouped_dispatch() -> None:
     private_calls = config_calls(private_body)
     assert len(upstream_calls) == len(private_calls) == 2
     assert private_calls == [upstream_calls[1], upstream_calls[0]]
+    assert upstream_calls[1].endswith(",false,true")
+    jit_utils = "".join(
+        _csrc_source("nv_internal/tensorrt_llm/deep_gemm/jit_utils.cuh").split()
+    )
+    assert (
+        "max_block_n=(swap_ab&&num_device_sms==78&&num_groups>1&&shape_n>64)?64:128;"
+        in jit_utils
+    )
+
+
+def test_deep_gemm_jit_register_and_spill_budget(tmp_path: Path) -> None:
+    """Compile the standalone SM90 kernels without requiring a GPU or CUTLASS."""
+    from flashinfer.jit import env as jit_env
+    from flashinfer.jit.cpp_ext import is_cuda_version_at_least
+
+    nvcc = shutil.which("nvcc")
+    if nvcc is None or not is_cuda_version_at_least("12.8"):
+        pytest.skip("requires nvcc 12.8+")
+    include_dir = _PROJECT_ROOT / "csrc" / "nv_internal" / "tensorrt_llm"
+    if not include_dir.is_dir():
+        include_dir = jit_env.FLASHINFER_CSRC_DIR / "nv_internal" / "tensorrt_llm"
+
+    # (SwapAB, M tile, N tile, stages, K). Cover short-K, divisible long-K,
+    # non-divisible long-K, both store buffer counts, and nonuniform weight scales.
+    cases = [
+        (True, 128, 32, 8, 256),
+        (True, 128, 32, 8, 7168),
+        (True, 128, 64, 8, 256),
+        (True, 128, 64, 8, 7168),
+        (True, 128, 80, 7, 7168),
+        (False, 64, 128, 8, 256),
+        (False, 64, 128, 8, 7168),
+        (False, 128, 80, 6, 7168),
+        (False, 128, 112, 6, 640),
+        (False, 128, 128, 5, 256),
+        (False, 128, 128, 5, 7168),
+    ]
+    source = """
+#include <string>
+#include <cuda.h>
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <deep_gemm/nvrtc_cutlass.cuh>
+#include <deep_gemm/fp8_gemm_impl.cuh>
+using namespace deep_gemm;
+__global__ void dummy_kernel() {
+"""
+    for i, (swap, m, n, stages, k) in enumerate(cases):
+        suffix = "SwapAB" if swap else ""
+        kernel = "fp8_gemm_kernel_swapAB" if swap else "fp8_gemm_kernel"
+        shape = f"7168, {k}, {m}, {n}, 128, 32"
+        source += f"""
+  using S{i} = SchedulerSelector{suffix}<GemmType::GroupedWithOffset, {shape}, 1>::type;
+  void* p{i} = (void*)&{kernel}<{shape}, {stages}, 128, 128, 1, S{i},
+                                 GroupedWithOffsetSchedulerInput{suffix}>;
+"""
+    # Also verify Normal (including multicast=2), GroupedContiguous, GroupedMasked, StridedBatched.
+    extra_cases = [
+        ("Normal", False, 128, 128, 1, 5, 7168, 2, "NormalSchedulerInput"),
+        ("Normal", True, 128, 32, 1, 8, 7168, 1, "NormalSchedulerInputSwapAB"),
+        (
+            "GroupedContiguous",
+            False,
+            128,
+            128,
+            32,
+            5,
+            7168,
+            1,
+            "GroupedContiguousSchedulerInput",
+        ),
+        (
+            "GroupedMasked",
+            False,
+            128,
+            128,
+            32,
+            5,
+            7168,
+            1,
+            "GroupedMaskedSchedulerInput",
+        ),
+        (
+            "StridedBatched",
+            False,
+            128,
+            128,
+            8,
+            5,
+            256,
+            1,
+            "StridedBatchedSchedulerInput",
+        ),
+    ]
+    for j, (gtype, swap, m, n, groups, stages, k, mcast, inp) in enumerate(extra_cases):
+        idx = len(cases) + j
+        suffix = "SwapAB" if swap else ""
+        kernel = "fp8_gemm_kernel_swapAB" if swap else "fp8_gemm_kernel"
+        shape = f"7168, {k}, {m}, {n}, 128, {groups}"
+        source += f"""
+  using S{idx} = SchedulerSelector{suffix}<GemmType::{gtype}, {shape}, {mcast}>::type;
+  void* p{idx} = (void*)&{kernel}<{shape}, {stages}, 128, 128, {mcast}, S{idx}, {inp}>;
+"""
+    cu = tmp_path / "kernel.cu"
+    cu.write_text(source + "}\n", encoding="utf-8")
+    result = subprocess.run(
+        [
+            nvcc,
+            "-std=c++17",
+            "--gpu-architecture=sm_90a",
+            "-O3",
+            "-cubin",
+            "--ptxas-options=-allow-expensive-optimizations=true",
+            "--ptxas-options=--register-usage-level=10",
+            "--ptxas-options=-v",
+            f"-I{include_dir}",
+            str(cu),
+            "-o",
+            str(tmp_path / "kernel.cubin"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    log = result.stdout + result.stderr
+    assert result.returncode == 0, log
+    registers = re.findall(r"Used (\d+) registers", log)
+    assert len(registers) >= len(cases) and max(map(int, registers)) <= 232, log
+    assert not re.search(
+        r"\b[1-9]\d* bytes (stack frame|spill stores|spill loads|lmem)", log
+    ), log
 
 
 def test_private_fc1_kernel_requires_its_paired_scheduler() -> None:

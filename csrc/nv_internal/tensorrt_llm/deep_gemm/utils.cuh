@@ -72,3 +72,29 @@ template <typename T>
 __device__ __host__ constexpr T ceil_div(T a, T b) {
   return (a + b - 1) / b;
 }
+
+namespace deep_gemm {
+
+// The host launch and the standalone JIT kernel must agree on every byte of dynamic SMEM.
+struct GemmSmemLayout {
+  static constexpr int kCapacity = 232448;
+  int d_bytes, a_stage_bytes, b_stage_bytes;
+  int scale_bytes, scale_stride_bytes;
+  int stages_and_barriers_bytes, num_d_buffers;
+
+  __host__ __device__ constexpr GemmSmemLayout(int stages, int m, int n, int k, bool swap_ab)
+      : d_bytes(m * n * 2),
+        a_stage_bytes(m * k),
+        b_stage_bytes(n * k),
+        scale_bytes((swap_ab ? n : m) * static_cast<int>(sizeof(float))),
+        scale_stride_bytes(ceil_div(scale_bytes, 128) * 128),
+        stages_and_barriers_bytes(stages *
+                                  (a_stage_bytes + b_stage_bytes + scale_stride_bytes + 2 * 8)),
+        num_d_buffers(2 * d_bytes + stages_and_barriers_bytes <= kCapacity ? 2 : 1) {}
+
+  __host__ __device__ constexpr int size() const {
+    return num_d_buffers * d_bytes + stages_and_barriers_bytes;
+  }
+};
+
+}  // namespace deep_gemm
