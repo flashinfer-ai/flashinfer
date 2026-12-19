@@ -56,6 +56,197 @@ def _get_glibcxx_abi_build_flags() -> List[str]:
     return glibcxx_abi_cflags
 
 
+def _cuda_lib_dirs(cuda_home: str) -> List[str]:
+    """Return existing CUDA library subdirectories under ``cuda_home``.
+
+    System CUDA toolkits ship ``lib64/``, whereas pip CUDA 13 wheels
+    (``nvidia/cu13``) and some conda layouts ship ``lib/`` only.
+    """
+    base = Path(cuda_home)
+    existing: List[str] = []
+    seen_real: set[str] = set()
+    for name in ("lib64", "lib"):
+        candidate = base / name
+        if candidate.is_dir():
+            real = os.path.realpath(candidate)
+            if real not in seen_real:
+                seen_real.add(real)
+                existing.append(name)
+    return existing or ["lib64"]
+
+
+_SAFE_LIB_STEM_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
+_VERSIONED_SO_SUFFIX_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*$")
+_NINJA_CUDA_HOME_RE = re.compile(r"\$\$|\$ |\$\{cuda_home\}|\$cuda_home\b")
+
+
+def _extract_library_search_dirs(
+    ldflags: List[str],
+    cuda_home: str,
+    link_workdir: Optional[Path] = None,
+) -> List[Path]:
+    """Extract effective ``-L`` library search directories from Linux linker flags.
+
+    Relative ``-L`` entries are resolved against ``link_workdir`` (the working
+    directory where Ninja runs the link step) rather than the Python process's
+    current working directory.
+    """
+
+    def _expand_ninja_vars(raw: str) -> str:
+        def _replace(match: re.Match[str]) -> str:
+            token = match.group(0)
+            if token == "$$":
+                return "$"
+            if token == "$ ":
+                return " "
+            return cuda_home
+
+        return _NINJA_CUDA_HOME_RE.sub(_replace, raw)
+
+    def _add_dir(raw: str) -> None:
+        cleaned = raw.lstrip()
+        if not cleaned:
+            return
+        path = Path(_expand_ninja_vars(cleaned))
+        if not path.is_absolute():
+            if link_workdir is None:
+                return
+            path = link_workdir / path
+        dirs.append(path)
+
+    dirs: List[Path] = []
+    i = 0
+    while i < len(ldflags):
+        flag = ldflags[i]
+        if flag in ("-L", "--library-path") and i + 1 < len(ldflags):
+            _add_dir(ldflags[i + 1])
+            i += 2
+            continue
+        if flag.startswith("-L") and len(flag) > 2:
+            _add_dir(flag[2:])
+        elif flag.startswith("--library-path="):
+            _add_dir(flag.removeprefix("--library-path="))
+        elif flag == "-Xlinker" and i + 1 < len(ldflags):
+            arg = ldflags[i + 1]
+            if (
+                arg in ("-L", "--library-path")
+                and i + 3 < len(ldflags)
+                and ldflags[i + 2] == "-Xlinker"
+            ):
+                _add_dir(ldflags[i + 3])
+                i += 4
+                continue
+            if arg.startswith("-L") and len(arg) > 2:
+                _add_dir(arg[2:])
+            elif arg.startswith("--library-path="):
+                _add_dir(arg.removeprefix("--library-path="))
+            i += 2
+            continue
+        elif flag.startswith("-Wl,"):
+            parts = flag[4:].split(",")
+            j = 0
+            while j < len(parts):
+                part = parts[j]
+                if part in ("-L", "--library-path") and j + 1 < len(parts):
+                    _add_dir(parts[j + 1])
+                    j += 2
+                    continue
+                if part.startswith("-L") and len(part) > 2:
+                    _add_dir(part[2:])
+                elif part.startswith("--library-path="):
+                    _add_dir(part.removeprefix("--library-path="))
+                j += 1
+        i += 1
+    return dirs
+
+
+def _resolve_cuda_shared_lib_flag(
+    cuda_home: str,
+    libdirs: List[str],
+    stem: str,
+    search_dirs: Optional[List[Path]] = None,
+) -> str:
+    """Resolve ``-l{stem}`` against ``cuda_home`` for versioned-only pip wheels.
+
+    Pip CUDA wheels often ship only a versioned soname (e.g.
+    ``libcudart.so.13``) without an unversioned ``libcudart.so`` symlink.
+    When an unversioned library (``lib{stem}.so`` or ``lib{stem}.a``) exists
+    in any effective ``-L`` search directory, keep ``-l{stem}`` so the linker's
+    search order (including user-supplied ``-L`` paths) is preserved; otherwise
+    link by exact filename via ``-l:<soname>`` if a versioned shared library is
+    present under ``cuda_home``.
+    """
+    if not _SAFE_LIB_STEM_RE.fullmatch(stem):
+        return f"-l{stem}"
+
+    cuda_dirs = [Path(cuda_home) / name for name in libdirs]
+    effective_dirs = list(dict.fromkeys([*cuda_dirs, *(search_dirs or ())]))
+    for search_dir in effective_dirs:
+        if (search_dir / f"lib{stem}.so").is_file() or (
+            search_dir / f"lib{stem}.a"
+        ).is_file():
+            return f"-l{stem}"
+
+    prefix = f"lib{stem}.so."
+    candidates: List[Path] = []
+    for lib_dir in cuda_dirs:
+        for path in lib_dir.glob(f"{prefix}*"):
+            if (
+                path.is_file()
+                and path.name.startswith(prefix)
+                and _VERSIONED_SO_SUFFIX_RE.fullmatch(path.name.removeprefix(prefix))
+            ):
+                candidates.append(path)
+    if not candidates:
+        return f"-l{stem}"
+    chosen = min(candidates, key=lambda p: (len(p.name), p.name))
+    return f"-l:{chosen.name}"
+
+
+def _resolve_linux_ldflags(
+    ldflags: List[str],
+    cuda_home: str,
+    libdirs: List[str],
+    link_workdir: Optional[Path] = None,
+) -> List[str]:
+    search_dirs = _extract_library_search_dirs(
+        ldflags, cuda_home, link_workdir=link_workdir
+    )
+    resolved_ldflags: List[str] = []
+    i = 0
+    while i < len(ldflags):
+        flag = ldflags[i]
+        if flag in ("-Xlinker", "-L", "--library-path") and i + 1 < len(ldflags):
+            resolved_ldflags.extend((flag, ldflags[i + 1]))
+            i += 2
+            continue
+        if (
+            flag == "-l"
+            and i + 1 < len(ldflags)
+            and ldflags[i + 1]
+            and not ldflags[i + 1].startswith((":", "-"))
+        ):
+            resolved = _resolve_cuda_shared_lib_flag(
+                cuda_home, libdirs, ldflags[i + 1], search_dirs=search_dirs
+            )
+            if resolved == f"-l{ldflags[i + 1]}":
+                resolved_ldflags.extend((flag, ldflags[i + 1]))
+            else:
+                resolved_ldflags.append(resolved)
+            i += 2
+            continue
+        if flag.startswith("-l") and len(flag) > 2 and not flag.startswith("-l:"):
+            resolved_ldflags.append(
+                _resolve_cuda_shared_lib_flag(
+                    cuda_home, libdirs, flag[2:], search_dirs=search_dirs
+                )
+            )
+        else:
+            resolved_ldflags.append(flag)
+        i += 1
+    return resolved_ldflags
+
+
 @functools.cache
 def get_cuda_path() -> str:
     cuda_home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH")
@@ -437,6 +628,7 @@ def generate_ninja_build_for_op(
         for source, flags in (extra_cuda_cflags_by_source or {}).items()
     }
 
+    libdirs: List[str] = []
     if is_windows:
         python_lib_path = os.path.join(sys.base_exec_prefix, "libs")
         tvm_ffi_lib_path = Path(tvm_ffi.__file__).parent / "lib"
@@ -459,10 +651,14 @@ def generate_ninja_build_for_op(
             "torch_python.lib",
         ]
     else:
-        ldflags = [
-            "-shared",
-            "-L$cuda_home/lib64",
-            "-L$cuda_home/lib64/stubs",
+        libdirs = _cuda_lib_dirs(cuda_home)
+        ldflags = ["-shared"]
+        for libdir in libdirs:
+            ldflags.append(f"-L$cuda_home/{libdir}")
+            stubs = Path(cuda_home) / libdir / "stubs"
+            if stubs.is_dir() or not (Path(cuda_home) / libdir).is_dir():
+                ldflags.append(f"-L$cuda_home/{libdir}/stubs")
+        ldflags += [
             "-lcudart",
             "-lcuda",
         ]
@@ -480,6 +676,12 @@ def generate_ninja_build_for_op(
         else:
             ldflags += extra_ldflags
 
+    output_dir = jit_env.FLASHINFER_JIT_DIR / name
+    if not is_windows:
+        ldflags = _resolve_linux_ldflags(
+            ldflags, cuda_home, libdirs, link_workdir=output_dir
+        )
+
     cxx = os.environ.get("CXX", "c++")
     nvcc = os.environ.get("FLASHINFER_NVCC", "$cuda_home/bin/nvcc")
     if is_windows:
@@ -487,7 +689,6 @@ def generate_ninja_build_for_op(
     # Compiler launchers (e.g., sccache, ccache) — empty string when unset
     cxx_launcher = os.environ.get("FLASHINFER_CXX_LAUNCHER", "")
     nvcc_launcher = os.environ.get("FLASHINFER_NVCC_LAUNCHER", "")
-    output_dir = jit_env.FLASHINFER_JIT_DIR / name
 
     if is_windows:
         link_rsp = str((output_dir / "link.rsp").resolve()).replace(":\\", "$:\\")
