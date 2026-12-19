@@ -47,9 +47,11 @@ constexpr __host__ __device__ __forceinline__ uint32_t upcast_size() {
 template <SwizzleMode swizzle_mode, uint32_t stride>
 __device__ __forceinline__ uint32_t get_permuted_offset(uint32_t i, uint32_t j) {
   if constexpr (swizzle_mode == SwizzleMode::k128B) {
+    static_assert(stride % 8 == 0, "k128B swizzle requires stride divisible by 8");
     return i * stride + (j ^ (i % 8));
   } else {
     // swizzle_mode == SwizzleMode::k64B
+    static_assert(stride == 4, "k64B swizzle requires stride == 4");
     return i * stride + (j ^ ((i / 2) % 4));
   }
 }
@@ -74,6 +76,7 @@ struct smem_t {
   template <uint32_t stride>
   static __device__ __forceinline__ uint32_t get_permuted_offset(uint32_t i, uint32_t j) {
     if constexpr (swizzle_mode == SwizzleMode::k128B) {
+      static_assert(stride % 8 == 0, "k128B swizzle requires stride divisible by 8");
       return i * stride + (j ^ (i % 8));
     } else {
       // swizzle_mode == SwizzleMode::k64B
