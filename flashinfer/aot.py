@@ -586,6 +586,13 @@ XQA_EXTRA_HEAD_DIM_GROUP_RATIOS: Tuple[Tuple[int, int], ...] = (
 XQA_SPEC_DEC_HEAD_DIM_GROUP_RATIOS: Tuple[Tuple[int, int], ...] = ((256, 6),)
 XQA_SPEC_DEC_Q_SEQ_LENS: Tuple[int, ...] = (2, 3, 4)
 XQA_SPEC_DEC_PAGE_SIZES: Tuple[int, ...] = (16, 32, 64)
+# NVFP4 KV cache (uint8, SM12x only at runtime) for the common head_dim 128 / 256
+# GQA shapes, decode plus the spec-decode widths above.
+XQA_NVFP4_KV_HEAD_DIM_GROUP_RATIOS: Tuple[Tuple[int, int], ...] = (
+    (128, 4),
+    (128, 8),
+    (256, 6),
+)
 
 
 def gen_xqa(
@@ -1562,6 +1569,29 @@ def gen_all_modules(
                         output_dtype=torch.bfloat16,
                         q_seq_len=q_seq_len,
                         use_ragged_q=use_ragged_q,
+                    )
+                )
+
+        if has_sm120 or has_sm121:
+            for (
+                (xqa_head_size, xqa_head_grp_size),
+                token_per_page,
+                q_seq_len,
+            ) in product(
+                XQA_NVFP4_KV_HEAD_DIM_GROUP_RATIOS,
+                XQA_SPEC_DEC_PAGE_SIZES,
+                (1,) + XQA_SPEC_DEC_Q_SEQ_LENS,
+            ):
+                jit_specs.append(
+                    gen_xqa_module(
+                        input_dtype=torch.bfloat16,
+                        kv_cache_dtype=torch.uint8,
+                        page_size=token_per_page,
+                        head_dim=xqa_head_size,
+                        head_group_ratio=xqa_head_grp_size,
+                        use_sliding_window=False,
+                        output_dtype=torch.bfloat16,
+                        q_seq_len=q_seq_len,
                     )
                 )
 

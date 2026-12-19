@@ -17,6 +17,7 @@ limitations under the License.
 from types import SimpleNamespace
 
 import pytest
+import torch
 from packaging.version import Version
 
 # SM100-named modules that SM103 loads at runtime, so a jit-cache built only for
@@ -334,6 +335,9 @@ def _xqa_stub(*args, q_seq_len=1, use_ragged_q=False, **kwargs):
     )
     a = {**dict(zip(names[: len(args)], args, strict=True)), **kwargs}
     name = f"xqa:{a['head_dim']}:{a['head_group_ratio']}:{a['use_sliding_window']}"
+    if a["kv_cache_dtype"] is torch.uint8:
+        name += f":nvfp4:q{q_seq_len}:p{a['page_size']}"
+        return SimpleNamespace(name=name)
     if q_seq_len > 1:
         name += f":q{q_seq_len}:p{a['page_size']}"
     return SimpleNamespace(name=name)
@@ -365,6 +369,18 @@ def test_xqa_extra_head_group_ratios(monkeypatch, arch, expected):
         assert spec_dec <= registered
     else:
         assert not spec_dec & registered
+    nvfp4 = {
+        f"xqa:{hd}:{r}:False:nvfp4:q{q}:p{p}"
+        for hd, r in aot.XQA_NVFP4_KV_HEAD_DIM_GROUP_RATIOS
+        for q in (1, 2, 3, 4)
+        for p in (16, 32, 64)
+    }
+    assert "xqa:128:4:False:nvfp4:q4:p64" in nvfp4
+    # NVFP4 KV runs only on SM12x.
+    if arch in ("sm120", "sm121"):
+        assert nvfp4 <= registered
+    else:
+        assert not nvfp4 & registered
     # The 1/2/4/8 product is unchanged.
     assert "xqa:256:8:False" in registered
 
