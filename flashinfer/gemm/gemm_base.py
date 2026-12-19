@@ -4553,6 +4553,10 @@ def _create_cutlass_fp4_gemm_module(
 
     def cutlass_fp4_gemm_runner():
         class CutlassFp4GemmRunner(TunableRunner):
+            def can_batch_cache_lookups(self) -> bool:
+                # Filtering may lazily populate the stream-K tactic set.
+                return not _stream_k_disabled()
+
             def __init__(self):
                 self._fp4_gemm_runner = module.fp4_gemm
                 # validate_tactic runs on every cache hit; count the configs once.
