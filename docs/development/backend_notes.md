@@ -46,6 +46,25 @@ Validate dispatch changes during CUDA graph replay. Indexed forward is not
 bitwise repeatable because index compaction can change accumulation order.
 On cuDNN Frontend 1.32, cover the bitmap boundary at 512/513 tokens.
 
+## BF16 SiTU MoE
+
+The pinned TRTLLM-Gen package has no fused BF16 SiTU cubins. BF16 SiTU uses
+an explicit input permutation, an unfused FC1, a separate activation, and FC2. FC1 keeps the existing
+shuffled, interleaved `[up0, gate0, up1, gate1, ...]` weight format. Its output
+is rounded to BF16 before SiTU; Prims-TS instead applies SiTU to the FP32
+accumulator in the fused epilogue, so the two paths need not be bitwise equal.
+
+The native FC1 tensor owns a contiguous slab with `3 * intermediate_size + hidden_size`
+elements per allocated padded row: `2 * I` for raw FC1, then `I` for activation and `H` for permuted input.
+The activation pointer aliases the final third of that allocation. Both ordinary
+launches and prepared DA bodies retain the same tensor; the four-tensor BF16
+DA ABI is unchanged. This increases FC1 storage from `I` to `3 * I + H` compared
+with a fused BF16 activation. FC2 and routing storage are unchanged.
+
+The low-level API defaults missing SiTU alpha/beta to `1/1`; typed `SiTU()`
+prepares `4/25`. A typed `linear_scale=None` is rejected because the native
+parameter ABI cannot express a linear branch without its tanh transform.
+
 ## Autotuner cache changes
 
 The autotuner cache file (`load_configs` / `save_configs` /
