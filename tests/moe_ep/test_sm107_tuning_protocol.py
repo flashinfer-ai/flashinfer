@@ -180,6 +180,24 @@ def test_auto_initial_config_does_not_depend_on_rank_local_cache(
     assert backend._workspace_pool_key(fleet) is None
 
 
+@pytest.mark.parametrize("config_cls", [config_cls for config_cls, _, _ in _BACKENDS])
+def test_batch_invariant_selected_config_round_trips(config_cls):
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.automatic import (
+        ep_selected_config,
+    )
+
+    backend = create_mega_kernel(config_cls(256, 3, batch_invariant=True))
+    bootstrap = BootstrapConfig(rank=0, world_size=2)
+    backend.bind_ep_bootstrap(bootstrap)
+    fleet = FleetParams(num_experts=8, max_tokens_per_rank=128, token_hidden_size=384)
+    config = backend._resolved_config(fleet)
+    selected = ep_selected_config(backend, SimpleNamespace(config=config))
+
+    restored = create_mega_kernel(selected)
+    restored.bind_ep_bootstrap(bootstrap)
+    assert restored._resolved_config(fleet) == config
+
+
 @pytest.fixture
 def state(monkeypatch, tmp_path):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
