@@ -153,10 +153,8 @@ external JSON file without editing code or running profiling:
 .. code-block:: python
 
     import flashinfer
-    from flashinfer.autotuner import AutoTuner
 
-    # Process-wide (or set FLASHINFER_TACTIC_OVERRIDES=/path/to/overrides.json)
-    AutoTuner.get().load_tactic_overrides("/path/to/overrides.json")
+    # Process-wide: set FLASHINFER_TACTIC_OVERRIDES=/path/to/overrides.json
 
     # Context-scoped (accepts a file path or an in-memory dict)
     with flashinfer.autotune(True, tactic_overrides="/path/to/overrides.json"):
@@ -181,17 +179,22 @@ that ``(op, runner)`` pair):
 
 Overrides are never written to cache files, and any pinned tactic that is
 blocklisted or fails runner revalidation falls back safely to the normal
-cache/tuning path. When ``"_metadata"`` is present, only explicitly listed
-metadata keys are checked (``"*"`` acts as a wildcard; omitted keys are
-unconstrained), while a full ``save_configs()`` file checks all environment
-fields. Note that GEMM ``"profile"`` tuples reflect ``AutoTuner``'s normalized
-keys, including ``(0,)`` placeholders for ``None``/scalar inputs and ``-1`` for
-constrained output/workspace dimensions; omit ``"profile"`` to pin an
-``(op, runner)`` pair across all shapes, or copy exact keys from
-``save_configs()`` output. For multi-stage compound operations (such as CUTLASS
-MoE), pin the outer op and its compound tactic directly rather than internal
-``rank_tactics()`` stage ops. In distributed tuning groups, all participating
-ranks must configure identical tactic overrides.
+cache/tuning path. Active override tables are searched innermost-first
+(``autotune(tactic_overrides=...)`` before ``FLASHINFER_TACTIC_OVERRIDES``),
+and within each table by descending specificity; an inner table's broad
+``(op, runner)`` pin therefore overrides an outer table's exact-profile pin.
+When ``"_metadata"`` is present, only explicitly listed metadata keys are
+checked (``"*"`` acts as a wildcard; omitted keys are unconstrained), while a
+full ``save_configs()`` file checks all environment fields. Note that GEMM
+``"profile"`` tuples reflect ``AutoTuner``'s normalized keys, including
+``(0,)`` placeholders for ``None``/scalar inputs and ``-1`` for constrained
+output/workspace dimensions; omit ``"profile"`` to pin an ``(op, runner)``
+pair across all shapes, or copy exact keys from ``save_configs()`` output. For
+multi-stage compound operations (such as CUTLASS MoE), pin the outer op and
+its compound tactic directly rather than internal ``rank_tactics()`` stage
+ops; stage-level overrides are skipped with a one-time warning while an
+enclosing compound op is tuning. In distributed tuning groups, all
+participating ranks must configure identical tactic overrides.
 
 Config Lookup Priority
 ----------------------
@@ -200,9 +203,9 @@ When a FlashInfer operation executes, the autotuner resolves the best
 ``(runner, tactic)`` by searching these sources in order:
 
 1. **Declarative tactic overrides** — pinned via
-   ``autotune(tactic_overrides=...)``, ``AutoTuner.load_tactic_overrides()``,
-   or ``FLASHINFER_TACTIC_OVERRIDES`` (innermost context first; skips profiling
-   during tuning).
+   ``autotune(tactic_overrides=...)`` or ``FLASHINFER_TACTIC_OVERRIDES``
+   (innermost context first, then by specificity within each table; skips
+   profiling during tuning).
 2. **In-memory profiling cache** — results from live autotuning in the current
    process.
 3. **User-loaded file configs** — loaded via ``load_configs()`` or
@@ -515,8 +518,17 @@ and setting a metadata field to ``"*"``.  For example, setting
 while still enforcing all other fields.
 
 Tactics are typically integers, but some runners use compound tactics (e.g.
-``(tile_size, gemm1_tactic, gemm2_tactic)``).  These are serialized as nested
+``(tile_size, gemm1_tactic, gemm2_tactic)`` or cuDNN's
+``(engine_id, sorted_unique_knobs)``).  These are serialized as nested
 JSON arrays and restored to tuples on load.
+
+.. note::
+
+   cuDNN engine/knob GEMM runners validate tactics as
+   ``(engine_id, sorted_unique_knobs)`` tuples on cache hits.  Legacy cuDNN
+   cache files saved with integer plan indices from older FlashInfer versions
+   are treated as invalid (falling back to ``-1`` during non-tuning replay)
+   and must be re-tuned.
 
 The file is human-readable but not portable. Config ordering is not guaranteed to be
 stable across FlashInfer, CUDA, cuDNN, or cuBLAS versions.

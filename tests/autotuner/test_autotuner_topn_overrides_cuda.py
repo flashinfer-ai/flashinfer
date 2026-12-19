@@ -31,7 +31,8 @@ def _cc_number() -> int:
 
 def _clean_tuner() -> AutoTuner:
     tuner = reset_autotuner()
-    tuner.clear_tactic_overrides()
+    tuner._env_tactic_overrides = None
+    tuner._logged_override_hits.clear()
     tuner._managed_cache = None
     return tuner
 
