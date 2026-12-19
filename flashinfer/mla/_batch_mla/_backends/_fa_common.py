@@ -11,6 +11,7 @@ from typing import Callable, ClassVar, Optional, Protocol, Tuple, TypeVar, Union
 
 import torch
 
+from ...._pinned_plan_buffer import _PinnedPlanBufferPool
 from ....autotuner import TunableRunner
 from ....jit import gen_batch_mla_module
 from ....utils import (
@@ -405,20 +406,33 @@ class _BatchMLAGeneratedFaMechanics:
             int_workspace_buffer = torch.empty(
                 (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
             )
-        if pin_memory_int_workspace_buffer is None:
-            pin_memory_int_workspace_buffer = torch.empty(
-                int_workspace_buffer.shape,
-                dtype=int_workspace_buffer.dtype,
-                pin_memory=True,
-                device="cpu",
-            )
         self._int_workspace_buffer = int_workspace_buffer
-        self._pin_memory_int_workspace_buffer = pin_memory_int_workspace_buffer
+        self._pin_plan_pool = _PinnedPlanBufferPool(
+            self.device,
+            (
+                pin_memory_int_workspace_buffer.shape
+                if pin_memory_int_workspace_buffer is not None
+                else int_workspace_buffer.shape
+            ),
+            (
+                pin_memory_int_workspace_buffer.dtype
+                if pin_memory_int_workspace_buffer is not None
+                else int_workspace_buffer.dtype
+            ),
+            initial_buffer=pin_memory_int_workspace_buffer,
+            lazy_events=True,
+        )
+        self._pin_memory_int_workspace_buffer = self._pin_plan_pool.active_buffer
         self._use_cuda_graph = use_cuda_graph
         self._qo_indptr_buf = qo_indptr_buf
         self._kv_indptr_buf = kv_indptr_buf
         self._kv_indices_buf = kv_indices_buf
         self._kv_len_arr_buf = kv_len_arr_buf
+
+    def __del__(self) -> None:
+        pool = getattr(self, "_pin_plan_pool", None)
+        if pool is not None:
+            pool.cleanup_for_del()
 
     @staticmethod
     def _storage_interval(tensor: torch.Tensor) -> tuple[int, int, int]:
@@ -614,25 +628,41 @@ class _BatchMLAGeneratedFaMechanics:
         else:
             page_min, page_max = torch.aminmax(kv_indices[page_start:page_end])
             planned_kv_page_range = (int(page_min.item()), int(page_max.item()) + 1)
-        plan_args = (
-            self._float_workspace_buffer,
-            self._int_workspace_buffer,
-            self._pin_memory_int_workspace_buffer,
-            qo_indptr_host,
-            kv_indptr_host,
-            kv_len_arr_host,
-            num_heads,
-            head_dim_ckv,
-            causal,
-        )
         if hasattr(cached_module, "plan_with_staged_workspace_bytes"):
+            plan_args = (
+                self._float_workspace_buffer,
+                self._int_workspace_buffer,
+                self._pin_memory_int_workspace_buffer,
+                qo_indptr_host,
+                kv_indptr_host,
+                kv_len_arr_host,
+                num_heads,
+                head_dim_ckv,
+                causal,
+            )
             plan_info, staged_int_workspace_bytes = (
                 cached_module.plan_with_staged_workspace_bytes(*plan_args)
             )
         else:
             # Compatibility for externally cached legacy modules; generated modules
             # are always adapted at load time.
-            plan_info = cached_module.plan(*plan_args)
+            slot, pin_buf = self._pin_plan_pool.acquire()
+            self._pin_memory_int_workspace_buffer = pin_buf
+            plan_args = (
+                self._float_workspace_buffer,
+                self._int_workspace_buffer,
+                pin_buf,
+                qo_indptr_host,
+                kv_indptr_host,
+                kv_len_arr_host,
+                num_heads,
+                head_dim_ckv,
+                causal,
+            )
+            try:
+                plan_info = cached_module.plan(*plan_args)
+            finally:
+                self._pin_plan_pool.record(slot)
             staged_int_workspace_bytes = 0
 
         # ---------------------------------------------------------------------------

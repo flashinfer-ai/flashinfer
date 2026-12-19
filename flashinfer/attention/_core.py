@@ -20,6 +20,7 @@ from typing import Any, Literal, Optional, Tuple, Union, overload
 
 import torch
 
+from .._pinned_plan_buffer import _PinnedPlanBufferPool
 from ..api_logging import flashinfer_api
 from ..jit import gen_batch_attention_module as gen_batch_attention_module
 from ..jit.attention.modules import (
@@ -106,12 +107,17 @@ class BatchAttention:
             dtype=torch.uint8,
             device=torch.device(device),
         )
-        self.page_locked_int_workspace_buffer = torch.empty(
-            8 * 1024 * 1024,
-            dtype=torch.uint8,
-            device=torch.device("cpu"),
-            pin_memory=True,
+        self._pin_plan_pool = _PinnedPlanBufferPool(
+            self.int_workspace_buffer.device,
+            self.int_workspace_buffer.shape,
+            self.int_workspace_buffer.dtype,
         )
+        self.page_locked_int_workspace_buffer = self._pin_plan_pool.active_buffer
+
+    def __del__(self) -> None:
+        pool = getattr(self, "_pin_plan_pool", None)
+        if pool is not None:
+            pool.cleanup_for_del()
 
     @flashinfer_api
     def plan(
@@ -223,19 +229,24 @@ class BatchAttention:
         # No addtional buf allocated for CUDA graph tensor
         # Allocate outside FlashInfer
         self._kv_indices = kv_indices
-        self._plan_info = self.module.plan(
-            self.float_workspace_buffer,
-            self.int_workspace_buffer,
-            self.page_locked_int_workspace_buffer,
-            qo_indptr_host,
-            kv_indptr_host,
-            kv_len_arr_host,
-            batch_size,
-            num_qo_heads,
-            num_kv_heads,
-            head_dim_vo,
-            causal,
-        )
+        slot, pin_buf = self._pin_plan_pool.acquire()
+        self.page_locked_int_workspace_buffer = pin_buf
+        try:
+            self._plan_info = self.module.plan(
+                self.float_workspace_buffer,
+                self.int_workspace_buffer,
+                pin_buf,
+                qo_indptr_host,
+                kv_indptr_host,
+                kv_len_arr_host,
+                batch_size,
+                num_qo_heads,
+                num_kv_heads,
+                head_dim_vo,
+                causal,
+            )
+        finally:
+            self._pin_plan_pool.record(slot)
 
     @flashinfer_api
     def prewarm_paged_kv_stride_variant(self, variant: str = "independent") -> None:

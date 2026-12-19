@@ -22,6 +22,7 @@ from typing import Any, List, Optional, Tuple, Union
 import torch
 
 from .api_logging import flashinfer_api
+from ._pinned_plan_buffer import _PinnedPlanBufferPool
 from .trace.templates.attention import (
     batch_pod_with_paged_kv_cache_run_trace,
     pod_with_paged_kv_cache_run_trace,
@@ -195,12 +196,12 @@ class PODWithPagedKVCacheWrapper:
         self._int_workspace_buffer = torch.empty(
             (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
         )
-        self._pin_memory_int_workspace_buffer = torch.empty(
-            (8 * 1024 * 1024,),
-            dtype=torch.uint8,
-            pin_memory=True,
-            device="cpu",
+        self._pin_plan_pool = _PinnedPlanBufferPool(
+            self.device,
+            self._int_workspace_buffer.shape,
+            self._int_workspace_buffer.dtype,
         )
+        self._pin_memory_int_workspace_buffer = self._pin_plan_pool.active_buffer
 
         if use_cuda_graph:
             if not torch.is_tensor(paged_kv_indptr_buffer):
@@ -258,12 +259,15 @@ class PODWithPagedKVCacheWrapper:
         """
         self._float_workspace_buffer = float_workspace_buffer
         self._int_workspace_buffer = int_workspace_buffer
-        self._pin_memory_int_workspace_buffer = torch.empty(
+        self._pin_memory_int_workspace_buffer = self._pin_plan_pool.reset(
             self._int_workspace_buffer.shape,
-            dtype=self._int_workspace_buffer.dtype,
-            device="cpu",
-            pin_memory=True,
+            self._int_workspace_buffer.dtype,
         )
+
+    def __del__(self) -> None:
+        pool = getattr(self, "_pin_plan_pool", None)
+        if pool is not None:
+            pool.cleanup_for_del()
 
     @flashinfer_api
     def plan(
@@ -416,29 +420,34 @@ class PODWithPagedKVCacheWrapper:
                 False,  # use_fp16_qk_reduction
             )
 
-        self._plan_info = self._cached_module.plan(
-            self._float_workspace_buffer,
-            self._int_workspace_buffer,
-            self._pin_memory_int_workspace_buffer,
-            qo_indptr_host,
-            indptr_host,
-            kv_lens_arr_host,
-            batch_size,  # total_num_rows
-            batch_size,
-            num_qo_heads,
-            num_kv_heads,
-            page_size,
-            self.is_cuda_graph_enabled,
-            head_dim,
-            head_dim,
-            False,  # causal
-            window_left,
-            -1,  # fixed_split_size
-            False,  # disable_split_kv
-            0,  # num_colocated_ctas
-            0,  # uniform_q_len
-            False,  # fixed_uniform_q_len
-        )
+        slot, pin_buf = self._pin_plan_pool.acquire()
+        self._pin_memory_int_workspace_buffer = pin_buf
+        try:
+            self._plan_info = self._cached_module.plan(
+                self._float_workspace_buffer,
+                self._int_workspace_buffer,
+                pin_buf,
+                qo_indptr_host,
+                indptr_host,
+                kv_lens_arr_host,
+                batch_size,  # total_num_rows
+                batch_size,
+                num_qo_heads,
+                num_kv_heads,
+                page_size,
+                self.is_cuda_graph_enabled,
+                head_dim,
+                head_dim,
+                False,  # causal
+                window_left,
+                -1,  # fixed_split_size
+                False,  # disable_split_kv
+                0,  # num_colocated_ctas
+                0,  # uniform_q_len
+                False,  # fixed_uniform_q_len
+            )
+        finally:
+            self._pin_plan_pool.record(slot)
 
         self._indptr_type = indptr.dtype
         self._pos_encoding_mode = pos_encoding_mode
@@ -868,18 +877,18 @@ class BatchPODWithPagedKVCacheWrapper:
         self._int_workspace_buffer_d = torch.empty(
             (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
         )
-        self._pin_memory_int_workspace_buffer_p = torch.empty(
-            (8 * 1024 * 1024,),
-            dtype=torch.uint8,
-            pin_memory=True,
-            device="cpu",
+        self._pin_plan_pool_p = _PinnedPlanBufferPool(
+            self.device,
+            self._int_workspace_buffer_p.shape,
+            self._int_workspace_buffer_p.dtype,
         )
-        self._pin_memory_int_workspace_buffer_d = torch.empty(
-            (8 * 1024 * 1024,),
-            dtype=torch.uint8,
-            pin_memory=True,
-            device="cpu",
+        self._pin_plan_pool_d = _PinnedPlanBufferPool(
+            self.device,
+            self._int_workspace_buffer_d.shape,
+            self._int_workspace_buffer_d.dtype,
         )
+        self._pin_memory_int_workspace_buffer_p = self._pin_plan_pool_p.active_buffer
+        self._pin_memory_int_workspace_buffer_d = self._pin_plan_pool_d.active_buffer
 
         # SM aware scheduling buffer, requires SMs count + 2 entries
         dev_prop = torch.cuda.get_device_properties(self.device)
@@ -898,6 +907,12 @@ class BatchPODWithPagedKVCacheWrapper:
     @property
     def is_cuda_graph_enabled(self) -> bool:
         return self._use_cuda_graph
+
+    def __del__(self) -> None:
+        for attr in ("_pin_plan_pool_p", "_pin_plan_pool_d"):
+            pool = getattr(self, attr, None)
+            if pool is not None:
+                pool.cleanup_for_del()
 
     @flashinfer_api
     def plan(
@@ -1061,57 +1076,67 @@ class BatchPODWithPagedKVCacheWrapper:
             kv_indptr_host_d, last_page_len_host_d, page_size
         )
 
-        self._plan_info_d = self._cached_module.plan(
-            self._float_workspace_buffer_d,
-            self._int_workspace_buffer_d,
-            self._pin_memory_int_workspace_buffer_d,
-            qo_indptr_host_d,
-            kv_indptr_host_d,
-            kv_lens_arr_host_d,
-            total_num_rows_d,  # total_num_rows
-            batch_size_d,
-            num_qo_heads,
-            num_kv_heads,
-            page_size,
-            self.is_cuda_graph_enabled,
-            head_dim,
-            head_dim,
-            False,  # causal
-            window_left,
-            -1,  # fixed_split_size
-            False,  # disable_split_kv
-            0,  # num_colocated_ctas
-            0,  # uniform_q_len
-            False,  # fixed_uniform_q_len
-        )
+        slot_d, pin_buf_d = self._pin_plan_pool_d.acquire()
+        self._pin_memory_int_workspace_buffer_d = pin_buf_d
+        try:
+            self._plan_info_d = self._cached_module.plan(
+                self._float_workspace_buffer_d,
+                self._int_workspace_buffer_d,
+                pin_buf_d,
+                qo_indptr_host_d,
+                kv_indptr_host_d,
+                kv_lens_arr_host_d,
+                total_num_rows_d,  # total_num_rows
+                batch_size_d,
+                num_qo_heads,
+                num_kv_heads,
+                page_size,
+                self.is_cuda_graph_enabled,
+                head_dim,
+                head_dim,
+                False,  # causal
+                window_left,
+                -1,  # fixed_split_size
+                False,  # disable_split_kv
+                0,  # num_colocated_ctas
+                0,  # uniform_q_len
+                False,  # fixed_uniform_q_len
+            )
+        finally:
+            self._pin_plan_pool_d.record(slot_d)
 
         num_colocated_ctas = self._plan_info_d[0]
         # Splitting small prefill causes unecessary bandwidth contention
         if total_num_rows_p > 1536:
             num_colocated_ctas = 0
-        self._plan_info_p = self._cached_module.plan(
-            self._float_workspace_buffer_p,
-            self._int_workspace_buffer_p,
-            self._pin_memory_int_workspace_buffer_p,
-            qo_indptr_host_p,
-            kv_indptr_host_p,
-            kv_lens_arr_host_p,
-            total_num_rows_p,  # total_num_rows
-            batch_size_p,
-            num_qo_heads,
-            num_kv_heads,
-            page_size,
-            self.is_cuda_graph_enabled,
-            head_dim,
-            head_dim,
-            False,  # causal
-            window_left,
-            -1,  # fixed_split_size
-            False,  # disable_split_kv
-            num_colocated_ctas,
-            0,  # uniform_q_len
-            False,  # fixed_uniform_q_len
-        )
+        slot_p, pin_buf_p = self._pin_plan_pool_p.acquire()
+        self._pin_memory_int_workspace_buffer_p = pin_buf_p
+        try:
+            self._plan_info_p = self._cached_module.plan(
+                self._float_workspace_buffer_p,
+                self._int_workspace_buffer_p,
+                pin_buf_p,
+                qo_indptr_host_p,
+                kv_indptr_host_p,
+                kv_lens_arr_host_p,
+                total_num_rows_p,  # total_num_rows
+                batch_size_p,
+                num_qo_heads,
+                num_kv_heads,
+                page_size,
+                self.is_cuda_graph_enabled,
+                head_dim,
+                head_dim,
+                False,  # causal
+                window_left,
+                -1,  # fixed_split_size
+                False,  # disable_split_kv
+                num_colocated_ctas,
+                0,  # uniform_q_len
+                False,  # fixed_uniform_q_len
+            )
+        finally:
+            self._pin_plan_pool_p.record(slot_p)
         self._indptr_type = kv_indptr_p.dtype
         self._pos_encoding_mode = pos_encoding_mode
         self._window_left = window_left
