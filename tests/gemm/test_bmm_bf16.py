@@ -280,7 +280,7 @@ def test_bmm_bf16_cake_rejects_misaligned_data_pointer(misaligned):
             out
         )
 
-    expected_error = f"{misaligned} data pointer must be 16-byte aligned"
+    expected_error = f"16-byte aligned {misaligned}"
     with pytest.raises(ValueError, match=expected_error):
         bmm_bf16(a, mat2, out=out, backend="cake")
 
