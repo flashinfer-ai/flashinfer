@@ -280,7 +280,7 @@ def chunk_gated_delta_product(
     output: Optional[torch.Tensor] = None,
     output_state: Optional[torch.Tensor] = None,
     *,
-    backend: Literal["auto", "cudnn", "cake"] = "auto",
+    backend: Literal["auto", "cudnn", "cake", "triton_sm12x"] = "auto",
     state_indices: Optional[torch.Tensor] = None,
     cu_seqlens_cpu: Optional[torch.Tensor] = None,
     output_state_indices: Optional[torch.Tensor] = None,
@@ -368,7 +368,7 @@ def chunk_gated_delta_product(
         ``initial_state`` is given too, both share it, except that a bfloat16
         ``initial_state`` with a float32 ``output_state`` (or one allocated
         internally, always float32) is accepted and converted.
-    backend : Literal["auto", "cudnn", "cake"], optional
+    backend : Literal["auto", "cudnn", "cake", "triton_sm12x"], optional
         ``"auto"`` (default) selects the Cake backend on SM100 (B200 / GB200)
         and SM103 (B300 / GB300) when ``cu_seqlens_cpu`` is provided and the
         call matches Cake's qualified Blackwell contract: ``num_householder ==
@@ -428,7 +428,13 @@ def chunk_gated_delta_product(
         and a device without an exported route raise ``ValueError`` naming
         what is exported.  Only ``backend="cake"`` takes ``output_state_indices`` and
         ``rand_seed``; the other backends raise ``ValueError`` when they are
-        given.
+        given.  ``"triton_sm12x"`` explicitly selects the experimental
+        SM120 Triton backend (:mod:`flashinfer.experimental.gdp_sm12x_triton`):
+        packed THD BF16/FP16 input, ``num_householder`` in 1..4, ``K <= 128``,
+        FP32-or-16-bit dense or ``state_indices`` pool state.  This backend
+        rejects checkpoint options.  SM121 is eligible but not yet validated.
+        The ``"auto"`` route never selects it. See the backend README for
+        its qualified domain and limitations.
     cu_seqlens_cpu : torch.Tensor, optional
         The host copy of ``cu_seqlens`` (a CPU int32 / int64 1-D tensor of ``N +
         1`` entries, as vLLM keeps ``query_start_loc_cpu``).  The Cake backend
@@ -541,8 +547,11 @@ def chunk_gated_delta_product(
     engine's call: a graph it cannot serve is declined by cuDNN (the per-engine
     reason lands in the frontend's log).
     """
-    if backend not in ("auto", "cudnn", "cake"):
-        raise ValueError(f'backend must be "auto", "cudnn" or "cake", got {backend!r}')
+    if backend not in ("auto", "cudnn", "cake", "triton_sm12x"):
+        raise ValueError(
+            'backend must be "auto", "cudnn", "cake" or "triton_sm12x", '
+            f"got {backend!r}"
+        )
     if cu_seqlens is None:
         raise ValueError("cu_seqlens is required for varlen mode")
     if cu_seqlens.dtype not in _CU_SEQLENS_DTYPES:
@@ -556,6 +565,40 @@ def chunk_gated_delta_product(
         raise ValueError(
             f"{'output_state_indices' if output_state_indices is not None else 'rand_seed'} "
             f'needs backend="cake"; the {backend!r} backend does not take it'
+        )
+
+    if backend == "triton_sm12x":
+        if (
+            type(checkpoint_every_n_tokens) is not int
+            or checkpoint_every_n_tokens != 0
+            or checkpoint_after_block is not False
+            or checkpoint_dtype is not None
+            or state_checkpoints is not None
+        ):
+            raise ValueError('backend="triton_sm12x" does not support GDP checkpoints')
+
+        from .api_logging import warn_experimental_backend_once
+        from .experimental.gdp_sm12x_triton import (
+            chunk_gated_delta_product as _triton_sm12x_chunk_gated_delta_product,
+        )
+
+        warn_experimental_backend_once("chunk_gated_delta_product", "triton_sm12x")
+        return _triton_sm12x_chunk_gated_delta_product(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            num_householder,
+            scale=scale,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            output=output,
+            output_state=output_state,
+            state_indices=state_indices,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
 
     use_cake = backend == "cake" or (
