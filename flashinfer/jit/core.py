@@ -109,14 +109,56 @@ class FlashInferJITLogger(logging.Logger):
 logger = FlashInferJITLogger("flashinfer.jit")
 
 
+@dataclasses.dataclass(frozen=True)
+class JitBuildEvent:
+    """One JIT build, as passed to the listeners of `add_build_listener`."""
+
+    event: str  # "build"
+    toolchain: Optional[str]
+    name: str
+    seconds: float
+    end_time: float  # time.time()
+    pid: int  # differs from os.getpid() for a build made by a compile subprocess
+
+
+_build_listeners: List[Callable[[JitBuildEvent], None]] = []
+
+
+def add_build_listener(fn: Callable[[JitBuildEvent], None]) -> None:
+    """Call ``fn`` after each JIT build, without ``FLASHINFER_JIT_BUILD_LOG``.
+
+    ``fn`` gets the builds that the log would record: those of this process on
+    the building thread, and those of the subprocesses that precompile kernels
+    at run time on the thread that requested them. An exception from ``fn`` is
+    logged, not raised.
+    """
+    _build_listeners.append(fn)
+
+
+def remove_build_listener(fn: Callable[[JitBuildEvent], None]) -> None:
+    """Stop calling ``fn``, which must have been added."""
+    _build_listeners.remove(fn)
+
+
+def _notify_build_listeners(event: JitBuildEvent) -> None:
+    for fn in tuple(_build_listeners):
+        try:
+            fn(event)
+        except Exception:
+            logger.exception("JIT build listener failed")
+
+
 def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
-    """Append one build's wall time to ``FLASHINFER_JIT_BUILD_LOG`` as JSONL.
+    """Notify the build listeners, then append one build's wall time to
+    ``FLASHINFER_JIT_BUILD_LOG`` as JSONL.
 
     Lets CI attribute compile time to each toolchain. A single ``O_APPEND``
     write of one short line keeps concurrent test processes from
     interleaving records. Builds that find everything up to date (ninja
     no-ops) are recorded too; their near-zero times show up as such.
     """
+    event = JitBuildEvent("build", toolchain, name, seconds, time.time(), os.getpid())
+    _notify_build_listeners(event)
     log_path = os.environ.get("FLASHINFER_JIT_BUILD_LOG")
     if not log_path:
         return
@@ -126,7 +168,7 @@ def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
             "name": name,
             "seconds": round(seconds, 3),
             "pid": os.getpid(),
-            "time": round(time.time(), 3),
+            "time": round(event.end_time, 3),
         }
     )
     try:

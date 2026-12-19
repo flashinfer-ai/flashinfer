@@ -20,10 +20,14 @@ CPU-only tests for the strict CuTe-DSL cache key
 
 import importlib.util
 import json
+import os
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
+from flashinfer.jit import JitBuildEvent, add_build_listener, remove_build_listener
 from flashinfer.jit import core as jit_core
 from flashinfer.jit import cute_dsl_core
 from flashinfer.jit import _cute_dsl_source as source_analysis
@@ -300,6 +304,68 @@ def test_build_log_is_off_by_default(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _FakeSpec(tmp_path).build_and_load()
     assert not list(tmp_path.glob("*.jsonl"))
+
+
+@pytest.mark.cpu_only
+def test_build_listeners_receive_builds_without_the_log(tmp_path, monkeypatch):
+    """Listeners coexist on the building thread, and one that fails is logged."""
+    monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    monkeypatch.setattr(_FakeSpec, "build", lambda self: time.sleep(0.05))
+    logged, first, second, threads = [], [], [], []
+    monkeypatch.setattr(jit_core.logger, "exception", logged.append)
+
+    def failing(event):
+        threads.append(threading.current_thread())
+        raise ValueError("listener bug")
+
+    listeners = [failing, first.append, second.append]
+    for listener in listeners:
+        add_build_listener(listener)
+    try:
+        before = time.time()
+        assert _FakeSpec(tmp_path).build_and_load() == "built"
+    finally:
+        for listener in listeners:
+            remove_build_listener(listener)
+    _FakeSpec(tmp_path).build_and_load()  # nobody listens any more
+
+    (event,) = first
+    assert event == JitBuildEvent(
+        "build", "fake", "fake_module", event.seconds, event.end_time, os.getpid()
+    )
+    assert 0.05 <= event.seconds <= event.end_time - before + 0.01
+    assert second == first
+    assert threads == [threading.current_thread()]
+    assert logged == ["JIT build listener failed"]
+
+
+@pytest.mark.cpu_only
+def test_slow_listener_does_not_change_the_build_log(tmp_path, monkeypatch):
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    events = []
+
+    def slow(event):
+        events.append(event)
+        time.sleep(0.05)
+
+    add_build_listener(slow)
+    try:
+        _FakeSpec(tmp_path).build_and_load()
+    finally:
+        remove_build_listener(slow)
+    (event,) = events
+    assert [json.loads(line) for line in log.read_text().splitlines()] == [
+        {
+            "toolchain": "fake",
+            "name": "fake_module",
+            "seconds": round(event.seconds, 3),
+            "pid": os.getpid(),
+            "time": round(event.end_time, 3),
+        }
+    ]
 
 
 @pytest.mark.cpu_only

@@ -4,11 +4,13 @@ import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import pickle
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from unittest.mock import Mock
 
@@ -20,7 +22,7 @@ pytest.importorskip("cutlass")
 from flashinfer.gemm import gemm_mm_mxfp8_precompile as precompile
 from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _mm_mxfp8_cache_key
 from flashinfer.gemm.kernels.utils import _rank_mm_mxfp8_autotune_tactics
-from flashinfer.jit import cute_dsl_core
+from flashinfer.jit import add_build_listener, cute_dsl_core, remove_build_listener
 
 PERSISTENT = ((128, 128), (1, 1), False, False, 1)
 SPLITK = ((128, 8), (1, 1), True, False, 2)
@@ -318,6 +320,52 @@ def test_timed_out_workers_exit_and_release_cache_lock(cpu_cache, monkeypatch):
     assert len(locks) == 1
     with lock_type(locks[0], timeout=0):
         pass
+
+
+def test_builds_of_a_worker_that_dies_reach_listeners(tmp_path, monkeypatch):
+    """A worker compiles a real kernel, then dies on the next: the parent
+    reports the first one, as logged, and still raises."""
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(tmp_path))
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_100a")
+    monkeypatch.setenv("FLASHINFER_LOGLEVEL", "1")  # the worker prints
+    key = _mm_mxfp8_cache_key(
+        32, (128, 128), (1, 1), False, False, False, torch.bfloat16, 1
+    )
+    common = dict(device_index=-1, source_sha256="test")
+    payloads = [
+        dict(common, kernel_name="probe", cache_key=key),
+        dict(common, kernel_name="dies", cache_key=map(os._exit, [3])),
+    ]
+    events = []
+
+    def listener(event):
+        events.append((event, threading.current_thread()))
+
+    add_build_listener(listener)
+    try:
+        with pytest.raises(subprocess.CalledProcessError):
+            precompile._run_mm_mxfp8_precompile_pool(payloads, 1)
+    finally:
+        remove_build_listener(listener)
+    ((event, thread),) = events
+    (record,) = map(json.loads, log.read_text().splitlines())
+    assert event.name == record["name"] == "mm_mxfp8_sm100a_cute_dsl/probe"
+    assert (event.pid, round(event.end_time, 3)) == (record["pid"], record["time"])
+    assert thread is threading.current_thread()
+
+
+def test_timed_out_worker_output_is_read_until_unreadable(monkeypatch):
+    def run(command, timeout, **kwargs):
+        output = pickle.dumps("first") + pickle.dumps("second") + b"Loading\n"
+        raise subprocess.TimeoutExpired(command, timeout, output)
+
+    monkeypatch.setattr(precompile.subprocess, "run", run)
+    builds = []
+    with pytest.raises(subprocess.TimeoutExpired):
+        precompile._run_mm_mxfp8_precompile_chunk([], builds)
+    assert builds == ["first", "second"]
 
 
 @pytest.mark.parametrize("sm_minor,low_m_only", [(0, False), (3, False), (7, True)])

@@ -670,11 +670,18 @@ def _mm_fp4_precompile_worker(payload):
     """Compile one mm_fp4 tactic in a spawned subprocess and persist it to
     the on-disk CuTe-DSL kernel cache.
 
-    Returns ``(kernel_name, None)`` on success or ``(kernel_name, error)``;
-    the parent logs failures and lets ``forward`` compile those tactics
-    in-process on demand.
+    Returns ``(kernel_name, None, builds)`` on success or
+    ``(kernel_name, error, builds)``; the parent logs failures, lets
+    ``forward`` compile those tactics in-process on demand, and passes
+    ``builds`` to its build listeners.
     """
+    from ..jit.core import _build_listeners
+
     kernel_name = payload["kernel_name"]
+    builds: list = []
+    # Replace, not add: spawn reexecutes the application's __main__, which may
+    # have added its listeners here too.
+    _build_listeners[:] = [builds.append]
     try:
         # Set the current GPU in this subprocess
         torch.cuda.set_device(payload["device_index"])
@@ -688,9 +695,9 @@ def _mm_fp4_precompile_worker(payload):
             _hash_source_files(tuple(payload["key_files"])),
         )
         spec.compile_and_persist(force=False)
-        return (kernel_name, None)
+        return (kernel_name, None, builds)
     except Exception as e:  # noqa: BLE001 -- reported to the parent
-        return (kernel_name, f"{type(e).__name__}: {e}")
+        return (kernel_name, f"{type(e).__name__}: {e}", builds)
 
 
 # Empirically measured host-RAM budget (RSS) per precompile worker -- 1 GiB
@@ -776,6 +783,7 @@ def _run_mm_fp4_precompile_pool(payloads) -> None:
     from multiprocessing import get_context
 
     from ..autotuner._resources import get_tuning_resource
+    from ..jit.core import _notify_build_listeners
 
     logger.info(f"[mm_fp4 cute-dsl] precompiling {len(payloads)} tactics")
 
@@ -792,7 +800,9 @@ def _run_mm_fp4_precompile_pool(payloads) -> None:
             results = pool.map(_mm_fp4_precompile_worker, payloads)
     else:
         results = pool.map(_mm_fp4_precompile_worker, payloads)
-    for kernel_name, err in results:
+    for kernel_name, err, builds in results:
+        for build in builds:
+            _notify_build_listeners(build)
         if err is not None:
             logger.debug(
                 f"[mm_fp4 cute-dsl] precompile failed for {kernel_name}: {err}"

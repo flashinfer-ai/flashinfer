@@ -286,6 +286,9 @@ def test_precompile_deduplicates_by_compile_key(tmp_path, monkeypatch):
                 future.set_result((payload["kernel_name"], None))
             return futures
 
+        def notify_builds(self):
+            pass
+
     monkeypatch.setattr(
         "flashinfer.autotuner._resources.get_tuning_resource",
         lambda key, factory: FakeWorkers(),

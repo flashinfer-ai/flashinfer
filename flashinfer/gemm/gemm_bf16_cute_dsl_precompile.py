@@ -156,16 +156,20 @@ def _exit_with_parent() -> None:
 
 
 def _worker_main() -> None:
-    """Compile the payloads read from stdin; write each result to the pipe."""
+    """Compile the payloads read from stdin; write each result to the pipe,
+    after the builds it made."""
+    from ..jit.core import add_build_listener
+
     _exit_with_parent()
-    with os.fdopen(int(os.environ[_WORKER_ENV]), "wb") as results:
+    # Unbuffered: a worker killed before its reply has sent the build it made.
+    with os.fdopen(int(os.environ[_WORKER_ENV]), "wb", buffering=0) as results:
+        add_build_listener(lambda build: pickle.dump(build, results))
         while True:
             try:
                 payload = pickle.load(sys.stdin.buffer)
             except EOFError:
                 return
             pickle.dump(_bf16_cute_dsl_precompile_worker(payload), results)
-            results.flush()
 
 
 def _remove_export_temporaries(payload: dict, pid: int) -> None:
@@ -201,6 +205,8 @@ class _CompileWorkers:
         self._cond = threading.Condition()
         self._queue: collections.deque = collections.deque()
         self._futures: dict = {}
+        # Builds the workers made, until notify_builds().
+        self._builds: collections.deque = collections.deque()
         self._outstanding = 0
         self._closing = False
         self._busy_lock = busy_lock
@@ -296,7 +302,17 @@ class _CompileWorkers:
             if self._outstanding == 0 and self._busy_lock is not None:
                 self._busy_lock.release()
 
+    def notify_builds(self) -> None:
+        """Pass the workers' builds to the build listeners. Called by the thread
+        that uses the pool, not by the drivers: it may hold a lock a listener takes."""
+        from ..jit.core import _notify_build_listeners
+
+        while self._builds:
+            _notify_build_listeners(self._builds.popleft())
+
     def _drive(self, proc, out) -> None:
+        from ..jit.core import JitBuildEvent
+
         while True:
             with self._cond:
                 while not self._queue and not self._closing:
@@ -312,6 +328,9 @@ class _CompileWorkers:
                 pickle.dump(payload, proc.stdin)
                 proc.stdin.flush()
                 result = pickle.load(out)
+                while isinstance(result, JitBuildEvent):
+                    self._builds.append(result)
+                    result = pickle.load(out)
             except Exception as exc:  # noqa: BLE001 -- the worker died or hangs
                 proc.kill()
                 proc.wait()
@@ -359,6 +378,7 @@ class _CompileWorkers:
                 proc.wait()
             out.close()
         self._workers = []
+        self.notify_builds()
 
 
 def _worker_env(device_index: int) -> dict:
@@ -610,6 +630,7 @@ def precompile_bf16_cute_dsl_tactics(requests, device, *, wait: bool = True) -> 
     if wait:
         for future in futures:
             future.result()
+        pool.notify_builds()
 
 
 def precompile_cute_dsl_payloads(
