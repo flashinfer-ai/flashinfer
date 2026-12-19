@@ -26,6 +26,7 @@
 #include "cute/tensor.hpp"
 #include "cutlass/gemm/collective/collective_builder.hpp"
 #include "cutlass/pipeline/pipeline.hpp"
+#include "mainloop_load_q.cuh"
 #include "named_barrier.cuh"
 #include "utils.cuh"
 
@@ -33,7 +34,8 @@ namespace flashinfer {
 
 using namespace cute;
 
-template <typename AdditionalParams, typename Ktraits, bool CAUSAL, bool MULTIITEMSCORING = false>
+template <typename AdditionalParams, typename Ktraits, bool CAUSAL, bool MULTIITEMSCORING = false,
+          bool PACK_GQA = false>
 struct SparseCollectiveMainloop {
   using DTypeQ = typename Ktraits::DTypeQ;
   using DTypeKV = typename Ktraits::DTypeKV;
@@ -49,7 +51,7 @@ struct SparseCollectiveMainloop {
   static_assert(HEAD_DIM_QK == HEAD_DIM_VO);
   static constexpr int NUM_COPY_THREADS = cutlass::NumThreadsPerWarpGroup;
 
-  using GmemTiledCopyQ = cute::SM90_TMA_LOAD;
+  using QLoader = QueryLoader<Ktraits, PACK_GQA>;
   static constexpr auto AlignmentKV = 128 / cutlass::sizeof_bits<DTypeKV>::value;
   using AlignmentTypeKV = cute::uint_byte_t<static_cast<int>(sizeof(DTypeKV)) * AlignmentKV>;
   // NOTE(Zihao): use SM80_CP_ASYNC for sparse loading of KV-cache
@@ -65,7 +67,6 @@ struct SparseCollectiveMainloop {
                cutlass::detail::TagToStrideB_t<cutlass::layout::ColumnMajor>,
                decltype(cute::get<2>(TileShape_PDV{})), decltype(cute::get<1>(TileShape_PDV{}))>());
 
-  using SmemLayoutQ = typename Ktraits::SmemLayoutQ;
   using SmemLayoutK = typename Ktraits::SmemLayoutK;
   using SmemLayoutV = typename Ktraits::SmemLayoutV;
   using SmemLayoutVt = typename Ktraits::SmemLayoutVt;
@@ -78,12 +79,6 @@ struct SparseCollectiveMainloop {
   using StrideLseT = cute::Shape<_1, int64_t>;
   using LayoutLseT = cute::Layout<ShapeLseT, StrideLseT>;
 
-  using TMA_Q = decltype(make_tma_copy(
-      GmemTiledCopyQ{},
-      make_tensor(make_gmem_ptr(static_cast<DTypeQ const*>(nullptr)),
-                  repeat_like(StrideT{}, int32_t(0)), StrideT{}),
-      SmemLayoutQ{}, select<0, 2>(TileShape_QKD{}), _1{}));  // no mcast for Q
-
   static constexpr bool USE_TMA_LOAD_KV = false;
   static constexpr int NUM_MMA_THREADS = size(typename Ktraits::TiledMmaQK{});
   // Verify NUM_PRODUCER_THREADS matches NUM_COPY_THREADS for sparse loading
@@ -93,11 +88,9 @@ struct SparseCollectiveMainloop {
   using PipelineParams = typename MainloopPipeline::Params;
   using PipelineState = typename MainloopPipeline::PipelineState;
 
-  static constexpr uint32_t TmaTransactionBytesQ =
-      static_cast<uint32_t>(size(SmemLayoutQ{}) * cutlass::sizeof_bits_v<DTypeQ> / 8);
-
-  static constexpr bool UseSchedulerBarrier =
-      cutlass::sizeof_bits_v<DTypeQ> == 8 ? HEAD_DIM_VO >= 128 : HEAD_DIM_VO <= 128;
+  static constexpr bool UseSchedulerBarrier = CTA_Q > 64 && (cutlass::sizeof_bits_v<DTypeQ> == 8
+                                                                 ? HEAD_DIM_VO >= 128
+                                                                 : HEAD_DIM_VO <= 128);
   using WarpScheduler = WarpScheduler<Ktraits, UseSchedulerBarrier>;
 
   // Host side kernel arguments
@@ -114,6 +107,7 @@ struct SparseCollectiveMainloop {
     int64_t v_page_stride;  // Stride between pages for V (paged_v.stride(0))
     uint32_t page_size;     // Size of each page
     AdditionalParams additional_params;
+    int group_size = 1;
   };
 
   // Device side kernel params
@@ -121,7 +115,7 @@ struct SparseCollectiveMainloop {
     LayoutT layout_Q;
     LayoutT layout_K;
     LayoutT layout_V;
-    TMA_Q tma_load_Q;
+    typename QLoader::Descriptor tma_load_Q;
     DTypeKV* K_ptr;
     DTypeKV* V_ptr;
     IdType* kv_indices;
@@ -130,16 +124,16 @@ struct SparseCollectiveMainloop {
     int64_t v_page_stride;   // Stride between pages for V
     uint_fastdiv page_size;  // Size of each page (as fastdiv for efficient divmod)
     AdditionalParams additional_params;
+    DTypeQ const* Q_ptr;
+    int group_size;
+    cutlass::FastDivmod group_size_fastdiv;
   };
 
   static Params to_underlying_arguments(Arguments const& args) {
-    Tensor mQ = make_tensor(make_gmem_ptr(args.Q_ptr), args.layout_Q);
-    TMA_Q tma_load_Q =
-        make_tma_copy(GmemTiledCopyQ{}, mQ, SmemLayoutQ{}, select<0, 2>(TileShape_QKD{}), _1{});
     return {args.layout_Q,
             args.layout_K,
             args.layout_V,
-            tma_load_Q,
+            QLoader::make_descriptor(args),
             const_cast<DTypeKV*>(args.K_ptr),
             const_cast<DTypeKV*>(args.V_ptr),
             const_cast<IdType*>(args.kv_indices),
@@ -147,29 +141,28 @@ struct SparseCollectiveMainloop {
             args.k_page_stride,            // Use stride from arguments
             args.v_page_stride,            // Use stride from arguments
             uint_fastdiv(args.page_size),  // Convert page_size to fastdiv
-            args.additional_params};
+            args.additional_params,
+            args.Q_ptr,
+            args.group_size,
+            cutlass::FastDivmod(args.group_size)};
   }
 
   CUTLASS_DEVICE
   static void prefetch_tma_descriptors(Params const& mainloop_params) {
-    cute::prefetch_tma_descriptor(mainloop_params.tma_load_Q.get_tma_descriptor());
+    if constexpr (!PACK_GQA) {
+      cute::prefetch_tma_descriptor(mainloop_params.tma_load_Q.get_tma_descriptor());
+    }
   }
 
   CUTLASS_DEVICE
   int get_num_kv_tiles(Params const& mainloop_params, int q_tile_idx, const int qo_len,
                        const int kv_len) {
-    static constexpr int CTA_Q = get<0>(TileShape_QKD{});
-    static constexpr int CTA_KV = get<1>(TileShape_QKD{});
-    int num_kv_tiles = cute::ceil_div(kv_len, CTA_KV);
-    if constexpr (CAUSAL) {
-      num_kv_tiles = std::min(num_kv_tiles,
-                              cute::ceil_div((q_tile_idx + 1) * CTA_Q + kv_len - qo_len, CTA_KV));
+    int num_kv_tiles = cute::ceil_div(kv_len, int(CTA_KV));
+    if constexpr (CAUSAL || MULTIITEMSCORING) {
+      const int kv_end = get_q_pos_max_p1<CTA_Q, PACK_GQA>(q_tile_idx, mainloop_params.group_size) +
+                         kv_len - qo_len;
+      num_kv_tiles = std::min(num_kv_tiles, kv_end <= 0 ? 0 : cute::ceil_div(kv_end, int(CTA_KV)));
     }
-    if constexpr (MULTIITEMSCORING) {
-      num_kv_tiles = std::min(num_kv_tiles,
-                              cute::ceil_div((q_tile_idx + 1) * CTA_Q + kv_len - qo_len, CTA_KV));
-    }
-
     return num_kv_tiles;
   }
 
@@ -184,32 +177,18 @@ struct SparseCollectiveMainloop {
                            const int num_kv_tiles_outside_items_window = 0,
                            const int num_kv_tiles_prefix = 0) {
     int thread_idx = threadIdx.x;
-    int warp_idx_in_warpgroup = __shfl_sync(0xffffffff, (thread_idx / 32) % 4, 0);
-    Tensor sQ = make_tensor(make_smem_ptr(shared_storage.smem_q.data()), SmemLayoutQ{});
     Tensor sK = make_tensor(make_smem_ptr(shared_storage.smem_k.data()), SmemLayoutK{});
     Tensor sV = make_tensor(make_smem_ptr(shared_storage.smem_v.data()), SmemLayoutV{});
 
-    Tensor mQ = mainloop_params.tma_load_Q.get_tma_tensor(mainloop_params.layout_Q.shape());
-
     auto [q_tile_idx, qo_head_idx, kv_head_idx, qo_indptr, kv_indptr, qo_len, kv_len, batch_idx] =
         block_coord;
-
-    // Prepare the TMA loads
-    Tensor gQ = get_local_tile_tensor(mQ, select<0, 2>(TileShape_QKD{}), qo_head_idx, qo_indptr,
-                                      qo_len)(_, _, q_tile_idx);  // (Q, D)
-
-    Tensor sQ_x = make_tensor(sQ.data(), make_layout(sQ.layout(), Layout<_1>{}));
-    Tensor gQ_x = make_tensor(gQ.data(), make_layout(gQ.layout(), Layout<_1>{}));
-    auto [tQgQ, tQsQ] =
-        tma_partition(mainloop_params.tma_load_Q, _0{}, Layout<_1>{}, group_modes<0, 2>(sQ_x),
-                      group_modes<0, 2>(gQ_x));  // (TMA), (TMA)
 
     int num_kv_tiles = get_num_kv_tiles(mainloop_params, q_tile_idx, qo_len, kv_len);
     int kv_tile_idx = num_kv_tiles - 1;
     int swa_begin_kv_tile_idx = 0;
     if constexpr (LEFT_SLIDING_WINDOW) {
-      swa_begin_kv_tile_idx = get_swa_begin_kv_tile_idx<CTA_Q, CTA_KV>(mainloop_params.window_left,
-                                                                       q_tile_idx, qo_len, kv_len);
+      swa_begin_kv_tile_idx = get_swa_begin_kv_tile_idx<CTA_Q, CTA_KV, PACK_GQA>(
+          mainloop_params.window_left, q_tile_idx, qo_len, kv_len, mainloop_params.group_size);
     }
 
     constexpr int HEAD_DIM_QK = get<2>(TileShape_QKD{});
@@ -295,7 +274,7 @@ struct SparseCollectiveMainloop {
         // Use divmod to find page and offset within page
         uint32_t page_iter, entry_idx;
         mainloop_params.page_size.divmod(kv_idx_read, page_iter, entry_idx);
-        IdType page_idx = kv_indices_ptr[page_iter];
+        IdType page_idx = __ldg(kv_indices_ptr + page_iter);
         // Pre-compute: page_idx * page_stride + entry_idx * stride_n
         my_kv_offset[parity] = page_idx * k_page_stride + entry_idx * k_stride_n;
       } else {
@@ -353,18 +332,7 @@ struct SparseCollectiveMainloop {
     cutlass::arch::NamedBarrier::sync(NUM_MMA_THREADS + Ktraits::NUM_PRODUCER_THREADS,
                                       static_cast<int>(NamedBarriers::kQueryEmpty));
 
-    // load Q tile (only warp 0 issues TMA)
-    if (warp_idx_in_warpgroup == 0) {
-      int lane_predicate = cute::elect_one_sync();
-      if (lane_predicate) {
-        shared_storage.barrier_Q.arrive_and_expect_tx(TmaTransactionBytesQ);
-        copy(mainloop_params.tma_load_Q.with(
-                 reinterpret_cast<cutlass::arch::ClusterTransactionBarrier::ValueType&>(
-                     shared_storage.barrier_Q),
-                 /*mcast_mask=*/0),
-             tQgQ, tQsQ);
-      }
-    }
+    QLoader::load(mainloop_params, shared_storage, block_coord);
 
     shared_storage.barrier_O.wait((work_idx + 1) % 2);
 
@@ -422,11 +390,13 @@ struct SparseCollectiveMainloop {
       }
       scheduler.prefetch_next_work(scheduler_params, work_tile_info);
 
-      // load first v tile (tile 0)
+      // A sliding window can stop above tile zero.
       {
-        prefetch_kv_offset(0, false);
+        const int last_v_tile_idx = MULTIITEMSCORING ? 0 : kv_tile_idx;
+        prefetch_kv_offset(last_v_tile_idx, false);
         pipeline_v.producer_acquire(smem_pipe_write_v);
-        load_kv_with_gather(tVsV, tVcV, V_ptr_base, 0, smem_pipe_write_v.index(), false);
+        load_kv_with_gather(tVsV, tVcV, V_ptr_base, last_v_tile_idx, smem_pipe_write_v.index(),
+                            false);
         pipeline_v.producer_commit(smem_pipe_write_v, cutlass::arch::cpasync_barrier_arrive);
         ++smem_pipe_write_v;
       }

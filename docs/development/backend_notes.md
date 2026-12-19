@@ -99,6 +99,32 @@ separate: token offsets require backend 9.24 (mixed masks/FP8 require 9.25), and
 the single-token GQA Stats bug is guarded until 9.27. Keep checks that ensure
 both backend and FROST remain usable through the common graph contract.
 
+### Hopper FA3 query-head packing
+
+For equal head dimensions of 64, 128 or 256, FA3 can combine the query heads
+of each KV head in one tile. Only standard and soft-capped attention opt in.
+FP8, custom variants and schedules shared across heads keep the original
+query-head mapping. Eager planning compares the tile counts summed over
+requests. A packed tile has 64 rows when the longest packed query fits, or when splitting
+from 128-row to 64-row tiles does not add an SM wave (`ceil_div(tiles_64,
+SM_count) <= ceil_div(tiles_128, SM_count)`) and fits the persistent schedule;
+otherwise 128.
+Packing must reduce the tile count and fit the persistent schedule in the
+integer workspace with at most 4096 tiles per KV head. The 64-row packed
+kernel uses a 3-stage KV pipeline and keeps QK and PV overlapped in its
+single consumer warpgroup.
+
+CUDA graphs retain the kernel specialization and schedule pointers. Plan
+using the fixed row capacity and batch size to estimate the query length
+and wave counts, and reserve space for per-request rounding. Repartitioning
+rows on replay may change the work lists while preserving all offsets.
+
+For non-FP8 paged queries of at most 64 tokens, native auto routing keeps
+FA3 when the packed query reaches 64 rows, there are at least
+`min(64, SM_count // 2)` tiles across KV heads (using the same wave-aware
+64- vs 128-row tile selection as `PrefillSM90Plan`) and the tiles are at
+least half full on average. The cuDNN admission checks below still apply.
+
 ### Hopper ragged declaration cache
 
 For unscaled, direct cumulative-length BF16/FP16 D256 ragged attention on Hopper,
@@ -266,15 +292,16 @@ two independently qualified extensions does not qualify their cross-product.
 
 On H100 80GB HBM3 with 132 SMs, BF16 or FP16 D256 auto may select cuDNN
 with HND or NHD KV storage and page sizes 16/32/64/128 when the native planner
-selects FA3. The existing short-query FA2 domain is
-retained. The domain covers batches 1–32, query heads 16–48, GQA groups 1/2/4/8/16,
-maximum Q 65–16384 and maximum KV at most 131072 for causal attention (32768
-for noncausal). H200 (132 SMs) shares the causal domain; noncausal admission and
+selects FA2 or FA3. For maximum Q of 32–64, cuDNN also requires causal
+attention and a GQA group of at least four. The domain covers batches 1–32,
+query heads 8–48, GQA groups 1/2/4/8/16 and maximum Q 32–16384. Maximum KV is
+131072 for causal attention and 32768 for noncausal attention. H200 (132 SMs)
+shares the causal domain. Noncausal H200 attention and
 other Hopper parts (H20, H100 PCIe, H200 NVL) are not qualified. Actual positive Q/KV lengths
 must already be on CPU, satisfy Q≤KV per request, match the declared maxima,
 and use physical query offsets as the valid query lengths. Independent masks
 and device-only metadata do not extend admission. Admission also requires at
-least `2**24` actual query-key pairs across query heads. For causal attention,
+least `2**22` actual query-key pairs across query heads. For causal attention,
 work is `Hq * sum(q_i * (2 * kv_i - q_i + 1) // 2)`; for noncausal attention,
 work is `Hq * sum(q_i * kv_i)`. Small workloads retain their native FA2/FA3
 provider. Both calculations use paired CPU lengths rather than declared maximum

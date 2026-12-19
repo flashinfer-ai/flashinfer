@@ -366,3 +366,41 @@ def test_noncausal_blackwell_does_not_inherit_hopper_admission(dtype, monkeypatc
     assert planned_route(monkeypatch, causal=False, native="fa2", dtype=dtype) == "fa2"
     # The helper also independently rejects Blackwell.
     assert not route(monkeypatch, [65], [16384], dtype=dtype, causal=False, cc=(10, 0))
+
+
+@pytest.mark.parametrize("use_cuda_graph", [False, True])
+def test_native_short_query_wave_occupancy_routing(monkeypatch, use_cuda_graph):
+    def decide(qs, *, hq, hk, sms=78, dim=128, dtype=torch.bfloat16, capacity=None):
+        monkeypatch.setattr(fp, "determine_attention_backend", lambda *a, **k: "fa3")
+        monkeypatch.setattr(fp, "get_device_sm_count", lambda device: sms)
+        w = fp.BatchPrefillWithPagedKVCacheWrapper.__new__(
+            fp.BatchPrefillWithPagedKVCacheWrapper
+        )
+        w.__dict__.update(
+            device=SimpleNamespace(type="cuda"),
+            _cuda_graph_backend=None,
+            _use_cuda_graph=use_cuda_graph,
+            _max_total_num_rows=capacity,
+        )
+        qo_indptr = torch.tensor([0, *accumulate(qs)], dtype=torch.int32)
+        return w._determine_auto_backend(
+            qo_indptr, 0, False, False, dtype, dtype, dim, dim, hq, hk
+        )
+
+    # H20 (78 SMs): wave-occupancy CTA_Q=64 promotes 32@128 -> 64@64 tiles to FA3.
+    assert decide([16] * 32, hq=8, hk=1, sms=78) == "fa3"
+    assert decide([32] * 16, hq=8, hk=1, sms=78) == "fa3"
+    assert decide([64] * 16, hq=8, hk=1, sms=78) == "fa3"
+    assert decide([8] * 64, hq=8, hk=1, sms=78) == "fa3"
+    assert decide([8] * 16, hq=64, hk=8, sms=78) == "fa3"
+    assert decide([128] * 8, hq=8, hk=1, sms=78) == "fa3"
+    # Small-Q decode/MTP (q <= 4) and under-occupied batches stay on FA2.
+    assert decide([1], hq=8, hk=1, sms=78) == "fa2"
+    assert decide([1] * 16, hq=8, hk=1, sms=78) == "fa2"
+    assert decide([4] * 16, hq=8, hk=1, sms=78) == "fa2"
+    assert decide([16] * 8, hq=8, hk=1, sms=78) == "fa2"
+    assert decide([1] * 63 + [8], hq=8, hk=1, sms=78) == "fa2"
+    # H100 (132 SMs): B=2, q=64, G=4, hk=8 lifts 32@128 -> 64@64 tiles (FA3); B=1 stays FA2.
+    assert decide([64] * 2, hq=32, hk=8, sms=132) == "fa3"
+    assert decide([64] * 1, hq=32, hk=8, sms=132) == "fa2"
+    assert not torch.cuda.is_initialized()

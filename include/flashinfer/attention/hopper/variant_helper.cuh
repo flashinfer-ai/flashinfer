@@ -19,8 +19,14 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace flashinfer {
+
+// A packed tile shares one variant and updater across several query heads.
+// Opt-in variants must handle out-of-bounds padded rows/cols safely in LogitsTransform.
+template <typename T>
+struct SupportsPackGQA : std::false_type {};
 
 #define REGISTER_QUERY_TRANSFORM(params, q, ...)                                            \
   template <typename MainloopParams, typename T>                                            \

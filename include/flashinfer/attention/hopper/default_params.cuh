@@ -110,6 +110,8 @@ struct BatchPrefillRaggedParams {
   int window_left;
 
   bool causal;
+  int cta_tile_q = 0;
+  bool pack_gqa = false;
 };
 
 template <typename DTypeQ_, typename DTypeKV_, typename DTypeO_, typename IdType_>
@@ -166,6 +168,8 @@ struct BatchPrefillPagedParams {
   int window_left;
 
   bool causal;
+  int cta_tile_q = 0;
+  bool pack_gqa = false;
 };
 
 }  // namespace flashinfer

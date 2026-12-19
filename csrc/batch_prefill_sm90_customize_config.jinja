@@ -66,6 +66,8 @@ struct RaggedParams {
   int window_left;
 
   bool causal;
+  int cta_tile_q = 0;
+  bool pack_gqa = false;
 };
 
 struct PagedParams {
@@ -117,6 +119,10 @@ struct PagedParams {
   int window_left;
 
   bool causal;
+  int cta_tile_q = 0;
+  bool pack_gqa = false;
 };
 
 {{ variant_decl }}
+
+using DefaultVariantForPlan = {{ variant_name }};

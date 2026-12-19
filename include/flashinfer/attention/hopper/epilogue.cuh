@@ -9,6 +9,8 @@
 
 #include <cutlass/cutlass.h>
 
+#include <type_traits>
+
 #include "../../math.cuh"
 #include "cute/tensor.hpp"
 #include "cutlass/gemm/collective/collective_builder.hpp"
@@ -65,6 +67,12 @@ __forceinline__ __device__ void write_O(ElemO* O, const TiledCopyO& tiled_copy_O
 
 template <typename Ktraits>
 struct CollectiveEpilogue {
+  template <typename T, typename = void>
+  struct HasPackGQA : std::false_type {};
+  template <typename T>
+  struct HasPackGQA<T, std::void_t<decltype(T::PACK_GQA)>> : std::bool_constant<T::PACK_GQA> {};
+  static constexpr bool PACK_GQA = HasPackGQA<Ktraits>::value;
+
   using DTypeO = typename Ktraits::DTypeO;
   static constexpr int CTA_Q = Ktraits::CTA_Q;
   static constexpr int CTA_KV = Ktraits::CTA_KV;
@@ -129,6 +137,7 @@ struct CollectiveEpilogue {
     LayoutT const layout_O;
     float* lse_ptr;
     LayoutLseT const layout_LSE;
+    int group_size = 1;
   };
 
   // Device side kernel params
@@ -137,11 +146,56 @@ struct CollectiveEpilogue {
     LayoutT const layout_O;
     float* lse_ptr;
     LayoutLseT const layout_LSE;
+    int group_size = 1;
+    cutlass::FastDivmod group_size_fastdiv = cutlass::FastDivmod(1);
   };
 
   static Params to_underlying_arguments(Arguments const& args) {
-    Tensor mO = make_tensor(make_gmem_ptr(args.O_ptr), args.layout_O);
-    return {args.O_ptr, args.layout_O, args.lse_ptr, args.layout_LSE};
+    return {args.O_ptr,      args.layout_O,   args.lse_ptr,
+            args.layout_LSE, args.group_size, cutlass::FastDivmod(args.group_size)};
+  }
+
+  // qo_head_idx is the base query head of this KV head in the packed schedule.
+  static CUTLASS_DEVICE void store_lse(Params const& params, int m, int qo_head_idx, int qo_indptr,
+                                       int qo_len, float value) {
+    if (m >= (PACK_GQA ? qo_len * params.group_size : qo_len)) return;
+    int q_pos = m, g = 0;
+    if constexpr (PACK_GQA) {
+      params.group_size_fastdiv(q_pos, g, m);
+    }
+    Tensor mLSE = make_tensor(make_gmem_ptr(params.lse_ptr), params.layout_LSE);
+    mLSE(qo_head_idx + g, qo_indptr + q_pos) = value;
+  }
+
+  template <bool ZERO, typename SMemO>
+  static CUTLASS_DEVICE void store_packed_o(Params const& params, SMemO const& sO, int thread_idx,
+                                            int qo_tile_idx, int qo_head_idx, int qo_indptr,
+                                            int qo_len) {
+    using VecO = uint4;
+    static_assert(sizeof(VecO) == VEC_SIZE * sizeof(DTypeO));
+    auto thr_copy = TiledCopyO{}.get_slice(thread_idx);
+    Tensor tOsO = thr_copy.partition_S(sO);
+    Tensor tOcO = thr_copy.partition_D(make_identity_tensor(select<0, 1>(TileShape_PDV{})));
+    auto src = recast<VecO>(flatten(tOsO));
+    auto coords = flatten(tOcO);
+    const auto stride_n = stride<0>(params.layout_O);
+    const auto stride_h = stride<2>(params.layout_O);
+    DTypeO* base = params.O_ptr + qo_indptr * stride_n + qo_head_idx * stride_h;
+#pragma unroll
+    for (int i = 0; i < size(src); ++i) {
+      auto coord = coords(i * VEC_SIZE);
+      const int m = qo_tile_idx * CTA_Q + get<0>(coord);
+      if (m < qo_len * params.group_size) {
+        int q_pos, g;
+        params.group_size_fastdiv(q_pos, g, m);
+        auto dst = reinterpret_cast<VecO*>(base + q_pos * stride_n + g * stride_h + get<1>(coord));
+        if constexpr (ZERO) {
+          *dst = VecO{};
+        } else {
+          *dst = src(i);
+        }
+      }
+    }
   }
 
   /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
@@ -169,9 +223,6 @@ struct CollectiveEpilogue {
     cute::copy(smem_tiled_copy_O, tOrO_retile, tOsO);
     cutlass::arch::fence_view_async_shared();  // ensure smem writes are visible to TMA
 
-    Tensor mLSE = make_tensor(make_gmem_ptr(epilogue_params.lse_ptr), epilogue_params.layout_LSE);
-    Tensor gLSE = get_lse_local_tile_tensor(mLSE, Shape<Int<CTA_Q>>{}, qo_head_idx, qo_indptr,
-                                            qo_len)(_, qo_tile_idx);
     Tensor cO = cute::make_identity_tensor(select<0, 1>(TileShape_PDV{}));
     auto thread_mma = tiled_mma.get_thread_slice(thread_idx);
     Tensor tOcO = thread_mma.partition_C(cO);  // (MMA,MMA_M,MMA_K)
@@ -185,22 +236,28 @@ struct CollectiveEpilogue {
 #pragma unroll
         for (int mi = 0; mi < size(lse); ++mi) {
           const int row = get<0>(tOcO_row(mi));
-          if (row < qo_len - qo_tile_idx * CTA_Q) {
-            gLSE(row) = lse(mi);
-          }
+          store_lse(epilogue_params, qo_tile_idx * CTA_Q + row, qo_head_idx, qo_indptr, qo_len,
+                    lse(mi));
         }
       }
     }
 
-    int write_warp_idx = NUM_WARPS - 1;
     // Arrive only once: sync also counts arrivals, so a preceding arrive can
     // release this barrier before all MMA WGs finish STSM O.
     cutlass::arch::NamedBarrier::sync(NUM_MMA_THREADS,
                                       cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
     TiledCopyO gmem_tiled_copy_O;
-    write_O<NUM_COPY_THREADS>(epilogue_params.O_ptr, gmem_tiled_copy_O, epilogue_params.layout_O,
-                              select<0, 1>(TileShape_PDV{}), sO, thread_idx, qo_tile_idx,
-                              qo_head_idx, qo_indptr, qo_len, write_warp_idx);
+    if constexpr (PACK_GQA) {
+      store_packed_o<false>(epilogue_params, sO, thread_idx, qo_tile_idx, qo_head_idx, qo_indptr,
+                            qo_len);
+      // The last warp can have no valid rows. Wait for every reader of the
+      // aliased O buffer before producers reuse it for the next V tile.
+      shared_storage.barrier_O.arrive();
+    } else {
+      write_O<NUM_COPY_THREADS>(epilogue_params.O_ptr, gmem_tiled_copy_O, epilogue_params.layout_O,
+                                select<0, 1>(TileShape_PDV{}), sO, thread_idx, qo_tile_idx,
+                                qo_head_idx, qo_indptr, qo_len, NUM_WARPS - 1);
+    }
   }
 
   CUTLASS_DEVICE void store_tail() {
@@ -213,41 +270,43 @@ struct CollectiveEpilogue {
                                  int thread_idx, BlockCoord const& block_coord) {
     auto [qo_tile_idx, qo_head_idx, kv_head_idx, qo_indptr, kv_indptr, qo_len, kv_len, batch_idx] =
         block_coord;
-    Tensor mO = make_tensor(make_gmem_ptr(epilogue_params.O_ptr), epilogue_params.layout_O);
-    Tensor gO = get_local_tile_tensor(mO, select<0, 1>(TileShape_PDV{}), qo_head_idx, qo_indptr,
-                                      qo_len)(_, _, qo_tile_idx);  // (O, D)
-    Tensor cO = cute::make_identity_tensor(gO.shape());            // (O, D) -> (o_idx, d_idx)
-    Tensor mLSE = make_tensor(make_gmem_ptr(epilogue_params.lse_ptr), epilogue_params.layout_LSE);
-    Tensor gLSE = get_lse_local_tile_tensor(mLSE, Shape<Int<CTA_Q>>{}, qo_head_idx, qo_indptr,
-                                            qo_len)(_, qo_tile_idx);
-
-    TiledCopyO tiled_copy_O;
-    auto thr_copy_O = tiled_copy_O.get_thread_slice(thread_idx);
-    Tensor tOgO = thr_copy_O.partition_D(gO);  // (CPY, CPY_O, CPY_D)
-    Tensor tOrO = make_fragment_like(tOgO);    // (CPY, CPY_O, CPY_D)
-    clear(tOrO);
-    Tensor tOcO = thr_copy_O.partition_D(cO);  // (CPY, CPY_O, CPY_D)
-    Tensor tOgOGroup = flatten_1(tOgO);        // (CPY, (CPY_O, CPY_D))
-    Tensor tOrOGroup = flatten_1(tOrO);        // (CPY, (CPY_O, CPY_D))
-    Tensor tOcOGroup = flatten_1(tOcO);        // (CPY, (CPY_O, CPY_D))
-
-    const int qo_tile_size = get<0>(TileShape_PDV{});
-    int valid_qo_tile_size = std::min<int>(qo_len - qo_tile_idx * qo_tile_size, qo_tile_size);
-    if (valid_qo_tile_size == qo_tile_size) {
-      copy(tiled_copy_O, tOrOGroup, tOgOGroup);
+    if constexpr (PACK_GQA) {
+      // Only the partition is needed here. Do not touch the shared V/O buffer.
+      Tensor sO = make_tensor(make_smem_ptr(shared_storage.smem_o.data()), SmemLayoutO{});
+      store_packed_o<true>(epilogue_params, sO, thread_idx, qo_tile_idx, qo_head_idx, qo_indptr,
+                           qo_len);
     } else {
-      auto predicate_fn = [&](auto coords) {
-        auto s_coords = tOcOGroup(_0{}, coords);
-        return elem_less(get<0>(s_coords), valid_qo_tile_size);
-      };
-      copy_if(tiled_copy_O, predicate_fn, tOrOGroup, tOgOGroup);
-    }
+      Tensor mO = make_tensor(make_gmem_ptr(epilogue_params.O_ptr), epilogue_params.layout_O);
+      Tensor gO = get_local_tile_tensor(mO, select<0, 1>(TileShape_PDV{}), qo_head_idx, qo_indptr,
+                                        qo_len)(_, _, qo_tile_idx);  // (O, D)
+      Tensor cO = cute::make_identity_tensor(gO.shape());            // (O, D) -> (o_idx, d_idx)
 
-    static_assert(CTA_Q <= NUM_MMA_THREADS);
-    if (epilogue_params.lse_ptr) {  // don't write to LSE if it's nullptr
-      if (thread_idx < qo_len - qo_tile_idx * CTA_Q) {
-        gLSE(thread_idx) = -math::inf;
+      TiledCopyO tiled_copy_O;
+      auto thr_copy_O = tiled_copy_O.get_thread_slice(thread_idx);
+      Tensor tOgO = thr_copy_O.partition_D(gO);  // (CPY, CPY_O, CPY_D)
+      Tensor tOrO = make_fragment_like(tOgO);    // (CPY, CPY_O, CPY_D)
+      clear(tOrO);
+      Tensor tOcO = thr_copy_O.partition_D(cO);  // (CPY, CPY_O, CPY_D)
+      Tensor tOgOGroup = flatten_1(tOgO);        // (CPY, (CPY_O, CPY_D))
+      Tensor tOrOGroup = flatten_1(tOrO);        // (CPY, (CPY_O, CPY_D))
+      Tensor tOcOGroup = flatten_1(tOcO);        // (CPY, (CPY_O, CPY_D))
+
+      const int qo_tile_size = get<0>(TileShape_PDV{});
+      int valid_qo_tile_size = std::min<int>(qo_len - qo_tile_idx * qo_tile_size, qo_tile_size);
+      if (valid_qo_tile_size == qo_tile_size) {
+        copy(tiled_copy_O, tOrOGroup, tOgOGroup);
+      } else {
+        auto predicate_fn = [&](auto coords) {
+          auto s_coords = tOcOGroup(_0{}, coords);
+          return elem_less(get<0>(s_coords), valid_qo_tile_size);
+        };
+        copy_if(tiled_copy_O, predicate_fn, tOrOGroup, tOgOGroup);
       }
+    }
+    static_assert(CTA_Q <= NUM_MMA_THREADS);
+    if (epilogue_params.lse_ptr && thread_idx < CTA_Q) {
+      store_lse(epilogue_params, qo_tile_idx * CTA_Q + thread_idx, qo_head_idx, qo_indptr, qo_len,
+                -math::inf);
     }
   }
 };
