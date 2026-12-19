@@ -1103,7 +1103,7 @@ def _quantize_mxfp8_round_up_scale(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """MXFP8-quantize ``[M, K]``; each UE8M0 block scale is ``amax / 448`` rounded up.
 
-    Scale bytes 0 and 254 get a zero output scale; 254 marks a block with an
+    Scale byte 254 gets a zero output scale; 254 marks a block with an
     infinity. Returns ``(x_q [M, K] fp8_e4m3fn, sf [M, K // 32] uint8)``.
     """
     m, k = x.shape
@@ -1116,7 +1116,7 @@ def _quantize_mxfp8_round_up_scale(
     exp = torch.where(exp == 0, 0, (exp + (mantissa != 0).to(exp.dtype)).clamp(max=254))
     sf = torch.where(is_nan.all(dim=-1), 255, exp).to(torch.uint8)
     inv_scale = torch.ldexp(torch.ones_like(block_scale), 127 - sf.to(torch.int32))
-    inv_scale.masked_fill_((sf == 0) | (sf == 254), 0)
+    inv_scale.masked_fill_(sf == 254, 0)
     scaled = blocks * inv_scale.unsqueeze(-1)
     x_q = scaled.masked_fill(scaled.isnan(), float("nan")).to(torch.float8_e4m3fn)
     return x_q.reshape(m, k), sf

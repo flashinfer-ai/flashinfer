@@ -11,6 +11,7 @@ from tests.infra.test_helpers.parametrize import (
 )
 from tests.utils.test_helpers.pdl import late_store
 from tests.quantization.test_helpers.utils_fp4 import (
+    cast_from_fp4,
     nvfp4_global_decode_scale_te,
     nvfp4_global_encode_scale_te,
     pack_fp4_values,
@@ -190,9 +191,12 @@ def _assert_mxfp4_quantization(x, quantized, scales, sf_layout):
         rtol=0,
         atol=0,
     )
-    # The existing host dequantizer decodes UE8M0 by bit shifting, including
-    # SF byte zero -> FP32 zero. Multiply on CPU to retain FP32 subnormals.
-    decode_scale = (sf_bytes.cpu().to(torch.int32) << 23).view(torch.float32)
+    # Decode UE8M0 as 2^(sf_byte - 127) on CPU to retain FP32 subnormals
+    # (including byte 0 -> 2^-127, matching __nv_fp8_e8m0).
+    decode_scale = torch.ldexp(
+        torch.ones(sf_bytes.shape, dtype=torch.float32),
+        sf_bytes.cpu().to(torch.int32) - 127,
+    )
     return (
         q_ref.cpu().reshape(x.shape[0], -1, 32) * decode_scale.unsqueeze(-1)
     ).reshape(x.shape)
@@ -598,6 +602,51 @@ def _is_cute_dsl_available():
         return True
     except ImportError:
         return False
+
+
+@pytest.mark.parametrize("backend", MXFP4_BACKENDS)
+@pytest.mark.parametrize("is_sf_swizzled_layout", [False, True])
+@torch.inference_mode()
+def test_mxfp4_preserves_min_scale_blocks(
+    backend: str,
+    is_sf_swizzled_layout: bool,
+) -> None:
+    if not torch.cuda.is_available() or not _is_fp4_supported(torch.device("cuda")):
+        pytest.skip("MXFP4 quantization requires SM100 or newer")
+    if backend == "cute-dsl" and not _is_cute_dsl_available():
+        pytest.skip("CuTe-DSL is not available")
+
+    values: torch.Tensor = torch.tensor(
+        [2, -2, 6, 12, 0.5, -0.5, 8, 0], dtype=torch.float64, device="cuda"
+    ) * (2.0**-127)
+    x: torch.Tensor = values.to(torch.bfloat16).repeat_interleave(32).repeat((32, 1))
+    torch.testing.assert_close(
+        actual=x[0, ::32].double(), expected=values, rtol=0, atol=0
+    )
+
+    quantized, scales = mxfp4_quantize(
+        a=x,
+        backend=backend,
+        sfLayout=(
+            SfLayout.layout_128x4 if is_sf_swizzled_layout else SfLayout.layout_linear
+        ),
+    )
+    linear_scales: torch.Tensor = (
+        unswizzle_sf(sf=scales, row=x.shape[0], col=x.shape[1], scaling_vector_size=32)
+        if is_sf_swizzled_layout
+        else scales.reshape((x.shape[0], -1))
+    )
+    expected_scales: torch.Tensor = torch.tensor(
+        [0, 0, 0, 1, 0, 0, 1, 0], dtype=torch.uint8, device="cuda"
+    ).expand_as(linear_scales)
+    torch.testing.assert_close(
+        actual=linear_scales, expected=expected_scales, rtol=0, atol=0
+    )
+
+    decoded: torch.Tensor = cast_from_fp4(quantized).double() * torch.exp2(
+        linear_scales.double() - 127
+    ).repeat_interleave(repeats=32, dim=1)
+    torch.testing.assert_close(actual=decoded, expected=x.double(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("backend", MXFP4_BACKENDS)
