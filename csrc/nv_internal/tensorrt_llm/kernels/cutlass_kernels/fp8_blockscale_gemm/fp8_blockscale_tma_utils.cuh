@@ -61,23 +61,26 @@ inline CUtensorMapDataType get_CUtensorMapDataType() {
   }
 }
 
-PFN_cuTensorMapEncodeTiled_v12000 get_cuTensorMapEncodeTiled() {
-  // Get pointer to cuTensorMapEncodeTiled
-  cudaDriverEntryPointQueryResult driver_status;
-  void* cuTensorMapEncodeTiled_ptr = nullptr;
+inline PFN_cuTensorMapEncodeTiled_v12000 get_cuTensorMapEncodeTiled() {
+  static PFN_cuTensorMapEncodeTiled_v12000 const func = []() {
+    // Get pointer to cuTensorMapEncodeTiled
+    cudaDriverEntryPointQueryResult driver_status;
+    void* cuTensorMapEncodeTiled_ptr = nullptr;
 #if (__CUDACC_VER_MAJOR__ >= 12 && __CUDACC_VER_MINOR__ >= 5)
-  cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &cuTensorMapEncodeTiled_ptr, 12000,
-                                   cudaEnableDefault, &driver_status);
+    cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &cuTensorMapEncodeTiled_ptr, 12000,
+                                     cudaEnableDefault, &driver_status);
 #else
-  cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &cuTensorMapEncodeTiled_ptr, cudaEnableDefault,
-                          &driver_status);
+    cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &cuTensorMapEncodeTiled_ptr,
+                            cudaEnableDefault, &driver_status);
 #endif
 
-  if (driver_status != cudaDriverEntryPointSuccess) {
-    throw std::runtime_error("driver_status != cudaDriverEntryPointSuccess");
-  }
+    if (driver_status != cudaDriverEntryPointSuccess) {
+      throw std::runtime_error("driver_status != cudaDriverEntryPointSuccess");
+    }
 
-  return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(cuTensorMapEncodeTiled_ptr);
+    return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(cuTensorMapEncodeTiled_ptr);
+  }();
+  return func;
 }
 
 template <typename data_type>

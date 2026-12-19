@@ -330,8 +330,10 @@ def make_l2_flush(num_bytes: int, device) -> Callable[[], None]:
 
 
 _stream_cache_buf: Dict[Tuple[str, torch.device, int], torch.Tensor] = {}
+_stream_cache_fast: Dict[Tuple[str, int, int], Tuple[torch.Tensor, int]] = {}
 # Per-device private pools keep these long-lived buffers out of CUDA graph pools.
 _stream_cache_mem_pools: Dict[int, torch.cuda.MemPool] = {}
+_is_dynamo_compiling = torch.compiler.is_dynamo_compiling
 
 
 def _get_stream_cache_buf(
@@ -354,12 +356,17 @@ def _get_stream_cache_buf(
     index = device.index
     if index is None:
         index = torch.cuda.current_device()
-    if torch.compiler.is_dynamo_compiling():
+    if _get_current_raw_stream is not None and not _is_dynamo_compiling():
+        stream = _get_current_raw_stream(index)
+        fast_key = (name, index, stream)
+        entry = _stream_cache_fast.get(fast_key)
+        if entry is not None and entry[1] >= num_bytes:
+            return entry[0]
+    else:
         # Under torch.compile(dynamic=True) Dynamo can pass a symbolic index, which
         # the raw binding rejects; the Stream object is traceable and has the same handle.
         stream = torch.cuda.current_stream(device).cuda_stream
-    else:
-        stream = torch._C._cuda_getCurrentRawStream(index)
+        fast_key = (name, index, stream)
     key = (name, device, stream)
     buf = _stream_cache_buf.get(key)
     if buf is None or buf.size(0) < num_bytes:
@@ -375,6 +382,7 @@ def _get_stream_cache_buf(
             else:
                 buf = torch.empty(num_bytes, dtype=torch.uint8, device=device)
         _stream_cache_buf[key] = buf
+    _stream_cache_fast[fast_key] = (buf, buf.size(0))
     return buf
 
 
@@ -1605,31 +1613,40 @@ def _make_bind_with_defaults(sig: inspect.Signature) -> Callable:
     """
     params = list(sig.parameters.values())
     fast = all(p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY) for p in params)
-    positional = tuple(p.name for p in params if p.kind == p.POSITIONAL_OR_KEYWORD)
-    ordered = tuple((p.name, p.default) for p in params)
-    empty = inspect.Parameter.empty
 
     def slow(args, kwargs):
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
         return dict(bound.arguments)
 
+    if not fast:
+        return slow
+
+    empty = inspect.Parameter.empty
+    positional = tuple(p.name for p in params if p.kind == p.POSITIONAL_OR_KEYWORD)
+    num_positional = len(positional)
+    pos_index = {name: idx for idx, name in enumerate(positional)}
+    template = {p.name: p.default for p in params}
+    required_names = tuple(p.name for p in params if p.default is empty)
+    num_required = len(required_names)
+    all_required_leading = required_names == positional[:num_required]
+
     def bind(args, kwargs):
-        if not fast or len(args) > len(positional):
+        n_args = len(args)
+        if n_args > num_positional:
             return slow(args, kwargs)
-        given = dict(zip(positional, args, strict=False))
-        for name, value in kwargs.items():
-            if name in given or name not in sig.parameters:
-                return slow(args, kwargs)
-            given[name] = value
-        out = {}
-        for name, default in ordered:
-            if name in given:
-                out[name] = given[name]
-            elif default is empty:
-                return slow(args, kwargs)
-            else:
-                out[name] = default
+        out = template.copy()
+        for idx, value in enumerate(args):
+            out[positional[idx]] = value
+        if kwargs:
+            for name, value in kwargs.items():
+                if name not in out or pos_index.get(name, num_positional) < n_args:
+                    return slow(args, kwargs)
+                out[name] = value
+        if not (all_required_leading and n_args >= num_required):
+            for name in required_names:
+                if out[name] is empty:
+                    return slow(args, kwargs)
         return out
 
     return bind
@@ -1787,9 +1804,11 @@ def backend_requirement(
                     f"marked @experimental_backend"
                 )
 
+        _has_backend_choices = bool(backend_checks)
+
         def is_backend_supported(backend, cc=None):
             # No backend-specific checks
-            if not has_backend_choices():
+            if not _has_backend_choices:
                 raise ValueError(
                     f"Invalid is_backend_supported call: no backend choices for {func.__name__}"
                 )
@@ -1808,7 +1827,7 @@ def backend_requirement(
 
         def is_compute_capability_supported(cc):
             # In case there is only 1 implicit backend, the compute capability support needs to be added to the common check
-            if not has_backend_choices():
+            if not _has_backend_choices:
                 # No backend-specific checks, only check common_check
                 if not hasattr(common_check, "is_compute_capability_supported"):
                     raise ValueError(
@@ -1829,7 +1848,7 @@ def backend_requirement(
             backend = kwargs.get("backend")
 
             # Handle empty backend_checks case
-            if not has_backend_choices():
+            if not _has_backend_choices:
                 return common_check(*args, **kwargs)
 
             if backend not in backend_checks:
@@ -1844,7 +1863,7 @@ def backend_requirement(
 
         def has_backend_choices() -> bool:
             # Whether there are any backend choices to make
-            return bool(backend_checks)
+            return _has_backend_choices
 
         def has_backend(backend: str) -> bool:
             # Whether the given backend exists in the API
@@ -1860,56 +1879,56 @@ def backend_requirement(
             if common_check is not None and not common_check(*args, **kwargs):
                 return False
             suitable_backends = []
-            # Check for each backend support
-            for backend in backend_checks:
-                req_checker = backend_checks[backend]
+            # Check compute capability BEFORE invoking the requirement checker so
+            # architecture-specific checkers (which may lazily import or raise
+            # ValueError) are skipped cleanly on non-matching GPUs.
+            for backend, req_checker in backend_checks.items():
+                if not req_checker.is_compute_capability_supported(cc):
+                    continue
                 try:
-                    if req_checker(
-                        *args, **kwargs
-                    ) and req_checker.is_compute_capability_supported(cc):
+                    if req_checker(*args, **kwargs):
                         suitable_backends.append(backend)
                 except ValueError:
                     continue
             # Experimental backends enter automatic selection only with the
             # explicit opt-in. Autotuning tunes over this same list, so the
             # filter covers it too. Remember what was dropped for the error hint.
-            dropped = [b for b in suitable_backends if b in experimental_backends]
-            if dropped and not experimental_auto_backends_allowed():
-                suitable_backends = [
-                    b for b in suitable_backends if b not in experimental_backends
-                ]
-            else:
-                dropped = []
-            wrapper.dropped_experimental_backends = dropped
+            if experimental_backends:
+                dropped = [b for b in suitable_backends if b in experimental_backends]
+                if dropped and not experimental_auto_backends_allowed():
+                    suitable_backends = [
+                        b for b in suitable_backends if b not in experimental_backends
+                    ]
+                else:
+                    dropped = []
+                wrapper.dropped_experimental_backends = dropped
             # If a heuristic function is provided, filter the suitable backends based on the heuristic function
             assert heuristic_func is not None, "Heuristic function must be provided"
             suitable_backends = heuristic_func(suitable_backends, *args, **kwargs)
             if not suitable_backends:
                 return False
-            for b in suitable_backends:
-                if b in experimental_backends:
-                    warn_experimental_backend_once(func.__name__, b, automatic=True)
+            if experimental_backends:
+                for b in suitable_backends:
+                    if b in experimental_backends:
+                        warn_experimental_backend_once(func.__name__, b, automatic=True)
             wrapper.suitable_auto_backends = suitable_backends
             return True
 
-        def _get_capability(*args, **kwargs):
-            capability = None
-            # Find the first tensor argument.
-            # Assume all tensors are on the same device/capability.
-            # We could consider check all tensors at a performance cost.
-            tensor_arg = None
-            all_args = args + tuple(kwargs.values())
-            for value in all_args:
+        def _get_capability(args, kwargs):
+            # Fast path: the first positional argument is almost always a Tensor.
+            if args and isinstance(args[0], torch.Tensor):
+                major, minor = get_compute_capability(args[0].device)
+                return major * 10 + minor
+            for value in args:
                 if isinstance(value, torch.Tensor):
-                    tensor_arg = value
-                    break
-
-            if tensor_arg is not None:
-                # Get compute capability from the first tensor
-                # Assume all tensors are on the same device/capability
-                major, minor = get_compute_capability(tensor_arg.device)
-                capability = major * 10 + minor
-            return capability
+                    major, minor = get_compute_capability(value.device)
+                    return major * 10 + minor
+            if kwargs:
+                for value in kwargs.values():
+                    if isinstance(value, torch.Tensor):
+                        major, minor = get_compute_capability(value.device)
+                        return major * 10 + minor
+            return None
 
         # @brief: Wrapper function that calls the orignal, decorated function, after applying a number of checks.
         # @note that here we manually apply defaults to the arguments in the wrapper function when doing validation.
@@ -1929,13 +1948,13 @@ def backend_requirement(
                 # if not explicitly provided by the caller
                 kwargs_with_defaults = bind_with_defaults(args, kwargs)
                 backend = kwargs_with_defaults.get("backend")
-                capability = _get_capability(*args, **kwargs)
-                if not has_backend_choices() and common_check is None:
+                capability = _get_capability(args, kwargs)
+                if not _has_backend_choices and common_check is None:
                     raise ValueError(
                         f"Invalid @backend_requirement decorator usage: no backend choices and no common_check for {func.__name__}"
                     )
 
-                if has_backend_choices():
+                if _has_backend_choices:
                     if backend == "auto":
                         if not suitable_auto_backends(
                             capability, **kwargs_with_defaults
@@ -1988,7 +2007,7 @@ def backend_requirement(
                 backend = kwargs.get("backend")
                 if backend == "auto" and heuristic_func is not None:
                     # This needs to be called for heuristic function
-                    capability = _get_capability(*args, **kwargs)
+                    capability = _get_capability(args, kwargs)
                     suitable_auto_backends(capability, *args, **kwargs)
                 elif backend in experimental_backends:
                     warn_experimental_backend_once(func.__name__, backend)

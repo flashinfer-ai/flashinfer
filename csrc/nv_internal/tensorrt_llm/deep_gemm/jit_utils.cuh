@@ -140,15 +140,8 @@ inline bool is_tma_multicast_legal(int n, int block_n, int num_tma_multicast, in
 inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
                                        int num_groups, int num_device_sms,
                                        bool is_grouped_contiguous = false, bool swap_ab = false) {
-  // Choose candidate block sizes
-  std::vector<int> block_ms;
-  block_ms.push_back((!is_grouped_contiguous && shape_m <= 64) ? 64 : 128);
-
-  // Candidate block sizes for N dimension
-  std::vector<int> block_ns;
-  for (int i = 16; i <= 128; i += 8) {
-    block_ns.push_back(i);
-  }
+  // Choose candidate block size for M dimension without heap allocations
+  int const candidate_block_m = (!is_grouped_contiguous && shape_m <= 64) ? 64 : 128;
 
   // Lambda functions for calculating waves and utilization
   auto fix_wave_saturate = [num_device_sms](int x) -> int { return x == 0 ? num_device_sms : x; };
@@ -164,32 +157,31 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
                              num_device_sms);
   };
 
-  // Find best block sizes
+  // Find best block sizes across candidate_block_m and N in [16, 128] step 8
   int best_block_m = 0;
   int best_block_n = 0;
-  for (int block_m : block_ms) {
-    for (int block_n : block_ns) {
-      bool success = false;
-      int num_waves = get_num_waves(block_m, block_n);
-      int best_num_waves = best_block_m == 0 ? INT_MAX : get_num_waves(best_block_m, best_block_n);
+  for (int block_n = 16; block_n <= 128; block_n += 8) {
+    int const block_m = candidate_block_m;
+    bool success = false;
+    int num_waves = get_num_waves(block_m, block_n);
+    int best_num_waves = best_block_m == 0 ? INT_MAX : get_num_waves(best_block_m, best_block_n);
 
-      if (best_block_m == 0 || best_block_n == 0) {
-        success = true;
-      } else if (num_waves < best_num_waves) {
-        success = true;
-      } else if (num_waves == best_num_waves) {
-        // Check last wave utilization
-        int util = get_last_wave_util(block_m, block_n);
-        int best_util = get_last_wave_util(best_block_m, best_block_n);
-        success = util > best_util ||
-                  (util == best_util &&
-                   (block_m > best_block_m || (block_m == best_block_m && block_n < best_block_n)));
-      }
+    if (best_block_m == 0 || best_block_n == 0) {
+      success = true;
+    } else if (num_waves < best_num_waves) {
+      success = true;
+    } else if (num_waves == best_num_waves) {
+      // Check last wave utilization
+      int util = get_last_wave_util(block_m, block_n);
+      int best_util = get_last_wave_util(best_block_m, best_block_n);
+      success = util > best_util ||
+                (util == best_util &&
+                 (block_m > best_block_m || (block_m == best_block_m && block_n < best_block_n)));
+    }
 
-      if (success) {
-        best_block_m = block_m;
-        best_block_n = block_n;
-      }
+    if (success) {
+      best_block_m = block_m;
+      best_block_n = block_n;
     }
   }
 
@@ -198,14 +190,8 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
   int best_smem_size = 0;
   constexpr int sm90_capacity = 232448;
 
-  std::vector<int> stage_candidates;
-  if (128 % best_block_n != 0) {
-    stage_candidates = {6, 5, 4};
-  } else {
-    stage_candidates = {8, 7, 6, 5, 4};
-  }
-
-  for (int num_stages : stage_candidates) {
+  int const max_stages = (128 % best_block_n != 0) ? 6 : 8;
+  for (int num_stages = max_stages; num_stages >= 4; --num_stages) {
     int smem_size = get_smem_size(num_stages, shape_k, best_block_m, best_block_n, 128, swap_ab);
     if (smem_size <= sm90_capacity) {
       best_num_stages = num_stages;

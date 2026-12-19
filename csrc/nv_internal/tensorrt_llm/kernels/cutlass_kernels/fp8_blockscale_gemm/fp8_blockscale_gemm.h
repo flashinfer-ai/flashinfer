@@ -39,6 +39,11 @@ class CutlassFp8BlockScaleGemmRunnerInterface {
                     int shape_k, cudaStream_t stream, float const* scales_a = nullptr,
                     float const* scales_b = nullptr) = 0;
 
+  virtual void gemmWithWorkspace(void* mat_d, void const* mat_a, void const* mat_b, int shape_m,
+                                 int shape_n, int shape_k, cudaStream_t stream, char* workspace_ptr,
+                                 float const* scales_a = nullptr,
+                                 float const* scales_b = nullptr) = 0;
+
   virtual void gemm(__nv_fp8_e4m3 const* mat_a, int ld_a, __nv_fp8_e4m3 const* mat_b, int ld_b,
                     __nv_bfloat16* mat_d, int ld_d, int shape_m, int shape_n, int shape_k,
                     float const* scales_a, float const* scales_b, cudaStream_t stream) = 0;
@@ -101,6 +106,10 @@ class CutlassFp8BlockScaleGemmRunner : public CutlassFp8BlockScaleGemmRunnerInte
   void gemm(void* mat_d, void const* mat_a, void const* mat_b, int shape_m, int shape_n,
             int shape_k, cudaStream_t stream, float const* scales_a = nullptr,
             float const* scales_b = nullptr) override;
+
+  void gemmWithWorkspace(void* mat_d, void const* mat_a, void const* mat_b, int shape_m,
+                         int shape_n, int shape_k, cudaStream_t stream, char* workspace_ptr,
+                         float const* scales_a = nullptr, float const* scales_b = nullptr) override;
 
   void gemm(__nv_fp8_e4m3 const* mat_a, int ld_a, __nv_fp8_e4m3 const* mat_b, int ld_b,
             __nv_bfloat16* mat_d, int ld_d, int shape_m, int shape_n, int shape_k,

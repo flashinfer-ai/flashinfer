@@ -16,11 +16,13 @@
  */
 
 #pragma once
+#include <atomic>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -81,6 +83,10 @@ class Runtime {
   }
 
   CUkernel getKernel() {
+    if (void* cached = kernel_atomic_.load(std::memory_order_acquire); cached != nullptr) {
+      return reinterpret_cast<CUkernel>(cached);
+    }
+    std::lock_guard<std::mutex> lock(load_mutex_);
     // Load shared object if not already loaded
     if (kernel_ == nullptr) {
       if (cubin_.empty()) {
@@ -114,6 +120,7 @@ class Runtime {
       if (!kernel_) {
         throw std::runtime_error("Failed to find fp8_gemm_kernel");
       }
+      kernel_atomic_.store(reinterpret_cast<void*>(kernel_), std::memory_order_release);
     }
 
     return kernel_;
@@ -124,6 +131,8 @@ class Runtime {
   std::vector<char> cubin_;
   CUlibrary lib_;
   CUkernel kernel_;
+  std::atomic<void*> kernel_atomic_{nullptr};
+  std::mutex load_mutex_;
   deep_gemm::GemmType gemm_type_;
 };
 
@@ -139,6 +148,7 @@ class RuntimeCache {
   }
 
   Runtime* operator[](std::string const& path) {
+    std::lock_guard<std::mutex> lock(mutex_);
     // Check if already in cache
     auto it = cache_.find(path);
     if (it != cache_.end()) {
@@ -170,6 +180,7 @@ class RuntimeCache {
   }
 
   void set(std::string const& path, std::unique_ptr<Runtime>&& runtime) {
+    std::lock_guard<std::mutex> lock(mutex_);
     cache_[path] = std::move(runtime);
   }
 
@@ -181,6 +192,7 @@ class RuntimeCache {
   RuntimeCache(RuntimeCache const&) = delete;
   RuntimeCache& operator=(RuntimeCache const&) = delete;
 
+  std::mutex mutex_;
   std::unordered_map<std::string, std::unique_ptr<Runtime>> cache_;
 };
 

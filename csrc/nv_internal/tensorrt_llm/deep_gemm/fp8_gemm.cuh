@@ -180,8 +180,8 @@ void runGemm(cudaKernel_t kernel, void* mat_a, int ld_a, void* mat_b, int ld_b, 
              int ld_d, float* scales_a, float* scales_b, uint32_t shape_m, uint32_t shape_n,
              uint32_t shape_k, uint32_t block_m, uint32_t block_n, uint32_t block_k,
              uint32_t num_groups, uint32_t num_tma_multicast, GemmType gemm_type,
-             LayoutIndexType* grouped_layout, cudaStream_t stream, int num_sms,
-             uint32_t smem_size) {
+             LayoutIndexType* grouped_layout, cudaStream_t stream, int num_sms, uint32_t smem_size,
+             bool configure_smem_attr = true) {
   auto tma_a_desc = make_2d_tma_a_desc(reinterpret_cast<__nv_fp8_e4m3*>(mat_a), shape_m, shape_k,
                                        block_m, block_k, num_groups, gemm_type, ld_a);
   auto tma_b_desc = make_2d_tma_b_desc(reinterpret_cast<__nv_fp8_e4m3*>(mat_b), shape_n, shape_k,
@@ -193,8 +193,10 @@ void runGemm(cudaKernel_t kernel, void* mat_a, int ld_a, void* mat_b, int ld_b, 
 
   constexpr uint32_t kNumTMAThreads = 128;
   constexpr uint32_t kNumMathThreadsPerGroup = 128;
-  DG_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      smem_size) == cudaSuccess);
+  if (configure_smem_attr) {
+    DG_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        smem_size) == cudaSuccess);
+  }
 
   // Cluster launch
   cudaLaunchConfig_t config;
@@ -229,7 +231,7 @@ void runGemmSwapAB(cudaKernel_t kernel, void* mat_a, int ld_a, void* mat_b, int 
                    uint32_t shape_k, uint32_t block_m, uint32_t block_n, uint32_t block_k,
                    uint32_t num_groups, uint32_t num_tma_multicast, GemmType gemm_type,
                    LayoutIndexType* grouped_layout, cudaStream_t stream, int num_sms,
-                   uint32_t smem_size) {
+                   uint32_t smem_size, bool configure_smem_attr = true) {
   auto tma_a_desc =
       make_2d_tma_a_desc_swapAB(reinterpret_cast<__nv_fp8_e4m3*>(mat_a), shape_m, shape_k, block_m,
                                 block_k, num_groups, gemm_type, ld_a);
@@ -244,8 +246,10 @@ void runGemmSwapAB(cudaKernel_t kernel, void* mat_a, int ld_a, void* mat_b, int 
 
   constexpr uint32_t kNumTMAThreads = 128;
   constexpr uint32_t kNumMathThreadsPerGroup = 128;
-  DG_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      smem_size) == cudaSuccess);
+  if (configure_smem_attr) {
+    DG_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        smem_size) == cudaSuccess);
+  }
 
   // Cluster launch
   cudaLaunchConfig_t config;
@@ -278,7 +282,7 @@ void runGemm(cudaKernel_t kernel, void* mat_a, int ld_a, void* mat_b, int ld_b, 
              uint32_t shape_k, uint32_t block_m, uint32_t block_n, uint32_t block_k,
              uint32_t num_groups, uint32_t num_tma_multicast, GemmType gemm_type,
              LayoutIndexType* problem_m_offsets, cudaStream_t stream, int num_sms,
-             uint32_t smem_size, uint32_t max_shape_m_padded) {
+             uint32_t smem_size, uint32_t max_shape_m_padded, bool configure_smem_attr = true) {
   auto tma_a_desc = make_2d_tma_a_desc(reinterpret_cast<__nv_fp8_e4m3*>(mat_a), shape_m, shape_k,
                                        block_m, block_k, num_groups, gemm_type);
   auto tma_b_desc = make_2d_tma_b_desc(reinterpret_cast<__nv_fp8_e4m3*>(mat_b), shape_n, shape_k,
@@ -289,8 +293,10 @@ void runGemm(cudaKernel_t kernel, void* mat_a, int ld_a, void* mat_b, int ld_b, 
                                        block_m, block_n, num_groups, gemm_type);
   constexpr uint32_t kNumTMAThreads = 128;
   constexpr uint32_t kNumMathThreadsPerGroup = 128;
-  DG_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      smem_size) == cudaSuccess);
+  if (configure_smem_attr) {
+    DG_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        smem_size) == cudaSuccess);
+  }
 
   // Cluster launch
   cudaLaunchConfig_t config;
@@ -325,7 +331,8 @@ void runGemmSwapAB(cudaKernel_t kernel, void* mat_a /* weight*/, int ld_a, void*
                    uint32_t shape_k, uint32_t block_m, uint32_t block_n, uint32_t block_k,
                    uint32_t num_groups, uint32_t num_tma_multicast, GemmType gemm_type,
                    LayoutIndexType* problem_n_offsets, cudaStream_t stream, int num_sms,
-                   uint32_t smem_size, uint32_t max_shape_n_padded) {
+                   uint32_t smem_size, uint32_t max_shape_n_padded,
+                   bool configure_smem_attr = true) {
   // Create tensor mappings using swapAB version functions, note the parameter order
   auto tma_a_desc = make_2d_tma_a_desc_swapAB(reinterpret_cast<__nv_fp8_e4m3*>(mat_a), shape_m,
                                               shape_k, block_m, block_k, num_groups, gemm_type);
@@ -337,8 +344,10 @@ void runGemmSwapAB(cudaKernel_t kernel, void* mat_a /* weight*/, int ld_a, void*
                                               shape_n, block_m, block_n, num_groups, gemm_type);
   constexpr uint32_t kNumTMAThreads = 128;
   constexpr uint32_t kNumMathThreadsPerGroup = 128;
-  DG_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      smem_size) == cudaSuccess);
+  if (configure_smem_attr) {
+    DG_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        smem_size) == cudaSuccess);
+  }
 
   // Cluster launch
   cudaLaunchConfig_t config;
@@ -370,7 +379,7 @@ void runGemm(cudaKernel_t kernel, void* mat_a, uint64_t ld_a, uint64_t stride_a,
              float* scales_a, float* scales_b, uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
              uint32_t block_m, uint32_t block_n, uint32_t block_k, uint32_t num_groups,
              uint32_t num_tma_multicast, GemmType gemm_type, cudaStream_t stream, int num_sms,
-             uint32_t smem_size) {
+             uint32_t smem_size, bool configure_smem_attr = true) {
   auto tma_a_desc =
       make_2d_tma_a_desc(reinterpret_cast<__nv_fp8_e4m3*>(mat_a), shape_m * num_groups, shape_k,
                          block_m, block_k, num_groups, gemm_type, ld_a);
@@ -382,8 +391,10 @@ void runGemm(cudaKernel_t kernel, void* mat_a, uint64_t ld_a, uint64_t stride_a,
                                        block_m, block_n, num_groups, gemm_type, ld_d * 2);
   constexpr uint32_t kNumTMAThreads = 128;
   constexpr uint32_t kNumMathThreadsPerGroup = 128;
-  DG_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      smem_size) == cudaSuccess);
+  if (configure_smem_attr) {
+    DG_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        smem_size) == cudaSuccess);
+  }
 
   // Cluster launch
   cudaLaunchConfig_t config;
