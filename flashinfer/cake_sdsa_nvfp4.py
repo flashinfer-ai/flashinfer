@@ -23,7 +23,10 @@ query row, BF16 output. Each target has the kernels tuned on one GPU:
 * ``sm100`` (compute capability 10.0, tuned on GB200): ``mtp0``, ``small`` and
   ``large``;
 * ``sm103`` (compute capability 10.3, tuned on GB300): ``mtp0``, ``large`` and
-  ``prefill``.
+  ``prefill``;
+* ``sm107`` (compute capability 10.7, VR200): the sm103 kernels built for sm_107a. Every
+  decode call runs ``mtp0`` (this differs from the sm103 decode routing); prefill chunks
+  take the sm103 route, ``prefill``.
 
 Every kernel takes exactly 32 query heads; calls with another head count are
 the caller's to run on trtllm-gen.
@@ -124,12 +127,19 @@ ROUTING: Dict[str, Routing] = {
         chunk=((1, PREFILL),),
     ),
 }
+# VR200 (212 SMs, no hardware NVFP4 dequantize instruction): measured at 8K and 128K tokens,
+# 1-220 requests of 1-8 rows. mtp0 wins nearly every cell. large is about 10% faster only at 8K
+# tokens (4 rows with 160-208 requests, 8 rows with 80-104 and 192-208 requests); at 128K it is
+# 1.5-2x slower from 64 requests on (e.g. 269 vs 133 us at 220 requests of 4 rows). So every
+# decode call takes mtp0, unlike sm103 (e.g. 3 rows x 27 requests: sm103 picks large);
+# prefill chunks take prefill, the same route as sm103.
+ROUTING["sm107"] = Routing(decode={8: ((1, MTP0),)}, chunk=((1, PREFILL),))
 
 
 def select_kernel(target: str, rows_per_request: int, batch_size: int) -> str:
     """The choice for a 32-head call with ``batch_size`` requests of
     ``rows_per_request`` query rows each on ``target`` (``"sm100"`` or
-    ``"sm103"``): a kernel, or :data:`TRTLLM_GEN` for a call that runs on
+    ``"sm103"`` or ``"sm107"``): a kernel, or :data:`TRTLLM_GEN` for a call that runs on
     trtllm-gen."""
     if rows_per_request < 1 or batch_size < 1:
         raise ValueError(
@@ -147,7 +157,9 @@ def target_of(device: torch.device) -> Optional[str]:
     """The kernels' target for a device, or ``None`` when no kernels serve it."""
     if device.type != "cuda":
         return None
-    return {(10, 0): "sm100", (10, 3): "sm103"}.get(get_compute_capability(device))
+    return {(10, 0): "sm100", (10, 3): "sm103", (10, 7): "sm107"}.get(
+        get_compute_capability(device)
+    )
 
 
 @functools.cache

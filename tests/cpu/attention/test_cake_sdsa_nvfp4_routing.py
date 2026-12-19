@@ -23,7 +23,11 @@ import flashinfer.cake_sdsa_nvfp4 as cake
 MTP0, SMALL, LARGE, PREFILL = cake.MTP0, cake.SMALL, cake.LARGE, cake.PREFILL
 TRTLLM_GEN = cake.TRTLLM_GEN
 # The kernels each target's module has.
-TARGET_KERNELS = {"sm100": {MTP0, SMALL, LARGE}, "sm103": {MTP0, LARGE, PREFILL}}
+TARGET_KERNELS = {
+    "sm100": {MTP0, SMALL, LARGE},
+    "sm103": {MTP0, LARGE, PREFILL},
+    "sm107": {MTP0, LARGE, PREFILL},
+}
 
 
 def test_routing_tables():
@@ -52,6 +56,10 @@ def test_routing_tables():
         # its rows per request: 2 rows stay on mtp0, 3 reach large.
         ("sm103", 2, 512, MTP0),
         ("sm103", 3, 27, LARGE),
+        # sm107 runs every decode call on mtp0 and prefill chunks on prefill.
+        ("sm107", 3, 27, MTP0),
+        ("sm107", 8, 220, MTP0),
+        ("sm107", 9, 1, PREFILL),
     ],
 )
 def test_select_kernel_boundaries(target, rows, batch, expected):

@@ -298,6 +298,24 @@ __device__ __forceinline__ void nvfp4_e4m3_tables(uint32_t sf2, uint32_t& lo0, u
 // by sg and XORed in.
 __device__ __forceinline__ void nvfp4_e4m3_select(uint32_t packed, uint32_t lo, uint32_t hi, uint32_t sg,
                                                   uint32_t& first, uint32_t& second) {
+#if __CUDA_ARCH__ >= 1070
+    // sm_107a (VR200) has no mul.e4m3x4.e2m1x4.e4m3x4: the signs come from prmt, which replicates the sign bit of
+    // the selected byte (nibble i's sign is bit 4i+3, so bytes of (packed << 4) and packed, sign-replicated).
+    asm("{\n\t"
+        ".reg .b32 m, h, g, a;\n\t"
+        "and.b32 m, %2, 0x77777777;\n\t"
+        "prmt.b32 %0, %3, %4, m;\n\t"
+        "shr.u32 h, m, 16;\n\t"
+        "prmt.b32 %1, %3, %4, h;\n\t"
+        "shl.b32 a, %2, 4;\n\t"
+        "prmt.b32 g, a, %2, 0xD9C8;\n\t"
+        "and.b32 g, g, %5;\n\t"
+        "xor.b32 %0, %0, g;\n\t"
+        "prmt.b32 g, a, %2, 0xFBEA;\n\t"
+        "and.b32 g, g, %5;\n\t"
+        "xor.b32 %1, %1, g;\n\t"
+        "}" : "=&r"(first), "=&r"(second) : "r"(packed), "r"(lo), "r"(hi), "r"(sg));
+#else
     asm("{\n\t"
         ".reg .b32 m, h, g;\n\t"
         ".reg .b16 pl, ph;\n\t"
@@ -313,6 +331,7 @@ __device__ __forceinline__ void nvfp4_e4m3_select(uint32_t packed, uint32_t lo, 
         "and.b32 g, g, %5;\n\t"
         "xor.b32 %1, %1, g;\n\t"
         "}" : "=&r"(first), "=&r"(second) : "r"(packed), "r"(lo), "r"(hi), "r"(sg), "r"(0x38383838u));
+#endif
 }
 // The (lo, hi) table of scale byte sf from the CTA's shared-memory copy (built by nvfp4_e4m3_tables); the sign mask
 // is 0 for a NaN scale, whose magnitude bytes are all 0x7F.

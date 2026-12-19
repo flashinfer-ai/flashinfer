@@ -21,7 +21,13 @@ tuned on that GPU.
 import functools
 
 from . import env as jit_env
-from .core import JitSpec, gen_jit_spec, sm100a_nvcc_flags, sm103a_nvcc_flags
+from .core import (
+    JitSpec,
+    gen_jit_spec,
+    sm100a_nvcc_flags,
+    sm103a_nvcc_flags,
+    sm107a_nvcc_flags,
+)
 
 # Compile units of each module, relative to csrc/cake_sdsa_nvfp4/<target>/.
 _SOURCES = {
@@ -38,18 +44,25 @@ _SOURCES = {
         "prefill/main.cu",
     ),
 }
-_NVCC_FLAGS = {"sm100": sm100a_nvcc_flags, "sm103": sm103a_nvcc_flags}
+# sm107 (VR200) builds the sm103 kernel sources with the sm_107a flags.
+_SOURCE_DIR = {"sm100": "sm100", "sm103": "sm103", "sm107": "sm103"}
+_SOURCES["sm107"] = _SOURCES["sm103"]
+_NVCC_FLAGS = {
+    "sm100": sm100a_nvcc_flags,
+    "sm103": sm103a_nvcc_flags,
+    "sm107": sm107a_nvcc_flags,
+}
 
 
 @functools.cache
 def gen_cake_sdsa_nvfp4_module(target: str) -> JitSpec:
-    """Generate the JIT spec of one target's kernels (``"sm100"`` or ``"sm103"``).
+    """Generate the JIT spec of one target's kernels (``"sm100"``, ``"sm103"`` or ``"sm107"``).
 
     The kernels use tcgen05 and are tuned for one GPU each, so a module is built
     for its own target whatever else the compilation context lists. They need
     the CUDA 13.4 assembler (common.cuh stops older ones with an error).
     """
-    csrc_dir = jit_env.FLASHINFER_CSRC_DIR / "cake_sdsa_nvfp4" / target
+    csrc_dir = jit_env.FLASHINFER_CSRC_DIR / "cake_sdsa_nvfp4" / _SOURCE_DIR[target]
     return gen_jit_spec(
         f"cake_sdsa_nvfp4_{target}a",
         [csrc_dir / source for source in _SOURCES[target]],
