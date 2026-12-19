@@ -76,9 +76,10 @@ class NVLinkOneSidedConfig:
         launch. ``None`` (default) enables it on compute capability 9.0 and
         newer.
     extra_payload_bytes_per_token : int
-        Bytes reserved per token in the dispatch receive region beyond its
-        activations (``MoEEpCommParams.dispatch_format``), scale factors and
-        routing. Default 0.
+        Bytes reserved per token in the dispatch receive region for the
+        ``extra_payloads`` of :meth:`NVLinkOneSidedAlltoAll.dispatch`: the sum
+        of their row sizes. Extra payloads need ``sync_protocol="fence"``: the
+        sentinel protocol does not carry opaque bytes. Default 0.
     eplb_stats_num_experts : int
         Largest number of EPLB statistics a rank contributes to a dispatch
         (see Notes); at most ``MoEEpCommParams.num_experts``. 0 (default)

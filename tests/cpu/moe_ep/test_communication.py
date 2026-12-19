@@ -428,11 +428,13 @@ def test_cake_payload_plumbing(fake_cake) -> None:
 
     payloads, rt, _, kwargs = fake_cake.calls["dispatch"]
     assert rt == 2
+    # Payloads are ordered descending by element size so Cake's contiguous
+    # workspace packing stays aligned to every payload's element size.
     assert [p.dtype for p in payloads] == [
-        torch.bfloat16,
-        torch.uint8,
         torch.int32,
         torch.float32,
+        torch.bfloat16,
+        torch.uint8,
     ]
     # enable_pdl=None leaves the choice to the ops (device_support_pdl).
     assert kwargs["enable_pdl"] is None
@@ -445,6 +447,7 @@ def test_cake_payload_plumbing(fake_cake) -> None:
     assert result.hidden_states_scale.shape == (4, 1)
     assert result.topk_ids.shape == (4, 2)
     assert result.topk_weights.dtype == torch.float32
+    assert result.extra_payloads == ()
 
     buffer = comm.get_combine_input_buffer(torch.bfloat16)
     assert buffer.shape == (4, 8)
@@ -463,6 +466,32 @@ def test_cake_payload_plumbing(fake_cake) -> None:
     comm.dispatch(hidden, ids, weights)
     comm.combine(torch.zeros(6, 8, dtype=torch.bfloat16))
     assert fake_cake.calls["combine"][2][-1] is False
+
+    # Mixed-dtype extras (narrow uint8 before wider int32) are sorted by
+    # element size for Cake's op and returned in the caller's order.
+    extra = (torch.ones(2, 3, dtype=torch.uint8), torch.ones(2, 4, dtype=torch.int32))
+    result = comm.dispatch(hidden, ids, extra_payloads=extra)
+    payloads = fake_cake.calls["dispatch"][0]
+    assert [p.element_size() for p in payloads] == sorted(
+        (p.element_size() for p in payloads), reverse=True
+    )
+    assert [(p.dtype, p.shape) for p in result.extra_payloads] == [
+        (torch.uint8, (6, 3)),
+        (torch.int32, (6, 4)),
+    ]
+    comm.combine(torch.zeros(6, 8, dtype=torch.bfloat16))
+
+    # Invalid extra payloads fail before the dispatch op runs.
+    fake_cake.calls.pop("dispatch")
+    for bad_extra, match in (
+        (torch.ones(2, dtype=torch.int32), "2-D"),
+        (torch.ones(1, 4, dtype=torch.int32), "2 rows"),
+        (torch.ones(2, 8, dtype=torch.int32)[:, ::2], "contiguous"),
+        (torch.ones(2, 4, dtype=torch.int32, device="meta"), "device|cpu"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            comm.dispatch(hidden, ids, extra_payloads=(bad_extra,))
+        assert "dispatch" not in fake_cake.calls
 
     with pytest.raises(ValueError, match="runtime_max_tokens_per_rank"):
         comm.dispatch(hidden, ids, weights, runtime_max_tokens_per_rank=4)
@@ -561,7 +590,7 @@ _ONE_SIDED_LAYOUT = {
     "COMBINE_INPUT_SIZE_INDEX": 16,
     "WORKSPACE_SIZE_INDEX": 24,
     "MAX_RANKS": 256,
-    "MAX_PAYLOADS": 4,
+    "MAX_PAYLOADS": 6,
     "WORKSPACE_ALIGNMENT": 256,
 }
 
@@ -682,7 +711,7 @@ def test_nvlink_one_sided_sizes_workspace_by_format(fake_one_sided) -> None:
     tokens = ep * max_tokens
     # NVFP4 values and scales, int32 ids, FP32 weights and the extra payload,
     # plus one alignment unit for each payload's own boundary.
-    assert dispatch == tokens * (32 + 4 + 2 * 4 * 2 + 16) + 4 * 256
+    assert dispatch == tokens * (32 + 4 + 2 * 4 * 2 + 16) + 6 * 256
     assert combine_input == tokens * 64 * 2
 
 
@@ -1193,6 +1222,7 @@ def test_nvlink_one_sided_payload_plumbing(fake_one_sided) -> None:
     assert result.hidden_states_scale.shape == (4, 16)
     assert result.topk_ids.shape == (4, 4)
     assert result.topk_weights.dtype == torch.float32
+    assert result.extra_payloads == ()
 
     buffer = comm.get_combine_input_buffer(torch.bfloat16)
     assert buffer.shape == (4, 8)
@@ -1211,6 +1241,39 @@ def test_nvlink_one_sided_payload_plumbing(fake_one_sided) -> None:
     assert (
         comm.combine(torch.zeros(6, 8, dtype=torch.bfloat16), output=output) is output
     )
+
+    # Extra payloads need the fence protocol for every step: "auto" and
+    # "sentinel" instances reject them.
+    extra = (torch.ones(2, 3, dtype=torch.int32), torch.ones(2, 16, dtype=torch.uint8))
+    for protocol in ("auto", "sentinel"):
+        other = _one_sided(_params(num_experts=8, top_k=4), sync_protocol=protocol)
+        with pytest.raises(ValueError, match='sync_protocol="fence"'):
+            other.dispatch(hidden, ids, weights, extra_payloads=extra)
+        assert other._round is None
+    # On a fence instance they travel after the routing and come back in their
+    # order.
+    comm = _one_sided(_params(num_experts=8, top_k=4), sync_protocol="fence")
+    result = comm.dispatch(hidden, ids, weights, extra_payloads=extra)
+    payloads = calls["dispatch"][1]
+    assert payloads[3:] == list(extra)
+    assert [(p.dtype, p.shape) for p in result.extra_payloads] == [
+        (torch.int32, (6, 3)),
+        (torch.uint8, (6, 16)),
+    ]
+    assert result.topk_weights.shape == (6, 4)
+    comm.combine(torch.zeros(6, 8, dtype=torch.bfloat16))
+
+    # Invalid extra payloads are rejected before dispatch starts.
+    calls.pop("dispatch")
+    for bad_extra, match in (
+        (torch.ones(2, dtype=torch.int32), "2-D"),
+        (torch.ones(1, 3, dtype=torch.int32), "2 rows"),
+        (torch.ones(2, 6, dtype=torch.int32)[:, ::2], "contiguous"),
+        (torch.ones(2, 3, dtype=torch.int32, device="meta"), "cpu"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            comm.dispatch(hidden, ids, weights, extra_payloads=(bad_extra,))
+        assert "dispatch" not in calls
 
     with pytest.raises(ValueError, match="runtime_max_tokens_per_rank"):
         comm.dispatch(hidden, ids, weights, runtime_max_tokens_per_rank=4)
@@ -1303,6 +1366,8 @@ def test_nvlink_two_sided_marks_padding_rows_invalid(monkeypatch) -> None:
     _, recv_hidden, args = calls["comm"][-1]
     assert recv_hidden.shape == (3, 8) and args[2] == "workspace"
 
+    assert result.extra_payloads == ()
+
     out = torch.empty(1, 8)
     assert comm.combine(torch.ones(3, 8), output=out) is out
     # One row per top-k slot of the single local token, summed over the slots.
@@ -1320,6 +1385,46 @@ def test_nvlink_two_sided_marks_padding_rows_invalid(monkeypatch) -> None:
         combined = comm.combine(expert_output, output=out)
         assert len(calls["comm"]) == num_calls + 1 and combined.shape == (0, 8)
         assert out is None or combined is out
+
+    extra = torch.ones(1, 4, dtype=torch.int32)
+    result = comm.dispatch(
+        torch.ones(1, 8), torch.tensor([[1, 3]]), extra_payloads=(extra,)
+    )
+    sent, (recv_extra,) = calls["comm"][-1][0], result.extra_payloads
+    assert sent is extra and recv_extra.dtype == torch.int32
+    assert recv_extra.shape == (3, 4)
+    comm.combine(torch.ones(3, 8))
+
+    # Zero-token ranks with a valid extra row width still run cleanly.
+    zero_extra = torch.empty(0, 4, dtype=torch.int32)
+    result = comm.dispatch(
+        torch.ones(0, 8),
+        torch.ones(0, 2, dtype=torch.int32),
+        extra_payloads=(zero_extra,),
+    )
+    assert result.extra_payloads[0].shape == (3, 4)
+    assert result.extra_payloads[0].dtype == torch.int32
+    comm.combine(torch.ones(3, 8))
+
+    # Invalid extra payloads fail before prepare() runs any collective.
+    calls.pop("prepare")
+    unaligned = torch.ones(1, 5, dtype=torch.int32).as_strided((1, 4), (4, 1), 1)
+    for bad_extra, match in (
+        (torch.ones(1, dtype=torch.int32), "2-D"),
+        (torch.ones(2, 4, dtype=torch.int32), "1 rows"),
+        (torch.ones(1, 8, dtype=torch.int32)[:, ::2], "contiguous"),
+        (torch.ones(1, 4, dtype=torch.int32, device="meta"), "cpu"),
+        (torch.ones(1, 0, dtype=torch.int32), "positive multiple of 16"),
+        (torch.ones(1, 3, dtype=torch.int32), "positive multiple of 16"),
+        (torch.ones(1, 240 * 1024 + 16, dtype=torch.uint8), "at most"),
+        (torch.ones(1, 1, dtype=torch.complex128), "divide 8"),
+        (unaligned, "16-byte aligned"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            comm.dispatch(
+                torch.ones(1, 8), torch.tensor([[1, 3]]), extra_payloads=(bad_extra,)
+            )
+        assert "prepare" not in calls
 
     comm.destroy()
     with pytest.raises(RuntimeError, match="destroyed"):
