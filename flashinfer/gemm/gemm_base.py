@@ -10878,7 +10878,15 @@ _CUTEDSL_LOW_LATENCY_SHORTLIST_STAGES = (4, 8, 6, 12)
 
 
 def _cutedsl_low_latency_max_tactics() -> int:
-    """``FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS``; 0 is full search."""
+    """``FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS``; 0 is full search.
+
+    The global ``FLASHINFER_AUTOTUNE_MAX_CANDIDATES=0`` switch also means
+    full search, so it overrides this runner's own budget: profiling only
+    the shortlist while the tuning cache records a full-search winner would
+    suppress a later full-search retune.
+    """
+    if autotune_max_candidates() is None:
+        return 0
     budget = int(
         os.environ.get(
             "FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS",
