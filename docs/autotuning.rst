@@ -680,6 +680,39 @@ with ``torchrun``), you could use separate output files per rank and merge them 
    expected to be atomic on most network filesystems (NFS, Lustre) per POSIX
    semantics.  FlashInfer's cubin caching also relies on this guarantee.
 
+Seeding a fresh worker without shared storage
+--------------------------------------------
+
+With the experimental managed cache, a worker can send the runner selections
+it used during warmup to another worker. The framework supplies the transport.
+Exchange these bytes only with trusted peers.
+
+.. code-block:: python
+
+    # Source process
+    with flashinfer.autotune_v2(cache_root=source_dir):
+        model(dummy_inputs)
+    payload = flashinfer.export_autotune_cache()
+
+    # Fresh destination process, after receiving payload
+    try:
+        flashinfer.install_autotune_cache(payload, cache_root=local_dir)
+    except (ValueError, OSError):
+        logger.warning("Could not seed the autotune cache", exc_info=True)
+    with flashinfer.autotune_v2(cache_root=local_dir):
+        model(dummy_inputs)
+
+Pass the same optional ``measurement_policy`` to both warmups and to installation.
+For ``cache_scope="context"``, export inside the source context. Export includes
+the active identity's runner winners since the last clear or reload. It omits
+entries merely preloaded from disk and custom tuning protocols.
+
+Install before first attaching the destination store. It returns the number
+of new entries, leaving local files in place. An incompatible environment or
+a damaged payload raises ``ValueError`` before publication. A filesystem error
+(including unavailable hard links) can leave some entries installed. Always
+run the usual warmup so missing or rejected selections are profiled locally.
+
 Custom tuning protocols
 -----------------------
 

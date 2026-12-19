@@ -441,9 +441,16 @@ Persistence and orchestration stay separate responsibilities.
   into the store while another group finalizes if identical snapshots are required.
   Composes with [#3187](https://github.com/flashinfer-ai/flashinfer/pull/3187), which fixes the
   in-session window by all-reducing measured times before the argmin.
-- **No shared filesystem**: a small opaque boundary — `export()` produces bytes the framework
-  broadcasts without parsing, `install()` verifies the environment fingerprint and publishes
-  locally. Not yet implemented.
+- **No shared filesystem**: `export_autotune_cache()` snapshots the ordinary runner winners
+  used by this process under the active managed identity. It preserves the portable tactic,
+  measurement provenance and candidate set. It excludes untouched disk entries, v1 records,
+  delegated protocols and keys that lack a structural encoding. The snapshot can span several
+  warmups in one process. Export before reload or clearing the in-memory winners.
+  The framework transports the opaque bytes to a trusted peer. Before the destination's first
+  attachment, `install_autotune_cache()` checks the checksum and the complete local manifest,
+  including the measurement policy and schema. It publishes missing entries individually
+  via same-directory hard links so a concurrent local publish wins. There is no cross-key
+  transaction or rank agreement. Each worker must still run normal warmup.
 
 ## 3. Why v2 is a separate entry point
 
@@ -550,8 +557,6 @@ own region routing and must track warmup by identity/region, not one global
 
 ## 6. Limitations and future work
 
-- **Opaque `export()` / `install()`** for multi-node distribution without a shared filesystem —
-  designed, not implemented.
 - **cuDNN plan sidecar** (after #3707): serialize the winning plan next to the entry to skip
   plan-list enumeration on load.
 - **Per-runner `validate_tactic` adoption** — the hook exists; runners opt in separately.
