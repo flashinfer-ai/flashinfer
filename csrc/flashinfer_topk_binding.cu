@@ -38,6 +38,8 @@ void radix_topk_ragged_transform(TensorView input, TensorView output_indices, Te
 
 bool can_implement_filtered_topk();
 
+bool can_implement_compact_filtered_topk();
+
 void cub_topk_page_table_transform(
     TensorView input, TensorView output_page_table, TensorView src_page_table, TensorView lengths,
     Optional<TensorView> maybe_output_raw_indices, Optional<TensorView> maybe_workspace_buffer,
@@ -73,6 +75,8 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(radix_topk_ragged_transform, radix_topk_ragged_tra
 
 // Check if GPU supports FilteredTopK algorithm
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(can_implement_filtered_topk, can_implement_filtered_topk);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(can_implement_compact_filtered_topk,
+                              can_implement_compact_filtered_topk);
 
 // CUB DeviceBatchedTopK-backed Top-K and its workspace size query
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(cub_topk_page_table_transform, cub_topk_page_table_transform);

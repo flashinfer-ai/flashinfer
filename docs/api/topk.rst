@@ -35,3 +35,4 @@ Utility Functions
   :toctree: ../generated
 
   topk.can_implement_filtered_topk
+  topk.can_implement_compact_filtered_topk

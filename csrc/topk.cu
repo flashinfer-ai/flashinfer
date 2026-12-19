@@ -229,3 +229,5 @@ void radix_topk_ragged_transform(TensorView input, TensorView output_indices, Te
 }
 
 bool can_implement_filtered_topk() { return sampling::CanImplementFilteredTopK(); }
+
+bool can_implement_compact_filtered_topk() { return sampling::CanImplementCompactFilteredTopK(); }
