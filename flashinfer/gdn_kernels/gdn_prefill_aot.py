@@ -29,6 +29,8 @@ heads (the Qwen3-Next / Qwen3.5 GDN layers) at tensor parallelism 1, 2, 4 and
 
 import itertools
 
+import torch
+
 from ..jit.cute_dsl_aot import CuteDslAOTOperation
 
 _MODULE = "gdn_blackwell_prefill"
@@ -55,6 +57,12 @@ def _head_pairs() -> tuple:
             }
         )
     )
+
+
+def blackwell_runtime_supported() -> bool:
+    """``chunk_gated_delta_rule`` rejects SM10x/SM11x below CUDA 13, so the
+    cu12 provider wheels ship no Blackwell GDN prefill kernels."""
+    return int((torch.version.cuda or "0").split(".")[0]) >= 13
 
 
 def _keys(arch: str):
@@ -118,6 +126,8 @@ def _keys(arch: str):
 def _configs(arch: str) -> dict:
     from .blackwell.gdn_prefill import _prefill_kernel_name
 
+    if not blackwell_runtime_supported():
+        return {}
     return {_prefill_kernel_name(*key): key for key in _keys(arch)}
 
 

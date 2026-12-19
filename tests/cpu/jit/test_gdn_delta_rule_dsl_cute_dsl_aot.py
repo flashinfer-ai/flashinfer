@@ -51,6 +51,66 @@ def test_names_do_not_depend_on_sm_count(arch, monkeypatch):
         aot._captured.cache_clear()
 
 
+@pytest.mark.parametrize("cuda", ["12.9", None])
+def test_cuda12_ships_no_blackwell_kernels(cuda, monkeypatch):
+    # The cu129 provider wheels still build sm100a/sm103a, where the runtime
+    # rejects GDN prefill (CP or not): enumerating must not raise.
+    monkeypatch.setattr(torch.version, "cuda", cuda)
+    aot._captured.cache_clear()
+    try:
+        for arch in ("sm100a", "sm103a", "sm110a"):
+            assert _OPS["gdn_delta_rule_dsl_blackwell"].configs(arch) == {}
+        # SM90/SM12x have no CUDA 13 requirement.
+        assert _OPS["gdn_delta_rule_dsl"].configs("sm90a")
+    finally:
+        aot._captured.cache_clear()
+
+
+def _device_caches():
+    from flashinfer.gdn_kernels.blackwell import gdn_prefill
+
+    return (gdn_prefill._get_compiled_cache, ccc._gpu_arch_cached)
+
+
+def test_capture_leaves_runtime_caches_as_found():
+    sentinel = ("not", "a", "real", "key")
+    ccc._in_mem_compile_cache[sentinel] = "compiled"
+    aot._captured.cache_clear()
+    try:
+        assert _OPS["gdn_delta_rule_dsl_blackwell"].configs("sm100a")
+        assert _OPS["gdn_delta_rule_dsl"].configs("sm120a")
+        # Nothing the capture cached (no-op kernels, simulated device answers)
+        # can serve a later real call; what a real call cached is kept.
+        assert ccc._in_mem_compile_cache == {sentinel: "compiled"}
+        for cached in _device_caches():
+            assert cached.cache_info().currsize == 0
+    finally:
+        ccc._in_mem_compile_cache.pop(sentinel, None)
+        aot._captured.cache_clear()
+
+
+@pytest.mark.parametrize("warm,arch", [("sm120a", "sm121a"), ("sm121a", "sm120a")])
+def test_capture_ignores_warm_device_caches(warm, arch):
+    """A real call on one SM12x part must not make another part's capture
+    reuse its arch: the device-keyed caches answer for cuda:0 alone."""
+    from unittest import mock
+
+    aot._captured.cache_clear()
+    try:
+        clean = set(_OPS["gdn_delta_rule_dsl"].configs(arch))
+        aot._captured.cache_clear()
+        with mock.patch.object(
+            torch.cuda, "get_device_capability", lambda *_: aot._CAPABILITIES[warm]
+        ):
+            ccc.sm12x_gpu_arch("cuda:0")
+        assert ccc._gpu_arch_cached.cache_info().currsize == 1
+        assert set(_OPS["gdn_delta_rule_dsl"].configs(arch)) == clean
+        assert clean.isdisjoint(_OPS["gdn_delta_rule_dsl"].configs(warm))
+    finally:
+        ccc._gpu_arch_cached.cache_clear()
+        aot._captured.cache_clear()
+
+
 def test_fake_arg_keeps_dlpack_layout():
     from cutlass.cute.runtime import from_dlpack
 

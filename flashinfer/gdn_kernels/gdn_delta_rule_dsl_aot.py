@@ -29,6 +29,7 @@ import torch
 
 from ..jit.cute_dsl_aot import CuteDslAOTOperation
 from ..jit.cute_dsl_core import JitSpecCuteDsl, _hash_source_files
+from .gdn_prefill_aot import blackwell_runtime_supported
 
 _CAPABILITIES = {
     "sm90a": (9, 0),
@@ -57,6 +58,7 @@ _MAX_SMEM_PER_SM = {
     "sm120a": 102400,
     "sm121a": 102400,
 }
+_BLACKWELL_ARCHS = frozenset({"sm100a", "sm103a", "sm110a"})
 _MODEL_HEADS = ((16, 32), (16, 48), (16, 64))
 _TP_SIZES = (1, 2, 4, 8)
 _HEAD_DIM = 128
@@ -178,6 +180,48 @@ def _run_warmup(heads, state_dtype, use_cp):
         )
 
 
+def _gdn_function_caches():
+    """The ``functools`` caches defined in the GDN prefill modules.
+
+    Several are keyed by device index alone (compile options, the Blackwell
+    compiled-kernel cache), so they hold the simulated device's answers.
+    """
+    for module in list(sys.modules.values()):
+        name = getattr(module, "__name__", "")
+        if name == __name__ or not (
+            name == "flashinfer.gdn_prefill"
+            or name.startswith("flashinfer.gdn_kernels.")
+        ):
+            continue
+        for value in list(vars(module).values()):
+            if getattr(value, "__module__", None) == name and hasattr(
+                value, "cache_clear"
+            ):
+                yield value
+
+
+@contextlib.contextmanager
+def _isolated_caches():
+    """Capture from empty caches and leave none of the capture behind.
+
+    A warm entry would skip the compile the capture records; a captured entry
+    (a no-op kernel, a simulated arch) would serve later real calls.
+    """
+    from .delta_rule_dsl import custom_compile_cache
+
+    compiled = dict(custom_compile_cache._in_mem_compile_cache)
+    for cached in _gdn_function_caches():
+        cached.cache_clear()
+    custom_compile_cache._in_mem_compile_cache.clear()
+    try:
+        yield
+    finally:
+        for cached in _gdn_function_caches():
+            cached.cache_clear()
+        custom_compile_cache._in_mem_compile_cache.clear()
+        custom_compile_cache._in_mem_compile_cache.update(compiled)
+
+
 @functools.cache
 def _captured(arch):
     """``{(module, kernel name): (compile_fn, key files)}`` of every form on ``arch``."""
@@ -198,6 +242,7 @@ def _captured(arch):
         return lambda *args, **kwargs: None
 
     with contextlib.ExitStack() as stack:
+        stack.enter_context(_isolated_caches())
         stack.enter_context(
             mock.patch.object(custom_compile_cache, "_capture_hook", record)
         )
@@ -218,6 +263,8 @@ def _captured(arch):
 
 
 def _configs(module_name, arch):
+    if arch in _BLACKWELL_ARCHS and not blackwell_runtime_supported():
+        return {}
     return {
         name: (arch, name) for module, name in _captured(arch) if module == module_name
     }
@@ -255,7 +302,7 @@ GDN_DELTA_RULE_DSL_AOT_OPERATIONS = (
     ),
     CuteDslAOTOperation(
         "gdn_delta_rule_dsl_blackwell",
-        frozenset({"sm100a", "sm103a", "sm110a"}),
+        _BLACKWELL_ARCHS,
         functools.partial(_configs, "gdn_delta_rule_dsl_blackwell"),
         functools.partial(_make_spec, "gdn_delta_rule_dsl_blackwell"),
     ),
