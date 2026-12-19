@@ -2521,6 +2521,55 @@ batch_deepgemm_fp8_nt_groupwise_trace = TraceTemplate(
 )
 
 
+def _batch_cute_fp8_nt_groupwise_init(
+    *,
+    batch_size: int,
+    M_max: int = 128,
+    N: int = 4096,
+    K: int = 4096,
+    K_div_128: int = 0,
+    N_div_128: int = 0,
+    backend: str = "cute",
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """Replay the SM120 float-scale variant without falling back to DeepGEMM."""
+    inputs = _batch_deepgemm_fp8_nt_groupwise_init(
+        batch_size=batch_size, M_max=M_max, N=N, K=K, device=device, seed=seed
+    )
+    inputs["backend"] = backend
+    return inputs
+
+
+cast(Any, _batch_cute_fp8_nt_groupwise_init)._trace_init_const_axes = ("N", "K")
+cast(Any, _batch_cute_fp8_nt_groupwise_init)._trace_init_dependencies = (
+    _batch_deepgemm_fp8_nt_groupwise_init,
+)
+batch_cute_fp8_nt_groupwise_trace = TraceTemplate(
+    op_type="gemm_fp8",
+    name_prefix="batch_cute_fp8_nt_groupwise",
+    description="SM120 CuTe masked FP8 GEMM with 1x128 and 128x128 float32 scales.",
+    axes=batch_deepgemm_fp8_nt_groupwise_trace.axes,
+    inputs=batch_deepgemm_fp8_nt_groupwise_trace.inputs,
+    outputs=batch_deepgemm_fp8_nt_groupwise_trace.outputs,
+    tags=[*batch_deepgemm_fp8_nt_groupwise_trace.tags, "backend:cute"],
+    reference=_batch_deepgemm_fp8_nt_groupwise_reference,
+    init=_batch_cute_fp8_nt_groupwise_init,
+)
+
+
+def batch_deepgemm_fp8_nt_groupwise_trace_dispatch(**kwargs):
+    if kwargs.get("backend") == "cute":
+        return batch_cute_fp8_nt_groupwise_trace
+    return batch_deepgemm_fp8_nt_groupwise_trace
+
+
+batch_deepgemm_fp8_nt_groupwise_trace_dispatch.templates = [  # type: ignore[attr-defined]
+    batch_deepgemm_fp8_nt_groupwise_trace,
+    batch_cute_fp8_nt_groupwise_trace,
+]
+
+
 # ── mm_M1_16_K7168_N256 (DeepSeek-V3 router GEMM, fixed shape) ───────────────
 
 

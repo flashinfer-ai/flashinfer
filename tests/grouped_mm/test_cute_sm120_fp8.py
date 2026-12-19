@@ -32,6 +32,7 @@ from flashinfer.grouped_mm.cute_sm120_fp8_groupwise.core import (
 )
 from flashinfer.testing.utils import per_block_cast_to_fp8, per_token_cast_to_fp8
 from flashinfer.utils import is_sm120a_supported
+from tests.utils.test_helpers.pdl import late_store
 
 CALC_DIFF_THRESHOLD = 1e-3
 # Gated (fused SwiGLU) uses a looser tolerance: the fp8 GEMM output is 2N (gate+up),
@@ -78,6 +79,28 @@ def test_masked_fp8_replay_uses_live_rows(expected_m):
         graph.replay()
         for i, count in enumerate(counts):
             torch.testing.assert_close(out[i, :count], ref[i, :count], rtol=0, atol=0)
+
+    # Native strides avoid an intervening scale copy that would hide an early
+    # read of the count after the producer releases dependent launches.
+    sa, sb = sa.mT.contiguous().mT, sb.mT.contiguous().mT
+    rows.zero_()
+    out.fill_(float("nan"))
+    late_store(rows[:1], 37)
+    run()
+    torch.testing.assert_close(out[0, :37], ref[0, :37], rtol=0, atol=0)
+
+
+def test_masked_fp8_trace_preserves_cute_backend():
+    op = batch_deepgemm_fp8_nt_groupwise
+    inputs = op.fi_init(
+        batch_size=2, M_max=4, N=256, K=384, backend="cute", device="cpu"
+    )
+    assert inputs["backend"] == "cute"
+    definition = op.fi_trace(**inputs)
+    assert "backend:cute" in definition["tags"]
+    assert (
+        definition["name"] != op.fi_trace(**{**inputs, "backend": "deepgemm"})["name"]
+    )
 
 
 def calc_diff(x: torch.Tensor, y: torch.Tensor) -> float:

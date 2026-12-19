@@ -48,7 +48,7 @@ from flashinfer.trtllm_low_latency_gemm import trtllm_low_latency_gemm
 
 from ..api_logging import flashinfer_api
 from ..trace.templates.gemm import (
-    batch_deepgemm_fp8_nt_groupwise_trace,
+    batch_deepgemm_fp8_nt_groupwise_trace_dispatch,
     bmm_bf16_trace,
     bmm_fp8_trace_dispatch,
     bmm_mxfp8_trace_dispatch,
@@ -15358,7 +15358,7 @@ def _open_batch_deepgemm_fp8_nt_groupwise_cake_call(*args, **kwargs) -> bool:
     # admission check, so the check's resolved problem is reused by this call.
     bypass=_open_batch_deepgemm_fp8_nt_groupwise_cake_call,
 )
-@flashinfer_api(trace=batch_deepgemm_fp8_nt_groupwise_trace)
+@flashinfer_api(trace=batch_deepgemm_fp8_nt_groupwise_trace_dispatch)
 def batch_deepgemm_fp8_nt_groupwise(
     a: torch.Tensor,  # (batch_size, m, k)
     b: torch.Tensor,  # (batch_size, n, k)
