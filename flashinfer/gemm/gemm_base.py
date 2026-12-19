@@ -117,6 +117,7 @@ from .kernels.utils import (
     _SM100_MMA_TILER_MN_CANDIDATES,
     _SM107_MXFP8_MMA_INST_SHAPE_K,
     _SM107_MXFP8_MMA_TILER_K,
+    _check_sm12x_blockscaled_alignment,
     _get_sm107_mxfp8_tactics,
     _rank_mm_fp4_autotune_tactics,
     _MM_MXFP8_RANK_POLICY,
@@ -8349,6 +8350,7 @@ def _cutlass_gemm_mxfp8_requirement(
         # K and N must be multiples of 32.
         if a.shape[1] % 32 != 0 or b.shape[1] % 32 != 0:
             return False
+        _check_sm12x_blockscaled_alignment("cutlass", a, b, a_descale, b_descale, out)
     elif use_8x4_sf_layout or a_descale.ndim != 1 or b_descale.ndim != 1:
         raise ValueError(
             "cutlass mm_mxfp8 requires 1D 128x4-swizzled block scales; the "
@@ -8461,6 +8463,8 @@ def _cudnn_mm_mxfp8_requirement(
         return False
     if a_descale.ndim != 1 or b_descale.ndim != 1:
         return False
+    if _match_sm_version(a.device, ["120", "121"]):
+        _check_sm12x_blockscaled_alignment("cudnn", a, b, a_descale, b_descale, out)
     return _cudnn_available_or_raise_for_backend(backend)
 
 
@@ -9972,6 +9976,9 @@ def mm_mxfp8(
         - The ``"b12x"`` backend (SM120/SM121) is a warp-level MMA kernel with
           small-M decode tiles. It requires CUDA 13+, nvidia-cutlass-dsl >=
           4.6.0, 1D swizzled 128x4 scales, and K divisible by 128.
+        - On SM120/SM121, b12x, CUTLASS and cuDNN require nonempty, 16-byte
+          aligned inputs, scales and output. b12x requires 32-byte alignment
+          for ``a`` and ``b``. Auto skips incompatible backends.
         - The ``"cute-dsl"`` backend currently requires swizzled 1D scales
           (``mxfp8_quantize(..., is_sf_swizzled_layout=True)``).
         - The ``"cutedsl_low_latency"`` backend requires SM100/SM103, ``M <= 8``,
@@ -10618,7 +10625,7 @@ def _cudnn_gemm_fp4_requirement(
     b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,
-    out: Optional[torch.Tensor] = None,  # unused
+    out: Optional[torch.Tensor] = None,
     block_size: int = 16,
     use_8x4_sf_layout: bool = False,
     backend: Literal[
@@ -10652,15 +10659,16 @@ def _cudnn_gemm_fp4_requirement(
             raise
         return False
 
-    if (
-        not use_nvfp4
-        and _match_sm_version(a.device, ["120", "121"])
-        and cudnn.backend_version() < 91400
-    ):
-        if backend != "cudnn":
-            return False
-        raise LibraryError(CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR)
+    # cuDNN builds a batched descriptor with _expand_block_scale_tensor_shape.
+    if a_descale.ndim not in (2, 3) or b_descale.ndim not in (2, 3):
+        raise ValueError("cuDNN mm_fp4 requires 2D or 3D block scales.")
 
+    if _match_sm_version(a.device, ["120", "121"]):
+        if not use_nvfp4 and cudnn.backend_version() < 91400:
+            if backend != "cudnn":
+                return False
+            raise LibraryError(CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR)
+        _check_sm12x_blockscaled_alignment("cudnn", a, b, a_descale, b_descale, out)
     return True
 
 
@@ -10840,11 +10848,11 @@ def _cutedsl_low_latency_gemm_fp4_requirement(
 def _b12x_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
-    a_descale: torch.Tensor,  # unused
-    b_descale: torch.Tensor,  # unused
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,  # unused
-    out: Optional[torch.Tensor] = None,  # unused
+    out: Optional[torch.Tensor] = None,
     block_size: int = 16,  # unused
     use_8x4_sf_layout: bool = False,
     backend: Literal[
@@ -10874,6 +10882,7 @@ def _b12x_gemm_fp4_requirement(
             "b12x FP4 GEMM requires the contraction dim K to be a multiple of 32 "
             f"(TMA 16-byte alignment). Got K={real_k}."
         )
+    _check_sm12x_blockscaled_alignment("b12x", a, b, a_descale, b_descale, out)
     _check_cute_dsl_availability()
     return True
 
@@ -12642,7 +12651,18 @@ def mm_fp4(
 
     Notes
     -----
-    When the cudnn/cutlass backend is used, both a and b should use the 128x4 scale factor layout: nvfp4_quantize(..., do_shuffle=False) when use_nvfp4=True, or mxfp4_quantize(...) when use_nvfp4=False.
+    On SM120 and SM121, b12x and cuDNN require nonempty, 16-byte aligned inputs,
+    scales and output. b12x requires 32-byte alignment for ``a`` and ``b``.
+
+    For NVFP4 with cuDNN or CUTLASS, use the 128x4 scale layout for both
+    operands with ``nvfp4_quantize(..., do_shuffle=False)``. For MXFP4 with
+    cuDNN, use ``mxfp4_quantize(...)``.
+
+    On all supported architectures, cuDNN requires ``a_descale`` and
+    ``b_descale`` to each be 2D or 3D.
+    A flat scale tensor raises ``ValueError`` with ``backend="cudnn"`` and
+    excludes cuDNN from ``backend="auto"``.
+
     When trtllm backend is used, b must be quantized with 128x4 layout and `do_shuffle=True`. a can be quantized with either 128x4 or 8x4 layout (controlled by `use_8x4_sf_layout`) and `do_shuffle=False`.
     When cute_dsl backend is used, both a and b should be quantized with 128x4 scale factor layout:
     nvfp4_quantize(..., do_shuffle=False) for NVFP4, or mxfp4_quantize(...) for MXFP4.

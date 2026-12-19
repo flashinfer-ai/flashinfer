@@ -35,6 +35,7 @@ from .gemm_mm_fp4_cute_dsl import (
     _mxfp8_sm120_kernel_disk_name,
     _prepare_alpha_for_launch,
 )
+from .kernels.utils import _check_sm12x_blockscaled_alignment
 
 
 @functools.cache
@@ -94,6 +95,7 @@ def _b12x_gemm_mxfp8_requirement(
             "b12x mm_mxfp8 requires nvidia-cutlass-dsl >= 4.6.0 "
             "(cute.nvgpu.warp.MmaMXF8Op)."
         )
+    _check_sm12x_blockscaled_alignment("b12x", a, b, a_descale, b_descale, out)
     return True
 
 
