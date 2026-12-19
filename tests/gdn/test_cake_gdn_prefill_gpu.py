@@ -1922,6 +1922,79 @@ def test_public_cake_gdn_prefill_malformed_device_metadata_degrades_to_a_no_op(
             assert torch.equal(case["output_state"][slot], initial_state[slot])
 
 
+@pytest.mark.parametrize("host_copy", [False, True], ids=["device_only", "host_copy"])
+@pytest.mark.parametrize("state_source", ["caller", "allocated"])
+@pytest.mark.parametrize("initial", [False, True], ids=["no_h0", "h0"])
+@pytest.mark.parametrize("seq_lens", [(64, 0), (0, 64), (64, 0, 37)])
+def test_public_cake_gdn_prefill_zero_length_sequence_final_state(
+    monkeypatch, seq_lens, initial, state_source, host_copy
+):
+    """A zero-length sequence's final state is its initial state, or zero in a
+    state the call allocates when ``cu_seqlens_cpu`` is given; a caller's state
+    without an initial state keeps that row. The other rows match the reference
+    recurrence. The head counts are ones the shipped routes serve without and
+    with an initial state."""
+
+    heads = (4, 4, 8) if initial else (1, 1, 1)
+    case = _make_case(
+        seq_lens=seq_lens,
+        num_q_heads=heads[0],
+        num_k_heads=heads[1],
+        num_v_heads=heads[2],
+    )
+    if not initial:
+        case["initial_state"] = None
+    initial_state = (
+        None if case["initial_state"] is None else case["initial_state"].clone()
+    )
+    expected_out, expected_state, _ = _reference(case, initial_state)
+    sentinel = 7.0
+    state_shape = tuple(case["output_state"].shape)
+    if state_source == "caller":
+        case["output_state"] = torch.full_like(case["output_state"], sentinel)
+    else:
+        case["output_state"] = None
+    # A state the call allocates starts as NaN, so a row the call never writes
+    # cannot pass by reading zeroed memory.
+    real_empty = torch.empty
+
+    def poisoned_empty(*args, **kwargs):
+        out = real_empty(*args, **kwargs)
+        if out.dtype == torch.float32 and tuple(out.shape) == state_shape:
+            out.fill_(float("nan"))
+        return out
+
+    monkeypatch.setattr(torch, "empty", poisoned_empty)
+    kwargs = {"cu_seqlens_cpu": case["cu_seqlens"].cpu()} if host_copy else {}
+    try:
+        _, state = _launch(case, **kwargs)
+    except cake_gdn.CakeGDNUnsupportedError as error:
+        pytest.skip(f"no shipped route: {error}")
+    monkeypatch.undo()
+    torch.cuda.synchronize()
+
+    covered = sum(seq_lens)
+    torch.testing.assert_close(
+        case["output"][:covered].float(),
+        expected_out[:covered].float(),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    for slot, length in enumerate(seq_lens):
+        if length:
+            torch.testing.assert_close(
+                state[slot].float(), expected_state[slot].float(), atol=1e-2, rtol=1e-2
+            )
+        elif initial:
+            assert torch.equal(state[slot], initial_state[slot])
+        elif state_source == "allocated":
+            # Documented: without cu_seqlens_cpu this row is undefined.
+            if host_copy:
+                assert torch.equal(state[slot], torch.zeros_like(state[slot]))
+        else:
+            assert torch.all(state[slot] == sentinel)
+
+
 def test_public_cake_gdn_prefill_checkpoint_is_cuda_graph_safe():
     case = _make_case(
         seq_lens=(64,),
