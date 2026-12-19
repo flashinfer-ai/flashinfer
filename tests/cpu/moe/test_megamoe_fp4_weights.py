@@ -4,6 +4,8 @@ import pytest
 import torch
 
 from flashinfer.megamoe.weights import (
+    FP8_BLOCK_TILE_BYTES,
+    transform_fp8_block_weights_for_mega_moe,
     transform_mxfp4_weights_for_mega_moe,
     transform_nvfp4_weights_for_mega_moe,
 )
@@ -27,7 +29,11 @@ def test_decoder_addresses_preserve_nibbles_and_scales(weight_format):
                     0, 256, (2, n, k // 2), dtype=torch.uint8, generator=generator
                 ),
                 torch.randint(
-                    0, 255, (2, n, k // group), dtype=torch.uint8, generator=generator
+                    0 if group == 16 else 122,
+                    255 if group == 16 else 134,
+                    (2, n, k // group),
+                    dtype=torch.uint8,
+                    generator=generator,
                 ),
             )
         )
@@ -72,3 +78,29 @@ def test_weight_transform_rejects_mismatched_scales():
             (p1, torch.zeros(1, 512, 8, dtype=torch.uint8)),
             (p2, torch.zeros(1, 512, 8, dtype=torch.uint8)),
         )
+
+
+@pytest.mark.cpu_only
+def test_fp8_block_weight_transform_layout_and_trailer_scales():
+    e, h, i = 2, 512, 256
+    w1 = torch.ones((e, 2 * i, h), dtype=torch.float8_e4m3fn)
+    s1 = torch.arange(
+        1, e * (2 * i // 128) * (h // 128) + 1, dtype=torch.float32
+    ).reshape(e, 2 * i // 128, h // 128)
+    w2 = torch.ones((e, h, i), dtype=torch.float8_e4m3fn)
+    s2 = torch.arange(1, e * (h // 128) * (i // 128) + 1, dtype=torch.float32).reshape(
+        e, h // 128, i // 128
+    )
+    l1, l2 = transform_fp8_block_weights_for_mega_moe((w1, s1), (w2, s2))
+    assert l1.dtype == torch.uint8 and l2.dtype == torch.uint8
+    assert l1.shape == (e, (2 * i // 128) * (h // 128), FP8_BLOCK_TILE_BYTES)
+    assert l2.shape == (e, (h // 128) * (i // 128), FP8_BLOCK_TILE_BYTES)
+    # Verify L2 8-byte FP32 trailer stores the exact block scale for both halves
+    l2_scales = (
+        l2[..., 16384:16392]
+        .contiguous()
+        .view(torch.float32)
+        .reshape(e, h // 128, i // 128, 2)
+    )
+    assert torch.equal(l2_scales[..., 0], s2)
+    assert torch.equal(l2_scales[..., 1], s2)
