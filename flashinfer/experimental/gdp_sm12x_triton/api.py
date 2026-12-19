@@ -353,18 +353,15 @@ def chunk_gated_delta_product(
     if g is None:
         g_log = torch.zeros((T, H), dtype=torch.float32, device=device)
     else:
-        # ``g`` is linear-space alpha in (0, 1].  Non-positive values (outside
-        # the contract, and reachable when an FP16 alpha underflows) are mapped
-        # to a finite very negative log so the pairwise exp2 differences stay
-        # finite and the state decays to zero instead of producing NaN.  Positive
-        # values, including FP32 subnormals, are logged as supplied; Triton's
-        # fp32 exp2 flushes decay factors below the normal range to zero.
+        # A finite log for non-positive gates (including FP16 underflow)
+        # avoids -inf - -inf in pairwise decays. Test <= 0 explicitly so
+        # NaNs propagate and every positive subnormal keeps its own log.
         g_f = g.to(torch.float32).contiguous()
-        positive = g_f > 0
+        nonpositive = g_f <= 0
         g_log = torch.where(
-            positive,
-            torch.log(torch.where(positive, g_f, torch.ones_like(g_f))),
-            torch.full_like(g_f, _MIN_LOG_DECAY),
+            nonpositive,
+            _MIN_LOG_DECAY,
+            torch.log(torch.where(nonpositive, 1.0, g_f)),
         ).contiguous()
     if beta is None:
         beta_f = torch.ones((T * n, H), dtype=torch.float32, device=device)

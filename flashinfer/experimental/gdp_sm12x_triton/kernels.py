@@ -508,7 +508,10 @@ def _fwd_o_kernel(
     b_g = tl.load(g_ptr + row1, mask=m_t, other=0.0).to(tl.float32)
     m_causal = (o_t[:, None] >= o_t[None, :]) & m_t[:, None] & m_t[None, :]
     b_m = tl.where(m_causal, _exp2(b_g[:, None] - b_g[None, :]), 0.0) * scale
-    b_o = b_o * (_exp2(b_g) * scale)[:, None]
+    # A finite incoming state can overflow q @ h. On reset, discard that
+    # contribution (inf * 0 is NaN) before adding the current chunk's updates.
+    b_decay = _exp2(b_g)
+    b_o = tl.where(b_decay[:, None] == 0.0, 0.0, b_o * (b_decay * scale)[:, None])
     sub_bos = bos * NH
     for i_dp in range(NH):
         b_A = tl.zeros([BT, BT], dtype=tl.float32)

@@ -536,8 +536,38 @@ def test_zero_decay_gate_resets_state_without_nan():
     _assert_close(state, ref_state, S_ATOL, S_RTOL, "zero-gate state")
 
 
+def test_nan_decay_gate_propagates_to_output_and_pool():
+    c = _make((1,), 1, 2, torch.bfloat16)
+    c["g"][0, 0] = float("nan")
+    c["g"][0, 1] = -0.25
+    c["k"].zero_()
+    pool = c["initial_state"]
+    slots = torch.tensor([0], device=pool.device, dtype=torch.int32)
+    out, _ = _run_case(c, state_indices=slots, output_state=pool)
+    assert torch.isnan(out[0, 0]).all() and torch.isnan(pool[0, 0]).all()
+    # The other head still resets for a non-positive gate.
+    assert (out[0, 1] == 0).all() and (pool[0, 1] == 0).all()
+
+
+def test_zero_decay_discards_overflowing_readout_before_update():
+    # q @ h exceeds FP32 range. The reset must keep the new token's update.
+    c = _make((1,), 1, 1, torch.bfloat16, use_beta=False)
+    c["q"].fill_(0.08837890625)
+    c["initial_state"].fill_(1e38)
+    c["g"].zero_()
+    c["k"].zero_()
+    c["v"].zero_()
+    c["k"][0, 0, 0] = c["v"][0, 0, 0] = 1
+    out, state = _run_case(c)
+    ref_out, ref_state = _reference(
+        c["q"], c["k"], c["v"], c["g"], None, 1, (1,), c["initial_state"]
+    )
+    assert torch.equal(out, ref_out.to(out.dtype))
+    assert torch.equal(state, ref_state.float())
+
+
 def test_subnormal_decay_gate_not_clamped_to_tiny():
-    # With initial state 1e35 and gate 1e40, the FP64 reference keeps 1e-5 of
+    # With initial state 1e35 and gate 1e-40, the FP64 reference keeps 1e-5 of
     # the state. The previous finfo.tiny clamp left 1.18e-38 * 1e35 = 1.18e-3.
     # Triton's fp32 exp2 flushes the 1e-40 decay factor to zero, so the expected
     # result here is zero: assert tight bounds that reject the old tiny clamp,
