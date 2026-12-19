@@ -14,6 +14,7 @@ from ......config import BootstrapConfig, FleetParams
 from ......core.kernel.base import MegaKernelBackend
 from ......core.kernel.registry import register_mega_kernel
 from ......core.runtime import sm107_block_scaled_runtime_requirements
+from ......shims.cutedsl_provider import provider_from_kernel_name
 from ......core.validation.common import (
     MoEEpConfigError,
     validate_mega_arch_sm107,
@@ -21,11 +22,22 @@ from ......core.validation.common import (
 )
 from ......weights import MoEWeightPack
 from ..validation import (
+    validate_eplb_staging,
     validate_input_norm_const,
     validate_nvfp4_scalars,
     validate_routing_values,
 )
-from .config import Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
+from ..shared_expert import (
+    bind_shared_weights,
+    prepare_shared_weights,
+    validate_shared_weights,
+    stage_shared_inputs,
+    validate_shared_inputs,
+)
+from .config import (
+    _MANUAL_LAUNCH_DEFAULTS,
+    Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
+)
 from .staging import stage_mega_moe_inputs, validate_sm107_nvfp4_forward_inputs
 from .weights import (
     TransformedMegaWeights,
@@ -34,8 +46,8 @@ from .weights import (
 )
 
 if TYPE_CHECKING:
-    from ......tensors import MoEEpTensors
-    from ......kernel_src.sm107.next_cutedsl_megamoe.shim.block_scaled import (
+    from ......tensors import EplbRouting, MoEEpTensors
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
         Sm107BlockScaledSymmBuffer,
     )
 
@@ -45,12 +57,15 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
     """Fused Rubin nvfp4 block-scaled inference MoE over the NVLink symmetric heap."""
 
     # compute(output=None) returns a view into the workspace.
+    supports_shared_expert = True
     supports_output_view = True
     supports_auto_workspaces = True
+    supports_variant_tuning = True
 
     def __init__(self, config: Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig) -> None:
         super().__init__(config)
         self._kernel_config = config
+        self._arithmetic_arch = "sm_107"
 
     def ep_weight_pack(self, weights):
         from ..automatic import ep_weight_pack
@@ -63,6 +78,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         return ep_selected_config(self, workspace)
 
     def ep_prepare_fixed(self, workspace, weights):
+        bind_shared_weights(workspace, weights)
         workspace.prepare(*weights)
 
     def ep_force_tune(self, workspace, tensors, weights, output):
@@ -84,7 +100,11 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         return cls(config)
 
     def coordinate_workspace_replacement(
-        self, workspace: Sm107BlockScaledSymmBuffer
+        self,
+        workspace: Sm107BlockScaledSymmBuffer,
+        *,
+        num_tokens=None,
+        output_mode=None,
     ) -> bool:
         from ..automatic import coordinate_workspace_replacement
 
@@ -108,7 +128,13 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         self, bootstrap: BootstrapConfig, fleet_params: FleetParams
     ) -> None:
         validate_mega_arch_sm107()
-        from ......kernel_src.sm107.next_cutedsl_megamoe import require_sm107_dsl
+        if self._kernel_config.batch_invariant:
+            from ...sm100.common.nvfp4_batch_invariant import (
+                validate_nvfp4_batch_invariant,
+            )
+
+            validate_nvfp4_batch_invariant(self._kernel_config, arch="sm_107")
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import require_sm107_dsl
 
         self._ensure_ep_bootstrap(bootstrap)
         self._resolved_config(fleet_params)
@@ -132,10 +158,13 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
     def preprocess_weights(
         self, weights: MoEWeightPack, fleet_params: FleetParams
     ) -> TransformedMegaWeights:
-        return preprocess_mega_weights(
+        routed = preprocess_mega_weights(
             weights,
             intermediate_size=self._kernel_config.intermediate_size,
             hidden_size=fleet_params.token_hidden_size,
+        )
+        return prepare_shared_weights(
+            self._kernel_config, weights, routed, fleet_params
         )
 
     def validate_transformed_weights(
@@ -144,6 +173,9 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         bootstrap: BootstrapConfig,
         fleet_params: FleetParams,
     ) -> None:
+        transformed_weights = validate_shared_weights(
+            self._kernel_config, transformed_weights, fleet_params
+        )
         validate_transformed_mega_weights(
             transformed_weights,
             intermediate_size=self._kernel_config.intermediate_size,
@@ -167,13 +199,14 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         )
 
     supports_live_token_tuning = True
-    _knob_cache_module = (
-        "flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim.knob_cache"
-    )
+    _knob_cache_module = "flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.knob_cache"
 
     def _tuning_key(self, fleet_params: FleetParams) -> dict:
         k = self._kernel_config
+        from ...sm100.common.nvfp4_batch_invariant import NVFP4_BATCH_INVARIANT_VERSION
+
         return dict(
+            provider=provider_from_kernel_name(k.kernel_name),
             dtype="nvfp4",
             world_size=self.ep_world_size,
             hidden=fleet_params.token_hidden_size,
@@ -188,7 +221,29 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             combine_dtype=k.combine_dtype,
             situ_beta=k.situ_beta,
             situ_linear_beta=k.situ_linear_beta,
+            swiglu_alpha=getattr(k, "swiglu_alpha", None),
+            swiglu_beta=getattr(k, "swiglu_beta", None),
+            use_tanh_sigmoid=k.use_tanh_sigmoid,
+            epilogue_warpgroups=k.epilogue_warpgroups,
+            shared_expert=k.shared_expert,
+            combine_dedup=k.combine_dedup,
             gate_up_clamp=k.gate_up_clamp,
+            batch_invariant=k.batch_invariant,
+            batch_invariant_version=NVFP4_BATCH_INVARIANT_VERSION
+            if k.batch_invariant
+            else None,
+            input_norm_const=k.input_norm_const,
+        )
+
+    def batch_invariant_fingerprint(self, fleet_params):
+        if not self._kernel_config.batch_invariant:
+            return None
+        from ...sm100.common.nvfp4_batch_invariant import (
+            nvfp4_batch_invariant_fingerprint,
+        )
+
+        return nvfp4_batch_invariant_fingerprint(
+            self._resolved_config(fleet_params), arch="sm_107"
         )
 
     def live_token_buckets(self, fleet_params: FleetParams) -> list[int]:
@@ -197,17 +252,88 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         return super().live_token_buckets(fleet_params)
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> Any:
-        from ......kernel_src.sm107.next_cutedsl_megamoe import (
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
             Sm107BlockScaledSymmBuffer,
         )
 
-        return Sm107BlockScaledSymmBuffer(self._resolved_config(fleet_params))
+        return Sm107BlockScaledSymmBuffer(
+            self._resolved_config(fleet_params),
+            process_group=self.ep_comm_group if self.ep_world_size > 1 else None,
+        )
 
     def _knob_overrides(self, fleet_params: FleetParams) -> dict:
+        """Resolve the launch controls that override the configured fields."""
+        k = self._kernel_config
+        if (
+            k.kernel_variant == "genphase"
+            and provider_from_kernel_name(k.kernel_name) == "cutedsl_internal"
+        ):
+            # The internal GenPhase provider fills unset controls from its own defaults.
+            return self._configured_knobs(fleet_params)
+        manual_defaults = {
+            name: value
+            for name, value in _MANUAL_LAUNCH_DEFAULTS.items()
+            if getattr(k, name) is None
+        }
+        if (
+            k.knobs is None
+            and k.kernel_variant == "inference"
+            and self.ep_world_size > 1
+            and k.activation == "swiglu"
+            and not k.batch_invariant
+            and not k.combine_dedup
+            and k.epilogue_warpgroups == 1
+            and k.token_back_mode == "epi_warps"
+            and k.token_in_flag_batch == 1
+            and k.max_sm_count is None
+            and k.mma_tiler_mnk is None
+            and k.cluster_shape_mn is None
+            and k.fallback_cluster_shape_mn is None
+            and k.fc2_tma_stages is None
+            and manual_defaults == _MANUAL_LAUNCH_DEFAULTS
+        ):
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import default_knobs
+
+            knobs = default_knobs(
+                fleet_params.max_tokens_per_rank,
+                quant_kind="nvfp4",
+                kernel_variant=k.kernel_variant,
+                combine_dtype=k.combine_dtype,
+            )
+            # The schedule selects separate reduction; keep the configured choice.
+            knobs["reduce_topk_in_kernel"] = k.in_kernel_fc2_reduce
+            return knobs
+        return manual_defaults | self._configured_knobs(fleet_params)
+
+    def _configured_knobs(self, fleet_params: FleetParams) -> dict:
         """Resolve fixed overrides or the automatic workspace's initial heuristic."""
-        from ......kernel_src.sm107.next_cutedsl_megamoe import KNOB_KEYS
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import KNOB_KEYS
 
         k = self._kernel_config
+        if k.batch_invariant:
+            from ...sm100.common.nvfp4_batch_invariant import (
+                nvfp4_batch_invariant_default_knobs,
+                nvfp4_batch_invariant_implementation,
+                validate_nvfp4_batch_invariant,
+            )
+
+            selected = nvfp4_batch_invariant_default_knobs(
+                nvfp4_batch_invariant_implementation(k), arch="sm_107"
+            )
+            for name in selected:
+                configured = getattr(k, name, None)
+                if configured is not None:
+                    selected[name] = configured
+            if isinstance(k.knobs, dict):
+                selected.update(k.knobs)
+            elif k.knobs == "cache":
+                selected.update(self._workspace_knobs(fleet_params))
+            elif k.knobs not in (None, "auto"):
+                raise MoEEpConfigError(
+                    "knobs must be None, 'cache', 'auto', or a dictionary"
+                )
+            validate_nvfp4_batch_invariant(k, selected, arch="sm_107")
+            return selected
         if k.knobs is None:
             return {}
         if isinstance(k.knobs, dict):
@@ -219,15 +345,23 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 )
             return dict(k.knobs)
         if k.knobs == "auto":
-            from ......kernel_src.sm107.next_cutedsl_megamoe import default_knobs
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import default_knobs
 
             # Cache selection must be collective before it affects allocation.
-            return default_knobs(
+            selected = default_knobs(
                 fleet_params.max_tokens_per_rank,
                 quant_kind="nvfp4",
                 kernel_variant=k.kernel_variant,
                 combine_dtype=k.combine_dtype,
+                provider=provider_from_kernel_name(k.kernel_name),
             )
+            if k.combine_dedup:
+                selected.update(
+                    fc2_use_bulk=True,
+                    token_back_mode=k.token_back_mode,
+                    reduce_topk_in_kernel=False,
+                )
+            return selected
         if k.knobs == "cache":
             knobs = self._workspace_knobs(fleet_params)
             assert knobs is not None
@@ -248,6 +382,9 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         *,
         quantize_input: bool,
     ) -> None:
+        validate_shared_inputs(
+            self._kernel_config, t, fleet_params, quantize_input=quantize_input
+        )
         validate_nvfp4_scalars(
             self._scalar_values(t),
             num_local_experts=fleet_params.num_experts // self.ep_world_size,
@@ -273,10 +410,38 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             )
         return values
 
+    def validate_eplb_routing(
+        self,
+        t: MoEEpTensors,
+        fleet_params: FleetParams,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        validate_eplb_staging(self._kernel_config, t, fleet_params, eplb_routing)
+
+    def stage_inputs_with_eplb(
+        self,
+        t: MoEEpTensors,
+        workspace: Any,
+        eplb_routing: EplbRouting,
+        *,
+        quantize_input: bool,
+    ) -> None:
+        self.stage_inputs(
+            t, workspace, quantize_input=quantize_input, eplb_routing=eplb_routing
+        )
+
     def stage_inputs(
-        self, t: "MoEEpTensors", workspace: Any, *, quantize_input: bool
+        self,
+        t: MoEEpTensors,
+        workspace: Any,
+        *,
+        quantize_input: bool,
+        eplb_routing: EplbRouting | None = None,
     ) -> None:
         """Stage NVFP4 inputs, fusing eligible route checks with quantization."""
+        stage_shared_inputs(t, workspace, quantize_input=quantize_input)
         if self._kernel_config.knobs == "auto":
             workspace._tuning_inputs = (t, quantize_input)
         self._stage_scalars(t, workspace)
@@ -290,8 +455,10 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 workspace.topk_idx,
                 workspace.topk_weights,
                 input_norm_const=self._kernel_config.input_norm_const,
+                batch_invariant=self._kernel_config.batch_invariant,
                 num_experts=workspace.config.num_total_experts,
                 workspace=workspace,
+                eplb_routing=eplb_routing,
             )
             workspace.note_staged_tokens(staged)
             return
@@ -306,15 +473,24 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         num_tokens = t.hidden_states.shape[0]
         capacity = workspace.x.shape[0]
         if num_tokens > 0:
+            from ..routing_staging import stage_packed_inputs, stage_routes
+
+            scales = t.scales
+            assert scales is not None
+            sf_cols = scales.shape[1]
+            if stage_packed_inputs(
+                t, workspace, scale_cols=sf_cols, eplb_routing=eplb_routing
+            ):
+                workspace.note_staged_tokens(num_tokens)
+                return
+
             workspace.x[:num_tokens].view(torch.uint8).copy_(
                 t.hidden_states.view(torch.uint8)
             )
-            sf_cols = t.scales.shape[1]
             workspace.x_sf[:num_tokens].view(torch.uint8).zero_()
             workspace.x_sf[:num_tokens, :sf_cols].view(torch.uint8).copy_(
-                t.scales.view(torch.uint8)
+                scales.view(torch.uint8)
             )
-            from ..routing_staging import stage_routes
 
             stage_routes(
                 t.topk_ids,
@@ -322,6 +498,7 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 workspace.topk_idx,
                 workspace.topk_weights,
                 workspace=workspace,
+                eplb_routing=eplb_routing,
             )
         if num_tokens < capacity:
             workspace.topk_idx[num_tokens:capacity].fill_(-1)
@@ -369,11 +546,11 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         *,
         output: torch.Tensor | None,
     ) -> torch.Tensor:
-        from ......kernel_src.sm107.next_cutedsl_megamoe import (
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
             sm107_block_scaled_mega_moe,
         )
 
-        if output is not None:
+        if output is not None and self._kernel_config.shared_expert is None:
             num_tokens = int(output.shape[0])
         else:
             num_tokens = workspace.staged_tokens()
@@ -381,9 +558,12 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
                 raise RuntimeError(
                     "compute() called before stage_inputs(); no token count is staged."
                 )
+            if output is not None:
+                num_tokens = min(num_tokens, int(output.shape[0]))
 
         from ..automatic import prepare_auto_configuration
 
+        bind_shared_weights(workspace, transformed_weights)
         prepare_auto_configuration(
             self, workspace, transformed_weights, output, num_tokens
         )
@@ -405,7 +585,9 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
         k = self._kernel_config
         fp = fleet_params
         return (
-            "sm107_nvfp4_nvfp4_bf16_cutedsl",
+            self.kernel_name(),
+            k.batch_invariant,
+            self.batch_invariant_fingerprint(fleet_params),
             torch.cuda.current_device(),
             self.ep_rank,
             self.ep_world_size,
@@ -434,6 +616,10 @@ class Sm107Nvfp4BlockScaledMegaKernelBackend(MegaKernelBackend):
             k.cluster_shape_mn,
             k.fallback_cluster_shape_mn,
             k.max_sm_count,
+            k.use_tanh_sigmoid,
+            k.epilogue_warpgroups,
+            k.shared_expert,
+            k.combine_dedup,
             knobs_pool_key(self._knob_overrides(fleet_params)),
         )
 

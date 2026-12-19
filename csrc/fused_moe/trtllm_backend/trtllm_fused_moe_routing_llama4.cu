@@ -83,8 +83,8 @@ __global__ void __launch_bounds__(WarpSize) routingIndicesWarpKernel(KernelParam
   // this is a full table of which token is routed to which expert.
   // the assumption here is that there are no more than 128 experts.
   // we use a stride of 33 instead of 32 to avoid shared memory bank conflicts.
-  __shared__ int32_t __attribute((
-      aligned(128))) smemExpertTokenCountFull[WarpKernelMaxNumTokens][WarpKernelSmemStride];
+  __shared__ int32_t __align__(128)
+      smemExpertTokenCountFull[WarpKernelMaxNumTokens][WarpKernelSmemStride];
   static_assert(WarpKernelSmemStride == WarpSize + 1);
   static_assert(KernelParams::MaxNumExperts / sizeof(int32_t) <= WarpSize);
 
@@ -107,11 +107,14 @@ __global__ void __launch_bounds__(WarpSize) routingIndicesWarpKernel(KernelParam
   }
 #endif
 
+  // The device token count is an input like the scores: read once, after the wait.
+  int32_t const numActiveTokens = routingActiveTokenCount(params);
+
   if (params.mPtrScores != nullptr && params.mPtrTopKIds == nullptr) {
     // if we use `mPtrScores` as input, we need to perform the top-1 reduction
     // for each token, we load the scores then use `reduceTopK` for this.
     // each thread works on 4 experts, so a local reduction is done before
-    for (int tokenIdx = 0; tokenIdx < params.mNumTokens; ++tokenIdx) {
+    for (int tokenIdx = 0; tokenIdx < numActiveTokens; ++tokenIdx) {
       auto scoreOffset = tokenIdx * params.mNumExperts;
       int32_t warpMaxExpertIdx[MaxNumTopExperts];
       InputT warpMaxScore[MaxNumTopExperts];
@@ -145,12 +148,12 @@ __global__ void __launch_bounds__(WarpSize) routingIndicesWarpKernel(KernelParam
     static_assert(WarpKernelMaxNumTokens <= WarpSize);
     TypePacked scoreIdx = TypePacked{};
     if (params.mPtrTopKIds != nullptr) {
-      if (threadIdx.x < params.mNumTokens) {
+      if (threadIdx.x < numActiveTokens) {
         scoreIdx = TypePacked{static_cast<OutputT>(params.mPtrTopKWeights[threadIdx.x]),
                               static_cast<int16_t>(params.mPtrTopKIds[threadIdx.x])};
       }
     } else {
-      if (threadIdx.x < params.mNumTokens) {
+      if (threadIdx.x < numActiveTokens) {
         scoreIdx = TypePacked{static_cast<OutputT>(params.mPtrTopKPacked[threadIdx.x].score),
                               static_cast<int16_t>(params.mPtrTopKPacked[threadIdx.x].idx)};
         if (params.mPtrTopKWeights != nullptr) {
@@ -163,7 +166,7 @@ __global__ void __launch_bounds__(WarpSize) routingIndicesWarpKernel(KernelParam
 
     int32_t expertTokenCount = 0;
     setBits</* IsZero= */ true>(expertTokenCount, 1, scoreIdx.idx % ExpertsPerThread);
-    if (threadIdx.x < params.mNumTokens) {
+    if (threadIdx.x < numActiveTokens) {
       smemExpertTokenCountFull[threadIdx.x][scoreIdx.idx / ExpertsPerThread] = expertTokenCount;
       if (params.mPtrRoutingReplayOut != nullptr) {
         params.mPtrRoutingReplayOut[threadIdx.x] = scoreIdx.idx;
@@ -181,12 +184,29 @@ __global__ void __launch_bounds__(WarpSize) routingIndicesWarpKernel(KernelParam
   int32_t expertOffset[WarpKernelMaxNumTokens + 1];
 #pragma unroll
   for (int tokenIdx = 0; tokenIdx < WarpKernelMaxNumTokens + 1; ++tokenIdx) {
-    if (tokenIdx > params.mNumTokens) break;
+    if (tokenIdx > numActiveTokens) break;
     // simple reduction for `expertCount`, and scan for `expertOffset`
     auto expertTokenCount =
-        tokenIdx < params.mNumTokens ? smemExpertTokenCountFull[tokenIdx][threadIdx.x] : 0;
+        tokenIdx < numActiveTokens ? smemExpertTokenCountFull[tokenIdx][threadIdx.x] : 0;
     expertOffset[tokenIdx] = expertCount;
     expertCount += expertTokenCount;
+  }
+
+  // Keep routing decisions for all experts so remote tokens receive a -1 permutation index.
+  // Only local experts contribute CTAs and padded rows.
+  int32_t const localExpertExtent = params.mNumLocalExperts << params.mLocalExpertsStrideLog2;
+  int32_t localExpertCount[ExpertsPerThread];
+  int32_t mappedLocalExpertIdx[ExpertsPerThread];
+  bool isLocalExpertPerExpert[ExpertsPerThread];
+#pragma unroll
+  for (int ii = 0; ii < ExpertsPerThread; ++ii) {
+    auto const expertIdx = static_cast<int32_t>(threadIdx.x) * ExpertsPerThread + ii;
+    auto const localExpertIdx = expertIdx - params.mLocalExpertsStartIdx;
+    auto const isLocalExpert = localExpertIdx >= 0 && localExpertIdx < localExpertExtent &&
+                               (localExpertIdx & ((1 << params.mLocalExpertsStrideLog2) - 1)) == 0;
+    isLocalExpertPerExpert[ii] = isLocalExpert;
+    mappedLocalExpertIdx[ii] = localExpertIdx >> params.mLocalExpertsStrideLog2;
+    localExpertCount[ii] = isLocalExpert ? getBits(expertCount, ii) : 0;
   }
 
   // at this point, we are ready for the scan across all experts to get the
@@ -195,7 +215,7 @@ __global__ void __launch_bounds__(WarpSize) routingIndicesWarpKernel(KernelParam
   int32_t numCta = 0;
 #pragma unroll
   for (int ii = 0; ii < ExpertsPerThread; ++ii) {
-    auto count = getBits(expertCount, ii);
+    auto count = localExpertCount[ii];
     int32_t num;
     if (params.mIsPow2) {
       num = divUpLog2<int32_t>(count, params.mPaddingLog2);
@@ -215,7 +235,7 @@ __global__ void __launch_bounds__(WarpSize) routingIndicesWarpKernel(KernelParam
   auto ctaOffsetExp = ctaOffset;
 #pragma unroll
   for (int ii = 0; ii < ExpertsPerThread; ++ii) {
-    auto count = getBits(expertCount, ii);
+    auto count = localExpertCount[ii];
     int32_t finalNumCta;
     if (params.mIsPow2) {
       finalNumCta = divUpLog2<int32_t>(count, params.mPaddingLog2);
@@ -223,15 +243,11 @@ __global__ void __launch_bounds__(WarpSize) routingIndicesWarpKernel(KernelParam
       finalNumCta = divUpTileN<int32_t>(count, params.mTileTokensDim);
     }
 
-    auto expertIdx = threadIdx.x * ExpertsPerThread + ii;
-    auto localExpertIdx = static_cast<int32_t>(expertIdx) - params.mLocalExpertsStartIdx;
-    auto localExpertExtent = params.mNumLocalExperts << params.mLocalExpertsStrideLog2;
-    auto isLocalExpert = localExpertIdx >= 0 && localExpertIdx < localExpertExtent &&
-                         (localExpertIdx & ((1 << params.mLocalExpertsStrideLog2) - 1)) == 0;
     // during the scan for expert offsets, we can already write out
     // both `mPtrCtaIdxXyToBatchIdx` and `mPtrCtaIdxXyToMnLimit`
+    // Only local experts have CTAs, and batch indices address this rank's weight tensors.
     for (int cta = 0; cta < finalNumCta; ++cta) {
-      params.mPtrCtaIdxXyToBatchIdx[ctaOffsetExp + cta] = expertIdx;
+      params.mPtrCtaIdxXyToBatchIdx[ctaOffsetExp + cta] = mappedLocalExpertIdx[ii];
       // Write CTA-level MnLimits using ctaTile = cgaTile / clusterSize
       int32_t mnLimit1;
       int32_t mnLimit2;
@@ -243,10 +259,8 @@ __global__ void __launch_bounds__(WarpSize) routingIndicesWarpKernel(KernelParam
         mnLimit2 = mulTileN<int32_t>(ctaOffsetExp, params.mTileTokensDim) + count;
       }
       params.mPtrCtaIdxXyToMnLimit[ctaOffsetExp + cta] = min(mnLimit1, mnLimit2);
-      // This warp path reserves remote-expert tiles but writes no live rows to them.
-      int32_t paddingBegin =
-          isLocalExpert ? min(mnLimit1, mnLimit2) : mnLimit1 - params.mTileTokensDim;
-      initRoutingTilePadding(params.mPtrPermutedIdxToTokenIdx, paddingBegin, mnLimit1);
+      initRoutingTilePadding(params.mPtrPermutedIdxToTokenIdx, min(mnLimit1, mnLimit2), mnLimit1);
+      initRoutingExpandedIdxPadding(params, min(mnLimit1, mnLimit2), mnLimit1);
     }
     ctaOffsetExp += finalNumCta;
   }
@@ -269,7 +283,6 @@ __global__ void __launch_bounds__(WarpSize) routingIndicesWarpKernel(KernelParam
   // for this, we perform a scan similar to the one directly after the warp-scan:
   // here, we keep the local offset for each of the thread's experts in a field
   // of registers
-  auto localExpertExtent = params.mNumLocalExperts << params.mLocalExpertsStrideLog2;
   // Convert CTA-level ctaOffset back to token-space (CGA granularity)
   int32_t finalExpertOffset[ExpertsPerThread];
   if (params.mIsPow2) {
@@ -281,9 +294,9 @@ __global__ void __launch_bounds__(WarpSize) routingIndicesWarpKernel(KernelParam
   for (int ii = 1; ii < ExpertsPerThread; ++ii) {
     int32_t tmp;
     if (params.mIsPow2) {
-      tmp = divUpMulLog2<int32_t>(getBits(expertCount, ii - 1), params.mPaddingLog2);
+      tmp = divUpMulLog2<int32_t>(localExpertCount[ii - 1], params.mPaddingLog2);
     } else {
-      tmp = divUpMulTileN<int32_t>(getBits(expertCount, ii - 1), params.mTileTokensDim);
+      tmp = divUpMulTileN<int32_t>(localExpertCount[ii - 1], params.mTileTokensDim);
     }
     finalExpertOffset[ii] = finalExpertOffset[ii - 1] + tmp;
   }
@@ -296,18 +309,14 @@ __global__ void __launch_bounds__(WarpSize) routingIndicesWarpKernel(KernelParam
     // based on whether the offset for that token changed.
     // we can then easily compute the final `expertIdx` and `permutedIdx` relative
     // to this token and expert, and write them out.
-    if (tokenIdx >= params.mNumTokens) break;
+    if (tokenIdx >= numActiveTokens) break;
 
 #pragma unroll
     for (int ii = 0; ii < ExpertsPerThread; ++ii) {
       // determine whether the offset for this expert and token changes
       auto localOffsetToken = getBits(expertOffset[tokenIdx], ii);
       auto isTokenRouted = getBits(expertOffset[tokenIdx + 1], ii) > localOffsetToken;
-      // the expert index of this expert
-      auto expertIdx = threadIdx.x * ExpertsPerThread + ii;
-      auto localExpertIdx = static_cast<int32_t>(expertIdx) - params.mLocalExpertsStartIdx;
-      auto isLocalExpert = localExpertIdx >= 0 && localExpertIdx < localExpertExtent &&
-                           (localExpertIdx & ((1 << params.mLocalExpertsStrideLog2) - 1)) == 0;
+      auto isLocalExpert = isLocalExpertPerExpert[ii];
       // the permuted index: we add the local offset relative to this expert and token
       // to the global offset from the scan for this expert
       auto permutedIdx = isLocalExpert ? finalExpertOffset[ii] + localOffsetToken : int32_t{-1};
@@ -342,7 +351,7 @@ __global__ void __cluster_dims__(NumBlocksPerCluster, 1, 1) __launch_bounds__(Nu
   using OutputT = typename KernelParams::OutputT;
   using InputT = typename KernelParams::InputT;
   using TypePacked = PackedScoreIdx<OutputT>;
-  __shared__ TypePacked __attribute((aligned(128))) smemPackedScoreIdx[NumWarps];
+  __shared__ TypePacked __align__(128) smemPackedScoreIdx[NumWarps];
 
   uint32_t const clusterBlockRank = blockIdx.x;
   int32_t const warpIdx = __shfl_sync(0xffffffff, threadIdx.x / WarpSize, 0);
@@ -351,7 +360,6 @@ __global__ void __cluster_dims__(NumBlocksPerCluster, 1, 1) __launch_bounds__(Nu
   // TODO(mjoux): expand to more tokens (possibly)
   auto warpTokenIdx = clusterBlockRank * NumWarps + warpIdx;
   auto scoreOffset = warpTokenIdx * params.mNumExperts;
-  bool validToken = warpTokenIdx < params.mNumTokens;
   InputT minScore = InputT{-INFINITY};
 
   auto block = cg::this_thread_block();
@@ -361,6 +369,8 @@ __global__ void __cluster_dims__(NumBlocksPerCluster, 1, 1) __launch_bounds__(Nu
   if (params.mUsePdl) {
     cudaGridDependencySynchronize();
   }
+  // The device token count is an input like the scores: read once, after the wait.
+  bool const validToken = warpTokenIdx < routingActiveTokenCount(params);
 
   if (params.mPtrTopKIds != nullptr) {
     if (validToken) {
@@ -451,9 +461,11 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
   }
 #endif
 
+  // The device token count is an input like the scores: read once, after the wait.
+  int32_t const numActiveTokens = routingActiveTokenCount(params);
   // in this case, each warp represents a token, and we use a grid-stride loop
   // over all warps/tokens
-  for (int tokenIdx = globalWarpIdx; tokenIdx < params.mNumTokens; tokenIdx += globalWarpStride) {
+  for (int tokenIdx = globalWarpIdx; tokenIdx < numActiveTokens; tokenIdx += globalWarpStride) {
     auto scoreOffset = tokenIdx * params.mNumExperts;
     int32_t warpMaxExpertIdx[MaxNumTopExperts];
     InputT warpMaxScore[MaxNumTopExperts];
@@ -543,9 +555,12 @@ void run(Data const& data, void* stream) {
   bool const useSingleWarp =
       (data.mPtrScores == nullptr && data.mNumTokens <= WarpKernelMaxNumTokens) ||
       data.mNumTokens < WarpKernelMaxNumTokens;
+  // Below SM90 (no clusters) the histogram kernels take every batch beyond the warp kernel's.
+  int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
   bool const useSingleCluster =
-      data.mNumTokens <=
-      ((data.mPtrScores != nullptr) ? MaxNumTokensSingleClusterScores : MaxNumTokensSingleCluster);
+      (useSingleWarp || smMajor >= 9) &&
+      data.mNumTokens <= ((data.mPtrScores != nullptr) ? MaxNumTokensSingleClusterScores
+                                                       : MaxNumTokensSingleCluster);
   if (!useSingleCluster) {
     FLASHINFER_CHECK(data.mPtrTopKPacked != nullptr,
                      "When #tokens is large, `mPtrTopKPacked` is a required input.");

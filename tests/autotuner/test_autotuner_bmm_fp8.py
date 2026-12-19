@@ -52,6 +52,8 @@ def test_autotuner_gemm(pre_tune, tune_mode, expected_cache_hit, m, n, k):
         )
     if not bmm_fp8.is_backend_supported("cudnn", compute_capability_number):
         pytest.skip("cudnn backend not supported on current compute capability.")
+    if compute_capability[0] == 8 and compute_capability[1] != 9:
+        pytest.skip("SM8x runs bmm_fp8 on its own FP8 GEMM, not cuDNN or cuBLASLt.")
 
     autotuner = AutoTuner.get()
     # Keep each test independent from other parametrized runs.
@@ -147,6 +149,8 @@ def test_autotuner_gemm_cross_bucket_m(backend):
         pytest.skip(f"bmm_fp8 not supported on sm{cc}.")
     if not bmm_fp8.is_backend_supported(backend, cc):
         pytest.skip(f"{backend} backend not supported on sm{cc}.")
+    if compute_capability[0] == 8 and compute_capability[1] != 9:
+        pytest.skip("SM8x runs bmm_fp8 on its own FP8 GEMM, not cuDNN or cuBLASLt.")
 
     autotuner = AutoTuner.get()
     autotuner.clear_cache()
@@ -245,3 +249,49 @@ def test_bmm_fp8_heuristic_gates_cudnn_on_sm12x_without_override_shape(monkeypat
 
     # override_shape available -> cuDNN retained.
     assert "cudnn" in call(override_shape_available=True)
+
+
+def test_cudnn_fp8_tuning_shares_one_all_plans_graph(monkeypatch):
+    """Tuning enumerates and times cuDNN tactics on one policy=ALL graph per
+    (n, k, dtypes); serving builds only the winner at the bucket's cache_m."""
+    cc = get_compute_capability(torch.device(device="cuda"))
+    cc = cc[0] * 10 + cc[1]
+    if not bmm_fp8.is_backend_supported("cudnn", cc):
+        pytest.skip(f"cudnn backend not supported on sm{cc}.")
+    if not gemm_base._is_cudnn_override_shape_available():
+        pytest.skip("cuDNN override_shape unavailable.")
+
+    builds = []
+    real_build = gemm_base.build_cudnn_gemm_fp8_graph_override_shape
+
+    def spy(*args, **kwargs):
+        builds.append((kwargs["cache_m"], kwargs.get("tactic", -1)))
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(gemm_base, "build_cudnn_gemm_fp8_graph_override_shape", spy)
+    gemm_base.clear_cudnn_graph_cache()
+    autotuner = AutoTuner.get()
+
+    b, n, k = 1, 64, 256
+    mat2 = torch.randn([b, n, k], device="cuda", dtype=torch.bfloat16).transpose(-2, -1)
+    mat2_fp8, mat2_s = to_float8(mat2, dtype=torch.float8_e4m3fn)
+
+    def run(m):
+        inp_fp8, inp_s = to_float8(
+            torch.randn([b, m, k], device="cuda", dtype=torch.bfloat16),
+            dtype=torch.float8_e4m3fn,
+        )
+        out = bmm_fp8(inp_fp8, mat2_fp8, inp_s, mat2_s, torch.bfloat16, backend="cudnn")
+        ref = torch.bmm(inp_fp8.float(), mat2_fp8.float()) * inp_s * mat2_s
+        torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
+
+    with autotune(tune_mode=True):
+        run(256)  # tunes every bucket up to 256
+    all_plans = {cache_m for cache_m, tactic in builds if tactic == 0}
+    assert all_plans == {gemm_base._OVERRIDE_SHAPE_CACHE_M}
+
+    builds.clear()
+    run(100)  # bucket 128: built for the tuned winner only
+    assert builds, "serving should build the winner's graph at the bucket's cache_m"
+    assert all(cache_m == 128 and tactic != 0 for cache_m, tactic in builds)
+    autotuner.clear_cache()

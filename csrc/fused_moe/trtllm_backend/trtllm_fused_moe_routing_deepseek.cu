@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "flashinfer/exception.h"
 #include "flashinfer/trtllm/fused_moe/RoutingCustomPolicy.cuh"
@@ -129,10 +130,10 @@ __global__ void routingMainKernel(KernelParams params) {
 
   // declare shared memory structure
   // number of experts is bounded by number of threads
-  __shared__ float __attribute((aligned(128))) smemScoreSigmoid[KernelParams::MaxNumExperts];
-  __shared__ float __attribute((aligned(128))) smemScoreBias[KernelParams::MaxNumExperts];
+  __shared__ float __align__(128) smemScoreSigmoid[KernelParams::MaxNumExperts];
+  __shared__ float __align__(128) smemScoreBias[KernelParams::MaxNumExperts];
   // number of expert groups is bounded by number of warps
-  __shared__ float __attribute((aligned(128))) smemGroupScores[MaxNumGroups];
+  __shared__ float __align__(128) smemGroupScores[MaxNumGroups];
 
   // needed for warp reduce
   auto block = cg::this_thread_block();
@@ -142,7 +143,7 @@ __global__ void routingMainKernel(KernelParams params) {
   int32_t warpIdx = __shfl_sync(0xffffffff, threadIdx.x / WarpSize, 0);
   // note that for invalid scores, we use negative infinity,
   // needed for GLM-style routing where bias can be negative
-  static constexpr float invalidScoreFloat = float{-INFINITY};
+  static constexpr float invalidScoreFloat = -std::numeric_limits<float>::infinity();
   const OutputT invalidScore = OutputT{invalidScoreFloat};
 
   // load bias already; each warp represents one expert group
@@ -180,6 +181,13 @@ __global__ void routingMainKernel(KernelParams params) {
     cudaGridDependencySynchronize();
   }
 #endif
+
+  // Rows at or beyond the device token count hold no token: this block has nothing to route.
+  // The expert-count initialisation above is the one duty it shares with the other blocks, and
+  // the exit counts as its trigger for the dependent kernels.
+  if (blockIdx.x >= routingActiveTokenCount(params)) {
+    return;
+  }
 
   if (params.mPtrScores != nullptr) {
     // get our assigned thread score; each warp represents one expert group
@@ -261,8 +269,8 @@ __global__ void routingMainKernel(KernelParams params) {
       int constexpr NumExpertWarps =
           (KernelParams::MaxNumExperts - 1) / topk::MaxNumExpertsUnit + 1;
       int constexpr NumInterTopK = NumExpertWarps * KernelParams::MaxNumTopExperts;
-      __shared__ float __attribute((aligned(128))) smemInterTopScores[NumInterTopK];
-      __shared__ int32_t __attribute((aligned(128))) smemInterTopExperts[NumInterTopK];
+      __shared__ float __align__(128) smemInterTopScores[NumInterTopK];
+      __shared__ int32_t __align__(128) smemInterTopExperts[NumInterTopK];
       if (warpIdx < NumExpertWarps) {
         int offset = warpIdx * WarpSize * MaxNumTopGroups;
 #pragma unroll
@@ -582,9 +590,11 @@ void run(Data& data, void* stream) {
 
   // Step 2: Permutation pipeline (reads from mPtrTopKPacked written by step 1)
   if (data.mPtrPermutedIdxSize != nullptr) {
+    // Below SM90 (no clusters, no grid sync) the histogram kernels take every batch.
+    int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
     int numThreadsPerCluster = numThreadsHist * NumBlocksPerCluster;
     bool const useSingleCluster =
-        data.mNumTokens <= 1024 && data.mNumTokens * topK <= numThreadsPerCluster;
+        smMajor >= 9 && data.mNumTokens <= 1024 && data.mNumTokens * topK <= numThreadsPerCluster;
     if (!useSingleCluster) {
       FLASHINFER_CHECK(data.mPtrExpertCounts != nullptr,
                        "When #tokens is large, `mPtrExpertCounts` is a required input.");
@@ -595,12 +605,15 @@ void run(Data& data, void* stream) {
     if (useSingleCluster) {
       launchClusterKernel(data, numThreadsHist, stream);
     } else {
-      static int const smCount = tensorrt_llm::common::getMultiProcessorCount();
-      CoopLaunchSMCounts const coopLaunchSMCounts = getCoopLaunchSMCounts(smCount);
+      CoopLaunchSMCounts coopLaunchSMCounts{};
+      if (smMajor >= 9) {
+        static int const smCount = tensorrt_llm::common::getMultiProcessorCount();
+        coopLaunchSMCounts = getCoopLaunchSMCounts(smCount);
+      }
       int const numBlocksCoop = coopLaunchSMCounts.moeSms;
       int const maxTokensCoop = (numBlocksCoop * numThreadsHist * 64) / data.mTopK;
 
-      if (data.mNumTokens <= maxTokensCoop) {
+      if (smMajor >= 9 && data.mNumTokens <= maxTokensCoop) {
         logCoopLaunchSMCounts(coopLaunchSMCounts);
         launchCoopKernel(data, numBlocksCoop, numThreadsHist, stream);
       } else {

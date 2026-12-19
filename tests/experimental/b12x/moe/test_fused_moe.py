@@ -195,3 +195,74 @@ def test_run_w4a16_m9_graph_replay_with_prequeued_aux_work() -> None:
         assert output.abs().sum().item() > 0
         torch.testing.assert_close(output, expected, atol=2e-3, rtol=0.0)
         del graph
+
+
+def test_dynamic_route_plan_counts_only_in_range_int64_ids() -> None:
+    """The external (Triton) route planner of the dynamic kernel checks int64 ids
+    at their stored width: 1 << 32 and (1 << 32) + 1 would narrow to experts 0
+    and 1, and an id equal to the expert count is out of range."""
+    require_b12x()
+    from b12x._lib.compile_plan import launch_triton
+    from b12x.moe.fused_moe import _impl
+
+    experts, tile_m = 4, 16
+    ids = torch.tensor(
+        [0, 1 << 32, 2, experts, (1 << 32) + 1, 3, -1, 1],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    row_counts = torch.full((experts,), 7, dtype=torch.int32, device="cuda")
+    tile_base = torch.full((experts + 1,), 7, dtype=torch.int32, device="cuda")
+    barrier = torch.ones(2, dtype=torch.int32, device="cuda")
+    launch_triton(
+        _impl._dynamic_route_plan_kernel,
+        (1,),
+        ids,
+        row_counts,
+        tile_base,
+        barrier[:1],
+        barrier[1:],
+        int(ids.numel()),
+        NUM_EXPERTS=experts,
+        TILE_M=tile_m,
+        BLOCK_E=experts,
+        BLOCK_ROUTES=_impl._DYNAMIC_EXTERNAL_ROUTE_PLAN_MAX_ROWS,
+        num_warps=8,
+    )
+    torch.cuda.synchronize()
+    assert row_counts.tolist() == [1, 1, 1, 1]
+    assert tile_base.tolist() == [0, 1, 2, 3, 4]
+
+
+def test_dynamic_topk_sum_skips_out_of_range_int64_route_rows() -> None:
+    """The deterministic dynamic top-k sum skips the routes the kernel skipped:
+    their route-output rows are never written (NaN here)."""
+    require_b12x()
+    from b12x.moe.fused_moe import _impl
+
+    experts, m, topk, k = 4, 3, 4, 256
+    ids = torch.tensor(
+        [[0, 1 << 32, 2, experts], [3, -1, (1 << 32) + 1, 1], [2, 2, experts, 0]],
+        dtype=torch.int64,
+        device="cuda",
+    )
+    valid = (ids >= 0) & (ids < experts)
+    route_output = torch.randn(m * topk, k, device="cuda").to(torch.bfloat16)
+    route_output[~valid.reshape(-1)] = float("nan")
+    output = torch.empty(m, k, dtype=torch.bfloat16, device="cuda")
+    _impl._launch_dynamic_topk_sum(
+        route_output=route_output,
+        output=output,
+        m=m,
+        num_topk=topk,
+        k=k,
+        route_expert_ids=ids,
+        num_experts=experts,
+        rows_cleared=False,  # split FC2: skipped rows keep stale data
+        stream=torch.cuda.current_stream().cuda_stream,
+    )
+    torch.cuda.synchronize()
+    rows = route_output.float().view(m, topk, k)
+    expected = torch.where(valid[..., None], rows, torch.zeros_like(rows)).sum(1)
+    assert bool(torch.isfinite(output).all().item())
+    torch.testing.assert_close(output.float(), expected, rtol=1e-2, atol=1e-2)

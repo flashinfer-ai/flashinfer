@@ -27,12 +27,52 @@ import torch
 
 from flashinfer.jit import blackwell_msa as loader
 from flashinfer.msa_ops import _blackwell_sm100 as backend
+from flashinfer.msa_ops import sparse_decode
 
 _DTYPES = {
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
     "float8_e4m3fn": torch.float8_e4m3fn,
 }
+
+
+@pytest.mark.cpu_only
+def test_explicit_cake_does_not_dispatch_packed_nvfp4(monkeypatch):
+    monkeypatch.setattr(sparse_decode, "is_blackwell_msa_device", lambda _device: True)
+    nvfp4_decode = mock.Mock()
+    monkeypatch.setattr(backend, "_try_nvfp4_decode", nvfp4_decode)
+
+    q = torch.empty((1, 64, 128), dtype=torch.bfloat16)
+    kv = torch.empty((64, 4, 128, 64), dtype=torch.uint8)
+    topk = torch.zeros((4, 1, 16), dtype=torch.int32)
+    page_table = torch.arange(64, dtype=torch.int32).view(1, 64)
+    seqused_k = torch.tensor([8192], dtype=torch.int32)
+    scales = torch.empty((64, 4, 128, 8), dtype=torch.uint8)
+    out = torch.empty_like(q)
+    nvfp4_decode.return_value = (out, None)
+
+    def decode(selected_backend):
+        return sparse_decode.msa_sparse_decode_attention(
+            q,
+            kv,
+            kv,
+            topk,
+            page_table=page_table,
+            seqused_k=seqused_k,
+            k_scale=scales,
+            v_scale=scales,
+            k_global_scale=1.0,
+            v_global_scale=1.0,
+            out=out,
+            backend=selected_backend,
+        )
+
+    assert decode("auto") is out
+    nvfp4_decode.assert_called_once()
+    nvfp4_decode.reset_mock()
+    with pytest.raises(NotImplementedError, match=r"backend='cake'.*packed NVFP4"):
+        decode("cake")
+    nvfp4_decode.assert_not_called()
 
 
 def _route_keys(target):

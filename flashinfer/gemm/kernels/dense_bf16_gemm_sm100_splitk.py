@@ -21,7 +21,7 @@ from cutlass import Int32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.nvgpu import tcgen05
-from cutlass.cute.runtime import from_dlpack
+from cutlass.cute.runtime import from_dlpack, make_fake_stream, make_fake_tensor
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
@@ -70,6 +70,9 @@ _AB_ELEMENT_BYTES = 2
 
 #: Alignment of the A/B shared-memory buffers.
 _AB_BUFFER_ALIGN_BYTES = 1024
+
+#: TMA global tensor strides must be multiples of 16 bytes.
+_TMA_STRIDE_ALIGN_BYTES = 16
 
 #: A/B pipeline stage bounds. One stage is useful only for a single K tile.
 _MIN_AB_STAGES = 1
@@ -177,7 +180,9 @@ def validate_tactic(
         raise ValueError(f"this low-M policy requires 1 <= M <= {_MAX_M}, got {m}")
     if n <= 0:
         raise ValueError(f"N must be positive, got {n}")
-    if k <= 0 or k % _CTA_K or (k // _CTA_K) % tactic.split_k:
+    if k <= 0 or k % _CTA_K:
+        raise ValueError(f"K must be a positive multiple of CTA_K={_CTA_K}, got {k}")
+    if (k // _CTA_K) % tactic.split_k:
         raise ValueError(
             f"K={k} with CTA_K={_CTA_K} does not divide evenly across "
             f"split_k={tactic.split_k}"
@@ -1098,16 +1103,58 @@ def _from_dlpack_dynamic(tensor, leading_dim: int, assumed_align: int = 32):
 
 
 def _detect_leading_dim(tensor: _torch.Tensor) -> int:
-    # Ignore synthetic batch stride, including 1x1.
-    for dim, stride in enumerate(tensor.stride()[1:], start=1):
-        if stride == 1:
-            return dim
+    # Ignore synthetic batch dim 0 and prefer a non-degenerate (extent > 1)
+    # stride-1 dimension when a size-1 axis also carries stride 1.
+    fallback = None
+    for dim in range(1, tensor.ndim):
+        if tensor.stride(dim) == 1:
+            if tensor.shape[dim] > 1:
+                return dim
+            if fallback is None:
+                fallback = dim
+    if fallback is not None:
+        return fallback
     raise ValueError("tensor has no stride-1 dimension")
+
+
+def _swapped_tensors(
+    a: _torch.Tensor, b: _torch.Tensor, out: _torch.Tensor
+) -> tuple[_torch.Tensor, _torch.Tensor, _torch.Tensor]:
+    """Return swapped 3D views ``(b^T, a^T, out^T)`` with canonical size-1 strides.
+
+    PyTorch leaves the stride of a size-1 dimension unconstrained (for example,
+    a ``(K, 1)`` row-major ``b`` or ``(1, K)`` column-major ``a`` has stride
+    ``(1, 1)``). Canonicalizing size-1 axes yields zero-copy PyTorch views with
+    unambiguous leading-dim detection (and aligned PyTorch outer strides) before
+    ``from_dlpack`` pins the leading dimension.
+    """
+    m, k = a.shape
+    n = b.shape[1]
+    if m == 1 and k > 1 and a.stride(1) == 1 and a.stride(0) != k:
+        a = a.detach().as_strided((1, k), (k, 1), a.storage_offset())
+    if n == 1 and k > 1 and b.stride(0) == 1 and b.stride(1) != k:
+        b = b.detach().as_strided((k, 1), (1, k), b.storage_offset())
+    if m == 1 and n == 1 and out.stride() != (1, 1):
+        out = out.detach().as_strided((1, 1), (1, 1), out.storage_offset())
+    elif m == 1 and n > 1 and out.stride(1) == 1 and out.stride(0) != n:
+        out = out.detach().as_strided((1, n), (n, 1), out.storage_offset())
+    elif n == 1 and m > 1 and out.stride(0) == 1 and out.stride(1) != m:
+        out = out.detach().as_strided((m, 1), (1, m), out.storage_offset())
+    return (
+        b.unsqueeze(0).transpose(-2, -1),
+        a.unsqueeze(0).transpose(-2, -1),
+        out.unsqueeze(0).transpose(-2, -1),
+    )
+
+
+_CUTLASS_DTYPES = {_torch.bfloat16: cutlass.BFloat16, _torch.float16: cutlass.Float16}
 
 
 def _make_layout_tensor(
     shape: tuple[int, ...], dtype: _torch.dtype, leading_dim: int
 ) -> _torch.Tensor:
+    """A CUDA tensor of `shape` whose `leading_dim` is contiguous (used by
+    flashinfer.experimental.hc_sum_sm100)."""
     permutation = [dim for dim in range(len(shape)) if dim != leading_dim] + [
         leading_dim
     ]
@@ -1123,37 +1170,34 @@ def _make_compile_repr_tensors(
     b_leading: int,
     c_leading: int,
 ):
-    m, n, k, batch = 64, 8, _CTA_K, 1
+    """Fake swapped ``A``, ``B``, ``C`` (and bias) with the runtime layouts.
+
+    They match what ``_to_cute_swap`` builds from the runtime tensors (every
+    extent and the non-unit strides dynamic, the leading dim stride 1, 32-byte
+    aligned; the bias broadcast with strides (0, 1, 0)) without allocating
+    device memory.
+    """
+    element = _CUTLASS_DTYPES[dtype]
+
+    def extents():
+        return tuple(cute.sym_int() for _ in range(3))
+
     tensors = tuple(
-        _from_dlpack_dynamic(
-            _make_layout_tensor(shape, dtype, leading_dim), leading_dim
+        make_fake_tensor(
+            element,
+            extents(),
+            tuple(1 if dim == leading else cute.sym_int(width=64) for dim in range(3)),
+            assumed_align=32,
         )
-        for shape, leading_dim in (
-            ((batch, n, k), a_leading),
-            ((batch, k, m), b_leading),
-            ((batch, n, m), c_leading),
-        )
+        for leading in (a_leading, b_leading, c_leading)
     )
     if not has_bias:
         return (*tensors, None)
-    return (
-        *tensors,
-        _from_dlpack_dynamic(
-            _torch.empty((n,), dtype=dtype, device="cuda").as_strided(
-                size=(batch, n, m), stride=(0, 1, 0)
-            ),
-            1,
-            2,
-        ),
-    )
+    return (*tensors, make_fake_tensor(element, extents(), (0, 1, 0), assumed_align=2))
 
 
 def _to_cute_swap(a, b, out, bias):
-    tensors = (
-        b.unsqueeze(0).transpose(-2, -1),
-        a.unsqueeze(0).transpose(-2, -1),
-        out.unsqueeze(0).transpose(-2, -1),
-    )
+    tensors = _swapped_tensors(a, b, out)
     leading_dims = tuple(_detect_leading_dim(tensor) for tensor in tensors)
     return (
         *(
@@ -1167,6 +1211,64 @@ def _to_cute_swap(a, b, out, bias):
         else None,
         leading_dims,
     )
+
+
+#: On-disk module of the compiled kernels (see ``flashinfer.jit.cute_dsl_core``).
+_DISK_MODULE = "bf16_gemm_splitk"
+
+
+def _disk_kernel_name(
+    dtype,
+    tactic: SplitKTactic,
+    use_pdl: bool,
+    has_bias: bool,
+    leading_dims: tuple[int, int, int],
+    arch: str,
+) -> str:
+    """On-disk name covering every compile parameter; M, N and K are dynamic."""
+    return (
+        f"{str(dtype).removeprefix('torch.')}_{arch}_mma{tactic.mma_m}x{tactic.mma_n}"
+        f"_sk{tactic.split_k}_st{tactic.ab_stages}_pdl{int(use_pdl)}"
+        f"_bias{int(has_bias)}_ld{''.join(map(str, leading_dims))}"
+    )
+
+
+def _make_compile_fn(
+    dtype,
+    tactic: SplitKTactic,
+    use_pdl: bool,
+    has_bias: bool,
+    leading_dims: tuple[int, int, int],
+    arch: str,
+):
+    def compile_fn():
+        compile_tensors = _make_compile_repr_tensors(dtype, has_bias, *leading_dims)
+        return cute_ext.compile(
+            _bmm_bias if has_bias else _bmm_no_bias,
+            SplitKDenseGemmKernel(
+                tactic=tactic,
+                use_pdl=use_pdl,
+                has_bias=has_bias,
+                arch=arch,
+            ),
+            *(compile_tensors if has_bias else compile_tensors[:3]),
+            make_fake_stream(),
+        )
+
+    return compile_fn
+
+
+def _cache_key_files() -> tuple[str, ...]:
+    # The kernel reuses helpers of the warp split-K module, whose key files
+    # include the precompile module.
+    from . import dense_bf16_gemm_warp_splitk
+
+    return (__file__, *dense_bf16_gemm_warp_splitk._cache_key_files())
+
+
+def _leading_dims(a: _torch.Tensor, b: _torch.Tensor, out: _torch.Tensor):
+    """Leading dims of the swapped operands, as ``_to_cute_swap`` computes them."""
+    return tuple(_detect_leading_dim(tensor) for tensor in _swapped_tensors(a, b, out))
 
 
 @functools.cache
@@ -1183,18 +1285,17 @@ def _get_compiled_splitk_kernel(
             f"split-K dense GEMM supports {_SUPPORTED_TORCH_DTYPES}; got {dtype}"
         )
 
+    from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+
+    # The on-disk module directory and its metadata name the current device's arch.
+    arch = _arch(device_index)
     with _torch.cuda.device(device_index):
-        compile_tensors = _make_compile_repr_tensors(dtype, has_bias, *leading_dims)
-        return cute_ext.compile(
-            _bmm_bias if has_bias else _bmm_no_bias,
-            SplitKDenseGemmKernel(
-                tactic=tactic,
-                use_pdl=use_pdl,
-                has_bias=has_bias,
-                arch=_arch(device_index),
-            ),
-            *(compile_tensors if has_bias else compile_tensors[:3]),
-            _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
+        return build_and_load_cute_dsl_kernel(
+            _DISK_MODULE,
+            _disk_kernel_name(dtype, tactic, use_pdl, has_bias, leading_dims, arch),
+            _make_compile_fn(dtype, tactic, use_pdl, has_bias, leading_dims, arch),
+            extra_key_files=_cache_key_files(),
+            enable_tvm_ffi=False,
         )
 
 
@@ -1235,6 +1336,27 @@ def _validate_runtime_tensors(a, b, bias, out) -> tuple[int, int, int]:
             f"bias must be contiguous with shape {(n,)}, "
             f"got shape {tuple(bias.shape)} and stride {bias.stride()}"
         )
+    # TMA loads require 16-byte-aligned outer strides: K is always a multiple of
+    # 128 (256 B), whereas pure column-major a (stride=(1, M)) and pure row-major
+    # b (stride=(N, 1)) step along K by M or N elements respectively.
+    if not a.is_contiguous() and (
+        a.stride(1) * a.element_size() % _TMA_STRIDE_ALIGN_BYTES
+    ):
+        align_elems = _TMA_STRIDE_ALIGN_BYTES // a.element_size()
+        raise ValueError(
+            f"column-major a requires a {_TMA_STRIDE_ALIGN_BYTES}-byte-aligned "
+            f"outer stride (M divisible by {align_elems}), "
+            f"got shape {tuple(a.shape)} and stride {a.stride()}"
+        )
+    if not b.t().is_contiguous() and (
+        b.stride(0) * b.element_size() % _TMA_STRIDE_ALIGN_BYTES
+    ):
+        align_elems = _TMA_STRIDE_ALIGN_BYTES // b.element_size()
+        raise ValueError(
+            f"row-major b requires a {_TMA_STRIDE_ALIGN_BYTES}-byte-aligned "
+            f"outer stride (N divisible by {align_elems}), "
+            f"got shape {tuple(b.shape)} and stride {b.stride()}"
+        )
 
     return m, n, k
 
@@ -1247,7 +1369,14 @@ def run_splitk_dense(
     pdl: bool,
     tactic: SplitKTactic,
 ):
-    """Run ``A[M,K] @ B[K,N]`` with the ``mm_bf16`` layouts."""
+    """Run ``A[M,K] @ B[K,N]`` on dense row- or column-major BF16/FP16 tensors.
+
+    Row-major ``a`` supports any ``1 <= M <= 32`` and column-major ``b``
+    supports any ``N >= 1``. Pure column-major ``a`` (``M > 1``) and pure
+    row-major ``b`` (``N > 1``) require 16-byte-aligned TMA outer strides
+    (``M % 8 == 0`` and ``N % 8 == 0`` respectively). ``out`` may be dense
+    row-major or column-major.
+    """
     validate_tactic(
         tactic,
         *_validate_runtime_tensors(a, b, bias, out),

@@ -18,8 +18,8 @@ Launch on 8 Blackwell GPUs of one host (EP world 8) or as plain pytest on one GP
 (EP world 1; the backend ships both worlds):
 
     torchrun --nproc_per_node=8 -m pytest tests/moe_ep/test_moe_ep_sm103_w4a16_cake_mega.py \
-        -m "gpu_8 and arch_blackwell" -v
-    python -m pytest tests/moe_ep/test_moe_ep_sm103_w4a16_cake_mega.py -m arch_blackwell -v
+        --gpu-resources-mode multi -m "gpu_resources and arch_blackwell" -v
+    python -m pytest tests/moe_ep/test_moe_ep_sm103_w4a16_cake_mega.py --gpu-resources-mode single -m arch_blackwell -v
 
 The expert weights are random packed E2M1 codes with E4M3 block scales
 (``tests.moe_ep.test_helpers.w4a16_reference.make_w4a16_weights``), the activations
@@ -55,9 +55,7 @@ ATOL_FRACTION = 2e-3
 RTOL = 0.05
 SUPPORTED_WORLDS = (1, 8)
 
-pytestmark = [pytest.mark.arch_blackwell] + (
-    [pytest.mark.gpu_8] if int(os.environ.get("WORLD_SIZE", "1")) > 1 else []
-)
+pytestmark = [pytest.mark.arch_blackwell]
 
 
 @dataclass
@@ -252,7 +250,22 @@ def make_layer(
     )
 
 
-@pytest.fixture(scope="module", params=HIDDEN_SIZES, ids=lambda hidden: f"h{hidden}")
+@pytest.fixture(
+    scope="module",
+    params=[
+        pytest.param(
+            (hidden, world),
+            id=f"h{hidden}-ep{world}",
+            marks=pytest.mark.gpu_resources(
+                count=world, launcher="torchrun", ranks=world
+            )
+            if world > 1
+            else pytest.mark.gpu_resources(count=1),
+        )
+        for hidden in HIDDEN_SIZES
+        for world in SUPPORTED_WORLDS
+    ],
+)
 def ep_layer(request, tmp_path_factory):
     """``(rank, world_size, layer, weights, hidden)``: one layer per hidden size of
     the route, shared by the tests at that size (a layer pins its hidden size)."""
@@ -261,7 +274,9 @@ def ep_layer(request, tmp_path_factory):
 
     from tests.moe_ep.test_helpers.w4a16_reference import make_w4a16_weights
 
-    hidden = request.param
+    hidden, expected_world = request.param
+    if int(os.environ.get("WORLD_SIZE", "1")) != expected_world:
+        pytest.skip(f"requires an EP{expected_world} launch")
     rank, world_size = init_distributed(tmp_path_factory)
     weights = make_w4a16_weights(hidden, INTERMEDIATE, EXPERTS // world_size, rank)
     layer = make_layer(rank, world_size, weights, hidden=hidden)
@@ -403,6 +418,17 @@ def test_stale_rows_beyond_the_live_count_are_ignored(ep_layer) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "ep_layer",
+    [
+        pytest.param(
+            (hidden, 1), id=f"h{hidden}-ep1", marks=pytest.mark.gpu_resources(count=1)
+        )
+        for hidden in HIDDEN_SIZES
+    ],
+    indirect=True,
+    scope="module",
+)
 def test_world1_rows_past_the_scan_bound_match_the_reference(ep_layer) -> None:
     """An EP world 1 rank with more than 512 tokens (4096 routing ids at top-8) is
     past the kernel's redundant id scan: that forward exchanges the histogram, on
@@ -411,8 +437,6 @@ def test_world1_rows_past_the_scan_bound_match_the_reference(ep_layer) -> None:
     import torch.distributed as dist
 
     rank, world_size, _, weights, hidden = ep_layer
-    if world_size != 1:
-        pytest.skip("the id-scan bound is an EP world 1 path")
     layer = make_layer(rank, world_size, weights, hidden=hidden, capacity=WIDE_CAPACITY)
     try:
         layer.warmup(make_problem(16, rank=rank, seed=1, hidden=hidden).tensors())

@@ -472,11 +472,20 @@ def test_public_rope_mutation_declarations(snapshot_logging, monkeypatch):
     assert inspect.unwrap(
         rope.apply_rope_with_cos_sin_cache_inplace
     )._flashinfer_mutates_args == ("query", "key")
-    # Declarations are attached at decoration time, including loglevel zero.
-    monkeypatch.setattr(logging, "_API_LOG_LEVEL", 0)
-    original = lambda x: None
-    assert logging.flashinfer_api(original, mutates_args=("x",)) is original
-    assert original._flashinfer_mutates_args == ("x",)
+    # Both declarations must survive decoration with and without a log wrapper.
+    for level in (0, 10):
+        monkeypatch.setattr(logging, "_API_LOG_LEVEL", level)
+
+        def original(x, weight):
+            pass
+
+        logged = logging.flashinfer_api(mutates_args=("x",), pdl_static=("weight",))(
+            original
+        )
+        assert (logged is original) == (level == 0)
+        assert logged.pdl_static == frozenset({"weight"})
+        assert logged._flashinfer_mutates_args == ("x",)
+        assert original._flashinfer_mutates_args == ("x",)
 
 
 def test_public_rope_inplace_snapshots(cuda_device, snapshot_logging):

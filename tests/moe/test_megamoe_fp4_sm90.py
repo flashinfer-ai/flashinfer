@@ -7,11 +7,18 @@ No DeepGEMM extension or checkpoint is needed.
 
 import argparse
 import datetime
-import os
+import sys
+from pathlib import Path
+
+# Path-based launchers put the script directory, not the checkout, on sys.path.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import pytest
 import torch
 import torch.distributed as dist
+
+from tests.comm.test_helpers.distributed import file_rendezvous, gpu_cases
 
 
 def _weights(e, n, k, group, generator):
@@ -72,7 +79,7 @@ def _reference(x, idx, weights, w1, w2, gs1, gs2, rank, local_experts):
     return result[rank * m : (rank + 1) * m], counts
 
 
-def _worker(rank, args):
+def _worker(rank, args, init_method=None):
     from flashinfer.megamoe import (
         MegaMoESymmBuffer,
         nvfp4_mega_moe,
@@ -86,6 +93,7 @@ def _worker(rank, args):
     torch.backends.cuda.matmul.allow_tf32 = False
     dist.init_process_group(
         "nccl",
+        init_method=init_method,
         rank=rank,
         world_size=ep,
         timeout=datetime.timedelta(minutes=10),
@@ -238,12 +246,13 @@ def _worker(rank, args):
 def _run(args):
     if getattr(args, "repeats", 2) < 1:
         raise ValueError("repeats must be positive")
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29648")
-    torch.multiprocessing.spawn(_worker, args=(args,), nprocs=getattr(args, "ep", 8))
+    with file_rendezvous() as init_method:
+        torch.multiprocessing.spawn(
+            _worker, args=(args, init_method), nprocs=getattr(args, "ep", 8)
+        )
 
 
-@pytest.mark.parametrize("ep", [4, 8])
+@pytest.mark.parametrize("ep", gpu_cases([4, 8]))
 def test_megamoe_fp4_sm90(ep):
     if torch.cuda.device_count() < ep or torch.cuda.get_device_capability()[0] != 9:
         pytest.skip(f"requires {ep} Hopper GPUs")
@@ -262,6 +271,7 @@ def test_megamoe_fp4_sm90(ep):
     )
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_hot_expert_workspace_cleanup():
     """Every row on one expert must not leave stale pool-block counters for the next launch.
 
@@ -285,6 +295,7 @@ def test_hot_expert_workspace_cleanup():
     )
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_mxfp4_no_swap_decoded_b_reuse():
     if torch.cuda.device_count() < 8 or torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("requires 8 Hopper GPUs")
@@ -304,6 +315,7 @@ def test_mxfp4_no_swap_decoded_b_reuse():
     )
 
 
+@pytest.mark.gpu_resources(count=4)
 @pytest.mark.parametrize(
     "hidden,intermediate,experts,topk",
     [(4096, 2048, 256, 6), (6144, 2048, 384, 8), (7168, 3072, 384, 6)],
@@ -328,6 +340,7 @@ def test_nvfp4_ep4_production_shape(hidden, intermediate, experts, topk):
     )
 
 
+@pytest.mark.gpu_resources(count=8)
 def test_nvfp4_prewarm_and_direct_staging():
     """prewarm() builds every module the run selects; commit_staged() accepts in-place staging."""
     if torch.cuda.device_count() < 8 or torch.cuda.get_device_capability()[0] != 9:
@@ -348,6 +361,7 @@ def test_nvfp4_prewarm_and_direct_staging():
     )
 
 
+@pytest.mark.gpu_resources(count=4)
 @pytest.mark.parametrize("no_clean", [False, True])
 def test_nvfp4_ep4_counter_dispatch(no_clean):
     if torch.cuda.device_count() < 4 or torch.cuda.get_device_capability()[0] != 9:

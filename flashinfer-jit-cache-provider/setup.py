@@ -17,7 +17,16 @@ setup(
     python_requires=">=3.9",
     packages=[config.package],
     package_dir={config.package: "flashinfer_jit_cache_provider"},
-    package_data={config.package: ["manifest.json", "jit_cache/**/*.so"]},
+    package_data={
+        config.package: [
+            "manifest.json",
+            "jit_cache/**/*.so",
+            "jit_cache/**/*.dll",
+            "jit_cache/*_cute_dsl/*.o",
+            "jit_cache/*_cute_dsl/meta.json",
+            "jit_cache/cudnn_frontend/**/*",
+        ]
+    },
     include_package_data=False,
     zip_safe=False,
     entry_points={

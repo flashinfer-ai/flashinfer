@@ -28,8 +28,13 @@ from ...gemm.gemm_base import (
     _check_cudnn_plan_build_not_capturing,
     _gemm_workspace_at_least,
     _get_real_fp4_shape_from_packed_uint8,
+    _retain_cudnn_graph_if_capturing,
 )
-from ...utils import _get_stream_cache_buf, get_compute_capability
+from ...utils import (
+    _get_stream_cache_buf,
+    _configure_cudnn_compiled_cache,
+    get_compute_capability,
+)
 
 # ---------------------------------------------------------------------------
 # Optional cuDNN import
@@ -150,6 +155,7 @@ def _get_handle(device: torch.device):
     key = (device.type, device.index)
     if key not in _cudnn_handles:
         _check_cudnn()
+        _configure_cudnn_compiled_cache()
         _cudnn_handles[key] = cudnn.create_handle()
     stream = torch.cuda.current_stream(device).cuda_stream
     cudnn.set_stream(handle=_cudnn_handles[key], stream=stream)
@@ -285,6 +291,12 @@ def _build_cudnn_moe_grouped_gemm_graph(
     return graph, graph.get_workspace_size(), plan_indices
 
 
+def _sm8x_fp8(a: torch.Tensor) -> bool:
+    """Below SM89 (no cuDNN FP8): ``grouped_mm_fp8`` runs the plan-less SM8x GEMM."""
+    major, minor = get_compute_capability(a.device)
+    return major == 8 and minor < 9 and a.element_size() == 1
+
+
 def _cudnn_moe_grouped_gemm_plan_count(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -301,6 +313,8 @@ def _cudnn_moe_grouped_gemm_plan_count(
     is refused while a CUDA graph is being captured, so autotuners must query it
     outside capture.
     """
+    if _sm8x_fp8(a):
+        return 0
     token_3d = a.unsqueeze(0)
     weight_3d = b.transpose(1, 2)
     fto = _cudnn_moe_first_token_offset(m_indptr, a.shape[0])
@@ -338,6 +352,12 @@ def _run_cudnn_moe_grouped_gemm(
             plan.  Non-negative values select a specific plan built with
             ``build_plan_policy.ALL``.
     """
+    if _sm8x_fp8(a):
+        if tactic != -1:
+            return None  # beyond the plan count, which is 0
+        from ...gemm.fp8_gemm_sm8x import sm8x_grouped_mm_fp8
+
+        return sm8x_grouped_mm_fp8(a, b, m_indptr, alpha, out_dtype, out)
     token_cudnn_dtype = _to_cudnn_dtype(a.dtype)
     weight_cudnn_dtype = _to_cudnn_dtype(b.dtype)
     alpha_cudnn_dtype = _to_cudnn_dtype(alpha.dtype) if alpha is not None else None
@@ -392,6 +412,7 @@ def _run_cudnn_moe_grouped_gemm(
         _get_stream_cache_buf("grouped_mm_workspace", DEFAULT_WORKSPACE_SIZE, a.device),
         ws,
     )
+    _retain_cudnn_graph_if_capturing(graph)
     if tactic == -1:
         graph.execute(variant_pack, workspace, handle=handle)
     else:
@@ -546,6 +567,9 @@ def _cudnn_moe_block_scale_grouped_gemm_plan_count(
     ``range(count)``. Like the plain query, it compiles every plan once and is
     refused while a CUDA graph is being captured.
     """
+    # SM8x: cuDNN has no block-scaled grouped GEMM, the plan-less SM8x dense GEMMs run
+    if get_compute_capability(a.device)[0] == 8:
+        return 0
     token_3d = a.unsqueeze(0)
     weight_3d = b.transpose(1, 2)
     token_descale_3d = a_descale.unsqueeze(0)
@@ -608,6 +632,14 @@ def _run_cudnn_moe_block_scale_grouped_gemm_mxfp8(
             plan.  Non-negative values select a specific plan built with
             ``build_plan_policy.ALL``.
     """
+    if get_compute_capability(a.device)[0] == 8 and alpha is None:
+        if tactic != -1:
+            return None  # beyond the plan count, which is 0
+        from ...gemm.fp8_gemm_sm8x import sm8x_grouped_mm_mxfp8
+
+        return sm8x_grouped_mm_mxfp8(
+            a, b, a_descale, b_descale, m_indptr, out_dtype, out
+        )
     token_cudnn_dtype = _to_cudnn_dtype(a.dtype)
     weight_cudnn_dtype = _to_cudnn_dtype(b.dtype)
     alpha_cudnn_dtype = _to_cudnn_dtype(alpha.dtype) if alpha is not None else None
@@ -674,6 +706,7 @@ def _run_cudnn_moe_block_scale_grouped_gemm_mxfp8(
         ),
         ws,
     )
+    _retain_cudnn_graph_if_capturing(graph)
     if tactic == -1:
         graph.execute(variant_pack, workspace, handle=handle)
     else:
@@ -703,6 +736,14 @@ def _run_cudnn_moe_block_scale_grouped_gemm_fp4(
             plan.  Non-negative values select a specific plan built with
             ``build_plan_policy.ALL``.
     """
+    if get_compute_capability(a.device)[0] == 8:
+        if tactic != -1:
+            return None  # beyond the plan count, which is 0
+        from ...gemm.fp8_gemm_sm8x import sm8x_grouped_mm_fp4
+
+        return sm8x_grouped_mm_fp4(
+            a, b, a_descale, b_descale, m_indptr, alpha, out_dtype, out, block_size
+        )
     a_descale_cudnn_type = (
         cudnn.data_type.FP8_E8M0
         if a_descale.dtype == torch.uint8
@@ -784,6 +825,7 @@ def _run_cudnn_moe_block_scale_grouped_gemm_fp4(
         ),
         ws,
     )
+    _retain_cudnn_graph_if_capturing(graph)
     if tactic == -1:
         graph.execute(variant_pack, workspace, handle=handle)
     else:

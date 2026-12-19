@@ -8,13 +8,13 @@ import torch
 import torch.distributed as dist
 
 from flashinfer import moe_ep
-from flashinfer.moe_ep.kernel_src.sm100 import next_cutedsl_megamoe as pkg
+from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
 
 pytestmark = pytest.mark.node_exclusive
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize(
     "capacity,knobs,tile_n,schedule",
     [
@@ -113,7 +113,7 @@ def test_mxfp4_default_bands(capacity, knobs, tile_n, schedule, monkeypatch):
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize("failure", ["mismatch", "config", "occupancy"])
 def test_mxfp4_rank_agreement_before_pool_reuse(failure, monkeypatch):
     """Reject divergent settings and rank-local failures before pooled reuse."""
@@ -180,7 +180,7 @@ def test_mxfp4_rank_agreement_before_pool_reuse(failure, monkeypatch):
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize("failure", ["config", "occupancy"])
 def test_mxfp4_create_workspace_validation_failure(failure, monkeypatch):
     """Fail collectively during public handle validation, before preparation."""

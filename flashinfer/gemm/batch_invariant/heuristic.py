@@ -1,11 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The dispatcher of the batch-invariant GEMM classes: a ranking heuristic over the class's configuration space.
-
-For a shape, layout, format and part it orders the records of the enumerated space by a per-tile roofline estimate
-(SM-cycles of the launch) and `schedule.default_config` takes the first; `schedule.rank_topk` hands the first ``k`` to
-FlashInfer's autotuner. Nothing here reaches the bits: every record of the space computes the class (R3), the heuristic
-only orders them, so it may be as rough as it is.
+"""GEMM cost model used by grouped MoE and the standalone GEMM Lean cases.
 
 The estimate uses the part's numbers (SM count, co-resident cluster capacity per cluster size, L2 size, the dense bf16
 MMA rate per SM, the L2 -> SMEM and HBM bandwidths per SM; the capacity and the L2 size are the device's own once the
@@ -14,7 +9,8 @@ generated Lean cases are the nominal parts' dispatch) and a few shape constants 
 the transaction efficiency of a row-major weight's narrow boxes, the multicast benefit, the shared-L2 fraction, the
 usable L2 fraction of the HBM traffic model, per-step and fixup floors, raster / swizzle / 2-CTA adjustments). Every
 constant is empirical and shared by all parts and formats; none is fitted per part. The format enters through its
-structure only: element width, MMA K step and the 8-bit kind's doubled instruction rate.
+structure only: the element width of each operand (the mixed classes stream a 4-bit weight against 8-bit activations;
+every traffic term counts an operand at its own width), MMA K step and the 8-bit kind's doubled instruction rate.
 """
 
 from __future__ import annotations
@@ -22,10 +18,17 @@ from __future__ import annotations
 import functools
 import logging
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .generator import Knobs, enumerate_space
-from .spec import BLOCK_K, ELEM_BITS_OF, FP8_BLOCKSCALE_FMTS, MMA_K_OF, MMA_RATE_OF
+from .spec import (
+    A_ELEM_BITS_OF,
+    B_ELEM_BITS_OF,
+    BLOCK_K,
+    FP8_BLOCKSCALE_FMTS,
+    MMA_K_OF,
+    MMA_RATE_OF,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +116,7 @@ def register_capacity(family: str, sm_count: int, size: int, clusters: int) -> N
     if cap.get(size) == clusters:
         return  # nothing the ranking depends on changed: the cached rankings stay
     cap[size] = clusters
-    rank.cache_clear()
+    clear_rank_cache()
 
 
 # the L2 sizes devices reported at run time, keyed like the capacities
@@ -136,7 +139,7 @@ def register_l2(family: str, sm_count: int, l2_bytes: float) -> None:
     if _QUERIED_L2.get((family, sm_count)) == float(l2_bytes):
         return  # unchanged: the cached rankings stay
     _QUERIED_L2[(family, sm_count)] = float(l2_bytes)
-    rank.cache_clear()
+    clear_rank_cache()
 
 
 # ----------------------------------------------------------------------------- the estimate
@@ -154,6 +157,7 @@ CONSTANTS: Dict[str, float] = dict(
     absorb=0.2,  # the fraction of the body's time during which refetched bytes stream without a stall
     step_floor=32.0,  # cycles per k-step no tile can beat
     fixup_floor=8000.0,  # cycles of the workspace split's fixup launch
+    fold_rate=10.0,  # bytes per cycle at which the in-cluster fold takes a partner CTA's fp32 partial tile through distributed shared memory, its barrier included
     raster_pow=0.05,  # the wrong raster: (tile-count imbalance) ** raster_pow
     raster_min=2.0,  # ... once the tile-count imbalance reaches this ratio
     overrun_pow=0.65,  # a swizzle group larger than its axis: (swizzle / tiles) ** overrun_pow
@@ -182,7 +186,7 @@ def decode_sane(
     guard leaves out the 16-wide tile because its 16-byte B box wastes the TMA's transactions; ``narrow_tiles`` admits it
     for the block-scale class, whose decode block is bounded by the per-block accumulator hand-off (`estimate_cycles`),
     not by the box, so the narrowest tile that still fits the part in one wave streams the weight through the most CTAs.
-    Records outside the guard stay members of the space (the autotuner may still reach them)."""
+    Records outside the guard remain in the configuration space used by the conformance model."""
     if M > DECODE_M:
         return True
     if swapped:
@@ -214,6 +218,7 @@ def hbm_traffic(
     sw: int,
     rast: str,
     l2: float,
+    ea: Optional[float] = None,
 ) -> float:
     """HBM bytes of the launch under the persistent scheduler's tile order: raster along m walks M within a band of ``sw``
     cluster tiles along N (along n: mirrored), ``cap`` clusters per wave, ``items`` work items (the workspace split) each
@@ -221,12 +226,14 @@ def hbm_traffic(
     across waves a band's panels stay resident when they fit in ``l2`` beside one wave's share of the other operand, else
     they are fetched again every wave of the band, and the other operand is fetched once when the whole of it fits beside
     one band, else once per band (never more than once per wave). ``l2`` is the usable L2 in bytes; the cluster tile is
-    ``cl_rows`` x ``cl_cols`` and the grid ``ncl_m`` x ``ncl_n`` cluster tiles."""
+    ``cl_rows`` x ``cl_cols`` and the grid ``ncl_m`` x ``ncl_n`` cluster tiles. ``eb`` is the B operand's element width in
+    bytes and ``ea`` the A operand's (the same when not given: the one-format classes)."""
+    ea = eb if ea is None else ea
     kk = K / items
-    a_panel = cl_rows * kk * eb
+    a_panel = cl_rows * kk * ea
     b_panel = cl_cols * kk * eb
     a_all = (
-        M * kk * eb
+        M * kk * ea
     )  # the operands themselves (out-of-bounds boxes cost no HBM traffic)
     b_all = N * kk * eb
     waves_total = max(1, -(-(ncl_m * ncl_n) // cap))
@@ -266,9 +273,12 @@ def estimate_cycles(
     out_bytes: int = 2,
     c: Optional[Dict[str, float]] = None,
     nominal: bool = False,
+    epi_tile_cycles: float = 0.0,
 ) -> float:
     """SM-cycles of the launch for record ``k`` at the shape: waves of CTA tiles over the part's co-resident cluster
-    capacity, each the slower of its MMA and its L2 -> SMEM traffic per k-step plus a floor, bounded below by the shared
+    capacity, each the slower of its MMA and its L2 -> SMEM traffic per k-step plus a floor -- and no shorter than
+    ``epi_tile_cycles``, a caller's per-tile epilogue work (the accumulator stages overlap a tile's epilogue with the next
+    tile's mainloop, so a tile costs the longer of the two; 0 for the dense bodies) -- bounded below by the shared
     L2 fabric and by the operands' HBM bytes, plus the stall of the bytes the scheduler's tile order fetches again
     (`hbm_traffic`) beyond what the body's duration streams unnoticed, the epilogue and (workspace split) the fixup;
     raster, swizzle and 2-CTA adjustments multiply. ``b_major`` does not enter the estimate (the narrow-tile cost is
@@ -283,7 +293,10 @@ def estimate_cycles(
     cm, cn = k.cluster_shape_mn
     group = 2 if k.use_2cta_instrs else 1
     rows = tm // group
-    eb = ELEM_BITS_OF[in_fmt] / 8.0
+    # the kernel-side operands' widths in bytes: the swapped decode record computes C^T with the weight as the kernel's A
+    ea, eb = A_ELEM_BITS_OF[in_fmt] / 8.0, B_ELEM_BITS_OF[in_fmt] / 8.0
+    if k.swap_ab:
+        ea, eb = eb, ea
     kk = MMA_K_OF[in_fmt]
     rate = (
         part.mma_flop_per_clk * MMA_RATE_OF[in_fmt]
@@ -302,7 +315,9 @@ def estimate_cycles(
     pad_m = -(-ctas_m // cm) * cm
     pad_n = -(-n_tiles // cn) * cn
     clusters = pad_m * pad_n // (cm * cn) * items
-    size = cm * cn
+    # the in-cluster split record puts its `cluster_k` chunk CTAs in one cluster per tile: the cluster the hardware
+    # co-schedules is that many times the (M, N) cluster, and every CTA of it streams its own K slice
+    size = cm * cn * k.cluster_k
     capacity = cap.get(size) or max(1, sms // size)
     waves = -(-clusters // capacity)
     ksteps = max(1.0, (K / (chunks if (ws or k.cluster_k > 1) else 1)) / kk)
@@ -324,7 +339,7 @@ def estimate_cycles(
     )
     if k.swap_ab:
         b_eff = 1.0  # the swapped record's narrow tile is the token tile, one per CTA for the whole K: no such cost is measured for it
-    a_bytes = rows * kk * eb / (cn ** p["mcast_pow"])
+    a_bytes = rows * kk * ea / (cn ** p["mcast_pow"])
     b_bytes = tn * kk * eb / (cm ** p["mcast_pow"]) / b_eff
     step = (
         max(mma_cycles, (a_bytes + b_bytes) / part.load_bytes_per_clk) + p["step_floor"]
@@ -351,8 +366,8 @@ def estimate_cycles(
             )
             + p["step_floor"]
         )
-    body = waves * ksteps * step
-    active = ctas_m * n_tiles * items
+    body = waves * max(ksteps * step, epi_tile_cycles)
+    active = ctas_m * n_tiles * items * k.cluster_k
     l2_total = (
         active
         * ksteps
@@ -361,6 +376,9 @@ def estimate_cycles(
     )
     body = max(body, l2_total)
     epi = waves * rows * tn * (4.0 if ws else out_bytes) / part.load_bytes_per_clk
+    if k.cluster_k > 1:
+        # the in-cluster fold: the owning CTA of every tile reads the other chunks' fp32 partial tiles from its partners
+        epi += waves * (k.cluster_k - 1) * rows * tn * 4.0 / p["fold_rate"]
     fix = (
         (M * N * (chunks * 4.0 + out_bytes)) / (part.hbm_bytes_per_clk * sms)
         + p["fixup_floor"]
@@ -382,8 +400,9 @@ def estimate_cycles(
         k.swizzle_size,
         k.raster_along,
         p["l2_resident"] * l2_for(family, sms, nominal),
+        ea,
     )
-    unique = (pm * K + K * pn) * eb + pm * pn * out_bytes
+    unique = (pm * K * ea + K * pn * eb) + pm * pn * out_bytes
     bw = part.hbm_bytes_per_clk * sms
     # the operands' own bytes bound the launch from below (overlapped with the body). The bytes the tile order fetches
     # again are hidden while the HBM is lightly loaded: a fraction `absorb` of the body's time streams them at no cost
@@ -487,6 +506,32 @@ def rank(
     scored.sort(key=lambda t: (t[0], t[1]))
     out = tuple((k, float(t)) for t, _, k in scored)
     return out[:topk] if topk else out
+
+
+# the memos built on a ranking (`schedule.default_config`'s pick, `schedule.rank_topk`'s list) are cleared with it, so a
+# device's registered numbers invalidate them the way they invalidate the rankings
+_RANK_DEPENDENT_CACHES: List[Callable[[], None]] = []
+_RANK_CLEAR_OBSERVERS: List[Callable[[], None]] = []
+_rank_cache_clear = rank.cache_clear
+
+
+def clear_rank_cache() -> None:
+    """Forget every cached ranking and every memo built on one, then run the observers: whatever an observer marks (a
+    generation counter) changes only once nothing from before the clear can be read."""
+    _rank_cache_clear()
+    for clear in _RANK_DEPENDENT_CACHES:
+        clear()
+    for seen in _RANK_CLEAR_OBSERVERS:
+        seen()
+
+
+def on_rank_cache_clear(clear: Callable[[], None], after: bool = False) -> None:
+    """Register a memo's ``cache_clear`` to run whenever the rankings are forgotten (``rank.cache_clear()`` included).
+    ``after``: an observer, run once every memo is cleared, whatever the order the modules registered in."""
+    (_RANK_CLEAR_OBSERVERS if after else _RANK_DEPENDENT_CACHES).append(clear)
+
+
+rank.cache_clear = clear_rank_cache  # type: ignore[method-assign]
 
 
 def best_record(

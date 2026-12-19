@@ -8,12 +8,13 @@ import os
 import torch
 
 from .....core.validation.common import MoEEpConfigError
+from .....shims.cutedsl_provider import provider_from_kernel_name
 
 
 def make_workspace_config(
     k, fleet_params, *, rank, world_size, quant_kind, gate_up_clamp, overrides
 ):
-    from .....kernel_src.sm107.next_cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
         KNOB_KEYS,
         Sm107BlockScaledMoeConfig,
     )
@@ -21,6 +22,24 @@ def make_workspace_config(
     tuning = {name: getattr(k, name) for name in KNOB_KEYS if hasattr(k, name)}
     tuning["reduce_topk_in_kernel"] = k.in_kernel_fc2_reduce
     tuning.update(overrides)
+    provider = provider_from_kernel_name(k.kernel_name)
+    if provider == "cutedsl_internal":
+        tuning = {name: value for name, value in tuning.items() if value is not None}
+        if k.kernel_variant == "genphase":
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.knob_cache import (
+                default_knobs,
+            )
+
+            tuning = (
+                default_knobs(
+                    fleet_params.max_tokens_per_rank,
+                    quant_kind=quant_kind,
+                    kernel_variant=k.kernel_variant,
+                    combine_dtype=k.combine_dtype,
+                    provider=provider,
+                )
+                | tuning
+            )
     if k.max_sm_count is not None:
         # An SM budget (e.g. to leave SMs to a concurrent shared-expert MLP on a
         # side stream) needs a uniform cluster launch: the mixed-CGA fallback
@@ -36,6 +55,10 @@ def make_workspace_config(
         if tuning.get(name) is None:
             tuning.pop(name, None)
     try:
+        from ..sm100.common.block_scaled_batch_invariant import (
+            block_scaled_batch_invariant_metadata,
+        )
+
         return Sm107BlockScaledMoeConfig(
             num_total_experts=fleet_params.num_experts,
             max_tokens_per_rank=fleet_params.max_tokens_per_rank,
@@ -45,14 +68,25 @@ def make_workspace_config(
             rank=rank,
             world_size=world_size,
             quant_kind=quant_kind,
+            provider=provider,
             kernel_variant=k.kernel_variant,
             combine_dtype=k.combine_dtype,
             gate_up_clamp=gate_up_clamp,
             activation=k.activation,
             situ_beta=k.situ_beta,
             situ_linear_beta=k.situ_linear_beta,
+            **(
+                dict(swiglu_alpha=k.swiglu_alpha, swiglu_beta=k.swiglu_beta)
+                if getattr(k, "batch_invariant", False)
+                else {}
+            ),
+            use_tanh_sigmoid=k.use_tanh_sigmoid,
+            epilogue_warpgroups=k.epilogue_warpgroups,
+            shared_expert=k.shared_expert,
+            combine_dedup=k.combine_dedup,
             apply_routing_weights_before_fc2=k.apply_routing_weights_before_fc2,
             max_sm_count=k.max_sm_count,
+            **block_scaled_batch_invariant_metadata(k),
             **tuning,
         )
     except (TypeError, ValueError) as exc:
@@ -175,6 +209,35 @@ def validate_forward_metadata(
         )
     if hidden_states.device.index != torch.cuda.current_device():
         raise MoEEpConfigError("SM107 inputs must be on the current CUDA device")
+
+
+def validate_eplb_staging(config, t, fleet_params, routing) -> None:
+    if (
+        config.knobs == "auto"
+        or config.batch_invariant
+        or os.environ.get("FLASHINFER_MEGA_FUSED_STAGE", "1") == "0"
+        or os.environ.get("FLASHINFER_SM107_MEGA_CHECK_ROUTES", "0") != "0"
+    ):
+        raise MoEEpConfigError(
+            "EPLB routing requires fixed SM107 fused staging with batch invariance "
+            "and route checks disabled"
+        )
+    if (
+        routing.expert_load.numel() != fleet_params.num_experts
+        or routing.expert_load.device != t.hidden_states.device
+    ):
+        raise MoEEpConfigError(
+            "EPLB routing requires one load counter per physical expert "
+            "on the input CUDA device"
+        )
+    if (
+        t.topk_ids.shape != (t.num_tokens, config.top_k)
+        or t.topk_weights.shape != t.topk_ids.shape
+        or t.topk_weights.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        raise MoEEpConfigError(
+            "SM107 EPLB requires matching top-k routes and FP16, BF16 or FP32 scores"
+        )
 
 
 def validate_routing_values(
