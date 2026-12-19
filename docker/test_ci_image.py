@@ -214,6 +214,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     importlib.import_module("cutlass")
     importlib.import_module("tvm_ffi")
     importlib.import_module("cuda.bindings.runtime")
+    importlib.import_module("fla.ops.kda")
+    if cuda_major == "13":
+        importlib.import_module("tvm")
+        importlib.import_module("tirx_kernels.tirx_lite")
     if expected_machine == "x86_64" and expected_cuda == "12.9":
         fa3 = importlib.import_module("flash_attn_interface")
         for name in ("flash_attn_func", "flash_attn_varlen_func"):

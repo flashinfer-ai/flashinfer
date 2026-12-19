@@ -23,14 +23,25 @@ from flashinfer import RecurrentKDAPrefillWorkspace, recurrent_kda
 from flashinfer.utils import get_compute_capability
 from tests.kda.test_helpers.kda_prefill import _make_inputs
 
-pytest.importorskip("tvm")
-pytest.importorskip("tirx_kernels.tirx_lite")
+# Skip per test rather than with a module-level importorskip, which leaves no
+# test records, so environments without the optional stack report these tests
+# as skipped instead of omitting them.
+try:
+    import tvm  # noqa: F401
+    import tirx_kernels.tirx_lite  # noqa: F401
+except ImportError as exc:
+    _TIRX_IMPORT_ERROR = f"optional TIRx compiler stack is not installed: {exc}"
+else:
+    _TIRX_IMPORT_ERROR = None
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)),
-    reason="Requires SM100/SM103 and the optional TIRx compiler stack",
-)
+pytestmark = [
+    pytest.mark.skipif(_TIRX_IMPORT_ERROR is not None, reason=_TIRX_IMPORT_ERROR or ""),
+    pytest.mark.skipif(
+        not torch.cuda.is_available()
+        or get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)),
+        reason="Requires SM100/SM103 and the optional TIRx compiler stack",
+    ),
+]
 
 
 def _inputs(lengths=(37,), heads=8, packed=False, state=True, seed=0):
