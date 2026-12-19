@@ -24,10 +24,26 @@ _TARGETS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _drop_captured_kernels():
+    """``_run`` caches no-op kernels; later tests in this process must not get them."""
+    yield
+    gdn_prefill._get_compiled_cache.cache_clear()
+
+
 @pytest.mark.cpu_only
 def test_registered():
     assert _OPERATION in get_aot_operations()
     assert _OPERATION.architectures == frozenset(_TARGETS)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch", sorted(_TARGETS))
+def test_cuda12_ships_none(arch, monkeypatch):
+    # The cu129 provider wheels still build sm100a/sm103a; the runtime rejects
+    # Blackwell GDN prefill below CUDA 13, so there is nothing to ship.
+    monkeypatch.setattr(torch.version, "cuda", "12.9")
+    assert _OPERATION.configs(arch) == {}
 
 
 @pytest.mark.cpu_only
