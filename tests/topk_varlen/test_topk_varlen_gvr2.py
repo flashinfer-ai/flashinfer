@@ -2001,3 +2001,76 @@ def test_gvr2_first_call_gate_serializes_only_the_first_call():
     for t in ts:
         t.join(30)
     assert peak[0] > 1, "warm calls must not be serialized"
+
+
+@pytest.fixture
+def gvr2_compile_guard_module():
+    """Load optional CuTe dependencies only for the added compile-guard cases."""
+    pytest.importorskip("cutlass", minversion="4.7.0", reason="GVR2 requires nvidia-cutlass-dsl")
+    from flashinfer.topk_varlen.kernels import gvr2_topk_decode
+    return gvr2_topk_decode
+
+
+@pytest.mark.parametrize(
+    ("tpl", "kwargs", "message"),
+    [
+        pytest.param(
+            (256, 1, 1, 256, 1, False, False),
+            {"paged": True},
+            "paged compile requires the hint-free varlen (decode) tuple",
+            id="paged-rejects-legacy-tuple",
+        ),
+        pytest.param(
+            (256, 1, 1, 256, 1, False, False),
+            {"prefill": True},
+            "prefill compile requires the varlen tuple",
+            id="prefill-rejects-legacy-tuple",
+        ),
+    ],
+)
+def test_main_compile_rejects_incompatible_mode_tuple(gvr2_compile_guard_module, tpl, kwargs, message):
+    """Paged decode and prefill modes require the 10-field varlen ABI."""
+    with pytest.raises(RuntimeError, match=message):
+        gvr2_compile_guard_module.get_compiled(tpl, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("compile_fn", "tpl", "kwargs", "message"),
+    [
+        pytest.param(
+            "get_compiled__reg",
+            (256, 1, 1, 1, False, False, False, 1024),
+            {"paged": True},
+            "reg paged compile requires varlen \+ hint_free \(decode\)",
+            id="reg-paged-requires-varlen-hint-free",
+        ),
+        pytest.param(
+            "get_compiled__reg",
+            (256, 1, 1, 1, False, False, False, 1024),
+            {"prefill": True},
+            "reg prefill requires varlen, hint_free, next_n == 1, cr_shift == 0",
+            id="reg-prefill-requires-hint-free-varlen",
+        ),
+        pytest.param(
+            "get_compiled__clus",
+            (1024, 1, 1, 256, 2),
+            {"paged": True},
+            "clus paged compile requires varlen \+ hint_free",
+            id="clus-paged-requires-varlen-hint-free",
+        ),
+        pytest.param(
+            "get_compiled__regclus",
+            (1024, 1, 2),
+            {"paged": True},
+            "regclus paged compile requires varlen \+ hint_free",
+            id="regclus-paged-requires-varlen-hint-free",
+        ),
+    ],
+)
+def test_family_compile_guards_reject_invalid_mode_combinations(
+    gvr2_compile_guard_module, compile_fn, tpl, kwargs, message
+):
+    """Reject unsupported paged/prefill configurations before compilation."""
+    with pytest.raises(RuntimeError, match=message):
+        getattr(gvr2_compile_guard_module, compile_fn)(tpl, **kwargs)
+
