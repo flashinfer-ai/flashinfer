@@ -1022,6 +1022,8 @@ struct PrefillPlanSM90Info {
   int64_t work_indptr_offset;
   int64_t batch_indices_offset;
   bool same_schedule_for_all_heads;
+  int64_t cta_tile_q;
+  bool pack_gqa;
 
   PrefillPlanSM90Info()
       : qo_tile_indices_offset(0),
@@ -1032,20 +1034,32 @@ struct PrefillPlanSM90Info {
         head_indices_offset(0),
         work_indptr_offset(0),
         batch_indices_offset(0),
-        same_schedule_for_all_heads(false) {}
+        same_schedule_for_all_heads(false),
+        cta_tile_q(0),
+        pack_gqa(false) {}
 
   // convert PrefillPlanSM90Info to std::vector<int64_t>
   std::vector<int64_t> ToVector() const {
-    return {qo_tile_indices_offset, qo_indptr_offset,     kv_indptr_offset,
-            qo_len_offset,          kv_len_offset,        head_indices_offset,
-            work_indptr_offset,     batch_indices_offset, same_schedule_for_all_heads};
+    return {qo_tile_indices_offset,
+            qo_indptr_offset,
+            kv_indptr_offset,
+            qo_len_offset,
+            kv_len_offset,
+            head_indices_offset,
+            work_indptr_offset,
+            batch_indices_offset,
+            same_schedule_for_all_heads,
+            cta_tile_q,
+            pack_gqa};
   }
 
   // From std::vector<int64_t> to PrefillPlanSM90Info
   void FromVector(const std::vector<int64_t>& vec) {
-    if (vec.size() != 9) {
+    // Legacy plans always used the unpacked tile for their head dimension.
+    if (vec.size() != 11 && vec.size() != 9) {
       std::ostringstream err_msg;
-      err_msg << "PrefillPlanSM90Info::FromVector: vec.size() should be 9, but got " << vec.size();
+      err_msg << "PrefillPlanSM90Info::FromVector: expected 11 entries (9 for legacy plans), got "
+              << vec.size();
       FLASHINFER_ERROR(err_msg.str());
     }
     qo_tile_indices_offset = vec[0];
@@ -1057,18 +1071,23 @@ struct PrefillPlanSM90Info {
     work_indptr_offset = vec[6];
     batch_indices_offset = vec[7];
     same_schedule_for_all_heads = vec[8];
+    cta_tile_q = vec.size() == 11 ? vec[9] : 0;
+    pack_gqa = vec.size() == 11 && vec[10];
   }
 };
 
 template <typename IdType>
-inline cudaError_t PrefillSM90Plan(
-    void* float_buffer, size_t float_workspace_size_in_bytes, void* int_buffer,
-    void* page_locked_int_buffer, size_t int_workspace_size_in_bytes,
-    PrefillPlanSM90Info& plan_info, IdType* qo_indptr_h, IdType* kv_indptr_h, IdType* kv_len_arr_h,
-    uint32_t total_num_rows, uint32_t batch_size, uint32_t num_qo_heads, uint32_t num_kv_heads,
-    uint32_t head_dim_qk, uint32_t head_dim_vo, uint32_t page_size, bool causal,
-    bool enable_cuda_graph, uint32_t sizeof_dtype_o, cudaStream_t stream) {
-  if (num_qo_heads % num_kv_heads != 0) {
+inline cudaError_t PrefillSM90Plan(void* float_buffer, size_t float_workspace_size_in_bytes,
+                                   void* int_buffer, void* page_locked_int_buffer,
+                                   size_t int_workspace_size_in_bytes,
+                                   PrefillPlanSM90Info& plan_info, IdType* qo_indptr_h,
+                                   IdType* kv_indptr_h, IdType* kv_len_arr_h,
+                                   uint32_t total_num_rows, uint32_t batch_size,
+                                   uint32_t num_qo_heads, uint32_t num_kv_heads,
+                                   uint32_t head_dim_qk, uint32_t head_dim_vo, uint32_t page_size,
+                                   bool causal, bool enable_cuda_graph, uint32_t sizeof_dtype_o,
+                                   cudaStream_t stream, bool allow_pack_gqa = false) {
+  if (num_kv_heads == 0 || num_qo_heads % num_kv_heads != 0) {
     std::ostringstream err_msg;
     err_msg << "num_qo_heads " << num_qo_heads << " should be divisible by num_kv_heads "
             << num_kv_heads;
@@ -1076,6 +1095,7 @@ inline cudaError_t PrefillSM90Plan(
   }
 
   std::vector<std::tuple<int, int, int>> idx_qo_kv_len_vec;
+  int max_q_len = 0;
   for (uint32_t i = 0; i < batch_size; ++i) {
     int qo_len = qo_indptr_h[i + 1] - qo_indptr_h[i];
     int kv_len = kv_len_arr_h[i];
@@ -1090,21 +1110,94 @@ inline cudaError_t PrefillSM90Plan(
               << qo_indptr_h[i] << " should be non-negative";
       FLASHINFER_ERROR(err_msg.str());
     }
+    max_q_len = std::max(max_q_len, qo_len);
     idx_qo_kv_len_vec.push_back({i, qo_len, kv_len});
   }
 
   std::sort(idx_qo_kv_len_vec.begin(), idx_qo_kv_len_vec.end(),
             [](const auto& a, const auto& b) { return std::get<2>(a) > std::get<2>(b); });
-  int cta_tile_q = 128;
-  if (head_dim_vo == 64) {
-    cta_tile_q = 192;
-  }
-
   int device = 0;
   FLASHINFER_CUDA_CALL(cudaGetDevice(&device));
   int num_sm90_ctas = 0;
   FLASHINFER_CUDA_CALL(
       cudaDeviceGetAttribute(&num_sm90_ctas, cudaDevAttrMultiProcessorCount, device));
+
+  const int64_t group_size = num_qo_heads / num_kv_heads;
+  const int default_tile_q = head_dim_vo == 64 ? 192 : 128;
+  // A capture retains both the kernel specialization and all seven schedule pointers.
+  // Use the fixed row budget for graph decisions, even if this partition is much smaller.
+  auto tiles_per_head = [&](int64_t group, int tile_q) -> int64_t {
+    if (enable_cuda_graph) {
+      // Rounding each request independently can add at most batch_size - 1 tiles.
+      return batch_size ? ceil_div(total_num_rows * group, tile_q) + batch_size - 1 : 0;
+    }
+    int64_t tiles = 0;
+    for (const auto& request : idx_qo_kv_len_vec) {
+      tiles += ceil_div(std::get<1>(request) * group, tile_q);
+    }
+    return tiles;
+  };
+
+  constexpr int max_persistent_works_per_head = 4096;
+  auto fits_persistent_schedule = [&](int64_t tiles, uint32_t heads) {
+    if (tiles > max_persistent_works_per_head) return false;
+    // Six aligned work arrays, the SM prefix array, then the final batch-index array.
+    const size_t bytes = sizeof(IdType) * tiles * heads;
+    const size_t prefix = sizeof(IdType) * (num_sm90_ctas + 1);
+    return 6 * round_up(bytes, 16) + round_up(prefix, 16) + bytes <= int_workspace_size_in_bytes;
+  };
+
+  int64_t max_num_works_per_head = tiles_per_head(1, default_tile_q);
+  plan_info.pack_gqa = false;
+  plan_info.cta_tile_q = default_tile_q;
+  if (allow_pack_gqa && group_size > 1 && batch_size > 0 && head_dim_qk == head_dim_vo &&
+      (head_dim_vo == 64 || head_dim_vo == 128 || head_dim_vo == 256)) {
+    const int64_t q_len =
+        enable_cuda_graph ? ceil_div(int64_t(total_num_rows), batch_size) : max_q_len;
+    const int base_tile_q = q_len * group_size <= 64 ? 64 : 128;
+    const int64_t base_works = tiles_per_head(group_size, base_tile_q);
+    // Compare actual tile counts in eager mode. Graph capacity includes padding, so
+    // estimate the savings for a uniform partition of the fixed row budget instead.
+    const bool fewer_tiles = enable_cuda_graph ? ceil_div(q_len * group_size, base_tile_q) <
+                                                     ceil_div(q_len, default_tile_q) * group_size
+                                               : base_works < max_num_works_per_head * group_size;
+    if (fewer_tiles && fits_persistent_schedule(base_works, num_kv_heads)) {
+      int packed_tile_q = base_tile_q;
+      int64_t packed_works = base_works;
+      if (base_tile_q == 128 && num_sm90_ctas > 0) {
+        // When CTA_Q=128 under-occupies SMs and splitting to CTA_Q=64 does not
+        // add an SM wave, use CTA_Q=64 for up to 2x SM occupancy. Graph mode
+        // estimates from the fixed row budget so the specialization and offsets
+        // stay invariant across replays.
+        auto est_total_tiles = [&](int tile_q) -> int64_t {
+          const int64_t per_head = enable_cuda_graph
+                                       ? int64_t(batch_size) * ceil_div(q_len * group_size, tile_q)
+                                       : tiles_per_head(group_size, tile_q);
+          return per_head * num_kv_heads;
+        };
+        const int64_t est_tiles_128 = est_total_tiles(128);
+        const int64_t est_tiles_64 = est_total_tiles(64);
+        const int64_t works_64 = tiles_per_head(group_size, 64);
+        if (est_tiles_64 > 0 &&
+            ceil_div(est_tiles_64, int64_t(num_sm90_ctas)) <=
+                ceil_div(est_tiles_128, int64_t(num_sm90_ctas)) &&
+            fits_persistent_schedule(works_64, num_kv_heads)) {
+          packed_tile_q = 64;
+          packed_works = works_64;
+        }
+      }
+      plan_info.pack_gqa = true;
+      plan_info.cta_tile_q = packed_tile_q;
+      max_num_works_per_head = packed_works;
+    }
+  }
+  const int cta_tile_q = plan_info.cta_tile_q;
+  const int rows_per_token = plan_info.pack_gqa ? group_size : 1;
+  const uint32_t schedule_heads = plan_info.pack_gqa ? num_kv_heads : num_qo_heads;
+  plan_info.same_schedule_for_all_heads =
+      !fits_persistent_schedule(max_num_works_per_head, schedule_heads);
+  const uint32_t num_heads = plan_info.same_schedule_for_all_heads ? 1 : schedule_heads;
+  const int64_t max_total_num_works = max_num_works_per_head * num_heads;
 
   MinHeap cta_cost_heap(num_sm90_ctas);
   std::vector<std::vector<IdType>> cta_qo_tile_indices(num_sm90_ctas, std::vector<IdType>()),
@@ -1115,27 +1208,22 @@ inline cudaError_t PrefillSM90Plan(
       cta_head_indices(num_sm90_ctas, std::vector<IdType>()),
       cta_batch_indices(num_sm90_ctas, std::vector<IdType>());
 
-  int max_num_works_per_head = ceil_div(total_num_rows, cta_tile_q) + batch_size - 1;
-  plan_info.same_schedule_for_all_heads = max_num_works_per_head > 4096;
-
-  for (int qo_head_idx = 0;
-       qo_head_idx < (plan_info.same_schedule_for_all_heads ? 1 : num_qo_heads); ++qo_head_idx) {
+  for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
     for (auto& [i, qo_len, kv_len] : idx_qo_kv_len_vec) {
-      int num_qo_tiles = ceil_div(qo_len, cta_tile_q);
+      int num_qo_tiles = ceil_div(qo_len * rows_per_token, cta_tile_q);
       for (int qo_tile_idx = num_qo_tiles - 1; qo_tile_idx >= 0; --qo_tile_idx) {
         auto [cta_idx, accum_cost] = cta_cost_heap.pop();
-        // NOTE(Zihao): our current FA3 implementation do not fuse query and group heads
-        // so the group_size in cost_function is always 1
-        int effective_kv_len =
-            causal ? packed_causal_kv_end(qo_len, kv_len, qo_tile_idx, cta_tile_q, num_qo_tiles, 1)
-                   : kv_len;
+        int effective_kv_len = causal
+                                   ? packed_causal_kv_end(qo_len, kv_len, qo_tile_idx, cta_tile_q,
+                                                          num_qo_tiles, rows_per_token)
+                                   : kv_len;
         cta_cost_heap.insert({cta_idx, accum_cost + cost_function(cta_tile_q, effective_kv_len)});
         cta_qo_tile_indices[cta_idx].push_back(qo_tile_idx);
         cta_qo_indptr[cta_idx].push_back(qo_indptr_h[i]);
         cta_qo_len[cta_idx].push_back(qo_len);
         cta_kv_indptr[cta_idx].push_back(kv_indptr_h[i]);
         cta_kv_len[cta_idx].push_back(kv_len);
-        cta_head_indices[cta_idx].push_back(qo_head_idx);
+        cta_head_indices[cta_idx].push_back(head_idx);
         cta_batch_indices[cta_idx].push_back(i);
       }
     }
@@ -1155,15 +1243,8 @@ inline cudaError_t PrefillSM90Plan(
   auto batch_indices_vec = flatten(cta_batch_indices, total_num_works);
 
   AlignedAllocator int_allocator(int_buffer, int_workspace_size_in_bytes);
-  int max_total_num_works;
-
-  if (enable_cuda_graph) {
-    max_total_num_works = plan_info.same_schedule_for_all_heads
-                              ? max_num_works_per_head
-                              : max_num_works_per_head * num_qo_heads;
-  } else {
-    max_total_num_works = total_num_works;
-  }
+  FLASHINFER_CHECK(total_num_works <= max_total_num_works,
+                   "SM90 prefill work exceeds the planned row capacity");
 
   plan_info.qo_tile_indices_offset = int_allocator.aligned_alloc_offset(
       sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_qo_tile_indices");

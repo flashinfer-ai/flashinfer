@@ -3703,7 +3703,7 @@ def _hopper_paged_auto_cudnn(
 ):
     """H100 / H200 D256 admission after the native planner has selected FA3 or FA2.
 
-    Batches whose requests are all <= 64 tokens (planned on FA2) need a group of
+    Batches whose requests are all <= 64 tokens need a group of
     4 or more and a longest request of 32 tokens: below either, cuDNN's
     short-row plan loses to FA2.
     """
@@ -3751,8 +3751,7 @@ def _hopper_paged_auto_cudnn(
     )
     if paired_work < 1 << 22:
         return False
-    # The short-query FA2 domain is deliberately retained. Do not transfer
-    # H100 / H200 measurements to H20, PCIe H100, H200 NVL, or other Hopper devices.
+    # Do not transfer H100 / H200 measurements to H20, PCIe H100, H200 NVL, or other Hopper devices.
     return (
         get_compute_capability(device) == (9, 0)
         and get_device_sm_count(device) == 132
@@ -4764,6 +4763,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
         kv_data_type: torch.dtype,
         head_dim_qk: int,
         head_dim_vo: int,
+        num_qo_heads: int,
+        num_kv_heads: int,
     ) -> str:
         """Resolve paged planning and sizing without changing cached plan state."""
         backend = determine_attention_backend(
@@ -4794,17 +4795,91 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
             return self._cuda_graph_backend
 
-        # FA3 uses a fixed query tile; FA2 is faster for short non-FP8 queries
-        # on H20. Reuse the host metadata already needed by plan/workspace_size
-        # instead of launching another CUDA reduction and synchronizing .item().
+        if backend != "fa3" or fp8_query or qo_indptr_host.numel() <= 1:
+            return backend
+
+        # Use only the host offsets already staged for planning and sizing.
+        q_lens = qo_indptr_host[1:] - qo_indptr_host[:-1]
+        max_q_len = int(q_lens.max().item())
+        if max_q_len > 64:
+            return backend
         if (
-            backend == "fa3"
-            and not fp8_query
-            and qo_indptr_host.numel() > 1
-            and int((qo_indptr_host[1:] - qo_indptr_host[:-1]).max().item()) <= 64
+            head_dim_qk != head_dim_vo
+            or head_dim_vo not in (64, 128, 256)
+            or num_kv_heads <= 0
+            or num_qo_heads % num_kv_heads
         ):
             return "fa2"
-        return backend
+
+        group_size = num_qo_heads // num_kv_heads
+        total_rows = int(qo_indptr_host[-1])
+        q_lens_list = q_lens.tolist()
+        batch_size = len(q_lens_list)
+        # Match PrefillSM90Plan's tile choice. A graph's first plan establishes
+        # the row budget when the caller did not supply one at construction.
+        if self.is_cuda_graph_enabled:
+            capacity = getattr(self, "_max_total_num_rows", None)
+            packed_q = (
+                ceil_div(total_rows if capacity is None else capacity, batch_size)
+                * group_size
+            )
+        else:
+            packed_q = max_q_len * group_size
+        if packed_q < 64:
+            return "fa2"
+
+        sm_count = (
+            get_device_sm_count(self.device) if self.device.type == "cuda" else None
+        )
+        if group_size == 1:
+            # PrefillSM90Plan only packs when group_size > 1; MHA runs unpacked tiles.
+            cta_q = 192 if head_dim_vo == 64 else 128
+        else:
+            cta_q = 64 if packed_q <= 64 else 128
+            if cta_q == 128 and sm_count:
+                if self.is_cuda_graph_enabled:
+                    q_est = ceil_div(
+                        total_rows if capacity is None else capacity, batch_size
+                    )
+                    unpacked_tile_q = 192 if head_dim_vo == 64 else 128
+                    fewer_tiles = (
+                        ceil_div(q_est * group_size, 128)
+                        < ceil_div(q_est, unpacked_tile_q) * group_size
+                    )
+                    est_tiles_128 = batch_size * ceil_div(packed_q, 128) * num_kv_heads
+                    est_tiles_64 = batch_size * ceil_div(packed_q, 64) * num_kv_heads
+                else:
+                    unpacked_tile_q = 192 if head_dim_vo == 64 else 128
+                    packed_tiles = sum(
+                        ceil_div(q * group_size, 128) for q in q_lens_list
+                    )
+                    unpacked_tiles = (
+                        sum(ceil_div(q, unpacked_tile_q) for q in q_lens_list)
+                        * group_size
+                    )
+                    fewer_tiles = packed_tiles < unpacked_tiles
+                    est_tiles_128 = num_kv_heads * packed_tiles
+                    est_tiles_64 = num_kv_heads * sum(
+                        ceil_div(q * group_size, 64) for q in q_lens_list
+                    )
+                if (
+                    fewer_tiles
+                    and est_tiles_64 > 0
+                    and ceil_div(est_tiles_64, sm_count)
+                    <= ceil_div(est_tiles_128, sm_count)
+                ):
+                    cta_q = 64
+
+        total_fa3_tiles = num_kv_heads * sum(
+            ceil_div(q * group_size, cta_q) for q in q_lens_list
+        )
+        total_packed_rows = total_rows * num_qo_heads
+        if (
+            total_fa3_tiles >= 64
+            or (sm_count is not None and total_fa3_tiles >= sm_count // 2)
+        ) and total_packed_rows >= total_fa3_tiles * (cta_q // 2):
+            return "fa3"
+        return "fa2"
 
     @flashinfer_api
     def workspace_size(
@@ -5176,6 +5251,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     kv_data_type,
                     head_dim_qk,
                     head_dim_vo,
+                    num_qo_heads,
+                    num_kv_heads,
                 )
             # Re-check once "auto" has resolved to a concrete backend, before the
             # module build.
@@ -5734,6 +5811,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     kv_data_type,
                     head_dim_qk,
                     head_dim_vo,
+                    num_qo_heads,
+                    num_kv_heads,
                 )
 
         batch_size = len(qo_indptr) - 1

@@ -77,7 +77,7 @@ struct SingleTileScheduler {
   }
 };
 
-template <typename IdType>
+template <typename IdType, bool PACK_GQA = false>
 struct BatchPrefillPersistentTileScheduler {
  public:
   // Host side kernel arguments
@@ -130,27 +130,30 @@ struct BatchPrefillPersistentTileScheduler {
   BatchPrefillPersistentTileScheduler() {}
 
   CUTLASS_DEVICE
-  WorkTileInfo get_initial_work(Params const& params) const {
-    int ptr_begin = params.work_indptr[blockIdx.x];
-    int ptr_end = params.work_indptr[blockIdx.x + 1];
-    if (ptr_begin < ptr_end) {
-      int work_idx = ptr_begin;
-      int qo_head_idx = params.head_indices[work_idx];
-      int kv_head_idx = params.group_size_fastdiv.divide(qo_head_idx);
-      return {params.qo_tile_indices[work_idx],
-              qo_head_idx,
-              kv_head_idx,
-              params.qo_indptr[work_idx],
-              params.kv_indptr[work_idx],
-              params.qo_lens[work_idx],
-              params.kv_lens[work_idx],
-              params.batch_indices[work_idx],
-              /*counter=*/0,
-              ptr_begin,
-              ptr_end};
-    } else {
-      return {-1, -1, -1, -1, -1, -1, -1, 0, ptr_begin, ptr_end};
+  WorkTileInfo get_work(Params const& params, int ptr_begin, int ptr_end, int counter) const {
+    const int work_idx = ptr_begin + counter;
+    if (work_idx >= ptr_end) {
+      return {};
     }
+    const int head = params.head_indices[work_idx];
+    const int kv_head_idx = PACK_GQA ? head : params.group_size_fastdiv.divide(head);
+    const int qo_head_idx = PACK_GQA ? head * params.group_size_fastdiv.divisor : head;
+    return {static_cast<int>(params.qo_tile_indices[work_idx]),
+            qo_head_idx,
+            kv_head_idx,
+            static_cast<int>(params.qo_indptr[work_idx]),
+            static_cast<int>(params.kv_indptr[work_idx]),
+            static_cast<int>(params.qo_lens[work_idx]),
+            static_cast<int>(params.kv_lens[work_idx]),
+            static_cast<int>(params.batch_indices[work_idx]),
+            counter,
+            ptr_begin,
+            ptr_end};
+  }
+
+  CUTLASS_DEVICE
+  WorkTileInfo get_initial_work(Params const& params) const {
+    return get_work(params, params.work_indptr[blockIdx.x], params.work_indptr[blockIdx.x + 1], 0);
   }
 
   CUTLASS_DEVICE
@@ -165,33 +168,7 @@ struct BatchPrefillPersistentTileScheduler {
   template <bool is_producer = false>
   CUTLASS_DEVICE WorkTileInfo get_next_work(Params const& params,
                                             WorkTileInfo const& current_work) const {
-    int work_idx = current_work.ptr_begin + current_work.counter + 1;
-    if (work_idx < current_work.ptr_end) {
-      int qo_head_idx = params.head_indices[work_idx];
-      int kv_head_idx = params.group_size_fastdiv.divide(qo_head_idx);
-      return {params.qo_tile_indices[work_idx],
-              qo_head_idx,
-              kv_head_idx,
-              params.qo_indptr[work_idx],
-              params.kv_indptr[work_idx],
-              params.qo_lens[work_idx],
-              params.kv_lens[work_idx],
-              params.batch_indices[work_idx],
-              current_work.counter + 1,
-              current_work.ptr_begin,
-              current_work.ptr_end};
-    } else {
-      return {-1,
-              -1,
-              -1,
-              -1,
-              -1,
-              -1,
-              -1,
-              current_work.counter + 1,
-              current_work.ptr_begin,
-              current_work.ptr_end};
-    }
+    return get_work(params, current_work.ptr_begin, current_work.ptr_end, current_work.counter + 1);
   }
 };
 
@@ -261,14 +238,14 @@ struct BatchPrefillTileScheduler {
       int work_idx = ptr_begin;
       int qo_head_idx = blockIdx.y;
       int kv_head_idx = params.group_size_fastdiv.divide(qo_head_idx);
-      return {params.qo_tile_indices[work_idx],
+      return {static_cast<int>(params.qo_tile_indices[work_idx]),
               /*qo_head_idx=*/qo_head_idx,
               /*kv_head_idx=*/kv_head_idx,
-              params.qo_indptr[work_idx],
-              params.kv_indptr[work_idx],
-              params.qo_lens[work_idx],
-              params.kv_lens[work_idx],
-              params.batch_indices[work_idx],
+              static_cast<int>(params.qo_indptr[work_idx]),
+              static_cast<int>(params.kv_indptr[work_idx]),
+              static_cast<int>(params.qo_lens[work_idx]),
+              static_cast<int>(params.kv_lens[work_idx]),
+              static_cast<int>(params.batch_indices[work_idx]),
               /*counter=*/0,
               ptr_begin,
               ptr_end};
@@ -291,14 +268,14 @@ struct BatchPrefillTileScheduler {
                                             WorkTileInfo const& current_work) const {
     int work_idx = current_work.ptr_begin + current_work.counter + 1;
     if (work_idx < current_work.ptr_end) {
-      return {params.qo_tile_indices[work_idx],
+      return {static_cast<int>(params.qo_tile_indices[work_idx]),
               current_work.qo_head_idx,
               current_work.kv_head_idx,
-              params.qo_indptr[work_idx],
-              params.kv_indptr[work_idx],
-              params.qo_lens[work_idx],
-              params.kv_lens[work_idx],
-              params.batch_indices[work_idx],
+              static_cast<int>(params.qo_indptr[work_idx]),
+              static_cast<int>(params.kv_indptr[work_idx]),
+              static_cast<int>(params.qo_lens[work_idx]),
+              static_cast<int>(params.kv_lens[work_idx]),
+              static_cast<int>(params.batch_indices[work_idx]),
               current_work.counter + 1,
               current_work.ptr_begin,
               current_work.ptr_end};

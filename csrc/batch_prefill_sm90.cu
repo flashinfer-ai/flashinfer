@@ -66,7 +66,7 @@ Array<int64_t> BatchPrefillWithKVCacheSM90Plan(
       static_cast<IdType*>(kv_indptr.data_ptr()), static_cast<IdType*>(kv_len_arr.data_ptr()),
       total_num_rows, batch_size, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo, page_size,
       causal, enable_cuda_graph,
-      /*sizeof_dtype_o=*/2, stream);
+      /*sizeof_dtype_o=*/2, stream, SupportsPackGQA<DefaultVariantForPlan>::value);
 
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "PrefillSM90Plan failed with error: " << cudaGetErrorString(status);
@@ -82,6 +82,8 @@ void BatchPrefillWithRaggedKVCacheSM90Run(
     int64_t window_left, bool enable_pdl ADDITIONAL_FUNC_PARAMS) {
   PrefillPlanSM90Info plan_info;
   plan_info.FromVector(std::vector<int64_t>(plan_info_vec.begin(), plan_info_vec.end()));
+
+  if (q.size(0) == 0) return;
 
   if (maybe_lse) {
     const auto& lse = *maybe_lse;
@@ -128,12 +130,14 @@ void BatchPrefillWithRaggedKVCacheSM90Run(
           params.v_stride_n = v.stride(1);
         }
         params.nnz_qo = q.size(0);
-        params.nnz_kv = k.size(0);
+        params.nnz_kv = k.size(kv_layout == QKVLayout::kNHD ? 0 : 1);
         params.num_qo_heads = q.size(1);
-        params.num_kv_heads = k.size(1);
+        params.num_kv_heads = k.size(kv_layout == QKVLayout::kNHD ? 1 : 0);
         params.group_size = params.num_qo_heads / params.num_kv_heads;
         params.window_left = window_left;
         params.causal = mask_mode_code == 1;
+        params.cta_tile_q = plan_info.cta_tile_q;
+        params.pack_gqa = plan_info.pack_gqa;
         params.qo_tile_indices =
             GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.qo_tile_indices_offset);
         params.qo_indptr = GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.qo_indptr_offset);
@@ -172,6 +176,8 @@ void BatchPrefillWithPagedKVCacheSM90Run(
     int64_t window_left, bool enable_pdl ADDITIONAL_FUNC_PARAMS) {
   PrefillPlanSM90Info plan_info;
   plan_info.FromVector(std::vector<int64_t>(plan_info_vec.begin(), plan_info_vec.end()));
+
+  if (q.size(0) == 0) return;
 
   if (maybe_lse) {
     const auto& lse = *maybe_lse;
@@ -243,6 +249,8 @@ void BatchPrefillWithPagedKVCacheSM90Run(
         params.page_size = page_size;
         params.window_left = window_left;
         params.causal = mask_mode_code == 1;
+        params.cta_tile_q = plan_info.cta_tile_q;
+        params.pack_gqa = plan_info.pack_gqa;
         params.qo_tile_indices =
             GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.qo_tile_indices_offset);
         params.qo_indptr = GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.qo_indptr_offset);
