@@ -41,6 +41,7 @@ Inline PTX is limited to the cases listed, with their reasons, in ``HANDWRITTEN_
 
 import functools
 import inspect
+import math
 import threading
 
 import cutlass
@@ -551,6 +552,33 @@ def use_pdl(op, launch_pdl=None):
     )
 
 
+def _w256_rotation(g, width, rows):
+    """Static list of g CTA pairs with width tiles per pair row. For experts with the same number
+    of pair rows, the cheaper, partially filled last row recurs every rows * width tiles.
+
+    A stride of g visits one residue class modulo gcd(g, rows * width) = u * d, u = gcd(g, width): with
+    d == 1 every row of the period gets width / u visits. Else shift the slots by u every q waves (the
+    class's length) to visit all d classes; each wave keeps its set of tiles.
+    """
+    if not g:  # a die with no ranks in a small grid
+        return (0, 0, 0)
+    u = math.gcd(g, width)
+    d = math.gcd(g // u, rows)
+    if d == 1:
+        return (g, 0, 0)
+    q = rows * width // (u * d)
+    return (g, u, q * g)
+
+
+def _w256_next(j, rotation):
+    """Advance one wave. In the group's last wave shift by u, wrapping the last u slots."""
+    g, u, span = rotation
+    if not u:
+        return j + g
+    pos = j % span
+    return j + g + (pos >= span - g) * u - (pos >= span - u) * g
+
+
 class GroupedGemm:
     """Persistent NVFP4 grouped GEMM over expert tiles.
 
@@ -706,7 +734,8 @@ class GroupedGemm:
         # tiles (each row block's N tiles of its half). The short batches' weight-major GEMMs claim: the first two
         # round-robin (j = rank, rank + G), the rest claimed from the die's counter (claims[3 + die]), then, its list
         # done, from the other die's (claims[5] counts the CTAs done; the last zeroes claims[3..5]). The long batches'
-        # token-major and CTA-pair GEMMs do not claim: j = rank + i G. CTA pairs take one rank per pair: the leader's
+        # token-major and CTA-pair GEMMs do not claim: j = rank + i G, with a rotation within waves for w256
+        # (_w256_rotation). CTA pairs take one rank per pair: the leader's
         # (the peer's atomics add 0), passed to the peer through claims[8 + pair] (written before the cluster
         # barrier's arrive, which releases it; read after its wait); G counts pairs. Only the tiles' order changes:
         # the same output bits.
@@ -855,6 +884,7 @@ class GroupedGemm:
         # tokens of an expert's 256-row pair rounded up to 16 (N, per tile from the limits); each CTA's accumulator
         # holds its 128 weight rows x the N tokens, and its two epilogue warpgroups take the pair's two row blocks
         self.w256 = two_cta and not self.token_major and (bool(act) or w256)
+        self.rotation = ()
         assert not self.w256 or (
             x_gather
             and x_sf_gather == 3
@@ -2651,6 +2681,21 @@ class GroupedGemm:
         n0, n1 = self.die_counts
         return (grid * n0 + (n0 + n1) // 2) // (n0 + n1)
 
+    def set_w256_grid(self, grid_ctas, rows):
+        """Specialize the static step per list before compilation. Keep the original step if neither list rotates."""
+        # q can be 1, shifting the second wave already. This relies on CTA pairs having no PDL
+        # prefetch, which would use _die_first(wave=1) instead of the rotated _die_step.
+        pairs = grid_ctas // 2
+        if self.die:
+            g0 = self._die_g0(pairs)
+            groups = (g0, pairs - g0)
+        else:
+            groups = (pairs,)
+        rotations = tuple(
+            _w256_rotation(g, self.tnt // len(groups), rows) for g in groups
+        )
+        self.rotation = rotations if any(u for _, u, _ in rotations) else ()
+
     @cute.jit
     def _die_rank_finish(self, st, claims, grid, d, r, inc):
         """die: the rank among the die's G CTAs (its ranks all taken: a rank in the other die) into shared memory."""
@@ -2797,7 +2842,7 @@ class GroupedGemm:
 
     @cute.jit
     def _die_step(self, st, tile, grid, num_tiles):
-        """The CTA's tile after ``tile``: ``tile + grid``; die: j + G in its die's list."""
+        """Advance one wave in the CTA's list (the whole grid or one die), rotating slots for w256."""
         t = tile + grid
         if cutlass.const_expr(self.die):
             sd = st.sDie.get_tensor(cute.make_layout(2))
@@ -2806,7 +2851,16 @@ class GroupedGemm:
             g = cutlass.select_(d == 0, g0, grid - g0)
             THN = self.tnt // 2
             j = (tile // self.tnt) * THN + tile % self.tnt - d * THN
-            t = self._die_tile(d, j + g, num_tiles)
+            nxt = j + g
+            if cutlass.const_expr(len(self.rotation) > 0):
+                nxt = cutlass.select_(
+                    d == 0,
+                    _w256_next(j, self.rotation[0]),
+                    _w256_next(j, self.rotation[1]),
+                )
+            t = self._die_tile(d, nxt, num_tiles)
+        elif cutlass.const_expr(len(self.rotation) > 0):
+            t = _w256_next(tile, self.rotation[0])
         return t
 
     def _wsplit_tile(self, w, nt):

@@ -115,6 +115,7 @@ from .schedule import (
     compact_direct_down,
     down_l2_tiles,
     gate_up_4th_stage,
+    rotate_w256,
     select_schedule,
     sf_gather_mode,
     two_cta_down,
@@ -2001,11 +2002,21 @@ class CuteMoE:
             I32(self.E),
             I32(1),
         ]
-        op = self._add(pl, op, specs, stream)
+
         # the grid: CTAs resident at once, at most 2 per SM by shared memory (at least 1: sm_107a's CTAs by die can use
         # more than the device attributes report, DieRules.cta_smem)
-        per_sm = max(1, self.sm_bytes // op.storage.size_in_bytes())
-        grid = min(blocks, self.sms * min(per_sm, 2))
+        def grid_size(smem):
+            per_sm = max(1, self.sm_bytes // smem)
+            return min(blocks, self.sms * min(per_sm, 2))
+
+        # The rotation depends on the launch grid and belongs to the compile key.
+        rows = rotate_w256(pl.m, self.topk, self.E_total) if op.w256 else 0
+        w256_grid = grid_size(op.smem_bytes()) if rows else None
+        if w256_grid is not None:
+            op.set_w256_grid(w256_grid, rows)
+        op = self._add(pl, op, specs, stream)
+        grid = grid_size(op.storage.size_in_bytes())
+        assert w256_grid is None or grid == w256_grid, "w256: unexpected compiled grid"
         assert not op.two_cta or grid % 2 == 0, "two_cta: whole CTA pairs"
         # CTA pairs by die: each pair's rank slot within its claims block (claims[8 + pair])
         assert not (op.two_cta and getattr(op, "die", False)) or (

@@ -150,6 +150,19 @@ def padded_rows(m, topk, experts, tile):
     )
 
 
+def rotate_w256(m, topk, experts):
+    """The w256 GEMMs' static order: the pair rows (256 rows each) most experts have, when at least two and
+    more than two standard deviations from a pair boundary (same routing model as padded_rows); else 0,
+    keeping the order. Near a boundary different pair counts already break the period, and rotating
+    there measured slower."""
+    p = topk / experts
+    mean = m * p
+    tail = mean % 256
+    if mean > 256 and min(tail, 256 - tail) > 2 * math.sqrt(mean * (1 - p)):
+        return int(mean // 256) + 1
+    return 0
+
+
 def two_cta_gate_up(m, topk, k, experts):
     """Long batches: whether the gate/up runs as CTA pairs (``GroupedGemm(two_cta=)``, 5 stages; experts padded to 256
     rows, except the w256 gate/up over the pair table, ``Rules.gate_up_pair_table``: 128; the down GEMM skipping the
