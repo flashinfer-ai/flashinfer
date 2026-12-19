@@ -19,6 +19,7 @@ script, so collective decisions can be checked without launching ranks.
 """
 
 import logging
+import os
 import threading
 from types import SimpleNamespace
 
@@ -105,6 +106,91 @@ def test_multi_host_rejects_ranks_outside_the_cluster(monkeypatch, peer, message
     with pytest.raises(RuntimeError, match=message) as error:
         mnnvl.choose_mnnvl_handle_type(comm, 0)
     assert "IMEX" in str(error.value)
+
+
+_DEVICES = "Character devices:\n195 nvidia\n508 nvidia-caps\n\nBlock devices:\n7 loop\n"
+_DEVICES_WITH_IMEX = (
+    "Character devices:\n195 nvidia\n508 nvidia-caps\n"
+    "511 nvidia-caps-imex-channels\n\nBlock devices:\n7 loop\n"
+)
+
+
+def _imex(monkeypatch, tmp_path, devices, channels=None):
+    """Point the IMEX probe at a fake /proc/devices and channel directory.
+
+    ``channels`` maps each channel name to its mode; ``None`` leaves the
+    directory out."""
+    proc_devices = tmp_path / "devices"
+    proc_devices.write_text(devices)
+    channel_dir = tmp_path / "nvidia-caps-imex-channels"
+    if channels is not None:
+        channel_dir.mkdir()
+        for name, mode in channels.items():
+            (channel_dir / name).touch(mode=mode)
+    monkeypatch.setattr(mnnvl, "_PROC_DEVICES", str(proc_devices))
+    monkeypatch.setattr(mnnvl, "_IMEX_CHANNELS_DIR", str(channel_dir))
+
+
+def _fabric_attribute(monkeypatch):
+    """The driver reports FABRIC support; NVML reports no fabric."""
+
+    def no_nvml():
+        raise mnnvl.pynvml.NVMLError(mnnvl.pynvml.NVML_ERROR_LIBRARY_NOT_FOUND)
+
+    monkeypatch.setattr(mnnvl, "checkCudaErrors", _check)
+    monkeypatch.setattr(
+        mnnvl.cuda,
+        "cuDeviceGetAttribute",
+        lambda attribute, dev_id: (SimpleNamespace(value=0), 1),
+    )
+    monkeypatch.setattr(mnnvl.pynvml, "nvmlInit", no_nvml)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("devices", "channels", "expected"),
+    [
+        # A driver that does not register IMEX channels keeps trying FABRIC.
+        (_DEVICES, None, False),
+        (_DEVICES_WITH_IMEX, None, True),
+        (_DEVICES_WITH_IMEX, {}, True),
+        (_DEVICES_WITH_IMEX, {"channel0": 0o666}, False),
+        pytest.param(
+            _DEVICES_WITH_IMEX,
+            {"channel0": 0o000},
+            True,
+            marks=pytest.mark.skipif(
+                os.geteuid() == 0, reason="root can read any channel"
+            ),
+        ),
+    ],
+)
+def test_imex_channel_unavailable(monkeypatch, tmp_path, devices, channels, expected):
+    _imex(monkeypatch, tmp_path, devices, channels)
+    assert mnnvl._imex_channel_unavailable() is expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("channels", "expected"), [({}, POSIX), ({"channel0": 0o666}, FABRIC)]
+)
+def test_single_host_skips_fabric_without_an_imex_channel(
+    monkeypatch, tmp_path, channels, expected
+):
+    # Without a channel, cuMemCreate(FABRIC) fails with CUDA_ERROR_NOT_PERMITTED.
+    _imex(monkeypatch, tmp_path, _DEVICES_WITH_IMEX, channels)
+    _fabric_attribute(monkeypatch)
+    comm = _status_comm([("node0", None, b""), ("node0", None, b"")])
+    assert mnnvl.choose_mnnvl_handle_type(comm, 0) == (expected, True)
+
+
+@pytest.mark.cpu_only
+def test_multi_host_reports_a_missing_imex_channel(monkeypatch, tmp_path):
+    _imex(monkeypatch, tmp_path, _DEVICES_WITH_IMEX, {})
+    _fabric_attribute(monkeypatch)
+    comm = _status_comm([("node0", None, CLUSTER), ("node1", None, CLUSTER)])
+    with pytest.raises(RuntimeError, match="rank 0 on node0: no IMEX channel"):
+        mnnvl.choose_mnnvl_handle_type(comm, 0)
 
 
 def _attempts(monkeypatch, results):
