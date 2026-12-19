@@ -86,7 +86,8 @@ def produce(Q, K, G, Beta, Seq, N, Work, Logs, H: tl.constexpr):
         idx = t * 2 * H + head
         g = tl.load(G + idx, t < end, 1.0)
         b = tl.load(Beta + idx, t < end, 0.0)
-        logs = tl.cumsum(tl.log2(tl.maximum(g, 1.17549436e-38)), 0)
+        # Floor at the smallest positive FP32 subnormal to avoid log2(0) -> -inf/NaN.
+        logs = tl.cumsum(tl.log2(tl.maximum(g, 1.4e-45)), 0)
         tl.store(Logs + pos + r, logs)
         decay = tl.exp2(tl.minimum(logs[:, None] - logs[None, :], 0.0))
         causal = tl.where(r[:, None] >= r[None, :], cross * decay, 0.0)

@@ -10,8 +10,10 @@ backend, even with experimental auto-selection enabled. JIT only.
 
 ## Example
 
-Install FlashInfer from this checkout and Triton (development target 3.8.0).
-Run on an RTX 4090 (SM89) or RTX 5090 (SM120) with a supported CUDA stack.
+Install FlashInfer from this checkout, Triton (development target 3.8.0), and
+CUTLASS DSL (development target 4.8.0, required for the native reference path
+in public GPU tests). Run on an RTX 4090 (SM89) or RTX 5090 (SM120) with a
+supported CUDA stack, and verify the GPU test cases ran rather than skipped.
 
 ```python
 import torch
@@ -44,8 +46,9 @@ with torch.device("cuda"):
   (Hk, Hv) = (8, 16) or (16, 32), Hq = Hk. Use contiguous BF16 Q/K/V
   and output, normalized Q/K, default scale and non-CP mode.
 - Provide finite FP32 linear decay gates in (0, 1] and FP32 beta in [0, 1].
-  Normalization and value ranges are caller preconditions. Device values
-  are not copied to the host for eligibility checks.
+  Gates below the smallest positive FP32 subnormal (`1.4e-45`) are floored for
+  numerical stability. Normalization and value ranges are caller preconditions.
+  Device values are not copied to the host for eligibility checks.
 - Use the same BF16 pool for initial and final states with separate contiguous
   int32/int64 read and write indices. Rows are dense [Hv, V, K] with optional
   padding between rows. A read of -1 starts from zero and a write of -1

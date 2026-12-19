@@ -2032,10 +2032,15 @@ def chunk_gated_delta_rule(
     Notes
     -----
     - ``backend="factorized_triton"`` explicitly opts into experimental
-      single-sequence BF16 prefill on SM89/SM120 with indexed states and
-      separate read/write indices. Use normalized Q/K, linear gates and
-      ``use_cp=False``. Sparse checkpoint writes require SM120. Unsupported
-      calls retain native FlashInfer dispatch. Never selected automatically.
+      single-sequence BF16 prefill on SM89/SM120 (2,048–16,384 tokens,
+      ``Dk = Dv = 128``, ``(Hk, Hv)`` in ``{(8, 16), (16, 32)}``, default scale,
+      ``use_cp=False``). Requires the same BF16 pool tensor for
+      ``initial_state`` and ``output_state`` with separate read/write indices,
+      normalized Q/K, and finite linear FP32 gates in ``(0, 1]``. Gate values are
+      not checked at runtime; out-of-range values do not trigger fallback. Sparse
+      checkpoint writes require SM120. Unsupported metadata retains native
+      FlashInfer dispatch. Never selected automatically. See
+      ``flashinfer/experimental/gdn_factorized_triton/README.md`` for details.
     - ``backend="sm120_cute"`` explicitly selects the experimental RTX 6000D
       SM120 D=128 CuTe implementation. Fast calls require native finite FP32
       log gates (``gate_domain="log"``), FP32 beta/state and matching immutable
