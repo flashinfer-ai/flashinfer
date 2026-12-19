@@ -81,6 +81,7 @@ fused_kda_decode_h12_d128.json
 packed_fused_kda_decode_t3_h12_d128.json
 gemm_bf16_N256_K7168.json
 gemm_bf16_N4096_K4096.json
+linear_swiglu_h4096_gu22016.json
 gemm_tf32_N256_K8192.json
 gemm_fp4_N2048_K7168_block_size16.json
 mm_fp4_gelu_quantize_N4352_kp576.json
@@ -857,6 +858,13 @@ for N, K in ((4096, 4096), (256, 7168)):
     ).T  # [K, N] column-major; b.T is contiguous
     with contextlib.suppress(Exception):
         flashinfer.mm_bf16(a, b, backend="auto")
+
+# ── Gated MLP FC1 (bf16) ──────────────────────────────────────────────────────
+# LLaMA-2-7B MLP: w_gate_up = [W_gate; W_up] (2 * 11008 x 4096, nn.Linear layout).
+x_mlp = torch.randn(128, 4096, dtype=torch.bfloat16, device=device)
+w_gate_up = torch.randn(2 * 11008, 4096, dtype=torch.bfloat16, device=device)
+with contextlib.suppress(Exception):
+    flashinfer.gemm.linear_swiglu(x_mlp, w_gate_up)
 
 # ── GEMM tf32 ─────────────────────────────────────────────────────────────────
 # MoE router logits with fp32 weights (256 experts x 8192 hidden), M tokens.
