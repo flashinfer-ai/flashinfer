@@ -384,6 +384,122 @@ def _match_sm_version(device: torch.device, sm_version: list[str]):
     return device_arch in sm_version
 
 
+class _CublasltGemmRunner(TunableRunner):
+    """Shared cuBLASLt descriptor identity, deduplication, and resolution logic."""
+
+    _cublaslt_label: str = "cuBLASLt"
+
+    @staticmethod
+    def _pointer_alignment(tensor: Optional[torch.Tensor]) -> int:
+        if tensor is None:
+            return 0
+        address = tensor.data_ptr()
+        return min(address & -address, 256)
+
+    @staticmethod
+    def _deduplicate_tactics_and_identities(
+        algo_buf: torch.Tensor, identity_buf: torch.Tensor, count: int
+    ) -> tuple[List[tuple], dict]:
+        tactics = _cublaslt_algos_to_tactics(algo_buf, count)
+        identities = (
+            identity_buf[: count * _CUBLASLT_ALGO_IDENTITY_FIELDS]
+            .view(-1, _CUBLASLT_ALGO_IDENTITY_FIELDS)
+            .tolist()
+        )
+        unique_tactics = []
+        identity_cache = {}
+        seen_identities = set()
+        for descriptor, identity in zip(tactics, identities, strict=True):
+            identity = tuple(identity)
+            if identity in seen_identities:
+                continue
+            seen_identities.add(identity)
+            unique_tactics.append(descriptor)
+            identity_cache[descriptor] = identity
+        return unique_tactics, identity_cache
+
+    def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+        return tactic == -1 or _is_cublaslt_algo_tactic(tactic)
+
+    def _get_algos_and_identities(
+        self, inputs: List[torch.Tensor], *, algo_m=None
+    ) -> tuple[List[tuple], dict]:
+        raise NotImplementedError
+
+    def _get_algo_identity_status(
+        self,
+        algo_tensor: torch.Tensor,
+        identity_buf: torch.Tensor,
+        workspace_bytes: int,
+    ) -> int:
+        raise NotImplementedError
+
+    def _get_algos(self, inputs: List[torch.Tensor]) -> List[tuple]:
+        return self._get_algos_and_identities(inputs)[0]
+
+    def get_tactic_identity(self, inputs, tactic, *, algo_m=None):
+        if tactic == -1 or not _is_cublaslt_algo_tactic(tactic):
+            return tactic
+        _, identity_cache = self._get_algos_and_identities(inputs, algo_m=algo_m)
+        if tactic in identity_cache:
+            return ("cublasLt", identity_cache[tactic])
+        identity_buf = torch.empty(
+            _CUBLASLT_ALGO_IDENTITY_FIELDS, dtype=torch.int64, device="cpu"
+        )
+        status = self._get_algo_identity_status(
+            _cublaslt_algo_tensor(tactic),
+            identity_buf,
+            inputs[5].numel() * inputs[5].element_size(),
+        )
+        if status < 0:
+            raise RuntimeError(
+                f"cuBLASLt {self._cublaslt_label} algorithm attribute "
+                f"{-status - 1001} is unavailable"
+            )
+        return ("cublasLt", tuple(identity_buf.tolist()))
+
+    def can_resolve_tactic(self, inputs, tactic):
+        return not torch.cuda.is_current_stream_capturing()
+
+    def _local_descriptor(self, inputs, identity, *, algo_m=None):
+        _, identity_cache = self._get_algos_and_identities(inputs, algo_m=algo_m)
+        for descriptor, candidate_identity in identity_cache.items():
+            if candidate_identity == identity:
+                return descriptor
+        raise ValueError(
+            f"Persisted cuBLASLt {self._cublaslt_label} tactic is unavailable"
+        )
+
+    def resolve_tactic(self, inputs, tactic):
+        if tactic == -1:
+            return tactic
+        if _is_cublaslt_algo_tactic(tactic):
+            return self._local_descriptor(
+                inputs, self.get_tactic_identity(inputs, tactic)[1]
+            )
+        return self._local_descriptor(inputs, tuple(tactic))
+
+    def resolve_tactic_for_profile(self, inputs, tactic, profile):
+        if profile is None:
+            return self.resolve_tactic(inputs, tactic)
+        if tactic == -1:
+            return tactic
+        # The winner key belongs to this profile's bucket, which may
+        # differ from the runtime M used by the current call.
+        algo_m = profile.get_opt_shapes()[0][-2]
+        if _is_cublaslt_algo_tactic(tactic):
+            identity = self.get_tactic_identity(inputs, tactic, algo_m=algo_m)[1]
+            return self._local_descriptor(inputs, identity, algo_m=algo_m)
+        return self._local_descriptor(inputs, tuple(tactic), algo_m=algo_m)
+
+    def get_valid_tactics(
+        self,
+        inputs: List[torch.Tensor],
+        profile: OptimizationProfile,
+    ) -> List[tuple]:
+        return self._get_algos(inputs)
+
+
 @functools.cache
 def get_gemm_module():
     module = gen_gemm_module().build_and_load()
@@ -393,7 +509,9 @@ def get_gemm_module():
     algo_cache = _CublasltAlgoCache()
 
     def cublas_fp8_gemm_runner():
-        class CublasFp8GemmRunner(TunableRunner):
+        class CublasFp8GemmRunner(_CublasltGemmRunner):
+            _cublaslt_label = "FP8"
+
             def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
                 # Must be synthesis-invariant: shapes are already in the
                 # autotuner's input_shapes, with M bucketed; add only dtypes and
@@ -410,15 +528,15 @@ def get_gemm_module():
                 # fp8_gemm_sm100 appends the bias only when one is given.
                 return inputs[6] if len(inputs) > 6 else None
 
-            @staticmethod
-            def _pointer_alignment(tensor: Optional[torch.Tensor]) -> int:
-                if tensor is None:
-                    return 0
-                address = tensor.data_ptr()
-                return min(address & -address, 256)
-
-            def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
-                return tactic == -1 or _is_cublaslt_algo_tactic(tactic)
+            def _get_algo_identity_status(
+                self,
+                algo_tensor: torch.Tensor,
+                identity_buf: torch.Tensor,
+                workspace_bytes: int,
+            ) -> int:
+                return module.bmm_fp8_get_algo_identity(
+                    algo_tensor, identity_buf, workspace_bytes
+                )
 
             def _get_algos_and_identities(
                 self, inputs, *, algo_m=None
@@ -473,92 +591,13 @@ def get_gemm_module():
                     raise RuntimeError(
                         f"cuBLASLt FP8 algorithm attribute {-count - 1001} is unavailable"
                     )
-                tactics = _cublaslt_algos_to_tactics(algo_buf, count)
-                identities = (
-                    identity_buf[: count * _CUBLASLT_ALGO_IDENTITY_FIELDS]
-                    .view(-1, _CUBLASLT_ALGO_IDENTITY_FIELDS)
-                    .tolist()
+                unique_tactics, identity_cache = (
+                    self._deduplicate_tactics_and_identities(
+                        algo_buf, identity_buf, count
+                    )
                 )
-                unique_tactics = []
-                identity_cache = {}
-                seen_identities = set()
-                for descriptor, identity in zip(tactics, identities, strict=True):
-                    identity = tuple(identity)
-                    if identity in seen_identities:
-                        continue
-                    seen_identities.add(identity)
-                    unique_tactics.append(descriptor)
-                    identity_cache[descriptor] = identity
                 algo_cache.put(key, unique_tactics, identity_cache)
                 return unique_tactics, identity_cache
-
-            def _get_algos(self, inputs) -> List[tuple]:
-                return self._get_algos_and_identities(inputs)[0]
-
-            def get_tactic_identity(self, inputs, tactic, *, algo_m=None):
-                if tactic == -1 or not _is_cublaslt_algo_tactic(tactic):
-                    return tactic
-                _, identity_cache = self._get_algos_and_identities(
-                    inputs, algo_m=algo_m
-                )
-                if tactic in identity_cache:
-                    return ("cublasLt", identity_cache[tactic])
-                identity_buf = torch.empty(
-                    _CUBLASLT_ALGO_IDENTITY_FIELDS, dtype=torch.int64, device="cpu"
-                )
-                status = module.bmm_fp8_get_algo_identity(
-                    _cublaslt_algo_tensor(tactic),
-                    identity_buf,
-                    inputs[5].numel() * inputs[5].element_size(),
-                )
-                if status < 0:
-                    raise RuntimeError(
-                        f"cuBLASLt FP8 algorithm attribute {-status - 1001} is unavailable"
-                    )
-                return ("cublasLt", tuple(identity_buf.tolist()))
-
-            def can_resolve_tactic(self, inputs, tactic):
-                return not torch.cuda.is_current_stream_capturing()
-
-            def _local_descriptor(self, inputs, identity, *, algo_m=None):
-                _, identity_cache = self._get_algos_and_identities(
-                    inputs, algo_m=algo_m
-                )
-                for descriptor, candidate_identity in identity_cache.items():
-                    if candidate_identity == identity:
-                        return descriptor
-                raise ValueError("Persisted cuBLASLt FP8 tactic is unavailable")
-
-            def resolve_tactic(self, inputs, tactic):
-                if tactic == -1:
-                    return tactic
-                if _is_cublaslt_algo_tactic(tactic):
-                    return self._local_descriptor(
-                        inputs, self.get_tactic_identity(inputs, tactic)[1]
-                    )
-                return self._local_descriptor(inputs, tuple(tactic))
-
-            def resolve_tactic_for_profile(self, inputs, tactic, profile):
-                if profile is None:
-                    return self.resolve_tactic(inputs, tactic)
-                if tactic == -1:
-                    return tactic
-                # The winner key belongs to this profile's bucket, which may
-                # differ from the runtime M used by the current call.
-                algo_m = profile.get_opt_shapes()[0][-2]
-                if _is_cublaslt_algo_tactic(tactic):
-                    identity = self.get_tactic_identity(inputs, tactic, algo_m=algo_m)[
-                        1
-                    ]
-                    return self._local_descriptor(inputs, identity, algo_m=algo_m)
-                return self._local_descriptor(inputs, tuple(tactic), algo_m=algo_m)
-
-            def get_valid_tactics(
-                self,
-                inputs: List[torch.Tensor],
-                profile: OptimizationProfile,
-            ) -> List[tuple]:
-                return self._get_algos_and_identities(inputs)[0]
 
             def forward(
                 self,
@@ -3358,7 +3397,9 @@ def get_mm_bf16_cublaslt_module():
     algo_cache = _CublasltAlgoCache()
 
     def cublaslt_bf16_gemm_runner():
-        class CublasltBf16GemmRunner(TunableRunner):
+        class CublasltBf16GemmRunner(_CublasltGemmRunner):
+            _cublaslt_label = "BF16"
+
             def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
                 # Semantic key: synthesis-invariant.  M/N/K already live in the
                 # AutoTuner's input_shapes with M bucketed; repeating the raw
@@ -3376,16 +3417,6 @@ def get_mm_bf16_cublaslt_module():
                     self._pointer_alignment(bias),
                 )
 
-            def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
-                return tactic == -1 or _is_cublaslt_algo_tactic(tactic)
-
-            @staticmethod
-            def _pointer_alignment(tensor):
-                if tensor is None:
-                    return 0
-                address = tensor.data_ptr()
-                return min(address & -address, 256)
-
             @staticmethod
             def _compute_dtype(out_dtype):
                 # cuBLASLt with BF16 inputs supports BF16 or FP32 output natively.
@@ -3395,14 +3426,28 @@ def get_mm_bf16_cublaslt_module():
                     return torch.float32
                 return out_dtype
 
-            def _get_algos(self, inputs) -> List[tuple]:
-                # Enumerate at the bucketed M that keys the tuned tactic, so the
-                # candidates are the same for every M of the bucket.
+            def _get_algo_identity_status(
+                self,
+                algo_tensor: torch.Tensor,
+                identity_buf: torch.Tensor,
+                workspace_bytes: int,
+            ) -> int:
+                return module.mm_bf16_cublaslt_get_algo_identity(
+                    algo_tensor, identity_buf, workspace_bytes
+                )
+
+            def _get_algos_and_identities(
+                self, inputs, *, algo_m=None
+            ) -> tuple[List[tuple], dict]:
+                # Keep the descriptor/identity snapshot local to this lookup: a
+                # runner can be shared across problems and serving threads.
+                # Map either the runtime M or the winner's profile M to
+                # the same bucket used to enumerate its tuned tactics.
                 a, b, bias, _, out, workspace_buffer = inputs
                 compute_dt = self._compute_dtype(out.dtype)
                 bucket_m = AutoTuner.get().get_effective_map_to_tuning_buckets(
                     _BF16_GEMM_SM100_TUNING_CONFIG
-                )(a.shape[0])
+                )(a.shape[0] if algo_m is None else algo_m)
                 key = (
                     _cublaslt_device_key(a.device),
                     bucket_m,
@@ -3414,7 +3459,12 @@ def get_mm_bf16_cublaslt_module():
                 )
                 cached = algo_cache.get(key)
                 if cached is not None:
-                    return cached[0]
+                    return cached
+                identity_buf = torch.empty(
+                    _CUBLASLT_MAX_ALGOS * _CUBLASLT_ALGO_IDENTITY_FIELDS,
+                    dtype=torch.int64,
+                    device="cpu",
+                )
                 algo_buf = torch.empty(
                     _CUBLASLT_MAX_ALGOS * _CUBLASLT_ALGO_BYTES,
                     dtype=torch.uint8,
@@ -3435,18 +3485,20 @@ def get_mm_bf16_cublaslt_module():
                     workspace_buffer,
                     cublas_handle,
                     algo_buf,
+                    identity_buf,
                     bucket_m,
                 )
-                tactics = _cublaslt_algos_to_tactics(algo_buf, count)
-                algo_cache.put(key, tactics)
-                return tactics
-
-            def get_valid_tactics(
-                self,
-                inputs: List[torch.Tensor],
-                profile: OptimizationProfile,
-            ) -> List[tuple]:
-                return self._get_algos(inputs)
+                if count < 0:
+                    raise RuntimeError(
+                        f"cuBLASLt BF16 algorithm attribute {-count - 1001} is unavailable"
+                    )
+                unique_tactics, identity_cache = (
+                    self._deduplicate_tactics_and_identities(
+                        algo_buf, identity_buf, count
+                    )
+                )
+                algo_cache.put(key, unique_tactics, identity_cache)
+                return unique_tactics, identity_cache
 
             def forward(
                 self,
@@ -3488,6 +3540,8 @@ def get_mm_bf16_cublaslt_module():
         cublaslt_bf16_gemm_runner=functools.lru_cache(maxsize=64)(
             cublaslt_bf16_gemm_runner
         ),
+        mm_bf16_cublaslt_get_algos=module.mm_bf16_cublaslt_get_algos,
+        mm_bf16_cublaslt_get_algo_identity=module.mm_bf16_cublaslt_get_algo_identity,
     )
 
 
