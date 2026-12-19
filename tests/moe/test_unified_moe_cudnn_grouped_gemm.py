@@ -1027,6 +1027,148 @@ def test_cudnn_layer_reuse_across_token_counts(key):
         )
 
 
+@pytest.mark.parametrize("key", _BLOCK_SCALE_FAMILY_PARAMS[:1])
+def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
+    """The layer selects again when the engines left out change, since a cached
+    tactic indexes the plans left after the exclusion; each output is right.
+
+    Both settings leave out every engine the table lists for this device, so no
+    known-bad engine runs. ``1`` also leaves out an extra entry that applies on no
+    device by default. Where another plan is left, that entry is an offered plan
+    and the second call has fewer plans. Otherwise it is a name cuDNN does not
+    offer, and only the engines left out change.
+    """
+    from flashinfer.grouped_mm.cudnn import core
+
+    graph = "moe_block_scale_mxfp8"
+    listed = tuple(e.engine for e in core._BAD_CUDNN_ENGINES if e.graph == graph)
+    built = core._build_cudnn_moe_block_scale_grouped_gemm_graph
+    plans = {}  # graph shape -> (offered plan names, executable plan count)
+
+    def build(*args, excluded_engines=(), **kwargs):
+        graph_, workspace_size, indices = built(
+            *args, excluded_engines=excluded_engines, **kwargs
+        )
+        names = tuple(
+            graph_.get_plan_name_at_index(i)
+            for i in range(graph_.get_execution_plan_count())
+        )
+        plans[(args[1:], tuple(sorted(kwargs.items())))] = (names, len(indices))
+        return graph_, workspace_size, indices
+
+    build.cache_clear = built.cache_clear
+    monkeypatch.setattr(core, "_build_cudnn_moe_block_scale_grouped_gemm_graph", build)
+    real_select = core._executable_plan_indices
+    selected = []  # (offered plan names, engines left out) of each selection
+
+    def select(plan_names, excluded):
+        selected.append((tuple(plan_names), tuple(excluded)))
+        return real_select(plan_names, excluded)
+
+    monkeypatch.setattr(core, "_executable_plan_indices", select)
+    family = _FAMILIES[key]
+    torch.manual_seed(31)
+    case = _make_case(family, 24, 8, 2, 256, 128)
+
+    def run(layer, may_skip):
+        plans.clear()
+        selected.clear()
+        misses = built.cache_info().misses
+        try:
+            result = layer(case.act, case.weights)
+        except RuntimeError as err:
+            names, excluded = selected[-1] if selected else ((), ())
+            left = [n for n in names if not any(e in n for e in excluded)]
+            if (
+                not may_skip
+                or "cuDNN offers only plans of" not in str(err)
+                or left
+                or not names
+            ):
+                raise
+            pytest.skip("every plan cuDNN offers here is a listed engine")
+        _assert_matches_reference(_check_unfinalized(result, case), case)
+        return dict(plans), built.cache_info().misses - misses
+
+    # Cleared once: the second call finds the first call's graphs warm, as a
+    # serving layer would.
+    built.cache_clear()
+    try:
+        monkeypatch.delenv(core._CUDNN_BAD_ENGINES_ENV, raising=False)
+        # A discovery call on another layer chooses the extra entry.
+        discovered, _ = run(_layer(case), may_skip=True)
+        offered = [names for names, _ in discovered.values()]
+        candidates = sorted(
+            {n for names in offered for n in names if not any(e in n for e in listed)}
+        )
+        # Counted here, not with the selector under test: a candidate whose
+        # removal leaves a plan in every graph.
+        removable = [
+            c
+            for c in candidates
+            if all(
+                any(not any(e in n for e in (*listed, c)) for n in m) for m in offered
+            )
+        ]
+        engine = (
+            min(removable, key=lambda c: sum(c in n for m in offered for n in m))
+            if removable
+            else "test-entry-applied-only-by-the-override"
+        )
+        extra = core._BadCudnnEngine(
+            graph=graph,
+            engine=engine,
+            sm_majors=(),
+            cudnn_first_bad=0,
+            cudnn_first_fixed=None,
+            issue="https://example.invalid/test",
+        )
+        monkeypatch.setattr(
+            core, "_BAD_CUDNN_ENGINES", (*core._BAD_CUDNN_ENGINES, extra)
+        )
+        # The measured layer sees one table; only the override changes between
+        # its two calls.
+        built.cache_clear()
+        layer = _layer(case)
+        selections = []
+        preferred = layer._preferred_winner
+
+        def count_selection(*args, **kwargs):
+            selections.append(True)
+            return preferred(*args, **kwargs)
+
+        monkeypatch.setattr(layer, "_preferred_winner", count_selection)
+        before, _ = run(layer, may_skip=True)
+        selected_before = len(selections)
+        monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, "1")
+        # The second run may skip only where a graph offers nothing but listed
+        # engines (counted here); with a removable plan it must run.
+        after, rebuilt = run(
+            layer,
+            may_skip=not removable
+            and any(all(any(e in n for e in listed) for n in m) for m in offered),
+        )
+        selected_after = len(selections) - selected_before
+        run(layer, may_skip=False)
+        selected_again = len(selections) - selected_before - selected_after
+    finally:
+        built.cache_clear()
+    # The changed exclusion built new graphs instead of reusing the warm ones.
+    assert rebuilt
+    if removable:
+        # Every graph that offered the removed plan now leaves it out.
+        hit = [k for k, (names, _) in before.items() if any(engine in n for n in names)]
+        assert hit
+        for k in hit:
+            names, count = after[k]
+            assert count == sum(
+                not any(e in n for e in (*listed, engine)) for n in names
+            )
+    assert len(layer._winners) == 2
+    # The override made the layer select again; a repeat call reused that winner.
+    assert selected_before == 1 and selected_after == 1 and selected_again == 0
+
+
 def _autotune_and_graph(runner, case: _Case, *, cache_name: str):
     """Tune the compound tactic, check every advertised pair, then replay a CUDA graph."""
     inputs = runner.pack_inputs(case.act, case.weights)

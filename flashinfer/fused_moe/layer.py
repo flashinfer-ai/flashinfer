@@ -614,13 +614,20 @@ class MoELayer:
             for runner in runners
             if isinstance(runner, PrimsTsRunner)
         )
+        # A cached tactic indexes the plans a cuDNN runner offers after its engine
+        # exclusion. So the winner is keyed on the engines left out, as the tactic
+        # cache is; FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES is read on every call. With
+        # no engine left out the key is the one it was before the exclusion existed.
+        plan_keys: tuple[tuple, ...] = tuple(
+            getattr(runner, "_plan_list_key", tuple)() for runner in runners
+        )
         winner_key = (
             bucket,
             act_pack.hidden_states_q.shape[1],
             mode,
             eligible,
             prims_modes,
-        )
+        ) + ((plan_keys,) if any(plan_keys) else ())
         winner = self._winners.get(winner_key)
         inputs = None
         if winner is not None and isinstance(cached_runner := winner[0], PrimsTsRunner):
@@ -645,13 +652,17 @@ class MoELayer:
                 )
                 or eligible
             )
+            pool_keys: tuple[tuple, ...] = tuple(
+                getattr(self.runners[index], "_plan_list_key", tuple)()
+                for index in pool
+            )
             winner_key = (
                 bucket,
                 act_pack.hidden_states_q.shape[1],
                 mode,
                 pool,
                 prims_modes,
-            )
+            ) + ((pool_keys,) if any(pool_keys) else ())
             winner = self._winners.get(winner_key)
             if winner is not None and isinstance(
                 cached_runner := winner[0], PrimsTsRunner
