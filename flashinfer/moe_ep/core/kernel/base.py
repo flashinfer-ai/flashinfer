@@ -164,6 +164,12 @@ class MegaKernelBackend(ABC):
         """Construct a backend, including an opt-in variant selector."""
         return cls(config)
 
+    def workspace_override_config(self, config: Any, overrides: dict[str, Any]) -> Any:
+        """Apply a workspace's kernel_variant and knobs overrides to the layer config."""
+        import dataclasses
+
+        return dataclasses.replace(config, **overrides)
+
     def workspace_tuning_backend(
         self, config: Any, kernel_variant: str
     ) -> MegaKernelBackend:

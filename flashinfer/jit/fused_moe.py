@@ -259,6 +259,74 @@ def gen_cutlass_fused_moe_sm89_module(use_fast_build: bool = False) -> JitSpec:
     return gen_cutlass_fused_moe_module(nvcc_flags, "89", use_fast_build)
 
 
+def gen_w4a16_moe_sm80_module(
+    nvfp4_4over6_config=None,
+    disable_fp4_quant_fast_math: bool = False,
+    act: Optional[int] = None,
+    f16: Union[bool, str] = False,
+    out: Optional[str] = None,
+) -> JitSpec:
+    """SM80 W4A16 MoE kernels (BF16, or FP16 if ``f16``, or NVFP4 activations; ``f16="acc"``:
+    FP16 with the dense GEMM's k128 sums in FP16; ``f16="acc_bf16"``: that dense GEMM alone on a
+    BF16 ``a``, writing BF16): sm_80 code for SM8x,
+    plus sm_87 for SM87. The NVFP4 activation quantizer runs in software
+    (FLASHINFER_FP4_SOFTWARE_CVT), with the 4over6 ``nvfp4_4over6_config`` (an
+    ``NVFP44Over6Config``) and without fast math if ``disable_fp4_quant_fast_math``
+    (FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH), a module each; with ``act`` (an ``ActivationType``)
+    the GEMMs' epilogue extensions for that activation. ``out`` ("f16" or "f32"): a BF16 module
+    whose GEMM2 (alone: no finalize, no row scales) writes FP16 or FP32."""
+    from ..quantization.nvfp4_quantization_utils import nvfp4_4over6_cache_key
+
+    archs = current_compilation_context.TARGET_CUDA_ARCHS
+    flags = []
+    if any(major == 8 for major, _ in archs):
+        flags.append("-gencode=arch=compute_80,code=sm_80")
+    if (8, "7") in archs:  # Tegra (Jetson Orin) does not run desktop sm_80 cubins
+        flags.append("-gencode=arch=compute_80,code=sm_87")
+    if not flags:
+        raise RuntimeError("SM80 W4A16 MoE kernels need an SM8x target")
+    defines = (
+        "ENABLE_BF16 ENABLE_FP8 ENABLE_FP4 FLASHINFER_FP4_SOFTWARE_CVT "
+        "FLASHINFER_FP4_SOFTWARE_CVT_FFMA"
+    )
+    name = "w4a16_moe_sm80"
+    if nvfp4_4over6_config is not None:
+        defines += (
+            f" W4A16_SM80_4OVER6_E4M3_MAX={nvfp4_4over6_config.e4m3_max}"
+            f" W4A16_SM80_4OVER6_ERR_MODE={int(nvfp4_4over6_config.err_mode)}"
+        )
+        defines += (
+            " W4A16_SM80_4OVER6_ERR_USE_FAST_MATH="
+            f"{int(nvfp4_4over6_config.err_use_fast_math)}"
+        )
+        name += "_" + nvfp4_4over6_cache_key(nvfp4_4over6_config)
+    if disable_fp4_quant_fast_math:
+        defines += " W4A16_SM80_DISABLE_FP4_QUANT_FAST_MATH"
+        name += "_no_fast_math"
+    if act is not None:
+        defines += f" W4A16_SM80_ACT={int(act)}"
+        name += f"_act{int(act)}"
+    if f16:
+        defines, name = defines + " W4A16_SM80_F16", name + "_f16"
+        # SM86/SM89 mm_fp4 variants (see the docstring)
+        if f16 in ("acc", "acc_bf16"):
+            defines, name = defines + " W4A16_SM80_F16_ACC", name + "acc"
+        if f16 == "acc_bf16":
+            defines, name = defines + " W4A16_SM80_IO_BF16", name + "_io_bf16"
+    if out is not None:
+        if f16 or out not in ("f16", "f32"):
+            raise ValueError(f"out={out!r}: 'f16' or 'f32', a BF16 module's")
+        defines, name = defines + f" W4A16_SM80_OUT_{out.upper()}", name + f"_out_{out}"
+    nv_internal = jit_env.FLASHINFER_CSRC_DIR / "nv_internal"
+    return gen_jit_spec(
+        name,
+        [jit_env.FLASHINFER_CSRC_DIR / "w4a16_moe_sm80.cu"],
+        extra_cuda_cflags=flags + [f"-D{d}" for d in defines.split()],
+        extra_include_paths=[nv_internal, nv_internal / "include"],
+        use_fast_math=False,
+    )
+
+
 def gen_cutlass_fused_moe_module(
     nvcc_flags: List[str],
     device_arch: str,
@@ -583,7 +651,7 @@ def gen_trtllm_gen_routing_module() -> JitSpec:
         "-DENABLE_FP8",
         "-DENABLE_FP4",
     ] + current_compilation_context.get_nvcc_flags_list(
-        supported_major_versions=[10, 12]
+        supported_major_versions=[8, 10, 12]
     )
 
     return gen_jit_spec(

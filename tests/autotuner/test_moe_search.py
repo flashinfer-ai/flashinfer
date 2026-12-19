@@ -347,8 +347,7 @@ def test_exhaustive_chooser_retains_order_and_failure_accounting(tuner, monkeypa
     assert tuner.stats.failed_tactics["test_moe::Runner"] == {(8, 3)}
 
 
-def test_v2_multiple_runners_retain_exhaustive_search(tuner, monkeypatch):
-    runners = [Runner(), Runner()]
+def _v2_choose(tuner, monkeypatch, runners, default_ms):
     calls = []
     metadata_calls = []
     get_space = Runner.get_factorized_tactic_space
@@ -359,16 +358,52 @@ def test_v2_multiple_runners_retain_exhaustive_search(tuner, monkeypatch):
 
     def profile(runner, tensors, tactic, config, **kwargs):
         calls.append((runners.index(runner), tactic))
-        return 100.0 if tactic == -1 else 1 + tactic[1] // 3 + tactic[1] % 3
+        return default_ms if tactic == -1 else 1 + tactic[1] // 3 + tactic[1] % 3
 
     monkeypatch.setattr(Runner, "get_factorized_tactic_space", factorization)
     monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
     monkeypatch.setattr(tuner._v2_local, "active", True)
     with autotune(moe_search_strategy="factorized"):
-        tuner.choose_one("test_v2_moe", runners, TuningConfig(), [torch.ones(4)])
+        selected = tuner.choose_one(
+            "test_v2_moe", runners, TuningConfig(), [torch.ones(4)]
+        )
+    return selected, calls, metadata_calls
 
-    assert calls == [
-        (0, -1),
-        *[(index, (8, i)) for index in range(2) for i in range(9)],
-    ]
-    assert not metadata_calls
+
+def test_v2_races_default_then_searches_factorized(tuner, monkeypatch):
+    runners = [Runner(), Runner()]
+    (runner, tactic), calls, metadata_calls = _v2_choose(
+        tuner, monkeypatch, runners, default_ms=100.0
+    )
+    # v2's default candidate is profiled first, outside the factorized space.
+    assert calls[0] == (0, -1)
+    for index in range(2):
+        searched = [t for i, t in calls[1:] if i == index]
+        assert -1 not in searched
+        assert 0 < len(searched) < 9
+        assert len(searched) == len(set(searched))
+    assert len(metadata_calls) == 2
+    assert tactic == (8, 0)
+
+
+def test_v2_default_can_still_win_under_factorized_search(tuner, monkeypatch):
+    runners = [Runner()]
+    (runner, tactic), calls, _ = _v2_choose(tuner, monkeypatch, runners, default_ms=0.5)
+    assert calls[0] == (0, -1)
+    assert len(calls) < 10
+    assert runner is runners[0] and tactic == -1
+
+
+def test_v2_exhaustive_strategy_still_profiles_every_tactic(tuner, monkeypatch):
+    runners = [Runner()]
+    calls = []
+
+    def profile(runner, tensors, tactic, config, **kwargs):
+        calls.append(tactic)
+        return 1.0
+
+    monkeypatch.setattr(tuner, "_profile_single_kernel", profile)
+    monkeypatch.setattr(tuner._v2_local, "active", True)
+    with autotune(moe_search_strategy="exhaustive"):
+        tuner.choose_one("test_v2_moe", runners, TuningConfig(), [torch.ones(4)])
+    assert calls == [-1, *[(8, i) for i in range(9)]]

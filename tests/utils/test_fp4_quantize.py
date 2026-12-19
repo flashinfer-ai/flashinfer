@@ -41,9 +41,11 @@ from flashinfer.quantization.nvfp4_quantization_utils import (
 )
 from flashinfer.quantization.fp4_quantization import NVFP4_QUANT_ENV_VARS
 from flashinfer.utils import (
+    get_compute_capability,
     is_sm100a_supported,
     is_sm110a_supported,
     is_sm12x_supported,
+    version_at_least,
 )
 
 pytestmark = pytest.mark.long_running
@@ -55,7 +57,14 @@ def _is_fp4_supported(device: torch.device) -> bool:
         is_sm100a_supported(device)
         or is_sm110a_supported(device)
         or is_sm12x_supported(device)
+        or get_compute_capability(device)[0] == 8
+        and version_at_least(torch.version.cuda, "12.8")
     )
+
+
+def _skip_below_sm90(device, feature: str) -> None:
+    if get_compute_capability(torch.device(device))[0] < 9:
+        pytest.skip(f"{feature} requires SM90+")
 
 
 DTYPES = [torch.float16, torch.bfloat16]
@@ -2196,6 +2205,7 @@ def test_nvfp4_quantize_tma_matches_non_tma(
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "TMA")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2212,6 +2222,7 @@ def test_nvfp4_quantize_4over6_tma_matches_non_tma(
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "TMA")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2230,6 +2241,7 @@ def test_nvfp4_batched_quantize_fp8_tma_matches_non_tma(
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "TMA")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2290,6 +2302,7 @@ def test_nvfp4_quantize_tma_backend_parity(
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
+    _skip_below_sm90(device, "TMA")
 
     # TMA is opt-in outside SM107's large FP16/BF16 regime; force it on so this
     # test also exercises it on other architectures and input dtypes.
@@ -2363,6 +2376,7 @@ def test_nvfp4_quantize_tma_scale_stays_in_buffer(
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "TMA")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2414,6 +2428,7 @@ def test_nvfp4_quantize_tma_oob_rows(device: str) -> None:
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
+    _skip_below_sm90(device, "TMA")
 
     from flashinfer.quantization.kernels.nvfp4_quantize import (
         SF_LAYOUT_128x4,
@@ -2910,6 +2925,7 @@ def test_nvfp4_quantize_pdl_waits_for_global_scale(dtype, shape):
     device = torch.device("cuda:0")
     if not _is_fp4_supported(device):
         pytest.skip("Nvfp4 requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "PDL")
     torch.manual_seed(0)
     x = torch.randn(shape, device=device, dtype=dtype) * 5
     global_scale = (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / x.float().abs().max()

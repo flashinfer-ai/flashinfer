@@ -24,13 +24,17 @@ _BARRIER_OR_CONTROL_RE = re.compile(
 )
 
 
-def _skip_unless_sm100():
+def _skip_unless_sm100(*, allow_sm107: bool = False):
     if not is_cute_dsl_available():
         pytest.skip("Please `pip install nvidia-cutlass-dsl`")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
-    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
-        pytest.skip("Blackwell grouped GEMM TMEM sync tests require SM100/SM103")
+    allowed = ((10, 0), (10, 3), (10, 7)) if allow_sm107 else ((10, 0), (10, 3))
+    if get_compute_capability(torch.device("cuda")) not in allowed:
+        pytest.skip(
+            "Grouped GEMM TMEM sync tests require SM100/SM103"
+            + ("/SM107" if allow_sm107 else "")
+        )
 
 
 def _extract_ptx(compiled, dump_dir: Path) -> str:
@@ -353,6 +357,57 @@ def test_grouped_gemm_contiguous_blackwell_tmem_load_wait(
     )
     ptx = _extract_ptx(compiled, tmp_path)
     _assert_every_tmem_load_waited(ptx, min_waits=min_waits)
+
+
+def test_grouped_gemm_masked_rubin_tmem_load_wait(tmp_path):
+    _skip_unless_sm100(allow_sm107=True)
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
+
+    from flashinfer.gemm.kernels.grouped_gemm_masked_rubin import (
+        Sm107BlockScaledPersistentDenseGemmKernel,
+    )
+
+    m, n, k, l = 256, 256, 256, 2
+    sf_vec_size = 32
+    sfa_size = l * ((m + 127) // 128) * 128 * ((k // sf_vec_size + 3) // 4) * 4
+    sfb_size = l * ((n + 127) // 128) * 128 * ((k // sf_vec_size + 3) // 4) * 4
+
+    gemm = Sm107BlockScaledPersistentDenseGemmKernel(
+        sf_vec_size=sf_vec_size,
+        mma_inst_shape=(256, 128, 64),
+        mma_tiler=(256, 128, 128),
+        cluster_shape_mn=(2, 1),
+    )
+    a = make_fake_tensor(
+        cutlass.Float8E4M3FN, (m, k, l), (k, 1, m * k), assumed_align=16
+    )
+    b = make_fake_tensor(
+        cutlass.Float8E4M3FN, (n, k, l), (k, 1, n * k), assumed_align=16
+    )
+    sfa = make_fake_tensor(cutlass.Float8E8M0FNU, (sfa_size,), (1,), assumed_align=16)
+    sfb = make_fake_tensor(cutlass.Float8E8M0FNU, (sfb_size,), (1,), assumed_align=16)
+    c = make_fake_tensor(cutlass.BFloat16, (m, n, l), (n, 1, m * n), assumed_align=16)
+    masked_m = make_fake_tensor(cutlass.Int32, (l,), (1,), assumed_align=16)
+    alpha = make_fake_tensor(cutlass.Float32, (l,), (1,), assumed_align=16)
+
+    compiled = cute.compile(
+        gemm,
+        a,
+        b,
+        sfa,
+        sfb,
+        c,
+        masked_m,
+        None,
+        alpha,
+        148,
+        make_fake_stream(),
+        options=f"--gpu-arch sm_107a --keep-ptx --dump-dir {tmp_path}",
+    )
+    ptx = _extract_ptx(compiled, tmp_path)
+    _assert_every_tmem_load_waited(ptx, min_waits=1)
 
 
 if __name__ == "__main__":

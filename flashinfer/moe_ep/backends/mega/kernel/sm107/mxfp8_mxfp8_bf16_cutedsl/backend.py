@@ -14,6 +14,7 @@ from ......config import BootstrapConfig, FleetParams
 from ......core.kernel.base import MegaKernelBackend
 from ......core.kernel.registry import register_mega_kernel
 from ......core.runtime import sm107_block_scaled_runtime_requirements
+from ......shims.cutedsl_provider import provider_from_kernel_name
 from ......core.validation.common import (
     MoEEpConfigError,
     validate_mega_arch_sm107,
@@ -226,6 +227,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         )
 
         return dict(
+            provider=provider_from_kernel_name(k.kernel_name),
             dtype=k.kind,
             world_size=self.ep_world_size,
             hidden=fleet_params.token_hidden_size,
@@ -282,6 +284,12 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
     def _knob_overrides(self, fleet_params: FleetParams) -> dict:
         """Resolve the launch controls that override the configured fields."""
         k = self._kernel_config
+        if (
+            k.kernel_variant == "genphase"
+            and provider_from_kernel_name(k.kernel_name) == "cutedsl_internal"
+        ):
+            # The internal GenPhase provider fills unset controls from its own defaults.
+            return self._configured_knobs(fleet_params)
         manual_defaults = {
             name: value
             for name, value in _MANUAL_LAUNCH_DEFAULTS.items()
@@ -366,6 +374,7 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
                 quant_kind=k.kind,
                 kernel_variant=k.kernel_variant,
                 combine_dtype=k.combine_dtype,
+                provider=provider_from_kernel_name(k.kernel_name),
             )
             if k.combine_dedup:
                 selected.update(

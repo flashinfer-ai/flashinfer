@@ -404,6 +404,7 @@ class Sm90MegaMoEBf16Kernel(WholeTokenReturnMixin, RankFoldMixin, Sm90SwigluBf16
             self._sched_group_shortcut = True
             self._bf16_fc2_row_store = True
         if self.rank_dedup:
+            self.token_comm.rank_dedup = True
             if self.num_topk > 32 or self.world_size > 32:
                 raise ValueError("rank dedup requires topk and EP <= 32")
             self.token_comm.ragged_stripe_rows = 0
