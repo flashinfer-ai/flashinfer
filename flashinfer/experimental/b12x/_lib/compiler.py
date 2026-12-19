@@ -688,10 +688,11 @@ def _cute_compile_cache_dir() -> Path:
     root = os.environ.get("B12X_COMPILE_CACHE_DIR")
     if root:
         return Path(root)
-    xdg_cache_home = os.environ.get("XDG_CACHE_HOME")
-    if xdg_cache_home:
-        return Path(xdg_cache_home) / "b12x" / "compile"
-    return Path.home() / ".cache" / "b12x" / "compile"
+    # Under FlashInfer's cache dir (FLASHINFER_WORKSPACE_BASE), so persisting
+    # that one directory also keeps the b12x kernels.
+    from flashinfer.jit.env import FLASHINFER_CACHE_DIR
+
+    return Path(FLASHINFER_CACHE_DIR) / "b12x" / "compile"
 
 
 def _cute_compile_log_enabled() -> bool:
