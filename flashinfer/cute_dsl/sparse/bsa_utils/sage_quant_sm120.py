@@ -62,9 +62,11 @@ def _quantize_sage_q_kernel(
     HEAD_DIM: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
 ):
-    group_idx = tl.program_id(0)
-    head_idx = tl.program_id(1)
-    batch_idx = tl.program_id(2)
+    # int64 indices: a stride times a batch, head or row index can pass
+    # INT32_MAX on a large tensor, and Triton multiplies int32 operands in int32.
+    group_idx = tl.program_id(0).to(tl.int64)
+    head_idx = tl.program_id(1).to(tl.int64)
+    batch_idx = tl.program_id(2).to(tl.int64)
 
     row_idx = group_idx * GROUP_SIZE + tl.arange(0, GROUP_SIZE)
     dim_idx = tl.arange(0, HEAD_DIM)
@@ -125,9 +127,10 @@ def _sage_kv_stats_partial_kernel(
     CHUNK_SIZE: tl.constexpr,
     DIM_TILE: tl.constexpr,
 ):
-    chunk_idx = tl.program_id(0)
+    # int64 indices, as in _quantize_sage_q_kernel.
+    chunk_idx = tl.program_id(0).to(tl.int64)
     dim_tile_idx = tl.program_id(1)
-    batch_head_idx = tl.program_id(2)
+    batch_head_idx = tl.program_id(2).to(tl.int64)
     batch_idx = batch_head_idx // heads
     head_idx = batch_head_idx - batch_idx * heads
 
@@ -190,7 +193,8 @@ def _sage_kv_stats_finalize_kernel(
     SCALE_MAX: tl.constexpr,
 ):
     dim_tile_idx = tl.program_id(0)
-    batch_head_idx = tl.program_id(1)
+    # int64 indices, as in _quantize_sage_q_kernel.
+    batch_head_idx = tl.program_id(1).to(tl.int64)
     batch_idx = batch_head_idx // heads
     head_idx = batch_head_idx - batch_idx * heads
     dim_idx = dim_tile_idx * DIM_TILE + tl.arange(0, DIM_TILE)
@@ -204,7 +208,7 @@ def _sage_kv_stats_finalize_kernel(
         partial_offset = (
             batch_idx * partial_stride_b
             + head_idx * partial_stride_h
-            + chunk_idx[:, None] * partial_stride_c
+            + chunk_idx[:, None].to(tl.int64) * partial_stride_c
             + dim_idx[None, :]
         )
         partial_sum = tl.load(
@@ -270,9 +274,10 @@ def _quantize_sage_kv_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    block_idx = tl.program_id(0)
-    head_idx = tl.program_id(1)
-    batch_idx = tl.program_id(2)
+    # int64 indices, as in _quantize_sage_q_kernel.
+    block_idx = tl.program_id(0).to(tl.int64)
+    head_idx = tl.program_id(1).to(tl.int64)
+    batch_idx = tl.program_id(2).to(tl.int64)
     local_row = tl.arange(0, BLOCK_SIZE)
     row_idx = block_idx * BLOCK_SIZE + local_row
     dim_idx = tl.arange(0, HEAD_DIM)
@@ -351,7 +356,7 @@ def _quantize_sage_kv_kernel(
         v8_ptr
         + batch_idx * v8_stride_b
         + head_idx * v8_stride_h
-        + dim_idx[:, None] * v8_stride_d
+        + dim_idx[:, None].to(tl.int64) * v8_stride_d
         + physical_row[None, :],
         tl.trans(v_quant).to(v8_ptr.dtype.element_ty),
     )
