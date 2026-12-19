@@ -7631,6 +7631,141 @@ def nvfp4_sparse_mla_decode(
     )
 
 
+@flashinfer_experimental_api(feature="native-QK NVFP4 sparse MLA decode (SM103)")
+def nvfp4_sparse_mla_decode_native_qk(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    indices: torch.Tensor,
+    topk_length: Optional[torch.Tensor] = None,
+    *,
+    sm_scale: Optional[float] = None,
+    pv_dtype: Literal["fp8", "nvfp4"] = "fp8",
+    num_splits: int = 0,
+    workspace: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+    lse: Optional[torch.Tensor] = None,
+    return_lse: bool = False,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    """Run native-QK NVFP4 sparse MLA decode on SM103 with CUDA Toolkit 13.1+.
+
+    Inputs are contiguous BF16 or E4M3 ``q`` with shape ``[T, H, 576]`` or
+    ``[T, 1, H, 576]``, uint8 ``kv_cache`` rows of 352 bytes, and int32
+    ``indices [T, 2048]``. ``H`` is 12, 16, 64, 96 or 128. ``topk_length``
+    optionally supplies int32 ``[T]`` prefix lengths. Negative and out-of-range
+    slots are masked. ``sm_scale`` defaults to ``1/sqrt(576)`` and must stay
+    positive and finite after scaling by ``log2(e)`` in FP32. Each CTA rounds
+    NoPE Q to block-16 NVFP4 and uses E4M3 for the last 64 dimensions.
+    E4M3 inputs are unscaled. The first 512 dimensions of each key are
+    used directly by the block-scaled QK MMA.
+
+    KV can be contiguous ``[rows,352]`` or paged ``[pages,S,352]``,
+    ``[pages,S,1,352]``, or ``[pages,1,S,352]``. Within a page the S rows
+    are packed. Page strides may include padding in multiples of 16 bytes.
+    Each index is a physical slot ``page * S + offset`` excluding padding.
+    Index rows are contiguous with a stride of at least 2048 elements for
+    multiple rows. A single index row, flat KV row or KV page may have any
+    outer stride. The optional length vector is contiguous.
+
+    ``pv_dtype="fp8"`` (default) converts P and V to E4M3 for PV.
+    The multi-block H12/H16 and full-width H96 kernels round P relative
+    to each split's running maximum. Split counts can affect rounding.
+    ``pv_dtype="nvfp4"`` quantizes P and transposed V on chip in groups of
+    16 gathered positions and uses native NVFP4 PV. Both variants consume
+    the same KV rows and use the FP32 softmax denominator. Selecting
+    NVFP4 PV never falls back to FP8 PV.
+
+    The result is BF16 ``[T,H,512]``. With ``return_lse=True`` the second result
+    is FP32 natural-log LSE ``[T,H]``. Empty rows yield zeros and negative
+    infinity. Supply ``out`` and ``lse`` to reuse output buffers.
+
+    ``num_splits`` accepts 0 (automatic), 1, 2, 3, 4, 6, 8 or 16. For graph capture,
+    warm up first and allocate a contiguous uint8 workspace with
+    :func:`nvfp4_sparse_mla_native_qk_workspace_size` using the same split count.
+    Q, KV, out and workspace must be 16-byte aligned on the same device.
+    """
+    from ..experimental.nvfp4_sparse_mla_decode.native_qk import run
+
+    return run(
+        q,
+        kv_cache,
+        indices,
+        topk_length,
+        sm_scale=sm_scale,
+        pv_dtype=pv_dtype,
+        num_splits=num_splits,
+        workspace=workspace,
+        out=out,
+        lse=lse,
+        return_lse=return_lse,
+    )
+
+
+@flashinfer_experimental_api(
+    feature="prepared native-QK NVFP4 sparse MLA decode (SM103)"
+)
+def prepare_nvfp4_sparse_mla_decode(
+    *,
+    max_tokens: int,
+    num_heads: int,
+    device: Optional[torch.device] = None,
+    num_splits: int = 0,
+    pv_dtype: Literal["fp8", "nvfp4"] = "fp8",
+):
+    """Prepare an SM103 native-QK sparse MLA runner for up to ``max_tokens`` rows.
+
+    Preparation requires CUDA Toolkit 13.1+ and loads the JIT module.
+    It allocates scratch, BF16 output and
+    FP32 LSE on the requested CUDA device (defaulting to the current one).
+    ``num_splits=0`` selects one split count at capacity, available as
+    ``runner.plan.num_split``. All calls use that count for every row.
+
+    ``runner.run(q, kv_cache, indices, topk_length=None, *, sm_scale=None,
+    out=None, lse=None, return_lse=False)`` and ``runner(...)`` accept the
+    input layouts of :func:`nvfp4_sparse_mla_decode_native_qk`. They allocate
+    no CUDA storage and perform no host-device synchronization. Pass a Python
+    float for an explicit scale. By default the returned tensors are views
+    overwritten by subsequent calls. Supply separate buffers to retain them.
+
+    Warm up before graph capture. Keep the runner and captured tensors alive
+    for replay and use a separate runner for each concurrent stream.
+    """
+    from ..experimental.nvfp4_sparse_mla_decode.native_qk import (
+        Nvfp4SparseMlaDecodeRunner,
+    )
+
+    return Nvfp4SparseMlaDecodeRunner(
+        max_tokens=max_tokens,
+        num_heads=num_heads,
+        device=device,
+        num_splits=num_splits,
+        pv_dtype=pv_dtype,
+    )
+
+
+@flashinfer_experimental_api(
+    feature="native-QK NVFP4 sparse MLA workspace sizing (SM103)"
+)
+def nvfp4_sparse_mla_native_qk_workspace_size(
+    num_tokens: int, num_heads: int, num_splits: int = 0
+) -> int:
+    """Return the SM103 native-QK scratch size in bytes, zero for one split.
+
+    Automatic mode (``num_splits=0``) uses 16 splits for H12/H16 at up to
+    9 tokens and H96 at up to 4 tokens. Otherwise it uses 8, 6, 4, 3 or 2
+    splits at token counts up to 18, 24, 37, 49 or 74, respectively.
+    Above 74 tokens, H12/H16/H96 use 3 splits through 98 tokens to fill
+    two waves on a 148-SM SM103 GPU. For H12/H16/H96 above 148 tokens, if the final
+    wave contains 1 to 74 tokens, the complete 148-token waves run unsplit
+    and only the tail uses the small-batch rule and scratch space. Other
+    large batches use one split. Explicit split counts apply to all tokens.
+    Each partial covers whole 128-key tiles and stores 512 BF16 values
+    and two FP32 statistics.
+    """
+    from ..experimental.nvfp4_sparse_mla_decode.native_qk import workspace_size
+
+    return workspace_size(num_tokens, num_heads, num_splits)
+
+
 @flashinfer_experimental_api(feature="Cake MLA variable-query DCP decode")
 def cake_mla_varq_dcp_decode(
     query: torch.Tensor,
