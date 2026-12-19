@@ -709,6 +709,44 @@ def test_backend_shape_mismatch_raises(backend):
         )
 
 
+@pytest.mark.parametrize(
+    "backend,skip_check,operand",
+    [(backend, False, op) for backend in ALL_BACKENDS for op in ("a", "b", "out")]
+    + [
+        (backend, True, op)
+        for backend in ("cudnn", "cute-dsl")
+        for op in ("a", "b", "out")
+    ]
+    + [("cudnn", skip_check, "b_descale") for skip_check in (False, True)],
+)
+def test_backend_non_contiguous_operand_raises(backend, skip_check, operand):
+    """A row-strided a, b or cuDNN b_descale, or a column-window out, is rejected."""
+    _skip_if_backend_unavailable(backend)
+    device = torch.device("cuda")
+    m, n, k = SMOKE_MNK
+    b_fp4, b_sf, alpha = _make_random_fp4_weights(n, k, device)
+    b_p, sf_p, alpha_p = prepare_bf16_fp4_weights(b_fp4, b_sf, alpha, backend=backend)
+    a = torch.randn((m, k), device=device, dtype=torch.bfloat16)
+    buf = torch.zeros((m, 2 * n), device=device, dtype=torch.bfloat16)
+    out = None
+    if operand == "a":
+        a = torch.randn((m, 2 * k), device=device, dtype=torch.bfloat16)[:, :k]
+    elif operand == "b":
+        rows, cols = b_p.shape
+        b_p = torch.zeros((rows, 2 * cols), device=device, dtype=b_p.dtype)[:, :cols]
+    elif operand == "b_descale":
+        rows, cols = sf_p.shape
+        sf_p = torch.zeros((rows, 2 * cols), device=device, dtype=sf_p.dtype)[:, :cols]
+    else:
+        out = buf[:, :n]
+    with pytest.raises(ValueError):
+        mm_bf16_fp4(
+            a, b_p, sf_p, alpha_p, backend=backend, out=out, skip_check=skip_check
+        )
+    torch.cuda.synchronize()
+    assert not buf.any()
+
+
 def test_cute_dsl_prepare_uses_architecture_specific_layout():
     """SM100 keeps 128x4 SF storage; SM12x uses the legacy linear repack."""
     _skip_if_backend_unavailable("cute-dsl")

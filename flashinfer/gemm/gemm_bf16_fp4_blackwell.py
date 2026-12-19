@@ -16,7 +16,7 @@ from typing import Any, Literal, NamedTuple, Optional, Tuple
 import torch
 
 from ..utils import get_compute_capability, get_device_sm_count
-from .gemm_bf16_fp4 import _unswizzle_sf_128x4
+from .gemm_bf16_fp4 import _check_bf16_fp4_dense_layout, _unswizzle_sf_128x4
 from .gemm_bf16_fp4_cute_dsl import (
     _cute_dsl_pack_fp4_weight,
     _e4m3_to_s0e5m3,
@@ -816,23 +816,17 @@ def _validate_blackwell_bf16_fp4(
             )
     else:
         raise ValueError(f"unknown source-built BF16 x FP4 backend {backend!r}")
-    if not b.is_contiguous() or not b_descale.is_contiguous():
-        raise ValueError(f"{backend} requires contiguous b and b_descale")
+    _check_bf16_fp4_dense_layout(backend, b=b, b_descale=b_descale)
     if b.device != a.device or b_descale.device != a.device:
         raise ValueError("a, b, and b_descale must be on the same device")
     m = int(a.shape[0])
     if out is not None and (
-        tuple(out.shape) != (m, n)
-        or out.dtype != out_dtype
-        or out.device != a.device
-        or not out.is_contiguous()
+        tuple(out.shape) != (m, n) or out.dtype != out_dtype or out.device != a.device
     ):
         raise ValueError(
-            "out must be contiguous, on the same device, and have shape/dtype "
-            f"{(m, n)}/{out_dtype}"
+            f"out must be on the same device and have shape/dtype {(m, n)}/{out_dtype}"
         )
-    if not a.is_contiguous():
-        raise ValueError("a, b, and b_descale must be contiguous")
+    _check_bf16_fp4_dense_layout(backend, a=a, out=out)
     if m <= 0 or n <= 0:
         raise ValueError(f"M and N must be positive; got M={m}, N={n}")
     if alpha is not None:

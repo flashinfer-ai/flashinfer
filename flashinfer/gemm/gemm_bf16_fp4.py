@@ -70,6 +70,21 @@ def _check_mm_bf16_fp4_problem_size(
     return True
 
 
+def _check_bf16_fp4_dense_layout(
+    backend: str, **tensors: Optional[torch.Tensor]
+) -> None:
+    """Raise ValueError unless each tensor passed here is contiguous.
+
+    The cudnn, cute-dsl and blackwell kernels read these tensors (and write
+    ``out``) as packed row-major.
+    """
+    for name, t in tensors.items():
+        if t is not None and not t.is_contiguous():
+            raise ValueError(
+                f"{backend} bf16 x fp4 requires a contiguous {name}; got stride {t.stride()}"
+            )
+
+
 @supported_compute_capability([100, 103, 107, 110, 120, 121])
 def _cudnn_bf16_fp4_requirement(
     a: torch.Tensor,
@@ -93,6 +108,7 @@ def _cudnn_bf16_fp4_requirement(
             f"cudnn bf16 x fp4 expects the uint8 prepared weight from "
             f"prepare_bf16_fp4_weights(..., backend='cudnn'); got {b.dtype}."
         )
+    _check_bf16_fp4_dense_layout("cudnn", a=a, b=b, b_descale=b_descale, out=out)
     _check_cudnn_fp4_availability()
 
     backend_version = cudnn.backend_version()
@@ -133,6 +149,7 @@ def _cute_dsl_bf16_fp4_requirement(
             "returned by prepare_bf16_fp4_weights(..., backend='cute-dsl'); "
             f"got {b.dtype}."
         )
+    _check_bf16_fp4_dense_layout("cute-dsl", a=a, b=b, out=out)
     _check_cute_dsl_availability()
     return True
 
