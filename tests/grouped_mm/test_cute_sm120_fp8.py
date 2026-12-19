@@ -102,6 +102,19 @@ def test_masked_fp8_trace_preserves_cute_backend():
         definition["name"] != op.fi_trace(**{**inputs, "backend": "deepgemm"})["name"]
     )
 
+    # Replay the exported check with an empty expert and a partial tile.
+    namespace = {}
+    exec(definition["check"], namespace)
+    check = namespace["_batch_cute_fp8_nt_groupwise_check"]
+    counts = torch.tensor([0, 2], dtype=torch.int32)
+    ref = torch.zeros(2, 4, 256, dtype=torch.bfloat16)
+    out = torch.full_like(ref, float("nan"))
+    out[1, :2] = 0
+    assert check([ref], [out], masked_m=counts)
+    assert not check(ref, out)
+    out[1, 1, 0] = float("nan")
+    assert not check(ref, out, masked_m=counts)
+
 
 def calc_diff(x: torch.Tensor, y: torch.Tensor) -> float:
     x, y = x.double(), y.double()

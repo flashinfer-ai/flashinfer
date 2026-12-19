@@ -2541,6 +2541,39 @@ def _batch_cute_fp8_nt_groupwise_init(
     return inputs
 
 
+def _batch_cute_fp8_nt_groupwise_check(
+    reference_outputs, actual_outputs, *, masked_m=None, **thresholds
+):
+    """Pass masked_m for partial experts. The default initializer uses all rows."""
+    import torch
+
+    from flashinfer.trace import default_check
+
+    if masked_m is None:
+        return default_check(reference_outputs, actual_outputs, **thresholds)
+
+    def output(value):
+        if isinstance(value, dict):
+            return value.get("out") if len(value) == 1 else None
+        if isinstance(value, (list, tuple)):
+            return value[0] if len(value) == 1 else None
+        return value
+
+    ref, actual = output(reference_outputs), output(actual_outputs)
+    if not isinstance(ref, torch.Tensor) or not isinstance(actual, torch.Tensor):
+        return False
+    if ref.ndim != 3 or ref.shape != actual.shape or masked_m.shape != ref.shape[:1]:
+        return False
+    if (
+        masked_m.dtype != torch.int32
+        or not ((masked_m >= 0) & (masked_m <= ref.shape[1])).all()
+    ):
+        return False
+    rows = torch.arange(ref.shape[1], device=ref.device)
+    valid = rows < masked_m.to(ref.device)[:, None]
+    return default_check(ref[valid], actual[valid], **thresholds)
+
+
 cast(Any, _batch_cute_fp8_nt_groupwise_init)._trace_init_const_axes = ("N", "K")
 cast(Any, _batch_cute_fp8_nt_groupwise_init)._trace_init_dependencies = (
     _batch_deepgemm_fp8_nt_groupwise_init,
@@ -2548,12 +2581,17 @@ cast(Any, _batch_cute_fp8_nt_groupwise_init)._trace_init_dependencies = (
 batch_cute_fp8_nt_groupwise_trace = TraceTemplate(
     op_type="gemm_fp8",
     name_prefix="batch_cute_fp8_nt_groupwise",
-    description="SM120 CuTe masked FP8 GEMM with 1x128 and 128x128 float32 scales.",
+    description=(
+        "SM120 CuTe masked FP8 GEMM with 1x128 and 128x128 float32 scales. "
+        "Pass masked_m to check() when counts differ from the full capacity. "
+        "Rows past each count are unspecified."
+    ),
     axes=batch_deepgemm_fp8_nt_groupwise_trace.axes,
     inputs=batch_deepgemm_fp8_nt_groupwise_trace.inputs,
     outputs=batch_deepgemm_fp8_nt_groupwise_trace.outputs,
     tags=[*batch_deepgemm_fp8_nt_groupwise_trace.tags, "backend:cute"],
     reference=_batch_deepgemm_fp8_nt_groupwise_reference,
+    check=_batch_cute_fp8_nt_groupwise_check,
     init=_batch_cute_fp8_nt_groupwise_init,
 )
 
