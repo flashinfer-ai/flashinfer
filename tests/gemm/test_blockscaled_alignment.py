@@ -31,6 +31,14 @@ def _offset(tensor, nbytes):
     return storage.as_strided(tensor.shape, tensor.stride(), offset).copy_(tensor)
 
 
+def _cudnn_fp4_available():
+    try:
+        gemm_base._check_cudnn_fp4_availability()  # pyright: ignore[reportPrivateUsage]
+    except RuntimeError:
+        return False
+    return True
+
+
 @pytest.fixture(params=["nvfp4", "mxfp4", "mxfp8"])
 def gemm(request):
     fmt = request.param
@@ -75,7 +83,7 @@ def test_b12x_offset_views(gemm):
         misaligned = args | {name: _offset(args[name], 8)}
         # NVFP4 auto may still select CUTLASS for an unaligned view.
         if args.get("use_nvfp4"):
-            if gemm_base.CUDNN_AVAILABLE:
+            if _cudnn_fp4_available():
                 with pytest.raises(ValueError, match=rf"16-byte aligned {name}\b"):
                     op(**misaligned, backend="cudnn")
         else:
