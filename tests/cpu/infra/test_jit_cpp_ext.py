@@ -426,6 +426,36 @@ def test_jit_spec_build_logs_only_for_cold_cache(monkeypatch, jit_spec_nvcc, cac
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("has_jit_cache", [False, True])
+def test_cold_jit_build_suggests_jit_cache_when_missing(
+    monkeypatch, jit_spec_nvcc, cached, has_jit_cache
+):
+    warnings = []
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+
+    spec = jit_spec_nvcc
+    if cached:
+        spec.jit_library_path.parent.mkdir(parents=True)
+        spec.jit_library_path.touch()
+    monkeypatch.setattr(spec, "write_ninja", lambda: None)
+    monkeypatch.setattr(core, "run_ninja", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(core.jit_env, "has_flashinfer_jit_cache", lambda: has_jit_cache)
+    monkeypatch.setattr(
+        core.logger, "warning_once", lambda message, *args: warnings.append(message)
+    )
+
+    spec.build(verbose=False, need_lock=False)
+
+    if cached or has_jit_cache:
+        assert warnings == []
+    else:
+        assert len(warnings) == 1
+        assert "flashinfer download-kernels" in warnings[0]
+        assert "https://flashinfer.ai/whl/cu" in warnings[0]
+
+
+@pytest.mark.cpu_only
 def test_jit_spec_aot_cache_hit_does_not_log_jit_build(
     monkeypatch, tmp_path, jit_spec_nvcc
 ):

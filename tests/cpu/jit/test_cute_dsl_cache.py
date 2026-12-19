@@ -1288,6 +1288,7 @@ def test_mm_mxfp8_sm107_source_fingerprint_covers_kernel():
         epilogue_utils,
         utils as kernel_utils,
     )
+    from flashinfer.quantization import quantization_cute_dsl_utils
 
     sources = _blockscaled_mxfp8_sm107_cache_key_files()
     for module in (
@@ -1296,8 +1297,40 @@ def test_mm_mxfp8_sm107_source_fingerprint_covers_kernel():
         dense_blockscaled_gemm_sm100_common,
         epilogue_utils,
         kernel_utils,
+        quantization_cute_dsl_utils,
     ):
         assert module.__file__ in sources, module.__name__
+
+
+def test_mm_mxfp8_sm107_source_fingerprint_covers_epilogue_device_helpers():
+    """Device helpers traced in by the epilogue must be fingerprinted.
+
+    The import walk in
+    test_mm_fp4_source_fingerprint_covers_imported_kernel_modules only
+    follows flashinfer.gemm.kernels.* imports, but the MXFP8-output
+    epilogue (epilogue_utils) also traced-imports device helpers from
+    flashinfer.quantization (the UE8M0 scale conversions). A helper
+    missing here lets a warm SM107 cache serve a stale kernel.
+    """
+    import flashinfer
+    from flashinfer.gemm.kernels import epilogue_utils
+
+    root = Path(flashinfer.__file__).resolve().parent.parent
+    sources = {Path(f).resolve() for f in _blockscaled_mxfp8_sm107_cache_key_files()}
+    helpers = set()
+    for node in ast.walk(ast.parse(Path(epilogue_utils.__file__).read_text())):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            base = importlib.util.resolve_name(
+                "." * node.level + node.module, "flashinfer.gemm.kernels"
+            )
+            if base.startswith("flashinfer.quantization."):
+                module = root.joinpath(*base.split("."))
+                for source in (module.with_suffix(".py"), module / "__init__.py"):
+                    if source.is_file():
+                        helpers.add(source.resolve())
+    assert helpers, "epilogue_utils no longer imports quantization device helpers"
+    missing = sorted(str(p.relative_to(root)) for p in helpers - sources)
+    assert not missing, f"SM107 mm_mxfp8 source fingerprint omits {missing}"
 
 
 MM_MXFP8_SM120_NAME_BASELINE = {

@@ -254,13 +254,25 @@ def ep_tuning_contract(backend, fleet_params):
 
 
 def ep_selected_config(backend, workspace):
-    import dataclasses
     from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import KNOB_KEYS
 
+    cfg = workspace.config
+    knob_keys = KNOB_KEYS
+    if cfg.batch_invariant:
+        from ..sm100.common.block_scaled_batch_invariant import (
+            block_scaled_batch_invariant_default_knobs,
+        )
+
+        implementation = "genphase" if cfg.kernel_variant == "genphase" else "standard"
+        knob_keys = tuple(
+            block_scaled_batch_invariant_default_knobs(
+                cfg, implementation, arch="sm_107"
+            )
+        )
     return dataclasses.replace(
         backend._kernel_config,
-        kernel_variant=workspace.config.kernel_variant,
-        knobs={name: getattr(workspace.config, name) for name in KNOB_KEYS},
+        kernel_variant=cfg.kernel_variant,
+        knobs={name: getattr(cfg, name) for name in knob_keys},
     )
 
 
