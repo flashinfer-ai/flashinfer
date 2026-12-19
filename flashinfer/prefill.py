@@ -4865,8 +4865,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 if (
                     fewer_tiles
                     and est_tiles_64 > 0
-                    and ceil_div(est_tiles_64, sm_count)
-                    <= ceil_div(est_tiles_128, sm_count)
+                    and ceil_div(est_tiles_64, sm_count) * 11
+                    <= ceil_div(est_tiles_128, sm_count) * 20
                 ):
                     cta_q = 64
 

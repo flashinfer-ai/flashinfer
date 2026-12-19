@@ -105,14 +105,15 @@ For equal head dimensions of 64, 128 or 256, FA3 can combine the query heads
 of each KV head in one tile. Only standard and soft-capped attention opt in.
 FP8, custom variants and schedules shared across heads keep the original
 query-head mapping. Eager planning compares the tile counts summed over
-requests. A packed tile has 64 rows when the longest packed query fits, or when splitting
-from 128-row to 64-row tiles does not add an SM wave (`ceil_div(tiles_64,
-SM_count) <= ceil_div(tiles_128, SM_count)`) and fits the persistent schedule;
-otherwise 128.
+requests. A packed tile has 64 rows when the longest packed query fits, or when
+splitting from 128-row to 64-row tiles reduces wave cost
+(`11 * ceil_div(tiles_64, SM_count) <= 20 * ceil_div(tiles_128, SM_count)`,
+since a 1-warpgroup 64-row wave runs in roughly 0.55x the time of a 2-warpgroup
+128-row wave) and fits the persistent schedule; otherwise 128.
 Packing must reduce the tile count and fit the persistent schedule in the
-integer workspace with at most 4096 tiles per KV head. The 64-row packed
-kernel uses a 3-stage KV pipeline and keeps QK and PV overlapped in its
-single consumer warpgroup.
+integer workspace with at most 4096 tiles per KV head. The 64-row packed kernel uses a 3-stage KV pipeline and keeps QK and PV
+overlapped in its single consumer warpgroup. Paged `HEAD_DIM_VO == 256` uses
+`CTA_KV = 64`.
 
 CUDA graphs retain the kernel specialization and schedule pointers. Plan
 using the fixed row capacity and batch size to estimate the query length

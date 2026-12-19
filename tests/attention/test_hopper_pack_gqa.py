@@ -210,8 +210,12 @@ def test_packed_empty_kv(page_size):
 @pytest.mark.parametrize("nq,tile", [(8, 64), (16, 128)])
 def test_packed_graph_replan(page_size, nq, tile):
     # More work than SMs exercises the second and later barrier phases.
-    q_lens, kv_lens = [nq] * 24, [33, 0, 65, 47] * 6
+    # Choose batch so CTA_Q=128 runs 2 near-full waves (w128=2, w64=4 -> 11*4 > 20*2).
+    sm_count = get_device_sm_count(torch.device("cuda"))
     hk, hq, dim = 8, 64, 128
+    groups = max(1, (2 * sm_count) // hk // 4)
+    batch = groups * 4
+    q_lens, kv_lens = [nq] * batch, [33, 0, 65, 47] * groups
     metadata = _metadata(q_lens, kv_lens, page_size)
     buffers = {
         name + "_buf": torch.empty_like(t, device="cuda")
@@ -258,7 +262,7 @@ def test_packed_graph_replan(page_size, nq, tile):
         with torch.cuda.graph(graph, stream=stream):
             run()
         for phase, lens in enumerate(
-            ([0, 4 * nq - 2, 2, 0] * 6, [1] * len(q_lens), q_lens)
+            ([0, 4 * nq - 2, 2, 0] * groups, [1] * len(q_lens), q_lens)
         ):
             lengths = kv_lens[::-1] if phase != 2 else kv_lens
             meta = _metadata(lens, lengths, page_size, shift=phase + 2)
@@ -355,7 +359,8 @@ def test_packed_wave_occupancy_cta64(page_size, batch, nq):
     out, lse = wrapper.run(q, *args, return_lse=True, lse_base="ln")
     _check(q, kv, metadata, "NHD", kv_lens, out, lse, True, -1, 0.0)
 
-    # Once adding KV heads makes CTA_Q=64 cross into an extra SM wave, CTA_Q=128 is kept.
+    # Once adding KV heads makes CTA_Q=64 cross into an extra SM wave with
+    # 11 * waves(64) > 20 * waves(128), CTA_Q=128 is kept.
     hk_128 = ceil_div(sm_count + 1, tiles_64_per_head)
     wrapper.plan(
         **metadata,
@@ -367,6 +372,28 @@ def test_packed_wave_occupancy_cta64(page_size, batch, nq):
         q_data_type=torch.bfloat16,
     )
     assert list(wrapper._plan_info)[8:] == [0, 128, 1]
+
+    # When CTA_Q=128 leaves a sparse final wave (e.g., 4 waves at 128 vs 7 at 64:
+    # 11 * 7 <= 20 * 4), wave-cost selection prefers CTA_Q=64.
+    if batch == 32 and nq == 16:
+        # Construct tiles_128 = 3 * sm_count + 1 -> w128 = 4, w64 = 7 (11*7 <= 20*4).
+        q_wave = [64] * 4
+        t128_per_hk = 4 * ceil_div(64 * group, 128)  # 16
+        hk_wave = ceil_div(3 * sm_count + 1, t128_per_hk)
+        if ceil_div(hk_wave * t128_per_hk * 2, sm_count) * 11 <= (
+            ceil_div(hk_wave * t128_per_hk, sm_count) * 20
+        ):
+            meta_wave = _metadata(q_wave, [256] * 4, page_size)
+            wrapper.plan(
+                **meta_wave,
+                **({} if page_size is None else dict(page_size=page_size)),
+                num_qo_heads=hk_wave * group,
+                num_kv_heads=hk_wave,
+                head_dim_qk=dim,
+                causal=True,
+                q_data_type=torch.bfloat16,
+            )
+            assert list(wrapper._plan_info)[8:] == [0, 64, 1]
 
 
 def test_packed_schedule_capacity():
@@ -487,3 +514,89 @@ struct IndexedAttention : StandardAttention {
     score = key + 16 * batch + 2 * pos + head + 4 * kv_head
     torch.testing.assert_close(out, key.to(dtype)[:, :, None].expand_as(out))
     torch.testing.assert_close(lse, score.float(), atol=0.001, rtol=0.00001)
+
+
+@pytest.mark.parametrize("page_size", [None, 16])
+@pytest.mark.parametrize(
+    "q_lens,kv_lens,hq,hk",
+    [
+        ([1, 512], [1024, 128], 8, 1),
+        ([128, 128, 128, 128], [1024, 512, 256, 128], 16, 2),
+        ([256, 1, 1, 1], [512, 1024, 256, 128], 4, 4),
+    ],
+)
+def test_hopper_lpt_heterogeneous_schedule(page_size, q_lens, kv_lens, hq, hk):
+    dim = 128
+    dtype = torch.bfloat16
+    metadata = _metadata(q_lens, kv_lens, page_size)
+    if page_size is None:
+        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+            _workspace(), "NHD", backend="fa3"
+        )
+    else:
+        wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            _workspace(), "NHD", backend="fa3"
+        )
+    wrapper.plan(
+        **metadata,
+        **({} if page_size is None else dict(page_size=page_size)),
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=dtype,
+    )
+    q = torch.randn(sum(q_lens), hq, dim, dtype=dtype, device="cuda")
+    kv = _kv_data(kv_lens, page_size, "NHD", hk, dim, dtype)
+    args = kv if page_size is None else (kv,)
+    out, lse = wrapper.run(q, *args, return_lse=True, lse_base="ln")
+    _check(q, kv, metadata, "NHD", kv_lens, out, lse, True, -1, 0.0)
+
+
+@pytest.mark.parametrize("hq,hk", [(8, 8), (64, 8)])
+def test_hopper_lpt_makespan_invariant(hq, hk):
+    # Mixed decode + chunked-prefill batch (1 long-KV decode + 1 short-KV prefill):
+    # Global LPT schedules all 8 heads (8 Q heads unpacked or 8 KV heads packed)
+    # of the 131k tile first across separate SMs, keeping max per-SM KV load at
+    # 131072 instead of stacking light tiles beneath later heads' 131k tiles.
+    sm_count = get_device_sm_count(torch.device("cuda"))
+    if sm_count < 40:
+        pytest.skip("Requires at least 40 SMs for makespan separation check")
+    q_lens, kv_lens = [1, 512], [131072, 16384]
+    metadata = _metadata(q_lens, kv_lens, page_size=None)
+    wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+        _workspace(), "NHD", backend="fa3"
+    )
+    wrapper.plan(
+        **metadata,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=128,
+        causal=True,
+        q_data_type=torch.bfloat16,
+    )
+    plan_info = list(wrapper._plan_info)
+    kv_len_off = plan_info[4]
+    work_indptr_off = plan_info[6]
+    buf = wrapper._int_workspace_buffer
+    work_indptr = (
+        buf[work_indptr_off : work_indptr_off + (sm_count + 1) * 4]
+        .view(torch.int32)
+        .cpu()
+        .tolist()
+    )
+    total_works = work_indptr[-1]
+    kv_plan = (
+        buf[kv_len_off : kv_len_off + total_works * 4].view(torch.int32).cpu().tolist()
+    )
+    per_sm_kv = [
+        sum(kv_plan[work_indptr[s] : work_indptr[s + 1]]) for s in range(sm_count)
+    ]
+    assert max(per_sm_kv) == 131072
+    heavy_sms = [
+        work_indptr[s + 1] - work_indptr[s]
+        for s in range(sm_count)
+        if 131072 in kv_plan[work_indptr[s] : work_indptr[s + 1]]
+    ]
+    assert len(heavy_sms) == 8
+    assert all(count == 1 for count in heavy_sms)

@@ -1178,9 +1178,12 @@ inline cudaError_t PrefillSM90Plan(void* float_buffer, size_t float_workspace_si
         const int64_t est_tiles_128 = est_total_tiles(128);
         const int64_t est_tiles_64 = est_total_tiles(64);
         const int64_t works_64 = tiles_per_head(group_size, 64);
+        // Each CTA_Q=64 wave computes half the Q rows (~0.55x of a CTA_Q=128 wave).
+        // Split to CTA_Q=64 whenever 11 * waves(64) <= 20 * waves(128)
+        // (e.g. 1->1, 2->3, 3->5, 4->7 waves).
         if (est_tiles_64 > 0 &&
-            ceil_div(est_tiles_64, int64_t(num_sm90_ctas)) <=
-                ceil_div(est_tiles_128, int64_t(num_sm90_ctas)) &&
+            ceil_div(est_tiles_64, int64_t(num_sm90_ctas)) * 11 <=
+                ceil_div(est_tiles_128, int64_t(num_sm90_ctas)) * 20 &&
             fits_persistent_schedule(works_64, num_kv_heads)) {
           packed_tile_q = 64;
           packed_works = works_64;
@@ -1208,24 +1211,39 @@ inline cudaError_t PrefillSM90Plan(void* float_buffer, size_t float_workspace_si
       cta_head_indices(num_sm90_ctas, std::vector<IdType>()),
       cta_batch_indices(num_sm90_ctas, std::vector<IdType>());
 
-  for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
-    for (auto& [i, qo_len, kv_len] : idx_qo_kv_len_vec) {
-      int num_qo_tiles = ceil_div(qo_len * rows_per_token, cta_tile_q);
-      for (int qo_tile_idx = num_qo_tiles - 1; qo_tile_idx >= 0; --qo_tile_idx) {
-        auto [cta_idx, accum_cost] = cta_cost_heap.pop();
-        int effective_kv_len = causal
-                                   ? packed_causal_kv_end(qo_len, kv_len, qo_tile_idx, cta_tile_q,
-                                                          num_qo_tiles, rows_per_token)
-                                   : kv_len;
-        cta_cost_heap.insert({cta_idx, accum_cost + cost_function(cta_tile_q, effective_kv_len)});
-        cta_qo_tile_indices[cta_idx].push_back(qo_tile_idx);
-        cta_qo_indptr[cta_idx].push_back(qo_indptr_h[i]);
-        cta_qo_len[cta_idx].push_back(qo_len);
-        cta_kv_indptr[cta_idx].push_back(kv_indptr_h[i]);
-        cta_kv_len[cta_idx].push_back(kv_len);
-        cta_head_indices[cta_idx].push_back(head_idx);
-        cta_batch_indices[cta_idx].push_back(i);
-      }
+  struct TileWork {
+    int effective_kv_len;
+    IdType req_idx;
+    int qo_len;
+    int kv_len;
+    int qo_tile_idx;
+  };
+  std::vector<TileWork> tile_works;
+  tile_works.reserve(static_cast<size_t>(max_num_works_per_head));
+  for (auto& [i, qo_len, kv_len] : idx_qo_kv_len_vec) {
+    int num_qo_tiles = ceil_div(int64_t(qo_len) * rows_per_token, cta_tile_q);
+    for (int qo_tile_idx = num_qo_tiles - 1; qo_tile_idx >= 0; --qo_tile_idx) {
+      int effective_kv_len = causal ? packed_causal_kv_end(qo_len, kv_len, qo_tile_idx, cta_tile_q,
+                                                           num_qo_tiles, rows_per_token)
+                                    : kv_len;
+      tile_works.push_back({effective_kv_len, static_cast<IdType>(i), qo_len, kv_len, qo_tile_idx});
+    }
+  }
+  std::stable_sort(tile_works.begin(), tile_works.end(), [](const TileWork& a, const TileWork& b) {
+    return a.effective_kv_len > b.effective_kv_len;
+  });
+  for (const auto& w : tile_works) {
+    float tile_cost = cost_function(cta_tile_q, w.effective_kv_len);
+    for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
+      auto [cta_idx, accum_cost] = cta_cost_heap.pop();
+      cta_cost_heap.insert({cta_idx, accum_cost + tile_cost});
+      cta_qo_tile_indices[cta_idx].push_back(w.qo_tile_idx);
+      cta_qo_indptr[cta_idx].push_back(qo_indptr_h[w.req_idx]);
+      cta_qo_len[cta_idx].push_back(w.qo_len);
+      cta_kv_indptr[cta_idx].push_back(kv_indptr_h[w.req_idx]);
+      cta_kv_len[cta_idx].push_back(w.kv_len);
+      cta_head_indices[cta_idx].push_back(head_idx);
+      cta_batch_indices[cta_idx].push_back(w.req_idx);
     }
   }
 

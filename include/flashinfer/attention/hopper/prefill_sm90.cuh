@@ -617,7 +617,7 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params& params, bool enable_p
           Traits, LEFT_SLIDING_WINDOW, CAUSAL, SAME_SCHEDULE_FOR_ALL_HEADS, Params,
           MULTIITEMSCORING, decltype(pack_gqa)::value>(params, stream);
     };
-    constexpr int CTA_KV = HEAD_DIM_VO == 256 ? 32 : 96;
+    constexpr int CTA_KV = HEAD_DIM_VO == 256 ? 64 : 96;
     if constexpr (!SAME_SCHEDULE_FOR_ALL_HEADS && SupportsPackGQA<AttentionVariant>::value) {
       if (params.pack_gqa) {
         if (params.cta_tile_q == 64) {
