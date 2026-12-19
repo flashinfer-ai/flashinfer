@@ -6,6 +6,11 @@ many short ones is read by one CTA per head and sets the duration of the call. T
 of N short requests, with and without one long request, at ``split_kv_headroom`` 0 and S, under the CUDA-graph planner
 (the grid of a graph of N rows, as a serving engine replays it) and without it.
 
+Times are medians of ``bench_gpu_time(..., enable_cupti=True)``: the GPU time of one ``run()`` from the start of its
+first kernel to the end of its last (the attention kernel and, for a split plan, the merge kernel), with the L2 cache
+flushed before each run. ``plan()``, JIT compilation and host launch time are not timed. CUPTI timing needs
+``pip install -U cupti-python`` on CUDA 13+; without it ``bench_gpu_time`` falls back to CUDA events.
+
 usage: python benchmarks/bench_decode_split_kv_headroom.py [--headroom 8] [--cuda-graph-planner 1]
 """
 
@@ -73,7 +78,7 @@ def time_run(kv_lens, num_kv_heads, num_qo_heads, headroom, cuda_graph_planner):
         split_kv_headroom=headroom,
     )
     info = wrapper._plan_info
-    ms = np.median(bench_gpu_time(lambda: wrapper.run(q, kv_data)))
+    ms = np.median(bench_gpu_time(lambda: wrapper.run(q, kv_data), enable_cupti=True))
     return ms * 1e3, int(info[0]), bool(info[14])
 
 
@@ -85,7 +90,7 @@ def main():
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     print(
         f"# {torch.cuda.get_device_name(0)}, {sms} SMs, bf16, page_size {PAGE_SIZE}, head_dim {HEAD_DIM}, "
-        f"cuda-graph planner {bool(args.cuda_graph_planner)}; times are medians of bench_gpu_time (cold L2), us"
+        f"cuda-graph planner {bool(args.cuda_graph_planner)}; times are medians of bench_gpu_time(enable_cupti=True) with a cold L2, us"
     )
     print(
         "| heads (qo/kv) | rows | batch | headroom 0: us (grid, split) | headroom %d: us (grid, split) | change |"

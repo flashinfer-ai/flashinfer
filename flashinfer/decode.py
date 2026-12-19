@@ -126,8 +126,11 @@ def _check_split_kv_headroom(split_kv_headroom: Any, wrapper: Any) -> None:
         raise TypeError(
             f"split_kv_headroom must be an int, got {type(split_kv_headroom).__name__}"
         )
-    if split_kv_headroom < 0:
-        raise ValueError(f"split_kv_headroom must be >= 0, got {split_kv_headroom}")
+    # The planner keeps the raised budget in 32 bits; a larger value would wrap around.
+    if not 0 <= split_kv_headroom < 2**31:
+        raise ValueError(
+            f"split_kv_headroom must be in [0, 2**31), got {split_kv_headroom}"
+        )
     if split_kv_headroom == 0:
         return
     if getattr(wrapper, "_batch_invariant", None) is not None:
@@ -2009,6 +2012,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         disable_split_kv: bool = False,
         q_len_per_req: int = 1,
         is_causal: Optional[bool] = None,
+        *,
         split_kv_headroom: int = 0,
     ) -> Tuple[int, int]:
         r"""Return the caller-owned workspace size required by :meth:`plan`.
@@ -2101,8 +2105,10 @@ class BatchDecodeWithPagedKVCacheWrapper:
             num_query_tiles + S)``: up to ``S`` extra chunks go to the longest requests. The budget depends
             only on the number of query tiles, so the grid of a CUDA graph stays the same across plans;
             keep the value the same for all plans of one graph. Ignored when ``fixed_split_size`` is set or
-            ``disable_split_kv`` is ``True``, and by backends other than ``fa2``; CUDA-core decode and
-            ``batch_invariant=True`` raise ``ValueError`` when it is not ``0``. Defaults to ``0``. Pass the
+            ``disable_split_kv`` is ``True``, and wherever another kernel serves the plan (a backend other than
+            ``fa2``, including the one ``"auto"`` resolves to, or the XQA path for ``q_len_per_req > 1``); it
+            does not change which kernel is chosen. CUDA-core decode and ``batch_invariant=True`` raise
+            ``ValueError`` when it is not ``0``. Defaults to ``0``. Pass the
             same value as to :meth:`plan`.
 
         Returns
@@ -2467,8 +2473,10 @@ class BatchDecodeWithPagedKVCacheWrapper:
             num_query_tiles + S)``: up to ``S`` extra chunks go to the longest requests. The budget depends
             only on the number of query tiles, so the grid of a CUDA graph stays the same across plans;
             keep the value the same for all plans of one graph. Ignored when ``fixed_split_size`` is set or
-            ``disable_split_kv`` is ``True``, and by backends other than ``fa2``; CUDA-core decode and
-            ``batch_invariant=True`` raise ``ValueError`` when it is not ``0``. Defaults to ``0``, which plans
+            ``disable_split_kv`` is ``True``, and wherever another kernel serves the plan (a backend other than
+            ``fa2``, including the one ``"auto"`` resolves to, or the XQA path for ``q_len_per_req > 1``); it
+            does not change which kernel is chosen. CUDA-core decode and ``batch_invariant=True`` raise
+            ``ValueError`` when it is not ``0``. Defaults to ``0``, which plans
             exactly as without it.
         q_len_per_req : int
             The number of query tokens per request. Defaults to ``1``. This
@@ -6194,6 +6202,7 @@ def fast_decode_plan(
     disable_split_kv: bool = False,
     q_len_per_req: int = 1,
     global_override_indptr_cpu: Optional[torch.Tensor] = None,
+    *,
     split_kv_headroom: int = 0,
 ) -> None:
     """

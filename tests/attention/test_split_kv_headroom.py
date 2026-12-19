@@ -268,10 +268,11 @@ def test_headroom_rejected():
     tensor_core = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
         _workspace(), "NHD", use_tensor_cores=True
     )
-    with pytest.raises(ValueError):
-        tensor_core.plan(
-            *_plan_args(problem, num_qo_heads, num_kv_heads), split_kv_headroom=-1
-        )
+    for bad in (-1, 2**31):
+        with pytest.raises(ValueError):
+            tensor_core.plan(
+                *_plan_args(problem, num_qo_heads, num_kv_heads), split_kv_headroom=bad
+            )
     with pytest.raises(TypeError):
         tensor_core.plan(
             *_plan_args(problem, num_qo_heads, num_kv_heads), split_kv_headroom=8.0
