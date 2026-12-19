@@ -2,6 +2,8 @@
 #include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+
+#include <limits>
 #ifdef FLASHINFER_ENABLE_BF16
 #include <cuda_bf16.h>
 #endif
