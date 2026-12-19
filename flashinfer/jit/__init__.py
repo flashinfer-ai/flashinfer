@@ -178,6 +178,9 @@ from .flash_kda import (
 from .flash_kda import (
     load_flash_kda_m128_n16_module as load_flash_kda_m128_n16_module,
 )
+from .kda_replayssm_spec_fold import (
+    gen_kda_replayssm_spec_fold_sm103_module as gen_kda_replayssm_spec_fold_sm103_module,
+)
 from .blackwell_msa import BLACKWELL_MSA_VARIANTS as BLACKWELL_MSA_VARIANTS
 from .blackwell_msa import (
     BLACKWELL_MSA_VARIANTS_BY_TARGET as BLACKWELL_MSA_VARIANTS_BY_TARGET,
