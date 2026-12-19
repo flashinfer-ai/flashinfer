@@ -28,7 +28,12 @@ from filelock import FileLock
 
 from ..compilation_context import CompilationContext
 from . import env as jit_env
-from .cpp_ext import generate_ninja_build_for_op, get_nvcc_parallelism_flags, run_ninja
+from .cpp_ext import (
+    generate_ninja_build_for_op,
+    get_nvcc_parallelism_flags,
+    is_cuda_version_at_least,
+    run_ninja,
+)
 from .utils import write_if_different
 
 os.makedirs(jit_env.FLASHINFER_WORKSPACE_DIR, exist_ok=True)
@@ -824,7 +829,11 @@ def gen_jit_spec(
     cuda_cflags = [
         *get_nvcc_parallelism_flags(),
         "-Xfatbin=-compress-all",  # Ensure all device binaries are compressed
-        "--compress-mode=size",
+    ]
+    if is_cuda_version_at_least("12.8"):
+        # --compress-mode=size was added in CUDA 12.8.
+        cuda_cflags.append("--compress-mode=size")
+    cuda_cflags += [
         "-DFLASHINFER_ENABLE_F16",
         "-DFLASHINFER_ENABLE_BF16",
         "-DFLASHINFER_ENABLE_FP8_E4M3",

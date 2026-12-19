@@ -21,6 +21,7 @@ import functools
 import os
 import platform
 import logging
+from typing import Callable, Optional
 
 import torch
 
@@ -333,18 +334,25 @@ class CompilationContext:
         self,
         supported_major_versions: list[int] = None,
         map_sm107_to_100f: bool = False,
+        arch_filter: Optional[Callable[[int, str], bool]] = None,
     ) -> list[str]:
+        supported_cuda_archs = self.TARGET_CUDA_ARCHS
         if supported_major_versions:
             supported_cuda_archs = [
                 major_minor_tuple
-                for major_minor_tuple in self.TARGET_CUDA_ARCHS
+                for major_minor_tuple in supported_cuda_archs
                 if major_minor_tuple[0] in supported_major_versions
             ]
-        else:
-            supported_cuda_archs = self.TARGET_CUDA_ARCHS
+        if arch_filter is not None:
+            supported_cuda_archs = [
+                major_minor_tuple
+                for major_minor_tuple in supported_cuda_archs
+                if arch_filter(major_minor_tuple[0], major_minor_tuple[1])
+            ]
         if len(supported_cuda_archs) == 0:
             raise RuntimeError(
-                f"No supported CUDA architectures found for major versions {supported_major_versions}."
+                "No supported CUDA architectures found for major versions "
+                f"{supported_major_versions} and arch filter {arch_filter!r}."
             )
 
         # SM107 (Rubin) falls back to the sm100f family target only while the

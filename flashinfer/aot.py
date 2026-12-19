@@ -243,6 +243,7 @@ from .jit.quantization import gen_quantization_module
 from .jit.q_token_kv_block_sparse_metadata import (
     gen_prims_ts_q_token_kv_block_sparse_metadata_module,
 )
+from .jit.qsa_native import gen_qsa_native_module, qsa_native_arch_supported
 from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
 from .jit.rope import gen_rope_module
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
@@ -710,6 +711,17 @@ def _gen_cake_tinygemm2_aot_specs(sm_capabilities: dict) -> List[JitSpec]:
     return specs
 
 
+def _gen_qsa_aot_specs(sm_capabilities: dict) -> List[JitSpec]:
+    specs: List[JitSpec] = []
+    if any(
+        sm_capabilities.get(key, False) for key in ("sm80", "sm90", "sm120", "sm121")
+    ):
+        specs.append(gen_qsa_sparse_paged_module())
+    if sm_capabilities.get("qsa_native", False):
+        specs.append(gen_qsa_native_module())
+    return specs
+
+
 def _gen_blackwell_bf16_bmm_aot_specs(sm_capabilities: dict) -> List[JitSpec]:
     targets: List[BlackwellBf16BmmTarget] = []
     if sm_capabilities.get("sm100a_exact", False):
@@ -859,10 +871,10 @@ def gen_all_modules(
         jit_specs.append(gen_mhc_pre_glm_module())
     if has_sm120 or has_sm121:
         jit_specs.append(gen_nvfp4_attention_sm120_module())
-    # QSA sparse paged attention: one build (SM80 instructions) over the 8.x, 9.x and 12.x
-    # targets.
-    if has_sm80 or has_sm90 or has_sm120 or has_sm121:
-        jit_specs.append(gen_qsa_sparse_paged_module())
+    # QSA sparse paged attention: the default build targets the capabilities its
+    # kernel serves; the native build covers the capabilities
+    # qsa_native_arch_supported accepts (7.5 through 9.x).
+    jit_specs.extend(_gen_qsa_aot_specs(sm_capabilities))
     # PrimTS QToken-KV-block-sparse C++ metadata kernel (SM100/SM103/SM107).
     if has_sm100 or has_sm103 or has_sm107:
         jit_specs.append(gen_prims_ts_q_token_kv_block_sparse_metadata_module())
@@ -1870,7 +1882,13 @@ def detect_sm_capabilities():
             for major, _ in compilation_context.TARGET_CUDA_ARCHS
         ),
         "sm80": has_any_sm8x and cuda_version >= Version("11.0"),
-        # Keep the existing CUDA >= 12.8 floor for Lowp AOT builds.
+        # qsa_native includes cuda_fp8.h, which requires CUDA >= 11.8.
+        # gen_jit_spec only enables --compress-mode=size on CUDA >= 12.8.
+        "qsa_native": any(
+            qsa_native_arch_supported(major, minor)
+            for major, minor in compilation_context.TARGET_CUDA_ARCHS
+        )
+        and cuda_version >= Version("11.8"),
         "sm89": has_sm("compute_89", "12.8"),
         "sm90": has_sm("compute_90", "12.3"),
         "sm90a_exact": (9, "0a") in compilation_context.TARGET_CUDA_ARCHS
