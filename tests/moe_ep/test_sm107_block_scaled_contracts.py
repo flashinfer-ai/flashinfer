@@ -1041,7 +1041,12 @@ def test_die_aware_on_fits_the_cluster_tiles_to_the_dies_halves():
     """ "on" halves every expert's rows: at hidden 1536 the dies' halves (768
     rows) are no whole number of (4, 1)'s 512-row cluster tiles, so the
     workspace takes (2, 1)'s 256-row tiles; where (4, 1) fits, and for
-    "expert_half" (whole experts per die), the cluster stays."""
+    "expert_half" (whole experts per die), the cluster stays. The config
+    refuses (4, 1) there, so tuning drops that candidate before allocating."""
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.autotune import (
+        is_valid_sm107,
+    )
+
     for die_aware, hidden, cluster in (
         ("on", 1024, (4, 1)),
         ("on", 1536, (2, 1)),
@@ -1049,6 +1054,12 @@ def test_die_aware_on_fits_the_cluster_tiles_to_the_dies_halves():
     ):
         cfg = _die_aware_workspace_config(die_aware, hidden)
         assert cfg.cluster_shape_mn == cluster, (die_aware, hidden)
+    with pytest.raises(ValueError, match="whole cluster tiles"):
+        dataclasses.replace(cfg, die_aware="on")
+    assert not is_valid_sm107(
+        {"cluster_shape_mn": (4, 1)},
+        dataclasses.replace(cfg, die_aware="on", cluster_shape_mn=(2, 1)),
+    )
 
 
 def test_die_aware_checks_the_schedule_tuple_first():

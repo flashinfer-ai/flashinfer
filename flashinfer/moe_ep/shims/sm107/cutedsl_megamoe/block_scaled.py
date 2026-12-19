@@ -515,6 +515,20 @@ class Sm107BlockScaledMoeConfig:
             raise ValueError(
                 "die_aware requires GenPhase with schedule_policy 'decode'."
             )
+        if self.die_aware == "on":
+            # Each die's half of every expert's weight rows must be whole
+            # cluster tiles (128 rows per CTA), so that no tile straddles the
+            # dies and each die computes exactly the half in its own memory.
+            tile_rows = 128 * self.cluster_shape_mn[0]
+            fc1_half = fc1_rows_per_intermediate(self.activation) * self.intermediate
+            fc1_half //= 2
+            if fc1_half % tile_rows or (self.hidden // 2) % tile_rows:
+                raise ValueError(
+                    f"die_aware 'on' needs each die's half of the weight rows "
+                    f"(FC1 {fc1_half}, FC2 {self.hidden // 2}) to be whole "
+                    f"cluster tiles ({tile_rows} rows at cluster "
+                    f"{tuple(self.cluster_shape_mn)})."
+                )
         if hint is not None:
             if mode == "decode":
                 if type(hint) is not int or not 0 <= hint < 65536:
