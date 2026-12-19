@@ -58,10 +58,16 @@ class Sm100NemotronMegaMoEMxfp8Kernel(Sm100ClampedRelu2Mxfp8Fc12Kernel):
         *,
         max_tokens_per_rank: int,
         hardware_tanh: bool,
+        local_experts: int,
         hidden: int = 768,
         intermediate: int = 4096,
     ) -> None:
-        super().__init__(group_hint, hidden=hidden, intermediate=intermediate)
+        super().__init__(
+            group_hint,
+            local_experts=local_experts,
+            hidden=hidden,
+            intermediate=intermediate,
+        )
         self.hardware_tanh = hardware_tanh
         self.detached_tail = True
         self.combine_format = CombineFormat.parse("bf16")
@@ -74,7 +80,7 @@ class Sm100NemotronMegaMoEMxfp8Kernel(Sm100ClampedRelu2Mxfp8Fc12Kernel):
         self.num_topk = 10
         self.max_tokens_per_rank = max_tokens_per_rank
         self.hidden = self.hidden_bytes = hidden
-        self.num_experts_per_rank = self.num_total_experts = 128
+        self.num_experts_per_rank = self.num_total_experts = local_experts
         self.intermediate_gateup = self.intermediate_downproj = intermediate
         self.sf_uint32_per_token = hidden // 128
         # Non-swap-AB readiness counters count M-axis token tiles.
@@ -718,14 +724,15 @@ def _route_mask(
     LocalIds,
     LocalProbs,
     N: tl.constexpr,
-    RANK: tl.constexpr,
+    offset,
+    LOCAL_EXPERTS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     expert = tl.load(Ids + i, i < N, other=-1)
-    owned = (expert >= RANK * 128) & (expert < (RANK + 1) * 128)
+    owned = (expert >= offset) & (expert < (offset + LOCAL_EXPERTS))
     p = tl.load(Probs + i, (i < N) & owned, other=0.0)
-    tl.store(LocalIds + i, tl.where(owned, expert - RANK * 128, -1), i < N)
+    tl.store(LocalIds + i, tl.where(owned, expert - offset, -1), i < N)
     tl.store(LocalProbs + i, p, i < N)
 
 
@@ -746,9 +753,9 @@ def _weighted_partial(
     tl.store(Output + row * H + h, acc, h < H)
 
 
-def route_mask(ids, probs, local_ids, local_probs, rank):
+def route_mask(ids, probs, local_ids, local_probs, offset, local_experts):
     _route_mask[(triton.cdiv(ids.numel(), 256),)](
-        ids, probs, local_ids, local_probs, ids.numel(), rank, 256
+        ids, probs, local_ids, local_probs, ids.numel(), offset, local_experts, 256
     )
 
 
