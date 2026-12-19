@@ -2373,7 +2373,8 @@ def _qsa_sparse_paged_attention_default(
     k_scale: Optional[float] = None,
     v_scale: Optional[float] = None,
     *,
-    output_gate: torch.Tensor,
+    output_gate: Optional[torch.Tensor],
+    seq_lens: Optional[torch.Tensor] = None,
     k_sf: Optional[torch.Tensor] = None,
     v_sf: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
@@ -2437,7 +2438,7 @@ def _qsa_sparse_paged_attention_default(
     _qsa_check(
         logical_indices.ndim == 2
         and logical_indices.shape[0] == num_rows
-        and logical_indices.shape[1] >= 2
+        and logical_indices.shape[1] >= (1 if seq_lens is not None else 2)
         and logical_indices.dtype == torch.int32
         and logical_indices.stride(1) == 1,
         "logical_indices must be int32 [rows, selection_width + 1] with a contiguous last dim",
@@ -2460,12 +2461,22 @@ def _qsa_sparse_paged_attention_default(
     _qsa_check(
         k_scale is not None and v_scale is not None, "k_scale and v_scale are required"
     )
-    _qsa_check(
-        output_gate.shape == q.shape
-        and output_gate.dtype == torch.bfloat16
-        and output_gate.is_contiguous(),
-        "output_gate must be contiguous bfloat16 with the shape of q",
-    )
+    if seq_lens is not None:
+        _qsa_check(
+            seq_lens.shape == (num_rows,)
+            and seq_lens.dtype == torch.int32
+            and seq_lens.is_contiguous()
+            and seq_lens.device == device,
+            "seq_lens must be contiguous int32 [rows] on the query device",
+        )
+    if output_gate is not None:
+        _qsa_check(
+            output_gate.shape == q.shape
+            and output_gate.dtype == torch.bfloat16
+            and output_gate.is_contiguous(),
+            "output_gate must be contiguous bfloat16 with the shape of q",
+        )
+        _qsa_check_aligned(output_gate, "output_gate", 16, output_gate.stride())
     if out is None:
         out = torch.empty_like(q)
     _qsa_check(
@@ -2488,19 +2499,35 @@ def _qsa_sparse_paged_attention_default(
         sf_stride = k_sf.stride()
         _qsa_check_aligned(k_sf, "k_sf", 16, sf_stride)
         _qsa_check_aligned(v_sf, "v_sf", 16, sf_stride)
-    _qsa_check_aligned(output_gate, "output_gate", 16, output_gate.stride())
     _qsa_check_aligned(out, "out", 16, out.stride())
     if num_rows == 0:
         return out
 
-    num_tiles = math.ceil((logical_indices.shape[1] - 1) / tile_tokens)
+    width = logical_indices.shape[1] - int(seq_lens is None)
+    num_tiles = math.ceil(width / tile_tokens)
+    resident = _qsa_resident_ctas(device.index, kv_format)
     num_splits = _qsa_num_splits(
         num_rows,
         num_kv_heads,
         num_tiles,
         kv_format,
-        _qsa_resident_ctas(device.index, kv_format),
+        resident,
     )
+    # Page-size-one slot maps, 512 four-token blocks plus up to three
+    # tail tokens. Balance the partial last wave for the 12:1 QSA group.
+    if (
+        nvfp4
+        and seq_lens is not None
+        and output_gate is None
+        and page_size == 1
+        and num_qo_heads == 12 * num_kv_heads
+        and width == 2051
+        and resident[0] == 110
+    ):
+        # 33 tiles: at eight independent rows, 11 splits give exactly
+        # three tiles per CTA and a smaller merge than 27 uneven splits.
+        work = num_rows * num_kv_heads
+        num_splits = {8: 11, 128: 5, 256: 3}.get(work, num_splits)
     get_qsa_sparse_paged_module().run(
         q,
         k_cache,
@@ -2511,6 +2538,7 @@ def _qsa_sparse_paged_attention_default(
         block_table,
         token_to_req,
         output_gate,
+        seq_lens,
         out,
         float(k_scale) * math.log2(math.e) / math.sqrt(head_dim),
         float(v_scale),
@@ -2754,7 +2782,8 @@ def qsa_sparse_paged_attention(
     k_scale: Optional[float] = None,
     v_scale: Optional[float] = None,
     *,
-    output_gate: torch.Tensor,
+    output_gate: Optional[torch.Tensor],
+    seq_lens: Optional[torch.Tensor] = None,
     k_sf: Optional[torch.Tensor] = None,
     v_sf: Optional[torch.Tensor] = None,
     backend: str = "auto",
@@ -2792,10 +2821,16 @@ def qsa_sparse_paged_attention(
     k_scale, v_scale : float
         Global (NVFP4) or per-tensor (FP8) dequantization scales of K and V; required for those
         caches and ignored for BF16.
-    output_gate : torch.Tensor
+    seq_lens : Optional[torch.Tensor]
+        Contiguous int32 [rows] logical sequence lengths, one per query. When supplied,
+        logical_indices contains only token indices, without a trailing count. All columns
+        are scanned and indices outside [0, seq_lens[row]) are skipped. Uses the default
+        backend. This lets callers pass their token selections without repacking them.
+    output_gate : torch.Tensor or None
         Contiguous BF16 gate with the shape of ``q``; the output is
         ``bf16(attention) * sigmoid(output_gate)``, with the attention rounded to BF16 before
-        the FP32 gate.
+        the FP32 gate. Pass None for ungated BF16 attention when the caller applies
+        the gate separately. This uses the default backend.
     k_sf, v_sf : Optional[torch.Tensor]
         NVFP4 only: E4M3 block scales ``[num_blocks, page_size, num_kv_heads, 16]``, one per 16
         dims. Data and scales use the layout that
@@ -2858,6 +2893,12 @@ def qsa_sparse_paged_attention(
     torch.Tensor
         ``out`` when given, otherwise a new tensor.
     """
+    if output_gate is None or seq_lens is not None:
+        if backend not in ("auto", "default"):
+            raise ValueError(
+                "ungated or length-masked QSA requires the default backend"
+            )
+        backend = "default"
     automatic = backend == "auto"
     if automatic:
         reason = _qsa_specialized_unservable_reason(
@@ -2942,6 +2983,7 @@ def qsa_sparse_paged_attention(
         out,
         k_scale,
         v_scale,
+        seq_lens=seq_lens,
         output_gate=output_gate,
         k_sf=k_sf,
         v_sf=v_sf,

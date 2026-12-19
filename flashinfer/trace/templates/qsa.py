@@ -101,7 +101,10 @@ _qsa_sparse_paged_attention_nvfp4_trace = TraceTemplate(
         "use_prefill_config": Scalar("bool"),
         "k_scale": Scalar("float32", optional=True),
         "v_scale": Scalar("float32", optional=True),
-        "output_gate": Tensor(["num_rows", "num_qo_heads", "head_dim"]),
+        "seq_lens": Tensor(["num_rows"], dtype="int32", optional=True),
+        "output_gate": Tensor(
+            ["num_rows", "num_qo_heads", "head_dim"], dtype="bfloat16", optional=True
+        ),
         "k_sf": Tensor(
             ["num_blocks", "page_size", "num_kv_heads", "num_scales"], optional=True
         ),

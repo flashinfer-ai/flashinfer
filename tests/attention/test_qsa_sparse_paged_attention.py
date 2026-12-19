@@ -346,3 +346,106 @@ def test_rejects_invalid_inputs():
     ):
         with pytest.raises(ValueError):
             qsa_sparse_paged_attention(**{**args, **change}, backend="default")
+
+
+@pytest.mark.parametrize("kv_dtype", FORMATS)
+@pytest.mark.parametrize("rows", [1, 512])
+def test_ungated_paged_attention(rows, kv_dtype):
+    # Identity sigmoid tests both the split merge and the direct store against
+    # the gated implementation, which is independently checked in FP64 above.
+    q, cache, selection, gate = _inputs(rows, 24, 2, "NHD", 42, kv_dtype)
+    expected = _run(q, cache, selection, gate.fill_(float("inf")))
+    actual = _run(q, cache, selection, None)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kv_dtype", FORMATS)
+def test_direct_slot_table_with_logical_lengths(kv_dtype):
+    q, cache, selection, gate = _inputs(8, 24, 2, "NHD", 3, kv_dtype)
+    data, sf, scales, _ = cache
+    table, req, counted = selection
+    offsets = torch.arange(PAGE_SIZE, dtype=torch.int32, device=q.device)
+    slots = (table.unsqueeze(-1) * PAGE_SIZE + offsets).flatten(1)
+    lengths = torch.tensor(
+        [1000, 0, 6, 30, 10, 4096, 1, 237], dtype=torch.int32, device=q.device
+    )
+    positions = counted[:, :-1]
+    masked = counted.clone()
+    masked[:, :-1].masked_fill_(positions >= lengths[:, None], -1)
+    expected = _run(q, cache, (table, req, masked), gate.fill_(float("inf")))
+
+    def pages(t):
+        return t.flatten(0, 1).unsqueeze(1) if t is not None else None
+
+    actual = qsa_sparse_paged_attention(
+        q,
+        pages(data[0]),
+        pages(data[1]),
+        positions,
+        slots,
+        req,
+        False,
+        k_scale=scales[0],
+        v_scale=scales[1],
+        k_sf=pages(sf[0]),
+        v_sf=pages(sf[1]),
+        seq_lens=lengths,
+        output_gate=None,
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [8, 128, 256])
+def test_slot_table_nvfp4_graph_replay(rows):
+    q, cache, selection, _ = _inputs(rows, 12, 1, "NHD", 9)
+    data, sf, scales, _ = cache
+    table, req, counted = selection
+    offsets = torch.arange(PAGE_SIZE, dtype=torch.int32, device=q.device)
+    slots = (table.unsqueeze(-1) * PAGE_SIZE + offsets).flatten(1)
+    positions = counted[:, :-1]
+    lengths = torch.full_like(req, 129)
+    k, v, ks, vs = (t.flatten(0, 1).unsqueeze(1) for t in (*data, *sf))
+
+    def run():
+        return qsa_sparse_paged_attention(
+            q,
+            k,
+            v,
+            positions,
+            slots,
+            req,
+            False,
+            k_scale=scales[0],
+            v_scale=scales[1],
+            k_sf=ks,
+            v_sf=vs,
+            seq_lens=lengths,
+            output_gate=None,
+        )
+
+    before = run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run()
+    lengths.zero_()
+    graph.replay()
+    assert not actual.count_nonzero().item()
+    lengths.fill_(129)
+    graph.replay()
+    torch.testing.assert_close(actual, before, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="seq_lens"):
+        qsa_sparse_paged_attention(
+            q,
+            k,
+            v,
+            positions,
+            slots,
+            req,
+            False,
+            k_scale=scales[0],
+            v_scale=scales[1],
+            k_sf=ks,
+            v_sf=vs,
+            seq_lens=lengths[:-1],
+            output_gate=None,
+        )

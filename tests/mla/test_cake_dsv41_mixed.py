@@ -429,6 +429,22 @@ def test_plan_splits_matches_the_fitted_sweep_table() -> None:
         assert plan == expected, (tokens, heads, topk, extra_topk, sms, unified)
 
 
+@pytest.mark.parametrize("heads", [8, 16])
+def test_mixed_128_row_tail_on_110_sms(heads):
+    plan = functools.partial(
+        cake_sparse_mla_sm120_dsv41_mixed_plan_splits,
+        num_tokens=128,
+        num_heads=heads,
+        topk=128,
+        extra_topk=512,
+        num_sms=110,
+        geometry=_FITTED_GEOMETRY,
+    )
+    assert plan(ragged=True) == (4, 3)
+    assert plan(ragged=False) == (1, 10)
+    assert plan(ragged=True, max_splits=1) == (1, 10)
+
+
 def test_plan_splits_rules() -> None:
     plan = functools.partial(
         cake_sparse_mla_sm120_dsv41_mixed_plan_splits, geometry=_FITTED_GEOMETRY

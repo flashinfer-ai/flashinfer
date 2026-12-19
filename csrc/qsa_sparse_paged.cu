@@ -40,8 +40,9 @@ cudaError_t dispatch_format(int64_t kv_format, Fn&& fn) {
 void QsaSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorView v_data,
                                 Optional<TensorView> k_sf, Optional<TensorView> v_sf,
                                 TensorView indices, TensorView block_table, TensorView token_to_req,
-                                TensorView gate, TensorView out, double score_scale,
-                                double output_scale, int64_t kv_format, int64_t num_splits) {
+                                Optional<TensorView> gate, Optional<TensorView> seq_lens,
+                                TensorView out, double score_scale, double output_scale,
+                                int64_t kv_format, int64_t num_splits) {
   qsa_sparse_paged::Params p;
   const int64_t element_bytes = get_element_size(k_data);
   p.q = static_cast<const nv_bfloat16*>(q.data_ptr());
@@ -52,7 +53,7 @@ void QsaSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorView v_da
   p.indices = static_cast<const int32_t*>(indices.data_ptr());
   p.block_table = static_cast<const int32_t*>(block_table.data_ptr());
   p.token_to_req = static_cast<const int32_t*>(token_to_req.data_ptr());
-  p.gate = static_cast<const nv_bfloat16*>(gate.data_ptr());
+  p.gate = gate.has_value() ? static_cast<const nv_bfloat16*>(gate.value().data_ptr()) : nullptr;
   p.out = static_cast<nv_bfloat16*>(out.data_ptr());
   p.q_stride_row = q.strides()[0];
   p.q_stride_head = q.strides()[1];
@@ -77,7 +78,9 @@ void QsaSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorView v_da
   p.page_size = k_data.size(1);
   p.num_requests = block_table.size(0);
   p.table_width = block_table.size(1);
-  p.topk = indices.size(1) - 1;
+  p.seq_lens =
+      seq_lens.has_value() ? static_cast<const int32_t*>(seq_lens.value().data_ptr()) : nullptr;
+  p.topk = indices.size(1) - (p.seq_lens ? 0 : 1);
   p.num_splits = static_cast<int32_t>(num_splits);
 
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
