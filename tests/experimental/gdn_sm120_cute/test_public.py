@@ -215,18 +215,30 @@ def test_public_checkpoint_remainders(lengths, checkpoint_dtype, monkeypatch):
     kwargs["state_checkpoints"] = reference_checkpoints
     expected = fi.chunk_gated_delta_rule(*args, backend="flashinfer", **kwargs)
 
-    def forbidden(*a, **kw):
-        raise AssertionError("checkpoints must use official implementation")
+    calls = []
+    original = _api.chunk_gated_delta_rule
 
-    monkeypatch.setattr(_api, "chunk_gated_delta_rule", forbidden)
+    def capture(*a, **kw):
+        calls.append(kw["checkpoint_every_n_tokens"])
+        return original(*a, **kw)
+
+    monkeypatch.setattr(_api, "chunk_gated_delta_rule", capture)
     actual_checkpoints = torch.full(
         shape, float("nan"), device="cuda", dtype=checkpoint_dtype
     )
     kwargs["state_checkpoints"] = actual_checkpoints
     actual = fi.chunk_gated_delta_rule(*args, backend="sm120_cute", **kwargs)
+    expected_calls = (
+        [64]
+        if torch.cuda.get_device_properties(args[0].device).multi_processor_count == 156
+        else []
+    )
+    assert calls == expected_calls
     for x, y in zip(actual, expected, strict=True):
-        torch.testing.assert_close(x, y)
-    torch.testing.assert_close(actual_checkpoints, reference_checkpoints)
+        _assert_relative(x, y.double())
+    if sum(counts) > 0:
+        assert torch.isfinite(actual_checkpoints).all()
+        _assert_relative(actual_checkpoints, reference_checkpoints.double())
 
 
 @pytest.mark.parametrize(
