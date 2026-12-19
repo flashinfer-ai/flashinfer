@@ -1480,8 +1480,9 @@ void grouped_gemm_dispatch(__nv_fp8_e4m3* mat_a, __nv_fp8_e4m3* mat_b, __nv_bflo
   }
 
   constexpr uint32_t block_k = 128;
-  // Keep both math warpgroups active at 32 rows and extend SwapAB through 256 on H20.
-  uint32_t const m_per_expert_threshold = num_device_sms == 78 ? 257 : 33;
+  // Keep both math warpgroups active through 64 rows on H100/H200 (avoiding 1-WG Normal<64,128>
+  // and its 1.47x Poisson weight-read spill at 64) and extend SwapAB through 256 on H20.
+  uint32_t const m_per_expert_threshold = num_device_sms == 78 ? 257 : 65;
   if (expected_m >= m_per_expert_threshold) {
     auto [best_block_m, best_block_n, best_num_stages, best_num_tma_multicast, best_smem_size] =
         deep_gemm::jit::get_best_gemm_config(expected_m, shape_n, shape_k, num_problems,

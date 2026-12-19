@@ -20,7 +20,9 @@
 #include <cuda_runtime.h>
 #include <nvrtc.h>
 
+#include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -103,6 +105,118 @@ inline bool is_tma_multicast_legal(int n, int block_n, int num_tma_multicast, in
   return (n % (block_n * num_tma_multicast) == 0) && num_sms % num_tma_multicast == 0;
 }
 
+inline double expected_poisson_tiles(double lambda, int block_n) {
+  if (lambda <= 0.0) {
+    return 0.0;
+  }
+  if (lambda <= 32.0) {
+    double p = std::exp(-lambda);
+    double sum = 0.0;
+    int const max_k = static_cast<int>(lambda + 8.0 * std::sqrt(lambda) + 16.0);
+    for (int k = 1; k <= max_k; ++k) {
+      p *= lambda / static_cast<double>(k);
+      sum += p * static_cast<double>((k + block_n - 1) / block_n);
+    }
+    return sum;
+  }
+  // Exact P(X > 0) plus continuity-corrected tail sum E[ceil(X / block_n)] = sum_{j>=0} P(X >
+  // j*bn).
+  double const sigma = std::sqrt(lambda);
+  double const inv_sqrt2_sigma = 1.0 / std::sqrt(2.0 * lambda);
+  int const j_lo = std::max(1, static_cast<int>((lambda - 5.0 * sigma) / block_n));
+  int const j_hi = static_cast<int>((lambda + 5.0 * sigma) / block_n) + 1;
+  double sum = (1.0 - std::exp(-lambda)) + static_cast<double>(j_lo - 1);
+  for (int j = j_lo; j <= j_hi; ++j) {
+    sum += 0.5 * std::erfc((static_cast<double>(j) * block_n + 0.5 - lambda) * inv_sqrt2_sigma);
+  }
+  return sum;
+}
+
+inline GemmConfig get_best_grouped_swapab_config(uint32_t shape_m, uint32_t shape_n,
+                                                 uint32_t shape_k, int /*num_groups*/,
+                                                 int num_device_sms) {
+  constexpr int block_k = 128;
+  // Raw FP8 Tensor Core / effective HBM3(e) ridge point in tokens per expert:
+  // H20-3e (78 SMs, 296 TFLOPS / 4.35 TB/s) -> ~34; H100/H200 (132 SMs) -> ~210.
+  double const ridge_tokens = num_device_sms == 78 ? 34.0 : 210.0;
+  double const lambda = static_cast<double>(shape_n > 0 ? shape_n : 1u);
+  int const k_blocks = std::max(1, div_up(static_cast<int>(shape_k), block_k));
+  // Very-low-M long-K grouped MoE (e.g. EP8 decode T<=4, expected_m<=2, K=2048/7168) is purely
+  // HBM weight-bandwidth bound: 3-CTA/SM M64xN8 with 4 statically unrolled stages (<= 48 regs,
+  // ~39.5 KB SMEM) eliminates persistent-CTA tail skew and boosts HBM concurrency over 1-CTA M128.
+  if (shape_n <= 2 && shape_k > 512 && (shape_k % 512) == 0 && shape_m >= 2048) {
+    GemmSmemLayout const layout(4, 64, 8, block_k, true);
+    if (layout.size() <= GemmSmemLayout::kThreeCtaCapacity) {
+      return std::make_tuple(64, 8, 4, 1, layout.size());
+    }
+  }
+  // Short-K small-m_e MoE (e.g. TP8 FC2 K=256) uses BLOCK_M=64 with 3 CTAs/SM for 3x TMA/math
+  // concurrency per SM while staying <= 80 regs/thread and 5-6 stages + 2D per CTA.
+  bool const use_three_cta_sm = (shape_k <= 512 && shape_n <= 24);
+  int const block_m = (use_three_cta_sm || shape_m <= 64) ? 64 : 128;
+  int const smem_cap =
+      use_three_cta_sm ? GemmSmemLayout::kThreeCtaCapacity : GemmSmemLayout::kCapacity;
+  int const max_block_n = use_three_cta_sm ? 32 : 128;
+
+  int best_block_n = 16;
+  int best_num_stages = 4;
+  int best_smem_size = 0;
+  double best_cost = 1e30;
+  constexpr int kThreeCtaStages[] = {6, 5, 4};
+  constexpr int kDefaultStages[] = {8, 7, 6, 5, 4};
+
+  for (int block_n = 8; block_n <= max_block_n; block_n += 8) {
+    int stages = 0;
+    int num_d_buffers = 1;
+    int smem_size = 0;
+    auto const try_stage = [&](int s) -> bool {
+      GemmSmemLayout const layout(s, block_m, block_n, block_k, true);
+      if (layout.size() <= smem_cap) {
+        stages = s;
+        num_d_buffers = layout.num_d_buffers;
+        smem_size = layout.size();
+        return true;
+      }
+      return false;
+    };
+    if (use_three_cta_sm) {
+      for (int s : kThreeCtaStages) {
+        if (try_stage(s)) break;
+      }
+    } else {
+      for (int s : kDefaultStages) {
+        if (try_stage(s)) break;
+      }
+    }
+    if (stages == 0) continue;
+
+    double const et = expected_poisson_tiles(lambda, block_n);
+    // Tile launch/scheduler overhead plus short-K activation TMA & BF16 output traffic (bn / bm).
+    double const tile_overhead =
+        (0.45 + 0.35 * static_cast<double>(block_n) / static_cast<double>(block_m)) /
+        static_cast<double>(k_blocks);
+    double const mem_cost = et * (1.0 + tile_overhead);
+    // 1 math WG (bm=64) has half the per-CTA WGMMA issue rate of 2 math WGs (bm=128), partially
+    // recovered by 3-CTA/SM residency (0.75x effective ridge).
+    double const eff_ridge = ridge_tokens * (use_three_cta_sm ? 0.75 : (block_m == 64 ? 0.5 : 1.0));
+    // Per-K-block barrier/fence/scale overhead adds ~3 tokens-equivalent of fixed math cycles.
+    double const math_cost = et * (static_cast<double>(block_n) + 3.0) / eff_ridge;
+    double const d_penalty =
+        num_d_buffers == 1 ? (0.20 / static_cast<double>(k_blocks) + 0.03) * et : 0.0;
+    double const stage_penalty =
+        (!use_three_cta_sm && stages < 6) ? 0.03 * static_cast<double>(6 - stages) * et : 0.0;
+    double const cost = std::max(mem_cost, math_cost) + 0.05 * std::min(mem_cost, math_cost) +
+                        d_penalty + stage_penalty + 0.0004 * static_cast<double>(block_n);
+    if (cost < best_cost) {
+      best_cost = cost;
+      best_block_n = block_n;
+      best_num_stages = stages;
+      best_smem_size = smem_size;
+    }
+  }
+  return std::make_tuple(block_m, best_block_n, best_num_stages, 1, best_smem_size);
+}
+
 inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
                                        int num_groups, int num_device_sms,
                                        bool is_grouped_contiguous = false, bool swap_ab = false) {
@@ -112,9 +226,10 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
 
   // Candidate block sizes for N dimension
   std::vector<int> block_ns;
-  int const max_block_n =
-      (swap_ab && num_device_sms == 78 && num_groups > 1 && shape_n > 64) ? 64 : 128;
-  for (int i = 16; i <= max_block_n; i += 8) {
+  if (swap_ab && num_groups > 1) {
+    return get_best_grouped_swapab_config(shape_m, shape_n, shape_k, num_groups, num_device_sms);
+  }
+  for (int i = 16; i <= 128; i += 8) {
     block_ns.push_back(i);
   }
 

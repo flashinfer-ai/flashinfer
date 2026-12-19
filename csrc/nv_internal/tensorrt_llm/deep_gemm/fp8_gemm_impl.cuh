@@ -41,14 +41,16 @@ static __device__ __forceinline__ void write_result_to_gmem(
   constexpr uint32_t int4_per_tile_line = BLOCK_N * sizeof(__nv_bfloat16) / sizeof(int4);
   uint32_t const int4_per_line = min(BLOCK_N, shape_n - n_offset) / 8;
   auto const* smem_d_int4 = reinterpret_cast<int4 const*>(smem_d);
-  // A 128-column row occupies half a warp. Each half independently clips the last row.
-  constexpr uint32_t rows_per_warp = int4_per_tile_line == 16 ? 2 : 1;
-  uint32_t const first_row = rows_per_warp * warp_idx + (rows_per_warp == 2 ? lane_idx >> 4 : 0);
-  uint32_t const first_elem = rows_per_warp == 2 ? lane_idx & 15u : lane_idx;
+  // Cover 128-column rows with half a warp and 64-column rows with a quarter warp.
+  constexpr uint32_t rows_per_warp =
+      int4_per_tile_line == 16 ? 2 : (int4_per_tile_line == 8 ? 4 : 1);
+  constexpr uint32_t lanes_per_row = 32 / rows_per_warp;
+  uint32_t const first_row = rows_per_warp * warp_idx + lane_idx / lanes_per_row;
+  uint32_t const first_elem = lane_idx % lanes_per_row;
   for (uint32_t row = first_row; row < BLOCK_M && m_offset + row < m_boundary;
        row += rows_per_warp * NUM_WARPS_PER_BLOCK) {
     auto* dst = reinterpret_cast<int4*>(gmem_d_this_block + uint64_t(row) * ld_output + n_offset);
-    for (uint32_t elem = first_elem; elem < int4_per_line; elem += 32) {
+    for (uint32_t elem = first_elem; elem < int4_per_line; elem += lanes_per_row) {
       dst[elem] = ld_shared(smem_d_int4 + row * int4_per_tile_line + elem);
     }
   }
@@ -206,16 +208,22 @@ struct TmaStep {
   CUtensorMap const* tensor_map_b;
   CUtensorMap const* tensor_map_act_scales;
   uint32_t a_idx, b_idx, scale_row, scale_k;
+  bool evict_first_weight;
 
   template <bool /*kFirst*/>
   __device__ __forceinline__ void operator()(uint32_t k_block, uint32_t stage,
                                              uint32_t phase) const {
     empty_barriers_base[stage].wait(phase ^ 1);
     auto* bar = reinterpret_cast<uint64_t*>(full_barriers_base + stage);
+    constexpr uint64_t kEvictNormal = static_cast<uint64_t>(cute::TMA::CacheHintSm90::EVICT_NORMAL);
+    constexpr uint64_t kEvictFirst = static_cast<uint64_t>(cute::TMA::CacheHintSm90::EVICT_FIRST);
+    uint64_t const weight_hint = evict_first_weight ? kEvictFirst : kEvictNormal;
     tma_copy<kSwapAB ? 1 : kNumTMAMulticast>(
-        tensor_map_a, bar, smem_a + stage * kLayout.a_stage_bytes, k_block * BLOCK_K, a_idx);
+        tensor_map_a, bar, smem_a + stage * kLayout.a_stage_bytes, k_block * BLOCK_K, a_idx,
+        kSwapAB ? weight_hint : kEvictNormal);
     tma_copy<kSwapAB ? kNumTMAMulticast : 1>(
-        tensor_map_b, bar, smem_b + stage * kLayout.b_stage_bytes, k_block * BLOCK_K, b_idx);
+        tensor_map_b, bar, smem_b + stage * kLayout.b_stage_bytes, k_block * BLOCK_K, b_idx,
+        kSwapAB ? kEvictNormal : weight_hint);
     tma_copy<kNumTMAMulticast>(tensor_map_act_scales, bar, smem_scales + stage * kScaleStride,
                                scale_row, scale_k + k_block);
     // Scale slots are padded to 128 bytes, but TMA transfers exactly kRows floats.
@@ -229,6 +237,8 @@ struct TileMma {
   static constexpr GemmSmemLayout kLayout{kNumStages, BLOCK_M, BLOCK_N, BLOCK_K, kSwapAB};
   static constexpr uint32_t kScaleStride = kLayout.scale_stride_bytes / sizeof(float);
   static constexpr bool kMustUseUniformedScaleB = BLOCK_K % BLOCK_N == 0;
+  static constexpr bool kPingPong =
+      (BLOCK_M == 128 && BLOCK_N >= 72 && kNumKBlocks >= 8 && kNumStages >= 2);
   using MMA = typename FP8MMASelector<BLOCK_N>::type;
   static constexpr int kNumAccum = MMA::kNumAccum;
   static constexpr int kNumScales = kSwapAB ? kNumAccum / 4 : (kMustUseUniformedScaleB ? 1 : 2);
@@ -284,6 +294,11 @@ struct TileMma {
     auto const weight = load_weight_scales(k_block);
     full_barriers_base[stage].wait(phase);
 
+    if constexpr (kPingPong) {
+      // Stagger the two math warpgroups so one warpgroup's FP32 scale promotion overlaps
+      // the other warpgroup's WGMMA execution without contending on FP32 cores.
+      cutlass::arch::NamedBarrier::sync(256u, 1u + (warp_idx >> 2));
+    }
     uint64_t const desc_a_stage = desc_a_root + uint64_t(stage) * kADescStageStep;
     uint64_t const desc_b_stage = desc_b_root + uint64_t(stage) * kBDescStageStep;
 #pragma unroll
@@ -294,6 +309,9 @@ struct TileMma {
       MMA::wgmma(desc_a_stage + k * kDescKStep, desc_b_stage + k * kDescKStep, accum, k != 0);
     }
     warpgroup_commit_batch();
+    if constexpr (kPingPong) {
+      cutlass::arch::NamedBarrier::arrive(256u, 1u + ((warp_idx >> 2) ^ 1u));
+    }
 
     // Overlap act-scale SMEM load and scale multiplication with WGMMA execution.
     // `stage` stays pinned until empty_barriers_base[stage] arrives below.
@@ -303,12 +321,23 @@ struct TileMma {
     warpgroup_wait<0>();
 #pragma unroll
     for (int i = 0; i < kNumAccum; ++i) warpgroup_fence_operand(accum[i]);
-    // Order all lanes' ld_shared(smem_scales[stage]) before lane 0 releases the stage barrier.
-    __syncwarp();
-    if constexpr (kNumTMAMulticast == 1) {
-      if (lane_idx == 0) empty_barriers_base[stage].arrive();
-    } else {
-      if (lane_idx < kNumTMAMulticast) empty_barriers_base[stage].arrive(lane_idx);
+
+    auto release_stage = [&]() {
+      // Order all lanes' generic-proxy ld_shared(smem_scales[stage]) before releasing the stage
+      // barrier to the async-proxy TMA producer (PTX async-proxy ordering).
+      cutlass::arch::fence_view_async_shared();
+      __syncwarp();
+      if constexpr (kNumTMAMulticast == 1) {
+        if (lane_idx == 0) empty_barriers_base[stage].arrive();
+      } else {
+        if (lane_idx < kNumTMAMulticast) empty_barriers_base[stage].arrive(lane_idx);
+      }
+    };
+    if constexpr (kPingPong) {
+      // Ping-pong warpgroups already stagger WGMMA and scale promotion; releasing before promotion
+      // avoids keeping the stage barrier live across large accumulators (e.g. BLOCK_N=80) and
+      // prevents register spilling under __launch_bounds__(384, 1).
+      release_stage();
     }
 
 #pragma unroll
@@ -332,6 +361,10 @@ struct TileMma {
           final_accum[idx] += factor * accum[idx];
         }
       }
+    }
+
+    if constexpr (!kPingPong) {
+      release_stage();
     }
   }
 
@@ -365,7 +398,7 @@ __device__ __forceinline__ void store_fragment(__nv_bfloat16* smem_d, float cons
   static_assert(WGMMA::kNumAccum % 4 == 0, "Invalid STSM x2 vectorization");
   auto dest = [&](int i) {
     if constexpr (kSwapAB) {
-      auto const row = (lane_idx % 8) + 8 * (lane_idx / 16);
+      auto const row = (lane_idx % 8) + (i < WGMMA::kNumAccum / 8 ? 8 * (lane_idx / 16) : 0);
       return smem_d + (i * 16 + row) * BLOCK_M + warp_idx * 16 + (lane_idx & 8);
     } else {
       auto const col = i * 16 + (i < WGMMA::kNumAccum / 8 ? 8 * (lane_idx / 16) : 0);
@@ -398,7 +431,7 @@ __device__ __forceinline__ void store_fragment(__nv_bfloat16* smem_d, float cons
 template <bool kSwapAB, uint32_t kShapeCols, uint32_t SHAPE_K, uint32_t BLOCK_M, uint32_t BLOCK_N,
           uint32_t BLOCK_K, uint32_t kNumStages, uint32_t kNumTMAThreads,
           uint32_t kNumMathThreadsPerGroup, uint32_t kNumTMAMulticast, typename SchedulerType,
-          typename InputType>
+          typename InputType, int kCtasPerSm = 1>
 __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const* weight_scales,
                                               InputType& problem_input,
                                               CUtensorMap const* tensor_map_a,
@@ -464,7 +497,7 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
   PipelineState<kNumStages> pipe;
   uint32_t m_block_idx, n_block_idx;
   if (threadIdx.x >= kNumMathThreads) {
-    cutlass::arch::warpgroup_reg_dealloc<40>();
+    if constexpr (kCtasPerSm == 1) cutlass::arch::warpgroup_reg_dealloc<40>();
     if (threadIdx.x != kNumMathThreads) return;
     auto scheduler = SchedulerType(problem_input);
     while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
@@ -482,9 +515,14 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
             kGrouped ? scheduler.get_global_scales_a_idx(m_block_idx) : m_block_idx * BLOCK_M;
         scale_k = kGrouped ? 0 : scheduler.get_global_scales_a_idx(0);
       }
+      bool evict_first_weight = false;
+      if constexpr (kGrouped) {
+        evict_first_weight = scheduler.curr_group_num_blocks == 1;
+      }
       TmaStep<kSwapAB, BLOCK_M, BLOCK_N, BLOCK_K, kNumStages, kNumTMAMulticast> tma_step{
           full_barriers_base, empty_barriers_base,   smem_a, smem_b, smem_scales, tensor_map_a,
-          tensor_map_b,       tensor_map_act_scales, a_idx,  b_idx,  scale_row,   scale_k};
+          tensor_map_b,       tensor_map_act_scales, a_idx,  b_idx,  scale_row,   scale_k,
+          evict_first_weight};
       for_each_k_stage<kNumStages, kNumKBlocks, false>(pipe, tma_step);
     }
     if constexpr (kNumTMAMulticast > 1) {
@@ -498,7 +536,7 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
     return;
   }
 
-  cutlass::arch::warpgroup_reg_alloc<232>();
+  if constexpr (kCtasPerSm == 1) cutlass::arch::warpgroup_reg_alloc<232>();
   auto scheduler = SchedulerType(problem_input);
   uint32_t const warp_idx = __shfl_sync(0xffffffff, threadIdx.x / 32, 0);
   uint32_t const math_wg_idx = __shfl_sync(0xffffffff, threadIdx.x / kNumMathThreadsPerGroup, 0);
@@ -506,7 +544,15 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
   using WGMMA = typename FP8MMASelector<BLOCK_N>::type;
   uint64_t const desc_a_root = make_smem_desc(smem_a + math_wg_idx * WGMMA::M * BLOCK_K, 1).desc_;
   uint64_t const desc_b_root = make_smem_desc(smem_b, 1).desc_;
+  constexpr bool kPingPong =
+      (BLOCK_M == 128 && BLOCK_N >= 72 && kNumKBlocks >= 8 && kNumStages >= 2);
+  static_assert(!kPingPong || kNumMathThreads == 256, "Ping-pong requires 2 math warpgroups");
+  if constexpr (kPingPong) {
+    // Prime barrier 1 from WG1 so WG0 enters the first K-block immediately while WG1 waits.
+    if (math_wg_idx == 1) cutlass::arch::NamedBarrier::arrive(kNumMathThreads, 1u);
+  }
   bool tma_store_in_flight = false;
+  bool prev_cross_warp_read = false;
   while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
     uint32_t const col = (kSwapAB ? m_block_idx : n_block_idx) * kCols;
     uint32_t scale_base;
@@ -542,6 +588,9 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
       if constexpr (kGrouped) boundary = scheduler.m_boundary;
     }
     bool const cross_boundary = kStrided || (kGrouped && row + kRows > boundary);
+    uint32_t const valid_rows =
+        (kGrouped && row < boundary) ? static_cast<uint32_t>(boundary - row) : 0u;
+    bool const warp_local_store = kSwapAB && kGrouped && cross_boundary && valid_rows <= 8u;
     auto* smem_d_cur =
         smem_d + (kNumDBuffers == 2 ? (scheduler.current_iter & 1) * BLOCK_M * BLOCK_N : 0);
 
@@ -551,39 +600,65 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
         if (threadIdx.x == 0) cute::tma_store_wait<0>();
         cutlass::arch::NamedBarrier(kNumMathThreads).sync();
       }
+    } else if (warp_local_store && (tma_store_in_flight || prev_cross_warp_read)) {
+      if (threadIdx.x == 0 && tma_store_in_flight) cute::tma_store_wait<0>();
+      cutlass::arch::NamedBarrier(kNumMathThreads).sync();
     }
     store_fragment<kSwapAB, BLOCK_M, BLOCK_N>(smem_d_cur, final_accum, warp_idx, lane_idx);
-    if (!cross_boundary) cute::tma_store_fence();
-    if constexpr (kNumDBuffers == 2) {
-      if (threadIdx.x == 0 && tma_store_in_flight) cute::tma_store_wait<0>();
-    }
-    // With two D buffers this also retires all readers of the previous tile before reuse.
-    cutlass::arch::NamedBarrier(kNumMathThreads).sync();
-    if (!cross_boundary) {
-      if (threadIdx.x == 0) {
-        cute::SM90_TMA_STORE_2D::copy(tensor_map_d, smem_d_cur, col, row);
-        cute::tma_store_arrive();
+    if (warp_local_store) {
+      // Each warp writes and reads only its own 16 BF16 columns in smem_d_cur,
+      // avoiding cross-warpgroup NamedBarrier overhead on small partial tiles.
+      __syncwarp();
+      uint32_t const r = lane_idx >> 1;
+      uint32_t const c = lane_idx & 1u;
+      uint32_t const col_offset = warp_idx * 16u + c * 8u;
+      if (r < valid_rows && col + col_offset < kShapeCols) {
+        auto const* src = reinterpret_cast<int4 const*>(smem_d_cur + r * BLOCK_M + col_offset);
+        auto* dst =
+            reinterpret_cast<int4*>(gmem_d + uint64_t(row + r) * kShapeCols + col + col_offset);
+        *dst = ld_shared(src);
       }
+      if constexpr (kNumDBuffers == 1) __syncwarp();
+      tma_store_in_flight = false;
+      prev_cross_warp_read = false;
     } else {
-      if constexpr (kStrided) {
-        auto const local_row = (kSwapAB ? n_block_idx : m_block_idx) * kRows;
-        auto* dst = gmem_d + scheduler.curr_group_idx * problem_input.stride_d +
-                    local_row * problem_input.ld_d;
-        if constexpr (kSwapAB)
-          boundary = problem_input.shape_n;
-        else
-          boundary = problem_input.shape_m;
-        write_result_to_gmem<kRows, kCols, kNumMathThreads / 32>(
-            dst, smem_d_cur, local_row, boundary, col, kShapeCols, problem_input.ld_d);
-      } else {
-        write_result_to_gmem<kRows, kCols, kNumMathThreads / 32>(
-            gmem_d + uint64_t(row) * kShapeCols, smem_d_cur, row, boundary, col, kShapeCols,
-            kShapeCols);
+      if (!cross_boundary) cute::tma_store_fence();
+      if constexpr (kNumDBuffers == 2) {
+        if (threadIdx.x == 0 && tma_store_in_flight) cute::tma_store_wait<0>();
       }
-      // A single buffer cannot be overwritten until all warps finish reading it.
-      if constexpr (kNumDBuffers == 1) cutlass::arch::NamedBarrier(kNumMathThreads).sync();
+      // With two D buffers this also retires all readers of the previous tile before reuse.
+      cutlass::arch::NamedBarrier(kNumMathThreads).sync();
+      if (!cross_boundary) {
+        if (threadIdx.x == 0) {
+          cute::SM90_TMA_STORE_2D::copy(tensor_map_d, smem_d_cur, col, row);
+          cute::tma_store_arrive();
+        }
+      } else {
+        if constexpr (kStrided) {
+          auto const local_row = (kSwapAB ? n_block_idx : m_block_idx) * kRows;
+          auto* dst = gmem_d + scheduler.curr_group_idx * problem_input.stride_d +
+                      local_row * problem_input.ld_d;
+          if constexpr (kSwapAB)
+            boundary = problem_input.shape_n;
+          else
+            boundary = problem_input.shape_m;
+          write_result_to_gmem<kRows, kCols, kNumMathThreads / 32>(
+              dst, smem_d_cur, local_row, boundary, col, kShapeCols, problem_input.ld_d);
+        } else {
+          write_result_to_gmem<kRows, kCols, kNumMathThreads / 32>(
+              gmem_d + uint64_t(row) * kShapeCols, smem_d_cur, row, boundary, col, kShapeCols,
+              kShapeCols);
+        }
+        // A single buffer cannot be overwritten until all warps finish reading it.
+        if constexpr (kNumDBuffers == 1) cutlass::arch::NamedBarrier(kNumMathThreads).sync();
+      }
+      tma_store_in_flight = !cross_boundary;
+      prev_cross_warp_read = cross_boundary && (kNumDBuffers == 2);
     }
-    tma_store_in_flight = !cross_boundary;
+  }
+  if constexpr (kPingPong) {
+    // Balance WG1's trailing arrival on barrier 1 so both ping-pong barriers exit cleanly at 0.
+    if (math_wg_idx == 0) cutlass::arch::NamedBarrier::sync(kNumMathThreads, 1u);
   }
   if (threadIdx.x == 0 && tma_store_in_flight) cute::tma_store_wait<0>();
 }
@@ -617,7 +692,9 @@ template <uint32_t SHAPE_M, uint32_t SHAPE_K, uint32_t BLOCK_M, uint32_t BLOCK_N
           uint32_t kNumMathThreadsPerGroup, uint32_t kNumTMAMulticast, typename SchedulerType,
           typename InputType>
 __global__ void __launch_bounds__(
-    get_num_threads_per_sm<kNumTMAThreads, kNumMathThreadsPerGroup>(BLOCK_M), 1)
+    get_num_threads_per_sm<kNumTMAThreads, kNumMathThreadsPerGroup>(BLOCK_M),
+    get_ctas_per_sm_for_layout(true, BLOCK_M, BLOCK_N, BLOCK_K, kNumStages, kNumGroups, SHAPE_K,
+                               kNumTMAMulticast))
     fp8_gemm_kernel_swapAB(
         __nv_bfloat16* gmem_d, float* scales_a, InputType problem_input,
         const __grid_constant__ CUtensorMap tensor_map_a,  // weight (previously act)
@@ -626,10 +703,12 @@ __global__ void __launch_bounds__(
             tensor_map_scales_b,  // act scales (previously tensor_map_scales_a)
         const __grid_constant__ CUtensorMap tensor_map_d) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900)) or defined(__CLION_IDE__)
+  constexpr int kCtasPerSm = get_ctas_per_sm_for_layout(true, BLOCK_M, BLOCK_N, BLOCK_K, kNumStages,
+                                                        kNumGroups, SHAPE_K, kNumTMAMulticast);
   detail::fp8_gemm_impl<true, SHAPE_M, SHAPE_K, BLOCK_M, BLOCK_N, BLOCK_K, kNumStages,
-                        kNumTMAThreads, kNumMathThreadsPerGroup, kNumTMAMulticast, SchedulerType>(
-      gmem_d, scales_a, problem_input, &tensor_map_a, &tensor_map_b, &tensor_map_scales_b,
-      &tensor_map_d);
+                        kNumTMAThreads, kNumMathThreadsPerGroup, kNumTMAMulticast, SchedulerType,
+                        InputType, kCtasPerSm>(gmem_d, scales_a, problem_input, &tensor_map_a,
+                                               &tensor_map_b, &tensor_map_scales_b, &tensor_map_d);
 #else
   if (blockIdx.x == 0 and threadIdx.x == 0)
     DG_DEVICE_ASSERT(false and "This kernel only support sm_90a");

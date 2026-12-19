@@ -341,8 +341,17 @@ void runGemmSwapAB(cudaKernel_t kernel, void* mat_a /* weight*/, int ld_a, void*
                                       smem_size) == cudaSuccess);
 
   // Cluster launch
+  int const ctas_per_sm = get_ctas_per_sm(
+      true, static_cast<int>(block_m), static_cast<int>(block_n), static_cast<int>(smem_size),
+      static_cast<int>(num_groups), static_cast<int>(shape_k), static_cast<int>(num_tma_multicast));
   cudaLaunchConfig_t config;
-  config.gridDim = num_sms;
+  // For very-long-K narrow 3-CTA/SM grouped decode (e.g. EP8 FC1 K=7168), launching one CTA per
+  // (M-tile, group) lets the hardware block scheduler balance active experts without tail skew.
+  if (ctas_per_sm == 3 && block_n == 8 && shape_k >= 4096 && num_groups <= 64) {
+    config.gridDim = ceil_div(shape_m, block_m) * num_groups;
+  } else {
+    config.gridDim = num_sms * ctas_per_sm;
+  }
   config.blockDim = get_num_threads_per_sm<kNumTMAThreads, kNumMathThreadsPerGroup>(
       static_cast<int32_t>(block_m));
   config.dynamicSmemBytes = smem_size;

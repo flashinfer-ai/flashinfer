@@ -78,6 +78,11 @@ namespace deep_gemm {
 // The host launch and the standalone JIT kernel must agree on every byte of dynamic SMEM.
 struct GemmSmemLayout {
   static constexpr int kCapacity = 232448;
+  // SM90 has a 228 KB shared memory carveout with 1 KB reserved per resident CTA (113 KB/CTA max
+  // for 2 CTAs/SM, 75 KB/CTA max for 3 CTAs/SM); cap dynamic SMEM at 112 KB (2 CTAs/SM) and
+  // 73 KB (3 CTAs/SM) to leave room for 1 KB static SMEM plus rounding headroom.
+  static constexpr int kTwoCtaCapacity = 114688;
+  static constexpr int kThreeCtaCapacity = 74752;
   int d_bytes, a_stage_bytes, b_stage_bytes;
   int scale_bytes, scale_stride_bytes;
   int stages_and_barriers_bytes, num_d_buffers;
@@ -96,5 +101,31 @@ struct GemmSmemLayout {
     return num_d_buffers * d_bytes + stages_and_barriers_bytes;
   }
 };
+
+// Host launch grid sizing and device __launch_bounds__ must agree on CTA residency per SM.
+__host__ __device__ constexpr int get_ctas_per_sm(bool swap_ab, int block_m, int block_n,
+                                                  int smem_size, int num_groups, int shape_k,
+                                                  int num_tma_multicast) {
+  bool const is_narrow_three_cta =
+      (shape_k <= 512 && block_n <= 32) || (block_n == 8 && (shape_k % 512) == 0);
+  if (swap_ab && block_m == 64 && num_groups > 1 && num_tma_multicast == 1 && is_narrow_three_cta) {
+    if (smem_size <= GemmSmemLayout::kThreeCtaCapacity) {
+      return 3;
+    }
+    if (smem_size <= GemmSmemLayout::kTwoCtaCapacity) {
+      return 2;
+    }
+  }
+  return 1;
+}
+
+__host__ __device__ constexpr int get_ctas_per_sm_for_layout(bool swap_ab, int block_m, int block_n,
+                                                             int block_k, int num_stages,
+                                                             int num_groups, int shape_k,
+                                                             int num_tma_multicast) {
+  return get_ctas_per_sm(swap_ab, block_m, block_n,
+                         GemmSmemLayout(num_stages, block_m, block_n, block_k, swap_ab).size(),
+                         num_groups, shape_k, num_tma_multicast);
+}
 
 }  // namespace deep_gemm

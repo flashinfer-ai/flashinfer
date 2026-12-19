@@ -142,7 +142,7 @@ inline std::string get_kernel_cache_name(uint32_t shape_n, uint32_t shape_k, uin
   return std::string(swapAB ? "gemm_swapAB_" : "gemm_") + std::to_string(shape_n) + "_" +
          std::to_string(shape_k) + "_" + std::to_string(block_m) + "_" + std::to_string(block_n) +
          "_" + std::to_string(block_k) + "_" + std::to_string(num_groups) + "_" +
-         std::to_string(num_stages) + "_" + std::to_string(num_tma_multicast) + "_v2_" +
+         std::to_string(num_stages) + "_" + std::to_string(num_tma_multicast) + "_v3_" +
          gemm_type_to_string(gemm_type);
 }
 

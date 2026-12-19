@@ -374,9 +374,9 @@ struct GroupedWithOffsetScheduler {
   int current_iter = -1;
   uint32_t curr_group_idx = ~0u;
   uint32_t curr_group_num_blocks = 0;
+  uint32_t curr_group_start_block = 0;
   uint32_t curr_group_end_block = 0;
   int64_t m_offset;
-  int64_t m_padded_4_offset;
   int64_t m_boundary;
   int64_t* problem_m_offsets;
 
@@ -402,7 +402,7 @@ struct GroupedWithOffsetScheduler {
   }
 
   __device__ __forceinline__ uint32_t get_global_scales_a_idx(uint32_t const& block_idx) {
-    return m_padded_4_offset + block_idx * BLOCK_M;
+    return compute_padded_offset(m_offset, curr_group_idx) + block_idx * BLOCK_M;
   }
 
   __device__ __forceinline__ uint32_t get_global_scales_b_idx(uint32_t const shape_dim,
@@ -423,14 +423,13 @@ struct GroupedWithOffsetScheduler {
         m_offset = m_boundary;
         m_boundary = __ldg(problem_m_offsets + curr_group_idx + 1);
         curr_group_num_blocks = ceil_div(static_cast<uint32_t>(m_boundary - m_offset), BLOCK_M);
+        curr_group_start_block = curr_group_end_block;
         curr_group_end_block += curr_group_num_blocks * kNumNBlocks;
       } while (next_block_idx >= curr_group_end_block);
-      m_padded_4_offset = compute_padded_offset(m_offset, curr_group_idx);
     }
 
-    auto const group_start = curr_group_end_block - curr_group_num_blocks * kNumNBlocks;
     get_swizzled_block_idx<kNumTMAMulticast, kNumNBlocks, kNumNBlocksPerGroup>(
-        curr_group_num_blocks, next_block_idx - group_start, m_block_idx, n_block_idx);
+        curr_group_num_blocks, next_block_idx - curr_group_start_block, m_block_idx, n_block_idx);
     return true;
   }
 };
@@ -444,9 +443,9 @@ struct GroupedWithOffsetSchedulerSwapAB {
   int current_iter = -1;
   uint32_t curr_group_idx = ~0u;
   uint32_t curr_group_num_blocks = 0;
+  uint32_t curr_group_start_block = 0;
   uint32_t curr_group_end_block = 0;
   int64_t n_offset;
-  int64_t n_padded_4_offset;
   int64_t n_boundary;
   int64_t* problem_n_offsets;
 
@@ -475,7 +474,7 @@ struct GroupedWithOffsetSchedulerSwapAB {
 
   // act scales
   __device__ __forceinline__ uint32_t get_global_scales_b_idx(uint32_t const& block_idx) {
-    return n_padded_4_offset + block_idx * BLOCK_N;
+    return compute_padded_offset(n_offset, curr_group_idx) + block_idx * BLOCK_N;
   }
 
   // weight scales
@@ -497,14 +496,13 @@ struct GroupedWithOffsetSchedulerSwapAB {
         n_offset = n_boundary;
         n_boundary = __ldg(problem_n_offsets + curr_group_idx + 1);
         curr_group_num_blocks = ceil_div(static_cast<uint32_t>(n_boundary - n_offset), BLOCK_N);
+        curr_group_start_block = curr_group_end_block;
         curr_group_end_block += curr_group_num_blocks * kNumMBlocks;
       } while (next_block_idx >= curr_group_end_block);
-      n_padded_4_offset = compute_padded_offset(n_offset, curr_group_idx);
     }
 
-    auto const group_start = curr_group_end_block - curr_group_num_blocks * kNumMBlocks;
     get_swizzled_block_idx<kNumTMAMulticast, kNumMBlocks, kNumMBlocksPerGroup>(
-        curr_group_num_blocks, next_block_idx - group_start, n_block_idx, m_block_idx);
+        curr_group_num_blocks, next_block_idx - curr_group_start_block, n_block_idx, m_block_idx);
     return true;
   }
 };

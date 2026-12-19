@@ -127,7 +127,7 @@ def test_private_fp8_jit_checks_exact_caches_before_nvcc() -> None:
     ]
     assert 'swapAB ? "gemm_swapAB_" : "gemm_"' in cache_name
     assert "".join(cache_name.split()).endswith(
-        '+"_v2_"+gemm_type_to_string(gemm_type);}'
+        '+"_v3_"+gemm_type_to_string(gemm_type);}'
     )
 
     def cache_key_args(source: str) -> str:
@@ -187,7 +187,7 @@ def test_private_fp8_jit_tactic_probe_matches_grouped_dispatch() -> None:
         == normalized_upstream.count("constexpruint32_tblock_k=128;")
         == 1
     )
-    threshold = "m_per_expert_threshold=num_device_sms==78?257:33;"
+    threshold = "m_per_expert_threshold=num_device_sms==78?257:65;"
     assert threshold in normalized_upstream
     assert threshold in normalized_private
     assert "if(expected_m>=m_per_expert_threshold)" in normalized_upstream
@@ -203,8 +203,8 @@ def test_private_fp8_jit_tactic_probe_matches_grouped_dispatch() -> None:
         _csrc_source("nv_internal/tensorrt_llm/deep_gemm/jit_utils.cuh").split()
     )
     assert (
-        "max_block_n=(swap_ab&&num_device_sms==78&&num_groups>1&&shape_n>64)?64:128;"
-        in jit_utils
+        "if(swap_ab&&num_groups>1){returnget_best_grouped_swapab_config("
+        "shape_m,shape_n,shape_k,num_groups,num_device_sms);}" in jit_utils
     )
 
 
@@ -220,14 +220,32 @@ def test_deep_gemm_jit_register_and_spill_budget(tmp_path: Path) -> None:
     if not include_dir.is_dir():
         include_dir = jit_env.FLASHINFER_CSRC_DIR / "nv_internal" / "tensorrt_llm"
 
-    # (SwapAB, M tile, N tile, stages, K). Cover short-K, divisible long-K,
-    # non-divisible long-K, both store buffer counts, and nonuniform weight scales.
+    # (SwapAB, M tile, N tile, stages, K). Cover short-K (including 3-CTA/SM and
+    # 2-CTA/SM bm=64 with bn=8..32), divisible long-K, non-divisible long-K,
+    # ping-pong (bm=128, bn>=72, K>=1024), both store buffer counts, and
+    # nonuniform weight scales.
     cases = [
+        (True, 64, 8, 4, 2048),
+        (True, 64, 8, 4, 7168),
+        (True, 64, 8, 6, 256),
+        (True, 64, 16, 6, 256),
+        (True, 64, 24, 6, 256),
+        (True, 64, 32, 5, 128),
+        (True, 64, 32, 5, 256),
+        (True, 64, 32, 5, 384),
+        (True, 64, 32, 5, 512),
+        (True, 64, 32, 8, 256),
+        (True, 128, 8, 8, 7168),
         (True, 128, 32, 8, 256),
         (True, 128, 32, 8, 7168),
+        (True, 128, 40, 8, 7168),
+        (True, 128, 48, 8, 6144),
+        (True, 128, 56, 8, 7168),
         (True, 128, 64, 8, 256),
         (True, 128, 64, 8, 7168),
+        (True, 128, 72, 8, 7168),
         (True, 128, 80, 7, 7168),
+        (True, 128, 96, 7, 7168),
         (False, 64, 128, 8, 256),
         (False, 64, 128, 8, 7168),
         (False, 128, 80, 6, 7168),
@@ -320,12 +338,40 @@ __global__ void dummy_kernel() {
         ],
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=300,
     )
     log = result.stdout + result.stderr
     assert result.returncode == 0, log
     registers = re.findall(r"Used (\d+) registers", log)
-    assert len(registers) >= len(cases) and max(map(int, registers)) <= 232, log
+    assert len(registers) >= len(cases) + len(extra_cases), log
+    assert max(map(int, registers)) <= 232, log
+    # Verify 3-CTA/SM short-K SwapAB kernels stay <= 80 regs/thread (SM90 8-reg allocation
+    # granularity: 80 * 256 * 3 = 61440 <= 65536; 81..85 would round to 88 -> 2 CTAs/SM)
+    # and 2-CTA/SM kernels stay <= 128 regs/thread.
+    multi_cta_entries = re.findall(
+        r"Compiling entry function '([^']*fp8_gemm_kernel_swapAB[^']*)'[\s\S]*?Used (\d+) registers",
+        log,
+    )
+    three_cta_checked = 0
+    two_cta_checked = 0
+    for symbol, reg_str in multi_cta_entries:
+        regs = int(reg_str)
+        if any(
+            f"Lj{k}ELj64ELj{n}ELj128ELj32ELj{s}E" in symbol
+            for k in (128, 256, 384, 512)
+            for n, s in ((8, 6), (16, 6), (24, 6), (32, 5))
+        ) or any(f"Lj{k}ELj64ELj8ELj128ELj32ELj4E" in symbol for k in (2048, 7168)):
+            assert regs <= 80, f"{symbol} used {regs} regs (>80 for 3-CTA/SM):\n{log}"
+            three_cta_checked += 1
+        elif "Lj256ELj64ELj32ELj128ELj32ELj8E" in symbol:
+            assert regs <= 128, f"{symbol} used {regs} regs (>128 for 2-CTA/SM):\n{log}"
+            two_cta_checked += 1
+    assert three_cta_checked == 9, (
+        f"expected 9 3-CTA/SM kernels, found {three_cta_checked}:\n{log}"
+    )
+    assert two_cta_checked == 1, (
+        f"expected 1 2-CTA/SM kernel, found {two_cta_checked}:\n{log}"
+    )
     assert not re.search(
         r"\b[1-9]\d* bytes (stack frame|spill stores|spill loads|lmem)", log
     ), log

@@ -50,6 +50,48 @@ CASES = [
         16, 2560, 128, [128, 0, 1, 3] * 4, None, id="single-k-block-mixed-stores"
     ),
     pytest.param(16, 2560, 640, [8] * 16, None, id="nonuniform-scale-tail"),
+    # Exercise 3-CTA/SM short-K (bn=24 s6 and bn=32 s5) with mixed TMA / warp-local /
+    # cross-warp stores, and 1D ping-pong bn=72/80/88/96.
+    pytest.param(
+        64,
+        3072,
+        256,
+        [24, 25, 1, 15, 0, 17, 8, 22] * 8,  # M//G = 14 -> 3-CTA/SM bm=64, bn=24, s6
+        None,
+        id="three-cta-bn24-short-k-mixed-stores",
+    ),
+    pytest.param(
+        16,
+        3072,
+        256,
+        [32, 1, 15, 64, 0, 33, 8, 25] * 2,  # M//G = 22 -> 3-CTA/SM bm=64, bn=32, s5
+        None,
+        id="three-cta-bn32-short-k-mixed-stores",
+    ),
+    pytest.param(
+        8,
+        1024,
+        1024,
+        [72, 73, 1, 144, 0, 72, 110, 8],  # M//G = 60 -> 78-SM 1D ping-pong bn=72
+        None,
+        id="pingpong-bn72-1d-mixed-stores",
+    ),
+    pytest.param(
+        4,
+        1024,
+        1024,
+        [96, 97, 8, 119],  # M//G = 80 -> 78-SM 1D ping-pong bn=96
+        None,
+        id="pingpong-bn96-1d-mixed-stores",
+    ),
+    pytest.param(
+        4,
+        1024,
+        7168,
+        [88, 89, 8, 71],  # M//G = 64 -> 132-SM 1D ping-pong bn=88 / 78-SM bn=80
+        None,
+        id="pingpong-h100-bn88-1d-mixed-stores",
+    ),
 ]
 
 
@@ -130,7 +172,8 @@ def test_moe_gemm_grouped_fp8(runner, G, N, K, m_per, probe):
         w_sf[e].copy_(s)
 
     out = torch.empty(M, N, device=dev, dtype=torch.bfloat16)
-    sz = runner.get_moe_workspace_size(max(M, 1), max(M, 1), N, K, G, True, True)
+    expected_m = max(M // G, 1)
+    sz = runner.get_moe_workspace_size(expected_m, max(M, 1), N, K, G, True, True)
     runner.configure_workspace(
         torch.empty(max(int(sz), 1), device=dev, dtype=torch.uint8)
     )
