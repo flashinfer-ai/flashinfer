@@ -5114,5 +5114,112 @@ class TestWorkspaceBucketing:
         assert md._get_cached_workspace(routed_rows=100, **kwargs) is ws
 
 
+class TestB12xMoEContiguityValidation:
+    """Reject non-contiguous inputs/outputs before kernels read or write packed storage."""
+
+    def test_non_contiguous_inputs_and_output_rejected(self):
+        from flashinfer.fused_moe import B12xMoEWrapper, b12x_fused_moe
+
+        m, hidden, inter, num_experts, top_k = 4, 256, 256, 4, 2
+        device = torch.device("cuda")
+        x = torch.randn(m, hidden, device=device, dtype=torch.bfloat16)
+        topk_ids = torch.tensor(
+            [[0, 1], [1, 2], [2, 3], [3, 0]], device=device, dtype=torch.int32
+        )
+        topk_weights = torch.full((m, top_k), 0.5, device=device, dtype=torch.float32)
+        w1 = torch.zeros(
+            (num_experts, 2 * inter, hidden // 2), device=device, dtype=torch.uint8
+        )
+        w1_sf = torch.full(
+            (32, 4, (2 * inter) // 128, 4, (hidden // 16) // 4, num_experts),
+            0x38,
+            device=device,
+            dtype=torch.uint8,
+        )
+        w1_alpha = torch.ones(num_experts, device=device, dtype=torch.float32)
+        w2 = torch.zeros(
+            (num_experts, hidden, inter // 2), device=device, dtype=torch.uint8
+        )
+        w2_sf = torch.full(
+            (32, 4, hidden // 128, 4, (inter // 16) // 4, num_experts),
+            0x38,
+            device=device,
+            dtype=torch.uint8,
+        )
+        w2_alpha = torch.ones(num_experts, device=device, dtype=torch.float32)
+        fc2_s = torch.ones(num_experts, device=device, dtype=torch.float32)
+        in_s = torch.ones(num_experts, device=device, dtype=torch.float32)
+
+        common = dict(
+            w1_weight=w1,
+            w1_weight_sf=w1_sf,
+            w1_alpha=w1_alpha,
+            fc2_input_scale=fc2_s,
+            w2_weight=w2,
+            w2_weight_sf=w2_sf,
+            w2_alpha=w2_alpha,
+            num_experts=num_experts,
+            top_k=top_k,
+            input_global_scale=in_s,
+        )
+
+        # Non-contiguous output slice must fail cleanly without touching parent guard cols.
+        parent_out = torch.full(
+            (m, hidden + 32), 7.0, device=device, dtype=torch.bfloat16
+        )
+        with pytest.raises(ValueError, match="scatter_output must be contiguous"):
+            b12x_fused_moe(
+                x=x,
+                token_selected_experts=topk_ids,
+                token_final_scales=topk_weights,
+                output=parent_out[:, :hidden],
+                **common,
+            )
+        assert torch.all(parent_out[:, hidden:] == 7.0).item()
+
+        # Non-contiguous activations, topk_ids, and topk_weights must fail cleanly.
+        parent_x = torch.zeros((m, hidden + 32), device=device, dtype=torch.bfloat16)
+        parent_x[:, :hidden] = x
+        with pytest.raises(ValueError, match="a must be contiguous"):
+            b12x_fused_moe(
+                x=parent_x[:, :hidden],
+                token_selected_experts=topk_ids,
+                token_final_scales=topk_weights,
+                **common,
+            )
+
+        parent_ids = torch.zeros((m, top_k + 2), device=device, dtype=torch.int32)
+        parent_ids[:, :top_k] = topk_ids
+        with pytest.raises(ValueError, match="topk_ids must be contiguous"):
+            b12x_fused_moe(
+                x=x,
+                token_selected_experts=parent_ids[:, :top_k],
+                token_final_scales=topk_weights,
+                **common,
+            )
+
+        parent_w = torch.zeros((m, top_k + 2), device=device, dtype=torch.float32)
+        parent_w[:, :top_k] = topk_weights
+        with pytest.raises(ValueError, match="topk_weights must be contiguous"):
+            b12x_fused_moe(
+                x=x,
+                token_selected_experts=topk_ids,
+                token_final_scales=parent_w[:, :top_k],
+                **common,
+            )
+
+        # B12xMoEWrapper must also reject a non-contiguous shared_output buffer.
+        with pytest.raises(ValueError, match="shared_output must be a contiguous"):
+            B12xMoEWrapper(
+                num_experts=num_experts,
+                top_k=top_k,
+                hidden_size=hidden,
+                intermediate_size=inter,
+                use_cuda_graph=True,
+                max_num_tokens=m,
+                shared_output=parent_out[:, :hidden],
+            )
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
