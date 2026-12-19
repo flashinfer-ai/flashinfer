@@ -162,6 +162,22 @@ def _compute_optimal_threads(K: int) -> int:
 
 
 @cute.jit
+def _apply_global_scale_inverse(
+    global_scale: Float32,
+    is_global_scale_inversed: bool,
+    disable_fp4_quant_fast_math: bool,
+) -> Float32:
+    """Invert global_scale when requested, matching CUDA quantization.cuh."""
+    if cutlass.const_expr(is_global_scale_inversed):
+        if cutlass.const_expr(disable_fp4_quant_fast_math):
+            return fdiv_rn(Float32(1.0), global_scale)
+        else:
+            return rcp_approx_ftz(global_scale)
+    else:
+        return global_scale
+
+
+@cute.jit
 def _dispatch_process_nvfp4_block(
     row_input,
     elem_base: Int32,
@@ -254,6 +270,7 @@ class NVFP4QuantizeLinearKernel:
         nvfp4_4over6_config: NVFP44Over6Config | None = None,
         silu_and_mul: bool = False,
         pair_fp8_blocks: bool = False,
+        is_global_scale_inversed: bool = False,
     ):
         self.dtype = dtype
         self.K = K
@@ -262,6 +279,7 @@ class NVFP4QuantizeLinearKernel:
         self.enable_pdl = enable_pdl
         self.disable_fp4_quant_fast_math = disable_fp4_quant_fast_math
         self.nvfp4_4over6_config = nvfp4_4over6_config
+        self.is_global_scale_inversed = is_global_scale_inversed
         # SwiGLU uses a 2*K-wide input and does not support FP8.
         self.silu_and_mul = silu_and_mul
         assert not (silu_and_mul and self.is_fp8), (
@@ -370,6 +388,11 @@ class NVFP4QuantizeLinearKernel:
             global_scale_value = Float32(global_scale[Int32(0)])
         else:
             global_scale_value = global_scale
+        global_scale_value = _apply_global_scale_inverse(
+            global_scale_value,
+            self.is_global_scale_inversed,
+            self.disable_fp4_quant_fast_math,
+        )
         row_amax = Float32(0.0)
 
         num_sf_blocks_per_row = self.num_sf_blocks_per_row
@@ -488,6 +511,7 @@ class NVFP4QuantizeSwizzledKernel:
         silu_and_mul: bool = False,
         smooth_quant: bool = False,
         pair_fp8_blocks: bool = False,
+        is_global_scale_inversed: bool = False,
     ):
         self.dtype = dtype
         self.K = K
@@ -496,6 +520,7 @@ class NVFP4QuantizeSwizzledKernel:
         self.enable_pdl = enable_pdl
         self.disable_fp4_quant_fast_math = disable_fp4_quant_fast_math
         self.nvfp4_4over6_config = nvfp4_4over6_config
+        self.is_global_scale_inversed = is_global_scale_inversed
         self.sf_layout = sf_layout
         self.sf_is_128x4 = sf_layout == SF_LAYOUT_128x4
         self.sf_is_8x4 = sf_layout == SF_LAYOUT_8x4
@@ -711,6 +736,11 @@ class NVFP4QuantizeSwizzledKernel:
             global_scale_value = Float32(global_scale[Int32(0)])
         else:
             global_scale_value = global_scale
+        global_scale_value = _apply_global_scale_inverse(
+            global_scale_value,
+            self.is_global_scale_inversed,
+            self.disable_fp4_quant_fast_math,
+        )
         row_amax = Float32(0.0)
 
         # Compile-time constants
@@ -1569,6 +1599,7 @@ class NVFP4QuantizeTMAKernel:
         sf_layout: int = SF_LAYOUT_128x4,
         enable_pdl: bool = False,
         disable_fp4_quant_fast_math: bool = False,
+        is_global_scale_inversed: bool = False,
     ):
         self.dtype = dtype
         self.K = K
@@ -1576,6 +1607,7 @@ class NVFP4QuantizeTMAKernel:
         self.is_fp8 = dtype == cutlass.Float8E4M3FN
         self.enable_pdl = enable_pdl
         self.disable_fp4_quant_fast_math = disable_fp4_quant_fast_math
+        self.is_global_scale_inversed = is_global_scale_inversed
         self.sf_layout = sf_layout
         self.sf_is_128x4 = sf_layout == SF_LAYOUT_128x4
         self.sf_is_8x4 = sf_layout == SF_LAYOUT_8x4
@@ -1829,6 +1861,11 @@ class NVFP4QuantizeTMAKernel:
             global_scale_value = Float32(global_scale[Int32(0)])
         else:
             global_scale_value = global_scale
+        global_scale_value = _apply_global_scale_inverse(
+            global_scale_value,
+            self.is_global_scale_inversed,
+            self.disable_fp4_quant_fast_math,
+        )
         padded_sf_cols = self.padded_sf_cols
         num_sf_blocks_per_row = self.num_sf_blocks_per_row
         num_col_chunks = self.num_col_chunks
@@ -2095,6 +2132,7 @@ def _nvfp4_kernel_name(
     sf_rows_per_group: int = 0,
     threads_per_row: int | None = None,
     sf_zero_alignment: int = 0,
+    is_global_scale_inversed: bool = False,
 ) -> str:
     """Specialization name within the nvfp4_quantize module, encoding every
     parameter that affects codegen.
@@ -2110,6 +2148,8 @@ def _nvfp4_kernel_name(
     name = f"{variant}_{dtype_key}_k{K}_sf{sf_layout}_pdl{int(enable_pdl)}"
     if not global_scale_is_tensor:
         name += "_host_sf"
+    if is_global_scale_inversed:
+        name += "_inv_sf"
     if silu_and_mul:
         name += "_silu"
     if smooth_quant:
@@ -2178,6 +2218,7 @@ class NVFP4QuantizeTile128x4Kernel:
         disable_fp4_quant_fast_math: bool = False,
         nvfp4_4over6_config: NVFP44Over6Config | None = None,
         col_groups: int = 2,
+        is_global_scale_inversed: bool = False,
     ):
         self.dtype = dtype
         self.K = K
@@ -2186,6 +2227,7 @@ class NVFP4QuantizeTile128x4Kernel:
         self.enable_pdl = enable_pdl
         self.disable_fp4_quant_fast_math = disable_fp4_quant_fast_math
         self.nvfp4_4over6_config = nvfp4_4over6_config
+        self.is_global_scale_inversed = is_global_scale_inversed
         assert K % NVFP4_SF_VEC_SIZE == 0
         self.num_sf_blocks_per_row = K // NVFP4_SF_VEC_SIZE
         self.padded_sf_cols = ((self.num_sf_blocks_per_row + 3) // 4) * 4
@@ -2245,6 +2287,11 @@ class NVFP4QuantizeTile128x4Kernel:
             global_scale_value = Float32(global_scale[Int32(0)])
         else:
             global_scale_value = global_scale
+        global_scale_value = _apply_global_scale_inverse(
+            global_scale_value,
+            self.is_global_scale_inversed,
+            self.disable_fp4_quant_fast_math,
+        )
         row_amax = Float32(0.0)
 
         smem = cutlass.utils.SmemAllocator()
@@ -2331,6 +2378,7 @@ def _get_compiled_kernel_nvfp4_tile128x4(
     nvfp4_4over6_config: NVFP44Over6Config | None = None,
     global_scale_is_tensor: bool = True,
     col_groups: int = 2,
+    is_global_scale_inversed: bool = False,
 ) -> Tuple[Callable, int]:
     """Get or compile the SM107 128x4 tile kernel. Returns (kernel, col_tiles)."""
     _dtype_map = {
@@ -2346,6 +2394,7 @@ def _get_compiled_kernel_nvfp4_tile128x4(
         disable_fp4_quant_fast_math,
         nvfp4_4over6_config,
         col_groups=col_groups,
+        is_global_scale_inversed=is_global_scale_inversed,
     )
     sym_m = cute.sym_int()
     sym_scale_size = cute.sym_int()
@@ -2376,6 +2425,7 @@ def _get_compiled_kernel_nvfp4_tile128x4(
             False,
             nvfp4_4over6_config,
             global_scale_is_tensor,
+            is_global_scale_inversed=is_global_scale_inversed,
         ),
         lambda: cute.compile(
             kernel_obj,
@@ -2406,12 +2456,14 @@ def _get_compiled_kernel_nvfp4(
     global_scale_is_tensor: bool = True,
     smooth_quant: bool = False,
     pair_fp8_blocks: bool = False,
+    is_global_scale_inversed: bool = False,
 ) -> Tuple[Callable, int]:
     """
     Get or compile NVFP4 kernel with TVM-FFI.
 
     Cached by (K, dtype_key, sf_layout, pdl, silu_and_mul,
-    global_scale_is_tensor) - M-agnostic, device-independent compilation.
+    global_scale_is_tensor, is_global_scale_inversed) - M-agnostic,
+    device-independent compilation.
 
     Args:
         dtype_key: One of "float16", "bfloat16", "float8_e4m3fn".
@@ -2419,6 +2471,9 @@ def _get_compiled_kernel_nvfp4(
             wide (gate then up concatenated) while the output stays K wide.
         global_scale_is_tensor: Whether the global scale is passed as a device
             tensor or a host-side scalar kernel argument.
+        is_global_scale_inversed: When True, invert the loaded global scale
+            inside the kernel (rcp.approx.ftz under fast math, IEEE div.rn
+            under FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH=1).
 
     Returns:
         For linear layout: (compiled_kernel, sf_blocks_per_tb)
@@ -2472,6 +2527,7 @@ def _get_compiled_kernel_nvfp4(
             nvfp4_4over6_config,
             silu_and_mul=silu_and_mul,
             pair_fp8_blocks=pair_fp8_blocks,
+            is_global_scale_inversed=is_global_scale_inversed,
         )
 
         compiled_kernel = build_and_load_cute_dsl_kernel(
@@ -2487,6 +2543,7 @@ def _get_compiled_kernel_nvfp4(
                 nvfp4_4over6_config,
                 global_scale_is_tensor,
                 pair_fp8_blocks=pair_fp8_blocks,
+                is_global_scale_inversed=is_global_scale_inversed,
             ),
             lambda: cute.compile(
                 linear_obj,
@@ -2515,6 +2572,7 @@ def _get_compiled_kernel_nvfp4(
             silu_and_mul=silu_and_mul,
             smooth_quant=smooth_quant,
             pair_fp8_blocks=pair_fp8_blocks,
+            is_global_scale_inversed=is_global_scale_inversed,
         )
 
         compiled_kernel = build_and_load_cute_dsl_kernel(
@@ -2531,6 +2589,7 @@ def _get_compiled_kernel_nvfp4(
                 global_scale_is_tensor,
                 smooth_quant,
                 pair_fp8_blocks=pair_fp8_blocks,
+                is_global_scale_inversed=is_global_scale_inversed,
             ),
             lambda: cute.compile(
                 swizzled_obj,
@@ -2709,11 +2768,13 @@ def _get_compiled_kernel_nvfp4_tma(
     enable_pdl: bool = False,
     disable_fp4_quant_fast_math: bool = False,
     global_scale_is_tensor: bool = True,
+    is_global_scale_inversed: bool = False,
 ) -> Tuple[Callable, int]:
     """
     Get or compile TMA-based NVFP4 kernel with TVM-FFI.
 
-    Cached by (K, dtype_key, sf_layout, pdl, global_scale_is_tensor).
+    Cached by (K, dtype_key, sf_layout, pdl, global_scale_is_tensor,
+    is_global_scale_inversed).
     """
     _dtype_map = {
         "float16": cutlass.Float16,
@@ -2726,6 +2787,7 @@ def _get_compiled_kernel_nvfp4_tma(
         sf_layout=sf_layout,
         enable_pdl=enable_pdl,
         disable_fp4_quant_fast_math=disable_fp4_quant_fast_math,
+        is_global_scale_inversed=is_global_scale_inversed,
     )
 
     sym_m = cute.sym_int()
@@ -2758,6 +2820,7 @@ def _get_compiled_kernel_nvfp4_tma(
             disable_fp4_quant_fast_math,
             silu_and_mul=False,
             global_scale_is_tensor=global_scale_is_tensor,
+            is_global_scale_inversed=is_global_scale_inversed,
         ),
         lambda: cute.compile(
             kernel_obj,
@@ -2819,6 +2882,7 @@ def nvfp4_quantize_cute_dsl(
     # Appended last so existing positional construction keeps working.
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
     out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    is_global_scale_inversed: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     r"""Quantize input tensor to NVFP4 format using the CuTe-DSL kernel.
 
@@ -2862,6 +2926,11 @@ def nvfp4_quantize_cute_dsl(
         scale size of the selected path; with the linear layout and M below the
         TMA crossover that is exactly ``M * K/16``). The kernels write straight
         into them (no extra copy); the returned tensors are views of them.
+    is_global_scale_inversed : bool, optional
+        When ``True``, ``global_scale`` is interpreted as the inverse scale and
+        inverted inside the kernel (approximate reciprocal under fast math,
+        IEEE division under ``FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH=1``).
+        Defaults to ``False``.
 
     Returns
     -------
@@ -2951,6 +3020,7 @@ def nvfp4_quantize_cute_dsl(
     disable_fp4_quant_fast_math = _env_flag_enabled(
         "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH"
     )
+    is_global_scale_inversed = bool(is_global_scale_inversed)
     # The TMA kernel has no recipe parameter, so it is only eligible for
     # standard NVFP4.
     is_sm107 = get_compute_capability(input.device) == (10, 7)
@@ -2990,6 +3060,7 @@ def nvfp4_quantize_cute_dsl(
                 enable_pdl,
                 disable_fp4_quant_fast_math,
                 global_scale_is_tensor,
+                is_global_scale_inversed=is_global_scale_inversed,
             )
 
             # Match CUDA TMA kernel: grid = min(row_tiles, SM_count * 2)
@@ -3036,6 +3107,7 @@ def nvfp4_quantize_cute_dsl(
             # the dtype here so FP16/BF16 do not compile a duplicate (identical)
             # kernel under the "_fp8pair" cache name.
             pair_fp8_blocks=is_sm107 and input.dtype == torch.float8_e4m3fn,
+            is_global_scale_inversed=is_global_scale_inversed,
         )
 
         blocks_per_sm = _BLOCKS_PER_SM
@@ -3100,6 +3172,7 @@ def nvfp4_quantize_cute_dsl(
                     nvfp4_4over6_config,
                     global_scale_is_tensor,
                     _TILE128X4_COL_GROUPS,
+                    is_global_scale_inversed=is_global_scale_inversed,
                 )
                 num_blocks = min(
                     (padded_m // ROW_TILE_SIZE) * col_tiles,
