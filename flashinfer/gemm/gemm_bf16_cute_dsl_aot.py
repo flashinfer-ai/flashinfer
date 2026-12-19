@@ -32,11 +32,11 @@ def _request(family: str, form) -> dict:
     """``params`` of a precompile request, as the runners name them."""
     common = dict(dtype="torch.bfloat16", use_pdl=True)
     if family == "direct":
-        n, k, tactic = form
-        return dict(common, n=n, k=k, tactic=tactic)
+        k, tactic = form
+        return dict(common, k=k, tactic=tactic)
     if family == "warp_splitk":
-        n, k, tactic = form
-        return dict(common, n=n, k=k, tactic=tactic, has_bias=False)
+        k, tactic = form
+        return dict(common, k=k, tactic=tactic, has_bias=False)
     tactic, leading_dims, arch = form
     return dict(
         common, tactic=tactic, has_bias=False, leading_dims=leading_dims, arch=arch
