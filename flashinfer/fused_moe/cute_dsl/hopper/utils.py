@@ -7,6 +7,8 @@
 
 """Shared utilities for the SM90 MoE GEMM kernels."""
 
+import enum
+
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
@@ -20,6 +22,18 @@ TORCH_TO_CUTLASS_DTYPE = {
     torch.bfloat16: cutlass.BFloat16,
     torch.float16: cutlass.Float16,
 }
+
+
+class CacheHintSm90(enum.IntEnum):
+    """L2 cache-policy descriptors for TMA loads and ``.L2::cache_hint`` instructions:
+    the values of CUTLASS ``cute::CacheHintSm90``
+    (include/cute/arch/copy_sm90_desc.hpp), which
+    ``createpolicy.fractional.L2::evict_*`` with fraction 1.0 also returns. Pass them as
+    ``cutlass.Int64``."""
+
+    EVICT_NORMAL = 0x1000000000000000
+    EVICT_FIRST = 0x12F0000000000000
+    EVICT_LAST = 0x14F0000000000000
 
 
 def make_smem_layouts(
@@ -124,6 +138,24 @@ def make_tma_atoms_and_tensors(
         num_multicast=mcast_dim,
     )
     return tma_atom, tma_tensor
+
+
+def pack_bf16x2(lo, hi):
+    """Round two FP32 values to BF16 (nearest even, no saturation) and pack them into
+    one 32-bit word; ``lo`` is the low half."""
+    f = cute.make_rmem_tensor((2,), cutlass.Float32)
+    f[0] = lo
+    f[1] = hi
+    b = cute.make_rmem_tensor((2,), cutlass.BFloat16)
+    b.store(f.load().to(cutlass.BFloat16))
+    return cute.recast_tensor(b, cutlass.Int32)[0]
+
+
+def gmem_i32(addr, align=4):
+    """Int32 pointer to a global-memory byte address."""
+    return cute.make_ptr(
+        cutlass.Int32, addr, cute.AddressSpace.gmem, assumed_align=align
+    )
 
 
 @dsl_user_op
