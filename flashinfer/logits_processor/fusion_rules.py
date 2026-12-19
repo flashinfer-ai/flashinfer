@@ -58,34 +58,32 @@ def joint_topk_topp_sampleprobs_guard(window: List[Op]) -> bool:
     return joint_topk_topp
 
 
+def _merge_window_params(window: List[Op]) -> dict:
+    merged = {}
+    for op in window:
+        merged.update(getattr(op, "default_params", {}))
+    merged.pop("joint_topk_topp", None)
+    return merged
+
+
 def build_temperature_softmax(window: List[Op]) -> Op:
-    softmax_op = window[1]
-    enable_pdl = getattr(softmax_op, "default_params", {}).get("enable_pdl", None)
-    return FusedTemperatureSoftmaxOp(enable_pdl=enable_pdl)
+    return FusedTemperatureSoftmaxOp(**_merge_window_params(window))
 
 
 def build_topk_sampling(window: List[Op]) -> Op:
-    sampling_op = window[1]
-    deterministic = getattr(sampling_op, "default_params", {}).get(
-        "deterministic", True
-    )
-    return FusedProbsTopKSampleOp(deterministic=deterministic)
+    return FusedProbsTopKSampleOp(**_merge_window_params(window))
 
 
 def build_topp_sampling(window: List[Op]) -> Op:
-    sampling_op = window[1]
-    deterministic = getattr(sampling_op, "default_params", {}).get(
-        "deterministic", True
-    )
-    return FusedProbsTopPSampleOp(deterministic=deterministic)
+    return FusedProbsTopPSampleOp(**_merge_window_params(window))
 
 
 def build_minp_sampling(window: List[Op]) -> Op:
-    sampling_op = window[1]
-    deterministic = getattr(sampling_op, "default_params", {}).get(
-        "deterministic", True
-    )
-    return FusedProbsMinPSampleOp(deterministic=deterministic)
+    return FusedProbsMinPSampleOp(**_merge_window_params(window))
+
+
+def build_topk_topp_sampling(window: List[Op]) -> Op:
+    return FusedProbsTopKTopPSampleOp(**_merge_window_params(window))
 
 
 def get_default_fusion_rules() -> List[FusionRule]:
@@ -99,7 +97,7 @@ def get_default_fusion_rules() -> List[FusionRule]:
         FusionRule(
             pattern=(ProbsTopKOp, TopPOp, ProbsSampleOp),
             guard=joint_topk_topp_sampleprobs_guard,
-            build=lambda window: FusedProbsTopKTopPSampleOp(),
+            build=build_topk_topp_sampling,
             prio=100,
         ),
         FusionRule(
