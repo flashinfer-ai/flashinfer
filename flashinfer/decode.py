@@ -120,6 +120,27 @@ _BATCH_DECODE_PLAN_LEGACY_POS_ARGS = (
 )
 
 
+def _check_split_kv_headroom(split_kv_headroom: Any, wrapper: Any) -> None:
+    """Refuse a ``split_kv_headroom`` the wrapper cannot honor (only the fa2 tensor-core planner reads it)."""
+    if isinstance(split_kv_headroom, bool) or not isinstance(split_kv_headroom, int):
+        raise TypeError(
+            f"split_kv_headroom must be an int, got {type(split_kv_headroom).__name__}"
+        )
+    if split_kv_headroom < 0:
+        raise ValueError(f"split_kv_headroom must be >= 0, got {split_kv_headroom}")
+    if split_kv_headroom == 0:
+        return
+    if getattr(wrapper, "_batch_invariant", None) is not None:
+        raise ValueError(
+            "split_kv_headroom changes how the KV is split and is not available with batch_invariant=True"
+        )
+    if not wrapper.use_tensor_cores:
+        raise ValueError(
+            "split_kv_headroom is only supported by tensor-core decode; "
+            "use use_tensor_cores=True with backend='fa2'."
+        )
+
+
 def _merge_deprecated_plan_kwargs(
     api_name: str,
     deprecated_positional_args: Tuple[Any, ...],
@@ -1988,6 +2009,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         disable_split_kv: bool = False,
         q_len_per_req: int = 1,
         is_causal: Optional[bool] = None,
+        split_kv_headroom: int = 0,
     ) -> Tuple[int, int]:
         r"""Return the caller-owned workspace size required by :meth:`plan`.
 
@@ -2070,6 +2092,18 @@ class BatchDecodeWithPagedKVCacheWrapper:
             under ``batch_invariant=True``, where ``is_causal=False`` with
             ``q_len_per_req > 1`` sizes the non-causal batch-invariant class and a
             single token per request is the causal class either way.
+        split_kv_headroom : int
+            Only for the ``fa2`` tensor-core path. The planner splits a request's KV into chunks while the
+            number of work items per KV head stays within a budget of ``2 * num_SMs / num_kv_heads``; once a
+            batch has more query tiles than that, no request is split, so a long request decoded together
+            with many short ones is read by a single CTA per head and sets the duration of the call. With
+            ``split_kv_headroom = S > 0`` the budget becomes ``max(2 * num_SMs / num_kv_heads,
+            num_query_tiles + S)``: up to ``S`` extra chunks go to the longest requests. The budget depends
+            only on the number of query tiles, so the grid of a CUDA graph stays the same across plans;
+            keep the value the same for all plans of one graph. Ignored when ``fixed_split_size`` is set or
+            ``disable_split_kv`` is ``True``, and by backends other than ``fa2``; CUDA-core decode and
+            ``batch_invariant=True`` raise ``ValueError`` when it is not ``0``. Defaults to ``0``. Pass the
+            same value as to :meth:`plan`.
 
         Returns
         -------
@@ -2085,6 +2119,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         ... )
         >>> wrapper.plan(...)
         """
+        _check_split_kv_headroom(split_kv_headroom, self)
         if self._batch_invariant is not None:
             return self._batch_invariant.workspace_bytes(
                 None,
@@ -2298,6 +2333,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 args.append(0)  # num_colocated_ctas
                 args.append(q_len_per_req)  # uniform_q_len
                 args.append(True)  # fixed_uniform_q_len
+                args.append(split_kv_headroom)  # split_kv_headroom
         else:
             if self._jit_module is not None:
                 module = self._jit_module
@@ -2422,6 +2458,18 @@ class BatchDecodeWithPagedKVCacheWrapper:
             ``cute-dsl`` backend. Defaults to ``False``. CUDA-core decode
             raises ``ValueError`` when this is ``True``. The ``cutile``
             backend currently ignores this flag.
+        split_kv_headroom : int
+            Only for the ``fa2`` tensor-core path. The planner splits a request's KV into chunks while the
+            number of work items per KV head stays within a budget of ``2 * num_SMs / num_kv_heads``; once a
+            batch has more query tiles than that, no request is split, so a long request decoded together
+            with many short ones is read by a single CTA per head and sets the duration of the call. With
+            ``split_kv_headroom = S > 0`` the budget becomes ``max(2 * num_SMs / num_kv_heads,
+            num_query_tiles + S)``: up to ``S`` extra chunks go to the longest requests. The budget depends
+            only on the number of query tiles, so the grid of a CUDA graph stays the same across plans;
+            keep the value the same for all plans of one graph. Ignored when ``fixed_split_size`` is set or
+            ``disable_split_kv`` is ``True``, and by backends other than ``fa2``; CUDA-core decode and
+            ``batch_invariant=True`` raise ``ValueError`` when it is not ``0``. Defaults to ``0``, which plans
+            exactly as without it.
         q_len_per_req : int
             The number of query tokens per request. Defaults to ``1``. This
             must be set at :meth:`plan` time to enable the XQA MTP decode fast
@@ -2633,8 +2681,10 @@ class BatchDecodeWithPagedKVCacheWrapper:
         use_token_head_sf: bool = False,
         v_sf_swizzled: bool = False,
         has_sinks: Optional[bool] = None,
+        split_kv_headroom: int = 0,
     ) -> None:
         """Shared plan() implementation for the paged-decode wrapper across backends."""
+        _check_split_kv_headroom(split_kv_headroom, self)
         if v_sf_swizzled and self._batch_invariant is None:
             raise ValueError(
                 "v_sf_swizzled is an option of batch_invariant=True; the regular backends fix the layout of the NVFP4 V "
@@ -3266,6 +3316,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 args.append(0)  # num_colocated_ctas
                 args.append(q_len_per_req)  # uniform_q_len
                 args.append(True)  # fixed_uniform_q_len
+                args.append(split_kv_headroom)  # split_kv_headroom
             self._plan_info = self._cached_module.plan(
                 *args,
             )
@@ -6143,6 +6194,7 @@ def fast_decode_plan(
     disable_split_kv: bool = False,
     q_len_per_req: int = 1,
     global_override_indptr_cpu: Optional[torch.Tensor] = None,
+    split_kv_headroom: int = 0,
 ) -> None:
     """
     A faster version of BatchDecodeWithPagedKVCacheWrapper::plan used for FlashInferMultiStepDraftBackend.
@@ -6174,7 +6226,11 @@ def fast_decode_plan(
     wrapper's buffers without copying, so they must already be on the wrapper's
     device; a ``ValueError`` is raised otherwise. Use
     :meth:`BatchDecodeWithPagedKVCacheWrapper.plan` to plan with host metadata.
+
+    ``split_kv_headroom`` is that of :meth:`BatchDecodeWithPagedKVCacheWrapper.plan`; pass the same value as to the
+    plan this replan refreshes.
     """
+    _check_split_kv_headroom(split_kv_headroom, self)
     if getattr(self, "_batch_invariant", None) is not None:
         return self._plan_batch_invariant(
             indptr,
@@ -6297,6 +6353,7 @@ def fast_decode_plan(
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
             q_len_per_req=q_len_per_req,
+            split_kv_headroom=split_kv_headroom,
         )
     if disable_split_kv and not self.use_tensor_cores:
         raise ValueError(
@@ -6474,6 +6531,7 @@ def fast_decode_plan(
                     args.append(0)  # num_colocated_ctas
                     args.append(q_len_per_req)  # uniform_q_len
                     args.append(True)  # fixed_uniform_q_len
+                    args.append(split_kv_headroom)  # split_kv_headroom
                 self._plan_info = self._cached_module.plan(
                     *args,
                 )
