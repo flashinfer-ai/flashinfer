@@ -2957,6 +2957,11 @@ def _check_fused_qk_rmsnorm_rope(
     num_frame_channels = kwargs.get("num_frame_channels")
     num_height_channels = kwargs.get("num_height_channels")
     num_width_channels = kwargs.get("num_width_channels")
+    if min(num_frame_channels, num_height_channels, num_width_channels) < 0:
+        raise ValueError(
+            f"Channel counts must be non-negative, got frame={num_frame_channels}, "
+            f"height={num_height_channels}, width={num_width_channels}"
+        )
     if num_frame_channels + num_height_channels + num_width_channels != head_dim:
         raise ValueError(
             f"num_frame_channels ({num_frame_channels}) + num_height_channels "
