@@ -105,13 +105,16 @@ def _prefill_kernel_name(
     output_state_inner_strides,
     state_stride_divisibility: int,
     slot_key: tuple | None = None,
+    *,
+    zero_empty_final_state: bool = False,
 ) -> str:
     """Specialization name within the gdn_blackwell_prefill module.
 
     Encodes every ``_get_compiled_cache`` key component, including ``num_sm``,
     which the compile below bakes in as ``max_active_clusters``. ``slot_key``
-    (see :func:`_slot_key`) is appended only for slot-addressed calls, so the
-    names of all other specializations are unchanged.
+    (see :func:`_slot_key`) is appended only for slot-addressed calls, and
+    ``zero_empty_final_state`` only when set, so the names of all other
+    specializations are unchanged.
     """
     return make_kernel_name(
         target_arch(target_key)
@@ -133,6 +136,7 @@ def _prefill_kernel_name(
         output_state_inner_strides,
         state_stride_divisibility,
         *(() if slot_key is None else ("slot", slot_key)),
+        *(("zero_empty",) if zero_empty_final_state else ()),
     )
 
 
@@ -157,6 +161,8 @@ def _get_compiled_cache(
     output_state_inner_strides: tuple[int, ...] | None,
     state_stride_divisibility: int,
     slot_key: tuple | None = None,
+    *,
+    zero_empty_final_state: bool = False,
 ):
     """Return a mutable dict that lazily stores the compiled kernel.
 
@@ -301,6 +307,7 @@ def chunk_gated_delta_rule_sm100(
     output_state_indices: Optional[torch.Tensor] = None,
     checkpoint_state_indices: Optional[torch.Tensor] = None,
     prefix_lens: Optional[torch.Tensor] = None,
+    zero_empty_final_state: bool = False,
 ) -> None:
     """Execute the Blackwell chunked GDN prefill kernel.
 
@@ -329,6 +336,12 @@ def chunk_gated_delta_rule_sm100(
         checkpoint_state_indices: int32/int64 ``output_checkpoints`` pool row of each
             checkpoint entry (``cu_checkpoints[b] + j``)
         prefix_lens: ``(num_seqs,)`` int32/int64 tokens processed before this call
+        zero_empty_final_state: without ``initial_state``, write the zero state
+            as the final state of an empty sequence; otherwise its row of
+            ``output_state`` keeps its contents. Set it for an ``output_state``
+            nothing has written yet. An empty sequence with ``initial_state``
+            always writes that state, and with ``output_state_indices`` never
+            writes.
 
     With any of the last three (slot mode), a negative read row starts from the
     zero state, and a negative final-state or checkpoint row skips that store.
@@ -365,6 +378,14 @@ def chunk_gated_delta_rule_sm100(
     use_output_state_indices = output_state_indices is not None
     use_checkpoint_state_indices = checkpoint_state_indices is not None
     use_prefix_lens = prefix_lens is not None
+    # Only a call that would otherwise leave an empty sequence's row unwritten
+    # compiles the zero store, so every other call keeps its specialization.
+    zero_empty_final_state = (
+        zero_empty_final_state
+        and store_final_state
+        and not use_initial_state
+        and not use_output_state_indices
+    )
     slot_call = not (
         output_state_indices is None
         and checkpoint_state_indices is None
@@ -438,7 +459,9 @@ def chunk_gated_delta_rule_sm100(
     )
     if slot_key is not None:
         cache_key += (slot_key,)
-    cache = _get_compiled_cache(*cache_key)
+    cache = _get_compiled_cache(
+        *cache_key, zero_empty_final_state=zero_empty_final_state
+    )
 
     if "compiled" not in cache:
         # --- First call: compile the kernel ---
@@ -467,6 +490,7 @@ def chunk_gated_delta_rule_sm100(
             use_output_state_indices=use_output_state_indices,
             use_checkpoint_state_indices=use_checkpoint_state_indices,
             use_prefix_lens=use_prefix_lens,
+            zero_empty_final_state=zero_empty_final_state,
         )
 
         # Convert PyTorch tensors to CuTe tensors for compilation.
@@ -550,7 +574,9 @@ def chunk_gated_delta_rule_sm100(
 
         compiled = build_and_load_cute_dsl_kernel(
             _CUTE_DSL_MODULE,
-            _prefill_kernel_name(*cache_key),
+            _prefill_kernel_name(
+                *cache_key, zero_empty_final_state=zero_empty_final_state
+            ),
             lambda: cute.compile[
                 gdn_compile_options(q.device, cute.EnableTVMFFI(True), cute.OptLevel(3))
             ](

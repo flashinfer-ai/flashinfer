@@ -592,6 +592,110 @@ def test_prefill_kernel_zero_length_sequence(
     torch.testing.assert_close(our_o, ref_o, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize("with_initial_state", [False, True])
+@pytest.mark.parametrize("seq_lens", [[1, 0], [0, 1], [3, 0, 2], [64, 0]])
+def test_prefill_allocated_state_defines_empty_rows(
+    qkv_factory,
+    monkeypatch,
+    seq_lens: list[int],
+    with_initial_state: bool,
+    scale: float = 0.1,
+    seed: int = int(os.environ.get("SEED", "0")),
+):
+    """An output state allocated by the call holds, for an empty sequence, the
+    initial state, or zeros without one; every other row and the output match
+    the same batch without its empty sequences."""
+    _skip_if_unsupported()
+    if get_compute_capability(torch.device("cuda"))[0] not in (8, 10, 11):
+        pytest.skip("only SM8x and SM100-family define the empty row here")
+
+    random.seed(seed)
+    torch.random.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
+
+    head_size = 128
+    num_heads = 1
+    dtype = torch.bfloat16
+    device = torch.device("cuda")
+    total = sum(seq_lens)
+    kept = [i for i, n in enumerate(seq_lens) if n > 0]
+
+    def offsets(lens):
+        out = [0]
+        for n in lens:
+            out.append(out[-1] + n)
+        return torch.tensor(out, dtype=torch.int64, device=device)
+
+    with device:
+        q, k, v = qkv_factory(
+            [total], num_heads, num_heads, num_heads, head_size, dtype
+        )
+        k = torch.nn.functional.normalize(k, p=2.0, dim=-1)
+        alpha = torch.rand(total, num_heads)
+        beta = torch.rand(total, num_heads)
+        initial_state = (
+            torch.randn(len(seq_lens), num_heads, head_size, head_size) * 0.05
+            if with_initial_state
+            else None
+        )
+
+    def run(cu_seqlens, h0):
+        o = torch.empty([total, num_heads, head_size], dtype=dtype, device=device)
+        # Fill the state the call allocates with NaN, so an unwritten row cannot
+        # pass by reading zeroed memory. SM8x allocates a zeroed state when
+        # there is no initial state; every other allocation must be poisoned.
+        state_shape = (cu_seqlens.numel() - 1, num_heads, head_size, head_size)
+        poisoned = []
+        real_empty = torch.empty
+
+        def poisoned_empty(*args, **kwargs):
+            out = real_empty(*args, **kwargs)
+            if out.dtype == torch.float32 and tuple(out.shape) == state_shape:
+                out.fill_(float("nan"))
+                poisoned.append(out.data_ptr())
+            return out
+
+        with monkeypatch.context() as m:
+            m.setattr(torch, "empty", poisoned_empty)
+            _, state = chunk_gated_delta_rule(
+                q,
+                k,
+                v,
+                alpha,
+                beta,
+                scale,
+                h0,
+                True,
+                cu_seqlens,
+                use_qk_l2norm_in_kernel=False,
+                output=o,
+                use_cp=False,
+                backend="flashinfer",
+                max_seqlen=max(seq_lens),
+            )
+        sm8x_zeroed = get_compute_capability(device)[0] == 8 and h0 is None
+        assert sm8x_zeroed or state.data_ptr() in poisoned
+        return o, state
+
+    our_o, our_state = run(offsets(seq_lens), initial_state)
+    ref_o, ref_state = run(
+        offsets([seq_lens[i] for i in kept]),
+        None if initial_state is None else initial_state[kept],
+    )
+    torch.cuda.synchronize()
+
+    for i, n in enumerate(seq_lens):
+        if n == 0:
+            want = (
+                torch.zeros_like(our_state[i])
+                if initial_state is None
+                else initial_state[i]
+            )
+            torch.testing.assert_close(our_state[i], want, atol=0, rtol=0)
+    torch.testing.assert_close(our_state[kept], ref_state, atol=0, rtol=0)
+    torch.testing.assert_close(our_o, ref_o, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize(
     "state_source", ["caller", "allocated", "allocated_from_initial"]
 )
@@ -608,11 +712,14 @@ def test_prefill_zero_length_sequence_state_untouched(
     _skip_if_unsupported()
     if use_cp:
         _skip_if_cp_unsupported()
-    if (
-        state_source != "caller"
-        and get_compute_capability(torch.device("cuda"))[0] != 8
+    major = get_compute_capability(torch.device("cuda"))[0]
+    if state_source != "caller" and not (
+        major == 8 or (major in (10, 11) and not use_cp)
     ):
-        pytest.skip("only SM8x defines the empty row of an allocated state")
+        pytest.skip(
+            "only SM8x and the non-CP SM100-family kernel define the empty row "
+            "of an allocated state"
+        )
 
     random.seed(seed)
     torch.random.manual_seed(seed)
@@ -663,8 +770,8 @@ def test_prefill_zero_length_sequence_state_untouched(
     )
     torch.cuda.synchronize()
 
-    # Nothing writes the empty row: it keeps the caller's buffer, and a buffer
-    # allocated here starts as the initial state, or as zeros without one.
+    # The empty row keeps the caller's buffer; in a buffer allocated by the
+    # call it holds the initial state, or zeros without one.
     if state_source == "caller":
         want = torch.full_like(our_state[1], sentinel)
     elif initial_state is None:
