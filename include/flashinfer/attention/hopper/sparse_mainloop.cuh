@@ -338,12 +338,57 @@ struct SparseCollectiveMainloop {
       }
     };
 
+    // Relative bias: load the CTA_Q x CTA_KV tile of the sheared table with the keys, into
+    // the K stage's buffer. In each 128-row query tile, column `c` holds key
+    // `c + cdiv(pos_end, 128) * 128 - width`, with pos_end one past the tile's last position,
+    // so a kv tile is one rectangular box.
+    auto load_rel_bias = [&](int kv_tile, int stage) {
+      if constexpr (Ktraits::USE_REL_BIAS) {
+        auto const& ap = mainloop_params.additional_params;
+        const int q_len = static_cast<int>(qo_len), k_len = static_cast<int>(kv_len);
+        if (!rel_bias_tile_in_band<CTA_Q, CTA_KV>(q_tile_idx, kv_tile, q_len, k_len,
+                                                  static_cast<int>(ap.rel_extent))) {
+          return;
+        }
+        const int width = static_cast<int>(ap.rel_bias_width);
+        const int q_lo = q_tile_idx * CTA_Q;
+        const int pos_end = std::min(q_lo + CTA_Q, q_len) + k_len - q_len;
+        const int col0 = kv_tile * CTA_KV - ((pos_end + CTA_Q - 1) / CTA_Q * CTA_Q - width);
+        // A thread keeps one 16-byte column and steps down the rows: precomputed per-chunk
+        // offsets spill from the producer's 72 registers.
+        constexpr int VEC = 16 / sizeof(DTypeQ);
+        constexpr int CHUNKS = CTA_KV / VEC;
+        constexpr int ROW_STEP = NUM_COPY_THREADS / CHUNKS;
+        static_assert(CTA_KV % VEC == 0);
+        if (thread_idx >= CHUNKS * ROW_STEP) {
+          return;
+        }
+        const int r = thread_idx / CHUNKS, c = thread_idx % CHUNKS * VEC;
+        const bool col_ok = col0 + c >= 0 && col0 + c + VEC <= width;
+        const int rows = q_len - q_lo;
+        const int64_t src_step = ROW_STEP * ap.rel_bias_stride_n;
+        DTypeQ const* src = reinterpret_cast<DTypeQ const*>(ap.rel_bias) +
+                            (int64_t(qo_indptr) + q_lo + r) * ap.rel_bias_stride_n +
+                            int64_t(qo_head_idx) * ap.rel_bias_stride_h + col0 + c;
+        DTypeQ* dst = shared_storage.smem_bias.data() + stage * Ktraits::BIAS_STAGE +
+                      r * Ktraits::BIAS_ROW + c;
+#pragma unroll 4
+        for (int row = r; row < CTA_Q; row += ROW_STEP) {
+          cutlass::arch::cp_async_zfill<16, cutlass::arch::CacheOperation::Global>(
+              dst, src, col_ok && row < rows);
+          src += src_step;
+          dst += ROW_STEP * Ktraits::BIAS_ROW;
+        }
+      }
+    };
+
     // load last k-tile
     // parity=0: prefetch kv_tile_idx -> my_kv_offset[0]
     {
       prefetch_kv_offset(kv_tile_idx, true);
       pipeline_k.producer_acquire(smem_pipe_write_k);
       load_kv_with_gather(tKsK, tKcK, K_ptr_base, kv_tile_idx, smem_pipe_write_k.index(), true);
+      load_rel_bias(kv_tile_idx, smem_pipe_write_k.index());
       pipeline_k.producer_commit(smem_pipe_write_k, cutlass::arch::cpasync_barrier_arrive);
       ++smem_pipe_write_k;
       // Note: don't toggle parity here, we reuse the same buffer for V below
@@ -383,6 +428,7 @@ struct SparseCollectiveMainloop {
       prefetch_kv_offset(kv_tile_k, false);
       pipeline_k.producer_acquire(smem_pipe_write_k);
       load_kv_with_gather(tKsK, tKcK, K_ptr_base, kv_tile_k, smem_pipe_write_k.index(), false);
+      load_rel_bias(kv_tile_k, smem_pipe_write_k.index());
       pipeline_k.producer_commit(smem_pipe_write_k, cutlass::arch::cpasync_barrier_arrive);
       ++smem_pipe_write_k;
 
@@ -407,6 +453,7 @@ struct SparseCollectiveMainloop {
         prefetch_kv_offset(kv_tile_k, false);
         pipeline_k.producer_acquire(smem_pipe_write_k);
         load_kv_with_gather(tKsK, tKcK, K_ptr_base, kv_tile_k, smem_pipe_write_k.index(), false);
+        load_rel_bias(kv_tile_k, smem_pipe_write_k.index());
         pipeline_k.producer_commit(smem_pipe_write_k, cutlass::arch::cpasync_barrier_arrive);
         ++smem_pipe_write_k;
 
