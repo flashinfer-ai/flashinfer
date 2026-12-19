@@ -12,7 +12,8 @@ flushed before each run; ``plan()`` and JIT compilation are not timed. Under the
 replays a CUDA graph of one ``run()``, as a serving engine does, so no host launch time falls between its kernels;
 without it ``run()`` is launched eagerly and the span also covers any launch gap between them. CUPTI timing needs
 ``pip install -U cupti-python`` on CUDA 13+; without it ``bench_gpu_time`` falls back to CUDA events, which also
-time launch gaps.
+time launch gaps, and under the CUDA-graph planner keeps the L2 cold by rotating copies of ``q`` and the KV cache
+instead of flushing it.
 
 usage: python benchmarks/bench_decode_split_kv_headroom.py [--headroom 8] [--cuda-graph-planner 1]
 """
@@ -83,7 +84,8 @@ def time_run(kv_lens, num_kv_heads, num_qo_heads, headroom, cuda_graph_planner):
     info = wrapper._plan_info
     ms = np.median(
         bench_gpu_time(
-            lambda: wrapper.run(q, kv_data),
+            wrapper.run,
+            input_args=(q, kv_data),
             enable_cupti=True,
             use_cuda_graph=bool(cuda_graph_planner),
         )
