@@ -259,3 +259,34 @@ def test_xqa_mtp_fallback_restores_shared_semaphore(make_wrapper):
     wrapper.run(q, kv, enable_pdl=False, return_lse=True)
     assert bool(torch.all(workspace[:semaphore_bytes] == 0))
     assert bool(torch.all(workspace[semaphore_bytes:] == 127))
+
+
+@pytest.mark.parametrize(
+    "q_dtype,kv_dtype",
+    [(torch.float16, torch.bfloat16), (torch.bfloat16, torch.float16)],
+)
+def test_xqa_rejects_mismatched_16bit_q_kv_dtypes(q_dtype, kv_dtype):
+    import flashinfer
+    from flashinfer.jit.xqa import gen_xqa_module
+
+    with pytest.raises(ValueError, match="16-bit KV cache dtype must match"):
+        gen_xqa_module(q_dtype, kv_dtype, 64, 128, 8, False, q_dtype, 9)
+
+    q = torch.empty((1, 1, 8, 128), dtype=q_dtype)
+    kv = torch.empty((1, 64, 1, 128), dtype=kv_dtype)
+    out = torch.empty_like(q)
+    with pytest.raises(ValueError, match="16-bit KV cache dtype"):
+        flashinfer.xqa(
+            q,
+            kv,
+            kv,
+            torch.zeros((1, 1), dtype=torch.int32),
+            torch.ones((1, 1), dtype=torch.uint32),
+            out,
+            torch.empty(1024, dtype=torch.uint8),
+            torch.zeros(1, dtype=torch.uint32),
+            1,
+            64,
+            sm_count=78,
+            enable_pdl=False,
+        )

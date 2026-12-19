@@ -401,6 +401,7 @@ template <uint32_t nbBars>
 __device__ inline constexpr bool toParity(uint32_t i) {
   return i % (nbBars * 2) / nbBars;
 }
+#endif
 
 class NamedBarrier {
  public:
@@ -426,4 +427,3 @@ __device__ inline void namedBarSync(uint32_t idxBar, uint32_t arriveCount) {
   NamedBarrier bar{idxBar, arriveCount};
   bar.arrive_and_wait();
 }
-#endif
