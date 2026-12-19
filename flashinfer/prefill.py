@@ -5235,6 +5235,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
             )
             args.append(False)  # fixed_uniform_q_len
+            args.append(0)  # split_kv_headroom
         float_workspace_size, int_workspace_size = module.workspace_size(*args)
         return int(float_workspace_size), int(int_workspace_size)
 
@@ -6432,6 +6433,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
                 args.append(forwarded_uniform_q_len)
                 args.append(False)  # fixed_uniform_q_len
+                args.append(0)  # split_kv_headroom
             try:
                 self._plan_info = self._cached_module.plan(*args)
             finally:
@@ -9517,6 +9519,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     )
                 )
                 args.append(False)  # fixed_uniform_q_len
+                args.append(0)  # split_kv_headroom
             self._plan_info = self._cached_module.plan(
                 *args,
             )

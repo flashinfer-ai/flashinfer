@@ -51,7 +51,7 @@ Array<int64_t> BatchPrefillWithKVCachePlan(
     int64_t num_kv_heads, int64_t page_size, bool enable_cuda_graph, int64_t head_dim_qk,
     int64_t head_dim_vo, bool causal, int64_t window_left, int64_t fixed_split_size,
     bool disable_split_kv, int64_t num_colocated_ctas = 0, int64_t uniform_q_len = 0,
-    bool fixed_uniform_q_len = false) {
+    bool fixed_uniform_q_len = false, int64_t split_kv_headroom = 0) {
   size_t float_workspace_size_in_bytes =
       float_workspace_buffer.size(0) * get_element_size(float_workspace_buffer);
   size_t int_workspace_size_in_bytes =
@@ -68,7 +68,8 @@ Array<int64_t> BatchPrefillWithKVCachePlan(
       static_cast<IdType*>(kv_indptr.data_ptr()), total_num_rows, batch_size, num_qo_heads,
       num_kv_heads, head_dim_qk, head_dim_vo, page_size, enable_cuda_graph,
       /*sizeof_dtype_o=*/2, window_left, fixed_split_size, disable_split_kv, num_colocated_ctas,
-      uniform_q_len, fixed_uniform_q_len, stream, /*kv_dtype_bytes=*/sizeof(DTypeKV));
+      uniform_q_len, fixed_uniform_q_len, stream, /*kv_dtype_bytes=*/sizeof(DTypeKV),
+      split_kv_headroom);
 
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "Failed to plan prefill with error: " << cudaGetErrorString(status);
@@ -81,7 +82,8 @@ Array<int64_t> BatchPrefillWithKVCacheWorkspaceSize(
     int64_t total_num_rows, int64_t batch_size, int64_t num_qo_heads, int64_t num_kv_heads,
     int64_t page_size, bool enable_cuda_graph, int64_t head_dim_qk, int64_t head_dim_vo,
     bool causal, int64_t window_left, int64_t fixed_split_size, bool disable_split_kv,
-    int64_t num_colocated_ctas = 0, int64_t uniform_q_len = 0, bool fixed_uniform_q_len = false) {
+    int64_t num_colocated_ctas = 0, int64_t uniform_q_len = 0, bool fixed_uniform_q_len = false,
+    int64_t split_kv_headroom = 0) {
   (void)kv_len_arr;
   (void)causal;
   size_t float_workspace_size_in_bytes = 0;
@@ -95,7 +97,7 @@ Array<int64_t> BatchPrefillWithKVCacheWorkspaceSize(
       total_num_rows, batch_size, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo, page_size,
       enable_cuda_graph, /*sizeof_dtype_o=*/2, window_left, fixed_split_size, disable_split_kv,
       num_colocated_ctas, uniform_q_len, fixed_uniform_q_len, stream,
-      /*kv_dtype_bytes=*/sizeof(DTypeKV));
+      /*kv_dtype_bytes=*/sizeof(DTypeKV), split_kv_headroom);
 
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "Failed to calculate prefill workspace size with error: " << cudaGetErrorString(status);

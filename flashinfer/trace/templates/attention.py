@@ -348,6 +348,7 @@ gqa_paged_decode_plan_trace = _BatchDecodePlanTraceTemplate(
         "non_blocking": Scalar("bool", optional=True),
         "fixed_split_size": Scalar("int32", optional=True),
         "disable_split_kv": Scalar("bool", optional=True),
+        "split_kv_headroom": Scalar("int32", optional=True),
         "has_sinks": Scalar(
             "bool",
             optional=True,
