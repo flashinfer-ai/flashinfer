@@ -622,6 +622,10 @@ bool fusedBuildExpertMapsSortFirstTokenBlockSize(
       func = &fusedBuildExpertMapsSortFirstTokenBlockSize<8, LOG2_NUM_EXPERTS>;
       break;
     }
+    case 9: {
+      func = &fusedBuildExpertMapsSortFirstTokenBlockSize<9, LOG2_NUM_EXPERTS>;
+      break;
+    }
     default: {
       TLLM_LOG_TRACE("Top-K value %d does not have supported fused moe prologues",
                      experts_per_token);
@@ -2184,32 +2188,61 @@ __device__ inline int64_t fp8BlockScaleExpertPad(int64_t num_tokens_before_exper
          num_tokens_before_expert;
 }
 
-// Quantize one thread's 8 BF16-rounded channels to FP8 with a per-token 1x128 scale across 16
-// contiguous lanes (half-warp masked via bit 4 of `lane`).
-template <int N>
-__device__ inline void fp8BlockScaleQuantize(float const (&vals)[N], __nv_fp8_e4m3* out,
-                                             float* block_scales, int64_t kb,
-                                             int64_t scale_leading_dim, int64_t scale_row,
-                                             bool write_scale, unsigned lane) {
-  static_assert(N == 8, "1x128 block quant assumes 8 activation channels per thread");
-  float amax = 0.f;
+// All lanes of a 128-channel group participate, including in the last partial warp.
+template <int LANES>
+__device__ __forceinline__ float fp8BlockQuantScale(float amax) {
+  static_assert(LANES == 8 || LANES == 16);
+  unsigned const group_mask = ((1u << LANES) - 1u) << (threadIdx.x & (32 - LANES));
 #pragma unroll
-  for (int e = 0; e < N; ++e) {
-    amax = fmaxf(amax, fabsf(vals[e]));
-  }
-  unsigned const group_mask = 0xFFFFu << (lane & 16u);
-#pragma unroll
-  for (int m = 1; m < 16; m <<= 1) {
+  for (int m = 1; m < LANES; m <<= 1) {
     amax = fmaxf(amax, __shfl_xor_sync(group_mask, amax, m, 32));
   }
-  float const scale = 448.f / fmaxf(static_cast<float>(static_cast<__nv_bfloat16>(amax)), 1e-10f);
+  return 448.f / fmaxf(static_cast<float>(static_cast<__nv_bfloat16>(amax)), 1e-10f);
+}
+
+// Eight lanes quantize a 1x128 block. Keep the reduction packed until the warp shuffle.
+__device__ __forceinline__ float quantizeFp8BlockScaleVector(__nv_bfloat16 const* input,
+                                                             uint4* output) {
+  auto const* src = reinterpret_cast<uint4 const*>(input);
+  uint4 const in0 = src[0];
+  uint4 const in1 = src[1];
+  auto const* lo = reinterpret_cast<__nv_bfloat162 const*>(&in0);
+  auto const* hi = reinterpret_cast<__nv_bfloat162 const*>(&in1);
+  __nv_bfloat162 v = __float2bfloat162_rn(0.f);
 #pragma unroll
-  for (int e = 0; e < N; ++e) {
-    out[e] = static_cast<__nv_fp8_e4m3>(vals[e] * scale);
+  for (int i = 0; i < 4; ++i) {
+    v = __hmax2(v, __hmax2(__habs2(lo[i]), __habs2(hi[i])));
   }
-  if (write_scale) {
-    block_scales[kb * scale_leading_dim + scale_row] = 1.f / scale;
+  float const scale = fp8BlockQuantScale<8>(__bfloat162float(__hmax(v.x, v.y)));
+  float2 values[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    values[i] = make_float2(__bfloat162float(lo[i].x) * scale, __bfloat162float(lo[i].y) * scale);
+    values[i + 4] =
+        make_float2(__bfloat162float(hi[i].x) * scale, __bfloat162float(hi[i].y) * scale);
   }
+  *output = fp32_vec_to_e4m3(values);
+  return scale;
+}
+
+constexpr int SCALE_TILE_ROWS = 8;
+
+// Adjacent lanes write adjacent rows within an expert, even when a tile crosses expert boundaries.
+__device__ __forceinline__ void storeFp8BlockScaleTile(Fp8BlockScaleActOutput out,
+                                                       float const smem_scales[][SCALE_TILE_ROWS],
+                                                       int64_t const* smem_scale_row, int step_rows,
+                                                       int kb_begin, int kb_count) {
+  static_assert(SCALE_TILE_ROWS == 8, "Bitwise tile indexing assumes SCALE_TILE_ROWS == 8");
+  __syncthreads();
+  for (int idx = threadIdx.x; idx < kb_count * SCALE_TILE_ROWS; idx += blockDim.x) {
+    int const r = idx & 7;
+    int const kb_local = idx >> 3;
+    if (r < step_rows) {
+      out.scales[(kb_begin + kb_local) * out.scale_leading_dim + smem_scale_row[r]] =
+          smem_scales[kb_local][r];
+    }
+  }
+  __syncthreads();  // Protect the tile and its row offsets before reusing shared memory.
 }
 
 static inline int64_t fp8BlockScaleLeadingDim(int64_t rows, int64_t num_experts_per_node) {
@@ -2237,109 +2270,215 @@ static inline void runBlockScaleMoeGemm(
                              shape_n, shape_k, stream, scales_a, weight_scales);
 }
 
-template <class InputActivationsType>
-__global__ void expandInputRowsFp8BlockScaleKernel(
-    InputActivationsType const* unpermuted_input, Fp8BlockScaleActOutput fp8_block_scale_out,
-    float const* unpermuted_scales, float* permuted_scales,
-    int const* permuted_row_to_unpermuted_row, int64_t const num_tokens, int64_t const hidden_size,
-    int64_t const k, int64_t const* expert_first_token_offset, int64_t const num_experts_per_node) {
-  constexpr int64_t ELEM_PER_THREAD = 128 / sizeof_bits<InputActivationsType>::value;
-  using DataElem = cutlass::Array<InputActivationsType, ELEM_PER_THREAD>;
+struct Fp8BlockScaleRouting {
+  float const* unpermuted_scales;
+  float* permuted_scales;
+  int const* permuted_to_unpermuted;
+  int64_t const* expert_first_token_offset;
+  int num_tokens;
+  int k;
+  int num_experts;
 
+  // The permutation encodes k_rank * num_tokens + token, while router scales are [token, k_rank].
+  __device__ void prepareRows(int64_t tile_begin, int step_rows, int32_t* step_source_row,
+                              int64_t* step_scale_row) const {
+    int const tid = threadIdx.x;
+    if (tid < step_rows) {
+      int64_t const row = tile_begin + tid;
+      int const unpermuted_row = permuted_to_unpermuted[row];
+      int const source_row = unpermuted_row % num_tokens;
+      int64_t const expert =
+          findTotalEltsLessThanTarget(expert_first_token_offset, num_experts, row + 1) - 1;
+      step_source_row[tid] = source_row;
+      step_scale_row[tid] = row + fp8BlockScaleExpertPad(expert_first_token_offset[expert], expert);
+      if (permuted_scales && blockIdx.y == 0) {
+        permuted_scales[row] = unpermuted_scales
+                                   ? unpermuted_scales[static_cast<int64_t>(source_row) * k +
+                                                       unpermuted_row / num_tokens]
+                                   : 1.f;
+      }
+    }
+    __syncthreads();
+  }
+};
+
+__global__ void quantizeTokensFp8BlockScaleKernel(__nv_bfloat16 const* input, uint4* temp_fp8,
+                                                  float* temp_scales, int64_t num_groups,
+                                                  int64_t const* num_valid_tokens_ptr) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
 #endif
-
-  int64_t const num_valid_tokens = expert_first_token_offset[num_experts_per_node];
-  int64_t const num_elems_in_col = hidden_size / ELEM_PER_THREAD;
-  auto* const permuted_output = fp8_block_scale_out.fp8_out;
-
-  // Permuted rows are grouped by expert, so each CTA searches once for its first row and advances
-  // linearly across its contiguous slice.
-  int64_t const rows_per_block = ceilDiv(num_valid_tokens, static_cast<int64_t>(gridDim.x));
-  int64_t const row_begin = blockIdx.x * rows_per_block;
-  int64_t const row_end = std::min(row_begin + rows_per_block, num_valid_tokens);
-  int64_t expert = row_begin < row_end
-                       ? findTotalEltsLessThanTarget(expert_first_token_offset,
-                                                     num_experts_per_node, row_begin + 1) -
-                             1
-                       : 0;
-
-  for (int64_t permuted_row = row_begin; permuted_row < row_end; ++permuted_row) {
-    int64_t const unpermuted_row = permuted_row_to_unpermuted_row[permuted_row];
-    int64_t const source_k_rank = unpermuted_row / num_tokens;
-    int64_t const source_row = unpermuted_row % num_tokens;
-
-    auto const* source_row_ptr =
-        reinterpret_cast<DataElem const*>(unpermuted_input + source_row * hidden_size);
-    auto* dest_row_ptr = permuted_output + permuted_row * hidden_size;
-
-    while (expert + 1 < num_experts_per_node &&
-           expert_first_token_offset[expert + 1] <= permuted_row) {
-      ++expert;
-    }
-    int64_t const scale_row =
-        permuted_row + fp8BlockScaleExpertPad(expert_first_token_offset[expert], expert);
-
-    for (int64_t elem_index = threadIdx.x; elem_index < num_elems_in_col;
-         elem_index += EXPAND_THREADS_PER_BLOCK) {
-      DataElem const in_vec = source_row_ptr[elem_index];
-      float vals[ELEM_PER_THREAD];
-#pragma unroll
-      for (int e = 0; e < ELEM_PER_THREAD; ++e) {
-        vals[e] = static_cast<float>(in_vec[e]);
+  // An empty EP rank still participates in PDL, but has no input to gather.
+  if (!num_valid_tokens_ptr || *num_valid_tokens_ptr != 0) {
+    int const lane = threadIdx.x & 7;
+    for (int64_t group_idx = blockIdx.x * 32 + threadIdx.x / 8; group_idx < num_groups;
+         group_idx += gridDim.x * 32) {
+      int64_t const vec = group_idx * 8 + lane;
+      float const scale = quantizeFp8BlockScaleVector(input + vec * 16, temp_fp8 + vec);
+      if (lane == 0) {
+        temp_scales[group_idx] = 1.f / scale;
       }
-      fp8BlockScaleQuantize(vals, dest_row_ptr + elem_index * ELEM_PER_THREAD,
-                            fp8_block_scale_out.scales, elem_index >> 4,
-                            fp8_block_scale_out.scale_leading_dim, scale_row,
-                            (elem_index & 15) == 0, threadIdx.x);
-    }
-
-    if (permuted_scales && threadIdx.x == 0) {
-      int64_t const source_k_idx = source_row * k + source_k_rank;
-      permuted_scales[permuted_row] = unpermuted_scales ? unpermuted_scales[source_k_idx] : 1.0f;
     }
   }
-
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
 
-template <class InputActivationsType>
+__global__ void expandPrequantizedFp8BlockScaleKernel(uint4 const* temp_fp8,
+                                                      float const* temp_scales,
+                                                      Fp8BlockScaleActOutput out,
+                                                      Fp8BlockScaleRouting routing,
+                                                      int num_k_blocks) {
+  constexpr int ROWS_PER_TILE = SCALE_TILE_ROWS;
+  __shared__ int32_t step_source_row[ROWS_PER_TILE];
+  __shared__ int64_t step_scale_row[ROWS_PER_TILE];
+  int const tid = threadIdx.x;
+  int const warp_id = tid / WARP_SIZE;
+  int const lane = tid % WARP_SIZE;
+  int64_t const vec_cols = num_k_blocks * 8;
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+  int64_t const num_valid_tokens = routing.expert_first_token_offset[routing.num_experts];
+  for (int64_t tile = blockIdx.x; tile * ROWS_PER_TILE < num_valid_tokens; tile += gridDim.x) {
+    int64_t const tile_begin = tile * ROWS_PER_TILE;
+    int const step_rows = min(int64_t{ROWS_PER_TILE}, num_valid_tokens - tile_begin);
+    routing.prepareRows(tile_begin, step_rows, step_source_row, step_scale_row);
+
+    for (int r = warp_id; r < step_rows; r += 4) {
+      auto const* src = temp_fp8 + step_source_row[r] * vec_cols;
+      auto* dst = reinterpret_cast<uint4*>(out.fp8_out) + (tile_begin + r) * vec_cols;
+      for (int vec = lane; vec < vec_cols; vec += WARP_SIZE) {
+        dst[vec] = src[vec];
+      }
+    }
+    // Transpose row-major scratch scales into the padded MN-major GEMM layout.
+    for (int idx = tid; idx < num_k_blocks * ROWS_PER_TILE; idx += blockDim.x) {
+      int const r = idx & 7;
+      int const kb = idx >> 3;
+      if (r < step_rows) {
+        out.scales[kb * out.scale_leading_dim + step_scale_row[r]] =
+            temp_scales[static_cast<int64_t>(step_source_row[r]) * num_k_blocks + kb];
+      }
+    }
+    if ((tile + gridDim.x) * ROWS_PER_TILE < num_valid_tokens) __syncthreads();
+  }
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+template <int ROWS_PER_TILE>
+__global__ void expandInputRowsFp8BlockScaleKernel(__nv_bfloat16 const* input,
+                                                   Fp8BlockScaleActOutput out,
+                                                   Fp8BlockScaleRouting routing, int num_k_blocks) {
+  constexpr int BLOCKS_PER_TILE = 16;
+  __shared__ int32_t step_source_row[ROWS_PER_TILE];
+  __shared__ int64_t step_scale_row[ROWS_PER_TILE];
+  __shared__ float smem_scales[BLOCKS_PER_TILE][ROWS_PER_TILE];
+  int const kb_begin = blockIdx.y * BLOCKS_PER_TILE;
+  int const kb_local = threadIdx.x >> 3;
+  int const kb = kb_begin + kb_local;
+  int64_t const vec_cols = num_k_blocks * 8;
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaGridDependencySynchronize();
+#endif
+  int64_t const num_valid_tokens = routing.expert_first_token_offset[routing.num_experts];
+  for (int64_t tile = blockIdx.x; tile * ROWS_PER_TILE < num_valid_tokens; tile += gridDim.x) {
+    int64_t const tile_begin = tile * ROWS_PER_TILE;
+    int const step_rows = min(int64_t{ROWS_PER_TILE}, num_valid_tokens - tile_begin);
+    routing.prepareRows(tile_begin, step_rows, step_source_row, step_scale_row);
+
+    if (kb < num_k_blocks) {
+      int const vec = kb_begin * 8 + threadIdx.x;
+      for (int r = 0; r < step_rows; ++r) {
+        auto const* src = input + (step_source_row[r] * vec_cols + vec) * 16;
+        auto* dst = reinterpret_cast<uint4*>(out.fp8_out) + (tile_begin + r) * vec_cols + vec;
+        float const scale = quantizeFp8BlockScaleVector(src, dst);
+        if ((threadIdx.x & 7) == 0) {
+          if constexpr (ROWS_PER_TILE == 1) {
+            out.scales[kb * out.scale_leading_dim + step_scale_row[0]] = 1.f / scale;
+          } else {
+            smem_scales[kb_local][r] = 1.f / scale;
+          }
+        }
+      }
+    }
+    if constexpr (ROWS_PER_TILE == 1) {
+      if (tile + gridDim.x < num_valid_tokens) __syncthreads();
+    } else {
+      storeFp8BlockScaleTile(out, smem_scales, step_scale_row, step_rows, kb_begin,
+                             min(BLOCKS_PER_TILE, num_k_blocks - kb_begin));
+    }
+  }
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
 void expandInputRowsFp8BlockScaleKernelLauncher(
-    InputActivationsType const* unpermuted_input, Fp8BlockScaleActOutput fp8_block_scale_out,
+    __nv_bfloat16 const* unpermuted_input, Fp8BlockScaleActOutput fp8_block_scale_out,
     float const* unpermuted_scales, float* permuted_scales,
     int const* permuted_row_to_unpermuted_row, int64_t const num_rows, int64_t const hidden_size,
     int const k, int const num_experts_per_node, int64_t* expert_first_token_offset,
-    bool enable_pdl, cudaStream_t stream) {
+    void* scratch_buf, int ep_size, bool enable_pdl, cudaStream_t stream) {
+  if (num_rows == 0) return;
   TLLM_CHECK_WITH_INFO(hidden_size % 128 == 0,
                        "Fused FC1 activation quant requires hidden_size %% 128 == 0.");
   TLLM_CHECK_WITH_INFO(reinterpret_cast<uintptr_t>(unpermuted_input) % 16 == 0 &&
                            reinterpret_cast<uintptr_t>(fp8_block_scale_out.fp8_out) % 16 == 0,
                        "expandInputRowsFp8BlockScaleKernel pointers must be 16B-aligned");
-  auto* func = &expandInputRowsFp8BlockScaleKernel<InputActivationsType>;
   int const smCount = tensorrt_llm::common::getMultiProcessorCount();
-  int maxBlocksPerSM = 8;
-  TLLM_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&maxBlocksPerSM, func,
-                                                                EXPAND_THREADS_PER_BLOCK, 0));
-  int32_t const blocks = static_cast<int32_t>(std::min<int64_t>(
-      static_cast<int64_t>(smCount) * maxBlocksPerSM, std::max<int64_t>(num_rows * k, 1)));
-
-  cudaLaunchConfig_t config;
-  config.gridDim = blocks;
-  config.blockDim = EXPAND_THREADS_PER_BLOCK;
-  config.dynamicSmemBytes = 0;
+  int const num_k_blocks = hidden_size / 128;
+  Fp8BlockScaleRouting const routing{unpermuted_scales,
+                                     permuted_scales,
+                                     permuted_row_to_unpermuted_row,
+                                     expert_first_token_offset,
+                                     static_cast<int>(num_rows),
+                                     k,
+                                     num_experts_per_node};
+  cudaLaunchConfig_t config{};
   config.stream = stream;
   cudaLaunchAttribute attrs[1];
   attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
   attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl;
   config.numAttrs = 1;
   config.attrs = attrs;
-  cudaLaunchKernelEx(&config, func, unpermuted_input, fp8_block_scale_out, unpermuted_scales,
-                     permuted_scales, permuted_row_to_unpermuted_row, num_rows, hidden_size,
-                     static_cast<int64_t>(k), expert_first_token_offset,
-                     static_cast<int64_t>(num_experts_per_node));
+
+  bool const use_two_step = (scratch_buf != nullptr) && (k >= 2 * ep_size) && (num_rows >= 64);
+  if (use_two_step) {
+    // overlapped_gemm1_gemm2_outputs (128B-aligned via workspace allocator) is idle until
+    // expansion finishes. Its FC2 floor is max(T*k, 1) * H * sizeof(bf16), enough for T * H bytes
+    // plus T * (H/128) floats. H is a multiple of 128, so the scale region is also 128B-aligned.
+    TLLM_CHECK_WITH_INFO(reinterpret_cast<uintptr_t>(scratch_buf) % 16 == 0,
+                         "expandInputRowsFp8BlockScaleKernel scratch_buf must be 16B-aligned");
+    auto* temp_fp8 = static_cast<uint4*>(scratch_buf);
+    auto* temp_scales = reinterpret_cast<float*>(temp_fp8 + num_rows * (hidden_size / 16));
+    int64_t const num_groups = num_rows * num_k_blocks;
+    auto const* num_valid_tokens_ptr =
+        ep_size > 1 ? expert_first_token_offset + num_experts_per_node : nullptr;
+    config.blockDim = 256;
+    config.gridDim = std::min<int64_t>(ceilDiv(num_groups, int64_t{32}), smCount * 16);
+    cudaLaunchKernelEx(&config, quantizeTokensFp8BlockScaleKernel, unpermuted_input, temp_fp8,
+                       temp_scales, num_groups, num_valid_tokens_ptr);
+    config.blockDim = 128;
+    config.gridDim =
+        std::min<int64_t>(ceilDiv(num_rows * k, int64_t{SCALE_TILE_ROWS}), smCount * 16);
+    cudaLaunchKernelEx(&config, expandPrequantizedFp8BlockScaleKernel, temp_fp8, temp_scales,
+                       fp8_block_scale_out, routing, num_k_blocks);
+  } else {
+    bool const single_row = num_rows * k / ep_size < 256;
+    int64_t const tiles =
+        single_row ? num_rows * k : ceilDiv(num_rows * k, int64_t{SCALE_TILE_ROWS});
+    config.blockDim = 128;
+    config.gridDim = dim3(std::min<int64_t>(tiles, smCount * 8), ceilDiv(num_k_blocks, 16));
+    auto* func = single_row ? &expandInputRowsFp8BlockScaleKernel<1>
+                            : &expandInputRowsFp8BlockScaleKernel<SCALE_TILE_ROWS>;
+    cudaLaunchKernelEx(&config, func, unpermuted_input, fp8_block_scale_out, routing, num_k_blocks);
+  }
 }
 
 template <class T>
@@ -2412,204 +2551,196 @@ void padEmptyFp8BlockScaleMoeInput(T* permuted_input, int64_t const* expert_firs
 // INSTANTIATE_EXPAND_INPUT_ROWS(__nv_bfloat16, __nv_bfloat16);
 // #endif
 
-enum class ScaleMode : int {
-  NO_SCALE = 0,
-  DEFAULT = 1,
-};
+// Stream single-use GEMM output vectors without displacing the reusable expert biases.
+template <class Vec>
+__device__ __forceinline__ Vec loadMoeGemmVector(Vec const* ptr) {
+  if constexpr (sizeof(Vec) == sizeof(uint4)) {
+    return cutlass::platform::bit_cast<Vec>(__ldcs(reinterpret_cast<uint4 const*>(ptr)));
+  } else {
+    return *ptr;
+  }
+}
 
-constexpr static int FINALIZE_THREADS_PER_BLOCK = 256;
-
-// Final kernel to unpermute and scale
-// This kernel unpermutes the original data, does the k-way reduction and performs the final skip
-// connection.
-template <typename OutputType, class GemmOutputType, class ScaleBiasType, ScaleMode SCALE_MODE>
-__global__ void finalizeMoeRoutingKernel(
-    GemmOutputType const* expanded_permuted_rows, OutputType* reduced_unpermuted_output,
-    ScaleBiasType const* bias, float const* scales, int const* unpermuted_row_to_permuted_row,
-    int const* token_selected_experts, int64_t const num_rows, int const* num_active_tokens_ptr,
-    int64_t const padded_cols, int64_t const unpadded_cols, int64_t const experts_per_token,
-    int const num_experts_per_node, int const start_expert_id) {
-  assert(padded_cols % 4 == 0);
-  assert(unpadded_cols % 4 == 0);
-  assert(unpadded_cols <= padded_cols);
-
-  // Load 128-bits per thread, according to the smallest data type we read/write
-  constexpr int64_t FINALIZE_ELEM_PER_THREAD =
+template <class OutputType, class GemmOutputType, class ScaleBiasType>
+struct FinalizeMoeRoutingParams {
+  static constexpr int VEC =
       128 / std::min(sizeof_bits<OutputType>::value, sizeof_bits<GemmOutputType>::value);
 
-  int64_t const start_offset = threadIdx.x;
-  int64_t const stride = FINALIZE_THREADS_PER_BLOCK;
-  int64_t const num_elems_in_padded_col = padded_cols / FINALIZE_ELEM_PER_THREAD;
-  int64_t const num_elems_in_orig_col = unpadded_cols / FINALIZE_ELEM_PER_THREAD;
+  GemmOutputType const* expanded_permuted_rows;
+  OutputType* output;
+  ScaleBiasType const* bias;
+  float const* scales;
+  int const* unpermuted_to_permuted;
+  int const* permuted_to_unpermuted;
+  int const* token_selected_experts;
+  int64_t const* expert_first_token_offset;
+  int64_t num_rows;
+  int const* num_active_tokens_ptr;
+  int64_t padded_cols;
+  int64_t unpadded_cols;
+  int64_t experts_per_token;
+  int num_experts_per_node;
+  int start_expert_id;
+};
 
-  using BiasElem = cutlass::Array<ScaleBiasType, FINALIZE_ELEM_PER_THREAD>;
-  using InputElem = cutlass::Array<GemmOutputType, FINALIZE_ELEM_PER_THREAD>;
-  using OutputElem = cutlass::Array<OutputType, FINALIZE_ELEM_PER_THREAD>;
-  using ComputeElem = cutlass::Array<float, FINALIZE_ELEM_PER_THREAD>;
-  auto const* bias_v = reinterpret_cast<BiasElem const*>(bias);
-  auto const* expanded_permuted_rows_v = reinterpret_cast<InputElem const*>(expanded_permuted_rows);
+// Each CTA owns one hidden-dimension tile. Warp 0 compacts local routes in increasing k order;
+// all threads, including those beyond the last column, participate in the metadata barriers.
+template <bool HasBias, bool Vec128, bool NoFilling, class OutputType, class GemmOutputType,
+          class ScaleBiasType>
+__device__ __forceinline__ void finalizeMoeRoutingRow(
+    FinalizeMoeRoutingParams<OutputType, GemmOutputType, ScaleBiasType> const& params, int64_t row,
+    int source_k_rank = 0) {
+  constexpr int VEC =
+      Vec128 ? FinalizeMoeRoutingParams<OutputType, GemmOutputType, ScaleBiasType>::VEC : 1;
+  constexpr int K_CHUNK = WARP_SIZE;
+  using InputElem = cutlass::Array<GemmOutputType, VEC>;
+  using BiasElem = cutlass::Array<ScaleBiasType, VEC>;
+  using ComputeElem = cutlass::Array<float, VEC>;
+  using OutputElem = cutlass::Array<OutputType, VEC>;
 
+  __shared__ int64_t smem_row_offset[K_CHUNK];
+  __shared__ float smem_scale[K_CHUNK];
+  __shared__ int smem_expert_id[K_CHUNK];
+  __shared__ int smem_valid_k;
+  int64_t const vec_col = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  int64_t const vec_stride = params.padded_cols / VEC;
+  bool const in_bounds = vec_col < params.unpadded_cols / VEC;
+  auto const* input = reinterpret_cast<InputElem const*>(params.expanded_permuted_rows);
+  auto const* bias = reinterpret_cast<BiasElem const*>(params.bias);
+  ComputeElem acc;
+  acc.fill(0.f);
+
+  for (int64_t k_base = 0; k_base < params.experts_per_token; k_base += K_CHUNK) {
+    if (threadIdx.x < WARP_SIZE) {
+      int const lane = threadIdx.x;
+      int64_t const k_idx = k_base + lane;
+      int64_t const k_offset = row * params.experts_per_token + k_idx;
+      int const eid = k_idx < params.experts_per_token
+                          ? params.token_selected_experts[k_offset] - params.start_expert_id
+                          : -1;
+      bool valid = eid >= 0 && eid < params.num_experts_per_node;
+      int perm_row = -1;
+      if constexpr (!NoFilling) {
+        if (valid) {
+          perm_row = params.unpermuted_to_permuted[row + k_idx * params.num_rows];
+          valid = perm_row >= 0 && perm_row < params.num_rows * params.experts_per_token;
+        }
+      }
+      unsigned const valid_mask = __ballot_sync(0xFFFFFFFFu, valid);
+      // Only the first local choice reduces an all-to-all token. Check ownership before
+      // gathering the permutation and scales, including when the first chunk was all remote.
+      bool const skip = NoFilling && valid_mask && k_base + __ffs(valid_mask) - 1 < source_k_rank;
+      if (valid && !skip) {
+        if constexpr (NoFilling) {
+          perm_row = params.unpermuted_to_permuted[row + k_idx * params.num_rows];
+        }
+        int const v = __popc(valid_mask & ((1u << lane) - 1u));
+        smem_row_offset[v] = perm_row * vec_stride;
+        smem_scale[v] = params.scales ? params.scales[k_offset] : 1.f;
+        if constexpr (HasBias) smem_expert_id[v] = eid;
+      }
+      if (lane == 0) {
+        smem_valid_k = skip ? -1 : __popc(valid_mask);
+      }
+    }
+    __syncthreads();
+    int const valid_k = smem_valid_k;
+    if constexpr (NoFilling) {
+      if (valid_k < 0) return;
+    }
+    if (in_bounds) {
+      auto load = [&](int v) { return loadMoeGemmVector(input + smem_row_offset[v] + vec_col); };
+      auto accumulate = [&](int v, InputElem const& in) {
+        ComputeElem val = arrayConvert<InputElem, ComputeElem>(in);
+        if constexpr (HasBias) {
+          auto const& b = bias[smem_expert_id[v] * vec_stride + vec_col];
+          val = val + arrayConvert<BiasElem, ComputeElem>(b);
+        }
+        float const scale = smem_scale[v];
+#pragma unroll
+        for (int i = 0; i < VEC; ++i) {
+          acc[i] = fmaf(scale, val[i], acc[i]);
+        }
+      };
+      int v = 0;
+      for (; v + 3 < valid_k; v += 4) {
+        auto const in0 = load(v);
+        auto const in1 = load(v + 1);
+        auto const in2 = load(v + 2);
+        auto const in3 = load(v + 3);
+        accumulate(v, in0);
+        accumulate(v + 1, in1);
+        accumulate(v + 2, in2);
+        accumulate(v + 3, in3);
+      }
+      for (; v < valid_k; ++v) {
+        accumulate(v, load(v));
+      }
+    }
+    if (k_base + K_CHUNK < params.experts_per_token) __syncthreads();
+  }
+
+  if (in_bounds) {
+    auto* dst = params.output + row * params.unpadded_cols + vec_col * VEC;
+    if constexpr (std::is_same_v<OutputType, float> && VEC == 8) {
+      auto* out = reinterpret_cast<float4*>(dst);
+      out[0] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+      out[1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+    } else {
+      auto const result = arrayConvert<ComputeElem, OutputElem>(acc);
+      if constexpr (sizeof(OutputElem) == sizeof(uint4)) {
+        *reinterpret_cast<uint4*>(dst) = cutlass::platform::bit_cast<uint4>(result);
+      } else {
+        *reinterpret_cast<OutputElem*>(dst) = result;
+      }
+    }
+  }
+}
+
+template <class Params, bool HasBias, bool Vec128>
+__global__ void finalizeMoeRoutingKernel(Params params) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
 #endif
-
-  // Rows at or beyond the device token count hold no token: they are neither read nor written, so
-  // the launcher sizes the grid by the SM count instead of the host-side buffer rows. The count is
-  // written by an earlier kernel, so it is read after the PDL wait like every other input.
+  // The device count is produced upstream. Inactive rows, including stale routing ids, are
+  // neither read nor written. Live rows without a local expert receive zero.
   int64_t const num_live_rows =
-      num_active_tokens_ptr == nullptr
-          ? num_rows
-          : max(static_cast<int64_t>(0),
-                min(num_rows, static_cast<int64_t>(*num_active_tokens_ptr)));
-
-  for (int64_t original_row = blockIdx.x; original_row < num_live_rows; original_row += gridDim.x) {
-    auto* reduced_row_ptr_v =
-        reinterpret_cast<OutputElem*>(reduced_unpermuted_output + original_row * unpadded_cols);
-
-#pragma unroll
-    for (int elem_index = start_offset; elem_index < num_elems_in_orig_col; elem_index += stride) {
-      ComputeElem thread_output;
-      thread_output.fill(0);
-      for (int k_idx = 0; k_idx < experts_per_token; ++k_idx) {
-        int64_t const k_offset = original_row * experts_per_token + k_idx;
-        int64_t const expert_id = token_selected_experts[k_offset] - start_expert_id;
-        if (expert_id < 0 || expert_id >= num_experts_per_node) {
-          continue;
-        }
-
-        int64_t const expanded_original_row = original_row + k_idx * num_rows;
-        int64_t const expanded_permuted_row = unpermuted_row_to_permuted_row[expanded_original_row];
-
-        int64_t const expanded_rows = num_rows * experts_per_token;
-        if (expanded_permuted_row < 0 || expanded_permuted_row >= expanded_rows) {
-          continue;
-        }
-
-        float const row_scale = (SCALE_MODE == ScaleMode::NO_SCALE) ? 1.f : scales[k_offset];
-
-        auto const* expanded_permuted_rows_row_ptr =
-            expanded_permuted_rows_v + expanded_permuted_row * num_elems_in_padded_col;
-
-        ComputeElem expert_result =
-            arrayConvert<InputElem, ComputeElem>(expanded_permuted_rows_row_ptr[elem_index]);
-        if (bias) {
-          auto const* bias_ptr = bias_v + expert_id * num_elems_in_padded_col;
-          expert_result = expert_result + arrayConvert<BiasElem, ComputeElem>(bias_ptr[elem_index]);
-        }
-
-        thread_output = thread_output + row_scale * expert_result;
-      }
-
-      OutputElem output_elem = arrayConvert<ComputeElem, OutputElem>(thread_output);
-      reduced_row_ptr_v[elem_index] = output_elem;
-    }
+      params.num_active_tokens_ptr == nullptr
+          ? params.num_rows
+          : max(int64_t{0},
+                min(params.num_rows, static_cast<int64_t>(*params.num_active_tokens_ptr)));
+  for (int64_t row = blockIdx.y; row < num_live_rows; row += gridDim.y) {
+    finalizeMoeRoutingRow<HasBias, Vec128, false>(params, row);
+    if (row + gridDim.y < num_live_rows) __syncthreads();
   }
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
 
-// Final kernel to unpermute and scale
-// This kernel unpermutes the original data, does the k-way reduction and performs the final skip
-// connection.
-template <typename OutputType, class GemmOutputType, class ScaleBiasType, ScaleMode SCALE_MODE>
-__global__ void finalizeMoeRoutingNoFillingKernel(
-    GemmOutputType const* expanded_permuted_rows, OutputType* reduced_unpermuted_output,
-    ScaleBiasType const* bias, float const* scales, int const* const unpermuted_row_to_permuted_row,
-    int const* permuted_row_to_unpermuted_row, int const* token_selected_experts,
-    int64_t const* expert_first_token_offset, int64_t const num_rows, int64_t const padded_cols,
-    int64_t const unpadded_cols, int64_t const experts_per_token, int const num_experts_per_node,
-    int const start_expert_id) {
-  assert(padded_cols % 4 == 0);
-  assert(unpadded_cols % 4 == 0);
-  assert(unpadded_cols <= padded_cols);
-
+template <class Params, bool HasBias, bool Vec128>
+__global__ void finalizeMoeRoutingNoFillingKernel(Params params) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaGridDependencySynchronize();
 #endif
-
-  int64_t const num_valid_tokens = expert_first_token_offset[num_experts_per_node];
-  for (int64_t expanded_permuted_row = blockIdx.x; expanded_permuted_row < num_valid_tokens;
-       expanded_permuted_row += gridDim.x) {
-    int64_t unpermuted_row = permuted_row_to_unpermuted_row[expanded_permuted_row];
-
-    // Duplicate and permute rows
-    int64_t const source_k_rank = unpermuted_row / num_rows;
-    int64_t const source_row = unpermuted_row % num_rows;
-
-    // If the expert is the first selected (valid) one of the corresponding token on the current EP
-    // rank, do reduction; otherwise, skip.
-    bool is_first_selected_expert = true;
-    for (int k_idx = 0; k_idx < source_k_rank; ++k_idx) {
-      int const expert_id =
-          token_selected_experts[source_row * experts_per_token + k_idx] - start_expert_id;
-      if (expert_id >= 0 && expert_id < num_experts_per_node) {
-        is_first_selected_expert = false;
-        break;
-      }
-    }
-    if (!is_first_selected_expert) {
-      continue;
-    }
-
-    OutputType* reduced_row_ptr = reduced_unpermuted_output + source_row * unpadded_cols;
-
-    // Load 128-bits per thread, according to the smallest data type we read/write
-    constexpr int64_t FINALIZE_ELEM_PER_THREAD =
-        128 / std::min(sizeof_bits<OutputType>::value, sizeof_bits<GemmOutputType>::value);
-
-    int64_t const start_offset = threadIdx.x;
-    int64_t const stride = FINALIZE_THREADS_PER_BLOCK;
-    int64_t const num_elems_in_padded_col = padded_cols / FINALIZE_ELEM_PER_THREAD;
-    int64_t const num_elems_in_orig_col = unpadded_cols / FINALIZE_ELEM_PER_THREAD;
-
-    using BiasElem = cutlass::Array<ScaleBiasType, FINALIZE_ELEM_PER_THREAD>;
-    using InputElem = cutlass::Array<GemmOutputType, FINALIZE_ELEM_PER_THREAD>;
-    using OutputElem = cutlass::Array<OutputType, FINALIZE_ELEM_PER_THREAD>;
-    using ComputeElem = cutlass::Array<float, FINALIZE_ELEM_PER_THREAD>;
-    auto const* bias_v = reinterpret_cast<BiasElem const*>(bias);
-    auto const* expanded_permuted_rows_v =
-        reinterpret_cast<InputElem const*>(expanded_permuted_rows);
-    auto* reduced_row_ptr_v = reinterpret_cast<OutputElem*>(reduced_row_ptr);
-
-    for (int elem_index = start_offset; elem_index < num_elems_in_padded_col;
-         elem_index += stride) {
-      if (elem_index >= num_elems_in_orig_col) continue;  // Skip writing beyond original columns
-
-      ComputeElem thread_output;
-      thread_output.fill(0);
-      for (int k_idx = 0; k_idx < experts_per_token; ++k_idx) {
-        int64_t const k_offset = source_row * experts_per_token + k_idx;
-        int64_t const expert_id = token_selected_experts[k_offset] - start_expert_id;
-        if (expert_id < 0 || expert_id >= num_experts_per_node) {
-          continue;
-        }
-
-        int64_t const expanded_permuted_row_from_k_idx =
-            unpermuted_row_to_permuted_row[source_row + k_idx * num_rows];
-
-        float const row_scale = (SCALE_MODE == ScaleMode::NO_SCALE) ? 1.f : scales[k_offset];
-
-        auto const* expanded_permuted_rows_row_ptr =
-            expanded_permuted_rows_v + expanded_permuted_row_from_k_idx * num_elems_in_padded_col;
-
-        ComputeElem expert_result =
-            arrayConvert<InputElem, ComputeElem>(expanded_permuted_rows_row_ptr[elem_index]);
-
-        if (bias) {
-          auto const* bias_ptr = bias_v + expert_id * num_elems_in_padded_col;
-          expert_result = expert_result + arrayConvert<BiasElem, ComputeElem>(bias_ptr[elem_index]);
-        }
-
-        thread_output = thread_output + row_scale * expert_result;
-      }
-      OutputElem output_elem = arrayConvert<ComputeElem, OutputElem>(thread_output);
-      reduced_row_ptr_v[elem_index] = output_elem;
-    }
+  // The prologue already excluded inactive and remote routes from this prefix.
+  int64_t const num_valid_tokens = params.expert_first_token_offset[params.num_experts_per_node];
+  for (int64_t perm_row = blockIdx.y; perm_row < num_valid_tokens; perm_row += gridDim.y) {
+    int const unpermuted_row = params.permuted_to_unpermuted[perm_row];
+    int const num_rows = static_cast<int>(params.num_rows);
+    finalizeMoeRoutingRow<HasBias, Vec128, true>(params, unpermuted_row % num_rows,
+                                                 unpermuted_row / num_rows);
+    if (perm_row + gridDim.y < num_valid_tokens) __syncthreads();
   }
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
+}
+
+template <class Params, bool HasBias, bool Vec128>
+static auto selectFinalizeMoeRoutingKernel(bool no_filling) {
+  return no_filling ? &finalizeMoeRoutingNoFillingKernel<Params, HasBias, Vec128>
+                    : &finalizeMoeRoutingKernel<Params, HasBias, Vec128>;
 }
 
 template <class OutputType, class GemmOutputType, class ScaleBiasType>
@@ -2622,13 +2753,45 @@ void finalizeMoeRoutingKernelLauncher(
     int64_t const experts_per_token, int64_t const num_experts_per_node,
     MOEParallelismConfig parallelism_config, bool const enable_alltoall, bool enable_pdl,
     cudaStream_t stream) {
-  // Only add bias on rank 0 for tensor parallelism
-  bool const is_rank_0 = parallelism_config.tp_rank == 0;
-  ScaleBiasType const* bias_ptr = is_rank_0 ? bias : nullptr;
+  if (num_rows <= 0 || unpadded_cols <= 0) return;
+  assert(unpadded_cols <= padded_cols);
+  // Only add bias on rank 0 for tensor parallelism.
+  ScaleBiasType const* bias_ptr = parallelism_config.tp_rank == 0 ? bias : nullptr;
   int const start_expert_id = num_experts_per_node * parallelism_config.ep_rank;
+  using Params = FinalizeMoeRoutingParams<OutputType, GemmOutputType, ScaleBiasType>;
+  Params const params{expanded_permuted_rows,
+                      reduced_unpermuted_output,
+                      bias_ptr,
+                      final_scales,
+                      unpermuted_row_to_permuted_row,
+                      permuted_row_to_unpermuted_row,
+                      token_selected_experts,
+                      expert_first_token_offset,
+                      num_rows,
+                      num_active_tokens_ptr,
+                      padded_cols,
+                      unpadded_cols,
+                      experts_per_token,
+                      static_cast<int>(num_experts_per_node),
+                      start_expert_id};
 
-  cudaLaunchConfig_t config;
-  config.dynamicSmemBytes = 0;
+  constexpr int VEC = Params::VEC;
+  bool const vec128 = padded_cols % VEC == 0 && unpadded_cols % VEC == 0 &&
+                      reinterpret_cast<uintptr_t>(expanded_permuted_rows) % 16 == 0 &&
+                      reinterpret_cast<uintptr_t>(reduced_unpermuted_output) % 16 == 0 &&
+                      reinterpret_cast<uintptr_t>(bias_ptr) % 16 == 0;
+  int64_t const num_vec_cols = unpadded_cols / (vec128 ? VEC : 1);
+  int const threads = num_rows <= 64 && !num_active_tokens_ptr && num_vec_cols >= 128 ? 64 : 128;
+  int64_t const h_tiles = ceilDiv(num_vec_cols, threads);
+  int64_t row_blocks = std::min<int64_t>(num_rows, 65535);
+  if (num_active_tokens_ptr) {
+    int const smCount = tensorrt_llm::common::getMultiProcessorCount();
+    row_blocks = std::min(num_rows, std::max<int64_t>(1, (smCount * 8) / h_tiles));
+  }
+
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(h_tiles, row_blocks);
+  config.blockDim = threads;
   config.stream = stream;
   cudaLaunchAttribute attrs[1];
   attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -2636,44 +2799,13 @@ void finalizeMoeRoutingKernelLauncher(
   config.numAttrs = 1;
   config.attrs = attrs;
 
-  if (parallelism_config.ep_size > 1 && enable_alltoall) {
-    // If all-to-all comm is enabled, finalizeMoeRouting doesn't need to fill the invalid output
-    // tokens with zeros.
-    static int const smCount = tensorrt_llm::common::getMultiProcessorCount();
-    // Note: Launching 8 blocks per SM can fully leverage the memory bandwidth (tested on B200).
-    int64_t const blocks = smCount * 8;
-    int64_t const threads = FINALIZE_THREADS_PER_BLOCK;
-    config.gridDim = blocks;
-    config.blockDim = threads;
-    auto func = final_scales
-                    ? &finalizeMoeRoutingNoFillingKernel<OutputType, GemmOutputType, ScaleBiasType,
-                                                         ScaleMode::DEFAULT>
-                    : &finalizeMoeRoutingNoFillingKernel<OutputType, GemmOutputType, ScaleBiasType,
-                                                         ScaleMode::NO_SCALE>;
-    cudaLaunchKernelEx(&config, func, expanded_permuted_rows, reduced_unpermuted_output, bias_ptr,
-                       final_scales, unpermuted_row_to_permuted_row, permuted_row_to_unpermuted_row,
-                       token_selected_experts, expert_first_token_offset, num_rows, padded_cols,
-                       unpadded_cols, experts_per_token, num_experts_per_node, start_expert_id);
-  } else {
-    // If all-gather reduce-scatter is used, finalizeMoeRouting must fill invalid output tokens with
-    // zeros. With a device token count the kernel strides over the live rows only, so a persistent
-    // grid replaces the one-block-per-buffer-row launch.
-    static int const smCount = tensorrt_llm::common::getMultiProcessorCount();
-    int64_t const blocks = num_active_tokens_ptr == nullptr
-                               ? num_rows
-                               : std::min<int64_t>(num_rows, static_cast<int64_t>(smCount) * 8);
-    int64_t const threads = FINALIZE_THREADS_PER_BLOCK;
-    config.gridDim = blocks;
-    config.blockDim = threads;
-    auto func = final_scales ? &finalizeMoeRoutingKernel<OutputType, GemmOutputType, ScaleBiasType,
-                                                         ScaleMode::DEFAULT>
-                             : &finalizeMoeRoutingKernel<OutputType, GemmOutputType, ScaleBiasType,
-                                                         ScaleMode::NO_SCALE>;
-    cudaLaunchKernelEx(&config, func, expanded_permuted_rows, reduced_unpermuted_output, bias_ptr,
-                       final_scales, unpermuted_row_to_permuted_row, token_selected_experts,
-                       num_rows, num_active_tokens_ptr, padded_cols, unpadded_cols,
-                       experts_per_token, num_experts_per_node, start_expert_id);
-  }
+  bool const no_filling = parallelism_config.ep_size > 1 && enable_alltoall;
+  auto* func = vec128
+                   ? (bias_ptr ? selectFinalizeMoeRoutingKernel<Params, true, true>(no_filling)
+                               : selectFinalizeMoeRoutingKernel<Params, false, true>(no_filling))
+                   : (bias_ptr ? selectFinalizeMoeRoutingKernel<Params, true, false>(no_filling)
+                               : selectFinalizeMoeRoutingKernel<Params, false, false>(no_filling));
+  cudaLaunchKernelEx(&config, func, params);
 }
 
 #define INSTANTIATE_FINALIZE_MOE_ROUTING(OutputT, GemmOutputT, ScaleBiasT)                  \
@@ -2964,6 +3096,105 @@ __global__ __launch_bounds__(MAX_ACTIVATION_THREADS_PER_BLOCK) void doActivation
   static_assert(!IsNVFP44Over6Config<NVFP4_4OVER6_CONFIG>::value || IsNVFP4,
                 "NVFP4 4over6 requires NVFP4 block scaling");
 
+  if constexpr (WriteFp8BlockScale && ACTIVATION_ELEM_PER_THREAD == 8) {
+    using GemmElem = cutlass::Array<GemmOutputType, 8>;
+    using BiasElem = cutlass::Array<ScaleBiasType, 8>;
+    using ComputeElem = cutlass::Array<float, 8>;
+    __shared__ float smem_scales[MAX_ACTIVATION_THREADS_PER_BLOCK / 16][SCALE_TILE_ROWS];
+    __shared__ int64_t smem_scale_row[SCALE_TILE_ROWS];
+    __shared__ int smem_expert[SCALE_TILE_ROWS];
+
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaGridDependencySynchronize();
+#endif
+    int64_t const num_valid_tokens = expert_first_token_offset[num_experts_per_node];
+    int64_t const rows_per_block = ceilDiv(num_valid_tokens, static_cast<int64_t>(gridDim.x));
+    int64_t const row_begin = blockIdx.x * rows_per_block;
+    int64_t const row_end = min(row_begin + rows_per_block, num_valid_tokens);
+    int const num_k_blocks = inter_size / 128;
+    int const blocks_per_step = blockDim.x / 16;
+    int64_t const vec_cols = inter_size / 8;
+    int64_t const gemm_stride = vec_cols * gated_size_mul;
+    auto const* gemm = reinterpret_cast<GemmElem const*>(gemm_result);
+    auto const* bias = reinterpret_cast<BiasElem const*>(bias_ptr);
+    auto* out = reinterpret_cast<uint64_t*>(fp8_block_scale_out.fp8_out);
+
+    // Expert runs are sorted. One thread walks them for the entire contiguous CTA slice.
+    int expert = 0;
+    if (tid == 0 && row_begin < row_end) {
+      expert = findTotalEltsLessThanTarget(expert_first_token_offset, num_experts_per_node,
+                                           row_begin + 1) -
+               1;
+    }
+    for (int64_t tile_begin = row_begin; tile_begin < row_end; tile_begin += SCALE_TILE_ROWS) {
+      int const step_rows = min(int64_t{SCALE_TILE_ROWS}, row_end - tile_begin);
+      if (tid == 0) {
+        for (int r = 0; r < step_rows; ++r) {
+          int64_t const token = tile_begin + r;
+          while (expert + 1 < num_experts_per_node &&
+                 expert_first_token_offset[expert + 1] <= token) {
+            ++expert;
+          }
+          smem_expert[r] = expert;
+          smem_scale_row[r] =
+              token + fp8BlockScaleExpertPad(expert_first_token_offset[expert], expert);
+        }
+      }
+      __syncthreads();
+
+      for (int kb_begin = 0; kb_begin < num_k_blocks; kb_begin += blocks_per_step) {
+        int64_t const vec = kb_begin * 16 + tid;
+        if (vec < vec_cols) {
+          for (int r = 0; r < step_rows; ++r) {
+            int64_t const token = tile_begin + r;
+            int const eid = smem_expert[r];
+            ActFn fn{};
+            setPerExpertActivationParams(fn, activation_params, eid);
+            auto load_value = [&](int64_t col) {
+              auto const in = loadMoeGemmVector(gemm + token * gemm_stride + col);
+              auto val = arrayConvert<GemmElem, ComputeElem>(in);
+              if (bias) {
+                int64_t const bias_row = bias_is_broadcast ? eid : token;
+                val = val + arrayConvert<BiasElem, ComputeElem>(bias[bias_row * gemm_stride + col]);
+              }
+              return val;
+            };
+            auto const activation = [&]() {
+              if constexpr (IsGated) {
+                return fn(load_value(vec + vec_cols), load_value(vec));
+              } else {
+                return fn(load_value(vec));
+              }
+            }();
+            float const quant = fp8_quant ? fp8_quant[use_per_expert_act_scale ? eid : 0] : 1.f;
+            // Match the unfused BF16 intermediate before reducing the 1x128 maximum.
+            float rounded[8];
+            float amax = 0.f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              rounded[i] = static_cast<float>(static_cast<GemmOutputType>(activation[i] * quant));
+              amax = fmaxf(amax, fabsf(rounded[i]));
+            }
+            float const scale = fp8BlockQuantScale<16>(amax);
+            float2 pairs[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              pairs[i] = make_float2(rounded[i * 2] * scale, rounded[i * 2 + 1] * scale);
+            }
+            out[token * vec_cols + vec] = fp32_vec_to_e4m3(pairs);
+            if ((tid & 15) == 0) smem_scales[tid >> 4][r] = 1.f / scale;
+          }
+        }
+        storeFp8BlockScaleTile(fp8_block_scale_out, smem_scales, smem_scale_row, step_rows,
+                               kb_begin, min(blocks_per_step, num_k_blocks - kb_begin));
+      }
+    }
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    return;
+  }
+
   // This should be VecSize * 4 elements
   // We assume at least VecSize alignment or the quantization will fail
   int64_t const min_k_dim_alignment =
@@ -3111,19 +3342,6 @@ __global__ __launch_bounds__(MAX_ACTIVATION_THREADS_PER_BLOCK) void doActivation
         auto out_vec = cutlass::platform::bit_cast<OutputElem>(res);
         cutlass::arch::global_store<OutputElem, sizeof(OutputElem)>(out_vec,
                                                                     output_vec + elem_index, true);
-      } else if constexpr (WriteFp8BlockScale && ACTIVATION_ELEM_PER_THREAD == 8) {
-        // Round through GemmOutputType (bf16) first to match the standalone unfused path.
-        float rounded[ACTIVATION_ELEM_PER_THREAD];
-#pragma unroll
-        for (int k = 0; k < ACTIVATION_ELEM_PER_THREAD; ++k) {
-          rounded[k] = static_cast<float>(static_cast<GemmOutputType>(post_act_val[k]));
-        }
-        int64_t const scale_row = token + fp8BlockScaleExpertPad(num_tokens_before_expert, expert);
-        fp8BlockScaleQuantize(
-            rounded,
-            fp8_block_scale_out.fp8_out + output_offset + elem_index * ACTIVATION_ELEM_PER_THREAD,
-            fp8_block_scale_out.scales, elem_index >> 4, fp8_block_scale_out.scale_leading_dim,
-            scale_row, (elem_index & 15) == 0, static_cast<unsigned>(tid & 31));
       } else {
         auto out_vec = arrayConvert<ComputeElem, OutputElem>(post_act_val);
         cutlass::arch::global_store<OutputElem, sizeof(OutputElem)>(out_vec,
@@ -4736,6 +4954,9 @@ void CutlassMoeFCRunner<
   static constexpr bool fp8_scales_required = std::is_same<WeightType, __nv_fp8_e4m3>::value ||
                                               std::is_same<WeightType, __nv_fp8_e5m2>::value;
 
+  // An empty input may have null data pointers and cannot launch the single-block sort.
+  if (num_rows == 0 && !min_latency_mode) return;
+
   auto const* input_activations = static_cast<InputType const*>(input_activations_void);
   auto const* input_sf =
       input_sf_void
@@ -5032,7 +5253,8 @@ void CutlassMoeFCRunner<
             input_activations, Fp8BlockScaleActOutput{fp8_a, fp8_scales, fc1_scale_leading_dim},
             token_topk_unpermuted_scales, permuted_token_final_scales_,
             permuted_row_to_unpermuted_row_, num_rows, hidden_size, experts_per_token,
-            num_experts_per_node, expert_first_token_offset_, enable_pdl, stream);
+            num_experts_per_node, expert_first_token_offset_, glu_inter_result_,
+            parallelism_config.ep_size, enable_pdl, stream);
       } else {
         TLLM_CHECK_WITH_INFO(false, "Prequantized block-scale FC1 assumes BF16 InputType");
       }
