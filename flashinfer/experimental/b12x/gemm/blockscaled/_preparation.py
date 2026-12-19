@@ -1422,12 +1422,14 @@ class _PackedRegimeState:
     capacity: _PackedExecutionState
     exact: MappingProxyType
     a16_capacity: _PackedExecutionState | None = None
+    alternate: _PackedExecutionState | None = None
 
     @property
     def required_workspace(self) -> int:
         return max(
             (
                 self.capacity.required_workspace,
+                self.alternate.required_workspace if self.alternate else 0,
                 *(state.required_workspace for state in self.exact.values()),
                 *(
                     ()
@@ -1437,19 +1439,31 @@ class _PackedRegimeState:
             )
         )
 
-    def resolve(self, source: torch.Tensor) -> _PackedExecutionState:
-        return self.resolve_rows(source.numel() // self.capacity.query.in_features)
+    def resolve(
+        self, source: torch.Tensor, required_mode="any"
+    ) -> _PackedExecutionState:
+        return self.resolve_rows(
+            source.numel() // self.capacity.query.in_features, required_mode
+        )
 
-    def resolve_rows(self, rows: int) -> _PackedExecutionState:
+    def resolve_rows(self, rows: int, required_mode="any") -> _PackedExecutionState:
         if rows > self.capacity.query.num_tokens:
             raise ValueError(
                 f"packed execution rows {rows} exceed capacity "
                 f"{self.capacity.query.num_tokens}"
             )
-        if rows in self.exact:
-            return self.exact[rows]
-        if self.a16_capacity is not None and rows <= self.a16_capacity.query.num_tokens:
-            return self.a16_capacity
+        state = self.exact.get(rows)
+        if state is None:
+            state = self.capacity
+            if (
+                self.a16_capacity is not None
+                and rows <= self.a16_capacity.query.num_tokens
+            ):
+                state = self.a16_capacity
+        if required_mode == "any" or state.config.mode == required_mode:
+            return state
+        if self.alternate is not None and self.alternate.config.mode == required_mode:
+            return self.alternate
         return self.capacity
 
 
@@ -1458,6 +1472,7 @@ def plan_regimes(
     *,
     exact_m: tuple[int, ...] = (),
     a16_max_tokens: int = 0,
+    prepare_both_modes: bool = False,
     invocation=FrozenMapping(),
     override=None,
 ):
@@ -1465,6 +1480,9 @@ def plan_regimes(
 
     ``a16_max_tokens`` is inclusive; zero leaves precision unconstrained by
     token count. Larger calls retain the query's activation mode.
+    For scaled PRQ or NVFP4, set prepare_both_modes on a quantized query
+    to allow mm(required_mode="a16" or "quantized") at every row count.
+    Capture a separate CUDA graph for each precision.
     """
     if not isinstance(query, BlockscaledQuery):
         raise TypeError("packed regime planning requires BlockscaledQuery")
@@ -1493,11 +1511,26 @@ def plan_regimes(
         for rows, child in child_queries.items()
     }
 
+    alternate = None
+    if prepare_both_modes:
+        if (
+            query.recipe not in ("nvfp4", *PRQ_RECIPES)
+            or query.activation_mode != "quantized"
+            or not query.activation_scale_available
+        ):
+            raise ValueError(
+                "prepare_both_modes requires scaled quantized PRQ or NVFP4"
+            )
+        mode = "quantized" if cutoff == query.num_tokens else "a16"
+        alternate = _plan_bf16(replace(query, activation_mode=mode))
+
     def assemble(states, device):
         del device
         capacity = states[query.num_tokens]
         exact = MappingProxyType({rows: states[rows] for rows in counts})
-        return _PackedRegimeState(capacity, exact, states[cutoff] if cutoff else None)
+        return _PackedRegimeState(
+            capacity, exact, states[cutoff] if cutoff else None, states.get(0)
+        )
 
     return _CompositePlan(
         component_id="gemm.blockscaled_precision",
@@ -1509,6 +1542,7 @@ def plan_regimes(
             }
         ),
         variants=children,
+        alternate_capacity=alternate,
         _assemble=assemble,
     )
 
