@@ -24,6 +24,7 @@
 #include <flashinfer/math.cuh>
 #include <flashinfer/mma.cuh>
 #include <flashinfer/vec_dtypes.cuh>
+#include <type_traits>
 
 namespace flashinfer {
 namespace qsa_sparse_paged {
@@ -31,7 +32,7 @@ namespace qsa_sparse_paged {
 // Sparse paged GQA attention over an NVFP4, FP8-e4m3 or BF16 KV cache (head_dim 256), with the
 // semantics of vLLM's Triton qsa_sparse_paged_attention: one CTA per (row, KV head, split) walks
 // tiles of the row's selection, the attention output is rounded to BF16 before the FP32 output
-// gate, and split selections are merged through their log2-domain LSE.
+// gate (a BF16 cache may omit it), and split selections are merged through their log2-domain LSE.
 //
 // Within a tile, QK splits tokens across the four warps (warp w scores its tokens over all 256
 // dims) and PV splits dims (warp w accumulates 64 output dims over all tokens), so a warp holds a
@@ -40,9 +41,10 @@ namespace qsa_sparse_paged {
 // Lane l of a warp owns that warp's token l: it reads the selection three tiles ahead and the
 // block table two tiles ahead, so the copies never wait on index or page lookups.
 //
-// QK takes BF16 operands; K is decoded exactly to BF16 (E2M1 times its E4M3 block scale, or
-// E4M3). PV takes BF16 operands for NVFP4 and BF16, which keeps small probabilities normal, and
-// FP16 operands for FP8 like the Triton kernel. Both accumulate in FP32. K is decoded straight
+// QK takes BF16 operands; K is decoded exactly to BF16 (E2M1 times its E4M3 block scale, E4M3, or
+// E4M3 times its power-of-two row scale). PV takes BF16 operands for NVFP4, BF16 and the
+// row-scaled FP8, which keeps small probabilities normal and a scaled V in range, and FP16
+// operands for plain FP8 like the Triton kernel. Both accumulate in FP32. K is decoded straight
 // into MMA B fragments; a dot product and an output column do not care about the order of dims,
 // so both are permuted (see qk_dim):
 //  * QK: quad lane t only touches dims [64t, 64t + 64) of a token, and Q is staged with the same
@@ -54,7 +56,9 @@ namespace qsa_sparse_paged {
 // BF16 rows are unpadded 512 bytes and store 16-byte chunk c of stage token r at c ^ (r % 8)
 // instead, so three BF16 CTAs fit in the 228 KB of an SM90 SM.
 
-enum class KvFormat { kNVFP4, kFP8, kBF16 };
+// kFP8Row is the fp8_ds_mla row: K and V are E4M3 with a power-of-two FP32 scale per 128 values,
+// and the four scales [K0, K1, V0, V1] sit in the 16 bytes after the data of the same KV row.
+enum class KvFormat { kNVFP4, kFP8, kBF16, kFP8Row };
 
 constexpr uint32_t kHeadDim = 256;
 constexpr uint32_t kNumWarps = 4;
@@ -90,6 +94,21 @@ struct KvTraits<KvFormat::kBF16> {
   static constexpr uint32_t kTileTokens = 32;
   using PvType = nv_bfloat16;
 };
+template <>
+struct KvTraits<KvFormat::kFP8Row> {
+  // The FP8 row plus a 17th 16-byte chunk for the scales, in the 16 bytes kFP8 leaves empty.
+  static constexpr uint32_t kChunks = kHeadDim / 16 + 1;
+  static constexpr uint32_t kRowBytes = 16 * kChunks;
+  static constexpr uint32_t kTileTokens = 64;
+  // A scaled V can exceed the FP16 range, so P and V are BF16 here.
+  using PvType = nv_bfloat16;
+};
+
+// Formats whose scales are copied into the last chunk of each shared-memory row, from sf_*.
+template <KvFormat F>
+constexpr bool kRowScales = F == KvFormat::kNVFP4 || F == KvFormat::kFP8Row;
+// kFP8Row: byte offset of the scale chunk in a shared-memory row.
+constexpr uint32_t kRowScaleOffset = 16 * (kHeadDim / 16);
 
 struct Params {
   const nv_bfloat16* q;
@@ -100,7 +119,7 @@ struct Params {
   const int32_t* indices;
   const int32_t* block_table;
   const int32_t* token_to_req;
-  const nv_bfloat16* gate;  // contiguous [num_rows, num_qo_heads, kHeadDim]
+  const nv_bfloat16* gate;  // contiguous [num_rows, num_qo_heads, kHeadDim]; unused without a gate
   nv_bfloat16* out;
   float* partial_out;  // [num_splits, num_rows, num_qo_heads, kHeadDim], split > 1 only
   float* partial_lse;  // [num_splits, num_rows, num_qo_heads], split > 1 only
@@ -126,8 +145,17 @@ struct MergeParams {
   int32_t num_rows, num_qo_heads, num_splits;
 };
 
+// kFP8Row: the V scales {a, b} (see RowScale) of every token of a tile for the scale group of one
+// warp, built once per tile instead of once per lane. Other formats add nothing: an empty base.
 template <KvFormat F>
-struct SharedStorage {
+struct RowScaleTable {};
+template <>
+struct RowScaleTable<KvFormat::kFP8Row> {
+  alignas(8) uint2 v_scale[kNumWarps][KvTraits<KvFormat::kFP8Row>::kTileTokens];
+};
+
+template <KvFormat F>
+struct SharedStorage : RowScaleTable<F> {
   using Traits = KvTraits<F>;
   alignas(16) uint8_t k[2][Traits::kTileTokens][Traits::kRowBytes];  // [stage][token]
   alignas(16) uint8_t v[2][Traits::kTileTokens][Traits::kRowBytes];
@@ -142,7 +170,7 @@ template <KvFormat F>
 __device__ __forceinline__ uint32_t qk_dim(uint32_t s, uint32_t t) {
   if constexpr (F == KvFormat::kNVFP4) {
     return 64 * t + 4 * s;
-  } else if constexpr (F == KvFormat::kFP8) {
+  } else if constexpr (F == KvFormat::kFP8 || F == KvFormat::kFP8Row) {
     return 64 * t + 16 * ((s / 4 + 2 * (t / 2)) % 4) + 4 * (s % 4);
   } else {
     return 64 * t + 8 * ((s / 2 + 2 * t) % 8) + 4 * (s % 2);
@@ -199,20 +227,27 @@ __device__ __forceinline__ void copy_rows(uint8_t* rows, const uint8_t* data, co
                                           int64_t data_offset, int64_t sf_offset, uint32_t valid,
                                           uint32_t lane) {
   using Traits = KvTraits<F>;
-  constexpr uint32_t kCopies = Traits::kTileTokens / kNumWarps * Traits::kChunks;
+  // A row with scales ends in a scale chunk that comes from sf, not data. It is copied after the
+  // data chunks by the lane that owns the token, which holds that token's offset already.
+  constexpr uint32_t kDataChunks = kRowScales<F> ? Traits::kChunks - 1 : Traits::kChunks;
+  constexpr uint32_t kCopies = Traits::kTileTokens / kNumWarps * kDataChunks;
 #pragma unroll
   for (uint32_t e0 = 0; e0 < kCopies; e0 += 32) {
-    const uint32_t e = e0 + lane, token = e / Traits::kChunks, chunk = e % Traits::kChunks;
+    const uint32_t e = e0 + lane, token = e / kDataChunks, chunk = e % kDataChunks;
     const uint8_t* src = data + __shfl_sync(0xffffffffu, data_offset, token) + 16 * chunk;
-    if constexpr (F == KvFormat::kNVFP4) {
-      const int64_t token_sf = __shfl_sync(0xffffffffu, sf_offset, token);
-      if (chunk == Traits::kChunks - 1) src = sf + token_sf;
-    }
     if (kCopies % 32 == 0 || e < kCopies) {
       cp_async::pred_load_128b<cp_async::PrefetchMode::kNoPrefetch,
                                cp_async::SharedMemFillMode::kFillZero>(
           rows + token * Traits::kRowBytes + chunk_offset<F>(chunk, token), src,
           (valid >> token) & 1u);
+    }
+  }
+  if constexpr (kRowScales<F>) {
+    if (lane < Traits::kTileTokens / kNumWarps) {
+      cp_async::pred_load_128b<cp_async::PrefetchMode::kNoPrefetch,
+                               cp_async::SharedMemFillMode::kFillZero>(
+          rows + lane * Traits::kRowBytes + chunk_offset<F>(kDataChunks, lane), sf + sf_offset,
+          (valid >> lane) & 1u);
     }
   }
 }
@@ -322,7 +357,58 @@ __device__ __forceinline__ uint2 e4m3x4_to_bf16x4_x2m120(uint32_t q) {
                     ((q << 8) & 0x80008000u) | (((q << 8) & 0x7F007F00u) >> 4));
 }
 
-template <KvFormat F>
+// A kFP8Row scale (zero, or a power of two, FP32 subnormals included) as two BF16 pairs {a, b}.
+// With d = the E4M3 code placed in the BF16 exponent range, i.e. its value * 2**-120 (exact, also
+// for E4M3 subnormals), (d * a) * b is code * scale rounded once to BF16: round to nearest even,
+// BF16 subnormals below 2**-126, +-Inf past the BF16 range, the sign of a zero kept. a = min(scale
+// * 2**120, 2**127) and b = max(scale * 2**-7, 1) are exact powers of two, so each factor is exact
+// in BF16 where one BF16 multiply could not take the whole scale; a covers every scale up to 2**7
+// and b the rest. The FP32 multiplies are written in PTX so that they keep subnormal scales.
+// For every scale up to 2**7 b is exactly 1, and then (d * a) * b is d * a: a warp whose rows all
+// have b == 1 skips the second multiply.
+struct RowScale {
+  uint32_t a, b;
+};
+
+constexpr uint32_t kUnitScalePair = 0x3F803F80u;  // BF16 1.0 pair: b of every scale up to 2**7
+
+__device__ __forceinline__ float mul_f32_keep_subnormals(float x, float y) {
+  float r;
+  asm("mul.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(x), "f"(y));
+  return r;
+}
+
+// A power of two (or zero) FP32 as a BF16 pair: its sign, exponent and zero mantissa are the top
+// 16 bits, so the conversion is exact.
+__device__ __forceinline__ uint32_t splat_bf16(float power_of_two) {
+  const uint32_t bits = __float_as_uint(power_of_two);
+  return __byte_perm(bits, bits, 0x3232u);
+}
+
+__device__ __forceinline__ RowScale make_row_scale(uint32_t scale_bits) {
+  const float scale = __uint_as_float(scale_bits);
+  const float a = fminf(mul_f32_keep_subnormals(scale, __uint_as_float(0x7B800000u)),  // 2**120
+                        __uint_as_float(0x7F000000u));                                 // 2**127
+  const float b = fmaxf(mul_f32_keep_subnormals(scale, __uint_as_float(0x3C000000u)),  // 2**-7
+                        1.f);
+  return {splat_bf16(a), splat_bf16(b)};
+}
+
+// Four E4M3 codes times one kFP8Row scale as two BF16 pairs (codes 0, 1 and codes 2, 3). kUnitB
+// says scale.b == kUnitScalePair, which drops the multiply by it.
+template <bool kUnitB>
+__device__ __forceinline__ uint2 dequant_e4m3x4_row_scaled(uint32_t q, RowScale scale) {
+  uint2 d = e4m3x4_to_bf16x4_x2m120(q);
+  d.x = mul_bf16x2(d.x, scale.a);
+  d.y = mul_bf16x2(d.y, scale.a);
+  if constexpr (!kUnitB) {
+    d.x = mul_bf16x2(d.x, scale.b);
+    d.y = mul_bf16x2(d.y, scale.b);
+  }
+  return d;
+}
+
+template <KvFormat F, bool kHasGate = true>
 __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const Params p) {
   using Traits = KvTraits<F>;
   using PvType = typename Traits::PvType;
@@ -420,7 +506,7 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
     const int64_t block = valid ? page : 0;
     data_offset =
         block * p.data_stride_block + offset * p.data_stride_token + kv_head * p.data_stride_head;
-    if constexpr (F == KvFormat::kNVFP4) {
+    if constexpr (kRowScales<F>) {
       sf_offset =
           block * p.sf_stride_block + offset * p.sf_stride_token + kv_head * p.sf_stride_head;
     }
@@ -536,6 +622,41 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
           mma::mma_sync_m16n16k16_row_col_f16f16f32<nv_bfloat16>(s, &a.x, b);
         }
       }
+    } else if constexpr (F == KvFormat::kFP8Row) {
+      const uint8_t* k1 = k0 + 8 * kRowBytes;
+      // Lane t's dims [64t, 64t + 64) all lie in K scale group t / 2, one per token.
+      const RowScale sk0 =
+          make_row_scale(*reinterpret_cast<const uint32_t*>(k0 + kRowScaleOffset + 4 * (t / 2)));
+      const RowScale sk1 =
+          make_row_scale(*reinterpret_cast<const uint32_t*>(k1 + kRowScaleOffset + 4 * (t / 2)));
+      // Every scale up to 2**7 has b == 1 (see RowScale). A warp whose tile has only such scales
+      // takes the loop without the second multiply; the branch is uniform per warp.
+      const bool unit_b =
+          __all_sync(0xffffffffu, sk0.b == kUnitScalePair && sk1.b == kUnitScalePair);
+      auto qk_steps = [&](auto unit) {
+        constexpr bool kUnitB = decltype(unit)::value;
+#pragma unroll
+        for (uint32_t c = 0; c < 4; ++c) {  // k-steps 4c .. 4c + 3
+          const uint32_t dim = qk_dim<F>(4 * c, t);
+          const uint4 raw0 = *reinterpret_cast<const uint4*>(k0 + dim);
+          const uint4 raw1 = *reinterpret_cast<const uint4*>(k1 + dim);
+          uint32_t w0[4] = {raw0.x, raw0.y, raw0.z, raw0.w};
+          uint32_t w1[4] = {raw1.x, raw1.y, raw1.z, raw1.w};
+#pragma unroll
+          for (uint32_t i = 0; i < 4; ++i) {
+            const uint2 d0 = dequant_e4m3x4_row_scaled<kUnitB>(w0[i], sk0);
+            const uint2 d1 = dequant_e4m3x4_row_scaled<kUnitB>(w1[i], sk1);
+            uint4 a = smem.q[4 * c + i][lane];
+            uint32_t b[4] = {d0.x, d0.y, d1.x, d1.y};
+            mma::mma_sync_m16n16k16_row_col_f16f16f32<nv_bfloat16>(s, &a.x, b);
+          }
+        }
+      };
+      if (unit_b) {
+        qk_steps(std::true_type{});
+      } else {
+        qk_steps(std::false_type{});
+      }
     } else {
 #pragma unroll
       for (uint32_t c = 0; c < 8; ++c) {  // k-steps 2c and 2c + 1
@@ -617,57 +738,108 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
     // PV: k-step kk is tokens 16kk .. 16kk + 15; this lane needs tokens 2t, 2t + 1, 2t + 8, 2t + 9
     // at physical dims 64 * warp + 8g .. + 7.
     const uint8_t* v_tile = &smem.v[stage][0][0];
+    if constexpr (F == KvFormat::kFP8Row) {
+      // Warp w's 64 dims are V scale group w / 2. The scales come from the V rows, which the P
+      // barrier publishes: the K row's chunk may be refilled by the next tile's copy. Each lane
+      // turns two tokens' scales into {a, b} for the whole warp; the next tile's barrier retires
+      // the reads before it writes again.
+      bool unit = true;  // every V scale of this tile has b == 1
 #pragma unroll
-    for (uint32_t kk = 0; kk < kTileTokens / 16; ++kk) {
-      uint4 a = smem.p[kk][lane];
-      uint32_t d[4][4];
-      if constexpr (F == KvFormat::kNVFP4) {
-        // d[2p + h][k]: dim 4h + k of tokens j = 2p and 2p + 1.
-        uint32_t w[4], sf_packed = 0;
+      for (uint32_t i = 0; i < kTileTokens / 32; ++i) {
+        const uint32_t token = 32 * i + lane;
+        const RowScale sv = make_row_scale(*reinterpret_cast<const uint32_t*>(
+            v_tile + token * kRowBytes + kRowScaleOffset + 4 * (2 + warp / 2)));
+        smem.v_scale[warp][token] = make_uint2(sv.a, sv.b);
+        unit = unit && sv.b == kUnitScalePair;
+      }
+      const bool unit_v = __all_sync(0xffffffffu, unit);
+      __syncwarp();
+      auto pv_steps = [&](auto unit_tag) {
+        constexpr bool kUnitB = decltype(unit_tag)::value;
 #pragma unroll
-        for (uint32_t j = 0; j < 4; ++j) {
-          const uint8_t* v_row = v_tile + (16 * kk + 2 * t + j % 2 + 8 * (j / 2)) * kRowBytes;
-          w[j] = *reinterpret_cast<const uint32_t*>(v_row + 32 * warp + 4 * g);
-          sf_packed |= uint32_t(v_row[kHeadDim / 2 + 4 * warp + g / 2]) << (8 * j);
-        }
-        const uint2 sf = e4m3x4_to_bf16x4_x2m120(sf_packed);
+        for (uint32_t kk = 0; kk < kTileTokens / 16; ++kk) {
+          uint4 a = smem.p[kk][lane];
+          uint32_t d[4][4];
 #pragma unroll
-        for (uint32_t i = 0; i < 4; ++i) {
-          e2m1x8_pairs_to_bf16x8_x2p120(
-              __byte_perm(w[i / 2 * 2], w[i / 2 * 2 + 1], i % 2 ? 0x7362u : 0x5140u), d[i]);
+          for (uint32_t j = 0; j < 4; ++j) {
+            const uint32_t token = 16 * kk + 2 * t + j % 2 + 8 * (j / 2);
+            const uint2 sv_ab = smem.v_scale[warp][token];
+            const RowScale sv{sv_ab.x, sv_ab.y};
+            const uint2 raw =
+                *reinterpret_cast<const uint2*>(v_tile + token * kRowBytes + 64 * warp + 8 * g);
+            *reinterpret_cast<uint2*>(d[j]) = dequant_e4m3x4_row_scaled<kUnitB>(raw.x, sv);
+            *reinterpret_cast<uint2*>(d[j] + 2) = dequant_e4m3x4_row_scaled<kUnitB>(raw.y, sv);
+          }
 #pragma unroll
-          for (uint32_t k = 0; k < 4; ++k) d[i][k] = mul_bf16x2(d[i][k], i < 2 ? sf.x : sf.y);
-        }
-      } else {
-#pragma unroll
-        for (uint32_t j = 0; j < 4; ++j) {
-          const uint32_t token = 16 * kk + 2 * t + j % 2 + 8 * (j / 2);
-          const uint8_t* v_row = v_tile + token * kRowBytes;
-          if constexpr (F == KvFormat::kFP8) {
-            uint2 raw = *reinterpret_cast<const uint2*>(v_row + 64 * warp + 8 * g);
-            fast_dequant_f8f16x4<__nv_fp8_e4m3, half>(&raw.x, reinterpret_cast<uint2*>(d[j]));
-            fast_dequant_f8f16x4<__nv_fp8_e4m3, half>(&raw.y, reinterpret_cast<uint2*>(d[j] + 2));
-          } else {
-            const uint4 raw =
-                *reinterpret_cast<const uint4*>(v_row + chunk_offset<F>(8 * warp + g, token));
-            d[j][0] = raw.x, d[j][1] = raw.y, d[j][2] = raw.z, d[j][3] = raw.w;
+          for (uint32_t c = 0; c < 4; ++c) {
+            // Pair one dim across two tokens: n8 tile 2c takes the low halves, 2c + 1 the high.
+            uint32_t b[4];
+            b[0] = __byte_perm(d[0][c], d[1][c], 0x5410u),
+            b[1] = __byte_perm(d[2][c], d[3][c], 0x5410u);
+            b[2] = __byte_perm(d[0][c], d[1][c], 0x7632u),
+            b[3] = __byte_perm(d[2][c], d[3][c], 0x7632u);
+            mma::mma_sync_m16n16k16_row_col_f16f16f32<PvType>(o[c], &a.x, b);
           }
         }
+      };
+      if (unit_v) {
+        pv_steps(std::true_type{});
+      } else {
+        pv_steps(std::false_type{});
       }
+    } else {
 #pragma unroll
-      for (uint32_t c = 0; c < 4; ++c) {
-        // Pair one dim across two tokens: n8 tile 2c takes the low halves, 2c + 1 the high.
-        uint32_t b[4];
+      for (uint32_t kk = 0; kk < kTileTokens / 16; ++kk) {
+        uint4 a = smem.p[kk][lane];
+        uint32_t d[4][4];
         if constexpr (F == KvFormat::kNVFP4) {
-          const uint32_t h = c / 2, k = 2 * (c % 2);
-          b[0] = d[h][k], b[1] = d[2 + h][k], b[2] = d[h][k + 1], b[3] = d[2 + h][k + 1];
+          // d[2p + h][k]: dim 4h + k of tokens j = 2p and 2p + 1.
+          uint32_t w[4], sf_packed = 0;
+#pragma unroll
+          for (uint32_t j = 0; j < 4; ++j) {
+            const uint8_t* v_row = v_tile + (16 * kk + 2 * t + j % 2 + 8 * (j / 2)) * kRowBytes;
+            w[j] = *reinterpret_cast<const uint32_t*>(v_row + 32 * warp + 4 * g);
+            sf_packed |= uint32_t(v_row[kHeadDim / 2 + 4 * warp + g / 2]) << (8 * j);
+          }
+          const uint2 sf = e4m3x4_to_bf16x4_x2m120(sf_packed);
+#pragma unroll
+          for (uint32_t i = 0; i < 4; ++i) {
+            e2m1x8_pairs_to_bf16x8_x2p120(
+                __byte_perm(w[i / 2 * 2], w[i / 2 * 2 + 1], i % 2 ? 0x7362u : 0x5140u), d[i]);
+#pragma unroll
+            for (uint32_t k = 0; k < 4; ++k) d[i][k] = mul_bf16x2(d[i][k], i < 2 ? sf.x : sf.y);
+          }
         } else {
-          b[0] = __byte_perm(d[0][c], d[1][c], 0x5410u),
-          b[1] = __byte_perm(d[2][c], d[3][c], 0x5410u);
-          b[2] = __byte_perm(d[0][c], d[1][c], 0x7632u),
-          b[3] = __byte_perm(d[2][c], d[3][c], 0x7632u);
+#pragma unroll
+          for (uint32_t j = 0; j < 4; ++j) {
+            const uint32_t token = 16 * kk + 2 * t + j % 2 + 8 * (j / 2);
+            const uint8_t* v_row = v_tile + token * kRowBytes;
+            if constexpr (F == KvFormat::kFP8) {
+              uint2 raw = *reinterpret_cast<const uint2*>(v_row + 64 * warp + 8 * g);
+              fast_dequant_f8f16x4<__nv_fp8_e4m3, half>(&raw.x, reinterpret_cast<uint2*>(d[j]));
+              fast_dequant_f8f16x4<__nv_fp8_e4m3, half>(&raw.y, reinterpret_cast<uint2*>(d[j] + 2));
+            } else {
+              const uint4 raw =
+                  *reinterpret_cast<const uint4*>(v_row + chunk_offset<F>(8 * warp + g, token));
+              d[j][0] = raw.x, d[j][1] = raw.y, d[j][2] = raw.z, d[j][3] = raw.w;
+            }
+          }
         }
-        mma::mma_sync_m16n16k16_row_col_f16f16f32<PvType>(o[c], &a.x, b);
+#pragma unroll
+        for (uint32_t c = 0; c < 4; ++c) {
+          // Pair one dim across two tokens: n8 tile 2c takes the low halves, 2c + 1 the high.
+          uint32_t b[4];
+          if constexpr (F == KvFormat::kNVFP4) {
+            const uint32_t h = c / 2, k = 2 * (c % 2);
+            b[0] = d[h][k], b[1] = d[2 + h][k], b[2] = d[h][k + 1], b[3] = d[2 + h][k + 1];
+          } else {
+            b[0] = __byte_perm(d[0][c], d[1][c], 0x5410u),
+            b[1] = __byte_perm(d[2][c], d[3][c], 0x5410u);
+            b[2] = __byte_perm(d[0][c], d[1][c], 0x7632u),
+            b[3] = __byte_perm(d[2][c], d[3][c], 0x7632u);
+          }
+          mma::mma_sync_m16n16k16_row_col_f16f16f32<PvType>(o[c], &a.x, b);
+        }
       }
     }
 
@@ -699,20 +871,29 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
     for (uint32_t j = 0; j < 16; ++j) v[j] = has_values ? v[j] * inv : 0.f;
     const int qo_head = first_head + head;
     if (p.num_splits == 1) {
-      // Round to BF16 like the unfused path, then apply the gate in FP32.
-      const nv_bfloat16* gate =
-          p.gate + (int64_t(row) * p.num_qo_heads + qo_head) * kHeadDim + dim0;
+      // Round to BF16 like the unfused path, then apply the gate in FP32 if there is one.
+      // p.gate is null without a gate, so only form the pointer when it is used.
+      [[maybe_unused]] const nv_bfloat16* gate = nullptr;
+      if constexpr (kHasGate) {
+        gate = p.gate + (int64_t(row) * p.num_qo_heads + qo_head) * kHeadDim + dim0;
+      }
       nv_bfloat16* out =
           p.out + int64_t(row) * p.out_stride_row + qo_head * p.out_stride_head + dim0;
 #pragma unroll
       for (uint32_t h = 0; h < 2; ++h) {
-        uint4 gate8 = reinterpret_cast<const uint4*>(gate)[h], out8;
-        const nv_bfloat16* gv = reinterpret_cast<const nv_bfloat16*>(&gate8);
+        uint4 out8;
         nv_bfloat16* ov = reinterpret_cast<nv_bfloat16*>(&out8);
+        if constexpr (kHasGate) {
+          const uint4 gate8 = reinterpret_cast<const uint4*>(gate)[h];
+          const nv_bfloat16* gv = reinterpret_cast<const nv_bfloat16*>(&gate8);
 #pragma unroll
-        for (uint32_t j = 0; j < 8; ++j) {
-          const float attn = __bfloat162float(__float2bfloat16(v[8 * h + j]));
-          ov[j] = __float2bfloat16(attn * sigmoid(__bfloat162float(gv[j])));
+          for (uint32_t j = 0; j < 8; ++j) {
+            const float attn = __bfloat162float(__float2bfloat16(v[8 * h + j]));
+            ov[j] = __float2bfloat16(attn * sigmoid(__bfloat162float(gv[j])));
+          }
+        } else {
+#pragma unroll
+          for (uint32_t j = 0; j < 8; ++j) ov[j] = __float2bfloat16(v[8 * h + j]);
         }
         reinterpret_cast<uint4*>(out)[h] = out8;
       }
@@ -730,13 +911,14 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
   }
 }
 
-// One CTA per (row, query head): LSE-weighted sum of the split outputs, BF16 rounding, FP32 gate.
+// One CTA per (row, query head): LSE-weighted sum of the split outputs, BF16 rounding, FP32 gate
+// (kHasGate only).
 // Each warp merges a contiguous chunk of the splits, kMergeDepth at a time, issuing a group's
 // loads before using any of them, and lane l owns dims [8l, 8l + 8); the warps' sums are then
 // rescaled to a common max. The launch gives one warp per kMergeDepth splits, at most kMergeWarps;
 // kOneWarp is the single-warp NVFP4 launch: its splits fit one group, which it stops after, and it
 // keeps its sum in registers.
-template <KvFormat F, bool kOneWarp = false>
+template <KvFormat F, bool kOneWarp = false, bool kHasGate = true>
 __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergeParams p) {
   const int row = blockIdx.x, head = blockIdx.y;
   const uint32_t num_warps = kOneWarp ? 1 : blockDim.x / 32, warp = kOneWarp ? 0 : threadIdx.x / 32;
@@ -746,8 +928,10 @@ __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergePa
   const int64_t split_pitch = int64_t(p.num_rows) * p.num_qo_heads;
   const int chunk = (p.num_splits + int(num_warps) - 1) / int(num_warps);
   const int first = int(warp) * chunk, last = min(first + chunk, p.num_splits);
-  uint4 gate8 = make_uint4(0, 0, 0, 0);
-  if (warp == 0) gate8 = *reinterpret_cast<const uint4*>(p.gate + row_head * kHeadDim + dim);
+  [[maybe_unused]] uint4 gate8 = make_uint4(0, 0, 0, 0);
+  if constexpr (kHasGate) {
+    if (warp == 0) gate8 = *reinterpret_cast<const uint4*>(p.gate + row_head * kHeadDim + dim);
+  }
 
   float m = -math::inf, den = 0.f, acc[8] = {};
   for (int base = first; base < last; base += kMergeDepth) {
@@ -792,16 +976,21 @@ __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergePa
     }
   }
 
-  // Normalizes the sum, rounds it to BF16, and applies the gate.
+  // Normalizes the sum, rounds it to BF16, and applies the gate if there is one.
   auto store = [&](float total, const float(&merged)[8]) {
     const float inv = total > 0.f ? 1.f / total : 0.f;
-    const nv_bfloat16* gv = reinterpret_cast<const nv_bfloat16*>(&gate8);
     uint4 out8;
     nv_bfloat16* ov = reinterpret_cast<nv_bfloat16*>(&out8);
+    if constexpr (kHasGate) {
+      const nv_bfloat16* gv = reinterpret_cast<const nv_bfloat16*>(&gate8);
 #pragma unroll
-    for (uint32_t j = 0; j < 8; ++j) {
-      const float attn = __bfloat162float(__float2bfloat16(merged[j] * inv));
-      ov[j] = __float2bfloat16(attn * sigmoid(__bfloat162float(gv[j])));
+      for (uint32_t j = 0; j < 8; ++j) {
+        const float attn = __bfloat162float(__float2bfloat16(merged[j] * inv));
+        ov[j] = __float2bfloat16(attn * sigmoid(__bfloat162float(gv[j])));
+      }
+    } else {
+#pragma unroll
+      for (uint32_t j = 0; j < 8; ++j) ov[j] = __float2bfloat16(merged[j] * inv);
     }
     *reinterpret_cast<uint4*>(p.out + int64_t(row) * p.out_stride_row + head * p.out_stride_head +
                               dim) = out8;
@@ -845,25 +1034,25 @@ __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergePa
   store(total, merged);
 }
 
-template <KvFormat F>
+template <KvFormat F, bool kHasGate = true>
 inline cudaError_t PrepareKernel() {
   constexpr int kSmemBytes = sizeof(SharedStorage<F>);
-  return cudaFuncSetAttribute(SparsePagedAttentionKernel<F>,
+  return cudaFuncSetAttribute(SparsePagedAttentionKernel<F, kHasGate>,
                               cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
 }
 
 // Resident CTAs per SM, for sizing splits to the device.
-template <KvFormat F>
+template <KvFormat F, bool kHasGate = true>
 inline cudaError_t CtasPerSm(int* num_ctas) {
-  cudaError_t status = PrepareKernel<F>();
+  cudaError_t status = PrepareKernel<F, kHasGate>();
   if (status != cudaSuccess) return status;
-  return cudaOccupancyMaxActiveBlocksPerMultiprocessor(num_ctas, SparsePagedAttentionKernel<F>,
-                                                       kNumThreads, sizeof(SharedStorage<F>));
+  return cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+      num_ctas, SparsePagedAttentionKernel<F, kHasGate>, kNumThreads, sizeof(SharedStorage<F>));
 }
 
-template <KvFormat F>
+template <KvFormat F, bool kHasGate = true>
 inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
-  cudaError_t status = PrepareKernel<F>();
+  cudaError_t status = PrepareKernel<F, kHasGate>();
   if (status != cudaSuccess) return status;
   const int num_kv_heads = p.num_qo_heads / p.group_size;
   if constexpr (F == KvFormat::kNVFP4) {
@@ -877,20 +1066,22 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
       chunk.q += row0 * p.q_stride_row;
       chunk.indices += row0 * p.indices_stride_row;
       chunk.token_to_req += row0;
-      chunk.gate += int64_t(row0) * p.num_qo_heads * kHeadDim;
+      if constexpr (kHasGate) chunk.gate += int64_t(row0) * p.num_qo_heads * kHeadDim;
       chunk.out += row0 * p.out_stride_row;
       if (p.num_splits > 1) {
         chunk.partial_out += int64_t(row0) * p.num_qo_heads * kHeadDim;
         chunk.partial_lse += int64_t(row0) * p.num_qo_heads;
       }
       const dim3 grid(num_kv_heads, min(p.num_rows - row0, kMaxRows), p.num_splits);
-      SparsePagedAttentionKernel<F><<<grid, kNumThreads, sizeof(SharedStorage<F>), stream>>>(chunk);
+      SparsePagedAttentionKernel<F, kHasGate>
+          <<<grid, kNumThreads, sizeof(SharedStorage<F>), stream>>>(chunk);
       status = cudaGetLastError();
       if (status != cudaSuccess) return status;
     }
   } else {
     const dim3 grid(p.num_rows, num_kv_heads, p.num_splits);
-    SparsePagedAttentionKernel<F><<<grid, kNumThreads, sizeof(SharedStorage<F>), stream>>>(p);
+    SparsePagedAttentionKernel<F, kHasGate>
+        <<<grid, kNumThreads, sizeof(SharedStorage<F>), stream>>>(p);
   }
   if (p.num_splits > 1) {
     const MergeParams merge{p.gate,           p.out,
@@ -903,11 +1094,11 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
     const dim3 grid(p.num_rows, p.num_qo_heads);
     if constexpr (F == KvFormat::kNVFP4) {
       if (warps == 1) {
-        MergeKernel<F, true><<<grid, 32, 0, stream>>>(merge);
+        MergeKernel<F, true, kHasGate><<<grid, 32, 0, stream>>>(merge);
         return cudaGetLastError();
       }
     }
-    MergeKernel<F><<<grid, 32 * warps, acc_bytes, stream>>>(merge);
+    MergeKernel<F, false, kHasGate><<<grid, 32 * warps, acc_bytes, stream>>>(merge);
   }
   return cudaGetLastError();
 }

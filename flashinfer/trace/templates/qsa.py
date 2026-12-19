@@ -108,6 +108,7 @@ _qsa_sparse_paged_attention_nvfp4_trace = TraceTemplate(
         "v_sf": Tensor(
             ["num_blocks", "page_size", "num_kv_heads", "num_scales"], optional=True
         ),
+        "sm_scale": Scalar("float32", optional=True),
         "backend": Scalar("string", optional=True),
     },
     outputs={
@@ -116,22 +117,40 @@ _qsa_sparse_paged_attention_nvfp4_trace = TraceTemplate(
 )
 
 # One definition per cache format: the formats run different kernels and the FP8
-# and BF16 axes are otherwise identical.
+# and BF16 axes are otherwise identical, up to the optional inputs set below.
 _qsa_sparse_paged_attention_fp8_trace = deepcopy(
     _qsa_sparse_paged_attention_nvfp4_trace
 )
 _qsa_sparse_paged_attention_fp8_trace.name_prefix = "qsa_sparse_paged_attention_fp8"
 _qsa_sparse_paged_attention_fp8_trace.description = (
-    "Gated sparse paged GQA attention over an FP8 (e4m3) KV cache with logical token "
-    "selections (vLLM Qwen QSA contract)."
+    "Sparse paged GQA attention over an FP8 (e4m3) KV cache with logical token "
+    "selections (vLLM Qwen QSA contract); gated, or ungated with per-row FP32 scales "
+    "kv_row_scales (the fp8_ds_mla row)."
+)
+# An FP8 cache with kv_row_scales takes no output gate.
+_qsa_sparse_paged_attention_fp8_trace.axes["num_row_scales"] = Const(
+    abbrev="",
+    extract=lambda kw: (
+        kw["kv_row_scales"].shape[-1] if kw.get("kv_row_scales") is not None else None
+    ),
+)
+_qsa_sparse_paged_attention_fp8_trace.inputs["output_gate"] = Tensor(
+    ["num_rows", "num_qo_heads", "head_dim"], optional=True
+)
+_qsa_sparse_paged_attention_fp8_trace.inputs["kv_row_scales"] = Tensor(
+    ["num_blocks", "page_size", "num_kv_heads", "num_row_scales"], optional=True
 )
 _qsa_sparse_paged_attention_bf16_trace = deepcopy(
     _qsa_sparse_paged_attention_nvfp4_trace
 )
 _qsa_sparse_paged_attention_bf16_trace.name_prefix = "qsa_sparse_paged_attention_bf16"
 _qsa_sparse_paged_attention_bf16_trace.description = (
-    "Gated sparse paged GQA attention over a BF16 KV cache with logical token "
-    "selections (vLLM Qwen QSA contract)."
+    "Sparse paged GQA attention over a BF16 KV cache with logical token "
+    "selections (vLLM Qwen QSA contract); the output gate is optional."
+)
+# Only a BF16 cache may omit the output gate.
+_qsa_sparse_paged_attention_bf16_trace.inputs["output_gate"] = Tensor(
+    ["num_rows", "num_qo_heads", "head_dim"], optional=True
 )
 _QSA_SPARSE_PAGED_ATTENTION_TRACES = {
     torch.uint8: _qsa_sparse_paged_attention_nvfp4_trace,
