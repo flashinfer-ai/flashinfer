@@ -1350,6 +1350,7 @@ def _kernel_source_files() -> Tuple[str, ...]:
         moe_dynamic_kernel,
         moe_micro_kernel,
         moe_static_kernel,
+        moe_w4a16_fp4_helpers,
     )
 
     return (
@@ -1360,6 +1361,7 @@ def _kernel_source_files() -> Tuple[str, ...]:
         moe_dynamic_kernel.__file__,
         moe_dynamic_gated.__file__,
         moe_dynamic_generic.__file__,
+        moe_w4a16_fp4_helpers.__file__,
         cute_dsl_utils.__file__,
         fp4_common.__file__,
         dense_blockscaled_gemm_sm120_b12x.__file__,
