@@ -344,7 +344,9 @@ def _decode_key_fields(obj: Any) -> Optional[Any]:
         if v is None or isinstance(v, (bool, int, float, str)):
             return v
         if isinstance(v, dict):
-            if "__dtype__" in v:
+            if len(v) != 1:
+                return _UNENCODABLE
+            if isinstance(v.get("__dtype__"), str):
                 # Lazy import: decoding is the only place this module needs
                 # torch, and it only runs when a store is actually read.
                 try:
@@ -353,7 +355,7 @@ def _decode_key_fields(obj: Any) -> Optional[Any]:
                     return _UNENCODABLE
                 dt = getattr(torch, v["__dtype__"], None)
                 return dt if isinstance(dt, torch.dtype) else _UNENCODABLE
-            if "__tuple__" in v:
+            if isinstance(v.get("__tuple__"), list):
                 items = [dec(i) for i in v["__tuple__"]]
                 return (
                     _UNENCODABLE
@@ -370,13 +372,17 @@ def _decode_key_fields(obj: Any) -> Optional[Any]:
     return None if decoded is _UNENCODABLE else decoded
 
 
-def _atomic_write_json(path: pathlib.Path, obj: Any) -> None:
-    """Write JSON to *path* via a same-directory temp file + atomic rename."""
+def _atomic_write_json(path: pathlib.Path, obj: Any, *, replace: bool = True) -> None:
+    """Publish a complete file, optionally failing if *path* already exists."""
     fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=".autotune_", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, indent=2, sort_keys=True)
-        os.replace(tmp_path, path)
+        if not replace:
+            os.link(tmp_path, path)
+            os.unlink(tmp_path)
+        else:
+            os.replace(tmp_path, path)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
@@ -396,6 +402,13 @@ class ManagedCacheEntry(NamedTuple):
             entry["tactic"],
             tuple(policy) if isinstance(policy, list) else None,
         )
+
+
+class _ManagedAliasWinner(NamedTuple):
+    """A runtime (tactic, profile) pair promoted from a read-only legacy key."""
+
+    tactic: Any
+    profile: None = None
 
 
 class _ManagedCacheRecord(NamedTuple):
@@ -641,6 +654,19 @@ class ManagedAutotuneCache:
                 f"remains available in memory for this process."
             )
 
+    def _install_entry(self, entry: dict) -> bool:
+        """Seed a missing file without replacing a concurrent local winner."""
+        key = entry["key"]
+        path = self._entry_path(key)
+        if path.exists():
+            return False
+        with self._writer_lock(key):
+            try:
+                _atomic_write_json(path, entry, replace=False)
+            except FileExistsError:
+                return False
+        return True
+
     def preload(self) -> Tuple[list, int, int]:
         """Read every entry once, returning what can be served from memory.
 
@@ -853,6 +879,127 @@ def _hydrate_from_store(tuner, store) -> None:
         )
 
 
+def _managed_manifest(policy: Optional[MeasurementPolicy]) -> Dict[str, str]:
+    from .autotuner import _collect_metadata
+
+    manifest = _collect_metadata()
+    if policy is not None:
+        manifest.update(policy.manifest_fields())
+    return manifest
+
+
+def export_autotune_cache() -> bytes:
+    """Export runner winners used by this process in the active v2 store.
+
+    Call after warmup, before clearing or reloading the winners. For a
+    context-scoped store, call inside the context. Entries merely preloaded
+    from disk, hits found only through a read-only legacy alias, and
+    delegated tuning protocols are excluded.
+    """
+    from .autotuner import AutoTuner, _tactic_to_json
+
+    tuner = AutoTuner.get()
+    with tuner._lock:
+        store = tuner._active_managed_store
+        if store is None:
+            raise RuntimeError("export requires a persistent autotune_v2 store")
+        identity = (str(store.root), store.env_hash)
+        # The selected tactic may have been resolved to a process-local
+        # descriptor. Only the original managed record can travel.
+        entries = {}
+        for key, winner in tuner._winner_cache().items():
+            # On an alias hit the current key can still have a decoded record
+            # that failed validation or was blocked in this process.
+            if isinstance(winner, _ManagedAliasWinner):
+                continue
+            record = tuner._managed_decoded.get((*identity, key.key_fields))
+            file_key = key.file_key
+            if record is None or file_key in entries:
+                continue
+            fields = _encode_key_fields(key.key_fields)
+            # An IntEnum, for example, becomes a plain int on the wire.
+            # A key that changes spelling must not invalidate the whole export.
+            if (
+                fields is None
+                or str(_decode_key_fields(json.loads(_canonical_json(fields))))
+                != file_key
+            ):
+                continue
+            entries[file_key] = {
+                **record._asdict(),
+                "key": file_key,
+                "key_fields": fields,
+                "tactic": _tactic_to_json(record.tactic),
+            }
+    payload = _canonical_json(
+        {"manifest": store.manifest, "entries": list(entries.values())}
+    ).encode()
+    return hashlib.sha256(payload).digest() + payload
+
+
+def install_autotune_cache(
+    data: bytes,
+    *,
+    cache_root: Union[str, os.PathLike, None] = None,
+    measurement_policy: Optional[MeasurementPolicy] = None,
+) -> int:
+    """Seed a local store from a trusted peer before its first attachment.
+
+    Return the number of newly installed entries. Reject corrupt or
+    incompatible exports with ValueError before writing. Publication is
+    atomic per entry: an I/O failure can leave a subset installed. The
+    caller can still warm up normally and tune any missing profiles.
+    """
+    from .autotuner import AutoTuner
+
+    checksum, payload = data[:32], data[32:]
+    if checksum != hashlib.sha256(payload).digest():
+        raise ValueError("invalid autotune cache checksum")
+    bundle = json.loads(payload)
+    store = ManagedAutotuneCache(_managed_manifest(measurement_policy), cache_root)
+    if not isinstance(bundle, dict) or bundle.get("manifest") != store.manifest:
+        raise ValueError("autotune cache environment or measurement policy mismatch")
+    entries = bundle.get("entries")
+    if not isinstance(entries, list):
+        raise ValueError("invalid autotune cache entries")
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid autotune cache entry")
+        fields = _decode_key_fields(entry.get("key_fields"))
+        if (
+            not isinstance(fields, tuple)
+            or len(fields) != 4
+            or str(fields) != entry.get("key")
+            or fields[1] != entry.get("runner")
+            or "tactic" not in entry
+        ):
+            raise ValueError("invalid autotune cache entry")
+        # Preload uses these fields as a dictionary key. A nested JSON list
+        # can survive the string check but would abort hydration.
+        try:
+            hash(fields)
+        except TypeError as exc:
+            raise ValueError("invalid autotune cache entry") from exc
+
+    tuner = AutoTuner.get()
+    with tuner._lock:
+        # Resolve aliases only on install. Normal attachment keeps its
+        # existing identity and does not need filesystem probes.
+        roots = [
+            registered.root
+            for registered in tuner._managed_stores.values()
+            if registered.manifest == store.manifest
+        ]
+        if roots and (
+            store.root in roots
+            or store.root.resolve() in (root.resolve() for root in roots)
+        ):
+            raise RuntimeError("install before attaching the target autotune_v2 store")
+        if entries:
+            store._ensure_dirs()
+        return sum(store._install_entry(entry) for entry in entries)
+
+
 def autotune_v2_reload() -> None:
     """Rank-consistency finalize step: drop in-process winners so later
     lookups re-read the (shared) managed store.
@@ -1023,7 +1170,6 @@ def autotune_v2(
     """
     from .autotuner import (
         AutoTuner,
-        _collect_metadata,
         autotune,
         get_autotune_process_group,
     )
@@ -1092,12 +1238,11 @@ def autotune_v2(
         skip_ops=skip_ops,
     ):
         if persistent_cache:
-            manifest = _collect_metadata()
-            if measurement_policy is not None:
-                # The policy is part of the environment identity.
-                manifest.update(measurement_policy.manifest_fields())
             store = _resolve_managed_store(
-                tuner, cache_root, manifest, attach_ambient=cache_scope == "process"
+                tuner,
+                cache_root,
+                _managed_manifest(measurement_policy),
+                attach_ambient=cache_scope == "process",
             )
             if enable_tuning and not any(store.entries_dir.glob("*.json")):
                 from .autotuner.autotuner import _log_cold_cache_hint

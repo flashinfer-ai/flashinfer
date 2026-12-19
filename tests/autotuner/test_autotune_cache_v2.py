@@ -10,6 +10,7 @@ No GPU is required — profiling is monkeypatched and inputs are CPU tensors.
 """
 
 import contextlib
+import hashlib
 import json
 from dataclasses import replace
 
@@ -21,6 +22,8 @@ from flashinfer.autotune_cache import (
     ManagedAutotuneCache,
     MeasurementPolicy,
     autotune_v2,
+    export_autotune_cache,
+    install_autotune_cache,
 )
 from flashinfer.autotuner import (
     AutoTuner,
@@ -253,6 +256,9 @@ def test_managed_hit_retains_resolved_local_descriptor(cache_root, monkeypatch):
         assert tactic == (9, "rank-local")
         assert all(hit.tactic == 1 for hit in AutoTuner.get()._managed_decoded.values())
     assert resolved_profiles == [profile, profile]
+    replica = cache_root / "replica"
+    assert install_autotune_cache(export_autotune_cache(), cache_root=replica) == 1
+    assert json.loads(_entry_files(replica)[0].read_text())["tactic"] == 1
     entry = json.loads(_entry_files(cache_root)[0].read_text())
     assert entry["tactic"] == 1
     AutoTuner.get().save_configs(str(cache_root / "legacy.json"))
@@ -1168,6 +1174,107 @@ def test_extras_distinguish_entries(cache_root, monkeypatch):
     assert len(entries) == 2
     keys = {json.loads(e.read_text())["key"] for e in entries}
     assert any("layout_a" in k for k in keys) and any("layout_b" in k for k in keys)
+
+
+def test_transfer_used_winners_only(cache_root, monkeypatch):
+    from flashinfer.tllm_enums import ActivationType
+
+    inputs = [torch.zeros(8, 16)]
+    first = DummyRunnerWithExtras((torch.float16,), (0,))
+    second = DummyRunnerWithExtras((torch.bfloat16,), (1,))
+    third = DummyRunnerWithExtras((torch.float32,), (2,))
+    calls = _install_fake_profile(monkeypatch, {-1: 3.0, 0: 2.0, 1: 1.0, 2: 0.5})
+    with autotune_v2():
+        tuner = AutoTuner.get()
+        tuner.choose_one("unrelated", [first], _CONFIG, inputs)
+        tuner.choose_one(_OP, [first, second], _CONFIG, inputs)
+
+    tuner = _fresh_process()
+    calls.clear()
+    with autotune_v2(cache_scope="context"):
+        assert tuner.choose_one(_OP, [first, second], _CONFIG, inputs) == (second, 1)
+        assert not calls
+        # This MoE extra loses its enum identity when serialized.
+        moe = DummyRunnerWithExtras((ActivationType.Swiglu,), (0,))
+        tuner.choose_one("moe", [moe], _CONFIG, inputs)
+        payload = export_autotune_cache()
+    calls.clear()
+    replica = cache_root / "replica"
+    assert install_autotune_cache(payload, cache_root=replica) == 1
+    assert install_autotune_cache(payload, cache_root=replica) == 0
+    with autotune_v2(cache_root=replica):
+        assert tuner.choose_one(_OP, [first, second], _CONFIG, inputs) == (second, 1)
+        assert not calls
+        assert tuner.choose_one(_OP, [first, second, third], _CONFIG, inputs) == (
+            third,
+            2,
+        )
+        assert sorted(t for t in calls if t != -1) == [0, 1, 2]
+    alias = cache_root / "alias"
+    alias.symlink_to(replica, target_is_directory=True)
+    for target in (replica, alias, replica / "v2" / ".."):
+        with pytest.raises(RuntimeError, match="before attaching"):
+            install_autotune_cache(payload, cache_root=target)
+
+
+def test_transfer_skips_rejected_current_record_on_alias_hit(cache_root, monkeypatch):
+    class AliasRunner(DummyRunnerWithExtras):
+        def legacy_cache_key_extras(self, inputs):
+            return (("legacy",),)
+
+        def validate_cached_tactic(self, inputs, tactic):
+            return tactic == 1
+
+    inputs = [torch.zeros(8, 16)]
+    current = AliasRunner(("current",), (0,))
+    legacy = AliasRunner(("legacy",), (1,))
+    _install_fake_profile(monkeypatch, {-1: 3.0, 0: 2.0, 1: 1.0})
+    with autotune_v2():
+        tuner = AutoTuner.get()
+        for runner, tactic in ((current, 0), (legacy, 1)):
+            assert tuner.choose_one(_OP, [runner], _CONFIG, inputs)[1] == tactic
+
+    tuner = _fresh_process()
+    monkeypatch.setattr(tuner._blocklist, "is_blocked", lambda op, name, t: t == 0)
+    with autotune_v2(mode="replay"):
+        assert tuner.choose_one(_OP, [current], _CONFIG, inputs)[1] == 1
+        payload = export_autotune_cache()
+    assert install_autotune_cache(payload, cache_root=cache_root / "replica") == 0
+
+
+def test_transfer_validates_before_publication(cache_root, monkeypatch):
+    _tune_once(monkeypatch, {0: 3.0, 1: 1.0, 2: 2.0})
+    payload = export_autotune_cache()
+    replica = cache_root / "replica"
+    with pytest.raises(ValueError, match="checksum"):
+        install_autotune_cache(payload[:-1], cache_root=replica)
+    # A malformed second record must fail before even the first is published.
+    bundle = json.loads(payload[hashlib.sha256().digest_size :])
+    (entry,) = bundle["entries"]
+    bad_key = ("invalid", entry["runner"], (), ([],))
+    for fields in (
+        {"__tuple__": None},
+        {"__dtype__": None},
+        autotune_cache_module._encode_key_fields(bad_key),
+    ):
+        bundle["entries"] = [entry, dict(entry, key=str(bad_key), key_fields=fields)]
+        raw = json.dumps(bundle).encode()
+        malformed = hashlib.sha256(raw).digest() + raw
+        with pytest.raises(ValueError, match="invalid autotune cache entry"):
+            install_autotune_cache(malformed, cache_root=replica)
+        assert not replica.exists()
+    with pytest.raises(ValueError, match="policy mismatch"):
+        install_autotune_cache(
+            payload,
+            cache_root=replica,
+            measurement_policy=MeasurementPolicy(cold_l2=True),
+        )
+    monkeypatch.setattr(
+        "flashinfer.autotuner._collect_metadata", lambda: {"gpu": "different GPU"}
+    )
+    with pytest.raises(ValueError, match="environment"):
+        install_autotune_cache(payload, cache_root=replica)
+    assert not replica.exists()
 
 
 class DummyRunnerRejecting(DummyRunner):
