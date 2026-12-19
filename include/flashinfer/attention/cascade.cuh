@@ -116,6 +116,10 @@ __global__ void MergeStateInPlaceKernel(DType* __restrict__ v, float* __restrict
     v_vec[i] = scale * v_vec[i] + other_scale * v_other_vec[i];
   }
   v_vec.cast_store(v + (pos * num_heads + head_idx) * head_dim + tx * vec_size);
+  // Ensure all threads handling this head have finished reading s before tx == 0 overwrites it.
+  // Use __syncthreads() (the mask early-return above is block-uniform) so partial warps (e.g.
+  // num_heads=1, head_dim=64) and any head_dim layout remain well-defined.
+  __syncthreads();
   if (tx == 0 && s != nullptr) {
     s[pos * num_heads + head_idx] = math::ptx_log2(d_sum) + s_max;
   }
