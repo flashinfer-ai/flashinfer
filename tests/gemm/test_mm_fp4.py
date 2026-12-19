@@ -55,7 +55,7 @@ def _test_mm_fp4(
     if backend in ("cute-dsl", "cutedsl_low_latency"):
         if not use_128x4_sf_layout:
             pytest.skip(f"{backend} backend only supports 128x4 SF layout")
-        if compute_capability[0] not in [10]:
+        if compute_capability[0] not in [8, 10]:
             pytest.skip(f"{backend} backend only supports SM100/SM103 GPUs.")
     if backend == "b12x":
         if not use_128x4_sf_layout:
@@ -599,7 +599,7 @@ def test_mm_fp4_cute_dsl_without_alpha_in_cuda_graph(backend, monkeypatch):
 
 def test_mm_fp4_cute_dsl_misaligned_n_raises():
     device = torch.device("cuda")
-    if get_compute_capability(device)[0] != 10:
+    if get_compute_capability(device)[0] not in [8, 10]:
         pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
     m, n, k = 16, 130, 128  # n % 8 == 2
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
@@ -786,7 +786,7 @@ def test_mm_fp4_auto_per_token_alpha_rejects_strided_inputs(strided):
 
 def _skip_unless_per_token_alpha_gpu():
     major, minor = get_compute_capability(torch.device("cuda"))
-    if (major, minor) not in [(10, 0), (10, 3)]:
+    if major != 8 and (major, minor) not in [(10, 0), (10, 3)]:
         pytest.skip("per-token alpha needs the cute-dsl FP4 GEMM (SM100/SM103).")
 
 
@@ -868,7 +868,7 @@ def test_mm_fp4_per_token_alpha(m, n, k, res_dtype, backend, auto_tuning):
 def test_mm_fp4_per_token_alpha_rejected_by_other_backends(backend):
     """A backend without a per-row epilogue would apply alpha[0] to every row;
     the implementation must refuse the call instead of running it."""
-    if get_compute_capability(torch.device("cuda"))[0] < 10:
+    if get_compute_capability(torch.device("cuda"))[0] not in [8, 10, 11, 12]:
         pytest.skip("nvfp4_quantize needs SM100+.")
     m, n, k = 16, 256, 256
     torch.manual_seed(0)
@@ -899,7 +899,7 @@ def test_mm_fp4_per_token_alpha_auto_misaligned_n_raises():
     requirement function like any other backend: n % 8 != 0 is refused before
     the runner is built (it used to reach the runner and crash with a
     TypeError once no tactic was valid)."""
-    if get_compute_capability(torch.device("cuda"))[0] != 10:
+    if get_compute_capability(torch.device("cuda"))[0] not in [8, 10]:
         pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
     m, n, k = 16, 130, 128  # n % 8 == 2
     torch.manual_seed(0)
@@ -945,6 +945,8 @@ def test_mm_fp4_per_token_alpha_auto_misaligned_n_raises():
 @pytest.mark.parametrize("res_dtype", [torch.bfloat16, torch.float16])
 def test_mm_fp4_per_token_alpha_splitk(m, n, k, res_dtype):
     _skip_unless_per_token_alpha_gpu()
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("The cluster split-K kernel is SM100/SM103 only.")
     from flashinfer.gemm.gemm_base import _select_sm100_mm_fp4_splitk_tactic
     from flashinfer.utils import get_device_sm_count
 
@@ -1217,7 +1219,7 @@ def test_mm_fp4_l2_policy_rule():
 )
 def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     cc = get_compute_capability(torch.device("cuda"))
-    if not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
+    if cc[0] < 9 or not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
         pytest.skip(f"{backend} is not supported on SM{cc[0]}{cc[1]}")
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
@@ -1251,6 +1253,137 @@ def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     late_store(alpha, alpha_value)
     out = run()
 
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("res_dtype", [torch.bfloat16, torch.float16])
+def test_mm_fp4_sm8x_split_k_tactics(res_dtype):
+    """SM8x: (row tile, split) tactics and both accumulators agree with the unsplit
+    FP32-accumulate tactic; a rerun on the same scratch resets its arrival counters."""
+    if get_compute_capability(torch.device("cuda"))[0] != 8:
+        pytest.skip("The SM8x dense GEMM runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import Sm8xMmFp4Runner
+
+    m, n, k = 40, 256, 2048
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    scratch = torch.full((40 << 20,), 0xFF, dtype=torch.uint8, device="cuda")
+
+    def run(tactic, f16_acc=False):
+        out = torch.empty([m, n], device="cuda", dtype=res_dtype)
+        inputs = [a_fp4, b_fp4.T, a_s, b_s.T, alpha, res_dtype, out, 16, True, scratch]
+        return Sm8xMmFp4Runner(False, False, f16_acc)(inputs, tactic=tactic)
+
+    ref = run(64).float()
+    for f16_acc in [False, True] if res_dtype == torch.float16 else [False]:
+        for tactic in [16, (8, 2), (16, 4), (64, 16)]:
+            out = run(tactic, f16_acc).float()
+            torch.testing.assert_close(out, ref, rtol=2e-2, atol=5e-1)
+    # the stale counters of the last split run are reset by the prep
+    torch.testing.assert_close(run((64, 16)), run((64, 16)), rtol=0, atol=0)
+
+
+def _gemm_ow_launches(fn) -> int:
+    """The SM8x dense GEMM's kernel launches in one call of ``fn``."""
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    return sum(
+        "gemm_ow" in e.name
+        for e in prof.events()
+        if e.device_type == torch.autograd.DeviceType.CUDA
+    )
+
+
+def test_mm_fp4_sm8x_n_sliced_launches():
+    """SM8x: weights past half the L2 run R 64 as one launch a slice of N, each slice
+    resident across the row tiles; the result agrees with the row tile 16 tactic (not sliced)."""
+    device = torch.device("cuda")
+    if get_compute_capability(device)[0] != 8:
+        pytest.skip("The SM8x dense GEMM runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import Sm8xMmFp4Runner
+
+    l2 = torch.cuda.get_device_properties(device).L2_cache_size
+    m, k = 1024, 2048  # 16 row tiles of 64, where the slices apply
+    scratch = torch.full((40 << 20,), 0xFF, dtype=torch.uint8, device=device)
+    sliced = False
+    # the weights' bytes (0.5625 a weight) over the L2
+    for weight_l2 in (1.2, 2.0, 2.8):
+        n = -(-int(weight_l2 * l2 / (0.5625 * k)) // 128) * 128
+        _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+
+        def run(tactic):
+            out = torch.empty([m, n], device=device, dtype=torch.bfloat16)
+            inputs = [a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, out, 16]
+            Sm8xMmFp4Runner(False, False)(inputs + [True, scratch], tactic=tactic)
+            return out
+
+        out = run(64)
+        launches = _gemm_ow_launches(lambda: run(64))
+        # no match at all is a kernel renamed or a profiler trace lost, not an unsliced launch
+        assert launches >= 1, "the profiler saw no gemm_ow launch"
+        sliced |= launches > 1
+        torch.testing.assert_close(out.float(), run(16).float(), rtol=2e-2, atol=5e-1)
+    if not sliced:
+        pytest.skip("No N slice applies on this device's L2 and SM count.")
+
+
+@pytest.mark.parametrize("split", [-2, -3])
+def test_mm_fp4_sm8x_grouped_split_k(split):
+    """SM8x: the grouped split-K tactics (-2: the last wave's tiles, -3: all tiles one group),
+    where their window applies, agree with the row tile 16 tactic."""
+    device = torch.device("cuda")
+    if get_compute_capability(device)[0] != 8:
+        pytest.skip("The SM8x dense GEMM runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import Sm8xMmFp4Runner, _grouped_split
+
+    k = 2048
+    shape = next(
+        (
+            (m, n)
+            for n in range(1024, 8193, 128)
+            for m in range(256, 4097, 64)
+            if _grouped_split(device, m, n, k, split) == split
+        ),
+        None,
+    )
+    if shape is None:
+        pytest.skip("No shape in the window of this split on this device.")
+    m, n = shape
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    scratch = torch.full((256 << 20,), 0xFF, dtype=torch.uint8, device=device)
+
+    def run(tactic):
+        out = torch.empty([m, n], device=device, dtype=torch.bfloat16)
+        inputs = [a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, out, 16]
+        Sm8xMmFp4Runner(False, False)(inputs + [True, scratch], tactic=tactic)
+        return out
+
+    out = run((64, split))
+    torch.testing.assert_close(out.float(), run(16).float(), rtol=2e-2, atol=5e-1)
+    # a rerun on the same scratch: the arrival counts the last run left are reset
+    torch.testing.assert_close(run((64, split)), out, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("res_dtype", [torch.bfloat16, torch.float16])
+def test_sm8x_mm_fp4_quantize_a_matches_mm_fp4(res_dtype):
+    """SM8x: quantizing ``a`` in the dense prep matches nvfp4_quantize then mm_fp4."""
+    if get_compute_capability(torch.device("cuda"))[0] != 8:
+        pytest.skip("sm8x_mm_fp4_quantize_a runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import sm8x_mm_fp4_quantize_a
+
+    m, n, k = 40, 256, 2048
+    _, _, _, _, b_fp4, b_s, _ = _nvfp4_operands(m, n, k)
+    a = torch.randn([m, k], device="cuda", dtype=res_dtype)
+    g = ((448 * 6) / a.float().abs().max()).reshape(1)
+    alpha = (1.0 / g).reshape(1)
+    a_fp4, a_s = nvfp4_quantize(
+        a, g, sfLayout=SfLayout.layout_128x4, do_shuffle=False, nvfp4_4over6=None
+    )
+    expected = mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, alpha, res_dtype)
+    out = sm8x_mm_fp4_quantize_a(a, g, b_fp4.T, b_s, alpha, nvfp4_4over6=None)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 

@@ -58,6 +58,7 @@ from .jit.cake_sdsa_nvfp4 import gen_cake_sdsa_nvfp4_module
 from .jit.cake_fp4_allreduce import gen_cake_fp4_allreduce_aot_modules
 from .jit.cpp_ext import get_cuda_version
 from .jit.fp4_quantization import (
+    gen_fp4_quantization_sm80_module,
     gen_fp4_quantization_sm90_module,
     gen_fp4_quantization_sm100_module,
     gen_fp4_quantization_sm103_module,
@@ -120,6 +121,7 @@ from .jit.fused_moe import (
     gen_cutlass_fused_moe_sm120_module,
     gen_trtllm_gen_fused_moe_sm100_module,
     gen_trtllm_gen_routing_module,
+    gen_w4a16_moe_sm80_module,
 )
 from .jit.cake_fused_moe_warp_decode import (
     gen_cake_fused_moe_warp_decode_module,
@@ -1091,6 +1093,20 @@ def gen_all_modules(
             jit_specs.extend(gen_cake_selective_state_update_modules("sm_100a"))
         if has_cake_selective_state_update_sm103a:
             jit_specs.extend(gen_cake_selective_state_update_modules("sm_103a"))
+        if has_sm80 and get_cuda_version() >= Version("12.8"):
+            jit_specs.append(gen_fp4_quantization_sm80_module())
+            jit_specs.append(gen_mxfp8_quantization_sm100_module("80"))
+            # float16/float32-output variants for the SM8x dense GEMMs
+            jit_specs.append(gen_w4a16_moe_sm80_module(out="f16"))
+            jit_specs.append(gen_w4a16_moe_sm80_module(out="f32"))
+            # SM86/SM89 mm_fp4's FP16-accumulate modules
+            jit_specs.append(gen_w4a16_moe_sm80_module(f16="acc"))
+            jit_specs.append(gen_w4a16_moe_sm80_module(f16="acc_bf16"))
+        # SM80 W4A16 MoE (BF16, FP16) and FP4 routing; needs CUDA 12.8's E8M0
+        if has_sm80 and get_cuda_version() >= Version("12.8"):
+            jit_specs.append(gen_w4a16_moe_sm80_module())
+            jit_specs.append(gen_w4a16_moe_sm80_module(f16=True))
+            jit_specs.append(gen_trtllm_gen_routing_module())  # FP4 MoE routing
         if has_sm90:
             jit_specs.append(gen_gemm_sm90_module())
             # fp8 blockscale GEMM (SM90)
@@ -1496,7 +1512,15 @@ def gen_all_modules(
         jit_specs.append(gen_trtllm_utils_module())
         # FP4 KV cache quantization/dequantization
         jit_specs.append(gen_fp4_kv_dequantization_module())
-        if has_sm100 or has_sm103 or has_sm107 or has_sm110 or has_sm120 or has_sm121:
+        if (
+            has_sm80
+            or has_sm100
+            or has_sm103
+            or has_sm107
+            or has_sm110
+            or has_sm120
+            or has_sm121
+        ):
             jit_specs.append(gen_fp4_kv_quantization_module())
 
     if (
