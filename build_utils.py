@@ -87,6 +87,25 @@ def get_ci_image_dependency_requirements(
     return get_dependency_requirements("ci_image", cuda_major)
 
 
+def get_provider_runtime_stack() -> dict[str, str]:
+    """Return the exact TVM-FFI / CuTe-DSL versions provider objects are built with.
+
+    A CuTe-DSL provider object loads only when the runtime has exactly these
+    versions (``cute_dsl_core._get_cute_dsl_provider_version``), so they track
+    the pins of the main serving engines rather than the newest release.
+    """
+    with CI_CONFIG_FILE.open() as config_file:
+        return dict(json.load(config_file)["provider_runtime_stack"])
+
+
+def get_provider_runtime_stack_constraints() -> list[str]:
+    """Return pip constraints selecting the provider runtime stack."""
+    return [
+        f"{package}=={version}"
+        for package, version in get_provider_runtime_stack().items()
+    ]
+
+
 def get_cuda_tile_compile_dependency_requirements() -> list[str]:
     """Return the compiler-only dependency chain needed by cuda-tile."""
     return list(CUDA_TILE_COMPILE_DEPENDENCY_REQUIREMENTS)

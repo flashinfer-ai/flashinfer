@@ -317,6 +317,14 @@ PY
   "${python_bin}" -c \
     'import importlib.metadata as m; print("torch==" + m.version("torch"))' \
     > "${JIT_CACHE_TORCH_CONSTRAINT}"
+  # CuTe-DSL provider objects load only on the exact TVM-FFI / CuTe-DSL stack
+  # they were built with, so build against provider_runtime_stack in
+  # ci/cuda-versions.json (the serving engines' pins), not the newest release.
+  PYTHONPATH="${_JIT_CACHE_COMMON_DIR}/../.." "${python_bin}" -c \
+    'from build_utils import get_provider_runtime_stack_constraints as c; print(*c(), sep="\n")' \
+    >> "${JIT_CACHE_TORCH_CONSTRAINT}"
+  echo "Build constraints:"
+  cat "${JIT_CACHE_TORCH_CONSTRAINT}"
   export PIP_CONSTRAINT="${JIT_CACHE_TORCH_CONSTRAINT}"
   export PIP_BUILD_CONSTRAINT="${JIT_CACHE_TORCH_CONSTRAINT}"
   case " ${PIP_EXTRA_INDEX_URL:-} " in

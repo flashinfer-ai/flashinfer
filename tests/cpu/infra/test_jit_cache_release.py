@@ -103,6 +103,100 @@ def test_provider_release_matrix_rejects_duplicate_architectures(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("stack", "match"),
+    [
+        ({"apache-tvm-ffi": "0.1.11"}, "must list exactly"),
+        (
+            {"apache-tvm-ffi": "0.1.11", "nvidia-cutlass-dsl": "4.9.0"},
+            "must equal the CI image version",
+        ),
+        (
+            {"apache-tvm-ffi": "0.1.10", "nvidia-cutlass-dsl": "4.8.0"},
+            "outside requirements.txt",
+        ),
+        (
+            {"apache-tvm-ffi": "0.2.0", "nvidia-cutlass-dsl": "4.8.0"},
+            "outside requirements.txt",
+        ),
+    ],
+)
+def test_provider_runtime_stack_is_validated(cuda_config_module, stack, match):
+    config = json.loads(
+        (REPO_ROOT / "ci" / "cuda-versions.json").read_text(encoding="utf-8")
+    )
+    invalid_config = deepcopy(config)
+    invalid_config["provider_runtime_stack"] = stack
+    # Keep the CI image in step so only the stack rule under test can fire.
+    invalid_config["dependency_policy"]["nvidia-cutlass-dsl"]["ci_image_specifier"] = (
+        "==4.8.0"
+    )
+
+    with pytest.raises(cuda_config_module.ConfigError, match=match):
+        cuda_config_module.validate_cuda_config(invalid_config, REPO_ROOT)
+
+
+@pytest.fixture
+def engine_pins_module():
+    name = "_test_check_engine_stack_pins"
+    module = _load_module(
+        name, REPO_ROOT / "scripts" / "infra" / "check_engine_stack_pins.py"
+    )
+    try:
+        yield module
+    finally:
+        sys.modules.pop(name, None)
+
+
+@pytest.mark.cpu_only
+def test_engine_stack_pins_parse_both_engine_formats(engine_pins_module):
+    vllm = (
+        "flashinfer-python==0.7.7\n"
+        "apache-tvm-ffi==0.1.11\n"
+        "# QuACK and Cutlass DSL for FA4 (cute-DSL implementation)\n"
+        "nvidia-cutlass-dsl[cu13]==4.8.0\n"
+    )
+    sglang = (
+        "dependencies = [\n"
+        '  "apache-tvm-ffi==0.1.11",\n'
+        '  "flashinfer_python[cu13]==0.7.7", # keep it aligned\n'
+        '  "nvidia-cutlass-dsl[cu13]==4.8.0",\n'
+        "]\n"
+    )
+    expected = {"apache-tvm-ffi": "0.1.11", "nvidia-cutlass-dsl": "4.8.0"}
+    assert engine_pins_module.parse_engine_pins(vllm) == expected
+    assert engine_pins_module.parse_engine_pins(sglang) == expected
+    # A range is not a pin: the engine image then holds whatever pip resolved.
+    assert engine_pins_module.parse_engine_pins("apache-tvm-ffi>=0.1.11\n") == {}
+
+
+@pytest.mark.cpu_only
+def test_engine_stack_pins_compare(engine_pins_module):
+    stack = {"apache-tvm-ffi": "0.1.11", "nvidia-cutlass-dsl": "4.8.0"}
+    bumped = {"apache-tvm-ffi": "0.1.11", "nvidia-cutlass-dsl": "4.9.0"}
+
+    assert engine_pins_module.compare(stack, {"vLLM": stack, "SGLang": stack}) == (
+        ["vLLM", "SGLang"],
+        [],
+    )
+    matching, differences = engine_pins_module.compare(
+        stack, {"vLLM": bumped, "SGLang": stack}
+    )
+    assert matching == ["SGLang"]
+    assert differences == [
+        "vLLM: nvidia-cutlass-dsl pinned 4.9.0, provider stack 4.8.0"
+    ]
+
+
+@pytest.mark.cpu_only
+def test_release_build_checks_engine_stack_pins():
+    workflow = (REPO_ROOT / ".github" / "workflows" / "release-build.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "python3 scripts/infra/check_engine_stack_pins.py" in workflow
+
+
+@pytest.mark.cpu_only
 @requires_posix_bash
 def test_jit_cache_python_setup_hardens_incomplete_downloads(tmp_path):
     common_script = REPO_ROOT / "scripts" / "infra" / "jit_cache_build_common.sh"

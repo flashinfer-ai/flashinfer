@@ -282,6 +282,68 @@ def _validate_dependency_policy(
                 )
 
 
+def _validate_provider_runtime_stack(config: dict[str, Any], repo_root: Path) -> None:
+    """The provider build stack must be one FlashInfer supports and CI tests.
+
+    CuTe-DSL provider objects load only on this exact stack, so it follows the
+    vLLM / SGLang pins (checked by scripts/infra/check_engine_stack_pins.py).
+    """
+    context = "provider_runtime_stack"
+    stack = _mapping(config.get(context), context)
+    expected = {"apache-tvm-ffi", "nvidia-cutlass-dsl"}
+    if set(stack) != expected:
+        raise ConfigError(
+            f"{context} must list exactly {sorted(expected)}, got {sorted(stack)}"
+        )
+    for package, version in stack.items():
+        if not isinstance(version, str):
+            raise ConfigError(f"{context}.{package} must be a version string")
+        _version_key(version)
+
+    dsl_policy = _mapping(
+        _mapping(config.get("dependency_policy"), "dependency_policy").get(
+            "nvidia-cutlass-dsl"
+        ),
+        "dependency_policy.nvidia-cutlass-dsl",
+    )
+    ci_image_version = str(dsl_policy.get("ci_image_specifier", "")).removeprefix("==")
+    if stack["nvidia-cutlass-dsl"] != ci_image_version:
+        raise ConfigError(
+            f"{context}.nvidia-cutlass-dsl {stack['nvidia-cutlass-dsl']!r} must "
+            f"equal the CI image version {ci_image_version!r}"
+        )
+
+    requirements_path = repo_root / "requirements.txt"
+    tvm_ffi_lines = [
+        line.strip()
+        for line in requirements_path.read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith("apache-tvm-ffi")
+    ]
+    match = (
+        re.fullmatch(
+            r"apache-tvm-ffi>=(?P<floor>[0-9.]+),<(?P<ceiling>[0-9.]+)",
+            tvm_ffi_lines[0],
+        )
+        if len(tvm_ffi_lines) == 1
+        else None
+    )
+    if match is None:
+        raise ConfigError(
+            "requirements.txt must contain one 'apache-tvm-ffi>=X,<Y' line, "
+            f"got {tvm_ffi_lines!r}"
+        )
+    tvm_ffi = _version_key(stack["apache-tvm-ffi"])
+    if not (
+        _version_key(match.group("floor"))
+        <= tvm_ffi
+        < _version_key(match.group("ceiling"))
+    ):
+        raise ConfigError(
+            f"{context}.apache-tvm-ffi {stack['apache-tvm-ffi']!r} is outside "
+            f"requirements.txt {tvm_ffi_lines[0]!r}"
+        )
+
+
 def _validate_identity(entry: dict[str, Any], context: str) -> tuple[str, str, str]:
     label = _string(entry, "label", context, LABEL_PATTERN)
     version = _string(entry, "version", context, VERSION_PATTERN)
@@ -383,6 +445,7 @@ def validate_cuda_config(config: Any, repo_root: Path) -> None:
         entry["version"].split(".", 1)[0] for entry in [*runtime_entries, *jit_entries]
     }
     _validate_dependency_policy(config, repo_root, cuda_majors)
+    _validate_provider_runtime_stack(config, repo_root)
 
 
 def main() -> int:
