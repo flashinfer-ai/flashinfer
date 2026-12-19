@@ -4046,6 +4046,7 @@ class AutoTuner:
                             runner_error = None
                             valid_tactics = []
                             retry_tactics = False
+                            raced_default = False
                             try:
                                 valid_tactics = r.get_valid_tactics(tensors, p)
                                 retry_tactics = (
@@ -4065,6 +4066,7 @@ class AutoTuner:
                                     and -1 not in valid_tactics
                                 ):
                                     valid_tactics = [-1, *valid_tactics]
+                                    raced_default = True
                             except (torch.cuda.OutOfMemoryError, MemoryError):
                                 runner_preparation_oom = True
                                 tensors = None
@@ -4227,7 +4229,6 @@ class AutoTuner:
                             # runners skip the admission all-gather on every rank.
                             if (
                                 self._effective_moe_search_strategy == "factorized"
-                                and not race_default
                                 and callable(
                                     getattr(r, "get_factorized_tactic_space", None)
                                 )
@@ -4236,14 +4237,22 @@ class AutoTuner:
                                     iter_moe_tactic_results,
                                 )
 
+                                # v2's raced default is not a factorized tactic:
+                                # profile it on its own, then search the rest.
                                 tactic_results = iter_moe_tactic_results(
                                     r,
                                     tensors,
-                                    valid_tactics,
+                                    valid_tactics[1:]
+                                    if raced_default
+                                    else valid_tactics,
                                     profile,
                                     normalize=_tactic_to_json_hashable,
                                     process_group=_tune_process_group,
                                 )
+                                if raced_default:
+                                    tactic_results = itertools.chain(
+                                        [(-1, profile(-1))], tactic_results
+                                    )
                             else:
                                 tactic_results = (
                                     (tac, profile(tac)) for tac in valid_tactics

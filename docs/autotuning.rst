@@ -81,9 +81,10 @@ misses; changing it does not invalidate a previously selected tactic.
 Use a fresh cache when you want an exhaustive comparison, including when a
 factorized winner was saved through ``autotune(cache=...)``.
 
-This optimization applies to plain ``autotune()``. ``autotune_v2`` also races
-the default tactic, so it uses exhaustive search even if an enclosing context
-requests factorized search. Debug logs report shortened searches and fallback.
+The strategy applies to ``autotune()`` and ``autotune_v2``. ``autotune_v2``
+also races the default tactic: it profiles that tactic on its own, then runs
+the factorized search over the runner's legal tactics. Debug logs report
+shortened searches and fallback.
 
 Runners without complete factorization metadata use exhaustive search. A
 filtered tactic list (for example a blocklist) is searched factorized when
