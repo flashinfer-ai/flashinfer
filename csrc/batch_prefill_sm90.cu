@@ -80,6 +80,11 @@ void BatchPrefillWithRaggedKVCacheSM90Run(
     ffi::TensorView qo_indptr, ffi::TensorView kv_indptr, ffi::TensorView o,
     Optional<ffi::TensorView> maybe_lse, int64_t mask_mode_code, int64_t layout,
     int64_t window_left, bool enable_pdl ADDITIONAL_FUNC_PARAMS) {
+  check_16b_aligned_rows(q, "q");
+  check_16b_aligned_rows(k, "k");
+  check_16b_aligned_rows(v, "v");
+  check_16b_aligned_rows(o, "o");
+
   PrefillPlanSM90Info plan_info;
   plan_info.FromVector(std::vector<int64_t>(plan_info_vec.begin(), plan_info_vec.end()));
 
@@ -170,6 +175,11 @@ void BatchPrefillWithPagedKVCacheSM90Run(
     ffi::TensorView paged_kv_indices, ffi::TensorView paged_kv_last_page_len, ffi::TensorView o,
     Optional<ffi::TensorView> maybe_lse, int64_t mask_mode_code, int64_t layout,
     int64_t window_left, bool enable_pdl ADDITIONAL_FUNC_PARAMS) {
+  check_16b_aligned_rows(q, "q");
+  check_16b_aligned_rows(paged_k_cache, "paged_k_cache");
+  check_16b_aligned_rows(paged_v_cache, "paged_v_cache");
+  check_16b_aligned_rows(o, "o");
+
   PrefillPlanSM90Info plan_info;
   plan_info.FromVector(std::vector<int64_t>(plan_info_vec.begin(), plan_info_vec.end()));
 
