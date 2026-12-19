@@ -381,13 +381,11 @@ The chains are the contract: named by the fingerprints, stated in Lean and check
 what the classes promise with respect to TransformerEngine's recipes. FlashInfer's other quantizer backends are not a
 reference for the classes and nothing is promised relative to them: their numerics may change within their own tolerances.
 
-The quantizers' dispatcher is a closed form of `(M, K, element bytes, SM count, layout)`: one configuration per call, no
-autotuning (`quantization/mx_schedule.py`, `quantization/nvfp4_schedule.py`), fitted on CUPTI sweeps of both parts.
-The Lean model (`lean/BIKernels/Canon.lean`, `Semantics.lean`, `MXQuant.lean`, `Quant.lean`) states the engine's reduction
-orders and the chains; `lake exe quantconformance` prints its terms for the generated cases
-(`lean/BIKernels/QuantCases.lean`, rendered by `quantization/lean_cases.py`), which the device-free test
-`tests/batch_invariant/test_quant_lean.py` compares with the Python specification. Tests:
-`tests/quantization/test_batch_invariant_mx_quantize.py` (both MX formats) and `test_batch_invariant_nvfp4_quantize.py`.
+The quantizers delegate to cuDNN Frontend. Their Lean models, generated conformance cases and proof checks
+are maintained in [cuDNN Frontend's quantization suite](https://github.com/NVIDIA/cudnn-frontend/tree/develop/test/python/quantize/batch_invariant).
+FlashInfer retains its specifications, independent CPU references and integration tests:
+`tests/quantization/test_batch_invariant_mx_quantize.py` and `test_batch_invariant_nvfp4_quantize.py`.
+The shared reduction engine, term exporter and support lemmas remain here for Sampling and block-scale FP8 MoE proofs.
 
 ## Sampling
 

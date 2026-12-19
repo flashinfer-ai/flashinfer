@@ -3,7 +3,7 @@ import BIKernels.Canon
 # Shared helpers of the op files
 
 Little-endian bit lists as numbers, the prefix of a bit list and the zero-extended row (the kernels' view of a row
-beyond its runtime length), with the two bounds `MXQuant.lean` needs. -/
+beyond its runtime length), with bounds for the block-scale FP8 quantizer. -/
 namespace BIK
 
 /-- little-endian bits to a number -/
