@@ -1102,7 +1102,9 @@ def mm_nvfp4_svdquant(
     enable_pdl: Optional[bool]
         Whether to launch with Programmatic Dependent Launch. For ``"cake"``, ``None``
         preserves the selected generated route, also when ``"auto"`` selects Cake;
-        other backends use the device default.
+        the CUTLASS GEMMs (``"cutlass"``, ``"cutlass-sm120"``, also when ``"auto"``
+        selects them) always launch without PDL; other backends use the device
+        default.
 
     Returns
     -------
@@ -1383,6 +1385,8 @@ def svdquant_linear(
         Optional per-column bias, shape ``(n,)`` bf16.
     enable_pdl: Optional[bool]
         Whether to launch with Programmatic Dependent Launch. Defaults to the device default.
+        The CUTLASS SVDQuant GEMM (``"cutlass"``, ``"cutlass-sm120"``) launches without PDL
+        either way; the quantization kernels before it follow ``enable_pdl``.
     backend: Literal["cutlass", "cute-dsl", "cute-dsl-unfused", "cutlass-sm120", "auto"]
         Backend forwarded to smooth quantization and SVDQuant GEMM. Defaults to
         architecture-based automatic selection.

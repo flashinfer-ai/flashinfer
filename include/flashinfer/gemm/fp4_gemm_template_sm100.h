@@ -296,7 +296,9 @@ size_t genericFp4GemmKernelLauncher(void* D, void const* A, void const* B, void 
                            std::string(cutlassGetStatusString(initStatus));                                  \
       throw std::runtime_error("[FP4 gemm Runner] " + errMsg);                                               \
     }                                                                                                        \
-    auto runStatus = gemm.run(stream, nullptr, /*enablePDL=*/true);                                          \
+    /* No PDL: with PDL this GEMM can read *alpha_ptr before the */                                          \
+    /* previous kernel has written it. */                                                                    \
+    auto runStatus = gemm.run(stream, nullptr, /*enablePDL=*/false);                                         \
     if (runStatus != cutlass::Status::kSuccess) {                                                            \
       std::string errMsg = "Failed to run cutlass FP4 gemm on sm100. Error: " +                              \
                            std::string(cutlassGetStatusString(runStatus));                                   \
