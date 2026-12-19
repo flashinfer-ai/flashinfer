@@ -5154,6 +5154,7 @@ class BatchInvariantFp4Config:
 class BatchInvariantW4A16Config:
     """The batch-invariant W4A16 MoE backend: MXFP4 expert weights (e2m1 codes, one UE8M0 scale per 32 elements of a row) x
     bf16 activations (``QuantConfig(weight=QuantFormat.MXFP4)``), the classes ``moe.w4a16.<act>``, on SM100 / SM103 / SM107.
+    Floating weight quantization and execution use the ``mxfp4_bf16`` recipe in cuDNN Frontend 1.36.0 or later.
     Named explicitly in ``BackendOptions``; never a default candidate.
 
     The class is the bf16 class on the exactly decoded weights (``e2m1 * 2^(s - 127)`` is a bf16 value for every scale
@@ -5168,9 +5169,9 @@ class BatchInvariantW4A16Config:
     Weights: ``prepare_weights`` quantizes bf16 experts (``w1 [E, 2I, H]`` rows ``[up, gate]`` or ``[E, I, H]`` ungated,
     ``w2 [E, H, I]``) with the batch-invariant ``mxfp4.quant`` class; ``prepare_quantized_weights`` takes an MXFP4
     checkpoint's bytes as given (``w1 [E, N1, H / 2]`` / ``w2 [E, H, I / 2]`` uint8 packed codes, low nibble first, ``w1``'s
-    rows ``[up, gate]``: a checkpoint storing the gate rows first permutes its code and scale rows together;
+    rows ``[up, gate]`` by default or ``[gate, up]`` with ``gate_first=True``;
     ``w1_block_scale [E, N1, H / 32]`` / ``w2_block_scale [E, H, I / 32]`` uint8 UE8M0, row-major). ``H`` and ``I``
-    multiples of 128.
+    must be multiples of 128. Quantizing floating weights also requires both widths to be at most 65536.
     """
 
     BACKEND_KEY: ClassVar[str] = "batch_invariant_w4a16"
@@ -5208,10 +5209,14 @@ class BatchInvariantW4A16Config:
         device: Optional[torch.device] = None,
         gate_first: bool = False,
     ) -> Dict[str, Any]:
-        """bf16 experts (CPU-resident or on the device) -> the backend's weight view, quantized by the ``mxfp4.quant``
-        class one expert at a time on ``device`` (the weights' CUDA device by default). ``gate_first=True`` accepts
-        ``[gate; up]`` row order."""
-        from .batch_invariant.api_w4a16 import MoEWeightsW4A16
+        """Quantize floating weights one expert at a time using the batch-invariant MXFP4 quantizer.
+
+        The target defaults to ``w1``'s CUDA device or the current CUDA device for CPU inputs.
+        Keep both weights on the CPU to stream them one expert at a time. If the weights start
+        on different devices, FlashInfer moves them to the target before preparation.
+        With ``gate_first=True``, FlashInfer reorders FC1 into a temporary tensor on its source device.
+        """
+        from .batch_invariant.runner_w4a16 import prepare_w4a16
         from .batch_invariant.spec import activation_of
 
         chain = activation_of(activation if activation is not None else SwiGLU())
@@ -5229,15 +5234,11 @@ class BatchInvariantW4A16Config:
                 raise ValueError(
                     f"BatchInvariantW4A16Config.prepare_weights: {name} {given} != {actual}"
                 )
-        return MoEWeightsW4A16.prepare(
-            w1,
-            w2,
-            gated=chain.gated,
-            act=chain.act,
-            params=chain.params,
-            device=device,
-            gate_first=gate_first,
-        ).view()
+        if gate_first and chain.gated:
+            from .batch_invariant.weight_layout import swap_fc1_halves
+
+            w1 = swap_fc1_halves(w1.detach())
+        return prepare_w4a16(w1, w2, chain, device)
 
     @staticmethod
     def prepare_quantized_weights(
@@ -5267,11 +5268,16 @@ class BatchInvariantW4A16Config:
         from .batch_invariant.weight_layout import prepare_w4a16_quantized_weights
 
         chain = activation_of(activation if activation is not None else SwiGLU())
-        if any(t.dim() != 3 for t in (w1, w1_block_scale, w2, w2_block_scale)):
+        tensors = (w1, w1_block_scale, w2, w2_block_scale)
+        if any(t.dim() != 3 for t in tensors):
             raise TypeError(
                 "BatchInvariantW4A16Config.prepare_quantized_weights takes w1 [E, N1, H / 2], w1_block_scale [E, N1, H / 32], "
                 "w2 [E, H, I / 2] and w2_block_scale [E, H, I / 32]"
             )
+        # Check before device transfers can materialize a negative view or an
+        # in-place layout conversion can modify the checkpoint.
+        if any(t.is_neg() for t in tensors):
+            raise ValueError("W4A16 codes and block scales must not be negative views")
         E, N1, HB = w1.shape
         for name, given, actual in (
             ("num_local_experts", num_local_experts, E),
@@ -5282,6 +5288,17 @@ class BatchInvariantW4A16Config:
                 raise ValueError(
                     f"BatchInvariantW4A16Config.prepare_quantized_weights: {name} {given} != {actual}"
                 )
+        # cuDNN packs canonical CUDA checkpoints. The layout helpers also support
+        # host-only checkpoint conversion and FlashInfer's in-place and aliasing APIs.
+        target = w1.device if device is None else torch.device(device)
+        if target.type == "cuda" and not (
+            inplace or gate_first or prepared or out is not None
+        ):
+            from .batch_invariant.runner_w4a16 import prepare_w4a16
+
+            return prepare_w4a16(
+                w1, w2, chain, target, block_scales=(w1_block_scale, w2_block_scale)
+            )
         return prepare_w4a16_quantized_weights(
             w1,
             w1_block_scale,

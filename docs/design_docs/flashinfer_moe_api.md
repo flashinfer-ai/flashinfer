@@ -876,7 +876,8 @@ only by the `flashinfer.fused_moe` entry (`auto` / `1`); the FC1-only hybrid of
 The class-level matrix below is generated from the registered runner classes.
 The Quantization column is always the MMA pair ``weight×activation``
 (``NVFP4×NVFP4``, not ``NVFP4``). The two W4A16 encodings appear as
-``MXFP4×BF16`` (TRTLLM / CUTLASS SM90) and ``NVFP4×BF16`` (CuTe-DSL / b12x).
+``MXFP4×BF16`` (including TRTLLM, CUTLASS SM90 and batch-invariant MoE through
+cuDNN Frontend) and ``NVFP4×BF16`` (CuTe-DSL / b12x).
 Regenerate its contents with:
 
 ```bash
@@ -1002,18 +1003,28 @@ tells that layout from a token-major `[num_tokens, H / block]` tensor by its sha
 `num_tokens = H / block`, where the two shapes are one, a transposed tensor cannot be detected and is read as the pair's
 layout: pass the scales as `prepare_activations` produced them.
 
-The batch-invariant W4A16 backend (`BatchInvariantW4A16Config`, MXFP4 weights × bf16 activations, `QuantConfig(weight=MXFP4)`)
-computes the bf16 backend's classes on the decoded weights: an MXFP4 element `e2m1 * 2^(s - 127)` is a bf16 value (bf16
-carries the UE8M0 exponent's 8 bits and bias 127, e2m1 one mantissa bit), so the output equals `BatchInvariantBf16Config`'s
-on the dequantized weights bit for bit, for every routing input mode, typed activation and record. The decode is exact for
-every scale byte up to 252; at 253 and 254 the codes whose product reaches `2^128` decode to ±inf, as one `mul.rn` does, and
-the NaN scale byte 255 (`mxfp4.quant` writes it only for an all-NaN block) is outside the class. The class is exact (the bf16 chains, no SFU step) and
-has no architecture dimension (`fingerprint("fused_moe_w4a16", ...)` takes none). The weights stay at 4.25 bits per element
-(e2m1 codes and one copy of the UE8M0 scales, in the kernel's k-tile-major layout); both GEMMs decode them inside the W4A16
-swapped body at every token count (no bf16 copy of the experts). `H` and `I` are multiples of 128.
-`prepare_quantized_weights` takes a checkpoint's codes and scales as given with `w1`'s rows in FlashInfer's canonical order
-(up rows, then gate rows); a checkpoint that stores gate rows first permutes its code rows and scale rows together before
-the call.
+The batch-invariant W4A16 backend uses the `mxfp4_bf16` MoE recipe in cuDNN Frontend 1.36.0 or later.
+Select `BatchInvariantW4A16Config` explicitly in `BackendOptions` with `QuantConfig(weight=QuantFormat.MXFP4)`.
+`prepare_weights` and the default CUDA path of `prepare_quantized_weights` use
+`cudnn.ops.moe_prepare_weights(..., recipe="mxfp4_bf16", batch_invariant=True)`. FlashInfer's layout
+helpers handle CPU checkpoints and packed weights using `gate_first`, `inplace`, `prepared` or `out`.
+All these paths produce the same `batch_invariant_w4a16` weight view. `MoELayer` calls
+`cudnn.ops.moe_forward` with `batch_invariant=True`. Supplying `act.output` adds a copy of the finalized
+result into that buffer. The architecture-independent `fingerprint("fused_moe_w4a16", ...)` is unchanged.
+
+For floating weights, keep both tensors on the CPU to transfer and quantize one expert at a time.
+If they start on different devices, FlashInfer first moves both to the target. Packed CPU checkpoints
+stay on the CPU by default. Pass `device` to pack codes and scales from different devices together.
+
+Both `H` and `I` must be multiples of 128. For floating weights, quantization also limits each width to 65,536.
+Preparation can reuse contiguous packed FC2 codes and ungated FC1 codes. All four prepared tensors must be
+contiguous, 16-byte aligned and on the same device. These rules also apply when replacing a tensor in a
+weight view. For gated activations, supply `w1` in FlashInfer's canonical order
+(up rows followed by gate rows) or pass `gate_first=True` for gate rows first. For floating inputs this
+requires a temporary copy of FC1. The prepared weights use 4.25 bits per element. Both GEMMs decode the packed values in the
+kernel. The result matches `BatchInvariantBf16Config` on the decoded weights bit for bit across routing modes
+and typed activations. Decoding `e2m1 * 2^(s - 127)` to bf16 is exact for scale bytes up to 252. At bytes 253
+and 254, products of magnitude `2^128` or greater overflow to ±inf. The NaN scale byte 255 lies outside the class.
 
 For the explicit SM100/SM103/SM107 low-token `frost_low_latency` backend, see the
 [usage, qualification and extension guide](../frost_low_latency_moe.md).
