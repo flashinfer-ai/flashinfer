@@ -246,8 +246,8 @@ __device__ __forceinline__ void load_q(
 template <typename KTraits>
 __device__ __forceinline__ void prefetch_offset(
     const uint32_t packed_block_iter_base, const uint32_t packed_kv_bound,
-    const uint32_t ckv_stride_page, const uint32_t ckv_stride_n, const uint32_t kpe_stride_page,
-    const uint32_t kpe_stride_n, const uint_fastdiv& block_size, typename KTraits::IdType* indices,
+    const int64_t ckv_stride_page, const int64_t ckv_stride_n, const int64_t kpe_stride_page,
+    const int64_t kpe_stride_n, const uint_fastdiv& block_size, typename KTraits::IdType* indices,
     int64_t (*ckv_offset)[2], int64_t (*kpe_offset)[2]) {
   using DTypeKV = typename KTraits::DTypeKV;
   const uint32_t lane_idx = cutlass::canonical_lane_idx();
@@ -848,10 +848,10 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchMLAPageAttentionHop
   const uint32_t q_nope_stride_h = params.q_nope_stride_h;
   const uint32_t q_pe_stride_n = params.q_pe_stride_n;
   const uint32_t q_pe_stride_h = params.q_pe_stride_h;
-  const uint32_t ckv_stride_page = params.ckv_stride_page;
-  const uint32_t ckv_stride_n = params.ckv_stride_n;
-  const uint32_t kpe_stride_page = params.kpe_stride_page;
-  const uint32_t kpe_stride_n = params.kpe_stride_n;
+  const int64_t ckv_stride_page = params.ckv_stride_page;
+  const int64_t ckv_stride_n = params.ckv_stride_n;
+  const int64_t kpe_stride_page = params.kpe_stride_page;
+  const int64_t kpe_stride_n = params.kpe_stride_n;
   const uint32_t o_stride_n = params.o_stride_n;
   const uint32_t o_stride_h = params.o_stride_h;
   const uint32_t cluster_tile_q = gridDim.x * KTraits::CTA_TILE_Q;
