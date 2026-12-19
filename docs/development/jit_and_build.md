@@ -119,6 +119,10 @@ The fused KDA decode and DSV4 HCA decode runtimes build their kernel name and
 compile closure through the same helper the export uses (`_kernel_spec_args`,
 `_hca_kernel_spec_args`), so a registered form and the runtime lookup cannot
 drift apart; HCA bakes the 2-CTA occupancy, so it ships for 148-SM parts only.
+The SM90 BF16 fused MoE GEMMs (`sm90_moe_gemm1`, `sm90_moe_gemm2`) take
+`top_k` and the cluster occupancy at launch, so their sm90a forms cover every
+tactic the autotuner can pick for the packaged activations, independent of
+model shape and SM count.
 
 ### Source-key coverage
 
