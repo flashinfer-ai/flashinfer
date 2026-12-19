@@ -437,3 +437,66 @@ def test_gemma4_g64_a4_prefill_at_i_704(activation, tokens):
     torch.testing.assert_close(
         actual.float(), expected, rtol=0.03, atol=float(expected.abs().max()) * 0.02
     )
+
+
+def test_activation_override_graph_replay():
+    from b12x.testing.reference.helpers import require_b12x
+
+    device = require_b12x()
+    gen = torch.Generator().manual_seed(1234)
+    experts = moe.prepare_weights(
+        plan=_plan(0, geometry=(E, H, I)),
+        weights=_random_prq2(E, I, H, I, gen, device),
+    )._impl
+    tokens = 32
+    x = torch.randn(tokens, H, device=device, dtype=torch.bfloat16)
+    ids = torch.rand(tokens, E, device=device).topk(TOPK).indices.int()
+    probs = torch.randn(tokens, TOPK, device=device).softmax(-1)
+
+    def caps(mode):
+        return moe.Caps(
+            max_tokens=tokens,
+            num_topk=TOPK,
+            device=x.device,
+            weight_plan=experts.plan,
+            quant_mode=mode,
+            route_num_experts=0,
+            deterministic_output=True,
+        )
+
+    plan = moe.plan(caps("w4a16"), prepare_both_modes=True)
+    (spec,) = plan.scratch_specs()
+    scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+
+    def run(p, mode="any"):
+        out = torch.empty_like(x)
+        binding = moe.bind(
+            p,
+            required_mode=mode,
+            scratch=scratch,
+            a=x,
+            experts=experts,
+            topk_ids=ids,
+            topk_weights=probs,
+            output=out,
+        )
+        moe.run(binding=binding)
+        return out
+
+    graphs = {}
+    fixed = {"a16": moe.plan(caps("w4a16")), "quantized": moe.plan(caps("nvfp4"))}
+    for mode in fixed:
+        run(plan, mode)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = run(plan, mode)
+        graphs[mode] = graph, output
+
+    for _ in range(2):
+        x.normal_()
+        for mode, reference in fixed.items():
+            expected = run(reference)
+            graph, output = graphs[mode]
+            graph.replay()
+            assert torch.equal(output, expected)
+        assert not torch.equal(graphs["a16"][1], graphs["quantized"][1])

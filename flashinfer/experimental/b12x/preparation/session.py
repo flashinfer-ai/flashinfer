@@ -208,7 +208,7 @@ def _declaration_key(plan):
             plan.capacity_metadata,
             tuple(
                 (count, _declaration_key(child))
-                for count, child in plan.variants.items()
+                for count, child in plan._children.items()
             ),
         )
     contract = plan.contract
@@ -262,15 +262,15 @@ def _child_requests(request):
     return {
         count: child.request(
             name=f"{request.name}/m{count}",
-            prepare_call=request.prepare_call[count],
+            prepare_call=request.prepare_call[count or plan.token_counts[-1]],
             benchmark_call=None
             if request.benchmark_call is None
-            else request.benchmark_call[count],
+            else request.benchmark_call[count or plan.token_counts[-1]],
             dependencies=request.dependencies,
             collective=request.collective,
             retain_benchmark_call=request.retain_benchmark_call,
         )
-        for count, child in plan.variants.items()
+        for count, child in plan._children.items()
     }
 
 
@@ -327,7 +327,7 @@ def _plans_of(request):
     """Return a request plan and every child plan of a composite request."""
     plan = request.plan
     if isinstance(plan, _CompositePlan):
-        return (plan, *plan.variants.values())
+        return (plan, *plan._children.values())
     return (plan,)
 
 
@@ -716,7 +716,7 @@ class PreparationSession:
                 return
             pending[plan] = plan._prepared
             if isinstance(plan, _CompositePlan):
-                for child in plan.variants.values():
+                for child in plan._children.values():
                     collect(child)
 
         for plan in plans:
@@ -2263,7 +2263,7 @@ class PreparationJob:
             )
             state = plan._assemble(states, self.session.device)
             self._publish(
-                request, None, state, None, None, programs, variants=plan.variants
+                request, None, state, None, None, programs, variants=plan._children
             )
             yield "metadata"
         self._phase = "finishing"
