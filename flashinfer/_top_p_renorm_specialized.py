@@ -53,8 +53,8 @@ above):
 - ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` forces the stock path (read on every call);
 - 2-D ``probs`` / 1-D ``top_p`` of matching length, both contiguous, 16-byte aligned ``probs``;
 - ``top_p`` on the device of ``probs``;
-- never built inside a CUDA-graph capture: a capture before the first eager dispatch takes the
-  (capture-safe) stock path. The capture state is read for the current stream of ``probs``'s
+- never built inside a CUDA-graph capture: a capture before the first successful eager dispatch
+  on that device takes the stock path. Capture state is read for the current stream of ``probs``'s
   device (the stream the kernel launches on), not of the current device, which may differ.
   After the first eager dispatch the kernel is capture-safe (no host sync, no allocation besides
   the output, launches on the current stream of ``probs``'s device).
@@ -135,6 +135,9 @@ FALLBACK_MARKER = "top_p_renorm_probs: specialized path fallback"
 _module: Optional[Any] = None
 _module_error: Optional[str] = None
 _module_lock = threading.Lock()
+# A shared AOT module can still resolve a different provider or JIT a missing
+# entry point on another device. Only a successful launch proves it is ready.
+_warmed_devices: Set[int] = set()
 _launch_failed_devices: Set[int] = set()
 _stats: Dict[str, Any] = {
     "calls": 0,
@@ -158,9 +161,6 @@ _device_capability: Dict[int, Tuple[int, int]] = {}
 # Whether the kernel can run on a device (CUDA, SM90 or SM103), per ``torch.device``:
 # recorded on the first call on that device, read before any other work of the call.
 _device_supported: Dict[torch.device, bool] = {}
-# Error of a failed allowlist load (every call then falls back as ``shape_not_allowlisted``);
-# reported with the first such fallback.
-_allowlist_error: Optional[str] = None
 
 
 def _emit_once(key: str, line: str) -> None:
@@ -223,13 +223,13 @@ def _report_once(
 
 
 @functools.cache
-def _load_allowlist(
-    target_capability: Tuple[int, int] = _COMPUTE_CAPABILITY,
-) -> FrozenSet[Tuple[int, int]]:
-    """The allowlisted ``(batch_size, vocab_size)`` rows; empty => never dispatch (the error is
-    kept in ``_allowlist_error`` and reported with the first ``shape_not_allowlisted``
-    fallback)."""
-    global _allowlist_error
+def _allowlist_result(
+    target_capability: Tuple[int, int],
+) -> Tuple[FrozenSet[Tuple[int, int]], Optional[str]]:
+    """Cache the rows and any load error together for each architecture."""
+    if target_capability not in _SUPPORTED_COMPUTE_CAPABILITIES:
+        return frozenset(), None
+    prefix = "sm90_" if target_capability == _SM90_COMPUTE_CAPABILITY else ""
     try:
         payload = json.loads(
             resources.files("flashinfer").joinpath(_WORKLOAD_FILE).read_text()
@@ -237,25 +237,10 @@ def _load_allowlist(
         fields = tuple(payload["fields"])
         if fields != _WORKLOAD_FIELDS:
             raise ValueError(f"unexpected workload fields: {fields}")
-        capability = tuple(int(v) for v in payload["compute_capability"])
-        if capability != _COMPUTE_CAPABILITY:
+        capability = tuple(int(v) for v in payload[f"{prefix}compute_capability"])
+        if capability != target_capability:
             raise ValueError(f"unexpected compute capability: {capability}")
-        if target_capability == _COMPUTE_CAPABILITY:
-            workload_key = "workloads"
-        elif target_capability == _SM90_COMPUTE_CAPABILITY:
-            sm90_capability = tuple(int(v) for v in payload["sm90_compute_capability"])
-            if sm90_capability != _SM90_COMPUTE_CAPABILITY:
-                raise ValueError(
-                    f"unexpected SM90 compute capability: {sm90_capability}"
-                )
-            workload_key = "sm90_workloads"
-        else:
-            workload_key = None
-        rows = (
-            frozenset((int(b), int(v)) for b, v in payload[workload_key])
-            if workload_key is not None
-            else frozenset()
-        )
+        rows = frozenset((int(b), int(v)) for b, v in payload[f"{prefix}workloads"])
     except (
         FileNotFoundError,
         ModuleNotFoundError,
@@ -264,10 +249,14 @@ def _load_allowlist(
         TypeError,
         ValueError,
     ) as exc:
-        _allowlist_error = f"{type(exc).__name__}: {exc}"[:300]
-        return frozenset()
-    _allowlist_error = None
-    return rows
+        return frozenset(), f"{type(exc).__name__}: {exc}"[:300]
+    return rows, None
+
+
+def _load_allowlist(
+    target_capability: Tuple[int, int] = _COMPUTE_CAPABILITY,
+) -> FrozenSet[Tuple[int, int]]:
+    return _allowlist_result(target_capability)[0]
 
 
 def _get_module() -> Optional[Any]:
@@ -311,10 +300,12 @@ def _reject_reason(
         return "shape"
     if not (probs.is_contiguous() and top_p.is_contiguous()):
         return "non_contiguous"
-    capability = _device_capability.get(probs.device.index, _COMPUTE_CAPABILITY)
+    device_index = probs.device.index
+    capability = _device_capability.get(device_index, _COMPUTE_CAPABILITY)
     if capability not in _SUPPORTED_COMPUTE_CAPABILITIES:
         capability = _COMPUTE_CAPABILITY
-    if (int(probs.shape[0]), int(probs.shape[1])) not in _load_allowlist(capability):
+    rows, _ = _allowlist_result(capability)
+    if (int(probs.shape[0]), int(probs.shape[1])) not in rows:
         return "shape_not_allowlisted"
     # float4 loads: 16-byte aligned rows (torch allocations are; an offset view may not be).
     if probs.data_ptr() % 16:
@@ -323,12 +314,14 @@ def _reject_reason(
     if probs.device.type != "cuda" or top_p.device != probs.device:
         return "device"
     capability = get_compute_capability(probs.device)
-    _device_capability[probs.device.index] = capability
+    _device_capability[device_index] = capability
     if capability not in _SUPPORTED_COMPUTE_CAPABILITIES:
         return "compute_capability"
-    if probs.device.index in _launch_failed_devices:
+    if device_index in _launch_failed_devices:
         return "launch_error"
-    if _module is None and _is_capturing(probs.device):
+    if (_module is None or device_index not in _warmed_devices) and _is_capturing(
+        probs.device
+    ):
         # Never build/load inside a capture on the launch stream; the stock path is capture-safe.
         return "capturing_before_jit"
     return None
@@ -386,12 +379,12 @@ def _probe_device(device: torch.device) -> bool:
     return supported
 
 
-def _report_allowlist_unavailable(probs: torch.Tensor) -> None:
-    """Once per process: the allowlist failed to load, so no call is served."""
-    error = _allowlist_error
+def _report_allowlist_unavailable(probs: torch.Tensor, error: str) -> None:
+    """Report each unavailable architecture's allowlist once."""
+    capability = _device_capability[probs.device.index]
     _report_once(
-        "allowlist",
-        lambda: f"{FALLBACK_MARKER}: allowlist_unavailable ({error})",
+        f"allowlist:{capability}",
+        lambda: f"{FALLBACK_MARKER}: allowlist_unavailable ({error}) on {capability}",
         probs.device,
         warning="top_p_renorm_probs: specialized kernel allowlist unavailable "
         f"({error}); using the AIR top-p path",
@@ -429,14 +422,15 @@ def top_p_renorm_probs_specialized(
         # precedes the allowlist check, which dynamo would specialize the batch size on.
         if torch.compiler.is_compiling():
             return None
-        listed = probs.shape in _load_allowlist(_device_capability[probs.device.index])
+        rows, error = _allowlist_result(_device_capability[probs.device.index])
+        listed = probs.shape in rows
     except Exception:  # noqa: BLE001 - arguments these checks cannot read: the guard reports them
         if torch.compiler.is_compiling():
             return None
         listed = True
     if not listed:
-        if _allowlist_error is not None:
-            _report_allowlist_unavailable(probs)
+        if error is not None:
+            _report_allowlist_unavailable(probs, error)
         return None
     _stats["calls"] += 1
     try:
@@ -455,9 +449,10 @@ def top_p_renorm_probs_specialized(
 
     out = torch.empty_like(probs, memory_format=torch.contiguous_format)
     try:
+        device_index = probs.device.index
         launch = (
             module.top_p_renorm_probs_specialized_sm90
-            if _device_capability[probs.device.index] == _SM90_COMPUTE_CAPABILITY
+            if _device_capability[device_index] == _SM90_COMPUTE_CAPABILITY
             else module.top_p_renorm_probs_specialized
         )
         launch(probs, top_p, out)
@@ -475,6 +470,7 @@ def top_p_renorm_probs_specialized(
         _bump_fallback("launch_error", probs)
         return None
 
+    _warmed_devices.add(device_index)
     _stats["dispatch_count"] += 1
     if "dispatch" not in _markers_emitted:
         _emit_once(
@@ -529,11 +525,11 @@ def _top_p_renorm_probs_specialized_stats() -> Dict[str, Any]:
     triggers a compile and the compile-cache key is the module name alone.
     ``distinct_kernels_for_allowlist`` counts the instantiations the allowlisted rows reach.
     """
-    allowlist = sorted(_load_allowlist(), key=lambda row: (row[1], row[0]))
+    rows, error = _allowlist_result(_COMPUTE_CAPABILITY)
+    sm90_rows, sm90_error = _allowlist_result(_SM90_COMPUTE_CAPABILITY)
+    allowlist = sorted(rows, key=lambda row: (row[1], row[0]))
     configs = sorted({_plan_config(b, v) for b, v in allowlist})
-    sm90_allowlist = sorted(
-        _load_allowlist(_SM90_COMPUTE_CAPABILITY), key=lambda row: (row[1], row[0])
-    )
+    sm90_allowlist = sorted(sm90_rows, key=lambda row: (row[1], row[0]))
     sm90_configs = sorted(
         {_plan_config(b, v, _SM90_COMPUTE_CAPABILITY) for b, v in sm90_allowlist}
     )
@@ -564,7 +560,8 @@ def _top_p_renorm_probs_specialized_stats() -> Dict[str, Any]:
         "sm90_allowlist": [list(row) for row in sm90_allowlist],
         "allowlist_fields": list(_WORKLOAD_FIELDS),
         "allowlist": [list(row) for row in allowlist],
-        "allowlist_error": _allowlist_error,
+        "allowlist_error": error or sm90_error,
+        "allowlist_errors": {"sm103": error, "sm90": sm90_error},
         "compute_capability": list(_COMPUTE_CAPABILITY),
         "supported_compute_capabilities": [
             list(capability) for capability in sorted(_SUPPORTED_COMPUTE_CAPABILITIES)

@@ -14,10 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import json
 import math
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -2950,6 +2952,7 @@ def top_p_specialized_fake_devices(monkeypatch):
     )
     monkeypatch.setattr(_top_p_renorm_specialized, "_device_capability", {})
     monkeypatch.setattr(_top_p_renorm_specialized, "_device_supported", {})
+    monkeypatch.setattr(_top_p_renorm_specialized, "_warmed_devices", set())
     monkeypatch.setattr(_top_p_renorm_specialized, "_launch_failed_devices", set())
     return devices
 
@@ -3011,6 +3014,61 @@ def test_top_p_renorm_probs_specialized_capture_check_reads_the_tensor_device(
     devices.current = 0
     devices.capturing = set()
     assert reject(probs, top_p, False) is None
+
+
+def test_top_p_renorm_probs_specialized_partial_aot_capture(
+    top_p_specialized_enabled,
+    top_p_specialized_fake_devices,
+    top_p_specialized_markers,
+    monkeypatch,
+    tmp_path,
+):
+    from flashinfer.jit import core as jit_core, env as jit_env
+
+    # Exercise the real AOT dispatcher with only an SM103 provider installed.
+    devices = top_p_specialized_fake_devices
+    spec = _top_p_renorm_specialized
+    monkeypatch.setattr(
+        spec, "get_compute_capability", lambda d: ((10, 3), (9, 0))[d.index]
+    )
+    monkeypatch.setattr(
+        jit_env, "_cuda_architecture_for_device", lambda i: ("sm103a", "sm90a")[i]
+    )
+    events = []
+    provider = jit_env.AOTArtifact(
+        "sm103", tmp_path / "sm103.so", frozenset({"sm103a"})
+    )
+    # Both entry points are exported even when the binary targets only SM103.
+    aot = SimpleNamespace(
+        top_p_renorm_probs_specialized=lambda *_: events.append("sm103"),
+        top_p_renorm_probs_specialized_sm90=lambda *_: pytest.fail("wrong provider"),
+    )
+
+    def build_fallback():
+        events.append("build")
+        return SimpleNamespace(
+            top_p_renorm_probs_specialized_sm90=lambda *_: events.append("sm90")
+        )
+
+    module = jit_core._HeterogeneousAOTModule([(provider, aot)], build_fallback)
+    monkeypatch.setattr(spec, "_module", module)
+    run = spec.top_p_renorm_probs_specialized
+    assert run(*_top_p_specialized_fake_cuda_call(0)) is not None
+    sm90 = _top_p_specialized_fake_cuda_call(1)
+    devices.capturing.add(1)
+    assert run(*sm90) is None
+    assert events == ["sm103"]
+    assert devices.current == 0
+
+    # Eager dispatch can now build the missing backend. Capture reuses it.
+    devices.capturing.clear()
+    assert run(*sm90) is not None
+    devices.capturing.add(1)
+    monkeypatch.setattr(
+        spec, "_is_capturing", lambda _: pytest.fail("warm path queried capture state")
+    )
+    assert run(*sm90) is not None
+    assert events == ["sm103", "build", "sm90", "sm90"]
 
 
 def test_top_p_renorm_probs_specialized_fallback_lines_are_silent_off_target(
@@ -3172,16 +3230,36 @@ def test_top_p_renorm_probs_specialized_kill_switch_marker_is_written_once(
 
 
 @pytest.fixture
-def top_p_specialized_missing_allowlist(monkeypatch):
-    monkeypatch.setattr(
-        _top_p_renorm_specialized, "_WORKLOAD_FILE", "missing_workloads.json"
+def top_p_specialized_missing_allowlist(monkeypatch, tmp_path):
+    spec = _top_p_renorm_specialized
+    monkeypatch.setattr(spec, "resources", SimpleNamespace(files=lambda _: tmp_path))
+    spec._allowlist_result.cache_clear()
+    yield tmp_path / spec._WORKLOAD_FILE
+    spec._allowlist_result.cache_clear()
+
+
+def test_top_p_renorm_probs_specialized_allowlist_error_per_capability(
+    top_p_specialized_missing_allowlist,
+):
+    top_p_specialized_missing_allowlist.write_text(
+        json.dumps(
+            {
+                "fields": ["batch_size", "vocab_size"],
+                "compute_capability": [10, 3],
+                "workloads": [[5, 154880]],
+                "sm90_compute_capability": [9, 0],
+            }
+        )
     )
-    _top_p_renorm_specialized._load_allowlist.cache_clear()
-    yield
-    monkeypatch.undo()
-    _top_p_renorm_specialized._load_allowlist.cache_clear()
-    assert _top_p_renorm_specialized._load_allowlist()
-    assert _top_p_renorm_specialized._allowlist_error is None
+    load = _top_p_renorm_specialized._load_allowlist
+    assert not load((9, 0))
+    assert load((10, 3)) == {(5, 154880)}
+    stats = _top_p_specialized_stats()
+    assert "sm90_workloads" in stats["allowlist_error"]
+    assert stats["allowlist_errors"] == {
+        "sm103": None,
+        "sm90": stats["allowlist_error"],
+    }
 
 
 @pytest.mark.parametrize("device_index", [0, 1])
