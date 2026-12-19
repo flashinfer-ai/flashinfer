@@ -39,12 +39,15 @@ The BF16 register roles are:
 """
 
 from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import replace
 
 import cutlass
 import cutlass.cute as cute
 from cutlass.experimental import primitives as prims
 
 from cutlass.experimental.task_scheduling.memory import ResourceContext
+from cutlass.experimental.task_scheduling.resources import StageInfo
 from cutlass.experimental.task_scheduling.schedule_builder import (
     domain_loop,
     schedule,
@@ -52,7 +55,11 @@ from cutlass.experimental.task_scheduling.schedule_builder import (
 )
 from cutlass.experimental.task_scheduling.task import Task
 
-from ...task_compat import task_context_kwargs
+from ...task_compat import (
+    TS_TREE_WALKING_TASK,
+    TaskCacheStageInfoMixin,
+    task_context_kwargs,
+)
 from .resources import (
     MlaWorkQueue,
     WorkThrottleBarrierResource,
@@ -103,7 +110,10 @@ def _capture_clc_work_tile_body(
         else:
             body(prelude_state)
 
-    if work_queue is not None and use_clc_dynamic:
+    # Tree-walking tasks (CuTe DSL 4.9+) run every launch shape, static or
+    # CLC, through the queue-driven work-tile loop; older tasks looped static
+    # launches themselves in ``_run_task_body_persistent``.
+    if work_queue is not None and (use_clc_dynamic or TS_TREE_WALKING_TASK):
         with work_tile_loop(
             work_queue,
             skip_if=MlaWorkQueue.skip_work_tile_if,
@@ -123,19 +133,57 @@ def _capture_clc_work_tile_body(
     work_queue_tail(work_queue, advance_label="advance_tile")
 
 
-class MlaClcTask(Task):
+@contextmanager
+def work_tile_region(work_queue):
+    """Run one task body per work tile, then the work queue's per-tile tail.
+
+    Tree-walking tasks drive every launch shape, static or CLC, through the
+    queue-driven work-tile loop, with zero-K tiles skippable. Older tasks
+    looped static launches themselves, so the body runs bare and only the tail
+    follows.
+    """
+    if work_queue is not None and TS_TREE_WALKING_TASK:
+        with work_tile_loop(
+            work_queue, skip_if=MlaWorkQueue.skip_work_tile_if
+        ) as work_tiles:
+            with work_tiles.skippable():
+                yield
+            work_queue_tail(work_queue, advance_label="advance_tile")
+    else:
+        yield
+        work_queue_tail(work_queue, advance_label="advance_tile")
+
+
+class MlaClcTask(TaskCacheStageInfoMixin, Task):
     """Stock Task persistent loop with an MLA-specific dynamic K domain."""
+
+    # HEAD/TAIL work reads ``loop_offset`` / ``loop_end`` for the tile's K range.
+    restore_loop_state_outside_loop = True
 
     @cute.jit
     def get_domain(self, tile_coord):
         """Recompute the loop bound required by the stock Task public API."""
 
-        assert isinstance(self.work_queue, MlaWorkQueue)
-        return self.work_queue.k_tile_count_for_tile(tile_coord)
+        work_queue = (
+            self._find_work_tile_loop().work_queue
+            if TS_TREE_WALKING_TASK
+            else self.work_queue
+        )
+        assert isinstance(work_queue, MlaWorkQueue)
+        return work_queue.k_tile_count_for_tile(tile_coord)
 
 
-class MlaTask(Task):
-    """Task subclass that recomputes MLA k-domain per persistent work tile."""
+class MlaTask(TaskCacheStageInfoMixin, Task):
+    """Task subclass that recomputes MLA k-domain per persistent work tile.
+
+    ``_run_task_body_persistent`` and ``_run_one_mla_work_tile`` override the
+    pre-4.9 entry points and are only invoked on DSL < 4.9; the 4.9
+    tree-walking ``Task`` walks the schedule tree instead and resolves the
+    dynamic domain through ``MlaClcTask.get_domain``.
+    """
+
+    # HEAD/TAIL work reads ``loop_offset`` / ``loop_end`` for the tile's K range.
+    restore_loop_state_outside_loop = True
 
     @cute.jit
     def _run_one_mla_work_tile(
@@ -242,37 +290,94 @@ class MlaTask(Task):
 class MlaInterleavedTask(MlaTask):
     """Persistent task that carries its interleave lane across work tiles."""
 
-    def __init__(self, *args, **kwargs) -> None:
-        """Create staged parity and index-remapping state for this task."""
+    if TS_TREE_WALKING_TASK:
 
-        super().__init__(*args, **kwargs)
-        self._cumulative_k_parity = cutlass.Int32(0)
-        self._mapped_domain_start = cutlass.Int32(self.domain_start)
-        self._actual_domain = cutlass.Int32(0)
-        self._fixed_loop_end = cutlass.Int32(self.domain_start)
+        def __init__(self, *args, **kwargs) -> None:
+            """Create staged parity and index-remapping state for this task."""
 
-    @cute.jit
-    def _run_one_mla_work_tile(
-        self,
-        work_tile,
-        context: ResourceContext | None = None,
-    ) -> None:
-        """Run one tile by mapping its local offsets onto this fixed lane."""
+            super().__init__(*args, **kwargs)
+            # The lane is the schedule's fixed ``domain_loop`` start.
+            self._lane = int(self.first_domain_loop().start)
+            self._cumulative_k_parity = cutlass.Int32(0)
+            self._mapped_domain_start = cutlass.Int32(self._lane)
+            self._actual_domain = cutlass.Int32(0)
+            self._fixed_loop_end = cutlass.Int32(self._lane)
 
-        fixed_lane = cutlass.Int32(self.domain_start)
-        self._actual_domain = work_tile.k_tile_count
-        self._mapped_domain_start = (
-            fixed_lane + self._cumulative_k_parity
-        ) % cutlass.Int32(2)
-        lane_iterations = (
-            self._actual_domain - self._mapped_domain_start + cutlass.Int32(1)
-        ) // cutlass.Int32(2)
-        self._fixed_loop_end = fixed_lane + lane_iterations * cutlass.Int32(2)
-        self.domain = self._fixed_loop_end
-        self._run_task_body_impl(work_tile, **task_context_kwargs(context))
-        self._cumulative_k_parity = (
-            self._cumulative_k_parity + self._actual_domain
-        ) % cutlass.Int32(2)
+        @cute.jit
+        def get_domain(self, tile_coord):
+            """Map this tile's K range onto the fixed lane and return its loop end.
+
+            The loop runs ``range(lane, fixed_loop_end, 2)``; the mapped start,
+            actual domain, and loop end are kept for ``_create_stage_info``.
+            """
+
+            work_queue = self._find_work_tile_loop().work_queue
+            fixed_lane = cutlass.Int32(self._lane)
+            self._actual_domain = work_queue.k_tile_count_for_tile(tile_coord)
+            self._mapped_domain_start = (
+                fixed_lane + self._cumulative_k_parity
+            ) % cutlass.Int32(2)
+            lane_iterations = (
+                self._actual_domain - self._mapped_domain_start + cutlass.Int32(1)
+            ) // cutlass.Int32(2)
+            self._fixed_loop_end = fixed_lane + lane_iterations * cutlass.Int32(2)
+            return self._fixed_loop_end
+
+        @cute.jit
+        def end_work_tile(self, skip, work_tile) -> None:
+            """Carry the lane's parity into the next tile (zero for skipped tiles)."""
+
+            self._cumulative_k_parity = (
+                self._cumulative_k_parity + work_tile.k_tile_count
+            ) % cutlass.Int32(2)
+
+        def _create_stage_info(self, step, ctx) -> StageInfo:
+            """Return base pipeline state with the work tile's actual K offset."""
+
+            base_info = super()._create_stage_info(step, ctx)
+            return replace(
+                base_info,
+                loop_offset=self._mapped_domain_start
+                + (
+                    cutlass.Int32(base_info.loop_offset) - cutlass.Int32(self._lane)
+                ),
+                loop_start=self._mapped_domain_start,
+                loop_end=self._actual_domain,
+            )
+
+    else:
+
+        def __init__(self, *args, **kwargs) -> None:
+            """Create staged parity and index-remapping state for this task."""
+
+            super().__init__(*args, **kwargs)
+            self._cumulative_k_parity = cutlass.Int32(0)
+            self._mapped_domain_start = cutlass.Int32(self.domain_start)
+            self._actual_domain = cutlass.Int32(0)
+            self._fixed_loop_end = cutlass.Int32(self.domain_start)
+
+        @cute.jit
+        def _run_one_mla_work_tile(
+            self,
+            work_tile,
+            context: ResourceContext | None = None,
+        ) -> None:
+            """Run one tile by mapping its local offsets onto this fixed lane."""
+
+            fixed_lane = cutlass.Int32(self.domain_start)
+            self._actual_domain = work_tile.k_tile_count
+            self._mapped_domain_start = (
+                fixed_lane + self._cumulative_k_parity
+            ) % cutlass.Int32(2)
+            lane_iterations = (
+                self._actual_domain - self._mapped_domain_start + cutlass.Int32(1)
+            ) // cutlass.Int32(2)
+            self._fixed_loop_end = fixed_lane + lane_iterations * cutlass.Int32(2)
+            self.domain = self._fixed_loop_end
+            self._run_task_body_impl(work_tile, **task_context_kwargs(context))
+            self._cumulative_k_parity = (
+                self._cumulative_k_parity + self._actual_domain
+            ) % cutlass.Int32(2)
 
 
 def create_load_tma_task(
@@ -426,13 +531,13 @@ def create_sparse_offsets_task(
 
     @schedule
     def offsets_schedule(page_offsets, work_queue=None):
-        page_offsets.init_sparse_state()
-        page_offsets.bind_sparse_request()
-        with domain_loop(loop_start, loop_end, loop_step):
-            page_offsets.acquire()
-            page_offsets.load_sparse_offsets()
-            page_offsets.commit()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with work_tile_region(work_queue):
+            page_offsets.init_sparse_state()
+            page_offsets.bind_sparse_request()
+            with domain_loop(loop_start, loop_end, loop_step):
+                page_offsets.acquire()
+                page_offsets.load_sparse_offsets()
+                page_offsets.commit()
 
     result = (
         offsets_schedule(page_offsets)
@@ -465,25 +570,25 @@ def create_load_combined_task(
     @schedule
     def combined_schedule(smem_q, smem_k, smem_v, page_offsets, work_queue=None):
         """Acquire paired K/V stages, convert once, and publish V after peer DSMEM completion."""
-        smem_q.init_load_state()
-        smem_k.init_load_state()
-        smem_v.init_load_state()
-        smem_k.bind_sparse_request()
-        smem_q.acquire()
-        smem_q.tma_load()
-        smem_q.commit()
-        with domain_loop(loop_start, loop_end, loop_step):
-            page_offsets.wait()
-            page_stage = page_offsets.sparse_stage()
-            smem_k.acquire()
-            smem_v.acquire()
-            smem_v.combined_stage()
-            smem_k.tma_load_shared(page_offset_stage=page_stage)
-            smem_k.commit()
-            smem_v.tma_load_shared(page_offset_stage=page_stage)
-            smem_v.commit()
-            page_offsets.release()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with work_tile_region(work_queue):
+            smem_q.init_load_state()
+            smem_k.init_load_state()
+            smem_v.init_load_state()
+            smem_k.bind_sparse_request()
+            smem_q.acquire()
+            smem_q.tma_load()
+            smem_q.commit()
+            with domain_loop(loop_start, loop_end, loop_step):
+                page_offsets.wait()
+                page_stage = page_offsets.sparse_stage()
+                smem_k.acquire()
+                smem_v.acquire()
+                smem_v.combined_stage()
+                smem_k.tma_load_shared(page_offset_stage=page_stage)
+                smem_k.commit()
+                smem_v.tma_load_shared(page_offset_stage=page_stage)
+                smem_v.commit()
+                page_offsets.release()
 
     captured = combined_schedule(smem_q, smem_k, smem_v, page_offsets, work_queue)
     return task_class(
@@ -552,15 +657,16 @@ def create_load_k_task(
                 smem_k.acquire()
                 smem_k.tma_load_paged(cached_page_ids=k_pages)
                 smem_k.commit()
-        work_queue_tail(work_queue, advance_label="advance_tile")
 
     @schedule
     def load_k_schedule(smem_q, smem_k, page_offsets, work_queue=None):
-        load_k_body(smem_q, smem_k, page_offsets, None, work_queue)
+        with work_tile_region(work_queue):
+            load_k_body(smem_q, smem_k, page_offsets, None, work_queue)
 
     @schedule
     def load_k_dense_schedule(smem_q, smem_k, page_window, work_queue=None):
-        load_k_body(smem_q, smem_k, None, page_window, work_queue)
+        with work_tile_region(work_queue):
+            load_k_body(smem_q, smem_k, None, page_window, work_queue)
 
     if page_offsets is None:
         schedule_result = (
@@ -631,15 +737,16 @@ def create_load_v_task(
                 smem_v.acquire()
                 smem_v.tma_load_paged(cached_page_ids=v_pages)
                 smem_v.commit()
-        work_queue_tail(work_queue, advance_label="advance_tile")
 
     @schedule
     def load_v_schedule(smem_v, page_offsets, work_queue=None):
-        load_v_body(smem_v, page_offsets, None, work_queue)
+        with work_tile_region(work_queue):
+            load_v_body(smem_v, page_offsets, None, work_queue)
 
     @schedule
     def load_v_dense_schedule(smem_v, page_window, work_queue=None):
-        load_v_body(smem_v, None, page_window, work_queue)
+        with work_tile_region(work_queue):
+            load_v_body(smem_v, None, page_window, work_queue)
 
     if page_offsets is None:
         schedule_result = (
@@ -816,12 +923,12 @@ def create_mma_qk_direct_task(
     @schedule
     def mma_qk_direct_schedule(smem_q, smem_k, tmem_s, work_queue=None):
         """Consume Q once and publish one S stage per K tile."""
-        smem_q.wait()
-        smem_q.q_desc()
-        with domain_loop(loop_start, loop_end, loop_step):
-            staged_qk_mma_k_tile(smem_k, tmem_s, iterations_qk)
-        smem_q.release()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with work_tile_region(work_queue):
+            smem_q.wait()
+            smem_q.q_desc()
+            with domain_loop(loop_start, loop_end, loop_step):
+                staged_qk_mma_k_tile(smem_k, tmem_s, iterations_qk)
+            smem_q.release()
 
     schedule_result = (
         mma_qk_direct_schedule(smem_q, smem_k, tmem_s)
@@ -862,7 +969,10 @@ def create_mma_pv_direct_task(
     @schedule
     def mma_pv_direct_schedule(smem_v, smem_p, tmem_o, work_queue=None):
         """Consume one P/V pair and publish one O stage per K tile."""
-        with domain_loop(loop_start, loop_end, loop_step):
+        with (
+            work_tile_region(work_queue),
+            domain_loop(loop_start, loop_end, loop_step),
+        ):
             if per_n_o_pipeline:
                 staged_pv_mma_v_tile_per_n(
                     smem_v,
@@ -873,7 +983,6 @@ def create_mma_pv_direct_task(
                 )
             else:
                 staged_pv_mma_v_tile(smem_v, smem_p, tmem_o, iterations_pv)
-        work_queue_tail(work_queue, advance_label="advance_tile")
 
     schedule_result = (
         mma_pv_direct_schedule(smem_v, smem_p, tmem_o)
@@ -1345,6 +1454,13 @@ def create_scheduler_task(
 class MlaStagedOutputTask(MlaTask):
     """Correction task that drains its per-warp output TMA stores at exit."""
 
+    if TS_TREE_WALKING_TASK:
+
+        @cute.jit
+        def _drain(self) -> None:
+            super()._drain()
+            prims.cp_async_bulk_wait_group(0)
+
     @cute.jit
     def _drain_mla_work_tile_tails(self):
         MlaTask._drain_mla_work_tile_tails(self)
@@ -1353,6 +1469,13 @@ class MlaStagedOutputTask(MlaTask):
 
 class MlaOutputTmaTask(MlaTask):
     """Drain global TMA writes once after the persistent work loop."""
+
+    if TS_TREE_WALKING_TASK:
+
+        @cute.jit
+        def _drain(self) -> None:
+            super()._drain()
+            prims.cp_async_bulk_wait_group(0)
 
     @cute.jit
     def _drain_mla_work_tile_tails(self):
@@ -1365,14 +1488,14 @@ def create_output_tma_task(output, work_queue=None, **task_kwargs):
 
     @schedule
     def output_schedule(output, work_queue=None):
-        # This task only has epilogue work; declare its empty K loop.
-        with domain_loop(0, 0, 1):
-            pass
-        for iter_n in range(2):
-            output.wait()
-            output.tma_store_output(iter_n=iter_n)
-            output.release()
-        work_queue_tail(work_queue, advance_label="advance_tile")
+        with work_tile_region(work_queue):
+            # This task only has epilogue work; declare its empty K loop.
+            with domain_loop(0, 0, 1):
+                pass
+            for iter_n in range(2):
+                output.wait()
+                output.tma_store_output(iter_n=iter_n)
+                output.release()
 
     captured = (
         output_schedule(output)
