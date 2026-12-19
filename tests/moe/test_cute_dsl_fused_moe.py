@@ -82,9 +82,9 @@ def _skip_sm107_unimplemented_moe_features(request):
 
     ``fused_moe/cute_dsl/rubin/`` holds a narrower specialisation of the
     Blackwell kernels rather than a port of them: the gather kernel implements
-    SwiGLU (including its SiTU variant and a clamp limit) and Relu2 but not
-    GeGLU-tanh, and its wrapper has no
-    ``a_per_token_scale_ptr``. The wrappers raise ``NotImplementedError`` for
+    SwiGLU (including its SiTU variant and a clamp limit), Relu2 and
+    ClampedRelu2 (with the optional per-token activation scale), but not
+    GeGLU-tanh. The wrappers raise ``NotImplementedError`` for
     these cases, which is correct behaviour -- but on Rubin it reports as a
     test failure on every CI sweep, for features the kernels were never built
     to have.
@@ -113,12 +113,6 @@ def _skip_sm107_unimplemented_moe_features(request):
     if params.get("quant_mode") == "w4a16":
         return
 
-    if params.get("use_per_token_activation"):
-        pytest.skip(
-            "SM107 gather grouped GEMM has no a_per_token_scale pointer "
-            "(11 wrapper pointers vs Blackwell's 12)"
-        )
-
     if params.get("activation_type") == ActivationType.GegluTanh:
         pytest.skip("SM107 gather grouped GEMM does not implement GeGLU-tanh")
 
@@ -129,13 +123,6 @@ def _skip_sm107_unimplemented_moe_features(request):
     # kernel, and passes on SM107 -- a substring match silently dropped it.
     if request.node.function.__name__ == "test_geglu_tanh_accuracy":
         pytest.skip("SM107 gather grouped GEMM does not implement GeGLU-tanh")
-
-    # Pins the recipe through the per-token path, which SM107 does not have.
-    if request.node.function.__name__ == "test_cute_dsl_pinned_recipe_matches_env":
-        pytest.skip(
-            "SM107 gather grouped GEMM has no a_per_token_scale pointer "
-            "(11 wrapper pointers vs Blackwell's 12)"
-        )
 
 
 def is_sm100_family():
@@ -619,6 +606,52 @@ def test_gather_gemm_k_tail(swap_ab, k, num_tokens, tile_size):
         output[:num_tokens], torch.sigmoid(torch.tensor(1.0)).item()
     )
     assert_cute_dsl_moe_bits(output[:num_tokens], expected)
+
+
+@cute_dsl_available
+@_requires_dsl_arch
+@pytest.mark.skipif(not is_sm107(), reason="Rubin (SM107) gather kernel")
+def test_rubin_gather_per_token_scale_covers_both_m_subtiles():
+    """The 256-row single-CTA tile (B reuse) has two 128-row epilogue subtiles;
+    each must read its own rows' per-token scales."""
+    from flashinfer.fused_moe.cute_dsl.blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
+        blockscaled_contiguous_gather_grouped_gemm_act_fusion as launch_gather_gemm,
+    )
+
+    device = "cuda"
+    k, n, rows = 256, 128, 256
+    a = torch.full((rows, k // 2), 0x22, dtype=torch.uint8, device=device)
+    a_scale = torch.full((rows, k // 16), 0x38, dtype=torch.uint8, device=device)
+    b = torch.full((1, n, k // 2), 0x22, dtype=torch.uint8, device=device)
+    b_scale = torch.full(
+        (32, 4, n // 128, 4, k // 64, 1), 0x38, dtype=torch.uint8, device=device
+    )
+    # Token t has scale 1 + 0.25 * (t // 64): the two 128-row bands differ.
+    token_scale = 1.0 + 0.25 * (torch.arange(rows, device=device) // 64).float()
+
+    output, _ = launch_gather_gemm(
+        a=a,
+        b=b,
+        a_scale=a_scale,
+        b_scale=b_scale,
+        alpha=torch.full((1,), 1.0 / k, device=device),
+        tile_idx_to_expert_idx=torch.zeros(1, dtype=torch.int32, device=device),
+        tile_idx_to_mn_limit=torch.full((1,), rows, dtype=torch.int32, device=device),
+        token_id_mapping=torch.arange(rows, dtype=torch.int32, device=device),
+        num_non_exiting_tiles=torch.ones(1, dtype=torch.int32, device=device),
+        a_per_token_scale=token_scale,
+        topk=1,
+        c_dtype="bfloat16",
+        mma_tiler=(256, 128, 256),
+        mma_inst_shape=(128, 128, 128),
+        cluster_shape_mn=(1, 1),
+        activation_type=ActivationType.Relu2,
+        gated=False,
+        enable_pdl=False,
+    )
+    # Every dot product is K, so alpha = 1 / K leaves FC1 = per-token scale.
+    expected = (token_scale**2)[:, None].expand(rows, n)
+    assert_cute_dsl_moe_bits(output[:rows], expected.to(torch.bfloat16))
 
 
 @cute_dsl_available
@@ -3444,9 +3477,6 @@ class TestCuteDslFusedMoeFunctional:
     ):
         """Accuracy test for the non-gated clamped ReLU^2 (W4A4)."""
         from flashinfer import cute_dsl_fused_moe
-
-        if is_sm107():
-            pytest.skip("SM107 gather grouped GEMM does not implement ClampedRelu2")
 
         activation_type = ActivationType.ClampedRelu2
         num_tokens, hidden_size, intermediate_size = 128, 1024, 512
@@ -6651,6 +6681,7 @@ def test_cute_dsl_pinned_4over6_requires_w4a4_per_token():
 
 @sm100_required
 @cute_dsl_available
+@_requires_dsl_arch
 @pytest.mark.parametrize(
     "swap_ab,use_fused_finalize,disable_fp4_quant_fast_math",
     [

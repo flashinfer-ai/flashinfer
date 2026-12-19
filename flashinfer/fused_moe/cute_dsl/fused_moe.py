@@ -52,6 +52,7 @@ Example (Wrapper API with CUDA Graph):
 
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
+import os
 import warnings
 import weakref
 
@@ -148,12 +149,28 @@ def _canonicalize_quant_mode(quant_mode: str) -> str:
     return quant_mode
 
 
+# Routed rows (tokens * top_k) from which the unit-mode mid quantizer is faster than the
+# default one on Rubin (measured crossover between about 20k and 40k rows; below it the
+# default kernel wins by up to 4 us).
+_MID_QUANT_SF_UNIT_MIN_ROUTED_ROWS = 32768
+
+
+def _mid_quant_sf_unit(num_routed_rows: int) -> int:
+    """Unit-mode mid-activation quantizer on Rubin (bit-identical to the default one).
+
+    On by default for large calls; ``FLASHINFER_CUTE_MOE_MID_QUANT_SF_UNIT`` overrides
+    it (``0`` = never, ``2`` = always).
+    """
+    default = "2" if num_routed_rows >= _MID_QUANT_SF_UNIT_MIN_ROUTED_ROWS else "0"
+    return int(os.environ.get("FLASHINFER_CUTE_MOE_MID_QUANT_SF_UNIT", default))
+
+
 def _check_clamped_relu2_supported(
     activation: ActivationType, quant_mode: str, device: Union[str, torch.device]
 ) -> None:
-    """ClampedRelu2 needs the SM100/SM103 gather GEMM1 epilogue: W4A16 and the
-    Rubin (SM107) NVFP4 kernels do not implement it. MXFP8 runs the SM100-family
-    kernels on SM107 too, so it is supported there."""
+    """ClampedRelu2 is implemented by the SM100/SM103 and Rubin (SM107) NVFP4 gather
+    GEMM1 epilogues; W4A16 does not implement it. MXFP8 runs the SM100-family
+    kernels on SM107 too, so it is supported there. W4A8 has no Rubin kernel."""
     if activation != ActivationType.ClampedRelu2:
         return
     if quant_mode == "w4a16":
@@ -162,13 +179,13 @@ def _check_clamped_relu2_supported(
         )
     device = torch.device(device)
     if (
-        quant_mode != "mxfp8"
+        quant_mode not in ("w4a4", "mxfp8")
         and device.type == "cuda"
         and torch.cuda.is_available()
         and torch.cuda.get_device_capability(device) == (10, 7)
     ):
         raise ValueError(
-            "ActivationType.ClampedRelu2 on SM107 requires quant_mode='mxfp8'"
+            "ActivationType.ClampedRelu2 on SM107 requires quant_mode='w4a4' or 'mxfp8'"
         )
 
 
@@ -1355,6 +1372,23 @@ def _moe_core_impl(
                     sf_zero_alignment=16 if tile_size % 16 == 0 else 0,
                 )
             )
+        elif is_rubin:
+            # Rubin: quantize only live rows (the rest stay padding). sf_unit=2 is the
+            # unit-mode kernel (bit-identical output, see _nvfp4_quantize_per_token_cute_dsl).
+            intermediate, intermediate_sf, intermediate_per_token_scale = (
+                _nvfp4_quantize_per_token_cute_dsl(
+                    intermediate,
+                    fc2_input_scale,
+                    sf_layout=SF_LAYOUT_128x4,
+                    enable_pdl=enable_pdl,
+                    nvfp4_4over6=nvfp4_4over6,
+                    valid_rows=total_num_padded_tokens,
+                    row_limits=tile_idx_to_mn_limit,
+                    rows_per_group=tile_size,
+                    sf_rows_per_group=(tile_size + 127) // 128 * 128,
+                    sf_unit=_mid_quant_sf_unit(num_tokens * top_k),
+                )
+            )
         else:
             intermediate, intermediate_sf, intermediate_per_token_scale = (
                 nvfp4_quantize_per_token_cute_dsl(
@@ -1367,7 +1401,9 @@ def _moe_core_impl(
             )
         intermediate_sf = convert_sf_to_mma_layout(
             intermediate_sf,
-            m=intermediate_sf.shape[0] if swap_ab else intermediate.shape[0],
+            m=intermediate_sf.shape[0]
+            if (swap_ab or is_rubin)
+            else intermediate.shape[0],
             k=intermediate.shape[1] * 2,
             num_groups=1,
             sf_vec_size=16,

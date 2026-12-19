@@ -344,16 +344,17 @@ def _get_compiled_gather_kernel(
     if cache_key not in _gather_kernel_cache:
         if is_rubin:
             # The Rubin (SM107) kernel implements SwiGLU (plus its SiTU variant,
-            # selected by situ_beta) and Relu2. SwiGLU accepts alpha/beta/limit;
-            # GeGLU-tanh and ClampedRelu2 are not implemented.
+            # selected by situ_beta), Relu2 and ClampedRelu2. SwiGLU accepts
+            # alpha/beta/limit; GeGLU-tanh is not implemented.
             if normalized_activation_type not in (
                 ActivationType.Swiglu,
                 ActivationType.Relu2,
+                ActivationType.ClampedRelu2,
             ):
                 raise NotImplementedError(
                     f"activation_type {normalized_activation_type!r} is not supported by "
                     "the Rubin (SM107) gather grouped GEMM kernel yet "
-                    "(SwiGLU, SiTU and Relu2 only)."
+                    "(SwiGLU, SiTU, Relu2 and ClampedRelu2 only)."
                 )
             if (swiglu_alpha, swiglu_beta) != (
                 DEFAULT_SWIGLU_ALPHA,
@@ -383,13 +384,6 @@ def _get_compiled_gather_kernel(
                     "grouped GEMM kernel for plain SwiGLU only, not for SiTU "
                     "or Relu2."
                 )
-            if use_a_per_token_scale:
-                raise NotImplementedError(
-                    "use_a_per_token_scale (per-token activation scale) is "
-                    "not supported by the Rubin (SM107) gather grouped GEMM "
-                    "kernel yet: its wrapper has no a_per_token_scale_ptr "
-                    "parameter."
-                )
             gemm = _sm107_swiglu_kernel_cls()(
                 sf_vec_size=sf_vec_size,
                 mma_inst_shape=mma_inst_shape,
@@ -406,6 +400,7 @@ def _get_compiled_gather_kernel(
                 swiglu_limit=sm107_swiglu_limit,
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
+                use_a_per_token_scale=use_a_per_token_scale,
             )
         else:
             # Create kernel instance
@@ -433,7 +428,8 @@ def _get_compiled_gather_kernel(
         # Order must match the wrapper signature, and the two wrappers have
         # DIFFERENT arities: the Blackwell wrapper takes a_per_token_scale_ptr,
         # clamped_relu2_limit_ptr and routing_weights_ptr (15 pointers), the
-        # Rubin SM107 wrapper takes none of them (12 pointers).
+        # Rubin SM107 wrapper takes them as optional trailing keywords (12 pointers
+        # by default; a_per_token_scale_ptr / clamped_relu2_limit_ptr only when set).
         # Passing extra pointers to the SM107 wrapper shifts every argument
         # and dies with "multiple values for argument 'tile_size'".
         # (a_ptr, b_ptr, a_sf_ptr, b_sf_ptr, c_ptr, c_sf_ptr, alpha_ptr,
@@ -488,6 +484,18 @@ def _get_compiled_gather_kernel(
                 }
                 if is_rubin
                 else {}
+            ),
+            # Rubin: optional trailing pointers (None = absent, so the default
+            # wrapper arity is unchanged).
+            **(
+                {
+                    k_: v_
+                    for k_, v_ in (
+                        ("a_per_token_scale_ptr", a_per_token_scale_ptr),
+                        ("clamped_relu2_limit_ptr", clamped_relu2_limit_ptr),
+                    )
+                    if is_rubin and v_ is not None
+                }
             ),
             **({"zero_out_ptr": zero_out_ptr} if zero_out_ptr is not None else {}),
         )
@@ -619,7 +627,7 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
             shape (1,) read by the kernel at runtime. ClampedRelu2 computes
             ``relu(L * tanh(x / L)) ** 2`` on the alpha-scaled FC1 output
             ``x``. Required with ClampedRelu2 and rejected for every other
-            activation. Not supported on SM107.
+            activation. Supported on SM100/SM103 and, with W4A4, on SM107.
         routing_weights: Optional float32 weight per route, shape
             (seq_len * topk,), indexed like ``token_id_mapping``. When given,
             the epilogue rounds the FC1 output, the ClampedRelu2 result, its
@@ -1179,6 +1187,16 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
                 }
                 if is_rubin
                 else {}
+            ),
+            **(
+                {
+                    k_: v_
+                    for k_, v_ in (
+                        ("a_per_token_scale_ptr", a_per_token_scale_ptr),
+                        ("clamped_relu2_limit_ptr", clamped_relu2_limit_ptr),
+                    )
+                    if is_rubin and v_ is not None
+                }
             ),
             **({"zero_out_ptr": zero_out_ptr} if zero_out_ptr is not None else {}),
         )
