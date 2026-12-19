@@ -671,7 +671,7 @@ def _prepare_cudnn(
     k_sf = k // block_size
     # (N, K_sf) uint8 bytes, each byte an FP8-E4M3 per-block scale.
     linear_sf = _unswizzle_sf_128x4(b_descale, n, k_sf).contiguous()
-    return b, linear_sf.view(torch.float8_e4m3fn), alpha
+    return b.contiguous(), linear_sf.view(torch.float8_e4m3fn), alpha
 
 
 def _compute_cudnn(
