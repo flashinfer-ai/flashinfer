@@ -50,8 +50,9 @@ GU_PAIR_PAD_SMALL = 1.05
 GU_PAIR_DIE_RPE = 144
 DOWN_PAIR_PAD = 1.36
 DOWN_PAIR_PAD_HIGH_RPE = 1.25
-# The unfused down's tighter padding limit begins here. Keep one 16-row MMA step in reserve below 256.
+# down_pairs: the unfused down's tighter padding limit (DOWN_PAIR_PAD_HIGH_RPE) from this many routes per expert
 DOWN_PAIR_HIGH_RPE = 288
+# Rules.w256's low interval: up to one 16-row MMA step below 256 routes per expert
 W256_LOW_RPE = 240
 
 

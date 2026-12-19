@@ -152,7 +152,8 @@ def padded_rows(m, topk, experts, tile):
 
 def two_cta_gate_up(m, topk, k, experts):
     """Long batches: whether the gate/up runs as CTA pairs (``GroupedGemm(two_cta=)``, 5 stages; experts padded to 256
-    rows, the down GEMM skipping the empty 128-row halves; token-major, or weight-major for a gated activation where
+    rows, except the w256 gate/up over the pair table, ``Rules.gate_up_pair_table``: 128; the down GEMM skipping the
+    empty 128-row halves; token-major, or weight-major for a gated activation where
     ``Rules.gate_up_w256``; the limits below were measured on the token-major pairs, which ``Rules.gate_up_w256_pairs``
     widens for the weight-major ones): K = H >= 4096 and padding to 256 rows adds at most 15% to padding to 128 for the
     average routes per expert rpe = M * topk / E (ceil(rpe / 256) * 256 <= 1.15 * ceil(rpe / 128) * 128), and the
@@ -239,6 +240,17 @@ class Schedule(NamedTuple):
     launch_pdl: bool
 
 
+# The direct GEMMs' shared memory per stage at BK 256 (regular, and compact activation scales) and per CTA; the slots
+# of a GPU: CTAs of that many stages resident at once
+DIRECT_STAGE_BYTES = 22528
+DIRECT_COMPACT_STAGE_BYTES = 21504
+DIRECT_CTA_BYTES = 2048
+
+
+def _direct_slots(sms, sm_smem, stages, stage_bytes=DIRECT_STAGE_BYTES):
+    return sms * (sm_smem // (stages * stage_bytes + DIRECT_CTA_BYTES))
+
+
 def direct_unit_stages(m, n, topk, k, sms, sm_smem):
     """Gate/up stages of the unit direct GEMMs at M <= 4 (shapes outside 512 <= I <= 768; n = 2 I, k = H), else 0
     (the grouped path).
@@ -247,8 +259,9 @@ def direct_unit_stages(m, n, topk, k, sms, sm_smem):
     fit one wave. Use the same occupancy estimate for both input paths (22 KiB per stage at BK 256 plus
     2 KiB per CTA). At M = 1 we also admit up to two waves at 5 stages if the down GEMM
     (topk x H / 128 CTAs at 4 stages) fits one wave. In this case use 2 stages if that puts the gate/up back in
-    one wave. Keep the limit on the down GEMM and M: more routes can share experts on the grouped path."""
-    slots = lambda st: sms * (sm_smem // (st * 22528 + 2048))  # noqa: E731
+    one wave. The 2-stage choice keeps the two-wave case's limits (M = 1, the down in one wave): with more routes
+    experts can be shared, and the grouped path loads their weights once."""
+    slots = lambda st: _direct_slots(sms, sm_smem, st)  # noqa: E731
     gu, dn = m * topk * (n // 128), m * topk * (k // 128)
     for st in (5, 4, 3):
         if gu <= slots(st):
@@ -259,7 +272,7 @@ def direct_unit_stages(m, n, topk, k, sms, sm_smem):
 
 
 def compact_direct_down(m, n, topk, k, sms, sm_smem):
-    """Pack activation scales to remove a short second wave from the down GEMM.
+    """M = 1 at I >= 1024: pack activation scales to remove a short second wave from the down GEMM.
 
     At two stages each CTA saves 2 KiB and five fit per SM instead of four.
     Up to five per SM, one compact wave matches or beats a regular wave plus
@@ -269,8 +282,8 @@ def compact_direct_down(m, n, topk, k, sms, sm_smem):
     if m != 1 or n // 2 < 1024:
         return False
     ctas = topk * (k // 128)
-    regular = sms * (sm_smem // (2 * 22528 + 2048))
-    compact = sms * (sm_smem // (2 * 21504 + 2048))
+    regular = _direct_slots(sms, sm_smem, 2)
+    compact = _direct_slots(sms, sm_smem, 2, DIRECT_COMPACT_STAGE_BYTES)
     return regular < ctas <= compact
 
 
@@ -280,7 +293,7 @@ def direct_down_stages(m, n, topk, k, sms, sm_smem):
     first wave issue their weight loads only when an earlier CTA ends; one wave of 2-stage CTAs streams the weights
     better than more waves of 4-stage ones (448-480 CTAs at 2 stages: 1.3-1.8% faster), as do two waves of 3 stages
     against three of 4 (640 CTAs: 3.7% faster). One wave at 4 stages stays (fewer stages there are 2.5-17% slower)."""
-    slots = lambda st: sms * (sm_smem // (st * 22528 + 2048))  # noqa: E731
+    slots = lambda st: _direct_slots(sms, sm_smem, st)  # noqa: E731
     dn = m * topk * (k // 128)
     _waves, neg_st = min(
         (-(-dn // slots(st)), -st) for st in (4, 3, 2) if st <= n // 2 // 256
@@ -301,7 +314,7 @@ def select_schedule(
     sm_smem,
     direct_ok=None,
     compact_down=False,
-    bm32_rpe=22,
+    bm32_rpe=BM32_RPE,
 ):
     """The schedule of a batch of ``m`` tokens (n = 2 I, k = H): the direct or grouped path, block_m and the gate/up's
     tiles. The grouped gate/up takes 4 stages at block_m <= 32 (M <= 256 at E <= 16 topk; one CTA per SM, 189-206 KB
@@ -311,12 +324,13 @@ def select_schedule(
 
     M <= 4 takes the per-token direct GEMMs if 512 <= I <= 768 (the direct down GEMM needs >= 2 K stages and stages
     the quantized row in 512 bytes; their stage counts capped at K / 256), else the unit direct GEMMs where
-    ``direct_unit_stages`` finds room (the gate/up in one wave, or M = 1 with the gate/up in two and the down in one;
-    the down GEMM's stages from ``direct_down_stages``);
+    ``direct_unit_stages`` finds room (the gate/up in one wave, or M = 1 with the down in one wave and the gate/up in
+    one at 2 stages or in two at 5; the down GEMM's stages from ``direct_down_stages``, 2 compact ones where
+    ``compact_down``);
     the gate/up K tile is 256 when 512 does not divide H.
 
     block_m is the smaller of M's step and, given ``experts``, the same step for the routes per expert
-    (M * topk / experts).
+    (M * topk / experts); gated, at M <= 1024, block_m 32 up to ``bm32_rpe`` routes per expert (``Rules.bm32_rpe``).
 
     Long batches (M * topk >= SORT_CHUNK, no PDL) take block_m 128 and the token-major gate/up (bn 256) unless the
     experts average fewer than ``long_rpe`` routes: then the short-batch path (PDL, weight-major, block_m <= 64; a
@@ -349,7 +363,8 @@ def select_schedule(
         )
     # M <= 4, other shapes: the direct GEMMs with the intermediate quantized by the gate/up (block scales only, as the
     # grouped paths: fuse_quantization False; bit-identical to them) where direct_unit_stages finds room (the gate/up's
-    # CTAs resident in one wave, or M = 1 with the gate/up in two waves and the down GEMM in one); else the grouped path
+    # CTAs resident in one wave, or M = 1 with the down GEMM in one wave and the gate/up in one at 2 stages or in two at
+    # 5); else the grouped path
     if (
         direct
         and m <= 4

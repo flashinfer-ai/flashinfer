@@ -4,11 +4,13 @@ One CTA per (route, 128 weight rows). Warp 1 streams the operands while warp 0
 issues the scale copies and MMAs. All four warps read the result from TMEM
 and run the epilogue. Only the first column of the 128 x 16 accumulator is used.
 
-With a preceding routing kernel, or in down, warp 1 issues the first S
-stages of weights before the PDL wait. When gate/up also handles routing,
-it waits before reading ids, then loads a single input row with all four
-warps while the weight transfers are in flight. Each ready barrier counts
-only bytes transferred through TMA.
+When RouteInput runs first (H > 8192), and always in down, warp 1 issues
+the first S stages of weights before the PDL wait. Otherwise gate/up also
+handles routing: it waits before reading ids, then loads a single input row
+with all four warps while the weight transfers are in flight. Each ready
+barrier counts only bytes transferred through TMA. Down loads the gate/up's
+NVFP4 intermediate through TMA or, with ``x_quant``, quantizes the BF16 row
+per token into every stage.
 
 Each stage has its own completion barrier. The load warp can reuse a stage
 as soon as its MMA completes, independently of the following stage. A separate
@@ -215,10 +217,10 @@ class DirectGemm:
         self.w_bytes = 128 * bk // 2
         self.a_bytes = 16 * bk // 2
         self.sf_bytes = bk // 64 * 512
-        # Only column 0 is used (the first four bytes of each scale tile). The down GEMM can pack four 128-byte scale
-        # slices into the first 512 bytes of a 1 KiB buffer. Each tcgen05.cp
-        # still reads 512 bytes, at most through byte 895. Its other columns
-        # are ignored. Keep the full MMA footprint for the activation data.
+        # compact_sf (two-stage down): only accumulator column 0 is used, i.e. the first four bytes of each 512-byte
+        # scale tile. The box takes the first 128 bytes of each of a stage's four tiles into the first 512 bytes of a
+        # 1 KiB slot; each tcgen05.cp still reads 512 bytes (through byte 895), whose later rows feed unused columns.
+        # The FP4 tile keeps its full size.
         assert not compact_sf or (not act and unit_a_gs and stages == 2)
         self.compact_sf = compact_sf
         self.a_sf_bytes = 1024 if compact_sf else self.sf_bytes
@@ -314,7 +316,9 @@ class DirectGemm:
     def _load(
         self, st, desc, slot, kk, w_row, row, ready, part: cutlass.Constexpr = "all"
     ):
-        """Issue one stage from the load warp. Prologue splits W and A around the PDL wait."""
+        """Issue one stage from the load warp's elected lane. part "w": arm ready for the whole stage (A bytes
+        included) and load W / W_SF before the PDL wait; "a": A / A_SF after it; "all": both (refills). A is skipped
+        when read directly (inline_input) or quantized in shared memory (x_quant)."""
         bar = ready + slot
         with cute.arch.elect_one():
             if cutlass.const_expr(part != "a"):
@@ -436,8 +440,8 @@ class DirectGemm:
             if cutlass.const_expr(self.zero_output):
                 if (nb == 0) & (route % self.rpr == 0):
                     zero_row(y_ptr, row, tidx, self.k, 128)
-            # Exactly one writer per route. Both consumers wait for gate/up
-            # before reading these weights or adding into the cleared output.
+            # One CTA per route (nb 0) writes its FP32 weight, and the token's first route has cleared its output
+            # row (fused); down and ReduceRoutes read them only after their PDL wait.
             if (tidx == 0) & (nb == 0):
                 weight = load_route_weight(win, Int64(route), self.input_weights_dtype)
                 idx = ids[route] - self.base
@@ -639,12 +643,14 @@ class DirectGemm:
             i = tidx + j * 128
             if i < k // 32:
                 v = ld_v4(q_in.toint() + Int64(row) * (k // 2) + i * 16)
-                # 128-byte swizzle for each successive K tile.
+                # K tile j (128 bytes) at j * 128 with its 16-byte chunks XORed by j % 8 (the 128-byte swizzle of
+                # row j % 8): the descriptor at ki * 128 reads tile ki as row 0; the later tiles in rows 1-15 feed
+                # only unused columns.
                 t = i ^ ((i >> 3) & 7)
                 cute.arch.store(smem_ptr(Uint32, a + t * 16, 16), v)
         if tidx < k // 64:
-            # Four consecutive 16-element block scales per 64 K. Each
-            # descriptor starts at a 16-byte boundary.
+            # Group g (64 K, four E4M3 scales) at g * 16, the rest zero: the copy at (4 ki + kc) * 16 reads it as
+            # row 0.
             val = ld_u32(sf_in.toint() + Int64(row) * (k // 16) + 4 * tidx)
             r = cute.make_rmem_tensor((4,), Uint32)
             r.fill(0)
@@ -748,7 +754,7 @@ class DirectGemm:
                 for i in range(4)
             ]
             stmatrix_x4(sA + s * self.a_bytes + a_addr, [v, v, v, v])
-            stmatrix_x4(sASF + s * self.sf_bytes + s_addr, w)
+            stmatrix_x4(sASF + s * self.a_sf_bytes + s_addr, w)
         # Each writer orders its stores before the async reads, then the
         # barrier publishes them to the thread that issues the MMAs.
         cute.arch.fence_proxy("async.shared", space="cta")

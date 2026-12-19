@@ -278,10 +278,6 @@ class DieRules:
         self.sm107, self.device_smem = sm107, device_smem
         # the long batches' 1-CTA token-major down by die (long_down_smem): sm_107a bn 256, else the default
         self.long_down_bn = 256 if sm107 else None
-        # whether a batch's geometry (direct or grouped, row padding, CTA pairs) over the split layout can differ from
-        # the ordinary weights': on sm_107a (split_direct, die_schedule's pair limits and long downs); SM100 / SM103
-        # run by die with the ordinary weights' tiles and CTA pairs
-        self.changes_geometry = sm107
 
     @staticmethod
     def claim_words(sms):

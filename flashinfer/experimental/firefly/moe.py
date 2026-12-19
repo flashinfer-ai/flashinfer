@@ -4,9 +4,9 @@ The input arrives quantized (FlashInfer's per-token NVFP4 activation format: pac
 block scales [M, H / 16], row scales [M]; or, ``CuteMoE(per_token_scale=False)``, its per-tensor format: the same
 values and block scales with a unit global scale, no row scales). The kernel sequences:
 
-- direct (M <= 4 at 512 <= I <= 768; M <= 4 of other shapes where ``direct_unit_stages`` finds room): optional
-  input copy (``RouteInput``) -> gate/up GEMM per route (``DirectGemm``, SwiGLU, also handles routing when the
-  copy is omitted) -> down GEMM per route (weights loaded before its wait) quantizing the BF16
+- direct (M <= 4 at 512 <= I <= 768; M <= 4 of other shapes where ``direct_unit_stages`` finds room): input copy
+  (``RouteInput``, only at H > 8192) -> gate/up GEMM per route (``DirectGemm``, SwiGLU; at H <= 8192 it reads the
+  caller's rows and routing weights itself) -> down GEMM per route (weights loaded before its wait) quantizing the BF16
   rows in shared memory (512 <= I <= 768), or loading the NVFP4 rows the gate/up quantized with block scales only ->
   ``ReduceRoutes``;
 - grouped, short batches (M * topk < 8192, and longer ones with fewer routes per expert than ``long_rpe``; PDL):
@@ -22,7 +22,7 @@ values and block scales with a unit global scale, no row scales). The kernel seq
   non-gated; no PDL): ``SelectExperts``
   with per-chunk counts -> ``ScanCounts`` (up to M = 4096 SelectExperts places the chunks with atomics instead,
   ``atomic_offsets``) -> ``ScatterChunks`` with in-kernel placement (row-major scales; experts
-  padded to 128 rows, 256 for CTA pairs) -> gate/up ``GroupedGemm`` gathering its rows by token (block_m 128; its
+  padded to 128 rows, 256 for CTA pairs except the w256 gate/up over the pair table, ``Rules.gate_up_pair_table``) -> gate/up ``GroupedGemm`` gathering its rows by token (block_m 128; its
   epilogue quantizes the activation's output to NVFP4 with block scales only): token-major, as CTA pairs where
   ``two_cta_gate_up``, or weight-major pairs over the live rows of a gated activation (``Rules.w256``) after
   ``BlockScales`` has written the activation block scales in the MMA's layout instead of ScatterChunks' copy -> down
@@ -701,8 +701,8 @@ class CuteMoE:
         """The schedule and the grouped paths' row geometry of a batch of ``m`` tokens, for weights of the split layout
         ``local`` (``WeightLayout``), with whether each GEMM's weights run by die where they are split on the dies'
         memory (``die_w1`` / ``die_w2``: ``DieRules.by_die``; the GEMMs also need the SM table, ``_die_table``). By die
-        the long batches' gate/up pairs follow ``schedule_sm107.two_cta_gate_up(die=)``; the workspace is sized by the
-        geometry without them, which pads no less."""
+        the long batches' gate/up pairs follow ``schedule_sm107.two_cta_gate_up(die=)`` and ``DieRules.gate_up_w256``;
+        ``_sizes`` covers both layouts' geometries."""
         E, N1, H, T, rules, dr = (
             self.E,
             self.N1,
@@ -819,14 +819,12 @@ class CuteMoE:
 
     def _sizes(self, m):
         """Workspace bytes by buffer for a batch of ``m`` tokens (an upper bound of what ``_build`` views): for ordinary
-        weights, and where the die rules change the geometry (``DieRules.changes_geometry``) the split layout's too
-        (``_geometry(local)``: the grouped path where the direct one would read the split layout)."""
+        weights and, where the GPU has die rules, the split layout's too (``_geometry(local)``: on sm_107a the grouped
+        path where the direct one would read the split layout, the die schedule's pair limits and long downs; on
+        SM100 / SM103 the gate/up pairs by die (``DieRules.gate_up_w256``), whose rows can pad to 256 where the
+        ordinary weights' pad to 128 over their table, or the other way round)."""
         sz = self._sizes_of(m, ORDINARY)
-        # (SM100 / SM103: by die the gate/up pairs can differ from the ordinary weights' (DieRules.gate_up_w256), so
-        # their rows padded to 256 where the ordinary weights' pad to 128 over their table, or the other way round)
-        if self.die_rules is not None and (
-            self.die_rules.changes_geometry or self.rules.gate_up_pair_table()
-        ):
+        if self.die_rules is not None:
             for k, v in self._sizes_of(m, WeightLayout(True, True, True, True)).items():
                 sz[k] = max(sz.get(k, 0), v)
         return sz
@@ -1003,10 +1001,9 @@ class CuteMoE:
         routed = (
             dummy if fused else ws.view("routed", (routes + 1, H), bf16)[1:]
         )  # row -1: zeros (skipped routes)
-        # At most two 16-byte FP4 loads and one 4-byte scale load
-        # per thread in a 128-thread CTA. Read the caller's row in gate/up
-        # and skip the copy and scale expansion in RouteInput, also when
-        # down quantizes the intermediate per token.
+        # H <= 8192: the gate/up reads the caller's row itself (at most two 16-byte FP4 loads and one 4-byte scale
+        # load per thread of its 128) and converts the routing weights, with either intermediate; RouteInput's copy
+        # and scale expansion are skipped.
         inline = H <= 8192
         if not inline:
             # RouteInput waits before triggering gate/up, which can then
@@ -1502,7 +1499,7 @@ class CuteMoE:
             gu_ev = False  # (the pair table's tiles: no next-row-block expert at hand)
         # per-tensor input: the gate/up loads no row scales (unit_a_gs), except without Scatter (route_rows) and as
         # w256: there the per-token kernel reads unit row scales (self._ones), the one compiled for per-token input.
-        # Their epilogues without the row-scale loads made cohere-nmc1.0 / qwen3.6-35b M=8-32 0.5-2% slower, the w256
+        # Their epilogues without the row-scale loads were 0.5-2% slower (H = 2048, I = 512-768, M = 8-32), the w256
         # gate/up about 5% (DeepSeek V4.1 Flash at M = 16384)
         unit_gs = not self.row_scales and not ns and not g["w256"]
         # long batches with the fused finalize: the gate/up's load warp zeroes the output (ScatterChunks' serial pass
@@ -1621,17 +1618,15 @@ class CuteMoE:
     def _down_spec(self, b, c):
         """The down GEMM's launch decisions (``_GemmSpec``). Long batches where ``Rules.w256``: weight-major
         variable-N CTA pairs (``GroupedGemm(w256=True)``), by die or ``wsplit``. Long batches, fused or as CTA pairs
-        (``dpair``):
-        token-major (GroupedGemm.pick_tiles_token_major), by die (the geometry's ``die_w2``) 1-CTA at bn 256 with the
-        stages of ``DieRules.long_down_smem``, on sm_107a's rules the pairs over two N tiles (wide_down_pairs: K 256, the
-        most stages of sm_107a's shared memory). Else weight-major (GroupedGemm.pick_tiles; unfused long batches as CTA
+        (``dpair``): token-major (GroupedGemm.pick_tiles_token_major), by die (the geometry's ``die_w2``) 1-CTA at
+        bn 256 with the stages of ``DieRules.long_down_smem``, on sm_107a's rules the pairs over two N tiles
+        (wide_down_pairs: K 256, the most stages of sm_107a's shared memory). Else weight-major (GroupedGemm.pick_tiles; unfused long batches as CTA
         pairs where two_cta_down), by die or ``wsplit``; on sm_107a's rules weight pairs (weight_pair_down) and the
         shared memory of short_down_smem / ``DieRules.cta_smem`` / ``DieRules.long_down_smem``. Long batches' 1-CTA
         down GEMMs with PDL (``_long_down_pdl``)."""
         E, H, T, k2 = self.E, self.H, self.topk, self.I
         m, g, rules, dr = b.m, b.g, self.rules, self.die_rules
-        # (two: the rows padded to 256 for the gate/up's pairs, whose empty halves the down skips)
-        bm, long, two = g["bm"], g["long"], g["two_rows"]
+        bm, long, two_rows = g["bm"], g["long"], g["two_rows"]
         fused, pdl, ns = self.fused_finalize, c.pdl, c.ns
         # non-gated shapes with 256 not dividing I (e.g. Nemotron 3 Super): the down GEMM's K tiles of 512 / 256, the
         # last one past I filled with zeros by the TMA (GroupedGemm k_tail)
@@ -1661,7 +1656,7 @@ class CuteMoE:
                 w256=True,
                 x_gather=True,
                 x_sf_gather=3,
-                pair_table=not two,
+                pair_table=not two_rows,
                 unit_a_gs=True,
                 acc_stages=1,
                 k128=rules.k128(long),
@@ -1675,10 +1670,16 @@ class CuteMoE:
             # the gate/up pairs' padding). Unfused (down_pairs only): the same CTA pairs, each tile row stored into its
             # routed row with one bulk copy.
             dp = g["dpair"]
-            pk = dict(two_cta=True, pair_table=True) if dp else dict(skip_empty=two)
+            pk = (
+                dict(two_cta=True, pair_table=True) if dp else dict(skip_empty=two_rows)
+            )
             # by die over the split copy (not skip_empty); 1-CTA by die: bn DieRules.long_down_bn (sm_107a 256, else
             # the default) and the stages of DieRules.long_down_smem
-            die = (dp or not two) and self._die_table(b, 1) is not None and g["die_w2"]
+            die = (
+                (dp or not two_rows)
+                and self._die_table(b, 1) is not None
+                and g["die_w2"]
+            )
             die1 = bool(die) and not dp
             dbn, dk, dst, acc = GroupedGemm.pick_tiles_token_major(
                 H,
@@ -1734,11 +1735,11 @@ class CuteMoE:
         fkw = dict(fkw, k128=rules.k128(long))
         # the split copy on its dies' memory: by die (not skip_empty; claiming per die, except the CTA pairs: static
         # per-die lists)
-        die = not two and self._die_table(b, 1) is not None and g["die_w2"]
+        die = not two_rows and self._die_table(b, 1) is not None and g["die_w2"]
         skw, wname = self._split_kw(b, 1, die)
         fkw = dict(fkw, **skw)
         claim = c.dn_claim
-        if skw and not die and not wm2 and not two:
+        if skw and not die and not wm2 and not two_rows:
             # "split" without the die schedule: claiming from the first wave; not as CTA pairs, nor after the gate/up
             # pairs (skip_empty: the static order skips the padding's empty row blocks)
             claim = 1
@@ -1766,7 +1767,7 @@ class CuteMoE:
             sm_smem=self.sm_bytes,
             cta_smem=cap,
             claim_tiles=claim,
-            skip_empty=two,
+            skip_empty=two_rows,
             launch_pdl=pdl,
             k256=k256,
             **fkw,
@@ -1785,7 +1786,7 @@ class CuteMoE:
                 capacity=cap,
                 acc_stages=acc,
                 claim_tiles=claim,
-                skip_empty=two,
+                skip_empty=two_rows,
                 launch_pdl=pdl,
                 **fkw,
                 **ktk,
@@ -1797,7 +1798,7 @@ class CuteMoE:
             l2_tiles=down_l2_tiles(m, H, k2) if pdl and not wpair and not long else 0,
             evict_weights=weight_evict("DN", m),
             claim_tiles=claim,
-            skip_empty=two,
+            skip_empty=two_rows,
             acc_stages=acc,
             route_rows=T if eroute else 0,
             **fkw,
@@ -1916,8 +1917,9 @@ class CuteMoE:
     def _long_down_pdl(self, b):
         """Long batches: whether the down GEMM launches with PDL after the gate/up, which then triggers its dependents
         at its start (``GroupedGemm(trigger_early)``; the long batches launch nothing else with PDL): where
-        ``rules.long_pdl`` and the down is 1-CTA without empty row blocks to skip. With 128-row padding the w256
-        down still runs as CTA pairs over the pair table, independently of ``two_cta_down``. Before its wait
+        ``rules.long_pdl`` and the down GEMM is 1-CTA: not the token-major pairs (``dpair``), the w256 pairs
+        (``down_w256``, also over 128-row padding) or the unfused weight-major pairs (``two_cta_down``), and not
+        skipping 256-row padding (``two_rows``). Before its wait
         the down loads the weights of its first stages; its tiles come from ScatterChunks, which completed before the
         gate/up started. The gate/up's last tiles leave SMs idle, whose down CTAs then start."""
         g = b.g
