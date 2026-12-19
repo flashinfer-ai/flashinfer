@@ -4,6 +4,7 @@ import pytest
 
 import flashinfer.api_logging as api_logging
 from flashinfer.utils import (
+    BackendSupportedError,
     supported_compute_capability,
     backend_requirement,
     experimental_backend,
@@ -248,3 +249,121 @@ def test_bypass_skips_backend_selection_and_checks():
 
     assert my_kernel(1) == "a"
     assert calls == ["common", "check_a", "heuristic"]
+
+
+def _skip_check_kernel(default_backend="auto"):
+    """Backends "a" (0 < x < 50), "b" (x < 0) and experimental "exp" (never
+    suitable); the kernel returns the selection it reads, or its explicit backend."""
+
+    def _check_a(x, backend="auto"):
+        return 0 < x < 50
+
+    def _check_b(x, backend="auto"):
+        return x < 0
+
+    @experimental_backend
+    def _check_exp(x, backend="auto"):
+        return False
+
+    for checker in (_check_a, _check_b, _check_exp):
+        checker.is_compute_capability_supported = lambda cc: True
+
+    @backend_requirement(
+        {"a": _check_a, "b": _check_b, "exp": _check_exp},
+        heuristic_func=lambda backends, x, backend="auto": list(backends),
+    )
+    def my_kernel(x, backend=default_backend):
+        return list(my_kernel.suitable_auto_backends) if backend == "auto" else backend
+
+    return my_kernel
+
+
+@pytest.mark.cpu_only
+def test_skip_check_auto_selects_for_every_way_of_passing_backend():
+    """skip_check=True does not skip the auto selection: a default, positional or
+    keyword "auto" selects the backends for this call, also on the first call."""
+    # First call of each kernel: no earlier selection to fall back on.
+    assert _skip_check_kernel()(1, skip_check=True) == ["a"]
+    assert _skip_check_kernel(default_backend="b")(1, "auto", skip_check=True) == ["a"]
+    assert _skip_check_kernel()(-1, backend="auto", skip_check=True) == ["b"]
+
+    # After a checked call selected "a", a call only "b" fits selects again.
+    my_kernel = _skip_check_kernel()
+    assert my_kernel(1) == ["a"]
+    assert my_kernel(-1, skip_check=True) == ["b"]
+    assert my_kernel(1, "auto", skip_check=True) == ["a"]
+
+
+@pytest.mark.cpu_only
+def test_skip_check_auto_raises_when_no_backend_fits():
+    """With no suitable backend, skip_check=True raises as a checked call does instead
+    of running the backends an earlier call selected."""
+    my_kernel = _skip_check_kernel()
+    assert my_kernel(1) == ["a"]
+    for call in (
+        lambda: my_kernel(0, skip_check=True),
+        lambda: my_kernel(0, "auto", skip_check=True),
+        lambda: my_kernel(0, backend="auto", skip_check=True),
+    ):
+        with pytest.raises(BackendSupportedError):
+            call()
+
+
+@pytest.mark.cpu_only
+def test_skip_check_auto_binds_arguments_like_a_checked_call():
+    """The skip_check=True selection binds the arguments with defaults, as a checked
+    call does: a checker taking two positional parameters gets no third one, and the
+    heuristic gets the same arguments as for a checked call."""
+    seen = {}
+
+    def _check(a, b, **_):
+        return True
+
+    _check.is_compute_capability_supported = lambda cc: True
+
+    def _heuristic(backends, a, b, alpha=None, scale=1.0, backend="f"):
+        seen.update(alpha=alpha, scale=scale)
+        return list(backends)
+
+    @backend_requirement({"f": _check}, heuristic_func=_heuristic)
+    def my_gemm(a, b, alpha=None, scale=1.0, backend="f"):
+        return my_gemm.suitable_auto_backends[0] if backend == "auto" else backend
+
+    assert my_gemm(2, 3, 0.5, backend="auto", skip_check=True) == "f"
+    skipped = dict(seen)
+    seen.clear()
+    assert my_gemm(2, 3, 0.5, backend="auto") == "f"
+    assert skipped == seen
+
+
+@pytest.mark.cpu_only
+def test_skip_check_explicit_backend_runs_no_check(monkeypatch):
+    """An explicit backend under skip_check=True still runs no checker; a positional
+    experimental backend warns."""
+    monkeypatch.setattr(api_logging, "_WARNED_EXPERIMENTAL_BACKENDS", set())
+    calls = []
+
+    def _check_a(x, backend="auto"):
+        calls.append("a")
+        return False
+
+    @experimental_backend
+    def _check_exp(x, backend="auto"):
+        calls.append("exp")
+        return False
+
+    for checker in (_check_a, _check_exp):
+        checker.is_compute_capability_supported = lambda cc: False
+
+    @backend_requirement(
+        {"a": _check_a, "exp": _check_exp},
+        heuristic_func=lambda backends, x, backend="auto": list(backends),
+    )
+    def my_kernel(x, backend="auto"):
+        return backend
+
+    assert my_kernel(1, backend="a", skip_check=True) == "a"
+    assert my_kernel(1, "a", skip_check=True) == "a"
+    with pytest.warns(api_logging.ExperimentalWarning):
+        assert my_kernel(1, "exp", skip_check=True) == "exp"
+    assert calls == []

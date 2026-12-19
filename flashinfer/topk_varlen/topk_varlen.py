@@ -425,9 +425,9 @@ def _top_k_varlen_heuristic(
     not pay) favor radix over gvr_2 at large N; callers in that regime
     should pass backend="radix" explicitly.
 
-    The full signature must be spelled out (not **kwargs) so that the decorator can
-    call this function with positional args on the skip_check=True path without
-    raising TypeError.  Mirrors the pattern used by _heuristic_func_mm_fp4.
+    The full signature is spelled out (not **kwargs); the decorator calls this
+    function with the call's arguments bound to it, with or without
+    skip_check=True.  Mirrors the pattern used by _heuristic_func_mm_fp4.
     Tolerates logits/seq_lens=None (hardware-independent unit tests) by
     falling back to a static order.
     """
@@ -1941,7 +1941,10 @@ def top_k_varlen(
         ``skip_check=True`` bypasses admission, not the argument checks, and
         keeps two refusals that prevent a silently wrong launch: ``row_starts``
         with a backend that does not serve windowed (prefill) mode, and an
-        explicit ``"gvr"`` without a hint.
+        explicit ``"gvr"`` without a hint. With ``backend="auto"`` it still
+        selects a backend, so a call that every backend's admission check
+        refuses raises this error before the argument checks, as without
+        ``skip_check``.
     ValueError
         If ``logits`` / ``seq_lens`` / ``next_n`` violate the shape, dtype or
         grouping contract; if an argument is used outside its mode
