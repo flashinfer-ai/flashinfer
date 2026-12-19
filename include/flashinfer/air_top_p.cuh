@@ -22,6 +22,7 @@
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 
+#include <cstdlib>
 #include <cub/cub.cuh>
 #include <cuda/atomic>
 #include <cuda/std/limits>
@@ -49,6 +50,9 @@ using HisT =
 
 // ======================== Counter ========================
 
+static constexpr int APPLY_MAX_BLOCKS = 16;
+static constexpr int APPLY_THREADS = 512;
+
 template <typename T>
 struct alignas(128) Counter {
   T const* in;
@@ -58,9 +62,13 @@ struct alignas(128) Counter {
   float p;
   IdxT previousLen;
   typename cub::Traits<T>::UnsignedBits kthValueBits;
+  // Per-block partial sums of the split apply kernels (fits the padding of the first line).
+  float applyPartial[APPLY_MAX_BLOCKS];
   alignas(128) IdxT filterCnt;
   alignas(128) uint32_t finishedBlockCnt;
 };
+
+static_assert(sizeof(Counter<float>) == 384, "workspace size formula in flashinfer/sampling.py");
 
 // ======================== Helpers ========================
 
@@ -479,6 +487,58 @@ __global__ void AirTopPRenormApplyKernel(T const* probs, T* renormedProbs, Count
   }
 }
 
+// Split apply (fast path, float32, d % 4 == 0): the one-CTA-per-row kernel above streams a row
+// with scalar loads twice and is latency bound (~190 us for 54 x 262k). Here a row is cut into
+// `nb` chunks over `nb` CTAs: pass 1 writes one partial sum per chunk, pass 2 adds the partials in
+// a fixed order and writes the chunk. Deterministic (fixed order); the float sum order differs
+// from the single-CTA kernel (<= a few ulp in the normalizer).
+__global__ void AirTopPRenormApplySumKernel(float const* probs, Counter<float>* counters,
+                                            int vocabSize) {
+  int const batchId = blockIdx.y;
+  float const threshold = twiddleOut<float>(counters[batchId].kthValueBits, false);
+  int const nvec = vocabSize / 4;
+  int const per = ceilDiv<int>(nvec, gridDim.x);
+  int const lo = blockIdx.x * per;
+  int const hi = min(nvec, lo + per);
+  float4 const* row =
+      reinterpret_cast<float4 const*>(probs + static_cast<size_t>(batchId) * vocabSize);
+  float s = 0.f;
+  for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
+    float4 v = row[i];
+    s += (v.x >= threshold ? v.x : 0.f) + (v.y >= threshold ? v.y : 0.f) +
+         (v.z >= threshold ? v.z : 0.f) + (v.w >= threshold ? v.w : 0.f);
+  }
+  typedef cub::BlockReduce<float, APPLY_THREADS> BlockReduce;
+  __shared__ typename BlockReduce::TempStorage temp;
+  float tot = BlockReduce(temp).Sum(s);
+  if (threadIdx.x == 0) counters[batchId].applyPartial[blockIdx.x] = tot;
+}
+
+__global__ void AirTopPRenormApplyWriteKernel(float const* probs, float* renormedProbs,
+                                              Counter<float>* counters, int vocabSize) {
+  int const batchId = blockIdx.y;
+  float const threshold = twiddleOut<float>(counters[batchId].kthValueBits, false);
+  float total = 0.f;
+  for (int b = 0; b < gridDim.x; ++b) total += counters[batchId].applyPartial[b];
+  float const norm = (total > 1e-8f) ? (1.0f / total) : 1.0f;
+  int const nvec = vocabSize / 4;
+  int const per = ceilDiv<int>(nvec, gridDim.x);
+  int const lo = blockIdx.x * per;
+  int const hi = min(nvec, lo + per);
+  size_t const base = static_cast<size_t>(batchId) * vocabSize;
+  float4 const* row = reinterpret_cast<float4 const*>(probs + base);
+  float4* out = reinterpret_cast<float4*>(renormedProbs + base);
+  for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
+    float4 v = row[i];
+    float4 o;
+    o.x = v.x >= threshold ? v.x * norm : 0.f;
+    o.y = v.y >= threshold ? v.y * norm : 0.f;
+    o.z = v.z >= threshold ? v.z * norm : 0.f;
+    o.w = v.w >= threshold ? v.w * norm : 0.f;
+    out[i] = o;
+  }
+}
+
 // ======================== Block num calculation ========================
 
 template <bool IsDeterministic, typename T>
@@ -548,6 +608,19 @@ cudaError_t AirTopPRenormProb(DType* probs, DType* renormed_prob, float* top_p_a
         <<<grid, BLOCK_SIZE, 0, stream>>>(counters, histograms, countHistograms, pass, buf1, buf2);
   }
 
+  static const bool fast_apply = []() {
+    char const* e = std::getenv("FLASHINFER_AIR_TOP_P_FAST");
+    return e != nullptr && e[0] == '1';
+  }();
+  if constexpr (std::is_same_v<DType, float>) {
+    if (fast_apply && d % 4 == 0 && d >= 4096) {
+      dim3 agrid(APPLY_MAX_BLOCKS, batch_size);
+      AirTopPRenormApplySumKernel<<<agrid, APPLY_THREADS, 0, stream>>>(probs, counters, d);
+      AirTopPRenormApplyWriteKernel<<<agrid, APPLY_THREADS, 0, stream>>>(probs, renormed_prob,
+                                                                         counters, d);
+      return cudaSuccess;
+    }
+  }
   AirTopPRenormApplyKernel<DType>
       <<<batch_size, 1024, 0, stream>>>(probs, renormed_prob, counters, d);
 
