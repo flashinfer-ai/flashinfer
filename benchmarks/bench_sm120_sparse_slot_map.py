@@ -77,6 +77,65 @@ def qsa(rows):
     return measure(lambda: run(False)), measure(lambda: run(True))
 
 
+def ordered_slots(rows, kv_heads):
+    """Time only the direct path, including split reduction when needed."""
+    torch.manual_seed(777)
+    requests = 1 if rows == 8192 else rows
+    slots = requests * 8192
+    k, v = (
+        torch.randint(256, (slots, 1, kv_heads, 128), dtype=torch.uint8)
+        for _ in range(2)
+    )
+    ks, vs = (
+        torch.randint(28, 60, (slots, 1, kv_heads, 16), dtype=torch.uint8).view(
+            torch.float8_e4m3fn
+        )
+        for _ in range(2)
+    )
+    q = torch.randn(rows, 12 * kv_heads, 256, dtype=torch.bfloat16)
+    table = (
+        torch.randperm(slots // 128, dtype=torch.int32)[:, None] * 128
+        + torch.arange(128, dtype=torch.int32)
+    ).view(requests, 8192)
+    req = torch.arange(rows, dtype=torch.int32) % requests
+    lengths = (
+        torch.arange(1, rows + 1, dtype=torch.int32)
+        if rows == 8192
+        else torch.full((rows,), 8192, dtype=torch.int32)
+    )
+
+    # Sort up to 512 complete groups by position, then append the partial group.
+    count = lengths[:, None] // 4
+    scores = torch.rand(rows, 2048).masked_fill_(torch.arange(2048) >= count, -1.0)
+    groups = scores.topk(512, dim=1).indices.sort(dim=1).values
+    col = torch.arange(2051, dtype=torch.int32)
+    body = groups[:, (col // 4).clamp_max(511)] * 4 + col % 4
+    tail = col - count.clamp_max(512) * 4
+    ids = torch.where(
+        tail < 0, body, torch.where(tail < lengths[:, None] % 4, count * 4 + tail, -1)
+    ).int()
+
+    def run():
+        return qsa_sparse_paged_attention(
+            q,
+            k,
+            v,
+            ids,
+            table,
+            req,
+            False,
+            k_scale=1.0,
+            v_scale=1.0,
+            k_sf=ks,
+            v_sf=vs,
+            output_gate=None,
+            seq_lens=lengths,
+            backend="default",
+        )
+
+    return measure(run)
+
+
 def mla(heads):
     q = torch.randn(128, heads, 512, dtype=torch.bfloat16)
     main = dsv41_fp8_quantize_pack_sparse_mla_cache(
@@ -122,3 +181,7 @@ if __name__ == "__main__":
         print("V4.1 heads, one split (us), planned (us)")
         for heads in (8, 16):
             print(heads, *mla(heads))
+        print("QSA rows, KV heads, ordered slot map (us)")
+        for rows in (4, 16, 8192):
+            for kv_heads in (1, 2):
+                print(rows, kv_heads, ordered_slots(rows, kv_heads))
