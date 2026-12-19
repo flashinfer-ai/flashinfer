@@ -11,13 +11,36 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shared token-map activation copies and TMA gather4 descriptors."""
+"""Shared activation copies, TMA gather4 descriptors, and stage synchronization."""
 
 import cutlass
 import cutlass.cute as cute
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync
+from cutlass.cutlass_dsl import dsl_user_op
 
 from .....utils import ceil_div
+
+
+_HAS_SMEM_REFILL_ACQUIRE = (cutlass.CUDA_VERSION.major, cutlass.CUDA_VERSION.minor) >= (
+    13,
+    4,
+)
+
+
+@dsl_user_op
+def fence_smem_refill_acquire(*, loc=None, ip=None):
+    if not _HAS_SMEM_REFILL_ACQUIRE:
+        return
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;",
+        "~{memory}",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
 
 
 def can_use_tma_gather4(tile, token_map, sm_version):

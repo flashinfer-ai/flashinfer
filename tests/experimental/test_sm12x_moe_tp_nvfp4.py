@@ -1,0 +1,987 @@
+# Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+"""Distributed numerical, Graph, and lifetime checks for SM120 TP MoE."""
+
+from datetime import timedelta
+import gc
+import itertools
+import os
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.distributed as dist
+import cutlass
+import cutlass.cute as cute
+from cutlass.cute.runtime import from_dlpack
+
+from benchmarks.bench_sm12x_nvfp4_ops import Fixture, calc_diff, fake_quant, pack_sf
+from flashinfer.experimental.sm12x_moe_tp import Sm12xMoETpConfig, Sm12xMoETpLayer
+from flashinfer.fused_moe import ReLU2, SiTU, SwiGLU
+from flashinfer.tllm_enums import ActivationType
+from flashinfer.experimental.sm12x_moe_tp.kernels.moe_tp_comm import (
+    CuteDslSm120PcieTpComm,
+)
+
+
+class _CreditProbe:
+    def __init__(self, world, phase, *, unsafe=False):
+        self.comm = CuteDslSm120PcieTpComm(
+            1, 512, True, world, collective="reduce_scatter", num_warps=4
+        )
+        self.comm.check_push_credit = not unsafe
+        self.phase = phase
+
+    @cute.jit
+    def __call__(self, routed, shared, out, peers, trace, rank, capacity, stream):
+        params = self.comm.make_params(shared, rank)
+        self.kernel(routed, shared, out, peers, trace, rank, capacity, params).launch(
+            grid=[1, 1, 1], block=[128, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def kernel(self, routed, shared, out, peers, trace, rank, capacity, params):
+        i32, i64 = cutlass.Int32, cutlass.Int64
+        index = cute.arch.thread_idx()[0]
+        owner_div, owner_base = params[8], params[9]
+        if cutlass.const_expr(self.phase == "push"):
+            if index < params[1]:
+                done = self.comm.push_pack(
+                    routed, shared, peers, i64(0), capacity, rank, index, owner_div
+                )
+                trace[index] = done.to(i32)
+        else:
+            if index < params[3]:
+                source = (owner_base + index.to(i64)).to(i32)
+                result = self.comm.step_reduce(
+                    out,
+                    peers,
+                    i64(0),
+                    capacity,
+                    rank,
+                    source,
+                    owner_base,
+                    i32(0),
+                    i32(0),
+                    i32(0),
+                    i32(0),
+                    i32(0),
+                )
+                trace[index] = result[5].to(i32)
+
+
+class _BandIndexProbe:
+    def __init__(self, world):
+        self.comm = CuteDslSm120PcieTpComm(
+            1, 2048, True, world, collective="reduce_scatter", num_warps=4
+        )
+
+    @cute.jit
+    def __call__(self, output, rows, stream):
+        self.kernel(output, rows).launch(
+            grid=[1, 1, 1], block=[32, 1, 1], stream=stream
+        )
+
+    @cute.kernel
+    def kernel(self, output, rows):
+        # Only tensor dimensions are inspected; the logical matrix is never accessed.
+        shared = cute.make_tensor(
+            cute.recast_ptr(output.iterator, dtype=cutlass.BFloat16),
+            cute.make_layout((rows, 128), stride=(128, 1)),
+        )
+        params = self.comm.make_params(shared, cutlass.Int32(0))
+        last = params[1] - cutlass.Int32(1)
+        index, band = self.comm.physical_pack(
+            last, cutlass.Int32(0), params[0], params[4], params[5], params[7]
+        )
+        if cute.arch.thread_idx()[0] == 0:
+            output[0], output[1], output[2] = last, index, band
+
+
+@pytest.fixture(scope="module")
+def group():
+    if not torch.cuda.is_available() or int(os.environ.get("WORLD_SIZE", "1")) not in (
+        2,
+        4,
+    ):
+        pytest.skip("requires torchrun with two or four SM120 GPUs")
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    if torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires SM120")
+    owned = not dist.is_initialized()
+    if owned:
+        dist.init_process_group("nccl", timeout=timedelta(seconds=180))
+    yield dist.group.WORLD
+    if owned:
+        dist.destroy_process_group()
+
+
+@pytest.fixture(scope="module")
+def compiled_probes(group):
+    # Loaded DSL modules must outlive all subsequent Graph captures in this module.
+    functions = []
+    yield functions
+    torch.cuda.synchronize(int(os.environ["LOCAL_RANK"]))
+    functions.clear()
+    gc.collect()
+
+
+def _fixture(tokens, activation, hidden=4096):
+    enum = {
+        SwiGLU: ActivationType.Swiglu,
+        SiTU: ActivationType.Situ,
+        ReLU2: ActivationType.Relu2,
+    }[type(activation)]
+    data = Fixture(
+        "dsv4" if isinstance(activation, SwiGLU) else "qwen30b",
+        tokens,
+        shape_override=(hidden, 256, 4, 2),
+        activation=enum,
+        per_expert_scales=True,
+    )
+    weights = dict(
+        w1=data.main_w1,
+        w1_scale=data.main_sf1,
+        w1_global_scale=data.weight_dequant_scale,
+        w2=data.w2,
+        w2_scale=data.sf2,
+        w2_global_scale=data.weight_dequant_scale,
+        w1_input_global_scale=data.g0,
+        w2_input_global_scale=data.g1,
+    )
+    return data, weights
+
+
+def _check(layer, data, output, shared, *, factor=1.0):
+    workspace = layer._workspace
+    local = workspace.routed[: data.x.shape[0]].clone()
+    assert calc_diff(local, data.reference * factor) < 2e-3
+    partial = local if shared is None else (local + shared).bfloat16()
+    parts = [torch.empty_like(partial) for _ in range(layer.world_size)]
+    dist.all_gather(parts, partial, group=layer.group)
+    expected = parts[0]
+    for value in parts[1:]:
+        expected = (expected + value).bfloat16()
+    if layer.config.output_layout == "sharded":
+        rows = output.shape[0]
+        padded = torch.zeros(
+            (rows * layer.world_size, expected.shape[1]),
+            dtype=expected.dtype,
+            device=expected.device,
+        )
+        padded[: expected.shape[0]] = expected
+        expected = padded[layer.rank * rows : (layer.rank + 1) * rows]
+        valid_rows = max(0, min(rows, data.x.shape[0] - layer.rank * rows))
+        assert torch.count_nonzero(output[valid_rows:].view(torch.int16)).item() == 0
+    assert torch.equal(output, expected), (
+        (output.float() - expected.float()).abs().max().item()
+    )
+    assert torch.count_nonzero(workspace._local_ipc).item() == 0
+    dist.barrier(group=layer.group)
+
+
+def _fixed_plan(data, bm=8, width=512):
+    return {
+        "version": 1,
+        "kind": "tp",
+        "fc1": {"tile": list(data.fc1_tile[:2]), "gather": data.gather},
+        "fc2": {"bm": bm, "release_columns": width},
+    }
+
+
+_TACTICS = list(
+    itertools.product(("replicated", "sharded"), (8, 16), (512, 1024, 2048))
+)
+
+
+@pytest.mark.parametrize("layout,bm,width", _TACTICS)
+def test_tactics_eager_graph(group, layout, bm, width):
+    activation = {512: SwiGLU(limit=10.0), 1024: SiTU(), 2048: ReLU2()}[width]
+    tokens = 3 if bm == 16 else 8
+    data, weights = _fixture(tokens, activation)
+    plan = {
+        "version": 1,
+        "kind": "tp",
+        "fc1": {"tile": list(data.fc1_tile[:2]), "gather": data.gather},
+        "fc2": {"bm": bm, "release_columns": width},
+    }
+    cfg = Sm12xMoETpConfig(
+        4, data.h, 256, 2, 16, activation=activation, output_layout=layout, plan=plan
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(tokens, with_shared=False)
+        shared = torch.full_like(data.x, (layer.rank + 1) / 32)
+        out = torch.empty(
+            (layer._workspace.output_rows(tokens), data.h),
+            dtype=torch.bfloat16,
+            device=data.x.device,
+        )
+        actual = layer.forward(data.x, data.ids, data.router_weights, shared, out=out)
+        assert actual.data_ptr() == out.data_ptr()
+        _check(layer, data, actual, shared)
+        original_weights = data.router_weights.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = layer.forward(data.x, data.ids, data.router_weights)
+        for factor in (1.0, 0.5, 1.0):
+            data.router_weights.copy_(original_weights * factor)
+            graph.replay()
+            torch.cuda.synchronize()
+            _check(layer, data, actual, None, factor=factor)
+
+
+@pytest.mark.parametrize(
+    "layout,tokens,hidden",
+    [
+        ("replicated", 1, 2176),
+        ("sharded", 1, 2176),
+        ("replicated", 5, 512),
+        ("sharded", 5, 512),
+    ],
+)
+def test_zero_routes_and_rebind(group, layout, tokens, hidden):
+    data, weights = _fixture(tokens, ReLU2(), hidden)
+    cfg = Sm12xMoETpConfig(
+        4, hidden, 256, 2, 16, activation=ReLU2(), output_layout=layout
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(tokens, with_shared=False)
+        actual = layer.forward(data.x, data.ids, data.router_weights)
+        _check(layer, data, actual, None)
+        data.ids.fill_(-1)
+        data.reference.zero_()
+        actual = layer.forward(data.x, data.ids, data.router_weights)
+        _check(layer, data, actual, None)
+        with pytest.raises(ValueError):
+            layer.forward(
+                data.x,
+                data.ids,
+                data.router_weights,
+                out=layer._workspace.routed[: actual.shape[0]],
+            )
+        layer.rebind_stream()
+        actual = layer.forward(data.x, data.ids, data.router_weights)
+        _check(layer, data, actual, None)
+
+
+def test_post_moe_all_gather(group):
+    from flashinfer.comm import PcieIpcAllGatherWorkspace
+
+    data, weights = _fixture(5, ReLU2(), 512)
+    cfg = Sm12xMoETpConfig(
+        4, 512, 256, 2, 8, activation=ReLU2(), output_layout="sharded"
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(5, with_shared=False)
+        rows = layer._workspace.output_rows(5)
+        ag = PcieIpcAllGatherWorkspace(group, rows * 512)
+        try:
+            shard = layer.forward(data.x, data.ids, data.router_weights)
+            gathered = ag.all_gather(shard * 0.5)
+            pieces = [torch.empty_like(shard) for _ in range(layer.world_size)]
+            dist.all_gather(pieces, shard * 0.5, group=group)
+            assert torch.equal(gathered, torch.cat(pieces))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                shard = layer.forward(data.x, data.ids, data.router_weights)
+                gathered = ag.all_gather(shard * 0.5)
+            for _iteration in range(3):
+                graph.replay()
+                torch.cuda.synchronize()
+                _check(layer, data, shard, None)
+                dist.all_gather(pieces, shard * 0.5, group=group)
+                assert torch.equal(gathered, torch.cat(pieces))
+        finally:
+            ag.destroy()
+
+
+@pytest.mark.parametrize("layout", ["replicated", "sharded"])
+def test_tuner_managed_cache(group, tmp_path, monkeypatch, layout):
+    from flashinfer.autotune_cache import MeasurementPolicy, autotune_v2
+    from flashinfer.experimental.sm12x_moe_tp import tuner
+
+    data, weights = _fixture(3, ReLU2(), 512)
+    cfg = Sm12xMoETpConfig(4, 512, 256, 2, 8, activation=ReLU2(), output_layout=layout)
+    policy = MeasurementPolicy(execution_mode="cuda_graph", cold_l2=False)
+    cache = tmp_path / "managed"
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        with autotune_v2(mode="tune", cache_root=cache, measurement_policy=policy):
+            winner = layer.tune(
+                data.x, data.ids, data.router_weights, warmup=1, repeat=2
+            )
+        assert winner == layer.get_selected_plan(3)
+        actual = layer.forward(data.x, data.ids, data.router_weights)
+        _check(layer, data, actual, None)
+    assert list(cache.rglob("*"))
+
+    def no_sweep(*args, **kwargs):
+        raise AssertionError("serving warmup must not invoke the tuning protocol")
+
+    monkeypatch.setattr(tuner._TpTuningProtocol, "run", no_sweep)
+    with Sm12xMoETpLayer(group, cfg, weights) as serving:
+
+        def missing_cache(*args, **kwargs):
+            raise AssertionError("serving must load the managed protocol record")
+
+        monkeypatch.setattr(serving, "_default_plan", missing_cache)
+        with autotune_v2(mode="replay", cache_root=cache, measurement_policy=policy):
+            serving.warmup(3, with_shared=False)
+        assert serving.get_selected_plan(3) == winner
+        actual = serving.forward(data.x, data.ids, data.router_weights)
+        _check(serving, data, actual, None)
+
+
+def test_tuner_explicit_group_and_subgroups(group):
+    world, rank = dist.get_world_size(group), dist.get_rank(group)
+    partitions = [list(range(world))] if world == 2 else [[0, 1], [2, 3]]
+    groups = [
+        (
+            ranks,
+            dist.new_group(ranks=ranks, backend="nccl"),
+            dist.new_group(ranks=ranks, backend="gloo"),
+        )
+        for ranks in partitions
+    ]
+    try:
+        ranks, tp_group, tune_group = next(
+            entry for entry in groups if rank in entry[0]
+        )
+        data, weights = _fixture(3, ReLU2(), 512)
+        cfg = Sm12xMoETpConfig(4, 512, 256, 2, 8, activation=ReLU2())
+        with Sm12xMoETpLayer(tp_group, cfg, weights) as layer:
+            with pytest.raises(ValueError, match="Gloo"):
+                layer.tune(
+                    data.x,
+                    data.ids,
+                    data.router_weights,
+                    tune_group=tp_group,
+                    warmup=0,
+                    repeat=1,
+                    force=True,
+                )
+            if len(ranks) < world:
+                with pytest.raises(ValueError, match="explicit Gloo"):
+                    layer.tune(
+                        data.x,
+                        data.ids,
+                        data.router_weights,
+                        warmup=0,
+                        repeat=1,
+                        force=True,
+                    )
+            winner = layer.tune(
+                data.x,
+                data.ids,
+                data.router_weights,
+                tune_group=tune_group,
+                warmup=0,
+                repeat=1,
+                force=True,
+            )
+            assert winner == layer.get_selected_plan(3)
+            _check(
+                layer, data, layer.forward(data.x, data.ids, data.router_weights), None
+            )
+        dist.barrier(group=tune_group)
+    finally:
+        for ranks, tp_group, tune_group in reversed(groups):
+            if rank in ranks:
+                dist.destroy_process_group(tune_group)
+                dist.destroy_process_group(tp_group)
+        dist.barrier(group=group)
+
+
+@pytest.mark.parametrize("layout", ["replicated", "sharded"])
+def test_tuner_fixed_plan_does_not_sweep(group, monkeypatch, layout):
+    from flashinfer.experimental.sm12x_moe_tp import tuner
+
+    data, weights = _fixture(3, ReLU2(), 512)
+    plan = _fixed_plan(data, 16, 1024)
+    cfg = Sm12xMoETpConfig(
+        4, 512, 256, 2, 8, activation=ReLU2(), output_layout=layout, plan=plan
+    )
+
+    def no_sweep(*args, **kwargs):
+        raise AssertionError("a fixed plan must not sweep or select a default")
+
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        monkeypatch.setattr(tuner._TpTuningProtocol, "_capture", no_sweep)
+        monkeypatch.setattr(tuner._TpTuningProtocol, "_measure", no_sweep)
+        monkeypatch.setattr(layer, "_default_plan", no_sweep)
+        assert (
+            layer.tune(
+                data.x, data.ids, data.router_weights, warmup=0, repeat=1, force=True
+            )
+            == plan
+        )
+        assert layer.get_selected_plan(3) == plan
+        _check(layer, data, layer.forward(data.x, data.ids, data.router_weights), None)
+
+
+@pytest.mark.parametrize("mismatch", ["tokens", "repeat"])
+def test_tuner_rank_mismatch_rejected_before_sweep(group, monkeypatch, mismatch):
+    from flashinfer.experimental.sm12x_moe_tp import tuner
+
+    data, weights = _fixture(3, ReLU2(), 512)
+    cfg = Sm12xMoETpConfig(4, 512, 256, 2, 8, activation=ReLU2())
+
+    def no_control_group(*args, **kwargs):
+        raise AssertionError("invalid collective arguments must fail before tuning")
+
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        monkeypatch.setattr(tuner, "_control_group", no_control_group)
+        before = layer._workspace.epoch.cpu().clone()
+        count = 2 if mismatch == "tokens" and layer.rank == 0 else 3
+        repeat = 2 if mismatch == "repeat" and layer.rank == 0 else 1
+        with pytest.raises(ValueError, match="identical collective arguments"):
+            layer.tune(
+                data.x[:count],
+                data.ids[:count],
+                data.router_weights[:count],
+                warmup=0,
+                repeat=repeat,
+                force=True,
+            )
+        assert torch.equal(layer._workspace.epoch.cpu(), before)
+        assert layer._tune_group is None
+        with pytest.raises(RuntimeError, match="warmup or tune"):
+            layer.get_selected_plan(3)
+
+
+@pytest.mark.parametrize(
+    "layout,warmed", itertools.product(("replicated", "sharded"), (False, True))
+)
+def test_tuner_capture_failures_preserve_plan(group, monkeypatch, layout, warmed):
+    from flashinfer.experimental.sm12x_moe_tp import tuner
+
+    data, weights = _fixture(3, ReLU2(), 512)
+    cfg = Sm12xMoETpConfig(4, 512, 256, 2, 8, activation=ReLU2(), output_layout=layout)
+    original_capture, calls = tuner._TpTuningProtocol._capture, []
+
+    def reject_on_one_rank(protocol):
+        calls.append(1)
+        if protocol.layer.rank == 0:
+            raise RuntimeError("injected capture rejection")
+        return original_capture(protocol)
+
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        previous = _fixed_plan(data)
+        if warmed:
+            layer._warmup_plan(3, previous, False)
+        monkeypatch.setattr(tuner._TpTuningProtocol, "_capture", reject_on_one_rank)
+        with pytest.raises(
+            RuntimeError, match="all FC2 tuning candidates rejected capture"
+        ):
+            layer.tune(
+                data.x, data.ids, data.router_weights, warmup=0, repeat=1, force=True
+            )
+        assert len(calls) == 6
+        if warmed:
+            assert layer.get_selected_plan(3) == previous
+        else:
+            with pytest.raises(RuntimeError, match="warmup or tune"):
+                layer.get_selected_plan(3)
+            with pytest.raises(RuntimeError, match="warmup or tune"):
+                layer.forward(data.x, data.ids, data.router_weights)
+            layer.warmup(3, with_shared=False)
+        _check(layer, data, layer.forward(data.x, data.ids, data.router_weights), None)
+
+
+@pytest.mark.parametrize("layout", ["replicated", "sharded"])
+def test_compile_fc2_preserves_prepared_state(group, monkeypatch, layout):
+    from flashinfer.experimental.sm12x_moe_tp.kernels import fc2_tp_fusion
+
+    data, weights = _fixture(3, ReLU2(), 512)
+    plan = _fixed_plan(data, 16, 512)
+    cfg = Sm12xMoETpConfig(4, 512, 256, 2, 8, activation=ReLU2(), output_layout=layout)
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        bucket = layer._make_bucket(3, plan)
+        layer._prefix(data.x, data.ids, data.router_weights, bucket, plan)
+        workspace = layer._workspace
+        workspace.epoch.copy_(
+            torch.tensor(
+                [13, layer.rank, 7, 8], dtype=torch.int32, device=data.x.device
+            )
+        )
+        workspace.ready.fill_(11)
+        workspace.completed.fill_(9)
+        workspace.routed.fill_(1.25)
+        fields = (
+            workspace.epoch,
+            workspace.ready,
+            workspace.completed,
+            workspace.routed,
+        )
+        before = [tensor.cpu().clone() for tensor in fields]
+        receipt = workspace._prepared
+        shared = workspace.zero_shared(3)
+        cache = {}
+        monkeypatch.setattr(fc2_tp_fusion, "_COMPILED", cache)
+        function, _ = workspace.compile_fc2(
+            layer.weights,
+            bucket,
+            plan,
+            shared,
+            workspace.output[: workspace.output_rows(3)],
+        )
+        assert callable(function) and len(cache) == 1
+        assert workspace._prepared == receipt
+        assert all(
+            torch.equal(tensor.cpu(), previous)
+            for tensor, previous in zip(fields, before, strict=True)
+        )
+
+
+@pytest.mark.parametrize("failure", ["workspace", "group", "both"])
+def test_destroy_cleanup_failures(group, monkeypatch, failure):
+    from flashinfer.experimental.sm12x_moe_tp import tuner
+
+    data, weights = _fixture(3, ReLU2(), 512)
+    cfg = Sm12xMoETpConfig(4, 512, 256, 2, 8, activation=ReLU2())
+    layer = Sm12xMoETpLayer(group, cfg, weights)
+    try:
+        layer.warmup(3, with_shared=False)
+        owned_group = tuner._control_group(layer, None)
+        original_workspace = layer._workspace.destroy
+        original_group = dist.destroy_process_group
+        workspace_error = RuntimeError("injected workspace cleanup failure")
+        group_error = RuntimeError("injected control group cleanup failure")
+
+        def close_workspace():
+            original_workspace()
+            if failure in ("workspace", "both"):
+                raise workspace_error
+
+        def close_group(value=None):
+            if value is owned_group and failure in ("group", "both"):
+                raise group_error
+            return original_group(value)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(layer._workspace, "destroy", close_workspace)
+            patch.setattr(dist, "destroy_process_group", close_group)
+            with pytest.raises(RuntimeError, match="injected") as error:
+                layer.destroy()
+            expected = group_error if failure == "group" else workspace_error
+            assert error.value is expected
+            if failure == "both":
+                assert error.value.__cause__ is group_error
+            assert layer._closed and layer._workspace is None
+            assert not layer._buckets and not layer._plans
+            assert (layer._tune_group is owned_group) == (failure in ("group", "both"))
+            with pytest.raises(RuntimeError, match="closed"):
+                layer.forward(data.x, data.ids, data.router_weights)
+        layer.destroy()
+        assert layer._tune_group is None
+        layer.destroy()
+    finally:
+        layer.destroy()
+
+
+def test_destroy_partial_close_can_retry(group, monkeypatch):
+    from flashinfer.experimental.sm12x_moe_tp import tuner
+    from flashinfer.experimental.sm12x_moe_tp.kernels.fc2_tp_fusion import cudart
+
+    data, weights = _fixture(3, ReLU2(), 512)
+    cfg = Sm12xMoETpConfig(4, 512, 256, 2, 8, activation=ReLU2())
+    layer = Sm12xMoETpLayer(group, cfg, weights)
+    try:
+        layer.warmup(3, with_shared=False)
+        tuner._control_group(layer, None)
+        workspace = layer._workspace
+        original_close, failed = cudart.cudaIpcCloseMemHandle, False
+
+        def fail_once(pointer):
+            nonlocal failed
+            if layer.rank == 0 and not failed:
+                failed = True
+                raise RuntimeError("injected IPC close failure")
+            return original_close(pointer)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(cudart, "cudaIpcCloseMemHandle", fail_once)
+            with pytest.raises(ValueError, match="closing IPC mappings"):
+                layer.destroy()
+        assert layer._closed and layer._workspace is workspace
+        assert (
+            workspace._retired
+            and not workspace._closed
+            and workspace._export is not None
+        )
+        assert layer._tune_group is None and not layer._buckets and not layer._plans
+        with pytest.raises(RuntimeError, match="closed"):
+            layer.forward(data.x, data.ids, data.router_weights)
+        layer.destroy()
+        assert layer._workspace is None
+        assert workspace._closed and workspace._export is None and not workspace._opened
+        layer.destroy()
+    finally:
+        layer.destroy()
+
+
+@pytest.mark.parametrize(
+    "tile,gather", [([8, 128], False), ([32, 128], True), ([128, 128], False)]
+)
+def test_fixed_fc1_prefix(group, tile, gather):
+    data, weights = _fixture(5, ReLU2(), 512)
+    plan = {
+        "version": 1,
+        "kind": "tp",
+        "fc1": {"tile": tile, "gather": gather},
+        "fc2": {"bm": 16, "release_columns": 512},
+    }
+    cfg = Sm12xMoETpConfig(
+        4, 512, 256, 2, 8, activation=ReLU2(), output_layout="sharded", plan=plan
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(5, with_shared=False)
+        actual = layer.forward(data.x, data.ids, data.router_weights)
+        _check(layer, data, actual, None)
+        if not gather:
+            bucket = layer._make_bucket(5, plan)
+            q_ref, sf_ref, _ = fake_quant(data.x, data.g0)
+            linear_sf = torch.zeros_like(bucket.sf0)
+            rows = bucket.meta.dst_rows.reshape(-1)
+            sf_rows = bucket.meta.scale_dst_rows.reshape(-1)
+            for pair in range(data.ids.numel()):
+                assert torch.equal(bucket.q0[int(rows[pair])], q_ref[pair // data.topk])
+                linear_sf[int(sf_rows[pair])] = sf_ref[pair // data.topk]
+            assert torch.equal(bucket.sf0, pack_sf(linear_sf))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = layer.forward(data.x, data.ids, data.router_weights)
+        graph.replay()
+        torch.cuda.synchronize()
+        _check(layer, data, actual, None)
+
+
+def test_constructor_rank_mismatch(group):
+    data, weights = _fixture(1, ReLU2(), 512)
+    cfg = Sm12xMoETpConfig(
+        4,
+        512,
+        256,
+        2,
+        8,
+        activation=ReLU2(),
+        input_layout="sharded" if dist.get_rank(group) == 0 else "replicated",
+    )
+    with pytest.raises(ValueError, match="identical collective arguments"):
+        Sm12xMoETpLayer(group, cfg, weights)
+
+
+def test_routed_q0_k_tail(group):
+    data, weights = _fixture(1, ReLU2(), 2176)
+    plan = {
+        "version": 1,
+        "kind": "tp",
+        "fc1": {"tile": [128, 128], "gather": False},
+        "fc2": {"bm": 16, "release_columns": 512},
+    }
+    cfg = Sm12xMoETpConfig(
+        4, 2176, 256, 2, 8, activation=ReLU2(), output_layout="sharded", plan=plan
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(1, with_shared=False)
+        _check(layer, data, layer.forward(data.x, data.ids, data.router_weights), None)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = layer.forward(data.x, data.ids, data.router_weights)
+        graph.replay()
+        torch.cuda.synchronize()
+        _check(layer, data, actual, None)
+
+
+def test_explicit_device_and_cross_stream_inputs(group):
+    data, weights = _fixture(3, ReLU2(), 512)
+    device = data.x.device
+    cfg = Sm12xMoETpConfig(4, 512, 256, 2, 8, activation=ReLU2())
+    torch.cuda.set_device(0)
+    try:
+        invalid = object() if dist.get_rank(group) == 1 else cfg
+        with pytest.raises(ValueError, match="validating construction"):
+            Sm12xMoETpLayer(group, invalid, weights, device=device)
+        with Sm12xMoETpLayer(group, cfg, weights, device=device) as layer:
+            layer.warmup(3, with_shared=False)
+            with torch.cuda.device(device):
+                origin = torch.cuda.Stream(device=device)
+                with torch.cuda.stream(origin):
+                    inputs = tuple(
+                        t.clone() for t in (data.x, data.ids, data.router_weights)
+                    )
+                torch.cuda.current_stream(device).wait_stream(origin)
+                torch.cuda._sleep(2000000)
+            actual = layer.forward(*inputs)
+            del inputs
+            with torch.cuda.device(device), torch.cuda.stream(origin):
+                garbage = [
+                    torch.empty_like(t).fill_(0)
+                    for t in (data.x, data.ids, data.router_weights)
+                ]
+            torch.cuda.synchronize(device)
+            _check(layer, data, actual, None)
+            del garbage
+            assert torch.cuda.current_device() == 0
+    finally:
+        torch.cuda.set_device(device)
+
+
+def test_constructor_partial_open_rollback(group, monkeypatch):
+    from flashinfer.experimental.sm12x_moe_tp.kernels.fc2_tp_fusion import cudart
+
+    data, weights = _fixture(1, ReLU2(), 512)
+    cfg = Sm12xMoETpConfig(4, 512, 256, 2, 8, activation=ReLU2())
+    original, called = cudart.cudaIpcOpenMemHandle, False
+
+    def fail_once(handle):
+        nonlocal called
+        if dist.get_rank(group) == 0 and not called:
+            called = True
+            raise RuntimeError("injected peer mapping failure")
+        return original(handle)
+
+    monkeypatch.setattr(cudart, "cudaIpcOpenMemHandle", fail_once)
+    with pytest.raises(ValueError, match="binding IPC mappings"):
+        Sm12xMoETpLayer(group, cfg, weights)
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(1, with_shared=False)
+        _check(layer, data, layer.forward(data.x, data.ids, data.router_weights), None)
+
+
+def test_rs_nonzero_credit_witness(group, compiled_probes):
+    from cuda.bindings import driver as cuda
+    from flashinfer.experimental.sm12x_moe_tp.kernels.fc2_tp_fusion import (
+        Nvfp4Fc2TpFusionWorkspace,
+    )
+
+    world, rank = dist.get_world_size(group), dist.get_rank(group)
+    device = torch.device("cuda", torch.cuda.current_device())
+    tokens, hidden, packs = world * 2, 128, world * 32
+    cfg = Sm12xMoETpConfig(4, hidden, 128, 1, tokens, output_layout="sharded")
+    workspace = Nvfp4Fc2TpFusionWorkspace(
+        group, cfg, device, collective="reduce_scatter"
+    )
+    try:
+        routed = torch.full(
+            (tokens, hidden), 2 * (rank + 1), dtype=torch.bfloat16, device=device
+        )
+        shared = torch.full_like(routed, rank + 1)
+        trace = torch.empty(packs, dtype=torch.int32, device=device)
+        local = workspace._local_ipc.view(2, world, packs, 4)
+        inputs = tuple(
+            from_dlpack(t, assumed_align=16).mark_layout_dynamic()
+            for t in (routed, shared, workspace.output, workspace.peer_ptrs, trace)
+        )
+        args = (
+            *inputs,
+            cutlass.Int32(rank),
+            cutlass.Int64(packs),
+            cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        )
+        functions = {
+            key: cute.compile(_CreditProbe(world, phase, unsafe=unsafe), *args)
+            for key, phase, unsafe in (
+                ("push", "push", False),
+                ("reduce", "reduce", False),
+                ("unsafe", "push", True),
+            )
+        }
+        compiled_probes.extend(functions.values())
+
+        def seed():
+            local.zero_()
+            for source in range(world):
+                old = (
+                    torch.full(
+                        (tokens, hidden),
+                        (source + 1) / 8,
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                    .view(torch.int32)
+                    .reshape(packs, 4)
+                )
+                local[0, source, rank * 32 : (rank + 1) * 32].copy_(
+                    old[rank * 32 : (rank + 1) * 32]
+                )
+            trace.fill_(-1)
+            dist.barrier(group=group)
+
+        remote = torch.arange(packs, device=device) // 32 != rank
+        seed()
+        before = local.clone()
+        functions["push"](*args)
+        torch.cuda.synchronize()
+        assert bool((trace[remote] == 0).all()), "busy remote Push must be rejected"
+        for source in range(world):
+            if source != rank:
+                assert torch.equal(local[0, source], before[0, source])
+        dist.barrier(group=group)
+        functions["reduce"](*args)
+        torch.cuda.synchronize()
+        assert bool((trace[:32] == 1).all()), (
+            "Reduce must advance despite pending remote Push"
+        )
+        values = [
+            torch.full_like(
+                workspace.output,
+                3 * (source + 1) if source == rank else (source + 1) / 8,
+            )
+            for source in range(world)
+        ]
+        expected = values[0]
+        for value in values[1:]:
+            expected = (expected + value).bfloat16()
+        assert torch.equal(workspace.output, expected)
+        dist.barrier(group=group)
+        functions["push"](*args)
+        torch.cuda.synchronize()
+        assert bool((trace == 1).all()), "cleared credit must permit retry"
+        dist.barrier(group=group)
+        seed()
+        functions["unsafe"](*args)
+        torch.cuda.synchronize()
+        with pytest.raises(AssertionError, match="busy remote Push"):
+            assert bool((trace[remote] == 0).all()), "busy remote Push must be rejected"
+        dist.barrier(group=group)
+    finally:
+        workspace.destroy()
+
+
+def test_large_single_band_metadata(group, compiled_probes):
+    from cuda.bindings import driver as cuda
+
+    output = torch.empty(4, dtype=torch.int32, device="cuda")
+    tensor = from_dlpack(output, assumed_align=16).mark_layout_dynamic()
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    args = (tensor, cutlass.Int32(2**24), stream)
+    function = cute.compile(_BandIndexProbe(dist.get_world_size(group)), *args)
+    compiled_probes.append(function)
+    for rows in (1, 2**24):
+        function(tensor, cutlass.Int32(rows), stream)
+        assert output[:3].cpu().tolist() == [rows * 16 - 1, rows * 16 - 1, 0]
+
+
+@pytest.mark.parametrize("layout", ["replicated", "sharded"])
+def test_prepare_only_gaps_and_token_changes(group, layout):
+    data, weights = _fixture(8, ReLU2())
+    smaller = SimpleNamespace(
+        x=data.x[:4],
+        ids=data.ids[:4],
+        router_weights=data.router_weights[:4],
+        reference=data.reference[:4],
+        h=data.h,
+    )
+    plan = {
+        "version": 1,
+        "kind": "tp",
+        "fc1": {"tile": list(data.fc1_tile[:2]), "gather": data.gather},
+        "fc2": {"bm": 8, "release_columns": 512},
+    }
+    cfg = Sm12xMoETpConfig(
+        4,
+        data.h,
+        256,
+        2,
+        8,
+        activation=ReLU2(),
+        output_layout=layout,
+        plan=plan,
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        for tokens in (8, 4):
+            layer.warmup(tokens, with_shared=False)
+        bucket = layer._make_bucket(4, plan)
+
+        def prepare_only():
+            layer._prefix(smaller.x, smaller.ids, smaller.router_weights, bucket, plan)
+
+        for gap in (1, 2):
+            actual = layer.forward(data.x, data.ids, data.router_weights)
+            _check(layer, data, actual, None)
+            before = layer._workspace.epoch.cpu().tolist()
+            for _prepare in range(gap):
+                prepare_only()
+            prepared = layer._workspace.epoch.cpu().tolist()
+            assert prepared[0] == before[0] + gap
+            assert prepared[2] == before[2]
+            assert prepared[3] == before[2] + 1
+            actual = layer.forward(smaller.x, smaller.ids, smaller.router_weights)
+            _check(layer, smaller, actual, None)
+            assert layer._workspace.epoch.cpu().tolist()[2] == before[2] + 1
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                layer.forward(data.x, data.ids, data.router_weights)
+                for _prepare in range(gap):
+                    prepare_only()
+                actual = layer.forward(smaller.x, smaller.ids, smaller.router_weights)
+            for _iteration in range(3):
+                before = layer._workspace.epoch.cpu().tolist()
+                graph.replay()
+                torch.cuda.synchronize()
+                _check(layer, smaller, actual, None)
+                after = layer._workspace.epoch.cpu().tolist()
+                assert after[0] == before[0] + gap + 2
+                assert after[2] == after[3] == before[2] + 2
+
+
+def test_forward_requires_explicit_warmup(group, monkeypatch):
+    data, weights = _fixture(8, ReLU2(), 512)
+    cfg = Sm12xMoETpConfig(4, 512, 256, 2, 8, activation=ReLU2())
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("forward must not enter host collective preparation")
+
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        before = layer._workspace.epoch.cpu().clone()
+        with monkeypatch.context() as patch:
+            patch.setattr(layer, "warmup", unexpected)
+            patch.setattr(layer, "_joint", unexpected)
+            with pytest.raises(RuntimeError, match="warmup or tune this token count"):
+                layer.forward(data.x, data.ids, data.router_weights)
+        assert torch.equal(layer._workspace.epoch.cpu(), before)
+
+        layer.warmup(8, with_shared=False)
+        before = layer._workspace.epoch.cpu().clone()
+        inputs = data.x[:4], data.ids[:4], data.router_weights[:4]
+        with monkeypatch.context() as patch:
+            patch.setattr(layer, "warmup", unexpected)
+            patch.setattr(layer, "_joint", unexpected)
+            with pytest.raises(RuntimeError, match="warmup or tune this token count"):
+                layer.forward(*inputs)
+            graph = torch.cuda.CUDAGraph()
+            with (
+                torch.cuda.graph(graph),
+                pytest.raises(RuntimeError, match="warmup or tune this token count"),
+            ):
+                layer.forward(*inputs)
+        assert torch.equal(layer._workspace.epoch.cpu(), before)
+        _check(layer, data, layer.forward(data.x, data.ids, data.router_weights), None)
+
+
+@pytest.mark.parametrize(
+    "layout,width", itertools.product(("replicated", "sharded"), (512, 1024, 2048))
+)
+def test_bm16_power_two_tactics(group, layout, width):
+    data, weights = _fixture(8, ReLU2())
+    plan = {
+        "version": 1,
+        "kind": "tp",
+        "fc1": {"tile": list(data.fc1_tile[:2]), "gather": data.gather},
+        "fc2": {"bm": 16, "release_columns": width},
+    }
+    cfg = Sm12xMoETpConfig(
+        4, data.h, 256, 2, 8, activation=ReLU2(), output_layout=layout, plan=plan
+    )
+    with Sm12xMoETpLayer(group, cfg, weights) as layer:
+        layer.warmup(8, with_shared=False)
+        actual = layer.forward(data.x, data.ids, data.router_weights)
+        _check(layer, data, actual, None)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            actual = layer.forward(data.x, data.ids, data.router_weights)
+        for _iteration in range(2):
+            graph.replay()
+            torch.cuda.synchronize()
+            _check(layer, data, actual, None)
