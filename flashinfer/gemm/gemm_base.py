@@ -89,7 +89,7 @@ from .gemm_mm_fp4_cute_dsl import (
     _mxfp8_blockscaled_kernel_disk_name,
     _mxfp8_sm107_kernel_disk_name,
     _mm_fp4_cache_key,
-    make_mm_fp4_sm100_kernel,
+    make_mm_fp4_kernel,
     mm_fp4_l2_policy,
     _mm_mxfp8_cache_key,
     _mm_mxfp8_use_clc_scheduler,
@@ -11367,6 +11367,41 @@ def _select_sm100_mm_fp4_splitk_tactic(
     return (tile, (1, 1), True, False, _SM100_SPLITK_KERNEL_TYPE, split_k_slices)
 
 
+def _select_mm_fp4_cute_dsl_untuned_tactic(
+    m, n, real_k, sm_count, sm_minor, out_contiguous, use_nvfp4, use_sm107_kernel
+):
+    """The tactic mm_fp4(backend="cute-dsl") runs untuned.
+
+    ``use_sm107_kernel``: the SM107 kernel is available (SM107 with a CuTe DSL
+    that supports it).
+    """
+    sf_vec_size = 16 if use_nvfp4 else 32
+    low_m = (
+        _select_sm100_mm_fp4_splitk_tactic(
+            m, n, real_k, sm_count, out_contiguous, sm_minor
+        )
+        if use_nvfp4
+        else None
+    )
+    # A split-K grid cannot shrink, so drop the pick if it overflows the SM
+    # budget; the persistent kernels below honour it.
+    if (
+        low_m is not None
+        and low_m[4] == _SM100_SPLITK_KERNEL_TYPE
+        and not _split_k_fits_sm_budget(m, n, low_m[0], low_m[5])
+    ):
+        low_m = None
+    if use_sm107_kernel:
+        # Take the SM100 split-K kernel's picks: low-M, large-weight shapes
+        # otherwise leave most SMs idle.
+        if low_m is not None and low_m[4] == _SM100_SPLITK_KERNEL_TYPE:
+            return low_m
+        return _select_sm107_mm_fp4_cute_dsl_tactic(m, n, real_k, sm_count, sf_vec_size)
+    return low_m or _select_sm100_mm_fp4_cute_dsl_tactic(
+        m, n, real_k, sm_count, sf_vec_size
+    )
+
+
 @functools.lru_cache(maxsize=64)
 def _cute_dsl_gemm_fp4_runner(
     sm_major: int,
@@ -11413,6 +11448,11 @@ def _cute_dsl_gemm_fp4_runner(
             Sm103Kernel = Sm103BlockScaledPersistentDenseGemmKernel
         except ImportError:
             pass
+    # The SM103 kernel's non-TMA epilogue needs CopyStgOp, which public CuTe
+    # DSL releases lack.
+    sm103_tma_store_options = (
+        (True, False) if hasattr(cutlass.cute.nvgpu, "CopyStgOp") else (True,)
+    )
 
     Sm107Kernel = None
     if sm_version == 107:
@@ -11555,7 +11595,7 @@ def _cute_dsl_gemm_fp4_runner(
                                 c_major = "n"
                                 kernel_m, kernel_n = m, n
 
-                            for use_tma_store in (True, False):
+                            for use_tma_store in sm103_tma_store_options:
                                 if not Sm103Kernel.can_implement(
                                     ab_dtype,
                                     sf_dtype,
@@ -11737,32 +11777,15 @@ def _cute_dsl_gemm_fp4_runner(
             # decode lives.
             # trtllm_fp4_block_scale_moe, which this path does not touch.
             def untuned_tactic():
-                sm_count = get_device_sm_count(a.device)
-                low_m = (
-                    _select_sm100_mm_fp4_splitk_tactic(
-                        m, n, real_k, sm_count, out.is_contiguous(), sm_minor
-                    )
-                    if use_nvfp4
-                    else None
-                )
-                # A split-K grid cannot shrink, so drop the pick if it overflows
-                # the SM budget; the persistent kernels below honour it.
-                if (
-                    low_m is not None
-                    and low_m[4] == _SM100_SPLITK_KERNEL_TYPE
-                    and not _split_k_fits_sm_budget(m, n, low_m[0], low_m[5])
-                ):
-                    low_m = None
-                if sm_version == 107 and Sm107Kernel is not None:
-                    # Take the SM100 split-K kernel's picks: low-M, large-weight shapes
-                    # otherwise leave most SMs idle.
-                    if low_m is not None and low_m[4] == _SM100_SPLITK_KERNEL_TYPE:
-                        return low_m
-                    return _select_sm107_mm_fp4_cute_dsl_tactic(
-                        m, n, real_k, sm_count, sf_vec_size
-                    )
-                return low_m or _select_sm100_mm_fp4_cute_dsl_tactic(
-                    m, n, real_k, sm_count, sf_vec_size
+                return _select_mm_fp4_cute_dsl_untuned_tactic(
+                    m,
+                    n,
+                    real_k,
+                    get_device_sm_count(a.device),
+                    sm_minor,
+                    out.is_contiguous(),
+                    use_nvfp4,
+                    sm_version == 107 and Sm107Kernel is not None,
                 )
 
             if tactic is None or tactic == -1:
@@ -11853,33 +11876,20 @@ def _cute_dsl_gemm_fp4_runner(
                     or not _SplitKKernel.supports_mma_tiler_for_m(mma_tiler_mn, m)
                 ):
                     raise ValueError(f"Invalid FP4 split-K tactic: {tactic}")
-                make_kernel = lambda: make_mm_fp4_sm100_kernel(cache_key)
+                make_kernel = lambda: make_mm_fp4_kernel(cache_key)
             elif kernel_type == "sm107" and Sm107Kernel is not None:
                 if alpha_mode is not None:
                     raise ValueError(
                         "The SM107 FP4 CuTe-DSL kernel has no per-token alpha epilogue."
                     )
-                sm107_params = use_tma_store  # repurposed: (inst_m, inst_n, inst_k, tiler_k, prefetch_dist)
-                make_kernel = lambda: Sm107Kernel(
-                    sf_vec_size,
-                    (sm107_params[0], sm107_params[1], sm107_params[2]),
-                    (mma_tiler_mn[0], mma_tiler_mn[1], sm107_params[3]),
-                    cluster_shape_mn,
-                    prefetch_dist=sm107_params[4],
-                )
+                make_kernel = lambda: make_mm_fp4_kernel(cache_key)
             elif kernel_type == "sm103" and Sm103Kernel is not None:
                 if alpha_mode is not None:
                     raise ValueError(
                         "The SM103 3xFP4 CuTe-DSL kernel has no per-token alpha "
                         "epilogue."
                     )
-                make_kernel = lambda: Sm103Kernel(
-                    sf_vec_size,
-                    mma_tiler_mn,
-                    cluster_shape_mn,
-                    use_tma_store,
-                    enable_pdl,
-                )
+                make_kernel = lambda: make_mm_fp4_kernel(cache_key)
             else:
                 # use_tma_store slot: None (K tile 256) or _SM100_DEEP_K_INST
                 # (K tile 512, narrow N tiles only).
@@ -11889,12 +11899,10 @@ def _cute_dsl_gemm_fp4_runner(
                     or real_k % _SM100_DEEP_K_TILE != 0
                 ):
                     raise ValueError(f"Invalid FP4 SM100 tactic: {tactic}")
-                make_kernel = lambda: make_mm_fp4_sm100_kernel(cache_key)
+                make_kernel = lambda: make_mm_fp4_kernel(cache_key)
 
-            # SM100 kernels take the occupancy at launch (one object per
-            # tactic for every SKU, shippable in jit-cache); the SM103 / SM107
-            # kernels keep it compile-time.
-            dynamic_occupancy = kernel_type in ("sm100", _SM100_SPLITK_KERNEL_TYPE)
+            # The occupancy is a launch argument, so one object per tactic
+            # serves every SKU and jit-cache providers can ship it.
             compiled_gemm, max_active_clusters = _compile_block_scaled_gemm(
                 _CUTE_DSL_MM_FP4_KERNEL_CACHE,
                 cache_key,
@@ -11913,7 +11921,7 @@ def _cute_dsl_gemm_fp4_runner(
                 cache_module_name="mm_fp4",
                 device_index=get_device_index(a.device),
                 per_token_alpha=alpha_mode,
-                dynamic_max_active_clusters=dynamic_occupancy,
+                dynamic_max_active_clusters=True,
             )
 
             alpha_for_launch = (
@@ -11940,7 +11948,7 @@ def _cute_dsl_gemm_fp4_runner(
                 kernel_a_sf.data_ptr(),
                 kernel_b_sf.data_ptr(),
                 alpha_for_launch,
-                *((max_active_clusters,) if dynamic_occupancy else ()),
+                max_active_clusters,
             )
             return out
 
