@@ -313,6 +313,7 @@ def _mxfp8_sm107_kernel_disk_name(cache_key, batch_size, max_active_clusters):
 
 def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
     """Source files whose content invalidates the on-disk SM107 mm_mxfp8 kernels."""
+    from ..quantization import quantization_cute_dsl_utils
     from . import gemm_base
     from .kernels import (
         dense_blockscaled_gemm_sm100,
@@ -323,6 +324,9 @@ def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
     )
 
     # Include the SM100 base, epilogue helpers, and SM107 MMA K constants.
+    # epilogue_utils traced-imports the UE8M0 device helpers from
+    # quantization_cute_dsl_utils for the MXFP8-output epilogue, so that
+    # module must invalidate the cache too.
     return (
         __file__,
         dense_blockscaled_gemm_sm107.__file__,
@@ -331,6 +335,7 @@ def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
         epilogue_utils.__file__,
         kernel_utils.__file__,
         gemm_base.__file__,
+        quantization_cute_dsl_utils.__file__,
     )
 
 
