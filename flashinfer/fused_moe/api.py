@@ -3867,9 +3867,13 @@ class ColonelsBf16Config:
     Empty ``tactics`` searches the complete configuration catalogue. Pass entries
     from ``get_colonels_tactics(...)`` to restrict the search explicitly.
     The default search includes GEMV only for batches of at most 16 tokens.
-    Prepare weights on the target device: SM103 uses K64-blocked storage for all
-    activations; SM90 retains row-major storage. On SM103, narrow GEMV-only widths
-    use the largest divisor of 64 that divides the width.
+    On SM103, FromLogits accepts BF16 or FP32 logits for unscaled, unbiased
+    Renormalize and RenormalizeNaive, and for MiniMax2 and single-group DeepSeekV3
+    with a correction bias and optional route scale. All experts must be local,
+    with no expert map or fused shared experts.
+    Prepare weights on the target device. SM103 blocks weights in groups of 64
+    columns. Down projections whose intermediate width is not a multiple of 64
+    use row-major storage for GEMV. SM90 retains row-major storage throughout.
     """
 
     tactics: Tuple[ColonelsTactic, ...] = ()
@@ -3877,6 +3881,16 @@ class ColonelsBf16Config:
     @classmethod
     def supported(cls, arch: int) -> bool:
         return arch in (90, 103)
+
+    @staticmethod
+    def supports_logits(arch: int, method: RoutingMethodType) -> bool:
+        """Whether this GPU supports local, ungrouped routing for the method."""
+        return arch == 103 and method in (
+            RoutingMethodType.DeepSeekV3,
+            RoutingMethodType.MiniMax2,
+            RoutingMethodType.Renormalize,
+            RoutingMethodType.RenormalizeNaive,
+        )
 
     def __post_init__(self) -> None:
         if not isinstance(self.tactics, tuple) or any(
@@ -5802,7 +5816,7 @@ class MoEActivationPack:
       itself per ``RoutingConfig.method``.  ``topk_ids`` / ``topk_weights`` stay ``None`` — the
       runner allocates internal kernel-filled buffers, and the routing result is not surfaced
       back through the pack (routing replay is a separate, future capability). TRTLLM FP4,
-      BF16, block-FP8, per-tensor-FP8, and MxInt4 runners support this mode;
+      BF16, block-FP8, per-tensor-FP8, MxInt4 and SM103 Colonels BF16 support this mode.
       ``MoELayer`` dispatches a logits pack only to capable backends (see each runner's
       ``supported_routing_modes``).
 
@@ -5845,7 +5859,7 @@ class MoEActivationPack:
     # Optional contiguous, 16-byte aligned [M, H] bfloat16 buffer on the
     # device of the activations (disjoint from the pack's input tensors), for
     # the finalized output.
-    # Runners that write it in place (Prims-TS, batch-invariant) write it here
+    # Runners that write it in place (Prims-TS, batch-invariant, Colonels) write it here
     # and return it; the others allocate their own. Callers use the returned tensor.
     output: Optional[Tensor] = field(default=None, kw_only=True)
     # Whether the output rows of tokens without a local expert (no top-k id in

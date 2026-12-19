@@ -828,6 +828,33 @@ class MoERunner(TunableRunner):
                 "MoEActivationPack.per_token_scale."
             )
 
+    def _prepare_bf16_output(
+        self, act: MoEActivationPack, hidden_size: int
+    ) -> torch.Tensor:
+        """Use the caller's finalized output or allocate the runner's output slot."""
+        x = act.hidden_states_q
+        if not self.config.finalize.do_finalize:
+            return x.new_empty((act.num_tokens, 0), dtype=torch.bfloat16)
+        shape = (act.num_tokens, hidden_size)
+        output = act.output
+        if output is None:
+            return x.new_empty(shape, dtype=torch.bfloat16)
+        if (
+            output.dtype != torch.bfloat16
+            or output.shape != shape
+            or not output.is_contiguous()
+            or output.device != x.device
+            or output.data_ptr() % 16 != 0
+        ):
+            raise ValueError(
+                f"{type(self).__name__} output must be a contiguous, 16-byte "
+                f"aligned bfloat16 [{act.num_tokens}, {hidden_size}] tensor on "
+                f"{x.device}, got {output.dtype} "
+                f"{tuple(output.shape)} on {output.device} at "
+                f"{output.data_ptr():#x}."
+            )
+        return output
+
     def _assert_expert_parallelism_supported(self) -> None:
         """Reject EP shards for backends that cannot compute a local expert subset."""
         if self.supports_expert_parallelism:
@@ -8613,7 +8640,6 @@ class PrimsTsRunner(_TrtllmRunnerBase):
         _validate_prepared_activation_params(
             v, self.config.activation, type(self).__name__
         )
-        num_tokens = act.hidden_states_q.shape[0]
         is_nvfp4 = pair == (QuantFormat.NVFP4, QuantFormat.NVFP4)
         is_fp4 = pair[0] in (QuantFormat.NVFP4, QuantFormat.MXFP4)
         is_fp8_block = pair in (
@@ -8669,30 +8695,7 @@ class PrimsTsRunner(_TrtllmRunnerBase):
 
         routing_logits, routing_bias, topk_ids, expert_weights = self._pack_routing(act)
 
-        output = act.output if self.config.finalize.do_finalize else None
-        if output is None:
-            output = act.hidden_states_q.new_empty(
-                (
-                    num_tokens,
-                    hidden_size if self.config.finalize.do_finalize else 0,
-                ),
-                dtype=torch.bfloat16,
-            )
-        elif (
-            output.dtype != torch.bfloat16
-            or tuple(output.shape) != (num_tokens, hidden_size)
-            or not output.is_contiguous()
-            or output.device != act.hidden_states_q.device
-            # The finalize kernels store 16-byte vectors.
-            or output.data_ptr() % 16 != 0
-        ):
-            raise ValueError(
-                f"{type(self).__name__} output must be a contiguous, 16-byte "
-                f"aligned bfloat16 [{num_tokens}, {hidden_size}] tensor on "
-                f"{act.hidden_states_q.device}, got {output.dtype} "
-                f"{tuple(output.shape)} on {output.device} at "
-                f"{output.data_ptr():#x}."
-            )
+        output = self._prepare_bf16_output(act, hidden_size)
         moe_inputs = MoeRunnerInputs(
             output=output,
             routing_logits=routing_logits,

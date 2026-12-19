@@ -61,16 +61,15 @@ def gen_colonels_module(variant, parameters, activation, arch):
 
 def gen_colonels_aot_modules(arch):
     """Prebuild the complete configuration catalogue for the architecture."""
+    from ..fused_moe.api import ClampedReLU2, ReLU2, SwiGLU
+    from ..fused_moe.backends.colonels.activations import activation_kind
     from ..fused_moe.backends.colonels.tactics import get_colonels_tactics
 
     modules = {}
     for fp8 in (False, True) if arch == 90 else (False,):
-        for tactic in get_colonels_tactics(arch, fp8=fp8):
-            for activation in (0,) if fp8 else (0, 1, 2):
-                spec = gen_colonels_module(
-                    tactic.variant, tactic.compilation_parameters(), activation, arch
-                )
-                modules[
-                    (tactic.variant, tactic.compilation_parameters(), activation)
-                ] = spec
+        for activation in (SwiGLU(),) if fp8 else (SwiGLU(), ReLU2(), ClampedReLU2()):
+            kind = activation_kind(activation)
+            for tactic in get_colonels_tactics(arch, fp8=fp8, activation=activation):
+                key = (tactic.variant, tactic.compilation_parameters(), kind)
+                modules[key] = gen_colonels_module(*key, arch)
     return list(modules.values())

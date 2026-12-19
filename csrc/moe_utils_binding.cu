@@ -27,7 +27,7 @@
 
 #include <limits>
 
-#include "flashinfer/trtllm/fused_moe/RoutingKernel.h"
+#include "flashinfer/trtllm/fused_moe/RoutingCustomPolicy.cuh"
 #include "tensorrt_llm/kernels/cuteDslKernels/moeUtils.h"
 #include "tvm_ffi_utils.h"
 
@@ -461,3 +461,94 @@ void moe_sort(
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(flashinfer_moe_sort, moe_sort);
+
+// Renormalized top-k and the padded expanded-token map consumed by Colonels.
+// The ordinary TRT-LLM finalizer uses a different inverse map.
+void moe_sort_from_logits(TensorView logits, TensorView weights, TensorView packed,
+                          ffi::Optional<TensorView> ids, TensorView histogram, TensorView sorted,
+                          TensorView experts, TensorView limits, TensorView padded_count,
+                          TensorView tile_count, int64_t tile_size, int64_t stream_ptr,
+                          ffi::Optional<TensorView> routing_bias, double route_scale,
+                          ffi::Optional<bool> enable_pdl) {
+  using namespace moe::dev::routing;
+  using Dtype = batchedGemm::trtllm::gen::Dtype;
+  CHECK_INPUT(logits);
+  CHECK_INPUT(weights);
+  TVM_FFI_ICHECK_EQ(logits.ndim(), 2);
+  TVM_FFI_ICHECK_EQ(weights.ndim(), 2);
+  TVM_FFI_ICHECK(logits.dtype() == dl_bfloat16 || logits.dtype() == dl_float32);
+  TVM_FFI_ICHECK_EQ(weights.dtype(), dl_bfloat16);
+  TVM_FFI_ICHECK_EQ(weights.device().device_id, logits.device().device_id);
+  for (auto buffer : {packed, histogram, sorted, experts, limits, padded_count, tile_count}) {
+    CHECK_INPUT(buffer);
+    TVM_FFI_ICHECK_EQ(buffer.dtype(), dl_int32);
+    TVM_FFI_ICHECK_EQ(buffer.device().device_id, logits.device().device_id);
+  }
+  auto const m = logits.size(0), e = logits.size(1), k = weights.size(1);
+  TVM_FFI_ICHECK(m > 0 && m <= INT32_MAX && e > 0 && e <= 2048);
+  TVM_FFI_ICHECK(k > 0 && k <= 32 && k <= e && weights.size(0) == m);
+  TVM_FFI_ICHECK(tile_size > 0 && tile_size <= 256 && (tile_size & (tile_size - 1)) == 0);
+  auto const tiles = std::min(m * k, (m * k + (tile_size - 1) * e) / tile_size);
+  TVM_FFI_ICHECK_LE(tiles * tile_size, INT32_MAX);
+  TVM_FFI_ICHECK_GE(sorted.numel(), tiles * tile_size);
+  TVM_FFI_ICHECK_GE(experts.numel(), tiles);
+  TVM_FFI_ICHECK_GE(limits.numel(), tiles);
+  TVM_FFI_ICHECK_GE(packed.numel(), m * k);
+  TVM_FFI_ICHECK_GE(histogram.numel(), std::max<int64_t>(512, 2 * e));
+  TVM_FFI_ICHECK_EQ(padded_count.numel(), 1);
+  TVM_FFI_ICHECK_EQ(tile_count.numel(), 1);
+
+  routingCustom::Data data{};
+  data.mDtypeInput = logits.dtype() == dl_float32 ? Dtype::Fp32 : Dtype::Bfloat16;
+  data.mDtypeOutput = Dtype::Bfloat16;
+  if (routing_bias.has_value()) {
+    // Single-group DeepSeekV3 ranks with the bias but weights the unbiased sigmoid.
+    auto bias = routing_bias.value();
+    CHECK_INPUT(bias);
+    TVM_FFI_ICHECK_EQ(bias.device().device_id, logits.device().device_id);
+    TVM_FFI_ICHECK_EQ(bias.ndim(), 1);
+    TVM_FFI_ICHECK_EQ(bias.size(0), e);
+    TVM_FFI_ICHECK(bias.dtype() == dl_bfloat16 || bias.dtype() == dl_float32);
+    data.mPreprocessType = RoutingPreprocessType::SigmoidBias;
+    data.mPostprocessType = RoutingPostprocessType::ScaledSumNormalize;
+    data.mPtrRoutingBias = bias.data_ptr();
+    data.mDtypeBias = bias.dtype() == dl_float32 ? Dtype::Fp32 : Dtype::Bfloat16;
+    data.mRouteScale = route_scale;
+    data.mSumEpsilon = 1e-20f;
+  } else {
+    data.mPreprocessType = RoutingPreprocessType::None;
+    data.mPostprocessType = RoutingPostprocessType::Softmax;
+  }
+  if (ids.has_value()) {
+    auto replay = ids.value();
+    CHECK_INPUT(replay);
+    TVM_FFI_ICHECK_EQ(replay.device().device_id, logits.device().device_id);
+    TVM_FFI_ICHECK_EQ(replay.dtype(), dl_int16);
+    TVM_FFI_ICHECK_EQ(replay.numel(), m * k);
+    data.mPtrRoutingReplayOut = static_cast<int16_t*>(replay.data_ptr());
+  }
+  // Overlap the router prologue with the gate GEMM. Larger batches use a
+  // multi-kernel routing pipeline where PDL can slow down prefill.
+  data.mUsePdl = enable_pdl.value_or(m <= routingCustom::MaxNumTokensSingleClusterScores);
+  data.mPtrScores = logits.data_ptr();
+  data.mPtrTopKWeights = weights.data_ptr();
+  data.mPtrTopKPacked = packed.data_ptr();
+  data.mPtrExpertCounts = static_cast<int32_t*>(histogram.data_ptr());
+  if (!ids.has_value()) {
+    data.mPtrPermutedIdxToExpandedIdx = static_cast<int32_t*>(sorted.data_ptr());
+    data.mFillExpandedIdxPadding = true;
+    data.mExpandedIdxPadding = m * k;
+  }
+  data.mPtrCtaIdxXyToBatchIdx = static_cast<int32_t*>(experts.data_ptr());
+  data.mPtrCtaIdxXyToMnLimit = static_cast<int32_t*>(limits.data_ptr());
+  data.mPtrPermutedIdxSize = static_cast<int32_t*>(padded_count.data_ptr());
+  data.mPtrNumNonExitingCtas = static_cast<int32_t*>(tile_count.data_ptr());
+  data.mNumTokens = m;
+  data.mNumExperts = data.mNumLocalExperts = e;
+  data.mTopK = data.mTotalExpertsPerToken = k;
+  data.mTileTokensDim = tile_size;
+  data.mPaddingLog2 = computeLog2(tile_size);
+  routingCustom::run(data, reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(flashinfer_moe_sort_from_logits, moe_sort_from_logits);
