@@ -415,7 +415,8 @@ __global__ void AppendPagedKVCacheDecodeKernel(paged_kv_t<DType, IdType> paged_k
  * \param batch_indices The batch indices of elements to be appended
  * \param positions The positions of elements to be appended
  */
-template <uint32_t head_dim, uint32_t vec_size, typename DType, typename IdType>
+template <uint32_t head_dim, uint32_t vec_size, typename DType, typename IdType,
+          bool direct = false>
 __global__ void AppendPagedKVCacheKernel(paged_kv_t<DType, IdType> paged_kv,
                                          DType* __restrict__ append_key,
                                          DType* __restrict__ append_value,
@@ -424,10 +425,10 @@ __global__ void AppendPagedKVCacheKernel(paged_kv_t<DType, IdType> paged_kv,
                                          size_t append_k_stride_n, size_t append_k_stride_h,
                                          size_t append_v_stride_n, size_t append_v_stride_h) {
   uint32_t tx = threadIdx.x, ty = threadIdx.y;
-  uint32_t num_heads = paged_kv.num_heads;
-  uint32_t head_idx = ty;
-  uint32_t cta_id = blockIdx.x;
-  uint32_t num_ctas = gridDim.x;
+  const uint32_t head_idx = direct ? blockIdx.y * blockDim.y + ty : ty;
+  if (direct && head_idx >= paged_kv.num_heads) return;
+  const uint32_t cta_id = direct ? blockIdx.x * blockDim.z + threadIdx.z : blockIdx.x;
+  const uint32_t num_ctas = gridDim.x;
 
 #pragma unroll 4
   for (uint32_t i = cta_id; i < nnz; i += num_ctas) {
@@ -440,7 +441,23 @@ __global__ void AppendPagedKVCacheKernel(paged_kv_t<DType, IdType> paged_kv,
         k_ptr, append_key + i * append_k_stride_n + head_idx * append_k_stride_h + tx * vec_size);
     vec_t<DType, vec_size>::memcpy(
         v_ptr, append_value + i * append_v_stride_n + head_idx * append_v_stride_h + tx * vec_size);
+    if constexpr (direct) break;
   }
+}
+// Short appends have too little work to benefit from a persistent grid.
+// Keep the occupancy-based grid for large prefills, where a block can
+// overlap several independent page lookups.
+constexpr uint32_t kDirectAppendRows = 1024;
+
+template <typename Kernel>
+inline cudaError_t AppendPersistentGrid(Kernel kernel, uint32_t threads, uint32_t nnz, dim3& grid) {
+  int dev_id, num_sms, blocks_per_sm;
+  FLASHINFER_CUDA_CALL(cudaGetDevice(&dev_id));
+  FLASHINFER_CUDA_CALL(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev_id));
+  FLASHINFER_CUDA_CALL(
+      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, threads, 0));
+  grid = dim3(std::min(uint32_t(blocks_per_sm), ceil_div(nnz, uint32_t(num_sms))) * num_sms);
+  return cudaSuccess;
 }
 
 /*!
@@ -493,24 +510,24 @@ cudaError_t AppendPagedKVCache(paged_kv_t<DType, IdType> paged_kv, DType* append
                                cudaStream_t stream = nullptr) {
   uint32_t head_dim = paged_kv.head_dim;
   uint32_t num_heads = paged_kv.num_heads;
-  int dev_id = 0;
-  int num_sms = 0;
-  int num_blocks_per_sm = 0;
-  FLASHINFER_CUDA_CALL(cudaGetDevice(&dev_id));
-  FLASHINFER_CUDA_CALL(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev_id));
-
   DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
     constexpr uint32_t vec_size = std::max(16 / sizeof(DType), HEAD_DIM / 32);
-    uint32_t bdx = HEAD_DIM / vec_size;
-    uint32_t bdy = num_heads;
-    uint32_t num_threads = bdx * bdy;
-    uint32_t smem_size = 0;
+    if (nnz == 0) return cudaSuccess;
+    FLASHINFER_CHECK(num_heads > 0, "num_heads must be positive");
+    constexpr uint32_t bdx = HEAD_DIM / vec_size;
     auto kernel = AppendPagedKVCacheKernel<HEAD_DIM, vec_size, DType, IdType>;
-    FLASHINFER_CUDA_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&num_blocks_per_sm, kernel,
-                                                                       num_threads, smem_size));
-    num_blocks_per_sm = min(num_blocks_per_sm, ceil_div(int(nnz), num_sms));
-    dim3 nblks(num_blocks_per_sm * num_sms);
-    dim3 nthrs(bdx, bdy);
+    dim3 nblks, nthrs(bdx, num_heads);
+    if (nnz <= kDirectAppendRows || num_heads > 1024 / bdx) {
+      // Tile the head axis to keep even wide MHA rows within CUDA block limits.
+      // Pack several tokens into the same warp for narrow MQA rows.
+      const uint32_t bdy = std::min(num_heads, 128u / bdx);
+      const uint32_t bdz = std::max(1u, 32u / (bdx * bdy));
+      nblks = dim3(ceil_div(nnz, bdz), ceil_div(num_heads, bdy));
+      nthrs = dim3(bdx, bdy, bdz);
+      kernel = AppendPagedKVCacheKernel<HEAD_DIM, vec_size, DType, IdType, true>;
+    } else {
+      FLASHINFER_CUDA_CALL(AppendPersistentGrid(kernel, bdx * num_heads, nnz, nblks));
+    }
 
     void* args[] = {(void*)&paged_kv,          (void*)&append_key,        (void*)&append_value,
                     (void*)&batch_indices,     (void*)&positions,         (void*)&nnz,
@@ -1064,7 +1081,7 @@ struct paged_kv_mla_t {
 };
 
 template <uint32_t head_dim_ckv, uint32_t head_dim_kpe, uint32_t vec_size, typename DType,
-          typename IdType>
+          typename IdType, bool direct = false>
 __global__ void AppendPagedKVMlaCacheKernel(paged_kv_mla_t<DType, IdType> paged_kv_mla,
                                             DType* __restrict__ append_ckv,
                                             DType* __restrict__ append_kpe,
@@ -1089,6 +1106,7 @@ __global__ void AppendPagedKVMlaCacheKernel(paged_kv_mla_t<DType, IdType> paged_
       DType* kpe_ptr = paged_kv_mla.get_kpe_ptr(page_iter, entry_idx, tx * vec_size);
       vec_t<DType, vec_size>::memcpy(kpe_ptr, append_kpe + i * append_kpe_stride_n + tx * vec_size);
     }
+    if constexpr (direct) break;
   }
 }
 
@@ -1097,12 +1115,6 @@ cudaError_t AppendPagedKVMlaCache(paged_kv_mla_t<DType, IdType> paged_kv, DType*
                                   DType* append_kpe, IdType* batch_indices, IdType* positions,
                                   uint32_t nnz, size_t append_ckv_stride_n,
                                   size_t append_kpe_stride_n, cudaStream_t stream = nullptr) {
-  int dev_id = 0;
-  int num_sms = 0;
-  int num_blocks_per_sm = 0;
-  FLASHINFER_CUDA_CALL(cudaGetDevice(&dev_id));
-  FLASHINFER_CUDA_CALL(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, dev_id));
-
   uint32_t head_dim_ckv = paged_kv.head_dim_ckv;
   uint32_t head_dim_kpe = paged_kv.head_dim_kpe;
   constexpr uint32_t HEAD_CKV_DIM = 512;
@@ -1113,13 +1125,14 @@ cudaError_t AppendPagedKVMlaCache(paged_kv_mla_t<DType, IdType> paged_kv, DType*
       std::max(uint32_t(16 / sizeof(DType)), uint32_t(HEAD_CKV_DIM / 128));
 
   uint32_t bdx = HEAD_CKV_DIM / vec_size;
-  uint32_t num_threads = bdx;
-  uint32_t smem_size = 0;
+  if (nnz == 0) return cudaSuccess;
   auto kernel = AppendPagedKVMlaCacheKernel<HEAD_CKV_DIM, HEAD_KPE_DIM, vec_size, DType, IdType>;
-  FLASHINFER_CUDA_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&num_blocks_per_sm, kernel,
-                                                                     num_threads, smem_size));
-  num_blocks_per_sm = min(num_blocks_per_sm, ceil_div(int(nnz), num_sms));
-  dim3 nblks(num_blocks_per_sm * num_sms);
+  dim3 nblks(nnz);
+  if (nnz <= kDirectAppendRows) {
+    kernel = AppendPagedKVMlaCacheKernel<HEAD_CKV_DIM, HEAD_KPE_DIM, vec_size, DType, IdType, true>;
+  } else {
+    FLASHINFER_CUDA_CALL(AppendPersistentGrid(kernel, bdx, nnz, nblks));
+  }
   dim3 nthrs(bdx);
   void* args[] = {(void*)&paged_kv,
                   (void*)&append_ckv,
