@@ -882,7 +882,8 @@ def _cute_dsl_mm_bf16_requirement(
 
     from .kernels.dense_bf16_gemm_sm100_splitk import default_tactic
 
-    default_tactic(a.shape[0], b.shape[1], a.shape[1])
+    with torch.cuda.device(a.device):
+        default_tactic(a.shape[0], b.shape[1], a.shape[1])
     return True
 
 
@@ -3833,12 +3834,13 @@ def _cute_dsl_splitk_bf16_gemm_runner(
             a, b, *_ = inputs
             m, k = a.shape
             n = b.shape[1]
-            try:
-                default = default_tactic(m, n, k)
-            except ValueError:
-                return []
-            # Pruning reads the SM count and cluster capacity of the current device.
+            # Default selection and pruning read the SM count, cluster capacity,
+            # and SMEM capacity of the current device.
             with torch.cuda.device(a.device):
+                try:
+                    default = default_tactic(m, n, k)
+                except ValueError:
+                    return []
                 tactics = autotune_tactics(m, n, k)
             return _deepest_stage_per_config(
                 list(dict.fromkeys(astuple(config) for config in (default, *tactics))),
@@ -3850,7 +3852,8 @@ def _cute_dsl_splitk_bf16_gemm_runner(
             configs = [tuple(tactic) for tactic in tactics]
             try:
                 m, k = a.shape
-                configs.append(astuple(default_tactic(m, b.shape[1], k)))
+                with torch.cuda.device(a.device):
+                    configs.append(astuple(default_tactic(m, b.shape[1], k)))
             except ValueError:
                 pass
             leading_dims = _leading_dims(a, b, out)
@@ -3879,7 +3882,8 @@ def _cute_dsl_splitk_bf16_gemm_runner(
         ) -> torch.Tensor:
             a, b, bias, pdl, out, *_ = inputs
             if tactic == -1:
-                tactic = default_tactic(a.shape[0], b.shape[1], a.shape[1])
+                with torch.cuda.device(a.device):
+                    tactic = default_tactic(a.shape[0], b.shape[1], a.shape[1])
             else:
                 try:
                     tactic = SplitKTactic(*tactic)
