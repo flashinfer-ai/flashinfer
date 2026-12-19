@@ -879,6 +879,28 @@ class MoEEpMegaLayer(nn.Module):
                 kernel = self._default_workspace_handle._kernel
         else:
             fleet_params, backend_workspace, kernel = self._resolve_workspace(workspace)
+        if (
+            kernel.supports_runtime_token_bound
+            and t.runtime_max_tokens_per_rank is not None
+        ):
+            hint = t.runtime_max_tokens_per_rank
+            if compile_tokens_per_rank is None:
+                if (
+                    isinstance(hint, bool)
+                    or not isinstance(hint, int)
+                    or not t.num_tokens <= hint <= fleet_params.max_tokens_per_rank
+                ):
+                    raise MoEEpConfigError(
+                        f"runtime_max_tokens_per_rank must be an integer in "
+                        f"[{t.num_tokens}, {fleet_params.max_tokens_per_rank}], got {hint!r}"
+                    )
+                compile_tokens_per_rank = hint
+            elif compile_tokens_per_rank != hint:
+                warnings.warn(
+                    f"compile_tokens_per_rank={compile_tokens_per_rank} overrides "
+                    f"runtime_max_tokens_per_rank={hint} for this call",
+                    stacklevel=3,
+                )
         quantize_input = self._resolve_quantize_input(t)
         if eplb_routing is not None:
             kernel.validate_eplb_routing(
@@ -1046,9 +1068,9 @@ class MoEEpMegaLayer(nn.Module):
     ) -> None:
         """Validate and stage one invocation without launching the kernel.
 
-        ``compile_tokens_per_rank`` selects a collective graph/kernel bucket
-        without changing the selected workspace capacity. Every EP rank must
-        use the same bucket for an invocation.
+        Backends with token buckets use ``t.runtime_max_tokens_per_rank``
+        as in :meth:`forward`. The legacy ``compile_tokens_per_rank`` keyword
+        takes precedence and warns if the two bounds disagree.
         """
 
         (
@@ -1100,6 +1122,12 @@ class MoEEpMegaLayer(nn.Module):
         before_reduce: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         """Run MegaMoE and return either an owned tensor or a workspace view.
+
+        For backends that support token buckets, all EP ranks can set
+        ``t.runtime_max_tokens_per_rank`` to the same upper bound on their
+        row counts, within the selected workspace capacity. For graph
+        replay use the bound chosen at capture. Omitting it preserves the
+        backend's default behavior. Other backends ignore the field.
 
         Passing ``workspace`` selects its capacity and fixed knobs; it does not
         change output ownership. The default always returns an owned output.

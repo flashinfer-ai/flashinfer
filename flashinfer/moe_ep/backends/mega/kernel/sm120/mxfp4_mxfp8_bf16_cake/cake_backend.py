@@ -720,6 +720,7 @@ class _CakeWorkspace:
 
 @register_mega_kernel(KERNEL_NAME)
 class Sm120Mxfp4Mxfp8CakeMegaKernelBackend(MegaKernelBackend):
+    supports_runtime_token_bound = True
     supports_output_view = True
 
     def __init__(self, config: Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig) -> None:
@@ -1467,7 +1468,7 @@ class Sm120Mxfp4Mxfp8CakeMegaKernelBackend(MegaKernelBackend):
     ) -> None:
         """Rank-uniform bound on the per-rank row counts of the next invocation.
 
-        ``MoEEpMegaLayer`` sets it on every call (``None`` on ``forward``).  With a bound
+        ``MoEEpMegaLayer`` sets it on every call (``None`` if omitted). With a bound
         the call skips the routing all-gather and can be captured into a CUDA graph.
         """
 

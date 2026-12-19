@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import torch
 
 from flashinfer.moe_ep import BootstrapConfig, FleetParams
@@ -22,6 +24,17 @@ def test_config_uses_post_swiglu_intermediate() -> None:
     )
     assert config.intermediate_size == 2048
     assert config.kernel_name == "sm120_mxfp4_mxfp8_bf16_cutedsl"
+
+
+def test_empty_call_uses_smallest_compile_bucket() -> None:
+    kernel = Sm120Mxfp4Mxfp8CutedslMegaKernelBackend(
+        Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(intermediate_size=2048, top_k=6)
+    )
+    workspace = SimpleNamespace(config=SimpleNamespace(max_tokens_per_rank=16))
+    kernel.set_compile_tokens_per_rank(workspace, 0)
+    assert workspace._compile_bucket == 7
+    kernel.set_compile_tokens_per_rank(workspace, None)
+    assert workspace._compile_bucket == 16
 
 
 def test_gate_up_interleave_is_grouped_in_eight_rows() -> None:
