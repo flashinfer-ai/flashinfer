@@ -626,12 +626,19 @@ class MoELayer:
             for runner in runners
             if isinstance(runner, PrimsTsRunner)
         )
+        # A Frost Tensor Core winner for canonical FC1 rows is invalid for grouped rows.
+        frost_layouts = tuple(
+            weight_pack.get_view(runner.backend_key).get("gated_weight_group_size")
+            for runner in runners
+            if isinstance(runner, FrostLowLatencyRunner)
+        )
         winner_key = (
             bucket,
             act_pack.hidden_states_q.shape[1],
             mode,
             eligible,
             prims_modes,
+            frost_layouts,
         )
         winner = self._winners.get(winner_key)
         inputs = None
@@ -663,6 +670,7 @@ class MoELayer:
                 mode,
                 pool,
                 prims_modes,
+                frost_layouts,
             )
             winner = self._winners.get(winner_key)
             if winner is not None and isinstance(

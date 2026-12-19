@@ -80,6 +80,11 @@ def execute(inputs, config, tile_k):
             and tile_k
             and tile_k[0] in ("wgmma", "warp_mma", "ampere_mma")
         ):
+            if len(inputs) > 9 and inputs[9]:
+                raise ValueError(
+                    "Grouped Tensor Core tactics require canonical [up; gate] "
+                    "weights; gated_weight_group_size supports FMA tactics only"
+                )
             from .tc.runtime import execute as execute_grouped
 
             return execute_grouped(inputs, config, tile_k)
