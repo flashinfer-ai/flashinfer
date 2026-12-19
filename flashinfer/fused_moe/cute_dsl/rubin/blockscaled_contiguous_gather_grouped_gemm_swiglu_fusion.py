@@ -1745,7 +1745,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
         #
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
 
-        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
 
         #
         # Specialized Schedule Warp
@@ -3351,8 +3352,8 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
             # Wait for C store complete
             #
             c_pipeline.producer_tail()
-
-        cute.arch.griddepcontrol_launch_dependents()
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _apply_swiglu_epilogue(
@@ -4225,6 +4226,11 @@ class Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel:
 
         # Check A/B layout
         if not (a_major == "k" and b_major == "k"):
+            return False
+
+        # SFA is gathered with 16 B cp.async.cg copies, so each scale row must
+        # be a multiple of 16 bytes.
+        if (k // sf_vec_size * sf_dtype.width // 8) % 16 != 0:
             return False
         return True
 

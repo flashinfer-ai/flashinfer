@@ -18,7 +18,7 @@ scripts, which already accept one or more files or directories and fan out over
 the GPU/toolkit matrix. So this emits a ready-to-use ``TEST_PATH`` rather than
 inventing a format.
 
-Why the PR body, specifically: GitLab's ``/bot run TEST_PATH`` carries the
+Why the PR body, specifically: internal CI's ``/bot run TEST_PATH`` carries the
 target inline, but GitHub's triggers (the ``run-ci`` label, ``@flashinfer-bot
 run``) carry **no argument at all**. The body is therefore the only channel a
 GitHub run has for learning what to test, which is what makes a declared block

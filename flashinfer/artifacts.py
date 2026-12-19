@@ -214,7 +214,14 @@ def get_checksums(subdirs):
             FLASHINFER_CUBINS_REPOSITORY, safe_urljoin(subdir, "checksums.txt")
         )
         checksum_path = FLASHINFER_CUBIN_DIR / safe_urljoin(subdir, "checksums.txt")
-        if not download_file(uri, checksum_path) and not checksum_path.is_file():
+        # A cached manifest matching its pin is reused without a request.
+        expected_sha256 = CheckSumHash.map_checksums.get(
+            safe_urljoin(subdir, "checksums.txt")
+        )
+        if (
+            not download_file(uri, checksum_path, expected_sha256=expected_sha256)
+            and not checksum_path.is_file()
+        ):
             # Without this the next open() fails with a bare FileNotFoundError on
             # the local cache path, which hides the real cause: the artifact pin
             # is unreachable (typo'd/unpublished pin, or network/mirror failure).
@@ -247,7 +254,6 @@ def _get_host_cpu_arch() -> str:
 
 
 def get_subdir_file_list() -> Generator[tuple[str, str], None, None]:
-    base = FLASHINFER_CUBINS_REPOSITORY
     cpu_arch = _get_host_cpu_arch()
 
     cubin_dirs = [
@@ -263,38 +269,28 @@ def get_subdir_file_list() -> Generator[tuple[str, str], None, None]:
     ]
 
     # Get checksums of all files
-    checksums = get_checksums(cubin_dirs)
+    manifests = {cubin_dir: get_checksums([cubin_dir]) for cubin_dir in cubin_dirs}
+    checksums = {k: v for m in manifests.values() for k, v in m.items()}
 
     # The meta info header files first.
-    yield (
+    meta_headers = (
         safe_urljoin(ArtifactPath.TRTLLM_GEN_FMHA, "include/flashInferMetaInfo.h"),
-        checksums[
-            safe_urljoin(ArtifactPath.TRTLLM_GEN_FMHA, "include/flashInferMetaInfo.h")
-        ],
-    )
-    yield (
         safe_urljoin(ArtifactPath.TRTLLM_GEN_GEMM, "include/flashinferMetaInfo.h"),
-        checksums[
-            safe_urljoin(ArtifactPath.TRTLLM_GEN_GEMM, "include/flashinferMetaInfo.h")
-        ],
-    )
-    yield (
         safe_urljoin(ArtifactPath.TRTLLM_GEN_BMM, "include/flashinferMetaInfo.h"),
-        checksums[
-            safe_urljoin(ArtifactPath.TRTLLM_GEN_BMM, "include/flashinferMetaInfo.h")
-        ],
     )
+    for path in meta_headers:
+        yield (path, checksums[path])
 
-    # All the actual kernel cubin's.
+    # Enumerate from the checksum manifests rather than artifactory's HTML
+    # directory index: the FMHA index is a ~13 MB page that is slow to serve
+    # and was the most frequent CI download failure. The manifests list the
+    # same .cubin/.h files and are already fetched above.
     for cubin_dir in cubin_dirs:
         checksum_path = safe_urljoin(cubin_dir, "checksums.txt")
         yield (checksum_path, CheckSumHash.map_checksums[checksum_path])
-        for name in get_available_cubin_files(safe_urljoin(base, cubin_dir)):
-            full_path = safe_urljoin(cubin_dir, name)
-            yield (full_path, checksums[full_path])
-        for name in get_available_header_files(safe_urljoin(base, cubin_dir)):
-            full_path = safe_urljoin(cubin_dir, name)
-            yield (full_path, checksums[full_path])
+        for full_path, sha256 in manifests[cubin_dir].items():
+            if full_path.endswith((".cubin", ".h")) and full_path not in meta_headers:
+                yield (full_path, sha256)
 
 
 # Outer retry-loop backoff bounds. ``download_file`` already spends its own

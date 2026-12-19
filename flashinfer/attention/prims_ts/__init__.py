@@ -14,6 +14,7 @@
 
 """Experimental task-scheduled attention entry points."""
 
+from .common.tuning import AttentionTuning
 from .variants.block_sparse import (
     BlockSparsePagedTSWrapper,
     BlockSparseTSWrapper,
@@ -61,6 +62,7 @@ from .variants.vc_attention import VCAttentionConfig, VCAttentionParams, vc_qk8_
 from .variants.vc_attention.quantization import VCAttentionPreprocessor
 
 __all__ = [
+    "AttentionTuning",
     "BatchSparseMLADecodePagedTSWrapper",
     "batch_sparse_mla_decode_with_paged_kv_cache",
     "get_prims_ts_sparse_mla_decode_workspace_size",

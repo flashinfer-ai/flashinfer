@@ -19,6 +19,7 @@ import cutlass
 import math
 from cutlass import Int32
 from dataclasses import dataclass
+from ....common.tuning import DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
 from ....device.quant_output import QuantOutputFormat, quant_output_format
 from .device.sage_scales import (
     SAGE_SCORE_BLOCK_COLS,
@@ -187,7 +188,7 @@ class FmhaConfig:
     # Skip correction optimization: when True, skip rescale if old_max == new_max
     enable_skip_correction: bool = True
     # Keep the running row max while a tile raises it by at most this many log2 units.
-    corr_skip_threshold_log2: float = 0.0
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
     two_cta_umma: bool = False
     lse_mode: str = "none"
     use_attention_sinks: bool = False
@@ -542,15 +543,10 @@ class FmhaConfig:
         """Return the P scale applied before PV MMA."""
         if self.v_mma_dtype is not None and self.v_mma_dtype.width == 8:
             # E4M3 saturates at 448. Exact correction keeps P <= 1, so P scales
-            # by 448. Lazy correction lets the softmax row max lag the true one
-            # by up to corr_skip_threshold_log2, so P <= 2^threshold. Keep a
-            # power-of-two scale there. The largest with P * scale <= 448 is
-            # 2^floor(log2(448) - threshold), which is 1 at threshold 8.
-            if self.corr_skip_threshold_log2 == 0.0:
-                return 448.0
-            return 2.0 ** max(
-                0.0, math.floor(math.log2(448.0) - self.corr_skip_threshold_log2)
-            )
+            # by 448. A positive softmax_rescale_threshold_log2 lets the row max
+            # lag by up to T binades (P <= 2**T), so scale P by 448 * 2**-T to
+            # match Decode and MLA (448 at T=0, 1.75 at T=8).
+            return 448.0 * (2.0**-self.softmax_rescale_threshold_log2)
         # Non-FP8 V uses P directly, so the PV-side P scale is identity.
         return 1.0
 

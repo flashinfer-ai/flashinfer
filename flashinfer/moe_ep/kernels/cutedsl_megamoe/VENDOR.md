@@ -100,9 +100,153 @@ consumes the replica tables.
 Apply the selective Rubin Decode update after the retained integration
 patches, including the [clamped squared ReLU changes](#clamped-squared-relu).
 The update changes Gather-B padding and GenPhase pusher counts and adds proxy
-fences to the shared NVLink transport. Check the five input files against
-`selective_base_file_hashes` before applying the update. The `files` entries
-record the final package hashes.
+fences to the shared NVLink transport. Before applying the update, check the
+two NVLink transport files and the three GenPhase files against their
+`selective_base_file_hashes` entries.
+
+Next, apply the staged Rubin prefill update. Check the three Rubin inference
+inputs in `selective_base_file_hashes`: the FC12 epilogue, the dedup epilogue,
+and the MegaMoE kernel. The `files` entries record the final package hashes.
+
+Apply the selective kernel update of 2026-12-18 after it. The update changes
+the Blackwell inference kernels, the Rubin Standard kernel, the NVLink token
+communication, the FC1/FC2 schedulers, the top-k reducer and the Hopper BF16
+and FP8 kernels, and adds the adaptive dispatch route, dedicated communication
+CTAs, optional per-expert operand checks and the Hopper BF16 dispatch. Its
+input files are the other entries of `selective_base_file_hashes`. Three parts
+of the source are left out. Training and backward-pass code is not vendored. The four
+Rubin GenPhase files under `sources/kernel_src/rubin/inference/mega`
+(`block_scaled_swap_ab_mega_moe_kernel_gen_specialized.py`,
+`token_comm_gen_specialized.py`, `genphase_tail.py` and
+`block_scaled_swap_ab_fc12_mainloop_gen_specialized.py`) are not updated. The
+source made Decode the only schedule of that kernel and wrote its later
+changes to these files for Decode, while the SM107 adapter still selects the
+grouped and phase-interleaved schedules. The Hopper heuristic tables keep the
+token-bucket fallback for callers that pass only a token count; the source
+requires every model dimension.
+
+Two argument checks keep FlashInfer's wording because tests match their
+messages. `_MetadataPushRouter` raises "Routing metadata supports at most ..."
+before it calls the source's `TokenSrcMetadata.validate_routing_capacity`. The
+Blackwell GenPhase `GenphaseTokenComm` raises "pusher_cta_count must exceed
+..." and leaves a non-positive `sf_pusher_cta_count` to the positive-field
+check; the source combines both into one range check.
+
+The update of 2026-12-18 replaces the five files of the staged Rubin prefill
+update with the source's later text. That text has the staged dispatch and
+runs the dedup combine on the shared dispatcher. Five FlashInfer differences
+from the staged prefill update stay on top of it. Reapply them after a refresh
+and update the manifest hashes.
+
+- `fc2_scale_tma` is an opt-in implementation option. The Rubin FC12 epilogue
+  and MegaMoE kernel accept it, and the epilogue sets `fc2_sf_use_tma` only
+  when the option is set. The kernel raises when the option is set and the
+  epilogue cannot store the scales with TMA, and the kernel name takes the
+  `_fc2sftma` suffix. The source stores NVFP4 combine scales with TMA whenever
+  the local bulk store allows it.
+- `QuantImpl.packed_bf16_pairs` selects the packed BF16 pair conversion in
+  `nvfp4_combine_quant_regs_in_thread_impl`. `fc2_tma_store_function` sets it
+  when it stages the scales for TMA. The source uses that conversion for every
+  NVFP4 combine.
+- `TokenCommNonDeterministic._validate_configuration` accepts a multistage
+  quantized dispatch whose stage depth divides `dispatch_sf_group` when the
+  kernel has no dedicated communication CTAs. Before the staged prefill update
+  it accepted only depths that are a multiple of the group.
+- `TokenCommDedup._order_chunk_bytes_for` caps the order chunk at
+  `token_back_chunk_bytes`. The source caps it at `standalone_chunk_bytes`.
+- `_validate_fused_token_in_stages` in the Rubin MegaMoE kernel accepts a
+  multistage token-in with a token-back push in every token-back mode. The
+  source refuses it outside `standalone_warps` unless the combine is dedup,
+  and its comment says that only the dedup combine is validated on the
+  token-in overlay. `tests/moe_ep/test_sm107_native_communication.py` runs
+  `reuse_dispatch_warps` with stage depths (2, 2) and (4, 2) at two ranks on
+  Rubin.
+
+After a refresh, run `tests/moe_ep/test_sm107_combine.py`,
+`tests/moe_ep/test_sm107_native_communication.py` and
+`tests/moe_ep/test_sm107_shared_expert.py` at two and four ranks on Rubin.
+
+The source interleaves the source ranks inside each expert of the token pool
+by default (`DEFAULT_POOL_SOURCE_INTERLEAVE = 128` in
+`sources/communication/nvlink_domain/token_comm.py`), and FlashInfer keeps
+that default. The push CTA computes the interleaved position of a record from
+every source's route count for the expert. With the ready-tagged route
+exchange described under
+[Retained integration changes](#retained-integration-changes) those counts
+arrive as `count + 1`, so the push CTA subtracts 1 before it uses them, in
+`token_comm.py` and `token_comm_dedup.py`. This is an in-tree change made
+after the export (manifest hashes updated); preserve it across future
+snapshot refreshes. Without it, the records of an expert that receives routes
+from another rank are placed one row too far for each source ahead in the
+ring, and the reader waits on the rows left unwritten. After a refresh, run
+`tests/moe_ep/test_moe_ep_sm107_block_scaled_mega_multirank.py` and
+`tests/moe_ep/test_sm107_shared_expert.py` at four ranks on Rubin: the Rubin
+Standard kernel hung in both with the interleave on before this change.
+
+In-tree changes of 2026-12-18 correct options that no FlashInfer shim sets,
+and the default of `pool_source_interleave`. They were made after the export
+(manifest hashes updated). Preserve them across future snapshot refreshes
+until the source has the same corrections.
+
+- `TopkReduce.__call__` in `sources/helpers/topk_reduce.py` keeps the stride
+  of `rms_weight`. The source rebuilds the view with unit stride, which reads
+  other elements when the caller passes a strided view.
+- `TopkReduce._wait_ready` reads the counter of rank r at r strides of
+  `ready_flags`. The source reads consecutive elements and can wait on an
+  element outside a strided view.
+- The Blackwell GenPhase and Rubin FC12 epilogues refuse `batch_invariant`
+  with `swiglu_alpha` and `swiglu_beta` when `batch_invariant_activation` is
+  absent. The source then computes SwiGLU without the constants.
+- The Blackwell GenPhase FC12 epilogue passes the FC1 bias to
+  `_whole_subtile` by keyword. The source passes it by position, where it
+  takes the place of `preload_acc`.
+- `_validate_ring_workspace` in the Blackwell Standard MegaMoE kernel refuses
+  a ring workspace with a shared expert. The source accepts it and puts shared
+  tiles into the block form of the ring, so a shared FC2 tile waits on the
+  counter of another block.
+- `GenphaseDecodeFc12Scheduler` with `die_aware="on"` requires half of
+  `intermediate_gateup_size` and half of `hidden_size` to be multiples of the
+  MMA tile. The source accepts every multiple of the cluster feature tile, and
+  an odd multiple with a `(2, 1)` cluster splits a two-CTA MMA pair across the
+  dies.
+- `_MetadataPushRouter` and `_DedupMetadataPushRouter` use no interleave when
+  `pool_source_interleave` is unset and the interleave tables exceed the
+  router's shared-memory limit. Both Standard kernels pass an unset value on
+  and take the router's result. The source raises `ValueError` for such a
+  layer, for example 32 ranks with 1,664 experts.
+- The descriptors of both routers, `TokenCommNonDeterministic` and both
+  Standard kernels accept `pool_source_interleave=None` as unset. The
+  source's descriptor check rejects `None`.
+- `gate_release_threshold` in `token_comm.py` rounds the release threshold
+  of the delayed combine warps up. The source rounds down, so 1% of 32
+  dispatch warps waits for none.
+- `check_gated_combine_warps` in `token_comm.py` refuses
+  `combine_gated_warps` equal to the combine warps of one CTA when the local
+  FC2 output is in the ring. The source accepts it. Only the combine warps
+  retire a token block of the ring, so dispatch and the delayed warps would
+  wait for each other.
+- The adaptive route's range check in `token_comm.py` also requires a zero
+  high word of a 64-bit expert id. The source checks the low word only.
+- `DeviceWorkspace.element_ptr` multiplies the index by the region's stride.
+  The source assumes unit stride.
+- `check_token_operand_width` refuses a static column stride other than 1.
+- `TopkReduce.__call__` refuses `ready_target` without `ready_flags`, and
+  `shared_term` on a reduce built with `rms_norm=True`.
+- The Blackwell Standard MegaMoE kernel passes its `shared_expert` flag to
+  `refuse_unsupported_narrow_tokens`. The source passes `False`.
+- `GenphaseTokenComm._complete_dropped_pick` fills the cell of a dropped pick
+  with zero bits when the combine plane is not bit-inverted. The source
+  writes all ones for both encodings.
+- `pre_unification/comm/token_comm.py` widens a token row to 64 bits before
+  the multiplication by the row's byte width, in the two pull paths and the
+  push path. The source multiplies in 32 bits, so a BF16 row of hidden 8192
+  gives a negative offset from row 131,072.
+
+`tests/moe_ep/test_megamoe_topk_reduce_operands.py` covers the reducer
+changes on SM100, SM103 and SM107.
+`tests/cpu/moe_ep/test_megamoe_kernel_option_checks.py` covers the interleave
+default, the release threshold, the delayed combine warps with a ring, the
+column stride check and the 64-bit row offsets.
 
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
@@ -136,7 +280,10 @@ communication settings and separate compiled identities.
 
 Rubin inference can use ready-tagged route records for fused dispatch within
 one NVLink domain. With this exchange, each activation pull waits on its own
-record. Staged dispatch, dedicated communication CTAs, and deduplicated
+record, and each rank publishes its per-expert route counts as `count + 1`,
+so a zero word reads as not yet arrived. Every reader of those words
+subtracts 1: the helper CTA, the route total of the push CTA and its source
+interleave. Staged dispatch, dedicated communication CTAs, and deduplicated
 epilogue-tail combine use the fenced protocol.
 Apply the route-exchange patch from the source export records and check the
 four updated file hashes when refreshing the package.
@@ -262,3 +409,39 @@ Update these files' SHA-256 entries in `export_manifest.json` after reapplying
 the changes; it records the final vendored bytes. Run
 `tests/moe_ep/test_provider_package.py` and the affected SM107 activation and
 EP4 graph-replay tests before accepting the refresh.
+
+Blackwell Standard uses the retained GenPhase shared-expert components to
+run an optional MXFP8 FFN. These are FlashInfer changes to the provider
+snapshot, so a refresh overwrites them. On refresh, retain the shared FC1
+readiness, tile loads, and final reduction in the Standard
+`block_scaled_swap_ab_fc12_extension.py`,
+`block_scaled_swap_ab_fc12_mainloop.py`, and
+`block_scaled_swap_ab_mega_moe_kernel.py` files under
+`sources/kernel_src/blackwell/inference/mega/`. FC2 loads whole four-block
+scale-factor atoms of the FC1 output. The source initializes that padding
+itself: the Blackwell and Rubin FC1 epilogues call `store_fc1_scale_factor`
+from `sources/helpers/dsl_helpers.py` when `fc1_sf_needs_padding` reports that
+the intermediate size is not a multiple of four blocks, so no FlashInfer
+change is retained for it.
+
+The shared Standard build also runs at N256, where SM100 keeps two accumulator
+stages that overlap by the scale-factor columns, and under preferred and
+fallback clusters. Retain `supports_overlapping_accumulator` in the same
+epilogue file with the subtile order, early accumulator release and preloaded
+transpose workspace it selects in the FC1 and FC2 tile loops; the merge of
+the routed and shared overlapping TMEM plans and `shared_target_epilogue_class`
+in `sources/kernel_src/blackwell/inference/genphase/shared_expert_helper.py`;
+and the preferred and fallback shared token atoms in the Standard mainloop's
+`run_tma_b`. Epilogues that leave the flag off, GenPhase included, compile the
+previous loops.
+
+The shared Standard and GenPhase kernels also take the live row count as the
+trailing `shared_execution_rows` launch scalar and limit the shared FC1 and
+FC2 tiles to those rows. Retain `takes_shared_execution_rows`,
+`_clamp_shared_execution_rows` and `_bind_shared_execution_rows` in
+`shared_expert_helper.py`, and in both kernel files the scalar in `__call__`
+(after `tmp_buffer` in the split GenPhase entry), `_launch`, `_kernel` and the
+AOT fake arguments and defaults. The same
+scalar limits the separate top-k reduce through `_bound_reduce_rows`, with
+`_wait_for_fc12_tail` launched in its place when no row is staged. Verify both the shared and routed-only kernels
+before updating their manifest hashes.

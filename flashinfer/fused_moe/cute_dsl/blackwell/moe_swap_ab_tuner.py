@@ -119,8 +119,9 @@ def get_valid_swap_ab_tactics(runner, inputs: List[torch.Tensor]) -> List[Tuple]
         gemm1_c_dtype = activation_dtype
     gemm2_c_dtype = torch_to_cutlass_dtype(runner.output_dtype)
 
-    # Each token selects distinct experts, so no expert can receive more than
-    # num_tokens tokens. Larger routing tiles only add zero-padding.
+    # Heuristic: standard top-k routing assigns distinct experts per token (at
+    # most num_tokens rows per expert); duplicate expert IDs are still valid at
+    # runtime, so this cap only prunes oversized routing tiles.
     num_tokens = x.shape[0]
     max_route_tile = (
         max(16, 1 << (num_tokens - 1).bit_length()) if num_tokens > 0 else 16

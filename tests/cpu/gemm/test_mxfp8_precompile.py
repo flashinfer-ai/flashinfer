@@ -96,19 +96,16 @@ def cpu_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(
         precompile.torch.cuda, "device", lambda _: contextlib.nullcontext()
     )
-    # Kernels take the occupancy at launch, so preparation must not query it.
-    monkeypatch.setattr(
-        utils,
-        "get_max_active_clusters",
-        lambda size: pytest.fail("occupancy queried during precompile"),
-    )
+    # Kernels take the occupancy at launch; preparation reads it only to pick
+    # the scheduler, as the runner does. 148 SMs, one cluster per SM group.
+    monkeypatch.setattr(utils, "get_max_active_clusters", lambda size: 148 // size)
     return tmp_path
 
 
-def prepare(tactics, memory_cache=None):
+def prepare(tactics, memory_cache=None, m=8):
     precompile.precompile_mm_mxfp8_tactics(
         tactics,
-        8,
+        m,
         512,
         4096,
         False,
@@ -141,7 +138,7 @@ def test_concurrent_preparation_rechecks_disk_and_deduplicates(cpu_cache, monkey
     assert len(pools) == 1
     payloads, workers = pools[0]
     assert len(payloads) == workers == 2
-    split = next(p for p in payloads if p["cache_key"][-1] == 2)
+    split = next(p for p in payloads if p["cache_key"][-2] == 2)
     assert split["kernel_name"].endswith("_macdyn")
     assert "max_active_clusters" not in split
     prepare(tactics)
@@ -168,7 +165,15 @@ def test_no_unnecessary_compile_pool(cpu_cache, monkeypatch, mode):
                 (
                     0,
                     _mm_mxfp8_cache_key(
-                        32, tile, cluster, swap, prefetch, False, torch.bfloat16, slices
+                        32,
+                        tile,
+                        cluster,
+                        swap,
+                        prefetch,
+                        False,
+                        torch.bfloat16,
+                        slices,
+                        False,
                     ),
                 )
             ] = object()
@@ -179,8 +184,10 @@ def test_no_unnecessary_compile_pool(cpu_cache, monkeypatch, mode):
     prepare(tactics, cache)
 
 
-@pytest.mark.parametrize("tactic", [PERSISTENT, SPLITK])
-def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
+@pytest.mark.parametrize(
+    "tactic,clc", [(PERSISTENT, False), (PERSISTENT, True), (SPLITK, False)]
+)
+def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic, clc):
     import cutlass
     from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm100 as persistent
     from flashinfer.gemm.kernels import dense_blockscaled_gemm_sm100_splitk as splitk
@@ -191,7 +198,7 @@ def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
     monkeypatch.setattr(
         persistent,
         "Sm100BlockScaledPersistentDenseGemmKernel",
-        lambda *a: created.append(("persistent", a)),
+        lambda *a, **kw: created.append(("persistent", a, kw)),
     )
     monkeypatch.setattr(
         splitk,
@@ -210,7 +217,7 @@ def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
     payload = dict(
         kernel_name="test",
         cache_key=_mm_mxfp8_cache_key(
-            32, tile, cluster, swap, prefetch, True, torch.bfloat16, slices
+            32, tile, cluster, swap, prefetch, True, torch.bfloat16, slices, clc
         ),
         device_index=0,
         source_sha256="test",
@@ -220,7 +227,11 @@ def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
     expected = (
         ("splitk", (32, tile, slices, True))
         if slices > 1
-        else ("persistent", (32, tile, cluster, prefetch, True))
+        else (
+            "persistent",
+            (32, tile, cluster, prefetch, True),
+            {"use_clc_scheduler": clc},
+        )
     )
     assert created == [expected]
     assert compiled[0]["ab_cutlass_dtype"] is cutlass.Float8E4M3FN
@@ -229,6 +240,24 @@ def test_worker_builds_fp8_persistent_and_splitk_contract(monkeypatch, tactic):
     assert compiled[0]["swap_ab"] == swap
     assert compiled[0]["dynamic_max_active_clusters"] is True
     assert (compiled[0]["sf_m"], compiled[0]["sf_n"], compiled[0]["sf_k"]) == (1, 1, 1)
+
+
+def test_preparation_compiles_clc_kernel_from_ten_waves(cpu_cache, monkeypatch):
+    pools = []
+    monkeypatch.setattr(
+        precompile,
+        "_run_mm_mxfp8_precompile_pool",
+        lambda payloads, workers: pools.append(payloads),
+    )
+    # Four N tiles per M tile and 148 active clusters: 370 M tiles fill ten waves.
+    # A smaller M in the same autotune bucket runs static, so both are compiled.
+    prepare([PERSISTENT, SPLITK], m=369 * 128)
+    prepare([PERSISTENT, SPLITK], m=370 * 128)
+    assert [sorted(p["cache_key"][-2:] for p in payloads) for payloads in pools] == [
+        [(1, False), (2, False)],
+        [(1, False), (1, True), (2, False)],
+    ]
+    assert any("_clc1_" in p["kernel_name"] for p in pools[1])
 
 
 def test_worker_budget_respects_cpu_and_cgroup(monkeypatch):
@@ -454,3 +483,46 @@ def test_budget_change_retunes_through_autotuner(monkeypatch):
     with autotune():
         assert tuner.choose_one("mxfp8_budget", [runner], config, inputs)[1] == fastest
     assert calls == []
+
+
+@pytest.mark.parametrize("m", [1, 32, 64, 512, 1792, 4096, 16384])
+@pytest.mark.parametrize(
+    "n,k", [(1792, 5120), (5120, 576), (28672, 4096), (1280, 8192)]
+)
+def test_sm107_default_shortlist_bounds_candidates(m, n, k):
+    import cutlass
+
+    from flashinfer.gemm import gemm_base
+    from flashinfer.gemm.kernels import utils
+
+    budget = gemm_base._MM_MXFP8_SM107_DEFAULT_MAX_TACTICS
+    pool = utils._get_sm107_mxfp8_tactics(m, n, k, cutlass.BFloat16)
+    rank = utils._rank_sm107_mxfp8_autotune_tactics
+    short = rank(pool, m, n, k, 148, budget)
+    assert len(pool) >= 10 * budget
+    assert 1 <= len(short) <= budget
+    assert len(short) == len(set(short))
+    assert set(short) <= set(pool)
+    assert short == rank(pool, m, n, k, 148, budget)
+    assert short[0] == utils._select_sm107_mm_mxfp8_cute_dsl_tactic(m, n, k, 148)
+    assert rank(pool, m, n, k, 148, 0) == pool
+    if m <= 32:
+        # The split-K runners cover low M; only the untuned pick is profiled here.
+        assert len(short) == 1
+
+
+def test_sm107_runner_tactic_pool_signature_follows_budget(monkeypatch):
+    from flashinfer.gemm import gemm_base
+
+    runner = gemm_base._cute_dsl_gemm_mxfp8_sm107_runner(torch.bfloat16)
+    name = "FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS"
+    monkeypatch.delenv(name, raising=False)
+    policy = gemm_base._SM107_MXFP8_RANK_POLICY
+    assert runner.get_tactic_cache_key([]) == (
+        "max_tactics",
+        gemm_base._MM_MXFP8_SM107_DEFAULT_MAX_TACTICS,
+        "rank",
+        policy,
+    )
+    monkeypatch.setenv(name, "0")
+    assert runner.get_tactic_cache_key([]) == ("max_tactics", 0)

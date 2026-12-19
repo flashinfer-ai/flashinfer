@@ -1019,6 +1019,31 @@ def test_top_k_graph_safe_unsupported(api_name, k, algo, deterministic, set_topk
             flashinfer.top_k_ragged_transform(scores, offsets, lengths, k, **kwargs)
 
 
+@pytest.mark.parametrize(
+    "api_name", ["top_k", "top_k_page_table_transform", "top_k_ragged_transform"]
+)
+@pytest.mark.parametrize("k", [256, 4096])
+def test_top_k_tie_break_unsupported(api_name, k, set_topk_algo):
+    if k <= 2048 and can_implement_filtered_topk():
+        pytest.skip("Requires a device without FilteredTopK support")
+    set_topk_algo("auto")
+    scores = torch.zeros((1, 8192), device="cuda")
+    lengths = torch.tensor([8192], device="cuda", dtype=torch.int32)
+    kwargs = dict(deterministic=True, tie_break=flashinfer.TopKTieBreak.SMALL)
+    with pytest.raises(
+        NotImplementedError,
+        match=rf"{api_name} with tie_break=TopKTieBreak\.SMALL.*FilteredTopK",
+    ):
+        if api_name == "top_k":
+            flashinfer.top_k(scores, k, **kwargs)
+        elif api_name == "top_k_page_table_transform":
+            pages = torch.zeros_like(scores, dtype=torch.int32)
+            flashinfer.top_k_page_table_transform(scores, pages, lengths, k, **kwargs)
+        else:
+            offsets = torch.zeros_like(lengths)
+            flashinfer.top_k_ragged_transform(scores, offsets, lengths, k, **kwargs)
+
+
 @pytest.mark.parametrize("k", [128, 4096])
 def test_top_k_graph_safe_sorted_unsupported(k, set_topk_algo):
     """CUB fallback must not silently drop the sorted-output requirement."""
@@ -2900,10 +2925,10 @@ def _make_tie_break_test_case(num_rows, width, k, dtype, pattern):
         expected_large = torch.arange(
             width - k, width, device=device, dtype=torch.int64
         )
-    elif pattern == "boundary_tie":
+    elif pattern in ("boundary_tie", "boundary_signed_zeros"):
         ties = 8
         if k < 2 or width < k + ties:
-            raise ValueError("boundary_tie requires k >= 2 and room for the tied group")
+            raise ValueError(f"{pattern} requires k >= 2 and room for the tied group")
         scores = torch.zeros((num_rows, width), device=device, dtype=dtype)
         scores[:, : k - 1] = torch.linspace(
             100.0, 50.0, k - 1, device=device, dtype=dtype
@@ -2912,7 +2937,16 @@ def _make_tie_break_test_case(num_rows, width, k, dtype, pattern):
         tie_positions = torch.arange(
             tie_start, tie_start + ties, device=device, dtype=torch.int64
         )
-        scores[:, tie_positions] = 10.0
+        if pattern == "boundary_tie":
+            scores[:, tie_positions] = 10.0
+        else:
+            # The tied group is zeros of both signs above a negative background.
+            # -0.0 == +0.0, so the index preference decides between them. -0.0 is
+            # at both ends of the group, where each mode's pick is, and would lose
+            # to the +0.0 entries if its sign bit ranked it lower.
+            scores[:, k - 1 :] = -1.0
+            scores[:, tie_positions] = 0.0
+            scores[:, tie_positions[[0, -1]]] = -0.0
         always_selected = torch.arange(k - 1, device=device, dtype=torch.int64)
         expected_small = torch.cat((always_selected, tie_positions[:1]))
         expected_large = torch.cat((always_selected, tie_positions[-1:]))
@@ -2924,6 +2958,182 @@ def _make_tie_break_test_case(num_rows, width, k, dtype, pattern):
         expected_small.unsqueeze(0).expand(num_rows, -1),
         expected_large.unsqueeze(0).expand(num_rows, -1),
     )
+
+
+@pytest.fixture
+def clear_filtered_topk_cache():
+    flashinfer.topk._can_implement_filtered_topk.cache_clear()
+    try:
+        yield
+    finally:
+        flashinfer.topk._can_implement_filtered_topk.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_filtered_topk_cache_tracks_current_device(clear_filtered_topk_cache):
+    with (
+        patch("torch.cuda.current_device", side_effect=[0, 1, 0]),
+        patch("torch.cuda.device") as target,
+        patch(
+            "flashinfer.topk.can_implement_filtered_topk", side_effect=[True, False]
+        ) as probe,
+    ):
+        for use_cub in (False, True, False):
+            assert (
+                flashinfer.topk._resolve_topk_fallback(
+                    "top_k",
+                    256,
+                    None,
+                    True,
+                    torch.device("cuda"),
+                    flashinfer.TopKTieBreak.SMALL,
+                    False,
+                )
+                is use_cub
+            )
+        assert probe.call_count == 2
+        assert [c.args[0] for c in target.call_args_list] == [
+            torch.device("cuda:0"),
+            torch.device("cuda:1"),
+        ]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "major,filtered,k,algo,deterministic,sorted_output,graph_safe,expected",
+    [
+        (9, True, 4096, "auto", False, False, False, "cub"),
+        (10, True, 4096, "auto", False, False, False, "cub"),
+        (12, False, 2048, "auto", False, False, False, "cub"),
+        (9, True, 2048, "auto", False, False, False, "native"),
+        (12, False, 2048, "auto", True, False, False, "unsupported"),
+        (12, False, 2048, "auto", False, True, False, "unsupported"),
+        (12, False, 2048, "default", False, False, False, "unsupported"),
+        (12, False, 2048, "filtered", False, False, False, "unsupported"),
+        (8, False, 2048, "auto", False, False, False, "unsupported"),
+        (9, True, 4096, "default", False, False, False, "unsupported"),
+        (9, True, 2048, "auto", False, False, True, "native"),
+        (12, False, 2048, "auto", False, False, True, "cub"),
+        (12, False, 4096, "default", False, False, True, "unsupported"),
+    ],
+)
+def test_top_k_tie_break_backend(
+    major,
+    filtered,
+    k,
+    algo,
+    deterministic,
+    sorted_output,
+    graph_safe,
+    expected,
+    set_topk_algo,
+    clear_filtered_topk_cache,
+):
+    # The performance heuristic prefers native for these eager fp32 rows.
+    scores = torch.empty(128, 16384, device="meta")
+    tie_break = flashinfer.TopKTieBreak.SMALL
+    set_topk_algo(algo)
+    with (
+        patch("flashinfer.topk.get_compute_capability", return_value=(major, 0)),
+        patch(
+            "flashinfer.topk.can_implement_filtered_topk", return_value=filtered
+        ) as probe,
+        patch("torch.cuda.device") as target,
+        patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        patch("flashinfer.topk._get_row_states_buffer"),
+        patch("flashinfer.topk._get_cache_buf"),
+        patch("flashinfer.topk.get_topk_module") as module,
+    ):
+        module.return_value.radix_topk.return_value = torch.empty(
+            128, k, dtype=torch.int32, device="meta"
+        )
+        kwargs = dict(
+            sorted=sorted_output,
+            deterministic=deterministic,
+            tie_break=tie_break,
+            dsa_graph_safe=graph_safe,
+        )
+        if expected == "unsupported":
+            with pytest.raises(NotImplementedError) as exc:
+                flashinfer.top_k(scores, k, **kwargs)
+            assert "tie_break=TopKTieBreak.SMALL" in str(exc.value)
+            assert ("dsa_graph_safe=True" in str(exc.value)) == graph_safe
+        else:
+            for _ in range(2):
+                flashinfer.top_k(scores, k, **kwargs)
+        assert module.return_value.cub_topk.call_count == (
+            2 if expected == "cub" else 0
+        )
+        assert module.return_value.radix_topk.call_count == (
+            2 if expected == "native" else 0
+        )
+        if k <= 2048:
+            probe.assert_called_once_with()
+            target.assert_called_once_with(scores.device)
+        else:
+            probe.assert_not_called()
+            target.assert_not_called()
+
+
+@pytest.mark.parametrize("api", ["top_k", "page_table", "ragged"])
+@pytest.mark.parametrize(
+    "tie_break", [flashinfer.TopKTieBreak.SMALL, flashinfer.TopKTieBreak.LARGE]
+)
+@pytest.mark.parametrize(
+    "rows,width,k,dtype",
+    [
+        (128, 16384, 2048, torch.float16),
+        (16, 8192, 8, torch.bfloat16),
+        (128, 16384, 4096, torch.float32),
+    ],
+)
+def test_top_k_auto_tie_break_replay(
+    api, tie_break, rows, width, k, dtype, set_topk_algo
+):
+    _require_cub_tie_break_support()
+    set_topk_algo("auto")
+    scores, small, large = _make_tie_break_test_case(
+        rows, width, k, dtype, "boundary_tie"
+    )
+    expected = small if tie_break == flashinfer.TopKTieBreak.SMALL else large
+    lengths = torch.full((rows,), width, dtype=torch.int32, device="cuda")
+    offsets = torch.arange(rows, dtype=torch.int32, device="cuda") * width
+    pages = offsets[:, None] + torch.arange(
+        width - 1, -1, -1, dtype=torch.int32, device="cuda"
+    )
+
+    def run():
+        if api == "top_k":
+            return flashinfer.top_k(scores, k, tie_break=tie_break)
+        if api == "page_table":
+            return flashinfer.top_k_page_table_transform(
+                scores, pages, lengths, k, tie_break=tie_break
+            )
+        return flashinfer.top_k_ragged_transform(
+            scores, offsets, lengths, k, tie_break=tie_break
+        )
+
+    def check(result, indices):
+        if api == "top_k":
+            values, selected = result
+            torch.testing.assert_close(
+                values, scores.gather(1, selected), rtol=0, atol=0
+            )
+            _assert_unordered_indices_match(selected, indices)
+        elif api == "page_table":
+            _assert_unordered_indices_match(result, pages.gather(1, indices))
+        else:
+            _assert_unordered_indices_match(result, offsets[:, None] + indices)
+
+    check(run(), expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = run()
+    # Neither the winning prefix nor the tie group wraps around on these shifts.
+    for shift in (1, 2):
+        scores.copy_(scores.roll(1, dims=1))
+        graph.replay()
+        check(result, expected + shift)
 
 
 # "clusters" pins a backend that declines tie-break: the dispatcher must ignore the
@@ -2943,7 +3153,9 @@ def _make_tie_break_test_case(num_rows, width, k, dtype, pattern):
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids=["bf16", "fp32"])
-@pytest.mark.parametrize("pattern", ["all_equal", "boundary_tie"])
+@pytest.mark.parametrize(
+    "pattern", ["all_equal", "boundary_tie", "boundary_signed_zeros"]
+)
 def test_top_k_tie_break_modes(
     algo, batch_size, vocab_size, k, dtype, pattern, set_topk_algo
 ):
@@ -2989,7 +3201,9 @@ def test_top_k_tie_break_modes(
     [1, 64],
     ids=["wide", "compact"],
 )
-@pytest.mark.parametrize("pattern", ["all_equal", "boundary_tie"])
+@pytest.mark.parametrize(
+    "pattern", ["all_equal", "boundary_tie", "boundary_signed_zeros"]
+)
 def test_top_k_tie_break_modes_transform_apis(
     algo, num_rows, max_len, k, dtype, page_size, pattern, set_topk_algo
 ):

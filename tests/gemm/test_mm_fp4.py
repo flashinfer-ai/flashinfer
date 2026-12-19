@@ -10,6 +10,7 @@ from flashinfer import (
     SfLayout,
     autotune,
     mm_fp4,
+    sm_budget,
     nvfp4_quantize,
     mxfp4_quantize,
 )
@@ -20,7 +21,15 @@ from flashinfer.utils import (
     version_at_least,
     LibraryError,
 )
-from flashinfer.gemm.gemm_base import CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR
+from flashinfer.autotuner import AutoTuner
+from flashinfer.autotuner.initializers import autotuner_initializer_empty
+from flashinfer.gemm.gemm_base import (
+    CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR,
+    DEFAULT_WORKSPACE_SIZE,
+    _MIN_B12X_CUDA_VERSION,
+    _MM_FP4_TUNING_CONFIG_8x4,
+    _MM_FP4_TUNING_CONFIG_128x4,
+)
 from flashinfer.jit.cpp_ext import is_cuda_version_at_least
 from tests.utils.test_helpers.pdl import late_store
 
@@ -28,6 +37,7 @@ from tests.utils.test_helpers.pdl import late_store
 def _test_mm_fp4(
     m, n, k, res_dtype, backend, use_128x4_sf_layout, auto_tuning, fp4_type
 ):
+    """Compare a supported FP4 GEMM backend with a dequantized reference."""
     use_nvfp4 = fp4_type == "nvfp4"
 
     compute_capability = get_compute_capability(torch.device(device="cuda"))
@@ -45,7 +55,7 @@ def _test_mm_fp4(
     if backend in ("cute-dsl", "cutedsl_low_latency"):
         if not use_128x4_sf_layout:
             pytest.skip(f"{backend} backend only supports 128x4 SF layout")
-        if compute_capability[0] not in [10]:
+        if compute_capability[0] not in [8, 10]:
             pytest.skip(f"{backend} backend only supports SM100/SM103 GPUs.")
     if backend == "b12x":
         if not use_128x4_sf_layout:
@@ -182,10 +192,69 @@ _CUTEDSL_LOW_LATENCY_MODEL_CASES = [
 def test_mm_fp4(
     m, n, k, res_dtype, backend, use_128x4_sf_layout, auto_tuning, fp4_type
 ):
+    """Check explicit FP4 backends across the curated smoke and model shapes."""
     # Non-auto backends
     _test_mm_fp4(
         m, n, k, res_dtype, backend, use_128x4_sf_layout, auto_tuning, fp4_type
     )
+
+
+@pytest.mark.parametrize("use_8x4_sf_layout", [False, True])
+def test_mm_fp4_autotune_profile_initializers(use_8x4_sf_layout):
+    """Verify FP4 autotune profiles use uninitialized output and workspace buffers."""
+    config = (
+        _MM_FP4_TUNING_CONFIG_8x4 if use_8x4_sf_layout else _MM_FP4_TUNING_CONFIG_128x4
+    )
+    inputs = [
+        torch.empty((1, 64), dtype=torch.uint8),
+        torch.empty((128, 64), dtype=torch.uint8).T,
+        torch.empty((128, 8), dtype=torch.uint8),
+        torch.empty((128, 8), dtype=torch.uint8).T,
+        torch.ones(()),
+        torch.bfloat16,
+        torch.empty((1, 128), dtype=torch.bfloat16),
+        16,
+        True,
+        torch.empty(1, dtype=torch.uint8),
+    ]
+    profile = AutoTuner.get()._generate_optimization_profiles(config, inputs)[0]
+    assert profile.tensor_initializers[6] is autotuner_initializer_empty
+    assert profile.tensor_initializers[9] is autotuner_initializer_empty
+
+
+@pytest.mark.parametrize("use_8x4_sf_layout", [False, True])
+def test_mm_fp4_autotune_profile_memory(use_8x4_sf_layout):
+    """Reject large FP32 temporaries when preparing FP4 output and workspace."""
+    config = (
+        _MM_FP4_TUNING_CONFIG_8x4 if use_8x4_sf_layout else _MM_FP4_TUNING_CONFIG_128x4
+    )
+    inputs = [
+        torch.empty((1, 64), dtype=torch.uint8, device="cuda"),
+        torch.empty((128, 64), dtype=torch.uint8, device="cuda").T,
+        torch.empty((128, 8), dtype=torch.uint8, device="cuda"),
+        torch.empty((128, 8), dtype=torch.uint8, device="cuda").T,
+        torch.ones((), device="cuda"),
+        torch.bfloat16,
+        torch.empty((1, 128), dtype=torch.bfloat16, device="cuda"),
+        16,
+        True,
+        torch.empty(DEFAULT_WORKSPACE_SIZE, dtype=torch.uint8, device="cuda"),
+    ]
+    tuner = AutoTuner.get()
+    profile = tuner._generate_optimization_profiles(config, inputs)[0]
+    assert profile.tensor_initializers[6] is autotuner_initializer_empty
+    assert profile.tensor_initializers[9] is autotuner_initializer_empty
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    prepared = tuner._prepare_input_tensors(profile, inputs)
+    torch.cuda.synchronize()
+    peak_extra = torch.cuda.max_memory_allocated() - before
+    assert prepared[6].shape == inputs[6].shape
+    assert prepared[9].shape == inputs[9].shape
+    # A one-token profile needs one scratch buffer and tiny activations,
+    # without large FP32 intermediates for its output or workspace.
+    assert peak_extra < 2 * DEFAULT_WORKSPACE_SIZE
 
 
 # Auto backend: one case per fp4_type, autotune on/off and boundary M covered.
@@ -383,8 +452,9 @@ def test_mm_fp4_b12x_output_row_alignment(
                 skip_check=False,
             )
 
+        tuning_buckets = (m,) if auto_tuning else None
         # Profile this regression shape without allocating unrelated M buckets.
-        with autotune(auto_tuning, tuning_buckets=(m,)):
+        with autotune(auto_tuning, tuning_buckets=tuning_buckets):
             run()
 
         def check_output():
@@ -418,7 +488,12 @@ def test_mm_fp4_b12x_output_row_alignment(
                 check_output()
 
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
+            # Keep the same bucket scope as warmup so AutoTuner lookup and cuDNN
+            # override-shape cache_m reuse the warmed plan during capture.
+            with (
+                autotune(False, tuning_buckets=tuning_buckets),
+                torch.cuda.graph(graph),
+            ):
                 run()
             for _ in range(2):
                 out.fill_(float("nan"))
@@ -459,9 +534,72 @@ def test_mm_fp4_b12x_short_k_multi_wave():
         assert cos_sim > 0.97
 
 
+def _skip_unless_nvfp4_cute_dsl_backend(backend):
+    """Skip where mm_fp4 does not offer *backend* for NVFP4 with 128x4 scales."""
+    cc = get_compute_capability(torch.device("cuda"))
+    if not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
+        pytest.skip(f"{backend} is not supported on SM{cc[0]}{cc[1]}")
+    # SM12x cute-dsl needs CUDA 13, read from torch.version.cuda as its runner
+    # does (and as test_mm_fp4_sm12x_cute.py skips).
+    if (
+        backend == "cute-dsl"
+        and cc[0] == 12
+        and (
+            torch.version.cuda is None
+            or not version_at_least(torch.version.cuda, "13.0")
+        )
+    ):
+        pytest.skip("SM12x cute-dsl requires CUDA 13 or newer")
+    if backend == "b12x" and not is_cuda_version_at_least(str(_MIN_B12X_CUDA_VERSION)):
+        pytest.skip(f"b12x NVFP4 backend requires CUDA {_MIN_B12X_CUDA_VERSION}+.")
+    from flashinfer.cute_dsl.availability import (
+        is_cute_dsl_arch_supported,
+        is_cute_dsl_available,
+    )
+
+    if not is_cute_dsl_available():
+        pytest.skip(f"the {backend} backend requires nvidia-cutlass-dsl")
+    if not is_cute_dsl_arch_supported(*cc):
+        pytest.skip(f"the installed CuTe DSL cannot target SM{cc[0]}{cc[1]}")
+
+
+@pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
+def test_mm_fp4_cute_dsl_without_alpha_in_cuda_graph(backend, monkeypatch):
+    # alpha=None under CUDA graphs, captured before the cached 1.0 exists. Replayed in reverse order, each
+    # graph must match the eager reference, so neither reads a 1.0 that only
+    # the other fills.
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
+
+    _skip_unless_nvfp4_cute_dsl_backend(backend)
+    m, n, k = 128, 512, 512
+    _, _, a_fp4, a_s, b_fp4, b_s, _ = _nvfp4_operands(m, n, k)
+
+    def run(out):
+        mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, None, torch.bfloat16, out, backend=backend)
+
+    # Running the reference eagerly also compiles the kernel, which cannot
+    # happen during capture. It passes alpha=None, like the captured calls, so
+    # the autotuner picks the same tactic for both.
+    ref = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+    run(ref)
+    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
+    outs, graphs = [], []
+    for _ in range(2):
+        out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(out)
+        outs.append(out)
+        graphs.append(graph)
+    graphs[1].replay()
+    graphs[0].replay()
+    torch.cuda.synchronize()
+    assert torch.equal(outs[1], ref) and torch.equal(outs[0], ref)
+
+
 def test_mm_fp4_cute_dsl_misaligned_n_raises():
     device = torch.device("cuda")
-    if get_compute_capability(device)[0] != 10:
+    if get_compute_capability(device)[0] not in [8, 10]:
         pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
     m, n, k = 16, 130, 128  # n % 8 == 2
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
@@ -648,7 +786,7 @@ def test_mm_fp4_auto_per_token_alpha_rejects_strided_inputs(strided):
 
 def _skip_unless_per_token_alpha_gpu():
     major, minor = get_compute_capability(torch.device("cuda"))
-    if (major, minor) not in [(10, 0), (10, 3)]:
+    if major != 8 and (major, minor) not in [(10, 0), (10, 3)]:
         pytest.skip("per-token alpha needs the cute-dsl FP4 GEMM (SM100/SM103).")
 
 
@@ -730,7 +868,7 @@ def test_mm_fp4_per_token_alpha(m, n, k, res_dtype, backend, auto_tuning):
 def test_mm_fp4_per_token_alpha_rejected_by_other_backends(backend):
     """A backend without a per-row epilogue would apply alpha[0] to every row;
     the implementation must refuse the call instead of running it."""
-    if get_compute_capability(torch.device("cuda"))[0] < 10:
+    if get_compute_capability(torch.device("cuda"))[0] not in [8, 10, 11, 12]:
         pytest.skip("nvfp4_quantize needs SM100+.")
     m, n, k = 16, 256, 256
     torch.manual_seed(0)
@@ -761,7 +899,7 @@ def test_mm_fp4_per_token_alpha_auto_misaligned_n_raises():
     requirement function like any other backend: n % 8 != 0 is refused before
     the runner is built (it used to reach the runner and crash with a
     TypeError once no tactic was valid)."""
-    if get_compute_capability(torch.device("cuda"))[0] != 10:
+    if get_compute_capability(torch.device("cuda"))[0] not in [8, 10]:
         pytest.skip("cute_dsl backend only supports SM100/SM103 GPUs.")
     m, n, k = 16, 130, 128  # n % 8 == 2
     torch.manual_seed(0)
@@ -807,6 +945,8 @@ def test_mm_fp4_per_token_alpha_auto_misaligned_n_raises():
 @pytest.mark.parametrize("res_dtype", [torch.bfloat16, torch.float16])
 def test_mm_fp4_per_token_alpha_splitk(m, n, k, res_dtype):
     _skip_unless_per_token_alpha_gpu()
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("The cluster split-K kernel is SM100/SM103 only.")
     from flashinfer.gemm.gemm_base import _select_sm100_mm_fp4_splitk_tactic
     from flashinfer.utils import get_device_sm_count
 
@@ -1079,7 +1219,7 @@ def test_mm_fp4_l2_policy_rule():
 )
 def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     cc = get_compute_capability(torch.device("cuda"))
-    if not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
+    if cc[0] < 9 or not mm_fp4.is_backend_supported(backend, cc[0] * 10 + cc[1]):
         pytest.skip(f"{backend} is not supported on SM{cc[0]}{cc[1]}")
     a = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
     b = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
@@ -1114,3 +1254,247 @@ def test_mm_fp4_pdl_waits_for_alpha(backend, m, n, k):
     out = run()
 
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("res_dtype", [torch.bfloat16, torch.float16])
+def test_mm_fp4_sm8x_split_k_tactics(res_dtype):
+    """SM8x: (row tile, split) tactics and both accumulators agree with the unsplit
+    FP32-accumulate tactic; a rerun on the same scratch resets its arrival counters."""
+    if get_compute_capability(torch.device("cuda"))[0] != 8:
+        pytest.skip("The SM8x dense GEMM runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import Sm8xMmFp4Runner
+
+    m, n, k = 40, 256, 2048
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    scratch = torch.full((40 << 20,), 0xFF, dtype=torch.uint8, device="cuda")
+
+    def run(tactic, f16_acc=False):
+        out = torch.empty([m, n], device="cuda", dtype=res_dtype)
+        inputs = [a_fp4, b_fp4.T, a_s, b_s.T, alpha, res_dtype, out, 16, True, scratch]
+        return Sm8xMmFp4Runner(False, False, f16_acc)(inputs, tactic=tactic)
+
+    ref = run(64).float()
+    for f16_acc in [False, True] if res_dtype == torch.float16 else [False]:
+        for tactic in [16, (8, 2), (16, 4), (64, 16)]:
+            out = run(tactic, f16_acc).float()
+            torch.testing.assert_close(out, ref, rtol=2e-2, atol=5e-1)
+    # the stale counters of the last split run are reset by the prep
+    torch.testing.assert_close(run((64, 16)), run((64, 16)), rtol=0, atol=0)
+
+
+def _gemm_ow_launches(fn) -> int:
+    """The SM8x dense GEMM's kernel launches in one call of ``fn``."""
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    return sum(
+        "gemm_ow" in e.name
+        for e in prof.events()
+        if e.device_type == torch.autograd.DeviceType.CUDA
+    )
+
+
+def test_mm_fp4_sm8x_n_sliced_launches():
+    """SM8x: weights past half the L2 run R 64 as one launch a slice of N, each slice
+    resident across the row tiles; the result agrees with the row tile 16 tactic (not sliced)."""
+    device = torch.device("cuda")
+    if get_compute_capability(device)[0] != 8:
+        pytest.skip("The SM8x dense GEMM runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import Sm8xMmFp4Runner
+
+    l2 = torch.cuda.get_device_properties(device).L2_cache_size
+    m, k = 1024, 2048  # 16 row tiles of 64, where the slices apply
+    scratch = torch.full((40 << 20,), 0xFF, dtype=torch.uint8, device=device)
+    sliced = False
+    # the weights' bytes (0.5625 a weight) over the L2
+    for weight_l2 in (1.2, 2.0, 2.8):
+        n = -(-int(weight_l2 * l2 / (0.5625 * k)) // 128) * 128
+        _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+
+        def run(tactic):
+            out = torch.empty([m, n], device=device, dtype=torch.bfloat16)
+            inputs = [a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, out, 16]
+            Sm8xMmFp4Runner(False, False)(inputs + [True, scratch], tactic=tactic)
+            return out
+
+        out = run(64)
+        launches = _gemm_ow_launches(lambda: run(64))
+        # no match at all is a kernel renamed or a profiler trace lost, not an unsliced launch
+        assert launches >= 1, "the profiler saw no gemm_ow launch"
+        sliced |= launches > 1
+        torch.testing.assert_close(out.float(), run(16).float(), rtol=2e-2, atol=5e-1)
+    if not sliced:
+        pytest.skip("No N slice applies on this device's L2 and SM count.")
+
+
+@pytest.mark.parametrize("split", [-2, -3])
+def test_mm_fp4_sm8x_grouped_split_k(split):
+    """SM8x: the grouped split-K tactics (-2: the last wave's tiles, -3: all tiles one group),
+    where their window applies, agree with the row tile 16 tactic."""
+    device = torch.device("cuda")
+    if get_compute_capability(device)[0] != 8:
+        pytest.skip("The SM8x dense GEMM runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import Sm8xMmFp4Runner, _grouped_split
+
+    k = 2048
+    shape = next(
+        (
+            (m, n)
+            for n in range(1024, 8193, 128)
+            for m in range(256, 4097, 64)
+            if _grouped_split(device, m, n, k, split) == split
+        ),
+        None,
+    )
+    if shape is None:
+        pytest.skip("No shape in the window of this split on this device.")
+    m, n = shape
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    scratch = torch.full((256 << 20,), 0xFF, dtype=torch.uint8, device=device)
+
+    def run(tactic):
+        out = torch.empty([m, n], device=device, dtype=torch.bfloat16)
+        inputs = [a_fp4, b_fp4.T, a_s, b_s.T, alpha, torch.bfloat16, out, 16]
+        Sm8xMmFp4Runner(False, False)(inputs + [True, scratch], tactic=tactic)
+        return out
+
+    out = run((64, split))
+    torch.testing.assert_close(out.float(), run(16).float(), rtol=2e-2, atol=5e-1)
+    # a rerun on the same scratch: the arrival counts the last run left are reset
+    torch.testing.assert_close(run((64, split)), out, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("res_dtype", [torch.bfloat16, torch.float16])
+def test_sm8x_mm_fp4_quantize_a_matches_mm_fp4(res_dtype):
+    """SM8x: quantizing ``a`` in the dense prep matches nvfp4_quantize then mm_fp4."""
+    if get_compute_capability(torch.device("cuda"))[0] != 8:
+        pytest.skip("sm8x_mm_fp4_quantize_a runs on SM8x only.")
+    from flashinfer.gemm.fp4_dense_sm8x import sm8x_mm_fp4_quantize_a
+
+    m, n, k = 40, 256, 2048
+    _, _, _, _, b_fp4, b_s, _ = _nvfp4_operands(m, n, k)
+    a = torch.randn([m, k], device="cuda", dtype=res_dtype)
+    g = ((448 * 6) / a.float().abs().max()).reshape(1)
+    alpha = (1.0 / g).reshape(1)
+    a_fp4, a_s = nvfp4_quantize(
+        a, g, sfLayout=SfLayout.layout_128x4, do_shuffle=False, nvfp4_4over6=None
+    )
+    expected = mm_fp4(a_fp4, b_fp4.T, a_s, b_s.T, alpha, res_dtype)
+    out = sm8x_mm_fp4_quantize_a(a, g, b_fp4.T, b_s, alpha, nvfp4_4over6=None)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
+def test_mm_fp4_sm_budget_shrinks_grid(backend):
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.gemm import gemm_base
+
+    device = torch.device("cuda")
+    if backend == "cute-dsl" and get_compute_capability(device)[0] != 10:
+        pytest.skip("cute-dsl FP4 GEMM needs SM100/SM103.")
+    if backend == "b12x" and not (
+        is_sm12x_supported(device) and version_at_least(torch.version.cuda, "13.0")
+    ):
+        pytest.skip("b12x backend requires SM120/SM121 + CUDA 13+.")
+    m, n, k, budget = 4096, 3072, 3072, 8
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    caches = (
+        gemm_base._CUTE_DSL_MM_FP4_KERNEL_CACHE,
+        gemm_base._B12X_MM_FP4_KERNEL_CACHE,
+    )
+
+    def run(tune=False):
+        AutoTuner.get().clear_cache()
+        with autotune(tune):
+            return mm_fp4(
+                a_fp4,
+                b_fp4.T,
+                a_s,
+                b_s.T,
+                alpha,
+                torch.bfloat16,
+                None,
+                block_size=16,
+                use_8x4_sf_layout=False,
+                backend=backend,
+                use_nvfp4=True,
+            )
+
+    # Same (untuned) tactic, so only the grid differs: outputs match exactly.
+    full = run()
+    with sm_budget(budget):
+        budgeted = run()
+        # Tuning compiles through the precompile pool as well as in-process;
+        # both must build budgeted kernels.
+        run(tune=True)
+    # SMs a kernel can occupy: clusters x blocks per cluster (key[1][2]).
+    budget_entries = [
+        mac * key[1][2][0] * key[1][2][1]
+        for cache in caches
+        for key, (_, mac) in cache.items()
+        if len(key) == 3 and key[2] == budget
+    ]
+    assert budget_entries and all(sms <= budget for sms in budget_entries)
+    assert (
+        max(
+            mac * key[1][2][0] * key[1][2][1]
+            for cache in caches
+            for key, (_, mac) in cache.items()
+        )
+        > budget
+    )
+    torch.testing.assert_close(budgeted, full, rtol=0, atol=0)
+
+
+def test_mm_fp4_sm_budget_skips_oversized_split_k():
+    """Untuned, this decode shape takes four-way cluster split-K (9 weight tiles
+    x 4 = 36 blocks). Split-K launches one cluster per tile, so under a smaller
+    budget the persistent kernel must run instead."""
+    from flashinfer.autotuner import AutoTuner
+    from flashinfer.gemm import gemm_base
+
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+        pytest.skip("cute-dsl FP4 split-K runs on SM100/SM103.")
+    m, n, k, budget = 1, 1152, 16384, 16
+    _, _, a_fp4, a_s, b_fp4, b_s, alpha = _nvfp4_operands(m, n, k)
+    cache = gemm_base._CUTE_DSL_MM_FP4_KERNEL_CACHE
+
+    def run():
+        AutoTuner.get().clear_cache()
+        return mm_fp4(
+            a_fp4,
+            b_fp4.T,
+            a_s,
+            b_s.T,
+            alpha,
+            torch.bfloat16,
+            None,
+            block_size=16,
+            use_8x4_sf_layout=False,
+            backend="cute-dsl",
+            use_nvfp4=True,
+        )
+
+    def kernel_types(budgeted):
+        # key[1] is the mm_fp4 cache key; [5] its kernel_type
+        return {
+            key[1][5]
+            for key in cache
+            if (len(key) == 3 and key[2] == budget) == budgeted
+        }
+
+    full = run()
+    assert gemm_base._SM100_SPLITK_KERNEL_TYPE in kernel_types(False)
+    with sm_budget(budget):
+        budgeted = run()
+    assert kernel_types(True) and (
+        gemm_base._SM100_SPLITK_KERNEL_TYPE not in kernel_types(True)
+    )
+    # A different kernel sums K in another order, so compare by direction.
+    cos = torch.nn.functional.cosine_similarity(
+        budgeted.float().flatten(), full.float().flatten(), dim=0
+    )
+    assert cos > 0.999, cos

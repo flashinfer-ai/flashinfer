@@ -193,6 +193,8 @@ def _skip_unless_backend(backend):
     if backend == "cublas":
         if not bmm_fp8.is_backend_supported("cublas", cc):
             pytest.skip(f"bmm_fp8 cublas backend not supported on sm{cc}.")
+        if cc // 10 == 8 and cc != 89:
+            pytest.skip("SM8x runs bmm_fp8 on its own FP8 GEMM, not cuBLASLt.")
         return
     if not mm_bf16.is_backend_supported(backend, cc):
         pytest.skip(f"mm_bf16 {backend} backend not supported on sm{cc}.")

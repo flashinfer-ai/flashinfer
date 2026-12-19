@@ -212,11 +212,14 @@ and a dictionary overrides fields. `knobs="auto"` also permits collective
 tuning during a FlashInfer `autotune_v2()` warmup. It uses the same candidates
 and sampled numerical checks as the offline tuner.
 
-Distributed MXFP8 × MXFP4 SwiGLU inference with BF16 combine uses the
-cache-miss schedule when launch controls are omitted. It uses 4×1 preferred
-clusters with a 2×1 fallback and runs without a cache lookup. An explicit
-schedule, work assignment, bulk FC2 setting, epilogue flags, or fixed knob
-dictionary keeps the manual defaults for the remaining controls.
+Distributed NVFP4, MXFP8, MXFP4 and MXFP8 × MXFP4 SwiGLU inference uses the
+cache-miss schedule when launch controls are omitted, with BF16, NVFP4 or
+MXFP8 combine. It uses 4×1 preferred clusters with a 2×1 fallback and runs
+without a cache lookup. With `in_kernel_fc2_reduce=True` it uses the same
+schedule and keeps in-kernel reduction, which a cache miss under
+`knobs="cache"` does not. An explicit schedule, work assignment, bulk FC2
+setting, epilogue flags, or fixed knob dictionary keeps the manual defaults
+for the remaining controls.
 
 Automatic selection checks FlashInfer records first, then the MegaMoE cache
 file, using the same capacity/live-token buckets and numerical compatibility
@@ -256,9 +259,12 @@ are not read or written by the v1 JSON API.
 and raise before cache lookup or tuning. Prepare workspaces with the desired
 capacities instead; selection retains MegaMoE's capacity/live-token lookup.
 
-The default measurement preserves the native CUDA-event loop. Explicit
-`MeasurementPolicy(execution_mode="eager")` includes per-call host overhead;
-`execution_mode="cuda_graph"` captures and replays the prepared candidate.
+The default measurement captures eight launches of the prepared candidate in
+one CUDA graph and, after eight warm-up replays, times replays with CUDA events.
+A sample then holds no Python launch code. Explicit
+`MeasurementPolicy(execution_mode="eager")` times eager launches and includes
+per-call host overhead; `execution_mode="cuda_graph"` replays one launch per
+sample.
 `cold_l2=True` flushes L2 before each measured invocation, outside its timed
 interval. Every mode measures the kernel boundary without input staging and
 takes the median of matched maximum-rank samples. Policies have separate cache
@@ -442,8 +448,8 @@ timeout --kill-after=15s 3600s torchrun --standalone --nproc_per_node=4 \
 
 The tuner verifies collective candidate agreement, rejects invalid geometry
 before symmetric allocation, prepares each candidate on every rank before
-launching, checks sampled outputs against a Torch oracle, then measures isolated
-CUDA-event launches. Preparation failures are reported across the EP group. It reduces each iteration with
+launching, checks sampled outputs against a Torch oracle, then times CUDA graph
+replays of the candidate with CUDA events. Preparation failures are reported across the EP group. It reduces each iteration with
 MAX across ranks before taking the median. Only a candidate passing the
 numerical checks can enter the cache. Runtime failures stop the job;
 relaunch in fresh workers instead of continuing on a failed CUDA context.
@@ -558,3 +564,6 @@ The peer-facing bulk store does not support FP4 payloads. With
 when `standalone_warps` or `reuse_dispatch_warps` returns the data from a local
 buffer. The NVFP4 combine cache fallback keeps epilogue warps and disables bulk
 stores. MXFP8 combine supports the peer-facing bulk store.
+
+With NVFP4 combine and a local bulk store, set `knobs={"fc2_scale_tma": True}`
+to store the scales with TMA. It defaults to off.

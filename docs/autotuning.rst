@@ -81,9 +81,10 @@ misses; changing it does not invalidate a previously selected tactic.
 Use a fresh cache when you want an exhaustive comparison, including when a
 factorized winner was saved through ``autotune(cache=...)``.
 
-This optimization applies to plain ``autotune()``. ``autotune_v2`` also races
-the default tactic, so it uses exhaustive search even if an enclosing context
-requests factorized search. Debug logs report shortened searches and fallback.
+The strategy applies to ``autotune()`` and ``autotune_v2``. ``autotune_v2``
+also races the default tactic: it profiles that tactic on its own, then runs
+the factorized search over the runner's legal tactics. Debug logs report
+shortened searches and fallback.
 
 Runners without complete factorization metadata use exhaustive search. A
 filtered tactic list (for example a blocklist) is searched factorized when
@@ -185,6 +186,31 @@ with the same cache path:
     with flashinfer.autotune(False, cache="my_configs.json"):
         # Configs are loaded on entry.  No profiling occurs.
         model(inputs)
+
+Persisting Caches Across Restarts
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A fresh machine or container starts with empty caches, so the first launch
+pays for autotuning and for compiling or downloading kernels. On large MoE
+models that cold start can take many minutes, while a restart that finds the
+caches takes a small fraction of it. When autotuning starts with no tuned
+configs, FlashInfer logs one ``INFO`` line naming the location it looked in.
+
+To keep warm restarts, persist these locations (for example on a mounted
+volume, or baked into the container image):
+
+* The autotune cache: the ``cache`` file passed to ``flashinfer.autotune``,
+  or the :func:`flashinfer.autotune_v2` store root (``FLASHINFER_CACHE_DIR/autotune``
+  unless ``cache_root`` or ``FLASHINFER_AUTOTUNE_CACHE_DIR`` moves it). A
+  serving engine may choose this path itself; its documentation names it.
+* The FlashInfer cache directory, ``<base>/.cache/flashinfer`` where
+  ``<base>`` is ``FLASHINFER_WORKSPACE_BASE`` or ``$HOME``. It holds JIT
+  builds, downloaded cubins, and compiled CuTe DSL kernels.
+* Caches the serving engine and its other libraries keep (for example their
+  own JIT kernel and DeepGEMM caches). See the engine's documentation.
+
+Tuned configs and compiled kernels depend on the GPU, driver, and library
+versions; reuse them only on matching environments.
 
 Custom Buckets and Round-Up
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
