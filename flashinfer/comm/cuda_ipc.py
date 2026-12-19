@@ -281,6 +281,40 @@ class _LazyCudaRTLibrary:
 cudart = _LazyCudaRTLibrary()
 
 
+def joint_check(
+    group: ProcessGroup,
+    world_size: int,
+    local: dict,
+    what: str,
+    *,
+    collective_name: str,
+    require_identical: bool = True,
+) -> List[dict]:
+    """Exchange outcomes before any rank takes a collective-dependent branch."""
+    gathered: List[Optional[dict]] = [None] * world_size
+    dist.all_gather_object(gathered, local, group=group)
+    entries = [entry for entry in gathered if entry is not None]
+    failed = {
+        rank: entry["error"] for rank, entry in enumerate(entries) if entry.get("error")
+    }
+    if failed:
+        raise ValueError(f"{collective_name} failed while {what}: {failed}")
+
+    mismatched = {
+        key: [entry[key] for entry in entries]
+        for key in local
+        if require_identical
+        and key != "error"
+        and len({repr(entry[key]) for entry in entries}) > 1
+    }
+    if mismatched:
+        raise ValueError(
+            "every rank must use identical collective arguments, "
+            f"but these differ: {mismatched}"
+        )
+    return entries
+
+
 def create_shared_buffer(
     size_in_bytes: int, group: Optional[ProcessGroup] = None
 ) -> List[int]:
@@ -288,7 +322,10 @@ def create_shared_buffer(
 
     The local rank performs ``cudaMalloc`` followed by
     ``cudaIpcGetMemHandle``; other ranks open the resulting handle to obtain
-    a pointer mapped into their address space.
+    a pointer mapped into their address space. Local setup failures are agreed
+    before the next collective, and successful allocations/mappings are rolled
+    back. A rollback failure is reported collectively and requires retiring the
+    participating processes; this function does not recover a faulty CUDA context.
 
     Parameters
     ----------
@@ -304,23 +341,62 @@ def create_shared_buffer(
         Per-rank device pointers (rank-local at position ``rank``, IPC-mapped
         for the others).
     """
-    pointer = cudart.cudaMalloc(size_in_bytes)
-    handle = cudart.cudaIpcGetMemHandle(pointer)
     if group is None:
         group = dist.group.WORLD
     world_size = dist.get_world_size(group=group)
     rank = dist.get_rank(group=group)
-    handles = [None] * world_size
-    dist.all_gather_object(handles, handle, group=group)
-
-    pointers: List[int] = []
-    for i, h in enumerate(handles):
-        if i == rank:
-            pointers.append(pointer.value)
-        else:
-            pointers.append(cudart.cudaIpcOpenMemHandle(h).value)
-
-    dist.barrier(group=group)
+    pointer, handle, error = None, None, None
+    try:
+        pointer = cudart.cudaMalloc(size_in_bytes)
+        handle = cudart.cudaIpcGetMemHandle(pointer)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    try:
+        entries = joint_check(
+            group,
+            world_size,
+            {"error": error, "handle": handle},
+            "allocating and exporting memory",
+            collective_name="CUDA IPC buffer creation",
+            require_identical=False,
+        )
+    except ValueError:
+        cleanup_error = None
+        try:
+            if pointer is not None:
+                cudart.cudaFree(pointer)
+        except Exception as exc:
+            cleanup_error = f"{type(exc).__name__}: {exc}"
+        joint_check(
+            group,
+            world_size,
+            {"error": cleanup_error},
+            "rolling back local allocation",
+            collective_name="CUDA IPC buffer creation",
+        )
+        raise
+    assert pointer is not None
+    handles = [entry["handle"] for entry in entries]
+    pointers = [0] * world_size
+    pointers[rank] = pointer.value
+    error = None
+    try:
+        for peer, exported in enumerate(handles):
+            if peer != rank:
+                pointers[peer] = cudart.cudaIpcOpenMemHandle(exported).value
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    try:
+        joint_check(
+            group,
+            world_size,
+            {"error": error},
+            "opening peer mappings",
+            collective_name="CUDA IPC buffer creation",
+        )
+    except ValueError:
+        free_shared_buffer(pointers, group=group)
+        raise
     return pointers
 
 
@@ -334,7 +410,7 @@ def free_shared_buffer(
     touched them) before calling.
 
     Teardown order matters for CUDA IPC: every rank first closes the peer
-    mappings it opened with ``cudaIpcOpenMemHandle``, a barrier confirms all
+    mappings it opened with ``cudaIpcOpenMemHandle``, an agreement confirms all
     mappings are closed everywhere, and only then does each rank ``cudaFree``
     its own allocation — freeing memory still IPC-mapped in a peer process is
     undefined behavior.
@@ -342,7 +418,9 @@ def free_shared_buffer(
     Parameters
     ----------
     pointers : list[int]
-        Per-rank pointer list returned by :func:`create_shared_buffer`.
+        Per-rank pointer list returned by :func:`create_shared_buffer`. Entries
+        are set to ``0`` after successful close/free. Keep this same list on
+        failure and retry collectively; completed releases are not repeated.
     group : torch.distributed.ProcessGroup, optional
         Process group used during allocation.  Defaults to
         ``dist.group.WORLD``.
@@ -350,10 +428,33 @@ def free_shared_buffer(
     if group is None:
         group = dist.group.WORLD
     rank = dist.get_rank(group=group)
-    for i, ptr in enumerate(pointers or []):
-        if i != rank and ptr is not None:
-            cudart.cudaIpcCloseMemHandle(ctypes.c_void_p(ptr))
-    dist.barrier(group=group)
-    if pointers and len(pointers) > rank and pointers[rank] is not None:
-        cudart.cudaFree(ctypes.c_void_p(pointers[rank]))
-    dist.barrier(group=group)
+    world_size = dist.get_world_size(group=group)
+    error = None
+    try:
+        for i, ptr in enumerate(pointers or []):
+            if i != rank and ptr:
+                cudart.cudaIpcCloseMemHandle(ctypes.c_void_p(ptr))
+                pointers[i] = 0
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    joint_check(
+        group,
+        world_size,
+        {"error": error},
+        "closing peer mappings",
+        collective_name="CUDA IPC buffer release",
+    )
+    error = None
+    try:
+        if pointers and len(pointers) > rank and pointers[rank]:
+            cudart.cudaFree(ctypes.c_void_p(pointers[rank]))
+            pointers[rank] = 0
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    joint_check(
+        group,
+        world_size,
+        {"error": error},
+        "freeing local allocations",
+        collective_name="CUDA IPC buffer release",
+    )
