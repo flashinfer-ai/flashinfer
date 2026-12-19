@@ -764,3 +764,98 @@ def test_error_pre_allocated_wrong_shape():
             epsilon=EPSILON,
             norm_out=wrong_norm_out,
         )
+
+
+@pytest.mark.parametrize(
+    "mode,pass_gate_bias,pass_scale_bias,pass_shift_bias",
+    [
+        ("gate_residual_gamma_beta", False, False, False),
+        ("residual_scale_shift", False, False, False),
+        ("residual_scale_shift", False, False, True),
+        ("residual_scale_shift", False, True, False),
+        ("gate_residual_scale_shift", False, False, False),
+        ("gate_residual_scale_shift", True, False, False),
+    ],
+)
+def test_fused_dit_layernorm_none_and_partial_biases(
+    mode, pass_gate_bias, pass_scale_bias, pass_shift_bias
+):
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    batch_size, seq_len = 2, 4
+
+    input_tensor = torch.randn(
+        batch_size, seq_len, HIDDEN_DIM, dtype=torch.bfloat16, device=device
+    )
+    residual = torch.randn_like(input_tensor)
+    wan = _make_wan_temb_inputs(batch_size, seq_len, HIDDEN_DIM, device)
+    temb_chunks = wan["temb"].chunk(6, dim=2)
+    shift = temb_chunks[0].squeeze(2)
+    scale = temb_chunks[1].squeeze(2)
+    gate = temb_chunks[2].squeeze(2)
+    gamma = torch.randn(HIDDEN_DIM, dtype=torch.float32, device=device)
+    beta = torch.randn(HIDDEN_DIM, dtype=torch.float32, device=device)
+    zero_bias = torch.zeros(HIDDEN_DIM, dtype=torch.float32, device=device)
+
+    gb = wan["gate_bias"] if pass_gate_bias else None
+    sb = wan["scale_bias"] if pass_scale_bias else None
+    shb = wan["shift_bias"] if pass_shift_bias else None
+
+    if mode == "gate_residual_gamma_beta":
+        res_out, norm_out = fused_dit_gate_residual_layernorm_gamma_beta(
+            input_tensor, residual, gate, gamma, beta, gate_bias=gb, epsilon=EPSILON
+        )
+        res_ref, norm_ref = fused_dit_gate_residual_layernorm_gamma_beta(
+            input_tensor,
+            residual,
+            gate,
+            gamma,
+            beta,
+            gate_bias=gb if gb is not None else zero_bias,
+            epsilon=EPSILON,
+        )
+    elif mode == "residual_scale_shift":
+        res_out, norm_out = fused_dit_residual_layernorm_scale_shift(
+            input_tensor,
+            scale,
+            shift,
+            residual=residual,
+            scale_bias=sb,
+            shift_bias=shb,
+            epsilon=EPSILON,
+        )
+        res_ref, norm_ref = fused_dit_residual_layernorm_scale_shift(
+            input_tensor,
+            scale,
+            shift,
+            residual=residual,
+            scale_bias=sb if sb is not None else zero_bias,
+            shift_bias=shb if shb is not None else zero_bias,
+            epsilon=EPSILON,
+        )
+    else:
+        res_out, norm_out = fused_dit_gate_residual_layernorm_scale_shift(
+            input_tensor,
+            residual,
+            gate,
+            scale,
+            shift,
+            gate_bias=gb,
+            scale_bias=sb,
+            shift_bias=shb,
+            epsilon=EPSILON,
+        )
+        res_ref, norm_ref = fused_dit_gate_residual_layernorm_scale_shift(
+            input_tensor,
+            residual,
+            gate,
+            scale,
+            shift,
+            gate_bias=gb if gb is not None else zero_bias,
+            scale_bias=sb if sb is not None else zero_bias,
+            shift_bias=shb if shb is not None else zero_bias,
+            epsilon=EPSILON,
+        )
+
+    assert torch.equal(res_out, res_ref)
+    assert torch.equal(norm_out, norm_ref)
