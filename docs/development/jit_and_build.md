@@ -96,6 +96,14 @@ the install location. A miss or an unloadable object falls through to the
 mutable cache and JIT; provider directories are never written. Strict source
 keys (`FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY=1`) do not match provider objects.
 
+Because the versions must match exactly, release and nightly providers are built
+on `provider_runtime_stack` in `ci/cuda-versions.json`, the `apache-tvm-ffi` and
+`nvidia-cutlass-dsl` versions that vLLM and SGLang pin, not on the newest
+releases. The build adds them to its pip constraints, provider validation
+rejects a CuTe-DSL `meta.json` recorded on any other stack, and the release
+build runs `scripts/infra/check_engine_stack_pins.py` against both engines'
+main branches. Bump the stack together with the engines.
+
 Operations register in `flashinfer/jit/cute_dsl_aot.py`
 (`CuteDslAOTOperation`: module name, architectures, kernel configs, spec factory).
 Provider builds export them without a GPU in spawned workers
