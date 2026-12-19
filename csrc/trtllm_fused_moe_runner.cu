@@ -21,6 +21,7 @@
 #include "flashinfer/trtllm/batched_gemm/KernelRunner.h"
 #include "flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export/trtllm/gen/DtypeDecl.h"
 #include "flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export/trtllm/gen/SfLayoutDecl.h"
+#include "flashinfer/trtllm/common/config.h"
 #include "flashinfer/trtllm/fused_moe/DevKernel.h"
 #include "flashinfer/trtllm/fused_moe/RoutingKernel.h"
 #include "flashinfer/trtllm/fused_moe/runner.h"
@@ -28,7 +29,7 @@
 #include "tensorrt_llm/kernels/nvfp4Recipe.h"
 #include "tensorrt_llm/kernels/quantization.h"
 
-namespace tensorrt_llm {
+TRTLLM_NAMESPACE_BEGIN
 namespace kernels {
 namespace trtllmgen_moe {
 
@@ -133,6 +134,8 @@ static inline EltwiseActType activationTypeToEltwiseActType(ActivationType actTy
   switch (actType) {
     case ActivationType::Relu2:
       return EltwiseActType::Relu2;
+    case ActivationType::ClampedRelu2:
+      return EltwiseActType::ClampedRelu2;
     case ActivationType::Identity:
       return EltwiseActType::None;
     default:
@@ -149,9 +152,15 @@ tensorrt_llm::kernels::TrtllmGenBatchedGemmRunnerOptions getOptions(
     batchedGemm::gemm::MatrixLayout weightLayout, batchedGemm::gemm::BiasType biasType,
     bool usePerTokenScaling, bool usePerChannelScaling) {
   int64_t actTypeInt = static_cast<int64_t>(activationType);
-  FLASHINFER_CHECK(
-      0 <= actTypeInt && actTypeInt < static_cast<int64_t>(ActivationType::InvalidType),
-      "Unknown activation type", serializeActivationType(activationType), "of enum", actTypeInt);
+  bool validActivation =
+      0 <= actTypeInt && actTypeInt < static_cast<int64_t>(ActivationType::InvalidType);
+  validActivation = validActivation ||
+                    (activationType == ActivationType::ClampedRelu2 &&
+                     ((dtypeAct == btg::Dtype::MxE4m3 && dtypeWeights == btg::Dtype::MxE4m3) ||
+                      (dtypeAct == btg::Dtype::Bfloat16 && dtypeWeights == btg::Dtype::Bfloat16)) &&
+                     !useDeepSeekFp8);
+  FLASHINFER_CHECK(validActivation, "Unknown or unsupported activation type",
+                   serializeActivationType(activationType), "of enum", actTypeInt);
   bool isGatedAct = isGatedActivation(activationType);
   bool useBiasMn = biasType == batchedGemm::gemm::BiasType::Mn;
   // ReorderAndShuffle is only supported on fused-act (gated) paths in trtllm-gen.
@@ -512,6 +521,7 @@ void Runner::setOpsData(MoERunnerArgs const& args, MoEWorkspace const& workspace
       args.intermediate_size * (isGatedActivation(args.activation_type) ? 2 : 1);
   activationData.topK = totalExpertsPerToken;
   activationData.numTokens = args.num_tokens;
+  activationData.numActiveTokensPtr = args.num_active_tokens_ptr;
   activationData.expandedIdxToPermutedIdx = workspace.expanded_idx_to_permuted_idx;
 
   activationData.totalNumPaddedTokens = workspace.total_num_padded_tokens;
@@ -533,6 +543,8 @@ void Runner::setOpsData(MoERunnerArgs const& args, MoEWorkspace const& workspace
   if (args.do_finalize) {
     // Setup finalize data
     finalizeData.mDtypeElt = args.mDtypeOut;
+    finalizeData.mDtypeOut = args.mDtypeFinalizeOut;
+    finalizeData.numActiveTokensPtr = args.num_active_tokens_ptr;
     finalizeData.mDtypeExpW = args.mDtypeExpW;
     finalizeData.mUsePdl = enablePdl;
     finalizeData.mUseDeepSeekFp8 = false;
@@ -1039,4 +1051,4 @@ void Runner::runLocalized(MoERunnerArgs const& args, MoEWorkspace const& workspa
 
 }  // namespace trtllmgen_moe
 }  // namespace kernels
-}  // namespace tensorrt_llm
+TRTLLM_NAMESPACE_END

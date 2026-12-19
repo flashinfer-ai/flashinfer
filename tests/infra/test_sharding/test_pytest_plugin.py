@@ -200,3 +200,25 @@ def test_plugin_emits_detailed_failure_event_as_soon_as_report_is_available(
     assert failure["nodeid"].endswith("test_failure.py::test_failure")
     assert failure["phase"] == "call"
     assert "specific failure detail" in failure["diagnostic"]
+
+
+def test_full_option_is_shared_by_native_and_matrix_plugins(tmp_path: Path) -> None:
+    test_file = tmp_path / "test_matrix.py"
+    test_file.write_text("""
+from tests.infra.test_helpers.parametrize import parametrize_product
+@parametrize_product({"x": [1, 2], "y": [3, 4]}, regular=[(1, 3)])
+def test_case(x, y):
+    assert x < y
+""")
+    # The real root conftest loads the matrix plugin after the native plugin;
+    # explicitly load both here to reproduce that integration without CUDA.
+    result = _pytest(
+        tmp_path,
+        "-p",
+        "tests.infra.test_helpers.parametrize",
+        "--full",
+        f"--junitxml={tmp_path / 'matrix.xml'}",
+        str(test_file),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(ET.parse(tmp_path / "matrix.xml").getroot().findall(".//testcase")) == 4

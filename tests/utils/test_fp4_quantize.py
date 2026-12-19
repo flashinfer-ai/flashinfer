@@ -41,9 +41,11 @@ from flashinfer.quantization.nvfp4_quantization_utils import (
 )
 from flashinfer.quantization.fp4_quantization import NVFP4_QUANT_ENV_VARS
 from flashinfer.utils import (
+    get_compute_capability,
     is_sm100a_supported,
     is_sm110a_supported,
     is_sm12x_supported,
+    version_at_least,
 )
 
 pytestmark = pytest.mark.long_running
@@ -55,7 +57,14 @@ def _is_fp4_supported(device: torch.device) -> bool:
         is_sm100a_supported(device)
         or is_sm110a_supported(device)
         or is_sm12x_supported(device)
+        or get_compute_capability(device)[0] == 8
+        and version_at_least(torch.version.cuda, "12.8")
     )
+
+
+def _skip_below_sm90(device, feature: str) -> None:
+    if get_compute_capability(torch.device(device))[0] < 9:
+        pytest.skip(f"{feature} requires SM90+")
 
 
 DTYPES = [torch.float16, torch.bfloat16]
@@ -926,6 +935,14 @@ def _te_ref_scale_bytes_for_layout(
 
 
 @pytest.fixture(autouse=True)
+def restore_default_device():
+    """Restore torch's default device, which tests here set and other test files inherit."""
+    previous = torch.get_default_device()
+    yield
+    torch.set_default_device(previous)
+
+
+@pytest.fixture(autouse=True)
 def set_nvfp4_quant_env():
     """Set NVFP4 quantization env vars for one test."""
     env_names = NVFP4_QUANT_ENV_VARS + ("TRTLLM_DISABLE_FP4_QUANT_FAST_MATH",)
@@ -1349,6 +1366,77 @@ def test_nvfp4_quantize_per_token_cute_dsl_wide_rows(
     # the per-token scale is the row absmax on the [-448*6, 448*6] encode range
     expected = x.float().abs().amax(dim=1) * global_scale_inv
     torch.testing.assert_close(pts_cute, expected, rtol=1e-6, atol=0)
+
+
+@pytest.mark.parametrize("m", [1, 17, 300])
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_cuda_quantize_partial_warp_and_non_warp_block_dim(
+    m: int, dtype: torch.dtype, device: str
+) -> None:
+    """Regression test for #14668 (cvt_sf_group_shfl_mask): verify the CUDA
+    quantization kernels when a warp straddles a swizzled SF column-padding
+    boundary or when blockDim.x is not a multiple of 32."""
+    if not _is_fp4_supported(torch.device(device)):
+        pytest.skip("FP4/MXFP8 requires compute capability >= 10 and CUDA >= 12.8")
+
+    from flashinfer import mxfp8_quantize
+
+    torch.manual_seed(7)
+    gs = torch.ones(1, dtype=torch.float32, device=device)
+
+    # 1. MXFP8 (SF_VEC_SIZE=32) with n=96 (3 SF blocks -> 1 padding block in 128x4)
+    #    and n=2080 (65 SF blocks -> multi-pass partial warp).
+    for n in (96, 2080):
+        x = torch.randn((m, n), dtype=dtype, device=device)
+        q_swz, sf_swz = mxfp8_quantize(x, is_sf_swizzled_layout=True, backend="cuda")
+        q_lin, sf_lin = mxfp8_quantize(x, is_sf_swizzled_layout=False, backend="cuda")
+        torch.testing.assert_close(
+            q_swz.view(torch.uint8), q_lin.view(torch.uint8), rtol=0, atol=0
+        )
+        if _is_cute_dsl_available():
+            q_cute, sf_cute = mxfp8_quantize(
+                x, is_sf_swizzled_layout=True, backend="cute-dsl"
+            )
+            torch.testing.assert_close(
+                q_swz.view(torch.uint8), q_cute.view(torch.uint8), rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                sf_swz.reshape(-1), sf_cute.reshape(-1), rtol=0, atol=0
+            )
+
+    # 2. MXFP4 (SF_VEC_SIZE=32): n=1600 launches blockDim.x=200 (last warp has 8
+    #    lanes); FP8->MXFP4 with n=64 launches blockDim.x=4 (4 lanes in warp).
+    x_1600 = torch.randn((m, 1600), dtype=dtype, device=device)
+    q_mxfp4_swz, _ = fp4_quantize(
+        x_1600, gs, sf_vec_size=32, sf_use_ue8m0=True, is_sf_swizzled_layout=True
+    )
+    q_mxfp4_lin, _ = fp4_quantize(
+        x_1600, gs, sf_vec_size=32, sf_use_ue8m0=True, is_sf_swizzled_layout=False
+    )
+    torch.testing.assert_close(q_mxfp4_swz, q_mxfp4_lin, rtol=0, atol=0)
+
+    x_fp8_64 = torch.randn((m, 64), dtype=dtype, device=device).to(torch.float8_e4m3fn)
+    q_fp8_swz, _ = fp4_quantize(
+        x_fp8_64, gs, sf_vec_size=32, sf_use_ue8m0=True, is_sf_swizzled_layout=True
+    )
+    q_fp8_lin, _ = fp4_quantize(
+        x_fp8_64, gs, sf_vec_size=32, sf_use_ue8m0=True, is_sf_swizzled_layout=False
+    )
+    torch.testing.assert_close(q_fp8_swz, q_fp8_lin, rtol=0, atol=0)
+
+    # 3. NVFP4 (SF_VEC_SIZE=16) with n=48 (3 SF blocks -> 1 padding block in 128x4),
+    #    both standard and 4over6 recipes.
+    x_48 = torch.randn((m, 48), dtype=dtype, device=device)
+    for cfg in (None, NVFP44Over6Config(e4m3_max=256)):
+        q_nv_swz, _ = nvfp4_quantize(
+            x_48, gs, sfLayout=SfLayout.layout_128x4, backend="cuda", nvfp4_4over6=cfg
+        )
+        q_nv_lin, _ = nvfp4_quantize(
+            x_48, gs, sfLayout=SfLayout.layout_linear, backend="cuda", nvfp4_4over6=cfg
+        )
+        torch.testing.assert_close(q_nv_swz, q_nv_lin, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", CUDA_DEVICES)
@@ -2117,6 +2205,7 @@ def test_nvfp4_quantize_tma_matches_non_tma(
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "TMA")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2133,6 +2222,7 @@ def test_nvfp4_quantize_4over6_tma_matches_non_tma(
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "TMA")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2151,6 +2241,7 @@ def test_nvfp4_batched_quantize_fp8_tma_matches_non_tma(
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "TMA")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2211,6 +2302,7 @@ def test_nvfp4_quantize_tma_backend_parity(
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
+    _skip_below_sm90(device, "TMA")
 
     # TMA is opt-in outside SM107's large FP16/BF16 regime; force it on so this
     # test also exercises it on other architectures and input dtypes.
@@ -2284,6 +2376,7 @@ def test_nvfp4_quantize_tma_scale_stays_in_buffer(
 ) -> None:
     if not _is_fp4_supported(torch.device(device)):
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "TMA")
 
     torch.set_default_device(device)
     torch.manual_seed(42)
@@ -2335,6 +2428,7 @@ def test_nvfp4_quantize_tma_oob_rows(device: str) -> None:
         pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
     if not _is_cute_dsl_available():
         pytest.skip("CuTe-DSL not available")
+    _skip_below_sm90(device, "TMA")
 
     from flashinfer.quantization.kernels.nvfp4_quantize import (
         SF_LAYOUT_128x4,
@@ -2831,6 +2925,7 @@ def test_nvfp4_quantize_pdl_waits_for_global_scale(dtype, shape):
     device = torch.device("cuda:0")
     if not _is_fp4_supported(device):
         pytest.skip("Nvfp4 requires compute capability >= 10 and CUDA >= 12.8")
+    _skip_below_sm90(device, "PDL")
     torch.manual_seed(0)
     x = torch.randn(shape, device=device, dtype=dtype) * 5
     global_scale = (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / x.float().abs().max()
@@ -2851,3 +2946,335 @@ def test_nvfp4_quantize_pdl_waits_for_global_scale(dtype, shape):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("m", [1, 7, 64, 129, 512])
+@pytest.mark.parametrize("k", [64, 3072, 6144])
+@pytest.mark.parametrize("seed", [0, 1])
+@torch.inference_mode()
+def test_nvfp4_per_token_linear_scales_need_no_zero_fill(dtype, m, k, seed):
+    """The per-token NVFP4 quant writes every scale byte of the linear layout,
+    so its output does not depend on the scale buffer's previous contents."""
+    device = torch.device("cuda")
+    if not _is_fp4_supported(device):
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    from flashinfer.quantization.fp4_quantization import get_fp4_quantization_module
+
+    major, minor = torch.cuda.get_device_capability(device)
+    module = get_fp4_quantization_module(f"{major * 10 + minor}")
+    torch.manual_seed(seed)
+    x = torch.randn((m, k), dtype=dtype, device=device) * 3
+    x[0, :16] = 0  # an all-zero block: scale byte 0
+    if m > 1:
+        x[1] = 0  # an all-zero row: its scale bytes must still be written
+    linear = SfLayout.layout_linear.value
+
+    def run(fill):
+        out = torch.empty((m, k // 2), dtype=torch.uint8, device=device)
+        scale = torch.full((m, k // 16), fill, dtype=torch.uint8, device=device)
+        per_token = torch.empty((m,), dtype=torch.float32, device=device)
+        module.nvfp4_quant_and_per_token_scale_out_sm100(
+            x, 1.0, out, scale, per_token, None, linear
+        )
+        return out, scale, per_token
+
+    ref = run(0)
+    for fill in (0xAB, 0xFF):
+        for a, b in zip(run(fill), ref, strict=True):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    got = module.nvfp4_quant_and_per_token_scale_sm100(x, 1.0, None, linear)
+    for a, b in zip(got, ref, strict=True):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+@pytest.mark.gpu_resources(count=2)
+@torch.inference_mode()
+def test_fp4_quantize_non_current_device():
+    """CUDA FP4 quantization ops run on the input tensor's device when another GPU is current."""
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires two GPUs")
+    dev1 = torch.device("cuda:1")
+    if not _is_fp4_supported(dev1):
+        pytest.skip("FP4 quantization requires compute capability >= 10")
+    from flashinfer.quantization.fp4_quantization import get_fp4_quantization_module
+
+    major, minor = torch.cuda.get_device_capability(dev1)
+    module = get_fp4_quantization_module(f"{major}{minor}")
+
+    torch.manual_seed(0)
+    m, k = 256, 2048
+    x = torch.randn((m, k), dtype=torch.bfloat16, device=dev1)
+    gs = ((FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / x.float().abs().max()).reshape(1)
+    bx = torch.randn((2, m, k), dtype=torch.bfloat16, device=dev1)
+    bgs = ((FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / bx.float().abs().max()).reshape(1)
+    ex = torch.randn((2, m, 2 * k), dtype=torch.bfloat16, device=dev1)
+    egs = (FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX) / silu_and_mul(ex).float().amax(
+        dim=(1, 2)
+    )
+    mask = torch.tensor([m, m], dtype=torch.int32, device=dev1)
+    raw_sf = torch.randint(0, 256, (m, k // 16), dtype=torch.uint8, device=dev1)
+
+    with torch.cuda.device(1):
+        ref_nvfp4 = fp4_quantize(
+            x,
+            gs,
+            sf_vec_size=16,
+            sf_use_ue8m0=False,
+            is_sf_swizzled_layout=True,
+            backend="cuda",
+        )
+        ref_mxfp4 = fp4_quantize(
+            x,
+            None,
+            sf_vec_size=32,
+            sf_use_ue8m0=True,
+            is_sf_swizzled_layout=True,
+            backend="cuda",
+        )
+        ref_nvfp4_wrap = nvfp4_quantize(
+            x, gs, sfLayout=SfLayout.layout_128x4, backend="cuda"
+        )
+        ref_mxfp4_wrap = mxfp4_quantize(
+            x, sfLayout=SfLayout.layout_128x4, backend="cuda"
+        )
+        ref_pt_wrap = nvfp4_quantize(
+            x,
+            gs,
+            sfLayout=SfLayout.layout_128x4,
+            per_token_activation=True,
+            backend="cuda",
+        )
+        ref_pt = module.nvfp4_quant_and_per_token_scale_sm100(
+            x, 1.0, None, SfLayout.layout_128x4.value
+        )
+        ref_batched = nvfp4_batched_quantize(bx, bgs)
+        ref_experts = silu_and_mul_scaled_nvfp4_experts_quantize(ex, mask, egs)
+        ref_interleave = block_scale_interleave(raw_sf)
+        has_cute = _is_cute_dsl_available()
+        if has_cute:
+            ref_nvfp4_cute = nvfp4_quantize(
+                x, gs, sfLayout=SfLayout.layout_128x4, backend="cute-dsl"
+            )
+            ref_mxfp4_cute = mxfp4_quantize(
+                x, sfLayout=SfLayout.layout_128x4, backend="cute-dsl"
+            )
+            ref_pt_cute = nvfp4_quantize(
+                x,
+                gs,
+                sfLayout=SfLayout.layout_128x4,
+                per_token_activation=True,
+                backend="cute-dsl",
+            )
+
+    non_default_stream = torch.cuda.Stream(device=dev1)
+    for stream_ctx in (
+        torch.cuda.stream(torch.cuda.default_stream(dev1)),
+        torch.cuda.stream(non_default_stream),
+    ):
+        with stream_ctx, torch.cuda.device(0):
+            got_nvfp4 = fp4_quantize(
+                x,
+                gs,
+                sf_vec_size=16,
+                sf_use_ue8m0=False,
+                is_sf_swizzled_layout=True,
+                backend="cuda",
+            )
+            got_mxfp4 = fp4_quantize(
+                x,
+                None,
+                sf_vec_size=32,
+                sf_use_ue8m0=True,
+                is_sf_swizzled_layout=True,
+                backend="cuda",
+            )
+            got_nvfp4_wrap = nvfp4_quantize(
+                x, gs, sfLayout=SfLayout.layout_128x4, backend="cuda"
+            )
+            got_mxfp4_wrap = mxfp4_quantize(
+                x, sfLayout=SfLayout.layout_128x4, backend="cuda"
+            )
+            got_pt_wrap = nvfp4_quantize(
+                x,
+                gs,
+                sfLayout=SfLayout.layout_128x4,
+                per_token_activation=True,
+                backend="cuda",
+            )
+            got_pt = module.nvfp4_quant_and_per_token_scale_sm100(
+                x, 1.0, None, SfLayout.layout_128x4.value
+            )
+            got_batched = nvfp4_batched_quantize(bx, bgs)
+            got_experts = silu_and_mul_scaled_nvfp4_experts_quantize(ex, mask, egs)
+            got_interleave = block_scale_interleave(raw_sf)
+            if has_cute:
+                got_nvfp4_cute = nvfp4_quantize(
+                    x, gs, sfLayout=SfLayout.layout_128x4, backend="cute-dsl"
+                )
+                got_mxfp4_cute = mxfp4_quantize(
+                    x, sfLayout=SfLayout.layout_128x4, backend="cute-dsl"
+                )
+                got_pt_cute = nvfp4_quantize(
+                    x,
+                    gs,
+                    sfLayout=SfLayout.layout_128x4,
+                    per_token_activation=True,
+                    backend="cute-dsl",
+                )
+
+        torch.cuda.synchronize(0)
+        torch.cuda.synchronize(1)
+
+        pairs = [
+            (got_nvfp4, ref_nvfp4),
+            (got_mxfp4, ref_mxfp4),
+            (got_nvfp4_wrap, ref_nvfp4_wrap),
+            (got_mxfp4_wrap, ref_mxfp4_wrap),
+            (got_pt_wrap, ref_pt_wrap),
+            (got_pt, ref_pt),
+            (got_batched, ref_batched),
+            (got_experts, ref_experts),
+            ((got_interleave,), (ref_interleave,)),
+        ]
+        if has_cute:
+            pairs.extend(
+                [
+                    (got_nvfp4_cute, ref_nvfp4_cute),
+                    (got_mxfp4_cute, ref_mxfp4_cute),
+                    (got_pt_cute, ref_pt_cute),
+                ]
+            )
+        for got_tuple, ref_tuple in pairs:
+            for g, r in zip(got_tuple, ref_tuple, strict=True):
+                assert g.device == dev1
+                assert torch.equal(g.view(torch.uint8), r.view(torch.uint8))
+
+    # Verify the launch actually uses dev1's active non-default stream (not stream 0).
+    delayed_gs = torch.full_like(gs, gs.item() / 4)
+    torch.cuda.synchronize(1)
+    with torch.cuda.stream(non_default_stream), torch.cuda.device(0):
+        late_store(delayed_gs, gs.item())
+        stream_q, stream_sf = nvfp4_quantize(
+            x,
+            delayed_gs,
+            sfLayout=SfLayout.layout_128x4,
+            enable_pdl=False,
+            backend="cuda",
+        )
+    non_default_stream.synchronize()
+    assert torch.equal(stream_q.view(torch.uint8), ref_nvfp4_wrap[0].view(torch.uint8))
+    assert torch.equal(stream_sf.view(torch.uint8), ref_nvfp4_wrap[1].view(torch.uint8))
+
+    with torch.cuda.device(0), pytest.raises((RuntimeError, ValueError)):
+        module.fp4_quantize_sm100(x, gs.to("cuda:0"))
+
+
+@pytest.mark.parametrize("rows_per_group", [32, 48])
+@pytest.mark.parametrize("use_4over6", [False, True])
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_nvfp4_per_token_sf_rows_per_group_zeroes_all_inactive_rows(
+    rows_per_group: int, use_4over6: bool, device: str
+) -> None:
+    """Public sf_rows_per_group zeroes every inactive SF row inside each logical
+    group, while internal opt-in sf_zero_alignment=16 matches live rows and
+    zeroes up to the 16-row alignment boundary."""
+    dev = torch.device(device)
+    if not _is_fp4_supported(dev):
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    if not _is_cute_dsl_available():
+        pytest.skip("CuTe-DSL not available")
+
+    from flashinfer.quantization.kernels.nvfp4_quantize import (
+        SF_LAYOUT_128x4,
+        _nvfp4_quantize_per_token_cute_dsl,
+        nvfp4_quantize_per_token_cute_dsl,
+    )
+
+    torch.manual_seed(0)
+    lives = [9, 20, 0, rows_per_group]
+    m = rows_per_group * len(lives)
+    k = 256
+    sf_rows_per_group = 128
+    padded_cols = ((k // 16 + 3) // 4) * 4
+    x = torch.randn((m, k), dtype=torch.bfloat16, device=dev)
+    gs_inv = torch.tensor([1.0], dtype=torch.float32, device=dev)
+    row_limits = torch.tensor(
+        [g * rows_per_group + lv for g, lv in enumerate(lives)],
+        dtype=torch.int32,
+        device=dev,
+    )
+    cfg = NVFP44Over6Config() if use_4over6 else None
+
+    def _row_sf_indices(phys_r: int) -> list[int]:
+        m_tile = phys_r // 128
+        row_in_tile = phys_r % 128
+        r32 = row_in_tile % 32
+        g4 = row_in_tile // 32
+        return [
+            (m_tile * (padded_cols // 4) + c // 4) * 512 + r32 * 16 + g4 * 4 + (c % 4)
+            for c in range(padded_cols)
+        ]
+
+    # Poison PyTorch's caching allocator so any skipped inactive SF write surfaces.
+    poison = torch.full(
+        (len(lives) * sf_rows_per_group * padded_cols,),
+        0xAA,
+        dtype=torch.uint8,
+        device=dev,
+    )
+    del poison
+
+    q_pub, sf_pub, pts_pub = nvfp4_quantize_per_token_cute_dsl(
+        x,
+        gs_inv,
+        sf_layout=SF_LAYOUT_128x4,
+        nvfp4_4over6=cfg,
+        row_limits=row_limits,
+        rows_per_group=rows_per_group,
+        sf_rows_per_group=sf_rows_per_group,
+    )
+    sf_pub_flat = sf_pub.reshape(-1).cpu()
+    for g, lv in enumerate(lives):
+        for r in range(lv, rows_per_group):
+            idxs = _row_sf_indices(g * sf_rows_per_group + r)
+            assert (sf_pub_flat[idxs] == 0).all(), (
+                f"stale inactive SF at group={g}, row={r} (live={lv}, rpg={rows_per_group})"
+            )
+
+    poison = torch.full(
+        (len(lives) * sf_rows_per_group * padded_cols,),
+        0xAA,
+        dtype=torch.uint8,
+        device=dev,
+    )
+    del poison
+
+    q_opt, sf_opt, pts_opt = _nvfp4_quantize_per_token_cute_dsl(
+        x,
+        gs_inv,
+        sf_layout=SF_LAYOUT_128x4,
+        nvfp4_4over6=cfg,
+        row_limits=row_limits,
+        rows_per_group=rows_per_group,
+        sf_rows_per_group=sf_rows_per_group,
+        sf_zero_alignment=16,
+    )
+    sf_opt_flat = sf_opt.reshape(-1).cpu()
+    for g, lv in enumerate(lives):
+        g_start = g * rows_per_group
+        if lv > 0:
+            assert torch.equal(
+                q_opt[g_start : g_start + lv], q_pub[g_start : g_start + lv]
+            )
+            assert torch.equal(
+                pts_opt[g_start : g_start + lv], pts_pub[g_start : g_start + lv]
+            )
+            for r in range(lv):
+                idxs = _row_sf_indices(g * sf_rows_per_group + r)
+                assert torch.equal(sf_opt_flat[idxs], sf_pub_flat[idxs])
+        zero_end = ((lv + 15) // 16) * 16
+        for r in range(lv, zero_end):
+            idxs = _row_sf_indices(g * sf_rows_per_group + r)
+            assert (sf_opt_flat[idxs] == 0).all()

@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     import torch
 
     from flashinfer.autotuner import TuningContext
-    from .....kernel_src.sm107.next_cutedsl_megamoe.shim.block_scaled import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.block_scaled import (
         Sm107BlockScaledSymmBuffer,
         TransformedBlockScaledWeights,
     )
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 def tuning_context() -> TuningContext:
     from flashinfer.autotuner import AutoTuner
-    from .....kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_protocol import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
         NAMESPACE,
         validate_context,
     )
@@ -51,7 +51,7 @@ def needs_selection(
 
 
 def tuning_identity(context: TuningContext) -> tuple:
-    from .....kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_measurement import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_measurement import (
         measurement_settings,
     )
 
@@ -144,7 +144,7 @@ def prepare_auto_configuration(
     if not select:
         record_prepared(state, context)
         return
-    from .....kernel_src.sm107.next_cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
         KNOB_KEYS,
         sm107_candidates,
     )
@@ -154,6 +154,7 @@ def prepare_auto_configuration(
         state.initial_knobs = {name: getattr(cfg, name) for name in KNOB_KEYS}
     candidates = sm107_candidates(
         cfg.quant_kind,
+        provider=cfg.provider,
         batch_invariant=getattr(cfg, "batch_invariant", False),
         kernel_variant=cfg.kernel_variant,
         allow_in_kernel_fc2_reduce=backend._kernel_config.in_kernel_fc2_reduce
@@ -189,7 +190,7 @@ def prepare_auto_configuration(
         record_prepared(state, context)
         return
     if winner is None and state.winner is not None:
-        from .....kernel_src.sm107.next_cutedsl_megamoe.shim.autotune import (
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.autotune import (
             _prepare_collectively,
         )
 
@@ -212,11 +213,11 @@ def prepare_auto_configuration(
 
 
 def ep_tuning_contract(backend, fleet_params):
-    from .....kernel_src.sm107.next_cutedsl_megamoe.shim import knob_cache
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
 
     cfg = backend._resolved_config(fleet_params)
     return {
-        "revision": knob_cache.BACKEND_REVISION,
+        "revision": knob_cache.backend_revision(cfg.provider),
         "quantization": cfg.quant_kind,
         "intermediate": cfg.intermediate,
         "top_k": cfg.num_topk,
@@ -253,21 +254,33 @@ def ep_tuning_contract(backend, fleet_params):
 
 
 def ep_selected_config(backend, workspace):
-    import dataclasses
-    from .....kernel_src.sm107.next_cutedsl_megamoe import KNOB_KEYS
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import KNOB_KEYS
 
+    cfg = workspace.config
+    knob_keys = KNOB_KEYS
+    if cfg.batch_invariant:
+        from ..sm100.common.block_scaled_batch_invariant import (
+            block_scaled_batch_invariant_default_knobs,
+        )
+
+        implementation = "genphase" if cfg.kernel_variant == "genphase" else "standard"
+        knob_keys = tuple(
+            block_scaled_batch_invariant_default_knobs(
+                cfg, implementation, arch="sm_107"
+            )
+        )
     return dataclasses.replace(
         backend._kernel_config,
-        kernel_variant=workspace.config.kernel_variant,
-        knobs={name: getattr(workspace.config, name) for name in KNOB_KEYS},
+        kernel_variant=cfg.kernel_variant,
+        knobs={name: getattr(cfg, name) for name in knob_keys},
     )
 
 
 def ep_force_tune(backend, workspace, tensors, weights, output):
     from flashinfer.autotuner import AutoTuner
     from .forward_tuning import ForwardExecution
-    from .....kernel_src.sm107.next_cutedsl_megamoe import sm107_candidates
-    from .....kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_protocol import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import sm107_candidates
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
         NAMESPACE,
         RubinTuningProtocol,
     )
@@ -294,6 +307,7 @@ def ep_force_tune(backend, workspace, tensors, weights, output):
             num_tokens=tensors.num_tokens,
             candidates=sm107_candidates(
                 cfg.quant_kind,
+                provider=cfg.provider,
                 kernel_variant=cfg.kernel_variant,
                 batch_invariant=getattr(cfg, "batch_invariant", False),
                 allow_in_kernel_fc2_reduce=backend._kernel_config.in_kernel_fc2_reduce

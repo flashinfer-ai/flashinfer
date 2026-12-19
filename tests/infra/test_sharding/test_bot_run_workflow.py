@@ -4,6 +4,7 @@ import io
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -19,7 +20,20 @@ import ai_test_scope as scope
 
 WORKFLOW_TEXT = (ROOT / ".github/workflows/ci-bot-commands.yml").read_text()
 NOTE_MARKER = "<!-- flashinfer-bot:ci-bot-commands-note -->"
-PR_WORKFLOW_TEXT = (ROOT / ".github/workflows/pr-test.yml").read_text()
+PR_WORKFLOW_TEXT = (ROOT / ".github/workflows/pr-test-dispatch.yml").read_text()
+RUNNER_WORKFLOW_TEXT = (ROOT / ".github/workflows/pr-test.yml").read_text()
+
+requires_posix_bash = unittest.skipIf(
+    sys.platform == "win32", "runs bash steps of the CI workflows"
+)
+
+
+def job_block(name, workflow_text=RUNNER_WORKFLOW_TEXT):
+    return re.split(
+        r"(?m)^  [\w-]+:\n",
+        workflow_text.split(f"\n  {name}:\n", 1)[1],
+        maxsplit=1,
+    )[0]
 
 
 def step_block(name, workflow_text=WORKFLOW_TEXT):
@@ -283,6 +297,7 @@ Path(arg('--note')).write_text('AI scope recommendation; review before running')
 
 
 class BotWorkflowTests(unittest.TestCase):
+    @requires_posix_bash
     def test_permission_gate_handles_roles_team_membership_and_missing_credentials(
         self,
     ):
@@ -332,6 +347,7 @@ class BotWorkflowTests(unittest.TestCase):
                         f"authorized={str(authorized).lower()}\n", output.read_text()
                     )
 
+    @requires_posix_bash
     def test_bot_account_runs_only_single_line_commands_without_lookups(self):
         # Automation posts exactly one command line with the bot token. Other
         # services post as the same account and echo outsider-controlled text,
@@ -408,6 +424,7 @@ class BotWorkflowTests(unittest.TestCase):
                         )
                         self.assertFalse(called.exists())
 
+    @requires_posix_bash
     def test_generated_notes_never_contain_a_live_command(self):
         # Model text reaches the note's reason line. Repeated "@"s must not
         # survive mention stripping as a fresh command at the start of a line.
@@ -439,6 +456,7 @@ class BotWorkflowTests(unittest.TestCase):
                     self.assertEqual(0, result.returncode, result.stderr)
                     self.assertEqual("command=unknown\n", output.read_text())
 
+    @requires_posix_bash
     def test_parser_ignores_quoted_inline_fenced_and_prose_mentions(self):
         for body in (
             "> @flashinfer-bot run",
@@ -520,6 +538,7 @@ class BotWorkflowTests(unittest.TestCase):
             ]
             return calls, (directory / "command").read_text()
 
+    @requires_posix_bash
     def test_ai_full_suite_clears_scope_and_publishes_pinned_snapshot_before_label(
         self,
     ):
@@ -543,6 +562,7 @@ class BotWorkflowTests(unittest.TestCase):
             all(index < label for index, args in enumerate(calls) if args in published)
         )
 
+    @requires_posix_bash
     def test_advisory_result_only_posts_comment_without_status_or_label_changes(self):
         calls, _ = self.run_workflow(SCOPE_MODE="advisory")
         self.assertTrue(any(args[:2] == ["pr", "comment"] for args in calls))
@@ -555,6 +575,7 @@ class BotWorkflowTests(unittest.TestCase):
         self.assertFalse(any("/statuses/" in arg for args in calls for arg in args))
         self.assertFalse(any(args[:2] == ["pr", "edit"] for args in calls))
 
+    @requires_posix_bash
     def test_failed_advisory_comment_still_reacts_without_starting_ci(self):
         calls, _ = self.run_workflow(SCOPE_MODE="advisory", COMMENT_FAIL="1")
         self.assertTrue(any("content=confused" in args for args in calls))
@@ -562,6 +583,7 @@ class BotWorkflowTests(unittest.TestCase):
         self.assertFalse(any("/statuses/" in arg for args in calls for arg in args))
         self.assertFalse(any(args[:2] == ["pr", "edit"] for args in calls))
 
+    @requires_posix_bash
     def test_full_run_clears_all_old_scope_chunks(self):
         calls, _ = self.run_workflow("@flashinfer-bot run all", SCOPE_MODE="full")
         published = [args for args in calls if any("/statuses/" in arg for arg in args)]
@@ -569,6 +591,7 @@ class BotWorkflowTests(unittest.TestCase):
         self.assertTrue(all("description=" in args for args in published))
         self.assertTrue(any("--add-label" in args for args in calls))
 
+    @requires_posix_bash
     def test_manual_scope_clears_an_earlier_automatic_snapshot(self):
         calls, _ = self.run_workflow(
             "@flashinfer-bot run tests/moe", SCOPE_MODE="manual"
@@ -578,6 +601,7 @@ class BotWorkflowTests(unittest.TestCase):
         self.assertIn("description=", snapshot[0])
         self.assertTrue(any("--add-label" in args for args in calls))
 
+    @requires_posix_bash
     def test_failures_and_head_changes_never_apply_ci_label(self):
         for setting in (
             "SELECT_FAIL",
@@ -597,6 +621,7 @@ class BotWorkflowTests(unittest.TestCase):
                 self.assertFalse(any("--add-label" in args for args in calls))
                 self.assertTrue(any("content=confused" in args for args in calls))
 
+    @requires_posix_bash
     def test_helper_timeout_posts_rejection_without_starting_ci(self):
         calls, _ = self.run_workflow(helper_timeout="1s", SELECT_TIMEOUT="1")
         self.assertFalse(any("--add-label" in args for args in calls))
@@ -605,12 +630,14 @@ class BotWorkflowTests(unittest.TestCase):
         comment = next(args for args in calls if args[:2] == ["pr", "comment"])
         self.assertTrue(any("No CI pipeline was started" in arg for arg in comment))
 
+    @requires_posix_bash
     def test_failed_label_request_reports_uncertainty_instead_of_claiming_no_run(self):
         calls, _ = self.run_workflow(LABEL_ADD_FAIL="1")
         comment = next(args for args in calls if args[:2] == ["pr", "comment"])
         self.assertTrue(any("check the PR's runs" in arg for arg in comment))
         self.assertTrue(any("content=confused" in args for args in calls))
 
+    @requires_posix_bash
     def test_rejection_preserves_helper_feedback_and_has_a_fallback(self):
         for note in ("Rejected: pytest ::selectors are not supported.", ""):
             with self.subTest(note=note):
@@ -626,6 +653,7 @@ class BotWorkflowTests(unittest.TestCase):
                 )
                 self.assertFalse(any("--add-label" in args for args in calls))
 
+    @requires_posix_bash
     def test_only_the_first_unfenced_command_is_used_for_scope_selection(self):
         calls, command = self.run_workflow(
             "```\n@flashinfer-bot run all\n```\n@flashinfer-bot run\nprose @flashinfer-bot run tests/evil"
@@ -646,6 +674,7 @@ class BotWorkflowTests(unittest.TestCase):
         handler = step("Handle @flashinfer-bot run")
         self.assertIn(f"NOTE_MARKER='{NOTE_MARKER}'", handler)
 
+    @requires_posix_bash
     def test_every_posted_note_carries_the_guard_marker(self):
         for settings in (
             {},
@@ -767,6 +796,7 @@ class MergeSnapshotWorkflowTests(unittest.TestCase):
             )
             return result, output.read_text() if output.exists() else ""
 
+    @requires_posix_bash
     def test_matching_merged_commit_parents_and_tree_are_accepted(self):
         result, output = self.verify(
             snapshot=self.snapshot_description(), required=True
@@ -775,6 +805,7 @@ class MergeSnapshotWorkflowTests(unittest.TestCase):
         self.assertIn("test_path=tests/gdn\n", output)
         self.assertIn("checkout_sha=" + self.head, output)
 
+    @requires_posix_bash
     def test_ai_full_suite_accepts_empty_scope_bound_to_its_snapshot(self):
         result, output = self.verify(
             snapshot=self.snapshot_description(scope=""),
@@ -785,6 +816,7 @@ class MergeSnapshotWorkflowTests(unittest.TestCase):
         self.assertIn("test_path=\n", output)
         self.assertIn("snapshot_tree=" + self.tree, output)
 
+    @requires_posix_bash
     def test_stale_github_event_does_not_replace_the_selected_merge(self):
         result, output = self.verify(
             snapshot=self.snapshot_description(),
@@ -796,41 +828,160 @@ class MergeSnapshotWorkflowTests(unittest.TestCase):
         self.assertIn("snapshot_tree=" + self.tree, output)
         self.assertIn("checkout_sha=" + self.head, output)
 
-    def test_gpu_source_preparation_recovers_shallow_head_ancestry(self):
-        with tempfile.TemporaryDirectory() as directory:
-            clone = Path(directory) / "checkout"
-            subprocess.run(
-                [
-                    "git",
-                    "clone",
-                    "--depth=1",
-                    "--branch=pr",
-                    self.repo.as_uri(),
-                    str(clone),
-                ],
-                check=True,
-                capture_output=True,
-            )
-            result = subprocess.run(
-                [
-                    "bash",
-                    "-euo",
-                    "pipefail",
-                    "-c",
-                    step("Prepare selected source and submodules", PR_WORKFLOW_TEXT),
-                ],
-                cwd=clone,
-                env=dict(os.environ, SELECTED_BASE=self.base, SELECTED_TREE=self.tree),
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(0, result.returncode, result.stderr)
-            tree = subprocess.check_output(
-                ["git", "rev-parse", "HEAD^{tree}"], cwd=clone, text=True
-            ).strip()
-            self.assertEqual(self.tree, tree)
-            self.assertTrue((clone / "pr.txt").exists())
+    @requires_posix_bash
+    def test_source_preparation_recovers_shallow_head_ancestry(self):
+        for job in ("test", "spec-lint"):
+            job_text = job_block(job)
+            checkout = job_text.split("uses: actions/checkout@", 1)[1].split(
+                "\n      - ", 1
+            )[0]
+            # Submodules must come from the verified tree, not the unmerged head.
+            self.assertNotIn("submodules:", checkout)
+            for use_snapshot in (True, False):
+                with (
+                    self.subTest(job=job, snapshot=use_snapshot),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    clone = Path(directory) / "checkout"
+                    subprocess.run(
+                        [
+                            "git",
+                            "clone",
+                            "--depth=1",
+                            "--branch=pr",
+                            self.repo.as_uri(),
+                            str(clone),
+                        ],
+                        check=True,
+                        capture_output=True,
+                    )
+                    result = subprocess.run(
+                        [
+                            "bash",
+                            "-euo",
+                            "pipefail",
+                            "-c",
+                            step("Prepare selected source and submodules", job_text),
+                        ],
+                        cwd=clone,
+                        env=dict(
+                            os.environ,
+                            SELECTED_BASE=self.base if use_snapshot else "",
+                            SELECTED_TREE=self.tree if use_snapshot else "",
+                        ),
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    expected = self.tree if use_snapshot else self.head + "^{tree}"
+                    expected_tree = subprocess.check_output(
+                        ["git", "rev-parse", expected], cwd=self.repo, text=True
+                    ).strip()
+                    tree = subprocess.check_output(
+                        ["git", "rev-parse", "HEAD^{tree}"], cwd=clone, text=True
+                    ).strip()
+                    self.assertEqual(expected_tree, tree)
+                    self.assertTrue((clone / "pr.txt").exists())
+                    self.assertEqual(
+                        "advanced base\n" if use_snapshot else "base\n",
+                        (clone / "base.txt").read_text(),
+                    )
 
+    @requires_posix_bash
+    def test_source_preparation_verifies_tree_before_initializing_submodules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            library = directory / "library"
+            library.mkdir()
+
+            def git(repo, *args):
+                return subprocess.check_output(
+                    ["git", "-C", str(repo), *args],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                ).strip()
+
+            git(library, "init", "--initial-branch=main")
+            git(library, "config", "user.name", "CI Snapshot Test")
+            git(library, "config", "user.email", "snapshot@example.invalid")
+            (library / "version.txt").write_text("old\n")
+            git(library, "add", ".")
+            git(library, "commit", "-m", "old dependency")
+            source = directory / "source"
+            git(self.repo, "clone", self.repo.as_uri(), str(source))
+            git(source, "config", "user.name", "CI Snapshot Test")
+            git(source, "config", "user.email", "snapshot@example.invalid")
+            git(source, "checkout", "-B", "pr", self.head)
+            git(
+                source,
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                str(library),
+                "dependency",
+            )
+            git(source, "commit", "-am", "add dependency")
+            head = git(source, "rev-parse", "HEAD")
+            head_tree = git(source, "rev-parse", "HEAD^{tree}")
+            (library / "version.txt").write_text("new\n")
+            git(library, "commit", "-am", "new dependency")
+            revision = git(library, "rev-parse", "HEAD")
+            git(source, "checkout", "-b", "selected-base")
+            git(source / "dependency", "fetch", "origin")
+            git(source / "dependency", "checkout", revision)
+            git(source, "commit", "-am", "advance dependency")
+            base = git(source, "rev-parse", "HEAD")
+            tree = git(source, "rev-parse", "HEAD^{tree}")
+
+            for job in ("test", "spec-lint"):
+                for expected_tree in (tree, head_tree):
+                    with self.subTest(job=job, matching_tree=expected_tree == tree):
+                        clone = directory / f"{job}-{expected_tree}"
+                        git(
+                            source,
+                            "clone",
+                            "--depth=1",
+                            "--branch=pr",
+                            source.as_uri(),
+                            str(clone),
+                        )
+                        self.assertEqual(head, git(clone, "rev-parse", "HEAD"))
+                        result = subprocess.run(
+                            [
+                                "bash",
+                                "-euo",
+                                "pipefail",
+                                "-c",
+                                step(
+                                    "Prepare selected source and submodules",
+                                    job_block(job),
+                                ),
+                            ],
+                            cwd=clone,
+                            env=dict(
+                                os.environ,
+                                SELECTED_BASE=base,
+                                SELECTED_TREE=expected_tree,
+                                # Only this local fixture uses file:// submodules.
+                                GIT_ALLOW_PROTOCOL="file",
+                            ),
+                            capture_output=True,
+                            text=True,
+                        )
+                        if expected_tree == tree:
+                            self.assertEqual(0, result.returncode, result.stderr)
+                            self.assertEqual(
+                                revision, git(clone / "dependency", "rev-parse", "HEAD")
+                            )
+                            self.assertEqual(
+                                "new\n", (clone / "dependency/version.txt").read_text()
+                            )
+                        else:
+                            self.assertNotEqual(0, result.returncode)
+                            self.assertFalse((clone / "dependency/.git").exists())
+
+    @requires_posix_bash
     def test_stale_or_malformed_automatic_snapshots_fail_before_scheduling(self):
         correct = self.snapshot_description()
         digest = hashlib.sha256(b"tests/gdn").hexdigest()[:16]
@@ -850,6 +1001,7 @@ class MergeSnapshotWorkflowTests(unittest.TestCase):
         digest = hashlib.sha256(scope.encode()).hexdigest()[:16]
         return " ".join((self.base, self.merge, self.tree, digest))
 
+    @requires_posix_bash
     def test_focused_label_never_falls_back_if_another_command_clears_metadata(self):
         for snapshot in (None, ""):
             with self.subTest(snapshot=snapshot):
@@ -857,6 +1009,7 @@ class MergeSnapshotWorkflowTests(unittest.TestCase):
                 self.assertNotEqual(0, result.returncode)
                 self.assertNotIn("test_path=", output)
 
+    @requires_posix_bash
     def test_only_focused_and_existing_run_labels_authorize_pr_ci(self):
         for label, authorized in (
             ("run-ci-focused", True),
@@ -873,6 +1026,8 @@ class MergeSnapshotWorkflowTests(unittest.TestCase):
                     env=dict(
                         os.environ,
                         GITHUB_OUTPUT=str(output),
+                        EVENT_NAME="pull_request",
+                        EVENT_REF="refs/pull/42/merge",
                         EVENT_ACTION="labeled",
                         LABEL_NAME=label,
                     ),
@@ -888,6 +1043,7 @@ class MergeSnapshotWorkflowTests(unittest.TestCase):
             PR_WORKFLOW_TEXT,
         )
 
+    @requires_posix_bash
     def test_manual_full_and_legacy_requests_do_not_require_snapshot_metadata(self):
         for snapshot in (None, ""):
             for requested_scope in ("", "tests/gdn"):
@@ -898,9 +1054,8 @@ class MergeSnapshotWorkflowTests(unittest.TestCase):
                     self.assertEqual(0, result.returncode, result.stderr)
                     self.assertIn("test_path=" + requested_scope + "\n", output)
 
-    def test_setup_and_test_jobs_checkout_immutable_commits(self):
-        self.assertIn("ref: ${{ github.sha }}", PR_WORKFLOW_TEXT)
-        self.assertIn("ref: ${{ needs.setup.outputs.checkout_sha }}", PR_WORKFLOW_TEXT)
+    def test_setup_checkout_uses_the_event_commit(self):
+        self.assertIn("ref: ${{ github.sha }}", job_block("setup", PR_WORKFLOW_TEXT))
 
 
 if __name__ == "__main__":

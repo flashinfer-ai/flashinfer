@@ -3,6 +3,7 @@
 import dataclasses
 
 import pytest
+
 import torch
 import torch.distributed as dist
 
@@ -10,9 +11,7 @@ from flashinfer import autotune_v2, moe_ep
 from flashinfer.autotuner import AutoTuner
 from flashinfer.autotune_cache import MeasurementPolicy
 from flashinfer.moe_ep.backends.mega.kernel.sm107 import variant_selection as selection
-from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim import (
-    autotune as native,
-)
+from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import autotune as native
 from tests.moe_ep.sm107_test_utils import (
     assert_prepared_eager_execution,
     assert_reference,
@@ -23,18 +22,17 @@ from tests.moe_ep.sm107_test_utils import (
 from tests.moe_ep.test_sm107_auto_multirank import rubin_bootstrap  # noqa: F401
 from tests.moe_ep import test_moe_ep_sm107_block_scaled_mega_multirank as problem
 
-
-@pytest.mark.gpu_2
-@pytest.mark.arch_rubin
-@pytest.mark.parametrize(
-    "kind,prequantized,scenario",
+# Keep the full scenario matrix at four ranks. Two representative native cases
+# cover the different expert partition at two ranks, with staged and prequantized
+# inputs, without repeating the cold-cache/CUPTI/capacity-change matrix.
+_VARIANT_CASES = (
     [
-        (kind, prequantized, "native")
+        (4, kind, prequantized, "native")
         for kind in ("nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8")
         for prequantized in (False, True)
     ]
     + [
-        ("mxfp4_mxfp8", False, scenario)
+        (4, "mxfp4_mxfp8", False, scenario)
         for scenario in (
             "graph-cold",
             "eager-cold",
@@ -44,9 +42,33 @@ from tests.moe_ep import test_moe_ep_sm107_block_scaled_mega_multirank as proble
             "native-skipped",
             "capacity-change",
         )
+    ]
+    + [
+        (2, "nvfp4", False, "native"),
+        (2, "mxfp4_mxfp8", True, "native"),
+    ]
+)
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.parametrize(
+    "ranks,kind,prequantized,scenario",
+    [
+        pytest.param(
+            ranks,
+            kind,
+            prequantized,
+            scenario,
+            id=f"gpu{ranks}-{kind}-{'prequantized' if prequantized else 'staged'}-{scenario}",
+            marks=pytest.mark.gpu_resources(
+                count=ranks, launcher="torchrun", ranks=ranks, architecture=107
+            ),
+        )
+        for ranks, kind, prequantized, scenario in _VARIANT_CASES
     ],
 )
 def test_variant_search_replay_and_handoff(
+    ranks,
     kind,
     prequantized,
     scenario,
@@ -56,8 +78,12 @@ def test_variant_search_replay_and_handoff(
 ):
     bootstrap = rubin_bootstrap
     rank, world = bootstrap.rank, bootstrap.world_size
+    if world != ranks:
+        # Direct fixed-size launches select their matching cases. Native runs
+        # turn this skip into a failure if the declared launcher was wrong.
+        pytest.skip(f"requires torchrun with exactly {ranks} ranks; got {world}")
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
-    from flashinfer.moe_ep.kernel_src.sm107.next_cutedsl_megamoe.shim.tuning_protocol import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
         NAMESPACE as NATIVE_NAMESPACE,
     )
 
@@ -179,7 +205,7 @@ def test_variant_search_replay_and_handoff(
         graph.replay()
         torch.cuda.synchronize()
         assert_reference(old_output, expected, kind)
-        transformed = layer._get_transformed_weights()
+        transformed = layer.get_transformed_weights()
         fixed = moe_ep.MoEEpLayer(
             bootstrap,
             fleet,

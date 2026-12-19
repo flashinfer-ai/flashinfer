@@ -11,6 +11,16 @@ class ForwardExecution:
         self.backend, self.tensors = backend, tensors
         self.quantize_input, self.output = quantize_input, output
 
+    def prepare_trial_output(self):
+        """Match the output layout without letting trials overwrite caller inputs."""
+        import torch
+
+        if self.output is not None:
+            output = self.output[: self.tensors.num_tokens]
+            self.output = torch.empty_strided(
+                output.shape, output.stride(), dtype=output.dtype, device=output.device
+            )
+
     def contract(self):
         from .....batch_invariant.spec import f32_bits
 
@@ -34,13 +44,22 @@ class ForwardExecution:
             "scales",
             "fc1_activation_per_token_scale",
         )
+        if getattr(cfg, "shared_expert", None) is not None:
+            batched += "shared_hidden_states", "shared_scales"
         inputs = {name: getattr(self.tensors, name) for name in batched}
         for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
             value = getattr(self.tensors, name)
             inputs[name] = value if value is not None else getattr(cfg, name, None)
+        # Staging takes normalization as a runtime scalar. Preserve its exact
+        # value in the batch-invariant arithmetic contract.
+        input_norm_const = (
+            getattr(cfg, "input_norm_const", 1.0)
+            if getattr(cfg, "batch_invariant", False)
+            else 1.0
+        )
         return {
             "quantize_input": self.quantize_input,
-            "input_norm_const": getattr(cfg, "input_norm_const", 1.0),
+            "input_norm_const": input_norm_const,
             "inputs": {
                 name: layout(value, batched=name in batched)
                 for name, value in inputs.items()
@@ -55,7 +74,9 @@ class ForwardExecution:
         }
 
     def make_trial(self, workspace):
-        from .....kernel_src.sm100.next_cutedsl_megamoe.shim.tuning import knob_keys
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning import (
+            knob_keys,
+        )
 
         config = dataclasses.replace(
             self.backend._config,
@@ -80,4 +101,9 @@ class _ForwardTrial:
             self.workspace,
             quantize_input=self.execution.quantize_input,
         )
-        self.backend.compute(self.workspace, (l1, l2), output=self.execution.output)
+        weights = (l1, l2)
+        if self.workspace.config.shared_expert is not None:
+            from .shared_expert import Sm100SharedExpertWeights
+
+            weights = Sm100SharedExpertWeights(weights, self.workspace._shared_weights)
+        self.backend.compute(self.workspace, weights, output=self.execution.output)

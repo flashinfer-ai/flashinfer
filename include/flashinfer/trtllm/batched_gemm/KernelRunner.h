@@ -26,8 +26,9 @@
 #include "flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export/GemmGatedActOptions.h"
 #include "flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export/GemmOptions.h"
 #include "flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export/trtllm/gen/DtypeDecl.h"
+#include "flashinfer/trtllm/common/config.h"
 
-namespace tensorrt_llm {
+TRTLLM_NAMESPACE_BEGIN
 namespace kernels {
 
 // Thrown by TrtllmGenBatchedGemmRunner::getDefaultValidConfigIndex when configs exist for the
@@ -102,6 +103,7 @@ enum class EltwiseActType {
   // act = relu(x0) ^ 2
   // where x0 is the output of the Gemm.
   Relu2,
+  ClampedRelu2 = static_cast<int>(batchedGemm::gemm::EltwiseActType::ClampedRelu2),
 };
 
 struct TrtllmGenBatchedGemmRunnerOptions {
@@ -222,4 +224,4 @@ class TrtllmGenBatchedGemmRunner {
   std::vector<int64_t> mPassingConfigIndices;
 };
 }  // namespace kernels
-}  // namespace tensorrt_llm
+TRTLLM_NAMESPACE_END

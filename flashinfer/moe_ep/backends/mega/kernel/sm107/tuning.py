@@ -18,6 +18,14 @@ if TYPE_CHECKING:
     from .variant_selection import RubinVariantBackend, VariantWorkspace
 
 
+def _provider(args):
+    return (
+        "cutedsl_internal"
+        if getattr(args, "implementation", None) == "internal"
+        else "cutedsl_megamoe"
+    )
+
+
 def _backend_module(quant_kind: str, name: str):
     backend = (
         "nvfp4_nvfp4_bf16_cutedsl"
@@ -39,7 +47,7 @@ def _dummy_transformed_weights(args, rank: int, world_size: int, quant_kind: str
     import torch
 
     from .....weights import MoEWeightPack
-    from .....kernel_src.sm107.next_cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
         concatenate_block_scaled_weights,
     )
 
@@ -119,15 +127,16 @@ def _candidates(args, rank, world_size, max_tokens, quant_kind, variant):
     """Build the default grid or expand the explicit or cached schedule base."""
     import json
 
-    from .....kernel_src.sm107.next_cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import (
         resolve_knobs,
         sm107_candidates,
         sm107_schedule_candidates,
     )
-    from .....kernel_src.sm107.next_cutedsl_megamoe.shim.autotune import (
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.autotune import (
         _unique_candidates,
     )
 
+    provider = _provider(args)
     if args.sweep == "schedule":
         if args.base_knobs:
             base = json.loads(args.base_knobs)
@@ -135,6 +144,7 @@ def _candidates(args, rank, world_size, max_tokens, quant_kind, variant):
         else:
             base, src = resolve_knobs(
                 dtype=quant_kind,
+                provider=provider,
                 kernel_variant=variant,
                 combine_dtype=args.combine_dtype,
                 world_size=world_size,
@@ -152,10 +162,13 @@ def _candidates(args, rank, world_size, max_tokens, quant_kind, variant):
             )
             if rank == 0:
                 print(f"[moe_ep-tune] schedule sweep base ({src}): {base}")
-        candidates = sm107_schedule_candidates(base, kernel_variant=variant)
+        candidates = sm107_schedule_candidates(
+            base, kernel_variant=variant, provider=provider
+        )
     else:
         candidates = sm107_candidates(
             quant_kind,
+            provider=provider,
             allow_in_kernel_fc2_reduce=args.allow_nondeterministic
             and args.combine_dtype == "bf16",
             kernel_variant=variant,
@@ -218,7 +231,7 @@ def tune_one(
             Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
         )
 
-        config_type = (
+        config_type: type = (
             Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
             if quant_kind == "nvfp4"
             else Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
@@ -227,6 +240,10 @@ def tune_one(
             if quant_kind == "mxfp4_mxfp8"
             else Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig
         )
+        if _provider(args) == "cutedsl_internal":
+            from .cutedsl_internal import _CONFIG_TYPES
+
+            config_type = _CONFIG_TYPES[quant_kind]
         extra = (
             {
                 "input_norm_const": args.input_norm_const,
@@ -344,9 +361,7 @@ def _tune_variants(
     import json
 
     from flashinfer.autotuner import AutoTuner
-    from .....kernel_src.sm107.next_cutedsl_megamoe.shim.autotune import (
-        is_valid_sm107,
-    )
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.autotune import is_valid_sm107
     from .variant_selection import NAMESPACE, _VariantProtocol
 
     tensors = workspace.tensors
@@ -436,7 +451,7 @@ def run_tuning(args, quant_kind: str) -> int:
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if os.environ.get("MEGA_NO_DIST") == "1" and world_size != 1:
         raise SystemExit("MEGA_NO_DIST=1 cannot be used in a multi-rank SM107 job")
-    from .....kernel_src.sm107.next_cutedsl_megamoe import require_sm107_dsl
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import require_sm107_dsl
 
     require_sm107_dsl()
     runtime = None
@@ -471,7 +486,7 @@ def run_tuning(args, quant_kind: str) -> int:
 
             finalize_moe_ep_runtime(runtime)
     if rank == 0:
-        from .....kernel_src.sm107.next_cutedsl_megamoe import knob_cache_path
+        from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache_path
 
         print(
             f"[moe_ep-tune] done; MegaMoE cache: {knob_cache_path() or 'DISABLED'}; "

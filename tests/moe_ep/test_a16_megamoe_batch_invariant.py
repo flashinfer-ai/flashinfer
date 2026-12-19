@@ -7,11 +7,17 @@ import os
 
 import pytest
 
+from tests.comm.test_helpers.distributed import gpu_cases
+
 from ._megamoe_bi_helpers import assert_bits, assert_reference
 from .test_nvfp4_megamoe_batch_invariant import _device, _layer, _problem
 from .test_nvfp4_megamoe_batch_invariant import _ieee_matmul  # noqa: F401
 
-pytestmark = [pytest.mark.gpu, pytest.mark.usefixtures("_ieee_matmul")]
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.megamoe_bi,
+    pytest.mark.usefixtures("_ieee_matmul"),
+]
 CLASSES = (
     ("w4a16", False),
     ("w4a16", True),
@@ -82,6 +88,12 @@ def _inputs(kind, rank, world, hidden=384, intermediate=192):
 
 def _config(kind, early, recipe=None, **kwargs):
     from flashinfer import moe_ep
+    from flashinfer.moe_ep.core.validation.common import (
+        is_bf16_mxfp8_cutedsl_supported,
+    )
+
+    if kind != "w4a16" and not is_bf16_mxfp8_cutedsl_supported():
+        pytest.skip("W8A16 MegaMoE requires CUDA 13+")
 
     common = dict(
         intermediate_size=192,
@@ -184,8 +196,8 @@ def test_a16_batch_invariant_batches_plans_and_graphs(
     _device("standard")
     monkeypatch.setenv("MEGA_NO_DIST", "1")
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
-    x, scores, ids, weights = _inputs(kind, 0, 1)
     config = _config(kind, early, recipe)
+    x, scores, ids, weights = _inputs(kind, 0, 1)
     with _layer(config, weights, 0, 1, 257, 384) as layer:
         anchor = layer.forward(MoEEpTensors(x, ids, scores)).clone()
         receipt = layer.batch_invariant_fingerprint
@@ -251,9 +263,9 @@ def test_a16_batch_invariant_batches_plans_and_graphs(
                     graph.reset()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
 @pytest.mark.parametrize("kind,early", CLASSES)
-def test_a16_batch_invariant_expert_parallel(kind, early):
+def test_a16_batch_invariant_expert_parallel(ep_world_size, kind, early):
     from flashinfer import moe_ep
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
     from ._megamoe_bi_helpers import (
@@ -383,8 +395,8 @@ def test_a16_batch_invariant_deferred_partials(kind, early, monkeypatch):
         pytest.skip("single-rank case")
     _device("standard")
     monkeypatch.setenv("MEGA_NO_DIST", "1")
-    x, scores, ids, weights = _inputs(kind, 0, 1)
     config = _config(kind, early, finalize_mode=FinalizeMode.NONE)
+    x, scores, ids, weights = _inputs(kind, 0, 1)
     with _layer(config, weights, 0, 1, 129, 384) as layer:
         partials, wire_weights, _ = layer.forward_unfinalized(
             MoEEpTensors(x[:129], ids[:129], scores[:129])
@@ -513,22 +525,22 @@ def test_a16_batch_invariant_public_autotune_disk_reload(
         pytest.skip("single-rank case")
     _device("standard")
     monkeypatch.setenv("MEGA_NO_DIST", "1")
+    config = _config(kind, early, {"swiglu_alpha": 1.702, "swiglu_beta": 1.0})
     from ._megamoe_bi_helpers import autotune_disk_reload
 
     if kind == "w4a16":
         module = importlib.import_module(
-            "flashinfer.moe_ep.cute_dsl.megamoe.bf16_nvfp4.autotune"
+            "flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4.autotune"
         )
         name = "bf16_nvfp4_candidates"
     else:
         module = importlib.import_module(
-            "flashinfer.moe_ep.kernel_src.sm100.cutedsl_megamoe.shim.autotune"
+            "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.autotune"
         )
         name = "bf16_mxfp8_candidates"
     candidates = getattr(module, name)(batch_invariant=True)[:2]
     monkeypatch.setattr(module, name, lambda **kwargs: candidates)
     x, scores, ids, weights = _inputs(kind, 0, 1)
-    config = _config(kind, early, {"swiglu_alpha": 1.702, "swiglu_beta": 1.0})
     autotune_disk_reload(
         make_config=lambda knobs: replace(config, knobs=knobs),
         weights=weights,
@@ -551,8 +563,8 @@ def test_w8a16_batch_invariant_persistent_live_count(kind, monkeypatch):
         pytest.skip("single-rank case")
     _device("standard")
     monkeypatch.setenv("MEGA_NO_DIST", "1")
-    x, scores, ids, weights = _inputs(kind, 0, 1)
     config = _config(kind, True)
+    x, scores, ids, weights = _inputs(kind, 0, 1)
     with _layer(config, weights, 0, 1, 129, 384) as layer:
         anchor = layer.forward(MoEEpTensors(x[:129], ids[:129], scores[:129])).clone()
         receipt = layer.batch_invariant_fingerprint
