@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 import torch
 
 from ....autotuner import TuningConfig
+from ...api import MoEWeightPack
 from ...utils import map_to_hybrid_bucket
 from . import runtime
 from .cache import LRUCache, retain_graph_resources
@@ -316,10 +317,12 @@ class FrostEngine:
     def _bucket_bounds(self, bucket: int) -> tuple[int, int]:
         """Find actual members of a standard bucket, including a partial ceiling.
 
-        The mapper is monotone below the ceiling. Its final capped value can
-        drop below a power-of-two bucket (T=5/6 -> 8, T=7 -> 7), so search that
-        prefix and handle the ceiling separately. This runs only on a cold
-        bucket catalog, without enumerating its token counts.
+        The mapper is monotone and never returns a bucket above the ceiling, so
+        every bucket's members are one contiguous range. A ceiling that is not a
+        power of two takes every count above the previous bucket (with a ceiling
+        of 7, T=5..7 -> 7), so the ceiling bucket's range ends at the ceiling.
+        This runs only on a cold bucket catalog, without enumerating its token
+        counts.
         """
         ceiling = self._token_ceiling
         if ceiling is None:
@@ -372,8 +375,8 @@ class FrostEngine:
         metadata = self._metadata.get(bucket_shape)
         if metadata is None:
             minimum, maximum = self._bucket_bounds(bucket)
-            # A partial ceiling may leave the mapper's bucket ID above every
-            # actual member. Select and allocate at the largest legal member.
+            # Select and allocate at the bucket's largest member; the mapper
+            # is clamped to the ceiling, so this is the bucket ID itself.
             selection_shape = (maximum, *shape[1:])
             with use_compiler_snapshot(self.compiler_snapshot):
                 first, second = self._select_kernels(selection_shape)
@@ -517,23 +520,62 @@ class FrostEngine:
 
 
 class FrostRunnerMixin:
-    """Shared runner operations; dtype adapters prepare the packed tensors."""
+    """Shared runner operations; dtype adapters prepare the packed tensors.
+
+    On SM8x, where no Frost source targets the device, an adapter attaches the
+    CUTLASS runner of its canonical view: it validates the Frost contract, then
+    packs, tunes and runs through that runner's SM8x pipeline.
+    """
+
+    # The attached CUTLASS runner on SM8x; replaces ``_engine``.
+    _sm8x: Any = None
 
     if TYPE_CHECKING:
         # Supplied by the dtype adapter and its MoERunner base at runtime.
         _engine: Any
         config: Any
+        device: Any
         _input_support: Callable
 
         def _require_built(self) -> None: ...
 
+    def _attach_sm8x(self, runner_cls) -> None:
+        # Keep a built runner across repeated check_support calls.
+        if type(self._sm8x) is not runner_cls:
+            self._sm8x = runner_cls(self.config, self.device)
+        self._sm8x.check_support()
+
+    def _pack_sm8x(
+        self,
+        act,
+        view,
+        canonical_key,
+        split_fc1_scales,
+        fc1_scale_key="fc1_expert_scales",
+    ):
+        """The attached runner's packed call over Frost's validated ``view``."""
+        if split_fc1_scales:
+            # [2, E, I, ...] halves hold whole 128-row scale tiles (I % 128 == 0),
+            # so they concatenate into each expert's canonical [2I, ...] tiles.
+            sf1 = view[fc1_scale_key]
+            view = dict(view)
+            view[fc1_scale_key] = sf1.transpose(0, 1).reshape(
+                sf1.shape[1], -1, sf1.shape[-1]
+            )
+        weights = MoEWeightPack(native_views={canonical_key: view})
+        inputs = self._sm8x.pack_inputs(act, weights)
+        return PackedInputs(inputs, None, self._sm8x.tuning_config)
+
     def _accepts_shape(self, act):
+        if self._sm8x is not None:
+            return self._input_support(self.config, act, self._sm8x._device_arch)
         return self._input_support(self.config, act, self._engine.arch_number)
 
     def refresh(self):
         """Refresh fixed compiler/artifact metadata without releasing live calls."""
         self._require_built()
-        self._engine.refresh()
+        if self._sm8x is None:  # SM8x has no compiled sources or artifacts.
+            self._engine.refresh()
 
     def forward(
         self,
@@ -545,4 +587,6 @@ class FrostRunnerMixin:
         **kwargs: Any,
     ):
         self._require_built()
+        if self._sm8x is not None:
+            return self._sm8x.forward(inputs, tactic, do_preparation)
         return self._engine.forward(inputs, tactic, launch_state=launch_state)

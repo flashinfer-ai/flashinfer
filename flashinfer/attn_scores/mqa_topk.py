@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 
@@ -58,13 +58,21 @@ class FP8MQATopKWrapper:
     strategy : str
         Scoring strategy, currently ``"selective"``.
     backend : str
-        Kernel backend, currently ``"cutedsl"``.
+        Kernel backend: ``"cutedsl"`` (default), ``"specialized"`` (SM103
+        full prefill; see ``mqa_topk_specialized``) or ``"auto"``, a router
+        over those two described in the notes.
     head_dim : int
         Width of each head (128).
     top_k : int
         Selected token count per row (512, 1024 or 2048).
     math_mode : str, optional
         Head reduction mode. The default depends on the Q/K encoding.
+    acc_dtype : torch.dtype
+        QK dot accumulation type in the filter (``torch.float32`` or
+        ``torch.float16``). ``torch.float16`` requires ``math_mode="native_fp16"``,
+        FP8 inputs, FP16 logits and H4 (``top_k=512``, 1024 or 2048), H32
+        (``top_k=2048`` or 512) or H64 (``top_k=2048``). The sampler, recovery
+        and H64 K buffers of at most ``32 * top_k`` keys keep FP32 dots.
     compression_ratio : int
         Original tokens per physical key.
     num_keys : int, optional
@@ -85,6 +93,9 @@ class FP8MQATopKWrapper:
         Prefer smaller indices at the cutoff when scores tie.
     sort : bool
         Return the selected indices in ascending order.
+    return_topk_scores : bool
+        Return a pair of indices and corresponding logits in ``logits_dtype``.
+        The score buffer is reused on each run. Padding and NaNs have score negative infinity.
 
     Notes
     -----
@@ -92,6 +103,45 @@ class FP8MQATopKWrapper:
     Serialize calls on each wrapper and retain its inputs and wrapper for the
     lifetime of the graph. Avoid ``plan``, ``prepare_pool`` and ``clear_pools``
     while another thread performs global capture.
+
+    ``backend="auto"`` routes between the named backends and preserves this
+    common contract: the "specialized" backend's narrower numerical
+    contract (unit ``k_scale``, positive per-row-constant ``weights``) is
+    verified on every eager call, and a violating eager call falls back to
+    "cutedsl" (when the configuration permits) instead of raising. Because
+    those value checks cannot make host decisions inside a captured graph,
+    auto REFUSES to capture a specialized run unless the wrapper was
+    constructed with ``declare_specialized_contract=True`` — the caller's
+    documented assertion that every graph's ``weights``/``k_scale`` satisfy
+    the specialized contract for the graphs' lifetime. Declared captures
+    still record device-side checks: a replay whose live values break the
+    declaration returns all ``-1`` rows and sets ``repair_error`` bit 16
+    rather than a selection computed from stale values.
+
+    auto resolves to specialized only inside the region where it was
+    measured against cutedsl on GB300 (SM103) and was faster in every lens
+    (eager completed call, device time, CUDA-graph replay alone and back to
+    back): CUDA 13.0 or 13.3 with the torch build and the JIT compiler on
+    the same release, full prefill with ``max_batch_size`` up to 8, a
+    supplied query extent (``num_query_rows``, else ``max_chunk_size``) up to
+    16384 rows, and prepared key pools up to 2**20 keys. This is a measured
+    policy, not a universal latency guarantee. Outside that region,
+    including on the other validated toolkits and on mixed torch/compiler
+    releases, auto uses cutedsl when cutedsl can serve the configuration,
+    with the caller's arguments unchanged, and that resolution stays cutedsl
+    on later replans. The region is decided from host metadata before any
+    specialized plan storage is allocated, so a plan that goes to cutedsl
+    costs no specialized memory. Explicit ``backend="specialized"`` is not
+    bounded by this region.
+
+    With ``acc_dtype=torch.float16``, standard 448 / amax callers rescale each Q
+    tile by ``2**-9`` in shared memory (rounded to E4M3FN) and apply the 512
+    factor to weights so partial sums stay within FP16; Q should fill the E4M3FN
+    range because values with ``|q| < 8`` round to integers. Exception:
+    ``model_config="Qwen3.8-Flash-Next"`` uses unscaled unit-scale FP8 inputs
+    (``k_scale=1``), skips the ``2**-9`` Q rescale, and therefore requires raw
+    ``Q . K`` dot products and partial sums to stay within FP16 range
+    (``<= 65504``).
 
     See ``flashinfer/experimental/attn_scores/README.md`` for numerical
     contracts, candidate layouts and workspace sizing.
@@ -109,10 +159,11 @@ class FP8MQATopKWrapper:
         device: torch.device | str,
         num_heads: int,
         strategy: Literal["selective"] = "selective",
-        backend: Literal["cutedsl"] = "cutedsl",
+        backend: Literal["auto", "cutedsl", "specialized"] = "cutedsl",
         head_dim: int = 128,
         top_k: int = 512,
         math_mode: str | None = None,
+        acc_dtype: torch.dtype = torch.float32,
         compression_ratio: int = 1,
         num_keys: int | None = None,
         qkv_dtype: Literal["fp8", "mxfp8", "mxfp4"] = "fp8",
@@ -123,12 +174,18 @@ class FP8MQATopKWrapper:
         candidate_capacity: int = 0,
         deterministic: bool = False,
         sort: bool = False,
+        return_topk_scores: bool = False,
+        declare_specialized_contract: bool = False,
     ) -> None:
         if strategy != "selective":
             raise ValueError("continuous TopK supports selective only")
-        if backend != "cutedsl":
-            raise ValueError("backend must be 'cutedsl'")
-        from ..experimental.attn_scores import _continuous_plan_factory
+        if backend not in ("auto", "cutedsl", "specialized"):
+            raise ValueError("backend must be 'auto', 'cutedsl' or 'specialized'")
+        if declare_specialized_contract and backend == "cutedsl":
+            raise ValueError(
+                "declare_specialized_contract applies to backend='auto' "
+                "(and is implicit for backend='specialized')"
+            )
 
         options = dict(
             max_context_length=max_context_length,
@@ -140,6 +197,7 @@ class FP8MQATopKWrapper:
             top_k=top_k,
             compression_ratio=compression_ratio,
             math_mode=math_mode,
+            acc_dtype=acc_dtype,
             num_keys=num_keys,
         )
         options.update(
@@ -151,14 +209,48 @@ class FP8MQATopKWrapper:
             candidate_capacity=candidate_capacity,
             deterministic=deterministic,
             sort=sort,
+            return_topk_scores=return_topk_scores,
         )
-        self._capacity_plan = _continuous_plan_factory("cutedsl")(**options)
+        self._capacity_plan: Any
+        if backend == "specialized":
+            # Agent-generated SM103 kernel for aligned full prefill
+            # (qo/kv_indptr of shape [B + 1]). Inherits the functional
+            # entry's validated-toolkit refusal semantics. See
+            # flashinfer/attn_scores/mqa_topk_specialized.py for the
+            # validated contract and restrictions.
+            from .mqa_topk_specialized import SpecializedTopKPlan
+
+            self._capacity_plan = SpecializedTopKPlan(**options)
+        elif backend == "auto":
+            # "auto" is purely a router over the named backends (cutedsl,
+            # specialized): it prefers "specialized" when the static
+            # configuration and toolkit allow, demotes to "cutedsl" on the
+            # first rejected prepare/plan (replaying prepared bindings),
+            # falls back to "cutedsl" when an eager run supplies values
+            # outside the specialized numerical contract, and refuses to
+            # CAPTURE the specialized backend unless the caller declared
+            # that contract (see _AutoTopKPlan).
+            self._capacity_plan = _AutoTopKPlan(
+                options, declared_contract=declare_specialized_contract
+            )
+        else:
+            from ..experimental.attn_scores import _continuous_plan_factory
+
+            self._capacity_plan = _continuous_plan_factory("cutedsl")(**options)
         self._compression_ratio = compression_ratio
         self._qkv_dtype = qkv_dtype
         self._deterministic = deterministic
         self._sort = sort
+        self._return_topk_scores = return_topk_scores
         self._backend = backend
         self._strategy = strategy
+
+    @property
+    def resolved_backend(self):
+        """The named backend serving this wrapper ("auto" resolves lazily)."""
+        if self._backend != "auto":
+            return self._backend
+        return self._capacity_plan.resolved_backend
 
     @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
     def plan(
@@ -171,6 +263,17 @@ class FP8MQATopKWrapper:
         host_length_hints: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """Stage packed original-token prefixes int32[B+1].
+
+        Specialized (including auto resolved to specialized) takes a pair of
+        CUDA int32 ``[B+1]`` prefixes for full prefill, with equal Q and KV
+        lengths per request and 256-token-aligned KV starts. Plan eagerly;
+        ``host_length_hints`` is unsupported. Discard graphs using the old
+        specialized plan before replanning: replacing its metadata and scratch
+        invalidates addresses recorded by those graphs. Capture a new run
+        after eager preparation of the new plan.
+
+        The error-bit and capturable-plan details below describe cutedsl
+        (including auto resolved to cutedsl).
 
         For query i, visible keys end at
         floor((KV - Q + i + 1) / compression_ratio).
@@ -263,7 +366,7 @@ class FP8MQATopKWrapper:
         out: torch.Tensor | None = None,
         q_scale: torch.Tensor | None = None,
         candidate_blocks: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Select token TopK from continuous K storage.
 
         Positional order is ``(q, weights, k)``. For ``(q, kv, weights)``,
@@ -310,9 +413,13 @@ class FP8MQATopKWrapper:
 
         Returns
         -------
-        torch.Tensor
+        torch.Tensor or tuple of torch.Tensor
             CUDA int32 ``[Q, top_k]`` request-local indices, padded with -1.
-            Storage is shared across calls unless ``out`` is supplied.
+            Index storage is shared across calls unless ``out`` is supplied.
+            With ``return_topk_scores=True``, returns ``(indices, scores)`` in
+            matching order. Scores have shape ``[Q, top_k]`` and dtype
+            ``logits_dtype``. Padding and NaNs have score negative infinity.
+            Clone the scores to retain them across calls.
         """
         k, k_scale = self._unpack_kv(k, k_scale)
         return self._capacity_plan.run(
@@ -356,7 +463,7 @@ class FP8MQATopKWrapper:
         *,
         out: torch.Tensor | None = None,
         candidate_blocks: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Run in DeepGEMM order ``(q, kv, weights)`` after planning the step.
 
         Parameters
@@ -375,9 +482,8 @@ class FP8MQATopKWrapper:
 
         Returns
         -------
-        torch.Tensor
-            Request-local int32 token indices with -1 padding. Supply ``out``
-            to retain the result across layer calls.
+        torch.Tensor or tuple of torch.Tensor
+            As in ``run``, returns indices or the pair ``(indices, scores)``.
         """
         k, k_scale = self._unpack_kv(kv)
         q_scale = None
@@ -462,12 +568,23 @@ class FP8MQATopKWrapper:
         return self._sort
 
     @property
+    def return_topk_scores(self) -> bool:
+        """Whether run returns a score for each selected index."""
+        return self._return_topk_scores
+
+    @property
     def strategy(self) -> str:
         return self._strategy
 
     @property
     def math_mode(self) -> str:
         return self._capacity_plan.math_mode
+
+    @property
+    def acc_dtype(self) -> torch.dtype:
+        """The requested QK accumulation type. The filter of an H64 wrapper whose
+        K buffer holds at most ``32 * top_k`` keys accumulates in FP32 regardless."""
+        return self._capacity_plan.acc_dtype
 
     @property
     def compression_ratio(self) -> int:
@@ -484,6 +601,393 @@ class FP8MQATopKWrapper:
     @property
     def active_shape(self) -> torch.Tensor:
         return self._capacity_plan.active_shape
+
+
+class _AutoTopKPlan:
+    """Router plan for ``backend="auto"``: prefers the "specialized"
+    backend when the configuration, toolkit and planned workload allow and
+    the plan lies inside the region where it was measured faster than
+    cutedsl (``_outside_measured_region``), and demotes to "cutedsl" on the
+    first ``prepare_pool``/``plan`` that is rejected or lies outside that
+    region (replaying already-prepared bindings). "auto" carries no
+    behavior of its own — every call is served by one of the named backends.
+
+    Admission facts for the specialized resolution, which is narrower than
+    the common wrapper contract (unit ``k_scale``, positive per-row-constant
+    ``weights``) in values only ``run`` supplies:
+
+    - ``prepare_pool`` verifies each binding's ``k_scale`` is all-ones at
+      prepare time (a non-unit binding demotes or falls back to cutedsl);
+    - every EAGER ``run`` re-verifies both value conditions, and a
+      violation falls back to cutedsl (``_demote_active``) instead of
+      raising — the common contract serves those values;
+    - a CAPTURED ``run`` cannot fall back (cutedsl prepare/plan are not
+      capturable), so capture of the specialized backend is REFUSED unless
+      the caller declared the contract for the graphs' lifetime
+      (``declare_specialized_contract=True``). Declared captures rely on
+      the specialized plan's device-side replay checks, which fail closed
+      (-1 rows, ``repair_error`` bit 16) on violation.
+
+    While the specialized backend is active the router keeps the binding
+    log and the latest plan arguments so a run-time fallback can rebuild
+    cutedsl state; a retired specialized plan is kept alive because
+    captured graphs may hold raw addresses into its plan-owned tensors.
+    Once cutedsl is active the resolution is terminal and the logs are
+    dropped."""
+
+    def __init__(self, options, declared_contract=False):
+        self._options = dict(options)
+        self._declared = bool(declared_contract)
+        self._bindings = []
+        self._last_plan = None
+        self._retired = []
+        self._active = None
+        self._cand = None
+        self._demote_reason = None
+        try:
+            from .mqa_topk_specialized import SpecializedTopKPlan
+
+            self._cand = SpecializedTopKPlan(**self._options)
+            self._cand_name = "specialized"
+        except ValueError as e:
+            self._demote_reason = str(e)
+            try:
+                self._cand = self._make_cutedsl()
+            except ValueError as e2:
+                raise ValueError(
+                    "auto: no backend can serve this configuration "
+                    f"(specialized: {e}; cutedsl: {e2})"
+                ) from e2
+            self._cand_name = "cutedsl"
+
+    def _make_cutedsl(self):
+        from ..experimental.attn_scores import _continuous_plan_factory
+
+        return _continuous_plan_factory("cutedsl")(**self._options)
+
+    # Bounds of the region in which the specialized resolution was measured
+    # against cutedsl (GB300: batch capacities 1 to 8, 1 to 16384
+    # live tokens in even and skewed splits, query extents to 16384 rows, key
+    # pools to 2**20 keys) and was faster in every lens. They are the edges
+    # of what was measured, not a fitted crossover; nothing beyond them is
+    # assumed. A full-prefill plan's live tokens never exceed its query
+    # extent, so the row bound also bounds the live length.
+    _MEASURED_MAX_BATCH = 8
+    _MEASURED_MAX_QUERY_ROWS = 16384
+    _MEASURED_MAX_POOL_KEYS = 1 << 20
+    # Toolkit stacks the comparison was run on, as (torch CUDA build, nvcc
+    # that compiled the loaded kernel) major.minor pairs. Both backends'
+    # code generation depends on the toolkit, so a stack is listed only once
+    # the comparison has been repeated on it; mixed stacks were not measured.
+    _MEASURED_CUDA = (("13.0", "13.0"), ("13.3", "13.3"))
+
+    def _outside_measured_region(self, cand, num_query_rows):
+        """Why a plan is left to cutedsl, or None when it lies inside the
+        measured region.
+
+        Reads host metadata only (the wrapper's options, the plan keywords,
+        the shapes of the prepared bindings and the loaded kernel's compiler
+        release): no allocation, no device work and no read of the prefix
+        tensors, so ``plan`` can decide before any specialized plan storage
+        exists.
+        """
+        if self._options["max_batch_size"] > self._MEASURED_MAX_BATCH:
+            return "batch capacity outside measured auto region"
+        # The specialized plan rejects a packed total above this extent, so
+        # it bounds the live rows as well.
+        rows = (
+            self._options["max_chunk_size"]
+            if num_query_rows is None
+            else num_query_rows
+        )
+        if not isinstance(rows, int) or rows > self._MEASURED_MAX_QUERY_ROWS:
+            return "query extent outside measured auto region"
+        # prepared bindings are paged views [pages, 64, 1, 128]
+        keys = max(
+            (pool.shape[0] * pool.shape[1] for pool in cand._pools.values()),
+            default=0,
+        )
+        if keys > self._MEASURED_MAX_POOL_KEYS:
+            return "key pool outside measured auto region"
+        build = ".".join(str(torch.version.cuda).split(".")[:2])
+        if all(build != torch_build for torch_build, _ in self._MEASURED_CUDA):
+            return "CUDA toolkit outside measured auto region"
+        from .prefill_indexer import get_fp8_paged_mqa_topk_indexer_module
+
+        try:
+            nvcc = get_fp8_paged_mqa_topk_indexer_module().compiled_nvcc_release()
+        except Exception as e:
+            return f"specialized kernel module unavailable ({type(e).__name__})"
+        if (build, f"{nvcc >> 32}.{nvcc & 0xFFFFFFFF}") not in self._MEASURED_CUDA:
+            return "CUDA toolkit outside measured auto region"
+        return None
+
+    @property
+    def resolved_backend(self):
+        return self._cand_name if self._active is None else self._active_name
+
+    def _demote(self, reason):
+        if self._cand_name != "specialized":
+            raise RuntimeError(
+                "auto: cutedsl candidate failed and no further backend "
+                f"exists ({reason}; earlier: {self._demote_reason})"
+            )
+        # Build and fully prepare the replacement before publishing it: a
+        # transient failure while replaying bindings must leave the router
+        # retryable (candidate unchanged), not half-demoted with a binding
+        # missing from the new candidate.
+        cand = self._make_cutedsl()
+        for k, k_scale in self._bindings:
+            cand.prepare_pool(k, k_scale=k_scale)
+        self._demote_reason = reason
+        self._cand = cand
+        self._cand_name = "cutedsl"
+
+    def _demote_active(self, reason):
+        """Run-time fallback: the active specialized backend rejected
+        VALUES the common wrapper contract serves (ContractViolation).
+        Rebuild cutedsl, replay the recorded bindings and the latest plan,
+        and retire the specialized plan without freeing it (captured
+        graphs may hold raw addresses into its plan-owned tensors)."""
+        try:
+            cand = self._make_cutedsl()
+        except ValueError as e:
+            raise ValueError(
+                "auto: the specialized backend rejected runtime values "
+                f"outside its contract ({reason}) and cutedsl cannot serve "
+                f"this configuration ({e})"
+            ) from e
+        for bk, bk_scale in self._bindings:
+            cand.prepare_pool(bk, k_scale=bk_scale)
+        if self._last_plan is not None:
+            qo, kv, kw = self._last_plan
+            cand.plan(qo, kv, **kw)
+        self._retired.append(self._active)
+        self._demote_reason = reason
+        self._cand = cand
+        self._active = cand
+        self._cand_name = "cutedsl"
+        self._active_name = "cutedsl"
+        self._bindings = []
+        self._last_plan = None
+
+    def prepare_pool(self, k, *, k_scale):
+        if self._active is not None:
+            if self._active_name != "specialized":
+                return self._active.prepare_pool(k, k_scale=k_scale)
+            from .mqa_topk_specialized import ContractViolation
+
+            try:
+                out = self._active.prepare_pool(k, k_scale=k_scale)
+            except ContractViolation as e:
+                self._demote_active(str(e))
+                return self._active.prepare_pool(k, k_scale=k_scale)
+            self._bindings.append((k, k_scale))
+            return out
+        try:
+            out = self._cand.prepare_pool(k, k_scale=k_scale)
+        except ValueError as e:
+            self._demote(str(e))
+            # _demote replayed only the earlier bindings; the binding that
+            # was rejected must be prepared on the new candidate too, or a
+            # caller who prepared every binding before capture would hit an
+            # unprepared-binding raise from cutedsl under capture.
+            out = self._cand.prepare_pool(k, k_scale=k_scale)
+        self._bindings.append((k, k_scale))
+        return out
+
+    def plan(self, qo_indptr, kv_indptr, **kw):
+        cand = self._cand if self._active is None else self._active
+        name = self._cand_name if self._active is None else self._active_name
+        reason = None
+        if name == "specialized":
+            # Choose the backend before any specialized plan storage exists.
+            # The region test reads host metadata only and validation reads
+            # the prefixes; neither allocates. A plan that goes to cutedsl
+            # therefore never holds the packed scratch or score workspace of
+            # a specialized candidate while cutedsl prepares.
+            reason = self._outside_measured_region(cand, kw.get("num_query_rows"))
+            performance_miss = reason is not None
+            geometry = None
+            if reason is None:
+                try:
+                    geometry = cand._validate_plan(qo_indptr, kv_indptr, **kw)
+                except ValueError as e:
+                    reason = str(e)
+            out = None
+            if reason is None:
+                cand._commit_plan(cand._materialize_plan(geometry))
+            else:
+                unserved = None
+                try:
+                    replacement = self._make_cutedsl()
+                    for k, k_scale in self._bindings:
+                        replacement.prepare_pool(k, k_scale=k_scale)
+                    out = replacement.plan(qo_indptr, kv_indptr, **kw)
+                except ValueError as e:
+                    if not performance_miss:
+                        raise
+                    # Drop the traceback: its frames would keep the failed
+                    # replacement's buffers alive during the allocation below.
+                    unserved = e.with_traceback(None)
+                else:
+                    # Publish only after bindings and the incoming plan succeed.
+                    # A failed fallback leaves the prior specialized state usable.
+                    cand, name = replacement, "cutedsl"
+                if unserved is not None:
+                    # Performance preference must not remove configurations
+                    # that only specialized can serve (e.g. unaligned
+                    # capacity): cutedsl declined, so specialized is the
+                    # remaining backend, and its state is allocated only now.
+                    replacement = None
+                    try:
+                        state = cand._prepare_plan(qo_indptr, kv_indptr, **kw)
+                    except ValueError as e:
+                        raise unserved from e
+                    cand._commit_plan(state)
+                    reason, out = None, None
+        else:
+            out = cand.plan(qo_indptr, kv_indptr, **kw)
+        self._cand, self._cand_name = cand, name
+        self._active, self._active_name = cand, name
+        if reason is not None:
+            self._demote_reason = reason
+        if name == "specialized":
+            self._last_plan = (qo_indptr, kv_indptr, dict(kw))
+        else:
+            # CuTe is terminal, including later replans back into the region.
+            self._bindings = []
+            self._last_plan = None
+        return out
+
+    def _resolved(self):
+        if self._active is None:
+            raise RuntimeError("auto: plan must run before this call")
+        return self._active
+
+    def plan_ranges(self, starts, ends, **kw):
+        if self.resolved_backend == "specialized":
+            # Range plans are outside the specialized packed full-prefill
+            # surface, so cutedsl serves them. Build and prepare the
+            # replacement before publishing it; a failure leaves the router
+            # unchanged. Cutedsl is terminal, as in plan().
+            replacement = self._make_cutedsl()
+            for k, k_scale in self._bindings:
+                replacement.prepare_pool(k, k_scale=k_scale)
+            out = replacement.plan_ranges(starts, ends, **kw)
+            if self._active is not None:
+                # captured graphs may hold addresses into its tensors
+                self._retired.append(self._active)
+            self._demote_reason = "plan_ranges is served by cutedsl"
+            self._cand, self._cand_name = replacement, "cutedsl"
+            self._active, self._active_name = replacement, "cutedsl"
+            self._bindings = []
+            self._last_plan = None
+            return out
+        out = self._cand.plan_ranges(starts, ends, **kw)
+        self._active, self._active_name = self._cand, "cutedsl"
+        return out
+
+    def run(
+        self, q, weights, k, *, k_scale, out=None, q_scale=None, candidate_blocks=None
+    ):
+        plan_ = self._resolved()
+        if self._active_name != "specialized":
+            return plan_.run(
+                q,
+                weights,
+                k,
+                k_scale=k_scale,
+                out=out,
+                q_scale=q_scale,
+                candidate_blocks=candidate_blocks,
+            )
+        if not self._declared and plan_._is_capturing():
+            raise RuntimeError(
+                "auto: refusing to capture the specialized backend. Its "
+                "kernel reads neither weights nor k_scale, and a captured "
+                "graph cannot fall back to cutedsl, so runtime updates to "
+                "those tensors could not change the replayed selection. "
+                "Construct the wrapper with declare_specialized_contract="
+                "True to assert unit k_scale and positive per-row-constant "
+                "weights for the graphs' lifetime, or use backend='cutedsl' "
+                "for captured runs."
+            )
+        from .mqa_topk_specialized import ContractViolation
+
+        try:
+            return plan_.run(
+                q,
+                weights,
+                k,
+                k_scale=k_scale,
+                out=out,
+                q_scale=q_scale,
+                candidate_blocks=candidate_blocks,
+            )
+        except ContractViolation as e:
+            # an eager call with values the common contract serves: fall
+            # back to cutedsl and serve the call (ContractViolation is only
+            # raised outside capture)
+            self._demote_active(str(e))
+            return self._active.run(
+                q,
+                weights,
+                k,
+                k_scale=k_scale,
+                out=out,
+                q_scale=q_scale,
+                candidate_blocks=candidate_blocks,
+            )
+
+    def clear_pools(self):
+        backend = self._cand if self._active is None else self._active
+        out = backend.clear_pools()
+        # cleared bindings must neither be replayed by a later demotion
+        # nor kept alive by the log after the backend dropped them
+        self._bindings = []
+        return out
+
+    def input_buffers(self):
+        if self._active is None and self._cand_name == "cutedsl":
+            # the candidate is already the terminal backend (selected at
+            # construction or by an earlier demotion): its stable buffers
+            # exist before the first plan and no further demotion can
+            # invalidate them, so expose them for staging the first plan
+            return self._cand.input_buffers()
+        return self._resolved().input_buffers()
+
+    @property
+    def candidate_blocks(self):
+        return (self._active or self._cand).candidate_blocks
+
+    @property
+    def candidate_valid_lens(self):
+        return (self._active or self._cand).candidate_valid_lens
+
+    @property
+    def top_k(self):
+        return (self._active or self._cand).top_k
+
+    @property
+    def math_mode(self):
+        return (self._active or self._cand).math_mode
+
+    @property
+    def acc_dtype(self):
+        return (self._active or self._cand).acc_dtype
+
+    @property
+    def error(self):
+        return (self._active or self._cand).error
+
+    @property
+    def repair_error(self):
+        return (self._active or self._cand).repair_error
+
+    @property
+    def active_shape(self):
+        return (self._active or self._cand).active_shape
 
 
 __all__ = ["FP8MQATopKWrapper"]

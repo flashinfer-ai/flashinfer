@@ -70,7 +70,7 @@ def blackwell_bootstrap(request):
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("kind", ["mxfp4_mxfp8", "mxfp8_e4m3", "mxfp8_e5m2", "nvfp4"])
 @pytest.mark.parametrize("variant", ["inference", "genphase"])
 @pytest.mark.parametrize("quantize_input", [True, False])
@@ -271,7 +271,7 @@ def test_eplb_capture(kind, variant, quantize_input, blackwell_bootstrap, monkey
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 def test_phase_interleave_fc1_readiness(blackwell_bootstrap):
     import cutlass.cute as cute
     from cutlass import Boolean, Int32
@@ -345,7 +345,7 @@ def test_phase_interleave_fc1_readiness(blackwell_bootstrap):
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize(
     "kind,variant,policy_name",
     [
@@ -530,7 +530,7 @@ def test_auto_persistence_and_capture(
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.parametrize("kind,early", [("nvfp4", False), ("mxfp8_e4m3", True)])
 def test_auto_unfinalized(kind, early, monkeypatch):
     from tests.moe_ep.test_sm100_standard_features import (
@@ -551,7 +551,7 @@ def test_auto_unfinalized(kind, early, monkeypatch):
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 def test_auto_nvfp4_n64_persistence_and_capture(
     blackwell_bootstrap, monkeypatch, tmp_path
 ):
@@ -768,7 +768,7 @@ def test_auto_variant_single_rank(
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3", "mxfp4_mxfp8"])
 def test_auto_variant_multirank(kind, blackwell_bootstrap, monkeypatch, tmp_path):
     if blackwell_bootstrap.world_size < 2:
@@ -777,7 +777,7 @@ def test_auto_variant_multirank(kind, blackwell_bootstrap, monkeypatch, tmp_path
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8"])
 @pytest.mark.parametrize("variant", ["inference", "genphase"])
 def test_fixed_variant_capacity_replay(

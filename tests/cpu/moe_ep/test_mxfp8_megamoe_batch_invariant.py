@@ -315,7 +315,7 @@ def test_input_stage_pins_floor_scales_and_format_without_fallback(
     staging = importlib.import_module(
         f"flashinfer.moe_ep.backends.mega.kernel.{arch}.mxfp8_mxfp8_bf16_cutedsl.staging"
     )
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import pre_unification as shim
+    from flashinfer.moe_ep.backends.mega.kernel import quant_stage
 
     class CudaMetadataTensor(torch.Tensor):
         @property
@@ -335,9 +335,11 @@ def test_input_stage_pins_floor_scales_and_format_without_fallback(
     calls = []
     monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "0")
     monkeypatch.setattr(
-        shim, "fused_quant_stage", lambda *args, **kwargs: calls.append((args, kwargs))
+        quant_stage,
+        "fused_quant_stage",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
     )
-    monkeypatch.setattr(shim, "note_staged_tokens", lambda *args: None)
+    monkeypatch.setattr(quant_stage, "note_staged_tokens", lambda *args: None)
     staging.stage_mega_moe_inputs(
         x, scores, ids, out, sf, out_ids, out_scores, kind=kind, batch_invariant=True
     )

@@ -309,20 +309,21 @@ def _compute_swizzled_layout_sf_size(total_row, total_column, row_size=128):
     return padded_row * padded_column
 
 
-def _check_mxfp8_cuda_capability(device: torch.device) -> None:
-    """Reject pre-SM100 CUDA devices while allowing the CPU host path."""
+def _check_mxfp8_cuda_capability(device: torch.device, oldest: int = 8) -> None:
+    """Reject CUDA devices before SM{oldest}0, and SM90, while allowing the CPU host path."""
     if device.type == "cuda":
         major, minor = get_compute_capability(device)
-        if major < 10:
+        if major < oldest or major == 9:
             raise RuntimeError(
-                "mxfp8_quantize with backend='cuda' requires SM100 or newer, "
-                f"got SM{major}{minor}"
+                "mxfp8_quantize with backend='cuda' requires "
+                + ("SM8x or " if oldest < 9 else "")
+                + f"SM100 or newer, got SM{major}{minor}"
             )
 
 
 @functools.cache
-def get_mxfp8_quantization_sm100_module():
-    module = gen_mxfp8_quantization_sm100_module().build_and_load()
+def get_mxfp8_quantization_sm100_module(backend: str = "100"):
+    module = gen_mxfp8_quantization_sm100_module(backend).build_and_load()
 
     @register_custom_op(
         "flashinfer::mxfp8_quantize_sm100",
@@ -372,7 +373,7 @@ def get_mxfp8_quantization_sm100_module():
             )
             return out_val, out_sf
         else:
-            _check_mxfp8_cuda_capability(input.device)
+            _check_mxfp8_cuda_capability(input.device, int(backend) // 10)
             if enable_pdl is None:
                 enable_pdl = device_support_pdl(input.device)
             m = input.numel() // input.shape[-1]
@@ -566,7 +567,7 @@ def _mxfp8_input_dtypes(device_type: str, backend: str) -> Tuple[torch.dtype, ..
     return (torch.float16, torch.bfloat16)
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _check_mxfp8_native_inputs(input, sf_swizzle_layout, alignment):
     """Check the native binding's tensor contract before loading its module."""
     if input.layout != torch.strided or not input.is_contiguous():
@@ -597,7 +598,7 @@ def _check_mxfp8_native_inputs(input, sf_swizzle_layout, alignment):
     _check_mxfp8_scale_layout(sf_swizzle_layout)
 
 
-@supported_compute_capability([90, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _check_mxfp8_cute_dsl_inputs(input, alignment):
     """Check CuTe inputs without importing its kernels or preparing tensors."""
     assert input.dtype in _mxfp8_input_dtypes("cuda", "cute-dsl"), (
@@ -615,13 +616,18 @@ def _check_mxfp8_cute_dsl_inputs(input, alignment):
     if k == 0:
         raise ValueError("CuTe-DSL MXFP8 input must have a nonempty last dimension")
     assert k % 32 == 0, f"K ({k}) must be divisible by SF_VEC_SIZE=32"
-    if input.dtype == torch.float32:
-        major, minor = get_compute_capability(input.device)
-        if major < 10:
-            raise RuntimeError(
-                "mxfp8_quantize with backend='cute-dsl' requires SM100 or newer "
-                f"for float32 input, got SM{major}{minor}"
-            )
+    major, minor = get_compute_capability(input.device)
+    if major < 8:
+        raise RuntimeError(
+            "mxfp8_quantize with backend='cute-dsl' requires SM80 or newer, "
+            f"got SM{major}{minor}"
+        )
+    # Only SM8x lowers the FP32 kernel's 256-bit load to two 128-bit loads.
+    if input.dtype == torch.float32 and major == 9:
+        raise RuntimeError(
+            "mxfp8_quantize with backend='cute-dsl' requires SM8x or SM100 or newer "
+            f"for float32 input, got SM{major}{minor}"
+        )
 
 
 def _validate_mxfp8_quantize_call(
@@ -659,8 +665,8 @@ def _validate_mxfp8_quantize_call(
             input, sf_swizzle_layout, alignment
         )
     elif backend == "cute-dsl":
-        _check_mxfp8_cute_dsl_inputs(input, alignment)
         _check_mxfp8_scale_layout(sf_swizzle_layout)
+        _check_mxfp8_cute_dsl_inputs(input, alignment)
     else:
         _check_mxfp8_native_inputs(input, sf_swizzle_layout, alignment)
         _check_mxfp8_cuda_capability(input.device)
@@ -710,10 +716,10 @@ def mxfp8_quantize(
         - ``"auto"`` (default): ``"cuda"``, or the batch-invariant kernel
           under ``batch_invariant=True`` (which requires ``"auto"``).
         - ``"cuda"``: stable JIT-compiled kernel. CUDA inputs require
-          SM100 or newer. CPU inputs use the host implementation and
-          require ``torch.float32``.
-        - ``"cute-dsl"``: CuTe-DSL kernel (**experimental**). Requires SM90+
-          for fp16/bf16 and SM100+ for fp32.
+          SM8x or SM100 or newer. CPU inputs use the host implementation
+          and require ``torch.float32``.
+        - ``"cute-dsl"``: CuTe-DSL kernel (**experimental**). Requires SM80+
+          for fp16/bf16. FP32 requires SM8x or SM100+.
     sf_swizzle_layout : SfLayout, optional
         Swizzle layout for scale factors; when supplied this overrides
         ``is_sf_swizzled_layout``. Native and CuTe backends require explicit
@@ -741,7 +747,7 @@ def mxfp8_quantize(
     ------
     RuntimeError
         If ``backend="cuda"`` receives a CUDA tensor on a device older
-        than SM100.
+        than SM80, or on SM90.
 
     Warnings
     --------
@@ -822,7 +828,15 @@ def mxfp8_quantize(
         _check_mxfp8_cuda_capability(input.device)
         if enable_pdl is None:
             enable_pdl = device_support_pdl(input.device)
-        x_q, sf = get_mxfp8_quantization_sm100_module().mxfp8_quantize_sm100(
+        # SM8x converts to E2M1 and E4M3 in software in its own module; SM100
+        # and the host load the module as the other MXFP8 entry points do.
+        major = get_compute_capability(input.device)[0] if input.is_cuda else 10
+        module = (
+            get_mxfp8_quantization_sm100_module("80")
+            if major == 8
+            else get_mxfp8_quantization_sm100_module()
+        )
+        x_q, sf = module.mxfp8_quantize_sm100(
             input,
             sf_swizzle_layout,
             alignment,

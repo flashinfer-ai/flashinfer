@@ -135,10 +135,11 @@ def zero_v_outside(
     kv_len: Int32,
 ):
     """Rows of the V slot ``slot`` (first key ``key0``) outside the unit's key range ``[key_lo, kv_len)``: +0 them. Rows
-    ``[0, key_lo - key0)`` precede the first key any row of the unit sees (``unit_first_key``: only the unit's first tile holds
-    them), rows ``[kv_len - key0, slot_keys)`` are past the live length. Every row's weight there is ``+0``; a NaN or inf
-    left in the pool (a page the caller freed before the window) would make it ``+0 * NaN = NaN``. One warp-uniform branch per slot,
-    as before: a slot with every row inside the range (an interior tile) takes that one test and stores nothing."""
+    ``[0, key_lo - key0)`` precede the first key any row of the unit sees (``unit_first_key``; a unit of a fixed launch spans the
+    whole key range, so every tile wholly below it holds only such rows), rows ``[kv_len - key0, slot_keys)`` are past the live
+    length. Every row's weight there is ``+0``; a NaN or inf left in the pool (a page the caller freed before the window) would
+    make it ``+0 * NaN = NaN``. One warp-uniform branch per slot, as before: a slot with every row inside the range (an interior
+    tile) takes that one test and stores nothing."""
     SK = st.slot_keys
     # a row outside the range: at least one row to zero
     if (key0 < key_lo) | (key0 + SK > kv_len):

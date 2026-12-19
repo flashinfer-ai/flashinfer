@@ -283,7 +283,8 @@ For example, the CPU host path accepts contiguous 2-D float32 inputs:
     mxfp8_quantize.validate_call(x, backend="cuda")
 
 CUDA native, CuTe-DSL and batch-invariant calls retain their distinct
-requirements. CuTe preflight requires SM90+ for FP16/BF16 and SM100+ for FP32.
+requirements. Native CUDA requires SM8x or SM100+. CuTe preflight accepts
+FP16/BF16 on SM80+ and FP32 on SM8x or SM100+.
 CuTe may prepare a non-contiguous strided input,
 but rejects non-strided layouts and an empty last dimension. ``auto`` keeps
 its existing route. Passing preflight does not certify build,

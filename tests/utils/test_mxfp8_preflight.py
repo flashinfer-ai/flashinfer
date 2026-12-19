@@ -93,20 +93,23 @@ def test_native_cuda_checks_both_entry_points_on_the_input_device(monkeypatch, b
     monkeypatch.setattr(fp8, "get_mxfp8_quantization_sm100_module", unexpected)
     monkeypatch.setattr(fp8, "device_support_pdl", unexpected)
     for call in (mxfp8_quantize.validate_call, mxfp8_quantize):
-        with pytest.raises(RuntimeError, match="requires SM100"):
+        with pytest.raises(RuntimeError, match="requires SM8x or SM100 or newer"):
             call(x, backend=backend)
     assert cc.call_count == 2
     assert all(call.args == (x.device,) for call in cc.call_args_list)
     unexpected.assert_not_called()
-    cc.return_value = (10, 0)
-    assert mxfp8_quantize.validate_call(x, backend=backend) is None
+    for capability in ((8, 0), (10, 0)):
+        cc.return_value = capability
+        assert mxfp8_quantize.validate_call(x, backend=backend) is None
+    assert mxfp8_quantize.is_backend_supported("cuda", 80) is True
     assert mxfp8_quantize.is_backend_supported("cuda", 90) is False
     assert mxfp8_quantize.is_backend_supported("cuda", 100) is True
     assert mxfp8_quantize.is_backend_supported("cute-dsl", 90) is True
     assert mxfp8_quantize.is_backend_supported("cute-dsl", 100) is True
     assert mxfp8_quantize.is_backend_supported("cuda", 120) is True
     assert mxfp8_quantize.is_backend_supported("cute-dsl", 120) is True
-    assert mxfp8_quantize.is_backend_supported("cute-dsl", 80) is False
+    assert mxfp8_quantize.is_backend_supported("cute-dsl", 80) is True
+    assert mxfp8_quantize.is_backend_supported("cute-dsl", 75) is False
 
 
 @pytest.mark.parametrize("sf_layout", list(SfLayout))
@@ -132,7 +135,7 @@ def test_cute_preflight_preserves_copyable_inputs(monkeypatch, sf_layout):
     unexpected.assert_not_called()
 
 
-def test_cute_preflight_rejects_fp32_on_sm90(monkeypatch):
+def test_cute_preflight_checks_input_architecture_and_dtype(monkeypatch):
     cc = Mock(return_value=(9, 0))
     monkeypatch.setattr(fp8, "get_compute_capability", cc)
 
@@ -143,9 +146,16 @@ def test_cute_preflight_rejects_fp32_on_sm90(monkeypatch):
         )
 
     x = _fake_cuda(dtype=torch.float32)
-    with pytest.raises(RuntimeError, match="requires SM100 or newer for float32"):
+    with pytest.raises(
+        RuntimeError, match="requires SM8x or SM100 or newer for float32"
+    ):
         mxfp8_quantize.validate_call(x, backend="cute-dsl")
-    cc.assert_called_once_with(x.device)
+    cc.return_value = (8, 0)
+    assert mxfp8_quantize.validate_call(x, backend="cute-dsl") is None
+    cc.return_value = (7, 5)
+    with pytest.raises(RuntimeError, match="requires SM80 or newer"):
+        mxfp8_quantize.validate_call(_fake_cuda(), backend="cute-dsl")
+    assert all(call.args == (x.device,) for call in cc.call_args_list)
 
 
 @pytest.mark.parametrize(

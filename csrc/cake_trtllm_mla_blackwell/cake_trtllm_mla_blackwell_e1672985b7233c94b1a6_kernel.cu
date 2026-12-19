@@ -453,7 +453,7 @@ kernel_cake_trtllm_mla_blackwell_e1672985b7233c94b1a6(const __grid_constant__ CU
             const int exchange_idx = n_half * 64 + my_row;
             const int quarter_lane = warp % 4 * 32;
             int softmax_tile_cursor = 0;
-            float seed_zero[4];
+            alignas(8) float seed_zero[4];
             #pragma unroll
             for (int seed_i = 0; seed_i < 4; seed_i++) {
                 seed_zero[seed_i] = 0.0f;
@@ -505,7 +505,7 @@ kernel_cake_trtllm_mla_blackwell_e1672985b7233c94b1a6(const __grid_constant__ CU
                     asm volatile("tcgen05.fence::after_thread_sync;");
                     int s_off = ((phase != 0) ? 64 : 0);
                     int s_base = taddr + (unsigned int)s_off + (unsigned int)(quarter_lane << 16);
-                    float sv[64];
+                    alignas(8) float sv[64];
                     float tile_max = -CUDART_INF_F;
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
@@ -675,7 +675,7 @@ kernel_cake_trtllm_mla_blackwell_e1672985b7233c94b1a6(const __grid_constant__ CU
                     int _parity_stats_empty = (int)((unsigned int)(softmax_tile_cursor + tile) / 2 % 2) ^ 1;
                     mbarrier_wait(stats_empty_addr + (_stage_stats_empty) * 8, _parity_stats_empty);
                     asm volatile("tcgen05.fence::after_thread_sync;");
-                    float meta[4];
+                    alignas(8) float meta[4];
                     meta[0] = row_sum_val;
                     meta[1] = row_max_val;
                     meta[2] = acc_scale;
@@ -689,7 +689,7 @@ kernel_cake_trtllm_mla_blackwell_e1672985b7233c94b1a6(const __grid_constant__ CU
                     int _parity_p_empty = (int)((unsigned int)(softmax_tile_cursor + tile) / 2 % 2) ^ 1;
                     mbarrier_wait(p_empty_addr + (_stage_p_empty) * 8, _parity_p_empty);
                     const int p_row = my_row;
-                    unsigned int sv_bf16[32];
+                    alignas(8) unsigned int sv_bf16[32];
                     #pragma unroll
                     for (int _lp = 0; _lp < 32; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(sv[_lp*2 + 0], sv[_lp*2+1 + 0]));
@@ -770,7 +770,7 @@ kernel_cake_trtllm_mla_blackwell_e1672985b7233c94b1a6(const __grid_constant__ CU
                     mbarrier_wait(stats_addr + (_stage_stats) * 8, _parity_stats);
                     asm volatile("tcgen05.fence::after_thread_sync;");
                     int meta_addr_1 = taddr + 384 + (unsigned int)(phase_1 * 8) + (unsigned int)(n_half_1 * 4) + (unsigned int)corr_row;
-                    float tmem_load[4];
+                    alignas(8) float tmem_load[4];
                     tmem_ld_x4(&tmem_load[0], meta_addr_1);
                     asm volatile("tcgen05.wait::ld.sync.aligned;");
                     final_sum_val = tmem_load[0];
@@ -791,7 +791,7 @@ kernel_cake_trtllm_mla_blackwell_e1672985b7233c94b1a6(const __grid_constant__ CU
                                     int o_base = taddr + 128 + (unsigned int)(vs_local * 64) + (unsigned int)corr_row;
                                     #pragma unroll
                                     for (int c = 0; c < 64; c += 16) {
-                                        float _tmem_load_3[16];
+                                        alignas(8) float _tmem_load_3[16];
                                         tmem_ld_x16(&_tmem_load_3[0], o_base + c);
                                         asm volatile("tcgen05.wait::ld.sync.aligned;");
                                         const float2 _scale2_0 = {acc_scale_1, acc_scale_1};
@@ -846,7 +846,7 @@ kernel_cake_trtllm_mla_blackwell_e1672985b7233c94b1a6(const __grid_constant__ CU
                             int o_base_epi = taddr + 128 + (unsigned int)(vs_local_1 * 64) + (unsigned int)corr_row;
                             #pragma unroll
                             for (int c_1 = 0; c_1 < 64; c_1 += 32) {
-                                float _tmem_load_6[32];
+                                alignas(8) float _tmem_load_6[32];
                                 asm volatile(
                                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -855,12 +855,12 @@ kernel_cake_trtllm_mla_blackwell_e1672985b7233c94b1a6(const __grid_constant__ CU
                                 int gmem_base = o_offset + logical_vs * 64 + c_1;
                                 #pragma unroll
                                 for (int j = 0; j < 32; j += 8) {
-                                    float _scaled_2[8];
+                                    alignas(8) float _scaled_2[8];
                                     const float2 _scale2_3 = {inv_sum * output_scale, inv_sum * output_scale};
                                     #pragma unroll
                                     for (int _ls = 0; _ls < 4; _ls++)
                                         reinterpret_cast<float2*>(_scaled_2)[_ls] = mul_f32x2_rn_noftz(reinterpret_cast<float2*>((_tmem_load_6 + j))[_ls], _scale2_3);
-                                    unsigned int _packed_2[4];
+                                    alignas(8) unsigned int _packed_2[4];
                                     #pragma unroll
                                     for (int _lp = 0; _lp < 1; _lp++) {
                                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(_scaled_2[_lp*2 + 0], _scaled_2[_lp*2+1 + 0]));
@@ -889,7 +889,7 @@ kernel_cake_trtllm_mla_blackwell_e1672985b7233c94b1a6(const __grid_constant__ CU
                 }
                 if (seqlen_kv_b_1 <= 0) {
                     {
-                        unsigned int zero_words[4];
+                        alignas(8) unsigned int zero_words[4];
                         #pragma unroll
                         for (int w = 0; w < 4; w++) {
                             zero_words[w] = 0;

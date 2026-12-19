@@ -42,7 +42,7 @@ structure Params where
   d : Nat
 
 /-- The causal class's row at the same position, window and identity. -/
-def Params.causal (P : Params) : Attn.Params := ⟨P.steps, P.tbits, P.C, P.p, P.win, P.row, P.d, true, P.p + 1⟩
+def Params.causal (P : Params) : Attn.Params := ⟨P.steps, P.tbits, P.C, P.p, P.win, P.row, P.d, true, P.p + 1, ""⟩
 
 /-! The geometry of a ranged row as functions of `(tbits, C, p, win, ra, rb)` alone. -/
 
@@ -78,7 +78,7 @@ def workspace (P : Params) (_σ : Nat → Nat) (j : Nat) : State := chunkState P
 
 /-- The fixup folds the present slots in index order (`Attn.fixup`): the present chunks of a row are those whose slot holds
 a key of the row, the list `presentChunks` -- the one rule of `Attn.vSplitKernel`, shared with the explicit-key-set class. -/
-def splitKernel (P : Params) (σ : Nat → Nat) : ATerm := epilogue (fixup (workspace P σ) P.presentChunks)
+def splitKernel (P : Params) (σ : Nat → Nat) : ATerm := epilogue "" (fixup (workspace P σ) P.presentChunks)
 
 theorem splitKernel_eq_fused (P : Params) (σ : Nat → Nat) : splitKernel P σ = output P := rfl
 
@@ -129,7 +129,7 @@ theorem range_inside_causal_is_causal (P : Params) (hlo : Attn.loOf P.p P.win �
 /-! ## A row whose range is its request's whole key range is a row of the non-causal class -/
 
 /-- The non-causal class's row of a request with `P.rb` keys, at the same identity. -/
-def Params.nonCausal (P : Params) : Attn.Params := ⟨P.steps, P.tbits, P.C, P.p, P.win, P.row, P.d, false, P.rb⟩
+def Params.nonCausal (P : Params) : Attn.Params := ⟨P.steps, P.tbits, P.C, P.p, P.win, P.row, P.d, false, P.rb, ""⟩
 
 /-- **The whole key range, the non-causal class**: a row whose range is `[0, kvLen)` of a request that holds its position
 (`p < kvLen`) sees every key of the request whatever its window, and has the term of the non-causal class's row -- the same
@@ -192,7 +192,7 @@ theorem subbatch_invariance (steps tbits C : Nat) (win : Int) (d : Nat) {M k : N
 theorem launch_row_without_range (M : Nat) (rows : Fin M → Row) (steps tbits C : Nat) (win : Int) (d : Nat) (r : Fin M)
     (h : (rows r).rb ≤ (rows r).ra) :
     launch M rows steps tbits C win d r
-      = Attn.rowOutput true steps tbits C win d ⟨(rows r).p, (rows r).p + 1, (rows r).h, (rows r).row⟩ :=
+      = Attn.rowOutput true steps tbits C win d "" ⟨(rows r).p, (rows r).p + 1, (rows r).h, (rows r).row⟩ :=
   no_range_is_causal ⟨steps, tbits, C, (rows r).p, win, (rows r).ra, (rows r).rb, (rows r).row, d⟩ h
 
 /-! ## The ranged row is a row of the explicit-key-set class -/
@@ -219,12 +219,12 @@ theorem key_set_row_of_range_row (P : Params) (hne : P.presentChunks ≠ []) :
 
 /-- **The ranged class is not the causal class**: a range ahead of the position is a different term (a toy row, decided). -/
 theorem output_depends_on_range :
-    output ⟨1, 2, 8, 9, -1, 12, 14, 0, 0⟩ ≠ Attn.output ⟨1, 2, 8, 9, -1, 0, 0, true, 10⟩ := by native_decide
+    output ⟨1, 2, 8, 9, -1, 12, 14, 0, 0⟩ ≠ Attn.output ⟨1, 2, 8, 9, -1, 0, 0, true, 10, ""⟩ := by native_decide
 
 /-- A row inside its range with no window sees the prefix up to the range's last key: the term of the causal row at that
 key, for the same query row (a toy row, decided). -/
 theorem range_around_position_is_causal_at_end :
-    output ⟨1, 2, 8, 5, -1, 3, 12, 0, 0⟩ = Attn.output ⟨1, 2, 8, 11, -1, 0, 0, true, 12⟩ := by native_decide
+    output ⟨1, 2, 8, 5, -1, 3, 12, 0, 0⟩ = Attn.output ⟨1, 2, 8, 11, -1, 0, 0, true, 12, ""⟩ := by native_decide
 
 /-! ## The configuration space -/
 

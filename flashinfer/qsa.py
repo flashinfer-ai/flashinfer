@@ -3,6 +3,7 @@
 
 """Packed BF16 query sparse attention through cuDNN Frontend."""
 
+import collections
 import functools
 import importlib
 from typing import Optional
@@ -12,7 +13,12 @@ import torch
 from .api_logging import flashinfer_api, flashinfer_experimental_api
 from .trace.templates.qsa import qsa_forward_trace, qsa_indexed_forward_trace
 
-__all__ = ["qsa_forward", "qsa_indexed_forward", "qsa_topk_indexer"]
+__all__ = [
+    "qsa_forward",
+    "qsa_indexed_forward",
+    "qsa_topk_indexer",
+    "qsa_prefill_topk_indexer",
+]
 
 # QSA stage-1 indexer contract constants (fixed by the kernel).
 QSA_INDEXER_NUM_HEADS = 4  # index heads summed into the block score
@@ -40,6 +46,27 @@ QSA_TOPK_INDEXER_BACKENDS = ("auto", "specialized")
 # time "specialized" declined a call.
 qsa_topk_indexer_dispatch_stats: dict = {"specialized": 0}
 qsa_topk_indexer_fallback_reasons: list = []
+
+# Flat-key prefill variant (qsa_prefill_topk_indexer): BF16 or FP8 (e4m3)
+# queries and a flat key tensor of the same dtype with per-row key ranges. CR * BLOCK_TOPK token slots +
+# (CR - 1) causal-tail slots, no count column.
+QSA_PREFILL_INDEXER_WIDTH = 2051
+QSA_PREFILL_INDEXER_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
+
+# Backends accepted by qsa_prefill_topk_indexer. Same pattern as
+# qsa_topk_indexer above: "specialized" is the only implementation of this
+# contract in FlashInfer, "auto" routes to it only inside its measured gate,
+# and a call that is not served raises NotImplementedError with the reason
+# recorded. FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1 guarantees the
+# specialized kernel is never dispatched. A call outside the "auto" gate is an
+# ordinary serving event, so only the most recent reasons are kept; every
+# raised NotImplementedError still carries its own reason.
+QSA_PREFILL_TOPK_INDEXER_BACKENDS = ("auto", "specialized")
+QSA_PREFILL_TOPK_INDEXER_FALLBACK_HISTORY = 64
+qsa_prefill_topk_indexer_dispatch_stats: dict = {"specialized": 0}
+qsa_prefill_topk_indexer_fallback_reasons: collections.deque = collections.deque(
+    maxlen=QSA_PREFILL_TOPK_INDEXER_FALLBACK_HISTORY
+)
 
 
 @functools.cache
@@ -386,4 +413,263 @@ def qsa_topk_indexer(
         )
     run(out, qi, ck_cache, cu_seqlens, cpage_base)
     qsa_topk_indexer_dispatch_stats["specialized"] += 1
+    return out
+
+
+def _check_qsa_prefill_topk_indexer_inputs(
+    q: torch.Tensor,
+    compressed_keys: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths_for_rows: torch.Tensor,
+    max_row_keys: int,
+    out: Optional[torch.Tensor],
+) -> None:
+    per_row = (
+        ("row_starts", row_starts, torch.int32),
+        ("row_ends", row_ends, torch.int32),
+        ("query_positions", query_positions, torch.int64),
+        ("sequence_lengths_for_rows", sequence_lengths_for_rows, torch.int32),
+    )
+    tensors = (("q", q), ("compressed_keys", compressed_keys)) + tuple(
+        (name, t) for name, t, _ in per_row
+    )
+    if not all(t.is_cuda for _, t in tensors):
+        raise ValueError("qsa_prefill_topk_indexer requires CUDA tensors.")
+    device = q.device
+    for name, t in tensors:
+        if t.device != device:
+            raise ValueError(f"{name} must be on {device}, got {t.device}.")
+    if q.dtype not in QSA_PREFILL_INDEXER_DTYPES or compressed_keys.dtype != q.dtype:
+        raise ValueError(
+            "q and compressed_keys must both be bfloat16 or both be float8_e4m3fn."
+        )
+    if q.ndim != 3 or q.shape[1:] != (QSA_INDEXER_NUM_HEADS, QSA_INDEXER_HEAD_DIM):
+        raise ValueError(
+            f"q must have shape [rows, {QSA_INDEXER_NUM_HEADS}, "
+            f"{QSA_INDEXER_HEAD_DIM}], got {tuple(q.shape)}."
+        )
+    if compressed_keys.ndim != 3 or compressed_keys.shape[1:] != (
+        1,
+        QSA_INDEXER_HEAD_DIM,
+    ):
+        raise ValueError(
+            f"compressed_keys must have shape [num_keys, 1, {QSA_INDEXER_HEAD_DIM}], "
+            f"got {tuple(compressed_keys.shape)}."
+        )
+    rows = q.shape[0]
+    for name, t, dtype in per_row:
+        if t.dtype != dtype:
+            raise ValueError(f"{name} must be {dtype}, got {t.dtype}.")
+        if t.shape != (rows,):
+            raise ValueError(f"{name} must have shape [{rows}], got {tuple(t.shape)}.")
+    for name, t in tensors:
+        if not t.is_contiguous():
+            raise ValueError(f"{name} must be contiguous.")
+        # The kernel reads raw storage, which holds the opposite sign of a
+        # lazy negative view (the dtypes above are real, so there is no
+        # conjugate bit to check).
+        if t.is_neg():
+            raise ValueError(f"{name} must not be a lazy negative view.")
+    # The kernel uses 16-byte vector loads on the BF16 buffers. Fresh torch
+    # allocations are aligned; only storage-offset views can fail this. FP8
+    # inputs are widened into fresh buffers first, so they need no alignment.
+    for name, t in (("q", q), ("compressed_keys", compressed_keys)):
+        if t.dtype == torch.bfloat16 and t.data_ptr() % 16:
+            raise ValueError(f"{name} must be 16-byte aligned (storage-offset view).")
+    if isinstance(max_row_keys, bool) or not isinstance(max_row_keys, int):
+        raise ValueError("max_row_keys must be a Python int.")
+    if not 0 <= max_row_keys <= compressed_keys.shape[0]:
+        raise ValueError(
+            "max_row_keys must be in [0, num_keys]; got "
+            f"{max_row_keys} with num_keys={compressed_keys.shape[0]}."
+        )
+    if out is not None:
+        if out.device != device or out.dtype != torch.int32:
+            raise ValueError("out must be an int32 tensor on the input device.")
+        if out.shape != (rows, QSA_PREFILL_INDEXER_WIDTH) or not out.is_contiguous():
+            raise ValueError(
+                f"out must be contiguous with shape [rows, {QSA_PREFILL_INDEXER_WIDTH}], "
+                f"got {tuple(out.shape)}."
+            )
+        if out.data_ptr() % 16:
+            raise ValueError("out must be 16-byte aligned (storage-offset view).")
+        if out.is_neg():
+            raise ValueError("out must not be a lazy negative view.")
+        # Rows are written while other rows are still reading the inputs.
+        out_lo = out.data_ptr()
+        out_hi = out_lo + out.numel() * out.element_size()
+        for name, t in tensors:
+            t_lo = t.data_ptr()
+            t_hi = t_lo + t.numel() * t.element_size()
+            if out_lo < t_hi and t_lo < out_hi:
+                raise ValueError(f"out must not share storage with {name}.")
+
+
+@flashinfer_experimental_api(
+    feature="QSA stage-1 prefill top-k block indexer (BF16 or FP8 flat compressed keys, SM107)"
+)
+def qsa_prefill_topk_indexer(
+    q: torch.Tensor,
+    compressed_keys: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths_for_rows: torch.Tensor,
+    max_row_keys: int,
+    out: Optional[torch.Tensor] = None,
+    *,
+    backend: str = "auto",
+    longest_request_rows: Optional[int] = None,
+) -> torch.Tensor:
+    r"""Select the top-scoring compressed key blocks for every prefill query
+    row (QSA stage 1) over a flat BF16 or FP8 (e4m3) key tensor with per-row
+    key ranges, and expand them to token indices.
+
+    This is the flat-key counterpart of :func:`qsa_topk_indexer`: one call
+    covers all new tokens of a prefill batch, each request's compressed keys
+    are one contiguous run of ``compressed_keys``, and a request with a cached
+    prefix simply has rows whose key range already starts long.
+
+    Row ``r`` scores key rows ``[row_starts[r], row_ends[r])`` (``n_r``
+    blocks) as ``sum_h relu(q[r, h] . key)`` over the ``4`` index heads and
+    keeps the ``min(n_r, 512)`` best. Each kept block ``b`` (relative to
+    ``row_starts[r]``) is written as the ``4`` token ids ``4b .. 4b + 3``;
+    the partial causal tail (the tokens from ``4 * ((pos + 1) // 4)`` through
+    ``pos``, at most ``3``) follows the last block, then ``-1`` padding.
+
+    FP8 (e4m3) queries and keys, the dtype of an FP8 indexer cache, are
+    widened to BF16 inside the call. Every e4m3 value is a BF16 value, so the
+    scores are those of the stored FP8 values and the selection rule below is
+    unchanged.
+
+    Selection rule. Scores are accumulated in float32 from exact BF16
+    products. Every selected block's exact score is at least the exact
+    512th-best score of the row minus a float32 rounding tolerance, selected
+    blocks are distinct, and the output is bitwise repeatable: among blocks
+    whose float32 scores are equal, the lower block index is kept. Blocks
+    appear in no particular order within a row; consumers must not rely on
+    one. Valid entries are always a contiguous prefix of the row.
+
+    Parameters
+    ----------
+    q : torch.Tensor
+        BF16 or FP8 (``torch.float8_e4m3fn``) indexer queries, shape
+        ``[rows, 4, 128]``.
+    compressed_keys : torch.Tensor
+        Compressed keys of the same dtype as ``q``, shape
+        ``[num_keys, 1, 128]``.
+    row_starts, row_ends : torch.Tensor
+        int32 ``[rows]`` half-open key range of each row. Must satisfy
+        ``0 <= row_starts <= row_ends <= num_keys``; values are read on the
+        device only and are a caller contract.
+    query_positions : torch.Tensor
+        int64 ``[rows]`` token position of each row within its sequence
+        (prefix included).
+    sequence_lengths_for_rows : torch.Tensor
+        int32 ``[rows]`` length of each row's sequence. Part of the serving
+        call signature; ``query_positions < sequence_lengths_for_rows`` is a
+        caller contract and the kernel does not read this tensor.
+    max_row_keys : int
+        Host-side upper bound of ``row_ends - row_starts`` over all rows. It
+        must really bound every row: the per-row ranges are not read back to
+        the host, and a longer row is undefined behavior. The candidate
+        workspace and the scoring pass are planned from this value, so a
+        loose bound above 512 costs both even when no row has that many
+        visible blocks; pass the tightest bound available.
+    longest_request_rows : Optional[int]
+        Host-side number of rows of the request with the greatest actual
+        visible-block count, i.e. the largest ``row_ends - row_starts`` of
+        any of its rows (the largest row count if several requests tie); for
+        a single request it is ``rows``. It is defined by the requests, not
+        by ``max_row_keys``, which may be a loose bound that no request
+        reaches. Only read by the ``"auto"`` gate. The count cannot be
+        derived from the other arguments, so when it is omitted ``"auto"``
+        serves only calls with ``max_row_keys <= 512``.
+    out : Optional[torch.Tensor]
+        Caller-owned int32 ``[rows, 2051]`` output; allocated when omitted.
+    backend : str
+        ``"auto"`` (default) or ``"specialized"``. ``"auto"`` dispatches the
+        specialized SM107 kernel only inside the gate where it was measured
+        faster than the serving stack's own indexer (``max_row_keys <= 512``,
+        or at least 512 rows in the request with the longest context:
+        ``longest_request_rows >= 512``; FP8 inputs need 1024 instead of
+        512); outside that gate, on
+        other devices, or with ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``
+        the call raises ``NotImplementedError`` (FlashInfer has no other
+        implementation of this contract) and the reason is appended to
+        ``flashinfer.qsa.qsa_prefill_topk_indexer_fallback_reasons`` (a
+        bounded history of the most recent 64 reasons).
+        ``"specialized"`` runs the kernel for every call it can execute
+        correctly, regardless of the performance gate, and is never replaced
+        by another backend.
+
+    Returns
+    -------
+    selected : torch.Tensor
+        int32 ``[rows, 2051]`` token ids relative to the row's own sequence
+        start, ``-1`` padded.
+
+    Notes
+    -----
+    No input is modified. The kernel runs on the current CUDA stream and is
+    safe to capture in a CUDA graph (warm up once before capture to build
+    the JIT module).
+    """
+    if backend not in QSA_PREFILL_TOPK_INDEXER_BACKENDS:
+        raise ValueError(
+            f"backend must be one of {QSA_PREFILL_TOPK_INDEXER_BACKENDS}, got {backend!r}."
+        )
+    _check_qsa_prefill_topk_indexer_inputs(
+        q,
+        compressed_keys,
+        row_starts,
+        row_ends,
+        query_positions,
+        sequence_lengths_for_rows,
+        max_row_keys,
+        out,
+    )
+    from .experimental.qsa_prefill_topk_indexer.backend import run, unservable_reason
+
+    if longest_request_rows is not None and (
+        isinstance(longest_request_rows, bool)
+        or not isinstance(longest_request_rows, int)
+        or not 0 <= longest_request_rows <= q.shape[0]
+    ):
+        raise ValueError(
+            "longest_request_rows must be an int in [0, rows], got "
+            f"{longest_request_rows!r} with rows={q.shape[0]}."
+        )
+    reason = unservable_reason(
+        q,
+        compressed_keys,
+        max_row_keys,
+        explicit=(backend == "specialized"),
+        longest_request_rows=longest_request_rows,
+    )
+    if reason is not None:
+        qsa_prefill_topk_indexer_fallback_reasons.append(reason)
+        raise NotImplementedError(
+            f"qsa_prefill_topk_indexer does not run the specialized kernel ({reason}), "
+            "and FlashInfer has no other implementation of this contract; use the "
+            "serving stack's own indexer path instead."
+        )
+    if out is None:
+        out = torch.empty(
+            (q.shape[0], QSA_PREFILL_INDEXER_WIDTH), dtype=torch.int32, device=q.device
+        )
+    if q.shape[0] > 0:
+        run(
+            out,
+            q,
+            compressed_keys,
+            row_starts,
+            row_ends,
+            query_positions,
+            sequence_lengths_for_rows,
+            max_row_keys,
+        )
+    qsa_prefill_topk_indexer_dispatch_stats["specialized"] += 1
     return out

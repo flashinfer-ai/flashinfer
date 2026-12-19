@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``use_cp="auto"`` boundaries of ``should_use_cp_host`` and
-``should_use_cp_sm110_host``, and the SM110 F/P ratio.
+"""``use_cp="auto"`` boundaries of ``should_use_cp_host``,
+``should_use_cp_sm80_host`` and ``should_use_cp_sm110_host``, and the SM110 F/P
+ratio.
 
-No CI lane runs SM110, so this pins its thresholds without hardware, and pins
-the SM100/SM107/SM120 thresholds of ``should_use_cp_host``.
+No CI lane runs SM80 or SM110, so this pins their thresholds without hardware,
+and pins the SM100/SM107/SM120 thresholds of ``should_use_cp_host``.
 """
 
 import pytest
@@ -24,6 +25,7 @@ import pytest
 from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
     cp_short_workload_ratio_host,
     should_use_cp_host,
+    should_use_cp_sm80_host,
     should_use_cp_sm110_host,
 )
 
@@ -42,6 +44,34 @@ from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
 )
 def test_should_use_cp_host(device_name, cc, num_sms, work, expected) -> None:
     assert should_use_cp_host(work, num_sms, device_name, cc) is expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "cc, work, max_seq_len, mean_seq_len_ceil, expected",
+    [
+        # The exact longest sequence decides when the host copy gives it.
+        ((8, 0), 1, 8192, None, True),
+        ((8, 0), 1, 8191, None, False),
+        ((8, 0), 16, 8192, None, True),
+        ((8, 0), 17, 8192, None, False),
+        ((8, 0), 1, 9000, 4550, True),
+        # Without it, ceil(total / num_seqs) stands in.
+        ((8, 0), 1, None, 8192, True),
+        ((8, 0), 1, None, 8191, False),
+        ((8, 0), 2, None, 8192, True),
+        ((8, 0), 2, None, 4550, False),
+        ((8, 0), 17, None, 8192, False),
+        # Neither is known, or the device is not compute capability 8.0.
+        ((8, 0), 1, None, None, False),
+        ((8, 6), 1, 8192, 8192, False),
+        ((9, 0), 1, None, 8192, False),
+    ],
+)
+def test_should_use_cp_sm80_host(
+    cc, work, max_seq_len, mean_seq_len_ceil, expected
+) -> None:
+    assert should_use_cp_sm80_host(max_seq_len, work, cc, mean_seq_len_ceil) is expected
 
 
 @pytest.mark.cpu_only
