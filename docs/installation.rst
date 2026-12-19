@@ -11,7 +11,8 @@ easily integrate with your Python applications.
 Prerequisites
 ^^^^^^^^^^^^^
 
-- OS: Linux only
+- OS: Linux with glibc (x86_64 or aarch64). musl-based distributions such as
+  Alpine are not supported: PyTorch does not publish wheels for them.
 
 - Python: 3.11, 3.12, 3.13, 3.14
 
@@ -107,34 +108,123 @@ and ``flashinfer-jit-cache`` versions with ``flashinfer-python``.
 Install from Source
 ^^^^^^^^^^^^^^^^^^^
 
-In certain cases, you may want to install FlashInfer from source code to try out the latest features in the main branch, or to customize the library for your specific needs.
+Install from source to try out the latest features in the main branch, to
+customize the library, or to develop FlashInfer. The steps below use Ubuntu
+24.04, Python 3.11 (the version in ``.python-version``) and CUDA 13.0; adapt
+them to any combination listed in `Prerequisites`_.
 
-You can follow the steps below to install FlashInfer from source code:
+A source build also needs:
 
-1. Clone the FlashInfer repository:
+- A CUDA Toolkit, including ``nvcc``. A GPU driver alone is not enough.
+- About 25 GB of disk for the toolkit, PyTorch, CUDA wheels and the build.
+  Builds also use a lot of RAM; see ``MAX_JOBS`` below.
+
+1. Install system packages:
+
+   .. code-block:: bash
+
+       sudo apt-get update
+       sudo apt-get install -y --no-install-recommends \
+           build-essential ca-certificates curl git git-lfs jq patchelf wget
+
+   ``build-essential`` provides the host C/C++ compiler used alongside
+   ``nvcc``, and ``patchelf`` is used by the build backend to fix up
+   shared-library paths.
+
+2. Create a Python environment. One way is `uv <https://docs.astral.sh/uv/>`_,
+   which can download any supported Python version:
+
+   .. code-block:: bash
+
+       curl -LsSf https://astral.sh/uv/install.sh | sh
+       source "$HOME/.local/bin/env"   # put uv on PATH in the current shell
+       uv venv --seed --python 3.11 ~/.venvs/flashinfer
+       source ~/.venvs/flashinfer/bin/activate
+
+   ``--seed`` installs ``pip``, which the later steps use. A conda environment,
+   or a virtual environment created from a supported system Python, works as
+   well.
+
+3. Clone the FlashInfer repository:
 
    .. code-block:: bash
 
        git clone https://github.com/flashinfer-ai/flashinfer.git --recursive
+       cd flashinfer
 
-2. Make sure you have installed PyTorch with CUDA support. You can check the PyTorch version and CUDA version by running:
+   If you cloned without ``--recursive``, fetch the submodules with
+   ``git submodule update --init --recursive``.
+
+4. Install PyTorch from the index that matches your CUDA Toolkit, so that later
+   installs do not replace it with a build for another CUDA version:
+
+   .. code-block:: bash
+
+       python -m pip install --upgrade "pip>=24" "setuptools>=77"
+       # CUDA 13.0; for CUDA 12.9 use https://download.pytorch.org/whl/cu129
+       python -m pip install torch --index-url https://download.pytorch.org/whl/cu130
+
+   Check the PyTorch and CUDA versions with:
 
    .. code-block:: bash
 
        python -c "import torch; print(torch.__version__, torch.version.cuda)"
 
-3. Install FlashInfer:
+5. Set build options:
 
    .. code-block:: bash
 
-       cd flashinfer
+       export FLASHINFER_CUDA_ARCH_LIST="8.9"  # your GPU's compute capability; see below
+       export BUILD_NIXL_EP=0                  # skip the NIXL-EP transport
+       export BUILD_NCCL_EP=0                  # skip the NCCL-EP transport
+       export MAX_JOBS=4                       # limit parallel compile jobs to save RAM
+
+   - ``FLASHINFER_CUDA_ARCH_LIST`` sets which GPU architectures kernels are
+     compiled for. Without it, FlashInfer compiles for the GPUs it can see, so
+     it must be set on a machine with no GPU. Use ``8.6`` for RTX 30 series,
+     ``8.9`` for RTX 40 series and ``12.0f`` for RTX 50 series; list several
+     separated by spaces. ``nvidia-smi --query-gpu=compute_cap --format=csv``
+     prints the value for your card.
+   - ``BUILD_NIXL_EP=0`` and ``BUILD_NCCL_EP=0`` skip the expert-parallel
+     transports. Set both explicitly: they take precedence over the legacy
+     ``BUILD_NVEP`` alias. These transports target multi-GPU datacenter
+     systems, and leaving them on adds build-time dependencies that consumer
+     setups usually lack.
+   - Raise ``MAX_JOBS`` if you have plenty of RAM; lower it if the build is
+     killed for running out of memory.
+
+6. Install FlashInfer:
+
+   .. code-block:: bash
+
        python -m pip install -v .
 
-   **For development**, install in editable mode:
+   **For development**, install the runtime, build and test dependencies while
+   keeping the installed ``torch``, then install in editable mode. Use the
+   ``cuda-python`` version that matches your toolkit:
 
    .. code-block:: bash
 
+       python -c 'import torch; print("torch==" + torch.__version__.split("+")[0])' > /tmp/torch-pin.txt
+       # CUDA 13.0; for CUDA 12.9 use "cuda-python==12.9" and "nvidia-cutlass-dsl==4.8.0"
+       python -m pip install -c /tmp/torch-pin.txt \
+           -r requirements.txt \
+           -r requirements-test.txt \
+           "cuda-python==13.0" \
+           "nvidia-cutlass-dsl[cu13]==4.8.0" \
+           build wheel pytest pytest-xdist responses scipy
        python -m pip install --no-build-isolation -e . -v
+
+   .. note::
+      This version of the guide pins ``nvidia-cutlass-dsl`` to 4.8.0, the
+      version CI used when it was written. ``requirements.txt`` accepts newer
+      releases, which some tests may not support yet. To match CI, use the
+      ``ci_image_specifier`` for ``nvidia-cutlass-dsl`` in
+      ``ci/cuda-versions.json``.
+
+   ``--no-build-isolation`` keeps pip from resolving build dependencies such
+   as ``torch`` from PyPI, which could pull in a build for a different CUDA
+   version.
 
    .. note::
       When using ``--no-build-isolation``, pip does not automatically install build
@@ -146,7 +236,9 @@ You can follow the steps below to install FlashInfer from source code:
 
           python -m pip install --upgrade pip setuptools
 
-4. (Optional) Build optional packages:
+   Then check the installation as described in `Verify Installation`_.
+
+7. (Optional) Build optional packages:
 
    Build ``flashinfer-cubin``:
 
