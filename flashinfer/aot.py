@@ -571,6 +571,32 @@ def gen_attention(
         yield gen_mla_module()
 
 
+# (head_dim, q/kv head ratio) pairs prebuilt beyond the 1/2/4/8 product, without
+# sliding window. From public HF configs at TP 1-8.
+XQA_EXTRA_HEAD_DIM_GROUP_RATIOS: Tuple[Tuple[int, int], ...] = (
+    (128, 5),
+    (128, 6),
+    (128, 12),
+    (128, 16),
+    (256, 3),
+    (256, 6),
+    (256, 16),
+)
+# Speculative-decode (MTP) forms of the Qwen3.5/3.8-27B attention (head_dim 256,
+# ratio 6, bf16): q_seq_len = 1 + draft tokens, uniform and ragged Q, at the
+# pages vLLM's FlashInfer backend offers off SM10x.
+XQA_SPEC_DEC_HEAD_DIM_GROUP_RATIOS: Tuple[Tuple[int, int], ...] = ((256, 6),)
+XQA_SPEC_DEC_Q_SEQ_LENS: Tuple[int, ...] = (2, 3, 4)
+XQA_SPEC_DEC_PAGE_SIZES: Tuple[int, ...] = (16, 32, 64)
+# NVFP4 KV cache (uint8, SM12x only at runtime) for the common head_dim 128 / 256
+# GQA shapes, decode plus the spec-decode widths above.
+XQA_NVFP4_KV_HEAD_DIM_GROUP_RATIOS: Tuple[Tuple[int, int], ...] = (
+    (128, 4),
+    (128, 8),
+    (256, 6),
+)
+
+
 def gen_xqa(
     input_type_: List[torch.dtype],
     fp8_kv_cache_: List[bool],
@@ -1102,16 +1128,18 @@ def gen_all_modules(
             # SM103 loads these SM100-named modules too; they build for the targeted SM10x arch.
             jit_specs.append(gen_trtllm_gen_gemm_module())
             jit_specs.append(gen_trtllm_low_latency_gemm_module())
-            jit_specs.append(gen_gemm_sm100_module())
             jit_specs.append(gen_gemm_sm100_module_cutlass_nvfp4_svdquant())
             jit_specs.append(gen_trtllm_gen_fused_moe_sm100_module())
             jit_specs.append(gen_trtllm_gen_routing_module())
+        if has_sm100 or has_sm103 or has_sm107:
+            # Groupwise FP8 / MXFP4 group GEMM; SM107 loads it via SM100f.
+            jit_specs.append(gen_gemm_sm100_module())
         if has_sm100 or has_sm103 or has_sm107 or has_sm110:
-            # SM107 (via SM100f) and SM110 load this SM100-named FP8 GEMM too.
+            # SM107 (via SM100f) and SM110 load these SM100-named modules too.
             jit_specs.append(gen_gemm_sm100_module_cutlass_fp8())
-        if has_sm100 or has_sm103 or has_sm110:
-            # These SM100-named modules also build for SM110, which loads them at runtime.
             jit_specs.append(gen_gemm_sm100_module_cutlass_mxfp8())
+        if has_sm100 or has_sm103 or has_sm107 or has_sm110 or has_sm120 or has_sm121:
+            # mxfp8_quantize(backend="auto") loads it on every SM >= 10.
             jit_specs.append(gen_mxfp8_quantization_sm100_module())
         if has_sm100f or has_sm103 or has_sm107:
             # Add TGV GEMM modules compiled with SM100f flags for both bf16 and fp16
@@ -1152,6 +1180,9 @@ def gen_all_modules(
             # scaled cvt + DSMEM cluster reductions), so it ships pre-built
             # only for exact-SM107a wheels; other targets JIT it on demand.
             jit_specs.append(gen_mm_mxfp8_smallm_sm107_module())
+        if has_sm107:
+            # fp4_gemm_cutlass loads this SM100-named module on SM107 (via SM100f).
+            jit_specs.append(gen_gemm_sm100_module_cutlass_fp4())
         if has_sm110:
             jit_specs.append(gen_fp4_quantization_sm110_module())
             # fp4_gemm_cutlass also targets SM110 and must ship in its provider
@@ -1267,22 +1298,23 @@ def gen_all_modules(
             or has_sm100
             or has_sm100f
             or has_sm103
+            or has_sm107
             or has_sm120
             or has_sm120f
             or has_sm121
         ):
             jit_specs.append(gen_trtllm_comm_module())
-        if has_sm100 or has_sm103:
+        if has_sm100 or has_sm103 or has_sm107:
             jit_specs.append(gen_trtllm_mnnvl_comm_module())
         # Specialized two-rank AR + residual + RMSNorm (allreduce_fusion on compute
         # capability 10.3): one module, built for the exact sm_103a target only.
         if has_sm103a_exact:
             jit_specs.append(gen_allreduce_fusion_ws2_specialized_module())
-        if has_sm100 or has_sm103 or has_sm110:
+        if has_sm100 or has_sm103 or has_sm107 or has_sm110:
             # dcp_alltoall: kernel itself supports SM90+, but ptxas 12.6.0 has
             # a known state-space inference bug on cp.async.bulk that aborts
-            # compilation. has_sm100/has_sm103 imply CUDA >= 12.8 and has_sm110
-            # implies CUDA >= 13.0, which avoids the bug.
+            # compilation. has_sm100/has_sm103/has_sm107 imply CUDA >= 12.8 and
+            # has_sm110 implies CUDA >= 13.0, which avoids the bug.
             # SM90/SM12x users still get this via JIT.
             jit_specs.append(gen_dcp_alltoall_module())
         if (
@@ -1459,11 +1491,12 @@ def gen_all_modules(
                         *dtype_combo, dim, dstate, ntokens, cs_dtype, na_dtype
                     )
                 )
-        if has_sm90 or has_sm100 or has_sm103 or has_sm107:
-            jit_specs.append(gen_trtllm_utils_module())
+        # The autotuner's delay_kernel lives here on every arch; it needs only
+        # __nanosleep (SM70+).
+        jit_specs.append(gen_trtllm_utils_module())
         # FP4 KV cache quantization/dequantization
         jit_specs.append(gen_fp4_kv_dequantization_module())
-        if has_sm100 or has_sm103 or has_sm110 or has_sm120 or has_sm121:
+        if has_sm100 or has_sm103 or has_sm107 or has_sm110 or has_sm120 or has_sm121:
             jit_specs.append(gen_fp4_kv_quantization_module())
 
     if (
@@ -1491,6 +1524,79 @@ def gen_all_modules(
                 has_sm121,
             )
         )
+        # Other per-TP-shard q/kv head ratios of public GQA models, e.g. 6 for
+        # Qwen3.5-27B (head_dim 256) and MiniMax-M2, 12 for GLM-4.5. SM90/SM12x
+        # only: backend="auto" picks trtllm-gen over XQA on SM10x.
+        for xqa_head_size, xqa_head_grp_size in XQA_EXTRA_HEAD_DIM_GROUP_RATIOS:
+            jit_specs += list(
+                gen_xqa(
+                    xqa_input_type_,
+                    xqa_fp8_kv_cache_,
+                    xqa_token_per_page_,
+                    [xqa_head_size],
+                    [xqa_head_grp_size],
+                    [False],
+                    has_sm90,
+                    False,
+                    False,
+                    has_sm120,
+                    has_sm121,
+                )
+            )
+        if has_sm90 or has_sm120 or has_sm121:
+            for (
+                (xqa_head_size, xqa_head_grp_size),
+                fp8_kv_cache,
+                token_per_page,
+                q_seq_len,
+                use_ragged_q,
+            ) in product(
+                XQA_SPEC_DEC_HEAD_DIM_GROUP_RATIOS,
+                xqa_fp8_kv_cache_,
+                XQA_SPEC_DEC_PAGE_SIZES,
+                XQA_SPEC_DEC_Q_SEQ_LENS,
+                [False, True],
+            ):
+                # Ragged Q yields the uniform module's name unless it changes
+                # the build (SM90 targets only); dedup below drops the repeat.
+                jit_specs.append(
+                    gen_xqa_module(
+                        input_dtype=torch.bfloat16,
+                        kv_cache_dtype=(
+                            torch.float8_e4m3fn if fp8_kv_cache else torch.bfloat16
+                        ),
+                        page_size=token_per_page,
+                        head_dim=xqa_head_size,
+                        head_group_ratio=xqa_head_grp_size,
+                        use_sliding_window=False,
+                        output_dtype=torch.bfloat16,
+                        q_seq_len=q_seq_len,
+                        use_ragged_q=use_ragged_q,
+                    )
+                )
+
+        if has_sm120 or has_sm121:
+            for (
+                (xqa_head_size, xqa_head_grp_size),
+                token_per_page,
+                q_seq_len,
+            ) in product(
+                XQA_NVFP4_KV_HEAD_DIM_GROUP_RATIOS,
+                XQA_SPEC_DEC_PAGE_SIZES,
+                (1,) + XQA_SPEC_DEC_Q_SEQ_LENS,
+            ):
+                jit_specs.append(
+                    gen_xqa_module(
+                        input_dtype=torch.bfloat16,
+                        kv_cache_dtype=torch.uint8,
+                        page_size=token_per_page,
+                        head_dim=xqa_head_size,
+                        head_group_ratio=xqa_head_grp_size,
+                        use_sliding_window=False,
+                        output_dtype=torch.bfloat16,
+                        q_seq_len=q_seq_len,
+                    )
+                )
 
     if has_sm90:
         jit_specs.append(gen_mla_swa_sm90_module())
