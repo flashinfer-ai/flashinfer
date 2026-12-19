@@ -120,5 +120,6 @@ def test_merge_states_kernel_large_offset():
     # Equal states merge to the same value; check the rows past the 2**31 offset.
     assert torch.all(v_merged[-1] == 1.0)
     assert torch.allclose(
-        s_merged[-1], torch.ones_like(s_merged[-1])  # log2-domain lse of two equal states
+        s_merged[-1],
+        torch.ones_like(s_merged[-1]),  # log2-domain lse of two equal states
     )
