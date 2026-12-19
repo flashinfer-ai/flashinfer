@@ -410,17 +410,21 @@ cudaError_t PODWithKVCacheTensorDispatched(PrefillParams prefill_params,
             // nthrs);
             //  ************************************************ /
 
-            static int* tbAssign = nullptr;
-            if (tbAssign == nullptr) cudaMalloc(&tbAssign, sizeof(int) * (num_sm + 2));
-            cudaMemset(tbAssign, 0, sizeof(int) * (num_sm + 2));
+            FLASHINFER_CUDA_CALL(cudaFuncSetAttribute(
+                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+
+            // Counters of the SM-aware CTA scheduler. They are allocated, zeroed and freed on
+            // `stream`, so launches never share them and a CUDA graph replay resets them too.
+            int* tbAssign = nullptr;
+            FLASHINFER_CUDA_CALL(cudaMallocAsync(&tbAssign, sizeof(int) * (num_sm + 2), stream));
+            FLASHINFER_CUDA_CALL(cudaMemsetAsync(tbAssign, 0, sizeof(int) * (num_sm + 2), stream));
 
             // Setup kernel arguments
             void* args[] = {(void*)&xsize, (void*)&prefill_params, (void*)&decode_params,
                             (void*)&tbAssign};
-            FLASHINFER_CUDA_CALL(cudaFuncSetAttribute(
-                kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
 
             // Launch kernel
+            cudaError_t launch_status;
             if (enable_pdl) {
               cudaLaunchAttribute attribute[1];
               cudaLaunchConfig_t config;
@@ -432,12 +436,14 @@ cudaError_t PODWithKVCacheTensorDispatched(PrefillParams prefill_params,
               config.blockDim = nthrs;
               config.dynamicSmemBytes = smem_size;
               config.stream = stream;
-              FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, kernel, xsize, prefill_params,
-                                                      decode_params, tbAssign));
+              launch_status = cudaLaunchKernelEx(&config, kernel, xsize, prefill_params,
+                                                 decode_params, tbAssign);
             } else {
-              FLASHINFER_CUDA_CALL(
-                  cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
+              launch_status =
+                  cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream);
             }
+            FLASHINFER_CUDA_CALL(cudaFreeAsync(tbAssign, stream));
+            FLASHINFER_CUDA_CALL(launch_status);
 
             // Post-kernel stuff for split-kv prefill
             if (!(num_chunks <= 1 || tmp_p == nullptr)) {
