@@ -602,3 +602,37 @@ def test_head_major_layout_matches_destination_major(process_group, heads, lse_m
         )
     assert actual.shape == (4, local_heads, head_dim)
     torch.testing.assert_close(actual, expected, rtol=1e-2, atol=2e-3)
+
+
+def test_head_major_2d_input_preserves_vector_output(process_group):
+    """Infer legacy inputs without a head axis and return a reduced vector.
+
+    Requires torchrun with one CUDA GPU per rank, PyTorch's NCCL symmetric-memory
+    backend, and all ranks within one NCCL LSA/NVLink domain.
+    """
+    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+    head_dim, dtype = 64, torch.bfloat16
+    partial_o, partial_lse, source = _attention_output_case(
+        1, 1, head_dim, dtype, seed=10013
+    )
+    expected = _distributed_reference(*source, "base2")[0, 0]
+    workspace = _workspace(1, 1, head_dim, dtype)
+    legacy_o = partial_o[0, :, 0, :]
+    legacy_lse = partial_lse[0, :, 0]
+    assert legacy_o.shape == (dist.get_world_size(), head_dim)
+    assert legacy_o.is_contiguous() and legacy_lse.is_contiguous()
+
+    with pytest.warns(DeprecationWarning, match="head-major"):
+        actual = decode_cp_a2a_lse_reduce(
+            legacy_o,
+            legacy_lse,
+            workspace,
+            cp_rank=dist.get_rank(),
+            cp_size=dist.get_world_size(),
+        )
+
+    assert actual.shape == (head_dim,)
+    assert actual.dtype == dtype
+    assert actual.device == legacy_o.device
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=2e-3)
+
