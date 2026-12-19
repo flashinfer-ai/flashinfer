@@ -662,9 +662,9 @@ def sparse_mla_decode_sm90(
     Notes
     -----
     **CUDA graphs.** All launches are plain stream launches onto the current
-    stream, re-queried on every call; the op performs no allocation, host
-    synchronization, or autotuning at call time, so a warmed-up call is
-    capturable. Required discipline: (1) call once eagerly first, on each
+    stream, re-queried on every call. With ``out`` supplied, a warmed-up fused
+    call performs no allocation, host synchronization, or autotuning and
+    is capturable. Required discipline: (1) call once eagerly first, on each
     device you will capture on — JIT module build and the once-per-device
     kernel shared-memory attribute setup must not happen under capture
     (module build raises if attempted while capturing); (2) the split plan
