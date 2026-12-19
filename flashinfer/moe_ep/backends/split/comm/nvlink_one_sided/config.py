@@ -23,8 +23,8 @@ _DEPRECATED_FIELDS = {
     "cft_max_tokens_for_combine": "it has no effect",
     "lamport": 'use sync_protocol; lamport=False selects sync_protocol="fence" '
     'and lamport=True keeps "auto"',
-    "lamport_max_tokens": "it sets the largest step of the sentinel protocol "
-    'under sync_protocol="auto"',
+    "lamport_max_tokens": "use auto_sentinel_max_tokens; it sets the largest "
+    'step of the sentinel protocol under sync_protocol="auto"',
 }
 
 
@@ -35,76 +35,130 @@ class NVLinkOneSidedConfig:
     Pass to ``create_communication(..., backend=NVLinkOneSidedConfig(...))`` or
     ``MoEEpLayer(..., backend=SplitConfig(comm=NVLinkOneSidedConfig(...)))``.
 
-    The dispatch workspace holds each token's activations as described by
-    ``MoEEpCommParams.dispatch_format`` plus its routing;
-    ``extra_payload_bytes_per_token`` reserves room for anything else sent per
-    token. ``eplb_stats_num_experts`` enables all-gathering EPLB statistics of
-    that many experts during dispatch. ``enable_rank_mask`` compiles in
-    rank-mask support for ``active_rank_mask``. ``use_low_precision_combine``
-    sends combine payloads as FP8. ``comm_backend`` exchanges the MNNVL memory
-    handles and defaults to torch.distributed over the bootstrap process group.
+    Parameters
+    ----------
+    sync_protocol : {"auto", "fence", "sentinel"}, keyword-only
+        How a rank learns that the rows of a step have arrived. It must be the
+        same on every EP rank, or constructing the communication raises
+        ``ValueError``.
 
-    ``sync_protocol`` selects how a rank learns that the rows of a step have
-    arrived:
+        * ``"fence"``: senders write their rows, then publish per-peer
+          completion flags behind a system-scope fence, and receivers wait for
+          the flags of every peer. Carries every step.
+        * ``"sentinel"``: receivers poll the rows themselves (see Notes), with
+          no flags and no fence between data and its readiness. Takes every
+          step it can carry, up to ``max_tokens_per_rank`` tokens per rank.
+        * ``"auto"`` (default): the sentinel protocol for steps whose busiest
+          rank sends at most ``auto_sentinel_max_tokens`` tokens (default
+          ``AUTO_SENTINEL_MAX_TOKENS``, 256), the fence protocol for the others.
 
-    * ``"fence"``: senders write their rows, then publish per-peer completion
-      flags behind a system-scope fence, and receivers wait for the flags of
-      every peer. Carries every step.
-    * ``"sentinel"``: every landing row holds a sentinel word that no payload
-      word takes, and every 16-byte vector a sender pushes replaces it, so
-      receivers poll the data itself: no flags and no fence between data and
-      its readiness. Takes every step it can carry, up to
-      ``max_tokens_per_rank`` tokens.
-    * ``"auto"`` (default): the sentinel protocol for steps whose busiest rank
-      sends at most ``AUTO_SENTINEL_MAX_TOKENS`` (256) tokens, the fence
-      protocol for the others.
+        A step's busiest-rank count is the ``runtime_max_tokens_per_rank``
+        passed to dispatch, ``max_tokens_per_rank`` when it is ``None``;
+        ``MoEEpSplitLayer`` passes ``MoEEpTensors.runtime_max_tokens_per_rank``.
+    auto_sentinel_max_tokens : int, optional, keyword-only
+        Largest step, in tokens per rank, that the sentinel protocol takes
+        under ``sync_protocol="auto"``. ``None`` (default) uses
+        ``AUTO_SENTINEL_MAX_TOKENS`` (256). Must be a positive integer, the
+        same on every EP rank, and cannot be combined with a ``sync_protocol``
+        other than ``"auto"`` or with the deprecated ``lamport_max_tokens``.
+    comm_backend : CommBackend, optional
+        Exchanges the MNNVL memory handles at construction. ``None`` (default)
+        uses torch.distributed over the bootstrap process group.
+    timeout_sec : int
+        Bound on every wait for a peer rank, in nominal seconds at a 2 GHz SM
+        clock, from 1 to 86400; a wait that exceeds it traps the kernel. CUDA
+        graphs record it at capture time. Default 300.
+    use_low_precision_combine : bool
+        Send combine payloads as FP8. The sentinel protocol is then
+        unavailable. Default ``False``.
+    enable_pdl : bool, optional
+        Launch the dispatch and combine kernels with programmatic dependent
+        launch. ``None`` (default) enables it on compute capability 9.0 and
+        newer.
+    extra_payload_bytes_per_token : int
+        Bytes reserved per token in the dispatch receive region beyond its
+        activations (``MoEEpCommParams.dispatch_format``), scale factors and
+        routing. Default 0.
+    eplb_stats_num_experts : int
+        Largest number of EPLB statistics a rank contributes to a dispatch
+        (see Notes); at most ``MoEEpCommParams.num_experts``. 0 (default)
+        reserves no room for them.
+    enable_rank_mask : bool
+        Let dispatch and combine take an ``active_rank_mask``, for the
+        experimental fault tolerance (see Notes). Default ``False``.
 
-    ``sync_protocol`` must be the same on every EP rank; constructing the
-    communication raises ``ValueError`` otherwise. A step's busiest-rank count
-    is the ``runtime_max_tokens_per_rank`` passed to dispatch (the same on
-    every rank, fixed in a captured CUDA graph), which ``MoEEpSplitLayer``
-    passes from ``MoEEpTensors.runtime_max_tokens_per_rank``; a step that
-    passes none is compared at the capacity, ``max_tokens_per_rank``.
+    Notes
+    -----
+    **Sentinel protocol.** Every landing row of the sentinel protocol holds a
+    sentinel word that no payload word takes, and every 16-byte vector a
+    sender pushes replaces it. Payload words equal to the sentinel arrive
+    rewritten to the same value (NaN stays NaN), so callers sending other
+    bytes in BF16 rows use ``"fence"``, as the split layer does for kernels
+    that pack their dispatch rows.
 
     The sentinel protocol needs compute capability 10.0, 10.3 or 10.7, at most
-    64 EP ranks, a BF16 combine and a BF16, ``MXFP8``, ``DeepSeekFp8`` or
-    ``NVFP4`` dispatch format. Where a rank does not support it, every rank
-    uses the fence protocol (logged as a warning under ``"sentinel"``). It
-    cannot carry steps with ``eplb_local_stats`` or with payloads outside the
-    instance's format; those take the fence protocol. Payload words equal to
-    its sentinel arrive rewritten to the same value (NaN stays NaN), so callers
-    sending other bytes in BF16 rows use ``"fence"``, as the split layer does
-    for kernels that pack their dispatch rows. A sentinel step places the rows
-    it receives from rank ``src`` for its token ``t`` at
-    ``src * tokens_per_rank + t``, ``tokens_per_rank`` being the step's
-    ``runtime_max_tokens_per_rank``. Like the fence protocol, it needs every
-    rank to pass ``topk_weights`` in a step or none (see
-    ``NVLinkOneSidedAlltoAll.dispatch``). Its landing, combine and receive
+    64 EP ranks, BF16 expert outputs without ``use_low_precision_combine``,
+    and a BF16, ``MXFP8``, ``DeepSeekFp8`` or ``NVFP4`` dispatch format with
+    ``hidden_size`` a multiple of 8, 256, 512 or 256 respectively. If any rank
+    does not support it, every rank uses the fence protocol (logged as a
+    warning under ``"sentinel"``). Steps with ``eplb_local_stats``, or whose
+    rows differ in width from the instance's format, also take the fence
+    protocol. Formats of equal row widths look alike to it (MXFP8 and
+    ``DeepSeekFp8`` scales of the same ``hidden_size``), so every step's
+    payloads must be in the instance's ``dispatch_format``.
+
+    A sentinel step places the rows it receives from rank ``src`` for its
+    token ``t`` at ``src * tokens_per_rank + t``, ``tokens_per_rank`` being
+    the step's ``runtime_max_tokens_per_rank``. Like the fence protocol, it
+    needs every rank to pass ``topk_weights`` in a step or none (see
+    :meth:`NVLinkOneSidedAlltoAll.dispatch`). Its landing, combine and receive
     regions hold ``ep_size`` rows per token of its largest step, next to the
     fence protocol's regions in the workspace; rank 0 logs their size.
 
-    ``timeout_sec`` bounds every wait on a peer rank, in nominal seconds at a
-    2 GHz SM clock; a wait that exceeds it traps the kernel. It is recorded
-    into CUDA graphs at capture time.
+    **EPLB statistics.** Expert-parallel load balancing (EPLB) moves or
+    replicates experts across ranks by how many tokens each expert receives,
+    so it needs the load seen by every rank. A dispatch can all-gather that
+    load without a separate collective: each rank passes ``eplb_local_stats``,
+    a 1-D ``int32`` tensor of ``n <= eplb_stats_num_experts`` values (for
+    example its token count per expert slot), and writes it into every peer's
+    workspace before it signals the dispatch complete. The result's
+    ``eplb_gathered_stats`` then holds the ``[ep_size, n]`` statistics, row
+    ``r`` from rank ``r``, as a view of the workspace that stays valid until
+    the step's combine. The values pass through unchanged. Every rank passes
+    statistics of the same length in a step, or none does; steps with
+    statistics take the fence protocol.
 
-    ``enable_pdl`` launches the dispatch and combine kernels with programmatic
-    dependent launch; ``None`` (default) enables it on compute capability 9.0
-    and newer.
+    **Fault tolerance (experimental).** The active-rank mask lets the ranks
+    that remain keep exchanging tokens after some EP ranks fail. With
+    ``enable_rank_mask=True``, :meth:`~NVLinkOneSidedAlltoAll.dispatch` and
+    :meth:`~NVLinkOneSidedAlltoAll.combine` take an ``active_rank_mask``, a
+    CPU ``uint64`` tensor from :meth:`NVLinkOneSidedAlltoAll.active_rank_mask`
+    that marks the live ranks. Both protocols then send no token to a
+    masked-off rank and never write to, read from or wait for it, as its
+    memory may be unreachable: a token's top-k slots on experts of
+    masked-off ranks add nothing to its combined output, and its routing
+    weights are not renormalized. Detecting failed ranks and agreeing on the
+    mask are up to the caller; every live rank passes the same mask, which
+    marks itself, to a step's dispatch and combine. The kernels take the mask
+    at launch, so these instances cannot be captured into CUDA graphs. The
+    feature is still being tested.
 
-    Deprecated, each with a ``DeprecationWarning`` when set:
+    .. deprecated:: 0.7.5
+        The following fields are retained for backwards compatibility and
+        scheduled for removal in v0.9.0; each emits a ``DeprecationWarning``
+        when set:
 
-    * ``lamport``: ``False`` selects ``sync_protocol="fence"``; ``True`` keeps
-      ``"auto"``.
-    * ``lamport_max_tokens``: the largest step the sentinel protocol takes
-      under ``"auto"``, the same on every rank.
-    * ``cft``: CFT counted writes are not available; ``True`` selects
-      ``sync_protocol="fence"``, ``False`` has no effect.
-    * ``cft_max_tokens_for_dispatch``, ``cft_max_tokens_for_combine``: no
-      effect.
+        * ``lamport``: ``False`` selects ``sync_protocol="fence"``; ``True``
+          keeps ``"auto"``.
+        * ``lamport_max_tokens``: alias of ``auto_sentinel_max_tokens``.
+        * ``cft``: CFT counted writes are not available; ``True`` selects
+          ``sync_protocol="fence"`` and ``False`` has no effect.
+        * ``cft_max_tokens_for_dispatch``, ``cft_max_tokens_for_combine``: no
+          effect.
 
-    ``lamport``, ``lamport_max_tokens`` and ``cft`` cannot be combined with a
-    ``sync_protocol`` other than ``"auto"``, nor ``lamport=True`` with
-    ``cft=True``; either raises ``ValueError``.
+        ``lamport``, ``lamport_max_tokens`` and ``cft`` cannot be combined with
+        a ``sync_protocol`` other than ``"auto"``, nor ``lamport=True`` with
+        ``cft=True``.
     """
 
     backend_name: str = "nvlink_one_sided"
@@ -121,6 +175,7 @@ class NVLinkOneSidedConfig:
     timeout_sec: int = 300
     enable_pdl: Optional[bool] = None
     sync_protocol: SyncProtocol = field(default="auto", kw_only=True)
+    auto_sentinel_max_tokens: Optional[int] = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.sync_protocol not in SYNC_PROTOCOLS:
@@ -137,20 +192,45 @@ class NVLinkOneSidedConfig:
                 )
         if self.sync_protocol != "auto" and any(
             getattr(self, name) is not None
-            for name in ("lamport", "lamport_max_tokens", "cft")
+            for name in (
+                "lamport",
+                "lamport_max_tokens",
+                "cft",
+                "auto_sentinel_max_tokens",
+            )
         ):
             raise ValueError(
-                "lamport, lamport_max_tokens and cft cannot be combined with "
-                f"sync_protocol={self.sync_protocol!r}"
+                "lamport, lamport_max_tokens, auto_sentinel_max_tokens and cft "
+                f"cannot be combined with sync_protocol={self.sync_protocol!r}"
             )
         if self.lamport is True and self.cft is True:
             raise ValueError(
                 "lamport=True and cft=True select different protocols; "
                 "use sync_protocol"
             )
+        if (
+            self.auto_sentinel_max_tokens is not None
+            and self.lamport_max_tokens is not None
+        ):
+            raise ValueError(
+                "auto_sentinel_max_tokens and lamport_max_tokens cannot both "
+                "be set; use auto_sentinel_max_tokens"
+            )
+        for name in ("auto_sentinel_max_tokens", "lamport_max_tokens"):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value <= 0
+            ):
+                raise ValueError(f"{name} must be a positive integer or None")
 
     def _effective_sync_protocol(self) -> SyncProtocol:
         """``sync_protocol`` with the deprecated ``lamport`` and ``cft`` applied."""
         if self.lamport is False or self.cft is True:
             return "fence"
         return self.sync_protocol
+
+    def _effective_auto_sentinel_max_tokens(self) -> Optional[int]:
+        """Explicit sentinel limit under ``"auto"``, or ``None`` for the default."""
+        if self.auto_sentinel_max_tokens is not None:
+            return self.auto_sentinel_max_tokens
+        return self.lamport_max_tokens

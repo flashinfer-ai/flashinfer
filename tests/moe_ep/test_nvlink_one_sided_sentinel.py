@@ -35,16 +35,12 @@ import traceback
 import warnings
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest import mock
 
 import pytest
 import torch
 
 from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
     communication as one_sided,
-)
-from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
-    config as one_sided_config,
 )
 
 from tests.comm.test_helpers.distributed import connect_tcp_store, start_tcp_store
@@ -175,15 +171,20 @@ _DEFECTS = {
         "      atomicAdd(p.round_state + kEpoch, 1);\n",
         "",
     ),
-    8: (  # no D5 re-arm: received payload and scale vectors stay in their rows
+    8: (  # no D5 reset: received payload and scale vectors stay in their rows
         _HEADER,
         "      store_volatile(address(j), splat(kDataSentinel));\n",
         "",
     ),
-    9: (  # no C3 re-arm: received partials stay in their combine rows
+    9: (  # no C3 reset: received partials stay in their combine rows
         _HEADER,
         "if ((polled >> j) & 1u) store_volatile(address(j), splat(kDataSentinel));",
         "(void)polled;",
+    ),
+    10: (  # no D6 reset: received weights vectors stay in their rows
+        _HEADER,
+        "      store_volatile(address(kWeights), splat(kDataSentinel));\n",
+        "",
     ),
 }
 
@@ -313,9 +314,7 @@ def _instance(
     invalid_expert_id: int = -1,
     **config,
 ):
-    """One instance per configuration and test (construction is collective).
-    ``auto_sentinel_max_tokens`` stands in for ``AUTO_SENTINEL_MAX_TOKENS``
-    while the instance is constructed."""
+    """One instance per configuration and test (construction is collective)."""
     from flashinfer.fused_moe import QuantFormat
     from flashinfer.moe_ep import (
         BootstrapConfig,
@@ -349,19 +348,15 @@ def _instance(
             invalid_expert_id=invalid_expert_id,
         )
         config.setdefault("timeout_sec", 60)
-        limit = (
-            contextlib.nullcontext()
-            if auto_sentinel_max_tokens is None
-            else mock.patch.object(
-                one_sided_config, "AUTO_SENTINEL_MAX_TOKENS", auto_sentinel_max_tokens
-            )
+        _INSTANCES[key] = create_communication(
+            BootstrapConfig(world_size=g.world, rank=g.rank),
+            params,
+            NVLinkOneSidedConfig(
+                sync_protocol=sync_protocol,
+                auto_sentinel_max_tokens=auto_sentinel_max_tokens,
+                **config,
+            ),
         )
-        with limit:
-            _INSTANCES[key] = create_communication(
-                BootstrapConfig(world_size=g.world, rank=g.rank),
-                params,
-                NVLinkOneSidedConfig(sync_protocol=sync_protocol, **config),
-            )
     return _INSTANCES[key]
 
 
@@ -1134,7 +1129,7 @@ def _landing_rows(comm) -> list:
     index, meta = comm._index, comm.metainfo
     bounds = [
         int(meta[getattr(index, f"SENTINEL_{name}_OFFSET_INDEX")])
-        for name in ("LANDING", "COMBINE_LANDING", "RECV")
+        for name in ("PAYLOAD_ROWS", "COMBINE_ROWS", "RECV_PAYLOAD")
     ]
     return [comm._rank_bytes[a:b] for a, b in zip(bounds[:-1], bounds[1:], strict=True)]
 
@@ -1155,7 +1150,7 @@ def _rounds_under_skew(fmt) -> list:
         auto_sentinel_max_tokens=_SKEW_LIMIT,
         timeout_sec=_SKEW_TIMEOUT_SEC,
     )
-    armed = [rows.clone() for rows in _landing_rows(sentinel)]
+    initial = [rows.clone() for rows in _landing_rows(sentinel)]
     # Every rank holds its copy before a peer's first dispatch writes into
     # these rows.
     torch.cuda.synchronize()
@@ -1187,9 +1182,9 @@ def _rounds_under_skew(fmt) -> list:
     def check(sources, static, steps, label):
         torch.cuda.synchronize()
         failures = [
-            f"{label}: {n} bytes of the {name} landing rows not re-armed"
+            f"{label}: {n} bytes of the {name} landing rows not reset"
             for name, rows, ref in zip(
-                ("dispatch", "combine"), _landing_rows(sentinel), armed, strict=True
+                ("dispatch", "combine"), _landing_rows(sentinel), initial, strict=True
             )
             if (n := (rows != ref).sum().item())
         ]
@@ -1304,10 +1299,10 @@ def test_rounds_under_rank_skew(group):
     synchronization or fence step in between, while one rank spins before its
     dispatch and one before its combine: fast ranks start round n + 1 while
     peers are still in round n (what the two sets of ids rows, the single
-    landing rows of the payload and the order of the re-arms are for). T and
+    landing rows of the payload and the order of the resets are for). T and
     routing change every round (self-routed tokens and ranks without tokens
     included), and the last rounds cross the sentinel limit. Afterwards every
-    round against the fence instance, and every landing row re-armed. In a
+    round against the fence instance, and every landing row reset. In a
     child process with a short timeout_sec, since a deadlock traps."""
     return _in_child_process(_rounds_under_skew, "bf16")
 
@@ -1425,10 +1420,10 @@ def test_combine_takes_its_dispatch_protocol(group):
 @collective
 def test_mixed_configs(group, monkeypatch):
     """Ranks constructed with different configs fail or agree alike: a
-    sync_protocol or a deprecated lamport_max_tokens of rank 0 that differs
-    from the others' fails on every rank, and rank 0 alone unable to run the
-    sentinel protocol turns it off on every rank, whose steps then match the
-    fence instance."""
+    sync_protocol or auto_sentinel_max_tokens (or deprecated
+    lamport_max_tokens) of rank 0 that differs from the others' fails on every
+    rank, and rank 0 alone unable to run the sentinel protocol turns it off on
+    every rank, whose steps then match the fence instance."""
     num_experts = 32 * group.world
     first = group.rank == 0
     failures = []
@@ -1446,6 +1441,20 @@ def test_mixed_configs(group, monkeypatch):
     except ValueError as exc:
         if "sync_protocol must be the same" not in str(exc):
             failures.append(f"unexpected ValueError: {exc}")
+    try:
+        _instance(
+            "bf16",
+            8,
+            num_experts,
+            2048,
+            16,
+            sync_protocol="auto",
+            auto_sentinel_max_tokens=8 if first else 12,
+        )
+        failures.append("different auto_sentinel_max_tokens were accepted")
+    except ValueError as exc:
+        if "auto_sentinel_max_tokens must be the same" not in str(exc):
+            failures.append(f"unexpected ValueError: {exc}")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", DeprecationWarning)
         try:
@@ -1460,7 +1469,7 @@ def test_mixed_configs(group, monkeypatch):
             )
             failures.append("different lamport_max_tokens were accepted")
         except ValueError as exc:
-            if "lamport_max_tokens must be the same" not in str(exc):
+            if "auto_sentinel_max_tokens must be the same" not in str(exc):
                 failures.append(f"unexpected ValueError: {exc}")
     if not any(issubclass(w.category, DeprecationWarning) for w in caught):
         failures.append("lamport_max_tokens did not warn")
@@ -1509,7 +1518,7 @@ def _params(**overrides):
 _LAYOUT = SimpleNamespace(
     SENTINEL_MAX_RANKS=64,
     SENTINEL_MAX_TOP_K=22,
-    SENTINEL_IDS_SENTINEL=_IDS_SENTINEL,
+    SENTINEL_ID_ROW_SENTINEL=_IDS_SENTINEL,
     SENTINEL_FORMAT_BF16=0,
     SENTINEL_FORMAT_MXFP8=1,
     SENTINEL_FORMAT_FP8_BLOCK128=2,
