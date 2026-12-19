@@ -96,7 +96,7 @@ kernel_cake_mega_moe_nvfp4_35db0fadd7e412b59db9(unsigned int* __restrict__ x, un
     int t = bid;
     if (tid < 6) {
         int slot = t * 6 + tid;
-        unsigned int route[2];
+        alignas(8) unsigned int route[2];
         {
             route[0] = *reinterpret_cast<const unsigned int*>(route_ids + slot + 0);
         }
@@ -107,8 +107,8 @@ kernel_cake_mega_moe_nvfp4_35db0fadd7e412b59db9(unsigned int* __restrict__ x, un
         *(reinterpret_cast<unsigned int*>(table_scores + slot) + (0)) = route[1];
     }
     int blk_0 = tid;
-    unsigned int words_0[8];
-    unsigned int half_0[4];
+    alignas(8) unsigned int words_0[8];
+    alignas(8) unsigned int half_0[4];
     {
         uint4 _uv4_0 = *reinterpret_cast<const uint4*>(x + (t * 3584 + blk_0 * 8) + 0);
         half_0[0 + 0] = _uv4_0.x;
@@ -120,7 +120,7 @@ kernel_cake_mega_moe_nvfp4_35db0fadd7e412b59db9(unsigned int* __restrict__ x, un
     words_0[1] = half_0[1];
     words_0[2] = half_0[2];
     words_0[3] = half_0[3];
-    unsigned int half_1[4];
+    alignas(8) unsigned int half_1[4];
     {
         uint4 _uv4_1 = *reinterpret_cast<const uint4*>(x + (t * 3584 + blk_0 * 8 + 4) + 0);
         half_1[0 + 0] = _uv4_1.x;
@@ -132,7 +132,7 @@ kernel_cake_mega_moe_nvfp4_35db0fadd7e412b59db9(unsigned int* __restrict__ x, un
     words_0[5] = half_1[1];
     words_0[6] = half_1[2];
     words_0[7] = half_1[3];
-    float vals_0[16];
+    alignas(8) float vals_0[16];
     #pragma unroll
     for (int _pair = 0; _pair < 8; _pair++) {
         (&vals_0[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(words_0[_pair]) << 16);
@@ -217,7 +217,7 @@ kernel_cake_mega_moe_nvfp4_35db0fadd7e412b59db9(unsigned int* __restrict__ x, un
     vals_0[13] = mul_f32_rn_noftz(vals_0[13], enc_m_0);
     vals_0[14] = mul_f32_rn_noftz(vals_0[14], enc_m_0);
     vals_0[15] = mul_f32_rn_noftz(vals_0[15], enc_m_0);
-    unsigned int packed_0[2];
+    alignas(8) unsigned int packed_0[2];
     asm volatile(" { .reg .b8 __b0, __b1, __b2, __b3; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b0, %2, %1; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b1, %4, %3; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b2, %6, %5; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b3, %8, %7; \n"             " mov.b32 %0, {__b0, __b1, __b2, __b3}; \n"             " } \n"             : "=r"(packed_0[0]) : "f"(vals_0[0]), "f"(vals_0[1]), "f"(vals_0[2]), "f"(vals_0[3]), "f"(vals_0[4]), "f"(vals_0[5]), "f"(vals_0[6]), "f"(vals_0[7]));
     asm volatile(" { .reg .b8 __b0, __b1, __b2, __b3; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b0, %2, %1; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b1, %4, %3; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b2, %6, %5; \n"             " cvt.rn.satfinite.e2m1x2.f32 __b3, %8, %7; \n"             " mov.b32 %0, {__b0, __b1, __b2, __b3}; \n"             " } \n"             : "=r"(packed_0[1]) : "f"(vals_0[8]), "f"(vals_0[9]), "f"(vals_0[10]), "f"(vals_0[11]), "f"(vals_0[12]), "f"(vals_0[13]), "f"(vals_0[14]), "f"(vals_0[15]));
     reinterpret_cast<int2*>(data + (t * 896 + blk_0 * 2))[0] = reinterpret_cast<int2*>(packed_0)[0];
