@@ -1,5 +1,9 @@
+import logging
+import os
+import shutil
 import struct
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -237,6 +241,87 @@ def test_run_ninja_uses_max_jobs(monkeypatch, tmp_path):
             "8",
         ]
     ]
+
+
+@pytest.mark.cpu_only
+def test_run_ninja_reuses_clean_dry_run(monkeypatch, tmp_path):
+    commands = []
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="ninja: no work to do.\n")
+
+    monkeypatch.setattr(cpp_ext.subprocess, "run", fake_run)
+    cpp_ext.run_ninja(
+        tmp_path, tmp_path / "build.ninja", verbose=False, on_rebuild=pytest.fail
+    )
+
+    assert len(commands) == 1
+    assert commands[0][-3:] == ["-n", "-d", "explain"]
+
+
+@pytest.mark.cpu_only
+def test_jit_logs_cached_ninja_rebuilds(monkeypatch, tmp_path):
+    if shutil.which("ninja") is None:
+        pytest.skip("Ninja is required")
+
+    monkeypatch.setattr(core.jit_env, "FLASHINFER_JIT_DIR", tmp_path)
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    spec = core.JitSpecNvcc(tmp_path.name, [], None, None, None, None)
+    spec.build_dir.mkdir()
+    source = spec.build_dir / "source"
+    source.write_text("input")
+    obj = spec.build_dir / "module.o"
+    log_path = tmp_path / "flashinfer_jit.log"
+    build_flag = "first"
+
+    def generate_ninja(**kwargs):
+        return (
+            f'python = "{sys.executable}"\n'
+            "rule compile\n"
+            '  command = $python -c "import shutil, sys; '
+            f'shutil.copyfile(*sys.argv[1:3])" $in $out {build_flag}\n'
+            "rule link\n"
+            '  command = $python -c "import shutil, sys; '
+            'shutil.copyfile(*sys.argv[1:])" $in $out\n'
+            "build module.o: compile source\n"
+            f"build {spec.jit_library_path.name}: link module.o\n"
+        )
+
+    monkeypatch.setattr(core, "generate_ninja_build_for_op", generate_ninja)
+    handler = logging.FileHandler(log_path)
+    try:
+        monkeypatch.setattr(core.logger, "handlers", [handler])
+        monkeypatch.setattr(core.logger, "level", logging.INFO)
+        monkeypatch.setattr(core.logger, "_cache", {})
+        spec.build(need_lock=True)
+        cold_log = log_path.read_text()
+        assert f"Building JIT module {spec.name}" in cold_log
+
+        spec.build(need_lock=True)
+        assert log_path.read_text() == cold_log
+
+        build_flag = "second"
+        spec.build(need_lock=True)
+        log = log_path.read_text()
+        assert f"Rebuilding JIT module {spec.name}" in log
+        assert "command line changed for module.o" in log
+
+        obj.unlink()
+        spec.build(need_lock=True)
+        assert "output module.o doesn't exist" in log_path.read_text()
+
+        spec.jit_library_path.unlink()
+        spec.build(need_lock=True)
+        assert (
+            f"output {spec.jit_library_path.name} doesn't exist" in log_path.read_text()
+        )
+
+        os.utime(obj, (1, 1))
+        spec.build(need_lock=True)
+        assert "older than most recent input source" in log_path.read_text()
+    finally:
+        handler.close()
 
 
 def _read_coff_object(obj):

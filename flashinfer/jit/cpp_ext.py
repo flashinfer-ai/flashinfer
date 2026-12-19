@@ -13,7 +13,7 @@ import threading
 import uuid
 from packaging.version import Version
 from pathlib import Path
-from typing import List, Mapping, Optional
+from typing import Callable, List, Mapping, Optional
 
 import tvm_ffi
 import torch
@@ -699,6 +699,8 @@ def run_ninja(
     ninja_file: Path,
     verbose: bool,
     max_jobs: Optional[int] = None,
+    *,
+    on_rebuild: Optional[Callable[[str], None]] = None,
 ) -> None:
     workdir.mkdir(parents=True, exist_ok=True)
     command = [
@@ -715,6 +717,25 @@ def run_ninja(
 
     sys.stdout.flush()
     sys.stderr.flush()
+    if on_rebuild is not None:
+        # Some Ninja versions print explanations only after a command finishes.
+        # Use a dry run so the reason is available before compilation starts.
+        probe = subprocess.run(
+            [*command, "-n", "-d", "explain"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            cwd=str(workdir.resolve()),
+            text=True,
+            errors="replace",
+        )
+        if probe.returncode == 0:
+            lines = probe.stdout.splitlines()
+            reasons = [line for line in lines if line.startswith("ninja explain: ")]
+            if reasons:
+                on_rebuild("\n".join(reasons))
+            elif not verbose and lines[-1:] == ["ninja: no work to do."]:
+                return
+
     try:
         subprocess.run(
             command,
