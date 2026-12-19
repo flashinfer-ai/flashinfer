@@ -294,9 +294,11 @@ class JitSpecCuteDsl(JitSpec):
         """
         paths = []
         arch = self.expected_meta["arch"]
+        # A family provider (sm120f) also carries kernels for its "a" targets.
+        family = re.sub(r"a$", "f", arch)
         for provider in jit_env.FLASHINFER_AOT_PROVIDERS:
             if (
-                arch not in provider.cuda_architectures
+                not {arch, family} & provider.cuda_architectures
                 or self.module_dir_name not in provider.modules
             ):
                 continue
