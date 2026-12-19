@@ -637,6 +637,25 @@ def test_nvfp4_kv_quant(shape, dtype):
     assert (fp4_output <= 255).all()
 
 
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_nvfp4_kv_quantize_trace_matches_kernel(dtype):
+    """Compare exact packed data and scale bytes at a non-unit global scale."""
+    cc = get_compute_capability() if torch.cuda.is_available() else 0
+    if not flashinfer.nvfp4_kv_quantize.is_compute_capability_supported(cc):
+        pytest.skip("NVFP4 KV quantization requires a supported SM100+ CUDA GPU")
+    from flashinfer.trace.templates.quantize import nvfp4_kv_quantize_trace
+
+    # With global scale 3, E4M3 rounding also changes the FP4 code for 2.5625.
+    block = torch.tensor([[6, -3, 2.5625, -0.5] * 4], dtype=dtype, device="cuda")
+    inputs = torch.cat((block, block * 2), dim=-1).repeat(1, 8)
+    global_scale = torch.tensor([3.0], dtype=torch.float32, device="cuda")
+    actual = flashinfer.nvfp4_kv_quantize(inputs, global_scale)
+    expected = nvfp4_kv_quantize_trace.reference(inputs.cpu(), global_scale.cpu())
+
+    torch.testing.assert_close(actual[0].cpu(), expected[0])
+    torch.testing.assert_close(actual[1].cpu(), expected[1])
+
+
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_nvfp4_kv_roundtrip(shape, dtype):
