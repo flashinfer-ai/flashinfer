@@ -34,8 +34,9 @@ from .trace.templates.rope import (
     mla_rope_quantize_fp8_trace,
     rope_quantize_fp8_append_paged_kv_cache_trace,
     rope_quantize_fp8_trace,
+    qk_rmsnorm_rope_append_paged_kv_cache_trace,
 )
-from .jit.rope import gen_rope_module
+from .jit.rope import gen_rope_module, gen_qk_norm_rope_module
 from .utils import get_compute_capability, register_custom_op, register_fake_op
 
 
@@ -1821,3 +1822,104 @@ def rope_quantize_fp8_append_paged_kv_cache(
     )
 
     return q_rope_out, q_nope_out
+
+
+@functools.cache
+def get_qk_norm_rope_module():
+    return gen_qk_norm_rope_module().build_and_load()
+
+
+@flashinfer_api(trace=qk_rmsnorm_rope_append_paged_kv_cache_trace)
+def qk_rmsnorm_rope_append_paged_kv_cache(
+    qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    *,
+    num_q_heads: int,
+    eps: float = 1e-6,
+    out_q: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    r"""Fuse Q/K RMSNorm, full-head NeoX RoPE and BF16 paged KV writes.
+
+    This slot-mapped operation accepts arbitrary GQA head ratios with head
+    dimension 128. It is intended for decode and small prefill batches whose
+    scheduler already supplies physical cache slots. It neither quantizes the
+    cache nor clears unused page rows.
+
+    RMSNorm uses FP32 arithmetic and rounds the weighted result to BF16
+    before RoPE. RoPE reads a caller-provided FP32 table, computes in FP32 and
+    rounds once to BF16. V is copied unchanged. These semantics match a
+    BF16 RMSNorm followed by NeoX RoPE up to FP32 reduction/rounding differences.
+
+    All tensors must be contiguous, reside on the same CUDA device and have
+    disjoint output storage. Output buffers may be reused between calls.
+    After warmup, the operation supports CUDA graph capture and replay with
+    changing positions, slot mappings, weights and input values.
+
+    Parameters
+    ----------
+    qkv : torch.Tensor
+        BF16 packed projection, shape [T, (num_q_heads + 2 * Hkv) * 128],
+        in Q | K | V order.
+    q_weight, k_weight : torch.Tensor
+        BF16 RMSNorm weights, each [128].
+    cos_sin_cache : torch.Tensor
+        FP32 [max_position, 128]; each row stores 64 cosines then 64 sines.
+    positions : torch.Tensor
+        Int32 or int64 [T]; each value must be in [0, max_position).
+        Absolute rotary positions are independent of physical cache slots.
+    slot_mapping : torch.Tensor
+        Int32 or int64 [T]. A nonnegative slot identifies
+        (physical_page * page_size + offset_in_page) and must be smaller
+        than num_pages * page_size. Nonnegative slots must be unique
+        within a call. Negative slots skip both cache writes, while Q is
+        still computed. Values are caller-validated; no device-to-host
+        synchronization is introduced to check indices.
+    key_cache, value_cache : torch.Tensor
+        BF16 NHD caches, each [num_pages, page_size, Hkv, 128].
+        Only the mapped slots are updated in place.
+    num_q_heads : int
+        Positive query head count, a multiple of Hkv.
+    eps : float
+        Positive finite RMSNorm epsilon.
+    out_q : torch.Tensor, optional
+        BF16 [T, num_q_heads, 128] output; allocated when omitted.
+
+    Returns
+    -------
+    torch.Tensor
+        Normalized and rotated Q, reusing out_q when provided.
+
+    Notes
+    -----
+    Unlike the HY3/Cake request-page-table contract, this operation uses
+    explicit per-token positions and physical slots and accepts head pairs
+    such as 32Q/8KV. It does not change dispatch of existing RoPE APIs.
+    """
+    if qkv.ndim != 2:
+        raise ValueError("qkv must be a 2D packed projection")
+    if num_q_heads <= 0:
+        raise ValueError("num_q_heads must be positive")
+    if out_q is None:
+        out_q = torch.empty(
+            (qkv.shape[0], num_q_heads, 128), dtype=qkv.dtype, device=qkv.device
+        )
+    get_qk_norm_rope_module().run(
+        qkv,
+        q_weight,
+        k_weight,
+        cos_sin_cache,
+        positions,
+        slot_mapping,
+        key_cache,
+        value_cache,
+        out_q,
+        num_q_heads,
+        eps,
+    )
+    return out_q
