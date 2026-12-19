@@ -27,73 +27,45 @@ from ..template import Const, Scalar, Tensor, TraceTemplate, Var
 
 
 @torch.no_grad()
-def _gdn_decode_reference(q, k, v, state, A_log, a, dt_bias, b, scale):
-    """
-    Gated Delta Net decode reference implementation (k-last layout).
+def _gdn_decode_reference(
+    q, k, v, state, A_log, a, dt_bias, b, scale=None, use_qk_l2norm=True
+):
+    """Single-token GVA decode with [B, HV, K, V] state."""
+    if scale is None:
+        scale = q.shape[-1] ** -0.5
 
-    State layout: [B, H, V, K] (k-last, K dimension at the end)
+    output_dtype = q.dtype
+    q, k, v = q[:, 0].float(), k[:, 0].float(), v[:, 0].float()
+    if use_qk_l2norm:
+        q = q * torch.rsqrt(q.square().sum(-1, keepdim=True) + 1e-6)
+        k = k * torch.rsqrt(k.square().sum(-1, keepdim=True) + 1e-6)
+    q = q.repeat_interleave(v.shape[1] // q.shape[1], dim=1)
+    k = k.repeat_interleave(v.shape[1] // k.shape[1], dim=1)
 
-    Gate computation:
-    g = exp(-exp(A_log) * softplus(a + dt_bias))
-    beta = sigmoid(b)
+    x = a[:, 0].float() + dt_bias.float()
+    decay = torch.exp(-torch.exp(A_log.float()) * F.softplus(x))
+    beta = torch.sigmoid(b[:, 0].float())
+    hidden = state.float() * decay[..., None, None]
+    residual = v - torch.einsum("bhk,bhkv->bhv", k, hidden)
+    hidden = hidden + k.unsqueeze(-1) * (beta.unsqueeze(-1) * residual).unsqueeze(-2)
+    output = scale * torch.einsum("bhk,bhkv->bhv", q, hidden)
+    return output.unsqueeze(1).to(output_dtype), hidden.to(state.dtype)
 
-    Delta rule update:
-    state_new = g * state_old + k^T @ (beta * v + (1-beta) * k @ state_old) - k^T @ (k @ state_old)
-    output = scale * q @ state_new
-    """
-    B, T, num_q_heads, K = q.shape
-    _, _, num_k_heads, _ = k.shape
-    _, _, num_v_heads, V = v.shape
-    num_heads = num_v_heads
-    device = q.device
 
-    if scale is None or scale == 0.0:
-        scale = 1.0 / math.sqrt(K)
+@torch.no_grad()
+def _gdn_decode_pretranspose_reference(
+    q, k, v, state, A_log, a, dt_bias, b, scale=None, use_qk_l2norm=True
+):
+    """The pretranspose API stores each state as [V, K]."""
+    output, updated = _gdn_decode_reference(
+        q, k, v, state.transpose(-1, -2), A_log, a, dt_bias, b, scale, use_qk_l2norm
+    )
+    return output, updated.transpose(-1, -2).contiguous()
 
-    x = a.float() + dt_bias.float()  # [B, 1, HV]
-    g = torch.exp(-torch.exp(A_log.float()) * F.softplus(x))  # [B, 1, HV]
-    beta = torch.sigmoid(b.float())  # [B, 1, HV]
 
-    q_f32 = q.squeeze(1).float()
-    k_f32 = k.squeeze(1).float()
-    v_f32 = v.squeeze(1).float()
-    g_f32 = g.squeeze(1).float()
-    beta_f32 = beta.squeeze(1).float()
-
-    if state is not None:
-        state_f32 = state.float()
-    else:
-        state_f32 = torch.zeros(B, num_heads, V, K, dtype=torch.float32, device=device)
-
-    q_exp = q_f32.repeat_interleave(num_v_heads // num_q_heads, dim=1)
-    k_exp = k_f32.repeat_interleave(num_v_heads // num_k_heads, dim=1)
-
-    new_state = torch.zeros_like(state_f32)
-    output = torch.zeros(B, num_heads, V, dtype=torch.float32, device=device)
-
-    for b_idx in range(B):
-        for h_idx in range(num_heads):
-            q_h = q_exp[b_idx, h_idx]
-            k_h = k_exp[b_idx, h_idx]
-            v_h = v_f32[b_idx, h_idx]
-            h_state = (
-                state_f32[b_idx, h_idx].clone().transpose(-1, -2)
-            )  # [V,K] -> [K,V]
-            g_val = g_f32[b_idx, h_idx]
-            beta_val = beta_f32[b_idx, h_idx]
-
-            old_state = g_val * h_state
-            old_v = k_h @ old_state
-            new_v = beta_val * v_h + (1 - beta_val) * old_v
-            state_remove = k_h.unsqueeze(1) @ old_v.unsqueeze(0)
-            state_update = k_h.unsqueeze(1) @ new_v.unsqueeze(0)
-            h_state = old_state - state_remove + state_update
-
-            output[b_idx, h_idx] = scale * (q_h @ h_state)
-            new_state[b_idx, h_idx] = h_state.transpose(-1, -2)  # [K,V] -> [V,K]
-
-    output = output.unsqueeze(1).to(torch.bfloat16)
-    return output, new_state
+_gdn_decode_pretranspose_reference._trace_reference_dependencies = (  # type: ignore[attr-defined]
+    _gdn_decode_reference,
+)
 
 
 def _gdn_decode_init(
@@ -159,7 +131,7 @@ gated_delta_rule_decode_trace = TraceTemplate(
     op_type="gdn",
     name_prefix="gdn_decode",
     description=(
-        "Gated Delta Net decode with GVA configuration and k-last state layout. "
+        "Gated Delta Net decode with GVA configuration and K-major state layout. "
         "Single-token generation with recurrent state update."
     ),
     axes={
@@ -198,8 +170,7 @@ gated_delta_rule_decode_trace = TraceTemplate(
         ),
         "state": Tensor(
             ["batch_size", "num_v_heads", "head_size", "head_size"],
-            optional=True,
-            description="Recurrent state in k-last layout [B, H, V, K].",
+            description="Recurrent state in K-major layout [B, H, K, V].",
         ),
         "A_log": Tensor(
             ["num_v_heads"],
@@ -222,17 +193,22 @@ gated_delta_rule_decode_trace = TraceTemplate(
             optional=True,
             description="Scale factor. Default is 1/sqrt(head_size).",
         ),
+        "use_qk_l2norm": Scalar(
+            "bool",
+            optional=True,
+            description="L2-normalize q and k (eps 1e-6). Default true.",
+        ),
     },
     outputs={
         "output": Tensor(
             ["batch_size", "seq_len", "num_v_heads", "head_size"],
-            dtype="bfloat16",
+            dtype_from="q",
             description="Attention output. Shape follows num_v_heads in GVA mode.",
         ),
         "new_state": Tensor(
             ["batch_size", "num_v_heads", "head_size", "head_size"],
-            dtype="float32",
-            description="Updated recurrent state in k-last layout [B, H, V, K].",
+            dtype_from="state",
+            description="Updated recurrent state in K-major layout [B, H, K, V].",
         ),
     },
     constraints=[
@@ -244,6 +220,37 @@ gated_delta_rule_decode_trace = TraceTemplate(
     reference=_gdn_decode_reference,
     init=_gdn_decode_init,
 )
+
+_gdn_decode_pretranspose_trace = deepcopy(gated_delta_rule_decode_trace)
+_gdn_decode_pretranspose_trace.name_prefix = "gdn_decode_pretranspose"
+_gdn_decode_pretranspose_trace.description = (
+    "Single-token GVA decode with K-last state layout."
+)
+_gdn_decode_pretranspose_trace.reference = _gdn_decode_pretranspose_reference
+_gdn_decode_pretranspose_trace.inputs[
+    "state"
+].description = "Recurrent state in K-last layout [B, H, V, K]."
+_gdn_decode_pretranspose_trace.outputs[
+    "new_state"
+].description = "Updated recurrent state in K-last layout [B, H, V, K]."
+
+
+def gated_delta_rule_decode_pretranspose_trace(**kwargs):
+    # Pooled, multi-token and read-only calls cannot replay as a direct update.
+    q = kwargs.get("q")
+    if (
+        kwargs.get("initial_state") is not None
+        or kwargs.get("disable_state_update", False)
+        or (q is not None and q.shape[1] != 1)
+    ):
+        return None
+    return _gdn_decode_pretranspose_trace
+
+
+gated_delta_rule_decode_pretranspose_trace.templates = [  # type: ignore[attr-defined]
+    _gdn_decode_pretranspose_trace
+]
+
 
 # ── GDN prefill ───────────────────────────────────────────────────────────────
 

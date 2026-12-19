@@ -58,6 +58,7 @@ fmha_v2_prefill_sm120_h4_d128.json
 fmha_v2_prefill_sm120_h96_d128.json
 fmha_v2_prefill_sm120_h20_d256.json
 gdn_decode_qk4_v8_d128.json
+gdn_decode_pretranspose_qk4_v8_d128.json
 gdn_decode_paged_qk4_v8_d128.json
 gdn_fused_decode_h5120_v48_d128.json
 gdn_mtp_qk4_v8_d128.json
@@ -1477,6 +1478,16 @@ a = torch.zeros(B, 1, HV, dtype=torch.bfloat16, device=device)
 dt_bias = torch.zeros(HV, dtype=torch.float32, device=device)
 b_ = torch.zeros(B, 1, HV, dtype=torch.bfloat16, device=device)
 flashinfer.gdn_decode.gated_delta_rule_decode(q, k, v, state, A_log, a, dt_bias, b_)
+flashinfer.gdn_decode.gated_delta_rule_decode_pretranspose.fi_trace(
+    q=q,
+    k=k,
+    v=v,
+    state=state.transpose(-1, -2).contiguous(),
+    A_log=A_log,
+    a=a,
+    dt_bias=dt_bias,
+    b=b_,
+)
 
 # ── GDN MTP (Qwen3-Next TP=4, spec_len=4) ────────────────────────────────────
 T_mtp, pool_size = 4, 8
