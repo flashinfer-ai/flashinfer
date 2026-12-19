@@ -13,8 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Tests for the cute SM120 FP8 float-scale zero-padding MoE GEMM entry
-(:func:`flashinfer.grouped_mm.moe_gemm_fp8_nt_groupwise`).
+Tests for the CuTe SM120 FP8 float-scale packed and masked MoE GEMMs.
 """
 
 import math
@@ -24,6 +23,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from flashinfer.gemm import batch_deepgemm_fp8_nt_groupwise
 from flashinfer.grouped_mm import moe_gemm_fp8_nt_groupwise
 from flashinfer.grouped_mm.cute_sm120_fp8_groupwise.core import (
     _CuteSm120Fp8MoeRunner,
@@ -43,6 +43,41 @@ GATED_CALC_DIFF_THRESHOLD = 2e-3
 def skip_if_not_sm120():
     if not (torch.cuda.is_available() and is_sm120a_supported(torch.device("cuda"))):
         pytest.skip("cute SM120 FP8 groupwise GEMM requires SM120a")
+
+
+@pytest.mark.parametrize("expected_m", [4, 128])
+def test_masked_fp8_replay_uses_live_rows(expected_m):
+    skip_if_not_sm120()
+    torch.manual_seed(1762)
+    g, m, n, k = 4, 132, 256, 384
+    fp8 = torch.float8_e4m3fn
+    a = torch.randint(-2, 3, (g, m, k), device="cuda").to(fp8)
+    b = torch.randint(-2, 3, (g, n, k), device="cuda").to(fp8)
+    # Exact products with non-power-of-two scales and distinct N/K block counts.
+    sa = torch.randint(1, 5, (g, m, k // 128), device="cuda").float() / 4
+    sb = torch.randint(1, 5, (g, n // 128, k // 128), device="cuda").float() / 4
+    a_ref = a.float() * sa.repeat_interleave(128, dim=2)
+    b_ref = b.float() * sb.repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
+    ref = (a_ref @ b_ref.mT).bfloat16()
+    out = torch.empty_like(ref)
+    rows = torch.zeros(g, dtype=torch.int32, device="cuda")
+
+    def run():
+        return batch_deepgemm_fp8_nt_groupwise(
+            a, b, sa, sb, rows, expected_m, out=out, backend="cute"
+        )
+
+    assert run() is out
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    # Changing the mask must work without recapture, even above expected_m.
+    for counts in ([0, 1, 9, m], [129, 33, 0, 2]):
+        rows.copy_(torch.tensor(counts, device="cuda", dtype=torch.int32))
+        out.fill_(float("nan"))
+        graph.replay()
+        for i, count in enumerate(counts):
+            torch.testing.assert_close(out[i, :count], ref[i, :count], rtol=0, atol=0)
 
 
 def calc_diff(x: torch.Tensor, y: torch.Tensor) -> float:

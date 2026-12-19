@@ -173,6 +173,7 @@ def parse_gemm_args(line, parser):
             "cutlass",
             "tgv",
             "cublaslt",
+            "cute",
             "cute-dsl",
             "cute-dsl-native",
             "blackwell-native",
@@ -3777,6 +3778,7 @@ def testGroupGemmMxfp4NtGroupwise(args):
 # Backend x element-type support of the masked (G, max_m, K) grouped GEMMs.
 _MASKED_GROUPED_GEMM_DTYPES = {
     "deepgemm": ["fp8_e4m3"],  # batch_deepgemm_fp8_nt_groupwise, 1x128 / 128x128
+    "cute": ["fp8_e4m3"],  # SM120, float32 scales
     "cute-dsl": ["nvfp4", "mxfp8"],  # grouped_gemm_nt_masked
     "cutile": ["bfloat16", "nvfp4", "mxfp4", "mxfp8"],  # masked_(scaled_)bmm
 }
@@ -3881,6 +3883,7 @@ def testMaskedGroupedGemm(args):
     group g are valid. --group_size = G, --m = max_m, --expected_m = mean valid
     rows per group, --input_dtype picks the element type. Backends:
       deepgemm  batch_deepgemm_fp8_nt_groupwise      fp8_e4m3 (1x128 / 128x128 scales)
+      cute      batch_deepgemm_fp8_nt_groupwise      fp8_e4m3 (SM120, float32 scales)
       cute-dsl  grouped_gemm_nt_masked               nvfp4, mxfp8
       cutile    masked_bmm / masked_scaled_bmm       bfloat16, nvfp4, mxfp4, mxfp8
     Every backend builds its operands in its own scale layout and is checked
@@ -3913,9 +3916,14 @@ def testMaskedGroupedGemm(args):
         raise ValueError(
             f"--expected_m must be in [1, --m ({max_m})], got {expected_m}"
         )
-    backends = filter_backends_by_compute_capability(
-        list(args.backends), args.routine, device
-    )
+    requested = list(args.backends)
+    if (
+        getattr(args, "backends_defaulted", False)
+        and dtype == "fp8_e4m3"
+        and get_compute_capability(device) == (12, 0)
+    ):
+        requested = ["cute"]
+    backends = filter_backends_by_compute_capability(requested, args.routine, device)
     for backend in list(backends):
         if dtype not in _MASKED_GROUPED_GEMM_DTYPES.get(backend, []):
             print(
@@ -3949,7 +3957,7 @@ def testMaskedGroupedGemm(args):
 
     for backend in list(backends):
         try:
-            if backend == "deepgemm":
+            if backend in ("deepgemm", "cute"):
                 a_val = torch.randn(G, max_m, k, device=device)
                 b_val = torch.randn(G, n, k, device=device) / np.sqrt(k)
                 n_scales = (n + 127) // 128
@@ -3969,11 +3977,24 @@ def testMaskedGroupedGemm(args):
                     if args.refcheck
                     else None
                 )
-                a_s, b_s = _deepgemm_packed_scales(
-                    a_s, b_s, max_m, n, k, G, sfa_groups=G
-                )
+                if backend == "deepgemm":
+                    a_s, b_s = _deepgemm_packed_scales(
+                        a_s, b_s, max_m, n, k, G, sfa_groups=G
+                    )
+                else:
+                    # Time the native MN-major layout, like the packed
+                    # DeepGEMM scales above, without a per-call transpose.
+                    a_s = a_s.mT.contiguous().mT
+                    b_s = b_s.mT.contiguous().mT
 
-                def run_deepgemm(a_q=a_q, b_q=b_q, a_s=a_s, b_s=b_s, masked_m=masked_m):
+                def run_fp8(
+                    a_q=a_q,
+                    b_q=b_q,
+                    a_s=a_s,
+                    b_s=b_s,
+                    masked_m=masked_m,
+                    backend=backend,
+                ):
                     return flashinfer.gemm.batch_deepgemm_fp8_nt_groupwise(
                         a_q,
                         b_q,
@@ -3982,10 +4003,10 @@ def testMaskedGroupedGemm(args):
                         masked_m,
                         expected_m,
                         out_dtype=out_dtype,
-                        backend="deepgemm",
+                        backend=backend,
                     )
 
-                run_fns[backend] = run_deepgemm
+                run_fns[backend] = run_fp8
             elif backend == "cute-dsl":
                 import cutlass
                 import cutlass.torch as cutlass_torch
