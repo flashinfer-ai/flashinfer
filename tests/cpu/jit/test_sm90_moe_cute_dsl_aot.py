@@ -48,6 +48,7 @@ def test_forms_are_shape_free():
 )
 def test_spec_matches_runtime(monkeypatch, operation, module, cache, loader):
     seen = {}
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_90a")
 
     def build_and_load(module_name, kernel_name, compile_fn, source_sha256=None):
         seen.update(module=module_name, name=kernel_name, sha=source_sha256)
@@ -66,6 +67,7 @@ def test_spec_matches_runtime(monkeypatch, operation, module, cache, loader):
         assert seen["module"] == spec.module_name == operation.module_name
         assert seen["name"] == spec.kernel_name == name
         assert seen["sha"] == spec.expected_meta["source_sha256"]
+        assert spec.expected_meta["arch"] == "sm90a"
 
 
 @pytest.mark.cpu_only
