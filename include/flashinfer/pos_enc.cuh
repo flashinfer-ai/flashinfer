@@ -1967,12 +1967,14 @@ inline void ValidateLlama31RopeFactors(float rope_scale, float rope_theta, float
                                        float high_freq_factor, float old_context_length) {
   if (!std::isfinite(rope_scale) || rope_scale <= 0.0f || !std::isfinite(1.0f / rope_scale)) {
     std::ostringstream err_msg;
-    err_msg << "rope_scale (" << rope_scale << ") must be finite, > 0, and have a finite reciprocal";
+    err_msg << "rope_scale (" << rope_scale
+            << ") must be finite, > 0, and have a finite reciprocal";
     FLASHINFER_ERROR(err_msg.str());
   }
   if (!std::isfinite(rope_theta) || rope_theta <= 0.0f || !std::isfinite(1.0f / rope_theta)) {
     std::ostringstream err_msg;
-    err_msg << "rope_theta (" << rope_theta << ") must be finite, > 0, and have a finite reciprocal";
+    err_msg << "rope_theta (" << rope_theta
+            << ") must be finite, > 0, and have a finite reciprocal";
     FLASHINFER_ERROR(err_msg.str());
   }
   if (!std::isfinite(low_freq_factor) || low_freq_factor <= 0.0f) {
