@@ -1,0 +1,147 @@
+{
+  "name": "paged_fp8_k_nvfp4_v_fmha_h8_kv2_d128_p64",
+  "description": "Suffix-causal paged attention with E4M3 K and NVFP4 V.",
+  "op_type": "gqa_paged",
+  "tags": [
+    "fi_api:flashinfer.attention.mixed_kv.paged_fp8_k_nvfp4_v_fmha",
+    "attention",
+    "causal",
+    "nvfp4"
+  ],
+  "axes": {
+    "tokens": {
+      "type": "var"
+    },
+    "pages": {
+      "type": "var"
+    },
+    "batch": {
+      "type": "var"
+    },
+    "batch_plus_one": {
+      "type": "var"
+    },
+    "table_width": {
+      "type": "var"
+    },
+    "num_q_heads": {
+      "type": "const",
+      "value": 8
+    },
+    "num_kv_heads": {
+      "type": "const",
+      "value": 2
+    },
+    "head_dim": {
+      "type": "const",
+      "value": 128
+    },
+    "page_size": {
+      "type": "const",
+      "value": 64
+    },
+    "packed_dim": {
+      "type": "var"
+    },
+    "scale_dim": {
+      "type": "var"
+    }
+  },
+  "constraints": [
+    "batch_plus_one == batch + 1",
+    "num_kv_heads > 0",
+    "num_q_heads % num_kv_heads == 0",
+    "page_size % 4 == 0",
+    "head_dim == 2 * packed_dim",
+    "head_dim == 16 * scale_dim"
+  ],
+  "inputs": {
+    "q": {
+      "shape": [
+        "tokens",
+        "num_q_heads",
+        "head_dim"
+      ],
+      "dtype": "float8_e4m3fn"
+    },
+    "k": {
+      "shape": [
+        "pages",
+        "num_kv_heads",
+        "page_size",
+        "head_dim"
+      ],
+      "dtype": "float8_e4m3fn"
+    },
+    "v": {
+      "shape": [
+        "pages",
+        "num_kv_heads",
+        "page_size",
+        "packed_dim"
+      ],
+      "dtype": "uint8"
+    },
+    "v_block_scales": {
+      "shape": [
+        "pages",
+        "num_kv_heads",
+        "page_size",
+        "scale_dim"
+      ],
+      "dtype": "float8_e4m3fn",
+      "description": "Writer-swizzled E4M3 scales; one per 16 V channels."
+    },
+    "block_table": {
+      "shape": [
+        "batch",
+        "table_width"
+      ],
+      "dtype": "int32"
+    },
+    "seq_lens": {
+      "shape": [
+        "batch"
+      ],
+      "dtype": "int32"
+    },
+    "qo_indptr": {
+      "shape": [
+        "batch_plus_one"
+      ],
+      "dtype": "int32"
+    },
+    "max_q_len": {
+      "shape": null,
+      "dtype": "int32"
+    },
+    "qk_scale": {
+      "shape": null,
+      "dtype": "float32"
+    },
+    "v_scale": {
+      "shape": null,
+      "dtype": "float32"
+    },
+    "out": {
+      "shape": [
+        "tokens",
+        "num_q_heads",
+        "head_dim"
+      ],
+      "dtype": "bfloat16"
+    }
+  },
+  "outputs": {
+    "out": {
+      "shape": [
+        "tokens",
+        "num_q_heads",
+        "head_dim"
+      ],
+      "dtype": "bfloat16"
+    }
+  },
+  "reference": "from __future__ import annotations\nimport math\nimport torch\nimport torch.nn.functional as F\n\n@torch.no_grad()\ndef _paged_mixed_kv_reference(\n    q,\n    k,\n    v,\n    v_block_scales,\n    block_table,\n    seq_lens,\n    qo_indptr,\n    *,\n    max_q_len,\n    out,\n    qk_scale,\n    v_scale,\n):\n    # Only materialize the pages addressed by the current sequence.\n    _, heads, page, d = k.shape\n    groups = d // 16\n    replication = q.shape[1] // heads\n    magnitudes = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=q.device)\n    result = out.clone()\n    offsets = qo_indptr.tolist()\n    for b, length in enumerate(seq_lens.tolist()):\n        lo, hi = offsets[b : b + 2]\n        if lo == hi:\n            continue\n        ids = block_table[b, : (length + page - 1) // page].long()\n        keys = k.view(torch.uint8)[ids].view(k.dtype).float()\n        data = v[ids]\n        codes = torch.stack([data & 15, data >> 4], dim=-1).flatten(-2)\n        values = torch.where(codes < 8, 1.0, -1.0) * magnitudes[(codes & 7).long()]\n        # Invert the writer's packing: token % 4 is the innermost physical axis.\n        scales = (\n            v_block_scales.view(torch.uint8)[ids].view(v_block_scales.dtype).float()\n        )\n        scales = (\n            scales.reshape(-1, heads, page // 4, 4, groups // 4, 4)\n            .permute(0, 1, 2, 5, 3, 4)\n            .reshape_as(scales)\n        )\n        values = (\n            (values * scales.repeat_interleave(16, -1))\n            .clamp(-448, 448)\n            .to(k.dtype)\n            .float()\n        )\n        keys, values = (\n            x.transpose(1, 2)\n            .reshape(-1, heads, d)[:length]\n            .repeat_interleave(replication, 1)\n            for x in (keys, values)\n        )\n        scores = torch.einsum(\"qhd,khd->hqk\", q[lo:hi].float(), keys) * qk_scale\n        pos = torch.arange(length, device=q.device)\n        scores.masked_fill_(pos > pos[length - (hi - lo) :, None], -torch.inf)\n        result[lo:hi] = (\n            torch.einsum(\"hqk,khd->qhd\", scores.softmax(-1), values) * v_scale\n        )\n    return result\n",
+  "check": "def standard_check(\n    reference_outputs: Any,\n    actual_outputs: Any,\n    *,\n    rtol: Optional[float] = None,\n    atol: Optional[float] = None,\n    max_mismatch_pct: float = 0.0,\n    min_cos_sim: Optional[float] = 1.0 - 1e-3,\n) -> bool:\n    \"\"\"Default trace correctness check used when a template does not override it.\"\"\"\n    from flashinfer.trace import default_check\n\n    return default_check(\n        reference_outputs,\n        actual_outputs,\n        rtol=rtol,\n        atol=atol,\n        max_mismatch_pct=max_mismatch_pct,\n        min_cos_sim=min_cos_sim,\n    )\n"
+}
