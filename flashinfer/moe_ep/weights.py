@@ -46,8 +46,8 @@ class MoEWeightPack:
       backend preprocessing handles the physical layout.
 
     ``shared_expert`` optionally carries one replicated FFN as another pack
-    with a leading expert dimension of one. SM107 shared fusion prepares this
-    pack separately; backends without shared fusion reject it.
+    with a leading expert dimension of one. The SM100 and SM107 shared fusion
+    backends prepare this pack separately.
 
     Supplying exactly one scale raises: that state used to silently select
     the re-quantize-from-bf16 path in every backend, ignoring the provided

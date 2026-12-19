@@ -898,7 +898,7 @@ def gdn_wide_vec_kernel(
     ssm_state_indices: cute.Tensor,  # [B, T] int32 - per-token pool slots (FLA-style); dummy when per_token_pool_scatter=False
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     HV: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     cache_steps: cutlass.Constexpr[int],
@@ -1964,7 +1964,7 @@ def gdn_wide_vec_kernel_t1(
     h0_out_indices: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     HV: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     cache_steps: cutlass.Constexpr[int],
@@ -2546,7 +2546,7 @@ def _run_wide_vec(
     ssm_state_indices: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     HV: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     cache_steps: cutlass.Constexpr[int],
@@ -2642,7 +2642,7 @@ def _run_wide_vec_t1(
     h0_out_indices: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     HV: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     cache_steps: cutlass.Constexpr[int],
@@ -3183,7 +3183,6 @@ def gated_delta_rule_mtp_wide_vec(
         effective_disable_final,
         cache_intermediate_states,
         use_qk_l2norm_in_kernel,
-        scale,
         softplus_beta,
         softplus_threshold,
         use_packed_fma,
@@ -3343,6 +3342,7 @@ def gated_delta_rule_mtp_wide_vec(
         output_state_indices,
         accepted_steps_arg,
         ssm_state_indices_arg,
+        scale,
         stream,
     )
     return output
@@ -3473,7 +3473,6 @@ def gated_delta_rule_t1_wide_vec(
         effective_disable_final,
         cache_intermediate_states,
         use_qk_l2norm_in_kernel,
-        scale,
         softplus_beta,
         softplus_threshold,
         use_packed_fma,
@@ -3594,6 +3593,7 @@ def gated_delta_rule_t1_wide_vec(
         output,
         initial_state_indices,
         output_state_indices,
+        scale,
         stream,
     )
     return output

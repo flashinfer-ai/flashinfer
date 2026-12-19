@@ -2174,8 +2174,25 @@ def _copy_stream(index: int, device: torch.device) -> torch.cuda.Stream:
 # word once the graph and every executable graph of it are destroyed and their launches done; the next capture or
 # workspace growth then drops the buffers of released graphs (``_release_split_workspaces``).  Without the hook a
 # captured buffer is kept for the life of the process.
-_SPLIT_WS_EAGER: dict[tuple[int, int], tuple[torch.Tensor, int]] = {}
-_SPLIT_WS_CAPTURED: dict[tuple[int, int, int], tuple[torch.Tensor, int]] = {}
+class _SplitWs(tuple):
+    """A split workspace (buffer, zero words) and the views eager launches took of it, by (seed-done words, echo
+    words, probe words): a view is the same slice of the same buffer at every launch, so a launch that took it
+    before takes it again (no slice per call).  The views live and go with the buffer's entry."""
+
+    views: dict[tuple[int, int, int], torch.Tensor]
+
+    def __new__(cls, buf: torch.Tensor, zero: int):
+        entry = super().__new__(cls, (buf, zero))
+        entry.views = {}
+        return entry
+
+
+_SPLIT_WS_EAGER: dict[tuple[int, int], _SplitWs] = {}
+
+
+# the most views an entry keeps (distinct N x H, row count and probe words); past it they are dropped and taken again
+_SPLIT_WS_VIEWS_MAX = 64
+_SPLIT_WS_CAPTURED: dict[tuple[int, int, int], _SplitWs] = {}
 # every buffer a capture took (a graph may read it at any replay) and the word its graph's release sets (None: kept)
 _SPLIT_WS_IN_GRAPHS: list[tuple[torch.Tensor, Optional[ctypes.c_int32]]] = []
 # the bytes of captured buffers kept for the life of the process with no release word, and their budget. The budget
@@ -2262,24 +2279,28 @@ def _split_workspace(
     echo_words: int,
     stream: torch.cuda.Stream,
     capturing: bool,
+    lead: int = 0,
 ) -> torch.Tensor:
     """The split workspace of a launch of ``flag_words`` (N x H) seed-done words, all zero, and ``echo_words`` echo
-    words: a view of the resident buffer of the current (device, stream), or of a capture's own buffer.  ``stream``
-    is the current stream of ``device`` and ``capturing`` whether it captures (the caller's look)."""
+    words: a view of the resident buffer of the current (device, stream), or of a capture's own buffer, with at least
+    ``lead`` more zero words before it (the alt program's probe words, SLOW-GATE PROBE).  ``stream`` is the current
+    stream of ``device`` and ``capturing`` whether it captures (the caller's look)."""
 
     def fits(entry):
         return (
             entry is not None
-            and entry[1] >= flag_words
+            and entry[1] >= flag_words + lead
             and entry[0].numel() >= 4 * (entry[1] + echo_words)
         )
 
     def fresh(old):
-        zero = max(flag_words, 2 * old[1] if old is not None else 0)
+        zero = max(flag_words + lead, 2 * old[1] if old is not None else 0)
         echo = max(
             echo_words, 2 * (old[0].numel() // 4 - old[1]) if old is not None else 0
         )
-        return torch.zeros((4 * (zero + echo),), dtype=torch.uint8, device=device), zero
+        return _SplitWs(
+            torch.zeros((4 * (zero + echo),), dtype=torch.uint8, device=device), zero
+        )
 
     index = device.index or 0
     raw = stream.cuda_stream
@@ -2300,11 +2321,59 @@ def _split_workspace(
             _SPLIT_WS_IN_GRAPHS.append((entry[0], word))
     else:
         entry = _SPLIT_WS_EAGER.get((index, raw))
+        if entry is not None:
+            view = entry.views.get((flag_words, echo_words, lead))
+            if view is not None:
+                return view
         if not fits(entry):
             _release_split_workspaces()
             entry = _SPLIT_WS_EAGER[(index, raw)] = fresh(entry)
+        buf, zero = entry
+        view = buf[4 * (zero - flag_words) : 4 * (zero + echo_words)]
+        views = entry.views
+        if len(views) >= _SPLIT_WS_VIEWS_MAX:
+            views.clear()
+        views[(flag_words, echo_words, lead)] = view
+        return view
     buf, zero = entry
     return buf[4 * (zero - flag_words) : 4 * (zero + echo_words)]
+
+
+# The tensormap workspace of an eager prefill launch: its CTAs' tensormap slots, scratch each launch writes before it
+# reads (as the ZX route's C program slots), so one resident buffer per (device, stream) serves every eager launch on
+# that stream, stream-ordered like repeated calls, replaced by a larger one on demand (the caching allocator reuses the
+# old block only behind that stream's work); each launch takes the view of its grid's bytes, kept with the buffer (no
+# allocation or slice per call).  A capture allocates its own in the graph, as before.
+_TMAP_WS_EAGER: dict[tuple[int, int], tuple[torch.Tensor, dict[int, torch.Tensor]]] = {}
+_TMAP_WS_MIN_BYTES = 256 * _loader.V6_TENSORMAP_BYTES
+
+
+def _tmap_workspace(
+    device: torch.device, nbytes: int, stream: torch.cuda.Stream
+) -> torch.Tensor:
+    """The ``nbytes`` tensormap workspace of an eager launch on ``stream`` (the current stream of ``device``)."""
+
+    key = (device.index or 0, stream.cuda_stream)
+    entry = _TMAP_WS_EAGER.get(key)
+    if entry is not None:
+        view = entry[1].get(nbytes)
+        if view is not None:
+            return view
+        if entry[0].numel() < nbytes:
+            entry = None
+    if entry is None:
+        size = max(nbytes, _TMAP_WS_MIN_BYTES)
+        if key in _TMAP_WS_EAGER:
+            size = max(size, 2 * _TMAP_WS_EAGER[key][0].numel())
+        entry = _TMAP_WS_EAGER[key] = (
+            torch.empty((size,), dtype=torch.uint8, device=device),
+            {},
+        )
+    view = entry[0][:nbytes]
+    if len(entry[1]) >= _SPLIT_WS_VIEWS_MAX:
+        entry[1].clear()
+    entry[1][nbytes] = view
+    return view
 
 
 # ZX ROUTE (see the registry): a routed call's route words (the ZX program's tensormap slots, the mode word after them
@@ -2688,19 +2757,29 @@ def _run_blackwell_v6(
         items = _item_table(
             None, device, key=launch.words, stream=stream, capturing=capturing
         )
+    alt = zx is None and name == _loader._E2_ALT_PROGRAMS.get(arch)
     if launch.split:
-        # the N x H seed-done flags and two plan-echo words per row: the resident workspace of this stream
+        # the N x H seed-done flags and two plan-echo words per row: the resident workspace of this stream; the alt
+        # program's slow-gate probe meets at E2_PROBE_WORDS zero words before them (SLOW-GATE PROBE)
         split_ws = _split_workspace(
-            device, N * H, 2 * launch.num_items, stream, capturing
+            device,
+            N * H,
+            2 * launch.num_items,
+            stream,
+            capturing,
+            _loader.E2_PROBE_WORDS if alt else 0,
         )
     else:
         split_ws = _split_placeholder(device)
-    # the state bits, and the launch's own (its cut rules: V6_FLAG_RECORD_CUTS)
+    # the state bits, and the launch's own (its cut rules: V6_FLAG_RECORD_CUTS; a dual table's probe:
+    # V6_FLAG_E2_PROBE, unless E2_PROBE is False)
     flags = (
         (_loader.V6_FLAG_INITIAL_STATE if initial_in is not None else 0)
         | (_loader.V6_FLAG_FINAL_STATE if output_in is not None else 0)
         | launch.flags
     )
+    if not _loader.E2_PROBE:
+        flags &= ~_loader.V6_FLAG_E2_PROBE
     placeholder = None
     if initial_in is None or output_in is None:
         # an absent state, which the flags keep the kernel from reading or writing: one element of the program's
@@ -2722,11 +2801,15 @@ def _run_blackwell_v6(
             capturing,
         )
         tmap_ws = bufs.ctmap(launch.grid)
-    else:
+    elif capturing:
         tmap_ws = torch.empty(
             (launch.grid * _loader.V6_TENSORMAP_BYTES,),
             dtype=torch.uint8,
             device=device,
+        )
+    else:
+        tmap_ws = _tmap_workspace(
+            device, launch.grid * _loader.V6_TENSORMAP_BYTES, stream
         )
     values = {
         "q": q_in,

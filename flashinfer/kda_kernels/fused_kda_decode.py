@@ -110,8 +110,8 @@ def _fused_kda_decode_kernel(
     packed_t1: cutlass.Constexpr,
     state_is_bf16: cutlass.Constexpr,
     use_lower_bound: cutlass.Constexpr,
-    lower_bound: cutlass.Constexpr,
-    norm_eps: cutlass.Constexpr,
+    lower_bound: cutlass.Float32,
+    norm_eps: cutlass.Float32,
     conv_dim_first: cutlass.Constexpr,
 ):
     thread_idx, _, _ = cute.arch.thread_idx()
@@ -487,12 +487,12 @@ def _fused_kda_decode_launch(
     output,
     query_start_loc,
     packed_state_indices,
+    lower_bound: cutlass.Float32,
+    norm_eps: cutlass.Float32,
     stream: cuda.CUstream,
     state_is_bf16: cutlass.Constexpr,
     packed_t1: cutlass.Constexpr,
     use_lower_bound: cutlass.Constexpr,
-    lower_bound: cutlass.Constexpr,
-    norm_eps: cutlass.Constexpr,
     conv_dim_first: cutlass.Constexpr,
 ):
     num_heads = A_log.shape[0]
@@ -686,45 +686,54 @@ def _make_compile_inputs(state_dtype, conv_dim_first=False):
         cute.runtime.make_fake_tensor(
             cutlass.Int32, (cute.sym_int(), 1), (1, 1), assumed_align=4
         ),
+        F32(-5.0),  # lower_bound placeholder (runtime)
+        F32(1e-5),  # norm_eps placeholder (runtime)
         cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
     )
 
 
-@functools.cache
-def _get_compiled_kernel(
-    state_dtype, lower_bound, norm_eps, packed_t1=False, conv_dim_first=False
-):
-    """Get a shape-dynamic specialization from the two-level CuTe DSL cache."""
+def _kernel_spec_args(state_dtype, use_lower_bound, packed_t1, conv_dim_first):
+    """Kernel name and compile closure, shared with the jit-cache export."""
     state_is_bf16 = state_dtype == torch.bfloat16
     compile_state_dtype = BF16 if state_is_bf16 else F32
     state_name = "bf16" if state_is_bf16 else "f32"
-    use_lower_bound = lower_bound is not None
-    gate_name = (
-        f"lb{str(float(lower_bound)).replace('.', '_').replace('-', 'm')}"
-        if use_lower_bound
-        else "softplus"
-    )
-    compile_lower_bound = float(lower_bound) if use_lower_bound else -5.0
+    gate_name = "lb" if use_lower_bound else "softplus"
     kernel_name = (
         f"d128_w4_{gate_name}_state{state_name}"
-        f"_eps{str(float(norm_eps)).replace('.', '_').replace('-', 'm')}"
         f"_packed{int(packed_t1)}"
         f"{'_ds' if conv_dim_first else ''}"
     )
-    kernel = build_and_load_cute_dsl_kernel(
-        _CUTE_DSL_MODULE,
-        kernel_name,
-        lambda: cute.compile(
+
+    def compile_fn():
+        return cute.compile(
             _fused_kda_decode_launch,
             *_make_compile_inputs(compile_state_dtype, conv_dim_first),
             state_is_bf16,
             packed_t1,
             use_lower_bound,
-            compile_lower_bound,
-            float(norm_eps),
             conv_dim_first,
             options="--enable-tvm-ffi --generate-line-info",
-        ),
+        )
+
+    return kernel_name, compile_fn
+
+
+@functools.cache
+def _get_compiled_kernel(
+    state_dtype, use_lower_bound, packed_t1=False, conv_dim_first=False
+):
+    """Get a shape-dynamic specialization from the two-level CuTe DSL cache.
+
+    ``lower_bound`` and ``norm_eps`` are runtime arguments: the returned
+    callable takes them after the tensors.
+    """
+    kernel_name, compile_fn = _kernel_spec_args(
+        state_dtype, use_lower_bound, packed_t1, conv_dim_first
+    )
+    kernel = build_and_load_cute_dsl_kernel(
+        _CUTE_DSL_MODULE,
+        kernel_name,
+        compile_fn,
         extra_key_files=_SOURCE_FILES,
     )
     if packed_t1:
@@ -734,8 +743,9 @@ def _get_compiled_kernel(
     # views of state_indices as rank-compatible, unread placeholders; the
     # constexpr specialization removes their device access.
     def direct_kernel(*args):
-        state_indices = args[7]
-        kernel(*args, state_indices, state_indices.reshape(-1, 1))
+        tensors, scalars = args[:-2], args[-2:]
+        state_indices = tensors[7]
+        kernel(*tensors, state_indices, state_indices.reshape(-1, 1), *scalars)
 
     return direct_kernel
 
@@ -1132,8 +1142,7 @@ def run_fused_kda_decode(
 
     kernel = _get_compiled_kernel(
         state.dtype,
-        lower_bound,
-        float(norm_eps),
+        lower_bound is not None,
         packed_t1=packed_t1,
         conv_dim_first=conv_dim_first,
     )
@@ -1151,8 +1160,10 @@ def run_fused_kda_decode(
         norm_weight,
         output,
     )
+    # The softplus gate never reads lower_bound; any finite value fills the slot.
+    scalars = (-5.0 if lower_bound is None else float(lower_bound), float(norm_eps))
     if packed_t1:
-        kernel(*args, query_start_loc, packed_state_indices)
+        kernel(*args, query_start_loc, packed_state_indices, *scalars)
     else:
-        kernel(*args)
+        kernel(*args, *scalars)
     return output

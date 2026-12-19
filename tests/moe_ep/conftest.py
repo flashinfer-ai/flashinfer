@@ -56,7 +56,7 @@ def isolated_deep_gemm_cache():
         shutil.rmtree(cache_dir, ignore_errors=True)
 
 
-# NOTE: ``pytest_addoption`` (--backend), ``pytest_configure`` (nvep/gpu_*/
+# NOTE: ``pytest_addoption`` (--backend), ``pytest_configure`` (nvep/gpu_resources/
 # arch_blackwell markers), and ``pytest_collection_modifyitems`` (env/GPU/arch
 # auto-skips) are intentionally defined ONLY in the root ``tests/conftest.py``.
 # Re-declaring them here triggers a duplicate-option error
@@ -71,15 +71,13 @@ def require_ep_cuda13():
 
 @pytest.fixture
 def require_split_backend(request, require_ep_cuda13):
-    """Gate split regressions before their first collective.
+    """Skip split tests whose backend (``backend``/``comm_backend`` param, default nccl_ep) is unavailable."""
 
-    The graph tests parametrize ``backend``; unparametrized guard and memo
-    regressions exercise nccl_ep only.
-    """
     from flashinfer.moe_ep import available_backends
 
     callspec = getattr(request.node, "callspec", None)
-    backend = callspec.params.get("backend", "nccl_ep") if callspec else "nccl_ep"
+    params = callspec.params if callspec else {}
+    backend = params.get("backend") or params.get("comm_backend") or "nccl_ep"
     selected = request.config.getoption("--backend")
     if selected not in (None, "both", backend):
         pytest.skip(f"requires {backend}; --backend={selected}")
@@ -153,7 +151,7 @@ def pytest_sessionfinish(session, exitstatus):
 
     NCCL cannot be re-initialized after destroy_process_group() within the
     same torchrun worker processes, so we must not destroy the process group
-    between individual tests (e.g. mega multirank runs two gpu_4 tests).
+    between individual tests (e.g. mega multirank runs two distributed tests).
     """
     import torch.distributed as dist
 

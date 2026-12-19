@@ -1332,6 +1332,7 @@ def rmsnorm(
     enable_pdl: Optional[bool] = None,
     *,
     backend: str = "auto",
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     r"""Root mean square normalization.
 
@@ -1353,7 +1354,8 @@ def rmsnorm(
         Every backend honours it the same way: ``None`` and ``True`` launch
         with PDL where the device supports it, ``False`` without. It does not
         change which backend ``"auto"`` selects, so toggling PDL preserves
-        the numerical behavior.
+        the numerical behavior. With ``batch_invariant=True`` it has no
+        effect: the batch-invariant class launches without PDL.
     backend: str
         One of ``("auto", "specialized", "cuda", "cute-dsl")``.
         ``"specialized"`` selects the specialized SM90 serve-shape kernel,
@@ -1379,6 +1381,18 @@ def rmsnorm(
         the specialized kernel (``"auto"`` keeps the incumbent path,
         explicit ``"specialized"`` raises); ``FLASHINFER_SM90_SERVE_RMSNORM=0``
         is a deprecated kill alias kept for one release.
+    batch_invariant: bool
+        ``True`` runs the batch-invariant RMSNorm class in place of the
+        backends (requires ``backend="auto"``): a row of the output is
+        bit-identical whatever the number of rows, the row's position in the
+        batch or the other rows, and the result is deterministic. This mode
+        requires a cuDNN Frontend with the ``batch_invariant_rmsnorm`` engine
+        (``nvidia-cudnn-frontend >= 1.34``) on SM100 / SM103 / SM107. Its bits
+        may differ from the regular backends' in the last place. Unsupported
+        inputs raise
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
+        instead of falling back. See ``flashinfer/batch_invariant/README.md``.
+        Defaults to ``False``.
 
     Returns
     -------
@@ -1391,6 +1405,11 @@ def rmsnorm(
         If ``weight`` or a caller-supplied ``out`` does not share ``input.dtype``.
     """
     _check_same_dtype(input, weight=weight, out=out)
+    if batch_invariant:
+        # Before the backend check: any backend other than "auto" raises the class's typed error.
+        from .batch_invariant.api import rmsnorm_batch_invariant
+
+        return rmsnorm_batch_invariant(input, weight, eps, out, enable_pdl, backend)
     if backend != "auto" and backend not in RMSNORM_BACKENDS:
         raise ValueError(
             f"rmsnorm supports backend in {RMSNORM_BACKENDS}, got "
@@ -1507,7 +1526,7 @@ def _rmsnorm_impl_fake(
     pass
 
 
-@flashinfer_api(trace=rmsnorm_quant_trace)
+@flashinfer_api(trace=rmsnorm_quant_trace, pdl_static=("weight",))
 @register_custom_op("flashinfer::rmsnorm_quant", mutates_args=("out",))
 def rmsnorm_quant(
     out: torch.Tensor,
@@ -1625,7 +1644,7 @@ def _fused_add_rmsnorm_fake(
     pass
 
 
-@flashinfer_api(trace=fused_add_rmsnorm_quant_trace)
+@flashinfer_api(trace=fused_add_rmsnorm_quant_trace, pdl_static=("weight",))
 @register_custom_op(
     "flashinfer::fused_add_rmsnorm_quant", mutates_args=("out", "residual")
 )

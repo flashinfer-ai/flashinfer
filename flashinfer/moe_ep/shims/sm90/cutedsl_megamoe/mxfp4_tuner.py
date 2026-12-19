@@ -497,12 +497,13 @@ def hopper_mxfp4_cache_provenance_sha256(
     routing_profile: str = MXFP4_BLOCK_PERMUTATION_ROUTING_PROFILE,
     fc2_act_scale_k: int = 64,
     include_fused_defaults: bool = True,
+    fc1_activation: str = "swiglu",
 ) -> str:
     """Return the exact cache identity for the shipped tuning domain.
 
-    Winners measured with 1x128 h scales (``fc2_act_scale_k=128``) get their
-    own identity; 1x64 keeps the historical one so existing entries still
-    match.  ``include_fused_defaults`` must match the candidate domain the
+    Winners measured with 1x128 h scales (``fc2_act_scale_k=128``) or with a
+    ReLU^2 FC1 get their own identity; 1x64 SwiGLU keeps the historical one
+    so existing entries still match.  ``include_fused_defaults`` must match the candidate domain the
     cache entry was tuned over (see ``hopper_mxfp4_candidates``).
     """
 
@@ -537,6 +538,8 @@ def hopper_mxfp4_cache_provenance_sha256(
     }
     if fc2_act_scale_k != 64:
         payload["fc2_act_scale_k"] = int(fc2_act_scale_k)
+    if fc1_activation != "swiglu":
+        payload["fc1_activation"] = fc1_activation
     fused_defaults = mxfp4_fused_default_provenance(profile)
     if include_fused_defaults and fused_defaults is not None:
         optimization_domain["fused_default_extension"] = fused_defaults
@@ -569,13 +572,19 @@ def is_hopper_mxfp4_tactic_h_block_compatible(
     tactic: Mapping[str, Any],
     *,
     fc2_act_scale_k: int,
+    fc1_activation: str = "swiglu",
 ) -> bool:
     """Whether a tactic can form the FC2-activation (h) scale block.
 
-    A 1x128 block is the output of one M=256 cooperative task tile (both
-    epilogue warpgroups), so it excludes M=128 and ping-pong tactics.
+    A SwiGLU 1x128 block is the output of one M=256 cooperative task tile
+    (both epilogue warpgroups), so it excludes M=128 and ping-pong tactics.
+    ReLU^2 forms its block in one warpgroup (any M tile) but needs
+    ``fc1_ready_mode='tile'``: the K256 readiness map assumes folded SwiGLU
+    output.
     """
 
+    if fc1_activation == "relu2":
+        return tactic.get("fc1_ready_mode", "tile") == "tile"
     if fc2_act_scale_k == 64:
         return True
     return int(tactic["mma_tiler_mnk"][0]) == 256 and not tactic["pingpong"]
@@ -612,6 +621,7 @@ def _ordered_base_candidates(
     intermediate: int,
     routing_profile: str = MXFP4_BLOCK_PERMUTATION_ROUTING_PROFILE,
     fc2_act_scale_k: int = 64,
+    fc1_activation: str = "swiglu",
 ) -> list[dict[str, Any]]:
     """Put a legal default first, otherwise keep the base union's order."""
     profile = normalize_hopper_mxfp4_routing_profile(routing_profile)
@@ -622,7 +632,7 @@ def _ordered_base_candidates(
             tactic, hidden=hidden, intermediate=intermediate
         )
         and is_hopper_mxfp4_tactic_h_block_compatible(
-            tactic, fc2_act_scale_k=fc2_act_scale_k
+            tactic, fc2_act_scale_k=fc2_act_scale_k, fc1_activation=fc1_activation
         )
     ]
     if not legal:

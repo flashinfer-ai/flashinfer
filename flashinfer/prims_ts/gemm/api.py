@@ -30,14 +30,15 @@ from flashinfer.utils import (
     supported_compute_capability,
 )
 
+from ..cutlass_dsl import clc_exit_cluster_barrier_required
 from ..utils import is_prims_ts_arch_available
 from .config import PrimsTsGemmConfig
 from .support import nvfp4_128x4_numel as _nvfp4_128x4_numel
 from .support import validate_dense_gemm
 from .tactics import derived_ab_stages, fallback_cluster
 
-_COMPILED: dict[tuple[PrimsTsGemmConfig, int, int, bool], object] = {}
-_KERNEL_MODULES: dict[PrimsTsGemmConfig, ModuleType] = {}
+_COMPILED: dict[tuple[PrimsTsGemmConfig, int, int, bool, bool], object] = {}
+_KERNEL_MODULES: dict[tuple[PrimsTsGemmConfig, bool], ModuleType] = {}
 _COMPILE_LOCK = threading.Lock()
 _SCALAR_CACHE: dict[tuple[str, int | None, float], torch.Tensor] = {}
 _SCALED_OUTPUT_FACTOR_CACHE: dict[tuple[str, int | None, int, float], torch.Tensor] = {}
@@ -252,14 +253,20 @@ def _load_kernel(config: PrimsTsGemmConfig) -> ModuleType:
     # match a cached config.
     if not isinstance(config.enable_pdl, bool):
         raise TypeError("PrimsTsGemmConfig.enable_pdl must be a bool")
-    module = _KERNEL_MODULES.get(config)
+    # The barrier is a module-level kernel constant, so each decision needs its
+    # own module for FLASHINFER_PRIMS_TS_CLC_EXIT_BARRIER changes to apply.
+    use_clc_exit_cluster_barrier = (
+        config.scheduler == "clc_dynamic" and clc_exit_cluster_barrier_required()
+    )
+    module_key = (config, use_clc_exit_cluster_barrier)
+    module = _KERNEL_MODULES.get(module_key)
     if module is not None:
         return module
     with _COMPILE_LOCK:
-        module = _KERNEL_MODULES.get(config)
+        module = _KERNEL_MODULES.get(module_key)
         if module is not None:
             return module
-        tag = f"flashinfer.prims_ts.gemm._kernel_{abs(hash(config)):x}"
+        tag = f"flashinfer.prims_ts.gemm._kernel_{abs(hash(module_key)):x}"
         spec = importlib.util.spec_from_file_location(
             tag, Path(__file__).with_name("kernel.py")
         )
@@ -352,6 +359,7 @@ def _load_kernel(config: PrimsTsGemmConfig) -> ModuleType:
         )
         module.fallback_cluster_shape_mnk = fallback_cluster(config.cluster_shape)
         module.use_clc_dynamic_scheduler = config.scheduler == "clc_dynamic"
+        module.use_clc_exit_cluster_barrier = use_clc_exit_cluster_barrier
         module._refresh_input_dependent_config()
         module._validate_cluster_shape(
             module.cluster_shape_mnk, option_name="cluster_shape_mnk"
@@ -360,7 +368,7 @@ def _load_kernel(config: PrimsTsGemmConfig) -> ModuleType:
             module._validate_fallback_cluster_shape(
                 module.fallback_cluster_shape_mnk, module.cluster_shape_mnk
             )
-        _KERNEL_MODULES[config] = module
+        _KERNEL_MODULES[module_key] = module
         return module
 
 
@@ -369,6 +377,7 @@ def _kernel_name(
     ab_stages: int,
     max_active_clusters: int,
     debug_checks: bool,
+    clc_exit_cluster_barrier: bool = False,
 ) -> str:
     """Name of the on-disk compiled kernel.
 
@@ -410,6 +419,8 @@ def _kernel_name(
             f"mac{max_active_clusters}",
         )
     )
+    if clc_exit_cluster_barrier:
+        name += "_clcexitsync"
     return name + "_dbg" if debug_checks else name
 
 
@@ -428,7 +439,13 @@ def _compile(
     # The checker runs inside compile, and a cache hit never rebuilds the
     # TaskManager. Keep a checked compile distinct from the production one.
     debug_checks = bool(module._prims_ts_debug_checks_enabled())
-    compile_key = (config, max_active_clusters, device_index, debug_checks)
+    compile_key = (
+        config,
+        max_active_clusters,
+        device_index,
+        debug_checks,
+        bool(module.use_clc_exit_cluster_barrier),
+    )
     compiled = _COMPILED.get(compile_key)
     if compiled is not None:
         return compiled
@@ -491,7 +508,11 @@ def _compile(
             )
 
         kernel_name = _kernel_name(
-            config, module.ab_stages, max_active_clusters, debug_checks
+            config,
+            module.ab_stages,
+            max_active_clusters,
+            debug_checks,
+            bool(module.use_clc_exit_cluster_barrier),
         )
         compiled = build_and_load_cute_dsl_kernel(
             "prims_ts_dense_gemm",
@@ -501,6 +522,7 @@ def _compile(
                 __file__,
                 str(Path(__file__).with_name("config.py")),
                 str(Path(module.__file__)),
+                str(Path(__file__).parents[1] / "cutlass_dsl.py"),
             ),
         )
         _COMPILED[compile_key] = compiled

@@ -62,6 +62,17 @@ specialization: warm it before CUDA graph capture.
 
     cudnn_batch_decode_with_kv_cache
     cudnn_batch_prefill_with_kv_cache
+    precompile_cudnn_paged_prefill
+
+Paged prefill: class graphs and warmup
+--------------------------------------
+
+On SM100 / SM103 the auto paged-prefill path declares a batch-one graph and, from
+batch 2, one graph per short-chunk class; cuDNN-FE picks the KV split count per
+launch from the live lengths. The kernels behind those graphs depend on the model
+config, not on the lengths, so ``precompile_cudnn_paged_prefill`` compiles all of
+them before the first request. Call it once per worker after the cuDNN compiled
+cache is configured; a later process loads the kernels from that cache.
 
 Ragged prefill: cached geometry and warmup
 -----------------------------------------

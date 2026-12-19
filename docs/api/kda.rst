@@ -345,6 +345,30 @@ CUDA 12.9 or newer uses one ``sm_100f`` module on CC 10.0 and CC 10.3.
 Unsupported devices or contracts raise an error without falling back to
 another KDA implementation.
 
+Host copy of ``cu_seqlens`` for serving
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The packed prefill routes that schedule on the host (small-BH, Cake, and the
+CuTe DSL decomposed variant) read ``cu_seqlens`` back from the device, which
+synchronizes the stream, so the call waits for every kernel queued before it.
+A serving step that changes the offsets every call cannot reuse a cached read
+anyway. On the small-BH, Cake, PTX, TIRx and persistent routes the read is
+cached per offsets tensor only when the tensor has a version counter, so it is
+never cached under ``torch.inference_mode``. A framework that already holds the
+batch offsets on the host (for example vLLM's ``query_start_loc_cpu``) should
+pass them as ``recurrent_kda(..., cu_seqlens_host=...)``, a 1-D CPU tensor or
+a sequence of ints with the same values as ``cu_seqlens``. The values are
+trusted and not compared with the device tensor, so the host and device copies
+must describe the same batch. The hint is honoured by the small-BH, Cake,
+CuTe DSL (including persistent), PTX and TIRx routes; the SM120 and cuDNN
+routes ignore it.
+Without the hint, the CuTe DSL decomposed and engine routes memoize the
+offsets contents per int64 tensor object. Under ``torch.inference_mode`` there
+is no version counter, so an int64 offsets buffer refilled in place with a
+different segmentation is not detected; offsets of another dtype are cast and
+re-read on every call. Pass ``cu_seqlens_host`` (always honoured) or use a new
+tensor.
+
 Frozen / speculative-verify mode
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -426,7 +450,11 @@ non-overlapping token-row strides with contiguous head/features, 16-byte-aligned
 base pointers and token strides divisible by eight BF16 elements. Fixed batches
 must flatten without a copy (batch stride equals token count times token stride).
 Explicit ``backend="cute-dsl"`` consumes these views directly, including views
-into packed QKV storage; G, beta and output retain their contiguous layouts.
+into packed QKV storage. On SM100/SM103, explicit ``backend="cute-dsl"`` also
+accepts beta with non-overlapping token rows, unit head stride, and a
+flattenable batch; contiguous beta keeps its 16-byte base alignment requirement,
+while ``backend="auto"`` preserves its existing routing for non-contiguous beta.
+G and output retain contiguous layouts.
 It supports the in-kernel lower-bound gate, fixed or packed-varlen
 layout, BF16 recurrent state, explicit ``seq_order``, and the same checkpoint
 contract as Cake. ``checkpoint_cu_starts`` must always be int64. Packed
@@ -462,15 +490,15 @@ Cake runs these calls with a state on the launch of
 :func:`flashinfer.prepare_bf16_kda_prefill`:
 
 * ``lower_bound=None`` with an FP32 state pool;
-* on CC 10.3, ``lower_bound=None`` with a BF16 state, at most 32
-  sequence-head tasks, and a longest sequence of at least 3,072 tokens; with
-  an explicit ``prefill_workspace``, at least 1,024 tokens at up to 32 tasks
-  or 2,048 tokens at up to 64 tasks. The affine split route for one
-  fixed-layout sequence of at least 8,192 tokens keeps its calls;
-* on CC 10.3 with an explicit ``prefill_workspace``, ``lower_bound`` in
-  ``[-5.0, 0.0)`` with an FP32 state pool, at most 64 sequence-head tasks
-  (fewer than 64 in the fixed layout), and a longest sequence of at least 512
-  tokens.
+* ``lower_bound=None`` with a BF16 state, at most 32 sequence-head tasks, and
+  a longest sequence of at least 3,072 tokens; with an explicit
+  ``prefill_workspace``, at least 1,024 tokens at up to 32 tasks or 2,048
+  tokens at up to 64 tasks. Without an explicit ``prefill_workspace``, the
+  affine split route keeps its calls of one fixed-layout sequence of at least
+  8,192 tokens;
+* with an explicit ``prefill_workspace``, ``lower_bound`` in ``[-5.0, 0.0)``
+  with an FP32 state pool, at most 64 sequence-head tasks (fewer than 64 in
+  the fixed layout), and a longest sequence of at least 512 tokens.
 
 The standard AOT build does not include the modules of this launch. With JIT
 enabled, the first call that needs one of them compiles it, which can take
@@ -526,9 +554,11 @@ second 32-token chunk when the carried state matters. That work uses scalar
 state decay. On either capability, fixed-layout
 calls with at most eight total sequence/head tasks, at most eight heads, and at
 least 2,048 tokens per sequence use the small-BH owner/helper schedule when all
-eight CTAs per task can reside concurrently. Calls outside that measured region
-continue through the existing direct or fallback route; it is not a public-input
-allowlist.
+eight CTAs per task can reside concurrently. Calls with an FP32 state pool, an
+explicit ``prefill_workspace``, and ``lower_bound`` in ``[-5.0, 0.0)`` run on
+the prepared launch instead (see the list above). Calls outside that measured
+region continue through the existing direct or fallback route; it is not a
+public-input allowlist.
 
 The dense beta-TMA BT16 one-wave route uses the S9 chain schedule when both
 value-split CTAs for every task fit in one device wave.
@@ -848,8 +878,10 @@ This backend requires SM100 or SM103 with
 ``nvidia-cutlass-dsl>=4.7.0``. Its supported contract is:
 
 * BF16 Q/K/V ``[B,T,H,128]`` with the token-strided layout described above
-  for ``cute-dsl``; contiguous, 16-byte-aligned BF16 G ``[B,T,H,128]`` and
-  beta ``[B,T,H]``; ``T > 1``, positive H divisible by eight and
+  for ``cute-dsl``; contiguous, 16-byte-aligned BF16 G ``[B,T,H,128]``;
+  BF16 beta ``[B,T,H]`` with unit head stride, non-overlapping rows,
+  16-byte-aligned base and row pitch, and a flattenable batch;
+  ``T > 1``, positive H divisible by eight and
   ``B*T*H*128 < 2**31``;
 * contiguous FP32 ``A_log[H]`` and ``dt_bias[H*128]`` or ``dt_bias[H,128]``;
 * ``use_qk_l2norm_in_kernel=True``, ``use_gate_in_kernel=True``,

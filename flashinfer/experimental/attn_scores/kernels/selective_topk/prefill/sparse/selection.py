@@ -23,6 +23,7 @@ from ..small_crossing import refine_quantized
 from ..candidate_streaming import select_stream
 from ..deterministic import CROSSING_PENDING, rank_crossing, emit_staged
 from .deterministic import recover_crossing
+from ....._compile_cache import disk_cached_compile
 
 
 @cute.jit
@@ -502,6 +503,7 @@ class SparseSelector:
 
 
 @functools.lru_cache(maxsize=128)
+@disk_cached_compile("sparse_selector")
 def compile_selector(
     signature,
     logical_only=False,

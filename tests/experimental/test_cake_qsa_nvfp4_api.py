@@ -21,8 +21,9 @@ what needs flashinfer itself: the ``backend`` keyword of
 ``flashinfer.sparse.qsa_sparse_paged_attention`` -- ``backend="cake"`` reaches the
 package with every operand, the default ``"auto"`` is the package on every compute
 capability above 9.0 it exports a library for (10.0, 10.3, 10.7, 12.0: capability-exact)
-when ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` is set (and refuses the call without
-it) and the existing implementation elsewhere, ``"default"`` keeps the existing
+when ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` is set (without it, the existing
+implementation on 12.x, which it serves, and a refusal on 10.x) and the existing
+implementation elsewhere, ``"default"`` keeps the existing
 implementation, an unknown value is refused -- device runs of the route and of the auto
 default against the package, bit for bit, and
 the NVFP4 paged writer against the torch port the backend suite fills its caches with.
@@ -214,6 +215,7 @@ def test_auto_backend_resolves_by_capability(monkeypatch):
     non-CUDA device: the rule is capability-exact, so 12.1 (no delivered library) stays on
     the reference until the package ships for it; the table below needs no GPU, the capability
     lookup is replaced."""
+    monkeypatch.setenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", "1")
     assert public_api._qsa_auto_backend(torch.device("cpu")) == "default"
     device = torch.device("cuda", 0)
     table = {}
@@ -243,6 +245,7 @@ def test_auto_rule_covers_every_exported_capability(monkeypatch):
     every capability of majors 7 through 12, exactly the exported ones above 9.0 resolve to the
     Cake route, so ``auto`` never selects a route that refuses the device and never leaves an
     exported device above 9.0 on the reference."""
+    monkeypatch.setenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", "1")
     device = torch.device("cuda", 0)
     table = {}
     monkeypatch.setattr(public_api, "get_compute_capability", lambda d: table[d])
@@ -253,6 +256,22 @@ def test_auto_rule_covers_every_exported_capability(monkeypatch):
             if public_api._qsa_auto_backend(device) == "cake":
                 routed.add((major, minor))
     assert routed == {c for c in cake_jit.ARCH_BY_CAPABILITY if c[0] > 9}
+
+
+def test_auto_without_opt_in_prefers_the_default_on_12x(monkeypatch):
+    """Without the experimental opt-in, ``auto`` takes the stable default implementation on
+    12.x, which it serves, and keeps the Cake route (which then refuses the call naming the
+    opt-in) on 10.x, where no stable implementation serves NVFP4."""
+    monkeypatch.delenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", raising=False)
+    device = torch.device("cuda", 0)
+    table = {}
+    monkeypatch.setattr(public_api, "get_compute_capability", lambda d: table[d])
+    for major in range(7, 13):
+        for minor in range(10):
+            table[device] = (major, minor)
+            exported = cake_jit.arch_for_capability((major, minor)) is not None
+            want = "cake" if exported and major in (10, 11) else "default"
+            assert public_api._qsa_auto_backend(device) == want, (major, minor)
 
 
 def test_omitted_backend_takes_the_auto_route(monkeypatch):

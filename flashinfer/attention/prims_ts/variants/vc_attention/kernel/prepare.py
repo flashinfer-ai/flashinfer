@@ -1740,6 +1740,16 @@ def prepare(
     )
     if repair:
         ker["select"](flat(energy), flat(index))
+        # The select pass emits the indices in arrival order and fills the
+        # slots at the cutoff energy with the first arrivals. The tokens above
+        # the cutoff, then the lowest token indices at it, in token order, give
+        # the same repair rows on every run.
+        cutoff = energy.gather(-1, index.long()).amin(-1, keepdim=True)
+        ties = energy == cutoff
+        wanted = repair_tokens - (energy > cutoff).sum(-1, keepdim=True)
+        keep = (energy > cutoff) | (ties & (ties.cumsum(-1) <= wanted))
+        rank = torch.arange(s_k, 0, -1, dtype=torch.int32, device=dev)
+        index = (keep * rank).topk(repair_tokens, dim=-1).indices.to(torch.int32)
         ker["rows"](
             flat(k) if q is None else None,
             flat(v),

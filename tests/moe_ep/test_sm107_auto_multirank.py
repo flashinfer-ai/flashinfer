@@ -5,6 +5,7 @@ import dataclasses
 import os
 
 import pytest
+
 import torch
 import torch.distributed as dist
 
@@ -38,6 +39,10 @@ from tests.moe_ep.sm107_test_utils import (
 )
 from tests.moe_ep import test_moe_ep_sm107_block_scaled_mega_multirank as problem
 
+pytestmark = pytest.mark.gpu_resources(
+    count=4, launcher="torchrun", ranks=4, architecture=107
+)
+
 
 @pytest.fixture(scope="module")
 def rubin_bootstrap(request):
@@ -61,7 +66,6 @@ def rubin_bootstrap(request):
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_2
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
     "kind,variant,ikr,geometry,policy_name",
@@ -389,3 +393,37 @@ def test_rubin_auto_persistence_and_capture(
         tuner.clear_cache()
         for layer in reversed(layers):
             layer.destroy()
+
+
+@pytest.mark.arch_rubin
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
+@pytest.mark.parametrize(
+    "kind,variant,policy_name",
+    [
+        pytest.param("nvfp4", "inference", "native", id="staged-nvfp4"),
+        pytest.param(
+            "mxfp4_mxfp8", "genphase", "prequantized", id="prequantized-mixed"
+        ),
+    ],
+)
+def test_two_rank_auto_persistence_and_capture(
+    kind,
+    variant,
+    policy_name,
+    monkeypatch,
+    tmp_path,
+    rubin_bootstrap,
+):
+    """Retain tuning, cache, replay and collective checks at the EP2 partition."""
+    if rubin_bootstrap.world_size != 2:
+        pytest.skip("requires torchrun with exactly 2 ranks")
+    test_rubin_auto_persistence_and_capture(
+        kind,
+        variant,
+        False,
+        (512, 256, 8, 96, 128),
+        policy_name,
+        monkeypatch,
+        tmp_path,
+        rubin_bootstrap,
+    )

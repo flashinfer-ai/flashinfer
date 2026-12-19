@@ -55,6 +55,7 @@ from .api import (
     CuteDslConfig,
     FireflyNvfp4Config,
     BatchInvariantBf16Config,
+    BatchInvariantW4A16Config,
     BatchInvariantFp8BlockConfig,
     BatchInvariantFp4Config,
     BatchInvariantFp8PerTensorConfig,
@@ -339,6 +340,11 @@ try:
         cute_dsl_sm12x_fc2_finalize_fp8,
         cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4,
     )
+    from .multi_head_latent_moe import (
+        MultiHeadLatentMoEWeights,
+        multi_head_latent_moe,
+        prepare_multi_head_latent_moe_weights,
+    )
 
     _cute_dsl_available = True
 except ImportError:
@@ -420,6 +426,7 @@ __all__ = [
     "CuteDslConfig",
     "FireflyNvfp4Config",
     "BatchInvariantBf16Config",
+    "BatchInvariantW4A16Config",
     "BatchInvariantFp8BlockConfig",
     "BatchInvariantFp4Config",
     "BatchInvariantFp8PerTensorConfig",
@@ -622,4 +629,7 @@ if _cute_dsl_available:
         "cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4",
         "cute_dsl_sm12x_fc2_finalize_fp8",
         "cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4",
+        "MultiHeadLatentMoEWeights",
+        "multi_head_latent_moe",
+        "prepare_multi_head_latent_moe_weights",
     ]

@@ -155,10 +155,12 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
   const int32_t block_start = bid / SPLIT_K;
 
   const int total_tokens = num_tokens_post_padded[0];
-  const int total_blocks = const_ceil(total_tokens / float(C::BM));
+  const int total_blocks = flashinfer::ceil_div(total_tokens, C::BM);
+  if (total_blocks == 0) return;
   // Keep the same wave count while avoiding a sparsely populated final wave.
-  const int waves = const_ceil(total_blocks / float(max_workers));
-  const int persistent_stride = const_ceil(total_blocks / float(waves));
+  // Fast-math float division can round the stride up and skip blocks.
+  const int waves = flashinfer::ceil_div(total_blocks, max_workers);
+  const int persistent_stride = flashinfer::ceil_div(total_blocks, waves);
 
   if (block_start >= persistent_stride) return;
   int cta_rank = 0;

@@ -2357,14 +2357,141 @@ bool E2Decide(const Params& P, const Vec<i64>& E, const Batch& bt, const int32_t
   return E2Switch(P, E, bt, load0, pick, scen);
 }
 
+// The SLOW-GATE PROBE's window (``E2_PROBE`` in cake_jit.py), words 3 - 4 after ``wsw`` of a dual
+// table: the first token of the batch's longest sequence (the first of them) and the tokens of its
+// mode window (``E2_PROBE_CHUNKS`` chunks at most, as the alt program's rows scan theirs, within
+// the sequence).  ``cu`` the planned offsets (``N + 1``), ``n`` the householder count.
+constexpr i64 kE2ProbeChunks = 12;
+void E2Window(const int32_t* cu, i64 N, i64 n, int32_t wsw, int32_t* out) {
+  i64 q = 0, best = -1;
+  for (i64 i = 0; i < N; ++i) {
+    const i64 len = static_cast<i64>(cu[i + 1]) - cu[i];
+    if (len > best) best = len, q = i;
+  }
+  const i64 pm = std::min<i64>(std::max<i64>(wsw, 0), kE2ProbeChunks);
+  out[0] = N > 0 ? cu[q] : 0;
+  out[1] = static_cast<int32_t>(std::max<i64>(std::min((pm * 64 + n - 1) / n, best), 0));
+}
+
+// THE TABLE'S TAIL: the words after a dual table's ``wsw`` (``_e2_tail`` in cake_jit.py).  A
+// table whose ALT_SLOW rows all start their sequence (the WHOLE-SEQUENCE layout and the like),
+// not forced, with a switch need, whose load model can force for some slow-head set
+// (``E2CanForce``), carries the SLOW-GATE PROBE's words and sets the split word's bit
+// 4 (V6_FLAG_E2_PROBE for the prefill launch): ``K`` (the most layout rows of a CTA), the forced
+// layout's modeled time (per CTA its ALT_ANY and ALT_SLOW rows) times (100 + E2_FORCE_PERCENT) /
+// 100, the probe's window (``E2Window``), then per CTA the modeled cost of its ALT_ANY rows (the
+// plan's split-row cost), then per CTA ``K`` entries, one per ALT_FAST row (its split-row cost,
+// counted when its head is fast) or ALT_SLOW row (its cost at the need E2_W_SLOW, counted when its
+// head is slow): ``cost << 8 | slow << 7 | head``, 0 the padding.  The alt program's CTAs (the
+// probe in the grid) force the slow-gate rows when every head is slow, or when some head is slow
+// and the per-head layout of this call's heads is modeled above that time on some CTA.  Any other
+// table carries ``kE2ProbeHead`` zero words (no window: no probe).  The words are written with the
+// rows, in the emitter's own loop (``E2ProbeWords``).
+constexpr i64 kE2ForcePercent = 5, kE2CostMax = (i64{1} << 23) - 1, kE2ProbeHead = 4;
+
+// The probe's words of a dual table as its emitter writes its rows: ``tail`` the words after
+// ``wsw`` (``kE2ProbeHead + G2 (K + 1)``), ``Fast`` / ``Any`` / ``Slow`` per written row of CTA
+// ``b`` (rows of a CTA consecutive, CTAs in order), ``Cta`` after each CTA, ``Finish`` the head.
+struct E2ProbeWords {
+  const Params& P;
+  const Vec<i64>& E;
+  const Batch& bt;
+  int32_t* tail;
+  i64 G2, K, top = 0, base = 0, forced = 0, k = 0;
+  void Entry(i64 b, i64 c, bool slow, i64 head) {
+    tail[kE2ProbeHead + G2 + b * K + k++] =
+        static_cast<int32_t>(std::min(c, kE2CostMax) << 8 | (slow ? 1 : 0) << 7 | (head & 127));
+  }
+  i64 Split(const int32_t* r) const {
+    const i64 q = r[0];
+    return SplitRowCost(P, Row{q, r[1] & 0xFFFF, r[2], r[3]}, bt.chunks[q], bt.lens[q], bt.n);
+  }
+  void Any(const int32_t* r) { base += Split(r); }
+  void Fast(i64 b, const int32_t* r) { Entry(b, Split(r), false, r[1] & 0xFFFF); }
+  void Slow(i64 b, const int32_t* r) {
+    const i64 c = E2RowCost(P, bt.chunks[r[0]], r[2], r[3], E[kE2WSlow]);
+    forced += c;
+    Entry(b, c, true, r[1] & 0xFFFF);
+  }
+  void Cta(i64 b) {
+    tail[kE2ProbeHead + b] = static_cast<int32_t>(std::min<i64>(base, INT32_MAX));
+    top = std::max(top, base + forced);
+    base = forced = k = 0;
+  }
+  void Finish(const int32_t* cu, i64 N, int32_t wsw) {
+    tail[0] = static_cast<int32_t>(K);
+    tail[1] = static_cast<int32_t>(std::min<i64>(top * (100 + kE2ForcePercent) / 100, INT32_MAX));
+    E2Window(cu, N, bt.n, wsw, tail + 2);
+  }
+};
+
+// Minimum slow-gate rows for a split dual table to carry the grid-wide probe (amortizes the probe
+// barrier inside the fast-gate budget); whole-sequence dual tables always carry the probe when not
+// forced and wsw != 0.  Minimum sequence chunks for a non-E2 split launch to take the alt build's
+// fast warm-up scan as a plain table (wsw = 0, no probe).
+constexpr i64 kE2SplitProbeMinRows = 24, kE2PlainAltMinChunks = 1024;
+
+// Whether a dual table of ``best`` is written with the probe's words (THE TABLE'S TAIL): not
+// forced, a switch need, and either every ALT_SLOW row starts its sequence (whole-sequence layout)
+// or the split slow-gate layout spans at least kE2SplitProbeMinRows rows (the emitter then keeps
+// them only where ``E2CanForce``)
+bool E2Probed(const E2Layout& best, i64 H, bool force, i64 wsw) {
+  if (force || wsw == 0) return false;
+  bool all_whole = true;
+  for (const auto& pc : best.pieces)
+    if (pc[1] != 0) all_whole = false;
+  return all_whole || H * static_cast<i64>(best.pieces.size()) >= kE2SplitProbeMinRows;
+}
+
+// Whether the probe's LOAD MODEL can force the slow-gate rows of a table with THE TABLE'S TAIL
+// ``tail`` (``G2`` CTAs): some CTA's per-head load over some slow-head set, at most its ALT_ANY
+// cost plus, per head, the larger of the head's ALT_FAST and ALT_SLOW entries there, above the
+// forced time ``tail[1]`` (the alt program's own test).  Otherwise the probe forces only a call
+// whose every head is slow, where each head's own mode window already picks its slow-gate rows: no
+// layout to gain, so the table keeps no probe (``_e2_can_force`` in cake_jit.py).
+bool E2CanForce(const int32_t* tail, i64 G2) {
+  const i64 K = tail[0], top = tail[1];
+  const int32_t* ent = tail + kE2ProbeHead + G2;
+  for (i64 b = 0; b < G2; ++b) {
+    const int32_t* e = ent + b * K;
+    i64 load = tail[kE2ProbeHead + b];
+    for (i64 i = 0; i < K; ++i) {
+      if (e[i] == 0) continue;
+      const int32_t h = e[i] & 127;
+      bool seen = false;
+      for (i64 j = 0; j < i && !seen; ++j) seen = e[j] != 0 && (e[j] & 127) == h;
+      if (seen) continue;
+      i64 fast = 0, slow = 0;
+      for (i64 j = i; j < K; ++j)
+        if (e[j] != 0 && (e[j] & 127) == h) (e[j] >> 7 & 1 ? slow : fast) += e[j] >> 8;
+      load += std::max(fast, slow);
+    }
+    if (load > top) return true;
+  }
+  return false;
+}
+
+// A probed table whose load model cannot force (``E2CanForce``) ends with the zero head instead:
+// the probe's words of ``buf`` (from word ``at``) zeroed down to kE2ProbeHead words, the split
+// word's bit 4 (word 1) cleared and the table's word count (word 4) shortened.
+void E2DropProbe(std::string& buf, i64 at) {
+  int32_t* d = reinterpret_cast<int32_t*>(&buf[0]);
+  const i64 drop = static_cast<i64>(buf.size()) / 4 - at - kE2ProbeHead;
+  std::memset(d + at, 0, 4 * kE2ProbeHead);
+  d[1] &= ~16;
+  d[4] -= static_cast<int32_t>(drop);
+  buf.resize(4 * (at + kE2ProbeHead));
+}
+
 // The result of the ``alt`` program's launch for the pick, as ``V6Launch`` returns it: the header
 // words of ``words`` (its first ``head``) with the split word's bit 2, the grid, the rows and the
 // word count of the slow-gate table, then that table: per CTA the plan's rows (those of a sequence
 // of the layout tagged ALT_FAST, or dropped under "force"), then its slow-gate row (the k-th row by
 // (-cost, index) goes to ``ctas[k]``, so each CTA takes at most one); the csr offsets, the plan
-// guard and ``wsw``.  The plan's item words follow the header of ``words``.  Written once, into
-// the returned bytes.
-tvm::ffi::Bytes E2Emit(const Vec<i64>& E, const Batch& bt, const E2Pick& pick,
+// guard, ``wsw`` and THE TABLE'S TAIL (the probe's words with the split word's bit 4, else the zero
+// head).  The plan's item words follow the header of ``words``.  Written once,
+// into the returned bytes.
+tvm::ffi::Bytes E2Emit(const Params& P, const Vec<i64>& E, const Batch& bt, const E2Pick& pick,
                        const Vec<int32_t>& words, size_t head, bool force) {
   const i64 H = bt.H;
   const int32_t* w = words.data() + head;
@@ -2390,17 +2517,33 @@ tvm::ffi::Bytes E2Emit(const Vec<i64>& E, const Batch& bt, const E2Pick& pick,
   if (force)
     for (i64 i = 0; i < count; ++i) dropped += laid[w[4 * i]];
   const i64 nrows = count - dropped + R;
-  const i64 total = static_cast<i64>(head) + 4 * nrows + G2 + 1 + (nw - guard_at) + 1;
+  TVM_FFI_ICHECK(nw - guard_at >= 2 && w[guard_at] == nw - guard_at - 2)
+      << "cake_gdp_v6_plan: the slow-gate table needs the plan guard";
+  // THE TABLE'S TAIL: the probe's words (``K`` the most layout rows of a CTA), or the zero head
+  const bool probe = E2Probed(best, H, force, pick.wsw);
+  i64 K = 0;
+  if (probe)
+    for (i64 b = 0; b < G2; ++b) {
+      i64 k = slow[b] >= 0;
+      if (b < grid)
+        for (i64 i = off[b]; i < off[b + 1]; ++i) k += laid[w[4 * i]];
+      K = std::max(K, k);
+    }
+  const i64 tail_words = probe ? kE2ProbeHead + G2 * (K + 1) : kE2ProbeHead;
+  const i64 wsw_at = static_cast<i64>(head) + 4 * nrows + G2 + 1 + (nw - guard_at);
+  const i64 total = wsw_at + 1 + tail_words;
   std::string buf(4 * total, '\0');
   char* d = &buf[0];
   auto put = [&](i64 at, const int32_t* v, i64 n) { std::memcpy(d + 4 * at, v, 4 * n); };
   put(0, words.data(), head);
-  const int32_t hdr[4] = {words[1] | 4, static_cast<int32_t>(G2), static_cast<int32_t>(nrows),
+  const int32_t hdr[4] = {words[1] | 4 | (probe ? 16 : 0), static_cast<int32_t>(G2),
+                          static_cast<int32_t>(nrows),
                           static_cast<int32_t>(total - static_cast<i64>(head))};
   put(1, hdr, 4);
   const int32_t fast = static_cast<int32_t>(E[kE2KindFast] << E[kE2KindShift]);
   const i64 tag = E[kE2KindSlow] << E[kE2KindShift] | (best.lead != best.S ? best.lead : 0)
                                                           << E[kE2LeadShift];
+  E2ProbeWords pw{P, E, bt, reinterpret_cast<int32_t*>(d) + wsw_at + 1, G2, K};
   i64 at = static_cast<i64>(head), csr_at = at + 4 * nrows, n = 0;
   const int32_t zero = 0;
   put(csr_at, &zero, 1);
@@ -2408,12 +2551,14 @@ tvm::ffi::Bytes E2Emit(const Vec<i64>& E, const Batch& bt, const E2Pick& pick,
     if (b < grid)
       for (i64 i = off[b]; i < off[b + 1]; ++i) {
         int32_t r[4] = {w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3]};
-        if (laid[r[0]]) {
+        const bool lay = laid[r[0]];
+        if (lay) {
           if (force) continue;
           r[1] |= fast;
         }
         put(at, r, 4);
         at += 4, ++n;
+        if (probe) lay ? pw.Fast(b, r) : pw.Any(r);
       }
     if (slow[b] >= 0) {
       const auto& pc = best.pieces[slow[b] / H];
@@ -2421,13 +2566,19 @@ tvm::ffi::Bytes E2Emit(const Vec<i64>& E, const Batch& bt, const E2Pick& pick,
                             static_cast<int32_t>(pc[1]), static_cast<int32_t>(pc[2])};
       put(at, r, 4);
       at += 4, ++n;
+      if (probe) pw.Slow(b, r);
     }
+    if (probe) pw.Cta(b);
     const int32_t c = static_cast<int32_t>(n);
     put(csr_at + 1 + b, &c, 1);
   }
   put(csr_at + G2 + 1, w + guard_at, nw - guard_at);
   const int32_t wsw = static_cast<int32_t>(pick.wsw);
-  put(total - 1, &wsw, 1);
+  put(wsw_at, &wsw, 1);
+  if (probe) {
+    pw.Finish(w + guard_at + 1, w[guard_at], wsw);
+    if (!E2CanForce(pw.tail, G2)) E2DropProbe(buf, wsw_at + 1);
+  }
   return tvm::ffi::Bytes(std::move(buf));
 }
 
@@ -2436,9 +2587,9 @@ tvm::ffi::Bytes E2Emit(const Vec<i64>& E, const Batch& bt, const E2Pick& pick,
 // ``AppendItems`` would write first: the same bytes, the header's first ``head`` words as
 // ``AppendItems`` leaves them in ``words`` (the hybrid's ``ones`` word 0).  The split build reads
 // the csr offsets (flags bit 0) and the plan has rows.
-tvm::ffi::Bytes E2EmitPlan(const Vec<i64>& E, const Batch& bt, const Choice& choice,
-                           const Vec<i64>& cu, int64_t sm_count, int64_t flags,
-                           const Vec<int32_t>& words, size_t head, bool force) {
+tvm::ffi::Bytes E2EmitPlan(const Params& P, const Vec<i64>& E, const Batch& bt,
+                           const Choice& choice, const Vec<i64>& cu, int64_t sm_count,
+                           int64_t flags, const Vec<int32_t>& words, size_t head, bool force) {
   const Plan& plan = choice.plan;
   const E2Pick& pick = choice.e2pick;
   TVM_FFI_ICHECK(plan.grid >= 1 && plan.grid <= sm_count)
@@ -2462,12 +2613,24 @@ tvm::ffi::Bytes E2EmitPlan(const Vec<i64>& E, const Batch& bt, const Choice& cho
   if (force)
     for (const Row& r : plan.rows) dropped += laid[r[0]];
   const i64 nrows = count - dropped + R;
-  const i64 total = static_cast<i64>(head) + 4 * nrows + G2 + 1 + guard + 1;
+  TVM_FFI_ICHECK(guard) << "cake_gdp_v6_plan: the slow-gate table needs the plan guard";
+  // THE TABLE'S TAIL: the probe's words (``K`` the most layout rows of a CTA), or the zero head
+  const bool probe = E2Probed(best, H, force, pick.wsw);
+  i64 K = 0;
+  if (probe)
+    for (i64 b = 0; b < G2; ++b) {
+      i64 k = slow[b] >= 0;
+      if (b < grid)
+        for (i64 i = plan.offsets[b]; i < plan.offsets[b + 1]; ++i) k += laid[plan.rows[i][0]];
+      K = std::max(K, k);
+    }
+  const i64 tail_words = probe ? kE2ProbeHead + G2 * (K + 1) : kE2ProbeHead;
+  const i64 total = static_cast<i64>(head) + 4 * nrows + G2 + 1 + guard + 1 + tail_words;
   std::string buf(4 * total, '\0');
   int32_t* d = reinterpret_cast<int32_t*>(&buf[0]);
   std::memcpy(d, words.data(), 4 * head);
   d[0] = static_cast<int32_t>(choice.name);
-  d[1] = (plan.split ? 1 : 0) | (choice.record_cuts ? 2 : 0) | 4;
+  d[1] = (plan.split ? 1 : 0) | (choice.record_cuts ? 2 : 0) | 4 | (probe ? 16 : 0);
   d[2] = static_cast<int32_t>(G2);
   d[3] = static_cast<int32_t>(nrows);
   d[4] = static_cast<int32_t>(total - static_cast<i64>(head));
@@ -2476,6 +2639,8 @@ tvm::ffi::Bytes E2EmitPlan(const Vec<i64>& E, const Batch& bt, const Choice& cho
                                                           << E[kE2LeadShift];
   int32_t* row = d + head;
   int32_t* csr = row + 4 * nrows;
+  int32_t* g = csr + G2 + 1;
+  E2ProbeWords pw{P, E, bt, g + guard + 1, G2, K};
   i64 n = 0;
   csr[0] = 0;
   for (i64 b = 0; b < G2; ++b) {
@@ -2483,28 +2648,35 @@ tvm::ffi::Bytes E2EmitPlan(const Vec<i64>& E, const Batch& bt, const Choice& cho
       for (i64 i = plan.offsets[b]; i < plan.offsets[b + 1]; ++i) {
         const Row& r = plan.rows[i];
         int32_t h = static_cast<int32_t>(r[1]);
-        if (laid[r[0]]) {
+        const bool lay = laid[r[0]];
+        if (lay) {
           if (force) continue;
           h |= fast;
         }
         row[0] = static_cast<int32_t>(r[0]), row[1] = h;
         row[2] = static_cast<int32_t>(r[2]), row[3] = static_cast<int32_t>(r[3]);
+        if (probe) lay ? pw.Fast(b, row) : pw.Any(row);
         row += 4, ++n;
       }
     if (slow[b] >= 0) {
       const auto& pc = best.pieces[slow[b] / H];
       row[0] = static_cast<int32_t>(pc[0]), row[1] = static_cast<int32_t>(slow[b] % H | tag);
       row[2] = static_cast<int32_t>(pc[1]), row[3] = static_cast<int32_t>(pc[2]);
+      if (probe) pw.Slow(b, row);
       row += 4, ++n;
     }
+    if (probe) pw.Cta(b);
     csr[1 + b] = static_cast<int32_t>(n);
   }
-  int32_t* g = csr + G2 + 1;
   if (guard) {
     *g++ = static_cast<int32_t>(cu.size() - 1);
     for (i64 c : cu) *g++ = static_cast<int32_t>(c);
   }
   *g = static_cast<int32_t>(pick.wsw);
+  if (probe) {
+    pw.Finish(csr + G2 + 2, static_cast<i64>(cu.size()) - 1, *g);
+    if (!E2CanForce(pw.tail, G2)) E2DropProbe(buf, g + 1 - d);
+  }
   return tvm::ffi::Bytes(std::move(buf));
 }
 
@@ -2583,12 +2755,25 @@ E2Route RouteE2(const Params& P, const Vec<i64>& E, const Batch& bt, int64_t fla
 // launch in the band takes the ``alt`` program's item table, its grid and rows, and the split
 // word's bit 2.  A batch of the whole-sequence classes (``E2Whole``) always takes its layout;
 // otherwise the pick's own pass (``E2FromPlan``) decides when it could, else ``E2Decide``.
+bool PlainAlt(const Batch& bt, int64_t flags, const Vec<int32_t>& words, tvm::ffi::Bytes& result) {
+  if (!(flags & kE2) || !(flags & 1) || !(words[1] & 1) || (flags & kE2Force)) return false;
+  i64 max_c = 0;
+  for (i64 c : bt.chunks) max_c = std::max(max_c, c);
+  if (max_c < kE2PlainAltMinChunks) return false;
+  Vec<int32_t> out = words;
+  out[1] |= 4;
+  out[4] += static_cast<int32_t>(1 + kE2ProbeHead);
+  out.resize(out.size() + 1 + kE2ProbeHead, 0);
+  result = Words(out);
+  return true;
+}
+
 bool SlowGate(const Params& P, const Vec<i64>& E, const Batch& bt, int64_t flags,
               const E2Route& route, const Choice& choice, const Vec<int32_t>& words, size_t head,
               tvm::ffi::Bytes& result) {
-  if (route.kind == kE2None || !(words[1] & 1)) return false;
+  if (route.kind == kE2None || !(words[1] & 1)) return PlainAlt(bt, flags, words, result);
   const i64 whole = route.kind == kE2Whole ? route.q : -1;
-  if (whole < 0 && choice.e2 == 0) return false;
+  if (whole < 0 && choice.e2 == 0) return PlainAlt(bt, flags, words, result);
   TVM_FFI_ICHECK(flags & 1) << "cake_gdp_v6_plan: the slow-gate layout runs a csr split build";
   const int32_t* w = words.data() + head;
   const i64 nw = static_cast<i64>(words.size() - head), grid = words[2], count = words[3];
@@ -2599,10 +2784,11 @@ bool SlowGate(const Params& P, const Vec<i64>& E, const Batch& bt, int64_t flags
     E2WholePick(P, E, bt, w, nw, grid, count, whole, force, local);
     pick = &local;
   } else if (choice.e2 < 0) {
-    if (!E2Decide(P, E, bt, w, nw, grid, count, (words[1] & 2) != 0, force, local)) return false;
+    if (!E2Decide(P, E, bt, w, nw, grid, count, (words[1] & 2) != 0, force, local))
+      return PlainAlt(bt, flags, words, result);
     pick = &local;
   }
-  result = E2Emit(E, bt, *pick, words, head, force);
+  result = E2Emit(P, E, bt, *pick, words, head, force);
   return true;
 }
 
@@ -2636,7 +2822,7 @@ tvm::ffi::Bytes V6Launch(tvm::ffi::Bytes offsets, int64_t width, int64_t num_hea
                          (flags & kE2Force) != 0, route.kind == kE2Few, (flags & kSeqSlots) != 0);
   Vec<int32_t> words(5);
   if (EmitsFromPlan(choice, flags))
-    return E2EmitPlan(E, bt, choice, cu, sm_count, flags, words, 5, (flags & kE2Force) != 0);
+    return E2EmitPlan(P, E, bt, choice, cu, sm_count, flags, words, 5, (flags & kE2Force) != 0);
   AppendItems(choice, cu, sm_count, flags, words);
   tvm::ffi::Bytes alt;
   if (SlowGate(P, E, bt, flags, route, choice, words, 5, alt)) return alt;
@@ -2748,7 +2934,7 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
     Choice choice = Choose(P, bt, true, route.searched() ? &E : nullptr, (flags & kE2Force) != 0,
                            route.kind == kE2Few, (flags & kSeqSlots) != 0);
     if (EmitsFromPlan(choice, flags))
-      return E2EmitPlan(E, bt, choice, cu, sm_count, flags, words, 6, (flags & kE2Force) != 0);
+      return E2EmitPlan(P, E, bt, choice, cu, sm_count, flags, words, 6, (flags & kE2Force) != 0);
     AppendItems(choice, cu, sm_count, flags, words);
     tvm::ffi::Bytes alt;
     if (SlowGate(P, E, bt, flags, route, choice, words, 6, alt)) return alt;
@@ -2839,7 +3025,7 @@ tvm::ffi::Bytes V6HybridLaunch(tvm::ffi::Bytes offsets, int64_t width, int64_t n
     whole.e2 = E2FromPlan(wch, *whole.cand, whole.plan, whole.record_cuts, E,
                           (flags & kE2Force) != 0, route.kind == kE2Few, whole.e2pick);
   if (EmitsFromPlan(whole, flags))
-    return E2EmitPlan(E, bt, whole, cu, sm_count, flags, words, 6, (flags & kE2Force) != 0);
+    return E2EmitPlan(P, E, bt, whole, cu, sm_count, flags, words, 6, (flags & kE2Force) != 0);
   AppendItems(whole, cu, sm_count, flags, words);
   tvm::ffi::Bytes alt;
   if (SlowGate(P, E, bt, flags, route, whole, words, 6, alt)) return alt;
