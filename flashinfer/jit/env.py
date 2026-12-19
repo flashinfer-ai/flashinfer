@@ -242,6 +242,46 @@ def _check_jit_cache_provider_version(
         )
 
 
+def _stale_shim_fix_hint() -> str:
+    """Name installed providers that match this FlashInfer but sit behind a stale shim.
+
+    Reads distribution metadata only: nothing from the mismatched shim or the
+    providers is imported.
+    """
+    import importlib.metadata
+
+    try:
+        entry_points = importlib.metadata.entry_points(
+            group="flashinfer.jit_cache.providers"
+        )
+        matching = sorted(
+            {
+                (ep.dist.name, ep.dist.version)
+                for ep in entry_points
+                if ep.dist is not None
+                and (
+                    ep.dist.version == flashinfer_version
+                    or ep.dist.version.startswith(f"{flashinfer_version}+")
+                )
+            }
+        )
+    except Exception:
+        return ""
+    if not matching:
+        return ""
+    versions = sorted({version for _, version in matching})
+    names = ", ".join(f"{name} {version}" for name, version in matching)
+    if len(versions) != 1 or "+" not in versions[0]:
+        return f" Installed providers {names} match but are unused."
+    version = versions[0]
+    cuda = version.split("+", 1)[1]
+    return (
+        f" Installed providers {names} match but are unused. Fix: pip install "
+        f"'flashinfer-jit-cache=={version}' --index-url "
+        f"https://flashinfer.ai/whl/{cuda}"
+    )
+
+
 def _get_aot_providers() -> Tuple[AOTProvider, ...]:
     """Discover compatible AOT provider packages through the installed shim."""
     if not has_flashinfer_jit_cache():
@@ -258,8 +298,9 @@ def _get_aot_providers() -> Tuple[AOTProvider, ...]:
     except RuntimeError as error:
         logger.warning(
             "Ignoring incompatible flashinfer-jit-cache package (kernels will be "
-            "JIT-compiled instead): %s",
+            "JIT-compiled instead): %s%s",
             error,
+            _stale_shim_fix_hint(),
         )
         return ()
     providers = []
