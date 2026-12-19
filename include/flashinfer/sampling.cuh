@@ -746,11 +746,11 @@ struct LogitsArgMaxOp {
 
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
-          typename DType, typename IdType>
+          typename DType, typename IdType, bool RETURN_LOGPROB = false>
 __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLogitsKernel(
     DType* logits, IdType* output, IdType* indices, uint32_t d, uint64_t* seed_arr,
     uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, uint32_t seed_stride,
-    uint32_t offset_stride) {
+    uint32_t offset_stride, float* logprobs) {
   const uint32_t bx = blockIdx.x, tx = threadIdx.x;
 
   // Resolve seed/offset from tensor or scalar
@@ -765,6 +765,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
   extern __shared__ __align__(alignof(SharedMem)) uint8_t smem_sampling_logit[];
   auto& temp_storage = reinterpret_cast<SharedMem&>(smem_sampling_logit);
 
+  __shared__ float row_max;
+  float raw_max = -cuda::std::numeric_limits<float>::infinity();
   vec_t<DType, VEC_SIZE> logits_vec;
   Candidate max_data = {-cuda::std::numeric_limits<DType>::infinity(), 0};
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
@@ -782,12 +784,40 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
       const DType value = token_idx < d ? logits_vec[j] + gumbel_noise[j]
                                         : -cuda::std::numeric_limits<DType>::infinity();
       max_data = LogitsArgMaxOp()(max_data, Candidate{value, token_idx});
+      if constexpr (RETURN_LOGPROB) {
+        raw_max = max(raw_max, float(logits_vec[j]));
+      }
     }
   }
   max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
                  .Reduce(max_data, LogitsArgMaxOp());
   if (tx == 0) {
     output[bx] = max_data.index < d ? max_data.index : 0;
+  }
+  if constexpr (RETURN_LOGPROB) {
+    // Reuse reduction storage only after all threads finish the sample reduction.
+    // The maximum was accumulated alongside Gumbel sampling. A second read avoids
+    // keeping a vocabulary-sized distribution or long per-thread arrays alive.
+    __syncthreads();
+    using ScalarReduce = BlockReduce<float, BLOCK_THREADS, REDUCE_ALGORITHM>;
+    auto& scalar_storage =
+        reinterpret_cast<typename ScalarReduce::TempStorage&>(smem_sampling_logit);
+    float maximum = ScalarReduce(scalar_storage).Reduce(raw_max, MaxReduceOp());
+    if (tx == 0) row_max = maximum;
+    __syncthreads();
+    float sum = 0;
+    for (uint32_t base = tx * VEC_SIZE; base < d; base += BLOCK_THREADS * VEC_SIZE) {
+      vec_t<DType, VEC_SIZE> values;
+      values.cast_load(logits + row_idx * d + base);
+#pragma unroll
+      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+        sum += expf(float(values[j]) - row_max);
+      }
+    }
+    float total = ScalarReduce(scalar_storage).Sum(sum);
+    if (tx == 0) {
+      logprobs[bx] = float(logits[row_idx * d + output[bx]]) - row_max - logf(total);
+    }
   }
 }
 
@@ -1889,27 +1919,32 @@ cudaError_t OnlineSoftmax(DType* logits, DType* output, uint32_t batch_size, uin
 
 // RNG strides are 0 for broadcast tensors and 1 for per-output-row tensors.
 // Default to broadcast to preserve existing C++ callers.
-template <typename T, typename IdType>
+template <typename T, typename IdType, bool RETURN_LOGPROB = false>
 cudaError_t SamplingFromLogits(T* logits, IdType* output, IdType* indices, uint32_t batch_size,
                                uint32_t d, bool deterministic, uint64_t* seed_arr,
                                uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val,
                                cudaStream_t stream = 0, uint32_t seed_stride = 0,
-                               uint32_t offset_stride = 0) {
+                               uint32_t offset_stride = 0, float* logprobs = nullptr) {
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   auto compute_capacity = GetCudaComputeCapability();
   DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
     dim3 nblks(batch_size);
     dim3 nthrs(BLOCK_THREADS);
-    void* args[] = {&logits,   &output,     &indices,    &d,           &seed_arr,
-                    &seed_val, &offset_arr, &offset_val, &seed_stride, &offset_stride};
-    const uint32_t smem_size = sizeof(
+    void* args[] = {&logits,      &output,        &indices,    &d,
+                    &seed_arr,    &seed_val,      &offset_arr, &offset_val,
+                    &seed_stride, &offset_stride, &logprobs};
+    constexpr uint32_t candidate_bytes = sizeof(
         typename BlockReduce<DataAndIndex<T, uint32_t>, BLOCK_THREADS, REDUCE_ALGO>::TempStorage);
+    constexpr uint32_t scalar_bytes =
+        sizeof(typename BlockReduce<float, BLOCK_THREADS, REDUCE_ALGO>::TempStorage);
+    const uint32_t smem_size =
+        RETURN_LOGPROB ? std::max(candidate_bytes, scalar_bytes) : candidate_bytes;
 
     DISPATCH_ALIGNED_VEC_SIZE(
         vec_size, VEC_SIZE, {DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
           auto kernel = SamplingFromLogitsKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE,
-                                                 DETERMINISTIC, T, IdType>;
+                                                 DETERMINISTIC, T, IdType, RETURN_LOGPROB>;
           FLASHINFER_CUDA_CALL(
               cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
         })});
