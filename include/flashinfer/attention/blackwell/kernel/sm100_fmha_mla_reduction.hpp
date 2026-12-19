@@ -84,7 +84,7 @@ struct Sm100FmhaMlaReductionKernel {
 
   static bool can_implement(Arguments const& args) {
     if (args.num_batches <= 0) return false;
-    if (args.split_kv <= 0) return false;
+    if (args.split_kv <= 0 || args.split_kv > kMaxSplits) return false;
     return true;
   }
 
