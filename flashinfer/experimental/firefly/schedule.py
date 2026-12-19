@@ -493,18 +493,25 @@ class Rules:
     def down_w256(self, m, topk, i, total_experts, fused):
         """Long batches, the unfused down GEMM as weight-major variable-N CTA pairs (``GroupedGemm(w256=True)``: MMAs of
         256 weight rows x the live rows of an expert's two 128-row blocks rounded up to 16, the intermediate's rows
-        read by row, scalar BF16 stores into the routed rows; over the pair table where the rows are padded to 128,
-        the 256-row pairs directly where the gate/up pairs padded them to 256): at K = I >= DOWN_W256_K, a multiple of
-        256, and expected rows padded to 256 at most W256_PAIR_PAD times those padded to 128 (from 128 routes per
-        expert), also by die. In place of the 1-CTA, the weight-major and the token-major pair down GEMMs, the whole
-        call 0.96-1.01x the time in short bursts and 0.94-1.01x at the power limit on the six shapes it applies to
-        (ordinary weights, per-token and per-tensor input; Nemotron 3 Ultra at M = 6144, about 264 routes per expert
-        and a nearly empty last pair, 1.01x at the power limit), by die over the split layout 0.96-1.02x / 0.94-1.00x
-        (DeepSeek V3 at M = 10240: 1.02x in short bursts, 0.99x at the power limit). Below 128 routes per expert
-        (one 128-row block per expert, so a pair rarely holds two) 0.97-1.02x / 0.98-1.02x, the slowest at I >= 4096;
-        at I = 512-768 (the K loop two or three stages long) up to 5% slower. With the fused finalize the weight-major
-        tile's rows would each need a transpose through shared memory and their own bulk reduction: 1.4-1.6x the time
-        of the token-major down GEMM, so not then."""
+        read by row, scalar BF16 stores into the routed rows; the 256-row pairs directly where the gate/up ran as CTA
+        pairs, token-major or w256, and padded the rows to 256; over ScatterChunks' pair table where a 1-CTA gate/up
+        padded them to 128): at K = I >= DOWN_W256_K, a multiple of 256, and expected rows padded to 256 at most
+        W256_PAIR_PAD times those padded to 128 (from 128 routes per expert), also by die.
+
+        Whole calls in place of the 1-CTA, the weight-major and the token-major pair down GEMMs, the time ratio in
+        short bursts / at the power limit:
+        - acceptance, every cell the rule changes (six shapes): ordinary weights 0.96-1.01x / 0.94-1.02x with
+          per-token input (43 cells) and 0.96-1.00x / 0.96-0.99x with per-tensor input (13 cells); by die over the
+          split layout 0.96-1.01x / 0.94-1.00x (13 cells, per-token);
+        - retests: Nemotron 3 Ultra at M = 6144 (about 264 routes per expert, the last pair nearly empty) 1.01x at the
+          power limit on three GPUs, level in short bursts; Muse-Spark at M = 8192 (256 routes per expert) at the
+          power limit 0.99-1.02x over five runs on one GPU model, faster on two others with their own routing;
+        - prototype: DeepSeek V3 at M = 10240 by die over the split layout with per-tensor input 1.02x / 0.99x; below
+          128 routes per expert (one 128-row block per expert, so a pair rarely holds two) 0.97-1.02x / 0.98-1.02x,
+          the slowest at I >= 4096; at I = 512-768 (the K loop two or three stages long) up to 5% slower, the down
+          GEMM alone 7-16%.
+        With the fused finalize the weight-major tile's rows would each need a transpose through shared memory and
+        their own bulk reduction (prototype: 1.4-1.6x the time of the token-major down GEMM), so not then."""
         return (
             not fused
             and i >= DOWN_W256_K
