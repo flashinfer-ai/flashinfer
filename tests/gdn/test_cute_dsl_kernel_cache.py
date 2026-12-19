@@ -202,7 +202,6 @@ PREFILL_BASELINE = {
     "initial_state_inner_strides": None,
     "output_state_inner_strides": None,
     "state_stride_divisibility": 1,
-    "num_sm": 148,
 }
 
 # In-process cache tuples as built at each gdn_decode_bf16_state call site.
@@ -457,7 +456,6 @@ def test_mtp_name_varies_with_every_argument(param, alternate):
         ("initial_state_inner_strides", (16384, 128, 1)),
         ("output_state_inner_strides", (16384, 128, 1)),
         ("state_stride_divisibility", 128),
-        ("num_sm", 132),
         ("target_key", (0, "sm90a")),
         ("kernel_variant", "sm107"),
     ],
