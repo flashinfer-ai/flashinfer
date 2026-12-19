@@ -3206,7 +3206,9 @@ def mxfp8_pair_to_bf16x2_sm120(
     bytes: byte * 0x00800080, with 0x00 -> 0x00400040 (2**-127) and
     0xFF -> 0x7FFF7FFF (NaN). In a vLLM serving workload on RTX 5090 the cvt
     sometimes returned a wrong factor in a few lanes for a whole CTA, which
-    gave wrong columns from the A16 split-K GEMM.
+    gave wrong columns from the A16 split-K GEMM
+    (https://github.com/vllm-project/vllm/issues/75335). The cause is not
+    known, so keep this until the cvt is shown to be safe here.
     """
     return Uint32(
         llvm.inline_asm(
