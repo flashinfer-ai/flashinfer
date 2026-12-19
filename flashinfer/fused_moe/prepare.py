@@ -507,8 +507,9 @@ def prepare_trtllm_fp4_weights(
     dict
         Keys expected by ``TrtllmFp4RoutedRunner.pack_inputs``: ``gemm1_weights``,
         ``gemm1_weights_scale``, ``gemm2_weights``, ``gemm2_weights_scale``,
-        ``output1_scale_scalar``, ``output1_scale_gate_scalar``,
-        ``output2_scale_scalar``, and, for NVFP4 only, ``gemm1_alpha``.
+        and, for NVFP4 only, ``output1_scale_scalar``,
+        ``output1_scale_gate_scalar``, ``output2_scale_scalar`` and
+        ``gemm1_alpha``.
     """
     from ..fp4_quantization import fp4_quantize
     from ..quantization.fp4_quantization import block_scale_interleave
@@ -657,10 +658,12 @@ def prepare_trtllm_fp4_weights(
         "gemm1_weights_scale": gemm1_scale,
         "gemm2_weights": torch.stack(g2_w_sh),
         "gemm2_weights_scale": gemm2_scale,
-        "output1_scale_scalar": ones,
-        "output1_scale_gate_scalar": ones,
-        "output2_scale_scalar": ones,
     }
+    if not is_mxfp4:
+        # The MXFP4 GEMMs do not apply the per-expert output scalars and refuse them.
+        result["output1_scale_scalar"] = ones
+        result["output1_scale_gate_scalar"] = ones
+        result["output2_scale_scalar"] = ones
     from .api import SwiGLUStep
 
     if not is_mxfp4 and activation.is_gated and not isinstance(activation, SwiGLUStep):

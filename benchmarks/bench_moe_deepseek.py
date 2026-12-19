@@ -1160,9 +1160,10 @@ def bench_trtllm(
                 gemm1_beta=None,
                 gemm1_clamp_limit=None,
                 gemm2_bias=None,
-                output1_scale_scalar=weights["output1_scale_scalar"],
-                output1_scale_gate_scalar=weights["output1_scale_gate_scalar"],
-                output2_scale_scalar=weights["output2_scale_scalar"],
+                # The MXFP4 GEMMs take no per-expert output scalars.
+                output1_scale_scalar=None,
+                output1_scale_gate_scalar=None,
+                output2_scale_scalar=None,
                 hidden_states_scale_layout=SfLayout.layout_linear,
             )
         else:

@@ -178,6 +178,9 @@ def _run_trtllm_gen_routed_fused_moe_case(
         [hidden_states_global_scale * w2_global_scale] * num_experts, device=device
     )
 
+    if quant_mode != "NvFP4xNvFP4":
+        # The MXFP4 GEMMs take no per-expert output scalars.
+        output1_scale_scalar = output1_scale_gate_scalar = output2_scale_scalar = None
     reference_output = trtllm_fp4_block_scale_moe(
         routing_logits,
         None,  # routing_bias

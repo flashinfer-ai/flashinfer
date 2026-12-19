@@ -72,7 +72,12 @@ def test_staged_fp4_routing_outputs(
         )
     # Routing-only callers may omit weights; GEMM buffers are still returned.
     args.extend([None, None, None, None])
-    scale = torch.ones(num_experts, dtype=torch.float32, device=device)
+    # The MXFP4 calls take no per-expert output scalars.
+    scale = (
+        torch.ones(num_experts, dtype=torch.float32, device=device)
+        if is_nvfp4
+        else None
+    )
     args.extend(
         [
             scale,

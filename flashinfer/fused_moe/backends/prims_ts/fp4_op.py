@@ -213,9 +213,9 @@ def _fp4_moe_setup(
     gemm1_clamp_limit: Optional[torch.Tensor],
     gemm2_weights: Union[torch.Tensor, Sequence[torch.Tensor]],
     gemm2_weights_scale: Union[torch.Tensor, Sequence[torch.Tensor]],
-    output1_scale_scalar: torch.Tensor,
-    output1_scale_gate_scalar: torch.Tensor,
-    output2_scale_scalar: torch.Tensor,
+    output1_scale_scalar: Optional[torch.Tensor],
+    output1_scale_gate_scalar: Optional[torch.Tensor],
+    output2_scale_scalar: Optional[torch.Tensor],
     num_experts: int,
     top_k: int,
     n_group: Optional[int],
@@ -457,9 +457,9 @@ def prims_ts_fp4_block_scale_moe(
     gemm2_weights: torch.Tensor,
     gemm2_weights_scale: torch.Tensor,
     gemm2_bias: Optional[torch.Tensor],
-    output1_scale_scalar: torch.Tensor,
-    output1_scale_gate_scalar: torch.Tensor,
-    output2_scale_scalar: torch.Tensor,
+    output1_scale_scalar: Optional[torch.Tensor],
+    output1_scale_gate_scalar: Optional[torch.Tensor],
+    output2_scale_scalar: Optional[torch.Tensor],
     num_experts: int,
     top_k: int,
     n_group: Optional[int],
@@ -521,12 +521,15 @@ def prims_ts_fp4_block_scale_moe(
         FC2 block scales.
     gemm2_bias : Optional[torch.Tensor]
         Optional FC2 bias.
-    output1_scale_scalar : torch.Tensor
+    output1_scale_scalar : Optional[torch.Tensor]
         Per-expert FC1 output scale.
-    output1_scale_gate_scalar : torch.Tensor
+    output1_scale_gate_scalar : Optional[torch.Tensor]
         Per-expert FC1 gate scale.
-    output2_scale_scalar : torch.Tensor
-        Per-expert FC2 output scale.
+    output2_scale_scalar : Optional[torch.Tensor]
+        Per-expert FC2 output scale. The three scalars are required with NVFP4
+        activations. With MXFP4 weights (MXFP8 or BF16 activations) the GEMMs
+        do not apply them, so they must be ``None`` (``RuntimeError``
+        otherwise).
     num_experts : int
         Total number of experts.
     top_k : int
@@ -710,9 +713,9 @@ def prims_ts_fp4_block_scale_moe_partitioned(
     gemm1_weights_scale: Sequence[torch.Tensor],
     gemm2_weights: Sequence[torch.Tensor],
     gemm2_weights_scale: Sequence[torch.Tensor],
-    output1_scale_scalar: torch.Tensor,
-    output1_scale_gate_scalar: torch.Tensor,
-    output2_scale_scalar: torch.Tensor,
+    output1_scale_scalar: Optional[torch.Tensor],
+    output1_scale_gate_scalar: Optional[torch.Tensor],
+    output2_scale_scalar: Optional[torch.Tensor],
     num_experts: int,
     top_k: int,
     n_group: Optional[int],
@@ -772,12 +775,15 @@ def prims_ts_fp4_block_scale_moe_partitioned(
         Two packed FP4 FC2 shards.
     gemm2_weights_scale : Sequence[torch.Tensor]
         Two FC2 block-scale shards.
-    output1_scale_scalar : torch.Tensor
+    output1_scale_scalar : Optional[torch.Tensor]
         Per-expert FC1 output scale.
-    output1_scale_gate_scalar : torch.Tensor
+    output1_scale_gate_scalar : Optional[torch.Tensor]
         Per-expert FC1 gate scale.
-    output2_scale_scalar : torch.Tensor
-        Per-expert FC2 output scale.
+    output2_scale_scalar : Optional[torch.Tensor]
+        Per-expert FC2 output scale. The three scalars are required with NVFP4
+        activations. With MXFP4 weights (MXFP8 or BF16 activations) the GEMMs
+        do not apply them, so they must be ``None`` (``RuntimeError``
+        otherwise).
     num_experts : int
         Total number of experts.
     top_k : int
@@ -920,9 +926,9 @@ def _fake_prims_ts_fp4_block_scale_moe(
     gemm2_weights: torch.Tensor,
     gemm2_weights_scale: torch.Tensor,
     gemm2_bias: Optional[torch.Tensor],
-    output1_scale_scalar: torch.Tensor,
-    output1_scale_gate_scalar: torch.Tensor,
-    output2_scale_scalar: torch.Tensor,
+    output1_scale_scalar: Optional[torch.Tensor],
+    output1_scale_gate_scalar: Optional[torch.Tensor],
+    output2_scale_scalar: Optional[torch.Tensor],
     num_experts: int,
     top_k: int,
     n_group: Optional[int],
@@ -1082,7 +1088,10 @@ def prims_ts_fp4_block_scale_routed_moe(
     output1_scale_gate_scalar : Optional[torch.Tensor]
         Per-expert FC1 gate scale.
     output2_scale_scalar : Optional[torch.Tensor]
-        Per-expert FC2 output scale.
+        Per-expert FC2 output scale. The three scalars are required with NVFP4
+        activations. With MXFP4 weights (MXFP8 or BF16 activations) the GEMMs
+        do not apply them, so they must be ``None`` (``RuntimeError``
+        otherwise).
     num_experts : int
         Total number of experts.
     top_k : int
@@ -1271,6 +1280,8 @@ def prims_ts_fp4_block_scale_moe_routing_tile_n(
     )
     # Checked only for presence before the tactic is chosen; nothing launches.
     present = torch.empty(0, device=topk_ids.device)
+    # The MXFP4 calls take no per-expert output scalars.
+    output_scale = present if hidden_states.dtype == torch.uint8 else None
     # The partitioned call raises NotImplementedError for these configs.
     if shards and (
         per_token_scale is not None
@@ -1293,9 +1304,9 @@ def prims_ts_fp4_block_scale_moe_routing_tile_n(
         gemm1_clamp_limit=gemm1_clamp_limit,
         gemm2_weights=gemm2_weights,
         gemm2_weights_scale=(present, present) if shards else present,
-        output1_scale_scalar=present,
-        output1_scale_gate_scalar=present,
-        output2_scale_scalar=present,
+        output1_scale_scalar=output_scale,
+        output1_scale_gate_scalar=output_scale,
+        output2_scale_scalar=output_scale,
         num_experts=num_experts,
         top_k=top_k,
         n_group=None,
