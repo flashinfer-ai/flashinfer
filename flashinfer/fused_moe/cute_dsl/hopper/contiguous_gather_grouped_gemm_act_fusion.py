@@ -1139,6 +1139,7 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
         m: cutlass.Int64,
         n: cutlass.Int64,
         k: cutlass.Int64,
+        a_row_stride: cutlass.Int64,
         l: cutlass.Int64,  # noqa: E741
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
@@ -1153,7 +1154,10 @@ class Sm90ContiguousGatherGroupedGemmActFusionKernel:
         """
         num_tiles = m // self.tile_shape_mnk[0]
         a = cute.make_tensor(
-            a_ptr, layout=cute.make_ordered_layout((orig_m, k, 1), order=(1, 0, 2))
+            a_ptr,
+            layout=cute.make_layout(
+                (orig_m, k, 1), stride=(cute.assume(a_row_stride, divby=8), 1, 0)
+            ),
         )
         b = cute.make_tensor(
             b_ptr, layout=cute.make_ordered_layout((n, k, l), order=(1, 0, 2))
