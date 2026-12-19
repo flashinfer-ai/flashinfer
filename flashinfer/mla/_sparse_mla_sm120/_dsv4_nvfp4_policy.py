@@ -307,6 +307,7 @@ def plan_nvfp4_sparse_mla_sm120(
     has_attn_sink: bool = False,
     page_stride_bytes: Optional[int] = None,
     extra_page_stride_bytes: Optional[int] = None,
+    read_only: bool = False,
 ) -> Optional[NVFP4PlannedCall]:
     """Select independently calibrated NVFP4 prefill/decode execution.
 
@@ -351,7 +352,7 @@ def plan_nvfp4_sparse_mla_sm120(
     with _cpb._store_lock:
         profile = _cpb.get_profile(key, device) if canonical else None
         scope_epoch = _cpb._constants_version
-    if canonical and decode_ok and profile is None:
+    if not read_only and canonical and decode_ok and profile is None:
         _maybe_calibrate(
             device=device,
             key=key,
@@ -369,7 +370,8 @@ def plan_nvfp4_sparse_mla_sm120(
             scope_epoch = _cpb._constants_version
 
     if (
-        canonical
+        not read_only
+        and canonical
         and profile is not None
         and decode_ok
         and str(num_tokens) not in profile["buckets"]
@@ -410,18 +412,7 @@ def plan_nvfp4_sparse_mla_sm120(
         if profile is None or num_tokens > _DECODE_MAX_TOKENS
         else _cpb._profile_bucket(profile, num_tokens)
     )
-    memo_key = (
-        scope_epoch,
-        key,
-        num_tokens,
-        _cpb._device_key(device),
-    )
-    global _plan_epoch
-    if _plan_epoch != _cpb._constants_version:
-        _plan_memo.clear()
-        _plan_epoch = _cpb._constants_version
-    variant = _plan_memo.get(memo_key)
-    if variant is None:
+    if read_only:
         variant = _select_calibrated_variant(
             decode_eligible=decode_ok,
             decode_variant=NVFP4KernelVariant.DECODE_SPLITK,
@@ -436,7 +427,35 @@ def plan_nvfp4_sparse_mla_sm120(
         )
         if variant is None:
             return None
-        _plan_memo[memo_key] = variant
+    else:
+        memo_key = (
+            scope_epoch,
+            key,
+            num_tokens,
+            _cpb._device_key(device),
+            canonical,
+        )
+        global _plan_epoch
+        if _plan_epoch != _cpb._constants_version:
+            _plan_memo.clear()
+            _plan_epoch = _cpb._constants_version
+        variant = _plan_memo.get(memo_key)
+        if variant is None:
+            variant = _select_calibrated_variant(
+                decode_eligible=decode_ok,
+                decode_variant=NVFP4KernelVariant.DECODE_SPLITK,
+                prefill_variant=(
+                    NVFP4KernelVariant.PREFILL_STREAMING if prefill_ok else None
+                ),
+                decode_preferred=(
+                    None
+                    if bucket is None
+                    else bucket["variant"] == NVFP4KernelVariant.DECODE_SPLITK.value
+                ),
+            )
+            if variant is None:
+                return None
+            _plan_memo[memo_key] = variant
 
     if variant is NVFP4KernelVariant.PREFILL_STREAMING:
         return NVFP4PlannedCall(variant, 0)
