@@ -73,6 +73,7 @@ from .utils import (
     _check_cached_qkv_data_type,
     _check_kv_layout,
     _check_pos_encoding_mode,
+    _check_pos_encoding_mode_supported,
     _check_trtllm_gen_fmha_io,
     _check_workspace_buffer_alignment,
     check_shape_dtype_device,
@@ -1816,6 +1817,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._requested_backend = backend
         self._cudnn_auto = False
         self._cudnn_auto_frozen: Optional[bool] = None
+        self._cuda_graph_backend: Optional[str] = None
 
         self._cute_dsl_wrapper = None
         if backend == "cute-dsl":
@@ -1904,6 +1906,35 @@ class BatchDecodeWithPagedKVCacheWrapper:
             # then splits KV, which widens the single-token d256 band.
             replay_hint=self.is_cuda_graph_enabled,
         )
+
+    def _resolve_tensor_core_backend(
+        self,
+        q_data_type: torch.dtype,
+        kv_data_type: torch.dtype,
+        head_dim: int,
+        pos_encoding_mode: str,
+        use_token_head_sf: bool = False,
+    ) -> str:
+        backend = self._requested_backend
+        if use_token_head_sf and backend == "auto":
+            return "fa2"
+        if backend == "auto":
+            if {
+                torch.float8_e4m3fn,
+                torch.float8_e5m2,
+            } & {q_data_type, kv_data_type}:
+                return determine_attention_backend(
+                    self.device,
+                    PosEncodingMode[pos_encoding_mode].value,
+                    False,  # use_fp16_qk_reductions
+                    False,  # use_custom_mask
+                    q_data_type,
+                    kv_data_type,
+                    head_dim_qk=head_dim,
+                    head_dim_vo=head_dim,
+                )
+            return "fa2"
+        return backend
 
     @property
     def resolved_backend(self) -> str:
@@ -2109,7 +2140,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         )
         user_block_tables = block_tables is not None
         del block_tables, rope_scale, rope_theta, sm_scale
-        backend = self._backend
+        backend = self._requested_backend
         batch_size = len(last_page_len)
         if logits_soft_cap is None:
             logits_soft_cap = 0.0
@@ -2237,26 +2268,20 @@ class BatchDecodeWithPagedKVCacheWrapper:
             if self._jit_module is not None:
                 module = self._jit_module
             else:
-                if backend == "auto":
-                    if {
-                        torch.float8_e4m3fn,
-                        torch.float8_e5m2,
-                    } & {q_data_type, kv_data_type}:
-                        backend = determine_attention_backend(
-                            self.device,
-                            PosEncodingMode[pos_encoding_mode].value,
-                            False,  # use_fp16_qk_reductions
-                            False,  # use_custom_mask
-                            q_data_type,
-                            kv_data_type,
-                        )
-                    else:
-                        backend = "fa2"
+                backend = self._resolve_tensor_core_backend(
+                    q_data_type,
+                    kv_data_type,
+                    head_dim,
+                    pos_encoding_mode,
+                )
                 if q_len_per_req > 1 and backend == "fa3":
                     raise NotImplementedError(
                         "q_len_per_req > 1 is currently only supported on the "
                         "fa2 tensor-core backend."
                     )
+                _check_pos_encoding_mode_supported(
+                    backend, pos_encoding_mode, "decode", ("fa3",)
+                )
                 module = get_batch_prefill_module(
                     backend,
                     q_data_type,
@@ -2646,6 +2671,18 @@ class BatchDecodeWithPagedKVCacheWrapper:
         _check_workspace_buffer_alignment(
             self._int_workspace_buffer, "int_workspace_buffer"
         )
+        if self._batch_invariant is None:
+            _check_pos_encoding_mode(pos_encoding_mode)
+            if self._jit_module is None and (
+                self._requested_backend == "trtllm-gen"
+                or (self.use_tensor_cores and self._requested_backend == "fa3")
+            ):
+                _check_pos_encoding_mode_supported(
+                    self._requested_backend,
+                    pos_encoding_mode,
+                    "decode",
+                    ("trtllm-gen", "fa3"),
+                )
         self._workspace_size = (
             self._float_workspace_buffer.numel()
             * self._float_workspace_buffer.element_size()
@@ -2852,6 +2889,39 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     "(use_tensor_cores=True or the trtllm-gen/cute-dsl/cudnn backend)."
                 )
             qo_indptr_host = qo_indptr_host * q_len_per_req
+        tensor_core_backend: Optional[str] = None
+        if (
+            self.use_tensor_cores
+            and self._jit_module is None
+            and not self._uses_cudnn
+            and self._requested_backend not in ("cutile", "cute-dsl", "trtllm-gen")
+        ):
+            tensor_core_backend = self._resolve_tensor_core_backend(
+                q_data_type,
+                kv_data_type,
+                head_dim,
+                pos_encoding_mode,
+                use_token_head_sf,
+            )
+            if self.is_cuda_graph_enabled:
+                frozen_tc_backend = getattr(self, "_cuda_graph_backend", None)
+                if (
+                    frozen_tc_backend is not None
+                    and tensor_core_backend != frozen_tc_backend
+                ):
+                    raise ValueError(
+                        f"CUDA graph backend {frozen_tc_backend!r} cannot serve "
+                        f"these inputs (resolved to {tensor_core_backend!r}); "
+                        "create a new wrapper for a different backend."
+                    )
+            if q_len_per_req > 1 and tensor_core_backend == "fa3":
+                raise NotImplementedError(
+                    "q_len_per_req > 1 is currently only supported on the "
+                    "fa2 tensor-core backend."
+                )
+            _check_pos_encoding_mode_supported(
+                tensor_core_backend, pos_encoding_mode, "decode", ("trtllm-gen", "fa3")
+            )
         if self.is_cuda_graph_enabled:
             frozen_q_len = getattr(self, "_q_len_per_req", None)
             if frozen_q_len is not None and frozen_q_len != q_len_per_req:
@@ -2881,10 +2951,12 @@ class BatchDecodeWithPagedKVCacheWrapper:
             if (
                 self.use_tensor_cores
                 and q_len_per_req > 1
-                and self._backend in ("auto", "fa2")
+                and (
+                    tensor_core_backend == "fa2"
+                    if tensor_core_backend is not None
+                    else self._backend in ("auto", "fa2")
+                )
             ):
-                # "auto" is unresolved here; its fa3 resolution is rejected
-                # later in plan()
                 self._qo_indptr_buf.copy_(qo_indptr_host, non_blocking=non_blocking)
         else:
             self._paged_kv_indptr_buf = indptr.to(
@@ -2919,7 +2991,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
 
         use_xqa_mtp_decode = _is_xqa_mtp_decode_supported(
             self.device,
-            self._backend,
+            self._requested_backend,
             self.use_tensor_cores,
             q_len_per_req,
             q_data_type,
@@ -3142,6 +3214,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 non_blocking=non_blocking,
             )
         elif self._backend == "trtllm-gen":
+            _check_pos_encoding_mode_supported(
+                self._backend, pos_encoding_mode, "decode", ("trtllm-gen", "fa3")
+            )
             assert logits_soft_cap == 0.0
             self._max_kv_len = kv_lens_arr_host.max().item()
             # Allocated once per plan and reused across run() launches. The
@@ -3185,30 +3260,10 @@ class BatchDecodeWithPagedKVCacheWrapper:
             if self._jit_module is not None:
                 self._cached_module = self._jit_module
             else:
-                if self._backend == "auto":
-                    if {
-                        torch.float8_e4m3fn,
-                        torch.float8_e5m2,
-                    } & {q_data_type, kv_data_type}:
-                        self._backend = determine_attention_backend(
-                            self.device,
-                            PosEncodingMode[pos_encoding_mode].value,
-                            False,  # use_fp16_qk_reductions
-                            False,  # use_custom_mask
-                            q_data_type,
-                            kv_data_type,
-                            head_dim_qk=head_dim,
-                            head_dim_vo=head_dim,
-                        )
-                    else:
-                        self._backend = "fa2"
-                if q_len_per_req > 1 and self._backend == "fa3":
-                    raise NotImplementedError(
-                        "q_len_per_req > 1 is currently only supported on the "
-                        "fa2 tensor-core backend."
-                    )
+                assert tensor_core_backend is not None
+                backend = tensor_core_backend
                 if (
-                    self._backend == "fa2"
+                    backend == "fa2"
                     and q_data_type == torch.float8_e4m3fn
                     and not (
                         get_compute_capability(self.device) == (12, 0)
@@ -3227,6 +3282,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                         "output, head_dim 256, no RoPE or soft cap, and 1, 2, 4 or 8 "
                         "query heads per KV head."
                     )
+                self._backend = backend
                 self._cached_module = get_batch_prefill_module(
                     self._backend,
                     q_data_type,
@@ -3316,6 +3372,15 @@ class BatchDecodeWithPagedKVCacheWrapper:
     def _freeze_auto_route(self) -> None:
         if self.is_cuda_graph_enabled and self._cudnn_auto_frozen is None:
             self._cudnn_auto_frozen = self._cudnn_auto
+        if (
+            self.is_cuda_graph_enabled
+            and self._requested_backend == "auto"
+            and not self._uses_cudnn
+            and self.use_tensor_cores
+            and getattr(self, "_cuda_graph_backend", None) is None
+            and self._backend in ("fa2", "fa3")
+        ):
+            self._cuda_graph_backend = self._backend
 
     def _check_cudnn_plan(
         self,
@@ -6297,6 +6362,14 @@ def fast_decode_plan(
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
             q_len_per_req=q_len_per_req,
+        )
+    _check_pos_encoding_mode(pos_encoding_mode)
+    if getattr(self, "_jit_module", None) is None and (
+        getattr(self, "_backend", None) == "trtllm-gen"
+        or (self.use_tensor_cores and getattr(self, "_backend", None) == "fa3")
+    ):
+        _check_pos_encoding_mode_supported(
+            self._backend, pos_encoding_mode, "decode", ("trtllm-gen", "fa3")
         )
     if disable_split_kv and not self.use_tensor_cores:
         raise ValueError(
