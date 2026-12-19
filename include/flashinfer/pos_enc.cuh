@@ -1965,14 +1965,14 @@ cudaError_t BatchQKApplyRotaryInPlace(DType* __restrict__ q, DType* __restrict__
 
 inline void ValidateLlama31RopeFactors(float rope_scale, float rope_theta, float low_freq_factor,
                                        float high_freq_factor, float old_context_length) {
-  if (!std::isfinite(rope_scale) || rope_scale <= 0.0f) {
+  if (!std::isfinite(rope_scale) || rope_scale <= 0.0f || !std::isfinite(1.0f / rope_scale)) {
     std::ostringstream err_msg;
-    err_msg << "rope_scale (" << rope_scale << ") must be finite and > 0";
+    err_msg << "rope_scale (" << rope_scale << ") must be finite, > 0, and have a finite reciprocal";
     FLASHINFER_ERROR(err_msg.str());
   }
-  if (!std::isfinite(rope_theta) || rope_theta <= 0.0f) {
+  if (!std::isfinite(rope_theta) || rope_theta <= 0.0f || !std::isfinite(1.0f / rope_theta)) {
     std::ostringstream err_msg;
-    err_msg << "rope_theta (" << rope_theta << ") must be finite and > 0";
+    err_msg << "rope_theta (" << rope_theta << ") must be finite, > 0, and have a finite reciprocal";
     FLASHINFER_ERROR(err_msg.str());
   }
   if (!std::isfinite(low_freq_factor) || low_freq_factor <= 0.0f) {
@@ -1989,6 +1989,15 @@ inline void ValidateLlama31RopeFactors(float rope_scale, float rope_theta, float
   if (!std::isfinite(old_context_length) || old_context_length <= 0.0f) {
     std::ostringstream err_msg;
     err_msg << "old_context_length (" << old_context_length << ") must be finite and > 0";
+    FLASHINFER_ERROR(err_msg.str());
+  }
+  float smooth_a = old_context_length / (2 * M_PI * high_freq_factor - 2 * M_PI * low_freq_factor);
+  float smooth_b = -1.0f / (high_freq_factor / low_freq_factor - 1.0f);
+  if (!std::isfinite(smooth_a) || !std::isfinite(smooth_b)) {
+    std::ostringstream err_msg;
+    err_msg << "Llama 3.1 RoPE smoothing parameters overflowed float "
+            << "(low_freq_factor=" << low_freq_factor << ", high_freq_factor=" << high_freq_factor
+            << ", old_context_length=" << old_context_length << ")";
     FLASHINFER_ERROR(err_msg.str());
   }
 }

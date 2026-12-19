@@ -2399,6 +2399,16 @@ def test_rope_rotary_dim_exceeds_smaller_qk_head_raises(function, uses_pos_ids):
         ({"low_freq_factor": 4.0, "high_freq_factor": 1.0}, "high_freq_factor"),
         ({"old_context_len": 0}, "old_context_length"),
         ({"low_freq_factor": float("nan")}, "low_freq_factor"),
+        ({"rope_scale": 1e-40}, "rope_scale"),
+        ({"rope_theta": 1e-40}, "rope_theta"),
+        (
+            {
+                "low_freq_factor": 1.0,
+                "high_freq_factor": 1.0 + 1e-7,
+                "old_context_len": 1e35,
+            },
+            "smoothing",
+        ),
     ],
 )
 @pytest.mark.parametrize("use_pos_ids", [False, True])
