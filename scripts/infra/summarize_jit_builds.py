@@ -2,7 +2,7 @@
 """
 Summarize the JIT build timing log written via FLASHINFER_JIT_BUILD_LOG.
 
-Each line of the log is one JitSpec build (see ``_record_jit_build`` in
+Only JitSpec builds count towards compilation time (see ``_record_jit_build`` in
 flashinfer/jit/core.py). Builds shorter than ``--min-seconds`` are counted as
 up to date (an nvcc module whose ninja build had nothing to do, or a trivial
 compile) and left out of the totals.
@@ -23,9 +23,21 @@ def load_records(path: Path) -> list:
     with open(path) as f:
         for line in f:
             try:
-                records.append(json.loads(line))
+                record = json.loads(line)
             except json.JSONDecodeError:
-                continue  # a process killed mid-write leaves a partial line
+                # A short append can leave a prefix without its newline. The
+                # writer emits flat objects with "event" first, so try only
+                # the last record boundary, never arbitrary braces in names.
+                start = line.rfind('{"event":', 1)
+                if start < 0:
+                    continue
+                try:
+                    record = json.loads(line[start:])
+                except json.JSONDecodeError:
+                    continue
+            # Logs written before timing events were added contain only builds.
+            if record.get("event", "build") == "build":
+                records.append(record)
     return records
 
 

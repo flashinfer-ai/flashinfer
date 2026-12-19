@@ -31,7 +31,7 @@ import filelock
 if TYPE_CHECKING:
     import requests  # type: ignore[import-untyped]
 
-from .core import logger
+from .core import _record_jit_event, logger
 from .env import FLASHINFER_CUBIN_DIR
 
 # This is the storage path for the cubins, it can be replaced
@@ -126,17 +126,23 @@ def download_file(
     lock_path = f"{destination}.lock"  # Lock file path
     lock = filelock.FileLock(lock_path, timeout=lock_timeout)
 
+    deferred_event: tuple[str, str, float, dict[str, int]] | None = None
     try:
         with lock:
             logger.info(f"Acquired lock for {destination}")
 
             # Another worker may have populated the cache while we waited.
             # Preserve that file's identity for readers such as the compiler.
-            if (
-                expected_sha256 is not None
-                and load_cubin(destination, expected_sha256) is not None
-            ):
-                return True
+            if expected_sha256 is not None:
+                started = time.perf_counter()
+                if _read_cubin(destination, expected_sha256) is not None:
+                    deferred_event = (
+                        "cubin_load",
+                        os.path.basename(destination),
+                        time.perf_counter() - started,
+                        {},
+                    )
+                    return True
 
             temp_path = f"{destination}.{uuid.uuid4().hex}.tmp"
 
@@ -155,6 +161,7 @@ def download_file(
                         os.remove(temp_path)
 
             # Handle URL downloads with exponential backoff
+            started = time.perf_counter()
             for attempt in range(retries):
                 try:
                     response = session.get(source, timeout=timeout)
@@ -166,6 +173,12 @@ def download_file(
                     # Atomic rename to prevent readers from seeing partial writes
                     os.replace(temp_path, destination)
 
+                    deferred_event = (
+                        "cubin_download",
+                        os.path.basename(destination),
+                        time.perf_counter() - started,
+                        {"bytes": len(response.content)},
+                    )
                     logger.info(
                         f"File downloaded successfully: {source} -> {destination}"
                     )
@@ -199,6 +212,11 @@ def download_file(
             f"Failed to acquire lock for {destination} within {lock_timeout} seconds."
         )
         return False
+    finally:
+        if deferred_event is not None:
+            event, name, seconds, fields = deferred_event
+            # FileLock.__exit__ has run before this outer finally block.
+            _record_jit_event(event, name, seconds, background=True, **fields)
 
     return None
 
@@ -236,30 +254,40 @@ def verify_cubin(cubin_path: str, expected_sha256: str) -> bool:
     return True
 
 
-def load_cubin(cubin_path: str, sha256: str) -> bytes | None:
-    """
-    Load a cubin from the provided local path and
-    ensure that the sha256 signature matches.
-
-    Return its bytes (which may be empty) on success, or None on failure.
-    """
+def _read_cubin(cubin_path: str, sha256: str) -> bytes | None:
+    """Read and validate a cached cubin without emitting timing events."""
     logger.debug(f"Loading from {cubin_path}")
     try:
         with open(cubin_path, mode="rb") as f:
             cubin = f.read()
-            if os.getenv("FLASHINFER_CUBIN_CHECKSUM_DISABLED"):
-                return cubin
-            m = hashlib.sha256()
-            m.update(cubin)
-            actual_sha = m.hexdigest()
-            if sha256 == actual_sha:
-                return cubin
-            logger.warning(
-                f"sha256 mismatch (expected {sha256} actual {actual_sha}) for {cubin_path}"
-            )
+        if not os.getenv("FLASHINFER_CUBIN_CHECKSUM_DISABLED"):
+            actual_sha = hashlib.sha256(cubin).hexdigest()
+            if sha256 != actual_sha:
+                logger.warning(
+                    f"sha256 mismatch (expected {sha256} actual {actual_sha}) for {cubin_path}"
+                )
+                return None
     except Exception as e:
         logger.debug(f"Cannot read {cubin_path}: {e}")
-    return None
+        return None
+    return cubin
+
+
+def load_cubin(cubin_path: str, sha256: str) -> bytes | None:
+    """Load a cubin and validate its checksum.
+
+    Return its bytes (which may be empty) on success, or None on failure.
+    """
+    started = time.perf_counter()
+    cubin = _read_cubin(cubin_path, sha256)
+    if cubin is not None:
+        _record_jit_event(
+            "cubin_load",
+            os.path.basename(cubin_path),
+            time.perf_counter() - started,
+            background=True,
+        )
+    return cubin
 
 
 def get_artifact(
