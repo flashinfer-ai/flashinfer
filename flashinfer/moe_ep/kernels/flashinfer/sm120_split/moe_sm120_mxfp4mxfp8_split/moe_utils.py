@@ -146,6 +146,17 @@ def spin_wait_i32_ge_inline(
 # upstream cute_dsl wrapper) instead of a hand-rolled helper.
 
 
+def hot_weight_tile(work_tile_info, tile_tokens: int):
+    """True for a work tile of an expert with more than one token tile (the
+    tile is not the expert's first, or the first tile is full), whose weight
+    tile other token tiles re-read (see ``hot_weight_normal_eviction``)."""
+    reach = work_tile_info.tile_n_idx * Int32(tile_tokens)
+    if hasattr(work_tile_info, "valid_tokens_in_tile"):
+        reach = reach + work_tile_info.valid_tokens_in_tile
+        return reach >= Int32(tile_tokens)
+    return reach > Int32(0)
+
+
 @dsl_user_op
 def store_i32_to_peer_cluster_smem_async(
     smem_ptr,

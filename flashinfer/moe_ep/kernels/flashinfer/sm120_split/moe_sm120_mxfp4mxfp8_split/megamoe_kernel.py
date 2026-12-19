@@ -99,6 +99,18 @@ RANK_COMBINE_MAX_GROUPS = 4
 # =============================================================================
 
 
+def ready_queue_done_sentinels(total_sms: int) -> int:
+    """DONE sentinels at the end of the K1/K2 ready queues.
+
+    Every consumer CTA dequeues one sentinel, so the count bounds the consumer
+    grid (K2 + tail-drain CTAs, K1 CTAs); the runner rejects larger grids.
+    256 is kept for devices up to 128 SMs (110-SM RTX PRO 5000: unchanged
+    kernels); larger devices get 2 x SMs rounded up to a warp multiple
+    (RTX 6000D, 156 SMs: 320), enough for two CTAs on every SM.
+    """
+    return max(256, (2 * int(total_sms) + 31) // 32 * 32)
+
+
 @dataclasses.dataclass(frozen=True)
 class _RegionSpec:
     """One region in either the local or shared workspace.
@@ -234,6 +246,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         k1_ready_queue_m_rotation: int = 0,
         dispatch_warp_count: int = 4,
         jit_config: Optional[Sm120JitConfig] = None,
+        ready_queue_done_sentinels: int = 256,
     ) -> None:
         if comm_backend not in ("p2p_direct", "nvshmem_ibgda"):
             raise ValueError(
@@ -353,15 +366,15 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             and os.environ.get("MEGAMOE_DUAL_N8_STREAMING_K3", "0") == "1"
         )
         self.k2_ready_queue = (
-            split_role in ("k1", "k2")
+            split_role in ("k1", "k2", "fused")
             and k2_ready_queue
         )
         self.k1_ready_queue_workspace = (
-            split_role in ("k1", "k2")
+            split_role in ("k1", "k2", "fused")
             and k1_ready_queue_workspace
         )
         self.k1_ready_queue = (
-            split_role == "k1" and self.k1_ready_queue_workspace
+            split_role in ("k1", "fused") and self.k1_ready_queue_workspace
         )
         if dispatch_warp_count not in (1, 2, 4):
             raise ValueError(
@@ -452,6 +465,67 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         self.use_warpgroup_reg_realloc = not (
             split_role == "k2" and compact_k2 and use_natural_regs
         )
+        if split_role == "k1" and (self.mainloop_opt & 2) != 0:
+            # setmaxnreg makes ptxas cap the 9-warp K1 at 168 registers
+            # (three warpgroups); without it the cap is 224.
+            self.use_warpgroup_reg_realloc = False
+        if (
+            split_role == "k1"
+            and (self.mainloop_opt & 4) != 0
+            and mma_tiler_mnk[1] == 128
+        ):
+            # Dual-N64 compute groups: eight compute warps (two per SMSP)
+            # split the N128 token tile; producer/scheduler/aux warps move to
+            # 8-11 and the dispatch warps to 12+.  Natural registers: 13+
+            # warps leave no room for a setmaxnreg warpgroup split.
+            self.k1_dual_n64 = True
+            self.mainloop_opt_n128 = False
+            self.compute_warp_id = tuple(range(8))
+            self.epilogue_warp_id = self.compute_warp_id
+            self.mma_warp_id = 8
+            self.sm120_tma_a_warp_id = 8
+            self.sm120_tma_b_warp_id = 9
+            self.sm120_sched_warp_id = 10
+            if mma_tiler_mnk[0] == 128:
+                # K1 has no aux-warp role when fc1_utility_postprocess=False.
+                # Reclaiming warp 11 for the dispatch warp keeps K1 at 12 warps
+                # (384 threads = 3 warps/SMSP -> 168 regs/thread instead of 128),
+                # completely eliminating M=128 register spills.
+                self.sm120_aux_warp_id = -1
+                dispatch_warp_count = 1
+                self.sm120_dispatch_warp_id = (11,)
+            else:
+                self.sm120_aux_warp_id = 11
+                self.sm120_dispatch_warp_id = tuple(
+                    range(12, 12 + dispatch_warp_count)
+                )
+            self.tma_a_warp_id = 8
+            self.tma_b_warp_id = 9
+            self.sched_warp_id = 10
+            self.use_warpgroup_reg_realloc = False
+        if (
+            split_role == "k2"
+            and compact_k2
+            and not self.k2_n16_dual_group
+            and (self.mainloop_opt & 8) != 0
+            and mma_tiler_mnk[1] == 128
+        ):
+            # K2 dual-N64 compute groups: eight compute warps split the N128
+            # token tile (two per SMSP); TMA A/B, scheduler and aux move to
+            # warps 8-11.  Natural registers (12 warps).
+            self.k2_dual_n64 = True
+            self.mainloop_opt_n128 = False
+            self.compute_warp_id = tuple(range(8))
+            self.epilogue_warp_id = self.compute_warp_id
+            self.mma_warp_id = 8
+            self.sm120_tma_a_warp_id = 8
+            self.sm120_tma_b_warp_id = 9
+            self.sm120_sched_warp_id = 10
+            self.sm120_aux_warp_id = 11
+            self.tma_a_warp_id = 8
+            self.tma_b_warp_id = 9
+            self.sched_warp_id = 10
+            self.use_warpgroup_reg_realloc = False
         if split_role == "k2" and compact_k2:
             if k2_min_blocks_per_sm <= 0:
                 raise ValueError("k2_min_blocks_per_sm must be positive")
@@ -504,7 +578,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             + 1  # tma_a
             + 1  # tma_b
             + 1  # scheduler
-            + 1  # aux / reserved warp
+            + (0 if self.sm120_aux_warp_id < 0 else 1)  # aux / reserved warp
         )
         self.threads_per_cta = 32 * (
             base_warps
@@ -561,6 +635,15 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         self.ibgda_k2_direct_staging = (
             self.comm_backend == "nvshmem_ibgda"
         )
+        # mainloop_opt bit 32: K2 stages each M64 x N128 BF16 output tile in
+        # SMEM and writes whole 128-byte token rows with 16-byte stores.
+        self.k2_staged_store = (
+            split_role == "k2"
+            and (self.mainloop_opt & 32) != 0
+            and mma_tiler_mnk[0] in (64, 128) and mma_tiler_mnk[1] in (16, 32, 64, 128)
+            and not self.ibgda_k2_direct_staging
+            and fc2_output_dtype is cutlass.BFloat16
+        )
         fc1_done_slots = (
             (
                 self.pool_token_capacity
@@ -585,11 +668,22 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         k2_token_tiles_per_ready_block = (
             self.k2_ready_tile_tokens // self.k2_token_tile_tokens
         )
+        if ready_queue_done_sentinels < 256 or ready_queue_done_sentinels % 32:
+            raise ValueError(
+                "ready_queue_done_sentinels must be a multiple of 32 and at "
+                f"least 256, got {ready_queue_done_sentinels}"
+            )
+        self.ready_queue_done_sentinels = ready_queue_done_sentinels
         self.k2_ready_queue_capacity = (
-            fc1_done_slots
-            * queue_bundles_per_token_block
-            * k2_token_tiles_per_ready_block
-        ) + 256
+            (
+                fc1_done_slots
+                * queue_bundles_per_token_block
+                * k2_token_tiles_per_ready_block
+            )
+            + ready_queue_done_sentinels
+            if self.k2_ready_queue
+            else 0
+        )
         self.k1_ready_queue_m_tiles = (
             self.intermediate_gateup + self.mma_tiler_mnk[0] - 1
         ) // self.mma_tiler_mnk[0]
@@ -598,11 +692,27 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
                 self.pool_task_tile_capacity
                 * self.k1_ready_queue_m_tiles
             )
-            + 256
+            + ready_queue_done_sentinels
             if self.k1_ready_queue_workspace
             else 0
         )
         self.k1_ready_queue_base = self.k2_ready_queue_capacity
+        # mainloop_opt bit 64: grouped K1 ready queue. One completion counter
+        # per token-tile group, kept at the group's first task tile (so one
+        # slot per task tile). The slots depend only on the shared JIT option
+        # so every split kernel sees the same workspace layout; a K1 with the
+        # ready queue (any token tile; the only bit that also acts on
+        # N16/N32/N64 kernels) uses them.
+        self.k1_expert_ready_slots = (
+            self.pool_task_tile_capacity
+            if (self.mainloop_opt & 64) != 0 and self.k1_ready_queue_workspace
+            else 0
+        )
+        self.k1_expert_order = (
+            split_role == "k1"
+            and self.k1_expert_ready_slots > 0
+            and self.k1_ready_queue
+        )
         # Cohabit warps in this CTA outside the dispatch group:
         # 4 compute/MMA warps + TMA A + TMA B + scheduler + reserved warp 7.
         if split_role == "k2" and compact_k2:
@@ -617,7 +727,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             )
         else:
             token_comm_dispatch_warp_start = self.dispatch_warp_id[0]
-            num_other_warps = 4 + 1 + 1 + 1 + 1
+            num_other_warps = len(self.compute_warp_id) + 1 + 1 + 1 + (0 if self.sm120_aux_warp_id < 0 else 1)
         # fc2 epi publishes once per CTA per work tile; edge hidden tiles
         # still publish (no in-bound gating), so ceil_div on the hidden axis.
         cluster_fc2_tile_hidden = (
@@ -665,11 +775,11 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             comm_backend != "p2p_direct"
             or token_back_mode != "epi_warps"
             or dispatch_pull_mode != "token_strided"
-            or world_size > num_topk
+            or world_size > 32
         ):
             raise ValueError(
                 "rank_local_combine requires p2p_direct token-strided "
-                "epi-warp combine with world_size <= num_topk"
+                "epi-warp combine with world_size <= 32"
             )
         self.rank_local_combine = rank_local_combine
 
@@ -711,6 +821,8 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             k1_ready_queue_m_tiles=self.k1_ready_queue_m_tiles,
             k1_ready_queue_base=self.k1_ready_queue_base,
             k1_ready_queue_m_rotation=k1_ready_queue_m_rotation,
+            k1_expert_order=self.k1_expert_order,
+            k1_expert_ready_offset=self.pool_task_tile_capacity,
             max_tokens_per_rank=self.max_tokens_per_rank,
             ibgda_dispatch_chunk_tokens=ibgda_dispatch_chunk_tokens,
             comm_backend=self.comm_backend,
@@ -897,7 +1009,9 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             _RegionSpec(
                 "l1_arrival_count",
                 cutlass.Int32,
-                (pool_task_tile_capacity,),
+                # mainloop_opt bit 64 appends one token-tile-group completion
+                # counter per task tile (same reset as the per-tile counters).
+                (pool_task_tile_capacity + self.k1_expert_ready_slots,),
                 16,
             ),
             # L1 input pool (dispatch_pull writes -> fc1 reads).  Stored
@@ -1087,7 +1201,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
                     16,
                 )
             )
-        if self.k2_ready_queue:
+        if self.k2_ready_queue or self.k1_ready_queue_workspace:
             specs.extend(
                 [
                     _RegionSpec(
@@ -1440,7 +1554,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         fc1_done_counter = self._view_local(
             local_workspace, "fc1_done_counter",
         )
-        if cutlass.const_expr(self.k2_ready_queue):
+        if cutlass.const_expr(self.k2_ready_queue or self.k1_ready_queue_workspace):
             k2_ready_queue_desc = self._view_local(
                 local_workspace, "k2_ready_queue_desc",
             )
@@ -1868,6 +1982,16 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
             # cross-rank writes consumed by K3. Tail-reclaim worker kernels
             # defer that barrier to the one-CTA finalizer graph node.
             pass
+        elif cutlass.const_expr(
+            self.split_role == "fused"
+            and getattr(self, "fused_single_barrier_tail", False)
+        ):
+            self.token_comm.kernel_tail_fused_single(
+                token_comm_args,
+                warp_idx=warp_idx,
+                lane_idx=lane_idx,
+                tidx=tidx,
+            )
         else:
             self.token_comm.kernel_tail(
                 token_comm_args,

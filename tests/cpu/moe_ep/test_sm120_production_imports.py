@@ -24,6 +24,8 @@ def test_production_modules_do_not_import_mega_runner() -> None:
     roots = (
         package / "backends" / "mega" / "kernel" / "sm120" / "mxfp4_mxfp8_bf16_cutedsl",
         package / "shims" / "sm120" / "split_cutedsl",
+        package / "backends" / "mega" / "kernel" / "sm120" / "mxfp8_mxfp8_bf16_cutedsl",
+        package / "shims" / "sm120" / "split_mxfp8_cutedsl",
     )
     offenders: list[str] = []
     for root in roots:
@@ -53,6 +55,8 @@ def test_production_import_check_in_isolated_layout(tmp_path, layout):
     subdirs = (
         "moe_ep/backends/mega/kernel/sm120/mxfp4_mxfp8_bf16_cutedsl",
         "moe_ep/shims/sm120/split_cutedsl",
+        "moe_ep/backends/mega/kernel/sm120/mxfp8_mxfp8_bf16_cutedsl",
+        "moe_ep/shims/sm120/split_mxfp8_cutedsl",
     )
     for subdir in subdirs:
         shutil.copytree(_PACKAGE_ROOT / subdir, package / subdir)
@@ -82,8 +86,12 @@ assert "flashinfer" not in sys.modules
 roots = (
     package / "moe_ep/backends/mega/kernel/sm120/mxfp4_mxfp8_bf16_cutedsl",
     package / "moe_ep/shims/sm120/split_cutedsl",
+    package / "moe_ep/backends/mega/kernel/sm120/mxfp8_mxfp8_bf16_cutedsl",
+    package / "moe_ep/shims/sm120/split_mxfp8_cutedsl",
 )
 for root, statement in zip(roots, (
+    "import mega_runner\n",
+    "from package.mega_runner import main\n",
     "import mega_runner\n",
     "from package.mega_runner import main\n",
 )):
