@@ -149,7 +149,17 @@ def merge_state_in_place(
     >>> s_other = torch.randn(seq_len, num_heads, dtype=torch.float32).to("cuda:0")
     >>> flashinfer.merge_state_in_place(v, s, v_other, s_other)
     """
-    s = s.to(torch.float32)
+    if s.dtype != torch.float32:
+        raise ValueError(
+            f"s must be a float32 tensor for in-place update, got {s.dtype}"
+        )
+    if mask is not None:
+        if mask.dtype not in (torch.bool, torch.uint8):
+            raise ValueError(
+                f"mask must have dtype torch.bool or torch.uint8, got {mask.dtype}"
+            )
+        if not mask.is_contiguous():
+            raise ValueError("mask must be a contiguous tensor")
     s_other = s_other.to(torch.float32)
     get_cascade_module().merge_state_in_place(v, s, v_other, s_other, mask)
 
