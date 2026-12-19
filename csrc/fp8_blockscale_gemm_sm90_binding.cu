@@ -97,6 +97,7 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
 
   void runGemm(const TensorView& input, const TensorView& weight, const TensorView& output,
                const Optional<TensorView>& scales_a, const Optional<TensorView>& scales_b) {
+    ffi::CUDADeviceGuard device_guard(input.device().device_id);
     auto stream = get_stream(input.device());
 
     auto input_ptr = input.data_ptr();
@@ -107,30 +108,69 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
     int64_t shape_k = input.size(1);
     int64_t shape_n = weight.size(0);
 
-    TVM_FFI_ICHECK(input_ptr != nullptr) << "input is null";
-    TVM_FFI_ICHECK(weight_ptr != nullptr) << "weight is null";
-    TVM_FFI_ICHECK(output_ptr != nullptr) << "output is null";
-    TVM_FFI_ICHECK(shape_k == weight.size(1)) << "K dimension mismatch";
-    TVM_FFI_ICHECK(shape_k % 16 == 0) << "N must be a multiple of 16, (K=" << shape_k << ")";
-    TVM_FFI_ICHECK(shape_n % 16 == 0) << "N must be a multiple of 16, (N=" << shape_n << ")";
-
     // Determine dtypes for runner selection
     bool input_is_fp8 = is_fp8_e4m3fn(input.dtype());
     bool weight_is_fp8 = is_fp8_e4m3fn(weight.dtype());
+    bool input_is_bf16 = encode_dlpack_dtype(input.dtype()) == bfloat16_code;
+    bool weight_is_bf16 = encode_dlpack_dtype(weight.dtype()) == bfloat16_code;
+    TVM_FFI_ICHECK(input_is_fp8 || input_is_bf16) << "input must be float8_e4m3fn or bfloat16";
+    TVM_FFI_ICHECK(weight_is_fp8 || weight_is_bf16) << "weight must be float8_e4m3fn or bfloat16";
+
+    TVM_FFI_ICHECK(shape_k == weight.size(1)) << "K dimension mismatch";
+    TVM_FFI_ICHECK(shape_k % 16 == 0) << "K must be a multiple of 16, (K=" << shape_k << ")";
+    TVM_FFI_ICHECK(shape_n % 16 == 0) << "N must be a multiple of 16, (N=" << shape_n << ")";
+    TVM_FFI_ICHECK(encode_dlpack_dtype(output.dtype()) == bfloat16_code)
+        << "output must be bfloat16";
+
+    // Select appropriate runner
+    auto* runner = selectRunner(input_is_fp8, weight_is_fp8);
+    TVM_FFI_ICHECK(runner != nullptr) << "Unsupported dtype combination";
+
+    if (shape_m == 0 && shape_n > 0 && shape_k > 0) {
+      return;
+    }
+
+    TVM_FFI_ICHECK(input_ptr != nullptr) << "input is null";
+    TVM_FFI_ICHECK(weight_ptr != nullptr) << "weight is null";
+    TVM_FFI_ICHECK(output_ptr != nullptr) << "output is null";
+    TVM_FFI_ICHECK(input.IsContiguous()) << "input must be contiguous";
+    TVM_FFI_ICHECK(weight.IsContiguous()) << "weight must be contiguous";
+    TVM_FFI_ICHECK(output.IsContiguous()) << "output must be contiguous";
 
     // Validate scale requirements
+    int64_t expected_scale_k = (shape_k + 127) / 128;
     if (input_is_fp8) {
       TVM_FFI_ICHECK(scales_a.has_value() && scales_a.value().data_ptr() != nullptr)
           << "scales_a is required for FP8 input";
+      auto const& sa = scales_a.value();
+      int64_t aligned_m = ((shape_m + 3) / 4) * 4;
+      TVM_FFI_ICHECK_EQ(sa.ndim(), 2) << "scales_a must be 2D";
+      TVM_FFI_ICHECK(encode_dlpack_dtype(sa.dtype()) == float32_code) << "scales_a must be float32";
+      TVM_FFI_ICHECK_EQ(sa.size(0), expected_scale_k)
+          << "scales_a dim 0 mismatch: expected " << expected_scale_k << ", got " << sa.size(0);
+      TVM_FFI_ICHECK(sa.size(1) == shape_m || sa.size(1) == aligned_m)
+          << "scales_a dim 1 mismatch: expected " << shape_m << " or " << aligned_m << ", got "
+          << sa.size(1);
+      TVM_FFI_ICHECK_EQ(sa.stride(1), 1)
+          << "scales_a dim 1 must be contiguous (stride 1), got " << sa.stride(1);
+      if (expected_scale_k > 1 || sa.size(1) != aligned_m) {
+        TVM_FFI_ICHECK_EQ(sa.stride(0), aligned_m) << "scales_a outer stride must equal align4(M) ("
+                                                   << aligned_m << "), got " << sa.stride(0);
+      }
+      TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(sa.data_ptr()) % 16, 0)
+          << "scales_a data pointer must be 16-byte aligned for TMA";
     }
 
     if (weight_is_fp8) {
       TVM_FFI_ICHECK(scales_b.has_value() && scales_b.value().data_ptr() != nullptr)
           << "scales_b is required for FP8 weight";
+      auto const& sb = scales_b.value();
+      TVM_FFI_ICHECK_EQ(sb.ndim(), 2) << "scales_b must be 2D";
+      TVM_FFI_ICHECK(encode_dlpack_dtype(sb.dtype()) == float32_code) << "scales_b must be float32";
+      TVM_FFI_ICHECK(sb.IsContiguous()) << "scales_b must be contiguous";
       // Validate scale shape: should be (N, K/128) for per-token or (N/128, K/128) for per-block
-      int64_t expected_scale_k = (shape_k + 127) / 128;
-      int64_t scale_dim0 = scales_b.value().size(0);
-      int64_t scale_dim1 = scales_b.value().size(1);
+      int64_t scale_dim0 = sb.size(0);
+      int64_t scale_dim1 = sb.size(1);
 
       bool is_per_token = (scale_dim0 == shape_n && scale_dim1 == expected_scale_k);
       bool is_per_block = (scale_dim0 == (shape_n + 127) / 128 && scale_dim1 == expected_scale_k);
@@ -149,11 +189,10 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
                                     ? reinterpret_cast<float const*>(scales_b.value().data_ptr())
                                     : nullptr;
 
-    // Select appropriate runner
-    auto* runner = selectRunner(input_is_fp8, weight_is_fp8);
-    TVM_FFI_ICHECK(runner != nullptr) << "Unsupported dtype combination";
-    TVM_FFI_ICHECK(workspace_ != nullptr)
-        << "Workspace not configured. Call configure_workspace first.";
+    if (!(input_is_fp8 && weight_is_fp8)) {
+      TVM_FFI_ICHECK(workspace_ != nullptr)
+          << "Workspace not configured. Call configure_workspace first.";
+    }
 
     // TensorRT-LLM has two gemm() methods:
     // 1. gemm(void*, ...) - for internal quantization (BF16 inputs)
