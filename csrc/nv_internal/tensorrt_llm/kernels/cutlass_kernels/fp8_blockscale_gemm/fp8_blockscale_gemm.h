@@ -15,6 +15,7 @@
  */
 
 #pragma once
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime_api.h>
 
@@ -28,6 +29,10 @@
 TRTLLM_NAMESPACE_BEGIN
 
 namespace kernels::fp8_blockscale_gemm {
+
+// Standalone quantization also accepts FP16, independently of GEMM input types.
+void fp8_1x128_cs(__nv_fp8_e4m3* mat_quant, float* scales, __half const* mat, int shape_x,
+                  int shape_y, cudaStream_t stream);
 
 class CutlassFp8BlockScaleGemmRunnerInterface {
  public:
