@@ -189,9 +189,11 @@ try:
 
     phases = []
     agree = impl._tuning_group_agreement
-    def observe(phase, *args, **kwargs):
+    def observe(phase, selection, status=0, *args, **kwargs):
         phases.append(phase)
-        return agree(phase, *args, **kwargs)
+        if case == "legacy" and rank == world - 1 and phase == ("profiles", "batch"):
+            status = 0  # A pre-batching rank reports an ordinary plan success.
+        return agree(phase, selection, status, *args, **kwargs)
     impl._tuning_group_agreement = observe
     tuner = AutoTuner._instance = AutoTuner()
     runner = BatchRunner()
@@ -206,7 +208,7 @@ try:
         assert tuner.choose_one("batch", [runner], cfg, inputs)[1] == 0
         cold = len(calls)
         key = next(k for k in tuner._winner_cache() if k.nearest_profile == ((4, 4),))
-        for case in ("remap", "conflict", "opt_out", "memory_miss", "runtime_rejection"):
+        for case in ("remap", "conflict", "opt_out", "legacy", "memory_miss", "runtime_rejection"):
             if rank == world - 1:
                 if case in ("remap", "conflict"):
                     tuner._winner_cache()[key] = (2 if case == "remap" else 1, None)
@@ -216,7 +218,7 @@ try:
             phases.clear()
             _, tactic = tuner.choose_one("batch", [runner], cfg, inputs)
             assert tactic == (-1 if case == "runtime_rejection" else 0), (case, tactic)
-            assert (("cache_batch", "batch") in phases) == (case not in ("opt_out", "memory_miss"))
+            assert (("cache_batch", "batch") in phases) == (case not in ("opt_out", "legacy", "memory_miss"))
             assert phases.count("cache") == (0 if case in ("remap", "runtime_rejection") else 3)
             assert phases[-2:] == [("measured_selection", "batch"), ("final_selection", "batch")]
             assert len(calls) == (cold // 3 if case == "conflict" else 0), (case, calls)

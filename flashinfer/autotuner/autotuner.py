@@ -1798,15 +1798,17 @@ def _check_tuning_group_phase(
     identity_runner=None,
     selection_kind=None,
     *,
-    ready=True,
+    batch_ready=False,
 ) -> bool:
     """Check the plan even when a rank opts out of an optional next step."""
     if _tune_process_group is None:
         return False
+    # MAX yields -1 only if every rank explicitly opts in. Older ranks
+    # send 0 for success and continue with per-profile cache agreement.
     status, agreed = _tuning_group_agreement(
         phase,
         selection,
-        2 if error else int(not ready),
+        2 if error else -int(batch_ready),
         error,
         identity_runner,
         selection_kind,
@@ -1815,7 +1817,7 @@ def _check_tuning_group_phase(
         raise _TuningGroupError(
             f"Autotune group plan mismatch at {phase!r}: local selection={repr(selection)[:512]}"
         )
-    return status == 0
+    return status == -1
 
 
 def _sync_oom_across_tune_group(
@@ -3980,7 +3982,7 @@ class AutoTuner:
                 ("profiles", custom_op),
                 (len(profiles), self._profiling_policy(tuning_config)),
                 plan_error,
-                ready=batch is not None,
+                batch_ready=batch is not None,
             )
             # Record the total configs to try
             self.stats.tuned_op_total_configs[custom_op] = len(profiles)
