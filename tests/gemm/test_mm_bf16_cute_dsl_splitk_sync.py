@@ -16,9 +16,9 @@ import torch
 
 from flashinfer.utils import get_compute_capability
 
-# K = 48 tiles of 128: 24 / 16 / 12 per rank at split 2 / 3 / 4, so the 4-stage
-# ring wraps several times.
-_N, _K, _STAGES = 4096, 6144, 4
+# K = 48 tiles of 128: 24 / 16 / 12 / 6 per rank at split 2 / 3 / 4 / 8, so the
+# 4-stage ring wraps; N leaves a partial last tile.
+_N, _K, _STAGES = 4000, 6144, 4
 _INPUTS = 4  # distinct activations, cycled over consecutive launches
 _LAUNCHES = 16  # GEMM launches per graph or eager round
 _GRAPH_REPLAYS = 500
@@ -26,8 +26,21 @@ _EAGER_ROUNDS = 20
 _SLEEP_CYCLES = 4_000_000  # about 2 ms: the eager launches queue up behind it
 
 # Kernel tile (mma_m, mma_n) per public M: single row, full and partial M tiles,
-# both mma_m values.
-_TILES = {1: (128, 8), 8: (64, 8), 17: (128, 32), 32: (64, 32)}
+# both mma_m values, token tiles whose 16 B chunks split unevenly over the ranks, and
+# several token tiles (M > 32, explicit tactics only).
+_TILES = {
+    1: (128, 8),
+    8: (64, 8),
+    17: (128, 32),
+    20: (128, 48),
+    23: (128, 40),
+    27: (64, 40),
+    30: (64, 56),
+    32: (64, 32),
+    40: (64, 32),
+    96: (64, 64),
+    256: (128, 16),
+}
 
 
 def _require_splitk():
@@ -41,9 +54,10 @@ def _require_splitk():
         pytest.skip("nvidia-cutlass-dsl is not available.")
 
 
+@pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("m", sorted(_TILES))
-@pytest.mark.parametrize("split_k", [2, 3, 4])
-def test_splitk_replays_are_bitwise_stable(split_k, m):
+@pytest.mark.parametrize("split_k", [2, 3, 4, 8])
+def test_splitk_replays_are_bitwise_stable(split_k, m, bias):
     _require_splitk()
     from flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk import (
         SplitKTactic,
@@ -58,12 +72,13 @@ def test_splitk_replays_are_bitwise_stable(split_k, m):
     w = w.to(torch.bfloat16)
     acts = torch.randn((_INPUTS, m, _K), device="cuda", generator=generator)
     acts = acts.to(torch.bfloat16)
-    reference = acts.double() @ w.double().T
+    b = torch.randn(_N, device="cuda", generator=generator).bfloat16() if bias else None
+    reference = acts.double() @ w.double().T + (b.double() if bias else 0)
     # The weights are read before the kernel's PDL wait: publish them first.
     torch.cuda.synchronize()
 
     def launch(a, out):
-        run_splitk_dense(a, w.T, None, out, True, tactic)
+        run_splitk_dense(a, w.T, b, out, True, tactic)
 
     first = torch.empty((_INPUTS, m, _N), device="cuda", dtype=torch.bfloat16)
     for i in range(_INPUTS):
@@ -115,6 +130,74 @@ def test_splitk_replays_are_bitwise_stable(split_k, m):
         torch.cuda._sleep(_SLEEP_CYCLES)
         run_and_check()
     check("eager back-to-back launches", _EAGER_ROUNDS)
+
+
+def test_splitk_m_limit():
+    """Cluster split-K serves M up to 256 (with pruned autotune tactics for M > 32);
+    warp split-K stays <= 32."""
+    _require_splitk()
+    from flashinfer.cute_dsl.availability import is_cute_dsl_experimental_available
+    from flashinfer.gemm.kernels import dense_bf16_gemm_sm100_splitk as cluster
+
+    n, k = 1024, 8192
+    assert cluster.autotune_tactics(32, n, k)
+    for m in (33, 96, 256):
+        cluster.validate_tactic(cluster.SplitKTactic(64, 32, 4, 8), m, n, k)
+        tactics = cluster.autotune_tactics(m, n, k)
+        assert 1 <= len(tactics) <= 8, (m, tactics)
+        for t in tactics:
+            assert (m + t.mma_n - 1) // t.mma_n <= 4, (m, t)
+    with pytest.raises(ValueError, match="M <= 256"):
+        cluster.validate_tactic(cluster.SplitKTactic(64, 32, 4, 8), 257, n, k)
+    assert not cluster.autotune_tactics(257, n, k)
+
+    if is_cute_dsl_experimental_available():
+        from flashinfer.gemm.kernels import dense_bf16_gemm_warp_splitk as warp
+
+        warp.validate_tactic(warp.WarpSplitKTactic(16, 16, 256, 6, 2), 32, n, k)
+        assert warp.autotune_tactics(32, n, k)
+        with pytest.raises(ValueError, match="unsupported shape"):
+            warp.validate_tactic(warp.WarpSplitKTactic(16, 16, 256, 6, 2), 33, n, k)
+        assert not warp.autotune_tactics(33, n, k)
+
+
+def test_mm_bf16_runners_m_limits():
+    """mm_bf16 offers pruned cluster split-K tactics up to M = 256, while warp
+    split-K remains capped at M <= 32."""
+    _require_splitk()
+    from flashinfer.cute_dsl.availability import is_cute_dsl_experimental_available
+    from flashinfer.gemm.gemm_base import (
+        _cute_dsl_splitk_bf16_gemm_runner,
+        _cute_dsl_warp_splitk_bf16_gemm_runner,
+    )
+
+    major, minor = torch.cuda.get_device_capability()
+    cc = major * 10 + minor
+    b = torch.randn(1024, 8192, dtype=torch.bfloat16, device="cuda").T
+    cluster_runner = _cute_dsl_splitk_bf16_gemm_runner(cc)
+    warp_runner = (
+        _cute_dsl_warp_splitk_bf16_gemm_runner(cc)
+        if is_cute_dsl_experimental_available()
+        else None
+    )
+
+    a32 = torch.randn(32, 8192, dtype=torch.bfloat16, device="cuda")
+    out32 = torch.empty(32, 1024, dtype=torch.bfloat16, device="cuda")
+    assert cluster_runner.get_valid_tactics([a32, b, None, False, out32], None)
+    if warp_runner is not None:
+        assert warp_runner.get_valid_tactics([a32, b, None, False, out32], None)
+
+    for m in (33, 64, 256):
+        a = torch.randn(m, 8192, dtype=torch.bfloat16, device="cuda")
+        out = torch.empty(m, 1024, dtype=torch.bfloat16, device="cuda")
+        tactics = cluster_runner.get_valid_tactics([a, b, None, False, out], None)
+        assert 1 <= len(tactics) <= 8, (m, tactics)
+        if warp_runner is not None:
+            assert warp_runner.get_valid_tactics([a, b, None, False, out], None) == []
+
+    a257 = torch.randn(257, 8192, dtype=torch.bfloat16, device="cuda")
+    out257 = torch.empty(257, 1024, dtype=torch.bfloat16, device="cuda")
+    assert cluster_runner.get_valid_tactics([a257, b, None, False, out257], None) == []
 
 
 if __name__ == "__main__":
