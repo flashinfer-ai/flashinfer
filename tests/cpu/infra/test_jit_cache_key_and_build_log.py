@@ -18,11 +18,15 @@ CPU-only tests for the strict CuTe-DSL cache key
 (FLASHINFER_JIT_BUILD_LOG) that CI's persistent compile cache relies on.
 """
 
+import errno
 import importlib.util
 import json
+import os
+import time
 from pathlib import Path
 
 import pytest
+from filelock import FileLock, Timeout
 
 from flashinfer.jit import core as jit_core
 from flashinfer.jit import cute_dsl_core
@@ -300,6 +304,219 @@ def test_build_log_is_off_by_default(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _FakeSpec(tmp_path).build_and_load()
     assert not list(tmp_path.glob("*.jsonl"))
+
+
+class _LockCheckingSpec(_FakeSpec):
+    def load(self):
+        # Raises filelock.Timeout if build_and_load() still holds the lock.
+        with FileLock(self.lock_path, thread_local=False, timeout=0):
+            return "built"
+
+
+@pytest.mark.cpu_only
+def test_build_and_load_releases_lock_before_load(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    assert _LockCheckingSpec(tmp_path).build_and_load() == "built"
+
+
+def _nvcc_spec(tmp_path, monkeypatch):
+    """A JitSpecNvcc whose build() writes a placeholder .so instead of compiling."""
+    monkeypatch.setattr(jit_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path / "cached_ops")
+    monkeypatch.setattr(jit_core.jit_env, "get_aot_artifacts", lambda name: ())
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    spec = jit_core.JitSpecNvcc(
+        name="fake_nvcc",
+        sources=[],
+        extra_cflags=None,
+        extra_cuda_cflags=None,
+        extra_ldflags=None,
+        extra_include_dirs=None,
+    )
+
+    def build(verbose=None, need_lock=False):
+        so = spec.jit_library_path
+        if not so.exists():  # ninja no-ops when the output is up to date
+            so.parent.mkdir(parents=True, exist_ok=True)
+            so.write_bytes(b"A")
+
+    monkeypatch.setattr(spec, "build", build)
+    return spec
+
+
+def _lock_is_free(spec):
+    try:
+        with FileLock(spec.lock_path, thread_local=False, timeout=0):
+            return True
+    except Timeout:
+        return False
+
+
+class _BuiltWhileWaitingSpec(_FakeSpec):
+    """Another process finishes the build between our first check and the lock."""
+
+    def __init__(self, tmp_path, valid_after_release):
+        super().__init__(tmp_path)
+        self.valid_after_release = valid_after_release
+        self.lock_free_at_try_load = []
+        self.builds = 0
+
+    def try_load(self):
+        self.lock_free_at_try_load.append(_lock_is_free(self))
+        if len(self.lock_free_at_try_load) == 1:
+            self.built = True  # the other process publishes its artifact
+            return None
+        return "cached" if self.valid_after_release else None
+
+    def build(self):
+        self.builds += 1
+
+    def load(self):
+        return "built"
+
+
+@pytest.mark.cpu_only
+def test_artifact_built_while_waiting_loads_after_release(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    spec = _BuiltWhileWaitingSpec(tmp_path, valid_after_release=True)
+    assert spec.build_and_load() == "cached"
+    assert spec.lock_free_at_try_load == [True, True]
+    assert spec.builds == 0
+
+
+@pytest.mark.cpu_only
+def test_artifact_invalidated_after_release_is_rebuilt(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    spec = _BuiltWhileWaitingSpec(tmp_path, valid_after_release=False)
+    assert spec.build_and_load() == "built"
+    assert spec.lock_free_at_try_load == [True, True, False]
+    assert spec.builds == 1
+
+
+_needs_pinning = pytest.mark.skipif(
+    not jit_core._CAN_PIN_LOADED_LIBRARIES,
+    reason="loaded libraries are not pinned on Windows",
+)
+
+
+def _relink_unlink_and_write(so):
+    # GNU ld and gold remove the output, then create a new file.
+    so.unlink()
+    so.write_bytes(b"B")
+
+
+def _relink_write_and_rename(so):
+    # lld writes a temporary file and renames it over the output.
+    tmp = so.with_name(so.name + ".tmp")
+    tmp.write_bytes(b"B")
+    os.replace(tmp, so)
+
+
+@_needs_pinning
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("relink", [_relink_unlink_and_write, _relink_write_and_rename])
+def test_nvcc_load_survives_concurrent_relink(tmp_path, monkeypatch, relink):
+    # Adapted from the regression mercant1982 posted on #10501: once the lock
+    # is released, another process may relink the shared .so before we load.
+    # We must still load the bytes our own build produced.
+    spec = _nvcc_spec(tmp_path, monkeypatch)
+
+    def load_module(path):
+        if _lock_is_free(spec):  # another process can now take the lock
+            with FileLock(spec.lock_path, thread_local=False, timeout=0):
+                relink(spec.jit_library_path)
+        return Path(path).read_bytes()
+
+    monkeypatch.setattr(jit_core.tvm_ffi, "load_module", load_module)
+    assert spec.build_and_load() == b"A"
+
+
+@_needs_pinning
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("entry", ["build_and_load", "_build_and_load_jit_fallback"])
+def test_nvcc_releases_lock_before_load(tmp_path, monkeypatch, entry):
+    spec = _nvcc_spec(tmp_path, monkeypatch)
+    loaded = []
+
+    def load_module(path):
+        assert _lock_is_free(spec)
+        loaded.append(Path(path))
+        return "module"
+
+    monkeypatch.setattr(jit_core.tvm_ffi, "load_module", load_module)
+    assert getattr(spec, entry)() == "module"
+    # The pin keeps the library's basename so debuggers and profilers show it.
+    assert loaded[0].name == spec.jit_library_path.name
+    assert loaded[0] != spec.jit_library_path
+    assert os.path.samefile(loaded[0], spec.jit_library_path)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("cause", ["link_error", "windows"])
+def test_nvcc_loads_under_lock_when_it_cannot_pin(tmp_path, monkeypatch, cause):
+    spec = _nvcc_spec(tmp_path, monkeypatch)
+    if cause == "link_error":
+
+        def no_link(src, dst):
+            raise OSError(errno.EXDEV, "cross-device link")
+
+        monkeypatch.setattr(jit_core.os, "link", no_link)
+    else:
+        monkeypatch.setattr(jit_core, "_CAN_PIN_LOADED_LIBRARIES", False)
+    loaded = []
+
+    def load_module(path):
+        assert not _lock_is_free(spec)  # today's behaviour: load under the lock
+        loaded.append(Path(path))
+        return "module"
+
+    monkeypatch.setattr(jit_core.tvm_ffi, "load_module", load_module)
+    assert spec.build_and_load() == "module"
+    assert loaded == [spec.jit_library_path]
+
+
+@_needs_pinning
+@pytest.mark.cpu_only
+def test_nvcc_pin_is_reused_and_kept(tmp_path, monkeypatch):
+    spec = _nvcc_spec(tmp_path, monkeypatch)
+    loaded = []
+    monkeypatch.setattr(
+        jit_core.tvm_ffi, "load_module", lambda path: loaded.append(Path(path))
+    )
+    spec.build_and_load()
+    spec.build_and_load()  # warm start: ninja no-ops, same inode
+    assert loaded[0] == loaded[1]
+    # Kept after loading, so the mapping is not shown as "(deleted)".
+    assert loaded[0].exists()
+    assert len(list(loaded[0].parent.parent.iterdir())) == 1
+
+    relinked = spec.jit_library_path
+    relinked.unlink()
+    spec.build_and_load()  # rebuild produces a new inode
+    assert loaded[2] != loaded[0]
+    assert os.path.samefile(loaded[2], relinked)
+    assert loaded[0].exists()  # a recent pin may still be about to be loaded
+
+
+@_needs_pinning
+@pytest.mark.cpu_only
+def test_nvcc_sweeps_only_old_pins(tmp_path, monkeypatch):
+    spec = _nvcc_spec(tmp_path, monkeypatch)
+    monkeypatch.setattr(jit_core.tvm_ffi, "load_module", lambda path: Path(path))
+    current = spec.build_and_load()
+    pins = current.parent.parent
+    old, recent = pins / "1-1", pins / "2-2"
+    for d in (old, recent):
+        d.mkdir()
+        (d / current.name).write_bytes(b"stale")
+    two_hours_ago = time.time() - 2 * 3600
+    os.utime(old, (two_hours_ago, two_hours_ago))
+    # The current pin is reused even when old, and refreshed so it is not swept.
+    os.utime(current.parent, (two_hours_ago, two_hours_ago))
+
+    assert spec.build_and_load() == current
+    assert not old.exists()
+    assert recent.exists()
+    assert current.exists()
 
 
 @pytest.mark.cpu_only
