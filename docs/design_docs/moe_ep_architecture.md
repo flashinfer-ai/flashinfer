@@ -1414,7 +1414,12 @@ Before CUDA graph capture, enumerate `layer.live_token_buckets(capacity)`, creat
 `layer.create_workspace(capacity, live_tokens=bucket)`, and warm each handle.
 Use the same cache and allocation order on all EP ranks. Select the handle using
 the EP-wide maximum padded token count; the handle retains its tactic and
-addresses through capture and replay. Equal tactics at the same capacity share
+addresses through capture and replay. Calls without a handle select it from
+`MoEEpTensors.runtime_max_tokens_per_rank`, the EP-wide maximum live token
+count: at the layer's capacity the hint picks the bucket by the lookup rule
+above, and a bucket other than the default profile's runs on its own handle,
+created collectively by the first eager call and reused afterwards. Without the
+hint, or without buckets, calls keep the default profile. Equal tactics at the same capacity share
 buffers; distinct tactics require additional memory. Restart to reload tuning.
 Explicit knob dictionaries override offline tuning. SM100 and SM107 CuTeDSL
 configs require `knobs="cache"` for this file lookup; `None` uses built-in

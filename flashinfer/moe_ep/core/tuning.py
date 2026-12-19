@@ -1,5 +1,6 @@
 """Format version and token bucketing shared by the offline MegaMoE caches."""
 
+from collections.abc import Sequence
 from typing import Any
 
 # Every backend shares one cache file; bump this for all of them together.
@@ -36,6 +37,11 @@ def token_bucket_sort_key(bucket: int, workload: int) -> tuple[bool, int]:
     return bucket < workload, abs(bucket - workload)
 
 
+def select_live_bucket(buckets: Sequence[int], workload: int) -> int:
+    """Return the live-token bucket that serves ``workload`` (see the sort key)."""
+    return min(buckets, key=lambda b: token_bucket_sort_key(b, workload))
+
+
 def select_token_entries(
     entries: list[dict[str, Any]], capacity: int, live_tokens: int | None
 ) -> list[dict[str, Any]]:
@@ -46,8 +52,9 @@ def select_token_entries(
         raise ValueError("live_tokens must be between zero and max_tokens")
     buckets = live_buckets(entries, capacity)
     if buckets:
-        workload = capacity if live_tokens is None else live_tokens
-        bucket = min(buckets, key=lambda b: token_bucket_sort_key(b, workload))
+        bucket = select_live_bucket(
+            buckets, capacity if live_tokens is None else live_tokens
+        )
         return [
             e
             for e in entries
