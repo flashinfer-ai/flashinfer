@@ -59,9 +59,10 @@ above):
   After the first eager dispatch the kernel is capture-safe (no host sync, no allocation besides
   the output, launches on the current stream of ``probs``'s device).
 
-A failed JIT build or a rejected launch falls back to the stock path (the launch failure
-disables the kernel on that device for the process) and is reported by
-:func:`_top_p_renorm_probs_specialized_stats`.
+A failed initial load falls back to the stock path. Each architecture can try once outside
+capture, and all devices share the first successful load. A rejected launch disables the kernel
+on that device for the process. :func:`_top_p_renorm_probs_specialized_stats` reports the most
+recent load and launch errors.
 
 Markers, once per process each: :data:`DISPATCH_MARKER` on the first specialized dispatch,
 :data:`KILL_SWITCH_MARKER` on the first kill-switched call the kernel would have served, and
@@ -133,7 +134,7 @@ KILL_SWITCH_MARKER = (
 FALLBACK_MARKER = "top_p_renorm_probs: specialized path fallback"
 
 _module: Optional[Any] = None
-_module_error: Optional[str] = None
+_module_errors: Dict[Tuple[int, int], str] = {}
 _module_lock = threading.Lock()
 # A shared AOT module can still resolve a different provider or JIT a missing
 # entry point on another device. Only a successful launch proves it is ready.
@@ -259,23 +260,25 @@ def _load_allowlist(
     return _allowlist_result(target_capability)[0]
 
 
-def _get_module() -> Optional[Any]:
-    """Build/load the JIT module once (never called inside a CUDA-graph capture)."""
-    global _module, _module_error
+def _get_module(capability: Tuple[int, int]) -> Optional[Any]:
+    """Share a successful load, but limit failed attempts to one per architecture."""
+    global _module
     if _module is not None:
         return _module
     with _module_lock:
-        if _module is None and _module_error is None:
+        if _module is None and capability not in _module_errors:
             try:
                 _module = gen_top_p_renorm_specialized_module().build_and_load()
                 _stats["module_loaded"] = True
             except Exception as exc:  # noqa: BLE001 - a failed build must never break the stock path
-                _module_error = f"{type(exc).__name__}: {exc}"[:500]
-                _stats["module_error"] = _module_error
+                error = f"{type(exc).__name__}: {exc}"[:500]
+                _module_errors[capability] = error
+                _stats["module_error"] = error
                 logger.warning(
-                    "top_p_renorm_probs: JIT build of the specialized kernel failed, "
+                    "top_p_renorm_probs: specialized kernel load failed for %s, "
                     "using the AIR top-p path: %s",
-                    _module_error,
+                    capability,
+                    error,
                 )
     return _module
 
@@ -338,11 +341,13 @@ def _fallback_context(reason: str, probs: Any) -> str:
             if reason == "compute_capability":
                 capability = _device_capability.get(probs.device.index)
                 parts.append(f"capability={capability}")
-        error = {
-            "jit_unavailable": _stats["module_error"],
-            "launch_error": _stats["launch_error"],
-            "guard_error": _stats["guard_error"],
-        }.get(reason)
+        if reason == "jit_unavailable":
+            error = _module_errors.get(_device_capability[probs.device.index])
+        else:
+            error = {
+                "launch_error": _stats["launch_error"],
+                "guard_error": _stats["guard_error"],
+            }.get(reason)
         if error:
             parts.append(str(error))
         return "; ".join(parts)[:600]
@@ -440,7 +445,9 @@ def top_p_renorm_probs_specialized(
         _stats["guard_error"] = f"{type(exc).__name__}: {exc}"[:500]
     module = None
     if reason is None:
-        module = _get_module()
+        device_index = probs.device.index
+        capability = _device_capability[device_index]
+        module = _get_module(capability)
         if module is None:
             reason = "jit_unavailable"
     if reason is not None:
@@ -449,10 +456,9 @@ def top_p_renorm_probs_specialized(
 
     out = torch.empty_like(probs, memory_format=torch.contiguous_format)
     try:
-        device_index = probs.device.index
         launch = (
             module.top_p_renorm_probs_specialized_sm90
-            if _device_capability[device_index] == _SM90_COMPUTE_CAPABILITY
+            if capability == _SM90_COMPUTE_CAPABILITY
             else module.top_p_renorm_probs_specialized
         )
         launch(probs, top_p, out)

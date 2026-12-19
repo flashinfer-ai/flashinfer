@@ -215,10 +215,11 @@ def _specialized_fn(
     dispatch is checked), else through the private module."""
     if (batch_size, vocab_size) in _current_allowlist():
         return sampling.top_p_renorm_probs, "api"
-    module = specialized._get_module()
+    capability = torch.cuda.get_device_capability(probs.device)
+    module = specialized._get_module(capability)
     if module is None:
         raise RuntimeError(
-            f"specialized module unavailable: {specialized._module_error}"
+            f"specialized module unavailable: {specialized._module_errors[capability]}"
         )
     out = torch.empty_like(probs)
 

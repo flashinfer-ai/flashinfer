@@ -3016,6 +3016,47 @@ def test_top_p_renorm_probs_specialized_capture_check_reads_the_tensor_device(
     assert reject(probs, top_p, False) is None
 
 
+def test_top_p_renorm_probs_specialized_initial_load_failure(
+    top_p_specialized_enabled,
+    top_p_specialized_fake_devices,
+    top_p_specialized_markers,
+    monkeypatch,
+):
+    from unittest.mock import Mock
+
+    spec = _top_p_renorm_specialized
+    devices = top_p_specialized_fake_devices
+    monkeypatch.setattr(
+        spec, "get_compute_capability", lambda d: ((10, 3), (9, 0))[d.index]
+    )
+    monkeypatch.setattr(spec, "_module", None)
+    monkeypatch.setattr(spec, "_module_errors", {})
+    monkeypatch.setattr(spec, "_stats", dict(spec._stats, fallback_reasons={}))
+    module = Mock()
+    build = Mock(side_effect=[OSError("JIT directory unavailable"), module])
+    monkeypatch.setattr(
+        spec,
+        "gen_top_p_renorm_specialized_module",
+        lambda: SimpleNamespace(build_and_load=build),
+    )
+    run = spec.top_p_renorm_probs_specialized
+    sm90 = _top_p_specialized_fake_cuda_call(1)
+    sm103 = _top_p_specialized_fake_cuda_call(0)
+    assert run(*sm90) is None
+    assert run(*sm90) is None
+    devices.capturing.add(0)
+    assert run(*sm103) is None
+    build.assert_called_once_with()
+
+    # SM103 can recover outside capture. Both devices then share the module.
+    devices.capturing.clear()
+    assert run(*sm103) is not None
+    assert run(*sm90) is not None
+    assert build.call_count == 2
+    module.top_p_renorm_probs_specialized.assert_called_once()
+    module.top_p_renorm_probs_specialized_sm90.assert_called_once()
+
+
 def test_top_p_renorm_probs_specialized_partial_aot_capture(
     top_p_specialized_enabled,
     top_p_specialized_fake_devices,
@@ -3435,7 +3476,8 @@ def test_top_p_renorm_probs_specialized_uninitialised_output(
     # The kernel must not rely on a zero-filled output: every element is written.
     _skip_unless_specialized_shape(batch_size, vocab_size)
     probs, top_p = _top_p_specialized_inputs(batch_size, vocab_size, seed=3)
-    module = _top_p_renorm_specialized._get_module()
+    capability = torch.cuda.get_device_capability(probs.device)
+    module = _top_p_renorm_specialized._get_module(capability)
     assert module is not None
     out = torch.full_like(probs, float("nan"))
     launch = (
@@ -3826,8 +3868,8 @@ def test_top_p_renorm_probs_specialized_launch_plan_matches_the_kernel(
     top_p_specialized_enabled,
 ):
     _skip_unless_specialized()
-    module = _top_p_renorm_specialized._get_module()
     capability = (9, 0) if _is_sm90() else (10, 3)
+    module = _top_p_renorm_specialized._get_module(capability)
     kernel_plan = (
         module.top_p_renorm_probs_specialized_plan_sm90
         if _is_sm90()
@@ -3886,7 +3928,7 @@ def test_top_p_renorm_probs_specialized_capture_before_jit(
     monkeypatch.delenv(_TOP_P_SPECIALIZED_KILL_SWITCH)
     monkeypatch.setattr(_top_p_renorm_specialized, "_module", None)
 
-    def _must_not_build():
+    def _must_not_build(capability):
         raise AssertionError("the specialized module was built inside a capture")
 
     monkeypatch.setattr(_top_p_renorm_specialized, "_get_module", _must_not_build)
@@ -3928,7 +3970,7 @@ def test_top_p_renorm_probs_specialized_capture_on_another_device(
     monkeypatch.delenv(_TOP_P_SPECIALIZED_KILL_SWITCH)
     monkeypatch.setattr(_top_p_renorm_specialized, "_module", None)
 
-    def _must_not_build():
+    def _must_not_build(capability):
         raise AssertionError("the specialized module was built inside a capture")
 
     monkeypatch.setattr(_top_p_renorm_specialized, "_get_module", _must_not_build)
@@ -3991,7 +4033,7 @@ def test_top_p_renorm_probs_specialized_launch_failure_falls_back(
             raise AttributeError(name)
 
     monkeypatch.setattr(
-        _top_p_renorm_specialized, "_get_module", lambda: FailingModule()
+        _top_p_renorm_specialized, "_get_module", lambda _: FailingModule()
     )
     before = _top_p_specialized_stats()
     out = flashinfer.sampling.top_p_renorm_probs(probs, top_p)
