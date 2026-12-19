@@ -11,6 +11,8 @@ import torch
 from .....config import FinalizeMode
 from .....core.kernel.base import MegaKernelBackend
 from .....core.kernel.registry import register_mega_kernel
+from .....shims.cutedsl_internal_wiring import internal_kernels
+from .....shims.cutedsl_provider import provider_from_kernel_name
 from .....core.runtime import (
     mxfp8_cutedsl_runtime_requirements,
     nvfp4_cutedsl_runtime_requirements,
@@ -21,13 +23,15 @@ from .....core.validation.common import (
     validate_mega_fleet_params,
 )
 from .....weights import PrequantizedMoEWeights
-from ..shared_expert import stage_shared_inputs, validate_shared_inputs
+from ..shared_expert import validate_shared_inputs
 from ..weight_validation import check_transformed_mega_weights_structure
 from .genphase_config import GenphaseConfigMixin
 from .shared_expert import (
     Sm100SharedExpertWeights,
+    bind_shared_weights,
     prepare_shared_weights,
     split_shared_weights,
+    stage_shared_inputs,
 )
 
 from .common.activation_batch_invariant import batch_invariant_numerical_metadata
@@ -72,15 +76,48 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             return BlackwellVariantBackend(config, cls)
         return cls(config)
 
+    def workspace_override_config(self, config, overrides):
+        if (
+            config.kernel_variant == "genphase"
+            and overrides.get("kernel_variant") == "inference"
+        ):
+            # Standard takes its geometry from knobs, so clear the layer's
+            # GenPhase pins instead of carrying them over.
+            pins = dict.fromkeys(self._genphase_constraints())
+            if isinstance(config.knobs, dict):
+                # A GenPhase knob dictionary holds only those pins. Knobs the
+                # caller passes for this workspace replace the default below.
+                defaults = {f.name: f.default for f in dataclasses.fields(config)}
+                pins["knobs"] = defaults["knobs"]
+            overrides = {**pins, **overrides}
+        return super().workspace_override_config(config, overrides)
+
     def workspace_tuning_backend(self, config, kernel_variant):
+        from .variant_selection import BlackwellVariantBackend
+
         if config.kernel_variant == "genphase":
             constraints = self._genphase_constraints()
-            if constraints:
+            if kernel_variant == "inference":
+                config = self.workspace_override_config(
+                    config, {"kernel_variant": kernel_variant}
+                )
+            elif kernel_variant == "auto" and constraints:
+                # Search both variants: the pins constrain the GenPhase
+                # candidates and are left out of the Standard search.
+                return BlackwellVariantBackend(
+                    dataclasses.replace(
+                        config,
+                        **dict.fromkeys(constraints),
+                        kernel_variant="auto",
+                        knobs="auto",
+                    ),
+                    type(self),
+                    genphase_pins=constraints,
+                )
+            elif constraints:
                 config = dataclasses.replace(config, **constraints)
         if kernel_variant != "genphase":
             return super().workspace_tuning_backend(config, kernel_variant)
-
-        from .variant_selection import BlackwellVariantBackend
 
         return BlackwellVariantBackend(
             dataclasses.replace(config, kernel_variant="genphase", knobs="auto"),
@@ -160,7 +197,10 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
 
     def _finalize_mode(self, fleet):
         """Resolve AUTO for inference; GenPhase requires default finalization."""
-        if self._config.kernel_variant == "genphase":
+        if (
+            self._config.kernel_variant == "genphase"
+            or self._config.shared_expert is not None
+        ):
             return FinalizeMode.DEFAULT
         mode = self._config.finalize_mode
         if mode is not FinalizeMode.AUTO:
@@ -187,6 +227,8 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         contract = super().ep_tuning_contract(fleet_params)
         if self._config.knobs == "auto" and self._config.enable_in_kernel_fc2_reduce:
             contract["revision"] = "blackwell-complete-ep-ikr-v2"
+        if provider_from_kernel_name(self._config.kernel_name) == "cutedsl_internal":
+            contract["revision"] += "-internal"
         return contract
 
     def runtime_requirements(self, bootstrap):
@@ -351,6 +393,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                 rank=self.ep_rank,
                 world_size=self.ep_world_size,
                 quant_kind=self._kind(),
+                provider=provider_from_kernel_name(k.kernel_name),
                 gate_up_clamp=k.gate_up_clamp
                 if k.gate_up_clamp is not None
                 else k.activation_clamp,
@@ -385,6 +428,10 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         # Legacy FP4 permits N256/K256; standard inference requires K128 at N256.
         if kind == "nvfp4" and knobs.get("mma_tiler_mnk") == (256, 256, 256):
             knobs["mma_tiler_mnk"] = (256, 256, 128)
+        if k.shared_expert is not None:
+            # The fused shared tiles return through the epilogue warps.
+            knobs["token_back_mode"] = "epi_warps"
+            knobs.pop("token_back_by_dispatch", None)
         if isinstance(k.knobs, dict) and not native:
             knobs.update(k.knobs)
         if not knobs.pop("force_static_sched", True):
@@ -453,6 +500,8 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             rank=self.ep_rank,
             world_size=self.ep_world_size,
             quant_kind=kind,
+            shared_expert=k.shared_expert,
+            provider=provider_from_kernel_name(k.kernel_name),
             mma_tiler_mnk=tile,
             cluster_shape_mn=cluster[:2],
             schedule_policy=(schedule, knobs.get("group_hint")),
@@ -872,19 +921,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             )
 
             note_staged_tokens(workspace.topk_idx, n)
-        if self._config.shared_expert is not None:
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.kernel_helpers import (
-                quantize_mxfp8_block32,
-                to_blocked,
-            )
-
-            stage_shared_inputs(
-                t,
-                workspace,
-                quantize_input=quantize_input,
-                quantize=quantize_mxfp8_block32,
-                block_scales=to_blocked,
-            )
+        stage_shared_inputs(t, workspace, quantize_input=quantize_input)
         workspace.note_staged_tokens(n)
         if (
             self.supports_unfinalized_output
@@ -942,8 +979,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
 
         from .automatic import prepare_auto_configuration
 
-        if self._config.shared_expert is not None:
-            workspace.bind_shared_weights(transformed_weights.shared)
+        bind_shared_weights(workspace, transformed_weights)
         if self._config.knobs == "auto":
             prepare_auto_configuration(
                 self, workspace, transformed_weights, output, workspace.staged_tokens()
@@ -1194,3 +1230,17 @@ class StandardMxfp8Mxfp4Backend(_StandardBlockScaledBackend):
         if any(tensor.device != device for tensor in inputs):
             raise MoEEpConfigError("Inputs must be on the current CUDA device.")
         super().validate_forward(t, fleet_params, quantize_input=quantize_input)
+
+
+# The internal provider runs the same backends. Its kernel names come from the
+# wiring table, which the snapshot refresh keeps in step with the snapshot.
+_STANDARD_BACKENDS = {
+    backend.kernel_name(): backend
+    for backend in (
+        StandardNvfp4Backend,
+        StandardMxfp8Backend,
+        StandardMxfp8Mxfp4Backend,
+    )
+}
+for _kernel in internal_kernels("sm100"):
+    register_mega_kernel(_kernel.name)(_STANDARD_BACKENDS[_kernel.public_name])

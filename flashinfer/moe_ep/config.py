@@ -58,12 +58,12 @@ class _Mxfp8SharedExpertConfig:
 
 @dataclass(frozen=True)
 class Sm100SharedExpertConfig(_Mxfp8SharedExpertConfig):
-    """Configure a replicated MXFP8 FFN fused into Blackwell GenPhase."""
+    """Configure a replicated MXFP8 FFN fused into Blackwell MegaMoE."""
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.work_id_mode == "atomic_counter":
-            raise ValueError("Blackwell GenPhase shared experts require grid_stride.")
+            raise ValueError("Blackwell shared experts require grid_stride.")
 
 
 @dataclass(frozen=True)

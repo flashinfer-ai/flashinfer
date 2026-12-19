@@ -1199,6 +1199,21 @@ def _default_moe_search_strategy() -> str:
     return value
 
 
+def _log_cold_cache_hint(location: str) -> None:
+    """Say once per location that tuning starts empty and what to persist."""
+    from flashinfer.jit import env as jit_env
+
+    logger.info_once(
+        "[Autotuner]: No tuned configs at %s; autotuning starts from scratch. "
+        "To skip this on the next fresh machine or container, persist that "
+        "location and the FlashInfer cache directory %s (moved by "
+        "FLASHINFER_WORKSPACE_BASE). Serving engines keep further compile "
+        "caches; see their docs.",
+        location,
+        str(jit_env.FLASHINFER_CACHE_DIR),
+    )
+
+
 @contextlib.contextmanager
 def autotune(
     tune_mode: bool = True,
@@ -1462,6 +1477,8 @@ def autotune(
             tuner.load_configs(cache)
         else:
             tuner._observe_cache_generation(cache, None)
+            if tune_mode:
+                _log_cold_cache_hint(os.path.abspath(cache))
 
     # Push skip_ops onto per-thread stack.  Each entry is the cumulative
     # union so that _effective_skip_ops is an O(1) read from the top.

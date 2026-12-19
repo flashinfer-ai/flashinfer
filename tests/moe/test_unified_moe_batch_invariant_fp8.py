@@ -53,7 +53,7 @@ from flashinfer.fused_moe import (
 )
 from flashinfer.fused_moe.api import ALL_BACKEND_CONFIGS, _DEFAULT_BACKEND
 from flashinfer.fused_moe.batch_invariant.runner import (
-    BatchInvariantMoeRunner,
+    BatchInvariantBf16Runner,
     BatchInvariantMoeRunnerBase,
 )
 from flashinfer.fused_moe.batch_invariant.runner_fp8 import (
@@ -266,12 +266,12 @@ def test_backend_is_registered_and_never_a_default_candidate():
     ] == [100, 103, 107]
     # both class runners are the shared base's (the pack / plan / launch flow with the format hooks)
     assert issubclass(BatchInvariantFp8PerTensorRunner, BatchInvariantMoeRunnerBase)
-    assert issubclass(BatchInvariantMoeRunner, BatchInvariantMoeRunnerBase)
-    assert not issubclass(BatchInvariantFp8PerTensorRunner, BatchInvariantMoeRunner)
+    assert issubclass(BatchInvariantBf16Runner, BatchInvariantMoeRunnerBase)
+    assert not issubclass(BatchInvariantFp8PerTensorRunner, BatchInvariantBf16Runner)
     assert (
         BatchInvariantFp8PerTensorRunner.backend_key
         == "batch_invariant_fp8_per_tensor"
-        != BatchInvariantMoeRunner.backend_key
+        != BatchInvariantBf16Runner.backend_key
     )
     assert BatchInvariantFp8PerTensorRunner.supported_quant_variants == (
         (QuantFormat.FP8PerTensor, QuantFormat.FP8PerTensor),
@@ -283,7 +283,7 @@ def test_backend_is_registered_and_never_a_default_candidate():
     }
     assert (
         set(BatchInvariantFp8PerTensorRunner.supported_activation_classes)
-        == set(BatchInvariantMoeRunner.supported_activation_classes)
+        == set(BatchInvariantBf16Runner.supported_activation_classes)
         == {
             SwiGLU,
             SwiGLUStep,

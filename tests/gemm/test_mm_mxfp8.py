@@ -752,7 +752,9 @@ def test_mm_mxfp8_cute_dsl_sm107(m, n, k, auto_tuning, monkeypatch):
         workspace,
     ]
     runner = make_sm107_runner(torch.bfloat16)
-    tactics = runner.get_valid_tactics(inputs, None)
+    # Every tactic, not the default autotune shortlist.
+    with mock.patch.dict(os.environ, {"FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS": "0"}):
+        tactics = runner.get_valid_tactics(inputs, None)
     assert tactics
     for tactic in tactics:
         out.zero_()
@@ -761,7 +763,8 @@ def test_mm_mxfp8_cute_dsl_sm107(m, n, k, auto_tuning, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "m,n,k", [(4, 6144, 1024), (129, 256, 4096), (2048, 256, 4096)]
+    "m,n,k",
+    [(4, 6144, 1024), (129, 256, 4096), (2048, 256, 4096), (8192, 4096, 1024)],
 )
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_mm_mxfp8_cute_dsl_quantize_pdl_cuda_graph(m, n, k, dtype):
@@ -1317,6 +1320,80 @@ def test_mm_mxfp8_cudnn_runner_declined_graph_has_no_tactics(
     assert runner.get_valid_tactics(inputs, None) == []
 
 
+def test_mm_mxfp8_cute_dsl_clc_scheduler_from_ten_waves():
+    pytest.importorskip("cutlass")
+    from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _mm_mxfp8_use_clc_scheduler
+
+    def use_clc(tile, cluster, kernel_m, kernel_n, split_k=1):
+        max_active_clusters = 148 // (cluster[0] * cluster[1])
+        return _mm_mxfp8_use_clc_scheduler(
+            tile, cluster, kernel_m, kernel_n, split_k, max_active_clusters
+        )
+
+    assert not use_clc((128, 128), (1, 1), 128, 3072)
+    assert not use_clc((128, 128), (1, 1), 4096, 3072)
+    assert use_clc((128, 128), (1, 1), 16384, 1536)
+    assert not use_clc((128, 128), (1, 1), 16384, 1536, split_k=2)
+    assert not use_clc((256, 128), (2, 1), 128, 128 * 739)
+    assert use_clc((256, 128), (2, 1), 128, 128 * 740)
+    assert use_clc((128, 128), (1, 1), 128, 128 * 65535)
+    assert not use_clc((128, 128), (1, 1), 128, 128 * 65536)
+    # CLC's grid cannot be capped, so a budget always selects static scheduling.
+    with sm_budget(148):
+        assert not use_clc((128, 128), (1, 1), 16384, 1536)
+
+
+@pytest.mark.parametrize("m", [8192, 8, 32])
+def test_mm_mxfp8_cute_dsl_clc_scheduler_matches_static(monkeypatch, m):
+    """Compare both schedulers for every valid persistent tactic: all tile and
+    cluster shapes on a multi-wave GEMM, and the narrow swap-AB tiles at small M."""
+    _skip_if_unsupported("cute-dsl")
+    cc = get_compute_capability(torch.device("cuda"))
+    if cc not in ((10, 0), (10, 3)):
+        pytest.skip("the CLC scheduler is part of the SM100/SM103 runner")
+    # 0 = full tactic search; unset means the default shortlist.
+    monkeypatch.setenv("FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS", "0")
+    monkeypatch.setattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", {})
+    n, k = 3072, 1024
+    input = torch.randn([m, k], device="cuda", dtype=torch.bfloat16)
+    mat2 = torch.randn([n, k], device="cuda", dtype=torch.bfloat16)
+    input_mxfp8, mat2_mxfp8, input_descale, mat2_descale = _prepare_mxfp8_tensors(
+        input,
+        mat2,
+        SfLayout.layout_128x4,
+        SfLayout.layout_128x4,
+        "cute-dsl",
+    )
+    reference = torch.mm(input, mat2.T)
+    static = torch.empty_like(reference)
+    clc = torch.empty_like(reference)
+    inputs = [input_mxfp8, mat2_mxfp8.T, input_descale, mat2_descale, torch.bfloat16]
+    runner = gemm_base._cute_dsl_gemm_mxfp8_runner(
+        *cc, enable_pdl=False, out_dtype=torch.bfloat16
+    )
+    tactics = [
+        t for t in runner.get_valid_tactics([*inputs, static, None], None) if t[-1] == 1
+    ]
+    if m > 32:
+        assert any(t[1] != (1, 1) for t in tactics)
+        assert any(t[0][0] == 256 for t in tactics)
+    else:
+        # The warp split-K runner's untuned fallback: persistent, N tile = M.
+        tactics.append(((128, m), (1, 1), True, False, 1))
+    for tactic in tactics:
+        for out, use_clc in ((static, False), (clc, True)):
+            out.fill_(float("nan"))
+            monkeypatch.setattr(
+                gemm_base,
+                "_mm_mxfp8_use_clc_scheduler",
+                lambda *args, use_clc=use_clc: use_clc,
+            )
+            runner([*inputs, out, None], tactic=tactic)
+        _assert_cosine_similarity(reference, static, context=str(tactic))
+        assert torch.equal(static.view(torch.int16), clc.view(torch.int16)), tactic
+    assert len(gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE) == 2 * len(set(tactics))
+
+
 @pytest.mark.parametrize("backend", ["cute-dsl", "b12x"])
 def test_mm_mxfp8_sm_budget_shrinks_grid(backend):
     _skip_if_unsupported(backend)
@@ -1355,6 +1432,42 @@ def test_mm_mxfp8_sm_budget_shrinks_grid(backend):
         budgeted = run()
     _check_budgeted_kernels(caches, budget)
     torch.testing.assert_close(budgeted, full, rtol=0, atol=0)
+
+
+def test_mm_mxfp8_sm_budget_keeps_static_scheduler(monkeypatch):
+    """A GEMM past ten waves runs CLC, whose grid ignores the budget, so under
+    a budget the same tactic must compile and run the static scheduler."""
+    _skip_if_unsupported("cute-dsl")
+    cc = get_compute_capability(torch.device("cuda"))
+    if cc not in ((10, 0), (10, 3)):
+        pytest.skip("the CLC scheduler is part of the SM100/SM103 runner")
+    monkeypatch.setattr(gemm_base, "_CUTE_DSL_MM_MXFP8_KERNEL_CACHE", {})
+    m, n, k, budget = 16384, 1536, 256, 8
+    a, b, a_scale, b_scale = _prepare_mxfp8_tensors(
+        torch.randn([m, k], device="cuda", dtype=torch.bfloat16),
+        torch.randn([n, k], device="cuda", dtype=torch.bfloat16),
+        SfLayout.layout_128x4,
+        SfLayout.layout_128x4,
+        "cute-dsl",
+    )
+    inputs = [a, b.T, a_scale, b_scale, torch.bfloat16]
+    runner = gemm_base._cute_dsl_gemm_mxfp8_runner(
+        *cc, enable_pdl=False, out_dtype=torch.bfloat16
+    )
+    tactic = ((128, 128), (1, 1), False, False, 1)
+    full = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    budgeted = torch.empty_like(full)
+    runner([*inputs, full, None], tactic=tactic)
+    with sm_budget(budget):
+        runner([*inputs, budgeted, None], tactic=tactic)
+    # Kernel cache keys: (device, key) unbudgeted, (device, key, budget) under
+    # it; the last key field is the CLC choice.
+    clc_by_budget = {
+        key[2] if len(key) == 3 else None: key[1][-1]
+        for key in gemm_base._CUTE_DSL_MM_MXFP8_KERNEL_CACHE
+    }
+    assert clc_by_budget == {None: True, budget: False}
+    assert torch.equal(budgeted.view(torch.int16), full.view(torch.int16))
 
 
 def _check_budgeted_kernels(caches, budget):

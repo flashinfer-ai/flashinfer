@@ -498,7 +498,7 @@ def test_layer_backend_is_the_bf16_backend_on_the_decoded_weights():
     from flashinfer.fused_moe.batch_invariant.api import combine_unfinalized
     from flashinfer.fused_moe.batch_invariant.api_w4a16 import MoEWeightsW4A16
     from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
-    from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantMoeRunner
+    from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantBf16Runner
     from flashinfer.fused_moe.batch_invariant.runner_w4a16 import (
         BatchInvariantW4A16Runner,
     )
@@ -542,7 +542,7 @@ def test_layer_backend_is_the_bf16_backend_on_the_decoded_weights():
     )
     pb = MoEWeightPack({})
     pb.prepare_for(
-        BatchInvariantMoeRunner.backend_key,
+        BatchInvariantBf16Runner.backend_key,
         BatchInvariantBf16Config.prepare_weights(
             decode_mxfp4(w1, s1),
             decode_mxfp4(w2, s2),
@@ -723,7 +723,7 @@ def test_expert_parallel_shard_is_the_bf16_shard_on_the_decoded_weights(T):
         SwiGLU,
     )
     from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
-    from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantMoeRunner
+    from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantBf16Runner
     from flashinfer.tllm_enums import RoutingMethodType
 
     g = torch.Generator().manual_seed(41 + T)
@@ -770,7 +770,7 @@ def test_expert_parallel_shard_is_the_bf16_shard_on_the_decoded_weights(T):
         Wr = _w4_pack(*parts, act)
         Wb = MoEWeightPack({})
         Wb.prepare_for(
-            BatchInvariantMoeRunner.backend_key,
+            BatchInvariantBf16Runner.backend_key,
             BatchInvariantBf16Config.prepare_weights(
                 decode_mxfp4(parts[0], parts[1]),
                 decode_mxfp4(parts[2], parts[3]),

@@ -3,7 +3,7 @@
 """Workspace, descriptor construction, compilation and launch for Blackwell inference.
 
 The Blackwell frontend supplies native device checks and compiler targets.
-The private source package is imported only inside this shim; DSL imports stay lazy.
+Provider imports stay lazy and use the descriptor types from the selected package.
 """
 
 from __future__ import annotations
@@ -20,6 +20,11 @@ from flashinfer.moe_ep.config import Sm100SharedExpertConfig
 
 from flashinfer.moe_ep.core.tuning_state import AutoTuningState
 
+from flashinfer.moe_ep.shims.cutedsl_provider import (
+    CuTeDslProviderName,
+    kernel_entry_point,
+    load_cutedsl_provider,
+)
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import comm
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.kernel_helpers import (
     Mxfp8BlockSize,
@@ -148,9 +153,16 @@ class BlockScaledMoeConfig:
     shared_expert: Sm100SharedExpertConfig | None = dataclasses.field(
         default=None, kw_only=True
     )
+    provider: CuTeDslProviderName = dataclasses.field(
+        default="cutedsl_megamoe", kw_only=True
+    )
 
     def __post_init__(self) -> None:
         """Validate dtype, geometry, epilogue and architecture-specific constraints."""
+        if self.provider not in ("cutedsl_megamoe", "cutedsl_internal"):
+            raise ValueError(f"unsupported CuTe DSL provider {self.provider!r}.")
+        if self.provider == "cutedsl_internal" and self.batch_invariant:
+            raise ValueError("cutedsl_internal does not support batch invariance.")
         if self.quant_kind not in _KIND_TABLE:
             raise ValueError(f"unsupported quant_kind {self.quant_kind!r}.")
         if self.kernel_variant not in ("inference", "genphase"):
@@ -162,8 +174,14 @@ class BlockScaledMoeConfig:
                 raise ValueError(
                     "shared_expert must be Sm100SharedExpertConfig or None."
                 )
-            if self.kernel_variant != "genphase":
-                raise ValueError("Blackwell shared_expert requires GenPhase.")
+            if (
+                self.provider == "cutedsl_internal"
+                and self.kernel_variant == "inference"
+            ):
+                raise ValueError(
+                    "cutedsl_internal Blackwell Standard does not support a shared "
+                    "expert. Select kernel_variant='genphase'."
+                )
             if self.hidden % 128 or self.activation != "swiglu":
                 raise ValueError(
                     "Shared fusion requires SwiGLU and 128-aligned hidden size."
@@ -174,6 +192,9 @@ class BlockScaledMoeConfig:
                 self.batch_invariant
                 or self.reduce_topk_in_kernel
                 or self.combine_dtype != "bf16"
+                or getattr(self, "use_custom_finalize", False)
+                or getattr(self, "use_persistent_finalize_kernel", False)
+                or getattr(self, "enable_fc1_activation_per_token_scale", False)
             ):
                 raise ValueError(
                     "Shared fusion requires ordinary separate BF16 reduction."
@@ -346,8 +367,9 @@ class BlockScaledMoeConfig:
         if (
             self.shared_expert is not None
             and self.fallback_cluster_shape_mn is not None
+            and self.kernel_variant != "inference"
         ):
-            raise ValueError("Shared fusion requires uniform clusters.")
+            raise ValueError("GenPhase shared fusion requires uniform clusters.")
         if self.token_padding_block % 64 != 0:
             raise ValueError("token_padding_block must be a multiple of 64.")
         if self.sf_padding_block % 128 != 0:
@@ -894,21 +916,22 @@ class BlockScaledSymmBuffer:
         import cutlass
         from cutlass.cute.nvgpu import OperandMajorMode
 
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe import (
-            BlackwellInferenceGenphaseMegaMoE,
-            BlackwellInferenceMegaMoE,
-        )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.api import (
-            ImplDesc,
-            ProblemDesc,
-        )
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.quant_def import (
-            CombineFormat,
-        )
-
         from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
             validate_block_scaled_batch_invariant,
         )
+
+        if (
+            cfg.provider == "cutedsl_internal"
+            and cfg.kernel_variant == "genphase"
+            and separate_tmp
+        ):
+            raise ValueError(
+                "cutedsl_internal Blackwell GenPhase does not support shared scratch."
+            )
+        provider = load_cutedsl_provider(cfg.provider)
+        ProblemDesc = provider.api.ProblemDesc
+        ImplDesc = provider.api.ImplDesc
+        CombineFormat = provider.quant_def.CombineFormat
 
         validate_block_scaled_batch_invariant(cfg)
         tiler = cfg.resolved_mma_tiler_mnk
@@ -1063,14 +1086,11 @@ class BlockScaledSymmBuffer:
             )
         impl_desc = ImplDesc(impl_fields)
         if cfg.kernel_variant == "genphase":
-            return (
-                BlackwellInferenceGenphaseMegaMoE(
-                    problem_desc, impl_desc, separate_tmp_buffer=True
-                )
-                if separate_tmp
-                else BlackwellInferenceGenphaseMegaMoE(problem_desc, impl_desc)
-            )
-        return BlackwellInferenceMegaMoE(problem_desc, impl_desc)
+            kernel = kernel_entry_point(cfg.provider, "sm100", "genphase")
+            options = {"separate_tmp_buffer": True} if separate_tmp else {}
+            return kernel(problem_desc, impl_desc, **options)
+        kernel = kernel_entry_point(cfg.provider, "sm100", "inference")
+        return kernel(problem_desc, impl_desc)
 
     def note_staged_tokens(self, num_tokens: int) -> None:
         self._staged_tokens = int(num_tokens)
@@ -1078,12 +1098,26 @@ class BlockScaledSymmBuffer:
     def staged_tokens(self) -> Optional[int]:
         return self._staged_tokens
 
-    def _peer_mapper(self):
-        from flashinfer.moe_ep.kernels.cutedsl_megamoe.sources.communication.nvlink_domain.symmetric_buffer import (
-            SymmetricBufferHost,
-        )
+    @property
+    def _bounds_shared_rows(self) -> bool:
+        return getattr(self.kernel, "supports_shared_execution_rows", False)
 
-        return SymmetricBufferHost(
+    def shared_staging_rows(self, num_tokens: int) -> int:
+        """Leading rows of the shared input buffers that a launch on ``num_tokens`` rows reads.
+
+        A kernel that takes the live row count runs whole token tiles up to that
+        count. Rounding to the widest token tile of any launch keeps the staged
+        extent valid when tuning replaces the kernel after the inputs are staged.
+        """
+        capacity = self.shared_x.shape[0]
+        if not self._bounds_shared_rows:
+            return capacity
+        tile_rows = max(256, self.config.resolved_mma_tiler_mnk[1])
+        return min(capacity, -(-int(num_tokens) // tile_rows) * tile_rows)
+
+    def _peer_mapper(self):
+        provider = load_cutedsl_provider(self.config.provider)
+        return provider.symmetric_buffer.SymmetricBufferHost(
             base_address=self._symmetric_base,
             offsets=tuple(self._peer_offsets),
             rank=self.config.rank,
@@ -1106,7 +1140,7 @@ class BlockScaledSymmBuffer:
         if self._shared_weights is None:
             raise ValueError("bind shared weights before preparing shared fusion")
         fc1, fc2 = self._shared_weights
-        return dict(
+        operands = dict(
             shared_activation=_to_cute(self.shared_x),
             shared_activation_sf=_to_cute(self.shared_x_sf),
             shared_fc1_weight=_to_cute(fc1[0]),
@@ -1115,6 +1149,12 @@ class BlockScaledSymmBuffer:
             shared_fc2_weight_sf=_to_cute(fc2[1]),
             shared_output=_to_cute(self.shared_output, assumed_align=32),
         )
+        if self._bounds_shared_rows:
+            from cutlass import Int32
+
+            # Replaced with the staged row count at every launch.
+            operands["shared_execution_rows"] = Int32(self.config.max_tokens_per_rank)
+        return operands
 
     def _runtime_kwargs(
         self,
@@ -1122,6 +1162,12 @@ class BlockScaledSymmBuffer:
         transformed_l2: TransformedBlockScaledWeights,
     ) -> dict:
         stream = torch.cuda.current_stream()
+        output_alignment = (
+            32
+            if self.config.provider == "cutedsl_internal"
+            and self.config.kernel_variant == "genphase"
+            else 16
+        )
         return {
             "activation": _to_cute(self.x),
             "activation_sf": _to_cute(self.x_sf),
@@ -1131,7 +1177,9 @@ class BlockScaledSymmBuffer:
             "fc1_weight_sf": _to_cute(transformed_l1[1]),
             "fc2_weight": _to_cute(transformed_l2[0]),
             "fc2_weight_sf": _to_cute(transformed_l2[1]),
-            "output_activation": _to_cute(self.output_activation),
+            "output_activation": _to_cute(
+                self.output_activation, assumed_align=output_alignment
+            ),
             "local_workspace": _to_cute_ptr(self.local_workspace),
             "shared_workspace": _to_cute_ptr(self.shared_workspace),
             "peer_rank_ptr_mapper_host": self._peer_mapper(),
@@ -1195,6 +1243,14 @@ class BlockScaledSymmBuffer:
         if torch.cuda.is_current_stream_capturing():
             self._tuning_state.graph_captured = True
         self.prepare(transformed_l1, transformed_l2)
+        if "shared_execution_rows" in self._launch_kwargs:
+            from cutlass import Int32
+
+            # The shared FFN runs on the staged rows only; the buffers keep the workspace capacity.
+            rows = self._staged_tokens
+            if rows is None:
+                rows = self.config.max_tokens_per_rank
+            self._launch_kwargs["shared_execution_rows"] = Int32(rows)
         if self.config.batch_invariant and getattr(
             self.config, "use_custom_finalize", False
         ):
@@ -1203,7 +1259,13 @@ class BlockScaledSymmBuffer:
         if self.config.reduce_topk_in_kernel:
             # red.add accumulation base: zero the output every launch.
             self.output_activation.zero_()
-        elif not getattr(self.kernel, "masks_invalid_combine_slots", False):
+        elif not (
+            getattr(self.kernel, "masks_invalid_combine_slots", False)
+            or (
+                self.config.provider == "cutedsl_internal"
+                and self.config.kernel_variant == "genphase"
+            )
+        ):
             # Invalid routes do not write a combine slot. Clear those slots on
             # every launch so a masked route cannot reuse an earlier result.
             invalid = (self.topk_idx < 0) | (
