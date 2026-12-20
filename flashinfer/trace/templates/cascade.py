@@ -32,12 +32,16 @@ def _merge_state_reference(v_a, s_a, v_b, s_b):
     v_a_f32 = v_a.to(torch.float32)
     v_b_f32 = v_b.to(torch.float32)
     s_max = torch.maximum(s_a, s_b)
+    # Two empty segments have zero mass. Avoid -inf - (-inf) and
+    # normalize their zero numerator by one, keeping log(0) for the LSE.
+    empty = torch.isneginf(s_max)
+    s_max = s_max.masked_fill(empty, 0.0)
     exp_a = torch.exp(s_a - s_max)
     exp_b = torch.exp(s_b - s_max)
     exp_sum = exp_a + exp_b
     v_merged = (
         v_a_f32 * exp_a.unsqueeze(-1) + v_b_f32 * exp_b.unsqueeze(-1)
-    ) / exp_sum.unsqueeze(-1)
+    ) / exp_sum.masked_fill(empty, 1.0).unsqueeze(-1)
     s_merged = (s_max + torch.log(exp_sum)) / math.log(2.0)
     return v_merged.to(v_a.dtype), s_merged.to(torch.float32)
 

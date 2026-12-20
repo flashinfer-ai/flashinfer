@@ -41,6 +41,10 @@ def test_merge_state_replay_preserves_value_dtype(source, dtype):
     s_a = torch.zeros(shape[:2])
     s_b = torch.zeros_like(s_a)
     s_b[1].fill_(2)
+    # Empty attention segments have a base-2 LSE of -inf. Mix heads
+    # with two, one and no empty segments in the same row.
+    s_a[1, :2] = -torch.inf
+    s_b[1, 1:3] = -torch.inf
     inputs = dict(v_a=v_a, s_a=s_a, v_b=v_b, s_b=s_b)
     if source == "generated":
         definition = merge_state.fi_trace(**inputs)
@@ -56,6 +60,9 @@ def test_merge_state_replay_preserves_value_dtype(source, dtype):
     # Base-2 LSEs 0 and 2 give relative weights 1:4 on the second row.
     expected = v_a.clone()
     expected[1].fill_(-7.0 / 5.0)
+    expected[1, 0] = v_b[1, 0]
+    expected[1, 1] = 0
+    expected[1, 2] = v_a[1, 2]
     assert values.dtype == getattr(torch, definition["outputs"]["v_merged"]["dtype"])
     torch.testing.assert_close(values, expected, atol=0, rtol=0)
     torch.testing.assert_close(scores, torch.logaddexp2(s_a, s_b))
