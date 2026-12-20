@@ -9,8 +9,6 @@
 
 #include <cutlass/cutlass.h>
 
-#include <type_traits>
-
 #include "../../math.cuh"
 #include "cute/tensor.hpp"
 #include "cutlass/gemm/collective/collective_builder.hpp"
@@ -67,11 +65,7 @@ __forceinline__ __device__ void write_O(ElemO* O, const TiledCopyO& tiled_copy_O
 
 template <typename Ktraits>
 struct CollectiveEpilogue {
-  template <typename T, typename = void>
-  struct HasPackGQA : std::false_type {};
-  template <typename T>
-  struct HasPackGQA<T, std::void_t<decltype(T::PACK_GQA)>> : std::bool_constant<T::PACK_GQA> {};
-  static constexpr bool PACK_GQA = HasPackGQA<Ktraits>::value;
+  static constexpr bool PACK_GQA = Ktraits::PACK_GQA;
 
   using DTypeO = typename Ktraits::DTypeO;
   static constexpr int CTA_Q = Ktraits::CTA_Q;
@@ -138,6 +132,8 @@ struct CollectiveEpilogue {
     float* lse_ptr;
     LayoutLseT const layout_LSE;
     int group_size = 1;
+    float* o_accum_ptr = nullptr;
+    float* lse_accum_ptr = nullptr;
   };
 
   // Device side kernel params
@@ -148,11 +144,14 @@ struct CollectiveEpilogue {
     LayoutLseT const layout_LSE;
     int group_size = 1;
     cutlass::FastDivmod group_size_fastdiv = cutlass::FastDivmod(1);
+    float* o_accum_ptr = nullptr;
+    float* lse_accum_ptr = nullptr;
   };
 
   static Params to_underlying_arguments(Arguments const& args) {
-    return {args.O_ptr,      args.layout_O,   args.lse_ptr,
-            args.layout_LSE, args.group_size, cutlass::FastDivmod(args.group_size)};
+    return {args.O_ptr,       args.layout_O,     args.lse_ptr,
+            args.layout_LSE,  args.group_size,   cutlass::FastDivmod(args.group_size),
+            args.o_accum_ptr, args.lse_accum_ptr};
   }
 
   // qo_head_idx is the base query head of this KV head in the packed schedule.
@@ -167,34 +166,42 @@ struct CollectiveEpilogue {
     mLSE(qo_head_idx + g, qo_indptr + q_pos) = value;
   }
 
-  template <bool ZERO, typename SMemO>
-  static CUTLASS_DEVICE void store_packed_o(Params const& params, SMemO const& sO, int thread_idx,
-                                            int qo_tile_idx, int qo_head_idx, int qo_indptr,
-                                            int qo_len) {
+  template <bool ZERO>
+  static CUTLASS_DEVICE void store_packed_o(Params const& params, DTypeO* smem_o_ptr,
+                                            int thread_idx, int qo_tile_idx, int qo_head_idx,
+                                            int qo_indptr, int qo_len) {
     using VecO = uint4;
     static_assert(sizeof(VecO) == VEC_SIZE * sizeof(DTypeO));
     auto thr_copy = TiledCopyO{}.get_slice(thread_idx);
-    Tensor tOsO = thr_copy.partition_S(sO);
     Tensor tOcO = thr_copy.partition_D(make_identity_tensor(select<0, 1>(TileShape_PDV{})));
-    auto src = recast<VecO>(flatten(tOsO));
     auto coords = flatten(tOcO);
+    static_assert(decltype(size(coords))::value % VEC_SIZE == 0);
+    constexpr int num_vecs = decltype(size(coords))::value / VEC_SIZE;
     const auto stride_n = stride<0>(params.layout_O);
     const auto stride_h = stride<2>(params.layout_O);
     DTypeO* base = params.O_ptr + qo_indptr * stride_n + qo_head_idx * stride_h;
+    auto write_rows = [&](auto&& load_vec) {
 #pragma unroll
-    for (int i = 0; i < size(src); ++i) {
-      auto coord = coords(i * VEC_SIZE);
-      const int m = qo_tile_idx * CTA_Q + get<0>(coord);
-      if (m < qo_len * params.group_size) {
-        int q_pos, g;
-        params.group_size_fastdiv(q_pos, g, m);
-        auto dst = reinterpret_cast<VecO*>(base + q_pos * stride_n + g * stride_h + get<1>(coord));
-        if constexpr (ZERO) {
-          *dst = VecO{};
-        } else {
-          *dst = src(i);
+      for (int i = 0; i < num_vecs; ++i) {
+        auto coord = coords(i * VEC_SIZE);
+        const int m = qo_tile_idx * CTA_Q + get<0>(coord);
+        if (m < qo_len * params.group_size) {
+          int q_pos, g;
+          params.group_size_fastdiv(q_pos, g, m);
+          auto dst =
+              reinterpret_cast<VecO*>(base + q_pos * stride_n + g * stride_h + get<1>(coord));
+          *dst = load_vec(i);
         }
       }
+    };
+    if constexpr (ZERO) {
+      (void)smem_o_ptr;
+      write_rows([](int) { return VecO{}; });
+    } else {
+      Tensor sO = make_tensor(make_smem_ptr(smem_o_ptr), SmemLayoutO{});
+      auto src = recast<VecO>(flatten(thr_copy.partition_S(sO)));
+      static_assert(decltype(size(src))::value == num_vecs);
+      write_rows([&](int i) { return src(i); });
     }
   }
 
@@ -221,7 +228,9 @@ struct CollectiveEpilogue {
     cutlass::arch::NamedBarrier::sync(NUM_MMA_THREADS,
                                       /*id=*/static_cast<int>(NamedBarriers::kValueEmpty));
     cute::copy(smem_tiled_copy_O, tOrO_retile, tOsO);
-    cutlass::arch::fence_view_async_shared();  // ensure smem writes are visible to TMA
+    if constexpr (!PACK_GQA) {
+      cutlass::arch::fence_view_async_shared();  // ensure smem writes are visible to TMA
+    }
 
     Tensor cO = cute::make_identity_tensor(select<0, 1>(TileShape_PDV{}));
     auto thread_mma = tiled_mma.get_thread_slice(thread_idx);
@@ -242,21 +251,102 @@ struct CollectiveEpilogue {
       }
     }
 
-    // Arrive only once: sync also counts arrivals, so a preceding arrive can
-    // release this barrier before all MMA WGs finish STSM O.
+    // Wait for all MMA warpgroups to finish STSM O before reading sO.
     cutlass::arch::NamedBarrier::sync(NUM_MMA_THREADS,
                                       cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
-    TiledCopyO gmem_tiled_copy_O;
     if constexpr (PACK_GQA) {
-      store_packed_o<false>(epilogue_params, sO, thread_idx, qo_tile_idx, qo_head_idx, qo_indptr,
-                            qo_len);
-      // The last warp can have no valid rows. Wait for every reader of the
-      // aliased O buffer before producers reuse it for the next V tile.
+      store_packed_o<false>(epilogue_params, shared_storage.smem_o.data(), thread_idx, qo_tile_idx,
+                            qo_head_idx, qo_indptr, qo_len);
+      // Order generic sO reads before TMA refills the aliased smem_v buffer, and
+      // have every MMA thread arrive (even warps with no valid rows).
+      cutlass::arch::fence_view_async_shared();
       shared_storage.barrier_O.arrive();
     } else {
+      TiledCopyO gmem_tiled_copy_O;
       write_O<NUM_COPY_THREADS>(epilogue_params.O_ptr, gmem_tiled_copy_O, epilogue_params.layout_O,
                                 select<0, 1>(TileShape_PDV{}), sO, thread_idx, qo_tile_idx,
                                 qo_head_idx, qo_indptr, qo_len, NUM_WARPS - 1);
+    }
+  }
+
+  template <typename BlockCoord, typename SharedStorage, typename FrgTensorO, typename FrgTensorLSE,
+            typename TiledMma>
+  CUTLASS_DEVICE void store_partial(Params const& epilogue_params, FrgTensorO const& tOrO,
+                                    FrgTensorLSE const& lse, SharedStorage& shared_storage,
+                                    TiledMma tiled_mma, int thread_idx,
+                                    BlockCoord const& block_coord, int split_idx, int num_splits,
+                                    int partial_slot_base) {
+    auto [qo_tile_idx, qo_head_idx, kv_head_idx, qo_indptr, kv_indptr, qo_len, kv_len, batch_idx] =
+        block_coord;
+    if constexpr (PACK_GQA) {
+      // Producers wait on barrier_O before refilling smem_v for the next work item.
+      // mma_f16 has already released pipeline_v and we never touch smem_o here.
+      shared_storage.barrier_O.arrive();
+    } else {
+      (void)shared_storage;
+    }
+
+    const int valid_rows =
+        min(CTA_Q, (PACK_GQA ? qo_len * epilogue_params.group_size : qo_len) - qo_tile_idx * CTA_Q);
+    if (valid_rows <= 0) return;
+
+    Tensor cO = cute::make_identity_tensor(select<0, 1>(TileShape_PDV{}));
+    auto thread_mma = tiled_mma.get_thread_slice(thread_idx);
+    Tensor tOcO = thread_mma.partition_C(cO);
+    static_assert(decltype(size<0, 0>(tOcO))::value == 2);
+    static_assert(decltype(size<0, 1>(tOcO))::value == 2);
+
+    float* o_base =
+        epilogue_params.o_accum_ptr + int64_t(partial_slot_base + split_idx) * HEAD_DIM_VO;
+    float* lse_base = epilogue_params.lse_accum_ptr + int64_t(partial_slot_base + split_idx);
+
+    CUTLASS_PRAGMA_UNROLL
+    for (int m_atom = 0; m_atom < size<1>(tOrO); ++m_atom) {
+      CUTLASS_PRAGMA_UNROLL
+      for (int m_in = 0; m_in < size<0, 1>(tOrO); ++m_in) {
+        const int local_row = get<0>(tOcO(make_coord(_0{}, m_in, _0{}), m_atom, _0{}));
+        if (local_row < valid_rows) {
+          float* row_o = o_base + int64_t(local_row) * num_splits * HEAD_DIM_VO;
+          CUTLASS_PRAGMA_UNROLL
+          for (int n_atom = 0; n_atom < size<2>(tOrO); ++n_atom) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int v = 0; v < size<0, 2>(tOrO); ++v) {
+              const int col0 = get<1>(tOcO(make_coord(_0{}, m_in, v), m_atom, n_atom));
+              const float v0 = static_cast<float>(tOrO(make_coord(_0{}, m_in, v), m_atom, n_atom));
+              const float v1 = static_cast<float>(tOrO(make_coord(_1{}, m_in, v), m_atom, n_atom));
+              *reinterpret_cast<float2*>(row_o + col0) = make_float2(v0, v1);
+            }
+          }
+        }
+      }
+    }
+
+    Tensor tOcO_row = tOcO(make_coord(_0{}, _, _0{}), _, _0{});
+    CUTE_STATIC_ASSERT_V(size(lse) == size(tOcO_row));
+    if (get<1>(tOcO_row(_0{})) == 0) {
+#pragma unroll
+      for (int mi = 0; mi < size(lse); ++mi) {
+        const int local_row = get<0>(tOcO_row(mi));
+        if (local_row < valid_rows) {
+          lse_base[int64_t(local_row) * num_splits] = lse(mi);
+        }
+      }
+    }
+  }
+
+  template <typename BlockCoord>
+  CUTLASS_DEVICE void store_zero_partial(Params const& epilogue_params, int thread_idx,
+                                         BlockCoord const& block_coord, int split_idx,
+                                         int num_splits, int partial_slot_base) {
+    auto [qo_tile_idx, qo_head_idx, kv_head_idx, qo_indptr, kv_indptr, qo_len, kv_len, batch_idx] =
+        block_coord;
+    static_assert(CTA_Q <= NUM_MMA_THREADS);
+    const int valid_rows =
+        min(CTA_Q, (PACK_GQA ? qo_len * epilogue_params.group_size : qo_len) - qo_tile_idx * CTA_Q);
+    if (thread_idx < valid_rows) {
+      epilogue_params
+          .lse_accum_ptr[partial_slot_base + int64_t(thread_idx) * num_splits + split_idx] =
+          -math::inf;
     }
   }
 
@@ -271,10 +361,9 @@ struct CollectiveEpilogue {
     auto [qo_tile_idx, qo_head_idx, kv_head_idx, qo_indptr, kv_indptr, qo_len, kv_len, batch_idx] =
         block_coord;
     if constexpr (PACK_GQA) {
-      // Only the partition is needed here. Do not touch the shared V/O buffer.
-      Tensor sO = make_tensor(make_smem_ptr(shared_storage.smem_o.data()), SmemLayoutO{});
-      store_packed_o<true>(epilogue_params, sO, thread_idx, qo_tile_idx, qo_head_idx, qo_indptr,
-                           qo_len);
+      (void)shared_storage;
+      store_packed_o<true>(epilogue_params, nullptr, thread_idx, qo_tile_idx, qo_head_idx,
+                           qo_indptr, qo_len);
     } else {
       Tensor mO = make_tensor(make_gmem_ptr(epilogue_params.O_ptr), epilogue_params.layout_O);
       Tensor gO = get_local_tile_tensor(mO, select<0, 1>(TileShape_PDV{}), qo_head_idx, qo_indptr,

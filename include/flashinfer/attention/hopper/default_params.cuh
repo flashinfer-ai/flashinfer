@@ -112,6 +112,12 @@ struct BatchPrefillRaggedParams {
   bool causal;
   int cta_tile_q = 0;
   bool pack_gqa = false;
+
+  IdType* split_idx = nullptr;
+  IdType* num_splits = nullptr;
+  IdType* partial_slot_base = nullptr;
+  float* o_accum_ptr = nullptr;
+  float* lse_accum_ptr = nullptr;
 };
 
 template <typename DTypeQ_, typename DTypeKV_, typename DTypeO_, typename IdType_>
@@ -170,6 +176,12 @@ struct BatchPrefillPagedParams {
   bool causal;
   int cta_tile_q = 0;
   bool pack_gqa = false;
+
+  IdType* split_idx = nullptr;
+  IdType* num_splits = nullptr;
+  IdType* partial_slot_base = nullptr;
+  float* o_accum_ptr = nullptr;
+  float* lse_accum_ptr = nullptr;
 };
 
 }  // namespace flashinfer

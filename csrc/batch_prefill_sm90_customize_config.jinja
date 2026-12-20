@@ -68,6 +68,12 @@ struct RaggedParams {
   bool causal;
   int cta_tile_q = 0;
   bool pack_gqa = false;
+
+  IdType* split_idx = nullptr;
+  IdType* num_splits = nullptr;
+  IdType* partial_slot_base = nullptr;
+  float* o_accum_ptr = nullptr;
+  float* lse_accum_ptr = nullptr;
 };
 
 struct PagedParams {
@@ -121,6 +127,12 @@ struct PagedParams {
   bool causal;
   int cta_tile_q = 0;
   bool pack_gqa = false;
+
+  IdType* split_idx = nullptr;
+  IdType* num_splits = nullptr;
+  IdType* partial_slot_base = nullptr;
+  float* o_accum_ptr = nullptr;
+  float* lse_accum_ptr = nullptr;
 };
 
 {{ variant_decl }}

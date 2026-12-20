@@ -47,7 +47,15 @@ Array<int64_t> BatchPrefillWithKVCacheSM90Plan(
     ffi::TensorView kv_indptr, ffi::TensorView kv_len_arr, int64_t total_num_rows,
     int64_t batch_size, int64_t num_qo_heads, int64_t num_kv_heads, int64_t page_size,
     bool enable_cuda_graph, int64_t head_dim_qk, int64_t head_dim_vo, bool causal,
-    int64_t window_left) {
+    int64_t window_left, bool disable_split_kv) {
+  (void)window_left;
+  (void)disable_split_kv;
+  TVM_FFI_ICHECK_EQ(get_element_size(qo_indptr), sizeof(IdType))
+      << "qo_indptr dtype mismatch with compiled IdType";
+  TVM_FFI_ICHECK_EQ(get_element_size(kv_indptr), sizeof(IdType))
+      << "kv_indptr dtype mismatch with compiled IdType";
+  TVM_FFI_ICHECK_EQ(get_element_size(kv_len_arr), sizeof(IdType))
+      << "kv_len_arr dtype mismatch with compiled IdType";
   size_t float_workspace_size_in_bytes =
       float_workspace_buffer.size(0) * get_element_size(float_workspace_buffer);
   size_t int_workspace_size_in_bytes =
@@ -77,8 +85,15 @@ Array<int64_t> BatchPrefillWithKVCacheSM90WorkspaceSize(
     ffi::TensorView device_buffer, ffi::TensorView qo_indptr, ffi::TensorView kv_indptr,
     ffi::TensorView kv_len_arr, int64_t total_num_rows, int64_t batch_size, int64_t num_qo_heads,
     int64_t num_kv_heads, int64_t page_size, bool enable_cuda_graph, int64_t head_dim_qk,
-    int64_t head_dim_vo, bool causal, int64_t window_left) {
+    int64_t head_dim_vo, bool causal, int64_t window_left, bool disable_split_kv) {
   (void)window_left;
+  (void)disable_split_kv;
+  TVM_FFI_ICHECK_EQ(get_element_size(qo_indptr), sizeof(IdType))
+      << "qo_indptr dtype mismatch with compiled IdType";
+  TVM_FFI_ICHECK_EQ(get_element_size(kv_indptr), sizeof(IdType))
+      << "kv_indptr dtype mismatch with compiled IdType";
+  TVM_FFI_ICHECK_EQ(get_element_size(kv_len_arr), sizeof(IdType))
+      << "kv_len_arr dtype mismatch with compiled IdType";
   size_t float_workspace_size_in_bytes = 0;
   size_t int_workspace_size_in_bytes = 0;
 
@@ -120,6 +135,7 @@ void BatchPrefillWithRaggedKVCacheSM90Run(ffi::TensorView float_workspace_buffer
     TVM_FFI_ICHECK_EQ(lse.size(0), q.size(0));
     TVM_FFI_ICHECK_EQ(lse.size(1), q.size(1));
   }
+  if (q.size(0) == 0) return;
 
   void* float_buffer_ptr = float_workspace_buffer.data_ptr();
   void* int_buffer_ptr = int_workspace_buffer.data_ptr();
@@ -217,6 +233,7 @@ void BatchPrefillWithPagedKVCacheSM90Run(
     TVM_FFI_ICHECK_EQ(lse.size(0), q.size(0));
     TVM_FFI_ICHECK_EQ(lse.size(1), q.size(1));
   }
+  if (q.size(0) == 0) return;
   QKVLayout kv_layout = static_cast<QKVLayout>(layout);
   int64_t num_kv_heads, page_size;
   int64_t head_dim_qk = q.size(2);

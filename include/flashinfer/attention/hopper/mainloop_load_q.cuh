@@ -25,7 +25,7 @@
 
 namespace flashinfer {
 
-// Ragged and paged producers share Q's layout, but have different numbers of active warps.
+// Shared Q loader for ragged (1 producer warp) and paged (4 producer warps) mainloops.
 template <typename Ktraits, bool PACK_GQA>
 struct QueryLoader {
   using DTypeQ = typename Ktraits::DTypeQ;
@@ -65,8 +65,7 @@ struct QueryLoader {
                    cutlass::detail::TagToStrideB_t<cutlass::layout::ColumnMajor>,
                    Int<Ktraits::CTA_Q>, Int<Ktraits::HEAD_DIM_QK>>());
 
-      // Partition the swizzled destination exactly as for the paged K/V copies. Only the
-      // logical coordinates are linear. WGMMA reads this same SmemLayoutQ.
+      // Preserve the swizzled Q layout expected by WGMMA.
       auto thr_copy = GmemTiledCopyQ_Simt{}.get_slice(threadIdx.x);
       Tensor tQsQ = thr_copy.partition_D(sQ);
       Tensor tQcQ = thr_copy.partition_D(make_identity_tensor(TileShapeQ{}));
@@ -88,8 +87,7 @@ struct QueryLoader {
         cutlass::arch::cp_async_zfill<sizeof(VecQ), cutlass::arch::CacheOperation::Global>(
             &dst(i), src, valid);
       }
-      // As in PipelineAsync::producer_commit, cpasync_barrier_arrive adds a pending
-      // arrival for the copies. Each producer must also release its initial arrival.
+      // Track pending cp.async copies, then release each producer's barrier arrival.
       cutlass::arch::cpasync_barrier_arrive(
           reinterpret_cast<uint64_t const*>(&shared_storage.barrier_Q));
       shared_storage.barrier_Q.arrive();

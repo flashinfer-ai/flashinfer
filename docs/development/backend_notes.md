@@ -106,14 +106,29 @@ of each KV head in one tile. Only standard and soft-capped attention opt in.
 FP8, custom variants and schedules shared across heads keep the original
 query-head mapping. Eager planning compares the tile counts summed over
 requests. A packed tile has 64 rows when the longest packed query fits, or when
-splitting from 128-row to 64-row tiles reduces wave cost
-(`11 * ceil_div(tiles_64, SM_count) <= 20 * ceil_div(tiles_128, SM_count)`,
-since a 1-warpgroup 64-row wave runs in roughly 0.55x the time of a 2-warpgroup
-128-row wave) and fits the persistent schedule; otherwise 128.
+splitting from 128-row to 64-row tiles fits in the same number of SM waves
+(`ceil_div(tiles_64, SM_count) <= ceil_div(tiles_128, SM_count)`) and fits the
+persistent schedule; otherwise 128.
 Packing must reduce the tile count and fit the persistent schedule in the
-integer workspace with at most 4096 tiles per KV head. The 64-row packed kernel uses a 3-stage KV pipeline and keeps QK and PV
-overlapped in its single consumer warpgroup. Paged `HEAD_DIM_VO == 256` uses
-`CTA_KV = 64`.
+integer workspace with at most 4096 tiles per KV head. The 64-row packed
+kernel uses a 3-stage KV pipeline (`CTA_KV = 64` for `HEAD_DIM_VO == 256`,
+`128` otherwise) and keeps QK and PV overlapped in its single consumer
+warpgroup; 128-row packed paged kernels use a 2-stage pipeline with
+`CTA_KV = 64` for `HEAD_DIM_VO == 256` and `128` otherwise (unpacked paged
+`HEAD_DIM_VO == 256` keeps `CTA_KV = 32`).
+
+### Hopper FA3 Split-KV
+
+When an eligible standard or soft-capped FA3 plan leaves SMs under-occupied or
+imbalanced on long KV contexts (`effective_kv >= 1024`, unwindowed, non-FP8,
+non-multi-item-scoring, and `disable_split_kv=False`), `PrefillSM90Plan`
+partitions KV tiles across splits and launches `SplitKVCombineKernel` to merge
+partial `(O, LSE)` outputs in `float32`. If the caller's float or int workspace
+cannot fit the split schedule, the planner falls back cleanly to unsplit
+execution without raising. Under CUDA graph capture, split-KV reserves fixed
+workspace capacities and runs a persistent combine grid so `plan_info` stays
+invariant across replays; `disable_split_kv` cannot change across replans of a
+captured FA3 wrapper.
 
 CUDA graphs retain the kernel specialization and schedule pointers. Plan
 using the fixed row capacity and batch size to estimate the query length
@@ -121,9 +136,10 @@ and wave counts, and reserve space for per-request rounding. Repartitioning
 rows on replay may change the work lists while preserving all offsets.
 
 For non-FP8 paged queries of at most 64 tokens, native auto routing keeps
-FA3 when the packed query reaches 64 rows, there are at least
-`min(64, SM_count // 2)` tiles across KV heads (using the same wave-aware
-64- vs 128-row tile selection as `PrefillSM90Plan`) and the tiles are at
+FA3 when the packed query reaches 64 rows, tiles reach at least
+`(SM_count * 3) // 4` for single-warpgroup `CTA_Q = 64` or `min(64, SM_count // 2)`
+for 2-warpgroup `CTA_Q = 128` across KV heads (using the same wave-aware
+64- vs 128-row tile selection as `PrefillSM90Plan`), and the tiles are at
 least half full on average. The cuDNN admission checks below still apply.
 
 ### Hopper ragged declaration cache

@@ -370,7 +370,17 @@ def test_noncausal_blackwell_does_not_inherit_hopper_admission(dtype, monkeypatc
 
 @pytest.mark.parametrize("use_cuda_graph", [False, True])
 def test_native_short_query_wave_occupancy_routing(monkeypatch, use_cuda_graph):
-    def decide(qs, *, hq, hk, sms=78, dim=128, dtype=torch.bfloat16, capacity=None):
+    def decide(
+        qs,
+        *,
+        hq,
+        hk,
+        sms=78,
+        dim=128,
+        dtype=torch.bfloat16,
+        capacity=None,
+        jit_module=None,
+    ):
         monkeypatch.setattr(fp, "determine_attention_backend", lambda *a, **k: "fa3")
         monkeypatch.setattr(fp, "get_device_sm_count", lambda device: sms)
         w = fp.BatchPrefillWithPagedKVCacheWrapper.__new__(
@@ -381,6 +391,7 @@ def test_native_short_query_wave_occupancy_routing(monkeypatch, use_cuda_graph):
             _cuda_graph_backend=None,
             _use_cuda_graph=use_cuda_graph,
             _max_total_num_rows=capacity,
+            _jit_module=jit_module,
         )
         qo_indptr = torch.tensor([0, *accumulate(qs)], dtype=torch.int32)
         return w._determine_auto_backend(
@@ -400,7 +411,49 @@ def test_native_short_query_wave_occupancy_routing(monkeypatch, use_cuda_graph):
     assert decide([4] * 16, hq=8, hk=1, sms=78) == "fa2"
     assert decide([16] * 8, hq=8, hk=1, sms=78) == "fa2"
     assert decide([1] * 63 + [8], hq=8, hk=1, sms=78) == "fa2"
-    # H100 (132 SMs): B=2, q=64, G=4, hk=8 lifts 32@128 -> 64@64 tiles (FA3); B=1 stays FA2.
-    assert decide([64] * 2, hq=32, hk=8, sms=132) == "fa3"
+    # H100/H200 (132 SMs): CTA_Q=64 needs >=99 tiles (75% SM); CTA_Q=128 needs >=64.
+    assert (
+        decide([8] * 8, hq=64, hk=8, sms=132) == "fa2"
+    )  # 64 tiles of CTA_Q=64 (48% SM)
+    assert decide([8] * 12, hq=64, hk=8, sms=132) == "fa2"  # 96 tiles < 99
+    assert decide([8] * 13, hq=64, hk=8, sms=132) == "fa3"  # 104 tiles >= 99
+    assert decide([8] * 16, hq=64, hk=8, sms=132) == "fa3"  # 128 tiles >= 99
+    assert decide([7] * 16, hq=64, hk=8, sms=132) == "fa2"  # packed_q=56 < 64
+    assert decide([8] + [1] * 15, hq=64, hk=8, sms=132) == "fa2"  # <50% full
+    # Exactly half full at >=99 tiles, then one fewer token with the same tile count.
+    half_cap = 128 if use_cuda_graph else None
+    assert (
+        decide([8] * 4 + [3] * 8 + [2] * 4, hq=64, hk=8, sms=132, capacity=half_cap)
+        == "fa3"
+    )
+    assert (
+        decide([8] * 4 + [3] * 7 + [2] * 5, hq=64, hk=8, sms=132, capacity=half_cap)
+        == "fa2"
+    )
+    # 16*1*4=64 tiles of CTA_Q=128 split into 128 tiles of CTA_Q=64 (1 wave on 132 SMs).
+    assert decide([64] * 16, hq=8, hk=1, sms=132) == "fa3"
+    assert decide([64] * 4, hq=32, hk=16, sms=132, dim=256) == "fa3"
     assert decide([64] * 1, hq=32, hk=8, sms=132) == "fa2"
+    assert decide([64] * 2, hq=32, hk=8, sms=132) == "fa2"  # 64 tiles of CTA_Q=64 < 99
+    assert (
+        decide([64] * 4, hq=32, hk=8, sms=132) == "fa3"
+    )  # 128 tiles of CTA_Q=64 >= 99
+    # Multi-wave batches stay CTA_Q=128 (never split 5 waves -> 9 waves of CTA_Q=64).
+    assert decide([64] * 8, hq=64, hk=8, sms=132) == "fa3"
+    cta_q_mix, _ = fp._select_short_query_fa3_tile(
+        [512, 512] + [1] * 6, 1030, 512, 64, 8, 128, 132, False, None, True
+    )
+    assert cta_q_mix == 128
+    # Custom JIT modules do not assume PACK_GQA.
+    assert decide([8] * 16, hq=64, hk=8, sms=132, jit_module=object()) == "fa2"
+    # Exceeding the 4096 persistent works/head cap disables packing or CTA_Q=64.
+    assert decide([32] * 2049, hq=64, hk=8, sms=132) == "fa2"
+    if not use_cuda_graph:
+        assert decide([32] * 2048, hq=64, hk=8, sms=132) == "fa3"
+        # base_works=3400 <= 4096 stays CTA_Q=128 (<50% full -> fa2).
+        assert decide([17] * 1400 + [1] * 600, hq=8, hk=1, sms=132) == "fa2"
+    else:
+        # Graph capacity with q_est=128, G=2 has fewer_tiles=False (unpacked CTA_Q=128).
+        assert decide([32] * 8, hq=32, hk=16, sms=132, capacity=1024) == "fa2"
+        assert decide([32] * 8, hq=32, hk=16, sms=132, capacity=512) == "fa3"
     assert not torch.cuda.is_initialized()

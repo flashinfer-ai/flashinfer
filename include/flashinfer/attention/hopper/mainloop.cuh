@@ -168,7 +168,8 @@ struct CollectiveMainloop {
                            PipelineState& smem_pipe_write_v, SharedStorage& shared_storage,
                            Scheduler& scheduler, typename Scheduler::Params const& scheduler_params,
                            typename Scheduler::WorkTileInfo& work_tile_info,
-                           BlockCoord const& block_coord, int work_idx) {
+                           BlockCoord const& block_coord, int work_idx, int kv_tile_start = 0,
+                           int kv_tile_end = -1) {
     Tensor sK = make_tensor(make_smem_ptr(shared_storage.smem_k.data()), SmemLayoutK{});
     Tensor sV = make_tensor(make_smem_ptr(shared_storage.smem_v.data()), SmemLayoutV{});
 
@@ -191,12 +192,16 @@ struct CollectiveMainloop {
         tma_partition(mainloop_params.tma_load_V, _0{}, Layout<_1>{}, group_modes<0, 2>(sV),
                       group_modes<0, 2>(gV));  // (TMA, k), (TMA, PIPE)
 
-    int num_kv_tiles = get_num_kv_tiles(mainloop_params, q_tile_idx, qo_len, kv_len);
+    int num_kv_tiles = kv_tile_end >= 0
+                           ? kv_tile_end
+                           : get_num_kv_tiles(mainloop_params, q_tile_idx, qo_len, kv_len);
     int kv_tile_idx = num_kv_tiles - 1;
-    int swa_begin_kv_tile_idx = 0;
+    int begin_kv_tile_idx = kv_tile_start;
     if constexpr (LEFT_SLIDING_WINDOW) {
-      swa_begin_kv_tile_idx = get_swa_begin_kv_tile_idx<CTA_Q, CTA_KV, PACK_GQA>(
-          mainloop_params.window_left, q_tile_idx, qo_len, kv_len, mainloop_params.group_size);
+      begin_kv_tile_idx = max(
+          get_swa_begin_kv_tile_idx<CTA_Q, CTA_KV, PACK_GQA>(
+              mainloop_params.window_left, q_tile_idx, qo_len, kv_len, mainloop_params.group_size),
+          kv_tile_start);
     }
 
     int lane_predicate = cute::elect_one_sync();
@@ -219,7 +224,7 @@ struct CollectiveMainloop {
 
     if (lane_predicate) {
 #pragma unroll 2
-      for (; kv_tile_idx > swa_begin_kv_tile_idx; --kv_tile_idx) {
+      for (; kv_tile_idx > begin_kv_tile_idx; --kv_tile_idx) {
         pipeline_k.producer_acquire(smem_pipe_write_k);
         copy(mainloop_params.tma_load_K.with(*pipeline_k.producer_get_barrier(smem_pipe_write_k),
                                              /*mcast_mask=*/0),

@@ -19,7 +19,7 @@
 
 namespace flashinfer {
 
-// User variants predating LogitsMask can implement only LogitsTransform.
+// Support older custom variants without LogitsMask.
 template <typename Variant, typename Params, typename = void>
 struct HasLogitsMask : std::false_type {};
 
@@ -32,15 +32,17 @@ template <typename Ktraits, bool LEFT_SLIDING_WINDOW, bool CAUSAL, bool MULTIITE
           bool PACK_GQA, typename WarpScheduler, typename AttentionVariant, typename Params,
           typename MainloopPipeline, typename PipelineState, typename SharedStorage,
           typename FrgTensorO, typename AttentionUpdater>
-CUTLASS_DEVICE void mma_f16(
-    const Params& mainloop_params, AttentionVariant& variant, MainloopPipeline pipeline_k,
-    MainloopPipeline pipeline_v, PipelineState& smem_pipe_read_k, PipelineState& smem_pipe_read_v,
-    FrgTensorO& tOrO, AttentionUpdater& attention_updater, int kv_tile_idx_count,
-    int swa_begin_kv_tile_idx, int swa_end_kv_tile_idx, int thread_idx, int work_idx,
-    int q_tile_idx, SharedStorage& shared_storage, const int32_t qo_len, const int32_t kv_len,
-    const int32_t qo_head_idx, const int32_t kv_head_idx, int batch_idx, const uint32_t prefix_len,
-    uint16_t* token_pos_in_items, const int num_kv_tiles_outside_items_window = 0,
-    const int num_kv_tiles_prefix = 0) {
+CUTLASS_DEVICE void mma_f16(const Params& mainloop_params, AttentionVariant& variant,
+                            MainloopPipeline pipeline_k, MainloopPipeline pipeline_v,
+                            PipelineState& smem_pipe_read_k, PipelineState& smem_pipe_read_v,
+                            FrgTensorO& tOrO, AttentionUpdater& attention_updater, int kv_tile_end,
+                            int swa_begin_kv_tile_idx, int swa_end_kv_tile_idx, int thread_idx,
+                            int work_idx, int q_tile_idx, SharedStorage& shared_storage,
+                            const int32_t qo_len, const int32_t kv_len, const int32_t qo_head_idx,
+                            const int32_t kv_head_idx, int batch_idx, const uint32_t prefix_len,
+                            uint16_t* token_pos_in_items,
+                            const int num_kv_tiles_outside_items_window = 0,
+                            const int num_kv_tiles_prefix = 0, const int kv_tile_start = 0) {
   using DTypeQ = typename Ktraits::DTypeQ;
   using DTypeKV = typename Ktraits::DTypeKV;
   using IdType = typename Ktraits::IdType;
@@ -74,7 +76,11 @@ CUTLASS_DEVICE void mma_f16(
   };
 
   tiled_mma_pv.accumulate_ = GMMA::ScaleOut::Zero;
-  int kv_tile_idx = kv_tile_idx_count - 1;
+  int kv_tile_idx = kv_tile_end - 1;
+  const int begin_kv_tile_idx =
+      LEFT_SLIDING_WINDOW ? max(swa_begin_kv_tile_idx, kv_tile_start) : kv_tile_start;
+  const int unmasked_floor =
+      LEFT_SLIDING_WINDOW ? max(swa_end_kv_tile_idx + 1, kv_tile_start) : kv_tile_start;
 
   cutlass::ConsumerToken barrier_token =
       static_cast<cutlass::BarrierStatus>(shared_storage.barrier_Q.try_wait(work_idx % 2));
@@ -90,12 +96,14 @@ CUTLASS_DEVICE void mma_f16(
                                       tSrS);
   WarpScheduler::barrier_arrive();
 
-  if (!PACK_GQA && work_idx != 0) {
-    int lane_predicate = cute::elect_one_sync();
-    if (cutlass::canonical_warp_idx_sync() == Ktraits::NUM_WARPS - 1 && lane_predicate) {
+  if constexpr (!PACK_GQA) {
+    if (work_idx != 0) {
+      int lane_predicate = cute::elect_one_sync();
+      if (cutlass::canonical_warp_idx_sync() == Ktraits::NUM_WARPS - 1 && lane_predicate) {
 #pragma unroll
-      for (uint32_t cta_id = 0; cta_id < 1; ++cta_id) {
-        shared_storage.barrier_O.arrive(cta_id, lane_predicate);
+        for (uint32_t cta_id = 0; cta_id < 1; ++cta_id) {
+          shared_storage.barrier_O.arrive(cta_id, lane_predicate);
+        }
       }
     }
   }
@@ -103,8 +111,7 @@ CUTLASS_DEVICE void mma_f16(
   pipeline_k.consumer_release(smem_pipe_read_k);
   ++smem_pipe_read_k;
 
-  // GMMA accumulators have layout ((2 columns, 2 rows, V), 1, MMA_N). Decode both
-  // packed rows once, including tiles that split a token across two CTAs.
+  // Decode each thread's two Q rows once from the ((2, 2, V), 1, MMA_N) layout.
   Tensor cS = cute::make_identity_tensor(select<0, 1>(TileShape_QKD{}));
   Tensor tScS = threadMmaQK.partition_C(cS);
   static_assert(decltype(size<0, 0>(tScS))::value == 2);
@@ -127,7 +134,7 @@ CUTLASS_DEVICE void mma_f16(
   }
   auto transform = [&](decltype(tSrS)& scores, int i, int mi, int kv_idx) {
     if constexpr (!SupportsPackGQA<AttentionVariant>::value) {
-      // User transforms and masks can index auxiliary tensors by the logical coordinates.
+      // Guard padded coordinates before user transforms/masks.
       if (row_qo_idx[mi] >= qo_len || kv_idx >= kv_len) {
         scores(i) = AttentionUpdater::fill_value;
         return;
@@ -183,12 +190,17 @@ CUTLASS_DEVICE void mma_f16(
     int result = kv_tile_idx - 1;
     if constexpr (MULTIITEMSCORING) {
       if ((kv_tile_idx == num_kv_tiles_outside_items_window) &
-          (kv_tile_idx >= num_kv_tiles_prefix)) {
+          (kv_tile_idx >= num_kv_tiles_prefix) & (num_kv_tiles_prefix > 0)) {
         result = num_kv_tiles_prefix - 1;
       }
     }
     return result;
   };
+  const int kv_diag_min =
+      get_q_pos_min<CTA_Q, PACK_GQA>(q_tile_idx, mainloop_params.group_size) + kv_len - qo_len;
+  const bool skip_causal_mask =
+      CAUSAL && !MULTIITEMSCORING &&
+      (kv_tile_idx * CTA_KV + CTA_KV <= std::min(kv_len, kv_diag_min + 1));
   {
 #pragma unroll
     for (int i = 0; i < size(tSrS); ++i) {
@@ -202,7 +214,7 @@ CUTLASS_DEVICE void mma_f16(
           tSrS(i) = AttentionUpdater::fill_value;
         }
       } else {
-        if (kv_idx >= std::min(kv_len, row_col_r[mi])) {
+        if (!skip_causal_mask && kv_idx >= std::min(kv_len, row_col_r[mi])) {
           tSrS(i) = AttentionUpdater::fill_value;
         }
       }
@@ -229,50 +241,52 @@ CUTLASS_DEVICE void mma_f16(
   constexpr int n_masking_steps = MULTIITEMSCORING ? (cute::ceil_div(CTA_Q, CTA_KV) + 1)
                                                    : (CAUSAL ? cute::ceil_div(CTA_Q, CTA_KV) : 0);
   // masking loops
-  // For multi item scoring, we use this loop only to mask along the diagonal
+  // For multi item scoring, we use this loop only to mask along the diagonal.
+  // Interior KV splits strictly below the causal diagonal skip the masking loop entirely.
+  if (!skip_causal_mask) {
 #pragma unroll
-  for (int masking_step = 0; masking_step < n_masking_steps && kv_tile_idx > swa_begin_kv_tile_idx;
-       ++masking_step, kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {
-    Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_QKD{}));
-    consumer_wait(pipeline_k, smem_pipe_read_k);
-    WarpScheduler::barrier_sync();
-    gemm</*init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read_k.index()),
-                                        tSrS);
-    if (masking_step > 0) {
-      attention_updater.rescale_o(tOrO);
-    }
-    consumer_wait(pipeline_v, smem_pipe_read_v);
-    gemm</*init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, tOrP,
-                                         tOrV(_, _, _, smem_pipe_read_v.index()), tOrO);
-    WarpScheduler::barrier_arrive();
-    warpgroup_wait<1>();
-    pipeline_k.consumer_release(smem_pipe_read_k);  // release K
+    for (int masking_step = 0; masking_step < n_masking_steps && kv_tile_idx > begin_kv_tile_idx;
+         ++masking_step, kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {
+      Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_QKD{}));
+      consumer_wait(pipeline_k, smem_pipe_read_k);
+      WarpScheduler::barrier_sync();
+      gemm</*init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ,
+                                          tSrK(_, _, _, smem_pipe_read_k.index()), tSrS);
+      if (masking_step > 0) {
+        attention_updater.rescale_o(tOrO);
+      }
+      consumer_wait(pipeline_v, smem_pipe_read_v);
+      gemm</*init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, tOrP,
+                                           tOrV(_, _, _, smem_pipe_read_v.index()), tOrO);
+      WarpScheduler::barrier_arrive();
+      warpgroup_wait<1>();
+      pipeline_k.consumer_release(smem_pipe_read_k);  // release K
 #pragma unroll
-    for (int i = 0; i < size(tSrS); ++i) {
-      const int mi = (i / 2) % 2;
-      int kv_idx = get<1>(tScS(i)) + kv_tile_idx_decrement(kv_tile_idx) * CTA_KV;
-      transform(tSrS, i, mi, kv_idx);
-      if constexpr (MULTIITEMSCORING) {
-        mask_multi_item_scoring(tSrS, i, mi, kv_idx);
-      } else {
-        if (kv_idx >= row_col_r[mi]) {
-          tSrS(i) = AttentionUpdater::fill_value;
+      for (int i = 0; i < size(tSrS); ++i) {
+        const int mi = (i / 2) % 2;
+        int kv_idx = get<1>(tScS(i)) + kv_tile_idx_decrement(kv_tile_idx) * CTA_KV;
+        transform(tSrS, i, mi, kv_idx);
+        if constexpr (MULTIITEMSCORING) {
+          mask_multi_item_scoring(tSrS, i, mi, kv_idx);
+        } else {
+          if (kv_idx >= row_col_r[mi]) {
+            tSrS(i) = AttentionUpdater::fill_value;
+          }
+        }
+        if constexpr (LEFT_SLIDING_WINDOW) {
+          if (kv_idx < row_col_l[mi]) {
+            tSrS(i) = AttentionUpdater::fill_value;
+          }
         }
       }
-      if constexpr (LEFT_SLIDING_WINDOW) {
-        if (kv_idx < row_col_l[mi]) {
-          tSrS(i) = AttentionUpdater::fill_value;
-        }
-      }
+      attention_updater.template update</*init=*/false>(tSrS);
+      warpgroup_wait<0>();
+      warpgroup_fence_operand(tOrP);
+      pipeline_v.consumer_release(smem_pipe_read_v);  // release V
+      ++smem_pipe_read_k;
+      ++smem_pipe_read_v;
+      p_buf = convert_s_to_p_array(tSrS);
     }
-    attention_updater.template update</*init=*/false>(tSrS);
-    warpgroup_wait<0>();
-    warpgroup_fence_operand(tOrP);
-    pipeline_v.consumer_release(smem_pipe_read_v);  // release V
-    ++smem_pipe_read_k;
-    ++smem_pipe_read_v;
-    auto p_next = convert_s_to_p_array(tSrS);
-    cute::copy(make_tensor(make_rmem_ptr<DTypeKV>(&p_next), tOrP.layout()), tOrP);
   }
 
   auto process_unmasked_scores = [&](auto& scores, int cur_kv_tile_idx, int next_kv_tile_idx) {
@@ -296,16 +310,13 @@ CUTLASS_DEVICE void mma_f16(
   };
 
   if constexpr (CTA_Q == 64) {
-    // A single math warpgroup has no ping-pong peer to hide a warpgroup_wait<0>()
-    // drain. Keep QK and PV back-to-back in the GMMA queue with warpgroup_wait<1>()
-    // and double-buffered P registers so softmax, F32->F16/BF16 conversion, and
-    // O rescaling stay overlapped with Tensor Core execution.
-    if (kv_tile_idx > swa_end_kv_tile_idx + 1) {
+    // With one consumer warpgroup, double-buffer P to overlap softmax with PV.
+    if (kv_tile_idx > unmasked_floor) {
       int next_kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx);
       consumer_wait(pipeline_k, smem_pipe_read_k);
       gemm</*init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ,
                                           tSrK(_, _, _, smem_pipe_read_k.index()), tSrS);
-      if (n_masking_steps > 0) {
+      if (kv_tile_idx < kv_tile_end - 1) {
         attention_updater.rescale_o(tOrO);
       }
       consumer_wait(pipeline_v, smem_pipe_read_v);
@@ -320,7 +331,7 @@ CUTLASS_DEVICE void mma_f16(
       kv_tile_idx = next_kv_tile_idx;
 
 #pragma unroll 1
-      for (; kv_tile_idx > swa_end_kv_tile_idx + 1;) {
+      for (; kv_tile_idx > unmasked_floor;) {
         next_kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx);
         consumer_wait(pipeline_k, smem_pipe_read_k);
         gemm</*init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ,
@@ -330,7 +341,7 @@ CUTLASS_DEVICE void mma_f16(
         warpgroup_fence_operand(tOrP);
         pipeline_v.consumer_release(smem_pipe_read_v);  // release V
         ++smem_pipe_read_v;
-        cute::copy(make_tensor(make_rmem_ptr<DTypeKV>(&p_next_buf), tOrP.layout()), tOrP);
+        p_buf = p_next_buf;
         attention_updater.rescale_o(tOrO);
         consumer_wait(pipeline_v, smem_pipe_read_v);
         gemm</*init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, tOrP,
@@ -349,12 +360,11 @@ CUTLASS_DEVICE void mma_f16(
       warpgroup_fence_operand(tOrP);
       pipeline_v.consumer_release(smem_pipe_read_v);  // release V
       ++smem_pipe_read_v;
-      cute::copy(make_tensor(make_rmem_ptr<DTypeKV>(&p_next_buf), tOrP.layout()), tOrP);
+      p_buf = p_next_buf;
     }
   } else {
 #pragma unroll 1
-    for (; kv_tile_idx > swa_end_kv_tile_idx + 1;
-         kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {
+    for (; kv_tile_idx > unmasked_floor; kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {
       Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_QKD{}));
       consumer_wait(pipeline_k, smem_pipe_read_k);
       WarpScheduler::barrier_sync();
@@ -373,14 +383,13 @@ CUTLASS_DEVICE void mma_f16(
       pipeline_v.consumer_release(smem_pipe_read_v);  // release V
       ++smem_pipe_read_k;
       ++smem_pipe_read_v;
-      auto p_next = convert_s_to_p_array(tSrS);
-      cute::copy(make_tensor(make_rmem_ptr<DTypeKV>(&p_next), tOrP.layout()), tOrP);
+      p_buf = convert_s_to_p_array(tSrS);
     }
   }
 
   if constexpr (LEFT_SLIDING_WINDOW) {
 #pragma unroll 1
-    for (; kv_tile_idx > swa_begin_kv_tile_idx; --kv_tile_idx) {
+    for (; kv_tile_idx > begin_kv_tile_idx; --kv_tile_idx) {
       Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_QKD{}));
       consumer_wait(pipeline_k, smem_pipe_read_k);
       WarpScheduler::barrier_sync();
@@ -408,8 +417,7 @@ CUTLASS_DEVICE void mma_f16(
       pipeline_v.consumer_release(smem_pipe_read_v);  // release V
       ++smem_pipe_read_k;
       ++smem_pipe_read_v;
-      auto p_next = convert_s_to_p_array(tSrS);
-      cute::copy(make_tensor(make_rmem_ptr<DTypeKV>(&p_next), tOrP.layout()), tOrP);
+      p_buf = convert_s_to_p_array(tSrS);
     }
   }
 

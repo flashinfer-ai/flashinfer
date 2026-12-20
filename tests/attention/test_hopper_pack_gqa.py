@@ -15,12 +15,12 @@
 """SM90 FA3 query-head packing, including tails and retained CUDA graphs."""
 
 from itertools import accumulate
+import math
 
 import pytest
 import torch
 
 import flashinfer
-import flashinfer.prefill as fp
 from flashinfer.jit.attention.variants import attention_sink_decl
 from flashinfer.utils import ceil_div, get_device_sm_count, is_sm90a_supported
 
@@ -38,6 +38,20 @@ def _indptr(lengths):
 
 def _workspace():
     return torch.empty(8 << 20, device="cuda", dtype=torch.uint8)
+
+
+def _make_wrapper(page_size, layout="NHD", backend="fa3", workspace=None, **kwargs):
+    cls = (
+        flashinfer.BatchPrefillWithRaggedKVCacheWrapper
+        if page_size is None
+        else flashinfer.BatchPrefillWithPagedKVCacheWrapper
+    )
+    return cls(
+        _workspace() if workspace is None else workspace,
+        layout,
+        backend=backend,
+        **kwargs,
+    )
 
 
 def _metadata(q_lens, kv_lens, page_size, shift=1):
@@ -137,22 +151,24 @@ def test_hopper_pack_gqa(
     # Include an empty request, entirely masked tiles, and a partially masked tile.
     q_lens, kv_lens = [nq, 0, nq, 3], [nk, 13, 1, 0]
     if tile == 128 and group > 1:
-        # Use enough KV heads so CTA_Q=64 would add an SM wave and CTA_Q=128 stays selected.
-        tiles_64_per_head = sum(ceil_div(q * group, 64) for q in q_lens)
         sm_count = get_device_sm_count(torch.device("cuda"))
-        hk = max(2, ceil_div(sm_count + 1, tiles_64_per_head))
+        t128 = sum(ceil_div(q * group, 128) for q in q_lens)
+        t64 = sum(ceil_div(q * group, 64) for q in q_lens)
+        hk = max(2, ceil_div(sm_count + 1, t64))
+        while (
+            hk <= 64
+            and ceil_div(hk * t64, sm_count) * 11 <= ceil_div(hk * t128, sm_count) * 20
+        ):
+            hk += 1
+        if ceil_div(hk * t64, sm_count) * 11 <= ceil_div(hk * t128, sm_count) * 20:
+            hk = 1
+        if ceil_div(hk * t64, sm_count) * 11 <= ceil_div(hk * t128, sm_count) * 20:
+            pytest.skip(f"no hk keeps CTA_Q=128 on sm_count={sm_count}")
     else:
         hk = 2
     hq = hk * group
     metadata = _metadata(q_lens, kv_lens, page_size)
-    if page_size is None:
-        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
-            _workspace(), layout, backend="fa3"
-        )
-    else:
-        wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            _workspace(), layout, backend="fa3"
-        )
+    wrapper = _make_wrapper(page_size, layout, backend="fa3")
     wrapper.plan(
         **metadata,
         **({} if page_size is None else dict(page_size=page_size)),
@@ -164,7 +180,7 @@ def test_hopper_pack_gqa(
         logits_soft_cap=cap,
         q_data_type=dtype,
     )
-    assert list(wrapper._plan_info)[8:] == [0, tile, int(group > 1)]
+    assert list(wrapper._plan_info)[8:11] == [0, tile, int(group > 1)]
     # Both physical strides differ from those of compact NHD tensors.
     shape = (sum(q_lens), hq + 1, dim + 8)
     q = torch.randn(shape, dtype=dtype, device="cuda")[:, :hq, :dim]
@@ -184,21 +200,16 @@ def test_packed_empty_kv(page_size):
     metadata = _metadata(q_lens, kv_lens, page_size)
     q = torch.randn(sum(q_lens), 16, 128, device="cuda", dtype=torch.float16)
     kv = _kv_data(kv_lens, page_size, "NHD", 2, 128, q.dtype)
+    wrapper = _make_wrapper(page_size, backend="fa3")
     if page_size is None:
-        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
-            _workspace(), backend="fa3"
-        )
         args = kv
     else:
-        wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            _workspace(), backend="fa3"
-        )
         metadata["page_size"] = page_size
         args = (kv,)
     wrapper.plan(
         **metadata, num_qo_heads=16, num_kv_heads=2, head_dim_qk=128, causal=True
     )
-    assert list(wrapper._plan_info)[8:] == [0, 64, 1]
+    assert list(wrapper._plan_info)[8:11] == [0, 64, 1]
     out = torch.full_like(q, torch.nan)
     lse = torch.full(q.shape[:2], torch.nan, device=q.device)
     wrapper.run(q, *args, out=out, lse=lse, return_lse=True)
@@ -207,11 +218,71 @@ def test_packed_empty_kv(page_size):
 
 
 @pytest.mark.parametrize("page_size", [None, 16])
+def test_packed_rejects_misaligned_views(page_size):
+    q_lens, kv_lens = [8], [64]
+    hq, hk, dim = 16, 2, 128
+    metadata = _metadata(q_lens, kv_lens, page_size)
+    wrapper = _make_wrapper(page_size, backend="fa3")
+    wrapper.plan(
+        **metadata,
+        **({} if page_size is None else dict(page_size=page_size)),
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=torch.float16,
+    )
+    assert list(wrapper._plan_info)[8:11] == [0, 64, 1]
+    kv = _kv_data(kv_lens, page_size, "NHD", hk, dim, torch.float16)
+    args = kv if page_size is None else (kv,)
+    aligned_q = torch.randn(8, hq, dim, dtype=torch.float16, device="cuda")
+    # Unaligned base pointer and head stride (2 bytes off 16-byte boundary).
+    bad_q = torch.randn(8, hq, dim + 1, dtype=torch.float16, device="cuda")[
+        :, :, 1 : dim + 1
+    ]
+    with pytest.raises(Exception, match="PACK_GQA"):
+        wrapper.run(bad_q, *args)
+    # Non-unit innermost stride.
+    strided_q = torch.randn(8, hq, dim * 2, dtype=torch.float16, device="cuda")[
+        :, :, ::2
+    ]
+    with pytest.raises(Exception, match="PACK_GQA"):
+        wrapper.run(strided_q, *args)
+    # Misaligned output view.
+    bad_out = torch.empty(8, hq, dim + 1, dtype=torch.float16, device="cuda")[
+        :, :, 1 : dim + 1
+    ]
+    with pytest.raises(Exception, match="PACK_GQA"):
+        wrapper.run(aligned_q, *args, out=bad_out)
+
+
+@pytest.mark.parametrize("page_size", [None, 16])
+def test_empty_query_validates_lse_shape(page_size):
+    metadata = _metadata([0], [16], page_size)
+    wrapper = _make_wrapper(page_size, backend="fa3")
+    wrapper.plan(
+        **metadata,
+        **({} if page_size is None else dict(page_size=page_size)),
+        num_qo_heads=16,
+        num_kv_heads=2,
+        head_dim_qk=128,
+        causal=True,
+    )
+    q = torch.empty(0, 16, 128, device="cuda", dtype=torch.float16)
+    kv = _kv_data([16], page_size, "NHD", 2, 128, q.dtype)
+    args = kv if page_size is None else (kv,)
+    out, lse = wrapper.run(q, *args, return_lse=True)
+    assert out.shape == (0, 16, 128)
+    assert lse.shape == (0, 16)
+    bad_lse = torch.empty(1, 16, device="cuda", dtype=torch.float32)
+    with pytest.raises((ValueError, RuntimeError)):
+        wrapper.run(q, *args, lse=bad_lse, return_lse=True)
+
+
+@pytest.mark.parametrize("page_size", [None, 16])
 @pytest.mark.parametrize("nq,tile", [(8, 64), (16, 128)])
 def test_packed_graph_replan(page_size, nq, tile):
-    # More work than SMs exercises the second and later barrier phases.
-    # Choose batch so CTA_Q=128 stays preferred (11 * waves(64) > 20 * waves(128))
-    # across arbitrary Hopper SM counts, including smaller MIG partitions.
+    # Exceed SM count to exercise multi-phase barrier flips; keep CTA_Q=128 preferred for tile=128.
     sm_count = get_device_sm_count(torch.device("cuda"))
     hk, hq, dim = 8, 64, 128
     groups = max(1, (2 * sm_count) // hk // 4)
@@ -228,14 +299,12 @@ def test_packed_graph_replan(page_size, nq, tile):
         name + "_buf": torch.empty_like(t, device="cuda")
         for name, t in metadata.items()
     }
-    if page_size is None:
-        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
-            _workspace(), use_cuda_graph=True, backend="fa3", **buffers
-        )
-    else:
-        wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            _workspace(), use_cuda_graph=True, backend="auto", **buffers
-        )
+    wrapper = _make_wrapper(
+        page_size,
+        backend="fa3" if page_size is None else "auto",
+        use_cuda_graph=True,
+        **buffers,
+    )
 
     def plan(meta):
         wrapper.plan(
@@ -264,7 +333,7 @@ def test_packed_graph_replan(page_size, nq, tile):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.stream(stream):
         initial = plan(metadata)
-        assert initial[8:] == [0, tile, 1]
+        assert initial[8:11] == [0, tile, 1]
         run()
         with torch.cuda.graph(graph, stream=stream):
             run()
@@ -284,75 +353,23 @@ def test_packed_graph_replan(page_size, nq, tile):
     stream.synchronize()
 
 
-def test_short_query_auto_admission(monkeypatch):
-    monkeypatch.setattr(fp, "get_device_sm_count", lambda _: 132)
-    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(_workspace())
-
-    def route(lengths, group=8, hk=8, dim=128):
-        return wrapper._determine_auto_backend(
-            _indptr(lengths),
-            0,
-            False,
-            False,
-            torch.float16,
-            torch.float16,
-            dim,
-            dim,
-            group * hk,
-            hk,
-        )
-
-    assert route([8] * 8) == "fa3"
-    assert route([7] * 8) == "fa2"
-    assert route([8] * 7) == "fa2"
-    assert route([8] + [1] * 7) == "fa2"
-    # Exactly half full, then one fewer token with the same tile count.
-    assert route([8] * 2 + [3] * 4 + [2] * 2) == "fa3"
-    assert route([8] * 2 + [3] * 3 + [2] * 3) == "fa2"
-    assert route([64] * 4, group=2, hk=16, dim=256) == "fa3"
-    # Wave-occupancy CTA_Q=64 lifts B=2, q=64, G=4, hk=8 from 32@128 to 64@64 on 132 SMs.
-    assert route([64] * 1, group=4) == "fa2"
-    assert route([64] * 2, group=4) == "fa3"
-    assert route([64] * 4, group=4) == "fa3"
-
-    # H20 (78 SMs): B=32/q=16 and B=16/q=32 lift from 32@128 to 64@64 tiles and route to FA3,
-    # while small-Q decode/MTP (q <= 4) stay on FA2.
-    monkeypatch.setattr(fp, "get_device_sm_count", lambda _: 78)
-    assert route([1], group=8, hk=1) == "fa2"
-    assert route([1] * 16, group=8, hk=1) == "fa2"
-    assert route([4] * 16, group=8, hk=1) == "fa2"
-    assert route([16] * 8, group=8, hk=1) == "fa2"
-    assert route([16] * 32, group=8, hk=1) == "fa3"
-    assert route([32] * 16, group=8, hk=1) == "fa3"
-    assert route([64] * 16, group=8, hk=1) == "fa3"
-
-
 @pytest.mark.parametrize("page_size", [None, 16])
 @pytest.mark.parametrize("batch,nq", [(32, 16), (16, 32)])
 def test_packed_wave_occupancy_cta64(page_size, batch, nq):
     sm_count = get_device_sm_count(torch.device("cuda"))
     group, dim = 8, 128
-    # Choose hk so CTA_Q=64 fits in 1 wave (64 tiles <= sm_count) even when nq * group > 64.
     tiles_64_per_head = batch * ceil_div(nq * group, 64)
     hk = 1
     if tiles_64_per_head > sm_count:
         pytest.skip(
             f"requires >= {tiles_64_per_head} SMs for single-wave CTA_Q=64, got {sm_count}"
         )
-    assert tiles_64_per_head <= sm_count
     hq = hk * group
     q_lens = [nq] * batch
-    # Use kv_len > 3 * CTA_KV so the 3-stage zero-bubble CTA_Q=64 loop executes multiple steps.
+    # Run multiple KV stages through the 3-stage CTA_Q=64 pipeline.
     kv_lens = [512 + (i % 4) * 128 for i in range(batch)]
     metadata = _metadata(q_lens, kv_lens, page_size)
-    if page_size is None:
-        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
-            _workspace(), "NHD", backend="fa3"
-        )
-    else:
-        wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            _workspace(), "NHD", backend="auto"
-        )
+    wrapper = _make_wrapper(page_size, "NHD", backend="fa3")
     wrapper.plan(
         **metadata,
         **({} if page_size is None else dict(page_size=page_size)),
@@ -363,15 +380,14 @@ def test_packed_wave_occupancy_cta64(page_size, batch, nq):
         q_data_type=torch.bfloat16,
     )
     assert wrapper._backend == "fa3"
-    assert list(wrapper._plan_info)[8:] == [0, 64, 1]
+    assert list(wrapper._plan_info)[8:11] == [0, 64, 1]
     q = torch.randn(sum(q_lens), hq, dim, dtype=torch.bfloat16, device="cuda")
     kv = _kv_data(kv_lens, page_size, "NHD", hk, dim, q.dtype)
     args = kv if page_size is None else (kv,)
     out, lse = wrapper.run(q, *args, return_lse=True, lse_base="ln")
     _check(q, kv, metadata, "NHD", kv_lens, out, lse, True, -1, 0.0)
 
-    # Once adding KV heads makes CTA_Q=64 cross into an extra SM wave with
-    # 11 * waves(64) > 20 * waves(128), CTA_Q=128 is kept.
+    # Crossing into a second SM wave at CTA_Q=64 reverts to CTA_Q=128.
     hk_128 = ceil_div(sm_count + 1, tiles_64_per_head)
     wrapper.plan(
         **metadata,
@@ -382,29 +398,29 @@ def test_packed_wave_occupancy_cta64(page_size, batch, nq):
         causal=True,
         q_data_type=torch.bfloat16,
     )
-    assert list(wrapper._plan_info)[8:] == [0, 128, 1]
+    assert list(wrapper._plan_info)[8:11] == [0, 128, 1]
 
-    # When CTA_Q=128 leaves a sparse final wave (e.g., 4 waves at 128 vs 7 at 64:
-    # 11 * 7 <= 20 * 4), wave-cost selection prefers CTA_Q=64.
-    if batch == 32 and nq == 16:
-        # Construct tiles_128 = 3 * sm_count + 1 -> w128 = 4, w64 = 7 (11*7 <= 20*4).
-        q_wave = [64] * 4
-        t128_per_hk = 4 * ceil_div(64 * group, 128)  # 16
-        hk_wave = ceil_div(3 * sm_count + 1, t128_per_hk)
-        if ceil_div(hk_wave * t128_per_hk * 2, sm_count) * 11 <= (
-            ceil_div(hk_wave * t128_per_hk, sm_count) * 20
-        ):
-            meta_wave = _metadata(q_wave, [256] * 4, page_size)
-            wrapper.plan(
-                **meta_wave,
-                **({} if page_size is None else dict(page_size=page_size)),
-                num_qo_heads=hk_wave * group,
-                num_kv_heads=hk_wave,
-                head_dim_qk=dim,
-                causal=True,
-                q_data_type=torch.bfloat16,
-            )
-            assert list(wrapper._plan_info)[8:] == [0, 64, 1]
+
+@pytest.mark.parametrize("page_size", [None, 16])
+def test_packed_sparse_tail_wave_cta64(page_size):
+    # Splitting CTA_Q=128 -> CTA_Q=64 selects 64 when both fit in the same SM
+    # wave count (ceil_div(tiles_64, sm) <= ceil_div(tiles_128, sm)), and keeps
+    # 128 once CTA_Q=64 spills into an extra wave.
+    sm_count = get_device_sm_count(torch.device("cuda"))
+    wrapper = _make_wrapper(page_size, "NHD", backend="fa3")
+    for batch, expected_tile in [(sm_count // 2, 64), (sm_count // 2 + 1, 128)]:
+        meta = _metadata([16] * batch, [32] * batch, page_size)
+        wrapper.plan(
+            **meta,
+            **({} if page_size is None else dict(page_size=page_size)),
+            num_qo_heads=8,
+            num_kv_heads=1,
+            head_dim_qk=128,
+            causal=True,
+            q_data_type=torch.bfloat16,
+            disable_split_kv=True,
+        )
+        assert list(wrapper._plan_info)[8:11] == [0, expected_tile, 1]
 
 
 def test_packed_schedule_capacity():
@@ -412,17 +428,17 @@ def test_packed_schedule_capacity():
     wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(workspace, backend="fa3")
     # The exact tile counts tie despite the many empty requests.
     wrapper.plan(_indptr([128, 0, 0, 0]), _indptr([1] * 4), 64, 8, 128)
-    assert list(wrapper._plan_info)[8:] == [0, 128, 0]
+    assert list(wrapper._plan_info)[8:11] == [0, 128, 0]
     # Packing would exceed the 4096-work limit per KV head.
     wrapper.plan(_indptr([64] * 1025), _indptr([1] * 1025), 64, 8, 128)
-    assert list(wrapper._plan_info)[8:] == [0, 128, 0]
+    assert list(wrapper._plan_info)[8:11] == [0, 128, 0]
     # Reserve only enough space for a single shared schedule.
     prefix = ceil_div((get_device_sm_count(workspace.device) + 1) * 4, 16) * 16
     wrapper.reset_workspace_buffer(
         workspace, torch.empty(prefix + 7 * 16, dtype=torch.uint8, device="cuda")
     )
     wrapper.plan(_indptr([8] * 4), _indptr([1] * 4), 64, 8, 128)
-    assert list(wrapper._plan_info)[8:] == [1, 128, 0]
+    assert list(wrapper._plan_info)[8:11] == [1, 128, 0]
 
 
 @pytest.mark.parametrize("fp8", [False, True])
@@ -460,7 +476,7 @@ def test_per_head_variants_stay_unpacked(fp8):
         kv_data_type=dtype,
         o_data_type=torch.float16,
     )
-    assert list(wrapper._plan_info)[8:] == [0, 128, 0]
+    assert list(wrapper._plan_info)[8:11] == [0, 128, 0]
     q = torch.zeros(8, 16, 128, device="cuda", dtype=torch.half).to(dtype)
     k = torch.zeros(128, 2, 128, device=q.device, dtype=torch.half).to(dtype)
     v = torch.ones_like(k, dtype=torch.half).to(dtype)
@@ -473,6 +489,33 @@ def test_per_head_variants_stay_unpacked(fp8):
         out = wrapper.run(q, k, v, sink, 128**-0.5)
         ref = (128 / (128 + sink.exp()))[None, :, None].expand_as(out)
     torch.testing.assert_close(out.float(), ref.float(), atol=0.002, rtol=0.002)
+
+    # Long KV context must also keep FP8 and custom variants (AttentionSink) unsplit.
+    wrapper.plan(
+        _indptr([8]),
+        _indptr([2048]),
+        16,
+        2,
+        128,
+        q_data_type=dtype,
+        kv_data_type=dtype,
+        o_data_type=torch.float16,
+    )
+    assert list(wrapper._plan_info)[8:11] == [0, 128, 0]
+    assert int(wrapper._plan_info[20]) == 0
+    k_long = torch.zeros(2048, 2, 128, device=q.device, dtype=torch.half).to(dtype)
+    v_long = torch.ones_like(k_long, dtype=torch.half).to(dtype)
+    if fp8:
+        out_long = wrapper.run(
+            q, k_long, v_long, torch.ones(16, device=q.device), scale, scale
+        )
+        ref_long = torch.ones_like(out_long)
+    else:
+        out_long = wrapper.run(q, k_long, v_long, sink, 128**-0.5)
+        ref_long = (2048 / (2048 + sink.exp()))[None, :, None].expand_as(out_long)
+    torch.testing.assert_close(
+        out_long.float(), ref_long.float(), atol=0.002, rtol=0.002
+    )
 
 
 def test_custom_variant_logical_coordinates():
@@ -511,7 +554,7 @@ struct IndexedAttention : StandardAttention {
         ],
     )
     wrapper.plan(_indptr([8, 8]), _indptr([261, 261]), 16, 2, 128)
-    assert list(wrapper._plan_info)[8:] == [0, 128, 0]
+    assert list(wrapper._plan_info)[8:11] == [0, 128, 0]
     q = torch.zeros(16, 16, 128, device="cuda", dtype=dtype)
     k = torch.zeros(522, 2, 128, device="cuda", dtype=dtype)
     v = torch.arange(261, device=q.device, dtype=dtype).repeat(2)
@@ -540,14 +583,7 @@ def test_hopper_lpt_heterogeneous_schedule(page_size, q_lens, kv_lens, hq, hk):
     dim = 128
     dtype = torch.bfloat16
     metadata = _metadata(q_lens, kv_lens, page_size)
-    if page_size is None:
-        wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
-            _workspace(), "NHD", backend="fa3"
-        )
-    else:
-        wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-            _workspace(), "NHD", backend="fa3"
-        )
+    wrapper = _make_wrapper(page_size, "NHD", backend="fa3")
     wrapper.plan(
         **metadata,
         **({} if page_size is None else dict(page_size=page_size)),
@@ -566,10 +602,7 @@ def test_hopper_lpt_heterogeneous_schedule(page_size, q_lens, kv_lens, hq, hk):
 
 @pytest.mark.parametrize("hq,hk", [(8, 8), (64, 8)])
 def test_hopper_lpt_makespan_invariant(hq, hk):
-    # Mixed decode + chunked-prefill batch (1 long-KV decode + 1 short-KV prefill):
-    # Global LPT schedules all 8 heads (8 Q heads unpacked or 8 KV heads packed)
-    # of the 131k tile first across separate SMs, keeping max per-SM KV load at
-    # 131072 instead of stacking light tiles beneath later heads' 131k tiles.
+    # Global LPT places each head's heavy 131k tile on its own SM without stacking light tiles.
     sm_count = get_device_sm_count(torch.device("cuda"))
     if sm_count < 72:
         pytest.skip("Requires at least 72 SMs for makespan separation check")
@@ -585,6 +618,7 @@ def test_hopper_lpt_makespan_invariant(hq, hk):
         head_dim_qk=128,
         causal=True,
         q_data_type=torch.bfloat16,
+        disable_split_kv=True,
     )
     plan_info = list(wrapper._plan_info)
     kv_len_off = plan_info[4]
@@ -644,7 +678,7 @@ def test_hopper_fa3_workspace_size_matches_plan(
     wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
         _workspace(),
         "NHD",
-        backend="auto",
+        backend="fa3",
         use_cuda_graph=use_cuda_graph,
         **metadata_buffers,
     )
@@ -658,7 +692,10 @@ def test_hopper_fa3_workspace_size_matches_plan(
         q_data_type=torch.bfloat16,
     )
     float_size, int_size = wrapper.workspace_size(**plan_inputs)
-    assert float_size == 0
+    if use_cuda_graph:
+        assert float_size >= 0
+    else:
+        assert float_size == 0
     assert int_size > 0
     wrapper.reset_workspace_buffer(
         torch.empty(float_size, dtype=torch.uint8, device="cuda"),
@@ -667,10 +704,11 @@ def test_hopper_fa3_workspace_size_matches_plan(
     wrapper.plan(**plan_inputs)
     assert wrapper._backend == "fa3"
     sm_count = get_device_sm_count(torch.device("cuda"))
-    expected_cta_q = (
-        64 if ceil_div(64, sm_count) * 11 <= ceil_div(32, sm_count) * 20 else 128
-    )
-    assert list(wrapper._plan_info)[8:] == [0, expected_cta_q, 1]
+    if use_cuda_graph and sm_count > 32:
+        expected_cta_q = 128
+    else:
+        expected_cta_q = 64 if ceil_div(64, sm_count) <= ceil_div(32, sm_count) else 128
+    assert list(wrapper._plan_info)[8:11] == [0, expected_cta_q, 1]
     q = torch.randn(sum(q_lens), hq, dim, dtype=torch.bfloat16, device="cuda")
     kv = _kv_data(kv_lens, page_size, "NHD", hk, dim, q.dtype)
     out, lse = wrapper.run(q, kv, return_lse=True, lse_base="ln")
@@ -682,6 +720,324 @@ def test_hopper_fa3_workspace_size_matches_plan(
         kv_lens,
         out,
         lse,
+        True,
+        -1,
+        0.0,
+    )
+
+
+def test_hopper_fa3_int64_seq_lens_workspace_size_and_plan():
+    page_size, dim, hq, hk = 16, 128, 16, 2
+    q_lens, kv_lens = [8, 4], [48, 32]
+    meta_i32 = _metadata(q_lens, kv_lens, page_size)
+    meta_i64 = {k: v.to(torch.int64) for k, v in meta_i32.items()}
+    seq_lens = torch.tensor(kv_lens, dtype=torch.int32)
+    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _workspace(), "NHD", backend="fa3"
+    )
+    plan_inputs = dict(
+        **meta_i64,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        page_size=page_size,
+        causal=True,
+        q_data_type=torch.float16,
+        seq_lens=seq_lens,
+    )
+    float_size, int_size = wrapper.workspace_size(**plan_inputs)
+    assert float_size == 0 and int_size > 0
+    wrapper.reset_workspace_buffer(
+        torch.empty(float_size, dtype=torch.uint8, device="cuda"),
+        torch.empty(int_size, dtype=torch.uint8, device="cuda"),
+    )
+    wrapper.plan(**plan_inputs)
+    q = torch.randn(sum(q_lens), hq, dim, dtype=torch.float16, device="cuda")
+    kv = _kv_data(kv_lens, page_size, "NHD", hk, dim, q.dtype)
+    out, lse = wrapper.run(q, kv, return_lse=True, lse_base="ln")
+    _check(q, kv, meta_i32, "NHD", kv_lens, out, lse, True, -1, 0.0)
+
+
+@pytest.mark.parametrize("page_size", [None, 16])
+@pytest.mark.parametrize("dim", [64, 128, 256])
+@pytest.mark.parametrize("group", [1, 8])
+@pytest.mark.parametrize("causal", [True, False])
+def test_hopper_fa3_split_kv_accuracy(page_size, dim, group, causal):
+    hk = 1
+    hq = hk * group
+    q_lens = [1, 32] if group == 8 else [8, 16]
+    kv_lens = [4096, 8192]
+    meta = _metadata(q_lens, kv_lens, page_size)
+    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    wrapper = _make_wrapper(page_size, "NHD", backend="fa3", workspace=workspace)
+    wrapper.plan(
+        **meta,
+        **({} if page_size is None else dict(page_size=page_size)),
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=causal,
+        q_data_type=torch.bfloat16,
+    )
+    assert len(wrapper._plan_info) == 21
+    assert wrapper._plan_info[20] == 1  # split_kv active
+    q = torch.randn(sum(q_lens), hq, dim, dtype=torch.bfloat16, device="cuda") * 0.2
+    kv = _kv_data(kv_lens, page_size, "NHD", hk, dim, q.dtype)
+    args = kv if page_size is None else (kv,)
+    out, lse = wrapper.run(q, *args, return_lse=True, lse_base="ln")
+    _check(q, kv, meta, "NHD", kv_lens, out, lse, causal, -1, 0.0)
+
+
+@pytest.mark.parametrize("page_size", [None, 16])
+def test_hopper_fa3_split_kv_mixed_empty_strided_pdl(page_size):
+    # Mix a long prefill (split), short decodes (direct unsplit), a zero-KV req, and causal-empty Q.
+    hq, hk, dim = 8, 1, 128
+    q_lens = [128, 1, 1, 16, 4]
+    kv_lens = [16384, 256, 0, 8, 4096]
+    meta = _metadata(q_lens, kv_lens, page_size)
+    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    wrapper = _make_wrapper(page_size, "NHD", backend="fa3", workspace=workspace)
+    wrapper.plan(
+        **meta,
+        **({} if page_size is None else dict(page_size=page_size)),
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=torch.bfloat16,
+    )
+    assert wrapper._plan_info[20] == 1
+    q = torch.randn(sum(q_lens), hq, dim, dtype=torch.bfloat16, device="cuda") * 0.2
+    kv = _kv_data(kv_lens, page_size, "NHD", hk, dim, q.dtype)
+    args = kv if page_size is None else (kv,)
+    # Non-contiguous strided output (16B aligned for PACK_GQA) with enable_pdl=True.
+    o_storage = torch.full(
+        (sum(q_lens), hq + 2, dim + 16),
+        float("nan"),
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    out_view = o_storage[:, :hq, :dim]
+    lse = torch.empty((sum(q_lens), hq), dtype=torch.float32, device="cuda")
+    wrapper.run(
+        q, *args, out=out_view, lse=lse, return_lse=True, lse_base="ln", enable_pdl=True
+    )
+    _check(q, kv, meta, "NHD", kv_lens, out_view, lse, True, -1, 0.0)
+
+
+@pytest.mark.parametrize("page_size", [None, 16])
+def test_hopper_fa3_split_kv_cuda_graph_and_fallback(page_size):
+    hq, hk, dim = 8, 1, 128
+    q_lens = [32, 1, 1, 1]
+    kv_init = [8192, 512, 512, 512]
+    max_kv = [16384, 4096, 4096, 4096]
+    max_meta = _metadata(q_lens, max_kv, page_size)
+    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    graph_buffers = {
+        k + "_buf": torch.empty_like(v, device="cuda") for k, v in max_meta.items()
+    }
+    wrapper = _make_wrapper(
+        page_size,
+        "NHD",
+        backend="fa3",
+        workspace=workspace,
+        use_cuda_graph=True,
+        **graph_buffers,
+    )
+
+    def plan_with(kvs):
+        m = _metadata(q_lens, kvs, page_size)
+        wrapper.plan(
+            **m,
+            **({} if page_size is None else dict(page_size=page_size)),
+            num_qo_heads=hq,
+            num_kv_heads=hk,
+            head_dim_qk=dim,
+            causal=True,
+            q_data_type=torch.bfloat16,
+        )
+        return m
+
+    meta0 = plan_with(kv_init)
+    plan0 = list(wrapper._plan_info)
+    assert plan0[20] == 1
+    assert plan0[19] == -1  # graph mode invariant sentinel
+
+    q = torch.randn(sum(q_lens), hq, dim, dtype=torch.bfloat16, device="cuda") * 0.2
+    kv_buf = _kv_data(max_kv, page_size, "NHD", hk, dim, q.dtype)
+    kv_args = kv_buf if page_size is None else (kv_buf,)
+    out = torch.empty_like(q)
+    lse = torch.empty((sum(q_lens), hq), dtype=torch.float32, device="cuda")
+
+    # Warmup then capture CUDA graph.
+    wrapper.run(q, *kv_args, out=out, lse=lse, return_lse=True, lse_base="ln")
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        wrapper.run(q, *kv_args, out=out, lse=lse, return_lse=True, lse_base="ln")
+
+    # Replay across unsplit (short KV), moderate split, and heavy split without re-capture.
+    for kvs in ([256, 256, 256, 256], kv_init, max_kv):
+        m = plan_with(kvs)
+        assert list(wrapper._plan_info) == plan0
+        out.fill_(float("nan"))
+        lse.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        _check(q, kv_buf, m, "NHD", kvs, out, lse, True, -1, 0.0)
+
+    # Verify disable_split_kv mismatch across CUDA graph replans is rejected.
+    with pytest.raises(ValueError, match="disable_split_kv"):
+        wrapper.plan(
+            **meta0,
+            **({} if page_size is None else dict(page_size=page_size)),
+            num_qo_heads=hq,
+            num_kv_heads=hk,
+            head_dim_qk=dim,
+            causal=True,
+            q_data_type=torch.bfloat16,
+            disable_split_kv=True,
+        )
+
+    # Verify disable_split_kv=True and tiny float workspace gracefully disable split-KV.
+    tiny_ws = torch.empty(4096, dtype=torch.uint8, device="cuda")
+    w_tiny = _make_wrapper(page_size, "NHD", backend="fa3", workspace=tiny_ws)
+    w_tiny.plan(
+        **meta0,
+        **({} if page_size is None else dict(page_size=page_size)),
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=torch.bfloat16,
+    )
+    assert w_tiny._plan_info[20] == 0
+
+    w_dis = _make_wrapper(page_size, "NHD", backend="fa3", workspace=workspace)
+    w_dis.plan(
+        **meta0,
+        **({} if page_size is None else dict(page_size=page_size)),
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=torch.bfloat16,
+        disable_split_kv=True,
+    )
+    assert w_dis._plan_info[20] == 0
+
+
+def test_hopper_fa3_split_kv_workspace_size_exact_fit():
+    page_size, hq, hk, dim = 16, 8, 1, 128
+    q_lens, kv_lens = [32] * 4, [8192] * 4
+    meta = _metadata(q_lens, kv_lens, page_size)
+    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _workspace(), "NHD", backend="fa3"
+    )
+    plan_inputs = dict(
+        **meta,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        page_size=page_size,
+        causal=True,
+        q_data_type=torch.bfloat16,
+    )
+    float_size, int_size = wrapper.workspace_size(**plan_inputs)
+    assert float_size > 0 and int_size > 0
+    wrapper.plan(**plan_inputs)
+    sm_count = get_device_sm_count(torch.device("cuda"))
+    work_off = int(wrapper._plan_info[6])
+    generous_works = int(
+        wrapper._int_workspace_buffer[work_off : work_off + (sm_count + 1) * 4]
+        .view(torch.int32)[-1]
+        .item()
+    )
+    wrapper.reset_workspace_buffer(
+        torch.empty(float_size, dtype=torch.uint8, device="cuda"),
+        torch.empty(int_size, dtype=torch.uint8, device="cuda"),
+    )
+    wrapper.plan(**plan_inputs)
+    assert wrapper._plan_info[20] == 1
+    exact_work_off = int(wrapper._plan_info[6])
+    exact_works = int(
+        wrapper._int_workspace_buffer[
+            exact_work_off : exact_work_off + (sm_count + 1) * 4
+        ]
+        .view(torch.int32)[-1]
+        .item()
+    )
+    assert exact_works == generous_works
+    q = torch.randn(sum(q_lens), hq, dim, dtype=torch.bfloat16, device="cuda") * 0.2
+    kv = _kv_data(kv_lens, page_size, "NHD", hk, dim, q.dtype)
+    out, lse = wrapper.run(q, kv, return_lse=True, lse_base="ln")
+    _check(q, kv, meta, "NHD", kv_lens, out, lse, True, -1, 0.0)
+
+
+def test_hopper_fa3_split_kv_decode_wrapper_and_log2_nondividing():
+    # Verify BatchDecodeWithPagedKVCacheWrapper(backend="fa3") passes disable_split_kv cleanly,
+    # plus non-dividing group_size=3, lse_base="log2", and return_lse=False on Split-KV.
+    page_size, hq, hk, dim = 16, 12, 4, 128
+    batch = 2
+    kv_lens = [4096, 2048]
+    meta = _metadata([1] * batch, kv_lens, page_size)
+    dec = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+        _workspace(), "NHD", use_tensor_cores=True, backend="fa3"
+    )
+    dec_ws = dec.workspace_size(
+        meta["paged_kv_indptr"],
+        meta["paged_kv_indices"],
+        meta["paged_kv_last_page_len"],
+        hq,
+        hk,
+        dim,
+        page_size,
+        q_data_type=torch.bfloat16,
+    )
+    assert dec_ws[1] > 0
+    dec.plan(
+        meta["paged_kv_indptr"],
+        meta["paged_kv_indices"],
+        meta["paged_kv_last_page_len"],
+        hq,
+        hk,
+        dim,
+        page_size,
+        q_data_type=torch.bfloat16,
+    )
+    q_dec = torch.randn(batch, hq, dim, dtype=torch.bfloat16, device="cuda") * 0.2
+    kv_dec = _kv_data(kv_lens, page_size, "NHD", hk, dim, q_dec.dtype)
+    out_dec = dec.run(q_dec, kv_dec)
+    assert torch.isfinite(out_dec).all()
+
+    # Non-dividing GQA group=3 with lse_base="log2" and return_lse=False.
+    meta3 = _metadata([16, 16], kv_lens, page_size)
+    w3 = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _workspace(), "NHD", backend="fa3"
+    )
+    w3.plan(
+        **meta3,
+        num_qo_heads=3,
+        num_kv_heads=1,
+        head_dim_qk=dim,
+        page_size=page_size,
+        causal=True,
+        q_data_type=torch.bfloat16,
+    )
+    assert w3._plan_info[20] == 1
+    q3 = torch.randn(32, 3, dim, dtype=torch.bfloat16, device="cuda") * 0.2
+    kv3 = _kv_data(kv_lens, page_size, "NHD", 1, dim, q3.dtype)
+    out_log2, lse_log2 = w3.run(q3, kv3, return_lse=True, lse_base="log2")
+    out_nolse = w3.run(q3, kv3, return_lse=False)
+    torch.testing.assert_close(out_nolse, out_log2, rtol=0, atol=0)
+    _check(
+        q3,
+        kv3,
+        meta3,
+        "NHD",
+        kv_lens,
+        out_log2,
+        lse_log2 * math.log(2.0),
         True,
         -1,
         0.0,

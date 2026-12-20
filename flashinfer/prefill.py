@@ -4152,6 +4152,99 @@ def _blackwell_ragged_auto_upgrade(
     return None
 
 
+_SM90_MAX_PERSISTENT_WORKS_PER_HEAD = 4096
+
+
+def _select_short_query_fa3_tile(
+    q_lens_list: List[int],
+    total_rows: int,
+    max_q_len: int,
+    num_qo_heads: int,
+    num_kv_heads: int,
+    head_dim_vo: int,
+    sm_count: Optional[int],
+    is_cuda_graph_enabled: bool,
+    max_total_num_rows: Optional[int],
+    allow_pack_gqa: bool,
+    max_kv_len: Optional[int] = None,
+    allow_split_kv: bool = False,
+) -> Optional[Tuple[int, int]]:
+    """Mirror PrefillSM90PlanImpl's tile choice; return (cta_q, total_fa3_tiles) or None."""
+    batch_size = len(q_lens_list)
+    group_size = num_qo_heads // num_kv_heads
+    unpacked_tile_q = 192 if head_dim_vo == 64 else 128
+    graph_rows = total_rows if max_total_num_rows is None else max_total_num_rows
+    q_est = ceil_div(graph_rows, batch_size) if is_cuda_graph_enabled else max_q_len
+    packed_q = q_est * group_size
+    if packed_q < 64:
+        return None
+
+    def tiles_per_head(group: int, tile_q: int) -> int:
+        if is_cuda_graph_enabled:
+            return ceil_div(graph_rows * group, tile_q) + batch_size - 1
+        return sum(ceil_div(q * group, tile_q) for q in q_lens_list)
+
+    pack_gqa = False
+    cta_q = unpacked_tile_q
+    eager_works: Optional[int] = None
+    if allow_pack_gqa and group_size > 1:
+        base_tile_q = 64 if packed_q <= 64 else 128
+        base_works = tiles_per_head(group_size, base_tile_q)
+        if is_cuda_graph_enabled:
+            fewer_tiles = (
+                ceil_div(packed_q, base_tile_q)
+                < ceil_div(q_est, unpacked_tile_q) * group_size
+            )
+        else:
+            unpacked_works = tiles_per_head(1, unpacked_tile_q)
+            fewer_tiles = base_works < unpacked_works * group_size
+        if fewer_tiles and base_works <= _SM90_MAX_PERSISTENT_WORKS_PER_HEAD:
+            pack_gqa = True
+            cta_q = base_tile_q
+            if not is_cuda_graph_enabled:
+                eager_works = base_works
+            if base_tile_q == 128 and sm_count:
+                works_64 = tiles_per_head(group_size, 64)
+                if is_cuda_graph_enabled:
+                    est_tiles_128 = batch_size * ceil_div(packed_q, 128) * num_kv_heads
+                    est_tiles_64 = batch_size * ceil_div(packed_q, 64) * num_kv_heads
+                else:
+                    est_tiles_128 = num_kv_heads * base_works
+                    est_tiles_64 = num_kv_heads * works_64
+                prefer_split_over_q64 = (
+                    allow_split_kv
+                    and 0 < est_tiles_128 < sm_count
+                    and (
+                        (base_works * num_kv_heads < sm_count)
+                        if is_cuda_graph_enabled
+                        else (max_kv_len is not None and max_kv_len >= 1024)
+                    )
+                )
+                if (
+                    not prefer_split_over_q64
+                    and est_tiles_64 > 0
+                    and ceil_div(est_tiles_64, sm_count)
+                    <= ceil_div(est_tiles_128, sm_count)
+                    and works_64 <= _SM90_MAX_PERSISTENT_WORKS_PER_HEAD
+                ):
+                    cta_q = 64
+                    if not is_cuda_graph_enabled:
+                        eager_works = works_64
+
+    if pack_gqa:
+        per_head = (
+            eager_works
+            if eager_works is not None
+            else sum(ceil_div(q * group_size, cta_q) for q in q_lens_list)
+        )
+        total_fa3_tiles = num_kv_heads * per_head
+    else:
+        total_fa3_tiles = num_qo_heads * sum(
+            ceil_div(q, unpacked_tile_q) for q in q_lens_list
+        )
+    return cta_q, total_fa3_tiles
+
+
 class BatchPrefillWithPagedKVCacheWrapper:
     r"""Wrapper class for prefill/append attention with a paged KV cache for a batch of
     requests.
@@ -4730,6 +4823,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
         self._float_workspace_buffer = float_workspace_buffer
         self._cudnn_prepared = None
         self._cudnn_prepared_cache.clear()
+        self._cuda_graph_fa3_disable_split_kv = None
         self._int_workspace_buffer = int_workspace_buffer
         # Wait for in-flight copies from the old pinned buffers. A wrapper made
         # without __init__ has no events yet.
@@ -4765,6 +4859,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
         head_dim_vo: int,
         num_qo_heads: int,
         num_kv_heads: int,
+        max_kv_len: Optional[int] = None,
+        allow_split_kv: bool = False,
     ) -> str:
         """Resolve paged planning and sizing without changing cached plan state."""
         backend = determine_attention_backend(
@@ -4798,7 +4894,6 @@ class BatchPrefillWithPagedKVCacheWrapper:
         if backend != "fa3" or fp8_query or qo_indptr_host.numel() <= 1:
             return backend
 
-        # Use only the host offsets already staged for planning and sizing.
         q_lens = qo_indptr_host[1:] - qo_indptr_host[:-1]
         max_q_len = int(q_lens.max().item())
         if max_q_len > 64:
@@ -4811,73 +4906,57 @@ class BatchPrefillWithPagedKVCacheWrapper:
         ):
             return "fa2"
 
-        group_size = num_qo_heads // num_kv_heads
-        total_rows = int(qo_indptr_host[-1])
-        q_lens_list = q_lens.tolist()
-        batch_size = len(q_lens_list)
-        # Match PrefillSM90Plan's tile choice. A graph's first plan establishes
-        # the row budget when the caller did not supply one at construction.
-        if self.is_cuda_graph_enabled:
-            capacity = getattr(self, "_max_total_num_rows", None)
-            packed_q = (
-                ceil_div(total_rows if capacity is None else capacity, batch_size)
-                * group_size
-            )
-        else:
-            packed_q = max_q_len * group_size
-        if packed_q < 64:
-            return "fa2"
-
         sm_count = (
             get_device_sm_count(self.device) if self.device.type == "cuda" else None
         )
-        if group_size == 1:
-            # PrefillSM90Plan only packs when group_size > 1; MHA runs unpacked tiles.
-            cta_q = 192 if head_dim_vo == 64 else 128
-        else:
-            cta_q = 64 if packed_q <= 64 else 128
-            if cta_q == 128 and sm_count:
-                if self.is_cuda_graph_enabled:
-                    q_est = ceil_div(
-                        total_rows if capacity is None else capacity, batch_size
-                    )
-                    unpacked_tile_q = 192 if head_dim_vo == 64 else 128
-                    fewer_tiles = (
-                        ceil_div(q_est * group_size, 128)
-                        < ceil_div(q_est, unpacked_tile_q) * group_size
-                    )
-                    est_tiles_128 = batch_size * ceil_div(packed_q, 128) * num_kv_heads
-                    est_tiles_64 = batch_size * ceil_div(packed_q, 64) * num_kv_heads
-                else:
-                    unpacked_tile_q = 192 if head_dim_vo == 64 else 128
-                    packed_tiles = sum(
-                        ceil_div(q * group_size, 128) for q in q_lens_list
-                    )
-                    unpacked_tiles = (
-                        sum(ceil_div(q, unpacked_tile_q) for q in q_lens_list)
-                        * group_size
-                    )
-                    fewer_tiles = packed_tiles < unpacked_tiles
-                    est_tiles_128 = num_kv_heads * packed_tiles
-                    est_tiles_64 = num_kv_heads * sum(
-                        ceil_div(q * group_size, 64) for q in q_lens_list
-                    )
-                if (
-                    fewer_tiles
-                    and est_tiles_64 > 0
-                    and ceil_div(est_tiles_64, sm_count) * 11
-                    <= ceil_div(est_tiles_128, sm_count) * 20
-                ):
-                    cta_q = 64
-
-        total_fa3_tiles = num_kv_heads * sum(
-            ceil_div(q * group_size, cta_q) for q in q_lens_list
+        total_rows = int(qo_indptr_host[-1])
+        float_ws = getattr(self, "_float_workspace_buffer", None)
+        min_split_float_bytes = 2 * 64 * (head_dim_vo + 1) * 4
+        can_split_kv = (
+            allow_split_kv
+            and not use_custom_mask
+            and (float_ws is None or float_ws.nbytes >= min_split_float_bytes)
         )
-        total_packed_rows = total_rows * num_qo_heads
+        selection = _select_short_query_fa3_tile(
+            q_lens.tolist(),
+            total_rows,
+            max_q_len,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim_vo,
+            sm_count,
+            self.is_cuda_graph_enabled,
+            getattr(self, "_max_total_num_rows", None),
+            allow_pack_gqa=getattr(self, "_jit_module", None) is None,
+            max_kv_len=max_kv_len,
+            allow_split_kv=can_split_kv,
+        )
+        if selection is None:
+            return "fa2"
+        cta_q, total_fa3_tiles = selection
+
+        eff_fa3_tiles = total_fa3_tiles
         if (
-            total_fa3_tiles >= 64
-            or (sm_count is not None and total_fa3_tiles >= sm_count // 2)
-        ) and total_packed_rows >= total_fa3_tiles * (cta_q // 2):
+            can_split_kv
+            and sm_count is not None
+            and 0 < total_fa3_tiles < sm_count
+            and max_kv_len is not None
+            and max_kv_len >= 1024
+        ):
+            max_splits = min(128, max_kv_len // 512)
+            eff_fa3_tiles = min(sm_count, total_fa3_tiles * max_splits)
+
+        total_q_head_rows = total_rows * num_qo_heads
+        # Single-warpgroup CTA_Q=64 needs ~75% SM occupancy to beat FA2 split-KV
+        # (64 tiles fills 82% of 78-SM H20 but only 48% of 132-SM H200);
+        # 2-warpgroup CTA_Q=128 wins from 50% SM occupancy.
+        if sm_count is not None:
+            min_tiles = (sm_count * 3) // 4 if cta_q == 64 else min(64, sm_count // 2)
+        else:
+            min_tiles = 64
+        if eff_fa3_tiles >= min_tiles and total_q_head_rows >= total_fa3_tiles * (
+            cta_q // 2
+        ):
             return "fa3"
         return "fa2"
 
@@ -5074,6 +5153,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
         _check_workspace_buffer_alignment(
             self._float_workspace_buffer, "float_workspace_buffer"
         )
+        has_multi_item_scoring = (
+            prefix_len_ptr is not None
+            or token_pos_in_items_ptr is not None
+            or max_item_len_ptr is not None
+        )
         del (
             block_tables,
             max_item_len_ptr,
@@ -5164,7 +5248,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 paged_kv_indptr_host, paged_kv_last_page_len_host, page_size
             )
         else:
-            kv_lens_arr_host = seq_lens.cpu().flatten().to(torch.int32)
+            kv_lens_arr_host = (
+                seq_lens.cpu().flatten().to(paged_kv_indptr.dtype).contiguous()
+            )
 
         if self._requested_backend == "auto" and _gqa_fp8q_contract_ok:
             # Same complete auto-admission as plan(): size the composable
@@ -5237,6 +5323,15 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
 
         use_custom_mask = _paged_plan_has_mask(self, custom_mask, packed_custom_mask)
+        ws_max_kv_len = (
+            int(max_sequence_kv)
+            if max_sequence_kv is not None
+            else (
+                int(kv_lens_arr_host.max().item())
+                if kv_lens_arr_host.numel() > 0
+                else 0
+            )
+        )
         backend = _gqa_fp8q_backend_override or self._requested_backend
         if self._jit_module is not None:
             module = self._jit_module
@@ -5253,6 +5348,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     head_dim_vo,
                     num_qo_heads,
                     num_kv_heads,
+                    max_kv_len=ws_max_kv_len,
+                    allow_split_kv=(
+                        not disable_split_kv
+                        and window_left < 0
+                        and not has_multi_item_scoring
+                    ),
                 )
             # Re-check once "auto" has resolved to a concrete backend, before the
             # module build.
@@ -5281,6 +5382,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
             )
 
         del max_sequence_kv
+        id_dtype = paged_kv_indptr.dtype
+        qo_indptr_host = qo_indptr_host.to(id_dtype).contiguous()
+        paged_kv_indptr_host = paged_kv_indptr_host.to(id_dtype).contiguous()
+        kv_lens_arr_host = kv_lens_arr_host.to(id_dtype).contiguous()
         total_num_rows_for_plan = self._max_total_num_rows or total_num_rows
         args = [
             self._float_workspace_buffer,
@@ -5312,6 +5417,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
             )
             args.append(False)  # fixed_uniform_q_len
+        elif backend == "fa3":
+            args.append(bool(disable_split_kv or has_multi_item_scoring))
         float_workspace_size, int_workspace_size = module.workspace_size(*args)
         return int(float_workspace_size), int(int_workspace_size)
 
@@ -5797,23 +5904,6 @@ class BatchPrefillWithPagedKVCacheWrapper:
                         "CUDA graph backend 'fa3' cannot serve use_token_head_sf; "
                         "create a new wrapper with backend='fa2'."
                     )
-            elif self._jit_module is None:
-                auto_backend = self._determine_auto_backend(
-                    qo_indptr_host,
-                    PosEncodingMode[pos_encoding_mode].value,
-                    use_fp16_qk_reduction,
-                    custom_mask is not None
-                    or packed_custom_mask is not None
-                    or (
-                        self.is_cuda_graph_enabled and self._custom_mask_buf is not None
-                    ),
-                    q_data_type,
-                    kv_data_type,
-                    head_dim_qk,
-                    head_dim_vo,
-                    num_qo_heads,
-                    num_kv_heads,
-                )
 
         batch_size = len(qo_indptr) - 1
         total_num_rows = int(qo_indptr_host[-1])
@@ -5838,6 +5928,35 @@ class BatchPrefillWithPagedKVCacheWrapper:
             max_kv_len = kv_lens_arr_host.max().item()
         else:
             max_kv_len = max_sequence_kv
+
+        if (
+            self._requested_backend == "auto"
+            and not _gqa_dec_fp8q_sm90_armed
+            and not use_token_head_sf
+            and self._jit_module is None
+        ):
+            auto_backend = self._determine_auto_backend(
+                qo_indptr_host,
+                PosEncodingMode[pos_encoding_mode].value,
+                use_fp16_qk_reduction,
+                custom_mask is not None
+                or packed_custom_mask is not None
+                or (self.is_cuda_graph_enabled and self._custom_mask_buf is not None),
+                q_data_type,
+                kv_data_type,
+                head_dim_qk,
+                head_dim_vo,
+                num_qo_heads,
+                num_kv_heads,
+                max_kv_len=int(max_kv_len),
+                allow_split_kv=(
+                    not disable_split_kv
+                    and window_left < 0
+                    and prefix_len_ptr is None
+                    and token_pos_in_items_ptr is None
+                    and max_item_len_ptr is None
+                ),
+            )
 
         planned_backend = (
             "fa2" if use_token_head_sf or _gqa_dec_fp8q_sm90_armed else self._backend
@@ -6151,6 +6270,19 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     raise ValueError(
                         f"CUDA graph backend: cannot refresh specialized plan ({reason})"
                     )
+        fa3_disable_split_kv = bool(
+            disable_split_kv
+            or prefix_len_ptr is not None
+            or token_pos_in_items_ptr is not None
+            or max_item_len_ptr is not None
+        )
+        if self.is_cuda_graph_enabled:
+            prev_disable = getattr(self, "_cuda_graph_fa3_disable_split_kv", None)
+            if prev_disable is not None and prev_disable != fa3_disable_split_kv:
+                raise ValueError(
+                    "CUDA graph backend: cannot change disable_split_kv "
+                    "across FA3 replans"
+                )
         # fa2 derives kv lengths from the page table and never reads this
         # buffer, so skip the copy, which syncs when the host lengths are
         # pageable. A cuDNN graph retained from an earlier plan still reads it.
@@ -6460,13 +6592,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
 
         if self._cached_module is not None:
-            if _gqa_dec_fp8q_sm90_armed:
-                # Both generated planners read all three host arrays as
-                # IdType*, selected by paged_kv_indptr.dtype.
-                qo_indptr_host = qo_indptr_host.to(paged_kv_indptr.dtype).contiguous()
-                kv_lens_arr_host = kv_lens_arr_host.to(
-                    paged_kv_indptr.dtype
-                ).contiguous()
+            # Both generated planners read all three host arrays as
+            # IdType*, selected by paged_kv_indptr.dtype.
+            id_dtype = paged_kv_indptr.dtype
+            qo_indptr_host = qo_indptr_host.to(id_dtype).contiguous()
+            paged_kv_indptr_host = paged_kv_indptr_host.to(id_dtype).contiguous()
+            kv_lens_arr_host = kv_lens_arr_host.to(id_dtype).contiguous()
             buf_idx = self._pin_buffer_idx % 2
             ev = self._pin_memory_copy_events[buf_idx]
             if not ev.query():
@@ -6511,6 +6642,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 )
                 args.append(forwarded_uniform_q_len)
                 args.append(False)  # fixed_uniform_q_len
+            elif self._backend == "fa3":
+                args.append(fa3_disable_split_kv)
             try:
                 self._plan_info = self._cached_module.plan(*args)
             finally:
@@ -6518,6 +6651,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     # A later builder may fail and discard this staged pinned
                     # buffer while the planner's H2D copy is still in flight.
                     torch.cuda.current_stream(self.device).synchronize()
+            if self._backend == "fa3" and self.is_cuda_graph_enabled:
+                self._cuda_graph_fa3_disable_split_kv = fa3_disable_split_kv
             self._pin_memory_copy_events[buf_idx].record(
                 torch.cuda.current_stream(self.device)
             )
@@ -6583,7 +6718,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 # the remaining five arguments belong only to FA2. The native
                 # upload uses a raw pinned host pointer, not a torch copy op.
                 try:
-                    info = native.plan(fbuf, ibuf, pin, *args[3:16])
+                    info = native.plan(fbuf, ibuf, pin, *args[3:16], True)
                 finally:
                     torch.cuda.current_stream(self.device).synchronize()
                 if getattr(self, "_verify_native_capture", False) and (
@@ -8371,6 +8506,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         self._float_workspace_buffer = float_workspace_buffer
         self._cudnn_prepared = None
         self._cudnn_prepared_cache.clear()
+        self._cuda_graph_fa3_disable_split_kv = None
         self._int_workspace_buffer = int_workspace_buffer
         # Wait for in-flight copies from the old pinned buffers. A wrapper made
         # without __init__ has no events yet.
@@ -8879,7 +9015,19 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         self._qo_indptr_last = int(qo_indptr_host[-1])
         total_num_rows = self._qo_indptr_last
 
+        fa3_disable_split_kv = bool(
+            disable_split_kv
+            or prefix_len_ptr is not None
+            or token_pos_in_items_ptr is not None
+            or max_item_len_ptr is not None
+        )
         if self.is_cuda_graph_enabled:
+            prev_disable = getattr(self, "_cuda_graph_fa3_disable_split_kv", None)
+            if prev_disable is not None and prev_disable != fa3_disable_split_kv:
+                raise ValueError(
+                    "CUDA graph backend: cannot change disable_split_kv "
+                    "across FA3 replans"
+                )
             if self._max_total_num_rows is None:
                 self._max_total_num_rows = total_num_rows
             elif total_num_rows > self._max_total_num_rows:
@@ -9550,6 +9698,11 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             "cutile",
         ):
             assert self._cached_module is not None, "cached module is not initialized"
+            id_dtype = kv_indptr.dtype
+            qo_indptr_host = qo_indptr_host.to(id_dtype).contiguous()
+            kv_indptr_host = kv_indptr_host.to(id_dtype).contiguous()
+            if kv_len_arr is not None:
+                kv_len_arr = kv_len_arr.to(id_dtype).contiguous()
             buf_idx = self._pin_buffer_idx % 2
             ev = self._pin_memory_copy_events[buf_idx]
             if not ev.query():
@@ -9596,9 +9749,13 @@ class BatchPrefillWithRaggedKVCacheWrapper:
                     )
                 )
                 args.append(False)  # fixed_uniform_q_len
+            elif self._backend == "fa3":
+                args.append(fa3_disable_split_kv)
             self._plan_info = self._cached_module.plan(
                 *args,
             )
+            if self._backend == "fa3" and self.is_cuda_graph_enabled:
+                self._cuda_graph_fa3_disable_split_kv = fa3_disable_split_kv
             self._pin_memory_copy_events[buf_idx].record(
                 torch.cuda.current_stream(self.device)
             )

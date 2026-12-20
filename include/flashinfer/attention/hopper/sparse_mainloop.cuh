@@ -175,7 +175,8 @@ struct SparseCollectiveMainloop {
                            typename Scheduler::WorkTileInfo& work_tile_info,
                            BlockCoord const& block_coord, int work_idx,
                            const int num_kv_tiles_outside_items_window = 0,
-                           const int num_kv_tiles_prefix = 0) {
+                           const int num_kv_tiles_prefix = 0, int kv_tile_start = 0,
+                           int kv_tile_end = -1) {
     int thread_idx = threadIdx.x;
     Tensor sK = make_tensor(make_smem_ptr(shared_storage.smem_k.data()), SmemLayoutK{});
     Tensor sV = make_tensor(make_smem_ptr(shared_storage.smem_v.data()), SmemLayoutV{});
@@ -183,12 +184,16 @@ struct SparseCollectiveMainloop {
     auto [q_tile_idx, qo_head_idx, kv_head_idx, qo_indptr, kv_indptr, qo_len, kv_len, batch_idx] =
         block_coord;
 
-    int num_kv_tiles = get_num_kv_tiles(mainloop_params, q_tile_idx, qo_len, kv_len);
+    int num_kv_tiles = kv_tile_end >= 0
+                           ? kv_tile_end
+                           : get_num_kv_tiles(mainloop_params, q_tile_idx, qo_len, kv_len);
     int kv_tile_idx = num_kv_tiles - 1;
-    int swa_begin_kv_tile_idx = 0;
+    int begin_kv_tile_idx = kv_tile_start;
     if constexpr (LEFT_SLIDING_WINDOW) {
-      swa_begin_kv_tile_idx = get_swa_begin_kv_tile_idx<CTA_Q, CTA_KV, PACK_GQA>(
-          mainloop_params.window_left, q_tile_idx, qo_len, kv_len, mainloop_params.group_size);
+      begin_kv_tile_idx = max(
+          get_swa_begin_kv_tile_idx<CTA_Q, CTA_KV, PACK_GQA>(
+              mainloop_params.window_left, q_tile_idx, qo_len, kv_len, mainloop_params.group_size),
+          kv_tile_start);
     }
 
     constexpr int HEAD_DIM_QK = get<2>(TileShape_QKD{});
@@ -239,7 +244,7 @@ struct SparseCollectiveMainloop {
       int result = kv_tile_idx - 1;
       if constexpr (MULTIITEMSCORING) {
         if ((kv_tile_idx == num_kv_tiles_outside_items_window) &
-            (kv_tile_idx >= num_kv_tiles_prefix)) {
+            (kv_tile_idx >= num_kv_tiles_prefix) & (num_kv_tiles_prefix > 0)) {
           result = num_kv_tiles_prefix - 1;
         }
       }
@@ -256,6 +261,8 @@ struct SparseCollectiveMainloop {
     constexpr int NUM_GROUPS = KV_STRIDE;                             // 8 groups (one per lane)
     constexpr int THREADS_PER_GROUP = NUM_COPY_THREADS / NUM_GROUPS;  // 128/8 = 16
     constexpr int NUM_ITERS_PER_GROUP = NUM_KV_PER_ITER;              // 12 iterations per group
+    static_assert(NUM_ITERS_PER_GROUP <= THREADS_PER_GROUP && THREADS_PER_GROUP <= 32 &&
+                  32 % THREADS_PER_GROUP == 0);
 
     int group_id = thread_idx / THREADS_PER_GROUP;         // 0-7
     int thread_in_group = thread_idx % THREADS_PER_GROUP;  // 0-15
@@ -336,7 +343,7 @@ struct SparseCollectiveMainloop {
 
     shared_storage.barrier_O.wait((work_idx + 1) % 2);
 
-    if (kv_tile_idx == swa_begin_kv_tile_idx) {
+    if (kv_tile_idx == begin_kv_tile_idx) {
       // kv_tile_idx already prefetched above (parity=0), reuse it for V
       pipeline_v.producer_acquire(smem_pipe_write_v);
       load_kv_with_gather(tVsV, tVcV, V_ptr_base, kv_tile_idx, smem_pipe_write_v.index(), true);
@@ -366,8 +373,7 @@ struct SparseCollectiveMainloop {
 
       // load remaining k/v tiles
 #pragma unroll 2
-      for (; kv_tile_idx > swa_begin_kv_tile_idx;
-           kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {
+      for (; kv_tile_idx > begin_kv_tile_idx; kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {
         // parity points to current kv_tile_idx's offset
         // Prefetch next K tile into the other buffer
         int kv_tile_k = kv_tile_idx_decrement(kv_tile_idx);
@@ -390,12 +396,12 @@ struct SparseCollectiveMainloop {
       }
       scheduler.prefetch_next_work(scheduler_params, work_tile_info);
 
-      // A sliding window can stop above tile zero.
+      // Load the lowest-index V tile (may be non-zero under sliding window).
       {
-        const int last_v_tile_idx = MULTIITEMSCORING ? 0 : kv_tile_idx;
-        prefetch_kv_offset(last_v_tile_idx, false);
+        const int min_v_tile_idx = kv_tile_idx;
+        prefetch_kv_offset(min_v_tile_idx, false);
         pipeline_v.producer_acquire(smem_pipe_write_v);
-        load_kv_with_gather(tVsV, tVcV, V_ptr_base, last_v_tile_idx, smem_pipe_write_v.index(),
+        load_kv_with_gather(tVsV, tVcV, V_ptr_base, min_v_tile_idx, smem_pipe_write_v.index(),
                             false);
         pipeline_v.producer_commit(smem_pipe_write_v, cutlass::arch::cpasync_barrier_arrive);
         ++smem_pipe_write_v;

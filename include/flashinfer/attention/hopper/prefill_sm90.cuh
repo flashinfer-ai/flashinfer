@@ -64,6 +64,8 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
   static constexpr int CTA_KV = Ktraits::CTA_KV;
 
   static constexpr bool use_tma_load_kv = CollectiveMainloop::USE_TMA_LOAD_KV;
+  static constexpr bool ENABLE_SPLIT_KV =
+      TileScheduler::SUPPORTS_SPLIT_KV && !MULTIITEMSCORING && !LEFT_SLIDING_WINDOW;
 
   using MainloopPipeline = typename CollectiveMainloop::MainloopPipeline;
   using PipelineParams = typename MainloopPipeline::Params;
@@ -146,8 +148,7 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
   }
 
   if (warp_group_idx == 0) {  // Producer
-    // Eight warps fit even at 255 registers/thread. With two consumer groups the
-    // ragged Q gather needs more producer registers than a single TMA issue.
+    // 8 warps fit at 255 regs/thread; 12-warp packed ragged Q gather needs 40 producer regs.
     if constexpr (Ktraits::NUM_WARPS != 8) {
       if constexpr (use_tma_load_kv) {
         cutlass::arch::warpgroup_reg_dealloc<Ktraits::NUM_WARPS == 12 ? (PACK_GQA ? 40 : 24)
@@ -176,9 +177,20 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
         if (q_tile_idx * CTA_Q >= (PACK_GQA ? qo_len * mainloop_params.group_size : qo_len)) {
           continue;
         }
-        int num_kv_tiles =
+        int total_kv_tiles =
             collective_mainloop.get_num_kv_tiles(mainloop_params, q_tile_idx, qo_len, kv_len);
-        if (num_kv_tiles <= 0) {
+        auto [split_idx, num_splits, partial_slot_base] = work_tile_info.get_split_coord();
+        int kv_tile_start = 0;
+        int kv_tile_end = total_kv_tiles;
+        if constexpr (ENABLE_SPLIT_KV) {
+          if (num_splits > 1) {
+            const int q = total_kv_tiles / num_splits;
+            const int r = total_kv_tiles % num_splits;
+            kv_tile_start = split_idx * q + min(split_idx, r);
+            kv_tile_end = kv_tile_start + q + (split_idx < r ? 1 : 0);
+          }
+        }
+        if (kv_tile_end <= kv_tile_start) {
           scheduler.prefetch_next_work(scheduler_params, work_tile_info);
           scheduler.broadcast_next_work(work_tile_info);
           continue;
@@ -199,10 +211,16 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
               mainloop_params, pipeline_k, pipeline_v, smem_pipe_write_k, smem_pipe_write_v,
               shared_storage, scheduler, scheduler_params, work_tile_info, block_coord, work_idx,
               num_kv_tiles_outside_items_window, num_kv_tiles_prefix);
+        } else if constexpr (use_tma_load_kv) {
+          collective_mainloop.template load<LEFT_SLIDING_WINDOW>(
+              mainloop_params, pipeline_k, pipeline_v, smem_pipe_write_k, smem_pipe_write_v,
+              shared_storage, scheduler, scheduler_params, work_tile_info, block_coord, work_idx,
+              kv_tile_start, kv_tile_end);
         } else {
           collective_mainloop.template load<LEFT_SLIDING_WINDOW>(
               mainloop_params, pipeline_k, pipeline_v, smem_pipe_write_k, smem_pipe_write_v,
-              shared_storage, scheduler, scheduler_params, work_tile_info, block_coord, work_idx);
+              shared_storage, scheduler, scheduler_params, work_tile_info, block_coord, work_idx, 0,
+              0, kv_tile_start, kv_tile_end);
         }
         ++work_idx;
       }
@@ -249,9 +267,28 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
       if (q_tile_idx * CTA_Q >= (PACK_GQA ? qo_len * mainloop_params.group_size : qo_len)) {
         continue;
       }
-      int num_kv_tiles =
+      int total_kv_tiles =
           collective_mainloop.get_num_kv_tiles(mainloop_params, q_tile_idx, qo_len, kv_len);
-      if (num_kv_tiles <= 0) {  // We exit early and write 0 to gO and -inf to gLSE.
+      auto [split_idx, num_splits, partial_slot_base] = work_tile_info.get_split_coord();
+      int kv_tile_start = 0;
+      int kv_tile_end = total_kv_tiles;
+      if constexpr (ENABLE_SPLIT_KV) {
+        if (num_splits > 1) {
+          const int q = total_kv_tiles / num_splits;
+          const int r = total_kv_tiles % num_splits;
+          kv_tile_start = split_idx * q + min(split_idx, r);
+          kv_tile_end = kv_tile_start + q + (split_idx < r ? 1 : 0);
+        }
+      }
+      if (kv_tile_end <= kv_tile_start) {  // We exit early and write 0 to gO and -inf to gLSE.
+        if constexpr (ENABLE_SPLIT_KV) {
+          if (num_splits > 1) {
+            collective_epilogue.store_zero_partial(epilogue_params, threadIdx.x - NUM_COPY_THREADS,
+                                                   block_coord, split_idx, num_splits,
+                                                   partial_slot_base);
+            continue;
+          }
+        }
         collective_epilogue.store_zero(epilogue_params, shared_storage,
                                        threadIdx.x - NUM_COPY_THREADS, block_coord);
         continue;
@@ -286,12 +323,26 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
       mma_f16<Ktraits, /*LEFT_SLIDING_WINDOW=*/LEFT_SLIDING_WINDOW, CAUSAL, MULTIITEMSCORING,
               PACK_GQA, typename CollectiveMainloop::WarpScheduler>(
           mainloop_params, variant, pipeline_k, pipeline_v, smem_pipe_read_k, smem_pipe_read_v,
-          tOrO, attention_updater, num_kv_tiles, swa_begin_kv_tile_idx, swa_end_kv_tile_idx,
+          tOrO, attention_updater, kv_tile_end, swa_begin_kv_tile_idx, swa_end_kv_tile_idx,
           threadIdx.x - NUM_COPY_THREADS, work_idx, q_tile_idx, shared_storage, qo_len, kv_len,
           qo_head_idx, kv_head_idx, batch_idx, prefix_len, token_pos_in_items,
-          num_kv_tiles_outside_items_window, num_kv_tiles_prefix);
-      collective_epilogue.store(epilogue_params, tOrO, attention_updater.get_lse(), shared_storage,
-                                tiled_mma_pv, threadIdx.x - NUM_COPY_THREADS, block_coord);
+          num_kv_tiles_outside_items_window, num_kv_tiles_prefix, kv_tile_start);
+      if constexpr (ENABLE_SPLIT_KV) {
+        if (num_splits > 1) {
+          collective_epilogue.store_partial(epilogue_params, tOrO, attention_updater.get_lse(),
+                                            shared_storage, tiled_mma_pv,
+                                            threadIdx.x - NUM_COPY_THREADS, block_coord, split_idx,
+                                            num_splits, partial_slot_base);
+        } else {
+          collective_epilogue.store(epilogue_params, tOrO, attention_updater.get_lse(),
+                                    shared_storage, tiled_mma_pv, threadIdx.x - NUM_COPY_THREADS,
+                                    block_coord);
+        }
+      } else {
+        collective_epilogue.store(epilogue_params, tOrO, attention_updater.get_lse(),
+                                  shared_storage, tiled_mma_pv, threadIdx.x - NUM_COPY_THREADS,
+                                  block_coord);
+      }
 
       ++work_idx;
     }
@@ -405,6 +456,8 @@ cudaError_t BatchPrefillWithPagedKVCacheKernelTraitsDispatched(Params& params,
           params.lse_ptr,
           get_lse_gmem_layout(params.nnz_qo, params.num_qo_heads),  // layout_LSE
           params.group_size,
+          params.o_accum_ptr,
+          params.lse_accum_ptr,
       });
 
   typename Scheduler::Arguments scheduler_args = {
@@ -417,7 +470,10 @@ cudaError_t BatchPrefillWithPagedKVCacheKernelTraitsDispatched(Params& params,
       params.kv_lens,
       params.batch_indices,
       cutlass::FastDivmod(params.num_qo_heads / params.num_kv_heads),
-      params.num_qo_heads};
+      params.num_qo_heads,
+      params.split_idx,
+      params.num_splits,
+      params.partial_slot_base};
   typename Scheduler::Params scheduler_params = Scheduler::to_underlying_arguments(scheduler_args);
 
   // Get the ptr to kernel function.
@@ -481,6 +537,8 @@ cudaError_t BatchPrefillWithRaggedKVCacheKernelTraitsDispatched(Params& params,
           params.lse_ptr,
           get_lse_gmem_layout(params.nnz_qo, params.num_qo_heads),  // layout_LSE
           params.group_size,
+          params.o_accum_ptr,
+          params.lse_accum_ptr,
       });
 
   // NOTE(Zihao): add support for kv head-major later
@@ -494,7 +552,10 @@ cudaError_t BatchPrefillWithRaggedKVCacheKernelTraitsDispatched(Params& params,
       params.kv_lens,
       params.batch_indices,
       cutlass::FastDivmod(params.num_qo_heads / params.num_kv_heads),
-      params.num_qo_heads};
+      params.num_qo_heads,
+      params.split_idx,
+      params.num_splits,
+      params.partial_slot_base};
   typename Scheduler::Params scheduler_params = Scheduler::to_underlying_arguments(scheduler_args);
 
   // Get the ptr to kernel function.
@@ -578,21 +639,18 @@ cudaError_t BatchPrefillWithRaggedKVCacheDispatched(Params& params, bool enable_
           Traits, LEFT_SLIDING_WINDOW, CAUSAL, SAME_SCHEDULE_FOR_ALL_HEADS, Params,
           decltype(pack_gqa)::value>(params, stream);
     };
+    constexpr auto tile = getCTATileSize<HEAD_DIM_QK, HEAD_DIM_VO, CAUSAL>();
     if constexpr (!SAME_SCHEDULE_FOR_ALL_HEADS && SupportsPackGQA<AttentionVariant>::value &&
                   HEAD_DIM_QK == HEAD_DIM_VO) {
       if (params.pack_gqa) {
         if (params.cta_tile_q == 64) {
-          // Halving smem_q frees enough shared memory for a 3-stage KV pipeline
-          // across D=64/128/256 (<= 224 KB + barriers < 227 KB SM90 opt-in limit).
+          // Half-height smem_q fits a 3-stage KV pipeline within SM90's 227 KB limit.
           return launch(Int<64>{}, Int<(HEAD_DIM_VO == 256 ? 64 : 128)>{}, Int<3>{},
                         std::true_type{});
         }
-        constexpr int CTA_KV =
-            HEAD_DIM_VO == 256 ? 64 : (HEAD_DIM_VO == 128 && !CAUSAL ? 192 : 128);
-        return launch(Int<128>{}, Int<CTA_KV>{}, Int<2>{}, std::true_type{});
+        return launch(Int<128>{}, Int<std::get<1>(tile)>{}, Int<2>{}, std::true_type{});
       }
     }
-    constexpr auto tile = getCTATileSize<HEAD_DIM_QK, HEAD_DIM_VO, CAUSAL>();
     return launch(Int<std::get<0>(tile)>{}, Int<std::get<1>(tile)>{}, Int<2>{}, std::false_type{});
   }
 }
@@ -617,14 +675,15 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params& params, bool enable_p
           Traits, LEFT_SLIDING_WINDOW, CAUSAL, SAME_SCHEDULE_FOR_ALL_HEADS, Params,
           MULTIITEMSCORING, decltype(pack_gqa)::value>(params, stream);
     };
-    constexpr int CTA_KV = HEAD_DIM_VO == 256 ? 64 : 96;
+    constexpr int CTA_KV = HEAD_DIM_VO == 256 ? 32 : 96;
     if constexpr (!SAME_SCHEDULE_FOR_ALL_HEADS && SupportsPackGQA<AttentionVariant>::value) {
       if (params.pack_gqa) {
         if (params.cta_tile_q == 64) {
           return launch(Int<64>{}, Int<(HEAD_DIM_VO == 256 ? 64 : 128)>{}, Int<3>{},
                         std::true_type{});
         }
-        return launch(Int<128>{}, Int<CTA_KV>{}, Int<2>{}, std::true_type{});
+        return launch(Int<128>{}, Int<(HEAD_DIM_VO == 256 ? 64 : 128)>{}, Int<2>{},
+                      std::true_type{});
       }
     }
     return launch(Int<(HEAD_DIM_VO == 64 ? 192 : 128)>{}, Int<CTA_KV>{}, Int<2>{},

@@ -124,17 +124,22 @@ def test_kv_scale_forwarding_math_property(dtype: torch.dtype):
 def _small_plan_inputs(
     q_lens, metadata_device="cuda", sm=(9, 0), num_qo_heads=32, num_kv_heads=8
 ):
-    """Two disjoint 256-token KV sequences for backend regressions."""
+    """Disjoint 256-token KV sequences (one per q_len) for backend regressions."""
     if get_compute_capability(torch.device("cuda")) != sm:
         pytest.skip(f"Backend regression requires SM{sm[0]}{sm[1]}")
     if sm == (9, 0) and get_device_sm_count(torch.device("cuda")) < 34:
         pytest.skip("SM90 occupancy regression requires at least 34 SMs")
     metadata = dict(dtype=torch.int32, device=metadata_device)
+    batch_size = len(q_lens)
+    qo_indptr = [0]
+    for q_len in q_lens:
+        qo_indptr.append(qo_indptr[-1] + q_len)
+    total_pages = batch_size * 16
     return dict(
-        qo_indptr=torch.tensor([0, q_lens[0], sum(q_lens)], **metadata),
-        paged_kv_indptr=torch.tensor([0, 16, 32], **metadata),
-        paged_kv_indices=torch.arange(32, **metadata),
-        paged_kv_last_page_len=torch.tensor([16, 16], **metadata),
+        qo_indptr=torch.tensor(qo_indptr, **metadata),
+        paged_kv_indptr=torch.arange(0, total_pages + 1, 16, **metadata),
+        paged_kv_indices=torch.arange(total_pages, **metadata),
+        paged_kv_last_page_len=torch.full((batch_size,), 16, **metadata),
         num_qo_heads=num_qo_heads,
         num_kv_heads=num_kv_heads,
         head_dim_qk=128,
@@ -163,7 +168,9 @@ def _small_wrapper(plan_inputs, backend="auto", use_cuda_graph=False):
 def _small_data(q_lens, num_qo_heads=32, num_kv_heads=8):
     torch.manual_seed(42)
     q = torch.randn(sum(q_lens), num_qo_heads, 128, dtype=torch.float16, device="cuda")
-    kv = torch.randn((32, 2, 16, num_kv_heads, 128), dtype=torch.float16, device="cuda")
+    kv = torch.randn(
+        (len(q_lens) * 16, 2, 16, num_kv_heads, 128), dtype=torch.float16, device="cuda"
+    )
     return q, kv
 
 
@@ -178,13 +185,11 @@ def _explicit_output(plan_inputs, q, kv):
 )
 def test_short_query_auto_backend_reselection(dtype):
     wrapper = _small_wrapper(_small_plan_inputs((2, 2)))
-    # Include low-occupancy short queries, packed-GQA high-occupancy short queries,
-    # unequal lengths across the q_len=64 threshold, and a return to short queries.
     for q_lens, num_qo_heads, num_kv_heads, expected in [
         ((2, 2), 32, 8, "fa2"),
         ((16, 16), 32, 8, "fa2"),
         ((64, 64), 8, 4, "fa2"),
-        ((64, 64), 32, 8, "fa3"),
+        ((64, 64, 64, 64), 32, 8, "fa3"),
         ((65, 63), 32, 8, "fa3"),
         ((256, 256), 32, 8, "fa3"),
         ((2, 2), 32, 8, "fa2"),
@@ -203,8 +208,7 @@ def test_short_query_auto_backend_reselection(dtype):
 def test_cuda_graph_replan_preserves_backend_and_replay(initial_q_lens):
     """Cross the threshold without changing total rows or batch size."""
     other_q_lens = (65, 63) if initial_q_lens == (64, 64) else (64, 64)
-    # 8 Q / 4 KV heads stays low-occupancy on (64, 64) so auto picks FA2 below
-    # the threshold and FA3 above it across all Hopper SM counts.
+    # 8 Q / 4 KV heads keeps (64, 64) below the FA3 tile threshold on all Hopper SM counts.
     plan_inputs = _small_plan_inputs(initial_q_lens, num_qo_heads=8, num_kv_heads=4)
     wrapper = _small_wrapper(plan_inputs, use_cuda_graph=True)
     wrapper.plan(**plan_inputs)

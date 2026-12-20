@@ -218,13 +218,12 @@ def test_paged_decode_plan_noncontiguous_metadata(
 
 @pytest.mark.parametrize("metadata_device", ["cuda", "cpu"])
 @pytest.mark.parametrize(
-    "wrapper_kind", ["decode", "decode_tensor_cores", "prefill_fa2"]
+    "wrapper_kind", ["decode", "decode_tensor_cores", "prefill_fa2", "prefill_fa3"]
 )
 def test_workspace_size_noncontiguous_metadata(metadata_device, wrapper_kind):
-    """workspace_size() must size the same problem regardless of strides.
-
-    (The prefill fa3 backend has no workspace_size().)
-    """
+    """workspace_size() must size the same problem regardless of strides."""
+    if wrapper_kind.startswith("prefill_"):
+        _skip_unsupported(wrapper_kind.split("_")[1])
     kv_indptr, kv_indices, last_page_len, _ = _paged_metadata()
     qo_indptr = _indptr(QO_LENS)
     kv_lens = torch.tensor(KV_LENS, dtype=torch.int32)

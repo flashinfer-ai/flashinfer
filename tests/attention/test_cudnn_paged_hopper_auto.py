@@ -76,9 +76,7 @@ def test_hopper_paged_auto_retained_capture(
     layout, page, causal = storage_mask
     shapes = [[64, 64, 64, 64], [65, 63, 64, 64]]
     start = 0 if first == "fa2" else 1
-    # Group 2 excludes short-query cuDNN. Keep the Q64 partition below
-    # the 64-tile FA3 threshold (even with CTA_Q=64 wave splitting) so
-    # fa2-first and cudnn-fallback still exercise the FA2 route.
+    # Group 2 excludes short-query cuDNN; 8 Q / 4 KV heads keeps Q64 below the FA3 threshold.
     b, d, nk = 4, 256, 4096
     hq, hk = (8, 4) if first in ("fa2", "cudnn") else (32, 16)
     pageptr = torch.arange(b + 1, dtype=torch.int32) * (nk // page)
