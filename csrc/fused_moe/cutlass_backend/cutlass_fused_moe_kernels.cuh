@@ -2448,7 +2448,8 @@ void expandInputRowsFp8BlockScaleKernelLauncher(
   config.numAttrs = 1;
   config.attrs = attrs;
 
-  bool const use_two_step = (scratch_buf != nullptr) && (k >= 2 * ep_size) && (num_rows >= 64);
+  bool const use_two_step =
+      (scratch_buf != nullptr) && (ep_size == 1) && (k >= 2) && (num_rows >= 64);
   if (use_two_step) {
     // overlapped_gemm1_gemm2_outputs (128B-aligned via workspace allocator) is idle until
     // expansion finishes. Its FC2 floor is max(T*k, 1) * H * sizeof(bf16), enough for T * H bytes
