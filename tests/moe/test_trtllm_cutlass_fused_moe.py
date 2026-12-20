@@ -20,7 +20,11 @@ import os
 import struct
 
 import pytest
-from flashinfer.fused_moe.core import ActivationType, get_cutlass_fused_moe_module
+from flashinfer.fused_moe.core import (
+    ActivationType,
+    cutlass_fused_moe_workspace_size,
+    get_cutlass_fused_moe_module,
+)
 from flashinfer.tllm_enums import DEFAULT_SITU_BETA, DEFAULT_SITU_LINEAR_BETA
 import torch
 from torch.nn import functional as F
@@ -2473,11 +2477,11 @@ def test_moe_fp8_block_scaling_fused_quant_and_workspace():
             )
             assert cos > 0.999, f"Cosine similarity too low: {cos}"
 
-        # Route every token to rank 0. Exercise empty-rank padding after both direct
-        # expansion and the two-step quantizer's empty-rank exit.
+        # Route every token to rank 0 to cover empty-rank padding after single-row and
+        # tiled direct expansion.
         if is_gated:
             half_e = num_experts // 2
-            for rows, k in ((7, 2), (64, 4)):
+            for rows, k in ((7, 2), (128, 4)):
                 x_ep = torch.randn(rows, hidden_size, dtype=otype, device="cuda")
                 sel_ep = torch.arange(k, dtype=torch.int32, device="cuda").repeat(
                     rows, 1
@@ -2534,70 +2538,69 @@ def test_moe_fp8_block_scaling_fused_quant_and_workspace():
     )
 
 
+def _make_sparse_fp8_projection(num_experts, rows, cols, dtype):
+    # Sparse projections avoid materializing dense BF16 reference weights.
+    src = (torch.arange(rows, device="cuda") * 131 + 17) % cols
+    w = torch.zeros(num_experts, rows, cols, dtype=FP8_DTYPE, device="cuda")
+    w.view(torch.uint8)[:, torch.arange(rows, device="cuda"), src] = 0x38  # E4M3 1
+    gain = 2.0 ** torch.randint(-2, 1, (num_experts, rows // 128), device="cuda")
+    scales = gain.unsqueeze(-1).expand(-1, -1, cols // 128).contiguous()
+
+    def apply(x, ids):
+        y = x[..., src] * gain[ids].repeat_interleave(128, dim=-1)
+        return y.to(dtype).float()
+
+    return w, scales, apply
+
+
+def _fp8_block_quant_roundtrip(x):
+    # Dividing by a rounded dequant scale can flip E4M3 halfway cases.
+    blocks = x.float().unflatten(-1, (-1, 128))
+    amax = blocks.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10)
+    scale = torch.full_like(amax, FLOAT8_E4M3_MAX) / amax
+    q = (blocks * scale).to(FP8_DTYPE)
+    return (q.float() * scale.reciprocal()).reshape_as(x)
+
+
 @pytest.mark.skipif(
     torch.cuda.get_device_capability()[0] != 9 or not is_cuda_version_at_least("12.8"),
     reason="DeepSeek FP8 block-scale MoE requires SM90 and CUDA 12.8+",
 )
 @pytest.mark.parametrize(
-    "num_experts,top_k,hidden_size,intermediate_size",
+    "num_experts,top_k,hidden_size,intermediate_size,gated,has_bias,ep_size",
     [
-        (256, 9, 6144, 256),
-        (32, 8, 7168, 2048),
-        (32, 8, 7168, 3072),
-        (8, 2, 256, 512),
-        (8, 2, 256, 1024),
-        (8, 2, 256, 4096),
+        (256, 9, 6144, 256, True, False, 1),
+        (32, 8, 7168, 2048, False, True, 1),
+        (32, 8, 7168, 3072, True, True, 1),
+        (8, 2, 256, 512, True, False, 2),
+        (8, 2, 256, 1024, True, False, 2),
+        (8, 2, 256, 4096, True, False, 2),
     ],
 )
 def test_moe_fp8_block_scaling_topk9_and_shapes(
-    num_experts, top_k, hidden_size, intermediate_size
+    num_experts, top_k, hidden_size, intermediate_size, gated, has_bias, ep_size
 ):
-    """Exercise both expansion paths, expert padding and the 16-block FC2 scale tiles."""
+    """Check FP8 block-scale MoE numerics against a sparse reference across shapes and routing."""
     torch.manual_seed(90)
     dtype = torch.bfloat16
-    gated = intermediate_size != 2048
     fc1_rows = (2 if gated else 1) * intermediate_size
 
-    def projection(rows, cols):
-        # A strided gather touches every 128-channel block without materializing dense
-        # BF16 reference weights. Each expert and output block has a different gain.
-        src = (torch.arange(rows, device="cuda") * 131 + 17) % cols
-        w = torch.zeros(num_experts, rows, cols, dtype=FP8_DTYPE, device="cuda")
-        w.view(torch.uint8)[:, torch.arange(rows, device="cuda"), src] = 0x38  # E4M3 1
-        gain = 2.0 ** torch.randint(-2, 1, (num_experts, rows // 128), device="cuda")
-        scales = gain.unsqueeze(-1).expand(-1, -1, cols // 128).contiguous()
-
-        def apply(x, ids):
-            y = x[..., src] * gain[ids].repeat_interleave(128, dim=-1)
-            return y.to(dtype).float()
-
-        return w, scales, apply
-
-    def quant_roundtrip(x):
-        # Dividing by a rounded dequant scale can flip E4M3 halfway cases.
-        blocks = x.float().unflatten(-1, (-1, 128))
-        amax = blocks.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10)
-        scale = torch.full_like(amax, FLOAT8_E4M3_MAX) / amax
-        q = (blocks * scale).to(FP8_DTYPE)
-        return (q.float() * scale.reciprocal()).reshape_as(x)
-
-    w1, s1, fc1 = projection(fc1_rows, hidden_size)
-    w2, s2, fc2 = projection(hidden_size, intermediate_size)
+    w1, s1, fc1 = _make_sparse_fp8_projection(num_experts, fc1_rows, hidden_size, dtype)
+    w2, s2, fc2 = _make_sparse_fp8_projection(
+        num_experts, hidden_size, intermediate_size, dtype
+    )
     b1 = b2 = None
-    if intermediate_size in (2048, 3072):
+    if has_bias:
         b1 = torch.randn(num_experts, fc1_rows, dtype=dtype, device="cuda") / 16
         b2 = torch.randn(num_experts, hidden_size, dtype=dtype, device="cuda") / 16
 
-    # T=31/32 use tiled direct expansion (covering multi-blockIdx.y with a partial last tile
-    # at hidden_size=7168). T=64 starts prequantization, and T=513 uses the three-step prologue
-    # and leaves a partial tile for k=9.
-    # For k=2, route all tokens locally with EP=2 to keep large batches on the direct path.
+    # Cover empty input, direct/prequantized thresholds, partial tiles, and EP=2 direct expansion.
     batches = (0, 1, 16, 31, 64, 128, 256, 513) if top_k == 9 else (1, 32, 64, 513)
     for batch_size in batches:
         x = torch.randn(batch_size, hidden_size, dtype=dtype, device="cuda") / 4
         x[:, :128] = 0
         weights, ids = compute_routing(
-            torch.randn(batch_size, num_experts, device="cuda"), top_k
+            torch.randn(batch_size, num_experts * ep_size, device="cuda"), top_k
         )
         ids = ids.to(torch.int32)
         out = torch.full_like(x, float("nan"))
@@ -2611,7 +2614,7 @@ def test_moe_fp8_block_scaling_topk9_and_shapes(
             quant_scales=[s1, s2],
             fc1_expert_biases=b1,
             fc2_expert_biases=b2,
-            ep_size=2 if top_k == 2 else 1,
+            ep_size=ep_size,
             use_deepseek_fp8_block_scale=True,
             activation_type=ActivationType.Swiglu if gated else ActivationType.Relu2,
             profile_ids=[-1, -1],
@@ -2621,21 +2624,118 @@ def test_moe_fp8_block_scaling_topk9_and_shapes(
             assert out.numel() == 0
             continue
 
-        first = fc1(quant_roundtrip(x)[:, None, :], ids)
+        local_mask = ids < num_experts
+        safe_ids = ids.clamp(max=num_experts - 1)
+        first = fc1(_fp8_block_quant_roundtrip(x)[:, None, :], safe_ids)
         if b1 is not None:
-            first += b1[ids].float()
+            first += b1[safe_ids].float()
         if gated:
             up, gate = first.chunk(2, dim=-1)
             act = F.silu(gate) * up
         else:
             act = F.relu(first).square()
-        second = fc2(quant_roundtrip(act.to(dtype)), ids)
+        second = fc2(_fp8_block_quant_roundtrip(act.to(dtype)), safe_ids)
         if b2 is not None:
-            second += b2[ids].float()
-        ref = (second * weights[..., None]).sum(dim=1)
-        cos = F.cosine_similarity(out.float().flatten(), ref.flatten(), dim=0)
-        assert cos > 0.999, f"batch_size={batch_size}, cosine={cos}"
+            second += b2[safe_ids].float()
+        ref = (second * (weights * local_mask)[..., None]).sum(dim=1)
+        if ref.abs().max() > 0:
+            cos = F.cosine_similarity(out.float().flatten(), ref.flatten(), dim=0)
+            assert cos > 0.999, f"batch_size={batch_size}, cosine={cos}"
         torch.testing.assert_close(out.float(), ref, rtol=0.1, atol=0.05)
+
+
+@pytest.mark.skipif(
+    torch.cuda.get_device_capability()[0] != 9 or not is_cuda_version_at_least("12.8"),
+    reason="DeepSeek FP8 block-scale MoE requires SM90 and CUDA 12.8+",
+)
+def test_moe_fp8_block_scaling_two_step_cuda_graph_scratch_reuse():
+    """Capture single-rank two-step prequantization with exact workspace and replay on updated inputs."""
+    torch.manual_seed(91)
+    dtype = torch.bfloat16
+    batch_size, num_experts, top_k, hidden_size, intermediate_size = 96, 8, 4, 256, 256
+
+    w1, s1, fc1 = _make_sparse_fp8_projection(
+        num_experts, 2 * intermediate_size, hidden_size, dtype
+    )
+    w2, s2, fc2 = _make_sparse_fp8_projection(
+        num_experts, hidden_size, intermediate_size, dtype
+    )
+
+    def make_batch():
+        x = torch.randn(batch_size, hidden_size, dtype=dtype, device="cuda") / 4
+        weights, ids = compute_routing(
+            torch.randn(batch_size, num_experts, device="cuda"), top_k
+        )
+        return x, ids.to(torch.int32), weights
+
+    def reference(x, ids, weights):
+        first = fc1(_fp8_block_quant_roundtrip(x)[:, None, :], ids)
+        up, gate = first.chunk(2, dim=-1)
+        act = F.silu(gate) * up
+        second = fc2(_fp8_block_quant_roundtrip(act.to(dtype)), ids)
+        return (second * weights[..., None]).sum(dim=1)
+
+    ws_bytes = cutlass_fused_moe_workspace_size(
+        batch_size,
+        hidden_size,
+        intermediate_size,
+        num_experts,
+        top_k,
+        x_dtype=dtype,
+        weight_dtype=FP8_DTYPE,
+        output_dtype=dtype,
+        activation_type=ActivationType.Swiglu,
+        use_deepseek_fp8_block_scale=True,
+        use_fused_finalize=False,
+    )
+    ws = torch.full((ws_bytes,), 0xFF, dtype=torch.uint8, device="cuda")
+
+    x, ids, weights = make_batch()
+    out = torch.full_like(x, float("nan"))
+
+    def run(dst, ws_buf):
+        fused_moe.cutlass_fused_moe(
+            x,
+            ids,
+            weights,
+            w1,
+            w2,
+            dtype,
+            quant_scales=[s1, s2],
+            use_deepseek_fp8_block_scale=True,
+            activation_type=ActivationType.Swiglu,
+            use_fused_finalize=False,
+            profile_ids=[-1, -1],
+            workspace_buffer=ws_buf,
+            output=dst,
+        )
+
+    for _ in range(2):
+        run(out, ws)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(out, ws)
+
+    for _ in range(2):
+        x_next, ids_next, weights_next = make_batch()
+        x.copy_(x_next)
+        ids.copy_(ids_next)
+        weights.copy_(weights_next)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+
+        ref = reference(x, ids, weights)
+        cos = F.cosine_similarity(out.float().flatten(), ref.flatten(), dim=0)
+        assert cos > 0.999, f"cosine={cos}"
+        torch.testing.assert_close(out.float(), ref, rtol=0.1, atol=0.05)
+
+    eager_out = torch.full_like(x, float("nan"))
+    ws_fresh = torch.full((ws_bytes,), 0xFF, dtype=torch.uint8, device="cuda")
+    run(eager_out, ws_fresh)
+    torch.testing.assert_close(out, eager_out, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(
@@ -5749,8 +5849,6 @@ def _call_ws(x, topk_ids, topk_w, w1, w2, workspace_buffer=None, **kwargs):
 
 
 def _ws_size(num_tokens, cfg=_WS_CFG, *, ep_size=1, ep_rank=0, device=None):
-    from flashinfer.fused_moe.core import cutlass_fused_moe_workspace_size
-
     return cutlass_fused_moe_workspace_size(
         num_tokens,
         cfg["hidden_size"],
@@ -5868,8 +5966,6 @@ def test_workspace_noncontiguous_rejected():
 
 @_CUTLASS_MOE_ARCH_SKIP
 def test_workspace_size_rejects_nonpositive_dims():
-    from flashinfer.fused_moe.core import cutlass_fused_moe_workspace_size
-
     base = dict(
         hidden_size=256,
         intermediate_size=512,
