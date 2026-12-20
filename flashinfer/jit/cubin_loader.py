@@ -350,14 +350,19 @@ def stage_export_headers(
     source_dir: Union[str, pathlib.Path],
     headers: Sequence[str],
     gen_src_dir: Union[str, pathlib.Path],
+    *,
+    include_prefix: str = "",
 ) -> pathlib.Path:
-    """Copy *headers* into a content-addressed directory under *gen_src_dir*.
+    """Return a content-addressed include root with headers under *include_prefix*.
 
     Staging into the shared workspace decouples workspace symlinks from
     process-local ``FLASHINFER_CUBIN_DIR`` paths (such as short-lived
     virtualenvs), so exiting environments cannot leave dangling symlinks.
     """
     source_dir = pathlib.Path(source_dir)
+    prefix = pathlib.PurePosixPath(include_prefix)
+    if prefix.is_absolute() or ".." in prefix.parts:
+        raise ValueError(f"Invalid export header include prefix: {include_prefix!r}")
     # A relative symlink target would be interpreted from the include directory,
     # not the caller's working directory when FLASHINFER_WORKSPACE_BASE is relative.
     staging_base = pathlib.Path(gen_src_dir).resolve() / "_export_headers"
@@ -376,8 +381,9 @@ def stage_export_headers(
                 f"Try clearing the cache: rm -rf {FLASHINFER_CUBIN_DIR}"
             )
         data = src_file.read_bytes()
-        entries.append((rel, data))
-        hasher.update(header.encode("utf-8"))
+        dest = prefix / rel
+        entries.append((dest, data))
+        hasher.update(dest.as_posix().encode("utf-8"))
         hasher.update(b"\0")
         hasher.update(len(data).to_bytes(8, "little"))
         hasher.update(data)

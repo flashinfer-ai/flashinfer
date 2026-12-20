@@ -79,11 +79,12 @@ def build(monkeypatch, tmp_path):
             monkeypatch.setenv("FLASHINFER_CUBIN_CHECKSUM_DISABLED", "1")
             root = cubins / ArtifactPath.TRTLLM_GEN_BMM / "include" / EXPORT.name
             (root / HEADERS[0]).write_bytes(b"corrupt")
-        if fused:
-            fused_moe.trtllm_gen_fused_moe_build_inputs(MODULE, enable_rubin=False)
-        else:
-            moe_utils.gen_moe_utils_module()
-        return checksums
+        spec = (
+            fused_moe.gen_trtllm_gen_fused_moe_sm100_module()
+            if fused
+            else moe_utils.gen_moe_utils_module()
+        )
+        return checksums, spec
 
     return run
 
@@ -91,7 +92,7 @@ def build(monkeypatch, tmp_path):
 @pytest.mark.parametrize("fused", [False, True], ids=["moe_utils", "fused_moe"])
 def test_relative_workspace(build, tmp_path, fused):
     generated = Path("relative/cache/generated")
-    checksums = build(tmp_path / "cubins", generated, fused=fused)
+    checksums, _ = build(tmp_path / "cubins", generated, fused=fused)
     root = generated / "trtllm_export" / MODULE if fused else generated
     link = root / EXPORT
     assert link.is_symlink()
@@ -104,7 +105,7 @@ def test_export_survives_other_venv_removal(build, tmp_path, fused):
     root = generated / "trtllm_export" / MODULE if fused else generated
     link = root / EXPORT
     a, b = tmp_path / "a", tmp_path / "b"
-    checksums = build(a, generated, fused=fused)
+    checksums, _ = build(a, generated, fused=fused)
     first = link.resolve(strict=True)
     build(b, generated, fused=fused)
     shutil.rmtree(b)
@@ -116,9 +117,28 @@ def test_export_survives_other_venv_removal(build, tmp_path, fused):
     cubin_loader.verify_symlinked_headers(link, HEADERS, checksums)
 
 
+@pytest.mark.parametrize("fused", [False, True], ids=["moe_utils", "fused_moe"])
+def test_export_revision_switch_changes_include_path(build, tmp_path, fused):
+    def revision(tag):
+        checksums, spec = build(
+            tmp_path / "cubins", tmp_path / "generated", fused=fused, tag=tag
+        )
+        # Select the first matching -I directory, as the compiler would.
+        root = next(p for p in spec.extra_include_dirs if (p / EXPORT).is_dir())
+        return root, checksums
+
+    a, a_sums = revision("A")
+    b, b_sums = revision("B")
+    assert a != b
+    cubin_loader.verify_symlinked_headers(a / EXPORT, HEADERS, a_sums)
+    # Returning to A must change Ninja's command even though A's files are older.
+    assert revision("A")[0] == a
+    cubin_loader.verify_symlinked_headers(b / EXPORT, HEADERS, b_sums)
+
+
 def test_corrupt_source_keeps_working_link(build, tmp_path):
     generated = tmp_path / "generated"
-    checksums = build(tmp_path / "good", generated)
+    checksums, _ = build(tmp_path / "good", generated)
     link = generated / EXPORT
     original = link.resolve()
     with pytest.raises(RuntimeError, match="wrong checksum"):
@@ -147,9 +167,9 @@ def test_repoint_keeps_old_link_until_replacement(tmp_path, monkeypatch):
 def test_verification_uses_one_target_during_switch(build, tmp_path, monkeypatch):
     generated = tmp_path / "generated"
     link = generated / EXPORT
-    checksums = build(tmp_path / "a", generated)
+    checksums, _ = build(tmp_path / "a", generated)
     old = link.resolve()
-    updated = build(tmp_path / "b", generated, tag="v2")
+    updated, _ = build(tmp_path / "b", generated, tag="v2")
     new = link.resolve()
     assert new != old
     cubin_loader.ensure_symlink(link, old)
@@ -186,3 +206,7 @@ def test_replace_stale_entry(tmp_path, kind):
 def test_stage_rejects_invalid_paths(tmp_path, name):
     with pytest.raises(ValueError, match="Invalid export header relative path"):
         cubin_loader.stage_export_headers(tmp_path, [name], tmp_path / "generated")
+    with pytest.raises(ValueError, match="Invalid export header include prefix"):
+        cubin_loader.stage_export_headers(
+            tmp_path, ["file.h"], tmp_path / "generated", include_prefix=name
+        )

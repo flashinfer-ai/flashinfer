@@ -20,8 +20,6 @@ from .core import (
     gen_jit_spec,
     current_compilation_context,
 )
-from .cpp_ext import is_windows
-from .windows_header_overlay import get_windows_header_overlay
 
 
 def gen_moe_utils_module() -> JitSpec:
@@ -44,49 +42,16 @@ def gen_moe_utils_module() -> JitSpec:
     # artifacts.py imports from jit.cubin_loader, which triggers jit/__init__.py,
     # which imports this module — so ArtifactPath/CheckSumHash aren't defined yet
     # at module load time if these imports are at the top level.
-    from .cubin_loader import (
-        get_artifact,
-        get_meta_hash,
-        ensure_symlink,
-        stage_export_headers,
-        verify_symlinked_headers,
-    )
-    from .fused_moe import BMM_EXPORT_HEADERS
+    from .cubin_loader import get_artifact
+    from .fused_moe import get_bmm_export_include_dir
     from ..artifacts import ArtifactPath, CheckSumHash
 
     checksum = get_artifact(
         f"{ArtifactPath.TRTLLM_GEN_BMM}/checksums.txt", CheckSumHash.TRTLLM_GEN_BMM
     )
-    bmm_export_path = f"{ArtifactPath.TRTLLM_GEN_BMM}/include/trtllmGen_bmm_export"
-    for header in BMM_EXPORT_HEADERS:
-        h = get_artifact(f"{bmm_export_path}/{header}", get_meta_hash(checksum, header))
-        assert h, f"{header} not found"
-    canonical_export_path = jit_env.FLASHINFER_CUBIN_DIR / bmm_export_path
-    verify_symlinked_headers(canonical_export_path, BMM_EXPORT_HEADERS, checksum)
-    if is_windows:
-        # On Windows the export headers come from a patched overlay instead of
-        # a symlink (see windows_header_overlay.py); it must come first on the
-        # include path.
-        windows_header_overlay = get_windows_header_overlay(
-            canonical_export_path,
-            "moe_utils",
-            BMM_EXPORT_HEADERS,
-            ("flashinfer", "trtllm", "batched_gemm", "trtllmGen_bmm_export"),
-        )
-    else:
-        symlink_path = (
-            jit_env.FLASHINFER_GEN_SRC_DIR
-            / "flashinfer"
-            / "trtllm"
-            / "batched_gemm"
-            / "trtllmGen_bmm_export"
-        )
-        staged_export_path = stage_export_headers(
-            canonical_export_path, BMM_EXPORT_HEADERS, jit_env.FLASHINFER_GEN_SRC_DIR
-        )
-        ensure_symlink(symlink_path, staged_export_path)
-        verify_symlinked_headers(symlink_path, BMM_EXPORT_HEADERS, checksum)
-        windows_header_overlay = None
+    export_include = get_bmm_export_include_dir(
+        checksum, "moe_utils", jit_env.FLASHINFER_GEN_SRC_DIR
+    )
     nvcc_flags = [
         "-DTLLM_GEN_EXPORT_INTERFACE",  # Use relative includes in downloaded headers
         "-DENABLE_BF16",
@@ -135,7 +100,7 @@ def gen_moe_utils_module() -> JitSpec:
         ],
         extra_cuda_cflags=nvcc_flags,
         extra_include_paths=[
-            *([windows_header_overlay] if windows_header_overlay is not None else []),
+            *([export_include] if export_include is not None else []),
             jit_env.FLASHINFER_CSRC_DIR,
             jit_env.FLASHINFER_CSRC_DIR / "nv_internal",
             jit_env.FLASHINFER_CSRC_DIR / "nv_internal" / "include",
