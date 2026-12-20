@@ -1273,11 +1273,13 @@ def test_prefill_warmup_recreates_slab_after_release():
 
 def test_prefill_env_probe_mirrors_gvr2_cc_list():
     """The host's environment probe admits exactly the compute capabilities the
-    public gvr_2 checker declares (every CC-10 part), so the two enumerations
-    cannot drift apart silently."""
+    public gvr_2 checker declares (CC-10 and SM120/SM121), so the two
+    enumerations cannot drift apart silently."""
     from flashinfer.topk_varlen import topk_varlen as _api
 
-    assert set(_api._GVR_CCS) == {cc for cc in _api._ALL_CCS if cc // 10 == 10}
+    assert set(_api._GVR2_CCS) == {
+        cc for cc in _api._ALL_CCS if cc // 10 == 10 or cc in (120, 121)
+    }
 
 
 @pytest.mark.skipif(
