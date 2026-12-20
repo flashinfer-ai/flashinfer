@@ -58,6 +58,24 @@ def _same_device(q: torch.Tensor, **tensors: Optional[torch.Tensor]) -> None:
             raise ValueError(f"{name} must be on the device of q ({q.device}), got {t.device}")
 
 
+def _check_no_storage_overlap(out: torch.Tensor, **tensors: Optional[torch.Tensor]) -> None:
+    """Reject ``out`` aliasing any live input storage (prevents cross-CTA races with splits)."""
+    if out.numel() == 0:
+        return
+    out_ptr = out.data_ptr()
+    out_end = out_ptr + ((out.shape[0] - 1) * out.stride(0) + out.shape[1]) * out.element_size()
+    for name, t in tensors.items():
+        if t is None or t.numel() == 0:
+            continue
+        if t.untyped_storage().data_ptr() != out.untyped_storage().data_ptr():
+            continue
+        span = sum((s - 1) * st for s, st in zip(t.shape, t.stride(), strict=True) if s > 0) + 1
+        t_ptr = t.data_ptr()
+        t_end = t_ptr + span * t.element_size()
+        if out_ptr < t_end and t_ptr < out_end:
+            raise ValueError(f"out must not overlap input {name}")
+
+
 def _contiguous16(t: torch.Tensor, name: str) -> torch.Tensor:
     if not t.is_contiguous():
         raise ValueError(f"{name} must be contiguous")
@@ -91,8 +109,8 @@ def dsa_indexer_logits(
     ``[row_starts[r], row_ends[r])`` of ``k`` into columns ``0 ..``; columns
     outside a row's keys are left unwritten.  Bounds outside ``[0, Tkv]`` are
     clamped to it.  Keys of a window beyond the output width are not scored
-    (the width is ``out``'s, or ``max_row_keys``).  The head weights ``w`` must satisfy ``|w| <= FLT_MAX / 2**16``
-    (the kernel scales them by 2**16)."""
+    (the width is ``out``'s, or ``max_row_keys``).  The head weights ``w`` must satisfy ``|w| <= FLT_MAX / 2**8``
+    (the kernel scales ``q``/``k`` by ``2**-4`` into normal FP16 and ``w`` by ``2**8``)."""
     _check_device(q)
     if q.dim() != 3 or q.shape[1:] != (HEADS, HEAD_DIM) or q.dtype != _FP8:
         raise ValueError(
@@ -128,6 +146,7 @@ def dsa_indexer_logits(
         raise ValueError(f"out must be float32 [{t}, >= {max_row_keys}] with a unit column stride")
     elif t > 1 and out.stride(0) < out.shape[1]:
         raise ValueError("out rows must not overlap (stride(0) >= shape[1]); an expanded or aliased view is not allowed")
+    _check_no_storage_overlap(out, q=q, k=k, k_scale=k_scale, w=w, row_starts=row_starts, row_ends=row_ends)
     if t == 0 or n == 0:
         return out
     splits = num_splits if num_splits is not None else _ragged_splits(t, max_row_keys, q.device.index or 0)
@@ -176,17 +195,11 @@ def dsa_indexer_logits_paged(
     float8_e4m3fn ``[B, next_n, 8, 128]``, ``w`` float32 ``[B * next_n, 8]``,
     ``next_n`` is 1, 2 or 4 and ``block_size`` a power of two >= 16.  Columns at
     or beyond a token's context length, or beyond the output width (``out``'s,
-    or ``max_row_keys``), are left unwritten.  ``block_table``
-    must map every position below ``max(context_lens)`` to a page of ``cache``
-    (not checked: it would need a host sync).  The kernel scales ``w`` and the
-    key scales by 2**8 each, so ``|w|`` and ``|k_scale|`` must be at most
-    ``FLT_MAX / 256`` (outside that the logits become Inf or NaN; a key scale
-    ``amax / 448`` of finite data always satisfies it), and, because the FTZ
-    build flushes values below 2**-126 and the head sum carries a factor
-    2**-8, every non-zero head term ``w * relu(q . k)`` and every partial sum
-    of them must be at least ``2**-118`` in magnitude; a smaller fp32
-    intermediate may be flushed to 0, and the result then depends on the FTZ
-    and FMA-contraction order."""
+    or ``max_row_keys``), are left unwritten.  ``context_lens`` is clamped to
+    ``min(block_table.shape[1] * block_size, out.shape[1])`` and invalid page IDs
+    are guarded against ``cache.shape[0]``.  The kernel scales ``q``/``k`` by ``2**-4``
+    into normal FP16 (NaN preserved) and ``w`` and key scales by ``2**4`` each
+    (compiled without FTZ), requiring ``|w|, |k_scale| <= FLT_MAX / 16``."""
     _check_device(q)
     if q.dim() != 4 or q.shape[2:] != (HEADS, HEAD_DIM) or q.dtype != _FP8:
         raise ValueError(
@@ -220,6 +233,7 @@ def dsa_indexer_logits_paged(
         raise ValueError("out rows must not overlap (stride(0) >= shape[1]); an expanded or aliased view is not allowed")
     elif max_row_keys is not None and out.shape[1] < max_row_keys:
         raise ValueError(f"out must be float32 [{b * next_n}, >= {max_row_keys}]")
+    _check_no_storage_overlap(out, q=q, cache=cache, w=w, context_lens=context_lens, block_table=block_table)
     if b == 0 or out.shape[1] == 0:
         return out
     splits = num_splits if num_splits is not None else _paged_splits(b, out.shape[1], next_n, q.device.index or 0)

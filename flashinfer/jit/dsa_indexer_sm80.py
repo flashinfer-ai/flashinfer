@@ -31,4 +31,5 @@ def gen_dsa_indexer_sm80_module() -> JitSpec:
             for name in ("dsa_indexer_sm80_ragged.cu", "dsa_indexer_sm80_paged.cu")
         ],
         extra_cuda_cflags=nvcc_flags + ["-lineinfo"],
+        use_fast_math=False,
     )

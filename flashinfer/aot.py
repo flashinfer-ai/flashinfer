@@ -109,7 +109,6 @@ from .fused_moe.backends.specialized.registry import gen_specialized_moe_aot_mod
 from .jit.nvfp4_attention_sm120 import gen_nvfp4_attention_sm120_module
 from .jit.fp8_quantization import gen_mxfp8_quantization_sm100_module
 from .jit.cudnn_frost import FROST_DTYPES, gen_cudnn_frost_moe_module
-from .jit.dsa_indexer_sm80 import gen_dsa_indexer_sm80_module
 from .jit.fused_qk_norm_rope import gen_fused_qk_norm_rope_module
 from .jit.fused_moe import (
     gen_alphamoe_fused_router_module,
@@ -833,10 +832,6 @@ def gen_all_modules(
     # targets.
     if has_sm80 or has_sm90 or has_sm120 or has_sm121:
         jit_specs.append(gen_qsa_sparse_paged_module())
-    # DSA indexer logits for SM8x (backend="sm80" of flashinfer.dsa_indexer): ragged and
-    # paged kernels in one library, built for the 8.x targets only.
-    if has_sm80:
-        jit_specs.append(gen_dsa_indexer_sm80_module())
     # PrimTS QToken-KV-block-sparse C++ metadata kernel (SM100/SM103/SM107).
     if has_sm100 or has_sm103 or has_sm107:
         jit_specs.append(gen_prims_ts_q_token_kv_block_sparse_metadata_module())

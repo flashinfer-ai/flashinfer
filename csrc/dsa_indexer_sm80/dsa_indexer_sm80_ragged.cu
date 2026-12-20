@@ -3,10 +3,9 @@
  *
  *   s[t, j] = k_scale[j] * sum_h w[t, h] * relu(q[t, h] . k[j]),   H = 8, D = 128
  *
- * q, k are FP8 e4m3 (no hardware FP8 conversion before SM89, so a bit shift into fp16 is used:
- * h = ((b & 0x7f) << 7) | ((b & 0x80) << 8) is exactly the e4m3 value * 2^-8, subnormals included;
- * the 2^-16 on q . k is restored by loading w * 2^16, see dsa_indexer_sm80_common.cuh).  The dot
- * products run on mma.sync m16n8k16 fp16 with
+ * q, k are FP8 e4m3 (converted to normal fp16 values holding value * 2^-4, NaN preserved;
+ * the 2^-8 on q . k is restored by loading w * 2^8, compiled without FTZ; see
+ * dsa_indexer_sm80_common.cuh).  The dot products run on mma.sync m16n8k16 fp16 with
  * fp32 accumulation: keys are the MMA M dimension, the 8 heads of one token the N dimension.
  * The D axis is permuted identically for q and k (the sum is permutation invariant).
  */
@@ -36,7 +35,7 @@ struct alignas(16) TokOut {
 struct Smem {
   // [token][c][lane] -> B fragment (2 x half2) of head g=lane/4, slot set t=lane%4
   uint2 qs[kTQ * 8 * 32];
-  float2 ws[kTQ * 4];  // [token][t] -> 2^16 * w[token][2t], 2^16 * w[token][2t+1]
+  float2 ws[kTQ * 4];  // [token][t] -> 2^8 * w[token][2t], 2^8 * w[token][2t+1]
   int2 win[kTQ];       // [token] (ks, ke), empty when the row is out of range or ke <= ks
   TokOut rec[kTQ];     // [token] store record, len == 0 when nothing is stored
   int2 gwin[kTQ / kTokGroup];  // union window of each token group
@@ -96,10 +95,10 @@ dsa_indexer_logits_ragged_kernel(const Params p, int num_splits) {
     int tok = i >> 2, tt = i & 3, r = r0 + tok;
     float2 v = make_float2(0.f, 0.f);
     if (r < p.M) {
-      // 2^16 * w (exact) undoes the 2^-16 the fp16 operands put on q . k, so w * relu(acc) is bit-identical
-      // to w * relu(q . k); contract: |w| <= FLT_MAX / 2^16
-      v.x = __ldg(p.w + (int64_t)r * kH + 2 * tt) * 65536.f;
-      v.y = __ldg(p.w + (int64_t)r * kH + 2 * tt + 1) * 65536.f;
+      // 2^8 * w (exact) undoes the 2^-8 the fp16 operands put on q . k, so w * relu(acc) is
+      // bit-identical to w * relu(q . k); contract: |w| <= FLT_MAX / 2^8
+      v.x = __ldg(p.w + (int64_t)r * kH + 2 * tt) * 256.f;
+      v.y = __ldg(p.w + (int64_t)r * kH + 2 * tt + 1) * 256.f;
     }
     sm.ws[i] = v;
   }
@@ -143,7 +142,7 @@ dsa_indexer_logits_ragged_kernel(const Params p, int num_splits) {
   __syncthreads();
   const int kmin = sm.cta_range.x, kmax = sm.cta_range.y;
   if (kmax <= kmin) return;
-  int chunk = ((kmax - kmin + num_splits - 1) / num_splits + 63) & ~63;
+  int chunk = (int)((((int64_t)(kmax - kmin) + num_splits - 1) / num_splits + 63) & ~63LL);
   const int base = kmin + blockIdx.y * chunk;
   const int end = min(kmax, base + chunk);
   if (base >= end) return;
@@ -204,8 +203,8 @@ dsa_indexer_logits_ragged_kernel(const Params p, int num_splits) {
 #pragma unroll
       for (int j = 0; j < kTokGroup; ++j) {
         float2 wv = sm.ws[(gi * kTokGroup + j) * 4 + t];
-        v[j][0] = fmaxf(acc[j][0], 0.f) * wv.x + fmaxf(acc[j][1], 0.f) * wv.y;
-        v[j][1] = fmaxf(acc[j][2], 0.f) * wv.x + fmaxf(acc[j][3], 0.f) * wv.y;
+        v[j][0] = relu_nan(acc[j][0]) * wv.x + relu_nan(acc[j][1]) * wv.y;
+        v[j][1] = relu_nan(acc[j][2]) * wv.x + relu_nan(acc[j][3]) * wv.y;
       }
       // quad reduce-scatter: lane t ends with the full sum of token j = t
       const bool b1 = (t >> 1) & 1, b0 = t & 1;

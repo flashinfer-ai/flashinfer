@@ -395,11 +395,15 @@ def dsa_indexer_logits(
     Parameters
     ----------
     q : torch.Tensor
-        BF16 ``[T, 4, 128]``; the paged form: ``[B, next_n, 4, 128]``,
-        ``next_n <= 4`` (a head slice of a wider tensor is read in place).
+        ``backend="sm90"``: BF16 ``[T, 4, 128]`` (paged: ``[B, next_n, 4, 128]``,
+        ``next_n <= 4``; a head slice of a wider tensor is read in place).
+        ``backend="sm80"``: ``float8_e4m3fn [T, 8, 128]`` (paged: ``[B, next_n, 8, 128]``,
+        ``next_n`` in ``{1, 2, 4}``).
     k : torch.Tensor
-        BF16 ``[Tkv, 128]`` (or ``[Tkv, 1, 128]``) packed keys; the paged form:
-        a cache of 16-key pages ``[pages, 16, 128]`` (or ``[pages, 16, 1, 128]``).
+        ``backend="sm90"``: BF16 ``[Tkv, 128]`` (or ``[Tkv, 1, 128]``) packed keys;
+        paged: a cache of 16-key pages ``[pages, 16, 128]`` (or ``[pages, 16, 1, 128]``).
+        ``backend="sm80"``: ``float8_e4m3fn [Tkv, 128]`` (or ``[Tkv, 1, 128]``);
+        paged: ``uint8 [pages, block_size, 1, 132]`` where ``block_size`` is a power of two >= 16.
     w : Optional[torch.Tensor]
         Head weights; must be ``None`` (``backend="sm90"`` has none).
     row_starts, row_ends : Optional[torch.Tensor]
@@ -427,11 +431,9 @@ def dsa_indexer_logits(
         k[j])`` in fp32 for float8_e4m3fn ``q [T, 8, 128]`` and ``k [Tkv, 128]``
         (paged: a ``uint8 [pages, block_size, 1, 132]`` cache whose pages hold
         the keys' values, then their fp32 scales), float32 ``w [T, 8]`` and
-        ``k_scale [Tkv]`` (ragged only).  Ragged requires ``|w| <= FLT_MAX / 2**16``.
-        Paged requires ``|w|`` and the cache's key scales ``<= FLT_MAX / 256``,
-        and needs every non-zero head term and partial sum of them to be at
-        least ``2**-118`` in magnitude (smaller fp32 intermediates may be
-        flushed to 0; see ``dsa_indexer_logits_paged``).
+        ``k_scale [Tkv]`` (ragged only).  Ragged requires ``|w| <= FLT_MAX / 2**8``.
+        Paged requires ``|w|`` and the cache's key scales ``<= FLT_MAX / 16``
+        (compiled without FTZ; FP8 NaN bytes are preserved, finite subnormals map to normal FP16).
         Ragged columns start at 0 for every row (``col_starts`` is ``None``);
         paged columns are absolute positions.  The output width is the width
         of ``out``, or ``max_row_keys`` when ``out`` is omitted (the paged
@@ -445,16 +447,19 @@ def dsa_indexer_logits(
         with ``backend="sm90"``.
     block_table, context_lens : Optional[torch.Tensor]
         The paged form: int32 ``[B, max_blocks]`` and int32 ``[B, next_n]``;
-        row ``j`` of request ``b`` scores the request's keys ``[0,
-        context_lens[b, j])`` (every length at most ``block_table.shape[1] *
-        16``, not checked on the device).
+        row ``j`` of request ``b`` scores keys ``[0, context_lens[b, j])``
+        (``backend="sm90"``: length at most ``block_table.shape[1] * 16``;
+        ``backend="sm80"``: clamped to ``min(block_table.shape[1] * block_size, out.shape[1])``,
+        with out-of-range page IDs guarded against ``k.shape[0]``).
 
     Returns
     -------
     logits : torch.Tensor
         fp32.  Ragged: ``[T, width]``, row ``r``'s score of key ``row_starts[r]
-        + j`` at column ``col_starts[r] + j``.  Paged: ``[B * next_n,
-        block_table.shape[1] * 16]``, the score of key ``j`` at column ``j``.
+        + j`` at column ``col_starts[r] + j`` (``backend="sm80"``: column ``j``).
+        Paged: ``[B * next_n, width]``, where ``width`` is ``block_table.shape[1] * 16``
+        on ``backend="sm90"`` and ``out.shape[1]`` (or ``max_row_keys``) on ``backend="sm80"``;
+        the score of key ``j`` is at column ``j``.
         Columns outside a row's keys are unspecified.
     col_starts : Optional[torch.Tensor]
         Ragged: int32 ``[T]``, each row's first column (``row_starts % 64``),

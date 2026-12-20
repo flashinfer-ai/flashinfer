@@ -236,29 +236,26 @@ def _unit_dot_inputs(rows, keys, dot, ksc):
 
 
 _FMAX = float(torch.finfo(torch.float32).max)
-# (w per head, q . k, k_scale, ragged, paged).  Every operand, product and result is a normal fp32 (the JIT
-# build uses -use_fast_math, i.e. FTZ) and the logit must equal a plain fp32 evaluation
-# (sum_h w_h * relu(q . k)) * k_scale  bit for bit.  The ragged kernel scales w by 2^16, so its contract is
-# |w| <= FLT_MAX / 2^16; the paged kernel scales w and k_scale by 2^8 each, so it needs |w|, |k_scale| <=
-# FLT_MAX / 256 and each non-zero head term w * q . k and partial sum of them >= 2^-118 (a flag is False for
-# a form whose contract the case is outside of).  Every case has exact head products, so the plain fp32
-# evaluation is the kernel's result.
-_RMAX = _FMAX / 65536  # the ragged weight bound
+# (w per head, q . k, k_scale, ragged, paged).  The module is compiled with use_fast_math=False (no FTZ)
+# and scales q/k by 2^-4 into normal FP16.  Ragged scales w by 2^8 (|w| <= FLT_MAX / 2^8); paged scales
+# w and k_scale by 2^4 each (|w|, |k_scale| <= FLT_MAX / 16).
+_RMAX = _FMAX / 256  # the ragged weight bound
+_PMAX = _FMAX / 16   # the paged w / k_scale bound
 _EXACT_CASES = [
-    ([1e34] * H, 1.0, 1.0, False, True),  # beyond the ragged weight bound
     ([_RMAX] + [0.0] * (H - 1), 1.0, 1.0, True, False),  # the ragged contract boundary
     ([_RMAX, -4e33] + [0.0] * (H - 2), 1.0, 1.0, True, False),
-    ([5e33] + [0.0] * (H - 1), 1.0, 0.25, True, False),
-    ([1e33] + [0.0] * (H - 1), 4.0, 1.0, True, False),
+    ([5e33] + [0.0] * (H - 1), 1.0, 0.25, True, True),
+    ([1e33] + [0.0] * (H - 1), 4.0, 1.0, True, True),
     ([1e-30] * H, 1.0, 1.0, True, True),
     ([1.0 + 2.0**-23] + [0.0] * (H - 1), 1.0, 2.0**-126, True, True),  # normal result at the bottom of the range
-    ([2.0**-126] + [0.0] * (H - 1), 1.0, 2.0**126, True, False),  # smallest normal w
+    ([2.0**-126] + [0.0] * (H - 1), 1.0, 2.0**126, True, False),  # smallest normal w (ragged)
+    ([2.0**-126] + [0.0] * (H - 1), 1.0, 2.0**122, True, True),  # smallest normal w (paged k_scale <= _PMAX)
     ([3.0] * H, 0.5, 1.5, True, True),
-    ([_FMAX / 256] + [0.0] * (H - 1), 1.0, 1.0, False, True),  # the paged contract boundary (w)
-    ([1.0] + [0.0] * (H - 1), 1.0, _FMAX / 256, True, True),  # the paged contract boundary (k_scale)
-    ([2.0**-118] + [0.0] * (H - 1), 1.0, 1.0, True, True),  # smallest paged head term
-    ([_FMAX / 256, -_FMAX / 256] + [0.0] * (H - 2), 1.0, 1.0, False, True),
-    # near cancellation: the head sum 2^-118 (the paged lower bound) times k_scale 2^100
+    ([_PMAX] + [0.0] * (H - 1), 1.0, 1.0, False, True),  # the paged contract boundary (w)
+    ([1.0] + [0.0] * (H - 1), 1.0, _PMAX, True, True),  # the paged contract boundary (k_scale)
+    ([2.0**-118] + [0.0] * (H - 1), 1.0, 1.0, True, True),  # smallest former paged head term
+    ([_PMAX, -_PMAX] + [0.0] * (H - 2), 1.0, 1.0, False, True),
+    # near cancellation: head sum 2^-118 times k_scale 2^100
     ([2.0**-95 * (1.0 + 2.0**-23), -(2.0**-95)] + [0.0] * (H - 2), 1.0, 2.0**100, True, True),
     ([-(2.0**-95), 2.0**-95 * (1.0 + 2.0**-23)] + [0.0] * (H - 2), 1.0, 2.0**100, True, True),
 ]
@@ -424,3 +421,110 @@ def test_paged_splits_fill_resident_waves(monkeypatch, batch, width, next_n, exp
     if got > 1:  # a split grid keeps >= 3/4 of whole waves of the resident slots busy
         waves = -(-batch * got // slots)
         assert batch * got * 4 >= 3 * waves * slots
+
+
+@requires_sm8x
+def test_e4m3_all_bytes_subnormal_and_nan():
+    """Every finite E4M3 byte (including subnormals 0x01..0x07) matches torch exactly via
+    normal FP16 scaling, and NaN bytes (0x7f / 0xff) propagate as NaN rather than finite values."""
+    dev = "cuda"
+    all_b = torch.arange(256, dtype=torch.uint8, device=dev)
+    q = torch.zeros((1, H, D), dtype=torch.uint8, device=dev)
+    q[0, 0, 0] = torch.tensor(1.0, dtype=torch.float8_e4m3fn).view(torch.uint8)
+    k = torch.zeros((256, D), dtype=torch.uint8, device=dev)
+    k[:, 0] = all_b
+    qf, kf = q.view(torch.float8_e4m3fn), k.view(torch.float8_e4m3fn)
+    w = torch.zeros((1, H), dtype=torch.float32, device=dev)
+    w[0, 0] = 1.0
+    ks = torch.ones((256,), dtype=torch.float32, device=dev)
+    starts = torch.zeros((1,), dtype=torch.int32, device=dev)
+    ends = torch.full((1,), 256, dtype=torch.int32, device=dev)
+    out, _ = dsa_indexer_logits(
+        qf, kf, w, starts, ends, max_row_keys=256, k_scale=ks, backend="sm80"
+    )
+    finite_mask = (all_b & 0x7F) != 0x7F
+    nan_mask = ~finite_mask
+    ref = kf[finite_mask, 0].float().clamp(min=0.0)
+    assert torch.equal(out[0, finite_mask], ref)
+    assert torch.isnan(out[0, nan_mask]).all()
+
+
+@requires_sm8x
+def test_subnormal_weights_not_flushed():
+    """Non-FTZ compilation preserves subnormal w and k_scale before power-of-two scaling."""
+    dev = "cuda"
+    # Max E4M3 dot product: 128 * 448 * 448 = 25,690,112 ~ 2^24.6; w = 2^-140 yields normal term.
+    q = torch.full((1, H, D), 448.0, dtype=torch.float8_e4m3fn, device=dev)
+    k = torch.full((16, D), 448.0, dtype=torch.float8_e4m3fn, device=dev)
+    w = torch.zeros((1, H), dtype=torch.float32, device=dev)
+    w[0, 0] = 2.0**-140
+    ks = torch.ones((16,), dtype=torch.float32, device=dev)
+    starts = torch.zeros((1,), dtype=torch.int32, device=dev)
+    ends = torch.full((1,), 16, dtype=torch.int32, device=dev)
+    out, _ = dsa_indexer_logits(
+        q, k, w, starts, ends, max_row_keys=16, k_scale=ks, backend="sm80"
+    )
+    expected = float(D) * 448.0 * 448.0 * (2.0**-140)
+    assert (out[0] > 0).all()
+    torch.testing.assert_close(out[0], torch.full((16,), expected, device=dev))
+    # Paged path with the same subnormal weight.
+    cache, bt = _build_paged(k.cpu(), ks.cpu(), [16], 16, torch.Generator().manual_seed(0))
+    ctx = torch.full((1, 1), 16, dtype=torch.int32, device=dev)
+    pout, _ = dsa_indexer_logits(
+        q.unsqueeze(1), cache.to(dev), w, None, None,
+        block_table=bt.to(dev), context_lens=ctx, max_row_keys=16, backend="sm80",
+    )
+    assert (pout[0] > 0).all()
+    torch.testing.assert_close(pout[0], torch.full((16,), expected, device=dev))
+
+
+@requires_sm8x
+def test_output_input_overlap_rejected():
+    from flashinfer.experimental.sm80_dsa_indexer import (
+        dsa_indexer_logits as sm80_ragged,
+        dsa_indexer_logits_paged as sm80_paged,
+    )
+
+    dev = "cuda"
+    buf = torch.zeros((4096,), dtype=torch.float32, device=dev)
+    q = torch.zeros((1, H, D), dtype=torch.float8_e4m3fn, device=dev)
+    k = torch.zeros((128, D), dtype=torch.float8_e4m3fn, device=dev)
+    w = buf[:H].view(1, H)
+    ks = torch.ones((128,), dtype=torch.float32, device=dev)
+    starts = torch.zeros((1,), dtype=torch.int32, device=dev)
+    ends = torch.full((1,), 128, dtype=torch.int32, device=dev)
+    with pytest.raises(ValueError, match="overlap"):
+        sm80_ragged(q, k, ks, w, starts, ends, max_row_keys=128, out=buf[:128].view(1, 128), num_splits=2)
+
+    cache = torch.zeros((1, 16, 1, D + 4), dtype=torch.uint8, device=dev)
+    ctx = torch.full((1, 1), 16, dtype=torch.int32, device=dev)
+    bt = torch.zeros((1, 1), dtype=torch.int32, device=dev)
+    with pytest.raises(ValueError, match="overlap"):
+        sm80_paged(q.unsqueeze(1), cache, w, ctx, bt, out=buf[:16].view(1, 16), num_splits=2)
+
+
+@requires_sm8x
+def test_paged_context_lens_and_page_id_guards():
+    dev = "cuda"
+    bs = 16
+    q = torch.full((1, 1, H, D), 1.0, dtype=torch.float8_e4m3fn, device=dev)
+    w = torch.full((1, H), 1.0, dtype=torch.float32, device=dev)
+    k_cpu = torch.full((bs, D), 1.0, dtype=torch.float8_e4m3fn)
+    ks_cpu = torch.ones((bs,), dtype=torch.float32)
+    cache, valid_bt = _build_paged(k_cpu, ks_cpu, [bs], bs, torch.Generator().manual_seed(0))
+    cache = cache.to(dev)
+    valid_pid = int(valid_bt[0, 0])
+    invalid_pid = cache.shape[0] + 10
+    # INT_MAX context_len + invalid page ID (>= num_pages) must not crash, OOB, or touch tail.
+    bt = torch.tensor([[valid_pid, invalid_pid]], dtype=torch.int32, device=dev)
+    ctx = torch.tensor([[2**31 - 1]], dtype=torch.int32, device=dev)
+    sentinel = -123.0
+    out = torch.full((1, 64), sentinel, dtype=torch.float32, device=dev)
+    dsa_indexer_logits(
+        q, cache, w, None, None,
+        block_table=bt, context_lens=ctx, max_row_keys=64, out=out, backend="sm80",
+    )
+    expected_valid = float(H * D)
+    assert torch.equal(out[0, :bs], torch.full((bs,), expected_valid, device=dev))
+    assert (out[0, bs : 2 * bs] == 0.0).all()
+    assert (out[0, 2 * bs :] == sentinel).all()

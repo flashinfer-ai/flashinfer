@@ -4,16 +4,13 @@
  *   s[b*next_n + j, pos] = k_scale[pos] * sum_h w[b*next_n + j, h] * relu(q[b, j, h] . k[pos])
  *   valid pos in [0, context_lens[b][j]),  H = 8, D = 128
  *
- * Same structure as the ragged kernel (see dsa_indexer_sm80_common.cuh): e4m3 bytes are moved into
- * fp16 bit patterns (q and k: value * 2^-8), mma.sync m16n8k16 fp16 with fp32 accumulation, keys =
- * MMA M, the 8 heads of one token = MMA N.  Unlike the ragged kernel the q fragments are not
- * pre-scaled: the accumulator holds (q . k) * 2^-16, the head weights are loaded as w * 2^8 and the
- * key scale is applied as k_scale * 2^8, so the 2^16 is restored by two exact power-of-two factors.
- * Range (see dsa_indexer_logits_paged): |w|, |k_scale| <= FLT_MAX / 256 (the head sum before the key
- * scale has 2^8 of headroom above its true value), and, because the FTZ build flushes fp32 values below
- * 2^-126 and the head sum carries a factor 2^-8, every non-zero head term w * relu(q . k) and every
- * partial sum of them must be at least 2^-118 in magnitude; a smaller fp32 intermediate may be
- * flushed to 0, and the result then depends on the FTZ and FMA-contraction order.
+ * Same structure as the ragged kernel (see dsa_indexer_sm80_common.cuh): e4m3 bytes are converted
+ * into normal fp16 values (q and k: value * 2^-4, NaN preserved), mma.sync m16n8k16 fp16 with
+ * fp32 accumulation, keys = MMA M, the 8 heads of one token = MMA N.  Unlike the ragged kernel
+ * the q fragments are not pre-scaled: the accumulator holds (q . k) * 2^-8, the head weights are
+ * loaded as w * 2^4 and the key scale is applied as k_scale * 2^4, so the 2^8 is restored by two
+ * exact power-of-two factors.  The module is compiled with use_fast_math=False (no FTZ).
+ * Range (see dsa_indexer_logits_paged): |w|, |k_scale| <= FLT_MAX / 16.
  *
  * Paged layout: cache is uint8 [num_blocks, block_size, 1, 132]; per block the first block_size * 128
  * bytes are the fp8 values, the following block_size * 4 bytes the fp32 scales.
@@ -58,6 +55,8 @@ struct PagedParams {
   int64_t ctx_ld, bt_ld, ldo;
   int W;
   int bs_shift;           // log2(block_size)
+  int bt_cols;
+  int num_pages;
 };
 
 __device__ __forceinline__ uint32_t pick4(const uint4& u, int cc) {
@@ -84,13 +83,15 @@ dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
   const int my_tok = t % NT, my_s = t / NT;  // the item this lane finishes: (tile my_s, token my_tok)
 
   // --- key range of this CTA: all tokens of the request share it ---
-  int kmax = 0;
+  int64_t raw_kmax = 0;
 #pragma unroll
-  for (int j = 0; j < NT; ++j) kmax = max(kmax, __ldg(p.ctx + b * p.ctx_ld + j));
+  for (int j = 0; j < NT; ++j) raw_kmax = max(raw_kmax, (int64_t)__ldg(p.ctx + b * p.ctx_ld + j));
+  const int64_t max_pos = min((int64_t)p.bt_cols << p.bs_shift, (int64_t)p.W);
+  const int64_t kmax = min(raw_kmax, max_pos);
   if (kmax <= 0) return;
-  const int chunk = ((kmax + num_splits - 1) / num_splits + 63) & ~63;
-  const int base = blockIdx.y * chunk;
-  const int end = min(kmax, base + chunk);
+  const int64_t chunk = (((kmax + num_splits - 1) / num_splits + 63) & ~63LL);
+  const int64_t base = (int64_t)blockIdx.y * chunk;
+  const int64_t end = min(kmax, base + chunk);
   if (base >= end) return;
 
   // --- Q B fragments (token j: 8 k16 blocks x 2 regs) and head weights, in registers ---
@@ -106,10 +107,10 @@ dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
 #pragma unroll
       for (int cc = 0; cc < 4; ++cc) cvt_word(xs[cc], qb[j][4 * hh + cc][0], qb[j][4 * hh + cc][1]);
     }
-    // 2^8 * w (exact) undoes half of the 2^-16 on q . k, the other half is k_scale * 2^8 in the epilogue;
-    // contract: |w| <= FLT_MAX / 256
-    wr[j].x = __ldg(p.w + (int64_t)(b * NT + j) * kH + 2 * t) * 256.f;
-    wr[j].y = __ldg(p.w + (int64_t)(b * NT + j) * kH + 2 * t + 1) * 256.f;
+    // 2^4 * w (exact) undoes half of the 2^-8 on q . k, the other half is k_scale * 2^4 in the epilogue;
+    // contract: |w| <= FLT_MAX / 16
+    wr[j].x = __ldg(p.w + (int64_t)(b * NT + j) * kH + 2 * t) * 16.f;
+    wr[j].y = __ldg(p.w + (int64_t)(b * NT + j) * kH + 2 * t + 1) * 16.f;
   }
   const int my_ctx = __ldg(p.ctx + b * p.ctx_ld + my_tok);
   float* const orow = p.out + (int64_t)(b * NT + my_tok) * p.ldo;
@@ -118,36 +119,52 @@ dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
   // Steps never straddle `end` except in the CTA that owns the request's last keys (end == kmax); there the
   // tiles past `end` re-read the last tile instead of branching.  Their positions are >= end >= my_ctx,
   // so the store guard drops them and their values (and scales) are never used.
-  const int last_tile = (end - 1) & ~(kPKT - 1);
-  const int lim = min(my_ctx, p.W);
+  const int64_t last_tile = (end - 1) & ~((int64_t)kPKT - 1);
+  const int64_t lim = min(max((int64_t)my_ctx, (int64_t)0), kmax);
   const int64_t scale_off = (int64_t)128 << p.bs_shift;  // block_size * 128 bytes of values
 
   // --- global loads of one warp step (keys sk .. sk + SK - 1) ---
-  auto load_stage = [&](int sk, PStage<NT>& st) {
+  auto load_stage = [&](int64_t sk, PStage<NT>& st) {
 #pragma unroll
     for (int s = 0; s < TG; ++s) {
-      const int tb = min(sk + kPKT * s, last_tile);
-      const int page = __ldg(btrow + (tb >> p.bs_shift));
-      const uint8_t* pbase = p.cache + (int64_t)page * p.cache_stride;
-      const int off = tb & bs_mask;
+      const int64_t tb = min(sk + kPKT * s, last_tile);
+      const int64_t blk = tb >> p.bs_shift;
+      const int page = (blk >= 0 && blk < p.bt_cols) ? __ldg(btrow + blk) : -1;
+      const bool ok_page = (uint32_t)page < (uint32_t)p.num_pages;
+      if (ok_page) {
+        const uint8_t* pbase = p.cache + (int64_t)page * p.cache_stride;
+        const int off = (int)(tb & bs_mask);
 #pragma unroll
-      for (int rr = 0; rr < 2; ++rr) {
-        const uint4* src = reinterpret_cast<const uint4*>(pbase + (int64_t)(off + g + 8 * rr) * kD);
-        st.raw[s][rr][0] = __ldg(src + t);
-        st.raw[s][rr][1] = __ldg(src + 4 + t);
+        for (int rr = 0; rr < 2; ++rr) {
+          const uint4* src = reinterpret_cast<const uint4*>(pbase + (int64_t)(off + g + 8 * rr) * kD);
+          st.raw[s][rr][0] = __ldg(src + t);
+          st.raw[s][rr][1] = __ldg(src + 4 + t);
+        }
+      } else {
+#pragma unroll
+        for (int rr = 0; rr < 2; ++rr) {
+          st.raw[s][rr][0] = make_uint4(0, 0, 0, 0);
+          st.raw[s][rr][1] = make_uint4(0, 0, 0, 0);
+        }
       }
     }
     // scales of this lane's keys; keys past my_ctx are read but never stored
-    const int tb = min(sk + kPKT * my_s, last_tile);
-    const int page = __ldg(btrow + (tb >> p.bs_shift));
-    const float* sc = reinterpret_cast<const float*>(p.cache + (int64_t)page * p.cache_stride + scale_off) +
-                      (tb & bs_mask) + g;
-    st.ksc[0] = __ldg(sc);
-    st.ksc[1] = __ldg(sc + 8);
+    const int64_t tb = min(sk + kPKT * my_s, last_tile);
+    const int64_t blk = tb >> p.bs_shift;
+    const int page = (blk >= 0 && blk < p.bt_cols) ? __ldg(btrow + blk) : -1;
+    if ((uint32_t)page < (uint32_t)p.num_pages) {
+      const float* sc = reinterpret_cast<const float*>(p.cache + (int64_t)page * p.cache_stride + scale_off) +
+                        (tb & bs_mask) + g;
+      st.ksc[0] = __ldg(sc);
+      st.ksc[1] = __ldg(sc + 8);
+    } else {
+      st.ksc[0] = 0.f;
+      st.ksc[1] = 0.f;
+    }
   };
 
   // --- score one warp step and write the valid positions ---
-  auto compute = [&](int sk, const PStage<NT>& st) {
+  auto compute = [&](int64_t sk, const PStage<NT>& st) {
     float v[4][2];  // item (s * NT + j): head-pair partial for keys g and g + 8
 #pragma unroll
     for (int s = 0; s < TG; ++s) {
@@ -166,8 +183,8 @@ dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
       }
 #pragma unroll
       for (int j = 0; j < NT; ++j) {
-        v[s * NT + j][0] = fmaxf(acc[j][0], 0.f) * wr[j].x + fmaxf(acc[j][1], 0.f) * wr[j].y;
-        v[s * NT + j][1] = fmaxf(acc[j][2], 0.f) * wr[j].x + fmaxf(acc[j][3], 0.f) * wr[j].y;
+        v[s * NT + j][0] = relu_nan(acc[j][0]) * wr[j].x + relu_nan(acc[j][1]) * wr[j].y;
+        v[s * NT + j][1] = relu_nan(acc[j][2]) * wr[j].x + relu_nan(acc[j][3]) * wr[j].y;
       }
     }
     // quad reduce-scatter: lane t ends with the complete head sum of item t
@@ -188,20 +205,20 @@ dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
       float send = b0 ? kept[0][r] : kept[1][r];
       res[r] = keep + __shfl_xor_sync(0xffffffffu, send, 1);
     }
-    const int pos0 = sk + kPKT * my_s + g, pos1 = pos0 + 8;
-    // the second 2^8 (exact power-of-two factors only): contract |k_scale| <= FLT_MAX / 256
-    if (pos0 < lim) orow[pos0] = res[0] * (st.ksc[0] * 256.f);
-    if (pos1 < lim) orow[pos1] = res[1] * (st.ksc[1] * 256.f);
+    const int64_t pos0 = sk + kPKT * my_s + g, pos1 = pos0 + 8;
+    // the second 2^4 (exact power-of-two factors only): contract |k_scale| <= FLT_MAX / 16
+    if (pos0 < lim) orow[pos0] = res[0] * (st.ksc[0] * 16.f);
+    if (pos1 < lim) orow[pos1] = res[1] * (st.ksc[1] * 16.f);
   };
 
 #if DSA_PAGED_PIPE
-  int sk = base + warp * SK;
+  int64_t sk = base + (int64_t)warp * SK;
   if (sk < end) {
     PStage<NT> cur;
     load_stage(sk, cur);
 #pragma unroll 1
     for (;;) {
-      const int nsk = sk + kPWarps * SK;
+      const int64_t nsk = sk + (int64_t)kPWarps * SK;
       PStage<NT> nxt;
       if (nsk < end) load_stage(nsk, nxt);  // warp-uniform: next step in flight while scoring this one
       compute(sk, cur);
@@ -212,7 +229,7 @@ dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
   }
 #else
 #pragma unroll 1
-  for (int sk = base + warp * SK; sk < end; sk += kPWarps * SK) {
+  for (int64_t sk = base + (int64_t)warp * SK; sk < end; sk += (int64_t)kPWarps * SK) {
     PStage<NT> st;
     load_stage(sk, st);
     compute(sk, st);
@@ -287,6 +304,8 @@ void dsa_indexer_logits_sm80_paged(TensorView q, TensorView cache, TensorView w,
   p.ldo = out.stride(0);
   p.W = out.size(1);
   p.bs_shift = __builtin_ctz(bs);
+  p.bt_cols = block_table.size(1);
+  p.num_pages = cache.size(0);
 
   dim3 grid(B, (unsigned)num_splits);
   switch (NT) {
