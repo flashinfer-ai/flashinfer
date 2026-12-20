@@ -42,6 +42,17 @@ def _reject_cute_dsl_arch(device):
     raise ValueError("CuTe DSL arch check disabled in this CPU test")
 
 
+def _assert_warmup_builds(builds, cache_m, tuned):
+    """Serving graphs use the bucket's cache_m; tuning adds only the shared
+    all-plans graph (tactic 0) of the bucket's M tier, before any capture."""
+    assert {m for m, tactic in builds if tactic != 0} == {cache_m}
+    shared = next(
+        (t for t in gemm_base._CUDNN_SHARED_CACHE_M_TIERS if cache_m <= t),
+        gemm_base._OVERRIDE_SHAPE_CACHE_M,
+    )
+    assert {m for m, tactic in builds if tactic == 0} == ({shared} if tuned else set())
+
+
 @pytest.fixture(
     params=[
         (129, 8193, torch.bfloat16, True, False),
@@ -153,7 +164,7 @@ def test_mm_fp4_sm121_auto_capture_raises_on_offgrid_bucket_mismatch(
     m, auto_tuning, run, attempts, builds, executions = sm121_fp4
     with autotune(auto_tuning, tuning_buckets=(m,)):
         run()
-    assert {cache_m for cache_m, _ in builds} == {129}
+    _assert_warmup_builds(builds, 129, auto_tuning)
     assert executions[-1] == (129, (7, ()) if auto_tuning else -1)
     warmup_executions = executions.copy()
 
@@ -174,7 +185,7 @@ def test_mm_fp4_sm121_auto_capture_reuses_plan_with_matching_bucket_context(
 
     cache_m = 129 if auto_tuning else 256
     tactic = (7, ()) if auto_tuning else -1
-    assert {m_bucket for m_bucket, _ in builds} == {cache_m}
+    _assert_warmup_builds(builds, cache_m, auto_tuning)
     assert executions[-1] == (cache_m, tactic)
     warmup_builds = builds.copy()
     warmup_executions = executions.copy()
