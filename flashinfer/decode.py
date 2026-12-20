@@ -16,6 +16,7 @@ limitations under the License.
 
 import functools
 import math
+import numbers
 import os
 import warnings
 from types import SimpleNamespace
@@ -59,6 +60,7 @@ from .jit import (
 )
 from .page import get_seq_lens
 from .prefill import (
+    _nvfp4_kv_requires_disabled_split_kv,
     get_batch_prefill_jit_module,
     get_batch_prefill_module,
     get_single_prefill_module,
@@ -120,33 +122,59 @@ _BATCH_DECODE_PLAN_LEGACY_POS_ARGS = (
 )
 
 
-def _check_split_kv_headroom(split_kv_headroom: Any, wrapper: Any) -> None:
-    """Refuse a ``split_kv_headroom`` of the wrong type or range, or under ``batch_invariant=True``.
+def _check_split_kv_headroom(split_kv_headroom: Any, wrapper: Any) -> int:
+    """Refuse a ``split_kv_headroom`` of the wrong type or range, or under ``batch_invariant=True``; return it as an int.
 
-    CUDA-core decode, which has no split planner, is refused where each entry point checks ``disable_split_kv``,
-    once the plan's kernel path is known (``use_token_head_sf`` moves a plan to tensor cores; cuDNN ignores it).
+    CUDA-core decode, whose own split planner (DecodePlan) does not take the headroom, and head dims the split-KV merge
+    kernel lacks are refused where each entry point checks ``disable_split_kv``, once the plan's kernel path is known
+    (``use_token_head_sf`` moves a plan to tensor cores; cuDNN ignores the headroom).
     """
-    if isinstance(split_kv_headroom, bool) or not isinstance(split_kv_headroom, int):
+    if isinstance(split_kv_headroom, bool) or not isinstance(
+        split_kv_headroom, numbers.Integral
+    ):
         raise TypeError(
             f"split_kv_headroom must be an int, got {type(split_kv_headroom).__name__}"
         )
+    split_kv_headroom = int(split_kv_headroom)
     # The planner keeps the raised budget in 32 bits; a larger value would wrap around.
     if not 0 <= split_kv_headroom < 2**31:
         raise ValueError(
             f"split_kv_headroom must be in [0, 2**31), got {split_kv_headroom}"
         )
-    if split_kv_headroom == 0:
-        return
-    if getattr(wrapper, "_batch_invariant", None) is not None:
+    if split_kv_headroom and getattr(wrapper, "_batch_invariant", None) is not None:
         raise ValueError(
             "split_kv_headroom changes how the KV is split and is not available with batch_invariant=True"
         )
+    return split_kv_headroom
 
 
 _SPLIT_KV_HEADROOM_CUDA_CORE = (
     "split_kv_headroom is not supported by CUDA-core decode; "
     "use use_tensor_cores=True with backend='fa2'."
 )
+
+# A split plan of the fa2 planner ends in VariableLengthMergeStates (VariableLengthAttentionSum for variants without
+# softmax) in include/flashinfer/attention/cascade.cuh, which dispatch on DISPATCH_HEAD_DIM (include/flashinfer/utils.cuh)
+# and raise "Unsupported head_dim" for any other head dim. plan() resolves backend="auto" to fa2 for all of those (fa3
+# only takes 64, 128 and 256), so the refusal below can key on the requested backend.
+_SPLIT_KV_MERGE_HEAD_DIMS = (64, 128, 256, 512)
+
+
+def _split_kv_headroom_head_dim_error(head_dim: int) -> str:
+    return (
+        f"split_kv_headroom is not supported for head_dim={head_dim}: it makes the fa2 planner split the KV, and "
+        f"the kernel that merges the split chunks only has head_dim in {_SPLIT_KV_MERGE_HEAD_DIMS}."
+    )
+
+
+def _split_kv_headroom_for_fa2_plan(
+    split_kv_headroom: int, kv_data_type: torch.dtype, device: torch.device
+) -> int:
+    """The headroom the fa2 planner gets: 0 for an NVFP4 KV cache on the archs where the prefill wrappers disable
+    split-KV of NVFP4 (_nvfp4_kv_requires_disabled_split_kv), so that it never widens the split there."""
+    if split_kv_headroom and _nvfp4_kv_requires_disabled_split_kv(kv_data_type, device):
+        return 0
+    return split_kv_headroom
 
 
 def _merge_deprecated_plan_kwargs(
@@ -2102,19 +2130,15 @@ class BatchDecodeWithPagedKVCacheWrapper:
             ``q_len_per_req > 1`` sizes the non-causal batch-invariant class and a
             single token per request is the causal class either way.
         split_kv_headroom : int
-            Only for the ``fa2`` tensor-core path. The planner splits a request's KV into chunks while the
-            number of work items per KV head stays within a budget of ``2 * num_SMs / num_kv_heads``; once a
-            batch has more query tiles than that, no request is split, so a long request decoded together
-            with many short ones is read by a single CTA per head and sets the duration of the call. With
-            ``split_kv_headroom = S > 0`` the budget becomes ``max(2 * num_SMs / num_kv_heads,
-            num_query_tiles + S)``: up to ``S`` extra chunks go to the longest requests. The budget depends
-            only on the number of query tiles, so the grid of a CUDA graph stays the same across plans;
-            keep the value the same for all plans of one graph. Ignored when ``fixed_split_size`` is set or
-            ``disable_split_kv`` is ``True``, and wherever another kernel serves the plan (a backend other than
-            ``fa2``, including the one ``"auto"`` resolves to, or the XQA path for ``q_len_per_req > 1``); it
-            does not change which kernel is chosen. CUDA-core decode and ``batch_invariant=True`` raise
-            ``ValueError`` when it is not ``0``. Defaults to ``0``. Pass the
-            same value as to :meth:`plan`.
+            The ``split_kv_headroom`` of :meth:`plan`, with the same validation; pass the same value as to
+            :meth:`plan`. With ``S > 0`` the float size covers the split partial outputs: ``num_qo_heads *
+            ceil(P * cta_tile_q / (num_qo_heads / num_kv_heads)) * (head_dim + 1) * 4`` bytes for ``P`` padded
+            work items, a whole query tile each (``cta_tile_q`` is 16 for single-token decode with up to 16
+            query heads per KV head). Under CUDA graphs ``P`` is ``max(2 * num_SMs / num_kv_heads,
+            num_query_tiles + S)`` for every plan of a batch size. Without them ``P`` is the number of work
+            items, which depends on the KV lengths (a plan that splits nothing needs no float workspace) and
+            never exceeds that bound, so the size a ``use_cuda_graph=True`` wrapper reports for the largest
+            batch size and ``q_len_per_req`` you will plan covers every plan. Defaults to ``0``.
 
         Returns
         -------
@@ -2130,7 +2154,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         ... )
         >>> wrapper.plan(...)
         """
-        _check_split_kv_headroom(split_kv_headroom, self)
+        split_kv_headroom = _check_split_kv_headroom(split_kv_headroom, self)
         if self._batch_invariant is not None:
             return self._batch_invariant.workspace_bytes(
                 None,
@@ -2202,6 +2226,17 @@ class BatchDecodeWithPagedKVCacheWrapper:
             )
         if split_kv_headroom and not self.use_tensor_cores:
             raise ValueError(_SPLIT_KV_HEADROOM_CUDA_CORE)
+        if (
+            _split_kv_headroom_for_fa2_plan(
+                split_kv_headroom, kv_data_type, self.device
+            )
+            and not disable_split_kv
+            and (fixed_split_size is None or fixed_split_size <= 0)
+            and head_dim not in _SPLIT_KV_MERGE_HEAD_DIMS
+            and backend in ("auto", "fa2")
+            and (self._jit_module is None or backend == "fa2")
+        ):
+            raise ValueError(_split_kv_headroom_head_dim_error(head_dim))
 
         if fixed_split_size is not None and not self.use_tensor_cores:
             raise ValueError(
@@ -2346,7 +2381,11 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 args.append(0)  # num_colocated_ctas
                 args.append(q_len_per_req)  # uniform_q_len
                 args.append(True)  # fixed_uniform_q_len
-                args.append(split_kv_headroom)  # split_kv_headroom
+                args.append(
+                    _split_kv_headroom_for_fa2_plan(
+                        split_kv_headroom, kv_data_type, self.device
+                    )
+                )  # split_kv_headroom
         else:
             if self._jit_module is not None:
                 module = self._jit_module
@@ -2474,17 +2513,29 @@ class BatchDecodeWithPagedKVCacheWrapper:
         split_kv_headroom : int
             Only for the ``fa2`` tensor-core path. The planner splits a request's KV into chunks while the
             number of work items per KV head stays within a budget of ``2 * num_SMs / num_kv_heads``; once a
-            batch has more query tiles than that, no request is split, so a long request decoded together
-            with many short ones is read by a single CTA per head and sets the duration of the call. With
-            ``split_kv_headroom = S > 0`` the budget becomes ``max(2 * num_SMs / num_kv_heads,
-            num_query_tiles + S)``: up to ``S`` extra chunks go to the longest requests. The budget depends
-            only on the number of query tiles, so the grid of a CUDA graph stays the same across plans;
-            keep the value the same for all plans of one graph. Ignored when ``fixed_split_size`` is set or
-            ``disable_split_kv`` is ``True``, and wherever another kernel serves the plan (a backend other than
-            ``fa2``, including the one ``"auto"`` resolves to, or the XQA path for ``q_len_per_req > 1``); it
-            does not change which kernel is chosen. CUDA-core decode and ``batch_invariant=True`` raise
-            ``ValueError`` when it is not ``0``. Defaults to ``0``, which plans
-            exactly as without it.
+            batch has more query tiles than that, no request is split, so a long request decoded together with
+            many short ones is read by a single CTA per head and sets the duration of the call. With
+            ``split_kv_headroom = S > 0`` the budget becomes ``max(2 * num_SMs / num_kv_heads, num_query_tiles +
+            S)`` and the planner picks one KV chunk length for the batch so that its work items fit it: past the
+            default budget at most ``S`` extra work items per KV head go to the requests longer than the chunk,
+            while a smaller batch plans as with ``S = 0``. The budget depends only on the number of query tiles,
+            so the grid of a CUDA graph stays the same across plans. Under ``use_cuda_graph`` every plan of the
+            graph then writes partial outputs and runs the merge kernel, also when no request is split, and the
+            value is part of the frozen shape: a later :meth:`plan` or :func:`fast_decode_plan` with another
+            value (leaving it out passes ``0``) raises ``ValueError``. The partial outputs take float workspace
+            for every padded work item, a whole query tile each (for single-token decode with up to 16 query
+            heads per KV head 16 packed rows, i.e. 16 times what a work item writes with one query head per KV
+            head), so the need grows with the batch; see :meth:`workspace_size` for sizing. Which chunks a
+            request gets, and so the bits of its output, depend on the other requests of the batch; use
+            ``fixed_split_size``, ``disable_split_kv`` or ``batch_invariant=True`` where that matters. Ignored
+            when ``fixed_split_size > 0`` or ``disable_split_kv`` is ``True``, for an NVFP4 KV cache on SM120
+            and SM121 (where the prefill wrappers disable split-KV of NVFP4), and wherever another kernel serves
+            the plan: a backend other than ``fa2``, including the one ``"auto"`` resolves to, or the XQA path
+            for ``q_len_per_req > 1``, together with the FA2 plan it keeps for calls XQA cannot serve. It does
+            not change which kernel is chosen. ``ValueError`` is raised when it is not ``0`` with CUDA-core
+            decode (whose own split planner does not take it), with ``batch_invariant=True``, or where the fa2
+            planner would take it with a head dim the split-KV merge kernel lacks (it has 64, 128, 256 and 512).
+            Defaults to ``0``, which plans exactly as without it.
         q_len_per_req : int
             The number of query tokens per request. Defaults to ``1``. This
             must be set at :meth:`plan` time to enable the XQA MTP decode fast
@@ -2699,7 +2750,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         split_kv_headroom: int = 0,
     ) -> None:
         """Shared plan() implementation for the paged-decode wrapper across backends."""
-        _check_split_kv_headroom(split_kv_headroom, self)
+        split_kv_headroom = _check_split_kv_headroom(split_kv_headroom, self)
         if v_sf_swizzled and self._batch_invariant is None:
             raise ValueError(
                 "v_sf_swizzled is an option of batch_invariant=True; the regular backends fix the layout of the NVFP4 V "
@@ -2859,6 +2910,19 @@ class BatchDecodeWithPagedKVCacheWrapper:
             )
         if split_kv_headroom and cuda_core_decode:
             raise ValueError(_SPLIT_KV_HEADROOM_CUDA_CORE)
+        if (
+            _split_kv_headroom_for_fa2_plan(
+                split_kv_headroom, kv_data_type, self.device
+            )
+            and not disable_split_kv
+            and (fixed_split_size is None or fixed_split_size <= 0)
+            and head_dim not in _SPLIT_KV_MERGE_HEAD_DIMS
+            and self.use_tensor_cores
+            and not (self._backend == "cudnn" or cudnn_auto)
+            and self._backend in ("auto", "fa2")
+            and (self._jit_module is None or self._backend == "fa2")
+        ):
+            raise ValueError(_split_kv_headroom_head_dim_error(head_dim))
         if self.is_cuda_graph_enabled:
             # The resolved backend is part of the frozen CUDA-graph shape: a
             # captured graph replays the kernels it was captured with, and
@@ -2926,6 +2990,14 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     "q_len_per_req is part of the frozen cudagraph shape: "
                     f"this wrapper was planned with {frozen_q_len}, got "
                     f"{q_len_per_req}. Use a separate wrapper per q_len_per_req."
+                )
+            frozen_headroom = getattr(self, "_split_kv_headroom", None)
+            if frozen_headroom is not None and frozen_headroom != split_kv_headroom:
+                raise ValueError(
+                    "split_kv_headroom is part of the frozen cudagraph shape: "
+                    f"this wrapper was planned with {frozen_headroom}, got "
+                    f"{split_kv_headroom}. Pass the same split_kv_headroom to every "
+                    "plan of a CUDA graph, or use a separate wrapper."
                 )
             if batch_size != self._fixed_batch_size:
                 raise ValueError(
@@ -3132,6 +3204,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             self._sm_scale = sm_scale
             self._rope_scale = rope_scale
             self._rope_theta = rope_theta
+            self._split_kv_headroom = split_kv_headroom
             self._freeze_auto_route()
             return
         if self._uses_cudnn:
@@ -3160,6 +3233,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             self._rope_theta = rope_theta
             self._q_len_per_req = q_len_per_req
             self._is_causal = is_causal
+            self._split_kv_headroom = split_kv_headroom
             self._freeze_auto_route()
             return
         if self._backend == "cute-dsl":
@@ -3333,7 +3407,15 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 args.append(0)  # num_colocated_ctas
                 args.append(q_len_per_req)  # uniform_q_len
                 args.append(True)  # fixed_uniform_q_len
-                args.append(split_kv_headroom)  # split_kv_headroom
+                # An XQA route keeps this plan only for calls XQA cannot serve, and takes uniform batches, so the
+                # headroom would only add workspace there.
+                args.append(
+                    0
+                    if self._use_xqa_mtp_decode
+                    else _split_kv_headroom_for_fa2_plan(
+                        split_kv_headroom, kv_data_type, self.device
+                    )
+                )  # split_kv_headroom
             self._plan_info = self._cached_module.plan(
                 *args,
             )
@@ -3379,6 +3461,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._rope_theta = rope_theta
         self._q_len_per_req = q_len_per_req
         self._is_causal = is_causal
+        self._split_kv_headroom = split_kv_headroom
         self._freeze_auto_route()
 
     def _freeze_auto_route(self) -> None:
@@ -6246,9 +6329,9 @@ def fast_decode_plan(
     :meth:`BatchDecodeWithPagedKVCacheWrapper.plan` to plan with host metadata.
 
     ``split_kv_headroom`` is that of :meth:`BatchDecodeWithPagedKVCacheWrapper.plan`; pass the same value as to the
-    plan this replan refreshes.
+    plan this replan refreshes (under CUDA graphs another value raises ``ValueError``).
     """
-    _check_split_kv_headroom(split_kv_headroom, self)
+    split_kv_headroom = _check_split_kv_headroom(split_kv_headroom, self)
     if getattr(self, "_batch_invariant", None) is not None:
         return self._plan_batch_invariant(
             indptr,
@@ -6380,6 +6463,16 @@ def fast_decode_plan(
         )
     if split_kv_headroom and not self.use_tensor_cores:
         raise ValueError(_SPLIT_KV_HEADROOM_CUDA_CORE)
+    if (
+        _split_kv_headroom_for_fa2_plan(
+            split_kv_headroom, getattr(self, "_cached_kv_data_type", None), self.device
+        )
+        and not disable_split_kv
+        and (fixed_split_size is None or fixed_split_size <= 0)
+        and head_dim not in _SPLIT_KV_MERGE_HEAD_DIMS
+        and getattr(self, "_backend", None) == "fa2"
+    ):
+        raise ValueError(_split_kv_headroom_head_dim_error(head_dim))
     if q_len_per_req < 1:
         raise ValueError(f"q_len_per_req must be >= 1, got {q_len_per_req}")
     if q_len_per_req > 1 and not self.use_tensor_cores:
@@ -6420,6 +6513,14 @@ def fast_decode_plan(
                 "q_len_per_req is part of the frozen cudagraph shape: "
                 f"this wrapper was planned with {frozen_q_len}, got "
                 f"{q_len_per_req}. Use a separate wrapper per q_len_per_req."
+            )
+        frozen_headroom = getattr(self, "_split_kv_headroom", None)
+        if frozen_headroom is not None and frozen_headroom != split_kv_headroom:
+            raise ValueError(
+                "split_kv_headroom is part of the frozen cudagraph shape: "
+                f"this wrapper was planned with {frozen_headroom}, got "
+                f"{split_kv_headroom}. Pass the same split_kv_headroom to every "
+                "plan of a CUDA graph, or use a separate wrapper."
             )
     if not self.is_cuda_graph_enabled:
         # Outside CUDA graphs the metadata tensors become the wrapper's
@@ -6526,7 +6627,7 @@ def fast_decode_plan(
             kv_lens_arr_host = get_seq_lens(indptr_host, last_page_len_host, page_size)
 
             try:
-                # Make sure we pass exactly 19 arguments for fa2 backend and 16 arguments for fa3 backend
+                # Make sure we pass exactly 22 arguments for fa2 backend and 16 arguments for fa3 backend
                 args = [
                     self._float_workspace_buffer,
                     self._int_workspace_buffer,
@@ -6551,7 +6652,14 @@ def fast_decode_plan(
                     args.append(0)  # num_colocated_ctas
                     args.append(q_len_per_req)  # uniform_q_len
                     args.append(True)  # fixed_uniform_q_len
-                    args.append(split_kv_headroom)  # split_kv_headroom
+                    # This replan reuses the module of the last plan(): gate on its KV dtype, not on the argument.
+                    args.append(
+                        _split_kv_headroom_for_fa2_plan(
+                            split_kv_headroom,
+                            getattr(self, "_cached_kv_data_type", None),
+                            self.device,
+                        )
+                    )  # split_kv_headroom
                 self._plan_info = self._cached_module.plan(
                     *args,
                 )
@@ -6586,3 +6694,4 @@ def fast_decode_plan(
     self._sm_scale = sm_scale
     self._rope_scale = rope_scale
     self._rope_theta = rope_theta
+    self._split_kv_headroom = split_kv_headroom
