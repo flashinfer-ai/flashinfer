@@ -2889,14 +2889,11 @@ def qsa_sparse_paged_attention(
         explicit value, even ``1 / sqrt(256)``, selects ``"default"``: pass ``None`` for the
         default scale. ``k_scale * log2(e) * sm_scale`` must be in ``[2**-126, 2**16]``: the
         kernel scales the FP32 ``q @ k`` with no overflow guard, so the logits stay finite for
-        ``|q @ k| <= 2**111``. A masked entry scores ``-1e20``, so a row whose valid logits are
-        all below that returns zeros. When the selection is split across CTAs, the merge weighs
-        the splits by their FP32 log-sum-exp ``m + log2(sum p)`` (log2 domain). Its FP32 rounding
-        error grows with its magnitude, so for large scaled log2 logits splits of different mass
-        can be weighed as equal (for example, splits of 64 and 32 valid entries whose scaled log2
-        logits are all near ``2**36`` merge with equal weights instead of 2:1). The sentinel and
-        this merge behavior apply with the default ``sm_scale`` as well. Every cache format
-        shares this merge, and the FP8 row support does not change it.
+        ``|q @ k| <= 2**111``. Masked entries use ``-inf`` so valid logits below any finite
+        threshold keep their exact softmax. When the selection is split across CTAs, each split
+        stores its running max and sum ``(m, l)`` separately and the merge weighs split ``i`` by
+        ``exp2(m_i - max_m) * l_i``, preserving unequal split masses even at large scaled log2
+        logits.
     kv_row_scales : Optional[torch.Tensor]
         FP8 caches on the default backend: FP32 ``[num_blocks, page_size, num_kv_heads, 4]``,
         the dequantization scales of the row's K and V, ``[K0, K1, V0, V1]`` for dims

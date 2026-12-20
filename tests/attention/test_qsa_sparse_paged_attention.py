@@ -219,32 +219,38 @@ def _reference(
         mask = valid[:, None, None]
         s = torch.einsum("rhgd,rwhd->rhgw", qd, k) * log2_scale
         s_abs = (torch.einsum("rhgd,rwhd->rhgw", qd.abs(), k.abs()) * mask).amax(-1)
-        s = s.masked_fill(~mask, -1e20)
-        e = torch.exp2(s - s.amax(-1, keepdim=True)) * mask
+        s = s.masked_fill(~mask, -math.inf)
+        s_max = s.amax(-1, keepdim=True)
+        e = torch.where(mask & (s_max > -math.inf), torch.exp2(s - s_max), 0.0)
         p = e / e.sum(-1, keepdim=True).clamp(min=1e-300)
         exact = torch.einsum("rhgw,rwhd->rhgd", p, v)
         bound = torch.einsum("rhgw,rwhd->rhgd", p, v.abs())
         splits = []
         for split in range(num_splits):
-            m = torch.full(s.shape[:-1], -1e20, dtype=s.dtype, device=s.device)
+            m = torch.full(s.shape[:-1], -math.inf, dtype=s.dtype, device=s.device)
             l, acc, flip = torch.zeros_like(m), 0.0, 0.0
             for tile in range(split, num_tiles, num_splits):
                 cols = slice(tile_tokens * tile, tile_tokens * (tile + 1))
                 m_new = torch.maximum(m, s[..., cols].amax(-1))
-                pt = torch.exp2(s[..., cols] - m_new[..., None]) * mask[..., cols]
+                pt = torch.where(
+                    mask[..., cols] & (m_new[..., None] > -math.inf),
+                    torch.exp2(s[..., cols] - m_new[..., None]),
+                    0.0,
+                )
                 pb = pt.to(p_dtype).double()
-                alpha = torch.exp2(m - m_new)[..., None]
+                alpha = torch.where(m > -math.inf, torch.exp2(m - m_new), 0.0)[..., None]
                 acc = acc * alpha + torch.einsum("rhgw,rwhd->rhgd", pb, v[:, cols])
                 flip = flip * alpha + torch.einsum(
                     "rhgw,rwhd->rhgd", _ulp(pb, p_dtype), v[:, cols].abs()
                 )
                 l, m = l * alpha[..., 0] + pt.sum(-1), m_new
-            lse = torch.where(l > 0, m + torch.log2(l), -math.inf)[..., None]
-            splits.append((acc / l[..., None], flip / l[..., None], lse))
-        out, flip, lse = (
+            splits.append((acc / l[..., None], flip / l[..., None], m[..., None], l[..., None]))
+        out, flip, ms, ls = (
             torch.stack(x).nan_to_num(0) for x in zip(*splits, strict=True)
         )
-        weight = torch.where(lse > -math.inf, torch.exp2(lse - lse.amax(0)), 0.0)
+        ms = torch.where(ls > 0, ms, -math.inf)
+        max_m = ms.amax(0)
+        weight = torch.where(ls > 0, torch.exp2(ms - max_m) * ls, 0.0)
         weight = (weight / weight.sum(0).clamp(min=1e-300)).nan_to_num(0)
         # Relative error of each P: twice the FP32 score error bound, plus exp2.approx.
         eps_p = 2 * HEAD_DIM * 2**-23 * math.log(2) * s_abs * log2_scale + 2**-21
@@ -1272,3 +1278,64 @@ def test_specialized_reason_names_kv_row_scales():
             q, k, k, indices, 1.0, 1.0, None, None, has_gate, None, scales
         )
         assert reason == "specialized takes no kv_row_scales"
+
+
+@requires_sm8x
+def test_row_scaled_split_merge_preserves_unequal_mass_at_large_logits():
+    """Splits with different token counts (64 vs 32) at scaled log2 logits ~ 2**36 must merge
+    with weights 2/3 and 1/3 rather than collapsing m + log2(l) into m and returning 1/2."""
+    page_size = 64
+    num_blocks = 2
+    slots = num_blocks * page_size
+    q = torch.full((1, 16, HEAD_DIM), 1.0, dtype=torch.bfloat16, device="cuda")
+    k_code = torch.tensor(1.0, dtype=torch.float8_e4m3fn).view(torch.uint8).item()
+    v0_code = torch.tensor(0.0, dtype=torch.float8_e4m3fn).view(torch.uint8).item()
+    v1_code = torch.tensor(1.0, dtype=torch.float8_e4m3fn).view(torch.uint8).item()
+    k_bytes = torch.full((slots, 1, HEAD_DIM), k_code, dtype=torch.uint8, device="cuda")
+    v_bytes = torch.full((slots, 1, HEAD_DIM), v0_code, dtype=torch.uint8, device="cuda")
+    v_bytes[64:96] = v1_code
+    scales = torch.full((slots, 1, 4), 1.0, dtype=torch.float32, device="cuda")
+    scales[:, :, :2] = 2.0**20  # q @ k = 256 * 2**20 = 2**28
+    k, v, row_scales = _assemble_row_cache(k_bytes, v_bytes, scales, "NHD", page_size)
+    cache = ((k, v), (None, None), (1.0, 1.0), None)
+    table = torch.arange(num_blocks, dtype=torch.int32, device="cuda").unsqueeze(0)
+    token_to_req = torch.zeros(1, dtype=torch.int32, device="cuda")
+    indices = torch.full((1, WIDTH + 1), -1, dtype=torch.int32, device="cuda")
+    indices[0, :64] = torch.arange(64, dtype=torch.int32, device="cuda")
+    indices[0, 64:96] = torch.arange(64, 96, dtype=torch.int32, device="cuda")
+    indices[0, -1] = 96
+    # Force split-K across the two 64-token tiles: tile 0 has 64 valid (V=0), tile 1 has 32 valid (V=1).
+    # With sm_scale = 2**8 / log2(e), scaled log2 logit = 2**36.
+    sm_scale = (2.0**8) / math.log2(math.e)
+    out = _run_row_scaled(
+        q, cache, row_scales, (table, token_to_req, indices), sm_scale=sm_scale
+    )
+    torch.testing.assert_close(
+        out, torch.full_like(out, 1.0 / 3.0), rtol=1e-2, atol=1e-2
+    )
+
+
+@requires_sm8x
+def test_row_scaled_all_valid_logits_below_old_sentinel():
+    """When every valid scaled logit is below -1e20, softmax must still normalize to the
+    exact weighted V average instead of flushing the row to zero."""
+    page_size = 64
+    q = torch.full((1, 16, HEAD_DIM), -1.0, dtype=torch.bfloat16, device="cuda")
+    k_code = torch.tensor(1.0, dtype=torch.float8_e4m3fn).view(torch.uint8).item()
+    v_code = torch.tensor(2.0, dtype=torch.float8_e4m3fn).view(torch.uint8).item()
+    k_bytes = torch.full((page_size, 1, HEAD_DIM), k_code, dtype=torch.uint8, device="cuda")
+    v_bytes = torch.full((page_size, 1, HEAD_DIM), v_code, dtype=torch.uint8, device="cuda")
+    scales = torch.full((page_size, 1, 4), 1.0, dtype=torch.float32, device="cuda")
+    scales[:, :, :2] = 2.0**60  # q @ k = -256 * 2**60 = -2**68
+    k, v, row_scales = _assemble_row_cache(k_bytes, v_bytes, scales, "NHD", page_size)
+    cache = ((k, v), (None, None), (1.0, 1.0), None)
+    table = torch.zeros((1, 1), dtype=torch.int32, device="cuda")
+    token_to_req = torch.zeros(1, dtype=torch.int32, device="cuda")
+    indices = torch.full((1, WIDTH + 1), -1, dtype=torch.int32, device="cuda")
+    indices[0, :16] = torch.arange(16, dtype=torch.int32, device="cuda")
+    indices[0, -1] = 16
+    # sm_scale = 2**4 -> scaled log2 logit ~ -2**72 << -1e20.
+    out = _run_row_scaled(
+        q, cache, row_scales, (table, token_to_req, indices), sm_scale=2.0**4
+    )
+    torch.testing.assert_close(out, torch.full_like(out, 2.0), rtol=1e-2, atol=1e-2)

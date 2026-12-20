@@ -68,7 +68,7 @@ constexpr uint32_t kNumThreads = kNumWarps * 32;
 template <KvFormat F>
 constexpr uint32_t kMergeWarps = F == KvFormat::kNVFP4 ? 8 : 16;
 constexpr int kMergeDepth = 8;            // splits in flight per merge warp
-constexpr float kMaskedScore = -1.0e20f;  // the Triton kernel's sentinel
+// Masked entries use -inf so valid logits below any finite sentinel keep their exact softmax.
 
 template <KvFormat F>
 struct KvTraits;
@@ -122,7 +122,7 @@ struct Params {
   const nv_bfloat16* gate;  // contiguous [num_rows, num_qo_heads, kHeadDim]; unused without a gate
   nv_bfloat16* out;
   float* partial_out;  // [num_splits, num_rows, num_qo_heads, kHeadDim], split > 1 only
-  float* partial_lse;  // [num_splits, num_rows, num_qo_heads], split > 1 only
+  float2* partial_ml;  // [num_splits, num_rows, num_qo_heads] (max, sum), split > 1 only
   int64_t q_stride_row, q_stride_head;
   int64_t data_stride_block, data_stride_token, data_stride_head;  // bytes, shared by K and V
   int64_t sf_stride_block, sf_stride_token, sf_stride_head;        // bytes, shared by K and V
@@ -140,7 +140,7 @@ struct MergeParams {
   const nv_bfloat16* gate;
   nv_bfloat16* out;
   float* partial_out;
-  float* partial_lse;
+  float2* partial_ml;
   int64_t out_stride_row, out_stride_head;
   int32_t num_rows, num_qo_heads, num_splits;
 };
@@ -555,7 +555,7 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
   }
 
   float o[4][8] = {};  // n16 accumulators: tiles 2c (o[c][0..3]) and 2c + 1 (o[c][4..7])
-  float m[2] = {kMaskedScore, kMaskedScore}, l[2] = {0.f, 0.f};  // rows g and g + 8
+  float m[2] = {-math::inf, -math::inf}, l[2] = {0.f, 0.f};  // rows g and g + 8
   __syncthreads();                                               // Q
 
   uint32_t stage = 0;
@@ -668,11 +668,11 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
     }
 
     bool ok[4 * kQkTiles];
-    float row_max[2] = {kMaskedScore, kMaskedScore};
+    float row_max[2] = {-math::inf, -math::inf};
 #pragma unroll
     for (uint32_t j = 0; j < 4 * kQkTiles; ++j) {
       ok[j] = (valid >> (8 * (j / 4) + 2 * t + j % 2)) & 1u;
-      s[j] = ok[j] ? s[j] * p.score_scale : kMaskedScore;
+      s[j] = ok[j] ? s[j] * p.score_scale : -math::inf;
       row_max[(j / 2) % 2] = fmaxf(row_max[(j / 2) % 2], s[j]);
     }
 #pragma unroll
@@ -698,7 +698,9 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
     }
 #pragma unroll
     for (uint32_t j = 0; j < 4 * kQkTiles; ++j) {
-      s[j] = ok[j] ? math::ptx_exp2(s[j] - m_new[(j / 2) % 2]) : 0.f;
+      s[j] = (ok[j] && m_new[(j / 2) % 2] > -math::inf)
+                 ? math::ptx_exp2(s[j] - m_new[(j / 2) % 2])
+                 : 0.f;
       row_sum[(j / 2) % 2] += s[j];
     }
 #pragma unroll
@@ -720,7 +722,7 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
 
 #pragma unroll
     for (uint32_t r = 0; r < 2; ++r) {
-      const float alpha = math::ptx_exp2(m[r] - m_new[r]);
+      const float alpha = m[r] > -math::inf ? math::ptx_exp2(m[r] - m_new[r]) : 0.f;
       float tile_sum = 0.f;
 #pragma unroll
       for (uint32_t w = 0; w < kNumWarps; ++w) tile_sum += smem.row_sum[w][g + 8 * r];
@@ -905,7 +907,8 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
         partial[j] = make_float4(v[4 * j], v[4 * j + 1], v[4 * j + 2], v[4 * j + 3]);
       }
       if (warp == 0 && t == 0) {
-        p.partial_lse[partial_row] = has_values ? m[r] + math::ptx_log2(l[r]) : -math::inf;
+        p.partial_ml[partial_row] =
+            has_values ? make_float2(m[r], l[r]) : make_float2(-math::inf, 0.f);
       }
     }
   }
@@ -936,7 +939,7 @@ __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergePa
   float m = -math::inf, den = 0.f, acc[8] = {};
   for (int base = first; base < last; base += kMergeDepth) {
     const int depth = kOneWarp ? last - base : kMergeDepth;
-    float lse[kMergeDepth];
+    float2 ml[kMergeDepth];
     float4 part[kMergeDepth][2];
 #pragma unroll
     for (int k = 0; k < kMergeDepth; ++k) {
@@ -945,7 +948,7 @@ __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergePa
       const float4* src =
           reinterpret_cast<const float4*>(p.partial_out + split_row * kHeadDim + dim);
       const bool ok = kOneWarp || base + k < last;
-      lse[k] = ok ? p.partial_lse[split_row] : -math::inf;
+      ml[k] = ok ? p.partial_ml[split_row] : make_float2(-math::inf, 0.f);
       part[k][0] = ok ? src[0] : make_float4(0.f, 0.f, 0.f, 0.f);
       part[k][1] = ok ? src[1] : make_float4(0.f, 0.f, 0.f, 0.f);
     }
@@ -953,10 +956,10 @@ __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergePa
 #pragma unroll
     for (int k = 0; k < kMergeDepth; ++k) {
       if (k == depth) break;
-      next_m = fmaxf(next_m, lse[k]);
+      next_m = fmaxf(next_m, ml[k].x);
     }
     if (next_m == -math::inf) continue;  // no values yet
-    const float alpha = math::ptx_exp2(m - next_m);
+    const float alpha = m > -math::inf ? math::ptx_exp2(m - next_m) : 0.f;
     den *= alpha;
 #pragma unroll
     for (uint32_t j = 0; j < 8; ++j) acc[j] *= alpha;
@@ -964,7 +967,7 @@ __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergePa
 #pragma unroll
     for (int k = 0; k < kMergeDepth; ++k) {
       if (k == depth) break;
-      const float w = math::ptx_exp2(lse[k] - m);
+      const float w = ml[k].y > 0.f ? math::ptx_exp2(ml[k].x - m) * ml[k].y : 0.f;
       const float* v = reinterpret_cast<const float*>(part[k]);
       den += w;
 #pragma unroll
@@ -1024,7 +1027,7 @@ __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergePa
   float total = 0.f, merged[8] = {};
   if (max_m > -math::inf) {
     for (uint32_t w = 0; w < num_warps; ++w) {
-      const float scale = math::ptx_exp2(warp_m[w] - max_m);
+      const float scale = warp_m[w] > -math::inf ? math::ptx_exp2(warp_m[w] - max_m) : 0.f;
       const float* v = reinterpret_cast<const float*>(&warp_acc[w][2 * lane]);
       total += scale * warp_den[w];
 #pragma unroll
@@ -1070,7 +1073,7 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
       chunk.out += row0 * p.out_stride_row;
       if (p.num_splits > 1) {
         chunk.partial_out += int64_t(row0) * p.num_qo_heads * kHeadDim;
-        chunk.partial_lse += int64_t(row0) * p.num_qo_heads;
+        chunk.partial_ml += int64_t(row0) * p.num_qo_heads;
       }
       const dim3 grid(num_kv_heads, min(p.num_rows - row0, kMaxRows), p.num_splits);
       SparsePagedAttentionKernel<F, kHasGate>
@@ -1085,7 +1088,7 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
   }
   if (p.num_splits > 1) {
     const MergeParams merge{p.gate,           p.out,
-                            p.partial_out,    p.partial_lse,
+                            p.partial_out,    p.partial_ml,
                             p.out_stride_row, p.out_stride_head,
                             p.num_rows,       p.num_qo_heads,
                             p.num_splits};

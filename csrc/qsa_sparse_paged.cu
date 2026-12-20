@@ -96,14 +96,15 @@ void QsaSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorView v_da
 
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   // Split partials, merged into out on the same stream; a single split writes out directly.
-  Optional<ffi::Tensor> partial_out, partial_lse;
-  p.partial_out = p.partial_lse = nullptr;
+  Optional<ffi::Tensor> partial_out, partial_ml;
+  p.partial_out = nullptr;
+  p.partial_ml = nullptr;
   if (num_splits > 1) {
     partial_out =
         alloc_tensor({num_splits, q.size(0), q.size(1), q.size(2)}, dl_float32, q.device());
-    partial_lse = alloc_tensor({num_splits, q.size(0), q.size(1)}, dl_float32, q.device());
+    partial_ml = alloc_tensor({num_splits, q.size(0), q.size(1), 2}, dl_float32, q.device());
     p.partial_out = static_cast<float*>(partial_out.value().data_ptr());
-    p.partial_lse = static_cast<float*>(partial_lse.value().data_ptr());
+    p.partial_ml = static_cast<float2*>(partial_ml.value().data_ptr());
   }
   const cudaError_t status =
       dispatch_format(kv_format, gate.has_value(), [&](auto format, auto gated) {
