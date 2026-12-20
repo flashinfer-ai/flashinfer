@@ -38,8 +38,9 @@ supported at all, and the seed is both tactic ``-1`` and the fallback whenever a
 tuned answer cannot be used.
 """
 
+import logging
 import os
-import warnings
+import threading
 from functools import lru_cache
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -52,6 +53,7 @@ from ..autotuner import (
     TuningConfig,
     make_bucket_mapper,
 )
+from ..autotuner.autotuner import _collective_ranks
 from .pcie_ipc_topology import PROFILE_ROOTCPLX
 from .pcie_ipc_policy import (
     CE_MAX_PIECES,
@@ -60,6 +62,8 @@ from .pcie_ipc_policy import (
     IpcVariant,
     _is_launchable,
 )
+
+logger = logging.getLogger(__name__)
 
 # Baked into every persisted cache key, so renaming it silently invalidates
 # every cache file rather than mis-resolving one.
@@ -260,6 +264,33 @@ def _cache_key_head(
     return head + (True, int(slow_hops)) if memop_supported else head
 
 
+def _workspace_served_configs(
+    world_size: int,
+    profile: str,
+    max_blocks: int,
+    max_numel: int,
+    memop_supported: bool = False,
+    slow_hops: int = 0,
+    *,
+    group: Optional[dist.ProcessGroup] = None,
+) -> Dict[str, Tuple[str, object]]:
+    """Restrict a shared store to this runner and workspace, across dtypes."""
+    from ..autotuner import AutoTuner
+
+    head = _cache_key_head(
+        world_size, profile, max_blocks, max_numel, memop_supported, slow_hops
+    )
+    # Anchor the extras after the shape tuple and include the dtype separator
+    # so a capacity or slow-hop mask cannot match a longer decimal value.
+    needle = f"), {repr(head)[:-1]}, "
+    served = AutoTuner.get().get_served_configs(PCIE_IPC_CUSTOM_OP, group=group)
+    return {
+        key: value
+        for key, value in served.items()
+        if value[0] == PcieIpcAllReduceRunner.__name__ and needle in key
+    }
+
+
 def cache_covers_workspace(
     world_size: int,
     profile: str,
@@ -268,7 +299,7 @@ def cache_covers_workspace(
     memop_supported: bool = False,
     slow_hops: int = 0,
 ) -> bool:
-    """Whether the loaded cache holds any entry written for this workspace.
+    """Whether the tuner serves any entry written for this workspace.
 
     ``max_numel`` is part of the key, so a workspace sized differently from the
     tuned one misses every entry at once rather than a few -- a configuration
@@ -278,23 +309,11 @@ def cache_covers_workspace(
     dtype is not compared: one workspace serves both 2-byte dtypes and each gets
     its own entries, so a match would be required for a cache that covers the
     workspace perfectly well in the dtype the caller is not using.
-
-    Scanned rather than parsed for the same reason
-    :meth:`PcieIpcAllReduceWorkspace._cache_digest` scans -- the key format
-    belongs to the autotuner.
     """
-    from ..autotuner import AutoTuner
-
-    prefix = f"('{PCIE_IPC_CUSTOM_OP}'"
-    # cache_key_extras up to the dtype, with the closing paren traded for the
-    # separator that must follow it.
-    head = _cache_key_head(
-        world_size, profile, max_blocks, max_numel, memop_supported, slow_hops
-    )
-    needle = repr(head)[:-1] + ", "
-    return any(
-        key.startswith(prefix) and needle in key
-        for key in AutoTuner.get()._file_configs
+    return bool(
+        _workspace_served_configs(
+            world_size, profile, max_blocks, max_numel, memop_supported, slow_hops
+        )
     )
 
 
@@ -557,8 +576,12 @@ def tuned_batches_for(
     return tuple(b for b in batches if b * hidden <= max_numel)
 
 
+_no_tune_group_warned = False
+_no_tune_group_warned_lock = threading.Lock()
+
+
 def warn_no_tune_group(stacklevel: int = 2) -> None:
-    """Say why a tuning session left this collective untuned.
+    """Log once per process why a tuning session left this collective untuned.
 
     Raised from two places that reach the same dead end -- the runner, when the
     autotuner does ask it for candidates, and the workspace, when it declines
@@ -566,13 +589,18 @@ def warn_no_tune_group(stacklevel: int = 2) -> None:
     caller *is* tuning, so telling them to tune is a dead end. What they are
     missing is the reduction group, and that is what this names.
     """
-    warnings.warn(
+    global _no_tune_group_warned
+    with _no_tune_group_warned_lock:
+        if _no_tune_group_warned:
+            return
+        _no_tune_group_warned = True
+
+    # Keep stacklevel for callers that previously adjusted warning attribution.
+    logger.warning(
         "PCIe IPC all-reduce skipped autotuning: no matching "
         "autotune process group is installed on every rank. Call "
         "PcieIpcAllReduceWorkspace.tune(), or install one with "
-        "set_autotune_process_group() before entering autotune().",
-        RuntimeWarning,
-        stacklevel=stacklevel,
+        "set_autotune_process_group() before entering autotune()."
     )
 
 
@@ -589,6 +617,9 @@ class PcieIpcAllReduceRunner(TunableRunner):
         # the group, not the public API, whose admission checks would run once
         # per candidate and whose tracing decorator would recurse.
         self._ws = workspace
+        # Only the in-process winner depends on membership. Persisted keys
+        # stay portable across launches with different global rank numbering.
+        self.collective_ranks = _collective_ranks(getattr(workspace, "group", None))
         # Named to end in _cache so the base __hash__ would skip it even if the
         # override below is ever removed.
         self._buf_cache: Dict[Tuple[Tuple[int, ...], torch.dtype], torch.Tensor] = {}
