@@ -428,7 +428,7 @@ __global__ void __launch_bounds__(kNumThreads, (SplitCount == 1 || SplitCount ==
   constexpr bool kCompact = SplitCount == 1 || SplitCount == 33;
   using Storage = std::conditional_t<kCompact, Sm120PrefillStorage, SharedStorage<F>>;
   Storage& smem = *reinterpret_cast<Storage*>(smem_buffer);
-  const int row = blockIdx.y;
+  const int row = SplitCount == 1 ? p.num_rows - 1 - int(blockIdx.y) : int(blockIdx.y);
   const int kv_head = blockIdx.x, split = blockIdx.z;
   const uint32_t warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
   const int stride = SplitCount ? SplitCount : p.num_splits;
@@ -667,7 +667,10 @@ __global__ void __launch_bounds__(kNumThreads, (SplitCount == 1 || SplitCount ==
 #pragma unroll
     for (uint32_t j = 0; j < 4 * kQkTiles; ++j) {
       ok[j] = (valid >> (8 * (j / 4) + 2 * t + j % 2)) & 1u;
-      s[j] = ok[j] ? s[j] * p.score_scale : kMaskedScore;
+      // The prefill row maximum starts at a finite floor, including for
+      // empty tiles. Subtracting it from -inf gives zero after exp2.
+      constexpr float invalid = SplitCount == 1 ? -math::inf : kMaskedScore;
+      s[j] = ok[j] ? s[j] * p.score_scale : invalid;
       row_max[(j / 2) % 2] = fmaxf(row_max[(j / 2) % 2], s[j]);
     }
 #pragma unroll
@@ -709,7 +712,11 @@ __global__ void __launch_bounds__(kNumThreads, (SplitCount == 1 || SplitCount ==
     }
 #pragma unroll
     for (uint32_t j = 0; j < 4 * kQkTiles; ++j) {
-      s[j] = ok[j] ? math::ptx_exp2(s[j] - m_new[(j / 2) % 2]) : 0.f;
+      if constexpr (SplitCount == 1) {
+        s[j] = math::ptx_exp2(s[j] - m_new[(j / 2) % 2]);
+      } else {
+        s[j] = ok[j] ? math::ptx_exp2(s[j] - m_new[(j / 2) % 2]) : 0.f;
+      }
       row_sum[(j / 2) % 2] += s[j];
     }
 #pragma unroll
@@ -724,6 +731,18 @@ __global__ void __launch_bounds__(kNumThreads, (SplitCount == 1 || SplitCount ==
         }
       }
     }
+    // The current V copies are already issued and all validity tests finished.
+    // Move the prefill index and page loads before P publication to overlap PV.
+    auto advance = [&]() {
+      if constexpr (kCompact) src = next_src;
+      valid = next_valid;
+      next_valid = locate(next_page, data_offset);
+      next_src = gather_slots(data_offset, next_valid, lane);
+      lookup(ahead_index, next_page);
+      ahead_index = load_index(tile + 4 * stride);
+    };
+    if constexpr (SplitCount == 1) advance();
+
     // The S accumulator of each n8 tile is half of a PV A fragment: k-step token // 16, low or
     // high eight tokens.
 #pragma unroll
@@ -824,13 +843,7 @@ __global__ void __launch_bounds__(kNumThreads, (SplitCount == 1 || SplitCount ==
       }
     }
 
-    // Advance the lookups: offsets for the tile after next, pages and indices further ahead.
-    if constexpr (kCompact) src = next_src;
-    valid = next_valid;
-    next_valid = locate(next_page, data_offset);
-    next_src = gather_slots(data_offset, next_valid, lane);
-    lookup(ahead_index, next_page);
-    ahead_index = load_index(tile + 4 * stride);
+    if constexpr (SplitCount != 1) advance();
   }
 
   const uint32_t dim0 = 64 * warp + 16 * t;
