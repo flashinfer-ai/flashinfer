@@ -3036,6 +3036,7 @@ def _run_blackwell_v6(
                 gate[zx.q_start :].data_ptr(),
                 beta_in[3 * zx.q_start :].data_ptr(),
                 zx.q_end - zx.q_start,
+                H,
                 zx.bound,
                 safe_ptr,
                 fine_ptr,

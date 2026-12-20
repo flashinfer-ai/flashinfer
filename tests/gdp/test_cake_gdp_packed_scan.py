@@ -116,9 +116,10 @@ def test_scan_fallback(monkeypatch, enabled):
 
 
 @pytest.mark.parametrize(
-    "heads,t,need", [(10, 32768, 3), (10, 65535, 3), (40, 16384, 3), (40, 65535, 3)]
+    "heads,t,windows,need",
+    [(10, 32768, 16, 3), (10, 65535, 16, 3), (40, 16384, 8, 3), (40, 65535, 16, 6)],
 )
-def test_chain_probe_replay(heads, t, need, enabled, monkeypatch):
+def test_chain_probe_replay(heads, t, windows, need, enabled, monkeypatch):
     """Observe the decision and the consumer offsets inside the same graph."""
     inputs = bw._inputs([1, t], heads, [1, 1], seed=43)
     cu = (0, 1, t + 1)
@@ -140,11 +141,23 @@ def test_chain_probe_replay(heads, t, need, enabled, monkeypatch):
     (buf,) = buffers
     mode = (buf.mode - buf.route.data_ptr()) // 4
     end = 4 * launch.num_items + launch.grid
-    for count in (need - 1, need, 0, 8):
+    for count in (need - 1, need, 0, windows):
         inputs["g"].fill_(0.75)
-        inputs["g"][1 : 1 + t * count // 8, -1] = 0.9999
+        inputs["g"][1 : 1 + t * count // windows, -1] = 0.9999
         graph.replay()
         exact = count >= need
         assert buf.route[mode].item() == int(exact)
         assert buf.ctab[end].item() == (0 if exact else launch.num_items)
         assert out.isfinite().all() and state.isfinite().all()
+
+    if windows == 16:
+        for split in (False, True):
+            inputs["g"].fill_(0.75)
+            for k in range(need):
+                start = (7 + k) * t // windows
+                stop = (8 + k) * t // windows
+                head = -1 - k % 2 if split else -1
+                inputs["g"][1 + start : 1 + stop, head] = 0.9999
+            graph.replay()
+            assert buf.route[mode].item() == int(not split)
+            assert buf.ctab[end].item() == (launch.num_items if split else 0)

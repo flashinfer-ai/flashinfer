@@ -80,7 +80,7 @@ def test_correction_tiles_cover_exact_tail(heads):
             cu, heads, kind, scan.j._ZX_ROUTE_WORDS.get("sm_100a")
         )
         assert prefix == d
-        assert fine is (launch.words if heads == 10 else None)
+        assert fine is (launch.words if heads == 10 or length == 65536 else None)
         assert not launch.flags and launch.num_items < 280
         z = launch.zx
         assert z is not None and max(z.cws_bytes, z.tws_bytes) < 2**31

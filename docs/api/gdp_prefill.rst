@@ -37,11 +37,13 @@ For 40 heads, intermediate tail lengths from 8192 to 32768 are also
 supported. Checkpointed calls and other layouts use the existing planners.
 
 The packed split shares work across neighboring heads. A GPU probe reads
-the current gates on every replay. For 40 heads and for long 10-head scans
-(32768 tokens or a batch filled to 65536), three consecutive slow samples
-on any one head select state correction for the long sequence. This limits
-repeated work when a head retains state across multiple split boundaries.
-The planner reuses a matching native correction layout when available.
+the current gates on every replay. At 40 heads with 8192 to 32768 tokens,
+the probe looks for three consecutive slow windows out of eight on one
+head. Longer tails use 16 shorter windows. Correction starts after six
+consecutive slow windows at 40 heads or three at 10 heads (32768 tokens
+or a batch filled to 65536). This limits repeated work when a head retains
+state across multiple split boundaries. The planner reuses a matching native
+correction layout when available.
 Changing sequence lengths requires recapture as usual.
 
 Both branches reserve workspace even when the probe selects the split.

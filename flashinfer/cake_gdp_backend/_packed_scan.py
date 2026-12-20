@@ -156,7 +156,7 @@ def correction(t, h):
     # Switch by the time the 256-chunk recovery limit would serialize a
     # head. Probe units are log2(decay) summed over 64 tokens in Q16.
     factor = 12 if h == 10 else 5
-    bound = min(-11200, j._ZX_THR_Q * 64 * factor // t)
+    bound = min(-12000 if h == 10 else -11200, j._ZX_THR_Q * 64 * factor // t)
     return zx._replace(bound=bound)
 
 
@@ -270,7 +270,7 @@ def plan(cu, h, kind, route_words):
         return fast, d, None
     if kind == "chain":
         zx = correction(t, h)
-        if h == 10:
+        if h == 10 or cu[-1] == 65536:
             # The single-block probe uses just the uniform table on long
             # calls. Share the original words with its fine-table input.
             alt = fast.words
