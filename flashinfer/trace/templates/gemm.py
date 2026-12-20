@@ -682,7 +682,7 @@ def _mm_fp4_check(
 _FLOAT4_X2 = getattr(torch, "float4_e2m1fn_x2", None)
 
 
-def _mm_fp4_one_dtype(kwargs):
+def _mm_fp4_one_dtype(kwargs: dict[str, Any]):
     """``kwargs`` with float4_e2m1fn_x2 A and B viewed as uint8, and uint8
     NVFP4 scale buffers viewed as float8_e4m3fn.
 
@@ -705,7 +705,7 @@ def _mm_fp4_one_dtype(kwargs):
     return out
 
 
-def _mm_fp4_unsupported(kwargs):
+def _mm_fp4_unsupported(kwargs: dict[str, Any]):
     """Why the definition does not describe this mm_fp4 call, or None.
 
     These are MXFP4 (block_size 32) or a block_size that is not an int, a
