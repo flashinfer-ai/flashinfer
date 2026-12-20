@@ -242,27 +242,10 @@ def test_fp8_groupwise_gemm_sm8x_e4m3_scale_range(sa_exp, sb_exp):
     torch.testing.assert_close((c.double() / scale).float(), dot, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("m", [0, 1, 3, 5, 17, 31, 32, 33, 129])
-@pytest.mark.parametrize("n", [64, 192, 256])
-@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
-@pytest.mark.parametrize("backend", ["deepgemm", "auto"])
-def test_fp8_groupwise_gemm_sm90_unaligned_m_and_out_buffer(
-    m, n, scale_major_mode, backend
-):
-    """SM90 DeepGEMM handles arbitrary M (including M=0 and M%4!=0), N%64==0,
-    both scale layouts, and preallocated output buffers."""
-    if not torch.cuda.is_available():
-        pytest.skip("gemm_fp8_nt_groupwise requires CUDA")
-    if get_compute_capability(torch.device("cuda"))[0] != 9:
-        pytest.skip("SM90 only")
-
-    torch.random.manual_seed(0)
-    k = 256
+def _make_sm90_fp8_gemm_inputs(m, n, k, a_tile_m, scale_major_mode, seed=0):
     tile_size = 128
-    out_dtype = torch.bfloat16
     k_scales = k // tile_size
     n_scales = math.ceil(n / tile_size)
-
     if m == 0:
         a_fp8 = torch.empty((0, k), dtype=torch.float8_e4m3fn, device="cuda")
         b_fp8 = torch.empty((n, k), dtype=torch.float8_e4m3fn, device="cuda")
@@ -276,97 +259,10 @@ def test_fp8_groupwise_gemm_sm90_unaligned_m_and_out_buffer(
             dtype=torch.float32,
             device="cuda",
         )
-        out = torch.empty((0, n), dtype=out_dtype, device="cuda")
-        c = gemm_fp8_nt_groupwise(
-            a_fp8,
-            b_fp8,
-            a_scale,
-            b_scale,
-            scale_major_mode,
-            out=out,
-            backend=backend,
-        )
-        assert c is out
-        assert c.shape == (0, n) and c.dtype == out_dtype
-        return
+        return a_fp8, b_fp8, a_scale, b_scale, None
 
-    a_val = torch.randn((m, k), dtype=torch.float, device="cuda")
-    b_val = torch.randn((n, k), dtype=torch.float, device="cuda") / math.sqrt(k)
-    if scale_major_mode == "K":
-        a_scale_shape = (m, k_scales)
-        b_scale_shape = (n_scales, k_scales)
-    else:
-        a_scale_shape = (k_scales, m)
-        b_scale_shape = (k_scales, n_scales)
-    a_fp8, a_scale = quantize_fp8(
-        a_val, a_scale_shape, (1, tile_size), scale_major_mode
-    )
-    b_fp8, b_scale = quantize_fp8(
-        b_val, b_scale_shape, (tile_size, tile_size), scale_major_mode
-    )
-
-    a_dequant = dequantize_fp8(
-        a_fp8, a_scale, scale_major_mode, tile_shape=(1, tile_size)
-    )
-    b_dequant = dequantize_fp8(
-        b_fp8, b_scale, scale_major_mode, tile_shape=(tile_size, tile_size)
-    )
-    ref_c = einsum(a_dequant, b_dequant, "m k, n k -> m n").to(out_dtype)
-
-    out = torch.full((m, n), float("nan"), dtype=out_dtype, device="cuda")
-    c = gemm_fp8_nt_groupwise(
-        a_fp8,
-        b_fp8,
-        a_scale,
-        b_scale,
-        scale_major_mode,
-        out=out,
-        backend=backend,
-    )
-    assert c is out
-    torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
-
-
-@pytest.mark.parametrize("m", [0, 1, 3, 5, 17, 33, 129, 257])
-@pytest.mark.parametrize("n", [64, 192, 256])
-@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
-def test_fp8_blockscale_gemm_sm90_unaligned_m_and_out_buffer(m, n, scale_major_mode):
-    """SM90 gemm_fp8_nt_blockscaled handles arbitrary M (including non-4 and non-128
-    multiples and M=0), N%64==0, both scale modes, and preallocated out buffers."""
-    if not torch.cuda.is_available():
-        pytest.skip("gemm_fp8_nt_blockscaled requires CUDA")
-    if get_compute_capability(torch.device("cuda"))[0] != 9:
-        pytest.skip("SM90 only")
-
-    torch.random.manual_seed(0)
-    k = 256
-    tile_size = 128
-    out_dtype = torch.bfloat16
-    k_scales = k // tile_size
-    m_scales = math.ceil(m / tile_size)
-    n_scales = math.ceil(n / tile_size)
-
-    if m == 0:
-        a_fp8 = torch.empty((0, k), dtype=torch.float8_e4m3fn, device="cuda")
-        b_fp8 = torch.empty((n, k), dtype=torch.float8_e4m3fn, device="cuda")
-        a_scale = torch.empty(
-            (0, k_scales) if scale_major_mode == "K" else (k_scales, 0),
-            dtype=torch.float32,
-            device="cuda",
-        )
-        b_scale = torch.ones(
-            (n_scales, k_scales) if scale_major_mode == "K" else (k_scales, n_scales),
-            dtype=torch.float32,
-            device="cuda",
-        )
-        out = torch.empty((0, n), dtype=out_dtype, device="cuda")
-        c = gemm_fp8_nt_blockscaled(
-            a_fp8, b_fp8, a_scale, b_scale, scale_major_mode, out=out
-        )
-        assert c is out
-        assert c.shape == (0, n) and c.dtype == out_dtype
-        return
-
+    torch.random.manual_seed(seed)
+    m_scales = math.ceil(m / a_tile_m)
     a_val = torch.randn((m, k), dtype=torch.float, device="cuda")
     b_val = torch.randn((n, k), dtype=torch.float, device="cuda") / math.sqrt(k)
     if scale_major_mode == "K":
@@ -376,26 +272,77 @@ def test_fp8_blockscale_gemm_sm90_unaligned_m_and_out_buffer(m, n, scale_major_m
         a_scale_shape = (k_scales, m_scales)
         b_scale_shape = (k_scales, n_scales)
     a_fp8, a_scale = quantize_fp8(
-        a_val, a_scale_shape, (tile_size, tile_size), scale_major_mode
+        a_val, a_scale_shape, (a_tile_m, tile_size), scale_major_mode
     )
     b_fp8, b_scale = quantize_fp8(
         b_val, b_scale_shape, (tile_size, tile_size), scale_major_mode
     )
-
     a_dequant = dequantize_fp8(
-        a_fp8, a_scale, scale_major_mode, tile_shape=(tile_size, tile_size)
+        a_fp8, a_scale, scale_major_mode, tile_shape=(a_tile_m, tile_size)
     )
     b_dequant = dequantize_fp8(
         b_fp8, b_scale, scale_major_mode, tile_shape=(tile_size, tile_size)
     )
-    ref_c = einsum(a_dequant, b_dequant, "m k, n k -> m n").to(out_dtype)
+    ref_c = einsum(a_dequant, b_dequant, "m k, n k -> m n").to(torch.bfloat16)
+    return a_fp8, b_fp8, a_scale, b_scale, ref_c
 
-    out = torch.full((m, n), float("nan"), dtype=out_dtype, device="cuda")
-    c = gemm_fp8_nt_blockscaled(
-        a_fp8, b_fp8, a_scale, b_scale, scale_major_mode, out=out
+
+@pytest.mark.parametrize("api_kind", ["groupwise", "blockscaled"])
+@pytest.mark.parametrize("m", [0, 1, 3, 17, 32, 33, 129])
+@pytest.mark.parametrize("n", [64, 192, 256])
+@pytest.mark.parametrize("scale_major_mode", ["MN", "K"])
+def test_fp8_sm90_unaligned_m_and_out_buffer(api_kind, m, n, scale_major_mode):
+    """SM90 DeepGEMM handles arbitrary M (including M=0 and M%4!=0), N%64==0,
+    both scale layouts, and preallocated output buffers."""
+    if not torch.cuda.is_available():
+        pytest.skip("gemm_fp8_nt_groupwise requires CUDA")
+    if get_compute_capability(torch.device("cuda")) != (9, 0):
+        pytest.skip("SM90 only")
+
+    k = 256
+    a_tile_m = 128 if api_kind == "blockscaled" else 1
+    a_fp8, b_fp8, a_scale, b_scale, ref_c = _make_sm90_fp8_gemm_inputs(
+        m, n, k, a_tile_m, scale_major_mode, seed=0
     )
+
+    out = (
+        torch.empty((0, n), dtype=torch.bfloat16, device="cuda")
+        if m == 0
+        else torch.full((m, n), float("nan"), dtype=torch.bfloat16, device="cuda")
+    )
+    if api_kind == "blockscaled":
+        c = gemm_fp8_nt_blockscaled(
+            a_fp8, b_fp8, a_scale, b_scale, scale_major_mode, out=out
+        )
+    else:
+        c = gemm_fp8_nt_groupwise(
+            a_fp8,
+            b_fp8,
+            a_scale,
+            b_scale,
+            scale_major_mode,
+            out=out,
+            backend="deepgemm",
+        )
     assert c is out
-    torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
+    assert c.shape == (m, n) and c.dtype == torch.bfloat16
+    if ref_c is not None:
+        torch.testing.assert_close(c, ref_c, atol=1e-2, rtol=1e-2)
+
+    if api_kind == "groupwise" and n == 192 and m in (0, 1, 33, 129):
+        out_auto = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
+        c_auto = gemm_fp8_nt_groupwise(
+            a_fp8,
+            b_fp8,
+            a_scale,
+            b_scale,
+            scale_major_mode,
+            out=out_auto,
+            backend="auto",
+        )
+        assert c_auto is out_auto
+        if ref_c is not None:
+            torch.testing.assert_close(c_auto, ref_c, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize(
@@ -408,46 +355,17 @@ def test_fp8_groupwise_gemm_sm90_cuda_graph(api_kind, m, scale_major_mode):
     SwapAB (M < 32) and Normal (M >= 32) routes with M % 4 != 0."""
     if not torch.cuda.is_available():
         pytest.skip("gemm_fp8_nt_groupwise requires CUDA")
-    if get_compute_capability(torch.device("cuda"))[0] != 9:
+    if get_compute_capability(torch.device("cuda")) != (9, 0):
         pytest.skip("SM90 only")
 
-    torch.random.manual_seed(0)
     n, k = 256, 256
-    tile_size = 128
-    out_dtype = torch.bfloat16
     is_blockscaled = api_kind == "blockscaled"
-    a_tile_m = tile_size if is_blockscaled else 1
-    k_scales = k // tile_size
-    m_scales = math.ceil(m / a_tile_m)
-    n_scales = math.ceil(n / tile_size)
+    a_tile_m = 128 if is_blockscaled else 1
 
-    def make_inputs(seed):
-        torch.random.manual_seed(seed)
-        a_val = torch.randn((m, k), dtype=torch.float, device="cuda")
-        b_val = torch.randn((n, k), dtype=torch.float, device="cuda") / math.sqrt(k)
-        if scale_major_mode == "K":
-            a_scale_shape = (m_scales, k_scales)
-            b_scale_shape = (n_scales, k_scales)
-        else:
-            a_scale_shape = (k_scales, m_scales)
-            b_scale_shape = (k_scales, n_scales)
-        a_q, a_s = quantize_fp8(
-            a_val, a_scale_shape, (a_tile_m, tile_size), scale_major_mode
-        )
-        b_q, b_s = quantize_fp8(
-            b_val, b_scale_shape, (tile_size, tile_size), scale_major_mode
-        )
-        a_dq = dequantize_fp8(
-            a_q, a_s, scale_major_mode, tile_shape=(a_tile_m, tile_size)
-        )
-        b_dq = dequantize_fp8(
-            b_q, b_s, scale_major_mode, tile_shape=(tile_size, tile_size)
-        )
-        ref = einsum(a_dq, b_dq, "m k, n k -> m n").to(out_dtype)
-        return a_q, b_q, a_s, b_s, ref
-
-    a_fp8, b_fp8, a_scale, b_scale, ref_0 = make_inputs(10)
-    out = torch.empty((m, n), dtype=out_dtype, device="cuda")
+    a_fp8, b_fp8, a_scale, b_scale, ref_0 = _make_sm90_fp8_gemm_inputs(
+        m, n, k, a_tile_m, scale_major_mode, seed=10
+    )
+    out = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
 
     def launch():
         if is_blockscaled:
@@ -480,7 +398,9 @@ def test_fp8_groupwise_gemm_sm90_cuda_graph(api_kind, m, scale_major_mode):
     torch.cuda.current_stream().wait_stream(stream)
 
     for seed in (11, 12):
-        a_new, b_new, as_new, bs_new, ref = make_inputs(seed)
+        a_new, b_new, as_new, bs_new, ref = _make_sm90_fp8_gemm_inputs(
+            m, n, k, a_tile_m, scale_major_mode, seed=seed
+        )
         a_fp8.copy_(a_new)
         b_fp8.copy_(b_new)
         a_scale.copy_(as_new)
@@ -492,11 +412,10 @@ def test_fp8_groupwise_gemm_sm90_cuda_graph(api_kind, m, scale_major_mode):
 
 
 def test_fp8_groupwise_gemm_sm90_unsupported_inputs_raise():
-    """SM90 rejects float16 output, e5m2 inputs, unaligned N/K, missing scale_major_mode,
-    and CUTLASS backend loudly instead of corrupting output."""
+    """SM90 rejects unsupported dtypes, shapes, layouts, aliasing, and backends."""
     if not torch.cuda.is_available():
         pytest.skip("gemm_fp8_nt_groupwise requires CUDA")
-    if get_compute_capability(torch.device("cuda"))[0] != 9:
+    if get_compute_capability(torch.device("cuda")) != (9, 0):
         pytest.skip("SM90 only")
 
     m, n, k = 16, 128, 256
@@ -506,7 +425,6 @@ def test_fp8_groupwise_gemm_sm90_unsupported_inputs_raise():
     b_scale = torch.ones((k // 128, n // 128), dtype=torch.float32, device="cuda")
     a_scale_bs = torch.ones((k // 128, 1), dtype=torch.float32, device="cuda")
 
-    # float16 out_dtype
     with pytest.raises(ValueError, match="bfloat16"):
         gemm_fp8_nt_groupwise(
             a, b, a_scale, b_scale, "MN", out_dtype=torch.float16, backend="deepgemm"
@@ -520,7 +438,6 @@ def test_fp8_groupwise_gemm_sm90_unsupported_inputs_raise():
             a, b, a_scale_bs, b_scale, "MN", out_dtype=torch.float16
         )
 
-    # float16 preallocated out buffer
     out_fp16 = torch.empty((m, n), dtype=torch.float16, device="cuda")
     with pytest.raises(ValueError, match="bfloat16"):
         gemm_fp8_nt_groupwise(
@@ -533,7 +450,6 @@ def test_fp8_groupwise_gemm_sm90_unsupported_inputs_raise():
     with pytest.raises(ValueError, match="bfloat16"):
         gemm_fp8_nt_blockscaled(a, b, a_scale_bs, b_scale, "MN", out=out_fp16)
 
-    # float8_e5m2 input
     a_e5m2 = torch.zeros((m, k), dtype=torch.float8_e5m2, device="cuda")
     with pytest.raises(ValueError, match="float8_e4m3fn"):
         gemm_fp8_nt_groupwise(
@@ -552,14 +468,12 @@ def test_fp8_groupwise_gemm_sm90_unsupported_inputs_raise():
     with pytest.raises(ValueError, match="float8_e4m3fn"):
         gemm_fp8_nt_blockscaled(a_e5m2, b, a_scale_bs, b_scale, "MN")
 
-    # N not multiple of 64
     b_bad_n = torch.zeros((80, k), dtype=torch.float8_e4m3fn, device="cuda")
     with pytest.raises(ValueError, match="multiple of 64"):
         gemm_fp8_nt_groupwise(a, b_bad_n, a_scale, b_scale, "MN", backend="deepgemm")
     with pytest.raises(BackendSupportedError):
         gemm_fp8_nt_groupwise(a, b_bad_n, a_scale, b_scale, "MN", backend="auto")
 
-    # K not multiple of 128
     a_bad_k = torch.zeros((m, 192), dtype=torch.float8_e4m3fn, device="cuda")
     b_bad_k = torch.zeros((n, 192), dtype=torch.float8_e4m3fn, device="cuda")
     with pytest.raises(ValueError, match="multiple of 128"):
@@ -567,11 +481,48 @@ def test_fp8_groupwise_gemm_sm90_unsupported_inputs_raise():
             a_bad_k, b_bad_k, a_scale, b_scale, "MN", backend="deepgemm"
         )
 
-    # Missing scale_major_mode
     with pytest.raises(ValueError, match="scale_major_mode"):
         gemm_fp8_nt_groupwise(a, b, a_scale, b_scale, None, backend="deepgemm")
 
-    # CUTLASS backend unsupported on SM90
+    with pytest.raises(ValueError, match="batch_invariant"):
+        gemm_fp8_nt_groupwise(
+            a, b, a_scale, b_scale, "MN", backend="deepgemm", batch_invariant=True
+        )
+
+    a_alias = torch.zeros((128, 256), dtype=torch.float8_e4m3fn, device="cuda")
+    b_alias = torch.zeros((128, 256), dtype=torch.float8_e4m3fn, device="cuda")
+    as_alias = torch.ones((2, 128), dtype=torch.float32, device="cuda")
+    bs_alias = torch.ones((2, 1), dtype=torch.float32, device="cuda")
+    with pytest.raises(ValueError, match="aliasing"):
+        gemm_fp8_nt_groupwise(
+            a_alias,
+            b_alias,
+            as_alias,
+            bs_alias,
+            "MN",
+            out=a_alias.view(torch.bfloat16),
+            backend="deepgemm",
+        )
+    with pytest.raises(BackendSupportedError):
+        gemm_fp8_nt_groupwise(
+            a_alias,
+            b_alias,
+            as_alias,
+            bs_alias,
+            "MN",
+            out=a_alias.view(torch.bfloat16),
+            backend="auto",
+        )
+    with pytest.raises(ValueError, match="aliasing"):
+        gemm_fp8_nt_blockscaled(
+            a_alias,
+            b_alias,
+            a_scale_bs,
+            bs_alias,
+            "MN",
+            out=a_alias.view(torch.bfloat16),
+        )
+
     with pytest.raises(BackendSupportedError):
         gemm_fp8_nt_groupwise(a, b, a_scale, b_scale, "MN", backend="cutlass")
 

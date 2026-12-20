@@ -401,7 +401,6 @@ def test_fp8_blockscale_gemm_error_handling():
     with pytest.raises(ValueError, match="FP8 input.*BF16 weight.*not supported"):
         fp8_blockscale_gemm_sm90(input_fp8, weight, input_scale, None)
 
-    # Test: float16 output is NOT supported (DeepGEMM SM90 writes BF16 only)
     input = torch.randn(m, k, device=device, dtype=torch.bfloat16)
     weight = torch.randn(n, k, device=device, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="bfloat16"):
@@ -409,6 +408,15 @@ def test_fp8_blockscale_gemm_error_handling():
     out_fp16 = torch.empty(m, n, device=device, dtype=torch.float16)
     with pytest.raises(ValueError, match="bfloat16"):
         fp8_blockscale_gemm_sm90(input, weight, out=out_fp16)
+
+    # Non-contiguous weight_scale must be rejected by backend="specialized" with layout refusal.
+    w_fp8 = torch.zeros(n, k, device=device, dtype=torch.float8_e4m3fn)
+    ws_noncontig = torch.ones(k // 128, n // 128, device=device, dtype=torch.float32).T
+    assert not ws_noncontig.is_contiguous()
+    with pytest.raises(NotImplementedError, match="layout"):
+        fp8_blockscale_gemm_sm90(
+            input, w_fp8, None, ws_noncontig, backend="specialized"
+        )
 
 
 def test_fp8_blockscale_gemm_w8a8_unpadded_m_scale():
@@ -420,18 +428,12 @@ def test_fp8_blockscale_gemm_w8a8_unpadded_m_scale():
     device = "cuda"
     m, n, k = 7, 256, 512
     torch.manual_seed(42)
-    fp8_max = torch.finfo(torch.float8_e4m3fn).max
 
-    input_bf16 = (
-        (torch.rand(m, k, dtype=torch.bfloat16, device=device) - 0.5) * 2 * fp8_max
-    )
-    weight_bf16 = (
-        (torch.rand(n, k, dtype=torch.bfloat16, device=device) - 0.5) * 2 * fp8_max
-    )
+    input_bf16 = torch.randn(m, k, dtype=torch.bfloat16, device=device)
+    weight_bf16 = torch.randn(n, k, dtype=torch.bfloat16, device=device) / (k**0.5)
     input_fp8, input_scale_k = per_token_cast_to_fp8(input_bf16)
     weight_fp8, weight_scale = per_block_cast_to_fp8(weight_bf16)
 
-    # Contiguous unpadded MN-major (K // 128, M) with M % 4 != 0
     input_scale_unpadded = input_scale_k.T.contiguous()
     assert input_scale_unpadded.shape == (k // 128, m)
     output = fp8_blockscale_gemm_sm90(
@@ -447,10 +449,7 @@ def test_fp8_blockscale_gemm_w8a8_unpadded_m_scale():
     weight_dequant = weight_fp8.float() * weight_scale_expanded
     reference = (input_dequant @ weight_dequant.T).to(torch.bfloat16)
 
-    cos_sim = F.cosine_similarity(
-        reference.flatten().float(), output.flatten().float(), dim=0
-    )
-    assert cos_sim > 0.99, f"Unpadded W8A8 cosine similarity {cos_sim:.4f} too low"
+    torch.testing.assert_close(output, reference, atol=1e-2, rtol=1e-2)
 
 
 def test_fp8_blockscale_gemm_output_buffer():

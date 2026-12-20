@@ -13448,13 +13448,7 @@ def _cute_dsl_gemm_fp8_nt_groupwise_requirement(
 def _ensure_sm90_scales_a_layout(
     a_scale: torch.Tensor, m: int, k_scales: int
 ) -> torch.Tensor:
-    """Ensure MN-major ``(k_scales, m_or_align4_m)`` fp32 scales satisfy DeepGEMM SM90's
-    4-float (16-byte) row-padded TMA descriptor layout.
-
-    Zero-copy when ``a_scale`` is already 16-byte aligned with unit inner stride,
-    outer stride ``align4(m)`` (or a single K-tile of width ``align4(m)``), and
-    backing storage covering ``k_scales * align4(m)`` elements.
-    """
+    """TMA requires a 16-byte-aligned base and align4(M) stride, including storage for the final padded row."""
     align4_m = ((m + 3) // 4) * 4
     width = a_scale.shape[1]
     stride0, stride1 = a_scale.stride()
@@ -13473,27 +13467,29 @@ def _ensure_sm90_scales_a_layout(
     return a_scale.clone()
 
 
+def _tensor_byte_span(t: torch.Tensor) -> Optional[Tuple[int, int]]:
+    if t.numel() == 0 or t.is_meta:
+        return None
+    lo = t.data_ptr()
+    hi = (
+        lo
+        + (sum((s - 1) * st for s, st in zip(t.shape, t.stride(), strict=True)) + 1)
+        * t.element_size()
+    )
+    return lo, hi
+
+
 def _adapt_scales_for_deepgemm_sm90(
     a_scale: torch.Tensor,
     b_scale: torch.Tensor,
     m: int,
-    n: int,
     k: int,
     scale_granularity_mnk: Tuple[int, int, int],
     scale_major_mode: Literal["MN", "K"],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Adapt caller scale tensors into DeepGEMM SM90's mixed-majority layout.
-
-    DeepGEMM SM90 expects:
-    - ``a_scale``: MN-major ``(K // 128, align4(M))`` float32 (1x128 per-token, 16B aligned).
-    - ``b_scale``: K-major ``(ceil(N / 128), K // 128)`` float32 (128x128 per-block, contiguous).
+    """Adapt caller scales to DeepGEMM SM90 layouts:
+    MN-major ``(K // 128, align4(M))`` ``a_scale`` and K-major ``(ceil(N / 128), K // 128)`` ``b_scale``.
     """
-    del n
-    if scale_major_mode not in ("MN", "K"):
-        raise ValueError(
-            "The deepgemm SM90 backend requires scale_major_mode in ('MN', 'K'), "
-            f"got {scale_major_mode!r}"
-        )
     k_scales = k // 128
     align4_m = ((m + 3) // 4) * 4
     m_g = scale_granularity_mnk[0]
@@ -13505,23 +13501,37 @@ def _adapt_scales_for_deepgemm_sm90(
         m_scales = a_scale_mn.shape[1]
         if m_scales == 1:
             a_scale_dg = a_scale_mn.expand(k_scales, align4_m).contiguous()
+        elif align4_m == m_scales * 128:
+            a_scale_dg = (
+                a_scale_mn.unsqueeze(-1)
+                .expand(k_scales, m_scales, 128)
+                .contiguous()
+                .view(k_scales, align4_m)
+            )
         else:
-            a_scale_dg = a_scale_mn.repeat_interleave(128, dim=1)[
-                :, :align4_m
-            ].contiguous()
-        if a_scale_dg.data_ptr() % 16 != 0:
-            a_scale_dg = a_scale_dg.clone()
+            full_blocks = align4_m // 128
+            a_scale_dg = torch.empty(
+                (k_scales, align4_m),
+                dtype=a_scale_mn.dtype,
+                device=a_scale_mn.device,
+            )
+            a_scale_dg[:, : full_blocks * 128].view(k_scales, full_blocks, 128).copy_(
+                a_scale_mn[:, :full_blocks].unsqueeze(-1)
+            )
+            a_scale_dg[:, full_blocks * 128 :].copy_(
+                a_scale_mn[:, full_blocks : full_blocks + 1]
+            )
     else:
         raise ValueError(
             "The deepgemm SM90 backend supports scale_granularity_mnk=(1, 128, 128) "
             f"or (128, 128, 128), got {scale_granularity_mnk}"
         )
 
-    if scale_major_mode == "K":
-        b_scale_dg = b_scale if b_scale.is_contiguous() else b_scale.contiguous()
-    else:
-        b_scale_dg = b_scale.transpose(0, 1).contiguous()
-
+    b_scale_dg = (
+        b_scale.contiguous()
+        if scale_major_mode == "K"
+        else b_scale.transpose(0, 1).contiguous()
+    )
     return a_scale_dg, b_scale_dg
 
 
@@ -13541,12 +13551,9 @@ def _deepgemm_gemm_fp8_nt_groupwise_requirement(
     ] = "cutlass",
     batch_invariant: bool = False,
 ):
-    del mma_sm, backend, batch_invariant
-    if a.ndim != 2 or b.ndim != 2:
-        raise ValueError(f"Shape mismatch. a.shape = {a.shape}, b.shape = {b.shape}")
-    if a.shape[1] != b.shape[1]:
+    if batch_invariant:
         raise ValueError(
-            f"Shape mismatch. a.shape[1] = {a.shape[1]}, b.shape[1] = {b.shape[1]}"
+            "The deepgemm SM90 backend does not support batch_invariant=True"
         )
     if a_scale.ndim != 2 or b_scale.ndim != 2:
         raise ValueError(
@@ -13595,6 +13602,20 @@ def _deepgemm_gemm_fp8_nt_groupwise_requirement(
             raise ValueError("The deepgemm SM90 backend requires contiguous out")
         if m > 0 and out.data_ptr() % 16 != 0:
             raise ValueError("The deepgemm SM90 backend requires 16-byte aligned out")
+        out_span = _tensor_byte_span(out)
+        if out_span is not None:
+            for tensor in (a, b, a_scale, b_scale):
+                if tensor.device == out.device:
+                    t_span = _tensor_byte_span(tensor)
+                    if (
+                        t_span is not None
+                        and out_span[0] < t_span[1]
+                        and t_span[0] < out_span[1]
+                    ):
+                        raise ValueError(
+                            "The deepgemm SM90 backend does not support out aliasing "
+                            "a, b, a_scale, or b_scale"
+                        )
 
     if not a.is_contiguous() or not b.is_contiguous():
         raise ValueError("The deepgemm SM90 backend requires contiguous a and b")
@@ -13616,9 +13637,7 @@ def _deepgemm_gemm_fp8_nt_groupwise_requirement(
         raise ValueError(
             f"The deepgemm SM90 backend requires K > 0 and a multiple of 128, got K={k}"
         )
-    # SwapAB selects BLOCK_M = 64 for N <= 64 and BLOCK_M = 128 for N > 64, and
-    # clamps TMA store smem_cols to min(BLOCK_M, N), which requires N == 64 or
-    # N >= 128 (satisfied cleanly by N % 64 == 0, matching fp8_blockscale_gemm_sm90).
+    # SwapAB requires N to accommodate its 64- or 128-column TMA store tile.
     if n <= 0 or n % 64 != 0:
         raise ValueError(
             f"The deepgemm SM90 backend requires N > 0 and a multiple of 64, got N={n}"
@@ -13864,7 +13883,7 @@ def gemm_fp8_nt_groupwise(
         ``scale_granularity_mnk`` in ``((1, 128, 128), (128, 128, 128))``,
         ``scale_major_mode`` in ``("MN", "K")``, ``K > 0`` a multiple of 128,
         ``N > 0`` a multiple of 64, and arbitrary ``M >= 0`` (padding ``a_scale`` to
-        a multiple of 4 rows automatically when ``M % 4 != 0``); ``mma_sm`` is
+        a multiple of 4 columns automatically when ``M % 4 != 0``); ``mma_sm`` is
         ignored.
 
         ``"specialized"`` (SM120 only) runs agent-generated shape-specialized
@@ -13919,7 +13938,8 @@ def gemm_fp8_nt_groupwise(
 
     Notes
     -----
-    The ``m`` should be padded to a multiple of 4 before calling this function, to accommodate the kernel's requirement.
+    On Blackwell CUTLASS/CuTe-DSL backends, ``m`` should be padded to a multiple of 4 before calling this function to accommodate kernel requirements.
+    On SM90 DeepGEMM (``backend="deepgemm"`` or ``"auto"``), CUDA 12.8+ is required, ``a``, ``b``, and ``out`` must be contiguous and 16-byte aligned with non-overlapping storage, and arbitrary ``m >= 0`` is supported directly.
     On SM120/SM121 CUTLASS (``backend="cutlass"``), ``n`` must be a multiple of 128, and ``m`` must also be a multiple of 128 when ``scale_granularity_mnk=(128, 128, 128)``.
     """
     if batch_invariant:
@@ -14078,19 +14098,13 @@ def gemm_fp8_nt_groupwise(
         )
     elif backend == "deepgemm":
         m, k = a.shape
-        n = b.shape[0]
         if m == 0:
             return out
-        if scale_major_mode not in ("MN", "K"):
-            raise ValueError(
-                "The deepgemm SM90 backend requires scale_major_mode in ('MN', 'K'), "
-                f"got {scale_major_mode!r}"
-            )
+        assert scale_major_mode is not None
         a_scale_dg, b_scale_dg = _adapt_scales_for_deepgemm_sm90(
             a_scale,
             b_scale,
             m,
-            n,
             k,
             scale_granularity_mnk,
             scale_major_mode,
@@ -14292,25 +14306,14 @@ def _check_gemm_fp8_nt_blockscaled_problem_size(
     out: Optional[torch.Tensor] = None,
     out_dtype: Optional[torch.dtype] = None,
 ):
-    is_sm90 = get_compute_capability(a.device)[0] == 9
-    target_backend: Literal["deepgemm", "cutlass"] = (
-        "deepgemm" if is_sm90 else "cutlass"
+    is_sm90 = get_compute_capability(a.device) == (9, 0)
+    backend_req = (
+        _deepgemm_gemm_fp8_nt_groupwise_requirement
+        if is_sm90
+        else _cutlass_gemm_fp8_nt_groupwise_requirement
     )
-    _check_gemm_fp8_nt_groupwise_problem_size(
-        a,
-        b,
-        a_scale,
-        b_scale,
-        scale_major_mode,
-        mma_sm,
-        scale_granularity_mnk=(128, 128, 128),
-        out=out,
-        out_dtype=out_dtype,
-        backend=target_backend,
-    )
-
-    if is_sm90:
-        _deepgemm_gemm_fp8_nt_groupwise_requirement(
+    for check in (_check_gemm_fp8_nt_groupwise_problem_size, backend_req):
+        check(
             a,
             b,
             a_scale,
@@ -14320,20 +14323,6 @@ def _check_gemm_fp8_nt_blockscaled_problem_size(
             scale_granularity_mnk=(128, 128, 128),
             out=out,
             out_dtype=out_dtype,
-            backend="deepgemm",
-        )
-    else:
-        _cutlass_gemm_fp8_nt_groupwise_requirement(
-            a,
-            b,
-            a_scale,
-            b_scale,
-            scale_major_mode,
-            mma_sm,
-            scale_granularity_mnk=(128, 128, 128),
-            out=out,
-            out_dtype=out_dtype,
-            backend="cutlass",
         )
 
     return True
@@ -14395,7 +14384,7 @@ def gemm_fp8_nt_blockscaled(
     On SM120/SM121 CUTLASS, both ``M`` and ``N`` must be multiples of ``128``.
     """
     backend: Literal["deepgemm", "cutlass"] = (
-        "deepgemm" if get_compute_capability(a.device)[0] == 9 else "cutlass"
+        "deepgemm" if get_compute_capability(a.device) == (9, 0) else "cutlass"
     )
     return gemm_fp8_nt_groupwise(
         a,
@@ -14408,6 +14397,7 @@ def gemm_fp8_nt_blockscaled(
         out=out,
         out_dtype=out_dtype,
         backend=backend,
+        skip_check=True,
     )
 
 
@@ -16045,6 +16035,10 @@ def fp8_blockscale_gemm_sm90(
         raise ValueError(f"Input must be 2D (M, K), got shape {input.shape}")
     if weight.ndim != 2:
         raise ValueError(f"Weight must be 2D (N, K), got shape {weight.shape}")
+    if weight.device != input.device:
+        raise ValueError(
+            f"Weight device mismatch. Expected {input.device}, got {weight.device}"
+        )
 
     M, K = input.shape
     N, K_weight = weight.shape
@@ -16098,8 +16092,6 @@ def fp8_blockscale_gemm_sm90(
                 f"input_scale shape mismatch. Expected ({k_scales}, {M}) or "
                 f"({k_scales}, {align4_m}), got {tuple(input_scale.shape)}"
             )
-        if M > 0 and K > 0:
-            input_scale = _ensure_sm90_scales_a_layout(input_scale, M, k_scales)
     else:
         if not input_is_bf16:
             raise ValueError(
@@ -16115,6 +16107,11 @@ def fp8_blockscale_gemm_sm90(
     if weight_is_fp8:
         if weight_scale is None:
             raise ValueError("weight_scale is required when weight is FP8. ")
+        if weight_scale.device != input.device:
+            raise ValueError(
+                f"weight_scale device mismatch. Expected {input.device}, "
+                f"got {weight_scale.device}"
+            )
         expected_per_token_shape = (N, K // BLOCK_SIZE)
         expected_per_block_shape = ((N + BLOCK_SIZE - 1) // BLOCK_SIZE, K // BLOCK_SIZE)
         is_per_token = weight_scale.shape == expected_per_token_shape
@@ -16128,8 +16125,6 @@ def fp8_blockscale_gemm_sm90(
             )
         if weight_scale.dtype != torch.float32:
             raise ValueError(f"weight_scale must be float32, got {weight_scale.dtype}")
-        if not weight_scale.is_contiguous():
-            weight_scale = weight_scale.contiguous()
     else:
         if not weight_is_bf16:
             raise ValueError(
@@ -16182,6 +16177,23 @@ def fp8_blockscale_gemm_sm90(
 
     if M == 0 and N > 0 and K > 0:
         return out
+
+    if M > 0 and N > 0 and K > 0:
+        if not (
+            input.is_contiguous() and weight.is_contiguous() and out.is_contiguous()
+        ):
+            raise ValueError("input, weight, and out must be contiguous")
+        if (
+            input.data_ptr() % 16 != 0
+            or weight.data_ptr() % 16 != 0
+            or out.data_ptr() % 16 != 0
+        ):
+            raise ValueError("input, weight, and out must be 16-byte aligned")
+
+    if input_is_fp8 and input_scale is not None and M > 0 and K > 0:
+        input_scale = _ensure_sm90_scales_a_layout(input_scale, M, K // BLOCK_SIZE)
+    if weight_is_fp8 and weight_scale is not None:
+        weight_scale = weight_scale.contiguous()
 
     # Get the runner
     runner = get_fp8_blockscale_gemm_runner_sm90()
