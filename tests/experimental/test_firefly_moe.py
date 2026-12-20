@@ -1266,6 +1266,34 @@ def test_firefly_die_w256_low_band():
         assert w256(sm103, True) == (False, False)
 
 
+@pytest.mark.parametrize("arch", ["sm100", "sm103", "sm107"])
+def test_firefly_workspace_covers_layer_layouts(arch):
+    """The workspace holds what every layout of the two layers needs, under each architecture's rules with two
+    locality domains (host-side sizing only). ``localize_weights`` keeps a layer ordinary where its split allocation
+    falls back, so one GEMM can run by die without the other: then the down can need a pair table that neither the
+    ordinary nor the split weights need (SM103, DeepSeek V3 at M = 4096), or a larger one (sm_107a)."""
+    import itertools
+
+    from flashinfer.experimental.firefly import moe as fm
+    from flashinfer.experimental.firefly import schedule_sm107 as rubin
+    from flashinfer.experimental.firefly.schedule import Rules
+    from flashinfer.experimental.firefly.schedule_die import DieRules
+
+    layouts = [fm.WeightLayout(*b) for b in itertools.product((False, True), repeat=4)]
+    sm107 = arch == "sm107"
+    # DeepSeek V3, GLM-5.3-Flash: the batches around 128 and 144-160 routes per expert
+    for e, top_k, h, i in ((256, 8, 7168, 2048), (288, 8, 4096, 2048)):
+        layer = fm.CuteMoE(e, top_k, h, i, max_tokens=5300)
+        layer.sm107 = sm107
+        layer.rules = rubin.Rules() if sm107 else Rules()
+        layer.die_rules = DieRules(sm107, layer.cta_smem, arch == "sm103")
+        for m in range(3800, 5300):
+            have = layer._sizes(m)
+            for local in layouts:
+                for k, v in layer._sizes_of(m, local).items():
+                    assert v <= have.get(k, 0), (m, local, k, v, have.get(k, 0))
+
+
 def test_firefly_w256_rotation_scope():
     """Leave single-row experts and mixed pair counts near a boundary in the original order; else the
     pair rows most experts have."""

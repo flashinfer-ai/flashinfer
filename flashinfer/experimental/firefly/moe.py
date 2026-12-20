@@ -824,13 +824,25 @@ class CuteMoE:
 
     def _sizes(self, m):
         """Workspace bytes by buffer for a batch of ``m`` tokens (an upper bound of what ``_build`` views): for ordinary
-        weights and, where the GPU has die rules, the split layout's too (``_geometry(local)``: on sm_107a the grouped
-        path where the direct one would read the split layout, the die schedule's pair limits and long downs; on
-        SM100 / SM103 the gate/up pairs by die (``DieRules.gate_up_w256``), whose rows can pad to 256 where the
-        ordinary weights' pad to 128 over their table, or the other way round)."""
-        sz = self._sizes_of(m, ORDINARY)
+        weights and, where the GPU has die rules, every ``WeightLayout`` of the two layers (``localize_weights`` keeps
+        a layer ordinary where its split allocation falls back). ``_geometry(local)`` depends on the layout through the
+        split gate/up's direct limits and, in long batches only, through whether each GEMM runs by die
+        (``DieRules.by_die``, there whatever ``split``). So four layouts cover all sixteen: the ordinary and the split
+        weights (on sm_107a the grouped path where the direct one would read the split layout, the die schedule's pair
+        limits and long downs; on SM100 / SM103 the gate/up pairs by die, ``DieRules.gate_up_w256``, whose rows can pad
+        to 256 where the ordinary weights' pad to 128 over their table, or the other way round), and either GEMM alone
+        by die (a pair table where neither of those has one, or a larger one: the gate/up's pairs without the dies and
+        a down by die)."""
+        layouts = (ORDINARY,)
         if self.die_rules is not None:
-            for k, v in self._sizes_of(m, WeightLayout(True, True, True, True)).items():
+            layouts += (
+                WeightLayout(True, True, True, True),
+                WeightLayout(True, False, True, False),
+                WeightLayout(False, True, False, True),
+            )
+        sz = {}
+        for local in layouts:
+            for k, v in self._sizes_of(m, local).items():
                 sz[k] = max(sz.get(k, 0), v)
         return sz
 
