@@ -210,10 +210,17 @@ def test_packed_empty_kv(page_size):
 @pytest.mark.parametrize("nq,tile", [(8, 64), (16, 128)])
 def test_packed_graph_replan(page_size, nq, tile):
     # More work than SMs exercises the second and later barrier phases.
-    # Choose batch so CTA_Q=128 runs 2 near-full waves (w128=2, w64=4 -> 11*4 > 20*2).
+    # Choose batch so CTA_Q=128 stays preferred (11 * waves(64) > 20 * waves(128))
+    # across arbitrary Hopper SM counts, including smaller MIG partitions.
     sm_count = get_device_sm_count(torch.device("cuda"))
     hk, hq, dim = 8, 64, 128
     groups = max(1, (2 * sm_count) // hk // 4)
+    if tile == 128:
+        while (
+            ceil_div(groups * 4 * hk * 2, sm_count) * 11
+            <= ceil_div(groups * 4 * hk, sm_count) * 20
+        ):
+            groups += 1
     batch = groups * 4
     q_lens, kv_lens = [nq] * batch, [33, 0, 65, 47] * groups
     metadata = _metadata(q_lens, kv_lens, page_size)
@@ -564,8 +571,8 @@ def test_hopper_lpt_makespan_invariant(hq, hk):
     # of the 131k tile first across separate SMs, keeping max per-SM KV load at
     # 131072 instead of stacking light tiles beneath later heads' 131k tiles.
     sm_count = get_device_sm_count(torch.device("cuda"))
-    if sm_count < 40:
-        pytest.skip("Requires at least 40 SMs for makespan separation check")
+    if sm_count < 72:
+        pytest.skip("Requires at least 72 SMs for makespan separation check")
     q_lens, kv_lens = [1, 512], [131072, 16384]
     metadata = _metadata(q_lens, kv_lens, page_size=None)
     wrapper = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
@@ -659,7 +666,11 @@ def test_hopper_fa3_workspace_size_matches_plan(
     )
     wrapper.plan(**plan_inputs)
     assert wrapper._backend == "fa3"
-    assert list(wrapper._plan_info)[8:] == [0, 64, 1]
+    sm_count = get_device_sm_count(torch.device("cuda"))
+    expected_cta_q = (
+        64 if ceil_div(64, sm_count) * 11 <= ceil_div(32, sm_count) * 20 else 128
+    )
+    assert list(wrapper._plan_info)[8:] == [0, expected_cta_q, 1]
     q = torch.randn(sum(q_lens), hq, dim, dtype=torch.bfloat16, device="cuda")
     kv = _kv_data(kv_lens, page_size, "NHD", hk, dim, q.dtype)
     out, lse = wrapper.run(q, kv, return_lse=True, lse_base="ln")

@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from flashinfer import BatchPrefillWithPagedKVCacheWrapper
-from flashinfer.utils import get_compute_capability
+from flashinfer.utils import get_compute_capability, get_device_sm_count
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -127,6 +127,8 @@ def _small_plan_inputs(
     """Two disjoint 256-token KV sequences for backend regressions."""
     if get_compute_capability(torch.device("cuda")) != sm:
         pytest.skip(f"Backend regression requires SM{sm[0]}{sm[1]}")
+    if sm == (9, 0) and get_device_sm_count(torch.device("cuda")) < 34:
+        pytest.skip("SM90 occupancy regression requires at least 34 SMs")
     metadata = dict(dtype=torch.int32, device=metadata_device)
     return dict(
         qo_indptr=torch.tensor([0, q_lens[0], sum(q_lens)], **metadata),
