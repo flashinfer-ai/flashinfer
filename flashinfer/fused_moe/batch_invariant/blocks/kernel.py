@@ -4,12 +4,15 @@
 group scheduler, with per-tile TMA coordinates (A offset by the group's rows through ``cute.domain_offset``, B indexed by
 the expert as the batch coordinate) and the group-masked epilogue.
 
-One body for the bf16, the fp8 per-tensor and the NVFP4 classes: the operand block (:class:`.operands.DenseOperands`, keyed
+One body for the bf16, the fp8 per-tensor, the NVFP4, the MXFP8 and the block-scale fp8 classes: the operand block (:class:`.operands.DenseOperands`, keyed
 by the chain's operand format: the format's dtype, alignment, K-steps per stage, mainloop block and static plan; or
 :class:`.operands.BlockScaledOperands`: the block-scaled plan of the instruction class, a scale-factor ring beside each
 operand ring, the scale factors staged to TMEM per k-tile, the group tables at the 128-row scale atom with the dense packing's
 second table) and the epilogue block (the chain, :class:`.epilogue.GroupedEpilogueBlock`: the bf16 chains, the W8A8 chains
-with their scale operands, the W4A4 chains with the per-row scale and the static class's fused quantization) are resolved at
+with their scale operands, the W4A4 chains with the per-row scale and the static class's fused quantization, the MX chains
+with the fused requantization's own loop and exchange buffer; the block-scale fp8 chains on
+:class:`.operands.PromotedOperands`: the dense fp8 fold reset per scale block, the partials promoted by the epilogue
+warpgroups from an fp32 scale ring, the chain and the store from registers) are resolved at
 trace time, so every format-dependent choice is a ``const_expr`` branch and each format compiles to its own kernel.
 
 Operands: A ``(Tk, K, 1)`` K-major (the permuted activations; for the 4-bit formats the byte-packed ``(rows, K / 2, 1)``
@@ -61,6 +64,7 @@ from .operands import (  # noqa: F401  (re-exported: the operand blocks' home mo
     BlockScaledOperands,
     DenseOperands,
     operands_for,
+    xch_smem_bytes,
 )
 from .scheduler import (
     EPI_WARPGROUPS_DENSE,
@@ -100,12 +104,15 @@ class GroupedBlockGemm:
         assert isinstance(chain, GroupedEpilogueBlock), chain
         self.knobs, self.chain, self.out_fmt = knobs, chain, chain.out_fmt
         self.in_fmt = chain.in_fmt
-        self.operands = operands_for(self.in_fmt, packing)
+        self.operands = operands_for(self.in_fmt, packing, chain=chain)
         self.cluster_shape_mn = knobs.cluster_shape_mn
         self.epi_warpgroups = self.operands.epi_warpgroups
         self.epilogue_warps, self.mma_warp, self.tma_warp, self.threads = warp_roles(
             self.epi_warpgroups
         )
+        if self.operands.promoted:
+            # whole warpgroups (the register reconfiguration is a warpgroup instruction): the last warps idle
+            self.threads = 32 * (-(-(self.tma_warp + 1) // 4) * 4)
 
     @cute.jit
     def __call__(
@@ -115,11 +122,12 @@ class GroupedBlockGemm:
         out: cute.Tensor,
         counts: cute.Tensor,
         max_active_clusters: cutlass.Int32,
+        raster_m: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         """The entry of the chains without scale operands (the bf16 classes)."""
         assert not self.chain.operands and not self.operands.block_scaled, self.chain
-        self._launch(a, b, out, counts, max_active_clusters, stream)
+        self._launch(a, b, out, counts, max_active_clusters, raster_m, stream)
 
     @cute.jit
     def with_scales(
@@ -132,13 +140,23 @@ class GroupedBlockGemm:
         sa: cute.Tensor,
         si: cute.Tensor,
         max_active_clusters: cutlass.Int32,
+        raster_m: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         """The entry of the chains with scale operands (the fp8 per-tensor classes): ``alpha (E,)`` the per-expert weight
         scales, ``sa (1,)`` the A operand's scale, ``si (1,)`` the intermediate multiplier."""
         assert self.chain.scale_operands, self.chain
         self._launch(
-            a, b, out, counts, max_active_clusters, stream, alpha=alpha, sa=sa, si=si
+            a,
+            b,
+            out,
+            counts,
+            max_active_clusters,
+            raster_m,
+            stream,
+            alpha=alpha,
+            sa=sa,
+            si=si,
         )
 
     @cute.jit
@@ -153,6 +171,7 @@ class GroupedBlockGemm:
         alpha: cute.Tensor,
         pts: cute.Tensor,
         max_active_clusters: cutlass.Int32,
+        raster_m: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         """The entry of the block-scaled chains with the W4A4 row scale: ``sfa`` / ``sfb`` the flat 128x4 scale-factor buffers,
@@ -164,6 +183,7 @@ class GroupedBlockGemm:
             out,
             counts,
             max_active_clusters,
+            raster_m,
             stream,
             sfa=sfa,
             sfb=sfb,
@@ -183,22 +203,64 @@ class GroupedBlockGemm:
         counts: cute.Tensor,
         rows_sf: Int32,
         max_active_clusters: cutlass.Int32,
+        raster_m: cutlass.Int32,
         stream: cuda.CUstream,
     ):
-        """The entry of the block-scaled chains without further operands (the MXFP4 classes: the e8m0 scales of both operands
+        """The entry of the block-scaled chains without further operands (the MX classes, MXFP8 and MXFP4: the e8m0 scales of both operands
         are applied inside the instruction, no global or per-row scale): ``rows_sf`` the rows of the A operand's scale-factor
-        buffer (the padded row count of the dense packing)."""
-        assert self.operands.block_scaled and not self.chain.operands, self.chain
+        buffer (the padded row count of the dense packing); the block-scale fp8 chains (``sfa`` / ``sfb`` their fp32 block
+        scales, ``rows_sf`` unread)."""
+        assert (
+            self.operands.block_scaled or self.operands.promoted
+        ) and not self.chain.operands, self.chain
+        assert not self.chain.quant, self.chain
         self._launch(
             a,
             b,
             out,
             counts,
             max_active_clusters,
+            raster_m,
             stream,
             sfa=sfa,
             sfb=sfb,
             rows_sf=rows_sf,
+        )
+
+    @cute.jit
+    def block_scaled_quant(
+        self,
+        a: cute.Tensor,
+        b: cute.Tensor,
+        sfa: cute.Tensor,
+        sfb: cute.Tensor,
+        out: cute.Tensor,
+        out_sf: cute.Tensor,
+        counts: cute.Tensor,
+        rows_sf: Int32,
+        max_active_clusters: cutlass.Int32,
+        raster_m: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        """The entry of the block-scaled chains without further operands whose epilogue quantizes (``chain.quant``: the MXFP8
+        classes' fused requantization -- ``out`` the codes (uint8), ``out_sf`` the flat 128x4 scale bytes at the (padded) row
+        positions of ``rows_sf`` rows; the block-scale fp8 classes' -- ``out_sf`` the fp32 block scales ``(Nout / 128, Tk)``)."""
+        assert (
+            self.operands.block_scaled or self.operands.promoted
+        ) and not self.chain.operands, self.chain
+        assert self.chain.quant, self.chain
+        self._launch(
+            a,
+            b,
+            out,
+            counts,
+            max_active_clusters,
+            raster_m,
+            stream,
+            sfa=sfa,
+            sfb=sfb,
+            rows_sf=rows_sf,
+            out_sf=out_sf,
         )
 
     @cute.jit
@@ -215,6 +277,7 @@ class GroupedBlockGemm:
         pts: cute.Tensor,
         aux: cute.Tensor,
         max_active_clusters: cutlass.Int32,
+        raster_m: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         """The static class's chains: GEMM1 (``out_fmt == "nvfp4"``: ``out`` the packed codes uint8 ``[rows, I/2]``, ``out_sf`` the
@@ -227,6 +290,7 @@ class GroupedBlockGemm:
             out,
             counts,
             max_active_clusters,
+            raster_m,
             stream,
             sfa=sfa,
             sfb=sfb,
@@ -245,6 +309,7 @@ class GroupedBlockGemm:
         out,
         counts,
         max_active_clusters,
+        raster_m,
         stream,
         *,
         sfa=None,
@@ -258,18 +323,20 @@ class GroupedBlockGemm:
         aux=None,
     ):
         ops = self.operands
-        if cutlass.const_expr(a.element_type != b.element_type):
+        if cutlass.const_expr(not ops.mixed and a.element_type != b.element_type):
             raise TypeError(
                 f"A and B must have one type: {a.element_type} != {b.element_type}"
             )
-        # the ring leaves room for the group tables and the epilogue staging buffers
+        # the ring leaves room for the group tables, the epilogue staging buffers and a quantising chain's exchange buffer
         self.staged = staged_store(self.chain.out_fmt)
+        self.xch_layout = self.chain.smem_layout(self.epi_warpgroups)
         sfa_t = sfb_t = None
         if cutlass.const_expr(ops.block_scaled):
-            a = ops.view_elems(a)
-            b = ops.view_elems(b)
+            a = ops.view_tokens(a)
+            b = ops.view_weights(b)
             sfa_t = ops.sf_view_rows(sfa, rows_sf, a.shape[1])  # the scale rows: padded
             sfb_t = ops.sf_view_experts(sfb, b.shape[0], b.shape[1], b.shape[2])
+            # the A ring ends inside the sm_100 instructions' descriptor window (the plan's bound; None on the sm_107 plans)
             st = ops.plan(
                 self.knobs,
                 lambda st: (
@@ -281,8 +348,10 @@ class GroupedBlockGemm:
                         if self.staged
                         else 0
                     )
+                    + xch_smem_bytes(self.xch_layout)
                 ),
                 "grouped",
+                ops.plan_cls.UMMA_SMEM_ADDR_MAX,
             )
             self.block = st.block
             assert self.block.in_fmt == self.in_fmt, (self.block.in_fmt, self.in_fmt)
@@ -290,9 +359,15 @@ class GroupedBlockGemm:
                 "the grouped body takes the dense records"
             )
         else:
+            assert self.xch_layout is None or ops.promoted, self.chain
+            # the promoted plan holds the exchange buffer's bytes back for every chain (:meth:`.operands.PromotedOperands.plan`):
+            # one ring depth per record, whichever spelling of the chain runs
+            xch = 0 if ops.promoted else xch_smem_bytes(self.xch_layout)
 
             def plan(extra: int):
-                return ops.plan(self.knobs, a, b, TABLE_SMEM_BYTES + extra, "grouped")
+                return ops.plan(
+                    self.knobs, a, b, TABLE_SMEM_BYTES + xch + extra, "grouped"
+                )
 
             st = plan(0)
             if self.staged:
@@ -326,6 +401,7 @@ class GroupedBlockGemm:
                 st.b_smem_layout_staged,
                 st.epi_tile,
                 self.c_smem_layout_staged,
+                raster_m,
                 alpha,
                 sa,
                 si,
@@ -363,9 +439,13 @@ class GroupedBlockGemm:
                 st.b_smem_layout_staged,
                 st.epi_tile,
                 self.c_smem_layout_staged,
+                raster_m,
                 alpha,
                 sa,
                 si,
+                mSFA_mkl=sfa,
+                mSFB_nkl=sfb,
+                mOutSf=out_sf,
             ).launch(
                 grid=grid,
                 block=[self.threads, 1, 1],
@@ -390,6 +470,7 @@ class GroupedBlockGemm:
         b_smem_layout_staged: cute.ComposedLayout,
         epi_tile: cute.Tile,
         c_smem_layout_staged,
+        raster_m: cutlass.Int32,
         mAlpha: cute.Tensor = None,
         mSa: cute.Tensor = None,
         mSi: cute.Tensor = None,
@@ -408,6 +489,9 @@ class GroupedBlockGemm:
         st = self.st
         ops = self.operands
         bs = ops.block_scaled
+        pr = (
+            ops.promoted
+        )  # the block-scale fp8 format: the fp32 scale ring and the promotion epilogue
         epilogue_warps, mma_warp, tma_warp = (
             self.epilogue_warps,
             self.mma_warp,
@@ -442,17 +526,42 @@ class GroupedBlockGemm:
         Tk = mA_mkl.shape[0]
 
         # --- scaffolding: barriers, pipelines, TMEM allocator, the group tables
-        @cute.struct
-        class SharedStorage:
-            ab_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_ab_stage * 2]
-            acc_full_mbar_ptr: cute.struct.MemRange[cutlass.Int64, st.num_acc_stage * 2]
-            tmem_dealloc_mbar: cutlass.Int64
-            tmem_holding_buf: cutlass.Int32
-            group_off: cute.struct.MemRange[cutlass.Int32, MAX_E + 1]
-            group_pre: cute.struct.MemRange[cutlass.Int32, MAX_E + 1]
-
         smem = cutlass.memory.SmemAllocator()
-        storage = smem.allocate(SharedStorage)
+        if cutlass.const_expr(pr):
+
+            @cute.struct
+            class SharedStoragePromoted:
+                ab_full_mbar_ptr: cute.struct.MemRange[
+                    cutlass.Int64, st.num_ab_stage * 2
+                ]
+                acc_full_mbar_ptr: cute.struct.MemRange[
+                    cutlass.Int64, st.num_acc_stage * 2
+                ]
+                scale_mbar_ptr: cute.struct.MemRange[
+                    cutlass.Int64, ops.n_scale_stages * 2
+                ]
+                tmem_dealloc_mbar: cutlass.Int64
+                tmem_holding_buf: cutlass.Int32
+                group_off: cute.struct.MemRange[cutlass.Int32, MAX_E + 1]
+                group_pre: cute.struct.MemRange[cutlass.Int32, MAX_E + 1]
+
+            storage = smem.allocate(SharedStoragePromoted)
+        else:
+
+            @cute.struct
+            class SharedStorage:
+                ab_full_mbar_ptr: cute.struct.MemRange[
+                    cutlass.Int64, st.num_ab_stage * 2
+                ]
+                acc_full_mbar_ptr: cute.struct.MemRange[
+                    cutlass.Int64, st.num_acc_stage * 2
+                ]
+                tmem_dealloc_mbar: cutlass.Int64
+                tmem_holding_buf: cutlass.Int32
+                group_off: cute.struct.MemRange[cutlass.Int32, MAX_E + 1]
+                group_pre: cute.struct.MemRange[cutlass.Int32, MAX_E + 1]
+
+            storage = smem.allocate(SharedStorage)
         ab_producer, ab_consumer = pipeline.PipelineTmaUmma.create(
             barrier_storage=storage.ab_full_mbar_ptr.data_ptr(),
             num_stages=st.num_ab_stage,
@@ -474,6 +583,18 @@ class GroupedBlockGemm:
             cta_layout_vmnk=cluster_layout_vmnk,
             defer_sync=True,
         )
+        scale_pipeline = None
+        if cutlass.const_expr(pr):
+            # the fp32 scale ring: the TMA warp's lanes produce by cp.async, the promotion warpgroups consume
+            scale_pipeline = pipeline.PipelineCpAsync.create(
+                barrier_storage=storage.scale_mbar_ptr.data_ptr(),
+                num_stages=ops.n_scale_stages,
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32),
+                consumer_group=pipeline.CooperativeGroup(
+                    pipeline.Agent.Thread, 32 * len(epilogue_warps)
+                ),
+                defer_sync=True,
+            )
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=BAR_TMEM_ALLOC, num_threads=32 * (len(epilogue_warps) + 1)
         )
@@ -519,15 +640,17 @@ class GroupedBlockGemm:
                 build_group_tables(counts, E, cluster_rows, s_off, s_pre)
         pipeline_init_arrive(cluster_shape_mn=self.cluster_shape_mn, is_relaxed=True)
 
-        # --- operand staging: smem rings (A, B swizzled; the scale factors plain), multicast masks, partitions
+        # --- operand staging: smem rings (A, B swizzled, at the plan's container types; the scale factors plain), multicast
+        # masks, partitions
+        a_smem_dtype, b_smem_dtype = ops.smem_dtypes(st)
         sA = smem.allocate_tensor(
-            element_type=st.a_dtype,
+            element_type=a_smem_dtype,
             layout=a_smem_layout_staged.outer,
             byte_alignment=128,
             swizzle=a_smem_layout_staged.inner,
         )
         sB = smem.allocate_tensor(
-            element_type=st.b_dtype,
+            element_type=b_smem_dtype,
             layout=b_smem_layout_staged.outer,
             byte_alignment=128,
             swizzle=b_smem_layout_staged.inner,
@@ -542,6 +665,26 @@ class GroupedBlockGemm:
             sSFB = smem.allocate_tensor(
                 element_type=st.sf_dtype,
                 layout=sfb_smem_layout_staged,
+                byte_alignment=128,
+            )
+        sSFA32 = sSFB32 = None
+        if cutlass.const_expr(pr):
+            sSFA32, sSFB32 = ops.scale_rings(smem, st, "grouped")
+        sX = None
+        if cutlass.const_expr(self.xch_layout is not None):
+            # a quantising chain's exchange buffer (the fused requantization's half-block amax between the warpgroups of a pair);
+            # the layout is built here (a layout built at plan time belongs to the host region)
+            sX = smem.allocate_tensor(
+                element_type=cutlass.Float32,
+                layout=self.chain.smem_layout(self.epi_warpgroups),
+                byte_alignment=16,
+            )
+        sQ = None
+        if cutlass.const_expr(self.chain.stage_layout() is not None):
+            # a quantising chain's staging rows (the fused requantization's code stores, one round of rows per promotion warp)
+            sQ = smem.allocate_tensor(
+                element_type=cutlass.Uint8,
+                layout=self.chain.stage_layout(),
                 byte_alignment=128,
             )
         sC = None
@@ -639,13 +782,19 @@ class GroupedBlockGemm:
             )
         mma_m_in_cluster = block_in_cluster_coord_vmnk[1]
         cta_n_in_cluster = block_in_cluster_coord_vmnk[2]
+        # this CTA's first row inside the cluster tile: the M coordinate's block of the MMA tile's rows, then the pair member's half
+        cta_row_rel = mma_m_in_cluster * Int32(
+            st.mma_tiler[0]
+        ) + mma_tile_coord_v * Int32(st.cta_tile_shape_mnk[0])
         pipeline_init_wait(cluster_shape_mn=self.cluster_shape_mn)
         cute.arch.barrier()  # the group tables are complete
 
-        raster_m = self.knobs.raster_along == "m"
+        # the raster order is the launch argument (one object serves both orders; the swapped body keeps its constant)
         tn, cn = st.mma_tiler[1], self.cluster_shape_mn[1]
         # --- roles
         if warp_idx == tma_warp:
+            if cutlass.const_expr(pr):
+                cute.arch.setmaxregister_decrease(ops.regs[1])
             tile_sched = GroupScheduler.create(
                 s_off,
                 s_pre,
@@ -658,6 +807,7 @@ class GroupedBlockGemm:
                 raster_m,
                 mma_m_in_cluster,
                 cta_n_in_cluster,
+                branchless=ops.promoted,
             )
             if cutlass.const_expr(bs):
                 grouped_blockscaled_producer_loop(
@@ -687,6 +837,34 @@ class GroupedBlockGemm:
                     s_off,
                     s_off_pad,
                 )
+            elif cutlass.const_expr(pr):
+                ops.producer_loop("grouped")(
+                    st,
+                    k_tile_cnt,
+                    tile_sched,
+                    ab_producer,
+                    tma_atom_a,
+                    tma_atom_b,
+                    mA_mkl,
+                    tBgB,
+                    sA,
+                    tBsB,
+                    thr_mma,
+                    block_in_cluster_coord_vmnk[2],
+                    a_cta_layout,
+                    mma_m_in_cluster,
+                    a_full_mcast_mask,
+                    b_full_mcast_mask,
+                    scale_pipeline,
+                    mSFA_mkl,
+                    mSFB_nkl,
+                    sSFA32,
+                    sSFB32,
+                    cta_row_rel,
+                    Tk,
+                    ops.interleaved,
+                    ops.block,
+                )
             else:
                 grouped_tma_producer_loop(
                     st,
@@ -707,6 +885,8 @@ class GroupedBlockGemm:
                     b_full_mcast_mask,
                 )
         if warp_idx == mma_warp:
+            if cutlass.const_expr(pr):
+                cute.arch.setmaxregister_decrease(ops.regs[1])
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
             tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)
@@ -722,8 +902,24 @@ class GroupedBlockGemm:
                 raster_m,
                 mma_m_in_cluster,
                 cta_n_in_cluster,
+                branchless=ops.promoted,
             )
-            if cutlass.const_expr(bs):
+            if cutlass.const_expr(pr):
+                ops.mma_loop_fn("grouped")(
+                    self.lowering,
+                    ops.spb,
+                    st.num_acc_stage,
+                    k_tile_cnt,
+                    is_leader_cta,
+                    tile_sched,
+                    tiled_mma,
+                    ab_consumer,
+                    acc_pipeline,
+                    tCrA,
+                    tCrB,
+                    tCtAcc_base,
+                )
+            elif cutlass.const_expr(bs):
                 tCtSFA = cute.make_tensor(
                     cute.recast_ptr(tmem_ptr + st.num_acc_tmem_cols, dtype=st.sf_dtype),
                     tCtSFA_layout,
@@ -768,6 +964,8 @@ class GroupedBlockGemm:
                     tCtAcc_base,
                 )
         if warp_idx < mma_warp:
+            if cutlass.const_expr(pr):
+                cute.arch.setmaxregister_increase(ops.regs[0])
             tmem.allocate(st.num_tmem_alloc_cols)
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(ACC_DTYPE)
@@ -784,37 +982,97 @@ class GroupedBlockGemm:
                 raster_m,
                 mma_m_in_cluster,
                 cta_n_in_cluster,
+                branchless=ops.promoted,
             )
-            grouped_epilogue_loop(
-                st,
-                self.chain,
-                tidx,
-                tile_sched,
-                tCtAcc_base,
-                thr_mma,
-                mOut,
-                Tk,
-                N,
-                epi_tile,
-                acc_pipeline,
-                mma_m_in_cluster,
-                self.epi_warpgroups,
-                sC=sC,
-                cta_v=mma_tile_coord_v,
-                mAlpha=mAlpha,
-                mSa=mSa,
-                mSi=mSi,
-                mPts=mPts,
-                mAux=mAux,
-                mOutSf=mOutSf,
-                s_off=s_off,
-                s_off_pad=s_off_pad,
-            )
+            quant_loop = self.chain.grouped_loop()
+            if cutlass.const_expr(pr):
+                # the promotion epilogue: the block partials folded with the fp32 scale products into register sums, then the
+                # chain and the store (the staged bf16 store, the direct f32 store or the fused requantization)
+                ops.epilogue_loop("grouped")(
+                    st,
+                    self.chain,
+                    ops.interleaved,
+                    tidx,
+                    warp_idx,
+                    tile_sched,
+                    tCtAcc_base,
+                    thr_mma,
+                    mOut,
+                    mOutSf,
+                    Tk,
+                    N,
+                    epi_tile,
+                    acc_pipeline,
+                    scale_pipeline,
+                    sSFA32,
+                    sSFB32,
+                    k_tile_cnt,
+                    mma_m_in_cluster,
+                    cta_row_rel,
+                    sC,
+                    sX,
+                    ops.block,
+                    sQ=sQ,
+                )
+            elif cutlass.const_expr(quant_loop is not None):
+                # a quantising chain's own epilogue (the MXFP8 classes' fused requantization: the codes and the 128x4 block
+                # scales of the bf16-rounded chain, the scale bytes at the padded positions)
+                quant_loop(
+                    st,
+                    self.chain,
+                    tidx,
+                    tile_sched,
+                    tCtAcc_base,
+                    thr_mma,
+                    mOut,
+                    mOutSf,
+                    Tk,
+                    N,
+                    epi_tile,
+                    acc_pipeline,
+                    mma_m_in_cluster,
+                    self.epi_warpgroups,
+                    sX,
+                    s_off,
+                    s_off_pad,
+                    cta_v=mma_tile_coord_v,
+                )
+            else:
+                grouped_epilogue_loop(
+                    st,
+                    self.chain,
+                    tidx,
+                    tile_sched,
+                    tCtAcc_base,
+                    thr_mma,
+                    mOut,
+                    Tk,
+                    N,
+                    epi_tile,
+                    acc_pipeline,
+                    mma_m_in_cluster,
+                    self.epi_warpgroups,
+                    sC=sC,
+                    cta_v=mma_tile_coord_v,
+                    mAlpha=mAlpha,
+                    mSa=mSa,
+                    mSi=mSi,
+                    mPts=mPts,
+                    mAux=mAux,
+                    mOutSf=mOutSf,
+                    s_off=s_off,
+                    s_off_pad=s_off_pad,
+                )
             tmem.relinquish_alloc_permit()
             # the allocator warp alone frees the columns: every epilogue warpgroup joins here after its last TMEM load (the
             # staged store's barriers join one group only)
             epi_join.arrive_and_wait()
             tmem.free(tmem_ptr)
+        if cutlass.const_expr(pr):
+            if warp_idx > tma_warp:
+                cute.arch.setmaxregister_decrease(
+                    ops.regs[1]
+                )  # the warps padding the last warpgroup: no role
 
 
 @cute.jit

@@ -33,6 +33,8 @@ from ..autotuner import AutoTuner
 from ..quantization.nvfp4_quantization_utils import _UNSET
 from ..utils import get_compute_capability
 from .api import (
+    ColonelsBf16Config,
+    ColonelsFp8BlockConfig,
     BackendOptions,
     CudnnFrostBf16Config,
     CudnnFrostMxfp8Config,
@@ -40,6 +42,10 @@ from .api import (
     CudnnFrostMxfp8Mxfp4Config,
     B12xNvfp4Config,
     B12xW4A16Config,
+    SM80Nvfp4Bf16Config,
+    SM80Nvfp4Config,
+    SM80Mxfp4Config,
+    SpecializedW4A16Config,
     CakeStepFunConfig,
     CakeWarpDecodeConfig,
     CudnnGroupedGemmBf16Config,
@@ -66,7 +72,10 @@ from .api import (
     CuTileNvfp4Bf16Config,
     CuTileNvfp4Config,
     CuteDslConfig,
+    FireflyNvfp4Config,
     BatchInvariantBf16Config,
+    BatchInvariantW4A16Config,
+    BatchInvariantFp8BlockConfig,
     BatchInvariantFp8PerTensorConfig,
     BatchInvariantFp4Config,
     FrostLowLatencyConfig,
@@ -75,18 +84,23 @@ from .api import (
     MoEWeightPack,
     PrimsTsConfig,
     SM12xFp8Config,
+    SpecializedFp8BlockConfig,
     SM12xMxfp8Mxfp4Config,
     SM12xNvfp4Bf16Config,
     SM12xNvfp4Config,
+    SpecializedFp8BlockSmallTConfig,
+    SpecializedMoEConfig,
     TrtllmBf16Config,
     TrtllmFp4Config,
     TrtllmFp8BlockConfig,
     TrtllmFp8PerTensorConfig,
     TrtllmMxInt4Config,
+    W4A16MxFp4LatentConfig,
 )
 from .runners import (
     B12xNvfp4Runner,
     B12xW4A16Runner,
+    SpecializedW4A16Runner,
     CakeStepFunRunner,
     CakeWarpDecodeRunner,
     CudnnGroupedGemmBf16Runner,
@@ -113,30 +127,45 @@ from .runners import (
     CuTileNvfp4Bf16Runner,
     CuTileNvfp4Runner,
     CuteDslRunner,
+    FireflyNvfp4Runner,
     PrimsTsRunner,
+    SM80Mxfp4Runner,
+    SM80Nvfp4Bf16Runner,
+    SM80Nvfp4Runner,
     SM12xFp8Runner,
+    SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Runner,
     SM12xNvfp4Runner,
+    SpecializedFp8BlockSmallTRunner,
     TrtllmBf16RoutedRunner,
     TrtllmFp4RoutedRunner,
     TrtllmFp8BlockRunner,
     TrtllmFp8PerTensorRunner,
     TrtllmMxInt4RoutedRunner,
+    W4A16MxFp4LatentRunner,
 )
 from .backends.cudnn_frost.bf16.moe import CudnnFrostBf16MoeRunner
 from .backends.cudnn_frost.mxfp8.moe import CudnnFrostMxfp8MoeRunner
 from .backends.cudnn_frost.nvfp4.moe import CudnnFrostNvfp4MoeRunner
 from .backends.cudnn_frost.mxfp8_mxfp4.moe import CudnnFrostMxfp8Mxfp4MoeRunner
+from .backends.colonels.runner import ColonelsRunnerBF16, ColonelsRunnerFP8
 from .backends.frost_low_latency.runner import FrostLowLatencyRunner
-from .batch_invariant.runner import BatchInvariantMoeRunner
+from .backends.specialized.runner import SpecializedMoERunner
+from .batch_invariant.runner import BatchInvariantBf16Runner
 from .batch_invariant.runner_fp8 import BatchInvariantFp8PerTensorRunner
+from .batch_invariant.runner_fp8_block import BatchInvariantFp8BlockRunner
 from .batch_invariant.runner_fp4 import BatchInvariantFp4Runner
-from .utils import map_to_hybrid_bucket
+from .batch_invariant.runner_w4a16 import BatchInvariantW4A16Runner
+from .utils import map_to_hybrid_bucket, map_to_hybrid_bucket_uncapped
 
 # Concrete host runners for configured candidates; device kernel loading stays deferred.
 _RunnerT = Union[
-    BatchInvariantMoeRunner,
+    ColonelsRunnerBF16,
+    ColonelsRunnerFP8,
+    SpecializedW4A16Runner,
+    W4A16MxFp4LatentRunner,
+    BatchInvariantBf16Runner,
     BatchInvariantFp8PerTensorRunner,
     FrostLowLatencyRunner,
     CakeStepFunRunner,
@@ -169,11 +198,14 @@ _RunnerT = Union[
     CuTileNvfp4Bf16Runner,
     CuTileNvfp4Runner,
     CuteDslRunner,
+    FireflyNvfp4Runner,
     PrimsTsRunner,
     SM12xFp8Runner,
+    SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Runner,
     SM12xNvfp4Runner,
+    SpecializedFp8BlockSmallTRunner,
     TrtllmFp4RoutedRunner,
     TrtllmBf16RoutedRunner,
     TrtllmFp8BlockRunner,
@@ -181,12 +213,24 @@ _RunnerT = Union[
     TrtllmMxInt4RoutedRunner,
     B12xNvfp4Runner,
     B12xW4A16Runner,
+    SM80Nvfp4Bf16Runner,
+    SM80Nvfp4Runner,
+    SM80Mxfp4Runner,
+    BatchInvariantFp8BlockRunner,
     BatchInvariantFp4Runner,
+    SpecializedMoERunner,
 ]
 
 # Map backend-config class -> runner class
+
+
 _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
-    BatchInvariantBf16Config: BatchInvariantMoeRunner,
+    ColonelsBf16Config: ColonelsRunnerBF16,
+    ColonelsFp8BlockConfig: ColonelsRunnerFP8,
+    SpecializedW4A16Config: SpecializedW4A16Runner,
+    W4A16MxFp4LatentConfig: W4A16MxFp4LatentRunner,
+    BatchInvariantBf16Config: BatchInvariantBf16Runner,
+    BatchInvariantW4A16Config: BatchInvariantW4A16Runner,
     FrostLowLatencyConfig: FrostLowLatencyRunner,
     CakeStepFunConfig: CakeStepFunRunner,
     CudnnFrostBf16Config: CudnnFrostBf16MoeRunner,
@@ -218,11 +262,14 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     CuTileNvfp4Bf16Config: CuTileNvfp4Bf16Runner,
     CuTileNvfp4Config: CuTileNvfp4Runner,
     CuteDslConfig: CuteDslRunner,
+    FireflyNvfp4Config: FireflyNvfp4Runner,
     PrimsTsConfig: PrimsTsRunner,
     SM12xFp8Config: SM12xFp8Runner,
+    SpecializedFp8BlockConfig: SpecializedFp8BlockRunner,
     SM12xMxfp8Mxfp4Config: SM12xMxfp8Mxfp4Runner,
     SM12xNvfp4Bf16Config: SM12xNvfp4Bf16Runner,
     SM12xNvfp4Config: SM12xNvfp4Runner,
+    SpecializedFp8BlockSmallTConfig: SpecializedFp8BlockSmallTRunner,
     TrtllmFp4Config: TrtllmFp4RoutedRunner,
     TrtllmBf16Config: TrtllmBf16RoutedRunner,
     TrtllmFp8BlockConfig: TrtllmFp8BlockRunner,
@@ -230,13 +277,80 @@ _BACKEND_RUNNERS: Dict[type, Type[_RunnerT]] = {
     TrtllmMxInt4Config: TrtllmMxInt4RoutedRunner,
     B12xNvfp4Config: B12xNvfp4Runner,
     B12xW4A16Config: B12xW4A16Runner,
+    SM80Nvfp4Bf16Config: SM80Nvfp4Bf16Runner,
+    SM80Nvfp4Config: SM80Nvfp4Runner,
+    SM80Mxfp4Config: SM80Mxfp4Runner,
     BatchInvariantFp8PerTensorConfig: BatchInvariantFp8PerTensorRunner,
+    BatchInvariantFp8BlockConfig: BatchInvariantFp8BlockRunner,
     BatchInvariantFp4Config: BatchInvariantFp4Runner,
+    SpecializedMoEConfig: SpecializedMoERunner,
 }
+
+
+def _stream_capturing(device: Optional[torch.device] = None) -> bool:
+    """Whether the current CUDA stream of ``device`` is capturing a graph.
+
+    ``torch.cuda.is_current_stream_capturing()`` reads the current device's
+    stream, so a capture on ``device`` while another device is current is
+    read under ``torch.cuda.device(device)``. ``None`` (or a device without
+    an index) means the current device.
+    """
+    index = getattr(device, "index", None)
+    try:
+        if index is None or index == torch.cuda.current_device():
+            return bool(torch.cuda.is_current_stream_capturing())
+        with torch.cuda.device(index):
+            return bool(torch.cuda.is_current_stream_capturing())
+    except (RuntimeError, AssertionError):  # no CUDA in this build
+        return False
+
+
+def _tuner_op(runner: Any) -> str:
+    """The autotuner op name under which ``runner``'s tactics are tuned."""
+    return f"moe_{runner.backend_key}"
 
 
 class NoEligibleBackend(RuntimeError):
     """No configured backend supports the requested MoE configuration."""
+
+
+class _PreferredWinner(tuple):
+    """A cached ``(runner, tactic)`` winner taken because its runner prefers
+    itself (``prefer_when_accepted``), without cross-backend timing.
+
+    It unpacks and compares like the plain tuple; the type only marks the
+    entry, so a later call under ``autotune(True)`` times every eligible
+    backend for that bucket instead of reusing the untimed pick.
+    """
+
+    __slots__ = ()
+
+
+class _CaptureWinner(tuple):
+    """A cached ``(runner, tactic)`` winner taken inside a CUDA-graph capture,
+    where nothing is timed, tuned or precompiled: the first candidate, untimed,
+    with the tactic the autotuner already has for it (else the fallback).
+
+    It unpacks and compares like the plain tuple; the type only marks the
+    entry, so the next call of that bucket outside a capture selects again:
+    it tunes the tactic, times the candidates and precompiles the bucket's
+    variants, with one candidate as with several.
+    """
+
+    __slots__ = ()
+
+
+class _UntunedWinner(tuple):
+    """A cached ``(runner, tactic)`` winner selected outside
+    ``flashinfer.autotune(True)``, so per-runner tactics were not profiled.
+
+    It unpacks and compares like the plain tuple; the type only marks the
+    entry, so a later call under ``autotune(True)`` tunes and re-selects the
+    bucket instead of reusing the untuned pick, while repeated calls inside
+    that ``autotune(True)`` block reuse the tuned tuple.
+    """
+
+    __slots__ = ()
 
 
 class MoELayer:
@@ -253,6 +367,13 @@ class MoELayer:
     >>> layer = MoELayer(config)
     >>> out = layer(act_pack, weight_pack)
     """
+
+    # Set by __init__; a layer built without it checks capture on the current
+    # device.
+    device: Optional[torch.device] = None
+
+    # Set by __init__; a layer built without it runs outside autotune(True).
+    tuner: Optional[AutoTuner] = None
 
     @flashinfer_api
     def __init__(self, config: MoEConfig, device: Optional[torch.device] = None):
@@ -297,6 +418,15 @@ class MoELayer:
             if runner_cls is None:
                 continue  # MVP scope — skip non-MVP backends silently
             if not runner_cls.supports_quant(config.quant):
+                continue
+            if config.execution.tune_max_num_tokens is None and getattr(
+                runner_cls, "requires_max_tokens_ceiling", True
+            ):
+                rejected.append(
+                    f"{runner_cls.__name__}: requires "
+                    "ExecutionConfig.tune_max_num_tokens to be a positive int, "
+                    "got None."
+                )
                 continue
             try:
                 # Construction is inside the guard because a runner may reject an
@@ -372,6 +502,17 @@ class MoELayer:
                     f"FLASHINFER_NVFP4_4OVER6* environment variables, which "
                     f"leaving the field unset restores."
                 )
+            if config.execution.tune_max_num_tokens is None:
+                supporting = ", ".join(
+                    r.__name__
+                    for r in _BACKEND_RUNNERS.values()
+                    if not getattr(r, "requires_max_tokens_ceiling", True)
+                )
+                hint += (
+                    f" Note tune_max_num_tokens=None: unbounded token counts are "
+                    f"implemented only by [{supporting}], which must also be "
+                    f"configured and supported on this arch."
+                )
             # Per-runner reasons last: they are the ground truth.
             reasons = ""
             if rejected:
@@ -385,14 +526,8 @@ class MoELayer:
                 f"runners: [{mvp}].{hint}{reasons}"
             )
 
-        # Cross-backend winner cache, keyed by (num_tokens tuning bucket,
-        # routing input mode).  See the MoELayer reuse contract (CR4): the
-        # fastest backend can differ across token-count buckets, so each bucket
-        # caches its own winner; the mode qualifier keeps a winner tuned for
-        # one routing input style (e.g. pre-routed → CuteDSL) from being
-        # dispatched a pack it cannot execute (FromLogits).
-        # Exact-shape automatic candidates can introduce arbitrarily many keys;
-        # retain only the 128 most recently used selections.
+        # Exact-shape candidates can introduce arbitrarily many winner keys.
+        # Retain only the 128 most recently used selections.
         self._winners: OrderedDict[tuple, Tuple[_RunnerT, Any]] = OrderedDict()
         # Backend key selected on the most recent call (introspection hook).
         self._last_winner_backend: Optional[str] = None
@@ -407,9 +542,32 @@ class MoELayer:
 
         Only runners that support this pack's ``routing_input_mode`` compete —
         not every backend has an in-kernel router — and the winner is cached
-        per ``(token-count bucket, mode)`` so repeated calls skip reselection.
+        per token-count bucket, activation width, routing mode, eligible runners,
+        and effective Prims-TS layout, bias, and finalization mode.
         Candidate pools containing Frost low-latency use exact token counts
         because their bounded tactics need not cover every row in a bucket.
+
+        A backend whose runner sets ``prefer_when_accepted`` (a backend of
+        kernels specialized for one served configuration) is the exception
+        outside ``flashinfer.autotune(True)``: when it accepts the call it wins
+        without being timed against the others, because its acceptance
+        envelope is where it was measured faster than them. Under
+        ``autotune(True)`` every eligible backend is tuned and timed, that
+        backend included, and a bucket whose cached winner was selected
+        outside ``autotune(True)`` is selected again once.
+
+        Nothing is timed, tuned or precompiled inside a CUDA-graph capture
+        (each synchronizes the device), also under ``autotune(True)``. A cached
+        winner is replayed. A first call of a bucket takes the first eligible
+        candidate in configured order untimed, leaving out runners that serve
+        captured calls only for winners selected eagerly
+        (``capture_requires_eager_selection``), with the tactic the autotuner
+        already has for it, else the fallback tactic. The next call of that
+        bucket outside a capture selects again among every eligible candidate,
+        even when there is only one, so that it is tuned and precompiled then.
+        Select before capture (an eager call per captured token count) so that
+        a graph records the selected winner. Capture is checked on the layer's
+        device.
 
         Parameters
         ----------
@@ -432,39 +590,105 @@ class MoELayer:
         Raises
         ------
         ValueError
-            If ``act_pack.num_tokens`` exceeds the
-            ``execution.tune_max_num_tokens`` ceiling the layer was built with.
+            If ``execution.tune_max_num_tokens`` is not ``None`` and
+            ``act_pack.num_tokens`` exceeds it.
         NotImplementedError
             If no usable backend supports this pack's ``routing_input_mode``.
         """
         eligible = self._eligible_runners(act_pack, weight_pack)
+        runners = [self.runners[index] for index in eligible]
         ceiling = self.config.execution.tune_max_num_tokens
         mode = act_pack.routing_input_mode
 
-        bucket = map_to_hybrid_bucket(act_pack.num_tokens, ceiling)
+        bucket = (
+            map_to_hybrid_bucket_uncapped(act_pack.num_tokens)
+            if ceiling is None
+            else map_to_hybrid_bucket(act_pack.num_tokens, ceiling)
+        )
         # Frost's bounded decode tactics can require exactly T=4 or T=8.
         # Sharing their winner with T=3 or T=5..7 is not a valid specialization.
         # Other candidate pools retain hybrid bucketing; Frost admits at most
         # eight token counts, so exact keys remain bounded.
-        if any(
-            isinstance(self.runners[index], FrostLowLatencyRunner) for index in eligible
-        ):
+        if any(isinstance(runner, FrostLowLatencyRunner) for runner in runners):
             bucket = act_pack.num_tokens
         # Candidate positions distinguish different options for the same backend
         # and prevent changing weight views or shape eligibility from reusing a winner.
-        winner_key = (bucket, mode, eligible)
+        # Prims-TS derives the layout from the current weight pack. Rubin's
+        # fused-only tactics also depend on the effective finalization mode.
+        prims_modes = tuple(
+            (
+                runner._weight_layout(view := weight_pack.get_view(runner.backend_key)),
+                runner._expert_bias_key(view),
+                runner._effective_fused_finalize(
+                    zero_rows_without_local_expert=act_pack.zero_rows_without_local_expert
+                ),
+            )
+            for runner in runners
+            if isinstance(runner, PrimsTsRunner)
+        )
+        winner_key = (
+            bucket,
+            act_pack.hidden_states_q.shape[1],
+            mode,
+            eligible,
+            prims_modes,
+        )
         winner = self._winners.get(winner_key)
-        if winner is None:
-            runners = [self.runners[index] for index in eligible]
-            winner = self._select_winner(act_pack, weight_pack, runners)
+        inputs = None
+        if winner is not None and isinstance(cached_runner := winner[0], PrimsTsRunner):
+            inputs = cached_runner.pack_inputs(act_pack, weight_pack)
+            if not cached_runner.validate_tactic(inputs, winner[1]):
+                winner = None
+                inputs = None
+        pool = eligible
+        if winner is None and len(eligible) > 1 and _stream_capturing(self.device):
+            # A miss inside a CUDA-graph capture selects without the runners that
+            # serve captured calls only for winners timed eagerly (see
+            # _select_winner). Key that selection by the pool it chose from, never
+            # the full pool: an eager call of this bucket must still select among
+            # every eligible runner.
+            pool = (
+                tuple(
+                    index
+                    for index in eligible
+                    if not getattr(
+                        self.runners[index], "capture_requires_eager_selection", False
+                    )
+                )
+                or eligible
+            )
+            winner_key = (
+                bucket,
+                act_pack.hidden_states_q.shape[1],
+                mode,
+                pool,
+                prims_modes,
+            )
+            winner = self._winners.get(winner_key)
+            if winner is not None and isinstance(
+                cached_runner := winner[0], PrimsTsRunner
+            ):
+                inputs = cached_runner.pack_inputs(act_pack, weight_pack)
+                if not cached_runner.validate_tactic(inputs, winner[1]):
+                    winner = None
+                    inputs = None
+        if winner is None or self._retime_untimed_winner(winner):
+            # The inputs packed for a cached winner may not suit the new one.
+            inputs = None
+            runners = [self.runners[index] for index in pool]
+            winner = self._preferred_winner(act_pack, weight_pack, runners)
+            if winner is None:
+                winner = self._select_winner(act_pack, weight_pack, runners)
             self._winners[winner_key] = winner
+            self._winners.move_to_end(winner_key)
             if len(self._winners) > 128:
                 self._winners.popitem(last=False)
         else:
             self._winners.move_to_end(winner_key)
         runner, tactic = winner
         self._last_winner_backend = runner.backend_key
-        inputs = runner.pack_inputs(act_pack, weight_pack)
+        if inputs is None:
+            inputs = runner.pack_inputs(act_pack, weight_pack)
         return runner.forward(
             inputs,
             tactic=tactic,
@@ -473,7 +697,7 @@ class MoELayer:
 
     def _eligible_runners(self, act_pack, weight_pack) -> tuple[int, ...]:
         ceiling = self.config.execution.tune_max_num_tokens
-        if act_pack.num_tokens > ceiling:
+        if ceiling is not None and act_pack.num_tokens > ceiling:
             raise ValueError(
                 f"num_tokens={act_pack.num_tokens} exceeds "
                 f"tune_max_num_tokens={ceiling}. "
@@ -542,11 +766,26 @@ class MoELayer:
             )
         return candidates
 
+    def _stored_selection_runner(self, act_pack, weight_pack, backend_index):
+        """The runner of a stored selection, or ``None`` when that runner
+        re-checks a stored selection (``stored_selection_requires_accepts``)
+        and no longer accepts the call, e.g. the specialized backend while
+        ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1``."""
+        runner = self.runners[self._tuning_runner_ids.index(backend_index)]
+        if getattr(runner, "stored_selection_requires_accepts", False) and not (
+            act_pack.routing_input_mode in runner.supported_routing_modes
+            and runner.accepts(act_pack, weight_pack)
+        ):
+            return None
+        return runner
+
     def _prepare_tactic(self, act_pack, weight_pack, selection):
         from ..autotuner.autotuner import OptimizationProfile, StaticDim
 
         backend_index, tactic = selection
-        runner = self.runners[self._tuning_runner_ids.index(backend_index)]
+        runner = self._stored_selection_runner(act_pack, weight_pack, backend_index)
+        if runner is None:
+            return  # _run_tactic selects among the runners that accept the call
         inputs = runner.pack_inputs(act_pack, weight_pack)
         profile = OptimizationProfile(
             [
@@ -562,11 +801,66 @@ class MoELayer:
             runner.forward(inputs, tactic=tactic, do_preparation=True, **kwargs)
 
     def _run_tactic(self, act_pack, weight_pack, selection):
-        """Pack and execute an already selected runner/tactic."""
+        """Pack and execute an already selected runner/tactic.
+
+        A runner that no longer accepts the call (see
+        ``_stored_selection_runner``) does not run it; the call is selected as
+        in ``__call__`` instead.
+        """
         backend_index, tactic = selection
-        runner = self.runners[self._tuning_runner_ids.index(backend_index)]
+        runner = self._stored_selection_runner(act_pack, weight_pack, backend_index)
+        if runner is None:
+            return self(act_pack, weight_pack)
         inputs = runner.pack_inputs(act_pack, weight_pack)
         return runner.forward(inputs, tactic=tactic, **runner.launch_kwargs_for(inputs))
+
+    def _autotuning(self) -> bool:
+        """Whether ``flashinfer.autotune(True)`` is active."""
+        return bool(getattr(self.tuner, "is_tuning_mode", False))
+
+    def _preferred_winner(
+        self,
+        act_pack: MoEActivationPack,
+        weight_pack: MoEWeightPack,
+        runners: List[_RunnerT],
+    ) -> Optional[Tuple[_RunnerT, Any]]:
+        """The winner among the eligible ``runners`` that is taken untimed, if any,
+        as a ``_PreferredWinner``.
+
+        Outside ``autotune(True)``, the first eligible runner that sets
+        ``prefer_when_accepted`` wins without cross-backend timing: it accepted
+        the call, and a backend sets the flag only when its acceptance envelope
+        is where it was measured faster than the other backends. Its tactic is
+        still chosen by the autotuner, as for a single candidate. Returns
+        ``None``, and the caller selects as before, under ``autotune(True)``,
+        with a single candidate (never timed against another) and inside a
+        CUDA-graph capture (see ``_select_winner``).
+        """
+        if len(runners) < 2 or self._autotuning() or _stream_capturing(self.device):
+            return None
+        for runner in runners:
+            if getattr(runner, "prefer_when_accepted", False):
+                return _PreferredWinner(
+                    self._select_winner(act_pack, weight_pack, [runner])
+                )
+        return None
+
+    def _retime_untimed_winner(self, winner: tuple) -> bool:
+        """Whether a cached winner that was not tuned must be selected again.
+
+        Never inside a CUDA-graph capture, which cannot time anything. Outside
+        one:
+
+        - ``_CaptureWinner`` (picked inside a capture): on the next eager call.
+        - ``_PreferredWinner`` (preferred backend taken untimed) and
+          ``_UntunedWinner`` (selected outside ``autotune(True)``): when
+          ``autotune(True)`` is active.
+        """
+        if isinstance(winner, _CaptureWinner):
+            return not _stream_capturing(self.device)
+        if isinstance(winner, (_PreferredWinner, _UntunedWinner)):
+            return self._autotuning() and not _stream_capturing(self.device)
+        return False
 
     def _select_winner(
         self,
@@ -574,7 +868,33 @@ class MoELayer:
         weight_pack: MoEWeightPack,
         runners: List[_RunnerT],
     ) -> Tuple[_RunnerT, Any]:
-        """Tune each runner, then select by packing + forward GPU latency."""
+        """Tune each runner, then select by packing + forward GPU latency.
+
+        Inside a CUDA-graph capture nothing is timed, tuned or precompiled:
+        the first candidate is returned untimed, with its tactic looked up
+        (``_capture_tactic``), as a ``_CaptureWinner``.
+        """
+        if _stream_capturing(self.device):
+            # A winner-cache miss inside a CUDA-graph capture, where nothing
+            # that synchronizes the device may run: timing the candidates,
+            # profiling a tactic (also under autotune(True)) or precompiling
+            # the bucket's variants. Runners that serve captured calls only for
+            # winners timed eagerly (the specialized backend) step aside, and
+            # the first remaining candidate in configured order is taken
+            # untimed. It is marked, with one candidate as with several, so
+            # that __call__ selects the bucket again on its next call outside
+            # a capture, which tunes, times and precompiles it.
+            runner = next(
+                (
+                    r
+                    for r in runners
+                    if not getattr(r, "capture_requires_eager_selection", False)
+                ),
+                runners[0],
+            )
+            inputs = runner.pack_inputs(act_pack, weight_pack)
+            return _CaptureWinner((runner, self._capture_tactic(runner, inputs)))
+
         best_time_ms = float("inf")
         best_runner: Optional[_RunnerT] = None
         best_tactic: Any = -1
@@ -585,7 +905,7 @@ class MoELayer:
             launch_kwargs = runner.launch_kwargs_for(inputs)
             # Per-runner tactic selection via autotuner
             _, tactic = self.tuner.choose_one(
-                custom_op=f"moe_{runner.backend_key}",
+                custom_op=_tuner_op(runner),
                 runners=[runner],
                 tuning_config=runner.tuning_config_for(inputs),
                 inputs=inputs,
@@ -629,7 +949,47 @@ class MoELayer:
             # autotune bucket. Compile them as part of selecting that bucket's
             # winner so ordinary serving calls need no separate warmup API.
             precompile(best_inputs, best_tactic)
-        return best_runner, best_tactic
+        winner = (best_runner, best_tactic)
+        if not self._autotuning():
+            return _UntunedWinner(winner)
+        return winner
+
+    def _capture_tactic(self, runner: _RunnerT, inputs: List[torch.Tensor]) -> Any:
+        """``runner``'s tactic for ``inputs`` inside a CUDA-graph capture.
+
+        It is looked up as ``AutoTuner.choose_one`` does outside
+        ``autotune(True)``: with the active ``autotune()`` overrides and
+        measurement policy applied, the cached tactic, else the fallback
+        (``-1``). It never profiles, also under ``autotune(True)``, where
+        ``choose_one`` would profile on a cache miss and the autotuner refuses
+        profiling during a capture. ``is_tuning_mode`` is left as it is: it is
+        process-wide.
+        """
+        tuner = self.tuner
+        custom_op = _tuner_op(runner)
+        if custom_op in tuner._effective_skip_ops:
+            return -1
+        tuning_config = runner.tuning_config_for(inputs)
+        with tuner._lock:
+            if (
+                tuner._override_tuning_buckets is not None
+                or tuner._override_round_up
+                or tuner._override_cuda_graph_profile_replays is not None
+            ):
+                tuning_config = tuner._apply_tuning_overrides(tuning_config)
+            measure_policy = tuner._effective_measure_policy
+            if measure_policy is not None:
+                tuning_config = tuner._apply_measure_policy(
+                    tuning_config, measure_policy
+                )
+            _, _, tactic, _ = tuner.search_cache(
+                custom_op,
+                [runner],
+                tuple(tuner._get_input_sizes(inputs)),
+                tuning_config,
+                inputs=inputs,
+            )
+        return tactic
 
     # ---- Introspection helpers ---------------------------------------------
 
@@ -642,6 +1002,12 @@ class MoELayer:
         """Clear all cached per-bucket winners — next call re-tunes."""
         self._winners.clear()
         self._last_winner_backend = None
+        # Runners that admit captured calls only for winners selected eagerly
+        # (the specialized backend) forget those selections with the winners.
+        for runner in self.runners:
+            forget = getattr(runner, "forget_selections", None)
+            if forget is not None:
+                forget()
 
     def refresh_backends(self) -> None:
         """Refresh backend preparation and clear cached winners.

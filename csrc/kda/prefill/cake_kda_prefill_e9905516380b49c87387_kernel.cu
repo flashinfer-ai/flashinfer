@@ -271,7 +271,7 @@ __device__ __forceinline__ unsigned int __as_u32(int v) {
 extern "C" {
 
 __global__ __launch_bounds__(1024) void
-kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, const __grid_constant__ CUtensorMap q_tma, __nv_bfloat16* __restrict__ k, const __grid_constant__ CUtensorMap k_tma, __nv_bfloat16* __restrict__ v, const __grid_constant__ CUtensorMap v_tma, __nv_bfloat16* __restrict__ g, const __grid_constant__ CUtensorMap g_tma, __nv_bfloat16* __restrict__ beta, const __grid_constant__ CUtensorMap beta_tma, float* __restrict__ A_log, float* __restrict__ dt_bias, long long* __restrict__ cu_seqlens, int* __restrict__ seq_order, __nv_bfloat16* __restrict__ initial_state, __nv_bfloat16* __restrict__ out, const __grid_constant__ CUtensorMap out_tma, __nv_bfloat16* __restrict__ final_state, int num_heads, int use_initial_state, int store_final_state, float scale, float lower_bound, unsigned long long state_indices_addr, unsigned long long state_checkpoints_addr, unsigned long long checkpoint_cu_starts_addr, long long beta_token_stride, long long state_slot_stride, int use_state_indices, int checkpoint_every_n_tokens, long long* __restrict__ cu_chunk_offsets, __nv_bfloat16* __restrict__ chunk_state, unsigned int* __restrict__ state_checkpoint_needed, __nv_bfloat16* __restrict__ tape_qd, __nv_bfloat16* __restrict__ tape_kd, __nv_bfloat16* __restrict__ tape_kr, __nv_bfloat16* __restrict__ tape_j, float* __restrict__ tape_restore_factor, __nv_bfloat16* __restrict__ tape_e, __nv_bfloat16* __restrict__ tape_x, __nv_bfloat16* __restrict__ tape_r, float* __restrict__ norm_inv_out, __nv_bfloat16* __restrict__ decay_out, float* __restrict__ beta_active_out, float* __restrict__ initial_state_f32, unsigned int* __restrict__ zero_workspace, int zero_words, int num_sequences, const __grid_constant__ CUtensorMap state_checkpoints_tma, float* __restrict__ final_state_f32, long long g_token_stride, long long q_stride_m3, long long k_stride_m3, long long v_stride_m3)
+kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, const __grid_constant__ CUtensorMap q_tma, __nv_bfloat16* __restrict__ k, const __grid_constant__ CUtensorMap k_tma, __nv_bfloat16* __restrict__ v, const __grid_constant__ CUtensorMap v_tma, __nv_bfloat16* __restrict__ g, const __grid_constant__ CUtensorMap g_tma, __nv_bfloat16* __restrict__ beta, const __grid_constant__ CUtensorMap beta_tma, float* __restrict__ A_log, float* __restrict__ dt_bias, long long* __restrict__ cu_seqlens, int* __restrict__ seq_order, __nv_bfloat16* __restrict__ initial_state, __nv_bfloat16* __restrict__ out, const __grid_constant__ CUtensorMap out_tma, __nv_bfloat16* __restrict__ final_state, int num_heads, int use_initial_state, int store_final_state, float scale, float lower_bound, int* state_indices, __nv_bfloat16* state_checkpoints, long long* checkpoint_cu_starts, long long beta_token_stride, long long state_slot_stride, int use_state_indices, int checkpoint_every_n_tokens, long long* __restrict__ cu_chunk_offsets, __nv_bfloat16* __restrict__ chunk_state, unsigned int* __restrict__ state_checkpoint_needed, __nv_bfloat16* __restrict__ tape_qd, __nv_bfloat16* __restrict__ tape_kd, __nv_bfloat16* __restrict__ tape_kr, __nv_bfloat16* __restrict__ tape_j, float* __restrict__ tape_restore_factor, __nv_bfloat16* __restrict__ tape_e, __nv_bfloat16* __restrict__ tape_x, __nv_bfloat16* __restrict__ tape_r, float* __restrict__ norm_inv_out, __nv_bfloat16* __restrict__ decay_out, float* __restrict__ beta_active_out, float* __restrict__ initial_state_f32, unsigned int* __restrict__ zero_workspace, int zero_words, int num_sequences, const __grid_constant__ CUtensorMap state_checkpoints_tma, float* __restrict__ final_state_f32, long long g_token_stride, long long q_stride_m3, long long k_stride_m3, long long v_stride_m3, long long* state_indices64)
 {
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
@@ -560,16 +560,16 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                 long long total_chunks = cu_chunk_offsets[num_sequences];
                 long long fallback_head = total_chunks * (long long)num_heads + (long long)seq_idx * (long long)num_heads + (long long)head_idx;
                 const int tmem_row_base = warp_in_wg * 32 << 16;
-                long long state_base = (((long long)seq_idx * (long long)num_heads + (long long)head_idx) * 128 + (long long)state_row) * 128;
+                long long state_base = (((long long)seq_idx * (long long)num_heads + (long long)head_idx) * 128ll + (long long)state_row) * 128ll;
                 int state_slot = seq_idx;
                 if (use_state_indices != 0) {
-                    state_slot = reinterpret_cast<int*>(state_indices_addr)[seq_idx];
+                    state_slot = state_indices[seq_idx];
                 }
-                state_base = (long long)state_slot * state_slot_stride + ((long long)head_idx * 128 + (long long)state_row) * 128;
+                state_base = (long long)state_slot * state_slot_stride + ((long long)head_idx * 128ll + (long long)state_row) * 128ll;
                 long long checkpoint_row_start = 0;
                 long long checkpoint_single_token = 0;
                 if (checkpoint_every_n_tokens != 0) {
-                    checkpoint_row_start = reinterpret_cast<long long*>(checkpoint_cu_starts_addr)[seq_idx];
+                    checkpoint_row_start = checkpoint_cu_starts[seq_idx];
                 }
                 long long initial_state_base = state_base;
                 int initial_state_enabled = (int)(use_initial_state != 0);
@@ -587,8 +587,8 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                 }
                 if (nts_use != 0) {
                     unsigned int nts_col = 256 + (unsigned int)nts_count % 2 * 128;
-                    float nts_a_0[32];
-                    float nts_b_0[32];
+                    alignas(8) float nts_a_0[32];
+                    alignas(8) float nts_b_0[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -602,8 +602,8 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
                     tmem_st_x32_f32(taddr + 64 + (unsigned int)tmem_row_base, nts_a_0);
                     tmem_st_x32_f32(taddr + 64 + (unsigned int)tmem_row_base + 32, nts_b_0);
-                    float nts_a_1[32];
-                    float nts_b_1[32];
+                    alignas(8) float nts_a_1[32];
+                    alignas(8) float nts_b_1[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -624,7 +624,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                 if (nts_use == 0) {
                     #pragma unroll
                     for (int state_col_block = 0; state_col_block < 4; state_col_block++) {
-                        float state_frag[32];
+                        alignas(8) float state_frag[32];
                         state_frag[0] = 0.0f;
                         state_frag[1] = 0.0f;
                         state_frag[2] = 0.0f;
@@ -658,7 +658,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         state_frag[30] = 0.0f;
                         state_frag[31] = 0.0f;
                         if (initial_state_enabled != 0) {
-                            float initial_values[8];
+                            alignas(8) float initial_values[8];
                             #pragma unroll
                             for (int initial_quarter = 0; initial_quarter < 4; initial_quarter++) {
                                 {
@@ -701,14 +701,14 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                     int owned_chunk = chunk_global_local >= 0 && chunk_global_local < num_chunks;
                     int checkpoint_token_entering = chunk_idx * 32;
                     int checkpoint_entering = checkpoint_every_n_tokens != 0 && checkpoint_token_entering % checkpoint_every_n_tokens == 0;
-                    float state_panel_0[32];
-                    float state_panel_1[32];
-                    float state_panel_2[32];
-                    float state_panel_3[32];
-                    unsigned int state_packed_0[16];
-                    unsigned int state_packed_1[16];
-                    unsigned int state_packed_2[16];
-                    unsigned int state_packed_3[16];
+                    alignas(8) float state_panel_0[32];
+                    alignas(8) float state_panel_1[32];
+                    alignas(8) float state_panel_2[32];
+                    alignas(8) float state_panel_3[32];
+                    alignas(8) unsigned int state_packed_0[16];
+                    alignas(8) unsigned int state_packed_1[16];
+                    alignas(8) unsigned int state_packed_2[16];
+                    alignas(8) unsigned int state_packed_3[16];
                     int _stage_qk_full = (int)((unsigned int)(bin_chunk_base + chunk_idx) % 5);
                     int _parity_qk_full = (int)((unsigned int)(bin_chunk_base + chunk_idx) / 5 % 2);
                     mbarrier_wait(qk_full_addr + (_stage_qk_full) * 8, _parity_qk_full);
@@ -716,14 +716,14 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                     #pragma unroll 1
                     for (int state_col_block_1 = 0; state_col_block_1 < 3; state_col_block_1++) {
                         int state_addr = taddr + 64 + (unsigned int)tmem_row_base + (unsigned int)(state_col_block_1 * 32);
-                        float tmem_load[32];
+                        alignas(8) float tmem_load[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
                             : "=f"(tmem_load[0]), "=f"(tmem_load[1]), "=f"(tmem_load[2]), "=f"(tmem_load[3]), "=f"(tmem_load[4]), "=f"(tmem_load[5]), "=f"(tmem_load[6]), "=f"(tmem_load[7]), "=f"(tmem_load[8]), "=f"(tmem_load[9]), "=f"(tmem_load[10]), "=f"(tmem_load[11]), "=f"(tmem_load[12]), "=f"(tmem_load[13]), "=f"(tmem_load[14]), "=f"(tmem_load[15]), "=f"(tmem_load[16]), "=f"(tmem_load[17]), "=f"(tmem_load[18]), "=f"(tmem_load[19]), "=f"(tmem_load[20]), "=f"(tmem_load[21]), "=f"(tmem_load[22]), "=f"(tmem_load[23]), "=f"(tmem_load[24]), "=f"(tmem_load[25]), "=f"(tmem_load[26]), "=f"(tmem_load[27]), "=f"(tmem_load[28]), "=f"(tmem_load[29]), "=f"(tmem_load[30]), "=f"(tmem_load[31])
                             : "r"(state_addr));
                         asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-                        unsigned int tmem_load_1_bf16[16];
+                        alignas(8) unsigned int tmem_load_1_bf16[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(tmem_load[_lp*2 + 0], tmem_load[_lp*2+1 + 0]));
@@ -733,7 +733,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             "tcgen05.st.sync.aligned.32x32b.x16.b32"
                             " [%0], {%1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16};"
                             :: "r"(taddr + (unsigned int)tmem_row_base + (unsigned int)(state_col_block_1 * 16)), "r"(tmem_load_1_bf16[0]), "r"(tmem_load_1_bf16[1]), "r"(tmem_load_1_bf16[2]), "r"(tmem_load_1_bf16[3]), "r"(tmem_load_1_bf16[4]), "r"(tmem_load_1_bf16[5]), "r"(tmem_load_1_bf16[6]), "r"(tmem_load_1_bf16[7]), "r"(tmem_load_1_bf16[8]), "r"(tmem_load_1_bf16[9]), "r"(tmem_load_1_bf16[10]), "r"(tmem_load_1_bf16[11]), "r"(tmem_load_1_bf16[12]), "r"(tmem_load_1_bf16[13]), "r"(tmem_load_1_bf16[14]), "r"(tmem_load_1_bf16[15]));
-                        float state_scale[16];
+                        alignas(8) float state_scale[16];
                         #pragma unroll
                         for (int state_half = 0; state_half < 2; state_half++) {
                             #pragma unroll
@@ -753,8 +753,8 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         tmem_st_x32_f32(state_addr, tmem_load);
                     }
                     int state_tail_addr = taddr + 64 + (unsigned int)tmem_row_base + 96;
-                    float state_tail_frag[32];
-                    unsigned int state_tail_packed[16];
+                    alignas(8) float state_tail_frag[32];
+                    alignas(8) unsigned int state_tail_packed[16];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -775,7 +775,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         asm volatile("tcgen05.fence::before_thread_sync;");
                         mbarrier_arrive(state_inp_ready_addr + ((int)((unsigned int)(bin_chunk_base + chunk_idx) % 5)) * 8);
                     }
-                    float state_tail_scale[16];
+                    alignas(8) float state_tail_scale[16];
                     #pragma unroll
                     for (int state_half_1 = 0; state_half_1 < 2; state_half_1++) {
                         #pragma unroll
@@ -796,12 +796,12 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                     int _stage_v_full = (int)((unsigned int)(bin_chunk_base + chunk_idx) % 5);
                     int _parity_v_full = (int)((unsigned int)(bin_chunk_base + chunk_idx) / 5 % 2);
                     mbarrier_wait(v_full_addr + (_stage_v_full) * 8, _parity_v_full);
-                    unsigned int v_prefetch_bits[8];
+                    alignas(8) unsigned int v_prefetch_bits[8];
                     int _stage_old_out_ready = (int)((unsigned int)(bin_chunk_base + chunk_idx) % 5);
                     int _parity_old_out_ready = (int)((unsigned int)(bin_chunk_base + chunk_idx) / 5 % 2);
                     mbarrier_wait(old_out_ready_addr + (_stage_old_out_ready) * 8, _parity_old_out_ready);
                     asm volatile("tcgen05.fence::after_thread_sync;");
-                    float prediction[32];
+                    alignas(8) float prediction[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -813,11 +813,11 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                     for (int _ls = 0; _ls < 16; _ls++)
                         mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>(prediction)[_ls], _scale2_1);
                     long long chunk_global_e = cu_chunk_offsets[seq_idx] + (long long)chunk_global_local;
-                    long long tape_ex_base = ((chunk_global_e * (long long)num_heads + (long long)head_idx) * 128 + (long long)state_row) * 32;
+                    long long tape_ex_base = ((chunk_global_e * (long long)num_heads + (long long)head_idx) * 128ll + (long long)state_row) * 32ll;
                     #pragma unroll
                     for (int residual_half = 0; residual_half < 2; residual_half++) {
-                        float residual_v[16];
-                        float residual_beta[16];
+                        alignas(8) float residual_v[16];
+                        alignas(8) float residual_beta[16];
                         #pragma unroll
                         for (int residual_col = 0; residual_col < 16; residual_col++) {
                             int token_col = residual_half * 16 + residual_col;
@@ -829,7 +829,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         for (int _ls = 0; _ls < 8; _ls++)
                             sub_f32x2_inplace(&reinterpret_cast<float2*>(residual_v)[_ls], reinterpret_cast<const float2*>((prediction + residual_half * 16))[_ls]);
                         if (STORE_BACKWARD_TAPE != 0 && STORE_E_TAPE != 0 && owned_chunk != 0) {
-                            unsigned int _packed_7[4];
+                            alignas(8) unsigned int _packed_7[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 1; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(residual_v[_lp*2 + 0], residual_v[_lp*2+1 + 0]));
@@ -851,7 +851,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                 _packed_7[_lp + 3] = *(uint32_t*)&_bf2;
                             }
                             reinterpret_cast<int4*>(tape_e + (tape_ex_base + (long long)(residual_half * 16)))[0] = reinterpret_cast<int4*>(_packed_7)[0];
-                            unsigned int _packed_8[4];
+                            alignas(8) unsigned int _packed_8[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 1; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(residual_v[_lp*2 + 8], residual_v[_lp*2+1 + 8]));
@@ -872,13 +872,13 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(residual_v[_lp*2 + 14], residual_v[_lp*2+1 + 14]));
                                 _packed_8[_lp + 3] = *(uint32_t*)&_bf2;
                             }
-                            reinterpret_cast<int4*>(tape_e + (tape_ex_base + (long long)(residual_half * 16) + 8))[0] = reinterpret_cast<int4*>(_packed_8)[0];
+                            reinterpret_cast<int4*>(tape_e + (tape_ex_base + (long long)(residual_half * 16) + 8ll))[0] = reinterpret_cast<int4*>(_packed_8)[0];
                         }
                         #pragma unroll
                         for (int _ls = 0; _ls < 8; _ls++)
                             mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>(residual_v)[_ls], reinterpret_cast<const float2*>(residual_beta)[_ls]);
                         if (STORE_BACKWARD_TAPE != 0 && owned_chunk != 0) {
-                            unsigned int _packed_9[4];
+                            alignas(8) unsigned int _packed_9[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 1; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(residual_v[_lp*2 + 0], residual_v[_lp*2+1 + 0]));
@@ -900,7 +900,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                 _packed_9[_lp + 3] = *(uint32_t*)&_bf2;
                             }
                             reinterpret_cast<int4*>(tape_x + (tape_ex_base + (long long)(residual_half * 16)))[0] = reinterpret_cast<int4*>(_packed_9)[0];
-                            unsigned int _packed_10[4];
+                            alignas(8) unsigned int _packed_10[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 1; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(residual_v[_lp*2 + 8], residual_v[_lp*2+1 + 8]));
@@ -921,9 +921,9 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(residual_v[_lp*2 + 14], residual_v[_lp*2+1 + 14]));
                                 _packed_10[_lp + 3] = *(uint32_t*)&_bf2;
                             }
-                            reinterpret_cast<int4*>(tape_x + (tape_ex_base + (long long)(residual_half * 16) + 8))[0] = reinterpret_cast<int4*>(_packed_10)[0];
+                            reinterpret_cast<int4*>(tape_x + (tape_ex_base + (long long)(residual_half * 16) + 8ll))[0] = reinterpret_cast<int4*>(_packed_10)[0];
                         }
-                        unsigned int residual_v_bf16[8];
+                        alignas(8) unsigned int residual_v_bf16[8];
                         #pragma unroll
                         for (int _lp = 0; _lp < 8; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(residual_v[_lp*2 + 0], residual_v[_lp*2+1 + 0]));
@@ -932,6 +932,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         tmem_st_x8_u32(taddr + 224 + (unsigned int)tmem_row_base + (unsigned int)(residual_half * 8), (const uint32_t*)residual_v_bf16);
                     }
                     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     asm volatile("tcgen05.fence::before_thread_sync;");
                     mbarrier_arrive(v_free_addr + ((int)((unsigned int)(bin_chunk_base + chunk_idx) % 5)) * 8);
                     if (elect_sync()) {
@@ -941,7 +942,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                     int _parity_u2_acc_ready = (int)((unsigned int)(bin_chunk_base + chunk_idx) / 5 % 2);
                     mbarrier_wait(u2_acc_ready_addr + (_stage_u2_acc_ready) * 8, _parity_u2_acc_ready);
                     asm volatile("tcgen05.fence::after_thread_sync;");
-                    float tmem_load_1[32];
+                    alignas(8) float tmem_load_1[32];
                     asm volatile(
                         "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                         " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -950,10 +951,10 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
                     if (STORE_BACKWARD_TAPE != 0 && owned_chunk != 0) {
                         long long chunk_global_r = cu_chunk_offsets[seq_idx] + (long long)chunk_global_local;
-                        long long tape_r_base = ((chunk_global_r * (long long)num_heads + (long long)head_idx) * 128 + (long long)state_row) * 32;
+                        long long tape_r_base = ((chunk_global_r * (long long)num_heads + (long long)head_idx) * 128ll + (long long)state_row) * 32ll;
                         #pragma unroll
                         for (int tape_r_vec = 0; tape_r_vec < 4; tape_r_vec++) {
-                            unsigned int _packed_11[4];
+                            alignas(8) unsigned int _packed_11[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 1; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2((tmem_load_1 + tape_r_vec * 8)[_lp*2 + 0], (tmem_load_1 + tape_r_vec * 8)[_lp*2+1 + 0]));
@@ -977,7 +978,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             reinterpret_cast<int4*>(tape_r + (tape_r_base + (long long)(tape_r_vec * 8)))[0] = reinterpret_cast<int4*>(_packed_11)[0];
                         }
                     }
-                    unsigned int u2_packed[16];
+                    alignas(8) unsigned int u2_packed[16];
                     #pragma unroll
                     for (int _lp = 0; _lp < 16; _lp++) {
                         __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(tmem_load_1[_lp*2 + 0], tmem_load_1[_lp*2+1 + 0]));
@@ -1004,12 +1005,12 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                 mbarrier_wait(panel_free_addr, _phase_panel_free_0);
                 _phase_panel_free_0 ^= 1;
                 if (store_final_state != 0) {
-                    long long final_panel_base = state_base - (long long)state_row * 128;
+                    long long final_panel_base = state_base - (long long)state_row * 128ll;
                     int final_panel_row = state_row / 8;
                     int final_panel_col = state_row % 8 * 4;
                     #pragma unroll
                     for (int state_col_block_2 = 0; state_col_block_2 < 4; state_col_block_2++) {
-                        float tmem_load_2[32];
+                        alignas(8) float tmem_load_2[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1025,7 +1026,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"((smem_v18_addr_0 + (unsigned int)(state_row * 128 + 96 ^ (state_row * 128 + 96 >> 7 & 7) << 4))), "r"(__as_u32(tmem_load_2[24])), "r"(__as_u32(tmem_load_2[25])), "r"(__as_u32(tmem_load_2[26])), "r"(__as_u32(tmem_load_2[27])) : "memory");
                         asm volatile("st.shared.v4.b32 [%0], {%1,%2,%3,%4};" :: "r"((smem_v18_addr_0 + (unsigned int)(state_row * 128 + 112 ^ (state_row * 128 + 112 >> 7 & 7) << 4))), "r"(__as_u32(tmem_load_2[28])), "r"(__as_u32(tmem_load_2[29])), "r"(__as_u32(tmem_load_2[30])), "r"(__as_u32(tmem_load_2[31])) : "memory");
                         asm volatile("barrier.sync 9, 128;" ::: "memory");
-                        float final_words[32];
+                        alignas(8) float final_words[32];
                         #pragma unroll
                         for (int store_round = 0; store_round < 8; store_round++) {
                             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
@@ -1036,11 +1037,12 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         for (int store_round_1 = 0; store_round_1 < 8; store_round_1++) {
                             {
                                 float4 _v4 = make_float4(final_words[store_round_1 * 4 + 0], final_words[store_round_1 * 4 + 1], final_words[store_round_1 * 4 + 2], final_words[store_round_1 * 4 + 3]);
-                                *reinterpret_cast<float4*>((final_state_f32 + (final_panel_base + (long long)(final_panel_row + store_round_1 * 16) * 128 + (long long)(state_col_block_2 * 32) + (long long)final_panel_col)) + 0) = _v4;
+                                *reinterpret_cast<float4*>((final_state_f32 + (final_panel_base + (long long)(final_panel_row + store_round_1 * 16) * 128ll + (long long)(state_col_block_2 * 32) + (long long)final_panel_col)) + 0) = _v4;
                             }
                         }
                         asm volatile("barrier.sync 9, 128;" ::: "memory");
                     }
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 }
                 if (nts_pre != 0) {
                     nts_count += 1;
@@ -1087,7 +1089,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                 long long epilogue_checkpoint_row_start = 0;
                 long long epilogue_checkpoint_single_token = 0;
                 if (checkpoint_every_n_tokens != 0) {
-                    epilogue_checkpoint_row_start = reinterpret_cast<long long*>(checkpoint_cu_starts_addr)[seq_idx_1];
+                    epilogue_checkpoint_row_start = checkpoint_cu_starts[seq_idx_1];
                 }
                 int epilogue_chunks = num_chunks_0_1;
                 mbarrier_wait(initial_state_ready_addr, _phase_initial_state_ready_0);
@@ -1097,7 +1099,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                     int row_zero_outer = (int)(epilogue_checkpoint_row_start * (long long)num_heads + (long long)head_idx_1);
                     #pragma unroll
                     for (int row_zero_panel = 0; row_zero_panel < 4; row_zero_panel++) {
-                        float tmem_load_3[32];
+                        alignas(8) float tmem_load_3[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1115,7 +1117,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         }
                         asm volatile("tcgen05.fence::before_thread_sync;");
                         asm volatile("barrier.sync 8, 128;" ::: "memory");
-                        unsigned int tmem_load_6_bf16[16];
+                        alignas(8) unsigned int tmem_load_6_bf16[16];
                         #pragma unroll
                         for (int _lp = 0; _lp < 16; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(tmem_load_3[_lp*2 + 0], tmem_load_3[_lp*2+1 + 0]));
@@ -1150,13 +1152,13 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int _parity_final_ready_1 = (int)((unsigned int)(bin_chunk_base_1 + chunk_idx_1) / 5 % 2);
                         mbarrier_wait(final_ready_addr + (_stage_final_ready_1) * 8, _parity_final_ready_1);
                         asm volatile("tcgen05.fence::after_thread_sync;");
-                        float _tmem_load_4[16];
+                        alignas(8) float _tmem_load_4[16];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.16x256b.x4.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, [%16];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[0])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[1])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[2])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[3])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[4])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[5])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[6])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[7])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[8])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[9])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[10])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[11])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[12])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[13])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[14])), "=r"(*reinterpret_cast<uint32_t*>(&_tmem_load_4[15]))
                             : "r"(taddr + 192 + (unsigned int)tmem_row_base_1));
-                        float _tmem_load_5[16];
+                        alignas(8) float _tmem_load_5[16];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.16x256b.x4.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15}, [%16];"
@@ -1179,7 +1181,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int out_stage_addr = smem_out_addr + (unsigned int)(bin_chunk_base_1 + chunk_idx_1) % 2 * 8192;
                         #pragma unroll
                         for (int dim_half = 0; dim_half < 2; dim_half++) {
-                            unsigned int out_packed[8];
+                            alignas(8) unsigned int out_packed[8];
                             if (dim_half == 0) {
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 8; _lp++) {
@@ -1228,7 +1230,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             int snapshot_outer = (int)(snapshot_row_idx * (long long)num_heads + (long long)head_idx_1);
                             #pragma unroll
                             for (int snapshot_panel = 0; snapshot_panel < 4; snapshot_panel++) {
-                                float tmem_load_4[32];
+                                alignas(8) float tmem_load_4[32];
                                 asm volatile(
                                     "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                                     " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1246,7 +1248,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                 }
                                 asm volatile("tcgen05.fence::before_thread_sync;");
                                 asm volatile("barrier.sync 8, 128;" ::: "memory");
-                                unsigned int tmem_load_6_bf16_1[16];
+                                alignas(8) unsigned int tmem_load_6_bf16_1[16];
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 16; _lp++) {
                                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(tmem_load_4[_lp*2 + 0], tmem_load_4[_lp*2+1 + 0]));
@@ -1276,7 +1278,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int _parity_final_ready_2 = (int)((unsigned int)(bin_chunk_base_1 + chunk_idx_1) / 5 % 2);
                         mbarrier_wait(final_ready_addr + (_stage_final_ready_2) * 8, _parity_final_ready_2);
                         asm volatile("tcgen05.fence::after_thread_sync;");
-                        float _tmem_load_7[32];
+                        alignas(8) float _tmem_load_7[32];
                         asm volatile(
                             "tcgen05.ld.sync.aligned.32x32b.x32.b32"
                             " {%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, %16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, [%32];"
@@ -1294,7 +1296,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         for (int token_col_1 = 0; token_col_1 < 32; token_col_1++) {
                             long long out_token = bos_1 + (long long)(chunk_idx_1 * 32 + token_col_1);
                             if (out_token < eos_1) {
-                                long long out_idx = (out_token * (long long)num_heads + (long long)head_idx_1) * 128 + (long long)state_row_1;
+                                long long out_idx = (out_token * (long long)num_heads + (long long)head_idx_1) * 128ll + (long long)state_row_1;
                                 out[out_idx] = _tmem_load_7[token_col_1];
                             }
                         }
@@ -1353,13 +1355,13 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             int guard_task = seq_order[guard_pos + 1];
                             int guard_tseq = guard_task / num_heads;
                             int guard_head = guard_task - guard_tseq * num_heads;
-                            int guard_slot = reinterpret_cast<int*>(state_indices_addr)[guard_tseq];
+                            int guard_slot = state_indices[guard_tseq];
                             int guard_first = ((guard_begin) > (guard_pos - 5) ? (guard_begin) : (guard_pos - 5));
                             #pragma unroll 1
                             for (int guard_prev = guard_first; guard_prev < guard_pos + 1; guard_prev++) {
                                 int guard_ptask = seq_order[guard_prev];
                                 int guard_pseq = guard_ptask / num_heads;
-                                if (guard_ptask - guard_pseq * num_heads == guard_head && reinterpret_cast<int*>(state_indices_addr)[guard_pseq] == guard_slot) {
+                                if (guard_ptask - guard_pseq * num_heads == guard_head && state_indices[guard_pseq] == guard_slot) {
                                     guard_skip = 1;
                                 }
                             }
@@ -1369,7 +1371,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                     uint32_t _rank_in_mask_0 = (uint32_t)__popc(guard_mask & ((1u << (unsigned int)lane) - 1u));
                     unsigned int guard_k = guard_count + _rank_in_mask_0;
                     if (guard_on != 0 && guard_skip != 0 && guard_k < 1792) {
-                        atomicOr(&smem_nts_words[8 + (guard_k >> 5)], 1 << (guard_k & 31));
+                        atomicOr(&smem_nts_words[8 + (guard_k >> 5)], 1u << (guard_k & 31));
                     }
                     guard_count = guard_count + (unsigned int)(unsigned int)__popc(guard_mask);
                 }
@@ -1645,9 +1647,9 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                     if (chunk_is_full_1 != 0) {
                         if (prep_local_warp == 2 && lane < 32) {
                             float beta_logit = 0.0f;
-                            unsigned int beta_raw_pair[1];
+                            alignas(8) unsigned int beta_raw_pair[1];
                             asm volatile("ld.shared.b32 %0, [%1];" : "=r"(*reinterpret_cast<uint32_t*>(&beta_raw_pair[0])) : "r"(smem_beta_raw_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(lane * 16) + (unsigned int)(head_idx_3 % 8 / 2 * 4)));
-                            float _unpack_bf16_0[2];
+                            alignas(8) float _unpack_bf16_0[2];
                             #pragma unroll
                             for (int _pair = 0; _pair < 1; _pair++) {
                                 (&_unpack_bf16_0[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(beta_raw_pair[_pair]) << 16);
@@ -1682,9 +1684,9 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             int gate_load_row = gate_load_item / 16;
                             int gate_load_segment = gate_load_item % 16;
                             long long gate_load_token = bos_3 + (long long)(chunk_idx_2 * 32 + gate_load_row);
-                            long long gate_load_base = gate_load_token * g_token_stride + (long long)head_idx_3 * 128 + (long long)(gate_load_segment * 8);
-                            long long q_load_base = gate_load_token * q_stride_m3 + (long long)head_idx_3 * 128 + (long long)(gate_load_segment * 8);
-                            long long k_load_base = gate_load_token * k_stride_m3 + (long long)head_idx_3 * 128 + (long long)(gate_load_segment * 8);
+                            long long gate_load_base = gate_load_token * g_token_stride + (long long)head_idx_3 * 128ll + (long long)(gate_load_segment * 8);
+                            long long q_load_base = gate_load_token * q_stride_m3 + (long long)head_idx_3 * 128ll + (long long)(gate_load_segment * 8);
+                            long long k_load_base = gate_load_token * k_stride_m3 + (long long)head_idx_3 * 128ll + (long long)(gate_load_segment * 8);
                             asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
                                 :: "r"(smem_g_raw_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(gate_load_item * 16)), "l"(g + gate_load_base), "r"((gate_load_token < eos_3) ? 16 : 0));
                             int q_tail_addr = (smem_q_raw_prefetch_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(gate_load_segment * 8 / 64 * 4096 + gate_load_row * 128 + gate_load_segment * 8 % 64 * 2 ^ (gate_load_segment * 8 / 64 * 4096 + gate_load_row * 128 + gate_load_segment * 8 % 64 * 2 >> 7 & 7) << 4));
@@ -1765,7 +1767,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                 float gate_log0_1 = gate_log_pair_1.x;
                                 float gate_log1_1 = gate_log_pair_1.y;
                                 long long gate_token0 = bos_3 + (long long)(chunk_idx_2 * 32 + gate_row0_0_1);
-                                long long gate_token1 = gate_token0 + 1;
+                                long long gate_token1 = gate_token0 + 1ll;
                                 if (gate_token0 >= eos_3) {
                                     gate_log0_1 = 0.0f;
                                 }
@@ -1800,14 +1802,14 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int segment = work_item % 16;
                         long long token = bos_3 + (long long)(chunk_idx_2 * 32 + row);
                         int token_valid = ((token < eos_3) ? 1 : 0);
-                        long long gmem_base = (token * (long long)num_heads + (long long)head_idx_3) * 128 + (long long)(segment * 8);
-                        float q_raw_vec[8];
-                        float k_raw_vec[8];
-                        unsigned int packed[4];
+                        long long gmem_base = (token * (long long)num_heads + (long long)head_idx_3) * 128ll + (long long)(segment * 8);
+                        alignas(8) float q_raw_vec[8];
+                        alignas(8) float k_raw_vec[8];
+                        alignas(8) unsigned int packed[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&packed[0])), "=r"(*reinterpret_cast<uint32_t*>(&packed[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&packed[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&packed[(0) + 3]))
                             : "r"((smem_q_raw_prefetch_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(segment * 8 / 64 * 4096 + row * 128 + segment * 8 % 64 * 2 ^ (segment * 8 / 64 * 4096 + row * 128 + segment * 8 % 64 * 2 >> 7 & 7) << 4))));
-                        float unpack_bf16[8];
+                        alignas(8) float unpack_bf16[8];
                         #pragma unroll
                         for (int _pair = 0; _pair < 4; _pair++) {
                             (&unpack_bf16[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(packed[_pair]) << 16);
@@ -1817,11 +1819,11 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         for (int value_idx = 0; value_idx < 8; value_idx++) {
                             q_raw_vec[value_idx] = unpack_bf16[value_idx];
                         }
-                        unsigned int packed_0[4];
+                        alignas(8) unsigned int packed_0[4];
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&packed_0[0])), "=r"(*reinterpret_cast<uint32_t*>(&packed_0[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&packed_0[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&packed_0[(0) + 3]))
                             : "r"((smem_kd_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(segment * 8 / 64 * 4096 + row * 128 + segment * 8 % 64 * 2 ^ (segment * 8 / 64 * 4096 + row * 128 + segment * 8 % 64 * 2 >> 7 & 7) << 4))));
-                        float unpack_bf16_0[8];
+                        alignas(8) float unpack_bf16_0[8];
                         #pragma unroll
                         for (int _pair = 0; _pair < 4; _pair++) {
                             (&unpack_bf16_0[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(packed_0[_pair]) << 16);
@@ -1868,9 +1870,9 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         #pragma unroll
                         for (int _ls = 0; _ls < 4; _ls++)
                             mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>(k_raw_vec)[_ls], _scale2_16);
-                        float qd_vec[8];
-                        float kd_vec[8];
-                        float ki_vec[8];
+                        alignas(8) float qd_vec[8];
+                        alignas(8) float kd_vec[8];
+                        alignas(8) float ki_vec[8];
                         for (int elem_in_segment = 0; elem_in_segment < 8; elem_in_segment++) {
                             int col = segment * 8 + elem_in_segment;
                             float prefix = smem_gate_all[stage_f32 + row * 128 + col];
@@ -1886,7 +1888,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         #pragma unroll
                         for (int _ls = 0; _ls < 4; _ls++)
                             mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>(kd_vec)[_ls], reinterpret_cast<const float2*>(k_raw_vec)[_ls]);
-                        unsigned int packed_1[4];
+                        alignas(8) unsigned int packed_1[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(qd_vec[_lp*2 + 0], qd_vec[_lp*2+1 + 0]));
@@ -1896,7 +1898,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         for (int word = 0; word < 4; word++) {
                             asm volatile("st.shared.b32 [%0], %1;" :: "r"((smem_qd_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(segment * 8 / 64 * 4096 + row * 128 + segment * 8 % 64 * 2 ^ (segment * 8 / 64 * 4096 + row * 128 + segment * 8 % 64 * 2 >> 7 & 7) << 4)) + (unsigned int)(word * 4)), "r"(packed_1[word]));
                         }
-                        unsigned int packed_2[4];
+                        alignas(8) unsigned int packed_2[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(kd_vec[_lp*2 + 0], kd_vec[_lp*2+1 + 0]));
@@ -1906,7 +1908,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         for (int word_1 = 0; word_1 < 4; word_1++) {
                             asm volatile("st.shared.b32 [%0], %1;" :: "r"((smem_kd_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(segment * 8 / 64 * 4096 + row * 128 + segment * 8 % 64 * 2 ^ (segment * 8 / 64 * 4096 + row * 128 + segment * 8 % 64 * 2 >> 7 & 7) << 4)) + (unsigned int)(word_1 * 4)), "r"(packed_2[word_1]));
                         }
-                        unsigned int packed_3[4];
+                        alignas(8) unsigned int packed_3[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(ki_vec[_lp*2 + 0], ki_vec[_lp*2+1 + 0]));
@@ -1918,9 +1920,9 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         }
                     }
                     asm volatile("barrier.sync %0, 128;" :: "r"(10 + prep_instance) : "memory");
-                    unsigned int a_frag[4];
-                    unsigned int b_frag[4];
-                    float acc[8];
+                    alignas(8) unsigned int a_frag[4];
+                    alignas(8) unsigned int b_frag[4];
+                    alignas(8) float acc[8];
                     int pair_row_base = prep_local_warp / 2 * 16;
                     int pair_col_base = prep_local_warp % 2 * 16;
                     if (pair_row_base >= pair_col_base) {
@@ -2043,7 +2045,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         float beta1 = 0.0f;
                         beta0 = smem_prep_beta_all[stage_f32 + row0];
                         beta1 = smem_prep_beta_all[stage_f32 + row1];
-                        float seed[8];
+                        alignas(8) float seed[8];
                         seed[0] = 0.0f;
                         seed[1] = 0.0f;
                         seed[2] = 0.0f;
@@ -2076,7 +2078,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         if (row1 > col0 + 9) {
                             seed[7] = acc[7] * beta1;
                         }
-                        unsigned int seed_packed[4];
+                        alignas(8) unsigned int seed_packed[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(seed[_lp*2 + 0], seed[_lp*2+1 + 0]));
@@ -2104,7 +2106,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int row0_1 = lane / 4;
                         int row1_1 = row0_1 + 8;
                         int col0_1 = 16 + lane % 4 * 2;
-                        float mqk[8];
+                        alignas(8) float mqk[8];
                         mqk[0] = 0.0f;
                         mqk[1] = 0.0f;
                         mqk[2] = 0.0f;
@@ -2137,7 +2139,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         if (row1_1 >= col0_1 + 9) {
                             mqk[7] = acc[7];
                         }
-                        unsigned int mqk_packed[4];
+                        alignas(8) unsigned int mqk_packed[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(mqk[_lp*2 + 0], mqk[_lp*2+1 + 0]));
@@ -2267,7 +2269,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int row0_0 = 16 + lane / 4;
                         int row1_0 = row0_0 + 8;
                         int col0_0 = lane % 4 * 2;
-                        float mqk_0[8];
+                        alignas(8) float mqk_0[8];
                         mqk_0[0] = 0.0f;
                         mqk_0[1] = 0.0f;
                         mqk_0[2] = 0.0f;
@@ -2300,7 +2302,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         if (row1_0 >= col0_0 + 9) {
                             mqk_0[7] = acc[7];
                         }
-                        unsigned int mqk_packed_0[4];
+                        alignas(8) unsigned int mqk_packed_0[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(mqk_0[_lp*2 + 0], mqk_0[_lp*2+1 + 0]));
@@ -2430,7 +2432,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int row0_1_1 = 16 + lane / 4;
                         int row1_1_1 = row0_1_1 + 8;
                         int col0_1_1 = 16 + lane % 4 * 2;
-                        float mqk_1[8];
+                        alignas(8) float mqk_1[8];
                         mqk_1[0] = 0.0f;
                         mqk_1[1] = 0.0f;
                         mqk_1[2] = 0.0f;
@@ -2463,7 +2465,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         if (row1_1_1 >= col0_1_1 + 9) {
                             mqk_1[7] = acc[7];
                         }
-                        unsigned int mqk_packed_1[4];
+                        alignas(8) unsigned int mqk_packed_1[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(mqk_1[_lp*2 + 0], mqk_1[_lp*2+1 + 0]));
@@ -2594,7 +2596,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int row0_2 = lane / 4;
                         int row1_2 = row0_2 + 8;
                         int col0_2 = lane % 4 * 2;
-                        float mqk_2[8];
+                        alignas(8) float mqk_2[8];
                         mqk_2[0] = 0.0f;
                         mqk_2[1] = 0.0f;
                         mqk_2[2] = 0.0f;
@@ -2627,7 +2629,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         if (row1_2 >= col0_2 + 9) {
                             mqk_2[7] = acc[7];
                         }
-                        unsigned int mqk_packed_2[4];
+                        alignas(8) unsigned int mqk_packed_2[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(mqk_2[_lp*2 + 0], mqk_2[_lp*2+1 + 0]));
@@ -2653,7 +2655,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                     if (prep_local_warp >= 2) {
                         int stage_f32_0 = (unsigned int)prep_ordinal % 5 * 10496;
                         float restore_scale = smem_restore_factor_all[stage_f32_0 + 128];
-                        float restore_factor[8];
+                        alignas(8) float restore_factor[8];
                         int restore_segment = lane & 15;
                         #pragma unroll
                         for (int restore_elem = 0; restore_elem < 8; restore_elem++) {
@@ -2663,15 +2665,15 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         #pragma unroll 1
                         for (int restore_pass = 0; restore_pass < 6; restore_pass++) {
                             int restore_row = 8 + (prep_local_warp - 2) * 12 + restore_pass * 2 + (lane >> 4);
-                            float restore_kr_values[8];
-                            float restore_qd_values[8];
-                            float restore_kd_values[8];
-                            float restore_ki_values[8];
-                            unsigned int packed_4[4];
+                            alignas(8) float restore_kr_values[8];
+                            alignas(8) float restore_qd_values[8];
+                            alignas(8) float restore_kd_values[8];
+                            alignas(8) float restore_ki_values[8];
+                            alignas(8) unsigned int packed_4[4];
                             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                 : "=r"(*reinterpret_cast<uint32_t*>(&packed_4[0])), "=r"(*reinterpret_cast<uint32_t*>(&packed_4[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&packed_4[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&packed_4[(0) + 3]))
                                 : "r"((smem_qd_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(restore_segment * 8 / 64 * 4096 + restore_row * 128 + restore_segment * 8 % 64 * 2 ^ (restore_segment * 8 / 64 * 4096 + restore_row * 128 + restore_segment * 8 % 64 * 2 >> 7 & 7) << 4))));
-                            float unpack_bf16_1[8];
+                            alignas(8) float unpack_bf16_1[8];
                             #pragma unroll
                             for (int _pair = 0; _pair < 4; _pair++) {
                                 (&unpack_bf16_1[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(packed_4[_pair]) << 16);
@@ -2681,11 +2683,11 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             for (int value_idx_2 = 0; value_idx_2 < 8; value_idx_2++) {
                                 restore_qd_values[value_idx_2] = unpack_bf16_1[value_idx_2];
                             }
-                            unsigned int packed_4_1[4];
+                            alignas(8) unsigned int packed_4_1[4];
                             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                 : "=r"(*reinterpret_cast<uint32_t*>(&packed_4_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&packed_4_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&packed_4_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&packed_4_1[(0) + 3]))
                                 : "r"((smem_ki_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(restore_segment * 8 / 64 * 4096 + restore_row * 128 + restore_segment * 8 % 64 * 2 ^ (restore_segment * 8 / 64 * 4096 + restore_row * 128 + restore_segment * 8 % 64 * 2 >> 7 & 7) << 4))));
-                            float unpack_bf16_1_1[8];
+                            alignas(8) float unpack_bf16_1_1[8];
                             #pragma unroll
                             for (int _pair = 0; _pair < 4; _pair++) {
                                 (&unpack_bf16_1_1[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(packed_4_1[_pair]) << 16);
@@ -2696,11 +2698,11 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                 restore_ki_values[value_idx_3] = unpack_bf16_1_1[value_idx_3];
                             }
                             if (STORE_BACKWARD_TAPE != 0 && owned_chunk_1 != 0) {
-                                unsigned int packed_5[4];
+                                alignas(8) unsigned int packed_5[4];
                                 asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                     : "=r"(*reinterpret_cast<uint32_t*>(&packed_5[0])), "=r"(*reinterpret_cast<uint32_t*>(&packed_5[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&packed_5[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&packed_5[(0) + 3]))
                                     : "r"((smem_kd_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(restore_segment * 8 / 64 * 4096 + restore_row * 128 + restore_segment * 8 % 64 * 2 ^ (restore_segment * 8 / 64 * 4096 + restore_row * 128 + restore_segment * 8 % 64 * 2 >> 7 & 7) << 4))));
-                                float unpack_bf16_2[8];
+                                alignas(8) float unpack_bf16_2[8];
                                 #pragma unroll
                                 for (int _pair = 0; _pair < 4; _pair++) {
                                     (&unpack_bf16_2[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(packed_5[_pair]) << 16);
@@ -2710,8 +2712,8 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                 for (int value_idx_4 = 0; value_idx_4 < 8; value_idx_4++) {
                                     restore_kd_values[value_idx_4] = unpack_bf16_2[value_idx_4];
                                 }
-                                long long tape_scaled_index = tape_scaled_base + (long long)restore_row * 128 + (long long)(restore_segment * 8);
-                                unsigned int packed_6[4];
+                                long long tape_scaled_index = tape_scaled_base + (long long)restore_row * 128ll + (long long)(restore_segment * 8);
+                                alignas(8) unsigned int packed_6[4];
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 1; _lp++) {
                                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(restore_qd_values[_lp*2 + 0], restore_qd_values[_lp*2+1 + 0]));
@@ -2733,7 +2735,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                     packed_6[_lp + 3] = *(uint32_t*)&_bf2;
                                 }
                                 reinterpret_cast<int4*>(tape_qd + tape_scaled_index)[0] = reinterpret_cast<int4*>(packed_6)[0];
-                                unsigned int packed_1_1[4];
+                                alignas(8) unsigned int packed_1_1[4];
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 1; _lp++) {
                                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(restore_kd_values[_lp*2 + 0], restore_kd_values[_lp*2+1 + 0]));
@@ -2761,7 +2763,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             for (int _ls = 0; _ls < 4; _ls++)
                                 mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>(restore_qd_values)[_ls], _scale2_23);
                             {
-                                unsigned int packed_7[4];
+                                alignas(8) unsigned int packed_7[4];
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 4; _lp++) {
                                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(restore_qd_values[_lp*2 + 0], restore_qd_values[_lp*2+1 + 0]));
@@ -2776,7 +2778,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             for (int restore_elem_1 = 0; restore_elem_1 < 8; restore_elem_1++) {
                                 restore_kr_values[restore_elem_1] = restore_ki_values[restore_elem_1] * restore_factor[restore_elem_1];
                             }
-                            unsigned int packed_8[4];
+                            alignas(8) unsigned int packed_8[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(restore_kr_values[_lp*2 + 0], restore_kr_values[_lp*2+1 + 0]));
@@ -2790,7 +2792,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                     } else if (prep_local_warp == 1) {
                         int stage_f32_0_1 = (unsigned int)prep_ordinal % 5 * 10496;
                         float restore_scale_1 = smem_restore_factor_all[stage_f32_0_1 + 128];
-                        float restore_factor_1[8];
+                        alignas(8) float restore_factor_1[8];
                         int restore_segment_1 = lane & 15;
                         #pragma unroll
                         for (int restore_elem_2 = 0; restore_elem_2 < 8; restore_elem_2++) {
@@ -2800,15 +2802,15 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         #pragma unroll 1
                         for (int restore_pass_1 = 0; restore_pass_1 < 4; restore_pass_1++) {
                             int restore_row_1 = restore_pass_1 * 2 + (lane >> 4);
-                            float restore_kr_values_1[8];
-                            float restore_qd_values_1[8];
-                            float restore_kd_values_1[8];
-                            float restore_ki_values_1[8];
-                            unsigned int packed_9[4];
+                            alignas(8) float restore_kr_values_1[8];
+                            alignas(8) float restore_qd_values_1[8];
+                            alignas(8) float restore_kd_values_1[8];
+                            alignas(8) float restore_ki_values_1[8];
+                            alignas(8) unsigned int packed_9[4];
                             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                 : "=r"(*reinterpret_cast<uint32_t*>(&packed_9[0])), "=r"(*reinterpret_cast<uint32_t*>(&packed_9[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&packed_9[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&packed_9[(0) + 3]))
                                 : "r"((smem_qd_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(restore_segment_1 * 8 / 64 * 4096 + restore_row_1 * 128 + restore_segment_1 * 8 % 64 * 2 ^ (restore_segment_1 * 8 / 64 * 4096 + restore_row_1 * 128 + restore_segment_1 * 8 % 64 * 2 >> 7 & 7) << 4))));
-                            float unpack_bf16_3[8];
+                            alignas(8) float unpack_bf16_3[8];
                             #pragma unroll
                             for (int _pair = 0; _pair < 4; _pair++) {
                                 (&unpack_bf16_3[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(packed_9[_pair]) << 16);
@@ -2818,11 +2820,11 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             for (int value_idx_5 = 0; value_idx_5 < 8; value_idx_5++) {
                                 restore_qd_values_1[value_idx_5] = unpack_bf16_3[value_idx_5];
                             }
-                            unsigned int packed_9_1[4];
+                            alignas(8) unsigned int packed_9_1[4];
                             asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                 : "=r"(*reinterpret_cast<uint32_t*>(&packed_9_1[0])), "=r"(*reinterpret_cast<uint32_t*>(&packed_9_1[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&packed_9_1[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&packed_9_1[(0) + 3]))
                                 : "r"((smem_ki_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(restore_segment_1 * 8 / 64 * 4096 + restore_row_1 * 128 + restore_segment_1 * 8 % 64 * 2 ^ (restore_segment_1 * 8 / 64 * 4096 + restore_row_1 * 128 + restore_segment_1 * 8 % 64 * 2 >> 7 & 7) << 4))));
-                            float unpack_bf16_3_1[8];
+                            alignas(8) float unpack_bf16_3_1[8];
                             #pragma unroll
                             for (int _pair = 0; _pair < 4; _pair++) {
                                 (&unpack_bf16_3_1[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(packed_9_1[_pair]) << 16);
@@ -2833,11 +2835,11 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                 restore_ki_values_1[value_idx_6] = unpack_bf16_3_1[value_idx_6];
                             }
                             if (STORE_BACKWARD_TAPE != 0 && owned_chunk_1 != 0) {
-                                unsigned int packed_10[4];
+                                alignas(8) unsigned int packed_10[4];
                                 asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                                     : "=r"(*reinterpret_cast<uint32_t*>(&packed_10[0])), "=r"(*reinterpret_cast<uint32_t*>(&packed_10[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&packed_10[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&packed_10[(0) + 3]))
                                     : "r"((smem_kd_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)(restore_segment_1 * 8 / 64 * 4096 + restore_row_1 * 128 + restore_segment_1 * 8 % 64 * 2 ^ (restore_segment_1 * 8 / 64 * 4096 + restore_row_1 * 128 + restore_segment_1 * 8 % 64 * 2 >> 7 & 7) << 4))));
-                                float unpack_bf16_4[8];
+                                alignas(8) float unpack_bf16_4[8];
                                 #pragma unroll
                                 for (int _pair = 0; _pair < 4; _pair++) {
                                     (&unpack_bf16_4[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(packed_10[_pair]) << 16);
@@ -2847,8 +2849,8 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                 for (int value_idx_7 = 0; value_idx_7 < 8; value_idx_7++) {
                                     restore_kd_values_1[value_idx_7] = unpack_bf16_4[value_idx_7];
                                 }
-                                long long tape_scaled_index_1 = tape_scaled_base + (long long)restore_row_1 * 128 + (long long)(restore_segment_1 * 8);
-                                unsigned int packed_11[4];
+                                long long tape_scaled_index_1 = tape_scaled_base + (long long)restore_row_1 * 128ll + (long long)(restore_segment_1 * 8);
+                                alignas(8) unsigned int packed_11[4];
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 1; _lp++) {
                                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(restore_qd_values_1[_lp*2 + 0], restore_qd_values_1[_lp*2+1 + 0]));
@@ -2870,7 +2872,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                     packed_11[_lp + 3] = *(uint32_t*)&_bf2;
                                 }
                                 reinterpret_cast<int4*>(tape_qd + tape_scaled_index_1)[0] = reinterpret_cast<int4*>(packed_11)[0];
-                                unsigned int packed_1_2[4];
+                                alignas(8) unsigned int packed_1_2[4];
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 1; _lp++) {
                                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(restore_kd_values_1[_lp*2 + 0], restore_kd_values_1[_lp*2+1 + 0]));
@@ -2898,7 +2900,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             for (int _ls = 0; _ls < 4; _ls++)
                                 mul_f32x2_noftz_inplace(&reinterpret_cast<float2*>(restore_qd_values_1)[_ls], _scale2_24);
                             {
-                                unsigned int packed_12[4];
+                                alignas(8) unsigned int packed_12[4];
                                 #pragma unroll
                                 for (int _lp = 0; _lp < 4; _lp++) {
                                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(restore_qd_values_1[_lp*2 + 0], restore_qd_values_1[_lp*2+1 + 0]));
@@ -2913,7 +2915,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             for (int restore_elem_3 = 0; restore_elem_3 < 8; restore_elem_3++) {
                                 restore_kr_values_1[restore_elem_3] = restore_ki_values_1[restore_elem_3] * restore_factor_1[restore_elem_3];
                             }
-                            unsigned int packed_13[4];
+                            alignas(8) unsigned int packed_13[4];
                             #pragma unroll
                             for (int _lp = 0; _lp < 4; _lp++) {
                                 __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(restore_kr_values_1[_lp*2 + 0], restore_kr_values_1[_lp*2+1 + 0]));
@@ -2929,14 +2931,14 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int inverse_row = lane;
                         int diag_block = inverse_row / 8;
                         int lane_in_diag = lane & 7;
-                        float inv_row[8];
-                        unsigned int packed_14[4];
+                        alignas(8) float inv_row[8];
+                        alignas(8) unsigned int packed_14[4];
                         int byte_off_1 = (int)((unsigned int)prep_ordinal % 5) * 41984 + inverse_row * 128 + diag_block * 8 * 2;
                         int swizzled_off_1 = byte_off_1 ^ (byte_off_1 >> 7 & 7) << 4;
                         asm volatile("ld.shared.v4.b32 {%0,%1,%2,%3}, [%4];"
                             : "=r"(*reinterpret_cast<uint32_t*>(&packed_14[0])), "=r"(*reinterpret_cast<uint32_t*>(&packed_14[(0) + 1])), "=r"(*reinterpret_cast<uint32_t*>(&packed_14[(0) + 2])), "=r"(*reinterpret_cast<uint32_t*>(&packed_14[(0) + 3]))
                             : "r"(smem_inv_work_addr + (unsigned int)swizzled_off_1));
-                        float unpack_bf16_5[8];
+                        alignas(8) float unpack_bf16_5[8];
                         #pragma unroll
                         for (int _pair = 0; _pair < 4; _pair++) {
                             (&unpack_bf16_5[_pair * 2])[0] = __uint_as_float(static_cast<uint32_t>(packed_14[_pair]) << 16);
@@ -2968,7 +2970,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                                 inv_row[src_row] = row_scale;
                             }
                         }
-                        unsigned int packed_0_1[4];
+                        alignas(8) unsigned int packed_0_1[4];
                         #pragma unroll
                         for (int _lp = 0; _lp < 4; _lp++) {
                             __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(inv_row[_lp*2 + 0], inv_row[_lp*2+1 + 0]));
@@ -2999,13 +3001,13 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int byte_off_2_1 = (int)((unsigned int)prep_ordinal % 5) * 41984 + (prep_local_warp * 16 + lane_row) * 128 + prep_local_warp * 16 * 2;
                         int swizzled_off_2_1 = byte_off_2_1 ^ (byte_off_2_1 >> 7 & 7) << 4;
                         int a_addr = smem_inv_work_addr + (unsigned int)swizzled_off_2_1;
-                        unsigned int d_frag[2];
-                        unsigned int c_frag[1];
-                        float dc_acc[4];
-                        unsigned int dc_bf16[2];
-                        unsigned int inv_a_frag[1];
-                        float o_acc[4];
-                        unsigned int o_bf16[2];
+                        alignas(8) unsigned int d_frag[2];
+                        alignas(8) unsigned int c_frag[1];
+                        alignas(8) float dc_acc[4];
+                        alignas(8) unsigned int dc_bf16[2];
+                        alignas(8) unsigned int inv_a_frag[1];
+                        alignas(8) float o_acc[4];
+                        alignas(8) unsigned int o_bf16[2];
                         asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n"
                             : "=r"(d_frag[0])
                             : "r"(d_addr)
@@ -3068,14 +3070,14 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int byte_off_5 = (int)((unsigned int)prep_ordinal % 5) * 41984 + lane_row_1 * 128 + lane_col * 2;
                         int swizzled_off_5 = byte_off_5 ^ (byte_off_5 >> 7 & 7) << 4;
                         int a_addr_1 = smem_inv_work_addr + (unsigned int)swizzled_off_5;
-                        unsigned int d32_frag[4];
-                        unsigned int c32_frag[4];
-                        float dc32_acc[8];
-                        unsigned int dc32_bf16[4];
-                        unsigned int a32_frag[4];
-                        float o32_acc[8];
-                        unsigned int o32_bf16[4];
-                        unsigned int zero32_bf16[4];
+                        alignas(8) unsigned int d32_frag[4];
+                        alignas(8) unsigned int c32_frag[4];
+                        alignas(8) float dc32_acc[8];
+                        alignas(8) unsigned int dc32_bf16[4];
+                        alignas(8) unsigned int a32_frag[4];
+                        alignas(8) float o32_acc[8];
+                        alignas(8) unsigned int o32_bf16[4];
+                        alignas(8) unsigned int zero32_bf16[4];
                         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                             : "=r"(d32_frag[0]), "=r"(d32_frag[1]), "=r"(d32_frag[2]), "=r"(d32_frag[3])
                             : "r"(d_addr_1)
@@ -3157,7 +3159,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             int segment_1 = v_item % 16;
                             long long token_1 = bos_3 + (long long)(chunk_idx_2 * 32 + row_1);
                             int token_valid_1 = ((token_1 < eos_3) ? 1 : 0);
-                            long long v_src = token_1 * v_stride_m3 + (long long)head_idx_3 * 128 + (long long)(segment_1 * 8);
+                            long long v_src = token_1 * v_stride_m3 + (long long)head_idx_3 * 128ll + (long long)(segment_1 * 8);
                             int v_dst = smem_v_addr + (unsigned int)prep_ordinal % 5 * 41984 + (unsigned int)((row_1 * 128 + segment_1 * 8) * 2);
                             asm volatile("cp.async.cg.shared::cta.global [%0], [%1], 16, %2;"
                                 :: "r"(v_dst), "l"(v + v_src), "r"((token_valid_1 != 0) ? 16 : 0));
@@ -3181,9 +3183,9 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int ahead_seq_idx = ahead_task_idx / num_heads;
                         int ahead_state_slot = ahead_seq_idx;
                         if (use_state_indices != 0) {
-                            ahead_state_slot = reinterpret_cast<int*>(state_indices_addr)[ahead_seq_idx];
+                            ahead_state_slot = state_indices[ahead_seq_idx];
                         }
-                        long long ahead_initial_state = (long long)ahead_state_slot * state_slot_stride + (long long)(ahead_task_idx % num_heads) * 128 * 128;
+                        long long ahead_initial_state = (long long)ahead_state_slot * state_slot_stride + (long long)(ahead_task_idx % num_heads) * 128ll * 128ll;
                         #pragma unroll
                         for (int state_quarter = 0; state_quarter < 4; state_quarter++) {
                             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(initial_state_f32 + (ahead_initial_state + (long long)(state_quarter * 4096))), "r"((uint32_t)(16384)) : "memory");
@@ -3197,7 +3199,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                         int nts_head = nts_task - nts_seq * num_heads;
                         int nts_slot = nts_seq;
                         if (use_state_indices != 0) {
-                            nts_slot = reinterpret_cast<int*>(state_indices_addr)[nts_seq];
+                            nts_slot = state_indices[nts_seq];
                         }
                         mbarrier_wait(nts_guard_ready_addr, 0);
                         unsigned int nts_skip = 1;
@@ -3205,7 +3207,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             nts_skip = smem_nts_words[8 + ((unsigned int)nts_load >> 5)] >> ((unsigned int)nts_load & 31) & 1;
                         }
                         int nts_tid = task_prep_local_warp * 32 + lane;
-                        long long nts_src = (long long)nts_slot * state_slot_stride + ((long long)nts_head * 128 + (long long)nts_tid) * 128;
+                        long long nts_src = (long long)nts_slot * state_slot_stride + ((long long)nts_head * 128ll + (long long)nts_tid) * 128ll;
                         int _stage_nts_free = (int)((unsigned int)nts_load % 2);
                         int _parity_nts_free = (int)((unsigned int)nts_load / 2 % 2) ^ 1;
                         mbarrier_wait(nts_free_addr + (_stage_nts_free) * 8, _parity_nts_free);
@@ -3213,7 +3215,7 @@ kernel_cake_kda_prefill_e9905516380b49c87387(__nv_bfloat16* __restrict__ q, cons
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             #pragma unroll 1
                             for (int nts_c = 0; nts_c < 4; nts_c++) {
-                                float nts_v[32];
+                                alignas(8) float nts_v[32];
                                 #pragma unroll
                                 for (int nts_q = 0; nts_q < 4; nts_q++) {
                                     {

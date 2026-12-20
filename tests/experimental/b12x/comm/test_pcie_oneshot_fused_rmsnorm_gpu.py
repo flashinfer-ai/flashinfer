@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import socket
 import time
 from datetime import timedelta
 
@@ -22,6 +21,7 @@ from b12x.comm.pcie.pcie_oneshot import (
     PCIeOneshotAllReducePool,
     _CuTeOneshotBackend,
 )
+from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 
 
 pytestmark = pytest.mark.skipif(
@@ -32,12 +32,6 @@ pytestmark = pytest.mark.skipif(
     ),
 )
 TEST_TIMEOUT_SECONDS = float(os.getenv("B12X_PCIE_ONESHOT_RMS_TIMEOUT_SECONDS", "300"))
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _reference(
@@ -453,12 +447,12 @@ def _run_tp8_graph_mode_transition(
             _assert_close(residual, expected_residual, dtype)
 
 
-def _worker(rank: int, world_size: int, port: int) -> None:
+def _worker(rank: int, world_size: int, init_method: str) -> None:
     torch.cuda.set_device(rank)
     device = torch.device(f"cuda:{rank}")
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         timeout=timedelta(seconds=TEST_TIMEOUT_SECONDS),
@@ -500,27 +494,9 @@ def test_pcie_oneshot_fused_add_rms_norm_eager_and_graph() -> None:
         pytest.skip(
             f"need {world_size} CUDA devices, found {torch.cuda.device_count()}"
         )
-    context = mp.spawn(
-        _worker,
-        args=(world_size, _free_port()),
-        nprocs=world_size,
-        join=False,
-    )
-    deadline = time.monotonic() + TEST_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
-        remaining = deadline - time.monotonic()
-        if context.join(timeout=min(1.0, remaining), grace_period=5):
-            return
-    for process in context.processes:
-        if process.is_alive():
-            process.terminate()
-    for process in context.processes:
-        process.join(timeout=5)
-    for process in context.processes:
-        if process.is_alive():
-            process.kill()
-        process.join()
-    pytest.fail(
-        "PCIe oneshot fused RMSNorm test exceeded "
-        f"{TEST_TIMEOUT_SECONDS:.0f}s; probable collective deadlock"
-    )
+    with file_rendezvous() as init_method:
+        run_processes(
+            _worker,
+            [(rank, world_size, init_method) for rank in range(world_size)],
+            timeout=TEST_TIMEOUT_SECONDS,
+        )

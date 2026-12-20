@@ -22,6 +22,7 @@ synchronization in between, eagerly and under CUDA Graph replay.
 from __future__ import annotations
 
 import ctypes
+import sys
 from dataclasses import replace
 
 import pytest
@@ -284,7 +285,7 @@ def _graph_edges(graph_handle: int) -> list[tuple[int, int, int]]:
     issue #1804), so the edge types they report are whatever that memory holds
     by then; the ctypes call keeps the test independent of the bindings' version.
     """
-    driver = ctypes.CDLL("libcuda.so.1")
+    driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
     get_edges = driver.cuGraphGetEdges_v2
     get_edges.restype = ctypes.c_int
     get_edges.argtypes = (

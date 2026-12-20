@@ -34,6 +34,9 @@ from .compilation_context import CompilationContext
 from .jit import JitSpec, build_jit_specs
 from .jit import env as jit_env
 from .jit.activation import act_func_def_str, gen_act_and_mul_module
+from .jit.allreduce_fusion_ws2_specialized import (
+    gen_allreduce_fusion_ws2_specialized_module,
+)
 from .jit.attention import (
     gen_batch_decode_module,
     gen_batch_mla_module,
@@ -50,9 +53,12 @@ from .jit.attention.modules import (
 from .jit.attention.utils import _is_nvfp4_kv_dtype
 from .jit.cascade import gen_cascade_module
 from .jit.cake_fmha import gen_cake_fmha_compat_module
+from .jit.cake_fmha_super_nvfp4 import gen_cake_fmha_super_nvfp4_module
+from .jit.cake_sdsa_nvfp4 import gen_cake_sdsa_nvfp4_module
 from .jit.cake_fp4_allreduce import gen_cake_fp4_allreduce_aot_modules
 from .jit.cpp_ext import get_cuda_version
 from .jit.fp4_quantization import (
+    gen_fp4_quantization_sm80_module,
     gen_fp4_quantization_sm90_module,
     gen_fp4_quantization_sm100_module,
     gen_fp4_quantization_sm103_module,
@@ -100,9 +106,11 @@ from .jit.cake_kda_packed_t1 import (
     gen_cake_kda_packed_t1_module,
 )
 from .jit.cake_megamoe_topk_reduce import gen_cake_megamoe_topk_reduce_module
+from .fused_moe.backends.specialized.registry import gen_specialized_moe_aot_modules
 from .jit.nvfp4_attention_sm120 import gen_nvfp4_attention_sm120_module
 from .jit.fp8_quantization import gen_mxfp8_quantization_sm100_module
 from .jit.cudnn_frost import FROST_DTYPES, gen_cudnn_frost_moe_module
+from .jit.fused_qk_norm_rope import gen_fused_qk_norm_rope_module
 from .jit.fused_moe import (
     gen_alphamoe_fused_router_module,
     gen_alphamoe_sm100_module,
@@ -113,9 +121,13 @@ from .jit.fused_moe import (
     gen_cutlass_fused_moe_sm120_module,
     gen_trtllm_gen_fused_moe_sm100_module,
     gen_trtllm_gen_routing_module,
+    gen_w4a16_moe_sm80_module,
 )
 from .jit.cake_fused_moe_warp_decode import (
     gen_cake_fused_moe_warp_decode_module,
+)
+from .jit.cake_fused_moe_mxfp8 import (
+    aot_specs as gen_cake_fused_moe_mxfp8_aot_modules,
 )
 from .jit.bgmv_moe import (
     BGMV_MOE_SUPPORTED_MAJOR_VERSIONS,
@@ -132,17 +144,21 @@ from .jit.monomoe import gen_monomoe_module
 from .jit.cute_sm12x_gemm import gen_gemm_sm120_module_cute
 from .jit.gemm import (
     gen_fp8_blockscale_gemm_sm90_module,
+    gen_fp8bs_gemm_decodem_sm90_module,
     gen_gemm_module,
     gen_gemm_sm90_module,
     gen_gemm_sm100_module,
     gen_gemm_sm100_module_cutlass_fp4,
     gen_gemm_sm100_module_cutlass_nvfp4_svdquant,
     gen_gemm_sm120_module_cutlass_nvfp4_svdquant,
+    gen_specialized_gemm_fp8_blockwise_sm120_module,
     gen_gemm_sm100_module_cutlass_fp8,
     gen_gemm_sm100_module_cutlass_mxfp8,
     gen_gemm_sm103_module_cutlass_fp4,
     gen_gemm_sm120_module,
+    gen_fp4_gemm_gelu_quantize_sm120_module,
     gen_gemm_sm120_module_cutlass_fp4,
+    gen_gemm_sm100_module_cutlass_bf16,
     gen_mm_bf16_cublaslt_module,
     gen_mm_mxfp8_smallm_sm107_module,
     gen_gemm_sm120_module_cutlass_mxfp8,
@@ -168,6 +184,7 @@ from .jit.mamba.cake_selective_state_update import (
     gen_cake_selective_state_update_modules,
 )
 from .jit.mhc import gen_mhc_module
+from .jit.mhc_pre_glm import gen_mhc_pre_glm_module
 from .jit.cake_minimax_h3_mxfp8_pre_attention import (
     aot_specs as gen_cake_minimax_h3_mxfp8_pre_attention_aot_modules,
 )
@@ -180,6 +197,7 @@ from .jit.cake_minimax_h3_qkv_quantize_pack import (
 from .jit.mla import (
     gen_mla_module,
     gen_mla_swa_sm90_module,
+    gen_sparse_mla_sm90_module,
     gen_sparse_mla_sm120_module,
 )
 from .jit.cake_sparse_mla_sm120_dsv4_nvfp4 import (
@@ -200,6 +218,9 @@ from .jit.cake_concat_mla_kv_quant_fp8 import (
 from .jit.cake_grouped_mxfp8_quantize import (
     aot_specs as gen_cake_grouped_mxfp8_quantize_aot_modules,
 )
+from .jit.cake_deco_fp8_attention import (
+    aot_specs as gen_cake_deco_fp8_attention_aot_modules,
+)
 from .jit.cake_bf16_bmm_swap_ab import (
     aot_specs as gen_cake_bf16_bmm_swap_ab_aot_modules,
 )
@@ -219,16 +240,24 @@ from .jit.rmsnorm_silu import (
 )
 from .jit.page import gen_page_module
 from .jit.quantization import gen_quantization_module
+from .jit.q_token_kv_block_sparse_metadata import (
+    gen_prims_ts_q_token_kv_block_sparse_metadata_module,
+)
 from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
 from .jit.rope import gen_rope_module
 from .jit.cake_blackwell_softmax import gen_blackwell_softmax_module
-from .jit.gdn_batch_invariant import gen_gdn_batch_invariant_module
-from .jit.kda_batch_invariant import gen_kda_batch_invariant_module
 from .jit.sampling import gen_sampling_module
 from .jit.top_p_renorm_specialized import gen_top_p_renorm_specialized_module
 from .jit.spdlog import gen_spdlog_module
 from .jit.moe_utils import gen_moe_utils_module
+from .jit.colonels import gen_colonels_aot_modules
 from .jit.hash_topk import gen_hash_topk_module
+from .jit import cake_tinygemm2_tcgen05, cake_tinygemm2_wgmma
+from .jit.tinygemm2 import (
+    gen_tinygemm2_module,
+    gen_tinygemm2_sm100_module,
+    tinygemm2_sm100_has_targets,
+)
 from .jit.tllm_utils import gen_trtllm_utils_module
 from .jit.topk import gen_topk_module
 from .jit.cake_sampling import gen_cake_sampling_module
@@ -328,6 +357,7 @@ def gen_attention(
     has_sm90: bool,
     has_sm100: bool,
     has_sm103: bool,
+    has_sm107: bool,
     has_sm110: bool,
     add_gemma: bool,
     add_oai_oss: bool,
@@ -517,8 +547,9 @@ def gen_attention(
             use_logits_soft_cap=False,
         )
 
-    if has_sm100 or has_sm103:
-        # trtllm_gen_fmha loads prebuilt SM10x cubins, so SM110 cannot share it.
+    if has_sm100 or has_sm103 or has_sm107:
+        # trtllm_gen_fmha loads prebuilt trtllm-gen cubins, which exist for
+        # SM100/SM103/SM107 but not SM110, so SM110 cannot share it.
         yield gen_trtllm_gen_fmha_module()
 
     # MLA
@@ -540,6 +571,32 @@ def gen_attention(
     # MLA SM100 (also builds for SM110)
     if has_sm100 or has_sm103 or has_sm110:
         yield gen_mla_module()
+
+
+# (head_dim, q/kv head ratio) pairs prebuilt beyond the 1/2/4/8 product, without
+# sliding window. From public HF configs at TP 1-8.
+XQA_EXTRA_HEAD_DIM_GROUP_RATIOS: Tuple[Tuple[int, int], ...] = (
+    (128, 5),
+    (128, 6),
+    (128, 12),
+    (128, 16),
+    (256, 3),
+    (256, 6),
+    (256, 16),
+)
+# Speculative-decode (MTP) forms of the Qwen3.5/3.8-27B attention (head_dim 256,
+# ratio 6, bf16): q_seq_len = 1 + draft tokens, uniform and ragged Q, at the
+# pages vLLM's FlashInfer backend offers off SM10x.
+XQA_SPEC_DEC_HEAD_DIM_GROUP_RATIOS: Tuple[Tuple[int, int], ...] = ((256, 6),)
+XQA_SPEC_DEC_Q_SEQ_LENS: Tuple[int, ...] = (2, 3, 4)
+XQA_SPEC_DEC_PAGE_SIZES: Tuple[int, ...] = (16, 32, 64)
+# NVFP4 KV cache (uint8, SM12x only at runtime) for the common head_dim 128 / 256
+# GQA shapes, decode plus the spec-decode widths above.
+XQA_NVFP4_KV_HEAD_DIM_GROUP_RATIOS: Tuple[Tuple[int, int], ...] = (
+    (128, 4),
+    (128, 8),
+    (256, 6),
+)
 
 
 def gen_xqa(
@@ -629,6 +686,28 @@ def _gen_cake_grouped_fp8_fused_silu_quant_aot_specs(
         for name, record in sorted(CAKE_GROUPED_FP8_FUSED_SILU_QUANT_MODULES.items())
         if record["arch"] == "sm_100a"
     ]
+
+
+def _gen_cake_tinygemm2_aot_specs(sm_capabilities: dict) -> List[JitSpec]:
+    """Generated programs that tinygemm_bf16 tries before the tinygemm2 kernels.
+
+    The router GEMM serves the shapes in their measured windows with the wgmma
+    programs on SM90 and the tcgen05 programs on SM100/SM103/SM107, one library
+    each per exact target (36 tcgen05 programs per target, 84 wgmma programs).
+    """
+    specs: List[JitSpec] = []
+    if sm_capabilities.get("sm90a_exact", False):
+        specs.extend(cake_tinygemm2_wgmma.aot_specs("sm_90a"))
+    if sm_capabilities.get("sm100a_exact", False):
+        specs.extend(cake_tinygemm2_tcgen05.aot_specs("sm_100a"))
+    if sm_capabilities.get("sm103a_exact", False):
+        specs.extend(cake_tinygemm2_tcgen05.aot_specs("sm_103a"))
+    # The sm_107a programs need CUDA 13.4, as the router GEMM requires at runtime.
+    if sm_capabilities.get("sm107a_exact", False) and get_cuda_version() >= Version(
+        "13.4"
+    ):
+        specs.extend(cake_tinygemm2_tcgen05.aot_specs("sm_107a"))
+    return specs
 
 
 def _gen_blackwell_bf16_bmm_aot_specs(sm_capabilities: dict) -> List[JitSpec]:
@@ -737,6 +816,7 @@ def gen_all_modules(
             has_sm90,
             has_sm100,
             has_sm103,
+            has_sm107,
             has_sm110,
             add_gemma,
             add_oai_oss,
@@ -749,6 +829,15 @@ def gen_all_modules(
         jit_specs.append(gen_cake_fmha_compat_module("sm100a"))
     if has_sm103a_exact:
         jit_specs.append(gen_cake_fmha_compat_module("sm103a"))
+    # Cake FMHA super_nvfp4 routes: sm_100a only, CUDA 13.0 or newer.
+    if has_sm100a_exact and get_cuda_version() >= Version("13.0"):
+        jit_specs.append(gen_cake_fmha_super_nvfp4_module())
+    # Cake SDSA NVFP4 core attention: one module per exact target, CUDA 13.4 or newer.
+    if get_cuda_version() >= Version("13.4"):
+        if has_sm100a_exact:
+            jit_specs.append(gen_cake_sdsa_nvfp4_module("sm100"))
+        if has_sm103a_exact:
+            jit_specs.append(gen_cake_sdsa_nvfp4_module("sm103"))
     # Fused MLA context K/V pack (attention side, not MoE), two backends behind
     # concat_mla_kv_quant_fp8: the Cake programs, one per head group, one
     # library each per exact target (the loader spells the targets "sm_100a" /
@@ -762,11 +851,21 @@ def gen_all_modules(
     # programs (other targets JIT it on first use).
     if has_sm100a_exact or has_sm103a_exact:
         jit_specs.append(gen_mla_kv_pack_fp8_module())
+    # Fused full-op GLM mHC PRE kernel (backend="specialized" of mhc_pre),
+    # SM103-exact: without this registration a jit-cache install cannot serve
+    # explicit "specialized" calls and "auto" loses the fast path when nvcc
+    # is unavailable.
+    if has_sm103a_exact:
+        jit_specs.append(gen_mhc_pre_glm_module())
     if has_sm120 or has_sm121:
         jit_specs.append(gen_nvfp4_attention_sm120_module())
-    # QSA sparse paged attention: one build (SM80 instructions) over the 8.x and 9.x targets.
-    if has_sm80 or has_sm90:
+    # QSA sparse paged attention: one build (SM80 instructions) over the 8.x, 9.x and 12.x
+    # targets.
+    if has_sm80 or has_sm90 or has_sm120 or has_sm121:
         jit_specs.append(gen_qsa_sparse_paged_module())
+    # PrimTS QToken-KV-block-sparse C++ metadata kernel (SM100/SM103/SM107).
+    if has_sm100 or has_sm103 or has_sm107:
+        jit_specs.append(gen_prims_ts_q_token_kv_block_sparse_metadata_module())
     # Cake SM120 block-64 block-sparse attention (backend="vsa_sm120_blk64" of
     # BlockSparseAttentionWrapper): the bfloat16 and float16 programs, one
     # library each per exact target.
@@ -813,6 +912,19 @@ def gen_all_modules(
         jit_specs.extend(gen_cake_grouped_mxfp8_quantize_aot_modules("sm_100a"))
     if has_sm103a_exact:
         jit_specs.extend(gen_cake_grouped_mxfp8_quantize_aot_modules("sm_103a"))
+
+    # Cake FP8 DeCo-Attention (deco_fp8_attention): five-stage pipeline across
+    # SM90, SM100, SM103 and SM107.
+    if sm_capabilities.get("sm90a_exact", False):
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_90a"))
+    if has_sm100a_exact:
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_100a"))
+    if has_sm103a_exact:
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_103a"))
+    if sm_capabilities.get("sm107a_exact", False) and get_cuda_version() >= Version(
+        "13.4"
+    ):
+        jit_specs.extend(gen_cake_deco_fp8_attention_aot_modules("sm_107a"))
 
     # Register the physical source-closed portfolio independently for each
     # exact Blackwell target. Each JitSpec contains one generated selector TU.
@@ -920,6 +1032,10 @@ def gen_all_modules(
             jit_specs.append(gen_act_and_mul_module(act_name))
 
     if add_moe:
+        if has_sm90 and get_cuda_version() >= Version("12.5"):
+            jit_specs.extend(gen_colonels_aot_modules(90))
+        if has_sm103a_exact:
+            jit_specs.extend(gen_colonels_aot_modules(103))
         jit_specs.append(gen_gemm_module())
         if has_sm100a_exact or has_sm103a_exact:
             jit_specs.append(gen_alphamoe_nvfp4_sm100_module())
@@ -946,6 +1062,7 @@ def gen_all_modules(
                 )
         if sm_capabilities.get("sm100a_exact", False):
             jit_specs.append(gen_cake_fused_moe_warp_decode_module("sm100a"))
+            jit_specs.extend(gen_cake_fused_moe_mxfp8_aot_modules("sm_100a"))
         # DSv4 hash-based MoE routing (SM-portable)
         jit_specs.append(gen_hash_topk_module())
         # For cuDNN grouped_mm unified MoE API
@@ -976,10 +1093,27 @@ def gen_all_modules(
             jit_specs.extend(gen_cake_selective_state_update_modules("sm_100a"))
         if has_cake_selective_state_update_sm103a:
             jit_specs.extend(gen_cake_selective_state_update_modules("sm_103a"))
+        if has_sm80 and get_cuda_version() >= Version("12.8"):
+            jit_specs.append(gen_fp4_quantization_sm80_module())
+            jit_specs.append(gen_mxfp8_quantization_sm100_module("80"))
+            # float16/float32-output variants for the SM8x dense GEMMs
+            jit_specs.append(gen_w4a16_moe_sm80_module(out="f16"))
+            jit_specs.append(gen_w4a16_moe_sm80_module(out="f32"))
+            # SM86/SM89 mm_fp4's FP16-accumulate modules
+            jit_specs.append(gen_w4a16_moe_sm80_module(f16="acc"))
+            jit_specs.append(gen_w4a16_moe_sm80_module(f16="acc_bf16"))
+        # SM80 W4A16 MoE (BF16, FP16) and FP4 routing; needs CUDA 12.8's E8M0
+        if has_sm80 and get_cuda_version() >= Version("12.8"):
+            jit_specs.append(gen_w4a16_moe_sm80_module())
+            jit_specs.append(gen_w4a16_moe_sm80_module(f16=True))
+            jit_specs.append(gen_trtllm_gen_routing_module())  # FP4 MoE routing
         if has_sm90:
             jit_specs.append(gen_gemm_sm90_module())
             # fp8 blockscale GEMM (SM90)
             jit_specs.append(gen_fp8_blockscale_gemm_sm90_module())
+            # Match the toolkit gate for the enabled stock block-scale op.
+            if get_cuda_version() >= Version("12.8"):
+                jit_specs.append(gen_fp8bs_gemm_decodem_sm90_module())
             jit_specs.append(gen_fp4_quantization_sm90_module())
             # The generic module only: the device-specific prebuilt-D variants are
             # selected at JIT time and must not follow the build host's GPU.
@@ -1010,18 +1144,20 @@ def gen_all_modules(
             # SM103 loads these SM100-named modules too; they build for the targeted SM10x arch.
             jit_specs.append(gen_trtllm_gen_gemm_module())
             jit_specs.append(gen_trtllm_low_latency_gemm_module())
-            jit_specs.append(gen_gemm_sm100_module())
             jit_specs.append(gen_gemm_sm100_module_cutlass_nvfp4_svdquant())
             jit_specs.append(gen_trtllm_gen_fused_moe_sm100_module())
             jit_specs.append(gen_trtllm_gen_routing_module())
+        if has_sm100 or has_sm103 or has_sm107:
+            # Groupwise FP8 / MXFP4 group GEMM; SM107 loads it via SM100f.
+            jit_specs.append(gen_gemm_sm100_module())
         if has_sm100 or has_sm103 or has_sm107 or has_sm110:
-            # SM107 (via SM100f) and SM110 load this SM100-named FP8 GEMM too.
+            # SM107 (via SM100f) and SM110 load these SM100-named modules too.
             jit_specs.append(gen_gemm_sm100_module_cutlass_fp8())
-        if has_sm100 or has_sm103 or has_sm110:
-            # These SM100-named modules also build for SM110, which loads them at runtime.
             jit_specs.append(gen_gemm_sm100_module_cutlass_mxfp8())
+        if has_sm100 or has_sm103 or has_sm107 or has_sm110 or has_sm120 or has_sm121:
+            # mxfp8_quantize(backend="auto") loads it on every SM >= 10.
             jit_specs.append(gen_mxfp8_quantization_sm100_module())
-        if has_sm100f or has_sm103:
+        if has_sm100f or has_sm103 or has_sm107:
             # Add TGV GEMM modules compiled with SM100f flags for both bf16 and fp16
             jit_specs.append(
                 gen_tgv_gemm_sm10x_module(torch.bfloat16, use_sm_100f=True)
@@ -1029,8 +1165,6 @@ def gen_all_modules(
             jit_specs.append(gen_tgv_gemm_sm10x_module(torch.float16, use_sm_100f=True))
         if has_sm100a_exact or has_sm103a_exact:
             jit_specs.append(gen_alphamoe_fused_router_module())
-        if has_sm100 or has_sm103:
-            jit_specs.append(gen_mm_bf16_cublaslt_module())
         jit_specs.extend(_gen_blackwell_bf16_bmm_aot_specs(sm_capabilities))
         jit_specs.extend(_gen_cake_grouped_fp8_gemm_aot_specs(sm_capabilities))
         jit_specs.extend(
@@ -1044,6 +1178,10 @@ def gen_all_modules(
             jit_specs.append(gen_gemm_sm103_module_cutlass_fp4())
         if sm_capabilities.get("sm103a_exact", False):
             jit_specs.append(gen_cake_fused_moe_warp_decode_module("sm103a"))
+            jit_specs.extend(gen_cake_fused_moe_mxfp8_aot_modules("sm_103a"))
+        # Kernels of the specialized MoELayer backend register their own modules
+        # (flashinfer/fused_moe/backends/specialized/kernels/).
+        jit_specs.extend(gen_specialized_moe_aot_modules(sm_capabilities))
         if has_sm107:
             jit_specs.extend(
                 gen_cudnn_frost_moe_module(dtype) for dtype in FROST_DTYPES
@@ -1058,6 +1196,9 @@ def gen_all_modules(
             # scaled cvt + DSMEM cluster reductions), so it ships pre-built
             # only for exact-SM107a wheels; other targets JIT it on demand.
             jit_specs.append(gen_mm_mxfp8_smallm_sm107_module())
+        if has_sm107:
+            # fp4_gemm_cutlass loads this SM100-named module on SM107 (via SM100f).
+            jit_specs.append(gen_gemm_sm100_module_cutlass_fp4())
         if has_sm110:
             jit_specs.append(gen_fp4_quantization_sm110_module())
             # fp4_gemm_cutlass also targets SM110 and must ship in its provider
@@ -1084,6 +1225,15 @@ def gen_all_modules(
             # SM120 only: the CUTLASS SVDQuant kernel is compiled for sm120a and
             # is not shared with SM121, unlike the modules in the branch below.
             jit_specs.append(gen_gemm_sm120_module_cutlass_nvfp4_svdquant())
+            # SM120 only: the specialized fp8 blockwise-scale decode GEMMs
+            # (gemm_fp8_nt_groupwise backend "specialized") are pinned to the
+            # exact sm_120a target (64 KB dynamic-smem opt-in, measured
+            # allowlist); SM121 resolves to the stock backends. The kernels
+            # use 256-bit ld.global.nc v8.b32 loads (PTX ISA 8.8), first
+            # shipped with CUDA 12.9: older toolkits cannot compile the
+            # module, matching the runtime dispatch guard.
+            if get_cuda_version() >= Version("12.9"):
+                jit_specs.append(gen_specialized_gemm_fp8_blockwise_sm120_module())
         if has_sm121:
             jit_specs.append(gen_fp4_quantization_sm121_module())
         if has_sm120 or has_sm121:
@@ -1093,11 +1243,46 @@ def gen_all_modules(
             jit_specs.append(gen_cutlass_fused_moe_sm120_module())
             jit_specs.append(gen_gemm_sm120_module())
             jit_specs.append(gen_gemm_sm120_module_cute())
+            jit_specs.append(gen_fp4_gemm_gelu_quantize_sm120_module())
             jit_specs.append(gen_gemm_sm120_module_cutlass_fp4())
             jit_specs.append(gen_gemm_sm120_module_cutlass_mxfp8())
             jit_specs.append(gen_trtllm_fmha_v2_sm120_module())
         if has_sm120f:
             jit_specs.append(gen_fp4_quantization_sm120f_module())
+
+    if (
+        has_sm90
+        or has_sm100
+        or has_sm103
+        or has_sm107
+        or has_sm110
+        or has_sm120
+        or has_sm121
+    ):
+        # mm_bf16(backend="tinygemm") and the router GEMM load this module on
+        # SM90+; without it they run nvcc on first use.
+        jit_specs.append(gen_tinygemm2_module())
+    if (has_sm100 or has_sm103 or has_sm107) and tinygemm2_sm100_has_targets():
+        # Generated SM100/SM103/SM107 variant, selected by the router GEMM bias path.
+        jit_specs.append(gen_tinygemm2_sm100_module())
+    # The Cake programs tinygemm_bf16 tries first, per exact build target.
+    jit_specs.extend(_gen_cake_tinygemm2_aot_specs(sm_capabilities))
+    if (
+        has_sm80
+        or has_sm89
+        or has_sm90
+        or has_sm100
+        or has_sm103
+        or has_sm107
+        or has_sm110
+        or has_sm120
+        or has_sm121
+    ):
+        # mm_bf16(backend="cublaslt") supports SM80+ and loads it without MoE.
+        jit_specs.append(gen_mm_bf16_cublaslt_module())
+    if has_sm100 or has_sm103 or has_sm107:
+        # mm_bf16(backend="cutlass") supports SM100/SM103/SM107, without MoE.
+        jit_specs.append(gen_gemm_sm100_module_cutlass_bf16())
 
     if add_comm:
         from .jit.comm import (
@@ -1129,18 +1314,23 @@ def gen_all_modules(
             or has_sm100
             or has_sm100f
             or has_sm103
+            or has_sm107
             or has_sm120
             or has_sm120f
             or has_sm121
         ):
             jit_specs.append(gen_trtllm_comm_module())
-        if has_sm100 or has_sm103:
+        if has_sm100 or has_sm103 or has_sm107:
             jit_specs.append(gen_trtllm_mnnvl_comm_module())
-        if has_sm100 or has_sm103 or has_sm110:
+        # Specialized two-rank AR + residual + RMSNorm (allreduce_fusion on compute
+        # capability 10.3): one module, built for the exact sm_103a target only.
+        if has_sm103a_exact:
+            jit_specs.append(gen_allreduce_fusion_ws2_specialized_module())
+        if has_sm100 or has_sm103 or has_sm107 or has_sm110:
             # dcp_alltoall: kernel itself supports SM90+, but ptxas 12.6.0 has
             # a known state-space inference bug on cp.async.bulk that aborts
-            # compilation. has_sm100/has_sm103 imply CUDA >= 12.8 and has_sm110
-            # implies CUDA >= 13.0, which avoids the bug.
+            # compilation. has_sm100/has_sm103/has_sm107 imply CUDA >= 12.8 and
+            # has_sm110 implies CUDA >= 13.0, which avoids the bug.
             # SM90/SM12x users still get this via JIT.
             jit_specs.append(gen_dcp_alltoall_module())
         if (
@@ -1182,12 +1372,20 @@ def gen_all_modules(
         # absent: Ulysses is JIT-only, and the PCIe module additionally links
         # -libverbs -lmlx5 -lcuda, which an AOT wheel builder cannot be assumed
         # to have.
+        # RDMA MoE AlltoAll also remains JIT-only. Its GIN module compiles
+        # against external NCCL device headers and links a matching libnccl;
+        # the verified SDK/library identity is part of its cache key. Generic
+        # AOT builders cannot assume that installation or reuse its binary
+        # safely with a different NCCL already loaded by the application.
+        # Both loaders in jit.rdma_moe_alltoall are intentionally unregistered;
+        # their sources ship through the standard csrc/include package data.
 
     if add_misc:
         jit_specs += [
             gen_api_log_stats_module(),
             gen_cascade_module(),
             gen_mhc_module(),
+            gen_fused_qk_norm_rope_module(),
             gen_norm_module(),
             gen_page_module(),
             gen_quantization_module(),
@@ -1201,9 +1399,6 @@ def gen_all_modules(
             jit_specs.append(gen_top_p_renorm_specialized_module())
         if has_sm100 or has_sm103 or has_sm107:
             jit_specs.append(gen_blackwell_softmax_module())
-        if has_sm100 or has_sm103 or has_sm107:
-            jit_specs.append(gen_gdn_batch_invariant_module())
-            jit_specs.append(gen_kda_batch_invariant_module())
         # Cake radix sampling: one fatbin over every 9.x-12.x target (clusters + DSM only).
         if any(
             (has_sm90, has_sm100, has_sm103, has_sm107, has_sm110, has_sm120, has_sm121)
@@ -1312,11 +1507,20 @@ def gen_all_modules(
                         *dtype_combo, dim, dstate, ntokens, cs_dtype, na_dtype
                     )
                 )
-        if has_sm90 or has_sm100 or has_sm103 or has_sm107:
-            jit_specs.append(gen_trtllm_utils_module())
+        # The autotuner's delay_kernel lives here on every arch; it needs only
+        # __nanosleep (SM70+).
+        jit_specs.append(gen_trtllm_utils_module())
         # FP4 KV cache quantization/dequantization
         jit_specs.append(gen_fp4_kv_dequantization_module())
-        if has_sm100 or has_sm103 or has_sm110 or has_sm120 or has_sm121:
+        if (
+            has_sm80
+            or has_sm100
+            or has_sm103
+            or has_sm107
+            or has_sm110
+            or has_sm120
+            or has_sm121
+        ):
             jit_specs.append(gen_fp4_kv_quantization_module())
 
     if (
@@ -1344,9 +1548,84 @@ def gen_all_modules(
                 has_sm121,
             )
         )
+        # Other per-TP-shard q/kv head ratios of public GQA models, e.g. 6 for
+        # Qwen3.5-27B (head_dim 256) and MiniMax-M2, 12 for GLM-4.5. SM90/SM12x
+        # only: backend="auto" picks trtllm-gen over XQA on SM10x.
+        for xqa_head_size, xqa_head_grp_size in XQA_EXTRA_HEAD_DIM_GROUP_RATIOS:
+            jit_specs += list(
+                gen_xqa(
+                    xqa_input_type_,
+                    xqa_fp8_kv_cache_,
+                    xqa_token_per_page_,
+                    [xqa_head_size],
+                    [xqa_head_grp_size],
+                    [False],
+                    has_sm90,
+                    False,
+                    False,
+                    has_sm120,
+                    has_sm121,
+                )
+            )
+        if has_sm90 or has_sm120 or has_sm121:
+            for (
+                (xqa_head_size, xqa_head_grp_size),
+                fp8_kv_cache,
+                token_per_page,
+                q_seq_len,
+                use_ragged_q,
+            ) in product(
+                XQA_SPEC_DEC_HEAD_DIM_GROUP_RATIOS,
+                xqa_fp8_kv_cache_,
+                XQA_SPEC_DEC_PAGE_SIZES,
+                XQA_SPEC_DEC_Q_SEQ_LENS,
+                [False, True],
+            ):
+                # Ragged Q yields the uniform module's name unless it changes
+                # the build (SM90 targets only); dedup below drops the repeat.
+                jit_specs.append(
+                    gen_xqa_module(
+                        input_dtype=torch.bfloat16,
+                        kv_cache_dtype=(
+                            torch.float8_e4m3fn if fp8_kv_cache else torch.bfloat16
+                        ),
+                        page_size=token_per_page,
+                        head_dim=xqa_head_size,
+                        head_group_ratio=xqa_head_grp_size,
+                        use_sliding_window=False,
+                        output_dtype=torch.bfloat16,
+                        q_seq_len=q_seq_len,
+                        use_ragged_q=use_ragged_q,
+                    )
+                )
+
+        if has_sm120 or has_sm121:
+            for (
+                (xqa_head_size, xqa_head_grp_size),
+                token_per_page,
+                q_seq_len,
+            ) in product(
+                XQA_NVFP4_KV_HEAD_DIM_GROUP_RATIOS,
+                XQA_SPEC_DEC_PAGE_SIZES,
+                (1,) + XQA_SPEC_DEC_Q_SEQ_LENS,
+            ):
+                jit_specs.append(
+                    gen_xqa_module(
+                        input_dtype=torch.bfloat16,
+                        kv_cache_dtype=torch.uint8,
+                        page_size=token_per_page,
+                        head_dim=xqa_head_size,
+                        head_group_ratio=xqa_head_grp_size,
+                        use_sliding_window=False,
+                        output_dtype=torch.bfloat16,
+                        q_seq_len=q_seq_len,
+                    )
+                )
 
     if has_sm90:
         jit_specs.append(gen_mla_swa_sm90_module())
+        # DSA sparse-MLA decode over the fp8_ds_mla Page64 cache (SM90).
+        jit_specs.append(gen_sparse_mla_sm90_module())
 
     # Sparse-MLA paged attention for SM120 family (DSv4 + DSv3.2 / GLM5.1).
     if has_sm120 or has_sm121:
@@ -1594,6 +1873,8 @@ def detect_sm_capabilities():
         # Keep the existing CUDA >= 12.8 floor for Lowp AOT builds.
         "sm89": has_sm("compute_89", "12.8"),
         "sm90": has_sm("compute_90", "12.3"),
+        "sm90a_exact": (9, "0a") in compilation_context.TARGET_CUDA_ARCHS
+        and cuda_version >= Version("12.3"),
         "sm100": has_sm("compute_100", "12.8"),
         "sm100a_exact": (10, "0a") in compilation_context.TARGET_CUDA_ARCHS
         and cuda_version >= Version("12.8"),

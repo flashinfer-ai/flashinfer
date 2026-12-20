@@ -1537,6 +1537,9 @@ class BlackwellMultiHeadLatentAttentionForwardFP16:
                     )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
+            # The MMA warp releases the P buffer with an async tcgen05.commit, multicast to both CTAs of the pair;
+            # wait for it so the last release cannot reach a CTA that has already exited.
+            p_mma_pipeline.producer_tail(p_mma_producer_state)
             p_cor_pipeline.producer_tail(p_cor_producer_state)
 
         # ///////////////////////////////////////////////////////////////////////////////
