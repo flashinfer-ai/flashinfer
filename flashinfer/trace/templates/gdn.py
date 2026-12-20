@@ -222,13 +222,18 @@ _gdn_decode_trace = TraceTemplate(
 )
 
 
-def _gdn_decode_output_matches_query(q, output):
+def _gdn_decode_can_replay(q, v, output):
+    # The template uses one head_size for K and V, including both state axes.
+    if q is not None and v is not None and q.shape[-1] != v.shape[-1]:
+        return False
     # Replay has no output buffer and always casts the result to q.dtype.
     return output is None or q is None or output.dtype == q.dtype
 
 
 def gated_delta_rule_decode_trace(**kwargs):
-    if not _gdn_decode_output_matches_query(kwargs.get("q"), kwargs.get("output")):
+    if not _gdn_decode_can_replay(
+        kwargs.get("q"), kwargs.get("v"), kwargs.get("output")
+    ):
         return None
     return _gdn_decode_trace
 
@@ -256,7 +261,7 @@ def gated_delta_rule_decode_pretranspose_trace(**kwargs):
         kwargs.get("initial_state") is not None
         or kwargs.get("disable_state_update", False)
         or (q is not None and q.shape[1] != 1)
-        or not _gdn_decode_output_matches_query(q, kwargs.get("output"))
+        or not _gdn_decode_can_replay(q, kwargs.get("v"), kwargs.get("output"))
     ):
         return None
     return _gdn_decode_pretranspose_trace

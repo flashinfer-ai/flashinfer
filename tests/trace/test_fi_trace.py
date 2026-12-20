@@ -1508,6 +1508,29 @@ def test_gdn_decode_trace_output_buffer_dtype(pretranspose):
     assert decode.fi_trace(**args, output=output.bfloat16()) == {}
 
 
+@pytest.mark.parametrize("pretranspose", [False, True])
+def test_gdn_decode_trace_skips_rectangular_state(pretranspose):
+    from flashinfer.gdn_decode import (
+        gated_delta_rule_decode,
+        gated_delta_rule_decode_pretranspose,
+    )
+
+    decode = (
+        gated_delta_rule_decode_pretranspose
+        if pretranspose
+        else gated_delta_rule_decode
+    )
+    args = decode.fi_init(batch_size=2, device="cpu")
+    assert decode.fi_trace(**args)
+    batch, _, heads, _ = args["v"].shape
+    key_size = args["q"].shape[-1]
+    value_size = 2 * key_size
+    args["v"] = args["v"].new_empty(batch, 1, heads, value_size)
+    dims = (value_size, key_size) if pretranspose else (key_size, value_size)
+    args["state"] = args["state"].new_empty(batch, heads, *dims)
+    assert decode.fi_trace(**args) == {}
+
+
 def test_gdn_pretranspose_skips_calls_without_a_direct_single_token_update():
     from flashinfer.gdn_decode import gated_delta_rule_decode_pretranspose as decode
 
