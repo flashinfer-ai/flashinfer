@@ -294,6 +294,27 @@ def test_build_and_load_records_build_time(tmp_path, monkeypatch):
 
 
 @pytest.mark.cpu_only
+def test_build_and_load_loads_fresh_build_without_try_load(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+
+    class CountingSpec(_FakeSpec):
+        def __init__(self, tmp_path):
+            super().__init__(tmp_path)
+            self.try_load_calls = 0
+
+        def try_load(self):
+            self.try_load_calls += 1
+            return super().try_load()
+
+    spec = CountingSpec(tmp_path)
+    assert spec.build_and_load() == "built"
+    # Only the pre-lock cache probe: after building under the lock,
+    # build_and_load() must load() directly instead of re-checking via
+    # try_load(), which would report the fresh build as "cached".
+    assert spec.try_load_calls == 1
+
+
+@pytest.mark.cpu_only
 def test_build_log_is_off_by_default(tmp_path, monkeypatch):
     monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
     monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
