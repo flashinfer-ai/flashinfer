@@ -5108,8 +5108,6 @@ def trtllm_batch_decode_with_kv_cache(
         raise ValueError("request_order is not supported by DCP speculative decode")
     if causal_seqlens_kv_global is not None and enable_pdl is True:
         raise ValueError("DCP speculative decode does not support enable_pdl=True")
-    enable_pdl = device_support_pdl(query.device) if enable_pdl is None else enable_pdl
-
     if isinstance(kv_cache, tuple):
         k_cache, v_cache = kv_cache
     else:
@@ -5361,6 +5359,9 @@ def trtllm_batch_decode_with_kv_cache(
             mask=mask,
         )
     elif backend in ("trtllm-gen", "cake"):
+        enable_pdl = (
+            device_support_pdl(query.device) if enable_pdl is None else enable_pdl
+        )
         # Convert NHD layout to HND if necessary
         if kv_layout == "NHD":
             k_cache = k_cache.transpose(-3, -2)
@@ -5997,7 +5998,16 @@ def xqa_batch_decode_with_kv_cache(
         output scale factor for fp8 output.
 
     mask : Optional[torch.Tensor] = None
-        draft-block attention mask for xqa speculative decoding.
+        draft-block attention mask for xqa speculative decoding (required when
+        ``q_len_per_req > 1``). Must be a contiguous, 4-byte aligned
+        ``torch.uint16`` tensor on ``query.device`` with one packed row per
+        query token: ``[batch_size, q_len_per_req, mask_size_per_row]`` (or
+        flattened ``[batch_size * q_len_per_req, mask_size_per_row]``), or
+        ``[total_q_tokens, mask_size_per_row]`` with ragged Q
+        (``q_cu_seq_lens``), where
+        ``mask_size_per_row = ((q_len_per_req + 31) // 32) * 2``. A larger
+        leading dimension (e.g. a preallocated buffer) is accepted. See
+        :func:`flashinfer.xqa.xqa` for the bit layout.
 
     kv_cache_sf : Optional[torch.Tensor] = None
         KV cache scaling factors. Must be provided when an NVFP4 KV cache is used.
@@ -6016,8 +6026,6 @@ def xqa_batch_decode_with_kv_cache(
     out : torch.Tensor
         output torch.Tensor.
     """
-    enable_pdl = device_support_pdl(query.device) if enable_pdl is None else enable_pdl
-
     if isinstance(kv_cache, tuple):
         k_cache, v_cache = kv_cache
     else:
@@ -6043,8 +6051,6 @@ def xqa_batch_decode_with_kv_cache(
             # NOTE(Zihao): unbind transforms [num_pages, 2, ...] to ([num_pages, ...], [num_pages, ...])
             # it doesn't change underlying storage
             k_cache_sf, v_cache_sf = kv_cache_sf.unbind(dim=1)
-
-    sm_count = get_device_sm_count(query.device)
 
     # Extract shape parameters based on layout
     if kv_layout == "NHD":
@@ -6109,7 +6115,7 @@ def xqa_batch_decode_with_kv_cache(
         kv_scale=kv_scale_value,
         sliding_win_size=window_left + 1 if window_left >= 0 else 0,
         kv_layout=kv_layout,
-        sm_count=sm_count,
+        sm_count=None,
         enable_pdl=enable_pdl,
         rcp_out_scale=1.0 / o_scale,
         q_seq_len=q_len_per_req,

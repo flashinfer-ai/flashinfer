@@ -36,6 +36,100 @@ from .utils import (
 )
 
 
+def _is_mask_4byte_aligned(mask: torch.Tensor) -> bool:
+    # Empty masks (e.g. ragged Q with total_q_tokens == 0) are never dereferenced:
+    # csrc/xqa/mha.cu:1688-1690 exits before shifting the mask pointer.
+    if mask.numel() == 0:
+        return True
+    if mask.device.type == "meta":
+        return mask.storage_offset() % 2 == 0
+    return mask.data_ptr() % 4 == 0
+
+
+def _mask_alignment_detail(mask: torch.Tensor) -> str:
+    if mask.device.type == "meta":
+        return f"storage_offset={mask.storage_offset()}"
+    return f"data_ptr_mod_4={mask.data_ptr() % 4}"
+
+
+def _validate_spec_dec_mask_alignment(mask: torch.Tensor) -> None:
+    if mask.layout != torch.strided:
+        raise ValueError(
+            "Invalid speculative decoding mask: expected a strided tensor, "
+            f"got layout={mask.layout}"
+        )
+    if torch.compiler.is_compiling():
+        return
+    if not _is_mask_4byte_aligned(mask):
+        raise ValueError(
+            "Invalid speculative decoding mask: expected a 4-byte aligned "
+            f"torch.uint16 tensor, got {_mask_alignment_detail(mask)} "
+            f"on device={mask.device}"
+        )
+
+
+def _validate_spec_dec_mask(
+    mask: Optional[torch.Tensor],
+    *,
+    q: torch.Tensor,
+    batch_size: int,
+    q_seq_len: int,
+    use_ragged_q: bool,
+) -> None:
+    if mask is None:
+        raise ValueError("mask is required for speculative decoding (q_seq_len > 1)")
+    if not isinstance(mask, torch.Tensor):
+        raise TypeError(f"mask must be a torch.Tensor, got {type(mask).__name__}")
+    if mask.layout != torch.strided:
+        raise ValueError(
+            "Invalid speculative decoding mask: expected a strided tensor, "
+            f"got layout={mask.layout}"
+        )
+
+    row_len = ((q_seq_len + 31) // 32) * 2
+    compiling = torch.compiler.is_compiling()
+    # Both storage_offset() and data_ptr() graph-break Dynamo fullgraph=True;
+    # the runtime check in _validate_spec_dec_mask_alignment enforces alignment
+    # outside tracing (e.g. inside an opaque custom op).
+    is_aligned = compiling or _is_mask_4byte_aligned(mask)
+
+    if use_ragged_q:
+        num_rows = q.shape[0]
+        shape_ok = (
+            mask.dim() == 2 and mask.shape[0] >= num_rows and mask.shape[1] == row_len
+        )
+        expected_shape = f"[{num_rows}, {row_len}] (leading dim >= {num_rows})"
+    else:
+        num_rows = batch_size * q_seq_len
+        shape_ok = (
+            mask.dim() == 3
+            and mask.shape[0] >= batch_size
+            and mask.shape[1] == q_seq_len
+            and mask.shape[2] == row_len
+        ) or (
+            mask.dim() == 2 and mask.shape[0] >= num_rows and mask.shape[1] == row_len
+        )
+        expected_shape = (
+            f"[{batch_size}, {q_seq_len}, {row_len}] or [{num_rows}, {row_len}]"
+        )
+
+    if not (
+        mask.dtype == torch.uint16
+        and mask.device == q.device
+        and mask.is_contiguous()
+        and is_aligned
+        and shape_ok
+    ):
+        align_info = "" if compiling else f", {_mask_alignment_detail(mask)}"
+        raise ValueError(
+            f"Invalid speculative decoding mask: expected a contiguous, 4-byte aligned "
+            f"torch.uint16 tensor on {q.device} with one row of {row_len} per query token "
+            f"({num_rows} rows, e.g. {expected_shape}); got dtype={mask.dtype}, "
+            f"shape={tuple(mask.shape)}, device={mask.device}, "
+            f"contiguous={mask.is_contiguous()}{align_info}"
+        )
+
+
 def get_xqa_module(
     input_dtype: torch.dtype,
     kv_cache_dtype: torch.dtype,
@@ -120,6 +214,14 @@ def _get_xqa_module_cached(
         q_cu_seq_lens: Optional[torch.Tensor],
         mask: Optional[torch.Tensor],
     ) -> None:
+        # Re-check 4-byte alignment at runtime before launching the kernel.
+        # _validate_spec_dec_mask skips pointer/offset inspection during Dynamo
+        # tracing, and _validate_spec_dec_mask_alignment is also a no-op while
+        # tracing (when register_custom_op is disabled); when wrapped by a real
+        # torch.library.custom_op, this body runs outside tracing on both first
+        # call and replays.
+        if q_seq_len > 1 and mask is not None:
+            _validate_spec_dec_mask_alignment(mask)
         module.xqa_wrapper(
             run_sm90_fp8_mha,
             sm_count,
@@ -284,12 +386,24 @@ def xqa(
         With ragged Q (``q_cu_seq_lens`` set), this is the maximum draft
         length across the batch.
     mask : Optional[torch.Tensor], default=None
-        Draft-block attention mask for speculative decoding mode (when
-        ``q_seq_len > 1``). Shape: ``[batch_size, q_seq_len,
-        mask_size_per_row]`` where ``mask_size_per_row = ((q_seq_len + 31) //
-        32) * 2``, or ``[total_q_tokens, mask_size_per_row]`` with ragged Q,
-        where each request's rows cover its own draft length.
-        Data type should be torch.uint16 (bit-packed format, aligned to 32 bits).
+        Draft-block attention mask for speculative decoding mode (required when
+        ``q_seq_len > 1``). Must be a contiguous, 4-byte aligned
+        ``torch.uint16`` tensor on ``q.device`` (bit-packed format, aligned to
+        32 bits), with row width ``mask_size_per_row = ((q_seq_len + 31) // 32)
+        * 2``. For uniform Q, pass a 3-D tensor ``[batch_size, q_seq_len,
+        mask_size_per_row]`` (with ``shape[1] == q_seq_len``) or a flattened
+        2-D tensor ``[batch_size * q_seq_len, mask_size_per_row]``. For ragged
+        Q (``q_cu_seq_lens`` set), pass a 2-D tensor ``[total_q_tokens,
+        mask_size_per_row]``, where each request's rows cover its own draft
+        length. A larger leading dimension (e.g. a preallocated CUDA-graph
+        buffer) is accepted. Within each row, bit ``j % 16`` of ``uint16``
+        element ``j // 16`` is ``1`` iff the query token attends to draft token
+        ``j`` (unused trailing bits up to the 32-bit boundary are zero-padded).
+        4-byte alignment is enforced in eager execution, CUDA graph capture,
+        and configurations where ``register_custom_op`` wraps an opaque
+        ``torch.library.custom_op``; under default ``torch.compile`` tracing
+        (where ``register_custom_op`` is a no-op), callers must supply 4-byte
+        aligned masks.
     q_cu_seq_lens : Optional[torch.Tensor], default=None
         Cumulative draft lengths ``[batch_size + 1]`` (torch.int32 or
         torch.uint32, on device) enabling ragged Q: requests may have
@@ -315,12 +429,6 @@ def xqa(
     - head_group_ratio from num_q_heads // num_kv_heads
     - max_seq_len from page_table.shape[-1] * page_size
     """
-    # Handle optional parameters
-    if sm_count is None:
-        sm_count = get_device_sm_count(q.device)
-
-    enable_pdl = enable_pdl if enable_pdl is not None else device_support_pdl(q.device)
-
     use_ragged_q = q_cu_seq_lens is not None
     if use_ragged_q:
         assert q_seq_len > 1, "q_cu_seq_lens requires q_seq_len > 1 (the max draft len)"
@@ -374,6 +482,22 @@ def xqa(
     else:
         assert output.dtype == q.dtype, "Output and query must have the same dtype"
 
+    if q_seq_len > 1:
+        _validate_spec_dec_mask(
+            mask,
+            q=q,
+            batch_size=batch_size,
+            q_seq_len=q_seq_len,
+            use_ragged_q=use_ragged_q,
+        )
+
+    # Resolve device defaults only after mask validation so invalid masks fail
+    # without querying CUDA hardware properties.
+    if sm_count is None:
+        sm_count = get_device_sm_count(q.device)
+
+    enable_pdl = enable_pdl if enable_pdl is not None else device_support_pdl(q.device)
+
     # Convert HND layout to NHD if necessary (transpose only changes stride, not data)
     if kv_layout == "HND":
         # For HND: [..., H, N, D] -> NHD: [..., N, H, D]
@@ -415,7 +539,6 @@ def xqa(
     )
 
     if q_seq_len > 1:
-        assert mask is not None, "Mask is required for speculative decoding"
         if sinks is not None:
             run_sm90_fp8_mha = False  # TODO: mha_sm90.cu has precision issue if sinks and speculative decoding are used simultaneously
         if (
