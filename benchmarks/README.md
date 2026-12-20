@@ -340,7 +340,8 @@ never on the batch size, the row's position in the batch or the kernel configura
 | `--kv_dtype`             | Data type for the key and value tensors. Default: bfloat16. Supports float16, bfloat16, fp8_e4m3, and fp8_e5m2 where the selected backend permits them. |
 | `--v_dtype`              | Data type for the value tensor. Default: same as kv_dtype. Only the prims-ts backend accepts a V dtype different from kv_dtype, and only as `--kv_dtype bfloat16 --v_dtype fp8_e4m3` (QK-BF16/PV-FP8); other backends then read the FP8-rounded V in kv_dtype. |
 | `--out_dtype`            | Data type for the output tensor. Default: same as q_dtype. Backend-dependent; PrimTS context accepts bfloat16, float16, or fp8_e4m3, while PrimTS FP8 decode accepts float16 or fp8_e4m3. FP8 ragged comparisons with non-PrimTS backends require bfloat16 or float16. |
-| `--causal`               | Use causal attention masking for context/prefill. Multi-query FMHA and MLA decode use bottom-right causal masking automatically. |
+| `--causal`               | Enable bottom-right causal masking for dense prefill. Multi-token MLA decode is automatically causal. |
+| `--spec_dec_mask`        | Select the draft mask for FMHA decode with `--s_qo > 1`. `causal` (default) allows draft keys through the current token. `full` allows all draft keys. The left window applies to both modes. |
 | `--random_actual_seq_len`| Use random sequence lengths up to max length. If False, use max length.                                    |
 | `--swa_topk`             | DSV4 sparse MLA only: sliding-window segment width. Must be 128.                                           |
 | `--compressed_topk`      | DSV4 sparse MLA only: maximum compressed-cache rows selected per query. Default: 1920.                    |
@@ -349,7 +350,7 @@ never on the batch size, the row's position in the batch or the kernel configura
 | `--kv_layout`            | DSV4 sparse MLA and `append_paged_kv_cache` only: `HND` (default) or `NHD` for the KV-cache pools.          |
 | `--dsv4_layer`           | DSV4 sparse MLA only: `csa` (default; ratio-4 pool, `--compressed_topk` rows) or `hca` (ratio-128 pool, every row attended; enables `cute-dsl`). |
 | `--sparse_mla_top_k`     | `BatchMLAPagedAttentionWrapper` only: token-sparse MLA decode attending K selected tokens per query row (`trtllm-native`/`auto`). Default 0 (dense). |
-| `--window_left`          | Dense decode/prefill routines: left sliding-window size (`-1`, the default, disables it). Backends without window support are skipped. `tflops` and `tb_per_sec` count only the in-window keys. |
+| `--window_left`          | For dense decode and prefill on supported backends, limit how far each query can look to the left. The default `-1` disables the window. |
 | `--logits_soft_cap`      | Dense decode/prefill routines: logits soft-cap (`0`, the default, disables it). Served by fa2/fa3/auto (and cute-dsl paged prefill). |
 | `--sinks`                | Dense decode/prefill routines: learned per-head attention-sink logit (GPT-OSS style). fa2/fa3/auto paged prefill run it through `BatchAttentionWithAttentionSinkWrapper`. |
 | `--use_fp16_softmax`, `--uses_spcompress` | Paged/ragged prefill (and MLA `trtllm-native`), trtllm-gen backends only: SM107-only FP16-softmax / Spcomp cubins. Other devices skip the backend. |
@@ -357,6 +358,20 @@ never on the batch size, the row's position in the batch or the kernel configura
 | `--kv_cache_kind`        | `append_paged_kv_cache` only: `mha` (default) or `mla` (ckv/kpe rows). `--kv_dtype nvfp4` selects the NVFP4 quantize-append variant. |
 | `--slot_mapping`         | `append_paged_kv_cache --kv_cache_kind mha --kv_dtype nvfp4` only: the slot-mapping variant. |
 | `--num_states`           | `merge_states` only: attention states merged per token (default 2, which calls `merge_state`). |
+
+For a request with `Q` queries and `K` keys, zero-based query row `j` is at
+`p = K - Q + j`. With `--window_left W` (`W >= 0`), the first visible key is
+`max(0, p - W)`. Without a window, visibility starts at key `0` and includes
+the entire KV prefix.
+The last visible key is `p` for causal attention and `K - 1` for
+`--spec_dec_mask full` or non-causal prefill. Both endpoints are inclusive.
+
+For dense decode and windowed prefill, `tflops` counts visible query–key
+pairs and `tb_per_sec` counts each distinct KV token once per request.
+With `Q = 3`, `K = 8` and `W = 1`, causal decode sees 2, 2 and 2 keys per row.
+Full-mask decode sees 4, 3 and 2. Both read four distinct keys.
+Unwindowed causal prefill keeps the historical estimate of
+`Q * (K - Q / 2)` pairs per request for comparison with prior runs.
 
 ### GEMM Flags
 | Flag                     | Description                                                                                                 |
