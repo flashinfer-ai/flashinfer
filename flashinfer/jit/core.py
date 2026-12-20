@@ -411,7 +411,8 @@ class JitSpec(abc.ABC):
             # source change is refreshed only by ninja's dependency
             # scan inside build(). Skipping it would load a stale kernel
             # instead of rebuilding; build() no-ops when fresh.
-            if not self.is_compiled or isinstance(self, JitSpecNvcc):
+            built = not self.is_compiled or isinstance(self, JitSpecNvcc)
+            if built:
                 self._timed_build()
         finally:
             lock.release()
@@ -419,6 +420,8 @@ class JitSpec(abc.ABC):
         # Load outside the lock on purpose: loading a .so initializes
         # CUDA modules and can block on GPU work owned by another rank,
         # while that rank may be waiting on this lock (see #10500).
+        if built:
+            return self.load()
         cached = self.try_load()
         if cached is not None:
             return cached
