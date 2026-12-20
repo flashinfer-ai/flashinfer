@@ -124,9 +124,11 @@ def test_decode_splitkv_keeps_default_stack(inline):
     # SM120, and its first launch raises the context's stack limit to 13552
     # bytes, reserved for every resident thread until the process exits (about
     # 3.4 GiB on a 188-SM RTX PRO 6000). The CTA-scope copy is native.
+    f = fixture(7, 64, "v41_fp8", inline=inline)
+    # After fixture(), which skips off SM12x: older cuda-python releases have
+    # no cuda.bindings, and the test must skip there rather than fail.
     from cuda.bindings import runtime
 
-    f = fixture(7, 64, "v41_fp8", inline=inline)
     torch.cuda.synchronize()
     stack = runtime.cudaLimit.cudaLimitStackSize
     for value in (0, 1024):
