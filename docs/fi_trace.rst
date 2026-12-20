@@ -172,6 +172,27 @@ files when ``FLASHINFER_TRACE_DUMP=1``:
    * - ``flashinfer.gemm``
      - ``mm_bf16``, ``mm_fp8``, ``mm_mxfp8``, ``mm_fp4``
      - ``gemm_bf16`` / ``gemm_fp8`` / ``gemm_mxfp8`` / ``gemm_fp4``
+       (``mm_fp4``: dense NVFP4 calls, ``block_size=16``, with 2-D 128x4
+       scale buffers: A's is [M, K/16] padded to multiples of 128 and 4,
+       and B's is passed as the transposed view of such a buffer. The
+       weight is unshuffled, the output bfloat16 and ``alpha`` an
+       optional one-value float32 tensor. Other calls, MXFP4 and flat
+       scale buffers among them, are not traced. Its definitions are
+       named ``gemm_fp4_v2_*``: ``K`` is
+       the logical size and A and B hold two codes per byte along the
+       packed axis ``K_div_2``, with 128x4 scales. A solution keyed by an
+       older ``gemm_fp4_*`` name no longer matches and must be written for
+       the v2 inputs. A dump directory from an earlier run still holds the
+       old ``gemm_fp4_*`` JSON; collect into a fresh directory, or delete
+       that file, before benchmarking. The v2 JSON has the form of the
+       other traced definitions with packed operands (``uint8`` A and
+       B, a named reference function); ``flashinfer-bench`` v0.1.2
+       does not load that form as is (it has no ``uint8`` dtype and
+       needs a top-level ``run``), as for the earlier ``gemm_fp4_*``
+       JSON. Trace Apply replaces only ``backend="auto"`` calls that
+       leave PDL on. A call that names a backend or passes
+       ``enable_pdl=False`` runs natively, since a solution does not get
+       that flag; it is traced only when it meets the conditions above)
    * - ``flashinfer.decode``
      - ``BatchDecodeWithPagedKVCacheWrapper.run``
      - ``gqa_paged``
@@ -301,11 +322,14 @@ models with expert-parallel MoE serving.
 
     python tests/trace/example.py
 
-The generated files can be passed directly to ``flashinfer-bench``:
-
-.. code-block:: bash
-
-    flashinfer-bench --trace-dir fi_trace_out/ --backends fa2 cudnn cutlass
+``flashinfer-bench`` does not read this directory as it is: it loads a
+dataset directory that keeps definitions under ``definitions/`` and
+solutions and workloads in their own subdirectories. ``flashinfer-bench``
+v0.1.2 also needs each definition's reference as a top-level ``run``
+function, which these files name differently, and it stops the whole load
+on the first file it cannot read. The ``gemm_fp4_v2_*`` file also has
+``uint8`` inputs, a dtype v0.1.2 does not know (see the ``mm_fp4`` entry
+in the table above), so leave it out of a v0.1.2 dataset.
 
 Adding Trace Support to a New Kernel
 --------------------------------------

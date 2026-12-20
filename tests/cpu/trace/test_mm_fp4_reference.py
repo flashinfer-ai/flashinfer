@@ -7,7 +7,9 @@ tests build such inputs on CPU and compare the reference with a plain
 decode-then-matmul.
 """
 
+import inspect
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,8 +17,16 @@ import torch
 
 FP4_JSON = (
     Path(__file__).resolve().parents[2]
-    / "trace/fi_trace_out/gemm_fp4_N2048_K7168_block_size16.json"
+    / "trace/fi_trace_out/gemm_fp4_v2_N2048_K7168_block_size16.json"
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_trace_dump_dir(monkeypatch):
+    """fi_trace() without save_dir writes to FLASHINFER_TRACE_DUMP_DIR. Clear
+    it so these tests write only to their own tmp_path."""
+    monkeypatch.delenv("FLASHINFER_TRACE_DUMP_DIR", raising=False)
+
 
 # E2M1 magnitudes for codes 0..7; bit 3 is the sign.
 _E2M1_MAGNITUDES = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
@@ -32,29 +42,14 @@ def _pack_along_k(codes: torch.Tensor) -> torch.Tensor:
     return (codes[:, 0::2] | (codes[:, 1::2] << 4)).to(torch.uint8)
 
 
-def _swizzle_128x4(grid: torch.Tensor, fill) -> torch.Tensor:
-    """Lay out a [rows, cols] scale grid as the 128x4-swizzled 2D buffer.
+def _scale_buffer(grid: torch.Tensor, block_size: int) -> torch.Tensor:
+    """The 2-D 128x4 buffer mm_fp4 takes for a [rows, K // block_size] grid of
+    scale bytes (uint8, or float8_e4m3fn), laid out by the library's swizzle."""
+    from flashinfer.batch_invariant.quantization.layout import swizzle_sf_128x4
 
-    Rows are padded to a multiple of 128 and columns to a multiple of 4. The
-    padding cells hold ``fill``, so a reference that reads padding instead of
-    trimming it gives a wrong product.
-    """
     rows, cols = grid.shape
-    padded_rows = (rows + 127) // 128 * 128
-    padded_cols = (cols + 3) // 4 * 4
-    padded = torch.full((padded_rows, padded_cols), fill, dtype=grid.dtype)
-    padded[:rows, :cols] = grid
-    r = torch.arange(padded_rows).unsqueeze(1)
-    c = torch.arange(padded_cols).unsqueeze(0)
-    offset = (
-        ((r // 128) * (padded_cols // 4) + c // 4) * 512
-        + (r % 32) * 16
-        + ((r % 128) // 32) * 4
-        + c % 4
-    )
-    buf = torch.empty(padded_rows * padded_cols, dtype=grid.dtype)
-    buf[offset.reshape(-1)] = padded.reshape(-1)
-    return buf.reshape(padded_rows, padded_cols)
+    buf = swizzle_sf_128x4(grid.view(torch.uint8), rows, cols * block_size, block_size)
+    return buf.reshape((rows + 127) // 128 * 128, (cols + 3) // 4 * 4).view(grid.dtype)
 
 
 def _make_case(m: int, n: int, k: int, block_size: int, seed: int = 0):
@@ -67,16 +62,16 @@ def _make_case(m: int, n: int, k: int, block_size: int, seed: int = 0):
         choices = torch.tensor([0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0])
         a_sf = choices[torch.randint(0, 8, (m, k // 16), generator=gen)]
         w_sf = choices[torch.randint(0, 8, (n, k // 16), generator=gen)]
-        a_buf = _swizzle_128x4(a_sf, 448.0).to(torch.float8_e4m3fn)
-        w_buf = _swizzle_128x4(w_sf, 448.0).to(torch.float8_e4m3fn)
+        a_buf = _scale_buffer(a_sf.to(torch.float8_e4m3fn), 16)
+        w_buf = _scale_buffer(w_sf.to(torch.float8_e4m3fn), 16)
     else:
         # MXFP4: UE8M0 scale bytes, value = 2 ** (byte - 127).
         a_exp = torch.randint(124, 131, (m, k // 32), generator=gen)
         w_exp = torch.randint(124, 131, (n, k // 32), generator=gen)
         a_sf = torch.pow(2.0, a_exp.float() - 127)
         w_sf = torch.pow(2.0, w_exp.float() - 127)
-        a_buf = _swizzle_128x4(a_exp.to(torch.uint8), 200)
-        w_buf = _swizzle_128x4(w_exp.to(torch.uint8), 200)
+        a_buf = _scale_buffer(a_exp.to(torch.uint8), 32)
+        w_buf = _scale_buffer(w_exp.to(torch.uint8), 32)
     a = _decode_e2m1(a_codes) * a_sf.repeat_interleave(block_size, dim=1)
     w = _decode_e2m1(w_codes) * w_sf.repeat_interleave(block_size, dim=1)
     inputs = dict(
@@ -91,7 +86,9 @@ def _make_case(m: int, n: int, k: int, block_size: int, seed: int = 0):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("block_size", [16, 32])
-@pytest.mark.parametrize("m,n,k", [(128, 128, 64), (3, 256, 96), (130, 64, 128)])
+@pytest.mark.parametrize(
+    "m,n,k", [(128, 128, 64), (3, 256, 96), (130, 64, 128), (0, 64, 128)]
+)
 def test_mm_fp4_reference_matches_dequantized_matmul(m, n, k, block_size):
     from flashinfer.trace.templates.gemm import mm_fp4_trace
 
@@ -107,38 +104,24 @@ def test_mm_fp4_reference_reads_the_sign_bit():
     from flashinfer.trace.templates.gemm import mm_fp4_trace
 
     m, n, k = 1, 2, 16
-    ones = torch.ones(1, 1)
+    ones = torch.ones(n, 1, dtype=torch.float8_e4m3fn)
     inputs = dict(
         A=_pack_along_k(torch.full((m, k), 0xC)),  # -2.0
         B=_pack_along_k(torch.full((n, k), 0x6)).T,  # 4.0
-        a_descale=_swizzle_128x4(ones, 1.0).to(torch.float8_e4m3fn),
-        b_descale=_swizzle_128x4(ones.expand(n, 1), 1.0).to(torch.float8_e4m3fn).T,
+        a_descale=_scale_buffer(ones[:m], 16),
+        b_descale=_scale_buffer(ones, 16).T,
     )
     out = mm_fp4_trace.reference(**inputs)
     assert torch.equal(out.float(), torch.full((m, n), -2.0 * 4.0 * k))
 
 
-def _float4_byte_view_works() -> bool:
-    """True if this torch has float4_e2m1fn_x2 and can view it as bytes on CPU."""
-    if not hasattr(torch, "float4_e2m1fn_x2"):
-        return False
-    try:
-        torch.zeros(2, 4, dtype=torch.uint8).view(torch.float4_e2m1fn_x2).view(
-            torch.uint8
-        )
-    except (RuntimeError, TypeError):
-        return False
-    return True
-
-
 @pytest.mark.cpu_only
 @pytest.mark.skipif(
-    not _float4_byte_view_works(),
-    reason="torch cannot view float4_e2m1fn_x2 as bytes on CPU",
+    not hasattr(torch, "float4_e2m1fn_x2"), reason="torch has no float4_e2m1fn_x2"
 )
 def test_mm_fp4_reference_accepts_float4_dtype():
-    """The cudnn backend of mm_fp4 also takes A and B as float4_e2m1fn_x2;
-    the reference decodes them as the same bytes and gives the same output."""
+    """mm_fp4 also takes A and B as float4_e2m1fn_x2; the reference reads them
+    as the same bytes."""
     from flashinfer.trace.templates.gemm import mm_fp4_trace
 
     inputs, expected = _make_case(130, 64, 128, 16, seed=3)
@@ -149,50 +132,69 @@ def test_mm_fp4_reference_accepts_float4_dtype():
     )
     out = mm_fp4_trace.reference(**as_fp4).float()
     torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2)
-    # A 1-D float4 A is refused with the reference's ValueError, as a uint8 one is.
-    with pytest.raises(ValueError, match="are not"):
-        mm_fp4_trace.reference(**dict(as_fp4, A=as_fp4["A"].flatten()))
+
+
+# Byte offset at which nvfp4_quantize(..., SfLayout.layout_128x4) writes the
+# scale of block (row, column), as recorded from the library. The input is
+# 130 x 128: 8 scale columns, and rows padded to 256. The rows and columns
+# cross every boundary of the 128x4 layout (32 rows, 128 rows, 4 columns).
+_QUANTIZER_SCALE_OFFSETS = {
+    (0, 0): 0,
+    (0, 3): 3,
+    (0, 4): 512,
+    (0, 7): 515,
+    (1, 0): 16,
+    (1, 3): 19,
+    (1, 4): 528,
+    (1, 7): 531,
+    (31, 0): 496,
+    (31, 3): 499,
+    (31, 4): 1008,
+    (31, 7): 1011,
+    (32, 0): 4,
+    (32, 3): 7,
+    (32, 4): 516,
+    (32, 7): 519,
+    (33, 0): 20,
+    (33, 3): 23,
+    (33, 4): 532,
+    (33, 7): 535,
+    (63, 0): 500,
+    (63, 3): 503,
+    (63, 4): 1012,
+    (63, 7): 1015,
+    (64, 0): 8,
+    (64, 3): 11,
+    (64, 4): 520,
+    (64, 7): 523,
+    (127, 0): 508,
+    (127, 3): 511,
+    (127, 4): 1020,
+    (127, 7): 1023,
+    (128, 0): 1024,
+    (128, 3): 1027,
+    (128, 4): 1536,
+    (128, 7): 1539,
+    (129, 0): 1040,
+    (129, 3): 1043,
+    (129, 4): 1552,
+    (129, 7): 1555,
+}
 
 
 @pytest.mark.cpu_only
-def test_unswizzle_matches_library_swizzle():
+def test_unswizzle_matches_quantizer_placement():
     """_unswizzle_sf_128x4 (used by the reference) finds each scale where the
-    library's 128x4 swizzle puts it. The swizzle is
-    flashinfer.batch_invariant.quantization.layout.swizzle_sf_128x4, the CPU
-    form of the quantizer's offset formula, so this checks more than agreement
-    with _swizzle_128x4 here. The 130 x 8 grid crosses every boundary of the
-    layout (32 rows, 128 rows, 4 columns)."""
-    from flashinfer.batch_invariant.quantization.layout import swizzle_sf_128x4
+    quantizer writes it. The offsets are recorded, not computed by a swizzle,
+    so this does not compare one swizzle implementation with another."""
     from flashinfer.trace.templates.gemm import _unswizzle_sf_128x4
 
-    rows, cols, block_size = 130, 8, 16
-    gen = torch.Generator().manual_seed(0)
-    # Nonzero bytes, so a scale read from the zero padding does not match.
-    grid = torch.randint(1, 256, (rows, cols), generator=gen, dtype=torch.uint8)
-    buf = swizzle_sf_128x4(grid, rows, cols * block_size, block_size)
-    assert torch.equal(_unswizzle_sf_128x4(buf, rows, cols), grid)
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("rows,cols", [(1, 1), (33, 5), (130, 8), (257, 13)])
-def test_unswizzle_matches_library_unswizzle(rows, cols):
-    """_unswizzle_sf_128x4, which the trace JSON inlines, reads a padded 128x4
-    buffer as the library's unswizzle_sf_128x4 does. The shapes pad rows to a
-    multiple of 128 and columns to a multiple of 4."""
-    from flashinfer.batch_invariant.quantization.layout import (
-        sf_numel,
-        unswizzle_sf_128x4,
-    )
-    from flashinfer.trace.templates.gemm import _unswizzle_sf_128x4
-
-    block_size = 16
-    k = cols * block_size
-    gen = torch.Generator().manual_seed(rows * 1000 + cols)
-    buf = torch.randint(
-        0, 256, (sf_numel(rows, k, block_size),), generator=gen, dtype=torch.uint8
-    )
-    expected = unswizzle_sf_128x4(buf, rows, k, block_size)
-    assert torch.equal(_unswizzle_sf_128x4(buf, rows, cols), expected)
+    buf = torch.zeros(256 * 8, dtype=torch.uint8)
+    expected = torch.zeros(130, 8, dtype=torch.uint8)
+    for i, ((r, c), offset) in enumerate(sorted(_QUANTIZER_SCALE_OFFSETS.items())):
+        buf[offset] = i + 1
+        expected[r, c] = i + 1
+    assert torch.equal(_unswizzle_sf_128x4(buf, 130, 8), expected)
 
 
 @pytest.mark.cpu_only
@@ -215,8 +217,8 @@ def test_unpack_e2m1_matches_library_cpu_decoder():
 
 @pytest.mark.cpu_only
 def test_mm_fp4_reference_reads_float8_typed_mxfp4_scales():
-    """The reference reads MXFP4 scales typed float8_e4m3fn as the same UE8M0
-    bytes as uint8 ones (mm_fp4 takes either dtype), so both give one result."""
+    """mm_fp4 accepts MXFP4 scales typed float8_e4m3fn as well as uint8. It reads
+    the same UE8M0 bytes, so the reference gives the same result for both."""
     from flashinfer.trace.templates.gemm import mm_fp4_trace
 
     inputs, expected = _make_case(130, 64, 128, 32, seed=7)
@@ -231,50 +233,778 @@ def test_mm_fp4_reference_reads_float8_typed_mxfp4_scales():
 
 
 @pytest.mark.cpu_only
-def test_mm_fp4_reference_writes_into_out():
-    """With out given, the reference writes C into it and returns it, as
-    mm_fp4 does with its out= buffer (the output C is bound to out)."""
+def test_mm_fp4_reference_applies_alpha():
+    """alpha (NVFP4's global scale) multiplies the output, as in mm_fp4.
+
+    Also checks that a per-token alpha and scales of another dtype are
+    refused.
+    """
     from flashinfer.trace.templates.gemm import mm_fp4_trace
 
-    inputs, expected = _make_case(130, 64, 128, 16, seed=7)
-    out = torch.full((130, 64), float("nan"), dtype=torch.bfloat16)
-    got = mm_fp4_trace.reference(**inputs, out=out)
-    assert got is out
-    torch.testing.assert_close(out, mm_fp4_trace.reference(**inputs))
+    inputs, expected = _make_case(130, 64, 128, 16, seed=5)
+    alpha = torch.tensor([0.25])
+    out = mm_fp4_trace.reference(**inputs, alpha=alpha).float()
+    torch.testing.assert_close(out, expected * 0.25, rtol=1e-2, atol=1e-2)
+    # A Python float alpha gives the same output.
+    torch.testing.assert_close(
+        mm_fp4_trace.reference(**inputs, alpha=0.25).float(), out, rtol=0, atol=0
+    )
+    # A one-value alpha of another shape leaves the output [M, N].
+    out = mm_fp4_trace.reference(**inputs, alpha=alpha.reshape(1, 1, 1))
+    assert out.shape == (130, 64)
+
+    # The template declares one global alpha, so a per-token alpha is refused.
+    with pytest.raises(ValueError):
+        mm_fp4_trace.reference(**inputs, alpha=torch.ones(130))
+    # Scales of another dtype are refused, not reinterpreted.
+    bad = dict(inputs, a_descale=inputs["a_descale"].float())
+    with pytest.raises(ValueError):
+        mm_fp4_trace.reference(**bad)
 
 
 @pytest.mark.cpu_only
-def test_mm_fp4_reference_reads_ue8m0_0xff_as_nan():
-    """The reference decodes a UE8M0 scale byte 0xFF as NaN (OCP MX spec), not
-    2**128. With every code +1.0, the row it scales is NaN (2**128 would give
-    inf) and every element of the other row is K."""
-    from flashinfer.trace.templates.gemm import mm_fp4_trace
+def test_mm_fp4_json_reference_matches_source(tmp_path):
+    """The committed JSON must be the definition the template renders now.
 
-    m, n, k = 2, 128, 128
-    a = torch.full((m, k // 2), 0x22, dtype=torch.uint8)  # two codes of +1.0
-    b = torch.full((n, k // 2), 0x22, dtype=torch.uint8).T
-    a_sf = torch.full((128, 4), 127, dtype=torch.uint8)  # UE8M0 127 is 1.0
-    b_sf = torch.full((n, 4), 127, dtype=torch.uint8).T
-    a_sf[0, 0] = 255  # row 0, first block of K
-    out = mm_fp4_trace.reference(a, b, a_sf, b_sf, block_size=32).float()
-    assert torch.isnan(out[0]).all()
-    assert torch.equal(out[1], torch.full((n,), float(k)))
+    The whole definition is compared (reference, init, axes, inputs and the
+    rest), so a template change cannot leave a stale copy behind. The trace
+    is written to tmp_path, so a dump directory set to the fixture's cannot
+    overwrite the committed file first.
+    """
+    import flashinfer
+
+    committed = json.loads(FP4_JSON.read_text())
+    m, k, n, bs = 128, 7168, 2048, 16
+    definition = flashinfer.gemm.mm_fp4.fi_trace(
+        save_dir=tmp_path,
+        a=torch.zeros(m, k // 2, dtype=torch.uint8),
+        b=torch.zeros(n, k // 2, dtype=torch.uint8).T,
+        a_descale=torch.ones(m, k // bs, dtype=torch.float8_e4m3fn),
+        b_descale=torch.ones(n, k // bs, dtype=torch.float8_e4m3fn).T,
+        block_size=bs,
+    )
+    assert committed == json.loads(json.dumps(definition))
+    # The constraints admit the traced call and refuse an empty batch,
+    # which mm_fp4 does not run.
+    axes = {k: v["value"] for k, v in committed["axes"].items() if "value" in v}
+    for rows, ok in ((128, True), (1, True), (0, False)):
+        env = dict(axes, M=rows, M_padded=(rows + 127) // 128 * 128)
+        assert all(eval(c, {}, env) for c in committed["constraints"]) is ok  # noqa: S307
+
+
+def _json_check():
+    doc = json.loads(FP4_JSON.read_text())
+    namespace: dict = {}
+    exec(doc["check"], namespace)  # noqa: S102
+    (check,) = [v for k, v in namespace.items() if not k.startswith("__")]
+    return check
 
 
 @pytest.mark.cpu_only
-def test_mm_fp4_reference_keeps_mxfp4_scales_that_cancel_finite():
-    """UE8M0 scales of 2**127 on A and 2**-127 on B cancel. With every A code
-    +6.0 and every B code +1.0, each output is 6 * K, although 6 * 2**127 is
-    past float32's range."""
+def test_mm_fp4_json_check_fails_nan_output():
+    """The committed JSON's check fails an all-NaN output. A check that allows
+    every element to mismatch and compares cosine similarity over finite
+    pairs only passes it."""
+    check = _json_check()
+    ref = torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16)
+    assert check(ref, ref.clone())
+    # One output may come in a list on one side, as default_check accepts.
+    assert check(ref, [ref.clone()])
+    assert not check(ref, torch.full_like(ref, float("nan")))
+    # Also when every element may mismatch: with no finite pair, the
+    # cosine check fails instead of comparing two empty vectors.
+    nan = torch.full_like(ref, float("nan"))
+    assert not check(ref, nan, max_mismatch_pct=100.0, min_cos_sim=0.9)
+    assert not check(nan, ref, max_mismatch_pct=100.0, min_cos_sim=0.9)
+    # One NaN element fails too, though the budget would allow one mismatch
+    # and the finite pair alone is parallel.
+    one_nan = torch.tensor([[1.0, float("nan")]], dtype=torch.bfloat16)
+    assert not check(ref, one_nan, max_mismatch_pct=50.0, min_cos_sim=0.9)
+    assert not check(ref, one_nan, max_mismatch_pct=50.0)
+    # Non-finite values must agree exactly too: NaN against +inf and +inf
+    # against -inf fail; the same infinity passes.
+    inf = torch.tensor([[1.0, float("inf")]], dtype=torch.bfloat16)
+    assert not check(inf, one_nan, max_mismatch_pct=50.0)
+    assert not check(inf, -inf, max_mismatch_pct=100.0)
+    assert check(inf, inf.clone())
+    assert check(nan, nan.clone(), max_mismatch_pct=100.0, min_cos_sim=0.9)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_json_check_matches_nan_where_the_reference_has_nan():
+    """A NaN in the reference (from a NaN scale byte) matches a NaN in the
+    output at the same element. A NaN anywhere else still fails."""
+    check = _json_check()
+    ref = torch.tensor([[float("nan"), 2.0]], dtype=torch.bfloat16)
+    assert check(ref, ref.clone())
+    assert not check(ref, torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16))
+    assert not check(ref, torch.full_like(ref, float("nan")))
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_json_check_fails_uniform_scale_error():
+    """The committed JSON's check fails an output off by a uniform scale (a
+    missing alpha of 0.5), which cosine similarity cannot see."""
+    check = _json_check()
+    ref = torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16)
+    assert check(ref, ref.clone())
+    assert not check(ref, ref * 2)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_json_check_finds_one_mismatch_in_a_large_output():
+    """One wrong element among 2**25 fails the check. A float32 mean of the
+    closeness mask rounds that share of mismatches to zero."""
+    check = _json_check()
+    ref = torch.ones(4096, 8192, dtype=torch.bfloat16)
+    actual = ref.clone()
+    actual[0, 0] = 2.0
+    assert check(ref, ref.clone())
+    assert not check(ref, actual)
+    # With a budget the mismatches are counted too: about 2.98e-6 percent.
+    assert not check(ref, actual, max_mismatch_pct=1e-6)
+    assert check(ref, actual, max_mismatch_pct=1e-5)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_json_reference_runs_standalone(monkeypatch):
+    """The committed JSON's reference runs with flashinfer unimportable, and
+    agrees with the plain decode-then-matmul."""
+    inputs, expected = _make_case(3, 256, 96, 16)
+    doc = json.loads(FP4_JSON.read_text())
+    for name in [m for m in sys.modules if m.split(".")[0] == "flashinfer"]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setitem(sys.modules, "flashinfer", None)  # import raises
+    namespace: dict = {}
+    exec(doc["reference"], namespace)  # noqa: S102
+    out = namespace["_mm_fp4_reference"](**inputs)
+    torch.testing.assert_close(out.float(), expected, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_trace_reads_k_and_n_from_packed_inputs():
+    """Without block_size, the trace records mm_fp4's default of 16."""
+    import flashinfer
+
+    m, n, k = 3, 256, 512
+    inputs, _ = _make_case(m, n, k, 16)
+    defn = flashinfer.gemm.mm_fp4.fi_trace(
+        a=inputs["A"],
+        b=inputs["B"],
+        a_descale=inputs["a_descale"],
+        b_descale=inputs["b_descale"],
+    )
+    assert defn["axes"]["K"]["value"] == k
+    assert defn["axes"]["N"]["value"] == n
+    assert defn["name"].endswith(f"_N{n}_K{k}_block_size16")
+    # fi_trace gets the call's keywords unbound, so the template assumes
+    # mm_fp4's defaults for the ones left out; they must stay mm_fp4's.
+    params = inspect.signature(inspect.unwrap(flashinfer.gemm.mm_fp4)).parameters
+    assumed = {
+        "block_size": 16,
+        "out_dtype": torch.bfloat16,
+        "use_nvfp4": True,
+        "use_8x4_sf_layout": False,
+        "backend": "auto",
+        "enable_pdl": True,
+    }
+    assert {key: params[key].default for key in assumed} == assumed
+
+
+def _trace_case(m, n, k, **kwargs):
+    import flashinfer
+
+    inputs, _ = _make_case(m, n, k, 16)
+    kwargs = {"block_size": 16, **kwargs}
+    return flashinfer.gemm.mm_fp4.fi_trace(
+        a=inputs["A"],
+        b=inputs["B"],
+        a_descale=inputs["a_descale"],
+        b_descale=inputs["b_descale"],
+        **kwargs,
+    )
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_recorded_init_builds_the_traced_n_and_k():
+    """The recorded init is replayed with the Var axes only, so its N and K
+    defaults must be this definition's, not 2048 and 7168."""
+    n, k = 256, 512
+    namespace = {}
+    exec(_trace_case(3, n, k)["init"], namespace)
+    defaults = namespace["_mm_fp4_init"].__kwdefaults__
+    assert (defaults["N"], defaults["K"]) == (n, k)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_trace_refuses_mxfp4():
+    """The definition describes NVFP4 only, so tracing an MXFP4 call raises
+    instead of writing a block_size 32 definition. NVFP4 is still traced."""
+    import flashinfer
+
+    inputs, _ = _make_case(3, 256, 512, 32)
+    with pytest.raises(ValueError):
+        flashinfer.gemm.mm_fp4.fi_trace(
+            a=inputs["A"],
+            b=inputs["B"],
+            a_descale=inputs["a_descale"],
+            b_descale=inputs["b_descale"],
+            block_size=32,
+        )
+    assert _trace_case(3, 256, 512)["name"].endswith("_block_size16")
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_trace_refuses_k_not_a_multiple_of_block_size():
+    """K = 510 has the scale buffers of K = 512 but no whole last block, so
+    tracing it raises instead of writing a definition its reference refuses."""
+    import flashinfer
+
+    inputs, _ = _make_case(3, 256, 512, 16)
+    # Dense operands, so that only the K check can refuse the call.
+    with pytest.raises(ValueError):
+        flashinfer.gemm.mm_fp4.fi_trace(
+            a=inputs["A"][:, :255].contiguous(),
+            b=inputs["B"][:255].T.contiguous().T,
+            a_descale=inputs["a_descale"],
+            b_descale=inputs["b_descale"],
+            block_size=16,
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("key", ["a_descale", "b_descale"])
+def test_mm_fp4_trace_refuses_flat_scales(key):
+    """The definition declares 2-D scale buffers, so tracing a call with a
+    flattened one raises instead of writing a definition without its axes."""
+    import flashinfer
+
+    inputs, _ = _make_case(3, 256, 512, 16)
+    call = {
+        "a": inputs["A"],
+        "b": inputs["B"],
+        "a_descale": inputs["a_descale"],
+        "b_descale": inputs["b_descale"],
+    }
+    call[key] = call[key].reshape(-1)
+    with pytest.raises(ValueError):
+        flashinfer.gemm.mm_fp4.fi_trace(block_size=16, **call)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("key", ["a_descale", "b_descale"])
+def test_mm_fp4_trace_refuses_a_call_without_a_scale(key):
+    """fi_trace without a scale tensor raises. Otherwise it would write a
+    definition with an unknown scale dtype under the full call's name."""
+    import flashinfer
+
+    inputs, _ = _make_case(128, 256, 512, 16)
+    call = {
+        "a": inputs["A"],
+        "b": inputs["B"],
+        "a_descale": inputs["a_descale"],
+        "b_descale": inputs["b_descale"],
+    }
+    del call[key]
+    with pytest.raises(ValueError):
+        flashinfer.gemm.mm_fp4.fi_trace(block_size=16, **call)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_trace_and_apply_refuse_an_out_not_shaped_m_n():
+    """Tracing and Trace Apply refuse a bfloat16 out that is not [M, N]: a
+    solution's [M, N] result would be broadcast into it."""
     from flashinfer.trace.templates.gemm import mm_fp4_trace
 
-    m, n, k = 2, 128, 128
-    a = torch.full((m, k // 2), 0x77, dtype=torch.uint8)  # two codes of +6.0
-    b = torch.full((n, k // 2), 0x22, dtype=torch.uint8).T  # two codes of +1.0
-    a_sf = torch.full((128, 4), 254, dtype=torch.uint8)  # UE8M0 254 is 2**127
-    b_sf = torch.full((n, 4), 0, dtype=torch.uint8).T  # UE8M0 0 is 2**-127
-    out = mm_fp4_trace.reference(a, b, a_sf, b_sf, block_size=32).float()
-    assert torch.equal(out, torch.full((m, n), 6.0 * k))
+    out = torch.empty(2, 128, 256, dtype=torch.bfloat16)
+    with pytest.raises(ValueError):
+        _trace_case(128, 256, 512, out=out)
+    inputs, _ = _make_case(128, 256, 512, 16)
+    namespace = {
+        "a": inputs["A"],
+        "b": inputs["B"],
+        "a_descale": inputs["a_descale"],
+        "b_descale": inputs["b_descale"],
+        "block_size": 16,
+        "out": out,
+    }
+    with pytest.raises(ValueError):
+        mm_fp4_trace.canonical_inputs(namespace)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_trace_refuses_an_empty_m():
+    """An empty M writes no definition: mm_fp4 does not run it, and the init
+    could not replay it."""
+    with pytest.raises(ValueError):
+        _trace_case(0, 256, 512)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "form",
+    [
+        "a_column_major",
+        "b_row_major",
+        "b_padded",
+        "a_descale_column_major",
+        "b_descale_row_major",
+        "out_column_major",
+    ],
+)
+def test_mm_fp4_trace_and_apply_refuse_other_layouts(form):
+    """mm_fp4's callers pass dense operands. Each other layout below has the
+    same shape and the values in another byte order. Tracing and Trace Apply
+    refuse each one; the dense call is traced."""
+    import flashinfer
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+
+    m, n, k = 128, 256, 512
+    inputs, _ = _make_case(m, n, k, 16)
+    call = {
+        "a": inputs["A"],
+        "b": inputs["B"],
+        "a_descale": inputs["a_descale"],
+        "b_descale": inputs["b_descale"],
+        "block_size": 16,
+    }
+    flashinfer.gemm.mm_fp4.fi_trace(**call)
+    if form == "a_column_major":
+        call["a"] = call["a"].T.contiguous().T
+    elif form == "b_row_major":
+        call["b"] = call["b"].contiguous()
+    elif form == "b_padded":
+        wide = torch.zeros(n, k // 2 + 16, dtype=torch.uint8)
+        wide[:, : k // 2] = call["b"].T
+        call["b"] = wide[:, : k // 2].T
+    elif form == "a_descale_column_major":
+        call["a_descale"] = call["a_descale"].T.contiguous().T
+    elif form == "b_descale_row_major":
+        call["b_descale"] = call["b_descale"].contiguous()
+    else:
+        call["out"] = torch.empty(n, m, dtype=torch.bfloat16).T
+    with pytest.raises(ValueError):
+        flashinfer.gemm.mm_fp4.fi_trace(**call)
+    with pytest.raises(ValueError):
+        mm_fp4_trace.canonical_inputs(call)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_json_check_budget_is_exact():
+    """A mismatch budget is decided from the exact count: 1 wrong element of
+    10 passes at 10% and 2 of 10 fail."""
+    check = _json_check()
+    ref = torch.ones(1, 10, dtype=torch.bfloat16)
+    one, two = ref.clone(), ref.clone()
+    one[0, 0] = 2.0
+    two[0, :2] = 2.0
+    assert check(ref, one, max_mismatch_pct=10.0)
+    assert not check(ref, two, max_mismatch_pct=10.0)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_json_check_cosine_holds_for_large_values():
+    """With min_cos_sim, an output of opposite sign near 1e20 fails and an
+    identical one passes. A float32 cosine overflows there: to a NaN, which
+    passes any threshold, or to an infinite norm, which fails a parallel
+    output."""
+    check = _json_check()
+    ref = torch.tensor([[1e20, 1e20]], dtype=torch.bfloat16)
+    flipped = torch.tensor([[1e20, -1e20]], dtype=torch.bfloat16)
+    assert check(ref, ref.clone(), max_mismatch_pct=50.0, min_cos_sim=0.9)
+    assert not check(ref, flipped, max_mismatch_pct=50.0, min_cos_sim=0.9)
+    big = torch.full((1, 4), 1e20, dtype=torch.bfloat16)
+    assert check(big, torch.ones_like(big), max_mismatch_pct=100.0, min_cos_sim=0.9)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_json_check_cosine_at_the_threshold_bounds():
+    """An output equal or parallel to the reference has cosine 1, though
+    the float64 quotient rounds below 1 for [1, 1] against [1, 1] or [2, 2].
+    A zero reference against another output has cosine 0, which a threshold
+    of 0 accepts."""
+    check = _json_check()
+    ones = torch.ones(1, 2, dtype=torch.bfloat16)
+    assert check(ones, ones.clone(), min_cos_sim=1.0)
+    assert check(ones, ones * 2, max_mismatch_pct=100.0, min_cos_sim=1.0)
+    assert not check(ones, -ones, max_mismatch_pct=100.0, min_cos_sim=1.0)
+    zero = torch.zeros(1, 2, dtype=torch.bfloat16)
+    other = torch.tensor([[1.0, 0.0]], dtype=torch.bfloat16)
+    assert check(zero, other, max_mismatch_pct=50.0, min_cos_sim=0.0)
+    assert not check(zero, other, max_mismatch_pct=50.0, min_cos_sim=0.1)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_json_check_fails_another_output_dtype():
+    """The committed JSON's check fails a float16 output with the bfloat16
+    reference's values: the definition outputs bfloat16."""
+    check = _json_check()
+    ref = torch.ones(4, 8, dtype=torch.bfloat16)
+    assert check(ref, ref.clone())
+    assert not check(ref, ref.to(torch.float16))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("key", ["a", "b", "a_descale", "b_descale"])
+def test_mm_fp4_apply_refuses_a_none_operand_or_scale(key):
+    """Trace Apply refuses a call that passes None for A, B or a scale, or
+    omits one, as fi_trace does. So mm_fp4 rejects it, not a solution."""
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+
+    inputs, _ = _make_case(128, 256, 512, 16)
+    call = {
+        "a": inputs["A"],
+        "b": inputs["B"],
+        "a_descale": inputs["a_descale"],
+        "b_descale": inputs["b_descale"],
+        "block_size": 16,
+    }
+    mm_fp4_trace.canonical_inputs(dict(call))
+    with pytest.raises(ValueError):
+        mm_fp4_trace.canonical_inputs({k: v for k, v in call.items() if k != key})
+    call[key] = None
+    with pytest.raises(ValueError):
+        mm_fp4_trace.canonical_inputs(call)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("key", ["b", "a_descale", "b_descale", "out", "alpha"])
+def test_mm_fp4_trace_and_apply_refuse_mixed_devices(key):
+    """Tracing and Trace Apply refuse an operand, scale, alpha or out on another
+    device than A (here the meta device)."""
+    import flashinfer
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+
+    inputs, _ = _make_case(128, 256, 512, 16)
+    call = {
+        "a": inputs["A"],
+        "b": inputs["B"],
+        "a_descale": inputs["a_descale"],
+        "b_descale": inputs["b_descale"],
+        "out": torch.empty(128, 256, dtype=torch.bfloat16),
+        "alpha": torch.ones(1, dtype=torch.float32),
+        "block_size": 16,
+    }
+    mm_fp4_trace.canonical_inputs(dict(call))
+    if key in ("b", "b_descale"):
+        call[key] = call[key].T.to("meta").T
+    else:
+        call[key] = call[key].to("meta")
+    with pytest.raises(ValueError):
+        flashinfer.gemm.mm_fp4.fi_trace(**call)
+    with pytest.raises(ValueError):
+        mm_fp4_trace.canonical_inputs(call)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_apply_writes_the_callers_out():
+    """Trace Apply writes a solution's C into the caller's ``out`` and returns
+    that buffer, as mm_fp4 does. Without ``out`` it returns the result."""
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+    from flashinfer.trace_apply import adapt
+
+    inputs, _ = _make_case(128, 256, 512, 16)
+    call = {
+        "a": inputs["A"],
+        "b": inputs["B"],
+        "a_descale": inputs["a_descale"],
+        "b_descale": inputs["b_descale"],
+        "block_size": 16,
+    }
+    result = torch.full((128, 256), 3.0, dtype=torch.bfloat16)
+
+    def solution(**kwargs):
+        return result.clone()
+
+    for out in [torch.zeros(128, 256, dtype=torch.bfloat16), None]:
+        namespace = mm_fp4_trace.canonical_inputs(dict(call, out=out))
+        ret = adapt.adapt_and_call(
+            template=mm_fp4_trace,
+            fn=solution,
+            namespace=namespace,
+            dps=False,
+            is_inplace=False,
+            dests=adapt.output_dests(mm_fp4_trace),
+        )
+        assert torch.equal(ret, result)
+        if out is not None:
+            assert ret is out
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_trace_records_alpha_length():
+    """No alpha and a one-value alpha are recorded as ``alpha_len`` 1."""
+    for alpha in [None, torch.ones(1, dtype=torch.float32)]:
+        defn = _trace_case(3, 256, 512, alpha=alpha)
+        assert defn["axes"]["alpha_len"]["value"] == 1
+        assert defn["inputs"]["alpha"]["shape"] == ["alpha_len"]
+    assert "alpha_len == 1" in defn["constraints"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"alpha": torch.ones(128, dtype=torch.float32)},
+        {"alpha": 0.5},
+        {"use_8x4_sf_layout": True},
+        {"backend": "trtllm"},
+        {"backend": "cake"},
+        {"out_dtype": torch.float16},
+        {"out": torch.empty(128, 256, dtype=torch.float16)},
+        {"block_size": torch.tensor([16, 32])},
+    ],
+)
+def test_mm_fp4_trace_refuses_calls_the_definition_does_not_describe(call):
+    """Tracing refuses the calls Trace Apply refuses: a per-token or Python
+    float alpha, 8x4 scales, trtllm's shuffled weight and a float16 output.
+    So does the cake backend, which runs only a per-token alpha.
+    A float alpha has no length to record as alpha_len. A tensor block_size
+    is refused as a block_size that is not an int. None of them writes
+    a definition under the name a supported call traces to. At M=128 an 8x4
+    scale buffer has the 128x4 shape, so only the layout argument tells them
+    apart."""
+    with pytest.raises(ValueError):
+        _trace_case(128, 256, 512, **call)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("key", ["a_descale", "b_descale"])
+def test_mm_fp4_trace_and_apply_refuse_reshaped_scales(key):
+    """Tracing and Trace Apply refuse a 2-D view of a scale buffer's bytes with
+    another shape. It would otherwise be recorded with other axes."""
+    import flashinfer
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+
+    inputs, _ = _make_case(130, 256, 512, 16)
+    call = {
+        "a": inputs["A"],
+        "b": inputs["B"],
+        "a_descale": inputs["a_descale"],
+        "b_descale": inputs["b_descale"],
+        "block_size": 16,
+    }
+    # Reshape the dense buffer (B's is b_descale.T) and keep its orientation,
+    # so that only the shape check can refuse the call.
+    buf = call[key].T if key == "b_descale" else call[key]
+    rows, cols = buf.shape
+    buf = buf.contiguous().reshape(rows // 2, cols * 2)
+    call[key] = buf.T if key == "b_descale" else buf
+    with pytest.raises(ValueError):
+        flashinfer.gemm.mm_fp4.fi_trace(**call)
+    with pytest.raises(ValueError):
+        mm_fp4_trace.canonical_inputs(call)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_uint8_scales_trace_and_apply_as_float8():
+    """uint8 NVFP4 scales trace like their float8_e4m3fn view.
+
+    A solution gets them as float8_e4m3fn, with the same bytes."""
+    import flashinfer
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+
+    inputs, _ = _make_case(3, 256, 512, 16)
+    a_sf = inputs["a_descale"].view(torch.uint8)
+    b_sf = inputs["b_descale"].view(torch.uint8)
+    call = dict(a=inputs["A"], b=inputs["B"], a_descale=a_sf, b_descale=b_sf)
+    as_float8 = dict(call, a_descale=inputs["a_descale"], b_descale=inputs["b_descale"])
+    trace = flashinfer.gemm.mm_fp4.fi_trace
+    assert trace(**call, block_size=16) == trace(**as_float8, block_size=16)
+    namespace = mm_fp4_trace.canonical_inputs(dict(call, block_size=16))
+    assert namespace["a_descale"].dtype == inputs["a_descale"].dtype
+    assert torch.equal(namespace["b_descale"].view(torch.uint8), b_sf)
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_apply_inputs_take_one_alpha_as_shape_1():
+    """Trace Apply hands a solution a one-value alpha as shape (1,), the
+    definition's shape. It refuses a per-token alpha, so the mm_fp4 call
+    stands for it."""
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+
+    inputs, _ = _make_case(128, 256, 512, 16)
+    call = {
+        "a": inputs["A"],
+        "b": inputs["B"],
+        "a_descale": inputs["a_descale"],
+        "b_descale": inputs["b_descale"],
+        "block_size": 16,
+    }
+    scalar = torch.tensor(0.5, dtype=torch.float32)
+    namespace = mm_fp4_trace.canonical_inputs(dict(call, alpha=scalar))
+    assert namespace["alpha"].shape == (1,)
+    assert namespace["block_size"] == 16
+    assert mm_fp4_trace.canonical_inputs(dict(call, alpha=None))["alpha"] is None
+    with pytest.raises(ValueError):
+        mm_fp4_trace.canonical_inputs(
+            dict(call, alpha=torch.ones(3, dtype=torch.float32))
+        )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"use_8x4_sf_layout": True},
+        {"backend": "trtllm"},
+        {"out_dtype": torch.float16},
+        {"out": torch.empty(2, 2, dtype=torch.float16)},
+        {"out": []},
+        {"a_descale": torch.ones(8, dtype=torch.float8_e4m3fn)},
+        {"b_descale": torch.ones(8, dtype=torch.float8_e4m3fn)},
+        {"block_size": 32, "use_nvfp4": False},
+        {"block_size": 16.0},
+        {"block_size": torch.tensor([16, 32])},
+        {"use_nvfp4": False},
+        {"alpha": torch.ones(1, dtype=torch.float16)},
+        {"a_descale": torch.ones(128, 32, dtype=torch.float32)},
+        {
+            "a": torch.zeros(3, 256, dtype=torch.uint8),
+            "b": torch.zeros(256, 248, dtype=torch.uint8).T,
+        },
+        {
+            "a": torch.zeros(3, 256, dtype=torch.float32),
+            "b": torch.zeros(256, 256, dtype=torch.uint8).T,
+        },
+    ],
+)
+def test_mm_fp4_apply_keeps_calls_the_definition_does_not_describe(call):
+    """These calls share the definition name. They are 8x4 scales, trtllm's
+    shuffled weight and a float16 output (out_dtype or out). So are flat or
+    float32 scale buffers, float32 A, and A and B with different packed K.
+    An MXFP4
+    call would route to a block_size 32 name. A float block_size of 16.0,
+    which mm_fp4 runs, would reach a solution as a float; a tensor block_size
+    is refused the same way. use_nvfp4=False, which
+    mm_fp4 refuses with block_size 16, and a float16 alpha would be
+    recorded as this definition. Trace Apply refuses them, so the mm_fp4
+    call stands."""
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+
+    inputs, _ = _make_case(128, 256, 512, 16)
+    default = {
+        "a": inputs["A"],
+        "b": inputs["B"],
+        "a_descale": inputs["a_descale"],
+        "b_descale": inputs["b_descale"],
+        "use_8x4_sf_layout": False,
+        "backend": "auto",
+        "out_dtype": torch.bfloat16,
+    }
+    mm_fp4_trace.canonical_inputs(dict(default))
+    with pytest.raises(ValueError):
+        mm_fp4_trace.canonical_inputs(dict(default, **call))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "backend", ["cudnn", "cutlass", "cute-dsl", "cutedsl_low_latency", "b12x"]
+)
+def test_mm_fp4_apply_keeps_calls_that_name_a_backend(backend):
+    """Trace Apply substitutes only backend="auto" calls. A call that names a
+    backend keeps mm_fp4's own checks for it. Tracing still records it."""
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+
+    inputs, _ = _make_case(128, 256, 512, 16)
+    call = {
+        "a": inputs["A"],
+        "b": inputs["B"],
+        "a_descale": inputs["a_descale"],
+        "b_descale": inputs["b_descale"],
+        "block_size": 16,
+        "backend": "auto",
+    }
+    mm_fp4_trace.canonical_inputs(dict(call))
+    with pytest.raises(ValueError):
+        mm_fp4_trace.canonical_inputs(dict(call, backend=backend))
+    # A solution does not get enable_pdl, so a call that turns PDL off stays.
+    mm_fp4_trace.canonical_inputs(dict(call, enable_pdl=True))
+    with pytest.raises(ValueError):
+        mm_fp4_trace.canonical_inputs(dict(call, enable_pdl=False))
+    with pytest.raises(ValueError):
+        mm_fp4_trace.canonical_inputs(dict(call, enable_pdl=0))
+    assert _trace_case(128, 256, 512, backend=backend)["name"].startswith(
+        "gemm_fp4_v2_"
+    )
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_apply_binds_calls_with_skip_check():
+    """skip_check, which @backend_requirement adds, is not in mm_fp4's
+    signature. A call with it still binds, positional operands and defaults
+    included, so it gets the definition name with _block_size16. An API
+    without the decorator keeps skip_check, which it does not take. A call
+    that does not bind (a misspelled keyword, or A passed twice) raises, so
+    Apply hands it to mm_fp4, which reports it."""
+    import flashinfer.gemm
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+    from flashinfer.trace_apply.apply import _decorator_keywords, bind_namespace
+
+    # Apply binds against the undecorated function, as the trace registry
+    # holds it, with the keywords of the live API's decorators.
+    original = inspect.unwrap(flashinfer.gemm.mm_fp4)
+    drop = _decorator_keywords(flashinfer.gemm.mm_fp4)
+    assert drop == ("skip_check",)
+    inputs, _ = _make_case(128, 256, 512, 16)
+    operands = (inputs["A"], inputs["B"], inputs["a_descale"], inputs["b_descale"])
+    keywords = dict(zip(("a", "b", "a_descale", "b_descale"), operands, strict=True))
+    for args, kwargs in [((), keywords), (operands, {})]:
+        namespace = bind_namespace(original, args, dict(kwargs, skip_check=False), drop)
+        assert "skip_check" not in namespace
+        assert namespace["a"] is inputs["A"]
+        assert mm_fp4_trace.canonical_inputs(namespace)["block_size"] == 16
+
+    # An API without @backend_requirement does not take skip_check.
+    def plain(a, b=1):
+        return a
+
+    assert _decorator_keywords(plain) == ()
+    assert "skip_check" in bind_namespace(plain, (0,), {"skip_check": False})
+    for args, kwargs in [
+        ((), dict(keywords, out_dytpe=torch.float16)),
+        (operands[:1], keywords),
+    ]:
+        with pytest.raises(TypeError):
+            bind_namespace(original, args, dict(kwargs, skip_check=False), drop)
+
+
+@pytest.mark.cpu_only
+def test_apply_binds_skip_check_only_for_a_template_that_opts_in(monkeypatch, tmp_path):
+    """mm_bf16 also has @backend_requirement, but its template does not opt
+    in, so Apply does not drop skip_check before binding its calls.
+    mm_bf16(A, B, bias=bias, skip_check=False) does not bind and runs in
+    mm_bf16, which refuses these CPU tensors. mm_bf16(a=A, b=B,
+    skip_check=False) reaches the gemm_bf16 solution, as the same call
+    without skip_check does."""
+    import flashinfer.gemm
+    import flashinfer.trace_apply as ta
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+
+    assert mm_fp4_trace.binds_decorator_keywords
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    a = torch.randn(8, 64, dtype=torch.bfloat16)
+    b = torch.randn(32, 64, dtype=torch.bfloat16).T
+    bias = torch.ones(32, dtype=torch.bfloat16)
+    name = flashinfer.gemm.mm_bf16.fi_trace(save_dir=tmp_path, a=a, b=b)["name"]
+    ran = []
+
+    def solution(**kwargs):
+        ran.append(kwargs)
+        return torch.zeros(8, 32, dtype=torch.bfloat16)
+
+    ta.enable_apply({name: solution})
+    try:
+        with pytest.raises(ValueError, match="cuda"):
+            flashinfer.gemm.mm_bf16(a, b, bias=bias, skip_check=False)
+        assert ran == []
+        # mm_bf16 itself would refuse the CPU tensors; the solution's result
+        # comes back instead.
+        out = flashinfer.gemm.mm_bf16(a=a, b=b, skip_check=False)
+        assert len(ran) == 1
+        assert torch.equal(out, torch.zeros(8, 32, dtype=torch.bfloat16))
+    finally:
+        ta.disable_apply()
 
 
 @pytest.mark.cpu_only
@@ -291,588 +1021,124 @@ def test_mm_fp4_reference_ignores_autocast():
     a_codes[:, :256] = 2  # +1.0
     a_codes[:, 256:258] = 1  # +0.5, so each row of A sums to 257
     w_codes = torch.full((n, k), 2, dtype=torch.int64)  # +1.0
-    ones = torch.ones(max(m, n), k // 16)
-    a_buf = _swizzle_128x4(ones[:m], 448.0).to(torch.float8_e4m3fn)
-    w_buf = _swizzle_128x4(ones[:n], 448.0).to(torch.float8_e4m3fn)
-    inputs = dict(
-        A=_pack_along_k(a_codes),
-        B=_pack_along_k(w_codes).T,
-        a_descale=a_buf,
-        b_descale=w_buf.T,
-        alpha=torch.tensor([1.5]),
-        block_size=16,
-    )
+    ones = torch.ones(max(m, n), k // 16, dtype=torch.float8_e4m3fn)
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        out = mm_fp4_trace.reference(**inputs)
+        out = mm_fp4_trace.reference(
+            _pack_along_k(a_codes),
+            _pack_along_k(w_codes).T,
+            _scale_buffer(ones[:m], 16),
+            _scale_buffer(ones[:n], 16).T,
+            alpha=torch.tensor([1.5]),
+            block_size=16,
+        )
     assert torch.equal(out.float(), torch.full((m, n), 386.0))
 
 
 @pytest.mark.cpu_only
-def test_mm_fp4_reference_applies_alpha():
-    """alpha (NVFP4's global scale) multiplies the output, as in mm_fp4.
-
-    Also checks that the reference refuses inputs it cannot read:
-
-    - An alpha that is not float32 or holds more values.
-    - A bad block size or K.
-    - Scale buffers of the wrong size, shape or dtype.
-    - A B or b_descale that is not the transposed view.
-    - Operands that are not FP4 bytes.
-    """
+def test_mm_fp4_reference_reads_ue8m0_0xff_as_nan():
+    """The reference decodes a UE8M0 scale byte 0xFF as NaN (OCP MX spec), not
+    2**128. With every code +1.0, the row it scales is NaN (2**128 would give
+    inf) and every element of the other row is K."""
     from flashinfer.trace.templates.gemm import mm_fp4_trace
 
-    inputs, expected = _make_case(130, 64, 128, 16, seed=5)
-    alpha = torch.tensor([0.25])
-    out = mm_fp4_trace.reference(**inputs, alpha=alpha).float()
-    torch.testing.assert_close(out, expected * 0.25, rtol=1e-2, atol=1e-2)
-    # A one-value alpha of another shape gives the same [M, N] output.
-    for shape in ((), (1, 1, 1)):
-        out_s = mm_fp4_trace.reference(**inputs, alpha=alpha.reshape(shape)).float()
-        torch.testing.assert_close(out_s, out, rtol=0, atol=0)
-
-    # The template declares one global alpha, so a per-token alpha is refused.
-    with pytest.raises(ValueError, match="one global alpha"):
-        mm_fp4_trace.reference(**inputs, alpha=torch.ones(130))
-    # The template declares alpha float32 (mm_fp4 refuses other dtypes).
-    for dtype in (torch.float64, torch.bfloat16):
-        with pytest.raises(ValueError, match="alpha must be float32"):
-            mm_fp4_trace.reference(**inputs, alpha=alpha.to(dtype))
-    # A block size other than 16 or 32, or one that does not divide K, is
-    # refused.
-    with pytest.raises(ValueError, match="block_size must be 16 or 32"):
-        mm_fp4_trace.reference(**dict(inputs, block_size=8))
-    inputs48, _ = _make_case(130, 64, 48, 16)  # K = 48 is not a multiple of 32
-    with pytest.raises(ValueError, match="not a multiple"):
-        mm_fp4_trace.reference(**dict(inputs48, block_size=32))
-    # An a_descale with the right count in the other orientation is refused.
-    a_sf = inputs["a_descale"]
-    with pytest.raises(ValueError, match=r"a_descale has shape \(\d+, \d+\); expected"):
-        mm_fp4_trace.reference(
-            **dict(inputs, a_descale=a_sf.reshape(a_sf.shape[1], -1))
-        )
-    # A scale buffer that is not the padded 128x4 size is refused.
-    with pytest.raises(ValueError, match="a_descale holds"):
-        mm_fp4_trace.reference(**dict(inputs, a_descale=inputs["a_descale"][:-1]))
-    # B with a K/2 that does not match A, or not the transposed view, is refused.
-    with pytest.raises(ValueError, match="are not"):
-        mm_fp4_trace.reference(**dict(inputs, B=inputs["B"][:-1]))
-    with pytest.raises(ValueError, match="B must be the transposed view"):
-        mm_fp4_trace.reference(**dict(inputs, B=inputs["B"].contiguous()))
-    # A 1-D scale buffer and a non-contiguous a_descale are refused.
-    with pytest.raises(ValueError, match="scale buffers must be 2-D"):
-        mm_fp4_trace.reference(**dict(inputs, a_descale=inputs["a_descale"].flatten()))
-    a_sf = inputs["a_descale"]
-    a_sf_strided = a_sf.T.contiguous().T  # same shape, column-major storage
-    with pytest.raises(ValueError, match="a_descale must be contiguous"):
-        mm_fp4_trace.reference(**dict(inputs, a_descale=a_sf_strided))
-    # b_descale not passed as the transposed view is refused.
-    with pytest.raises(ValueError, match="transposed view"):
-        mm_fp4_trace.reference(
-            **dict(inputs, b_descale=inputs["b_descale"].contiguous())
-        )
-    # The same number of scales in the other orientation is refused too.
-    with pytest.raises(ValueError, match="b_descale has shape"):
-        mm_fp4_trace.reference(
-            # a transposed view of a buffer in the other orientation
-            **dict(inputs, b_descale=inputs["b_descale"].contiguous().T)
-        )
-    with pytest.raises(ValueError, match="FP4 operands must be uint8"):
-        mm_fp4_trace.reference(**dict(inputs, A=inputs["A"].float()))
-    longer = torch.cat([inputs["a_descale"], inputs["a_descale"][:1]])
-    with pytest.raises(ValueError, match="a_descale holds"):
-        mm_fp4_trace.reference(**dict(inputs, a_descale=longer))
-    # Scales of another dtype are refused, not reinterpreted.
-    bad = dict(inputs, a_descale=inputs["a_descale"].float())
-    with pytest.raises(ValueError, match="scales must be uint8 or float8_e4m3fn"):
-        mm_fp4_trace.reference(**bad)
+    m, n, k = 2, 128, 128
+    a = torch.full((m, k // 2), 0x22, dtype=torch.uint8)  # two codes of +1.0
+    b = torch.full((n, k // 2), 0x22, dtype=torch.uint8).T
+    a_grid = torch.full((m, k // 32), 127, dtype=torch.uint8)  # UE8M0 127 is 1.0
+    a_grid[0, 0] = 255  # row 0, first block of K
+    a_sf = _scale_buffer(a_grid, 32)
+    b_sf = _scale_buffer(torch.full((n, k // 32), 127, dtype=torch.uint8), 32).T
+    out = mm_fp4_trace.reference(a, b, a_sf, b_sf, block_size=32).float()
+    assert torch.isnan(out[0]).all()
+    assert torch.equal(out[1], torch.full((n,), float(k)))
 
 
 @pytest.mark.cpu_only
-def test_mm_fp4_json_reference_matches_source():
-    """The committed JSON must be the definition the template renders now.
+@pytest.mark.parametrize("flush_denormal", [False, True])
+def test_mm_fp4_reference_keeps_mxfp4_scales_that_cancel_finite(flush_denormal):
+    """UE8M0 scales of 2**127 on A and 2**-127 on B cancel. Every A code is
+    +6.0 and every B code is +1.0, so each output is 6 * K. 6 * 2**127 is past
+    float32's range. 2**-127 is a float32 denormal. The result must hold with
+    denormal flushing on as well."""
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
 
-    The whole definition is compared (reference, init, axes, inputs and the
-    rest), so a template change cannot leave a stale copy behind.
-    """
+    m, n, k = 2, 128, 128
+    a = torch.full((m, k // 2), 0x77, dtype=torch.uint8)  # two codes of +6.0
+    b = torch.full((n, k // 2), 0x22, dtype=torch.uint8).T  # two codes of +1.0
+    # UE8M0 254 is 2**127 and UE8M0 0 is 2**-127.
+    a_sf = _scale_buffer(torch.full((m, k // 32), 254, dtype=torch.uint8), 32)
+    b_sf = _scale_buffer(torch.full((n, k // 32), 0, dtype=torch.uint8), 32).T
+    # set_flush_denormal returns success, not the previous mode: read the mode
+    # from a denormal product so the finally block restores it.
+    was_flushing = bool((torch.tensor([2.0**-140]) * 1.0).item() == 0.0)
+    if not torch.set_flush_denormal(flush_denormal):
+        pytest.skip(f"this CPU cannot set flush_denormal={flush_denormal}")
+    try:
+        out = mm_fp4_trace.reference(a, b, a_sf, b_sf, block_size=32).float()
+    finally:
+        torch.set_flush_denormal(was_flushing)
+    assert torch.equal(out, torch.full((m, n), 6.0 * k))
+
+
+@pytest.mark.cpu_only
+def test_mm_fp4_init_refuses_mxfp4_block_size():
+    """The init builds NVFP4 inputs. With block_size 32 it would give E4M3
+    scales that the reference reads as UE8M0, so it refuses 32 first."""
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
+
+    with pytest.raises(ValueError):
+        mm_fp4_trace.init(M=128, N=256, K=512, block_size=32, device="cpu")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.skipif(
+    not hasattr(torch, "float4_e2m1fn_x2"), reason="torch has no float4_e2m1fn_x2"
+)
+def test_mm_fp4_float4_operands_trace_and_apply_as_uint8():
+    """float4_e2m1fn_x2 A and B trace like their uint8 view, and a solution
+    gets them as uint8, with the same bytes."""
     import flashinfer
-
-    m, k, n, bs = 128, 7168, 2048, 16
-    # uint8 scale bytes, the dtype nvfp4_quantize and the init return.
-    ones = torch.ones(max(m, n), k // bs, dtype=torch.float8_e4m3fn).view(torch.uint8)
-    definition = flashinfer.gemm.mm_fp4.fi_trace(
-        a=torch.zeros(m, k // 2, dtype=torch.uint8),
-        b=torch.zeros(n, k // 2, dtype=torch.uint8).T,
-        a_descale=ones[:m].contiguous(),
-        b_descale=ones[:n].contiguous().T,
-        block_size=bs,
-    )
-    committed = json.loads(FP4_JSON.read_text())
-    assert committed == json.loads(json.dumps(definition))
-
-
-@pytest.mark.cpu_only
-def test_mm_fp4_json_reference_runs_standalone():
-    """The committed JSON's reference must exec without flashinfer and agree.
-
-    Its functions' annotations must resolve too (typing.get_type_hints). The
-    source starts with ``from __future__ import annotations``, so exec alone
-    never evaluates them and would miss a name such as Optional left unimported.
-    """
-    import inspect
-    import typing
-
-    doc = json.loads(FP4_JSON.read_text())
-    for part in ("reference", "init"):
-        ns: dict = {}
-        exec(doc[part], ns)
-        for obj in ns.values():
-            if inspect.isfunction(obj) and obj.__module__ == ns.get("__name__"):
-                typing.get_type_hints(obj)
-    namespace: dict = {}
-    exec(doc["reference"], namespace)
-    inputs, expected = _make_case(3, 256, 96, 16)
-    out = namespace["_mm_fp4_reference"](**inputs)
-    torch.testing.assert_close(out.float(), expected, rtol=1e-2, atol=1e-2)
-
-
-@pytest.mark.cpu_only
-def test_mm_fp4_trace_reads_k_and_n_from_packed_inputs():
-    import flashinfer
-
-    m, n, k = 3, 256, 512
-    inputs, _ = _make_case(m, n, k, 16)
-    defn = flashinfer.gemm.mm_fp4.fi_trace(
-        a=inputs["A"],
-        b=inputs["B"],
-        a_descale=inputs["a_descale"],
-        b_descale=inputs["b_descale"],
-        block_size=16,
-    )
-    assert defn["axes"]["K"]["value"] == k
-    assert defn["axes"]["N"]["value"] == n
-
-
-@pytest.mark.cpu_only
-def test_mm_fp4_exported_init_defaults_to_the_traced_n_and_k():
-    """The init in a definition traced at N = 256, K = 512 builds those
-    shapes when given only M; the committed definition keeps 2048 and 7168."""
-    import flashinfer
+    from flashinfer.trace.templates.gemm import mm_fp4_trace
 
     inputs, _ = _make_case(3, 256, 512, 16)
-    defn = flashinfer.gemm.mm_fp4.fi_trace(
+    call = dict(
         a=inputs["A"],
         b=inputs["B"],
         a_descale=inputs["a_descale"],
         b_descale=inputs["b_descale"],
         block_size=16,
     )
-    for doc, (n, k) in (
-        (defn, (256, 512)),
-        (json.loads(FP4_JSON.read_text()), (2048, 7168)),
-    ):
-        namespace: dict = {}
-        exec(doc["init"], namespace)
-        defaults = namespace["_mm_fp4_init"].__kwdefaults__
-        assert (defaults["N"], defaults["K"]) == (n, k)
+    as_fp4 = dict(
+        call,
+        a=inputs["A"].view(torch.float4_e2m1fn_x2),
+        b=inputs["B"].view(torch.float4_e2m1fn_x2),
+    )
+    trace = flashinfer.gemm.mm_fp4.fi_trace
+    assert trace(**as_fp4) == trace(**call)
+    namespace = mm_fp4_trace.canonical_inputs(as_fp4)
+    assert namespace["a"].dtype == namespace["b"].dtype == torch.uint8
+    assert torch.equal(namespace["b"], inputs["B"])
 
 
 @pytest.mark.cpu_only
-def test_mm_fp4_omitted_block_size_traces_and_applies_as_16(monkeypatch):
-    """A call that omits block_size records the same definition as one that
-    passes 16 (mm_fp4's default), and Trace Apply routes it to that
-    definition's solution."""
-    import functools
-
-    import flashinfer.trace_apply as ta
-    from flashinfer.gemm import gemm_base
-
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    operands = {
-        "a": torch.zeros(128, 64, dtype=torch.uint8),
-        "b": torch.zeros(256, 64, dtype=torch.uint8).T,
-        "a_descale": torch.ones(128, 8, dtype=torch.float8_e4m3fn),
-        "b_descale": torch.ones(256, 8, dtype=torch.float8_e4m3fn).T,
-    }
-    omitted = gemm_base.mm_fp4.fi_trace(**operands)
-    assert omitted == gemm_base.mm_fp4.fi_trace(**operands, block_size=16)
-    calls = []
-
-    def solution(**inputs):
-        calls.append(inputs)
-        return torch.zeros(128, 256, dtype=torch.bfloat16)
-
-    @functools.wraps(gemm_base.mm_fp4)
-    def cpu_original(*args, **kwargs):
-        raise AssertionError("the call should reach the solution")
-
-    monkeypatch.setattr(gemm_base, "mm_fp4", cpu_original)
-    ta.disable_apply()
-    try:
-        assert ta.enable_apply({omitted["name"]: solution})
-        gemm_base.mm_fp4(**operands)
-        assert len(calls) == 1
-    finally:
-        ta.disable_apply()
-
-
-@pytest.mark.parametrize(
-    "kwargs, traced",
-    [
-        ({"backend": "auto", "use_8x4_sf_layout": False}, True),
-        ({"backend": "cutlass", "use_8x4_sf_layout": False}, True),
-        ({"backend": "cutlass", "use_8x4_sf_layout": True}, False),
-        ({"backend": "trtllm", "use_8x4_sf_layout": False}, False),
-        ({"backend": "cute-dsl", "alpha": torch.tensor([1.0, 2.0])}, False),
-        ({"backend": "cute-dsl", "alpha": torch.tensor([2.0])}, True),
-        ({"backend": "cute-dsl", "alpha": torch.tensor(2.0)}, True),
-        ({"backend": "cute-dsl", "alpha": torch.ones(1, 1, 1)}, True),
-        # alpha is declared float32, and mm_fp4 refuses other dtypes.
-        (
-            {"backend": "cute-dsl", "alpha": torch.tensor([2.0], dtype=torch.float64)},
-            False,
-        ),
-        (
-            {"backend": "cute-dsl", "alpha": torch.tensor([2.0], dtype=torch.bfloat16)},
-            False,
-        ),
-        ({"backend": "cudnn", "block_size": 32, "use_nvfp4": False}, False),
-        ({"backend": "b12x"}, True),
-        # cake takes one alpha per row of a; it is not traced, even for M = 1.
-        ({"backend": "cake", "alpha": torch.ones(4)}, False),
-        (
-            {
-                "backend": "cake",
-                "a": torch.zeros(1, 64, dtype=torch.uint8),
-                "alpha": torch.tensor([2.0]),
-            },
-            False,
-        ),
-        # MXFP4 codes with block_size 16 is a call mm_fp4 refuses.
-        ({"backend": "cudnn", "use_nvfp4": False}, False),
-        # K = 8 is not a multiple of the block size 16.
-        (
-            {
-                "backend": "cutlass",
-                "a": torch.zeros(128, 4, dtype=torch.uint8),
-                "b": torch.zeros(256, 4, dtype=torch.uint8).T,
-            },
-            False,
-        ),
-        ({"backend": "cutedsl_low_latency"}, True),
-        ({"backend": "auto", "batch_invariant": True}, False),
-        ({"backend": "cutlass", "a": torch.zeros(128, 5, dtype=torch.uint8)}, False),
-        ({"backend": "cutlass", "a": None}, False),
-        ({"backend": "cute-dsl", "alpha": 2.0}, False),
-        ({"backend": "cutlass", "out_dtype": torch.float16}, False),
-        ({"backend": "cutlass", "out_dtype": torch.bfloat16}, True),
-        (
-            {"backend": "cutlass", "out": torch.empty(128, 256, dtype=torch.float16)},
-            False,
-        ),
-        # out and out_dtype must agree.
-        (
-            {
-                "backend": "cutlass",
-                "out": torch.empty(128, 256, dtype=torch.bfloat16),
-                "out_dtype": torch.float16,
-            },
-            False,
-        ),
-        (
-            {
-                "backend": "cutlass",
-                "out": torch.empty(128, 256, dtype=torch.bfloat16),
-                "out_dtype": torch.bfloat16,
-            },
-            True,
-        ),
-        ({"backend": "cutlass", "alpha": None}, True),
-        ({"backend": "cutlass", "out": torch.empty(1, 1, dtype=torch.bfloat16)}, False),
-        (
-            {
-                "backend": "cutlass",
-                "a": torch.zeros(128, 128, dtype=torch.uint8)[:, :64],
-            },
-            False,
-        ),
-    ],
-)
-@pytest.mark.cpu_only
-def test_mm_fp4_trace_dispatch_skips_layouts_the_reference_cannot_read(kwargs, traced):
-    # 8x4 scales and trtllm's shuffled b would be misread by the reference.
-    # The template takes one alpha value and a bfloat16 output, and its init
-    # builds NVFP4; other calls get no template.
+def test_mm_fp4_init_alpha_is_float32_under_a_float64_default(monkeypatch):
+    """mm_fp4 takes a float32 alpha; the init builds it in float32 even when
+    the default dtype is float64. The quantizer is stubbed (it needs CUDA)."""
     import flashinfer
-    from flashinfer.trace.templates.gemm import mm_fp4_trace, mm_fp4_trace_dispatch
-
-    # Valid operands for M = 128, N = 256, K = 128; each case changes one thing.
-    operands = {
-        "a": torch.zeros(128, 64, dtype=torch.uint8),
-        "b": torch.zeros(256, 64, dtype=torch.uint8).T,
-        "a_descale": torch.ones(128, 8, dtype=torch.float8_e4m3fn),
-        "b_descale": torch.ones(256, 8, dtype=torch.float8_e4m3fn).T,
-    }
-    call = {**operands, **kwargs}
-    assert mm_fp4_trace_dispatch(**call) is (mm_fp4_trace if traced else None)
-    assert mm_fp4_trace_dispatch.templates == [mm_fp4_trace]
-    # Through the public API: mm_fp4 is decorated with this dispatch, so a call
-    # it skips records nothing and a traced call records a definition.
-    assert bool(flashinfer.mm_fp4.fi_trace(**call)) is traced
-
-
-@pytest.mark.cpu_only
-def test_mm_fp4_apply_gives_solutions_alpha_as_declared(monkeypatch):
-    """The template declares alpha as [1], and the dispatch also traces a
-    one-value alpha of another shape, such as torch.tensor(2.0). Trace Apply
-    hands the solution alpha as [1]; without a solution, the original call
-    gets the caller's tensor."""
-    import functools
-
-    import flashinfer.trace_apply as ta
-    from flashinfer.gemm import gemm_base
-
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    operands = {
-        "a": torch.zeros(128, 64, dtype=torch.uint8),
-        "b": torch.zeros(256, 64, dtype=torch.uint8).T,
-        "a_descale": torch.ones(128, 8, dtype=torch.float8_e4m3fn),
-        "b_descale": torch.ones(256, 8, dtype=torch.float8_e4m3fn).T,
-        "block_size": 16,
-    }
-    name = gemm_base.mm_fp4.fi_trace(**operands, alpha=torch.tensor([2.0]))["name"]
-    to_solution, to_original = [], []
-
-    def solution(**inputs):
-        to_solution.append(inputs["alpha"])
-        return torch.zeros(128, 256, dtype=torch.bfloat16)
-
-    @functools.wraps(gemm_base.mm_fp4)
-    def cpu_original(*args, **kwargs):
-        to_original.append(kwargs["alpha"])
-        return torch.zeros(128, 256, dtype=torch.bfloat16)
-
-    monkeypatch.setattr(gemm_base, "mm_fp4", cpu_original)
-    alphas = [torch.tensor(2.0), torch.full((1, 1, 1), 2.0), torch.tensor([2.0])]
-    ta.disable_apply()
-    try:
-        assert ta.enable_apply({name: solution})
-        for alpha in alphas:
-            gemm_base.mm_fp4(**operands, alpha=alpha)
-        assert not to_original
-        assert [tuple(x.shape) for x in to_solution] == [(1,)] * len(alphas)
-        assert [x.item() for x in to_solution] == [a.item() for a in alphas]
-        assert to_solution[2] is alphas[2]  # already [1]: passed unchanged
-
-        # No solution for this name: the original call keeps the caller's alpha.
-        to_solution.clear()
-        ta.enable_apply({"gemm_fp4_unrelated": solution})
-        gemm_base.mm_fp4(**operands, alpha=alphas[0])
-        assert not to_solution
-        assert len(to_original) == 1 and to_original[0] is alphas[0]
-    finally:
-        ta.disable_apply()
-
-
-@pytest.mark.cpu_only
-def test_mm_fp4_records_and_applies_operands_and_scales_as_uint8(monkeypatch):
-    """mm_fp4 takes uint8 or float4_e2m1fn_x2 operands and uint8 or
-    float8_e4m3fn scales under one definition name. The definition records
-    uint8 either way. Trace Apply hands the solution uint8 views of the
-    caller's bytes, and b and b_descale stay transposed views. The original
-    call keeps the caller's tensors."""
-    import functools
-
-    import flashinfer.trace_apply as ta
-    from flashinfer.gemm import gemm_base
-
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    if not hasattr(torch, "float4_e2m1fn_x2"):
-        pytest.skip("this torch has no float4_e2m1fn_x2")
-    keys = ("a", "b", "a_descale", "b_descale")
-    codes = torch.zeros(256, 64, dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
-    scales = torch.ones(256, 8, dtype=torch.float8_e4m3fn)
-    native = {
-        "a": codes[:128].contiguous(),
-        "b": codes.T,
-        "a_descale": scales[:128].contiguous(),
-        "b_descale": scales.T,
-        "block_size": 16,
-    }
-    as_bytes = dict(native, **{k: native[k].view(torch.uint8) for k in keys})
-    traced = [gemm_base.mm_fp4.fi_trace(**ops) for ops in (native, as_bytes)]
-    assert traced[0] == traced[1]
-    names = ("A", "B", "a_descale", "b_descale")  # the definition's names
-    for name in names:
-        assert traced[0]["inputs"][name]["dtype"] == "uint8"
-    to_solution, to_original = [], []
-
-    def solution(**inputs):
-        to_solution.append([inputs[name] for name in names])
-        return torch.zeros(128, 256, dtype=torch.bfloat16)
-
-    @functools.wraps(gemm_base.mm_fp4)
-    def cpu_original(*args, **kwargs):
-        to_original.append([kwargs[k] for k in keys])
-        return torch.zeros(128, 256, dtype=torch.bfloat16)
-
-    monkeypatch.setattr(gemm_base, "mm_fp4", cpu_original)
-    ta.disable_apply()
-    try:
-        assert ta.enable_apply({traced[0]["name"]: solution})
-        gemm_base.mm_fp4(**native)
-        gemm_base.mm_fp4(**as_bytes)
-        assert not to_original
-        for got, ops in zip(to_solution, (native, as_bytes), strict=True):
-            for t, k in zip(got, keys, strict=True):
-                assert t.dtype == torch.uint8
-                assert t.data_ptr() == ops[k].data_ptr()
-                assert t.stride() == ops[k].stride()
-        for t, k in zip(to_solution[1], keys, strict=True):
-            assert t is as_bytes[k]  # already uint8
-
-        # No solution for this name: the original call keeps the caller's
-        # float4 operands and float8 scales.
-        to_solution.clear()
-        ta.enable_apply({"gemm_fp4_unrelated": solution})
-        gemm_base.mm_fp4(**native)
-        assert not to_solution
-        for t, k in zip(to_original[0], keys, strict=True):
-            assert t is native[k]
-    finally:
-        ta.disable_apply()
-
-
-@pytest.mark.cpu_only
-def test_mm_fp4_fi_init_reaches_the_template_init():
-    """mm_fp4.fi_init passes axis values only. The dispatch gives it the
-    template, so the init's own checks answer (not "No init function")."""
-    import flashinfer
-    from flashinfer.trace.templates.gemm import mm_fp4_trace, mm_fp4_trace_dispatch
-
-    assert mm_fp4_trace_dispatch(M=128, N=256, K=512, block_size=16) is mm_fp4_trace
-    with pytest.raises(ValueError, match="NVFP4 inputs only"):
-        flashinfer.mm_fp4.fi_init(M=128, N=256, K=512, block_size=32)
-    with pytest.raises(NotImplementedError, match="requires a CUDA device"):
-        flashinfer.mm_fp4.fi_init(M=128, N=256, K=512, device="cpu")
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize("m,n,k,block_size", [(130, 640, 544, 16), (1, 256, 512, 32)])
-def test_mm_fp4_constraints_hold_on_real_buffer_shapes(m, n, k, block_size):
-    """Evaluate the template's constraint formulas on real buffer shapes.
-
-    The shapes are those of the padded 128x4 scale buffers this file builds."""
     from flashinfer.trace.templates.gemm import mm_fp4_trace
 
-    inputs, _ = _make_case(m, n, k, block_size)
-    a_rows, cols = inputs["a_descale"].shape
-    b_rows = inputs["b_descale"].shape[1]
-    values = {
-        "M": m,
-        "N": n,
-        "K": k,
-        "K_div_2": k // 2,
-        "block_size": block_size,
-        "M_padded": a_rows,
-        "N_padded": b_rows,
-        "K_div_block_size_padded": cols,
-    }
-    for constraint in mm_fp4_trace.constraints:
-        assert eval(constraint, {}, dict(values)), constraint
-    # A buffer one column short of the padding breaks the column constraint.
-    short = dict(values, K_div_block_size_padded=cols - 1)
-    assert not all(eval(c, {}, dict(short)) for c in mm_fp4_trace.constraints)
+    def quantize(x, global_sf, sfLayout=None, do_shuffle=False):
+        rows, k = x.shape
+        return (
+            torch.zeros(rows, k // 2, dtype=torch.uint8),
+            torch.zeros(rows, k // 16, dtype=torch.uint8),
+        )
 
-
-@pytest.mark.cpu_only
-def test_mm_fp4_init_refuses_mxfp4():
-    """The init builds NVFP4 inputs; block_size 32 is refused, not built as NVFP4."""
-    from flashinfer.trace.templates.gemm import _mm_fp4_init
-
-    with pytest.raises(ValueError, match="NVFP4 inputs only"):
-        _mm_fp4_init(M=128, block_size=32)
-
-
-@pytest.mark.cpu_only
-def test_mm_fp4_init_needs_cuda(monkeypatch):
-    """Without a CUDA device the init raises instead of building inputs."""
-    from flashinfer.trace.templates.gemm import _mm_fp4_init
-
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    with pytest.raises(NotImplementedError, match="requires a CUDA device"):
-        _mm_fp4_init(M=128)
-
-
-@pytest.mark.cpu_only
-def test_mm_fp4_init_refuses_a_gpu_mm_fp4_does_not_support(monkeypatch):
-    """When mm_fp4's compute-capability check refuses the device, the init
-    raises NotImplementedError before quantizing. The check is patched, so the
-    test does not depend on which compute capabilities mm_fp4 lists."""
-    import flashinfer
-    from flashinfer.trace.templates.gemm import _mm_fp4_init
-
-    asked = []
-
-    def unsupported(cc):
-        asked.append(cc)
-        return False
-
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (12, 0))
-    monkeypatch.setattr(
-        flashinfer.mm_fp4, "is_compute_capability_supported", unsupported
-    )
-    with pytest.raises(NotImplementedError, match="mm_fp4 is not supported on SM120"):
-        _mm_fp4_init(M=128)
-    assert asked == [120]
-
-
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "extra",
-    [
-        {"use_8x4_sf_layout": True},
-        {"backend": "trtllm"},
-        {"out_dtype": torch.float16},
-        {"block_size": 32},
-        {"alpha": torch.ones(128)},
-        {"alpha": 2.0},
-        {"alpha": torch.ones(1, dtype=torch.float64)},
-        {"b_descale": torch.ones(256, 8, dtype=torch.float8_e4m3fn)},
-    ],
-)
-def test_mm_fp4_fi_trace_records_nothing_for_skipped_calls(extra):
-    """A call the dispatch leaves out gets no trace definition."""
-    import flashinfer
-
-    kwargs = {
-        "a": torch.zeros(128, 64, dtype=torch.uint8),
-        "b": torch.zeros(256, 64, dtype=torch.uint8).T,
-        "a_descale": torch.ones(128, 8, dtype=torch.float8_e4m3fn),
-        "b_descale": torch.ones(256, 8, dtype=torch.float8_e4m3fn).T,
-    }
-    assert flashinfer.gemm.mm_fp4.fi_trace(**kwargs)
-    assert not flashinfer.gemm.mm_fp4.fi_trace(**dict(kwargs, **extra))
-
-
-@pytest.mark.cpu_only
-def test_unpack_e2m1_table_matches_the_module_table():
-    """The decode table copied into _unpack_e2m1 equals _E2M1_VALUES."""
-    from flashinfer.trace.templates.gemm import _E2M1_VALUES, _unpack_e2m1
-
-    codes = torch.arange(256, dtype=torch.uint8).reshape(1, 256)
-    low_nibbles = _unpack_e2m1(codes)[0, 0:32:2]
-    assert low_nibbles.tolist() == [float(v) for v in _E2M1_VALUES]
-
-
-@pytest.mark.cpu_only
-def test_unpack_e2m1_reads_strided_inputs():
-    """A packed operand sliced from a wider buffer decodes like its copy."""
-    from flashinfer.trace.templates.gemm import _unpack_e2m1
-
-    base = torch.randint(0, 256, (6, 16), dtype=torch.uint8)
-    # Older torch has no FP4 dtype, or cannot view it as bytes on CPU.
-    fp4 = torch.float4_e2m1fn_x2 if _float4_byte_view_works() else None
-    for view in (base[:, ::2], base[:, 3:11], base.T):
-        for x in (view, view.view(fp4)) if fp4 is not None else (view,):
-            assert torch.equal(_unpack_e2m1(x), _unpack_e2m1(x.contiguous()))
+    monkeypatch.setattr(flashinfer, "nvfp4_quantize", quantize)
+    default = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    try:
+        inputs = mm_fp4_trace.init(M=128, N=256, K=512, device="cpu")
+    finally:
+        torch.set_default_dtype(default)
+    assert inputs["alpha"].dtype == torch.float32

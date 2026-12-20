@@ -77,7 +77,7 @@ packed_fused_kda_decode_t3_h12_d128.json
 gemm_bf16_N256_K7168.json
 gemm_bf16_N4096_K4096.json
 gemm_tf32_N256_K8192.json
-gemm_fp4_N2048_K7168_block_size16.json
+gemm_fp4_v2_N2048_K7168_block_size16.json
 gemm_fp8_N1536_K7168.json
 mm_bf16_fp8_N4096_K4096.json
 mm_fp16_fp8_N4096_K4096.json
@@ -206,6 +206,8 @@ ulysses_scatter_heads_ws1_d128.json
 Note: top_p_sampling files appear for vocab_size=151936 because
 top_k_top_p_sampling calls top_p_sampling internally.
 FP4 MoE files are only generated on Blackwell (SM100+) GPUs with fp4_quantize available.
+gemm_fp4_v2_N2048_K7168_block_size16.json requires a GPU mm_fp4 supports (SM100+): its
+backend check runs before the trace hook.
 GDN prefill files require SM90+ (Hopper) GPU.
 MSA (msa_*) files require SM120/SM121 (consumer Blackwell) GPUs.
 dsv41_fp4_quantize_*_sparse_mla_cache_*.json and dsv41_fp8_quantize_*_sparse_mla_cache_*.json
@@ -916,25 +918,16 @@ except Exception:
 # ── GEMM fp4 (Blackwell SM100+: M×7168@2048×7168, block=16) ─────────────────
 try:
     M, K, N, BS4 = 128, 7168, 2048, 16
-    # Packed codes [M, K/2] and [N, K/2]: every byte 0x22 holds two E2M1 codes
-    # of 1.0, so the output is not all zeros. M and N are multiples of 128 and
-    # K/BS4 is a multiple of 4, so each scale tensor is the whole 128x4 buffer.
-    # The scales are all ones, so their byte order does not matter. The scales
-    # are uint8 E4M3 bytes, as nvfp4_quantize returns them. b and its scales
-    # are the transposed views mm_fp4 takes.
-    a_fp4 = torch.full((M, K // 2), 0x22, dtype=torch.uint8, device=device)
-    b_fp4 = torch.full((N, K // 2), 0x22, dtype=torch.uint8, device=device).T
-    a_d4 = torch.ones(M, K // BS4, dtype=torch.float8_e4m3fn, device=device).view(
-        torch.uint8
-    )
-    b_d4 = (
-        torch.ones(N, K // BS4, dtype=torch.float8_e4m3fn, device=device)
-        .view(torch.uint8)
-        .T
-    )
-    # A unit alpha: the CUTLASS backend, which "auto" can select, needs a tensor.
+    # Packed codes [M, K/2] and [N, K/2]. M and N are multiples of 128 and K/16
+    # is a multiple of 4, so each scale tensor is the whole 128x4 buffer. The
+    # scales are all ones, so their byte order does not matter. b and its
+    # scales are the transposed views mm_fp4 takes.
+    a_fp4 = torch.zeros(M, K // 2, dtype=torch.uint8, device=device)
+    b_fp4 = torch.zeros(N, K // 2, dtype=torch.uint8, device=device).T
+    a_d4 = torch.ones(M, K // BS4, dtype=torch.float8_e4m3fn, device=device)
+    b_d4 = torch.ones(N, K // BS4, dtype=torch.float8_e4m3fn, device=device).T
     alpha4 = torch.ones(1, dtype=torch.float32, device=device)
-    flashinfer.gemm.mm_fp4(a_fp4, b_fp4, a_d4, b_d4, alpha=alpha4, block_size=BS4)
+    flashinfer.gemm.mm_fp4(a_fp4, b_fp4, a_d4, b_d4, alpha4, block_size=BS4)
 except Exception:
     pass  # Requires Blackwell (SM100+)
 
