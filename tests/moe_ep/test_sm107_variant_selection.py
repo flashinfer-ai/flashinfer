@@ -885,6 +885,49 @@ def _fixed_forward_tune(protocol, variant, candidates):
     return knobs
 
 
+def test_route_exchange_invalidates_tuning_records(forward_sweep, monkeypatch):
+    from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
+        RubinTuningProtocol,
+    )
+
+    state, tuner = forward_sweep, AutoTuner.get()
+    protocol = state.protocol
+    monkeypatch.delattr(protocol, "_contract")
+    rows = protocol.tensors.num_tokens
+    native = RubinTuningProtocol(
+        None, None, None, protocol.owner.workspace, num_tokens=rows
+    )
+    query = native._query(rows)
+
+    with monkeypatch.context() as previous:
+        previous.setattr(
+            knob_cache, "BACKEND_REVISION", "sm107-block-scaled-70a6878d-runtime-v1"
+        )
+        with autotune_v2():
+            assert tuner.choose_with_protocol(selection.NAMESPACE, protocol)
+        assert knob_cache.lookup_knobs(**query) == state.grid[1]
+
+    protocol.owner._tuning_state = AutoTuningState()
+    state.measured.clear()
+    with autotune_v2(mode="replay"):
+        assert tuner.choose_with_protocol(selection.NAMESPACE, protocol) is None
+        assert _fixed_forward_tune(protocol, "inference", state.grid) is None
+    assert knob_cache.lookup_knobs(**query) is None
+    assert not state.measured
+
+    with autotune_v2():
+        current = tuner.choose_with_protocol(selection.NAMESPACE, protocol)
+    assert state.measured
+    state.measured.clear()
+
+    assert knob_cache.lookup_knobs(**query) == state.grid[1]
+    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+    with autotune_v2(mode="replay"):
+        assert tuner.choose_with_protocol(selection.NAMESPACE, protocol) == current
+        assert _fixed_forward_tune(protocol, "inference", state.grid) == state.grid[1]
+    assert not state.measured
+
+
 @pytest.mark.parametrize("variant", [None, "inference", "genphase"])
 @pytest.mark.parametrize("cache", ["managed", "file"])
 def test_new_live_workload_searches_all_knobs(

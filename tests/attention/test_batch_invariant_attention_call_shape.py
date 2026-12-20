@@ -253,6 +253,48 @@ def test_wrappers_accept_device_unit_scales(kind, monkeypatch):
 
 
 @needs_device
+@pytest.mark.parametrize("kind", ["decode", "paged", "ragged"])
+def test_wrappers_hold_no_integer_workspace(kind):
+    """The class plans in its own buffers, so a batch-invariant wrapper allocates no integer workspace on the device and no
+    pinned copy of one, at construction and after ``reset_workspace_buffer``; the regular wrappers keep theirs."""
+    pr = Problem([3, 1, 40], [700, 37, 40], 32, 8, 128, 16, seed=5)
+    dev = pr.device
+    kw = dict(q_data_type=torch.bfloat16, kv_data_type=torch.bfloat16)
+    cls = {
+        "decode": flashinfer.BatchDecodeWithPagedKVCacheWrapper,
+        "paged": flashinfer.BatchPrefillWithPagedKVCacheWrapper,
+        "ragged": flashinfer.BatchPrefillWithRaggedKVCacheWrapper,
+    }[kind]
+
+    def plan_and_run(w):
+        if kind == "decode":
+            w.plan(pr.kv_indptr, pr.kv_indices, pr.kv_last, 32, 8, 128, 16, **kw)
+            return bits(w.run(pr.q[:3].contiguous(), pr.cache("NHD"))).clone()
+        if kind == "paged":
+            w.plan(pr.qo_indptr, pr.kv_indptr, pr.kv_indices, pr.kv_last, 32, 8, 128, 16, causal=True, **kw)  # fmt: skip
+            return bits(w.run(pr.q, pr.cache("NHD"))).clone()
+        w.plan(pr.qo_indptr, pr.kv_indptr_rag, 32, 8, 128, causal=True, **kw)
+        return bits(w.run(pr.q, *pr.ragged("NHD"))).clone()
+
+    def pinned_bytes(w):
+        pinned = getattr(w, "_pin_memory_int_workspace_buffers", None)
+        return sum(b.nbytes for b in pinned or [w._pin_memory_int_workspace_buffer])
+
+    w = cls(workspace(dev), "NHD", batch_invariant=True)
+    assert w._int_workspace_buffer.nbytes == 0 and pinned_bytes(w) == 0
+    ref = plan_and_run(w)
+
+    w.reset_workspace_buffer(
+        workspace(dev), torch.empty(1 << 20, dtype=torch.uint8, device=dev)
+    )
+    assert pinned_bytes(w) == 0
+    assert torch.equal(plan_and_run(w), ref)
+
+    regular = cls(workspace(dev), "NHD")
+    assert regular._int_workspace_buffer.nbytes > 0 and pinned_bytes(regular) > 0
+
+
+@needs_device
 @pytest.mark.parametrize("kind", ["decode", "paged"])
 @pytest.mark.parametrize("graph", [False, True])
 def test_wrappers_under_inference_mode_accept_device_unit_scales(

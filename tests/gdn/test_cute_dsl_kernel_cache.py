@@ -132,7 +132,6 @@ NONTRANSPOSE_BASELINE = {
         torch.bfloat16,
         torch.bfloat16,
     ),
-    "scale": 0.08838834764831845,
     "use_qk_l2norm": True,
 }
 
@@ -221,7 +220,6 @@ BF16_STATE_BASELINES = {
         False,  # effective_disable_final
         False,  # cache_intermediate_states
         True,  # use_qk_l2norm_in_kernel
-        0.08838834764831845,  # scale
         1.0,  # softplus_beta
         20.0,  # softplus_threshold
         True,  # use_packed_fma
@@ -247,7 +245,6 @@ BF16_STATE_BASELINES = {
         False,
         False,
         True,
-        0.08838834764831845,
         1.0,
         20.0,
         True,
@@ -359,7 +356,6 @@ def test_kernel_name_signature_covers_getter_params(getter, name_fn):
             _with_dtype(NONTRANSPOSE_BASELINE, 2, torch.float16),
             id="dtype_key-a",
         ),
-        ("scale", 0.0625),
         ("use_qk_l2norm", False),
     ],
 )

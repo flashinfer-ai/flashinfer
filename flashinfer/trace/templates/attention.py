@@ -642,6 +642,204 @@ def _prims_ts_scale_trace_templates(
     ]
 
 
+class _PrimsTSRescaleThresholdTraceTemplate(TraceTemplate):
+    """Differentiate PrimTS traces that compile a positive rescale threshold."""
+
+    def __init__(self, base: TraceTemplate, softmax_rescale_threshold_log2: float):
+        from flashinfer.attention.prims_ts.common.tuning import (
+            format_softmax_rescale_threshold_trace_parts,
+        )
+
+        self._base = base
+        threshold_suffix, threshold_tags, threshold_note = (
+            format_softmax_rescale_threshold_trace_parts(softmax_rescale_threshold_log2)
+        )
+        self._threshold_suffix = threshold_suffix
+        super().__init__(
+            op_type=base.op_type,
+            name_prefix=base.name_prefix + threshold_suffix,
+            axes=dict(base.axes),
+            inputs=dict(base.inputs),
+            outputs=dict(base.outputs),
+            constraints=list(base.constraints),
+            tags=[*base.tags, *threshold_tags],
+            description=base.description + threshold_note,
+            reference=base.reference,
+            check=base.check,
+            init=base.init,
+        )
+
+    def definition_name(self, axis_values):
+        return self._base.definition_name(axis_values) + self._threshold_suffix
+
+
+@lru_cache(maxsize=None)
+def _prims_ts_rescale_threshold_trace_variant(
+    base: TraceTemplate, softmax_rescale_threshold_log2: float
+) -> TraceTemplate:
+    if softmax_rescale_threshold_log2 == 0.0:
+        return base
+    return _PrimsTSRescaleThresholdTraceTemplate(base, softmax_rescale_threshold_log2)
+
+
+def _prims_ts_trace_rescale_threshold(
+    kwargs: dict[str, object],
+    *,
+    state: object = None,
+    p_dtype: object = None,
+    allow_legacy_kwarg: bool = False,
+) -> float:
+    """Resolve float32-canonical ``softmax_rescale_threshold_log2`` for tracing."""
+    if state is not None:
+        raw = getattr(state, "softmax_rescale_threshold_log2", 0.0)
+        if type(raw) in (int, float) and raw == 0.0:
+            return 0.0
+        from flashinfer.attention.prims_ts.common.tuning import (
+            canonicalize_softmax_rescale_threshold_log2,
+        )
+
+        return canonicalize_softmax_rescale_threshold_log2(
+            raw, p_dtype="bf16" if p_dtype is None else p_dtype
+        )
+
+    tuning = kwargs.get("tuning")
+    legacy = (
+        kwargs.get("softmax_rescale_threshold_log2") if allow_legacy_kwarg else None
+    )
+    if tuning is None and legacy is None:
+        return 0.0
+    from flashinfer.attention.prims_ts.common.tuning import resolve_attention_tuning
+
+    return resolve_attention_tuning(
+        tuning,  # type: ignore[arg-type]
+        p_dtype="bf16" if p_dtype is None else p_dtype,
+        legacy_softmax_rescale_threshold_log2=legacy,
+    )
+
+
+def _prims_ts_decode_p_dtype(kwargs: dict[str, object]) -> torch.dtype | None:
+    """Resolve effective ``P`` MMA dtype for PrimTS paged decode tracing."""
+    q = kwargs.get("q")
+    q_dtype = q.dtype if isinstance(q, torch.Tensor) else None
+    cache = kwargs.get("paged_kv_cache")
+    if isinstance(cache, torch.Tensor) and cache.ndim == 5 and cache.shape[1] == 2:
+        k_dtype, v_dtype = cache.dtype, cache.dtype
+    elif (
+        isinstance(cache, (tuple, list))
+        and len(cache) == 2
+        and isinstance(cache[0], torch.Tensor)
+        and isinstance(cache[1], torch.Tensor)
+    ):
+        k_dtype, v_dtype = cache[0].dtype, cache[1].dtype
+    else:
+        return q_dtype
+    if q_dtype is None:
+        return v_dtype
+    return q_dtype if (k_dtype == v_dtype and q_dtype != k_dtype) else v_dtype
+
+
+def _prims_ts_rescale_threshold_trace(
+    base: TraceTemplate,
+    kwargs: dict[str, object],
+    *,
+    state: object = None,
+    p_dtype: object = None,
+    allow_legacy_kwarg: bool = False,
+) -> TraceTemplate:
+    threshold = _prims_ts_trace_rescale_threshold(
+        kwargs,
+        state=state,
+        p_dtype=p_dtype,
+        allow_legacy_kwarg=allow_legacy_kwarg,
+    )
+    return _prims_ts_rescale_threshold_trace_variant(base, threshold)
+
+
+def _prims_ts_block_sparse_q_tile_size(
+    kwargs: dict[str, object],
+    *,
+    num_kv_heads: int | None,
+    use_block_sparse: bool,
+) -> int | None:
+    """Select the block-sparse Q tile size for one-shot trace normalization.
+
+    Mirrors ``resolve_plan_block_sizes`` and ``select_block_sparse_q_tile_size``
+    in ``flashinfer.attention.prims_ts.variants.block_sparse.common`` without
+    pulling the block-sparse variant stack into trace-template imports.
+    """
+    q_block_size = kwargs.get("q_block_size")
+    kv_block_size = kwargs.get("kv_block_size")
+    if not use_block_sparse:
+        if q_block_size is None:
+            q_block_size = 128
+        if kv_block_size is None:
+            kv_block_size = 128
+    if (
+        isinstance(q_block_size, bool)
+        or not isinstance(q_block_size, int)
+        or q_block_size <= 0
+    ):
+        return None
+    if (
+        isinstance(kv_block_size, bool)
+        or not isinstance(kv_block_size, int)
+        or (
+            kv_block_size not in (8, 16, 32)
+            and (kv_block_size <= 0 or kv_block_size % 64 != 0)
+        )
+    ):
+        return None
+    q = kwargs.get("q")
+    if not (isinstance(q, torch.Tensor) and q.ndim == 4) or num_kv_heads is None:
+        return None
+    num_qo_heads = int(q.shape[2])
+    if num_kv_heads <= 0 or num_qo_heads % num_kv_heads != 0:
+        return None
+    heads_q_per_kv = num_qo_heads // num_kv_heads
+    if (
+        heads_q_per_kv <= 0
+        or heads_q_per_kv > 32
+        or (heads_q_per_kv & (heads_q_per_kv - 1))
+    ):
+        return None
+    max_q_tile_size = min(
+        q_block_size * heads_q_per_kv,
+        32 if kv_block_size < 64 else 128,
+    )
+    for q_tile_size in (128, 64, 32, 16, 8):
+        if (
+            q_tile_size <= max_q_tile_size
+            and q_tile_size % heads_q_per_kv == 0
+            and q_block_size % (q_tile_size // heads_q_per_kv) == 0
+        ):
+            return q_tile_size
+    return None
+
+
+def _prims_ts_block_sparse_rescale_threshold_trace(
+    base: TraceTemplate,
+    kwargs: dict[str, object],
+    *,
+    p_dtype: object,
+    num_kv_heads: int | None,
+    use_block_sparse: bool,
+) -> TraceTemplate:
+    threshold = _prims_ts_trace_rescale_threshold(
+        kwargs,
+        p_dtype=p_dtype,
+        allow_legacy_kwarg=True,
+    )
+    if threshold != 0.0:
+        q_tile_size = _prims_ts_block_sparse_q_tile_size(
+            kwargs,
+            num_kv_heads=num_kv_heads,
+            use_block_sparse=use_block_sparse,
+        )
+        if q_tile_size is not None and q_tile_size < 64:
+            threshold = 0.0
+    return _prims_ts_rescale_threshold_trace_variant(base, threshold)
+
+
 def _make_prims_ts_block_sparse_trace(
     *,
     sparse_format: str,
@@ -799,16 +997,42 @@ _PRIMS_TS_DENSE_TRACE = _make_prims_ts_block_sparse_trace(
 def prims_ts_block_sparse_trace_dispatch(**kwargs):
     """Select a contiguous one-shot schema from its explicit mode arguments."""
 
+    v = kwargs.get("v")
+    k = kwargs.get("k")
+    q = kwargs.get("q")
+    p_dtype = (
+        v.dtype
+        if isinstance(v, torch.Tensor)
+        else (q.dtype if isinstance(q, torch.Tensor) else None)
+    )
+    kv_tensor = (
+        k
+        if isinstance(k, torch.Tensor) and k.ndim == 4
+        else (v if isinstance(v, torch.Tensor) and v.ndim == 4 else None)
+    )
+    num_kv_heads = int(kv_tensor.shape[2]) if kv_tensor is not None else None
     if not kwargs.get("use_block_sparse", True):
-        return _prims_ts_scale_trace(
-            _PRIMS_TS_DENSE_TRACE, kwargs, names=("sm_scale", "output_scale")
+        base = _prims_ts_block_sparse_rescale_threshold_trace(
+            _PRIMS_TS_DENSE_TRACE,
+            kwargs,
+            p_dtype=p_dtype,
+            num_kv_heads=num_kv_heads,
+            use_block_sparse=False,
         )
+        return _prims_ts_scale_trace(base, kwargs, names=("sm_scale", "output_scale"))
     sparse_format = kwargs.get("sparse_format", "bsr")
     use_proxy_routes = kwargs.get("use_proxy_routes", False)
     base = _prims_ts_sparse_pattern_trace(
         _PRIMS_TS_BLOCK_SPARSE_TRACES[(sparse_format, use_proxy_routes)],
         kwargs.get("share_pattern_across_kv_heads", False),
         bound=False,
+    )
+    base = _prims_ts_block_sparse_rescale_threshold_trace(
+        base,
+        kwargs,
+        p_dtype=p_dtype,
+        num_kv_heads=num_kv_heads,
+        use_block_sparse=True,
     )
     return _prims_ts_scale_trace(base, kwargs, names=("sm_scale", "output_scale"))
 
@@ -1002,11 +1226,33 @@ _PRIMS_TS_PAGED_BLOCK_SPARSE_TRACES = {
 def prims_ts_paged_block_sparse_trace_dispatch(**kwargs):
     """Select the tuple or combined paged-KV block-sparse schema."""
 
-    combined = isinstance(kwargs.get("paged_kv_cache"), torch.Tensor)
+    cache = kwargs.get("paged_kv_cache")
+    combined = isinstance(cache, torch.Tensor)
+    q = kwargs.get("q")
+    if combined:
+        p_dtype = cache.dtype
+        num_kv_heads = int(cache.shape[2]) if cache.ndim == 5 else None
+    elif (
+        isinstance(cache, (tuple, list))
+        and len(cache) == 2
+        and isinstance(cache[1], torch.Tensor)
+    ):
+        p_dtype = cache[1].dtype
+        num_kv_heads = int(cache[1].shape[1]) if cache[1].ndim == 4 else None
+    else:
+        p_dtype = q.dtype if isinstance(q, torch.Tensor) else None
+        num_kv_heads = None
     base = _prims_ts_sparse_pattern_trace(
         _PRIMS_TS_PAGED_BLOCK_SPARSE_TRACES[combined],
         kwargs.get("share_pattern_across_kv_heads", False),
         bound=False,
+    )
+    base = _prims_ts_block_sparse_rescale_threshold_trace(
+        base,
+        kwargs,
+        p_dtype=p_dtype,
+        num_kv_heads=num_kv_heads,
+        use_block_sparse=True,
     )
     return _prims_ts_scale_trace(base, kwargs, names=("sm_scale", "output_scale"))
 
@@ -1057,9 +1303,19 @@ def prims_ts_block_sparse_wrapper_trace_dispatch(**kwargs):
     """Trace a planned contiguous block-sparse wrapper run."""
 
     state = _require_prims_ts_block_sparse_wrapper_state(kwargs, "BlockSparseTSWrapper")
+    v = kwargs.get("v")
+    q = kwargs.get("q")
+    p_dtype = (
+        v.dtype
+        if isinstance(v, torch.Tensor)
+        else (q.dtype if isinstance(q, torch.Tensor) else None)
+    )
     if not getattr(state, "use_block_sparse", True):
+        base = _prims_ts_rescale_threshold_trace(
+            _PRIMS_TS_DENSE_WRAPPER_TRACE, kwargs, state=state, p_dtype=p_dtype
+        )
         return _prims_ts_scale_trace(
-            _PRIMS_TS_DENSE_WRAPPER_TRACE,
+            base,
             kwargs,
             names=("sm_scale", "output_scale"),
             bound=True,
@@ -1073,6 +1329,7 @@ def prims_ts_block_sparse_wrapper_trace_dispatch(**kwargs):
         getattr(state, "share_pattern_across_kv_heads", False),
         bound=True,
     )
+    base = _prims_ts_rescale_threshold_trace(base, kwargs, state=state, p_dtype=p_dtype)
     return _prims_ts_scale_trace(
         base, kwargs, names=("sm_scale", "output_scale"), bound=True
     )
@@ -1104,12 +1361,25 @@ def prims_ts_paged_block_sparse_wrapper_trace_dispatch(**kwargs):
     state = _require_prims_ts_block_sparse_wrapper_state(
         kwargs, "BlockSparsePagedTSWrapper"
     )
-    combined = isinstance(kwargs.get("paged_kv_cache"), torch.Tensor)
+    cache = kwargs.get("paged_kv_cache")
+    combined = isinstance(cache, torch.Tensor)
+    q = kwargs.get("q")
+    if combined:
+        p_dtype = cache.dtype
+    elif (
+        isinstance(cache, (tuple, list))
+        and len(cache) == 2
+        and isinstance(cache[1], torch.Tensor)
+    ):
+        p_dtype = cache[1].dtype
+    else:
+        p_dtype = q.dtype if isinstance(q, torch.Tensor) else None
     base = _prims_ts_sparse_pattern_trace(
         _PRIMS_TS_PAGED_BLOCK_SPARSE_WRAPPER_TRACES[combined],
         getattr(state, "share_pattern_across_kv_heads", False),
         bound=True,
     )
+    base = _prims_ts_rescale_threshold_trace(base, kwargs, state=state, p_dtype=p_dtype)
     return _prims_ts_scale_trace(
         base, kwargs, names=("sm_scale", "output_scale"), bound=True
     )
@@ -1498,6 +1768,9 @@ def attention_ts_decode_trace_dispatch(**kwargs):
         out_dtype=out_dtype,
         q_mode=q_mode,
         encoded_page_size=_fmha_encoded_page_size(kwargs, cache_param="paged_kv_cache"),
+    )
+    base = _prims_ts_rescale_threshold_trace(
+        base, kwargs, p_dtype=_prims_ts_decode_p_dtype(kwargs)
     )
     return _prims_ts_scale_trace(base, kwargs)
 
@@ -1897,6 +2170,16 @@ def _mixed_context_dispatch(kwargs, *, paged):
     if state is None:
         raise RuntimeError("plan() must be called before run()")
     geometry = state.geometry
+    threshold = _prims_ts_trace_rescale_threshold(
+        kwargs,
+        state=state,
+        p_dtype=getattr(geometry, "pv_dtype", None),
+    )
+    if getattr(geometry, "vc", None) is not None and threshold > 0.0:
+        raise ValueError(
+            "VC-Attention context plans do not support a positive "
+            "softmax_rescale_threshold_log2"
+        )
     if geometry.is_fp8_q_nvfp4_kv:
         recipe = "fp8_q_nvfp4_kv"
         scales = kwargs.get("kv_scale_factors")
@@ -1931,6 +2214,7 @@ def _mixed_context_dispatch(kwargs, *, paged):
             if isinstance(desc, Tensor) and desc.tuple_idx is None
         ),
     )
+    base = _prims_ts_rescale_threshold_trace_variant(base, threshold)
     return _prims_ts_scale_trace(base, kwargs, bound=True)
 
 
@@ -2036,6 +2320,9 @@ def prims_ts_decode_wrapper_trace_dispatch(**kwargs):
         # Preserve caller permission, not whether this shape actually splits.
         split_kv=bool(dict(getattr(state, "policy", ())).get("split_kv_allowed", True)),
     )
+    base = _prims_ts_rescale_threshold_trace(
+        base, kwargs, state=state, p_dtype=_prims_ts_decode_p_dtype(kwargs)
+    )
     return _prims_ts_scale_trace(base, kwargs, bound=True)
 
 
@@ -2140,6 +2427,7 @@ def _make_prims_ts_q_token_kv_block_sparse_trace(
     max_seq_len_kv: int = 1,
     planned_group_size: int = 1,
     split_kv: bool = True,
+    fp32_partial_o: bool = False,
     count_current_block_in_topk: bool = True,
 ) -> TraceTemplate:
     separate_nvfp4 = kv_abi == "nvfp4"
@@ -2271,6 +2559,7 @@ def _make_prims_ts_q_token_kv_block_sparse_trace(
                 "kv_block_size": Scalar("int32", optional=True),
                 "mask_type": Scalar("string", optional=True),
                 "split_kv": Scalar("bool", optional=True),
+                "partial_o_dtype": Scalar("dtype", optional=True),
                 "share_pattern_across_kv_heads": Scalar("bool", optional=True),
                 "count_current_block_in_topk": Scalar("bool", optional=True),
                 "enable_pdl": Scalar("bool", optional=True),
@@ -2312,6 +2601,8 @@ def _make_prims_ts_q_token_kv_block_sparse_trace(
     abi_tag = f"{q_tag}_q_{kv_abi}_kv"
     out_tag = f"_{out_dtype}" if out_dtype else ""
     split_tag = "_no_split" if (bound and not split_kv) else ""
+    if bound and fp32_partial_o:
+        split_tag += "_fp32_partial_o"
     cur_tag = "_excl_cur" if (bound and not count_current_block_in_topk) else ""
     prefix = (
         f"prims_ts_q_token_kv_block_sparse_{'wrapper_' if bound else ''}"
@@ -2516,6 +2807,9 @@ def prims_ts_q_token_kv_block_sparse_trace_dispatch(**kwargs):
         use_seq_lens=use_seq_lens,
         routing_dtype=routing_dtype,
     )
+    q = kwargs.get("q")
+    p_dtype = q.dtype if isinstance(q, torch.Tensor) else None
+    base = _prims_ts_rescale_threshold_trace(base, kwargs, p_dtype=p_dtype)
     return _prims_ts_scale_trace(
         base, kwargs, names=("sm_scale", "v_scale"), bound=False
     )
@@ -2582,7 +2876,15 @@ def prims_ts_q_token_kv_block_sparse_wrapper_trace_dispatch(**kwargs):
         max_seq_len_kv=int(config.max_seq_len_kv),
         planned_group_size=int(config.group_size),
         split_kv=bool(config.split_kv),
+        fp32_partial_o=bool(config.fp32_partial_o),
         count_current_block_in_topk=bool(config.count_current_block_in_topk),
+    )
+    prepared = getattr(wrapper, "prepared_plan", None)
+    threshold_state = (
+        getattr(prepared, "attention_plan", None) if prepared is not None else None
+    ) or config
+    base = _prims_ts_rescale_threshold_trace(
+        base, kwargs, state=threshold_state, p_dtype=q_tag
     )
     return _prims_ts_scale_trace(
         base, kwargs, names=("sm_scale", "v_scale"), bound=True
@@ -2776,6 +3078,9 @@ def prims_ts_decode_mla_one_shot_trace_dispatch(**kwargs):
             else True
         ),
     )
+    query = kwargs.get("query")
+    p_dtype = query.dtype if isinstance(query, torch.Tensor) else None
+    base = _prims_ts_rescale_threshold_trace(base, kwargs, p_dtype=p_dtype)
     return _prims_ts_scale_trace(base, kwargs)
 
 
@@ -2801,29 +3106,21 @@ def _make_prims_ts_decode_mla_wrapper_trace(
     cache_suffix = "_rank4" if rank4_cache else ""
     q_suffix = "_packed_q" if packed_query else ""
     # A nonzero plan-time rescale threshold selects a different kernel; name it
-    # so its traces never alias the exact-rescale plan. Zero keeps old names.
-    threshold_suffix = ""
-    threshold_tags: list[str] = []
-    threshold_note = ""
-    if softmax_rescale_threshold_log2 > 0.0:
-        # The plan rounds the threshold to float32: use the shortest text that
-        # round-trips in float32, so distinct compiled values never share a name.
-        threshold_value = torch.tensor(
-            float(softmax_rescale_threshold_log2), dtype=torch.float32
-        ).item()
-        threshold_text = next(
-            text
-            for text in (f"{threshold_value:.{digits}g}" for digits in range(1, 10))
-            if torch.tensor(float(text), dtype=torch.float32).item() == threshold_value
+    # so its traces never alias the exact-rescale plan. Zero keeps old names
+    # and avoids importing flashinfer.attention.prims_ts during module init.
+    threshold_tags: list[str]
+    if (
+        type(softmax_rescale_threshold_log2) in (int, float)
+        and softmax_rescale_threshold_log2 == 0.0
+    ):
+        threshold_suffix, threshold_tags, threshold_note = "", [], ""
+    else:
+        from flashinfer.attention.prims_ts.common.tuning import (
+            format_softmax_rescale_threshold_trace_parts,
         )
-        threshold_suffix = "_rescale_thr" + threshold_text.replace(".", "p").replace(
-            "-", "m"
-        ).replace("+", "")
-        threshold_tags = [f"softmax_rescale_threshold_log2:{threshold_text}"]
-        threshold_note = (
-            " The plan sets softmax_rescale_threshold_log2="
-            f"{threshold_text}, so O rescales are skipped while a K tile raises "
-            "a row maximum by at most that many binades."
+
+        threshold_suffix, threshold_tags, threshold_note = (
+            format_softmax_rescale_threshold_trace_parts(softmax_rescale_threshold_log2)
         )
     axes: dict[str, Var | Const] = {
         "batch_size": Var(description="Exact number of planned MLA requests."),
@@ -3030,6 +3327,13 @@ def prims_ts_decode_mla_wrapper_trace_dispatch(**kwargs):
         names=required_metadata,
     )
     kv_cache = kwargs.get("kv_cache")
+    q_nope = kwargs.get("q_nope")
+    mla_p_dtype = q_nope.dtype if isinstance(q_nope, torch.Tensor) else "bf16"
+    canonical_threshold = _prims_ts_trace_rescale_threshold(
+        kwargs,
+        state=state,
+        p_dtype=mla_p_dtype,
+    )
     base = _get_prims_ts_decode_mla_wrapper_trace(
         rank4_cache=isinstance(kv_cache, torch.Tensor) and kv_cache.ndim == 4,
         packed_query=packed_query,
@@ -3038,10 +3342,7 @@ def prims_ts_decode_mla_wrapper_trace_dispatch(**kwargs):
         max_kv_len=int(state.max_kv_len),
         kv_lora_rank=int(state.kv_lora_rank),
         qk_rope_head_dim=int(state.qk_rope_head_dim),
-        # Plan-state stand-ins in the trace tests predate the threshold field.
-        softmax_rescale_threshold_log2=float(
-            getattr(state, "softmax_rescale_threshold_log2", 0.0)
-        ),
+        softmax_rescale_threshold_log2=canonical_threshold,
         cp_world=cp_world,
         cp_interleave_size=int(getattr(state, "cp_interleave_size", 1)),
         zero_empty_rows=(

@@ -19,10 +19,11 @@
 #include <cuda_runtime.h>
 
 #include "flashinfer/fp4_layout.cuh"
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/quantization.h"
 #include "tensorrt_llm/kernels/nvfp4Recipe.h"
 
-namespace tensorrt_llm {
+TRTLLM_NAMESPACE_BEGIN
 using flashinfer::QuantizationSFLayout;
 
 // This denotes the input and output data types of the block scale quantization.
@@ -82,7 +83,8 @@ void invokeNvfp4QuantAndPerTokenScale(uint32_t m, uint32_t n, T const* input, fl
                                       int32_t* expanded_idx_to_permuted_idx, uint8_t* weightOutput,
                                       uint8_t* scaleOutput, float* perTokenScaleOutput,
                                       QuantizationSFLayout sfLayout, NVFP4RecipeSpec const& recipe,
-                                      cudaStream_t stream = 0, bool enable_pdl = false);
+                                      cudaStream_t stream = 0, bool enable_pdl = false,
+                                      float const* globalScaleInvPtr = nullptr);
 
 // Copy the permuted rows written by invokeNvfp4QuantAndPerTokenScale back to expanded
 // (token * topK + slot) order with linear block scales. Expanded rows that map to no
@@ -118,4 +120,4 @@ void invokeSiluAndMulMxFP8Quantization(int numExperts, int m, int n, int padded_
                                        bool enable_pdl = false, cudaStream_t stream = 0);
 
 }  // namespace kernels
-}  // namespace tensorrt_llm
+TRTLLM_NAMESPACE_END

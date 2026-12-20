@@ -389,7 +389,7 @@ def test_hca_compile_rejects_arch_the_installed_dsl_cannot_target(monkeypatch):
 
     monkeypatch.setattr(batch_hca, "is_cute_dsl_arch_supported", lambda *_: False)
     with pytest.raises(NotImplementedError, match="does not support sm_107"):
-        batch_hca._compile_hca_kernel(128, 1, True, False, True, (10, 7))
+        batch_hca._compile_hca_kernel(128, True, False, True, (10, 7))
 
 
 @pytest.mark.cpu_only

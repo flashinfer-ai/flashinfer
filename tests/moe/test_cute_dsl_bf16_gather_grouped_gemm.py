@@ -469,7 +469,7 @@ def test_cute_dsl_bf16_gather_grouped_gemm_rejects_bad_activation_config():
 
     def make(**kwargs):
         return Sm90ContiguousGatherGroupedGemmActFusionKernel(
-            cutlass.Float32, (128, 64), topk=2, **kwargs
+            cutlass.Float32, (128, 64), **kwargs
         )
 
     for bad in (

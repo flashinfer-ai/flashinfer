@@ -370,6 +370,8 @@ def mhc_pre(
     mhc_post_mult_value: float = 1.0,
     sinkhorn_repeat: int = 20,
     backend: str = "auto",
+    norm_weight: Optional[torch.Tensor] = None,
+    norm_eps: float = 1e-6,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     r"""Apply the full mHC pre map (projection GEMM included).
 
@@ -388,6 +390,10 @@ def mhc_pre(
         comb       = sinkhorn(softmax(mixes[:, 2*HC:] * hc_scale[2]
                      + hc_base[2*HC:]), sinkhorn_repeat, mhc_sinkhorn_eps)
         layer_input = sum_i pre_gate[:, i] * residual[:, i, :]   (bfloat16)
+
+    With ``norm_weight``, the returned ``layer_input`` is additionally
+    RMS-normalized: ``bfloat16(x * rsqrt(mean(x^2) + norm_eps) * norm_weight)``
+    with ``x`` the bfloat16 ``layer_input`` above read as fp32.
 
     Parameters
     ----------
@@ -428,7 +434,10 @@ def mhc_pre(
           Serves every shape this entry accepts.
         - ``"specialized"``: a fused single-launch-sequence CUDA kernel for
           the GLM-5.3 geometry (``residual`` of shape ``(T, 4, 4096)``,
-          ``1 <= T <= 16384``, default scalar parameters) on SM103.
+          ``1 <= T <= 16384``; ``rms_eps`` and ``norm_eps`` in
+          ``{1e-6, 1e-5}``, ``mhc_post_mult_value`` in ``{1.0, 2.0}``, other
+          scalar parameters at their defaults; ``norm_weight`` absent or
+          contiguous bfloat16 ``[4096]``) on SM103.
           Numerics contract: the fused projection runs on tensor cores
           with reduced-precision operands (bf16/tf32 depending on the
           token-count arm) and fp32 accumulation, validated against an
@@ -448,6 +457,12 @@ def mhc_pre(
         the token count can change the selected
         kernel, operand precision, split-K count and accumulation order, so
         a token's result can change when it is placed in a different batch.
+    norm_weight : Optional[torch.Tensor]
+        Output RMSNorm weight, shape ``[H]``. Default ``None`` (no output
+        norm). The specialized backend takes bfloat16 only.
+    norm_eps : float
+        Output RMSNorm epsilon, used only with ``norm_weight``. Default
+        ``1e-6``. Must be strictly positive.
 
     Returns
     -------
@@ -464,6 +479,13 @@ def mhc_pre(
     _check_positive_eps("mhc_pre_eps", mhc_pre_eps)
     _check_positive_eps("mhc_sinkhorn_eps", mhc_sinkhorn_eps)
     total_tokens, hidden_size, outer_shape = _check_mhc_pre_common_inputs(residual)
+    if norm_weight is not None:
+        _check_positive_eps("norm_eps", norm_eps)
+        if tuple(norm_weight.shape) != (hidden_size,):
+            raise ValueError(
+                f"norm_weight shape must be {(hidden_size,)}, "
+                f"got {tuple(norm_weight.shape)}"
+            )
 
     if backend != "big-fuse":
         from . import mhc_pre_glm_cuda
@@ -490,6 +512,8 @@ def mhc_pre(
                 mhc_sinkhorn_eps,
                 mhc_post_mult_value,
                 sinkhorn_repeat,
+                norm_weight,
+                norm_eps,
             )
         )
         if not skip_dispatch:
@@ -505,6 +529,8 @@ def mhc_pre(
                 mhc_sinkhorn_eps,
                 mhc_post_mult_value,
                 sinkhorn_repeat,
+                norm_weight,
+                norm_eps,
             )
         if served is not None:
             post_mix, comb_mix, layer_input = served
@@ -521,7 +547,7 @@ def mhc_pre(
     with torch.autocast(device_type=residual.device.type, enabled=False):
         x = residual.reshape(total_tokens, _MHC_HC * hidden_size).to(torch.float32)
         dot_mix = (x @ fn.t().to(torch.float32)).reshape(outer_shape + (_MHC_MIX,))
-    return mhc_pre_big_fuse_with_prenorm(
+    post_mix, comb_mix, layer_input = mhc_pre_big_fuse_with_prenorm(
         dot_mix,
         residual,
         hc_scale,
@@ -532,6 +558,11 @@ def mhc_pre(
         mhc_post_mult_value=mhc_post_mult_value,
         sinkhorn_repeat=sinkhorn_repeat,
     )
+    if norm_weight is not None:
+        x = layer_input.to(torch.float32)
+        scale = torch.rsqrt(x.square().mean(-1, keepdim=True) + norm_eps)
+        layer_input = (x * scale * norm_weight.to(torch.float32)).to(layer_input.dtype)
+    return post_mix, comb_mix, layer_input
 
 
 @flashinfer_api(trace=mhc_pre_big_fuse_with_prenorm_trace)

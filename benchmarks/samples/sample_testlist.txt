@@ -47,7 +47,8 @@
 --routine mm_fp4 --m 512 --n 1024 --k 7168 --out_dtype bfloat16 --backends cudnn cutlass trtllm --use_128x4_sf_layout --use_nvfp4 --autotune --refcheck -vv --generate_repro_command
 
 ## Batch-invariant GEMMs (batch_invariant=True; SM100 / SM103 / SM107). --refcheck also checks the batch_invariant backend bit for bit
-## against the same rows computed alone, in a sub-batch and under a permutation; --autotune profiles the class's top configurations.
+## against the same rows computed alone, in a sub-batch and under a permutation. Among batch_invariant GEMMs, only
+## gemm_fp8_nt_groupwise uses --autotune. In the mm_bf16 example, --autotune tunes the other supported backends.
 --routine mm_bf16 --m 1024 --n 4096 --k 4096 --out_dtype bfloat16 --backends cudnn cutlass batch_invariant --refcheck -vv --generate_repro_command --case_tag "mm_bf16_batch_invariant"
 --routine mm_bf16 --m 1024 --n 4096 --k 4096 --out_dtype bfloat16 --backends cudnn cutlass batch_invariant --autotune --refcheck -vv --generate_repro_command --case_tag "mm_bf16_batch_invariant_autotune"
 --routine bmm_fp8 --batch_size 1 --m 64 --n 4096 --k 4096 --input_dtype fp8_e4m3 --mat2_dtype fp8_e4m3 --out_dtype bfloat16 --backends cudnn cublas cutlass batch_invariant --refcheck -vv --generate_repro_command --case_tag "bmm_fp8_batch_invariant"
@@ -127,6 +128,11 @@
 # RMSNorm with 3D input shape (batch, num_heads, head_dim)
 --routine rmsnorm --batch_size 32 --num_heads 32 --hidden_size 128 --input_dtype bfloat16 --refcheck -vv --generate_repro_command --case_tag "rmsnorm_3d_gqa"
 --routine rmsnorm --batch_size 16 --num_heads 64 --hidden_size 128 --input_dtype float16 --refcheck -vv --generate_repro_command --case_tag "rmsnorm_3d_mha"
+
+# Batch-invariant RMSNorm (rmsnorm(batch_invariant=True); SM100 / SM103 / SM107, nvidia-cudnn-frontend >= 1.34). --refcheck also
+# checks the batch_invariant backend bit for bit against the same rows computed alone, in a sub-batch and under a permutation.
+--routine rmsnorm --batch_size 32 --hidden_size 4096 --input_dtype bfloat16 --backends cute-dsl batch_invariant --refcheck -vv --generate_repro_command --case_tag "rmsnorm_batch_invariant"
+--routine rmsnorm --batch_size 32 --num_heads 32 --hidden_size 128 --input_dtype bfloat16 --backends cute-dsl batch_invariant --refcheck -vv --generate_repro_command --case_tag "rmsnorm_3d_batch_invariant"
 
 # RMSNorm with PDL enabled
 --routine rmsnorm --batch_size 32 --hidden_size 4096 --input_dtype bfloat16 --enable_pdl --refcheck -vv --generate_repro_command --case_tag "rmsnorm_pdl"

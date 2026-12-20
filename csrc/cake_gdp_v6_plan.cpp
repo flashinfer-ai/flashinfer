@@ -3104,12 +3104,13 @@ tvm::ffi::Function V6HybridPair(tvm::ffi::Function first, tvm::ffi::Bytes first_
 // arguments that calls ``probe`` (the probe's entry), ``first`` (the C program's entry) and
 // ``second`` (the ZX program's entry) in that order, each with the arguments its codes name
 // (``LaunchOne``; no code names a row table), on the stream each entry reads (the probe's from its
-// arguments, the programs' the caller's). One host call for the three launches of a routed call.
+// arguments, the programs' the caller's). The combined program uses an empty second map.
 tvm::ffi::Function V6ZxLauncher(tvm::ffi::Function probe, tvm::ffi::Bytes probe_map,
                                 tvm::ffi::Function first, tvm::ffi::Bytes first_map,
                                 tvm::ffi::Function second, tvm::ffi::Bytes second_map) {
   std::vector<int32_t> m0 = Codes(probe_map), m1 = Codes(first_map), m2 = Codes(second_map);
   for (const std::vector<int32_t>* m : {&m0, &m1, &m2}) {
+    if (m == &m2 && m2.empty()) continue;
     TVM_FFI_ICHECK(!m->empty()) << "cake_gdp zx launcher: a launch without codes";
     for (size_t i = 1; i < m->size(); ++i)
       TVM_FFI_ICHECK((*m)[i] >= 0) << "cake_gdp zx launcher: argument code " << (*m)[i];
@@ -3120,7 +3121,7 @@ tvm::ffi::Function V6ZxLauncher(tvm::ffi::Function probe, tvm::ffi::Bytes probe_
         int64_t rows = 1;  // no row table: LaunchOne reads neither
         LaunchOne(probe, m0, args, 0, &rows);
         LaunchOne(first, m1, args, 0, &rows);
-        LaunchOne(second, m2, args, 0, &rows);
+        if (!m2.empty()) LaunchOne(second, m2, args, 0, &rows);
       });
 }
 
@@ -3518,9 +3519,13 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
   const i64 length = std::max(clamp(cu[q + 1]), s0tok) - s0tok;
   const i64 blocks = (length + 63) / 64;
   const i64 K = sm - H;
-  const i64 m = K / H;
+  // Four singles leave 12 CTAs for 40 tails on a 212-SM grid. A CTA can run at
+  // most two rows, so reserve three singles per head and share the other 52.
+  const bool share_last = H == 40 && sm == 212;
+  const i64 m = share_last ? 3 : K / H;
   i64 D = K - H * m;
-  if (D == 0 || m < ns + 1) return false;
+  // Match _zx_table_mi. Both singles can own chain roles on the H40 grid.
+  if (D == 0 || (m <= ns && !(H == 40 && sm == 152 && m == 2 && ns == 2))) return false;
   const double B1 = rt[0] / 1000.0, C1 = rt[1] / 1000.0, C0 = rt[3] / 1000.0;
   const double B0 = (rt[2] / 1000.0) * (cls[6] / 1000.0);
   const double sg = cls[7] / 1000.0;
@@ -3678,6 +3683,20 @@ CAKE_ZX_NO_CONTRACT bool ZxTableMiInto(Vec<int32_t>& out, size_t prefix, const V
     i64* ct = cut.data() + off[h];
     ct[0] = 0;
     for (i64 i = 1; i < Ps[h]; ++i) ct[i] = ct[i - 1] + sp[i - 1];
+  }
+  if (share_last) {
+    // Row grid + c runs on CTA c. Put all two-row CTAs first, preserving
+    // the established order of each head's segments on the recurrence.
+    Vec<char> dual(D, 0);
+    Vec<i64> slot(D);
+    for (i64 s = 0; s < nseg; ++s)
+      if (second[s]) dual[pcta[s]] = 1;
+    i64 next = 0;
+    for (int phase = 1; phase >= 0; --phase)
+      for (i64 c = 0; c < D; ++c)
+        if (dual[c] == phase) slot[c] = next++;
+    for (i64 s = 0; s < nseg; ++s)
+      if (pcta[s] >= 0) pcta[s] = slot[pcta[s]];
   }
   // rows: each (unit, segment)'s row (seg), each row's segment (key: off[h] + p) and unit
   const i64 nrow = grid + D;

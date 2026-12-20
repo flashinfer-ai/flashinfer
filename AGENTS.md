@@ -46,6 +46,12 @@ The minimum Python version lives in `.python-version`; when raising it, update
 Match nearby code and reuse existing helpers. Keep comments focused on reasons
 and constraints. Explain intentional departures from established patterns.
 
+Keep standard-library imports together before third-party and repository imports.
+In standalone test scripts, import `sys` / `Path` with the standard library,
+then set up the checkout path before importing shared test helpers. Preserve
+intentional environment setup and lazy/optional imports; follow the
+[test script import guidance](docs/development/testing.md#test-script-imports).
+
 Generated sources belong in `FLASHINFER_GEN_SRC_DIR`, and compiled outputs in
 `FLASHINFER_JIT_DIR`. Never write generated artifacts into installed package
 source or AOT directories: they may be read-only.
@@ -67,10 +73,12 @@ JIT-only and tested under `tests/experimental/`. Follow the
 
 ## Validation and performance
 
+### Test execution and correctness
+
 Run the tests affected by a change and the changed-file pre-commit hooks.
-Keep `.devcontainer/*/devcontainer.json` strict JSON, without comments or trailing
-commas, though Dev Containers accepts both: CI parses them with
-`ci/validate_cuda_versions.py`, outside pre-commit, so run it after editing them.
+Validate standalone and module startup without relying on `PYTHONPATH` when
+changing test script imports.
+
 Tests under `tests/cpu` must run without a GPU; public test runs have a separate
 CPU lane. Use the regular/full suites when the scope warrants them. Guard tests with
 `flashinfer.utils` architecture checks or the API's backend-support helpers;
@@ -86,6 +94,14 @@ When combining independently qualified dispatch extensions, test the union of
 their qualified domains and reject unqualified cross-products. For example,
 causal NHD/page32 support plus noncausal HND/page16 support does not qualify
 noncausal NHD/page32. Include a mask/layout/page routing matrix in the merge.
+
+### Build configuration
+
+Keep `.devcontainer/*/devcontainer.json` strict JSON, without comments or trailing
+commas, though Dev Containers accepts both: CI parses them with
+`ci/validate_cuda_versions.py`, outside pre-commit, so run it after editing them.
+
+### Performance and resource use
 
 Performance results need a reproducible benchmark, named GPU, problem sizes,
 and absolute before/after times. State cache conditions and timing boundaries;
@@ -175,27 +191,18 @@ Details for people are in "Guardword Hooks" in [`CONTRIBUTING.md`](CONTRIBUTING.
 
 ## Debugging and detailed references
 
-API logging defaults to off. Both logging variables are read when FlashInfer is
-imported, so set them before import. Set `FLASHINFER_LOGLEVEL=1` for names, `3`
-for inputs/outputs, `5` for statistics, or `10` for tensor dumps.
-`FLASHINFER_LOGDEST` selects stdout, stderr, or a file. Inputs are logged before
-execution. During CUDA graph capture, level 5 captures a statistics kernel that
-prints on each replay; statistics are skipped only when that kernel cannot run. For verbose optimized nvcc builds, set
-`FLASHINFER_JIT_VERBOSE=1` and `FLASHINFER_JIT_DEBUG=0`: if debug is unset, verbose
-also enables debug builds. Set debug to `1` for symbols, `-O0`, and device
-debugging. See the
-[CUDA debugging guide](.claude/skills/debug-cuda-crash/SKILL.md).
-
-The default cache is `~/.cache/flashinfer/<version>/<arch>/`, with `generated/`
-and `cached_ops/` subdirectories. `FLASHINFER_WORKSPACE_BASE` changes its base.
-Inspect generated sources and `build.ninja` when diagnosing builds. Use a fresh
-workspace for cold-cache comparisons.
+Set logging variables before importing FlashInfer. For logging levels, tensor
+dumps, CUDA graph statistics, and compiler debug settings, use the
+[environment reference](docs/development/environment_variables.md#common-controls)
+and [CUDA debugging guide](.claude/skills/debug-cuda-crash/SKILL.md).
+For cache paths, generated sources, and fresh-workspace comparisons, see
+[module caching](docs/development/jit_and_build.md#module-caching).
 
 | Working on | Read |
 | --- | --- |
 | JIT, cache keys, bindings, tracing, or wheel builds | [JIT and build reference](docs/development/jit_and_build.md) |
 | Backend dispatch, graph lifetimes, dtype contracts, or the autotuner cache file | [Backend implementation notes](docs/development/backend_notes.md) |
-| Test scheduling, resource telemetry, or architecture guards | [Testing reference](docs/development/testing.md) |
+| Test imports, architecture guards, scheduling, or resource telemetry | [Testing reference](docs/development/testing.md) |
 | Build, cache, logging, or backend environment settings | [Environment variables](docs/development/environment_variables.md) |
 | Persistent CI caches and artifact publication | [CI cache contract](ci/COMPILE_CACHE.md) |
 
