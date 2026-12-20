@@ -34,8 +34,8 @@ Backend choices
                        ``pre_idx`` hint from the previous decode step. Decode
                        mode only.
 ``"gvr_2"``          — self-sampling GVR V2 (sample-calibrated threshold
-                       ladders; TRT-LLM PR #17821 port). SM100, SM103 or
-                       SM107 with nvidia-cutlass-dsl; fp32 logits; ``pre_idx``
+                       ladders; TRT-LLM PR #17821 port). SM100, SM103, SM107,
+                       SM120 or SM121 with nvidia-cutlass-dsl; fp32 logits; ``pre_idx``
                        optional (hint-free engines sample the identity
                        positions when it is absent — exact either way, the
                        hint only steers sampling). The only backend of

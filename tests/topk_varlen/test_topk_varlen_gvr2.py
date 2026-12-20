@@ -2062,35 +2062,56 @@ def test_gvr2_sm120_routing_respects_smem_and_cluster_caps():
     assert not flashinfer.top_k_varlen.is_backend_supported("gvr", 120)
 
     sm120_smem = 101376
-    for k in (512, 1024, 2048):
-        for b in (1, 4, 8, 16, 32, 48, 64, 96, 128, 148, 256, 512):
-            for n in (4096, 16384, 32768, 65536, 131072, 262144, 1048576):
-                plan = _host.route(
-                    b, n, n, k, sms=188, max_smem=sm120_smem, allow_cluster=False
-                )
-                assert plan["cluster"] == 1, (b, n, k, plan)
-                assert plan["kernel"] not in ("reg_clus", "clus"), (b, n, k, plan)
-                assert plan["smem"] <= sm120_smem - 2048, (b, n, k, plan)
-                assert (
-                    _host.route_split(
-                        b, n, n, k, sms=188, max_smem=sm120_smem, allow_cluster=False
+    for sms in (48, 188):
+        for k in (512, 1024, 2048):
+            for b in (1, 4, 8, 16, 32, 48, 64, 96, 128, 148, 256, 512):
+                for n in (4096, 16384, 32768, 65536, 131072, 262144, 1048576):
+                    plan = _host.route(
+                        b, n, n, k, sms=sms, max_smem=sm120_smem, allow_cluster=False
                     )
-                    == plan
-                )
-                splan = _host.route_streaming(
-                    b,
-                    n,
-                    n,
-                    k,
-                    force_main=False,
-                    max_smem=sm120_smem,
-                    allow_cluster=False,
-                )
-                assert splan["cluster"] == 1, (b, n, k, splan)
-                assert splan["smem"] <= sm120_smem - 2048, (b, n, k, splan)
-        for rows in (1, 32, 75, 128, 148):
-            assert _host._prefill_tier(rows, 1048576, k, max_smem=sm120_smem) == 1
-        assert _host._prefill_tier(128, 1048576, k, max_smem=232448) == 0
+                    assert plan["cluster"] == 1, (sms, b, n, k, plan)
+                    assert plan["kernel"] not in ("reg_clus", "clus"), (
+                        sms,
+                        b,
+                        n,
+                        k,
+                        plan,
+                    )
+                    assert plan["smem"] <= sm120_smem - 2048, (sms, b, n, k, plan)
+                    assert (
+                        _host.route_split(
+                            b,
+                            n,
+                            n,
+                            k,
+                            sms=sms,
+                            max_smem=sm120_smem,
+                            allow_cluster=False,
+                        )
+                        == plan
+                    )
+                    splan = _host.route_streaming(
+                        b,
+                        n,
+                        n,
+                        k,
+                        force_main=False,
+                        max_smem=sm120_smem,
+                        allow_cluster=False,
+                    )
+                    assert splan["cluster"] == 1, (sms, b, n, k, splan)
+                    assert splan["smem"] <= sm120_smem - 2048, (sms, b, n, k, splan)
+            for rows in (1, 32, 75, 128, 148):
+                assert _host._prefill_tier(rows, 1048576, k, max_smem=sm120_smem) == 1
+            assert _host._prefill_tier(128, 1048576, k, max_smem=232448) == 0
+
+    # Verify paged main kernel drops pt_smem to 0 when plan["smem"] + 2048 + 4*pt_smem > max_smem
+    plan_split_k2048 = _host.route(
+        4, 262144, 262144, 2048, sms=188, max_smem=sm120_smem, allow_cluster=False
+    )
+    assert plan_split_k2048["kernel"] == "main"
+    assert plan_split_k2048["smem"] == 98344
+    assert plan_split_k2048["smem"] + 2048 + 4 * 512 > sm120_smem
 
 
 @requires_gvr2

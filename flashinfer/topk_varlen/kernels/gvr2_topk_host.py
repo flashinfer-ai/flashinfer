@@ -940,6 +940,7 @@ def _varlen_cache_key(
         _supports_cluster() if allow_cluster is None else allow_cluster,
     )
 
+
 # ---------------------------------------------------------------------------
 # first-call gate for compiled DSL kernel objects
 # ---------------------------------------------------------------------------
@@ -1254,9 +1255,9 @@ _PREFILL_DSL_OK: bool | None = None
 
 def _prefill_env_error() -> str | None:
     """Why the windowed engines cannot run on the CURRENT device, or None.
-    Mirrors the public gvr_2 admission (the CuTe DSL importable; a compute-
-    capability-10 part, i.e. SM100 / SM103 / SM107 = the ``_GVR_CCS`` list of
-    the ``top_k_varlen`` checker) so ``warmup_prefill`` fails with one sentence
+    Mirrors the public gvr_2 admission (the CuTe DSL importable; a supported
+    Blackwell/Rubin part, i.e. SM100 / SM103 / SM107 / SM120 / SM121 = the
+    ``_GVR2_CCS`` list of the ``top_k_varlen`` checker) so ``warmup_prefill`` fails with one sentence
     instead of an opaque compile or launch error and ``prefill_ready`` can
     answer without compiling anything."""
     global _PREFILL_DSL_OK
@@ -1709,7 +1710,7 @@ def warmup_prefill(
     ------
     RuntimeError
         If the windowed engines cannot run on the current device: no CuTe
-        DSL, no CUDA, or a compute capability outside SM100 / SM103 / SM107.
+        DSL, no CUDA, or a compute capability outside SM100 / SM103 / SM107 / SM120 / SM121.
     """
     err = _prefill_env_error()
     if err is not None:
@@ -1819,7 +1820,7 @@ def prefill_ready(
         streaming one, the current stream already has its default workspace
         slab; ``False`` otherwise, and whenever the current device cannot run
         the windowed engines (no CuTe DSL, no CUDA, or a compute capability
-        outside SM100 / SM103 / SM107). ``warmup_prefill`` covering the
+        outside SM100 / SM103 / SM107 / SM120 / SM121). ``warmup_prefill`` covering the
         geometry, or one eager windowed call of this geometry on this
         stream, turns it ``True``.
     """
