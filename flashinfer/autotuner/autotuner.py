@@ -14,8 +14,6 @@ import statistics
 import tempfile
 import threading
 import weakref
-
-import tqdm
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from typing import (
@@ -27,13 +25,15 @@ from typing import (
     Optional,
     Sequence,
     TypeAlias,
+    cast,
 )
 
 import torch
+import tqdm
 from packaging.version import InvalidVersion, Version
 
 from flashinfer.api_logging import cake_auto_candidates_enabled
-from flashinfer.autotune_cache import _ManagedCacheRecord
+from flashinfer.autotune_cache import _ManagedCacheRecord, _hydrate_from_store
 from flashinfer.tllm_utils import delay_kernel, get_trtllm_utils_module
 from flashinfer.utils import (
     next_positive_power_of_2,
@@ -229,47 +229,177 @@ class _WinnerSourceDict(dict):
     Every mutating method advances ``_winner_sources_generation`` after the
     change, so a scan memoized at a generation reflects all entries until the
     generation moves. When ``file_key_generations`` is given, every write also
-    stamps the entry's ``file_key`` with a new, increasing tuning generation
-    (and a removal drops it), so a save can tell which winners each cache
-    file has not received yet. Reads are the plain ``dict`` methods.
+    stamps the exact key with an increasing tuning generation. Each group's
+    portable file key tracks the newest generation among its live aliases.
+    Reads are the plain ``dict`` methods.
     """
 
-    __slots__ = ("_file_key_generations", "_next_generation")
+    __slots__ = (
+        "_file_key_generations",
+        "_key_generations",
+        "_next_generation",
+        "_track_aliases",
+        "_slot_keys",
+        "_multi_alias_slots",
+        "_value_id_counts",
+        "_shared_value_ids",
+        "_hit_consumers",
+        "_key_hit_consumers",
+        "_slow_alias_count",
+    )
 
-    def __init__(self, file_key_generations: dict[str, int] | None = None):
+    def __init__(
+        self,
+        file_key_generations: dict[tuple, int] | None = None,
+        *,
+        track_aliases: bool = False,
+    ):
         super().__init__()
         self._file_key_generations = file_key_generations
+        self._key_generations: dict[Any, int] = {}
         self._next_generation = itertools.count(1)
+
+        self._track_aliases = track_aliases
+        if track_aliases:
+            self._slot_keys: dict[tuple, set] = {}
+            self._multi_alias_slots: set[tuple] = set()
+            self._value_id_counts: dict[int, int] = {}
+            self._shared_value_ids: set[int] = set()
+            # [key, winner, last weakref, runner id -> weakref, pruning threshold]
+            self._hit_consumers: dict[int, list] = {}
+            self._key_hit_consumers: dict[Any, list] = {}
+            self._slow_alias_count = 0
+
+    @staticmethod
+    def _alias_slot(key):
+        return key.collective_ranks, key.key_fields
+
+    def _on_alias_add(self, key, value):
+        slot = self._alias_slot(key)
+        keys = self._slot_keys.setdefault(slot, set())
+        keys.add(key)
+        if len(keys) == 2:
+            self._multi_alias_slots.add(slot)
+
+        vid = id(value)
+        count = self._value_id_counts.get(vid, 0) + 1
+        self._value_id_counts[vid] = count
+        if count == 2:
+            # Interned tuples can be shared by unrelated keys. Save the
+            # original owner's consumers before the value ID becomes ambiguous.
+            self._shared_value_ids.add(vid)
+            existing = self._hit_consumers.pop(vid, None)
+            if existing is not None:
+                prev = self._key_hit_consumers.get(existing[0])
+                if prev is None:
+                    self._key_hit_consumers[existing[0]] = existing
+                else:
+                    consumers = prev[3]
+                    consumers.update(
+                        (rid, ref)
+                        for rid, ref in existing[3].items()
+                        if ref() is not None
+                    )
+                    if len(consumers) >= prev[4]:
+                        for rid in [
+                            rid for rid, ref in consumers.items() if ref() is None
+                        ]:
+                            del consumers[rid]
+                        prev[4] = max(32, len(consumers) * 2)
+        self._slow_alias_count = len(self._multi_alias_slots) + len(
+            self._shared_value_ids
+        )
+
+    def _on_alias_remove(self, key, value):
+        slot = self._alias_slot(key)
+        keys = self._slot_keys[slot]
+        keys.remove(key)
+        if len(keys) == 1:
+            self._multi_alias_slots.discard(slot)
+        elif not keys:
+            del self._slot_keys[slot]
+        self._key_hit_consumers.pop(key, None)
+        vid = id(value)
+        count = self._value_id_counts[vid] - 1
+        if count:
+            self._value_id_counts[vid] = count
+            if count == 1:
+                self._shared_value_ids.discard(vid)
+        else:
+            del self._value_id_counts[vid]
+            self._hit_consumers.pop(vid, None)
+        self._slow_alias_count = len(self._multi_alias_slots) + len(
+            self._shared_value_ids
+        )
 
     def _track_file_key(self, key, *, add: bool) -> None:
         if self._file_key_generations is None:
             return
         file_key = getattr(key, "file_key", None)
-        if file_key is not None:
-            if add:
-                self._file_key_generations[file_key] = next(self._next_generation)
-            else:
-                self._file_key_generations.pop(file_key, None)
+        if file_key is None:
+            return
+        ranks = getattr(key, "collective_ranks", None)
+        owner = ranks, file_key
+        if add:
+            generation = next(self._next_generation)
+            self._key_generations[key] = generation
+            self._file_key_generations[owner] = generation
+            return
+        removed = self._key_generations.pop(key, None)
+        if removed != self._file_key_generations.get(owner):
+            return
+        latest = max(
+            (
+                generation
+                for alias, generation in self._key_generations.items()
+                if getattr(alias, "collective_ranks", None) == ranks
+                and alias.file_key == file_key
+            ),
+            default=0,
+        )
+        if latest:
+            self._file_key_generations[owner] = latest
+        else:
+            self._file_key_generations.pop(owner, None)
+
+    def _write(self, key, value):
+        # Preserve write order and generations even for identical rewrites.
+        existed = key in self
+        if existed:
+            old = super().pop(key)
+        super().__setitem__(key, value)
+        if self._track_aliases and (not existed or old is not value):
+            if existed:
+                self._on_alias_remove(key, old)
+            self._on_alias_add(key, value)
+        self._track_file_key(key, add=True)
 
     def __setitem__(self, key, value):
-        super().__setitem__(key, value)
-        self._track_file_key(key, add=True)
+        self._write(key, value)
         _advance_winner_sources_generation()
 
     def __delitem__(self, key):
-        super().__delitem__(key)
+        value = super().pop(key)
+        if self._track_aliases:
+            self._on_alias_remove(key, value)
         self._track_file_key(key, add=False)
         _advance_winner_sources_generation()
 
     def __ior__(self, other):  # type: ignore[misc]
-        result = super().__ior__(other)
-        for key in other:
-            self._track_file_key(key, add=True)
-        _advance_winner_sources_generation()
-        return result
+        self.update(other)
+        return self
 
     def clear(self):
         super().clear()
+        self._key_generations.clear()
+        if self._track_aliases:
+            self._slot_keys.clear()
+            self._multi_alias_slots.clear()
+            self._value_id_counts.clear()
+            self._shared_value_ids.clear()
+            self._hit_consumers.clear()
+            self._key_hit_consumers.clear()
+            self._slow_alias_count = 0
         if self._file_key_generations is not None:
             self._file_key_generations.clear()
         _advance_winner_sources_generation()
@@ -278,29 +408,28 @@ class _WinnerSourceDict(dict):
         existed = bool(args) and args[0] in self
         result = super().pop(*args)
         if existed:
+            if self._track_aliases:
+                self._on_alias_remove(args[0], result)
             self._track_file_key(args[0], add=False)
         _advance_winner_sources_generation()
         return result
 
     def popitem(self):
         result = super().popitem()
+        if self._track_aliases:
+            self._on_alias_remove(*result)
         self._track_file_key(result[0], add=False)
         _advance_winner_sources_generation()
         return result
 
     def setdefault(self, key, default=None):
-        existed = key in self
-        result = super().setdefault(key, default)
-        if not existed:
-            self._track_file_key(key, add=True)
-        _advance_winner_sources_generation()
-        return result
+        if key not in self:
+            self[key] = default
+        return self[key]
 
     def update(self, *args, **kwargs):
-        items = dict(*args, **kwargs)
-        super().update(items)
-        for key in items:
-            self._track_file_key(key, add=True)
+        for key, value in dict(*args, **kwargs).items():
+            self._write(key, value)
         _advance_winner_sources_generation()
 
 
@@ -1296,6 +1425,7 @@ def _apply_candidate_budget(
 class TunableRunner(ABC):
     # Some runners signal retryable discovery failures with an empty list.
     _retry_empty_tactics = False
+    collective_ranks: tuple[int, ...] | None = None
 
     @abstractmethod
     def get_valid_tactics(
@@ -1827,12 +1957,14 @@ def autotune(
     # re-evaluated).
     if cache is not None:
         with tuner._lock:
-            tuner._namespaced_records.clear()
-            tuner._dirty_namespaces.clear()
+            tuner._reset_namespaced_records()
             tuner._logged_file_hits.clear()
         if os.path.isfile(cache):
             tuner.load_configs(cache)
         else:
+            # Peers with a local file invalidate their hot answers in load_configs.
+            with tuner._lock:
+                tuner._cache_epoch += 1
             tuner._observe_cache_generation(cache, None)
             if tune_mode:
                 _log_cold_cache_hint(os.path.abspath(cache))
@@ -1891,6 +2023,10 @@ def autotune(
     max_candidates_stack.append(effective_max_candidates)
 
     tactic_overrides_stack = tuner._get_tactic_overrides_stack()
+    previous_override_scope = tuner._override_local.tactic_override_scope
+    if tactic_overrides is not None:
+        # Even an empty local table must enter the same collective replay scope.
+        tuner._override_local.tactic_override_scope = _tuning_scope.get()
     pushed_tactic_overrides = bool(parsed_tactic_overrides)
     if pushed_tactic_overrides:
         assert parsed_tactic_overrides is not None
@@ -1910,6 +2046,7 @@ def autotune(
             logger.info("[Autotuner]: Autotuning process starts ...")
     except BaseException:
         _tuning_scope.reset(scope_token)
+        tuner._override_local.tactic_override_scope = previous_override_scope
         if pushed_tactic_overrides:
             tactic_overrides_stack.pop()
         max_candidates_stack.pop()
@@ -1931,6 +2068,7 @@ def autotune(
             tuner.is_tuning_mode = tuner._active_tuning_contexts > 0
 
         # Pop the overrides we pushed (thread-local, no lock needed).
+        tuner._override_local.tactic_override_scope = previous_override_scope
         if pushed_tactic_overrides:
             tactic_overrides_stack.pop()
         max_candidates_stack.pop()
@@ -1943,12 +2081,13 @@ def autotune(
         if autotune_enabled:
             logger.info("[Autotuner]: Autotuning process ends")
 
-        # Save configs on exit when tuning with a cache path, but only if
-        # new profiling results were added this session.  save_configs
-        # itself refuses to overwrite a file that belongs to a genuinely
-        # different environment, and replaces one whose recorded
-        # environment is indeterminate.
-        if cache is not None and tune_mode and tuner._dirty:
+        # A blocklist change can replace this file's saved winner with a
+        # different durable alias even when no new profiling made us dirty.
+        if (
+            cache is not None
+            and tune_mode
+            and (tuner._dirty or tuner._has_stale_saved_winner(cache))
+        ):
             tuner.save_configs(cache)
 
 
@@ -2097,7 +2236,14 @@ def _tactic_identity(
 
 
 def _tuning_group_agreement(
-    phase, selection, status=0, error=None, identity_runner=None, selection_kind=None
+    phase,
+    selection,
+    status=0,
+    error=None,
+    identity_runner=None,
+    selection_kind=None,
+    *,
+    signals: list[int] | None = None,
 ):
     """Exchange a fixed-size phase/selection fingerprint and failure status.
 
@@ -2145,6 +2291,10 @@ def _tuning_group_agreement(
             *(-v for v in phase_digest),
             *selection_digest,
             *(-v for v in selection_digest),
+            # MAX also agrees on whether any rank would discard unscoped
+            # or group-scoped state. Reserve both slots at every phase.
+            int(bool(signals[0])) if signals is not None else 0,
+            int(bool(signals[1])) if signals is not None else 0,
         ],
         dtype=torch.int32,
         device=device,
@@ -2152,6 +2302,9 @@ def _tuning_group_agreement(
     dist.all_reduce(agreement, op=dist.ReduceOp.MAX, group=_tune_process_group)
     if not torch.equal(agreement[1:33], -agreement[33:65]):
         raise _TuningGroupError(f"Autotune group phase mismatch at {phase!r}")
+    if signals is not None:
+        signals[0] = int(agreement[129].item())
+        signals[1] = int(agreement[130].item())
     group_status = int(agreement[0].item())
     if group_status >= 2:
         detail = error or "another rank failed preparation"
@@ -2196,6 +2349,7 @@ def _sync_oom_across_tune_group(
     error=None,
     identity_runner=None,
     selection_kind=None,
+    signals: list[int] | None = None,
 ) -> bool:
     """Coordinate preparation errors and its plan before profiling starts."""
     if _tune_process_group is None:
@@ -2207,6 +2361,7 @@ def _sync_oom_across_tune_group(
         error,
         identity_runner,
         selection_kind,
+        signals=signals,
     )
     if status:
         return True
@@ -2233,6 +2388,7 @@ def _all_ranks_hit_cache(
     phase="cache",
     identity_runner=None,
     selection_kind=None,
+    signals: list[int] | None = None,
 ) -> bool:
     """Require the same usable selection on every rank."""
     if _tune_process_group is None:
@@ -2244,7 +2400,7 @@ def _all_ranks_hit_cache(
         except Exception:
             local_hit = False
     status, agreed = _tuning_group_agreement(
-        phase, selection if local_hit else None, int(not local_hit)
+        phase, selection if local_hit else None, int(not local_hit), signals=signals
     )
     return not status and agreed
 
@@ -2274,7 +2430,19 @@ def _sticky_cuda_error() -> Exception | None:
     return None
 
 
-@dataclass(frozen=True)
+def _collective_ranks(group) -> tuple[int, ...] | None:
+    """Identify equivalent process groups without retaining their resources."""
+    if isinstance(group, tuple):
+        return group
+    if (
+        isinstance(group, torch.distributed.ProcessGroup)
+        and torch.distributed.is_initialized()
+    ):
+        return tuple(torch.distributed.get_process_group_ranks(group))
+    return None
+
+
+@dataclass(frozen=True, slots=True)
 class ProfilingCacheKey:
     """Immutable key identifying a profiled (op, runner, shape) combination.
 
@@ -2289,6 +2457,9 @@ class ProfilingCacheKey:
     runner_hash: int
     nearest_profile: tuple[tuple[int, ...], ...]
     extras: tuple[Any, ...]
+    # A local winner is agreed only by these ranks. Like runner_hash this is
+    # deliberately absent from key_fields and the on-disk format.
+    collective_ranks: tuple[int, ...] | None = None
 
     @property
     def key_fields(
@@ -2313,6 +2484,13 @@ class ProfilingCacheKey:
     def file_key(self) -> str:
         """Stable string key suitable for on-disk serialisation."""
         return str(self.key_fields)
+
+
+_RunnerAliasKeys: TypeAlias = dict[
+    tuple[tuple | None, tuple[int, ...] | None, tuple], tuple[ProfilingCacheKey, tuple]
+]
+_RunnerAliasEntry: TypeAlias = tuple[weakref.ref, _RunnerAliasKeys, _RunnerAliasKeys]
+_MemoryHit: TypeAlias = tuple[tuple | None, ProfilingCacheKey, tuple, TunableRunner]
 
 
 class _SortedFrozensetText(tuple):
@@ -2730,6 +2908,7 @@ class _OverrideLocal(threading.local):
     moe_search_stack: list[str]
     max_candidates_stack: list[int | None]
     tactic_overrides_stack: list[_TacticOverrideTable]
+    tactic_override_scope: object | None = None
     active_tuning_op_stack: list[str]
 
 
@@ -2746,11 +2925,6 @@ class _V2Local(threading.local):
     sites in this file only — the v1 ``autotune()`` / ``save_configs`` /
     ``load_configs`` path predates it and is not covered.
 
-    A single slot rather than a stack: autotune_v2 does not nest
-    (nesting raises), so a stack bought nothing; a per-thread slot keeps
-    concurrent threads isolated (each in its own context targets its own
-    store) without the stack machinery.
-
     ``active`` — a v2 context is open on this thread.
     ``store``  — its managed store (``None`` = disk forbidden this context).
     ``measure``— its MeasurementPolicy (or ``None``).
@@ -2760,8 +2934,13 @@ class _V2Local(threading.local):
     store: Any = None
     measure: Any = None
     cache_scope: str = "process"
+    # Each diagnostic frame must observe its own first lookup.
+    replay_frame_ids = itertools.count(1)
+    replay_frame_id: int = 0
+    managed_only: bool = False
     replay_report: Any = None
     strict_replay: bool = False
+    provisional: dict[tuple, tuple] | None = None
 
 
 class AutoTuner:
@@ -2790,14 +2969,26 @@ class AutoTuner:
         self.repeat = repeat
         self.warmup = warmup
         self.stream_delay_micro_secs = stream_delay_micro_secs
-        # Tuning generation of each file_key in profiling_cache, and the
-        # generation each cache file (by absolute path) last received, so a
-        # save to one file does not mark a winner as saved to another.
-        self._tuned_file_key_generations: dict[str, int] = {}
-        self._saved_tuned_generations: dict[str, dict[str, int]] = {}
-        self.profiling_cache: dict[
-            ProfilingCacheKey, tuple[Any, OptimizationProfile | None]
-        ] = _WinnerSourceDict(self._tuned_file_key_generations)
+        # Saving one group's winner must not mark another's as saved, even
+        # when their portable file keys and destination paths coincide.
+        self._tuned_file_key_generations: dict[tuple, int] = {}
+        self._saved_tuned_generations: dict[str, dict[tuple, int]] = {}
+        self.profiling_cache = _WinnerSourceDict(
+            self._tuned_file_key_generations, track_aliases=True
+        )
+        self._provisional_winners: dict[ProfilingCacheKey, tuple] = {}
+        self._partition_provisional_winners: dict[
+            tuple[tuple, ProfilingCacheKey], tuple
+        ] = {}
+        # A runner's hash can change in place. Track its durable and provisional
+        # aliases by instance id, with a weak reference to detect id reuse.
+        self._runner_alias_keys: dict[int, _RunnerAliasEntry] = {}
+        # Equal-hash instances can independently keep the same winner alive.
+        self._alias_key_consumers: dict[
+            tuple[tuple | None, ProfilingCacheKey], set[int]
+        ] = {}
+        self._stale_runner_alias_refs: list[tuple[int, weakref.ref]] = []
+        self._draining_stale_runner_alias_refs: bool = False
         # Ranked shortlists are process-local. Persisted configs retain the
         # selected winner; a later tuning session rebuilds the shortlist when
         # compound refinement needs more than one candidate. Each shortlist is
@@ -2875,15 +3066,20 @@ class AutoTuner:
 
         # User-loaded configs from JSON files (populated by load_configs or autotune(cache=))
         self._file_configs: dict[str, tuple[str, Any]] = _WinnerSourceDict()
+        # Workspace loads are visible only to participants. An overlapping
+        # group can construct a workspace with the exact same file keys.
+        self._group_file_configs: dict[tuple, dict[str, tuple]] = {}
         self._file_config_policies: dict[str, tuple[Any, ...]] = {}
         self._file_config_selections: dict[str, dict[str, Any]] = {}
         # Keep disk merges from reviving superseded runners, including when
         # exporting the same cache to more than one path. Reset by clear_cache.
         self._invalidated_file_keys: set[str] = set()
-        # The entries load_configs read from each cache file, by absolute
-        # path, so that a save to that file can tell an entry another writer
-        # saved there since from the one this process loaded.
+        # Compare each source with what it last loaded or wrote at this path.
+        # A sibling group may have observed a newer version of the same key.
         self._loaded_file_entries: dict[str, dict[str, Any]] = {}
+        self._group_loaded_file_entries: dict[
+            tuple[str, tuple[int, ...]], dict[str, Any]
+        ] = {}
         # Cache-file keys dropped because their tactic is blocklisted, so a
         # lookup for one reports "blocklisted_tactic" rather than "not_found"
         # whichever of the blocklist and the cache file was loaded first.
@@ -2893,10 +3089,16 @@ class AutoTuner:
         self._blocklisted_file_keys: set[str] = set()
         # Reject legacy entries within one managed/policy identity without
         # deleting the user's global v1 configs. Keep these across v2 reload.
-        self._excluded_file_keys: dict[tuple, set[str]] = {}
+        self._excluded_file_keys: dict[tuple | None, set[str]] = {}
+        self._group_excluded_file_keys: dict[
+            tuple[tuple | None, tuple[int, ...]], set[str]
+        ] = {}
         # Group-rejected entries stay skipped across managed-cache reloads while
         # serving, until a later tune publishes or agrees on that bucket.
         self._rejected_file_keys: dict[tuple | None, set[str]] = {}
+        self._group_rejected_file_keys: dict[
+            tuple[tuple | None, tuple[int, ...]], set[str]
+        ] = {}
         # AMBIENT managed store attached by autotune_v2 (ManagedAutotuneCache).
         # Design doc: docs/design_docs/autotuner_v2.md §2.1 -- process-lifetime
         # attach is forced by both consumers serving OUTSIDE any context; a
@@ -2908,6 +3110,8 @@ class AutoTuner:
         # context-free serving keeps resolving to it; inside a context the
         # per-thread _v2_local record overrides it (see _active_managed_store).
         self._managed_cache: Any | None = None
+        self._cache_epoch = 0
+        self._served_epochs: dict[tuple, int] = {}
         # Process-wide registry of managed store objects keyed by identity
         # (root, canonical-manifest): switching between identities reuses the
         # same store object (and its hit/miss memos) instead of rebuilding +
@@ -2930,7 +3134,7 @@ class AutoTuner:
         # the default (v1) partition is `profiling_cache` itself.  Winners
         # tuned under one measurement identity must not short-circuit
         # tuning under another (they may legitimately differ).
-        self._winner_partitions: dict[tuple, dict] = _WinnerSourceDict()
+        self._winner_partitions: dict[tuple, _WinnerSourceDict] = _WinnerSourceDict()
         # (winner-source generation, runner class names of every entry in
         # profiling_cache, _winner_partitions and _file_configs); see
         # may_select_runner_class.
@@ -2967,8 +3171,11 @@ class AutoTuner:
         self._protocol_cache_generation = 0
         # Namespaces changed in this process and requiring single-writer checks.
         self._dirty_namespaces: set[str] = set()
-        # File generation observed at cache-context entry or explicit load.
+        # A tactic export can advance the generation without importing records.
         self._observed_cache_generations: dict[str, str | None] = {}
+        # Disk namespaces still unverified at that generation. None blocks all.
+        self._unobserved_cache_namespaces: dict[str, set[str] | None] = {}
+        self._namespaced_records_epoch = 0
 
         # Per-thread stack of (tuning_buckets, round_up,
         # cuda_graph_profile_replays) overrides set by
@@ -3318,8 +3525,66 @@ class AutoTuner:
                 )
         return ok
 
+    def _rejected_bucket(self, identity, ranks, *, create=False):
+        if ranks is None:
+            buckets, key = self._rejected_file_keys, identity
+        else:
+            buckets, key = self._group_rejected_file_keys, (identity, ranks)
+        return buckets.setdefault(key, set()) if create else buckets.get(key)
+
+    def _excluded_bucket(self, identity, ranks, *, create=False):
+        if ranks is None:
+            buckets, key = self._excluded_file_keys, identity
+        else:
+            buckets, key = self._group_excluded_file_keys, (identity, ranks)
+        return buckets.setdefault(key, set()) if create else buckets.get(key)
+
+    @staticmethod
+    def _scoped_keys(common, groups, identity, ranks):
+        shared = common.get(identity, ())
+        if ranks is None:
+            return shared
+        group = groups.get((identity, ranks), ())
+        return group.union(shared) if group and shared else group or shared
+
+    def _rejected_keys(self, identity, ranks):
+        return self._scoped_keys(
+            self._rejected_file_keys, self._group_rejected_file_keys, identity, ranks
+        )
+
+    def _excluded_keys(self, identity, ranks):
+        return self._scoped_keys(
+            self._excluded_file_keys, self._group_excluded_file_keys, identity, ranks
+        )
+
+    def _loaded_entries_for(
+        self, abs_path: str, ranks: tuple[int, ...] | None, *, create: bool = False
+    ) -> dict[str, Any]:
+        if ranks is None:
+            if create:
+                return self._loaded_file_entries.setdefault(abs_path, {})
+            return self._loaded_file_entries.get(abs_path, {})
+        key = abs_path, ranks
+        if create:
+            return self._group_loaded_file_entries.setdefault(key, {})
+        return self._group_loaded_file_entries.get(key, {})
+
+    def _file_record(self, file_key: str, ranks: tuple | None):
+        """Resolve a workspace override, then the process-wide v1 entry."""
+        if ranks is not None:
+            record = self._group_file_configs.get(ranks, {}).get(file_key)
+            if record is not None:
+                return record
+        if file_key in self._file_configs:
+            return (
+                *self._file_configs[file_key],
+                self._file_config_policies.get(file_key),
+                self._file_config_selections.get(file_key),
+            )
+        return None
+
     def _drop_blocklisted_file_configs(
-        self, source: str, keys: Iterable[str] | None = None
+        self, source: str, keys: Iterable[str] | None = None, ranks: tuple | None = None
     ) -> int:
         """Forget loaded cache-file entries whose tactic is blocklisted.
 
@@ -3343,13 +3608,19 @@ class AutoTuner:
             return 0
         dropped = 0
         with self._lock:
-            if not self._file_configs:
+            entries = (
+                self._file_configs
+                if ranks is None
+                else self._group_file_configs.get(ranks, {})
+            )
+            if not entries:
                 return 0
-            candidates = self._file_configs if keys is None else keys
-            for file_key in self._blocklisted_keys_in(self._file_configs, candidates):
-                del self._file_configs[file_key]
-                self._file_config_policies.pop(file_key, None)
-                self._file_config_selections.pop(file_key, None)
+            candidates = entries if keys is None else keys
+            for file_key in self._blocklisted_keys_in(entries, candidates):
+                del entries[file_key]
+                if ranks is None:
+                    self._file_config_policies.pop(file_key, None)
+                    self._file_config_selections.pop(file_key, None)
                 self._blocklisted_file_keys.add(file_key)
                 dropped += 1
         if dropped:
@@ -3362,11 +3633,11 @@ class AutoTuner:
         return dropped
 
     def _blocklisted_keys_in(
-        self, entries: Mapping[str, tuple[str, Any]], keys: Iterable[str]
+        self, entries: Mapping[str, tuple], keys: Iterable[str]
     ) -> list[str]:
         """Return the *keys* whose ``entries`` tactic is in the blocklist.
 
-        ``entries`` maps cache-file keys to ``(runner_name, tactic)``; keys
+        ``entries`` maps cache-file keys to ``(runner_name, tactic, ...)``; keys
         missing from it are ignored.  Does not take the lock.
         """
         blocklist = self._blocklist
@@ -3388,7 +3659,7 @@ class AutoTuner:
                 entry = entries.get(file_key)
                 if entry is None:
                     continue
-                stored_runner, tactic = entry
+                stored_runner, tactic = entry[:2]
                 if stored_runner == runner_name and blocklist.is_blocked(
                     custom_op, runner_name, tactic
                 ):
@@ -3410,6 +3681,242 @@ class AutoTuner:
             return local.store
         return self._managed_cache
 
+    @property
+    def has_managed_store(self) -> bool:
+        """Whether lookups currently use an attached autotune_v2 store."""
+        return self._active_managed_store is not None
+
+    @property
+    def disk_cache_enabled(self) -> bool:
+        """Whether the caller permits persistence, including compatibility files."""
+        return not self._in_v2_context or self.has_managed_store
+
+    def get_served_cache_token(
+        self,
+        custom_op: str,
+        group: "torch.distributed.ProcessGroup | tuple[int, ...] | None" = None,
+    ) -> tuple:
+        """Identity for callers caching an operation's launch configurations.
+
+        Store switches, tactic override scopes and invalidations must be
+        coordinated across ranks before resuming collective operations.
+        """
+        ranks = _collective_ranks(group)
+        # Prepared capture lookups stay lock-free unless GC deferred work.
+        if self._stale_runner_alias_refs:
+            with self._lock:
+                self._drain_stale_runner_alias_refs()
+        # Reattaching the same store on just one rank must keep prepared
+        # launches warm. A new store may have different memos at the same path.
+        base_identity = self._winner_cache_identity()
+        store = self._active_managed_store
+        identity = (
+            (base_identity, store._token_id) if store is not None else base_identity
+        )
+        local = self._v2_local
+        replay_state: bool | tuple = self.disk_cache_enabled
+        if local.replay_report is not None or local.strict_replay:
+            # Strict hits must also satisfy the current profiling policy.
+            replay_state = (
+                replay_state,
+                local.strict_replay,
+                local.replay_frame_id,
+                self._override_cuda_graph_profile_replays
+                if local.strict_replay
+                else None,
+                local.strict_replay and autotune_max_candidates() is None,
+            )
+        return (
+            identity,
+            self._isolate_legacy_configs,
+            self._cache_epoch,
+            # Group lookups can also serve unscoped records for this op.
+            self._served_epochs.get((None, custom_op), 0),
+            0 if ranks is None else self._served_epochs.get((ranks, None), 0),
+            0 if ranks is None else self._served_epochs.get((ranks, custom_op), 0),
+            self._override_local.tactic_override_scope,
+            replay_state,
+        )
+
+    def _invalidate_served_configs(
+        self, ranks: tuple[int, ...] | None, custom_op: str | None = None
+    ) -> None:
+        if ranks is None and custom_op is None:
+            self._cache_epoch += 1
+        else:
+            scope = ranks, custom_op
+            self._served_epochs[scope] = self._served_epochs.get(scope, 0) + 1
+
+    @contextlib.contextmanager
+    def managed_tuning(self):
+        """Keep legacy hits out of managed measurement and its durability check."""
+        local = self._v2_local
+        previous = local.managed_only
+        local.managed_only = True
+        try:
+            yield
+        finally:
+            local.managed_only = previous
+
+    def ensure_managed_winner(
+        self,
+        custom_op: str,
+        runner: TunableRunner,
+        inputs: list[torch.Tensor],
+        tuning_config: TuningConfig,
+    ) -> str | None:
+        """Return the covered key, checking durability for full managed runs."""
+        with self._lock:
+            store = self._active_managed_store
+            if store is None or custom_op in self._effective_skip_ops:
+                return None
+            key = self._get_cache_key(
+                custom_op,
+                runner,
+                self._get_input_sizes(inputs),
+                tuning_config,
+                runner.get_cache_key_extras(inputs),
+            )
+            # Declarative pins bypass measurement and must never be published.
+            if (
+                self._has_active_tactic_overrides()
+                and self._lookup_tactic_override(
+                    custom_op,
+                    [runner],
+                    [(0, key)],
+                    inputs,
+                    blocked=lambda name, tactic: self._blocklist.is_blocked(
+                        custom_op, name, tactic
+                    ),
+                    rejections=None,
+                )
+                is not None
+            ):
+                return None
+            if self._v2_local.provisional is not None:
+                return key.file_key
+            identity = self._winner_cache_identity()
+            winner = self._winner_partition(identity).get(key)
+            if winner is None:
+                # A fallback without a measured record must never reach disk.
+                raise ValueError(f"no managed winner for {key.file_key}")
+            candidates = self._profiling_cache_candidates.get((identity, key))
+            record = _ManagedCacheRecord(
+                key.runner_class_name,
+                _tactic_to_json(winner[0]),
+                self._profiling_cache_policies.get((identity, key)),
+                candidates.file_keys if candidates is not None else None,
+            )
+            store._ensure_persisted(key.key_fields, record)
+            # A retry can repair a failed publish using the in-memory winner.
+            self._clear_rejected_profile(identity, key)
+            memo = (str(store.root), store.env_hash, key.key_fields)
+            self._managed_decoded[memo] = record._replace(tactic=winner[0])
+            return key.file_key
+
+    @contextlib.contextmanager
+    def _suppress_managed_publish(self):
+        """Keep provisional winners in the active partition without changing disk."""
+        local = self._v2_local
+        previous = local.provisional
+        winners: dict[tuple, tuple] = {}
+        local.provisional = winners
+        try:
+            yield
+        finally:
+            local.provisional = previous
+            # Wait for choose_one's policy check, then mark only our own
+            # winners for remeasurement. Another thread may have replaced one.
+            with self._lock:
+                for policy_key, winner in winners.items():
+                    if policy_key not in self._profiling_cache_policies:
+                        continue
+                    identity, key = policy_key
+                    if self._winner_partition(identity).get(key) is winner:
+                        self._profiling_cache_policies[policy_key] = None
+
+    def get_served_configs(
+        self,
+        custom_op: str,
+        *,
+        group: Optional["torch.distributed.ProcessGroup"] = None,
+    ) -> dict[str, tuple[str, Any]]:
+        """Snapshot tuned entries by file key in replay precedence order.
+
+        Includes memory, user-loaded files and the active managed store.
+        Input-dependent validation and descriptor resolution remain the job
+        of :meth:`search_cache`. Bundled defaults and declarative overrides
+        are not tuned entries.
+        """
+        result: dict[str, tuple[str, Any]] = {}
+        ranks = _collective_ranks(group)
+        prefix = f"({custom_op!r}, "
+
+        def include(key: str, runner: str, tactic: Any) -> None:
+            if key in result or not key.startswith(f"{prefix}{runner!r}, "):
+                return
+            tactic = _json_to_tactic(tactic)
+            if not self._blocklist.is_blocked(custom_op, runner, tactic):
+                result[key] = (runner, tactic)
+
+        with self._lock:
+            identity = self._winner_cache_identity()
+            winners: dict = (
+                self.profiling_cache
+                if identity is None
+                else (self._winner_partitions.get(identity) or {})
+            )
+            for key, winner in reversed(winners.items()):
+                if (
+                    key.custom_op == custom_op
+                    and (ranks is None or key.collective_ranks == ranks)
+                    and not self._is_provisionally_superseded(identity, key, winner)
+                ):
+                    include(key.file_key, key.runner_class_name, winner[0])
+
+            rejected = self._rejected_keys(identity, ranks)
+            if not self._isolate_legacy_configs:
+                sources = (
+                    reversed(self._group_file_configs.items())
+                    if ranks is None
+                    else ((ranks, self._group_file_configs.get(ranks, {})),)
+                )
+                for src_ranks, source in (*sources, (ranks, self._file_configs)):
+                    excluded = self._excluded_keys(identity, src_ranks)
+                    skipped = self._rejected_keys(identity, src_ranks)
+                    for file_key, entry in source.items():
+                        if (
+                            file_key.startswith(prefix)
+                            and file_key not in excluded
+                            and file_key not in skipped
+                        ):
+                            include(file_key, entry[0], entry[1])
+
+            store = self._active_managed_store
+            if store is not None:
+                # clear_cache() leaves the store attached but drops its memos.
+                _hydrate_from_store(self, store)
+                for (root, env, fields), record in self._managed_decoded.items():
+                    if (root, env) == identity and fields[:1] == (custom_op,):
+                        file_key = str(fields)
+                        if file_key not in rejected:
+                            include(file_key, record.runner, record.tactic)
+                for file_key, record in store._hits.items():
+                    if file_key.startswith(prefix) and file_key not in rejected:
+                        include(file_key, record.runner, record.tactic)
+                # Pin lazy hits and misses exactly as search_cache will see
+                # them. A writer may have replaced or retired a file since attach.
+                for file_key in list(store._unpreloaded_hits):
+                    if (
+                        file_key.startswith(prefix)
+                        and file_key not in result
+                        and file_key not in rejected
+                    ):
+                        current = store._lookup_record(file_key)
+                        if current is not None:
+                            include(file_key, current.runner, current.tactic)
+        return result
+
     def _has_tune_data(self, custom_op: str) -> bool:
         """Whether ``choose_one`` could return anything but the fallback for ``custom_op``.
 
@@ -3429,6 +3936,7 @@ class AutoTuner:
             or local.strict_replay
             or self._active_managed_store is not None
             or self._file_configs
+            or self._group_file_configs
             or self._has_active_tactic_overrides()
             or os.environ.get("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0") == "1"
         ):
@@ -3453,15 +3961,15 @@ class AutoTuner:
 
     @property
     def _isolate_legacy_configs(self) -> bool:
-        """Identified context scopes consume only their own winner sources."""
+        """Managed tuning and identified context scopes use their own winners."""
         local = self._v2_local
-        return (
+        return local.managed_only or (
             local.active
             and local.cache_scope == "context"
             and self._winner_cache_identity() is not None
         )
 
-    def _winner_cache(self) -> dict:
+    def _winner_cache(self) -> _WinnerSourceDict:
         """In-memory winner-cache partition for the active MEASUREMENT identity.
 
         Winners must only be served under the identity they were tuned for
@@ -3484,19 +3992,22 @@ class AutoTuner:
         """
         return self._winner_partition(self._winner_cache_identity())
 
-    def _winner_partition(self, key: tuple | None) -> dict:
+    def _winner_partition(self, key: tuple | None) -> _WinnerSourceDict:
         """The :meth:`_winner_cache` partition for an already-resolved identity."""
         if key is None:
             return self.profiling_cache
         part = self._winner_partitions.get(key)
         if part is None:
-            part = self._winner_partitions[key] = _WinnerSourceDict()
+            part = self._winner_partitions[key] = _WinnerSourceDict(track_aliases=True)
         return part
 
     def _winner_cache_identity(self) -> tuple | None:
         store = self._active_managed_store
         if store is not None:
-            return (str(store.root), store.env_hash)
+            try:
+                return store._cache_identity
+            except AttributeError:
+                return (str(store.root), store.env_hash)
         policy = self._effective_measure_policy
         fields = tuple(sorted(policy.manifest_fields().items())) if policy else ()
         return ("__policy__", *fields) if fields else None
@@ -3641,6 +4152,8 @@ class AutoTuner:
                         getattr(key, "runner_class_name", None) for key in partition
                     )
                 found.update(value[0] for value in self._file_configs.values())
+                for entries in self._group_file_configs.values():
+                    found.update(value[0] for value in entries.values())
                 names = frozenset(found)
                 self._runner_class_names_memo = (generation, names)
         if runner_class_name in names:
@@ -3714,6 +4227,16 @@ class AutoTuner:
             )
             return result
 
+    def _cache_blocker(self, custom_op, rejections):
+        def blocked(runner_name, tactic):
+            if not self._blocklist.is_blocked(custom_op, runner_name, tactic):
+                return False
+            if rejections is not None and "blocklisted_tactic" not in rejections:
+                rejections.append("blocklisted_tactic")
+            return True
+
+        return blocked
+
     def _search_cache_impl(
         self,
         custom_op: str,
@@ -3727,8 +4250,11 @@ class AutoTuner:
         nearest_profile: tuple[tuple[int, ...], ...] | None = None,
         validation_profile: OptimizationProfile | None = None,
         memory_only: bool = False,
+        memory_hits: list[_MemoryHit] | None = None,
     ) -> tuple[bool, int, Any, OptimizationProfile | None]:
         """Search sources 0-4 of :meth:`search_cache` for one profile.
+
+        The caller must hold ``self._lock``.
 
         ``nearest_profile``, when given, is used as the cache-key profile
         instead of the bucket-mapped ``input_shapes``. A multi-runner tuning
@@ -3736,122 +4262,333 @@ class AutoTuner:
         cover every candidate. A later hit would leave replay using the earlier
         winner, so treat an uncovered winner as a miss.
         """
-        with self._lock:
-            report = self._v2_local.replay_report
-            require_profiling_policy |= self._v2_local.strict_replay
-            rejections: list[str] | None = [] if report is not None else None
+        report = self._v2_local.replay_report
+        require_profiling_policy |= self._v2_local.strict_replay
+        rejections: list[str] | None = [] if report is not None else None
 
-            def blocked(runner_name, tactic):
-                if not self._blocklist.is_blocked(custom_op, runner_name, tactic):
-                    return False
-                if rejections is not None and "blocklisted_tactic" not in rejections:
-                    rejections.append("blocklisted_tactic")
-                return True
+        blocklist = self._blocklist
+        blocked = None
 
-            # 0. Declarative tactic overrides (highest precedence: explicit
-            #    operator pins take priority over memory/file/managed caches
-            #    and live profiling, while honoring blocklist and validation).
-            winner_identity = self._winner_cache_identity()
+        # 0. Declarative tactic overrides (highest precedence: explicit
+        #    operator pins take priority over memory/file/managed caches
+        #    and live profiling, while honoring blocklist and validation).
+        winner_identity = self._winner_cache_identity()
+        if memory_only and winner_identity is not None:
+            winners = self._winner_partitions.get(winner_identity)
+            if winners is None:
+                return False, 0, -1, None
+        else:
             winners = self._winner_partition(winner_identity)
-            excluded_file_keys = self._excluded_file_keys.get(winner_identity, ())
-            check_memory_policy = require_profiling_policy or (
-                self.is_tuning_mode and self._active_managed_store is None
-            )
-            # A plain memory or override hit never reads the policies; the
-            # later sources and the replay report do.
-            policies_first = check_memory_policy or report is not None
-            if policies_first:
-                requested_policy = self._profiling_policy(tuning_config)
-                default_policy = self._default_profiling_policy(tuning_config)
-            runner_keys: list[tuple[int, ProfilingCacheKey]] = []
-            if self._has_active_tactic_overrides():
-                runner_keys = [
-                    (
-                        r_id,
-                        AutoTuner._get_cache_key(
-                            custom_op,
-                            r,
-                            input_shapes,
-                            tuning_config,
-                            r.get_cache_key_extras(inputs)
-                            if inputs is not None
-                            else (),
-                            nearest_profile=nearest_profile,
-                        ),
-                    )
-                    for r_id, r in enumerate(runners)
-                ]
-                override_hit = self._lookup_tactic_override(
-                    custom_op,
-                    runners,
-                    runner_keys,
-                    inputs,
-                    blocked=blocked,
-                    rejections=rejections,
-                    validation_profile=validation_profile,
-                )
-                if override_hit is not None:
-                    r_id, runner_name, tactic, source = override_hit
-                    override_log_key = (custom_op, runner_name, source)
-                    if override_log_key not in self._logged_override_hits:
-                        self._logged_override_hits.add(override_log_key)
-                        logger.info(
-                            f"[Autotuner]: Using tactic override for {custom_op} "
-                            f"(runner={runner_name}, source={source})"
-                        )
-                    if report is not None:
-                        report._record(
-                            custom_op,
-                            input_shapes,
-                            winner_identity,
-                            status="hit",
-                            source="override",
-                            requested_policy=requested_policy,
-                            runner=runner_name,
-                            tactic=tactic,
-                        )
-                    return True, r_id, tactic, None
-
-            # 1. In-memory winners and provenance share the same partition.
-            prebuilt_keys = bool(runner_keys)
-            for r_id, r in enumerate(runners):
-                if prebuilt_keys:
-                    cache_key = runner_keys[r_id][1]
-                else:
-                    cache_key = AutoTuner._get_cache_key(
+        check_memory_policy = require_profiling_policy or (
+            self.is_tuning_mode and self._active_managed_store is None
+        )
+        # A plain memory or override hit never reads the policies; the
+        # later sources and the replay report do.
+        policies_first = check_memory_policy or report is not None
+        if policies_first:
+            requested_policy = self._profiling_policy(tuning_config)
+            default_policy = self._default_profiling_policy(tuning_config)
+        runner_keys: list[tuple[int, ProfilingCacheKey]] = []
+        if self._has_active_tactic_overrides():
+            runner_keys = [
+                (
+                    r_id,
+                    AutoTuner._get_cache_key(
                         custom_op,
                         r,
                         input_shapes,
                         tuning_config,
                         r.get_cache_key_extras(inputs) if inputs is not None else (),
                         nearest_profile=nearest_profile,
+                    ),
+                )
+                for r_id, r in enumerate(runners)
+            ]
+            blocked = self._cache_blocker(custom_op, rejections)
+            override_hit = self._lookup_tactic_override(
+                custom_op,
+                runners,
+                runner_keys,
+                inputs,
+                blocked=blocked,
+                rejections=rejections,
+                validation_profile=validation_profile,
+            )
+            if override_hit is not None:
+                r_id, runner_name, tactic, source = override_hit
+                override_log_key = (custom_op, runner_name, source)
+                if override_log_key not in self._logged_override_hits:
+                    self._logged_override_hits.add(override_log_key)
+                    logger.info(
+                        f"[Autotuner]: Using tactic override for {custom_op} "
+                        f"(runner={runner_name}, source={source})"
                     )
-                    runner_keys.append((r_id, cache_key))
-                entry = winners.get(cache_key)
-                if entry is not None:
-                    if policies_first:
-                        cached_policy = self._profiling_cache_policies.get(
-                            (winner_identity, cache_key),
-                            default_policy if winner_identity is None else None,
+                if report is not None:
+                    report._record(
+                        custom_op,
+                        input_shapes,
+                        winner_identity,
+                        status="hit",
+                        source="override",
+                        requested_policy=requested_policy,
+                        runner=runner_name,
+                        tactic=tactic,
+                    )
+                return True, r_id, tactic, None
+
+        # 1. In-memory winners and provenance share the same partition.
+        prebuilt_keys = bool(runner_keys)
+        for r_id, r in enumerate(runners):
+            if prebuilt_keys:
+                cache_key = runner_keys[r_id][1]
+            else:
+                cache_key = AutoTuner._get_cache_key(
+                    custom_op,
+                    r,
+                    input_shapes,
+                    tuning_config,
+                    r.get_cache_key_extras(inputs) if inputs is not None else (),
+                    nearest_profile=nearest_profile,
+                )
+            entry = winners.get(cache_key)
+            if entry is not None:
+                if policies_first:
+                    cached_policy = self._profiling_cache_policies.get(
+                        (winner_identity, cache_key),
+                        default_policy if winner_identity is None else None,
+                    )
+                if check_memory_policy and cached_policy != requested_policy:
+                    if profiling_candidates is not None:
+                        return False, 0, -1, None
+                    if rejections is not None and "policy_mismatch" not in rejections:
+                        rejections.append("policy_mismatch")
+                    if not prebuilt_keys:
+                        runner_keys.append((r_id, cache_key))
+                    continue
+                stored_tactic, stored_profile = entry
+                if blocklist.is_blocked(custom_op, type(r).__name__, stored_tactic):
+                    if (
+                        rejections is not None
+                        and "blocklisted_tactic" not in rejections
+                    ):
+                        rejections.append("blocklisted_tactic")
+                    if not prebuilt_keys:
+                        runner_keys.append((r_id, cache_key))
+                    continue
+                if not self._tactic_still_valid(
+                    r,
+                    inputs,
+                    stored_tactic,
+                    custom_op,
+                    None if memory_only else "memory",
+                    validation_profile=validation_profile,
+                ):
+                    if rejections is not None and "invalid_tactic" not in rejections:
+                        rejections.append("invalid_tactic")
+                    # Fall through: another runner, a disk source, or
+                    # (in tuning mode) a re-profile may still serve.
+                    if not prebuilt_keys:
+                        runner_keys.append((r_id, cache_key))
+                    continue
+                tactic = stored_tactic
+                if r.can_resolve_tactic(inputs, stored_tactic):
+                    try:
+                        tactic = r.resolve_tactic_for_profile(
+                            inputs, stored_tactic, validation_profile
                         )
-                    if check_memory_policy and cached_policy != requested_policy:
-                        if profiling_candidates is not None:
-                            return False, 0, -1, None
+                    except Exception:
+                        if not prebuilt_keys:
+                            runner_keys.append((r_id, cache_key))
+                        continue
+                    if blocklist.is_blocked(custom_op, type(r).__name__, tactic):
                         if (
                             rejections is not None
-                            and "policy_mismatch" not in rejections
+                            and "blocklisted_tactic" not in rejections
                         ):
-                            rejections.append("policy_mismatch")
+                            rejections.append("blocklisted_tactic")
+                        if not prebuilt_keys:
+                            runner_keys.append((r_id, cache_key))
                         continue
-                    stored_tactic, stored_profile = entry
-                    if blocked(type(r).__name__, stored_tactic):
-                        continue
-                    if not self._tactic_still_valid(
+                if profiling_candidates is not None:
+                    covered = self._profiling_cache_candidates.get(
+                        (winner_identity, cache_key)
+                    )
+                    if covered is None or not covered.covers(profiling_candidates):
+                        return False, 0, -1, None
+                if memory_only:
+                    if memory_hits is not None:
+                        memory_hits.append((winner_identity, cache_key, entry, r))
+                elif (
+                    not winners._slow_alias_count
+                    and not self._provisional_winners
+                    and not self._partition_provisional_winners
+                ):
+                    # With a unique winner per slot, GC cannot change which
+                    # alias is served. Defer callbacks until ownership matters.
+                    vid = id(entry)
+                    hit_entry = winners._hit_consumers.get(vid)
+                    if hit_entry is None or hit_entry[2]() is not r:
+                        try:
+                            ref = weakref.ref(r)
+                        except TypeError:
+                            pass
+                        else:
+                            if hit_entry is None:
+                                winners._hit_consumers[vid] = [
+                                    cache_key,
+                                    entry,
+                                    ref,
+                                    {id(r): ref},
+                                    32,
+                                ]
+                            else:
+                                hit_entry[2] = ref
+                                consumers = hit_entry[3]
+                                consumers[id(r)] = ref
+                                if len(consumers) >= hit_entry[4]:
+                                    for rid in [
+                                        rid
+                                        for rid, v in consumers.items()
+                                        if v() is None
+                                    ]:
+                                        del consumers[rid]
+                                    hit_entry[4] = max(32, len(consumers) * 2)
+                else:
+                    self._record_runner_alias(
+                        winner_identity,
+                        cache_key,
+                        entry,
                         r,
-                        inputs,
-                        stored_tactic,
+                        provisional=self._is_provisional_winner(
+                            winner_identity, cache_key, entry
+                        ),
+                    )
+                if report is not None:
+                    report._record(
                         custom_op,
-                        None if memory_only else "memory",
+                        input_shapes,
+                        winner_identity,
+                        status="hit",
+                        source="memory",
+                        requested_policy=requested_policy,
+                        stored_policy=cached_policy,
+                        runner=type(r).__name__,
+                        tactic=tactic,
+                    )
+                return True, r_id, tactic, stored_profile
+            if not prebuilt_keys:
+                runner_keys.append((r_id, cache_key))
+
+        if memory_only:
+            # A speculative lookup must not load, promote or retire entries.
+            return False, 0, -1, None
+
+        if blocked is None:
+            blocked = self._cache_blocker(custom_op, rejections)
+        if not policies_first:
+            requested_policy = self._profiling_policy(tuning_config)
+            default_policy = self._default_profiling_policy(tuning_config)
+
+        def persisted_keys():
+            for r_id, key in runner_keys:
+                yield r_id, key, key
+            # Old keys are read-only replay aliases. New tuning and writes
+            # always use the architecture-qualified key.
+            if inputs is None or self.is_tuning_mode:
+                return
+            for r_id, key in runner_keys:
+                legacy = getattr(runners[r_id], "legacy_cache_key_extras", None)
+                if (
+                    legacy is not None
+                    and key.file_key
+                    not in self._excluded_keys(winner_identity, key.collective_ranks)
+                    and (
+                        winner_identity is not None
+                        or key.file_key not in self._invalidated_file_keys
+                    )
+                ):
+                    for extras in legacy(inputs):
+                        yield r_id, key, replace(key, extras=extras)
+
+        # 2. User-loaded configs (from load_configs or autotune(cache=...)).
+        #    Skipped wholesale when nothing was loaded, so the common
+        #    serving path never builds a file_key string here.
+        if (
+            self._file_configs
+            or self._group_file_configs
+            or self._blocklisted_file_keys
+        ) and not self._isolate_legacy_configs:
+            for r_id, cache_key, stored_key in persisted_keys():
+                file_key = stored_key.file_key
+                if file_key in self._excluded_keys(
+                    winner_identity, cache_key.collective_ranks
+                ):
+                    continue
+                if self._rejected_file_keys or self._group_rejected_file_keys:
+                    rejected = self._rejected_keys(
+                        winner_identity, cache_key.collective_ranks
+                    )
+                    if file_key in rejected or cache_key.file_key in rejected:
+                        continue
+                ranks = cache_key.collective_ranks
+                record = self._file_record(file_key, ranks)
+                if record is None:
+                    if (
+                        file_key in self._blocklisted_file_keys
+                        and rejections is not None
+                        and "blocklisted_tactic" not in rejections
+                    ):
+                        # Dropped by load_configs (blocklist loaded first):
+                        # report it like the late-blocklist drop below, not
+                        # as an entry that was never tuned.
+                        rejections.append("blocklisted_tactic")
+                    continue
+                retry_ranks = ranks
+                while record is not None:
+                    runner_name, tactic, policy, selection = record
+                    if runner_name != runners[r_id].__class__.__name__:
+                        if (
+                            rejections is not None
+                            and "runner_mismatch" not in rejections
+                        ):
+                            rejections.append("runner_mismatch")
+                        break
+                    if blocked(runner_name, tactic):
+                        # The blocklist was loaded after this cache file
+                        # (load_configs already drops listed entries).
+                        from_group = (
+                            retry_ranks is not None
+                            and file_key
+                            in self._group_file_configs.get(retry_ranks, {})
+                        )
+                        if retry_ranks is not None:
+                            self._drop_blocklisted_file_configs(
+                                "previously loaded cache files",
+                                ranks=retry_ranks,
+                            )
+                        self._drop_blocklisted_file_configs(
+                            "previously loaded cache files"
+                        )
+                        if not from_group:
+                            break
+                        retry_ranks = None
+                        record = self._file_record(file_key, None)
+                        continue
+                    if (
+                        self.is_tuning_mode
+                        and (policy if policy is not None else default_policy)
+                        != requested_policy
+                    ):
+                        if profiling_candidates is not None:
+                            return False, 0, -1, None
+                        break
+                    if not self._tactic_still_valid(
+                        runners[r_id],
+                        inputs,
+                        tactic,
+                        custom_op,
+                        "config file",
+                        legacy_key=stored_key is not cache_key,
                         validation_profile=validation_profile,
                     ):
                         if (
@@ -3859,231 +4596,194 @@ class AutoTuner:
                             and "invalid_tactic" not in rejections
                         ):
                             rejections.append("invalid_tactic")
-                        # Fall through: another runner, a disk source, or
-                        # (in tuning mode) a re-profile may still serve.
-                        continue
-                    tactic = stored_tactic
-                    if r.can_resolve_tactic(inputs, stored_tactic):
+                        break
+                    if (
+                        profiling_candidates is not None
+                        and not profiling_candidates.covered_by_file(
+                            (selection or {}).get("candidate_keys")
+                        )
+                    ):
+                        return False, 0, -1, None
+                    log_key = (custom_op, runner_name)
+                    if log_key not in self._logged_file_hits:
+                        self._logged_file_hits.add(log_key)
+                        logger.info(
+                            f"[Autotuner]: Config cache hit for {custom_op} "
+                            f"(runner={runner_name}, source=config file)"
+                        )
+                    if runners[r_id].can_resolve_tactic(inputs, tactic):
                         try:
-                            tactic = r.resolve_tactic_for_profile(
-                                inputs, stored_tactic, validation_profile
+                            tactic = runners[r_id].resolve_tactic_for_profile(
+                                inputs, tactic, validation_profile
                             )
                         except Exception:
-                            continue
-                        if blocked(type(r).__name__, tactic):
-                            continue
-                    if profiling_candidates is not None:
-                        covered = self._profiling_cache_candidates.get(
-                            (winner_identity, cache_key)
-                        )
-                        if covered is None or not covered.covers(profiling_candidates):
-                            return False, 0, -1, None
+                            break
+                        if blocked(runner_name, tactic):
+                            break
+                        # Keep the persisted descriptor as the legacy
+                        # source; only this lookup uses its local form.
                     if report is not None:
                         report._record(
                             custom_op,
                             input_shapes,
                             winner_identity,
                             status="hit",
-                            source="memory",
+                            source="legacy",
                             requested_policy=requested_policy,
-                            stored_policy=cached_policy,
-                            runner=type(r).__name__,
+                            stored_policy=policy,
+                            runner=runner_name,
                             tactic=tactic,
                         )
-                    return True, r_id, tactic, stored_profile
+                    return True, r_id, tactic, None
 
-            if memory_only:
-                # A speculative lookup must not load, promote or retire entries.
-                return False, 0, -1, None
-
-            if not policies_first:
-                requested_policy = self._profiling_policy(tuning_config)
-                default_policy = self._default_profiling_policy(tuning_config)
-
-            def persisted_keys():
-                for r_id, key in runner_keys:
-                    yield r_id, key, key
-                # Old keys are read-only replay aliases. New tuning and writes
-                # always use the architecture-qualified key.
-                if inputs is None or self.is_tuning_mode:
-                    return
-                for r_id, key in runner_keys:
-                    legacy = getattr(runners[r_id], "legacy_cache_key_extras", None)
-                    if (
-                        legacy is not None
-                        and key.file_key not in excluded_file_keys
-                        and (
-                            winner_identity is not None
-                            or key.file_key not in self._invalidated_file_keys
+        # 2.5 Managed v2 per-entry store (the active context's store, or
+        #     the ambient attached store outside any context); decoded
+        #     hits are memoized per store identity so the hot path
+        #     re-reads neither the filesystem nor JSON.
+        #     Design doc: docs/design_docs/autotuner_v2.md §2.4 -- a
+        #     missing/malformed/key-mismatched entry is a MISS, never an
+        #     error, and hits are memoized per store identity.
+        managed_store = self._active_managed_store
+        if managed_store is not None:
+            store_id = (str(managed_store.root), managed_store.env_hash)
+            for r_id, cache_key, stored_key in persisted_keys():
+                if self._rejected_file_keys or self._group_rejected_file_keys:
+                    rejected = self._rejected_keys(
+                        winner_identity, cache_key.collective_ranks
+                    )
+                    if rejected and (
+                        stored_key.file_key in rejected
+                        or cache_key.file_key in rejected
+                    ):
+                        continue
+                # Warm path: memoise on the cheap hashable key_fields
+                # tuple, not the str() file_key, so steady-state serving
+                # rebuilds no string.  file_key is materialised only on a
+                # cold miss, to address the on-disk entry.
+                memo_key = (*store_id, stored_key.key_fields)
+                hit = self._managed_decoded.get(memo_key)
+                if hit is None:
+                    entry = managed_store._lookup_record(stored_key.file_key)
+                    if entry is not None:
+                        hit = entry._replace(tactic=_json_to_tactic(entry.tactic))
+                        self._managed_decoded[memo_key] = hit
+                if hit is None:
+                    continue
+                if (
+                    require_profiling_policy
+                    and hit.profiling_policy != requested_policy
+                ):
+                    if profiling_candidates is not None:
+                        return False, 0, -1, None
+                    if rejections is not None and "policy_mismatch" not in rejections:
+                        rejections.append("policy_mismatch")
+                    continue
+                runner_name, tactic = hit.runner, hit.tactic
+                if runner_name != runners[r_id].__class__.__name__:
+                    if rejections is not None and "runner_mismatch" not in rejections:
+                        rejections.append("runner_mismatch")
+                    continue
+                if blocked(runner_name, tactic):
+                    continue
+                if not self._tactic_still_valid(
+                    runners[r_id],
+                    inputs,
+                    tactic,
+                    custom_op,
+                    "managed cache",
+                    legacy_key=stored_key is not cache_key,
+                    validation_profile=validation_profile,
+                ):
+                    if rejections is not None and "invalid_tactic" not in rejections:
+                        rejections.append("invalid_tactic")
+                    continue
+                if (
+                    profiling_candidates is not None
+                    and not profiling_candidates.covered_by_file(hit.candidate_keys)
+                ):
+                    return False, 0, -1, None
+                log_key = (custom_op, runner_name)
+                if log_key not in self._logged_file_hits:
+                    self._logged_file_hits.add(log_key)
+                    logger.info(
+                        f"[Autotuner]: Config cache hit for {custom_op} "
+                        f"(runner={runner_name}, source=managed cache)"
+                    )
+                if runners[r_id].can_resolve_tactic(inputs, tactic):
+                    try:
+                        tactic = runners[r_id].resolve_tactic_for_profile(
+                            inputs, tactic, validation_profile
                         )
-                    ):
-                        for extras in legacy(inputs):
-                            yield r_id, key, replace(key, extras=extras)
+                    except Exception:
+                        continue
+                if blocked(runner_name, tactic):
+                    continue
+                # This rank-local promotion reuses a served winner, even
+                # with unknown policy. It must not advance the operation epoch.
+                promoted = (tactic, None)
+                winners[cache_key] = promoted
+                if winner_identity is None:
+                    self._provisional_winners.pop(cache_key, None)
+                else:
+                    self._partition_provisional_winners.pop(
+                        (winner_identity, cache_key), None
+                    )
+                self._record_runner_alias(
+                    winner_identity,
+                    cache_key,
+                    promoted,
+                    runners[r_id],
+                    provisional=False,
+                )
+                self._profiling_cache_policies[(winner_identity, cache_key)] = (
+                    hit.profiling_policy
+                )
+                if hit.candidate_keys is not None:
+                    self._profiling_cache_candidates[(winner_identity, cache_key)] = (
+                        _ProfilingCandidates(None, hit.candidate_keys)
+                    )
+                else:
+                    self._profiling_cache_candidates.pop(
+                        (winner_identity, cache_key), None
+                    )
+                if report is not None:
+                    report._record(
+                        custom_op,
+                        input_shapes,
+                        winner_identity,
+                        status="hit",
+                        source="managed",
+                        requested_policy=requested_policy,
+                        stored_policy=hit.profiling_policy,
+                        runner=runner_name,
+                        tactic=tactic,
+                    )
+                return True, r_id, tactic, None
 
-            # 2. User-loaded configs (from load_configs or autotune(cache=...)).
-            #    Skipped wholesale when nothing was loaded, so the common
-            #    serving path never builds a file_key string here.
-            if (
-                self._file_configs or self._blocklisted_file_keys
-            ) and not self._isolate_legacy_configs:
-                rejected_file_keys = self._rejected_file_keys.get(winner_identity)
-                for r_id, cache_key, stored_key in persisted_keys():
-                    file_key = stored_key.file_key
-                    if file_key in excluded_file_keys or (
-                        rejected_file_keys
-                        and (
-                            file_key in rejected_file_keys
-                            or cache_key.file_key in rejected_file_keys
-                        )
-                    ):
-                        continue
-                    if file_key in self._file_configs:
-                        if (
-                            self.is_tuning_mode
-                            and self._file_config_policies.get(file_key, default_policy)
-                            != requested_policy
-                        ):
-                            if profiling_candidates is not None:
-                                return False, 0, -1, None
-                            continue
-                        runner_name, tactic = self._file_configs[file_key]
-                        if runner_name != runners[r_id].__class__.__name__:
-                            if (
-                                rejections is not None
-                                and "runner_mismatch" not in rejections
-                            ):
-                                rejections.append("runner_mismatch")
-                            continue
-                        if blocked(runner_name, tactic):
-                            # The blocklist was loaded after this cache file
-                            # (load_configs already drops listed entries).
-                            self._drop_blocklisted_file_configs(
-                                "previously loaded cache files"
-                            )
-                            continue
-                        if not self._tactic_still_valid(
-                            runners[r_id],
-                            inputs,
-                            tactic,
-                            custom_op,
-                            "config file",
-                            legacy_key=stored_key is not cache_key,
-                            validation_profile=validation_profile,
-                        ):
-                            if (
-                                rejections is not None
-                                and "invalid_tactic" not in rejections
-                            ):
-                                rejections.append("invalid_tactic")
-                            continue
-                        if (
-                            profiling_candidates is not None
-                            and not profiling_candidates.covered_by_file(
-                                self._file_config_selections.get(file_key, {}).get(
-                                    "candidate_keys"
-                                )
-                            )
-                        ):
-                            return False, 0, -1, None
-                        log_key = (custom_op, runner_name)
-                        if log_key not in self._logged_file_hits:
-                            self._logged_file_hits.add(log_key)
-                            logger.info(
-                                f"[Autotuner]: Config cache hit for {custom_op} "
-                                f"(runner={runner_name}, source=config file)"
-                            )
-                        if runners[r_id].can_resolve_tactic(inputs, tactic):
-                            try:
-                                tactic = runners[r_id].resolve_tactic_for_profile(
-                                    inputs, tactic, validation_profile
-                                )
-                            except Exception:
-                                continue
-                            if blocked(runner_name, tactic):
-                                continue
-                            # Keep the persisted descriptor as the legacy
-                            # source; only this lookup uses its local form.
-                        if report is not None:
-                            report._record(
-                                custom_op,
-                                input_shapes,
-                                winner_identity,
-                                status="hit",
-                                source="legacy",
-                                requested_policy=requested_policy,
-                                stored_policy=self._file_config_policies.get(file_key),
-                                runner=runner_name,
-                                tactic=tactic,
-                            )
-                        return True, r_id, tactic, None
-                    elif file_key in self._blocklisted_file_keys:
-                        # Dropped by load_configs (blocklist loaded first):
-                        # report it like the late-blocklist drop above, not
-                        # as an entry that was never tuned.
-                        if (
-                            rejections is not None
-                            and "blocklisted_tactic" not in rejections
-                        ):
-                            rejections.append("blocklisted_tactic")
-
-            # 2.5 Managed v2 per-entry store (the active context's store, or
-            #     the ambient attached store outside any context); decoded
-            #     hits are memoized per store identity so the hot path
-            #     re-reads neither the filesystem nor JSON.
-            #     Design doc: docs/design_docs/autotuner_v2.md §2.4 -- a
-            #     missing/malformed/key-mismatched entry is a MISS, never an
-            #     error, and hits are memoized per store identity.
-            managed_store = self._active_managed_store
-            if managed_store is not None:
-                store_id = (str(managed_store.root), managed_store.env_hash)
-                rejected_file_keys = self._rejected_file_keys.get(winner_identity)
-                for r_id, cache_key, stored_key in persisted_keys():
-                    if rejected_file_keys and (
-                        stored_key.file_key in rejected_file_keys
-                        or cache_key.file_key in rejected_file_keys
-                    ):
-                        continue
-                    # Warm path: memoise on the cheap hashable key_fields
-                    # tuple, not the str() file_key, so steady-state serving
-                    # rebuilds no string.  file_key is materialised only on a
-                    # cold miss, to address the on-disk entry.
-                    memo_key = (*store_id, stored_key.key_fields)
-                    hit = self._managed_decoded.get(memo_key)
-                    if hit is None:
-                        entry = managed_store._lookup_record(stored_key.file_key)
-                        if entry is not None:
-                            hit = entry._replace(tactic=_json_to_tactic(entry.tactic))
-                            self._managed_decoded[memo_key] = hit
-                    if hit is None:
-                        continue
-                    if (
-                        require_profiling_policy
-                        and hit.profiling_policy != requested_policy
-                    ):
-                        if profiling_candidates is not None:
-                            return False, 0, -1, None
-                        if (
-                            rejections is not None
-                            and "policy_mismatch" not in rejections
-                        ):
-                            rejections.append("policy_mismatch")
-                        continue
-                    runner_name, tactic = hit.runner, hit.tactic
-                    if runner_name != runners[r_id].__class__.__name__:
-                        if (
-                            rejections is not None
-                            and "runner_mismatch" not in rejections
-                        ):
-                            rejections.append("runner_mismatch")
-                        continue
-                    if blocked(runner_name, tactic):
+        # 3. Bundled package configs (legacy .py files)
+        if (
+            os.environ.get("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0") == "1"
+            and not self.is_tuning_mode
+            and not self._isolate_legacy_configs
+        ):
+            for r_id, cache_key, stored_key in persisted_keys():
+                if stored_key.file_key in self._excluded_keys(
+                    winner_identity, cache_key.collective_ranks
+                ) or (
+                    winner_identity is None
+                    and stored_key.file_key in self._invalidated_file_keys
+                ):
+                    continue
+                is_hit, _, file_tactic, _ = load_from_file(stored_key.file_key)
+                if is_hit:
+                    if blocked(type(runners[r_id]).__name__, file_tactic):
                         continue
                     if not self._tactic_still_valid(
                         runners[r_id],
                         inputs,
-                        tactic,
+                        file_tactic,
                         custom_op,
-                        "managed cache",
+                        "bundled config",
                         legacy_key=stored_key is not cache_key,
                         validation_profile=validation_profile,
                     ):
@@ -4093,119 +4793,39 @@ class AutoTuner:
                         ):
                             rejections.append("invalid_tactic")
                         continue
-                    if (
-                        profiling_candidates is not None
-                        and not profiling_candidates.covered_by_file(hit.candidate_keys)
-                    ):
-                        return False, 0, -1, None
-                    log_key = (custom_op, runner_name)
-                    if log_key not in self._logged_file_hits:
-                        self._logged_file_hits.add(log_key)
-                        logger.info(
-                            f"[Autotuner]: Config cache hit for {custom_op} "
-                            f"(runner={runner_name}, source=managed cache)"
-                        )
-                    if runners[r_id].can_resolve_tactic(inputs, tactic):
-                        try:
-                            tactic = runners[r_id].resolve_tactic_for_profile(
-                                inputs, tactic, validation_profile
-                            )
-                        except Exception:
-                            continue
-                    if blocked(runner_name, tactic):
-                        continue
-                    # Promote winner and provenance together within this store's
-                    # partition; replay may promote entries of unknown policy.
-                    winners[cache_key] = (tactic, None)
-                    self._profiling_cache_policies[(winner_identity, cache_key)] = (
-                        hit.profiling_policy
-                    )
-                    if hit.candidate_keys is not None:
-                        self._profiling_cache_candidates[
-                            (winner_identity, cache_key)
-                        ] = _ProfilingCandidates(None, hit.candidate_keys)
-                    else:
-                        self._profiling_cache_candidates.pop(
-                            (winner_identity, cache_key), None
-                        )
                     if report is not None:
                         report._record(
                             custom_op,
                             input_shapes,
                             winner_identity,
                             status="hit",
-                            source="managed",
+                            source="bundled",
                             requested_policy=requested_policy,
-                            stored_policy=hit.profiling_policy,
-                            runner=runner_name,
-                            tactic=tactic,
+                            runner=type(runners[r_id]).__name__,
+                            tactic=file_tactic,
                         )
-                    return True, r_id, tactic, None
+                    return True, r_id, file_tactic, None
 
-            # 3. Bundled package configs (legacy .py files)
-            if (
-                os.environ.get("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0") == "1"
-                and not self.is_tuning_mode
-                and not self._isolate_legacy_configs
-            ):
-                for r_id, cache_key, stored_key in persisted_keys():
-                    if stored_key.file_key in excluded_file_keys or (
-                        winner_identity is None
-                        and stored_key.file_key in self._invalidated_file_keys
-                    ):
-                        continue
-                    is_hit, _, file_tactic, _ = load_from_file(stored_key.file_key)
-                    if is_hit:
-                        if blocked(type(runners[r_id]).__name__, file_tactic):
-                            continue
-                        if not self._tactic_still_valid(
-                            runners[r_id],
-                            inputs,
-                            file_tactic,
-                            custom_op,
-                            "bundled config",
-                            legacy_key=stored_key is not cache_key,
-                            validation_profile=validation_profile,
-                        ):
-                            if (
-                                rejections is not None
-                                and "invalid_tactic" not in rejections
-                            ):
-                                rejections.append("invalid_tactic")
-                            continue
-                        if report is not None:
-                            report._record(
-                                custom_op,
-                                input_shapes,
-                                winner_identity,
-                                status="hit",
-                                source="bundled",
-                                requested_policy=requested_policy,
-                                runner=type(runners[r_id]).__name__,
-                                tactic=file_tactic,
-                            )
-                        return True, r_id, file_tactic, None
-
-            # 4. Fallback
-            if report is not None:
-                reasons = tuple(rejections or ("not_found",))
-                report._record(
-                    custom_op,
-                    input_shapes,
-                    winner_identity,
-                    status="miss",
-                    source="fallback",
-                    requested_policy=requested_policy,
-                    runner=type(runners[0]).__name__ if runners else None,
-                    tactic=-1,
-                    reasons=reasons,
+        # 4. Fallback
+        if report is not None:
+            reasons = tuple(rejections or ("not_found",))
+            report._record(
+                custom_op,
+                input_shapes,
+                winner_identity,
+                status="miss",
+                source="fallback",
+                requested_policy=requested_policy,
+                runner=type(runners[0]).__name__ if runners else None,
+                tactic=-1,
+                reasons=reasons,
+            )
+            if self._v2_local.strict_replay:
+                raise RuntimeError(
+                    f"autotune strict replay miss for {custom_op}: "
+                    f"input_shapes={input_shapes}, reasons={reasons}"
                 )
-                if self._v2_local.strict_replay:
-                    raise RuntimeError(
-                        f"autotune strict replay miss for {custom_op}: "
-                        f"input_shapes={input_shapes}, reasons={reasons}"
-                    )
-            return False, 0, -1, None
+        return False, 0, -1, None
 
     def _apply_tuning_overrides(self, tuning_config: TuningConfig) -> TuningConfig:
         """Return a ``TuningConfig`` with active context overrides applied.
@@ -4361,7 +4981,7 @@ class AutoTuner:
     def _batch_cache_hits(
         self, custom_op, runners, inputs, config, profiles, candidates
     ):
-        """Return ordered algorithm identities and the last local winner, or a miss."""
+        """Collect speculative hits and their identities for group agreement."""
         if (
             len(profiles) < 2
             # Use the tuner's own bucket mapper, never speculate through a
@@ -4372,6 +4992,7 @@ class AutoTuner:
         ):
             return None
         identities = []
+        hits: list[_MemoryHit] = []
         for profile in profiles:
             hit, runner_id, tactic, _ = self._search_cache_impl(
                 custom_op,
@@ -4383,6 +5004,7 @@ class AutoTuner:
                 profiling_candidates=candidates,
                 validation_profile=profile,
                 memory_only=True,
+                memory_hits=hits,
             )
             if not hit:
                 return None
@@ -4397,7 +5019,7 @@ class AutoTuner:
                 )
             except Exception:
                 return None
-        return identities, runner_id, tactic
+        return identities, runner_id, tactic, hits
 
     def choose_one(
         self,
@@ -4686,13 +5308,35 @@ class AutoTuner:
             tactic = None
             if batch_ready:
                 assert batch is not None
-                identities, last_runner, last_tactic = batch
+                identities, last_runner, last_tactic, batch_hits = batch
                 # Each persisted tactic was already checked. Encode its
                 # identity only once, as it can itself be an iterator.
                 _, agreed = _tuning_group_agreement(
                     ("cache_batch", custom_op), identities
                 )
                 if agreed:
+                    # Agreement can outlive a probed winner. Only attach to
+                    # the exact entry observed before the collective.
+                    with self._lock:
+                        for hit_identity, hit_key, hit_entry, hit_runner in batch_hits:
+                            winners = (
+                                self.profiling_cache
+                                if hit_identity is None
+                                else self._winner_partitions.get(hit_identity)
+                            )
+                            if (
+                                winners is not None
+                                and winners.get(hit_key) is hit_entry
+                            ):
+                                self._record_runner_alias(
+                                    hit_identity,
+                                    hit_key,
+                                    hit_entry,
+                                    hit_runner,
+                                    provisional=self._is_provisional_winner(
+                                        hit_identity, hit_key, hit_entry
+                                    ),
+                                )
                     # Keep the last measurement gate and runtime selection.
                     # A disagreement takes the original per-profile path.
                     runner_id, tactic = last_runner, last_tactic
@@ -4738,6 +5382,15 @@ class AutoTuner:
                         if is_cache_hit
                         else None
                     )
+                    discard_signals = None
+                    if _tune_process_group is not None:
+                        discard_signals = self._discard_change_signals(
+                            custom_op,
+                            runners,
+                            p.get_opt_shapes(),
+                            tuning_config,
+                            inputs,
+                        )
                     if not _all_ranks_hit_cache(
                         is_cache_hit,
                         selection,
@@ -4745,7 +5398,9 @@ class AutoTuner:
                         if is_cache_hit
                         else None,
                         selection_kind="winner",
+                        signals=discard_signals,
                     ):
+                        discarded_consumers: dict = {}
                         if _tune_process_group is not None:
                             self._discard_profile_cache(
                                 custom_op,
@@ -4753,9 +5408,12 @@ class AutoTuner:
                                 p.get_opt_shapes(),
                                 tuning_config,
                                 inputs,
+                                group_changed_signals=discard_signals,
+                                preserved_consumers=discarded_consumers,
                             )
                         input_preparation_oom = False
                         input_error = None
+                        profile_discard_signals = None
                         try:
                             # Active capture is safe for skipped operations and warm cache hits, but
                             # input synthesis or profiling would mutate the caller's outer graph.
@@ -4779,6 +5437,15 @@ class AutoTuner:
                                     tensors, tuning_config
                                 )
                             )
+                            if _tune_process_group is not None:
+                                profile_discard_signals = self._discard_change_signals(
+                                    custom_op,
+                                    runners,
+                                    p.get_opt_shapes(),
+                                    tuning_config,
+                                    inputs,
+                                    profile_inputs=tensors,
+                                )
                         except (torch.cuda.OutOfMemoryError, MemoryError):
                             input_preparation_oom = True
                             tensors = None
@@ -4796,6 +5463,7 @@ class AutoTuner:
                             input_preparation_oom,
                             phase=("inputs", custom_op, _step),
                             error=input_error,
+                            signals=profile_discard_signals,
                         ):
                             tensors = None
                             prepared_input_batches = None
@@ -4815,6 +5483,8 @@ class AutoTuner:
                                 tuning_config,
                                 inputs,
                                 profile_inputs=tensors,
+                                group_changed_signals=profile_discard_signals,
+                                preserved_consumers=discarded_consumers,
                             )
                         if pbar is None:
                             # First profile to profile: let runners compile
@@ -5181,6 +5851,7 @@ class AutoTuner:
                                     inputs,
                                     profile_inputs=tensors,
                                     republish_key=cache_key.file_key,
+                                    preserved_consumers=discarded_consumers,
                                 )
                             self._cache_profile_result(
                                 cache_key,
@@ -5191,15 +5862,9 @@ class AutoTuner:
                                     [t for t, _, _ in measured], winner
                                 ),
                                 profiling_candidates=profiling_candidates,
+                                runner=runners[runner_id],
+                                preserved_consumers=discarded_consumers,
                             )
-                            if _tune_process_group is None:
-                                self._clear_rejected_profile(
-                                    custom_op,
-                                    runners,
-                                    p.get_opt_shapes(),
-                                    tuning_config,
-                                    inputs,
-                                )
                             self.stats.tuned_op_successful_configs[custom_op] = (
                                 self.stats.tuned_op_successful_configs.get(custom_op, 0)
                                 + 1
@@ -5259,12 +5924,21 @@ class AutoTuner:
             if _tune_process_group is not None:
                 # Rank-local inputs can reject a winner after profile agreement.
                 selection = (runner_id, type(runners[runner_id]).__name__, tactic)
+                final_discard_signals = self._discard_change_signals(
+                    custom_op,
+                    runners,
+                    input_shapes,
+                    tuning_config,
+                    inputs,
+                    record_group_rejection=True,
+                )
                 if not _all_ranks_hit_cache(
                     has_selection,
                     selection,
                     phase=("final_selection", custom_op),
                     identity_runner=(runners[runner_id], inputs),
                     selection_kind="winner",
+                    signals=final_discard_signals,
                 ):
                     # Serving does not consult the tuning group.
                     self._discard_profile_cache(
@@ -5274,34 +5948,21 @@ class AutoTuner:
                         tuning_config,
                         inputs,
                         record_group_rejection=True,
+                        group_changed_signals=final_discard_signals,
                     )
                     return runners[0], -1
-                self._clear_rejected_profile(
-                    custom_op, runners, input_shapes, tuning_config, inputs
-                )
             return runners[runner_id], tactic
 
-    def _clear_rejected_profile(
-        self,
-        custom_op,
-        runners,
-        input_shapes,
-        tuning_config,
-        inputs,
-    ) -> None:
-        rejected = self._rejected_file_keys.get(self._winner_cache_identity())
-        if not rejected:
+    def _clear_rejected_profile(self, identity, key: ProfilingCacheKey) -> None:
+        # Selection alone cannot revive a retired record. Only the exact
+        # published key (or a legacy winner eligible for save) can replace it.
+        if self._v2_local.provisional is not None or not self.disk_cache_enabled:
             return
-        for runner in runners:
-            rejected.discard(
-                self._get_cache_key(
-                    custom_op,
-                    runner,
-                    input_shapes,
-                    tuning_config,
-                    runner.get_cache_key_extras(inputs) if inputs is not None else (),
-                ).file_key
-            )
+        rejected = self._rejected_bucket(identity, key.collective_ranks)
+        if rejected:
+            rejected.discard(key.file_key)
+        if identity is None:
+            self._invalidated_file_keys.discard(key.file_key)
 
     def _keep_listed_record(self, custom_op: str):
         """Managed-record predicate for this process's tactics blocklist.
@@ -5315,6 +5976,109 @@ class AutoTuner:
             custom_op, record.runner, record.tactic
         )
 
+    def _discard_keys(
+        self,
+        custom_op,
+        runners,
+        input_shapes,
+        tuning_config,
+        inputs,
+        profile_inputs=None,
+    ) -> set[ProfilingCacheKey]:
+        # Older runners may include exact dimensions in their extras.
+        # Retire both the lookup key and the synthesized bucket's key.
+        return {
+            self._get_cache_key(
+                custom_op,
+                runner,
+                input_shapes,
+                tuning_config,
+                runner.get_cache_key_extras(tensors),
+            )
+            for runner in runners
+            for tensors in (inputs, profile_inputs)
+            if tensors is not None
+        }
+
+    def _discard_change_signals(
+        self,
+        custom_op,
+        runners,
+        input_shapes,
+        tuning_config,
+        inputs,
+        *,
+        profile_inputs=None,
+        republish_key: str | None = None,
+        record_group_rejection: bool = False,
+    ) -> list[int]:
+        """Predict served-state changes under the lock held through the gate and discard.
+
+        A tuning miss can still retire a replayable winner with another policy.
+        Read existing partitions only, since an agreed hit skips the discard.
+        """
+        identity = self._winner_cache_identity()
+        winners: dict = (
+            self.profiling_cache
+            if identity is None
+            else (self._winner_partitions.get(identity) or {})
+        )
+        store = self._active_managed_store
+        provisional = self._v2_local.provisional is not None
+        changed: set[tuple[int, ...] | None] = set()
+        rejected_file_keys: set[tuple] = set()
+        for key in self._discard_keys(
+            custom_op, runners, input_shapes, tuning_config, inputs, profile_inputs
+        ):
+            ranks, file_key = key.collective_ranks, key.file_key
+            if key in winners:
+                changed.add(ranks)
+            if identity is not None:
+                if file_key not in (self._excluded_bucket(identity, ranks) or ()):
+                    changed.add(ranks)
+            elif not provisional:
+                entries = (
+                    self._file_configs
+                    if ranks is None
+                    else self._group_file_configs.get(ranks, {})
+                )
+                if file_key in entries or (
+                    ranks is None and file_key not in self._invalidated_file_keys
+                ):
+                    changed.add(ranks)
+            if store is not None and not provisional:
+                memo = (str(store.root), store.env_hash, key.key_fields)
+                if ranks is None:
+                    if memo in self._managed_decoded or (
+                        file_key != republish_key
+                        and (
+                            file_key in store._hits
+                            or file_key in store._unpreloaded_hits
+                        )
+                    ):
+                        changed.add(ranks)
+                elif (
+                    file_key != republish_key
+                    and file_key not in (self._rejected_bucket(identity, ranks) or ())
+                    and (
+                        memo in self._managed_decoded
+                        or file_key in store._hits
+                        or file_key in store._unpreloaded_hits
+                    )
+                ):
+                    changed.add(ranks)
+            if record_group_rejection:
+                if file_key not in (self._rejected_bucket(identity, ranks) or ()):
+                    changed.add(ranks)
+                elif ranks not in changed:
+                    # A previous rejection may still retire a new runner alias.
+                    rejected_file_keys.add((ranks, file_key))
+        if rejected_file_keys:
+            for alias in winners:
+                if (alias.collective_ranks, alias.file_key) in rejected_file_keys:
+                    changed.add(alias.collective_ranks)
+        return [int(None in changed), int(any(r is not None for r in changed))]
+
     def _discard_profile_cache(
         self,
         custom_op,
@@ -5326,11 +6090,15 @@ class AutoTuner:
         profile_inputs=None,
         republish_key: str | None = None,
         record_group_rejection: bool = False,
+        group_changed_signals: Sequence[int] | None = None,
+        preserved_consumers: dict | None = None,
     ) -> None:
         """Retire old winners and shortlists within the active identity.
 
         Distributed rejection runs before profiling so failure cannot revive
         divergent winners. Single-process retuning commits only on success.
+        Collective discards retire managed keys in _group_rejected_file_keys
+        without changing the shared store or _managed_decoded.
         A managed record whose tactic this process's tactics blocklist lists
         stays on disk: no lookup here serves it, and the store is shared with
         processes that may run without the blocklist. The store decides on
@@ -5343,58 +6111,100 @@ class AutoTuner:
         identity = self._winner_cache_identity()
         store = self._active_managed_store
         keep = self._keep_listed_record(custom_op) if store is not None else None
-        rejected_file_keys: set[str] = set()
-        for runner in runners:
-            # Older runners may include exact dimensions in their extras.
-            # Retire both the lookup key and the synthesized bucket's key.
-            keys = {
-                self._get_cache_key(
-                    custom_op,
-                    runner,
-                    input_shapes,
-                    tuning_config,
-                    runner.get_cache_key_extras(tensors),
+        rejected_file_keys: set[tuple] = set()
+        changed: set[tuple[int, ...] | None] = set()
+
+        def exclude(bucket: set[str], key: ProfilingCacheKey) -> None:
+            file_key = key.file_key
+            if file_key not in bucket:
+                bucket.add(file_key)
+                changed.add(key.collective_ranks)
+
+        keys = self._discard_keys(
+            custom_op, runners, input_shapes, tuning_config, inputs, profile_inputs
+        )
+        all_scopes = {key.collective_ranks for key in keys}
+        for key in keys:
+            ranks = key.collective_ranks
+            old_winner = winners.get(key)
+            if old_winner is not None and preserved_consumers is not None:
+                self._snapshot_key_consumers(
+                    identity, winners, key, old_winner, preserved_consumers
                 )
-                for tensors in (inputs, profile_inputs)
-                if tensors is not None
-            }
-            for key in keys:
-                winners.pop(key, None)
-                ranked.pop(key, None)
-                self._profiling_cache_policies.pop((identity, key), None)
-                self._profiling_cache_selections.pop((identity, key), None)
-                self._profiling_cache_candidates.pop((identity, key), None)
-                if identity is None:
-                    self._file_configs.pop(key.file_key, None)
+            if winners.pop(key, None) is not None:
+                changed.add(ranks)
+            ranked.pop(key, None)
+            self._forget_winner_metadata(identity, key)
+            if identity is not None:
+                exclude(self._excluded_bucket(identity, ranks, create=True), key)
+            elif self._v2_local.provisional is None:
+                # A short run replaces only the memory winner.
+                entries = (
+                    self._file_configs
+                    if ranks is None
+                    else self._group_file_configs.get(ranks, {})
+                )
+                if entries.pop(key.file_key, None) is not None:
+                    changed.add(ranks)
+                if ranks is None:
                     self._file_config_policies.pop(key.file_key, None)
                     self._file_config_selections.pop(key.file_key, None)
-                    self._invalidated_file_keys.add(key.file_key)
-                else:
-                    self._excluded_file_keys.setdefault(identity, set()).add(
-                        key.file_key
-                    )
-                if record_group_rejection:
-                    self._rejected_file_keys.setdefault(identity, set()).add(
-                        key.file_key
-                    )
-                    rejected_file_keys.add(key.file_key)
-                if store is not None:
-                    self._managed_decoded.pop(
-                        (str(store.root), store.env_hash, key.key_fields), None
-                    )
+                    exclude(self._invalidated_file_keys, key)
+            if record_group_rejection:
+                exclude(self._rejected_bucket(identity, ranks, create=True), key)
+                rejected_file_keys.add((ranks, key.file_key))
+            if store is not None and self._v2_local.provisional is None:
+                memo = (str(store.root), store.env_hash, key.key_fields)
+                if ranks is None:
+                    if self._managed_decoded.pop(memo, None) is not None:
+                        changed.add(ranks)
                     # Keep a successful same-key replacement visible to other
                     # readers until publish atomically overwrites the file.
                     if key.file_key != republish_key:
+                        if (
+                            key.file_key in store._hits
+                            or key.file_key in store._unpreloaded_hits
+                        ):
+                            changed.add(ranks)
                         store.discard(key.file_key, keep=keep)
+                elif key.file_key != republish_key:
+                    # A peer may have the record even when this rank missed.
+                    has_record = (
+                        memo in self._managed_decoded
+                        or key.file_key in store._hits
+                        or key.file_key in store._unpreloaded_hits
+                    )
+                    if has_record or (
+                        group_changed_signals is not None and group_changed_signals[1]
+                    ):
+                        exclude(
+                            self._rejected_bucket(identity, ranks, create=True), key
+                        )
         if rejected_file_keys:
             # Retire other runner_hash instances of the same file_key in this identity.
             for table in (winners, ranked):
-                for alias_key in [k for k in table if k.file_key in rejected_file_keys]:
+                for alias_key in [
+                    k
+                    for k in table
+                    if (k.collective_ranks, k.file_key) in rejected_file_keys
+                ]:
                     table.pop(alias_key, None)
-                    self._profiling_cache_policies.pop((identity, alias_key), None)
-                    self._profiling_cache_selections.pop((identity, alias_key), None)
-                    self._profiling_cache_candidates.pop((identity, alias_key), None)
-        if identity is None:
+                    if table is winners:
+                        changed.add(alias_key.collective_ranks)
+                    self._forget_winner_metadata(identity, alias_key)
+        # Reprofiling may fail without ever publishing a replacement. All
+        # participants must invalidate together even on a local cache miss.
+        if group_changed_signals is not None:
+            invalidated_scopes: set[tuple[int, ...] | None] = set()
+            if group_changed_signals[0]:
+                invalidated_scopes.add(None)
+            if group_changed_signals[1]:
+                invalidated_scopes.update(r for r in all_scopes if r is not None)
+        else:
+            invalidated_scopes = changed
+        for ranks in invalidated_scopes:
+            self._invalidate_served_configs(ranks, custom_op)
+        if identity is None and self._v2_local.provisional is None:
             self._dirty = True
             self._dirty_seq += 1
 
@@ -5490,6 +6300,722 @@ class AutoTuner:
                 torch.cuda.cudart().cudaGetLastError()
             return float("inf")
 
+    def _is_provisional_winner(
+        self, identity: tuple | None, key: ProfilingCacheKey, winner: tuple
+    ) -> bool:
+        if not self._provisional_winners and not self._partition_provisional_winners:
+            return False
+        if identity is None:
+            return self._provisional_winners.get(key) is winner
+        return self._partition_provisional_winners.get((identity, key)) is winner
+
+    def _forget_winner_metadata(
+        self, identity: tuple | None, key: ProfilingCacheKey
+    ) -> None:
+        self._alias_key_consumers.pop((identity, key), None)
+        self._profiling_cache_policies.pop((identity, key), None)
+        self._profiling_cache_selections.pop((identity, key), None)
+        self._profiling_cache_candidates.pop((identity, key), None)
+        if identity is None:
+            self._provisional_winners.pop(key, None)
+        else:
+            self._partition_provisional_winners.pop((identity, key), None)
+
+    def _remove_alias_consumer(
+        self, identity: tuple | None, key: ProfilingCacheKey, runner_id: int
+    ) -> None:
+        consumer_key = (identity, key)
+        consumers = self._alias_key_consumers.get(consumer_key)
+        if consumers is not None:
+            consumers.discard(runner_id)
+            if (
+                not consumers
+                and self._alias_key_consumers.get(consumer_key) is consumers
+            ):
+                del self._alias_key_consumers[consumer_key]
+
+    def _unlink_runner_alias_entry(
+        self, runner_id: int, entry: _RunnerAliasEntry
+    ) -> None:
+        for aliases in entry[1:]:
+            for (identity, _, _), (key, _) in aliases.items():
+                self._remove_alias_consumer(identity, key, runner_id)
+
+    def _invalidate_detached_entries(
+        self, pending: list[tuple[int, _RunnerAliasEntry]]
+    ) -> None:
+        # A runner can still hold a provisional alias after a peer remeasures
+        # its replacement durably and empties the provisional winner maps.
+        # A scan can discover other dead runners sharing this winner. Check
+        # their remaining slots too, without recursing through a GC cycle.
+        while pending:
+            _, entry = pending.pop()
+            _, durable_keys, provisional_keys = entry
+            for slot, (key, winner) in durable_keys.items():
+                identity = slot[0]
+                winners = (
+                    self.profiling_cache
+                    if identity is None
+                    else self._winner_partitions.get(identity)
+                )
+                if winners is None or winners.get(key) is not winner:
+                    continue
+                provisional = provisional_keys.get(slot)
+                had_replacement = (
+                    provisional is not None
+                    and provisional[0] != key
+                    and provisional[0] in winners
+                )
+                # Without a replacement or another tracked owner, no one
+                # can hide this winner. Leave serving-only hits unpromoted.
+                if (
+                    not had_replacement
+                    and (identity, key) not in self._alias_key_consumers
+                ):
+                    continue
+                superseded, has_consumer = self._alias_superseded_status(
+                    identity, key, winner, dead_entries=pending
+                )
+                # Losing the last unmutated consumer hides the durable alias.
+                # Losing the last mutated consumer makes it reusable again.
+                if (not had_replacement and superseded) or (
+                    had_replacement and not has_consumer
+                ):
+                    self._invalidate_served_configs(key.collective_ranks, key.custom_op)
+
+    def _detach_runner_alias_entry(
+        self, runner_id: int, entry: _RunnerAliasEntry
+    ) -> None:
+        self._unlink_runner_alias_entry(runner_id, entry)
+        self._invalidate_detached_entries([(runner_id, entry)])
+
+    def _detach_runner_consumer(
+        self,
+        identity: tuple | None,
+        old_key: ProfilingCacheKey,
+        runner_id: int,
+        durable_keys: _RunnerAliasKeys,
+        provisional_keys: _RunnerAliasKeys,
+        slot: tuple[tuple | None, tuple[int, ...] | None, tuple],
+    ) -> None:
+        # A provisional overwrite can share its key with the durable alias.
+        for aliases in (durable_keys, provisional_keys):
+            current = aliases.get(slot)
+            if current is not None and current[0] == old_key:
+                return
+        self._remove_alias_consumer(identity, old_key, runner_id)
+
+    def _drain_stale_runner_alias_refs(self) -> None:
+        pending = self._stale_runner_alias_refs
+        if self._draining_stale_runner_alias_refs or not pending:
+            return
+        self._draining_stale_runner_alias_refs = True
+        try:
+            while pending:
+                # Keep work visible to token readers until the epoch is updated.
+                index = len(pending) - 1
+                item = pending[index]
+                runner_id, dead_ref = item
+                entry = self._runner_alias_keys.get(runner_id)
+                if entry is not None and entry[0] is dead_ref:
+                    # Preserve ownership for retry if invalidation raises.
+                    self._detach_runner_alias_entry(runner_id, entry)
+                    if self._runner_alias_keys.get(runner_id) is entry:
+                        del self._runner_alias_keys[runner_id]
+                # A callback can append, and a reentrant clear can empty the list.
+                if index < len(pending) and pending[index] == item:
+                    del pending[index]
+                else:
+                    with contextlib.suppress(ValueError):
+                        pending.remove(item)
+        finally:
+            self._draining_stale_runner_alias_refs = False
+
+    @staticmethod
+    def _runner_matches_key(runner: TunableRunner, key: ProfilingCacheKey) -> bool:
+        try:
+            return (
+                runner.__class__.__name__ == key.runner_class_name
+                and getattr(runner, "collective_ranks", None) == key.collective_ranks
+                and hash(runner) == key.runner_hash
+            )
+        except Exception:
+            return False
+
+    def _has_live_alias_consumer(
+        self, identity: tuple | None, key: ProfilingCacheKey, expected_winner: tuple
+    ) -> bool:
+        self._drain_stale_runner_alias_refs()
+        self._promote_key_hit_consumers(identity, key)
+        consumer_key = (identity, key)
+        consumers = self._alias_key_consumers.get(consumer_key)
+        if not consumers:
+            return False
+        winners = (
+            self.profiling_cache
+            if identity is None
+            else self._winner_partitions.get(identity)
+        )
+        slot = (identity, key.collective_ranks, key.key_fields)
+        dead_entries: list[tuple[int, _RunnerAliasEntry]] = []
+        has_live = False
+        # A reload may replace a winner without changing its key. A weakref
+        # callback can also remove a consumer reentrantly under the RLock.
+        for runner_id in tuple(consumers):
+            entry = self._runner_alias_keys.get(runner_id)
+            runner = entry[0]() if entry is not None else None
+            if entry is not None and runner is None:
+                del self._runner_alias_keys[runner_id]
+                self._unlink_runner_alias_entry(runner_id, entry)
+                dead_entries.append((runner_id, entry))
+            elif entry is not None and runner is not None:
+                _, durable_keys, provisional_keys = entry
+                durable = durable_keys.get(slot)
+                provisional = provisional_keys.get(slot)
+                holds_durable = (
+                    durable is not None
+                    and durable[0] == key
+                    and durable[1] is expected_winner
+                )
+                holds_provisional = (
+                    provisional is not None
+                    and provisional[0] == key
+                    and provisional[1] is expected_winner
+                )
+                if holds_durable or holds_provisional:
+                    # A provisional switch still needs its durable fallback.
+                    if (
+                        holds_durable
+                        and not holds_provisional
+                        and provisional is not None
+                        and provisional[0] != key
+                        and winners is not None
+                        and provisional[0] in winners
+                    ) or self._runner_matches_key(runner, key):
+                        has_live = True
+                        break
+                    # Keep ownership in case the runner mutates back.
+                    continue
+            consumers.discard(runner_id)
+        if not consumers and self._alias_key_consumers.get(consumer_key) is consumers:
+            del self._alias_key_consumers[consumer_key]
+        if dead_entries:
+            self._invalidate_detached_entries(dead_entries)
+        return has_live
+
+    def _is_provisionally_superseded(
+        self,
+        identity: tuple | None,
+        key: ProfilingCacheKey,
+        winner: tuple,
+    ) -> bool:
+        """Whether every live consumer of this durable alias has an active provisional replacement."""
+        self._drain_stale_runner_alias_refs()
+        return self._alias_superseded_status(identity, key, winner)[0]
+
+    def _alias_superseded_status(
+        self,
+        identity: tuple | None,
+        key: ProfilingCacheKey,
+        winner: tuple,
+        *,
+        dead_entries: list[tuple[int, _RunnerAliasEntry]] | None = None,
+        assume_runner_key: tuple[int, ProfilingCacheKey | None] | None = None,
+    ) -> tuple[bool, bool]:
+        """Return (superseded, has_live_consumer) without draining GC callbacks."""
+        self._promote_key_hit_consumers(identity, key)
+        consumer_key = (identity, key)
+        consumers = self._alias_key_consumers.get(consumer_key)
+        if not consumers:
+            return False, False
+        winners = (
+            self.profiling_cache
+            if identity is None
+            else self._winner_partitions.get(identity)
+        )
+        if winners is None or winners.get(key) is not winner:
+            return False, False
+        slot = (identity, key.collective_ranks, key.key_fields)
+        pending = dead_entries if dead_entries is not None else []
+        has_live = superseded = False
+        for runner_id in tuple(consumers):
+            entry = self._runner_alias_keys.get(runner_id)
+            if entry is None:
+                consumers.discard(runner_id)
+                continue
+            runner = entry[0]()
+            if runner is None:
+                del self._runner_alias_keys[runner_id]
+                self._unlink_runner_alias_entry(runner_id, entry)
+                consumers.discard(runner_id)
+                pending.append((runner_id, entry))
+                continue
+            _, durable_keys, provisional_keys = entry
+            durable = durable_keys.get(slot)
+            provisional = provisional_keys.get(slot)
+            holds_provisional = (
+                provisional is not None
+                and provisional[0] == key
+                and provisional[1] is winner
+            )
+            holds_durable = (
+                durable is not None and durable[0] == key and durable[1] is winner
+            )
+            if not holds_provisional and not holds_durable:
+                consumers.discard(runner_id)
+                continue
+            matches_key = (
+                assume_runner_key[1] == key
+                if assume_runner_key is not None and runner_id == assume_runner_key[0]
+                else self._runner_matches_key(runner, key)
+            )
+            # A peer can remeasure the replacement under the same hash.
+            # Only the durable owner must still hold this exact winner.
+            if (
+                not holds_provisional
+                and provisional is not None
+                and provisional[0] != key
+                and provisional[0] in winners
+                and not matches_key
+            ):
+                has_live = True
+                superseded = True
+            elif matches_key:
+                has_live = True
+                superseded = False
+                break
+        if not consumers and self._alias_key_consumers.get(consumer_key) is consumers:
+            del self._alias_key_consumers[consumer_key]
+        if dead_entries is None and pending:
+            self._invalidate_detached_entries(pending)
+        return superseded, has_live
+
+    def _retire_winner_alias(
+        self, identity: tuple | None, key: ProfilingCacheKey, expected_winner: tuple
+    ) -> bool:
+        winners = (
+            self.profiling_cache
+            if identity is None
+            else self._winner_partitions.get(identity)
+        )
+        # Another runner with the same hash may have replaced this entry.
+        if winners is None or winners.get(key) is not expected_winner:
+            return False
+        if self._has_live_alias_consumer(identity, key, expected_winner):
+            return False
+        # A consumer's __hash__ can reenter the tuner and replace the winner.
+        if winners.get(key) is not expected_winner:
+            return False
+        winners.pop(key)
+        ranked = (
+            self._ranked_tactics_cache
+            if identity is None
+            else self._ranked_tactics_partitions.get(identity)
+        )
+        if ranked is not None:
+            ranked.pop(key, None)
+        self._forget_winner_metadata(identity, key)
+        self._invalidate_served_configs(key.collective_ranks, key.custom_op)
+        return True
+
+    def _create_runner_alias_entry(
+        self, runner_id: int, runner: TunableRunner
+    ) -> _RunnerAliasEntry | None:
+        entry = self._runner_alias_keys.get(runner_id)
+        if entry is not None:
+            if entry[0]() is runner:
+                return entry
+            del self._runner_alias_keys[runner_id]
+            self._detach_runner_alias_entry(runner_id, entry)
+
+        def _on_runner_gc(dead_ref: weakref.ref) -> None:
+            # Forget ownership only. A fresh runner can reuse the value-hashed
+            # winner. Never wait for user code running under the tuner lock.
+            tuner = tuner_ref()
+            if tuner is None:
+                return
+            if not tuner._lock.acquire(blocking=False):
+                tuner._stale_runner_alias_refs.append((runner_id, dead_ref))
+                return
+            try:
+                cur = tuner._runner_alias_keys.get(runner_id)
+                if cur is not None and cur[0] is dead_ref:
+                    del tuner._runner_alias_keys[runner_id]
+                    tuner._detach_runner_alias_entry(runner_id, cur)
+            finally:
+                tuner._lock.release()
+
+        try:
+            tuner_ref = weakref.ref(self)
+            runner_ref = weakref.ref(runner, _on_runner_gc)
+        except TypeError:
+            return None
+        entry = self._runner_alias_keys[runner_id] = (runner_ref, {}, {})
+        return entry
+
+    def _attach_promoted_consumer(
+        self, identity, winners, key, winner, runner_id, runner
+    ):
+        entry = self._create_runner_alias_entry(runner_id, runner)
+        if entry is None:
+            return
+        _, durable, provisional = entry
+        slot = (identity, key.collective_ranks, key.key_fields)
+        # A retired key can be reinserted with the same interned tuple.
+        # Check both ownership and identity, even for an existing durable hit.
+        for aliases in (provisional, durable):
+            previous = aliases.get(slot)
+            if previous is None:
+                continue
+            old_key, old_winner = previous
+            consumers = self._alias_key_consumers.get((identity, old_key), ())
+            if winners.get(old_key) is old_winner and runner_id in consumers:
+                if aliases is durable:
+                    return
+                continue
+            del aliases[slot]
+            self._detach_runner_consumer(
+                identity, old_key, runner_id, durable, provisional, slot
+            )
+            if (
+                aliases is provisional
+                and slot in durable
+                and durable[slot][0] != old_key
+                and old_key in winners
+            ):
+                # A remeasured replacement may still have hidden the durable
+                # winner. Dropping this slot can make it visible again.
+                self._invalidate_served_configs(key.collective_ranks, key.custom_op)
+        # Record the key accepted at hit time, even if the runner has since
+        # mutated. Only the liveness scan checks its current hash.
+        durable[slot] = (key, winner)
+        self._alias_key_consumers.setdefault((identity, key), set()).add(runner_id)
+
+    def _promote_hit_entry(self, identity, winners, hit):
+        key, winner, _, consumers, _ = hit
+        for runner_id, ref in consumers.items():
+            runner = ref()
+            if runner is not None:
+                self._attach_promoted_consumer(
+                    identity, winners, key, winner, runner_id, runner
+                )
+
+    def _promote_key_hit_consumers(self, identity, key):
+        winners = (
+            self.profiling_cache
+            if identity is None
+            else self._winner_partitions.get(identity)
+        )
+        if not winners:
+            return
+        # After a shared tuple becomes unique again, hits for the same key
+        # can coexist in both tables until the next ownership check.
+        vid = id(winners.get(key))
+        hit = winners._hit_consumers.get(vid)
+        if hit is not None and hit[0] == key:
+            del winners._hit_consumers[vid]
+            self._promote_hit_entry(identity, winners, hit)
+        hit = winners._key_hit_consumers.pop(key, None)
+        if hit is not None:
+            self._promote_hit_entry(identity, winners, hit)
+
+    def _promote_slot_hit_consumers(self, identity, key):
+        winners = (
+            self.profiling_cache
+            if identity is None
+            else self._winner_partitions.get(identity)
+        )
+        if winners and (winners._hit_consumers or winners._key_hit_consumers):
+            for alias in tuple(winners._slot_keys.get(winners._alias_slot(key), ())):
+                self._promote_key_hit_consumers(identity, alias)
+
+    def _record_runner_alias(
+        self,
+        identity: tuple | None,
+        key: ProfilingCacheKey,
+        winner: tuple,
+        runner: TunableRunner | None,
+        *,
+        provisional: bool = False,
+    ) -> None:
+        """Track accepted winners and retire hashes no live runner still uses."""
+        if runner is None:
+            return
+        with self._lock:
+            self._drain_stale_runner_alias_refs()
+            self._promote_slot_hit_consumers(identity, key)
+            runner_id = id(runner)
+            entry = self._create_runner_alias_entry(runner_id, runner)
+            if entry is None:
+                return
+            _, durable_keys, provisional_keys = entry
+            slot = (identity, key.collective_ranks, key.key_fields)
+            consumer_key = (identity, key)
+            cur_durable = durable_keys.get(slot)
+            prev_prov = provisional_keys.get(slot)
+            current = prev_prov if provisional else cur_durable
+            if (
+                current is not None
+                and current[0] == key
+                and current[1] is winner
+                and (provisional or prev_prov is None)
+                and runner_id in self._alias_key_consumers.get(consumer_key, ())
+            ):
+                return
+
+            # The runner already mutated before lookup. Compare its last
+            # accepted key with its current identity across publication.
+            prior_key = (
+                prev_prov[0]
+                if prev_prov is not None
+                else (cur_durable[0] if cur_durable is not None else None)
+            )
+            prior_runner = (runner_id, prior_key)
+            # Switching durable keys can hide the old one even if a peer
+            # with a provisional replacement keeps it in the winner cache.
+            old_durable = (
+                cur_durable
+                if not provisional and cur_durable is not None and cur_durable[0] != key
+                else None
+            )
+            old_was_superseded = (
+                old_durable is not None
+                and self._alias_superseded_status(
+                    identity, *old_durable, assume_runner_key=prior_runner
+                )[0]
+            )
+
+            # A durable hit can reveal its key. A provisional hit can hide
+            # the runner's previous durable key without retiring either one.
+            durable = cur_durable if provisional else (key, winner)
+            if provisional and durable is not None and durable[0] == key:
+                durable = None
+            was_superseded = (
+                durable is not None
+                and self._alias_superseded_status(
+                    identity, *durable, assume_runner_key=prior_runner
+                )[0]
+            )
+
+            # Publish both sides of the new ownership before testing old keys.
+            if provisional:
+                provisional_keys[slot] = (key, winner)
+            else:
+                durable_keys[slot] = (key, winner)
+                provisional_keys.pop(slot, None)
+            self._alias_key_consumers.setdefault(consumer_key, set()).add(runner_id)
+
+            # All aliases in this slot share collective_ranks and custom_op
+            # (the first field of key_fields), hence the same served epoch.
+            invalidated = False
+            if old_durable is not None:
+                self._detach_runner_consumer(
+                    identity,
+                    old_durable[0],
+                    runner_id,
+                    durable_keys,
+                    provisional_keys,
+                    slot,
+                )
+                invalidated = self._retire_winner_alias(identity, *old_durable)
+            if prev_prov is not None and prev_prov[0] != key:
+                self._detach_runner_consumer(
+                    identity,
+                    prev_prov[0],
+                    runner_id,
+                    durable_keys,
+                    provisional_keys,
+                    slot,
+                )
+                invalidated |= self._retire_winner_alias(identity, *prev_prov)
+            if not invalidated and (
+                (
+                    durable is not None
+                    and was_superseded != provisional
+                    and self._alias_superseded_status(identity, *durable)[0]
+                    == provisional
+                )
+                or (
+                    old_durable is not None
+                    and not old_was_superseded
+                    and self._alias_superseded_status(identity, *old_durable)[0]
+                )
+            ):
+                self._invalidate_served_configs(key.collective_ranks, key.custom_op)
+
+    def _snapshot_key_consumers(
+        self,
+        identity: tuple | None,
+        winners: _WinnerSourceDict,
+        key: ProfilingCacheKey,
+        old_winner: tuple,
+        preserved: dict[
+            tuple[tuple | None, ProfilingCacheKey],
+            dict[int, tuple[weakref.ref, bool, bool]],
+        ],
+    ) -> None:
+        """Capture live Tier-1 and Tier-2 consumers before a same-key replacement."""
+        self._drain_stale_runner_alias_refs()
+        captured = preserved.setdefault((identity, key), {})
+        slot = (identity, key.collective_ranks, key.key_fields)
+        consumer_key = (identity, key)
+        consumers = self._alias_key_consumers.get(consumer_key)
+        dead_entries: list[tuple[int, _RunnerAliasEntry]] = []
+        if consumers:
+            for runner_id in tuple(consumers):
+                entry = self._runner_alias_keys.get(runner_id)
+                peer = entry[0]() if entry is not None else None
+                if entry is not None and peer is None:
+                    del self._runner_alias_keys[runner_id]
+                    self._unlink_runner_alias_entry(runner_id, entry)
+                    dead_entries.append((runner_id, entry))
+                    continue
+                if entry is None or peer is None:
+                    continue
+                ref, durable_keys, provisional_keys = entry
+                durable = durable_keys.get(slot)
+                provisional = provisional_keys.get(slot)
+                holds_durable = (
+                    durable is not None
+                    and durable[0] == key
+                    and durable[1] is old_winner
+                )
+                holds_provisional = (
+                    provisional is not None
+                    and provisional[0] == key
+                    and provisional[1] is old_winner
+                )
+                if holds_durable or holds_provisional:
+                    prev = captured.get(runner_id)
+                    if prev is not None and prev[0]() is peer:
+                        captured[runner_id] = (
+                            ref,
+                            prev[1] or holds_durable,
+                            prev[2] or holds_provisional,
+                        )
+                    else:
+                        captured[runner_id] = (ref, holds_durable, holds_provisional)
+        if dead_entries:
+            self._invalidate_detached_entries(dead_entries)
+        if winners._track_aliases:
+            for hit in (
+                winners._hit_consumers.get(id(old_winner)),
+                winners._key_hit_consumers.get(key),
+            ):
+                if hit is None or hit[0] != key or hit[1] is not old_winner:
+                    continue
+                for runner_id, ref in hit[3].items():
+                    peer = ref()
+                    if peer is not None:
+                        prev = captured.get(runner_id)
+                        if prev is not None and prev[0]() is peer:
+                            captured[runner_id] = (prev[0], True, prev[2])
+                        else:
+                            captured[runner_id] = (ref, True, False)
+
+    def _transfer_alias_consumers(
+        self,
+        identity: tuple | None,
+        winners: _WinnerSourceDict,
+        key: ProfilingCacheKey,
+        winner: tuple,
+        captured: dict[int, tuple[weakref.ref, bool, bool]] | None,
+        *,
+        exclude_runner: TunableRunner | None,
+        provisional: bool,
+    ) -> None:
+        """Transfer matching live consumers of a replaced same-key winner."""
+        if not captured:
+            return
+        slot = (identity, key.collective_ranks, key.key_fields)
+        for ref, held_durable, held_provisional in captured.values():
+            peer = ref()
+            if peer is None or peer is exclude_runner:
+                continue
+            matches_key = self._runner_matches_key(peer, key)
+            # A consumer's __hash__ can reenter the tuner and replace or drop winner.
+            if winners.get(key) is not winner:
+                return
+            peer_id = id(peer)
+            existing = self._runner_alias_keys.get(peer_id)
+            if existing is not None and existing[0]() is not peer:
+                del self._runner_alias_keys[peer_id]
+                self._detach_runner_alias_entry(peer_id, existing)
+                existing = None
+            if winners.get(key) is not winner:
+                return
+            existing_prov = existing[2].get(slot) if existing is not None else None
+            has_other_live_prov = (
+                existing_prov is not None
+                and existing_prov[0] != key
+                and winners.get(existing_prov[0]) is existing_prov[1]
+                and peer_id
+                in self._alias_key_consumers.get((identity, existing_prov[0]), ())
+            )
+            if not matches_key:
+                # Keep durable fallback ownership only for a mutated peer whose
+                # active replacement in this slot is still provisional.
+                if (
+                    provisional
+                    or not held_durable
+                    or held_provisional
+                    or not has_other_live_prov
+                ):
+                    continue
+            entry = self._create_runner_alias_entry(peer_id, peer)
+            if entry is None:
+                continue
+            _, durable_keys, provisional_keys = entry
+            cur_durable = durable_keys.get(slot)
+            has_other_live_durable = (
+                cur_durable is not None
+                and cur_durable[0] != key
+                and winners.get(cur_durable[0]) is cur_durable[1]
+                and peer_id
+                in self._alias_key_consumers.get((identity, cur_durable[0]), ())
+            )
+            # A provisional replacement must not displace a live durable
+            # fallback, even when another runner just measured it durably.
+            if provisional or (
+                held_provisional and not held_durable and has_other_live_durable
+            ):
+                if has_other_live_prov:
+                    continue
+                if existing_prov is not None and existing_prov[0] != key:
+                    del provisional_keys[slot]
+                    self._detach_runner_consumer(
+                        identity,
+                        existing_prov[0],
+                        peer_id,
+                        durable_keys,
+                        provisional_keys,
+                        slot,
+                    )
+                provisional_keys[slot] = (key, winner)
+                self._alias_key_consumers.setdefault((identity, key), set()).add(
+                    peer_id
+                )
+                continue
+            for aliases in (provisional_keys, durable_keys):
+                previous = aliases.get(slot)
+                if previous is None:
+                    continue
+                old_key, old_w = previous
+                if (
+                    aliases is provisional_keys
+                    and old_key != key
+                    and winners.get(old_key) is old_w
+                    and peer_id
+                    in self._alias_key_consumers.get((identity, old_key), ())
+                ):
+                    continue
+                del aliases[slot]
+                self._detach_runner_consumer(
+                    identity, old_key, peer_id, durable_keys, provisional_keys, slot
+                )
+            durable_keys[slot] = (key, winner)
+            self._alias_key_consumers.setdefault((identity, key), set()).add(peer_id)
+
     def _cache_profile_result(
         self,
         key: ProfilingCacheKey,
@@ -5499,41 +7025,105 @@ class AutoTuner:
         selection,
         *,
         profiling_candidates: _ProfilingCandidates | None = None,
+        runner: TunableRunner | None = None,
+        preserved_consumers: dict | None = None,
     ) -> None:
         """Publish a winner and its provenance through one ownership path."""
-        policy = self._profiling_policy(tuning_config)
-        identity = self._winner_cache_identity()
-        self._winner_cache()[key] = (tactic, profile)
-        self._profiling_cache_policies[(identity, key)] = policy
-        rejected = self._rejected_file_keys.get(identity)
-        if rejected is not None:
-            rejected.discard(key.file_key)
-        if identity is None:
-            self._invalidated_file_keys.discard(key.file_key)
-        candidate_keys = None
-        if profiling_candidates is not None:
-            self._profiling_cache_candidates[(identity, key)] = profiling_candidates
-            candidate_keys = profiling_candidates.file_keys
-            if candidate_keys is not None:
-                selection["candidate_keys"] = candidate_keys
-        self._profiling_cache_selections[(identity, key)] = selection
-        self._dirty = True
-        self._dirty_seq += 1
-        store = self._active_managed_store
-        if store is not None:
-            store.publish(
-                key.file_key,
-                key.runner_class_name,
-                _tactic_to_json(tactic),
-                key_fields=key.key_fields,
-                profiling_policy=policy,
-                candidate_keys=candidate_keys,
-            )
-            self._managed_decoded[(str(store.root), store.env_hash, key.key_fields)] = (
-                _ManagedCacheRecord(
-                    key.runner_class_name, tactic, policy, candidate_keys
+        with self._lock:
+            policy = self._profiling_policy(tuning_config)
+            identity = self._winner_cache_identity()
+            winner = (tactic, profile)
+            winners = self._winner_partition(identity)
+            provisional = self._v2_local.provisional is not None
+            captured: dict[int, tuple[weakref.ref, bool, bool]] = {}
+            if preserved_consumers:
+                captured.update(preserved_consumers.get((identity, key), {}))
+            old_winner = winners.get(key)
+            if old_winner is not None and (
+                old_winner is not winner
+                or self._is_provisional_winner(identity, key, old_winner) != provisional
+            ):
+                self._snapshot_key_consumers(
+                    identity, winners, key, old_winner, {(identity, key): captured}
                 )
+                self._alias_key_consumers.pop((identity, key), None)
+                if old_winner is winner and winners._track_aliases:
+                    winners._key_hit_consumers.pop(key, None)
+                    hit = winners._hit_consumers.get(id(winner))
+                    if hit is not None and hit[0] == key:
+                        winners._hit_consumers.pop(id(winner), None)
+            winners[key] = winner
+            self._record_runner_alias(
+                identity, key, winner, runner, provisional=provisional
             )
+            # Only ranks in the profiled collective invalidate their warm shapes.
+            # The group reducing timings can be a separate Gloo group.
+            self._invalidate_served_configs(key.collective_ranks, key.custom_op)
+            self._profiling_cache_policies[(identity, key)] = policy
+            candidate_keys = None
+            if profiling_candidates is not None:
+                self._profiling_cache_candidates[(identity, key)] = profiling_candidates
+                candidate_keys = profiling_candidates.file_keys
+                if candidate_keys is not None:
+                    selection["candidate_keys"] = candidate_keys
+            self._profiling_cache_selections[(identity, key)] = selection
+            self._dirty_seq += 1
+            if self._v2_local.provisional is not None:
+                self._v2_local.provisional[(identity, key)] = winner
+                if identity is None:
+                    self._provisional_winners[key] = winner
+                else:
+                    self._partition_provisional_winners[(identity, key)] = winner
+            else:
+                self._dirty = True
+                if identity is None:
+                    self._provisional_winners.pop(key, None)
+                    self._clear_rejected_profile(identity, key)
+                else:
+                    self._partition_provisional_winners.pop((identity, key), None)
+            self._transfer_alias_consumers(
+                identity,
+                winners,
+                key,
+                winner,
+                captured,
+                exclude_runner=runner,
+                provisional=provisional,
+            )
+            if provisional or winners.get(key) is not winner:
+                return
+            store = self._active_managed_store
+            if store is not None:
+                file_key = key.file_key
+                record = _ManagedCacheRecord(
+                    key.runner_class_name,
+                    _tactic_to_json(tactic),
+                    policy,
+                    candidate_keys,
+                )
+                store.publish(
+                    file_key,
+                    record.runner,
+                    record.tactic,
+                    key_fields=key.key_fields,
+                    profiling_policy=policy,
+                    candidate_keys=candidate_keys,
+                )
+                rejected = self._rejected_bucket(identity, key.collective_ranks)
+                if rejected and file_key in rejected:
+                    # publish() is best-effort. Check the file, not a lookup memo,
+                    # before lifting a rejection or replacing a sibling's record.
+                    try:
+                        if (
+                            store._read_record(store._entry_path(file_key), file_key)
+                            != record
+                        ):
+                            return
+                    except Exception:
+                        return
+                    self._clear_rejected_profile(identity, key)
+                memo = (str(store.root), store.env_hash, key.key_fields)
+                self._managed_decoded[memo] = record._replace(tactic=tactic)
 
     def rank_tactics(
         self,
@@ -5683,11 +7273,17 @@ class AutoTuner:
                 hit_shortlist = (
                     cached[1][:k] if local_hit and cached is not None else ()
                 )
+            discard_signals = None
+            if _tune_process_group is not None:
+                discard_signals = self._discard_change_signals(
+                    custom_op, runners, profile.get_opt_shapes(), tuning_config, inputs
+                )
             if _all_ranks_hit_cache(
                 local_hit,
                 (type(runner).__name__, k, hit_shortlist) if local_hit else None,
                 identity_runner=(runner, inputs) if local_hit else None,
                 selection_kind="ranking",
+                signals=discard_signals,
             ):
                 if override_hit is not None:
                     log_key = (custom_op, override_hit[1], override_hit[3])
@@ -5697,16 +7293,43 @@ class AutoTuner:
                             f"[Autotuner]: Using tactic override for {custom_op} "
                             f"(runner={override_hit[1]}, source={override_hit[3]})"
                         )
+                else:
+                    with self._lock:
+                        identity = self._winner_cache_identity()
+                        winners = (
+                            self.profiling_cache
+                            if identity is None
+                            else self._winner_partitions.get(identity)
+                        )
+                        winner = winners.get(cache_key) if winners is not None else None
+                        if winner is not None:
+                            self._record_runner_alias(
+                                identity,
+                                cache_key,
+                                winner,
+                                runner,
+                                provisional=self._is_provisional_winner(
+                                    identity, cache_key, winner
+                                ),
+                            )
                 return list(hit_shortlist)
             ranked_cache.pop(cache_key, None)
+            discarded_consumers: dict = {}
             if _tune_process_group is not None:
                 self._discard_profile_cache(
-                    custom_op, runners, profile.get_opt_shapes(), tuning_config, inputs
+                    custom_op,
+                    runners,
+                    profile.get_opt_shapes(),
+                    tuning_config,
+                    inputs,
+                    group_changed_signals=discard_signals,
+                    preserved_consumers=discarded_consumers,
                 )
 
             tensors = None
             input_preparation_oom = False
             input_error = None
+            profile_discard_signals = None
             try:
                 # As in choose_one(): a warm shortlist hit is safe during an
                 # outer capture, but synthesis or profiling would mutate the
@@ -5720,6 +7343,15 @@ class AutoTuner:
                     tensors = tuning_config.inputs_pre_hook(tensors)
                     if not isinstance(tensors, list):
                         tensors = list(tensors)
+                if _tune_process_group is not None:
+                    profile_discard_signals = self._discard_change_signals(
+                        custom_op,
+                        runners,
+                        profile.get_opt_shapes(),
+                        tuning_config,
+                        inputs,
+                        profile_inputs=tensors,
+                    )
             except (torch.cuda.OutOfMemoryError, MemoryError):
                 if _tune_process_group is None:
                     raise
@@ -5739,6 +7371,7 @@ class AutoTuner:
                 input_preparation_oom,
                 phase=("ranking_inputs", custom_op),
                 error=input_error,
+                signals=profile_discard_signals,
             ):
                 tensors = None
                 raise MemoryError("OOM during tactic-ranking input preparation")
@@ -5752,6 +7385,8 @@ class AutoTuner:
                     tuning_config,
                     inputs,
                     profile_inputs=tensors,
+                    group_changed_signals=profile_discard_signals,
+                    preserved_consumers=discarded_consumers,
                 )
             runner_preparation_oom = False
             runner_error = None
@@ -5852,6 +7487,7 @@ class AutoTuner:
                     inputs,
                     profile_inputs=tensors,
                     republish_key=cache_key.file_key,
+                    preserved_consumers=discarded_consumers,
                 )
             # Publish coverage using the prepared runner's hash, the
             # tactic-pool signature read before enumeration (matching
@@ -5871,6 +7507,8 @@ class AutoTuner:
                 ranked[0],
                 self._selection_record([t for t, _ in scored], 0),
                 profiling_candidates=profiling_candidates,
+                runner=runner,
+                preserved_consumers=discarded_consumers,
             )
             ranked_cache[cache_key] = (shortlist_identity, tuple(ranked))
 
@@ -6647,12 +8285,17 @@ class AutoTuner:
     ) -> ProfilingCacheKey:
         if nearest_profile is None:
             nearest_profile = cls._find_nearest_profile(input_shapes, tuning_config)
+        try:
+            collective_ranks = runner.collective_ranks
+        except AttributeError:
+            collective_ranks = None
         return ProfilingCacheKey(
             custom_op=custom_op,
             runner_class_name=runner.__class__.__name__,
             runner_hash=hash(runner),
             nearest_profile=nearest_profile,
             extras=extras,
+            collective_ranks=collective_ranks,
         )
 
     @staticmethod
@@ -6738,7 +8381,36 @@ class AutoTuner:
                 tensors.append(inputs[i])
         return tensors
 
-    def save_configs(self, path: str) -> None:
+    def _has_stale_saved_winner(self, path: str) -> bool:
+        """Check whether an unscoped save would replace a generation saved to this file."""
+        abs_path = os.path.abspath(path)
+        with self._lock:
+            saved_generations = self._saved_tuned_generations.get(abs_path)
+            if not saved_generations or not self.profiling_cache:
+                return False
+            cache = cast(_WinnerSourceDict, self.profiling_cache)
+            # Only the final overlay for each portable key can advance its
+            # owner's saved generation, even when several groups share it.
+            latest_durable_by_file_key: dict[str, ProfilingCacheKey] = {}
+            for cache_key, cache_value in self.profiling_cache.items():
+                if self._provisional_winners.get(cache_key) is cache_value:
+                    continue
+                if self._blocklist.is_blocked(
+                    cache_key.custom_op, cache_key.runner_class_name, cache_value[0]
+                ):
+                    continue
+                latest_durable_by_file_key[cache_key.file_key] = cache_key
+            for cache_key in latest_durable_by_file_key.values():
+                owner = cache_key.collective_ranks, cache_key.file_key
+                saved_gen = saved_generations.get(owner, 0)
+                generation = cache._key_generations.get(cache_key, 0)
+                if saved_gen > 0 and generation > 0 and generation != saved_gen:
+                    return True
+            return False
+
+    def save_configs(
+        self, path: str, *, group: Optional["torch.distributed.ProcessGroup"] = None
+    ) -> None:
         """Save the current profiling cache to a JSON file.
 
         Serializes all cached (runner, tactic) results so they can be loaded
@@ -6779,6 +8451,14 @@ class AutoTuner:
 
         Args:
             path: File path to write the JSON config to.
+            group: Export process-wide entries plus this group's loads and
+                winners. Omit to include all groups. Later-registered groups
+                override earlier loads on matching portable keys. In-memory
+                winners overlay loaded records in write order, subject to
+                the disk merge rules above. Only unscoped saves publish
+                process-wide product namespaces. If replacing an existing
+                cache would discard namespaced product records, a group-scoped
+                save warns and leaves the file untouched.
 
         Example::
 
@@ -6791,32 +8471,53 @@ class AutoTuner:
                 model(inputs)
             AutoTuner.get().save_configs("/path/to/config.json")
         """
+        ranks = _collective_ranks(group)
         with self._lock:
             seq_at_snapshot = self._dirty_seq
             configs: dict[str, Any] = {}
-            namespaced_records = copy.deepcopy(self._namespaced_records)
-            dirty_namespaces = frozenset(self._dirty_namespaces)
+            # Workspace saves merge the destination's own product records.
+            # Only a process-wide save can consume pending namespace writes.
+            namespaced_records = (
+                copy.deepcopy(self._namespaced_records) if ranks is None else {}
+            )
+            dirty_namespaces = (
+                frozenset(self._dirty_namespaces) if ranks is None else frozenset()
+            )
             invalidated_file_keys = frozenset(self._invalidated_file_keys)
             abs_path = os.path.abspath(path)
-            # Winners tuned since this process last saved them to this file.
+            ns_epoch_at_snapshot = self._namespaced_records_epoch
+            snapshot_namespace_keys = frozenset(self._namespaced_records)
+            has_observed = abs_path in self._observed_cache_generations
+            observed = self._observed_cache_generations.get(abs_path)
+            unobserved = self._unobserved_cache_namespaces.get(abs_path)
+            # Compare each owner with its last successful save to this file.
             saved_generations = self._saved_tuned_generations.get(abs_path, {})
-            unsaved_tuned_generations = {
-                file_key: generation
-                for file_key, generation in self._tuned_file_key_generations.items()
-                if generation > saved_generations.get(file_key, 0)
-            }
-            unsaved_tuned_file_keys = frozenset(unsaved_tuned_generations)
-            loaded_here = dict(self._loaded_file_entries.get(abs_path, {}))
+            entry_source_ranks: dict[str, tuple[int, ...] | None] = {}
             blocklisted_file_keys = frozenset(self._blocklisted_file_keys)
 
-            # Include previously loaded file configs as a base
-            for file_key, (runner_name, tactic) in self._file_configs.items():
-                configs[file_key] = [runner_name, _tactic_to_json(tactic)]
-                if file_key in self._file_config_policies:
-                    configs[file_key].append(self._file_config_policies[file_key])
-                    if file_key in self._file_config_selections:
-                        configs[file_key].append(self._file_config_selections[file_key])
-
+            # Overlay group loads in registration order before measured winners.
+            groups = (
+                self._group_file_configs.items()
+                if ranks is None
+                else ((ranks, self._group_file_configs.get(ranks, {})),)
+            )
+            for src_ranks, table in ((None, self._file_configs), *groups):
+                rejected = self._rejected_keys(
+                    None, ranks if src_ranks is None else src_ranks
+                )
+                blocked = set(self._blocklisted_keys_in(table, table))
+                for file_key in table:
+                    if file_key in rejected or file_key in blocked:
+                        continue
+                    runner_name, tactic, policy, selection = self._file_record(
+                        file_key, src_ranks
+                    )
+                    configs[file_key] = [runner_name, _tactic_to_json(tactic)]
+                    entry_source_ranks[file_key] = src_ranks
+                    if policy is not None:
+                        configs[file_key].append(policy)
+                        if selection is not None:
+                            configs[file_key].append(selection)
             num_previous = len(configs)
             # Keys that were loaded before the overlay below; aliases inserted
             # by earlier iterations of the loop must not count as loaded.
@@ -6824,27 +8525,64 @@ class AutoTuner:
             # Tuned winners that replace a loaded entry in this save, as
             # (runner, tactic, policy, selection) for _file_configs below.
             retuned_loaded: dict[str, tuple[str, Any, Any, Any]] = {}
-            # Unsaved winners the overlay skipped as blocklisted, and those it
-            # wrote: a skipped winner stays unsaved for this file.
-            blocked_unsaved: set[str] = set()
-            written_unsaved: set[str] = set()
+            # Groups can share a portable key. Only the final overlay's owner
+            # can advance its saved generation for this file.
+            written_unsaved: dict[str, tuple[tuple, int]] = {}
 
             # Overlay in-memory profiling results: unsaved results take priority
             # over loaded configs; already-saved results fill missing keys without
             # clobbering fresher loaded entries or re-writing blocklisted tactics.
+            # A scoped save can omit an owner, and a later overlay can shadow
+            # one even when both owners are in scope.
+            unsaved_owners: dict[tuple, int] = {}
+            overlaid: set[str] = set()
+            cache = cast(_WinnerSourceDict, self.profiling_cache)
+            latest_durable_by_owner: dict[tuple, ProfilingCacheKey] = {}
             for cache_key, cache_value in self.profiling_cache.items():
-                tactic, _ = cache_value
-
-                # Use hash-free key including extras so runner specific parameters
-                # are preserved across save or load.
-                file_key = cache_key.file_key
-                is_unsaved = file_key in unsaved_tuned_file_keys
+                if self._provisional_winners.get(cache_key) is cache_value:
+                    continue
                 if self._blocklist.is_blocked(
+                    cache_key.custom_op, cache_key.runner_class_name, cache_value[0]
+                ):
+                    continue
+                latest_durable_by_owner[
+                    (cache_key.collective_ranks, cache_key.file_key)
+                ] = cache_key
+            for cache_key, cache_value in self.profiling_cache.items():
+                file_key = cache_key.file_key
+                owner = cache_key.collective_ranks, file_key
+                in_scope = ranks is None or cache_key.collective_ranks in (None, ranks)
+                tactic, _ = cache_value
+                provisional = self._provisional_winners.get(cache_key) is cache_value
+                if provisional or self._blocklist.is_blocked(
                     cache_key.custom_op, cache_key.runner_class_name, tactic
                 ):
-                    if is_unsaved:
-                        blocked_unsaved.add(file_key)
+                    # A stale load must not replace this owner's last save.
+                    # A sibling group's load is still eligible for the merge.
+                    if (
+                        in_scope
+                        and file_key not in overlaid
+                        and owner not in latest_durable_by_owner
+                        and saved_generations.get(owner, 0) > 0
+                        and entry_source_ranks.get(file_key)
+                        in (None, cache_key.collective_ranks)
+                    ):
+                        configs.pop(file_key, None)
+                        entry_source_ranks.pop(file_key, None)
                     continue
+                if latest_durable_by_owner.get(owner) != cache_key:
+                    continue
+                generation = cache._key_generations.get(cache_key, 0)
+                if not in_scope:
+                    if generation > 0:
+                        unsaved_owners[owner] = generation
+                    continue
+                # Blocking a newer alias can make an older generation active again.
+                is_unsaved = generation > 0 and generation != saved_generations.get(
+                    owner, 0
+                )
+                if is_unsaved:
+                    unsaved_owners[owner] = generation
 
                 # Store runner class name (not positional index) for robustness
                 tactic_json = _tactic_to_json(tactic)
@@ -6865,19 +8603,38 @@ class AutoTuner:
                 if (
                     not is_unsaved
                     and file_key in loaded_file_keys
-                    and json.loads(json.dumps(entry)) != loaded_here.get(file_key)
+                    and json.loads(json.dumps(entry))
+                    != self._loaded_entries_for(
+                        abs_path, cache_key.collective_ranks
+                    ).get(file_key)
                 ):
                     continue
                 configs[file_key] = entry
+                entry_source_ranks[file_key] = cache_key.collective_ranks
+                overlaid.add(file_key)
                 if is_unsaved:
-                    written_unsaved.add(file_key)
-                if is_unsaved and file_key in loaded_file_keys:
+                    written_unsaved[file_key] = (owner, generation)
+                else:
+                    written_unsaved.pop(file_key, None)
+                if (
+                    is_unsaved
+                    and file_key in loaded_file_keys
+                    and cache_key.collective_ranks is None
+                ):
                     retuned_loaded[file_key] = (
                         cache_key.runner_class_name,
                         tactic,
                         policy,
                         selection,
                     )
+                else:
+                    retuned_loaded.pop(file_key, None)
+
+            # Snapshot the final overlay's baseline before releasing the lock.
+            loaded_here = {
+                file_key: self._loaded_entries_for(abs_path, src_ranks).get(file_key)
+                for file_key, src_ranks in entry_source_ranks.items()
+            }
 
         current_meta = _collect_metadata()
 
@@ -6891,6 +8648,9 @@ class AutoTuner:
         # current on-disk metadata.
         original_metadata = None
         disk_generation: str | None = None
+        disk_record_keys: set[str] = set()
+        disk_records_malformed = False
+        replace_disk = True
         written_entries: dict[str, Any] = dict(configs)
         try:
             with open(abs_path, "r") as f:
@@ -6900,24 +8660,34 @@ class AutoTuner:
             disk_meta = disk_configs.pop(_METADATA_KEY, None)
             disk_generation = disk_configs.pop(_CACHE_GENERATION_KEY, None)
             disk_namespaced_records = disk_configs.pop(_NAMESPACED_RECORDS_KEY, {})
-            if dirty_namespaces:
-                with self._lock:
-                    observed = self._observed_cache_generations.get(abs_path)
-                if disk_generation != observed:
-                    raise RuntimeError(
-                        "Autotuner cache changed after it was loaded; namespaced "
-                        "records require one writer per cache path"
-                    )
+            disk_records_malformed = not isinstance(disk_namespaced_records, dict)
+            if not disk_records_malformed:
+                disk_record_keys = set(disk_namespaced_records)
             hard, soft = (
                 _classify_metadata_mismatches(disk_meta, current_meta)
                 if disk_meta is not None
                 else ({}, {})
             )
-            if hard and _is_software_upgrade(hard):
-                # Written by this deployment before an upgrade: replace it
-                # like an indeterminate file below.
-                soft = hard
-            elif hard:
+            is_upgrade = bool(hard) and _is_software_upgrade(hard)
+            replace_disk = is_upgrade or (bool(soft) and not hard)
+            if dirty_namespaces:
+                if disk_generation != observed:
+                    raise RuntimeError(
+                        "Autotuner cache changed after it was loaded; namespaced "
+                        "records require one writer per cache path"
+                    )
+                blocked = unobserved if has_observed else disk_record_keys
+                if (
+                    blocked is None
+                    or not dirty_namespaces.isdisjoint(blocked)
+                    or (disk_records_malformed and not (has_observed and replace_disk))
+                ):
+                    raise RuntimeError(
+                        "Autotuner cache already contains namespaced records that "
+                        "were not loaded; load the cache before publishing "
+                        "namespaced records"
+                    )
+            if hard and not is_upgrade:
                 # Genuine environment conflict: leave the other
                 # environment's file untouched (mirrors load_configs).
                 message = (
@@ -6934,7 +8704,26 @@ class AutoTuner:
                         self._warned_cache_mismatch.add("hard")
                         logger.warning(message)
                 return
-            if not soft:
+            if (
+                ranks is not None
+                and replace_disk
+                and (disk_record_keys or disk_records_malformed)
+            ):
+                message = (
+                    f"[Autotuner]: Not saving configs to {path}: a group-scoped "
+                    f"save cannot replace a cache file containing namespaced "
+                    f"product records ({_format_meta_mismatches({**hard, **soft})}). "
+                    f"Save without a group after verifying product records, or "
+                    f"use a separate workspace cache path."
+                )
+                with self._lock:
+                    if "scoped_records" in self._warned_cache_mismatch:
+                        logger.debug(message)
+                    else:
+                        self._warned_cache_mismatch.add("scoped_records")
+                        logger.warning(message)
+                return
+            if not replace_disk:
                 # Same environment: merge on-disk entries and preserve the
                 # original "created by" record.
                 for file_key in invalidated_file_keys:
@@ -6957,7 +8746,7 @@ class AutoTuner:
                     # loaded or last saved it in this file: keep that entry.
                     seen = loaded_here.get(file_key)
                     if (
-                        file_key not in unsaved_tuned_file_keys
+                        file_key not in written_unsaved
                         and seen is not None
                         and disk_configs.get(file_key, seen) != seen
                     ):
@@ -6975,21 +8764,16 @@ class AutoTuner:
                             disk_namespaced_records[ns] = records
                         else:
                             disk_namespaced_records.setdefault(ns, records)
-                    namespaced_records = disk_namespaced_records
-            # else: the on-disk entries were tuned in an environment the
-            # writer could not identify ("unknown") — drop them and replace
-            # the file, stamping the current metadata.  This heals caches
-            # poisoned by e.g. cudnn_version="unknown", which would
-            # otherwise be ignored by every future load_configs() forever.
+                # A tactic-only export must preserve even malformed records.
+                namespaced_records = disk_namespaced_records
+            # Replace entries from before a software upgrade or from an
+            # indeterminate environment, stamping the current metadata.
         except FileNotFoundError:
-            if dirty_namespaces:
-                with self._lock:
-                    observed = self._observed_cache_generations.get(abs_path)
-                if observed is not None:
-                    raise RuntimeError(
-                        "Autotuner cache disappeared after it was loaded; namespaced "
-                        "records require one writer per cache path"
-                    ) from None
+            if dirty_namespaces and observed is not None:
+                raise RuntimeError(
+                    "Autotuner cache disappeared after it was loaded; namespaced "
+                    "records require one writer per cache path"
+                ) from None
         except json.JSONDecodeError:
             if dirty_namespaces:
                 raise RuntimeError(
@@ -7015,7 +8799,7 @@ class AutoTuner:
             # Place metadata first in the output for readability.
             ordered = {}
             ordered[_METADATA_KEY] = original_metadata or current_meta
-            if namespaced_records:
+            if namespaced_records or (disk_records_malformed and not replace_disk):
                 ordered[_NAMESPACED_RECORDS_KEY] = namespaced_records
             for k in sorted(configs):
                 ordered[k] = configs[k]
@@ -7036,15 +8820,18 @@ class AutoTuner:
 
         normalized_written = json.loads(json.dumps(written_entries))
         with self._lock:
-            saved_here = self._loaded_file_entries.setdefault(abs_path, {})
-            saved_here.update(normalized_written)
+            for file_key, value in normalized_written.items():
+                saved_here = self._loaded_entries_for(
+                    abs_path, entry_source_ranks[file_key], create=True
+                )
+                saved_here[file_key] = value
             # This file now holds these winners; other files still need them.
             # A winner skipped as blocklisted was not written: it stays unsaved.
             self._saved_tuned_generations.setdefault(abs_path, {}).update(
                 {
-                    file_key: generation
-                    for file_key, generation in unsaved_tuned_generations.items()
-                    if file_key not in blocked_unsaved - written_unsaved
+                    owner: generation
+                    for file_key, (owner, generation) in written_unsaved.items()
+                    if file_key in written_entries
                 }
             )
             # A loaded entry that this save replaced with a tuned winner is
@@ -7067,18 +8854,48 @@ class AutoTuner:
                     self._file_config_policies[file_key] = tuple(policy)
                     if selection is not None:
                         self._file_config_selections[file_key] = dict(selection)
-            # Only clear dirty if no new results arrived during the save.
+            # Only clear dirty if no new results arrived during the save and
+            # every persistable winner has reached at least one file.
             if self._dirty_seq == seq_at_snapshot:
-                self._dirty = False
                 self._dirty_namespaces.difference_update(dirty_namespaces)
-            self._observed_cache_generations[abs_path] = new_generation
+                if not self._dirty_namespaces and all(
+                    any(
+                        saved.get(owner, 0) == generation
+                        for saved in self._saved_tuned_generations.values()
+                    )
+                    for owner, generation in unsaved_owners.items()
+                ):
+                    self._dirty = False
+            # Scoped exports only advance a matching baseline. Never restore
+            # observations invalidated by a concurrent load or clear.
+            matched = has_observed and observed == disk_generation
+            if self._namespaced_records_epoch == ns_epoch_at_snapshot and (
+                ranks is None or matched
+            ):
+                self._observed_cache_generations[abs_path] = new_generation
+                if replace_disk:
+                    unobserved = set()
+                elif disk_records_malformed:
+                    unobserved = None
+                elif not matched:
+                    unobserved = disk_record_keys - dirty_namespaces
+                elif unobserved is not None:
+                    # Legacy files have no generation to flag added namespaces.
+                    if disk_generation is None:
+                        unobserved = unobserved | (
+                            disk_record_keys - snapshot_namespace_keys
+                        )
+                    unobserved = unobserved - dirty_namespaces
+                self._unobserved_cache_namespaces[abs_path] = unobserved
 
         logger.info(
             f"[Autotuner]: Saved {len(configs)} configs to {path} "
             f"({num_new} new, {num_previous} from previous config)"
         )
 
-    def load_configs(self, path: str) -> bool:
+    def load_configs(
+        self, path: str, *, group: Optional["torch.distributed.ProcessGroup"] = None
+    ) -> bool:
         """Load autotuner configs from a JSON file.
 
         Populates the internal config lookup table so that ``search_cache()``
@@ -7124,6 +8941,12 @@ class AutoTuner:
         Args:
             path: File path to the JSON config file (produced by
                 ``save_configs()``).
+            group: Limit replay and invalidation to this collective's members.
+                Only process-wide loads (group omitted) replace product
+                namespaces. A scoped ``save_configs`` exports
+                only process-wide entries and that group's entries. Unscoped
+                saves overlay group loads in registration order (last wins),
+                then in-memory winners.
 
         Returns:
             True if configs were loaded successfully, False if the cache was
@@ -7142,6 +8965,16 @@ class AutoTuner:
             # Advanced: manual load
             AutoTuner.get().load_configs("/path/to/config.json")
         """
+        ranks = _collective_ranks(group)
+        try:
+            return self._load_configs(path, ranks)
+        finally:
+            # Even an ignored file can be accepted on a peer. Both ranks must
+            # invalidate hot collective answers before the next lookup.
+            with self._lock:
+                self._invalidate_served_configs(ranks)
+
+    def _load_configs(self, path: str, ranks: tuple[int, ...] | None) -> bool:
         with open(path, "r") as f:
             configs = json.load(f)
 
@@ -7149,7 +8982,6 @@ class AutoTuner:
         saved_meta = configs.pop(_METADATA_KEY, None)
         saved_generation = configs.pop(_CACHE_GENERATION_KEY, None)
         namespaced_records = configs.pop(_NAMESPACED_RECORDS_KEY, {})
-        self._observe_cache_generation(path, saved_generation)
 
         # If the cache was created in a different environment, skip it
         # entirely to avoid silently using invalid or suboptimal tactics.
@@ -7187,8 +9019,9 @@ class AutoTuner:
                     f"Ignoring all {len(configs)} cached configs. {consequence}"
                 )
                 with self._lock:
-                    self._namespaced_records.clear()
-                    self._dirty_namespaces.clear()
+                    if ranks is None:
+                        self._reset_namespaced_records()
+                        self._observe_cache_generation(path, saved_generation)
                     if severity in self._warned_cache_mismatch:
                         logger.debug(message)
                     else:
@@ -7196,37 +9029,52 @@ class AutoTuner:
                         logger.warning(message)
                 return False
 
+        if ranks is None and not isinstance(namespaced_records, dict):
+            raise ValueError("Autotuner namespaced records must be a JSON object")
         parsed_entries, skipped_legacy_cudnn_tactics = _parse_saved_config_entries(
             configs
         )
         loaded_keys: list[str] = []
         with self._lock:
-            loaded_here = self._loaded_file_entries.setdefault(
-                os.path.abspath(path), {}
+            loaded_here = self._loaded_entries_for(
+                os.path.abspath(path), ranks, create=True
             )
-            if not isinstance(namespaced_records, dict):
-                raise ValueError("Autotuner namespaced records must be a JSON object")
-            self._namespaced_records = copy.deepcopy(namespaced_records)
-            self._dirty_namespaces.clear()
-            rejected_file_keys = self._rejected_file_keys.get(None, ())
+            if ranks is None:
+                self._reset_namespaced_records()
+                self._namespaced_records = copy.deepcopy(namespaced_records)
+                self._observe_cache_generation(path, saved_generation)
+            entries: dict[str, tuple] = (
+                self._file_configs
+                if ranks is None
+                else self._group_file_configs.setdefault(ranks, _WinnerSourceDict())
+            )
+            rejected_file_keys = self._rejected_keys(None, ranks)
             for key, (runner_name, tactic, value) in parsed_entries.items():
                 if key in self._invalidated_file_keys or key in rejected_file_keys:
                     continue
-                self._file_configs[key] = (runner_name, tactic)
                 loaded_here[key] = value
                 loaded_keys.append(key)
-                # A reloaded entry is checked against the blocklist afresh
-                # below; it must not keep an earlier drop's miss reason.
+                policy = tuple(value[2]) if len(value) > 2 else None
+                selection = (
+                    value[3] if len(value) > 3 and isinstance(value[3], dict) else None
+                )
                 self._blocklisted_file_keys.discard(key)
+                if ranks is not None:
+                    entries[key] = (runner_name, tactic, policy, selection)
+                    continue
+                # A later process-wide load supersedes matching group entries.
+                for group_entries in self._group_file_configs.values():
+                    group_entries.pop(key, None)
+                self._file_configs[key] = (runner_name, tactic)
                 # Older records contain only runner and tactic. Do not inherit
                 # provenance from a previously loaded record for the same key.
                 self._file_config_policies.pop(key, None)
                 self._file_config_selections.pop(key, None)
-                if len(value) > 2:
-                    self._file_config_policies[key] = tuple(value[2])
-                if len(value) > 3 and isinstance(value[3], dict):
-                    self._file_config_selections[key] = dict(value[3])
-            earlier_keys = self._file_configs.keys() - set(loaded_keys)
+                if policy is not None:
+                    self._file_config_policies[key] = policy
+                if selection is not None:
+                    self._file_config_selections[key] = dict(selection)
+            earlier_keys = entries.keys() - set(loaded_keys)
 
         if skipped_legacy_cudnn_tactics:
             logger.warning(
@@ -7235,11 +9083,13 @@ class AutoTuner:
                 "be re-tuned when autotuning is enabled."
             )
         # Only this file's entries count against (and are attributed to) it.
-        dropped_blocklisted = self._drop_blocklisted_file_configs(path, loaded_keys)
+        dropped_blocklisted = self._drop_blocklisted_file_configs(
+            path, loaded_keys, ranks
+        )
         # A blocklist loaded after an earlier cache file retires that file's
         # listed entries here too, reported under their own source.
         self._drop_blocklisted_file_configs(
-            "previously loaded cache files", earlier_keys
+            "previously loaded cache files", earlier_keys, ranks
         )
 
         logger.info(
@@ -7249,17 +9099,25 @@ class AutoTuner:
         )
         return True
 
+    def _reset_namespaced_records(self) -> None:
+        """Drop the records and their write baselines together under the tuner lock."""
+        self._namespaced_records.clear()
+        self._dirty_namespaces.clear()
+        self._observed_cache_generations.clear()
+        self._unobserved_cache_namespaces.clear()
+        self._namespaced_records_epoch += 1
+
     def _observe_cache_generation(self, path: str, generation: str | None) -> None:
         """Record the cache generation seen before a single-writer update."""
+        abs_path = os.path.abspath(path)
         with self._lock:
-            self._observed_cache_generations[os.path.abspath(path)] = generation
+            self._observed_cache_generations[abs_path] = generation
+            self._unobserved_cache_namespaces[abs_path] = set()
 
     def _protocol_records_for_namespace(self, namespace: str) -> dict[str, Any]:
         _protocol_cache_key(namespace, "")
         store = self._active_managed_store
         if store is not None:
-            from flashinfer.autotune_cache import _hydrate_from_store
-
             _hydrate_from_store(self, store)
         identity = self._winner_cache_identity() or ("__memory__",)
         return self._protocol_record_partitions.setdefault(identity, {}).setdefault(
@@ -7431,7 +9289,9 @@ class AutoTuner:
             self._profiling_cache_selections.clear()
             self._profiling_cache_candidates.clear()
             self._file_configs.clear()
+            self._group_file_configs.clear()
             self._loaded_file_entries.clear()
+            self._group_loaded_file_entries.clear()
             self._tuned_file_key_generations.clear()
             self._saved_tuned_generations.clear()
             self._file_config_policies.clear()
@@ -7439,10 +9299,15 @@ class AutoTuner:
             self._invalidated_file_keys.clear()
             self._blocklisted_file_keys.clear()
             self._excluded_file_keys.clear()
+            self._group_excluded_file_keys.clear()
             self._rejected_file_keys.clear()
-            self._namespaced_records.clear()
-            self._dirty_namespaces.clear()
-            self._observed_cache_generations.clear()
+            self._group_rejected_file_keys.clear()
+            self._provisional_winners.clear()
+            self._partition_provisional_winners.clear()
+            self._alias_key_consumers.clear()
+            self._runner_alias_keys.clear()
+            self._stale_runner_alias_refs.clear()
+            self._reset_namespaced_records()
             self._logged_file_hits.clear()
             self._logged_cache_miss_oor.clear()
             self._tune_data_memo.clear()
@@ -7451,6 +9316,8 @@ class AutoTuner:
             self._winner_partitions.clear()
             self._protocol_record_partitions.clear()
             self._protocol_cache_generation += 1
+            self._cache_epoch += 1
+            self._served_epochs.clear()
             self._managed_decoded.clear()
             # Forget the hydration markers too, or the next attach would
             # skip its bulk preload and every cleared key would pay a lazy

@@ -43,6 +43,7 @@ incompatible entries).
 import contextlib
 import dataclasses
 import hashlib
+import itertools
 import json
 import os
 import pathlib
@@ -389,7 +390,7 @@ class ManagedCacheEntry(NamedTuple):
     profiling_policy: Optional[tuple] = None
 
     @classmethod
-    def from_json(cls, entry):
+    def from_json(cls, entry) -> "ManagedCacheEntry":
         policy = entry.get("profiling_policy")
         return cls(
             entry["runner"],
@@ -426,11 +427,15 @@ class ManagedAutotuneCache:
     winner; both are best-effort and never raise.
     """
 
+    # A prepared workspace can outlive a store with the same root and manifest.
+    _token_ids = itertools.count(1)
+
     def __init__(
         self,
         manifest: Dict[str, str],
         root: Union[str, os.PathLike, None] = None,
     ):
+        self._token_id = next(self._token_ids)
         self.manifest = dict(manifest)
         self.manifest["cache_schema"] = _SCHEMA
         self.env_hash = hashlib.sha256(
@@ -438,6 +443,7 @@ class ManagedAutotuneCache:
         ).hexdigest()[:16]
         root = pathlib.Path(root) if root is not None else get_default_cache_root()
         self.root = root
+        self._cache_identity = (str(root), self.env_hash)
         self.env_dir = root / _SCHEMA / self.env_hash
         self.entries_dir = self.env_dir / "entries"
         # Positive/negative lookup memos: at most one filesystem probe per
@@ -445,6 +451,9 @@ class ManagedAutotuneCache:
         # on the next attach.
         self._hits: Dict[str, _ManagedCacheRecord] = {}
         self._missing: Set[str] = set()
+        # Older entries have no structural key. Index only their names so
+        # the first snapshot or lookup validates the current record on disk.
+        self._unpreloaded_hits: Set[str] = set()
 
     def _entry_path(self, file_key: str) -> pathlib.Path:
         op_hash = hashlib.sha256(file_key.encode()).hexdigest()[:24]
@@ -510,6 +519,7 @@ class ManagedAutotuneCache:
             return hit
         if file_key in self._missing:
             return None
+        self._unpreloaded_hits.discard(file_key)
         path = self._entry_path(file_key)
         try:
             hit = self._read_record(path, file_key)
@@ -535,6 +545,27 @@ class ManagedAutotuneCache:
         if entry["key"] != file_key:
             raise ValueError(f"embedded key mismatch (found {entry['key']!r})")
         return _ManagedCacheRecord.from_json(entry)
+
+    def _ensure_persisted(self, key_fields: tuple, record: _ManagedCacheRecord) -> None:
+        """Check disk directly and repair a winner reused from memory."""
+        key = str(key_fields)
+        path = self._entry_path(key)
+        try:
+            if self._read_record(path, key) == record:
+                return
+        except (FileNotFoundError, ValueError, KeyError, TypeError):
+            pass
+        self.publish(
+            key,
+            record.runner,
+            record.tactic,
+            key_fields=key_fields,
+            profiling_policy=record.profiling_policy,
+            candidate_keys=record.candidate_keys,
+        )
+        # publish() is best-effort. Neither lookup memo proves a write landed.
+        if self._read_record(path, key) != record:
+            raise ValueError(f"managed cache winner mismatch for {key}")
 
     def _keeps(
         self,
@@ -575,6 +606,7 @@ class ManagedAutotuneCache:
         the removal is a single unlink and takes no lock.
         """
         self._hits.pop(file_key, None)
+        self._unpreloaded_hits.discard(file_key)
         self._missing.add(file_key)
         path = self._entry_path(file_key)
         try:
@@ -633,6 +665,7 @@ class ManagedAutotuneCache:
             self._hits[file_key] = _ManagedCacheRecord(
                 runner_name, json_tactic, profiling_policy, candidate_keys
             )
+            self._unpreloaded_hits.discard(file_key)
             self._missing.discard(file_key)
         except Exception as e:
             logger.warning(
@@ -670,33 +703,27 @@ class ManagedAutotuneCache:
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     entry = json.load(f)
-                raw = entry.get("key_fields")
-                if raw is None:
-                    skipped += 1
-                    continue
-                fields = _decode_key_fields(raw)
-                if fields is None or not isinstance(fields, tuple):
-                    skipped += 1
-                    continue
-                # Enforce exactly what lookup() enforces.  Reading entries in
-                # bulk must not become a way to bypass the store's guards:
-                # the entry has to embed the canonical key it was stored
-                # under, that key has to agree with the structural fields,
-                # and the file has to live where that key hashes to.  A
-                # corrupted or relocated entry therefore fails here and is
-                # left to lookup(), which will reject it as a miss.
-                if str(fields) != entry.get("key"):
-                    skipped += 1
-                    continue
-                expect = hashlib.sha256(entry["key"].encode()).hexdigest()[:24]
-                if path.stem != expect:
+                key = entry["key"]
+                if not isinstance(key, str) or path != self._entry_path(key):
                     skipped += 1
                     continue
                 hit = _ManagedCacheRecord.from_json(entry)
+                # Point lookup only needs the canonical key. Unusable optional
+                # fields prevent eager hydration, but the entry is still served.
+                try:
+                    fields = _decode_key_fields(entry.get("key_fields"))
+                except Exception:
+                    fields = None
+                if not isinstance(fields, tuple) or str(fields) != key:
+                    if key not in self._hits and key not in self._missing:
+                        self._unpreloaded_hits.add(key)
+                    skipped += 1
+                    continue
                 entries.append((fields, hit))
                 # Warm the string-keyed memo too, so a lookup that does build a
                 # file_key (cold-miss path, load_from_file) also avoids the read.
-                self._hits[entry["key"]] = hit
+                self._unpreloaded_hits.discard(key)
+                self._hits[key] = hit
             except Exception:
                 skipped += 1
         return entries, total, skipped
@@ -704,6 +731,7 @@ class ManagedAutotuneCache:
     def clear_memo(self) -> None:
         """Forget memoized lookups (e.g. after AutoTuner.clear_cache)."""
         self._hits.clear()
+        self._unpreloaded_hits.clear()
         self._missing.clear()
 
     def __repr__(self) -> str:
@@ -886,6 +914,7 @@ def autotune_v2_reload() -> None:
         tuner._winner_partitions.clear()
         tuner._protocol_record_partitions.clear()
         tuner._protocol_cache_generation += 1
+        tuner._cache_epoch += 1
         tuner._profiling_cache_policies.clear()
         tuner._profiling_cache_selections.clear()
         tuner._profiling_cache_candidates.clear()
@@ -1128,6 +1157,11 @@ def autotune_v2(
                     "attached store remains active for serving outside it."
                 )
         local = tuner._v2_local
+        local.replay_frame_id = (
+            next(local.replay_frame_ids)
+            if replay_report is not None or strict_replay
+            else 0
+        )
         local.active = True
         local.store = store
         local.measure = measurement_policy
@@ -1137,6 +1171,7 @@ def autotune_v2(
         try:
             yield replay_report
         finally:
+            local.replay_frame_id = 0
             local.active = False
             local.store = None
             local.measure = None
