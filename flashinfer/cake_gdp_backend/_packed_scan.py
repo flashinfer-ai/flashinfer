@@ -14,7 +14,7 @@
 
 """Bounded, head-major GDP schedules for a 152-SM Blackwell device.
 
-The long-sequence programs are the regular V6 split, per-head (E2) and
+The long-sequence programs are the regular V6 split and
 state-correction (ZX) builds. Keep every table in *batch* coordinates, even
 when the prefix is handled separately: the device-side guard compares every
 offset at replay. All plan cache entries contain only host data.
@@ -45,20 +45,12 @@ def schedule(cu, h, total):
     if cu[:-1] != tuple(range(d + 1)):
         return None
     length = total - d
+    if h == 40 and (8192 <= length <= 32768 or total == 65536):
+        return "chain"
     if length not in (8192, 16384, 32768) and total != 65536:
         return None
-    # A single slow head can serialize a regular split. Prefer a native
-    # H40 correction route whenever the backend registers one for this batch.
-    if h == 40 and j._zx_match(array("i", cu).tobytes(), 4, h, _ARCH, total):
-        return None
     if h == 10:
-        if total == 65536:
-            return "per_head"
-        if length <= 16384:
-            return "fine"
-        return "routed"
-    if h == 40 and length == 8192:
-        return "chain"
+        return "fine" if length <= 16384 else "chain"
     if h == 20 and length <= 16384:
         return "routed"
     return "intervals"
@@ -138,203 +130,34 @@ def place(lengths, h, sm):
     )
 
 
-def dual_plan(h, t, sms, arch):
-    """Use the E2 program to choose between uniform and head-local cuts."""
+def correction(t, h):
+    """Pair a packed split with a two-role correction on the isolated tail.
 
-    if h == 10 and 65521 <= t <= 65536:
-        extent, lead, span, count, threshold = 3072, 216, 204, 15, 16
+    Reuse the registered long H40 layout when available. The standalone
+    schedule uses the same SM100 multi-item generator at the actual length,
+    including for tails with a partial last block. The class describes only
+    the long sequence. Prefix rows run separately, with a common batch guard.
+    """
+    data = array("i", (0, t)).tobytes()
+    native = j._zx_match(data, 4, h, _ARCH, t)
+    if native is not None:
+        _, cls = native
+        if j._zx_key(cls) != (2 | j.ZX_MI):
+            return None
     else:
-        raise ValueError("unsupported head count or length")
-    if (sms, arch) != (152, "sm_100a"):
-        raise ValueError("unsupported dual grid")
-    if 2 * ((3 * t + 127) // 128) != extent or lead + (count - 1) * span != extent:
-        raise ValueError("invalid recovery extent")
-    p = place((t,), h, sms)
-    plain = j.v6_launch_of_plan(arch, j.V6Plan(p.rows, True, p.grid, p.offsets), (0, t))
-    guard = array("i", plain.words)[4 * len(p.rows) + len(p.offsets) :].tolist()
-    if guard != [1, 0, t] or plain.flags or j.E2_PROBE_HEAD != 4:
-        raise RuntimeError("changed split table ABI")
-    # The first contributor reads the true seed and needs no recovery.
-    # The first continuation always accepts the near-start boundary.
-    # Later continuations can merge when the gate history is insufficient.
-    # Matching each slow item to a block of its own fast head minimizes
-    # double work in calls with mixed per-head decay.
-    slow = [
-        (0, i, cut, span if cut else lead)
-        for cut in [0, *range(lead, extent, span)]
-        for i in range(h)
-    ]
-    choices = [[] for _ in range(h)]
-    width = p.spans[0]
-    for block in range(p.grid):
-        lo = block * width
-        hi = min(lo + width, h * extent)
-        i = (lo + hi - 1) // (2 * extent)
-        other = max(0, i * extent - lo) + max(0, hi - (i + 1) * extent)
-        choices[i].append((other, block))
-    if min(map(len, choices)) < count:
-        raise ValueError("slow grid does not fit")
-    slots = [sorted(choices[i])[n][1] for n in range(count) for i in range(h)]
-    # The no-probe table has the guard, switch width, then four zeroes.
-    # Construct it explicitly to avoid an upstream whole-grid vote.
-    jobs = [
-        [
-            (s, i | (j.E2_KIND_FAST << j.E2_KIND_SHIFT), cut, w)
-            for s, i, cut, w in p.rows[a:b]
-        ]
-        for a, b in zip(p.offsets, p.offsets[1:], strict=False)
-    ]
-    tag = (j.E2_KIND_SLOW << j.E2_KIND_SHIFT) | (lead << j.E2_LEAD_SHIFT)
-    for slot, (s, i, cut, w) in zip(slots, slow, strict=True):
-        jobs[slot].append((s, i | tag, cut, w))
-    offsets = [0]
-    rows = []
-    for group in jobs:
-        rows.extend(group)
-        offsets.append(len(rows))
-    words = array(
-        "i",
-        [n for row in rows for n in row] + offsets + guard + [threshold, 0, 0, 0, 0],
-    ).tobytes()
-    if len(slow) != len(slots) or len(set(slots)) != len(slots):
-        raise RuntimeError("invalid slow assignment")
-    name = j._E2_ALT_PROGRAMS[arch]
-    if name != "cake_gdp_6c898d140623c154a030" or p.grid > sms:
-        raise RuntimeError("wrong split consumer")
-    return plain._replace(name=name, num_items=len(rows), words=words)
-
-
-def distribute(rows, order, leaders, grid, tiles):
-    """Schedule correction pairs by producer release and actual CTA availability."""
-    # Pilot timing estimates in microseconds. These rank work at plan
-    # construction only. The consumer enforces the real dependencies.
-    free = [0.0] * grid
-    ready = {}
-    for h, indices in enumerate(order):
-        latency = []
-        for p, i in enumerate(indices):
-            n = rows[i][3]
-            cost = 6.0 + n * 4.86 if not p else 21.4 + n * 10.06
-            latency.append(cost)
-        # Double CTAs produce their first segment before their second segment.
-        for p, i in enumerate(indices):
-            if i >= grid:
-                latency[p] += 21.4 + 10.06 * rows[i - grid][3]
-            elif i + grid < len(rows):
-                latency[p] += 0.45 * (21.4 + 10.06 * rows[i + grid][3])
-            free[i % grid] = max(free[i % grid], latency[p])
-        x = max(latency[:2]) + 1.5
-        for p in range(1, len(indices)):
-            if p + 1 < len(indices):
-                x = max(x, latency[p + 1])
-            ready[h, p] = x + 1.5
-            x += 2.2
-        for idx in indices:
-            if leaders[idx % grid] >= 0:
-                free[idx % grid] = max(free[idx % grid], x + 1.0)
-    assigned = [[] for _ in free]
-
-    def key(tile):
-        w = tile[0]
-        h, p = w >> 21, (w >> 12) & 255
-        return ready[h, p], p, h, w & 4095
-
-    groups = []
-    for tile in sorted(tiles, key=key):
-        if groups and len(groups[-1]) < 2 and key(tile)[:3] == key(groups[-1][0])[:3]:
-            groups[-1].append(tile)
-        else:
-            groups.append([tile])
-    for batch in groups:
-        tile = batch[0]
-        release, _, h, _ = key(tile)
-        c = min(
-            range(grid),
-            key=lambda i: (
-                max(release, free[i]),
-                len(assigned[i]),
-                free[i],
-                (i - h) % grid,
-            ),
-        )
-        free[c] = max(release, free[c]) + 2.2 * len(batch)
-        assigned[c].extend(batch)
-    offsets = [0]
-    result = []
-    for group in assigned:
-        result.extend(x for tile in group for x in tile)
-        offsets.append(offsets[-1] + len(group))
-    return result + offsets
-
-
-def _chain_table(t, h, rows, seqs, leaders, ns, name):
-    grid = len(leaders)
-    cap = max(len(x) for x in seqs)
-    tcap = 3 * max(rows[i][3] for ids in seqs for i in ids[1:])
-    tiles = []
-    for head, ids in enumerate(seqs):
-        end = 0
-        for p, i in enumerate(ids):
-            _, kind, start, n = rows[i]
-            if start != end or (kind & 65535) != head or n < 4:
-                raise ValueError("noncontiguous chain")
-            if p:
-                for b in range(0, n, 2):
-                    nb = min(2, n - b)
-                    tag = (head << 21) | ((nb - 1) << 20) | (p << 12) | b
-                    tiles.append(
-                        (tag, i * tcap + b, 64 * (start + b), ((nb * 64) << 8) | head)
-                    )
-            end += n
-        if end * 64 != t:
-            raise ValueError("incomplete chain")
-    words = [x for row in rows for x in row] + [1, 0, t, h, ns, len(tiles), cap]
-    for ids in seqs:
-        words.extend((ids[0], ids[1], len(ids)))
-    words.extend(distribute(rows, seqs, leaders, grid, tiles))
-    words.extend(leaders)
-    for ids in seqs:
-        words.extend(ids[1:] + [0] * (cap + 1 - len(ids)))
-    zx = j._zx_result(
-        name, h, 0, grid, len(rows), tcap, cap, array("i", words).tobytes()
-    )
-    return zx._replace(q_end=t, bound=j.ZX_PROBE_BOUND)
-
-
-def dense40():
-    """Pack four extra segment pairs per group of five heads on the two-role ZX build."""
-    t = 8192
-    name = j._ZX_PROGRAMS["sm_100a"][2 | j.ZX_MI]
-    if name != "cake_gdp_23c5a451c4db0d5dddff":
-        raise ValueError("unsupported multi-item program")
-    rows: list = [None] * 184
-    leaders = [-1] * 152
-    seqs = []
-    for h in range(40):
-        group, local = divmod(h, 5)
-        base = 4 * group
-        z = 72 + 2 * h
-        ids = [32 + h, z, z + 1]
-        leaders[z] = h << 8
-        leaders[z + 1] = (h << 8) | 1
-        # A group has 90 remaining blocks. Four CTAs do two items
-        # apiece, in order. Each interior head owns one first-pass
-        # and one second-pass item, for a maximum of five segments.
-        spans = [58, 26, 26]
-        if local < 4:
-            ids.append(base + local)
-            spans.append((18, 14, 10, 6)[local])
-        if local:
-            ids.append(152 + base + local - 1)
-            spans.append((4, 8, 12, 18)[local - 1])
-        seqs.append(ids)
-        start = 0
-        for p, (i, n) in enumerate(zip(ids, spans, strict=True)):
-            if rows[i] is not None:
-                raise ValueError("duplicate segment")
-            rows[i] = (0, h | (j.ZX_ZI_BIT if p else j.ZX_S0_BIT), start, n)
-            start += n
-    return _chain_table(t, 40, rows, seqs, leaders, 2, name)
+        # Two chain roles per head, two adjacent correction tiles per job.
+        cls = (h, t, t, 0, 0, 2, 1000, 1500, j._SG, 2200, 2200, j.ZX_MI | 2)
+    zx = j.zx_launch(_ARCH, h, _SMS, 0, data, 4, t, cls)
+    if zx is None or zx.name != "cake_gdp_23c5a451c4db0d5dddff":
+        return None
+    if max(zx.cws_bytes, zx.tws_bytes) >= 2**31 or zx.grid > _SMS:
+        return None
+    # The packed cuts tolerate longer recovery than the ordinary split.
+    # Switch by the time the 256-chunk recovery limit would serialize a
+    # head. Probe units are log2(decay) summed over 64 tokens in Q16.
+    factor = 12 if h == 10 else 5
+    bound = min(-11200, j._ZX_THR_Q * 64 * factor // t)
+    return zx._replace(bound=bound)
 
 
 def intervals(t):
@@ -428,19 +251,14 @@ def _rebase_chain(zx, cu, h):
 
 
 @lru_cache(maxsize=128)
-def plan(cu, h, kind):
+def plan(cu, h, kind, route_words):
     """Return (long launch, number of singletons, optional finer item table)."""
     d = 0 if kind == "pair" else len(cu) - 2
     t = cu[-1] - d
     base = cu if kind == "pair" else (0, t)
     lengths = tuple(b - a for a, b in zip(base, base[1:], strict=False))
-    if kind == "per_head":
-        fast = dual_plan(h, t, _SMS, _ARCH)
-    else:
-        p = place(lengths, h, _SMS)
-        fast = j.v6_launch_of_plan(
-            _ARCH, j.V6Plan(p.rows, True, p.grid, p.offsets), base
-        )
+    p = place(lengths, h, _SMS)
+    fast = j.v6_launch_of_plan(_ARCH, j.V6Plan(p.rows, True, p.grid, p.offsets), base)
     if kind == "pair":
         return fast, 0, None
     alt = None
@@ -448,10 +266,14 @@ def plan(cu, h, kind):
         fast, fine = templates(t, fast)
         alt = _rebase_split(fine, cu).words
     fast = _rebase_split(fast, cu)
-    if kind in ("intervals", "per_head"):
+    if kind == "intervals":
         return fast, d, None
     if kind == "chain":
-        zx = dense40()
+        zx = correction(t, h)
+        if h == 10:
+            # The single-block probe uses just the uniform table on long
+            # calls. Share the original words with its fine-table input.
+            alt = fast.words
     else:
         zx = j.prefill_v6_launch(
             base,
@@ -464,8 +286,8 @@ def plan(cu, h, kind):
             pool=False,
             hybrid=True,
         ).zx
-        if zx is None:
-            return None
+    if zx is None:
+        return None
     zx = _rebase_chain(zx, cu, h)
     # Match the normal launcher's alignment and keep its two tables in one upload.
     align = 4 * j.ZX_TABLE_ALIGN_WORDS
@@ -473,7 +295,7 @@ def plan(cu, h, kind):
     zx = zx._replace(
         joint=padded + fast.words,
         at=len(padded) // 4,
-        ident=("packed", kind, h, cu, zx.name, zx.bound),
+        ident=("packed", kind, h, cu, zx.name, zx.bound, route_words),
     )
     if alt is None:
         fast = fast._replace(name=j._ZX_C_PROGRAMS[fast.name])

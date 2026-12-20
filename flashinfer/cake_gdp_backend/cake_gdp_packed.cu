@@ -33,6 +33,7 @@ __device__ __forceinline__ int at(int t, int region) {
   if (t == 8192) return region == 0 ? 256 : 5248;
   return region == 0 ? 768 : region == 1 ? 6208 : 11648;
 }
+template <bool Long>
 __global__ void __launch_bounds__(N)
     classify(const float* __restrict__ g, const float* __restrict__ beta, int t, int bound,
              const int* __restrict__ safe, const int* __restrict__ fine, int* __restrict__ dst,
@@ -44,17 +45,18 @@ __global__ void __launch_bounds__(N)
   int start = at(t, w / 2) + 64 * (w & 1);
   if (t == 8192 && w >= 4) start = (t - 64) * (w == 4 ? 1 : 6) / 7;
   if (w >= 6) start = (w == 6 ? 0 : t - 64);
+  if constexpr (Long) start = (t - 64) * w / (W - 1);
   int base = start * H + rem;
-  auto a0 = id < words ? safe[id] : 0, b0 = id < words ? fine[id] : 0;
-  auto a1 = id + N < words ? safe[id + N] : 0, b1 = id + N < words ? fine[id + N] : 0;
+  auto a0 = id < words ? safe[id] : 0, b0 = !Long && id < words ? fine[id] : 0;
+  auto a1 = id + N < words ? safe[id + N] : 0, b1 = !Long && id + N < words ? fine[id + N] : 0;
   // Keep the established boundaries when sampled updates are silent.
   // Each warp reads contiguous weights, with no reduction across heads.
-  bool silent = beta[3 * start * H + rem] <= 0.0f;
+  bool silent = !Long && beta[3 * start * H + rem] <= 0.0f;
   int v = 0;
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
     float x = g[base + j * 80], l;
-    if (w >= 6 || (t == 8192 && w >= 4))
+    if (Long || w >= 6 || (t == 8192 && w >= 4))
       l = log2f(x + 1.e-10f);
     else
       asm("lg2.approx.ftz.f32 %0, %1;" : "=f"(l) : "f"(x + 1.e-10f));
@@ -62,7 +64,7 @@ __global__ void __launch_bounds__(N)
   }
   // One sentinel dominates seven worst-case log sums (56 * log2(1e-10)).
   // Eight sentinels fit int32. Clamp before summing neighboring windows.
-  vote[id] = v > -1024 ? (1 << 27) : v;
+  vote[id] = !Long && v > -1024 ? (1 << 27) : v;
   int inactive = (__syncthreads_or(silent) != 0);
   if (id < 80) {
     int pos = (id / 10) * 80 + (id % 10), sum = 0;
@@ -73,22 +75,32 @@ __global__ void __launch_bounds__(N)
   __syncthreads();
   int flags_local = 0;
   if (id < H) {
-    int accept = 1, weak = inactive;
+    if constexpr (Long) {
+      // A slow region can serialize a head before the whole sequence is
+      // slow. Require three consecutive windows on the same head.
+      unsigned mask = 0;
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
-      int a = scores[id + r * 20], b = scores[id + r * 20 + 10];
-      // The eligible votes are a subset of the old uniform probe.
-      // A certificate alone must never displace a previously exact call.
-      if (r == 3 || (t == 8192 && r == 2)) {
-        accept &= (max(a, b) <= bound);
-        // Require stronger evidence before moving a boundary.
-        // 20 bits per sampled 128 tokens correspond to 80 bits
-        // over the shortest 512-token lead for stationary gates.
-        weak |= (a + b > -20 * 65536);
+      for (int r = 0; r < W; ++r) mask |= static_cast<unsigned>(scores[id + r * H] > bound) << r;
+      flags_local = 1 | ((mask & (mask >> 1) & (mask >> 2)) ? 2 : 0);
+    } else {
+      int accept = 1, weak = inactive;
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        int a = scores[id + r * 20], b = scores[id + r * 20 + 10];
+        // The eligible votes are a subset of the old uniform probe.
+        // A certificate alone must never displace a previously exact call.
+        if (r == 3 || (t == 8192 && r == 2)) {
+          accept &= (max(a, b) <= bound);
+          // Require stronger evidence before moving a boundary.
+          // 20 bits per sampled 128 tokens correspond to 80 bits
+          // over the shortest 512-token lead for stationary gates.
+          weak |= (a + b > -20 * 65536);
+        }
+        if (r < 2 || (r == 2 && t == 16384))
+          weak |= (a + b > -16 * 65536 || max(a, b) > -6 * 65536);
       }
-      if (r < 2 || (r == 2 && t == 16384)) weak |= (a + b > -16 * 65536 || max(a, b) > -6 * 65536);
+      flags_local = weak | ((!accept) << 1);
     }
-    flags_local = weak | ((!accept) << 1);
   }
   // __syncthreads_count counts predicates, so use an explicit warp OR.
   __shared__ int decision;
@@ -229,10 +241,14 @@ void Probe(int64_t g, int64_t beta, int64_t t, int64_t bound, int64_t safe, int6
            int64_t dst, int64_t words, int64_t first, int64_t count, int64_t mode, int64_t flags,
            int64_t nflags, int64_t device, int64_t stream) {
   TVM_FFI_ICHECK(g && beta && safe && fine && dst && mode && flags);
-  TVM_FFI_ICHECK((t == 8192 || t == 16384) && words <= N * 2 && first > 0 && count == 151 &&
-                 first + count + 3 <= words && first + count + 18 >= words && nflags >= 0);
+  const bool long_tail = t == 32768 || (t >= 65521 && t <= 65536);
+  TVM_FFI_ICHECK(
+      (long_tail ? (count == 152 && safe == fine) : ((t == 8192 || t == 16384) && count == 151)) &&
+      words <= N * 2 && first > 0 && first + count + 3 <= words && first + count + 18 >= words &&
+      nflags >= 0);
   tvm::ffi::CUDADeviceGuard guard(static_cast<int>(device));
-  classify<<<1, N, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+  auto kernel = long_tail ? classify<true> : classify<false>;
+  kernel<<<1, N, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const float*>(g), reinterpret_cast<const float*>(beta), t, bound,
       reinterpret_cast<const int*>(safe), reinterpret_cast<const int*>(fine),
       reinterpret_cast<int*>(dst), words, first, first + count, reinterpret_cast<int*>(mode),

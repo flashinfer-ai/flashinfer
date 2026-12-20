@@ -1645,7 +1645,10 @@ def cake_chunk_gated_delta_product(
             offsets = tuple(cu_seqlens_cpu.tolist())
             kind = _packed_scan.schedule(offsets, H, T)
             if kind is not None:
-                packed = _packed_scan.plan(offsets, H, kind)
+                # set_zx_route can replace the registered classes at runtime.
+                packed = _packed_scan.plan(
+                    offsets, H, kind, _loader._ZX_ROUTE_WORDS.get(arch)
+                )
         # Fork at the last dependency of the one-token rows. Submit the
         # latency-critical long scan first and join before returning buffers.
         ready = None
@@ -3022,16 +3025,20 @@ def _run_blackwell_v6(
             # The one-block probe publishes one of two split tables or an
             # empty CSR and the exact-chain mode. Both consumers use ordinary
             # stream order here, without a programmatic dependency.
-            fine_items = _item_table(
-                None, device, key=finer, stream=stream, capturing=capturing
-            )
+            safe_ptr = items.data_ptr() + 4 * zx.at
+            fine_ptr = safe_ptr
+            if finer is not launch.words:
+                fine_items = _item_table(
+                    None, device, key=finer, stream=stream, capturing=capturing
+                )
+                fine_ptr = fine_items.data_ptr()
             _packed_scan.module().probe(
                 gate[zx.q_start :].data_ptr(),
                 beta_in[3 * zx.q_start :].data_ptr(),
                 zx.q_end - zx.q_start,
                 zx.bound,
-                items.data_ptr() + 4 * zx.at,
-                fine_items.data_ptr(),
+                safe_ptr,
+                fine_ptr,
                 bufs.ctab_ptr,
                 ncw,
                 4 * launch.num_items,

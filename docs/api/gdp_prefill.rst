@@ -33,16 +33,23 @@ explicit gates and beta, int32 device offsets and their CPU copy. It covers
 10, 20, 40 or 80 heads with up to 15 one-token sequences followed by 8192,
 16384 or 32768 tokens or a tail filling the batch to 65536 tokens. Two long
 sequences of 36864 and 28672 tokens are supported for 10 and 20 heads.
-Checkpointed calls and other layouts use the existing planners. A native
-40-head decay-aware correction route takes precedence when available for
-the batch.
+For 40 heads, intermediate tail lengths from 8192 to 32768 are also
+supported. Checkpointed calls and other layouts use the existing planners.
 
-Gate values are read on every replay. Changing sequence lengths requires
-recapture as usual. The correction tables can increase memory use. For
-example the 40-head, 8192-token route uses about 472 MiB of tile and state
-workspace per live captured call, even when the gates select the split
-program. Eager calls reuse workspace on their stream. Benchmark the intended
-batch and decay distribution before enabling this option.
+The packed split shares work across neighboring heads. A GPU probe reads
+the current gates on every replay. For 40 heads and for long 10-head scans
+(32768 tokens or a batch filled to 65536), three consecutive slow samples
+on any one head select state correction for the long sequence. This limits
+repeated work when a head retains state across multiple split boundaries.
+The planner reuses a matching native correction layout when available.
+Changing sequence lengths requires recapture as usual.
+
+Both branches reserve workspace even when the probe selects the split.
+For 40 heads, correction alone needs about 472 MiB at 8192 tokens,
+938 MiB at 16384, up to 1.83 GiB at 32768 and 3.58 GiB at 65536 per live
+captured call. For 10 heads at 65536 it needs about 933 MiB. Eager calls
+reuse workspace on their stream. Check available memory and benchmark
+the intended batch and decay distribution before enabling this option.
 
 .. currentmodule:: flashinfer.gdp_prefill
 

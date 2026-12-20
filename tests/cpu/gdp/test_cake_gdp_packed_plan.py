@@ -29,16 +29,11 @@ def test_packed_plans(heads):
     for length, d in product((8192, 16384, 32768, 65536), (0, 1, 4, 8, 15)):
         cu = (*range(d + 1), min(65536, length + d))
         kind = scan.schedule(cu, heads, cu[-1])
-        if heads == 40 and scan.j._zx_match(
-            array("i", cu).tobytes(), 4, heads, "sm_100a", cu[-1]
-        ):
-            assert kind is None
-            continue
         assert kind is not None
-        result = scan.plan(cu, heads, kind)
+        result = scan.plan(cu, heads, kind, scan.j._ZX_ROUTE_WORDS.get("sm_100a"))
         if result is None:
             # A build without the routed programs uses the regular planner.
-            assert kind in ("routed", "fine")
+            assert kind in ("routed", "fine", "chain")
             continue
         launch, prefix, fine = result
         assert prefix == d and 0 < launch.grid <= 152
@@ -70,14 +65,68 @@ def test_packed_plans(heads):
                 assert 0 <= w[i + 1] < zx.num_items * zx.tcap
 
 
-def test_native_h40_correction_takes_precedence(monkeypatch):
-    routes = {(40, 0): ((40, 8192, 32768, 0, 0),)}
-    monkeypatch.setitem(scan.j._ZX_BY_KEY, "sm_100a", routes)
-    for t in (8192, 16384, 32768):
-        assert scan.schedule((0, t), 40, t) is None
-    assert scan.schedule((0, 1, 8193), 40, 8193) == "chain"
-    assert scan.schedule((0, 65536), 40, 65536) == "intervals"
-    assert scan.schedule((0, 8192), 10, 8192) == "fine"
+@pytest.mark.parametrize("heads", [10, 40])
+def test_correction_tiles_cover_exact_tail(heads):
+    for length, d in product(
+        (32768, 65536)
+        if heads == 10
+        else (8192, 10241, 14337, 16384, 22528, 32768, 65536),
+        (0, 1, 15),
+    ):
+        cu = (*range(d + 1), min(d + length, 65536))
+        kind = scan.schedule(cu, heads, cu[-1])
+        assert kind == "chain"
+        launch, prefix, fine = scan.plan(
+            cu, heads, kind, scan.j._ZX_ROUTE_WORDS.get("sm_100a")
+        )
+        assert prefix == d
+        assert fine is (launch.words if heads == 10 else None)
+        assert not launch.flags and launch.num_items < 280
+        z = launch.zx
+        assert z is not None and max(z.cws_bytes, z.tws_bytes) < 2**31
+        words = array("i", z.words)
+        meta = 4 * z.num_items + 1 + len(cu)
+        assert list(words[meta : meta + 2]) == [heads, 2]
+        tiles = meta + 4 + 3 * heads
+        spans = [[] for _ in range(heads)]
+        for i in range(tiles, tiles + 4 * words[meta + 2], 4):
+            _, slot, start, desc = words[i : i + 4]
+            h = desc & 255
+            count = desc >> 8
+            assert (
+                1 <= count <= 128 and slot + (count + 63) // 64 <= z.num_items * z.tcap
+            )
+            spans[h].append((start, start + count))
+        for h, blocks in enumerate(spans):
+            seed = words[meta + 4 + 3 * h]
+            at = d + 64 * words[4 * seed + 3]
+            for start, end in sorted(blocks):
+                assert start == at
+                at = end
+            assert at == cu[-1]
+
+
+def test_registered_correction_is_reused(monkeypatch):
+    cls = (
+        40,
+        8192,
+        32768,
+        0,
+        0,
+        2,
+        1000,
+        500,
+        scan.j._SG,
+        2200,
+        2200,
+        2 | scan.j.ZX_MI,
+    )
+    monkeypatch.setitem(scan.j._ZX_BY_KEY, "sm_100a", {(40, 0): (cls,)})
+    t = 13312
+    native = scan.j.zx_launch(
+        "sm_100a", 40, 152, 0, array("i", (0, t)).tobytes(), 4, t, cls
+    )
+    assert scan.correction(t, 40).words == native.words
 
 
 def test_intervals_cover_heads_and_seed_first():

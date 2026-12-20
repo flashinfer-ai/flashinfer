@@ -46,7 +46,12 @@ def enabled(monkeypatch):
         (10, [1] * 4 + [65532]),
         (20, [1] * 4 + [8192]),
         (20, [36864, 28672]),
+        (40, [8192]),
         (40, [1, 8192]),
+        (40, [10241]),
+        (40, [1, 16384]),
+        (40, [32768]),
+        (40, [1] * 15 + [65521]),
         (40, [1] * 15 + [8192]),
         (80, [1] * 4 + [16384]),
     ],
@@ -108,3 +113,38 @@ def test_scan_fallback(monkeypatch, enabled):
         state_indices=torch.arange(2, device="cuda", dtype=torch.int32),
         output_state=torch.empty_like(inputs["initial_state"]),
     )
+
+
+@pytest.mark.parametrize(
+    "heads,t,need", [(10, 32768, 3), (10, 65535, 3), (40, 16384, 3), (40, 65535, 3)]
+)
+def test_chain_probe_replay(heads, t, need, enabled, monkeypatch):
+    """Observe the decision and the consumer offsets inside the same graph."""
+    inputs = bw._inputs([1, t], heads, [1, 1], seed=43)
+    cu = (0, 1, t + 1)
+    launch, _, _ = scan.plan(cu, heads, "chain", scan.j._ZX_ROUTE_WORDS.get("sm_100a"))
+    out, state = bw._call(inputs, "cake")
+    buffers = []
+    allocate = cake._zx_buffers
+
+    def retain(*args, **kwargs):
+        buf = allocate(*args, **kwargs)
+        buffers.append(buf)
+        return buf
+
+    monkeypatch.setattr(cake, "_zx_buffers", retain)
+    graph = torch.cuda.CUDAGraph()
+    torch.cuda.synchronize()
+    with torch.cuda.graph(graph):
+        bw._call(inputs, "cake", output=out, output_state=state)
+    (buf,) = buffers
+    mode = (buf.mode - buf.route.data_ptr()) // 4
+    end = 4 * launch.num_items + launch.grid
+    for count in (need - 1, need, 0, 8):
+        inputs["g"].fill_(0.75)
+        inputs["g"][1 : 1 + t * count // 8, -1] = 0.9999
+        graph.replay()
+        exact = count >= need
+        assert buf.route[mode].item() == int(exact)
+        assert buf.ctab[end].item() == (0 if exact else launch.num_items)
+        assert out.isfinite().all() and state.isfinite().all()
