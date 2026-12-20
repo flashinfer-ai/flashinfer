@@ -21,8 +21,11 @@
 #include <cutlass/numeric_conversion.h>
 #include <cutlass/numeric_types.h>
 
+#include <cstdint>
+
 #include "../../fastdiv.cuh"
 #include "../../math.cuh"
+#include "cute/arch/copy_sm80.hpp"
 #include "cute/tensor.hpp"
 #include "cutlass/gemm/collective/collective_builder.hpp"
 #include "cutlass/pipeline/pipeline.hpp"
@@ -80,7 +83,42 @@ struct SparseCollectiveMainloop {
   using LayoutLseT = cute::Layout<ShapeLseT, StrideLseT>;
 
   static constexpr bool USE_TMA_LOAD_KV = false;
+  static constexpr bool CAN_UNIFORM_PAGED_16 =
+      (sizeof(DTypeKV) == 2) && !MULTIITEMSCORING && (CTA_KV % 16 == 0) &&
+      (HEAD_DIM_QK == 64 || HEAD_DIM_QK == 128 || HEAD_DIM_QK == 256);
   static constexpr int NUM_MMA_THREADS = size(typename Ktraits::TiledMmaQK{});
+
+  template <typename TiledCopy, int CTA_KV_T, int HEAD_DIM_T, int ALIGN_T>
+  CUTE_HOST_DEVICE static constexpr bool verify_uniform_paged16_copy_layout() {
+    constexpr int threads_per_row = HEAD_DIM_T / ALIGN_T;
+    constexpr int kv_stride = NUM_COPY_THREADS / threads_per_row;
+    constexpr int num_iters = CTA_KV_T / kv_stride;
+    auto id_layout =
+        cute::make_layout(cute::make_shape(cute::Int<CTA_KV_T>{}, cute::Int<HEAD_DIM_T>{}),
+                          cute::make_stride(cute::Int<HEAD_DIM_T>{}, cute::_1{}));
+    auto tv = TiledCopy::tidfrg_D(id_layout);
+    if (cute::size<0>(tv) != NUM_COPY_THREADS || cute::size<1>(tv) != ALIGN_T ||
+        cute::size<2, 0>(tv) != num_iters || cute::size<2, 1>(tv) != 1) {
+      return false;
+    }
+    for (int tid = 0; tid < NUM_COPY_THREADS; ++tid) {
+      int const row0 = tid / threads_per_row;
+      int const col0 = (tid % threads_per_row) * ALIGN_T;
+      for (int iter = 0; iter < num_iters; ++iter) {
+        int const base = (row0 + iter * kv_stride) * HEAD_DIM_T + col0;
+        if (int(tv(tid, 0, cute::make_coord(iter, cute::_0{}))) != base ||
+            int(tv(tid, ALIGN_T - 1, cute::make_coord(iter, cute::_0{}))) != base + (ALIGN_T - 1)) {
+          return false;
+        }
+      }
+    }
+    for (int v = 0; v < ALIGN_T; ++v) {
+      if (int(tv(0, v, cute::make_coord(0, cute::_0{}))) != v) {
+        return false;
+      }
+    }
+    return true;
+  }
   // Verify NUM_PRODUCER_THREADS matches NUM_COPY_THREADS for sparse loading
   static_assert(Ktraits::NUM_PRODUCER_THREADS == NUM_COPY_THREADS,
                 "NUM_PRODUCER_THREADS must equal NUM_COPY_THREADS for sparse/paged KV loading");
@@ -204,16 +242,204 @@ struct SparseCollectiveMainloop {
     DTypeKV* K_ptr_base = mainloop_params.K_ptr + kv_head_idx * stride<2>(mainloop_params.layout_K);
     DTypeKV* V_ptr_base = mainloop_params.V_ptr + kv_head_idx * stride<2>(mainloop_params.layout_V);
     IdType const* kv_indices_ptr = mainloop_params.kv_indices + kv_indptr;
-    // Use the page stride (stride between pages) and stride within page
+    // Host-side dispatch enforces k_page_stride == v_page_stride and k_stride_n == v_stride_n.
     int64_t k_page_stride = mainloop_params.k_page_stride;
-    int64_t v_page_stride = mainloop_params.v_page_stride;
     int64_t k_stride_n =
         stride<0>(mainloop_params.layout_K);  // Stride within page (between tokens)
-    int64_t v_stride_n = stride<0>(mainloop_params.layout_V);
 
-    // Create dummy tensors for partitioning with contiguous column-major layout
-    // NOTE: We use a virtual contiguous layout for correct partitioning,
-    // actual addressing uses page table lookup
+    GmemTiledCopyK gmem_tiled_copy_k;
+    GmemTiledCopyV gmem_tiled_copy_v;
+    auto gmem_thr_copy_k = gmem_tiled_copy_k.get_slice(thread_idx);
+    auto gmem_thr_copy_v = gmem_tiled_copy_v.get_slice(thread_idx);
+
+    Tensor tKsK = gmem_thr_copy_k.partition_D(sK);  // (CPY, CPY_KV, CPY_D, PIPE)
+    Tensor tVsV = gmem_thr_copy_v.partition_D(sV);  // (CPY, CPY_KV, CPY_D, PIPE)
+
+    // Group organization based on partition strategy
+    constexpr int THREADS_PER_GROUP = HEAD_DIM_QK / AlignmentKV;  // e.g., 128/8 = 16
+    constexpr int NUM_GROUPS = NUM_COPY_THREADS / THREADS_PER_GROUP;
+    constexpr int KV_STRIDE = NUM_GROUPS;                // e.g., 128/16 = 8
+    constexpr int NUM_KV_PER_ITER = CTA_KV / KV_STRIDE;  // e.g., 128/8 = 16
+    constexpr int NUM_ITERS_PER_GROUP = NUM_KV_PER_ITER;
+    static_assert(NUM_ITERS_PER_GROUP <= THREADS_PER_GROUP && THREADS_PER_GROUP <= 32 &&
+                  32 % THREADS_PER_GROUP == 0);
+
+    int group_id = thread_idx / THREADS_PER_GROUP;
+    int thread_in_group = thread_idx % THREADS_PER_GROUP;
+
+    // Fast path for 16-bit paged KV when page_size is a multiple of 16:
+    // every 16-row chunk lies within a single page, so only the first NUM_CHUNKS lanes
+    // of each warp prefetch one chunk offset per tile before producer_acquire (2 regs/thread)
+    // and broadcast it via constant-lane __shfl_sync across all WAVES_PER_CHUNK rows.
+    if constexpr (CAN_UNIFORM_PAGED_16) {
+      uint32_t const page_size_val = static_cast<uint32_t>(mainloop_params.page_size);
+      if (page_size_val >= 16u && (page_size_val & 15u) == 0u) {
+        constexpr int CHUNK_ROWS = 16;
+        constexpr int WAVES_PER_CHUNK = CHUNK_ROWS / KV_STRIDE;
+        constexpr int NUM_CHUNKS = CTA_KV / CHUNK_ROWS;
+        static_assert(CHUNK_ROWS % KV_STRIDE == 0);
+        static_assert(NUM_CHUNKS <= 32);
+        static_assert(
+            verify_uniform_paged16_copy_layout<GmemTiledCopyK, CTA_KV, HEAD_DIM_QK, AlignmentKV>());
+        static_assert(
+            verify_uniform_paged16_copy_layout<GmemTiledCopyV, CTA_KV, HEAD_DIM_VO, AlignmentKV>());
+
+        using Vec = AlignmentTypeKV;
+        int64_t const kv_len_val = kv_len;
+        int const lane_id = thread_idx & 31;
+        int const row_in_wave = group_id;
+        int const d_idx = thread_in_group * AlignmentKV;
+        DTypeKV const* K_thr_base = K_ptr_base + row_in_wave * k_stride_n + d_idx;
+        DTypeKV const* V_thr_base = V_ptr_base + row_in_wave * k_stride_n + d_idx;
+        int64_t const k_wave_stride = static_cast<int64_t>(KV_STRIDE) * k_stride_n;
+
+        int64_t cur_chunk_off = 0;
+        int64_t next_chunk_off = 0;
+        bool const is_ps16 = (page_size_val == 16u);
+
+        auto prefetch_chunk_offset = [&](int tile_idx, bool use_predicate) -> int64_t {
+          if (lane_id < NUM_CHUNKS) {
+            int64_t const chunk_kv = static_cast<int64_t>(tile_idx) * CTA_KV + lane_id * CHUNK_ROWS;
+            if (!use_predicate || chunk_kv < kv_len_val) {
+              if (is_ps16) {
+                IdType const page_idx =
+                    __ldg(kv_indices_ptr + static_cast<int64_t>(tile_idx) * NUM_CHUNKS + lane_id);
+                return static_cast<int64_t>(page_idx) * k_page_stride;
+              } else {
+                uint32_t page_iter, row_in_page;
+                mainloop_params.page_size.divmod(static_cast<uint32_t>(chunk_kv), page_iter,
+                                                 row_in_page);
+                IdType const page_idx = __ldg(kv_indices_ptr + page_iter);
+                return static_cast<int64_t>(page_idx) * k_page_stride +
+                       static_cast<int64_t>(row_in_page) * k_stride_n;
+              }
+            }
+          }
+          return 0;
+        };
+
+        auto issue_full_tile = [&](auto&& tXsX, DTypeKV const* thr_base, int stage_idx,
+                                   int64_t chunk_off) {
+          auto dst = recast<Vec>(flatten(tXsX(_, _, _, stage_idx)));
+#pragma unroll
+          for (int c = 0; c < NUM_CHUNKS; ++c) {
+            int64_t const off = __shfl_sync(0xffffffffu, chunk_off, c);
+            DTypeKV const* wave_ptr = thr_base + off;
+#pragma unroll
+            for (int w = 0; w < WAVES_PER_CHUNK; ++w) {
+              cute::SM80_CP_ASYNC_CACHEGLOBAL<Vec>::copy(*reinterpret_cast<Vec const*>(wave_ptr),
+                                                         dst(c * WAVES_PER_CHUNK + w));
+              if constexpr (WAVES_PER_CHUNK > 1) {
+                if (w + 1 < WAVES_PER_CHUNK) {
+                  wave_ptr += k_wave_stride;
+                }
+              }
+            }
+          }
+        };
+
+        auto issue_pred_tile = [&](auto&& tXsX, DTypeKV const* thr_base, DTypeKV const* safe_base,
+                                   int tile_idx, int stage_idx, int64_t chunk_off) {
+          auto dst = recast<Vec>(flatten(tXsX(_, _, _, stage_idx)));
+          int64_t const tile_kv_base = static_cast<int64_t>(tile_idx) * CTA_KV;
+#pragma unroll
+          for (int c = 0; c < NUM_CHUNKS; ++c) {
+            int64_t const off = __shfl_sync(0xffffffffu, chunk_off, c);
+            int64_t const chunk_kv = tile_kv_base + c * CHUNK_ROWS;
+            if (chunk_kv < kv_len_val) {
+              DTypeKV const* wave_ptr = thr_base + off;
+#pragma unroll
+              for (int w = 0; w < WAVES_PER_CHUNK; ++w) {
+                bool const valid = (chunk_kv + w * KV_STRIDE + row_in_wave) < kv_len_val;
+                cutlass::arch::cp_async_zfill<sizeof(Vec), cutlass::arch::CacheOperation::Global>(
+                    &dst(c * WAVES_PER_CHUNK + w), reinterpret_cast<Vec const*>(wave_ptr), valid);
+                if constexpr (WAVES_PER_CHUNK > 1) {
+                  if (w + 1 < WAVES_PER_CHUNK) {
+                    wave_ptr += k_wave_stride;
+                  }
+                }
+              }
+            } else {
+              Vec const* safe_ptr = reinterpret_cast<Vec const*>(safe_base);
+#pragma unroll
+              for (int w = 0; w < WAVES_PER_CHUNK; ++w) {
+                cutlass::arch::cp_async_zfill<sizeof(Vec), cutlass::arch::CacheOperation::Global>(
+                    &dst(c * WAVES_PER_CHUNK + w), safe_ptr, false);
+              }
+            }
+          }
+        };
+
+        // Load highest-index K tile (the only tile that can have OOB tail rows).
+        cur_chunk_off = prefetch_chunk_offset(kv_tile_idx, true);
+        pipeline_k.producer_acquire(smem_pipe_write_k);
+        issue_pred_tile(tKsK, K_thr_base, K_ptr_base, kv_tile_idx, smem_pipe_write_k.index(),
+                        cur_chunk_off);
+        pipeline_k.producer_commit(smem_pipe_write_k, cutlass::arch::cpasync_barrier_arrive);
+        ++smem_pipe_write_k;
+
+        // All producer threads sync on kQueryEmpty barrier before loading Q.
+        cutlass::arch::NamedBarrier::sync(NUM_MMA_THREADS + Ktraits::NUM_PRODUCER_THREADS,
+                                          static_cast<int>(NamedBarriers::kQueryEmpty));
+        QLoader::load(mainloop_params, shared_storage, block_coord);
+        shared_storage.barrier_O.wait((work_idx + 1) % 2);
+
+        if (kv_tile_idx == begin_kv_tile_idx) {
+          scheduler.prefetch_next_work(scheduler_params, work_tile_info);
+          pipeline_v.producer_acquire(smem_pipe_write_v);
+          issue_pred_tile(tVsV, V_thr_base, V_ptr_base, kv_tile_idx, smem_pipe_write_v.index(),
+                          cur_chunk_off);
+          pipeline_v.producer_commit(smem_pipe_write_v, cutlass::arch::cpasync_barrier_arrive);
+          ++smem_pipe_write_v;
+        } else {
+          // Prefetch and load second-highest K tile (guaranteed fully in-bounds).
+          next_chunk_off = prefetch_chunk_offset(kv_tile_idx - 1, false);
+          pipeline_k.producer_acquire(smem_pipe_write_k);
+          issue_full_tile(tKsK, K_thr_base, smem_pipe_write_k.index(), next_chunk_off);
+          pipeline_k.producer_commit(smem_pipe_write_k, cutlass::arch::cpasync_barrier_arrive);
+          ++smem_pipe_write_k;
+
+          // Load highest-index V tile (predicated, reusing cur_chunk_off).
+          pipeline_v.producer_acquire(smem_pipe_write_v);
+          issue_pred_tile(tVsV, V_thr_base, V_ptr_base, kv_tile_idx, smem_pipe_write_v.index(),
+                          cur_chunk_off);
+          pipeline_v.producer_commit(smem_pipe_write_v, cutlass::arch::cpasync_barrier_arrive);
+          ++smem_pipe_write_v;
+          --kv_tile_idx;
+          cur_chunk_off = next_chunk_off;
+
+          // Steady-state loop: prefetch K[t-1] before acquire, then issue K[t-1] and V[t].
+          CUTLASS_PRAGMA_NO_UNROLL
+          for (; kv_tile_idx > begin_kv_tile_idx; --kv_tile_idx) {
+            next_chunk_off = prefetch_chunk_offset(kv_tile_idx - 1, false);
+            pipeline_k.producer_acquire(smem_pipe_write_k);
+            issue_full_tile(tKsK, K_thr_base, smem_pipe_write_k.index(), next_chunk_off);
+            pipeline_k.producer_commit(smem_pipe_write_k, cutlass::arch::cpasync_barrier_arrive);
+            ++smem_pipe_write_k;
+
+            pipeline_v.producer_acquire(smem_pipe_write_v);
+            issue_full_tile(tVsV, V_thr_base, smem_pipe_write_v.index(), cur_chunk_off);
+            pipeline_v.producer_commit(smem_pipe_write_v, cutlass::arch::cpasync_barrier_arrive);
+            ++smem_pipe_write_v;
+            cur_chunk_off = next_chunk_off;
+          }
+
+          scheduler.prefetch_next_work(scheduler_params, work_tile_info);
+
+          // Lowest-index V tile (guaranteed in-bounds, reusing cur_chunk_off).
+          pipeline_v.producer_acquire(smem_pipe_write_v);
+          issue_full_tile(tVsV, V_thr_base, smem_pipe_write_v.index(), cur_chunk_off);
+          pipeline_v.producer_commit(smem_pipe_write_v, cutlass::arch::cpasync_barrier_arrive);
+          ++smem_pipe_write_v;
+        }
+
+        scheduler.broadcast_next_work(work_tile_info);
+        return;
+      }
+    }
+
+    // General fallback path for arbitrary page sizes (e.g., page_size = 1, 8, 15),
+    // FP8 KV caches, and MULTIITEMSCORING.
     Tensor gK =
         make_tensor(make_gmem_ptr(static_cast<DTypeKV*>(nullptr)), make_shape(CTA_KV, HEAD_DIM_QK),
                     make_stride(HEAD_DIM_QK, _1{}));  // Column-major: (KV, D)
@@ -226,20 +452,11 @@ struct SparseCollectiveMainloop {
         local_tile(gV, select<2, 1>(TileShape_PDV{}), make_coord(_, _0{}));  // (KV, D_V, kv)
     Tensor cK = cute::make_identity_tensor(gK_tiled.shape());
     Tensor cV = cute::make_identity_tensor(gV_tiled.shape());
+    Tensor tKcK = gmem_thr_copy_k.partition_D(cK);  // (CPY, CPY_KV, CPY_D, kv)
+    Tensor tVcV = gmem_thr_copy_v.partition_D(cV);  // (CPY, CPY_KV, CPY_D, kv)
+    static_assert(decltype(size<1>(tKcK))::value == NUM_KV_PER_ITER);
+    static_assert(decltype(size<1>(tVcV))::value == NUM_KV_PER_ITER);
 
-    GmemTiledCopyK gmem_tiled_copy_k;
-    GmemTiledCopyV gmem_tiled_copy_v;
-    auto gmem_thr_copy_k = gmem_tiled_copy_k.get_slice(thread_idx);
-    auto gmem_thr_copy_v = gmem_tiled_copy_v.get_slice(thread_idx);
-
-    Tensor tKgK = gmem_thr_copy_k.partition_S(gK_tiled);  // (CPY, CPY_KV, CPY_D, kv)
-    Tensor tKsK = gmem_thr_copy_k.partition_D(sK);        // (CPY, CPY_KV, CPY_D, PIPE)
-    Tensor tVgV = gmem_thr_copy_v.partition_S(gV_tiled);  // (CPY, CPY_KV, CPY_D, kv)
-    Tensor tVsV = gmem_thr_copy_v.partition_D(sV);        // (CPY, CPY_KV, CPY_D, PIPE)
-    Tensor tKcK = gmem_thr_copy_k.partition_D(cK);        // (CPY, CPY_KV, CPY_D, kv)
-    Tensor tVcV = gmem_thr_copy_v.partition_D(cV);        // (CPY, CPY_KV, CPY_D, kv)
-
-    int valid_last_kv_tile_size = std::min<int>(kv_len - kv_tile_idx * CTA_KV, CTA_KV);
     auto kv_tile_idx_decrement = [&](int kv_tile_idx) {
       int result = kv_tile_idx - 1;
       if constexpr (MULTIITEMSCORING) {
@@ -250,27 +467,12 @@ struct SparseCollectiveMainloop {
       }
       return result;
     };
-
-    // FA3-style cooperative loading: store pre-computed base offset for each KV position
-    int64_t my_kv_offset[2];  // Rolling buffer: page_idx * page_stride + entry_idx * stride_n
-    int parity = 0;           // Buffer parity for double buffering, toggled with ^= 1
-
-    // Group organization based on partition strategy
-    constexpr int NUM_KV_PER_ITER = decltype(size<1>(tKcK))::value;   // e.g., 12
-    constexpr int KV_STRIDE = CTA_KV / NUM_KV_PER_ITER;               // 96/12 = 8
-    constexpr int NUM_GROUPS = KV_STRIDE;                             // 8 groups (one per lane)
-    constexpr int THREADS_PER_GROUP = NUM_COPY_THREADS / NUM_GROUPS;  // 128/8 = 16
-    constexpr int NUM_ITERS_PER_GROUP = NUM_KV_PER_ITER;              // 12 iterations per group
-    static_assert(NUM_ITERS_PER_GROUP <= THREADS_PER_GROUP && THREADS_PER_GROUP <= 32 &&
-                  32 % THREADS_PER_GROUP == 0);
-
-    int group_id = thread_idx / THREADS_PER_GROUP;         // 0-7
-    int thread_in_group = thread_idx % THREADS_PER_GROUP;  // 0-15
+    int64_t cur_kv_off = 0;   // Current tile: page_idx * page_stride + entry_idx * stride_n
+    int64_t next_kv_off = 0;  // Next tile offset
 
     // Prefetch: compute page_idx * page_stride + entry_idx * stride_n
     // NOTE: Assumes K and V have same strides (asserted on host side)
-    // Uses parity to select buffer slot, caller must toggle parity after load
-    auto prefetch_kv_offset = [&](int kv_tile_idx, bool use_predicate) {
+    auto prefetch_kv_offset = [&](int kv_tile_idx, bool use_predicate) -> int64_t {
       int kv_base_idx = kv_tile_idx * CTA_KV;
 
       int kv_idx_read = kv_base_idx + group_id + thread_in_group * KV_STRIDE;
@@ -283,16 +485,14 @@ struct SparseCollectiveMainloop {
         mainloop_params.page_size.divmod(kv_idx_read, page_iter, entry_idx);
         IdType page_idx = __ldg(kv_indices_ptr + page_iter);
         // Pre-compute: page_idx * page_stride + entry_idx * stride_n
-        my_kv_offset[parity] = page_idx * k_page_stride + entry_idx * k_stride_n;
-      } else {
-        my_kv_offset[parity] = 0;
+        return page_idx * k_page_stride + entry_idx * k_stride_n;
       }
+      return 0;
     };
 
     // Unified helper lambda to load K or V with pre-computed offsets
-    // Uses parity to select buffer slot, caller must toggle parity after load
     auto load_kv_with_gather = [&](auto&& tXsX, auto&& tXcX, DTypeKV* base_ptr, int kv_tile_idx,
-                                   int stage_idx, bool use_predicate) {
+                                   int stage_idx, bool use_predicate, int64_t kv_off) {
       using Vec = AlignmentTypeKV;
       constexpr int VecSize = sizeof(Vec) / sizeof(DTypeKV);
 
@@ -314,7 +514,7 @@ struct SparseCollectiveMainloop {
 
         // Shuffle the pre-computed offset (page_idx * page_stride + entry_idx * stride_n)
         int src_thread = group_id * THREADS_PER_GROUP + kv_offset / KV_STRIDE;
-        int64_t base_offset = __shfl_sync(FULL_MASK, my_kv_offset[parity], src_thread);
+        int64_t base_offset = __shfl_sync(FULL_MASK, kv_off, src_thread);
 
         // Final address: base_ptr + base_offset + d_idx
         // where base_offset = page_idx * page_stride + entry_idx * stride_n
@@ -325,14 +525,13 @@ struct SparseCollectiveMainloop {
     };
 
     // load last k-tile
-    // parity=0: prefetch kv_tile_idx -> my_kv_offset[0]
     {
-      prefetch_kv_offset(kv_tile_idx, true);
+      cur_kv_off = prefetch_kv_offset(kv_tile_idx, true);
       pipeline_k.producer_acquire(smem_pipe_write_k);
-      load_kv_with_gather(tKsK, tKcK, K_ptr_base, kv_tile_idx, smem_pipe_write_k.index(), true);
+      load_kv_with_gather(tKsK, tKcK, K_ptr_base, kv_tile_idx, smem_pipe_write_k.index(), true,
+                          cur_kv_off);
       pipeline_k.producer_commit(smem_pipe_write_k, cutlass::arch::cpasync_barrier_arrive);
       ++smem_pipe_write_k;
-      // Note: don't toggle parity here, we reuse the same buffer for V below
     }
 
     // All producer threads sync on kQueryEmpty barrier before loading Q
@@ -344,65 +543,56 @@ struct SparseCollectiveMainloop {
     shared_storage.barrier_O.wait((work_idx + 1) % 2);
 
     if (kv_tile_idx == begin_kv_tile_idx) {
-      // kv_tile_idx already prefetched above (parity=0), reuse it for V
       pipeline_v.producer_acquire(smem_pipe_write_v);
-      load_kv_with_gather(tVsV, tVcV, V_ptr_base, kv_tile_idx, smem_pipe_write_v.index(), true);
+      load_kv_with_gather(tVsV, tVcV, V_ptr_base, kv_tile_idx, smem_pipe_write_v.index(), true,
+                          cur_kv_off);
       pipeline_v.producer_commit(smem_pipe_write_v, cutlass::arch::cpasync_barrier_arrive);
       ++smem_pipe_write_v;
     } else {
       // load second last k-tile and last v-tile
-      // parity=0: kv_tile_idx is in my_kv_offset[0]
-      // Now prefetch kv_tile_k into my_kv_offset[1]
       int kv_tile_k = kv_tile_idx_decrement(kv_tile_idx);
-      parity ^= 1;  // parity=1
-      prefetch_kv_offset(kv_tile_k, false);
+      next_kv_off = prefetch_kv_offset(kv_tile_k, false);
       pipeline_k.producer_acquire(smem_pipe_write_k);
-      load_kv_with_gather(tKsK, tKcK, K_ptr_base, kv_tile_k, smem_pipe_write_k.index(), false);
+      load_kv_with_gather(tKsK, tKcK, K_ptr_base, kv_tile_k, smem_pipe_write_k.index(), false,
+                          next_kv_off);
       pipeline_k.producer_commit(smem_pipe_write_k, cutlass::arch::cpasync_barrier_arrive);
       ++smem_pipe_write_k;
 
-      // Load V for kv_tile_idx using my_kv_offset[0]
-      parity ^= 1;  // parity=0
+      // Load V for kv_tile_idx using cur_kv_off
       pipeline_v.producer_acquire(smem_pipe_write_v);
-      load_kv_with_gather(tVsV, tVcV, V_ptr_base, kv_tile_idx, smem_pipe_write_v.index(), true);
+      load_kv_with_gather(tVsV, tVcV, V_ptr_base, kv_tile_idx, smem_pipe_write_v.index(), true,
+                          cur_kv_off);
       pipeline_v.producer_commit(smem_pipe_write_v, cutlass::arch::cpasync_barrier_arrive);
       kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx);
       ++smem_pipe_write_v;
-      // Now kv_tile_idx == kv_tile_k, and its offset is in my_kv_offset[1]
-      parity ^= 1;  // parity=1, pointing to kv_tile_idx's offset
+      cur_kv_off = next_kv_off;
 
       // load remaining k/v tiles
-#pragma unroll 2
+      CUTLASS_PRAGMA_NO_UNROLL
       for (; kv_tile_idx > begin_kv_tile_idx; kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {
-        // parity points to current kv_tile_idx's offset
-        // Prefetch next K tile into the other buffer
         int kv_tile_k = kv_tile_idx_decrement(kv_tile_idx);
-        parity ^= 1;  // Toggle to other buffer for prefetch
-        prefetch_kv_offset(kv_tile_k, false);
+        next_kv_off = prefetch_kv_offset(kv_tile_k, false);
         pipeline_k.producer_acquire(smem_pipe_write_k);
-        load_kv_with_gather(tKsK, tKcK, K_ptr_base, kv_tile_k, smem_pipe_write_k.index(), false);
+        load_kv_with_gather(tKsK, tKcK, K_ptr_base, kv_tile_k, smem_pipe_write_k.index(), false,
+                            next_kv_off);
         pipeline_k.producer_commit(smem_pipe_write_k, cutlass::arch::cpasync_barrier_arrive);
         ++smem_pipe_write_k;
 
-        // Load V for kv_tile_idx using the previous buffer
-        parity ^= 1;  // Toggle back to kv_tile_idx's buffer
         pipeline_v.producer_acquire(smem_pipe_write_v);
-        load_kv_with_gather(tVsV, tVcV, V_ptr_base, kv_tile_idx, smem_pipe_write_v.index(), false);
+        load_kv_with_gather(tVsV, tVcV, V_ptr_base, kv_tile_idx, smem_pipe_write_v.index(), false,
+                            cur_kv_off);
         pipeline_v.producer_commit(smem_pipe_write_v, cutlass::arch::cpasync_barrier_arrive);
         ++smem_pipe_write_v;
-        // After loop update, kv_tile_idx becomes kv_tile_k
-        // Toggle parity to point to kv_tile_k's buffer for next iteration
-        parity ^= 1;
+        cur_kv_off = next_kv_off;
       }
       scheduler.prefetch_next_work(scheduler_params, work_tile_info);
 
       // Load the lowest-index V tile (may be non-zero under sliding window).
       {
         const int min_v_tile_idx = kv_tile_idx;
-        prefetch_kv_offset(min_v_tile_idx, false);
         pipeline_v.producer_acquire(smem_pipe_write_v);
         load_kv_with_gather(tVsV, tVcV, V_ptr_base, min_v_tile_idx, smem_pipe_write_v.index(),
-                            false);
+                            false, cur_kv_off);
         pipeline_v.producer_commit(smem_pipe_write_v, cutlass::arch::cpasync_barrier_arrive);
         ++smem_pipe_write_v;
       }

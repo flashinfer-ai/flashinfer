@@ -2304,7 +2304,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 args.append(q_len_per_req)  # uniform_q_len
                 args.append(True)  # fixed_uniform_q_len
             elif backend == "fa3":
-                args.append(bool(disable_split_kv))
+                args.append(bool(disable_split_kv or fixed_split_size > 0))
         else:
             if self._jit_module is not None:
                 module = self._jit_module
@@ -2694,6 +2694,16 @@ class BatchDecodeWithPagedKVCacheWrapper:
             )
             return
         check_has_sinks_undeclared(has_sinks)
+        fa3_disable_split_kv = bool(
+            disable_split_kv or (fixed_split_size is not None and fixed_split_size > 0)
+        )
+        if self.is_cuda_graph_enabled:
+            prev_disable = getattr(self, "_cuda_graph_fa3_disable_split_kv", None)
+            if prev_disable is not None and prev_disable != fa3_disable_split_kv:
+                raise ValueError(
+                    "CUDA graph backend: cannot change disable_split_kv "
+                    "across FA3 replans"
+                )
 
         # Normalized: the planner and kernels read these as raw pointers (#5260).
         indptr = indptr.contiguous()
@@ -2860,12 +2870,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 )
             qo_indptr_host = qo_indptr_host * q_len_per_req
         if self.is_cuda_graph_enabled:
-            prev_disable = getattr(self, "_cuda_graph_fa3_disable_split_kv", None)
-            if prev_disable is not None and prev_disable != bool(disable_split_kv):
-                raise ValueError(
-                    "CUDA graph backend: cannot change disable_split_kv "
-                    "across FA3 replans"
-                )
             frozen_q_len = getattr(self, "_q_len_per_req", None)
             if frozen_q_len is not None and frozen_q_len != q_len_per_req:
                 raise ValueError(
@@ -3290,7 +3294,6 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 args.append(q_len_per_req)  # uniform_q_len
                 args.append(True)  # fixed_uniform_q_len
             elif self._backend == "fa3":
-                fa3_disable_split_kv = bool(disable_split_kv)
                 args.append(fa3_disable_split_kv)
             self._plan_info = self._cached_module.plan(
                 *args,
@@ -6364,9 +6367,12 @@ def fast_decode_plan(
             "The fa2 tensor-core decode takes an e4m3 query only for single-token "
             "requests with 1, 2, 4 or 8 query heads per KV head."
         )
+    fa3_disable_split_kv = bool(
+        disable_split_kv or (fixed_split_size is not None and fixed_split_size > 0)
+    )
     if self.is_cuda_graph_enabled:
         prev_disable = getattr(self, "_cuda_graph_fa3_disable_split_kv", None)
-        if prev_disable is not None and prev_disable != bool(disable_split_kv):
+        if prev_disable is not None and prev_disable != fa3_disable_split_kv:
             raise ValueError(
                 "CUDA graph backend: cannot change disable_split_kv across FA3 replans"
             )
@@ -6518,7 +6524,6 @@ def fast_decode_plan(
                     args.append(q_len_per_req)  # uniform_q_len
                     args.append(True)  # fixed_uniform_q_len
                 elif self._backend == "fa3":
-                    fa3_disable_split_kv = bool(disable_split_kv)
                     args.append(fa3_disable_split_kv)
                 self._plan_info = self._cached_module.plan(
                     *args,

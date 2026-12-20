@@ -153,6 +153,10 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
       if constexpr (use_tma_load_kv) {
         cutlass::arch::warpgroup_reg_dealloc<Ktraits::NUM_WARPS == 12 ? (PACK_GQA ? 40 : 24)
                                                                       : 32>();
+      } else if constexpr (sizeof(DTypeKV) == 2 && !MULTIITEMSCORING && Ktraits::NUM_WARPS == 12 &&
+                           Ktraits::HEAD_DIM_VO == 256) {
+        // D=256 consumer accumulators need 232 regs (40 + 2*232 = 504) to avoid heavy spilling.
+        cutlass::arch::warpgroup_reg_dealloc<40>();
       } else {
         cutlass::arch::warpgroup_reg_dealloc<72>();
       }
@@ -231,6 +235,9 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
       if constexpr (use_tma_load_kv) {
         cutlass::arch::warpgroup_reg_alloc<Ktraits::NUM_WARPS == 12 ? (PACK_GQA ? 232 : 240)
                                                                     : 160>();
+      } else if constexpr (sizeof(DTypeKV) == 2 && !MULTIITEMSCORING && Ktraits::NUM_WARPS == 12 &&
+                           Ktraits::HEAD_DIM_VO == 256) {
+        cutlass::arch::warpgroup_reg_alloc<232>();
       } else {
         cutlass::arch::warpgroup_reg_alloc<Ktraits::NUM_WARPS == 12 ? 216 : 144>();
       }
@@ -429,6 +436,9 @@ cudaError_t BatchPrefillWithPagedKVCacheKernelTraitsDispatched(Params& params,
   using Scheduler =
       std::conditional_t<SAME_SCHEDULE_FOR_ALL_HEADS, BatchPrefillTileScheduler<IdType>,
                          BatchPrefillPersistentTileScheduler<IdType, PACK_GQA>>;
+
+  static_assert(sizeof(typename KernelTraits::SharedStorage) <= 232448,
+                "SM90 paged SharedStorage exceeds Hopper 227 KB dynamic SMEM limit");
 
   typename CollectiveMainloop::Params mainloop_params = CollectiveMainloop::to_underlying_arguments(
       {params.q_ptr,
@@ -675,19 +685,21 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params& params, bool enable_p
           Traits, LEFT_SLIDING_WINDOW, CAUSAL, SAME_SCHEDULE_FOR_ALL_HEADS, Params,
           MULTIITEMSCORING, decltype(pack_gqa)::value>(params, stream);
     };
-    constexpr int CTA_KV = HEAD_DIM_VO == 256 ? 32 : 96;
+    constexpr bool IS_16BIT_STD = sizeof(typename Params::DTypeKV) == 2 && !MULTIITEMSCORING;
+    constexpr int CTA_KV_128 = HEAD_DIM_VO == 256 ? 64 : 128;
+    constexpr int NUM_STAGES_128 = (IS_16BIT_STD && HEAD_DIM_VO == 64) ? 3 : 2;
+    constexpr int CTA_KV_UNPACK = IS_16BIT_STD ? CTA_KV_128 : (HEAD_DIM_VO == 256 ? 32 : 96);
     if constexpr (!SAME_SCHEDULE_FOR_ALL_HEADS && SupportsPackGQA<AttentionVariant>::value) {
       if (params.pack_gqa) {
         if (params.cta_tile_q == 64) {
           return launch(Int<64>{}, Int<(HEAD_DIM_VO == 256 ? 64 : 128)>{}, Int<3>{},
                         std::true_type{});
         }
-        return launch(Int<128>{}, Int<(HEAD_DIM_VO == 256 ? 64 : 128)>{}, Int<2>{},
-                      std::true_type{});
+        return launch(Int<128>{}, Int<CTA_KV_128>{}, Int<NUM_STAGES_128>{}, std::true_type{});
       }
     }
-    return launch(Int<(HEAD_DIM_VO == 64 ? 192 : 128)>{}, Int<CTA_KV>{}, Int<2>{},
-                  std::false_type{});
+    return launch(Int<(HEAD_DIM_VO == 64 ? 192 : 128)>{}, Int<CTA_KV_UNPACK>{},
+                  Int<NUM_STAGES_128>{}, std::false_type{});
   }
 }
 

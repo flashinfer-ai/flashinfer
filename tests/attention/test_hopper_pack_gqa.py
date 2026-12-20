@@ -886,18 +886,25 @@ def test_hopper_fa3_split_kv_cuda_graph_and_fallback(page_size):
         torch.cuda.synchronize()
         _check(q, kv_buf, m, "NHD", kvs, out, lse, True, -1, 0.0)
 
-    # Verify disable_split_kv mismatch across CUDA graph replans is rejected.
-    with pytest.raises(ValueError, match="disable_split_kv"):
-        wrapper.plan(
-            **meta0,
-            **({} if page_size is None else dict(page_size=page_size)),
-            num_qo_heads=hq,
-            num_kv_heads=hk,
-            head_dim_qk=dim,
-            causal=True,
-            q_data_type=torch.bfloat16,
-            disable_split_kv=True,
-        )
+    # Verify disable_split_kv mismatch (including positive fixed_split_size) across
+    # CUDA graph replans is rejected before mutating accepted-plan state.
+    bad_meta = _metadata([16, 1, 1, 1], kv_init, page_size)
+    for bad_kw in (dict(disable_split_kv=True), dict(fixed_split_size=16)):
+        with pytest.raises(ValueError, match="disable_split_kv"):
+            wrapper.plan(
+                **bad_meta,
+                **({} if page_size is None else dict(page_size=page_size)),
+                num_qo_heads=hq,
+                num_kv_heads=hk,
+                head_dim_qk=dim,
+                causal=True,
+                q_data_type=torch.bfloat16,
+                **bad_kw,
+            )
+        assert wrapper._qo_indptr_last == sum(q_lens)
+        assert list(wrapper._plan_info) == plan0
+    out_after, lse_after = wrapper.run(q, *kv_args, return_lse=True, lse_base="ln")
+    _check(q, kv_buf, m, "NHD", max_kv, out_after, lse_after, True, -1, 0.0)
 
     # Verify disable_split_kv=True and tiny float workspace gracefully disable split-KV.
     tiny_ws = torch.empty(4096, dtype=torch.uint8, device="cuda")
@@ -931,8 +938,9 @@ def test_hopper_fa3_split_kv_workspace_size_exact_fit():
     page_size, hq, hk, dim = 16, 8, 1, 128
     q_lens, kv_lens = [32] * 4, [8192] * 4
     meta = _metadata(q_lens, kv_lens, page_size)
+    generous_ws = torch.empty(32 << 20, device="cuda", dtype=torch.uint8)
     wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
-        _workspace(), "NHD", backend="fa3"
+        generous_ws, "NHD", backend="fa3"
     )
     plan_inputs = dict(
         **meta,
@@ -1042,3 +1050,675 @@ def test_hopper_fa3_split_kv_decode_wrapper_and_log2_nondividing():
         -1,
         0.0,
     )
+
+
+def _poison_paged_tail(kv, metadata, kv_lens, page_size, layout):
+    """Fill unused tail slots in each request's last page with NaN."""
+    if page_size is None or page_size <= 1:
+        return
+    indptr = metadata["paged_kv_indptr"].tolist()
+    indices = metadata["paged_kv_indices"].tolist()
+    for i, nk in enumerate(kv_lens):
+        if nk <= 0:
+            continue
+        last_len = (nk - 1) % page_size + 1
+        if last_len < page_size:
+            last_page = indices[indptr[i + 1] - 1]
+            for cache in kv:
+                if layout == "NHD":
+                    cache[last_page, last_len:, :, :] = float("nan")
+                else:
+                    cache[last_page, :, last_len:, :] = float("nan")
+
+
+def _kv_data_with_nan_guard(
+    kv_lens, page_size, layout, heads, dim, dtype, metadata, scale=0.25
+):
+    """Allocate paged KV caches with NaN guard pages and NaN-filled last-page tails."""
+    used_pages = sum(ceil_div(n, page_size) for n in kv_lens)
+    total_pages = used_pages + 2
+    shape = (
+        (total_pages, page_size, heads, dim)
+        if layout == "NHD"
+        else (total_pages, heads, page_size, dim)
+    )
+    kv = tuple(
+        torch.full(shape, float("nan"), dtype=dtype, device="cuda") for _ in range(2)
+    )
+    for cache in kv:
+        if used_pages > 0:
+            cache[:used_pages].normal_(std=scale)
+    _poison_paged_tail(kv, metadata, kv_lens, page_size, layout)
+    return kv
+
+
+@pytest.mark.parametrize("page_size", [1, 8, 15, 16, 32, 48, 64, 128])
+@pytest.mark.parametrize("dim", [64, 128, 256])
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+@pytest.mark.parametrize("causal", [True, False])
+def test_hopper_paged_page_sizes_and_nan_tail(page_size, dim, layout, causal):
+    hq, hk = 16, 2
+    dtype = torch.float16
+    q_lens = [16, 1, 32, 7]
+    if page_size == 1:
+        kv_lens = [257, 319, 143, 192]
+    elif page_size in (8, 15):
+        kv_lens = [256 + 1, 256 + 7, 128 + 7, 256]
+    else:
+        base = ceil_div(256, page_size) * page_size
+        kv_lens = [base + 1, base + 7, base + 15, base]
+    meta = _metadata(q_lens, kv_lens, page_size)
+    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _workspace(), layout, backend="fa3"
+    )
+    wrapper.plan(
+        **meta,
+        page_size=page_size,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=causal,
+        q_data_type=dtype,
+    )
+    q = torch.randn(sum(q_lens), hq, dim, dtype=dtype, device="cuda") * 0.25
+    kv = _kv_data_with_nan_guard(kv_lens, page_size, layout, hk, dim, dtype, meta)
+    out, lse = wrapper.run(q, kv, return_lse=True, lse_base="ln")
+    assert torch.isfinite(out).all()
+    _check(q, kv, meta, layout, kv_lens, out, lse, causal, -1, 0.0)
+
+
+@pytest.mark.parametrize("page_size", [1, 16, 32, 64, 128])
+@pytest.mark.parametrize("dim", [64, 128, 256])
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+def test_hopper_paged_split_kv_nan_tail(page_size, dim, layout):
+    hq, hk = 8, 1
+    dtype = torch.bfloat16
+    q_lens = [16, 1]
+    kv_lens = [4096 + 1, 4096 + 15]
+    meta = _metadata(q_lens, kv_lens, page_size)
+    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace, layout, backend="fa3"
+    )
+    wrapper.plan(
+        **meta,
+        page_size=page_size,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=dtype,
+    )
+    assert wrapper._plan_info[20] == 1  # split_kv active
+    q = torch.randn(sum(q_lens), hq, dim, dtype=dtype, device="cuda") * 0.2
+    kv = _kv_data_with_nan_guard(
+        kv_lens, page_size, layout, hk, dim, dtype, meta, scale=0.2
+    )
+    out, lse = wrapper.run(q, kv, return_lse=True, lse_base="ln")
+    assert torch.isfinite(out).all()
+    _check(q, kv, meta, layout, kv_lens, out, lse, True, -1, 0.0)
+
+
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+@pytest.mark.parametrize("dim", [64, 128, 256])
+@pytest.mark.parametrize("split_kv", [False, True])
+def test_hopper_paged_empty_req_and_equal_strided_kv(layout, dim, split_kv):
+    page_size = 16
+    dtype = torch.float16
+    if split_kv:
+        hq, hk = 8, 1
+        q_lens = [16, 1, 8, 0]
+        kv_lens = [4096 + 15, 0, 256 + 7, 16]
+    else:
+        hq, hk = 16, 2
+        q_lens = [16, 1, 8, 0, 12]
+        kv_lens = [256 + 1, 0, 16 + 7, 32, 0]
+    meta = _metadata(q_lens, kv_lens, page_size)
+    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace, layout, backend="fa3"
+    )
+    wrapper.plan(
+        **meta,
+        page_size=page_size,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=dtype,
+    )
+    assert wrapper._plan_info[20] == int(split_kv)
+
+    used_pages = sum(ceil_div(n, page_size) for n in kv_lens)
+    pool_pages = used_pages + 2
+    if layout == "NHD":
+        storage_shape = (pool_pages * 2, page_size + 2, hk + 1, dim + 8)
+        k_storage = torch.full(storage_shape, float("nan"), dtype=dtype, device="cuda")
+        v_storage = torch.full(storage_shape, float("nan"), dtype=dtype, device="cuda")
+        k_cache = k_storage[::2, :page_size, :hk, :dim]
+        v_cache = v_storage[::2, :page_size, :hk, :dim]
+    else:
+        storage_shape = (pool_pages * 2, hk + 1, page_size + 2, dim + 8)
+        k_storage = torch.full(storage_shape, float("nan"), dtype=dtype, device="cuda")
+        v_storage = torch.full(storage_shape, float("nan"), dtype=dtype, device="cuda")
+        k_cache = k_storage[::2, :hk, :page_size, :dim]
+        v_cache = v_storage[::2, :hk, :page_size, :dim]
+
+    k_cache[:used_pages].normal_(std=0.2)
+    v_cache[:used_pages].normal_(std=0.2)
+    kv = (k_cache, v_cache)
+    _poison_paged_tail(kv, meta, kv_lens, page_size, layout)
+
+    q = torch.randn(sum(q_lens), hq, dim, dtype=dtype, device="cuda") * 0.2
+    out, lse = wrapper.run(q, kv, return_lse=True, lse_base="ln")
+    assert torch.isfinite(out).all()
+    _check(q, kv, meta, layout, kv_lens, out, lse, True, -1, 0.0)
+
+
+@pytest.mark.parametrize("dim", [64, 128, 256])
+@pytest.mark.parametrize("page_size", [16, 32, 64])
+@pytest.mark.parametrize("regime", ["mha_unpack", "pack_cta64", "pack_cta128"])
+def test_hopper_paged_uniform_tile_regimes(dim, page_size, regime):
+    dtype = torch.bfloat16
+    if regime == "mha_unpack":
+        hq, hk = 4, 4
+        q_lens = [192, 64, 13]
+        kv_lens = [512 + 13, 64 + 1, 16 + 7]
+    elif regime == "pack_cta64":
+        hq, hk = 16, 2
+        q_lens = [1, 2, 1, 3]
+        kv_lens = [320 + 5, 16 + 1, 7, 128 + 15]
+    else:
+        hq, hk = 32, 4
+        q_lens = [32, 17, 1]
+        kv_lens = [1024 + 9, 80 + 3, 16 + 1]
+    meta = _metadata(q_lens, kv_lens, page_size)
+    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _workspace(), "NHD", backend="fa3"
+    )
+    wrapper.plan(
+        **meta,
+        page_size=page_size,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=dtype,
+    )
+    if regime == "mha_unpack":
+        assert wrapper._plan_info[10] == 0
+    elif regime == "pack_cta64":
+        assert wrapper._plan_info[9:11] == [64, 1]
+    else:
+        assert wrapper._plan_info[9:11] == [128, 1]
+    q = torch.randn(sum(q_lens), hq, dim, dtype=dtype, device="cuda") * 0.2
+    kv = _kv_data_with_nan_guard(
+        kv_lens, page_size, "NHD", hk, dim, dtype, meta, scale=0.2
+    )
+    out, lse = wrapper.run(q, kv, return_lse=True, lse_base="ln")
+    assert torch.isfinite(out).all()
+    _check(q, kv, meta, "NHD", kv_lens, out, lse, True, -1, 0.0)
+
+
+@pytest.mark.parametrize("dim", [128, 256])
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+def test_hopper_paged_cuda_graph_dynamic_kv_and_splits(dim, layout):
+    page_size = 16
+    hq, hk = 16, 2
+    dtype = torch.bfloat16
+    q_lens = [16, 1, 8, 1]
+    kv_init = [4096 + 7, 1024 + 1, 256 + 15, 0]
+    max_kv = [8192, 4096, 2048, 512]
+    max_meta = _metadata(q_lens, max_kv, page_size)
+    workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda")
+    graph_buffers = {
+        k + "_buf": torch.empty_like(v, device="cuda") for k, v in max_meta.items()
+    }
+    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        workspace,
+        layout,
+        backend="fa3",
+        use_cuda_graph=True,
+        **graph_buffers,
+    )
+
+    def plan_with(kvs, shift):
+        m = _metadata(q_lens, kvs, page_size, shift=shift)
+        wrapper.plan(
+            **m,
+            page_size=page_size,
+            num_qo_heads=hq,
+            num_kv_heads=hk,
+            head_dim_qk=dim,
+            causal=True,
+            q_data_type=dtype,
+        )
+        return m
+
+    meta0 = plan_with(kv_init, shift=1)
+    plan0 = list(wrapper._plan_info)
+    assert plan0[20] == 1  # split_kv reserved for graph capture
+    assert plan0[19] == -1  # graph combine sentinel
+
+    q = torch.randn(sum(q_lens), hq, dim, dtype=dtype, device="cuda") * 0.2
+    kv_clean = _kv_data(max_kv, page_size, layout, hk, dim, dtype)
+    kv_buf = tuple(t.clone() for t in kv_clean)
+    _poison_paged_tail(kv_buf, meta0, kv_init, page_size, layout)
+    out = torch.empty_like(q)
+    lse = torch.empty((sum(q_lens), hq), dtype=torch.float32, device="cuda")
+
+    wrapper.run(q, kv_buf, out=out, lse=lse, return_lse=True, lse_base="ln")
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        wrapper.run(q, kv_buf, out=out, lse=lse, return_lse=True, lse_base="ln")
+
+    sm_count = get_device_sm_count(torch.device("cuda"))
+    work_off = int(plan0[6])
+    seen_works = []
+    phases = (
+        [16 + 1, 1, 16 + 15, 0],
+        [2048 + 7, 512 + 15, 64 + 1, 16],
+        max_kv,
+        [0, 0, 0, 0],
+    )
+    for phase_idx, kvs in enumerate(phases):
+        m = plan_with(kvs, shift=phase_idx + 2)
+        assert list(wrapper._plan_info) == plan0
+        total_works = int(
+            wrapper._int_workspace_buffer[work_off : work_off + (sm_count + 1) * 4]
+            .view(torch.int32)[-1]
+            .item()
+        )
+        seen_works.append(total_works)
+        for dst, src in zip(kv_buf, kv_clean, strict=True):
+            dst.copy_(src)
+        _poison_paged_tail(kv_buf, m, kvs, page_size, layout)
+        out.fill_(float("nan"))
+        lse.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        _check(q, kv_buf, m, layout, kvs, out, lse, True, -1, 0.0)
+    assert seen_works[0] < seen_works[1] <= seen_works[2]
+
+
+@pytest.mark.parametrize("page_size", [None, 16])
+def test_hopper_l2_grouped_multi_wave_and_makespan(page_size):
+    sm_count = get_device_sm_count(torch.device("cuda"))
+    hq, hk, dim = 64, 8, 128
+    dtype = torch.bfloat16
+    # Multi-wave chunked prefill proxy: 4 Q-tiles per (req, kv_head), > 1 SM wave.
+    batch = 8 if 8 * hk * 4 > sm_count else ceil_div(sm_count + 1, hk * 4)
+    q_lens = [64] * batch
+    kv_lens = [768 + 7] * batch
+    meta = _metadata(q_lens, kv_lens, page_size)
+    wrapper = _make_wrapper(page_size, "NHD", backend="fa3")
+    wrapper.plan(
+        **meta,
+        **({} if page_size is None else dict(page_size=page_size)),
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=dtype,
+    )
+    plan_info = list(wrapper._plan_info)
+    assert plan_info[8:11] == [0, 128, 1]
+    assert plan_info[20] == 0
+
+    buf = wrapper._int_workspace_buffer
+    qtile_off, head_off, work_off, batch_off = (
+        int(plan_info[0]),
+        int(plan_info[5]),
+        int(plan_info[6]),
+        int(plan_info[7]),
+    )
+    work_indptr = (
+        buf[work_off : work_off + (sm_count + 1) * 4].view(torch.int32).cpu().tolist()
+    )
+    total_works = work_indptr[-1]
+    assert total_works == batch * hk * 4
+    qo_tiles = (
+        buf[qtile_off : qtile_off + total_works * 4].view(torch.int32).cpu().tolist()
+    )
+    heads = buf[head_off : head_off + total_works * 4].view(torch.int32).cpu().tolist()
+    reqs = buf[batch_off : batch_off + total_works * 4].view(torch.int32).cpu().tolist()
+
+    wave1_by_pair = {}
+    for sm in range(sm_count):
+        if work_indptr[sm] < work_indptr[sm + 1]:
+            w0 = work_indptr[sm]
+            wave1_by_pair.setdefault((reqs[w0], heads[w0]), set()).add(qo_tiles[w0])
+    full_groups_in_wave1 = sum(
+        1 for tiles in wave1_by_pair.values() if tiles == {0, 1, 2, 3}
+    )
+    assert full_groups_in_wave1 >= sm_count // 4
+
+    q = torch.randn(sum(q_lens), hq, dim, dtype=dtype, device="cuda") * 0.2
+    if page_size is None:
+        kv = _kv_data(kv_lens, None, "NHD", hk, dim, dtype)
+        args = kv
+    else:
+        kv = _kv_data_with_nan_guard(
+            kv_lens, page_size, "NHD", hk, dim, dtype, meta, scale=0.2
+        )
+        args = (kv,)
+    out, lse = wrapper.run(q, *args, return_lse=True, lse_base="ln")
+    assert torch.isfinite(out).all()
+    _check(q, kv, meta, "NHD", kv_lens, out, lse, True, -1, 0.0)
+
+    # Heterogeneous mixed batch: heavy 16k req must keep optimal LPT makespan.
+    if sm_count >= 72:
+        het_q = [64] + [1] * 7
+        het_kv = [16384] + [512] * 7
+        het_meta = _metadata(het_q, het_kv, page_size)
+        wrapper.plan(
+            **het_meta,
+            **({} if page_size is None else dict(page_size=page_size)),
+            num_qo_heads=hq,
+            num_kv_heads=hk,
+            head_dim_qk=dim,
+            causal=True,
+            q_data_type=dtype,
+            disable_split_kv=True,
+        )
+        h_plan = list(wrapper._plan_info)
+        h_cta_q = int(h_plan[9])
+        h_kv_off, h_work_off = int(h_plan[4]), int(h_plan[6])
+        h_work_indptr = (
+            buf[h_work_off : h_work_off + (sm_count + 1) * 4]
+            .view(torch.int32)
+            .cpu()
+            .tolist()
+        )
+        h_total = h_work_indptr[-1]
+        h_kv_plan = (
+            buf[h_kv_off : h_kv_off + h_total * 4].view(torch.int32).cpu().tolist()
+        )
+        per_sm_kv = [
+            sum(h_kv_plan[h_work_indptr[s] : h_work_indptr[s + 1]])
+            for s in range(sm_count)
+        ]
+        assert max(per_sm_kv) == 16384
+        heavy_sms = [
+            h_work_indptr[s + 1] - h_work_indptr[s]
+            for s in range(sm_count)
+            if 16384 in h_kv_plan[h_work_indptr[s] : h_work_indptr[s + 1]]
+        ]
+        expected_heavy_sms = ceil_div(64 * (hq // hk), h_cta_q) * hk
+        assert len(heavy_sms) == expected_heavy_sms
+        assert all(count == 1 for count in heavy_sms)
+
+
+@pytest.mark.parametrize("dim", [128, 256])
+@pytest.mark.parametrize("page_size", [None, 16])
+def test_hopper_rescale_o_fast_skip_exactness(dim, page_size):
+    # Exercise both warp-uniform fast-skip (scores_scale == 1.0f across all lanes
+    # when the peak occurs in the last KV tile) and non-skip (row_max increases while
+    # sweeping KV tiles backwards) for HEAD_DIM_VO >= 128.
+    hq, hk = 16, 2
+    dtype = torch.float16
+    q_lens = [32, 16]
+    kv_lens = [512, 512]
+    meta = _metadata(q_lens, kv_lens, page_size)
+    wrapper = _make_wrapper(page_size, "NHD", backend="fa3")
+    wrapper.plan(
+        **meta,
+        **({} if page_size is None else dict(page_size=page_size)),
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=dtype,
+    )
+    q = torch.randn(sum(q_lens), hq, dim, dtype=dtype, device="cuda").abs() * 0.2 + 0.5
+    # Flip sign on odd heads of Req 1 so within the same warp row-slice, even heads
+    # keep their max while odd heads update row_max (exercises mixed-lane __all_sync=false).
+    q[32:, 1::2].neg_()
+    k_flat = torch.randn(sum(kv_lens), hk, dim, dtype=dtype, device="cuda") * 0.05 - 0.2
+    v_flat = torch.randn(sum(kv_lens), hk, dim, dtype=dtype, device="cuda") * 0.25
+    # Req 0: strong peak in last 64 keys -> row_max never increases on earlier tiles.
+    k_flat[512 - 64 : 512] = 2.0
+    # Req 1: higher keys toward position 0 -> even rows update row_max every tile.
+    ramp = torch.linspace(2.0, -0.5, 512, dtype=dtype, device="cuda")[:, None, None]
+    k_flat[512:] = ramp.expand(512, hk, dim)
+
+    if page_size is None:
+        kv = (k_flat, v_flat)
+        args = kv
+    else:
+        num_pages = sum(ceil_div(n, page_size) for n in kv_lens)
+        k_paged = torch.empty(
+            (num_pages, page_size, hk, dim), dtype=dtype, device="cuda"
+        )
+        v_paged = torch.empty_like(k_paged)
+        ids = meta["paged_kv_indices"].to(device="cuda", dtype=torch.long)
+        k_paged[ids] = k_flat.view(num_pages, page_size, hk, dim)
+        v_paged[ids] = v_flat.view(num_pages, page_size, hk, dim)
+        kv = (k_paged, v_paged)
+        args = (kv,)
+
+    out, lse = wrapper.run(q, *args, return_lse=True, lse_base="ln")
+    assert torch.isfinite(out).all()
+    _check(q, kv, meta, "NHD", kv_lens, out, lse, True, -1, 0.0)
+
+
+@pytest.mark.parametrize("page_size", [None, 16])
+def test_hopper_fa3_fixed_split_size_batch_invariance(page_size):
+    hq, hk, dim = 8, 1, 128
+    q_len, kv_len = 16, 8192
+    q4 = torch.randn(4 * q_len, hq, dim, dtype=torch.bfloat16, device="cuda") * 0.2
+    kv4 = _kv_data([kv_len] * 4, page_size, "NHD", hk, dim, q4.dtype)
+    meta4 = _metadata([q_len] * 4, [kv_len] * 4, page_size, shift=0)
+    meta1 = _metadata([q_len], [kv_len], page_size, shift=0)
+    if page_size is None:
+        kv1 = (kv4[0][:kv_len].contiguous(), kv4[1][:kv_len].contiguous())
+        args1, args4 = kv1, kv4
+    else:
+        pages1 = ceil_div(kv_len, page_size)
+        kv1 = (kv4[0][:pages1].contiguous(), kv4[1][:pages1].contiguous())
+        args1, args4 = (kv1,), (kv4,)
+
+    extra = {} if page_size is None else dict(page_size=page_size)
+    ws = torch.empty(32 << 20, dtype=torch.uint8, device="cuda")
+
+    w1 = _make_wrapper(page_size, "NHD", backend="fa3", workspace=ws)
+    plan1 = dict(
+        **meta1,
+        **extra,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=torch.bfloat16,
+        fixed_split_size=16,
+    )
+    if page_size is not None:
+        float_sz, int_sz = w1.workspace_size(**plan1)
+        assert float_sz == 0 and int_sz > 0
+        w1.reset_workspace_buffer(
+            torch.empty(float_sz, dtype=torch.uint8, device="cuda"),
+            torch.empty(int_sz, dtype=torch.uint8, device="cuda"),
+        )
+    w1.plan(**plan1)
+    assert w1._plan_info[20] == 0
+    out1, lse1 = w1.run(q4[:q_len], *args1, return_lse=True, lse_base="ln")
+
+    w4 = _make_wrapper(page_size, "NHD", backend="fa3", workspace=ws)
+    w4.plan(
+        **meta4,
+        **extra,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=torch.bfloat16,
+        fixed_split_size=16,
+    )
+    assert w4._plan_info[20] == 0
+    out4, lse4 = w4.run(q4, *args4, return_lse=True, lse_base="ln")
+
+    w_dis = _make_wrapper(page_size, "NHD", backend="fa3", workspace=ws)
+    w_dis.plan(
+        **meta1,
+        **extra,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        q_data_type=torch.bfloat16,
+        disable_split_kv=True,
+    )
+    assert w_dis._plan_info[20] == 0
+    out_dis, lse_dis = w_dis.run(q4[:q_len], *args1, return_lse=True, lse_base="ln")
+
+    assert torch.equal(out1, out4[:q_len])
+    assert torch.equal(lse1, lse4[:q_len])
+    assert torch.equal(out1, out_dis)
+    assert torch.equal(lse1, lse_dis)
+
+
+@pytest.mark.parametrize("block_row", [8, 16])
+def test_hopper_fa3_block_sparse_gqa(block_row):
+    hq, hk, dim = 16, 2, 128
+    block_col = 16
+    num_blocks_row = 16
+    num_blocks_col = 16
+    m_len = num_blocks_row * block_row
+    n_len = num_blocks_col * block_col
+
+    indptr_list = [0]
+    indices_list = []
+    for br in range(num_blocks_row):
+        cols = [bc for bc in range(num_blocks_col) if (br + bc) % 3 == 0]
+        indices_list.extend(cols)
+        indptr_list.append(len(indices_list))
+    indptr = torch.tensor(indptr_list, dtype=torch.int32, device="cuda")
+    indices = torch.tensor(indices_list, dtype=torch.int32, device="cuda")
+
+    q = torch.randn(m_len, hq, dim, dtype=torch.float16, device="cuda") * 0.2
+    k = torch.randn(n_len, hk, dim, dtype=torch.float16, device="cuda") * 0.2
+    v = torch.randn(n_len, hk, dim, dtype=torch.float16, device="cuda") * 0.2
+
+    w_fa3 = flashinfer.sparse.BlockSparseAttentionWrapper(_workspace(), backend="fa3")
+    w_fa3.plan(
+        indptr,
+        indices,
+        m_len,
+        n_len,
+        block_row,
+        block_col,
+        hq,
+        hk,
+        dim,
+        q_data_type=torch.float16,
+    )
+    assert w_fa3._plan_info[10] == 1  # PACK_GQA active
+    assert w_fa3._plan_info[20] == 0  # split-KV disabled on sparse
+    o_fa3 = w_fa3.run(q, k, v)
+
+    w_fa2 = flashinfer.sparse.BlockSparseAttentionWrapper(_workspace(), backend="fa2")
+    w_fa2.plan(
+        indptr,
+        indices,
+        m_len,
+        n_len,
+        block_row,
+        block_col,
+        hq,
+        hk,
+        dim,
+        q_data_type=torch.float16,
+    )
+    o_fa2 = w_fa2.run(q, k, v)
+    torch.testing.assert_close(o_fa3, o_fa2, atol=1e-2, rtol=1e-2)
+
+
+def test_hopper_fa3_variable_block_sparse_gqa():
+    pytest.importorskip("einops")
+    hq, hk, dim = 16, 2, 128
+    block_row_sz = torch.tensor(
+        [[16, 8, 24, 16], [12, 20, 16, 16]], dtype=torch.int32, device="cuda"
+    )
+    block_col_sz = torch.tensor(
+        [[16, 32, 16, 32, 16, 16], [24, 16, 24, 16, 24, 24]],
+        dtype=torch.int32,
+        device="cuda",
+    )
+    block_mask_map = torch.tensor(
+        [
+            [[(h + r + c) % 2 == 0 for c in range(6)] for r in range(4)]
+            for h in range(hk)
+        ],
+        dtype=torch.bool,
+        device="cuda",
+    )
+    qo_len = int(block_row_sz[0].sum().item())
+    kv_len = int(block_col_sz[0].sum().item())
+
+    q = torch.randn(hq, qo_len, dim, dtype=torch.float16, device="cuda") * 0.2
+    k = torch.randn(hk, kv_len, dim, dtype=torch.float16, device="cuda") * 0.2
+    v = torch.randn(hk, kv_len, dim, dtype=torch.float16, device="cuda") * 0.2
+
+    w_fa3 = flashinfer.sparse.VariableBlockSparseAttentionWrapper(
+        _workspace(), backend="fa3"
+    )
+    w_fa3.plan(
+        block_mask_map,
+        block_row_sz,
+        block_col_sz,
+        hq,
+        hk,
+        dim,
+        q_data_type=torch.float16,
+    )
+    assert w_fa3._plan_info[10] == 1  # PACK_GQA active
+    assert w_fa3._plan_info[20] == 0  # split-KV disabled on sparse
+    o_fa3 = w_fa3.run(q, k, v)
+
+    w_fa2 = flashinfer.sparse.VariableBlockSparseAttentionWrapper(
+        _workspace(), backend="fa2"
+    )
+    w_fa2.plan(
+        block_mask_map,
+        block_row_sz,
+        block_col_sz,
+        hq,
+        hk,
+        dim,
+        q_data_type=torch.float16,
+    )
+    o_fa2 = w_fa2.run(q, k, v)
+    torch.testing.assert_close(o_fa3, o_fa2, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dim", [128, 256])
+@pytest.mark.parametrize("page_size", [16, 32])
+def test_hopper_paged_sliding_window_fast_path(dim, page_size):
+    hq, hk = 16, 2
+    dtype = torch.bfloat16
+    q_lens = [32, 7]
+    kv_lens = [512 + 9, 128 + 5]
+    window_left = 96
+    meta = _metadata(q_lens, kv_lens, page_size)
+    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _workspace(), "NHD", backend="fa3"
+    )
+    wrapper.plan(
+        **meta,
+        page_size=page_size,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        causal=True,
+        window_left=window_left,
+        q_data_type=dtype,
+    )
+    q = torch.randn(sum(q_lens), hq, dim, dtype=dtype, device="cuda") * 0.2
+    kv = _kv_data_with_nan_guard(
+        kv_lens, page_size, "NHD", hk, dim, dtype, meta, scale=0.2
+    )
+    out, lse = wrapper.run(q, kv, return_lse=True, lse_base="ln")
+    assert torch.isfinite(out).all()
+    _check(q, kv, meta, "NHD", kv_lens, out, lse, True, window_left, 0.0)

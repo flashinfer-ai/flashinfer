@@ -457,3 +457,242 @@ def test_native_short_query_wave_occupancy_routing(monkeypatch, use_cuda_graph):
         assert decide([32] * 8, hq=32, hk=16, sms=132, capacity=1024) == "fa2"
         assert decide([32] * 8, hq=32, hk=16, sms=132, capacity=512) == "fa3"
     assert not torch.cuda.is_initialized()
+
+
+def _make_cpu_wrapper(cls, **overrides):
+    w = cls.__new__(cls)
+    ws = torch.empty(1024, dtype=torch.uint8)
+    state = dict(
+        _float_workspace_buffer=ws,
+        _int_workspace_buffer=ws,
+        _pin_memory_int_workspace_buffer=ws,
+        _pin_memory_int_workspace_buffers=[ws, ws],
+        _pin_memory_copy_events=[
+            SimpleNamespace(query=lambda: True),
+            SimpleNamespace(query=lambda: True),
+        ],
+        _pin_buffer_idx=0,
+        _kv_lens_buffer=torch.empty(16, dtype=torch.int32),
+        _batch_invariant=None,
+        _requested_backend="fa3",
+        _backend="fa3",
+        _cuda_graph_backend=None,
+        _cuda_graph_fa3_disable_split_kv=None,
+        _jit_module=None,
+        _use_cuda_graph=False,
+        _custom_mask_buf=None,
+        _plan_info=None,
+        _variant_owns_mask=False,
+        _kv_layout="NHD",
+        device=torch.device("cpu"),
+        _max_total_num_rows=None,
+        _cudnn_mask_buffers=None,
+        _cudnn_mask_buffers_flat=(),
+        _cudnn_one_wave_buffers={},
+        _use_tensor_cores=True,
+        _cudnn_auto=False,
+        _cudnn_auto_frozen=None,
+    )
+    state.update(overrides)
+    w.__dict__.update(state)
+    return w
+
+
+def test_fixed_split_size_disables_fa3_split_kv_and_preserves_auto_routing(monkeypatch):
+    import flashinfer.decode as fd
+
+    monkeypatch.setattr(fp, "determine_attention_backend", lambda *a, **k: "fa3")
+    monkeypatch.setattr(fp, "get_device_sm_count", lambda device: 132)
+
+    # Short-query auto routing must not depend on float workspace size (preserving
+    # workspace_size -> reset_workspace_buffer -> plan agreement) and must stay on
+    # FA2 when split-KV is disallowed (e.g. positive fixed_split_size).
+    qo_indptr = torch.tensor([0, 64, 128], dtype=torch.int32)
+    for ws_bytes in (0, 32 << 20):
+        w_auto = _make_cpu_wrapper(
+            fp.BatchPrefillWithPagedKVCacheWrapper,
+            device=SimpleNamespace(type="cuda"),
+            _float_workspace_buffer=torch.empty(ws_bytes, dtype=torch.uint8),
+        )
+        for allow_split, expected_backend in [(True, "fa3"), (False, "fa2")]:
+            assert (
+                w_auto._determine_auto_backend(
+                    qo_indptr,
+                    0,
+                    False,
+                    False,
+                    torch.float16,
+                    torch.float16,
+                    128,
+                    128,
+                    32,
+                    8,
+                    max_kv_len=8192,
+                    allow_split_kv=allow_split,
+                )
+                == expected_backend
+            )
+
+    # Verify paged workspace_size() and plan() pass identical allow_split_kv under auto.
+    observed_allow: list[bool] = []
+    w_probe = _make_cpu_wrapper(
+        fp.BatchPrefillWithPagedKVCacheWrapper,
+        _requested_backend="auto",
+        _backend="auto",
+    )
+
+    def _record_allow(*args, **kwargs):
+        observed_allow.append(bool(kwargs["allow_split_kv"]))
+        raise AdmissionObserved
+
+    monkeypatch.setattr(w_probe, "_determine_auto_backend", _record_allow)
+    kv_indptr = torch.tensor([0, 512, 1024], dtype=torch.int32)
+    kv_indices = torch.arange(1024, dtype=torch.int32)
+    last_page = torch.tensor([16, 16], dtype=torch.int32)
+    paged_args = (qo_indptr, kv_indptr, kv_indices, last_page, 32, 8, 128, 16)
+    dec_args = (kv_indptr, kv_indices, last_page, 32, 8, 128, 16)
+    for fixed_split, expected_allow in [(None, True), (-1, True), (1, False)]:
+        observed_allow.clear()
+        for fn in (w_probe.workspace_size, w_probe.plan):
+            with pytest.raises(AdmissionObserved):
+                fn(
+                    *paged_args,
+                    causal=True,
+                    q_data_type=torch.float16,
+                    fixed_split_size=fixed_split,
+                )
+        assert observed_allow == [expected_allow, expected_allow]
+
+    # Verify explicit FA3 forwards disable_split_kv=True when fixed_split_size > 0
+    # across paged (workspace_size & plan), ragged (plan), and decode (workspace_size & plan).
+    ws_flags: list[bool] = []
+    plan_flags: list[bool] = []
+
+    class _FakeFA3Module:
+        def workspace_size(self, *args):
+            ws_flags.append(bool(args[-1]))
+            return (0, 4096)
+
+        def plan(self, *args):
+            plan_flags.append(bool(args[-1]))
+            raise AdmissionObserved
+
+    monkeypatch.setattr(
+        fp, "get_batch_prefill_module", lambda *a, **k: _FakeFA3Module()
+    )
+    monkeypatch.setattr(
+        fd, "get_batch_prefill_module", lambda *a, **k: _FakeFA3Module()
+    )
+
+    w_paged = _make_cpu_wrapper(fp.BatchPrefillWithPagedKVCacheWrapper)
+    w_ragged = _make_cpu_wrapper(fp.BatchPrefillWithRaggedKVCacheWrapper)
+    w_dec = _make_cpu_wrapper(fd.BatchDecodeWithPagedKVCacheWrapper)
+    ragged_kv_indptr = torch.tensor([0, 8192, 16384], dtype=torch.int32)
+
+    for fixed_split, disable_split, expected in [
+        (None, False, False),
+        (-1, False, False),
+        (16, False, True),
+        (None, True, True),
+    ]:
+        ws_flags.clear()
+        plan_flags.clear()
+        split_kw = dict(
+            q_data_type=torch.bfloat16,
+            fixed_split_size=fixed_split,
+            disable_split_kv=disable_split,
+        )
+        w_paged.workspace_size(*paged_args, causal=True, **split_kw)
+        with pytest.raises(AdmissionObserved):
+            w_paged.plan(*paged_args, causal=True, **split_kw)
+        with pytest.raises(AdmissionObserved):
+            w_ragged.plan(
+                qo_indptr, ragged_kv_indptr, 32, 8, 128, causal=True, **split_kw
+            )
+        w_dec.workspace_size(*dec_args, **split_kw)
+        with pytest.raises(AdmissionObserved):
+            w_dec.plan(*dec_args, **split_kw)
+        assert ws_flags == [expected, expected]
+        assert plan_flags == [expected, expected, expected]
+    assert not torch.cuda.is_initialized()
+
+
+@pytest.mark.parametrize("wrapper_kind", ["paged", "ragged", "decode"])
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [dict(disable_split_kv=True), dict(fixed_split_size=16)],
+)
+def test_cuda_graph_fa3_disable_split_kv_replan_preserves_state(
+    wrapper_kind, bad_kwargs
+):
+    import flashinfer.decode as fd
+
+    cls_map = {
+        "paged": fp.BatchPrefillWithPagedKVCacheWrapper,
+        "ragged": fp.BatchPrefillWithRaggedKVCacheWrapper,
+        "decode": fd.BatchDecodeWithPagedKVCacheWrapper,
+    }
+    w = _make_cpu_wrapper(
+        cls_map[wrapper_kind],
+        _use_cuda_graph=True,
+        _cuda_graph_backend="fa3",
+        _cuda_graph_fa3_disable_split_kv=False,
+        _plan_info=(1, 2, 3),
+        _qo_indptr_last=64,
+        _batch_size=2,
+        _fixed_batch_size=2,
+        _max_total_num_rows=64,
+        _head_dim_qk=128,
+        _head_dim_vo=128,
+        _max_q_len=32,
+        _max_kv_len=8192,
+        _use_token_head_sf=False,
+    )
+    with pytest.raises(ValueError, match="disable_split_kv"):
+        if wrapper_kind == "paged":
+            w.plan(
+                torch.tensor([0, 16, 32], dtype=torch.int32),
+                torch.tensor([0, 64, 128], dtype=torch.int32),
+                torch.arange(128, dtype=torch.int32),
+                torch.tensor([16, 16], dtype=torch.int32),
+                8,
+                1,
+                64,
+                16,
+                causal=True,
+                q_data_type=torch.bfloat16,
+                **bad_kwargs,
+            )
+        elif wrapper_kind == "ragged":
+            w.plan(
+                torch.tensor([0, 16, 32], dtype=torch.int32),
+                torch.tensor([0, 1024, 2048], dtype=torch.int32),
+                8,
+                1,
+                64,
+                causal=True,
+                q_data_type=torch.bfloat16,
+                **bad_kwargs,
+            )
+        else:
+            w.plan(
+                torch.tensor([0, 64, 128], dtype=torch.int32),
+                torch.arange(128, dtype=torch.int32),
+                torch.tensor([16, 16], dtype=torch.int32),
+                8,
+                1,
+                128,
+                16,
+                q_data_type=torch.bfloat16,
+                **bad_kwargs,
+            )
+    assert w._qo_indptr_last == 64
+    assert w._batch_size == 2
+    assert w._head_dim_qk == 128
+    assert w._head_dim_vo == 128
+    assert w._max_q_len == 32
+    assert w._max_kv_len == 8192
+    assert w._use_token_head_sf is False
+    assert w._plan_info == (1, 2, 3)
+    assert w._cuda_graph_fa3_disable_split_kv is False
+    assert not torch.cuda.is_initialized()

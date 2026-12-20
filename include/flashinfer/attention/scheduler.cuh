@@ -1651,86 +1651,136 @@ inline cudaError_t PrefillSM90PlanImpl(
       cta_num_splits(plan_info.split_kv ? num_sm90_ctas : 0, std::vector<IdType>()),
       cta_partial_slot_base(plan_info.split_kv ? num_sm90_ctas : 0, std::vector<IdType>());
 
+  // Group consecutive Q-tiles of the same request that share the same split count and have
+  // comparable per-split KV work (within 12.5%) so they are scheduled together in the same wave
+  // for L2 KV reuse while preserving global LPT makespan ordering across groups.
+  constexpr int kMaxL2GroupTiles = 16;
+  const int max_l2_group_tiles = std::min(kMaxL2GroupTiles, std::max(num_sm90_ctas, 1));
+  const bool use_splits = plan_info.split_kv && split_choice.any_split &&
+                          split_choice.per_tile_splits.size() == tile_works.size();
+
+  std::vector<int> req_tile_offsets(batch_size + 1, 0);
+  for (const auto& w : tile_works) {
+    ++req_tile_offsets[static_cast<size_t>(w.req_idx) + 1];
+  }
+  for (uint32_t r = 0; r < batch_size; ++r) {
+    req_tile_offsets[r + 1] += req_tile_offsets[r];
+  }
+  std::vector<int> req_tile_indices(tile_works.size());
+  std::vector<int> req_tile_cursor(req_tile_offsets.begin(), req_tile_offsets.begin() + batch_size);
+  for (size_t wi = 0; wi < tile_works.size(); ++wi) {
+    const size_t r = static_cast<size_t>(tile_works[wi].req_idx);
+    req_tile_indices[req_tile_cursor[r]++] = static_cast<int>(wi);
+  }
+
+  struct TileGroup {
+    int max_chunk_kv;
+    int num_splits;
+    int begin;
+    int end;
+  };
+  std::vector<TileGroup> tile_groups;
+  tile_groups.reserve(tile_works.size());
+
+  auto tile_num_splits = [&](int wi) -> int {
+    return use_splits ? split_choice.per_tile_splits[wi] : 1;
+  };
+  auto tile_chunk_kv = [&](int wi, int num_splits_w) -> int {
+    const int eff_kv = tile_works[wi].effective_kv_len;
+    return num_splits_w > 1 ? ceil_div(std::max(eff_kv, 1), num_splits_w) : eff_kv;
+  };
+
+  for (uint32_t r = 0; r < batch_size; ++r) {
+    int pos = req_tile_offsets[r];
+    const int req_end = req_tile_offsets[r + 1];
+    while (pos < req_end) {
+      const int begin = pos;
+      const int first_wi = req_tile_indices[pos];
+      const int group_splits = tile_num_splits(first_wi);
+      const int group_max_kv = tile_chunk_kv(first_wi, group_splits);
+      ++pos;
+      while (pos < req_end && pos - begin < max_l2_group_tiles) {
+        const int next_wi = req_tile_indices[pos];
+        const int next_splits = tile_num_splits(next_wi);
+        if (next_splits != group_splits) break;
+        const int next_kv = tile_chunk_kv(next_wi, next_splits);
+        if (int64_t(next_kv) * 8 < int64_t(group_max_kv) * 7) break;
+        ++pos;
+      }
+      tile_groups.push_back({group_max_kv, group_splits, begin, pos});
+    }
+  }
+  std::stable_sort(
+      tile_groups.begin(), tile_groups.end(),
+      [](const TileGroup& a, const TileGroup& b) { return a.max_chunk_kv > b.max_chunk_kv; });
+
+  auto assign_work = [&](const TileWork& w, uint32_t head_idx, float work_cost, int split_idx,
+                         int num_splits_w, IdType partial_slot_base) {
+    auto [cta_idx, accum_cost] = cta_cost_heap.pop();
+    cta_cost_heap.insert({cta_idx, accum_cost + work_cost});
+    cta_qo_tile_indices[cta_idx].push_back(w.qo_tile_idx);
+    cta_qo_indptr[cta_idx].push_back(qo_indptr_h[w.req_idx]);
+    cta_qo_len[cta_idx].push_back(w.qo_len);
+    cta_kv_indptr[cta_idx].push_back(kv_indptr_h[w.req_idx]);
+    cta_kv_len[cta_idx].push_back(w.kv_len);
+    cta_head_indices[cta_idx].push_back(head_idx);
+    cta_batch_indices[cta_idx].push_back(w.req_idx);
+    if (plan_info.split_kv) {
+      cta_split_idx[cta_idx].push_back(split_idx);
+      cta_num_splits[cta_idx].push_back(num_splits_w);
+      cta_partial_slot_base[cta_idx].push_back(partial_slot_base);
+    }
+  };
+
   std::vector<SplitMergeDesc<IdType>> merge_descs;
   std::vector<IdType> merge_row_indptr;
+  int64_t next_partial_slot = 0;
   if (plan_info.split_kv) {
     merge_descs.reserve(static_cast<size_t>(cap_merge_tiles));
     merge_row_indptr.reserve(static_cast<size_t>(cap_merge_tiles + 1));
     merge_row_indptr.push_back(0);
+  }
 
-    struct EmittedWork {
-      float cost;
-      int tile_idx;
-      uint32_t head_idx;
-      int split_idx;
-      int num_splits;
-      IdType partial_slot_base;
-    };
-    std::vector<EmittedWork> emitted;
-    emitted.reserve(static_cast<size_t>(cap_works));
-    int64_t next_partial_slot = 0;
-    const bool use_splits =
-        split_choice.any_split && split_choice.per_tile_splits.size() == tile_works.size();
-    for (size_t wi = 0; wi < tile_works.size(); ++wi) {
-      const auto& w = tile_works[wi];
-      const int num_splits_w = use_splits ? split_choice.per_tile_splits[wi] : 1;
-      const int chunk_kv = ceil_div(std::max(w.effective_kv_len, 1), num_splits_w);
-      const float split_cost = cost_function(cta_tile_q, chunk_kv);
-      for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
-        if (num_splits_w == 1) {
-          emitted.push_back({split_cost, static_cast<int>(wi), head_idx, 0, 1, 0});
-        } else {
+  IdType group_slot_bases[kMaxL2GroupTiles];
+  for (const auto& g : tile_groups) {
+    const int group_len = g.end - g.begin;
+    for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
+      if (g.num_splits == 1) {
+        for (int k = 0; k < group_len; ++k) {
+          const auto& w = tile_works[req_tile_indices[g.begin + k]];
+          const float tile_cost = cost_function(cta_tile_q, w.effective_kv_len);
+          assign_work(w, head_idx, tile_cost, 0, 1, 0);
+        }
+      } else {
+        const IdType base_qo_head =
+            static_cast<IdType>(plan_info.pack_gqa ? head_idx * group_size : head_idx);
+        for (int k = 0; k < group_len; ++k) {
+          const auto& w = tile_works[req_tile_indices[g.begin + k]];
           const IdType slot_base = static_cast<IdType>(next_partial_slot);
-          next_partial_slot += int64_t(w.valid_rows) * num_splits_w;
-          const IdType base_qo_head =
-              static_cast<IdType>(plan_info.pack_gqa ? head_idx * group_size : head_idx);
+          group_slot_bases[k] = slot_base;
+          next_partial_slot += int64_t(w.valid_rows) * g.num_splits;
           merge_descs.push_back({slot_base, qo_indptr_h[w.req_idx],
                                  static_cast<IdType>(w.qo_tile_idx * cta_tile_q), base_qo_head,
-                                 w.valid_rows, num_splits_w});
+                                 w.valid_rows, g.num_splits});
           merge_row_indptr.push_back(merge_row_indptr.back() + w.valid_rows);
-          for (int s = 0; s < num_splits_w; ++s) {
-            emitted.push_back(
-                {split_cost, static_cast<int>(wi), head_idx, s, num_splits_w, slot_base});
+        }
+        for (int s = 0; s < g.num_splits; ++s) {
+          for (int k = 0; k < group_len; ++k) {
+            const int wi = req_tile_indices[g.begin + k];
+            const auto& w = tile_works[wi];
+            const int chunk_kv = tile_chunk_kv(wi, g.num_splits);
+            const float split_cost = cost_function(cta_tile_q, chunk_kv);
+            assign_work(w, head_idx, split_cost, s, g.num_splits, group_slot_bases[k]);
           }
         }
       }
     }
+  }
+  if (plan_info.split_kv) {
     FLASHINFER_CHECK(next_partial_slot <= cap_partial_slots,
                      "SM90 split-KV partial slots exceed planned capacity");
     FLASHINFER_CHECK(static_cast<int64_t>(merge_descs.size()) <= cap_merge_tiles,
                      "SM90 split-KV merge tiles exceed planned capacity");
-    std::stable_sort(emitted.begin(), emitted.end(),
-                     [](const EmittedWork& a, const EmittedWork& b) { return a.cost > b.cost; });
-    for (const auto& e : emitted) {
-      const auto& w = tile_works[e.tile_idx];
-      auto [cta_idx, accum_cost] = cta_cost_heap.pop();
-      cta_cost_heap.insert({cta_idx, accum_cost + e.cost});
-      cta_qo_tile_indices[cta_idx].push_back(w.qo_tile_idx);
-      cta_qo_indptr[cta_idx].push_back(qo_indptr_h[w.req_idx]);
-      cta_qo_len[cta_idx].push_back(w.qo_len);
-      cta_kv_indptr[cta_idx].push_back(kv_indptr_h[w.req_idx]);
-      cta_kv_len[cta_idx].push_back(w.kv_len);
-      cta_head_indices[cta_idx].push_back(e.head_idx);
-      cta_batch_indices[cta_idx].push_back(w.req_idx);
-      cta_split_idx[cta_idx].push_back(e.split_idx);
-      cta_num_splits[cta_idx].push_back(e.num_splits);
-      cta_partial_slot_base[cta_idx].push_back(e.partial_slot_base);
-    }
-  } else {
-    for (const auto& w : tile_works) {
-      float tile_cost = cost_function(cta_tile_q, w.effective_kv_len);
-      for (uint32_t head_idx = 0; head_idx < num_heads; ++head_idx) {
-        auto [cta_idx, accum_cost] = cta_cost_heap.pop();
-        cta_cost_heap.insert({cta_idx, accum_cost + tile_cost});
-        cta_qo_tile_indices[cta_idx].push_back(w.qo_tile_idx);
-        cta_qo_indptr[cta_idx].push_back(qo_indptr_h[w.req_idx]);
-        cta_qo_len[cta_idx].push_back(w.qo_len);
-        cta_kv_indptr[cta_idx].push_back(kv_indptr_h[w.req_idx]);
-        cta_kv_len[cta_idx].push_back(w.kv_len);
-        cta_head_indices[cta_idx].push_back(head_idx);
-        cta_batch_indices[cta_idx].push_back(w.req_idx);
-      }
-    }
   }
 
   std::vector<IdType> work_indptr_vec(num_sm90_ctas + 1, 0);

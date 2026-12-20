@@ -4910,13 +4910,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
             get_device_sm_count(self.device) if self.device.type == "cuda" else None
         )
         total_rows = int(qo_indptr_host[-1])
-        float_ws = getattr(self, "_float_workspace_buffer", None)
-        min_split_float_bytes = 2 * 64 * (head_dim_vo + 1) * 4
-        can_split_kv = (
-            allow_split_kv
-            and not use_custom_mask
-            and (float_ws is None or float_ws.nbytes >= min_split_float_bytes)
-        )
+        can_split_kv = allow_split_kv and not use_custom_mask
         selection = _select_short_query_fa3_tile(
             q_lens.tolist(),
             total_rows,
@@ -5184,6 +5178,9 @@ class BatchPrefillWithPagedKVCacheWrapper:
         _check_head_dim(head_dim_qk, head_dim_vo, self._backend)
         if fixed_split_size is None:
             fixed_split_size = -1
+        fa3_disable_split_kv = bool(
+            disable_split_kv or fixed_split_size > 0 or has_multi_item_scoring
+        )
 
         # gqa_decode_fp8_paged_sm90: an fp8-Q plan behind backend="specialized"
         # (or an allowlisted backend="auto" route) is planned on the composable
@@ -5349,11 +5346,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     num_qo_heads,
                     num_kv_heads,
                     max_kv_len=ws_max_kv_len,
-                    allow_split_kv=(
-                        not disable_split_kv
-                        and window_left < 0
-                        and not has_multi_item_scoring
-                    ),
+                    allow_split_kv=not fa3_disable_split_kv and window_left < 0,
                 )
             # Re-check once "auto" has resolved to a concrete backend, before the
             # module build.
@@ -5418,7 +5411,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
             )
             args.append(False)  # fixed_uniform_q_len
         elif backend == "fa3":
-            args.append(bool(disable_split_kv or has_multi_item_scoring))
+            args.append(fa3_disable_split_kv)
         float_workspace_size, int_workspace_size = module.workspace_size(*args)
         return int(float_workspace_size), int(int_workspace_size)
 
@@ -5890,6 +5883,20 @@ class BatchPrefillWithPagedKVCacheWrapper:
             head_dim_vo = head_dim_qk
         if fixed_split_size is None:
             fixed_split_size = -1
+        fa3_disable_split_kv = bool(
+            disable_split_kv
+            or fixed_split_size > 0
+            or prefix_len_ptr is not None
+            or token_pos_in_items_ptr is not None
+            or max_item_len_ptr is not None
+        )
+        if self.is_cuda_graph_enabled:
+            prev_disable = getattr(self, "_cuda_graph_fa3_disable_split_kv", None)
+            if prev_disable is not None and prev_disable != fa3_disable_split_kv:
+                raise ValueError(
+                    "CUDA graph backend: cannot change disable_split_kv "
+                    "across FA3 replans"
+                )
 
         # Reject incompatible graph replans before changing any accepted plan
         # state (qo_indptr was staged to the host above, before the
@@ -5949,13 +5956,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 num_qo_heads,
                 num_kv_heads,
                 max_kv_len=int(max_kv_len),
-                allow_split_kv=(
-                    not disable_split_kv
-                    and window_left < 0
-                    and prefix_len_ptr is None
-                    and token_pos_in_items_ptr is None
-                    and max_item_len_ptr is None
-                ),
+                allow_split_kv=not fa3_disable_split_kv and window_left < 0,
             )
 
         planned_backend = (
@@ -6270,19 +6271,6 @@ class BatchPrefillWithPagedKVCacheWrapper:
                     raise ValueError(
                         f"CUDA graph backend: cannot refresh specialized plan ({reason})"
                     )
-        fa3_disable_split_kv = bool(
-            disable_split_kv
-            or prefix_len_ptr is not None
-            or token_pos_in_items_ptr is not None
-            or max_item_len_ptr is not None
-        )
-        if self.is_cuda_graph_enabled:
-            prev_disable = getattr(self, "_cuda_graph_fa3_disable_split_kv", None)
-            if prev_disable is not None and prev_disable != fa3_disable_split_kv:
-                raise ValueError(
-                    "CUDA graph backend: cannot change disable_split_kv "
-                    "across FA3 replans"
-                )
         # fa2 derives kv lengths from the page table and never reads this
         # buffer, so skip the copy, which syncs when the host lengths are
         # pageable. A cuDNN graph retained from an earlier plan still reads it.
@@ -8843,6 +8831,20 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             fixed_split_size = -1
         if logits_soft_cap is None:
             logits_soft_cap = 0.0
+        fa3_disable_split_kv = bool(
+            disable_split_kv
+            or fixed_split_size > 0
+            or prefix_len_ptr is not None
+            or token_pos_in_items_ptr is not None
+            or max_item_len_ptr is not None
+        )
+        if self.is_cuda_graph_enabled:
+            prev_disable = getattr(self, "_cuda_graph_fa3_disable_split_kv", None)
+            if prev_disable is not None and prev_disable != fa3_disable_split_kv:
+                raise ValueError(
+                    "CUDA graph backend: cannot change disable_split_kv "
+                    "across FA3 replans"
+                )
         if self._backend != "cute-dsl-rubin":
             self._head_dim_qk = head_dim_qk
             self._head_dim_vo = head_dim_vo
@@ -9015,19 +9017,7 @@ class BatchPrefillWithRaggedKVCacheWrapper:
         self._qo_indptr_last = int(qo_indptr_host[-1])
         total_num_rows = self._qo_indptr_last
 
-        fa3_disable_split_kv = bool(
-            disable_split_kv
-            or prefix_len_ptr is not None
-            or token_pos_in_items_ptr is not None
-            or max_item_len_ptr is not None
-        )
         if self.is_cuda_graph_enabled:
-            prev_disable = getattr(self, "_cuda_graph_fa3_disable_split_kv", None)
-            if prev_disable is not None and prev_disable != fa3_disable_split_kv:
-                raise ValueError(
-                    "CUDA graph backend: cannot change disable_split_kv "
-                    "across FA3 replans"
-                )
             if self._max_total_num_rows is None:
                 self._max_total_num_rows = total_num_rows
             elif total_num_rows > self._max_total_num_rows:

@@ -128,7 +128,11 @@ cannot fit the split schedule, the planner falls back cleanly to unsplit
 execution without raising. Under CUDA graph capture, split-KV reserves fixed
 workspace capacities and runs a persistent combine grid so `plan_info` stays
 invariant across replays; `disable_split_kv` cannot change across replans of a
-captured FA3 wrapper.
+captured FA3 wrapper. FA3 Split-KV is deterministic for a fixed plan because
+partials write to disjoint slots and `SplitKVCombineKernel` merges splits in a
+fixed order, but split counts depend on whole-batch occupancy and makespan.
+Passing `disable_split_kv=True` or a positive `fixed_split_size` disables FA3
+splitting so outputs remain batch-size invariant.
 
 CUDA graphs retain the kernel specialization and schedule pointers. Plan
 using the fixed row capacity and batch size to estimate the query length
