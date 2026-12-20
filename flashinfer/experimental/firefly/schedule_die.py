@@ -19,7 +19,7 @@ adds varies):
   (``pair_claim_words``, ``DieRules.claim_words``).
 """
 
-from .schedule import padded_rows
+from .schedule import GU_PAIR_EXP_RPE, GU_PAIR_PAD_LOW, padded_rows
 from .schedule_sm107 import SM107_CTA_SMEM
 
 # with split copies of the weights: the short batches' expected weight bytes per call from which their weight-major
@@ -272,10 +272,11 @@ def die_gate_up_w256(m, topk, h, total_experts):
 
 class DieRules:
     """The die decisions ``CuteMoE`` takes where the GPU has two locality domains (``CuteMoE.die_rules``), each for its
-    architecture: sm_107a's (``sm107``) or SM100 / SM103's; ``device_smem`` the device's shared memory per CTA."""
+    architecture: sm_107a's (``sm107``) or SM100 / SM103's (``sm103``: SM103's exceptions); ``device_smem`` the device's
+    shared memory per CTA."""
 
-    def __init__(self, sm107, device_smem):
-        self.sm107, self.device_smem = sm107, device_smem
+    def __init__(self, sm107, device_smem, sm103=False):
+        self.sm107, self.device_smem, self.sm103 = sm107, device_smem, sm103
         # the long batches' 1-CTA token-major down by die (long_down_smem): sm_107a bn 256, else the default
         self.long_down_bn = 256 if sm107 else None
 
@@ -302,6 +303,21 @@ class DieRules:
     def gate_up(self, m, topk, total_experts, gated):
         """By die (``by_die``), whether the gate/up runs by die too: always on sm_107a, else ``die_gate_up``."""
         return self.sm107 or die_gate_up(m, topk, total_experts, gated)
+
+    def w256_low_band(self, m, topk, total_experts):
+        """SM103, by die: whether both w256 GEMMs keep the form they take without w256 where the w256 range reaches
+        below the token-major gate/up pairs (under GU_PAIR_EXP_RPE routes per expert, expected rows padded to 256 above
+        GU_PAIR_PAD_LOW times those padded to 128: 128-130 routes per expert), where about half of the experts' pairs
+        hold a single 128-row block. There the w256 GEMMs by die measured slower on SM103 (the whole call 1.02-1.04x
+        in short bursts and 1.01-1.03x at the power limit, the gate/up's share the larger; DeepSeek V3, DeepSeek-V4.1
+        Flash, Qwen3.8-2.4T, both input scales and finalize settings); from where the token-major pairs start, 0.89-0.98x
+        in both. SM100 keeps them (faster at the power limit)."""
+        return (
+            self.sm103
+            and m * topk < GU_PAIR_EXP_RPE * total_experts
+            and padded_rows(m, topk, total_experts, 256)
+            > GU_PAIR_PAD_LOW * padded_rows(m, topk, total_experts, 128)
+        )
 
     def gate_up_w256(self, m, topk, h, total_experts):
         """By die (``by_die`` and ``gate_up``), whether the gated gate/up's CTA pairs run weight-major as without the

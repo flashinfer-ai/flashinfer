@@ -648,7 +648,11 @@ class CuteMoE:
         self.ld = self.sm107 or locality.supported(self.dev)
         self.rules = rubin.Rules() if self.sm107 else Rules()
         self.die_rules = (
-            schedule_die.DieRules(self.sm107, self.cta_smem) if self.ld else None
+            schedule_die.DieRules(
+                self.sm107, self.cta_smem, (props.major, props.minor) == (10, 3)
+            )
+            if self.ld
+            else None
         )
         # the tile counters (Rules / DieRules.claim_words; _claims) and the TMA descriptor copies (_tmaps; long_pdl:
         # the PDL down GEMM's copies in a second half)

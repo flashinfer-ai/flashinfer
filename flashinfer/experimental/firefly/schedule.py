@@ -484,14 +484,19 @@ class Rules:
         die_rules,
     ):
         """Which GEMMs use variable-N weight-major pairs (gate/up, down). On SM100 / SM103 the gate/up can
-        also pair beyond the token-major pairs' range (two), and the down decides independently."""
+        also pair beyond the token-major pairs' range (two), and the down decides independently; by die on SM103
+        neither below the token-major gate/up pairs (``DieRules.w256_low_band``)."""
         gate_up = (
             gated
             and self.gate_up_w256()
             and (not die_w1 or die_rules.gate_up_w256(m, topk, h, total_experts))
             and (two or self.gate_up_w256_pairs(m, topk, h, total_experts))
+            and not (die_w1 and die_rules.w256_low_band(m, topk, total_experts))
         )
-        return gate_up, self.down_w256(m, topk, i, total_experts, fused)
+        down = self.down_w256(m, topk, i, total_experts, fused) and not (
+            die_w2 and die_rules.w256_low_band(m, topk, total_experts)
+        )
+        return gate_up, down
 
     def gate_up_w256(self):
         """Long batches, the gated gate/up's CTA pairs (``two_cta_gate_up``): weight-major over each pair's live rows
