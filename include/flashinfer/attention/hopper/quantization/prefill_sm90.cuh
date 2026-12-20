@@ -486,7 +486,8 @@ cudaError_t BatchFP8PrefillWithRaggedKVCacheKernelTraitsDispatched(Params& param
   using IdType = typename KernelTraits::IdType;
 
   using CollectiveMainloop =
-      FP8CollectiveMainloop<typename Params::AdditionalParams, KernelTraits, CAUSAL>;
+      FP8CollectiveMainloop<typename Params::AdditionalParams, KernelTraits, CAUSAL,
+                            /*MASK_V_TAIL=*/true>;
   using CollectiveEpilogue = FP8CollectiveEpilogue<KernelTraits>;
   using Scheduler =
       std::conditional_t<SAME_SCHEDULE_FOR_ALL_HEADS, BatchPrefillTileScheduler<IdType>,

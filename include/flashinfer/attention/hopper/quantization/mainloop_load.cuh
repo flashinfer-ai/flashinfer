@@ -24,7 +24,7 @@ namespace flashinfer {
 
 using namespace cute;
 
-template <typename AdditionalParams, typename Ktraits, bool CAUSAL>
+template <typename AdditionalParams, typename Ktraits, bool CAUSAL, bool MASK_V_TAIL = false>
 struct FP8CollectiveMainloop {
   using DTypeQ = typename Ktraits::DTypeQ;
   using DTypeKV = typename Ktraits::DTypeKV;
@@ -245,6 +245,15 @@ struct FP8CollectiveMainloop {
     shared_storage.barrier_O.wait((work_idx + 1) % 2);
 
     pipeline_v.consumer_wait(smem_pipe_read);
+    if constexpr (MASK_V_TAIL) {
+      const int tail_valid_rows = kv_len - kv_tile_idx * CTA_KV;
+      if (tail_valid_rows > 0 && tail_valid_rows < CTA_KV) {
+        clear_rows_from<Ktraits::NUM_PRODUCER_THREADS>(sV(_, _, smem_pipe_read.index()),
+                                                       tail_valid_rows, threadIdx.x);
+        cutlass::arch::NamedBarrier::sync(Ktraits::NUM_PRODUCER_THREADS,
+                                          static_cast<int>(NamedBarriers::kProducerWG));
+      }
+    }
     pipeline_vt.producer_acquire(smem_pipe_write);
     v_tranposer.do_transpose(sV_src, sVt_tgt, smem_pipe_read.index());
     pipeline_vt.producer_commit(smem_pipe_write);
