@@ -78,9 +78,7 @@ namespace deep_gemm {
 // The host launch and the standalone JIT kernel must agree on every byte of dynamic SMEM.
 struct GemmSmemLayout {
   static constexpr int kCapacity = 232448;
-  // SM90 has a 228 KB shared memory carveout with 1 KB reserved per resident CTA (113 KB/CTA max
-  // for 2 CTAs/SM, 75 KB/CTA max for 3 CTAs/SM); cap dynamic SMEM at 112 KB (2 CTAs/SM) and
-  // 73 KB (3 CTAs/SM) to leave room for 1 KB static SMEM plus rounding headroom.
+  // Cap dynamic SMEM below 228 KB/2 and 228 KB/3 to leave static SMEM and rounding headroom.
   static constexpr int kTwoCtaCapacity = 114688;
   static constexpr int kThreeCtaCapacity = 74752;
   int d_bytes, a_stage_bytes, b_stage_bytes;
@@ -106,14 +104,20 @@ struct GemmSmemLayout {
 __host__ __device__ constexpr int get_ctas_per_sm(bool swap_ab, int block_m, int block_n,
                                                   int smem_size, int num_groups, int shape_k,
                                                   int num_tma_multicast) {
-  bool const is_narrow_three_cta =
-      (shape_k <= 512 && block_n <= 32) || (block_n == 8 && (shape_k % 512) == 0);
-  if (swap_ab && block_m == 64 && num_groups > 1 && num_tma_multicast == 1 && is_narrow_three_cta) {
-    if (smem_size <= GemmSmemLayout::kThreeCtaCapacity) {
+  bool const is_short_k_narrow = (shape_k <= 512 && block_n <= 32);
+  bool const is_long_k_narrow = (block_n == 8 && shape_k > 512 && (shape_k % 512) == 0 &&
+                                 smem_size == GemmSmemLayout(4, 64, 8, 128, true).size());
+  if (swap_ab && block_m == 64 && num_groups > 1 && num_tma_multicast == 1) {
+    if (is_long_k_narrow) {
       return 3;
     }
-    if (smem_size <= GemmSmemLayout::kTwoCtaCapacity) {
-      return 2;
+    if (is_short_k_narrow) {
+      if (smem_size <= GemmSmemLayout::kThreeCtaCapacity) {
+        return 3;
+      }
+      if (smem_size <= GemmSmemLayout::kTwoCtaCapacity) {
+        return 2;
+      }
     }
   }
   return 1;

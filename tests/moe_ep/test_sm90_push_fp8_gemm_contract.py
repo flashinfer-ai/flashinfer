@@ -190,8 +190,14 @@ def test_private_fp8_jit_tactic_probe_matches_grouped_dispatch() -> None:
     threshold = "m_per_expert_threshold=num_device_sms==78?257:65;"
     assert threshold in normalized_upstream
     assert threshold in normalized_private
-    assert "if(expected_m>=m_per_expert_threshold)" in normalized_upstream
-    assert "swap_ab=expected_m<m_per_expert_threshold;" in normalized_private
+    assert (
+        "if(expected_m>=m_per_expert_threshold||shape_n<64||(shape_n%64)!=0)"
+        in normalized_upstream
+    )
+    assert (
+        "swap_ab=expected_m<m_per_expert_threshold&&shape_n>=64&&(shape_n%64)==0;"
+        in normalized_private
+    )
     assert "swap_ab?deep_gemm::jit::get_best_gemm_config(" in normalized_private
 
     upstream_calls = config_calls(upstream_body)
@@ -205,7 +211,7 @@ def test_private_fp8_jit_tactic_probe_matches_grouped_dispatch() -> None:
     )
     assert (
         "if(swap_ab&&num_groups>1){returnget_best_grouped_swapab_config("
-        "shape_m,shape_n,shape_k,num_groups,num_device_sms);}" in jit_utils
+        "shape_m,shape_n,shape_k,num_device_sms);}" in jit_utils
     )
 
 
@@ -250,10 +256,6 @@ def test_deep_gemm_jit_register_and_spill_budget(tmp_path: Path) -> None:
     if not include_dir.is_dir():
         include_dir = jit_env.FLASHINFER_CSRC_DIR / "nv_internal" / "tensorrt_llm"
 
-    # (SwapAB, M tile, N tile, stages, K). Cover short-K (including 3-CTA/SM and
-    # 2-CTA/SM bm=64 with bn=8..32), divisible long-K, non-divisible long-K,
-    # ping-pong (bm=128, bn>=72, K>=1024), both store buffer counts, and
-    # nonuniform weight scales.
     cases = [
         (True, 64, 8, 4, 2048),
         (True, 64, 8, 4, 7168),
@@ -276,6 +278,7 @@ def test_deep_gemm_jit_register_and_spill_budget(tmp_path: Path) -> None:
         (True, 128, 72, 8, 7168),
         (True, 128, 80, 7, 7168),
         (True, 128, 96, 7, 7168),
+        (True, 128, 128, 5, 7168),
         (False, 64, 128, 8, 256),
         (False, 64, 128, 8, 7168),
         (False, 128, 80, 6, 7168),
@@ -302,7 +305,6 @@ __global__ void dummy_kernel() {
   void* p{i} = (void*)&{kernel}<{shape}, {stages}, 128, 128, 1, S{i},
                                  GroupedWithOffsetSchedulerInput{suffix}>;
 """
-    # Also verify Normal (including multicast=2), GroupedContiguous, GroupedMasked, StridedBatched.
     extra_cases = [
         ("Normal", False, 128, 128, 1, 5, 7168, 2, "NormalSchedulerInput"),
         ("Normal", True, 128, 32, 1, 8, 7168, 1, "NormalSchedulerInputSwapAB"),
@@ -372,16 +374,21 @@ __global__ void dummy_kernel() {
     )
     log = result.stdout + result.stderr
     assert result.returncode == 0, log
-    registers = re.findall(r"Used (\d+) registers", log)
-    assert len(registers) >= len(cases) + len(extra_cases), log
-    assert max(map(int, registers)) <= 232, log
+    kernel_entries = re.findall(
+        r"Compiling entry function '([^']*fp8_gemm_kernel[^']*)'"
+        r"(?:(?!Compiling entry function)[\s\S])*?Used (\d+) registers",
+        log,
+    )
+    assert len(kernel_entries) == len(cases) + len(extra_cases), log
+    assert max(int(r) for _, r in kernel_entries) <= 232, log
     # Verify 3-CTA/SM short-K SwapAB kernels stay <= 80 regs/thread (SM90 8-reg allocation
     # granularity: 80 * 256 * 3 = 61440 <= 65536; 81..85 would round to 88 -> 2 CTAs/SM)
     # and 2-CTA/SM kernels stay <= 128 regs/thread.
-    multi_cta_entries = re.findall(
-        r"Compiling entry function '([^']*fp8_gemm_kernel_swapAB[^']*)'[\s\S]*?Used (\d+) registers",
-        log,
-    )
+    multi_cta_entries = [
+        (symbol, reg_str)
+        for symbol, reg_str in kernel_entries
+        if "fp8_gemm_kernel_swapAB" in symbol
+    ]
     three_cta_checked = 0
     two_cta_checked = 0
     for symbol, reg_str in multi_cta_entries:

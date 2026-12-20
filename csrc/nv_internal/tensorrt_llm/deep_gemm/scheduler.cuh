@@ -416,8 +416,7 @@ struct GroupedWithOffsetScheduler {
     ++current_iter;
     auto const next_block_idx = current_iter * gridDim.x + blockIdx.x;
     if (next_block_idx >= curr_group_end_block) {
-      // Each end offset is also the next start. Skip empty and intervening groups
-      // without computing their scale offsets.
+      // Reuse the previous end offset and skip empty groups.
       do {
         if (++curr_group_idx >= kNumGroups) return false;
         m_offset = m_boundary;
@@ -489,8 +488,7 @@ struct GroupedWithOffsetSchedulerSwapAB {
     ++current_iter;
     auto const next_block_idx = current_iter * gridDim.x + blockIdx.x;
     if (next_block_idx >= curr_group_end_block) {
-      // Each end offset is also the next start. Skip empty and intervening groups
-      // without computing their scale offsets.
+      // Reuse the previous end offset and skip empty groups.
       do {
         if (++curr_group_idx >= kNumGroups) return false;
         n_offset = n_boundary;

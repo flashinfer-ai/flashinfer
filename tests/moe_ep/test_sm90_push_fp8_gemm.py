@@ -49,14 +49,15 @@ CASES = [
     pytest.param(
         16, 2560, 128, [128, 0, 1, 3] * 4, None, id="single-k-block-mixed-stores"
     ),
-    pytest.param(16, 2560, 640, [8] * 16, None, id="nonuniform-scale-tail"),
-    # Exercise 3-CTA/SM short-K (bn=24 s6 and bn=32 s5) with mixed TMA / warp-local /
-    # cross-warp stores, and 1D ping-pong bn=72/80/88/96.
+    pytest.param(16, 2560, 640, [8] * 16, None, id="swap-ab-k640-general-ring"),
+    pytest.param(
+        16, 1280, 640, [320] * 16, None, id="normal-bn120-second-weight-scale"
+    ),
     pytest.param(
         64,
         3072,
         256,
-        [24, 25, 1, 15, 0, 17, 8, 22] * 8,  # M//G = 14 -> 3-CTA/SM bm=64, bn=24, s6
+        [24, 25, 1, 15, 0, 17, 8, 22] * 8,
         None,
         id="three-cta-bn24-short-k-mixed-stores",
     ),
@@ -64,7 +65,7 @@ CASES = [
         16,
         3072,
         256,
-        [32, 1, 15, 64, 0, 33, 8, 25] * 2,  # M//G = 22 -> 3-CTA/SM bm=64, bn=32, s5
+        [32, 1, 15, 64, 0, 33, 8, 25] * 2,
         None,
         id="three-cta-bn32-short-k-mixed-stores",
     ),
@@ -72,25 +73,41 @@ CASES = [
         8,
         1024,
         1024,
-        [72, 73, 1, 144, 0, 72, 110, 8],  # M//G = 60 -> 78-SM 1D ping-pong bn=72
+        [72, 73, 1, 144, 0, 72, 110, 8],
         None,
-        id="pingpong-bn72-1d-mixed-stores",
+        id="two-wg-bn72-1d-mixed-stores",
     ),
     pytest.param(
         4,
+        4096,
         1024,
-        1024,
-        [96, 97, 8, 119],  # M//G = 80 -> 78-SM 1D ping-pong bn=96
+        [96, 97, 8, 119],
         None,
-        id="pingpong-bn96-1d-mixed-stores",
+        id="two-wg-bn96-1d-mixed-stores",
     ),
     pytest.param(
         4,
-        1024,
+        4096,
         7168,
-        [88, 89, 8, 71],  # M//G = 64 -> 132-SM 1D ping-pong bn=88 / 78-SM bn=80
+        [88, 89, 8, 71],
         None,
-        id="pingpong-h100-bn88-1d-mixed-stores",
+        id="two-wg-bn80-long-k-mixed-stores",
+    ),
+    pytest.param(
+        32,
+        2048,
+        7168,
+        [8, 1, 0, 2, 9, 0, 0, 0] * 4,
+        None,
+        id="long-k-three-cta-64x8-mixed-stores",
+    ),
+    pytest.param(
+        1,
+        8192,
+        1024,
+        [1024],
+        None,
+        id="single-group-multicast-excluded",
     ),
 ]
 

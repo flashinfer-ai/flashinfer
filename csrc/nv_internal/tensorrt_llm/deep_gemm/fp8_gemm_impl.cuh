@@ -41,7 +41,6 @@ static __device__ __forceinline__ void write_result_to_gmem(
   constexpr uint32_t int4_per_tile_line = BLOCK_N * sizeof(__nv_bfloat16) / sizeof(int4);
   uint32_t const int4_per_line = min(BLOCK_N, shape_n - n_offset) / 8;
   auto const* smem_d_int4 = reinterpret_cast<int4 const*>(smem_d);
-  // Cover 128-column rows with half a warp and 64-column rows with a quarter warp.
   constexpr uint32_t rows_per_warp =
       int4_per_tile_line == 16 ? 2 : (int4_per_tile_line == 8 ? 4 : 1);
   constexpr uint32_t lanes_per_row = 32 / rows_per_warp;
@@ -73,14 +72,40 @@ struct PipelineState {
   }
 };
 
+enum class KLoopKind {
+  ExactSingleRing,
+  DivisibleMultiRing,
+  SubRingDivisor,
+  ShortUnrolled,
+  LongAlignedRing,
+  GeneralRing,
+};
+
+template <uint32_t kNumStages, uint32_t kNumKBlocks>
+__host__ __device__ constexpr KLoopKind select_k_loop_kind() {
+  if constexpr (kNumKBlocks % kNumStages == 0) {
+    return kNumKBlocks == kNumStages ? KLoopKind::ExactSingleRing : KLoopKind::DivisibleMultiRing;
+  } else if constexpr (kNumKBlocks < kNumStages && kNumStages % kNumKBlocks == 0) {
+    return KLoopKind::SubRingDivisor;
+  } else if constexpr (kNumKBlocks <= 4) {
+    return KLoopKind::ShortUnrolled;
+  } else if constexpr (kNumKBlocks >= 2 * kNumStages) {
+    return KLoopKind::LongAlignedRing;
+  } else {
+    return KLoopKind::GeneralRing;
+  }
+}
+
+__host__ __device__ constexpr bool loop_peels_first_block(KLoopKind kind) {
+  return kind == KLoopKind::ExactSingleRing || kind == KLoopKind::SubRingDivisor ||
+         kind == KLoopKind::ShortUnrolled;
+}
+
 template <uint32_t kNumStages, uint32_t kNumKBlocks>
 constexpr bool kLoopPeelsFirstBlock =
-    (kNumKBlocks == kNumStages) || (kNumKBlocks < kNumStages && kNumStages % kNumKBlocks == 0) ||
-    (kNumKBlocks % kNumStages != 0 && kNumKBlocks <= 4);
+    loop_peels_first_block(select_k_loop_kind<kNumStages, kNumKBlocks>());
 
-// Advances `pipe` across tile boundaries while keeping stage indices compile-time constants
-// whenever kNumKBlocks is divisible by kNumStages (or in the aligned body of long-K loops).
-// The 40-register TMA producer sets kUnrollStages=false so 7-8 unrolled TMA copies cannot spill.
+// Keep the producer loop rolled to avoid spills at 40 registers.
 template <uint32_t kNumStages, uint32_t kNumKBlocks, bool kUnrollStages = true, typename Body>
 __device__ __forceinline__ void for_each_k_stage(PipelineState<kNumStages>& pipe,
                                                  Body const& body) {
@@ -105,31 +130,29 @@ __device__ __forceinline__ void for_each_k_stage(PipelineState<kNumStages>& pipe
     }
     return;
   }
-  if constexpr (kNumKBlocks % kNumStages == 0) {
-    // Stage is guaranteed 0 at every tile boundary; inner loop uses compile-time stage s.
-    constexpr uint32_t kNumIters = kNumKBlocks / kNumStages;
-    if constexpr (kNumIters == 1) {
-      uint32_t const phase = pipe.stage_phase;
-      body.template operator()<true>(0, 0, phase);
-      if constexpr (kNumStages > 1) {
+  constexpr KLoopKind kKind = select_k_loop_kind<kNumStages, kNumKBlocks>();
+  if constexpr (kKind == KLoopKind::ExactSingleRing) {
+    uint32_t const phase = pipe.stage_phase;
+    body.template operator()<true>(0, 0, phase);
+    if constexpr (kNumStages > 1) {
 #pragma unroll
-        for (uint32_t s = 1; s < kNumStages; ++s) {
-          body.template operator()<false>(s, s, phase);
-        }
-      }
-      pipe.stage_phase = phase ^ 1;
-    } else {
-#pragma unroll 1
-      for (uint32_t k_iter = 0; k_iter < kNumIters; ++k_iter) {
-        uint32_t const phase = pipe.stage_phase;
-#pragma unroll
-        for (uint32_t s = 0; s < kNumStages; ++s) {
-          body.template operator()<false>(k_iter * kNumStages + s, s, phase);
-        }
-        pipe.stage_phase = phase ^ 1;
+      for (uint32_t s = 1; s < kNumStages; ++s) {
+        body.template operator()<false>(s, s, phase);
       }
     }
-  } else if constexpr (kNumKBlocks < kNumStages && kNumStages % kNumKBlocks == 0) {
+    pipe.stage_phase = phase ^ 1;
+  } else if constexpr (kKind == KLoopKind::DivisibleMultiRing) {
+    constexpr uint32_t kNumIters = kNumKBlocks / kNumStages;
+#pragma unroll 1
+    for (uint32_t k_iter = 0; k_iter < kNumIters; ++k_iter) {
+      uint32_t const phase = pipe.stage_phase;
+#pragma unroll
+      for (uint32_t s = 0; s < kNumStages; ++s) {
+        body.template operator()<false>(k_iter * kNumStages + s, s, phase);
+      }
+      pipe.stage_phase = phase ^ 1;
+    }
+  } else if constexpr (kKind == KLoopKind::SubRingDivisor) {
     // Tile never wraps mid-tile (e.g. K=128/256/512 with 8 stages); phase is constant within tile.
     uint32_t const base_stage = pipe.stage_idx;
     uint32_t const phase = pipe.stage_phase;
@@ -146,7 +169,7 @@ __device__ __forceinline__ void for_each_k_stage(PipelineState<kNumStages>& pipe
       pipe.stage_phase = phase ^ 1;
     }
     pipe.stage_idx = next_stage;
-  } else if constexpr (kNumKBlocks <= 4) {
+  } else if constexpr (kKind == KLoopKind::ShortUnrolled) {
     body.template operator()<true>(0, pipe.stage_idx, pipe.stage_phase);
     pipe.advance();
     if constexpr (kNumKBlocks > 1) {
@@ -156,8 +179,7 @@ __device__ __forceinline__ void for_each_k_stage(PipelineState<kNumStages>& pipe
         pipe.advance();
       }
     }
-  } else if constexpr (kNumKBlocks >= 2 * kNumStages) {
-    // Align to stage 0, run compile-time unrolled full-ring chunks, then finish the wrap-free tail.
+  } else if constexpr (kKind == KLoopKind::LongAlignedRing) {
     uint32_t k_block = 0;
 #pragma unroll 1
     while (pipe.stage_idx != 0) {
@@ -236,12 +258,10 @@ template <bool kSwapAB, uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K, ui
 struct TileMma {
   static constexpr GemmSmemLayout kLayout{kNumStages, BLOCK_M, BLOCK_N, BLOCK_K, kSwapAB};
   static constexpr uint32_t kScaleStride = kLayout.scale_stride_bytes / sizeof(float);
-  static constexpr bool kMustUseUniformedScaleB = BLOCK_K % BLOCK_N == 0;
-  static constexpr bool kPingPong =
-      (BLOCK_M == 128 && BLOCK_N >= 72 && kNumKBlocks >= 8 && kNumStages >= 2);
+  static constexpr bool kUniformWeightScale = BLOCK_K % BLOCK_N == 0;
   using MMA = typename FP8MMASelector<BLOCK_N>::type;
   static constexpr int kNumAccum = MMA::kNumAccum;
-  static constexpr int kNumScales = kSwapAB ? kNumAccum / 4 : (kMustUseUniformedScaleB ? 1 : 2);
+  static constexpr int kNumScales = kSwapAB ? kNumAccum / 4 : (kUniformWeightScale ? 1 : 2);
   static constexpr uint64_t kADescStageStep = kLayout.a_stage_bytes >> 4;
   static constexpr uint64_t kBDescStageStep = kLayout.b_stage_bytes >> 4;
   static constexpr uint64_t kDescKStep = MMA::K >> 4;
@@ -257,13 +277,13 @@ struct TileMma {
   float const* weight_scales;
   uint64_t desc_a_root;
   uint64_t desc_b_root;
-  uint32_t num_former_iters;
+  uint32_t first_scale_fragments;
   bool has_second_scale_b;
   uint32_t warp_idx, lane_idx;
 
   __device__ __forceinline__ float2 load_weight_scales(uint32_t k_block) const {
     float2 scales{__ldg(weight_scales + k_block), 0.0f};
-    if constexpr (!kSwapAB && !kMustUseUniformedScaleB) {
+    if constexpr (!kSwapAB && !kUniformWeightScale) {
       if (has_second_scale_b) scales.y = __ldg(weight_scales + kNumKBlocks + k_block);
     }
     return scales;
@@ -282,7 +302,7 @@ struct TileMma {
       uint32_t const row = warp_idx * 16 + (lane_idx >> 2);
       float const a0 = ld_shared(act + row), a1 = ld_shared(act + row + 8);
       scales[0] = {a0 * weight.x, a1 * weight.x};
-      if constexpr (!kMustUseUniformedScaleB) scales[1] = {a0 * weight.y, a1 * weight.y};
+      if constexpr (!kUniformWeightScale) scales[1] = {a0 * weight.y, a1 * weight.y};
     }
   }
 
@@ -290,15 +310,9 @@ struct TileMma {
   __device__ __forceinline__ void step(uint32_t k_block, uint32_t stage, uint32_t phase,
                                        float (&accum)[kNumAccum],
                                        float (&final_accum)[kNumAccum]) const {
-    // Issue CTA-uniform weight scale load before TMA wait; consumed while WGMMA executes.
     auto const weight = load_weight_scales(k_block);
     full_barriers_base[stage].wait(phase);
 
-    if constexpr (kPingPong) {
-      // Stagger the two math warpgroups so one warpgroup's FP32 scale promotion overlaps
-      // the other warpgroup's WGMMA execution without contending on FP32 cores.
-      cutlass::arch::NamedBarrier::sync(256u, 1u + (warp_idx >> 2));
-    }
     uint64_t const desc_a_stage = desc_a_root + uint64_t(stage) * kADescStageStep;
     uint64_t const desc_b_stage = desc_b_root + uint64_t(stage) * kBDescStageStep;
 #pragma unroll
@@ -309,12 +323,7 @@ struct TileMma {
       MMA::wgmma(desc_a_stage + k * kDescKStep, desc_b_stage + k * kDescKStep, accum, k != 0);
     }
     warpgroup_commit_batch();
-    if constexpr (kPingPong) {
-      cutlass::arch::NamedBarrier::arrive(256u, 1u + ((warp_idx >> 2) ^ 1u));
-    }
 
-    // Overlap act-scale SMEM load and scale multiplication with WGMMA execution.
-    // `stage` stays pinned until empty_barriers_base[stage] arrives below.
     float2 scales[kNumScales];
     load_scales(stage, weight, scales);
 
@@ -322,22 +331,12 @@ struct TileMma {
 #pragma unroll
     for (int i = 0; i < kNumAccum; ++i) warpgroup_fence_operand(accum[i]);
 
-    auto release_stage = [&]() {
-      // Order all lanes' generic-proxy ld_shared(smem_scales[stage]) before releasing the stage
-      // barrier to the async-proxy TMA producer (PTX async-proxy ordering).
-      cutlass::arch::fence_view_async_shared();
-      __syncwarp();
-      if constexpr (kNumTMAMulticast == 1) {
-        if (lane_idx == 0) empty_barriers_base[stage].arrive();
-      } else {
-        if (lane_idx < kNumTMAMulticast) empty_barriers_base[stage].arrive(lane_idx);
-      }
-    };
-    if constexpr (kPingPong) {
-      // Ping-pong warpgroups already stagger WGMMA and scale promotion; releasing before promotion
-      // avoids keeping the stage barrier live across large accumulators (e.g. BLOCK_N=80) and
-      // prevents register spilling under __launch_bounds__(384, 1).
-      release_stage();
+    // Complete all lanes' scale reads before releasing this stage for TMA reuse.
+    __syncwarp();
+    if constexpr (kNumTMAMulticast == 1) {
+      if (lane_idx == 0) empty_barriers_base[stage].arrive();
+    } else {
+      if (lane_idx < kNumTMAMulticast) empty_barriers_base[stage].arrive(lane_idx);
     }
 
 #pragma unroll
@@ -348,7 +347,7 @@ struct TileMma {
       } else if constexpr (kNumScales == 1) {
         scale = scales[0];
       } else {
-        scale = static_cast<uint32_t>(i) < num_former_iters ? scales[0] : scales[1];
+        scale = static_cast<uint32_t>(i) < first_scale_fragments ? scales[0] : scales[1];
       }
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
@@ -361,10 +360,6 @@ struct TileMma {
           final_accum[idx] += factor * accum[idx];
         }
       }
-    }
-
-    if constexpr (!kPingPong) {
-      release_stage();
     }
   }
 
@@ -493,7 +488,6 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
   else
     __syncthreads();
 
-  // Each side advances once per real K block, including across tile boundaries.
   PipelineState<kNumStages> pipe;
   uint32_t m_block_idx, n_block_idx;
   if (threadIdx.x >= kNumMathThreads) {
@@ -544,15 +538,10 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
   using WGMMA = typename FP8MMASelector<BLOCK_N>::type;
   uint64_t const desc_a_root = make_smem_desc(smem_a + math_wg_idx * WGMMA::M * BLOCK_K, 1).desc_;
   uint64_t const desc_b_root = make_smem_desc(smem_b, 1).desc_;
-  constexpr bool kPingPong =
-      (BLOCK_M == 128 && BLOCK_N >= 72 && kNumKBlocks >= 8 && kNumStages >= 2);
-  static_assert(!kPingPong || kNumMathThreads == 256, "Ping-pong requires 2 math warpgroups");
-  if constexpr (kPingPong) {
-    // Prime barrier 1 from WG1 so WG0 enters the first K-block immediately while WG1 waits.
-    if (math_wg_idx == 1) cutlass::arch::NamedBarrier::arrive(kNumMathThreads, 1u);
-  }
-  bool tma_store_in_flight = false;
-  bool prev_cross_warp_read = false;
+  using TileMmaType =
+      TileMma<kSwapAB, BLOCK_M, BLOCK_N, BLOCK_K, kNumStages, kNumKBlocks, kNumTMAMulticast>;
+  enum class PrevStoreState : uint8_t { None, CrossWarpRead, TmaInFlight };
+  PrevStoreState prev_store = PrevStoreState::None;
   while (scheduler.get_next_block(m_block_idx, n_block_idx)) {
     uint32_t const col = (kSwapAB ? m_block_idx : n_block_idx) * kCols;
     uint32_t scale_base;
@@ -565,18 +554,18 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
     }
     auto const* local_scales =
         weight_scales + static_cast<uint64_t>(scale_base + col / BLOCK_K) * kNumKBlocks;
-    uint32_t num_former_iters = kCols / 8;
+    uint32_t first_scale_fragments = kCols / 8;
     bool has_second_scale_b = false;
     if constexpr (!kSwapAB && BLOCK_K % BLOCK_N != 0) {
-      num_former_iters = min(BLOCK_N, BLOCK_K - col % BLOCK_K) / 8;
+      first_scale_fragments = min(BLOCK_N, BLOCK_K - col % BLOCK_K) / 8;
       uint32_t const num_full_iters = min(kShapeCols - col, BLOCK_N) / 8;
-      has_second_scale_b = num_former_iters < num_full_iters;
+      has_second_scale_b = first_scale_fragments < num_full_iters;
     }
 
     float final_accum[WGMMA::kNumAccum];
-    TileMma<kSwapAB, BLOCK_M, BLOCK_N, BLOCK_K, kNumStages, kNumKBlocks, kNumTMAMulticast> mma{
-        full_barriers_base, empty_barriers_base, smem_scales,        local_scales, desc_a_root,
-        desc_b_root,        num_former_iters,    has_second_scale_b, warp_idx,     lane_idx};
+    TileMmaType mma{
+        full_barriers_base, empty_barriers_base,   smem_scales,        local_scales, desc_a_root,
+        desc_b_root,        first_scale_fragments, has_second_scale_b, warp_idx,     lane_idx};
     mma.compute(pipe, final_accum);
 
     uint32_t row, boundary = 0;
@@ -594,14 +583,14 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
     auto* smem_d_cur =
         smem_d + (kNumDBuffers == 2 ? (scheduler.current_iter & 1) * BLOCK_M * BLOCK_N : 0);
 
-    // This flag is uniform across the math threads. Only the issuer can wait on the store.
+    // This state is uniform across the math threads. Only the issuer can wait on the store.
     if constexpr (kNumDBuffers == 1) {
-      if (tma_store_in_flight) {
+      if (prev_store == PrevStoreState::TmaInFlight) {
         if (threadIdx.x == 0) cute::tma_store_wait<0>();
         cutlass::arch::NamedBarrier(kNumMathThreads).sync();
       }
-    } else if (warp_local_store && (tma_store_in_flight || prev_cross_warp_read)) {
-      if (threadIdx.x == 0 && tma_store_in_flight) cute::tma_store_wait<0>();
+    } else if (warp_local_store && prev_store != PrevStoreState::None) {
+      if (threadIdx.x == 0 && prev_store == PrevStoreState::TmaInFlight) cute::tma_store_wait<0>();
       cutlass::arch::NamedBarrier(kNumMathThreads).sync();
     }
     store_fragment<kSwapAB, BLOCK_M, BLOCK_N>(smem_d_cur, final_accum, warp_idx, lane_idx);
@@ -618,13 +607,14 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
             reinterpret_cast<int4*>(gmem_d + uint64_t(row + r) * kShapeCols + col + col_offset);
         *dst = ld_shared(src);
       }
-      if constexpr (kNumDBuffers == 1) __syncwarp();
-      tma_store_in_flight = false;
-      prev_cross_warp_read = false;
+      // Retire all lanes' divergent reads before any later STSM can reuse smem_d_cur.
+      __syncwarp();
+      prev_store = PrevStoreState::None;
     } else {
       if (!cross_boundary) cute::tma_store_fence();
       if constexpr (kNumDBuffers == 2) {
-        if (threadIdx.x == 0 && tma_store_in_flight) cute::tma_store_wait<0>();
+        if (threadIdx.x == 0 && prev_store == PrevStoreState::TmaInFlight)
+          cute::tma_store_wait<0>();
       }
       // With two D buffers this also retires all readers of the previous tile before reuse.
       cutlass::arch::NamedBarrier(kNumMathThreads).sync();
@@ -636,8 +626,9 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
       } else {
         if constexpr (kStrided) {
           auto const local_row = (kSwapAB ? n_block_idx : m_block_idx) * kRows;
-          auto* dst = gmem_d + scheduler.curr_group_idx * problem_input.stride_d +
-                      local_row * problem_input.ld_d;
+          auto* dst = gmem_d +
+                      static_cast<uint64_t>(scheduler.curr_group_idx) * problem_input.stride_d +
+                      static_cast<uint64_t>(local_row) * problem_input.ld_d;
           if constexpr (kSwapAB)
             boundary = problem_input.shape_n;
           else
@@ -652,15 +643,12 @@ __device__ __forceinline__ void fp8_gemm_impl(__nv_bfloat16* gmem_d, float const
         // A single buffer cannot be overwritten until all warps finish reading it.
         if constexpr (kNumDBuffers == 1) cutlass::arch::NamedBarrier(kNumMathThreads).sync();
       }
-      tma_store_in_flight = !cross_boundary;
-      prev_cross_warp_read = cross_boundary && (kNumDBuffers == 2);
+      prev_store = !cross_boundary
+                       ? PrevStoreState::TmaInFlight
+                       : (kNumDBuffers == 2 ? PrevStoreState::CrossWarpRead : PrevStoreState::None);
     }
   }
-  if constexpr (kPingPong) {
-    // Balance WG1's trailing arrival on barrier 1 so both ping-pong barriers exit cleanly at 0.
-    if (math_wg_idx == 0) cutlass::arch::NamedBarrier::sync(kNumMathThreads, 1u);
-  }
-  if (threadIdx.x == 0 && tma_store_in_flight) cute::tma_store_wait<0>();
+  if (threadIdx.x == 0 && prev_store == PrevStoreState::TmaInFlight) cute::tma_store_wait<0>();
 }
 
 }  // namespace detail
@@ -695,13 +683,11 @@ __global__ void __launch_bounds__(
     get_num_threads_per_sm<kNumTMAThreads, kNumMathThreadsPerGroup>(BLOCK_M),
     get_ctas_per_sm_for_layout(true, BLOCK_M, BLOCK_N, BLOCK_K, kNumStages, kNumGroups, SHAPE_K,
                                kNumTMAMulticast))
-    fp8_gemm_kernel_swapAB(
-        __nv_bfloat16* gmem_d, float* scales_a, InputType problem_input,
-        const __grid_constant__ CUtensorMap tensor_map_a,  // weight (previously act)
-        const __grid_constant__ CUtensorMap tensor_map_b,  // act (previously weight)
-        const __grid_constant__ CUtensorMap
-            tensor_map_scales_b,  // act scales (previously tensor_map_scales_a)
-        const __grid_constant__ CUtensorMap tensor_map_d) {
+    fp8_gemm_kernel_swapAB(__nv_bfloat16* gmem_d, float* scales_a, InputType problem_input,
+                           const __grid_constant__ CUtensorMap tensor_map_a,         // weight
+                           const __grid_constant__ CUtensorMap tensor_map_b,         // act
+                           const __grid_constant__ CUtensorMap tensor_map_scales_b,  // act scales
+                           const __grid_constant__ CUtensorMap tensor_map_d) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 900)) or defined(__CLION_IDE__)
   constexpr int kCtasPerSm = get_ctas_per_sm_for_layout(true, BLOCK_M, BLOCK_N, BLOCK_K, kNumStages,
                                                         kNumGroups, SHAPE_K, kNumTMAMulticast);
