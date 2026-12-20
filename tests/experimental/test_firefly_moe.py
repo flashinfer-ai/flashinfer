@@ -1226,6 +1226,46 @@ def _gemms(moe, m, weights):
     ]
 
 
+def test_firefly_die_w256_low_band():
+    """SM103 by die: neither w256 GEMM below the token-major gate/up pairs (128-130 routes per expert); SM100 and
+    SM103 without the dies keep them."""
+    from flashinfer.experimental.firefly.schedule import Rules
+    from flashinfer.experimental.firefly.schedule_die import DieRules
+
+    sm103, sm100 = DieRules(False, 232448, True), DieRules(False, 232448)
+    rules = Rules()
+    # (topk, experts, H, I, the token-major pairs' first M): DeepSeek V3, DeepSeek-V4.1 Flash, Qwen3.8-2.4T
+    for topk, experts, h, i, start in (
+        (8, 256, 7168, 2048, 4169),
+        (6, 384, 5120, 2304, 8339),
+        (10, 512, 8192, 2048, 6671),
+    ):
+        m = 128 * experts // topk
+        assert sm103.w256_low_band(m, topk, experts)
+        assert sm103.w256_low_band(start - 1, topk, experts)
+        assert not sm103.w256_low_band(start, topk, experts)
+        assert not sm100.w256_low_band(m, topk, experts)
+
+        def w256(die_rules, die):
+            return rules.w256(
+                m,
+                topk,
+                h,
+                i,
+                experts,
+                two=False,
+                gated=True,
+                fused=False,
+                die_w1=die,
+                die_w2=die,
+                die_rules=die_rules,
+            )
+
+        assert w256(sm100, True) == (True, True)
+        assert w256(sm103, False) == (True, True)
+        assert w256(sm103, True) == (False, False)
+
+
 def test_firefly_w256_rotation_scope():
     """Leave single-row experts and mixed pair counts near a boundary in the original order; else the
     pair rows most experts have."""
