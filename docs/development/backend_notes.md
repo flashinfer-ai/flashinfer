@@ -113,9 +113,10 @@ Packing must reduce the tile count and fit the persistent schedule in the
 integer workspace with at most 4096 tiles per KV head. The 64-row packed
 kernel uses a 3-stage KV pipeline (`CTA_KV = 64` for `HEAD_DIM_VO == 256`,
 `128` otherwise) and keeps QK and PV overlapped in its single consumer
-warpgroup; 128-row packed paged kernels use a 2-stage pipeline with
-`CTA_KV = 64` for `HEAD_DIM_VO == 256` and `128` otherwise (unpacked paged
-`HEAD_DIM_VO == 256` keeps `CTA_KV = 32`).
+warpgroup; 16-bit non-multi-item-scoring paged kernels use `CTA_KV = 64` for
+`HEAD_DIM_VO == 256` and `128` otherwise (3 stages for `HEAD_DIM_VO == 64` and
+2 stages for `128`/`256`), while FP8 and multi-item-scoring unpacked paged
+kernels keep `CTA_KV = 32` for `256` and `96` otherwise.
 
 ### Hopper FA3 Split-KV
 
@@ -145,6 +146,10 @@ FA3 when the packed query reaches 64 rows, tiles reach at least
 for 2-warpgroup `CTA_Q = 128` across KV heads (using the same wave-aware
 64- vs 128-row tile selection as `PrefillSM90Plan`), and the tiles are at
 least half full on average. The cuDNN admission checks below still apply.
+Hopper FA3 paged kernels require equal K and V page and token strides
+(`k_page_stride == v_page_stride` and `k_stride_n == v_stride_n`); because
+`plan()` does not receive the K/V tensors, callers with unequal K/V cache
+strides should pass `backend="fa2"` explicitly.
 
 ### Hopper ragged declaration cache
 

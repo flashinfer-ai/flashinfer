@@ -1229,7 +1229,9 @@ def test_hopper_paged_uniform_tile_regimes(dim, page_size, regime):
         q_lens = [1, 2, 1, 3]
         kv_lens = [320 + 5, 16 + 1, 7, 128 + 15]
     else:
-        hq, hk = 32, 4
+        # 5 CTA_Q=128 tiles (< SM count even on 16/18-SM MIG partitions) with max_kv >= 1024
+        # keeps split-over-Q64 active and selects [128, 1] across all Hopper SM counts.
+        hq, hk = 8, 1
         q_lens = [32, 17, 1]
         kv_lens = [1024 + 9, 80 + 3, 16 + 1]
     meta = _metadata(q_lens, kv_lens, page_size)
