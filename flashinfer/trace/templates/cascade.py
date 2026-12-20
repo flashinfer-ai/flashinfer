@@ -29,14 +29,14 @@ def _merge_state_reference(v_a, s_a, v_b, s_b):
     # s_a, s_b are log2-scale logsumexp values; convert to natural scale
     s_a = s_a.to(torch.float32) * math.log(2.0)
     s_b = s_b.to(torch.float32) * math.log(2.0)
-    v_a = v_a.to(torch.float32)
-    v_b = v_b.to(torch.float32)
+    v_a_f32 = v_a.to(torch.float32)
+    v_b_f32 = v_b.to(torch.float32)
     s_max = torch.maximum(s_a, s_b)
     exp_a = torch.exp(s_a - s_max)
     exp_b = torch.exp(s_b - s_max)
     exp_sum = exp_a + exp_b
     v_merged = (
-        v_a * exp_a.unsqueeze(-1) + v_b * exp_b.unsqueeze(-1)
+        v_a_f32 * exp_a.unsqueeze(-1) + v_b_f32 * exp_b.unsqueeze(-1)
     ) / exp_sum.unsqueeze(-1)
     s_merged = (s_max + torch.log(exp_sum)) / math.log(2.0)
     return v_merged.to(v_a.dtype), s_merged.to(torch.float32)
