@@ -127,7 +127,7 @@ def _gdn_decode_init(
     }
 
 
-gated_delta_rule_decode_trace = TraceTemplate(
+_gdn_decode_trace = TraceTemplate(
     op_type="gdn",
     name_prefix="gdn_decode",
     description=(
@@ -221,7 +221,21 @@ gated_delta_rule_decode_trace = TraceTemplate(
     init=_gdn_decode_init,
 )
 
-_gdn_decode_pretranspose_trace = deepcopy(gated_delta_rule_decode_trace)
+
+def _gdn_decode_output_matches_query(q, output):
+    # Replay has no output buffer and always casts the result to q.dtype.
+    return output is None or q is None or output.dtype == q.dtype
+
+
+def gated_delta_rule_decode_trace(**kwargs):
+    if not _gdn_decode_output_matches_query(kwargs.get("q"), kwargs.get("output")):
+        return None
+    return _gdn_decode_trace
+
+
+gated_delta_rule_decode_trace.templates = [_gdn_decode_trace]  # type: ignore[attr-defined]
+
+_gdn_decode_pretranspose_trace = deepcopy(_gdn_decode_trace)
 _gdn_decode_pretranspose_trace.name_prefix = "gdn_decode_pretranspose"
 _gdn_decode_pretranspose_trace.description = (
     "Single-token GVA decode with K-last state layout."
@@ -242,6 +256,7 @@ def gated_delta_rule_decode_pretranspose_trace(**kwargs):
         kwargs.get("initial_state") is not None
         or kwargs.get("disable_state_update", False)
         or (q is not None and q.shape[1] != 1)
+        or not _gdn_decode_output_matches_query(q, kwargs.get("output"))
     ):
         return None
     return _gdn_decode_pretranspose_trace

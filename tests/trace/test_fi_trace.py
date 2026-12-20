@@ -1485,6 +1485,29 @@ def test_gdn_decode_trace_replays_direct_state(pretranspose, normalize, scale):
     assert definition["name"].startswith(prefix + "_qk")
 
 
+@pytest.mark.parametrize("pretranspose", [False, True])
+def test_gdn_decode_trace_output_buffer_dtype(pretranspose):
+    from flashinfer.gdn_decode import (
+        gated_delta_rule_decode,
+        gated_delta_rule_decode_pretranspose,
+    )
+
+    decode = (
+        gated_delta_rule_decode_pretranspose
+        if pretranspose
+        else gated_delta_rule_decode
+    )
+    args = decode.fi_init(batch_size=2, device="cpu")
+    for name in ("q", "k", "v"):
+        args[name] = args[name].half()
+    output = torch.empty_like(args["v"])
+    assert (
+        decode.fi_trace(**args, output=output)["outputs"]["output"]["dtype"]
+        == "float16"
+    )
+    assert decode.fi_trace(**args, output=output.bfloat16()) == {}
+
+
 def test_gdn_pretranspose_skips_calls_without_a_direct_single_token_update():
     from flashinfer.gdn_decode import gated_delta_rule_decode_pretranspose as decode
 
