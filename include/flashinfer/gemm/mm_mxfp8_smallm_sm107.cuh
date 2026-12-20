@@ -457,6 +457,30 @@ DEVI Offset sfoff(Offset r, Offset k4d4) {
 }
 
 // ---------------------------------------------------------------------------
+// Programmatic dependent launch (PDL).  The stock mm_mxfp8 kernels this backend
+// replaces are PDL kernels: launched with the programmatic-stream-serialization
+// attribute, their blocks become resident while the previous kernel of the
+// stream is still running and wait for it before touching memory.  A plain
+// launch in the same position cannot start until that kernel has fully retired
+// and its successor cannot start until this one has, which in a serving decode
+// graph (PDL producers in front, PDL consumers behind, other streams sharing
+// the device) costs more than the kernel's whole single-stream advantage.
+//   kPdlOff    plain launch; no wait, no release (the generic fallback routes)
+//   kPdlWait   wait for the previous kernel at entry; dependents start when
+//              this kernel completes
+//   kPdlEntry  as kPdlWait, and release the dependents right after the wait,
+//              so the stream's next PDL kernel is resident (and waiting) while
+//              this one runs
+// kmain's own default stays kPdlOff; the measured routes are launched as
+// their PDL twins unless the caller turns PDL off, like the stock kernels.
+// Which of the two PDL modes a route's twin takes is measured, like the route
+// itself: see pdl_mode() next to the launch<> sites.
+// ---------------------------------------------------------------------------
+inline constexpr int kPdlOff = 0;
+inline constexpr int kPdlWait = 1;
+inline constexpr int kPdlEntry = 2;
+
+// ---------------------------------------------------------------------------
 // NSUB : 16-row n sub-tiles handled by one warp      (per-warp n tile = 16*NSUB)
 // WN   : warps splitting the n range of the CTA      (CTA n tile = 16*NSUB*WN)
 // WK   : warps splitting the k range of the CTA      (reduced through smem)
@@ -466,7 +490,7 @@ template <int MSUB, int NSUB, int WN, int WK, bool PIPE = false, int BPS = 1, bo
           int CLSC = 0, bool SCV = true, bool HALF = false, int GPW = 0, bool Q32 = false,
           bool AFFB = false, bool AFFA = false, bool FS = false, bool DACC = false, int CM = 0,
           int CN = 0, int CK = 0, int CGPC = 0, bool L2P = false, bool MBH = false,
-          bool L1B = false, bool WIDE = false>
+          bool L1B = false, bool WIDE = false, int PDL = kPdlOff>
 __global__ void __launch_bounds__(32 * WN * WK, BPS) __cluster_dims__(1, (CLSC > 0 ? CLSC : 1), 1)
     kmain(const uint8_t* __restrict__ aq, const uint8_t* __restrict__ bq,
           const uint8_t* __restrict__ asf, const uint8_t* __restrict__ bsf,
@@ -491,6 +515,12 @@ __global__ void __launch_bounds__(32 * WN * WK, BPS) __cluster_dims__(1, (CLSC >
   constexpr int NTH = 32 * WN * WK;
   constexpr int NTP = NTOT + 4;  // pad so warp-fold stores hit 32 distinct banks
   const int cls = CLUSTER ? (CLSC ? CLSC : CLS) : 1;
+
+  // Nothing above reads or writes memory.  The activation and its scales may
+  // be the previous kernel's output, so every thread waits here first.  A
+  // dependent released here still waits for this kernel before it reads `out`.
+  if constexpr (PDL != kPdlOff) cudaGridDependencySynchronize();
+  if constexpr (PDL == kPdlEntry) cudaTriggerProgrammaticLaunchCompletion();
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;

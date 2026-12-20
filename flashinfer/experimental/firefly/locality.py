@@ -1,10 +1,12 @@
-"""Locality domains (dies) of sm_107a for the grouped GEMMs of short batches.
+"""Locality domains (dies) for the grouped GEMMs: sm_107a, and SM100 / SM103 where the driver reports two.
 
-A Rubin GPU has two dies, each with its own memory. An SM reads its own die's memory at about twice the bandwidth of the
-other die's (one die's SMs streaming: 8.0-8.2 TB/s from their own memory, 3.9 TB/s from the other's; both dies at once,
-each from its own memory: 14.6 TB/s, against 12.3 TB/s from ordinary allocations, which interleave both dies' memory at
-a fine grain). The short batches' weight-major GEMMs are bound by the weights' DRAM traffic, so they run faster when
-every SM reads weights from its own die (``schedule_sm107.die_schedule``):
+A Rubin GPU has two dies, each with its own memory. An SM reads its own die's memory at more than twice the bandwidth
+of the other die's. Measured with bulk TMA reads of 256 KB blocks into shared memory, as the GEMMs load their weights:
+one die's SMs stream 9.3 TB/s from their own memory and 3.9 TB/s from the other's; both dies at once, each from its own
+memory, 18.4-18.5 TB/s (96.5% of the DRAM peak), against 13.0 TB/s from ordinary allocations, which interleave both
+dies' memory at a fine grain. A die reaches its own memory's limit with about 52 SMs, so the dies' SM counts (they
+differ on some GPUs) do not change it. The short batches' weight-major GEMMs are bound by the weights' DRAM traffic, so
+they run faster when every SM reads weights from its own die (``schedule_die.die_schedule``):
 
 - ``localize_weights``: the weights in the split layout ``[2, E, N / 2, ...]`` (each expert's first N / 2 rows, then
   the second halves of all experts; with their block scales), the first half in die 0's memory and the second in die
@@ -15,6 +17,11 @@ every SM reads weights from its own die (``schedule_sm107.die_schedule``):
 - ``sm_table``: the die of each SM, probed once per device by the latency of dependent loads from each die's memory
   after an L2 flush (one CTA per SM; its own die's memory answers in about 0.65x the time of the other's). The kernels take it as
   compile-time constants (``SmTable.mask``).
+
+SM100 / SM103 GPUs whose driver reports two locality domains (B300: 80 and 72 SMs) take the same split layout and SM
+table. There an SM's own die's memory answers in about 0.62x the time of the other's but streams no faster, so the
+short batches gain nothing by die; the long batches by die save the traffic between the dies' L2 caches (energy at
+the power limit; ``schedule_die.long_by_die``).
 
 Without two locality domains (other GPUs, or an SM table that cannot be probed) the weights keep their ordinary layout
 and nothing here is used. The die only orders the GEMMs' tiles: the output bits do not depend on it.
@@ -28,7 +35,8 @@ from typing import NamedTuple, Optional
 
 import torch
 
-ARCH = (10, 7)  # sm_107a
+# sm_100a, sm_103a, sm_107a: where two locality domains are used
+ARCHS = ((10, 0), (10, 3), (10, 7))
 DOMAINS = 2
 SM_IDS = 256  # SM ids covered by SmTable.mask
 PROBE_HOPS = 48  # dependent loads per die and SM
@@ -62,8 +70,8 @@ def _index(device) -> int:
 
 
 def domain_count(device=None) -> int:
-    """The number of locality domains of ``device`` (``CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT``): 2 on Rubin, 1
-    when the device, driver or cuda-python does not expose them."""
+    """The number of locality domains of ``device`` (``CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT``): 2 on Rubin and
+    B300, 1 when the device, driver or cuda-python (before cuda-bindings 13.4) does not expose them."""
     try:
         cu = _cu()
         attr = getattr(
@@ -78,11 +86,11 @@ def domain_count(device=None) -> int:
 
 
 def supported(device=None) -> bool:
-    """Whether ``device`` is an sm_107a GPU with two locality domains."""
+    """Whether ``device`` is an sm_100a / sm_103a / sm_107a GPU with two locality domains."""
     try:
         idx = _index(device)
         return (
-            torch.cuda.get_device_capability(idx) == ARCH
+            torch.cuda.get_device_capability(idx) in ARCHS
             and domain_count(idx) == DOMAINS
         )
     except Exception:  # noqa: BLE001
@@ -316,9 +324,9 @@ _TABLES: dict = {}
 
 
 def sm_table(device=None) -> Optional[SmTable]:
-    """The ``SmTable`` of ``device``, probed once per process and device; None where it is not a two-domain sm_107a GPU,
-    while the device's current stream captures a CUDA graph (nothing is cached then), or where the probe does not
-    classify every SM (``PROBE_ATTEMPTS``, ``PROBE_MIN_RATIO``)."""
+    """The ``SmTable`` of ``device``, probed once per process and device; None where it is not a two-domain GPU
+    (``supported``), while the device's current stream captures a CUDA graph (nothing is cached then), or where the
+    probe does not classify every SM (``PROBE_ATTEMPTS``, ``PROBE_MIN_RATIO``)."""
     idx = _index(device)
     if idx in _TABLES:
         return _TABLES[idx]

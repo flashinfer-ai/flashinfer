@@ -49,6 +49,22 @@ class Sm90PullInt4MegaKernelBackend(Sm90PullMxfp4MegaKernelBackend):
     def _eager_flat_builder(self, frontend: Any, transformed_weights: Any) -> Any:
         return None
 
+    # The ReLU^2 / unreduced-output options of the MXFP4 hooks do not exist in
+    # the INT4 shim, validator or knob resolver.
+    def _format_config_kwargs(self) -> dict[str, Any]:
+        k = self._kernel_config
+        return {
+            "compact_pull_buffer": k.compact_pull_buffer,
+            "fc2_act_scale_k": k.fc2_act_scale_k,
+            "split_reduce_tail": k.enable_output_addend,
+        }
+
+    def _knob_resolver_kwargs(self) -> dict[str, Any]:
+        return {"fc2_act_scale_k": self._kernel_config.fc2_act_scale_k}
+
+    def _validate_transformed_kwargs(self) -> dict[str, Any]:
+        return {}
+
     def preprocess_weights(
         self, weights: MoEWeightPack, fleet_params: FleetParams
     ) -> TransformedMegaWeights:

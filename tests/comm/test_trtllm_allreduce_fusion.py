@@ -1,23 +1,36 @@
-import multiprocessing as mp
+import sys
+from pathlib import Path
 from typing import Any
+
+# Direct script execution puts tests/comm, rather than the checkout, on sys.path.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 
+from tests.comm.test_helpers.distributed import (
+    file_rendezvous,
+    gpu_cases,
+    run_processes,
+)
 import flashinfer.comm as comm
 from flashinfer.utils import get_compute_capability
-
 from flashinfer.comm.mnnvl import TorchDistBackend
-from tests.comm.test_helpers.rank_launch import get_open_port, launch_ranks
+from tests.comm.test_helpers.rank_launch import launch_ranks
+from tests.comm.test_helpers.rmsnorm import rms_norm_reference
+from tests.infra.test_helpers.parametrize import (
+    pairwise_product_cases,
+    parametrize_product,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
     or get_compute_capability(torch.device("cuda:0"))[0] not in (9, 10, 12),
     reason="trtllm_comm kernels support SM90/SM100/SM12x only",
 )
-
 
 # todo(Yingyi): add benchmark and quant test
 
@@ -36,17 +49,16 @@ def _run_correctness_worker(
     rank,
     dtype,
     hidden_dim,
-    distributed_init_port,
+    init_method,
     legacy_api=True,
     weight_bias=0.0,
     gpu_offset=0,
 ):
     device = torch.device(f"cuda:{rank + gpu_offset}")
     torch.cuda.set_device(device)
-    distributed_init_method = f"tcp://localhost:{distributed_init_port}"
     dist.init_process_group(
         backend="nccl",
-        init_method=distributed_init_method,
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -428,7 +440,7 @@ def _run_twoshot_growing_grid_worker(
     rank,
     dtype,
     hidden_dim,
-    distributed_init_port,
+    init_method,
     small_token_num,
     large_token_num,
     gpu_offset=0,
@@ -439,7 +451,7 @@ def _run_twoshot_growing_grid_worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -508,30 +520,16 @@ def multi_process_parallel(
     target_args: tuple = (),
     gpu_offset: int = 0,
 ) -> None:
-    mp.set_start_method("spawn", force=True)
-
-    procs = []
-    distributed_init_port = get_open_port()
-    for i in range(world_size):
-        proc_args = (
-            (
-                world_size,
-                i,
-                dtype,
-                hidden_dim,
-                distributed_init_port,
-            )
-            + target_args
-            + (gpu_offset,)
-        )
-        proc = mp.Process(target=test_target, args=proc_args, name=f"Worker-{i}")
-        proc.start()
-        procs.append(proc)
-
-    for i in range(world_size):
-        procs[i].join()
-        assert procs[i].exitcode == 0, (
-            f"Process {i} failed with exit code {procs[i].exitcode}"
+    with file_rendezvous() as init_method:
+        run_processes(
+            test_target,
+            [
+                (world_size, rank, dtype, hidden_dim, init_method)
+                + target_args
+                + (gpu_offset,)
+                for rank in range(world_size)
+            ],
+            timeout=7200,
         )
 
 
@@ -540,7 +538,7 @@ def _run_fp32_twoshot_worker(
     rank,
     dtype,
     hidden_dim,
-    distributed_init_port,
+    init_method,
     max_token_num,
     gpu_offset=0,
 ):
@@ -550,7 +548,7 @@ def _run_fp32_twoshot_worker(
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -598,7 +596,7 @@ def _run_fp32_twoshot_worker(
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 def test_trtllm_allreduce_fusion_fp32_twoshot_max_tokens(world_size):
     """fp32 two-shot at max_token_num must fit in the workspace (sized per element)."""
     available_gpus = torch.cuda.device_count()
@@ -616,11 +614,23 @@ def test_trtllm_allreduce_fusion_fp32_twoshot_max_tokens(world_size):
 
 
 # Run as: python tests/comm/test_trtllm_allreduce_fusion.py
-@pytest.mark.parametrize("world_size", [2, 4, 8])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("hidden_dim", [1024, 2048, 4096, 7168, 8192])
-@pytest.mark.parametrize("legacy_api", [True, False])
-@pytest.mark.parametrize("weight_bias", [0.0, 1.0])
+# Each world size is its own NRanks kernel instantiation. Pairwise keeps every
+# (dtype, hidden_dim) kernel/launch configuration per world size; legacy_api and
+# weight_bias do not reach kernel dispatch.
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
+@parametrize_product(
+    {
+        "dtype": [torch.float16, torch.bfloat16],
+        "hidden_dim": [1024, 2048, 4096, 7168, 8192],
+        "legacy_api": [True, False],
+        "weight_bias": [0.0, 1.0],
+    },
+    regular=pairwise_product_cases,
+    ids=lambda case: (
+        f"{str(case[0]).removeprefix('torch.')}-h{case[1]}"
+        f"-{'legacy' if case[2] else 'unified'}-wb{case[3]}"
+    ),
+)
 def test_trtllm_allreduce_fusion(
     world_size, dtype, hidden_dim, legacy_api, weight_bias
 ):
@@ -652,7 +662,13 @@ def test_trtllm_allreduce_fusion(
     )
 
 
-@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize(
+    "world_size",
+    [
+        pytest.param(2, marks=pytest.mark.gpu_resources(count=3)),
+        pytest.param(4, marks=pytest.mark.gpu_resources(count=5)),
+    ],
+)
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 @pytest.mark.parametrize("legacy_api", [True, False])
 def test_trtllm_allreduce_fusion_gpu_offset(world_size, dtype, legacy_api):
@@ -691,7 +707,7 @@ def test_trtllm_allreduce_fusion_gpu_offset(world_size, dtype, legacy_api):
     print(f"gpu_offset allreduce fusion tp={world_size} ({api_str} API): OK")
 
 
-@pytest.mark.parametrize("world_size", [2, 4, 8])
+@pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 @pytest.mark.parametrize("hidden_dim", [4096, 7168])
 def test_trtllm_allreduce_fusion_twoshot_growing_grid(world_size, hidden_dim):
     """Two-shot calls whose grid grows between calls must not pass the barrier early.
@@ -822,21 +838,20 @@ def _ws2_launch(
     ``tests/cpu/comm/test_allreduce_fusion_ws2_specialized_host.py``."""
     launch_ranks(
         target,
-        lambda rank, port: (world_size, rank, dtype, hidden_dim, port)
+        lambda rank, init_method: (world_size, rank, dtype, hidden_dim, init_method)
         + tuple(target_args)
         + (gpu_offset,),
         world_size=world_size,
         timeout_s=timeout_s,
-        name="ws2-rank",
     )
 
 
-def _ws2_setup(world_size, rank, distributed_init_port, gpu_offset):
+def _ws2_setup(world_size, rank, init_method, gpu_offset):
     device = torch.device(f"cuda:{rank + gpu_offset}")
     torch.cuda.set_device(device)
     dist.init_process_group(
         backend="nccl",
-        init_method=f"tcp://localhost:{distributed_init_port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
         device_id=device,
@@ -992,9 +1007,7 @@ def _ws2_torch_reference(x_all, residual, gamma, weight_bias):
     """fp32 sum -> bf16, + residual -> bf16, RMSNorm in fp32 -> bf16."""
     s = torch.stack([x.float() for x in x_all]).sum(0).to(residual.dtype)
     h = (s.float() + residual.float()).to(residual.dtype)
-    hf = h.float()
-    rstd = torch.rsqrt(hf.pow(2).mean(-1, keepdim=True) + _WS2_EPS)
-    return s, h, (hf * rstd * (weight_bias + gamma.float())).to(residual.dtype)
+    return s, h, rms_norm_reference(h, gamma, eps=_WS2_EPS, weight_bias=weight_bias)
 
 
 def _ws2_alias(aliasing, x, residual):
@@ -1077,7 +1090,7 @@ def _run_ws2_correctness_worker(
     rank,
     dtype,
     hidden_dim,
-    distributed_init_port,
+    init_method,
     backend,
     aliasing,
     token_nums,
@@ -1086,7 +1099,7 @@ def _run_ws2_correctness_worker(
     """Every call on the specialized (or auto) workspace: a dispatched call matches the
     TRT-LLM kernels, every other call and every kill-switched call gives exactly the
     fallback backend's result; outputs are bitwise identical across ranks."""
-    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    device = _ws2_setup(world_size, rank, init_method, gpu_offset)
     workspace, trtllm, fallback = _ws2_open(world_size, rank, backend)
     oneshots = [None, True, False]
     case = 0
@@ -1135,7 +1148,7 @@ def _run_ws2_correctness_worker(
 
 
 def _run_ws2_back_to_back_worker(
-    world_size, rank, dtype, hidden_dim, distributed_init_port, num_calls, gpu_offset=0
+    world_size, rank, dtype, hidden_dim, init_method, num_calls, gpu_offset=0
 ):
     """Serving pattern: one workspace, many calls back to back without synchronisation, the
     token count changing every call, mixing specialized calls (two aliasing forms) with
@@ -1143,7 +1156,7 @@ def _run_ws2_back_to_back_worker(
     call."""
     import random
 
-    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    device = _ws2_setup(world_size, rank, init_method, gpu_offset)
     workspace = _ws2_workspace(world_size, rank, "specialized")
     state = _ws2_state(workspace)
     assert state is not None, _ws2_stats()["last_state_rejection"]
@@ -1241,7 +1254,7 @@ def _run_ws2_cuda_graph_worker(
     rank,
     dtype,
     hidden_dim,
-    distributed_init_port,
+    init_method,
     backend,
     num_replays,
     gpu_offset=0,
@@ -1249,7 +1262,7 @@ def _run_ws2_cuda_graph_worker(
     """Capture specialized, fallback and specialized (vLLM aliasing) calls in one graph,
     replay with inputs changed in place; every replay matches eager calls (TRT-LLM
     numerics for the specialized calls, the fallback backend's exact bits for the other)."""
-    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    device = _ws2_setup(world_size, rank, init_method, gpu_offset)
     workspace, trtllm, fallback = _ws2_open(world_size, rank, backend)
     # (token_num, aliasing); the middle call is out of range (fallback).
     plan = [(_ws2_inside(0.25), "separate")]
@@ -1335,11 +1348,11 @@ def _run_ws2_cuda_graph_worker(
 
 
 def _run_ws2_kill_switch_worker(
-    world_size, rank, dtype, hidden_dim, distributed_init_port, gpu_offset=0
+    world_size, rank, dtype, hidden_dim, init_method, gpu_offset=0
 ):
     import os
 
-    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    device = _ws2_setup(world_size, rank, init_method, gpu_offset)
     workspaces = []
     # Call time: the env var switches between the kernel and the fallback backend on the
     # same workspace; the kill-switched call is exactly the fallback backend's.
@@ -1400,10 +1413,10 @@ def _run_ws2_kill_switch_worker(
 
 
 def _run_ws2_guard_worker(
-    world_size, rank, dtype, hidden_dim, distributed_init_port, gpu_offset=0
+    world_size, rank, dtype, hidden_dim, init_method, gpu_offset=0
 ):
     """Calls the guard must send to the fallback, on a workspace that has the state."""
-    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    device = _ws2_setup(world_size, rank, init_method, gpu_offset)
     workspace = _ws2_workspace(world_size, rank, "specialized")
     assert _ws2_state(workspace) is not None, _ws2_stats()["last_state_rejection"]
     token_num = _ws2_inside(0.5)
@@ -1505,13 +1518,13 @@ def _run_ws2_guard_worker(
 
 
 def _run_ws2_fallback_equivalence_worker(
-    world_size, rank, dtype, hidden_dim, distributed_init_port, backend, gpu_offset=0
+    world_size, rank, dtype, hidden_dim, init_method, backend, gpu_offset=0
 ):
     """Calls outside the envelope on the specialized (auto) workspace: the decode-sized
     and other out-of-range token counts, pattern-1 arguments the kernel does not serve,
     pattern 0 and an FP8 quant pattern give bitwise the result of a plain workspace of the
     fallback backend, i.e. of what "auto" built before the specialized backend existed."""
-    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    device = _ws2_setup(world_size, rank, init_method, gpu_offset)
     workspace, trtllm, fallback = _ws2_open(world_size, rank, backend)
     inside = _ws2_inside(0.5)
     cases = [
@@ -1596,7 +1609,7 @@ def _run_ws2_inert_worker(
     rank,
     dtype,
     hidden_dim,
-    distributed_init_port,
+    init_method,
     backend,
     max_token_num,
     token_num,
@@ -1605,7 +1618,7 @@ def _run_ws2_inert_worker(
     """Outside the creation-time envelope: "auto" builds exactly the stock backend it
     picked before (no state, no extra allocation, no dispatch), an explicit
     "specialized" raises on every rank, and "trtllm" never runs the kernel."""
-    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    device = _ws2_setup(world_size, rank, init_method, gpu_offset)
     created = _ws2_stats()["states_created"]
     if backend == "specialized":
         with pytest.raises(ValueError, match="no kernel for this workspace"):
@@ -1668,7 +1681,7 @@ def _ws2_stock_oneshot(workspace, token_num):
 
 
 def _run_ws2_divergent_allocation_worker(
-    world_size, rank, dtype, hidden_dim, distributed_init_port, backend, gpu_offset=0
+    world_size, rank, dtype, hidden_dim, init_method, backend, gpu_offset=0
 ):
     """Rank 1's allocation of the kernel's region fails locally after the collective handle
     exchange (e.g. mapping or the pointer table). Both ranks must reject the state alike,
@@ -1680,7 +1693,7 @@ def _run_ws2_divergent_allocation_worker(
 
     from flashinfer.comm import _allreduce_fusion_ws2_specialized as ws2
 
-    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    device = _ws2_setup(world_size, rank, init_method, gpu_offset)
     real = ws2.SymmDeviceMemory
     regions = []
 
@@ -1744,12 +1757,12 @@ def _run_ws2_divergent_allocation_worker(
 
 
 def _run_ws2_divergent_outputs_worker(
-    world_size, rank, dtype, hidden_dim, distributed_init_port, gpu_offset=0
+    world_size, rank, dtype, hidden_dim, init_method, gpu_offset=0
 ):
     """One rank omits ``residual_out`` and/or ``norm_out`` while its peer passes them: both
     ranks run the specialized kernel (the omitted outputs are allocated), with correct and
     rank-identical results."""
-    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    device = _ws2_setup(world_size, rank, init_method, gpu_offset)
     workspace = _ws2_workspace(world_size, rank, "specialized")
     assert workspace.has_specialized_kernels, _ws2_stats()["last_state_rejection"]
     cases = [
@@ -1797,13 +1810,13 @@ def _ws2_misaligned_like(t):
 
 
 def _run_ws2_divergent_alignment_worker(
-    world_size, rank, dtype, hidden_dim, distributed_init_port, gpu_offset=0
+    world_size, rank, dtype, hidden_dim, init_method, gpu_offset=0
 ):
     """Rank 1 passes contiguous views that are not 16-byte aligned (``rms_gamma`` alone, or
     every tensor) while rank 0's are aligned: both ranks run the specialized kernel (rank 1
     through aligned copies), and the results are bitwise those of an aligned call, eagerly
     and replayed from a CUDA graph."""
-    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    device = _ws2_setup(world_size, rank, init_method, gpu_offset)
     workspace = _ws2_workspace(world_size, rank, "specialized")
     assert workspace.has_specialized_kernels, _ws2_stats()["last_state_rejection"]
     token_num = _ws2_inside(0.5)
@@ -1864,14 +1877,14 @@ def _run_ws2_divergent_alignment_worker(
 
 
 def _run_ws2_cross_stream_worker(
-    world_size, rank, dtype, hidden_dim, distributed_init_port, gpu_offset=0
+    world_size, rank, dtype, hidden_dim, init_method, gpu_offset=0
 ):
     """Two specialized workspaces called back to back on two streams, with one rank's first
     stream delayed by a GPU sleep, so that without ordering the ranks would start the two
     grids in opposite orders (each grid holds every SM slot it needs and waits on its peer,
     which then cannot become resident). The launcher runs the grids of one device in host
     issue order, so both calls finish, with correct results."""
-    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    device = _ws2_setup(world_size, rank, init_method, gpu_offset)
     ws_a = _ws2_workspace(world_size, rank, "specialized")
     ws_b = _ws2_workspace(world_size, rank, "specialized")
     for ws in (ws_a, ws_b):
@@ -1917,7 +1930,7 @@ def _run_ws2_cross_stream_worker(
 
 
 def _run_ws2_graph_replay_ordering_worker(
-    world_size, rank, dtype, hidden_dim, distributed_init_port, gpu_offset=0
+    world_size, rank, dtype, hidden_dim, init_method, gpu_offset=0
 ):
     """CUDA-graph replays are not ordered by the launcher, so the caller orders them. Graph G1
     (one specialized call on workspace a) is captured on stream s1 and graph G2 (one specialized
@@ -1926,7 +1939,7 @@ def _run_ws2_graph_replay_ordering_worker(
     the second launch ordered after the first by an event and one rank's first stream delayed
     by a GPU sleep. Every launch must finish (within the launcher's time box) with correct
     results."""
-    device = _ws2_setup(world_size, rank, distributed_init_port, gpu_offset)
+    device = _ws2_setup(world_size, rank, init_method, gpu_offset)
     workspaces = {
         "a": _ws2_workspace(world_size, rank, "specialized"),
         "b": _ws2_workspace(world_size, rank, "specialized"),
@@ -2021,6 +2034,7 @@ def _run_ws2_graph_replay_ordering_worker(
     dist.destroy_process_group()
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("backend", ["auto", "specialized"])
 def test_trtllm_allreduce_fusion_ws2_specialized_divergent_allocation_failure(backend):
     _ws2_skip_unless_target()
@@ -2029,27 +2043,32 @@ def test_trtllm_allreduce_fusion_ws2_specialized_divergent_allocation_failure(ba
     )
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_divergent_optional_outputs():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_divergent_outputs_worker, timeout_s=300)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_divergent_alignment():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_divergent_alignment_worker, timeout_s=300)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_cross_stream_progress():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_cross_stream_worker, timeout_s=300)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_graph_replay_ordering():
     # Unordered replays on different streams are not tested: their outcome is a cross-rank hang.
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_graph_replay_ordering_worker, timeout_s=300)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize(
     "backend,aliasing",
     [("specialized", aliasing) for aliasing in _WS2_ALIASINGS]
@@ -2066,33 +2085,39 @@ def test_trtllm_allreduce_fusion_ws2_specialized(backend, aliasing):
     )
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_back_to_back():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_back_to_back_worker, target_args=(60,))
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("backend", ["specialized", "auto"])
 def test_trtllm_allreduce_fusion_ws2_specialized_cuda_graph(backend):
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_cuda_graph_worker, target_args=(backend, 4))
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_kill_switch():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_kill_switch_worker)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_guards():
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_guard_worker)
 
 
+@pytest.mark.gpu_resources(count=2)
 def test_trtllm_allreduce_fusion_ws2_specialized_fallback_equivalence():
     """Calls outside the envelope on an auto workspace run exactly what auto ran before."""
     _ws2_skip_unless_target()
     _ws2_launch(_run_ws2_fallback_equivalence_worker, target_args=("auto",))
 
 
+@pytest.mark.gpu_resources(count=3)
 def test_trtllm_allreduce_fusion_ws2_specialized_gpu_offset():
     """Device index != rank (e.g. the second TP2 instance of a 4-GPU tray)."""
     if not torch.cuda.is_available() or torch.cuda.device_count() <= 2:
@@ -2114,14 +2139,28 @@ def test_trtllm_allreduce_fusion_ws2_specialized_gpu_offset():
 @pytest.mark.parametrize(
     "world_size,hidden_dim,dtype,capacity",
     [
-        (2, 6144, torch.float16, "served"),
-        (2, 7168, torch.bfloat16, "served"),
-        (4, 6144, torch.bfloat16, "served"),
+        pytest.param(
+            2, 6144, torch.float16, "served", marks=pytest.mark.gpu_resources(count=2)
+        ),
+        pytest.param(
+            2, 7168, torch.bfloat16, "served", marks=pytest.mark.gpu_resources(count=2)
+        ),
+        pytest.param(
+            4, 6144, torch.bfloat16, "served", marks=pytest.mark.gpu_resources(count=4)
+        ),
         # max_token_num below the smallest allowlisted token count.
-        (2, 6144, torch.bfloat16, "below_min"),
+        pytest.param(
+            2,
+            6144,
+            torch.bfloat16,
+            "below_min",
+            marks=pytest.mark.gpu_resources(count=2),
+        ),
         # The target configuration: outside the envelope on every compute capability but
         # 10.3 (B200); on 10.3 only backend="trtllm" is checked here (it stays stock).
-        (2, 6144, torch.bfloat16, "served"),
+        pytest.param(
+            2, 6144, torch.bfloat16, "served", marks=pytest.mark.gpu_resources(count=2)
+        ),
     ],
 )
 def test_trtllm_allreduce_fusion_ws2_specialized_inert(

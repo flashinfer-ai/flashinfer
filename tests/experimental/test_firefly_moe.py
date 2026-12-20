@@ -1038,12 +1038,19 @@ def test_firefly_layers_share_one_workspace():
 
 
 def _locality_domains() -> bool:
-    """A GPU with two locality domains (SM107), where the locality tests run;
+    """A GPU with two locality domains (SM107, and SM100 / SM103 where the
+    driver reports two), where the locality tests run;
     there the SM -> domain probe must succeed (``_require_probe``), not skip
     them."""
     from flashinfer.experimental.firefly import locality
 
     return locality.supported()
+
+
+def _sm107() -> bool:
+    """An sm_107a GPU (Rubin): its die schedule (``schedule_die.DieRules``, sm_107a's
+    decisions); SM100 / SM103 with two locality domains take its SM100 / SM103 ones."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7)
 
 
 def _require_probe():
@@ -1100,7 +1107,7 @@ def test_firefly_localize_falls_back(monkeypatch):
     ``split_layout`` forced off), so the fallback is that of the domains."""
     from flashinfer.experimental.firefly import (
         locality,
-        schedule_sm107 as rubin,
+        schedule_die as sdie,
         weights,
     )
 
@@ -1109,9 +1116,9 @@ def test_firefly_localize_falls_back(monkeypatch):
 
     monkeypatch.setattr(locality, "supported", lambda device=None: False)
     monkeypatch.setattr(locality, "sm_table", no_probe)
-    monkeypatch.setattr(rubin, "DIE_LARGE_EXPERT", 0)
+    monkeypatch.setattr(sdie, "DIE_LARGE_EXPERT", 0)
     num_experts, hidden, inter, act = 4, 512, 256, SwiGLU()
-    assert rubin.split_layout(2 * inter * hidden // 2, hidden * inter // 2)
+    assert sdie.split_layout(2 * inter * hidden // 2, hidden * inter // 2)
     w1 = torch.randn((num_experts, 2 * inter, hidden), device="cuda").bfloat16()
     w2 = torch.randn((num_experts, hidden, inter), device="cuda").bfloat16()
     kw = dict(
@@ -1132,20 +1139,21 @@ def test_firefly_localize_falls_back(monkeypatch):
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not _locality_domains(),
-    reason="needs a GPU with two locality domains (SM107)",
+    reason="needs a GPU with two locality domains",
 )
 @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
 def test_firefly_split_weights(fused, monkeypatch):
     """The split layout as the only copy (``prepare_weights(localize="split")``):
     small experts keep the ordinary layout; with the threshold forced, the
     direct path over the split layout (M=1), the grouped path instead of it
-    (M=4, ``split_direct``), the short batches by die (M=64) and a long batch
-    off-die (M=2048) give the bits of the ordinary layout (unfused) and the
-    reference."""
+    (M=4, ``split_direct``), the short batches (M=64: by die on SM107, off-die
+    on SM100 / SM103) and a long batch (M=2048: off-die on SM107, by die on
+    SM100 / SM103, ``DieRules``) give the bits of the ordinary layout (unfused)
+    and the reference."""
     from flashinfer.experimental.firefly import (
         locality,
         moe as fm,
-        schedule_sm107 as rubin,
+        schedule_die as sdie,
     )
 
     _require_probe()
@@ -1167,7 +1175,7 @@ def test_firefly_split_weights(fused, monkeypatch):
     # 1.5 MiB experts: the ordinary layout (split_layout)
     small = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, localize="split", **kw)
     assert small["w1"].dim() == 3 and "w1d" not in small
-    monkeypatch.setattr(rubin, "DIE_LARGE_EXPERT", 0)
+    monkeypatch.setattr(sdie, "DIE_LARGE_EXPERT", 0)
     view = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, localize="split", **kw)
     assert "w1d" not in view and "w2d" not in view
     for k in ("w1", "w1_sf", "w2", "w2_sf"):
@@ -1198,13 +1206,115 @@ def test_firefly_split_weights(fused, monkeypatch):
         type(op).__name__ == "DirectGemm" and op.wsplit
         for op, _ in _plan_launches(moe, 1, view)
     )
-    if not fused:  # the long batch's GEMMs off-die over the split layout
-        assert any(op.wsplit and not op.die for op in _gemms(moe, 2048, view))
+    if not fused:
+        long_ops = _gemms(moe, 2048, view)
+        if _sm107():  # the long batch's GEMMs off-die over the split layout
+            assert any(op.wsplit and not op.die for op in long_ops)
+        else:  # SM100 / SM103: the long batches by die
+            assert long_ops and all(op.wsplit and op.die for op in long_ops)
+            assert not any(op.die for op in _gemms(moe, 64, view))
 
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not _locality_domains(),
-    reason="needs a GPU with two locality domains (SM107)",
+    reason="needs a GPU with two locality domains (to make split weights)",
+)
+def test_firefly_split_weights_without_die_rules(monkeypatch):
+    """Split-layout weights copied out of their dies' memory (the layout kept,
+    the placement lost) on a GPU without die rules (no two locality domains
+    reported: ``CuteMoE.die_rules`` None): the kernels only address the split
+    layout, and the direct path (M=1) and a short batch (M=32) give the bits
+    of the ordinary weights."""
+    from flashinfer.experimental.firefly import moe as fm, schedule_die as sdie
+
+    _require_probe()
+    num_experts, top_k, hidden, inter = 32, 8, 1024, 1024
+    g = torch.Generator(device="cuda").manual_seed(0)
+    w1_bf, w2_bf = _bf16_experts(g, num_experts, top_k, hidden, inter)
+    kw = dict(
+        num_local_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=SwiGLU(),
+    )
+    plain = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, **kw)
+    monkeypatch.setattr(sdie, "DIE_LARGE_EXPERT", 0)  # the split layout here
+    view = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, localize="split", **kw)
+    copied = {k: v.clone() if torch.is_tensor(v) else v for k, v in view.items()}
+    moe = fm.CuteMoE(num_experts, top_k, hidden, inter, max_tokens=64)
+    moe.die_rules = None  # as where the driver reports no two locality domains
+    local = moe._weights(copied)[2]
+    assert local == (False, False, True, True)
+    assert moe.plan(1, torch.float32, local).sched.direct
+    assert not moe.plan(32, torch.float32, local).sched.direct
+    for m in (1, 32):
+        _, q, sf, gs, ids, wts = _inputs(g, m, hidden, num_experts, top_k)
+        out = moe(q, sf, gs, copied, topk_ids=ids, topk_weights=wts)
+        base = moe(q, sf, gs, plain, topk_ids=ids, topk_weights=wts)
+        assert torch.equal(out, base), f"M={m}"
+
+
+@pytest.mark.skipif(
+    not _sm107(), reason="the long batches' PDL is sm_107a's (long_pdl)"
+)
+@pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
+def test_firefly_long_batch_pdl(fused):
+    """sm_107a at H > 1024 (``schedule_sm107.long_pdl``): a long batch's
+    gate/up triggers its dependents early (``trigger_early``) and its 1-CTA
+    down launches with PDL, the fused (token-major) one with its TMA descriptor
+    copies in the other half of ``tmaps``. Graph replays of new inputs match
+    the reference and, unfused, the bits of the same kernels launched without
+    PDL (``enable_pdl=False``)."""
+    from flashinfer.experimental.firefly import moe as fm
+
+    # 64 routes per expert: a long batch, with a 1-CTA down fused and unfused (the
+    # weight-major CTA pair down from 128)
+    num_experts, top_k, hidden, inter, act, m = 128, 8, 2048, 768, SwiGLU(), 1024
+    g = torch.Generator(device="cuda").manual_seed(0)
+    w1_bf, w2_bf = _bf16_experts(g, num_experts, top_k, hidden, inter)
+    view = FireflyNvfp4Config.prepare_weights(
+        w1_bf,
+        w2_bf,
+        num_local_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=act,
+    )
+    w1, w2 = _dequant_experts(w1_bf), _dequant_experts(w2_bf)
+    kw = dict(max_tokens=m, use_fused_finalize=fused)
+    moe = fm.CuteMoE(num_experts, top_k, hidden, inter, **kw)
+    nopdl = fm.CuteMoE(num_experts, top_k, hidden, inter, enable_pdl=False, **kw)
+    assert not moe.plan(m, torch.float32).sched.launch_pdl  # a long batch
+    gate_up, down = _gemms(moe, m, view)
+    assert not down.two_cta, "a 1-CTA down at this shape"
+    assert gate_up.trigger_early and down.launch_pdl
+    if fused:
+        assert down.token_major and moe._tmaps(down) is not moe._tmaps(gate_up)
+    x_deq, q, sf, gs, ids, wts = _inputs(g, m, hidden, num_experts, top_k)
+    moe(
+        q, sf, gs, view, topk_ids=ids, topk_weights=wts
+    )  # (compiled outside the capture)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = moe(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
+    for _ in range(3):
+        x_deq, q2, sf2, gs2, ids2, wts2 = _inputs(g, m, hidden, num_experts, top_k)
+        for dst, src in ((q, q2), (sf, sf2), (gs, gs2), (ids, ids2), (wts, wts2)):
+            dst.copy_(src)
+        graph.replay()
+        torch.cuda.synchronize()
+        mid_pt = not moe.plan(m, torch.float32).mid_unit
+        ref = _reference(x_deq, ids, wts, w1, w2, act, inter, mid_pt)
+        assert _rel_rmse(out, ref) < (0.0065 if fused else 0.005)
+        if not fused:
+            base = nopdl(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
+            assert torch.equal(out, base)
+
+
+@pytest.mark.skipif(
+    not _sm107() or not _locality_domains(),
+    reason="needs SM107 with two locality domains (its die schedule)",
 )
 @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
 def test_firefly_localized_weights(fused, monkeypatch):
@@ -1218,14 +1328,15 @@ def test_firefly_localized_weights(fused, monkeypatch):
         locality,
         moe as fm,
         schedule as sched,
+        schedule_die as sdie,
         schedule_sm107 as rubin,
     )
 
     _require_probe()
     # the die schedule at this small shape (short and long batches)
-    monkeypatch.setattr(rubin, "DIE_MIN_BYTES", 0)
-    monkeypatch.setattr(rubin, "DIE_MIN_BYTES_BM64", 0)
-    monkeypatch.setattr(rubin, "DIE_LONG_H", 0)
+    monkeypatch.setattr(sdie, "DIE_MIN_BYTES", 0)
+    monkeypatch.setattr(sdie, "DIE_MIN_BYTES_BM64", 0)
+    monkeypatch.setattr(sdie, "DIE_LONG_H", 0)
     num_experts, top_k, hidden, inter, act = 32, 8, 1024, 1024, SwiGLU()
     g = torch.Generator(device="cuda").manual_seed(0)
     w1_bf = (
@@ -1274,8 +1385,8 @@ def test_firefly_localized_weights(fused, monkeypatch):
         )
     # the short batches by die with the stages of sm_107a's whole shared memory
     # (die_cta_smem, forced at this H)
-    monkeypatch.setattr(rubin, "DIE_SMEM_H", 0)
-    monkeypatch.setattr(rubin, "DIE_SMEM_H_FUSED", 0)
+    monkeypatch.setattr(sdie, "DIE_SMEM_H", 0)
+    monkeypatch.setattr(sdie, "DIE_SMEM_H_FUSED", 0)
     mo = fm.CuteMoE(
         num_experts, top_k, hidden, inter, max_tokens=256, use_fused_finalize=fused
     )
@@ -1360,18 +1471,137 @@ def _bf16_experts(g, num_experts, top_k, hidden, inter):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not _locality_domains(),
-    reason="needs a GPU with two locality domains (SM107)",
+    _sm107() or not _locality_domains(),
+    reason="needs an SM100 / SM103 GPU with two locality domains",
 )
-def test_firefly_die_pair_rank_slots():
+@pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
+def test_firefly_die_rules_sm100(fused, monkeypatch):
+    """SM100 / SM103 with two locality domains (``schedule_die.DieRules``):
+    over split copies (``localize="copy"``) the direct path and the short
+    batches read the ordinary weights and the long batches run both GEMMs by
+    die (1-CTA; with the CTA-pair rules forced the gate/up pairs and the
+    token-major pair down, unfused also the weight-major pair down); a
+    non-gated gate/up over the split layout runs by die below
+    ``DIE_GU_NONGATED_RPE`` routes per expert and off-die from there. The
+    outputs are the ordinary weights' bits (unfused) and match the
+    reference."""
+    from flashinfer.experimental.firefly import (
+        moe as fm,
+        schedule as sched,
+        schedule_die as sdie,
+    )
+
+    _require_probe()
+    tol = 0.0065 if fused else 0.005
+    # the die schedule and the split layout at these small experts
+    monkeypatch.setattr(sdie, "DIE_LARGE_EXPERT", 0)
+
+    def check(moe, view, plain, m, w1, w2, act, inter, num_experts, top_k, hidden):
+        x_deq, q, sf, gs, ids, wts = _inputs(g, m, hidden, num_experts, top_k)
+        out = moe(q, sf, gs, view, topk_ids=ids, topk_weights=wts)
+        mid_pt = not moe.plan(m, torch.float32, moe._weights(view)[2]).mid_unit
+        ref = _reference(x_deq, ids, wts, w1, w2, act, inter, mid_pt)
+        assert _rel_rmse(out, ref) < tol, f"M={m}"
+        if not fused:
+            base = moe(q, sf, gs, plain, topk_ids=ids, topk_weights=wts)
+            assert torch.equal(out, base), f"M={m}"
+        return _gemms(moe, m, view)
+
+    # gated: split copies
+    num_experts, top_k, hidden, inter, act = 32, 8, 1024, 1024, SwiGLU()
+    g = torch.Generator(device="cuda").manual_seed(0)
+    w1_bf, w2_bf = _bf16_experts(g, num_experts, top_k, hidden, inter)
+    kw = dict(
+        num_local_experts=num_experts,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        activation=act,
+    )
+    view = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, localize="copy", **kw)
+    plain = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, **kw)
+    assert "w1d" in view and "w2d" in view
+    w1, w2 = _dequant_experts(w1_bf), _dequant_experts(w2_bf)
+    args = (w1, w2, act, inter, num_experts, top_k, hidden)
+    moe = fm.CuteMoE(
+        num_experts, top_k, hidden, inter, max_tokens=2048, use_fused_finalize=fused
+    )
+    assert isinstance(moe.die_rules, sdie.DieRules) and not moe.die_rules.sm107
+    for m in (1, 16, 256):  # the direct path and short batches: ordinary weights
+        ops = check(moe, view, plain, m, *args)
+        assert not any(op.die or op.wsplit for op in ops), m
+    # (M=1 has no grouped GEMM: its two direct GEMMs read the ordinary weights)
+    direct = [
+        op
+        for op, _ in _plan_launches(moe, 1, view)
+        if type(op).__name__ == "DirectGemm"
+    ]
+    assert len(direct) == 2 and not any(op.wsplit for op in direct)
+    ops = check(moe, view, plain, 2048, *args)  # a long batch: by die
+    assert not moe.plan(2048, torch.float32, moe._weights(view)[2]).sched.launch_pdl
+    assert len(ops) == 2 and all(op.die and op.wsplit for op in ops)
+    # the long batch's CTA pairs by die (pair rules forced)
+    cases = [("pairs", True, True, False)]
+    if not fused:
+        cases.append(("wm2", False, False, True))
+    for name, gu2, dp, wm2 in cases:
+        monkeypatch.setattr(sched, "two_cta_gate_up", lambda *a, v=gu2, **k: v)
+        monkeypatch.setattr(sched, "down_pairs", lambda *a, v=dp, **k: v)
+        monkeypatch.setattr(fm, "two_cta_down", lambda *a, v=wm2, **k: v)
+        monkeypatch.setattr(fm, "_SIZES", {})  # the workspace of the forced schedule
+        mo = fm.CuteMoE(
+            num_experts, top_k, hidden, inter, max_tokens=2048, use_fused_finalize=fused
+        )
+        gate_up, down = check(mo, view, plain, 2048, *args)
+        assert gate_up.die and gate_up.two_cta == gu2, name
+        assert down.die and down.two_cta and down.token_major == dp, name
+    monkeypatch.undo()
+    # non-gated (ReLU2) over the split layout: 64 routes per expert by die, 128 off-die
+    monkeypatch.setattr(sdie, "DIE_LARGE_EXPERT", 0)
+    num_experts, act = 128, ReLU2()
+    w1_bf = (
+        torch.randn((num_experts, inter, hidden), generator=g, device="cuda") * 0.02
+    ).bfloat16()
+    w2_bf = (
+        torch.randn((num_experts, hidden, inter), generator=g, device="cuda") * 0.02
+    ).bfloat16()
+    kw.update(num_local_experts=num_experts, activation=act)
+    view = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, localize="split", **kw)
+    plain = FireflyNvfp4Config.prepare_weights(w1_bf, w2_bf, **kw)
+    assert view["w1"].dim() == 4 and view["w2"].dim() == 4
+    w1, w2 = _dequant_experts(w1_bf), _dequant_experts(w2_bf)
+    args = (w1, w2, act, inter, num_experts, top_k, hidden)
+    moe = fm.CuteMoE(
+        num_experts,
+        top_k,
+        hidden,
+        inter,
+        max_tokens=2048,
+        use_fused_finalize=fused,
+        activation=act,
+    )
+    assert sdie.DIE_GU_NONGATED_RPE == 128
+    for m, gu_die in ((1024, True), (2048, False)):  # 64 / 128 routes per expert
+        assert not moe.plan(m, torch.float32, moe._weights(view)[2]).sched.launch_pdl
+        gate_up, down = check(moe, view, plain, m, *args)
+        assert gate_up.wsplit and gate_up.die == gu_die, m
+        assert down.wsplit and down.die, m
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not _locality_domains(),
+    reason="needs a GPU with two locality domains",
+)
+def test_firefly_die_pair_rank_slots(monkeypatch):
     """CTA pairs by die each take a rank slot in their claims block
-    (``schedule_sm107.pair_claim_words``): the weight-major pair down by die
+    (``schedule_die.pair_claim_words``): the weight-major pair down by die
     of localize="copy" at M=1536, E=64, top_k=8, H=2048, I=768 (unfused) runs
     two CTAs per SM, more than 120 pairs on SM107, and gives the bits of the
     ordinary weights."""
-    from flashinfer.experimental.firefly import moe as fm, schedule_sm107 as rubin
+    from flashinfer.experimental.firefly import moe as fm, schedule_die as sdie
 
     _require_probe()
+    # SM100 / SM103 (DieRules): by die at these 2.25 MiB experts
+    monkeypatch.setattr(sdie, "DIE_LARGE_EXPERT", 0)
     num_experts, top_k, hidden, inter, act, m = 64, 8, 2048, 768, SwiGLU(), 1536
     g = torch.Generator(device="cuda").manual_seed(0)
     w1_bf, w2_bf = _bf16_experts(g, num_experts, top_k, hidden, inter)
@@ -1393,7 +1623,7 @@ def test_firefly_die_pair_rank_slots():
     pairs = specs[-1].value // 2  # the launch's grid, in CTA pairs
     assert op.die and op.two_cta and not op.token_major
     assert pairs > 120 or moe.sms <= 120
-    assert 8 + pairs <= rubin.pair_claim_words(moe.sms)
+    assert 8 + pairs <= sdie.pair_claim_words(moe.sms)
     w1, w2 = _dequant_experts(w1_bf), _dequant_experts(w2_bf)
     ref = _reference(x_deq, ids, wts, w1, w2, act, inter, not plan.mid_unit)
     assert _rel_rmse(out, ref) < 0.005
@@ -1402,7 +1632,7 @@ def test_firefly_die_pair_rank_slots():
 
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not _locality_domains(),
-    reason="needs a GPU with two locality domains (SM107)",
+    reason="needs a GPU with two locality domains",
 )
 def test_firefly_split_down_after_gate_up_pairs():
     """The split layout as the only copy (``localize=True``) where a long
@@ -1704,8 +1934,8 @@ def test_firefly_sm_table_checks_capture_on_its_device(monkeypatch):
 
 
 @pytest.mark.skipif(
-    not torch.cuda.is_available() or not _locality_domains(),
-    reason="needs a GPU with two locality domains (SM107)",
+    not _sm107() or not _locality_domains(),
+    reason="needs SM107 with two locality domains (its die schedule)",
 )
 def test_firefly_die_claims_uneven_dies(monkeypatch):
     """Tile claiming per die where the dies' CTA counts differ: the larger
@@ -1718,7 +1948,7 @@ def test_firefly_die_claims_uneven_dies(monkeypatch):
         locality,
         moe as fm,
         schedule as sched,
-        schedule_sm107 as rubin,
+        schedule_die as sdie,
     )
 
     _require_probe()
@@ -1729,7 +1959,7 @@ def test_firefly_die_claims_uneven_dies(monkeypatch):
         mask[sm // 32] |= 1 << (sm % 32)
     table = locality.SmTable(tuple(mask), (n0, sms - n0))
     monkeypatch.setattr(locality, "sm_table", lambda device=None: table)
-    monkeypatch.setattr(rubin, "DIE_LARGE_EXPERT", 0)  # the split layout
+    monkeypatch.setattr(sdie, "DIE_LARGE_EXPERT", 0)  # the split layout
     monkeypatch.setattr(sched, "CLAIM_BYTES", 65536)  # claiming from sms tiles
     num_experts, top_k, hidden, inter, act, m = 32, 8, 1024, 1024, SwiGLU(), 4
     g = torch.Generator(device="cuda").manual_seed(0)

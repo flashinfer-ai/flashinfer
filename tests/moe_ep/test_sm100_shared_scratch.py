@@ -293,14 +293,14 @@ def _check_group_replay(kind, variants, bootstrap, monkeypatch):
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp4_mxfp8"])
 def test_inference_scratch_group_replay(kind, blackwell_bootstrap, monkeypatch):  # noqa: F811
     _check_group_replay(kind, ("inference",) * 3, blackwell_bootstrap, monkeypatch)
 
 
 @pytest.mark.arch_blackwell
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
 @pytest.mark.parametrize(
     "kind,variants",
     [
