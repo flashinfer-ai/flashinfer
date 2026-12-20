@@ -380,9 +380,9 @@ def test_an_empty_sequence_takes_the_split_build(arch):
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("arch", sorted(SMS))
+@pytest.mark.parametrize("arch", [*sorted(SMS), "sm_107a"])
 def test_every_plan_names_a_shipped_program(arch):
-    """The registry's Blackwell route ships, per state form (the dense FP32 programs and the FP32, BF16 and FP16
+    """The registry's V6 route ships, per state form (the dense FP32 programs and the FP32, BF16 and FP16
     pool programs), one program with and one without the split, all for n = 3, and the dual-layout twin of the dense
     split program; the route refuses every other n."""
     forms = loader.v6_state_forms(arch)
@@ -404,18 +404,28 @@ def test_every_plan_names_a_shipped_program(arch):
         "alt_grid": True,
     }
     assert shipped | {alt} == names
+    expected = ["sm_100a"] if arch == "sm_100a" else ["sm_103a", "sm_107a"]
+    libraries = loader.cake_build.libraries_by_name()
     for name in names:
         assert loader.MODULES[name]["body"] == loader.V6_BODY
-        assert loader.MODULES[name]["arches"] == [arch]
+        assert loader.MODULES[name]["arches"] == expected
+        builds = [libraries[loader.library_name(name, a)] for a in expected]
+        assert len({b["path"] for b in builds}) == len(expected)
+        assert len({b["closure_sha256"] for b in builds}) == len(expected)
+        for target, entry in zip(expected, builds, strict=True):
+            assert entry["arch"] == target
+            compute = target.replace("sm_", "compute_")
+            assert entry["gencode"] == f"-gencode=arch={compute},code={target}"
     assert loader.v6_householders(arch) == {N_HH}
     assert loader.v6_route_builds(arch) == loader.v6_route_builds(arch, "f32", False)
-    capability = {"sm_100a": (10, 0), "sm_103a": (10, 3)}[arch]
+    capability = {"sm_100a": (10, 0), "sm_103a": (10, 3), "sm_107a": (10, 7)}[arch]
+    sm = SMS.get(arch, 212)  # SM107
     for n in (1, 2, 3, 4):
         assert loader.prefill_route_applies(
             device_capability=capability, num_householder=n
         ) == (n == N_HH)
     for lengths, H in (([65536], 80), ([1] * 4 + [8192], 10), ([256] * 64, 10)):
-        plan = _plan(lengths, H, arch)
+        plan = _plan(lengths, H, arch, sm)
         name = loader.selected_v6_module(arch, plan)
         assert loader.MODULES[name]["select_rule"]["split_items"] == plan.split
         for state_dtype, pool in forms:
@@ -426,7 +436,7 @@ def test_every_plan_names_a_shipped_program(arch):
             assert loader.MODULES[name]["select_rule"]["split_items"] == plan.split
     with pytest.raises(ValueError, match="state_dtype='bf16' and pool=False"):
         loader.selected_v6_module(
-            arch, _plan([64], 4, arch), state_dtype="bf16", pool=False
+            arch, _plan([64], 4, arch, sm), state_dtype="bf16", pool=False
         )
 
 
@@ -1897,3 +1907,67 @@ def test_cut_batches_take_the_sequence_slots(arch, monkeypatch):
         monkeypatch.setattr(loader, "SEQ_SLOTS_MODE", "auto")
         loader.clear_plan_caches()
     assert taken >= len(SEQ_SLOT_BATCHES), taken
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch,sm,pieces", [("sm_103a", 152, 3), ("sm_107a", 212, 5)])
+def test_checkpoint_prefix_layout(arch, sm, pieces):
+    """Check the two item tables, workspace reuse and an incomplete final block."""
+    split = cake_package("cake_gdp", "cake_checkpoint_split")
+    heads = 40
+    for total in (8192, 8193, 16383, 16384, 32769, 131071, 262144):
+        seed, suffix, prefix, span = split._plans(arch, sm, total, heads)
+        assert 0 < seed.grid == suffix.grid == pieces * heads <= sm
+        assert prefix + pieces * span == total // 64
+        # The leading states and inverse scratch occupy disjoint ranges.
+        scratch = (pieces - 1) * heads * span * 3 * 8192
+        assert scratch <= (total // 64 - prefix) * heads * 64 * 128 * 4
+        items = array.array("i", seed.words)
+        start = seed.grid * 4 + 3
+        assert list(items[start : start + 4]) == [heads, 2, 0, pieces]
+        for h in range(heads):
+            pos = start + 4 + h * 3
+            leading, inner, count = items[pos : pos + 3]
+            assert count == pieces
+            assert list(items[4 * leading : 4 * leading + 4]) == [
+                0,
+                h | loader.ZX_S0_BIT,
+                0,
+                prefix,
+            ]
+            for p in range(1, pieces):
+                idx = 4 * (inner + p - 1)
+                assert list(items[idx : idx + 4]) == [
+                    0,
+                    h | loader.ZX_ZI_BIT,
+                    prefix + (p - 1) * span,
+                    span,
+                ]
+        table = array.array("i", suffix.words)
+        bases = [prefix + i * span for i in range(pieces)]
+        assert list(table[-pieces:]) == bases
+        assert list(table[-2 * pieces - 1 : -pieces]) == [
+            *(base * 64 for base in bases),
+            total,
+        ]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("arch,sm", [("sm_103a", 152), ("sm_107a", 212)])
+def test_isolated_checkpoint_layout(arch, sm):
+    split = cake_package("cake_gdp", "cake_checkpoint_split")
+    for total in (16384, 16385, 32768, 65535, 131071, 262144):
+        dense = split._plans(arch, sm, total, 40)[0]
+        seed, suffix, prefix, span = split._plans(arch, sm, total, 1)
+        n = seed.grid
+        assert 3 <= n == suffix.grid <= dense.grid
+        assert prefix + n * span == total // 64
+        assert 0 < prefix <= 2 * span
+        offset = dense.flag_at - seed.flag_at
+        assert offset >= 0 and offset % 1024 == 0
+        assert seed.flag_bytes <= dense.flag_bytes
+        assert offset + seed.cws_bytes <= dense.cws_bytes
+        for program in (seed, suffix):
+            # The probe inserts the physical head in the low bits of each row.
+            rows = array.array("i", program.words)
+            assert all((h & 65535) == 0 for h in rows[1 : 4 * n : 4])
