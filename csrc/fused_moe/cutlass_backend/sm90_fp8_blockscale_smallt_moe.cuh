@@ -85,26 +85,32 @@ __device__ __forceinline__ void unpack_e4m3x4(uint32_t v, __half2& lo, __half2& 
 
 // Compute 16-element dot product between raw E4M3 weights (in [-448, 448]) and
 // 1x128 E4M3-quantized activations unpacked to FP16 scaled by 2^-6 (peak |x| <= 7.0).
-// Worst-case partial sum per half lane is 8 * 448 * 7.0 = 25088 < 65504 (FP16 max),
-// guaranteeing zero overflow without branchy fallback code.
+// Accumulate in FP32 to match WGMMA FP32 accumulators and avoid FP16 cancellation error.
 __device__ __forceinline__ float dot16_e4m3_h2(uint4 w, uint4 x_lo, uint4 x_hi) {
   __half2 const* x0 = reinterpret_cast<__half2 const*>(&x_lo);
   __half2 const* x1 = reinterpret_cast<__half2 const*>(&x_hi);
   __half2 a, b;
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  auto accum2 = [](__half2 u, __half2 v, float& s0, float& s1) {
+    float2 const fu = __half22float2(u);
+    float2 const fv = __half22float2(v);
+    s0 = fmaf(fu.x, fv.x, s0);
+    s1 = fmaf(fu.y, fv.y, s1);
+  };
   unpack_e4m3x4(w.x, a, b);
-  __half2 acc0 = __hmul2(a, x0[0]);
-  __half2 acc1 = __hmul2(b, x0[1]);
+  accum2(a, x0[0], acc0, acc1);
+  accum2(b, x0[1], acc0, acc1);
   unpack_e4m3x4(w.y, a, b);
-  acc0 = __hfma2(a, x0[2], acc0);
-  acc1 = __hfma2(b, x0[3], acc1);
+  accum2(a, x0[2], acc0, acc1);
+  accum2(b, x0[3], acc0, acc1);
   unpack_e4m3x4(w.z, a, b);
-  acc0 = __hfma2(a, x1[0], acc0);
-  acc1 = __hfma2(b, x1[1], acc1);
+  accum2(a, x1[0], acc0, acc1);
+  accum2(b, x1[1], acc0, acc1);
   unpack_e4m3x4(w.w, a, b);
-  acc0 = __hfma2(a, x1[2], acc0);
-  acc1 = __hfma2(b, x1[3], acc1);
-  float2 const f = __half22float2(__hadd2(acc0, acc1));
-  return f.x + f.y;
+  accum2(a, x1[2], acc0, acc1);
+  accum2(b, x1[3], acc0, acc1);
+  return acc0 + acc1;
 }
 
 __device__ __forceinline__ float fast_silu(float g) { return g / (1.0f + __expf(-g)); }
