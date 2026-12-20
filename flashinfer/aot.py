@@ -1106,6 +1106,8 @@ def gen_all_modules(
         if has_sm80 and get_cuda_version() >= Version("12.8"):
             jit_specs.append(gen_w4a16_moe_sm80_module())
             jit_specs.append(gen_w4a16_moe_sm80_module(f16=True))
+            # MXFP4 weights beyond 30 binades of block scales (BF16 only)
+            jit_specs.append(gen_w4a16_moe_sm80_module(wide=True))
             jit_specs.append(gen_trtllm_gen_routing_module())  # FP4 MoE routing
         if has_sm90:
             jit_specs.append(gen_gemm_sm90_module())
