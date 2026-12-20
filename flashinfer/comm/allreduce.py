@@ -1676,15 +1676,12 @@ def allreduce_fusion(
             block_quant_group_size=block_quant_group_size,
         )
 
-        # Return the most downstream output (already in 2D shape from input views).
-        # This MXFP8 pattern also writes norm_out but returns quant_out as documented
-        # (and as the MNNVL path does).
-        if pattern == AllReduceFusionPattern.kARResidualRMSNormOutMXFP8Quant:
+        # Return the most downstream output (already in 2D shape from input views),
+        # matching the documented precedence and the MNNVL path.
+        if quant_out is not None:
             return quant_out
-        if norm_out is not None:
+        elif norm_out is not None:
             return norm_out
-        elif quant_out is not None:
-            return quant_out
         else:
             return output
 

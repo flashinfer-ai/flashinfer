@@ -147,8 +147,16 @@ def test_fp8_quant_output_allocation(
 
     empty_like.assert_not_called()
     launch.assert_called_once()
-    assert launch.call_args.kwargs["allreduce_out"] is None
-    assert result is (norm_out if has_norm_out else quant_out)
+    args = launch.call_args.kwargs
+    assert args["allreduce_out"] is None
+    assert result is quant_out
+    assert args["quant_out"].shape == (x.numel(),)
+    assert args["quant_out"].data_ptr() == quant_out.data_ptr()
+    if has_norm_out:
+        assert args["norm_out"].shape == (x.numel(),)
+        assert args["norm_out"].data_ptr() == norm_out.data_ptr()
+    else:
+        assert args["norm_out"] is None
 
 
 @pytest.mark.parametrize(
