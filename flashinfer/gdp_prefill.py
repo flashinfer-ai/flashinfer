@@ -19,6 +19,7 @@ from typing import Literal, Optional, Tuple, Union
 import torch
 
 from .api_logging import flashinfer_api
+from .gdp_checkpoint import validate_checkpoint_interval
 from .trace.templates.gdp import gdp_prefill_trace
 
 _CU_SEQLENS_DTYPES = (torch.int32, torch.int64)
@@ -87,6 +88,7 @@ def _is_cake_gdp_prefill_auto_eligible(
     output_state: Optional[torch.Tensor],
     state_indices: Optional[torch.Tensor],
     cu_seqlens_cpu: Optional[torch.Tensor],
+    checkpoint_every_n_tokens: int = 0,
 ) -> bool:
     """Whether ``backend="auto"`` routes this call to the SM100 / SM103 Cake GDP prefill.
 
@@ -172,6 +174,13 @@ def _is_cake_gdp_prefill_auto_eligible(
         return False
 
     stored = output_state if output_final_state else None
+    if isinstance(checkpoint_every_n_tokens, int) and checkpoint_every_n_tokens:
+        if state_indices is not None or any(
+            t is not None
+            and (not isinstance(t, torch.Tensor) or t.dtype != torch.float32)
+            for t in (initial_state, stored)
+        ):
+            return False
     pool_mode = state_indices is not None
     if pool_mode:
         if (
@@ -262,6 +271,77 @@ def _is_cake_gdp_prefill_auto_eligible(
     state_key = _cake_loader.PREFILL_STATE_DTYPES[state_dtype]
     use_pool_program = pool_mode or state_dtype != torch.float32
     return (state_key, use_pool_program) in _cake_loader.v6_state_forms(arch)
+
+
+@flashinfer_api
+def plan_gdp_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    num_householder: int,
+    initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    output: Optional[torch.Tensor] = None,
+    *,
+    cu_seqlens_cpu: Optional[torch.Tensor],
+    checkpoint_every_n_tokens: int = 0,
+    backend: Literal["auto"] = "auto",
+):
+    """Plan dense GDP with normalized q/k, default scale and final state output.
+
+    Return None for cuDNN so callers can use their existing cuDNN launch plan.
+    Otherwise return a Cake replay callable for these sequence boundaries.
+    Supply fresh q, k, v, g, beta, initial state, device offsets and output on
+    each invocation, plus an FP32 after-block buffer if checkpointing.
+    Returns (output, final_state) on replay. The interval counts Householder
+    updates. Re-plan if the device offsets change, even for the same shape.
+    Replay is unchecked. The caller must preserve device, shapes, strides,
+    dtypes and alignment, and supply writable, disjoint output buffers.
+    For checkpoints, pass a contiguous FP32 buffer of shape
+    (max(1, T * num_householder // interval), H, V, K). Without checkpoints,
+    omit the buffer. No tensor or stream workspace is retained.
+    """
+    if backend != "auto":
+        raise ValueError("GDP replay planning requires backend='auto'")
+    if cu_seqlens.dtype not in _CU_SEQLENS_DTYPES:
+        raise ValueError("GDP replay requires int32 or int64 sequence offsets")
+    if initial_state is None or g is None or beta is None:
+        raise ValueError("GDP replay requires an initial state and both gates")
+    validate_checkpoint_interval(checkpoint_every_n_tokens)
+    if not _is_cake_gdp_prefill_auto_eligible(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        num_householder,
+        scale=None,
+        initial_state=initial_state,
+        output_final_state=True,
+        cu_seqlens=cu_seqlens,
+        output=output,
+        output_state=None,
+        state_indices=None,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+    ):
+        return None
+    from .cake_gdp_backend import _plan_dense_prefill
+
+    return _plan_dense_prefill(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial_state,
+        cu_seqlens,
+        num_householder,
+        cu_seqlens_cpu,
+        checkpoint_every_n_tokens,
+    )
 
 
 @flashinfer_api(trace=gdp_prefill_trace)
@@ -575,18 +655,9 @@ def chunk_gated_delta_product(
             output_state,
             state_indices,
             cu_seqlens_cpu,
+            checkpoint_every_n_tokens,
         )
     )
-    if (
-        backend == "auto"
-        and use_cake
-        and isinstance(checkpoint_every_n_tokens, int)
-        and checkpoint_every_n_tokens
-    ):
-        use_cake = state_indices is None and all(
-            t is None or t.dtype == torch.float32
-            for t in (initial_state, output_state if output_final_state else None)
-        )
     if use_cake:
         from .cake_gdp_backend import cake_chunk_gated_delta_product
 

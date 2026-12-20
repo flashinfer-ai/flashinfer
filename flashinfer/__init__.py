@@ -248,6 +248,7 @@ with contextlib.suppress(ImportError):
     )
 from .gdn2_prefill import chunk_gated_delta_rule2 as chunk_gated_delta_rule2
 from .gdp_prefill import chunk_gated_delta_product as chunk_gated_delta_product
+from .gdp_prefill import plan_gdp_prefill as plan_gdp_prefill
 
 # GDP speculative-decode replay (CuTe DSL, sm_100a / sm_103a); absent without the CuTe DSL.
 with contextlib.suppress(ImportError):
