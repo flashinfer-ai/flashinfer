@@ -420,7 +420,7 @@ constexpr bool kSm120CompactSlots = Splits == 1 || Splits == 13 || Splits == 33;
 // compact prefill storage. With 33 splits a CTA owns one tile and can use
 // the same storage without double buffering. With 13 splits each CTA
 // processes two or three tiles using the compact prefill pipeline.
-template <int KvHeads, int SplitCount = 1>
+template <int KvHeads, int SplitCount = 1, int TopK = 2051>
 __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 4 : 1)
     Sm120SlotAttentionKernel(const Params p) {
   constexpr auto F = KvFormat::kNVFP4;
@@ -430,7 +430,9 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
   constexpr uint32_t kWarpTokens = kTileTokens / kNumWarps;  // QK tokens per warp: 16
   constexpr uint32_t kQkTiles = kWarpTokens / 8;             // n8 tiles per warp
   extern __shared__ __align__(16) uint8_t smem_buffer[];
+  static_assert(TopK == 2051 || (TopK == 2054 && KvHeads == 2 && SplitCount == 13));
   constexpr bool kCompact = kSm120CompactSlots<SplitCount>;
+  constexpr bool kAdvanceEarly = SplitCount == 1 || SplitCount == 4;
   using Storage = std::conditional_t<kCompact, Sm120PrefillStorage, SharedStorage<F>>;
   Storage& smem = *reinterpret_cast<Storage*>(smem_buffer);
   const int row = SplitCount == 1 ? p.num_rows - 1 - int(blockIdx.y) : int(blockIdx.y);
@@ -443,13 +445,13 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
   const int owned_column = int(kWarpTokens * warp + lane);
   auto load_index = [&](int tile) {
     const int column = tile * int(kTileTokens) + owned_column;
-    return lane < kWarpTokens && tile < 33 && column < 2051 ? p.indices[indices_row + column] : -1;
+    return lane < kWarpTokens && tile < 33 && column < TopK ? p.indices[indices_row + column] : -1;
   };
   // Tiles past the row's valid count are read here but never copied.
   int index0 = load_index(split), index1 = load_index(split + stride);
   int index2 = load_index(split + 2 * stride), index3 = load_index(split + 3 * stride);
   const int request = p.token_to_req[row];
-  int valid_count = 2051;
+  int valid_count = TopK;
   // Determine the last potentially live column without assuming sorted or dense indices.
   // All earlier holes, physical slot checks, and order within a split remain intact.
   if constexpr (SplitCount == 1) {
@@ -457,7 +459,7 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
     int last = 0;
     for (int i = 2048 + 32 * int(warp); i >= 0; i -= int(kNumThreads)) {
       const int col = i + int(lane);
-      const bool live = col < 2051 && p.indices[indices_row + col] >= 0;
+      const bool live = col < TopK && p.indices[indices_row + col] >= 0;
       const unsigned mask = __ballot_sync(0xffffffffu, live);
       if (mask) {
         last = i + 32 - __clz(mask);
@@ -554,7 +556,7 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
   const int tile_end =
       SplitCount == 11
           ? split + 3 * stride
-          : min(33, (min(valid_count, 2051) + int(kTileTokens) - 1) / int(kTileTokens));
+          : min(33, (min(valid_count, TopK) + int(kTileTokens) - 1) / int(kTileTokens));
   int page, next_page;
   uint32_t data_offset;
   uint8_t* const k_rows = &smem.k[0][kWarpTokens * warp][0];
@@ -737,7 +739,8 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
       }
     }
     // The current V copies are already issued and all validity tests finished.
-    // Move the prefill index and page loads before P publication to overlap PV.
+    // Overlap the prefill and four-split verification lookups with PV. The latter
+    // keeps both V stages and visits eight or nine tiles per CTA.
     auto advance = [&]() {
       if constexpr (kCompact) src = next_src;
       valid = next_valid;
@@ -746,7 +749,7 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
       lookup(ahead_index, next_page);
       ahead_index = load_index(tile + 4 * stride);
     };
-    if constexpr (SplitCount == 1) advance();
+    if constexpr (kAdvanceEarly) advance();
 
     // The S accumulator of each n8 tile is half of a PV A fragment: k-step token // 16, low or
     // high eight tokens.
@@ -848,7 +851,7 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
       }
     }
 
-    if constexpr (SplitCount != 1) advance();
+    if constexpr (!kAdvanceEarly) advance();
   }
 
   const uint32_t dim0 = 64 * warp + 16 * t;
@@ -1333,8 +1336,9 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
 // rescaled to a common max. The launch gives one warp per kMergeDepth splits, at most kMergeWarps;
 // kOneWarp is the single-warp NVFP4 launch: its splits fit one group, which it stops after, and it
 // keeps its sum in registers.
-template <KvFormat F, bool kOneWarp = false>
+template <KvFormat F, bool kOneWarp = false, int FixedDepth = 0>
 __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergeParams p) {
+  static_assert(FixedDepth == 0 || (kOneWarp && FixedDepth > 0 && FixedDepth <= kMergeDepth));
   const int row = blockIdx.x, head = blockIdx.y;
   const uint32_t num_warps = kOneWarp ? 1 : blockDim.x / 32, warp = kOneWarp ? 0 : threadIdx.x / 32;
   const uint32_t lane = threadIdx.x % 32;
@@ -1349,7 +1353,7 @@ __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergePa
 
   float m = -math::inf, den = 0.f, acc[8] = {};
   for (int base = first; base < last; base += kMergeDepth) {
-    const int depth = kOneWarp ? last - base : kMergeDepth;
+    const int depth = FixedDepth ? FixedDepth : (kOneWarp ? last - base : kMergeDepth);
     float lse[kMergeDepth];
     float4 part[kMergeDepth][2];
 #pragma unroll
@@ -1464,6 +1468,7 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
   cudaError_t status = PrepareKernel<F>();
   if (status != cudaSuccess) return status;
   const int num_kv_heads = p.num_qo_heads / p.group_size;
+  bool verify_four_splits = false;
   if constexpr (F == KvFormat::kNVFP4) {
     // The KV head goes in grid x, so the KV heads of a row launch next to each other; in the NHD
     // layout their scales share 32-byte sectors. Grid y holds at most 65535 rows, so larger
@@ -1473,10 +1478,15 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
     size_t smem_bytes = sizeof(SharedStorage<F>);
     // One physical token per slot. Bounds on block counts keep the largest
     // K/V byte offset exchanged by a warp representable by a uint32_t.
-    const bool slot_layout = p.seq_lens && !p.gate && p.topk == 2051 && p.group_size == 12 &&
-                             p.num_tiles == 33 && p.page_size == 1 && p.q_stride_head == 256 &&
-                             p.out_stride_head == 256 && p.data_stride_head == 128 &&
-                             p.sf_stride_head == 16 &&
+    // Speculative draft has three additional columns. Keep the same split
+    // order and validate the entire last tile, including those three indices.
+    const bool draft = p.topk == 2054 && p.num_rows == 8 && p.num_qo_heads == 24 &&
+                       p.num_splits == 13 && p.q_stride_row % 8 == 0 &&
+                       reinterpret_cast<uintptr_t>(p.q) % 16 == 0;
+    const bool slot_layout = p.seq_lens && !p.gate && (p.topk == 2051 || draft) &&
+                             p.group_size == 12 && p.num_tiles == 33 && p.page_size == 1 &&
+                             p.q_stride_head == 256 && p.out_stride_head == 256 &&
+                             p.data_stride_head == 128 && p.sf_stride_head == 16 &&
                              ((p.num_rows >= 320 && p.num_splits == 1 && p.q_stride_row % 8 == 0 &&
                                reinterpret_cast<uintptr_t>(p.q) % 16 == 0) ||
                               (p.num_rows <= 128 && p.num_splits > 1));
@@ -1488,13 +1498,17 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
       if (p.num_splits == 1) {
         kernel = one_kv_head ? Sm120SlotAttentionKernel<1> : Sm120SlotAttentionKernel<2>;
         smem_bytes = sizeof(Sm120PrefillStorage);
+      } else if (two_kv_heads && p.num_rows == 24 && p.num_splits == 4 && p.q_stride_row % 8 == 0 &&
+                 reinterpret_cast<uintptr_t>(p.q) % 16 == 0) {
+        verify_four_splits = true;
+        kernel = Sm120SlotAttentionKernel<2, 4>;
       } else if (p.num_splits == 11) {
         kernel = one_kv_head ? Sm120SlotAttentionKernel<1, 11> : Sm120SlotAttentionKernel<2, 11>;
       } else if (two_kv_heads && p.num_rows == 8 && p.num_splits == 13 && p.q_stride_row % 8 == 0 &&
                  reinterpret_cast<uintptr_t>(p.q) % 16 == 0) {
         // Eight rows and two KV heads give 208 CTAs. Keep the existing split and merge order.
         smem_bytes = sizeof(Sm120PrefillStorage);
-        kernel = Sm120SlotAttentionKernel<2, 13>;
+        kernel = draft ? Sm120SlotAttentionKernel<2, 13, 2054> : Sm120SlotAttentionKernel<2, 13>;
       } else if (p.num_splits == 33 && p.q_stride_row % 8 == 0 &&
                  reinterpret_cast<uintptr_t>(p.q) % 16 == 0) {
         // Only compact storage reads Q in 16-byte vectors.
@@ -1539,6 +1553,11 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
     const size_t acc_bytes = F == KvFormat::kNVFP4 ? 0 : warps * kHeadDim * sizeof(float);
     const dim3 grid(p.num_rows, p.num_qo_heads);
     if constexpr (F == KvFormat::kNVFP4) {
+      if (verify_four_splits) {
+        // Load all four partials together. Preserve the single-warp accumulation order.
+        MergeKernel<F, true, 4><<<grid, 32, 0, stream>>>(merge);
+        return cudaGetLastError();
+      }
       if (warps == 1) {
         MergeKernel<F, true><<<grid, 32, 0, stream>>>(merge);
         return cudaGetLastError();

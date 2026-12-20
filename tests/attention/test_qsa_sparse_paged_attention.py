@@ -579,3 +579,63 @@ def test_slot_table_nvfp4_sm120_ballot_masks(kv_heads):
     expected = run(ref)
     assert torch.isfinite(expected).all()
     torch.testing.assert_close(run(q), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("rows,width", [(8, 2054), (24, 2051), (8, 2053), (8, 2055)])
+def test_nvfp4_speculative_slot_table(rows, width):
+    """Exercise the full draft tail and four-split verification through graph replay."""
+    q, cache, selection, _ = _inputs(rows, 24, 2, "NHD", 724)
+    data, sf, scales, _ = cache
+    table, req, _ = selection
+    offsets = torch.arange(PAGE_SIZE, dtype=torch.int32, device=q.device)
+    slots = (table.unsqueeze(-1) * PAGE_SIZE + offsets).flatten(1)
+    slots[:, :6] = offsets[:6]
+    slots[:, 6] = -1
+    positions = torch.full((rows, width), -1, dtype=torch.int32, device=q.device)
+    lengths = torch.full_like(req, 7)
+    req.zero_()
+    k, v, ks, vs = (x.flatten(0, 1).unsqueeze(1) for x in (*data, *sf))
+
+    def run(query, indices):
+        return qsa_sparse_paged_attention(
+            query,
+            k,
+            v,
+            indices,
+            slots,
+            req,
+            False,
+            k_scale=scales[0],
+            v_scale=scales[1],
+            k_sf=ks,
+            v_sf=vs,
+            seq_lens=lengths,
+            output_gate=None,
+            backend="default",
+        )
+
+    # Padding with holes keeps the split count and tile order, and forces the general path.
+    reference = torch.full((rows, 2060), -1, dtype=torch.int32, device=q.device)
+    storage = q.new_empty(q.numel() + 4)
+    shifted = storage[4:].view_as(q).copy_(q)
+    run(q, positions)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(q, positions)
+    graph.replay()
+    assert not actual.count_nonzero().item()
+
+    for tail in range(1, width - 2048 + 1):
+        positions.fill_(-1)
+        positions[:, -tail] = tail % 6
+        positions[1::3, 63] = 6
+        positions[2::3, 64] = 7
+        reference[:, :width].copy_(positions)
+        expected = run(q, reference)
+        graph.replay()
+        assert expected.count_nonzero().item()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(run(shifted, positions), expected, atol=0, rtol=0)
+    lengths.zero_()
+    graph.replay()
+    assert not actual.count_nonzero().item()
