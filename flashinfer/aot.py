@@ -75,6 +75,10 @@ from .jit.blackwell_msa import (
     BlackwellMSATarget,
     gen_blackwell_msa_module,
 )
+from .jit.cake_hopper_msa import (
+    MODULES as CAKE_HOPPER_MSA_MODULES,
+    gen_hopper_msa_module,
+)
 from .jit.cake_kda import (
     CAKE_KDA_AFFINE_ROLES,
     CakeKDATarget,
@@ -555,18 +559,22 @@ def gen_attention(
     # MLA
     # NOTE: fp8 kv not supported in MLA
     mla_backend_ = ["fa2"] + (["fa3"] if has_sm90 else [])
-    for dtype_qo in f16_dtype_:
-        for backend in mla_backend_:
-            yield gen_batch_mla_module(
-                backend=backend,
-                dtype_q=dtype_qo,
-                dtype_kv=dtype_qo,
-                dtype_o=dtype_qo,
-                dtype_idx=torch.int32,
-                head_dim_ckv=head_dim_ckv,
-                head_dim_kpe=head_dim_kpe,
-                use_profiler=False,
-            )
+    # head_dim_kpe=0 (no-RoPE MLA, e.g. GLM-5.3-Flash) is prebuilt on SM90 only;
+    # SM10x and SM120 use the sparse MLA paths and do not need it.
+    mla_head_dim_kpe_ = [head_dim_kpe, 0] if has_sm90 else [head_dim_kpe]
+    for dtype_qo, kpe_dim, backend in product(
+        f16_dtype_, mla_head_dim_kpe_, mla_backend_
+    ):
+        yield gen_batch_mla_module(
+            backend=backend,
+            dtype_q=dtype_qo,
+            dtype_kv=dtype_qo,
+            dtype_o=dtype_qo,
+            dtype_idx=torch.int32,
+            head_dim_ckv=head_dim_ckv,
+            head_dim_kpe=kpe_dim,
+            use_profiler=False,
+        )
 
     # MLA SM100 (also builds for SM110)
     if has_sm100 or has_sm103 or has_sm110:
@@ -748,6 +756,7 @@ def gen_all_modules(
     has_sm80 = sm_capabilities.get("sm80", False)
     has_sm89 = sm_capabilities.get("sm89", False)
     has_sm90 = sm_capabilities.get("sm90", False)
+    has_sm90a_exact = sm_capabilities.get("sm90a_exact", False)
     has_sm100 = sm_capabilities.get("sm100", False)
     has_blackwell_msa_sm100a = sm_capabilities.get("blackwell_msa_sm100a", False)
     has_blackwell_msa_sm103a = sm_capabilities.get("blackwell_msa_sm103a", False)
@@ -883,6 +892,12 @@ def gen_all_modules(
                 gen_blackwell_msa_module(variant, blackwell_msa_target)
                 for variant in BLACKWELL_MSA_VARIANTS_BY_TARGET[blackwell_msa_target]
             )
+    # Cake Hopper MSA programs: exact sm_90a target only (head counts are
+    # runtime args, so one build covers every TP).
+    if has_sm90a_exact:
+        jit_specs.extend(
+            gen_hopper_msa_module(name) for name in sorted(CAKE_HOPPER_MSA_MODULES)
+        )
 
     # Cake MiniMax-H3 MXFP8 pre-attention: the norm stage and the fused GEMM of
     # each exact sm_100a / sm_103a target.
