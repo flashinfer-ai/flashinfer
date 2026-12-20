@@ -160,11 +160,34 @@ _SPLIT_KV_HEADROOM_CUDA_CORE = (
 _SPLIT_KV_MERGE_HEAD_DIMS = (64, 128, 256, 512)
 
 
+def _split_kv_headroom_frozen_error(frozen: int, got: int) -> str:
+    return (
+        "split_kv_headroom is part of the frozen cudagraph shape: this wrapper was planned with a "
+        f"headroom of {frozen}, this plan has {got} (the headroom is 0 when disable_split_kv is True or "
+        "fixed_split_size > 0). Keep split_kv_headroom, disable_split_kv and fixed_split_size the same for "
+        "every plan of a CUDA graph, or use a separate wrapper."
+    )
+
+
 def _split_kv_headroom_head_dim_error(head_dim: int) -> str:
     return (
         f"split_kv_headroom is not supported for head_dim={head_dim}: it makes the fa2 planner split the KV, and "
         f"the kernel that merges the split chunks only has head_dim in {_SPLIT_KV_MERGE_HEAD_DIMS}."
     )
+
+
+def _frozen_split_kv_headroom(
+    split_kv_headroom: int, disable_split_kv: bool, fixed_split_size: Optional[int]
+) -> int:
+    """The headroom a CUDA-graph wrapper freezes: the one the planner takes, ``0`` when ``disable_split_kv`` or a
+    positive ``fixed_split_size`` turns it off. Changing it between plans of a graph changes the grid, the workspace
+    layout and whether the merge kernel runs, which a captured graph cannot follow."""
+    if fixed_split_size is not None:
+        # The planner reads it as int32 (csrc/batch_prefill.cu narrows the binding's int64): judge it the same way.
+        fixed_split_size = (int(fixed_split_size) + 2**31) % 2**32 - 2**31
+    if disable_split_kv or (fixed_split_size is not None and fixed_split_size > 0):
+        return 0
+    return split_kv_headroom
 
 
 def _split_kv_headroom_for_fa2_plan(
@@ -2516,13 +2539,15 @@ class BatchDecodeWithPagedKVCacheWrapper:
             batch has more query tiles than that, no request is split, so a long request decoded together with
             many short ones is read by a single CTA per head and sets the duration of the call. With
             ``split_kv_headroom = S > 0`` the budget becomes ``max(2 * num_SMs / num_kv_heads, num_query_tiles +
-            S)`` and the planner picks one KV chunk length for the batch so that its work items fit it: past the
-            default budget at most ``S`` extra work items per KV head go to the requests longer than the chunk,
-            while a smaller batch plans as with ``S = 0``. The budget depends only on the number of query tiles,
-            so the grid of a CUDA graph stays the same across plans. Under ``use_cuda_graph`` every plan of the
-            graph then writes partial outputs and runs the merge kernel, also when no request is split, and the
-            value is part of the frozen shape: a later :meth:`plan` or :func:`fast_decode_plan` with another
-            value (leaving it out passes ``0``) raises ``ValueError``. The partial outputs take float workspace
+            S)`` and the planner picks one KV chunk length for the batch so that its work items fit it: when
+            ``num_query_tiles + S`` exceeds the default budget, at most ``S`` extra work items per KV head go to
+            the requests longer than the chunk; otherwise the batch plans as with ``S = 0``. The budget depends
+            only on the number of query tiles, so the grid of a CUDA graph stays the same across plans. Under
+            ``use_cuda_graph`` every plan of the graph then writes partial outputs and runs the merge kernel, also
+            when no request is split, and the headroom the planner takes (``0`` when ``disable_split_kv`` is
+            ``True`` or ``fixed_split_size > 0``) is part of the frozen shape: a later :meth:`plan` or
+            :func:`fast_decode_plan` that changes it, through another value (leaving it out passes ``0``) or
+            another ``disable_split_kv`` or ``fixed_split_size``, raises ``ValueError``. The partial outputs take float workspace
             for every padded work item, a whole query tile each (for single-token decode with up to 16 query
             heads per KV head 16 packed rows, i.e. 16 times what a work item writes with one query head per KV
             head), so the need grows with the batch; see :meth:`workspace_size` for sizing. Which chunks a
@@ -2751,6 +2776,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
     ) -> None:
         """Shared plan() implementation for the paged-decode wrapper across backends."""
         split_kv_headroom = _check_split_kv_headroom(split_kv_headroom, self)
+        frozen_split_kv_headroom = _frozen_split_kv_headroom(
+            split_kv_headroom, disable_split_kv, fixed_split_size
+        )
         if v_sf_swizzled and self._batch_invariant is None:
             raise ValueError(
                 "v_sf_swizzled is an option of batch_invariant=True; the regular backends fix the layout of the NVFP4 V "
@@ -2992,12 +3020,14 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     f"{q_len_per_req}. Use a separate wrapper per q_len_per_req."
                 )
             frozen_headroom = getattr(self, "_split_kv_headroom", None)
-            if frozen_headroom is not None and frozen_headroom != split_kv_headroom:
+            if (
+                frozen_headroom is not None
+                and frozen_headroom != frozen_split_kv_headroom
+            ):
                 raise ValueError(
-                    "split_kv_headroom is part of the frozen cudagraph shape: "
-                    f"this wrapper was planned with {frozen_headroom}, got "
-                    f"{split_kv_headroom}. Pass the same split_kv_headroom to every "
-                    "plan of a CUDA graph, or use a separate wrapper."
+                    _split_kv_headroom_frozen_error(
+                        frozen_headroom, frozen_split_kv_headroom
+                    )
                 )
             if batch_size != self._fixed_batch_size:
                 raise ValueError(
@@ -3204,7 +3234,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             self._sm_scale = sm_scale
             self._rope_scale = rope_scale
             self._rope_theta = rope_theta
-            self._split_kv_headroom = split_kv_headroom
+            self._split_kv_headroom = frozen_split_kv_headroom
             self._freeze_auto_route()
             return
         if self._uses_cudnn:
@@ -3233,7 +3263,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
             self._rope_theta = rope_theta
             self._q_len_per_req = q_len_per_req
             self._is_causal = is_causal
-            self._split_kv_headroom = split_kv_headroom
+            self._split_kv_headroom = frozen_split_kv_headroom
             self._freeze_auto_route()
             return
         if self._backend == "cute-dsl":
@@ -3461,7 +3491,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._rope_theta = rope_theta
         self._q_len_per_req = q_len_per_req
         self._is_causal = is_causal
-        self._split_kv_headroom = split_kv_headroom
+        self._split_kv_headroom = frozen_split_kv_headroom
         self._freeze_auto_route()
 
     def _freeze_auto_route(self) -> None:
@@ -6329,9 +6359,13 @@ def fast_decode_plan(
     :meth:`BatchDecodeWithPagedKVCacheWrapper.plan` to plan with host metadata.
 
     ``split_kv_headroom`` is that of :meth:`BatchDecodeWithPagedKVCacheWrapper.plan`; pass the same value as to the
-    plan this replan refreshes (under CUDA graphs another value raises ``ValueError``).
+    plan this replan refreshes (under CUDA graphs a change, also through ``disable_split_kv`` or ``fixed_split_size``,
+    raises ``ValueError``).
     """
     split_kv_headroom = _check_split_kv_headroom(split_kv_headroom, self)
+    frozen_split_kv_headroom = _frozen_split_kv_headroom(
+        split_kv_headroom, disable_split_kv, fixed_split_size
+    )
     if getattr(self, "_batch_invariant", None) is not None:
         return self._plan_batch_invariant(
             indptr,
@@ -6515,12 +6549,11 @@ def fast_decode_plan(
                 f"{q_len_per_req}. Use a separate wrapper per q_len_per_req."
             )
         frozen_headroom = getattr(self, "_split_kv_headroom", None)
-        if frozen_headroom is not None and frozen_headroom != split_kv_headroom:
+        if frozen_headroom is not None and frozen_headroom != frozen_split_kv_headroom:
             raise ValueError(
-                "split_kv_headroom is part of the frozen cudagraph shape: "
-                f"this wrapper was planned with {frozen_headroom}, got "
-                f"{split_kv_headroom}. Pass the same split_kv_headroom to every "
-                "plan of a CUDA graph, or use a separate wrapper."
+                _split_kv_headroom_frozen_error(
+                    frozen_headroom, frozen_split_kv_headroom
+                )
             )
     if not self.is_cuda_graph_enabled:
         # Outside CUDA graphs the metadata tensors become the wrapper's
@@ -6694,4 +6727,4 @@ def fast_decode_plan(
     self._sm_scale = sm_scale
     self._rope_scale = rope_scale
     self._rope_theta = rope_theta
-    self._split_kv_headroom = split_kv_headroom
+    self._split_kv_headroom = frozen_split_kv_headroom

@@ -13,7 +13,7 @@ replays a CUDA graph of one ``run()``, as a serving engine does, so no host laun
 without it ``run()`` is launched eagerly and the span also covers any launch gap between them. CUPTI timing needs
 ``pip install -U cupti-python`` on CUDA 13+; without it ``bench_gpu_time`` falls back to CUDA events, which also
 time launch gaps, and under the CUDA-graph planner keeps the L2 cold by rotating copies of ``q`` and the KV cache
-instead of flushing it.
+instead of flushing it, which is less exact; report the CUPTI timings.
 
 usage: python benchmarks/bench_decode_split_kv_headroom.py [--headroom 8] [--cuda-graph-planner 1]
 """

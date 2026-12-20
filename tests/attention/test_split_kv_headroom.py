@@ -475,13 +475,25 @@ def _fast_replan(wrapper, problem, num_qo_heads, num_kv_heads, **kwargs):
 @pytest.mark.parametrize("replan", ["plan", "fast_decode_plan"])
 @pytest.mark.parametrize(
     "captured,other",
-    [(HEADROOM, HEADROOM + 1), (HEADROOM, None), (None, HEADROOM)],
-    ids=["8->9", "8->omitted", "omitted->8"],
+    [
+        ({"split_kv_headroom": HEADROOM}, {"split_kv_headroom": HEADROOM + 1}),
+        ({"split_kv_headroom": HEADROOM}, {}),
+        ({}, {"split_kv_headroom": HEADROOM}),
+        (
+            {"split_kv_headroom": HEADROOM},
+            {"split_kv_headroom": HEADROOM, "disable_split_kv": True},
+        ),
+        (
+            {"split_kv_headroom": HEADROOM, "disable_split_kv": True},
+            {"split_kv_headroom": HEADROOM},
+        ),
+    ],
+    ids=["8->9", "8->omitted", "omitted->8", "8->8+disable", "8+disable->8"],
 )
 def test_headroom_is_frozen_in_cuda_graph(replan, captured, other):
-    """The headroom sets the grid and the workspace layout a graph captures: a replan with another value (leaving it
-    out passes 0) is refused before it touches the plan, the workspace or the graph buffers, and the frozen value
-    replans as before."""
+    """The headroom the planner takes sets the grid and the workspace layout a graph captures: a replan that changes
+    it, with another value (leaving it out passes 0) or by toggling disable_split_kv, is refused before it touches the
+    plan, the workspace or the graph buffers, and the captured settings replan as before."""
     num_kv_heads, num_qo_heads = 8, 32
     batch_size = _budget(num_kv_heads) + 4
     first = _problem(batch_size, num_qo_heads, num_kv_heads, long_at=0, long_len=16384)
@@ -491,7 +503,7 @@ def test_headroom_is_frozen_in_cuda_graph(replan, captured, other):
         *_plan_args(first, num_qo_heads, num_kv_heads),
         q_data_type=DTYPE,
         kv_data_type=DTYPE,
-        **_headroom(captured),
+        **captured,
     )
     q = first[3].clone()
     s = torch.cuda.Stream()
@@ -530,10 +542,10 @@ def test_headroom_is_frozen_in_cuda_graph(replan, captured, other):
                 *_plan_args(second, num_qo_heads, num_kv_heads),
                 q_data_type=DTYPE,
                 kv_data_type=DTYPE,
-                **_headroom(other),
+                **other,
             )
         else:
-            _fast_replan(wrapper, first, num_qo_heads, num_kv_heads, **_headroom(other))
+            _fast_replan(wrapper, first, num_qo_heads, num_kv_heads, **other)
     assert list(wrapper._plan_info) == plan_info
     assert torch.equal(wrapper._int_workspace_buffer, int_workspace)
     for b, before in zip(graph_buffers, saved, strict=True):
@@ -549,19 +561,59 @@ def test_headroom_is_frozen_in_cuda_graph(replan, captured, other):
             *_plan_args(second, num_qo_heads, num_kv_heads),
             q_data_type=DTYPE,
             kv_data_type=DTYPE,
-            **_headroom(captured),
+            **captured,
         )
     else:
         num_pages = second[1].numel()
         wrapper._paged_kv_indptr_buf.copy_(second[0])
         wrapper._paged_kv_indices_buf[:num_pages].copy_(second[1])
         wrapper._paged_kv_last_page_len_buf.copy_(second[2])
-        _fast_replan(wrapper, second, num_qo_heads, num_kv_heads, **_headroom(captured))
+        _fast_replan(wrapper, second, num_qo_heads, num_kv_heads, **captured)
     assert wrapper._plan_info[0] == plan_info[0]
     q.copy_(second[3])
     graph.replay()
     _, o_ref = _reference(second, num_qo_heads, num_kv_heads)
     torch.testing.assert_close(o, o_ref, rtol=2e-3, atol=2e-3)
+
+
+def test_graph_without_headroom_may_toggle_disable_split_kv():
+    """Without a headroom the freeze adds nothing: disable_split_kv may change between plans of a graph as on main
+    (where that is only safe past the budget, as here: both plans are unsplit). Plan only."""
+    num_kv_heads, num_qo_heads = 8, 32
+    batch_size = _budget(num_kv_heads) + 4
+    problem = _problem(
+        batch_size, num_qo_heads, num_kv_heads, long_at=0, long_len=16384
+    )
+    args = _plan_args(problem, num_qo_heads, num_kv_heads)
+    wrapper = _graph_wrapper(batch_size, problem[1].numel())
+    for kwargs in ({}, {"disable_split_kv": True}, {}, {"split_kv_headroom": 0}):
+        wrapper.plan(*args, q_data_type=DTYPE, kv_data_type=DTYPE, **kwargs)
+        assert wrapper._plan_info[0] == batch_size
+        assert not wrapper._plan_info[14]  # split_kv
+
+
+def test_headroom_freeze_reads_fixed_split_size_as_the_planner_does():
+    """The planner reads fixed_split_size as int32, so 2**32 - 1 is -1 there and does not turn the headroom off; the
+    freeze must see the same headroom. Plan only."""
+    num_kv_heads, num_qo_heads = 8, 32
+    batch_size = _budget(num_kv_heads) + 4
+    problem = _problem(
+        batch_size, num_qo_heads, num_kv_heads, long_at=0, long_len=16384
+    )
+    args = _plan_args(problem, num_qo_heads, num_kv_heads)
+    wrapper = _graph_wrapper(batch_size, problem[1].numel())
+    wrapper.plan(
+        *args,
+        q_data_type=DTYPE,
+        kv_data_type=DTYPE,
+        split_kv_headroom=HEADROOM,
+        fixed_split_size=2**32 - 1,
+    )
+    assert (
+        wrapper._plan_info[0] == batch_size + HEADROOM
+    )  # the planner took the headroom
+    with pytest.raises(ValueError, match=FROZEN):
+        wrapper.plan(*args, q_data_type=DTYPE, kv_data_type=DTYPE)
 
 
 def test_headroom_failed_plan_does_not_freeze():
