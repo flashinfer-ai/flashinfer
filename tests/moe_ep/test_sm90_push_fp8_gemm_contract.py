@@ -198,7 +198,8 @@ def test_private_fp8_jit_tactic_probe_matches_grouped_dispatch() -> None:
     private_calls = config_calls(private_body)
     assert len(upstream_calls) == len(private_calls) == 2
     assert private_calls == [upstream_calls[1], upstream_calls[0]]
-    assert upstream_calls[1].endswith(",false,true")
+    assert upstream_calls[0].endswith(",false,false,false")
+    assert upstream_calls[1].endswith(",false,true,false")
     jit_utils = "".join(
         _csrc_source("nv_internal/tensorrt_llm/deep_gemm/jit_utils.cuh").split()
     )
@@ -208,13 +209,39 @@ def test_private_fp8_jit_tactic_probe_matches_grouped_dispatch() -> None:
     )
 
 
+def _resolve_nvcc_at_least(min_version: tuple[int, int]) -> str | None:
+    import os
+
+    candidates: list[str] = []
+    cuda_home = os.environ.get("CUDA_HOME")
+    if cuda_home:
+        candidate = Path(cuda_home) / "bin" / "nvcc"
+        if candidate.is_file():
+            candidates.append(str(candidate))
+    path_nvcc = shutil.which("nvcc")
+    if path_nvcc and path_nvcc not in candidates:
+        candidates.append(path_nvcc)
+    for nvcc in candidates:
+        proc = subprocess.run(
+            [nvcc, "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            continue
+        match = re.search(r"release\s+(\d+)\.(\d+)", proc.stdout + proc.stderr)
+        if match and (int(match.group(1)), int(match.group(2))) >= min_version:
+            return nvcc
+    return None
+
+
 def test_deep_gemm_jit_register_and_spill_budget(tmp_path: Path) -> None:
     """Compile the standalone SM90 kernels without requiring a GPU or CUTLASS."""
     from flashinfer.jit import env as jit_env
-    from flashinfer.jit.cpp_ext import is_cuda_version_at_least
 
-    nvcc = shutil.which("nvcc")
-    if nvcc is None or not is_cuda_version_at_least("12.8"):
+    nvcc = _resolve_nvcc_at_least((12, 8))
+    if nvcc is None:
         pytest.skip("requires nvcc 12.8+")
     include_dir = _PROJECT_ROOT / "csrc" / "nv_internal" / "tensorrt_llm"
     if not include_dir.is_dir():

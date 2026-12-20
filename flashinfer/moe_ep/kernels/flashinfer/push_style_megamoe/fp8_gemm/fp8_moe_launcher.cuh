@@ -51,12 +51,13 @@ inline bool fp8_moe_gemm_jit_cache_ready(int64_t expected_m, int shape_n, int sh
   uint32_t const m_per_expert_threshold = kNumDeviceSMs == 78 ? 257 : 65;
   bool const swap_ab = expected_m < m_per_expert_threshold;
   auto const [block_m, block_n, num_stages, num_tma_multicast, smem_size] =
-      swap_ab ? deep_gemm::jit::get_best_gemm_config(
-                    static_cast<uint32_t>(shape_n), static_cast<uint32_t>(expected_m),
-                    static_cast<uint32_t>(shape_k), num_problems, kNumDeviceSMs, false, true)
-              : deep_gemm::jit::get_best_gemm_config(
-                    static_cast<uint32_t>(expected_m), static_cast<uint32_t>(shape_n),
-                    static_cast<uint32_t>(shape_k), num_problems, kNumDeviceSMs);
+      swap_ab
+          ? deep_gemm::jit::get_best_gemm_config(
+                static_cast<uint32_t>(shape_n), static_cast<uint32_t>(expected_m),
+                static_cast<uint32_t>(shape_k), num_problems, kNumDeviceSMs, false, true, false)
+          : deep_gemm::jit::get_best_gemm_config(
+                static_cast<uint32_t>(expected_m), static_cast<uint32_t>(shape_n),
+                static_cast<uint32_t>(shape_k), num_problems, kNumDeviceSMs, false, false, false);
   static_cast<void>(smem_size);
   return jit::grouped_kernel_cache_ready(
       static_cast<uint32_t>(shape_n), static_cast<uint32_t>(shape_k),

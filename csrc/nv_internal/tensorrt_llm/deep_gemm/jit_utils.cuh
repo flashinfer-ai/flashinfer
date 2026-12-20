@@ -67,8 +67,9 @@ int div_up(int a, int b);
 int get_smem_size(int num_stages, int k, int block_m, int block_n, int block_k, bool swap_ab);
 bool is_tma_multicast_legal(int n, int block_n, int num_tma_multicast, int num_sms);
 GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
-                                int num_groups, int num_device_sms, bool is_grouped_contiguous,
-                                bool swap_ab);
+                                int num_groups, int num_device_sms,
+                                bool is_grouped_contiguous = false, bool swap_ab = false,
+                                bool allow_tma_multicast = true);
 }  // namespace deep_gemm::jit
 
 namespace deep_gemm::jit {
@@ -219,7 +220,8 @@ inline GemmConfig get_best_grouped_swapab_config(uint32_t shape_m, uint32_t shap
 
 inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
                                        int num_groups, int num_device_sms,
-                                       bool is_grouped_contiguous = false, bool swap_ab = false) {
+                                       bool is_grouped_contiguous, bool swap_ab,
+                                       bool allow_tma_multicast) {
   // Choose candidate block sizes
   std::vector<int> block_ms;
   block_ms.push_back((!is_grouped_contiguous && shape_m <= 64) ? 64 : 128);
@@ -296,18 +298,20 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
     }
   }
 
-  // Determine TMA multicast settings
+  // Determine TMA multicast settings (only GemmType::Normal supports cluster multicast).
   int best_num_tma_multicast = 1;
 
-  if (!swap_ab) {
-    if (shape_m >= 1024 && is_tma_multicast_legal(shape_n, best_block_n, 2, num_device_sms) &&
-        num_groups == 1) {
-      best_num_tma_multicast = 2;
-    }
-  } else {
-    if (shape_n >= 1024 && is_tma_multicast_legal(shape_m, best_block_m, 2, num_device_sms) &&
-        num_groups == 1) {
-      best_num_tma_multicast = 2;
+  if (allow_tma_multicast) {
+    if (!swap_ab) {
+      if (shape_m >= 1024 && is_tma_multicast_legal(shape_n, best_block_n, 2, num_device_sms) &&
+          num_groups == 1) {
+        best_num_tma_multicast = 2;
+      }
+    } else {
+      if (shape_n >= 1024 && is_tma_multicast_legal(shape_m, best_block_m, 2, num_device_sms) &&
+          num_groups == 1) {
+        best_num_tma_multicast = 2;
+      }
     }
   }
 
