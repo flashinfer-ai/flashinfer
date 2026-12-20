@@ -1709,7 +1709,8 @@ def backend_requirement(
     ---------------------------------------------
     skip_check : bool
         (Defaults to False)
-        If True, the function will not be validated. This is useful for performance-critical code paths.
+        Skip validation for a fixed backend. Automatic dispatch still needs
+        a suitable backend for the current inputs.
 
     Raises
     ------
@@ -1765,6 +1766,14 @@ def backend_requirement(
         # Get the function signature once for reuse
         sig = inspect.signature(func)
         bind_with_defaults = _make_bind_with_defaults(sig)
+        backend_param = sig.parameters.get("backend")
+        backend_default = backend_param.default if backend_param else None
+        backend_index = (
+            tuple(sig.parameters).index("backend")
+            if backend_param
+            and backend_param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+            else None
+        )
 
         # Backends whose checker carries @experimental_backend. Placement is the
         # backstop: a checker defined under flashinfer.experimental without the
@@ -1923,6 +1932,16 @@ def backend_requirement(
                 # A mode the function validates and dispatches itself: no backend selection here.
                 return func(*args, **kwargs)
 
+            if skip_check and heuristic_func is not None:
+                # Auto must run the checked selection below. Otherwise an empty
+                # selection can leave the previous call's candidates in use.
+                backend = (
+                    args[backend_index]
+                    if backend_index is not None and len(args) > backend_index
+                    else kwargs.get("backend", backend_default)
+                )
+                skip_check = backend != "auto"
+
             if not skip_check:
                 # Apply defaults from the function signature for validation
                 # This ensures that all parameters (including backend) have their default values
@@ -1984,13 +2003,9 @@ def backend_requirement(
                         raise ValueError(
                             f"Problem size is not supported for {func.__name__}"
                         )
-            elif skip_check:
+            else:
                 backend = kwargs.get("backend")
-                if backend == "auto" and heuristic_func is not None:
-                    # This needs to be called for heuristic function
-                    capability = _get_capability(*args, **kwargs)
-                    suitable_auto_backends(capability, *args, **kwargs)
-                elif backend in experimental_backends:
+                if backend in experimental_backends:
                     warn_experimental_backend_once(func.__name__, backend)
 
             return func(*args, **kwargs)

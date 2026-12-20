@@ -4,6 +4,7 @@ import pytest
 
 import flashinfer.api_logging as api_logging
 from flashinfer.utils import (
+    BackendSupportedError,
     supported_compute_capability,
     backend_requirement,
     experimental_backend,
@@ -209,6 +210,30 @@ def test_experimental_backend_excluded_from_auto_unless_allowed(monkeypatch):
 
     monkeypatch.setenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", "1")
     assert my_kernel(1) == "risky"  # gate on: heuristic may pick it
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "args,kwargs",
+    [((), {"backend": "auto"}), (("auto",), {}), ((), {})],
+    ids=["keyword", "positional", "default"],
+)
+def test_skip_check_rejects_stale_auto_backends(args, kwargs):
+    def check(x, backend):
+        return x > 0
+
+    check.is_compute_capability_supported = lambda cc: True
+
+    @backend_requirement(
+        {"a": check}, heuristic_func=lambda backends, *args, **kw: backends
+    )
+    def kernel(x, backend="auto"):
+        return kernel.suitable_auto_backends[0] if backend == "auto" else backend
+
+    assert kernel(1) == "a"
+    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+        kernel(0, *args, skip_check=True, **kwargs)
+    assert kernel(0, backend="a", skip_check=True) == "a"
 
 
 @pytest.mark.cpu_only
