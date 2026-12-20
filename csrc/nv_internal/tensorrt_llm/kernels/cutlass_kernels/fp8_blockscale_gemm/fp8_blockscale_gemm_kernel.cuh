@@ -21,6 +21,8 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <cub/cub.cuh>
 #include <cute/arch/cluster_sm90.hpp>
 #include <cute/arch/copy_sm90_desc.hpp>
@@ -1179,8 +1181,6 @@ __global__ void convert_kernel(OutputType* output, InputType const* const input,
   }
 }
 
-static int kNumDeviceSMs = -1;
-
 inline int getCachedMultiProcessorCount(int device_id) {
   constexpr int kMaxCachedDevices = 64;
   static std::array<std::atomic<int>, kMaxCachedDevices> sm_count_cache{};
@@ -1206,16 +1206,12 @@ inline int getCurrentDeviceId() {
   return device_id;
 }
 
-inline bool isDeepGemmEnvEnabled() {
-  static bool const enabled = []() {
-    char const* env_var = std::getenv("TRTLLM_DG_ENABLED");
-    return !env_var || std::string(env_var) != "0";
-  }();
-  return enabled;
-}
-
-bool getDeepGemmEnabled() {
-  return deep_gemm::jit::getGlobalCompiler().isValid() && isDeepGemmEnvEnabled();
+inline bool getDeepGemmEnabled() {
+  if (!deep_gemm::jit::getGlobalCompiler().isValid()) {
+    return false;
+  }
+  char const* env_var = std::getenv("TRTLLM_DG_ENABLED");
+  return !env_var || std::strcmp(env_var, "0") != 0;
 }
 
 struct DeepGemmDispatchKey {
@@ -1280,6 +1276,7 @@ inline DeepGemmDispatchEntry resolveDeepGemmDispatch(int device_id, uint32_t sha
                                 static_cast<uint8_t>(gemm_type),
                                 static_cast<uint8_t>(swap_ab)};
 
+  constexpr size_t kMaxTlsDispatchEntries = 128;
   struct ThreadLocalDispatchCache {
     bool has_last = false;
     DeepGemmDispatchKey last_key{};
@@ -1288,24 +1285,33 @@ inline DeepGemmDispatchEntry resolveDeepGemmDispatch(int device_id, uint32_t sha
   };
   thread_local ThreadLocalDispatchCache tls_cache;
 
+  auto remember_tls = [&](DeepGemmDispatchEntry const& entry, bool insert_map) {
+    if (insert_map) {
+      if (tls_cache.map.size() >= kMaxTlsDispatchEntries) {
+        tls_cache.map.clear();
+      }
+      tls_cache.map.emplace(key, entry);
+    }
+    tls_cache.has_last = true;
+    tls_cache.last_key = key;
+    tls_cache.last_entry = entry;
+  };
+
   if (tls_cache.has_last && tls_cache.last_key == key) {
     return tls_cache.last_entry;
   }
   if (auto it = tls_cache.map.find(key); it != tls_cache.map.end()) {
-    tls_cache.has_last = true;
-    tls_cache.last_key = key;
-    tls_cache.last_entry = it->second;
+    remember_tls(it->second, /*insert_map=*/false);
     return it->second;
   }
 
   auto& global_cache = getGlobalDeepGemmDispatchCache();
-  std::lock_guard<std::mutex> lock(global_cache.mutex);
-  if (auto it = global_cache.entries.find(key); it != global_cache.entries.end()) {
-    tls_cache.map.emplace(key, it->second);
-    tls_cache.has_last = true;
-    tls_cache.last_key = key;
-    tls_cache.last_entry = it->second;
-    return it->second;
+  {
+    std::lock_guard<std::mutex> lock(global_cache.mutex);
+    if (auto it = global_cache.entries.find(key); it != global_cache.entries.end()) {
+      remember_tls(it->second, /*insert_map=*/true);
+      return it->second;
+    }
   }
 
   constexpr uint32_t block_k = 128;
@@ -1322,64 +1328,57 @@ inline DeepGemmDispatchEntry resolveDeepGemmDispatch(int device_id, uint32_t sha
   auto kernel = reinterpret_cast<cudaKernel_t>(runtime->getKernel());
   auto const smem_size = static_cast<uint32_t>(best_smem_size);
 
-  auto const attr_key = std::make_pair(device_id, reinterpret_cast<uintptr_t>(kernel));
-  auto attr_it = global_cache.configured_smem.find(attr_key);
-  if (attr_it == global_cache.configured_smem.end() || attr_it->second < smem_size) {
-    DG_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        smem_size) == cudaSuccess);
-    global_cache.configured_smem[attr_key] = smem_size;
-  }
-
   DeepGemmDispatchEntry const entry{kernel, static_cast<uint32_t>(best_block_m),
                                     static_cast<uint32_t>(best_block_n),
                                     static_cast<uint32_t>(best_num_tma_multicast), smem_size};
-  global_cache.entries.emplace(key, entry);
-  tls_cache.map.emplace(key, entry);
-  tls_cache.has_last = true;
-  tls_cache.last_key = key;
-  tls_cache.last_entry = entry;
+  {
+    std::lock_guard<std::mutex> lock(global_cache.mutex);
+    auto const attr_key = std::make_pair(device_id, reinterpret_cast<uintptr_t>(kernel));
+    auto attr_it = global_cache.configured_smem.find(attr_key);
+    if (attr_it == global_cache.configured_smem.end() || attr_it->second < smem_size) {
+      DG_HOST_ASSERT(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                          smem_size) == cudaSuccess);
+      global_cache.configured_smem[attr_key] = smem_size;
+    }
+    constexpr size_t kMaxGlobalDispatchEntries = 4096;
+    if (global_cache.entries.size() >= kMaxGlobalDispatchEntries) {
+      global_cache.entries.clear();
+    }
+    global_cache.entries.emplace(key, entry);
+  }
+  remember_tls(entry, /*insert_map=*/true);
   return entry;
 }
 
 void fp8_1x128_cs(__nv_fp8_e4m3* mat_quant, float* scales, __nv_bfloat16 const* mat, int shape_x,
                   int shape_y, cudaStream_t stream) {
-  if (kNumDeviceSMs < 0) {
-    kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
-  }
-  scale_1x128_kernel<<<kNumDeviceSMs * 8, 256, 0, stream>>>(mat_quant, scales, mat, shape_x,
-                                                            shape_y);
+  int const num_sms = getCachedMultiProcessorCount(getCurrentDeviceId());
+  scale_1x128_kernel<<<num_sms * 8, 256, 0, stream>>>(mat_quant, scales, mat, shape_x, shape_y);
 }
 
 void fp8_1x128_cs_reshape(__nv_fp8_e4m3* mat_quant, float* scales, __nv_bfloat16 const* mat,
                           int shape_x, int shape_h, int shape_y, int stride_x,
                           cudaStream_t stream) {
-  if (kNumDeviceSMs < 0) {
-    kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
-  }
-  scale_1x128_reshape_kernel<<<kNumDeviceSMs * 8, 256, 0, stream>>>(mat_quant, scales, mat, shape_x,
-                                                                    shape_h, shape_y, stride_x);
+  int const num_sms = getCachedMultiProcessorCount(getCurrentDeviceId());
+  scale_1x128_reshape_kernel<<<num_sms * 8, 256, 0, stream>>>(mat_quant, scales, mat, shape_x,
+                                                              shape_h, shape_y, stride_x);
 }
 
 void fp8_128x128_cs(__nv_fp8_e4m3* mat_quant, float* scales, __nv_bfloat16 const* mat, int shape_x,
                     int shape_y, cudaStream_t stream) {
-  if (kNumDeviceSMs < 0) {
-    kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
-  }
-  convert_kernel<<<kNumDeviceSMs, 256, 0, stream>>>(mat_quant, mat, shape_x * shape_y);
-  fill_kernel<<<kNumDeviceSMs, 256, 0, stream>>>(scales,
-                                                 div_up(shape_x, 128) * div_up(shape_y, 128), 1);
+  int const num_sms = getCachedMultiProcessorCount(getCurrentDeviceId());
+  convert_kernel<<<num_sms, 256, 0, stream>>>(mat_quant, mat, shape_x * shape_y);
+  fill_kernel<<<num_sms, 256, 0, stream>>>(scales, div_up(shape_x, 128) * div_up(shape_y, 128), 1);
 }
 
 void gemm_dispatch_old(void* mat_a, int ld_a, void* mat_b, int ld_b, void* mat_d, int ld_d,
                        float* scales_a, float* scales_b, int shape_m, int shape_n, int shape_k,
                        cudaStream_t stream) {
-  if (kNumDeviceSMs < 0) {
-    kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
-  }
+  int const num_sms = getCachedMultiProcessorCount(getCurrentDeviceId());
   auto get_status = [=](int tile_n) -> std::pair<int, int> {
     int num_blocks = div_up(shape_n, tile_n);
-    int num_waves = div_up(num_blocks, kNumDeviceSMs);
-    return {num_waves, num_blocks % kNumDeviceSMs};
+    int num_waves = div_up(num_blocks, num_sms);
+    return {num_waves, num_blocks % num_sms};
   };
 
   auto compare = [=](int tile_n, int old_block_n) -> bool {
@@ -1439,13 +1438,11 @@ void gemm_dispatch_old(void* mat_a, int ld_a, void* mat_b, int ld_b, void* mat_d
 void gemm_dispatch_old(void* mat_a, void* mat_b, void* mat_d, float* scales_a, float* scales_b,
                        int num_problems, int64_t const* problem_m_offsets, int max_shape_m,
                        int shape_n, int shape_k, cudaStream_t stream) {
-  if (kNumDeviceSMs < 0) {
-    kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
-  }
+  int const num_sms = getCachedMultiProcessorCount(getCurrentDeviceId());
   auto get_status = [=](int tile_n) -> std::pair<int, int> {
     int num_blocks = div_up(shape_n, tile_n);
-    int num_waves = div_up(num_blocks, kNumDeviceSMs);
-    return {num_waves, num_blocks % kNumDeviceSMs};
+    int num_waves = div_up(num_blocks, num_sms);
+    return {num_waves, num_blocks % num_sms};
   };
 
   auto compare = [=](int tile_n, int old_block_n) -> bool {
@@ -1511,9 +1508,6 @@ void gemm_dispatch(void* mat_a, int ld_a, void* mat_b, int ld_b, void* mat_d, in
   }
   if (num_device_sms < 0) {
     num_device_sms = getCachedMultiProcessorCount(device_id);
-    if (kNumDeviceSMs < 0) {
-      kNumDeviceSMs = num_device_sms;
-    }
   }
 
   constexpr uint32_t block_k = 128;
@@ -1541,9 +1535,9 @@ void gemm_dispatch(void* mat_a, int ld_a, void* mat_b, int ld_b, void* mat_d, in
 
 void gemm_dispatch_sm89(void* mat_a, void* mat_b, void* mat_d, float* scales_a, float* scales_b,
                         uint32_t shape_m, uint32_t shape_n, uint32_t shape_k, cudaStream_t stream,
-                        int num_device_sms = kNumDeviceSMs) {
+                        int num_device_sms = -1) {
   if (num_device_sms < 0) {
-    num_device_sms = kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
+    num_device_sms = getCachedMultiProcessorCount(getCurrentDeviceId());
   }
   using ElementInput = cute::float_e4m3_t;
   using ElementOutput = cute::bfloat16_t;
@@ -1611,9 +1605,6 @@ void fp8_gemm_run(__nv_bfloat16 const* mat_a, __nv_fp8_e4m3* fp8_mat_a, int ld_a
   }
   int const device_id = getCurrentDeviceId();
   int const num_sms = getCachedMultiProcessorCount(device_id);
-  if (kNumDeviceSMs < 0) {
-    kNumDeviceSMs = num_sms;
-  }
 
   if (internal_quantize_a) {
     scale_1x128_kernel<<<num_sms * 8, 256, 0, stream>>>(fp8_mat_a, scales_a, mat_a, shape_k,
@@ -1650,9 +1641,6 @@ void grouped_gemm_dispatch(__nv_fp8_e4m3* mat_a, __nv_fp8_e4m3* mat_b, __nv_bflo
   }
   if (num_device_sms < 0) {
     num_device_sms = getCachedMultiProcessorCount(device_id);
-    if (kNumDeviceSMs < 0) {
-      kNumDeviceSMs = num_device_sms;
-    }
   }
 
   constexpr uint32_t block_k = 128;
@@ -1685,9 +1673,8 @@ void fp8_grouped_gemm_run(__nv_bfloat16 const* mat_a, __nv_fp8_e4m3* fp8_mat_a, 
                           int64_t expected_m, int64_t max_shape_m, int64_t max_shape_m_padded,
                           int shape_n, int shape_k, cudaStream_t stream,
                           bool internal_quantize_a = true, bool internal_quantize_b = true) {
-  if (kNumDeviceSMs < 0) {
-    kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
-  }
+  int const device_id = getCurrentDeviceId();
+  int const num_sms = getCachedMultiProcessorCount(device_id);
 
   if (internal_quantize_a) {
     constexpr int NumThreads = 256;
@@ -1696,7 +1683,7 @@ void fp8_grouped_gemm_run(__nv_bfloat16 const* mat_a, __nv_fp8_e4m3* fp8_mat_a, 
     kernel_utils::find_divisor(scale_dim_x_mul, scale_dim_x_shr, scales_dim_x);
 
     int smem_size = num_problems * sizeof(int64_t);
-    int num_blocks = std::min(static_cast<int64_t>(kNumDeviceSMs),
+    int num_blocks = std::min(static_cast<int64_t>(num_sms),
                               div_up(max_shape_m * scales_dim_x, NumThreads / 32));
     // Binary search is expected to have lower complexity when max_shape_m is small
     bool use_binary_search =
@@ -1717,8 +1704,8 @@ void fp8_grouped_gemm_run(__nv_bfloat16 const* mat_a, __nv_fp8_e4m3* fp8_mat_a, 
     __nv_bfloat16 const* mat_b_tmp = mat_b;
 
     for (int i = 0; i < num_problems; i++) {
-      scale_128x128_kernel<<<kNumDeviceSMs, 256, 0, stream>>>(fp8_mat_b_tmp, scales_b_tmp,
-                                                              mat_b_tmp, shape_k, shape_n);
+      scale_128x128_kernel<<<num_sms, 256, 0, stream>>>(fp8_mat_b_tmp, scales_b_tmp, mat_b_tmp,
+                                                        shape_k, shape_n);
       fp8_mat_b_tmp += shape_n * shape_k;
       mat_b_tmp += shape_n * shape_k;
       scales_b_tmp += div_up(shape_n, 128) * div_up(shape_k, 128);
@@ -1728,7 +1715,7 @@ void fp8_grouped_gemm_run(__nv_bfloat16 const* mat_a, __nv_fp8_e4m3* fp8_mat_a, 
   if (getDeepGemmEnabled()) {
     grouped_gemm_dispatch(fp8_mat_a, fp8_mat_b, mat_d, num_problems, problem_m_offsets, expected_m,
                           max_shape_m, max_shape_m_padded, shape_n, shape_k, scales_a, scales_b,
-                          stream);
+                          stream, num_sms, device_id);
   } else {
     using GemmType = Fp8Gemm<__nv_fp8_e4m3, Layout::RowMajor, __nv_fp8_e4m3, Layout::ColMajor,
                              __nv_bfloat16, Layout::RowMajor, float, float, float, 128, 64, 128,
@@ -1750,9 +1737,6 @@ void strided_batch_gemm_dispatch(__nv_fp8_e4m3* mat_a, int ld_a, int stride_a, _
   }
   if (num_device_sms < 0) {
     num_device_sms = getCachedMultiProcessorCount(device_id);
-    if (kNumDeviceSMs < 0) {
-      kNumDeviceSMs = num_device_sms;
-    }
   }
 
   constexpr uint32_t block_k = 128;
@@ -1774,9 +1758,9 @@ void strided_batch_gemm_dispatch_sm89(__nv_fp8_e4m3* mat_a, int ld_a, int stride
                                       __nv_bfloat16* mat_d, int ld_d, int stride_d, float* scales_a,
                                       int stride_scales_a, float* scales_b, uint32_t num_problems,
                                       uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
-                                      cudaStream_t stream, int num_device_sms = kNumDeviceSMs) {
+                                      cudaStream_t stream, int num_device_sms = -1) {
   if (num_device_sms < 0) {
-    num_device_sms = kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
+    num_device_sms = getCachedMultiProcessorCount(getCurrentDeviceId());
   }
   using ElementInput = cute::float_e4m3_t;
   using ElementOutput = cute::bfloat16_t;
@@ -1824,9 +1808,6 @@ void fp8_stride_batch_gemm_run(__nv_bfloat16 const* mat_a, __nv_fp8_e4m3* fp8_ma
 
   int const device_id = getCurrentDeviceId();
   int const num_sms = getCachedMultiProcessorCount(device_id);
-  if (kNumDeviceSMs < 0) {
-    kNumDeviceSMs = num_sms;
-  }
   if (internal_quantize_a) {
     scale_1x128_kernel<<<num_sms * 8, 256, 0, stream>>>(fp8_mat_a, scales_a, mat_a, shape_k,
                                                         shape_m * num_problems);

@@ -51,15 +51,13 @@ namespace deep_gemm::jit {
 
 // Generate a unique ID for temporary directories to avoid collisions
 inline std::string generateUniqueId() {
-  // Use current time and random number to generate a unique ID
-  static std::mt19937 gen(std::random_device{}());
-  static std::uniform_int_distribution<> distrib(0, 999999);
+  thread_local std::mt19937 gen(std::random_device{}());
+  thread_local std::uniform_int_distribution<> distrib(0, 999999);
 
   auto now = std::chrono::system_clock::now();
   auto now_ms = std::chrono::time_point_cast<std::chrono::milliseconds>(now);
   auto value = now_ms.time_since_epoch().count();
 
-  // Use the static random generator
   int random_value = distrib(gen);
 
   return std::to_string(value) + "_" + std::to_string(random_value);
@@ -306,9 +304,11 @@ class Compiler {
                        num_tma_multicast,
                        static_cast<uint8_t>(gemm_type),
                        static_cast<uint8_t>(swapAB)};
-    std::lock_guard<std::mutex> build_lock(build_mutex_);
-    if (auto it = build_cache_.find(key); it != build_cache_.end()) {
-      return it->second;
+    {
+      std::lock_guard<std::mutex> build_lock(build_mutex_);
+      if (auto it = build_cache_.find(key); it != build_cache_.end()) {
+        return it->second;
+      }
     }
 
     // Build signature - simplified, no MD5 calculation
@@ -327,8 +327,8 @@ class Compiler {
       if (kJitDebugging) {
         TLLM_LOG_INFO("Using cached JIT runtime %s during build", name.c_str());
       }
-      build_cache_.emplace(key, cachedRuntime);
-      return cachedRuntime;
+      std::lock_guard<std::mutex> build_lock(build_mutex_);
+      return build_cache_.emplace(key, cachedRuntime).first->second;
     }
 
     // Compiler flags
@@ -494,9 +494,11 @@ class Compiler {
       // Cache the runtime in memory by default
       if (!kJitDumpCubin) {
         auto runtime = std::make_unique<Runtime>(path.string(), cubin, gemm_type);
-        Runtime* result = runtime.get();
-        runtimeCache.set(path.string(), std::move(runtime));
-        build_cache_.emplace(key, result);
+        Runtime* result = runtimeCache.emplace(path.string(), std::move(runtime));
+        {
+          std::lock_guard<std::mutex> build_lock(build_mutex_);
+          result = build_cache_.emplace(key, result).first->second;
+        }
         if (kJitDebugging) {
           TLLM_LOG_INFO("Successfully cached JIT runtime %s in memory", name.c_str());
         }
@@ -530,10 +532,9 @@ class Compiler {
 
     // Create runtime and cache it
     auto runtime = std::make_unique<Runtime>(path.string(), std::vector<char>(), gemm_type);
-    Runtime* result = runtime.get();
-    runtimeCache.set(path.string(), std::move(runtime));
-    build_cache_.emplace(key, result);
-    return result;
+    Runtime* result = runtimeCache.emplace(path.string(), std::move(runtime));
+    std::lock_guard<std::mutex> build_lock(build_mutex_);
+    return build_cache_.emplace(key, result).first->second;
   }
 
  private:

@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU-only unit tests for eager GEMM host fast paths (#9565)."""
 
-from contextlib import nullcontext
 import inspect
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,6 +13,7 @@ import flashinfer.api_logging as api_logging
 import flashinfer.gemm.fp8bs_decodem_sm90 as decodem_mod
 import flashinfer.gemm.gemm_base as gemm_base
 import flashinfer.trace.template as trace_template
+import flashinfer.utils as fi_utils
 from flashinfer.trace.template import Const, Tensor, TraceTemplate, Var
 from flashinfer.utils import (
     _make_bind_with_defaults,
@@ -88,24 +88,19 @@ def test_auto_dump_wrapper_dynamic_env_toggle(tmp_path, monkeypatch):
     monkeypatch.setenv("FLASHINFER_TRACE_DUMP_DIR", str(tmp_path))
     monkeypatch.setattr(trace_template, "_DUMPED_NAMES", set())
 
-    # Unset -> no dump
     monkeypatch.delenv("FLASHINFER_TRACE_DUMP", raising=False)
     assert dummy_op(a, b).shape == (4, 64)
     assert list(tmp_path.glob("*.json")) == []
 
-    # Explicitly "0" or "" -> no dump
     for val in ("0", ""):
         monkeypatch.setenv("FLASHINFER_TRACE_DUMP", val)
         assert dummy_op(a, b).shape == (4, 64)
         assert list(tmp_path.glob("*.json")) == []
 
-    # Dynamically enabled -> dumps trace JSON
     monkeypatch.setenv("FLASHINFER_TRACE_DUMP", "1")
     assert dummy_op(a, b).shape == (4, 64)
-    traces = list(tmp_path.glob("*.json"))
-    assert len(traces) == 1
+    assert len(list(tmp_path.glob("*.json"))) == 1
 
-    # Dynamically disabled again -> does not dump new shape
     monkeypatch.setenv("FLASHINFER_TRACE_DUMP", "0")
     a2 = torch.empty(8, 256, dtype=torch.bfloat16)
     b2 = torch.empty(128, 256, dtype=torch.bfloat16)
@@ -118,6 +113,8 @@ def test_auto_dump_wrapper_dynamic_env_toggle(tmp_path, monkeypatch):
     "m,n,k",
     [
         (0, 128, 128),
+        (4, 0, 128),
+        (4, 2048, 0),
         (1, 64, 128),
         (3, 192, 256),
         (4, 2048, 2048),
@@ -126,7 +123,6 @@ def test_auto_dump_wrapper_dynamic_env_toggle(tmp_path, monkeypatch):
         (32, 4096, 4096),
         (33, 7168, 2048),
         (128, 8192, 1536),
-        (4, 2048, 0),
     ],
 )
 @pytest.mark.parametrize(
@@ -137,29 +133,110 @@ def test_auto_dump_wrapper_dynamic_env_toggle(tmp_path, monkeypatch):
         (True, True),
     ],
 )
-def test_fp8_blockscale_gemm_sm90_workspace_size_matches_cpp(
-    m, n, k, input_is_fp8, weight_is_fp8
-):
-    """Python workspace size helper matches CutlassFp8BlockScaleGemmRunner::getWorkspaceSizeBase."""
+def test_fp8_blockscale_gemm_sm90_workspace_size(m, n, k, input_is_fp8, weight_is_fp8):
+    """Dense workspace size aligns each segment to 128B and returns 0 on empty/FP8xFP8."""
     got = gemm_base._fp8_blockscale_gemm_sm90_workspace_size(
         m, n, k, input_is_fp8, weight_is_fp8
     )
 
-    def div_up(a: int, b: int) -> int:
-        return (a + b - 1) // b
+    if (input_is_fp8 and weight_is_fp8) or m == 0 or n == 0 or k == 0:
+        assert got == 0
+        return
 
+    def align128(x: int) -> int:
+        return ((x + 127) // 128) * 128
+
+    k_blocks = (k + 127) // 128
     expected = 0
     if not input_is_fp8:
-        m_4 = div_up(m, 4) * 4
-        # compute_padded_offset(m, num_problems=1) with alignment=32
-        m_32 = ((m + 31) // 32) * 32
-        expected += m_4 * k + m_32 * div_up(k, 128) * 4
+        m_4 = ((m + 3) // 4) * 4
+        expected += align128(m_4 * k) + align128(m_4 * k_blocks * 4)
     if not weight_is_fp8:
-        expected += n * k + div_up(k, 128) * div_up(n, 128) * 4
+        n_blocks = (n + 127) // 128
+        expected += align128(n * k) + align128(n_blocks * k_blocks * 4)
 
     assert got == expected
-    if input_is_fp8 and weight_is_fp8:
-        assert got == 0
+    assert got % 128 == 0
+
+
+@pytest.mark.cpu_only
+def test_fp8_blockscale_sm90_eager_ws_replaces_and_respects_capture(monkeypatch):
+    """Eager workspace replaces in-place without retiring buffers; capture allocates privately."""
+    ws_cache: dict = {}
+    retired_before = len(fi_utils._cache_buf_retired)
+    capturing = {"flag": False}
+    seen_capture_devices = []
+
+    def fake_is_capturing(dev):
+        seen_capture_devices.append(dev)
+        return capturing["flag"]
+
+    orig_empty = torch.empty
+
+    def fake_empty(size, dtype, device):
+        return orig_empty(size, dtype=dtype, device="cpu")
+
+    fake_cuda_dev = SimpleNamespace(type="cuda", index=1)
+
+    monkeypatch.setattr(
+        gemm_base, "_get_fp8_blockscale_sm90_eager_ws", lambda: ws_cache
+    )
+    monkeypatch.setattr(gemm_base, "_is_capturing_on", fake_is_capturing)
+    monkeypatch.setattr(gemm_base, "_get_current_raw_stream", lambda idx: 1000 + idx)
+    monkeypatch.setattr(gemm_base, "_is_dynamo_compiling", lambda: False)
+    monkeypatch.setattr(gemm_base.torch, "empty", fake_empty)
+
+    b1 = gemm_base._get_fp8_blockscale_sm90_workspace(1024, fake_cuda_dev)
+    b2 = gemm_base._get_fp8_blockscale_sm90_workspace(512, fake_cuda_dev)
+    assert b2 is b1
+    assert len(ws_cache) == 1
+
+    b3 = gemm_base._get_fp8_blockscale_sm90_workspace(4096, fake_cuda_dev)
+    assert b3 is not b1
+    assert b3.size(0) == 4096
+    assert len(ws_cache) == 1
+    assert len(fi_utils._cache_buf_retired) == retired_before
+
+    capturing["flag"] = True
+    b_cap = gemm_base._get_fp8_blockscale_sm90_workspace(256, fake_cuda_dev)
+    assert b_cap is not b3
+    assert ws_cache[(1, 1001)] is b3
+    assert seen_capture_devices[-1] is fake_cuda_dev
+
+
+@pytest.mark.cpu_only
+def test_fp8_blockscale_sm90_legacy_runner_fallback(monkeypatch):
+    """Older prebuilt runners lacking run_gemm_with_workspace use configure_workspace + run_gemm."""
+    calls = []
+
+    class LegacyRunner:
+        def get_workspace_size(self, m, n, k):
+            calls.append(("get_workspace_size", m, n, k))
+            return 256
+
+        def configure_workspace(self, ws):
+            calls.append(("configure_workspace", ws.size(0)))
+
+        def run_gemm(self, x, w, out, sa, sb):
+            calls.append(("run_gemm", x.shape, w.shape, out.shape))
+
+    legacy = LegacyRunner()
+    monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _d: (9, 0))
+    monkeypatch.setattr(
+        gemm_base, "get_fp8_blockscale_gemm_runner_sm90", lambda: legacy
+    )
+    monkeypatch.setattr(gemm_base, "_fp8_blockscale_sm90_run_fn_cache", (None, None))
+
+    x = torch.empty(4, 128, dtype=torch.bfloat16)
+    w = torch.empty(64, 128, dtype=torch.bfloat16)
+    out = gemm_base.fp8_blockscale_gemm_sm90(x, w, backend="deepgemm")
+
+    assert out.shape == (4, 64)
+    assert calls == [
+        ("get_workspace_size", 4, 64, 128),
+        ("configure_workspace", 256),
+        ("run_gemm", (4, 128), (64, 128), (4, 64)),
+    ]
 
 
 @pytest.mark.cpu_only
@@ -171,7 +248,6 @@ def test_match_sm_version_preserves_behavior(monkeypatch):
     assert gemm_base._match_sm_version(dev, gemm_base._SM90_VERSIONS) is True
     assert gemm_base._match_sm_version(dev, ["100", "120"]) is False
 
-    # Custom/unlisted compute capability still formats and matches cleanly.
     monkeypatch.setattr(gemm_base, "get_compute_capability", lambda _d: (13, 2))
     assert gemm_base._match_sm_version(dev, ["132"]) is True
     assert gemm_base._match_sm_version(dev, gemm_base._SM90_VERSIONS) is False
@@ -207,13 +283,12 @@ def test_bind_with_defaults_matches_inspect_signature():
         assert got == exp
         assert list(got.keys()) == list(exp.keys())
 
-    # Malformed calls must raise the same TypeError as inspect.Signature.bind.
     for args, kwargs in [
-        ((1,), {"kw_req": 99}),  # missing required positional
-        ((1, 2), {}),  # missing required kwonly
-        ((1, 2), {"a": 10, "kw_req": 99}),  # duplicate arg
-        ((1, 2), {"kw_req": 99, "unknown": 1}),  # unexpected kwarg
-        ((1, 2, 3, 4, 5), {"kw_req": 99}),  # too many positionals
+        ((1,), {"kw_req": 99}),
+        ((1, 2), {}),
+        ((1, 2), {"a": 10, "kw_req": 99}),
+        ((1, 2), {"kw_req": 99, "unknown": 1}),
+        ((1, 2, 3, 4, 5), {"kw_req": 99}),
     ]:
         with pytest.raises(TypeError):
             fast_bind(args, kwargs)
@@ -232,8 +307,8 @@ def test_bind_with_defaults_matches_inspect_signature():
 
 
 @pytest.mark.cpu_only
-def test_decodem_fast_path_and_cache_clear(monkeypatch):
-    """Steady-state decodem fast path skips _jit_lock/device guard and resets on cache_clear."""
+def test_decodem_fast_path_skips_lock_and_tracks_module_replacement(monkeypatch):
+    """Steady-state decodem dispatch skips _jit_lock/device guard and tracks module swaps."""
     x = SimpleNamespace(shape=(12, 6144), device=0)
     w = SimpleNamespace(shape=(2624, 6144))
     ws, out = object(), object()
@@ -260,33 +335,31 @@ def test_decodem_fast_path_and_cache_clear(monkeypatch):
             "backend_dispatches": {"specialized": 0, "deepgemm": 0},
         },
     )
-    monkeypatch.setattr(decodem_mod, "_cached_module", native)
-    monkeypatch.setattr(decodem_mod, "_cached_try_run", native.try_run)
+    monkeypatch.setattr(decodem_mod, "_get_module", lambda: native)
+    monkeypatch.setattr(decodem_mod, "_try_run_cache", (None, None))
     monkeypatch.setattr(decodem_mod, "_jit_lock", FailIfEnteredLock())
     monkeypatch.setattr(decodem_mod.torch.cuda, "device", fail_device)
 
     assert decodem_mod._fp8bs_decodem_try_dispatch(x, w, None, ws, out, "auto") is out
     native.try_run.assert_called_once_with(x, w, ws, decodem_mod._QUANT_EPS, out)
+    assert decodem_mod._try_run_cache == (native, native.try_run)
 
-    # cache_clear resets _cached_try_run cleanly.
-    decodem_mod._get_module.cache_clear()
-    assert decodem_mod._cached_try_run is None
-    assert decodem_mod._cached_module is None
+    alt = Mock(spec_set=["try_run"])
+    alt.try_run.return_value = True
+    monkeypatch.setattr(decodem_mod, "_get_module", lambda: alt)
+    assert decodem_mod._fp8bs_decodem_try_dispatch(x, w, None, ws, out, "auto") is out
+    alt.try_run.assert_called_once()
+    assert decodem_mod._try_run_cache == (alt, alt.try_run)
 
-    # Dynamic disable env toggle works via fast env lookup.
+
+@pytest.mark.cpu_only
+def test_decodem_disabled_env_toggle(monkeypatch):
+    """FLASHINFER_SPECIALIZED_KERNEL_DISABLE toggles dynamically per call."""
     monkeypatch.delenv(decodem_mod.SPECIALIZED_KERNEL_DISABLE_ENV, raising=False)
     assert decodem_mod._disabled() is False
     monkeypatch.setenv(decodem_mod.SPECIALIZED_KERNEL_DISABLE_ENV, "1")
     assert decodem_mod._disabled() is True
     monkeypatch.setenv(decodem_mod.SPECIALIZED_KERNEL_DISABLE_ENV, "0")
     assert decodem_mod._disabled() is False
-
-    # Monkeypatching _get_module bypasses the fast path cleanly.
-    alt = Mock(spec_set=["try_run"])
-    alt.try_run.return_value = True
-    monkeypatch.setattr(decodem_mod, "_cached_try_run", native.try_run)
-    monkeypatch.setattr(decodem_mod, "_get_module", lambda: alt)
-    monkeypatch.setattr(decodem_mod, "_jit_lock", nullcontext())
-    monkeypatch.setattr(decodem_mod.torch.cuda, "device", lambda _d: nullcontext())
-    assert decodem_mod._fp8bs_decodem_try_dispatch(x, w, None, ws, out, "auto") is out
-    alt.try_run.assert_called_once()
+    monkeypatch.setenv(decodem_mod.SPECIALIZED_KERNEL_DISABLE_ENV, "")
+    assert decodem_mod._disabled() is False

@@ -74,20 +74,22 @@ constexpr CUtensorMapDataType get_CUtensorMapDataType() {
 
 inline PFN_cuTensorMapEncodeTiled_v12000 get_cuTensorMapEncodeTiled() {
   static PFN_cuTensorMapEncodeTiled_v12000 const func = []() {
-    // Get pointer to `cuTensorMapEncodeTiled`
-    cudaDriverEntryPointQueryResult driver_status;
+    cudaDriverEntryPointQueryResult driver_status = cudaDriverEntryPointSymbolNotFound;
     void* cuTensorMapEncodeTiled_ptr = nullptr;
 
 #if CUDA_VERSION >= 12050
-    cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &cuTensorMapEncodeTiled_ptr, 12000,
-                                     cudaEnableDefault, &driver_status);
+    cudaError_t err =
+        cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &cuTensorMapEncodeTiled_ptr,
+                                         12000, cudaEnableDefault, &driver_status);
 #else
-    cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &cuTensorMapEncodeTiled_ptr,
-                            cudaEnableDefault, &driver_status);
+    cudaError_t err = cudaGetDriverEntryPoint("cuTensorMapEncodeTiled", &cuTensorMapEncodeTiled_ptr,
+                                              cudaEnableDefault, &driver_status);
 #endif
 
-    if (driver_status != cudaDriverEntryPointSuccess)
-      throw std::runtime_error("driver_status != cudaDriverEntryPointSuccess");
+    if (err != cudaSuccess || driver_status != cudaDriverEntryPointSuccess ||
+        cuTensorMapEncodeTiled_ptr == nullptr) {
+      throw std::runtime_error("cuTensorMapEncodeTiled lookup failed");
+    }
     return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(cuTensorMapEncodeTiled_ptr);
   }();
   return func;

@@ -31,106 +31,38 @@ template <int MT, int SPLIT, bool KeepX, int KU = 2, bool PipeWeights = false, b
           bool DenseTile = false, bool DenseOut = false, bool PrefetchScale = false,
           bool AsyncPush = false, bool DenseN = false, bool MmaPipe = false, bool Quant8 = false,
           bool PerWarpMbar = false, bool PreWaitScale = false, bool SpreadOwners = false>
-static void launch_ku(int device_id, dim3 grid, bool lb, cudaStream_t stream,
-                      const __nv_bfloat16* x, const uint8_t* weight, const float* weight_scale,
-                      float eps, __nv_bfloat16* out, int M, int N, int K) {
-  auto* kern =
+static void launch_ku(int device_id, dim3 grid, cudaStream_t stream, const __nv_bfloat16* x,
+                      const uint8_t* weight, const float* weight_scale, float eps,
+                      __nv_bfloat16* out, int M, int N, int K) {
+  constexpr auto kern =
       fp8_blockscale_wgmma_ku_kernel<MT, SPLIT, KU, KeepX, PipeWeights, PackMT8, ExactRound,
                                      PairPipe, PushDSM, FlatPush, CompactM2, ExplicitSTS, DenseTile,
                                      DenseOut, PrefetchScale, AsyncPush, DenseN, MmaPipe, Quant8,
                                      PerWarpMbar, PreWaitScale, SpreadOwners>;
   // The push/flat mailbox is DYNAMIC shared memory (the 12.x ptxas static
   // limit is 48 KiB per function and the KU=4 instantiations exceed it with
-  // the mailbox counted as static).  Opt-ins are cached per (device_id,
-  // kernel specialization) so each device configures attributes once.
+  // the mailbox counted as static).
   constexpr size_t PUSH_BYTES =
       sizeof(uint32_t) *
       (FlatPush ? SplitkMailbox<MT, SPLIT, (MT >= 16 || PackMT8)>::WORDS
                 : ((PushDSM || AsyncPush) ? (CompactM2 ? SPLIT * 64 : SPLIT * 256) : 1));
-  struct AttrTag {};
   TVM_FFI_ICHECK_EQ(
-      decodem::ensure_func_attrs_once<AttrTag>(device_id, reinterpret_cast<const void*>(kern),
-                                               SPLIT > 8, static_cast<int>(PUSH_BYTES)),
+      decodem::ensure_func_attrs_once<kern>(device_id, SPLIT > 8, static_cast<int>(PUSH_BYTES)),
       cudaSuccess);
-  if (lb) {
-    cudaLaunchConfig_t config = {};
-    config.gridDim = grid;
-    config.blockDim = dim3(128, 1, 1);
-    config.dynamicSmemBytes = PUSH_BYTES;
-    config.stream = stream;
-    cudaLaunchAttribute attribute = {};
-    attribute.id = cudaLaunchAttributeClusterSchedulingPolicyPreference;
-    attribute.val.clusterSchedulingPolicyPreference = cudaClusterSchedulingPolicyLoadBalancing;
-    config.attrs = &attribute;
-    config.numAttrs = 1;
-    decodem::admit(config, kern);
-    const cudaError_t err =
-        cudaLaunchKernelEx(&config, kern, x, weight, weight_scale, eps, out, M, N, K);
-    TVM_FFI_ICHECK_EQ(err, cudaSuccess) << "launch_ku: " << cudaGetErrorString(err);
-  } else {
-    decodem::submit(grid, 128, PUSH_BYTES, stream, kern, x, weight, weight_scale, eps, out, M, N,
-                    K);
-  }
-}
-
-template <int MT, bool KeepX>
-static void launch_ku_split(int device_id, int split, dim3 grid, bool lb, cudaStream_t stream,
-                            const __nv_bfloat16* x, const uint8_t* weight,
-                            const float* weight_scale, float eps, __nv_bfloat16* out, int M, int N,
-                            int K) {
-  switch (split) {
-    case 2:
-      launch_ku<MT, 2, KeepX>(device_id, grid, lb, stream, x, weight, weight_scale, eps, out, M, N,
-                              K);
-      break;
-    case 4:
-      launch_ku<MT, 4, KeepX>(device_id, grid, lb, stream, x, weight, weight_scale, eps, out, M, N,
-                              K);
-      break;
-    case 6:
-      launch_ku<MT, 6, KeepX>(device_id, grid, lb, stream, x, weight, weight_scale, eps, out, M, N,
-                              K);
-      break;
-    case 8:
-      launch_ku<MT, 8, KeepX>(device_id, grid, lb, stream, x, weight, weight_scale, eps, out, M, N,
-                              K);
-      break;
-    default:
-      launch_ku<MT, 16, KeepX>(device_id, grid, lb, stream, x, weight, weight_scale, eps, out, M, N,
-                               K);
-      break;
-  }
-}
-
-static void launch_ku_all(int device_id, int mt, int split, bool keepx, bool lb, dim3 grid,
-                          cudaStream_t stream, const __nv_bfloat16* x, const uint8_t* weight,
-                          const float* weight_scale, float eps, __nv_bfloat16* out, int M, int N,
-                          int K) {
-  if (mt == 8) {
-    if (keepx)
-      launch_ku_split<8, true>(device_id, split, grid, lb, stream, x, weight, weight_scale, eps,
-                               out, M, N, K);
-    else
-      launch_ku_split<8, false>(device_id, split, grid, lb, stream, x, weight, weight_scale, eps,
-                                out, M, N, K);
-  } else if (mt == 16) {
-    if (keepx)
-      launch_ku_split<16, true>(device_id, split, grid, lb, stream, x, weight, weight_scale, eps,
-                                out, M, N, K);
-    else
-      launch_ku_split<16, false>(device_id, split, grid, lb, stream, x, weight, weight_scale, eps,
-                                 out, M, N, K);
-  } else {
-    if (keepx && split == 8)
-      launch_ku<24, 8, true, 2, true>(device_id, grid, lb, stream, x, weight, weight_scale, eps,
-                                      out, M, N, K);
-    else if (keepx)
-      launch_ku_split<24, true>(device_id, split, grid, lb, stream, x, weight, weight_scale, eps,
-                                out, M, N, K);
-    else
-      launch_ku_split<24, false>(device_id, split, grid, lb, stream, x, weight, weight_scale, eps,
-                                 out, M, N, K);
-  }
+  cudaLaunchConfig_t config = {};
+  config.gridDim = grid;
+  config.blockDim = dim3(128, 1, 1);
+  config.dynamicSmemBytes = PUSH_BYTES;
+  config.stream = stream;
+  cudaLaunchAttribute attribute = {};
+  attribute.id = cudaLaunchAttributeClusterSchedulingPolicyPreference;
+  attribute.val.clusterSchedulingPolicyPreference = cudaClusterSchedulingPolicyLoadBalancing;
+  config.attrs = &attribute;
+  config.numAttrs = 1;
+  decodem::admit(config, kern);
+  const cudaError_t err =
+      cudaLaunchKernelEx(&config, kern, x, weight, weight_scale, eps, out, M, N, K);
+  TVM_FFI_ICHECK_EQ(err, cudaSuccess) << "launch_ku: " << cudaGetErrorString(err);
 }
 
 template <int MT, int SPLIT, bool KeepX = false, bool PackMT8 = false, bool PushDSM = false,
@@ -189,15 +121,15 @@ static void RunImpl(ffi::TensorView x, ffi::TensorView weight, ffi::TensorView w
   if (M == 24 && N == 6144 && K == 2048) {
     const dim3 grid((N + 63) / 64 * 8, 1);
     launch_ku<24, 8, false, 2, false, false, true, false, true, false, false, true, true, false,
-              true, true, false, false, false, false, true>(dev.device_id, grid, true, stream, xp,
-                                                            wp, wsp, eps, op, M, N, K);
+              true, true, false, false, false, false, true>(dev.device_id, grid, stream, xp, wp,
+                                                            wsp, eps, op, M, N, K);
     return;
   }
   if (M == 16 && N == 7168 && K == 2048) {
     const dim3 grid((N + 63) / 64 * 8, 1);
     launch_ku<16, 8, false, 2, true, false, true, false, true, false, false, true, true, false,
-              false, true, false, false, false, true>(dev.device_id, grid, true, stream, xp, wp,
-                                                      wsp, eps, op, M, N, K);
+              false, true, false, false, false, true>(dev.device_id, grid, stream, xp, wp, wsp, eps,
+                                                      op, M, N, K);
     return;
   }
 
@@ -213,11 +145,9 @@ static void RunImpl(ffi::TensorView x, ffi::TensorView weight, ffi::TensorView w
   // selected row's pull/conventional reduction with c131's flat owner-push
   // mailbox.  Each specialization gets its own cluster-size opt-in.
   if (M == 12 && N == 2624 && K == 6144) {
-    struct Cpa16ExactAttrTag {};
-    auto* cpa_kern = fp8_blockscale_wgmma_cpa_kernel<16, 16, false, false, true, true, false, true,
-                                                     true, true, true>;
-    TVM_FFI_ICHECK_EQ(decodem::ensure_func_attrs_once<Cpa16ExactAttrTag>(
-                          dev.device_id, reinterpret_cast<const void*>(cpa_kern), true, -1),
+    constexpr auto cpa_kern = fp8_blockscale_wgmma_cpa_kernel<16, 16, false, false, true, true,
+                                                              false, true, true, true, true>;
+    TVM_FFI_ICHECK_EQ(decodem::ensure_func_attrs_once<cpa_kern>(dev.device_id, true, -1),
                       cudaSuccess);
     const dim3 grid((N + 63) / 64 * 16, (M + 15) / 16);
     decodem::submit(grid, 128, 0, stream, cpa_kern, xp, wp, wsp, eps, op, M, N, K);
@@ -226,8 +156,8 @@ static void RunImpl(ffi::TensorView x, ffi::TensorView weight, ffi::TensorView w
   if (M == 4 && N == 2048 && K == 2048) {
     const dim3 grid((N + 63) / 64 * 8, (M + 7) / 8);
     launch_ku<8, 8, false, 2, true, true, true, false, true, false, false, true, false, false,
-              false, true, false, true, false, false, false, true>(
-        dev.device_id, grid, true, stream, xp, wp, wsp, eps, op, M, N, K);
+              false, true, false, true, false, false, false, true>(dev.device_id, grid, stream, xp,
+                                                                   wp, wsp, eps, op, M, N, K);
     return;
   }
 
@@ -235,11 +165,11 @@ static void RunImpl(ffi::TensorView x, ffi::TensorView weight, ffi::TensorView w
     const dim3 grid((N + 63) / 64 * 12, (M + 23) / 24);
     if (M % 24 == 0 && (N & 63) == 0)
       launch_ku<24, 12, false, 2, false, false, false, false, true, false, false, true, false, true,
-                true, true, true, false, false, false, true>(dev.device_id, grid, true, stream, xp,
-                                                             wp, wsp, eps, op, M, N, K);
+                true, true, true, false, false, false, true>(dev.device_id, grid, stream, xp, wp,
+                                                             wsp, eps, op, M, N, K);
     else
       launch_ku<24, 12, false, 2, false, false, false, false, true, false, false, true>(
-          dev.device_id, grid, true, stream, xp, wp, wsp, eps, op, M, N, K);
+          dev.device_id, grid, stream, xp, wp, wsp, eps, op, M, N, K);
     return;
   }
   if (M == 2 && N == 7168 && K == 2048) {
@@ -258,10 +188,8 @@ static void RunImpl(ffi::TensorView x, ffi::TensorView weight, ffi::TensorView w
     return;
   }
   if (N > 2304 && N <= 3072 && K >= 4096 && M > 8 && M <= 16 && (K >> 7) >= 16) {
-    struct Cpa16MidAttrTag {};
-    auto* cpa_kern = fp8_blockscale_wgmma_cpa_kernel<16, 16, true, true>;
-    TVM_FFI_ICHECK_EQ(decodem::ensure_func_attrs_once<Cpa16MidAttrTag>(
-                          dev.device_id, reinterpret_cast<const void*>(cpa_kern), true, -1),
+    constexpr auto cpa_kern = fp8_blockscale_wgmma_cpa_kernel<16, 16, true, true>;
+    TVM_FFI_ICHECK_EQ(decodem::ensure_func_attrs_once<cpa_kern>(dev.device_id, true, -1),
                       cudaSuccess);
     const dim3 grid((N + 63) / 64 * 16, (M + 15) / 16);
     decodem::submit(grid, 128, 0, stream, cpa_kern, xp, wp, wsp, eps, op, M, N, K);
@@ -276,8 +204,7 @@ static void RunImpl(ffi::TensorView x, ffi::TensorView weight, ffi::TensorView w
   const bool use_wide_mid_n = N > 2304 && N <= 3072 && K >= 4096;
   if (use_wide_large_k && K >= 2048 && M > 16 && M <= 24) {
     const dim3 grid((N + 63) / 64 * 4, (M + 23) / 24);
-    launch_ku<24, 4, true, 2, true>(dev.device_id, grid, true, stream, xp, wp, wsp, eps, op, M, N,
-                                    K);
+    launch_ku<24, 4, true, 2, true>(dev.device_id, grid, stream, xp, wp, wsp, eps, op, M, N, K);
   } else if (use_wide_large_k && M > 8 && M <= 16) {
     if (K >= 2048) {
       const dim3 grid((N + 63) / 64 * 4, (M + 15) / 16);
@@ -287,21 +214,19 @@ static void RunImpl(ffi::TensorView x, ffi::TensorView weight, ffi::TensorView w
       const dim3 grid((N + 63) / 64 * 6, (M + 15) / 16);
       if (M == 16 && N == 8192 && K == 1536)
         launch_ku<16, 6, false, 2, true, false, false, false, true, false, false, true, false, true,
-                  true, true, false, false, true>(dev.device_id, grid, true, stream, xp, wp, wsp,
-                                                  eps, op, M, N, K);
+                  true, true, false, false, true>(dev.device_id, grid, stream, xp, wp, wsp, eps, op,
+                                                  M, N, K);
       else
         launch_ku<16, 6, false, 2, true, false, false, false, true, false, false, true, false,
-                  false, true>(dev.device_id, grid, true, stream, xp, wp, wsp, eps, op, M, N, K);
+                  false, true>(dev.device_id, grid, stream, xp, wp, wsp, eps, op, M, N, K);
     }
   } else if (use_wide_mid_n && M > 8 && M <= 16) {
     const dim3 grid((N + 63) / 64 * 8, (M + 15) / 16);
     decodem::submit(grid, 128, 0, stream, fp8_blockscale_wgmma_splitk_kernel<16, 8>, xp, wp, wsp,
                     eps, op, M, N, K);
   } else if (use_split4 && M <= 8) {
-    struct Splitk8x16AttrTag {};
-    auto* splitk_kern = fp8_blockscale_wgmma_splitk_kernel<8, 16>;
-    TVM_FFI_ICHECK_EQ(decodem::ensure_func_attrs_once<Splitk8x16AttrTag>(
-                          dev.device_id, reinterpret_cast<const void*>(splitk_kern), true, -1),
+    constexpr auto splitk_kern = fp8_blockscale_wgmma_splitk_kernel<8, 16>;
+    TVM_FFI_ICHECK_EQ(decodem::ensure_func_attrs_once<splitk_kern>(dev.device_id, true, -1),
                       cudaSuccess);
     decodem::submit(dim3(row8_grid.x * 16, row8_grid.y), 128, 0, stream, splitk_kern, xp, wp, wsp,
                     eps, op, M, N, K);
@@ -312,11 +237,11 @@ static void RunImpl(ffi::TensorView x, ffi::TensorView weight, ffi::TensorView w
     const dim3 grid((N + 63) / 64 * 8, (M + 23) / 24);
     if (M == 24 && N == 2048 && K == 2048) {
       launch_ku<24, 8, false, 2, true, false, true, false, true, false, false, true, true, false,
-                false, true, false, true, false, true>(dev.device_id, grid, true, stream, xp, wp,
-                                                       wsp, eps, op, M, N, K);
+                false, true, false, true, false, true>(dev.device_id, grid, stream, xp, wp, wsp,
+                                                       eps, op, M, N, K);
     } else {
       launch_ku<24, 8, false, 2, true, false, false, false, true, false, false, true>(
-          dev.device_id, grid, true, stream, xp, wp, wsp, eps, op, M, N, K);
+          dev.device_id, grid, stream, xp, wp, wsp, eps, op, M, N, K);
     }
   } else if (use_split2 && K >= 2048 && M <= 8) {
     if (M > 1) {
@@ -343,19 +268,19 @@ static void RunImpl(ffi::TensorView x, ffi::TensorView weight, ffi::TensorView w
         if (N == 2048)
           launch_ku<8, 14, false, 4, false, true, true, true, true, false, true, false, false,
                     false, true, true, true>(dev.device_id, dim3(row8_grid.x * 14, row8_grid.y),
-                                             true, stream, xp, wp, wsp, eps, op, M, N, K);
+                                             stream, xp, wp, wsp, eps, op, M, N, K);
         else
           launch_ku<8, 14, false, 4, false, true, true, true, true, false, true, false, false,
-                    false, true, true>(dev.device_id, dim3(row8_grid.x * 14, row8_grid.y), true,
-                                       stream, xp, wp, wsp, eps, op, M, N, K);
+                    false, true, true>(dev.device_id, dim3(row8_grid.x * 14, row8_grid.y), stream,
+                                       xp, wp, wsp, eps, op, M, N, K);
       } else {
         launch_ku<8, 14, false, 4, false, true, true, true, true, false, false, false, false, false,
-                  true>(dev.device_id, dim3(row8_grid.x * 14, row8_grid.y), true, stream, xp, wp,
-                        wsp, eps, op, M, N, K);
+                  true>(dev.device_id, dim3(row8_grid.x * 14, row8_grid.y), stream, xp, wp, wsp,
+                        eps, op, M, N, K);
       }
     } else {
       launch_ku<8, 14, false, 4, false, true>(dev.device_id, dim3(row8_grid.x * 14, row8_grid.y),
-                                              true, stream, xp, wp, wsp, eps, op, M, N, K);
+                                              stream, xp, wp, wsp, eps, op, M, N, K);
     }
   } else if (use_split8 && M <= 24) {
     decodem::submit(dim3(row8_grid.x * 8, row8_grid.y), 128, 0, stream,

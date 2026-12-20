@@ -184,6 +184,11 @@ class RuntimeCache {
     cache_[path] = std::move(runtime);
   }
 
+  Runtime* emplace(std::string const& path, std::unique_ptr<Runtime>&& runtime) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return cache_.emplace(path, std::move(runtime)).first->second.get();
+  }
+
  private:
   // Private constructor for singleton pattern
   RuntimeCache() = default;

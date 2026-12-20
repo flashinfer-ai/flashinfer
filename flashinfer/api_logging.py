@@ -2235,27 +2235,6 @@ def _trace_fi_api_for(original: Callable) -> str:
     return _TRACE_FI_API_ALIASES.get(fi_api, fi_api)
 
 
-_TRACE_ENV_DATA = getattr(os.environ, "_data", None)
-_TRACE_ENV_ENCODE_KEY = getattr(os.environ, "encodekey", None)
-_TRACE_ENV_ENCODE_VALUE = getattr(os.environ, "encodevalue", None)
-if (
-    isinstance(_TRACE_ENV_DATA, dict)
-    and _TRACE_ENV_ENCODE_KEY is not None
-    and _TRACE_ENV_ENCODE_VALUE is not None
-):
-    _TRACE_ENV_GET: Any = _TRACE_ENV_DATA.get
-    _TRACE_DUMP_ENV_KEY: Any = _TRACE_ENV_ENCODE_KEY("FLASHINFER_TRACE_DUMP")
-    _TRACE_DUMP_DISABLED_VALS: Tuple[Any, ...] = (
-        None,
-        _TRACE_ENV_ENCODE_VALUE("0"),
-        _TRACE_ENV_ENCODE_VALUE(""),
-    )
-else:
-    _TRACE_ENV_GET = None
-    _TRACE_DUMP_ENV_KEY = None
-    _TRACE_DUMP_DISABLED_VALS = ()
-
-
 def _attach_fi_trace(
     wrapped: Callable,
     original: Callable,
@@ -2393,29 +2372,12 @@ def _attach_fi_trace(
                             stacklevel=3,
                         )
 
-            if _TRACE_ENV_GET is not None:
-                _env_get = _TRACE_ENV_GET
-                _env_key = _TRACE_DUMP_ENV_KEY
-                _disabled_vals = _TRACE_DUMP_DISABLED_VALS
-
-                @functools.wraps(_inner)
-                def _auto_dump_wrapper(*args, **kwargs):
-                    # Generate trace BEFORE the actual call (crash-safe: schema
-                    # depends only on input shapes/dtypes, not on whether the
-                    # computation succeeds).
-                    if _env_get(_env_key) not in _disabled_vals:
-                        _run_autodump(args, kwargs)
-                    return _inner(*args, **kwargs)
-            else:
-
-                @functools.wraps(_inner)
-                def _auto_dump_wrapper(*args, **kwargs):
-                    # Generate trace BEFORE the actual call (crash-safe: schema
-                    # depends only on input shapes/dtypes, not on whether the
-                    # computation succeeds).
-                    if _is_trace_dump_enabled():
-                        _run_autodump(args, kwargs)
-                    return _inner(*args, **kwargs)
+            @functools.wraps(_inner)
+            def _auto_dump_wrapper(*args, **kwargs):
+                # Dump before execution so failed calls still leave a trace.
+                if _is_trace_dump_enabled():
+                    _run_autodump(args, kwargs)
+                return _inner(*args, **kwargs)
 
             _auto_dump_wrapper.fi_trace = fi_trace_fn  # type: ignore[attr-defined]
             if fi_init_fn is not None:

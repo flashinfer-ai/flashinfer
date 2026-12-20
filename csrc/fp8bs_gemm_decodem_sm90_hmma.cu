@@ -36,11 +36,8 @@ static cudaError_t launch_mt(int device_id, const void* x, const void* w, const 
   size_t smem =
       (size_t)nbuf * MP * (XROW + 4) + (size_t)ksplit * WK * (MP / 2) * (wdt + 4) * sizeof(float2);
 
-  // Cached per (device_id, kernel specialization) so each device opts in once.
-  struct AttrTag {};
-  cudaError_t err = decodem::ensure_func_attrs_once<AttrTag>(
-      device_id, reinterpret_cast<const void*>(fp8bs_kernel<MT, NWARP, KSHIFT>), false,
-      SMEM_BUDGET);
+  constexpr auto kern = fp8bs_kernel<MT, NWARP, KSHIFT>;
+  cudaError_t err = decodem::ensure_func_attrs_once<kern>(device_id, false, SMEM_BUDGET);
   if (err != cudaSuccess) return err;
 
   cudaLaunchConfig_t cfg = {};
@@ -62,10 +59,9 @@ static cudaError_t launch_mt(int device_id, const void* x, const void* w, const 
     cfg.attrs = attr;
     cfg.numAttrs = 1;
   }
-  decodem::admit(cfg, fp8bs_kernel<MT, NWARP, KSHIFT>);
-  return cudaLaunchKernelEx(&cfg, fp8bs_kernel<MT, NWARP, KSHIFT>, (const __nv_bfloat16*)x,
-                            (const uint8_t*)w, (const float*)ws, (__nv_bfloat16*)out, M, N, K, Sk,
-                            eps, nbuf);
+  decodem::admit(cfg, kern);
+  return cudaLaunchKernelEx(&cfg, kern, (const __nv_bfloat16*)x, (const uint8_t*)w,
+                            (const float*)ws, (__nv_bfloat16*)out, M, N, K, Sk, eps, nbuf);
 }
 
 template <int MT, int NWARP>

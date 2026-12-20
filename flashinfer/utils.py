@@ -330,7 +330,6 @@ def make_l2_flush(num_bytes: int, device) -> Callable[[], None]:
 
 
 _stream_cache_buf: Dict[Tuple[str, torch.device, int], torch.Tensor] = {}
-_stream_cache_fast: Dict[Tuple[str, int, int], Tuple[torch.Tensor, int]] = {}
 # Per-device private pools keep these long-lived buffers out of CUDA graph pools.
 _stream_cache_mem_pools: Dict[int, torch.cuda.MemPool] = {}
 _is_dynamo_compiling = torch.compiler.is_dynamo_compiling
@@ -358,15 +357,10 @@ def _get_stream_cache_buf(
         index = torch.cuda.current_device()
     if _get_current_raw_stream is not None and not _is_dynamo_compiling():
         stream = _get_current_raw_stream(index)
-        fast_key = (name, index, stream)
-        entry = _stream_cache_fast.get(fast_key)
-        if entry is not None and entry[1] >= num_bytes:
-            return entry[0]
     else:
         # Under torch.compile(dynamic=True) Dynamo can pass a symbolic index, which
         # the raw binding rejects; the Stream object is traceable and has the same handle.
         stream = torch.cuda.current_stream(device).cuda_stream
-        fast_key = (name, index, stream)
     key = (name, device, stream)
     buf = _stream_cache_buf.get(key)
     if buf is None or buf.size(0) < num_bytes:
@@ -382,7 +376,6 @@ def _get_stream_cache_buf(
             else:
                 buf = torch.empty(num_bytes, dtype=torch.uint8, device=device)
         _stream_cache_buf[key] = buf
-    _stream_cache_fast[fast_key] = (buf, buf.size(0))
     return buf
 
 
@@ -1879,9 +1872,7 @@ def backend_requirement(
             if common_check is not None and not common_check(*args, **kwargs):
                 return False
             suitable_backends = []
-            # Check compute capability BEFORE invoking the requirement checker so
-            # architecture-specific checkers (which may lazily import or raise
-            # ValueError) are skipped cleanly on non-matching GPUs.
+            # Skip architecture-specific checks on unsupported devices.
             for backend, req_checker in backend_checks.items():
                 if not req_checker.is_compute_capability_supported(cc):
                     continue
@@ -1915,7 +1906,6 @@ def backend_requirement(
             return True
 
         def _get_capability(args, kwargs):
-            # Fast path: the first positional argument is almost always a Tensor.
             if args and isinstance(args[0], torch.Tensor):
                 major, minor = get_compute_capability(args[0].device)
                 return major * 10 + minor

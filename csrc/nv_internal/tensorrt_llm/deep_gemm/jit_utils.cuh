@@ -20,7 +20,6 @@
 #include <cuda_runtime.h>
 #include <nvrtc.h>
 
-#include <climits>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -140,7 +139,6 @@ inline bool is_tma_multicast_legal(int n, int block_n, int num_tma_multicast, in
 inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint32_t shape_k,
                                        int num_groups, int num_device_sms,
                                        bool is_grouped_contiguous = false, bool swap_ab = false) {
-  // Choose candidate block size for M dimension without heap allocations
   int const candidate_block_m = (!is_grouped_contiguous && shape_m <= 64) ? 64 : 128;
 
   // Lambda functions for calculating waves and utilization
@@ -157,31 +155,22 @@ inline GemmConfig get_best_gemm_config(uint32_t shape_m, uint32_t shape_n, uint3
                              num_device_sms);
   };
 
-  // Find best block sizes across candidate_block_m and N in [16, 128] step 8
-  int best_block_m = 0;
-  int best_block_n = 0;
-  for (int block_n = 16; block_n <= 128; block_n += 8) {
-    int const block_m = candidate_block_m;
-    bool success = false;
-    int num_waves = get_num_waves(block_m, block_n);
-    int best_num_waves = best_block_m == 0 ? INT_MAX : get_num_waves(best_block_m, best_block_n);
-
-    if (best_block_m == 0 || best_block_n == 0) {
-      success = true;
-    } else if (num_waves < best_num_waves) {
-      success = true;
-    } else if (num_waves == best_num_waves) {
-      // Check last wave utilization
-      int util = get_last_wave_util(block_m, block_n);
-      int best_util = get_last_wave_util(best_block_m, best_block_n);
-      success = util > best_util ||
-                (util == best_util &&
-                 (block_m > best_block_m || (block_m == best_block_m && block_n < best_block_n)));
-    }
-
-    if (success) {
-      best_block_m = block_m;
+  int const best_block_m = candidate_block_m;
+  int best_block_n = 16;
+  int best_num_waves = get_num_waves(best_block_m, best_block_n);
+  int best_util = get_last_wave_util(best_block_m, best_block_n);
+  for (int block_n = 24; block_n <= 128; block_n += 8) {
+    int const num_waves = get_num_waves(best_block_m, block_n);
+    if (num_waves < best_num_waves) {
       best_block_n = block_n;
+      best_num_waves = num_waves;
+      best_util = get_last_wave_util(best_block_m, block_n);
+    } else if (num_waves == best_num_waves) {
+      int const util = get_last_wave_util(best_block_m, block_n);
+      if (util > best_util) {
+        best_block_n = block_n;
+        best_util = util;
+      }
     }
   }
 
