@@ -1076,17 +1076,19 @@ struct PrefillPlanSM90Info {
   }
 };
 
-template <typename IdType>
-inline cudaError_t PrefillSM90Plan(void* float_buffer, size_t float_workspace_size_in_bytes,
-                                   void* int_buffer, void* page_locked_int_buffer,
-                                   size_t int_workspace_size_in_bytes,
-                                   PrefillPlanSM90Info& plan_info, IdType* qo_indptr_h,
-                                   IdType* kv_indptr_h, IdType* kv_len_arr_h,
-                                   uint32_t total_num_rows, uint32_t batch_size,
-                                   uint32_t num_qo_heads, uint32_t num_kv_heads,
-                                   uint32_t head_dim_qk, uint32_t head_dim_vo, uint32_t page_size,
-                                   bool causal, bool enable_cuda_graph, uint32_t sizeof_dtype_o,
-                                   cudaStream_t stream, bool allow_pack_gqa = false) {
+template <bool MATERIALIZE, typename IdType>
+inline cudaError_t PrefillSM90PlanImpl(
+    size_t& float_workspace_size_out, size_t& int_workspace_size_out, void* float_buffer,
+    size_t float_workspace_size_in_bytes, void* int_buffer, void* page_locked_int_buffer,
+    size_t int_workspace_size_in_bytes, PrefillPlanSM90Info& plan_info, IdType* qo_indptr_h,
+    IdType* kv_indptr_h, IdType* kv_len_arr_h, uint32_t total_num_rows, uint32_t batch_size,
+    uint32_t num_qo_heads, uint32_t num_kv_heads, uint32_t head_dim_qk, uint32_t head_dim_vo,
+    uint32_t page_size, bool causal, bool enable_cuda_graph, uint32_t sizeof_dtype_o,
+    cudaStream_t stream, bool allow_pack_gqa = false) {
+  (void)float_buffer;
+  (void)float_workspace_size_in_bytes;
+  (void)page_size;
+  (void)sizeof_dtype_o;
   if (num_kv_heads == 0 || num_qo_heads % num_kv_heads != 0) {
     std::ostringstream err_msg;
     err_msg << "num_qo_heads " << num_qo_heads << " should be divisible by num_kv_heads "
@@ -1141,10 +1143,14 @@ inline cudaError_t PrefillSM90Plan(void* float_buffer, size_t float_workspace_si
   constexpr int max_persistent_works_per_head = 4096;
   auto fits_persistent_schedule = [&](int64_t tiles, uint32_t heads) {
     if (tiles > max_persistent_works_per_head) return false;
-    // Six aligned work arrays, the SM prefix array, then the final batch-index array.
-    const size_t bytes = sizeof(IdType) * tiles * heads;
-    const size_t prefix = sizeof(IdType) * (num_sm90_ctas + 1);
-    return 6 * round_up(bytes, 16) + round_up(prefix, 16) + bytes <= int_workspace_size_in_bytes;
+    if constexpr (!MATERIALIZE) {
+      return true;
+    } else {
+      // Six aligned work arrays, the SM prefix array, then the final batch-index array.
+      const size_t bytes = sizeof(IdType) * tiles * heads;
+      const size_t prefix = sizeof(IdType) * (num_sm90_ctas + 1);
+      return 6 * round_up(bytes, 16) + round_up(prefix, 16) + bytes <= int_workspace_size_in_bytes;
+    }
   };
 
   int64_t max_num_works_per_head = tiles_per_head(1, default_tile_q);
@@ -1202,6 +1208,34 @@ inline cudaError_t PrefillSM90Plan(void* float_buffer, size_t float_workspace_si
   const uint32_t num_heads = plan_info.same_schedule_for_all_heads ? 1 : schedule_heads;
   const int64_t max_total_num_works = max_num_works_per_head * num_heads;
 
+  AlignedAllocator int_allocator =
+      MATERIALIZE ? AlignedAllocator(int_buffer, int_workspace_size_in_bytes) : AlignedAllocator();
+
+  plan_info.qo_tile_indices_offset = int_allocator.aligned_alloc_offset(
+      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_qo_tile_indices");
+  plan_info.qo_indptr_offset = int_allocator.aligned_alloc_offset(
+      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_qo_offset");
+  plan_info.kv_indptr_offset = int_allocator.aligned_alloc_offset(
+      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_kv_offset");
+  plan_info.qo_len_offset = int_allocator.aligned_alloc_offset(sizeof(IdType) * max_total_num_works,
+                                                               16, "batch_prefill_sm90_qo_len");
+  plan_info.kv_len_offset = int_allocator.aligned_alloc_offset(sizeof(IdType) * max_total_num_works,
+                                                               16, "batch_prefill_sm90_kv_len");
+  plan_info.head_indices_offset = int_allocator.aligned_alloc_offset(
+      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_head_indices");
+  plan_info.work_indptr_offset = int_allocator.aligned_alloc_offset(
+      sizeof(IdType) * (num_sm90_ctas + 1), 16, "batch_prefill_sm90_work_indptr");
+  plan_info.batch_indices_offset = int_allocator.aligned_alloc_offset(
+      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_batch_indices");
+
+  float_workspace_size_out = 0;
+  int_workspace_size_out = int_allocator.num_allocated_bytes();
+  if constexpr (!MATERIALIZE) {
+    (void)stream;
+    (void)causal;
+    return cudaSuccess;
+  }
+
   MinHeap cta_cost_heap(num_sm90_ctas);
   std::vector<std::vector<IdType>> cta_qo_tile_indices(num_sm90_ctas, std::vector<IdType>()),
       cta_qo_indptr(num_sm90_ctas, std::vector<IdType>()),
@@ -1252,6 +1286,8 @@ inline cudaError_t PrefillSM90Plan(void* float_buffer, size_t float_workspace_si
     work_indptr_vec[i + 1] = work_indptr_vec[i] + cta_qo_tile_indices[i].size();
   }
   int total_num_works = work_indptr_vec.back();
+  FLASHINFER_CHECK(total_num_works <= max_total_num_works,
+                   "SM90 prefill work exceeds the planned row capacity");
   auto qo_tile_indices_vec = flatten(cta_qo_tile_indices, total_num_works);
   auto qo_indptr_vec = flatten(cta_qo_indptr, total_num_works);
   auto kv_indptr_vec = flatten(cta_kv_indptr, total_num_works);
@@ -1259,27 +1295,6 @@ inline cudaError_t PrefillSM90Plan(void* float_buffer, size_t float_workspace_si
   auto kv_len_vec = flatten(cta_kv_len, total_num_works);
   auto head_indices_vec = flatten(cta_head_indices, total_num_works);
   auto batch_indices_vec = flatten(cta_batch_indices, total_num_works);
-
-  AlignedAllocator int_allocator(int_buffer, int_workspace_size_in_bytes);
-  FLASHINFER_CHECK(total_num_works <= max_total_num_works,
-                   "SM90 prefill work exceeds the planned row capacity");
-
-  plan_info.qo_tile_indices_offset = int_allocator.aligned_alloc_offset(
-      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_qo_tile_indices");
-  plan_info.qo_indptr_offset = int_allocator.aligned_alloc_offset(
-      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_qo_offset");
-  plan_info.kv_indptr_offset = int_allocator.aligned_alloc_offset(
-      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_kv_offset");
-  plan_info.qo_len_offset = int_allocator.aligned_alloc_offset(sizeof(IdType) * max_total_num_works,
-                                                               16, "batch_prefill_sm90_qo_len");
-  plan_info.kv_len_offset = int_allocator.aligned_alloc_offset(sizeof(IdType) * max_total_num_works,
-                                                               16, "batch_prefill_sm90_kv_len");
-  plan_info.head_indices_offset = int_allocator.aligned_alloc_offset(
-      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_head_indices");
-  plan_info.work_indptr_offset = int_allocator.aligned_alloc_offset(
-      sizeof(IdType) * (num_sm90_ctas + 1), 16, "batch_prefill_sm90_work_indptr");
-  plan_info.batch_indices_offset = int_allocator.aligned_alloc_offset(
-      sizeof(IdType) * max_total_num_works, 16, "batch_prefill_sm90_batch_indices");
 
   IdType* qo_tile_indices_h =
       GetPtrFromBaseOffset<IdType>(page_locked_int_buffer, plan_info.qo_tile_indices_offset);
@@ -1305,10 +1320,47 @@ inline cudaError_t PrefillSM90Plan(void* float_buffer, size_t float_workspace_si
   std::copy(work_indptr_vec.begin(), work_indptr_vec.end(), work_indptr_h);
   std::copy(batch_indices_vec.begin(), batch_indices_vec.end(), batch_indices_h);
 
-  size_t num_bytes_to_copy = int_allocator.num_allocated_bytes();
-  FLASHINFER_CUDA_CALL(cudaMemcpyAsync(int_buffer, page_locked_int_buffer, num_bytes_to_copy,
+  FLASHINFER_CUDA_CALL(cudaMemcpyAsync(int_buffer, page_locked_int_buffer, int_workspace_size_out,
                                        cudaMemcpyHostToDevice, stream));
   return cudaSuccess;
+}
+
+template <typename IdType>
+inline cudaError_t PrefillSM90Plan(void* float_buffer, size_t float_workspace_size_in_bytes,
+                                   void* int_buffer, void* page_locked_int_buffer,
+                                   size_t int_workspace_size_in_bytes,
+                                   PrefillPlanSM90Info& plan_info, IdType* qo_indptr_h,
+                                   IdType* kv_indptr_h, IdType* kv_len_arr_h,
+                                   uint32_t total_num_rows, uint32_t batch_size,
+                                   uint32_t num_qo_heads, uint32_t num_kv_heads,
+                                   uint32_t head_dim_qk, uint32_t head_dim_vo, uint32_t page_size,
+                                   bool causal, bool enable_cuda_graph, uint32_t sizeof_dtype_o,
+                                   cudaStream_t stream, bool allow_pack_gqa = false) {
+  size_t used_float_workspace_size = 0;
+  size_t used_int_workspace_size = 0;
+  return PrefillSM90PlanImpl<true>(
+      used_float_workspace_size, used_int_workspace_size, float_buffer,
+      float_workspace_size_in_bytes, int_buffer, page_locked_int_buffer,
+      int_workspace_size_in_bytes, plan_info, qo_indptr_h, kv_indptr_h, kv_len_arr_h,
+      total_num_rows, batch_size, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo, page_size,
+      causal, enable_cuda_graph, sizeof_dtype_o, stream, allow_pack_gqa);
+}
+
+template <typename IdType>
+inline cudaError_t PrefillSM90PlanWorkspaceSize(
+    size_t& float_workspace_size_in_bytes, size_t& int_workspace_size_in_bytes, IdType* qo_indptr_h,
+    IdType* kv_indptr_h, IdType* kv_len_arr_h, uint32_t total_num_rows, uint32_t batch_size,
+    uint32_t num_qo_heads, uint32_t num_kv_heads, uint32_t head_dim_qk, uint32_t head_dim_vo,
+    uint32_t page_size, bool causal, bool enable_cuda_graph, uint32_t sizeof_dtype_o,
+    cudaStream_t stream, bool allow_pack_gqa = false) {
+  PrefillPlanSM90Info plan_info;
+  return PrefillSM90PlanImpl<false>(
+      float_workspace_size_in_bytes, int_workspace_size_in_bytes,
+      /*float_buffer=*/nullptr, /*float_workspace_size_in_bytes=*/0,
+      /*int_buffer=*/nullptr, /*page_locked_int_buffer=*/nullptr,
+      /*int_workspace_size_in_bytes=*/0, plan_info, qo_indptr_h, kv_indptr_h, kv_len_arr_h,
+      total_num_rows, batch_size, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo, page_size,
+      causal, enable_cuda_graph, sizeof_dtype_o, stream, allow_pack_gqa);
 }
 
 template <uint32_t NUM_TASKS>

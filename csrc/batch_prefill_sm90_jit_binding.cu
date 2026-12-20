@@ -29,6 +29,12 @@ Array<int64_t> BatchPrefillWithKVCacheSM90Plan(
     bool enable_cuda_graph, int64_t head_dim_qk, int64_t head_dim_vo, bool causal,
     int64_t window_left);
 
+Array<int64_t> BatchPrefillWithKVCacheSM90WorkspaceSize(
+    ffi::TensorView device_buffer, ffi::TensorView qo_indptr, ffi::TensorView kv_indptr,
+    ffi::TensorView kv_len_arr, int64_t total_num_rows, int64_t batch_size, int64_t num_qo_heads,
+    int64_t num_kv_heads, int64_t page_size, bool enable_cuda_graph, int64_t head_dim_qk,
+    int64_t head_dim_vo, bool causal, int64_t window_left);
+
 void BatchPrefillWithRaggedKVCacheSM90Run(
     ffi::TensorView float_workspace_buffer, ffi::TensorView int_workspace_buffer,
     Array<int64_t> plan_info_vec, ffi::TensorView q, ffi::TensorView k, ffi::TensorView v,
@@ -45,5 +51,6 @@ void BatchPrefillWithPagedKVCacheSM90Run(
     int64_t window_left, bool enable_pdl ADDITIONAL_FUNC_PARAMS);
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(plan, BatchPrefillWithKVCacheSM90Plan);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(workspace_size, BatchPrefillWithKVCacheSM90WorkspaceSize);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(ragged_run, BatchPrefillWithRaggedKVCacheSM90Run);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(paged_run, BatchPrefillWithPagedKVCacheSM90Run);

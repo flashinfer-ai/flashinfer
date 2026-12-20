@@ -73,6 +73,35 @@ Array<int64_t> BatchPrefillWithKVCacheSM90Plan(
   return Array(plan_info.ToVector());
 }
 
+Array<int64_t> BatchPrefillWithKVCacheSM90WorkspaceSize(
+    ffi::TensorView device_buffer, ffi::TensorView qo_indptr, ffi::TensorView kv_indptr,
+    ffi::TensorView kv_len_arr, int64_t total_num_rows, int64_t batch_size, int64_t num_qo_heads,
+    int64_t num_kv_heads, int64_t page_size, bool enable_cuda_graph, int64_t head_dim_qk,
+    int64_t head_dim_vo, bool causal, int64_t window_left) {
+  (void)window_left;
+  size_t float_workspace_size_in_bytes = 0;
+  size_t int_workspace_size_in_bytes = 0;
+
+  ffi::CUDADeviceGuard device_guard(device_buffer.device().device_id);
+  const cudaStream_t stream = get_stream(device_buffer.device());
+
+  cudaError_t status = PrefillSM90PlanWorkspaceSize(
+      float_workspace_size_in_bytes, int_workspace_size_in_bytes,
+      static_cast<IdType*>(qo_indptr.data_ptr()), static_cast<IdType*>(kv_indptr.data_ptr()),
+      static_cast<IdType*>(kv_len_arr.data_ptr()), total_num_rows, batch_size, num_qo_heads,
+      num_kv_heads, head_dim_qk, head_dim_vo, page_size, causal, enable_cuda_graph,
+      /*sizeof_dtype_o=*/2, stream);
+
+  TVM_FFI_ICHECK(status == cudaSuccess)
+      << "PrefillSM90PlanWorkspaceSize failed with error: " << cudaGetErrorString(status);
+
+  std::vector<int64_t> workspace_sizes = {
+      static_cast<int64_t>(float_workspace_size_in_bytes),
+      static_cast<int64_t>(int_workspace_size_in_bytes),
+  };
+  return Array(workspace_sizes);
+}
+
 void BatchPrefillWithRaggedKVCacheSM90Run(ffi::TensorView float_workspace_buffer,
                                           ffi::TensorView int_workspace_buffer,
                                           Array<int64_t> plan_info_vec, ffi::TensorView q,

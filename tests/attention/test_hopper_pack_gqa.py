@@ -328,6 +328,10 @@ def test_packed_wave_occupancy_cta64(page_size, batch, nq):
     # Choose hk so CTA_Q=64 fits in 1 wave (64 tiles <= sm_count) even when nq * group > 64.
     tiles_64_per_head = batch * ceil_div(nq * group, 64)
     hk = 1
+    if tiles_64_per_head > sm_count:
+        pytest.skip(
+            f"requires >= {tiles_64_per_head} SMs for single-wave CTA_Q=64, got {sm_count}"
+        )
     assert tiles_64_per_head <= sm_count
     hq = hk * group
     q_lens = [nq] * batch
@@ -600,3 +604,74 @@ def test_hopper_lpt_makespan_invariant(hq, hk):
     ]
     assert len(heavy_sms) == 8
     assert all(count == 1 for count in heavy_sms)
+
+
+@pytest.mark.parametrize(
+    "metadata_device,use_cuda_graph", [("cpu", False), ("cuda", True)]
+)
+@pytest.mark.parametrize(
+    "batch,nq,hq,hk",
+    [
+        (32, 16, 8, 1),
+        (2, 64, 32, 8),
+    ],
+)
+def test_hopper_fa3_workspace_size_matches_plan(
+    metadata_device, use_cuda_graph, batch, nq, hq, hk
+):
+    page_size = 16
+    dim = 128
+    q_lens = [nq] * batch
+    kv_lens = [256] * batch
+    metadata = _metadata(q_lens, kv_lens, page_size)
+    if metadata_device == "cuda":
+        metadata = {k: v.to("cuda") for k, v in metadata.items()}
+    metadata_buffers = (
+        {
+            name + "_buf": torch.empty_like(value, device="cuda")
+            for name, value in metadata.items()
+        }
+        if use_cuda_graph
+        else {}
+    )
+    wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _workspace(),
+        "NHD",
+        backend="auto",
+        use_cuda_graph=use_cuda_graph,
+        **metadata_buffers,
+    )
+    plan_inputs = dict(
+        **metadata,
+        num_qo_heads=hq,
+        num_kv_heads=hk,
+        head_dim_qk=dim,
+        page_size=page_size,
+        causal=True,
+        q_data_type=torch.bfloat16,
+    )
+    float_size, int_size = wrapper.workspace_size(**plan_inputs)
+    assert float_size == 0
+    assert int_size > 0
+    wrapper.reset_workspace_buffer(
+        torch.empty(float_size, dtype=torch.uint8, device="cuda"),
+        torch.empty(int_size, dtype=torch.uint8, device="cuda"),
+    )
+    wrapper.plan(**plan_inputs)
+    assert wrapper._backend == "fa3"
+    assert list(wrapper._plan_info)[8:] == [0, 64, 1]
+    q = torch.randn(sum(q_lens), hq, dim, dtype=torch.bfloat16, device="cuda")
+    kv = _kv_data(kv_lens, page_size, "NHD", hk, dim, q.dtype)
+    out, lse = wrapper.run(q, kv, return_lse=True, lse_base="ln")
+    _check(
+        q,
+        kv,
+        _metadata(q_lens, kv_lens, page_size),
+        "NHD",
+        kv_lens,
+        out,
+        lse,
+        True,
+        -1,
+        0.0,
+    )
