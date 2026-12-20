@@ -48,6 +48,7 @@ def gen_moe_utils_module() -> JitSpec:
         get_artifact,
         get_meta_hash,
         ensure_symlink,
+        stage_export_headers,
         verify_symlinked_headers,
     )
     from .fused_moe import BMM_EXPORT_HEADERS
@@ -61,11 +62,11 @@ def gen_moe_utils_module() -> JitSpec:
         h = get_artifact(f"{bmm_export_path}/{header}", get_meta_hash(checksum, header))
         assert h, f"{header} not found"
     canonical_export_path = jit_env.FLASHINFER_CUBIN_DIR / bmm_export_path
+    verify_symlinked_headers(canonical_export_path, BMM_EXPORT_HEADERS, checksum)
     if is_windows:
         # On Windows the export headers come from a patched overlay instead of
         # a symlink (see windows_header_overlay.py); it must come first on the
         # include path.
-        verify_symlinked_headers(canonical_export_path, BMM_EXPORT_HEADERS, checksum)
         windows_header_overlay = get_windows_header_overlay(
             canonical_export_path,
             "moe_utils",
@@ -80,7 +81,10 @@ def gen_moe_utils_module() -> JitSpec:
             / "batched_gemm"
             / "trtllmGen_bmm_export"
         )
-        ensure_symlink(symlink_path, canonical_export_path)
+        staged_export_path = stage_export_headers(
+            canonical_export_path, BMM_EXPORT_HEADERS, jit_env.FLASHINFER_GEN_SRC_DIR
+        )
+        ensure_symlink(symlink_path, staged_export_path)
         verify_symlinked_headers(symlink_path, BMM_EXPORT_HEADERS, checksum)
         windows_header_overlay = None
     nvcc_flags = [

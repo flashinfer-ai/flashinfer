@@ -41,6 +41,7 @@ from .cubin_loader import (
     get_artifact,
     get_meta_hash,
     ensure_symlink,
+    stage_export_headers,
     verify_symlinked_headers,
 )
 from .gemm.cutlass.generate_kernels import generate_gemm_operations
@@ -508,12 +509,12 @@ def trtllm_gen_fused_moe_build_inputs(
         h = get_artifact(f"{bmm_export_path}/{header}", get_meta_hash(checksum, header))
         assert h, f"{header} not found"
     canonical_export_path = jit_env.FLASHINFER_CUBIN_DIR / bmm_export_path
+    verify_symlinked_headers(canonical_export_path, BMM_EXPORT_HEADERS, checksum)
     # Per-module export-header root: the Blackwell and Rubin variants must not
     # share generated headers, or the last generated module can skew the other
     # module's ABI during AOT builds.
     gen_root = jit_env.FLASHINFER_GEN_SRC_DIR / "trtllm_export" / module_name
     if is_windows:
-        verify_symlinked_headers(canonical_export_path, BMM_EXPORT_HEADERS, checksum)
         windows_header_overlay = get_windows_header_overlay(
             canonical_export_path,
             module_name,
@@ -524,7 +525,10 @@ def trtllm_gen_fused_moe_build_inputs(
         symlink_path = (
             gen_root / "flashinfer" / "trtllm" / "batched_gemm" / "trtllmGen_bmm_export"
         )
-        ensure_symlink(symlink_path, canonical_export_path)
+        staged_export_path = stage_export_headers(
+            canonical_export_path, BMM_EXPORT_HEADERS, jit_env.FLASHINFER_GEN_SRC_DIR
+        )
+        ensure_symlink(symlink_path, staged_export_path)
         verify_symlinked_headers(symlink_path, BMM_EXPORT_HEADERS, checksum)
         windows_header_overlay = None
 
