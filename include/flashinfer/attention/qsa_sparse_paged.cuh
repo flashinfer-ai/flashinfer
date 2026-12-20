@@ -1472,7 +1472,7 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
                              p.num_tiles == 33 && p.page_size == 1 && p.q_stride_head == 256 &&
                              p.out_stride_head == 256 && p.data_stride_head == 128 &&
                              p.sf_stride_head == 16 &&
-                             ((p.num_rows >= 1024 && p.num_splits == 1 && p.q_stride_row % 8 == 0 &&
+                             ((p.num_rows >= 320 && p.num_splits == 1 && p.q_stride_row % 8 == 0 &&
                                reinterpret_cast<uintptr_t>(p.q) % 16 == 0) ||
                               (p.num_rows <= 128 && p.num_splits > 1));
     const bool two_kv_heads = slot_layout && p.num_qo_heads == 24 && p.num_blocks <= (1 << 24) &&
