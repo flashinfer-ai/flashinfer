@@ -411,12 +411,17 @@ __device__ __forceinline__ void copy_slot_prefill(uint8_t* rows, const uint8_t* 
   }
 }
 
+// Keep the launch bounds and the shared layout in sync.
+template <int Splits>
+constexpr bool kSm120CompactSlots = Splits == 1 || Splits == 13 || Splits == 33;
+
 // Qwen slot tables on SM120. The caller checks all byte strides and alignment.
 // SplitCount=0 means a dynamic number of decode splits. One split selects
 // compact prefill storage. With 33 splits a CTA owns one tile and can use
-// the same storage without double buffering. With 11 splits it owns three.
+// the same storage without double buffering. With 13 splits each CTA
+// processes two or three tiles using the compact prefill pipeline.
 template <int KvHeads, int SplitCount = 1>
-__global__ void __launch_bounds__(kNumThreads, (SplitCount == 1 || SplitCount == 33) ? 4 : 1)
+__global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 4 : 1)
     Sm120SlotAttentionKernel(const Params p) {
   constexpr auto F = KvFormat::kNVFP4;
   using Traits = KvTraits<F>;
@@ -425,7 +430,7 @@ __global__ void __launch_bounds__(kNumThreads, (SplitCount == 1 || SplitCount ==
   constexpr uint32_t kWarpTokens = kTileTokens / kNumWarps;  // QK tokens per warp: 16
   constexpr uint32_t kQkTiles = kWarpTokens / 8;             // n8 tiles per warp
   extern __shared__ __align__(16) uint8_t smem_buffer[];
-  constexpr bool kCompact = SplitCount == 1 || SplitCount == 33;
+  constexpr bool kCompact = kSm120CompactSlots<SplitCount>;
   using Storage = std::conditional_t<kCompact, Sm120PrefillStorage, SharedStorage<F>>;
   Storage& smem = *reinterpret_cast<Storage*>(smem_buffer);
   const int row = SplitCount == 1 ? p.num_rows - 1 - int(blockIdx.y) : int(blockIdx.y);
@@ -1485,6 +1490,11 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
         smem_bytes = sizeof(Sm120PrefillStorage);
       } else if (p.num_splits == 11) {
         kernel = one_kv_head ? Sm120SlotAttentionKernel<1, 11> : Sm120SlotAttentionKernel<2, 11>;
+      } else if (two_kv_heads && p.num_rows == 8 && p.num_splits == 13 && p.q_stride_row % 8 == 0 &&
+                 reinterpret_cast<uintptr_t>(p.q) % 16 == 0) {
+        // Eight rows and two KV heads give 208 CTAs. Keep the existing split and merge order.
+        smem_bytes = sizeof(Sm120PrefillStorage);
+        kernel = Sm120SlotAttentionKernel<2, 13>;
       } else if (p.num_splits == 33 && p.q_stride_row % 8 == 0 &&
                  reinterpret_cast<uintptr_t>(p.q) % 16 == 0) {
         // Only compact storage reads Q in 16-byte vectors.

@@ -479,8 +479,8 @@ def test_slot_table_nvfp4_graph_replay(rows, kv_heads):
 
 
 @pytest.mark.parametrize("kv_heads", [1, 2])
-@pytest.mark.parametrize("rows", [319, 320, 512, 1023, 1024, 1025, 2049])
-def test_slot_table_nvfp4_sm120_prefill(kv_heads, rows):
+@pytest.mark.parametrize("rows", [8, 319, 320, 512, 1023, 1024, 1025, 2049])
+def test_slot_table_nvfp4_sm120_query_alignment(kv_heads, rows):
     """Check vector-load eligibility, trailing holes and the last 3 columns."""
     q, cache, selection, _ = _inputs(rows, 12 * kv_heads, kv_heads, "NHD", 724)
     data, sf, scales, _ = cache
