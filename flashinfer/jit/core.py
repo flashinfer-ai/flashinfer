@@ -393,11 +393,11 @@ class JitSpec(abc.ABC):
             )
 
         try:
-          lock = FileLock(self.lock_path, thread_local=False)
-          lock.acquire()
+            lock = FileLock(self.lock_path, thread_local=False)
+            lock.acquire()
         except OSError as e:  # creating tmp/ or opening the lock file
-          return self._build_and_load_without_lock(e)
-      try:
+            return self._build_and_load_without_lock(e)
+        try:
             # Load-free re-check: another process may have built the
             # artifact while we waited. try_load() cannot be used here:
             # it loads the artifact (CuTe-DSL reloads it from disk),
@@ -413,7 +413,7 @@ class JitSpec(abc.ABC):
             # instead of rebuilding; build() no-ops when fresh.
             if not self.is_compiled or isinstance(self, JitSpecNvcc):
                 self._timed_build()
-          finally:
+        finally:
             lock.release()
 
         # Load outside the lock on purpose: loading a .so initializes
@@ -430,14 +430,14 @@ class JitSpec(abc.ABC):
             # more under the lock and retry, so the corrupt-AOT fallback
             # today's code provides is preserved.
             try:
-              lock = FileLock(self.lock_path, thread_local=False)
-              lock.acquire()
+                lock = FileLock(self.lock_path, thread_local=False)
+                lock.acquire()
             except OSError as e:  # creating tmp/ or opening the lock file
-              return self._build_and_load_without_lock(e)
-          try:
+                return self._build_and_load_without_lock(e)
+            try:
                 self._timed_build()
             finally:
-              lock.release()
+                lock.release()
         return self.load()
 
     def _build_and_load_without_lock(self, error: OSError) -> Any:
