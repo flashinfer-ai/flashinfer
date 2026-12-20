@@ -392,7 +392,12 @@ class JitSpec(abc.ABC):
                 spec=self,
             )
 
-        with FileLock(self.lock_path, thread_local=False):
+        try:
+          lock = FileLock(self.lock_path, thread_local=False)
+          lock.acquire()
+        except OSError as e:  # creating tmp/ or opening the lock file
+          return self._build_and_load_without_lock(e)
+      try:
             # Load-free re-check: another process may have built the
             # artifact while we waited. try_load() cannot be used here:
             # it loads the artifact (CuTe-DSL reloads it from disk),
@@ -408,6 +413,8 @@ class JitSpec(abc.ABC):
             # instead of rebuilding; build() no-ops when fresh.
             if not self.is_compiled or isinstance(self, JitSpecNvcc):
                 self._timed_build()
+          finally:
+            lock.release()
 
         # Load outside the lock on purpose: loading a .so initializes
         # CUDA modules and can block on GPU work owned by another rank,
@@ -422,9 +429,20 @@ class JitSpec(abc.ABC):
             # corrupt AOT artifact with no JIT artifact yet): build once
             # more under the lock and retry, so the corrupt-AOT fallback
             # today's code provides is preserved.
-            with FileLock(self.lock_path, thread_local=False):
+            try:
+              lock = FileLock(self.lock_path, thread_local=False)
+              lock.acquire()
+            except OSError as e:  # creating tmp/ or opening the lock file
+              return self._build_and_load_without_lock(e)
+          try:
                 self._timed_build()
-            return self.load()
+            finally:
+              lock.release()
+        return self.load()
+
+    def _build_and_load_without_lock(self, error: OSError) -> Any:
+        """Called when the build lock cannot be taken, e.g. a read-only JIT dir."""
+        raise error
 
     def _timed_build(self) -> None:
         started = time.perf_counter()
@@ -674,6 +692,14 @@ class JitSpecNvcc(JitSpec):
                     "first use.",
                     self.name,
                 )
+                if not jit_env.has_flashinfer_jit_cache():
+                    logger.warning_once(
+                        "flashinfer-jit-cache is not installed, so FlashInfer "
+                        "compiles its kernels on first use. Run `flashinfer "
+                        "download-kernels` to install the prebuilt kernels for "
+                        "this version; they are served from "
+                        "https://flashinfer.ai/whl/cuXYZ (e.g. cu130), not PyPI."
+                    )
             run_ninja(self.build_dir, self.ninja_path, verbose)
 
     def load(self, so_path: Optional[Path] = None):

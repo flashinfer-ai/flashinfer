@@ -76,6 +76,30 @@ def test_gather_scatter_matches_reference(k, m, ids_dtype, out_dtype):
     _check(out, _reference(a, b, sf, alpha, ids, n_cols, offset), out_dtype)
 
 
+def test_alpha_none_eager_call_after_a_capture(monkeypatch):
+    """An alpha=None call captured before any eager one does not leave its 1.0 in
+    the cache. That 1.0 is filled only when the graph replays. An eager call
+    made before the replay would read it as 0."""
+    from flashinfer.gemm import gemm_mm_fp4_cute_dsl
+
+    monkeypatch.setattr(gemm_mm_fp4_cute_dsl, "_CUTE_DSL_ALPHA_ONE_CACHE", {})
+    k, num_rows = 2560, 4000
+    b, sf = _random_rows(num_rows, k, seed=5)
+    a = torch.randn(4, k, device="cuda", dtype=torch.bfloat16)
+    ids = torch.randint(0, num_rows, (4, 1024), device="cuda")
+    ref = torch.full((4, num_rows), float("-inf"), device="cuda")
+    # compiles outside the capture
+    gemv_bf16_fp4_gather(a, b, sf, torch.ones(1, device="cuda"), ids, ref)
+    captured = torch.full_like(ref, float("-inf"))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gemv_bf16_fp4_gather(a, b, sf, None, ids, captured)
+    out = torch.full_like(ref, float("-inf"))
+    gemv_bf16_fp4_gather(a, b, sf, None, ids, out)  # before any replay
+    torch.cuda.synchronize()
+    assert torch.equal(out, ref)
+
+
 def test_alpha_none_duplicates_and_strided_out():
     k, num_rows = 2048, 1000
     b, sf = _random_rows(num_rows, k, seed=7)

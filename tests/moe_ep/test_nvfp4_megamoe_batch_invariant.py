@@ -15,7 +15,9 @@ import os
 
 import pytest
 
-pytestmark = pytest.mark.gpu
+from tests.comm.test_helpers.distributed import gpu_cases
+
+pytestmark = [pytest.mark.gpu, pytest.mark.megamoe_bi]
 
 
 def _device(provider):
@@ -703,10 +705,12 @@ def test_nvfp4_batch_invariant_independent_reference(
         assert error.item() < 0.02
 
 
-@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
 @pytest.mark.parametrize("provider", ("legacy", "standard", "genphase"))
 @pytest.mark.parametrize("early", (False, True))
-def test_nvfp4_batch_invariant_expert_parallel(provider, early, request, _ieee_matmul):
+def test_nvfp4_batch_invariant_expert_parallel(
+    ep_world_size, provider, early, request, _ieee_matmul
+):
     from flashinfer import moe_ep
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 

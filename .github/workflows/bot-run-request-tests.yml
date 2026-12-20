@@ -6,7 +6,8 @@ on:
     paths:
       - '.github/workflows/bot-run-request*.yml'
       - 'scripts/infra/pr_checks/**'
-      - 'scripts/infra/tests/test_check_bot_run_request.py'
+      - 'scripts/infra/tests/test_*.py'
+      - 'scripts/infra/tests/fixtures/bot_run_rules.json'
       - 'tests/infra/test_sharding/test_ai*.py'
 
 permissions:
@@ -22,5 +23,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s scripts/infra/tests -p test_check_bot_run_request.py -v
+      - run: python3 -m unittest discover -s scripts/infra/tests -p 'test_check_*.py' -v
+      - run: python3 -m unittest discover -s scripts/infra/tests -p test_gate_workflows.py -v
+      - run: python3 -m unittest discover -s scripts/infra/tests -p test_pr_check_recovery.py -v
       - run: python3 -m unittest discover -s tests/infra/test_sharding -p 'test_ai_*.py' -v

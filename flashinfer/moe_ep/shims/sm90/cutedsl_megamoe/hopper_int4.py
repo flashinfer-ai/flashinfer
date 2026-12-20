@@ -19,6 +19,7 @@ import torch
 from .comm import resolve_gate_up_clamp
 from .hopper_fp8 import MegaMoEHopperFp8Frontend
 from .hopper_mxfp4 import (
+    _apply_fp4_push_policy,
     MegaMoEHopperMxfp4Config,
     MegaMoEHopperMxfp4Frontend,
     MegaMoEHopperMxfp4Inputs,
@@ -102,6 +103,12 @@ class MegaMoEHopperInt4Frontend(MegaMoEHopperMxfp4Frontend):
         from .int4_kernels import Sm90MegaMoESwapABInt4Fp8Kernel
 
         return Sm90MegaMoESwapABInt4Fp8Kernel
+
+    @staticmethod
+    def _push_kernel_class():
+        from .int4_kernels import Sm90MegaMoESwapABInt4Fp8PushKernel
+
+        return Sm90MegaMoESwapABInt4Fp8PushKernel
 
 
 @dataclasses.dataclass
@@ -207,6 +214,7 @@ def _resolve_hopper_int4_mega_moe_config(
     gate_up_clamp: Optional[float] = _UNSET,
     activation_clamp: Optional[float] = None,
     knobs: Optional[Any] = None,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
     **config_kwargs,
 ) -> MegaMoEHopperInt4Config:
     manual_fields = {
@@ -256,7 +264,14 @@ def _resolve_hopper_int4_mega_moe_config(
         **config_kwargs,
     )
     if manual:
-        return config
+        return _apply_fp4_push_policy(
+            config,
+            weight_format="int4",
+            dispatch_mode=dispatch_mode,
+            knobs=knobs,
+            manual_selector=True,
+            token_back_mode=config_kwargs.get("token_back_mode"),
+        )
     from .mxfp4_optimization import MXFP4_PULL_DEFAULTS
 
     tactic = resolve_hopper_int4_knobs(
@@ -271,8 +286,16 @@ def _resolve_hopper_int4_mega_moe_config(
         routing_profile=config.routing_profile,
         fc2_act_scale_k=config_kwargs["fc2_act_scale_k"],
     )
-    return dataclasses.replace(
+    resolved_cfg = dataclasses.replace(
         config, **{**MXFP4_PULL_DEFAULTS, **tactic, **config_kwargs}
+    )
+    return _apply_fp4_push_policy(
+        resolved_cfg,
+        weight_format="int4",
+        dispatch_mode=dispatch_mode,
+        knobs=knobs,
+        manual_selector=False,
+        token_back_mode=config_kwargs.get("token_back_mode"),
     )
 
 
@@ -288,6 +311,7 @@ def get_symm_buffer_for_hopper_int4_mega_moe(
     gate_up_clamp: Optional[float] = _UNSET,
     activation_clamp: Optional[float] = None,
     knobs: Optional[Any] = None,
+    dispatch_mode: Literal["auto", "pull", "push"] = "auto",
     **config_kwargs,
 ) -> MegaMoEHopperInt4SymmBuffer:
     """Allocate using cached/default tactics or cache-free explicit geometry.
@@ -310,6 +334,7 @@ def get_symm_buffer_for_hopper_int4_mega_moe(
         gate_up_clamp=gate_up_clamp,
         activation_clamp=activation_clamp,
         knobs=knobs,
+        dispatch_mode=dispatch_mode,
         **config_kwargs,
     )
     return _get_symm_buffer_for_hopper_int4_mega_moe_from_resolved_config(config)

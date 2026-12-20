@@ -36,6 +36,7 @@ import threading
 import time
 from concurrent.futures import Future
 
+import _flashinfer_filelock as _native_lock
 import torch
 from filelock import FileLock, Timeout
 
@@ -55,7 +56,13 @@ _FAMILY_MODULES = {
 def _get_bf16_cute_dsl_compile_workers() -> int:
     """Compile workers: FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS (default 4),
     capped by the usable CPUs and by host memory at 1 GiB per worker."""
-    workers = int(os.environ.get("FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS", "4"))
+    return cap_cute_dsl_compile_workers(
+        int(os.environ.get("FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS", "4"))
+    )
+
+
+def cap_cute_dsl_compile_workers(workers: int, worker_gib: int = 1) -> int:
+    """``workers`` capped by the usable CPUs and by host memory at ``worker_gib`` each."""
     if workers <= 1:
         return workers
     cpu_count = (
@@ -64,7 +71,7 @@ def _get_bf16_cute_dsl_compile_workers() -> int:
         else (os.cpu_count() or 1)
     )
     available = _available_host_memory_bytes()
-    memory_cap = workers if available is None else available // (1 << 30)
+    memory_cap = workers if available is None else available // (worker_gib << 30)
     return min(workers, cpu_count, memory_cap)
 
 
@@ -94,13 +101,24 @@ def _bf16_cute_dsl_precompile_worker(payload):
     try:
         from ..jit.cute_dsl_core import JitSpecCuteDsl
 
-        module, args = _module_args(payload["family"], payload["params"])
+        if "builder" in payload:
+            # Other CuTe-DSL families: "module:function" returning compile_fn.
+            import importlib
+
+            module_path, function = payload["builder"].split(":")
+            builder = getattr(importlib.import_module(module_path), function)
+            compile_fn = builder(*payload["builder_args"])
+            enable_tvm_ffi = payload["enable_tvm_ffi"]
+        else:
+            module, args = _module_args(payload["family"], payload["params"])
+            compile_fn = module._make_compile_fn(**args)
+            enable_tvm_ffi = False
         spec = JitSpecCuteDsl(
             payload["module_name"],
             name,
-            module._make_compile_fn(**args),
+            compile_fn,
             payload["source_sha256"],
-            enable_tvm_ffi=False,
+            enable_tvm_ffi=enable_tvm_ffi,
         )
         # Without a GPU the module directory follows the inherited target
         # arch; publishing anywhere else would be invisible to the caller.
@@ -237,18 +255,21 @@ class _CompileWorkers:
         with self._cond:
             if self._closing or not self._threads:
                 raise RuntimeError("the BF16 CuTe-DSL compile workers are closed")
+            keys = [(p["module_name"], p["kernel_name"]) for p in payloads]
+            unseen = {
+                key: payload
+                for key, payload in zip(keys, payloads, strict=True)
+                if key not in self._futures
+            }
+            # Before registering futures: if this raises, none is left undriven.
+            if unseen and self._outstanding == 0 and self._busy_lock is not None:
+                self._busy_lock.acquire()
             new = []
-            for payload in payloads:
-                key = (payload["module_name"], payload["kernel_name"])
-                future = self._futures.get(key)
-                if future is None:
-                    future = self._futures[key] = Future()
-                    new.append((payload, future))
-                futures.append(future)
-            if new:
-                if self._outstanding == 0 and self._busy_lock is not None:
-                    self._busy_lock.acquire()
-                self._outstanding += len(new)
+            for key, payload in unseen.items():
+                self._futures[key] = Future()
+                new.append((payload, self._futures[key]))
+            futures = [self._futures[key] for key in keys]
+            self._outstanding += len(new)
             if urgent:
                 wanted = set(map(id, futures))
                 first = [item for item in self._queue if id(item[1]) in wanted]
@@ -364,12 +385,61 @@ def _worker_env(device_index: int) -> dict:
     return env
 
 
-def _precompile_lock() -> FileLock:
-    """Held while a process compiles for this cache; other processes wait on it
-    and then reuse what it published."""
+def _precompile_lock_path(name: str = "bf16_cute_dsl"):
     from ..jit.core import get_tmpdir
 
-    return FileLock(get_tmpdir() / "bf16_cute_dsl.precompile.lock", thread_local=False)
+    return get_tmpdir() / f"{name}.precompile.lock"
+
+
+def _precompile_lock(name: str = "bf16_cute_dsl") -> FileLock:
+    """Held while a process compiles ``name`` kernels for this cache; other
+    processes wait on it and then reuse what it published."""
+    return FileLock(_precompile_lock_path(name), thread_local=False)
+
+
+class _BusyLock:
+    """``_precompile_lock()`` as a plain descriptor lock, for the workers' busy
+    lock: it is taken in the submitting thread and released in a driver thread.
+    filelock 3.24.0-4.0.1 records holders per thread, so a cross-thread release
+    leaves the submitting thread marked as holder and that thread's next
+    blocking acquire of the path raises "Deadlock"."""
+
+    def __init__(self) -> None:
+        self._path = _precompile_lock_path()
+        self._fd: int | None = None
+
+    def acquire(self) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        while True:
+            fd = os.open(self._path, os.O_RDWR | os.O_CREAT, 0o666)
+            try:
+                _native_lock.lock(fd)
+                held = os.fstat(fd)
+                try:
+                    current = os.stat(self._path)
+                except FileNotFoundError:
+                    current = None
+            except BaseException:
+                os.close(fd)
+                raise
+            # Some filelock releases unlink the path: a lock on the old inode
+            # would not exclude a process that opens the path afresh.
+            if current is not None and (held.st_dev, held.st_ino) == (
+                current.st_dev,
+                current.st_ino,
+            ):
+                self._fd = fd
+                return
+            _native_lock.unlock(fd)
+            os.close(fd)
+
+    def release(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                _native_lock.unlock(fd)
+            finally:
+                os.close(fd)
 
 
 class _WorkerSlot:
@@ -515,23 +585,16 @@ def precompile_bf16_cute_dsl_tactics(requests, device, *, wait: bool = True) -> 
         return
     slot = get_tuning_resource(
         ("bf16_cute_dsl_compile_workers", device_index),
-        lambda: _worker_slot(workers, device_index, _precompile_lock()),
+        lambda: _worker_slot(workers, device_index, _BusyLock()),
     )
     if slot is None:
         if not wait:  # only the worker scope compiles in the background
             return
-        # Outside an autotune context: workers for this call only. Processes
-        # on one cache compile one at a time; disk entries are checked again
-        # after the lock, so a waiting process reuses what another published.
-        with _precompile_lock():
-            payloads = _bf16_cute_dsl_payloads(requests, device_index)
-            if len(payloads) < 2:
-                return
-            with _worker_slot(min(workers, len(payloads)), device_index) as own:
-                pool = own.pool()
-                if pool is not None:
-                    for future in pool.submit(payloads):
-                        future.result()
+        precompile_cute_dsl_payloads(
+            lambda: _bf16_cute_dsl_payloads(requests, device_index),
+            device_index,
+            workers,
+        )
         return
     pool = slot.pool()
     if pool is None:
@@ -549,6 +612,35 @@ def precompile_bf16_cute_dsl_tactics(requests, device, *, wait: bool = True) -> 
             future.result()
 
 
+def precompile_cute_dsl_payloads(
+    make_payloads, device_index: int, workers: int, *, lock_name: str = "bf16_cute_dsl"
+) -> int:
+    """Compile ``make_payloads()`` in workers started for this call only.
+
+    Processes filling one cache for ``lock_name`` compile one at a time:
+    ``make_payloads`` runs again after the lock, so a process that waited
+    reuses what another published. All callers share the cache's worker slot.
+    Returns the number of kernels the workers published (0 when fewer than two
+    were missing, or no worker could start: the caller then compiles them).
+    """
+    with _precompile_lock(lock_name):
+        payloads = make_payloads()
+        # One new kernel is cheaper to compile in the caller.
+        if len(payloads) < 2 or workers <= 1:
+            return 0
+        with _worker_slot(min(workers, len(payloads)), device_index) as own:
+            pool = own.pool()
+            if pool is None:
+                return 0
+            results = [future.result() for future in pool.submit(payloads)]
+        # A worker can return normally without publishing (best-effort export).
+        missing = {(p["module_name"], p["kernel_name"]) for p in make_payloads()}
+        return sum(
+            error is None and (p["module_name"], p["kernel_name"]) not in missing
+            for p, (_, error) in zip(payloads, results, strict=True)
+        )
+
+
 def bf16_cute_dsl_scheduled(device):
     """The set of request signatures already queued in the background during
     the current autotune context for ``device``, or None outside one (nothing
@@ -561,7 +653,7 @@ def bf16_cute_dsl_scheduled(device):
     slot = get_tuning_resource(
         ("bf16_cute_dsl_compile_workers", device_index),
         lambda: _worker_slot(
-            _get_bf16_cute_dsl_compile_workers(), device_index, _precompile_lock()
+            _get_bf16_cute_dsl_compile_workers(), device_index, _BusyLock()
         ),
     )
     return None if slot is None else slot.scheduled

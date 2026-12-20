@@ -173,7 +173,7 @@ def _uses_exact_w4a16_reference(backend, device):
         if capability in ((10, 0), (10, 3), (10, 7)):
             # Every SM100-family tactic reduces the full K in one accumulator.
             return True
-        elif capability in ((11, 0), (12, 0), (12, 1)):
+        elif capability in ((11, 0), (12, 0), (12, 1)) or capability[0] == 8:
             # These kernels can select split-K/GEMV and have separate layouts.
             return False
         else:
@@ -300,6 +300,59 @@ def test_backend_out_dtype_override(backend):
     assert out.dtype == torch.float16
 
 
+@pytest.mark.parametrize(
+    "m,n,k", [(256, 8192, 8192), (512, 4096, 4096), (1, 4096, 4096)]
+)
+def test_cudnn_bf16_fp4_sm120_untuned_avoids_sm80_at_prefill(m, n, k):
+    """Check the default prefill kernel and preserve decode accuracy on SM120."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    device = torch.device("cuda")
+    if get_compute_capability(device) != (12, 0):
+        pytest.skip("requires SM120")
+
+    from flashinfer.gemm.gemm_base import CUDNN_AVAILABLE, clear_cudnn_graph_cache
+
+    if not CUDNN_AVAILABLE:
+        pytest.skip("cuDNN not available")
+    import cudnn
+    from torch.profiler import ProfilerActivity, profile
+
+    backend_version = cudnn.backend_version()
+    if backend_version < 92400:
+        pytest.skip(f"requires cuDNN backend >= 92400, found {backend_version}")
+
+    clear_cudnn_graph_cache()
+    torch.manual_seed(0)
+    a = torch.randn((m, k), device=device, dtype=torch.bfloat16)
+    b_fp4, b_sf, alpha = _make_random_fp4_weights(n, k, device)
+    b_p, sf_p, alpha_p = prepare_bf16_fp4_weights(b_fp4, b_sf, alpha, backend="cudnn")
+
+    with autotune(False):
+        if m == 1:
+            out = mm_bf16_fp4(a, b_p, sf_p, alpha_p, backend="cudnn")
+        else:
+            torch.cuda.synchronize(device)
+            with profile(activities=[ProfilerActivity.CUDA]) as prof:
+                out = mm_bf16_fp4(a, b_p, sf_p, alpha_p, backend="cudnn")
+                torch.cuda.synchronize(device)
+            kernel_names = [
+                event.name.lower()
+                for event in prof.events()
+                if event.device_type == torch.autograd.DeviceType.CUDA
+            ]
+            gemm_kernels = [
+                name for name in kernel_names if "blockscaledequantize" in name
+            ]
+            assert gemm_kernels, kernel_names
+            assert any("sm120" in name for name in gemm_kernels), gemm_kernels
+            assert not any("sm80" in name for name in gemm_kernels), gemm_kernels
+
+    weight_fp32 = _dequantize_bf16_fp4_torch(b_fp4, b_sf, alpha, n, k, 16)
+    ref = (a.float() @ weight_fp32.T).to(torch.bfloat16)
+    _assert_close_to_reference(out, ref, "cudnn")
+
+
 @pytest.mark.parametrize("m,n,k", [(1, 2048, 7168), (16, 10304, 2688)])
 def test_cute_dsl_every_tactic_matches_reference(m, n, k):
     """Every enumerated cute-dsl tactic matches the reference and is
@@ -307,6 +360,8 @@ def test_cute_dsl_every_tactic_matches_reference(m, n, k):
     SM100-family full-K tactics use zero tolerance; SM12x retains its
     existing split-K/GEMV accuracy checks. Shapes include K and M tails."""
     _skip_if_backend_unavailable("cute-dsl")
+    if get_compute_capability(torch.device("cuda"))[0] == 8:
+        pytest.skip("SM100 / SM12x CuTe DSL tactic runners")
     from flashinfer.gemm.gemm_bf16_fp4_cute_dsl import (
         _SM100_BF16_FP4_TACTICS,
         _bf16_fp4_cute_dsl_tactic_configs,
@@ -467,7 +522,9 @@ def test_cute_dsl_fallback_gemv_matches_reference():
 def test_cute_dsl_fallback_k_splits_selector():
     """Pin the no-autotune fallback's static split-K rule.
 
-    Expected picks mirror the autotuner's choices on 48/84/188-SM parts.
+    The single-row (M=1) picks mirror the autotuner's choices on 48/84/188-SM parts.
+    The multi-row (M>1) long-K pins are the measured fallback rule rather than
+    autotuner picks.
     """
     from flashinfer.gemm.gemm_bf16_fp4_cute_dsl import (
         _select_bf16_fp4_k_splits,
@@ -487,7 +544,12 @@ def test_cute_dsl_fallback_k_splits_selector():
     # The pick never exceeds the K-tile count.
     assert pick(1, 512, 512, 188) == 4
     assert pick(1, 128, 128, 188) == 1
-    # Grids that already fill the GPU do not split.
+    # Multi-row, long-K decode can use two splits up to half a wave.
+    assert pick(8, 4096, 4096, 188) == 2
+    assert pick(8, 6016, 2048, 188) == 2  # 94 tiles on 188 SMs
+    assert pick(8, 6080, 2048, 188) == 1  # 95 tiles
+    assert pick(8, 4096, 1920, 188) == 1  # short K
+    # Single-row MMA keeps its conservative grid limit.
     assert pick(1, 2048, 2048, 48) == 1
     assert pick(1, 2048, 4096, 84) == 1
     assert pick(1, 4096, 512, 48) == 1
@@ -653,6 +715,8 @@ def test_cute_dsl_prepare_uses_architecture_specific_layout():
     """SM100 keeps 128x4 SF storage; SM12x uses the legacy linear repack."""
     _skip_if_backend_unavailable("cute-dsl")
     device = torch.device("cuda")
+    if get_compute_capability(device)[0] == 8:
+        pytest.skip("SM100 / SM12x CuTe DSL layouts")
     n, k = 192, 192
     b_fp4, b_sf, alpha = _make_random_fp4_weights(n, k, device)
 
@@ -714,6 +778,8 @@ def test_alpha_dtype_must_be_float32():
 def test_mm_bf16_fp4_pdl_waits_for_alpha(backend):
     _skip_if_backend_unavailable(backend)
     device = torch.device("cuda")
+    if get_compute_capability(device)[0] < 9:
+        pytest.skip("PDL needs SM90+")
     m, n, k = SMOKE_MNK
     torch.manual_seed(0)
     a = torch.randn((m, k), device=device, dtype=torch.bfloat16)
