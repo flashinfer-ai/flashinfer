@@ -413,9 +413,10 @@ __device__ __forceinline__ void copy_slot_prefill(uint8_t* rows, const uint8_t* 
 
 // Qwen slot tables on SM120. The caller checks all byte strides and alignment.
 // SplitCount=0 means a dynamic number of decode splits. One split selects
-// compact prefill storage, 33 splits put exactly one tile in each CTA.
+// compact prefill storage. With 33 splits a CTA owns one tile and can use
+// the same storage without double buffering. With 11 splits it owns three.
 template <int KvHeads, int SplitCount = 1>
-__global__ void __launch_bounds__(kNumThreads, SplitCount == 1 ? 4 : 1)
+__global__ void __launch_bounds__(kNumThreads, (SplitCount == 1 || SplitCount == 33) ? 4 : 1)
     Sm120SlotAttentionKernel(const Params p) {
   constexpr auto F = KvFormat::kNVFP4;
   using Traits = KvTraits<F>;
@@ -424,7 +425,7 @@ __global__ void __launch_bounds__(kNumThreads, SplitCount == 1 ? 4 : 1)
   constexpr uint32_t kWarpTokens = kTileTokens / kNumWarps;  // QK tokens per warp: 16
   constexpr uint32_t kQkTiles = kWarpTokens / 8;             // n8 tiles per warp
   extern __shared__ __align__(16) uint8_t smem_buffer[];
-  constexpr bool kCompact = SplitCount == 1;
+  constexpr bool kCompact = SplitCount == 1 || SplitCount == 33;
   using Storage = std::conditional_t<kCompact, Sm120PrefillStorage, SharedStorage<F>>;
   Storage& smem = *reinterpret_cast<Storage*>(smem_buffer);
   const int row = blockIdx.y;
@@ -543,7 +544,12 @@ __global__ void __launch_bounds__(kNumThreads, SplitCount == 1 ? 4 : 1)
     data_offset = block * (128 * KvHeads) + kv_head * 128;
     return __ballot_sync(0xffffffffu, valid);
   };
-  const int tile_end = min(33, (min(valid_count, 2051) + int(kTileTokens) - 1) / int(kTileTokens));
+  // Each of the eleven splits visits exactly three tiles in the original order.
+  // A short sequence still uses the same masks in the QK and PV steps.
+  const int tile_end =
+      SplitCount == 11
+          ? split + 3 * stride
+          : min(33, (min(valid_count, 2051) + int(kTileTokens) - 1) / int(kTileTokens));
   int page, next_page;
   uint32_t data_offset;
   uint8_t* const k_rows = &smem.k[0][kWarpTokens * warp][0];
@@ -590,6 +596,7 @@ __global__ void __launch_bounds__(kNumThreads, SplitCount == 1 ? 4 : 1)
   __syncthreads();                                               // Q
 
   uint32_t stage = 0;
+#pragma unroll(SplitCount == 11 ? 3 : 1)
   for (int tile = split; tile < tile_end; tile += stride, stage ^= 1) {
     const bool has_next = tile + stride < tile_end;
     // This warp's K rows are its own copies; V needs everyone's, published by the P barrier.
@@ -1463,7 +1470,12 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
       if (p.num_splits == 1) {
         kernel = one_kv_head ? Sm120SlotAttentionKernel<1> : Sm120SlotAttentionKernel<2>;
         smem_bytes = sizeof(Sm120PrefillStorage);
-      } else if (p.num_splits == 33) {
+      } else if (p.num_splits == 11) {
+        kernel = one_kv_head ? Sm120SlotAttentionKernel<1, 11> : Sm120SlotAttentionKernel<2, 11>;
+      } else if (p.num_splits == 33 && p.q_stride_row % 8 == 0 &&
+                 reinterpret_cast<uintptr_t>(p.q) % 16 == 0) {
+        // Only compact storage reads Q in 16-byte vectors.
+        smem_bytes = sizeof(Sm120PrefillStorage);
         kernel = one_kv_head ? Sm120SlotAttentionKernel<1, 33> : Sm120SlotAttentionKernel<2, 33>;
       } else {
         kernel = one_kv_head ? Sm120SlotAttentionKernel<1, 0> : Sm120SlotAttentionKernel<2, 0>;

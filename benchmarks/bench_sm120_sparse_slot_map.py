@@ -182,6 +182,6 @@ if __name__ == "__main__":
         for heads in (8, 16):
             print(heads, *mla(heads))
         print("QSA rows, KV heads, ordered slot map (us)")
-        for rows in (4, 16, 8192):
+        for rows in (1, 2, 3, 4, 8, 16, 8192):
             for kv_heads in (1, 2):
                 print(rows, kv_heads, ordered_slots(rows, kv_heads))
