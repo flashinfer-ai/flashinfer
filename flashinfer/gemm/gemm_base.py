@@ -5910,6 +5910,31 @@ def _validate_bf16_output_dtype(dtype: torch.dtype):
         )
 
 
+# cuDNN's heuristic plan list depends on cache_m: small-M kernels are only
+# offered by graphs built at a small cache_m (MXFP8 at M <= 64 on B200).
+_CUDNN_SHARED_CACHE_M_TIERS = (8, 64)
+
+
+def _cudnn_override_cache_m(tuning_config, actual_m: int, shared: bool) -> int:
+    """cache_m of a cuDNN override-shape graph.
+
+    Tuning enumerates and times (engine, knobs) tactics on a few all-plans
+    graphs per problem, one per M tier (``shared``), instead of one per M
+    bucket; serving builds only the tuned tactic at the bucket's ``cache_m``.
+    """
+    cache_m = _effective_cache_m(tuning_config, actual_m)
+    if shared:
+        return next(
+            (t for t in _CUDNN_SHARED_CACHE_M_TIERS if cache_m <= t),
+            _OVERRIDE_SHAPE_CACHE_M,
+        )
+    return cache_m
+
+
+def _times_on_shared_cudnn_graph(tactic) -> bool:
+    return is_in_profile_measurement() and _is_cudnn_engine_knob_tactic(tactic)
+
+
 def _effective_cache_m(tuning_config, actual_m: int, spec_idx: int = 0) -> int:
     """Bucket ``actual_m`` with the *currently effective* tuning buckets.
 
@@ -6980,13 +7005,9 @@ def _cudnn_gemm_fp8_runner():
             actual_m = a.shape[-2]
             k = a.shape[-1]
             n = b.shape[-1]
-            # Tuning enumerates and times tactics on one all-plans graph per
-            # (n, k, dtypes) instead of one per M bucket; serving still builds
-            # the winner at the bucket's cache_m.
+            cache_m = _cudnn_override_cache_m(self._tuning_config, actual_m, shared)
             if shared:
-                cache_m, tactic = _OVERRIDE_SHAPE_CACHE_M, 0
-            else:
-                cache_m = _effective_cache_m(self._tuning_config, actual_m)
+                tactic = 0
 
             return _get_cudnn_override_graph(
                 build_cudnn_gemm_fp8_graph_override_shape,
@@ -7038,8 +7059,7 @@ def _cudnn_gemm_fp8_runner():
                         b,
                         out,
                         tactic=tactic,
-                        shared=is_in_profile_measurement()
-                        and _is_cudnn_engine_knob_tactic(tactic),
+                        shared=_times_on_shared_cudnn_graph(tactic),
                     )
                     execute_cudnn_gemm_fp8_graph_override_shape(
                         graph,
@@ -7575,7 +7595,7 @@ def _cudnn_gemm_bf16_runner(
             self._is_b_k_major = True if is_b_k_major is None else is_b_k_major
             self._use_override_shape = _is_cudnn_override_shape_available()
 
-        def _get_override_graph(self, a, b, bias, out, tactic=-1):
+        def _get_override_graph(self, a, b, bias, out, tactic=-1, shared=False):
             a_shape, _ = _get_bf16_3d_shape_stride(a)
             b_shape, _ = _get_bf16_3d_shape_stride(b)
 
@@ -7585,17 +7605,15 @@ def _cudnn_gemm_bf16_runner(
             n = b_shape[-1]
             o_type = _torch_data_type_to_cudnn_data_type(out.dtype)
 
-            # See _cudnn_gemm_fp4_runner._get_override_graph for full
-            # rationale: cache_m must match the AutoTuner cache key so
-            # the runtime graph is the SAME graph the autotuner profiled
-            # tactics on.  is_a_k_major / is_b_k_major are taken from
-            # ``self`` (captured from the real input tensors at runner
-            # construction) instead of from the local ``a``/``b`` here:
-            # in autotuner.profile mode ``a`` is a torch.rand-synthesized
-            # contiguous tensor regardless of the real layout, so reading
-            # its stride would build a different graph than the runtime
-            # call, breaking tactic-index alignment.
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            # is_a_k_major / is_b_k_major are taken from ``self`` (captured
+            # from the real input tensors at runner construction) instead of
+            # from the local ``a``/``b`` here: in autotuner.profile mode ``a``
+            # is a torch.rand-synthesized contiguous tensor regardless of the
+            # real layout, so reading its stride would build a different
+            # graph than the runtime call.
+            cache_m = _cudnn_override_cache_m(self._tuning_config, actual_m, shared)
+            if shared:
+                tactic = 0
 
             graph = _get_cudnn_override_graph(
                 build_cudnn_gemm_bf16_graph_override_shape,
@@ -7631,7 +7649,7 @@ def _cudnn_gemm_bf16_runner(
             a, b, bias, _, out, _ = inputs
 
             if self._use_override_shape:
-                graph = self._get_override_graph(a, b, bias, out, tactic=0)
+                graph = self._get_override_graph(a, b, bias, out, shared=True)
             else:
                 a_shape, a_stride = _get_bf16_3d_shape_stride(a)
                 b_shape, b_stride = _get_bf16_3d_shape_stride(b)
@@ -7668,7 +7686,14 @@ def _cudnn_gemm_bf16_runner(
 
             try:
                 if self._use_override_shape:
-                    graph = self._get_override_graph(a, b, bias, out, tactic=tactic)
+                    graph = self._get_override_graph(
+                        a,
+                        b,
+                        bias,
+                        out,
+                        tactic=tactic,
+                        shared=_times_on_shared_cudnn_graph(tactic),
+                    )
                     execute_cudnn_gemm_bf16_graph_override_shape(
                         graph,
                         a,
@@ -9662,12 +9687,14 @@ def _cudnn_mm_mxfp8_runner():
             a, b, _, _, _, out, _ = inputs
             return (a.dtype, b.dtype, out.dtype)
 
-        def _get_override_graph(self, a, b, out, tactic=-1):
+        def _get_override_graph(self, a, b, out, tactic=-1, shared=False):
             # a is [m, k], b is [k, n] (2D mm promoted to batch-size-1 bmm).
             actual_m = a.shape[0]
             k = a.shape[1]
             n = b.shape[1]
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _cudnn_override_cache_m(self._tuning_config, actual_m, shared)
+            if shared:
+                tactic = 0
             return _get_cudnn_override_graph(
                 build_cudnn_gemm_mxfp8_graph_override_shape,
                 tactic,
@@ -9690,7 +9717,7 @@ def _cudnn_mm_mxfp8_runner():
             a, b, _, _, _, out, _ = inputs
             try:
                 if self._use_override_shape:
-                    graph = self._get_override_graph(a, b, out, tactic=0)
+                    graph = self._get_override_graph(a, b, out, shared=True)
                 else:
                     a3 = a.unsqueeze(0)
                     b3 = b.unsqueeze(0)
@@ -9724,7 +9751,13 @@ def _cudnn_mm_mxfp8_runner():
             # output view land in the user-provided 2D ``out`` tensor.
             try:
                 if self._use_override_shape:
-                    graph = self._get_override_graph(a, b, out, tactic=tactic)
+                    graph = self._get_override_graph(
+                        a,
+                        b,
+                        out,
+                        tactic=tactic,
+                        shared=_times_on_shared_cudnn_graph(tactic),
+                    )
                     execute_cudnn_gemm_mxfp8_graph_override_shape(
                         graph=graph,
                         a=a.unsqueeze(0),
@@ -10381,19 +10414,15 @@ def _cudnn_gemm_fp4_runner(tuning_config):
     Why this matters:
         cuDNN's override-shape feature builds one graph keyed by
         ``cache_m`` and reuses it for any runtime M (the real shape is
-        passed through ``override_shapes`` at execute time).  The
-        AutoTuner stores per-bucket tactics keyed by
-        ``map_to_tuning_buckets(M)``.  If the runner's ``cache_m``
-        function and the autotuner's ``map_to_tuning_buckets`` disagree,
-        a tactic profiled on graph ``cache_m=A`` is silently applied
-        to graph ``cache_m=B`` at runtime -- the plan index has
-        different meaning in the two graphs.  Sharing the mapper keeps
-        both keyed by the exact same value.
+        passed through ``override_shapes`` at execute time).  Serving
+        builds the tuned (engine, knobs) tactic at ``cache_m =
+        map_to_tuning_buckets(M)``, the bucket the AutoTuner stored it
+        under, so the two must share one mapper.  Tuning itself times
+        tactics on a single shared graph (``_cudnn_override_cache_m``).
 
         The mapper need NOT satisfy ``mapper(M) >= M`` -- cuDNN
         override-shape accepts arbitrary ``cache_m`` and ``actual_m``
-        in any order.  We only require that profile-time and
-        runtime-time produce the same ``cache_m`` for the same input.
+        in any order.
     """
 
     class CudnnFp4GemmRunner(TunableRunner):
@@ -10403,7 +10432,7 @@ def _cudnn_gemm_fp4_runner(tuning_config):
             self._use_override_shape = _is_cudnn_override_shape_available()
 
         def _get_override_graph(
-            self, a, b, alpha, out_dtype, block_size, use_nvfp4, tactic=-1
+            self, a, b, alpha, out_dtype, block_size, use_nvfp4, tactic=-1, shared=False
         ):
             real_a_shape, _ = _get_real_fp4_shape_from_packed_uint8(a)
             real_b_shape, _ = _get_real_fp4_shape_from_packed_uint8(b)
@@ -10413,16 +10442,9 @@ def _cudnn_gemm_fp4_runner(tuning_config):
             k = real_a_shape[2]
             n = real_b_shape[2]
 
-            # cache_m must match the AutoTuner cache key so the runtime
-            # graph is the SAME graph the autotuner profiled tactics on.
-            # ``_effective_cache_m`` resolves the *currently effective*
-            # ``map_to_tuning_buckets`` (with any
-            # ``autotune(tuning_buckets=..., round_up=...)`` override
-            # applied).  Sharing the mapper keeps cache_m and the tactic
-            # cache key in lockstep -- otherwise a tactic profiled on
-            # graph ``cache_m=A`` is silently applied to graph ``cache_m=B``
-            # at runtime, which has a different plan-index meaning.
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _cudnn_override_cache_m(self._tuning_config, actual_m, shared)
+            if shared:
+                tactic = 0
 
             graph = _get_cudnn_override_graph(
                 build_cudnn_gemm_fp4_graph_override_shape,
@@ -10467,7 +10489,7 @@ def _cudnn_gemm_fp4_runner(tuning_config):
 
             if self._use_override_shape:
                 graph = self._get_override_graph(
-                    a, b, alpha, out_dtype, block_size, use_nvfp4, tactic=0
+                    a, b, alpha, out_dtype, block_size, use_nvfp4, shared=True
                 )
             else:
                 real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(a)
@@ -10526,7 +10548,14 @@ def _cudnn_gemm_fp4_runner(tuning_config):
             try:
                 if self._use_override_shape:
                     graph = self._get_override_graph(
-                        a, b, alpha, out_dtype, block_size, use_nvfp4, tactic=tactic
+                        a,
+                        b,
+                        alpha,
+                        out_dtype,
+                        block_size,
+                        use_nvfp4,
+                        tactic=tactic,
+                        shared=_times_on_shared_cudnn_graph(tactic),
                     )
 
                     execute_cudnn_gemm_fp4_graph_override_shape(
@@ -16123,12 +16152,14 @@ def _cudnn_gemm_mxfp8_runner():
             a, b, _, _, out, _ = inputs
             return (a.dtype, b.dtype, out.dtype)
 
-        def _get_override_graph(self, a, b, out, tactic=-1):
+        def _get_override_graph(self, a, b, out, tactic=-1, shared=False):
             batch = a.shape[0]
             actual_m = a.shape[-2]
             k = a.shape[-1]
             n = b.shape[-1]
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _cudnn_override_cache_m(self._tuning_config, actual_m, shared)
+            if shared:
+                tactic = 0
 
             return _get_cudnn_override_graph(
                 build_cudnn_gemm_mxfp8_graph_override_shape,
@@ -16151,7 +16182,7 @@ def _cudnn_gemm_mxfp8_runner():
         ) -> List[tuple]:
             a, b, _, _, out, _ = inputs
             if self._use_override_shape:
-                graph = self._get_override_graph(a, b, out, tactic=0)
+                graph = self._get_override_graph(a, b, out, shared=True)
             else:
                 graph = build_cudnn_gemm_mxfp8_graph(
                     a_shape=a.shape,
@@ -16178,7 +16209,13 @@ def _cudnn_gemm_mxfp8_runner():
             a, b, scale_a, scale_b, out, workspace_buffer = inputs
             try:
                 if self._use_override_shape:
-                    graph = self._get_override_graph(a, b, out, tactic=tactic)
+                    graph = self._get_override_graph(
+                        a,
+                        b,
+                        out,
+                        tactic=tactic,
+                        shared=_times_on_shared_cudnn_graph(tactic),
+                    )
                     execute_cudnn_gemm_mxfp8_graph_override_shape(
                         graph=graph,
                         a=a,
