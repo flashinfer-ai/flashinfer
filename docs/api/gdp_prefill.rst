@@ -19,6 +19,29 @@ declines anything else it cannot serve.  ``backend="cake"`` runs the Cake GDP
 prefill kernel (K=128, V=64; one to four Householder steps per token on SM90,
 three on SM100 / SM103 / SM107) with the same argument contract.
 
+Packed prefill on SM100
+-----------------------
+
+Set ``FLASHINFER_GDP_PACKED_SCAN=1`` before importing FlashInfer to opt into
+a different Cake schedule on 152-SM SM100 GPUs. The default is off. This
+changes work placement within Cake, including calls selected by ``auto``.
+It uses the existing BF16 tensor-core programs and FP32 recurrence. Floating
+point results can differ because segment boundaries and reduction order change.
+
+This path needs dense, disjoint FP32 initial and final states, BF16 inputs,
+explicit gates and beta, int32 device offsets and their CPU copy. It covers
+10, 20, 40 or 80 heads with up to 15 one-token sequences followed by 8192,
+16384 or 32768 tokens or a tail filling the batch to 65536 tokens. Two long
+sequences of 36864 and 28672 tokens are supported for 10 and 20 heads.
+Checkpointed calls and other layouts use the existing planners.
+
+Gate values are read on every replay. Changing sequence lengths requires
+recapture as usual. The correction tables can increase memory use. For
+example the 40-head, 8192-token route uses about 472 MiB of tile and state
+workspace per live captured call, even when the gates select the split
+program. Eager calls reuse workspace on their stream. Benchmark the intended
+batch and decay distribution before enabling this option.
+
 .. currentmodule:: flashinfer.gdp_prefill
 
 .. autosummary::

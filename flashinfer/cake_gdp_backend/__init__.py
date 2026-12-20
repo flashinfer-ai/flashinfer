@@ -33,6 +33,7 @@ import collections
 import ctypes
 import functools
 import math
+import os
 import threading
 from typing import Any, NamedTuple, Optional, Union
 
@@ -1592,6 +1593,7 @@ def cake_chunk_gated_delta_product(
         beta_in = torch.ones((n, H), dtype=torch.float32, device=device)
     else:
         kernel_out = out
+    host_offsets_provided = cu_seqlens_cpu is not None
     if cu_seqlens_cpu is None:
         # The host copy of the offsets for the split rule: one device-to-host synchronization (a graph-captured
         # caller passes ``cu_seqlens_cpu`` instead).
@@ -1614,6 +1616,43 @@ def cake_chunk_gated_delta_product(
     sm_count = _loader.sm_count(device_index)
     if blackwell:
         assert v6_state is not None
+        packed = None
+        if (
+            _PACKED_SCAN
+            and checkpoints is None
+            and arch == "sm_100a"
+            and sm_count == 152
+            and n == 3
+            and 8192 <= T <= 65536
+            and N <= 16
+            and io_dtype == _KERNEL_DTYPE
+            and host_offsets_provided
+            and _loader._ZX_ON
+            and _PREFILL_ROWS_HYBRID
+            and not (unit_gates or unit_beta or pool_mode or cu_int64)
+            and v6_state.dtype == "f32"
+            and initial_in is not None
+            and output_in is not None
+            and user_out is None
+            and all(
+                x.is_contiguous() and _aligned(x, 16)
+                for x in (q_in, k_in, v_in, kernel_out, initial_in, output_in)
+            )
+            and not _zx_shared(initial_in, output_in)
+        ):
+            from . import _packed_scan
+
+            offsets = tuple(cu_seqlens_cpu.tolist())
+            kind = _packed_scan.schedule(offsets, H, T)
+            if kind is not None:
+                packed = _packed_scan.plan(offsets, H, kind)
+        # Fork at the last dependency of the one-token rows. Submit the
+        # latency-critical long scan first and join before returning buffers.
+        ready = None
+        if packed is not None and packed[1]:
+            prefix = _packed_scan.module().prefix
+            current = torch.cuda.current_stream(device)
+            ready = current.record_event()
         _run_blackwell_v6(
             arch,
             device,
@@ -1637,7 +1676,36 @@ def cake_chunk_gated_delta_product(
             checkpoints,
             checkpoint_every_n_tokens,
             checkpoint_after_block,
+            packed=packed,
         )
+        if ready is not None:
+            # Borrow a pooled stream only for this launch. Never join two
+            # different graph captures, even when the pool wraps around.
+            aux = torch.cuda.Stream(device=device)
+            with torch.cuda.stream(aux):
+                if torch.cuda.is_current_stream_capturing():
+                    aux = current
+            aux.wait_event(ready)
+            try:
+                prefix(
+                    q_in.data_ptr(),
+                    k_in.data_ptr(),
+                    v_in.data_ptr(),
+                    gate.data_ptr(),
+                    beta_in.data_ptr(),
+                    initial_in.data_ptr(),
+                    kernel_out.data_ptr(),
+                    output_in.data_ptr(),
+                    cu_in.data_ptr(),
+                    H,
+                    packed[1],
+                    T,
+                    scale_value or HEAD_SIZE_K**-0.5,
+                    device_index,
+                    aux.cuda_stream,
+                )
+            finally:
+                current.wait_stream(aux)
     elif v6_state is not None:
         _run_hopper_pool(
             arch,
@@ -2691,6 +2759,8 @@ def _item_table(
 # Whether a Blackwell call whose state form has a prefill-rows program may leave its one-token sequences to it (the
 # registry's HYBRID ROWS rule decides per batch).
 _PREFILL_ROWS_HYBRID = True
+# The H40 correction table can require an additional 472 MiB per live graph.
+_PACKED_SCAN = os.environ.get("FLASHINFER_GDP_PACKED_SCAN", "0") == "1"
 
 
 def _run_blackwell_v6(
@@ -2716,6 +2786,8 @@ def _run_blackwell_v6(
     checkpoints=None,
     checkpoint_interval=0,
     checkpoint_after=False,
+    *,
+    packed=None,
 ) -> None:
     """One launch of the Blackwell prefill body over the item table of ``prefill_v6_launch`` (``cu_cpu``: the CPU
     offsets tensor): the split build over per-CTA row lists, or the block build (see the BLACKWELL V6 LAUNCH PLAN,
@@ -2740,6 +2812,7 @@ def _run_blackwell_v6(
         else:
             output_in.zero_()
         return
+    finer = None
     if checkpoints is not None:
         from . import cake_checkpoints
 
@@ -2754,6 +2827,10 @@ def _run_blackwell_v6(
             checkpoint_interval,
             checkpoint_after,
         )
+    elif packed is not None:
+        from . import _packed_scan
+
+        launch, _, finer = packed
     else:
         launch = _loader.prefill_v6_launch(
             cu_cpu,
@@ -2941,20 +3018,46 @@ def _run_blackwell_v6(
         # combined SM107 launch branches on the same mode in stream order.
         ncw = len(launch.words) // 4
         raw = stream.cuda_stream
-        launcher = _loader.v6_zx_launcher(
-            name,
-            zx.name,
-            arch,
-            _zx_probe.zx_probe_entry(arch),
-            combined=(
-                arch == "sm_107a"
-                and sm_count == 212
-                and H == 40
-                and N == 1
-                and 14337 <= T <= 32768
-                and launch.grid <= zx.grid
-            ),
-        )
+        if finer is not None:
+            # The one-block probe publishes one of two split tables or an
+            # empty CSR and the exact-chain mode. Both consumers use ordinary
+            # stream order here, without a programmatic dependency.
+            fine_items = _item_table(
+                None, device, key=finer, stream=stream, capturing=capturing
+            )
+            _packed_scan.module().probe(
+                gate[zx.q_start :].data_ptr(),
+                beta_in[3 * zx.q_start :].data_ptr(),
+                zx.q_end - zx.q_start,
+                zx.bound,
+                items.data_ptr() + 4 * zx.at,
+                fine_items.data_ptr(),
+                bufs.ctab_ptr,
+                ncw,
+                4 * launch.num_items,
+                launch.grid + 1,
+                bufs.mode,
+                bufs.cws_ptr + zx.flag_at,
+                zx.flag_bytes // 4,
+                device_index,
+                raw,
+            )
+            launcher = None
+        else:
+            launcher = _loader.v6_zx_launcher(
+                name,
+                zx.name,
+                arch,
+                _zx_probe.zx_probe_entry(arch),
+                combined=(
+                    arch == "sm_107a"
+                    and sm_count == 212
+                    and H == 40
+                    and N == 1
+                    and 14337 <= T <= 32768
+                    and launch.grid <= zx.grid
+                ),
+            )
         if launcher is not None:
             # Submit the probe and its dependent work in one host call.
             values["@c_items"] = bufs.ctab  # the probe's copy
@@ -3005,29 +3108,30 @@ def _run_blackwell_v6(
                 )
             return
         with torch.cuda.device(device):
-            _zx_probe.zx_probe(
-                gate.data_ptr(),
-                items.data_ptr() + 4 * zx.at,
-                ncw,
-                bufs.ctab_ptr,
-                bufs.ctab_words,
-                bufs.mode,
-                bufs.cws_ptr + zx.flag_at,
-                zx.flag_bytes // 4,
-                rs=zx.q_start,
-                re=zx.q_end,
-                heads=H,
-                total=T,
-                window=(_loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n,
-                windows=_loader.ZX_PROBE_WINDOWS,
-                bound=zx.bound,
-                csr_at=4 * launch.num_items,
-                csr_words=launch.grid + 1,
-                record_cuts=bool(launch.flags & _loader.V6_FLAG_RECORD_CUTS),
-                arch=arch,
-                device_index=device_index,
-                stream=raw,
-            )
+            if finer is None:
+                _zx_probe.zx_probe(
+                    gate.data_ptr(),
+                    items.data_ptr() + 4 * zx.at,
+                    ncw,
+                    bufs.ctab_ptr,
+                    bufs.ctab_words,
+                    bufs.mode,
+                    bufs.cws_ptr + zx.flag_at,
+                    zx.flag_bytes // 4,
+                    rs=zx.q_start,
+                    re=zx.q_end,
+                    heads=H,
+                    total=T,
+                    window=(_loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n,
+                    windows=_loader.ZX_PROBE_WINDOWS,
+                    bound=zx.bound,
+                    csr_at=4 * launch.num_items,
+                    csr_words=launch.grid + 1,
+                    record_cuts=bool(launch.flags & _loader.V6_FLAG_RECORD_CUTS),
+                    arch=arch,
+                    device_index=device_index,
+                    stream=raw,
+                )
             values["items"] = bufs.ctab  # the probe's copy
             _loader.run_module(
                 name,
