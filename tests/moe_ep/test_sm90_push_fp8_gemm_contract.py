@@ -222,12 +222,15 @@ def _resolve_nvcc_at_least(min_version: tuple[int, int]) -> str | None:
     if path_nvcc and path_nvcc not in candidates:
         candidates.append(path_nvcc)
     for nvcc in candidates:
-        proc = subprocess.run(
-            [nvcc, "--version"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [nvcc, "--version"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError:
+            continue
         if proc.returncode != 0:
             continue
         match = re.search(r"release\s+(\d+)\.(\d+)", proc.stdout + proc.stderr)
