@@ -27,6 +27,7 @@ import subprocess
 import sys
 import traceback
 import warnings
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -35,6 +36,7 @@ import torch.distributed as dist
 import flashinfer.comm as comm
 from flashinfer.api_logging import ExperimentalWarning
 from flashinfer.comm.trtllm_mnnvl_ar import (
+    MNNVL_ONE_SHOT_THRESHOLD,
     MNNVLAllReduceFusionWorkspace,
     MNNVLAllreduceFusionStrategy,
     trtllm_mnnvl_allreduce,
@@ -548,6 +550,53 @@ def test_copied_fn_launches_without_pdl(monkeypatch, strided_fn):
         )
     assert module.launch_with_pdl is (not strided_fn)
     assert torch.equal(module.seen["fn"], inputs["fn"])
+
+
+@pytest.mark.cpu_only
+def test_allreduce_mhc_post_prenorm_uses_oneshot_dispatch_buffers(monkeypatch):
+    ws = _stub_workspace()
+    ws._require_handles_attached = lambda: None
+    ws.buffer_size_bytes = 2048 * HIDDEN * 2 * 2
+    ws.oneshot_buffer_size_bytes = MNNVL_ONE_SHOT_THRESHOLD
+    ws.mc_ptr = 0x1000
+    ws.uc_ptrs_dev = 0x2000
+    ws.uc_ptr_local = 0x3000
+    ws.buffer_flags = torch.zeros(9, dtype=torch.uint32)
+    ws.oneshot_mc_ptr = 0x4000
+    ws.oneshot_uc_ptrs_dev = 0x5000
+    ws.oneshot_uc_ptr_local = 0x6000
+    ws.oneshot_buffer_flags = torch.zeros(9, dtype=torch.uint32)
+
+    mod = Mock()
+    monkeypatch.setattr(backend, "is_supported", lambda *args, **kwargs: True)
+    monkeypatch.setattr(backend, "_get_module", lambda allow_build=False: mod)
+
+    fn = torch.empty((MIX, HC * HIDDEN), dtype=torch.float32)
+
+    # 4 and 16 tokens * 4096 * 8 * 2 B = 262,144 B and 1,048,576 B <= 1 MiB -> one-shot region.
+    for expected_calls, num_tokens in enumerate((4, 16), start=1):
+        x = torch.empty((num_tokens, HIDDEN), dtype=torch.bfloat16)
+        res = torch.empty((num_tokens, HC, HIDDEN), dtype=torch.bfloat16)
+        post = torch.empty((num_tokens, HC), dtype=torch.float32)
+        comb = torch.empty((num_tokens, HC, HC), dtype=torch.float32)
+        backend.run(x, res, post, comb, fn, ws)
+        assert mod.allreduce_mhc_post_prenorm.call_count == expected_calls
+        args = mod.allreduce_mhc_post_prenorm.call_args.args
+        assert args[8:11] == (
+            ws.oneshot_mc_ptr,
+            ws.oneshot_uc_ptr_local,
+            ws.oneshot_buffer_flags,
+        )
+
+    # 17 tokens * 4096 * 8 * 2 B = 1,114,112 B > 1 MiB threshold -> routes to main region.
+    x17 = torch.empty((17, HIDDEN), dtype=torch.bfloat16)
+    res17 = torch.empty((17, HC, HIDDEN), dtype=torch.bfloat16)
+    post17 = torch.empty((17, HC), dtype=torch.float32)
+    comb17 = torch.empty((17, HC, HC), dtype=torch.float32)
+    backend.run(x17, res17, post17, comb17, fn, ws)
+    assert mod.allreduce_mhc_post_prenorm.call_count == 3
+    args17 = mod.allreduce_mhc_post_prenorm.call_args.args
+    assert args17[8:11] == (ws.mc_ptr, ws.uc_ptr_local, ws.buffer_flags)
 
 
 # ---------------------------------------------------------------------------

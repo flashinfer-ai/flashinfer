@@ -398,11 +398,24 @@ class MNNVLAllReduceFusionWorkspace(AllReduceFusionWorkspace):
         if memory.mapped and getattr(self, "_protocol_ready", True):
             return
         if not memory.mapped:
-            memory._create_and_map_handles(comm_backend)
-        elif memory.signal_pads:
-            memory._zero_local_signal_pad()
-        self._initialize_protocol()
-        comm_backend.barrier()
+            memory._create_and_map_handles(comm_backend, zero_signal_pad=False)
+        local_exc: Optional[Exception] = None
+        try:
+            if memory.signal_pads:
+                memory._zero_local_signal_pad()
+            self._initialize_protocol()
+        except Exception as exc:
+            local_exc = exc
+        # Gather outcomes across ranks so a single-rank reset failure never
+        # leaves healthy peers deadlocked waiting in a barrier.
+        errors = comm_backend.allgather(None if local_exc is None else repr(local_exc))
+        if any(err is not None for err in errors):
+            if local_exc is not None:
+                raise local_exc
+            details = ", ".join(
+                f"rank {r}: {err}" for r, err in enumerate(errors) if err is not None
+            )
+            raise RuntimeError(f"MNNVL checkpoint_restore failed on peer ({details})")
         memory.comm_backend = comm_backend
         self._protocol_ready = True
 

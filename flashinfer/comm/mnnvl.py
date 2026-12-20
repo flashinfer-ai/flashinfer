@@ -1084,7 +1084,9 @@ class SymmDeviceMemory:
     def mapped(self) -> bool:
         return self._mapped
 
-    def _create_and_map_handles(self, comm: CommBackend) -> None:
+    def _create_and_map_handles(
+        self, comm: CommBackend, zero_signal_pad: bool = True
+    ) -> None:
         """Create physical backing and map it at the reserved addresses."""
         self._verify_cuda_context()
 
@@ -1119,7 +1121,7 @@ class SymmDeviceMemory:
             self._mapped = True
 
         # On restore the virtual addresses survive, but the backing is new.
-        if self.signal_pads:
+        if zero_signal_pad and self.signal_pads:
             self._zero_local_signal_pad()
         self.comm_backend = comm
 

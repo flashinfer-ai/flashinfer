@@ -76,8 +76,14 @@ def test_signal_pad_after_multicast_rounding_and_remap(driver, pads):
     assert driver.cuMemsetD8.call_args_list == ([zero, zero] if pads else [])
 
 
-def test_workspace_slices_survive_checkpoint(driver):
+def _mock_comm(peer_error=None):
     comm = Mock()
+    comm.allgather.side_effect = lambda value: [peer_error, value]
+    return comm
+
+
+def test_workspace_slices_survive_checkpoint(driver):
+    comm = _mock_comm()
     with torch.inference_mode():
         ws = ar.MNNVLAllReduceFusionWorkspace(
             MAPPING,
@@ -115,6 +121,7 @@ def test_workspace_slices_survive_checkpoint(driver):
     ws.checkpoint_restore(comm)
     ws._require_handles_attached()
     assert driver.cuMemAddressReserve.call_count == 2  # UC and MC, both reused
+    assert driver.cuMemsetD8.call_count == 2  # initial creation + single restore
     assert (
         driver.cuMemsetD32.call_args_list
         == [call(ws.uc_ptr_local, 0x80000000, ws.handle.buf_size // 4)] * 2
@@ -250,7 +257,7 @@ def test_legacy_workspace_capacity_and_padded_rows(driver, monkeypatch):
 
 
 def test_checkpoint_restore_failure_blocks_dispatch_and_allows_retry(driver):
-    comm = Mock()
+    comm = _mock_comm()
     ws = ar.MNNVLAllReduceFusionWorkspace(
         MAPPING,
         max_num_tokens=2048,
@@ -275,19 +282,87 @@ def test_checkpoint_restore_failure_blocks_dispatch_and_allows_retry(driver):
     with pytest.raises(RuntimeError, match="injected reset failure"):
         ws.checkpoint_restore(comm)
 
+    comm.allgather.assert_called_once_with(repr(RuntimeError("injected reset failure")))
     # Physical backing is mapped, but protocol reset failed -> dispatch must remain blocked.
     assert ws.handle.mcast_device_memory.mapped
+    map_calls_after_first = driver.cuMemMap.call_count
     with pytest.raises(RuntimeError, match="not attached"):
         ws._require_handles_attached()
 
-    # Retry with a fresh backend completes initialization and updates memory.comm_backend.
-    recovered = Mock()
+    # Retry with a fresh backend completes initialization without remapping.
+    recovered = _mock_comm()
     ws.checkpoint_restore(recovered)
     ws._require_handles_attached()
     assert calls["n"] == 2
+    assert driver.cuMemMap.call_count == map_calls_after_first
     assert ws.handle.mcast_device_memory.comm_backend is recovered
     assert ws.buffer_flags.tolist() == [0, 2, ws.buffer_size_bytes, 0, 0, 0, 0, 0, 0]
     assert ws.oneshot_buffer_flags.tolist() == [0, 2, THRESHOLD, 0, 0, 0, 0, 0, 0]
+    ws.destroy()
+
+
+def test_checkpoint_restore_rank_failure_is_collective_and_retryable(driver):
+    comm = _mock_comm()
+    ws = ar.MNNVLAllReduceFusionWorkspace(
+        MAPPING,
+        max_num_tokens=2048,
+        hidden_dim=1024,
+        dtype=torch.float16,
+        comm_backend=comm,
+    )
+    memory = ws.handle.mcast_device_memory
+
+    # Case 1: healthy rank succeeds locally, but a peer reports a reset error.
+    ws.checkpoint_prepare()
+    peer_err = "RuntimeError('peer init failed')"
+    peer_fail_comm = _mock_comm(peer_error=peer_err)
+    with pytest.raises(
+        RuntimeError, match=r"rank 0: RuntimeError\('peer init failed'\)"
+    ):
+        ws.checkpoint_restore(peer_fail_comm)
+    peer_fail_comm.allgather.assert_called_once_with(None)
+    assert memory.mapped
+    map_calls_after_peer_fail = driver.cuMemMap.call_count
+    with pytest.raises(RuntimeError, match="not attached"):
+        ws._require_handles_attached()
+
+    # Retry completes without remapping and updates memory.comm_backend.
+    recovered = _mock_comm()
+    ws.checkpoint_restore(recovered)
+    ws._require_handles_attached()
+    assert driver.cuMemMap.call_count == map_calls_after_peer_fail
+    assert memory.comm_backend is recovered
+
+    # Case 2: local rank fails inside _zero_local_signal_pad during restore; it still
+    # participates in allgather so healthy peers do not deadlock.
+    ws.checkpoint_prepare()
+    orig_zero = memory._zero_local_signal_pad
+    zero_calls = {"n": 0}
+
+    def flaky_zero():
+        zero_calls["n"] += 1
+        if zero_calls["n"] == 1:
+            raise RuntimeError("signal pad reset failed")
+        orig_zero()
+
+    memory._zero_local_signal_pad = flaky_zero
+    pad_fail_comm = _mock_comm()
+    with pytest.raises(RuntimeError, match="signal pad reset failed"):
+        ws.checkpoint_restore(pad_fail_comm)
+    pad_fail_comm.allgather.assert_called_once_with(
+        repr(RuntimeError("signal pad reset failed"))
+    )
+    assert memory.mapped
+    map_calls_after_pad_fail = driver.cuMemMap.call_count
+    with pytest.raises(RuntimeError, match="not attached"):
+        ws._require_handles_attached()
+
+    recovered_pad = _mock_comm()
+    ws.checkpoint_restore(recovered_pad)
+    ws._require_handles_attached()
+    assert zero_calls["n"] == 2
+    assert driver.cuMemMap.call_count == map_calls_after_pad_fail
+    assert memory.comm_backend is recovered_pad
     ws.destroy()
 
 
@@ -338,49 +413,6 @@ def test_remap_freezes_allocation_size_and_rejects_incompatible_granularity(driv
         RuntimeError, match="incompatible with reserved allocation size"
     ):
         memory._create_and_map_handles(comm)
-
-
-def test_allreduce_mhc_post_prenorm_uses_oneshot_dispatch_buffers(driver, monkeypatch):
-    from flashinfer.experimental.allreduce_mhc_post_prenorm import backend as mhc
-
-    mapping8 = SimpleNamespace(world_size=8, rank=0, tp_size=8, tp_rank=0)
-    ws = ar.MNNVLAllReduceFusionWorkspace(
-        mapping8,
-        max_num_tokens=2048,
-        hidden_dim=4096,
-        dtype=torch.bfloat16,
-        comm_backend=Mock(),
-    )
-    assert ws.oneshot_buffer_flags is not ws.buffer_flags
-
-    mod = Mock()
-    monkeypatch.setattr(mhc, "is_supported", lambda *args, **kwargs: True)
-    monkeypatch.setattr(mhc, "_get_module", lambda allow_build=False: mod)
-
-    x = torch.empty((4, 4096), dtype=torch.bfloat16)
-    res = torch.empty((4, 4, 4096), dtype=torch.bfloat16)
-    post = torch.empty((4, 4), dtype=torch.float32)
-    comb = torch.empty((4, 4, 4), dtype=torch.float32)
-    fn = torch.empty((24, 4 * 4096), dtype=torch.float32)
-
-    mhc.run(x, res, post, comb, fn, ws)
-    mod.allreduce_mhc_post_prenorm.assert_called_once()
-    args = mod.allreduce_mhc_post_prenorm.call_args.args
-    assert args[8:11] == (
-        ws.oneshot_mc_ptr,
-        ws.oneshot_uc_ptr_local,
-        ws.oneshot_buffer_flags,
-    )
-
-    # 17 tokens * 4096 * 8 * 2 B = 1,114,112 B > 1 MiB threshold -> routes to main region.
-    x17 = torch.empty((17, 4096), dtype=torch.bfloat16)
-    res17 = torch.empty((17, 4, 4096), dtype=torch.bfloat16)
-    post17 = torch.empty((17, 4), dtype=torch.float32)
-    comb17 = torch.empty((17, 4, 4), dtype=torch.float32)
-    mhc.run(x17, res17, post17, comb17, fn, ws)
-    args17 = mod.allreduce_mhc_post_prenorm.call_args.args
-    assert args17[8:11] == (ws.mc_ptr, ws.uc_ptr_local, ws.buffer_flags)
-    ws.destroy()
 
 
 def test_partial_init_destroy_is_safe(driver, monkeypatch):
