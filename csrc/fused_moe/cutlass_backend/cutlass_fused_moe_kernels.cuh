@@ -3707,10 +3707,12 @@ CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMXFPX, 
     if constexpr (std::is_same_v<T, __nv_bfloat16> && std::is_same_v<InputType, __nv_bfloat16> &&
                   std::is_same_v<WeightType, __nv_fp8_e4m3> &&
                   std::is_same_v<OutputType, __nv_bfloat16>) {
-      size_t const smallt_ws = sm90_fp8_bs_smallt::requiredWorkspaceBytes(
-          num_rows, hidden_size, inter_size, experts_per_token);
-      overlapped_gemm1_gemm2_outputs_size =
-          std::max(overlapped_gemm1_gemm2_outputs_size, smallt_ws);
+      if (activation_type == ActivationType::Swiglu) {
+        size_t const smallt_ws = sm90_fp8_bs_smallt::requiredWorkspaceBytes(
+            num_rows, hidden_size, inter_size, experts_per_token);
+        overlapped_gemm1_gemm2_outputs_size =
+            std::max(overlapped_gemm1_gemm2_outputs_size, smallt_ws);
+      }
     }
 #endif
   }
@@ -4919,8 +4921,10 @@ void CutlassMoeFCRunner<
         quant_params.fp8_block_scaling.fc2_scales_ptrs != nullptr &&
         unpadded_hidden_size == hidden_size && parallelism_config.cluster_size == 1 &&
         moe_gemm_runner_.getSM() == 90) {
+      // Direct FC2 reduces local experts sequentially without atomics, so it remains
+      // deterministic even when use_fused_finalize_ is false.
       bool const skip_nonlocal_write = (parallelism_config.ep_size > 1 && enable_alltoall);
-      if (sm90_fp8_bs_smallt::tryLaunchSm90Fp8BlockScaleSmallTMoe(
+      if (sm90_fp8_bs_smallt::tryLaunch(
               input_activations, fc1_expert_weights, quant_params.fp8_block_scaling.fc1_scales_ptrs,
               fc2_expert_weights, quant_params.fp8_block_scaling.fc2_scales_ptrs,
               token_selected_experts, token_topk_unpermuted_scales, final_output, workspace_ptr,
