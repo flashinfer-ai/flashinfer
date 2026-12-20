@@ -2558,7 +2558,8 @@ constexpr static int FINALIZE_THREADS_PER_BLOCK = 256;
 // Final kernel to unpermute and scale
 // This kernel unpermutes the original data, does the k-way reduction and performs the final skip
 // connection.
-template <typename OutputType, class GemmOutputType, class ScaleBiasType, ScaleMode SCALE_MODE>
+template <typename OutputType, class GemmOutputType, class ScaleBiasType, ScaleMode SCALE_MODE,
+          bool Top10 = false>
 __global__ void finalizeMoeRoutingKernel(
     GemmOutputType const* expanded_permuted_rows, OutputType* reduced_unpermuted_output,
     ScaleBiasType const* bias, float const* scales, int const* unpermuted_row_to_permuted_row,
@@ -2574,9 +2575,12 @@ __global__ void finalizeMoeRoutingKernel(
       128 / std::min(sizeof_bits<OutputType>::value, sizeof_bits<GemmOutputType>::value);
 
   int64_t const start_offset = threadIdx.x;
-  int64_t const stride = FINALIZE_THREADS_PER_BLOCK;
-  int64_t const num_elems_in_padded_col = padded_cols / FINALIZE_ELEM_PER_THREAD;
-  int64_t const num_elems_in_orig_col = unpadded_cols / FINALIZE_ELEM_PER_THREAD;
+  // Each of the 320 threads owns one 128-bit vector in a 2560-wide BF16 row.
+  // Static bounds remove the second partial pass and expose all ten independent loads.
+  constexpr int64_t stride = Top10 ? 320 : FINALIZE_THREADS_PER_BLOCK;
+  int64_t const routes = Top10 ? 10 : experts_per_token;
+  int64_t const num_elems_in_padded_col = Top10 ? stride : padded_cols / FINALIZE_ELEM_PER_THREAD;
+  int64_t const num_elems_in_orig_col = Top10 ? stride : unpadded_cols / FINALIZE_ELEM_PER_THREAD;
 
   using BiasElem = cutlass::Array<ScaleBiasType, FINALIZE_ELEM_PER_THREAD>;
   using InputElem = cutlass::Array<GemmOutputType, FINALIZE_ELEM_PER_THREAD>;
@@ -2606,8 +2610,8 @@ __global__ void finalizeMoeRoutingKernel(
     for (int elem_index = start_offset; elem_index < num_elems_in_orig_col; elem_index += stride) {
       ComputeElem thread_output;
       thread_output.fill(0);
-      for (int k_idx = 0; k_idx < experts_per_token; ++k_idx) {
-        int64_t const k_offset = original_row * experts_per_token + k_idx;
+      for (int k_idx = 0; k_idx < routes; ++k_idx) {
+        int64_t const k_offset = original_row * routes + k_idx;
         int64_t const expert_id = token_selected_experts[k_offset] - start_expert_id;
         if (expert_id < 0 || expert_id >= num_experts_per_node) {
           continue;
@@ -2616,7 +2620,7 @@ __global__ void finalizeMoeRoutingKernel(
         int64_t const expanded_original_row = original_row + k_idx * num_rows;
         int64_t const expanded_permuted_row = unpermuted_row_to_permuted_row[expanded_original_row];
 
-        int64_t const expanded_rows = num_rows * experts_per_token;
+        int64_t const expanded_rows = num_rows * routes;
         if (expanded_permuted_row < 0 || expanded_permuted_row >= expanded_rows) {
           continue;
         }
@@ -2628,7 +2632,7 @@ __global__ void finalizeMoeRoutingKernel(
 
         ComputeElem expert_result =
             arrayConvert<InputElem, ComputeElem>(expanded_permuted_rows_row_ptr[elem_index]);
-        if (bias) {
+        if (!Top10 && bias) {
           auto const* bias_ptr = bias_v + expert_id * num_elems_in_padded_col;
           expert_result = expert_result + arrayConvert<BiasElem, ComputeElem>(bias_ptr[elem_index]);
         }
@@ -4593,6 +4597,34 @@ void CutlassMoeFCRunner<T, WeightType, OutputType, InputType, BackBoneType, IsMX
   // the fused epilogue writes OutputType.
   auto finalize = [&](auto const* gemm_rows) {
     using GemmRows = std::remove_cv_t<std::remove_pointer_t<decltype(gemm_rows)>>;
+#if defined(ENABLE_FP4) && defined(ENABLE_BF16)
+    if constexpr (std::is_same_v<OutputType, __nv_bfloat16> &&
+                  std::is_same_v<GemmRows, __nv_bfloat16> && std::is_same_v<T, Fp4Type> &&
+                  use_fp4) {
+      if (num_rows > 0 && (num_rows <= 32 || num_rows == 8192) && k == 10 && hidden_size == 2560 &&
+          unpadded_hidden_size == 2560 && num_experts_per_node == 512 && !fp32_final_output &&
+          !num_active_tokens_ptr && !fc2_expert_biases && unpermuted_final_scales && !use_lora &&
+          !enable_alltoall && parallelism_config.ep_size == 1 && parallelism_config.tp_size == 1 &&
+          tensorrt_llm::common::getSMVersion() == 120) {
+        cudaLaunchAttribute attr{};
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = enable_pdl;
+        cudaLaunchConfig_t launch{};
+        launch.gridDim = num_rows;
+        launch.blockDim = 320;
+        launch.stream = stream;
+        launch.attrs = &attr;
+        launch.numAttrs = 1;
+        auto func = &finalizeMoeRoutingKernel<OutputType, GemmRows, ScaleBiasType,
+                                              ScaleMode::DEFAULT, true>;
+        cudaLaunchKernelEx(&launch, func, gemm_rows, final_output, fc2_expert_biases,
+                           unpermuted_final_scales, unpermuted_row_to_permuted_row,
+                           token_selected_experts, num_rows, num_active_tokens_ptr, hidden_size,
+                           unpadded_hidden_size, k, num_experts_per_node, 0);
+        return;
+      }
+    }
+#endif
     if (fp32_final_output) {
       finalizeMoeRoutingKernelLauncher<float, GemmRows>(
           gemm_rows, reinterpret_cast<float*>(final_output), fc2_expert_biases,
