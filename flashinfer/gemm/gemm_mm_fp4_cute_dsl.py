@@ -30,6 +30,7 @@ def _blockscaled_gemm_cache_key_files() -> tuple:
     from .kernels import (
         dense_blockscaled_gemm_sm100,
         dense_blockscaled_gemm_sm100_common,
+        dense_blockscaled_gemm_sm100_splitk,
         dense_blockscaled_gemm_sm103,
         epilogue_utils,
     )
@@ -38,6 +39,7 @@ def _blockscaled_gemm_cache_key_files() -> tuple:
         __file__,
         dense_blockscaled_gemm_sm100.__file__,
         dense_blockscaled_gemm_sm100_common.__file__,
+        dense_blockscaled_gemm_sm100_splitk.__file__,
         dense_blockscaled_gemm_sm103.__file__,
         epilogue_utils.__file__,
     )
@@ -46,11 +48,9 @@ def _blockscaled_gemm_cache_key_files() -> tuple:
 def _blockscaled_mxfp8_gemm_cache_key_files() -> tuple:
     """Source files whose content invalidates the on-disk mm_mxfp8 kernels."""
     from . import gemm_base, gemm_mm_mxfp8_precompile
-    from .kernels import dense_blockscaled_gemm_sm100_splitk
 
     return (
         *_blockscaled_gemm_cache_key_files(),
-        dense_blockscaled_gemm_sm100_splitk.__file__,
         gemm_mm_mxfp8_precompile.__file__,
         gemm_base.__file__,
     )
@@ -165,6 +165,7 @@ def _compile_block_scaled_gemm(
 def _blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters):
     """On-disk kernel name encoding every mm_fp4 codegen parameter.
 
+    ``max_active_clusters`` None means the kernel takes it at launch.
     Must be symbol-safe as produced (see tests/jit/test_cute_dsl_cache.py):
     JitSpecCuteDsl sanitizes names, and two names differing only in
     sanitized-away characters would collide on one artifact.
@@ -203,8 +204,36 @@ def _blockscaled_kernel_disk_name(cache_key, batch_size, max_active_clusters):
         f"_swap{int(swap_ab)}_pf{int(use_prefetch)}_{kernel_type}"
         f"_tma{tma}_pdl{int(enable_pdl)}_{dtype}"
         f"_pta{alpha}_l2{l2}"
-        f"_b{batch_size}_mac{max_active_clusters}"
+        f"_b{batch_size}_mac{'dyn' if max_active_clusters is None else max_active_clusters}"
     )
+
+
+def _mm_mxfp8_use_clc_scheduler(
+    mma_tiler_mn,
+    cluster_shape_mn,
+    kernel_m,
+    kernel_n,
+    split_k_slices,
+    max_active_clusters,
+):
+    """Use CLC from ten cluster waves, where uncontended GEMM starts to benefit.
+    Its per-tile grid must fit CUDA's grid.y limit. Split-K uses its own kernel.
+    Never under an SM budget: CLC launches one cluster per tile, so only the
+    static scheduler's grid can be capped to the budget.
+    """
+    from ..utils import get_sm_budget
+
+    if split_k_slices > 1 or get_sm_budget() is not None:
+        return False
+    cta_tile_m = mma_tiler_mn[0] // (2 if mma_tiler_mn[0] == 256 else 1)
+    cluster_m, cluster_n = cluster_shape_mn
+    ctas_m = (kernel_m + cta_tile_m - 1) // cta_tile_m
+    ctas_n = (kernel_n + mma_tiler_mn[1] - 1) // mma_tiler_mn[1]
+    clusters_m = (ctas_m + cluster_m - 1) // cluster_m
+    clusters_n = (ctas_n + cluster_n - 1) // cluster_n
+    if clusters_n * cluster_n > 65535:
+        return False
+    return clusters_m * clusters_n >= 10 * max_active_clusters
 
 
 def _mm_mxfp8_cache_key(
@@ -216,6 +245,7 @@ def _mm_mxfp8_cache_key(
     enable_pdl,
     out_dtype,
     split_k_slices,
+    use_clc_scheduler,
 ):
     """In-memory and on-disk specialization key for SM100 mm_mxfp8."""
     return (
@@ -227,6 +257,7 @@ def _mm_mxfp8_cache_key(
         enable_pdl,
         out_dtype,
         split_k_slices,
+        use_clc_scheduler,
     )
 
 
@@ -244,6 +275,7 @@ def _mxfp8_blockscaled_kernel_disk_name(cache_key, batch_size, max_active_cluste
         enable_pdl,
         out_dtype,
         split_k_slices,
+        use_clc_scheduler,
     ) = cache_key
     dtype = str(out_dtype).removeprefix("torch.")
     return (
@@ -251,6 +283,7 @@ def _mxfp8_blockscaled_kernel_disk_name(cache_key, batch_size, max_active_cluste
         f"_c{cluster_shape_mn[0]}x{cluster_shape_mn[1]}"
         f"_swap{int(swap_ab)}_pf{int(use_prefetch)}"
         f"_pdl{int(enable_pdl)}_{dtype}_splitk{split_k_slices}"
+        f"_clc{int(use_clc_scheduler)}"
         f"_b{batch_size}_mac{'dyn' if max_active_clusters is None else max_active_clusters}"
     )
 
@@ -280,6 +313,7 @@ def _mxfp8_sm107_kernel_disk_name(cache_key, batch_size, max_active_clusters):
 
 def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
     """Source files whose content invalidates the on-disk SM107 mm_mxfp8 kernels."""
+    from ..quantization import quantization_cute_dsl_utils
     from . import gemm_base
     from .kernels import (
         dense_blockscaled_gemm_sm100,
@@ -290,6 +324,9 @@ def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
     )
 
     # Include the SM100 base, epilogue helpers, and SM107 MMA K constants.
+    # epilogue_utils traced-imports the UE8M0 device helpers from
+    # quantization_cute_dsl_utils for the MXFP8-output epilogue, so that
+    # module must invalidate the cache too.
     return (
         __file__,
         dense_blockscaled_gemm_sm107.__file__,
@@ -298,6 +335,7 @@ def _blockscaled_mxfp8_sm107_cache_key_files() -> tuple:
         epilogue_utils.__file__,
         kernel_utils.__file__,
         gemm_base.__file__,
+        quantization_cute_dsl_utils.__file__,
     )
 
 
@@ -545,6 +583,89 @@ def _prepare_alpha_for_launch(
     return alpha_tensor.reshape(1)
 
 
+# kernel_type of the low-M cluster split-K tactics of mm_fp4(backend="cute-dsl");
+# their use_tma_store slot carries the K-slice count (2 or 4).
+_SM100_SPLITK_KERNEL_TYPE = "sm100sk"
+
+
+def make_mm_fp4_sm100_kernel(cache_key):
+    """The SM100 persistent or cluster split-K kernel for an mm_fp4 cache key.
+
+    Shared by the runner, the precompile workers and the jit-cache export, so
+    one name always maps to one kernel.
+    """
+    from .kernels.dense_blockscaled_gemm_sm100 import (
+        Sm100BlockScaledPersistentDenseGemmKernel,
+    )
+    from .kernels.dense_blockscaled_gemm_sm100_splitk import (
+        Sm100BlockScaledSplitKGemmKernel,
+    )
+
+    (
+        sf_vec_size,
+        mma_tiler_mn,
+        cluster_shape_mn,
+        _swap_ab,
+        use_prefetch,
+        kernel_type,
+        use_tma_store,
+        enable_pdl,
+        _out_dtype,
+        per_token_alpha,
+        l2_policy,
+    ) = cache_key
+    if kernel_type == _SM100_SPLITK_KERNEL_TYPE:
+        return Sm100BlockScaledSplitKGemmKernel(
+            sf_vec_size, mma_tiler_mn, int(use_tma_store), enable_pdl, per_token_alpha
+        )
+    if kernel_type != "sm100":
+        raise ValueError(f"not an SM100 mm_fp4 kernel: {kernel_type}")
+    # The use_tma_store slot of an "sm100" tactic carries the MMA K
+    # instructions per stage (None -> 4, 8 -> K tile 512).
+    return Sm100BlockScaledPersistentDenseGemmKernel(
+        sf_vec_size,
+        mma_tiler_mn,
+        cluster_shape_mn,
+        use_prefetch,
+        enable_pdl,
+        per_token_alpha,
+        mma_inst_tile_k=use_tma_store or 4,
+        a_l2_evict_first=l2_policy == "a_ef",
+        b_l2_evict_first=l2_policy == "b_ef",
+        a_l2_evict_last=l2_policy == "ab_el",
+        b_l2_evict_last=l2_policy == "ab_el",
+    )
+
+
+def make_mm_fp4_compile_fn(cache_key):
+    """``cute.compile`` closure for one SM100 mm_fp4 specialization.
+
+    M/N/K, the scale-factor extents and the occupancy are launch arguments, so
+    no GPU is needed and the result serves every shape and SKU.
+    """
+    import cutlass
+
+    from ..cute_dsl.utils import torch_to_cutlass_dtype
+
+    sf_vec_size, _, _, swap_ab = cache_key[:4]
+    out_dtype, per_token_alpha = cache_key[8:10]
+    return _make_blockscaled_gemm_compile_fn(
+        make_mm_fp4_sm100_kernel(cache_key),
+        ab_cutlass_dtype=cutlass.Uint8,
+        sf_dtype=cutlass.Float8E4M3FN if sf_vec_size == 16 else cutlass.Float8E8M0FNU,
+        c_cutlass_dtype=torch_to_cutlass_dtype(out_dtype),
+        ab_assumed_align=32,
+        swap_ab=swap_ab,
+        sf_m=1,
+        sf_n=1,
+        sf_k=1,
+        batch_size=1,
+        max_active_clusters=1,
+        per_token_alpha=per_token_alpha,
+        dynamic_max_active_clusters=True,
+    )
+
+
 def _mm_fp4_precompile_worker(payload):
     """Compile one mm_fp4 tactic in a spawned subprocess and persist it to
     the on-disk CuTe-DSL kernel cache.
@@ -558,65 +679,12 @@ def _mm_fp4_precompile_worker(payload):
         # Set the current GPU in this subprocess
         torch.cuda.set_device(payload["device_index"])
 
-        import cutlass
-
-        from ..cute_dsl.utils import torch_to_cutlass_dtype
         from ..jit.cute_dsl_core import JitSpecCuteDsl, _hash_source_files
-        from .kernels.dense_blockscaled_gemm_sm100 import (
-            Sm100BlockScaledPersistentDenseGemmKernel,
-        )
 
-        (
-            sf_vec_size,
-            mma_tiler_mn,
-            cluster_shape_mn,
-            swap_ab,
-            use_prefetch,
-            _kernel_type,
-            _use_tma_store,
-            enable_pdl,
-            out_dtype,
-            per_token_alpha,
-            l2_policy,
-        ) = payload["cache_key"]
-
-        # The use_tma_store slot of an "sm100" tactic carries the MMA K
-        # instructions per stage (None -> 4, 8 -> K tile 512); the worker must
-        # build the same kernel the runner would, since the disk name derives
-        # from the cache key.
-        gemm = Sm100BlockScaledPersistentDenseGemmKernel(
-            sf_vec_size,
-            mma_tiler_mn,
-            cluster_shape_mn,
-            use_prefetch,
-            enable_pdl,
-            per_token_alpha,
-            mma_inst_tile_k=_use_tma_store or 4,
-            a_l2_evict_first=l2_policy == "a_ef",
-            b_l2_evict_first=l2_policy == "b_ef",
-            a_l2_evict_last=l2_policy == "ab_el",
-            b_l2_evict_last=l2_policy == "ab_el",
-        )
-        compile_fn = _make_blockscaled_gemm_compile_fn(
-            gemm,
-            ab_cutlass_dtype=cutlass.Uint8,
-            sf_dtype=cutlass.Float8E4M3FN
-            if sf_vec_size == 16
-            else cutlass.Float8E8M0FNU,
-            c_cutlass_dtype=torch_to_cutlass_dtype(out_dtype),
-            ab_assumed_align=32,
-            swap_ab=swap_ab,
-            sf_m=payload["sf_m"],
-            sf_n=payload["sf_n"],
-            sf_k=payload["sf_k"],
-            batch_size=payload["batch_size"],
-            max_active_clusters=payload["max_active_clusters"],
-            per_token_alpha=per_token_alpha,
-        )
         spec = JitSpecCuteDsl(
             "mm_fp4",
             kernel_name,
-            compile_fn,
+            make_mm_fp4_compile_fn(payload["cache_key"]),
             _hash_source_files(tuple(payload["key_files"])),
         )
         spec.compile_and_persist(force=False)
@@ -825,8 +893,6 @@ def precompile_mm_fp4_tactics(
     if _get_mm_fp4_cute_dsl_compile_workers() <= 1:
         return
 
-    from flashinfer.cute_dsl.utils import get_budgeted_max_active_clusters
-
     from ..utils import get_sm_budget
 
     budget = get_sm_budget()
@@ -835,7 +901,6 @@ def precompile_mm_fp4_tactics(
     key_files = _blockscaled_gemm_cache_key_files()
     source_sha256 = _hash_source_files(tuple(key_files))
 
-    max_clusters_cache: dict = {}
     payloads = []
     for tactic in tactics:
         (
@@ -865,26 +930,15 @@ def precompile_mm_fp4_tactics(
         ):
             continue
 
-        if cluster_size not in max_clusters_cache:
-            max_clusters_cache[cluster_size] = get_budgeted_max_active_clusters(
-                cluster_size, budget
-            )
-        mac = max_clusters_cache[cluster_size]
-        kernel_name = _blockscaled_kernel_disk_name(cache_key, 1, mac)
+        kernel_name = _blockscaled_kernel_disk_name(cache_key, 1, None)
         spec = JitSpecCuteDsl("mm_fp4", kernel_name, lambda: None, source_sha256)
         if spec.is_compiled:
-            continue  # already on disk; forward will JITLink it
+            continue  # already on disk or in a provider; forward will load it
 
-        kernel_m, kernel_n = (n, m) if swap_ab else (m, n)
         payloads.append(
             {
                 "cache_key": cache_key,
                 "kernel_name": kernel_name,
-                "max_active_clusters": mac,
-                "sf_m": (kernel_m + 127) // 128,
-                "sf_n": (kernel_n + 127) // 128,
-                "sf_k": (real_k // sf_vec_size + 3) // 4,
-                "batch_size": 1,
                 "key_files": key_files,
                 "device_index": device_index,
             }

@@ -31,6 +31,11 @@ KNOB_KEYS = (
     "work_id_mode",
     "fc2_use_bulk",
     "fc2_tma_stages",
+    "fc2_scale_tma",
+    "comm_stage_depths",
+    "dispatch_sf_group",
+    "token_back_ready_granularity",
+    "dedup_copies_per_fill",
     "epi_flag_batches",
     "token_in_flag_batch",
     "genphase_pusher_ctas",
@@ -582,7 +587,9 @@ def _sweep_sm107_block_scaled_mega_moe(
                 timed_iters,
                 measurement
                 or {
-                    "cuda_graph_profile_replays": None,
+                    "cuda_graph_profile_replays": 1,
+                    "calls_per_sample": 8,
+                    "warmup_iters": 8,
                     "cold_l2": False,
                     "timer": "native_events",
                 },

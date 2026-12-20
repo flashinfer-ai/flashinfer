@@ -500,6 +500,15 @@ def test_mm_fp4_kernel_name_varies_with_every_argument(param):
         assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
 
 
+@pytest.mark.cpu_only
+def test_mm_fp4_runtime_occupancy_name():
+    """Kernels taking the occupancy at launch get a distinct, SKU-free name."""
+    dynamic = _mm_fp4_name(**{**MM_FP4_NAME_BASELINE, "max_active_clusters": None})
+    assert dynamic.endswith("_macdyn")
+    assert dynamic != _mm_fp4_name(**MM_FP4_NAME_BASELINE)
+    assert re.fullmatch(r"[0-9A-Za-z_]+", dynamic), dynamic
+
+
 def _imported_kernel_sources(path, root):
     """``flashinfer.gemm.kernels`` source files imported anywhere in ``path``."""
     package = ".".join(path.relative_to(root).parent.parts)
@@ -996,6 +1005,7 @@ MM_MXFP8_NAME_BASELINE = {
     "enable_pdl": False,
     "out_dtype": torch.bfloat16,
     "split_k_slices": 1,
+    "use_clc_scheduler": False,
     "batch_size": 1,
     "max_active_clusters": 74,
 }
@@ -1008,6 +1018,7 @@ MM_MXFP8_NAME_PERTURBED = {
     "enable_pdl": True,
     "out_dtype": torch.float16,
     "split_k_slices": 4,
+    "use_clc_scheduler": True,
     "batch_size": 2,
     "max_active_clusters": 148,
 }
@@ -1023,6 +1034,7 @@ def _mm_mxfp8_name(**kwargs):
         kwargs["enable_pdl"],
         kwargs["out_dtype"],
         kwargs["split_k_slices"],
+        kwargs["use_clc_scheduler"],
     )
     return _mxfp8_blockscaled_kernel_disk_name(
         cache_key, kwargs["batch_size"], kwargs["max_active_clusters"]
@@ -1089,6 +1101,7 @@ def test_blockscaled_compile_accepts_operation_specific_disk_cache(
                 "enable_pdl",
                 "out_dtype",
                 "split_k_slices",
+                "use_clc_scheduler",
             )
         )
     )
@@ -1127,7 +1140,7 @@ def test_blockscaled_compile_accepts_operation_specific_disk_cache(
         cache_module_name="mm_mxfp8",
         device_index=0,
         disk_kernel_name_fn=lambda key, batch, clusters: (
-            f"mxfp8_{key[-1]}_{batch}_{clusters}"
+            f"mxfp8_{key[-2]}_{batch}_{clusters}"
         ),
         cache_key_files_fn=lambda: extra_key_files,
         dynamic_max_active_clusters=dynamic,
@@ -1181,6 +1194,7 @@ def _mm_mxfp8_split_k_test_tactic(m, k):
     ],
 )
 def test_mm_mxfp8_runner_routes_to_disk_cache(monkeypatch, m, n, k, tactic):
+    from flashinfer.cute_dsl import utils as cute_dsl_utils
     from flashinfer.gemm import gemm_base
 
     compile_calls = []
@@ -1192,6 +1206,7 @@ def test_mm_mxfp8_runner_routes_to_disk_cache(monkeypatch, m, n, k, tactic):
     monkeypatch.setattr(gemm_base, "_compile_block_scaled_gemm", fake_compile)
     monkeypatch.setattr(gemm_base, "_prepare_alpha_for_launch", lambda *args: None)
     monkeypatch.setattr(gemm_base, "get_device_index", lambda device: 0)
+    monkeypatch.setattr(cute_dsl_utils, "get_max_active_clusters", lambda size: 148)
 
     runner = gemm_base._cute_dsl_gemm_mxfp8_runner(10, 0, False, torch.bfloat16)
     a = torch.empty((m, k))
@@ -1203,7 +1218,7 @@ def test_mm_mxfp8_runner_routes_to_disk_cache(monkeypatch, m, n, k, tactic):
     assert len(compile_calls) == 1
     args, kwargs = compile_calls[0]
     split_k_slices = tactic[-1]
-    assert args[1][-1] == split_k_slices
+    assert args[1][-2:] == (split_k_slices, False)
     assert kwargs["cluster_shape_k"] == split_k_slices
     assert kwargs["cache_module_name"] == "mm_mxfp8"
     assert kwargs["disk_kernel_name_fn"] is _mxfp8_blockscaled_kernel_disk_name
@@ -1273,6 +1288,7 @@ def test_mm_mxfp8_sm107_source_fingerprint_covers_kernel():
         epilogue_utils,
         utils as kernel_utils,
     )
+    from flashinfer.quantization import quantization_cute_dsl_utils
 
     sources = _blockscaled_mxfp8_sm107_cache_key_files()
     for module in (
@@ -1281,8 +1297,40 @@ def test_mm_mxfp8_sm107_source_fingerprint_covers_kernel():
         dense_blockscaled_gemm_sm100_common,
         epilogue_utils,
         kernel_utils,
+        quantization_cute_dsl_utils,
     ):
         assert module.__file__ in sources, module.__name__
+
+
+def test_mm_mxfp8_sm107_source_fingerprint_covers_epilogue_device_helpers():
+    """Device helpers traced in by the epilogue must be fingerprinted.
+
+    The import walk in
+    test_mm_fp4_source_fingerprint_covers_imported_kernel_modules only
+    follows flashinfer.gemm.kernels.* imports, but the MXFP8-output
+    epilogue (epilogue_utils) also traced-imports device helpers from
+    flashinfer.quantization (the UE8M0 scale conversions). A helper
+    missing here lets a warm SM107 cache serve a stale kernel.
+    """
+    import flashinfer
+    from flashinfer.gemm.kernels import epilogue_utils
+
+    root = Path(flashinfer.__file__).resolve().parent.parent
+    sources = {Path(f).resolve() for f in _blockscaled_mxfp8_sm107_cache_key_files()}
+    helpers = set()
+    for node in ast.walk(ast.parse(Path(epilogue_utils.__file__).read_text())):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            base = importlib.util.resolve_name(
+                "." * node.level + node.module, "flashinfer.gemm.kernels"
+            )
+            if base.startswith("flashinfer.quantization."):
+                module = root.joinpath(*base.split("."))
+                for source in (module.with_suffix(".py"), module / "__init__.py"):
+                    if source.is_file():
+                        helpers.add(source.resolve())
+    assert helpers, "epilogue_utils no longer imports quantization device helpers"
+    missing = sorted(str(p.relative_to(root)) for p in helpers - sources)
+    assert not missing, f"SM107 mm_mxfp8 source fingerprint omits {missing}"
 
 
 MM_MXFP8_SM120_NAME_BASELINE = {

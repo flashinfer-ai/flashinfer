@@ -188,16 +188,22 @@ autotuner may profile.
 
 ## How to check the proofs
 
-`lean/` holds one Lean 4 project (no Mathlib). Per class it models the dataflow as terms over opaque, correctly rounded
-primitives (one opaque tensor-core step per operand format: `mma16` for bf16, `mma32` for the fp8 formats, so the fp8
-classes are different terms from the bf16 class even at equal K; the block-scale class folds `mma32` blocks under `fma` with its
-scale leaves, `kblock128`, a different term from the per-tensor fp8 fold at every K) and proves that every implementation of the class the
-kernels may run (for example a split reduction with its index-addressed workspace, or a pipelined loop with any stage
-count) is the class's term, including its epilogue chain, and the launch-model statements of R1 and R2; an elementwise
-postfix of the chain such as the bias lifts every identity by congruence, and the biased and the unbiased chain are proved
-to be different terms. R3 holds in the model for the enumerated configurations. On hardware, the result also depends
-on instruction variants computing the same per-element function, including when a block-scaled kernel exchanges
-its MMA operands. The MXFP8, FP4 and mixed MX suites compare rows bit for bit at M = 63, 64 and 65 through
+For standalone GEMMs that use cuDNN, see the [cuDNN Frontend GEMM proofs](https://github.com/NVIDIA/cudnn-frontend/tree/develop/test/python/gemm/batch_invariant/lean).
+They model the reduction order of plans satisfying `PlanOK` and check candidate records on a finite grid of shapes.
+
+FlashInfer's Lean 4 project in `lean/` models the native `gemm_fp8_nt_groupwise` kernel.
+Each 128-element K block starts a fresh fold of four opaque `mma32` steps. The epilogue
+multiplies the two block scales and accumulates the scaled partials in block order with
+`fma`, then converts the result once. The model proves that the tiled promotion loop
+computes this per-row term (`kblock128`) for every stage count and configuration.
+
+Attention and grouped MoE share the K folds in `BIKernels/GEMM.lean`. The MoE proofs
+also use the configuration predicates in `BIKernels/GEMMConfig.lean`, the MXFP8 and
+mixed MX reference spaces, and the NVFP4 instruction choice for each expert weight.
+The hardware assumption is that the selected MMA variants compute the same per-element
+function, including when a kernel exchanges its operands.
+
+The MXFP8, FP4 and mixed MX suites compare rows bit for bit at M = 63, 64 and 65 through
 the public API. The grouped MoE suites compare swapped and grouped records in
 `test_swapped_records_equal_the_grouped_records`. The MXFP8 and mixed MXFP4 × MXFP8 MoE suites also compare their swapped
 bodies with the dense instruction class per expert. The groupwise FP8 suite checks promotion against correctly
@@ -233,13 +239,12 @@ theorems as the bf16 class's. The bf16, fp8, mixed MXFP4 x MXFP8 and W4A16 MoE c
 binary32 operation, reproduced bit for bit on the CPU); so do the fp4 classes' ReLU family and PowLU, whose chains have no
 SFU step.
 
-`Cases.lean` and the family modules it imports (`lean/BIKernels/Cases/GEMM.lean`, `Attention1.lean`, ...: one module per
-kernel family, a family larger than the generator's per-file budget as numbered parts chained by import) are generated
-from the Python specification and engine (`python -m flashinfer.batch_invariant.lean_cases`):
-the Lean model reproduces the Python S-expressions node for node, re-derives the dispatchers' shape rules and checks
-every record of a configuration space and every dispatcher pick against the class's constraints. The device-free test
-`tests/batch_invariant/test_lean.py` byte-compares the committed modules and fails on a stale or missing generated one; its `lake`
-steps run when the toolchain is installed.
+Run `python -m flashinfer.batch_invariant.lean_cases` to regenerate `BIKernels/Cases.lean` and
+the modules under `BIKernels/Cases/`. The GEMM cases check the block-scale FP8 terms,
+promotion loop, configuration space and dispatcher selections, along with the tables
+used by grouped MoE. The same command generates the attention cases.
+`tests/batch_invariant/test_lean.py` checks the files byte for byte and runs the Lean
+build, conformance and axiom checks when the toolchain is installed.
 
 The MoE classes have their own tier. `lean/BIKernels/MoE.lean` (and `MoEFp8.lean` for the fp8 per-tensor classes: the per-tile alpha from the multipliers' reciprocals, the fused e4m3 quantization of every chain as the standalone quantization term of the activation value, GEMM2's scaled chain) states the declared `exp`, sigmoid, tanh, erf and log
 chains, the GEMM1 chains of every activation the classes take as a parameter (the gated `GAct`: SwiGLU, GeGLU-tanh,
@@ -256,22 +261,23 @@ compares with the Python specification (`fused_moe/batch_invariant/spec.py`).
 `lean/BIKernels/MoENvfp4.lean` states the NVFP4 MoE classes on the same model: the W4A4 row scale, the GEMM1 chains of every gated and ungated activation on the scaled accumulators (`gluScaledT` / `actScaledT` on `MoE.gluHwT` / `MoE.actElemHwT`: the bf16 chains with the scale entering once per accumulator and the exponential and divisions as the opaque per-part `ex2Approx` / `rcpApprox`), GEMM2's scaled conversion, the instruction class per expert weight shape and the grouped block-scaled space as a subset of the dense NVFP4 space. `lake exe moenvfp4conformance` prints its terms for the generated cases (`lean/BIKernels/MoENvfp4Cases.lean`, rendered by `python -m flashinfer.fused_moe.batch_invariant.lean_cases_nvfp4`), which `tests/batch_invariant/test_moe_nvfp4_lean.py` compares with the Python specification (`fused_moe/batch_invariant/spec_nvfp4.py`).
 `lean/BIKernels/MoEMxfp4.lean` states the MXFP4 MoE classes on the same model: the GEMM1 chains of every gated and ungated activation on the raw accumulators (`mxGluT` / `mxActT` on `MoE.gluHwT` / `MoE.actElemHwT`: the bf16 chains as they are, no scale entering the epilogue), GEMM2's conversion, the instruction class as a function of the architecture family alone and the grouped record spaces as subsets of the dense MXFP4 space. `lake exe moemxfp4conformance` prints its terms for the generated cases (`lean/BIKernels/MoEMxfp4Cases.lean`, rendered by `python -m flashinfer.fused_moe.batch_invariant.lean_cases_mxfp4`), which `tests/batch_invariant/test_moe_mxfp4_lean.py` compares with the Python specification (`fused_moe/batch_invariant/spec_mxfp4.py`).
 
-Trust statement: **Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`), plus `Lean.ofReduceBool` for the
-named exhaustive checks listed in `lean/Axioms.lean`** (the configuration-space and dispatcher-membership checks over
-hundreds of records per format, decided by `native_decide`; every other generated case is kernel `decide`). `Lean.ofReduceBool` trusts the compiled evaluator for
-those closed Boolean terms; `lake exe axioms` enforces exactly this list and fails on any `sorry`.
+The axiom policy allows Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`) and
+`Lean.ofReduceBool` for the named checks in `lean/Axioms.lean`. These include configuration
+tables, block-scale FP8 dispatcher membership, attention terms and quantization checks decided
+by `native_decide`. For these closed Boolean terms, `Lean.ofReduceBool` trusts the compiled
+evaluator. `lake exe axioms` enforces this list and fails on any `sorry`.
 
 ```bash
 curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
 export PATH="$HOME/.elan/bin:$PATH"            # the pinned toolchain is lean/lean-toolchain (leanprover/lean4:v4.15.0)
 cd flashinfer/batch_invariant/lean
-lake build && lake build conformance axioms    # ~1 min cold
+lake build && lake build conformance axioms
 lake exe conformance                           # the Lean model's terms for the generated cases
 lake exe axioms                                # the axiom policy: 0 with sorry, 0 violations
 ```
 
-The Lean steps are not run in CI. The `lean/` directory is part of the repository only: it has no `__init__.py` and
-no package data entry, so no `.lean` file is in the wheel.
+Without `lake`, pytest still checks the generated files and skips the Lean build and executables.
+The `lean/` directory is included in the repository and excluded from the wheel.
 
 ## Sparse MLA
 
