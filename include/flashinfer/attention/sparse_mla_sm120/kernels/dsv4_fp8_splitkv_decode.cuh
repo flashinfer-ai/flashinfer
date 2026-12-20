@@ -7,6 +7,7 @@
 #include <cutlass/pipeline/sm90_pipeline.hpp>
 #include <flashinfer/attention/sparse_mla_sm120/common/zero_row.cuh>
 #include <flashinfer/attention/sparse_mla_sm120/kernels/cute_prefill/common.cuh>
+#include <flashinfer/attention/sparse_mla_sm120/kernels/cute_prefill/nvfp4_copy.cuh>
 namespace flashinfer::sparse_mla_sm120::dsv4_fp8_splitkv_decode {
 using namespace cute_prefill;
 struct Params : PagedParams {
@@ -219,12 +220,12 @@ __global__ __launch_bounds__((HeadGroups * 4 + 1) * 32, 1) void decode(Params p)
         const uint8_t* data =
             id >= 0 ? cache_row<Inline, false, AllowPageGap>(p, extra, id) : sparse_mla_zero_row;
         if constexpr (Inline) {
-          SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 528, 528);
+          SM120_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 528, 528);
         } else {
           const uint8_t* sf =
               id >= 0 ? cache_row<Inline, true, AllowPageGap>(p, extra, id) : sparse_mla_zero_row;
-          SM90_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 528, 512);
-          SM90_BULK_COPY_G2S::copy(sf, barrier, sm.kv[slot] + n * 528 + 512, 16);
+          SM120_BULK_COPY_G2S::copy(data, barrier, sm.kv[slot] + n * 528, 512);
+          SM120_BULK_COPY_G2S::copy(sf, barrier, sm.kv[slot] + n * 528 + 512, 16);
         }
       }
       pipeline.producer_commit(write_state);

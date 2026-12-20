@@ -118,6 +118,25 @@ def test_decode_explicit_selection(inline):
             assert facts[0]["partial_bytes"] == 0
 
 
+@pytest.mark.parametrize("inline", [False, True])
+def test_decode_splitkv_keeps_default_stack(inline):
+    # A cluster-scope bulk copy (SM90_BULK_COPY_G2S) lowers to a driver call on
+    # SM120, and its first launch raises the context's stack limit to 13552
+    # bytes, reserved for every resident thread until the process exits (about
+    # 3.4 GiB on a 188-SM RTX PRO 6000). The CTA-scope copy is native.
+    from cuda.bindings import runtime
+
+    f = fixture(7, 64, "v41_fp8", inline=inline)
+    torch.cuda.synchronize()
+    stack = runtime.cudaLimit.cudaLimitStackSize
+    for value in (0, 1024):
+        assert runtime.cudaDeviceSetLimit(stack, value)[0] == 0
+    call(f, "decode-splitkv")
+    torch.cuda.synchronize()
+    error, limit = runtime.cudaDeviceGetLimit(stack)
+    assert int(error) == 0 and limit == 1024
+
+
 @pytest.mark.parametrize("first", [False, True])
 def test_caller_and_workspace_scheduling_cache_isolation(first, monkeypatch):
     from flashinfer.mla._sparse_mla_sm120 import _prepared
