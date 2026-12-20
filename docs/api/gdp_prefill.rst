@@ -33,7 +33,9 @@ explicit gates and beta, int32 device offsets and their CPU copy. It covers
 10, 20, 40 or 80 heads with up to 15 one-token sequences followed by 8192,
 16384 or 32768 tokens or a tail filling the batch to 65536 tokens. Two long
 sequences of 36864 and 28672 tokens are supported for 10 and 20 heads.
-Checkpointed calls and other layouts use the existing planners.
+Checkpointed calls and other layouts use the existing planners. A native
+40-head decay-aware correction route takes precedence when available for
+the batch.
 
 Gate values are read on every replay. Changing sequence lengths requires
 recapture as usual. The correction tables can increase memory use. For

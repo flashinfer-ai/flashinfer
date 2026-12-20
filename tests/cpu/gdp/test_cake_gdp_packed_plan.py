@@ -29,6 +29,11 @@ def test_packed_plans(heads):
     for length, d in product((8192, 16384, 32768, 65536), (0, 1, 4, 8, 15)):
         cu = (*range(d + 1), min(65536, length + d))
         kind = scan.schedule(cu, heads, cu[-1])
+        if heads == 40 and scan.j._zx_match(
+            array("i", cu).tobytes(), 4, heads, "sm_100a", cu[-1]
+        ):
+            assert kind is None
+            continue
         assert kind is not None
         result = scan.plan(cu, heads, kind)
         if result is None:
@@ -63,6 +68,16 @@ def test_packed_plans(heads):
             for i in range(tiles, tiles + 4 * count, 4):
                 assert d <= w[i + 2] < w[i + 2] + (w[i + 3] >> 8) <= cu[-1]
                 assert 0 <= w[i + 1] < zx.num_items * zx.tcap
+
+
+def test_native_h40_correction_takes_precedence(monkeypatch):
+    routes = {(40, 0): ((40, 8192, 32768, 0, 0),)}
+    monkeypatch.setitem(scan.j._ZX_BY_KEY, "sm_100a", routes)
+    for t in (8192, 16384, 32768):
+        assert scan.schedule((0, t), 40, t) is None
+    assert scan.schedule((0, 1, 8193), 40, 8193) == "chain"
+    assert scan.schedule((0, 65536), 40, 65536) == "intervals"
+    assert scan.schedule((0, 8192), 10, 8192) == "fine"
 
 
 def test_intervals_cover_heads_and_seed_first():

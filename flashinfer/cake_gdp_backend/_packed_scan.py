@@ -47,6 +47,10 @@ def schedule(cu, h, total):
     length = total - d
     if length not in (8192, 16384, 32768) and total != 65536:
         return None
+    # A single slow head can serialize a regular split. Prefer a native
+    # H40 correction route whenever the backend registers one for this batch.
+    if h == 40 and j._zx_match(array("i", cu).tobytes(), 4, h, _ARCH, total):
+        return None
     if h == 10:
         if total == 65536:
             return "per_head"
