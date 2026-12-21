@@ -83,9 +83,26 @@ class Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     epilogue_warpgroups: int = 1
     shared_expert: Sm107SharedExpertConfig | None = None
     combine_dedup: bool = False
+    # Split GenPhase decode between the GPU's two dies (locality domains):
+    # "on" halves every expert's weight rows between the dies' memory,
+    # "expert_half" homes half of the local experts on each die. The backend
+    # places the weights; placement, launch-stream and memory-release rules are
+    # in shims/sm107/cutedsl_megamoe/TUNING.md ("Die-aware decode").
+    die_aware: Literal["off", "on", "expert_half"] = "off"
 
     def __post_init__(self) -> None:
         validate_feature_config(self)
+        if self.die_aware not in ("off", "on", "expert_half"):
+            raise ValueError(f"unknown die_aware {self.die_aware!r}")
+        if self.die_aware != "off" and (
+            self.kernel_variant != "genphase"
+            or self.shared_expert is not None
+            or self.batch_invariant
+        ):
+            raise ValueError(
+                "die_aware requires kernel_variant='genphase', no shared expert "
+                "and batch_invariant=False"
+            )
         if not self.batch_invariant and (
             self.swiglu_alpha is not None or self.swiglu_beta is not None
         ):

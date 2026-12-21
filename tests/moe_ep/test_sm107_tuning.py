@@ -148,6 +148,7 @@ def test_default_sweep_grid_uses_dedup_return_contract(monkeypatch):
         batch_invariant=False,
         combine_dedup=True,
         token_back_mode="reuse_dispatch_warps",
+        die_aware="off",
     )
     selected = generate(*grid.call_args.args, **grid.call_args.kwargs)
     assert selected and all(autotune.is_valid_sm107(c, cfg) for c in selected)
