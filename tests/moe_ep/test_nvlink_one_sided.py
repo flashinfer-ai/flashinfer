@@ -790,20 +790,67 @@ CASES += [
 ]
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param(
-            *case.values,
-            marks=[
-                *case.marks,
-                pytest.mark.gpu_resources(count=case.values[0].ep_size),
-            ],
-            id=case.id,
-        )
-        for case in CASES
-    ],
+# Cake's kernels are built for sm_100/sm_103 only, and the sentinel kernels
+# (moe_alltoall_sentinel.cuh) for sm_100/sm_103/sm_107 only. Marking those cases
+# at collection skips them before any rank is spawned.
+_SENTINEL_SKIP = pytest.mark.skipif(
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability(0) not in ((10, 0), (10, 3), (10, 7)),
+    reason="the sentinel protocol has kernels for sm_100, sm_103 and sm_107 only",
 )
+
+
+def _arch_marks(case: Case) -> list:
+    if case.backend == "cake":
+        return [pytest.mark.arch_blackwell]
+    return [_SENTINEL_SKIP] if case.mode == "sentinel" else []
+
+
+# Each case spawns one process per rank. The regular lane runs every model
+# shape at one token count (the three EP4 shapes together cover 1, 128 and
+# 1024 tokens; the EP8 shapes cost nothing on smaller runners), and drops
+# round sequences and combines that repeat another case's protocol path.
+# --full runs every case.
+_FULL_ONLY_CASES = frozenset(
+    (
+        "model-gpt_oss-ep4-tokens1",
+        "model-gpt_oss-ep4-tokens128",
+        "model-deepseek_v4_flash-ep4-tokens128",
+        "model-deepseek_v4_flash-ep4-tokens1024",
+        "model-deepseek_v41_flash_dspark-ep4-tokens1",
+        "model-deepseek_v41_flash_dspark-ep4-tokens1024",
+        # auto takes the sentinel protocol for every round on sm_10x and the
+        # fence protocol elsewhere: the sentinel and fence graph cases.
+        "round-sequence-ep4-auto-graph",
+        # The round sequences combine BF16 from the workspace.
+        "combine-bf16-workspace",
+    )
+)
+assert _FULL_ONLY_CASES.issubset(case.id for case in CASES)
+
+
+def pytest_generate_tests(metafunc):
+    if metafunc.definition.name != "test_nvlink_one_sided":
+        return
+    full = metafunc.config.getoption("--full")
+    metafunc.parametrize(
+        "case",
+        [
+            pytest.param(
+                *case.values,
+                marks=[
+                    *case.marks,
+                    *_arch_marks(case.values[0]),
+                    pytest.mark.gpu_resources(count=case.values[0].ep_size),
+                ],
+                id=case.id,
+            )
+            for case in CASES
+            if full or case.id not in _FULL_ONLY_CASES
+        ],
+    )
+
+
 def test_nvlink_one_sided(case: Case) -> None:
     _assert_results(case, _run(case))
 

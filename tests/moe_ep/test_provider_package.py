@@ -77,5 +77,5 @@ getattr(provider, "RubinInferenceGenphaseMegaMoE")
 assert all(sys.modules[name] is value for name, value in foreign.items())
 assert not torch.cuda.is_initialized()
 """
-    environment = dict(os.environ, CUDA_VISIBLE_DEVICES="")
+    environment = dict(os.environ, CUDA_VISIBLE_DEVICES="-1")
     subprocess.run([sys.executable, "-c", script], env=environment, check=True)

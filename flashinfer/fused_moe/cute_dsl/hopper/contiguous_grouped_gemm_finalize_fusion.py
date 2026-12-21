@@ -53,7 +53,6 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
     :param acc_dtype: Accumulator dtype (Float32 for bf16 inputs).
     :param tile_shape_mn: CTA tile (M, N). M in {64, 128}; N % 32 == 0,
         N <= 256. tile M must equal ``moe_sort``'s ``tile_tokens_dim``.
-    :param topk: MoE top-k.
     :param use_fused_finalize: True -> atomic scatter-reduce into the
         zero-initialized ``[num_tokens, N_total]`` output; False -> plain
         scatter into ``[num_tokens * topk, N_total]`` (deterministic order,
@@ -131,7 +130,6 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
         self,
         acc_dtype: type[cutlass.Numeric],
         tile_shape_mn: tuple[int, int],
-        topk: int,
         use_fused_finalize: bool = True,
         cluster_shape_mn: tuple[int, int] = (1, 1),
         swizzle_size: int = 1,
@@ -154,7 +152,6 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
                 f"cluster_shape_mn={cluster_shape_mn}"
             )
         self.acc_dtype = acc_dtype
-        self.topk = topk
         self.use_fused_finalize = use_fused_finalize
         self.cluster_shape_mn = cluster_shape_mn
         self.swizzle_size = swizzle_size
@@ -265,7 +262,8 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
         :param b: Expert weights (N, K, E), K-major.
         :param out: (num_tokens, N, 1) zero-initialized (fused) or
             (num_tokens * topk, N, 1) (deterministic), N-major.
-        :param token_final_scales: (num_tokens, topk) Float32 router scales.
+        :param token_final_scales: (num_tokens, topk) Float32 router scales;
+            its runtime extent supplies topk.
         """
         self.a_dtype = a.element_type
         self.b_dtype = b.element_type
@@ -618,6 +616,7 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
             )
             lane = tidx % 32
             rows_per_pass = self.tile_shape_mnk[0] // 32
+            topk = cute.fast_divmod_create_divisor(token_final_scales.shape[1])
 
             while work_tile.is_valid_tile:
                 tile_coord_mnl = work_tile.tile_idx
@@ -635,8 +634,7 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
                         # Padding rows hold garbage (not -1) — clamp
                         # branchlessly, then zero out via validity.
                         safe_idx = cutlass.max(expanded_idx, 0)
-                        token_idx = safe_idx // self.topk
-                        k_slot = safe_idx % self.topk
+                        token_idx, k_slot = divmod(safe_idx, topk)
                         is_valid_row = cutlass.Int32(row_global < mn_limit)
                         gather_tok = token_idx * is_valid_row
                         gather_k = k_slot * is_valid_row
@@ -887,6 +885,7 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
         l: cutlass.Int64,  # noqa: E741
         num_tokens: cutlass.Int64,
         out_rows: cutlass.Int64,
+        topk: cutlass.Int32,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
     ):
@@ -916,7 +915,7 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
         )
         token_final_scales = cute.make_tensor(
             token_final_scales_ptr,
-            layout=cute.make_ordered_layout((num_tokens, self.topk), order=(1, 0)),
+            layout=cute.make_ordered_layout((num_tokens, topk), order=(1, 0)),
         )
         return self(
             a,

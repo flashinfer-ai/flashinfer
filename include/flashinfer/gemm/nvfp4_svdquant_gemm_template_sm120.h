@@ -823,7 +823,9 @@ void run_tactic_impl(RuntimeTacticSm120 const& rt, void* out, void const* A, voi
   st = gemm.initialize(args, gemmWorkspace, stream);
   if (st != cutlass::Status::kSuccess)
     throw std::runtime_error("nvfp4_svdquant_gemm (sm120): initialize failed");
-  st = gemm.run(stream, nullptr, enable_pdl);
+  // No PDL, whatever enable_pdl says: with PDL this GEMM can read *alpha_ptr before the previous
+  // kernel has written it.
+  st = gemm.run(stream, nullptr, /*enablePDL=*/false);
   if (st != cutlass::Status::kSuccess)
     throw std::runtime_error("nvfp4_svdquant_gemm (sm120): run failed");
 }

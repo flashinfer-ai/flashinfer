@@ -156,6 +156,7 @@ def test_search_replay_and_captured_lifetime(
         )
         config = dataclasses.replace(config, candidates=candidates)
     if policy == "capture_failure":
+        from flashinfer.moe_ep.core.tuning_measurement import CaptureUnsupported
         from flashinfer.moe_ep.modes.selection import SplitPlan
 
         forward = SplitPlan.forward
@@ -164,7 +165,7 @@ def test_search_replay_and_captured_lifetime(
             output = forward(plan, tensors)
             # Reject on one rank after recording the complete collective call.
             if torch.cuda.is_current_stream_capturing() and bootstrap.rank == 0:
-                raise RuntimeError("split capture rejected")
+                raise CaptureUnsupported("split capture rejected")
             return output
 
         monkeypatch.setattr(SplitPlan, "forward", reject_capture)
@@ -280,6 +281,7 @@ def test_capture_rejection_blocks_backend_and_outer_replay(
     tmp_path,
 ):
     from flashinfer.autotune_cache import autotune_v2_reload
+    from flashinfer.moe_ep.core.tuning_measurement import CaptureUnsupported
     from flashinfer.moe_ep.modes.selection import SplitPlan
 
     bootstrap = rubin_bootstrap
@@ -308,7 +310,7 @@ def test_capture_rejection_blocks_backend_and_outer_replay(
         def reject_capture(plan, tensors):
             output = forward(plan, tensors)
             if torch.cuda.is_current_stream_capturing() and bootstrap.rank == 0:
-                raise RuntimeError("split capture rejected")
+                raise CaptureUnsupported("split capture rejected")
             return output
 
         monkeypatch.setattr(SplitPlan, "forward", reject_capture)

@@ -101,6 +101,38 @@ assert not torch.cuda.is_initialized()
 
 
 @pytest.mark.cpu_only
+def test_fused_staging_launcher_is_shared_backend_code():
+    # DeepGEMM and Rubin stage through this module, so loading it must not load
+    # the Blackwell CuTe DSL adapter. The adapter's previous path must expose
+    # the same objects, or the two paths would keep separate live-count memos.
+    script = """
+import sys
+import torch
+
+from flashinfer.moe_ep.backends.mega.kernel import quant_stage
+
+adapter = "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification"
+assert adapter not in sys.modules
+from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import pre_unification
+from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+    quant_stage as previous,
+)
+
+for name in previous.__all__:
+    assert getattr(previous, name) is getattr(quant_stage, name), name
+    assert getattr(pre_unification, name) is getattr(quant_stage, name), name
+assert not torch.cuda.is_initialized()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.cpu_only
 def test_blackwell_adapter_module_cli_accepts_help():
     result = subprocess.run(
         [

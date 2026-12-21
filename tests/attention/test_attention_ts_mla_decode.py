@@ -53,6 +53,7 @@ from flashinfer.attention.prims_ts import (
     get_prims_ts_sparse_mla_decode_workspace_size,
 )
 from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.config import (
+    SparseSchedule,
     make_mla_decode_config,
 )
 from flashinfer.attention.prims_ts.variants.mla_decode.kernel.throughput_2cta.kernel import (
@@ -1602,7 +1603,7 @@ def test_attention_ts_sparse_mla_plan_enable_pdl_reaches_the_compiled_kernel(
         # The resolver takes no enable_pdl: PDL does not change the scratch.
         assert "enable_pdl" not in plan_kwargs
         profile = SimpleNamespace(family=family, split_kv=1)
-        return torch.device("cpu"), profile, resolved_spec, {}, 256, 1, None
+        return torch.device("cpu"), profile, resolved_spec, {}, 256, 1, None, None
 
     monkeypatch.setattr(
         mla_decode_module, "resolve_sparse_mla_plan", resolve_sparse_plan
@@ -1788,6 +1789,49 @@ def test_attention_ts_mla_nvfp4_rejects_unsupported_tiles(qk_tile, pv_tile):
             qkv_dtype="e4m3",
             kv_cache_format="nvfp4",
             extra_kv_cache_format="nvfp4",
+        )
+
+
+@pytest.mark.parametrize(
+    "schedule,overrides,match",
+    [
+        # The staged quantized-output tile has no SMEM for extra K/V stages.
+        (dict(kv_stages=5), dict(fuse_output_quant=True), "from_registers"),
+        (dict(quantized_output_from_registers=True), {}, "fused output quant"),
+        (
+            dict(quantized_output_from_registers=True),
+            dict(qkv_dtype="bf16", fuse_output_quant=True),
+            "native FP8 split",
+        ),
+        (dict(k_stages=3), {}, "k_stages"),
+        (dict(kv_stages=5, k_stages=3), dict(rope_dim=64), "k_stages"),
+        (dict(kv_stages=4, k_stages=3), {}, "at least two V stages"),
+        # Grid Z names the Dv panel: persistent tiles, a fused quantized
+        # output, BF16 Q, the D576 tail and N128 PV tiles address whole rows.
+        (dict(dv_panels=2), {}, "Dv panels"),
+        (
+            dict(dv_panels=2),
+            dict(is_persistent=False, fuse_output_quant=True),
+            "Dv panels",
+        ),
+        (dict(dv_panels=2), dict(is_persistent=False, qkv_dtype="bf16"), "Dv panels"),
+        (dict(dv_panels=2), dict(is_persistent=False, rope_dim=64), "Dv panels"),
+        (
+            dict(dv_panels=2),
+            dict(is_persistent=False, mma_pv_tiler_mn=(128, 128)),
+            "Dv panels",
+        ),
+        (dict(dv_panels=4), dict(is_persistent=False), "Dv panels"),
+    ],
+)
+def test_attention_ts_mla_sparse_schedule_rejects_unsupported(
+    schedule, overrides, match
+):
+    """Reject sparse 2CTA schedules the loaders and epilogues cannot run."""
+    kwargs = dict(rope_dim=0, page_size=1, qkv_dtype="e4m3")
+    with pytest.raises(ValueError, match=match):
+        make_mla_decode_config(
+            **{**kwargs, **overrides}, sparse_schedule=SparseSchedule(**schedule)
         )
 
 
@@ -3898,9 +3942,7 @@ def test_attention_ts_mla_replanned_sizes(heads, dtype, packed_query):
 @pytest.mark.parametrize("batch,sq,kv", ((2, 3, 641), (1, 5, 769)))
 def test_attention_ts_mla_packed_query_allocation_boundary(batch, sq, kv):
     """Packed query TMA must stay within the caller's physical allocation."""
-    from tests.attention.test_attention_ts_q_token_kv_block_sparse_metadata import (
-        _query_at_unmapped_boundary,
-    )
+    from tests.attention.test_helpers.test_helpers import tensor_at_unmapped_boundary
 
     case = _make_mla_case(
         batch_size=batch,
@@ -3911,7 +3953,7 @@ def test_attention_ts_mla_packed_query_allocation_boundary(batch, sq, kv):
         seed=90400 + batch + kv,
     )
     case, offsets = _pack_mla_case(case, (sq,) * batch)
-    with _query_at_unmapped_boundary(case.query.shape, case.query.dtype) as query:
+    with tensor_at_unmapped_boundary(case.query.shape, case.query.dtype) as query:
         query.copy_(case.query)
         case = replace(case, query=query)
         wrapper = _plan_case(case, qo_indptr=offsets, max_q_len=sq)

@@ -125,6 +125,8 @@ GROUPED_K_BLOCKS = 8
 K_BLOCKS_OF: Dict[str, Dict[str, Optional[int]]] = {
     "grouped": {"bf16": GROUPED_K_BLOCKS, "e4m3": None},
     "swapped": {"bf16": GROUPED_K_BLOCKS, "e4m3": GROUPED_K_BLOCKS},
+    # the W4A16 swapped body's long stage (its narrow token tiles: 4.25-bit weights make a short k-step's TMA payload small)
+    "swapped_k256": {"bf16": 2 * GROUPED_K_BLOCKS},
     "gather": {"bf16": None},
 }
 #: The two packings of the block-scaled bodies' A rows.

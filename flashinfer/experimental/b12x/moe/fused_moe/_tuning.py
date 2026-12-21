@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from b12x._lib.quant.block_codec import BLOCK_CODECS, block_codec
+from b12x._lib.prq_codec import PRQ_ROWS_GROUPS, split_p1_rows_scale_format
 
 from dataclasses import dataclass, replace
 
@@ -50,9 +51,15 @@ class MoeDecodeQuery:
     controls: FrozenMapping
     shared_input_scales: bool = False
     nvfp4_inline_scales: bool = False
+    # PRQ A4 prefill with W2-s block scales (PackedSource(prq_w2s=True)).
+    prq_w2s: bool = False
+    # PRQ A4 prefill with static activation scales (PackedSource(prq_static_input=True)).
+    prq_static_input: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return {
+            "prq_w2s": self.prq_w2s,
+            "prq_static_input": self.prq_static_input,
             "activation": self.activation,
             "apply_router_weight_on_input": self.apply_router_weight_on_input,
             "collect_activation_amax": self.collect_activation_amax,
@@ -207,9 +214,12 @@ def _validate_block_moe_launch(query, config):
         config.w4a16_block_size_m,
         config.w4a16_pipeline_stages,
     )
-    if all(value is None for value in knobs):
-        return
-    if config.backend != "w4a16" or query.source_format not in BLOCK_CODECS:
+    if all(value is None for value in knobs) or (
+        getattr(query, "quant_mode", None) == "nvfp4"
+        and prq2_a4_fused_selected(query, config)
+    ):
+        return  # the fused PRQ2 A4 loop validates its own knobs (_validate_prq2_a4_fused)
+    if config.backend != "w4a16" or query.source_format not in (*BLOCK_CODECS, "prq2"):
         raise ValueError("W4A16 tile tuning requires a block-codec W4A16 query")
     if any(value is None for value in knobs):
         raise ValueError(
@@ -237,9 +247,34 @@ def _validate_block_moe_launch(query, config):
     from b12x.moe._shared.kernels.w4a16.kernel import (
         _candidate_tile_fits,
         _DEFAULT_MAX_SHARED_MEM,
+        _prq3_ring_max_lag,
     )
+    from b12x._lib.prq_codec import P3, p2_row_planes_max_stages
 
-    fc1_n = query.intermediate_size * (2 if query.activation == "silu" else 1)
+    from b12x.moe._shared.kernels.activations import is_gated_moe_activation
+
+    fc1_n = query.intermediate_size * (
+        2 if is_gated_moe_activation(query.activation) else 1
+    )
+    scale_format, p3 = _w4a16_tile_scale_format(query.w4a16_scale_format)
+    if p3:
+        for tile_k in (tiles[0], tiles[2]):
+            if tile_k not in (64, 128) or stages - 1 > _prq3_ring_max_lag(
+                P3.seed_bytes(tile_k) // 8
+            ):
+                raise ValueError(
+                    "P3 W4A16 needs K64/K128 tiles within the seed-window stage limit"
+                )
+    if str(query.w4a16_scale_format).startswith("prq2_r"):  # P2 row planes
+        for k, tile_k in (
+            (query.hidden_size, tiles[0]),
+            (query.intermediate_size, tiles[2]),
+        ):
+            if stages > p2_row_planes_max_stages(tile_k, k):
+                raise ValueError(
+                    "P2 row planes allow at most 128*4/tile_k + 1 pipeline stages "
+                    "(128*4/tile_k with an odd K/64 count)"
+                )
     for n, k, tile_k, tile_n in (
         (fc1_n, query.hidden_size, *tiles[:2]),
         (query.hidden_size, query.intermediate_size, *tiles[2:]),
@@ -252,6 +287,7 @@ def _validate_block_moe_launch(query, config):
             tile_k=tile_k,
             cta_threads=tile_n * tile_k // 64,
             max_shared_mem=_DEFAULT_MAX_SHARED_MEM - 512,
+            scale_format=scale_format,
             weight_layout=query.source_format,
             uses_m_block_8=block == 8,
             pipeline_stages=stages,
@@ -259,6 +295,17 @@ def _validate_block_moe_launch(query, config):
             raise ValueError(
                 "W4A16 tile/pipeline exceeds geometry or shared-memory limits"
             )
+
+
+def _w4a16_tile_scale_format(scale_format: str | None) -> tuple[str, bool]:
+    """Scale format whose tile rules apply to an explicit W4A16 tile/pipeline
+    choice, and whether it is P3. P1/P3 row planes (prq1_/prq3_r128) use
+    the prq2_r128 rules, as compile_w4a16_fused_moe maps them; P3 adds
+    its own seed-window stage limit (_prq3_ring_max_lag)."""
+    scale_format = split_p1_rows_scale_format(scale_format or "e4m3_k16")[1]
+    if scale_format.startswith(("prq1_", "prq3_")):
+        return "prq2_" + scale_format[5:], scale_format.startswith("prq3_")
+    return scale_format, False
 
 
 def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> None:
@@ -331,6 +378,198 @@ def _repacked_w4a8_decode_query(query):
     )
 
 
+# Staged prefill accepts 1 to 131072 tokens. The compiled program does not depend on
+# M, so a staged capacity plan (for example M4096) also runs its short inputs.
+_PRQ2_STAGED_PREFILL_MAX_TOKENS = 131072
+
+
+def _prq2_staged_prefill_tokens(num_tokens) -> bool:
+    return 1 <= int(num_tokens) <= _PRQ2_STAGED_PREFILL_MAX_TOKENS
+
+
+def _prq2_staged_prefill_geometry(
+    num_experts, hidden_size, intermediate_size, top_k
+) -> bool:
+    """True for a Nemotron-H MoE geometry that the staged ReLU2 prefill admits."""
+    return (
+        int(hidden_size) == 1024
+        and (int(num_experts), int(intermediate_size), int(top_k))
+        in _PRQ2_STAGED_PREFILL_SHAPES
+    )
+
+
+# Explicit staged-prefill shapes (num_experts, intermediate, top_k) of Nemotron-H
+# MoE layers with a 1024-wide MoE latent: one list at top-k 9, one at top-k 22,
+# and the E512/I2688 top-22 shape (512, 2688) plus its I-padded (512, 2816) form
+# (I % 256 == 0, the layout of the paired IQ2 checkpoint). Each entry is qualified
+# at its own top-k: the staged phases take top-k as a launch argument, but the
+# fixed-order route sum (W4A16TopKSumKernel) unrolls it.
+_PRQ2_STAGED_PREFILL_SHAPES = frozenset(
+    {
+        (e, i, 22)
+        for e, i in (
+            (256, 1280),
+            (256, 1536),
+            (256, 2048),
+            (256, 2304),
+            (256, 2560),
+            (320, 2048),
+            (320, 2304),
+            (320, 2560),
+            (384, 2048),
+            (384, 2304),
+            (384, 2560),
+            (448, 2304),
+            (448, 2560),
+            (512, 2304),
+            (512, 2560),
+            (512, 2688),  # the E512/I2688 top-22 shape
+            (512, 2816),  # E512/I2688 with I padded to a multiple of 256
+        )
+    }
+    | {
+        (e, i, 9)
+        for e, i in (
+            (240, 1536),
+            (240, 2048),
+            (240, 2304),
+            (304, 2048),
+            (304, 2304),
+            (304, 2560),
+            (368, 2048),
+            (368, 2304),
+            (368, 2560),
+            (432, 2304),
+            (432, 2560),
+            (496, 2560),
+        )
+    }
+)
+_PRQ2_STAGED_PREFILL_TOP_K = frozenset(k for _, _, k in _PRQ2_STAGED_PREFILL_SHAPES)
+
+
+# Gated (SwiGLU, GeGLU) staged shapes (experts, hidden, intermediate, top-k) that
+# admit the fixed-order route sum: Gemma 4 26B-A4B (I 704 padded to 768),
+# an E512/I640 model, an E384/I2304 model. The atomic route sum has no shape list.
+_PRQ2_GATED_STAGED_SHAPES = frozenset(
+    {
+        (128, 2816, 768, 8),
+        # Gemma 4 at the true I 704 with G64.
+        (128, 2816, 704, 8),
+        (512, 2560, 640, 10),
+        (384, 5120, 2304, 6),
+    }
+)
+
+
+# PRQ2 A4 prefill at the gated staged shapes runs the staged phases by default
+# from this many tokens (deterministic output only, as the shapes admit).
+_PRQ2_GATED_STAGED_MIN_TOKENS = 8
+
+
+def prq2_a4_fused_selected(query, config) -> bool:
+    """PRQ2 A4 in the fused W4A16 loop: backend "w4a16" on an NVFP4 PRQ2 query
+    (the W4A16 kernel with NVFP4 activations, kernel.py prq2_a4)."""
+    return bool(
+        config.backend == "w4a16"
+        and query.source_format == "prq2"
+        and query.quant_mode == "nvfp4"
+    )
+
+
+# Largest token capacity of the fused PRQ2 A4 loop: the workspace planners size
+# its FC1 scratch (NVFP4 input rows) for at most this many tokens.
+_PRQ2_A4_FUSED_MAX_TOKENS = 1024
+
+
+def _validate_prq2_a4_fused(query, config) -> None:
+    if int(query.num_tokens) > _PRQ2_A4_FUSED_MAX_TOKENS:
+        raise ValueError(
+            f"fused PRQ2 A4 supports at most {_PRQ2_A4_FUSED_MAX_TOKENS} tokens, "
+            f"got {int(query.num_tokens)}"
+        )
+    if not (
+        config.w4a16_route_mode == "packed"
+        and config.w4a16_tile_config is None
+        and config.w4a16_pipeline_stages is None
+        and config.w4a16_block_size_m in (None, 8, 16)
+        and query.activation in {"relu2", "silu", "gelu_tanh"}
+        and query.swiglu_limit is None
+        and query.w4a16_scale_format in PRQ_ROWS_GROUPS
+        and query.io_dtype == "bfloat16"
+        and not query.apply_router_weight_on_input
+        and not query.collect_activation_amax
+    ):
+        raise ValueError(
+            "fused PRQ2 A4 needs packed routes, the default tile, M8 or M16 route blocks, "
+            "ReLU2, plain SiLU or GELU-tanh, BF16 inputs, PRQ row planes, "
+            "and no router-weight input scaling or activation amax"
+        )
+
+
+# The micro kernel requires G128 scales in the second projection.
+_PRQ_K64_SCALE_FORMATS = tuple(f for f in PRQ_ROWS_GROUPS if not f.endswith("_r128"))
+
+
+def _prq_staged_only_format(query) -> bool:
+    """Only P2 with G128 can run A4 outside the fused or staged kernels."""
+    fmt = query.w4a16_scale_format
+    return fmt in PRQ_ROWS_GROUPS and fmt != "prq2_r128"
+
+
+def _prq_staged_phases_selected(query) -> bool:
+    """The default policy (_default_config) runs this NVFP4 query in the staged
+    phases: a staged default that the materialization rules and controls admit."""
+    if not (_prq2_gated_staged_default(query) or _prq1_relu2_staged_default(query)):
+        return False
+    staged = MoeDecodeConfig(
+        backend="dynamic",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=128,
+        dynamic_route_mode="grouped",
+        nvfp4_materialize_intermediate=True,
+        nvfp4_share_input=bool(query.shared_input_scales),
+    )
+    return bool(
+        _nvfp4_materialization_eligible(query, staged)
+        and query.controls.get("dynamic_nvfp4_materialized") is not False
+    )
+
+
+def _prq2_gated_staged_default(query) -> bool:
+    return bool(
+        _nvfp4_query(query)
+        and query.source_format == "prq2"
+        and query.activation in {"silu", "gelu_tanh"}
+        and query.deterministic_output
+        and query.shared_input_scales
+        and query.io_dtype == "bfloat16"
+        and query.num_tokens >= _PRQ2_GATED_STAGED_MIN_TOKENS
+        and (query.num_experts, query.hidden_size, query.intermediate_size, query.top_k)
+        in _PRQ2_GATED_STAGED_SHAPES
+        and query.controls.get("dynamic_tile_mn") is None
+    )
+
+
+def _prq1_relu2_staged_default(query) -> bool:
+    """Select staged ReLU2 prefill for formats without an unstaged dynamic kernel."""
+    return bool(
+        _nvfp4_query(query)
+        and query.source_format == "prq2"
+        and (_prq_staged_only_format(query) or getattr(query, "prq_w2s", False))
+        and query.activation == "relu2"
+        and query.deterministic_output
+        and query.shared_input_scales
+        and query.io_dtype == "bfloat16"
+        and _prq2_staged_prefill_tokens(int(query.num_tokens))
+        and _prq2_staged_prefill_geometry(
+            query.num_experts, query.hidden_size, query.intermediate_size, query.top_k
+        )
+        and query.controls.get("dynamic_tile_mn") is None
+    )
+
+
 def _nvfp4_materialization_eligible(query, config):
     tile = query.controls.get("dynamic_tile_mn")
     return bool(
@@ -338,10 +577,56 @@ def _nvfp4_materialization_eligible(query, config):
         and config.backend == "dynamic"
         and config.dynamic_tile_m == 128
         and (tile is None or tuple(tile) == (128, 128))
-        and query.activation == "silu"
-        and not query.deterministic_output
+        and (
+            (
+                query.activation in {"silu", "gelu_tanh"}
+                # The gated PRQ2 phase 1 reads aligned row windows with two seed
+                # slots, which needs an even hidden / 128 (set_prq2_k_parity).
+                and (
+                    query.source_format != "prq2" or (query.hidden_size // 128) % 2 == 0
+                )
+                and (
+                    not query.deterministic_output
+                    or (
+                        config.nvfp4_materialize_intermediate
+                        and query.source_format in {"prq2", "modelopt_nvfp4"}
+                        and (
+                            query.num_experts,
+                            query.hidden_size,
+                            query.intermediate_size,
+                            query.top_k,
+                        )
+                        in _PRQ2_GATED_STAGED_SHAPES
+                    )
+                )
+            )
+            or (
+                config.nvfp4_materialize_intermediate
+                and query.activation == "relu2"
+                and query.deterministic_output
+                and query.source_format in {"prq2", "modelopt_nvfp4"}
+                and query.io_dtype == "bfloat16"
+                and _prq2_staged_prefill_tokens(query.num_tokens)
+                and _prq2_staged_prefill_geometry(
+                    query.num_experts,
+                    query.hidden_size,
+                    query.intermediate_size,
+                    query.top_k,
+                )
+                and config.dynamic_route_mode in {None, "grouped"}
+                and config.route_planner == "internal"
+            )
+        )
         and query.hidden_size % 128 == 0
-        and query.intermediate_size % 128 == 0
+        and (
+            query.intermediate_size % 128 == 0
+            # PRQ2 FC2 G64: the staged phases read the I % 128 == 64 tail.
+            or (
+                query.source_format == "prq2"
+                and query.w4a16_scale_format in _PRQ_K64_SCALE_FORMATS
+                and query.intermediate_size % 64 == 0
+            )
+        )
         and query.controls.get("dynamic_work_source", "materialized_queue")
         != "ready_queue"
         and not query.controls.get("dynamic_down_scale", False)
@@ -351,24 +636,194 @@ def _nvfp4_materialization_eligible(query, config):
     )
 
 
+# top-9 Nemotron-H M1 shapes (num_experts, intermediate) of the balanced packed micro kernel
+# and the explicit ReLU2 direct route. This is the only copy of the list.
+_PRQ2_M1_DIRECT_SHAPES = frozenset(
+    {
+        (368, 2048),
+        (304, 2048),
+        (432, 2560),
+        (240, 2048),
+        (368, 2304),
+        (304, 2304),
+        (240, 2304),
+        (240, 1536),
+        (432, 2304),
+        (368, 2560),
+        (496, 2560),
+        (304, 2560),
+    }
+)
+
+
+# Other M1 geometries (hidden, top-k, experts, intermediate) of the packed micro
+# kernel only (not the direct route): the E512/I2688 top-22 shape.
+_PRQ2_M1_PACKED_EXTRA_SHAPES = frozenset({(1024, 22, 512, 2688)})
+
+
+def _prq2_m1_packed_geometry(
+    m, hidden_size, top_k, num_experts, intermediate_size
+) -> bool:
+    """True for an M1 geometry of the packed micro kernel: top-9 Nemotron-H (also the
+    direct route) and _PRQ2_M1_PACKED_EXTRA_SHAPES."""
+    if int(m) != 1:
+        return False
+    shape = (int(hidden_size), int(top_k), int(num_experts), int(intermediate_size))
+    return (shape[:2] == (1024, 9) and shape[2:] in _PRQ2_M1_DIRECT_SHAPES) or (
+        shape in _PRQ2_M1_PACKED_EXTRA_SHAPES
+    )
+
+
+def _validate_relu2_direct_scope(query, config):
+    """Limit explicit ReLU2 direct routing across both public planning APIs."""
+    if (
+        config.backend == "dynamic"
+        and config.dynamic_route_mode == "direct"
+        and query.activation == "relu2"
+        and not (
+            query.quant_mode == "nvfp4"
+            and query.source_format in {"prq2", "modelopt_nvfp4"}
+            and query.io_dtype == "bfloat16"
+            and query.routed_rows == 9
+            and _prq2_m1_packed_geometry(
+                query.num_tokens,
+                query.hidden_size,
+                query.top_k,
+                query.num_experts,
+                query.intermediate_size,
+            )
+            and not query.deterministic_output
+        )
+    ):
+        raise ValueError(
+            "ReLU2 direct routing requires a supported M1 geometry (PRQ2 or expanded NVFP4)"
+        )
+
+
+def _w2s_backend_ok(query, config) -> bool:
+    """The staged phases, the unstaged dynamic tile and the fused A4 loop map the
+    block scales through T_G; the micro kernel would read |g| with the W2-s globals.
+    The unstaged dynamic tile decodes only P2 with G128."""
+    # getattr: validation also takes partial queries (SimpleNamespace) without W2-s.
+    if not (getattr(query, "prq_w2s", False) and query.quant_mode == "nvfp4"):
+        return True
+    if config.backend == "w4a16":
+        return True
+    return config.backend == "dynamic" and bool(
+        config.nvfp4_materialize_intermediate or query.w4a16_scale_format == "prq2_r128"
+    )
+
+
+def _validate_w2s_backend(query, config) -> None:
+    if (
+        getattr(query, "prq_w2s", False)
+        and query.quant_mode == "nvfp4"
+        and (query.apply_router_weight_on_input or query.collect_activation_amax)
+    ):
+        raise ValueError(
+            "PRQ W2-s A4 supports neither input router weights nor activation-amax "
+            "collection (NVFP4 MoE runs neither)"
+        )
+    if not _w2s_backend_ok(query, config):
+        if config.backend == "dynamic":
+            raise ValueError(
+                "PRQ W2-s A4 unstaged dynamic execution needs P2 with G128, "
+                f"not scale format {query.w4a16_scale_format!r}; use the "
+                "staged phases or the fused W4A16 loop"
+            )
+        raise ValueError(
+            "PRQ W2-s A4 runs in the dynamic (staged or unstaged) kernels or the "
+            f"fused W4A16 loop, not backend {config.backend!r}"
+        )
+
+
 def validate_moe_decode_config(
     query: MoeDecodeQuery,
     config: MoeDecodeConfig,
     _device: DeviceIdentity | None,
 ) -> None:
     """Reject a decode config the query's recipe cannot execute."""
+    _validate_relu2_direct_scope(query, config)
     _validate_block_moe_launch(query, config)
+    if query.source_format == "prq2":
+        # Row planes (A4, and A16 on the A4 planes) take I % 64; the A16
+        # paired planes keep I % 128.
+        rows = query.w4a16_scale_format in PRQ_ROWS_GROUPS
+        if (
+            query.quant_mode not in {"w4a16", "nvfp4"}
+            or query.io_dtype != "bfloat16"
+            or query.activation not in {"relu2", "silu", "gelu_tanh"}
+            or query.hidden_size % 128
+            or query.intermediate_size % (64 if rows else 128)
+        ):
+            raise ValueError(
+                "PRQ2 requires BF16 A16/A4, ReLU², SiLU or GELU-tanh, "
+                "and H/I divisible by 128 (row planes: I by 64)"
+            )
+        if (
+            query.quant_mode == "nvfp4"
+            and config.backend == "w4a16"
+            and query.controls.get("dynamic_down_scale", False)
+        ):
+            raise ValueError(
+                "PRQ2 A4 in the fused W4A16 loop quantizes the FC2 input with one "
+                "global scale: unset B12X_ENABLE_DYNAMIC_DOWN_SCALE"
+            )
+        if (
+            query.quant_mode == "nvfp4"
+            and getattr(query, "prq_static_input", False)
+            and query.controls.get("dynamic_down_scale", False)
+        ):
+            # The dynamic down scale replaces the FC2 input multiplier per tile.
+            raise ValueError(
+                "PRQ2 A4 with static activation scales quantizes the FC2 input with "
+                "its static multiplier: unset B12X_ENABLE_DYNAMIC_DOWN_SCALE"
+            )
+        _validate_w2s_backend(query, config)
+        if (
+            query.w4a16_scale_format in _PRQ_K64_SCALE_FORMATS
+            and query.quant_mode == "nvfp4"
+            and config.backend not in ("w4a16", "dynamic")
+        ):
+            # The micro kernel reads G128 FC2 scales.
+            raise ValueError(
+                f"PRQ A4 with {query.w4a16_scale_format} requires the fused W4A16 "
+                f"loop or a compatible dynamic kernel, got {config.backend}"
+            )
+        if query.quant_mode == "nvfp4" and _prq_staged_only_format(query):
+            if config.backend == "micro" or (
+                config.backend == "dynamic"
+                and not config.nvfp4_materialize_intermediate
+            ):
+                staged = (
+                    "deterministic_output=True and the staged prefill shapes"
+                    if query.activation == "relu2"
+                    else "dynamic M128 tiles with shared input scales "
+                    "(deterministic output: the gated staged shapes)"
+                )
+                raise ValueError(
+                    f"PRQ A4 with {query.w4a16_scale_format} runs in the fused W4A16 "
+                    f"loop (N <= {_PRQ2_A4_FUSED_MAX_TOKENS}) or the staged phases "
+                    f"({staged}), not the {config.backend} kernel"
+                )
+        if config.w4a16_route_mode == "direct":
+            from ._impl import _w4a16_direct_routing_supported
+
+            if not _w4a16_direct_routing_supported(query):
+                raise ValueError("PRQ2 direct routing is unsupported for this query")
     if query.source_format in BLOCK_CODECS:
         if query.quant_mode != "w4a16" or query.io_dtype != "bfloat16":
             raise ValueError("IQ2_XS requires BF16 W4A16 execution")
         if (
-            query.activation not in {"silu", "relu2"}
+            query.activation not in {"silu", "relu2", "gelu_tanh"}
             or query.hidden_size
             % max(128, block_codec(query.source_format).block_weights)
             or query.intermediate_size
             % max(128, block_codec(query.source_format).block_weights)
         ):
-            raise ValueError("IQ2_XS requires aligned SiLU or ReLU² geometry")
+            raise ValueError(
+                "IQ2_XS requires aligned SiLU, ReLU², or GELU-tanh geometry"
+            )
         if config.w4a16_route_mode == "direct":
             from ._impl import _w4a16_direct_routing_supported
 
@@ -428,7 +883,7 @@ def validate_moe_decode_config(
         query, config
     ):
         raise ValueError(
-            "NVFP4 split materialization requires shared input and the nondeterministic SiLU M128 contract"
+            "NVFP4 split materialization requires shared-input SiLU M128 or the explicit staged ReLU2 prefill scope"
         )
     if config.nvfp4_inline_scales and not _nvfp4_inline_eligible(query, config):
         raise ValueError(
@@ -458,6 +913,8 @@ def validate_moe_decode_config(
                 raise ValueError(
                     "W4A16 direct routing does not support this concrete query"
                 )
+    elif prq2_a4_fused_selected(query, config):
+        _validate_prq2_a4_fused(query, config)
     else:
         if config.backend == "w4a16":
             raise ValueError("the W4A16 backend requires quant_mode='w4a16'")
@@ -560,6 +1017,42 @@ def _default_config(
             )
         query = replace(query, quant_mode=non_a16[0])
     config = _heuristic_moe_decode_config(query, device)
+    if (
+        _prq2_gated_staged_default(query) or _prq1_relu2_staged_default(query)
+    ) and not prq2_a4_fused_selected(query, config):
+        config = replace(
+            config,
+            backend="dynamic",
+            dynamic_tile_m=128,
+            dynamic_route_mode="grouped",
+            nvfp4_materialize_intermediate=True,
+        )
+    elif (
+        query.source_format == "prq2"
+        and query.quant_mode == "nvfp4"
+        and _prq_staged_only_format(query)
+        and not prq2_a4_fused_selected(query, config)
+        and query.deterministic_output is not None
+        and query.controls.get("dynamic_nvfp4_materialized") is not False
+        and not query.apply_router_weight_on_input
+        and not query.collect_activation_amax
+    ):
+        # Above the fused loop's token limit only the staged phases decode these
+        # formats: take staged M128 where it is eligible.
+        staged = replace(
+            config,
+            backend="dynamic",
+            dynamic_tile_m=128,
+            dynamic_route_mode="grouped",
+            w4a16_route_mode=None,
+            w4a16_tile_config=None,
+            w4a16_block_size_m=None,
+            w4a16_pipeline_stages=None,
+            nvfp4_share_input=bool(query.shared_input_scales),
+            nvfp4_materialize_intermediate=True,
+        )
+        if _nvfp4_materialization_eligible(query, staged):
+            config = staged
     config = replace(
         config,
         nvfp4_share_input=bool(
@@ -575,6 +1068,53 @@ def _default_config(
             and query.controls.get("dynamic_nvfp4_materialized") is not False
         ),
     )
+    if not _w2s_backend_ok(query, config):
+        # W2-s without the staged default (e.g. non-deterministic routing): take
+        # the staged phases where they are eligible, else the fused A4 loop where
+        # it is valid, else the unstaged dynamic tile (P2 G128); otherwise
+        # validation rejects the plan.
+        staged = replace(
+            config,
+            backend="dynamic",
+            dynamic_tile_m=128,
+            dynamic_route_mode="grouped",
+            w4a16_route_mode=None,
+            w4a16_tile_config=None,
+            w4a16_block_size_m=None,
+            w4a16_pipeline_stages=None,
+            nvfp4_share_input=bool(query.shared_input_scales),
+            nvfp4_materialize_intermediate=True,
+        )
+        unstaged = replace(
+            staged, nvfp4_share_input=False, nvfp4_materialize_intermediate=False
+        )
+        fused = replace(
+            config,
+            backend="w4a16",
+            w4a16_route_mode="packed",
+            max_active_clusters=None,
+            dynamic_tile_m=None,
+            dynamic_route_mode=None,
+            nvfp4_share_input=False,
+            nvfp4_materialize_intermediate=False,
+        )
+        if (
+            # The staged phases need a resolved determinism (tensor plans pass
+            # None and resolve it later) and honour the materialization opt-out.
+            query.deterministic_output is not None
+            and query.controls.get("dynamic_nvfp4_materialized") is not False
+            and _nvfp4_materialization_eligible(query, staged)
+        ):
+            config = staged
+        else:
+            try:
+                if query.controls.get("dynamic_down_scale", False):
+                    raise ValueError("the fused A4 loop has one FC2 input scale")
+                _validate_prq2_a4_fused(query, fused)
+                config = fused
+            except ValueError:
+                if _w2s_backend_ok(query, unstaged):
+                    config = unstaged
     return replace(config, nvfp4_inline_scales=_nvfp4_inline_eligible(query, config))
 
 
@@ -654,6 +1194,15 @@ def _materialize_tuning(query, device, choice):
 def _tuning_parameters(query, device):
     if device is None or device.sm_count <= 0:
         raise ValueError("MoE launch tuning requires the device SM count")
+    if query.source_format == "prq2":
+        # The heuristic picks M8 or M16 route blocks for the fused A4 loop;
+        # autotuning must be able to evaluate both.
+        blocks = (
+            (query.w4a16_block_size_m,)
+            if query.w4a16_block_size_m is not None
+            else (None, 16)  # None is the heuristic (M8 or M16); 16 forces M16
+        )
+        return {"max_active_clusters": (None,), "w4a16_block_size_m": blocks}
     if query.source_format in BLOCK_CODECS:
         from itertools import product
 
@@ -821,7 +1370,9 @@ FC2_TUNING = replace(FC2_TUNING, validate_query=_validate_fc2_query)
 
 TUNING = TuningContract(
     component_id="moe.decode",
-    query_schema_version=21,
+    # 22: PRQ queries and the PRQ2 candidate rules; 23: the PRQ format names
+    # (prq_w2s, prq_static_input) and the gated staged default above 1024 tokens.
+    query_schema_version=23,
     config_schema_version=9,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
@@ -831,7 +1382,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=23,
+    candidate_contract_version=25,
     knobs=(
         # Enumeration order prefers A16 at equal measured latency on every rank.
         Knob(

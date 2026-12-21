@@ -1207,3 +1207,72 @@ def test_ep2_soak() -> None:
             pending.clear()
             dist.barrier()
     dist.barrier()
+
+
+def test_ready_publication_across_warp_boundary():
+    """Exercise the real publisher using independent peer workspaces on one GPU."""
+    import pytest
+
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("requires Hopper")
+    import cutlass
+    import cutlass.cute as cute
+    import cuda.bindings.driver as cuda
+    from cutlass.cute.typing import AddressSpace
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.comm.sym_buffer import (
+        SymBufferHost,
+    )
+    from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.push_token_comm import (
+        HopperFp8PushTokenComm,
+    )
+
+    class PublishReady:
+        @cute.jit
+        def __call__(self, local, shared, peers, stream):
+            self.kernel(local, shared, peers.make_device_obj()).launch(
+                grid=(1, 1, 1), block=(32, 1, 1), stream=stream
+            )
+
+        @cute.kernel
+        def kernel(self, local, shared, peers):
+            self.comm._publish_shared_ready_once(
+                local, shared, peers, cute.arch.lane_idx(), "token_data_ready"
+            )
+
+    for world in (32, 33, 64):
+        publisher = PublishReady()
+        publisher.comm = HopperFp8PushTokenComm(
+            world_size=world,
+            num_experts_per_rank=1,
+            num_topk=1,
+            max_tokens_per_rank=1,
+            hidden=128,
+            token_padding_block=32,
+            sf_padding_block=128,
+        )
+        local_bytes, shared_bytes = publisher.comm.get_workspace_sizes()
+        stride = (shared_bytes + 127) // 128 * 128
+        local = torch.zeros(local_bytes, device="cuda", dtype=torch.uint8)
+        shared = torch.zeros((world, stride), device="cuda", dtype=torch.uint8)
+        peers = SymBufferHost(
+            base_addr=shared.data_ptr(),
+            offsets=tuple(i * stride for i in range(world)),
+            rank_idx=0,
+            num_max_ranks=world,
+        )
+        args = (
+            cute.runtime.make_ptr(
+                cutlass.Uint8, local.data_ptr(), AddressSpace.gmem, assumed_align=128
+            ),
+            cute.runtime.make_ptr(
+                cutlass.Uint8, shared.data_ptr(), AddressSpace.gmem, assumed_align=128
+            ),
+            peers,
+            cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        )
+        cute.compile(publisher, *args)(*args)
+        offset = publisher.comm.region_view("token_data_ready", shared=True)[0]
+        counters = shared[:, offset : offset + 4].contiguous().view(torch.int32)
+        assert torch.all(counters == 1).item(), (
+            f"missing or duplicate publication at EP{world}"
+        )

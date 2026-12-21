@@ -177,8 +177,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
     },
-    "cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9": {
-        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9_kernel.cu",
+    "cake_trtllm_mla_blackwell_e4dd118274f4ce587592": {
+        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_e4dd118274f4ce587592_kernel.cu",
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
     },
@@ -197,8 +197,8 @@ MODULES: dict[str, dict[str, Any]] = {
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
     },
-    "cake_trtllm_mla_blackwell_fc05888047d534767968": {
-        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_fc05888047d534767968_kernel.cu",
+    "cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6": {
+        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6_kernel.cu",
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
     },
@@ -206,6 +206,21 @@ MODULES: dict[str, dict[str, Any]] = {
         "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835_kernel.cu",
         "compile_flags": ["--use_fast_math"],
         "arches": ["sm_100a", "sm_103a"],
+    },
+    "cake_trtllm_mla_blackwell_6e23f45712d6d04944bf": {
+        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_6e23f45712d6d04944bf_kernel.cu",
+        "compile_flags": ["--use_fast_math"],
+        "arches": ["sm_100a", "sm_103a"],
+    },
+    "cake_trtllm_mla_blackwell_45e12c35798e9b7a4667": {
+        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_45e12c35798e9b7a4667_kernel.cu",
+        "compile_flags": ["--use_fast_math"],
+        "arches": ["sm_100a"],
+    },
+    "cake_trtllm_mla_blackwell_1c0e061f357797219b65": {
+        "device": "cake_trtllm_mla_blackwell/cake_trtllm_mla_blackwell_1c0e061f357797219b65_kernel.cu",
+        "compile_flags": ["--use_fast_math"],
+        "arches": ["sm_103a"],
     },
 }
 FAMILIES: dict[str, dict[str, Any]] = {
@@ -294,13 +309,19 @@ FAMILIES: dict[str, dict[str, Any]] = {
             "-DCAKE_VARIANT_NS_0=variant_cake_trtllm_mla_blackwell_88179fe5ff3ecd4952de_sm_103a_24d3bb8e20ac",
             "-DCAKE_VARIANT_NS_1=variant_cake_trtllm_mla_blackwell_4de3d4bf2f8c5467bf29_sm_103a_475cfbbf5b57",
             "-DCAKE_VARIANT_NS_2=variant_cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835_sm_103a_475cfbbf5b57",
+            "-DCAKE_VARIANT_NS_3=variant_cake_trtllm_mla_blackwell_6e23f45712d6d04944bf_sm_103a_475cfbbf5b57",
+            "-DCAKE_VARIANT_NS_4=variant_cake_trtllm_mla_blackwell_1c0e061f357797219b65_sm_103a_24d3bb8e20ac",
             "-DCAKE_PROGRAM_KERNEL_1=kernel_cake_trtllm_mla_blackwell_af1a9fc22424703e2072",
+            "-DCAKE_PROGRAM_KERNEL_4=kernel_cake_trtllm_mla_blackwell_1c0e061f357797219b65",
             "-DCAKE_FP8_HEAD_REDUCE_MAX_ROWS=2",
+            "-DCAKE_FP8_PERSISTENT_MIN_ROWS=76",
         ],
         "dependencies": [
             "cake_trtllm_mla_blackwell_af1a9fc22424703e2072",
             "cake_trtllm_mla_blackwell_4de3d4bf2f8c5467bf29",
             "cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835",
+            "cake_trtllm_mla_blackwell_6e23f45712d6d04944bf",
+            "cake_trtllm_mla_blackwell_1c0e061f357797219b65",
         ],
         "compile_flags": ["-std=c++17"],
         "domain": "mla_fp8_page64_pdl",
@@ -335,7 +356,7 @@ FAMILIES: dict[str, dict[str, Any]] = {
         "arch": "sm_100a",
         "binding": "cake_trtllm_mla_blackwell/sm_100a/cake_trtllm_mla_blackwell_family_737d83afed0e56250f2a_binding.cu",
         "dependencies": [
-            "cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9",
+            "cake_trtllm_mla_blackwell_e4dd118274f4ce587592",
             "cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed",
             "cake_trtllm_mla_blackwell_26168a31cc8a607d8a15",
             "cake_trtllm_mla_blackwell_a310b2fcce209bd2556b",
@@ -361,9 +382,9 @@ FAMILIES: dict[str, dict[str, Any]] = {
         "binding_flags": [
             "-DCAKE_FAMILY_NAME=cake_trtllm_mla_blackwell_family_9257b2d1dd527699d8a4",
             "-DCAKE_PROGRAM_SHIM=cake_host_shim_6e2c12106416ab6e",
-            "-DCAKE_VARIANT_NS=variant_cake_trtllm_mla_blackwell_fc05888047d534767968_sm_103a_32a1975e851a",
+            "-DCAKE_VARIANT_NS=variant_cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6_sm_103a_32a1975e851a",
         ],
-        "dependencies": ["cake_trtllm_mla_blackwell_fc05888047d534767968"],
+        "dependencies": ["cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6"],
         "compile_flags": ["-std=c++17"],
         "domain": "mla_bf16_splitkv_direct",
     },
@@ -429,7 +450,7 @@ FAMILIES: dict[str, dict[str, Any]] = {
     "cake_trtllm_mla_blackwell_family_c45064bd9e15229c63e1": {
         "arch": "sm_100a",
         "binding": "cake_trtllm_mla_blackwell/sm_100a/cake_trtllm_mla_blackwell_family_c45064bd9e15229c63e1_binding.cu",
-        "dependencies": ["cake_trtllm_mla_blackwell_fc05888047d534767968"],
+        "dependencies": ["cake_trtllm_mla_blackwell_9f37d07adc0ad18889e6"],
         "compile_flags": ["-std=c++17"],
         "domain": "mla_bf16_splitkv_direct",
     },
@@ -440,6 +461,8 @@ FAMILIES: dict[str, dict[str, Any]] = {
             "cake_trtllm_mla_blackwell_9b61e7b02cfb810aec3e",
             "cake_trtllm_mla_blackwell_4de3d4bf2f8c5467bf29",
             "cake_trtllm_mla_blackwell_3fe1f0c71bfd4d0f4835",
+            "cake_trtllm_mla_blackwell_6e23f45712d6d04944bf",
+            "cake_trtllm_mla_blackwell_45e12c35798e9b7a4667",
         ],
         "compile_flags": ["-std=c++17"],
         "domain": "mla_fp8_page64_pdl",
@@ -457,14 +480,14 @@ FAMILIES: dict[str, dict[str, Any]] = {
         "binding_flags": [
             "-DCAKE_FAMILY_NAME=cake_trtllm_mla_blackwell_family_d5290af7ebbae835455a",
             "-DCAKE_PROGRAM_SHIM=cake_host_shim_01a8ed8aa21db44c",
-            "-DCAKE_VARIANT_NS_0=variant_cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9_sm_103a_32a1975e851a",
+            "-DCAKE_VARIANT_NS_0=variant_cake_trtllm_mla_blackwell_e4dd118274f4ce587592_sm_103a_32a1975e851a",
             "-DCAKE_VARIANT_NS_1=variant_cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed_sm_103a_b314ebedc258",
             "-DCAKE_VARIANT_NS_2=variant_cake_trtllm_mla_blackwell_26168a31cc8a607d8a15_sm_103a_b314ebedc258",
             "-DCAKE_VARIANT_NS_3=variant_cake_trtllm_mla_blackwell_a310b2fcce209bd2556b_sm_103a_b314ebedc258",
             "-DCAKE_SPLITKV_PREFETCH_ALL_MAX_ROWS=7",
         ],
         "dependencies": [
-            "cake_trtllm_mla_blackwell_fbf16857022e32d4d9a9",
+            "cake_trtllm_mla_blackwell_e4dd118274f4ce587592",
             "cake_trtllm_mla_blackwell_be9225dfb9d6e35904ed",
             "cake_trtllm_mla_blackwell_26168a31cc8a607d8a15",
             "cake_trtllm_mla_blackwell_a310b2fcce209bd2556b",
@@ -1228,6 +1251,22 @@ _FP8_HEAD_REDUCE_MAX_ROWS: dict[str, int] = {"sm_100a": 2, "sm_103a": 2}
 _FP8_HEAD_REDUCE_MIN_SPLIT_PER_ROW = 8
 _FP8_HEAD_REDUCE_MAX_CTAS = 128
 _FP8_HEAD_REDUCE_MAX_ITEMS = 112
+_FP8_WARP_SPLIT_MAX_ROWS: dict[str, int] = {"sm_100a": 4, "sm_103a": 4}
+_FP8_WARP_SPLIT_MIN_SPLITS = 4
+_FP8_WARP_SPLIT_CTAS = 256
+_FP8_PERSISTENT_MIN_ROWS: dict[str, int] = {"sm_100a": 74, "sm_103a": 76}
+
+
+def fp8_warp_split_reduce(
+    work_items: int, num_split: int, num_ctas: int, arch: str
+) -> bool:
+    """Whether the FP8 page-64 binding launches the single-barrier online warp_split
+    reducer (CAKE_VARIANT_NS_3, 256 CTAs per query row, 8 warps, 7.06 KiB SMEM)."""
+    return (
+        work_items <= _FP8_WARP_SPLIT_MAX_ROWS.get(arch, 0)
+        and num_split >= _FP8_WARP_SPLIT_MIN_SPLITS
+        and num_ctas == _FP8_WARP_SPLIT_CTAS
+    )
 
 
 def plan_num_split(work_items: int, max_seq_len: int, num_sms: int) -> int:
@@ -1275,6 +1314,11 @@ def plan_fp8_reduce_ctas(
     partial rows each, so the binding launches the slice build with it.
     """
     slice_ctas = min(64, max(1, (num_sms * 2) // max(1, work_items * 2)))
+    if (
+        work_items <= _FP8_WARP_SPLIT_MAX_ROWS.get(arch, 0)
+        and num_split >= _FP8_WARP_SPLIT_MIN_SPLITS
+    ):
+        return _FP8_WARP_SPLIT_CTAS
     if (
         work_items > _FP8_HEAD_REDUCE_MAX_ROWS.get(arch, 0)
         or num_split < _FP8_HEAD_REDUCE_MIN_SPLIT_PER_ROW * work_items

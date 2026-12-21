@@ -70,6 +70,19 @@ def _require() -> None:
         pytest.skip(f"{cake_programs.LOADER_MODULE} is not available")
 
 
+def _require_tier_toolchain(max_tokens: int) -> None:
+    from flashinfer.jit.cpp_ext import get_cuda_version, is_cuda_version_at_least
+    from flashinfer.moe_ep.backends.mega.kernel.sm107.nvfp4_nvfp4_bf16_cake.cake_plan import (
+        MIN_CUDA_DEDUP,
+        select_tier,
+    )
+
+    if select_tier(max_tokens).dedup and not is_cuda_version_at_least(MIN_CUDA_DEDUP):
+        pytest.skip(
+            f"the dedup tiers need nvcc {MIN_CUDA_DEDUP}+, found {get_cuda_version()}"
+        )
+
+
 @pytest.fixture(scope="module")
 def runtime():
     """The EP runtime (NVSHMEM), bootstrapped once for the module's tests, as a
@@ -132,6 +145,7 @@ def test_cake_nvfp4_mega_matches_the_reference(
         weight_pack,
     )
 
+    _require_tier_toolchain(max_tokens)
     rank, world = runtime
     w13, w2, x, ids, scores = _problem(tokens)
     pack, norm, scalars = weight_pack(w13, w2, "nvfp4", scaled=scaled, chunk=1)
@@ -244,6 +258,7 @@ def test_cake_nvfp4_mega_serves_a_rank_no_route_reaches(
         quantize,
     )
 
+    _require_tier_toolchain(max_tokens)
     rank, world = runtime
     w13, w2 = _problem(1)[:2]
     layer, pack, norm, scalars, local_scalars = _local_layer(

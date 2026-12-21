@@ -12,16 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""``chunk_gated_delta_product(..., backend="cake")`` on SM100 / SM103 for the batches of a ZX ROUTE class (one long
+"""``chunk_gated_delta_product(..., backend="cake")`` on SM100 / SM103 / SM107 for the batches of a ZX ROUTE class (one long
 sequence beside 1-token sequences), with the route switched on: each call's own gates pick the program.
 
 * Fast gates run the plan's program (the probe's mode 0): bit for bit the call without the route when the route's plan
   is the plan of that call. Medium gates run the program the class's probe bound picks for them (the ZX program on the
   shortest classes, where it is the faster one there).
-* Slow gates run the ZX program (mode 1); every gate set matches cuDNN within FlashInfer's tolerance, per sequence too.
-* Gates fast in any part of the long sequence (a fast prefix, suffix or middle beside slow gates) run the plan's
-  program when every head has such a part: the ZX program, about twice as slow on fast gates, runs as soon as one
-  head is slow in every probed part (half the heads slow, one head slow, the slow heads first or last).
+* Each class switches to ZX (mode 1) at its own decay threshold. Every gate set matches cuDNN within FlashInfer's
+  tolerance, per sequence too.
+* Most classes require at least one head to be slow throughout. Long H40 splits switch on a sustained slow run
+  within one head, including a prefix or suffix. Slow windows on different heads do not combine.
 * A CUDA graph captured as the batch's first call follows the gates of each replay (rewritten in place): each replay
   bit for bit the eager call of the same gates; two routed calls of one capture share its buffers.
 """
@@ -39,9 +39,17 @@ from flashinfer.utils import get_compute_capability
 from tests.gdn.test_helpers.cudnn_linear_attention import CUDNN_AVAILABLE
 from tests.gdp import test_cake_gdp_prefill_bw as bw
 
+
+def _supported():
+    return (
+        torch.cuda.is_available()
+        and get_compute_capability(bw._device()) in ((10, 0), (10, 3), (10, 7))
+        and pkg.is_cake_gdp_prefill_supported(bw._device(), 3)
+    )
+
+
 pytestmark = pytest.mark.skipif(
-    not bw._supported(),
-    reason="the Cake GDP Blackwell prefill needs an SM100 / SM103 device with exported routes",
+    not _supported(), reason="GDP ZX needs an SM100 / SM103 / SM107 prefill build"
 )
 needs_cudnn = pytest.mark.skipif(
     not CUDNN_AVAILABLE, reason="the cudnn python frontend is not installed"
@@ -55,7 +63,7 @@ def _arch():
 def _shapes():
     """Each class of the device's arch at its longest length, with its least and its most 1-token sequences."""
     out = []
-    if not bw._supported():
+    if not _supported():
         return out
     for cls in loader.ZX_CLASSES.get(_arch(), ()):
         H, lo, hi, dmin, dmax = cls[:5]
@@ -116,9 +124,8 @@ def _mode(launch, stream=None):
 
 
 def _probe_mode(g, lengths, H, launch):
-    """The mode the probe's rule gives gates ``g`` [T, H] of a routed call of ``launch``, from the host (each head's
-    fastest window of the long sequence, the call slow when the slowest of them stays above the class's bound), or
-    None when that statistic lies within 64 of the bound (log2 rounding may differ there)."""
+    """Check the fastest window within each candidate run of one head.
+    A run wholly above the bound selects ZX. Allow for log2 rounding near the bound."""
     n = bw.N_HH
     rs, length = sum(lengths[:-1]), lengths[-1]
     win = min((loader.ZX_PROBE_CHUNKS * 64 + n - 1) // n, length)
@@ -126,13 +133,20 @@ def _probe_mode(g, lengths, H, launch):
     terms = torch.clamp(torch.round(torch.log2(g.float() + 1e-10) * 65536.0), max=0).to(
         torch.int64
     )
-    sums = torch.stack(
-        [
-            terms[rs + (length - win) * k // max(nw - 1, 1) :][:win].sum(0)
-            for k in range(nw)
-        ]
+    starts = [rs + (length - win) * k // max(nw - 1, 1) for k in range(nw)]
+    prefix = (
+        _arch() == "sm_107a"
+        and launch.grid == 200
+        and H == 40
+        and 14337 <= length <= 32768
     )
-    stat = int(sums.min(0).values.max())
+    if prefix:
+        starts[1] = rs + length // 5 - win
+    sums = torch.stack([terms[start : start + win].sum(0) for start in starts])
+    run = 3 if H == 40 and 8192 <= length <= 262144 else nw
+    stat = int(sums.unfold(0, run, 1).amin(-1).amax())
+    if prefix:
+        stat = max(stat, int(sums[:2].amin(0).amax()))
     if abs(stat - launch.zx.bound) <= 64:
         return None
     return 1 if stat > launch.zx.bound else 0
@@ -167,14 +181,17 @@ def test_each_call_takes_the_program_of_its_gates(H, lengths, with_state, route)
         and plain.name == launch.name
         and plain.words == launch.words
     )
+    long_split = H == 40 and lengths[-1] >= 8192
     for shift in (2.0, 4.0, 6.0):
         inputs = bw._inputs(lengths, H, with_state, seed=31, gate_shift=shift)
         route(True)
         out, state = bw._call(inputs, "cake")
         mode = _mode(launch)
         want = _probe_mode(inputs["g"], lengths, H, launch)
-        if shift != 4.0:
-            assert want == (1 if shift == 6.0 else 0), (shift, want)
+        # At shift 6 a long split can fall on either side of its length-
+        # dependent crossover. Check the exact gate statistic in that case.
+        if shift == 2.0 or (shift == 6.0 and not long_split):
+            assert want == int(shift == 6.0), (shift, want)
         assert want is None or mode == want, (shift, mode, want)
         route(False)
         plain_out, plain_state = bw._call(inputs, "cake")
@@ -182,10 +199,61 @@ def test_each_call_takes_the_program_of_its_gates(H, lengths, with_state, route)
             assert torch.equal(out, plain_out) and torch.equal(state, plain_state), (
                 shift
             )
-        if shift == 6.0:
+        if shift == 6.0 and want == 1:
             assert not torch.equal(out, plain_out), "slow gates run the ZX program"
         ref_out, ref_state = bw._call(inputs, "cudnn")
         _check_all(out, state, ref_out, ref_state, lengths, f"shift {shift}")
+
+
+@needs_cudnn
+@pytest.mark.parametrize("length", [8192, 16384])
+def test_long_split_replay_with_one_persistent_head(route, length):
+    """Changing one head's gates on a captured call must change the device decision."""
+    if _arch() not in ("sm_103a", "sm_107a"):
+        pytest.skip("the long H40 route requires SM103 or SM107")
+    lengths, heads = [length], 40
+    route(True)
+    launch = _launch(lengths, heads)
+    assert launch.zx is not None
+    args = bw._inputs(lengths, heads, [1], seed=17)
+    fast = args["g"].clone()
+    bw._call(args, "cake")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, state = bw._call(args, "cake")
+    # Vary the position as well as the length of the slow stretch.
+    step = length // 8
+    prefix = int(_arch() == "sm_107a" and launch.grid == 200 and length >= 14337)
+    for spans, expected in (
+        ([], 0),
+        ([(0, 0, length)], 1),
+        ([(heads - 1, 0, length)], 1),
+        ([(0, 0, 6 * step)], 1),
+        ([(heads - 1, 2 * step, length)], 1),
+        ([(0, 0, 3 * step)], 1),
+        ([(0, 0, 3 * step), (0, 5 * step, length)], 1),
+        ([(0, 0, 2 * step), (0, 6 * step, length)], prefix),
+        ([(0, 0, 2 * step)], prefix),
+        ([(0, 0, length * 18 // 100)], 0),
+        ([(0, 0, length // 5)], prefix),
+        ([(i % 2, i * step, (i + 1) * step) for i in range(8)], 0),
+        ([], 0),
+    ):
+        args["g"].copy_(fast)
+        for head, start, end in spans:
+            args["g"][start:end, head] = 0.9999
+        graph.replay()
+        eager_out, eager_state = bw._call(args, "cake")
+        assert _mode(launch) == expected
+        assert torch.equal(out, eager_out) and torch.equal(state, eager_state)
+        ref_out, ref_state = bw._call(args, "cudnn")
+        _check_all(out, state, ref_out, ref_state, lengths, f"spans={spans}")
+        if expected:
+            head = spans[0][0]
+            bw._check_close("persistent head", out[:, head], ref_out[:, head], lengths)
+            bw._check_close(
+                "persistent state", state[:, head], ref_state[:, head], lengths
+            )
 
 
 def _mixed(lengths, H, with_state, parts):
@@ -299,3 +367,99 @@ def test_two_routed_calls_of_one_capture_take_buffers_of_the_graph(route):
         w2, s2 = bw._call(i2, "cake")
         assert torch.equal(out1, w1) and torch.equal(state1, s1)
         assert torch.equal(out2, w2) and torch.equal(state2, s2)
+
+
+def test_three_way_probe_preserves_csr_and_guard():
+    """Only eligible record-cut tables can switch to three active rows per head."""
+    if _arch() != "sm_103a":
+        pytest.skip("the three-way split targets SM103")
+    device = bw._device()
+    g = torch.full((14337, 40), 0.985, device=device, dtype=torch.float32)
+    ctab = torch.arange(800, device=device, dtype=torch.int32)
+    out = torch.empty_like(ctab)
+    mode = torch.empty(1, device=device, dtype=torch.int32)
+    flags = torch.empty_like(mode)
+
+    def check(length, expected, *, rows=152, grid=152, guard=3, **kwargs):
+        csr = 4 * rows
+        size = csr + grid + 1 + guard
+        out.fill_(-1)
+        pkg._zx_probe.zx_probe(
+            g.data_ptr(),
+            ctab.data_ptr(),
+            size,
+            out.data_ptr(),
+            size,
+            mode.data_ptr(),
+            flags.data_ptr(),
+            flags.numel(),
+            rs=0,
+            re=length,
+            heads=40,
+            total=length,
+            window=64,
+            windows=8,
+            bound=-945684 * 64 * 10 // length,
+            csr_at=csr,
+            csr_words=grid + 1,
+            arch=_arch(),
+            device_index=device.index or 0,
+            stream=torch.cuda.current_stream().cuda_stream,
+            **kwargs,
+        )
+        assert mode.item() == 0
+        want = ctab[:size].clone()
+        if expected:
+            span = ((length + 383) // 384) * 6
+            items = want[:480].view(3, 40, 4)
+            items[:, :, 0] = 0
+            items[:, :, 1] = torch.arange(40, device=device)
+            items[:, :, 2] = torch.arange(3, device=device)[:, None] * span
+            items[:, :, 3] = span
+            want[csr : csr + grid + 1] = torch.arange(grid + 1, device=device).clamp(
+                max=120
+            )
+        assert torch.equal(out[:size], want)
+
+    check(8192, False)  # direct probes default to the original plan
+    check(8192, True, record_cuts=True)
+    check(14336, True, record_cuts=True, rows=120)
+    check(8191, False, record_cuts=True)
+    check(14337, False, record_cuts=True)
+    check(8192, False, record_cuts=True, rows=119)
+    check(8192, False, record_cuts=True, grid=151)
+    check(8192, False, record_cuts=True, guard=4)
+
+
+@needs_cudnn
+def test_three_way_split_replay(route):
+    """Change a single head across all three paths without recapturing the graph."""
+    if _arch() != "sm_103a" or loader.sm_count(bw._device().index or 0) != 152:
+        pytest.skip("the three-way split targets a 152-SM SM103 grid")
+    lengths = [8192]
+    launch = _routed(lengths, 40, route)
+    assert launch.flags & loader.V6_FLAG_RECORD_CUTS
+    inputs = bw._inputs(lengths, 40, [1], seed=43)
+    inputs["g"].fill_(0.95)
+    bw._call(inputs, "cake")
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, state = bw._call(inputs, "cake")
+    raw = torch.cuda.current_stream().cuda_stream
+    for start, end, gate, mode, active in (
+        (0, 8192, 0.985, 0, 120),
+        (0, 2048, 0.9999, 0, 120),
+        (6144, 8192, 0.9999, 0, launch.num_items),
+        (0, 8192, 0.9999, 1, 0),
+        (0, 8192, 0.95, 0, launch.num_items),
+    ):
+        inputs["g"].fill_(0.95)
+        inputs["g"][start:end, -1] = gate
+        graph.replay()
+        eager_out, eager_state = bw._call(inputs, "cake")
+        assert _mode(launch) == mode
+        buf = pkg._ZX_BUFS_EAGER[(bw._device().index or 0, raw)]
+        assert buf.ctab[4 * launch.num_items + launch.grid].item() == active
+        assert torch.equal(out, eager_out) and torch.equal(state, eager_state)
+        ref_out, ref_state = bw._call(inputs, "cudnn")
+        _check_all(out, state, ref_out, ref_state, lengths, f"{start}:{end} g={gate}")
