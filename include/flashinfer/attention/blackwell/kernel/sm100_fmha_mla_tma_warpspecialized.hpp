@@ -147,18 +147,74 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
 
   static const int StagesPageTable = kIsCpAsync ? StagesPV : 1;
 
-  // pipelines from load to mma, PipelineTmaUmmaAsync, stages tbd
-  // use expect_tx for Q load
+  // Both CTAs arrive on the MMA leader's barrier. CUTLASS maps the address to
+  // the leader but uses CTA scope for the software arrival and the local waits.
+  // Keep its barrier initialization, stage counts and multicast UMMA commits.
+  template <class Base, bool MmaProducer>
+  struct PeerPipeline : Base {
+    using State = typename Base::PipelineState;
+    using Storage = typename Base::SharedStorage;
+    Storage& storage;
+
+    CUTLASS_DEVICE PeerPipeline(Storage& storage, typename Base::Params params, ClusterShape shape,
+                                cute::true_type init, cute::false_type masks)
+        : Base(storage, params, shape, init, masks), storage(storage) {}
+
+    CUTLASS_DEVICE static void wait(uint32_t addr, uint32_t phase) {
+      asm volatile(
+          "{\n\t.reg .pred done;\n\t"
+          "WAIT_%=:\n\t"
+          "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 done, [%0], %1, %2;\n\t"
+          "@!done bra WAIT_%=;\n\t}"
+          :
+          : "r"(addr), "r"(phase), "r"(10000000u)
+          : "memory");
+    }
+
+    CUTLASS_DEVICE static void arrive_leader(uint32_t addr) {
+      asm volatile("mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
+                   :
+                   : "r"(addr & cute::Sm100MmaPeerBitMask)
+                   : "memory");
+    }
+
+    CUTLASS_DEVICE void producer_acquire(State state) {
+      wait(cute::cast_smem_ptr_to_uint(&storage.empty_barrier_[state.index()]), state.phase());
+    }
+
+    CUTLASS_DEVICE void consumer_wait(State state) {
+      wait(cute::cast_smem_ptr_to_uint(&storage.full_barrier_[state.index()]), state.phase());
+    }
+
+    CUTLASS_DEVICE void producer_commit(State state) {
+      if constexpr (MmaProducer) {
+        Base::producer_commit(state);
+      } else {
+        arrive_leader(cute::cast_smem_ptr_to_uint(&storage.full_barrier_[state.index()]));
+      }
+    }
+
+    CUTLASS_DEVICE void consumer_release(State state) {
+      if constexpr (MmaProducer) {
+        arrive_leader(cute::cast_smem_ptr_to_uint(&storage.empty_barrier_[state.index()]));
+      } else {
+        Base::consumer_release(state);
+      }
+    }
+  };
+
+  template <int Stages>
+  using ToMma = PeerPipeline<PipelineUmmaConsumerAsync<Stages, AtomThrShapeMNK>, false>;
+  template <int Stages>
+  using FromMma = PeerPipeline<PipelineUmmaAsync<Stages, AtomThrShapeMNK>, true>;
+
   using PipelineLoadQK =
-      cute::conditional_t<kIsCpAsync, PipelineUmmaConsumerAsync<StagesQK, AtomThrShapeMNK>,
+      cute::conditional_t<kIsCpAsync, ToMma<StagesQK>,
                           PipelineTmaUmmaAsync<StagesQK, ClusterShape, AtomThrShapeMNK>>;
   using PipelineLoadPV = PipelineLoadQK;
-  // pipeline from mma (Q@K) to softmax, PipelineUmmaAsync, 2 stages
-  using PipelineS = PipelineUmmaAsync<TotalSNum, AtomThrShapeMNK>;
-  // pipeline from softmax (P) to mma (bmm2), PipelineUmmaAsync, 2 stages
-  using PipelineP = PipelineUmmaConsumerAsync<TotalPNum, AtomThrShapeMNK>;
-  // pipeline from mma to softmax (for rescale), PipelineUmmaAsync, 1 stage
-  using PipelineO = PipelineUmmaAsync<1, AtomThrShapeMNK>;
+  using PipelineS = FromMma<TotalSNum>;
+  using PipelineP = ToMma<TotalPNum>;
+  using PipelineO = FromMma<1>;
 
   using PipelinePT = PipelineAsync<StagesPageTable>;
 
@@ -1499,6 +1555,18 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
     ++pipeline_mma_o_producer_state;
   }
 
+  CUTLASS_DEVICE static ElementAcc exchange_row_stat(TensorStorage& tensors, ElementAcc value) {
+    cutlass::arch::NamedBarrier exchange(kNumComputeWarps * NumThreadsPerWarp,
+                                         kNamedBarrierExchange);
+    tensors.smem_exchange[threadIdx.x] = value;
+    exchange.sync();
+    ElementAcc peer = tensors.smem_exchange[(threadIdx.x + 64) % 128];
+    // The next score tile can already be ready. Finish all peer reads before
+    // reusing the same slots for another maximum or the final sum.
+    exchange.sync();
+    return peer;
+  }
+
   template <class IsLastTile>
   CUTLASS_DEVICE void softmax(IsLastTile const& is_last_tile, ElementAcc& row_max,
                               ElementAcc& row_sum, ElementAcc& correction_factor,
@@ -1551,12 +1619,7 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
 
     // for 2x2 dp, reduce here
     if constexpr (kWarpsInN > 1) {
-      shared_tensors.smem_exchange[threadIdx.x] = row_max_new;
-      cutlass::arch::NamedBarrier(kNumComputeWarps * NumThreadsPerWarp, kNamedBarrierExchange)
-          .sync();
-      // (64, 2) shape
-      int peer_index = (threadIdx.x + 64) % 128;
-      row_max_new = cutlass::max(row_max_new, shared_tensors.smem_exchange[peer_index]);
+      row_max_new = cutlass::max(row_max_new, exchange_row_stat(shared_tensors, row_max_new));
     }
 
 #ifndef B2B
@@ -1894,12 +1957,7 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
 #else
     if constexpr (kWarpsInN > 1) {
       // reduce row_sum if needed (for 2x2 dp)
-      shared_tensors.smem_exchange[threadIdx.x] = row_sum;
-      cutlass::arch::NamedBarrier(kNumComputeWarps * NumThreadsPerWarp, kNamedBarrierExchange)
-          .sync();
-      // (64, 2) shape
-      int peer_index = (threadIdx.x + 64) % 128;
-      row_sum += shared_tensors.smem_exchange[peer_index];
+      row_sum += exchange_row_stat(shared_tensors, row_sum);
     }
 #endif
 

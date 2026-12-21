@@ -56,7 +56,7 @@ from ...device.sparse_indices import (
 )
 from ..config import MlaDecodeConfig, V_SMEM_K_BLOCK_TOKENS, V_TMA_LATENT_ELEMENTS
 from ..nvfp4_kv_load import load_nvfp4_kv_stage, publish_nvfp4_v
-from .common import HighThroughputMlaResource, with_cluster_acquire_waits
+from .common import HighThroughputMlaResource
 from typing import Any, ClassVar
 
 
@@ -715,13 +715,6 @@ class SmemKResource(HighThroughputMlaResource):
                 self.request_lengths,
                 include_primary_tiles=True,
             )
-
-    def create_pipeline(self, pipeline_config):
-        """Use cluster-scope consumer acquires for K published by both conversion CTAs."""
-        base = super().create_pipeline(pipeline_config)
-        if self.cfg.has_nvfp4_kv:
-            return with_cluster_acquire_waits(base)
-        return base
 
     @producer_work(work_attrs=WorkAttr.AUXILIARY)
     @cute.jit
@@ -1615,13 +1608,6 @@ class SmemVResource(HighThroughputMlaResource):
         """Expose the acquired V stage index and phase to the paired K/V producer."""
         self.current_slot[0] = stage_info.stage_idx
         self.current_slot[1] = self.producer_state.phase ^ Int32(1)
-
-    def create_pipeline(self, pipeline_config):
-        """Use cluster-scope consumer acquires for V assembled from local and peer data."""
-        base = super().create_pipeline(pipeline_config)
-        if self.cfg.has_nvfp4_kv:
-            return with_cluster_acquire_waits(base)
-        return base
 
     @producer_work(work_attrs=WorkAttr.AUXILIARY)
     @cute.jit

@@ -25,32 +25,42 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute.typing import Int32
 
+from flashinfer.cute_dsl.cluster_pipeline import cluster_wait_parity
+
 from ...common.dsl import nanosleep
 from ...common.mem import sptr, store_vector
 from ...constants import HEAD_DIM
 from .mma import MEANS_TILER
 
 
+def _probe_slot(bar, phase, cluster, *, test=False):
+    if cluster:
+        return cluster_wait_parity(bar, phase, test=test)
+    if test:
+        return cute.arch.mbarrier_test_wait(bar, phase)
+    return cute.arch.mbarrier_try_wait(bar, phase)
+
+
 @cute.jit
-def poll_slot(producer, empty_ptr, sleep_ns: cutlass.Constexpr):
+def poll_slot(producer, empty_ptr, sleep_ns: cutlass.Constexpr, cluster: cutlass.Constexpr):
     """Wait for the producer's next free slot by try_wait probes sleep_ns apart, not the pipeline's blocking wait."""
     state = producer._PipelineProducer__state
     bar = empty_ptr + state.index
-    done = cutlass.select_(cute.arch.mbarrier_try_wait(bar, state.phase), Int32(1), Int32(0))
+    done = cutlass.select_(_probe_slot(bar, state.phase, cluster), Int32(1), Int32(0))
     while done == 0:
         nanosleep(sleep_ns)
-        done = cutlass.select_(cute.arch.mbarrier_try_wait(bar, state.phase), Int32(1), Int32(0))
+        done = cutlass.select_(_probe_slot(bar, state.phase, cluster), Int32(1), Int32(0))
 
 
 @cute.jit
-def spin_slot(producer, empty_ptr):
+def spin_slot(producer, empty_ptr, cluster: cutlass.Constexpr):
     """Wait for the producer's next free ring slot by a loop on test_wait."""
     state = producer._PipelineProducer__state
     bar = empty_ptr + state.index
     phase = state.phase
-    done = Int32(cute.arch.mbarrier_test_wait(bar, phase))
+    done = Int32(_probe_slot(bar, phase, cluster, test=True))
     while done == 0:
-        done = Int32(cute.arch.mbarrier_test_wait(bar, phase))
+        done = Int32(_probe_slot(bar, phase, cluster, test=True))
 
 
 class LoadRole:
@@ -223,9 +233,9 @@ class LoadRole:
     def poll_empty(self, producer, empty_ptr):
         """Wait for the producer's next free slot: spin_slot with load_sleep_ns = 0, poll_slot otherwise."""
         if cutlass.const_expr(self.load_sleep_ns == 0):
-            spin_slot(producer, empty_ptr)
+            spin_slot(producer, empty_ptr, self.cluster_shape_mn[0] > 1)
         else:
-            poll_slot(producer, empty_ptr, self.load_sleep_ns)
+            poll_slot(producer, empty_ptr, self.load_sleep_ns, self.cluster_shape_mn[0] > 1)
 
     @cute.jit
     def load_vm(self, vm_load, par, batch, head, bar):

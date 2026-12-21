@@ -1960,8 +1960,13 @@ class MlaDecodeTs(Nvfp4KVConfig):
             cta_rank = cute.arch.make_warp_uniform(mma_tile_coord_v)
             peer_cta_rank = cta_rank ^ 1
             peer_mbar = prims.mapa(tmem_dealloc_mbar_arr, peer_cta_rank)
-            prims.mbarrier_arrive(peer_mbar)
-            while not prims.mbarrier_try_wait_parity(tmem_dealloc_mbar_arr, 0):
+            prims.mbarrier_arrive(peer_mbar, scope=prims.MemScope.CLUSTER)
+            while not prims.mbarrier_try_wait_parity(
+                tmem_dealloc_mbar_arr,
+                0,
+                scope=prims.MBarrierScope.CLUSTER,
+                order=prims.MemOrder.ACQUIRE,
+            ):
                 pass
             tmem_arr_for_dealloc = prims.make_tmem_ptr(
                 tmem_holding_buf_arr.load(), self.acc_dtype

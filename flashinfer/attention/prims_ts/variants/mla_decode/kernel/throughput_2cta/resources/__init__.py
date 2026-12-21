@@ -40,7 +40,6 @@ Output
 from .common import (
     HighThroughputMlaResource,
     WorkThrottleBarrierResource,
-    with_cluster_acquire_waits,
 )
 from .gmem_o import GmemOResource
 from .smem_p import SmemPResource
@@ -68,5 +67,4 @@ __all__ = [
     "TmemOResource",
     "TmemSResource",
     "WorkThrottleBarrierResource",
-    "with_cluster_acquire_waits",
 ]
