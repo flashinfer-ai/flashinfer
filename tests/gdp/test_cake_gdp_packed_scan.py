@@ -227,6 +227,14 @@ def test_chain_probe_replay(heads, t, windows, need, enabled, monkeypatch):
         for k in range(3):
             assert (pieces[k, :, 2] == k * 1098).all()
     if heads == 10:
+        # Three clearly persistent windows suffice. At 75% of the
+        # threshold log decay, wait for a fourth before switching.
+        marginal = 2 ** (0.75 * launch.zx.bound / (64 * 65536))
+        for count in (3, 4, 0):
+            inputs["g"].fill_(0.75)
+            inputs["g"][1 : 1 + t * count // windows, -1] = marginal
+            graph.replay()
+            assert buf.route[mode].item() == int(count == 4)
         for phase in (50, 62):
             inputs["g"][1:, -1] = 0.9999
             for k in range(windows):

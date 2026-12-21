@@ -159,7 +159,7 @@ __global__ void __launch_bounds__(N)
   unsigned run = 0;
   bool prefix = false, interrupted = false;
   if (id < Heads) {
-    unsigned mask = 0;
+    unsigned mask = 0, strong = 0;
 #pragma unroll
     for (int r = 0; r < windows; ++r) {
       int sum = 0;
@@ -167,10 +167,14 @@ __global__ void __launch_bounds__(N)
       for (int k = 0; k < lanes; ++k) sum += parts[r * stride + k * Heads + id];
       // The planner's bound is a 64-token log sum, twice this window.
       mask |= static_cast<unsigned>(2 * sum > bound) << r;
+      if (Heads == 10) strong |= static_cast<unsigned>(4 * sum > bound) << r;
     }
     run = mask;
 #pragma unroll
     for (int k = 1; k < need; ++k) run &= mask >> k;
+    // For H10, require a fourth vote if a short run is borderline.
+    // Halving the log decay doubles the estimated retention length.
+    if (Heads == 10) run &= (mask >> 3) | (strong & (strong >> 1) & (strong >> 2));
     // A slow prefix that ends before the first third can use a wider
     // first strip. Leave all later runs (including a sixth vote) intact.
     prefix = thirds && (run & 1u);
