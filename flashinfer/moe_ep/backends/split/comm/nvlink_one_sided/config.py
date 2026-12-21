@@ -27,136 +27,145 @@ _DEPRECATED_FIELDS = {
 
 @dataclass
 class NVLinkOneSidedConfig:
-    """Options of :class:`NVLinkOneSidedAlltoAll`.
-
-    Pass to ``create_communication(..., backend=NVLinkOneSidedConfig(...))`` or
-    ``MoEEpLayer(..., backend=SplitConfig(comm=NVLinkOneSidedConfig(...)))``.
+    """Configuration for :class:`NVLinkOneSidedAlltoAll`.
 
     Parameters
     ----------
     sync_protocol : {"auto", "fence", "sentinel"}, keyword-only
-        How a rank learns that the rows of a step have arrived. It must be the
-        same on every EP rank, or constructing the communication raises
-        ``ValueError``.
+        How ranks detect incoming data. Use the same setting on all EP ranks.
 
-        * ``"fence"``: senders write their rows, then publish per-peer
-          completion flags behind a system-scope fence, and receivers wait for
-          the flags of every peer. Carries every step.
-        * ``"sentinel"``: receivers poll the rows themselves (see Notes), with
-          no flags and no fence between data and its readiness. Takes every
-          step it can carry, up to ``max_tokens_per_rank`` tokens per rank.
-        * ``"auto"`` (default): the sentinel protocol for steps whose busiest
-          rank sends at most ``auto_protocol_token_threshold`` tokens, the
-          fence protocol for the others.
-
-        A step's busiest-rank count is the ``runtime_max_tokens_per_rank``
-        passed to dispatch, ``max_tokens_per_rank`` when it is ``None``;
-        ``MoEEpSplitLayer`` passes ``MoEEpTensors.runtime_max_tokens_per_rank``.
+        * ``"auto"`` (default) uses sentinel for eligible steps up to
+          ``auto_protocol_token_threshold`` tokens per rank and fence otherwise.
+        * ``"fence"`` waits for a completion flag from each peer. Select this
+          mode when sending ``extra_payloads``.
+        * ``"sentinel"`` checks the receive buffers for arriving data. It uses
+          sentinel for every eligible step up to the workspace capacity and
+          falls back to fence otherwise.
     auto_protocol_token_threshold : int, optional, keyword-only
-        Largest step, in tokens per rank, that the sentinel protocol takes
-        under ``sync_protocol="auto"``. ``None`` (default) uses 256 tokens per
-        rank. An explicit threshold must be a positive integer, the
-        same on every EP rank, and cannot be combined with a ``sync_protocol``
-        other than ``"auto"`` or with the deprecated ``lamport_max_tokens``.
+        Token threshold per rank. Set this only with ``sync_protocol="auto"``.
+        Pass the same positive integer on every rank or leave it unset on
+        all ranks. ``None`` uses 256 tokens per rank.
     comm_backend : CommBackend, optional
-        Exchanges the MNNVL memory handles at construction. ``None`` (default)
-        uses torch.distributed over the bootstrap process group.
+        Exchanges memory handles during setup. Defaults to the
+        ``torch.distributed`` group in :class:`BootstrapConfig`, or the
+        default group. See the `CommBackend interface
+        <https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/comm/abstractions.py#L20-L46>`__.
     timeout_sec : int
-        Bound on every wait for a peer rank, in nominal seconds at a 2 GHz SM
-        clock, from 1 to 86400; a wait that exceeds it traps the kernel. CUDA
-        graphs record it at capture time. Default 300.
+        Timeout for each peer wait in seconds (1 to 86400, default 300).
+        The kernel traps on timeout.
     use_low_precision_combine : bool
-        Send combine payloads as FP8. The sentinel protocol is then
-        unavailable. Default ``False``.
+        Transfer expert outputs in FP8 during combine. This selects fence
+        and preserves the output dtype. Defaults to ``False``.
     enable_pdl : bool, optional
-        Launch the dispatch and combine kernels with programmatic dependent
-        launch. ``None`` (default) enables it on compute capability 9.0 and
-        newer.
+        Enable programmatic dependent launch. ``None`` enables it on GPUs
+        with compute capability 9.0 or higher.
     extra_payload_bytes_per_token : int
-        Bytes reserved per token in the dispatch receive region for the
-        ``extra_payloads`` of :meth:`NVLinkOneSidedAlltoAll.dispatch`: the sum
-        of their row sizes. Extra payloads need ``sync_protocol="fence"``: the
-        sentinel protocol does not carry opaque bytes. Default 0.
+        Total bytes to reserve per token for extra dispatch payloads.
+        For example, an extra ``int32`` ID needs 4 bytes. Defaults to 0.
     eplb_stats_num_experts : int
-        Largest number of EPLB statistics a rank contributes to a dispatch
-        (see Notes); at most ``MoEEpCommParams.num_experts``. 0 (default)
-        reserves no room for them.
+        Maximum number of statistics per rank to gather for expert-parallel
+        load balancing (EPLB). Cannot exceed ``num_experts``. Defaults to 0.
     enable_rank_mask : bool
-        Let dispatch and combine take an ``active_rank_mask``, for the
-        experimental fault tolerance (see Notes). Default ``False``.
+        Enable rank masking for experimental fault tolerance. Pass the
+        result of :meth:`~NVLinkOneSidedAlltoAll.active_rank_mask` to both
+        dispatch and combine. Requires eager execution. Defaults to ``False``.
+
+    Examples
+    --------
+    For standalone dispatch and combine, pass the config to
+    :func:`create_communication`. This example sets the threshold to
+    128 tokens per rank.
+
+    .. code-block:: python
+
+        config = NVLinkOneSidedConfig(
+            sync_protocol="auto",
+            auto_protocol_token_threshold=128,
+        )
+        comm = create_communication(bootstrap, params, backend=config)
+
+    For a split layer, set ``comm`` in ``SplitConfig``. This backend requires
+    the rank-major layout and the low-latency algorithm.
+
+    .. code-block:: python
+
+        fleet = FleetParams(
+            num_experts=256,
+            max_tokens_per_rank=4096,
+            token_hidden_size=7168,
+            layout=EpLayout.RANK_MAJOR,
+            algorithm=EpAlgorithm.LOW_LATENCY,
+        )
+        layer = MoEEpLayer(
+            bootstrap, fleet, weights,
+            backend=SplitConfig(comm=NVLinkOneSidedConfig(), kernel=kernel_config),
+        )
 
     Notes
     -----
-    **Sentinel protocol.** Every landing row of the sentinel protocol holds a
-    sentinel word that no payload word takes, and every 16-byte vector a
-    sender pushes replaces it. Payload words equal to the sentinel arrive
-    rewritten to the same value (NaN stays NaN), so callers sending other
-    bytes in BF16 rows use ``"fence"``, as the split layer does for kernels
-    that pack their dispatch rows.
+    **Token limits.** ``max_tokens_per_rank`` in :class:`MoEEpCommParams`
+    or :class:`FleetParams` sets the workspace capacity per rank.
+    At dispatch, ``runtime_max_tokens_per_rank`` bounds the number of tokens
+    any rank sends in that step. For a split layer, set this bound on
+    :class:`MoEEpTensors`. Omitting it uses the full capacity.
 
-    The sentinel protocol needs compute capability 10.0, 10.3 or 10.7, at most
-    64 EP ranks, BF16 expert outputs without ``use_low_precision_combine``,
-    and a BF16, ``MXFP8``, ``DeepSeekFp8`` or ``NVFP4`` dispatch format with
-    ``hidden_size`` a multiple of 8, 256, 512 or 256 respectively. If any rank
-    does not support it, every rank uses the fence protocol (logged as a
-    warning under ``"sentinel"``). Steps with ``eplb_local_stats``, or whose
-    rows differ in width from the instance's format, also take the fence
-    protocol. Formats of equal row widths look alike to it (MXFP8 and
-    ``DeepSeekFp8`` scales of the same ``hidden_size``), so every step's
-    payloads must be in the instance's ``dispatch_format``.
+    For example, with capacity 4096 and the default settings, a bound of 64
+    selects sentinel for an eligible step. Omitting the bound selects fence
+    even when each rank sends fewer than 64 tokens.
 
-    A sentinel step places the rows it receives from rank ``src`` for its
-    token ``t`` at ``src * tokens_per_rank + t``, ``tokens_per_rank`` being
-    the step's ``runtime_max_tokens_per_rank``. Like the fence protocol, it
-    needs every rank to pass ``topk_weights`` in a step or none (see
-    :meth:`NVLinkOneSidedAlltoAll.dispatch`). Its landing, combine and receive
-    regions hold ``ep_size`` rows per token of its largest step, next to the
-    fence protocol's regions in the workspace; rank 0 logs their size.
+    **Sentinel requirements.** Sentinel supports up to 64 EP ranks on GPUs
+    with compute capability 10.0, 10.3 or 10.7. Larger groups (up to 256
+    ranks) use fence. Combine requires BF16 expert outputs for sentinel.
+    The dispatch format determines the required hidden size.
 
-    **EPLB statistics.** Expert-parallel load balancing (EPLB) moves or
-    replicates experts across ranks by how many tokens each expert receives,
-    so it needs the load seen by every rank. A dispatch can all-gather that
-    load without a separate collective: each rank passes ``eplb_local_stats``,
-    a 1-D ``int32`` tensor of ``n <= eplb_stats_num_experts`` values (for
-    example its token count per expert slot), and writes it into every peer's
-    workspace before it signals the dispatch complete. The result's
-    ``eplb_gathered_stats`` then holds the ``[ep_size, n]`` statistics, row
-    ``r`` from rank ``r``, as a view of the workspace that stays valid until
-    the step's combine. The values pass through unchanged. Every rank passes
-    statistics of the same length in a step, or none does; steps with
-    statistics take the fence protocol.
+    .. list-table::
+       :header-rows: 1
 
-    **Fault tolerance (experimental).** The active-rank mask lets the ranks
-    that remain keep exchanging tokens after some EP ranks fail. With
-    ``enable_rank_mask=True``, :meth:`~NVLinkOneSidedAlltoAll.dispatch` and
-    :meth:`~NVLinkOneSidedAlltoAll.combine` take an ``active_rank_mask``, a
-    CPU ``uint64`` tensor from :meth:`NVLinkOneSidedAlltoAll.active_rank_mask`
-    that marks the live ranks. Both protocols then send no token to a
-    masked-off rank and never write to, read from or wait for it, as its
-    memory may be unreachable: a token's top-k slots on experts of
-    masked-off ranks add nothing to its combined output, and its routing
-    weights are not renormalized. Detecting failed ranks and agreeing on the
-    mask are up to the caller; every live rank passes the same mask, which
-    marks itself, to a step's dispatch and combine. The kernels take the mask
-    at launch, so these instances cannot be captured into CUDA graphs. The
-    feature is still being tested.
+       * - Dispatch format
+         - ``hidden_size`` must be a multiple of
+       * - BF16
+         - 8
+       * - MXFP8 or NVFP4
+         - 256
+       * - DeepSeekFp8
+         - 512
+
+    If any rank lacks support, all ranks use fence. FlashInfer logs a
+    warning if you requested ``"sentinel"`` explicitly. Steps that gather
+    EPLB statistics or send payloads of an unexpected width also use fence.
+
+    Use the configured ``dispatch_format`` even when two formats occupy
+    the same number of bytes. Sentinel may rewrite a reserved bit pattern
+    while preserving its numerical value. Use ``"fence"`` for packed data
+    that must arrive byte for byte.
+
+    **Workspace size.** Sentinel buffers consume additional memory. In
+    ``"auto"`` mode their capacity per rank is the smaller of the threshold
+    and ``max_tokens_per_rank``. In ``"sentinel"`` mode they use the full
+    capacity. A smaller runtime bound leaves the allocation unchanged.
+
+    **Timeout.** The timeout assumes a 2 GHz SM clock. Actual wait times
+    vary with clock speed. CUDA graphs fix the timeout at capture.
+
+    **Migration to v0.9.0.** Pass options by keyword and omit
+    ``backend_name``. The `planned constructor changes
+    <https://github.com/flashinfer-ai/flashinfer/issues/10670>`__ make all
+    options keyword-only and remove ``backend_name`` from the constructor.
 
     .. deprecated:: 0.7.5
-        The following fields are retained for backwards compatibility and
-        scheduled for removal in v0.9.0; each emits a ``DeprecationWarning``
-        when set:
+        Setting any of the following options emits a ``DeprecationWarning``.
+        They are scheduled for removal in v0.9.0.
 
-        * ``lamport``: ``False`` selects ``sync_protocol="fence"``; ``True``
-          keeps ``"auto"``.
-        * ``lamport_max_tokens``: alias of ``auto_protocol_token_threshold``.
-        * ``cft``: CFT counted writes are not available; ``True`` selects
-          ``sync_protocol="fence"`` and ``False`` has no effect.
-        * ``cft_max_tokens_for_dispatch``, ``cft_max_tokens_for_combine``: no
-          effect.
+        * ``lamport=False`` selects fence. ``lamport=True`` keeps auto.
+        * ``lamport_max_tokens`` is an alias for ``auto_protocol_token_threshold``.
+          Set only one of them.
+        * ``cft=True`` selects fence. ``cft=False`` has no effect.
+        * ``cft_max_tokens_for_dispatch`` and ``cft_max_tokens_for_combine``
+          have no effect.
 
-        ``lamport``, ``lamport_max_tokens`` and ``cft`` cannot be combined with
-        a ``sync_protocol`` other than ``"auto"``, nor ``lamport=True`` with
-        ``cft=True``.
+        ``lamport``, ``lamport_max_tokens`` and ``cft`` require
+        ``sync_protocol="auto"``. Setting both ``lamport=True`` and
+        ``cft=True`` raises ``ValueError``.
     """
 
     backend_name: str = "nvlink_one_sided"

@@ -40,6 +40,7 @@ extensions = [
     "sphinx.ext.autosummary",
     "sphinx.ext.mathjax",
     "sphinx_gallery.gen_gallery",
+    "sphinx_reredirects",
 ]
 
 autodoc_default_flags = ["members"]
@@ -84,3 +85,24 @@ html_theme_options = {
     "light_logo": "FlashInfer-white-background.png",
     "dark_logo": "FlashInfer-black-background.png",
 }
+
+redirects = {
+    "generated/flashinfer.moe_ep.MoEEpDispatchResult": (
+        "flashinfer.moe_ep.MoEEpCommunication.html#flashinfer.moe_ep.MoEEpDispatchResult"
+    ),
+}
+
+
+def _moe_ep_signature(app, what, name, obj, options, signature, return_annotation):
+    # Show the dispatch result as a field table and document the full config
+    # constructor separately, below the recommended keyword arguments.
+    if what == "class" and name in {
+        "flashinfer.moe_ep.MoEEpDispatchResult",
+        "flashinfer.moe_ep.NVLinkOneSidedConfig",
+    }:
+        return "", None
+    return None
+
+
+def setup(app):
+    app.connect("autodoc-process-signature", _moe_ep_signature)

@@ -162,29 +162,24 @@ class QuantType(enum.Enum):
 
 @dataclass(frozen=True)
 class BootstrapConfig:
-    """Inputs each backend needs to construct a Fleet.
+    """Identify the expert-parallel group and this process's rank within it.
 
-    Backends consume only the fields they care about (NCCL-EP uses
-    ``nccl_comm`` / ``process_group`` + ``stream``; NIXL-EP uses
-    ``tcp_store``). Carrying all of them here lets a single bootstrap config
-    drive either backend.
+    Set ``world_size`` to the number of ranks in the EP group and ``rank``
+    to the rank within that group. For a subgroup, pass its
+    ``torch.distributed.ProcessGroup`` as ``process_group``. The NVLink
+    backends use this group by default to set up symmetric memory.
+    Mega kernels also use it for collectives.
 
-    ``world_size`` and ``rank`` describe the EP comm domain. When the host
-    framework uses a non-WORLD process group (e.g. vLLM expert parallel within
-    a PP stage), pass that group via ``process_group``; mega kernels then use
-    it for symmetric-memory setup and collectives instead of WORLD.
+    NIXL-EP uses ``tcp_store``. NCCL-EP uses ``stream`` and selects a
+    communicator in the following order.
 
-    Communicator resolution (NCCL-EP), in priority order:
-
-    * ``nccl_comm`` — an existing ``ncclComm_t`` (as an int). The Fleet
-      *adopts* it (wraps without taking ownership; it is never destroyed or
-      aborted by the Fleet), so a host — e.g. vLLM — can share the exact
-      communicator its process group already owns.
-    * ``process_group`` — a torch ``ProcessGroup`` to mirror. The Fleet
-      creates a *fresh* NCCL communicator over that group's membership (the
-      torch-version-robust pattern), letting the caller target a specific EP
-      subgroup rather than the default ``WORLD`` group.
-    * neither set — mirror the default process group.
+    1. If you pass ``nccl_comm`` as an integer ``ncclComm_t`` handle,
+       the Fleet uses it without taking ownership. The host remains
+       responsible for destroying it.
+    2. If you pass ``process_group``, the Fleet creates a new NCCL
+       communicator with the same membership.
+    3. Otherwise, the Fleet creates a new communicator for the default
+       process group.
     """
 
     world_size: int

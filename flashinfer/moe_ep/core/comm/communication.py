@@ -1,37 +1,14 @@
-"""MoEEpCommunication — self-contained expert-parallel dispatch/combine.
+"""Expert-parallel communication for split MoE layers.
 
-Split-path comm backends come in two peer kinds, and ``MoEEpSplitLayer``
-accepts either through ``SplitConfig(comm=...)``:
+A :class:`MoEEpCommunication` instance owns the workspace for an EP group.
+Each step dispatches tokens to the ranks that own their selected experts
+and combines the results on each token's source rank. See
+:class:`MoEEpDispatchResult` for the receive layout.
 
-* :class:`MoEEpCommunication` (this module): one long-lived object per EP
-  group that owns its workspace and exposes ``dispatch``/``combine``
-  directly; per-step routing state lives in that workspace. The NVLink
-  backends (one-sided, Cake, two-sided) implement it.
-* :class:`~flashinfer.moe_ep.core.comm.fleet.Fleet` /
-  :class:`~flashinfer.moe_ep.core.comm.handle.Handle`: the native API of the
-  NCCL-EP and NIXL-EP backends, mirroring their group / per-step-handle
-  model.
-
-A ``MoEEpCommunication`` backend moves routed tokens to the ranks that own
-their experts (``dispatch``) and brings the expert outputs back to the ranks
-the tokens came from (``combine``). Every backend implements the same
-rank-major contract:
-
-* ``dispatch`` returns ``ep_size * tokens_per_rank`` receive rows. Each token
-  arrives at most once per rank, in one row, together with its full top-k
-  routing. Which row a token lands in is backend-defined; ``combine`` expects
-  each row's result in the same row.
-* Received ``topk_ids`` are GLOBAL expert ids. Rows that carry no token have
-  every id set to ``MoEEpCommParams.invalid_expert_id``. Picks owned by
-  another rank are either that rank's expert id or ``invalid_expert_id``; the
-  expert computation must only evaluate ids in this rank's local expert range.
-* The expert computation applies ``topk_weights`` and reduces over this
-  rank's local experts, producing one output row per received row.
-* ``combine`` sums each token's per-rank partial results into
-  ``[local_num_tokens, hidden]`` on its source rank.
-
-Backends register themselves with :func:`register_communication` at import
-time and are instantiated through :func:`create_communication`.
+The NVLink backends implement this interface. NCCL-EP and NIXL-EP use
+:class:`~flashinfer.moe_ep.core.comm.fleet.Fleet` and
+:class:`~flashinfer.moe_ep.core.comm.handle.Handle`. Both interfaces work
+with ``SplitConfig(comm=...)``.
 """
 
 from __future__ import annotations
@@ -70,16 +47,21 @@ _DISPATCH_BYTES_PER_TOKEN: "dict[str, Callable[[int], int]]" = {
 
 @dataclass(frozen=True)
 class MoEEpCommParams:
-    """EP sizing shared by every communication backend.
+    """Describe the expert group and size the communication buffers.
 
-    ``max_tokens_per_rank`` bounds the number of tokens any rank dispatches in
-    one call and sizes the backend's receive buffers. ``hidden_size`` and
-    ``dtype`` describe the unquantized token row, which is also what the
-    expert computation hands to ``combine``. ``dispatch_format`` is the
-    :class:`~flashinfer.fused_moe.QuantFormat` of the activations as
-    dispatched, values plus per-token scale factors; ``None`` dispatches
-    unquantized ``dtype`` rows. Backends that reserve buffers per dispatched
-    byte size them from :attr:`dispatch_bytes_per_token`.
+    ``max_tokens_per_rank`` is the maximum number of input tokens any rank
+    can dispatch in one call. Set it when creating the backend. For smaller
+    batches, pass a lower ``runtime_max_tokens_per_rank`` to
+    :meth:`MoEEpCommunication.dispatch` to reduce the number of receive slots.
+
+    The EP group divides ``num_experts`` evenly among its ranks. Each token
+    selects ``top_k`` experts by global ID in ``[0, num_experts)``.
+    Reserve an ``invalid_expert_id`` outside this range for padding.
+
+    ``hidden_size`` and ``dtype`` describe the unquantized activations and the
+    expert outputs. For quantized dispatch, set ``dispatch_format`` to the
+    :class:`~flashinfer.fused_moe.QuantFormat` of the input activations.
+    :attr:`dispatch_bytes_per_token` includes per-token scale factors.
     """
 
     num_experts: int
@@ -135,13 +117,44 @@ class MoEEpCommParams:
 
 @dataclass(frozen=True)
 class MoEEpDispatchResult:
-    """Rank-major receive buffers produced by :meth:`MoEEpCommunication.dispatch`.
+    """Tokens and routing information returned by :meth:`MoEEpCommunication.dispatch`.
 
-    All tensors have ``ep_size * tokens_per_rank`` rows (see the module
-    docstring for the row contract). They may be views into backend-owned
-    buffers that stay valid until the matching :meth:`combine`.
-    ``extra_payloads`` holds the received rows of the dispatch's
-    ``extra_payloads``, in their order.
+    **Layout.** Each source rank has a block of ``tokens_per_rank`` slots.
+    The total number of slots is ``S = ep_size * tokens_per_rank``. All
+    per-token tensors use the same slot for a given token. In each unused
+    slot, dispatch sets all expert IDs to ``invalid_expert_id``. Ignore
+    the other data in those slots.
+
+    .. list-table::
+       :header-rows: 1
+       :widths: 34 66
+
+       * - Field
+         - Type, shape and meaning
+       * - ``hidden_states``
+         - ``[S, D]`` tensor of activations. ``D`` is the width of the
+           dispatched data, which may be packed.
+       * - ``topk_ids``
+         - ``[S, top_k]`` tensor of global expert IDs. Evaluate only IDs that
+           belong to this rank. Other ranks' IDs may be masked with
+           ``invalid_expert_id``.
+       * - ``topk_weights``
+         - ``[S, top_k]`` tensor of routing weights, or ``None`` if omitted.
+       * - ``tokens_per_rank``
+         - ``int``. Number of slots per source rank, including unused slots.
+       * - ``hidden_states_scale``
+         - ``[S, K]`` tensor of ``K`` scale factors per token, or ``None``
+           if omitted.
+       * - ``eplb_gathered_stats``
+         - ``[ep_size, n]`` tensor of ``int32`` values for expert-parallel
+           load balancing (EPLB). Each rank contributes ``n`` statistics.
+           ``None`` if ``eplb_local_stats`` was omitted.
+       * - ``extra_payloads``
+         - Tuple of ``[S, cols]`` tensors in dispatch order. Each keeps
+           its input width and dtype. The tuple is empty if none were sent.
+
+    These tensors may share workspace memory. Copy any data you need to
+    keep before calling :meth:`MoEEpCommunication.combine`.
     """
 
     hidden_states: "torch.Tensor"
@@ -154,14 +167,12 @@ class MoEEpDispatchResult:
 
 
 class MoEEpCommunication(ABC):
-    """Self-contained MoE expert-parallel dispatch/combine backend.
+    """Dispatch tokens to expert ranks and combine the results on their source ranks.
 
-    The peer of the Fleet/Handle transports; see the module docstring.
-
-    One instance serves one EP group and one in-flight dispatch/combine pair
-    at a time: every :meth:`dispatch` must be followed by exactly one
-    :meth:`combine` before the next :meth:`dispatch`. All ranks of the group
-    must issue the same sequence of calls.
+    Use :func:`create_communication` to create an instance for the EP group.
+    Reuse it across steps. All ranks must call :meth:`dispatch` and
+    :meth:`combine` in the same order. Finish each pair before starting
+    another dispatch on the same workspace.
     """
 
     backend_name: ClassVar[str]
@@ -229,33 +240,42 @@ class MoEEpCommunication(ABC):
     ) -> MoEEpDispatchResult:
         """Send each token to the ranks that own its selected experts.
 
+        Each destination receives the token once, even if it owns several
+        of the selected experts. All ranks must agree on which optional
+        tensors they supply. A rank with no input tokens still participates
+        with empty per-token tensors.
+
         Parameters
         ----------
         hidden_states : torch.Tensor
-            ``[local_num_tokens, *]`` token rows, unquantized or quantized.
+            ``[local_num_tokens, D]`` activations, where ``D`` depends on
+            ``MoEEpCommParams.dispatch_format``.
         topk_ids : torch.Tensor
-            ``[local_num_tokens, top_k]`` global expert ids.
+            ``[local_num_tokens, top_k]`` global expert IDs.
         topk_weights : torch.Tensor, optional
-            ``[local_num_tokens, top_k]`` routing weights, forwarded with the
-            tokens so the expert computation can apply them.
+            ``[local_num_tokens, top_k]`` routing weights for the selected
+            experts.
         hidden_states_scale : torch.Tensor, optional
-            ``[local_num_tokens, *]`` per-token scale factors of quantized
-            ``hidden_states``, forwarded row-aligned with them.
+            ``[local_num_tokens, K]`` scale factors for quantized activations,
+            with ``K`` values per token.
         runtime_max_tokens_per_rank : int, optional
-            Largest ``local_num_tokens`` over all ranks for this step, at most
-            ``MoEEpCommParams.max_tokens_per_rank`` and greater than zero; it sets
-            ``tokens_per_rank`` of the result. Every rank must pass the same
-            value. ``None`` uses ``MoEEpCommParams.max_tokens_per_rank``, which
-            keeps shapes static (e.g. for CUDA graphs).
+            Positive upper bound on the number of input tokens on any rank
+            in this step. Pass the same value on every rank. It cannot exceed
+            ``MoEEpCommParams.max_tokens_per_rank``. The default (``None``)
+            uses that full capacity.
         eplb_local_stats : torch.Tensor, optional
-            This rank's expert-load statistics, all-gathered alongside the
-            dispatch by backends that support it.
-        extra_payloads : Sequence[torch.Tensor]
-            Further contiguous 2-D ``[local_num_tokens, cols]`` per-token
-            tensors of any dtype on the same device as ``hidden_states``,
-            forwarded row-aligned with ``hidden_states``, bytes unchanged.
-            Every rank passes the same number of them, with the same row
-            widths and dtypes, in a step.
+            A 1-D ``int32`` tensor of expert load statistics for expert-parallel
+            load balancing (EPLB). Dispatch gathers these statistics from all ranks.
+        extra_payloads : Sequence[torch.Tensor], optional
+            Additional contiguous ``[local_num_tokens, cols]`` tensors on the
+            same device as ``hidden_states``. All ranks must agree on their
+            number, order, widths and dtypes. See the selected backend for
+            alignment and workspace requirements.
+
+        Returns
+        -------
+        :class:`MoEEpDispatchResult`
+            Received tokens and routing information, grouped by source rank.
         """
 
     @abstractmethod
@@ -265,30 +285,48 @@ class MoEEpCommunication(ABC):
         *,
         output: "torch.Tensor | None" = None,
     ) -> "torch.Tensor":
-        """Return each token's expert outputs, summed over ranks.
+        """Sum each token's expert outputs and return the result to its source rank.
 
         Parameters
         ----------
         expert_output : torch.Tensor
-            ``[ep_size * tokens_per_rank, hidden]`` (or the equivalent
-            ``[ep_size, tokens_per_rank, hidden]``) per-row outputs of the
-            expert computation, already weighted and reduced over this rank's
-            local experts.
+            ``[ep_size * tokens_per_rank, hidden_size]`` or
+            ``[ep_size, tokens_per_rank, hidden_size]``. For each received
+            token, apply the routing weights, sum the local expert outputs
+            and store the result in the corresponding receive slot.
         output : torch.Tensor, optional
-            Preallocated ``[local_num_tokens, hidden]`` result buffer.
+            Reusable ``[local_num_tokens, hidden_size]`` result buffer with
+            the same dtype as ``expert_output``. If omitted, the backend
+            allocates the result.
+
+        Returns
+        -------
+        torch.Tensor
+            Combined results in the original local token order. If you
+            supplied ``output``, the method returns that tensor.
         """
 
     def get_combine_input_buffer(self, dtype: "torch.dtype") -> "torch.Tensor | None":
-        """Backend-owned buffer the expert computation may write its output into.
+        """Return a buffer for local expert outputs, or ``None`` if unavailable.
 
-        Passing the returned tensor to :meth:`combine` saves a copy. Valid only
-        between :meth:`dispatch` and :meth:`combine`. Backends without such a
-        buffer return ``None``.
+        Set ``dtype`` to the expert output type. It determines how the
+        ``[ep_size * tokens_per_rank, hidden_size]`` view interprets the
+        workspace and how many bytes it needs. No data is converted.
+
+        Writing directly into this buffer can save a copy. Use it only between
+        :meth:`dispatch` and the matching :meth:`combine`.
         """
         return None
 
     def destroy(self) -> None:  # noqa: B027 - intentional no-op default
-        """Release backend resources. Collective on every rank, idempotent."""
+        """Release this instance's resources on every EP rank.
+
+        For an instance created with :func:`create_communication`, call this
+        after all ranks have finished their last :meth:`combine` and any
+        CUDA graph replays, before tearing down the process group. Repeated
+        calls are safe. If a split layer created the instance, calling
+        ``layer.destroy()`` also releases it.
+        """
 
 
 def register_communication(
@@ -338,11 +376,16 @@ def create_communication(
     backend: Any,
     **options: Any,
 ) -> MoEEpCommunication:
-    """Instantiate the registered communication backend named by ``backend``.
+    """Create a dispatch and combine backend for an expert-parallel group.
 
-    ``backend`` is a backend name or a backend config object (anything with a
-    ``backend_name`` attribute). A config object is passed to the backend as
-    ``config``; ``options`` are forwarded as keyword arguments.
+    Call this on every EP rank with a :class:`BootstrapConfig` identifying
+    the group and :class:`MoEEpCommParams` describing the tokens and experts.
+    Select the backend by name or with a config such as
+    :class:`NVLinkOneSidedConfig`. Additional keyword arguments go to the
+    backend constructor.
+
+    Reuse the returned :class:`MoEEpCommunication` across steps. Call
+    :meth:`MoEEpCommunication.destroy` on each rank after the last step.
     """
     name = communication_backend_name(backend)
     cls = _COMMUNICATION_REGISTRY.get(name)
