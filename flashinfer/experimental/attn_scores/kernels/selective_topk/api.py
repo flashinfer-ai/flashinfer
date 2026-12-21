@@ -32,6 +32,8 @@ class ThrowawayTopK:
     in [0, N] and FP8 scales for all N keys on each replay. With candidate blocks,
     active rows start at zero. Each block addresses eight keys. Candidate valid
     lengths are writable K1 scratch. Returned indices address the source keys.
+    acc_dtype=torch.float16 (native_fp16 only) also accumulates the filter's QK
+    dots in FP16; see FP8MQATopKWrapper for the Q rescale it implies.
     """
 
     def __init__(
@@ -52,8 +54,10 @@ class ThrowawayTopK:
         model_config=None,
         pdl=True,
         math_mode="relu_strict",
+        acc_dtype=torch.float32,
         out=None,
         _score_ends=None,
+        _token_score_buffers=None,
         compression_ratio=None,
         _validate_numerics=True,
         candidate_k_block_ids=None,
@@ -266,8 +270,10 @@ class ThrowawayTopK:
             _filter_config=_filter_config,
             pdl=self.pdl,
             math_mode=math_mode,
+            acc_dtype=acc_dtype,
             out=out,
             _score_ends=_score_ends,
+            _token_score_buffers=_token_score_buffers,
             _validate_numerics=_validate_numerics,
             compression_ratio=compression_ratio,
             candidate_k_block_ids=candidate_k_block_ids,

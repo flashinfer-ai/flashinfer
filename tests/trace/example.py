@@ -67,6 +67,10 @@ gdn_prefill_gates_q4_k4_v8_d128.json
 gdn_prefill_paged_q4_k4_v8_d128_ps64.json
 gdn2_prefill_qk4_v8_d128.json
 gdp_prefill_n2_qk4_v8_d128.json
+gdp_conv_replay_banked_f16_t4_h8_rc8_s12.json
+gdp_conv_replay_canonical_f16_t4_h8_rc8_r16.json
+gdp_gated_rmsnorm_h8.json
+gdp_gated_rmsnorm_2d_h8.json
 sdsa_gather_key_sample_page_size64_dim128.json
 sdsa_group_union_masks_top_k2048.json
 sdsa_gather_nvfp4_kv_cache_by_position_heads1_ps64_pd128_sd16_k512_one1_cd512_sides2.json
@@ -79,6 +83,7 @@ gemm_bf16_N256_K7168.json
 gemm_bf16_N4096_K4096.json
 gemm_tf32_N256_K8192.json
 gemm_fp4_N2048_K7168_block_size16.json
+mm_fp4_gelu_quantize_N4352_kp576.json
 gemm_fp8_N1536_K7168.json
 mm_bf16_fp8_N4096_K4096.json
 mm_fp16_fp8_N4096_K4096.json
@@ -128,6 +133,8 @@ prims_ts_decode_mla_one_shot_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
 prims_ts_decode_mla_one_shot_h128_d_qk576_ckv512_kpe64_ps32_sq4_scales_tf.json
 prims_ts_decode_mla_one_shot_cp8_i128_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
 prims_ts_decode_mla_wrapper_causal_maxq4_maxk2048_h128_d_qk576_ckv512_kpe64_ps32_sq4.json
+prims_ts_q_token_kv_block_sparse_packed_shared_bf16_q_bf16_kv_h32_kv4_d128_ps32_topk16.json
+prims_ts_q_token_kv_block_sparse_wrapper_packed_shared_bf16_q_bf16_kv_h32_kv4_d128_ps32_topk16_kb4_maxk2048_g4.json
 mm_bf16_fp4_cudnn_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_N2048_K7168_block_size16.json
 mm_bf16_fp4_cute_dsl_native_sf1d_N256_K1024_K_packed512_block_size16_SF_dim_016384.json
@@ -956,6 +963,17 @@ try:
 except Exception:
     pass  # Requires Blackwell (SM100+)
 
+# Dense NVFP4 GEMM with a tanh-GELU and NVFP4 output epilogue (SM120/SM121).
+try:
+    from flashinfer.trace.templates.gemm import _mm_fp4_gelu_quantize_init
+
+    flashinfer.mm_fp4_gelu_quantize(
+        **_mm_fp4_gelu_quantize_init(M=1984, N=4352, K_packed=576, device=device)
+    )
+except Exception:
+    pass  # Requires SM12x.
+
+
 # ── SVDQuant fused NVFP4 GEMM (Blackwell: M×3072@3072×3072, rank 32) ─────────
 try:
     M, K, N, RANK = 128, 3072, 3072, 32
@@ -1423,6 +1441,30 @@ with contextlib.suppress(Exception):
         gp2_N,
         cu_seqlens=gp2_cu_seqlens,
     )
+
+# ── GDP conv + replay speculative decode, T=4, H=8, both history layouts, and the
+#    standalone gated RMSNorm, 3-D and 2-D rows (SM100/SM103) ────────────────────
+# Suppressed like the GDP prefill example: without CuTe DSL (or on a compile failure)
+# the later examples still run.
+with contextlib.suppress(Exception):
+    if flashinfer.utils.get_compute_capability(torch.device(device)) in (
+        (10, 0),
+        (10, 3),
+    ):
+        import flashinfer.gdp_conv_replay_decode as gdp_decode  # noqa: PLC0415
+
+        for gdp_layout in ("banked", "canonical"):
+            gdp_decode.gdp_conv_replay(
+                **gdp_decode.gdp_conv_replay.fi_init(
+                    batch_size=8, pool_size=16, conv_lines=16, hist_layout=gdp_layout
+                )
+            )
+        gdp_decode.gdp_gated_rmsnorm(
+            **gdp_decode.gdp_gated_rmsnorm.fi_init(num_tokens=32)
+        )
+        gdp_decode.gdp_gated_rmsnorm(
+            **gdp_decode.gdp_gated_rmsnorm.fi_init(num_tokens=32, flat=True)
+        )
 
 # ── GDN decode (Qwen3-Next TP=4, qk=4/v=8/d=128) ────────────────────────────
 B, H, HV, K = 4, 4, 8, 128
@@ -3179,6 +3221,93 @@ for _pts_semantic_PS in (32, 4):
                 workspace_buffer=_pts_workspace,
             )
             _pts_wrapper.run(_pts_q, _pts_cache, _pts_seq_lens, _pts_block_tables)
+
+
+# PrimTS QToken-KvBlock-Sparse-Attention: packed one-shot and reusable wrapper
+# public surfaces (SM100/SM103/SM107).
+with contextlib.suppress(Exception):
+    _qt_B, _qt_total_q = 2, 8
+    _qt_Hq, _qt_Hkv, _qt_D, _qt_PS = 32, 4, 128, 32
+    _qt_topk, _qt_max_kv, _qt_G, _qt_kb = 16, 2048, 4, 4
+    _qt_pages_per_req = _qt_max_kv // _qt_PS
+    _qt_num_pages = _qt_B * _qt_pages_per_req
+    _qt_q = torch.randn(_qt_total_q, _qt_Hq, _qt_D, dtype=torch.bfloat16, device=device)
+    _qt_k = torch.zeros(
+        _qt_num_pages, _qt_Hkv, _qt_PS, _qt_D, dtype=torch.bfloat16, device=device
+    )
+    _qt_v = torch.zeros_like(_qt_k)
+    for _qt_req in range(_qt_B):
+        _qt_page = _qt_req * _qt_pages_per_req
+        _qt_k[_qt_page, :, :4, :] = torch.randn(
+            _qt_Hkv, 4, _qt_D, dtype=torch.bfloat16, device=device
+        )
+        _qt_v[_qt_page, :, :4, :] = torch.randn(
+            _qt_Hkv, 4, _qt_D, dtype=torch.bfloat16, device=device
+        )
+    _qt_block_table = torch.arange(
+        _qt_num_pages, dtype=torch.int32, device=device
+    ).view(_qt_B, _qt_pages_per_req)
+    _qt_indexer_block_ids = torch.zeros(
+        _qt_total_q, _qt_topk, dtype=torch.int32, device=device
+    )
+    _qt_token_to_request = torch.tensor(
+        [0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32, device=device
+    )
+    _qt_query_positions = torch.tensor(
+        [0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.int32, device=device
+    )
+    _qt_qo_indptr = torch.tensor([0, 4, 8], dtype=torch.int32, device=device)
+    _qt_ws_size = flashinfer.get_q_token_kv_block_sparse_workspace_size(
+        _qt_q,
+        _qt_k,
+        _qt_block_table,
+        block_topk=_qt_topk,
+        max_seq_len_kv=_qt_max_kv,
+        qo_indptr=_qt_qo_indptr,
+        group_size=_qt_G,
+        kv_block_size=_qt_kb,
+    )
+    _qt_workspace = torch.zeros(_qt_ws_size, dtype=torch.int8, device=device)
+    flashinfer.q_token_kv_block_sparse_attention_with_paged_kv_cache(
+        _qt_q,
+        (_qt_k, _qt_v),
+        _qt_block_table,
+        _qt_indexer_block_ids,
+        _qt_token_to_request,
+        _qt_query_positions,
+        _qt_workspace,
+        max_seq_len_kv=_qt_max_kv,
+        group_size=_qt_G,
+        kv_block_size=_qt_kb,
+        qo_indptr=_qt_qo_indptr,
+    )
+    _qt_wrapper = flashinfer.QTokenKvBlockSparsePagedTSWrapper()
+    _qt_wrapper.plan(
+        _qt_qo_indptr.numel() - 1,
+        _qt_Hq,
+        _qt_Hkv,
+        _qt_D,
+        _qt_kb,
+        _qt_PS,
+        _qt_topk,
+        _qt_max_kv,
+        device=_qt_q.device,
+        workspace_buffer=_qt_workspace,
+        packed_query=True,
+        group_size=_qt_G,
+        q_dtype=_qt_q.dtype,
+        kv_dtype=_qt_k.dtype,
+        out_dtype=_qt_q.dtype,
+    )
+    _qt_wrapper.run(
+        _qt_q,
+        (_qt_k, _qt_v),
+        _qt_block_table,
+        _qt_indexer_block_ids,
+        _qt_token_to_request,
+        _qt_query_positions,
+        qo_indptr=_qt_qo_indptr,
+    )
 
 
 # PrimTS MLA decode: the same causal SQ4 contract through all three public

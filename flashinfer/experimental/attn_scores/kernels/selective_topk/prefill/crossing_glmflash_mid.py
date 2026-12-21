@@ -12,6 +12,7 @@
 """Reference-style coarse histogram, exact crossing-bin refinement, radix fallback."""
 
 from .. import memory as indexer_memory
+from ...._compile_cache import disk_cached_compile
 from ..pdl import pdl_prologue
 from .short_domain import candidate_bounds
 from .boundary_extremes import select_extreme
@@ -703,6 +704,7 @@ class Crossing:
 
 
 @functools.lru_cache(maxsize=128)
+@disk_cached_compile("selector_glmflash_mid", omit_defaults=("arena_cols",))
 def compile_selector(
     k,
     dtype,
@@ -721,15 +723,19 @@ def compile_selector(
     register_cache=False,
     pdl=False,
     exhaustive=False,
+    arena_cols=0,
 ):
     tensors = []
     for i, (d, ndim) in enumerate(signature):
         dims = tuple(cute.sym_int() for _ in range(ndim))
+        if arena_cols and i == 4:
+            dims = (dims[0], k)
         if i == 0:
+            columns = arena_cols or candidate_cols
             t = cute.runtime.make_fake_tensor(
                 DTYPES[d],
-                (dims[0], candidate_cols) if candidate_cols else dims,
-                stride=(candidate_cols if candidate_cols else cute.sym_int64(), 1),
+                (dims[0], columns) if columns else dims,
+                stride=(columns or cute.sym_int64(), 1),
                 assumed_align=16,
             )
         else:

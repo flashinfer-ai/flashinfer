@@ -80,8 +80,10 @@ def test_native_half_cutoff_and_independent_math(benchmark, native_first, failur
         with pytest.raises(AssertionError, match=failure):
             benchmark._check_reference(**options)
     else:
-        result = benchmark._check_reference(**options)
+        result, recall = benchmark._check_reference(**options)
         assert result["selective"] == 0
+        # The recall is against the FP32 scores, where key 1 alone is the top-1.
+        assert recall == {"full_gvr2": 1.0, "selective": 0.0}
         assert 0 < result["native_producer_fp32"] < 1e-4
 
 
@@ -120,7 +122,7 @@ def test_benchmark_cutoff_and_order(benchmark, deterministic, sort, indices, fai
         with pytest.raises(AssertionError, match=failure):
             benchmark._check_reference(**args)
     else:
-        assert benchmark._check_reference(**args)["selective"] == 0
+        assert benchmark._check_reference(**args)[0]["selective"] == 0
 
 
 def test_benchmark_native_tie_with_fp32_logits(benchmark):
@@ -139,7 +141,7 @@ def test_benchmark_native_tie_with_fp32_logits(benchmark):
         rtol=0,
     )
     assert (
-        benchmark._check_reference({"selective": torch.tensor([[0]])}, **options)[
+        benchmark._check_reference({"selective": torch.tensor([[0]])}, **options)[0][
             "selective"
         ]
         == 0
@@ -500,6 +502,8 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
         ("candidate_capacity", 0),
         ("deterministic", False),
         ("sort", False),
+        ("acc_dtype", torch.float32),
+        ("return_topk_scores", False),
     ):
         parameter = inspect.signature(public).parameters[name]
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
@@ -532,7 +536,24 @@ def test_continuous_public_dispatch_and_signatures(continuous_dispatch):
     assert seen["candidate_capacity"] == 0
     assert seen["deterministic"] is op.deterministic is False
     assert seen["sort"] is op.sort is False
+    assert seen["return_topk_scores"] is op.return_topk_scores is False
     assert op.top_k == seen["top_k"]
+    assert seen["acc_dtype"] == torch.float32
+    scored = public(
+        max_context_length=131072,
+        max_chunk_size=64,
+        max_batch_size=1,
+        device="cuda",
+        backend="cutedsl",
+        num_heads=64,
+        top_k=2048,
+        logits_dtype=torch.float16,
+        math_mode="native_fp16",
+        acc_dtype=torch.float16,
+        return_topk_scores=True,
+    )
+    assert seen["return_topk_scores"] is scored.return_topk_scores is True
+    assert seen["acc_dtype"] == torch.float16
     assert op.plan(1, 2) == (
         (1, 2),
         {"num_query_rows": None, "next_n": None, "host_length_hints": None},
@@ -636,6 +657,71 @@ def test_candidate_public_dispatch(
     if publish_candidate_blocks:
         assert op.candidate_blocks is blocks
         assert op.candidate_valid_lens is valid_lens
+
+
+_FP16_ACC = dict(
+    math_mode="native_fp16",
+    qkv_dtype="fp8",
+    num_heads=64,
+    logits_dtype=torch.float16,
+    top_k=2048,
+)
+
+
+def test_selective_acc_dtype_accepted():
+    from flashinfer.experimental.attn_scores._selective_math_policy import (
+        validate_acc_dtype,
+    )
+
+    assert validate_acc_dtype(torch.float16, **_FP16_ACC) == torch.float16
+    # H32 also accumulates in FP16 with top_k = 512 (GLM-5.3-Flash); H64 does not.
+    h32 = {**_FP16_ACC, "num_heads": 32, "top_k": 512}
+    assert validate_acc_dtype(torch.float16, **h32) == torch.float16
+    # H4 accumulates in FP16 for all supported top_k values (512, 1024, 2048).
+    for top_k in (512, 1024, 2048):
+        h4 = {**_FP16_ACC, "num_heads": 4, "top_k": top_k}
+        assert validate_acc_dtype(torch.float16, **h4) == torch.float16
+    for other in (torch.bfloat16, None):
+        with pytest.raises(ValueError, match="acc_dtype must be"):
+            validate_acc_dtype(other, **_FP16_ACC)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"math_mode": "native_bf16"},
+        {"math_mode": "relu_fast"},
+        {"qkv_dtype": "mxfp4"},
+        {"qkv_dtype": "mxfp8"},
+        {"num_heads": 8},
+        {"logits_dtype": torch.float32},
+        {"top_k": 512},
+        {"num_heads": 32, "top_k": 1024},
+    ],
+    ids=[
+        "native_bf16",
+        "relu_fast",
+        "mxfp4",
+        "mxfp8",
+        "h8",
+        "fp32_logits",
+        "h64_top_k512",
+        "h32_top_k1024",
+    ],
+)
+def test_selective_acc_dtype_rejected(change):
+    from flashinfer.experimental.attn_scores._selective_math_policy import (
+        validate_acc_dtype,
+    )
+
+    options = {**_FP16_ACC, **change}
+    # FP32 accumulation is the default and is accepted with every mode.
+    assert validate_acc_dtype(torch.float32, **options) == torch.float32
+    with pytest.raises(ValueError, match="acc_dtype=torch.float16 requires") as error:
+        validate_acc_dtype(torch.float16, **options)
+    # The message names the values it was given.
+    for name, value in change.items():
+        assert f"{name}={value!r}" in str(error.value)
 
 
 def test_selective_warning_and_lazy_import_in_fresh_process():
@@ -767,3 +853,129 @@ def test_candidate_rejects_invalid_dispatch_before_cuda(option, value, message):
     opts[option] = value
     with pytest.raises(ValueError, match=message):
         FP8MQATopKWrapper(**opts)
+
+
+@pytest.mark.skipif(
+    not _supports_selective_gpu(), reason="requires SM100/SM103 and CuTe DSL"
+)
+def test_benchmark_cli_fp16_accumulation(tmp_path):
+    import json
+    import subprocess
+
+    script = (
+        Path(__file__).resolve().parents[3]
+        / "benchmarks/bench_fp8_mqa_selective_logits.py"
+    )
+    output = tmp_path / "result.json"
+    arguments = "--q 64 --kv 4096 --num-heads 32 --top-k 512 --input-distribution model"
+    arguments += " --q-full-range"
+    arguments += " --math-mode native_fp16 --logits-dtype float16 --acc-dtype float16"
+    arguments += " --warmups 1 --repeats 2 --settle-seconds 0"
+    run = subprocess.run(
+        [sys.executable, str(script), *arguments.split(), "--output", str(output)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    data = json.loads(output.read_text())
+    assert data["status"] == "complete" and "PASS H32" in run.stdout
+    assert len(data["rows"]) == 1
+    # What the wrapper was given, and what its filter accumulates in.
+    assert data["rows"][0]["acc_dtype"] == "float16"
+    assert data["rows"][0]["filter_acc_dtype"] == "float16"
+    # The recall is against the Q as passed in, not the Q the filter rescales.
+    assert data["rows"][0]["q_full_range"] is True
+    recall = data["rows"][0]["correctness"]["topk_recall"]
+    assert recall["full_gvr2"] >= 0.999 and 0.99 <= recall["selective"] <= 1.0
+
+
+@pytest.mark.parametrize("flag", [0, 1, "true"])
+def test_return_topk_scores_requires_bool(flag):
+    from flashinfer.attn_scores import FP8MQATopKWrapper
+
+    for backend, heads, ratio in (("cutedsl", 32, 1), ("auto", 4, 4)):
+        with pytest.raises(TypeError, match="return_topk_scores"):
+            FP8MQATopKWrapper(
+                max_context_length=8192,
+                num_heads=heads,
+                top_k=512,
+                compression_ratio=ratio,
+                max_chunk_size=64,
+                max_batch_size=1,
+                device="cuda",
+                backend=backend,
+                return_topk_scores=flag,
+            )
+
+
+def test_selective_compile_cache_includes_gvr_source():
+    from pathlib import Path
+    from flashinfer.experimental.attn_scores._compile_cache import _source_files
+
+    gvr = str(
+        Path(__file__).resolve().parents[3]
+        / "flashinfer"
+        / "topk_varlen"
+        / "kernels"
+        / "gvr2_topk_decode.py"
+    )
+    assert gvr in _source_files()
+
+
+def test_compile_cache_falls_back_on_lock_oserror(monkeypatch):
+    from flashinfer.experimental.attn_scores import _compile_cache as cache
+
+    calls = []
+
+    def fake_build(module, name, compile_fn, sources, **kwargs):
+        raise PermissionError("read-only lock dir")
+
+    monkeypatch.setattr(cache, "build_and_load_cute_dsl_kernel", fake_build)
+    monkeypatch.setattr(cache, "_compile_in_process", lambda fn: fn())
+
+    @cache.disk_cached_compile("lock_test")
+    def compile_entry(x):
+        calls.append(x)
+        return f"compiled:{x}"
+
+    assert compile_entry(7) == "compiled:7"
+    assert calls == [7]
+
+    # An OSError raised inside compile_fn itself must propagate, not retry.
+    def fake_build_runs(module, name, compile_fn, sources, **kwargs):
+        return compile_fn()
+
+    monkeypatch.setattr(cache, "build_and_load_cute_dsl_kernel", fake_build_runs)
+
+    @cache.disk_cached_compile("compile_err_test")
+    def failing_entry():
+        raise OSError("compiler failed")
+
+    with pytest.raises(OSError, match="compiler failed"):
+        failing_entry()
+
+
+def test_pooled_and_paged_geometry_validation():
+    pytest.importorskip("cutlass")
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.fp8_queue_recovery import (
+        FP8PrefillMQALogitsKernel,
+    )
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.prefill.pooled_selection import (
+        PooledSelector,
+        compile_pooled_selector,
+    )
+
+    with pytest.raises(ValueError, match="multiple-of-4"):
+        PooledSelector(5, 1, 2)
+    with pytest.raises(ValueError, match="pooled capacity"):
+        compile_pooled_selector(512, 1, 2, arena_cols=10)
+    for page_size, block_kv in ((128, 64), (64, 64), (64, 96)):
+        with pytest.raises(ValueError, match="invalid paged recovery geometry"):
+            FP8PrefillMQALogitsKernel(
+                num_heads=64,
+                mode="recover",
+                paged_kv=True,
+                page_size=page_size,
+                block_kv=block_kv,
+            )

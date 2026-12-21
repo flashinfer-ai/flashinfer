@@ -139,7 +139,7 @@ def create_softmax_task(
                             mask,
                             lambda: sp.compute_row_max(row_max=row_max),
                         )
-                        if tmem_sp.cfg.corr_skip_threshold_log2 > 0:
+                        if tmem_sp.cfg.softmax_rescale_threshold_log2 > 0:
                             row_max = sp.freeze_row_max(
                                 old_row_max=old_row_max,
                                 row_max=row_max,
@@ -751,7 +751,7 @@ def create_softmax_task(
                         lambda: sp.compute_row_max(row_max=row_max),
                         fixed_dense_k_tail_in_fallback=True,
                     )
-                if tmem_sp.cfg.corr_skip_threshold_log2 > 0:
+                if tmem_sp.cfg.softmax_rescale_threshold_log2 > 0:
                     row_max = sp.freeze_row_max(
                         old_row_max=old_row_max,
                         row_max=row_max,

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 
-from ......config import BootstrapConfig, FleetParams
+from ......config import BootstrapConfig, FinalizeMode, FleetParams
 from ......core.kernel.base import MegaKernelBackend
 from ......core.kernel.registry import register_mega_kernel
 from ......core.runtime import sm90_pull_fp8_runtime_requirements
@@ -59,6 +59,8 @@ class _EagerFlatPlan:
 def _resolve_gate_up_clamp(
     config: Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig,
 ) -> float | None:
+    if config.activation == "relu2":
+        return None
     if config.gate_up_clamp is not None:
         return config.gate_up_clamp
     return config.activation_clamp
@@ -98,10 +100,18 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
             "compact_pull_buffer": k.compact_pull_buffer,
             "fc2_act_scale_k": k.fc2_act_scale_k,
             "split_reduce_tail": k.enable_output_addend,
+            "fc1_activation": k.activation,
+            "defer_topk_reduce": k.finalize_mode is FinalizeMode.NONE,
+            "apply_routing_weights_before_fc2": k.apply_routing_weights_before_fc2,
         }
 
     def _knob_resolver_kwargs(self) -> dict[str, Any]:
-        return {"fc2_act_scale_k": self._kernel_config.fc2_act_scale_k}
+        k = self._kernel_config
+        return {
+            "fc2_act_scale_k": k.fc2_act_scale_k,
+            "fc1_activation": k.activation,
+            "defer_topk_reduce": k.finalize_mode is FinalizeMode.NONE,
+        }
 
     def _staging_kwargs(self) -> dict[str, Any]:
         return {}
@@ -142,6 +152,7 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
         build_inputs = self._eager_flat_builder(frontend, transformed_weights)
         if (
             build_inputs is None
+            or self.supports_unfinalized_output
             or not k.fast_math
             or k.activation_clamp is not None
             or len(transformed_weights) != 2
@@ -193,7 +204,7 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
         k = self._kernel_config
         frontend = workspace._frontend
         inputs = plan.inputs
-        clamp = k.gate_up_clamp
+        clamp = _resolve_gate_up_clamp(k)
         if (
             transformed_weights is not plan.weights
             or workspace._destroyed
@@ -237,6 +248,7 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
         super().__init__(config)
         self._kernel_config = config
         self.supports_output_addend = config.enable_output_addend
+        self.supports_unfinalized_output = config.finalize_mode is FinalizeMode.NONE
         # knobs="auto": the fused workspace starts from its token-bucket
         # heuristic, then the first compute collectively measures only the
         # compact offline candidate union and applies the winner in place.
@@ -324,10 +336,11 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
             hidden_size=fleet_params.token_hidden_size,
             humming_max_range=k.humming_max_range,
             expert_chunk_size=k.preprocess_expert_chunk_size,
+            fc1_activation=k.activation,
         )
 
     def _validate_transformed_kwargs(self) -> dict[str, Any]:
-        return {}
+        return {"fc1_activation": self._kernel_config.activation}
 
     def validate_transformed_weights(
         self,
@@ -443,6 +456,8 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
         ``MoEEpMegaLayer.forward``.
         """
         k = self._kernel_config
+        if self.supports_unfinalized_output:
+            raise ValueError("finalize_mode=NONE requires compute_unfinalized()")
         if output is None:
             if self._autotune_pending:
                 raise ValueError(self._autotune_output_error)
@@ -508,6 +523,58 @@ class Sm90PullMxfp4MegaKernelBackend(MegaKernelBackend):
                 f"{self._weight_format} zero-copy launch did not return an output view"
             )
         return view
+
+    def compute_unfinalized(
+        self,
+        workspace: Any,
+        transformed_weights: TransformedMegaWeights,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Per-route FC2 rows ``[T * top_k, hidden]``, weights, route map.
+
+        Row ``t * top_k + k`` is expert ``topk_ids[t, k]``'s output for token
+        ``t``. The weights are the staged routing weights, or ones when
+        ``apply_routing_weights_before_fc2`` already applied them. A masked
+        route (``topk_ids < 0``) returns a zero row and weight. All three
+        borrow workspace storage until the next launch on this workspace.
+        """
+        if not self.supports_unfinalized_output:
+            raise ValueError("compute_unfinalized() requires finalize_mode=NONE")
+        k = self._kernel_config
+        num_tokens = staged_tokens(workspace.topk_idx)
+        if num_tokens is None:
+            raise ValueError("compute_unfinalized() requires stage_inputs() first")
+        rows = self._frontend_function("hopper_{}_mega_moe")(
+            None,
+            transformed_weights[0],
+            transformed_weights[1],
+            workspace,
+            num_tokens=num_tokens,
+            gate_up_clamp=_resolve_gate_up_clamp(k),
+            activation_clamp=k.activation_clamp,
+            fast_math=k.fast_math,
+        )
+        route_map = getattr(workspace, "_unfinalized_route_map", None)
+        if route_map is None:
+            # Identity map and weight buffer, built once (warm up before CUDA
+            # graph capture).
+            capacity = workspace.topk_idx.shape[0]
+            route_map = torch.arange(
+                capacity * k.top_k, dtype=torch.int32, device=rows.device
+            ).view(capacity, k.top_k)
+            workspace._unfinalized_route_map = route_map
+            workspace._unfinalized_weights = torch.empty_like(workspace.topk_weights)
+        # Dispatch skips masked routes: their rows keep the previous launch's
+        # output and their staged score may be NaN.
+        masked = workspace.topk_idx[:num_tokens] < 0
+        rows = rows.reshape(num_tokens * k.top_k, rows.shape[-1])
+        rows.masked_fill_(masked.reshape(-1, 1), 0)
+        weights = workspace._unfinalized_weights[:num_tokens]
+        if k.apply_routing_weights_before_fc2:
+            weights.fill_(1.0)
+        else:
+            weights.copy_(workspace.topk_weights[:num_tokens])
+        weights.masked_fill_(masked, 0)
+        return rows, weights, route_map[:num_tokens]
 
     def _workspace_pool_key(self, fleet_params: FleetParams) -> Any:
         request = self._workspace_pool_request(fleet_params)

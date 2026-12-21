@@ -715,6 +715,8 @@ def mma(
         cute.gemm(tiledmma, acc, [tCrA, tCrSFA_frg], [tCrB, tCrSFB_frg], acc)
         if cutlass.const_expr(gated):
             cute.gemm(tiledmma, acc_g, [tCrA, tCrSFA_frg], [tCrG, tCrSFG_frg], acc_g)
+        # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+        cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.mbarrier_arrive(a_empty + stage)
         cute.arch.mbarrier_arrive(b_empty + stage)
         stage += 1
@@ -829,6 +831,8 @@ def mma_swap(
         cute.gemm(tiledmma, acc, [tCrA, tCrSFA_frg], [tCrB, tCrSFB_frg], acc)
         if cutlass.const_expr(gated):
             cute.gemm(tiledmma, acc_g, [tCrG, tCrSFG_frg], [tCrB, tCrSFB_frg], acc_g)
+        # Generic-proxy reads of the stage before its TMA (async-proxy) refill.
+        cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.mbarrier_arrive(a_empty + stage)
         cute.arch.mbarrier_arrive(b_empty + stage)
         stage += 1

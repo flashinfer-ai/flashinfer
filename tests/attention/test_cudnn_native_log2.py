@@ -202,9 +202,8 @@ def test_fp8_decode_is_rejected_before_log2_probe(monkeypatch, prepared):
         window_left=-1,
         sinks=None,
     )
-    with pytest.raises(
-        ValueError, match="only supports torch.float16 and torch.bfloat16"
-    ):
+    # FP8 q/KV is served, an FP8 output is not.
+    with pytest.raises(ValueError, match="FP8 decode writes torch.float16"):
         if prepared:
             decode.prepare_cudnn_batch_decode(q, k, k, 0.125, **kwargs)
         else:

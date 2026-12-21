@@ -589,8 +589,9 @@ def autotune_hopper_mxfp4_mega_moe(
 
     cfg = symm_buffer._frontend.config
     require_hopper_mxfp4_fused_tuning_device()
-    # A 1x128 h block admits only M=256 cooperative tactics; the winner is
-    # recorded under the h block's own cache identity.
+    # A SwiGLU 1x128 h block admits only M=256 cooperative tactics, ReLU^2
+    # only tile readiness; the winner is recorded under the h block's and the
+    # activation's own cache identity.
     full_candidates = [
         candidate
         for candidate in hopper_mxfp4_candidates(
@@ -602,7 +603,9 @@ def autotune_hopper_mxfp4_mega_moe(
             routing_profile=cfg.routing_profile,
         )
         if is_hopper_mxfp4_tactic_h_block_compatible(
-            candidate, fc2_act_scale_k=cfg.fc2_act_scale_k
+            candidate,
+            fc2_act_scale_k=cfg.fc2_act_scale_k,
+            fc1_activation=cfg.fc1_activation,
         )
     ]
     if candidates is None:
@@ -687,6 +690,7 @@ def autotune_hopper_mxfp4_mega_moe(
                 tuning_provenance_sha256=hopper_mxfp4_cache_provenance_sha256(
                     routing_profile=record_cfg.routing_profile,
                     fc2_act_scale_k=record_cfg.fc2_act_scale_k,
+                    fc1_activation=record_cfg.fc1_activation,
                 ),
                 p50_us=p50_s * 1e6,
                 source=(
