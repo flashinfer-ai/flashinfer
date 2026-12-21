@@ -406,7 +406,7 @@ def test_nvfp4_batched_explicit_fp8_recipe_rejected_before_unsupported_arch(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("capability", [(8, 0), (8, 9), (9, 0)])
+@pytest.mark.parametrize("capability", [(7, 5), (9, 0)])
 @pytest.mark.parametrize("name,kwargs", _BATCHED_GROUPED_CASES)
 def test_batched_and_grouped_unsupported_arch_rejected_before_jit(
     monkeypatch, capability, name, kwargs
@@ -423,7 +423,8 @@ def test_batched_and_grouped_unsupported_arch_rejected_before_jit(
 
     major, minor = capability
     with pytest.raises(
-        RuntimeError, match=f"{name} requires SM100 or newer; got SM{major}{minor}"
+        RuntimeError,
+        match=f"{name} requires SM8x or SM100 or newer; got SM{major}{minor}",
     ):
         _call_batched_or_grouped(name, x, **kwargs)
 
@@ -432,7 +433,7 @@ def test_batched_and_grouped_unsupported_arch_rejected_before_jit(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (12, 0)])
+@pytest.mark.parametrize("capability", [(8, 0), (8, 9), (10, 0), (10, 3), (12, 0)])
 @pytest.mark.parametrize("name,kwargs", _BATCHED_GROUPED_CASES)
 def test_batched_and_grouped_supported_arch_reaches_dispatch(
     monkeypatch, capability, name, kwargs
@@ -459,16 +460,17 @@ def test_batched_and_grouped_supported_arch_reaches_dispatch(
 @pytest.mark.parametrize("name,kwargs", _BATCHED_GROUPED_CASES)
 def test_batched_and_grouped_rejects_real_unsupported_gpu(name, kwargs):
     if not torch.cuda.is_available():
-        pytest.skip("Requires a CUDA GPU below SM100")
+        pytest.skip("Requires a CUDA GPU that is neither SM8x nor SM100 or newer")
     device = torch.device("cuda", torch.cuda.current_device())
     major, minor = utils.get_compute_capability(device)
-    if major >= 10:
-        pytest.skip("Requires a CUDA GPU below SM100")
+    if major >= 10 or major == 8:
+        pytest.skip("Requires a CUDA GPU that is neither SM8x nor SM100 or newer")
     x = torch.ones(1, 2, 32, dtype=torch.bfloat16, device=device)
     kw = dict(kwargs)
     if name == "nvfp4_batched_quantize":
         kw["a_global_sf"] = torch.ones(1, dtype=torch.float32, device=device)
     with pytest.raises(
-        RuntimeError, match=f"{name} requires SM100 or newer; got SM{major}{minor}"
+        RuntimeError,
+        match=f"{name} requires SM8x or SM100 or newer; got SM{major}{minor}",
     ):
         _call_batched_or_grouped(name, x, device_for_tensors=device, **kw)

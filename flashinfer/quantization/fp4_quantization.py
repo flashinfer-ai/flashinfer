@@ -2281,7 +2281,7 @@ def nvfp4_batched_quantize(
 ):
     r"""Quantize batched input tensor to NVFP4 format.
 
-    Requires a CUDA device with compute capability SM100 or newer.
+    Requires a CUDA device with compute capability SM8x or SM100 or newer.
 
     Parameters
     ----------
@@ -2313,7 +2313,7 @@ def nvfp4_batched_quantize(
     Raises
     ------
     RuntimeError
-        If ``a`` is on a CUDA device with compute capability below SM100.
+        If ``a`` is on a CUDA device with compute capability below SM80 or SM90.
     ValueError
         If an explicit ``nvfp4_4over6`` recipe is given with an FP8 input.
     """
@@ -2504,7 +2504,7 @@ def scaled_fp4_grouped_quantize(
 ):
     r"""Quantize a batched input tensor to NVFP4 with a per-row mask.
 
-    Requires a CUDA device with compute capability SM100 or newer.
+    Requires a CUDA device with compute capability SM8x or SM100 or newer.
 
     Parameters
     ----------
@@ -2541,7 +2541,7 @@ def scaled_fp4_grouped_quantize(
     Raises
     ------
     RuntimeError
-        If ``a`` is on a CUDA device with compute capability below SM100.
+        If ``a`` is on a CUDA device with compute capability below SM80 or SM90.
     """
     nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
     _check_block_scale_quantization_support(a.device, "scaled_fp4_grouped_quantize")
