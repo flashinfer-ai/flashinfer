@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from . import env as jit_env
+from ._cuda_architecture import provider_cute_dsl_targets
 from .cute_dsl_core import JitSpecCuteDsl, sanitize_symbol_name
 
 _META_FILENAME = "meta.json"
@@ -86,11 +87,6 @@ def get_aot_operations() -> tuple:
     )
 
 
-# A family provider (``sm120f``) carries CuTe-DSL kernels compiled for the
-# arch-specific targets it serves; ``JitSpecCuteDsl`` looks them up by family.
-FAMILY_PROVIDER_TARGETS = {"sm120f": ("sm120a",)}
-
-
 def _cute_dsl_arch(arch: str) -> str:
     return arch.replace("sm", "sm_", 1)
 
@@ -139,7 +135,7 @@ def compile_and_package_cute_dsl(
     if operations is None:
         operations = get_aot_operations()
     summary = {}
-    for target in FAMILY_PROVIDER_TARGETS.get(arch, (arch,)):
+    for target in provider_cute_dsl_targets(arch):
         summary.update(
             _compile_and_package_target(target, out_dir, operations, workers)
         )
@@ -232,7 +228,7 @@ def main() -> None:
     if args.module:
         operations = tuple(op for op in operations if op.module_name in args.module)
     if args.list:
-        for target in FAMILY_PROVIDER_TARGETS.get(args.arch, (args.arch,)):
+        for target in provider_cute_dsl_targets(args.arch):
             for op in operations:
                 if target in op.architectures:
                     print(op.module_name, len(op.configs(target)))

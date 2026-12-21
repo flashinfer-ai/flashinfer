@@ -29,6 +29,7 @@ from typing import Any, Callable, Optional, Sequence, TextIO
 from filelock import FileLock
 
 from . import env as jit_env
+from ._cuda_architecture import cute_dsl_providers_for
 from .core import JitSpec, MissingJITCacheError, get_tmpdir, logger
 from ._cute_dsl_source import (
     _hash_source_files,
@@ -294,11 +295,10 @@ class JitSpecCuteDsl(JitSpec):
         """
         paths = []
         arch = self.expected_meta["arch"]
-        # A family provider (sm120f) also carries kernels for its "a" targets.
-        family = re.sub(r"a$", "f", arch)
+        carriers = cute_dsl_providers_for(arch)
         for provider in jit_env.FLASHINFER_AOT_PROVIDERS:
             if (
-                not {arch, family} & provider.cuda_architectures
+                not carriers & provider.cuda_architectures
                 or self.module_dir_name not in provider.modules
             ):
                 continue

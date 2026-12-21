@@ -6,7 +6,8 @@ import pytest
 import torch
 
 from flashinfer.jit import env as jit_env
-from flashinfer.jit.cute_dsl_aot import FAMILY_PROVIDER_TARGETS, get_aot_operations
+from flashinfer.jit._cuda_architecture import provider_cute_dsl_targets
+from flashinfer.jit.cute_dsl_aot import get_aot_operations
 from flashinfer.jit.cute_dsl_core import JitSpecCuteDsl
 
 pytest.importorskip("cutlass.cute")
@@ -26,7 +27,7 @@ def test_registered():
     registered = {op.module_name: op for op in get_aot_operations()}
     for name, op in _OPS.items():
         assert registered[name] is op
-    assert FAMILY_PROVIDER_TARGETS["sm120f"] == ("sm120a",)
+    assert provider_cute_dsl_targets("sm120f") == ("sm120a",)
 
 
 @pytest.mark.parametrize("module,arch", _FORMS)
