@@ -129,8 +129,8 @@ def _check_gemv_bf16_fp4_gather(
     if a.dtype != torch.bfloat16 or a.dim() != 2 or a.stride(1) != 1:
         raise ValueError("a must be a (M, K) bfloat16 tensor with unit inner stride.")
     m, k = a.shape
-    if k % 32 != 0:
-        raise ValueError(f"K must be a multiple of 32, got {k}.")
+    if k == 0 or k % 32 != 0:
+        raise ValueError(f"K must be a positive multiple of 32, got {k}.")
     if b.dtype != torch.uint8 or b.dim() != 2 or b.shape[1] != k // 2:
         raise ValueError("b must be a (R, K/2) uint8 tensor of packed E2M1.")
     if b_descale.dim() != 2 or b_descale.shape != (b.shape[0], k // 16):
@@ -177,7 +177,7 @@ def gemv_bf16_fp4_gather(
 ) -> torch.Tensor:
     r"""Per-token GEMV over gathered NVFP4 rows, scattered into ``out``.
 
-    For every token ``m`` and slot ``j`` with ``row_ids[m, j] >= 0``::
+    For every token ``m`` and slot ``j`` with ``0 <= row_ids[m, j] < R``::
 
         out[m, out_col_offset + row_ids[m, j]] = alpha * (a[m] @ dequant(b[row_ids[m, j]]))
 

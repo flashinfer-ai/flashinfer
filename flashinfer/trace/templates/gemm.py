@@ -1268,7 +1268,7 @@ def _gemv_bf16_fp4_gather_init(
     w = torch.randn(R, K, dtype=torch.bfloat16, device=device) * 0.02
     g_w = 2688.0 / w.float().abs().max()
     b, sf = fp4_quantize(w, g_w.reshape(1), is_sf_swizzled_layout=False)
-    row_ids = torch.randn(M, R, device=device).topk(J, sorted=False).indices
+    row_ids = torch.randn(M, R, device=device).topk(J, sorted=False).indices.int()
     return dict(
         a=torch.randn(M, K, dtype=torch.bfloat16, device=device),
         b=b,

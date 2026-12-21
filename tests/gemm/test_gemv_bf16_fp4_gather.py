@@ -57,7 +57,7 @@ def _check(out, ref, out_dtype):
     )
 
 
-@pytest.mark.parametrize("k", [2048, 2560, 1056, 2080, 5120, 5152])
+@pytest.mark.parametrize("k", [2048, 2560, 1056, 2080, 5120, 5152, 7168])
 @pytest.mark.parametrize("m", [1, 4, 5, 32])
 @pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -223,6 +223,16 @@ def test_rejects_bad_shapes():
             b,
             sf,
             torch.tensor(0.5, device="cuda"),
+            ids,
+            torch.empty(1, 10, device="cuda"),
+        )
+    empty_k = torch.empty(10, 0, dtype=torch.uint8, device="cuda")
+    with pytest.raises(ValueError):
+        gemv_bf16_fp4_gather(
+            a[:, :0],
+            empty_k,
+            empty_k,
+            None,
             ids,
             torch.empty(1, 10, device="cuda"),
         )

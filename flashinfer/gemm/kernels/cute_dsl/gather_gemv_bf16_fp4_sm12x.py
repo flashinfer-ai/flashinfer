@@ -27,9 +27,10 @@ into a full-vocabulary logits tensor.
 
 Each half-warp owns one row at a time and streams it GMEM -> registers with
 16B non-coherent loads (16 lanes x 16B = 256B per step); no SMEM, no tensor
-cores.  The token's activation row is loaded once per CTA into registers:
-lane ``l`` always meets the same K slice, ``32 * (16 * i + l) + [0, 32)``.
-A ``row_ids`` entry below zero is skipped, so callers can pad.
+cores.  The token's activation row is held in registers in stripes of at most
+6 chunks per lane (fully resident for K <= 3072): lane ``l`` always meets the
+same K slice, ``32 * (16 * i + l) + [0, 32)``.
+A ``row_ids`` entry outside ``[0, R)`` is skipped, so callers can pad.
 """
 
 from typing import Optional
