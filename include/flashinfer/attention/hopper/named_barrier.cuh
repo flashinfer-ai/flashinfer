@@ -61,6 +61,7 @@ __device__ __forceinline__ int get_prev_consumer_warp_group_idx() {
 template <typename Ktraits, bool UseSchedulerBarrier>
 struct WarpScheduler {
   constexpr static int NUM_MMA_THREADS = Ktraits::NUM_MMA_THREADS;
+  constexpr static bool USE_SCHEDULER_BARRIER = UseSchedulerBarrier;
   static CUTLASS_DEVICE void barrier_sync() {
     if constexpr (UseSchedulerBarrier) {
       cutlass::arch::NamedBarrier::sync(
