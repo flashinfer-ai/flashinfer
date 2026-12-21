@@ -298,7 +298,9 @@ def test_blackwell_prefill_workspace_not_in_compile_cache():
         torch.testing.assert_close(out.float(), ref.float(), atol=1e-3, rtol=1e-3)
         torch.testing.assert_close(out_state, ref_state, atol=1e-3, rtol=1e-3)
 
-    # White-box: no workspace tensors may live in the compile-cache value.
+    # White-box: no workspace tensors may live in the compile-cache value. The
+    # key is the one the launches above used (a caller output_state), so the
+    # entry must hold their compiled kernel.
     cache = prefill_mod._get_compiled_cache(
         prefill_mod._prefill_kernel_variant(*torch.cuda.get_device_capability(device)),
         prefill_mod.gdn_device_target(device).compile_key,
@@ -318,7 +320,9 @@ def test_blackwell_prefill_workspace_not_in_compile_cache():
         None,
         None,
         1,
+        zero_empty_final_state=False,
     )
+    assert "compiled" in cache, f"not the launched entry: {set(cache.keys())}"
     assert set(cache.keys()) <= {"compiled", "num_sm"}, (
         f"compile cache holds mutable execution state: {set(cache.keys())}"
     )
