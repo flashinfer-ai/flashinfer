@@ -27,3 +27,12 @@ def test_cake_fp4_scale_layout():
         assert not cake_mm_fp4_requirement(a, b, x, y, alpha)
         with pytest.raises(ValueError, match="descale"):
             cake_mm_fp4_requirement(a, b, x, y, alpha, backend="cake")
+
+
+def test_cake_accepts_square_scale_matrices():
+    # K = 2048 gives 128 scale columns, equal to the padded row count.
+    a = torch.empty(8, 1024, dtype=torch.uint8)
+    b = torch.empty(128, 1024, dtype=torch.uint8).T
+    sa = torch.empty(128, 128, dtype=torch.uint8)
+    sb = torch.empty_like(sa)
+    assert cake_mm_fp4_requirement(a, b, sa, sb.T, torch.ones(8), backend="cake")

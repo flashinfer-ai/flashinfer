@@ -112,7 +112,8 @@ def cake_mm_fp4_requirement(
                 f"cake requires {name} to hold {rows * cols} contiguous scale bytes "
                 "(pass a_sf and b_sf.T)"
             )
-        # A contiguous copy of the transpose has the right size but reordered bytes.
+        # A square transpose copied into contiguous storage has the same
+        # shape and strides as valid scales. Only reject reversed dimensions.
         shape = sf.squeeze().shape if sf.ndim > 2 else sf.shape
         if rows != cols and shape == (cols, rows):
             return reject(
