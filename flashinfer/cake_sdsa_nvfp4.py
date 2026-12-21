@@ -253,8 +253,12 @@ def run(
     ``*_fp8`` kernels; ``workspace`` holds at
     least the kernel's ``workspace_bytes`` (sm103 and sm90 ``prefill`` use more
     of it when it is larger). ``query``, ``kv_cache``, ``workspace`` and ``out`` start
-    at 32-byte aligned addresses (the kernels' widest vector accesses)."""
+    at 32-byte aligned addresses (the kernels' widest vector accesses).
+    On sm90, the wrapper copies contiguous ``positions`` with an unaligned
+    address to a buffer aligned to 16 bytes."""
     _check_aligned(query, kv_cache, workspace, out)
+    if target == "sm90" and positions.data_ptr() % 16 and positions.is_contiguous():
+        positions = positions.clone()
     module(target).run(
         KERNEL_IDS[kernel],
         query,

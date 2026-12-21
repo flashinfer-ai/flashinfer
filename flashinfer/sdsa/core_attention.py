@@ -156,10 +156,10 @@ def core_attention_nvfp4(
     -----
     Both paths round K and V to E4M3 (each E2M1 value times its block scale,
     the same bytes), so outputs differ from an FP32 computation by FP8
-    rounding, more so when attention is sharply peaked. With ``out`` given, a
-    call on the Cake kernels allocates nothing, launches only kernels and can be
-    captured in a CUDA graph, once a first call has loaded (or built) their
-    module: run each call shape once before capturing it.
+    rounding, more so when attention is sharply peaked. With ``out`` given,
+    a call on the Cake kernels allocates nothing unless Hopper needs to copy
+    ``positions`` to a buffer aligned to 16 bytes. Run each shape once before
+    capturing it in a CUDA graph to load (or build) its kernel module.
     """
     rows, num_heads = _check(
         query, kv_cache, positions, block_table, workspace_buffer, out
@@ -370,8 +370,8 @@ def core_attention_fp8(
     -------
     torch.Tensor
         ``out``. With ``out`` given and ``top_k`` 2048, a call allocates
-        nothing and can be captured in a CUDA graph once a first call has
-        loaded the kernels.
+        nothing unless it needs to copy ``positions`` to a buffer aligned to
+        16 bytes. Run each shape once before capturing it in a CUDA graph.
     """
     rows, num_heads = _check(
         query, kv_cache, positions, block_table, workspace_buffer, out, fp8_kv=True
@@ -399,7 +399,8 @@ def core_attention_fp8(
     if rows == 0:
         return out
     batch = block_table.shape[0]
-    kernel = _cake.select_fp8_kernel(rows // batch)
+    per_request = rows // batch
+    kernel = _cake.select_fp8_kernel(per_request)
     if top_k == _CAKE_TOP_K:
         _run_cake(
             target,
@@ -417,7 +418,6 @@ def core_attention_fp8(
     # The kernels read 2048 positions per row: smaller top_k padded with -1 in
     # the end of the workspace, in pieces of whole requests or of one
     # request's rows.
-    per_request = rows // batch
     piece_rows = _PAD_BYTES // (_CAKE_TOP_K * 4)
     pad_start = (workspace_buffer.numel() - _PAD_BYTES) // _ALIGN * _ALIGN
     positions_pad = (
@@ -435,7 +435,7 @@ def core_attention_fp8(
         positions_pad[:n, :top_k].copy_(positions[start : start + n])
         _cake.run(
             target,
-            _cake.select_fp8_kernel(request_rows),
+            kernel,
             query[start : start + n],
             kv_cache,
             positions_pad[:n],

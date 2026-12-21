@@ -93,7 +93,8 @@ void run(int64_t kernel, TensorView query, TensorView kv_cache, TensorView posit
 void run_lse(TensorView query, TensorView kv_cache, TensorView positions, TensorView block_table,
              TensorView workspace, double bmm1_scale, double bmm2_scale, TensorView out,
              TensorView lse, TensorView lengths) {
-  flashinfer::sdsa_nvfp4::CheckCall(query, kv_cache, positions, block_table, workspace, out);
+  flashinfer::sdsa_nvfp4::CheckCall(query, kv_cache, positions, block_table, workspace, out,
+                                    /*any_heads=*/false, /*fp8_kv=*/false);
   TVM_FFI_CHECK(workspace.size(0) >= mtp0_workspace_bytes(), ValueError) << "workspace too small";
   CheckLse(query, lse);
   CheckLengths(query, lengths);
@@ -110,7 +111,8 @@ void run_lse(TensorView query, TensorView kv_cache, TensorView positions, Tensor
 bool run_prefill_lse(TensorView query, TensorView kv_cache, TensorView positions,
                      TensorView block_table, TensorView workspace, double bmm1_scale,
                      double bmm2_scale, TensorView out, TensorView lse) {
-  flashinfer::sdsa_nvfp4::CheckCall(query, kv_cache, positions, block_table, workspace, out);
+  flashinfer::sdsa_nvfp4::CheckCall(query, kv_cache, positions, block_table, workspace, out,
+                                    /*any_heads=*/false, /*fp8_kv=*/false);
   TVM_FFI_CHECK(workspace.size(0) >= prefill_workspace_bytes(), ValueError)
       << "workspace too small";
   CheckLse(query, lse);
