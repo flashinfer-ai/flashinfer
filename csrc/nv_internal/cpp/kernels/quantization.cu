@@ -1068,6 +1068,7 @@ struct SiluAndMulNVFP4QuantizationLauncher {
             m_topk, k, reinterpret_cast<T*>(input), reinterpret_cast<float*>(input_global_scale),
             reinterpret_cast<uint32_t*>(output), reinterpret_cast<uint32_t*>(output_scale),
             reinterpret_cast<int32_t*>(mask), use_silu_and_mul, n_experts);
+    TLLM_CUDA_CHECK(cudaGetLastError());
   }
 };
 
@@ -1104,6 +1105,9 @@ void invokeSiluAndMulNVFP4Quantization(void* output, void* output_scale, void* i
   // Only deal with the mask case.
   TLLM_CHECK_WITH_INFO(mask != nullptr, "mask must be non-null for expert NVFP4 path");
   TLLM_CHECK_WITH_INFO(n_experts > 0, "n_experts must be > 0");
+  if (m_topk == 0) {
+    return;
+  }
   grid.x = (grid.x + n_experts - 1) / n_experts * n_experts;
   // FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH is a separate knob and stays env-driven.
   bool const disableFP4QuantFastMath = tensorrt_llm::common::getEnvDisableFP4QuantFastMath();
