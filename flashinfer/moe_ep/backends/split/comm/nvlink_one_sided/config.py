@@ -23,7 +23,7 @@ _DEPRECATED_FIELDS = {
     "cft_max_tokens_for_combine": "it has no effect",
     "lamport": 'use sync_protocol; lamport=False selects sync_protocol="fence" '
     'and lamport=True keeps "auto"',
-    "lamport_max_tokens": "use auto_sentinel_max_tokens; it sets the largest "
+    "lamport_max_tokens": "use auto_protocol_token_threshold; it sets the largest "
     'step of the sentinel protocol under sync_protocol="auto"',
 }
 
@@ -49,13 +49,13 @@ class NVLinkOneSidedConfig:
           no flags and no fence between data and its readiness. Takes every
           step it can carry, up to ``max_tokens_per_rank`` tokens per rank.
         * ``"auto"`` (default): the sentinel protocol for steps whose busiest
-          rank sends at most ``auto_sentinel_max_tokens`` tokens (default
+          rank sends at most ``auto_protocol_token_threshold`` tokens (default
           ``AUTO_SENTINEL_MAX_TOKENS``, 256), the fence protocol for the others.
 
         A step's busiest-rank count is the ``runtime_max_tokens_per_rank``
         passed to dispatch, ``max_tokens_per_rank`` when it is ``None``;
         ``MoEEpSplitLayer`` passes ``MoEEpTensors.runtime_max_tokens_per_rank``.
-    auto_sentinel_max_tokens : int, optional, keyword-only
+    auto_protocol_token_threshold : int, optional, keyword-only
         Largest step, in tokens per rank, that the sentinel protocol takes
         under ``sync_protocol="auto"``. ``None`` (default) uses
         ``AUTO_SENTINEL_MAX_TOKENS`` (256). Must be a positive integer, the
@@ -150,7 +150,7 @@ class NVLinkOneSidedConfig:
 
         * ``lamport``: ``False`` selects ``sync_protocol="fence"``; ``True``
           keeps ``"auto"``.
-        * ``lamport_max_tokens``: alias of ``auto_sentinel_max_tokens``.
+        * ``lamport_max_tokens``: alias of ``auto_protocol_token_threshold``.
         * ``cft``: CFT counted writes are not available; ``True`` selects
           ``sync_protocol="fence"`` and ``False`` has no effect.
         * ``cft_max_tokens_for_dispatch``, ``cft_max_tokens_for_combine``: no
@@ -175,7 +175,7 @@ class NVLinkOneSidedConfig:
     timeout_sec: int = 300
     enable_pdl: Optional[bool] = None
     sync_protocol: SyncProtocol = field(default="auto", kw_only=True)
-    auto_sentinel_max_tokens: Optional[int] = field(default=None, kw_only=True)
+    auto_protocol_token_threshold: Optional[int] = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         if self.sync_protocol not in SYNC_PROTOCOLS:
@@ -196,11 +196,11 @@ class NVLinkOneSidedConfig:
                 "lamport",
                 "lamport_max_tokens",
                 "cft",
-                "auto_sentinel_max_tokens",
+                "auto_protocol_token_threshold",
             )
         ):
             raise ValueError(
-                "lamport, lamport_max_tokens, auto_sentinel_max_tokens and cft "
+                "lamport, lamport_max_tokens, auto_protocol_token_threshold and cft "
                 f"cannot be combined with sync_protocol={self.sync_protocol!r}"
             )
         if self.lamport is True and self.cft is True:
@@ -209,14 +209,14 @@ class NVLinkOneSidedConfig:
                 "use sync_protocol"
             )
         if (
-            self.auto_sentinel_max_tokens is not None
+            self.auto_protocol_token_threshold is not None
             and self.lamport_max_tokens is not None
         ):
             raise ValueError(
-                "auto_sentinel_max_tokens and lamport_max_tokens cannot both "
-                "be set; use auto_sentinel_max_tokens"
+                "auto_protocol_token_threshold and lamport_max_tokens cannot both "
+                "be set; use auto_protocol_token_threshold"
             )
-        for name in ("auto_sentinel_max_tokens", "lamport_max_tokens"):
+        for name in ("auto_protocol_token_threshold", "lamport_max_tokens"):
             value = getattr(self, name)
             if value is not None and (
                 isinstance(value, bool) or not isinstance(value, int) or value <= 0
@@ -229,8 +229,8 @@ class NVLinkOneSidedConfig:
             return "fence"
         return self.sync_protocol
 
-    def _effective_auto_sentinel_max_tokens(self) -> Optional[int]:
+    def _effective_auto_protocol_token_threshold(self) -> Optional[int]:
         """Explicit sentinel limit under ``"auto"``, or ``None`` for the default."""
-        if self.auto_sentinel_max_tokens is not None:
-            return self.auto_sentinel_max_tokens
+        if self.auto_protocol_token_threshold is not None:
+            return self.auto_protocol_token_threshold
         return self.lamport_max_tokens

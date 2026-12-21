@@ -749,25 +749,27 @@ def test_nvlink_one_sided_config_sync_protocol() -> None:
         assert fence == NVLinkOneSidedConfig(sync_protocol="fence")
         assert (
             NVLinkOneSidedConfig(
-                auto_sentinel_max_tokens=64
-            )._effective_auto_sentinel_max_tokens()
+                auto_protocol_token_threshold=64
+            )._effective_auto_protocol_token_threshold()
             == 64
         )
     with pytest.raises(ValueError, match="sync_protocol must be one of"):
         NVLinkOneSidedConfig(sync_protocol="lamport")
     for bad in (0, -1, True, 1.5):
         with pytest.raises(
-            ValueError, match="auto_sentinel_max_tokens must be a positive integer"
+            ValueError, match="auto_protocol_token_threshold must be a positive integer"
         ):
-            NVLinkOneSidedConfig(auto_sentinel_max_tokens=bad)
+            NVLinkOneSidedConfig(auto_protocol_token_threshold=bad)
     for protocol in ("fence", "sentinel"):
         with pytest.raises(ValueError, match="cannot be combined with sync_protocol"):
-            NVLinkOneSidedConfig(sync_protocol=protocol, auto_sentinel_max_tokens=64)
+            NVLinkOneSidedConfig(
+                sync_protocol=protocol, auto_protocol_token_threshold=64
+            )
     with (
         pytest.warns(DeprecationWarning),
         pytest.raises(ValueError, match="cannot both be set"),
     ):
-        NVLinkOneSidedConfig(auto_sentinel_max_tokens=64, lamport_max_tokens=64)
+        NVLinkOneSidedConfig(auto_protocol_token_threshold=64, lamport_max_tokens=64)
 
 
 @pytest.mark.cpu_only
@@ -855,8 +857,8 @@ def test_nvlink_one_sided_sentinel_selection(fake_one_sided, monkeypatch) -> Non
     assert extended == [256, 3, 1000]
     monkeypatch.setattr(config_module, "AUTO_SENTINEL_MAX_TOKENS", 1)
     assert limit(3) == 1 and limit(3, sync_protocol="sentinel") == 3
-    assert limit(1000, auto_sentinel_max_tokens=300) == 300
-    assert limit(3, auto_sentinel_max_tokens=300) == 3
+    assert limit(1000, auto_protocol_token_threshold=300) == 300
+    assert limit(3, auto_protocol_token_threshold=300) == 3
     with pytest.warns(DeprecationWarning):
         assert limit(1000, lamport_max_tokens=300) == 300
         assert limit(3, lamport_max_tokens=300) == 3
@@ -982,7 +984,7 @@ def test_split_layer_keeps_packed_rows_on_fence() -> None:
         warnings.simplefilter("error", DeprecationWarning)
         for config in (
             NVLinkOneSidedConfig(),
-            NVLinkOneSidedConfig(auto_sentinel_max_tokens=8),
+            NVLinkOneSidedConfig(auto_protocol_token_threshold=8),
             NVLinkOneSidedConfig(sync_protocol="sentinel", timeout_sec=7),
             *deprecated,
         ):
@@ -1093,21 +1095,23 @@ def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
     assert limits(construct(auto, auto, unsupported=(0,))) == [0] * 2
     assert limits(construct(sentinel, sentinel, unsupported=(1,))) == [0] * 2
 
-    # Different auto_sentinel_max_tokens across ranks fail alike, and the
+    # Different auto_protocol_token_threshold across ranks fail alike, and the
     # deprecated lamport_max_tokens votes on the same cutoff.
     fail(
         construct(
-            NVLinkOneSidedConfig(auto_sentinel_max_tokens=1),
-            NVLinkOneSidedConfig(auto_sentinel_max_tokens=2),
+            NVLinkOneSidedConfig(auto_protocol_token_threshold=1),
+            NVLinkOneSidedConfig(auto_protocol_token_threshold=2),
         ),
-        "auto_sentinel_max_tokens",
+        "auto_protocol_token_threshold",
     )
     with pytest.warns(DeprecationWarning):
         lamport_limit = NVLinkOneSidedConfig(lamport_max_tokens=1)
         cft_on = NVLinkOneSidedConfig(cft=True)
     assert (
         limits(
-            construct(NVLinkOneSidedConfig(auto_sentinel_max_tokens=1), lamport_limit)
+            construct(
+                NVLinkOneSidedConfig(auto_protocol_token_threshold=1), lamport_limit
+            )
         )
         == [1] * 2
     )

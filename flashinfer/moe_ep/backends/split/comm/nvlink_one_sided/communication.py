@@ -241,7 +241,9 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         # protocol: one collective for all.
         protocol = config._effective_sync_protocol()
         auto_limit = (
-            config._effective_auto_sentinel_max_tokens() if protocol == "auto" else None
+            config._effective_auto_protocol_token_threshold()
+            if protocol == "auto"
+            else None
         )
         sentinel_reason = None
         if protocol != "fence":
@@ -251,7 +253,7 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         votes = comm.allgather(
             (protocol, auto_limit, protocol != "fence" and sentinel_reason is None)
         )
-        for i, name in enumerate(("sync_protocol", "auto_sentinel_max_tokens")):
+        for i, name in enumerate(("sync_protocol", "auto_protocol_token_threshold")):
             if len({v[i] for v in votes}) > 1:
                 raise ValueError(
                     f"{name} must be the same on every EP rank, got "

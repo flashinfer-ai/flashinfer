@@ -305,7 +305,7 @@ def _instance(
     max_tokens: int,
     *,
     sync_protocol: str,
-    auto_sentinel_max_tokens: int | None = None,
+    auto_protocol_token_threshold: int | None = None,
     tag: int = 0,
     invalid_expert_id: int = -1,
     **config,
@@ -326,7 +326,7 @@ def _instance(
         hidden,
         max_tokens,
         sync_protocol,
-        auto_sentinel_max_tokens,
+        auto_protocol_token_threshold,
         tag,
         invalid_expert_id,
         tuple(sorted(config.items())),
@@ -349,7 +349,7 @@ def _instance(
             params,
             NVLinkOneSidedConfig(
                 sync_protocol=sync_protocol,
-                auto_sentinel_max_tokens=auto_sentinel_max_tokens,
+                auto_protocol_token_threshold=auto_protocol_token_threshold,
                 **config,
             ),
         )
@@ -364,7 +364,7 @@ def _pair(
     max_tokens,
     *,
     sync_protocol="sentinel",
-    auto_sentinel_max_tokens=None,
+    auto_protocol_token_threshold=None,
     **config,
 ):
     """(Sentinel instance, fence instance) of one configuration: the first
@@ -376,7 +376,7 @@ def _pair(
         hidden,
         max_tokens,
         sync_protocol=sync_protocol,
-        auto_sentinel_max_tokens=auto_sentinel_max_tokens,
+        auto_protocol_token_threshold=auto_protocol_token_threshold,
         **config,
     )
     fence = _instance(
@@ -913,7 +913,7 @@ def test_protocol_switching(group):
             2048,
             24,
             sync_protocol="auto",
-            auto_sentinel_max_tokens=12,
+            auto_protocol_token_threshold=12,
         )
         assert sentinel.sentinel_max_tokens == 12
         for i, tokens in enumerate((12, 13, 1, 24, 12, 13, 12)):
@@ -1062,7 +1062,7 @@ def test_cuda_graph_replay(group, fmt):
         2048,
         24,
         sync_protocol="auto",
-        auto_sentinel_max_tokens=12,
+        auto_protocol_token_threshold=12,
         tag=1,
     )
     seeds, tokens = (700, 701, 702, 703), (12, 20, 3, 12)
@@ -1143,7 +1143,7 @@ def _rounds_under_skew(fmt) -> list:
         7168,
         24,
         sync_protocol="auto",
-        auto_sentinel_max_tokens=_SKEW_LIMIT,
+        auto_protocol_token_threshold=_SKEW_LIMIT,
         timeout_sec=_SKEW_TIMEOUT_SEC,
     )
     initial = [rows.clone() for rows in _landing_rows(sentinel)]
@@ -1387,7 +1387,7 @@ def test_combine_takes_its_dispatch_protocol(group):
         2048,
         16,
         sync_protocol="auto",
-        auto_sentinel_max_tokens=8,
+        auto_protocol_token_threshold=8,
         tag=6,
     )
     counts = _token_counts(1100, group.world, 8)
@@ -1421,7 +1421,7 @@ def test_combine_takes_its_dispatch_protocol(group):
 @collective
 def test_mixed_configs(group, monkeypatch):
     """Ranks constructed with different configs fail or agree alike: a
-    sync_protocol or auto_sentinel_max_tokens (or deprecated
+    sync_protocol or auto_protocol_token_threshold (or deprecated
     lamport_max_tokens) of rank 0 that differs from the others' fails on every
     rank, and rank 0 alone unable to run the sentinel protocol turns it off on
     every rank, whose steps then match the fence instance."""
@@ -1450,11 +1450,11 @@ def test_mixed_configs(group, monkeypatch):
             2048,
             16,
             sync_protocol="auto",
-            auto_sentinel_max_tokens=8 if first else 12,
+            auto_protocol_token_threshold=8 if first else 12,
         )
-        failures.append("different auto_sentinel_max_tokens were accepted")
+        failures.append("different auto_protocol_token_threshold were accepted")
     except ValueError as exc:
-        if "auto_sentinel_max_tokens must be the same" not in str(exc):
+        if "auto_protocol_token_threshold must be the same" not in str(exc):
             failures.append(f"unexpected ValueError: {exc}")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", DeprecationWarning)
@@ -1470,7 +1470,7 @@ def test_mixed_configs(group, monkeypatch):
             )
             failures.append("different lamport_max_tokens were accepted")
         except ValueError as exc:
-            if "auto_sentinel_max_tokens must be the same" not in str(exc):
+            if "auto_protocol_token_threshold must be the same" not in str(exc):
                 failures.append(f"unexpected ValueError: {exc}")
     if not any(issubclass(w.category, DeprecationWarning) for w in caught):
         failures.append("lamport_max_tokens did not warn")
