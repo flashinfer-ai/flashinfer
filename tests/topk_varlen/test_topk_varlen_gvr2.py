@@ -2481,8 +2481,9 @@ def test_gvr2_hopper_hint_free_split_replay(batch, next_n):
             max_seq_len=width,
             workspace=workspace,
         )
-    # Adjacent MTP rows can straddle the local capacity. Track actual writes, not
-    # just the arrival counters, which also return to zero after a global handoff.
+    # The 1024-thread split engine ranks up to 16384 scores in registers.
+    # Track slab writes as the arrival counters reset after a global handoff.
+    register_capacity = 16384
     first = _host._GVR_WS_BUF_OFF // 4
     slab = workspace[first:].view(_host._MAXC, 2 * _host._GCAP)[:rows]
     for pair in (
@@ -2517,8 +2518,7 @@ def test_gvr2_hopper_hint_free_split_replay(batch, next_n):
             published = (slab != -1).any(dim=1)
             # Once the slab overflows, publication depends on arrival order.
             sizes = torch.tensor(valid, device=_DEV)
-            fits = sizes <= _host._GCAP
-            assert torch.equal(published[fits], sizes[fits] > 8192)
+            assert not published[sizes <= register_capacity].any()
 
     if rows <= _host._sm_count() // 2:
         # Every part alone overflows the global slab. No reservation can
@@ -2537,7 +2537,7 @@ def test_gvr2_hopper_hint_free_split_replay(batch, next_n):
 
         # A high plateau fixes the candidate count. Scatter mandatory winners
         # through the input and exercise partial second and third merge tiles.
-        n = 16385
+        n = register_capacity + 1
         lengths.zero_()
         lengths[0] = n
         valid = _row_valid_lens([n] + [0] * (batch - 1), rows, next_n, 1, width)
@@ -2552,6 +2552,7 @@ def test_gvr2_hopper_hint_free_split_replay(batch, next_n):
             indices.fill_(-2)
             graph.replay()
             assert (slab[target, 1::2] != -1).sum() == count
+            assert (slab[:target] == -1).all()
             _check_varlen_rows(logits, indices, valid, k)
             assert not workspace[:first].any()
 
