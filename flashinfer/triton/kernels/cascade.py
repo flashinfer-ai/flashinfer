@@ -34,28 +34,26 @@ def merge_state_kernel(
     bdx: tl.constexpr,
     bdy: tl.constexpr,
 ):
-    pos = tl.program_id(axis=0)
-    for tx in tl.range(bdx):
-        for head_idx in tl.range(bdy):
-            s_a_val = tl.load(s_a_ptr + pos * num_heads + head_idx)
-            s_b_val = tl.load(s_b_ptr + pos * num_heads + head_idx)
+    pos = tl.program_id(axis=0).to(tl.int64)
+    d_offs = tl.arange(0, bdx)
+    d_mask = d_offs < head_dim
+    for head_idx in tl.range(bdy):
+        h_idx = pos * num_heads + head_idx
+        s_a_val = tl.load(s_a_ptr + h_idx).to(tl.float32)
+        s_b_val = tl.load(s_b_ptr + h_idx).to(tl.float32)
+        m_max = tl.maximum(s_a_val, s_b_val)
+        w_a = tl.exp2(s_a_val - m_max)
+        w_b = tl.exp2(s_b_val - m_max)
+        d = w_a + w_b
 
-            offsets = (pos * num_heads + head_idx) * head_dim + tx
-            v_a = tl.load(v_a_ptr + offsets)
-            v_b = tl.load(v_b_ptr + offsets)
+        v_offs = h_idx * head_dim + d_offs
+        v_a = tl.load(v_a_ptr + v_offs, mask=d_mask, other=0.0).to(tl.float32)
+        v_b = tl.load(v_b_ptr + v_offs, mask=d_mask, other=0.0).to(tl.float32)
+        v_merged = (v_a * w_a + v_b * w_b) / d
+        tl.store(v_merged_ptr + v_offs, v_merged, mask=d_mask)
 
-            v_merged, s_max, d = state_merge(
-                o=v_a, m=s_a_val, d=1, other_o=v_b, other_m=s_b_val, other_d=1
-            )
-            v_merged, s_max, d = state_normalize(v_merged, s_max, d)
-            v_merged_offset = (pos * num_heads + head_idx) * head_dim + tx
-            tl.store(v_merged_ptr + v_merged_offset, v_merged)
-
-            if s_merged_ptr:
-                tl.store(
-                    s_merged_ptr + pos * num_heads + head_idx,
-                    tl.log2(d) + s_max,
-                )
+        if s_merged_ptr:
+            tl.store(s_merged_ptr + h_idx, tl.log2(d) + m_max)
 
 
 @triton.jit
@@ -70,30 +68,34 @@ def merge_state_in_place_kernel(
     bdx: tl.constexpr,
     bdy: tl.constexpr,
 ):
-    pos = tl.program_id(axis=0)
+    pos = tl.program_id(axis=0).to(tl.int64)
     if mask_ptr:
         if tl.load(mask_ptr + pos) == 0:
             return
 
+    d_offs = tl.arange(0, bdx)
+    d_mask = d_offs < head_dim
     for head_idx in tl.range(bdy):
-        s_val = tl.load(s_ptr + pos * num_heads + head_idx)
-        s_other_val = tl.load(s_other_ptr + pos * num_heads + head_idx)
+        h_idx = pos * num_heads + head_idx
+        s_val = tl.load(s_ptr + h_idx).to(tl.float32)
+        s_other_val = tl.load(s_other_ptr + h_idx).to(tl.float32)
         s_max = tl.maximum(s_val, s_other_val)
         s_val = tl.exp2(s_val - s_max)
         s_other_val = tl.exp2(s_other_val - s_max)
-        scale = s_val / (s_val + s_other_val)
-        other_scale = s_other_val / (s_val + s_other_val)
-        for tx in tl.range(bdx):
-            offset = (pos * num_heads + head_idx) * head_dim + tx
-            v_vec = tl.load(v_ptr + offset)
-            v_other_vec = tl.load(v_other_ptr + offset)
-            v_vec = scale * v_vec + other_scale * v_other_vec
-            tl.store(v_ptr + offset, v_vec)
+        denom = s_val + s_other_val
+        scale = s_val / denom
+        other_scale = s_other_val / denom
+
+        v_offs = h_idx * head_dim + d_offs
+        v_vec = tl.load(v_ptr + v_offs, mask=d_mask, other=0.0).to(tl.float32)
+        v_other_vec = tl.load(v_other_ptr + v_offs, mask=d_mask, other=0.0).to(
+            tl.float32
+        )
+        v_vec = scale * v_vec + other_scale * v_other_vec
+        tl.store(v_ptr + v_offs, v_vec, mask=d_mask)
+
         if s_ptr:
-            tl.store(
-                s_ptr + pos * num_heads + head_idx,
-                tl.log2(s_val + s_other_val) + s_max,
-            )
+            tl.store(s_ptr + h_idx, tl.log2(denom) + s_max)
 
 
 @triton.jit
