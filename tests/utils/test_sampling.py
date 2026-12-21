@@ -4348,6 +4348,41 @@ def test_tensor_validation_min_p(batch_size, vocab_size, p):
     assert samples.shape == (batch_size,)
 
 
+@pytest.mark.parametrize(
+    "op_name, dtype, value",
+    [
+        ("top_k_sampling_from_probs", torch.int32, 2),
+        ("top_p_sampling_from_probs", torch.float32, 0.9),
+        ("min_p_sampling_from_probs", torch.float32, 0.1),
+    ],
+)
+def test_check_tensor_param_contiguity(op_name, dtype, value):
+    from flashinfer.jit.sampling import gen_sampling_module
+
+    # Exercise the FFI directly because Python wrappers may pack strided inputs.
+    module = gen_sampling_module().build_and_load()
+    op = getattr(module, op_name)
+
+    batch_size = 4
+    probs = torch.eye(batch_size, 128, dtype=torch.float32, device="cuda")
+    samples = torch.empty(batch_size, dtype=torch.int32, device=probs.device)
+    valid = torch.empty(batch_size, dtype=torch.bool, device=probs.device)
+    param = torch.full((batch_size, 2), value, dtype=dtype, device=probs.device)[:, 0]
+    assert not param.is_contiguous()
+
+    def run(threshold):
+        op(probs, samples, valid, None, threshold, value, True, None, 42, None, 0)
+
+    with pytest.raises(
+        ValueError, match="Sampling parameter tensor must be contiguous"
+    ):
+        run(param)
+
+    run(param.contiguous())
+    assert valid.all()
+    torch.testing.assert_close(samples, probs.argmax(dim=-1).int())
+
+
 @pytest.mark.parametrize("batch_size", [1, 99, 989])
 @pytest.mark.parametrize("vocab_size", [111, 32000, 128256])
 @pytest.mark.parametrize("p", [0.1, 0.5, 0.9])
