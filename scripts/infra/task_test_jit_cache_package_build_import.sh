@@ -174,6 +174,17 @@ echo "  - NVCC_THREADS: ${FLASHINFER_NVCC_THREADS}"
 
 echo ""
 echo "========================================"
+echo "Installing the provider runtime stack"
+echo "========================================"
+# Builds below use this environment as is (--no-isolation), so pin the stack the
+# release provider build uses; provider validation rejects any other.
+install_provider_runtime_stack || {
+    echo "ERROR: Failed to install the provider runtime stack"
+    exit 1
+}
+
+echo ""
+echo "========================================"
 echo "Installing flashinfer package"
 echo "========================================"
 FLASHINFER_EDITABLE_SPEC="."
