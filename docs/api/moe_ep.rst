@@ -12,7 +12,16 @@ of their top-k experts, and the routing weights. During a forward pass,
 each token travels to the ranks that own its selected experts. The source
 rank receives the weighted sum of their outputs in the original token order.
 
-FlashInfer offers two ways to run the layer. **Split** lets you choose
+* **Complete layer.** Use :func:`MoEEpLayer` to create a layer that handles
+  communication and expert computation. Call ``layer.forward(inputs)`` for
+  each batch.
+* **Communication only.** If your application runs the experts, use
+  :func:`create_communication` to create a :class:`MoEEpCommunication`
+  instance. Call :meth:`~MoEEpCommunication.dispatch` before your expert
+  kernel and :meth:`~MoEEpCommunication.combine` afterwards. See the
+  :ref:`communication example <nvlink-one-sided-example>`.
+
+:func:`MoEEpLayer` supports two execution modes. **Split** lets you choose
 the communication backend and expert kernel independently. In **Mega**
 mode, a single operator handles dispatch, expert computation, and combine.
 
@@ -31,8 +40,7 @@ mode, a single operator handles dispatch, expert computation, and combine.
      - A Mega backend supports your GPU, model dimensions, and precision.
      - :class:`MegaConfig`
 
-Pass the configuration as ``backend`` to :func:`MoEEpLayer` to create the
-layer. In either mode, call ``layer.forward(inputs)`` for each batch.
+Pass the configuration for the selected mode as ``backend`` to :func:`MoEEpLayer`.
 
 GPU and interconnect requirements depend on the backend. For example,
 Mega has kernels for both Hopper and Blackwell. A single NVLink domain
@@ -45,8 +53,8 @@ for supported combinations.
 Set up the EP group
 -------------------
 
-Run a BF16 SwiGLU layer first in Split mode and then in Mega mode.
-Both runs use the same inputs and expert weights.
+This example runs a BF16 SwiGLU layer in both Split and Mega modes
+using the same inputs and expert weights.
 
 **Example requirements.** The BF16 kernels below target Blackwell
 (SM100 or SM103). Use two GPUs on one host in the same NVLink domain.
@@ -137,9 +145,6 @@ first weight tensor.
     split_output = layer.forward(inputs)
     torch.cuda.synchronize()
     layer.destroy()
-
-To run your own expert kernel between dispatch and combine, see the
-:ref:`communication example <nvlink-one-sided-example>`.
 
 .. _mega:
 

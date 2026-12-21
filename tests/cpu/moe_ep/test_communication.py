@@ -9,6 +9,7 @@ test_moe_ep_communication_multirank.py.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import warnings
 
 import pytest
@@ -763,6 +764,42 @@ def test_cft_probe_failure_is_a_reason(monkeypatch) -> None:
     assert "FABRIC" in cft.cft_unsupported_reason(0, fabric_handles=False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index: (9, 0))
     assert "below 10.0" in cft.cft_unsupported_reason(0, fabric_handles=True)
+
+
+@pytest.mark.cpu_only
+def test_nvlink_one_sided_config_constructor_warnings() -> None:
+    name = "nvlink_one_sided"
+    with pytest.warns(DeprecationWarning, match="positional") as caught:
+        config = NVLinkOneSidedConfig(name, 16, timeout_sec=5)
+    assert len(caught) == 1
+    assert caught[0].filename == __file__
+    assert "backend_name" in str(caught[0].message)
+    assert config == NVLinkOneSidedConfig(
+        extra_payload_bytes_per_token=16, timeout_sec=5
+    )
+
+    with pytest.warns(DeprecationWarning, match="backend_name") as caught:
+        config = NVLinkOneSidedConfig(backend_name=name)
+    assert len(caught) == 1
+    assert caught[0].filename == __file__
+    assert config == NVLinkOneSidedConfig()
+
+    with pytest.warns(DeprecationWarning, match="backend_name"):
+        assert NVLinkOneSidedConfig(**dataclasses.asdict(config)) == config
+
+
+@pytest.mark.cpu_only
+def test_nvlink_one_sided_config_constructor_signature() -> None:
+    params = inspect.signature(NVLinkOneSidedConfig).parameters
+    assert list(params) == [f.name for f in dataclasses.fields(NVLinkOneSidedConfig)]
+    assert params["backend_name"].default == "nvlink_one_sided"
+    assert params["backend_name"].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert params["sync_protocol"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert (
+        params["auto_protocol_token_threshold"].kind == inspect.Parameter.KEYWORD_ONLY
+    )
+    with pytest.raises(TypeError, match="multiple values"):
+        NVLinkOneSidedConfig("nvlink_one_sided", backend_name="nvlink_one_sided")
 
 
 @pytest.mark.cpu_only

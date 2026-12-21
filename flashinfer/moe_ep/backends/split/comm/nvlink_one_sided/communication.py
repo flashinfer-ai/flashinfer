@@ -132,7 +132,8 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
     then sums the contributions from all ranks in the original token order.
 
     See the :ref:`dispatch and combine example <nvlink-one-sided-example>`
-    for a complete step.
+    for a complete step. The `NVLinkOneSided paper <https://arxiv.org/abs/2611.13188>`_
+    describes the rank-major buffer layout and the Fence and Sentinel protocols.
 
     Parameters
     ----------
@@ -146,8 +147,8 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         Protocol and workspace options. Defaults to :class:`NVLinkOneSidedConfig`
         with ``sync_protocol="auto"``.
 
-    Notes
-    -----
+    Note
+    ----
     **Call order.** All ranks create, use and destroy their instances in
     the same order. A rank with no input tokens still calls :meth:`dispatch`
     with empty tensors, processes any tokens it receives and calls
@@ -540,8 +541,8 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             Received tokens and routing information. The tensors are views
             of the workspace, valid until the matching :meth:`combine`.
 
-        Notes
-        -----
+        Note
+        ----
         **Layout.** Each source rank has a block of ``tokens_per_rank``
         slots. Dispatch sets every expert ID in an unused slot to
         ``invalid_expert_id``. Ignore all other data in those slots.

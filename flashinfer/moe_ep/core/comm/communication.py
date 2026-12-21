@@ -119,11 +119,11 @@ class MoEEpCommParams:
 class MoEEpDispatchResult:
     """Tokens and routing information returned by :meth:`MoEEpCommunication.dispatch`.
 
-    **Layout.** Each source rank has a block of ``tokens_per_rank`` slots.
-    The total number of slots is ``S = ep_size * tokens_per_rank``. All
-    per-token tensors use the same slot for a given token. In each unused
-    slot, dispatch sets all expert IDs to ``invalid_expert_id``. Ignore
-    the other data in those slots.
+    **Layout.** Each source rank has a block of ``tokens_per_rank`` slots,
+    for a total of ``ep_size * tokens_per_rank`` slots. All per-token tensors
+    use the same slot for a given token. In each unused slot, dispatch
+    sets all expert IDs to ``invalid_expert_id``. Ignore the other data
+    in those slots.
 
     .. list-table::
        :header-rows: 1
@@ -132,26 +132,29 @@ class MoEEpDispatchResult:
        * - Field
          - Type, shape and meaning
        * - ``hidden_states``
-         - ``[S, D]`` tensor of activations. ``D`` is the width of the
-           dispatched data, which may be packed.
+         - Activations of shape ``[ep_size * tokens_per_rank, hidden_size]``
+           for unpacked inputs. For packed inputs, the width matches the
+           packed tensor passed to ``dispatch()``.
        * - ``topk_ids``
-         - ``[S, top_k]`` tensor of global expert IDs. Evaluate only IDs that
-           belong to this rank. Other ranks' IDs may be masked with
-           ``invalid_expert_id``.
+         - Global expert IDs of shape ``[ep_size * tokens_per_rank, top_k]``.
+           Evaluate only IDs that belong to this rank. Other ranks' IDs
+           may be masked with ``invalid_expert_id``.
        * - ``topk_weights``
-         - ``[S, top_k]`` tensor of routing weights, or ``None`` if omitted.
+         - Routing weights of shape ``[ep_size * tokens_per_rank, top_k]``,
+           or ``None`` if omitted.
        * - ``tokens_per_rank``
          - ``int``. Number of slots per source rank, including unused slots.
        * - ``hidden_states_scale``
-         - ``[S, K]`` tensor of ``K`` scale factors per token, or ``None``
-           if omitted.
+         - Scale factors of shape ``[ep_size * tokens_per_rank, num_scales]``,
+           or ``None`` if omitted.
        * - ``eplb_gathered_stats``
-         - ``[ep_size, n]`` tensor of ``int32`` values for expert-parallel
-           load balancing (EPLB). Each rank contributes ``n`` statistics.
-           ``None`` if ``eplb_local_stats`` was omitted.
+         - Expert-parallel load balancing (EPLB) statistics of shape
+           ``[ep_size, eplb_local_stats.numel()]`` and dtype ``int32``,
+           or ``None`` if ``eplb_local_stats`` was omitted.
        * - ``extra_payloads``
-         - Tuple of ``[S, cols]`` tensors in dispatch order. Each keeps
-           its input width and dtype. The tuple is empty if none were sent.
+         - Tuple of ``[ep_size * tokens_per_rank, cols]`` tensors in
+           dispatch order. Each keeps its input width and dtype.
+           The tuple is empty if none were sent.
 
     These tensors may share workspace memory. Copy any data you need to
     keep before calling :meth:`MoEEpCommunication.combine`.
@@ -248,7 +251,8 @@ class MoEEpCommunication(ABC):
         Parameters
         ----------
         hidden_states : torch.Tensor
-            ``[local_num_tokens, D]`` activations, where ``D`` depends on
+            Unpacked activations have shape ``[local_num_tokens, hidden_size]``.
+            For packed activations, the width depends on
             ``MoEEpCommParams.dispatch_format``.
         topk_ids : torch.Tensor
             ``[local_num_tokens, top_k]`` global expert IDs.
@@ -256,8 +260,8 @@ class MoEEpCommunication(ABC):
             ``[local_num_tokens, top_k]`` routing weights for the selected
             experts.
         hidden_states_scale : torch.Tensor, optional
-            ``[local_num_tokens, K]`` scale factors for quantized activations,
-            with ``K`` values per token.
+            Scale factors of shape ``[local_num_tokens, num_scales]`` for
+            quantized activations. Each token has ``num_scales`` scale factors.
         runtime_max_tokens_per_rank : int, optional
             Positive upper bound on the number of input tokens on any rank
             in this step. Pass the same value on every rank. It cannot exceed

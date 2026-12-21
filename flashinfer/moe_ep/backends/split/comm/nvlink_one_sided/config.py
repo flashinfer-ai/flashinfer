@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import sys
 import warnings
 from dataclasses import dataclass, field
+from functools import wraps
 from typing import TYPE_CHECKING, Literal, Optional
 
 if TYPE_CHECKING:
@@ -25,6 +27,36 @@ _DEPRECATED_FIELDS = {
 }
 
 
+def _warn_deprecated_constructor(cls):
+    """Warn on legacy call syntax while preserving the dataclass signature."""
+    init = cls.__init__
+
+    @wraps(init)
+    def wrapped(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        if args:
+            # The first positional argument always supplies backend_name.
+            message = (
+                "NVLinkOneSidedConfig positional arguments are deprecated. "
+                "Omit backend_name and pass all options by keyword."
+            )
+        elif "backend_name" in kwargs:
+            # dataclasses.replace forwards all init fields, including backend_name.
+            if sys._getframe(1).f_globals.get("__name__") == "dataclasses":
+                return
+            message = (
+                "Passing backend_name to NVLinkOneSidedConfig is deprecated. "
+                "Omit backend_name when constructing the config."
+            )
+        else:
+            return
+        warnings.warn(message, DeprecationWarning, stacklevel=2)
+
+    cls.__init__ = wrapped
+    return cls
+
+
+@_warn_deprecated_constructor
 @dataclass
 class NVLinkOneSidedConfig:
     """Configuration for :class:`NVLinkOneSidedAlltoAll`.
@@ -34,17 +66,21 @@ class NVLinkOneSidedConfig:
     sync_protocol : {"auto", "fence", "sentinel"}, keyword-only
         How ranks detect incoming data. Use the same setting on all EP ranks.
 
-        * ``"auto"`` (default) uses sentinel for eligible steps up to
-          ``auto_protocol_token_threshold`` tokens per rank and fence otherwise.
+        * ``"auto"`` (default) selects sentinel or fence for each dispatch
+          based on the token limit and sentinel requirements below.
         * ``"fence"`` waits for a completion flag from each peer. Select this
           mode when sending ``extra_payloads``.
         * ``"sentinel"`` checks the receive buffers for arriving data. It uses
           sentinel for every eligible step up to the workspace capacity and
           falls back to fence otherwise.
     auto_protocol_token_threshold : int, optional, keyword-only
-        Token threshold per rank. Set this only with ``sync_protocol="auto"``.
-        Pass the same positive integer on every rank or leave it unset on
-        all ranks. ``None`` uses 256 tokens per rank.
+        Only valid with ``sync_protocol="auto"``. Dispatch uses sentinel for
+        eligible steps when ``runtime_max_tokens_per_rank`` is at or below
+        this threshold. Otherwise it uses fence. If the runtime limit is
+        omitted, dispatch compares ``max_tokens_per_rank`` instead.
+
+        Set the same positive integer on every rank or leave it unset on
+        all ranks. ``None`` defaults to 256 tokens per rank.
     comm_backend : CommBackend, optional
         Exchanges memory handles during setup. Defaults to the
         ``torch.distributed`` group in :class:`BootstrapConfig`, or the
@@ -101,56 +137,58 @@ class NVLinkOneSidedConfig:
             backend=SplitConfig(comm=NVLinkOneSidedConfig(), kernel=kernel_config),
         )
 
-    Notes
-    -----
-    **Token limits.** ``max_tokens_per_rank`` in :class:`MoEEpCommParams`
-    or :class:`FleetParams` sets the workspace capacity per rank.
-    At dispatch, ``runtime_max_tokens_per_rank`` bounds the number of tokens
-    any rank sends in that step. For a split layer, set this bound on
-    :class:`MoEEpTensors`. Omitting it uses the full capacity.
+    .. note::
 
-    For example, with capacity 4096 and the default settings, a bound of 64
-    selects sentinel for an eligible step. Omitting the bound selects fence
-    even when each rank sends fewer than 64 tokens.
+        **Token limits.** Set ``max_tokens_per_rank`` in :class:`MoEEpCommParams`
+        or :class:`FleetParams` to reserve workspace. For each step, pass
+        ``runtime_max_tokens_per_rank`` to :meth:`NVLinkOneSidedAlltoAll.dispatch`
+        or set it on :class:`MoEEpTensors` for a Split layer.
 
-    **Sentinel requirements.** Sentinel supports up to 64 EP ranks on GPUs
-    with compute capability 10.0, 10.3 or 10.7. Larger groups (up to 256
-    ranks) use fence. Combine requires BF16 expert outputs for sentinel.
-    The dispatch format determines the required hidden size.
+        For example, with ``max_tokens_per_rank=4096`` and the default threshold
+        of 256, a runtime limit of 64 selects sentinel for an eligible step.
+        Omitting the limit selects fence even if every rank sends fewer than
+        64 tokens.
 
-    .. list-table::
-       :header-rows: 1
+        **Workspace size.** In ``"auto"`` mode, sentinel capacity per rank is
+        the smaller of the threshold and ``max_tokens_per_rank``. In
+        ``"sentinel"`` mode, sentinel buffers use the full capacity. Lowering
+        the runtime limit leaves the allocation unchanged.
 
-       * - Dispatch format
-         - ``hidden_size`` must be a multiple of
-       * - BF16
-         - 8
-       * - MXFP8 or NVFP4
-         - 256
-       * - DeepSeekFp8
-         - 512
+        **Timeout.** The timeout assumes a 2 GHz SM clock. Actual wait times
+        vary with clock speed. CUDA graphs fix the timeout at capture.
 
-    If any rank lacks support, all ranks use fence. FlashInfer logs a
-    warning if you requested ``"sentinel"`` explicitly. Steps that gather
-    EPLB statistics or send payloads of an unexpected width also use fence.
+    .. admonition:: Sentinel requirements
+        :class: note
 
-    Use the configured ``dispatch_format`` even when two formats occupy
-    the same number of bytes. Sentinel may rewrite a reserved bit pattern
-    while preserving its numerical value. Use ``"fence"`` for packed data
-    that must arrive byte for byte.
+        Sentinel supports up to 64 EP ranks on GPUs with compute capability
+        10.0, 10.3 or 10.7. Larger groups (up to 256 ranks) use fence.
+        Combine requires BF16 expert outputs.
 
-    **Workspace size.** Sentinel buffers consume additional memory. In
-    ``"auto"`` mode their capacity per rank is the smaller of the threshold
-    and ``max_tokens_per_rank``. In ``"sentinel"`` mode they use the full
-    capacity. A smaller runtime bound leaves the allocation unchanged.
+        .. list-table::
+           :header-rows: 1
 
-    **Timeout.** The timeout assumes a 2 GHz SM clock. Actual wait times
-    vary with clock speed. CUDA graphs fix the timeout at capture.
+           * - Dispatch format
+             - ``hidden_size`` must be a multiple of
+           * - BF16
+             - 8
+           * - MXFP8 or NVFP4
+             - 256
+           * - DeepSeekFp8
+             - 512
 
-    **Migration to v0.9.0.** Pass options by keyword and omit
-    ``backend_name``. The `planned constructor changes
-    <https://github.com/flashinfer-ai/flashinfer/issues/10670>`__ make all
-    options keyword-only and remove ``backend_name`` from the constructor.
+        If any rank lacks support, all ranks use fence. FlashInfer logs a
+        warning if you requested ``"sentinel"`` explicitly. Steps that gather
+        EPLB statistics or send payloads of an unexpected width also use fence.
+
+        Use the configured ``dispatch_format`` even when two formats occupy
+        the same number of bytes. Sentinel may rewrite a reserved bit pattern
+        while preserving its numerical value. Use ``"fence"`` for packed data
+        that must arrive byte for byte.
+
+    **Migration to v0.9.0.** Pass all options by keyword and omit
+    ``backend_name``. Positional arguments and explicit ``backend_name``
+    values trigger a ``DeprecationWarning``. Both forms are scheduled for
+    removal in v0.9.0.
 
     .. deprecated:: 0.7.5
         Setting any of the following options emits a ``DeprecationWarning``.
@@ -195,7 +233,7 @@ class NVLinkOneSidedConfig:
                 warnings.warn(
                     f"NVLinkOneSidedConfig.{name} is deprecated: {note}.",
                     DeprecationWarning,
-                    stacklevel=3,
+                    stacklevel=4,
                 )
         if self.sync_protocol != "auto" and any(
             getattr(self, name) is not None
