@@ -67,6 +67,10 @@ gdn_prefill_gates_q4_k4_v8_d128.json
 gdn_prefill_paged_q4_k4_v8_d128_ps64.json
 gdn2_prefill_qk4_v8_d128.json
 gdp_prefill_n2_qk4_v8_d128.json
+gdp_conv_replay_banked_f16_t4_h8_rc8_s12.json
+gdp_conv_replay_canonical_f16_t4_h8_rc8_r16.json
+gdp_gated_rmsnorm_h8.json
+gdp_gated_rmsnorm_2d_h8.json
 sdsa_gather_key_sample_page_size64_dim128.json
 sdsa_group_union_masks_top_k2048.json
 sdsa_gather_nvfp4_kv_cache_by_position_heads1_ps64_pd128_sd16_k512_one1_cd512_sides2.json
@@ -1437,6 +1441,30 @@ with contextlib.suppress(Exception):
         gp2_N,
         cu_seqlens=gp2_cu_seqlens,
     )
+
+# ── GDP conv + replay speculative decode, T=4, H=8, both history layouts, and the
+#    standalone gated RMSNorm, 3-D and 2-D rows (SM100/SM103) ────────────────────
+# Suppressed like the GDP prefill example: without CuTe DSL (or on a compile failure)
+# the later examples still run.
+with contextlib.suppress(Exception):
+    if flashinfer.utils.get_compute_capability(torch.device(device)) in (
+        (10, 0),
+        (10, 3),
+    ):
+        import flashinfer.gdp_conv_replay_decode as gdp_decode  # noqa: PLC0415
+
+        for gdp_layout in ("banked", "canonical"):
+            gdp_decode.gdp_conv_replay(
+                **gdp_decode.gdp_conv_replay.fi_init(
+                    batch_size=8, pool_size=16, conv_lines=16, hist_layout=gdp_layout
+                )
+            )
+        gdp_decode.gdp_gated_rmsnorm(
+            **gdp_decode.gdp_gated_rmsnorm.fi_init(num_tokens=32)
+        )
+        gdp_decode.gdp_gated_rmsnorm(
+            **gdp_decode.gdp_gated_rmsnorm.fi_init(num_tokens=32, flat=True)
+        )
 
 # ── GDN decode (Qwen3-Next TP=4, qk=4/v=8/d=128) ────────────────────────────
 B, H, HV, K = 4, 4, 8, 128

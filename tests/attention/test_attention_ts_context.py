@@ -2224,7 +2224,7 @@ def test_attention_ts_context_sm107_scalar_exp2_is_scoped_to_the_mla_profile(
     f16x2 exp2. Other 8-bit-V plans keep it: BF16 Q/K with E4M3 V at 192/128, and
     192/128 plans that keep P in TMEM."""
     cfg = SimpleNamespace(
-        v_dtype=SimpleNamespace(width=8),
+        v_mma_dtype=SimpleNamespace(width=8),
         d192_p_in_smem=d192_p_in_smem,
         p_in_smem=p_in_smem,
     )

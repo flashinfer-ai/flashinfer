@@ -129,6 +129,11 @@
 --routine rmsnorm --batch_size 32 --num_heads 32 --hidden_size 128 --input_dtype bfloat16 --refcheck -vv --generate_repro_command --case_tag "rmsnorm_3d_gqa"
 --routine rmsnorm --batch_size 16 --num_heads 64 --hidden_size 128 --input_dtype float16 --refcheck -vv --generate_repro_command --case_tag "rmsnorm_3d_mha"
 
+# Batch-invariant RMSNorm (rmsnorm(batch_invariant=True); SM100 / SM103 / SM107, nvidia-cudnn-frontend >= 1.34). --refcheck also
+# checks the batch_invariant backend bit for bit against the same rows computed alone, in a sub-batch and under a permutation.
+--routine rmsnorm --batch_size 32 --hidden_size 4096 --input_dtype bfloat16 --backends cute-dsl batch_invariant --refcheck -vv --generate_repro_command --case_tag "rmsnorm_batch_invariant"
+--routine rmsnorm --batch_size 32 --num_heads 32 --hidden_size 128 --input_dtype bfloat16 --backends cute-dsl batch_invariant --refcheck -vv --generate_repro_command --case_tag "rmsnorm_3d_batch_invariant"
+
 # RMSNorm with PDL enabled
 --routine rmsnorm --batch_size 32 --hidden_size 4096 --input_dtype bfloat16 --enable_pdl --refcheck -vv --generate_repro_command --case_tag "rmsnorm_pdl"
 

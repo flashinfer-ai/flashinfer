@@ -1099,6 +1099,10 @@ def autotune_v2(
             store = _resolve_managed_store(
                 tuner, cache_root, manifest, attach_ambient=cache_scope == "process"
             )
+            if enable_tuning and not any(store.entries_dir.glob("*.json")):
+                from .autotuner.autotuner import _log_cold_cache_hint
+
+                _log_cold_cache_hint(str(store.root))
         else:
             # Disk forbidden for this context: lookups and publishes skip the
             # managed store even if one is attached as ambient (the ambient

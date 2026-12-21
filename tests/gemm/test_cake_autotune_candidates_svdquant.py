@@ -762,8 +762,19 @@ def test_cake_winner_served_after_tuning_and_from_cache_file(
 
     monkeypatch.setattr(AutoTuner, "_profile_single_kernel", timing)
     cache = tmp_path / "svdquant_cake.json"
+    # Match the default hybrid bucket [low, key] and cache key under #10475:
+    # low - 1 bounds the lower edge and next_key avoids clamping above key.
+    key = map_to_hybrid_bucket_uncapped(m)
+    low = gemm_svdquant._tuning_bucket_low(map_to_hybrid_bucket_uncapped, key)
+    assert low is not None and low > 1
+    next_key = map_to_hybrid_bucket_uncapped(key + 1)
 
-    with autotune(True, tuning_buckets=(m,), cache=str(cache)):
+    with autotune(
+        True,
+        tuning_buckets=(low - 1, key, next_key),
+        round_up=True,
+        cache=str(cache),
+    ):
         _run(p, use_bias)
     assert _CAKE_RUNNER in timed and _CUTLASS_RUNNER in timed
     assert calls[-1] == ([_CUTLASS_RUNNER, _CAKE_RUNNER], _CAKE_RUNNER)
