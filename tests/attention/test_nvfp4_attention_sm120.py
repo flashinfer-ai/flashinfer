@@ -779,6 +779,7 @@ def test_nvfp4_attention_sm120_unpadded_k_len_masks_tail_garbage():
             )
 
 
+@pytest.mark.parametrize("return_lse", [True, False], ids=["with-lse", "without-lse"])
 @pytest.mark.parametrize(
     ("batch", "num_qo_heads", "num_kv_heads", "seq_len_q", "seq_len_k"),
     [
@@ -788,7 +789,7 @@ def test_nvfp4_attention_sm120_unpadded_k_len_masks_tail_garbage():
 )
 @torch.inference_mode()
 def test_nvfp4_attention_sm120_causal_empty_q_blocks(
-    batch, num_qo_heads, num_kv_heads, seq_len_q, seq_len_k
+    batch, num_qo_heads, num_kv_heads, seq_len_q, seq_len_k, return_lse
 ):
     """Causal attention with seq_len_q > seq_len_k produces empty Q tiles
     (n_block_max <= 0). All producer warps must skip them in lockstep with
@@ -819,7 +820,14 @@ def test_nvfp4_attention_sm120_causal_empty_q_blocks(
         device="cuda",
         dtype=torch.bfloat16,
     )
-    out, _ = flashinfer.nvfp4_attention_sm120_fwd(
+    lse_buf = (
+        torch.full(
+            (batch, num_qo_heads, seq_len_q), float("nan"), device=q.device, dtype=torch.float32
+        )
+        if return_lse
+        else None
+    )
+    result = flashinfer.nvfp4_attention_sm120_fwd(
         q_fp4,
         k_fp4,
         v_fp4_t,
@@ -830,10 +838,11 @@ def test_nvfp4_attention_sm120_causal_empty_q_blocks(
         causal=True,
         per_block_mean=True,
         out=out_buf,
-        return_lse=True,
+        lse=lse_buf,
+        return_lse=return_lse,
     )
 
-    square_out, _ = flashinfer.nvfp4_attention_sm120_fwd(
+    square_result = flashinfer.nvfp4_attention_sm120_fwd(
         q_fp4[:, :, -seq_len_k:].contiguous(),
         k_fp4,
         v_fp4_t,
@@ -843,9 +852,16 @@ def test_nvfp4_attention_sm120_causal_empty_q_blocks(
         qk_correction[:, :, -(seq_len_k // 128) :].contiguous(),
         causal=True,
         per_block_mean=True,
-        return_lse=True,
+        return_lse=return_lse,
     )
     torch.cuda.synchronize()
+
+    if return_lse:
+        out, lse = result
+        square_out, square_lse = square_result
+    else:
+        assert isinstance(result, torch.Tensor)
+        out, square_out = result, square_result
 
     empty_q = seq_len_q - seq_len_k
     torch.testing.assert_close(
@@ -855,6 +871,10 @@ def test_nvfp4_attention_sm120_causal_empty_q_blocks(
         atol=0,
     )
     torch.testing.assert_close(out[:, :, empty_q:], square_out, rtol=0, atol=0)
+    if return_lse:
+        # Check that empty rows were written without choosing the sentinel sign.
+        assert torch.isinf(lse[:, :, :empty_q]).all()
+        torch.testing.assert_close(lse[:, :, empty_q:], square_lse, rtol=0, atol=0)
 
 
 def test_nvfp4_split_kv_gate_dtype_logic():
