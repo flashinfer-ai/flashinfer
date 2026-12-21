@@ -11,9 +11,6 @@ if TYPE_CHECKING:
 
 SyncProtocol = Literal["auto", "fence", "sentinel"]
 SYNC_PROTOCOLS = ("auto", "fence", "sentinel")
-# Under sync_protocol="auto", steps whose busiest rank sends at most this many
-# tokens take the sentinel protocol and larger steps the fence protocol.
-AUTO_SENTINEL_MAX_TOKENS = 256
 
 # Deprecated fields and what each one does now.
 _DEPRECATED_FIELDS = {
@@ -49,16 +46,16 @@ class NVLinkOneSidedConfig:
           no flags and no fence between data and its readiness. Takes every
           step it can carry, up to ``max_tokens_per_rank`` tokens per rank.
         * ``"auto"`` (default): the sentinel protocol for steps whose busiest
-          rank sends at most ``auto_protocol_token_threshold`` tokens (default
-          ``AUTO_SENTINEL_MAX_TOKENS``, 256), the fence protocol for the others.
+          rank sends at most ``auto_protocol_token_threshold`` tokens, the
+          fence protocol for the others.
 
         A step's busiest-rank count is the ``runtime_max_tokens_per_rank``
         passed to dispatch, ``max_tokens_per_rank`` when it is ``None``;
         ``MoEEpSplitLayer`` passes ``MoEEpTensors.runtime_max_tokens_per_rank``.
     auto_protocol_token_threshold : int, optional, keyword-only
         Largest step, in tokens per rank, that the sentinel protocol takes
-        under ``sync_protocol="auto"``. ``None`` (default) uses
-        ``AUTO_SENTINEL_MAX_TOKENS`` (256). Must be a positive integer, the
+        under ``sync_protocol="auto"``. ``None`` (default) uses 256 tokens per
+        rank. An explicit threshold must be a positive integer, the
         same on every EP rank, and cannot be combined with a ``sync_protocol``
         other than ``"auto"`` or with the deprecated ``lamport_max_tokens``.
     comm_backend : CommBackend, optional

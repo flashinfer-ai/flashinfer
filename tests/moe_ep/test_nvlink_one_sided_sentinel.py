@@ -928,8 +928,7 @@ def test_protocol_switching(group):
                 expect_sentinel=tokens <= 12,
             )
 
-    # The default limit: steps of at most AUTO_SENTINEL_MAX_TOKENS (256), within
-    # the capacity.
+    # The default threshold is 256 tokens per rank, capped by the capacity.
     num_experts = 256 if 256 % group.world == 0 else 32 * group.world
     sentinel, fence = _pair(
         "bf16",

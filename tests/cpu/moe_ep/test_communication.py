@@ -838,10 +838,6 @@ def test_nvlink_one_sided_sentinel_selection(fake_one_sided, monkeypatch) -> Non
     """sentinel_max_tokens under each protocol, and the steps the sentinel
     protocol takes: those within it without EPLB statistics; the fence
     protocol takes the rest."""
-    from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
-        config as config_module,
-    )
-
     extended = _fake_sentinel(monkeypatch, fake_one_sided.module)
 
     def limit(capacity, **config):
@@ -850,23 +846,22 @@ def test_nvlink_one_sided_sentinel_selection(fake_one_sided, monkeypatch) -> Non
         assert comm.sentinel_enabled == (comm.sentinel_max_tokens > 0)
         return comm.sentinel_max_tokens
 
-    # "auto": steps of at most AUTO_SENTINEL_MAX_TOKENS (256), within the capacity.
     assert limit(1000) == 256 and limit(3) == 3
     assert limit(1000, sync_protocol="sentinel") == 1000
     assert limit(3, sync_protocol="fence") == 0
     assert extended == [256, 3, 1000]
-    monkeypatch.setattr(config_module, "AUTO_SENTINEL_MAX_TOKENS", 1)
-    assert limit(3) == 1 and limit(3, sync_protocol="sentinel") == 3
+    assert limit(3, auto_protocol_token_threshold=1) == 1
+    assert limit(3, sync_protocol="sentinel") == 3
     assert limit(1000, auto_protocol_token_threshold=300) == 300
     assert limit(3, auto_protocol_token_threshold=300) == 3
     with pytest.warns(DeprecationWarning):
         assert limit(1000, lamport_max_tokens=300) == 300
         assert limit(3, lamport_max_tokens=300) == 3
-        assert limit(3, lamport=True) == 1
+        assert limit(1000, lamport=True) == 256
         assert limit(3, lamport=False) == 0
         assert limit(3, cft=True) == 0
 
-    comm = _one_sided(_params(num_experts=8, top_k=4))
+    comm = _one_sided(_params(num_experts=8, top_k=4), auto_protocol_token_threshold=1)
     hidden = torch.ones(3, 8, dtype=torch.bfloat16)
     weights = torch.ones(3, 4)
 
@@ -928,15 +923,9 @@ def test_split_layer_step_bound_selects_sentinel(
     """MoEEpSplitLayer passes MoEEpTensors.runtime_max_tokens_per_rank to
     dispatch, so a layer step within sentinel_max_tokens takes the sentinel
     protocol; a larger bound, or none (the capacity), does not."""
-    from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
-        config as config_module,
-    )
-
     _fake_sentinel(monkeypatch, fake_one_sided.module)
-    # Under "auto" the sentinel protocol takes steps of 1 token per rank.
-    monkeypatch.setattr(config_module, "AUTO_SENTINEL_MAX_TOKENS", 1)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)  # host workspace
-    layer = _split_layer(NVLinkOneSidedConfig())
+    layer = _split_layer(NVLinkOneSidedConfig(auto_protocol_token_threshold=1))
     calls = fake_one_sided.module.calls
     for bound, sentinel in ((1, True), (2, False), (None, False)):
         layer(
@@ -1018,9 +1007,6 @@ def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
     from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
         communication as one_sided,
     )
-    from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided import (
-        config as config_module,
-    )
 
     class Group:
         def __init__(self, size):
@@ -1048,8 +1034,6 @@ def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
         "_sentinel_unsupported_reason",
         lambda *a: "simulated" if local.unsupported else None,
     )
-    # "auto" takes steps of up to 2 of the capacity's 3 tokens per rank.
-    monkeypatch.setattr(config_module, "AUTO_SENTINEL_MAX_TOKENS", 2)
 
     def construct(*configs, unsupported=()):
         group["g"] = Group(len(configs))
@@ -1084,9 +1068,9 @@ def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
             assert isinstance(result, ValueError), results
             assert f"{name} must be the same on every EP rank" in str(result)
 
-    auto, fence, sentinel = (
-        NVLinkOneSidedConfig(sync_protocol=p) for p in ("auto", "fence", "sentinel")
-    )
+    auto = NVLinkOneSidedConfig(auto_protocol_token_threshold=2)
+    fence = NVLinkOneSidedConfig(sync_protocol="fence")
+    sentinel = NVLinkOneSidedConfig(sync_protocol="sentinel")
     assert limits(construct(auto, auto)) == [2] * 2
     assert limits(construct(sentinel, sentinel)) == [3] * 2
     assert limits(construct(fence, fence)) == [0] * 2
@@ -1095,13 +1079,16 @@ def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
     assert limits(construct(auto, auto, unsupported=(0,))) == [0] * 2
     assert limits(construct(sentinel, sentinel, unsupported=(1,))) == [0] * 2
 
-    # Different auto_protocol_token_threshold across ranks fail alike, and the
-    # deprecated lamport_max_tokens votes on the same cutoff.
+    # Ranks must agree on the explicit setting even if it matches the default.
     fail(
         construct(
-            NVLinkOneSidedConfig(auto_protocol_token_threshold=1),
-            NVLinkOneSidedConfig(auto_protocol_token_threshold=2),
+            NVLinkOneSidedConfig(),
+            NVLinkOneSidedConfig(auto_protocol_token_threshold=256),
         ),
+        "auto_protocol_token_threshold",
+    )
+    fail(
+        construct(NVLinkOneSidedConfig(auto_protocol_token_threshold=1), auto),
         "auto_protocol_token_threshold",
     )
     with pytest.warns(DeprecationWarning):

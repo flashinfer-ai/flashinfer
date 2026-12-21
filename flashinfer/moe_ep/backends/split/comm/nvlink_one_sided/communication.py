@@ -34,7 +34,6 @@ from ..nvlink_common import (
     remap_mnnvl_memory,
     unmap_mnnvl_memory,
 )
-from . import config as config_module
 from .config import NVLinkOneSidedConfig
 from .kernels import get_nvlink_one_sided_alltoall_module, layout_constants
 
@@ -289,10 +288,8 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         sentinel_format_index = 0
         if protocol == "sentinel":
             max_tokens = params.max_tokens_per_rank
-        elif auto_limit is not None:
-            max_tokens = auto_limit
         else:
-            max_tokens = config_module.AUTO_SENTINEL_MAX_TOKENS
+            max_tokens = 256 if auto_limit is None else auto_limit
         max_tokens = min(max_tokens, params.max_tokens_per_rank)
         if sentinel_capable and max_tokens > 0:
             sentinel_format = _SENTINEL_FORMATS[
