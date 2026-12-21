@@ -26,16 +26,24 @@ from flashinfer.fused_moe.layer import _BACKEND_RUNNERS
 from flashinfer.fused_moe.runners import (
     CakeStepFunRunner,
     CuteDslRunner,
+    FireflyNvfp4Runner,
     MoERunner,
     PrimsTsRunner,
     TrtllmFp4RoutedRunner,
 )
+from flashinfer.fused_moe.runners import SM80Nvfp4Runner
 
-# CakeStepFunRunner dispatches to its NVFP4 family, whose kernels read the scale.
+from flashinfer.fused_moe.batch_invariant.runner_fp4 import BatchInvariantFp4Runner
+
+# CakeStepFunRunner dispatches to its NVFP4 family, whose kernels read the scale; the batch-invariant fp4 backend's
+# NVFP4 runner reads it too.
 _PER_TOKEN_RUNNERS = {
+    BatchInvariantFp4Runner,
     CakeStepFunRunner,
     CuteDslRunner,
+    FireflyNvfp4Runner,
     PrimsTsRunner,
+    SM80Nvfp4Runner,
     TrtllmFp4RoutedRunner,
 }
 _RUNNERS = sorted(set(_BACKEND_RUNNERS.values()), key=lambda cls: cls.__name__)

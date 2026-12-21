@@ -22,18 +22,52 @@ import re
 import shutil
 import sys
 import sysconfig
-import time
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from threading import RLock
+from typing import Any, Callable, Optional, Sequence, TextIO
+
+from filelock import FileLock
 
 from . import env as jit_env
-from .core import JitSpec, _record_jit_build, get_tmpdir, logger
+from ._cuda_architecture import cute_dsl_providers_for
+from .core import JitSpec, MissingJITCacheError, get_tmpdir, logger
 from ._cute_dsl_source import (
     _hash_source_files,
     cute_dsl_strict_cache_key as cute_dsl_strict_cache_key,
 )
 
 _META_FILENAME = "meta.json"
+
+
+# CuTe DSL compiler options are process-global, even for distinct kernels.
+_compile_lock = RLock()
+
+
+def _reset_compile_lock() -> None:
+    global _compile_lock
+    _compile_lock = RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_compile_lock)
+
+
+def _compile_in_process(compile_fn: Callable[[], Any]) -> Any:
+    with _compile_lock:
+        return compile_fn()
+
+
+_cache_not_writable_logged = False
+
+
+def _warn_cache_not_writable(error: OSError) -> None:
+    global _cache_not_writable_logged
+    if not _cache_not_writable_logged:
+        _cache_not_writable_logged = True
+        logger.warning(
+            f"CuTe-DSL disk cache is not writable ({error}); compiling kernels "
+            "in process without caching them."
+        )
 
 
 def cute_dsl_cache_disabled() -> bool:
@@ -78,6 +112,32 @@ def _get_cute_dsl_version() -> str:
             *sorted(stack),
         ]
     )
+
+
+@functools.cache
+def _get_cute_dsl_provider_version() -> str:
+    """Compiler fingerprint that a jit-cache provider object must match.
+
+    Exported objects are host code linked against the CuTe-DSL runtime and the
+    TVM-FFI C ABI; Torch and the Python ABI only matter at call time, and
+    wheel RECORD hashes differ between otherwise identical installs. So a
+    provider is matched on distribution names and versions only, which keeps
+    one provider wheel usable across Torch builds and Python versions.
+    """
+    import importlib.metadata
+
+    stack = set()
+    for dist in importlib.metadata.distributions():
+        name = (dist.metadata["Name"] or "").lower().replace("_", "-")
+        if name == "apache-tvm-ffi" or name.startswith("nvidia-cutlass-dsl"):
+            stack.add(f"{name}=={dist.version}")
+    return ";".join(sorted(stack))
+
+
+@functools.cache
+def _read_provider_meta(meta_path: Path) -> Any:
+    # Provider files are immutable for the life of the process.
+    return _read_meta(meta_path)
 
 
 def _get_compile_arch() -> str:
@@ -157,127 +217,200 @@ class JitSpecCuteDsl(JitSpec):
         if not enable_tvm_ffi:
             # The two export formats must never share a module directory.
             self.expected_meta["tvm_ffi"] = False
-        # Set by build(): the freshly compiled in-process kernel, returned by
-        # load() so a build is never followed by a redundant JITLink reload.
+        self.provider_meta = {
+            key: value
+            for key, value in self.expected_meta.items()
+            if key != "cute_dsl_version"
+        }
+        self.provider_meta["cute_dsl_provider_version"] = (
+            _get_cute_dsl_provider_version()
+        )
+        # The provider object this spec loaded, if any.
+        self._provider_object_path: Optional[Path] = None
+        # Retained by build() as a fallback when the artifact cannot be loaded
+        # from the disk cache because persistence failed or it was invalidated.
         self._compiled_kernel: Optional[Any] = None
+        self._exported_without_engine = False
+        # Set when build() could not export: whatever object is on disk is
+        # not this build's and may be the unloadable one that caused the miss.
+        self._export_failed = False
 
     @property
     def lock_path(self) -> Path:
-        # Module-level lock: kernels of one op family serialize their builds
-        # (meta.json wipes/writes must not race sibling kernel exports).
+        # Keep locks outside module_dir: it can be replaced on invalidation,
+        # and creating it before meta.json would make it appear stale.
+        return get_tmpdir() / f"{self.module_dir_name}.{self.kernel_name}.lock"
+
+    @property
+    def module_lock_path(self) -> Path:
+        # Module metadata and exports are shared by kernels of one op family.
         return get_tmpdir() / f"{self.module_dir_name}.lock"
 
     @property
     def meta_path(self) -> Path:
         return self.module_dir / _META_FILENAME
 
+    def _same_cache_generation(self, marker: TextIO) -> Optional[bool]:
+        """False if the marker was replaced or removed, None if it cannot be checked."""
+        try:
+            return os.path.samestat(os.fstat(marker.fileno()), self.meta_path.stat())
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return None
+
+    def _cached_entry(self, *, load: bool) -> Any:
+        # meta.json is the generation's commit marker, published after the
+        # object. Keep its inode alive across the lookup to detect replacement
+        # without writing a lock file on cache hits.
+        try:
+            marker = self.meta_path.open()
+        except OSError:
+            return None
+        with marker:
+            try:
+                if (
+                    json.load(marker) != self.expected_meta
+                    or not self.object_path.is_file()
+                ):
+                    return None
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return None
+
+            try:
+                value = self._load_from_disk() if load else True
+            except Exception:
+                # A sibling can invalidate the object after the existence check.
+                # Preserve genuine loader errors for the same (or unknown) generation.
+                if self._same_cache_generation(marker) is False:
+                    return None
+                raise
+            return value if self._same_cache_generation(marker) else None
+
+    def _provider_object_paths(self) -> list[Path]:
+        """Matching objects in installed jit-cache providers, best first.
+
+        Providers are read-only: locks, invalidation and exports stay in the
+        mutable JIT directory, and a provider miss falls through to it.
+        """
+        paths = []
+        arch = self.expected_meta["arch"]
+        carriers = cute_dsl_providers_for(arch)
+        for provider in jit_env.FLASHINFER_AOT_PROVIDERS:
+            if (
+                not carriers & provider.cuda_architectures
+                or self.module_dir_name not in provider.modules
+            ):
+                continue
+            module_dir = provider.jit_cache_dir / self.module_dir_name
+            path = module_dir / self.object_path.name
+            if (
+                _read_provider_meta(module_dir / _META_FILENAME) == self.provider_meta
+                and path.is_file()
+            ):
+                paths.append(path)
+        return paths
+
     @property
     def is_compiled(self) -> bool:
-        return (
-            self.object_path.exists()
-            and _read_meta(self.meta_path) == self.expected_meta
+        return bool(self._provider_object_paths()) or (
+            self._cached_entry(load=False) is True
         )
 
     def get_library_path(self) -> Path:
-        return self.object_path
+        if self._provider_object_path is not None:
+            return self._provider_object_path
+        paths = self._provider_object_paths()
+        return paths[0] if paths else self.object_path
+
+    def _build_and_load_without_lock(self, error: OSError) -> Any:
+        _warn_cache_not_writable(error)
+        return _compile_in_process(self.compile_fn)
 
     def try_load(self) -> Optional[Any]:
-        """The cached kernel iff its ``.o`` exists and meta.json matches."""
-        if not self.object_path.exists():
-            return None
-        if _read_meta(self.meta_path) != self.expected_meta:
-            return None
-        try:
-            kernel = self._load_from_disk()
-            logger.debug(f"Loaded cached CuTe-DSL kernel from {self.object_path}")
+        """A provider object, else the cached kernel iff its object and
+        metadata belong to the same generation."""
+        for path in self._provider_object_paths():
+            try:
+                kernel = self._load_object(path)
+            except Exception as e:  # noqa: BLE001 -- fall back to the JIT cache
+                logger.warning(f"Failed to load CuTe-DSL provider object {path}: {e}.")
+                continue
+            self._provider_object_path = path
+            logger.debug(f"Loaded CuTe-DSL kernel {self.name} from provider {path}")
             return kernel
+        try:
+            return self._cached_entry(load=True)
         except Exception as e:
             logger.warning(
-                f"Failed to load cached CuTe-DSL kernel from {self.object_path}: "
-                f"{e}. Recompiling."
+                f"Failed to load cached CuTe-DSL kernel {self.object_path}: {e}. Recompiling."
             )
             return None
 
     def build(self) -> None:
         """Compile via ``cute.compile`` and export the ``.o`` artifact.
 
-        Runs under ``lock_path`` when invoked via ``build_and_load()``.
+        The caller holds the kernel lock. Compilation does not take the module
+        lock; only invalidation and export serialize with sibling kernels.
         Persistence failures degrade gracefully: the in-process kernel is
         kept for load(); only the disk write is lost.
         Stale modules (dsl version / source change) are wiped like a ninja rebuild.
         """
-        if (
-            self.module_dir.exists()
-            and _read_meta(self.meta_path) != self.expected_meta
-        ):
-            logger.info(f"Invalidating stale CuTe-DSL module {self.module_dir_name}")
-            shutil.rmtree(self.module_dir, ignore_errors=True)
-
         logger.info(f"Compiling CuTe-DSL kernel {self.name}")
-        if self.export_compile_fn is None:
-            self._compiled_kernel = self.compile_fn()
-            try:
-                self._export()
-            except Exception as e:
-                logger.warning(
-                    f"Failed to persist CuTe-DSL kernel {self.name} to "
-                    f"{self.object_path}: {e}. The kernel will be recompiled next run."
-                )
-            return
-        # The exported object is what load() hands back: compile without the
-        # execution engine, and again with one only if the export fails.
-        self._compiled_kernel = self.export_compile_fn()
-        try:
-            self._export()
-        except Exception as e:
-            logger.warning(
-                f"Failed to persist CuTe-DSL kernel {self.name} to "
-                f"{self.object_path}: {e}. Compiling it again with an execution "
-                "engine; the kernel will be recompiled next run."
-            )
-            self._compiled_kernel = self.compile_fn()
-            return
-        self._compiled_kernel = None
-
-    def compile_and_persist(self) -> None:
-        """Compile outside the module lock; commit the artifact under it.
-
-        ``build_and_load()`` holds the module lock for the whole build.
-        This variant runs ``compile_fn`` unlocked and takes the lock only
-        for the stale-module wipe and the artifact export (~ms).
-
-        Meant for parallel precompilation workers.
-        """
-        from filelock import FileLock
-
-        started = time.perf_counter()
-        # Only the export is wanted here: no execution engine when the
-        # caller provides the engine-less compile.
-        self._compiled_kernel = (self.export_compile_fn or self.compile_fn)()
-        _record_jit_build(self.toolchain, self.name, time.perf_counter() - started)
+        self._exported_without_engine = False
+        self._export_failed = False
+        self._compiled_kernel = _compile_in_process(
+            self.export_compile_fn or self.compile_fn
+        )
         exported = False
-        with FileLock(self.lock_path, thread_local=False):
-            if (
-                self.module_dir.exists()
-                and _read_meta(self.meta_path) != self.expected_meta
-            ):
-                logger.info(
-                    f"Invalidating stale CuTe-DSL module {self.module_dir_name}"
-                )
-                shutil.rmtree(self.module_dir, ignore_errors=True)
+        try:
+            module_lock = FileLock(self.module_lock_path, thread_local=False)
+            module_lock.acquire()
+        except OSError as e:
+            _warn_cache_not_writable(e)
+        else:
             try:
+                if (
+                    self.module_dir.exists()
+                    and _read_meta(self.meta_path) != self.expected_meta
+                ):
+                    logger.info(
+                        f"Invalidating stale CuTe-DSL module {self.module_dir_name}"
+                    )
+                    # Retire the generation before removing any of its objects.
+                    self.meta_path.unlink(missing_ok=True)
+                    shutil.rmtree(self.module_dir)
                 self._export()
                 exported = True
             except Exception as e:  # noqa: BLE001 -- persistence is best-effort
                 logger.warning(
                     f"Failed to persist CuTe-DSL kernel {self.name} to "
-                    f"{self.object_path}: {e}. The kernel will be recompiled "
-                    f"next run."
+                    f"{self.object_path}: {e}. The kernel will be recompiled next run."
                 )
+            finally:
+                module_lock.release()
+        self._export_failed = not exported
+
         if self.export_compile_fn is not None:
-            # the exported object is what load() hands back; an engine-less
-            # kernel cannot run, so without one compile again with the engine
-            self._compiled_kernel = None if exported else self.compile_fn()
+            self._exported_without_engine = exported
+            # An engine-less kernel can only run after a successful export and reload.
+            self._compiled_kernel = (
+                None if exported else _compile_in_process(self.compile_fn)
+            )
+
+    def compile_and_persist(self, *, force: bool = True) -> None:
+        """Build and publish the artifact. Meant for parallel precompilation workers.
+
+        The default forces a rebuild. With force=False, workers filling a cache
+        share a published specialization, including one built while waiting.
+        Persistence is best-effort; load() can return an in-process fallback.
+        """
+        if not force and self.is_compiled:
+            return
+        with FileLock(self.lock_path, thread_local=False):
+            if not force and self.is_compiled:
+                return
+            self._timed_build()
 
     def load(self) -> Any:
         """The kernel to hand back: the exported artifact whenever one exists.
@@ -295,22 +428,37 @@ class JitSpecCuteDsl(JitSpec):
         reloaded artifact, so every second run was exercising that form
         anyway.  Miss and hit now hand back the same thing.
 
-        Falls back to the in-process object when no artifact exists -- export
+        Falls back to the in-process object when no valid artifact exists -- export
         is best-effort (``build()`` logs and continues on failure) and the
-        on-disk cache can be disabled outright.
+        on-disk cache can be disabled outright.  After a failed export the
+        in-process object is returned without consulting the disk: any object
+        there is not this build's and may be the unloadable one that caused
+        the rebuild, so retrying it would raise its loader error.
         """
-        if self.object_path.exists():
-            return self._load_from_disk()
+        if self._export_failed and self._compiled_kernel is not None:
+            return self._compiled_kernel
+        kernel = self._cached_entry(load=True)
+        if kernel is not None:
+            return kernel
+        if self._compiled_kernel is None and self._exported_without_engine:
+            if os.environ.get("FLASHINFER_DISABLE_JIT"):
+                raise MissingJITCacheError(
+                    f"JIT compilation is disabled and the export for {self.name} was invalidated",
+                    spec=self,
+                )
+            self._compiled_kernel = _compile_in_process(self.compile_fn)
+            self._exported_without_engine = False
         if self._compiled_kernel is not None:
             return self._compiled_kernel
-        return self._load_from_disk()
+        raise RuntimeError(f"No valid cached CuTe-DSL kernel for {self.name}")
 
     def _load_from_disk(self) -> Any:
+        return self._load_object(self.object_path)
+
+    def _load_object(self, path: Path) -> Any:
         import cutlass.cute as cute
 
-        module = cute.runtime.load_module(
-            str(self.object_path), enable_tvm_ffi=self.enable_tvm_ffi
-        )
+        module = cute.runtime.load_module(str(path), enable_tvm_ffi=self.enable_tvm_ffi)
         return getattr(module, self.symbol)
 
     def _export_object(self, object_path: Path) -> None:
@@ -369,7 +517,9 @@ def build_and_load_cute_dsl_kernel(
     Convenience wrapper constructing a :class:`JitSpecCuteDsl` and running
     its ``build_and_load()``. On a cache hit the kernel is reloaded from the
     exported object file without recompilation; on a miss ``compile_fn``
-    runs, and the result is stored in the on-disk module directory.
+    runs, and the result is stored in the on-disk module directory. If the
+    cache locks cannot be taken (read-only ``FLASHINFER_JIT_DIR``), the
+    kernel is compiled in process and not cached.
 
     Parameters
     ----------
@@ -402,7 +552,7 @@ def build_and_load_cute_dsl_kernel(
     function.
     """
     if cute_dsl_cache_disabled():
-        return compile_fn()
+        return _compile_in_process(compile_fn)
 
     # If any key source is unreadable (missing file, __file__ unavailable
     # under exotic packaging), bypass the disk cache rather than skipping the
@@ -415,7 +565,7 @@ def build_and_load_cute_dsl_kernel(
                 f"Cannot hash CuTe-DSL kernel sources for {module_name}/{kernel_name} "
                 f"({e}); bypassing the disk cache for this kernel."
             )
-            return compile_fn()
+            return _compile_in_process(compile_fn)
 
     spec = JitSpecCuteDsl(
         module_name,

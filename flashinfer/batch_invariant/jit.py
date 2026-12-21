@@ -45,23 +45,7 @@ MODE_DIRS: Tuple[Path, ...] = (
 #: Root files of every cache module, relative to the flashinfer package; the module's closure is the transitive
 #: relative-import closure of these files within the mode's directories.
 MODULE_ROOTS: Dict[str, Tuple[str, ...]] = {
-    # the GEMM kernels (both operand formats) and the split-K fixup share one module: both roots, so an edit to either
-    # invalidates its objects
-    "batch_invariant_gemm": (
-        "gemm/batch_invariant/blocks/compile.py",
-        "gemm/batch_invariant/fixup.py",
-    ),
-    # the block-scaled kernels (the MXFP8 classes): their own module, so an edit to the block-scaled body leaves the dense
-    # module's objects valid and vice versa (the split's fixup stays in the dense module)
-    "batch_invariant_gemm_blockscaled": (
-        "gemm/batch_invariant/blocks/compile_blockscaled.py",
-    ),
-    # the mixed MX classes (e2m1 weights x e4m3 activations) on the same body: their own module, so an edit to the mixed
-    # plans leaves the one-format block-scaled module's objects valid (an edit to the shared body moves both)
-    "batch_invariant_gemm_blockscaled_mixed": (
-        "gemm/batch_invariant/blocks/compile_blockscaled_mixed.py",
-    ),
-    # the block-scale fp8 kernels (the DeepSeek-style class behind gemm_fp8_nt_groupwise): their own module
+    # the block-scale fp8 GEMM kernels (the DeepSeek-style class behind gemm_fp8_nt_groupwise): their own module
     "batch_invariant_gemm_fp8_blockscale": (
         "gemm/batch_invariant/blocks/compile_fp8bs.py",
     ),
@@ -71,30 +55,34 @@ MODULE_ROOTS: Dict[str, Tuple[str, ...]] = {
         "attention/batch_invariant/swaps/compile.py",
         "attention/batch_invariant/fixup.py",
     ),
-    # the MoE kernels of the bf16 and the fp8 per-tensor classes: the grouped and the swapped GEMM bodies (one source for
-    # both operand formats, composing the dense GEMM blocks: they are in its closure), the routing, permutation and
-    # combine kernels; the MoE API, dispatchers and runners stay outside
+    # the MoE kernels of the bf16, the fp8 per-tensor, the NVFP4, the MXFP8 and the block-scale fp8 classes: the grouped and
+    # the swapped GEMM bodies (one source for every operand format, composing the dense, the block-scaled and the block-scale
+    # fp8 GEMM blocks: they are in its closure), the routing, permutation, combine, fp4 scatter and MX scatter kernels, the
+    # block-scale fp8 quantizer and scale gathers; the MoE API, dispatchers and runners stay outside
     "batch_invariant_moe": (
         "fused_moe/batch_invariant/blocks/compile.py",
+        "fused_moe/batch_invariant/blocks/fp8bs_small.py",
+        "fused_moe/batch_invariant/blocks/swap_w4a16.py",
         "fused_moe/batch_invariant/route.py",
         "fused_moe/batch_invariant/route_plan.py",
         "fused_moe/batch_invariant/permute.py",
+        "fused_moe/batch_invariant/permute_nvfp4.py",
+        "fused_moe/batch_invariant/mx_permute.py",
         "fused_moe/batch_invariant/combine.py",
+    ),
+    # the decode step of the KDA class and its inline-PTX instruction set
+    "batch_invariant_kda": ("batch_invariant/kda/step_kernel.py",),
+    # the record and settlement of the KDA class's multi-token verify (the step kernel's layout is in its closure)
+    "batch_invariant_kda_verify": ("batch_invariant/kda/settle_kernel.py",),
+    # the NVFP4 MoE classes' row-mapped per-token quantization (the quantizer class's kernel with a destination row map)
+    "batch_invariant_moe_nvfp4_quant": (
+        "fused_moe/batch_invariant/blocks/quant_nvfp4.py",
     ),
 }
 
 #: Sources outside the mode's directories that a module's kernels import absolutely, relative to the flashinfer
 #: package: the relative-import closure cannot reach them, so they are keyed explicitly (a missing file is an error).
 MODULE_EXTRA_SOURCES: Dict[str, Tuple[str, ...]] = {
-    "batch_invariant_gemm": (
-        "cute_dsl/attention/fmha/helpers/static_persistent_tile_scheduler.py",
-    ),
-    "batch_invariant_gemm_blockscaled": (
-        "cute_dsl/attention/fmha/helpers/static_persistent_tile_scheduler.py",
-    ),
-    "batch_invariant_gemm_blockscaled_mixed": (
-        "cute_dsl/attention/fmha/helpers/static_persistent_tile_scheduler.py",
-    ),
     "batch_invariant_gemm_fp8_blockscale": (
         "cute_dsl/attention/fmha/helpers/static_persistent_tile_scheduler.py",
     ),

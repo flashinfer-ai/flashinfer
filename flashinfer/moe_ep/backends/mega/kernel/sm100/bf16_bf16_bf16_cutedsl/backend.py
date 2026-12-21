@@ -12,7 +12,7 @@ from ......core.kernel.registry import register_mega_kernel
 from ......core.runtime import bf16_cutedsl_runtime_requirements
 from ......core.validation.common import validate_mega_arch, validate_mega_fleet_params
 from ......weights import MoEWeightPack
-from ..ep_tuning import BlackwellEpTuningMixin
+from ..retained_automatic import RetainedBlackwellTuningMixin
 from ..common.bf16_staging import (
     stage_mega_moe_inputs,
     validate_bf16_forward_inputs,
@@ -45,7 +45,7 @@ def _clamp(config: Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig) -> float | None:
 @register_mega_kernel(
     "sm100_bf16_bf16_bf16_cutedsl", deprecated_aliases=("bf16_cutedsl",)
 )
-class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
+class Bf16CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBackend):
     supports_output_view = True
 
     @classmethod
@@ -60,7 +60,6 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         self._kernel_config = config
         self._arithmetic_arch: str | None = None
         self.supports_unfinalized_output = config.finalize_mode is FinalizeMode.NONE
-        self._autotune_pending = config.knobs == "auto"
 
     def runtime_requirements(self, bootstrap: BootstrapConfig) -> frozenset[str]:
         return bf16_cutedsl_runtime_requirements(bootstrap)
@@ -219,7 +218,7 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
         self, t: "MoEEpTensors", workspace: Any, *, quantize_input: bool
     ) -> None:
         del quantize_input
-        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
             note_staged_tokens,
         )
 
@@ -242,19 +241,14 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
     ) -> torch.Tensor:
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
             bf16_mega_moe,
-            staged_tokens,
         )
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import staged_tokens
 
         if self.supports_unfinalized_output:
             raise ValueError("finalize_mode=NONE requires compute_unfinalized()")
         if output is not None:
             num_tokens = output.shape[0]
         else:
-            if self._autotune_pending:
-                raise ValueError(
-                    "compute(output=None) is incompatible with knobs='auto' "
-                    "(the autotune sweep needs a caller output buffer)"
-                )
             staged = staged_tokens(workspace.topk_idx)
             if staged is None:
                 raise ValueError(
@@ -263,21 +257,7 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
                 )
             num_tokens = staged
 
-        if self._autotune_pending:
-            from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-                autotune_bf16_mega_moe,
-            )
-
-            self._autotune_winner = autotune_bf16_mega_moe(
-                output,
-                transformed_weights[0],
-                transformed_weights[1],
-                workspace,
-                num_tokens=num_tokens,
-                gate_up_clamp=_clamp(self._kernel_config),
-                activation_clamp=self._kernel_config.activation_clamp,
-            )
-            self._autotune_pending = False
+        self._select_retained_knobs(workspace, transformed_weights, output, num_tokens)
         view = bf16_mega_moe(
             output,
             transformed_weights[0],
@@ -296,8 +276,8 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
             MegaMoEBf16Inputs,
-            staged_tokens,
         )
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import staged_tokens
 
         if not self.supports_unfinalized_output:
             raise ValueError("compute_unfinalized() requires finalize_mode=NONE")
@@ -369,13 +349,11 @@ class Bf16CutedslMegaKernelBackend(BlackwellEpTuningMixin, MegaKernelBackend):
     def _forget_workspace_state(self, workspace) -> None:
         # stage_inputs() memoizes the live-token count on topk_idx.data_ptr();
         # the symmetric heap reuses freed addresses, so evict before the buffer
-        # dies. sys.modules lookup (not an import): if the shim was never
-        # loaded, no memo exists and the heavy import must not happen.
-        import sys
-
-        quant_stage = sys.modules.get(
-            "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.quant_stage"
+        # dies.
+        from flashinfer.moe_ep.backends.mega.kernel.quant_stage import (
+            forget_staged_tokens,
         )
+
         topk_idx = getattr(workspace, "topk_idx", None)
-        if quant_stage is not None and topk_idx is not None:
-            quant_stage.forget_staged_tokens(topk_idx)
+        if topk_idx is not None:
+            forget_staged_tokens(topk_idx)

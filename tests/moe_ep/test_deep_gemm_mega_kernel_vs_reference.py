@@ -19,8 +19,8 @@ Oracle conventions (pinned against ``deep_gemm`` sources):
 
 The deep_gemm symmetric buffer requires an initialized process group. Under
 torchrun the usual ``env://`` rendezvous is used; under plain ``pytest`` (CI
-unit-test jobs) the test self-bootstraps a 1-rank group via an explicit
-``tcp://`` init so no torchrun launch is needed::
+unit-test jobs) the test self-bootstraps a 1-rank group with an OS-assigned
+TCPStore port so no torchrun launch is needed::
 
     pytest tests/moe_ep/test_deep_gemm_mega_kernel_vs_reference.py -v \\
         -m arch_blackwell
@@ -29,10 +29,11 @@ unit-test jobs) the test self-bootstraps a 1-rank group via an explicit
 from __future__ import annotations
 
 import os
-import socket
 from datetime import timedelta
 
 import pytest
+
+from tests.comm.test_helpers.distributed import start_tcp_store
 
 _PG_TIMEOUT = timedelta(minutes=60)
 
@@ -253,17 +254,11 @@ def test_deep_gemm_mega_kernel_matches_torch_reference():
             # torchrun launch: use its env:// rendezvous.
             dist.init_process_group(backend="nccl", timeout=_PG_TIMEOUT)
         else:
-            # Plain-pytest launch (CI unit-test jobs): self-bootstrap a 1-rank
-            # group with an explicit tcp:// store instead of mutating the
-            # RANK/MASTER_* env vars, which would leak to later tests in the
-            # same pytest process. The freed port can theoretically be
-            # snatched before torch rebinds it; acceptable for a test.
-            with socket.socket() as s:
-                s.bind(("127.0.0.1", 0))
-                port = s.getsockname()[1]
+            # Plain pytest owns this one-rank group and needs no launcher.
+            store = start_tcp_store("127.0.0.1", timeout=_PG_TIMEOUT)
             dist.init_process_group(
                 backend="nccl",
-                init_method=f"tcp://127.0.0.1:{port}",
+                store=store,
                 rank=0,
                 world_size=1,
                 timeout=_PG_TIMEOUT,
