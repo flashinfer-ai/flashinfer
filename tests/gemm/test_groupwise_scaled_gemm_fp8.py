@@ -564,7 +564,7 @@ def _sm120_repeat_mismatch_report(
     cols = (flat % n).tolist()
     ref = reference.view(-1)[flat].float().tolist()
     got = repeat.view(-1)[flat].float().tolist()
-    for row, col, ref_value, repeat_value in zip(rows, cols, ref, got):
+    for row, col, ref_value, repeat_value in zip(rows, cols, ref, got, strict=True):
         report["elements"].append(
             {
                 "row": row,
@@ -700,13 +700,15 @@ def _sm120_tile_grid(m, n, tile_n, num_sms):
 # selects it. A two-wave 64-wide row splits K only while a tile has more than 8 K-iterations
 # (k > 1024); below that CUTLASS runs it data-parallel and the repeats never reach the partial-sum
 # reduction. No grid is two waves on both a 36-SM part and a 170-188 SM one, so the rule gets a row
-# per part and each skips on the other's card. The last two rows are above the widest swap-AB
-# tile, at a long and a short k.
+# per part and each skips on the other's card. The rows from (512, 6656, 19968, 128, 2) onward are
+# above the widest swap-AB tile, at a long and a short k; (256, 6656, 19968, 128, 2) is the
+# two-wave 128x128 row for a 70-SM SM120 part (it skips on 36- and 188-SM cards).
 _SM120_SWAP_AB_ROWS = [
     (64, 28672, 2048, 64, 2),
     (64, 6144, 5120, 64, 2),
     (512, 6656, 19968, 128, 2),
     (1056, 8192, 256, 128, 4),
+    (256, 6656, 19968, 128, 2),
 ]
 
 
