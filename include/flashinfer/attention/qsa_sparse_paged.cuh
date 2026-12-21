@@ -420,9 +420,9 @@ constexpr bool kSm120CompactSlots = Splits == 1 || Splits == 13 || Splits == 33;
 // compact prefill storage. With 33 splits a CTA owns one tile and can use
 // the same storage without double buffering. With 13 splits each CTA
 // processes two or three tiles using the compact prefill pipeline.
-template <int KvHeads, int SplitCount = 1, int TopK = 2051>
-__global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 4 : 1)
-    Sm120SlotAttentionKernel(const Params p) {
+template <int KvHeads, int SplitCount, bool packed, int TopK = 2051>
+__device__ __forceinline__ void Sm120SlotImpl(const Params& p, const int group = 0,
+                                              const int head0 = 0, const bool second = false) {
   constexpr auto F = KvFormat::kNVFP4;
   using Traits = KvTraits<F>;
   using PvType = typename Traits::PvType;
@@ -435,7 +435,8 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
   constexpr bool kAdvanceEarly = SplitCount == 1 || SplitCount == 4;
   using Storage = std::conditional_t<kCompact, Sm120PrefillStorage, SharedStorage<F>>;
   Storage& smem = *reinterpret_cast<Storage*>(smem_buffer);
-  const int row = SplitCount == 1 ? p.num_rows - 1 - int(blockIdx.y) : int(blockIdx.y);
+  const int row = packed ? 4 * group + 3
+                         : (SplitCount == 1 ? p.num_rows - 1 - int(blockIdx.y) : int(blockIdx.y));
   const int kv_head = blockIdx.x, split = blockIdx.z;
   const uint32_t warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
   const int stride = SplitCount ? SplitCount : p.num_splits;
@@ -445,6 +446,7 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
   const int owned_column = int(kWarpTokens * warp + lane);
   auto load_index = [&](int tile) {
     const int column = tile * int(kTileTokens) + owned_column;
+    if constexpr (packed) return lane < kWarpTokens ? column : -1;
     return lane < kWarpTokens && tile < 33 && column < TopK ? p.indices[indices_row + column] : -1;
   };
   // Tiles past the row's valid count are read here but never copied.
@@ -454,7 +456,9 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
   int valid_count = TopK;
   // Determine the last potentially live column without assuming sorted or dense indices.
   // All earlier holes, physical slot checks, and order within a split remain intact.
-  if constexpr (SplitCount == 1) {
+  if constexpr (packed) {
+    valid_count = row + 1 + (second ? p.num_rows : 0);
+  } else if constexpr (SplitCount == 1) {
     __shared__ int ends[kNumWarps];
     int last = 0;
     for (int i = 2048 + 32 * int(warp); i >= 0; i -= int(kNumThreads)) {
@@ -470,10 +474,12 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
     __syncthreads();
     valid_count = max(max(ends[0], ends[1]), max(ends[2], ends[3]));
   }
-  const int seq_len = p.seq_lens ? p.seq_lens[row] : INT_MAX;
+  const int seq_len = packed ? valid_count : (p.seq_lens ? p.seq_lens[row] : INT_MAX);
   const bool request_ok = request >= 0 && request < p.num_requests;
   const int64_t table_row = int64_t(min(max(request, 0), p.num_requests - 1)) * p.table_stride_req;
   const int first_head = kv_head * 12;
+  auto source_row = [&](int head) { return packed ? group * 4 + (head0 + head) / 12 : row; };
+  auto source_head = [&](int head) { return first_head + (packed ? (head0 + head) % 12 : head); };
 
   constexpr uint32_t kQLoads = kHeadDim / 16 * 32 / kNumThreads;
   uint2 q_lo[kQLoads], q_hi[kQLoads];
@@ -481,13 +487,16 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
   // publishes them before the first QK multiply.
   uint4 q_registers[10];
   if constexpr (kCompact) {
-    const nv_bfloat16* src =
-        p.q + int64_t(row) * p.q_stride_row + (first_head + int(g)) * kHeadDim + 64 * t;
+    auto qptr = [&](int h) {
+      return p.q + int64_t(source_row(h)) * p.q_stride_row + source_head(h) * kHeadDim + 64 * t;
+    };
+    const nv_bfloat16* src = qptr(int(g));
 #pragma unroll
     for (uint32_t i = 0; i < 10; i += 2) {
       uint4 l = *reinterpret_cast<const uint4*>(src + 4 * i);
-      uint4 h = g < 4 ? *reinterpret_cast<const uint4*>(src + 4 * i + 8 * kHeadDim)
-                      : make_uint4(0, 0, 0, 0);
+      uint4 h = packed  ? *reinterpret_cast<const uint4*>(qptr(int(g + 8)) + 4 * i)
+                : g < 4 ? *reinterpret_cast<const uint4*>(src + 4 * i + 8 * kHeadDim)
+                        : make_uint4(0, 0, 0, 0);
       q_registers[i] = make_uint4(l.x, h.x, l.y, h.y);
       q_registers[i + 1] = make_uint4(l.z, h.z, l.w, h.w);
     }
@@ -495,8 +504,9 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
     if (warp < 3) {
       const uint32_t offset = 40 + 8 * warp;
       uint4 l = *reinterpret_cast<const uint4*>(src + offset);
-      uint4 h = g < 4 ? *reinterpret_cast<const uint4*>(src + offset + 8 * kHeadDim)
-                      : make_uint4(0, 0, 0, 0);
+      uint4 h = packed  ? *reinterpret_cast<const uint4*>(qptr(int(g + 8)) + offset)
+                : g < 4 ? *reinterpret_cast<const uint4*>(src + offset + 8 * kHeadDim)
+                        : make_uint4(0, 0, 0, 0);
       smem.q[2 * warp][lane] = make_uint4(l.x, h.x, l.y, h.y);
       smem.q[2 * warp + 1][lane] = make_uint4(l.z, h.z, l.w, h.w);
     }
@@ -669,11 +679,22 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
       cp_async::commit_group();
     }
 
+    // Each lane handles two distinct query heads. Keep separate 16-key masks
+    // because these heads may belong to different causal rows.
+    unsigned live[2] = {valid, valid};
+    if constexpr (packed) {
+#pragma unroll
+      for (unsigned r = 0; r < 2; ++r) {
+        const int cut = seq_len - (row - source_row(g + 8 * r)) - int(tile * 64 + warp * 16);
+        live[r] &= (1u << min(16, max(0, cut))) - 1;
+      }
+    }
     bool ok[4 * kQkTiles];
     float row_max[2] = {kMaskedScore, kMaskedScore};
 #pragma unroll
     for (uint32_t j = 0; j < 4 * kQkTiles; ++j) {
-      ok[j] = (valid >> (8 * (j / 4) + 2 * t + j % 2)) & 1u;
+      const int col = 8 * (j / 4) + 2 * t + j % 2;
+      ok[j] = ((packed ? live[(j / 2) % 2] : valid) >> col) & 1u;
       // The prefill row maximum starts at a finite floor, including for
       // empty tiles. Subtracting it from -inf gives zero after exp2.
       constexpr float invalid = SplitCount == 1 ? -math::inf : kMaskedScore;
@@ -858,7 +879,7 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
 #pragma unroll
   for (uint32_t r = 0; r < 2; ++r) {
     const int head = int(g + 8 * r);
-    if (head >= 12) continue;
+    if (!packed && head >= 12) continue;
     const bool has_values = l[r] > 0.f;
     const float inv = p.output_scale / fmaxf(l[r], 1.0e-20f);
     float v[16];
@@ -871,9 +892,10 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
     }
 #pragma unroll
     for (uint32_t j = 0; j < 16; ++j) v[j] = has_values ? v[j] * inv : 0.f;
-    const int qo_head = first_head + head;
+    const int qo_head = packed ? source_head(head) : first_head + head;
+    const int dest_row = packed ? source_row(head) : row;
     if constexpr (SplitCount == 1) {
-      nv_bfloat16* out = p.out + int64_t(row) * p.out_stride_row + qo_head * 256 + dim0;
+      nv_bfloat16* out = p.out + int64_t(dest_row) * p.out_stride_row + qo_head * 256 + dim0;
 #pragma unroll
       for (uint32_t h = 0; h < 2; ++h) {
         uint4 out8;
@@ -896,6 +918,72 @@ __global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 
       }
     }
   }
+}
+
+template <int KvHeads, int SplitCount = 1, int TopK = 2051>
+__global__ void __launch_bounds__(kNumThreads, kSm120CompactSlots<SplitCount> ? 4 : 1)
+    Sm120SlotAttentionKernel(const Params p) {
+  Sm120SlotImpl<KvHeads, SplitCount, false, TopK>(p);
+}
+
+// Each candidate quartet has four adjacent block positions per local KV head.
+// The final position is vacant when three full blocks cover all 48 query heads.
+// Rows outside the checked span never read the prefix mask.
+static __global__ void __launch_bounds__(kNumThreads, 4)
+    Sm120JoinedPrefill(const Params p, int groups, const uint8_t* prefix_mask) {
+  const int row = p.num_rows - 1 - int(blockIdx.y);
+  const int group = row / 4;
+  if (group < groups && prefix_mask[group]) {
+    const int lane = row % 4;
+    if (lane < 3) Sm120SlotImpl<2, 1, true>(p, group, lane * 16, prefix_mask[group] == 2);
+  } else {
+    Sm120SlotImpl<2, 1, false>(p);
+  }
+}
+
+static __global__ void Sm120CheckPrefix(Params p, uint8_t* flags) {
+  const int first = blockIdx.x * 4;
+  // Reject sparse continuations before scanning all four rows. Every thread
+  // reads the same two endpoints. Passing this check never authorizes packing.
+  const int32_t* lead = p.indices + int64_t(first) * p.indices_stride_row;
+  if (lead[0] != 0 || lead[2048] >= 0) {
+    if (threadIdx.x == 0) flags[blockIdx.x] = 0;
+    return;
+  }
+  // A second equal-length chunk may still start before the dense 2K boundary.
+  // This index is only a hint. The full group, mask and cache bounds are checked below.
+  const bool second = p.num_rows < 2048 && (p.num_rows % 4 == 0) && lead[p.num_rows] == p.num_rows;
+  const int length = first + 1 + (second ? p.num_rows : 0);
+  const int request = p.token_to_req[first];
+  bool bad = length > 2045 || request < 0 || request >= p.num_requests;
+  // Groups start at multiples of four, so all four rows have the same tile count.
+  const int row = first + (int(threadIdx.x) >> 6);
+  const int count = length + (int(threadIdx.x) >> 6);
+  bad |= p.seq_lens[row] < count || p.token_to_req[row] != request || count > p.table_width;
+  const int lane = int(threadIdx.x) & 63;
+  const int32_t* ptr = p.indices + int64_t(row) * p.indices_stride_row;
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    const int c = lane + j * 64;
+    const int v = ptr[c];
+    bad |= c < count ? v != c : v >= 0;
+  }
+  if (lane < 3) bad |= ptr[2048 + lane] >= 0;
+  // Guard all three page-table reads independently of the per-row checks.
+  bad |= length + 3 > p.table_width;
+  // The last three V rows are shared by a strict subset of these queries.
+  // A zero probability must never multiply an E4M3 NaN hidden by the mask.
+  // Check only the extra rows. Invalid slots are zero-filled by the loader.
+  if (!bad && threadIdx.x < 96) {
+    const int pos = length + int(threadIdx.x / 32);
+    const int page = p.block_table[int64_t(request) * p.table_stride_req + pos];
+    if (page >= 0 && page < p.num_blocks) {
+      const int64_t scale = int64_t(page) * p.sf_stride_block + threadIdx.x % 32;
+      bad |= (p.v_sf[scale] & 0x7f) == 0x7f;
+    }
+  }
+  const int mismatch = __syncthreads_or(bad);
+  if (threadIdx.x == 0) flags[blockIdx.x] = mismatch ? 0 : (second ? 2 : 1);
 }
 
 template <KvFormat F>
@@ -1464,7 +1552,8 @@ inline cudaError_t CtasPerSm(int* num_ctas) {
 }
 
 template <KvFormat F>
-inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
+inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream,
+                                        uint8_t* prefix_mask = nullptr) {
   cudaError_t status = PrepareKernel<F>();
   if (status != cudaSuccess) return status;
   const int num_kv_heads = p.num_qo_heads / p.group_size;
@@ -1520,6 +1609,18 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
       status =
           cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
       if (status != cudaSuccess) return status;
+    }
+    // One flag per group of four consecutive queries. Validation and consumption
+    // are ordered on the caller's stream, including after a graph replay.
+    if (two_kv_heads && prefix_mask && p.num_splits == 1 &&
+        GetCudaComputeCapability() == std::make_pair(12, 0)) {
+      const int groups = min(p.num_rows, 2048) / 4;
+      Sm120CheckPrefix<<<groups, 256, 0, stream>>>(p, prefix_mask);
+      status = cudaGetLastError();
+      if (status != cudaSuccess) return status;
+      Sm120JoinedPrefill<<<dim3(2, p.num_rows), kNumThreads, smem_bytes, stream>>>(p, groups,
+                                                                                   prefix_mask);
+      return cudaGetLastError();
     }
     constexpr int kMaxRows = 65535;
     for (int row0 = 0; row0 < p.num_rows; row0 += kMaxRows) {

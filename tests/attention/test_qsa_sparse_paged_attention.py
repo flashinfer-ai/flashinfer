@@ -639,3 +639,77 @@ def test_nvfp4_speculative_slot_table(rows, width):
     lengths.zero_()
     graph.replay()
     assert not actual.count_nonzero().item()
+
+
+@pytest.mark.parametrize(
+    "rows,offset", [(1024, 0), (1024, 1024), (1664, 1664), (2049, 0)]
+)
+def test_slot_table_nvfp4_sm120_causal_groups(rows, offset):
+    """Replay dense groups, mixed requests and hidden non-finite scale bytes."""
+    if get_compute_capability(torch.device("cuda")) != (12, 0):
+        pytest.skip("Packed prefill requires SM120")
+    q, cache, selection, _ = _inputs(rows, 24, 2, "NHD", 725)
+    data, sf, scales, _ = cache
+    table, req, _ = selection
+    k, v, ks, vs = (t.flatten(0, 1).unsqueeze(1) for t in (*data, *sf))
+    slots = (
+        table.unsqueeze(-1) * PAGE_SIZE
+        + torch.arange(PAGE_SIZE, device=q.device, dtype=torch.int32)
+    ).flatten(1)
+    req.zero_()
+    columns = torch.arange(WIDTH, dtype=torch.int32, device=q.device)
+    lengths = (
+        offset + 1 + torch.arange(rows, device=q.device, dtype=torch.int32)
+    ).clamp_max(2048)
+    positions = torch.where(columns < lengths[:, None], columns, -1)
+    ref = q.new_empty(q.numel() + 4)[4:].view_as(q).copy_(q)
+    assert ref.data_ptr() % 16 == 8
+
+    def run(query):
+        return qsa_sparse_paged_attention(
+            query,
+            k,
+            v,
+            positions,
+            slots,
+            req,
+            True,
+            k_scale=scales[0],
+            v_scale=scales[1],
+            k_sf=ks,
+            v_sf=vs,
+            seq_lens=lengths,
+            output_gate=None,
+            backend="default",
+        )
+
+    run(q)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(q)
+
+    def compare():
+        graph.replay()
+        expected = run(ref)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+    compare()
+    # Mutate one member per group. Only groups still passing every check can share K/V.
+    positions[1, -1] = 0
+    lengths[6] = 1
+    req[11] = 1
+    positions[12, 2] = -1
+    positions[16, 0] = 1
+    positions[20, 8:10] = positions[20, 8:10].flip(0)
+    req[25] = -1
+    slots[0, offset + 30] = -1
+    slots[0, offset + 31] = k.size(0)
+    compare()
+    # A later row can contain a V scale NaN that the first row must never read.
+    slots[0, :offset] = 4 + torch.arange(offset, dtype=torch.int32, device=q.device)
+    slots[0, offset : offset + 4] = torch.arange(4, dtype=torch.int32, device=q.device)
+    positions[1, -1] = -1
+    vs.view(torch.uint8)[1, 0, 0, 0] = 0x7F
+    vs.view(torch.uint8)[2, 0, 1, 15] = 0xFF
+    compare()
+    assert torch.isfinite(actual[0]).all()
