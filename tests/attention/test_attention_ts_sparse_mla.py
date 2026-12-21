@@ -1821,10 +1821,15 @@ def test_caller_workspace_single_source_and_eager_api(monkeypatch, tmp_path):
     torch.testing.assert_close(next_lse, torch.zeros_like(next_lse), atol=0, rtol=0)
     torch.testing.assert_close(lse, first_lse, atol=0, rtol=0)
     torch.testing.assert_close(result, eager, atol=0, rtol=0)
-    short = BatchSparseMLADecodePagedTSWrapper(workspace[:-1])
+    # An exposed LSE can leave a non-split plan with no scratch at all.
+    private_args = dict(args, return_lse=False)
+    private_size = get_prims_ts_sparse_mla_decode_workspace_size(**private_args)
+    short = BatchSparseMLADecodePagedTSWrapper(
+        torch.empty(private_size - 1, device=q.device, dtype=torch.uint8)
+    )
     for compile_kernel in (False, True):
         with pytest.raises(ValueError, match="workspace"):
-            short.plan(**args, compile=compile_kernel)
+            short.plan(**private_args, compile=compile_kernel)
     bad = indices.clone()
     bad[..., 0] = 2
     with pytest.raises(ValueError, match="outside pool"):
@@ -3040,15 +3045,17 @@ def test_sparse_d576_compile_capacity_bucket():
 
 def test_sparse_d576_large_grid_workspace():
     """Large grids use the general sparse scheduler beyond the reload grid-z limit."""
-    size = get_prims_ts_sparse_mla_decode_workspace_size(
-        "cuda",
-        65536,
-        64,
+    args = dict(
+        device="cuda",
+        batch_size=65536,
+        num_qo_heads=64,
         max_topk=2048,
         q_dtype=torch.float8_e4m3fn,
         qk_rope_head_dim=64,
     )
-    assert size > 0
+    # No split-KV partials on this grid. Only the unreturned LSE needs scratch.
+    assert get_prims_ts_sparse_mla_decode_workspace_size(**args) == 65536 * 64 * 4
+    assert get_prims_ts_sparse_mla_decode_workspace_size(**args, return_lse=True) == 0
 
 
 def test_sparse_d576_capture_without_eager_run():

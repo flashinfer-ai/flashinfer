@@ -173,6 +173,18 @@ def prepare_sparse_output_quant(
     )
 
 
+def _sparse_workspace_layout(core_bytes, max_rows, num_heads, return_lse):
+    core, byte_end = append_workspace_section(0, (core_bytes,), torch.int8)
+    sections = {"core": core}
+    # A returned LSE is caller-owned or allocated by run() so it survives
+    # subsequent launches. Only an unexposed LSE needs plan-owned scratch.
+    if not return_lse:
+        sections["public_lse"], byte_end = append_workspace_section(
+            byte_end, (max_rows, num_heads), torch.float32
+        )
+    return sections, byte_end
+
+
 def resolve_sparse_d576_reload_plan(
     device,
     max_rows,
@@ -182,6 +194,7 @@ def resolve_sparse_d576_reload_plan(
     max_extra_topk,
     q_dtype,
     use_attention_sinks,
+    return_lse,
     assume_valid_prefix,
     threshold,
 ):
@@ -307,17 +320,12 @@ def resolve_sparse_d576_reload_plan(
         split_kv=split_kv,
         kernel=kernel,
     )
-    sections = {}
-    byte_end = 0
-    for name, shape, dtype in (
-        (
-            "core",
-            (sparse_d576_workspace_bytes(max_rows, num_heads, split_kv),),
-            torch.int8,
-        ),
-        ("public_lse", (max_rows, num_heads), torch.float32),
-    ):
-        sections[name], byte_end = append_workspace_section(byte_end, shape, dtype)
+    sections, byte_end = _sparse_workspace_layout(
+        sparse_d576_workspace_bytes(max_rows, num_heads, split_kv),
+        max_rows,
+        num_heads,
+        return_lse,
+    )
     return device, profile, spec, sections, byte_end, capacity, None, None
 
 
@@ -496,6 +504,7 @@ def resolve_sparse_mla_plan(
             max_extra_topk=max_extra_topk,
             q_dtype=q_dtype,
             use_attention_sinks=use_attention_sinks,
+            return_lse=return_lse,
             assume_valid_prefix=assume_valid_prefix,
             threshold=softmax_rescale_threshold_log2,
         )
@@ -616,13 +625,9 @@ def resolve_sparse_mla_plan(
         native_sm107_target=native_sm107_target,
         sm_count=sm_count,
     )
-    sections = {}
-    byte_end = 0
-    for name, shape, dtype in (
-        ("core", (core_bytes,), torch.int8),
-        ("public_lse", (max_rows, num_qo_heads), torch.float32),
-    ):
-        sections[name], byte_end = append_workspace_section(byte_end, shape, dtype)
+    sections, byte_end = _sparse_workspace_layout(
+        core_bytes, max_rows, num_qo_heads, return_lse
+    )
     return (
         device,
         profile,
