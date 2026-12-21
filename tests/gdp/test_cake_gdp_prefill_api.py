@@ -64,6 +64,10 @@ PARAMETERS = (
     "output_state_indices",
     "rand_seed",
     "philox_rounds",
+    "state_checkpoints",
+    "checkpoint_every_n_tokens",
+    "checkpoint_after_block",
+    "checkpoint_dtype",
 )
 
 
@@ -92,7 +96,9 @@ def warmup_jit():
         prefill = {
             loader.library_name(name, arch)
             for name, record in loader.MODULES.items()
-            if record["role"] == "prefill" and arch in record["arches"]
+            if record["role"] == "prefill"
+            and arch in record["arches"]
+            and not record["select_rule"].get(loader.PREFILL_LONG_FLAG)
         }
         prefixes = tuple(f"{library}_" for library in prefill)
         specs = [
@@ -119,6 +125,10 @@ def test_signature_adds_the_cake_backend() -> None:
         ("output_state_indices", None),
         ("rand_seed", None),
         ("philox_rounds", 10),
+        ("state_checkpoints", None),
+        ("checkpoint_every_n_tokens", 0),
+        ("checkpoint_after_block", False),
+        ("checkpoint_dtype", None),
     ):
         parameter = signature.parameters[name]
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY

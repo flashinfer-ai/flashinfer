@@ -23,8 +23,8 @@ They do not generate selections or register an autograd function.
      - 12 / 1
      - SM100, SM103
 
-Both require head dimension 256. Outputs are BF16 ``[T, Hq, 256]``, FP32
-output before casting with the same shape, and FP32 **natural-log** LSE
+Both require head dimension 256. Both return BF16 output
+``[T, Hq, 256]`` and FP32 **natural-log** LSE
 ``[Hq, T]``. Empty selections produce zero output and negative-infinity LSE.
 All tensors must be contiguous on one CUDA device. cuDNN validates tensor
 metadata and compiler support; packed sequence boundaries and selection values
@@ -59,7 +59,7 @@ with Rubin support. These APIs are separate from the paged-cache
    v = torch.randn_like(k)
    token = torch.arange(8, device="cuda", dtype=torch.int32)
    indices = torch.where(token[None, :] <= token[:, None], token[None, :], -1)
-   out, out_fp32, lse = flashinfer.qsa_indexed_forward(q, k, v, indices)
+   out, lse = flashinfer.qsa_indexed_forward(q, k, v, indices)
 
 .. currentmodule:: flashinfer.qsa
 

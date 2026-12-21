@@ -16,6 +16,7 @@ from cutlass.cutlass_dsl import Int32
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from .....api import ImplDesc, KernelClass, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
+from .....helpers.expert_operands import refuse_optional_expert_operands
 from .....helpers.cute_py_helpers import Tcgen05MmaInstruction, make_tcgen05_tmem_plan, tcgen05_block_scaled_acc_dtype
 from .....helpers.device_workspace import DeviceWorkspace
 from .....helpers.dlb_expert_count import resolve_dlb_expert_counts
@@ -114,6 +115,7 @@ class BlockScaledSwapAbLocalMegaMoeKernel(KernelClass):
 
         self.expert_count = problem_desc["expert_count"]
         self.intermediate_gateup_size = problem_desc["intermediate_gateup_size"]
+        refuse_optional_expert_operands(problem_desc, "The Rubin local MegaMoE kernel")
         self.hidden_size = problem_desc["hidden_size"]
         self.quant_kind = QuantKind.nvfp4
         self.a_dtype = self.quant_kind.weight_dtype
@@ -355,7 +357,7 @@ class BlockScaledSwapAbLocalMegaMoeKernel(KernelClass):
             raise ValueError("mma_tiler K must be divisible by four scale-factor vectors.")
         if (mma_n, mma_k) == (256, 512):
             raise ValueError(
-                'Rubin Local MegaMoE does not support NVFP4 N256 K512.'
+                "Rubin Local MegaMoE excludes NVFP4 N256 K512 because its multi-window path has no measured gain."
             )
         if self.intermediate_gateup_size % (self.sf_vec_size * 4) != 0:
             raise ValueError("The intermediate dimension must be divisible by four scale-factor vectors.")

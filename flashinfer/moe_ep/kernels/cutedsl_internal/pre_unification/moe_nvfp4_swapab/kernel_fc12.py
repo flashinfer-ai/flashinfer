@@ -53,7 +53,9 @@ from ..comm.ptx_helpers import read_clock64, read_globaltimer
 # its scale factors are re-read by every M tile of the same token tile and are
 # hinted evict-last. ``tma_cache_hint`` (constructor option) is a bit mask:
 # bit 0 hints the weights evict-first, bit 1 hints the B operand evict-last.
-# The hints are independent because a later tile may reuse the weights.
+# The lean 3072-token run (two token tiles per expert, weights re-read from
+# L2 by the second tile) is 18% slower with evict-first weights, so the two
+# hints are selectable independently.
 TMA_CACHE_HINT_WEIGHTS_EVICT_FIRST = 1
 TMA_CACHE_HINT_B_EVICT_LAST = 2
 TMA_CACHE_HINT_EVICT_FIRST = 0x12F0000000000000
@@ -223,10 +225,13 @@ class Sm100SwapABSwigluFp4Fc12Kernel:
             )
         self.comm_reg_cnt = 72
         # Software-pipelined k-slab loop for the MMA warp: issue slab k's UMMAs,
-        # Wait for slab k+1 and copy its scale factors while slab k's
-        # MMA runs, then release slab k. Separate TMEM scale-factor slots
-        # keep the copy and in-flight MMA from touching the same slot.
-        # A plain bool lets cute.const_expr fold the branch at trace time.
+        # then wait for slab k+1 and copy its scale factors while the UMMAs run,
+        # then release slab k. Needs one TMEM SF slot per AB stage so the copy
+        # for slab k+1 never targets the slot the in-flight UMMAs read. On for
+        # the MegaMoE kernel, off for the lean kernel (the lean 3072-token proxy
+        # is slower with it). Kept as a plain bool so ``cute.const_expr`` folds
+        # the MMA-loop branch at trace time (a property makes const_expr
+        # non-constant, and the DSL then traces both branches).
         self.mma_pipelined_kloop = bool(mma_pipelined_kloop)
         # Scale-factor TMEM staging mode: "1" keeps the historical single TMEM
         # SF slot, "ab" allocates one slot per AB smem stage (resolved to a
@@ -567,7 +572,8 @@ class Sm100SwapABSwigluFp4Fc12Kernel:
         # TMEM (tcgen05.cp) before its MMAs read them. With a single TMEM SF
         # slot the copy for slab k+1 targets the columns the MMAs of slab k
         # are still reading, so the tensor pipe idles for the whole copy
-        # latency on every slab. With one slot per AB shared-memory
+        # latency on every slab (the per-tile FC timeline measured 51% of the
+        # MMA warp's loop inside these copies). With one slot per AB smem
         # stage the copy targets the slot of its own stage; that slot's last
         # reader finished before the TMA refill of the stage became visible,
         # so the copy overlaps the previous slab's MMAs. ``sf_tmem_stages``

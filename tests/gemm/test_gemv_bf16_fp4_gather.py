@@ -78,7 +78,7 @@ def test_gather_scatter_matches_reference(k, m, ids_dtype, out_dtype):
 
 def test_alpha_none_eager_call_after_a_capture(monkeypatch):
     """An alpha=None call captured before any eager one does not leave its 1.0 in
-    the cache: that 1.0 is filled only when the graph replays, so an eager call
+    the cache. That 1.0 is filled only when the graph replays. An eager call
     made before the replay would read it as 0."""
     from flashinfer.gemm import gemm_mm_fp4_cute_dsl
 

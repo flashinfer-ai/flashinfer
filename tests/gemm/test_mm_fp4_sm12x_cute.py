@@ -668,6 +668,7 @@ _two_sm12x = (
 )
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.skipif(not _two_sm12x, reason="needs two SM120 or SM121 GPUs")
 def test_first_call_captured_on_a_non_current_device_raises(monkeypatch):
     """A first call captured on a device 1 stream while device 0 is current: the

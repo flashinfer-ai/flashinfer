@@ -10,7 +10,7 @@ are those of ``producer.load_loop``.
 
 A ring slot is ``128 keys x halves x 8`` granules of 16 bytes, the unit the SW128 swizzle permutes inside a 128-byte line: a
 granule of the pool lands whole at ``half (128 x 64) + 64 key + 8 (granule ^ key % 8)`` elements of its slot
-(``blocks.mma.zero_v_tail``'s address form), the position the page's TMA box gives it. Gather thread ``l`` owns granule column
+(the 128-byte lines ``blocks.mma.zero_v_rows`` zeroes whole), the position the page's TMA box gives it. Gather thread ``l`` owns granule column
 ``l % (8 halves)`` of the keys ``l // (8 halves) + i key_stride``; the stride is a multiple of 8 and of the page size, so its
 copies of one slot share the swizzle term and the offset inside the page and differ by constants.
 

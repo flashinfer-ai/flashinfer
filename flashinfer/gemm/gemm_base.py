@@ -16,6 +16,7 @@ limitations under the License.
 
 import functools
 from collections import Counter, OrderedDict
+from contextlib import nullcontext
 from contextvars import ContextVar
 import logging
 import os
@@ -35,6 +36,7 @@ from typing import (
     Literal,
     NamedTuple,
     Optional,
+    Sequence,
     Tuple,
 )
 
@@ -64,27 +66,40 @@ from ..trace.templates.page import tgv_gemm_sm100_trace
 from ..autotuner import (
     AutoTuner,
     ConstraintSpec,
+    DynamicDim,
     DynamicTensorSpec,
     OptimizationProfile,
     TunableRunner,
     TuningConfig,
+    autotune_max_candidates,
     cake_auto_candidate_open,
     is_in_profile_measurement,
 )
+from ..autotuner.initializers import autotuner_initializer_empty
 from ..fused_moe.utils import (
     get_hybrid_num_tokens_buckets,
     map_to_hybrid_bucket_uncapped,
 )
 from .gemm_mm_fp4_cute_dsl import (
+    _SM100_SPLITK_KERNEL_TYPE,
     _blockscaled_mxfp8_gemm_cache_key_files,
     _compile_block_scaled_gemm,
+    _blockscaled_mxfp8_sm107_cache_key_files,
+    _mm_mxfp8_sm107_cache_key,
     _mxfp8_blockscaled_kernel_disk_name,
+    _mxfp8_sm107_kernel_disk_name,
     _mm_fp4_cache_key,
+    make_mm_fp4_sm100_kernel,
     mm_fp4_l2_policy,
     _mm_mxfp8_cache_key,
+    _mm_mxfp8_use_clc_scheduler,
     _prepare_alpha_for_launch,
     per_token_alpha_mode,
     precompile_mm_fp4_tactics,
+)
+from .gemm_bf16_cute_dsl_precompile import (
+    bf16_cute_dsl_scheduled,
+    precompile_bf16_cute_dsl_tactics,
 )
 from .gemm_mm_mxfp8_precompile import precompile_mm_mxfp8_tactics
 from .mxfp8_smallm_sm107 import (
@@ -104,7 +119,10 @@ from .kernels.utils import (
     _SM107_MXFP8_MMA_TILER_K,
     _get_sm107_mxfp8_tactics,
     _rank_mm_fp4_autotune_tactics,
+    _MM_MXFP8_RANK_POLICY,
+    _SM107_MXFP8_RANK_POLICY,
     _rank_mm_mxfp8_autotune_tactics,
+    _rank_sm107_mxfp8_autotune_tactics,
     _select_sm100_mm_fp4_cute_dsl_tactic,
     _select_sm107_mm_fp4_cute_dsl_tactic,
     _select_sm107_mm_mxfp8_cute_dsl_tactic,
@@ -113,10 +131,12 @@ from ..utils import (
     get_device_index,
     get_device_sm_count,
     get_native_fp4_dtype,
+    get_sm_budget,
     is_sm100a_supported,
     is_sm100f_supported,
     is_sm12x_supported,
     LibraryError,
+    sm_budget_cache_key,
     backend_requirement,
     supported_compute_capability,
 )
@@ -176,6 +196,7 @@ except ImportError:
 
 from ..jit.cubin_loader import setup_cubin_loader
 from ..utils import (
+    _configure_cudnn_compiled_cache,
     _get_stream_cache_buf,
     determine_gemm_backend,
     get_indptr,
@@ -241,6 +262,7 @@ _CUBLASLT_TACTIC_REMATERIALIZED: "Counter[tuple]" = Counter()
 _CUBLASLT_REMATERIALIZE_WARNED: set = set()
 _CUBLASLT_ALGO_FORMAT = "8Q"
 _CUBLASLT_ALGO_CACHE_MAX = 256
+_CUBLASLT_ALGO_IDENTITY_FIELDS = 10
 
 
 class _CublasltAlgoCache:
@@ -253,20 +275,22 @@ class _CublasltAlgoCache:
     """
 
     def __init__(self, max_entries: int = _CUBLASLT_ALGO_CACHE_MAX):
-        self._entries: "OrderedDict[tuple, List[tuple]]" = OrderedDict()
+        self._entries: "OrderedDict[tuple, tuple[List[tuple], dict]]" = OrderedDict()
         self._lock = threading.Lock()
         self._max_entries = max_entries
 
-    def get(self, key: tuple) -> Optional[List[tuple]]:
+    def get(self, key: tuple) -> Optional[tuple[List[tuple], dict]]:
         with self._lock:
             cached = self._entries.get(key)
             if cached is not None:
                 self._entries.move_to_end(key)
             return cached
 
-    def put(self, key: tuple, tactics: List[tuple]) -> None:
+    def put(self, key: tuple, tactics: List[tuple], identities=None) -> None:
         with self._lock:
-            self._entries[key] = tactics
+            # Publish descriptors and identities as one immutable snapshot.
+            identity_map = identities or {}
+            self._entries[key] = (tactics, identity_map)
             if len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
 
@@ -360,6 +384,122 @@ def _match_sm_version(device: torch.device, sm_version: list[str]):
     return device_arch in sm_version
 
 
+class _CublasltGemmRunner(TunableRunner):
+    """Shared cuBLASLt descriptor identity, deduplication, and resolution logic."""
+
+    _cublaslt_label: str = "cuBLASLt"
+
+    @staticmethod
+    def _pointer_alignment(tensor: Optional[torch.Tensor]) -> int:
+        if tensor is None:
+            return 0
+        address = tensor.data_ptr()
+        return min(address & -address, 256)
+
+    @staticmethod
+    def _deduplicate_tactics_and_identities(
+        algo_buf: torch.Tensor, identity_buf: torch.Tensor, count: int
+    ) -> tuple[List[tuple], dict]:
+        tactics = _cublaslt_algos_to_tactics(algo_buf, count)
+        identities = (
+            identity_buf[: count * _CUBLASLT_ALGO_IDENTITY_FIELDS]
+            .view(-1, _CUBLASLT_ALGO_IDENTITY_FIELDS)
+            .tolist()
+        )
+        unique_tactics = []
+        identity_cache = {}
+        seen_identities = set()
+        for descriptor, identity in zip(tactics, identities, strict=True):
+            identity = tuple(identity)
+            if identity in seen_identities:
+                continue
+            seen_identities.add(identity)
+            unique_tactics.append(descriptor)
+            identity_cache[descriptor] = identity
+        return unique_tactics, identity_cache
+
+    def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+        return tactic == -1 or _is_cublaslt_algo_tactic(tactic)
+
+    def _get_algos_and_identities(
+        self, inputs: List[torch.Tensor], *, algo_m=None
+    ) -> tuple[List[tuple], dict]:
+        raise NotImplementedError
+
+    def _get_algo_identity_status(
+        self,
+        algo_tensor: torch.Tensor,
+        identity_buf: torch.Tensor,
+        workspace_bytes: int,
+    ) -> int:
+        raise NotImplementedError
+
+    def _get_algos(self, inputs: List[torch.Tensor]) -> List[tuple]:
+        return self._get_algos_and_identities(inputs)[0]
+
+    def get_tactic_identity(self, inputs, tactic, *, algo_m=None):
+        if tactic == -1 or not _is_cublaslt_algo_tactic(tactic):
+            return tactic
+        _, identity_cache = self._get_algos_and_identities(inputs, algo_m=algo_m)
+        if tactic in identity_cache:
+            return ("cublasLt", identity_cache[tactic])
+        identity_buf = torch.empty(
+            _CUBLASLT_ALGO_IDENTITY_FIELDS, dtype=torch.int64, device="cpu"
+        )
+        status = self._get_algo_identity_status(
+            _cublaslt_algo_tensor(tactic),
+            identity_buf,
+            inputs[5].numel() * inputs[5].element_size(),
+        )
+        if status < 0:
+            raise RuntimeError(
+                f"cuBLASLt {self._cublaslt_label} algorithm attribute "
+                f"{-status - 1001} is unavailable"
+            )
+        return ("cublasLt", tuple(identity_buf.tolist()))
+
+    def can_resolve_tactic(self, inputs, tactic):
+        return not torch.cuda.is_current_stream_capturing()
+
+    def _local_descriptor(self, inputs, identity, *, algo_m=None):
+        _, identity_cache = self._get_algos_and_identities(inputs, algo_m=algo_m)
+        for descriptor, candidate_identity in identity_cache.items():
+            if candidate_identity == identity:
+                return descriptor
+        raise ValueError(
+            f"Persisted cuBLASLt {self._cublaslt_label} tactic is unavailable"
+        )
+
+    def resolve_tactic(self, inputs, tactic):
+        if tactic == -1:
+            return tactic
+        if _is_cublaslt_algo_tactic(tactic):
+            return self._local_descriptor(
+                inputs, self.get_tactic_identity(inputs, tactic)[1]
+            )
+        return self._local_descriptor(inputs, tuple(tactic))
+
+    def resolve_tactic_for_profile(self, inputs, tactic, profile):
+        if profile is None:
+            return self.resolve_tactic(inputs, tactic)
+        if tactic == -1:
+            return tactic
+        # The winner key belongs to this profile's bucket, which may
+        # differ from the runtime M used by the current call.
+        algo_m = profile.get_opt_shapes()[0][-2]
+        if _is_cublaslt_algo_tactic(tactic):
+            identity = self.get_tactic_identity(inputs, tactic, algo_m=algo_m)[1]
+            return self._local_descriptor(inputs, identity, algo_m=algo_m)
+        return self._local_descriptor(inputs, tuple(tactic), algo_m=algo_m)
+
+    def get_valid_tactics(
+        self,
+        inputs: List[torch.Tensor],
+        profile: OptimizationProfile,
+    ) -> List[tuple]:
+        return self._get_algos(inputs)
+
+
 @functools.cache
 def get_gemm_module():
     module = gen_gemm_module().build_and_load()
@@ -369,7 +509,9 @@ def get_gemm_module():
     algo_cache = _CublasltAlgoCache()
 
     def cublas_fp8_gemm_runner():
-        class CublasFp8GemmRunner(TunableRunner):
+        class CublasFp8GemmRunner(_CublasltGemmRunner):
+            _cublaslt_label = "FP8"
+
             def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
                 # Must be synthesis-invariant: shapes are already in the
                 # autotuner's input_shapes, with M bucketed; add only dtypes and
@@ -386,24 +528,28 @@ def get_gemm_module():
                 # fp8_gemm_sm100 appends the bias only when one is given.
                 return inputs[6] if len(inputs) > 6 else None
 
-            @staticmethod
-            def _pointer_alignment(tensor: Optional[torch.Tensor]) -> int:
-                if tensor is None:
-                    return 0
-                address = tensor.data_ptr()
-                return min(address & -address, 256)
+            def _get_algo_identity_status(
+                self,
+                algo_tensor: torch.Tensor,
+                identity_buf: torch.Tensor,
+                workspace_bytes: int,
+            ) -> int:
+                return module.bmm_fp8_get_algo_identity(
+                    algo_tensor, identity_buf, workspace_bytes
+                )
 
-            def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
-                return tactic == -1 or _is_cublaslt_algo_tactic(tactic)
-
-            def _get_algos(self, inputs) -> List[tuple]:
-                # Enumerate at the bucketed M that keys the tuned tactic, so the
-                # candidates are the same for every M of the bucket.
+            def _get_algos_and_identities(
+                self, inputs, *, algo_m=None
+            ) -> tuple[List[tuple], dict]:
+                # Keep the descriptor/identity snapshot local to this lookup: a
+                # runner can be shared across problems and serving threads.
+                # Map either the runtime M or the winner's profile M to
+                # the same bucket used to enumerate its tuned tactics.
                 a, b, scale_a, scale_b, out, workspace_buffer = inputs[:6]
                 bias = self._bias(inputs)
                 bucket_m = AutoTuner.get().get_effective_map_to_tuning_buckets(
                     _FP8_GEMM_SM100_TUNING_CONFIG
-                )(a.shape[-2])
+                )(a.shape[-2] if algo_m is None else algo_m)
                 key = (
                     _cublaslt_device_key(a.device),
                     a.shape[0],
@@ -419,6 +565,11 @@ def get_gemm_module():
                 cached = algo_cache.get(key)
                 if cached is not None:
                     return cached
+                identity_buf = torch.empty(
+                    _CUBLASLT_MAX_ALGOS * _CUBLASLT_ALGO_IDENTITY_FIELDS,
+                    dtype=torch.int64,
+                    device="cpu",
+                )
                 algo_buf = torch.empty(
                     _CUBLASLT_MAX_ALGOS * _CUBLASLT_ALGO_BYTES,
                     dtype=torch.uint8,
@@ -432,19 +583,21 @@ def get_gemm_module():
                     scale_b,
                     workspace_buffer,
                     algo_buf,
+                    identity_buf,
                     bucket_m,
                     bias,
                 )
-                tactics = _cublaslt_algos_to_tactics(algo_buf, count)
-                algo_cache.put(key, tactics)
-                return tactics
-
-            def get_valid_tactics(
-                self,
-                inputs: List[torch.Tensor],
-                profile: OptimizationProfile,
-            ) -> List[tuple]:
-                return self._get_algos(inputs)
+                if count < 0:
+                    raise RuntimeError(
+                        f"cuBLASLt FP8 algorithm attribute {-count - 1001} is unavailable"
+                    )
+                unique_tactics, identity_cache = (
+                    self._deduplicate_tactics_and_identities(
+                        algo_buf, identity_buf, count
+                    )
+                )
+                algo_cache.put(key, unique_tactics, identity_cache)
+                return unique_tactics, identity_cache
 
             def forward(
                 self,
@@ -521,16 +674,23 @@ def get_gemm_module():
     # Register the module
     _gemm_module = SimpleNamespace(
         cublas_fp8_gemm_runner=functools.lru_cache(maxsize=64)(cublas_fp8_gemm_runner),
+        bmm_fp8_get_algos=module.bmm_fp8_get_algos,
         cutlass_segment_gemm=cutlass_segment_gemm,
     )
 
     return _gemm_module
 
 
+def _is_contiguous_a_column_major_b(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether A is contiguous and B is column-major (B.T contiguous): the
+    layout GEMM kernels that read both operands from their base pointers need."""
+    return a.is_contiguous() and b.transpose(-2, -1).is_contiguous()
+
+
 def _require_contiguous_a_column_major_b(
     a: torch.Tensor, b: torch.Tensor, backend: str
 ) -> None:
-    if not a.is_contiguous() or not b.transpose(-2, -1).is_contiguous():
+    if not _is_contiguous_a_column_major_b(a, b):
         raise ValueError(
             f"The {backend} backend requires a contiguous A and a column-major B "
             "(B.T contiguous)."
@@ -748,10 +908,7 @@ def _cute_dsl_mm_bf16_requirement(
 
     if a.shape[0] > _CUTE_DSL_BF16_MAX_M:
         if backend == "cute-dsl":
-            raise ValueError(
-                f"The CuTeDSL low-M backend supports M <= {_CUTE_DSL_BF16_MAX_M}, "
-                f"got M={a.shape[0]}; use backend='auto' or 'cublaslt'."
-            )
+            _check_cute_dsl_sm107_persistent_bf16(a, b, bias, pdl, out)
         # backend="auto": keep the low-M runners, so that one large-M autotune
         # call still tunes the M <= 32 buckets; they offer no tactics above.
         return True
@@ -766,6 +923,46 @@ def _cute_dsl_mm_bf16_requirement(
 
     default_tactic(a.shape[0], b.shape[1], a.shape[1])
     return True
+
+
+def _check_cute_dsl_sm107_persistent_bf16(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    pdl: bool,
+    out: Optional[torch.Tensor],
+) -> None:
+    """Reject inputs that explicit ``backend="cute-dsl"`` cannot run at M > 32.
+
+    Only the SM107 persistent kernel serves that range, and there is no
+    fallback backend behind it.
+    """
+    m, k = a.shape
+    n = b.shape[1]
+    unsupported = f"The CuTeDSL backend at M > {_CUTE_DSL_BF16_MAX_M} (got M={m})"
+    if get_compute_capability(a.device) != (10, 7):
+        raise ValueError(
+            f"{unsupported} runs only on SM107; use backend='auto' or 'cublaslt'."
+        )
+    from flashinfer.cute_dsl.availability import is_rubin_cute_dsl_available
+
+    if not is_rubin_cute_dsl_available():
+        raise LibraryError(
+            f"{unsupported} needs an nvidia-cutlass-dsl with SM107 support."
+        )
+    if bias is not None:
+        raise ValueError(f"{unsupported} does not support bias.")
+    if pdl:
+        raise ValueError(f"{unsupported} has no PDL launch; pass pdl=False.")
+    if k % 8 or n % 8:
+        raise ValueError(f"{unsupported} requires N and K to be multiples of 8.")
+
+    from .kernels.dense_bf16_gemm_sm107 import default_tactic, validate_inputs
+
+    if out is not None:
+        validate_inputs(a, b, out)
+    # Raises when no tactic implements the shape.
+    default_tactic(m, n, k, a.device)
 
 
 @supported_compute_capability([90, 100, 103, 107, 110, 120, 121])
@@ -877,6 +1074,20 @@ def _check_mm_bf16_problem_size(
             raise ValueError(
                 f"Output dtype mismatch. Expected {out_dtype}, got {out.dtype}."
             )
+        if not out.is_contiguous():
+            raise ValueError(
+                f"mm_bf16 with backend={backend!r} requires contiguous out."
+            )
+
+    if bias is not None and not bias.is_contiguous():
+        raise ValueError(f"mm_bf16 with backend={backend!r} requires contiguous bias.")
+
+    # A contiguous view can still start at a misaligned storage offset.
+    for name, tensor in (("a", a), ("b", b), ("out", out), ("bias", bias)):
+        if tensor is not None and tensor.data_ptr() % 16:
+            raise ValueError(
+                f"mm_bf16 with backend={backend!r} requires 16-byte aligned {name}."
+            )
 
     return True
 
@@ -923,6 +1134,17 @@ def _heuristic_func_mm_bf16(
     if "tinygemm" in suitable_backends and out_dtype == torch.bfloat16:
         heuristic_backends.append("tinygemm")
 
+    # On SM100/SM103 CUTLASS and TinyGEMM won no (shape, M bucket) cell of a
+    # full-search sweep against the other auto backends, so auto stops timing
+    # them; FLASHINFER_AUTOTUNE_MAX_CANDIDATES=0 keeps them.
+    if (
+        backend == "auto"
+        and get_compute_capability(a.device) in ((10, 0), (10, 3))
+        and autotune_max_candidates() is not None
+    ):
+        heuristic_backends = [
+            x for x in heuristic_backends if x not in ("cutlass", "tinygemm")
+        ]
     return heuristic_backends
 
 
@@ -962,7 +1184,7 @@ def _batch_invariant_requested(*args, **kwargs) -> bool:
     heuristic_func=_heuristic_func_mm_bf16,
     bypass=_batch_invariant_requested,
 )
-@flashinfer_api(trace=mm_bf16_trace)
+@flashinfer_api(trace=mm_bf16_trace, pdl_static=("b",))
 def mm_bf16(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -996,9 +1218,9 @@ def mm_bf16(
         Weight tensor, shape (k, n), bf16 in column-major layout.
 
     bias: Optional[torch.Tensor]
-        Optional bias tensor, shape (n,). Enabled for TGV, TinyGEMM, and
-        CuTeDSL backends; cuBLASLt supports bias with BF16 output. Defaults to
-        ``None``.
+        Optional bias tensor, shape (n,). Enabled for cuDNN, TGV, TinyGEMM,
+        and CuTeDSL backends; cuBLASLt supports bias with BF16 output.
+        Must be contiguous. Defaults to ``None``.
 
     pdl: Optional[bool]
         Whether to use Programmatic Dependent Launch. TGV, TinyGEMM, and
@@ -1009,15 +1231,16 @@ def mm_bf16(
         PDL, while cuDNN, cuBLASLt, and CUTLASS compete without it. Tuning
         entries for ``pdl=True`` use the op name ``"bf16_gemm_pdl"``, while
         ``skip_ops={"bf16_gemm"}`` still skips such calls. PDL kernels may read
-        ``b`` and ``bias`` before waiting for the preceding kernel, so pass
-        ``pdl=False`` if a kernel that may still be running writes them.
-        Defaults to ``False``. ``None`` is accepted as ``False`` for backward
-        compatibility with 0.7.4rc1.
+        ``b`` before waiting for the preceding kernel, so pass ``pdl=False`` if
+        a kernel that may still be running writes it. Defaults to ``False``.
+        ``None`` is accepted as ``False`` for backward compatibility with
+        0.7.4rc1.
 
     out: Optional[torch.Tensor]
         Out tensor, shape (m, n), bf16, fp16, or fp32. FP16 and FP32 output are enabled
         for CUTLASS and cuDNN backends, FP32 output also for TGV; TinyGEMM and
-        CuTeDSL require bf16 output.
+        CuTeDSL require bf16 output. Must be contiguous, with no padding
+        between rows.
 
     out_dtype: torch.dtype
         Output dtype, bf16, fp16, or fp32. Enabled for CUTLASS, cuDNN, and cuBLASLt backends;
@@ -1027,6 +1250,7 @@ def mm_bf16(
 
     backend: Literal["cudnn", "cutlass", "tgv", "cublaslt", "tinygemm", "cutile", "cute-dsl", "cake", "auto"]
         The backend to use for the operation. Defaults to ``"cudnn"``.
+        All backends require 16-byte aligned tensor addresses.
         ``"cudnn"`` uses the cuDNN backend.
         ``"cutlass"`` uses the CUTLASS backend.
         ``"tgv"`` uses the TGV backend.
@@ -1037,15 +1261,22 @@ def mm_bf16(
             persistent-scheduled GEMM with per-shape exhaustive autotune; rejects
             ``bias`` and ``pdl=True``. Requires SM >= 90.
         ``"cute-dsl"`` uses standalone Blackwell low-M kernels (direct,
-        cluster Split-K and warp Split-K) and supports M <= 32 only; use
-        ``"auto"`` or ``"cublaslt"`` for larger M. Without autotuning, the
+        cluster Split-K and warp Split-K) for M <= 32. Above 32 it runs only
+        on SM107, with a persistent kernel (normal or swap-AB orientation,
+        optional direct split-K, no bias); elsewhere use ``"auto"`` or
+        ``"cublaslt"`` for larger M. Split-K sums its K slices in a
+        non-deterministic order; the SM107 kernel's untuned default uses at
+        most two slices, which give the same result every run, and only
+        autotuning picks more. Without autotuning, the
         direct kernel runs where its shape heuristic applies, otherwise the
         warp Split-K kernel whenever it is eligible (N % 16 == 0, K % 128 == 0
         with at most 64 K tiles; requires CuTe DSL >= 4.7), and
         cluster Split-K otherwise. With autotuning, one call profiles the
         available low-M kernels on every M <= 32 bucket; under ``"auto"`` a
         single large-M warm-up also tunes these buckets. The direct kernel is
-        profiled only for M <= 3 or M * N <= 4096, and never with bias.
+        profiled only for M <= 3 or M * N <= 4096, and never with bias. The
+        SM107 persistent kernel is profiled only under explicit
+        ``"cute-dsl"``, not under ``"auto"``.
         Direct and warp Split-K reuse compiled kernels across M for matching
         tactics, while each M bucket still tunes independently.
         M <= 32 requires K to be a positive multiple of 128.
@@ -1098,14 +1329,12 @@ def mm_bf16(
         backends (requires ``backend="auto"`` and bf16 output): a
         row of the output is bit-identical whatever the number of rows, the
         row's position in the batch or the configuration chosen, and the
-        result is deterministic. Under autotuning the class's top
-        configurations for the shape are profiled; all of them compute the
-        same bits. ``b`` may be the row-major ``(k, n)`` tensor or the
-        transpose of a row-major ``(n, k)`` weight. A bf16 ``bias`` of shape
-        ``(n,)`` is added once, in fp32, to the fully reduced accumulator
-        before the single rounding to bf16 (a biased call is a different
-        specification: ``flashinfer.batch_invariant.fingerprint("mm_bf16", N=,
-        K=, bias=True)``). Unsupported inputs raise
+        result is deterministic. This mode requires a cuDNN Frontend with
+        the ``BATCH_INVARIANT`` numerical note. cuDNN selects the execution plan, including
+        inside ``flashinfer.autotune()``. ``b`` may be the row-major ``(k, n)``
+        tensor or the transpose of a row-major ``(n, k)`` weight. A bf16
+        ``bias`` of shape ``(n,)`` is added once, in fp32, to the fully reduced
+        accumulator before the single rounding to bf16. Unsupported inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back. See ``flashinfer/batch_invariant/README.md``.
         Defaults to ``False``.
@@ -1238,7 +1467,9 @@ def mm_bf16(
     else:
         backends = [backend]
 
-    bf16_gemm_sm100(a, b, bias, pdl, out, workspace_buffer, backends)
+    bf16_gemm_sm100(
+        a, b, bias, pdl, out, workspace_buffer, backends, auto=backend == "auto"
+    )
     return out
 
 
@@ -2094,7 +2325,7 @@ def ragged_bmm(
     raise ValueError(f"Unsupported backend for ragged_bmm: {backend!r}")
 
 
-@supported_compute_capability([100, 103, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 110, 120, 121])
 def _cutile_ragged_block_scaled_bmm_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -2192,6 +2423,12 @@ def ragged_block_scaled_bmm(
     torch.Tensor
         The ragged block-scaled output tensor.
     """
+    if get_compute_capability(a.device)[0] == 8:  # SM8x runs it on its dense GEMM
+        from .fp8_gemm_sm8x import sm8x_ragged_block_scaled_bmm
+
+        return sm8x_ragged_block_scaled_bmm(
+            a, b, a_scale, b_scale, m_indptr, max_m_device, out_dtype, segment_alignment
+        )
     if backend == "cutile":
         from .kernels.cutile.ragged_block_scaled_bmm_cutile import (
             ragged_block_scaled_bmm as _ragged_block_scaled_bmm_cutile,
@@ -2214,7 +2451,7 @@ def ragged_block_scaled_bmm(
     raise ValueError(f"Unsupported backend for ragged_block_scaled_bmm: {backend!r}")
 
 
-@supported_compute_capability([100, 103, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 110, 120, 121])
 def _cutile_masked_scaled_bmm_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -2289,6 +2526,13 @@ def masked_scaled_bmm(
     torch.Tensor
         The output tensor ``C`` of shape ``(Q, M, N)``.
     """
+    if get_compute_capability(a.device)[0] == 8:  # SM8x runs it on its dense GEMM
+        from .fp8_gemm_sm8x import sm8x_masked_scaled_bmm
+
+        return sm8x_masked_scaled_bmm(
+            a, b, a_scale, b_scale, masked_m, block_scale_type, max_m_device,
+            transpose_a, transpose_b, out_dtype,
+        )  # fmt: skip
     if backend == "cutile":
         from .kernels.cutile.masked_scaled_bmm_cutile import (
             masked_scaled_bmm as _masked_scaled_bmm_cutile,
@@ -2310,7 +2554,7 @@ def masked_scaled_bmm(
     raise ValueError(f"Unsupported backend for masked_scaled_bmm: {backend!r}")
 
 
-@supported_compute_capability([100, 103, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 110, 120, 121])
 def _cutile_ragged_scaled_bmm_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -2399,6 +2643,13 @@ def ragged_scaled_bmm(
     torch.Tensor
         The ragged block-scaled output tensor ``C`` of shape ``(total_m, N)``.
     """
+    if get_compute_capability(a.device)[0] == 8:  # SM8x runs it on its dense GEMM
+        from .fp8_gemm_sm8x import sm8x_ragged_scaled_bmm
+
+        return sm8x_ragged_scaled_bmm(
+            a, b, a_scale, b_scale, m_indptr, block_scale_type, transpose_a,
+            transpose_b, swizzled_layout_a, a_global_scale, b_global_scale,
+        )  # fmt: skip
     if backend == "cutile":
         from .kernels.cutile.ragged_scaled_bmm_cutile import (
             ragged_scaled_bmm as _ragged_scaled_bmm_cutile,
@@ -2899,6 +3150,7 @@ def get_gemm_sm120_module_cutlass_fp8():
                 **kwargs,
             ) -> torch.Tensor:
                 a, b, scale_a, scale_b, out, workspace_buffer = inputs
+                _validate_bmm_fp8_scales(a, b, scale_a, scale_b)
 
                 # Handle both 2D (MM) and 3D (BMM) cases
                 # SM120/SM121 kernel now supports batch operations natively
@@ -3165,7 +3417,9 @@ def get_mm_bf16_cublaslt_module():
     algo_cache = _CublasltAlgoCache()
 
     def cublaslt_bf16_gemm_runner():
-        class CublasltBf16GemmRunner(TunableRunner):
+        class CublasltBf16GemmRunner(_CublasltGemmRunner):
+            _cublaslt_label = "BF16"
+
             def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
                 # Semantic key: synthesis-invariant.  M/N/K already live in the
                 # AutoTuner's input_shapes with M bucketed; repeating the raw
@@ -3183,16 +3437,6 @@ def get_mm_bf16_cublaslt_module():
                     self._pointer_alignment(bias),
                 )
 
-            def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
-                return tactic == -1 or _is_cublaslt_algo_tactic(tactic)
-
-            @staticmethod
-            def _pointer_alignment(tensor):
-                if tensor is None:
-                    return 0
-                address = tensor.data_ptr()
-                return min(address & -address, 256)
-
             @staticmethod
             def _compute_dtype(out_dtype):
                 # cuBLASLt with BF16 inputs supports BF16 or FP32 output natively.
@@ -3202,14 +3446,28 @@ def get_mm_bf16_cublaslt_module():
                     return torch.float32
                 return out_dtype
 
-            def _get_algos(self, inputs) -> List[tuple]:
-                # Enumerate at the bucketed M that keys the tuned tactic, so the
-                # candidates are the same for every M of the bucket.
+            def _get_algo_identity_status(
+                self,
+                algo_tensor: torch.Tensor,
+                identity_buf: torch.Tensor,
+                workspace_bytes: int,
+            ) -> int:
+                return module.mm_bf16_cublaslt_get_algo_identity(
+                    algo_tensor, identity_buf, workspace_bytes
+                )
+
+            def _get_algos_and_identities(
+                self, inputs, *, algo_m=None
+            ) -> tuple[List[tuple], dict]:
+                # Keep the descriptor/identity snapshot local to this lookup: a
+                # runner can be shared across problems and serving threads.
+                # Map either the runtime M or the winner's profile M to
+                # the same bucket used to enumerate its tuned tactics.
                 a, b, bias, _, out, workspace_buffer = inputs
                 compute_dt = self._compute_dtype(out.dtype)
                 bucket_m = AutoTuner.get().get_effective_map_to_tuning_buckets(
                     _BF16_GEMM_SM100_TUNING_CONFIG
-                )(a.shape[0])
+                )(a.shape[0] if algo_m is None else algo_m)
                 key = (
                     _cublaslt_device_key(a.device),
                     bucket_m,
@@ -3222,6 +3480,11 @@ def get_mm_bf16_cublaslt_module():
                 cached = algo_cache.get(key)
                 if cached is not None:
                     return cached
+                identity_buf = torch.empty(
+                    _CUBLASLT_MAX_ALGOS * _CUBLASLT_ALGO_IDENTITY_FIELDS,
+                    dtype=torch.int64,
+                    device="cpu",
+                )
                 algo_buf = torch.empty(
                     _CUBLASLT_MAX_ALGOS * _CUBLASLT_ALGO_BYTES,
                     dtype=torch.uint8,
@@ -3242,18 +3505,20 @@ def get_mm_bf16_cublaslt_module():
                     workspace_buffer,
                     cublas_handle,
                     algo_buf,
+                    identity_buf,
                     bucket_m,
                 )
-                tactics = _cublaslt_algos_to_tactics(algo_buf, count)
-                algo_cache.put(key, tactics)
-                return tactics
-
-            def get_valid_tactics(
-                self,
-                inputs: List[torch.Tensor],
-                profile: OptimizationProfile,
-            ) -> List[tuple]:
-                return self._get_algos(inputs)
+                if count < 0:
+                    raise RuntimeError(
+                        f"cuBLASLt BF16 algorithm attribute {-count - 1001} is unavailable"
+                    )
+                unique_tactics, identity_cache = (
+                    self._deduplicate_tactics_and_identities(
+                        algo_buf, identity_buf, count
+                    )
+                )
+                algo_cache.put(key, unique_tactics, identity_cache)
+                return unique_tactics, identity_cache
 
             def forward(
                 self,
@@ -3295,6 +3560,8 @@ def get_mm_bf16_cublaslt_module():
         cublaslt_bf16_gemm_runner=functools.lru_cache(maxsize=64)(
             cublaslt_bf16_gemm_runner
         ),
+        mm_bf16_cublaslt_get_algos=module.mm_bf16_cublaslt_get_algos,
+        mm_bf16_cublaslt_get_algo_identity=module.mm_bf16_cublaslt_get_algo_identity,
     )
 
 
@@ -3386,7 +3653,7 @@ _TGV_DEBUG_USE_CPP: bool = False
 
 
 @functools.cache
-def _tgv_gemm_runner(dtype: torch.dtype, use_sm_100f: bool):
+def _tgv_gemm_runner(dtype: torch.dtype, use_sm_100f: bool, auto: bool = False):
     """Unified TGV runner: internally dispatches to either the CuTeDSL
     (``cute_ext``) implementation or the legacy C++ kernel based on
     ``_TGV_DEBUG_USE_CPP``. The 11 tactic ids match across both backends (see
@@ -3419,8 +3686,13 @@ def _tgv_gemm_runner(dtype: torch.dtype, use_sm_100f: bool):
             # toggle, which has its own (smaller) tactic table.
             if _TGV_DEBUG_USE_CPP and inputs[0].dim() == 2:
                 return _get_cpp_runner().get_valid_tactics(inputs, profile)
-            from .kernels.tgv_gemm_cute_ext import get_tgv_cute_ext_valid_tactics
+            from .kernels.tgv_gemm_cute_ext import (
+                get_tgv_cute_ext_auto_tactics,
+                get_tgv_cute_ext_valid_tactics,
+            )
 
+            if auto and autotune_max_candidates() is not None:
+                return get_tgv_cute_ext_auto_tactics(inputs[0].device)
             return get_tgv_cute_ext_valid_tactics(inputs[0].device)
 
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
@@ -3461,6 +3733,28 @@ def _tgv_gemm_runner(dtype: torch.dtype, use_sm_100f: bool):
     return TGVRunner()
 
 
+def _bf16_cute_dsl_full_tactics() -> bool:
+    """``FLASHINFER_MM_BF16_CUTE_DSL_FULL_TACTICS=1`` profiles every pipeline depth."""
+    return os.environ.get("FLASHINFER_MM_BF16_CUTE_DSL_FULL_TACTICS", "0") == "1"
+
+
+def _deepest_stage_per_config(tactics: list, stage_index: int) -> list:
+    """Keep ``tactics[0]`` (the default) and the deepest stage count of every
+    config that differs only in it, in first-seen order.
+
+    In a B300 sweep of every tactic (21 shapes, M = 1..32) the deepest stage
+    left after the runners' own pruning was within 2.2% of the best stage.
+    """
+    if not tactics or _bf16_cute_dsl_full_tactics():
+        return tactics
+    deepest: dict = {}
+    for tactic in tactics:
+        config = tactic[:stage_index] + tactic[stage_index + 1 :]
+        if config not in deepest or tactic[stage_index] > deepest[config][stage_index]:
+            deepest[config] = tactic
+    return list(dict.fromkeys((tactics[0], *deepest.values())))
+
+
 class _CuteDSLBf16Runner(TunableRunner):
     """Base of the runners behind ``backend="cute-dsl"``.
 
@@ -3494,6 +3788,99 @@ class _CuteDSLBf16Runner(TunableRunner):
             self.compute_capability,
         )
 
+    def get_tactic_cache_key(self, inputs: List[torch.Tensor]) -> tuple | None:
+        # Only the opt-in full list reports a pool, so entries tuned before the
+        # stage pruning keep serving and the full list retunes.
+        return ("full_tactics", True) if _bf16_cute_dsl_full_tactics() else None
+
+    def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+        """``(family, params)`` of the kernels the default tactic and
+        ``tactics`` compile for ``inputs`` (see
+        ``precompile_bf16_cute_dsl_tactics``)."""
+        return []
+
+    def precompile_tactics(
+        self,
+        inputs: List[torch.Tensor],
+        tactics: List[Any],
+        profile: OptimizationProfile,
+        **kwargs,
+    ) -> bool:
+        try:
+            requests = self._compile_requests(
+                inputs, [tactic for tactic in tactics if tactic != -1]
+            )
+            if requests:
+                precompile_bf16_cute_dsl_tactics(requests, inputs[0].device)
+        except Exception as exc:
+            logger.warning(
+                "BF16 CuTe-DSL precompilation failed; compiling on demand: %s", exc
+            )
+        # The autotuner's preparation call still runs the default tactic.
+        return False
+
+    def schedule_precompile(
+        self,
+        inputs: List[torch.Tensor],
+        profiles: List[OptimizationProfile],
+        tactic_filter,
+    ) -> None:
+        """Queue the kernels every runner of the backend will compile for
+        ``profiles``, profile by profile, so the workers compile while earlier
+        profiles are profiled. The runners share the workers; the first one
+        called in an autotune context queues for all of them."""
+        signature = (
+            tuple(
+                (tuple(t.shape), t.stride(), t.dtype) if torch.is_tensor(t) else t
+                for t in inputs[:5]
+            ),
+            tuple(p.get_opt_shapes() for p in profiles),
+        )
+        scheduled = bf16_cute_dsl_scheduled(inputs[0].device)
+        if scheduled is None or signature in scheduled:
+            return
+        scheduled.add(signature)
+        try:
+            runners = _cute_dsl_bf16_runners(inputs)
+            requests = []
+            for profile in profiles:
+                tensors = _profile_shaped_inputs(inputs, profile)
+                for runner in runners:
+                    tactics = tactic_filter(
+                        runner, runner.get_valid_tactics(tensors, profile)
+                    )
+                    if tactics:
+                        requests += runner._compile_requests(
+                            tensors, [tactic for tactic in tactics if tactic != -1]
+                        )
+            if requests:
+                precompile_bf16_cute_dsl_tactics(requests, inputs[0].device, wait=False)
+        except Exception as exc:
+            scheduled.discard(signature)  # a later call may try again
+            logger.warning(
+                "BF16 CuTe-DSL precompile scheduling failed; compiling on demand: %s",
+                exc,
+            )
+
+
+def _profile_shaped_inputs(
+    inputs: List[torch.Tensor], profile: OptimizationProfile
+) -> List[torch.Tensor]:
+    """Uninitialized stand-ins for the tensors the autotuner synthesizes for
+    ``profile`` (contiguous, at the profile's shapes); other inputs as given."""
+    tensors = []
+    for tensor, dims, shape in zip(
+        inputs, profile.shapes, profile.get_opt_shapes(), strict=True
+    ):
+        if (
+            torch.is_tensor(tensor)
+            and any(isinstance(dim, DynamicDim) for dim in dims)
+            and (tuple(tensor.shape) != shape or not tensor.is_contiguous())
+        ):
+            tensor = torch.empty(shape, dtype=tensor.dtype, device=tensor.device)
+        tensors.append(tensor)
+    return tensors
+
 
 @functools.cache
 def _cute_dsl_splitk_bf16_gemm_runner(
@@ -3501,6 +3888,8 @@ def _cute_dsl_splitk_bf16_gemm_runner(
 ):
     from .kernels.dense_bf16_gemm_sm100_splitk import (
         SplitKTactic,
+        _arch,
+        _leading_dims,
         autotune_tactics,
         default_tactic,
         run_splitk_dense,
@@ -3525,9 +3914,35 @@ def _cute_dsl_splitk_bf16_gemm_runner(
             # Pruning reads the SM count and cluster capacity of the current device.
             with torch.cuda.device(a.device):
                 tactics = autotune_tactics(m, n, k)
-            return list(
-                dict.fromkeys(astuple(config) for config in (default, *tactics))
+            return _deepest_stage_per_config(
+                list(dict.fromkeys(astuple(config) for config in (default, *tactics))),
+                stage_index=3,  # (mma_m, mma_n, split_k, ab_stages)
             )
+
+        def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+            a, b, bias, pdl, out, *_ = inputs
+            configs = [tuple(tactic) for tactic in tactics]
+            try:
+                m, k = a.shape
+                configs.append(astuple(default_tactic(m, b.shape[1], k)))
+            except ValueError:
+                pass
+            leading_dims = _leading_dims(a, b, out)
+            arch = _arch(a.get_device())
+            return [
+                (
+                    "splitk",
+                    dict(
+                        dtype=str(a.dtype),
+                        tactic=config,
+                        use_pdl=bool(pdl),
+                        has_bias=bias is not None,
+                        leading_dims=leading_dims,
+                        arch=arch,
+                    ),
+                )
+                for config in configs
+            ]
 
         def forward(
             self,
@@ -3595,10 +4010,35 @@ def _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability: int):
                 return []
             a, b, *_ = inputs
             with torch.cuda.device(a.device):
-                return [
+                tactics = [
                     astuple(config)
                     for config in autotune_tactics(a.shape[0], b.shape[1], a.shape[1])
                 ]
+            # (output_tile, token_tile, k_tile, stages, b_loader_warps)
+            return _deepest_stage_per_config(tactics, stage_index=3)
+
+        def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+            if not self.supports_inputs(inputs):
+                return []
+            a, b, bias, pdl, *_ = inputs
+            m, k = a.shape
+            n = b.shape[1]
+            with torch.cuda.device(a.device):
+                default = astuple(default_tactic(m, n, k))
+            return [
+                (
+                    "warp_splitk",
+                    dict(
+                        dtype=str(a.dtype),
+                        n=n,
+                        k=k,
+                        tactic=tuple(config),
+                        use_pdl=bool(pdl),
+                        has_bias=bias is not None,
+                    ),
+                )
+                for config in (*tactics, default)
+            ]
 
         def forward(
             self,
@@ -3686,6 +4126,27 @@ def _cute_dsl_direct_bf16_gemm_runner(
                 for config in autotune_tactics(a.shape[0], b.shape[1], a.shape[1])
             ]
 
+        def _compile_requests(self, inputs: List[torch.Tensor], tactics: list) -> list:
+            if not self.supports_inputs(inputs):
+                return []
+            a, b, _, pdl, *_ = inputs
+            m, k = a.shape
+            n = b.shape[1]
+            default = astuple(default_tactic(m, n, k))
+            return [
+                (
+                    "direct",
+                    dict(
+                        dtype=str(a.dtype),
+                        n=n,
+                        k=k,
+                        tactic=tuple(config),
+                        use_pdl=bool(pdl),
+                    ),
+                )
+                for config in (*tactics, default)
+            ]
+
         def forward(
             self,
             inputs: List[torch.Tensor],
@@ -3711,16 +4172,96 @@ def _cute_dsl_direct_bf16_gemm_runner(
     return CuteDSLDirectBf16Runner(compute_capability)
 
 
-def _cute_dsl_bf16_runners(inputs: List[torch.Tensor]) -> List[_CuteDSLBf16Runner]:
+@functools.cache
+def _cute_dsl_sm107_persistent_bf16_gemm_runner(compute_capability: int):
+    from .kernels.dense_bf16_gemm_sm107 import (
+        Sm107Bf16Tactic,
+        autotune_tactics,
+        default_tactic,
+        run_persistent_dense,
+        validate_inputs,
+        validate_tactic,
+    )
+
+    class CuteDSLSm107PersistentBf16Runner(_CuteDSLBf16Runner):
+        """SM107 persistent BF16 GEMM (ported from TensorRT-LLM) for M > 32.
+
+        Tactics: normal or swap-AB orientation x MMA tile/cluster x direct
+        split-K. Without autotuning, ``default_tactic`` picks one from the
+        shape.
+        """
+
+        def supports_inputs(self, inputs: List[torch.Tensor]) -> bool:
+            a, b, bias, _, out, *_ = inputs
+            if a.shape[0] <= _CUTE_DSL_BF16_MAX_M or bias is not None:
+                return False
+            try:
+                validate_inputs(a, b, out)
+            except ValueError:
+                return False
+            return True
+
+        def is_tactic_compatible(
+            self, inputs: List[torch.Tensor], tactic: object
+        ) -> bool:
+            if tactic == -1:
+                return True
+            if not isinstance(tactic, (tuple, list)):
+                return False
+            a, b, *_ = inputs
+            try:
+                validate_tactic(
+                    Sm107Bf16Tactic(*tactic), a.shape[0], b.shape[1], a.shape[1]
+                )
+            except (TypeError, ValueError):
+                return False
+            return True
+
+        def get_valid_tactics(
+            self, inputs: List[torch.Tensor], profile: OptimizationProfile
+        ) -> list[tuple[bool, bool, int, int, int, int, int]]:
+            if not self.supports_inputs(inputs):
+                return []
+            a, b, *_ = inputs
+            return [
+                astuple(config)
+                for config in autotune_tactics(a.shape[0], b.shape[1], a.shape[1])
+            ]
+
+        def forward(
+            self,
+            inputs: List[torch.Tensor],
+            tactic=-1,
+            do_preparation: bool = False,
+            **kwargs,
+        ) -> torch.Tensor:
+            # pdl is ignored: the kernel does not use programmatic launch.
+            a, b, _, _, out, *_ = inputs
+            if tactic == -1:
+                tactic = default_tactic(a.shape[0], b.shape[1], a.shape[1], a.device)
+            else:
+                tactic = Sm107Bf16Tactic(*tactic)
+            return run_persistent_dense(a, b, out, tactic)
+
+    return CuteDSLSm107PersistentBf16Runner(compute_capability)
+
+
+def _cute_dsl_bf16_runners(
+    inputs: List[torch.Tensor], include_sm107_persistent: bool = False
+) -> List[_CuteDSLBf16Runner]:
     """Return the runners of ``backend="cute-dsl"`` for ``inputs``, best first.
 
     Keep every available runner for synthesized buckets: the low-M kernels
-    serve M <= 32 and offer no tactics above it. Runtime-supported runners
-    come first, so for M <= 32 ``[0]`` is a valid no-autotune default. Within
-    that group, prefer direct where its shape heuristic applies, then warp,
-    then cluster Split-K.
+    serve M <= 32 and offer no tactics above it; with
+    ``include_sm107_persistent`` the SM107 persistent kernel serves M > 32.
+    Runtime-supported runners come first, so ``[0]`` is a valid no-autotune
+    default. Within that group, prefer direct where its shape heuristic
+    applies, then warp, then cluster Split-K.
     """
-    from ..cute_dsl.availability import is_cute_dsl_experimental_available
+    from ..cute_dsl.availability import (
+        is_cute_dsl_experimental_available,
+        is_rubin_cute_dsl_available,
+    )
     from .kernels.dense_bf16_gemm_direct import prefer_direct_bf16_gemm_sm100
 
     a, b, *_ = inputs
@@ -3736,6 +4277,13 @@ def _cute_dsl_bf16_runners(inputs: List[torch.Tensor]) -> List[_CuteDSLBf16Runne
         else None
     )
     cluster_splitk = _cute_dsl_splitk_bf16_gemm_runner(compute_capability)
+    sm107_persistent = (
+        _cute_dsl_sm107_persistent_bf16_gemm_runner(compute_capability)
+        if include_sm107_persistent
+        and compute_capability == 107
+        and is_rubin_cute_dsl_available()
+        else None
+    )
 
     prefer_direct = direct.supports_inputs(inputs) and prefer_direct_bf16_gemm_sm100(
         m, n, k
@@ -3746,7 +4294,7 @@ def _cute_dsl_bf16_runners(inputs: List[torch.Tensor]) -> List[_CuteDSLBf16Runne
         else (warp_splitk, cluster_splitk, direct)
     )
     return sorted(
-        (runner for runner in kernels if runner is not None),
+        (runner for runner in (*kernels, sm107_persistent) if runner is not None),
         key=lambda runner: not runner.supports_inputs(inputs),
     )
 
@@ -3759,6 +4307,7 @@ def bf16_gemm_sm100(
     out: torch.Tensor,
     workspace_buffer: torch.Tensor,
     runner_names: List[str],
+    auto: bool = False,
 ) -> None:
     use_sm_100f = is_sm100f_supported(a.device)
 
@@ -3785,11 +4334,17 @@ def bf16_gemm_sm100(
     if "tgv" in runner_names:
         # Single TGV runner; dispatches to cute_ext or C++ internally
         # based on ``_TGV_DEBUG_USE_CPP`` (see ``_tgv_gemm_runner``).
-        runners.append(_tgv_gemm_runner(a.dtype, use_sm_100f))
+        runners.append(_tgv_gemm_runner(a.dtype, use_sm_100f, auto=auto))
     if "tinygemm" in runner_names:
         runners.append(_tinygemm_bf16_gemm_runner())
     if "cute-dsl" in runner_names:
-        runners.extend(_cute_dsl_bf16_runners(inputs))
+        # The SM107 persistent kernel's tactics only join explicit "cute-dsl"
+        # calls, so the "auto" sweep does not grow by them.
+        runners.extend(
+            _cute_dsl_bf16_runners(
+                inputs, include_sm107_persistent=runner_names == ["cute-dsl"]
+            )
+        )
     # bmm_bf16(backend="auto") lists "cake" after other backends, and only
     # while the tuner may select it (_cake_auto_candidate_open, evaluated once
     # per call by _heuristic_func_bmm_bf16). It is
@@ -3996,9 +4551,19 @@ def fp8_gemm_sm100(
         "cudnn": lambda: _cudnn_gemm_fp8_runner(),
         "cute-dsl_sm107": _cute_dsl_fp8_gemm_runner_sm107,
     }
-    runners = [
-        runner_factories[name]() for name in runner_names if name in runner_factories
-    ]
+    major, minor = get_compute_capability(a.device)
+    # SM8x has no FP8 MMA: every backend runs the SM8x dense GEMM, but SM89 keeps
+    # its native cuBLAS / cuDNN runners
+    if major == 8 and (minor != 9 or not {"cublas", "cudnn"} & set(runner_names)):
+        from .fp8_gemm_sm8x import Sm8xFp8Runner
+
+        runners = [Sm8xFp8Runner(runner_names)]
+    else:
+        runners = [
+            runner_factories[name]()
+            for name in runner_names
+            if name in runner_factories
+        ]
     assert runners, "No suitable runners found"
 
     inputs = [a, b, scale_a, scale_b, out, workspace_buffer]
@@ -4073,6 +4638,10 @@ def _create_cutlass_fp4_gemm_module(
 
     def cutlass_fp4_gemm_runner():
         class CutlassFp4GemmRunner(TunableRunner):
+            def can_batch_cache_lookups(self) -> bool:
+                # Filtering may lazily populate the stream-K tactic set.
+                return not _stream_k_disabled()
+
             def __init__(self):
                 self._fp4_gemm_runner = module.fp4_gemm
                 # validate_tactic runs on every cache hit; count the configs once.
@@ -4202,12 +4771,16 @@ def get_gemm_sm120_module_cutlass_fp4():
 
         is_stream_k_tactic = _missing_stream_k_export
 
-    return _create_cutlass_fp4_gemm_module(
+    gemm_module = _create_cutlass_fp4_gemm_module(
         module,
         "flashinfer::cutlass_fp4_gemm_sm120",
         "cutlass_fp4_gemm_sm120",
         is_stream_k_tactic=is_stream_k_tactic,
     )
+    gemm_module.fp4_gemm_128x128x128_dp_tactic = lambda: (
+        module.fp4_gemm_128x128x128_dp_tactic()
+    )
+    return gemm_module
 
 
 def get_cutlass_fp4_gemm_module(
@@ -4368,7 +4941,7 @@ def _cutedsl_low_latency_blockscaled_tgv_requirement(
     return True
 
 
-@flashinfer_api(trace=tgv_gemm_sm100_trace)
+@flashinfer_api(trace=tgv_gemm_sm100_trace, pdl_static=("b", "b_descale"))
 def tgv_gemm_sm100(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -4496,7 +5069,7 @@ def tgv_gemm_sm100(
             bias,
         ]
         runners = [runner]
-        tuning_config = TuningConfig()
+        tuning_config = _CUTEDSL_LOW_LATENCY_TUNING_CONFIG
         dtype_str = f"{a.dtype}_{b.dtype}_{a_descale.dtype}"
     else:
         _require_tma_bf16_k_alignment("TGV", a.shape[1])
@@ -5265,7 +5838,11 @@ def _check_cudnn_plan_build_not_capturing(what: str) -> None:
 
 
 def _finalize_cudnn_graph_for_tactic(
-    graph, tactic, heur_modes, deselect_eng0: bool = False
+    graph,
+    tactic,
+    heur_modes,
+    deselect_eng0: bool = False,
+    plans_to_deselect: Optional[Callable[[Any], Sequence[str]]] = None,
 ) -> None:
     _check_cudnn_plan_build_not_capturing("GEMM")
     graph.validate()
@@ -5288,6 +5865,10 @@ def _finalize_cudnn_graph_for_tactic(
             graph.deselect_engines(["eng0"])
 
     graph.check_support()
+    if policy is not None and tactic < 0 and plans_to_deselect is not None:
+        to_deselect = plans_to_deselect(graph)
+        if to_deselect:
+            graph.deselect_engines(list(to_deselect))
     if policy is None:
         graph.build_plans()
     else:
@@ -5352,6 +5933,9 @@ def clear_cudnn_graph_cache() -> None:
         build_cudnn_bf16_fp4_graph_override_shape,
     )
 
+    from .batch_invariant.cudnn_gemm import clear_bf16_layouts
+
+    clear_bf16_layouts()
     _cudnn_override_all_plans.clear()
     cached_builders = (
         build_cudnn_bf16_fp4_graph,
@@ -5388,6 +5972,7 @@ def _get_cudnn_handle(device, stream: torch.cuda.Stream):
 
     if _cudnn_handles.get(device_id) is None:
         _check_cudnn_availability()
+        _configure_cudnn_compiled_cache()
         _cudnn_handles[device_id] = cudnn.create_handle()
         logger.debug("created cuDNN handle for device_id %s", device_id)
     handle = _cudnn_handles[device_id]
@@ -5418,6 +6003,31 @@ def _validate_bf16_output_dtype(dtype: torch.dtype):
             f"Unsupported output dtype: {dtype}. "
             f"Only torch.bfloat16, torch.float16, and torch.float32 are supported for BF16 GEMM operations."
         )
+
+
+# cuDNN's heuristic plan list depends on cache_m: small-M kernels are only
+# offered by graphs built at a small cache_m (MXFP8 at M <= 64 on B200).
+_CUDNN_SHARED_CACHE_M_TIERS = (8, 64)
+
+
+def _cudnn_override_cache_m(tuning_config, actual_m: int, shared: bool) -> int:
+    """cache_m of a cuDNN override-shape graph.
+
+    Tuning enumerates and times (engine, knobs) tactics on a few all-plans
+    graphs per problem, one per M tier (``shared``), instead of one per M
+    bucket; serving builds only the tuned tactic at the bucket's ``cache_m``.
+    """
+    cache_m = _effective_cache_m(tuning_config, actual_m)
+    if shared:
+        return next(
+            (t for t in _CUDNN_SHARED_CACHE_M_TIERS if cache_m <= t),
+            _OVERRIDE_SHAPE_CACHE_M,
+        )
+    return cache_m
+
+
+def _times_on_shared_cudnn_graph(tactic) -> bool:
+    return is_in_profile_measurement() and _is_cudnn_engine_knob_tactic(tactic)
 
 
 def _effective_cache_m(tuning_config, actual_m: int, spec_idx: int = 0) -> int:
@@ -5453,18 +6063,24 @@ def build_cudnn_gemm_fp4_graph(
     alpha_is_not_none,
     use_nvfp4,
     tactic=-1,
+    *,
+    b_type=None,
+    batch_invariant: bool = False,
+    enable_pdl: bool = False,
 ):
     _check_cudnn_availability()
 
-    stream = torch.cuda.current_stream(device)
-    with cudnn.graph(_get_cudnn_handle(device, stream)) as (graph, _):
+    with cudnn.graph(_cudnn_graph_handle(device, batch_invariant)) as (graph, _):
         scale_type = cudnn.data_type.FP8_E4M3 if use_nvfp4 else cudnn.data_type.FP8_E8M0
 
         a_cudnn_tensor = graph.tensor(
             name="a", dim=a_shape, stride=a_stride, data_type=ab_type
         )
         b_cudnn_tensor = graph.tensor(
-            name="b", dim=b_shape, stride=b_stride, data_type=ab_type
+            name="b",
+            dim=b_shape,
+            stride=b_stride,
+            data_type=ab_type if b_type is None else b_type,
         )
         block_descale_a_cudnn_tensor = graph.tensor(
             name="block_descale_a",
@@ -5500,6 +6116,7 @@ def build_cudnn_gemm_fp4_graph(
             dequant_b_tensor,
             compute_data_type=cudnn.data_type.FLOAT,
             name="gemm",
+            **({"enable_pdl": True} if enable_pdl else {}),
         )
         c_tensor.set_data_type(cudnn.data_type.FLOAT)
 
@@ -5528,6 +6145,9 @@ def build_cudnn_gemm_fp4_graph(
         block_descale_b_cudnn_tensor.set_uid(UIDs.BLOCK_DESCALE_B_UID.value)
         c_final_cudnn_tensor.set_uid(UIDs.O_UID.value)
 
+        if batch_invariant:
+            _finalize_batch_invariant_graph(graph)
+            return graph
         _finalize_cudnn_graph_for_tactic(
             graph,
             tactic,
@@ -6140,11 +6760,13 @@ def build_cudnn_gemm_fp8_graph(
     o_type,
     device,
     tactic=-1,
+    *,
+    batch_invariant: bool = False,
+    out_stride=None,
 ):
     _check_cudnn_availability()
 
-    stream = torch.cuda.current_stream(device)
-    with cudnn.graph(_get_cudnn_handle(device, stream)) as (graph, _):
+    with cudnn.graph(_cudnn_graph_handle(device, batch_invariant)) as (graph, _):
         a_cudnn_tensor = graph.tensor(
             name="a", dim=a_shape, stride=a_stride, data_type=a_type
         )
@@ -6170,22 +6792,41 @@ def build_cudnn_gemm_fp8_graph(
             compute_data_type=cudnn.data_type.FLOAT,
         )
         c_cudnn_tensor.set_name("c").set_data_type(cudnn.data_type.FLOAT)
-        c_after_scale_a_cudnn_tensor = graph.mul(
-            name="scale_mul_a",
-            a=c_cudnn_tensor,
-            b=a_scale_cudnn_tensor,
-            compute_data_type=cudnn.data_type.FLOAT,
-        )
-        c_after_scale_b_cudnn_tensor = graph.mul(
-            name="scale_mul_b",
-            a=c_after_scale_a_cudnn_tensor,
-            b=b_scale_cudnn_tensor,
-            compute_data_type=cudnn.data_type.FLOAT,
-        )
+        if batch_invariant:
+            # The batch-invariant class forms A_scale * B_scale once, then
+            # applies it to the accumulator: (A @ B) * (sa * sb).
+            scale_cudnn_tensor = graph.mul(
+                name="scale_product",
+                a=a_scale_cudnn_tensor,
+                b=b_scale_cudnn_tensor,
+                compute_data_type=cudnn.data_type.FLOAT,
+            )
+            scale_cudnn_tensor.set_data_type(cudnn.data_type.FLOAT)
+            c_after_scale_b_cudnn_tensor = graph.mul(
+                name="scale_mul",
+                a=c_cudnn_tensor,
+                b=scale_cudnn_tensor,
+                compute_data_type=cudnn.data_type.FLOAT,
+            )
+        else:
+            c_after_scale_a_cudnn_tensor = graph.mul(
+                name="scale_mul_a",
+                a=c_cudnn_tensor,
+                b=a_scale_cudnn_tensor,
+                compute_data_type=cudnn.data_type.FLOAT,
+            )
+            c_after_scale_b_cudnn_tensor = graph.mul(
+                name="scale_mul_b",
+                a=c_after_scale_a_cudnn_tensor,
+                b=b_scale_cudnn_tensor,
+                compute_data_type=cudnn.data_type.FLOAT,
+            )
 
         c_after_scale_b_cudnn_tensor.set_name("c_final").set_output(True).set_data_type(
             o_type
         )
+        if out_stride is not None:
+            c_after_scale_b_cudnn_tensor.set_stride(out_stride)
 
         a_cudnn_tensor.set_uid(UIDs.A_UID.value)
         b_cudnn_tensor.set_uid(UIDs.B_UID.value)
@@ -6193,6 +6834,9 @@ def build_cudnn_gemm_fp8_graph(
         b_scale_cudnn_tensor.set_uid(UIDs.B_SCALE_UID.value)
         c_after_scale_b_cudnn_tensor.set_uid(UIDs.O_UID.value)
 
+        if batch_invariant:
+            _finalize_batch_invariant_graph(graph)
+            return graph
         _finalize_cudnn_graph_for_tactic(
             graph, tactic, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
         )
@@ -6451,12 +7095,14 @@ def _cudnn_gemm_fp8_runner():
             a, b, _, _, out, _ = inputs
             return (a.dtype, b.dtype, out.dtype)
 
-        def _get_override_graph(self, a, b, out, tactic=-1):
+        def _get_override_graph(self, a, b, out, tactic=-1, shared=False):
             batch = a.shape[0]
             actual_m = a.shape[-2]
             k = a.shape[-1]
             n = b.shape[-1]
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _cudnn_override_cache_m(self._tuning_config, actual_m, shared)
+            if shared:
+                tactic = 0
 
             return _get_cudnn_override_graph(
                 build_cudnn_gemm_fp8_graph_override_shape,
@@ -6477,9 +7123,8 @@ def _cudnn_gemm_fp8_runner():
             profile: OptimizationProfile,
         ) -> List[tuple]:
             a, b, _, _, out, _ = inputs
-            # build all plans by setting tactic=0
             if self._use_override_shape:
-                graph = self._get_override_graph(a, b, out, tactic=0)
+                graph = self._get_override_graph(a, b, out, shared=True)
             else:
                 graph = build_cudnn_gemm_fp8_graph(
                     a_shape=a.shape,
@@ -6504,7 +7149,13 @@ def _cudnn_gemm_fp8_runner():
             a, b, scale_a, scale_b, out, workspace_buffer = inputs
             try:
                 if self._use_override_shape:
-                    graph = self._get_override_graph(a, b, out, tactic=tactic)
+                    graph = self._get_override_graph(
+                        a,
+                        b,
+                        out,
+                        tactic=tactic,
+                        shared=_times_on_shared_cudnn_graph(tactic),
+                    )
                     execute_cudnn_gemm_fp8_graph_override_shape(
                         graph,
                         a,
@@ -6596,11 +7247,12 @@ def build_cudnn_gemm_bf16_graph(
     bias_shape,
     bias_stride,
     tactic=-1,
+    *,
+    batch_invariant: bool = False,
 ):
     _check_cudnn_availability()
 
-    stream = torch.cuda.current_stream(device)
-    with cudnn.graph(_get_cudnn_handle(device, stream)) as (graph, _):
+    with cudnn.graph(_cudnn_graph_handle(device, batch_invariant)) as (graph, _):
         a_cudnn_tensor = graph.tensor(
             name="a", dim=a_shape, stride=a_stride, data_type=cudnn.data_type.BFLOAT16
         )
@@ -6637,11 +7289,104 @@ def build_cudnn_gemm_bf16_graph(
         b_cudnn_tensor.set_uid(UIDs.B_UID.value)
         c_final_cudnn_tensor.set_uid(UIDs.O_UID.value)
 
+        if batch_invariant:
+            _finalize_batch_invariant_graph(graph)
+            return graph
         _finalize_cudnn_graph_for_tactic(
             graph, tactic, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
         )
-
         return graph
+
+
+def _cudnn_graph_handle(device, batch_invariant):
+    # The batch-invariant engine runs on the caller's current stream on its build
+    # device. A handle-less graph avoids sharing a mutable handle across callers.
+    if batch_invariant:
+        # This path bypasses the cache setup in _get_cudnn_handle.
+        _configure_cudnn_compiled_cache()
+        return None
+    return _get_cudnn_handle(device, torch.cuda.current_stream(device))
+
+
+def _finalize_batch_invariant_graph(graph):
+    graph.select_numeric_notes([cudnn.numerical_note.BATCH_INVARIANT])
+    _finalize_cudnn_graph_for_tactic(
+        graph, -1, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
+    )
+    graph._fi_bi_workspace_size = graph.get_workspace_size()
+
+
+def _batch_invariant_plan_error(cls, reason):
+    from ..batch_invariant.support import BatchInvariantUnsupportedError
+
+    return BatchInvariantUnsupportedError(
+        f"batch_invariant=True for {cls} requires a supported cuDNN batch-invariant GEMM plan: {reason}"
+    )
+
+
+def _require_cudnn_batch_invariant(cls):
+    if not CUDNN_AVAILABLE or not hasattr(
+        getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT"
+    ):
+        raise _batch_invariant_plan_error(
+            cls, "the installed cuDNN Frontend lacks the BATCH_INVARIANT numerical note"
+        )
+
+
+def _batch_invariant_device(device):
+    return (
+        nullcontext()
+        if device.index == torch.cuda.current_device()
+        else torch.cuda.device(device)
+    )
+
+
+def _used_workspace(workspace, graph):
+    # The plan writes only this prefix; the caller may keep reads in the tail.
+    n = -(-graph._fi_bi_workspace_size // workspace.element_size())
+    return workspace.reshape(-1)[:n]
+
+
+def _execute_cudnn_batch_invariant(
+    graph, buffers, uids, out, workspace, cls, original_a=None, *, extra_reads=()
+):
+    # Each capture owns its scratch, including when two captures later
+    # replay concurrently. Ordinary allocations use the current stream.
+    size = graph._fi_bi_workspace_size
+    if size and workspace is None:
+        workspace = torch.empty(size, dtype=torch.uint8, device=out.device)
+    elif size:
+        if (
+            not isinstance(workspace, torch.Tensor)
+            or workspace.device != out.device
+            or workspace.dtype != torch.float32
+            or not workspace.is_contiguous()
+            or workspace.nbytes < size
+            or workspace.data_ptr() % 16
+        ):
+            from ..batch_invariant.support import unsupported
+
+            raise unsupported(
+                cls,
+                "the given workspace",
+                f"a contiguous, 16-byte-aligned fp32 tensor on A's device of at least {size // 4} elements",
+            )
+    else:
+        workspace = None
+    if original_a is not None or extra_reads:
+        # The plan sees materialized A rows and the declared prefix of each
+        # swizzled scale. Include the original buffers in the alias check.
+        from .batch_invariant.api import _require_disjoint
+
+        writes = [(out, "the output")]
+        if workspace is not None:
+            writes.append((_used_workspace(workspace, graph), "the workspace"))
+        if original_a is not None:
+            extra_reads = (*extra_reads, (original_a, "A"))
+        _require_disjoint(cls, writes, extra_reads)
+    _retain_cudnn_graph_if_capturing(graph)
+    graph.execute(buffers, workspace, tensor_uids=uids)
+    return out
 
 
 def execute_cudnn_gemm_bf16_graph(graph, a, b, bias, c_final, workspace, tactic=-1):
@@ -6945,7 +7690,7 @@ def _cudnn_gemm_bf16_runner(
             self._is_b_k_major = True if is_b_k_major is None else is_b_k_major
             self._use_override_shape = _is_cudnn_override_shape_available()
 
-        def _get_override_graph(self, a, b, bias, out, tactic=-1):
+        def _get_override_graph(self, a, b, bias, out, tactic=-1, shared=False):
             a_shape, _ = _get_bf16_3d_shape_stride(a)
             b_shape, _ = _get_bf16_3d_shape_stride(b)
 
@@ -6955,17 +7700,15 @@ def _cudnn_gemm_bf16_runner(
             n = b_shape[-1]
             o_type = _torch_data_type_to_cudnn_data_type(out.dtype)
 
-            # See _cudnn_gemm_fp4_runner._get_override_graph for full
-            # rationale: cache_m must match the AutoTuner cache key so
-            # the runtime graph is the SAME graph the autotuner profiled
-            # tactics on.  is_a_k_major / is_b_k_major are taken from
-            # ``self`` (captured from the real input tensors at runner
-            # construction) instead of from the local ``a``/``b`` here:
-            # in autotuner.profile mode ``a`` is a torch.rand-synthesized
-            # contiguous tensor regardless of the real layout, so reading
-            # its stride would build a different graph than the runtime
-            # call, breaking tactic-index alignment.
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            # is_a_k_major / is_b_k_major are taken from ``self`` (captured
+            # from the real input tensors at runner construction) instead of
+            # from the local ``a``/``b`` here: in autotuner.profile mode ``a``
+            # is a torch.rand-synthesized contiguous tensor regardless of the
+            # real layout, so reading its stride would build a different
+            # graph than the runtime call.
+            cache_m = _cudnn_override_cache_m(self._tuning_config, actual_m, shared)
+            if shared:
+                tactic = 0
 
             graph = _get_cudnn_override_graph(
                 build_cudnn_gemm_bf16_graph_override_shape,
@@ -7001,7 +7744,7 @@ def _cudnn_gemm_bf16_runner(
             a, b, bias, _, out, _ = inputs
 
             if self._use_override_shape:
-                graph = self._get_override_graph(a, b, bias, out, tactic=0)
+                graph = self._get_override_graph(a, b, bias, out, shared=True)
             else:
                 a_shape, a_stride = _get_bf16_3d_shape_stride(a)
                 b_shape, b_stride = _get_bf16_3d_shape_stride(b)
@@ -7038,7 +7781,14 @@ def _cudnn_gemm_bf16_runner(
 
             try:
                 if self._use_override_shape:
-                    graph = self._get_override_graph(a, b, bias, out, tactic=tactic)
+                    graph = self._get_override_graph(
+                        a,
+                        b,
+                        bias,
+                        out,
+                        tactic=tactic,
+                        shared=_times_on_shared_cudnn_graph(tactic),
+                    )
                     execute_cudnn_gemm_bf16_graph_override_shape(
                         graph,
                         a,
@@ -7133,7 +7883,7 @@ def _expand_block_scale_tensor_shape(block_scale_tensor, batch_size):
     return (tuple(block_scale_shape), tuple(block_scale_stride))
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _trtllm_low_latency_gemm_fp8_requirement(a: torch.Tensor, b: torch.Tensor, **_):
     if b.ndim != 3:
         raise ValueError(
@@ -7160,13 +7910,13 @@ def _check_mm_fp8_unprocessed_weight(a: torch.Tensor, b: torch.Tensor) -> None:
         raise ValueError("mm_fp8 requires FP8 operands")
 
 
-@supported_compute_capability([89, 90, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _cublas_mm_fp8_requirement(a: torch.Tensor, b: torch.Tensor, **_):
     _check_mm_fp8_unprocessed_weight(a, b)
     return True
 
 
-@supported_compute_capability([89, 90, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _cudnn_mm_fp8_requirement(
     a: torch.Tensor, b: torch.Tensor, backend: str = "auto", **_
 ):
@@ -7174,7 +7924,7 @@ def _cudnn_mm_fp8_requirement(
     return _cudnn_available_or_raise_for_backend(backend)
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _cutlass_mm_fp8_requirement(a: torch.Tensor, b: torch.Tensor, **_):
     _check_mm_fp8_unprocessed_weight(a, b)
     if a.dtype == torch.float8_e5m2 or b.dtype == torch.float8_e5m2:
@@ -7212,7 +7962,7 @@ def _fp8_unit_scale(device: torch.device) -> torch.Tensor:
     return _prepare_alpha_for_launch(None, device)
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _cutedsl_low_latency_blockscaled_gemm_fp8_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -7320,8 +8070,8 @@ def mm_fp8(
           :func:`bmm_fp8` (batch 1) on the unprocessed weight.
         - "auto": picks by weight layout. The prepared weight runs
           "trtllm_low_latency". The unprocessed weight runs cuBLAS / CUTLASS / cuDNN,
-          autotuned over the three when autotuning is on; untuned it runs cuBLAS
-          first on SM107 and CUTLASS first elsewhere (as ``bmm_fp8(backend="auto")``).
+          autotuned over the three when autotuning is on; untuned it uses the same
+          architecture- and shape-dependent preference order as ``bmm_fp8(backend="auto")``.
         - "cake": the generated sm_107a FP8 decode programs
           (``flashinfer.gemm.cake_fp8_e4m3_e5m2_decode_gemm``): ``a`` e4m3 and the
           unprocessed ``b`` e5m2, both contiguous, ``alpha=None`` (no scale),
@@ -7434,9 +8184,10 @@ def mm_fp8(
                 f"Output dtype mismatch. Expected {out_dtype}, got {out.dtype}."
             )
 
-    if backend == "trtllm_low_latency":
+    sm8x = get_compute_capability(a.device)[0] == 8  # every backend runs fp8_gemm_sm100
+    if backend == "trtllm_low_latency" and not sm8x:
         trtllm_low_latency_gemm(a, b, alpha, out)
-    elif backend == "cutedsl_low_latency":
+    elif backend == "cutedsl_low_latency" and not sm8x:
         k = a.shape[1]
         scale_sizes = [((rows + 127) // 128) * (k // 128) * 512 for rows in (n, m)]
         workspace = _get_stream_cache_buf(
@@ -7466,10 +8217,13 @@ def mm_fp8(
             None,
         ]
         runner, tactic = AutoTuner.get().choose_one(
-            "mm_fp8_cutedsl_low_latency", [runner], TuningConfig(), inputs
+            "mm_fp8_cutedsl_low_latency",
+            [runner],
+            _CUTEDSL_LOW_LATENCY_TUNING_CONFIG,
+            inputs,
         )
         runner(inputs=inputs, tactic=tactic)
-    elif runner_names:
+    elif runner_names or sm8x:
         # bmm_fp8 runners with batch 1; (n, k) row-major is bmm_fp8's column-major B.
         unit_scale = _fp8_unit_scale(a.device)
         workspace_buffer = _get_stream_cache_buf(
@@ -7477,12 +8231,12 @@ def mm_fp8(
         )
         fp8_gemm_sm100(
             a.unsqueeze(0),
-            b.t().unsqueeze(0),
+            b if b.ndim == 3 else b.t().unsqueeze(0),
             alpha if alpha is not None else unit_scale,
             unit_scale,
             out.unsqueeze(0),
             workspace_buffer,
-            runner_names,
+            runner_names or [backend],
         )
     else:
         raise ValueError(
@@ -7686,7 +8440,15 @@ def _check_mm_mxfp8_problem_size(
         )
 
     if b_descale.ndim == 1:
-        expected_len = _mxfp8_swizzled_scale_len(b.shape[1], b.shape[0], sf_layout)
+        # the 8x4 layout is A's only on SM8x, where B's scales stay 128x4; with A in
+        # 128x4 the answer is the same on every arch, so the device is not queried
+        b_layout = sf_layout
+        if (
+            sf_layout != SfLayout.layout_128x4
+            and get_compute_capability(a.device)[0] == 8
+        ):
+            b_layout = SfLayout.layout_128x4
+        expected_len = _mxfp8_swizzled_scale_len(b.shape[1], b.shape[0], b_layout)
         if b_descale.shape[0] != expected_len:
             raise ValueError(
                 "b_descale shape mismatch for swizzled layout. "
@@ -7724,7 +8486,7 @@ def _check_mm_mxfp8_problem_size(
     return True
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _cutlass_gemm_mxfp8_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -7755,7 +8517,7 @@ def _cutlass_gemm_mxfp8_requirement(
     return True
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _trtllm_gemm_mxfp8_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -7784,7 +8546,7 @@ def _trtllm_gemm_mxfp8_requirement(
     return True
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _cute_dsl_gemm_mxfp8_requirement(
     a: torch.Tensor,  # unused
     b: torch.Tensor,  # unused
@@ -7803,11 +8565,12 @@ def _cute_dsl_gemm_mxfp8_requirement(
             "cute_dsl mm_mxfp8 requires swizzled 1D scale tensors for a_descale and b_descale."
         )
     _check_cute_dsl_availability()
-    _check_cute_dsl_arch(a.device)
+    if get_compute_capability(a.device)[0] != 8:  # SM8x generates no CuTe-DSL code
+        _check_cute_dsl_arch(a.device)
     return True
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _cutedsl_low_latency_gemm_mxfp8_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -7839,7 +8602,7 @@ def _cutedsl_low_latency_gemm_mxfp8_requirement(
     return True
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _cudnn_mm_mxfp8_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -7956,7 +8719,8 @@ def _get_sm100_block_scaled_tactics(
 # this; the other FP4 backends never see a per-token alpha because
 # _heuristic_func_mm_fp4 drops them and _check_mm_fp4_problem_size rejects them
 # when requested explicitly.
-_CUTE_DSL_PER_TOKEN_ALPHA_CCS = (100, 103)
+# SM8x runs every backend on its dense GEMM, which has the per-row alpha.
+_CUTE_DSL_PER_TOKEN_ALPHA_CCS = (80, 86, 87, 89, 100, 103)
 
 
 def _is_per_token_alpha(alpha_tensor) -> bool:
@@ -8023,9 +8787,34 @@ def _sm107_low_m_split_k(
     return 1
 
 
-def _mm_mxfp8_cute_dsl_max_tactics() -> int:
-    """``FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS``; 0 (the default) is full search."""
-    budget = int(os.environ.get("FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS", "0"))
+def _split_k_fits_sm_budget(m: int, n: int, mma_tiler_mn, split_k_slices: int) -> bool:
+    """Whether an MXFP8 split-K launch stays within :func:`flashinfer.sm_budget`.
+
+    The split-K kernel is not persistent: it launches one cluster of
+    ``split_k_slices`` blocks per output tile, so its grid cannot be capped.
+    It runs swapped (kernel M = n, kernel N = m) with one-CTA MMA tiles.
+    """
+    budget = get_sm_budget()
+    if budget is None or split_k_slices == 1:
+        return True
+    tiles = -(-n // mma_tiler_mn[0]) * -(-m // mma_tiler_mn[1])
+    return tiles * split_k_slices <= budget
+
+
+# Default per-bucket candidate count of the mm_mxfp8 cute-dsl autotune shortlist
+# (see _rank_mm_mxfp8_autotune_tactics), and of the SM107 kernel's
+# (see _rank_sm107_mxfp8_autotune_tactics).
+_MM_MXFP8_CUTE_DSL_DEFAULT_MAX_TACTICS = 12
+_MM_MXFP8_SM107_DEFAULT_MAX_TACTICS = 16
+
+
+def _mm_mxfp8_cute_dsl_max_tactics(
+    default: int = _MM_MXFP8_CUTE_DSL_DEFAULT_MAX_TACTICS,
+) -> int:
+    """``FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS``; 0 is full search."""
+    budget = int(
+        os.environ.get("FLASHINFER_MM_MXFP8_CUTE_DSL_MAX_TACTICS", str(default))
+    )
     if budget < 0:
         raise ValueError("MXFP8 tactic budget must be nonnegative")
     return budget
@@ -8066,8 +8855,10 @@ def _cute_dsl_gemm_mxfp8_runner(
     class CuteDSLMxfp8GemmRunner(TunableRunner):
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
             _, _, _, _, _, out, _ = inputs
-            extras = (str(out.dtype), enable_pdl)
-            return (*extras, "low_m_only") if low_m_only else extras
+            extras: tuple = (str(out.dtype), enable_pdl)
+            if low_m_only:
+                extras = (*extras, "low_m_only")
+            return (*extras, *sm_budget_cache_key())
 
         def get_tactic_cache_key(self, inputs: List[torch.Tensor]) -> tuple:
             # The tactic budget trims get_valid_tactics() but is not part of the
@@ -8075,7 +8866,10 @@ def _cute_dsl_gemm_mxfp8_runner(
             # reused after the budget changes, e.g. when returning to the full
             # search. The default 0 is reported too: a lone runner returning None
             # opts out of coverage checks, so its budgeted winner would be reused.
-            return ("max_tactics", _mm_mxfp8_cute_dsl_max_tactics())
+            budget = _mm_mxfp8_cute_dsl_max_tactics()
+            if budget == 0:
+                return ("max_tactics", 0)
+            return ("max_tactics", budget, "rank", _MM_MXFP8_RANK_POLICY)
 
         def get_valid_tactics(
             self,
@@ -8126,6 +8920,8 @@ def _cute_dsl_gemm_mxfp8_runner(
                     real_k,
                     ab_dtype,
                     split_k_slices,
+                ) and _split_k_fits_sm_budget(
+                    m, n, split_k_kernel_cls.mma_tiler_mn_for_m(m), split_k_slices
                 ):
                     valid_tactics.append(
                         (
@@ -8198,6 +8994,10 @@ def _cute_dsl_gemm_mxfp8_runner(
                     if low_m_only
                     else 1
                 )
+                if not _split_k_fits_sm_budget(
+                    m, n, split_k_kernel_cls.mma_tiler_mn_for_m(m), fallback_split
+                ):
+                    fallback_split = 1
                 fallback_tactic = (
                     split_k_kernel_cls.mma_tiler_mn_for_m(m),
                     (1, 1),
@@ -8244,6 +9044,8 @@ def _cute_dsl_gemm_mxfp8_runner(
                         split_k_slices,
                     )
                     and mma_tiler_mn == split_k_kernel_cls.mma_tiler_mn_for_m(m)
+                    # A tactic chosen explicitly can still exceed the budget.
+                    and _split_k_fits_sm_budget(m, n, mma_tiler_mn, split_k_slices)
                 )
                 if not shape_valid:
                     # Autotune cache entries are bucketed by M. A tactic selected
@@ -8296,6 +9098,16 @@ def _cute_dsl_gemm_mxfp8_runner(
             sf_n = (kernel_n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
+            from ..cute_dsl.utils import get_max_active_clusters
+
+            use_clc_scheduler = _mm_mxfp8_use_clc_scheduler(
+                mma_tiler_mn,
+                cluster_shape_mn,
+                kernel_m,
+                kernel_n,
+                split_k_slices if is_split_k else 1,
+                get_max_active_clusters(cluster_shape_mn[0] * cluster_shape_mn[1]),
+            )
             cache_key = _mm_mxfp8_cache_key(
                 sf_vec_size,
                 mma_tiler_mn,
@@ -8305,6 +9117,7 @@ def _cute_dsl_gemm_mxfp8_runner(
                 enable_pdl,
                 out_dtype,
                 split_k_slices,
+                use_clc_scheduler,
             )
 
             make_kernel: Callable[[], object]
@@ -8323,9 +9136,10 @@ def _cute_dsl_gemm_mxfp8_runner(
                     cluster_shape_mn,
                     use_prefetch,
                     enable_pdl,
+                    use_clc_scheduler=use_clc_scheduler,
                 )
 
-            compiled_gemm, _ = _compile_block_scaled_gemm(
+            compiled_gemm, max_active_clusters = _compile_block_scaled_gemm(
                 kernel_cache,
                 cache_key,
                 make_kernel,
@@ -8344,6 +9158,7 @@ def _cute_dsl_gemm_mxfp8_runner(
                 device_index=get_device_index(a.device),
                 disk_kernel_name_fn=_mxfp8_blockscaled_kernel_disk_name,
                 cache_key_files_fn=_blockscaled_mxfp8_gemm_cache_key_files,
+                dynamic_max_active_clusters=True,
             )
 
             alpha_for_launch = _prepare_alpha_for_launch(None, a.device)
@@ -8362,6 +9177,7 @@ def _cute_dsl_gemm_mxfp8_runner(
                 kernel_a_sf.data_ptr(),
                 kernel_b_sf.data_ptr(),
                 alpha_for_launch,
+                max_active_clusters,
             )
             return out
 
@@ -8424,7 +9240,15 @@ def _cute_dsl_gemm_mxfp8_sm107_runner(out_dtype: torch.dtype):
     class CuteDSLMxfp8Sm107GemmRunner(TunableRunner):
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
             _, _, _, _, _, out, _ = inputs
-            return (str(out.dtype),)
+            return (str(out.dtype), *sm_budget_cache_key())
+
+        def get_tactic_cache_key(self, inputs: List[torch.Tensor]) -> tuple:
+            # Same reason as the SM100 runner: a budgeted winner must retune when
+            # the budget or the shortlist policy changes.
+            budget = _mm_mxfp8_cute_dsl_max_tactics(_MM_MXFP8_SM107_DEFAULT_MAX_TACTICS)
+            if budget == 0:
+                return ("max_tactics", 0)
+            return ("max_tactics", budget, "rank", _SM107_MXFP8_RANK_POLICY)
 
         def get_valid_tactics(
             self,
@@ -8432,8 +9256,11 @@ def _cute_dsl_gemm_mxfp8_sm107_runner(out_dtype: torch.dtype):
             profile: OptimizationProfile,
         ) -> list:
             a, b, _, _, _, _, _ = inputs
-            return _get_sm107_mxfp8_tactics(
-                a.shape[0], b.shape[1], a.shape[1], c_cutlass_dtype
+            m, n, real_k = a.shape[0], b.shape[1], a.shape[1]
+            tactics = _get_sm107_mxfp8_tactics(m, n, real_k, c_cutlass_dtype)
+            budget = _mm_mxfp8_cute_dsl_max_tactics(_MM_MXFP8_SM107_DEFAULT_MAX_TACTICS)
+            return _rank_sm107_mxfp8_autotune_tactics(
+                tactics, m, n, real_k, get_device_sm_count(a.device), budget
             )
 
         def forward(
@@ -8475,7 +9302,9 @@ def _cute_dsl_gemm_mxfp8_sm107_runner(out_dtype: torch.dtype):
 
             compiled_gemm, _ = _compile_block_scaled_gemm(
                 _CUTE_DSL_MM_MXFP8_SM107_KERNEL_CACHE,
-                (mma_tiler_mn, cluster_shape_mn, swap_ab, mma_inst_shape_m, out_dtype),
+                _mm_mxfp8_sm107_cache_key(
+                    mma_tiler_mn, cluster_shape_mn, swap_ab, mma_inst_shape_m, out_dtype
+                ),
                 lambda: Sm107Kernel(
                     sf_vec_size,
                     (mma_inst_shape_m, mma_tiler_mn[1], _SM107_MXFP8_MMA_INST_SHAPE_K),
@@ -8492,6 +9321,10 @@ def _cute_dsl_gemm_mxfp8_sm107_runner(out_dtype: torch.dtype):
                 sf_n=sf_n,
                 sf_k=sf_k,
                 batch_size=1,
+                cache_module_name="mm_mxfp8_sm107",
+                device_index=get_device_index(a.device),
+                disk_kernel_name_fn=_mxfp8_sm107_kernel_disk_name,
+                cache_key_files_fn=_blockscaled_mxfp8_sm107_cache_key_files,
             )
 
             launch_out = (
@@ -8853,7 +9686,8 @@ def _cute_dsl_mxfp8_runners(
     from ..cute_dsl.availability import is_cute_dsl_experimental_available
 
     # Older DSLs lack cutlass.experimental; only the block-scaled runner remains.
-    if not is_cute_dsl_experimental_available():
+    # Under an SM budget too: warp split-K launches one block per output tile.
+    if not is_cute_dsl_experimental_available() or get_sm_budget() is not None:
         return [_cute_dsl_gemm_mxfp8_runner(sm_major, sm_minor, enable_pdl, out_dtype)]
     warp = _cute_dsl_warp_splitk_mxfp8_gemm_runner(enable_pdl)
     # One autotune call profiles every M bucket with these runners, so whether the
@@ -8891,7 +9725,8 @@ def _cute_dsl_mxfp8_runners_sm107(
     m, k = a.shape
     n = b.shape[1]
     warp = None
-    if is_cute_dsl_experimental_available():
+    # Warp split-K launches one block per output tile, so it cannot honour an SM budget.
+    if is_cute_dsl_experimental_available() and get_sm_budget() is None:
         warp = _cute_dsl_warp_splitk_mxfp8_gemm_runner(enable_pdl=True)
         # The runner set must not depend on M; the warp runner gates M per tactic.
         if not warp.supports_inputs(inputs, check_m=False):
@@ -8947,12 +9782,14 @@ def _cudnn_mm_mxfp8_runner():
             a, b, _, _, _, out, _ = inputs
             return (a.dtype, b.dtype, out.dtype)
 
-        def _get_override_graph(self, a, b, out, tactic=-1):
+        def _get_override_graph(self, a, b, out, tactic=-1, shared=False):
             # a is [m, k], b is [k, n] (2D mm promoted to batch-size-1 bmm).
             actual_m = a.shape[0]
             k = a.shape[1]
             n = b.shape[1]
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _cudnn_override_cache_m(self._tuning_config, actual_m, shared)
+            if shared:
+                tactic = 0
             return _get_cudnn_override_graph(
                 build_cudnn_gemm_mxfp8_graph_override_shape,
                 tactic,
@@ -8975,7 +9812,7 @@ def _cudnn_mm_mxfp8_runner():
             a, b, _, _, _, out, _ = inputs
             try:
                 if self._use_override_shape:
-                    graph = self._get_override_graph(a, b, out, tactic=0)
+                    graph = self._get_override_graph(a, b, out, shared=True)
                 else:
                     a3 = a.unsqueeze(0)
                     b3 = b.unsqueeze(0)
@@ -9009,7 +9846,13 @@ def _cudnn_mm_mxfp8_runner():
             # output view land in the user-provided 2D ``out`` tensor.
             try:
                 if self._use_override_shape:
-                    graph = self._get_override_graph(a, b, out, tactic=tactic)
+                    graph = self._get_override_graph(
+                        a,
+                        b,
+                        out,
+                        tactic=tactic,
+                        shared=_times_on_shared_cudnn_graph(tactic),
+                    )
                     execute_cudnn_gemm_mxfp8_graph_override_shape(
                         graph=graph,
                         a=a.unsqueeze(0),
@@ -9327,6 +10170,10 @@ def mm_mxfp8(
           ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read at call time)
           disables the kernel: ``"auto"`` keeps the stock path, explicit
           ``backend="specialized"`` raises.
+          The kernel is launched as a programmatic-dependent-launch kernel,
+          like the CuTe-DSL kernels;
+          ``FLASHINFER_MXFP8_SMALLM_SM107_PDL_DISABLE=1`` (read at call time)
+          restores the plain launch.
         - The ``"cake"`` backend runs the generated sm_107a MXFP8 decode programs
           (``flashinfer.gemm.cake_mxfp8_decode_gemm``): float16 output only,
           ``a`` contiguous ``(m, k)``, ``b`` the transpose of a contiguous
@@ -9379,11 +10226,11 @@ def mm_mxfp8(
         backends (requires ``backend="auto"``, the 128x4 swizzled scale layout
         and bf16 / fp16 output): a row of the output is bit-identical whatever
         the number of rows, the row's position in the batch or the
-        configuration chosen, and the result is deterministic. Under autotuning
-        the class's top configurations for the shape are profiled; all of them
-        compute the same bits. ``b`` must be the transpose of a row-major
-        ``(n, k)`` weight (the block-scaled instruction takes K-major operands
-        only). The class is the architecture's (the SM107 instruction folds 64
+        configuration chosen, and the result is deterministic. cuDNN selects the
+        batch-invariant plan directly, including inside FlashInfer autotuning. ``b`` must be
+        the transpose of a row-major ``(n, k)`` weight (the block-scaled
+        instruction takes K-major operands only). The class is the architecture's
+        (the SM107 instruction folds 64
         elements per step, the SM100 / SM103 one 32), so the specification is
         ``flashinfer.batch_invariant.fingerprint("mm_mxfp8", N=, K=, out_dtype=,
         arch=)``. Unsupported inputs raise
@@ -9540,9 +10387,16 @@ def mm_mxfp8(
     }
 
     runners: List[TunableRunner] = []
-    for cur_backend in backends:
-        built = backend_to_runner_factory[cur_backend]()
-        runners.extend(built if isinstance(built, list) else [built])
+    if major == 8:  # SM8x has no FP8 MMA: every backend runs the SM8x dense GEMM
+        from .fp8_gemm_sm8x import sm8x_mxfp8_runner
+
+        runners.append(
+            sm8x_mxfp8_runner(a.device, list(backends) == ["trtllm"], use_8x4_sf_layout)
+        )
+    else:
+        for cur_backend in backends:
+            built = backend_to_runner_factory[cur_backend]()
+            runners.extend(built if isinstance(built, list) else [built])
 
     tuner = AutoTuner.get()
 
@@ -9593,6 +10447,12 @@ def _cudnn_gemm_fp4(
     tactic=-1,
 ):
     _check_cudnn_availability()
+
+    if out is not None and not out.is_contiguous():
+        raise ValueError(
+            "mm_fp4 with backend='cudnn' requires contiguous out when cuDNN < 9.23.1 "
+            "or when falling back to default tactic=-1."
+        )
 
     # the fp4 cudnn graph will be shared for both mm and bmm, so
     # here we need to get the 3d shape and stride including the
@@ -9649,19 +10509,15 @@ def _cudnn_gemm_fp4_runner(tuning_config):
     Why this matters:
         cuDNN's override-shape feature builds one graph keyed by
         ``cache_m`` and reuses it for any runtime M (the real shape is
-        passed through ``override_shapes`` at execute time).  The
-        AutoTuner stores per-bucket tactics keyed by
-        ``map_to_tuning_buckets(M)``.  If the runner's ``cache_m``
-        function and the autotuner's ``map_to_tuning_buckets`` disagree,
-        a tactic profiled on graph ``cache_m=A`` is silently applied
-        to graph ``cache_m=B`` at runtime -- the plan index has
-        different meaning in the two graphs.  Sharing the mapper keeps
-        both keyed by the exact same value.
+        passed through ``override_shapes`` at execute time).  Serving
+        builds the tuned (engine, knobs) tactic at ``cache_m =
+        map_to_tuning_buckets(M)``, the bucket the AutoTuner stored it
+        under, so the two must share one mapper.  Tuning itself times
+        tactics on a single shared graph (``_cudnn_override_cache_m``).
 
         The mapper need NOT satisfy ``mapper(M) >= M`` -- cuDNN
         override-shape accepts arbitrary ``cache_m`` and ``actual_m``
-        in any order.  We only require that profile-time and
-        runtime-time produce the same ``cache_m`` for the same input.
+        in any order.
     """
 
     class CudnnFp4GemmRunner(TunableRunner):
@@ -9671,7 +10527,7 @@ def _cudnn_gemm_fp4_runner(tuning_config):
             self._use_override_shape = _is_cudnn_override_shape_available()
 
         def _get_override_graph(
-            self, a, b, alpha, out_dtype, block_size, use_nvfp4, tactic=-1
+            self, a, b, alpha, out_dtype, block_size, use_nvfp4, tactic=-1, shared=False
         ):
             real_a_shape, _ = _get_real_fp4_shape_from_packed_uint8(a)
             real_b_shape, _ = _get_real_fp4_shape_from_packed_uint8(b)
@@ -9681,16 +10537,9 @@ def _cudnn_gemm_fp4_runner(tuning_config):
             k = real_a_shape[2]
             n = real_b_shape[2]
 
-            # cache_m must match the AutoTuner cache key so the runtime
-            # graph is the SAME graph the autotuner profiled tactics on.
-            # ``_effective_cache_m`` resolves the *currently effective*
-            # ``map_to_tuning_buckets`` (with any
-            # ``autotune(tuning_buckets=..., round_up=...)`` override
-            # applied).  Sharing the mapper keeps cache_m and the tactic
-            # cache key in lockstep -- otherwise a tactic profiled on
-            # graph ``cache_m=A`` is silently applied to graph ``cache_m=B``
-            # at runtime, which has a different plan-index meaning.
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _cudnn_override_cache_m(self._tuning_config, actual_m, shared)
+            if shared:
+                tactic = 0
 
             graph = _get_cudnn_override_graph(
                 build_cudnn_gemm_fp4_graph_override_shape,
@@ -9735,7 +10584,7 @@ def _cudnn_gemm_fp4_runner(tuning_config):
 
             if self._use_override_shape:
                 graph = self._get_override_graph(
-                    a, b, alpha, out_dtype, block_size, use_nvfp4, tactic=0
+                    a, b, alpha, out_dtype, block_size, use_nvfp4, shared=True
                 )
             else:
                 real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(a)
@@ -9794,7 +10643,14 @@ def _cudnn_gemm_fp4_runner(tuning_config):
             try:
                 if self._use_override_shape:
                     graph = self._get_override_graph(
-                        a, b, alpha, out_dtype, block_size, use_nvfp4, tactic=tactic
+                        a,
+                        b,
+                        alpha,
+                        out_dtype,
+                        block_size,
+                        use_nvfp4,
+                        tactic=tactic,
+                        shared=_times_on_shared_cudnn_graph(tactic),
                     )
 
                     execute_cudnn_gemm_fp4_graph_override_shape(
@@ -9857,6 +10713,11 @@ def _cudnn_gemm_fp4_runner(tuning_config):
     return CudnnFp4GemmRunner()
 
 
+_FP4_PACKED_DTYPES = frozenset({torch.uint8, get_native_fp4_dtype()})
+_FP4_SCALE_DTYPES = frozenset({torch.float8_e4m3fn, torch.uint8})
+_MM_FP4_OUT_DTYPES = (torch.bfloat16, torch.float16)
+
+
 def _check_mm_fp4_problem_size(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -9878,33 +10739,30 @@ def _check_mm_fp4_problem_size(
     ## pre-check the input tensor, block scale tensor and alpha tensor
     if a.ndim != 2 or b.ndim != 2:
         raise ValueError(f"mm_fp4 accepts 2d tensors, got {a.shape} and {b.shape}")
-    if a.shape[1] != b.shape[0]:
+    if a.size(1) != b.size(0):
         raise ValueError(
             f"K dimension mismatch in mm_fp4. got a.shape[1] = {a.shape[1]}, b.shape[0] = {b.shape[0]}"
         )
-    if a.dtype not in {torch.uint8, get_native_fp4_dtype()} or b.dtype not in {
-        torch.uint8,
-        get_native_fp4_dtype(),
-    }:
+    if a.dtype not in _FP4_PACKED_DTYPES or b.dtype not in _FP4_PACKED_DTYPES:
         raise ValueError(
             f"a and b must have float4_e2m1fn_x2 packed into uint8. "
             f"Got {a.dtype} and {b.dtype}."
         )
-    if a_descale.dtype not in {
-        torch.float8_e4m3fn,
-        torch.uint8,
-    } or b_descale.dtype not in {torch.float8_e4m3fn, torch.uint8}:
+    if (
+        a_descale.dtype not in _FP4_SCALE_DTYPES
+        or b_descale.dtype not in _FP4_SCALE_DTYPES
+    ):
         raise ValueError(
             f"a_descale and b_descale must have float8_e4m3fnx2 packed into uint8. "
             f"Got {a_descale.dtype} and {b_descale.dtype}."
         )
     if alpha is not None and alpha.dtype != torch.float:
         raise ValueError(f"alpha must be a float tensor, got {alpha.dtype}")
-    if alpha is not None and alpha.numel() != 1:
-        if alpha.numel() != a.shape[0]:
+    if alpha is not None and (alpha_numel := alpha.numel()) != 1:
+        if alpha_numel != a.size(0):
             raise ValueError(
                 "alpha must be a scalar, or one scale per row of a for the "
-                f"per-token path. Got {alpha.numel()} for m={a.shape[0]}."
+                f"per-token path. Got {alpha_numel} for m={a.shape[0]}."
             )
         if backend not in ("auto", "cute-dsl", "cake"):
             raise ValueError(
@@ -9912,7 +10770,7 @@ def _check_mm_fp4_problem_size(
                 f"backends (SM100/SM103), got backend={backend!r}."
             )
 
-    if out_dtype not in (torch.bfloat16, torch.float16):
+    if out_dtype not in _MM_FP4_OUT_DTYPES:
         raise ValueError(
             f"Unsupported output dtype: {out_dtype}. "
             f"Only torch.bfloat16 and torch.float16 are supported for FP4 GEMM operations."
@@ -9957,8 +10815,8 @@ def _fp4_short_scale_message(
 
 
 # The scale checks run on every mm_fp4 call, once per backend asked in auto mode.
-# On the passing path this one reads only the element size, storage size and
-# storage offset (the transposed-copy check reads strides); messages are built
+# On the passing path this one reads only the element count and size, storage
+# size and offset (the transposed-copy check reads strides); messages are built
 # on failure.
 def _fp4_short_scale_check(
     a: torch.Tensor,
@@ -9977,7 +10835,9 @@ def _fp4_short_scale_check(
         ("b_descale", b_descale, sf_n),
     ):
         size = t.element_size()
-        have = t.untyped_storage().nbytes() - t.storage_offset() * size
+        have = (
+            t.untyped_storage().nbytes() - t.storage_offset() * size if t.numel() else 0
+        )
         need = rows * sf_k * size
         if have < need:
             problems = problems or []
@@ -9987,6 +10847,19 @@ def _fp4_short_scale_check(
                 )
             )
     return " ".join(problems) if problems else None
+
+
+def _fp4_scale_matrix(t: torch.Tensor) -> torch.Tensor:
+    # The 2-D matrix a scale tensor of another rank holds once its size-1
+    # dimensions are dropped, such as a (1, r, c) or an (r, 1, c) tensor; the
+    # tensor itself otherwise. Layout dims are at least 4, so squeeze() never
+    # drops one of them. A backend that reads the bytes at the data pointer
+    # reads such a tensor as it reads that matrix.
+    if t.dim() != 2:
+        matrix = t.squeeze()
+        if matrix.dim() == 2:
+            return matrix
+    return t
 
 
 def _fp4_transposed_copy(t: torch.Tensor, rows: int, cols: int) -> bool:
@@ -10038,20 +10911,23 @@ def _fp4_scale_byte_order_problem(
 ) -> Optional[str]:
     """Describe a 128x4 block-scale tensor that is a transposed copy of the quantizer output.
 
-    The CUTLASS, b12x and TRT-LLM backends, and CuTe DSL on SM100 (its SM12x path
-    checks shape and stride itself), read the scale tensors' bytes from the data
-    pointer in the order fp4 quantization writes them; shape and strides do not
-    change what they read. So any tensor over the quantizer's bytes gives the
-    documented result: A's scales as returned, the transpose of B's, a view of
-    either, or a reshape to another shape. A copy that holds the same values in a
-    different byte order gives a wrong result. Shape and strides identify two such
-    copies of an ``(r, c)`` quantizer output when ``r != c``: a contiguous ``(c,
-    r)`` tensor (a contiguous copy of the transpose) and an ``(r, c)`` tensor with
-    transposed strides (that copy transposed back). The quantizer output reshaped to
+    The CUTLASS, b12x and TRT-LLM backends, and CuTe DSL on SM100, read the scale
+    tensors' bytes from the data pointer in the order fp4 quantization writes
+    them. The SM12x CuTe DSL path checks shape and stride itself. For the others,
+    shape and strides do not change what they read. So any tensor over the
+    quantizer's bytes gives the documented result: A's scales as returned, the
+    transpose of B's, a view of either, or a reshape to another shape. A copy
+    that holds the same values in a different byte order gives a wrong result.
+    Shape and strides identify two such copies of an ``(r, c)`` quantizer output
+    when ``r != c``. One is a contiguous ``(c, r)`` tensor, a contiguous copy of
+    the transpose. The other is an ``(r, c)`` tensor with transposed strides,
+    that copy transposed back. The quantizer output reshaped to
     ``(c, r)`` looks the same as the first copy and is rejected too. This check
-    looks only at 2-D shapes and strides; other layouts, 3-D tensors included,
-    are left to the backend. A's scales are checked only when ``a_is_128x4``;
-    TRT-LLM can take them in its 8x4 layout.
+    looks only at 2-D shapes and strides. A tensor of another rank whose other
+    dimensions have size 1, such as a batch of one, is checked as the 2-D matrix
+    it holds; other layouts are left to the backend. A's scales
+    are checked only when ``a_is_128x4``; TRT-LLM can take them in its 8x4
+    layout.
 
     The storage check ``_fp4_short_scale_check`` runs first. It rejects a scale
     tensor with fewer bytes behind its data pointer than the backend reads,
@@ -10079,15 +10955,17 @@ def _fp4_scale_byte_order_problem(
     )
     if short is not None:
         return short
+    a_matrix = _fp4_scale_matrix(a_descale)
+    b_matrix = _fp4_scale_matrix(b_descale)
     problems = []
-    if a_is_128x4 and _fp4_transposed_copy(a_descale, sf_m, sf_k):
+    if a_is_128x4 and _fp4_transposed_copy(a_matrix, sf_m, sf_k):
         problems.append(
             "a_descale must hold the block scales in the order fp4 quantization of A "
             "writes them; pass them as returned. Got shape "
             f"{tuple(a_descale.shape)} with stride {tuple(a_descale.stride())}, the "
             "layout a transposed copy of the scales has."
         )
-    if _fp4_transposed_copy(b_descale, sf_n, sf_k):
+    if _fp4_transposed_copy(b_matrix, sf_n, sf_k):
         problems.append(
             "b_descale must hold the block scales in the order fp4 quantization of B "
             "writes them; pass the transpose of the (n, k // block_size) quantizer "
@@ -10098,7 +10976,7 @@ def _fp4_scale_byte_order_problem(
     return " ".join(problems) if problems else None
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _cudnn_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -10126,6 +11004,19 @@ def _cudnn_gemm_fp4_requirement(
     """
     if use_8x4_sf_layout:
         raise ValueError("Only TRTLLM FP4 GEMM supports 8x4 scale factor layout.")
+    if get_compute_capability(a.device)[0] == 8:  # SM8x runs its dense GEMM, not cuDNN
+        return True
+
+    if (
+        out is not None
+        and not out.is_contiguous()
+        and not _is_cudnn_override_shape_available()
+    ):
+        if backend == "cudnn":
+            raise ValueError(
+                "mm_fp4 with backend='cudnn' requires contiguous out when cuDNN < 9.23.1."
+            )
+        return False
 
     if not _cudnn_available_or_raise_for_backend(backend):
         return False
@@ -10148,9 +11039,10 @@ def _cudnn_gemm_fp4_requirement(
 
     # cuDNN reads the scale bytes at the data pointer as a 128x4 layout. A linear
     # 2-D array or a short 3-D tensor holds fewer bytes than that, so cuDNN reads
-    # past its end and gives wrong values with no error. cuDNN's 2-D shape check
-    # below cannot catch the 3-D case. The storage check _fp4_short_scale_problem
-    # runs before that shape check and catches the short 3-D tensor. It also
+    # past its end and gives wrong values with no error. The shape check below
+    # looks only at 2-D tensors and 3-D tensors with a batch of one. The storage
+    # check _fp4_short_scale_problem runs before it and catches a short tensor of
+    # any rank. It also
     # catches linear scales whose buffer holds fewer bytes than the 128x4
     # block-scale layout reads. At k = 512 a row holds 512 / 16 = 32 one-byte
     # scales. At m = 120 nvfp4_quantize's linear scales hold 120 x 32 = 3840
@@ -10170,21 +11062,33 @@ def _cudnn_gemm_fp4_requirement(
     # the transposed view of the quantizer's (n, k // block_size) output. The
     # untransposed B tensor (wrong shape) and a re-laid-out copy of either
     # (right shape, wrong byte order) are not rejected by cuDNN and give wrong
-    # results or fault the device. Each 2-D scale tensor is checked on its own.
+    # results or fault the device. Each 2-D scale tensor is checked on its own,
+    # and a 3-D tensor with a batch of one as its 2-D matrix: cuDNN builds the
+    # same descriptor for both.
     if a.dim() == 2:
         m, k, n = a.shape[0], a.shape[1] * 2, b.shape[1]
         sf_m, sf_n, sf_k = _calculate_block_scale_dims(m, n, k, block_size)
-        a_bad_shape = a_descale.dim() == 2 and tuple(a_descale.shape) != (sf_m, sf_k)
-        a_bad_order = (
-            a_descale.dim() == 2
-            and not a_bad_shape
-            and tuple(a_descale.stride()) != (sf_k, 1)
+        a_matrix = (
+            a_descale[0]
+            if a_descale.dim() == 3 and a_descale.shape[0] == 1
+            else a_descale
         )
-        b_bad_shape = b_descale.dim() == 2 and tuple(b_descale.shape) != (sf_k, sf_n)
+        b_matrix = (
+            b_descale[0]
+            if b_descale.dim() == 3 and b_descale.shape[0] == 1
+            else b_descale
+        )
+        a_bad_shape = a_matrix.dim() == 2 and tuple(a_matrix.shape) != (sf_m, sf_k)
+        a_bad_order = (
+            a_matrix.dim() == 2
+            and not a_bad_shape
+            and tuple(a_matrix.stride()) != (sf_k, 1)
+        )
+        b_bad_shape = b_matrix.dim() == 2 and tuple(b_matrix.shape) != (sf_k, sf_n)
         b_bad_order = (
-            b_descale.dim() == 2
+            b_matrix.dim() == 2
             and not b_bad_shape
-            and tuple(b_descale.stride()) != (1, sf_k)
+            and tuple(b_matrix.stride()) != (1, sf_k)
         )
         if a_bad_shape or a_bad_order or b_bad_shape or b_bad_order:
             if backend != "cudnn":
@@ -10204,7 +11108,7 @@ def _cudnn_gemm_fp4_requirement(
                     "cuDNN FP4 GEMM reads a_descale in the byte order that fp4 "
                     "quantization of A writes, so a_descale must be those scales "
                     f"as returned, with stride {(sf_k, 1)}; got stride "
-                    f"{tuple(a_descale.stride())}. Pass the quantized scales "
+                    f"{tuple(a_matrix.stride())}. Pass the quantized scales "
                     "unchanged, not a re-laid-out copy."
                 )
             if b_bad_order:
@@ -10212,7 +11116,7 @@ def _cudnn_gemm_fp4_requirement(
                     "cuDNN FP4 GEMM reads b_descale in the byte order that fp4 "
                     "quantization of B (n, k) writes, so b_descale must be the "
                     f"transposed view of those scales, with stride {(1, sf_k)}; got "
-                    f"stride {tuple(b_descale.stride())}. Pass the transpose of the "
+                    f"stride {tuple(b_matrix.stride())}. Pass the transpose of the "
                     "quantizer output as a view (that output's .T)."
                 )
             raise ValueError(" ".join(problems))
@@ -10220,7 +11124,7 @@ def _cudnn_gemm_fp4_requirement(
     return True
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _trtllm_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -10259,7 +11163,7 @@ def _trtllm_gemm_fp4_requirement(
     return True
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _cutlass_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -10336,6 +11240,15 @@ def _cutlass_gemm_fp4_requirement(
         raise ValueError(
             "The CUTLASS FP4 GEMM backend requires a contiguous output tensor."
         )
+    # The binding refuses a strided a or b (b.T) on every arch. Report it here so
+    # backend="auto" moves on to a backend that serves the view.
+    if not _is_contiguous_a_column_major_b(a, b):
+        if backend != "cutlass":
+            return False
+        raise ValueError(
+            "The CUTLASS FP4 GEMM backend requires a contiguous (M, K) tensor "
+            "and a column-major (K, N) tensor."
+        )
     problem = _fp4_scale_byte_order_problem(a, b, a_descale, b_descale, block_size)
     if problem is not None:
         if backend != "cutlass":
@@ -10344,7 +11257,7 @@ def _cutlass_gemm_fp4_requirement(
     return True
 
 
-@supported_compute_capability([100, 103, 107, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 120, 121])
 def _cute_dsl_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -10360,7 +11273,8 @@ def _cute_dsl_gemm_fp4_requirement(
     enable_pdl: bool = True,  # unused
     batch_invariant: bool = False,  # unused
 ):
-    if _match_sm_version(a.device, ["120", "121"]):
+    major, minor = get_compute_capability(a.device)
+    if major * 10 + minor in (120, 121):
         if backend == "auto":
             return False
         from .kernels.sm12x_cute.runner import check_requirement
@@ -10390,8 +11304,17 @@ def _cute_dsl_gemm_fp4_requirement(
         if backend != "cute-dsl":
             return False
         raise ValueError(f"CuTe-DSL FP4 GEMM requires N % 8 == 0, got n={b.shape[1]}")
+    # The kernels read a and b through their base pointers as a compact (m, k)
+    # matrix and a compact column-major (k, n) matrix, so a strided view would
+    # be read as the wrong elements.
+    if not _is_contiguous_a_column_major_b(a, b):
+        if backend != "cute-dsl":
+            return False
+        raise ValueError(
+            "CuTe-DSL FP4 GEMM requires a contiguous (M, K) tensor and a "
+            "column-major (K, N) tensor."
+        )
     if _is_per_token_alpha(alpha):
-        major, minor = get_compute_capability(a.device)
         if major * 10 + minor not in _CUTE_DSL_PER_TOKEN_ALPHA_CCS:
             if backend != "cute-dsl":
                 return False
@@ -10405,11 +11328,12 @@ def _cute_dsl_gemm_fp4_requirement(
             return False
         raise ValueError(f"CuTe-DSL FP4 GEMM: {problem}")
     _check_cute_dsl_availability()
-    _check_cute_dsl_arch(a.device)
+    if major != 8:  # SM8x generates no CuTe-DSL code
+        _check_cute_dsl_arch(a.device)
     return True
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _cutedsl_low_latency_gemm_fp4_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -10499,6 +11423,69 @@ def _b12x_gemm_fp4_requirement(
 
 # Keyed by device, dtypes, launch options, and tactic.
 _CUTEDSL_LOW_LATENCY_BLOCK_SCALED_KERNEL_CACHE: dict[tuple, Callable] = {}
+
+# Default autotune candidate count of the cutedsl_low_latency runner; 0 profiles
+# every enumerated tactic.
+_CUTEDSL_LOW_LATENCY_DEFAULT_MAX_TACTICS = 16
+# Pipeline depths the shortlist keeps, in priority order. The winner is decided
+# by split_k; at the default CTA-K, depths 4-12 time within a few percent.
+_CUTEDSL_LOW_LATENCY_SHORTLIST_STAGES = (4, 8, 6, 12)
+
+
+def _cutedsl_low_latency_max_tactics() -> int:
+    """``FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS``; 0 is full search."""
+    budget = int(
+        os.environ.get(
+            "FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS",
+            str(_CUTEDSL_LOW_LATENCY_DEFAULT_MAX_TACTICS),
+        )
+    )
+    if budget < 0:
+        raise ValueError("cutedsl_low_latency tactic budget must be nonnegative")
+    return budget
+
+
+def _cutedsl_low_latency_shortlist(
+    tactics: list[tuple[int, int, int, int]], budget: int
+) -> list[tuple[int, int, int, int]]:
+    """At most ``budget`` of ``tactics``: the untuned default (``tactics[0]``),
+    then every split_k at the default's CTA-K for each depth in
+    ``_CUTEDSL_LOW_LATENCY_SHORTLIST_STAGES``.
+
+    A list within the budget is returned as is, so a caller that narrows
+    ``autotune_tactics`` (e.g. to one pinned tactic) keeps its list.
+    """
+    if budget == 0 or len(tactics) <= budget:
+        return tactics
+    default = tactics[0]
+    rank = {stages: i for i, stages in enumerate(_CUTEDSL_LOW_LATENCY_SHORTLIST_STAGES)}
+    kept = sorted(
+        (t for t in tactics if t[0] == default[0] and t[1] in rank and t != default),
+        key=lambda t: (rank[t[1]], t[3]),
+    )
+    return [default, *kept][:budget]
+
+
+# These kernels run a few microseconds, so single-launch samples tie at timer
+# resolution and the first of the tied tactics wins. As mm_mxfp8 does, time a
+# chain of 16 cold-L2 launches, each on its own lane of the weights and scales.
+def _cutedsl_low_latency_chain_timing(
+    config: TuningConfig, b_index: int, b_descale_index: int
+) -> TuningConfig:
+    return replace(
+        config,
+        use_cuda_graph=True,
+        use_cold_l2_graph_replay=True,
+        use_cold_l2_cache=True,
+        cold_chain_launches=16,
+        profile_arena_input_indices=(b_index, b_descale_index),
+    )
+
+
+# mm_fp8 and the blockscaled TGV path pass (b, a, b_descale, ...).
+_CUTEDSL_LOW_LATENCY_TUNING_CONFIG = _cutedsl_low_latency_chain_timing(
+    TuningConfig(), 0, 2
+)
 
 
 @functools.lru_cache(maxsize=64)
@@ -10623,12 +11610,30 @@ def _cutedsl_low_latency_blockscaled_gemm_runner(
                 bias_tensor is not None,
             )
 
+        def get_tactic_cache_key(self, inputs: List[torch.Tensor]) -> tuple:
+            # The budget trims get_valid_tactics() without changing the runner's
+            # identity; a winner tuned under one budget must not serve another.
+            budget = _cutedsl_low_latency_max_tactics()
+            if budget == 0:
+                return ("max_tactics", 0)
+            return (
+                "max_tactics",
+                budget,
+                "stages",
+                _CUTEDSL_LOW_LATENCY_SHORTLIST_STAGES,
+            )
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],
             profile: OptimizationProfile,
         ) -> list[tuple[int, int, int, int]]:
-            return valid_tactics(*prepare_inputs(inputs))
+            # forward() still accepts every enumerated tactic and keeps its
+            # untuned default; only the profiled candidates are trimmed.
+            return _cutedsl_low_latency_shortlist(
+                valid_tactics(*prepare_inputs(inputs)),
+                _cutedsl_low_latency_max_tactics(),
+            )
 
         def forward(
             self,
@@ -10772,18 +11777,38 @@ def _cutedsl_low_latency_blockscaled_gemm_runner(
                     use_scale=scale_tensor is not None,
                     use_bias=bias_tensor is not None,
                 )
-                compiled_gemm = cute.compile(
-                    gemm,
-                    fake_a_ptr,
-                    fake_sfa_ptr,
-                    fake_b_ptr,
-                    fake_sfb_ptr,
-                    fake_c_ptr,
-                    fake_scale_ptr,
-                    fake_bias_ptr,
-                    dummy_mnkl,
-                    make_fake_stream(),
-                )
+                from ..gdn_kernels.cute_dsl_cache_naming import make_kernel_name
+                from ..jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+                from .kernels.cute_dsl import low_latency_blockscaled_gemm
+
+                # The on-disk name is the rest of cache_key: its device
+                # (cache_key[0]) only selects the compile target, which the
+                # module directory keys. The bias pointer's alignment is its
+                # element size, which c_cutlass_dtype determines. Persisted as
+                # a plain object file (no TVM-FFI): the kernel is launched
+                # with CuTe pointers, which the reloaded function accepts.
+                with torch.cuda.device(a.device):
+                    compiled_gemm = build_and_load_cute_dsl_kernel(
+                        "gemm_low_latency_blockscaled",
+                        make_kernel_name("gemm", *cache_key[1:]),
+                        lambda: cute.compile(
+                            gemm,
+                            fake_a_ptr,
+                            fake_sfa_ptr,
+                            fake_b_ptr,
+                            fake_sfb_ptr,
+                            fake_c_ptr,
+                            fake_scale_ptr,
+                            fake_bias_ptr,
+                            dummy_mnkl,
+                            make_fake_stream(),
+                        ),
+                        extra_key_files=(
+                            low_latency_blockscaled_gemm.__file__,
+                            __file__,
+                        ),
+                        enable_tvm_ffi=False,
+                    )
                 _CUTEDSL_LOW_LATENCY_BLOCK_SCALED_KERNEL_CACHE[cache_key] = (
                     compiled_gemm
                 )
@@ -10815,9 +11840,6 @@ def _cutedsl_low_latency_blockscaled_gemm_runner(
 #            kernel_type, use_tma_store, enable_pdl, out_dtype).
 _CUTE_DSL_MM_FP4_KERNEL_CACHE: dict[tuple, tuple] = {}
 
-# kernel_type of the low-M cluster split-K tactics of mm_fp4(backend="cute-dsl");
-# their use_tma_store slot carries the K-slice count (2 or 4).
-_SM100_SPLITK_KERNEL_TYPE = "sm100sk"
 # Deep-K persistent tactic: 8 MMA K instructions per stage (K tile 512 for FP4)
 # instead of 4, so every TMA row fetch is 256 B. Carried in the use_tma_store
 # slot of an "sm100" tactic. Wins for narrow (<= 32) token tiles once the
@@ -10985,6 +12007,9 @@ def _cute_dsl_gemm_fp4_runner(
             - use_tma_store: None for sm100, True/False for sm103
         """
 
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            return sm_budget_cache_key()
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],
@@ -11046,6 +12071,8 @@ def _cute_dsl_gemm_fp4_runner(
                     ):
                         continue
                     for sk_tile in _SplitKKernel.mma_tilers_for_m(m):
+                        if not _split_k_fits_sm_budget(m, n, sk_tile, split_k_slices):
+                            continue
                         valid_tactics.append(
                             (
                                 sk_tile,
@@ -11273,30 +12300,31 @@ def _cute_dsl_gemm_fp4_runner(
             # decode lives.
             # trtllm_fp4_block_scale_moe, which this path does not touch.
             def untuned_tactic():
-                if sm_version == 107 and Sm107Kernel is not None:
-                    sm_count = get_device_sm_count(a.device)
-                    # Take the SM100 split-K kernel's picks: low-M, large-weight shapes
-                    # otherwise leave most SMs idle.
-                    split_k = (
-                        _select_sm100_mm_fp4_splitk_tactic(
-                            m, n, real_k, sm_count, out.is_contiguous(), sm_minor
-                        )
-                        if use_nvfp4
-                        else None
-                    )
-                    if split_k is not None and split_k[4] == _SM100_SPLITK_KERNEL_TYPE:
-                        return split_k
-                    return _select_sm107_mm_fp4_cute_dsl_tactic(
-                        m, n, real_k, sm_count, sf_vec_size
-                    )
                 sm_count = get_device_sm_count(a.device)
-                return (
+                low_m = (
                     _select_sm100_mm_fp4_splitk_tactic(
                         m, n, real_k, sm_count, out.is_contiguous(), sm_minor
                     )
                     if use_nvfp4
                     else None
-                ) or _select_sm100_mm_fp4_cute_dsl_tactic(
+                )
+                # A split-K grid cannot shrink, so drop the pick if it overflows
+                # the SM budget; the persistent kernels below honour it.
+                if (
+                    low_m is not None
+                    and low_m[4] == _SM100_SPLITK_KERNEL_TYPE
+                    and not _split_k_fits_sm_budget(m, n, low_m[0], low_m[5])
+                ):
+                    low_m = None
+                if sm_version == 107 and Sm107Kernel is not None:
+                    # Take the SM100 split-K kernel's picks: low-M, large-weight shapes
+                    # otherwise leave most SMs idle.
+                    if low_m is not None and low_m[4] == _SM100_SPLITK_KERNEL_TYPE:
+                        return low_m
+                    return _select_sm107_mm_fp4_cute_dsl_tactic(
+                        m, n, real_k, sm_count, sf_vec_size
+                    )
+                return low_m or _select_sm100_mm_fp4_cute_dsl_tactic(
                     m, n, real_k, sm_count, sf_vec_size
                 )
 
@@ -11330,6 +12358,9 @@ def _cute_dsl_gemm_fp4_runner(
                         m, real_k, cutlass.Float4E2M1FN, int(use_tma_store)
                     )
                     or not _SplitKKernel.supports_mma_tiler_for_m(mma_tiler_mn, m)
+                    or not _split_k_fits_sm_budget(
+                        m, n, mma_tiler_mn, int(use_tma_store)
+                    )
                 )
             else:
                 stale = not Sm100BlockScaledPersistentDenseGemmKernel.narrow_tile_ok(
@@ -11385,13 +12416,7 @@ def _cute_dsl_gemm_fp4_runner(
                     or not _SplitKKernel.supports_mma_tiler_for_m(mma_tiler_mn, m)
                 ):
                     raise ValueError(f"Invalid FP4 split-K tactic: {tactic}")
-                make_kernel = lambda: _SplitKKernel(
-                    sf_vec_size,
-                    mma_tiler_mn,
-                    split_k_slices,
-                    enable_pdl,
-                    alpha_mode,
-                )
+                make_kernel = lambda: make_mm_fp4_sm100_kernel(cache_key)
             elif kernel_type == "sm107" and Sm107Kernel is not None:
                 if alpha_mode is not None:
                     raise ValueError(
@@ -11427,22 +12452,13 @@ def _cute_dsl_gemm_fp4_runner(
                     or real_k % _SM100_DEEP_K_TILE != 0
                 ):
                     raise ValueError(f"Invalid FP4 SM100 tactic: {tactic}")
-                deep_k_inst = use_tma_store or 4
-                make_kernel = lambda: Sm100BlockScaledPersistentDenseGemmKernel(
-                    sf_vec_size,
-                    mma_tiler_mn,
-                    cluster_shape_mn,
-                    use_prefetch,
-                    enable_pdl,
-                    alpha_mode,
-                    mma_inst_tile_k=deep_k_inst,
-                    a_l2_evict_first=l2_policy == "a_ef",
-                    b_l2_evict_first=l2_policy == "b_ef",
-                    a_l2_evict_last=l2_policy == "ab_el",
-                    b_l2_evict_last=l2_policy == "ab_el",
-                )
+                make_kernel = lambda: make_mm_fp4_sm100_kernel(cache_key)
 
-            compiled_gemm, _ = _compile_block_scaled_gemm(
+            # SM100 kernels take the occupancy at launch (one object per
+            # tactic for every SKU, shippable in jit-cache); the SM103 / SM107
+            # kernels keep it compile-time.
+            dynamic_occupancy = kernel_type in ("sm100", _SM100_SPLITK_KERNEL_TYPE)
+            compiled_gemm, max_active_clusters = _compile_block_scaled_gemm(
                 _CUTE_DSL_MM_FP4_KERNEL_CACHE,
                 cache_key,
                 make_kernel,
@@ -11460,6 +12476,7 @@ def _cute_dsl_gemm_fp4_runner(
                 cache_module_name="mm_fp4",
                 device_index=get_device_index(a.device),
                 per_token_alpha=alpha_mode,
+                dynamic_max_active_clusters=dynamic_occupancy,
             )
 
             alpha_for_launch = (
@@ -11486,6 +12503,7 @@ def _cute_dsl_gemm_fp4_runner(
                 kernel_a_sf.data_ptr(),
                 kernel_b_sf.data_ptr(),
                 alpha_for_launch,
+                *((max_active_clusters,) if dynamic_occupancy else ()),
             )
             return out
 
@@ -11536,6 +12554,9 @@ def _b12x_gemm_fp4_runner(
         where kernel_type is always "sm120" and use_tma_store=None selects
         the store path from the output row alignment.
         """
+
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            return sm_budget_cache_key()
 
         def get_valid_tactics(
             self,
@@ -11878,6 +12899,10 @@ def _cake_per_token_auto_candidate():
 _MM_FP4_TUNING_CONFIG_8x4 = TuningConfig(
     use_cuda_graph=True,
     use_cold_l2_cache=True,
+    tensor_initializers=(
+        (6, autotuner_initializer_empty),
+        (9, autotuner_initializer_empty),
+    ),
     dynamic_tensor_specs=(
         DynamicTensorSpec(
             (0,),  # a_tensor_index
@@ -11909,6 +12934,10 @@ _MM_FP4_TUNING_CONFIG_8x4 = TuningConfig(
 _MM_FP4_TUNING_CONFIG_128x4 = TuningConfig(
     use_cuda_graph=True,
     use_cold_l2_cache=True,
+    tensor_initializers=(
+        (6, autotuner_initializer_empty),
+        (9, autotuner_initializer_empty),
+    ),
     dynamic_tensor_specs=(
         DynamicTensorSpec(
             (0,),  # a_tensor_index
@@ -12041,6 +13070,56 @@ _BMM_MXFP8_CUTE_DSL_TUNING_CONFIG = TuningConfig(
 )
 
 
+# SM8x only: ``mm_fp4`` imports the runners factory here on its first call.
+_sm8x_mm_fp4_runners: Optional[Callable[..., Any]] = None
+
+
+def _is_capturing_on(device: torch.device) -> bool:
+    """Whether ``device``'s current stream is capturing a CUDA graph (``torch.cuda`` reads the
+    current device's, which a tensor on another device is not on)."""
+    if device.index == torch.cuda.current_device():
+        return torch.cuda.is_current_stream_capturing()
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
+
+
+# bmm_mxfp8(backend="cudnn") inputs: A [b, m, k], B, A_scale, B_scale, out, workspace.
+# The cuDNN graph reads A_scale as [b, pad128(m), pad4(k / 32)] for the profiled M,
+# so A_scale must grow with the M bucket like A and out do.
+_BMM_MXFP8_CUDNN_TUNING_CONFIG = TuningConfig(
+    dynamic_tensor_specs=(
+        DynamicTensorSpec(
+            (0,),  # a_tensor_index
+            (-2,),
+            get_hybrid_num_tokens_buckets,
+            map_to_hybrid_bucket_uncapped,
+        ),
+    ),
+    constraint_specs=(
+        ConstraintSpec(
+            2,  # a_descale_tensor_index
+            0,
+            lambda shapes: (
+                shapes[0][0]
+                * _mxfp8_swizzled_scale_len(
+                    shapes[0][1], shapes[0][2], SfLayout.layout_128x4
+                )
+            ),
+        ),
+        ConstraintSpec(
+            4,  # out_tensor_index
+            -2,
+            lambda shapes: shapes[0][-2],
+        ),
+        ConstraintSpec(
+            5,  # workspace_buffer index: wildcarded out of the cache key, as in
+            0,  # _FP8_GEMM_SM100_TUNING_CONFIG
+            lambda shapes: shapes[5][0],
+        ),
+    ),
+)
+
+
 @backend_requirement(
     {
         "cudnn": _cudnn_gemm_fp4_requirement,
@@ -12055,7 +13134,7 @@ _BMM_MXFP8_CUTE_DSL_TUNING_CONFIG = TuningConfig(
     heuristic_func=_heuristic_func_mm_fp4,  # result stored in mm_fp4.suitable_auto_backends
     bypass=_batch_invariant_requested,
 )
-@flashinfer_api(trace=mm_fp4_trace)
+@flashinfer_api(trace=mm_fp4_trace, pdl_static=("b", "b_descale"))
 def mm_fp4(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -12130,6 +13209,8 @@ def mm_fp4(
 
     out: Optional[torch.Tensor]
         Out tensor, shape (m, n), bf16 or fp16, defaults to ``None``.
+        Must be contiguous for ``backend="cudnn"`` when the cuDNN override-shape
+        path is unavailable (cuDNN < 9.23.1); ``backend="auto"`` then skips cuDNN.
 
     block_size: int
         Block size for FP4 quantization, only 16 and 32 are supported. 16 in case of nvfp4 quantization. 32 in case of mxfp4 quantization.
@@ -12199,9 +13280,8 @@ def mm_fp4(
         128x4 swizzled scale layout, a scalar ``alpha`` and bf16 / fp16
         output): a row of the output is bit-identical whatever the number of
         rows, the row's position in the batch or the configuration chosen, and
-        the result is deterministic. Under autotuning the class is profiled
-        like a backend; any tactic computes the class. The receipt of the
-        specification: ``flashinfer.batch_invariant.fingerprint("mm_fp4", N=,
+        the result is deterministic. cuDNN selects the batch-invariant plan directly.
+        The specification is ``flashinfer.batch_invariant.fingerprint("mm_fp4", N=,
         K=, out_dtype=, use_nvfp4=, arch=)``. Unsupported inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back. See ``flashinfer/batch_invariant/README.md``.
@@ -12213,6 +13293,10 @@ def mm_fp4(
     When cute_dsl backend is used, both a and b should be quantized with 128x4 scale factor layout:
     nvfp4_quantize(..., do_shuffle=False) for NVFP4, or mxfp4_quantize(...) for MXFP4.
     The cutedsl_low_latency backend uses the same 128x4 scale factor layouts.
+    On SM8x every backend runs the SM8x dense GEMM, which sums each k128 in FP32. On SM86 and
+    SM89, for an FP16 output of unshuffled NVFP4 operands with 128x4 scales, the autotuner may
+    instead pick the candidate that sums each k128 in FP16, which loses products below FP16's
+    subnormal range; untuned calls keep FP32.
 
     Returns
     -------
@@ -12267,9 +13351,17 @@ def mm_fp4(
             device=a.device,
             dtype=out_dtype,
         )
+    # An empty batch has nothing to compute, and the kernels cannot be
+    # launched on it (the CuTe-DSL one dies with SIGFPE).
+    if a.shape[0] == 0:
+        return out
 
-    workspace_buffer = _get_stream_cache_buf(
-        "mm_fp4_workspace", DEFAULT_WORKSPACE_SIZE, a.device
+    major, minor = get_compute_capability(a.device)
+    # a capturing SM8x stream takes its scratch from the allocator, not the shared stream cache
+    workspace_buffer = (
+        None
+        if major == 8 and _is_capturing_on(a.device)
+        else _get_stream_cache_buf("mm_fp4_workspace", DEFAULT_WORKSPACE_SIZE, a.device)
     )
 
     # Auto-select the best backend
@@ -12280,7 +13372,6 @@ def mm_fp4(
 
     # At this point, backends contains a supported backend if specified, or all supported backends if backend='auto'.
     # Lazy initialization of runners to avoid overhead of creating a new runner that will not be used
-    major, minor = get_compute_capability(a.device)
 
     # For a per-token alpha the requirement functions and _heuristic_func_mm_fp4
     # have already narrowed the candidates to the CuTe-DSL backend, followed by
@@ -12288,7 +13379,7 @@ def mm_fp4(
     # per-row epilogue would silently apply alpha[0] to every row, so keep a
     # backstop for skip_check=True rather than trust the list.
     per_token_alpha = _is_per_token_alpha(alpha)
-    if per_token_alpha and list(backends) not in (
+    if per_token_alpha and backends not in (
         ["cute-dsl"],
         ["cake"],
         ["cute-dsl", "cake"],
@@ -12297,7 +13388,7 @@ def mm_fp4(
             "per-token alpha is only implemented by the 'cute-dsl' and 'cake' "
             f"backends (SM100/SM103), got backends {list(backends)}."
         )
-    if list(backends) == ["cake"]:
+    if backends == ["cake"]:
         # Experimental generated-program backend: its own host dispatch, no
         # autotuner. Explicit backend="cake" only: "auto" lists cake after
         # cute-dsl, never alone, and tunes it through cake_gemm_fp4_runner.
@@ -12316,29 +13407,43 @@ def mm_fp4(
         tuning_config = _MM_FP4_TUNING_CONFIG_8x4
     else:
         tuning_config = _MM_FP4_TUNING_CONFIG_128x4
+    if list(backends) == ["cutedsl_low_latency"]:
+        tuning_config = _cutedsl_low_latency_chain_timing(tuning_config, 1, 3)
 
-    backend_to_runner_factory = {
-        "cudnn": lambda: _cudnn_gemm_fp4_runner(tuning_config),
-        "trtllm": lambda: get_trtllm_gemm_module().trtllm_fp4_gemm_runner(
-            use_8x4_sf_layout
-        ),
-        "cutlass": lambda: get_cutlass_fp4_gemm_module(
-            major, minor
-        ).cutlass_fp4_gemm_runner(),
-        "cute-dsl": lambda: _cute_dsl_gemm_fp4_runner(
-            major, minor, enable_pdl, out_dtype, use_nvfp4
-        ),
-        "cutedsl_low_latency": lambda: _cutedsl_low_latency_blockscaled_gemm_runner(
-            major * 10 + minor, enable_pdl
-        ),
-        "b12x": lambda: _b12x_gemm_fp4_runner(
-            major, minor, enable_pdl, out_dtype, use_nvfp4
-        ),
-        "cake": lambda: _cake_per_token_auto_candidate().cake_gemm_fp4_runner(
-            use_8x4_sf_layout, enable_pdl
-        ),
-    }
-    runners = [backend_to_runner_factory[cur_backend]() for cur_backend in backends]
+    if major == 8:  # every backend runs the SM8x dense GEMM
+        global _sm8x_mm_fp4_runners
+        if _sm8x_mm_fp4_runners is None:
+            from .fp4_dense_sm8x import sm8x_mm_fp4_runners
+
+            _sm8x_mm_fp4_runners = sm8x_mm_fp4_runners
+
+        runners = _sm8x_mm_fp4_runners(
+            a, b, a_descale, b_descale, alpha, out_dtype, out, use_8x4_sf_layout,
+            backends == ["trtllm"], use_nvfp4,
+        )  # fmt: skip
+    else:
+        backend_to_runner_factory = {
+            "cudnn": lambda: _cudnn_gemm_fp4_runner(tuning_config),
+            "trtllm": lambda: get_trtllm_gemm_module().trtllm_fp4_gemm_runner(
+                use_8x4_sf_layout
+            ),
+            "cutlass": lambda: get_cutlass_fp4_gemm_module(
+                major, minor
+            ).cutlass_fp4_gemm_runner(),
+            "cute-dsl": lambda: _cute_dsl_gemm_fp4_runner(
+                major, minor, enable_pdl, out_dtype, use_nvfp4
+            ),
+            "cutedsl_low_latency": lambda: _cutedsl_low_latency_blockscaled_gemm_runner(
+                major * 10 + minor, enable_pdl
+            ),
+            "b12x": lambda: _b12x_gemm_fp4_runner(
+                major, minor, enable_pdl, out_dtype, use_nvfp4
+            ),
+            "cake": lambda: _cake_per_token_auto_candidate().cake_gemm_fp4_runner(
+                use_8x4_sf_layout, enable_pdl
+            ),
+        }
+        runners = [backend_to_runner_factory[cur_backend]() for cur_backend in backends]
 
     inputs = [
         a,
@@ -12357,7 +13462,8 @@ def mm_fp4(
     # these exact operands are outside what it serves, so a cached cake winner
     # never meets operands it rejects; the call then keeps cute-dsl.
     if (
-        len(runners) > 1
+        major != 8
+        and len(runners) > 1
         and backends[-1] == "cake"
         and not _cake_per_token_auto_candidate().cake_fp4_gemm_serves(
             inputs, use_8x4_sf_layout, enable_pdl
@@ -12375,7 +13481,7 @@ def mm_fp4(
     return out
 
 
-@supported_compute_capability([89, 90, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _cudnn_bmm_fp8_requirement(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -12392,7 +13498,7 @@ def _cudnn_bmm_fp8_requirement(
     return _cudnn_available_or_raise_for_backend(backend)
 
 
-@supported_compute_capability([89, 90, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _cublas_bmm_fp8_requirement(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -12407,7 +13513,7 @@ def _cublas_bmm_fp8_requirement(
     return True
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _cutlass_bmm_fp8_requirement(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -12429,7 +13535,8 @@ def _cutlass_bmm_fp8_requirement(
 # cute-dsl bmm_fp8 is Rubin (sm107) only; the heuristic below never offers it
 # on sm100/sm103, so advertising those here would let an explicit
 # backend="cute-dsl" through to an empty runner list and an assert.
-@supported_compute_capability([107])
+# SM8x takes the empty list to its dense GEMM.
+@supported_compute_capability([80, 86, 87, 89, 107])
 def _cute_dsl_bmm_fp8_requirement(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -12448,7 +13555,8 @@ def _cute_dsl_bmm_fp8_requirement(
         raise ValueError(
             "CuTe-DSL is not available. Please install cutlass with cute support."
         )
-    _check_cute_dsl_arch(A.device)
+    if get_compute_capability(A.device)[0] != 8:  # SM8x generates no CuTe-DSL code
+        _check_cute_dsl_arch(A.device)
 
     # Check dimensions are 3D (batch, m, k) and (batch, k, n)
     if A.dim() != 3 or B.dim() != 3:
@@ -12470,6 +13578,32 @@ def _cute_dsl_bmm_fp8_requirement(
     return True
 
 
+def _validate_bmm_fp8_scales(
+    A: torch.Tensor,
+    B: torch.Tensor,
+    A_scale: torch.Tensor,
+    B_scale: torch.Tensor,
+) -> None:
+    for scale_name, scale_tensor, operand in [
+        ("A_scale", A_scale, A),
+        ("B_scale", B_scale, B),
+    ]:
+        if scale_tensor.numel() != 1:
+            raise ValueError(
+                f"{scale_name} must be a scalar (tensorwide FP32), got shape {scale_tensor.shape}. "
+                "For groupwise scaling, use gemm_fp8_nt_groupwise instead."
+            )
+        if scale_tensor.dtype != torch.float32:
+            raise ValueError(
+                f"{scale_name} must be torch.float32, got {scale_tensor.dtype}"
+            )
+        if scale_tensor.device != operand.device or scale_tensor.device.type != "cuda":
+            raise ValueError(
+                f"{scale_name} must be on the same CUDA device as the operand, "
+                f"got {scale_tensor.device} vs {operand.device}"
+            )
+
+
 @supported_compute_capability([100, 103, 107])
 def _check_bmm_fp8_problem_size(
     A: torch.Tensor,
@@ -12483,6 +13617,7 @@ def _check_bmm_fp8_problem_size(
     bias: Optional[torch.Tensor] = None,
 ):
     _validate_fp8_output_dtype(dtype)
+    _validate_bmm_fp8_scales(A, B, A_scale, B_scale)
     if bias is not None:
         if bias.shape != (B.shape[2],) or bias.dtype != dtype:
             raise ValueError(
@@ -12554,6 +13689,21 @@ def _heuristic_func_bmm_fp8(
         else:
             heuristic_backends.append("cudnn")
 
+    # SM12x CUTLASS copies the full weight to pad N to 128. In the
+    # measured M ranges prefer cuBLAS when that copy is needed. With
+    # aligned N the winner varies across devices and cache conditions.
+    # Keep CUTLASS first for unaligned K: cuBLASLt can find no algorithm.
+    if (
+        "cutlass_sm12x" in heuristic_backends
+        and "cublas" in heuristic_backends
+        and n % 128 != 0
+        and n % 16 == 0
+        and k % 16 == 0
+        and (m <= 2 or 33 <= m <= 128)
+    ):
+        heuristic_backends.remove("cutlass_sm12x")
+        heuristic_backends.append("cutlass_sm12x")
+
     # On SM107 cuBLAS is the faster untuned default; autotuning still tries all.
     if is_sm107_supported and "cublas" in heuristic_backends:
         heuristic_backends.remove("cublas")
@@ -12610,10 +13760,14 @@ def bmm_fp8(
         Mat2 tensor, shape (b, k, n), should be column major, fp8 e4m3 or fp8 e5m2.
 
     A_scale: torch.Tensor
-        Scale tensor for A, float.
+        Tensorwide scalar scale tensor for A (1-element ``torch.float32`` on
+        the same CUDA device as ``A``). For groupwise scaling, use
+        :func:`gemm_fp8_nt_groupwise`.
 
     B_scale: torch.Tensor
-        Scale tensor for B, float.
+        Tensorwide scalar scale tensor for B (1-element ``torch.float32`` on
+        the same CUDA device as ``B``). For groupwise scaling, use
+        :func:`gemm_fp8_nt_groupwise`.
 
     dtype: torch.dtype
         out dtype, bf16 or fp16.
@@ -12629,14 +13783,11 @@ def bmm_fp8(
     batch_invariant: bool
         ``True`` runs the batch-invariant fp8 GEMM class in place of the
         backends (requires ``backend="auto"``, A and B of one fp8 dtype, bf16
-        or fp16 output): every batch element is one launch of the class, so a
-        row's bits are identical whatever the number of rows, the row's
-        position, the batch size, the element's position in the batch or the
-        configuration chosen, and the result is deterministic.
+        or fp16 output): a row's bits are identical whatever the number of
+        rows, the row's position, the batch size, the element's position in
+        the batch or the configuration chosen, and the result is deterministic.
         ``A_scale * B_scale`` is formed once on the device and applied after
-        the fold. Under autotuning the class's top configurations for the
-        shape are profiled; all of them compute the same bits. Unsupported
-        inputs raise
+        the fold. cuDNN selects the batch-invariant plan directly. Unsupported inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back. See ``flashinfer/batch_invariant/README.md``.
         Defaults to ``False``.
@@ -12719,7 +13870,18 @@ def bmm_fp8(
     return out
 
 
-@supported_compute_capability([100, 103, 107, 120, 121])
+class Sm12xGroupwiseShapeError(ValueError, RuntimeError):
+    """128-unaligned N rejected on sm120/sm121 (#9555).
+
+    Derives from ValueError so automatic backend selection catches it and
+    skips the cutlass backend, and from RuntimeError so explicit
+    ``backend="cutlass"`` callers see the same exception type the sm120
+    launcher raises for an unimplementable problem (the contract
+    ``test_fp8_groupwise_gemm_sm12x_unsupported_shape_raises`` asserts).
+    """
+
+
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 120, 121])
 def _cutlass_gemm_fp8_nt_groupwise_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -12733,6 +13895,15 @@ def _cutlass_gemm_fp8_nt_groupwise_requirement(
     backend: Literal["cutlass", "trtllm"] = "cutlass",
     batch_invariant: bool = False,
 ):
+    # SM120/121: the stock CUTLASS groupwise kernel accepts 128-unaligned N
+    # but returns silently wrong output there (#9555). Reject it so the call
+    # fails loudly instead of computing garbage.
+    if is_sm12x_supported(a.device) and b.shape[0] % 128 != 0:
+        raise Sm12xGroupwiseShapeError(
+            "N must be a multiple of 128 for the cutlass fp8 groupwise "
+            f"backend on sm120/sm121 (got N={b.shape[0]}); see issue #9555"
+        )
+
     if scale_major_mode is None:
         raise ValueError("scale_major_mode is required in CUTLASS")
 
@@ -12758,7 +13929,7 @@ def _cutlass_gemm_fp8_nt_groupwise_requirement(
     return True
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _trtllm_gemm_fp8_nt_groupwise_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -12816,7 +13987,7 @@ def _check_gemm_fp8_nt_groupwise_problem_size(
     return True
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _cutile_gemm_fp8_nt_groupwise_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -12917,6 +14088,10 @@ def _heuristic_func_gemm_fp8_nt_groupwise(
     # "trtllm" takes a different scale layout and "cutile" is K-major only, so the
     # automatic choice is between the two backends that share the cutlass contract.
     heuristic_backends = []
+    if "specialized" in suitable_backends:
+        # allowlisted shape on SM120: the specialized kernels are the
+        # measured-fastest choice (and the correct one for unaligned N)
+        heuristic_backends.append("specialized")
     if (
         "cute-dsl" in suitable_backends
         and CUTE_DSL_AVAILABLE
@@ -12928,18 +14103,85 @@ def _heuristic_func_gemm_fp8_nt_groupwise(
         heuristic_backends.append("cute-dsl")
     if "cutlass" in suitable_backends:
         heuristic_backends.append("cutlass")
+    # Only on a miss: CUTLASS cannot serve the partial N tile (#9555).
+    # cuTile eligibility confirms the K-major mode and block granularity;
+    # do not launch cuTile or infer native admission from this fallback.
+    if (
+        not heuristic_backends
+        and "cutile" in suitable_backends
+        and b.shape == (64, 2048)
+        and 1
+        <= a.shape[0]
+        <= _groupwise_specialized_impl()._allowlist().get((64, 2048), 0)
+        and _groupwise_specialized_impl()._is_sm120_exactly(a.device)
+        and a.dtype == b.dtype == torch.float8_e4m3fn
+        and a_scale.dtype == b_scale.dtype == torch.float32
+        and a_scale.shape == (a.shape[0], 16)
+        and b_scale.shape == (1, 16)
+        and a.device == b.device == a_scale.device == b_scale.device
+        and (out is None or (out.device == a.device and out.shape == (a.shape[0], 64)))
+    ):
+        heuristic_backends.append("composable")
     return heuristic_backends
 
 
+@functools.cache
+def _groupwise_specialized_impl():
+    from . import specialized_fp8_blockwise_sm120
+
+    return specialized_fp8_blockwise_sm120
+
+
+@supported_compute_capability([120])
+def _specialized_gemm_fp8_nt_groupwise_requirement(*args, **kwargs):
+    return _groupwise_specialized_impl().check_specialized_requirement(*args, **kwargs)
+
+
+# Carry the heuristic's first eligible backend to the body of this auto call.
+# The decorator's suitable_auto_backends attribute is shared across callers.
+_groupwise_auto_choice = ContextVar("_groupwise_auto_choice", default=None)
+
+
+def _select_groupwise_auto_backend(*args, **kwargs):
+    choices = _heuristic_func_gemm_fp8_nt_groupwise(*args, **kwargs)
+    if choices:
+        _groupwise_auto_choice.set(choices[0])
+    return choices
+
+
+def _scope_groupwise_auto_choice(fn):
+    @functools.wraps(fn)
+    def scoped(*args, **kwargs):
+        # backend is the tenth positional parameter; its default is cutlass.
+        backend = args[9] if len(args) > 9 else kwargs.get("backend")
+        if backend != "auto":
+            return fn(*args, **kwargs)
+        token = _groupwise_auto_choice.set(None)
+        try:
+            # Even skip_check needs selection for auto. Use the bound-argument
+            # path so positional auto is selected too, and an empty list raises
+            # the decorator's normal error rather than reusing an old choice.
+            kwargs.pop("skip_check", None)
+            return fn(*args, **kwargs)
+        finally:
+            _groupwise_auto_choice.reset(token)
+
+    # Keep the decorator's live introspection attributes on the public API.
+    scoped.__dict__ = fn.__dict__
+    return scoped
+
+
+@_scope_groupwise_auto_choice
 @backend_requirement(
     {
+        "specialized": _specialized_gemm_fp8_nt_groupwise_requirement,
         "cutlass": _cutlass_gemm_fp8_nt_groupwise_requirement,
         "trtllm": _trtllm_gemm_fp8_nt_groupwise_requirement,
         "cutile": _cutile_gemm_fp8_nt_groupwise_requirement,
         "cute-dsl": _cute_dsl_gemm_fp8_nt_groupwise_requirement,
     },
     common_check=_check_gemm_fp8_nt_groupwise_problem_size,
-    heuristic_func=_heuristic_func_gemm_fp8_nt_groupwise,
+    heuristic_func=_select_groupwise_auto_backend,
 )
 @flashinfer_api(trace=gemm_fp8_nt_groupwise_trace)
 def gemm_fp8_nt_groupwise(
@@ -12952,7 +14194,9 @@ def gemm_fp8_nt_groupwise(
     scale_granularity_mnk: Tuple[int, int, int] = (1, 128, 128),
     out: Optional[torch.Tensor] = None,
     out_dtype: Optional[torch.dtype] = None,
-    backend: Literal["cutlass", "trtllm", "cutile", "cute-dsl", "auto"] = "cutlass",
+    backend: Literal[
+        "cutlass", "trtllm", "cutile", "cute-dsl", "specialized", "auto"
+    ] = "cutlass",
     *,
     batch_invariant: bool = False,
 ) -> torch.Tensor:
@@ -12991,8 +14235,8 @@ def gemm_fp8_nt_groupwise(
 
     scale_major_mode: Literal["MN", "K"]
         The layout mode of scale tensor, `MN` for MN-major scale with shape of
-        ``(k // block_size, *)`` and `K` for K-major scale with shape of
-        ``(*, k // block_size)``
+        ``(ceil(k / k_granularity), *)`` and `K` for K-major scale with shape of
+        ``(*, ceil(k / k_granularity))``
 
     mma_sm: int
         How many SMs to use for the MMA operation, must be 1 or 2.
@@ -13005,8 +14249,18 @@ def gemm_fp8_nt_groupwise(
         If out is not specified, we will create an output tensor with this dtype.
         Defaults to ``torch.bfloat16``.
 
-    backend: Literal["cutlass", "trtllm", "cutile", "cute-dsl", "auto"]
+    backend: Literal["cutlass", "trtllm", "cutile", "cute-dsl", "specialized", "auto"]
         The backend to use for the operation. Defaults to ``"cutlass"``.
+
+        ``"specialized"`` (SM120 only) runs agent-generated shape-specialized
+        kernels for the fp8 1x128/128x128 blockwise decode shapes listed in
+        ``specialized_fp8_blockwise_sm120_allowlist.json``; a call it cannot
+        serve falls back to a composable torch path (dequant + matmul),
+        never to another fused backend. ``"auto"`` also routes to it on the
+        allowlisted shapes. If the native kernel declines the SM120 N=64
+        decode class, auto uses dequant + matmul because CUTLASS cannot serve
+        that N. ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` disables the
+        native specialized kernel.
 
         ``"auto"`` chooses between ``"cutlass"`` and ``"cute-dsl"``: on sm_107 it runs
         ``"cute-dsl"`` where that is faster (see ``_sm107_groupwise_prefers_cute_dsl``),
@@ -13069,11 +14323,8 @@ def gemm_fp8_nt_groupwise(
             backend,
         )
 
-    workspace_buffer = _get_stream_cache_buf(
-        "gemm_fp8_nt_groupwise_workspace", DEFAULT_WORKSPACE_SIZE, a.device
-    )
-
-    if out is None:
+    allocating_out = out is None
+    if allocating_out:
         out_dtype = out_dtype or torch.bfloat16
     else:
         out_dtype = out.dtype
@@ -13092,10 +14343,65 @@ def gemm_fp8_nt_groupwise(
             dtype=out_dtype,
         )
 
-    if backend == "auto":
-        backend = gemm_fp8_nt_groupwise.suitable_auto_backends[0]
+    auto_requested = backend == "auto"
+    if auto_requested:
+        backend = _groupwise_auto_choice.get()
+        if backend is None:
+            raise RuntimeError("Missing groupwise auto backend selection")
+        if backend == "composable":
+            return _groupwise_specialized_impl().run_composable_fallback(
+                a, b, a_scale, b_scale, out, scale_major_mode, scale_granularity_mnk
+            )
 
-    if backend == "cutlass":
+    # "specialized": agent-generated shape-specialized SM120 kernels (see
+    # specialized_fp8_blockwise_sm120.py). Reached either explicitly or via
+    # "auto" through the backend_requirement heuristic (allowlisted shapes
+    # only). An explicitly selected OTHER backend never lands here; an
+    # explicit "specialized" the kernel cannot serve falls back to the
+    # composable torch path, never to another fused backend.
+    if backend == "specialized":
+        spec = _groupwise_specialized_impl()
+
+        # Auto checked all supplied tensors (and probed module availability).
+        # A fresh contiguous out has the admitted shape, device and dtype and
+        # cannot alias a live input. Its address was not known at admission.
+        admitted = auto_requested and (not allocating_out or out.data_ptr() % 4 == 0)
+        if admitted or spec.is_specialized_supported(
+            a,
+            b,
+            a_scale,
+            b_scale,
+            scale_major_mode,
+            scale_granularity_mnk,
+            out,
+        ):
+            spec.run_specialized_gemm_fp8_blockwise(a, b, a_scale, b_scale, out)
+        else:
+            spec.run_composable_fallback(
+                a,
+                b,
+                a_scale,
+                b_scale,
+                out,
+                scale_major_mode,
+                scale_granularity_mnk,
+            )
+        return out
+
+    # SM8x runs every backend on its dense GEMM, without the workspace
+    sm8x = get_compute_capability(a.device)[0] == 8
+    if backend in ("cutlass", "trtllm") and not sm8x:
+        workspace_buffer = _get_stream_cache_buf(
+            "gemm_fp8_nt_groupwise_workspace", DEFAULT_WORKSPACE_SIZE, a.device
+        )
+
+    if sm8x:
+        from .fp8_gemm_sm8x import sm8x_gemm_fp8_nt_groupwise
+
+        sm8x_gemm_fp8_nt_groupwise(
+            a, b, a_scale, b_scale, out, scale_major_mode, mma_sm, scale_granularity_mnk, backend
+        )  # fmt: skip
+    elif backend == "cutlass":
         if is_sm12x_supported(a.device):
             # SM120/121 doesn't use mma_sm parameter
             get_gemm_sm120_module().gemm_fp8_nt_groupwise(
@@ -13339,7 +14645,7 @@ def _get_trtllm_gemm_module_impl(enable_rubin: bool):
     )
 
 
-@supported_compute_capability([100, 103, 107, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 120, 121])
 def _check_gemm_fp8_nt_blockscaled_problem_size(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -13444,7 +14750,7 @@ def gemm_fp8_nt_blockscaled(
     )
 
 
-@supported_compute_capability([100, 103, 107, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 120, 121])
 def _check_group_gemm_fp8_nt_groupwise_problem_size(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -13526,8 +14832,8 @@ def _check_group_gemm_fp8_nt_groupwise_problem_size(
 def group_gemm_fp8_nt_groupwise(
     a: torch.Tensor,  # (cum_m, k)
     b: torch.Tensor,  # (batch_size, n, k)
-    a_scale: torch.Tensor,  # (k // block_size, cum_m)
-    b_scale: torch.Tensor,  # (batch_size, k // block_size, n // block_size)
+    a_scale: torch.Tensor,  # (ceil(k / gk), ceil(cum_m / gm))
+    b_scale: torch.Tensor,  # (batch_size, ceil(k / gk), ceil(n / gn))
     m_indptr: torch.Tensor,  # (batch_size + 1, )
     scale_granularity_mnk: Tuple[int, int, int] = (1, 128, 128),
     scale_major_mode: Literal["MN", "K"] = "MN",
@@ -13550,12 +14856,14 @@ def group_gemm_fp8_nt_groupwise(
         Column-major input tensor shape ``(batch_size, n, k)``, data type is ``torch.float8_e4m3fn`` or ``torch.float8_e5m2``.
 
     a_scale: torch.Tensor
-        Column-major scale tensor for a, shape ``(cum_m, k // block_size)`` if scale_major_mode is ``K``
-        or shape ``(k // block_size, cum_m)`` if scale_major_mode is ``MN``, data type is ``torch.float32``.
+        Column-major scale tensor for a, shape ``(ceil(cum_m / m_granularity), ceil(k / k_granularity))``
+        if scale_major_mode is ``K`` or shape ``(ceil(k / k_granularity), ceil(cum_m / m_granularity))``
+        if scale_major_mode is ``MN``, data type is ``torch.float32``.
 
     b_scale: torch.Tensor
-        Row-major scale tensor for b, shape ``(batch_size, n // block_size, k // block_size)`` if scale_major_mode is ``K``,
-        or shape ``(batch_size, k // block_size, n // block_size)`` if scale_major_mode is ``MN``, with data type ``torch.float32``.
+        Row-major scale tensor for b, shape ``(batch_size, ceil(n / n_granularity), ceil(k / k_granularity))``
+        if scale_major_mode is ``K``, or shape ``(batch_size, ceil(k / k_granularity), ceil(n / n_granularity))``
+        if scale_major_mode is ``MN``, with data type ``torch.float32``.
 
     m_indptr: torch.Tensor
         The indptr of the segment lengths, shape ``(batch_size + 1,)``, data type is ``torch.int32``.
@@ -13566,8 +14874,8 @@ def group_gemm_fp8_nt_groupwise(
 
     scale_major_mode: Literal["MN", "K"]
         The layout mode of scale tensor, `MN` for MN-major scale with shape of
-        ``(k // block_size, *)`` and `K` for K-major scale with shape of
-        ``(*, k // block_size)``
+        ``(ceil(k / k_granularity), *)`` and `K` for K-major scale with shape of
+        ``(*, ceil(k / k_granularity))``
 
     mma_sm: int
         How many SMs to use for the MMA operation, must be 1 or 2.
@@ -13604,13 +14912,6 @@ def group_gemm_fp8_nt_groupwise(
     Each value in ``m_indptr`` should be padded to a multiple of 4 before calling this function,
     to accommodate the kernel's requirement.
     """
-    int_workspace_buffer = _get_stream_cache_buf(
-        "group_gemm_fp8_nt_groupwise_int_workspace", DEFAULT_WORKSPACE_SIZE, a.device
-    )
-    float_workspace_buffer = _get_stream_cache_buf(
-        "group_gemm_fp8_nt_groupwise_float_workspace", DEFAULT_WORKSPACE_SIZE, a.device
-    )
-
     if out is None:
         if out_dtype is None:
             out_dtype = torch.bfloat16
@@ -13624,6 +14925,23 @@ def group_gemm_fp8_nt_groupwise(
     out_shape = (a.shape[0], n)
     if out is None:
         out = torch.empty(out_shape, dtype=out_dtype, device=a.device)
+
+    # SM8x runs both backends on its dense GEMM
+    if a.is_cuda and get_compute_capability(a.device)[0] == 8:
+        from .fp8_gemm_sm8x import sm8x_group_gemm_fp8_nt_groupwise
+
+        sm8x_group_gemm_fp8_nt_groupwise(
+            a, b, a_scale, b_scale, m_indptr, out, scale_granularity_mnk, scale_major_mode,
+            backend,
+        )  # fmt: skip
+        return out
+
+    int_workspace_buffer = _get_stream_cache_buf(
+        "group_gemm_fp8_nt_groupwise_int_workspace", DEFAULT_WORKSPACE_SIZE, a.device
+    )
+    float_workspace_buffer = _get_stream_cache_buf(
+        "group_gemm_fp8_nt_groupwise_float_workspace", DEFAULT_WORKSPACE_SIZE, a.device
+    )
 
     # cuTile backend: pure cuda.tile Python kernel. A single fused persistent
     # launch handles all groups (boundaries read on-device from ``m_indptr``),
@@ -13644,6 +14962,35 @@ def group_gemm_fp8_nt_groupwise(
             scale_granularity_mnk=scale_granularity_mnk,
             scale_major_mode=scale_major_mode or "K",
             segment_alignment=segment_alignment,
+        )
+
+    batch_size = b.shape[0]
+    scale_granularity_m, scale_granularity_n, scale_granularity_k = (
+        scale_granularity_mnk
+    )
+    sf_m = (a.shape[0] + scale_granularity_m - 1) // scale_granularity_m
+    sf_n = (n + scale_granularity_n - 1) // scale_granularity_n
+    sf_k = (k + scale_granularity_k - 1) // scale_granularity_k
+    if scale_major_mode == "K":
+        expected_b_scale_shape = (batch_size, sf_n, sf_k)
+        if a_scale.ndim != 2 or a_scale.shape[0] < sf_m or a_scale.shape[1] != sf_k:
+            raise ValueError(
+                f"a_scale shape mismatch for K-major mode: expected (>={sf_m}, {sf_k}), "
+                f"got {tuple(a_scale.shape)}"
+            )
+    elif scale_major_mode == "MN":
+        expected_b_scale_shape = (batch_size, sf_k, sf_n)
+        if a_scale.ndim != 2 or a_scale.shape[0] != sf_k or a_scale.shape[1] < sf_m:
+            raise ValueError(
+                f"a_scale shape mismatch for MN-major mode: expected ({sf_k}, >={sf_m}), "
+                f"got {tuple(a_scale.shape)}"
+            )
+    else:
+        raise ValueError(f"Unsupported scale_major_mode: {scale_major_mode}")
+    if tuple(b_scale.shape) != expected_b_scale_shape:
+        raise ValueError(
+            f"b_scale shape mismatch for {scale_major_mode}-major mode: "
+            f"expected {expected_b_scale_shape}, got {tuple(b_scale.shape)}"
         )
 
     if is_sm12x_supported(a.device):
@@ -13681,7 +15028,7 @@ def group_gemm_fp8_nt_groupwise(
     return out
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _check_group_gemm_mxfp8_mxfp4_nt_groupwise_problem_size(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -13852,14 +15199,6 @@ def group_gemm_mxfp8_mxfp4_nt_groupwise(
     Each value in ``m_indptr`` should be padded to a multiple of 4 before calling this function,
     to accommodate the kernel's requirement.
     """
-    int_workspace_buffer = _get_stream_cache_buf(
-        "group_gemm_mxfp4_nt_groupwise_int_workspace", DEFAULT_WORKSPACE_SIZE, a.device
-    )
-    float_workspace_buffer = _get_stream_cache_buf(
-        "group_gemm_mxfp4_nt_groupwise_float_workspace",
-        DEFAULT_WORKSPACE_SIZE,
-        a.device,
-    )
     # Determine out_dtype if not specified
     if out is None:
         if out_dtype is None:
@@ -13875,6 +15214,20 @@ def group_gemm_mxfp8_mxfp4_nt_groupwise(
     if out is None:
         out = torch.empty(out_shape, dtype=out_dtype, device=a.device)
 
+    if get_compute_capability(a.device)[0] == 8:
+        from .fp8_gemm_sm8x import sm8x_group_gemm_mxfp8_mxfp4_nt_groupwise
+
+        sm8x_group_gemm_mxfp8_mxfp4_nt_groupwise(a, b, a_scale, b_scale, m_indptr, out)
+        return out
+
+    int_workspace_buffer = _get_stream_cache_buf(
+        "group_gemm_mxfp4_nt_groupwise_int_workspace", DEFAULT_WORKSPACE_SIZE, a.device
+    )
+    float_workspace_buffer = _get_stream_cache_buf(
+        "group_gemm_mxfp4_nt_groupwise_float_workspace",
+        DEFAULT_WORKSPACE_SIZE,
+        a.device,
+    )
     if is_sm12x_supported(a.device):
         # SM120/121 doesn't use mma_sm parameter
         get_gemm_sm120_module().group_gemm_mxfp4_nt_groupwise(
@@ -14181,7 +15534,7 @@ def get_deepgemm_sm100_module():
     return module
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _check_group_deepgemm_fp8_nt_groupwise_problem_size(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -14336,6 +15689,14 @@ def group_deepgemm_fp8_nt_groupwise(
         out_dtype = out_dtype or torch.bfloat16
         out = torch.empty(a.shape[0], b.shape[1], dtype=out_dtype, device=a.device)
 
+    if get_compute_capability(a.device)[0] == 8:  # SM8x runs its dense GEMM
+        from .fp8_gemm_sm8x import sm8x_deepgemm_fp8_nt_groupwise
+
+        sm8x_deepgemm_fp8_nt_groupwise(
+            a, b, a_scale, b_scale, m_indices, out, scale_granularity_mnk
+        )
+        return out
+
     m_grouped_fp8_gemm_nt_contiguous(
         (a, a_scale), (b, b_scale), out, m_indices, scale_granularity_mnk
     )
@@ -14343,7 +15704,7 @@ def group_deepgemm_fp8_nt_groupwise(
     return out
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _check_group_gemm_fp8_nt_groupwise_contiguous(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -14358,7 +15719,8 @@ def _check_group_gemm_fp8_nt_groupwise_contiguous(
     """Check tensor metadata and optionally the synchronized routing contract."""
     if not CUTE_DSL_AVAILABLE:
         raise ValueError("The cute_dsl backend requires nvidia-cutlass-dsl")
-    _check_cute_dsl_arch(a.device)
+    if get_compute_capability(a.device)[0] != 8:  # SM8x generates no CuTe-DSL code
+        _check_cute_dsl_arch(a.device)
     if scale_granularity_mnk != (1, 128, 128):
         raise ValueError(
             "The cute_dsl backend requires scale_granularity_mnk=(1, 128, 128), "
@@ -14537,6 +15899,15 @@ def group_gemm_fp8_nt_groupwise_contiguous(
         )
     if a.shape[0] == 0:
         return out
+    if get_compute_capability(a.device)[0] == 8:  # the SM8x group GEMM over the runs
+        from .fp8_gemm_sm8x import sm8x_group_gemm_fp8_nt_groupwise
+
+        groups = torch.arange(b.shape[0] + 1, dtype=torch.int32, device=a.device)
+        m_indptr = torch.searchsorted(m_indices, groups, out_int32=True)
+        sm8x_group_gemm_fp8_nt_groupwise(
+            a, b, a_scale, b_scale, m_indptr, out, (1, 128, 128), "K", "trtllm"
+        )
+        return out
 
     from .kernels.grouped_gemm_contiguous_blackwell import (
         grouped_gemm_fp8_nt_groupwise_contiguous_sm100,
@@ -14548,7 +15919,7 @@ def group_gemm_fp8_nt_groupwise_contiguous(
     return out
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _check_batch_deepgemm_fp8_nt_groupwise(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -14620,7 +15991,7 @@ def _check_batch_deepgemm_fp8_nt_groupwise_cake(
     )
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 def _check_batch_deepgemm_fp8_nt_groupwise_deepgemm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -14850,6 +16221,14 @@ def batch_deepgemm_fp8_nt_groupwise(
         out = torch.empty(
             a.shape[0], a.shape[1], b.shape[1], dtype=out_dtype, device=a.device
         )
+
+    if get_compute_capability(a.device)[0] == 8:  # SM8x runs its dense GEMM
+        from .fp8_gemm_sm8x import sm8x_deepgemm_fp8_nt_groupwise
+
+        sm8x_deepgemm_fp8_nt_groupwise(
+            a, b, a_scale, b_scale, masked_m, out, scale_granularity_mnk
+        )
+        return out
 
     from flashinfer.deep_gemm import m_grouped_fp8_gemm_nt_masked
 
@@ -15178,6 +16557,8 @@ def build_cudnn_gemm_mxfp8_graph(
     o_type,  # cudnn.data_type, BF16 or FP16
     device,
     tactic=-1,
+    *,
+    batch_invariant: bool = False,
 ):
     if len(a_shape) != 3:
         raise ValueError(f"A shape must be 3D, got {a_shape}")
@@ -15225,8 +16606,7 @@ def build_cudnn_gemm_mxfp8_graph(
     # MXFP8 uses FP8_E8M0 for scale data
     scale_type = cudnn.data_type.FP8_E8M0
 
-    stream = torch.cuda.current_stream(device)
-    with cudnn.graph(_get_cudnn_handle(device, stream)) as (graph, _):
+    with cudnn.graph(_cudnn_graph_handle(device, batch_invariant)) as (graph, _):
         a_cudnn_tensor = graph.tensor(
             name="a",
             dim=tuple(a_shape),  # [b, m, k]
@@ -15289,6 +16669,9 @@ def build_cudnn_gemm_mxfp8_graph(
         block_descale_b_cudnn_tensor.set_uid(UIDs.BLOCK_DESCALE_B_UID.value)
         c_final_cudnn_tensor.set_uid(UIDs.O_UID.value)
 
+        if batch_invariant:
+            _finalize_batch_invariant_graph(graph)
+            return graph
         _finalize_cudnn_graph_for_tactic(
             graph, tactic, [cudnn.heur_mode.A, cudnn.heur_mode.FALLBACK]
         )
@@ -15338,19 +16721,21 @@ def _cudnn_gemm_mxfp8_runner():
     class CudnnMxfp8GemmRunner(TunableRunner):
         def __init__(self):
             super().__init__()
-            self._tuning_config = _FP8_GEMM_SM100_TUNING_CONFIG
+            self._tuning_config = _BMM_MXFP8_CUDNN_TUNING_CONFIG
             self._use_override_shape = _is_cudnn_override_shape_available()
 
         def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
             a, b, _, _, out, _ = inputs
             return (a.dtype, b.dtype, out.dtype)
 
-        def _get_override_graph(self, a, b, out, tactic=-1):
+        def _get_override_graph(self, a, b, out, tactic=-1, shared=False):
             batch = a.shape[0]
             actual_m = a.shape[-2]
             k = a.shape[-1]
             n = b.shape[-1]
-            cache_m = _effective_cache_m(self._tuning_config, actual_m)
+            cache_m = _cudnn_override_cache_m(self._tuning_config, actual_m, shared)
+            if shared:
+                tactic = 0
 
             return _get_cudnn_override_graph(
                 build_cudnn_gemm_mxfp8_graph_override_shape,
@@ -15373,7 +16758,7 @@ def _cudnn_gemm_mxfp8_runner():
         ) -> List[tuple]:
             a, b, _, _, out, _ = inputs
             if self._use_override_shape:
-                graph = self._get_override_graph(a, b, out, tactic=0)
+                graph = self._get_override_graph(a, b, out, shared=True)
             else:
                 graph = build_cudnn_gemm_mxfp8_graph(
                     a_shape=a.shape,
@@ -15400,7 +16785,13 @@ def _cudnn_gemm_mxfp8_runner():
             a, b, scale_a, scale_b, out, workspace_buffer = inputs
             try:
                 if self._use_override_shape:
-                    graph = self._get_override_graph(a, b, out, tactic=tactic)
+                    graph = self._get_override_graph(
+                        a,
+                        b,
+                        out,
+                        tactic=tactic,
+                        shared=_times_on_shared_cudnn_graph(tactic),
+                    )
                     execute_cudnn_gemm_mxfp8_graph_override_shape(
                         graph=graph,
                         a=a,
@@ -15465,7 +16856,12 @@ def mxfp8_gemm_sm100(
     tuner = AutoTuner.get()
 
     runners = []
-    if "cudnn" in runner_names:
+    # SM8x serves every backend name
+    if a.is_cuda and get_compute_capability(a.device)[0] == 8:
+        from .fp8_gemm_sm8x import sm8x_mxfp8_runner
+
+        runners.append(sm8x_mxfp8_runner(a.device))
+    elif "cudnn" in runner_names:
         runners.append(_cudnn_gemm_mxfp8_runner())
     assert runners, "No suitable runners found"
 
@@ -15473,14 +16869,14 @@ def mxfp8_gemm_sm100(
     runner, tactic = tuner.choose_one(
         "mxfp8_gemm",  # TODO: check if this is correct
         runners,
-        _FP8_GEMM_SM100_TUNING_CONFIG,  # TODO: check if this is correct
+        _BMM_MXFP8_CUDNN_TUNING_CONFIG,
         inputs,
     )
 
     runner(inputs=inputs, tactic=tactic)
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _cudnn_bmm_mxfp8_requirement(
     A: torch.Tensor,
     B: torch.Tensor,

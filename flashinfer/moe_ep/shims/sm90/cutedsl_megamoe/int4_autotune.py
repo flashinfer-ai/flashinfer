@@ -45,6 +45,7 @@ def autotune_hopper_int4_mega_moe(
         num_experts=cfg.num_total_experts,
         world_size=cfg.world_size,
         routing_profile=cfg.routing_profile,
+        fc2_act_scale_k=cfg.fc2_act_scale_k,
     )
     full = hopper_int4_candidates(**domain)
     selected = (

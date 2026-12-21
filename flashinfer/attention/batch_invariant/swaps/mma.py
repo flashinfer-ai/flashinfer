@@ -11,7 +11,8 @@ Issue order per unit (a placement): ``QK(0)`` then per tile n: ``QK(n + 1)``, ``
 its parity ``n % 2`` = the softmax warpgroup that works on it (ping-pong, operands.N_SOFTMAX_WGS): the two-stage S / P pipelines advance one
 stage per tile; after a unit with an odd tile count the phantom tile's S^T stage is committed and its P^T stage consumed (empty), so
 every barrier phase is matched by an arrival and every unit's tile 0 is warpgroup 0's stage. Before the PV of
-a tile that reaches past the request's live length the V rows beyond it are zeroed in smem (``blocks.mma.zero_v_tail``: the same slot layout).
+a tile that reaches past the request's live length or starts before the unit's first visible key (a sliding window's first tile) the V rows
+outside the unit's key range are zeroed in smem (``blocks.mma.zero_v_outside``: the same slot layout).
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import cutlass.cute as cute
 from cutlass import Int32
 from cutlass.cute.nvgpu import tcgen05
 
-from ..blocks.mma import chunk_blk, zero_v_tail
+from ..blocks.mma import chunk_blk, zero_v_outside
 from ..blocks.operands import IN_DTYPE
 
 
@@ -83,6 +84,7 @@ def pv_tile(
     zeros8: cute.Tensor,
     t: Int32,
     blk: Int32,
+    key_lo: Int32,
     kv_len: Int32,
     kv_cons,
     p_cons,
@@ -97,7 +99,7 @@ def pv_tile(
         vs = vh.index + st.v_slot0
         if cutlass.const_expr(st.gather):
             cute.arch.fence_proxy("async.shared", space="cta")
-        zero_v_tail(st, sKV_flat, zeros8, t * st.T, vs, kv_len)
+        zero_v_outside(st, sKV_flat, zeros8, t * st.T, vs, key_lo, kv_len)
         for j in cutlass.range_constexpr(st.k_steps):
             pv_mma.set(tcgen05.Field.ACCUMULATE, low.accumulate(blk, j))
             cute.gemm(
@@ -136,6 +138,7 @@ def mma_loop(
     o_prod,
     tile_lo: Int32,
     tile_hi: Int32,
+    key_lo: Int32,
     kv_len: Int32,
 ):
     """``kg_cons`` / ``v_cons``: under the gather body, the consumers of the gather threads' share of the K slots and of the V
@@ -177,6 +180,7 @@ def mma_loop(
                 zeros8,
                 t,
                 chunk_blk(t, TPC, tile_lo),
+                key_lo,
                 kv_len,
                 v_cons,
                 p_cons,
@@ -194,6 +198,7 @@ def mma_loop(
                 zeros8,
                 t,
                 chunk_blk(t, TPC, tile_lo),
+                key_lo,
                 kv_len,
                 kv_cons,
                 p_cons,

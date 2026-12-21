@@ -110,7 +110,7 @@ def assert_output(output, t, weights):
     assert not any(errors), errors
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
     "forced,policy",
@@ -156,6 +156,7 @@ def test_search_replay_and_captured_lifetime(
         )
         config = dataclasses.replace(config, candidates=candidates)
     if policy == "capture_failure":
+        from flashinfer.moe_ep.core.tuning_measurement import CaptureUnsupported
         from flashinfer.moe_ep.modes.selection import SplitPlan
 
         forward = SplitPlan.forward
@@ -164,7 +165,7 @@ def test_search_replay_and_captured_lifetime(
             output = forward(plan, tensors)
             # Reject on one rank after recording the complete collective call.
             if torch.cuda.is_current_stream_capturing() and bootstrap.rank == 0:
-                raise RuntimeError("split capture rejected")
+                raise CaptureUnsupported("split capture rejected")
             return output
 
         monkeypatch.setattr(SplitPlan, "forward", reject_capture)
@@ -272,7 +273,7 @@ def test_search_replay_and_captured_lifetime(
             current.destroy()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
 @pytest.mark.arch_rubin
 def test_capture_rejection_blocks_backend_and_outer_replay(
     rubin_bootstrap,  # noqa: F811
@@ -280,6 +281,7 @@ def test_capture_rejection_blocks_backend_and_outer_replay(
     tmp_path,
 ):
     from flashinfer.autotune_cache import autotune_v2_reload
+    from flashinfer.moe_ep.core.tuning_measurement import CaptureUnsupported
     from flashinfer.moe_ep.modes.selection import SplitPlan
 
     bootstrap = rubin_bootstrap
@@ -308,7 +310,7 @@ def test_capture_rejection_blocks_backend_and_outer_replay(
         def reject_capture(plan, tensors):
             output = forward(plan, tensors)
             if torch.cuda.is_current_stream_capturing() and bootstrap.rank == 0:
-                raise RuntimeError("split capture rejected")
+                raise CaptureUnsupported("split capture rejected")
             return output
 
         monkeypatch.setattr(SplitPlan, "forward", reject_capture)
@@ -386,7 +388,7 @@ def test_capture_rejection_blocks_backend_and_outer_replay(
             layer.destroy()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
 @pytest.mark.arch_rubin
 def test_ineligible_split_and_rank_agreement(
     rubin_bootstrap,  # noqa: F811
@@ -453,7 +455,7 @@ def test_ineligible_split_and_rank_agreement(
         )
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize("forced", [0, 1])
 def test_empty_rank_output_copy_and_multiple_captures(
@@ -513,7 +515,7 @@ def test_empty_rank_output_copy_and_multiple_captures(
         layer.destroy()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize("available", [False, True])
 def test_transport_constraints_are_checked_before_preparation(
@@ -550,7 +552,7 @@ def test_transport_constraints_are_checked_before_preparation(
         )
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
     "invalid", ["routing_dtype", "input_stride", "zero_runtime_max"]
@@ -592,7 +594,7 @@ def test_rank_local_invalid_inputs_fail_before_dispatch(
         layer.destroy()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize("stage", ["graph_state", "quantize", "compute"])
 def test_rank_local_split_preparation_failure(
@@ -644,7 +646,7 @@ def test_rank_local_split_preparation_failure(
         layer.destroy()
 
 
-@pytest.mark.gpu_2
+@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2, architecture=107)
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
     "transport,runtime_bound",
