@@ -458,6 +458,69 @@ test "${{PIP_BUILD_CONSTRAINT}}" = /tmp/original-build-constraint
 
 
 @pytest.mark.cpu_only
+def test_pr_aot_lane_installs_provider_runtime_stack_before_building():
+    # The lane builds providers with --no-isolation in the CI image, where the
+    # release build's constraints never apply; it must pin the same stack.
+    script = (
+        Path(__file__).resolve().parents[3]
+        / "scripts"
+        / "infra"
+        / "task_test_jit_cache_package_build_import.sh"
+    ).read_text()
+    install = script.index("install_provider_runtime_stack ||")
+    assert install < script.index("pip install --no-build-isolation --no-deps -e")
+    assert install < script.index("python -m build --wheel --no-isolation")
+
+
+@pytest.mark.cpu_only
+def test_install_provider_runtime_stack_pins_tvm_ffi_and_dsl(tmp_path):
+    repo_root = Path(__file__).resolve().parents[3]
+    common_script = repo_root / "scripts" / "infra" / "jit_cache_build_common.sh"
+    log = tmp_path / "pip.log"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # python3/python: run build_utils / install_cutlass_dsl.sh queries for real
+    # (with a torch stub), record pip installs with their constraint files.
+    fake = (
+        "#!/bin/bash\n"
+        'if [ "$1 $2 $3" = "-m pip install" ]; then\n'
+        "  shift 3\n"
+        f'  {{ printf "%s|" "$*"; for c in $PIP_CONSTRAINT; do cat "$c"; done | paste -sd, -; }} >> "{log}"\n'
+        "  exit 0\n"
+        "fi\n"
+        'case "$*" in *"import cutlass"*) echo verified; exit 0;; esac\n'
+        f'exec "{sys.executable}" "$@"\n'
+    )
+    for name in ("python3", "python"):
+        (bin_dir / name).write_text(fake)
+        (bin_dir / name).chmod(0o755)
+    stub = tmp_path / "stub" / "torch"
+    stub.mkdir(parents=True)
+    (stub / "__init__.py").write_text("class version:\n    cuda = '13.0'\n")
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PYTHONPATH": str(stub.parent),
+    }
+    env.pop("TVM_FFI_REF", None)
+    env.pop("PIP_CONSTRAINT", None)
+    script = (
+        f'set -euo pipefail\nsource "{common_script}"\ninstall_provider_runtime_stack\n'
+    )
+
+    subprocess.run(["bash", "-c", script], check=True, env=env, capture_output=True)
+
+    stack = json.loads((repo_root / "ci" / "cuda-versions.json").read_text())[
+        "provider_runtime_stack"
+    ]
+    constraints = ",".join(f"{p}=={v}" for p, v in stack.items())
+    installs = log.read_text().splitlines()
+    assert installs[0] == f"apache-tvm-ffi|{constraints}"
+    assert installs[1].startswith("nvidia-cutlass-dsl[cu13]")
+    assert installs[1].endswith(f"|{constraints}")
+
+
+@pytest.mark.cpu_only
 def test_jit_cache_build_setup_constrains_provider_runtime_stack(tmp_path):
     repo_root = Path(__file__).resolve().parents[3]
     common_script = repo_root / "scripts" / "infra" / "jit_cache_build_common.sh"
