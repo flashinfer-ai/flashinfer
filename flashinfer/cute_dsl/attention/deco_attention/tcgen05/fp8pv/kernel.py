@@ -53,8 +53,6 @@ from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.cutlass_dsl import min as dsl_min
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from flashinfer.cute_dsl.cluster_pipeline import with_cluster_barriers
-
 from ... import target
 from ...common.dsl import Tcgen05Fence, tcgen05_fence
 from ...common.mem import load_invariant
@@ -518,7 +516,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             barrier_storage=storage.load_q_mbar_ptr.data_ptr(),
             defer_sync=True,
         ).make_participants()
-        load_kv_pipe = pipeline.PipelineTmaUmma.create(
+        load_kv_producer, load_kv_consumer = pipeline.PipelineTmaUmma.create(
             num_stages=self.kv_stage,
             producer_group=thread_group(1),
             consumer_group=(
@@ -534,11 +532,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             mcast_mode_mn=(0, 1),
             enable_multicast_signaling=self.cluster_shape_mn[0] > 1,
             defer_sync=True,
-        )
-        if self.cluster_shape_mn[0] > 1:
-            # Both TMA completions and MMA releases are multicast for K/V.
-            load_kv_pipe = with_cluster_barriers(load_kv_pipe)
-        load_kv_producer, load_kv_consumer = load_kv_pipe.make_participants()
+        ).make_participants()
         mma_s0_pipe = pipeline.PipelineUmmaAsync.create(
             num_stages=self.mma_softmax_stage,
             producer_group=thread_group(1),

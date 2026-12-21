@@ -40,8 +40,6 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
-from flashinfer.cute_dsl.cluster_pipeline import with_cluster_barriers
-
 from ._sm100_gemm import BK, BM, SMEM_CAPACITY, _swiglu2, w13_group2_view
 
 _RESERVED = 2048
@@ -313,15 +311,14 @@ class FusedMlp2CtaSm100:
 
         a_stage_bytes = BM * BK * 2
         b_stage_bytes = self.bn // 2 * BK * 2
-        ab_pipe = pipeline.PipelineTmaUmma.create(
+        ab_producer, ab_consumer = pipeline.PipelineTmaUmma.create(
             barrier_storage=storage.ab_mbar.data_ptr(),
             num_stages=self.b_stages,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, size=1),
             tx_count=b_stage_bytes * 2,
             cta_layout_vmnk=cta_layout_vmnk,
-        )
-        ab_producer, ab_consumer = with_cluster_barriers(ab_pipe).make_participants()
+        ).make_participants()
         a_pipe = pipeline.PipelineTmaUmma.create(
             barrier_storage=storage.a_mbar.data_ptr(),
             num_stages=self.a_stages,
@@ -330,9 +327,8 @@ class FusedMlp2CtaSm100:
             tx_count=a_stage_bytes * 2,
             cta_layout_vmnk=cta_layout_vmnk,
         )
-        a_pipe = with_cluster_barriers(a_pipe)
         # G1 accumulator (MMA -> epilogue warps of both CTAs)
-        acc_pipe = pipeline.PipelineUmmaAsync.create(
+        acc_producer, acc_consumer = pipeline.PipelineUmmaAsync.create(
             barrier_storage=storage.acc_mbar.data_ptr(),
             num_stages=1,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
@@ -340,8 +336,7 @@ class FusedMlp2CtaSm100:
                 pipeline.Agent.Thread, size=2 * len(self.epilogue_warps)
             ),
             cta_layout_vmnk=cta_layout_vmnk,
-        )
-        acc_producer, acc_consumer = with_cluster_barriers(acc_pipe).make_participants()
+        ).make_participants()
         # y accumulator (MMA -> epilogue warps of both CTAs), once per unit
         y_pipe = pipeline.PipelineUmmaAsync.create(
             barrier_storage=storage.y_mbar.data_ptr(),
@@ -352,9 +347,8 @@ class FusedMlp2CtaSm100:
             ),
             cta_layout_vmnk=cta_layout_vmnk,
         )
-        y_pipe = with_cluster_barriers(y_pipe)
         # h operand (epilogue warpgroups of both CTAs -> MMA; released by tcgen05.commit to both CTAs)
-        h_pipe = pipeline.PipelineAsyncUmma.create(
+        h_producer, h_consumer = pipeline.PipelineAsyncUmma.create(
             barrier_storage=storage.h_mbar.data_ptr(),
             num_stages=self.h_stages,
             producer_group=pipeline.CooperativeGroup(
@@ -362,8 +356,7 @@ class FusedMlp2CtaSm100:
             ),
             consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, size=1),
             cta_layout_vmnk=cta_layout_vmnk,
-        )
-        h_producer, h_consumer = with_cluster_barriers(h_pipe).make_participants()
+        ).make_participants()
         pipeline_init_arrive(cluster_shape_mn=(2, 1), is_relaxed=True)
 
         sA = smem.allocate_tensor(

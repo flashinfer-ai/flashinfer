@@ -76,7 +76,6 @@ import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.rubin_helpers as sm107_utils
 from cutlass.cute.arch import Arch
 from cutlass.cutlass_dsl import BaseDSL, if_generate
-from flashinfer.cute_dsl.cluster_pipeline import with_cluster_barriers
 
 # Production path: diagnostics remain in the frozen baseline bundle.
 
@@ -168,13 +167,20 @@ def _store_empty_output(
 
 
 @cute.jit
+def _wait_cluster_mbarrier(mbar_ptr: cute.Pointer, phase: cutlass.Int32) -> None:
+    """Wait for the local mbarrier phase with CTA scope."""
+    cute.arch.mbarrier_wait(mbar_ptr, phase)
+
+
+@cute.jit
 def _wait_cluster_mbarrier_acquire(
     mbar_ptr: cute.Pointer, phase: cutlass.Int32
 ) -> None:
     """Cluster-scope acquire wait on a local mbarrier, shared memory only.
 
-    K slot reuse, P readiness, and correction traffic depend on a peer's
-    arrivals or transaction completions. A CTA-scoped wait misses that peer.
+    The correction payload arrives via a peer's ``st.async`` and the P
+    stage is released by a peer's ``tcgen05.commit`` multicast. The default
+    ``.acquire.cta`` wait does not cover either peer.
 
     A ``mbarrier.try_wait.parity.acquire.cluster`` would also do, but a
     cluster-scope acquire covers every state space, global included, so
@@ -199,8 +205,8 @@ def _wait_cluster_mbarrier_acquire(
 
 @cute.jit
 def _arrive_cluster_mbarrier(mbar_ptr: cute.Pointer, peer_rank: cutlass.Int32) -> None:
-    """Publish the stage to the paired CTA before it can reuse or consume it."""
-    prims.mbarrier_arrive(prims.mapa(mbar_ptr, peer_rank), scope=prims.MemScope.CLUSTER)
+    """Signal the peer mbarrier using the default CTA scope."""
+    cute.arch.mbarrier_arrive(mbar_ptr, peer_cta_rank_in_cluster=peer_rank)
 
 
 """
@@ -548,7 +554,7 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
         # slots like any others. Ring wrap (slot 6 -> 0) is safe: the halves
         # use independent per-slot views.
         self.load_k_stage = 7
-        # k_armed ABA fix (Mengyu): the notification ring must be
+        # k_armed ABA fix (Mengyu): the count-only notification ring must be
         # deeper than the K data ring. W9's lead over W10 is bounded by the 7
         # data slots plus the 2 self-produced Q-half notifications per work
         # tile (the Q fills bypass W10, so the data ring alone cannot bound
@@ -3306,10 +3312,7 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
         for _h in cutlass.range_constexpr(2):
             # ABA fix: parity wait on the 9-deep notify cursor; the 7-deep
             # issue cursor still tracks the data-ring slot to skip.
-            _wait_cluster_mbarrier_acquire(
-                k_armed_mbar_l.get_barrier(k_armed_notify_state.index),
-                k_armed_notify_state.phase,
-            )
+            k_armed_mbar_l.wait(k_armed_notify_state.index, k_armed_notify_state.phase)
             load_k_issue_state.advance()
             k_armed_notify_state.advance()
 
@@ -3338,10 +3341,7 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
             # observed + leader expect_tx armed) before writing into it.
             # ABA fix: wait on the 9-deep notify cursor; K data barrier and
             # SMEM stage addressing stay on the 7-deep issue cursor.
-            _wait_cluster_mbarrier_acquire(
-                k_armed_mbar_l.get_barrier(k_armed_notify_state.index),
-                k_armed_notify_state.phase,
-            )
+            k_armed_mbar_l.wait(k_armed_notify_state.index, k_armed_notify_state.phase)
             k_tma_bar_ptr = k_bar_base + load_k_issue_state.index
             for i in range(self.iterations_qk_latent):
                 for k in range(k_page_per_tile):
@@ -3837,9 +3837,9 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
     ) -> None:
         """Wait for and rearm this PV CTA's local P receive slot.
 
-        Each peer's bulk copy completes on the destination's local p_full.
-        The non-leader adds its own vote, waits for the copy, then signals
-        the leader. The leader waits for that vote and its own copy.
+        Each p_full counts the expected bytes and one vote. The non-leader
+        votes locally, waits for its own copy, then votes on the leader's
+        barrier. The leader waits for that vote and its own copy.
         """
         # Each QK peer bulk-copies into this PV CTA's P SMEM and completes
         # this same CTA's p_full mbarrier (same-CTA data/mbar pairing is
@@ -3847,10 +3847,14 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
         if cutlass.const_expr(arrive_self):
             with cute.arch.elect_one():
                 pv_params.p_full_mbar.arrive_mbarrier(p_mma_consumer_state.index)
-        _wait_cluster_mbarrier_acquire(
-            pv_params.p_full_mbar.get_barrier(p_mma_consumer_state.index),
-            p_mma_consumer_state.phase,
-        )
+            pv_params.p_full_mbar.wait(
+                p_mma_consumer_state.index, p_mma_consumer_state.phase
+            )
+        else:
+            _wait_cluster_mbarrier(
+                pv_params.p_full_mbar.get_barrier(p_mma_consumer_state.index),
+                p_mma_consumer_state.phase,
+            )
 
         # Arm this local receive slot for its next phase. The QK producer
         # cannot reuse P until the UMMA completion releases p_empty, so the
@@ -4266,7 +4270,7 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
         # Wait acquire.cluster for the PV CTA's release.cluster arrival on this
         # local cor_empty barrier. The producer state starts with phase=1 so the
         # first p_cor_stage acquires fall through.
-        _wait_cluster_mbarrier_acquire(
+        _wait_cluster_mbarrier(
             softmax_params.cor_empty_mbar.get_barrier(p_cor_producer_state.index),
             p_cor_producer_state.phase,
         )
@@ -5526,7 +5530,7 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
         # mcast_mode_mn=(1,0): restrict the consumer-release arrival mask to the
         # 2-CTA UMMA pair (the V mode). With the default (1,1) the mask would
         # also span the cluster M mode (both pairs of the 4-CTA cluster).
-        load_qkv = pipeline.PipelineTmaUmma.create(
+        return pipeline.PipelineTmaUmma.create(
             barrier_storage=load_qkv_mbar_ptr,
             num_stages=load_stages,
             producer_group=load_qkv_producer_group,
@@ -5536,7 +5540,6 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
             mcast_mode_mn=(1, 0),
             defer_sync=True,
         )
-        return with_cluster_barriers(load_qkv)
 
     def make_and_init_mma_s_pipeline(
         self, mma_s_mbar_ptr, cta_layout_vmnk
@@ -5562,7 +5565,7 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
             pipeline.Agent.Thread,
             consumer_thread_size,
         )
-        mma_s = pipeline.PipelineUmmaAsync.create(
+        return pipeline.PipelineUmmaAsync.create(
             barrier_storage=mma_s_mbar_ptr,
             num_stages=self.mma_s_stage,
             producer_group=mma_s_producer_group,
@@ -5570,7 +5573,6 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
-        return with_cluster_barriers(mma_s)
 
     def make_and_init_mma_o_pipeline(
         self, mma_o_mbar_ptr, cta_layout_vmnk
@@ -5599,7 +5601,7 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
             pipeline.Agent.Thread,
             consumer_thread_size,
         )
-        mma_o = pipeline.PipelineUmmaAsync.create(
+        return pipeline.PipelineUmmaAsync.create(
             barrier_storage=mma_o_mbar_ptr,
             num_stages=self.mma_o_stage,
             producer_group=mma_o_producer_group,
@@ -5607,7 +5609,6 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
-        return with_cluster_barriers(mma_o)
 
     @cute.jit
     def preferred_clc_producer(
@@ -5648,7 +5649,7 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
         num_consumer_threads: int,
     ) -> pipeline.PipelineClcFetchAsync:
         """Create the one-stage CLC response broadcast pipeline."""
-        clc = pipeline.PipelineClcFetchAsync.create(
+        return pipeline.PipelineClcFetchAsync.create(
             barrier_storage=clc_mbar_ptr,
             num_stages=self.num_clc_stage,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
@@ -5659,8 +5660,6 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
-        # CTA 0 broadcasts the response and collects empty arrivals from all CTAs.
-        return with_cluster_barriers(clc)
 
     @cute.jit
     def make_clc_consumer(self, clc_pipeline):
@@ -6948,7 +6947,7 @@ class _MixedFallbackPrep(_MixedFallbackBase):
         cta_layout_vmnk: cute.Layout,
         num_consumer_threads: int,
     ) -> pipeline.PipelineClcFetchAsync:
-        clc = pipeline.PipelineClcFetchAsync.create(
+        return pipeline.PipelineClcFetchAsync.create(
             barrier_storage=clc_mbar_ptr,
             num_stages=1,
             producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),
@@ -6959,8 +6958,6 @@ class _MixedFallbackPrep(_MixedFallbackBase):
             cta_layout_vmnk=cta_layout_vmnk,
             defer_sync=True,
         )
-        # CTA 0 broadcasts the response and collects empty arrivals from all CTAs.
-        return with_cluster_barriers(clc)
 
     @cute.jit
     def make_clc_consumer(self, clc_pipeline):
