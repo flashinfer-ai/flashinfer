@@ -14,6 +14,8 @@
 
 """Replay packed GDP on each route, including a stale plan and changed gates."""
 
+import weakref
+
 import pytest
 import torch
 
@@ -33,6 +35,33 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture
 def enabled(monkeypatch):
     monkeypatch.setattr(cake, "_PACKED_SCAN", True)
+
+
+def test_packed_eager_workspace_lifetime(enabled, monkeypatch):
+    """A packed call must not grow or evict the stream's ordinary eager cache."""
+    stream = torch.cuda.Stream(device=bw._device())
+    key = (bw._device().index or 0, stream.cuda_stream)
+    allocate = cake._zx_buffers
+    refs = []
+
+    def observe(*args, **kwargs):
+        buf = allocate(*args, **kwargs)
+        refs.extend(weakref.ref(x) for x in (buf.tws, buf.cws))
+        return buf
+
+    monkeypatch.setattr(cake, "_ZX_BUFS_EAGER", {})
+    monkeypatch.setattr(cake, "_zx_buffers", observe)
+    with torch.cuda.stream(stream):
+        inputs = bw._inputs([8192], 40, [1], seed=42)
+        inputs["g"].fill_(0.75)
+        bw._call(inputs, "cake")
+        assert key not in cake._ZX_BUFS_EAGER
+        small = allocate(bw._device(), 4, 1, 128, 128, stream, False)
+        inputs["g"].fill_(0.9999)
+        out, state = bw._call(inputs, "cake")
+        assert cake._ZX_BUFS_EAGER[key] is small
+        assert len(refs) == 4 and all(ref() is None for ref in refs)
+        assert out.isfinite().all() and state.isfinite().all()
 
 
 @bw.needs_cudnn

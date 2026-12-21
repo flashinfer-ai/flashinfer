@@ -2490,12 +2490,13 @@ def _tmap_workspace(
 # ZX ROUTE (see the registry): a routed call's route words (the ZX program's tensormap slots, the mode word after them
 # and the probe's copy of the C program's item table) and the ZX program's tile workspace and workspace. No buffer
 # needs zeros at the launch: the probe writes the route words and, on a slow call, zeroes the workspace's flag words;
-# every other word is scratch the launch writes before it reads, so no word lives from one call to the next. Eager
-# calls take the resident buffers of their (device, stream), replaced by larger ones on demand (stream-ordered). A
+# every other word is scratch the launch writes before it reads, so no word lives from one call to the next. Ordinary
+# eager calls take the resident buffers of their (device, stream), replaced by larger ones on demand. Packed calls
+# use temporary buffers on the launch stream to avoid retaining a large correction workspace on idle streams. A
 # routed call under CUDA graph capture takes buffers of its own, allocated in the capture as the C program's tensormap
 # workspace is: a capture through torch takes them from the graph's private memory pool, which keeps them as long as
 # the graph lives and gives them to no other work meanwhile, so the graph retains no user object (about 2 us at every
-# replay) for buffers of up to about 530 MiB.  The capture drops the stream's resident buffers (the next eager call on
+# replay) for the buffers. The capture drops the stream's resident buffers (the next ordinary eager call on
 # it takes new ones), so the capture and its warm-up hold one set of buffers between them, as before.
 _ZX_SLOT_WORDS = (
     _loader.ZX_TMAP_SLOT_BYTES // 4
@@ -2577,9 +2578,11 @@ def _zx_buffers(
     cws_bytes: int,
     stream: torch.cuda.Stream,
     capturing: bool,
+    *,
+    cache_eager: bool = True,
 ) -> _ZxBufs:
     """The buffers of a routed launch (at least ``ctab_words`` words of the C program's copy, ``slots`` tensormap slots
-    and the workspaces' bytes): the resident buffers of an eager call's stream, or a captured call's own.  ``stream``
+    and the workspaces' bytes): resident on the stream for cached eager calls, otherwise private to this call. ``stream``
     is the current stream of ``device`` and ``capturing`` whether it captures."""
 
     def fresh(old):
@@ -2609,6 +2612,10 @@ def _zx_buffers(
     if capturing:
         # the call's own buffers, allocated in the capture (the graph's memory): no user object, nothing kept here
         _ZX_BUFS_EAGER.pop((index, raw), None)
+        return fresh(None)
+    if not cache_eager:
+        # Both correction consumers use the allocating stream. PyTorch can
+        # safely recycle the storage as soon as their launches are enqueued.
         return fresh(None)
     bufs = _ZX_BUFS_EAGER.get((index, raw))
     if bufs is None or not bufs.fits(ctab_words, slots, tws_bytes, cws_bytes):
@@ -2762,7 +2769,7 @@ def _item_table(
 # Whether a Blackwell call whose state form has a prefill-rows program may leave its one-token sequences to it (the
 # registry's HYBRID ROWS rule decides per batch).
 _PREFILL_ROWS_HYBRID = True
-# The H40 correction table can require an additional 472 MiB per live graph.
+# At 64K, H40 correction reserves about 3.58 GiB per live graph.
 _PACKED_SCAN = os.environ.get("FLASHINFER_GDP_PACKED_SCAN", "0") == "1"
 
 
@@ -2928,7 +2935,7 @@ def _run_blackwell_v6(
         placeholder = torch.empty((1,), dtype=dtype, device=device)
     if zx is not None:
         # ZX ROUTE: the route words, the C program's and the ZX program's tensormap slots and the ZX workspaces (the
-        # resident buffers of this stream or capture: no allocation per call)
+        # packed eager calls release these to the allocator after launch)
         bufs = _zx_buffers(
             device,
             len(launch.words) // 4,
@@ -2937,6 +2944,7 @@ def _run_blackwell_v6(
             zx.cws_bytes,
             stream,
             capturing,
+            cache_eager=packed is None,
         )
         tmap_ws = bufs.ctmap(launch.grid)
     elif capturing:

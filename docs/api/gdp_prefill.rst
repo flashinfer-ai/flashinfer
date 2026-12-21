@@ -49,9 +49,11 @@ Changing sequence lengths requires recapture as usual.
 Both branches reserve workspace even when the probe selects the split.
 For 40 heads, correction alone needs about 472 MiB at 8192 tokens,
 938 MiB at 16384, up to 1.83 GiB at 32768 and 3.58 GiB at 65536 per live
-captured call. For 10 heads at 65536 it needs about 933 MiB. Eager calls
-reuse workspace on their stream. Check available memory and benchmark
-the intended batch and decay distribution before enabling this option.
+captured call. For 10 heads at 65536 it needs about 933 MiB. Eager packed
+calls return correction buffers to the PyTorch allocator after launch.
+The allocator may keep the memory reserved for reuse. Graph captures keep
+their own workspace for replay. Check available memory and benchmark the
+intended batch and decay distribution before enabling this option.
 
 .. currentmodule:: flashinfer.gdp_prefill
 
