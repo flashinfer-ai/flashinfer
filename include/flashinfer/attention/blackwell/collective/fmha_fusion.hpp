@@ -111,11 +111,18 @@ struct CausalMask : NoMask {
                                     ProblemSize const& problem_size) {
     // See note below on different ways to think about causal attention
     // Again, we'd add the offset_q into the max_blocks_q calculation
-    int offset_q = int(get<1>(problem_size)) - int(get<0>(problem_size));
-    int max_blocks_k = Base::get_trip_count(blk_coord, tile_shape, problem_size);
-    int max_blocks_q =
-        ceil_div((get<0>(blk_coord) + 1) * get<0>(tile_shape) + offset_q, get<1>(tile_shape));
-    return std::min(max_blocks_k, max_blocks_q);
+    int64_t kv_len = int64_t(get<1>(problem_size));
+    int64_t qo_len = int64_t(get<0>(problem_size));
+    if (kv_len <= 0 || qo_len <= 0) {
+      return 0;
+    }
+    int64_t tile_q = int64_t(get<0>(tile_shape));
+    int64_t tile_k = int64_t(get<1>(tile_shape));
+    int64_t offset_q = kv_len - qo_len;
+    int64_t max_blocks_k = (kv_len + tile_k - 1) / tile_k;
+    int64_t max_k_end = (int64_t(get<0>(blk_coord)) + 1) * tile_q + offset_q;
+    int64_t max_blocks_q = (max_k_end <= 0) ? 0 : ((max_k_end + tile_k - 1) / tile_k);
+    return int(max_blocks_k < max_blocks_q ? max_blocks_k : max_blocks_q);
   }
 
   template <class BlkCoord, class TileShape, class ProblemSize>

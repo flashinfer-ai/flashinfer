@@ -121,6 +121,7 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
     } pipelines;
 
     cutlass::arch::ClusterBarrier barrier_O;
+    cutlass::arch::ClusterBarrier barrier_empty;
     uint32_t tmem_base_ptr;
   };
 
@@ -316,6 +317,7 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
 
     if (role == WarpRole::Load && lane_predicate) {
       shared_storage.barrier_O.init(/*num_threads=*/1);
+      shared_storage.barrier_empty.init(/*num_threads=*/1);
     }
 
     __syncthreads();
@@ -380,7 +382,8 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
           continue;
         }
 
-        if (get<1>(logical_problem_shape) == 0) {  // kv_len == 0
+        if (typename CollectiveMainloop::Mask{}.get_trip_count(blk_coord, TileShape{},
+                                                               logical_problem_shape) <= 0) {
           continue;
         }
 
@@ -397,6 +400,7 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
     } else if (role == WarpRole::Correction) {
       cutlass::arch::warpgroup_reg_dealloc<NumRegsCorrection>();
 
+      int empty_phase = 0;
       CUTLASS_PRAGMA_NO_UNROLL
       for (; tile_scheduler.is_valid(); ++tile_scheduler) {
         auto blk_coord = tile_scheduler.get_block_coord();
@@ -408,7 +412,10 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
           continue;
         }
 
-        if (get<1>(logical_problem_shape) == 0) {  // kv_len == 0
+        if (typename CollectiveMainloop::Mask{}.get_trip_count(blk_coord, TileShape{},
+                                                               logical_problem_shape) <= 0) {
+          shared_storage.barrier_empty.wait(empty_phase);
+          empty_phase ^= 1;
           mainloop.correction_empty(blk_coord, params.mainloop, logical_problem_shape,
                                     params.problem_shape, shared_storage.epilogue,
                                     pipeline_corr_epi, pipeline_corr_epi_producer_state, epilogue);
@@ -448,7 +455,8 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
           continue;
         }
 
-        if (get<1>(logical_problem_shape) == 0) {  // kv_len == 0
+        if (typename CollectiveMainloop::Mask{}.get_trip_count(blk_coord, TileShape{},
+                                                               logical_problem_shape) <= 0) {
           continue;
         }
 
@@ -466,7 +474,9 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
 
       CUTLASS_PRAGMA_NO_UNROLL
       for (; tile_scheduler.is_valid(); ++tile_scheduler) {
-        shared_storage.barrier_O.wait((work_idx + 1) % 2);
+        if (work_idx != 0) {
+          shared_storage.barrier_O.wait((work_idx + 1) % 2);
+        }
         auto blk_coord = tile_scheduler.get_block_coord();
 
         auto logical_problem_shape =
@@ -476,7 +486,11 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
           continue;
         }
 
-        if (get<1>(logical_problem_shape) == 0) {  // kv_len == 0
+        if (typename CollectiveMainloop::Mask{}.get_trip_count(blk_coord, TileShape{},
+                                                               logical_problem_shape) <= 0) {
+          if (lane_predicate) {
+            shared_storage.barrier_empty.arrive(0, lane_predicate);
+          }
           work_idx++;
           continue;
         }

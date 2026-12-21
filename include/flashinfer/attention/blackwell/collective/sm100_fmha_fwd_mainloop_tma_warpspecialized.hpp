@@ -1032,7 +1032,8 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     Tensor sO = make_tensor(make_smem_ptr(shared_storage_epi.smem_o.data()),
                             typename TensorStorageEpi::SmemLayoutO{});
     Tensor gLSE = make_tensor(make_gmem_ptr(epilogue.params.ptr_LSE), epilogue.params.layout_LSE);
-    correction_epilogue(params.scale_output / tTMEM_LOADVrS(kIdxFinalRowSum), _0{}, sO);
+    float row_sum_0 = tTMEM_LOADVrS(kIdxFinalRowSum);
+    correction_epilogue(row_sum_0 > 0.0f ? (params.scale_output / row_sum_0) : 0.0f, _0{}, sO);
     if (epilogue.params.ptr_LSE != nullptr) {
       int qo_tile_idx = get<0>(blk_coord);
       int qo_head_idx = get<2, 0>(blk_coord);
@@ -1069,7 +1070,8 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     pipeline_o.consumer_wait(pipeline_o_consumer_state);
     pipeline_epi.producer_acquire(pipeline_epi_producer_state);
 
-    correction_epilogue(params.scale_output / tTMEM_LOADVrS(kIdxFinalRowSum), _1{}, sO);
+    float row_sum_1 = tTMEM_LOADVrS(kIdxFinalRowSum);
+    correction_epilogue(row_sum_1 > 0.0f ? (params.scale_output / row_sum_1) : 0.0f, _1{}, sO);
 
     if (epilogue.params.ptr_LSE != nullptr) {
       int qo_tile_idx = get<0>(blk_coord);
