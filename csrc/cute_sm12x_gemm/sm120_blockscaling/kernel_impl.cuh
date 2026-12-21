@@ -217,7 +217,6 @@ struct SM120BlockScalingGemmKernel {
       copy_if(scale_copy_b, tBpSFB, tBgSFB(_, _, k_tile_idx), tBsSFB(_, _, sf_stage));
       cutlass::arch::cpasync_barrier_arrive_noinc(
           recast_ptr<ProducerBarrierType>(&sf_full_barrier));
-      cute::cp_async_fence();
       ++sf_stage;
       if (sf_stage == KT::SFConfig::SF_Stages) {
         sf_stage = 0;
@@ -348,7 +347,6 @@ struct SM120BlockScalingGemmKernel {
       copy_if(scale_copy_b, tBpSFB, tBgSFB(_, _, k_tile_idx), tBsSFB(_, _, sf_stage));
       cutlass::arch::cpasync_barrier_arrive_noinc(
           recast_ptr<ProducerBarrierType>(&sf_full_mbar[sf_stage]));
-      cute::cp_async_fence();
       ++sf_stage;
       if (sf_stage == KT::SFConfig::SF_Stages) {
         sf_stage = 0;
@@ -719,8 +717,6 @@ struct SM120BlockScalingGemmKernel {
                     sf_stage, sf_phase, store_phase);
           }
         }
-        // The stage mbarriers notify consumers. Drain this lane's scale copies before exit.
-        cute::cp_async_wait<0>();
         __syncwarp();
       } else {
         if constexpr (KT::kUseTmaStore) {

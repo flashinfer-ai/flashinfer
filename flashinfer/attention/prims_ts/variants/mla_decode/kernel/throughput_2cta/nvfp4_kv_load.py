@@ -28,15 +28,6 @@ from ..device.nvfp4_kv import (
 
 
 @cute.jit
-def arm_raw_load(barrier, tx_bytes: cutlass.Constexpr[int], reset=False):
-    """Initialize once per work tile, then advance the raw barrier every KV tile."""
-    if reset:
-        prims.mbarrier_init(barrier, 1)
-        prims.fence_mbarrier_init()
-    prims.mbarrier_arrive_expect_tx(barrier, tx_bytes)
-
-
-@cute.jit
 def convert_k_and_exchange_v(
     kraw,
     kdst,
@@ -198,17 +189,14 @@ def load_nvfp4_source_stage(
     loop = Int32(stage_info.loop_offset)
     if fp8_source or loop == Int32(0):
         if prims.elect_sync():
-            if fp8_source:
-                arm_raw_load(raw_bar, 8 * 512, loop == Int32(0))
-            else:
-                arm_raw_load(raw_bar, raw_bytes, True)
+            prims.mbarrier_arrive_expect_tx(
+                raw_bar, 8 * 512 if fp8_source else raw_bytes
+            )
             for q in cutlass.range_constexpr(2):
                 rows = load_shared_row_quad(
                     k.smem_sparse_offsets, base + warp * Int32(8) + Int32(q * 4)
                 )
                 issue_k_gathers(k, raw, kdst, raw_bar, rows, q, warp, fp8_source)
-        # All lanes wait on the raw barrier initialized by the elected lane.
-        cute.arch.sync_warp()
     has_next = loop + Int32(1) < Int32(stage_info.work_tile.k_tile_count)
     next_stage = Int32(0)
     if has_next:
@@ -226,7 +214,9 @@ def load_nvfp4_source_stage(
             current.phase ^ Int32(next_stage == Int32(0)),
         )
         k.page_window.pipeline.consumer_wait(upcoming)
-    wait_raw_load(raw_bar, loop & Int32(1))
+    # Each K commit advances the raw gather by one phase, including FP8 tiles.
+    # The producer count persists across work tiles while loop_offset restarts.
+    wait_raw_load(raw_bar, k.producer_state.count & Int32(1))
     if fp8_source:
         convert_k_and_exchange_v(
             raw,
@@ -262,7 +252,7 @@ def load_nvfp4_source_stage(
         next_base = next_stage * Int32(128) + cta * Int32(64) + warp * Int32(8)
         next_fp8 = tile_is_fp8(k, stage_info, loop + Int32(1))
         if not next_fp8 and prims.elect_sync():
-            arm_raw_load(raw_bar, raw_bytes)
+            prims.mbarrier_arrive_expect_tx(raw_bar, raw_bytes)
             rows0 = load_shared_row_quad(k.smem_sparse_offsets, next_base)
             rows1 = load_shared_row_quad(k.smem_sparse_offsets, next_base + Int32(4))
             issue_k_gathers(k, raw, kdst, raw_bar, rows0, 0, warp, False)

@@ -186,11 +186,9 @@ def _wait_cluster_mbarrier_acquire(
 ) -> None:
     """Cluster-scope acquire wait on a local mbarrier, shared memory only.
 
-    Needed when the data read after the wait was written by a PEER CTA's
-    thread via ``st.async`` (its complete-tx releases at cluster scope). The
-    default ``.acquire.cta`` wait only synchronizes with releases by this
-    CTA's own threads (and its own async proxy), so the plain wait gives no
-    happens-before edge to the peer's store.
+    The correction payload arrives via a peer's ``st.async`` and the P
+    stage is released by a peer's ``tcgen05.commit`` multicast. The default
+    ``.acquire.cta`` wait does not cover either peer.
 
     A ``mbarrier.try_wait.parity.acquire.cluster`` would also do, but a
     cluster-scope acquire covers every state space, global included, so
@@ -201,7 +199,7 @@ def _wait_cluster_mbarrier_acquire(
     ``fence.acquire.sync_restrict::shared::cluster.cluster`` (the acquire
     pattern of ISA section 8.8), which emits no SASS instruction.
     ``cute.arch.mbarrier_wait`` has no scope or order argument, so this uses
-    the Primitives wrappers. Used only on the corr RAW site.
+    the Primitives wrappers.
     """
     while not prims.mbarrier_try_wait_parity(
         mbar_ptr,
@@ -2627,8 +2625,9 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
                 # Drain both groups' final PV multicasts before the QK CTA exits.
                 if warp_idx == self.compute_warp_ids[0]:
                     for _ in cutlass.range_constexpr(self.p_stage):
-                        p_empty_mbar.wait(
-                            p_producer_state.index, p_producer_state.phase
+                        _wait_cluster_mbarrier_acquire(
+                            p_empty_mbar.get_barrier(p_producer_state.index),
+                            p_producer_state.phase,
                         )
                         p_producer_state.advance()
             else:
@@ -4890,8 +4889,9 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
         # P acquire BEFORE touching the staging buffer: the previous bulk
         # copy of this group's stage has fully read the staging only once the
         # PV pair consumed it (p_empty released via tcgen05.commit multicast).
-        softmax_params.p_empty_mbar.wait(
-            p_mma_producer_state.index, p_mma_producer_state.phase
+        _wait_cluster_mbarrier_acquire(
+            softmax_params.p_empty_mbar.get_barrier(p_mma_producer_state.index),
+            p_mma_producer_state.phase,
         )
         # Guide-optimal STS -> bulk sequence (memory-model guide §5):
         # STS -> fence.proxy.async.shared::cta -> bar.sync -> elect issue.

@@ -631,7 +631,12 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
       }
       if ((EXACT ? rank < active : g < T) && do_comb) ++cnt;
     }
-    if (do_gate) cluster_bar_publish();
+    if (do_gate) {
+      // Only thread 0 writes gateb, and it writes its own CTA's shared memory.
+      if (tid == 0) asm volatile("fence.release.sync_restrict::shared::cta.cluster;" ::: "memory");
+      cluster_arrive_relaxed();
+      cluster_wait();
+    }
 
     // --------- pre-gated layer input -------------------------------------
     if (do_gate) {

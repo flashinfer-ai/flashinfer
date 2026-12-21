@@ -278,6 +278,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
             umma_mbar_1: cute.struct.MemRange[cutlass.Int64, self.num_umma_stages * 2]
             # SFB WAR-closure mbarrier pair (1 stage: full + unused empty).
             sfb_war_mbar: cute.struct.MemRange[cutlass.Int64, 2]
+            sfb_ready_mbar: cute.struct.MemRange[cutlass.Int64, 1]
             tmem_holding_buf: cutlass.Int32
 
         self.kernel(
@@ -544,6 +545,12 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
             pipeline.PipelineUserType.Consumer, 1
         )
 
+        # One elected lane commits all Q-scale copies. Both UMMA warps
+        # wait for completion before reading SFB in the new Q block.
+        sfb_ready = storage.sfb_ready_mbar.data_ptr()
+        if tidx == 0:
+            cute.arch.mbarrier_init(sfb_ready, 1)
+
         umma_prod_state_0 = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.num_umma_stages
         )
@@ -564,10 +571,6 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
         )  # Math threads plus one warp per MMA group.
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=1, num_threads=tmem_alloc_num_threads
-        )
-        # Order warp 0's TMEM scale copy before warp 1 reads SFB. The Q pipeline covers SMEM.
-        _sfb_sync_barrier = pipeline.NamedBarrier(
-            barrier_id=2, num_threads=32 * self.num_groups
         )
         tmem = indexer_memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
@@ -937,6 +940,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
             if is_leader_cta:
                 num_k_blocks = cute.size(tCrA_0.shape[2])
                 q_stage_0 = cutlass.Int32(0)
+                sfb_phase = cutlass.Int32(0)
 
                 while has_work:
                     q_block_idx_old = prev_q_block_idx
@@ -948,7 +952,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                     # Wait for Q pipeline when the Q block changes
                     if q_block_idx != q_block_idx_old:
                         if q_block_idx_old < num_q_blocks:
-                            # Commit MMAs before replacing Q scales; wait::st covers only the S2T store.
+                            # Commit outstanding MMAs before overwriting their scales.
                             sfb_war_pipeline.producer_commit(sfb_war_prod_state)
                             q_cons_state_umma_0.advance()
                         q_pipeline.consumer_wait(q_cons_state_umma_0)
@@ -1009,11 +1013,10 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                             )
                             tCtSFB_s2t = thr_copy_s2t_sfb.partition_D(tCtSFB_compact)
                             cute.copy(tiled_copy_s2t_sfb, tCsSFB_s2t, tCtSFB_s2t)
-                        # Fence both S2T writes, then synchronize the UMMA warps before warp 1 reads SFB.
-                        tmem_thread_fence(before=True)
-                        subset_barrier(
-                            barrier_id=2, number_of_threads=32 * self.num_groups
-                        )
+                        with cute.arch.elect_one():
+                            tcgen05.commit(sfb_ready)
+                        cute.arch.mbarrier_wait(sfb_ready, sfb_phase)
+                        sfb_phase ^= 1
                         tmem_thread_fence(before=False)
 
                     # Wait for KV, then TMEM capacity. Padded iterations compute unused results.
@@ -1140,6 +1143,7 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
             if is_leader_cta:
                 num_k_blocks_1 = cute.size(tCrA_1.shape[2])
                 q_stage_1 = cutlass.Int32(0)
+                sfb_phase = cutlass.Int32(0)
 
                 while has_work:
                     q_block_idx_old = prev_q_block_idx
@@ -1157,11 +1161,8 @@ class FP4PrefillMQALogitsKernel(_BaseKernel):
                             q_cons_state_umma_1.advance()
                         q_pipeline.consumer_wait(q_cons_state_umma_1)
                         q_stage_1 = q_cons_state_umma_1.index + self.num_q_stages
-                        # Warp 0 owns the Q-scale copy. Warp 1 waits for cross-warp TMEM visibility
-                        # before reading SFB; the Q pipeline covers only TMA-to-SMEM ordering.
-                        subset_barrier(
-                            barrier_id=2, number_of_threads=32 * self.num_groups
-                        )
+                        cute.arch.mbarrier_wait(sfb_ready, sfb_phase)
+                        sfb_phase ^= 1
                         tmem_thread_fence(before=False)
 
                     # Unconditional UMMA
