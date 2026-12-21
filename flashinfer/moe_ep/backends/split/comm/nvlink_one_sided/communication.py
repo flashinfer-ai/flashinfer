@@ -314,7 +314,7 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             dispatch_bytes,
             combine_input_bytes,
             config.eplb_stats_num_experts,
-            self.sentinel_max_tokens,
+            self._sentinel_max_tokens,
             sentinel_format_index,
             params.hidden_size,
             metainfo,
@@ -348,14 +348,14 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             # No peer may publish into this workspace until every rank has
             # cleared its own slice.
             comm.barrier()
-            if self.sentinel_max_tokens and self.ep_rank == 0:
+            if self._sentinel_max_tokens and self.ep_rank == 0:
                 sentinel_bytes = size - int(
                     metainfo[self._index.SENTINEL_STATE_OFFSET_INDEX]
                 )
                 logger.info(
                     "NVLink one-sided sentinel protocol: steps of up to %d tokens per "
                     "rank, %.1f MiB of workspace per rank",
-                    self.sentinel_max_tokens,
+                    self._sentinel_max_tokens,
                     sentinel_bytes / (1 << 20),
                 )
             state = {
@@ -424,16 +424,8 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         return view
 
     @property
-    def sentinel_max_tokens(self) -> int:
-        """Largest step, in tokens per rank, that the sentinel protocol takes; 0
-        when this instance does not use it. Fixed at construction: the
-        workspace's sentinel regions are sized for it."""
-        return self._sentinel_max_tokens
-
-    @property
-    def sentinel_enabled(self) -> bool:
-        """Whether the sentinel protocol is available to this instance's steps."""
-        return self._state is not None and self.sentinel_max_tokens > 0
+    def _sentinel_enabled(self) -> bool:
+        return self._state is not None and self._sentinel_max_tokens > 0
 
     def _sentinel_carries(
         self,
@@ -450,7 +442,7 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         Depends only on values every rank passes alike, so all ranks take the
         same protocol.
         """
-        if tokens_per_rank > self.sentinel_max_tokens or eplb_local_stats is not None:
+        if tokens_per_rank > self._sentinel_max_tokens or eplb_local_stats is not None:
             return False
         row = self._sentinel_row
 
@@ -853,30 +845,45 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         state.clear()
 
     @property
-    def lamport_enabled(self) -> bool:
-        """Alias of :attr:`sentinel_enabled`.
-
-        .. deprecated:: 0.7.5
-            Use :attr:`sentinel_enabled`. Scheduled for removal in v0.9.0.
-        """
+    def sentinel_enabled(self) -> bool:
+        """Deprecated. Whether sentinel is available to this instance."""
         warnings.warn(
-            "NVLinkOneSidedAlltoAll.lamport_enabled is deprecated; use sentinel_enabled.",
+            "NVLinkOneSidedAlltoAll.sentinel_enabled is deprecated. "
+            "Dispatch selects the protocol for each step.",
             DeprecationWarning,
             stacklevel=2,
         )
-        return self.sentinel_enabled
+        return self._sentinel_enabled
+
+    @property
+    def sentinel_max_tokens(self) -> int:
+        """Deprecated. Sentinel workspace capacity in tokens per rank."""
+        warnings.warn(
+            "NVLinkOneSidedAlltoAll.sentinel_max_tokens is deprecated. "
+            "Dispatch selects the protocol for each step.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self._sentinel_max_tokens
+
+    @property
+    def lamport_enabled(self) -> bool:
+        """Deprecated since v0.7.5. Scheduled for removal in v0.9.0."""
+        warnings.warn(
+            "NVLinkOneSidedAlltoAll.lamport_enabled is deprecated and will be "
+            "removed in v0.9.0.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self._sentinel_enabled
 
     @property
     def lamport_max_tokens(self) -> int:
-        """Alias of :attr:`sentinel_max_tokens`.
-
-        .. deprecated:: 0.7.5
-            Use :attr:`sentinel_max_tokens`. Scheduled for removal in v0.9.0.
-        """
+        """Deprecated since v0.7.5. Scheduled for removal in v0.9.0."""
         warnings.warn(
-            "NVLinkOneSidedAlltoAll.lamport_max_tokens is deprecated; use "
-            "sentinel_max_tokens.",
+            "NVLinkOneSidedAlltoAll.lamport_max_tokens is deprecated and will be "
+            "removed in v0.9.0.",
             DeprecationWarning,
             stacklevel=2,
         )
-        return self.sentinel_max_tokens
+        return self._sentinel_max_tokens

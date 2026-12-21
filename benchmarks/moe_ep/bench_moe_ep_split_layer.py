@@ -549,7 +549,7 @@ def main() -> None:
         event_times, span_times, kernels = timings
         if metadata["sentinel_max_tokens"] is None:
             metadata["sentinel_max_tokens"] = getattr(
-                layer._communication, "sentinel_max_tokens", None
+                layer._communication, "_sentinel_max_tokens", None
             )
         times = resolve_times(event_times, span_times, kernels, metadata, label, _TAG)
         output: Dict[str, Any] = {
