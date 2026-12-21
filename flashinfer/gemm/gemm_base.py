@@ -7979,8 +7979,8 @@ def mm_fp8(
           :func:`bmm_fp8` (batch 1) on the unprocessed weight.
         - "auto": picks by weight layout. The prepared weight runs
           "trtllm_low_latency". The unprocessed weight runs cuBLAS / CUTLASS / cuDNN,
-          autotuned over the three when autotuning is on; untuned it runs cuBLAS
-          first on SM107 and CUTLASS first elsewhere (as ``bmm_fp8(backend="auto")``).
+          autotuned over the three when autotuning is on; untuned it uses the same
+          architecture- and shape-dependent preference order as ``bmm_fp8(backend="auto")``.
         - "cake": the generated sm_107a FP8 decode programs
           (``flashinfer.gemm.cake_fp8_e4m3_e5m2_decode_gemm``): ``a`` e4m3 and the
           unprocessed ``b`` e5m2, both contiguous, ``alpha=None`` (no scale),
@@ -13131,6 +13131,21 @@ def _heuristic_func_bmm_fp8(
                 )
         else:
             heuristic_backends.append("cudnn")
+
+    # SM12x CUTLASS copies the full weight to pad N to 128. In the
+    # measured M ranges prefer cuBLAS when that copy is needed. With
+    # aligned N the winner varies across devices and cache conditions.
+    # Keep CUTLASS first for unaligned K: cuBLASLt can find no algorithm.
+    if (
+        "cutlass_sm12x" in heuristic_backends
+        and "cublas" in heuristic_backends
+        and n % 128 != 0
+        and n % 16 == 0
+        and k % 16 == 0
+        and (m <= 2 or 33 <= m <= 128)
+    ):
+        heuristic_backends.remove("cutlass_sm12x")
+        heuristic_backends.append("cutlass_sm12x")
 
     # On SM107 cuBLAS is the faster untuned default; autotuning still tries all.
     if is_sm107_supported and "cublas" in heuristic_backends:
