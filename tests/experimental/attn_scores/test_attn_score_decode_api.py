@@ -141,6 +141,38 @@ def test_page_sizes_and_batches_match_reference(page_size, batch, max_keys):
     )
 
 
+def test_million_key_decode_then_short_replay():
+    keys = 1 << 20
+    case = decode_case([keys], 1, 4, page_size=64, max_keys=keys)
+    wrapper = make_wrapper(case, heads=4, max_keys=keys)
+    check_decode(run_eager(wrapper, case), case, 512)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        indices = wrapper.run(case.q, case.weights, case.pool)
+    case.seq_lens.fill_(3073)
+    indices.fill_(-1)
+    graph.replay()
+    check_decode(indices, case, 512)
+
+
+def test_decode_sampling_and_bank_limits():
+    from flashinfer import ThrowawayTopKSpec
+
+    case = decode_case([8192], 1, 8, page_size=64, max_keys=8192)
+
+    def wrapper(**limits):
+        return make_wrapper(
+            case, heads=8, max_keys=8192, spec=ThrowawayTopKSpec(**limits)
+        )
+
+    with pytest.raises(ValueError, match="max_samples"):
+        wrapper(max_samples=256)
+    with pytest.raises(ValueError, match="max_candidates"):
+        wrapper(max_candidates=512)
+    with banked_publication(), pytest.raises(ValueError, match="max_num_banks"):
+        run_eager(wrapper(max_samples=512, max_num_banks=1), case)
+
+
 def test_fast_relu_sampler_mask_matches_reference():
     from flashinfer.experimental.attn_scores.prims_ts import use_tactic
     from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_tactics import (

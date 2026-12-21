@@ -7230,9 +7230,30 @@ def test_return_scores_for_short_mxfp4_rows():
     op.plan(short_qo, short_qo, num_query_rows=rows // 2)
     normal = full((keys, 4), 127, torch.uint8)
     half = rows // 2
-    op.run(q[:half], w[:half], k, k_scale=ks, q_scale=qs[:half])
+
+    def check_rows(count, scale):
+        selected, values = op.run(
+            q[:count], w[:count], k, k_scale=scale, q_scale=qs[:count]
+        )
+        assert selected.shape == values.shape == (count, 512)
+        assert op.error.item() == 0
+        ends = torch.arange(1, count + 1, device="cuda") // 2
+        expected = torch.arange(512, device="cuda").expand(count, -1)
+        expected = expected.masked_fill(expected >= ends[:, None], -1)
+        assert torch.equal(selected.sort(1).values, expected.sort(1).values)
+        live = selected > 0 if scale is ks else selected >= 0
+        exponent = -152 if scale is ks else -76
+        assert (values[live] == math.ldexp(128 * 36 * heads, exponent)).all()
+        assert torch.isneginf(values[~live]).all()
+
+    check_rows(half, ks)
     op.plan(qo, qo)
-    op.run(q, w, k, k_scale=normal, q_scale=qs)
+    # A bad scale extent is rejected before warmup. The original binding
+    # must still work, and the corrected pool can then be prepared.
+    with pytest.raises(ValueError, match="k_scale"):
+        op.run(q, w, k, k_scale=normal[:-1], q_scale=qs)
+    check_rows(rows, ks)
+    check_rows(rows, normal)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         ids, scores = op.run(q, w, k, k_scale=ks, q_scale=qs)

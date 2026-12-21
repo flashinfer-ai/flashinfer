@@ -1199,6 +1199,9 @@ class _PrimsTSCandidateKernelBase:
 
         qw_fork = None
         if cutlass.const_expr(not cfg.split_qw_pipelines):
+            # Balanced SASS: both math tasks PHASECHK the same full barrier
+            # with their own parity and ARRIVE on W's empty barrier. CUTLASS
+            # 4.8's checker can count two waits from one task for one commit.
             qw_fork = PipelineGroup(
                 name="QWFork",
                 members=[smem_q, smem_w],

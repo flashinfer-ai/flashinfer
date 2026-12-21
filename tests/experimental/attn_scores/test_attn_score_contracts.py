@@ -880,8 +880,87 @@ def test_ranker_requires_complete_passing_receipts(tmp_path, capsys):
         wrong_policy.value.code == 2
         and "expected hot-L2 autotune ranking" in capsys.readouterr().err
     )
+    # Preserve an unrelated band, and distinguish the two offered ranks
+    # without depending on the winner of a live timing run.
+    from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+        expand_templates,
+    )
+
+    [seed] = expand_templates(json.loads(table.read_text()))["shortlists"]
+    other = dict(key=seed["key"] | {"num_heads": 4}, tactics=[{"route": "auto"}])
+    output.write_text(json.dumps({"shortlists": [other]}))
+    trials = receipt["arms"]["Tuned"]["autotune_profiling"]["profiles"]
+    trials.append(trials[0] | {"tactic": 0})
+    path.write_text(json.dumps(receipt | {"status": "pass"}))
     main([*argv, "--autotune-l2", "cold"])
-    assert output.is_file()
+    bands = expand_templates(json.loads(output.read_text()))["shortlists"]
+    assert other in bands
+    [ranked] = [band for band in bands if band["key"] == seed["key"]]
+    assert ranked["tactics"] == seed["tactics"][:2][::-1]
+    [report] = json.loads((tmp_path / "TUNER_REPORT.json").read_text())
+    assert report["autotune_l2"] == "cold"
+    assert report["candidates_profiled"] == len(report["profiling_protocol"]) == 2
+    for policy in report["profiling_protocol"]:
+        assert policy["cold_l2"] is True and policy["cuda_graph"] is True
+        assert type(policy["repeat"]) is int and policy["repeat"] > 0
+
+
+@requires_packaged_shortlist
+def test_tuner_profiles_unstored_pairing(tmp_path):
+    """Probe with two stored pairings. The cross pairs get indices 2 and 3."""
+    cell = dict(
+        phase="decode",
+        arch="sm_%d%da" % torch.cuda.get_device_capability(),
+        num_sms=torch.cuda.get_device_properties(0).multi_processor_count,
+        num_heads=8,
+        batch=8,
+        query_rows=1,
+        max_chunk_size=8,
+        max_keys=16384,
+        top_k=512,
+        math_mode="relu_fast",
+        compression_ratio=1,
+    )
+    plan, probe = tmp_path / "plan.json", tmp_path / "probe.json"
+    plan.write_text(json.dumps({"cells": [cell]}))
+    run_tool(
+        "tune_prims_ts_attn_score.py",
+        "seed",
+        "--cell-table",
+        PACKAGED,
+        "--tune-plan",
+        plan,
+        "--out",
+        probe,
+    )
+    seed = json.loads(probe.read_text())
+    [band] = seed["shortlists"]
+    band["tactics"] = [
+        dict(
+            route="sampled",
+            k1_sample=dict(implementation=kind, proposal="reference"),
+            k2_candidate=dict(tile_kv=128),
+        )
+        for kind in ("max_ctas", "pipeline")
+    ]
+    band["tactics"][1]["inline_meta"] = False
+    probe.write_text(json.dumps(seed))
+    run_tool(
+        "bench_prims_ts_attn_score.py",
+        "--kernel=chain",
+        "--autotune",
+        "--tune-plan",
+        plan,
+        "--probe-table",
+        probe,
+        *shlex.split(SMOKE_TIMING),
+        "--output",
+        tmp_path,
+    )
+    result = json.loads((tmp_path / "cell-0000.json").read_text())
+    assert result["status"] == "pass"
+    trials = result["arms"]["Tuned"]["autotune_profiling"]["profiles"]
+    assert {2, 3} & {row["tactic"] for row in trials if row["chain_ms"] is not None}
 
 
 def test_tuner_inventories_every_packaged_offer(tmp_path, serving_table):
@@ -1243,6 +1322,73 @@ def test_uniform_sampler_matches_candidate_bits():
     shared = torch.isfinite(codes) & (expected != -1)
     assert shared.any()
     assert torch.equal(sampled.contiguous().view(torch.int32)[shared], expected[shared])
+
+
+@requires_packaged_shortlist
+@pytest.mark.parametrize(
+    ("phase", "rows", "proposal"),
+    [
+        pytest.param("prefill", 128, "reference", id="prefill-load"),
+        pytest.param("prefill", 8192, "reference", id="prefill-mma"),
+        pytest.param("decode", 1, "reference", id="decode-fused"),
+        pytest.param("decode", 1, "standalone", id="decode-standalone"),
+    ],
+)
+def test_sampler_fixed_draws_and_replay(phase, rows, proposal):
+    """Check K1 directly: K4 can repair TopK even if the proposal was wrong."""
+    from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_tactics import (
+        SamplerTactic,
+    )
+    from flashinfer.experimental.attn_scores.prims_ts.tools import (
+        bench_prims_ts_attn_score as bench,
+    )
+
+    args = bench.parser().parse_args(
+        f"--kernel sample --preset {phase} --num-heads 8 --query-rows {rows} "
+        "--kv-len 8192 --top-k 512 --compression-ratio 4 --seed 7 --no-autotune".split()
+    )
+    workload = bench._Workload(args)
+    # The small prefill grid has a scale warp; the persistent grid shares
+    # scales with MMA. Q1 makes decode's row and request draw seeds identical.
+    tactic = SamplerTactic(
+        implementation="pipeline",
+        proposal=proposal,
+        tma_gather=True if phase == "decode" else None,
+    )
+    arm = workload.arm(tactic)
+    _, call, sampler = arm
+    if phase == "prefill":
+        expected, magnitude, reference = workload.reference(
+            None, prefill_config=sampler.resolved
+        )
+    else:
+        expected, magnitude, reference = workload.reference(512)
+    positions, scores, thresholds, bounds, _ = reference
+    _, _, (observed, actual, edges) = workload.prove(arm, expected)
+    # The position probe encodes key+1 in the score plane. The other
+    # buffer can contain proposal statistics, not draw positions.
+    keys = observed[0][: workload.rows].view(torch.float32)
+    keys.masked_fill_(torch.isnan(keys), -torch.inf)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = call()
+    result = bench.check_sampler_equivalence(
+        reference_backend="primsts",
+        backend="primsts",
+        allow_fp32_threshold_delta=True,
+        reference_positions=positions,
+        positions=(keys.view(torch.int32),),
+        reference_scores=scores,
+        scores=actual,
+        reference_thresholds=thresholds,
+        thresholds=edges,
+        score_magnitude=magnitude,
+        heads=args.num_heads,
+        head_dim=args.head_dim,
+        topk=bench._prove(workload, graph, output, expected),
+    )
+    assert result["ok"], result
+    assert ((edges == thresholds) | ((edges - thresholds).abs() <= bounds)).all()
 
 
 @gpu
