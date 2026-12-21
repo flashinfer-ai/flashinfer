@@ -14,7 +14,7 @@
 
 namespace flashinfer::sparse_mla_sm120 {
 
-template <typename KV>
+template <typename KV, int KV_STRIDE = KV::KV_SMEM_STRIDE>
 __device__ __forceinline__ void qk_fp8_nope_16x8(float qk[4], const uint8_t* q, const float* q_sc,
                                                  const uint8_t* k, const uint8_t* k_sc, int lane) {
   constexpr int SCALE_STRIDE =
@@ -31,7 +31,7 @@ __device__ __forceinline__ void qk_fp8_nope_16x8(float qk[4], const uint8_t* q, 
       const int ko = blk * KV::QUANT_TILE + ks * 32;
       uint32_t a0, a1, a2, a3, b0, b1;
       ldmatrix_load_a_packed_16x32_bytes(a0, a1, a2, a3, q + ko, KV::Q_NOPE_STRIDE, lane);
-      ldmatrix_load_b_packed_8x32_bytes(b0, b1, k + ko, KV::KV_SMEM_STRIDE, lane);
+      ldmatrix_load_b_packed_8x32_bytes(b0, b1, k + ko, KV_STRIDE, lane);
       MmaFp8Result r =
           mma_fp8_block_scaled_m16n8k32(a0, a1, a2, a3, b0, b1, acc0, acc1, acc2, acc3, sfa, sfb);
       acc0 = r.d0;
