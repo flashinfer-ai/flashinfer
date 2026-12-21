@@ -30,6 +30,8 @@ from types import SimpleNamespace
 from typing import (
     Any,
     Callable,
+    Collection,
+    Dict,
     cast,
     FrozenSet,
     List,
@@ -157,6 +159,7 @@ from ..cake_locality import tensor_homing as _cake_tensor_homing
 from . import cake_bf16_lm_head_gemm as _cake_lm_head_gemm
 from . import cake_fp8_e4m3_e5m2_decode_gemm as _cake_fp8_decode_gemm
 from . import cake_mxfp8_decode_gemm as _cake_mxfp8_decode_gemm
+from . import fp8bs_decodem_sm90 as _fp8bs_decodem_sm90
 from ..jit.gemm import gen_mm_bf16_cublaslt_module
 from ..jit.gemm import gen_trtllm_gen_gemm_module
 from ..jit.gemm import gen_tgv_gemm_sm10x_module
@@ -197,6 +200,7 @@ except ImportError:
 from ..jit.cubin_loader import setup_cubin_loader
 from ..utils import (
     _configure_cudnn_compiled_cache,
+    _get_current_raw_stream,
     _get_stream_cache_buf,
     determine_gemm_backend,
     get_indptr,
@@ -378,10 +382,16 @@ def _check_cublaslt_descriptor_ran(used_descriptor: int, tactic) -> None:
 CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR = "cudnn FP4 GEMM with mxfp4 quantization is not supported on SM120/SM121 with cuDNN backend version < 9.14.0."
 
 
-def _match_sm_version(device: torch.device, sm_version: list[str]):
+_SM90_VERSIONS: FrozenSet[str] = frozenset(("90", "90a"))
+_SM100_VERSIONS: FrozenSet[str] = frozenset(("100", "103", "107"))
+_SM100_110_VERSIONS: FrozenSet[str] = frozenset(("100", "103", "107", "110"))
+_SM107_VERSIONS: FrozenSet[str] = frozenset(("107",))
+_SM120_VERSIONS: FrozenSet[str] = frozenset(("120", "121"))
+
+
+def _match_sm_version(device: torch.device, sm_version: Collection[str]) -> bool:
     major, minor = get_compute_capability(device)
-    device_arch = f"{major * 10 + minor}"
-    return device_arch in sm_version
+    return f"{major * 10 + minor}" in sm_version
 
 
 @functools.cache
@@ -4908,7 +4918,7 @@ def tgv_gemm_sm100(
         - FP4 packs two values per byte, so its physical K dimension is ``K // 2``.
         - For block-scaled inputs, ``bias`` and the output must be BF16 or FP16 and share the same dtype.
     """
-    if not _match_sm_version(a.device, ["100", "103", "107"]):
+    if not _match_sm_version(a.device, _SM100_VERSIONS):
         raise ValueError("TGV GEMM requires SM100, SM103, SM107 architecture")
 
     fp4_dtype = get_native_fp4_dtype()
@@ -10739,7 +10749,7 @@ def _cudnn_gemm_fp4_requirement(
 
     if (
         not use_nvfp4
-        and _match_sm_version(a.device, ["120", "121"])
+        and _match_sm_version(a.device, _SM120_VERSIONS)
         and cudnn.backend_version() < 91400
     ):
         if backend != "cudnn":
@@ -13093,9 +13103,9 @@ def _heuristic_func_bmm_fp8(
 ):
     # No e5m2 for cutlass (but cute-dsl supports it)
     is_e5m2 = A.dtype == torch.float8_e5m2 or B.dtype == torch.float8_e5m2
-    is_sm_supported = _match_sm_version(A.device, ["100", "103", "107", "110"])
-    is_sm107_supported = _match_sm_version(A.device, ["107"])
-    is_sm120_supported = _match_sm_version(A.device, ["120", "121"])
+    is_sm_supported = _match_sm_version(A.device, _SM100_110_VERSIONS)
+    is_sm107_supported = _match_sm_version(A.device, _SM107_VERSIONS)
+    is_sm120_supported = _match_sm_version(A.device, _SM120_VERSIONS)
 
     # Check if dimensions are aligned for cute-dsl (16-byte alignment)
     batch, m, k = A.shape
@@ -13326,7 +13336,8 @@ def _cutlass_gemm_fp8_nt_groupwise_requirement(
     # SM120/121: the stock CUTLASS groupwise kernel accepts 128-unaligned N
     # but returns silently wrong output there (#9555). Reject it so the call
     # fails loudly instead of computing garbage.
-    if is_sm12x_supported(a.device) and b.shape[0] % 128 != 0:
+    sm12x = is_sm12x_supported(a.device)
+    if sm12x and b.shape[0] % 128 != 0:
         raise Sm12xGroupwiseShapeError(
             "N must be a multiple of 128 for the cutlass fp8 groupwise "
             f"backend on sm120/sm121 (got N={b.shape[0]}); see issue #9555"
@@ -13335,7 +13346,7 @@ def _cutlass_gemm_fp8_nt_groupwise_requirement(
     if scale_major_mode is None:
         raise ValueError("scale_major_mode is required in CUTLASS")
 
-    if is_sm12x_supported(a.device):
+    if sm12x:
         m_g, n_g, k_g = scale_granularity_mnk
         if m_g not in (1, 128) or (n_g, k_g) != (128, 128):
             raise ValueError(
@@ -13523,7 +13534,7 @@ def _heuristic_func_gemm_fp8_nt_groupwise(
     if (
         "cute-dsl" in suitable_backends
         and CUTE_DSL_AVAILABLE
-        and _match_sm_version(a.device, ["107"])
+        and _match_sm_version(a.device, _SM107_VERSIONS)
         and _sm107_groupwise_prefers_cute_dsl(
             a.shape[0], b.shape[0], a.shape[1], a.device
         )
@@ -13832,7 +13843,13 @@ def gemm_fp8_nt_groupwise(
     elif backend == "cutlass":
         if is_sm12x_supported(a.device):
             # SM120/121 doesn't use mma_sm parameter
-            get_gemm_sm120_module().gemm_fp8_nt_groupwise(
+            mod = get_gemm_sm120_module()
+            global _sm120_groupwise_fn_cache
+            cached_mod, groupwise_fn = _sm120_groupwise_fn_cache
+            if mod is not cached_mod:
+                groupwise_fn = mod.gemm_fp8_nt_groupwise
+                _sm120_groupwise_fn_cache = (mod, groupwise_fn)
+            groupwise_fn(
                 workspace_buffer,
                 a,
                 b,
@@ -13843,7 +13860,13 @@ def gemm_fp8_nt_groupwise(
                 scale_major_mode,
             )
         elif is_sm100a_supported(a.device):
-            get_gemm_sm100_module().gemm_fp8_nt_groupwise(
+            mod = get_gemm_sm100_module()
+            global _sm100_groupwise_fn_cache
+            cached_mod, groupwise_fn = _sm100_groupwise_fn_cache
+            if mod is not cached_mod:
+                groupwise_fn = mod.gemm_fp8_nt_groupwise
+                _sm100_groupwise_fn_cache = (mod, groupwise_fn)
+            groupwise_fn(
                 workspace_buffer,
                 a,
                 b,
@@ -15667,9 +15690,65 @@ def batch_deepgemm_fp8_nt_groupwise(
     return out
 
 
+_sm100_groupwise_fn_cache: Tuple[Any, Any] = (None, None)
+_sm120_groupwise_fn_cache: Tuple[Any, Any] = (None, None)
+_fp8_blockscale_sm90_run_fn_cache: Tuple[Any, Any] = (None, None)
+_fp8_blockscale_sm90_state = threading.local()
+_is_dynamo_compiling = torch.compiler.is_dynamo_compiling
+
+
+def _get_fp8_blockscale_sm90_eager_ws() -> Dict[Tuple[int, int], torch.Tensor]:
+    ws = getattr(_fp8_blockscale_sm90_state, "eager_ws", None)
+    if ws is None:
+        ws = {}
+        _fp8_blockscale_sm90_state.eager_ws = ws
+    return ws
+
+
+def _get_fp8_blockscale_sm90_workspace(
+    workspace_size: int, device: torch.device
+) -> torch.Tensor:
+    if device.type != "cuda" or _is_capturing_on(device):
+        return torch.empty(workspace_size, dtype=torch.uint8, device=device)
+    device_index = device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    if _get_current_raw_stream is not None and not _is_dynamo_compiling():
+        stream_ptr = _get_current_raw_stream(device_index)
+    else:
+        stream_ptr = torch.cuda.current_stream(device).cuda_stream
+    eager_ws = _get_fp8_blockscale_sm90_eager_ws()
+    key = (device_index, stream_ptr)
+    buf = eager_ws.get(key)
+    if buf is None or buf.size(0) < workspace_size:
+        eager_ws.pop(key, None)
+        del buf
+        buf = torch.empty(workspace_size, dtype=torch.uint8, device=device)
+        eager_ws[key] = buf
+    return buf
+
+
+def _fp8_blockscale_gemm_sm90_workspace_size(
+    m: int, n: int, k: int, input_is_fp8: bool, weight_is_fp8: bool
+) -> int:
+    """Return dense GEMM workspace size in bytes."""
+    if (input_is_fp8 and weight_is_fp8) or m == 0 or n == 0 or k == 0:
+        return 0
+    k_blocks = (k + 127) // 128
+    total = 0
+    if not input_is_fp8:
+        m_4_align = ((m + 3) // 4) * 4
+        total += ((m_4_align * k + 127) // 128) * 128
+        total += ((m_4_align * k_blocks * 4 + 127) // 128) * 128
+    if not weight_is_fp8:
+        n_blocks = (n + 127) // 128
+        total += ((n * k + 127) // 128) * 128
+        total += ((n_blocks * k_blocks * 4 + 127) // 128) * 128
+    return total
+
+
 @functools.cache
-def get_fp8_blockscale_gemm_runner_sm90():
-    """Get the FP8 block scale GEMM runner module for SM90."""
+def _get_fp8_blockscale_gemm_module_sm90():
     module = gen_fp8_blockscale_gemm_sm90_module().build_and_load()
     from ..jit import env as jit_env
 
@@ -15677,7 +15756,16 @@ def get_fp8_blockscale_gemm_runner_sm90():
         jit_env.FLASHINFER_CSRC_DIR / "nv_internal" / "tensorrt_llm"
     )
     module.set_deepgemm_jit_include_dirs([deepgemm_include_dir])
-    return module.init()
+    return module
+
+
+def get_fp8_blockscale_gemm_runner_sm90():
+    """Get a thread-local FP8 block scale GEMM runner for SM90."""
+    runner = getattr(_fp8_blockscale_sm90_state, "runner", None)
+    if runner is None:
+        runner = _get_fp8_blockscale_gemm_module_sm90().init()
+        _fp8_blockscale_sm90_state.runner = runner
+    return runner
 
 
 @flashinfer_api(trace=fp8_blockscale_gemm_sm90_trace)
@@ -15788,20 +15876,14 @@ def fp8_blockscale_gemm_sm90(
     - Input scales only support per-token format: (M, K//128)
     - The function uses DeepGEMM backend with JIT compilation
     """
-    from .fp8bs_decodem_sm90 import (
-        FP8BS_GEMM_BACKENDS,
-        _fp8bs_decodem_try_dispatch,
-        _stats as _fp8bs_stats,
-    )
-
-    if backend not in FP8BS_GEMM_BACKENDS:
+    if backend not in _fp8bs_decodem_sm90.FP8BS_GEMM_BACKENDS:
         raise ValueError(
             f"fp8_blockscale_gemm_sm90 supports backend in "
-            f"{FP8BS_GEMM_BACKENDS}, got {backend!r}; an explicitly "
+            f"{_fp8bs_decodem_sm90.FP8BS_GEMM_BACKENDS}, got {backend!r}; an explicitly "
             "selected backend is never silently swapped"
         )
     # Validate architecture support
-    if not _match_sm_version(input.device, ["90", "90a"]):
+    if not _match_sm_version(input.device, _SM90_VERSIONS):
         raise ValueError(
             "fp8_blockscale_gemm_sm90 is only supported on SM90 (Hopper) architecture."
         )
@@ -15894,7 +15976,9 @@ def fp8_blockscale_gemm_sm90(
             )
 
     # Validate output tensor if provided
-    if out is not None:
+    out_is_fresh = out is None
+    if not out_is_fresh:
+        assert out is not None
         if out.shape != (M, N):
             raise ValueError(
                 f"Output shape mismatch. Expected ({M}, {N}), got {out.shape}"
@@ -15903,7 +15987,7 @@ def fp8_blockscale_gemm_sm90(
             raise ValueError(
                 f"Output device mismatch. Expected {input.device}, got {out.device}"
             )
-        if out.dtype not in [torch.bfloat16, torch.float16]:
+        if out.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(
                 f"Output dtype must be torch.bfloat16 or torch.float16, got {out.dtype}"
             )
@@ -15915,7 +15999,7 @@ def fp8_blockscale_gemm_sm90(
     else:
         # Allocate output
         out_dtype = out_dtype or torch.bfloat16
-        if out_dtype not in [torch.bfloat16, torch.float16]:
+        if out_dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(
                 f"Output dtype must be torch.bfloat16 or torch.float16, got {out_dtype}"
             )
@@ -15927,25 +16011,49 @@ def fp8_blockscale_gemm_sm90(
     # "auto" call it cannot serve continues on the stock route below with
     # the reason recorded, and an explicit "specialized" call it cannot
     # serve raises (an explicitly selected backend never falls back).
-    if backend in ("auto", "specialized"):
-        res = _fp8bs_decodem_try_dispatch(
-            input, weight, input_scale, weight_scale, out, requested=backend
+    if backend != "deepgemm":
+        res = _fp8bs_decodem_sm90._fp8bs_decodem_try_dispatch(
+            input,
+            weight,
+            input_scale,
+            weight_scale,
+            out,
+            requested=backend,
+            out_is_fresh=out_is_fresh,
+            sm90_verified=True,
         )
         if res is not None:
             return res
-    _fp8bs_stats["backend_dispatches"]["deepgemm"] += 1
+    _fp8bs_decodem_sm90._stats["backend_dispatches"]["deepgemm"] += 1
 
-    # Get the runner
     runner = get_fp8_blockscale_gemm_runner_sm90()
+    global _fp8_blockscale_sm90_run_fn_cache
+    cached_runner, run_fn = _fp8_blockscale_sm90_run_fn_cache
+    if runner is not cached_runner:
+        run_fn = (
+            runner.run_gemm_with_workspace
+            if hasattr(runner, "run_gemm_with_workspace")
+            else None
+        )
+        _fp8_blockscale_sm90_run_fn_cache = (runner, run_fn)
 
-    # Allocate workspace
-    workspace_size = runner.get_workspace_size(M, N, K)
-    workspace = None
-    if workspace_size > 0:
-        workspace = torch.empty(workspace_size, dtype=torch.uint8, device=input.device)
-        runner.configure_workspace(workspace)
+    if run_fn is None:
+        workspace_size = runner.get_workspace_size(M, N, K)
+        if workspace_size > 0:
+            workspace = _get_fp8_blockscale_sm90_workspace(workspace_size, input.device)
+            runner.configure_workspace(workspace)
+        runner.run_gemm(input, weight, out, input_scale, weight_scale)
+        return out
 
-    runner.run_gemm(input, weight, out, input_scale, weight_scale)
+    workspace_size = _fp8_blockscale_gemm_sm90_workspace_size(
+        M, N, K, input_is_fp8, weight_is_fp8
+    )
+    workspace = (
+        _get_fp8_blockscale_sm90_workspace(workspace_size, input.device)
+        if workspace_size > 0
+        else None
+    )
+    run_fn(input, weight, out, input_scale, weight_scale, workspace)
     return out
 
 

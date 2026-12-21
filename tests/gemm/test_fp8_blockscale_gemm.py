@@ -435,5 +435,68 @@ def test_fp8_blockscale_gemm_output_buffer():
     assert cos_sim > 0.99
 
 
+def test_fp8_blockscale_gemm_concurrent_same_stream_and_k0():
+    """Concurrent host threads sharing one CUDA stream isolate eager scratch, and K=0 zeroes out."""
+    import threading
+
+    compute_capability = get_compute_capability(torch.device("cuda"))
+    if compute_capability[0] < 9 or not is_sm90a_supported(torch.device("cuda")):
+        pytest.skip("FP8 block-scale GEMM requires SM90a (Hopper) support")
+
+    m, n, k = 32, 256, 512
+    stream = torch.cuda.Stream()
+    w = torch.ones(n, k, device="cuda").to(torch.float8_e4m3fn)
+    ws = torch.ones(n // 128, k // 128, device="cuda")
+    x_a = torch.full((m, k), 1.0, device="cuda", dtype=torch.bfloat16)
+    x_b = torch.full((m, k), -2.0, device="cuda", dtype=torch.bfloat16)
+    torch.cuda.synchronize()
+    fp8_blockscale_gemm_sm90(x_a, w, None, ws, backend="deepgemm")
+    torch.cuda.synchronize()
+
+    # K == 0 and N == 0 empty tensors preserve the stock null-pointer contract.
+    out_k0 = torch.full((4, 64), 7.0, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="input is null"):
+        fp8_blockscale_gemm_sm90(
+            torch.empty(4, 0, device="cuda", dtype=torch.bfloat16),
+            torch.empty(64, 0, device="cuda", dtype=torch.float8_e4m3fn),
+            None,
+            torch.empty(1, 0, device="cuda", dtype=torch.float32),
+            out=out_k0,
+            backend="deepgemm",
+        )
+    with pytest.raises(RuntimeError, match=r"(?i)weight.*null"):
+        fp8_blockscale_gemm_sm90(
+            torch.empty(4, 128, device="cuda", dtype=torch.bfloat16),
+            torch.empty(0, 128, device="cuda", dtype=torch.float8_e4m3fn),
+            None,
+            torch.empty(0, 1, device="cuda", dtype=torch.float32),
+            backend="deepgemm",
+        )
+
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def worker(x, expected):
+        try:
+            barrier.wait()
+            with torch.cuda.stream(stream):
+                for _ in range(16):
+                    out = fp8_blockscale_gemm_sm90(x, w, None, ws, backend="deepgemm")
+                    stream.synchronize()
+                    assert torch.equal(out, torch.full_like(out, expected))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(x_a, float(k))),
+        threading.Thread(target=worker, args=(x_b, float(-2 * k))),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, f"concurrent thread failures: {errors}"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

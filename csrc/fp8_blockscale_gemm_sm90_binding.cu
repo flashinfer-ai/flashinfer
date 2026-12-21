@@ -61,6 +61,13 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
                                         Optional<TensorView> scales_b) {
         runGemm(input, weight, output, scales_a, scales_b);
       });
+    } else if (name == "run_gemm_with_workspace") {
+      return Function::FromTyped([this](TensorView input, TensorView weight, TensorView output,
+                                        Optional<TensorView> scales_a,
+                                        Optional<TensorView> scales_b,
+                                        Optional<TensorView> workspace) {
+        runGemmWithWorkspace(input, weight, output, scales_a, scales_b, workspace);
+      });
     } else if (name == "fp8_quantize_1x128") {
       return Function::FromTyped([this](TensorView input, TensorView outValueE4M3,
                                         TensorView outScaleFP8SF, bool use_ue8m0) {
@@ -95,9 +102,15 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
     }
   }
 
-  void runGemm(const TensorView& input, const TensorView& weight, const TensorView& output,
-               const Optional<TensorView>& scales_a, const Optional<TensorView>& scales_b) {
-    auto stream = get_stream(input.device());
+  void runGemmImpl(const TensorView& input, const TensorView& weight, const TensorView& output,
+                   const Optional<TensorView>& scales_a, const Optional<TensorView>& scales_b,
+                   const Optional<TensorView>& workspace, bool use_external_workspace) {
+    CHECK_CUDA(input);
+    CHECK_DEVICE(weight, input);
+    CHECK_DEVICE(output, input);
+    const auto dev = input.device();
+    ffi::CUDADeviceGuard device_guard(dev.device_id);
+    auto stream = get_stream(dev);
 
     auto input_ptr = input.data_ptr();
     auto weight_ptr = weight.data_ptr();
@@ -118,15 +131,48 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
     bool input_is_fp8 = is_fp8_e4m3fn(input.dtype());
     bool weight_is_fp8 = is_fp8_e4m3fn(weight.dtype());
 
+    // Select appropriate runner
+    auto* runner = selectRunner(input_is_fp8, weight_is_fp8);
+    TVM_FFI_ICHECK(runner != nullptr) << "Unsupported dtype combination";
+
+    auto zero_output_if_k0 = [&]() {
+      TVM_FFI_ICHECK(output_ptr != nullptr) << "output is null";
+      auto const out_dtype = encode_dlpack_dtype(output.dtype());
+      TVM_FFI_ICHECK(out_dtype == bfloat16_code || out_dtype == float16_code)
+          << "output must be bfloat16 or float16";
+      TVM_FFI_ICHECK(output.stride(1) == 1 && (shape_m == 1 || output.stride(0) >= shape_n))
+          << "output must be row-major contiguous along N";
+      auto* output_bytes = static_cast<char*>(output_ptr) + output.byte_offset();
+      size_t const row_bytes = static_cast<size_t>(shape_n) * sizeof(uint16_t);
+      size_t const pitch_bytes =
+          shape_m == 1 ? row_bytes : static_cast<size_t>(output.stride(0)) * sizeof(uint16_t);
+      cudaError_t err = cudaMemset2DAsync(output_bytes, pitch_bytes, 0, row_bytes,
+                                          static_cast<size_t>(shape_m), stream);
+      TVM_FFI_ICHECK(err == cudaSuccess) << "cudaMemset2DAsync failed: " << cudaGetErrorString(err);
+    };
+
+    if (shape_m == 0 || shape_n == 0 || shape_k == 0) {
+      if (!use_external_workspace) {
+        TVM_FFI_ICHECK(workspace_ != nullptr)
+            << "Workspace not configured. Call configure_workspace first.";
+      }
+      if (shape_m > 0 && shape_n > 0 && shape_k == 0) {
+        zero_output_if_k0();
+      }
+      return;
+    }
+
     // Validate scale requirements
     if (input_is_fp8) {
       TVM_FFI_ICHECK(scales_a.has_value() && scales_a.value().data_ptr() != nullptr)
           << "scales_a is required for FP8 input";
+      CHECK_DEVICE(scales_a.value(), input);
     }
 
     if (weight_is_fp8) {
       TVM_FFI_ICHECK(scales_b.has_value() && scales_b.value().data_ptr() != nullptr)
           << "scales_b is required for FP8 weight";
+      CHECK_DEVICE(scales_b.value(), input);
       // Validate scale shape: should be (N, K/128) for per-token or (N/128, K/128) for per-block
       int64_t expected_scale_k = (shape_k + 127) / 128;
       int64_t scale_dim0 = scales_b.value().size(0);
@@ -149,17 +195,12 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
                                     ? reinterpret_cast<float const*>(scales_b.value().data_ptr())
                                     : nullptr;
 
-    // Select appropriate runner
-    auto* runner = selectRunner(input_is_fp8, weight_is_fp8);
-    TVM_FFI_ICHECK(runner != nullptr) << "Unsupported dtype combination";
-    TVM_FFI_ICHECK(workspace_ != nullptr)
-        << "Workspace not configured. Call configure_workspace first.";
-
-    // TensorRT-LLM has two gemm() methods:
-    // 1. gemm(void*, ...) - for internal quantization (BF16 inputs)
-    // 2. gemm(__nv_fp8_e4m3*, int, __nv_fp8_e4m3*, int, ...) - for pre-quantized FP8 inputs
     if (input_is_fp8 && weight_is_fp8) {
-      // W8A8: Use the pre-quantized FP8 path
+      if (!use_external_workspace) {
+        TVM_FFI_ICHECK(workspace_ != nullptr)
+            << "Workspace not configured. Call configure_workspace first.";
+      }
+      // Prequantized FP8 needs no workspace.
       auto* fp8_input = reinterpret_cast<__nv_fp8_e4m3*>(input_ptr);
       auto* fp8_weight = reinterpret_cast<__nv_fp8_e4m3*>(weight_ptr);
       auto* bf16_output = reinterpret_cast<__nv_bfloat16*>(output_ptr);
@@ -168,11 +209,62 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
                    fp8_weight, shape_k,   // weight with leading dimension
                    bf16_output, shape_n,  // output with leading dimension
                    shape_m, shape_n, shape_k, scales_a_ptr, scales_b_ptr, stream);
-    } else {
-      // BF16+BF16 or BF16+FP8: Use internal quantization path
-      runner->gemm(output_ptr, input_ptr, weight_ptr, shape_m, shape_n, shape_k, stream,
-                   scales_a_ptr, scales_b_ptr);
+      return;
     }
+
+    char* ws_ptr = nullptr;
+    if (use_external_workspace) {
+      auto align128 = [](size_t bytes) -> size_t { return ((bytes + 127) / 128) * 128; };
+      size_t const m_4 = static_cast<size_t>(((shape_m + 3) / 4) * 4);
+      size_t const k_blocks = static_cast<size_t>((shape_k + 127) / 128);
+      size_t required_bytes = align128(m_4 * static_cast<size_t>(shape_k) * sizeof(__nv_fp8_e4m3)) +
+                              align128(m_4 * k_blocks * sizeof(float));
+      if (!weight_is_fp8) {
+        size_t const n_blocks = static_cast<size_t>((shape_n + 127) / 128);
+        required_bytes += align128(static_cast<size_t>(shape_n) * static_cast<size_t>(shape_k) *
+                                   sizeof(__nv_fp8_e4m3)) +
+                          align128(n_blocks * k_blocks * sizeof(float));
+      }
+      if (required_bytes > 0) {
+        TVM_FFI_ICHECK(workspace.has_value() && workspace.value().data_ptr() != nullptr)
+            << "workspace is required for BF16 inputs";
+        auto const& ws = workspace.value();
+        TVM_FFI_ICHECK(ws.IsContiguous()) << "workspace must be contiguous";
+        TVM_FFI_ICHECK(ws.dtype().bits == 8 && ws.dtype().lanes == 1)
+            << "workspace must be a 1-byte dtype";
+        TVM_FFI_ICHECK(ws.device().device_type == dev.device_type &&
+                       ws.device().device_id == dev.device_id)
+            << "workspace device mismatch";
+        size_t const ws_bytes = static_cast<size_t>(ws.numel());
+        TVM_FFI_ICHECK_GE(ws_bytes, required_bytes)
+            << "workspace too small: need " << required_bytes << " bytes, got " << ws_bytes;
+        uintptr_t const ws_addr =
+            reinterpret_cast<uintptr_t>(ws.data_ptr()) + static_cast<uintptr_t>(ws.byte_offset());
+        TVM_FFI_ICHECK_EQ(ws_addr % 16, 0) << "workspace must be 16-byte aligned";
+        ws_ptr = reinterpret_cast<char*>(ws_addr);
+      }
+    } else {
+      TVM_FFI_ICHECK(workspace_ != nullptr)
+          << "Workspace not configured. Call configure_workspace first.";
+      ws_ptr = workspace_;
+    }
+
+    runner->gemmWithWorkspace(output_ptr, input_ptr, weight_ptr, shape_m, shape_n, shape_k, stream,
+                              ws_ptr, scales_a_ptr, scales_b_ptr);
+  }
+
+  void runGemm(const TensorView& input, const TensorView& weight, const TensorView& output,
+               const Optional<TensorView>& scales_a, const Optional<TensorView>& scales_b) {
+    runGemmImpl(input, weight, output, scales_a, scales_b, std::nullopt,
+                /*use_external_workspace=*/false);
+  }
+
+  void runGemmWithWorkspace(const TensorView& input, const TensorView& weight,
+                            const TensorView& output, const Optional<TensorView>& scales_a,
+                            const Optional<TensorView>& scales_b,
+                            const Optional<TensorView>& workspace) {
+    runGemmImpl(input, weight, output, scales_a, scales_b, workspace,
+                /*use_external_workspace=*/true);
   }
 
   void fp8_quantize_1x128(const TensorView input, TensorView valueE4M3, TensorView scaleFP8SF,

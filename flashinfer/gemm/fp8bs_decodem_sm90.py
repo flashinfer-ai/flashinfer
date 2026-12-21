@@ -42,6 +42,8 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
+from ..utils import get_compute_capability
+
 logger = logging.getLogger(__name__)
 
 SPECIALIZED_KERNEL_DISABLE_ENV = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
@@ -145,18 +147,30 @@ def _dispatch_table() -> Optional[Dict[str, Any]]:
         return None
 
 
+_dispatch_policy_cache: Tuple[Any, Any] = (None, None)
+
+
 def _auto_refusal(m: int, n: int, k: int) -> Optional[str]:
+    global _dispatch_policy_cache
     table = _dispatch_table()
     if table is None:
         return "no_dispatch_table"
-    op = table["ops"]["fp8_blockscale_gemm_sm90"]
-    lo, hi = op["m_band"]
+    cached_table, parsed = _dispatch_policy_cache
+    if table is not cached_table:
+        op = table["ops"]["fp8_blockscale_gemm_sm90"]
+        lo, hi = op["m_band"]
+        alignment = op["alignment"]
+        n_step = alignment["n_multiple_of"]
+        k_step = alignment["k_multiple_of"]
+        nk_set = frozenset((pair[0], pair[1]) for pair in op["measured_nk_classes"])
+        parsed = (lo, hi, n_step, k_step, nk_set)
+        _dispatch_policy_cache = (table, parsed)
+    lo, hi, n_step, k_step, nk_set = parsed
     if not lo <= m <= hi:
         return "m_band"
-    alignment = op["alignment"]
-    if n % alignment["n_multiple_of"] or k % alignment["k_multiple_of"]:
+    if n % n_step or k % k_step:
         return "shape_alignment"
-    if [n, k] not in op["measured_nk_classes"]:
+    if (n, k) not in nk_set:
         return "unmeasured_nk"
     return None
 
@@ -167,6 +181,8 @@ def _eligibility(
     input_scale: Optional[torch.Tensor],
     weight_scale: Optional[torch.Tensor],
     out: torch.Tensor,
+    out_is_fresh: bool = False,
+    sm90_verified: bool = False,
 ) -> Tuple[bool, str]:
     """(eligible, reason). Runs AFTER the stock entry's own consistency
     validation, so shapes/dtypes here are already self-consistent; this
@@ -203,7 +219,7 @@ def _eligibility(
         input.is_contiguous()
         and weight.is_contiguous()
         and weight_scale.is_contiguous()
-        and out.is_contiguous()
+        and (out_is_fresh or out.is_contiguous())
     ):
         return False, "layout"
     # the kernel issues 16-byte vector loads from the activation and weight
@@ -212,27 +228,32 @@ def _eligibility(
         return False, "alignment"
     # the kernel reads its operands while CTAs write `out`; storage that
     # overlaps an input is a data race (the stock route's aliasing behavior
-    # is its own contract)
-    out_lo = out.data_ptr()
-    out_hi = out_lo + out.numel() * out.element_size()
-    for t in (input, weight, weight_scale):
-        t_lo = t.data_ptr()
-        t_hi = t_lo + t.numel() * t.element_size()
-        if max(out_lo, t_lo) < min(out_hi, t_hi):
-            return False, "overlap"
+    # is its own contract). A freshly allocated `out` cannot alias any input.
+    if not out_is_fresh:
+        out_lo = out.data_ptr()
+        out_hi = out_lo + out.numel() * out.element_size()
+        for t in (input, weight, weight_scale):
+            t_lo = t.data_ptr()
+            t_hi = t_lo + t.numel() * t.element_size()
+            if max(out_lo, t_lo) < min(out_hi, t_hi):
+                return False, "overlap"
     # device guards
     if not input.is_cuda:
         return False, "device"
     if (
         weight.device != input.device
         or weight_scale.device != input.device
-        or out.device != input.device
+        or (not out_is_fresh and out.device != input.device)
     ):
         return False, "device"
-    major, minor = torch.cuda.get_device_capability(input.device)
-    if major != 9:
-        return False, "device"
+    if not sm90_verified:
+        major, _ = get_compute_capability(input.device)
+        if major != 9:
+            return False, "device"
     return True, "ok"
+
+
+_try_run_cache: Tuple[Any, Any] = (None, None)
 
 
 @functools.cache
@@ -253,7 +274,6 @@ def _get_module() -> Any:
             )
     else:
         module = spec.build_and_load()
-    _stats["jit_build"] = "built"
     return module
 
 
@@ -264,13 +284,19 @@ def _fp8bs_decodem_try_dispatch(
     weight_scale: Optional[torch.Tensor],
     out: torch.Tensor,
     requested: str,
+    *,
+    out_is_fresh: bool = False,
+    sm90_verified: bool = False,
 ) -> Optional[torch.Tensor]:
     """Serve the call with the specialized kernel, or return None (with the
     reason recorded) so an ``"auto"`` caller continues on the stock route.
     Explicit ``requested="specialized"`` calls the kernel declines raise
     ``NotImplementedError`` with the refusal reason — an explicitly selected
     backend never falls back."""
-    eligible, reason = _eligibility(input, weight, input_scale, weight_scale, out)
+    global _try_run_cache
+    eligible, reason = _eligibility(
+        input, weight, input_scale, weight_scale, out, out_is_fresh, sm90_verified
+    )
     if eligible and requested == "auto":
         refusal = _auto_refusal(input.shape[0], weight.shape[0], input.shape[1])
         if refusal is not None:
@@ -284,44 +310,52 @@ def _fp8bs_decodem_try_dispatch(
                 "falls back — use backend='auto' or 'deepgemm'"
             )
         return None
-    with _jit_lock:
-        state = _stats["jit_build"]
-        if state.startswith("failed"):
-            _fallback(f"{requested}: jit_build_failure")
-            if requested == "specialized":
-                raise NotImplementedError(
-                    "fp8_blockscale_gemm_sm90 backend='specialized' JIT build "
-                    f"previously failed ({state}); an explicitly selected backend "
-                    "never falls back — use backend='auto' or 'deepgemm'"
-                )
-            return None
-        try:
-            # Check graph capture on the device whose stream runs the kernel.
-            with torch.cuda.device(input.device):
-                module = _get_module()
-        except GraphCaptureJitError:
-            raise
-        except Exception as e:
-            if state == "not attempted":
-                _stats["jit_build"] = f"failed ({str(e)[:120]})"
-                logger.warning(
-                    "fp8bs_gemm_decodem_sm90: specialized kernel JIT build failed%s",
-                    "; serving via the stock route"
-                    if requested == "auto"
-                    else "; explicit backend='specialized' raises",
-                    exc_info=True,
-                )
-            _fallback(f"{requested}: jit_build_failure")
-            if requested == "specialized":
-                raise NotImplementedError(
-                    "fp8_blockscale_gemm_sm90 backend='specialized' JIT build "
-                    f"failed ({str(e)[:200]}); an explicitly selected backend "
-                    "never falls back — use backend='auto' or 'deepgemm'"
-                ) from e
-            return None
-    # Earlier prebuilt modules exported only run, which cannot decline a
-    # launch on a reduced-SM stream. Do not invoke that unchecked entry.
-    try_run = getattr(module, "try_run", None)
+    if _stats["jit_build"] == "built":
+        module = _get_module()
+    else:
+        with _jit_lock:
+            state = _stats["jit_build"]
+            if state.startswith("failed"):
+                _fallback(f"{requested}: jit_build_failure")
+                if requested == "specialized":
+                    raise NotImplementedError(
+                        "fp8_blockscale_gemm_sm90 backend='specialized' JIT build "
+                        f"previously failed ({state}); an explicitly selected backend "
+                        "never falls back — use backend='auto' or 'deepgemm'"
+                    )
+                return None
+            try:
+                # Check graph capture on the device whose stream runs the kernel.
+                with torch.cuda.device(input.device):
+                    module = _get_module()
+                _stats["jit_build"] = "built"
+            except GraphCaptureJitError:
+                raise
+            except Exception as e:
+                if state == "not attempted":
+                    _stats["jit_build"] = f"failed ({str(e)[:120]})"
+                    logger.warning(
+                        "fp8bs_gemm_decodem_sm90: specialized kernel JIT build failed%s",
+                        "; serving via the stock route"
+                        if requested == "auto"
+                        else "; explicit backend='specialized' raises",
+                        exc_info=True,
+                    )
+                _fallback(f"{requested}: jit_build_failure")
+                if requested == "specialized":
+                    raise NotImplementedError(
+                        "fp8_blockscale_gemm_sm90 backend='specialized' JIT build "
+                        f"failed ({str(e)[:200]}); an explicitly selected backend "
+                        "never falls back — use backend='auto' or 'deepgemm'"
+                    ) from e
+                return None
+    cached_mod, try_run = _try_run_cache
+    if module is not cached_mod:
+        # Earlier prebuilt modules exported only run, which cannot decline a
+        # launch on a reduced-SM stream. Do not invoke that unchecked entry.
+        try_run = getattr(module, "try_run", None)
+        if try_run is not None:
+            _try_run_cache = (module, try_run)
     if try_run is None:
         _fallback(f"{requested}: incompatible_prebuilt_module")
         if requested == "specialized":

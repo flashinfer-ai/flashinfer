@@ -26,34 +26,50 @@ TRTLLM_NAMESPACE_BEGIN
 namespace kernels::fp8_blockscale_gemm {
 
 template <typename ElementA, typename ElementB, typename ElementD>
-void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::gemm(
+void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::gemmWithWorkspace(
     void* mat_d, void const* mat_a, void const* mat_b, int shape_m, int shape_n, int shape_k,
-    cudaStream_t stream, float const* scales_a, float const* scales_b) {
+    cudaStream_t stream, char* workspace_ptr, float const* scales_a, float const* scales_b) {
 #ifdef ENABLE_FP8_BLOCK_SCALE
+  if (shape_m == 0 || shape_n == 0) {
+    return;
+  }
+  if (shape_k == 0) {
+    TLLM_CUDA_CHECK(cudaMemsetAsync(
+        mat_d, 0, static_cast<size_t>(shape_m) * static_cast<size_t>(shape_n) * sizeof(ElementD),
+        stream));
+    return;
+  }
   constexpr bool internal_quantize_a = !std::is_same_v<ElementA, __nv_fp8_e4m3>;
   constexpr bool internal_quantize_b = !std::is_same_v<ElementB, __nv_fp8_e4m3>;
-  __nv_fp8_e4m3* fp8_mat_a;
-  __nv_fp8_e4m3* fp8_mat_b;
-  float* per_token_per_128c_scales;
-  float* per_block_scales;
+  __nv_fp8_e4m3* fp8_mat_a = nullptr;
+  __nv_fp8_e4m3* fp8_mat_b = nullptr;
+  float* per_token_per_128c_scales = nullptr;
+  float* per_block_scales = nullptr;
 
-  auto* ws_ptr = workspace_;
+  auto* ws_ptr = workspace_ptr;
   if constexpr (internal_quantize_a || internal_quantize_b) {
     TLLM_CHECK(ws_ptr != nullptr);
   }
 
+  auto align128 = [](size_t bytes) -> size_t { return div_up(bytes, 128) * 128; };
+  int64_t const shape_m_4_align = div_up(static_cast<int64_t>(shape_m), 4) * 4;
+  int64_t const k_blocks = div_up(static_cast<int64_t>(shape_k), 128);
   if constexpr (internal_quantize_a) {
     fp8_mat_a = reinterpret_cast<__nv_fp8_e4m3*>(ws_ptr);
-    ws_ptr += max_shape_m_4_align_ * shape_k * sizeof(__nv_fp8_e4m3);
+    ws_ptr += align128(static_cast<size_t>(shape_m_4_align) * static_cast<size_t>(shape_k) *
+                       sizeof(__nv_fp8_e4m3));
     per_token_per_128c_scales = reinterpret_cast<float*>(ws_ptr);
-    ws_ptr += max_shape_m_4_align_ * div_up(shape_k, 128) * sizeof(float);
+    ws_ptr += align128(static_cast<size_t>(shape_m_4_align) * static_cast<size_t>(k_blocks) *
+                       sizeof(float));
   }
 
   if constexpr (internal_quantize_b) {
     fp8_mat_b = reinterpret_cast<__nv_fp8_e4m3*>(ws_ptr);
-    ws_ptr += shape_n * shape_k * sizeof(__nv_fp8_e4m3);
+    ws_ptr += align128(static_cast<size_t>(shape_n) * static_cast<size_t>(shape_k) *
+                       sizeof(__nv_fp8_e4m3));
     per_block_scales = reinterpret_cast<float*>(ws_ptr);
-    ws_ptr += div_up(shape_n, 128) * div_up(shape_k, 128) * sizeof(float);
+    ws_ptr += align128(static_cast<size_t>(div_up(static_cast<int64_t>(shape_n), 128)) *
+                       static_cast<size_t>(k_blocks) * sizeof(float));
   }
 
 #ifdef COMPILE_HOPPER_TMA_GEMMS
@@ -78,6 +94,14 @@ void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::gemm(
 #else   // ENABLE_FP8_BLOCK_SCALE
   TLLM_THROW("fp8 blockscale gemm only supported on cuda version 12.8 or higher.");
 #endif  // ENABLE_FP8_BLOCK_SCALE
+}
+
+template <typename ElementA, typename ElementB, typename ElementD>
+void CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::gemm(
+    void* mat_d, void const* mat_a, void const* mat_b, int shape_m, int shape_n, int shape_k,
+    cudaStream_t stream, float const* scales_a, float const* scales_b) {
+  gemmWithWorkspace(mat_d, mat_a, mat_b, shape_m, shape_n, shape_k, stream, workspace_, scales_a,
+                    scales_b);
 }
 
 template <typename ElementA, typename ElementB, typename ElementD>
@@ -271,20 +295,22 @@ size_t CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::getWorkspac
   }
   max_shape_m_32_align_padded_ = deep_gemm::compute_padded_offset(max_shape_m, num_problems);
 
+  auto align128 = [](size_t bytes) -> size_t { return div_up(bytes, 128) * 128; };
   size_t total_workspace_size = 0;
   if constexpr (internal_quantize_a) {
     // fp8_mat_a
-    total_workspace_size += max_shape_m_4_align_ * shape_k * sizeof(__nv_fp8_e4m3);
+    total_workspace_size += align128(max_shape_m_4_align_ * shape_k * sizeof(__nv_fp8_e4m3));
     // scales_a
-    total_workspace_size += max_shape_m_32_align_padded_ * div_up(shape_k, 128) * sizeof(float);
+    total_workspace_size +=
+        align128(max_shape_m_32_align_padded_ * div_up(shape_k, 128) * sizeof(float));
   }
 
   if constexpr (internal_quantize_b) {
     // fp8_mat_b
-    total_workspace_size += num_problems * shape_n * shape_k * sizeof(__nv_fp8_e4m3);
+    total_workspace_size += align128(num_problems * shape_n * shape_k * sizeof(__nv_fp8_e4m3));
     // scales_b
     total_workspace_size +=
-        num_problems * div_up(shape_k, 128) * div_up(shape_n, 128) * sizeof(float);
+        align128(num_problems * div_up(shape_k, 128) * div_up(shape_n, 128) * sizeof(float));
   }
 
   return total_workspace_size;

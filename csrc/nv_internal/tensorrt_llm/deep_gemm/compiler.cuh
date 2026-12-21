@@ -18,6 +18,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -26,10 +27,12 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "jit_utils.cuh"
@@ -48,45 +51,44 @@ namespace deep_gemm::jit {
 
 // Generate a unique ID for temporary directories to avoid collisions
 inline std::string generateUniqueId() {
-  // Use current time and random number to generate a unique ID
-  static std::mt19937 gen(std::random_device{}());
-  static std::uniform_int_distribution<> distrib(0, 999999);
+  thread_local std::mt19937 gen(std::random_device{}());
+  thread_local std::uniform_int_distribution<> distrib(0, 999999);
 
   auto now = std::chrono::system_clock::now();
   auto now_ms = std::chrono::time_point_cast<std::chrono::milliseconds>(now);
   auto value = now_ms.time_since_epoch().count();
 
-  // Use the static random generator
   int random_value = distrib(gen);
 
   return std::to_string(value) + "_" + std::to_string(random_value);
 }
 
 inline std::filesystem::path getDefaultUserDir() {
-  static std::filesystem::path userDir;
-  if (userDir.empty()) {
+  static std::filesystem::path const userDir = []() {
+    std::filesystem::path dir;
     char const* cacheDir = getenv("TRTLLM_DG_CACHE_DIR");
     if (cacheDir) {
-      userDir = cacheDir;
-      std::filesystem::create_directories(userDir);
+      dir = cacheDir;
+      std::filesystem::create_directories(dir);
     } else {
 #ifdef _WIN32
       char const* appData = getenv("APPDATA");
       if (appData) {
-        userDir = std::filesystem::path(appData) / "tensorrt_llm";
+        dir = std::filesystem::path(appData) / "tensorrt_llm";
       } else {
-        userDir = std::filesystem::temp_directory_path() / "tensorrt_llm";
+        dir = std::filesystem::temp_directory_path() / "tensorrt_llm";
       }
 #else
       char const* homeDir = getenv("HOME");
       if (homeDir) {
-        userDir = std::filesystem::path(homeDir) / ".tensorrt_llm";
+        dir = std::filesystem::path(homeDir) / ".tensorrt_llm";
       } else {
-        userDir = std::filesystem::temp_directory_path() / "tensorrt_llm";
+        dir = std::filesystem::temp_directory_path() / "tensorrt_llm";
       }
 #endif
     }
-  }
+    return dir;
+  }();
   return userDir;
 }
 
@@ -95,33 +97,67 @@ inline std::filesystem::path getTmpDir() { return getDefaultUserDir() / "tmp"; }
 inline std::filesystem::path getCacheDir() { return getDefaultUserDir() / "cache"; }
 
 inline std::string getNvccCompiler() {
-  static std::string compiler;
-  if (compiler.empty()) {
+  static std::string const compiler = []() {
+    std::string comp;
     // Check environment variable
     char const* envCompiler = getenv("TRTLLM_DG_NVCC_COMPILER");
     if (envCompiler) {
-      compiler = envCompiler;
+      comp = envCompiler;
     } else {
       // Check CUDA_HOME
       char const* cudaHome = getenv("CUDA_HOME");
       if (cudaHome) {
         std::filesystem::path cudaPath(cudaHome);
 #ifdef _WIN32
-        compiler = (cudaPath / "bin" / "nvcc.exe").string();
+        comp = (cudaPath / "bin" / "nvcc.exe").string();
 #else
-        compiler = (cudaPath / "bin" / "nvcc").string();
+        comp = (cudaPath / "bin" / "nvcc").string();
 #endif
       } else {
 // Default to system nvcc
 #ifdef _WIN32
-        compiler = "nvcc.exe";
+        comp = "nvcc.exe";
 #else
-        compiler = "nvcc";
+        comp = "nvcc";
 #endif
       }
     }
-  }
+    return comp;
+  }();
   return compiler;
+}
+
+inline int getCachedDeviceSMVersion(int device_id) {
+  constexpr int kMaxCachedDevices = 64;
+  static std::array<std::atomic<int>, kMaxCachedDevices> sm_cache{};
+  if (device_id >= 0 && device_id < kMaxCachedDevices) {
+    int sm = sm_cache[device_id].load(std::memory_order_relaxed);
+    if (sm > 0) {
+      return sm;
+    }
+    int sm_major = 0;
+    int sm_minor = 0;
+    tensorrt_llm::common::check_cuda_error(
+        cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, device_id));
+    tensorrt_llm::common::check_cuda_error(
+        cudaDeviceGetAttribute(&sm_minor, cudaDevAttrComputeCapabilityMinor, device_id));
+    sm = sm_major * 10 + sm_minor;
+    sm_cache[device_id].store(sm, std::memory_order_relaxed);
+    return sm;
+  }
+  int sm_major = 0;
+  int sm_minor = 0;
+  tensorrt_llm::common::check_cuda_error(
+      cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, device_id));
+  tensorrt_llm::common::check_cuda_error(
+      cudaDeviceGetAttribute(&sm_minor, cudaDevAttrComputeCapabilityMinor, device_id));
+  return sm_major * 10 + sm_minor;
+}
+
+inline int getCachedSMVersion() {
+  int device_id = -1;
+  tensorrt_llm::common::check_cuda_error(cudaGetDevice(&device_id));
+  return getCachedDeviceSMVersion(device_id);
 }
 
 inline std::vector<std::filesystem::path>& getJitIncludeDirs() {
@@ -250,12 +286,29 @@ class Compiler {
                  uint32_t const block_n, uint32_t const block_k, uint32_t const num_groups,
                  uint32_t const num_stages, uint32_t const num_tma_multicast,
                  deep_gemm::GemmType const gemm_type, bool swapAB = false) {
-    int sm_version = tensorrt_llm::common::getSMVersion();
+    int sm_version = getCachedSMVersion();
     if (sm_version != 90) {
       TLLM_THROW(
           "DeepGEMM only supports Hopper (SM90) architectures, but current device compute "
           "capability is %d.",
           sm_version);
+    }
+
+    BuildKey const key{shape_n,
+                       shape_k,
+                       block_m,
+                       block_n,
+                       block_k,
+                       num_groups,
+                       num_stages,
+                       num_tma_multicast,
+                       static_cast<uint8_t>(gemm_type),
+                       static_cast<uint8_t>(swapAB)};
+    {
+      std::lock_guard<std::mutex> build_lock(build_mutex_);
+      if (auto it = build_cache_.find(key); it != build_cache_.end()) {
+        return it->second;
+      }
     }
 
     // Build signature - simplified, no MD5 calculation
@@ -274,7 +327,8 @@ class Compiler {
       if (kJitDebugging) {
         TLLM_LOG_INFO("Using cached JIT runtime %s during build", name.c_str());
       }
-      return cachedRuntime;
+      std::lock_guard<std::mutex> build_lock(build_mutex_);
+      return build_cache_.emplace(key, cachedRuntime).first->second;
     }
 
     // Compiler flags
@@ -440,8 +494,11 @@ class Compiler {
       // Cache the runtime in memory by default
       if (!kJitDumpCubin) {
         auto runtime = std::make_unique<Runtime>(path.string(), cubin, gemm_type);
-        Runtime* result = runtime.get();
-        runtimeCache.set(path.string(), std::move(runtime));
+        Runtime* result = runtimeCache.emplace(path.string(), std::move(runtime));
+        {
+          std::lock_guard<std::mutex> build_lock(build_mutex_);
+          result = build_cache_.emplace(key, result).first->second;
+        }
         if (kJitDebugging) {
           TLLM_LOG_INFO("Successfully cached JIT runtime %s in memory", name.c_str());
         }
@@ -475,12 +532,46 @@ class Compiler {
 
     // Create runtime and cache it
     auto runtime = std::make_unique<Runtime>(path.string(), std::vector<char>(), gemm_type);
-    Runtime* result = runtime.get();
-    runtimeCache.set(path.string(), std::move(runtime));
-    return result;
+    Runtime* result = runtimeCache.emplace(path.string(), std::move(runtime));
+    std::lock_guard<std::mutex> build_lock(build_mutex_);
+    return build_cache_.emplace(key, result).first->second;
   }
 
  private:
+  struct BuildKey {
+    uint32_t shape_n;
+    uint32_t shape_k;
+    uint32_t block_m;
+    uint32_t block_n;
+    uint32_t block_k;
+    uint32_t num_groups;
+    uint32_t num_stages;
+    uint32_t num_tma_multicast;
+    uint8_t gemm_type;
+    uint8_t swap_ab;
+
+    bool operator==(BuildKey const& other) const noexcept {
+      return shape_n == other.shape_n && shape_k == other.shape_k && block_m == other.block_m &&
+             block_n == other.block_n && block_k == other.block_k &&
+             num_groups == other.num_groups && num_stages == other.num_stages &&
+             num_tma_multicast == other.num_tma_multicast && gemm_type == other.gemm_type &&
+             swap_ab == other.swap_ab;
+    }
+  };
+
+  struct BuildKeyHash {
+    size_t operator()(BuildKey const& k) const noexcept {
+      uint64_t h = k.shape_n;
+      auto mix = [&h](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+      mix(k.shape_k);
+      mix((static_cast<uint64_t>(k.block_m) << 32) | k.block_n);
+      mix((static_cast<uint64_t>(k.block_k) << 32) | k.num_groups);
+      mix((static_cast<uint64_t>(k.num_stages) << 32) | k.num_tma_multicast);
+      mix((static_cast<uint64_t>(k.gemm_type) << 8) | k.swap_ab);
+      return static_cast<size_t>(h);
+    }
+  };
+
   // Private constructor for singleton pattern
   Compiler() {
     // Create necessary directories
@@ -493,6 +584,9 @@ class Compiler {
   // Delete copy constructor and assignment operator
   Compiler(Compiler const&) = delete;
   Compiler& operator=(Compiler const&) = delete;
+
+  std::mutex build_mutex_;
+  std::unordered_map<BuildKey, Runtime*, BuildKeyHash> build_cache_;
 };
 
 // Global function to access the Compiler singleton

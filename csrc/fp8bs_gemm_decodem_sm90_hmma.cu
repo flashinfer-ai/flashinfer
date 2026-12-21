@@ -18,8 +18,9 @@
 // ---------------------------------------------------------------------------
 
 template <int MT, int NWARP, int KSHIFT>
-static cudaError_t launch_mt(const void* x, const void* w, const void* ws, void* out, int M, int N,
-                             int K, int Sk, float eps, int nt, int mb, cudaStream_t stream) {
+static cudaError_t launch_mt(int device_id, const void* x, const void* w, const void* ws, void* out,
+                             int M, int N, int K, int Sk, float eps, int nt, int mb,
+                             cudaStream_t stream) {
   static_assert(KSHIFT >= 0 && KSHIFT <= 3);
   constexpr int MP = MT * 8;
   constexpr int WK = NWARP / WN;
@@ -35,10 +36,8 @@ static cudaError_t launch_mt(const void* x, const void* w, const void* ws, void*
   size_t smem =
       (size_t)nbuf * MP * (XROW + 4) + (size_t)ksplit * WK * (MP / 2) * (wdt + 4) * sizeof(float2);
 
-  // Set per launch: cudaFuncSetAttribute applies to the current device only,
-  // so a once-per-process flag would skip the opt-in on every later device.
-  cudaError_t err = cudaFuncSetAttribute((const void*)fp8bs_kernel<MT, NWARP, KSHIFT>,
-                                         cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_BUDGET);
+  constexpr auto kern = fp8bs_kernel<MT, NWARP, KSHIFT>;
+  cudaError_t err = decodem::ensure_func_attrs_once<kern>(device_id, false, SMEM_BUDGET);
   if (err != cudaSuccess) return err;
 
   cudaLaunchConfig_t cfg = {};
@@ -60,35 +59,32 @@ static cudaError_t launch_mt(const void* x, const void* w, const void* ws, void*
     cfg.attrs = attr;
     cfg.numAttrs = 1;
   }
-  decodem::admit(cfg, fp8bs_kernel<MT, NWARP, KSHIFT>);
-  return cudaLaunchKernelEx(&cfg, fp8bs_kernel<MT, NWARP, KSHIFT>, (const __nv_bfloat16*)x,
-                            (const uint8_t*)w, (const float*)ws, (__nv_bfloat16*)out, M, N, K, Sk,
-                            eps, nbuf);
+  decodem::admit(cfg, kern);
+  return cudaLaunchKernelEx(&cfg, kern, (const __nv_bfloat16*)x, (const uint8_t*)w,
+                            (const float*)ws, (__nv_bfloat16*)out, M, N, K, Sk, eps, nbuf);
 }
 
 template <int MT, int NWARP>
-static cudaError_t launch_mt_split(const void* x, const void* w, const void* ws, void* out, int M,
-                                   int N, int K, int Sk, float eps, int kshift, int nt, int mb,
-                                   cudaStream_t stream) {
+static cudaError_t launch_mt_split(int device_id, const void* x, const void* w, const void* ws,
+                                   void* out, int M, int N, int K, int Sk, float eps, int kshift,
+                                   int nt, int mb, cudaStream_t stream) {
   if (kshift == 0)
-    return launch_mt<MT, NWARP, 0>(x, w, ws, out, M, N, K, Sk, eps, nt, mb, stream);
+    return launch_mt<MT, NWARP, 0>(device_id, x, w, ws, out, M, N, K, Sk, eps, nt, mb, stream);
   else if (kshift == 1)
-    return launch_mt<MT, NWARP, 1>(x, w, ws, out, M, N, K, Sk, eps, nt, mb, stream);
+    return launch_mt<MT, NWARP, 1>(device_id, x, w, ws, out, M, N, K, Sk, eps, nt, mb, stream);
   else if (kshift == 2)
-    return launch_mt<MT, NWARP, 2>(x, w, ws, out, M, N, K, Sk, eps, nt, mb, stream);
+    return launch_mt<MT, NWARP, 2>(device_id, x, w, ws, out, M, N, K, Sk, eps, nt, mb, stream);
   else
-    return launch_mt<MT, NWARP, 3>(x, w, ws, out, M, N, K, Sk, eps, nt, mb, stream);
+    return launch_mt<MT, NWARP, 3>(device_id, x, w, ws, out, M, N, K, Sk, eps, nt, mb, stream);
 }
 
 cudaError_t fp8bs_launch(void* out, const void* x, const void* w, const void* ws, int M, int N,
                          int K, float eps, cudaStream_t stream) {
-  // Queried per call: the SM count is a per-device quantity and this entry
-  // can serve several devices in one process.
   int numsm = 0;
   int dev = 0;
   cudaError_t err = cudaGetDevice(&dev);
   if (err != cudaSuccess) return err;
-  err = cudaDeviceGetAttribute(&numsm, cudaDevAttrMultiProcessorCount, dev);
+  err = decodem::get_device_sm_count(dev, &numsm);
   if (err != cudaSuccess) return err;
   if (numsm <= 0) numsm = 132;
   const int Sk = K >> 7;
@@ -118,12 +114,18 @@ cudaError_t fp8bs_launch(void* out, const void* x, const void* w, const void* ws
   // to pay off, so fall back to 8 warps.
   const bool wide = (kshift <= 2) && !narrow;
   if (MT == 1)
-    return wide ? launch_mt_split<1, 16>(x, w, ws, out, M, N, K, Sk, eps, kshift, nt, mb, stream)
-                : launch_mt_split<1, 8>(x, w, ws, out, M, N, K, Sk, eps, kshift, nt, mb, stream);
+    return wide ? launch_mt_split<1, 16>(dev, x, w, ws, out, M, N, K, Sk, eps, kshift, nt, mb,
+                                         stream)
+                : launch_mt_split<1, 8>(dev, x, w, ws, out, M, N, K, Sk, eps, kshift, nt, mb,
+                                        stream);
   else if (MT == 2)
-    return wide ? launch_mt_split<2, 16>(x, w, ws, out, M, N, K, Sk, eps, kshift, nt, mb, stream)
-                : launch_mt_split<2, 8>(x, w, ws, out, M, N, K, Sk, eps, kshift, nt, mb, stream);
+    return wide ? launch_mt_split<2, 16>(dev, x, w, ws, out, M, N, K, Sk, eps, kshift, nt, mb,
+                                         stream)
+                : launch_mt_split<2, 8>(dev, x, w, ws, out, M, N, K, Sk, eps, kshift, nt, mb,
+                                        stream);
   else
-    return wide ? launch_mt_split<3, 16>(x, w, ws, out, M, N, K, Sk, eps, kshift, nt, mb, stream)
-                : launch_mt_split<3, 8>(x, w, ws, out, M, N, K, Sk, eps, kshift, nt, mb, stream);
+    return wide ? launch_mt_split<3, 16>(dev, x, w, ws, out, M, N, K, Sk, eps, kshift, nt, mb,
+                                         stream)
+                : launch_mt_split<3, 8>(dev, x, w, ws, out, M, N, K, Sk, eps, kshift, nt, mb,
+                                        stream);
 }
