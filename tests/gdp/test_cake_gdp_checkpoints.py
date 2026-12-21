@@ -439,8 +439,9 @@ def test_probe_assigns_only_an_isolated_slow_head():
 
 
 @pytest.mark.parametrize("interval", [0, 192])
-def test_dense_replay_changes_gates_and_buffers(interval):
-    if get_compute_capability(bw._device()) == (10, 7):
+@pytest.mark.parametrize("backend", ["auto", "cake"])
+def test_dense_replay_changes_gates_and_buffers(interval, backend):
+    if backend == "auto" and get_compute_capability(bw._device()) == (10, 7):
         pytest.skip("SM107 requires explicit Cake selection")
     plan = None
     for seed in range(2):
@@ -452,12 +453,12 @@ def test_dense_replay_changes_gates_and_buffers(interval):
                 **inputs,
                 output=None,
                 checkpoint_every_n_tokens=interval,
-                backend="auto",
+                backend=backend,
             )
             assert plan is not None
         ref = chunk_gated_delta_product(
             **inputs,
-            backend="auto",
+            backend=backend,
             output_final_state=True,
             checkpoint_every_n_tokens=interval,
             checkpoint_after_block=bool(interval),

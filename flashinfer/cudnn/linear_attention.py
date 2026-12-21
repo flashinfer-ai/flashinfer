@@ -14,8 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import copy
 import inspect
 import math
+import weakref
 from collections import OrderedDict
 from enum import Enum
 from functools import cache
@@ -547,6 +549,11 @@ def _run_la_graph(
     if state_checkpoints is not None:
         buffers += (state_checkpoints,)
 
+    _execute_la_graph(q, graph, buffers)
+    return final_state
+
+
+def _execute_la_graph(q, graph, buffers):
     workspace_size = graph._fi_la_workspace_size
     stream = torch.cuda.current_stream(q.device)
     if q.device.index == torch.cuda.current_device():
@@ -578,7 +585,171 @@ def _run_la_graph(
             workspace=workspace_buffer,
             handle=handle,
         )
-    return final_state
+
+
+def _record_gdp_launch(graph, operands, workspace, stream):
+    """Extract the positional launch after the first graph execution.
+
+    Only the known single-launch FROST plan is eligible. Work on a private
+    copy so other callers of the cached graph cannot observe the recorder.
+    The graph remains the fallback for other frontend versions and engines.
+    """
+    try:
+        from cudnn.frost.workspace import Workspace
+        from cudnn.linear_attention.frost.gdn_engine import CompiledGdn
+
+        plan = graph._compiled_plans[graph._plan_index]
+        if type(plan.compiled) is not CompiledGdn or plan.context_size:
+            return None
+        compiled = copy.copy(plan.compiled)
+        if (
+            compiled.use_qk_l2norm
+            or compiled.device != workspace.device.index
+            or len(plan.indices) != len(operands)
+        ):
+            return None
+        roles = (
+            "q",
+            "k",
+            "v",
+            "g",
+            "beta",
+            "cu_seqlens",
+            "o",
+            "initial_state",
+            "final_state",
+            "state_checkpoints",
+        )
+        views = [None] * len(operands)
+        for name, tensor in zip(roles, operands, strict=False):
+            views[getattr(compiled, "index_" + name)] = tensor
+        if any(view is None for view in views):
+            return None
+        calls = []
+
+        def record(*args):
+            calls.append(args)
+
+        if compiled.chain:
+            launch = compiled.chain_launch
+            compiled.chain_launch = record
+        else:
+            # Replay always uses distinct initial and final states.
+            attr = "uncut_launch" if compiled.level_plan else "warmup_launch"
+            launch, facts = getattr(compiled, attr)
+            setattr(compiled, attr, (record, facts))
+        if not callable(launch):
+            return None
+        compiled.run(
+            views, Workspace(workspace, compiled.workspace_size, "GDP"), stream
+        )
+    except (ImportError, AttributeError, TypeError, KeyError, IndexError):
+        return None
+    if len(calls) != 1:
+        return None
+    template = list(calls[0])
+    operands_by_id = {id(t): i for i, t in enumerate(operands)}
+    slots = []
+    for pos, arg in enumerate(template):
+        slot = operands_by_id.get(id(arg))
+        if slot is not None:
+            slots.append((pos, slot))
+            template[pos] = None
+    if len({slot for _, slot in slots}) != len(operands) or any(
+        isinstance(x, torch.Tensor) for x in template
+    ):
+        return None
+
+    def run(current):
+        args = template.copy()
+        for pos, slot in slots:
+            args[pos] = current[slot]
+        launch(*args)
+
+    return run
+
+
+def _plan_cudnn_gdp_prefill(q, k, v, g, beta, n, initial, cu, output, interval):
+    """Build descriptors once and rebind operands on each execution."""
+    _check_cudnn_frontend("chunk_gated_delta_product")
+    total, heads, width = q.shape
+    heads = max(heads, v.shape[1])
+    out_shape = (total, heads, v.shape[2])
+    state_shape = (cu.shape[0] - 1, heads, v.shape[2], width)
+    # Graph construction reads only the output layouts.
+    if output is None:
+        output = torch.empty(out_shape, device="meta", dtype=q.dtype)
+    final = torch.empty(state_shape, device="meta", dtype=initial.dtype)
+    checkpoints = None
+    if interval:
+        checkpoints = torch.empty(
+            (max(1, total * n // interval), *state_shape[1:]),
+            device="meta",
+            dtype=torch.float32,
+        )
+    graph, _ = _build_la_graph(
+        "gdp",
+        q,
+        k,
+        v,
+        g,
+        beta,
+        cu,
+        output,
+        initial_state=initial,
+        final_state=final,
+        num_householder=n,
+        scale=1.0 / math.sqrt(width),
+        use_qk_l2norm=False,
+        use_beta_sigmoid=False,
+        safe_gate=False,
+        gate_lower_bound=None,
+        batch_invariant=False,
+        gate_domain="linear",
+        state_checkpoints=checkpoints,
+        checkpoint_every_n_tokens=interval,
+        checkpoint_after_block=bool(interval),
+    )
+    # Retain only the most recent stream binding. Workspace views in the
+    # launch are valid only while the cache still owns that exact buffer.
+    binding = None
+
+    def replay(q, k, v, g, beta, initial, cu, output, checkpoints):
+        nonlocal binding
+        if output is None:
+            output = q.new_empty(out_shape)
+        final = initial.new_empty(state_shape)
+        operands = (q, k, v, g, beta, cu, output, initial, final)
+        if interval:
+            operands += (checkpoints,)
+        if (
+            q.device.index != torch.cuda.current_device()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            _execute_la_graph(q, graph, operands)
+            return output, final
+        stream = torch.cuda.current_stream(q.device).cuda_stream
+        workspace = _get_cache_buf(
+            f"cudnn_linear_attention_{stream}", graph._fi_la_workspace_size, q.device
+        )
+        cached = binding
+        if cached is None or cached[0] != stream or cached[1]() is not workspace:
+            _execute_la_graph(q, graph, operands)
+            run = _record_gdp_launch(graph, operands, workspace, stream)
+            binding = (stream, weakref.ref(workspace), run)
+        elif cached[2] is None:
+            _execute_la_graph(q, graph, operands)
+        else:
+            cached[2](operands)
+        return output, final
+
+    if interval:
+        return replay
+
+    def replay_without_checkpoints(q, k, v, g, beta, initial, cu, output):
+        return replay(q, k, v, g, beta, initial, cu, output, None)
+
+    return replay_without_checkpoints
 
 
 def _state_out(

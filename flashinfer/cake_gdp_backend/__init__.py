@@ -2738,7 +2738,7 @@ def _prefill_launch(
     return launch, None
 
 
-def _plan_dense_prefill(q, k, v, g, beta, initial, cu, n, cu_cpu, interval):
+def _plan_cake_gdp_prefill(q, k, v, g, beta, initial, cu, n, cu_cpu, interval):
     """Bind only the host launch plan. Resolve stream workspaces and gates on replay."""
     device = q.device
     index = _device_index(device)
