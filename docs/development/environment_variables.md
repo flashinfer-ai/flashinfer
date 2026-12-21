@@ -95,6 +95,7 @@ For wheel-build watchdogs, sccache key stability, and PR test wrappers, see
 | `FLASHINFER_DISABLE_TINYGEMM2_TCGEN05` | `0` | `flashinfer/gemm/routergemm.py` | Set to `1` to disable the generated SM100/SM103/SM107 tcgen05 `tinygemm2` programs and let the existing `tinygemm2` routes handle eligible shapes. Useful as an escape hatch when debugging backend-selection or kernel issues on Blackwell systems. |
 | `FLASHINFER_DISABLE_TINYGEMM2_WGMMA` | `0` | `flashinfer/gemm/routergemm.py` | Set to `1` to disable the generated SM90 wgmma `tinygemm2` programs and keep the reference `tinygemm2` kernel for every shape. Useful as an escape hatch when debugging backend-selection or kernel issues on Hopper systems. |
 | `FLASHINFER_DISABLE_CAKE_BF16_BMM_SWAP_AB` | `0` | `flashinfer/gemm/gemm_base.py` | Set to `1` to keep `bmm_bf16(..., backend="cake")` on its mma.sync dispatcher for every shape, instead of the generated SM100/SM103 tcgen05 swap-AB programs that serve the decode shapes of its route table. Useful as an escape hatch when debugging backend-selection or kernel issues on Blackwell systems. |
+| `FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL` | unset | `flashinfer/sparse.py` | Set to `1` to disable the SM90 NVFP4 prefill fast path in `qsa_sparse_paged_attention(..., backend="default")` and force fallback to the generic `SparsePagedAttentionKernel<kNVFP4>`. Read per call for testing and A/B benchmarking. |
 
 ## API dumps and logging
 

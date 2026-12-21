@@ -34,7 +34,10 @@ from .trace.templates.attention import (
 from .trace.templates.qsa import qsa_sparse_paged_attention_trace
 from .decode import get_batch_decode_module
 from .prefill import _compute_page_mask_indptr, get_batch_prefill_module
-from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
+from .jit.qsa_sparse_paged import (
+    gen_qsa_sparse_paged_module,
+    gen_qsa_sparse_paged_sm90_nvfp4_module,
+)
 from .quantization import segment_packbits
 from .utils import (
     MaskMode,
@@ -48,6 +51,7 @@ from .utils import (
     device_support_pdl,
     get_compute_capability,
     is_float8,
+    is_sm90a_supported,
 )
 
 
@@ -2310,9 +2314,17 @@ _QSA_FORMATS = {
 _QSA_FP8_ROW_FORMAT = 3
 
 
+_QSA_SM90_NVFP4_PREFILL_DISABLE = "FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL"
+
+
 @functools.cache
 def get_qsa_sparse_paged_module() -> Any:
     return gen_qsa_sparse_paged_module().build_and_load()
+
+
+@functools.cache
+def get_qsa_sparse_paged_sm90_nvfp4_module() -> Any:
+    return gen_qsa_sparse_paged_sm90_nvfp4_module().build_and_load()
 
 
 @functools.cache
@@ -2388,9 +2400,8 @@ def _qsa_sparse_paged_attention_default(
     sm_scale: Optional[float] = None,
     kv_row_scales: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    del (
-        use_prefill_config
-    )  # kept for the signature; the split rule does not depend on it
+    # use_prefill_config enables the SM90 NVFP4 prefill fast path when eligible;
+    # otherwise the generic kernel below serves the call.
     device = q.device
     major = get_compute_capability(device)[0]
     if major not in (8, 9, 12):
@@ -2578,6 +2589,28 @@ def _qsa_sparse_paged_attention_default(
     _qsa_check_aligned(out, "out", 16, out.stride())
     if num_rows == 0:
         return out
+
+    if (
+        use_prefill_config
+        and nvfp4
+        and is_sm90a_supported(device)
+        and os.environ.get(_QSA_SM90_NVFP4_PREFILL_DISABLE) != "1"
+    ):
+        if get_qsa_sparse_paged_sm90_nvfp4_module().try_run(
+            q,
+            k_cache,
+            v_cache,
+            k_sf,
+            v_sf,
+            logical_indices,
+            block_table,
+            token_to_req,
+            output_gate,
+            out,
+            float(k_scale),
+            float(v_scale),
+        ):
+            return out
 
     num_tiles = math.ceil((logical_indices.shape[1] - 1) / tile_tokens)
     num_splits = _qsa_num_splits(
@@ -2881,7 +2914,11 @@ def qsa_sparse_paged_attention(
     token_to_req : torch.Tensor
         int32 ``[rows]`` request of each row.
     use_prefill_config : bool
-        Accepted for signature compatibility; it does not change the result.
+        When ``True`` on SM90a with an NVFP4 cache and ``backend="default"`` (or ``"auto"``),
+        enables a prefill fast path for eligible ``G=8`` calls (``rows >= 128``, contiguous
+        ``q``/``gate``/``out``, bounded transient stream-local workspace up to 160K active
+        token-heads). Ineligible calls and calls with
+        ``FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL=1`` fall back to the generic kernel.
     out : Optional[torch.Tensor]
         Optional BF16 output with the shape of ``q``.
     k_scale, v_scale : float
