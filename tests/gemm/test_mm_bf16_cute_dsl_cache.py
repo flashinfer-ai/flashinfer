@@ -95,7 +95,7 @@ _TUNE = textwrap.dedent(
         _build(self)
     cute_dsl_core.JitSpecCuteDsl.build = build
     from flashinfer import mm_bf16
-    from flashinfer.autotuner import autotune
+    from flashinfer.autotuner import AutoTuner, autotune
     torch.manual_seed(0)
     w = torch.randn({n}, {k}, device="cuda", dtype=torch.bfloat16) * 0.05
     with autotune(tuning_buckets=(1, 2), round_up=True):
@@ -114,7 +114,8 @@ _TUNE = textwrap.dedent(
             return None
     children = [p for p in os.listdir("/proc")
                 if p.isdigit() and parent(p) == os.getpid()]
-    print("RESULT " + json.dumps({{"builds": builds, "children": len(children)}}))
+    tuned = AutoTuner.get().stats.tuned_op_successful_configs.get("bf16_gemm_pdl", 0)
+    print("RESULT " + json.dumps({{"builds": builds, "children": len(children), "tuned": tuned}}))
     """
 ).format(n=N, k=K)
 
@@ -174,11 +175,14 @@ def test_autotune_precompiles_in_workers(tmp_path, monkeypatch):
     result = _run(_TUNE, env)
     artifacts = _artifacts(tmp_path)
     assert len(artifacts) > 4
+    assert result["tuned"] == 2
     # The workers exit with the autotune context.
     assert result["children"] == 0
     # Single leftover kernels compile in the caller; the bulk comes from workers.
     assert len(result["builds"]) < len(artifacts) // 2
-    assert _run(_TUNE, env)["builds"] == []
+    second = _run(_TUNE, env)
+    assert second["builds"] == []
+    assert second["tuned"] == 2
 
 
 def test_single_worker_falls_back_to_sequential(tmp_path):
@@ -186,6 +190,7 @@ def test_single_worker_falls_back_to_sequential(tmp_path):
     env = _env(tmp_path, FLASHINFER_BF16_CUTE_DSL_COMPILE_WORKERS="1")
     result = _run(_TUNE, env)
     assert len(result["builds"]) == len(_artifacts(tmp_path)) > 4
+    assert result["tuned"] == 2
 
 
 def test_concurrent_processes_share_one_cache(tmp_path, monkeypatch):
@@ -465,6 +470,7 @@ def test_busy_worker_slot_compiles_in_process(tmp_path):
     finally:
         proc.communicate("")
     assert len(result["builds"]) == len(_artifacts(tmp_path)) > 4
+    assert result["tuned"] == 2
     assert result["children"] == 0
 
 
@@ -640,6 +646,7 @@ def test_autotune_compiles_in_process_when_workers_fail(tmp_path, monkeypatch):
     result = _run(_TUNE_BROKEN_WORKERS, env)
     assert marker.exists()  # workers were started (and died)
     assert len(result["builds"]) == len(_artifacts(tmp_path)) > 4
+    assert result["tuned"] == 2
     assert result["children"] == 0
 
 

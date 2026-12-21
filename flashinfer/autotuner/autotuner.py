@@ -42,7 +42,7 @@ from flashinfer.utils import (
     make_l2_flush,
 )
 
-from flashinfer.jit.core import logger
+from flashinfer.jit.core import MissingJITCacheError, _HeterogeneousAOTModule, logger
 from flashinfer.version import __version__ as _flashinfer_version
 from flashinfer.autotuner._graph_timing import profile_graph_pool
 from flashinfer.autotuner.initializers import (
@@ -1708,8 +1708,65 @@ class _TuningGroupError(RuntimeError):
     """A group-wide failure; do not retry it as a rank-local tactic error."""
 
 
+class _TuningGroupPhaseMismatchError(_TuningGroupError):
+    """Ranks met at incompatible phases or failed before entering the collective."""
+
+
 class _StickyCudaError(RuntimeError):
     """The CUDA context is unusable after a failed tactic; stop tuning."""
+
+
+class _ProfilerInfraError(RuntimeError):
+    """Profiler timing infrastructure failed to initialize (not a tactic error)."""
+
+
+class _ProfilerMissingJITCacheError(MissingJITCacheError, _ProfilerInfraError):
+    """MissingJITCacheError raised while loading the autotuner's timing helper."""
+
+    def __init__(self, message: str, spec: Any = None):
+        MissingJITCacheError.__init__(self, message, spec=spec)
+
+
+class _GroupProfilerMissingJITCacheError(
+    _ProfilerMissingJITCacheError, _TuningGroupError
+):
+    """Group-coordinated MissingJITCacheError from the autotuner's timing helper."""
+
+
+def _prepare_delay_kernel_helper(
+    module: Any,
+    stream: Any,
+    verified_helpers: dict[tuple[int, int], Any],
+) -> None:
+    """Ensure the current device's trtllm_utils provider can launch delay_kernel."""
+    if isinstance(module, _HeterogeneousAOTModule):
+        candidates = []
+        for artifact, provider in module._loaded_modules:
+            try:
+                candidates.append((artifact, (provider, provider.delay_kernel)))
+            except (AttributeError, KeyError):
+                continue
+        provider, delay_fn = module._select_attribute(
+            lambda m: (m, m.delay_kernel), candidates, (), {}
+        )
+    else:
+        provider = module
+        delay_fn = module.delay_kernel
+    if not callable(delay_fn):
+        raise AttributeError("trtllm_utils.delay_kernel is not callable")
+    is_cuda_stream = isinstance(stream, torch.cuda.Stream)
+    device_idx = stream.device.index if is_cuda_stream else -1
+    cache_key = (id(provider), device_idx)
+    if verified_helpers.get(cache_key) is provider:
+        return
+    if is_cuda_stream:
+        import tvm_ffi
+
+        with tvm_ffi.use_torch_stream():
+            delay_fn(0)
+    else:
+        delay_fn(0)
+    verified_helpers[cache_key] = provider
 
 
 def _tactic_identity(
@@ -1730,7 +1787,7 @@ def _tuning_group_agreement(
     by callers; they need not match in an expert-parallel deployment.
     """
     if torch.cuda.is_current_stream_capturing():
-        raise _TuningGroupError(
+        raise _TuningGroupPhaseMismatchError(
             "Distributed autotuning cannot synchronize during an active CUDA Graph capture"
         )
     import torch.distributed as dist
@@ -1774,7 +1831,9 @@ def _tuning_group_agreement(
     )
     dist.all_reduce(agreement, op=dist.ReduceOp.MAX, group=_tune_process_group)
     if not torch.equal(agreement[1:33], -agreement[33:65]):
-        raise _TuningGroupError(f"Autotune group phase mismatch at {phase!r}")
+        raise _TuningGroupPhaseMismatchError(
+            f"Autotune group phase mismatch at {phase!r}"
+        )
     group_status = int(agreement[0].item())
     if group_status >= 2:
         detail = error or "another rank failed preparation"
@@ -2415,6 +2474,10 @@ class AutoTuner:
         # holds the single-subscriber slot): timer="cupti" then falls back
         # to CUDA events for the rest of the process.
         self._cupti_disabled = False
+        # Active inside choose_one / rank_tactics so distributed ranks verify
+        # delay-helper readiness before any rank launches collective warmup.
+        self._sync_delay_helper_across_group = False
+        self._verified_delay_helpers: dict[tuple[int, int], Any] = {}
 
         # Reentrant lock protecting all mutable state on this instance.
         # RLock is used because choose_one() calls search_cache() internally.
@@ -3884,7 +3947,7 @@ class AutoTuner:
                 profiling_candidates = _ProfilingCandidates.from_runners(
                     runners, inputs, tactic_keys, race_default=race_default
                 )
-            except (_TuningGroupError, _StickyCudaError):
+            except (_TuningGroupError, _StickyCudaError, _ProfilerInfraError):
                 raise
             except Exception as exc:
                 if _tune_process_group is None:
@@ -3892,7 +3955,11 @@ class AutoTuner:
                 plan_error = f"{type(exc).__name__}: {exc}"
             _check_tuning_group_phase(
                 ("profiles", custom_op),
-                (len(profiles), self._profiling_policy(tuning_config)),
+                (
+                    len(profiles),
+                    self._group_profiling_policy(tuning_config),
+                    self._tie_tolerance,
+                ),
                 plan_error,
             )
             # Record the total configs to try
@@ -3991,7 +4058,11 @@ class AutoTuner:
                             input_preparation_oom = True
                             tensors = None
                             prepared_input_batches = None
-                        except (_TuningGroupError, _StickyCudaError):
+                        except (
+                            _TuningGroupError,
+                            _StickyCudaError,
+                            _ProfilerInfraError,
+                        ):
                             raise
                         except Exception as exc:
                             if _tune_process_group is None:
@@ -4061,250 +4132,278 @@ class AutoTuner:
                         runner_id, tactic = None, None
                         skipped_count = 0
                         comparison_complete = True
-                        for r_id, r in enumerate(runners):
-                            runner_preparation_oom = False
-                            runner_error = None
-                            valid_tactics = []
-                            retry_tactics = False
-                            raced_default = False
-                            try:
-                                valid_tactics = r.get_valid_tactics(tensors, p)
-                                retry_tactics = (
-                                    profiling_candidates is not None
-                                    and r._retry_empty_tactics
-                                    and not valid_tactics
-                                )
-                                valid_tactics = self._blocklist.filter(
-                                    custom_op, r, valid_tactics
-                                )
-                                valid_tactics = _apply_candidate_budget(
-                                    r, tensors, p, valid_tactics, len(runners)
-                                )
-                                if (
-                                    r_id == 0
-                                    and race_default
-                                    and -1 not in valid_tactics
-                                ):
-                                    valid_tactics = [-1, *valid_tactics]
-                                    raced_default = True
-                            except (torch.cuda.OutOfMemoryError, MemoryError):
-                                runner_preparation_oom = True
-                                tensors = None
-                                prepared_input_batches = None
-                            except (_TuningGroupError, _StickyCudaError):
-                                raise
-                            except Exception as exc:
-                                if _tune_process_group is None:
-                                    raise
-                                runner_error = f"{type(exc).__name__}: {exc}"
-                                tensors = None
-                                prepared_input_batches = None
-
-                            if _sync_oom_across_tune_group(
-                                runner_preparation_oom,
-                                phase=("candidates", custom_op, _step, r_id),
-                                selection=(valid_tactics, retry_tactics),
-                                error=runner_error,
-                                identity_runner=(r, tensors),
-                                selection_kind="candidates",
-                            ):
-                                tensors = None
-                                prepared_input_batches = None
-                                torch.cuda.empty_cache()
-                                logger.warning(
-                                    "[Autotuner]: OOM detected, falling back to default tactic"
-                                )
-                                return runners[0], -1
-
-                            try:
-                                if (
-                                    "do_preparation" in runner_parameters[r_id]
-                                    and valid_tactics
-                                ):
-                                    handled = r.precompile_tactics(
-                                        tensors, valid_tactics, p, **kwargs
-                                    )
-                                    if not handled:
-                                        r(
-                                            tensors,
-                                            tactic=-1,
-                                            do_preparation=True,
-                                            **kwargs,
-                                        )
-                            except (torch.cuda.OutOfMemoryError, MemoryError):
-                                runner_preparation_oom = True
-                                tensors = None
-                                prepared_input_batches = None
-                            except (_TuningGroupError, _StickyCudaError):
-                                raise
-                            except Exception as exc:
-                                if _tune_process_group is None:
-                                    raise
-                                runner_error = f"{type(exc).__name__}: {exc}"
-                                tensors = None
-                                prepared_input_batches = None
-
-                            if _sync_oom_across_tune_group(
-                                runner_preparation_oom,
-                                phase=("runner_prepared", custom_op, _step, r_id),
-                                error=runner_error,
-                            ):
-                                tensors = None
-                                prepared_input_batches = None
-                                torch.cuda.empty_cache()
-                                logger.warning(
-                                    "[Autotuner]: OOM detected, falling back to default tactic"
-                                )
-                                return runners[0], -1
-
-                            runner_compared = not valid_tactics
-
-                            def profile(tac):
-                                nonlocal skipped_count, profiled_best
-                                early_stop = {}
-                                # A rank-local stop against an all-reduced
-                                # threshold could let a candidate win without
-                                # full sampling, so tuning groups sample fully.
-                                if (
-                                    tuning_config.early_stop_ratio is not None
-                                    and _tune_process_group is None
-                                    and profiled_best < float("inf")
-                                ):
-                                    early_stop["stop_above"] = (
-                                        profiled_best * tuning_config.early_stop_ratio
-                                    )
+                        with self._delay_helper_group_scope():
+                            for r_id, r in enumerate(runners):
+                                runner_preparation_oom = False
+                                runner_error = None
+                                valid_tactics = []
+                                retry_tactics = False
+                                raced_default = False
                                 try:
-                                    time_measured = self._profile_single_kernel(
-                                        r,
-                                        tensors,
-                                        tac,
-                                        tuning_config,
-                                        input_tensor_batches=prepared_input_batches,
-                                        **early_stop,
-                                        **kwargs,
+                                    valid_tactics = r.get_valid_tactics(tensors, p)
+                                    retry_tactics = (
+                                        profiling_candidates is not None
+                                        and r._retry_empty_tactics
+                                        and not valid_tactics
                                     )
-                                    profiled_best = min(profiled_best, time_measured)
+                                    valid_tactics = self._blocklist.filter(
+                                        custom_op, r, valid_tactics
+                                    )
+                                    valid_tactics = _apply_candidate_budget(
+                                        r, tensors, p, valid_tactics, len(runners)
+                                    )
+                                    if (
+                                        r_id == 0
+                                        and race_default
+                                        and -1 not in valid_tactics
+                                    ):
+                                        valid_tactics = [-1, *valid_tactics]
+                                        raced_default = True
                                 except (torch.cuda.OutOfMemoryError, MemoryError):
-                                    # Distributed autotuning: the per-tactic
-                                    # all-reduce must run the same number of
-                                    # times on every rank. Bubbling OOM up to
-                                    # choose_one's outer handler early-returns
-                                    # runners[0], -1 on this rank while peers
-                                    # keep profiling -- the next tactic's
-                                    # all_reduce then deadlocks. When a tune
-                                    # group is set, treat OOM like any other
-                                    # failed tactic (free memory, disqualify
-                                    # with inf, keep looping in lockstep) so
-                                    # cardinality is preserved. Without a group
-                                    # the original early-return path is kept.
+                                    runner_preparation_oom = True
+                                    tensors = None
+                                    prepared_input_batches = None
+                                except (
+                                    _TuningGroupError,
+                                    _StickyCudaError,
+                                    _ProfilerInfraError,
+                                ):
+                                    raise
+                                except Exception as exc:
                                     if _tune_process_group is None:
                                         raise
-                                    with contextlib.suppress(Exception):
-                                        torch.cuda.empty_cache()
-                                    skipped_count += 1
-                                    time_measured = float("inf")
-                                except Exception as e:
-                                    skipped_count += 1
-                                    shapes = self._get_input_sizes(tensors)
-                                    logger.debug(
-                                        f"[Autotuner]: Skipping tactic {r} {tac}, due to failure while profiling: {e}"
-                                    )
-                                    logger.debug(
-                                        f"[Autotuner]: Failed when profiling {r} {tac}, shapes={shapes}. Error occurred: {e}"
-                                    )
+                                    runner_error = f"{type(exc).__name__}: {exc}"
+                                    tensors = None
+                                    prepared_input_batches = None
 
-                                    # Record the failed tactic value for the
-                                    # blocklist generator.
-                                    self.stats.failed_tactics.setdefault(
-                                        f"{custom_op}::{r.__class__.__name__}", set()
-                                    ).add(_tactic_to_json_hashable(tac))
+                                if _sync_oom_across_tune_group(
+                                    runner_preparation_oom,
+                                    phase=("candidates", custom_op, _step, r_id),
+                                    selection=(valid_tactics, retry_tactics),
+                                    error=runner_error,
+                                    identity_runner=(r, tensors),
+                                    selection_kind="candidates",
+                                ):
+                                    tensors = None
+                                    prepared_input_batches = None
+                                    torch.cuda.empty_cache()
+                                    logger.warning(
+                                        "[Autotuner]: OOM detected, falling back to default tactic"
+                                    )
+                                    return runners[0], -1
 
-                                    # Record the failed profiling combinations
+                                try:
                                     if (
-                                        custom_op
-                                        not in self.stats.failed_profiling_count
+                                        "do_preparation" in runner_parameters[r_id]
+                                        and valid_tactics
                                     ):
-                                        self.stats.failed_profiling_count[custom_op] = (
-                                            set()
+                                        handled = r.precompile_tactics(
+                                            tensors, valid_tactics, p, **kwargs
                                         )
-                                    self.stats.failed_profiling_count[custom_op].add(
-                                        AutoTuner._get_cache_key(
-                                            custom_op,
+                                        if not handled:
+                                            r(
+                                                tensors,
+                                                tactic=-1,
+                                                do_preparation=True,
+                                                **kwargs,
+                                            )
+                                except (torch.cuda.OutOfMemoryError, MemoryError):
+                                    runner_preparation_oom = True
+                                    tensors = None
+                                    prepared_input_batches = None
+                                except (
+                                    _TuningGroupError,
+                                    _StickyCudaError,
+                                    _ProfilerInfraError,
+                                ):
+                                    raise
+                                except Exception as exc:
+                                    if _tune_process_group is None:
+                                        raise
+                                    runner_error = f"{type(exc).__name__}: {exc}"
+                                    tensors = None
+                                    prepared_input_batches = None
+
+                                if _sync_oom_across_tune_group(
+                                    runner_preparation_oom,
+                                    phase=("runner_prepared", custom_op, _step, r_id),
+                                    error=runner_error,
+                                ):
+                                    tensors = None
+                                    prepared_input_batches = None
+                                    torch.cuda.empty_cache()
+                                    logger.warning(
+                                        "[Autotuner]: OOM detected, falling back to default tactic"
+                                    )
+                                    return runners[0], -1
+
+                                runner_compared = not valid_tactics
+
+                                def profile(tac):
+                                    nonlocal skipped_count, profiled_best
+                                    early_stop = {}
+                                    # A rank-local stop against an all-reduced
+                                    # threshold could let a candidate win without
+                                    # full sampling, so tuning groups sample fully.
+                                    if (
+                                        tuning_config.early_stop_ratio is not None
+                                        and _tune_process_group is None
+                                        and profiled_best < float("inf")
+                                    ):
+                                        early_stop["stop_above"] = (
+                                            profiled_best
+                                            * tuning_config.early_stop_ratio
+                                        )
+                                    try:
+                                        time_measured = self._profile_single_kernel(
                                             r,
-                                            p.get_opt_shapes(),
+                                            tensors,
+                                            tac,
                                             tuning_config,
-                                            r.get_cache_key_extras(tensors),
+                                            input_tensor_batches=prepared_input_batches,
+                                            **early_stop,
+                                            **kwargs,
                                         )
+                                        profiled_best = min(
+                                            profiled_best, time_measured
+                                        )
+                                    except (
+                                        _TuningGroupError,
+                                        _StickyCudaError,
+                                        _ProfilerInfraError,
+                                    ):
+                                        raise
+                                    except (torch.cuda.OutOfMemoryError, MemoryError):
+                                        # Distributed autotuning: the per-tactic
+                                        # all-reduce must run the same number of
+                                        # times on every rank. Bubbling OOM up to
+                                        # choose_one's outer handler early-returns
+                                        # runners[0], -1 on this rank while peers
+                                        # keep profiling -- the next tactic's
+                                        # all_reduce then deadlocks. When a tune
+                                        # group is set, treat OOM like any other
+                                        # failed tactic (free memory, disqualify
+                                        # with inf, keep looping in lockstep) so
+                                        # cardinality is preserved. Without a group
+                                        # the original early-return path is kept.
+                                        if _tune_process_group is None:
+                                            raise
+                                        with contextlib.suppress(Exception):
+                                            torch.cuda.empty_cache()
+                                        skipped_count += 1
+                                        time_measured = float("inf")
+                                    except Exception as e:
+                                        skipped_count += 1
+                                        shapes = self._get_input_sizes(tensors)
+                                        logger.debug(
+                                            f"[Autotuner]: Skipping tactic {r} {tac}, due to failure while profiling: {e}"
+                                        )
+                                        logger.debug(
+                                            f"[Autotuner]: Failed when profiling {r} {tac}, shapes={shapes}. Error occurred: {e}"
+                                        )
+
+                                        # Record the failed tactic value for the
+                                        # blocklist generator.
+                                        self.stats.failed_tactics.setdefault(
+                                            f"{custom_op}::{r.__class__.__name__}",
+                                            set(),
+                                        ).add(_tactic_to_json_hashable(tac))
+
+                                        # Record the failed profiling combinations
+                                        if (
+                                            custom_op
+                                            not in self.stats.failed_profiling_count
+                                        ):
+                                            self.stats.failed_profiling_count[
+                                                custom_op
+                                            ] = set()
+                                        self.stats.failed_profiling_count[
+                                            custom_op
+                                        ].add(
+                                            AutoTuner._get_cache_key(
+                                                custom_op,
+                                                r,
+                                                p.get_opt_shapes(),
+                                                tuning_config,
+                                                r.get_cache_key_extras(tensors),
+                                            )
+                                        )
+                                        self._stop_on_lost_cuda_context(
+                                            e, custom_op, r, tac, tensors
+                                        )
+
+                                        # Set time_measured to inf to notify the failure of the tactic. This can happen when `get_valid_tactics` mistakenly return wrong tactics
+                                        # or some runtime error occurs during profiling.
+                                        time_measured = float("inf")
+                                    return time_measured
+
+                                # The capability check is rank-invariant, so non-MoE
+                                # runners skip the admission all-gather on every rank.
+                                if (
+                                    self._effective_moe_search_strategy == "factorized"
+                                    and callable(
+                                        getattr(r, "get_factorized_tactic_space", None)
                                     )
-                                    self._stop_on_lost_cuda_context(
-                                        e, custom_op, r, tac, tensors
+                                ):
+                                    from flashinfer.autotuner.moe_search import (
+                                        iter_moe_tactic_results,
                                     )
 
-                                    # Set time_measured to inf to notify the failure of the tactic. This can happen when `get_valid_tactics` mistakenly return wrong tactics
-                                    # or some runtime error occurs during profiling.
-                                    time_measured = float("inf")
-                                return time_measured
-
-                            # The capability check is rank-invariant, so non-MoE
-                            # runners skip the admission all-gather on every rank.
-                            if (
-                                self._effective_moe_search_strategy == "factorized"
-                                and callable(
-                                    getattr(r, "get_factorized_tactic_space", None)
-                                )
-                            ):
-                                from flashinfer.autotuner.moe_search import (
-                                    iter_moe_tactic_results,
-                                )
-
-                                # v2's raced default is not a factorized tactic:
-                                # profile it on its own, then search the rest.
-                                tactic_results = iter_moe_tactic_results(
-                                    r,
-                                    tensors,
-                                    valid_tactics[1:]
-                                    if raced_default
-                                    else valid_tactics,
-                                    profile,
-                                    normalize=_tactic_to_json_hashable,
-                                    process_group=_tune_process_group,
-                                )
-                                if raced_default:
-                                    tactic_results = itertools.chain(
-                                        [(-1, profile(-1))], tactic_results
+                                    # v2's raced default is not a factorized tactic:
+                                    # profile it on its own, then search the rest.
+                                    tactic_results = iter_moe_tactic_results(
+                                        r,
+                                        tensors,
+                                        valid_tactics[1:]
+                                        if raced_default
+                                        else valid_tactics,
+                                        profile,
+                                        normalize=_tactic_to_json_hashable,
+                                        process_group=_tune_process_group,
                                     )
-                            else:
-                                tactic_results = (
-                                    (tac, profile(tac)) for tac in valid_tactics
+                                    if raced_default:
+                                        tactic_results = itertools.chain(
+                                            [(-1, profile(-1))], tactic_results
+                                        )
+                                else:
+                                    tactic_results = (
+                                        (tac, profile(tac)) for tac in valid_tactics
+                                    )
+                                for tac, time_measured in tactic_results:
+                                    measured.append((time_measured, r_id, tac))
+                                    runner_compared |= time_measured < float("inf")
+                                    if time_measured < min_time:
+                                        min_time = time_measured
+                                        runner_id, tactic = r_id, tac
+                                comparison_complete &= (
+                                    runner_compared and not retry_tactics
                                 )
-                            for tac, time_measured in tactic_results:
-                                measured.append((time_measured, r_id, tac))
-                                runner_compared |= time_measured < float("inf")
-                                if time_measured < min_time:
-                                    min_time = time_measured
-                                    runner_id, tactic = r_id, tac
-                            comparison_complete &= runner_compared and not retry_tactics
 
-                        if skipped_count > 0:
-                            logger.info(
-                                f"[Autotuner]: Skipped {skipped_count} unsupported tactic(s) for {custom_op} "
-                                f"(enable debug logs to see details)"
+                            if skipped_count > 0:
+                                logger.info(
+                                    f"[Autotuner]: Skipped {skipped_count} unsupported tactic(s) for {custom_op} "
+                                    f"(enable debug logs to see details)"
+                                )
+
+                            winner = (
+                                self._settle_near_ties(
+                                    measured,
+                                    functools.partial(
+                                        self._retime_candidate,
+                                        runners,
+                                        tensors,
+                                        tuning_config,
+                                        prepared_input_batches,
+                                        kwargs,
+                                    ),
+                                    self._tie_tolerance,
+                                )
+                                if runner_id is not None
+                                else None
                             )
 
-                        if runner_id is not None:
+                        if winner is not None:
                             # At least one valid (runner, tactic) pair is found
-                            winner = self._settle_near_ties(
-                                measured,
-                                functools.partial(
-                                    self._retime_candidate,
-                                    runners,
-                                    tensors,
-                                    tuning_config,
-                                    prepared_input_batches,
-                                    kwargs,
-                                ),
-                                self._tie_tolerance,
-                            )
                             _, runner_id, tactic = measured[winner]
                             # Publish and look up coverage using the prepared runners'
                             # hashes, but the pool signatures read before enumeration.
@@ -4637,6 +4736,8 @@ class AutoTuner:
                 input_tensor_batches=input_tensor_batches,
                 **kwargs,
             )
+        except (_TuningGroupError, _StickyCudaError, _ProfilerInfraError):
+            raise
         except Exception as e:
             logger.debug(
                 f"[Autotuner]: Not keeping tactic {runners[runner_id]} {tactic}, "
@@ -4785,7 +4886,7 @@ class AutoTuner:
                         f"while ranking '{custom_op}'"
                     ) from e
 
-            except (_TuningGroupError, _StickyCudaError):
+            except (_TuningGroupError, _StickyCudaError, _ProfilerInfraError):
                 raise
             except Exception as exc:
                 if _tune_process_group is None:
@@ -4794,7 +4895,7 @@ class AutoTuner:
 
             _check_tuning_group_phase(
                 ("ranking_profile", custom_op),
-                self._profiling_policy(tuning_config),
+                self._group_profiling_policy(tuning_config),
                 plan_error,
             )
             cache_key = AutoTuner._get_cache_key(
@@ -4844,7 +4945,7 @@ class AutoTuner:
                     raise
                 input_preparation_oom = True
                 tensors = None
-            except (_TuningGroupError, _StickyCudaError):
+            except (_TuningGroupError, _StickyCudaError, _ProfilerInfraError):
                 raise
             except Exception as exc:
                 if _tune_process_group is None:
@@ -4886,7 +4987,7 @@ class AutoTuner:
                     raise
                 runner_preparation_oom = True
                 tensors = None
-            except (_TuningGroupError, _StickyCudaError):
+            except (_TuningGroupError, _StickyCudaError, _ProfilerInfraError):
                 raise
             except Exception as exc:
                 if _tune_process_group is None:
@@ -4913,7 +5014,7 @@ class AutoTuner:
                     raise
                 runner_preparation_oom = True
                 tensors = None
-            except (_TuningGroupError, _StickyCudaError):
+            except (_TuningGroupError, _StickyCudaError, _ProfilerInfraError):
                 raise
             except Exception as exc:
                 if _tune_process_group is None:
@@ -4933,19 +5034,24 @@ class AutoTuner:
                 return [-1]
 
             scored: list[tuple[float, Any]] = []
-            for tac in valid_tactics:
-                try:
-                    time_measured = self._profile_single_kernel(
-                        runner, tensors, tac, tuning_config, **kwargs
-                    )
-                except Exception as e:
-                    logger.debug(
-                        f"[Autotuner]: Skipping tactic {runner} {tac} while "
-                        f"ranking {custom_op}: {e}"
-                    )
-                    self._stop_on_lost_cuda_context(e, custom_op, runner, tac, tensors)
-                    time_measured = float("inf")
-                scored.append((time_measured, tac))
+            with self._delay_helper_group_scope():
+                for tac in valid_tactics:
+                    try:
+                        time_measured = self._profile_single_kernel(
+                            runner, tensors, tac, tuning_config, **kwargs
+                        )
+                    except (_TuningGroupError, _StickyCudaError, _ProfilerInfraError):
+                        raise
+                    except Exception as e:
+                        logger.debug(
+                            f"[Autotuner]: Skipping tactic {runner} {tac} while "
+                            f"ranking {custom_op}: {e}"
+                        )
+                        self._stop_on_lost_cuda_context(
+                            e, custom_op, runner, tac, tensors
+                        )
+                        time_measured = float("inf")
+                    scored.append((time_measured, tac))
 
             scored.sort(key=lambda item: item[0])
             ranked = [
@@ -5026,6 +5132,16 @@ class AutoTuner:
             f"{custom_op} with input shapes {self._get_input_sizes(inputs)}; every "
             "later CUDA call in this process fails."
         ) from error
+
+    @contextlib.contextmanager
+    def _delay_helper_group_scope(self):
+        """Coordinate delay-helper readiness across ranks before candidate warmup."""
+        prev_sync = self._sync_delay_helper_across_group
+        self._sync_delay_helper_across_group = True
+        try:
+            yield
+        finally:
+            self._sync_delay_helper_across_group = prev_sync
 
     def _get_input_sizes(self, inputs: list[Any]) -> tuple[tuple[int, ...], ...]:
         """Return ``torch.Size`` for each input, using ``(0,)`` for non-Tensor values."""
@@ -5327,6 +5443,7 @@ class AutoTuner:
         # path in ``choose_one`` still runs (logging, stats, OOM
         # fallback).
         profile_exc: Optional[BaseException] = None
+        readiness_sync_failed = False
         try:
             cupti_requested = (
                 measure_policy is not None and measure_policy.timer == "cupti"
@@ -5367,25 +5484,99 @@ class AutoTuner:
                     )
                 self._cupti_disabled = True
             if not use_cupti:
-                delayed_events = tuning_config.use_cold_l2_cache or not (
-                    (
-                        tuning_config.use_cuda_graph
-                        and tuning_config.use_cuda_graph_individual_timing
-                    )
-                    or (
-                        measure_policy is not None
-                        and measure_policy.timer == "events_no_delay"
-                    )
-                )
-                delay_micro_secs = (
-                    self._CUDA_GRAPH_DELAY_MICRO_SECS
-                    if tuning_config.use_cuda_graph
-                    else self.stream_delay_micro_secs
-                )
-                if delayed_events and delay_micro_secs > 0:
+                if self._uses_event_delay_helper(tuning_config, measure_policy):
                     # Loading the delay helper after candidate warmup can skew
                     # the first candidate. Initialize it before warming inputs.
-                    get_trtllm_utils_module()
+                    setup_exc: BaseException | None = None
+                    setup_status = 0  # 0 = ok, 1 = OOM, 2 = fatal setup error
+                    try:
+                        try:
+                            _prepare_delay_kernel_helper(
+                                get_trtllm_utils_module(),
+                                stream,
+                                self._verified_delay_helpers,
+                            )
+                        except (torch.cuda.OutOfMemoryError, MemoryError) as e:
+                            setup_exc = e
+                            setup_status = 1
+                        except MissingJITCacheError as e:
+                            setup_exc = _ProfilerMissingJITCacheError(
+                                str(e), spec=e.spec
+                            )
+                            setup_exc.__cause__ = e
+                            setup_status = 2
+                        except Exception as e:
+                            setup_exc = _ProfilerInfraError(
+                                f"Autotuner delay-kernel helper setup failed: {e}"
+                            )
+                            setup_exc.__cause__ = e
+                            setup_status = 2
+                        except BaseException as e:  # noqa: BLE001
+                            setup_exc = e
+                            setup_status = 2
+
+                        if (
+                            _tune_process_group is not None
+                            and self._sync_delay_helper_across_group
+                        ):
+                            # Coordinate readiness BEFORE any rank enters candidate
+                            # warmup: a collective runner would deadlock in warmup
+                            # if healthy ranks launched while a peer failed timer
+                            # setup and skipped straight to the time reduction.
+                            error_detail = (
+                                f"{type(setup_exc).__name__}: {setup_exc}"
+                                if setup_status == 2 and setup_exc is not None
+                                else None
+                            )
+                            try:
+                                group_oom = _sync_oom_across_tune_group(
+                                    setup_status == 1,
+                                    phase=("delay_helper_setup",),
+                                    error=error_detail,
+                                )
+                            except _TuningGroupPhaseMismatchError:
+                                readiness_sync_failed = True
+                                if setup_exc is not None and not isinstance(
+                                    setup_exc, Exception
+                                ):
+                                    raise setup_exc from setup_exc.__cause__
+                                raise
+                            except _TuningGroupError:
+                                if setup_exc is not None:
+                                    if isinstance(
+                                        setup_exc, _ProfilerMissingJITCacheError
+                                    ):
+                                        raise _GroupProfilerMissingJITCacheError(
+                                            str(setup_exc), spec=setup_exc.spec
+                                        ) from setup_exc.__cause__
+                                    if not isinstance(setup_exc, Exception):
+                                        raise setup_exc from setup_exc.__cause__
+                                raise
+                            except Exception as sync_exc:
+                                readiness_sync_failed = True
+                                if setup_exc is not None and not isinstance(
+                                    setup_exc, Exception
+                                ):
+                                    raise setup_exc from setup_exc.__cause__
+                                raise _TuningGroupError(
+                                    "Autotune group failure at "
+                                    f"('delay_helper_setup',): {sync_exc}"
+                                ) from sync_exc
+                            except BaseException:
+                                readiness_sync_failed = True
+                                raise
+                            if group_oom:
+                                if setup_status == 1 and setup_exc is not None:
+                                    raise setup_exc
+                                raise MemoryError(
+                                    "OOM on peer rank during delay-helper setup"
+                                )
+                            if setup_exc is not None:
+                                raise setup_exc
+                        elif setup_exc is not None:
+                            raise setup_exc
+                    finally:
+                        setup_exc = None
                 # Rotating input batches (up to ~3x L2 of clones under
                 # cold_l2) are only used by the event path; allocating them
                 # before the routing decision would double the transient
@@ -5442,7 +5633,7 @@ class AutoTuner:
             profile_exc = e
 
         try:
-            if _tune_process_group is not None:
+            if _tune_process_group is not None and not readiness_sync_failed:
                 import torch.distributed as dist
                 from torch.distributed.distributed_c10d import _get_object_coll_device
 
@@ -5501,14 +5692,21 @@ class AutoTuner:
     ) -> float:
         """Measure using the config and schedule from ``prepare_tactic_profile``."""
         with self._lock:
-            return self._profile_single_kernel(
-                runner,
-                inputs,
-                tactic,
-                tuning_config,
-                input_tensor_batches=input_batches,
-                **kwargs,
+            if self._v2_local.replay_report is not None:
+                raise RuntimeError("replay diagnostics forbid profiling")
+            _check_tuning_group_phase(
+                ("profile_tactic",),
+                self._group_profiling_policy(tuning_config),
             )
+            with self._delay_helper_group_scope():
+                return self._profile_single_kernel(
+                    runner,
+                    inputs,
+                    tactic,
+                    tuning_config,
+                    input_tensor_batches=input_batches,
+                    **kwargs,
+                )
 
     def _profile_single_kernel_cupti(
         self,
@@ -5797,6 +5995,37 @@ class AutoTuner:
         if autotune_max_candidates() is None:
             policy += ("candidate_search", "full")
         return policy
+
+    def _uses_event_delay_helper(
+        self, tuning_config: TuningConfig, measure_policy: Any = None
+    ) -> bool:
+        delayed_events = tuning_config.use_cold_l2_cache or not (
+            (
+                tuning_config.use_cuda_graph
+                and tuning_config.use_cuda_graph_individual_timing
+            )
+            or (
+                measure_policy is not None and measure_policy.timer == "events_no_delay"
+            )
+        )
+        delay_micro_secs = (
+            self._CUDA_GRAPH_DELAY_MICRO_SECS
+            if tuning_config.use_cuda_graph
+            else self.stream_delay_micro_secs
+        )
+        return delayed_events and delay_micro_secs > 0
+
+    def _group_profiling_policy(self, tuning_config: TuningConfig) -> tuple:
+        """Startup-gate policy including effective timer and delay-helper participation."""
+        measure_policy = self._effective_measure_policy
+        timer = measure_policy.timer if measure_policy is not None else "events"
+        return (
+            *self._profiling_policy(tuning_config),
+            "timer",
+            timer,
+            "delay_helper",
+            self._uses_event_delay_helper(tuning_config, measure_policy),
+        )
 
     @staticmethod
     def _default_profiling_policy(tuning_config: TuningConfig) -> tuple:
