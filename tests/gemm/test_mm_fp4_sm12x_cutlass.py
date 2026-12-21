@@ -25,6 +25,13 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _skip_without_cutlass_runner(major: int, minor: int) -> None:
+    # On SM8x every mm_fp4 backend runs the SM8x dense FP4 GEMM
+    # (fp4_dense_sm8x), not the CUTLASS FP4 runner these tests are about.
+    if major == 8 or not mm_fp4.is_backend_supported("cutlass", major * 10 + minor):
+        pytest.skip("No CUTLASS FP4 GEMM runner on this GPU.")
+
+
 def _fresh_autotuner(monkeypatch, tmp_path):
     # A new AutoTuner with an empty cache: set before it is built, it reads no
     # bundled configs and keeps its file cache in tmp_path.
@@ -221,8 +228,7 @@ def test_mm_fp4_cutlass_without_alpha(monkeypatch, tmp_path):
     # as one with alpha = 1.0. With FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1, auto on
     # SM12x offers CUTLASS alone, so this must hold through auto too.
     major, minor = get_compute_capability(torch.device("cuda"))
-    if not mm_fp4.is_backend_supported("cutlass", major * 10 + minor):
-        pytest.skip("No CUTLASS FP4 GEMM on this GPU.")
+    _skip_without_cutlass_runner(major, minor)
     # A fresh AutoTuner (restored by monkeypatch) has an empty cache, so every
     # compared call runs the same untuned tactic, and other tests' entries stay.
     _fresh_autotuner(monkeypatch, tmp_path)
@@ -305,8 +311,7 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
     from flashinfer.gemm import gemm_mm_fp4_cute_dsl
 
     major, minor = get_compute_capability(torch.device("cuda"))
-    if not mm_fp4.is_backend_supported("cutlass", major * 10 + minor):
-        pytest.skip("No CUTLASS FP4 GEMM on this GPU.")
+    _skip_without_cutlass_runner(major, minor)
     # A fresh AutoTuner (restored by monkeypatch) has an empty cache, so the captured
     # calls and the eager reference run the same untuned tactic, and other tests'
     # entries stay.
@@ -352,8 +357,7 @@ def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
     from flashinfer.gemm import gemm_mm_fp4_cute_dsl
 
     major, minor = get_compute_capability(torch.device("cuda"))
-    if not mm_fp4.is_backend_supported("cutlass", major * 10 + minor):
-        pytest.skip("No CUTLASS FP4 GEMM on this GPU.")
+    _skip_without_cutlass_runner(major, minor)
     if not hasattr(torch.cuda, "_sleep"):
         pytest.skip("Needs the private torch.cuda._sleep to delay the fill.")
     # A fresh AutoTuner (restored by monkeypatch) has an empty cache, so every
@@ -425,8 +429,7 @@ def test_mm_fp4_cutlass_with_host_alpha(monkeypatch, tmp_path, flag):
     # as the same alpha on the GPU. With the flag set, auto on SM12x runs CUTLASS
     # alone, so the CUTLASS runner must accept such an alpha as b12x does.
     major, minor = get_compute_capability(torch.device("cuda"))
-    if not mm_fp4.is_backend_supported("cutlass", major * 10 + minor):
-        pytest.skip("No CUTLASS FP4 GEMM on this GPU.")
+    _skip_without_cutlass_runner(major, minor)
     if flag is not None and not is_sm12x_supported(torch.device("cuda")):
         pytest.skip("The flag narrows auto on SM12x only.")
     # A fresh AutoTuner (restored by monkeypatch) has an empty cache, so every
@@ -459,8 +462,7 @@ def test_mm_fp4_cutlass_tunes_with_host_alpha(monkeypatch, tmp_path, backend, fl
     # Without the flag, auto on SM12x also tunes b12x and cuDNN. The host alpha
     # must also be offered the same runners as the same alpha on the GPU.
     major, minor = get_compute_capability(torch.device("cuda"))
-    if not mm_fp4.is_backend_supported("cutlass", major * 10 + minor):
-        pytest.skip("No CUTLASS FP4 GEMM on this GPU.")
+    _skip_without_cutlass_runner(major, minor)
     if backend == "auto" and not is_sm12x_supported(torch.device("cuda")):
         pytest.skip("The auto cases check the SM12x candidate lists.")
     if flag is None:
