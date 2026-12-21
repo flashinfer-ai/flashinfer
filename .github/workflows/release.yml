@@ -1,0 +1,395 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag (e.g., v1.2.3) to build and publish'
+        required: true
+        type: string
+  pull_request:
+    types: [labeled]
+    paths:
+      - '.python-version'
+      - '.github/workflows/release.yml'
+      - '.github/workflows/release-build.yml'
+      - '.github/workflows/release-authorize.yml'
+      - 'build_utils.py'
+      - 'ci/cuda-versions.json'
+      - 'ci/validate_cuda_versions.py'
+      - 'flashinfer/artifacts.py'
+      - 'flashinfer-cubin/**'
+      - 'flashinfer-jit-cache-provider/**'
+      - 'flashinfer-jit-cache/**'
+      - 'scripts/infra/build_flashinfer_jit_cache_artifact.sh'
+      - 'scripts/infra/build_flashinfer_jit_cache_whl.sh'
+      - 'scripts/infra/build_jit_cache_wheel.py'
+      - 'scripts/infra/build_jit_cache_shim_wheel.sh'
+      - 'scripts/infra/collect_ninja_diagnostics.py'
+      - 'scripts/infra/jit_cache_build_common.sh'
+      - 'scripts/infra/run_with_output_watchdog.py'
+      - 'scripts/infra/update_whl_index.py'
+      - 'scripts/infra/verify_jit_cache_provider_release.py'
+      - 'scripts/infra/jit_cache_provider_validation.py'
+      - 'scripts/infra/verify_jit_cache_provider_artifact.py'
+
+concurrency:
+  # Superseded PR dry-runs only waste runner time; real release dispatches use
+  # unique groups so they remain independent and are never auto-cancelled.
+  # Unrelated labels must not cancel an approved build.
+  group: >-
+    release-${{ github.event_name == 'pull_request' &&
+    format('pr-{0}', github.event.pull_request.number) || github.run_id }}${{
+    (github.event.action == 'labeled' && github.event.label.name != 'run-ci' &&
+    github.event.label.name != 'run-ci-focused') && '-noop' || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci' || github.event.label.name == 'run-ci-focused'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.set-version.outputs.version }}
+      release_tag: ${{ steps.set-version.outputs.release_tag }}
+      is_pr: ${{ steps.set-version.outputs.is_pr }}
+      python_version: ${{ steps.set-version.outputs.python_version }}
+    steps:
+      - name: Determine if running in PR mode
+        id: check-mode
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "${EVENT_NAME}" == "pull_request" ]; then
+            echo "is_pr=true" >> "$GITHUB_OUTPUT"
+            echo "Running in PR mode (dry-run)"
+          else
+            echo "is_pr=false" >> "$GITHUB_OUTPUT"
+            echo "Running in release mode"
+          fi
+
+      - name: Validate tag format
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "${RELEASE_INPUT_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.?[a-z][a-z0-9]*)?$ ]]; then
+            echo "Error: Tag '${RELEASE_INPUT_TAG}' does not match the expected format (e.g., v1.2.3 or v1.2.3.post1 or v1.2.3rc1)"
+            exit 1
+          fi
+          echo "✓ Tag format is valid: ${RELEASE_INPUT_TAG}"
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          # A fork's head branch does not exist in the base repository, so use
+          # its repository and immutable SHA for pull-request dry runs.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.tag }}
+          repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
+          submodules: true
+
+      - name: Verify tag matches version.txt
+        id: set-version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RELEASE_INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          # Check version.txt - this is the source of truth
+          if [ ! -f "version.txt" ]; then
+            echo "Error: version.txt file not found!"
+            exit 1
+          fi
+
+          VERSION_TXT=$(cat version.txt | tr -d '[:space:]')
+          PYTHON_VERSION=$(tr -d '[:space:]' < .python-version)
+          if [[ ! "${VERSION_TXT}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.?[a-z][a-z0-9]*)?$ ]]; then
+            echo "Error: version.txt contains an invalid version: ${VERSION_TXT}"
+            exit 1
+          fi
+
+          # In PR mode, use version from version.txt with a test suffix
+          if [ "${EVENT_NAME}" == "pull_request" ]; then
+            IS_PR=true
+            RELEASE_TAG="test-v${VERSION_TXT}-pr${PR_NUMBER}"
+            echo "✓ PR mode: using test tag ${RELEASE_TAG}"
+          else
+            # Extract version from tag (remove 'v' prefix)
+            TAG_VERSION="${RELEASE_INPUT_TAG}"
+            TAG_VERSION="${TAG_VERSION#v}"
+
+            if [ "$TAG_VERSION" != "$VERSION_TXT" ]; then
+              echo "❌ CRITICAL ERROR: version.txt does not match tag!"
+              echo "  Tag version: $TAG_VERSION"
+              echo "  version.txt: $VERSION_TXT"
+              echo ""
+              echo "Please update version.txt to match the release version before creating a release."
+              echo "The tag should be 'v$VERSION_TXT' (e.g., if version.txt contains '1.2.3', tag should be 'v1.2.3')"
+              exit 1
+            fi
+
+            IS_PR=false
+            RELEASE_TAG="${RELEASE_INPUT_TAG}"
+            echo "✓ version.txt matches tag version: $VERSION_TXT"
+          fi
+
+          {
+            echo "python_version=${PYTHON_VERSION}"
+            echo "is_pr=${IS_PR}"
+            echo "version=${VERSION_TXT}"
+            echo "release_tag=${RELEASE_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: setup
+    # Keep runner job definitions on the allowlisted main ref.
+    uses: flashinfer-ai/flashinfer/.github/workflows/release-build.yml@main
+    with:
+      ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.tag }}
+      repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
+      wheel_version: ${{ needs.setup.outputs.version }}
+      exclude_experimental_sources: true
+    secrets:
+      SCCACHE_AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_AWS_ACCESS_KEY_ID }}
+      SCCACHE_AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_AWS_SECRET_ACCESS_KEY }}
+
+  create-release:
+    needs: [setup, build]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Generate release notes
+        id: release-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.setup.outputs.release_tag }}
+          REPOSITORY: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          # Get the previous release tag
+          PREV_TAG=$(git tag --sort=-version:refname | grep -A1 "^${RELEASE_TAG}$" | tail -n1 || echo "")
+
+          if [ -z "$PREV_TAG" ]; then
+            echo "No previous tag found, generating notes from all commits"
+            NOTES=$(gh api "/repos/${REPOSITORY}/releases/generate-notes" \
+              -f tag_name="${RELEASE_TAG}" \
+              -f target_commitish="${TARGET_SHA}" \
+              --jq '.body')
+          else
+            echo "Generating notes from ${PREV_TAG} to ${RELEASE_TAG}"
+            NOTES=$(gh api "/repos/${REPOSITORY}/releases/generate-notes" \
+              -f tag_name="${RELEASE_TAG}" \
+              -f previous_tag_name="$PREV_TAG" \
+              -f target_commitish="${TARGET_SHA}" \
+              --jq '.body')
+          fi
+
+          # Save to file for multi-line output
+          echo "$NOTES" > /tmp/release_notes.md
+
+          # GitHub caps a release body at 125,000 characters, and a large
+          # delta exceeds it (v0.7.3rc1 generated 205 KB / 1,282 entries).
+          # Keep whole lines up to the cap and point at the full compare view.
+          MAX_NOTES_BYTES=120000
+          if [ "$(wc -c < /tmp/release_notes.md)" -gt "$MAX_NOTES_BYTES" ]; then
+            echo "Release notes exceed ${MAX_NOTES_BYTES} bytes; truncating at a line boundary"
+            if [ -n "$PREV_TAG" ]; then
+              FULL_URL="https://github.com/${REPOSITORY}/compare/${PREV_TAG}...${RELEASE_TAG}"
+            else
+              FULL_URL="https://github.com/${REPOSITORY}/commits/${RELEASE_TAG}"
+            fi
+            head -c "$MAX_NOTES_BYTES" /tmp/release_notes.md | sed '$d' > /tmp/release_notes.trimmed.md
+            printf '\n\n_Auto-generated notes truncated to fit the GitHub release body limit. Full changelog: %s_\n' \
+              "$FULL_URL" >> /tmp/release_notes.trimmed.md
+            mv /tmp/release_notes.trimmed.md /tmp/release_notes.md
+          fi
+          echo "notes_file=/tmp/release_notes.md" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release (empty first)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES_FILE: ${{ steps.release-notes.outputs.notes_file }}
+          RELEASE_TAG: ${{ needs.setup.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          # Delete existing release and tag if they exist
+          if gh release view "${RELEASE_TAG}" &>/dev/null; then
+            echo "Deleting existing release: ${RELEASE_TAG}"
+            gh release delete "${RELEASE_TAG}" --yes
+          fi
+
+          # The GitHub API never infers pre-release status from the tag name
+          # (that is web-UI only), so flag PEP 440 pre-release suffixes
+          # explicitly -- otherwise an rc publishes as a full release and can
+          # take over "Latest". .postN is a real release and stays unflagged.
+          PRERELEASE_FLAG=""
+          if [[ "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.?(a|b|rc|dev)[0-9]*$ ]]; then
+            PRERELEASE_FLAG="--prerelease"
+            echo "Detected pre-release tag: ${RELEASE_TAG}"
+          fi
+
+          # Create new release without assets first
+          gh release create "${RELEASE_TAG}" \
+            --title "Release v${RELEASE_VERSION}" \
+            --notes-file "${NOTES_FILE}" \
+            $PRERELEASE_FLAG
+
+      - name: Download flashinfer-python artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: flashinfer-python-dist
+          path: dist-python/
+
+      - name: Upload flashinfer-python to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.setup.outputs.release_tag }}
+        run: |
+          gh release upload "${RELEASE_TAG}" dist-python/* --clobber
+
+      - name: Download flashinfer-cubin artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: flashinfer-cubin-wheel
+          path: dist-cubin/
+
+      - name: Upload flashinfer-cubin to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.setup.outputs.release_tag }}
+        run: |
+          gh release upload "${RELEASE_TAG}" dist-cubin/* --clobber
+
+      - name: Upload provider and shim wheels to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.setup.outputs.release_tag }}
+        run: |
+          mapfile -t CUDA_LABELS < <(jq -r '.jit_cache[].label' ci/cuda-versions.json)
+          for cuda_label in "${CUDA_LABELS[@]}"; do
+            for arch in x86_64 aarch64; do
+              rm -rf dist-jit-cache
+              mkdir -p dist-jit-cache
+              gh run download "${GITHUB_RUN_ID}" \
+                --pattern "jit-cache-provider-${cuda_label}-${arch}-*" \
+                --dir dist-jit-cache
+              gh run download "${GITHUB_RUN_ID}" \
+                --name "jit-cache-shim-${cuda_label}-${arch}" \
+                --dir dist-jit-cache
+
+              while IFS= read -r wheel; do
+                gh release upload "${RELEASE_TAG}" "${wheel}" --clobber
+              done < <(find dist-jit-cache -type f -name '*.whl' -print)
+            done
+          done
+
+  publish-to-pypi:
+    needs: [setup, create-release]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download flashinfer-python artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: flashinfer-python-dist
+          path: dist-python/
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ needs.setup.outputs.python_version }}
+
+      - name: Install twine
+        run: |
+          python -m pip install --upgrade pip
+          pip install twine
+
+      - name: Check packages with twine
+        run: |
+          echo "Running twine check..."
+          twine check dist-python/*
+          echo "✓ Package validation passed"
+
+      - name: Upload flashinfer-python to PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          echo "Uploading flashinfer (sdist and wheel) to PyPI..."
+          twine upload --verbose --non-interactive dist-python/*
+          echo "✓ Successfully uploaded flashinfer to PyPI"
+
+  update-wheel-index:
+    needs: [setup, create-release]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout flashinfer repo
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts/
+
+      - name: Collect wheels and sdist
+        run: |
+          mkdir -p dist
+          find artifacts/ -name "*.whl" -exec cp {} dist/ \;
+          find artifacts/ -name "*.tar.gz" -exec cp {} dist/ \;
+          ls -lh dist/
+
+      - name: Clone wheel index
+        run: git clone https://oauth2:${WHL_TOKEN}@github.com/flashinfer-ai/whl.git flashinfer-whl
+        env:
+          WHL_TOKEN: ${{ secrets.WHL_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: '.python-version'
+
+      - name: Update wheel index
+        env:
+          RELEASE_TAG: ${{ needs.setup.outputs.release_tag }}
+        run: |
+          INFRA_DIR=scripts/infra; [ -d "${INFRA_DIR}" ] || INFRA_DIR=scripts
+          python3 "${INFRA_DIR}"/update_whl_index.py \
+            --dist-dir dist \
+            --output-dir flashinfer-whl \
+            --release-tag "${RELEASE_TAG}"
+
+      - name: Push wheel index
+        env:
+          RELEASE_VERSION: ${{ needs.setup.outputs.version }}
+        run: |
+          cd flashinfer-whl
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "update whl for release ${RELEASE_VERSION}"
+          git push
+
+  deploy-docs:
+    needs: [setup, create-release, publish-to-pypi, update-wheel-index]
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/build-doc.yml
+    with:
+      release_tag: ${{ needs.setup.outputs.release_tag }}

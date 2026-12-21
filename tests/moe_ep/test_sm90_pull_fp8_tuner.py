@@ -1,0 +1,839 @@
+"""Host-side tests for the SM90 pull FP8 tuner / knob-cache / autotune stack.
+
+No kernel compile or GPU launch: knob taxonomy, validity, heuristic-table
+parity, cache round-trips, and the shim/backend knob wiring contracts.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import itertools
+import json
+import warnings
+
+import pytest
+
+
+def _pkg():
+    from flashinfer.moe_ep.shims.sm90 import (
+        cutedsl_megamoe as pull_style_cutedsl_megakernel,
+    )
+
+    return pull_style_cutedsl_megakernel
+
+
+# Small single-rank problem for host-side config construction.
+_CFG_BASE = dict(
+    rank=0,
+    world_size=1,
+    num_tokens_per_rank=64,
+    num_topk=4,
+    num_total_experts=4,
+    hidden=1024,
+    intermediate=512,
+)
+
+
+class TestDefaultKnobs:
+    @pytest.mark.parametrize("scale_mode", ["per_tensor", "blockwise"])
+    @pytest.mark.parametrize("tokens", [8, 100, 2048, 32768, 10**6])
+    def test_matches_heuristic_table(self, scale_mode, tokens):
+        pkg = _pkg()
+        pkg.bootstrap_paths()
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+            select_heuristic_config,
+        )
+
+        knobs = pkg.default_knobs(tokens, fp8_scale_mode=scale_mode)
+        # The FI adapter runs the 1x128 h-scale table (HEURISTIC_CONFIGS).
+        sel = select_heuristic_config(scale_mode, tokens)
+        assert knobs["swap_ab"] == sel.config.swap_ab
+        assert knobs["pingpong"] == sel.config.pingpong
+        assert knobs["mma_tiler_mnk"] == tuple(sel.config.mma_tiler_mnk)
+        assert knobs["cluster_shape_mnk"] == tuple(sel.config.cluster_shape_mnk)
+        assert knobs["fp8_accum_mode"] == sel.config.accum_mode
+        assert knobs["token_back_mode"] == sel.config.token_back_mode
+        assert knobs["group_hint"] == sel.config.group_hint
+        assert knobs["tail_split_pairs"] == sel.config.tail_split_pairs
+        assert pkg.is_valid(knobs, fp8_scale_mode=scale_mode)
+
+
+class TestTunedShapeOverrides:
+    @pytest.mark.parametrize("world_size", [4, 8, 16])
+    @pytest.mark.parametrize("tokens", [1024, 2048, 8192, 32768])
+    def test_per_tensor_reuse_only_on_tuned_shape(
+        self, world_size, tokens, monkeypatch
+    ):
+        pkg = _pkg()
+        pkg.bootstrap_paths()
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+            TAIL_SPLIT_ENV,
+            select_heuristic_config,
+        )
+
+        monkeypatch.delenv(TAIL_SPLIT_ENV, raising=False)
+        tuned = select_heuristic_config("per_tensor", tokens, world_size=world_size)
+        flash = select_heuristic_config(
+            "per_tensor", tokens, world_size=world_size, num_experts=512, num_topk=10
+        )
+        if tokens >= 2048:
+            assert tuned.config.token_back_mode == "reuse_dispatch_warps"
+        assert flash.config.token_back_mode == "epi_warps"
+
+
+class TestEightRankOverrides:
+    @pytest.mark.parametrize("world_size", [8, 16])
+    @pytest.mark.parametrize("scale_mode", ["per_tensor", "blockwise"])
+    @pytest.mark.parametrize(
+        "tokens", [8, 128, 256, 512, 1024, 2048, 4096, 8192, 16384]
+    )
+    def test_eight_rank_rows(self, world_size, scale_mode, tokens, monkeypatch):
+        pkg = _pkg()
+        pkg.bootstrap_paths()
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+            EP8_OVERRIDES,
+            EP16_OVERRIDES,
+            HEURISTIC_CONFIGS,
+            TAIL_SPLIT_ENV,
+            select_heuristic_config,
+            token_bucket,
+        )
+
+        # The env override would rewrite both rows; compare the table itself.
+        monkeypatch.delenv(TAIL_SPLIT_ENV, raising=False)
+
+        overrides = {8: EP8_OVERRIDES, 16: EP16_OVERRIDES}[world_size]
+        bucket = token_bucket(tokens)
+        four = select_heuristic_config(scale_mode, tokens).config
+        eight = select_heuristic_config(
+            scale_mode, tokens, world_size=world_size
+        ).config
+        assert eight == overrides[scale_mode].get(bucket, four)
+        # Only the tuned model layout takes the multi-rank rows.
+        assert (
+            select_heuristic_config(
+                scale_mode, tokens, world_size=world_size, num_experts=256
+            ).config
+            == HEURISTIC_CONFIGS[scale_mode][bucket]
+        )
+        knobs = pkg.default_knobs(
+            tokens, fp8_scale_mode=scale_mode, world_size=world_size
+        )
+        assert knobs["mma_tiler_mnk"] == tuple(eight.mma_tiler_mnk)
+        assert knobs["cluster_shape_mnk"] == tuple(eight.cluster_shape_mnk)
+        assert knobs["group_hint"] == eight.group_hint
+        assert knobs["tail_split_pairs"] == eight.tail_split_pairs
+        assert knobs["token_back_mode"] == eight.token_back_mode
+        assert pkg.is_valid(knobs, fp8_scale_mode=scale_mode)
+
+    @pytest.mark.parametrize("world_size", [8, 16])
+    @pytest.mark.parametrize("scale_mode", ["per_tensor", "blockwise"])
+    @pytest.mark.parametrize("max_tokens", [256, 1024])
+    def test_eight_rank_default_leads_candidates(
+        self, world_size, scale_mode, max_tokens, monkeypatch
+    ):
+        pkg = _pkg()
+        pkg.bootstrap_paths()
+        from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_hopper_fp8.heuristic_config import (
+            TAIL_SPLIT_ENV,
+        )
+
+        monkeypatch.delenv(TAIL_SPLIT_ENV, raising=False)
+        cands = pkg.hopper_fp8_candidates(
+            fp8_scale_mode=scale_mode, max_tokens=max_tokens, world_size=world_size
+        )
+        assert cands[0] == pkg.default_knobs(
+            max_tokens, fp8_scale_mode=scale_mode, world_size=world_size
+        )
+
+
+class TestIsValid:
+    def test_geometry_rules(self):
+        pkg = _pkg()
+        ok = dict(swap_ab=False, pingpong=False, mma_tiler_mnk=(64, 128, 128))
+        assert pkg.is_valid(ok)
+        # native tile must be M=64.
+        assert not pkg.is_valid({**ok, "mma_tiler_mnk": (128, 128, 128)})
+        # swap-AB N is any multiple of 8 in [8, 256].
+        assert pkg.is_valid(dict(swap_ab=True, mma_tiler_mnk=(128, 256, 128)))
+        assert pkg.is_valid(dict(swap_ab=True, mma_tiler_mnk=(128, 104, 128)))
+        assert not pkg.is_valid(dict(swap_ab=True, mma_tiler_mnk=(128, 264, 128)))
+        assert not pkg.is_valid(dict(swap_ab=True, mma_tiler_mnk=(128, 12, 128)))
+        # ping-pong tile coupling.
+        assert not pkg.is_valid(
+            dict(swap_ab=False, pingpong=True, mma_tiler_mnk=(64, 256, 128))
+        )
+        assert not pkg.is_valid(
+            dict(swap_ab=True, pingpong=True, mma_tiler_mnk=(256, 32, 128))
+        )
+        assert pkg.is_valid(
+            dict(swap_ab=True, pingpong=True, mma_tiler_mnk=(128, 32, 128))
+        )
+        # cluster domain.
+        assert not pkg.is_valid({**ok, "cluster_shape_mnk": (4, 1, 1)})
+        assert not pkg.is_valid({**ok, "cluster_shape_mnk": (1, 1, 2)})
+        assert pkg.is_valid({**ok, "cluster_shape_mnk": (2, 2, 1)})
+        # tail-split pair tasks need exactly two CTAs along the tokens and
+        # one along the weights: non-swap cga (2, 1, 1), swap-AB cga (1, 2, 1).
+        assert pkg.is_valid(
+            {**ok, "cluster_shape_mnk": (2, 1, 1), "tail_split_pairs": True}
+        )
+        assert not pkg.is_valid(
+            {**ok, "cluster_shape_mnk": (1, 2, 1), "tail_split_pairs": True}
+        )
+        assert not pkg.is_valid(
+            {**ok, "cluster_shape_mnk": (2, 2, 1), "tail_split_pairs": True}
+        )
+        swap = dict(swap_ab=True, pingpong=True, mma_tiler_mnk=(128, 128, 128))
+        assert pkg.is_valid(
+            {**swap, "cluster_shape_mnk": (1, 2, 1), "tail_split_pairs": True}
+        )
+        assert not pkg.is_valid(
+            {**swap, "cluster_shape_mnk": (2, 1, 1), "tail_split_pairs": True}
+        )
+        # IKR requires routing weights before FC2.
+        assert not pkg.is_valid(
+            {**ok, "in_kernel_fc2_reduce": True},
+            apply_routing_weights_before_fc2=False,
+        )
+        # Batched dispatch pull: 4-slot buffer, epi_warps token-back, no
+        # dispatch dedup, batch x active dispatch warps <= 4.
+        batched = {**ok, "compact_pull_buffer": False, "dispatch_pull_batch": 3}
+        assert pkg.is_valid(batched)
+        assert not pkg.is_valid({**batched, "compact_pull_buffer": True})
+        assert not pkg.is_valid({**batched, "token_back_mode": "reuse_dispatch_warps"})
+        assert not pkg.is_valid({**batched, "dedup_dispatch": True})
+        assert not pkg.is_valid({**batched, "active_dispatch_warps": 2})
+        assert pkg.is_valid(
+            {**batched, "dispatch_pull_batch": 2, "active_dispatch_warps": 2}
+        )
+        # Swap-AB N72/N80 are ordinary multiple-of-8 token tiles; blockwise
+        # still needs the M=256 weight tile.
+        n72 = dict(swap_ab=True, mma_tiler_mnk=(256, 72, 128))
+        assert pkg.is_valid(n72, fp8_scale_mode="blockwise")
+        assert pkg.is_valid(n72, fp8_scale_mode="per_tensor")
+        n80 = dict(swap_ab=True, mma_tiler_mnk=(128, 80, 128))
+        assert pkg.is_valid(n80, fp8_scale_mode="per_tensor")
+        assert not pkg.is_valid(n80, fp8_scale_mode="blockwise")
+        # Rotation needs token-back in the epilogue warps.
+        assert pkg.is_valid({**ok, "dispatch_pull_rotate": True})
+        assert not pkg.is_valid(
+            {**ok, "dispatch_pull_rotate": True, "token_back_mode": "standalone_warps"}
+        )
+        # The explicit mode overrides the legacy dispatch-side token-back flag.
+        for pull in (batched, {**ok, "dispatch_pull_rotate": True}):
+            assert not pkg.is_valid({**pull, "token_back_by_dispatch": True})
+            assert not pkg.is_valid(
+                {**pull, "token_back_by_dispatch": True, "token_back_mode": None}
+            )
+            assert pkg.is_valid({**pull, "token_back_by_dispatch": False})
+            assert pkg.is_valid(
+                {**pull, "token_back_by_dispatch": True, "token_back_mode": "epi_warps"}
+            )
+
+    def test_blockwise_geometry_rules(self):
+        pkg = _pkg()
+        # Blockwise forms one 1x128 FC2-activation scale per task tile, so a
+        # tile must produce 128 channels: native N=256, swap-AB M=256, and
+        # never ping-pong (an N128 / M128 schedule).
+        for knobs in (
+            dict(swap_ab=False, mma_tiler_mnk=(64, 256, 128)),
+            dict(swap_ab=True, mma_tiler_mnk=(256, 8, 128)),
+        ):
+            assert pkg.is_valid(knobs, fp8_scale_mode="blockwise")
+        for knobs in (
+            dict(swap_ab=False, mma_tiler_mnk=(64, 128, 128)),
+            dict(swap_ab=False, pingpong=True, mma_tiler_mnk=(64, 128, 128)),
+            dict(swap_ab=True, mma_tiler_mnk=(128, 32, 128)),
+            dict(swap_ab=True, pingpong=True, mma_tiler_mnk=(128, 32, 128)),
+        ):
+            assert not pkg.is_valid(knobs, fp8_scale_mode="blockwise")
+            # per_tensor keeps the 64-channel tiles.
+            assert pkg.is_valid(knobs)
+            # The config enforces the same rule.
+            with pytest.raises(ValueError, match="128 output channels"):
+                pkg.MegaMoEHopperFp8Config(
+                    **_CFG_BASE, fp8_scale_mode="blockwise", **knobs
+                )
+
+    def test_hybrid_configs_keep_1x64_geometry(self):
+        pkg = _pkg()
+        # The fused MXFP4 / NVFP4 x FP8 configs validate through a blockwise
+        # proxy; with 1x64 hybrid h blocks the swap-AB M=128 tiles
+        # (cooperative and ping-pong) stay legal.  The default is 1x128.
+        for config_cls in (pkg.MegaMoEHopperMxfp4Config, pkg.MegaMoEHopperNvfp4Config):
+            assert (
+                config_cls(**_CFG_BASE, mma_tiler_mnk=(256, 32, 128)).fc2_act_scale_k
+                == 128
+            )
+            for pingpong in (False, True):
+                config_cls(
+                    **_CFG_BASE,
+                    pingpong=pingpong,
+                    mma_tiler_mnk=(128, 32, 128),
+                    fc2_act_scale_k=64,
+                )
+            # Their kernels never received the deterministic slot path.
+            with pytest.raises(ValueError, match="deterministic"):
+                config_cls(**_CFG_BASE, deterministic=True)
+
+    def test_hybrid_h128_needs_m256_cooperative(self):
+        pkg = _pkg()
+        # fc2_act_scale_k=128 spans both M=256 epilogue warpgroups, so it
+        # takes the blockwise 1x128 geometry: no M=128, no ping-pong.
+        for config_cls in (pkg.MegaMoEHopperMxfp4Config, pkg.MegaMoEHopperNvfp4Config):
+            for tile_k in (128, 256):
+                config = config_cls(
+                    **_CFG_BASE, mma_tiler_mnk=(256, 32, tile_k), fc2_act_scale_k=128
+                )
+                assert config.fc2_act_scale_k == 128
+            for pingpong in (False, True):
+                with pytest.raises(ValueError, match="fc2_act_scale_k=128 needs"):
+                    config_cls(
+                        **_CFG_BASE,
+                        pingpong=pingpong,
+                        mma_tiler_mnk=(128, 32, 128),
+                        fc2_act_scale_k=128,
+                    )
+            for scale_k in (32, 256, True):
+                with pytest.raises(ValueError, match="fc2_act_scale_k"):
+                    config_cls(**_CFG_BASE, fc2_act_scale_k=scale_k)
+
+    def test_hybrid_h128_tuning_identity_and_fallback(self):
+        pkg = _pkg()
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe import (
+            mxfp4_tuner,
+        )
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.nvfp4_tuner import (
+            hopper_nvfp4_cache_provenance_sha256,
+        )
+
+        # 1x64 keeps the historical cache identity; 1x128 winners get their own.
+        mx_prov = mxfp4_tuner.hopper_mxfp4_cache_provenance_sha256
+        assert mx_prov() == mx_prov(fc2_act_scale_k=64) != mx_prov(fc2_act_scale_k=128)
+        nv_shape = dict(
+            routing_profile="block_permutation_v1",
+            kperm=64,
+            overlap=None,
+            max_tokens=128,
+            hidden=7168,
+            intermediate=3072,
+            num_experts=384,
+            world_size=4,
+        )
+        assert hopper_nvfp4_cache_provenance_sha256(
+            **nv_shape
+        ) != hopper_nvfp4_cache_provenance_sha256(**nv_shape, fc2_act_scale_k=128)
+
+        # Heuristic fallback (and autotune) keep only tactics that can form the
+        # h block: M=256 cooperative for 1x128.
+        shape = dict(hidden=7168, intermediate=3072)
+        h128 = mxfp4_tuner._ordered_base_candidates(128, **shape, fc2_act_scale_k=128)
+        assert h128
+        assert all(c["mma_tiler_mnk"][0] == 256 and not c["pingpong"] for c in h128)
+        h64 = mxfp4_tuner._ordered_base_candidates(128, **shape)
+        assert any(c["mma_tiler_mnk"][0] == 128 for c in h64)
+
+        # The default h block is 1x128 for 384 experts / top-6 only; manual
+        # mode picks an M=256 tile for it.
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.hopper_mxfp4 import (
+            default_fp4_fc2_act_scale_k,
+        )
+
+        assert default_fp4_fc2_act_scale_k(384, 6) == 128
+        assert default_fp4_fc2_act_scale_k(512, 10) == 64
+        common = dict(
+            num_max_tokens=64,
+            hidden=1024,
+            intermediate=512,
+            rank=0,
+            world_size=1,
+            swap_ab=True,
+        )
+        for resolve in (
+            pkg._resolve_hopper_mxfp4_mega_moe_config,
+            pkg._resolve_hopper_nvfp4_mega_moe_config,
+        ):
+            config = resolve(**common, num_total_experts=384, num_topk=6)
+            assert config.fc2_act_scale_k == 128
+            assert config.mma_tiler_mnk[0] == 256
+            config = resolve(**common, num_total_experts=4, num_topk=4)
+            assert config.fc2_act_scale_k == 64
+            assert config.mma_tiler_mnk[0] == 128
+            config = resolve(
+                **common, num_total_experts=4, num_topk=4, fc2_act_scale_k=128
+            )
+            assert config.mma_tiler_mnk[0] == 256
+
+    def test_deterministic_rules(self):
+        pkg = _pkg()
+        ok = dict(swap_ab=True, mma_tiler_mnk=(256, 32, 128))
+        assert pkg.is_valid({**ok, "deterministic": True})
+        pkg.MegaMoEHopperFp8Config(**_CFG_BASE, **ok, deterministic=True)
+        # Deterministic slots replace the atomic dispatch path dedup / grouped
+        # token-back reserve on; the in-kernel reduce sums in arrival order.
+        for extra in (
+            {"dedup_dispatch": True},
+            {"grouped_token_back": True, "token_back_mode": "reuse_dispatch_warps"},
+            {"in_kernel_fc2_reduce": True},
+        ):
+            assert pkg.is_valid({**ok, **extra})
+            assert not pkg.is_valid({**ok, **extra, "deterministic": True})
+            with pytest.raises(ValueError, match="deterministic"):
+                pkg.MegaMoEHopperFp8Config(
+                    **_CFG_BASE, **ok, **extra, deterministic=True
+                )
+
+    @pytest.mark.parametrize("scale_mode", ["per_tensor", "blockwise"])
+    def test_is_valid_matches_config_geometry(self, scale_mode):
+        pkg = _pkg()
+        from flashinfer.moe_ep.shims.sm90.cutedsl_megamoe.tuner import (
+            PERF_KNOBS,
+        )
+
+        # is_valid mirrors the config's geometry validation in both
+        # directions over the whole geometry space.
+        names = (
+            "swap_ab",
+            "pingpong",
+            "mma_tiler_mnk",
+            "cluster_shape_mnk",
+            "fp8_accum_mode",
+            "tail_split_pairs",
+        )
+        accepted_count = 0
+        for values in itertools.product(*(PERF_KNOBS[n] for n in names)):
+            knobs = dict(zip(names, values, strict=True))
+            try:
+                pkg.MegaMoEHopperFp8Config(
+                    **_CFG_BASE, fp8_scale_mode=scale_mode, **knobs
+                )
+                accepted = True
+            except ValueError:
+                accepted = False
+            assert accepted == pkg.is_valid(knobs, fp8_scale_mode=scale_mode), knobs
+            accepted_count += accepted
+        assert accepted_count > 0
+        assert next(pkg.iter_candidates(fp8_scale_mode=scale_mode), None) is not None
+
+    @pytest.mark.parametrize("scale_mode", ["per_tensor", "blockwise"])
+    @pytest.mark.parametrize("max_tokens", [512, 2048])
+    def test_autotune_candidates(self, scale_mode, max_tokens):
+        pkg = _pkg()
+        cands = pkg.hopper_fp8_candidates(
+            fp8_scale_mode=scale_mode, max_tokens=max_tokens
+        )
+        # The sweep geometries legal for the scale mode (blockwise keeps the
+        # N256 / M256 tiles) x {epi_warps, reuse_dispatch_warps}.
+        assert len(cands) >= (30 if scale_mode == "per_tensor" else 20)
+        cfg = pkg.MegaMoEHopperFp8Config(
+            **_CFG_BASE, fp8_scale_mode=scale_mode, mma_tiler_mnk=(64, 256, 128)
+        )
+        for c in cands:
+            pkg.with_knobs(cfg, c)
+        # heuristic winner leads (ties keep the established default).
+        assert cands[0] == pkg.default_knobs(max_tokens, fp8_scale_mode=scale_mode)
+        # Dispatch-pull variants of the epi_warps candidates for large buffers.
+        pull_keys = ("dispatch_pull_batch", "dispatch_pull_rotate")
+        pulled = [c for c in cands if any(k in c for k in pull_keys)]
+        assert bool(pulled) == (max_tokens >= 1024)
+        assert all(c["token_back_mode"] == "epi_warps" for c in pulled)
+        assert not any(c["pingpong"] and "dispatch_pull_batch" in c for c in pulled)
+        if max_tokens >= 1024:
+            for candidate in cands:
+                if (
+                    candidate["token_back_mode"] != "epi_warps"
+                    or candidate["pingpong"]
+                    or any(k in candidate for k in pull_keys)
+                ):
+                    continue
+                batched = {
+                    **candidate,
+                    "compact_pull_buffer": False,
+                    "dispatch_pull_batch": 3,
+                }
+                assert batched in cands
+                assert {**batched, "dispatch_pull_rotate": True} in cands
+        # Blockwise also gets the swap-AB M256 N72/N80 tiles.
+        rows_fit = [c for c in cands if c["mma_tiler_mnk"][1] in (72, 80)]
+        assert bool(rows_fit) == (scale_mode == "blockwise")
+        # deduplicated.
+        keys = [json.dumps(c, sort_keys=True, default=list) for c in cands]
+        assert len(keys) == len(set(keys))
+
+
+class TestWithKnobs:
+    def _cfg(self, **overrides):
+        pkg = _pkg()
+        base = dict(
+            rank=0,
+            world_size=1,
+            num_tokens_per_rank=64,
+            num_topk=4,
+            num_total_experts=4,
+            hidden=1024,
+            intermediate=512,
+        )
+        base.update(overrides)
+        return pkg.MegaMoEHopperFp8Config(**base)
+
+    def test_applies_declared_fields(self):
+        pkg = _pkg()
+        cfg = self._cfg()
+        knobs = dict(
+            swap_ab=True,
+            pingpong=True,
+            mma_tiler_mnk=(128, 32, 128),
+            cluster_shape_mnk=(1, 2, 1),
+            flag_batch=4,
+            token_back_mode="reuse_dispatch_warps",
+            not_a_field=123,  # silently dropped
+        )
+        out = pkg.with_knobs(cfg, knobs)
+        assert out.swap_ab and out.pingpong
+        assert out.mma_tiler_mnk == (128, 32, 128)
+        assert out.cluster_shape_mnk == (1, 2, 1)
+        assert out.flag_batch == 4
+        assert out.resolved_token_back_mode == "reuse_dispatch_warps"
+        assert not hasattr(out, "not_a_field")
+        frontend = pkg.MegaMoEHopperFp8Frontend(cfg)
+        frontend.apply_knobs(
+            dict(
+                compact_pull_buffer=False,
+                dispatch_pull_batch=3,
+                dispatch_pull_rotate=True,
+                flag_batch=4,
+            )
+        )
+        previous = frontend.config
+        assert not previous.compact_pull_buffer
+        assert previous.dispatch_pull_batch == 3
+        assert previous.dispatch_pull_rotate
+        frontend.apply_knobs(None)
+        assert frontend.config is previous
+        frontend.apply_knobs({})
+        assert frontend.config.compact_pull_buffer
+        assert frontend.config.dispatch_pull_batch == 1
+        assert not frontend.config.dispatch_pull_rotate
+        assert frontend.config.flag_batch == 4
+
+    def test_load_aware_grouping_follows_its_hint(self):
+        pkg = _pkg()
+        # Blockwise EP8 at 1024 routed rows per expert (h=4096, I=1024).
+        knobs = pkg.default_knobs(
+            8192,
+            fp8_scale_mode="blockwise",
+            world_size=8,
+            num_experts=512,
+            num_topk=8,
+            hidden=4096,
+            intermediate=1024,
+        )
+        assert knobs["group_hint"] == 264 and knobs["adaptive_grouping"]
+        cfg = pkg.with_knobs(self._cfg(), knobs)
+        assert cfg.group_hint == 264 and cfg.adaptive_grouping
+        # Any other hint is static: the mode never outlives its hint.
+        assert not pkg.with_knobs(cfg, {"group_hint": 128}).adaptive_grouping
+        static = pkg.default_knobs(8192, fp8_scale_mode="per_tensor")
+        assert "adaptive_grouping" not in static
+
+    def test_none_is_identity_and_invalid_raises(self):
+        pkg = _pkg()
+        cfg = self._cfg()
+        assert pkg.with_knobs(cfg, None) is cfg
+        with pytest.raises(ValueError):
+            pkg.with_knobs(cfg, dict(swap_ab=True, mma_tiler_mnk=(64, 128, 128)))
+        for tile_n in (64, 72, 80, 128):
+            blockwise = self._cfg(
+                fp8_scale_mode="blockwise",
+                swap_ab=True,
+                mma_tiler_mnk=(256, tile_n, 128),
+            )
+            # generate_c pads tokens to lcm(128, tile_n), so every N works.
+            assert pkg.with_knobs(blockwise, {"generate_c": True}).generate_c
+
+
+class TestKnobCache:
+    _KEY = dict(
+        dtype="fp8_e4m3",
+        fp8_scale_mode="per_tensor",
+        world_size=4,
+        hidden=7168,
+        intermediate=3072,
+        num_experts=384,
+        topk=6,
+    )
+
+    @classmethod
+    def _heuristic_context(cls, **overrides):
+        # resolve_knobs falls back to the shape-aware heuristic.
+        key = {**cls._KEY, **overrides}
+        return dict(
+            fp8_scale_mode=key["fp8_scale_mode"],
+            world_size=key["world_size"],
+            num_experts=key["num_experts"],
+            num_topk=key["topk"],
+            hidden=key["hidden"],
+            intermediate=key["intermediate"],
+        )
+
+    def test_record_lookup_roundtrip_and_bucketing(self, tmp_path, monkeypatch):
+        pkg = _pkg()
+        monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "cache.json"))
+        knobs = pkg.default_knobs(2048, fp8_scale_mode="per_tensor")
+        assert (
+            pkg.record_knobs(knobs, **self._KEY, max_tokens=2048, device="test-gpu")
+            is not None
+        )
+        # Exact bucket.
+        got = pkg.lookup_knobs(**self._KEY, max_tokens=2048, device="test-gpu")
+        assert got == knobs
+        # Smaller request rounds UP to the recorded bucket.
+        assert pkg.lookup_knobs(**self._KEY, max_tokens=100, device="test-gpu") == knobs
+        # Larger request falls back to the largest recorded bucket.
+        assert (
+            pkg.lookup_knobs(**self._KEY, max_tokens=8192, device="test-gpu") == knobs
+        )
+        # Key isolation: a different scale mode / topk never matches.
+        assert (
+            pkg.lookup_knobs(
+                **{**self._KEY, "fp8_scale_mode": "blockwise"},
+                max_tokens=2048,
+                device="test-gpu",
+            )
+            is None
+        )
+        assert (
+            pkg.lookup_knobs(
+                **{**self._KEY, "topk": 8}, max_tokens=2048, device="test-gpu"
+            )
+            is None
+        )
+
+    def test_resolve_falls_back_to_heuristic(self, tmp_path, monkeypatch):
+        pkg = _pkg()
+        monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "cache.json"))
+        knobs, source = pkg.resolve_knobs(**self._KEY, max_tokens=4096)
+        assert source == "heuristic"
+        assert knobs == pkg.default_knobs(4096, **self._heuristic_context())
+
+    def test_resolve_skips_entry_the_kernel_rejects(self, tmp_path, monkeypatch):
+        pkg = _pkg()
+        monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "cache.json"))
+        # A blockwise winner recorded before the 1x128 FC2-activation scales:
+        # falls back to the heuristic instead of failing at workspace creation.
+        stale = dict(
+            swap_ab=True,
+            pingpong=True,
+            mma_tiler_mnk=(128, 16, 128),
+            cluster_shape_mnk=(1, 2, 1),
+        )
+        blockwise = {**self._KEY, "fp8_scale_mode": "blockwise"}
+        assert pkg.record_knobs(stale, **blockwise, max_tokens=32) is not None
+        with pytest.warns(UserWarning, match="ignoring cached knobs"):
+            knobs, source = pkg.resolve_knobs(**blockwise, max_tokens=32)
+        assert source == "heuristic"
+        assert knobs == pkg.default_knobs(
+            32, **self._heuristic_context(fp8_scale_mode="blockwise")
+        )
+        # The same geometry stays a valid per_tensor entry.
+        assert pkg.record_knobs(stale, **self._KEY, max_tokens=32) is not None
+        assert pkg.resolve_knobs(**self._KEY, max_tokens=32) == (stale, "cache")
+        # An entry without geometry keeps the table's, as the shim merges it.
+        partial = {"group_hint": 128}
+        assert pkg.record_knobs(partial, **blockwise, max_tokens=64) is not None
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert pkg.resolve_knobs(**blockwise, max_tokens=64) == (partial, "cache")
+
+    def test_disabled_cache(self, monkeypatch):
+        pkg = _pkg()
+        monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
+        assert pkg.knob_cache_path() is None
+        assert pkg.lookup_knobs(**self._KEY, max_tokens=8) is None
+
+    def test_sm100_entries_never_cross_match(self, tmp_path, monkeypatch):
+        from flashinfer.moe_ep.core.tuning import KNOB_CACHE_VERSION
+
+        pkg = _pkg()
+        path = tmp_path / "cache.json"
+        monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(path))
+        # An SM100-shaped entry (no fp8_scale_mode field, nvfp4 dtype).
+        path.write_text(
+            json.dumps(
+                {
+                    "version": KNOB_CACHE_VERSION,
+                    "entries": [
+                        dict(
+                            device="test-gpu",
+                            dtype="nvfp4",
+                            world_size=4,
+                            hidden=7168,
+                            intermediate=3072,
+                            num_experts=384,
+                            topk=6,
+                            combine_dtype="bf16",
+                            max_tokens=2048,
+                            knobs={"flag_batch": 8},
+                        )
+                    ],
+                }
+            )
+        )
+        assert pkg.lookup_knobs(**self._KEY, max_tokens=2048, device="test-gpu") is None
+
+
+class TestShimAndBackendWiring:
+    @pytest.mark.parametrize(
+        ("swap_ab", "tile"), [(False, (64, 256, 256)), (True, (256, 32, 256))]
+    )
+    def test_blockwise_requires_k128(self, swap_ab, tile):
+        pkg = _pkg()
+        base = dict(
+            num_total_experts=4,
+            num_max_tokens=64,
+            num_topk=4,
+            hidden=1024,
+            intermediate=512,
+            rank=0,
+            world_size=1,
+        )
+        geometry = dict(swap_ab=swap_ab, pingpong=False, mma_tiler_mnk=tile)
+        assert not pkg.is_valid(geometry, fp8_scale_mode="blockwise")
+        assert pkg.is_valid(geometry, fp8_scale_mode="per_tensor")
+        for selection in (geometry, {"knobs": geometry}):
+            with pytest.raises(ValueError, match="requires MMA tile K=128"):
+                pkg.resolve_hopper_fp8_mega_moe_config(
+                    **base, **selection, fp8_scale_mode="blockwise"
+                )
+            resolved = pkg.resolve_hopper_fp8_mega_moe_config(
+                **base, **selection, fp8_scale_mode="per_tensor"
+            )
+            assert resolved.mma_tiler_mnk == tile
+
+    def test_symm_buffer_rejects_knobs_plus_manual_geometry(self):
+        pkg = _pkg()
+        with pytest.raises(ValueError, match="not both"):
+            pkg.get_symm_buffer_for_hopper_fp8_mega_moe(
+                384,
+                64,
+                6,
+                7168,
+                3072,
+                0,
+                1,
+                knobs={"flag_batch": 4},
+                swap_ab=False,
+            )
+        base = dict(
+            num_total_experts=4,
+            num_max_tokens=64,
+            num_topk=4,
+            hidden=1024,
+            intermediate=512,
+            rank=0,
+            world_size=1,
+            token_back_mode="epi_warps",
+        )
+        manual = pkg.resolve_hopper_fp8_mega_moe_config(
+            **base,
+            swap_ab=False,
+            pingpong=False,
+            mma_tiler_mnk=(64, 128, 128),
+            cluster_shape_mnk=(1, 1, 1),
+            dispatch_pull_batch=3,
+            dispatch_pull_rotate=True,
+        )
+        assert manual.dispatch_pull_batch == 3
+        assert manual.dispatch_pull_rotate
+        assert not manual.compact_pull_buffer
+        # Validate the explicit pull against the tactic's final warp count.
+        out = pkg.resolve_hopper_fp8_mega_moe_config(
+            **base,
+            active_dispatch_warps=2,
+            dispatch_pull_batch=3,
+            dispatch_pull_rotate=True,
+            knobs=dict(
+                active_dispatch_warps=1,
+                compact_pull_buffer=True,
+                dispatch_pull_batch=1,
+                dispatch_pull_rotate=False,
+            ),
+        )
+        assert out.active_dispatch_warps == 1
+        assert out.dispatch_pull_batch == 3
+        assert out.dispatch_pull_rotate
+        assert not out.compact_pull_buffer
+        with pytest.raises(ValueError, match="4 pull slots"):
+            pkg.resolve_hopper_fp8_mega_moe_config(
+                **base,
+                active_dispatch_warps=1,
+                dispatch_pull_batch=3,
+                knobs={"active_dispatch_warps": 2},
+            )
+        tactic = dict(
+            compact_pull_buffer=False,
+            dispatch_pull_batch=3,
+            dispatch_pull_rotate=True,
+        )
+        for layout in (
+            {"active_dispatch_warps": 2},
+            {"dedup_dispatch": True},
+            {"token_back_mode": "reuse_dispatch_warps"},
+        ):
+            out = pkg.resolve_hopper_fp8_mega_moe_config(
+                **{**base, **layout}, knobs=tactic
+            )
+            assert out.dispatch_pull_batch == 1
+            assert out.dispatch_pull_rotate == (
+                out.resolved_token_back_mode == "epi_warps"
+            )
+
+    def test_backend_config_knobs_field(self):
+        from flashinfer.moe_ep import Sm90_Fp8_Fp8_Bf16_PullCutedsl_MegaMoeConfig
+
+        cfg = Sm90_Fp8_Fp8_Bf16_PullCutedsl_MegaMoeConfig(
+            intermediate_size=1024, top_k=4
+        )
+        assert cfg.knobs is None
+        auto = dataclasses.replace(cfg, knobs="auto")
+        assert auto.knobs == "auto"
+
+    def test_backend_rejects_bad_knobs_value_and_geometry_conflict(self):
+        from flashinfer.moe_ep import Sm90_Fp8_Fp8_Bf16_PullCutedsl_MegaMoeConfig
+        from flashinfer.moe_ep.backends.mega.kernel.sm90.fp8_fp8_bf16_pull_cutedsl.backend import (  # noqa: E501
+            Sm90PullFp8MegaKernelBackend,
+        )
+
+        base = Sm90_Fp8_Fp8_Bf16_PullCutedsl_MegaMoeConfig(
+            intermediate_size=1024, top_k=4
+        )
+        with pytest.raises(ValueError, match="knobs must be"):
+            Sm90PullFp8MegaKernelBackend(dataclasses.replace(base, knobs="Auto"))
+        for knobs in ("auto", {"flag_batch": 4}):
+            with pytest.raises(ValueError, match="mutually exclusive"):
+                Sm90PullFp8MegaKernelBackend(
+                    dataclasses.replace(base, knobs=knobs, swap_ab=True)
+                )
+        for pull in (
+            {"dispatch_pull_batch": 1},
+            {"dispatch_pull_batch": 3},
+            {"dispatch_pull_rotate": False},
+            {"dispatch_pull_rotate": True},
+        ):
+            with pytest.raises(ValueError, match="dispatch_pull"):
+                Sm90PullFp8MegaKernelBackend(
+                    dataclasses.replace(base, knobs="auto", **pull)
+                )
+            for knobs in (None, {}):
+                backend = Sm90PullFp8MegaKernelBackend(
+                    dataclasses.replace(base, knobs=knobs, **pull)
+                )
+                assert not backend._autotune_pending
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # knobs="auto" collective warning
+            for compact in (True, False):
+                backend = Sm90PullFp8MegaKernelBackend(
+                    dataclasses.replace(base, knobs="auto", compact_pull_buffer=compact)
+                )
+                assert backend._autotune_pending
