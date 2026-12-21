@@ -100,8 +100,17 @@ def test_scan_replay(heads, lengths, raw, enabled):
     torch.cuda.synchronize()
     with torch.cuda.graph(graph):
         bw._call(inputs, "cake", output=out, output_state=state)
-    for decay in (0.999, 0.73, 0.998):
-        inputs["g"].fill_(decay)
+    # Exercise the three-strip layout between a correction and a regular
+    # split on the same graph, including a non-aligned tail and live state.
+    decays = [0.999, 0.73, 0.998]
+    if heads == 40 and sum(lengths) == 65536:
+        decays.insert(1, None)
+    for decay in decays:
+        if decay is None:
+            inputs["g"].fill_(0.75)
+            inputs["g"][: sum(lengths) * 33 // 100, -1] = 0.9999
+        else:
+            inputs["g"].fill_(decay)
         inputs["v"].neg_()
         graph.replay()
         eager = bw._call(inputs, "cake")
@@ -146,7 +155,7 @@ def test_scan_fallback(monkeypatch, enabled):
 
 @pytest.mark.parametrize(
     "heads,t,windows,need",
-    [(10, 32768, 16, 3), (10, 65535, 16, 3), (40, 16384, 8, 3), (40, 65535, 16, 6)],
+    [(10, 32768, 16, 3), (10, 65535, 16, 3), (40, 16384, 16, 5), (40, 65535, 16, 6)],
 )
 def test_chain_probe_replay(heads, t, windows, need, enabled, monkeypatch):
     """Observe the decision and the consumer offsets inside the same graph."""
@@ -176,17 +185,33 @@ def test_chain_probe_replay(heads, t, windows, need, enabled, monkeypatch):
         graph.replay()
         exact = count >= need
         assert buf.route[mode].item() == int(exact)
-        assert buf.ctab[end].item() == (0 if exact else launch.num_items)
+        wide = heads == 40 and t == 65535 and count == 5
+        assert buf.ctab[end].item() == (
+            0 if exact else 120 if wide else launch.num_items
+        )
         assert out.isfinite().all() and state.isfinite().all()
 
-    if windows == 16:
-        for split in (False, True):
-            inputs["g"].fill_(0.75)
-            for k in range(need):
-                start = (7 + k) * t // windows
-                stop = (8 + k) * t // windows
-                head = -1 - k % 2 if split else -1
-                inputs["g"][1 + start : 1 + stop, head] = 0.9999
+    for split in (False, True):
+        inputs["g"].fill_(0.75)
+        for k in range(need):
+            start = (7 + k) * t // windows
+            stop = (8 + k) * t // windows
+            head = -1 - k % 2 if split else -1
+            inputs["g"][1 + start : 1 + stop, head] = 0.9999
+        graph.replay()
+        assert buf.route[mode].item() == int(not split)
+        assert buf.ctab[end].item() == (launch.num_items if split else 0)
+
+    if heads == 40 and t == 65535:
+        inputs["g"].fill_(0.75)
+        inputs["g"][1 : 1 + t * 33 // 100, -1] = 0.9999
+        graph.replay()
+        assert buf.route[mode].item() == 0 and buf.ctab[end].item() == 120
+    if heads == 10:
+        for phase in (50, 62):
+            inputs["g"][1:, -1] = 0.9999
+            for k in range(windows):
+                start = 1 + (100 * k + phase) * t // (100 * windows)
+                inputs["g"][start : start + 32, -1] = 0.75
             graph.replay()
-            assert buf.route[mode].item() == int(not split)
-            assert buf.ctab[end].item() == (launch.num_items if split else 0)
+            assert buf.route[mode].item() == 1 and buf.ctab[end].item() == 0

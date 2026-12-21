@@ -37,6 +37,8 @@ __global__ void __launch_bounds__(N)
     classify(const float* __restrict__ g, const float* __restrict__ beta, int t, int bound,
              const int* __restrict__ safe, const int* __restrict__ fine, int* __restrict__ dst,
              int words, int first, int stop, int* mode, int* flags, int nflags) {
+  // The routed split waits for this CTA before its first table read.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   // Eight lanes per head and 64-token interval. Two contiguous intervals
   // certify 128 tokens for each forbidden warm-start case.
   __shared__ int vote[N], scores[80];
@@ -106,31 +108,56 @@ __global__ void __launch_bounds__(N)
   if (id == 0) *mode = !!exact;
 }
 
-// The long packed grid uses only uniform, even boundaries. Sample the
-// same 512 gates per head in shorter windows to resolve partial decay.
-// Adjacent lanes read the 40 contiguous floats of one sampling step.
+// Spread the same 512 samples across four short strips per window.
+// A narrow reset at the center should not stand in for an entire window.
 template <int Heads>
 __global__ void __launch_bounds__(N)
     classify_long(const float* __restrict__ g, const float*, int t, int bound,
-                  const int* __restrict__ safe, const int*, int* __restrict__ dst, int words,
+                  const int* __restrict__ safe, const int* alt, int* __restrict__ dst, int words,
                   int first, int stop, int* mode, int* flags, int nflags) {
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   constexpr int windows = 16, width = 32, stride = N / windows, lanes = stride / Heads;
-  constexpr int need = Heads == 10 ? 3 : 6;
+  constexpr int need = Heads == 10 ? 3 : 5;
   static_assert(stride % Heads == 0 && width % lanes == 0);
   __shared__ int parts[N];
   const int id = threadIdx.x, w = id / stride, lane = id % stride;
-  const int begin = t * (2 * w + 1) / (2 * windows) - width / 2;
+  const bool thirds = Heads == 40 && t >= 65521;
+  // The boundary between windows 5 and 6 coincides with the first
+  // three-way cut. Elsewhere sample equal intervals of the sequence.
+  const int start = thirds ? (w < 6 ? t * w / 18 : t * (w - 1) / 15) : t * w / windows;
+  const int step = thirds ? t / (w < 6 ? 18 : 15) : t / windows;
   const int a = id < words ? safe[id] : 0;
   const int b = id + N < words ? safe[id + N] : 0;
+  const int c = thirds && id < words ? alt[id] : 0;
+  const int d = thirds && id + N < words ? alt[id + N] : 0;
   int part = 0;
 #pragma unroll
   for (int k = 0; k < width / lanes; ++k) {
-    float x = g[begin * Heads + lane + k * stride];
+    constexpr int strip = width / 4;
+    const int offset = k * lanes;
+    int center;
+    if constexpr (Heads == 10) {
+      // Vary phase across windows so periodic resets do not consistently
+      // land on the same strip. Keep every read inside its quarter.
+      int phase = 1 + 2 * ((w * 3) & 7);
+      center = start + step * (16 * (offset / strip) + phase) / 64;
+    } else {
+      center = start + step * (2 * (offset / strip) + 1) / 8;
+      // Preserve coverage at Cake's eight original sample positions.
+      // Map each to the window containing its center, one per pair.
+      const int k8 = w / 2;
+      const int anchor = 2 * k8 + (k8 >= (thirds ? 2 : 4));
+      if (offset < strip && w == anchor) center = 32 + (t - 64) * k8 / 7;
+      // Check for a reset in the last 128-token unit before the wide cut.
+      if (thirds && w == 5 && offset >= width - strip) center = 128 * ((t + 383) / 384) - 64;
+    }
+    float x = g[(center - strip / 2 + offset % strip) * Heads + lane];
     part += min(0, __float2int_rn(log2f(x + 1.e-10f) * 65536.f));
   }
   parts[id] = part;
   __syncthreads();
   unsigned run = 0;
+  bool prefix = false;
   if (id < Heads) {
     unsigned mask = 0;
 #pragma unroll
@@ -144,11 +171,18 @@ __global__ void __launch_bounds__(N)
     run = mask;
 #pragma unroll
     for (int k = 1; k < need; ++k) run &= mask >> k;
+    // A slow prefix that ends before the first third can use a wider
+    // first strip. Leave all later runs (including a sixth vote) intact.
+    prefix = thirds && (run & 1u);
+    if (thirds) run &= ~1u;
+    // A head can retain history across several short interruptions.
+    if (Heads == 40 && __popc(mask) > windows / 2) run = 1;
   }
   const int exact = __syncthreads_or(run != 0);
-  if (id < words) dst[id] = exact && id >= first && id < stop ? 0 : a;
+  const bool wide = thirds && __syncthreads_or(prefix);
+  if (id < words) dst[id] = exact && id >= first && id < stop ? 0 : (wide ? c : a);
   int other = id + N;
-  if (other < words) dst[other] = exact && other >= first && other < stop ? 0 : b;
+  if (other < words) dst[other] = exact && other >= first && other < stop ? 0 : (wide ? d : b);
   if (exact)
     for (int k = id; k < nflags; k += N) flags[k] = 0;
   if (id == 0) *mode = !!exact;
@@ -280,9 +314,11 @@ void Probe(int64_t g, int64_t beta, int64_t t, int64_t heads, int64_t bound, int
   const bool short_grid = heads == 10 && (t == 8192 || t == 16384) && count == 151;
   const bool full = (t >= 65521 && t <= 65536);
   const bool long_grid = (heads == 10 && (t == 32768 || full) && count == 152) ||
-                         (heads == 40 && full && count == 153);
-  TVM_FFI_ICHECK((short_grid || (long_grid && safe == fine)) && words <= N * 2 && first > 0 &&
-                 first + count + 3 <= words && first + count + 18 >= words && nflags >= 0);
+                         (heads == 40 && ((full && count == 153) ||
+                                          (t >= 8192 && t <= 32768 && count >= 2 && count <= 153)));
+  TVM_FFI_ICHECK((short_grid || (long_grid && (safe == fine || (heads == 40 && full)))) &&
+                 words <= N * 2 && first > 0 && first + count + 3 <= words &&
+                 first + count + 18 >= words && nflags >= 0);
   tvm::ffi::CUDADeviceGuard guard(static_cast<int>(device));
   auto kernel = short_grid ? classify : (heads == 10 ? classify_long<10> : classify_long<40>);
   kernel<<<1, N, 0, reinterpret_cast<cudaStream_t>(stream)>>>(

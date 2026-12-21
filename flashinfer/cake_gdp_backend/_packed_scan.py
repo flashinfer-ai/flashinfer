@@ -250,6 +250,27 @@ def _rebase_chain(zx, cu, h):
     return zx._replace(words=w.tobytes(), q=d, q_start=d, q_end=cu[-1])
 
 
+def _thirds(launch, cu):
+    """Delay the first split past a slow prefix on long H40 calls."""
+    d = len(cu) - 2
+    # Three equal strips per head, rounded to 128 tokens. Each strip is
+    # longer than the 256-chunk lookback, so no cut reads the initial seed.
+    span = 6 * ceil_div(cu[-1] - d, 3 * 128)
+    count = 3 * 40
+    if span <= 256 or not count <= launch.grid <= launch.num_items:
+        raise ValueError("incompatible three-way split")
+    words = array("i", launch.words)
+    # Retain the original table size and guard. The last CTAs have no work.
+    words[: 4 * count] = array(
+        "i", (v for i in range(count) for v in (d, i % 40, i // 40 * span, span))
+    )
+    at = 4 * launch.num_items
+    words[at : at + launch.grid + 1] = array(
+        "i", (min(i, count) for i in range(launch.grid + 1))
+    )
+    return words.tobytes()
+
+
 @lru_cache(maxsize=128)
 def plan(cu, h, kind, route_words):
     """Return (long launch, number of singletons, optional finer item table)."""
@@ -270,10 +291,7 @@ def plan(cu, h, kind, route_words):
         return fast, d, None
     if kind == "chain":
         zx = correction(t, h)
-        if h == 10 or cu[-1] == 65536:
-            # The single-block probe uses just the uniform table on long
-            # calls. Share the original words with its fine-table input.
-            alt = fast.words
+        alt = _thirds(fast, cu) if h == 40 and cu[-1] == 65536 else fast.words
     else:
         zx = j.prefill_v6_launch(
             base,
@@ -297,8 +315,7 @@ def plan(cu, h, kind, route_words):
         at=len(padded) // 4,
         ident=("packed", kind, h, cu, zx.name, zx.bound, route_words),
     )
-    if alt is None:
-        fast = fast._replace(name=j._ZX_C_PROGRAMS[fast.name])
+    fast = fast._replace(name=j._ZX_C_PROGRAMS[fast.name])
     return fast._replace(zx=zx), d, alt
 
 

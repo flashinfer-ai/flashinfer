@@ -3030,9 +3030,8 @@ def _run_blackwell_v6(
         ncw = len(launch.words) // 4
         raw = stream.cuda_stream
         if finer is not None:
-            # The one-block probe publishes one of two split tables or an
-            # empty CSR and the exact-chain mode. Both consumers use ordinary
-            # stream order here, without a programmatic dependency.
+            # The split program waits for the probe before reading its table.
+            # The correction program follows in ordinary stream order.
             safe_ptr = items.data_ptr() + 4 * zx.at
             fine_ptr = safe_ptr
             if finer is not launch.words:
