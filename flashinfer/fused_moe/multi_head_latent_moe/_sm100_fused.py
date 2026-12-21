@@ -687,6 +687,7 @@ class FusedMlp2CtaSm100:
                         acc_full = acc_consumer.wait_and_advance()
                         cute.copy(tiled_h, tAcc1_epi[(None, None, None, 0, wg)], rAcc)
                         cute.arch.fence_view_async_tmem_load()  # tcgen05.wait::ld: the accumulator is in registers
+                        cute.arch.sync_warp()
                         with cute.arch.elect_one():
                             acc_full.release()
                         for j in cutlass.range_constexpr(self.h_sub // 4):
@@ -744,6 +745,7 @@ class FusedMlp2CtaSm100:
                                 rYs[j],
                             )
                         cute.arch.fence_view_async_tmem_load()  # tcgen05.wait::ld: y is in registers
+                        cute.arch.sync_warp()
                         with cute.arch.elect_one():
                             y_pipe.consumer_release(y_state)
                         for j in cutlass.range_constexpr(n_ysub):

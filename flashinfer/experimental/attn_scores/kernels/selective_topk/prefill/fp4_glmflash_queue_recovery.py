@@ -1603,7 +1603,9 @@ class FP4PrefillMQALogitsKernel:
                             utccp_required_smem_warp_transpose(
                                 sSF_Q.iterator + stage_offset + atom_offset
                             )
+                        # The elected copy lane needs every lane's transposed scales.
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                         # Wait for both UMMA commits before overwriting SFB.
                         # The preceding SMEM transpose can overlap the MMA drain.
                         if q_block_idx_old < num_q_blocks:
@@ -1651,6 +1653,7 @@ class FP4PrefillMQALogitsKernel:
                                 sSF_KV_0.iterator + stage_offset + atom_offset
                             )
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                     # int32 SMEM → UE8M0 view for UTCCP atom + chunk layout.
                     sSF_KV_0_ue8m0 = cute.recast_tensor(sSF_KV_0, Float8E8M0FNU)
                     stage_off_kv0_ue8m0 = kv_stage * sSF_KV_0_ue8m0.layout.stride[1]
@@ -1804,6 +1807,7 @@ class FP4PrefillMQALogitsKernel:
                                 sSF_KV_1.iterator + stage_offset + atom_offset
                             )
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                     sSF_KV_1_ue8m0 = cute.recast_tensor(sSF_KV_1, Float8E8M0FNU)
                     stage_off_kv1_ue8m0 = kv_stage_1 * sSF_KV_1_ue8m0.layout.stride[1]
                     sSF_KV_1_chunk = cute.make_tensor(

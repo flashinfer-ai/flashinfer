@@ -805,7 +805,7 @@ __device__ void DevicePersistentMergeStates(
     st.normalize();
     st.o.cast_store(final_o +
                     (q * o_stride_n + r * o_stride_h + (thread_id % NUM_THRS_PER_ROW) * VEC_SIZE));
-    if (final_lse) {
+    if (final_lse && thread_id % NUM_THRS_PER_ROW == 0) {
       final_lse[q * num_heads + r] = st.get_lse();
       if (return_lse_base_on_e) {
         final_lse[q * num_heads + r] *= math::loge2;
@@ -898,12 +898,15 @@ __device__ __forceinline__ void write_o(typename KTraits::SharedStorage* smem_st
 #endif
   }
 
+  // The vectorized output reads shared data written by other lanes of this warp.
+  __syncwarp();
+
   if (partial_o != nullptr) {
     // write to partial_o
 #pragma unroll
     for (uint32_t j = 0; j < 2; ++j) {
       uint32_t q_idx = (packed_offset + warp_idx_in_wg * 16 + 8 * j + lane_idx / 4) / num_heads;
-      if (lane_idx % 4 == 0 && q_idx < q_len) {
+      if (warpgroup_idx == 0 && lane_idx % 4 == 0 && q_idx < q_len) {
         float lse = (m[j] == typename KTraits::DTypeQKAccum(-math::inf))
                         ? -cuda::std::numeric_limits<float>::infinity()
                         : math::ptx_log2(d[j]) + float(m[j]);
@@ -941,7 +944,7 @@ __device__ __forceinline__ void write_o(typename KTraits::SharedStorage* smem_st
       for (uint32_t j = 0; j < 2; ++j) {
         uint32_t q, r;
         num_heads.divmod(packed_offset + warp_idx_in_wg * 16 + 8 * j + lane_idx / 4, q, r);
-        if (lane_idx % 4 == 0 && q < q_len) {
+        if (warpgroup_idx == 0 && lane_idx % 4 == 0 && q < q_len) {
           final_lse[q * num_heads + r] = (m[j] == typename KTraits::DTypeQKAccum(-math::inf))
                                              ? -cuda::std::numeric_limits<float>::infinity()
                                              : math::ptx_log2(d[j]) + float(m[j]);

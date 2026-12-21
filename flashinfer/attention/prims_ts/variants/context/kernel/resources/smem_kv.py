@@ -976,15 +976,13 @@ class SmemKVResource(MemoryResource):
                     swizzle=pv_smem_swizzle(self.cfg),
                 )
 
-            # v_desc is called only after this stage's skv.wait(), which makes
-            # the TMA writes visible. Converge the one MMA warp after its
-            # generic stores, then publish them to the async SMEM proxy before
-            # tcgen05 consumes the descriptor.
-            cute.arch.sync_warp()
+            # Each writer publishes its tail zeros before the elected lane
+            # issues the MMA for the entire warp.
             prims.fence_proxy(
                 kind=prims.Proxy.ASYNC_SHARED,
                 space=prims.SharedSpace.shared_cta,
             )
+            cute.arch.sync_warp()
 
 
 # ---------------------------------------------------------------------------

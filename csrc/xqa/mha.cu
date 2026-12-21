@@ -2006,8 +2006,9 @@ CUBIN_EXPORT __global__
 
           // q is already synchronized
           if constexpr (!syncKTileEarly) {
-            // synchronize k
+            // Matrix loads consume K elements copied by other lanes.
             ldgsts::waitGroup<1>();
+            __syncwarp();
           }
           SharedMem::QSmemBuffer const& smemQ = smem.q[warpIdx.y][0];
           constexpr uint32_t qOffsetPerPart = exactDiv(elemsPerKHeadPart, inputElemsPerGrain);
@@ -2380,6 +2381,7 @@ CUBIN_EXPORT __global__
 #else
       assert(!alreadyComplete);
       ldgsts::waitGroup<nbVBuffers - 1>();
+      __syncwarp();
 #endif
     };
     auto testVTileLoad = [&](uint32_t idxVBar, ParityOrNone<grpLoadV> parity) {
@@ -2820,6 +2822,7 @@ CUBIN_EXPORT __global__
             }
             ldgsts::commitGroup();
             ldgsts::waitGroup<1>();
+            __syncwarp();
             uint32_t const d = n / gemm1NbWarpGrps % nbTileBuffers;
             WarpAcc tile =
                 toWarpAcc(loadGemmOutTile(warp, mbbuf.tiles[warpGrpIdx][warpIdxInGrp][d]));

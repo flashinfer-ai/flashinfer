@@ -569,14 +569,14 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     ElementQK row_max_safe = row_max == -INFINITY ? 0 : row_max;
 
     Tensor tTMEM_STOREVrS = make_tensor<ElementQK>(shape(tTMEM_STOREVcS));
+    // Complete the statistics stores before publishing the stage to correction.
     tTMEM_STOREVrS(kIdxOldRowMax) = old_row_max;
     tTMEM_STOREVrS(kIdxNewRowMax) = row_max_safe;
     copy(tiled_tmem_storev, tTMEM_STOREVrS, tTMEM_STOREVtS);
+    cutlass::arch::fence_view_async_tmem_store();
 
     pipeline_c.producer_commit(pipeline_c_producer_state);
     ++pipeline_c_producer_state;
-
-    // notify correction wg that they are ready (might need addtl ordering between S0 and S1 WG's)
 
     ElementQK scale = params.scale_softmax_log2;
     ElementQK row_max_scale = row_max_safe * scale;
@@ -679,6 +679,7 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
       tTMEM_STOREVrS(kIdxFinalRowMax) = row_max;
       tTMEM_STOREVrS(kIdxFinalRowSum) = row_sum;
       copy(tiled_tmem_storev, tTMEM_STOREVrS, tTMEM_STOREVtS);
+      cutlass::arch::fence_view_async_tmem_store();
     }
   }
 
@@ -959,6 +960,7 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
       // read row_wise new global max
       copy(tiled_tmem_loadv, tTMEM_LOADVtS0, tTMEM_LOADVrS);
+      cutlass::arch::fence_view_async_tmem_load();
 
       // e^(scale * (old_max - new_max)
       float scale = ::exp2f(params.scale_softmax_log2 *
@@ -982,6 +984,7 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
       pipeline_s1_c.consumer_wait(pipeline_s1_c_consumer_state);
 
       copy(tiled_tmem_loadv, tTMEM_LOADVtS1, tTMEM_LOADVrS);
+      cutlass::arch::fence_view_async_tmem_load();
 
       scale = ::exp2f(params.scale_softmax_log2 *
                       (tTMEM_LOADVrS(kIdxOldRowMax) - tTMEM_LOADVrS(kIdxNewRowMax)));
@@ -1016,6 +1019,7 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
     // read row_sum and final row_max here
     Tensor tTMEM_LOADVrS = make_tensor<ElementQK>(shape(tTMEM_LOADVcS));
     copy(tiled_tmem_loadv, tTMEM_LOADVtS0, tTMEM_LOADVrS);
+    cutlass::arch::fence_view_async_tmem_load();
 
     pipeline_s0_c.consumer_release(pipeline_s0_c_consumer_state);
     ++pipeline_s0_c_consumer_state;
@@ -1062,6 +1066,7 @@ struct Sm100FmhaFwdMainloopTmaWarpspecialized {
 
     // load from V1
     copy(tiled_tmem_loadv, tTMEM_LOADVtS1, tTMEM_LOADVrS);
+    cutlass::arch::fence_view_async_tmem_load();
 
     pipeline_s1_c.consumer_release(pipeline_s1_c_consumer_state);
     ++pipeline_s1_c_consumer_state;

@@ -358,6 +358,7 @@ class _FusedMlpSm120:
                 acc_out.store(acc2.load().to(bf16))
                 cute.autovec_copy(acc_out, thr_mma.partition_C(gY))
                 # release the block's last stage only now (after the loop, i.e. after the MMAs that read its W2)
+                cute.arch.fence_view_async_shared()
                 cute.arch.mbarrier_arrive(empty + (ntile * C + C - 1) % STAGES)
                 ntile += 1
 
@@ -401,6 +402,7 @@ class _FusedMlpSm120:
         hb = it % 2
         cute.arch.mbarrier_wait(full + stage, (it // STAGES) % 2)
         if release_prev:
+            cute.arch.fence_view_async_shared()
             cute.arch.mbarrier_arrive(empty + (it - 1) % STAGES)
         # FC1: [16 rows x 256] x [256 x (gate 8 | up 8)] per warp
         acc1.fill(0.0)
@@ -628,6 +630,7 @@ class _FusedMlpSm120Bm128:
                 )
             if active:
                 self.store_y(mY, acc2, tile, xrow, lane)
+            cute.arch.fence_view_async_shared()
             cute.arch.mbarrier_arrive(empty + (ntile * C + C - 1) % ST)
             ntile += 1
 
@@ -714,6 +717,7 @@ class _FusedMlpSm120Bm128:
         stage = it % ST
         cute.arch.mbarrier_wait(full + stage, (it // ST) % 2)
         if release_prev:
+            cute.arch.fence_view_async_shared()
             cute.arch.mbarrier_arrive(empty + (it - 1) % ST)
         if active:
             acc1.fill(0.0)

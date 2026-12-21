@@ -110,6 +110,9 @@ __device__ __forceinline__ void write_o_(float (*o_frag)[KTraits::NUM_MMA_D_VO][
       }
     }
 
+    // The vectorized output reads shared data written by other lanes of this warp.
+    __syncwarp();
+
     uint32_t o_smem_offset_w = o_smem->get_permuted_offset<UPCAST_STRIDE_O>(
         warp_idx_x * KTraits::NUM_MMA_Q * 16 + lane_idx / 8, lane_idx % 8);
 
@@ -479,7 +482,7 @@ struct BlockBatchPagedAttentionPersistent {
       }
 
       if constexpr (variant.use_softmax) {
-        if (get_warp_idx_kv<KTraits>(tid.z) == 0) {
+        if (get_warp_idx_kv<KTraits>(tid.z) == 0 && lane_idx % 4 == 0) {
 #pragma unroll
           for (uint32_t mma_q = 0; mma_q < NUM_MMA_Q; ++mma_q) {
 #pragma unroll

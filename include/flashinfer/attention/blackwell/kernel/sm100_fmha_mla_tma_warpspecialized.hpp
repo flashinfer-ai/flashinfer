@@ -205,9 +205,6 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
   // persistent tile scheduler for FP8 MLA.
   static const int kNamedBarrierEpilogue =
       (int)cutlass::arch::ReservedNamedBarriers::EpilogueBarrier;
-  //
-  static const int kNamedBarrierTmemDealloc =
-      (int)cutlass::arch::ReservedNamedBarriers::TmemAllocBarrier;
 
   enum class TmemAllocation : uint32_t {
     kSizeS = TileShapeS::value / kWarpsInN,
@@ -708,12 +705,6 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
               local_split_kv);
         }
       }
-
-      // cutlass::arch::NamedBarrier((kNumComputeWarps + 1) * NumThreadsPerWarp,
-      // kNamedBarrierTmemDealloc).arrive_and_wait();
-
-      // uint32_t free_stage_ptr = shared_storage.tmem_base_ptr;
-      // tmem_allocator.free(free_stage_ptr, TmemAllocator::Sm100TmemCapacityColumns);
     } else if (role == WarpRole::kCompute) {
       CUTLASS_PRAGMA_NO_UNROLL
       for (; tile_scheduler.is_valid(); ++tile_scheduler) {
@@ -736,15 +727,10 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
                 pipeline_p_mma_producer_state, pipeline_mma_o, pipeline_mma_o_consumer_state,
                 local_split_kv);
       }
-
-      // cutlass::arch::NamedBarrier((kNumComputeWarps + 1) * NumThreadsPerWarp,
-      // kNamedBarrierTmemDealloc).arrive();
     }
 
+    // All warps in both CTAs must finish using TMEM before the MMA warp frees it.
     cute::cluster_sync();
-    cutlass::arch::NamedBarrier((kNumComputeWarps + 1) * NumThreadsPerWarp,
-                                kNamedBarrierTmemDealloc)
-        .arrive();
     if (role == WarpRole::kMma) {
       uint32_t free_stage_ptr = shared_storage.tmem_base_ptr;
       tmem_allocator.free(free_stage_ptr, TmemAllocator::Sm100TmemCapacityColumns);
@@ -962,10 +948,6 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
     auto pipeline_commit_state = pipeline_acquire_state;
     int pipeline_offset = 0;
 
-    for (int i = 0; i < StagesPV; i++) {
-      cutlass::arch::cp_async_fence();
-    }
-
     auto load_stage = [&](auto fn) {
       pipeline_load.producer_acquire(pipeline_acquire_state);
       fn(pipeline_acquire_state.index());
@@ -975,7 +957,9 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
       ++pipeline_offset;
 
       if (pipeline_offset == StagesPV - 1) {
-        cutlass::arch::cp_async_wait<StagesPV - 1>();
+        // Only the groups newer than the stage being published may remain pending.
+        cutlass::arch::cp_async_wait<StagesPV - 2>();
+        cutlass::arch::fence_view_async_shared();
         pipeline_load.producer_commit(pipeline_commit_state);
         ++pipeline_commit_state;
         --pipeline_offset;
@@ -1057,16 +1041,14 @@ struct Sm100FmhaMlaKernelTmaWarpspecialized {
     pipeline_page_table.consumer_release(pipeline_pt_release_state);
     ++pipeline_pt_release_state;
 
+    // A short tile may never fill the pipeline. Drain all remaining copies before publication.
+    cutlass::arch::cp_async_wait<0>();
+    cutlass::arch::fence_view_async_shared();
     while (pipeline_offset > 0) {
-      cutlass::arch::cp_async_fence();
-
-      cutlass::arch::cp_async_wait<StagesPV - 1>();
       pipeline_load.producer_commit(pipeline_commit_state);
       ++pipeline_commit_state;
       --pipeline_offset;
     }
-
-    cutlass::arch::cp_async_wait<0>();
   }
 
   template <bool kIsPaged = false, class BlkCoord>

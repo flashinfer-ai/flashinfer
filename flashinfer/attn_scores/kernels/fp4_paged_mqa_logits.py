@@ -356,6 +356,21 @@ def st_shared_b32(smem_ptr, val: Int32, *, loc=None, ip=None) -> None:
     )
 
 
+@dsl_user_op
+def _tmem_thread_fence(*, before: bool, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "tcgen05.fence::before_thread_sync;"
+        if before
+        else "tcgen05.fence::after_thread_sync;",
+        "~{memory}",
+        has_side_effects=True,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def utccp_required_smem_warp_transpose(smem_ptr) -> None:
     """1 warp cooperatively reshuffles 128 int32 (= one 128-token x 4-K-group
@@ -1901,10 +1916,8 @@ class FP4MQALogitsKernel:
                     # Wait for Q pipeline when batch changes
                     if q_idx != q_idx_old:
                         if q_idx_old < batch_size:
-                            # WAR closure: commit our own old-q MMAs. The
-                            # wait::st below covers only the s2t store;
-                            # mma -> cp is not a pipelined pair, so our MMAs
-                            # need commit -> mbarrier too (see pipeline def).
+                            # Commit our old-Q MMAs so the next scale copy
+                            # waits for both warps to finish reading SFB.
                             sfb_war_pipeline.producer_commit(sfb_war_prod_state)
                             q_cons_state_umma_0.advance()
                         q_pipeline.consumer_wait(q_cons_state_umma_0)
@@ -1920,7 +1933,9 @@ class FP4MQALogitsKernel:
                             utccp_required_smem_warp_transpose(
                                 sSF_Q.iterator + stage_offset + atom_offset
                             )
+                        # The elected copy lane needs every lane's transposed scales.
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                         # WAR closure: observe BOTH UMMA warps' commits — all
                         # old-q MMAs reading SFB have completed — before the
                         # s2t copy overwrites the region. Waiting after the
@@ -1950,11 +1965,11 @@ class FP4MQALogitsKernel:
                         )
                         tCtSFB_s2t = thr_copy_s2t_sfb.partition_D(tCtSFB_compact)
                         cute.copy(tiled_copy_s2t_sfb, tCsSFB_s2t, tCtSFB_s2t)
-                        # Make SFB TMEM write visible to umma_warp_1 before its
-                        # MMA reads the same SFB region. fence orders the async
-                        # s2t; barrier crosses the warp boundary.
-                        cute.arch.fence_view_async_tmem_store()
+                        # tcgen05.wait::st does not cover tcgen05.cp. Order the
+                        # scale copy before both UMMA warps consume SFB.
+                        _tmem_thread_fence(before=True)
                         sfb_sync_barrier.arrive_and_wait()
+                        _tmem_thread_fence(before=False)
 
                     # Process KV block for group 0 (kv_idx + 0)
                     # Unconditional UMMA: OOB iterations
@@ -1980,6 +1995,7 @@ class FP4MQALogitsKernel:
                                 sSF_KV_0.iterator + stage_offset + atom_offset
                             )
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                     # int32 SMEM → UE8M0 view for UTCCP atom + chunk layout.
                     sSF_KV_0_ue8m0 = cute.recast_tensor(sSF_KV_0, Float8E8M0FNU)
                     stage_off_kv0_ue8m0 = kv_stage * sSF_KV_0_ue8m0.layout.stride[1]
@@ -2148,6 +2164,7 @@ class FP4MQALogitsKernel:
                         # with warp 0 so its SFB write is visible before our
                         # MMA reads it.
                         sfb_sync_barrier.arrive_and_wait()
+                        _tmem_thread_fence(before=False)
 
                     # Process KV block for group 1 (kv_idx + 1)
                     # Unconditional UMMA
@@ -2170,6 +2187,7 @@ class FP4MQALogitsKernel:
                                 sSF_KV_1.iterator + stage_offset + atom_offset
                             )
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                     sSF_KV_1_ue8m0 = cute.recast_tensor(sSF_KV_1, Float8E8M0FNU)
                     stage_off_kv1_ue8m0 = kv_stage_1 * sSF_KV_1_ue8m0.layout.stride[1]
                     sSF_KV_1_chunk = cute.make_tensor(

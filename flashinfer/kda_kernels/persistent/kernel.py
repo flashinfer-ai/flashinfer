@@ -2126,6 +2126,7 @@ def _pkd(
                         v_gt[ptl, inst] = rfv * konst2
                     if ptl == 0:
                         v_rf[D, inst] = _exp2f(anch)
+                    cute.arch.fence_view_async_shared()
                     ibar.arrive_and_wait()
                     if plw == 0:
                         with cute.arch.elect_one():

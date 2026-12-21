@@ -343,6 +343,7 @@ struct SM120BlockScalingFusedMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
               tBsSFB_gate(_, _, sf_stage));
       cutlass::arch::cpasync_barrier_arrive_noinc(
           recast_ptr<ProducerBarrierType>(&sf_full_barrier));
+      cute::cp_async_fence();
       ++sf_stage;
       if (sf_stage == KT::SFConfig::SF_Stages) {
         sf_stage = 0;
@@ -445,6 +446,7 @@ struct SM120BlockScalingFusedMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
       copy_if(scale_copy_b, tBpSFB, tBgSFB(_, _, k_tile_idx), tBsSFB(_, _, sf_stage));
       cutlass::arch::cpasync_barrier_arrive_noinc(
           recast_ptr<ProducerBarrierType>(&sf_full_mbar[sf_stage]));
+      cute::cp_async_fence();
       ++sf_stage;
       if (sf_stage == KT::SFConfig::SF_Stages) {
         sf_stage = 0;
@@ -1036,6 +1038,8 @@ struct SM120BlockScalingFusedMoeGemmKernel : SM120BlockScalingGemmKernel<KT> {
                     sf_phase, store_phase);
           }
         }
+        // The stage mbarriers notify consumers. Drain this lane's scale copies before exit.
+        cute::cp_async_wait<0>();
       } else if (warp_idx == sched_warp_idx) {
         Scheduler scheduler(params.M, params.N, params.num_experts, params.grouped_layout);
         sm120_common::MoeSchedProducer<kNumSchedStages> sched_pipeline{shared_storage.sched,

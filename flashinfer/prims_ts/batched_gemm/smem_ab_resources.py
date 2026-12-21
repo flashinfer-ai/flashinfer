@@ -946,6 +946,9 @@ class SmemGatherResource(MemoryResource):
     @cute.jit
     def _build_mma_desc_impl(self, stage_idx):
         """Build the SMEM descriptor for the gathered MMA operand."""
+        # The stage wait covers cp.async completion. Order the generic writes
+        # against the MMA's async proxy before consuming the descriptor.
+        cute.arch.fence_view_async_shared()
         is_operand_b = cutlass.const_expr(self._operand == "b")
         bytes_per_stage = (
             self.cfg.num_bytes_b_smem_per_stage

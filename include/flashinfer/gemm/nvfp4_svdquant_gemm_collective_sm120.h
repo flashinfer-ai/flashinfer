@@ -100,6 +100,7 @@
 #include "cutlass/pipeline/pipeline.hpp"
 #include "cutlass/trace.h"
 #include "cutlass/workspace.h"
+#include "flashinfer/gemm/blockscaled_mma_sm120.h"
 
 // Hook-enabled epilogue copy + the subtile-hook helpers the kernel below threads
 // through the store loop.
@@ -1450,162 +1451,16 @@ struct CollectiveMmaLoRaSm120 {
     }
   }
 
-  /// Consumer perspective: residual K-loop only (identical to stock). The LoRA product is
+  /// Consumer perspective: residual K-loop only. The LoRA product is
   /// applied by mma_lora() below, invoked by the kernel after Stream-K fixup.
   template <class FrgTensorC, class BlockCoord>
   CUTLASS_DEVICE void mma(MainloopPipeline pipeline, PipelineState smem_pipe_read,
                           FrgTensorC& accum, int k_tile_count, int thread_idx,
                           TensorStorage& shared_tensors, [[maybe_unused]] Params const& params,
                           BlockCoord const& blk_coord) {
-    using namespace cute;
-
-    static_assert(is_rmem<FrgTensorC>::value, "C tensor must be rmem resident.");
-
-    clear(accum);
-
-    Tensor sA = make_tensor(make_smem_ptr(shared_tensors.smem_A.begin()), SmemLayoutA{});
-    Tensor sB = make_tensor(make_smem_ptr(shared_tensors.smem_B.begin()), SmemLayoutB{});
-    Tensor sSFA = [&]() {
-      if constexpr (size<0>(TileShape{}) >= 128) {
-        return make_tensor(make_smem_ptr(shared_tensors.smem_SFA.begin()), SmemLayoutSFA{});
-      } else {
-        Tensor temp = make_tensor(make_smem_ptr(shared_tensors.smem_SFA.begin()), SmemLayoutSFA{});
-        auto m = get<0>(blk_coord);
-        return temp(make_coord(_, m % (size<0>(TileShapeSFA{}) / size<0>(TileShape{}))), _, _);
-      }
-    }();
-    Tensor sSFB = [&]() {
-      if constexpr (size<1>(TileShape{}) >= 128) {
-        return make_tensor(make_smem_ptr(shared_tensors.smem_SFB.begin()), SmemLayoutSFB{});
-      } else {
-        Tensor temp = make_tensor(make_smem_ptr(shared_tensors.smem_SFB.begin()), SmemLayoutSFB{});
-        auto n = get<1>(blk_coord);
-        return temp(make_coord(_, n % (size<1>(TileShapeSFB{}) / size<1>(TileShape{}))), _, _);
-      }
-    }();
-
-    TiledMma tiled_mma;
-    auto thread_mma = tiled_mma.get_thread_slice(thread_idx);
-
-    Tensor tCrA = thread_mma.partition_fragment_A(sA(_, _, Int<0>{}));
-    Tensor tCrB = thread_mma.partition_fragment_B(sB(_, _, Int<0>{}));
-
-    Tensor tCrSFA = partition_fragment_SFA(sSFA(_, _, Int<0>{}), thread_mma);
-    Tensor tCrSFB = partition_fragment_SFB(sSFB(_, _, Int<0>{}), thread_mma);
-
-    auto smem_tiled_copy_A = make_tiled_copy_A(SmemCopyAtomA{}, tiled_mma);
-    auto smem_thr_copy_A = smem_tiled_copy_A.get_thread_slice(thread_idx);
-    Tensor tCsA = smem_thr_copy_A.partition_S(as_position_independent_swizzle_tensor(sA));
-    Tensor tCrA_copy_view = smem_thr_copy_A.retile_D(tCrA);
-
-    auto smem_tiled_copy_B = make_tiled_copy_B(SmemCopyAtomB{}, tiled_mma);
-    auto smem_thr_copy_B = smem_tiled_copy_B.get_thread_slice(thread_idx);
-    Tensor tCsB = smem_thr_copy_B.partition_S(as_position_independent_swizzle_tensor(sB));
-    Tensor tCrB_copy_view = smem_thr_copy_B.retile_D(tCrB);
-
-    auto tile_shape_mnk = tile_shape(tiled_mma);
-    auto smem_tiled_copy_SFA =
-        make_tiled_copy_impl(SmemCopyAtomSFA{}, get_layoutSFA_TV(tiled_mma),
-                             make_shape(size<0>(tile_shape_mnk), size<2>(tile_shape_mnk)));
-    auto smem_thr_copy_SFA = smem_tiled_copy_SFA.get_thread_slice(thread_idx);
-    Tensor tCsSFA = smem_thr_copy_SFA.partition_S(as_position_independent_swizzle_tensor(sSFA));
-    Tensor tCrSFA_copy_view = smem_thr_copy_SFA.retile_D(tCrSFA);
-
-    auto smem_tiled_copy_SFB =
-        make_tiled_copy_impl(SmemCopyAtomSFB{}, get_layoutSFB_TV(tiled_mma),
-                             make_shape(size<1>(tile_shape_mnk), size<2>(tile_shape_mnk)));
-    auto smem_thr_copy_SFB = smem_tiled_copy_SFB.get_thread_slice(thread_idx);
-    Tensor tCsSFB = smem_thr_copy_SFB.partition_S(as_position_independent_swizzle_tensor(sSFB));
-    Tensor tCrSFB_copy_view = smem_thr_copy_SFB.retile_D(tCrSFB);
-
-    CUTE_STATIC_ASSERT_V(size<1>(tCsA) == size<1>(tCrA_copy_view));
-    CUTE_STATIC_ASSERT_V(size<2>(tCsA) == size<2>(tCrA_copy_view));
-    CUTE_STATIC_ASSERT_V(size<1>(tCrA) == size<1>(accum));
-    CUTE_STATIC_ASSERT_V(size<1>(tCrB) == size<2>(accum));
-    CUTE_STATIC_ASSERT_V(size<2>(tCsA) == size<2>(tCsB));
-    CUTE_STATIC_ASSERT_V(size<3>(tCsA) == size<3>(tCsB));
-    CUTE_STATIC_ASSERT_V(Int<DispatchPolicy::Stages>{} == size<2>(sA));
-    CUTE_STATIC_ASSERT_V(Int<DispatchPolicy::Stages>{} == size<2>(sB));
-
-    CUTE_STATIC_ASSERT_V(size<1>(tCsSFA) == size<1>(tCrSFA_copy_view));
-    CUTE_STATIC_ASSERT_V(size<2>(tCsSFA) == size<2>(tCrSFA_copy_view));
-    CUTE_STATIC_ASSERT_V(size<1>(tCrSFA) == size<1>(accum));
-    CUTE_STATIC_ASSERT_V(size<1>(tCrSFB) == size<2>(accum));
-    CUTE_STATIC_ASSERT_V(size<2>(tCsSFA) == size<2>(tCsSFB));
-    CUTE_STATIC_ASSERT_V(size<3>(tCsSFA) == size<3>(tCsSFB));
-    CUTE_STATIC_ASSERT_V(size<2>(sA) == size<2>(sSFA));
-    CUTE_STATIC_ASSERT_V(size<2>(sB) == size<2>(sSFA));
-
-    //
-    // PIPELINED MAIN LOOP
-    //
-
-    auto K_BLOCK_MAX = size<2>(tCrA);
-
-    int read_stage = smem_pipe_read.index();
-    auto tCsA_stage = tCsA(_, _, _, read_stage);
-    auto tCsB_stage = tCsB(_, _, _, read_stage);
-    auto tCsSFA_stage = tCsSFA(_, _, _, read_stage);
-    auto tCsSFB_stage = tCsSFB(_, _, _, read_stage);
-
-    auto copy_kblock = [&](auto k_block) {
-      copy(smem_tiled_copy_A, tCsA_stage(_, _, k_block), tCrA_copy_view(_, _, k_block));
-      copy(smem_tiled_copy_B, tCsB_stage(_, _, k_block), tCrB_copy_view(_, _, k_block));
-
-      using MMAOp = typename TiledMma::MMA_Op;
-      fp4_shift_A(MMAOp{}, tCrA_copy_view(_, _, k_block));
-      fp4_shift_B(MMAOp{}, tCrB_copy_view(_, _, k_block));
-
-      copy(tCsSFA_stage(_, _, k_block), tCrSFA_copy_view(_, _, k_block));
-      copy(tCsSFB_stage(_, _, k_block), tCrSFB_copy_view(_, _, k_block));
-    };
-
-    auto gemm_kblock = [&](auto k_block) {
-      cute::gemm(tiled_mma, make_zip_tensor(tCrA(_, _, k_block), tCrSFA(_, _, k_block)),
-                 make_zip_tensor(tCrB(_, _, k_block), tCrSFB(_, _, k_block)), accum);
-    };
-
-    pipeline.consumer_wait(smem_pipe_read);
-
-    copy_kblock(_0{});
-    CUTLASS_PRAGMA_NO_UNROLL
-    for (; k_tile_count > 1; --k_tile_count) {
-      for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
-        auto k_block_next = ((k_block + 1) == K_BLOCK_MAX) ? 0 : (k_block + 1);
-
-        if (k_block == K_BLOCK_MAX - 1) {
-          cutlass::arch::NamedBarrier::sync(
-              thr_size(tiled_mma), cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
-          pipeline.consumer_release(smem_pipe_read);
-          ++smem_pipe_read;
-          read_stage = smem_pipe_read.index();
-          tCsA_stage = tCsA(_, _, _, read_stage);
-          tCsB_stage = tCsB(_, _, _, read_stage);
-          tCsSFA_stage = tCsSFA(_, _, _, read_stage);
-          tCsSFB_stage = tCsSFB(_, _, _, read_stage);
-          pipeline.consumer_wait(smem_pipe_read);
-        }
-
-        copy_kblock(k_block_next);
-        gemm_kblock(k_block);
-      });
-    }  // k_tile_count
-
-    for_each(make_int_sequence<K_BLOCK_MAX>{}, [&](auto k_block) {
-      auto k_block_next = ((k_block + 1) == K_BLOCK_MAX) ? 0 : (k_block + 1);
-
-      if (k_block == K_BLOCK_MAX - 1) {
-        cutlass::arch::NamedBarrier::sync(
-            thr_size(tiled_mma), cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
-        pipeline.consumer_release(smem_pipe_read);
-        ++smem_pipe_read;
-      }
-
-      if (k_block_next > 0) {
-        copy_kblock(k_block_next);
-      }
-      gemm_kblock(k_block);
-    });
+    flashinfer::gemm::detail::blockscaled_mma_sm120(*this, pipeline, smem_pipe_read, accum,
+                                                    k_tile_count, thread_idx, shared_tensors,
+                                                    blk_coord);
   }
 
   /// Consume the LoRA stage: rank-32 bf16 D@L1^T added into the SAME accumulator fragment.
@@ -1659,6 +1514,7 @@ struct CollectiveMmaLoRaSm120 {
     });
     canonicalize_lora_tail_zeros(accum);
 
+    cutlass::arch::fence_view_async_shared();
     cutlass::arch::NamedBarrier::sync(thr_size(TiledMma{}),
                                       cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
     pipeline.consumer_release(smem_pipe_read);
@@ -1716,6 +1572,7 @@ struct CollectiveMmaLoRaSm120 {
 
     // Every MMA thread must finish its smem reads before ANY thread releases the overlay
     // buffers back to the producer.
+    cutlass::arch::fence_view_async_shared();
     cutlass::arch::NamedBarrier::sync(thr_size(TiledMma{}),
                                       cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
     pipeline.consumer_release(smem_pipe_read);
@@ -1793,6 +1650,7 @@ struct CollectiveMmaLoRaSm120 {
 
     // Every MMA thread must finish its smem reads before ANY thread releases the one-slot
     // buffer back to the producer; removing this barrier is a race against the next refill.
+    cutlass::arch::fence_view_async_shared();
     cutlass::arch::NamedBarrier::sync(thr_size(TiledMma{}),
                                       cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
     lora_pipeline.consumer_release(lora_pipe_read);
@@ -1841,6 +1699,7 @@ struct CollectiveMmaLoRaSm120 {
     lora_pipeline.consumer_wait(lora_pipe_read);
     copy(smem_tiled_copy_D, tCsD, tCrD_copy_view);
     copy(smem_tiled_copy_L1, tCsL1, tCrL1_copy_view);
+    cutlass::arch::fence_view_async_shared();
     cutlass::arch::NamedBarrier::sync(thr_size(TiledMma{}),
                                       cutlass::arch::ReservedNamedBarriers::Sm120MainloopBarrier);
     lora_pipeline.consumer_release(lora_pipe_read);

@@ -87,28 +87,13 @@ __device__ __forceinline__ uint32_t fma_bf2(uint32_t a, uint32_t b, uint32_t c) 
   asm("fma.rn.bf16x2 %0, %1, %2, %3;\n" : "=r"(r) : "r"(a), "r"(b), "r"(c));
   return r;
 }
-template <int PublishMode>
-__device__ __forceinline__ void cluster_bar() {
-  if constexpr (PublishMode == 2) {
-    asm volatile("fence.release.sync_restrict::shared::cta.cluster;\n" ::: "memory");
-  } else if constexpr (PublishMode == 1) {
-    if (threadIdx.x == 0)
-      asm volatile("fence.release.sync_restrict::shared::cta.cluster;\n" ::: "memory");
-  }
-  asm volatile("barrier.cluster.arrive.relaxed.aligned;\n" ::: "memory");
-  asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
-}
-// Publish the per-CTA partial records to the whole cluster.  On the
-// owner-push path those records were written with st.shared::cluster into
-// peer CTA windows, which a fence.release.sync_restrict::shared::cta.cluster
-// does NOT cover (it is restricted to the issuing CTA's own shared::cta
-// window).  The release arrival orders every prior shared-memory access of
-// the arriving thread -- remote DSMEM stores included -- at cluster scope,
-// and the paired barrier.cluster.wait below is an acquire, so the token
-// owner's reduction reads the pushed partials with a happens-before edge.
-// The pull path's CTA-local stores are covered by the same release arrival.
-__device__ __forceinline__ void cluster_bar_publish() {
+// Order all prior shared accesses, including remote loads and stores, before
+// peers consume, reuse or retire their shared memory.
+__device__ __forceinline__ void cluster_arrive_release() {
   asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
+}
+__device__ __forceinline__ void cluster_bar_publish() {
+  cluster_arrive_release();
   asm volatile("barrier.cluster.wait.aligned;\n" ::: "memory");
 }
 __device__ __forceinline__ void cluster_arrive_relaxed() {
@@ -539,7 +524,7 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
     __syncthreads();
 
     // A cluster that owns more than one tile ended the previous tile with a
-    // relaxed arrival and no wait. Complete that phase before this tile
+    // release arrival and no wait. Complete that phase before this tile
     // arrives again: a second arrival inside a phase a peer has not reached
     // yet would let the publish barrier below open early. The wait sits after
     // this tile's local projection so its latency overlaps the MMA work.
@@ -646,7 +631,7 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
       }
       if ((EXACT ? rank < active : g < T) && do_comb) ++cnt;
     }
-    if (do_gate) cluster_bar<1>();
+    if (do_gate) cluster_bar_publish();
 
     // --------- pre-gated layer input -------------------------------------
     if (do_gate) {
@@ -659,7 +644,7 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
         }
       }
       __syncthreads();
-      cluster_arrive_relaxed();
+      cluster_arrive_release();
       {
         const int tsub = tid >> 5;
         const int hl = (tid & 31) * 8;
@@ -723,7 +708,7 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(NTH, 1)
         }
       }
     }
-    if (!do_gate) cluster_arrive_relaxed();
+    if (!do_gate) cluster_arrive_release();
 
     if (cnt == DEFCAP) {
       if constexpr (DEFCAP == 1)

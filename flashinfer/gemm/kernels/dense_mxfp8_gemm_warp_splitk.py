@@ -54,6 +54,7 @@ from .dense_bf16_gemm_warp_splitk import (
     _a_fragment_offset,
     _align_up,
     _b_pair_offset,
+    _cp_async_wait_all,
     _issue_weight_tile,
     _l2_policy_evict_first,
     _ldmatrix_x4,
@@ -678,6 +679,7 @@ class CpAsyncMxFp8WarpSplitKKernel:
                 prims.cp_async_mbarrier_arrive((bar_full + stage).llvm_ptr, noinc=True)
                 if stage == self.stages - 1:
                     empty_phase = empty_phase ^ 1
+            _cp_async_wait_all()
         elif warp_idx < self.compute_warp_base:
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
@@ -729,6 +731,7 @@ class CpAsyncMxFp8WarpSplitKKernel:
             if const_expr(self.use_pdl):
                 # This grid-level hint is idempotent across B-loader warps.
                 cute.arch.griddepcontrol_launch_dependents()
+            _cp_async_wait_all()
         else:
             compute_warp = warp_idx - self.compute_warp_base
             acc = cute.make_rmem_tensor(

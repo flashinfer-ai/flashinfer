@@ -207,6 +207,8 @@ def load_nvfp4_source_stage(
                     k.smem_sparse_offsets, base + warp * Int32(8) + Int32(q * 4)
                 )
                 issue_k_gathers(k, raw, kdst, raw_bar, rows, q, warp, fp8_source)
+        # All lanes wait on the raw barrier initialized by the elected lane.
+        cute.arch.sync_warp()
     has_next = loop + Int32(1) < Int32(stage_info.work_tile.k_tile_count)
     next_stage = Int32(0)
     if has_next:

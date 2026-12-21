@@ -2787,6 +2787,7 @@ class ChunkKdaFwdK2:
                         tOsO_copy_view[None, None, None, ti],
                     )
 
+                cute.arch.fence_view_async_shared()
                 tma_O_empty.commit()
 
             if cutlass.const_expr(mS_out is not None):

@@ -1410,6 +1410,7 @@ class KdaDecodeWyOutputOnlyKernel:
 
         # Issue second state half (K = 64..127) after all warps finished
         # reading sH.
+        cute.arch.fence_view_async_shared()
         sync_threads()
         if warp_id == 0:
             with cute.arch.elect_one():

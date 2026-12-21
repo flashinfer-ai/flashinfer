@@ -2623,6 +2623,14 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
                         work_tile = self.get_clc_work(clc_response_ptr)
                         clc_pipeline.consumer_release(clc_consumer_state)
                         clc_consumer_state.advance()
+                # Group 0 ends at the next serial P slot, even for odd K counts.
+                # Drain both groups' final PV multicasts before the QK CTA exits.
+                if warp_idx == self.compute_warp_ids[0]:
+                    for _ in cutlass.range_constexpr(self.p_stage):
+                        p_empty_mbar.wait(
+                            p_producer_state.index, p_producer_state.phase
+                        )
+                        p_producer_state.advance()
             else:
                 if cutlass.const_expr(self.force_branch == "auto"):
                     cute.arch.setmaxregister_increase(

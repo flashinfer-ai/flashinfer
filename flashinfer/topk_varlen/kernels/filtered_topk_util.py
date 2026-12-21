@@ -2011,14 +2011,11 @@ class FilteredTopKKernelVarlen:
             _cluster_reduce_histogram(...)
             cute.arch.barrier()                        # s_hist_merged ready (intra-CTA)
             <prefix sum on s_hist_merged>
-            cluster_arrive_relaxed(); cluster_wait()   # peers done reading before rebuild
+            cluster_arrive(); cluster_wait()   # peers done reading before rebuild
 
-        The two arrives differ on purpose: the publish one is non-relaxed
-        ``cluster_arrive`` (release fence, so the s_histogram stores are visible
-        to a peer's ld.shared::cluster; relaxed would risk stale reads — cf. GVR
-        fix bc6d0e83a3), while the post-read one is relaxed (the peer reads
-        drained into s_hist_merged before the intra-CTA barrier, so it is a
-        liveness-only WAR barrier).
+        Both arrivals carry release semantics. The first publishes the
+        histogram to peers and the second orders their remote reads before
+        the owning CTA reuses the histogram.
 
         Only bins ``0 .. radix-1`` are merged; the ``radix`` guard slot is not
         read by the prefix-sum helpers.
@@ -2085,8 +2082,8 @@ class FilteredTopKKernelVarlen:
             s_prefix[2] = eo1
             s_prefix[3] = eo2
         cute.arch.barrier()
-        # Liveness barrier before exit: relaxed (peer s_prefix reads already drained).
-        cute.arch.cluster_arrive_relaxed()
+        # Order remote reads before reuse or CTA exit.
+        cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
 
         exclusive_offset_1 = s_prefix[2]
@@ -2794,8 +2791,8 @@ class FilteredTopKKernelVarlen:
                         g_num_input,
                         s_num_input_idx=0,
                     )
-                    # WAR barrier: relaxed (peer reads already drained, see docstring).
-                    cute.arch.cluster_arrive_relaxed()
+                    # Order remote reads before reuse or CTA exit.
+                    cute.arch.cluster_arrive()
                     cute.arch.cluster_wait()
                 else:
                     self.prefix_sum_and_find_threshold_coarse(
@@ -2936,8 +2933,8 @@ class FilteredTopKKernelVarlen:
                                     g_num_input,
                                     s_num_input_idx=r_idx ^ 1,
                                 )
-                                # WAR barrier: relaxed (peer reads already drained).
-                                cute.arch.cluster_arrive_relaxed()
+                                # Order remote reads before reuse or CTA exit.
+                                cute.arch.cluster_arrive()
                                 cute.arch.cluster_wait()
                             else:
                                 self.prefix_sum_and_find_threshold_fine_grained(
