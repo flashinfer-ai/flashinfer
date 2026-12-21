@@ -59,9 +59,16 @@ def _fp4_e2m1_quantize_block(
     )
     sign_bit = (block < 0).to(torch.int64) << 3
     mag = block.abs()
-    # Nearest-magnitude index among the 8 e2m1 values.
+    # Nearest-magnitude index among the 8 e2m1 values. CUDA rounds exact
+    # midpoints to the even index, so do not let argmin choose the lower one.
     diffs = (mag.unsqueeze(-1) - values).abs()
     idx = diffs.argmin(dim=-1)
+    min_diff = diffs.amin(dim=-1, keepdim=True)
+    even = torch.arange(8, device=block.device) % 2 == 0
+    even_ties = (diffs == min_diff) & even
+    has_even_min = even_ties.any(dim=-1)
+    even_idx = even_ties.to(torch.int64).argmax(dim=-1)
+    idx = torch.where(has_even_min, even_idx, idx)
     return (idx | sign_bit) & 0x0F
 
 

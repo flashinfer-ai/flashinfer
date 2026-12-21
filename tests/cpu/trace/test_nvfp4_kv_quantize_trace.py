@@ -39,6 +39,23 @@ def test_nvfp4_kv_quantize_reference_exact_bytes(
     assert scales.dtype == torch.uint8
 
 
+def test_nvfp4_kv_quantize_reference_rounds_midpoints_to_even():
+    inputs = torch.tensor(
+        [[6.0, 0.75, 2.5, 3.5, 5.0, 0.0, 0.0, 0.0] * 2],
+        dtype=torch.float32,
+    )
+    packed, _ = nvfp4_kv_quantize_trace.reference(
+        inputs, torch.tensor([1.0], dtype=torch.float32)
+    )
+
+    # 0.75, 2.5, 3.5, and 5.0 are exact E2M1 midpoints. CUDA chooses the
+    # even index for each tie, producing 0x27, 0x64, and 0x00 pairs.
+    torch.testing.assert_close(
+        packed,
+        torch.tensor([[0x27, 0x64, 0x06, 0x00] * 2], dtype=torch.uint8),
+    )
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("reference_path", ["direct", "exported"])
 def test_nvfp4_kv_quantize_preserves_signed_zero(dtype, reference_path, tmp_path):
