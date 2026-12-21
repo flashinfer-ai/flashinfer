@@ -128,7 +128,7 @@ __global__ void __launch_bounds__(N)
   const int step = thirds ? t / (w < 6 ? 18 : 15) : t / windows;
   const int a = id < words ? safe[id] : 0;
   const int b = id + N < words ? safe[id + N] : 0;
-  const int c = thirds && id < words ? alt[id] : 0;
+  int c = thirds && id < words ? alt[id] : 0;
   const int d = thirds && id + N < words ? alt[id + N] : 0;
   int part = 0;
 #pragma unroll
@@ -157,7 +157,7 @@ __global__ void __launch_bounds__(N)
   parts[id] = part;
   __syncthreads();
   unsigned run = 0;
-  bool prefix = false;
+  bool prefix = false, interrupted = false;
   if (id < Heads) {
     unsigned mask = 0;
 #pragma unroll
@@ -175,11 +175,26 @@ __global__ void __launch_bounds__(N)
     // first strip. Leave all later runs (including a sixth vote) intact.
     prefix = thirds && (run & 1u);
     if (thirds) run &= ~1u;
-    // A head can retain history across several short interruptions.
-    if (Heads == 40 && __popc(mask) > windows / 2) run = 1;
+    // With frequent interruptions, the evenly spaced cuts can fall
+    // outside the 256-chunk recovery range. Windows 5 and 11 sample
+    // the native anchors at 2/7 and 5/7 of the sequence.
+    if (thirds && __popc(mask) >= windows / 2) {
+      interrupted = !(mask & ((1u << 5) | (1u << 11)));
+      if (!interrupted) run = 1;
+    } else if (Heads == 40 && __popc(mask) > windows / 2) {
+      run = 1;
+    }
   }
   const int exact = __syncthreads_or(run != 0);
-  const bool wide = thirds && __syncthreads_or(prefix);
+  const bool spaced = thirds && __syncthreads_or(interrupted);
+  const bool wide = thirds && __syncthreads_or(prefix || interrupted);
+  if (spaced && id < 4 * 3 * Heads && (id & 2)) {
+    // End strip two just after the 5/7 anchor. Strip one starts the
+    // next block within 256 chunks of 2/7. Keep a uniform positive
+    // span for all three strips, including the truncated last one.
+    const int span = 6 * ((5 * t + 14 * 128 - 1) / (14 * 128));
+    c = (id & 1) ? span : (id / (4 * Heads)) * span;
+  }
   if (id < words) dst[id] = exact && id >= first && id < stop ? 0 : (wide ? c : a);
   int other = id + N;
   if (other < words) dst[other] = exact && other >= first && other < stop ? 0 : (wide ? d : b);

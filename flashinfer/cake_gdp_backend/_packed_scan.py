@@ -131,7 +131,7 @@ def place(lengths, h, sm):
 
 
 def correction(t, h):
-    """Pair a packed split with a two-role correction on the isolated tail.
+    """Return the correction layout and whether Cake registered it for this tail.
 
     Reuse the registered long H40 layout when available. The standalone
     schedule uses the same SM100 multi-item generator at the actual length,
@@ -143,21 +143,21 @@ def correction(t, h):
     if native is not None:
         _, cls = native
         if j._zx_key(cls) != (2 | j.ZX_MI):
-            return None
+            return None, False
     else:
         # Two chain roles per head, two adjacent correction tiles per job.
         cls = (h, t, t, 0, 0, 2, 1000, 1500, j._SG, 2200, 2200, j.ZX_MI | 2)
     zx = j.zx_launch(_ARCH, h, _SMS, 0, data, 4, t, cls)
     if zx is None or zx.name != "cake_gdp_23c5a451c4db0d5dddff":
-        return None
+        return None, False
     if max(zx.cws_bytes, zx.tws_bytes) >= 2**31 or zx.grid > _SMS:
-        return None
+        return None, False
     # The packed cuts tolerate longer recovery than the ordinary split.
     # Switch by the time the 256-chunk recovery limit would serialize a
     # head. Probe units are log2(decay) summed over 64 tokens in Q16.
     factor = 12 if h == 10 else 5
     bound = min(-12000 if h == 10 else -11200, j._ZX_THR_Q * 64 * factor // t)
-    return zx._replace(bound=bound)
+    return zx._replace(bound=bound), native is not None
 
 
 def intervals(t):
@@ -290,8 +290,13 @@ def plan(cu, h, kind, route_words):
     if kind == "intervals":
         return fast, d, None
     if kind == "chain":
-        zx = correction(t, h)
-        alt = _thirds(fast, cu) if h == 40 and cu[-1] == 65536 else fast.words
+        zx, registered = correction(t, h)
+        # Keep the native joint launch for registered intermediate H40
+        # schedules and for mixed batches competing with singleton work.
+        if h == 40 and cu[-1] == 65536:
+            alt = _thirds(fast, cu)
+        elif h == 10 or (not d and not registered):
+            alt = fast.words
     else:
         zx = j.prefill_v6_launch(
             base,

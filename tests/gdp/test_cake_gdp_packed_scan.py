@@ -37,6 +37,15 @@ def enabled(monkeypatch):
     monkeypatch.setattr(cake, "_PACKED_SCAN", True)
 
 
+def _interruptions(g):
+    """Strong, regularly spaced resets on an otherwise persistent head."""
+    g.fill_(0.75)
+    g[:, -1] = 0.9999
+    for k in range(8):
+        start = (len(g) - 64) * k // 7
+        g[start : start + 64, -1] = 0.75
+
+
 def test_packed_eager_workspace_lifetime(enabled, monkeypatch):
     """A packed call must not grow or evict the stream's ordinary eager cache."""
     stream = torch.cuda.Stream(device=bw._device())
@@ -104,9 +113,11 @@ def test_scan_replay(heads, lengths, raw, enabled):
     # split on the same graph, including a non-aligned tail and live state.
     decays = [0.999, 0.73, 0.998]
     if heads == 40 and sum(lengths) == 65536:
-        decays.insert(1, None)
+        decays[1:1] = ["prefix", "interruptions"]
     for decay in decays:
-        if decay is None:
+        if decay == "interruptions":
+            _interruptions(inputs["g"][-lengths[-1] :])
+        elif decay == "prefix":
             inputs["g"].fill_(0.75)
             inputs["g"][: sum(lengths) * 33 // 100, -1] = 0.9999
         else:
@@ -155,7 +166,7 @@ def test_scan_fallback(monkeypatch, enabled):
 
 @pytest.mark.parametrize(
     "heads,t,windows,need",
-    [(10, 32768, 16, 3), (10, 65535, 16, 3), (40, 16384, 16, 5), (40, 65535, 16, 6)],
+    [(10, 32768, 16, 3), (10, 65535, 16, 3), (40, 16384, 8, 3), (40, 65535, 16, 6)],
 )
 def test_chain_probe_replay(heads, t, windows, need, enabled, monkeypatch):
     """Observe the decision and the consumer offsets inside the same graph."""
@@ -194,8 +205,8 @@ def test_chain_probe_replay(heads, t, windows, need, enabled, monkeypatch):
     for split in (False, True):
         inputs["g"].fill_(0.75)
         for k in range(need):
-            start = (7 + k) * t // windows
-            stop = (8 + k) * t // windows
+            start = (windows // 2 - 1 + k) * t // windows
+            stop = (windows // 2 + k) * t // windows
             head = -1 - k % 2 if split else -1
             inputs["g"][1 + start : 1 + stop, head] = 0.9999
         graph.replay()
@@ -207,6 +218,14 @@ def test_chain_probe_replay(heads, t, windows, need, enabled, monkeypatch):
         inputs["g"][1 : 1 + t * 33 // 100, -1] = 0.9999
         graph.replay()
         assert buf.route[mode].item() == 0 and buf.ctab[end].item() == 120
+        assert buf.ctab[3].item() == 1026
+        _interruptions(inputs["g"][1:])
+        graph.replay()
+        assert buf.route[mode].item() == 0 and buf.ctab[end].item() == 120
+        pieces = buf.ctab[: 4 * 120].view(3, 40, 4)
+        assert (pieces[:, :, 3] == 1098).all()
+        for k in range(3):
+            assert (pieces[k, :, 2] == k * 1098).all()
     if heads == 10:
         for phase in (50, 62):
             inputs["g"][1:, -1] = 0.9999

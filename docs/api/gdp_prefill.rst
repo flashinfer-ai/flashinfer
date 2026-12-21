@@ -37,13 +37,16 @@ For 40 heads, intermediate tail lengths from 8192 to 32768 are also
 supported. Checkpointed calls and other layouts use the existing planners.
 
 The packed split shares work across neighboring heads. A GPU probe reads
-the current gates on every replay. At 40 heads and on long 10-head tails
-(32768 tokens or a batch filled to 65536), it samples four strips in
-each of 16 windows. A sustained run of slow decay on one head favors
+the current gates on every replay. The probe samples four strips in
+each of 16 windows for long 10-head tails and 65536-token 40-head batches.
+Single 40-head sequences from 8192 through 32768 tokens also use this
+probe when Cake has no registered correction layout. Registered and mixed
+40-head calls in this range keep the native eight-window probe.
+A sustained run of slow decay on one head favors
 parallel state correction to avoid recovering the same history at many
 split boundaries. The planner reuses a matching native correction layout
 when available. For a 65536-token batch with 40 heads, a slow prefix
-that fades before the first third can instead use three pieces per head.
+or intermittent decay can instead use three pieces per head.
 Sampling can miss short changes in decay. Some batches run slower,
 particularly short 10-head tails preceded by many one-token sequences.
 Changing sequence lengths requires recapture as usual.
