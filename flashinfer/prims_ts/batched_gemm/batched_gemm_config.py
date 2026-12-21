@@ -3817,6 +3817,7 @@ def validate_config(
         int(LocalitySideSource.DOMAIN),
         int(LocalitySideSource.SMID_PARITY),
         int(LocalitySideSource.ZERO),
+        int(LocalitySideSource.ONE),
     ):
         raise ValueError(f"unsupported locality_side_source={cfg.locality_side_source}")
     if cfg.uses_locality_split:

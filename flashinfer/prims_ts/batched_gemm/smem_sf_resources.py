@@ -49,8 +49,8 @@ from .batched_gemm_cga import (
 )
 from .mixed_cga_ts import create_input_tma_pipeline, override_umma_atom_pipeline
 from .cache_policy import make_weight_l2_cache_hint
-from .config_types import LOCALITY_TILE_SIDE_MASK
 from .gmem_ab_resources import nonnegative_div, nonnegative_mod
+from .locality_side import select_locality_side
 from .smem_descriptor import build_tcgen05_smem_desc
 from cutlass.experimental import primitives as prims
 
@@ -151,8 +151,9 @@ class SmemSfAResource(MemoryResource):
         tma_sfa_desc = self.tma_sfa_desc
         if cutlass.const_expr(self.cfg.uses_locality_split):
             _, _, tile_side = stage_info.work_tile.tile_idx
-            if (tile_side & Int32(LOCALITY_TILE_SIDE_MASK)) != 0:
-                tma_sfa_desc = self.side1_tma_sfa_desc
+            tma_sfa_desc = select_locality_side(
+                tile_side, self.tma_sfa_desc, self.side1_tma_sfa_desc
+            )
         sfk_partition = sfk_block + tma_y_partition_offset(self.cfg, 4)
         # Each 128-row fragment retains the R128c4 layout. Y issuers
         # multicast disjoint K blocks in both fragments; both loads count
@@ -308,8 +309,9 @@ class SmemSfBResource(MemoryResource):
         tma_sfb_desc = self.tma_sfb_desc
         if cutlass.const_expr(self.cfg.splits_activation_operands):
             _, _, tile_side = stage_info.work_tile.tile_idx
-            if (tile_side & Int32(LOCALITY_TILE_SIDE_MASK)) != 0:
-                tma_sfb_desc = self.side1_tma_sfb_desc
+            tma_sfb_desc = select_locality_side(
+                tile_side, self.tma_sfb_desc, self.side1_tma_sfb_desc
+            )
         if prims.elect_sync():
             if cutlass.const_expr(self.cfg.uses_split_r128c4_sfb_tma_desc):
                 outer_tile = (

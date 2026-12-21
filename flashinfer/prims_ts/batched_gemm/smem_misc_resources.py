@@ -659,6 +659,8 @@ class LocalityBatchedGemmWorkQueue(BatchedGemmWorkQueue):
             home_side = cute.arch.smid() & cutlass.Int32(1)
         elif source == int(LocalitySideSource.ZERO):
             home_side = cutlass.Int32(0)
+        elif source == int(LocalitySideSource.ONE):
+            home_side = cutlass.Int32(1)
         else:
             home_side = _locality_domain_id() & cutlass.Int32(1)
         # Resolve both counter addresses once so a claim's atomic depends only

@@ -50,6 +50,7 @@ class LocalitySideSource(IntEnum):
     DOMAIN = 0
     SMID_PARITY = 1
     ZERO = 2
+    ONE = 3
 
 
 # The locality scheduler uses the otherwise unused L coordinate as metadata.

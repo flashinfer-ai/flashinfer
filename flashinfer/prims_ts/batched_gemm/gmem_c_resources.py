@@ -45,12 +45,12 @@ from .batched_gemm_config import (
     WARPS_PER_WARPGROUP,
     WARP_SIZE,
 )
-from .config_types import LOCALITY_TILE_SIDE_MASK
 from .gmem_ab_resources import (
     nonnegative_div,
     nonnegative_gap_to_multiple,
     nonnegative_mod,
 )
+from .locality_side import select_locality_side
 from cutlass.experimental import primitives as prims
 from flashinfer.cute_dsl.fp4_common import cvt_e2m1x8_f32
 
@@ -437,6 +437,7 @@ class GmemCResource(MemoryResource):
                     self.side1_gSfC.data_ptr(), dtype=cutlass.Int16
                 )
         self.side0_tma_c_desc = self.tma_c_desc
+        self.active_sf_c_m_offset = self.sf_c_m_offset
         if self.bias_tensor is not None:
             self.gBias = cutlass.make_array_view(self.bias_tensor)
         if self.finalize_scale_tensor is not None:
@@ -1100,50 +1101,45 @@ class GmemCResource(MemoryResource):
             val = _clamp_upper_f32_trt(val, limit)
         return val
 
+    @cute.jit
+    def _select_tile_side_outputs(self, stage_info: StageInfo) -> None:
+        """Point the output views at the locality side of the stored tile.
+
+        Every store work calls this first. The selected values must not
+        outlive the work: CUTLASS DSL 4.8 does not carry them to later work
+        bodies, so a selection made at the tile head never reaches the stores.
+        """
+        if cutlass.const_expr(self.cfg.uses_locality_split):
+            _, _, side = stage_info.work_tile.tile_idx
+            self.tma_c_desc = select_locality_side(
+                side, self.side0_tma_c_desc, self.side1_tma_c_desc
+            )
+            self.active_sf_c_m_offset = select_locality_side(
+                side, self.sf_c_m_offset, self.side1_sf_c_m_offset
+            )
+            self.gC = select_locality_side(side, self.side0_gC, self.side1_gC)
+            self.gCBytes = select_locality_side(
+                side, self.side0_gCBytes, self.side1_gCBytes
+            )
+            self.gCInt16 = select_locality_side(
+                side, self.side0_gCInt16, self.side1_gCInt16
+            )
+            self.gCInt32 = select_locality_side(
+                side, self.side0_gCInt32, self.side1_gCInt32
+            )
+            self.gSfC = select_locality_side(side, self.side0_gSfC, self.side1_gSfC)
+            self.gSfCBytes = select_locality_side(
+                side, self.side0_gSfCBytes, self.side1_gSfCBytes
+            )
+            self.gSfCInt16 = select_locality_side(
+                side, self.side0_gSfCInt16, self.side1_gSfCInt16
+            )
+
     @producer_work(work_attrs=WorkAttr.AUXILIARY)
     @cute.jit
     def init_epilogue_tile_state(self, stage_info: StageInfo) -> None:
         """Load epilogue-side scalar/tile data once at work-tile head."""
-        tile_coord_m, tile_coord_n, tile_side = stage_info.work_tile.tile_idx
-        tma_c_desc = self.side0_tma_c_desc
-        gC = self.side0_gC
-        gCBytes = self.side0_gCBytes
-        gCInt16 = self.side0_gCInt16
-        gCInt32 = self.side0_gCInt32
-        gSfC = self.side0_gSfC
-        gSfCBytes = self.side0_gSfCBytes
-        gSfCInt16 = self.side0_gSfCInt16
-        active_sf_c_m_offset = self.sf_c_m_offset
-        if cutlass.const_expr(self.cfg.uses_locality_split):
-            # Select through locals and assign the attributes after the branch:
-            # attribute writes inside this runtime branch do not reliably
-            # become per-tile values.
-            if (tile_side & Int32(LOCALITY_TILE_SIDE_MASK)) != 0:
-                tma_c_desc = self.side1_tma_c_desc
-                active_sf_c_m_offset = self.side1_sf_c_m_offset
-                if cutlass.const_expr(gC is not None):
-                    gC = self.side1_gC
-                if cutlass.const_expr(gCBytes is not None):
-                    gCBytes = self.side1_gCBytes
-                if cutlass.const_expr(gCInt16 is not None):
-                    gCInt16 = self.side1_gCInt16
-                if cutlass.const_expr(gCInt32 is not None):
-                    gCInt32 = self.side1_gCInt32
-                if cutlass.const_expr(gSfC is not None):
-                    gSfC = self.side1_gSfC
-                if cutlass.const_expr(gSfCBytes is not None):
-                    gSfCBytes = self.side1_gSfCBytes
-                if cutlass.const_expr(gSfCInt16 is not None):
-                    gSfCInt16 = self.side1_gSfCInt16
-        self.tma_c_desc = tma_c_desc
-        self.gC = gC
-        self.gCBytes = gCBytes
-        self.gCInt16 = gCInt16
-        self.gCInt32 = gCInt32
-        self.gSfC = gSfC
-        self.gSfCBytes = gSfCBytes
-        self.gSfCInt16 = gSfCInt16
-        self.active_sf_c_m_offset = active_sf_c_m_offset
+        tile_coord_m, tile_coord_n, _ = stage_info.work_tile.tile_idx
         expert_idx = Int32(0)
         if cutlass.const_expr(self.tile_idx_view is not None):
             if cutlass.const_expr(self.cfg.is_swap_ab):
@@ -1585,6 +1581,7 @@ class GmemCResource(MemoryResource):
         lowering obeys its ownership protocol; release timing is selected by
         the task schedule rather than by these store helpers.
         """
+        self._select_tile_side_outputs(stage_info)
         if cutlass.const_expr(bool(self.cfg.epilogue_steps)):
             self._store_step_epilogue(stage_info, packed)
             return
@@ -1818,7 +1815,7 @@ class GmemCResource(MemoryResource):
         subtile_idx: cutlass.Constexpr[int],
     ) -> None:
         """Store FP32 accumulators through the configured C output path."""
-
+        self._select_tile_side_outputs(stage_info)
         if self.gC is not None:
             tile_coord_m, tile_coord_n, _ = stage_info.work_tile.tile_idx
             warp_idx = cute.arch.warp_idx()
@@ -1877,6 +1874,7 @@ class GmemCResource(MemoryResource):
         t2r_output_call_idx: Int32,
     ) -> None:
         """Store the one or two fragments preloaded from shared TMEM columns."""
+        self._select_tile_side_outputs(stage_info)
         if self.gC is not None:
             tile_coord_m, tile_coord_n, _ = stage_info.work_tile.tile_idx
             warp_idx = cute.arch.warp_idx()

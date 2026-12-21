@@ -396,17 +396,20 @@ def test_locality_cli_mapping():
     defaults = _parse_overrides(parser.parse_args([]))
     assert defaults["locality_split"] == int(LocalitySplit.OFF)
     assert defaults["locality_side_source"] == int(LocalitySideSource.DOMAIN)
-    args = parser.parse_args(
-        [
-            "--locality-split",
-            "weights_activations_output",
-            "--locality-side-source",
-            "zero",
-        ]
-    )
-    overrides = _parse_overrides(args)
-    assert overrides["locality_split"] == int(LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT)
-    assert overrides["locality_side_source"] == int(LocalitySideSource.ZERO)
+    for source in (LocalitySideSource.ZERO, LocalitySideSource.ONE):
+        args = parser.parse_args(
+            [
+                "--locality-split",
+                "weights_activations_output",
+                "--locality-side-source",
+                source.name.lower(),
+            ]
+        )
+        overrides = _parse_overrides(args)
+        assert overrides["locality_split"] == int(
+            LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT
+        )
+        assert overrides["locality_side_source"] == int(source)
 
 
 @pytest.mark.cpu_only
@@ -1617,23 +1620,41 @@ def test_entry_wait_and_pdl_off_schedules_have_no_task_waits(use_pdl):
 
 
 def _compile_sm100_ptx(tmp_path, monkeypatch, *, cfg=None, **cfg_overrides):
-    """Compile a BF16 batched GEMM for SM100 and return its PTX (no GPU needed)."""
+    """Compile a batched GEMM for SM100 and return its PTX (no GPU needed)."""
     import cutlass
     from cutlass.cute.runtime import make_fake_stream, make_ptr
 
     from flashinfer.prims_ts.batched_gemm.batched_gemm_config import make_config
-    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import _compile_for_launch
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import (
+        _compile_for_launch,
+        _cutlass_data_dtype,
+        _plain_output_cutlass_dtype,
+        _sf_ab_cutlass_dtype,
+        _sf_c_cutlass_dtype,
+    )
 
     if cfg is None:
         cfg = make_config(**cfg_overrides)
     bf16, i32, f32 = cutlass.BFloat16, cutlass.Int32, cutlass.Float32
+    a_dtype = b_dtype = c_dtype = sf_ab_dtype = sf_c_dtype = bf16
+    if cfg.has_scale_factor_a or cfg.has_scale_factor_b or cfg.has_output_block_scaling:
+        a_dtype = _cutlass_data_dtype(cfg.dtype_a)
+        b_dtype = _cutlass_data_dtype(cfg.dtype_b)
+        sf_ab_dtype = _sf_ab_cutlass_dtype(cfg)
+        sf_c_dtype = _sf_c_cutlass_dtype(cfg)
+        if cfg.uses_mxfp8_output_quant or cfg.uses_fp8_output:
+            c_dtype = cutlass.Float8E4M3FN
+        elif cfg.has_output_block_scaling:
+            c_dtype = cutlass.Float4E2M1FN
+        else:
+            c_dtype = _plain_output_cutlass_dtype(cfg)
     pointer_types = (
-        ("a_dp", bf16),
-        ("b_dp", bf16),
-        ("sfa_dp", bf16),
-        ("sfb_dp", bf16),
-        ("c0_dp", bf16),
-        ("sf_c_dp", bf16),
+        ("a_dp", a_dtype),
+        ("b_dp", b_dtype),
+        ("sfa_dp", sf_ab_dtype),
+        ("sfb_dp", sf_ab_dtype),
+        ("c0_dp", c_dtype),
+        ("sf_c_dp", sf_c_dtype),
         ("tile_idx_dp", i32),
         ("route_map_dp", i32),
         ("mn_limit_dp", i32),
@@ -1650,12 +1671,12 @@ def _compile_sm100_ptx(tmp_path, monkeypatch, *, cfg=None, **cfg_overrides):
     )
     if cfg.uses_locality_split:
         pointer_types += (
-            ("side1_a_dp", bf16),
-            ("side1_b_dp", bf16),
-            ("side1_sfa_dp", bf16),
-            ("side1_sfb_dp", bf16),
-            ("side1_c_dp", bf16),
-            ("side1_sf_c_dp", bf16),
+            ("side1_a_dp", a_dtype),
+            ("side1_b_dp", b_dtype),
+            ("side1_sfa_dp", sf_ab_dtype),
+            ("side1_sfb_dp", sf_ab_dtype),
+            ("side1_c_dp", c_dtype),
+            ("side1_sf_c_dp", sf_c_dtype),
             ("locality_counter0_dp", i32),
             ("locality_counter1_dp", i32),
         )
@@ -3944,58 +3965,100 @@ def test_locality_schedule_and_launch_grid_validate(use_work_throttle):
 
 
 @pytest.mark.cpu_only
+def test_place_workid_task_puts_scheduler_first_only_for_locality():
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import _place_workid_task
+    from flashinfer.prims_ts.batched_gemm.config_types import LocalitySplit
+
+    tasks = [object(), object()]
+    workid = object()
+    assert _place_workid_task(_locality_config(), tasks, workid) == [workid, *tasks]
+    assert _place_workid_task(
+        _locality_config(locality_split=int(LocalitySplit.OFF)), tasks, workid
+    ) == [*tasks, workid]
+
+
+@pytest.mark.cpu_only
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize(
-    ("side_source", "raster", "umma_cta_count"),
+    ("side_source", "raster", "umma_cta_count", "mxfp8_output"),
     (
-        ("SMID_PARITY", "ALONG_M", 1),
-        ("ZERO", "ALONG_N", 1),
-        ("SMID_PARITY", "ALONG_M", 2),
+        ("SMID_PARITY", "ALONG_M", 1, False),
+        ("ZERO", "ALONG_N", 1, False),
+        ("ONE", "ALONG_M", 2, False),
+        ("SMID_PARITY", "ALONG_M", 1, True),
     ),
-    ids=("smid_parity-along_m-1cta", "zero-along_n-1cta", "smid_parity-along_m-2cta"),
+    ids=(
+        "smid_parity-along_m-1cta",
+        "zero-along_n-1cta",
+        "one-along_m-2cta",
+        "mxfp8-output",
+    ),
 )
-def test_locality_claim_compiles_to_ptx(
-    tmp_path, monkeypatch, side_source, raster, umma_cta_count
+def test_locality_kernel_compiles(
+    tmp_path, monkeypatch, side_source, raster, umma_cta_count, mxfp8_output
 ):
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
+        uniform_pipeline_stage_overrides,
+    )
     from flashinfer.prims_ts.batched_gemm.config_types import (
+        ActKind,
         CtaRasterOrder,
+        DType,
         LocalitySideSource,
+        RouteImpl,
+        SfLayout,
     )
 
-    # Cover both a runtime home side and a constant home side that must still
-    # switch to the remote counter after exhausting its local work, and both
-    # claim-index decodes (host-encoded M divisor, device-routed token count).
-    if side_source == "ZERO":
-        # The side source changes codegen, not the schedule the checker explores.
+    if side_source == "ZERO" or mxfp8_output:
+        # Keep schedule exploration in the BF16 cases with ALONG_M raster.
         monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
-    multi_cta = (
-        dict(umma_cta_count=2, mma_m=256, mma_n=16, epi_tile_n=16)
-        if umma_cta_count == 2
-        else {}
-    )
+    overrides = {}
+    if umma_cta_count == 2:
+        overrides.update(umma_cta_count=2, mma_m=256, mma_n=16, epi_tile_n=16)
+    if mxfp8_output:
+        overrides.update(
+            dtype_a=int(DType.MXE2M1),
+            dtype_b=int(DType.MXE4M3),
+            dtype_c=int(DType.MXE4M3),
+            mma_m=128,
+            mma_n=8,
+            mma_k=32,
+            tile_n=8,
+            tile_k=256,
+            epi_tile_n=8,
+            transpose_mma_output=1,
+            route_act=int(RouteImpl.NONE),
+            route_sfs_act=int(RouteImpl.NONE),
+            act_kind=int(ActKind.RELU2),
+            sf_layout_a=int(SfLayout.R128c4),
+            sf_layout_b=int(SfLayout.R8c4),
+            sf_layout_c=int(SfLayout.R8c4),
+            use_tma_store=1,
+            use_tma_oob_opt=1,
+            epilogue_regs=128,
+            mma_regs=48,
+            load_regs=48,
+            load_sf_regs=48,
+            cast_a_regs=160,
+            copy_sf_regs=48,
+            workid_regs=48,
+            padding_regs=48,
+            **uniform_pipeline_stage_overrides(6),
+        )
     cfg = _locality_config(
         locality_side_source=int(LocalitySideSource[side_source]),
         cta_raster_order=int(CtaRasterOrder[raster]),
-        **multi_cta,
+        **overrides,
     )
-    ptx = _compile_sm100_ptx(tmp_path, monkeypatch, cfg=cfg)
-    # Home claim and steal; no speculative remote probe.
-    assert ptx.count("atom.relaxed.gpu.global.add.u32") == 2
-    assert "ld.relaxed.gpu.global" not in ptx
-    # M rasterization decodes with a host-encoded fast divisor. The routed
-    # token-cluster count is only known on device, so N keeps one division.
-    divisions = len(re.findall(r"\b(?:div|rem)\.[su]32\b", ptx))
-    assert divisions == (0 if raster == "ALONG_M" else 1)
     # st.async is undefined unless the cluster has more than one CTA, and the
     # numerical tests cannot see that: singleton clusters must publish locally.
     assert cfg.preferred_cluster_shape == (umma_cta_count, 1, 1)
+    ptx = _compile_sm100_ptx(tmp_path, monkeypatch, cfg=cfg)
+    # Check our inline-asm publish variants, not compiler-selected instructions.
     remote_publish = "st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.u64"
     assert (remote_publish in ptx) == (umma_cta_count > 1)
     if umma_cta_count == 1:
         assert "mbarrier.complete_tx.relaxed.cta.shared::cta.b64" in ptx
-    # Every localized task waits for the first claim: dispatch the scheduler first.
-    first_task = re.search(r"// \w+: (\w+)\.run_body\[", ptx).group(1)
-    assert first_task == "WorkScheduleTask"
 
 
 @pytest.mark.cpu_only

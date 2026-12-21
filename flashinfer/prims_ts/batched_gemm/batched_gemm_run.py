@@ -2051,6 +2051,7 @@ def _parse_overrides(args):
                 "domain": LocalitySideSource.DOMAIN,
                 "smid_parity": LocalitySideSource.SMID_PARITY,
                 "zero": LocalitySideSource.ZERO,
+                "one": LocalitySideSource.ONE,
             }[args.locality_side_source]
         ),
     }
@@ -6442,11 +6443,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--locality-side-source",
-        choices=("domain", "smid_parity", "zero"),
+        choices=("domain", "smid_parity", "zero", "one"),
         default="domain",
         help=(
             "Home side of each cluster: %%locality_domain_id (production), "
-            "SM-ID parity, or always side 0 (every side-1 tile is stolen)."
+            "SM-ID parity, always side 0 (every side-1 tile is stolen), "
+            "or always side 1 (every side-0 tile is stolen)."
         ),
     )
     parser.add_argument(

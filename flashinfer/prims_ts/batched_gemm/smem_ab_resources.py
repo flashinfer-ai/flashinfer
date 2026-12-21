@@ -49,12 +49,12 @@ from .mixed_cga_ts import (
     override_umma_atom_pipeline,
 )
 from .cache_policy import make_weight_l2_cache_hint
-from .config_types import LOCALITY_TILE_SIDE_MASK
 from .gmem_ab_resources import (
     nonnegative_div,
     nonnegative_gap_to_multiple,
     nonnegative_mod,
 )
+from .locality_side import select_locality_side
 from .smem_descriptor import build_tcgen05_smem_desc
 from cutlass.experimental import primitives as prims
 
@@ -207,8 +207,9 @@ class SmemAResource(MemoryResource):
         tma_a_desc = self.tma_a_desc
         if cutlass.const_expr(self.cfg.uses_locality_split):
             _, _, tile_side = stage_info.work_tile.tile_idx
-            if (tile_side & Int32(LOCALITY_TILE_SIDE_MASK)) != 0:
-                tma_a_desc = self.side1_tma_a_desc
+            tma_a_desc = select_locality_side(
+                tile_side, self.tma_a_desc, self.side1_tma_a_desc
+            )
         if prims.elect_sync():
             if cutlass.const_expr(self.cfg.uses_block_major_k_weight_a):
                 a_box_k = self.cfg.tile_k
@@ -433,8 +434,9 @@ class SmemBResource(MemoryResource):
         tma_b_desc = self.tma_b_desc
         if cutlass.const_expr(self.cfg.splits_activation_operands):
             _, _, tile_side = stage_info.work_tile.tile_idx
-            if (tile_side & Int32(LOCALITY_TILE_SIDE_MASK)) != 0:
-                tma_b_desc = self.side1_tma_b_desc
+            tma_b_desc = select_locality_side(
+                tile_side, self.tma_b_desc, self.side1_tma_b_desc
+            )
         if prims.elect_sync():
             if cutlass.const_expr(self.cfg.uses_block_major_k_weight_b):
                 b_box_k = self.cfg.tile_k

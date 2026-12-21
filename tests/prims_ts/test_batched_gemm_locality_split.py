@@ -186,26 +186,8 @@ def test_bf16_locality_split_activations_matches_reference(umma_cta_count):
     )
 
 
-@pytest.mark.timeout(600)
-@pytest.mark.parametrize(
-    "dtype_a,dtype_b,dtype_c,mma_k",
-    (
-        (DType.E2M1, DType.E2M1, DType.E2M1, 64),
-        (DType.MXE2M1, DType.MXE4M3, DType.MXE4M3, 32),
-    ),
-    ids=("fp4_output", "mxfp8_output"),
-)
-def test_mxfp4_locality_side1_scale_and_quantized_output(
-    dtype_a, dtype_b, dtype_c, mma_k
-):
-    """Side 1 uses doubled SFA and separate C/SF-C, so RELU2 yields 4x side 0.
-
-    Non-gated quantized outputs require RELU2 or SILU, which rules out the
-    negated-weight check used for linear outputs.
-    """
-    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import reference_check
-
-    assert reference_check(
+def _mxfp4_locality_kwargs(dtype_a, dtype_b, dtype_c, mma_k):
+    return dict(
         num_experts=2,
         num_tokens=129,
         top_k=1,
@@ -248,6 +230,76 @@ def test_mxfp4_locality_side1_scale_and_quantized_output(
         locality_split=int(LocalitySplit.WEIGHTS_OUTPUT),
         locality_side_source=int(LocalitySideSource.SMID_PARITY),
         **uniform_pipeline_stage_overrides(6),
+    )
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize(
+    "dtype_a,dtype_b,dtype_c,mma_k",
+    (
+        (DType.E2M1, DType.E2M1, DType.E2M1, 64),
+        (DType.MXE2M1, DType.MXE4M3, DType.MXE4M3, 32),
+    ),
+    ids=("fp4_output", "mxfp8_output"),
+)
+def test_mxfp4_locality_side1_scale_and_quantized_output(
+    dtype_a, dtype_b, dtype_c, mma_k
+):
+    """Side 1 uses doubled SFA and separate C/SF-C, so RELU2 yields 4x side 0.
+
+    Non-gated quantized outputs require RELU2 or SILU, which rules out the
+    negated-weight check used for linear outputs.
+    """
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import reference_check
+
+    assert reference_check(**_mxfp4_locality_kwargs(dtype_a, dtype_b, dtype_c, mma_k))
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize(
+    "kwargs",
+    (
+        pytest.param(
+            _bf16_persistent_kwargs(
+                "uniform", locality_split=int(LocalitySplit.WEIGHTS_OUTPUT)
+            ),
+            id="bf16-1cta",
+        ),
+        pytest.param(
+            _bf16_persistent_kwargs(
+                "uniform",
+                locality_split=int(LocalitySplit.WEIGHTS_OUTPUT),
+                umma_cta_count=2,
+                mma_m=256,
+            ),
+            id="bf16-2cta",
+        ),
+        pytest.param(
+            _bf16_persistent_kwargs(
+                "uniform",
+                locality_split=int(LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT),
+                route_act=0,
+            ),
+            id="bf16-split-activations",
+        ),
+        pytest.param(
+            _mxfp4_locality_kwargs(DType.MXE2M1, DType.MXE4M3, DType.MXE4M3, 32),
+            id="mxfp8-output",
+        ),
+    ),
+)
+def test_locality_home_side1_steals_side0(kwargs):
+    """One cluster exhausts side 1, then must load and store using side 0."""
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_run import reference_check
+
+    assert reference_check(
+        **dict(
+            kwargs,
+            locality_side_source=int(LocalitySideSource.ONE),
+            num_persistent_clusters=1,
+            repeat_launches=2,
+            output_guard_elements=256,
+        )
     )
 
 
