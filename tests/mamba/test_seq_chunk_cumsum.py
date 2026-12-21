@@ -5,6 +5,7 @@ The kernel replaces the Python-side computation in _SSDKernel.run()
 ranges for varlen parallelization.
 """
 
+import pytest
 import torch
 
 
@@ -224,3 +225,151 @@ class TestSeqChunkCumsum:
             seq_idx, chunk_indices, chunk_offsets, self.CHUNK_SIZE, num_seqs
         )
         torch.testing.assert_close(out, ref)
+
+    @pytest.mark.parametrize("num_seqs", [1024, 2048])
+    def test_multi_block_exact_tile_state_size(self, num_seqs):
+        """Multi-block path succeeds with the exact tile_state_size(num_seqs) bytes."""
+        from flashinfer.mamba.ssd_combined import (
+            SSDCombined,
+            _get_seq_chunk_cumsum_module,
+        )
+
+        seq_idx, chunk_indices, chunk_offsets = _make_equal_seqs(
+            num_seqs, 1, self.CHUNK_SIZE
+        )
+        ref = seq_chunk_cumsum_reference(
+            seq_idx, chunk_indices, chunk_offsets, self.CHUNK_SIZE, num_seqs
+        )
+        req_bytes = SSDCombined.tile_state_size(num_seqs)
+        assert req_bytes > 0
+        output = torch.zeros(num_seqs + 1, dtype=torch.int32, device="cuda")
+        tile_state = torch.empty(req_bytes, dtype=torch.uint8, device="cuda")
+        _get_seq_chunk_cumsum_module().seq_chunk_cumsum(
+            seq_idx,
+            chunk_indices,
+            chunk_offsets,
+            output,
+            tile_state,
+            self.CHUNK_SIZE,
+            len(chunk_indices),
+            num_seqs,
+        )
+        torch.testing.assert_close(output, ref)
+
+    @pytest.mark.parametrize("num_seqs", [1024, 2048])
+    def test_multi_block_undersized_tile_state_rejected(self, num_seqs):
+        """Undersized tile_state fails fast on host without corrupting CUDA state."""
+        from flashinfer.mamba.ssd_combined import (
+            SSDCombined,
+            _get_seq_chunk_cumsum_module,
+        )
+
+        seq_idx, chunk_indices, chunk_offsets = _make_equal_seqs(
+            num_seqs, 1, self.CHUNK_SIZE
+        )
+        ref = seq_chunk_cumsum_reference(
+            seq_idx, chunk_indices, chunk_offsets, self.CHUNK_SIZE, num_seqs
+        )
+        req_bytes = SSDCombined.tile_state_size(num_seqs)
+        assert req_bytes > 0
+        module = _get_seq_chunk_cumsum_module()
+        output = torch.zeros(num_seqs + 1, dtype=torch.int32, device="cuda")
+
+        bad_sizes = list(dict.fromkeys([0, min(256, req_bytes - 1), req_bytes - 1]))
+        for provided_bytes in bad_sizes:
+            tile_state = torch.empty(provided_bytes, dtype=torch.uint8, device="cuda")
+            with pytest.raises(RuntimeError, match="tile_state buffer too small"):
+                module.seq_chunk_cumsum(
+                    seq_idx,
+                    chunk_indices,
+                    chunk_offsets,
+                    output,
+                    tile_state,
+                    self.CHUNK_SIZE,
+                    len(chunk_indices),
+                    num_seqs,
+                )
+
+        # Verify CUDA state remains clean for a subsequent valid call.
+        valid_tile_state = torch.empty(req_bytes, dtype=torch.uint8, device="cuda")
+        module.seq_chunk_cumsum(
+            seq_idx,
+            chunk_indices,
+            chunk_offsets,
+            output,
+            valid_tile_state,
+            self.CHUNK_SIZE,
+            len(chunk_indices),
+            num_seqs,
+        )
+        torch.testing.assert_close(output, ref)
+
+    def test_single_block_zero_byte_tile_state(self):
+        """Single-block path (num_seqs <= 1023) accepts a 0-byte uint8 tile_state."""
+        from flashinfer.mamba.ssd_combined import (
+            SSDCombined,
+            _get_seq_chunk_cumsum_module,
+        )
+
+        num_seqs = 1023
+        assert SSDCombined.tile_state_size(num_seqs) == 0
+        seq_idx, chunk_indices, chunk_offsets = _make_equal_seqs(
+            num_seqs, 1, self.CHUNK_SIZE
+        )
+        ref = seq_chunk_cumsum_reference(
+            seq_idx, chunk_indices, chunk_offsets, self.CHUNK_SIZE, num_seqs
+        )
+        output = torch.zeros(num_seqs + 1, dtype=torch.int32, device="cuda")
+        tile_state = torch.empty(0, dtype=torch.uint8, device="cuda")
+        _get_seq_chunk_cumsum_module().seq_chunk_cumsum(
+            seq_idx,
+            chunk_indices,
+            chunk_offsets,
+            output,
+            tile_state,
+            self.CHUNK_SIZE,
+            len(chunk_indices),
+            num_seqs,
+        )
+        torch.testing.assert_close(output, ref)
+
+    def test_invalid_tile_state_dtype_and_rank(self):
+        """tile_state must be a 1D uint8 CUDA tensor."""
+        from flashinfer.mamba.ssd_combined import (
+            SSDCombined,
+            _get_seq_chunk_cumsum_module,
+        )
+
+        num_seqs = 2048
+        req_bytes = SSDCombined.tile_state_size(num_seqs)
+        seq_idx, chunk_indices, chunk_offsets = _make_equal_seqs(
+            num_seqs, 1, self.CHUNK_SIZE
+        )
+        output = torch.zeros(num_seqs + 1, dtype=torch.int32, device="cuda")
+        module = _get_seq_chunk_cumsum_module()
+
+        wrong_dtype = torch.empty(req_bytes, dtype=torch.int32, device="cuda")
+        with pytest.raises(RuntimeError):
+            module.seq_chunk_cumsum(
+                seq_idx,
+                chunk_indices,
+                chunk_offsets,
+                output,
+                wrong_dtype,
+                self.CHUNK_SIZE,
+                len(chunk_indices),
+                num_seqs,
+            )
+
+        wrong_rank = torch.empty((1, req_bytes), dtype=torch.uint8, device="cuda")
+        with pytest.raises(RuntimeError):
+            module.seq_chunk_cumsum(
+                seq_idx,
+                chunk_indices,
+                chunk_offsets,
+                output,
+                wrong_rank,
+                self.CHUNK_SIZE,
+                len(chunk_indices),
+                num_seqs,
+            )
