@@ -20,7 +20,7 @@ import torch.nn.functional as F
 
 import flashinfer
 from flashinfer.gemm import fp8_blockscale_gemm_sm90
-from flashinfer.testing.utils import per_token_cast_to_fp8
+from flashinfer.testing.utils import per_block_cast_to_fp8, per_token_cast_to_fp8
 from flashinfer.utils import (
     get_compute_capability,
     has_flashinfer_jit_cache,
@@ -400,6 +400,56 @@ def test_fp8_blockscale_gemm_error_handling():
     weight = torch.randn(n, k, device=device, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="FP8 input.*BF16 weight.*not supported"):
         fp8_blockscale_gemm_sm90(input_fp8, weight, input_scale, None)
+
+    input = torch.randn(m, k, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(n, k, device=device, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="bfloat16"):
+        fp8_blockscale_gemm_sm90(input, weight, out_dtype=torch.float16)
+    out_fp16 = torch.empty(m, n, device=device, dtype=torch.float16)
+    with pytest.raises(ValueError, match="bfloat16"):
+        fp8_blockscale_gemm_sm90(input, weight, out=out_fp16)
+
+    # Non-contiguous weight_scale must be rejected by backend="specialized" with layout refusal.
+    w_fp8 = torch.zeros(n, k, device=device, dtype=torch.float8_e4m3fn)
+    ws_noncontig = torch.ones(k // 128, n // 128, device=device, dtype=torch.float32).T
+    assert not ws_noncontig.is_contiguous()
+    with pytest.raises(NotImplementedError, match="layout"):
+        fp8_blockscale_gemm_sm90(
+            input, w_fp8, None, ws_noncontig, backend="specialized"
+        )
+
+
+def test_fp8_blockscale_gemm_w8a8_unpadded_m_scale():
+    """W8A8 handles unpadded contiguous (K // 128, M) input_scale when M % 4 != 0."""
+    compute_capability = get_compute_capability(torch.device("cuda"))
+    if compute_capability[0] < 9 or not is_sm90a_supported(torch.device("cuda")):
+        pytest.skip("FP8 block-scale GEMM requires SM90a (Hopper) support")
+
+    device = "cuda"
+    m, n, k = 7, 256, 512
+    torch.manual_seed(42)
+
+    input_bf16 = torch.randn(m, k, dtype=torch.bfloat16, device=device)
+    weight_bf16 = torch.randn(n, k, dtype=torch.bfloat16, device=device) / (k**0.5)
+    input_fp8, input_scale_k = per_token_cast_to_fp8(input_bf16)
+    weight_fp8, weight_scale = per_block_cast_to_fp8(weight_bf16)
+
+    input_scale_unpadded = input_scale_k.T.contiguous()
+    assert input_scale_unpadded.shape == (k // 128, m)
+    output = fp8_blockscale_gemm_sm90(
+        input_fp8, weight_fp8, input_scale_unpadded, weight_scale
+    )
+
+    input_dequant = (
+        input_fp8.float().view(m, k // 128, 128) * input_scale_k.unsqueeze(-1)
+    ).view(m, k)
+    weight_scale_expanded = weight_scale.repeat_interleave(128, dim=0)[
+        :n
+    ].repeat_interleave(128, dim=1)[:, :k]
+    weight_dequant = weight_fp8.float() * weight_scale_expanded
+    reference = (input_dequant @ weight_dequant.T).to(torch.bfloat16)
+
+    torch.testing.assert_close(output, reference, atol=1e-2, rtol=1e-2)
 
 
 def test_fp8_blockscale_gemm_output_buffer():

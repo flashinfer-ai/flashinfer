@@ -1988,8 +1988,13 @@ def _fp8_blockscale_gemm_sm90_reference(
     a = input.to(torch.float32)
     w = weight.to(torch.float32)
     if input_scale is not None:
-        # input_scale: [M, K//128] — broadcast to [M, K].
-        a_scale = input_scale.to(torch.float32).repeat_interleave(128, dim=-1)
+        # input_scale: [K//128, M] (or [K//128, align4(M)]) MN-major — broadcast to [M, K].
+        a_scale = (
+            input_scale[:, : a.shape[0]]
+            .transpose(0, 1)
+            .to(torch.float32)
+            .repeat_interleave(128, dim=-1)
+        )
         a = a * a_scale[..., : a.shape[-1]]
     if weight_scale is not None:
         # weight_scale: [N//128, K//128] — broadcast.
@@ -2031,7 +2036,7 @@ def _fp8_blockscale_gemm_sm90_init(
     return {
         "input": inp,
         "weight": weight,
-        "input_scale": input_scale,
+        "input_scale": input_scale.transpose(0, 1).contiguous(),
         "weight_scale": weight_scale,
     }
 
@@ -2055,7 +2060,7 @@ fp8_blockscale_gemm_sm90_trace = TraceTemplate(
         "input": Tensor(["M", "K"]),
         "weight": Tensor(["N", "K"]),
         "input_scale": Tensor(
-            ["M", "K_div_128"],
+            ["K_div_128", "M"],
             dtype="float32",
             optional=True,
         ),
@@ -2162,10 +2167,10 @@ def _gemm_fp8_nt_groupwise_init(
         "b": b,
         "a_scale": a_scale,
         "b_scale": b_scale,
-        "scale_major_mode": None,
+        "scale_major_mode": "K",
         "scale_granularity_mnk": (1, 128, 128),
         "out_dtype": torch.bfloat16,
-        "backend": "trtllm",
+        "backend": "auto",
     }
 
 
@@ -2174,7 +2179,7 @@ gemm_fp8_nt_groupwise_trace = TraceTemplate(
     name_prefix="gemm_fp8_nt_groupwise",
     description=(
         "FP8 group-wise GEMM C = A @ B.T with per-block scales. Backends: "
-        "``cutlass`` (SM100/SM120) and ``trtllm`` (SM90+/SM100). Block "
+        "``cutlass`` (SM100/SM120), ``trtllm`` (SM100), and ``deepgemm`` (SM90). Block "
         "granularity defaults to (1, 128, 128). Template captures the "
         "trtllm canonical layout: ``a_scale=[M, K//bk]``, "
         "``b_scale=[N//bk, K//bk]`` (note: this is the transposed form "
