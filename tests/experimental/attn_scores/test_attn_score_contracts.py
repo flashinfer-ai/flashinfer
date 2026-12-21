@@ -904,6 +904,65 @@ def test_tuner_inventories_every_packaged_offer(tmp_path, serving_table):
     assert expected <= witnessed and len(witnessed) > len(expected)
 
 
+@gpu
+def test_uniform_weight_math_contract():
+    from flashinfer import FP8MQATopKWrapper, FP8PagedMQATopKWrapper
+    from flashinfer.experimental.attn_scores.kernels.selective_topk.api import (
+        ThrowawayTopK,
+    )
+    from tests.experimental.attn_scores.attn_score_reference import prefill_case
+
+    case = prefill_case(128, 2048, 4)
+    paged = decode_case([2048], 1, 4, page_size=64, max_keys=2048)
+    options = dict(
+        num_heads=4,
+        max_context_length=2048,
+        max_batch_size=1,
+        device="cuda",
+        uniform_query_weight=True,
+        math_mode="relu_fast",
+        top_k=512,
+    )
+    pre = FP8MQATopKWrapper(backend="primsts", max_chunk_size=case.rows, **options)
+    pre.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
+    dec = FP8PagedMQATopKWrapper(page_size=64, max_chunk_size=1, **options)
+    dec.plan(paged.seq_lens, paged.block_table, next_n=1)
+    ends = case.visible(2048).int().cuda()
+    starts = torch.zeros_like(ends)
+
+    def cutedsl(w, mode="relu_fast"):
+        # CuTeDSL validates the scalar before rejecting scalar-mode execution.
+        ThrowawayTopK(
+            case.q,
+            case.keys,
+            w,
+            starts,
+            ends,
+            k_scale=case.key_scales,
+            backend="cutedsl",
+            math_mode=mode,
+            uniform_query_weight=True,
+            top_k=512,
+        )
+
+    for w in (2**-149, -(2**-149), 2**-126, -(2**-126), float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="finite|2\\*\\*-125"):
+            cutedsl(w)
+        with pytest.raises(ValueError, match="finite|2\\*\\*-125"):
+            pre.run(case.q, w, case.keys, k_scale=case.key_scales)
+        with pytest.raises(ValueError, match="finite|2\\*\\*-125"):
+            dec.run(paged.q, w, paged.pool)
+    with pytest.raises(ValueError, match="requires PrimsTS"):
+        cutedsl(2**-149, "relu_strict")
+    for w in (0.0, 2**-125, -(2**-125)):
+        with pytest.raises(ValueError, match="requires PrimsTS"):
+            cutedsl(w)
+        pre.run(case.q, w, case.keys, k_scale=case.key_scales)
+        assert pre.error.item() == pre.repair_error.item() == 0
+        paged.weights.fill_(w)
+        check_decode(dec.run(paged.q, w, paged.pool), paged, 512)
+
+
 def test_bench_checks_interleaved_candidate_records():
     from flashinfer.experimental.attn_scores.prims_ts import (
         attn_score_prefill_binding as binding,

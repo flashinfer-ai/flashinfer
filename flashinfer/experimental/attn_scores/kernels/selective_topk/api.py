@@ -26,8 +26,10 @@ DTYPES = {
 }
 
 
-def _prefill_weights(q, weights, uniform_query_weight):
-    weights = validate_uniform_query_weight(weights, uniform_query_weight=uniform_query_weight)
+def _prefill_weights(q, weights, uniform_query_weight, math_mode):
+    weights = validate_uniform_query_weight(
+        weights, uniform_query_weight=uniform_query_weight, math_mode=math_mode
+    )
     if uniform_query_weight:
         return weights, torch.float32
     if weights is None or weights.shape != q.shape[:2] or weights.dtype not in (
@@ -130,7 +132,7 @@ class ThrowawayTopK:
                 max_keys = 2**31 - 1
         if q.shape[0] == 0 or not 0 < k.shape[0] <= max_keys:
             raise ValueError(f"requires nonempty Q and 1..{max_keys} K entries")
-        weights, weights_dtype = _prefill_weights(q, weights, uniform_query_weight)
+        weights, weights_dtype = _prefill_weights(q, weights, uniform_query_weight, math_mode)
         from ..._selective_math_policy import resolve_prefill_backend
 
         backend = resolve_prefill_backend(

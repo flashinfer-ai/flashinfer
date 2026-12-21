@@ -1260,7 +1260,9 @@ class DecodeSelectiveWorkspace:
         if arch is None:
             raise ValueError("backend='primsts' requires an SM10x device")
         if uniform_query_weight:
-            weights = validate_uniform_query_weight(weights, uniform_query_weight=True)
+            weights = validate_uniform_query_weight(
+                weights, uniform_query_weight=True, math_mode=math_mode
+            )
             inputs = replace(inputs, weights=weights)
         elif not isinstance(weights, torch.Tensor):
             raise ValueError("weights must be a tensor when uniform_query_weight=False")

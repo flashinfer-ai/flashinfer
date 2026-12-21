@@ -207,7 +207,7 @@ class ThrowawayTopK:
                 max_keys = 2**31 - 1
         if m == 0 or not 0 < n <= max_keys:
             raise ValueError(f"requires nonempty Q and 1..{max_keys} keys")
-        weights, weights_dtype = _prefill_weights(q, weights, uniform_query_weight)
+        weights, weights_dtype = _prefill_weights(q, weights, uniform_query_weight, math_mode)
         self._uniform_query_weight = weights if uniform_query_weight else None
         from ...._selective_math_policy import resolve_prefill_backend
 

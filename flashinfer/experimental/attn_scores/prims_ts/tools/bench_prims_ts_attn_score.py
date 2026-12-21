@@ -1720,7 +1720,9 @@ def _uniform_query_weight_arg(args):
         raise ValueError(
             "--uniform-query-weight requires --head-weights uniform or constant"
         )
-    return validate_uniform_query_weight(value, uniform_query_weight=True)
+    return validate_uniform_query_weight(
+        value, uniform_query_weight=True, math_mode=args.math_mode
+    )
 
 
 def _uniform_weight_value(args):

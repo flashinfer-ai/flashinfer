@@ -358,7 +358,9 @@ class PagedSelectiveTopK:
         ) != (batch, next_n, self.num_heads, 128):
             raise ValueError("q must be contiguous FP8 [B,next_n,H,128]")
         weights = validate_uniform_query_weight(
-            weights, uniform_query_weight=self.uniform_query_weight
+            weights,
+            uniform_query_weight=self.uniform_query_weight,
+            math_mode=self.math_mode,
         )
         if not self.uniform_query_weight and (
             not _is_contiguous_tensor(weights, self.device, torch.float32)

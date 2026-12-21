@@ -83,7 +83,7 @@ def resolve_uniform_query_weight(
     return bool(uniform_query_weight)
 
 
-def validate_uniform_query_weight(weight, *, uniform_query_weight: bool):
+def validate_uniform_query_weight(weight, *, uniform_query_weight: bool, math_mode):
     """Validate a runtime scalar uniform head weight for uniform_query_weight."""
     if not uniform_query_weight:
         if isinstance(weight, (int, float)):
@@ -100,4 +100,7 @@ def validate_uniform_query_weight(weight, *, uniform_query_weight: bool):
     fp32_max = float.fromhex("0x1.fffffep127")
     if not -fp32_max <= weight <= fp32_max:
         raise ValueError("uniform query weight must be finite and fit in FP32")
+    # Fast ReLU halves the weight before applying it to x + abs(x).
+    if math_mode == "relu_fast" and 0 < abs(weight) < 2**-125:
+        raise ValueError("relu_fast requires zero or a weight of magnitude >= 2**-125")
     return float(weight)

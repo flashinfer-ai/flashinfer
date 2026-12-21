@@ -1246,7 +1246,9 @@ class _CapacitySelectiveTopKPlan:
         candidate_blocks=None,
     ):
         weights = validate_uniform_query_weight(
-            weights, uniform_query_weight=self._uniform_query_weight
+            weights,
+            uniform_query_weight=self._uniform_query_weight,
+            math_mode=self.math_mode,
         )
         uniform_weight = None
         if self._uniform_query_weight:
