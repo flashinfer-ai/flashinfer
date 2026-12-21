@@ -202,7 +202,7 @@ def test_prepare_from_bf16_matches_mxfp4_quant_then_prepare_quantized(monkeypatc
         assert cpu[key].is_cuda and torch.equal(cpu[key], checkpoint[key]), key
 
 
-def test_prepare_weights_from_mixed_devices():
+def test_prepare_quantized_weights_from_mixed_devices():
     """An explicit pack device allows checkpoint codes and scales to come from different devices."""
     g = torch.Generator().manual_seed(7)
     config = BatchInvariantW4A16Config
@@ -211,13 +211,76 @@ def test_prepare_weights_from_mixed_devices():
     packed = config.prepare_quantized_weights(w1, s1, w2, s2)
     mixed = config.prepare_quantized_weights(w1, s1.cpu(), w2, s2.cpu(), device="cuda")
     assert mixed["w2"].data_ptr() == w2.data_ptr()
-    fc1 = decode_mxfp4(w1, s1)
-    fc2 = decode_mxfp4(w2, s2)
-    quantized = config.prepare_weights(fc1, fc2)
-    split = config.prepare_weights(fc1, fc2.cpu())
     for key in ("w1i", "s1t", "w2", "s2t"):
         assert torch.equal(mixed[key], packed[key]), key
-        assert torch.equal(split[key], quantized[key]), key
+
+
+@pytest.mark.parametrize(
+    "d1,d2,gate_first",
+    [
+        ("cpu", "cuda", False),
+        ("cuda", "cpu", False),
+        ("cuda", "cuda", True),
+        ("cpu", "cuda", True),
+    ],
+)
+def test_floating_weight_staging_is_bounded(d1, d2, gate_first):
+    """Transfers and FC1 reordering must not stage a full floating tensor on CUDA."""
+    prepare = BatchInvariantW4A16Config.prepare_weights
+    E, H, I = 32, 512, 512
+    g = torch.Generator().manual_seed(7)
+    fc1 = torch.randn(E, 2 * I, H, generator=g, dtype=torch.bfloat16)
+    fc2 = torch.randn(E, H, I, generator=g, dtype=torch.bfloat16)
+    expected = prepare(fc1, fc2)  # Also warm up the cuDNN quantizer.
+    w1 = (fc1.roll(I, 1) if gate_first else fc1).to(d1)
+    w2 = fc2.to(d2)
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    actual = prepare(w1, w2, gate_first=gate_first)
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated() - base
+    keys = ("w1i", "s1t", "w2", "s2t")
+    packed = sum(actual[key].nbytes for key in keys)
+    # Allow several per-expert temporaries, but no second packed model or
+    # whole-device copy of either source tensor.
+    assert peak - packed < min(packed, fc1.nbytes, fc2.nbytes)
+    for key in keys:
+        assert torch.equal(actual[key], expected[key]), key
+
+
+@pytest.mark.parametrize("E", [1, 3])
+def test_gate_first_streams_cpu_rows(monkeypatch, E):
+    """CUDA peak statistics cannot detect a full copy of FC1 on the host."""
+    from flashinfer.fused_moe.batch_invariant import weight_layout
+
+    swap = weight_layout.swap_fc1_halves
+
+    def swap_one(rows):
+        assert rows.shape[0] == 1
+        return swap(rows)
+
+    monkeypatch.setattr(weight_layout, "swap_fc1_halves", swap_one)
+    prepare = BatchInvariantW4A16Config.prepare_weights
+    g = torch.Generator().manual_seed(15)
+    w1 = torch.randn(E, 256, 128, generator=g)
+    w2 = torch.randn(E, 128, 128, generator=g)
+    expected = prepare(w1, w2, activation=SITU_KIMI)
+    actual = prepare(w1.roll(128, 1), w2, gate_first=True, activation=SITU_KIMI)
+    for key in ("w1i", "s1t", "w2", "s2t"):
+        assert torch.equal(actual[key], expected[key]), key
+    for key in ("gated", "act", "params"):
+        assert actual[key] == expected[key]
+
+
+@pytest.mark.parametrize("e1,e2", [(0, 0), (1, 2), (2, 1), (1025, 1025)])
+def test_gate_first_validates_expert_counts_before_slicing(e1, e2):
+    with pytest.raises(ValueError, match="experts"):
+        BatchInvariantW4A16Config.prepare_weights(
+            torch.empty(1, 256, 128).expand(e1, -1, -1),
+            torch.empty(1, 128, 128).expand(e2, -1, -1),
+            gate_first=True,
+        )
 
 
 def test_gate_first_and_reusable_checkpoints_match_cudnn_packing():

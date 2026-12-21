@@ -131,13 +131,13 @@ def test_receipt_names_the_bf16_class_and_the_decode():
         bi.fingerprint("fused_moe_w4a16", **kimi, arch="sm_100")
 
 
-@pytest.mark.parametrize("frontend", ["missing", "no_w4a16", "no_weight_view"])
-def test_w4a16_requires_cudnn_moe_at_preparation(monkeypatch, frontend):
-    """A missing or incompatible cuDNN Frontend must not select a fallback."""
+@pytest.fixture(params=["missing", "no_w4a16", "no_weight_view"])
+def unavailable_frontend(monkeypatch, request):
     from flashinfer.batch_invariant.support import LazyNames
     from flashinfer.fused_moe.batch_invariant import runner_w4a16
 
     # Repeat first use even if a previous test already loaded the real frontend.
+    frontend = request.param
     monkeypatch.setattr(runner_w4a16, "_cudnn", LazyNames(runner_w4a16._load_cudnn))
     cudnn = ops = api = None
     if frontend != "missing":
@@ -154,6 +154,10 @@ def test_w4a16_requires_cudnn_moe_at_preparation(monkeypatch, frontend):
     monkeypatch.setitem(sys.modules, "cudnn", cudnn)
     monkeypatch.setitem(sys.modules, "cudnn.ops", ops)
     monkeypatch.setitem(sys.modules, "cudnn.moe.batch_invariant.api_w4a16", api)
+
+
+def test_w4a16_requires_cudnn_moe_at_preparation(unavailable_frontend):
+    """A missing or incompatible cuDNN Frontend must not select a fallback."""
     # Configuration and numerical receipts remain available without the runtime.
     assert BatchInvariantW4A16Config.supported(100)
     assert bi.fingerprint("fused_moe_w4a16", H=128, I=128, top_k=1, num_experts=1)
@@ -170,3 +174,45 @@ def test_w4a16_requires_cudnn_moe_at_preparation(monkeypatch, frontend):
             torch.zeros(1, 256, 128, dtype=torch.bfloat16),
             torch.zeros(1, 128, 128, dtype=torch.bfloat16),
         )
+
+
+def test_layer_filters_unavailable_w4a16_before_packing(
+    monkeypatch, unavailable_frontend
+):
+    """A restored checkpoint can reach MoELayer without calling prepare_weights."""
+    from flashinfer import utils
+    from flashinfer.fused_moe import (
+        BackendOptions,
+        ExecutionConfig,
+        ExpertConfig,
+        MoEConfig,
+        MoELayer,
+        QuantConfig,
+        RoutingConfig,
+        TrtllmFp4Config,
+        layer,
+    )
+    from flashinfer.fused_moe.api import QuantFormat
+    from flashinfer.fused_moe.batch_invariant import runner
+    from flashinfer.fused_moe.runners import TrtllmFp4RoutedRunner
+
+    monkeypatch.setattr(layer, "get_compute_capability", lambda dev: (10, 0))
+    monkeypatch.setattr(utils, "get_compute_capability", lambda dev: (10, 0))
+    monkeypatch.setattr(runner, "check_device", lambda *args: None)
+    monkeypatch.setattr(TrtllmFp4RoutedRunner, "_build", lambda self: None)
+
+    def build(*candidates):
+        cfg = MoEConfig(
+            routing=RoutingConfig(num_experts=8, top_k=2),
+            experts=ExpertConfig(intermediate_size=128),
+            quant=QuantConfig(weight=QuantFormat.MXFP4),
+            backend=BackendOptions(candidates),
+            execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=128),
+        )
+        return MoELayer(cfg, device=torch.device("cuda:0"))
+
+    with pytest.raises(layer.NoEligibleBackend, match="mxfp4_bf16"):
+        build(BatchInvariantW4A16Config())
+    mixed = build(BatchInvariantW4A16Config(), TrtllmFp4Config())
+    assert [type(r) for r in mixed.runners] == [TrtllmFp4RoutedRunner]
+    assert mixed._tuning_runner_ids == [1]

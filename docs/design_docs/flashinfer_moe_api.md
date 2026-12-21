@@ -1012,19 +1012,38 @@ All these paths produce the same `batch_invariant_w4a16` weight view. `MoELayer`
 `cudnn.ops.moe_forward` with `batch_invariant=True`. Supplying `act.output` adds a copy of the finalized
 result into that buffer. The architecture-independent `fingerprint("fused_moe_w4a16", ...)` is unchanged.
 
-For floating weights, keep both tensors on the CPU to transfer and quantize one expert at a time.
-If they start on different devices, FlashInfer first moves both to the target. Packed CPU checkpoints
-stay on the CPU by default. Pass `device` to pack codes and scales from different devices together.
+Floating weights can start on the CPU, on CUDA or on different devices. cuDNN streams canonical
+same-device inputs one expert at a time. For mixed devices or gate-first FC1, FlashInfer also stages
+one expert at a time and copies its packed tensors into the final view. Packed CPU checkpoints stay
+on the CPU by default. Pass `device` to pack codes and scales from different devices together.
 
 Both `H` and `I` must be multiples of 128. For floating weights, quantization also limits each width to 65,536.
 Preparation can reuse contiguous packed FC2 codes and ungated FC1 codes. All four prepared tensors must be
 contiguous, 16-byte aligned and on the same device. These rules also apply when replacing a tensor in a
 weight view. For gated activations, supply `w1` in FlashInfer's canonical order
-(up rows followed by gate rows) or pass `gate_first=True` for gate rows first. For floating inputs this
-requires a temporary copy of FC1. The prepared weights use 4.25 bits per element. Both GEMMs decode the packed values in the
+(up rows followed by gate rows) or pass `gate_first=True` for gate rows first. The bf16 `hidden_states_q`
+must start at a 16-byte aligned address. Use `.clone()` for a misaligned contiguous slice.
+The prepared weights use 4.25 bits per element. Both GEMMs decode the packed values in the
 kernel. The result matches `BatchInvariantBf16Config` on the decoded weights bit for bit across routing modes
 and typed activations. Decoding `e2m1 * 2^(s - 127)` to bf16 is exact for scale bytes up to 252. At bytes 253
 and 254, products of magnitude `2^128` or greater overflow to ±inf. The NaN scale byte 255 lies outside the class.
+
+**Migrating direct W4A16 imports.** The module `flashinfer.fused_moe.batch_invariant.api_w4a16` has
+been removed. Imports from it will fail even with cuDNN Frontend 1.36.0 installed.
+
+- Replace `MoEWeightsW4A16` with `BatchInvariantW4A16Config.prepare_weights` or
+  `prepare_quantized_weights`. On a `MoEWeightPack` instance, call
+  `weights.prepare_for("batch_invariant_w4a16", view)` with the result or a saved `.view()` dictionary.
+- Replace `fused_moe_w4a16` with `MoELayer`. Pass the precomputed ids and weights via `MoEActivationPack`.
+  Use `RoutingInputMode.UnpackedPrecomputed` for the old default and `PackedPrecomputed` for `w_round=True`.
+  cuDNN chooses the plan and tiles. The layer does not expose `w4a16_record`, manual GEMM configurations
+  or the full set of internal buffers from `return_intermediates=True`.
+- For standalone `grouped_gemm_w4a16`, there is no drop-in packed operator. For a numerical reference,
+  use `decoded = decode_mxfp4(w4, sf)` from `flashinfer.fused_moe.batch_invariant.reference_w4a16` and call
+  `flashinfer.fused_moe.batch_invariant.api.grouped_gemm(a, decoded, counts, bf16_config)`.
+  Use `sf = scales_row_major(sft)` from the same reference module for K-tile-major scales. Preserve
+  the row order and activation chain. This path needs a BF16 configuration and memory for decoded weights.
+- Replace `CLASS` with `flashinfer.batch_invariant.class_name("fused_moe_w4a16")`.
 
 For the explicit SM100/SM103/SM107 low-token `frost_low_latency` backend, see the
 [usage, qualification and extension guide](../frost_low_latency_moe.md).

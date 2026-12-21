@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import operator
+from functools import partial
 from typing import Any, List
 
 import torch
@@ -13,6 +14,7 @@ from ...batch_invariant.support import LazyNames, unsupported
 from ...utils import _configure_cudnn_compiled_cache
 from ..api import QuantFormat, RoutingInputMode
 from .runner import BatchInvariantBf16Runner, _PackedInputs, _resolve_output_buffer
+from .spec import MAX_E
 from .spec_w4a16 import CLASS, K_ALIGN
 
 
@@ -45,32 +47,70 @@ def _load_cudnn():
 _cudnn = LazyNames(_load_cudnn)
 
 
-def prepare_w4a16(w1, w2, chain, device, *, block_scales=None):
+def _prepare_by_expert(prepare, w1, w2, device, gate_first):
+    """Normalize floating inputs without staging a second copy of the model."""
+    from .weight_layout import swap_fc1_halves
+
+    # cuDNN sees only one expert per call, so check the original counts here.
+    count = w1.shape[0]
+    if not 1 <= count <= MAX_E or w2.shape[0] != count:
+        raise ValueError(
+            f"W4A16 requires 1 to {MAX_E} matching experts, got {count} and {w2.shape[0]}"
+        )
+
+    def pack(i):
+        fc1, fc2 = w1[i : i + 1].detach(), w2[i : i + 1].detach()
+        if gate_first:
+            fc1 = swap_fc1_halves(fc1)
+        if fc1.device != fc2.device:
+            fc1, fc2 = fc1.to(device), fc2.to(device)
+        return prepare(fc1, fc2)
+
+    if count == 1:
+        return pack(0)
+
+    # Allocate the final view from the first result. Concatenating all results
+    # at the end would temporarily double the packed weight footprint.
+    keys = ("w1i", "s1t", "w2", "s2t")
+    for i in range(count):
+        src = pack(i).view()
+        if i == 0:
+            view = src.copy()
+            for key in keys:
+                view[key] = src[key].new_empty((count, *src[key].shape[1:]))
+        for key in keys:
+            view[key][i].copy_(src[key][0])
+        del src
+    return _cudnn.weights_type.from_view(view)
+
+
+def prepare_w4a16(w1, w2, chain, device, *, gate_first=False, block_scales=None):
     """Keep the existing weight view so callers can store or replace individual tensors."""
     from .api import _WeightView, keep_weights, kept_weights
 
-    ops = _cudnn.ops
     if device is None and block_scales is None:
         device = w1.device if w1.is_cuda else torch.device("cuda")
-    # cuDNN checks the source devices before packing. Leave same-device inputs
-    # in place so it can stream CPU-resident floating weights one expert at a time.
-    if device is not None and (
-        w1.device != w2.device or any(s.device != w1.device for s in block_scales or ())
-    ):
-        w1, w2 = w1.to(device=device), w2.to(device=device)
-        if block_scales is not None:
-            block_scales = tuple(s.to(device=device) for s in block_scales)
-    w = ops.moe_prepare_weights(
-        w1,
-        w2,
+    prepare = partial(
+        _cudnn.ops.moe_prepare_weights,
         recipe="mxfp4_bf16",
         batch_invariant=True,
         gated=chain.gated,
         activation=chain.act,
         activation_params=chain.params,
-        block_scales=block_scales,
         device=device,
     )
+    # cuDNN streams canonical floating inputs itself, but requires matching
+    # source devices and up-first FC1 rows.
+    swap = gate_first and chain.gated
+    if block_scales is None and (swap or w1.device != w2.device):
+        w = _prepare_by_expert(prepare, w1, w2, device, swap)
+    else:
+        if block_scales is not None and (
+            w1.device != w2.device or any(s.device != w1.device for s in block_scales)
+        ):
+            w1, w2 = w1.to(device=device), w2.to(device=device)
+            block_scales = tuple(s.to(device=device) for s in block_scales)
+        w = prepare(w1, w2, block_scales=block_scales)
     view = _WeightView(w.view())
     _, ticket = kept_weights(view, CLASS)
     keep_weights(view, ticket, CLASS, w, cache_operands=False)
@@ -87,6 +127,14 @@ class BatchInvariantW4A16Runner(BatchInvariantBf16Runner):
     ROW_RULE = "a positive multiple of 128 (whole 128-element decode stages of the MXFP4 weight)"
     TACTIC_TAG = "moe.w4a16-cudnn-v1"
     N_WEIGHT_TENSORS = 4
+
+    def _check_support_extra(self) -> None:
+        # Restored views can bypass prepare_weights. Reject this candidate
+        # before MoELayer starts packing inputs for the eligible runners.
+        try:
+            _ = _cudnn.ops
+        except ImportError as exc:
+            raise NotImplementedError(str(exc)) from exc
 
     def _act_tensors(self, act) -> List[torch.Tensor]:
         xs = super()._act_tensors(act)

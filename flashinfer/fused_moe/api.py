@@ -5212,9 +5212,8 @@ class BatchInvariantW4A16Config:
         """Quantize floating weights one expert at a time using the batch-invariant MXFP4 quantizer.
 
         The target defaults to ``w1``'s CUDA device or the current CUDA device for CPU inputs.
-        Keep both weights on the CPU to stream them one expert at a time. If the weights start
-        on different devices, FlashInfer moves them to the target before preparation.
-        With ``gate_first=True``, FlashInfer reorders FC1 into a temporary tensor on its source device.
+        When the weights start on different devices or gated FC1 stores gate rows first
+        (``gate_first=True``), FlashInfer transfers or reorders one expert at a time.
         """
         from .batch_invariant.runner_w4a16 import prepare_w4a16
         from .batch_invariant.spec import activation_of
@@ -5234,11 +5233,7 @@ class BatchInvariantW4A16Config:
                 raise ValueError(
                     f"BatchInvariantW4A16Config.prepare_weights: {name} {given} != {actual}"
                 )
-        if gate_first and chain.gated:
-            from .batch_invariant.weight_layout import swap_fc1_halves
-
-            w1 = swap_fc1_halves(w1.detach())
-        return prepare_w4a16(w1, w2, chain, device)
+        return prepare_w4a16(w1, w2, chain, device, gate_first=gate_first)
 
     @staticmethod
     def prepare_quantized_weights(
