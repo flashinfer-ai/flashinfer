@@ -405,7 +405,8 @@ def dsa_indexer_logits(
         ``backend="sm80"``: ``float8_e4m3fn [Tkv, 128]`` (or ``[Tkv, 1, 128]``);
         paged: ``uint8 [pages, block_size, 1, 132]`` where ``block_size`` is a power of two >= 16.
     w : Optional[torch.Tensor]
-        Head weights; must be ``None`` (``backend="sm90"`` has none).
+        Head weights. ``backend="sm90"``: must be ``None`` (no head weights).
+        ``backend="sm80"``: required float32 ``[T, 8]`` (ragged) or ``[B * next_n, 8]`` (paged).
     row_starts, row_ends : Optional[torch.Tensor]
         int32 ``[T]`` on the device: row ``r`` scores keys ``[row_starts[r],
         row_ends[r])`` of ``k`` (any windows, e.g. a request's causal prefix).
@@ -418,11 +419,17 @@ def dsa_indexer_logits(
         stay unwritten): pass the top-k's ``k`` when the top-k selects every
         key of such rows without reading them, as
         :func:`flashinfer.top_k_ragged_transform` does on SM90 for ``k == 512``.
+        Must be ``0`` on ``backend="sm80"``.
     out : Optional[torch.Tensor]
-        Caller-owned fp32 output: ragged ``[T, >= logits_width(max_row_keys)]``
-        with a unit column stride, a row pitch that is a multiple of 4 and a
-        16-byte aligned base; paged ``[B * next_n, >= block_table.shape[1] *
-        16]`` with a unit column stride.  Allocated when omitted.
+        Caller-owned fp32 output; must not overlap any input storage on ``backend="sm80"``.
+        Allocated when omitted.
+        ``backend="sm90"``: ragged ``[T, >= logits_width(max_row_keys)]`` with a unit column
+        stride, a row pitch that is a multiple of 4 and a 16-byte aligned base; paged
+        ``[B * next_n, >= block_table.shape[1] * 16]`` with a unit column stride.
+        ``backend="sm80"``: ragged ``[T, >= max_row_keys]`` with a unit column stride; paged
+        ``[B * next_n, W]`` with a unit column stride (pass ``W >= min(block_table.shape[1] *
+        block_size, max_context_len)`` to avoid truncating keys, or pass ``max_row_keys`` when
+        ``out`` is omitted).
     backend : str
         Required; ``"sm90"``: ``s[t, j] = sum_h relu(q[t, h] . k[j])`` in fp32,
         unscaled, bit-identical to SGLang's TileLang QSA scorers at unit
@@ -450,7 +457,7 @@ def dsa_indexer_logits(
         row ``j`` of request ``b`` scores keys ``[0, context_lens[b, j])``
         (``backend="sm90"``: length at most ``block_table.shape[1] * 16``;
         ``backend="sm80"``: clamped to ``min(block_table.shape[1] * block_size, out.shape[1])``,
-        with out-of-range page IDs guarded against ``k.shape[0]``).
+        with out-of-range page IDs ``< 0`` or ``>= k.shape[0]`` guarded and writing ``0.0``).
 
     Returns
     -------
@@ -462,9 +469,10 @@ def dsa_indexer_logits(
         the score of key ``j`` is at column ``j``.
         Columns outside a row's keys are unspecified.
     col_starts : Optional[torch.Tensor]
-        Ragged: int32 ``[T]``, each row's first column (``row_starts % 64``),
+        ``backend="sm90"`` ragged: int32 ``[T]``, each row's first column (``row_starts % 64``),
         the ``row_starts`` argument of :func:`flashinfer.top_k_ragged_transform`.
-        Paged: ``None`` (rows start at column 0).
+        ``backend="sm90"`` paged and all ``backend="sm80"`` forms: ``None`` (rows start at
+        column 0).
 
     No call synchronizes with the host, so calls can be captured into a CUDA
     graph; the launches depend only on shapes and on ``max_row_keys`` /
@@ -545,7 +553,9 @@ def _dsa_indexer_logits_sm80(
         if row_starts is not None or row_ends is not None:
             raise ValueError("the paged form takes row_starts=None and row_ends=None")
         if k_scale is not None:
-            raise ValueError("the paged cache carries its key scales: pass k_scale=None")
+            raise ValueError(
+                "the paged cache carries its key scales: pass k_scale=None"
+            )
         from .experimental.sm80_dsa_indexer import dsa_indexer_logits_paged
 
         return (
@@ -554,7 +564,12 @@ def _dsa_indexer_logits_sm80(
             ),
             None,
         )
-    if k_scale is None or row_starts is None or row_ends is None or max_row_keys is None:
+    if (
+        k_scale is None
+        or row_starts is None
+        or row_ends is None
+        or max_row_keys is None
+    ):
         raise ValueError(
             "the ragged form needs k_scale, row_starts, row_ends and max_row_keys"
         )

@@ -6,14 +6,15 @@
  *
  * Same structure as the ragged kernel (see dsa_indexer_sm80_common.cuh): e4m3 bytes are converted
  * into normal fp16 values (q and k: value * 2^-4, NaN preserved), mma.sync m16n8k16 fp16 with
- * fp32 accumulation, keys = MMA M, the 8 heads of one token = MMA N.  Unlike the ragged kernel
- * the q fragments are not pre-scaled: the accumulator holds (q . k) * 2^-8, the head weights are
- * loaded as w * 2^4 and the key scale is applied as k_scale * 2^4, so the 2^8 is restored by two
- * exact power-of-two factors.  The module is compiled with use_fast_math=False (no FTZ).
+ * fp32 accumulation, keys = MMA M, the 8 heads of one token = MMA N.  The accumulator holds
+ * (q . k) * 2^-8, the head weights are loaded as w * 2^4 and the key scale is applied as
+ * k_scale * 2^4 (unlike the ragged kernel, which loads w * 2^8 and applies k_scale directly), so
+ * the 2^8 is restored by two exact power-of-two factors.  The module is compiled with
+ * use_fast_math=False (no FTZ).
  * Range (see dsa_indexer_logits_paged): |w|, |k_scale| <= FLT_MAX / 16.
  *
- * Paged layout: cache is uint8 [num_blocks, block_size, 1, 132]; per block the first block_size * 128
- * bytes are the fp8 values, the following block_size * 4 bytes the fp32 scales.
+ * Paged layout: cache is uint8 [num_blocks, block_size, 1, 132]; per block the first block_size *
+ * 128 bytes are the fp8 values, the following block_size * 4 bytes the fp32 scales.
  *
  * Mapping: grid = (B, key splits).  A CTA owns one request and a contiguous key range; every key of
  * the range is read once and scored against all next_n tokens of the request.  The next_n tokens
@@ -42,19 +43,21 @@ constexpr int kPKT = 16;  // keys per MMA tile
 #define DSA_PAGED_MINBLOCKS 3
 #endif
 template <int NT>
-constexpr int paged_min_blocks() { return NT == 1 ? 2 : DSA_PAGED_MINBLOCKS; }
+constexpr int paged_min_blocks() {
+  return NT == 1 ? 2 : DSA_PAGED_MINBLOCKS;
+}
 
 struct PagedParams {
-  const uint8_t* q;       // [B * NT, 8, 128]
-  const uint8_t* cache;   // paged cache
-  const float* w;         // [B * NT, 8]
-  const int32_t* ctx;     // [B, NT], row pitch ctx_ld
-  const int32_t* bt;      // [B, max_blocks], row pitch bt_ld
-  float* out;             // [B * NT, W], row pitch ldo
-  int64_t cache_stride;   // bytes between pages
+  const uint8_t* q;      // [B * NT, 8, 128]
+  const uint8_t* cache;  // paged cache
+  const float* w;        // [B * NT, 8]
+  const int32_t* ctx;    // [B, NT], row pitch ctx_ld
+  const int32_t* bt;     // [B, max_blocks], row pitch bt_ld
+  float* out;            // [B * NT, W], row pitch ldo
+  int64_t cache_stride;  // bytes between pages
   int64_t ctx_ld, bt_ld, ldo;
   int W;
-  int bs_shift;           // log2(block_size)
+  int bs_shift;  // log2(block_size)
   int bt_cols;
   int num_pages;
 };
@@ -74,13 +77,14 @@ struct PStage {
 
 template <int NT>
 __global__ void __launch_bounds__(kPThreads, paged_min_blocks<NT>())
-dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
-  constexpr int TG = 4 / NT;        // tiles per warp step
-  constexpr int SK = kPKT * TG;     // keys per warp step (16, 32 or 64: divides every page size >= 64)
+    dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
+  constexpr int TG = 4 / NT;     // tiles per warp step
+  constexpr int SK = kPKT * TG;  // keys per warp step (16, 32 or 64: divides every page size >= 64)
   const int b = blockIdx.x;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int g = lane >> 2, t = lane & 3;
-  const int my_tok = t % NT, my_s = t / NT;  // the item this lane finishes: (tile my_s, token my_tok)
+  const int my_tok = t % NT,
+            my_s = t / NT;  // the item this lane finishes: (tile my_s, token my_tok)
 
   // --- key range of this CTA: all tokens of the request share it ---
   int64_t raw_kmax = 0;
@@ -101,14 +105,14 @@ dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
   for (int j = 0; j < NT; ++j) {
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {
-      uint4 x = __ldg(reinterpret_cast<const uint4*>(
-          p.q + ((int64_t)(b * NT + j) * kH + g) * kD + 64 * hh + 16 * t));
+      uint4 x = __ldg(reinterpret_cast<const uint4*>(p.q + ((int64_t)(b * NT + j) * kH + g) * kD +
+                                                     64 * hh + 16 * t));
       uint32_t xs[4] = {x.x, x.y, x.z, x.w};
 #pragma unroll
       for (int cc = 0; cc < 4; ++cc) cvt_word(xs[cc], qb[j][4 * hh + cc][0], qb[j][4 * hh + cc][1]);
     }
-    // 2^4 * w (exact) undoes half of the 2^-8 on q . k, the other half is k_scale * 2^4 in the epilogue;
-    // contract: |w| <= FLT_MAX / 16
+    // 2^4 * w (exact) undoes half of the 2^-8 on q . k, the other half is k_scale * 2^4 in the
+    // epilogue; contract: |w| <= FLT_MAX / 16
     wr[j].x = __ldg(p.w + (int64_t)(b * NT + j) * kH + 2 * t) * 16.f;
     wr[j].y = __ldg(p.w + (int64_t)(b * NT + j) * kH + 2 * t + 1) * 16.f;
   }
@@ -116,9 +120,9 @@ dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
   float* const orow = p.out + (int64_t)(b * NT + my_tok) * p.ldo;
   const int32_t* const btrow = p.bt + (int64_t)b * p.bt_ld;
   const int bs_mask = (1 << p.bs_shift) - 1;
-  // Steps never straddle `end` except in the CTA that owns the request's last keys (end == kmax); there the
-  // tiles past `end` re-read the last tile instead of branching.  Their positions are >= end >= my_ctx,
-  // so the store guard drops them and their values (and scales) are never used.
+  // Steps never straddle `end` except in the CTA that owns the request's last keys (end == kmax);
+  // there the tiles past `end` re-read the last tile instead of branching.  Their positions are >=
+  // end >= my_ctx, so the store guard drops them and their values (and scales) are never used.
   const int64_t last_tile = (end - 1) & ~((int64_t)kPKT - 1);
   const int64_t lim = min(max((int64_t)my_ctx, (int64_t)0), kmax);
   const int64_t scale_off = (int64_t)128 << p.bs_shift;  // block_size * 128 bytes of values
@@ -136,7 +140,8 @@ dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
         const int off = (int)(tb & bs_mask);
 #pragma unroll
         for (int rr = 0; rr < 2; ++rr) {
-          const uint4* src = reinterpret_cast<const uint4*>(pbase + (int64_t)(off + g + 8 * rr) * kD);
+          const uint4* src =
+              reinterpret_cast<const uint4*>(pbase + (int64_t)(off + g + 8 * rr) * kD);
           st.raw[s][rr][0] = __ldg(src + t);
           st.raw[s][rr][1] = __ldg(src + 4 + t);
         }
@@ -153,8 +158,9 @@ dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
     const int64_t blk = tb >> p.bs_shift;
     const int page = (blk >= 0 && blk < p.bt_cols) ? __ldg(btrow + blk) : -1;
     if ((uint32_t)page < (uint32_t)p.num_pages) {
-      const float* sc = reinterpret_cast<const float*>(p.cache + (int64_t)page * p.cache_stride + scale_off) +
-                        (tb & bs_mask) + g;
+      const float* sc =
+          reinterpret_cast<const float*>(p.cache + (int64_t)page * p.cache_stride + scale_off) +
+          (tb & bs_mask) + g;
       st.ksc[0] = __ldg(sc);
       st.ksc[1] = __ldg(sc + 8);
     } else {
@@ -220,7 +226,8 @@ dsa_indexer_logits_paged_kernel(const PagedParams p, int num_splits) {
     for (;;) {
       const int64_t nsk = sk + (int64_t)kPWarps * SK;
       PStage<NT> nxt;
-      if (nsk < end) load_stage(nsk, nxt);  // warp-uniform: next step in flight while scoring this one
+      if (nsk < end)
+        load_stage(nsk, nxt);  // warp-uniform: next step in flight while scoring this one
       compute(sk, cur);
       if (nsk >= end) break;
       cur = nxt;
@@ -251,12 +258,12 @@ void dsa_indexer_logits_sm80_paged(TensorView q, TensorView cache, TensorView w,
   TVM_FFI_ICHECK(NT == 1 || NT == 2 || NT == 4) << "next_n must be 1, 2 or 4";
   TVM_FFI_ICHECK_EQ(q.stride(3), 1);
   TVM_FFI_ICHECK_EQ(q.stride(2), kD);
-  TVM_FFI_ICHECK_EQ(q.stride(1), kH * kD);
-  TVM_FFI_ICHECK_EQ(q.stride(0), (int64_t)NT * kH * kD);
+  TVM_FFI_ICHECK(NT <= 1 || q.stride(1) == kH * kD);
+  TVM_FFI_ICHECK(B <= 1 || q.stride(0) == (int64_t)NT * kH * kD);
   TVM_FFI_ICHECK_EQ(w.ndim(), 2);
   TVM_FFI_ICHECK_EQ(w.size(0), B * NT);
   TVM_FFI_ICHECK_EQ(w.size(1), kH);
-  TVM_FFI_ICHECK_EQ(w.stride(0), kH);
+  TVM_FFI_ICHECK(B * NT <= 1 || w.stride(0) == kH);
   TVM_FFI_ICHECK_EQ(w.stride(1), 1);
 
   TVM_FFI_ICHECK_EQ(cache.ndim(), 4) << "cache must be [num_blocks, block_size, 1, 132]";
@@ -269,17 +276,19 @@ void dsa_indexer_logits_sm80_paged(TensorView q, TensorView cache, TensorView w,
   TVM_FFI_ICHECK_EQ(cache.stride(3), 1);
   TVM_FFI_ICHECK(cache.stride(0) >= (int64_t)bs * (kD + 4) && cache.stride(0) % 16 == 0)
       << "cache page stride must hold a whole block and be a multiple of 16 bytes";
-  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(cache.data_ptr()) % 16 == 0) << "cache must be 16-byte aligned";
-  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0) << "q must be 16-byte aligned";
+  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(cache.data_ptr()) % 16 == 0)
+      << "cache must be 16-byte aligned";
+  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0)
+      << "q must be 16-byte aligned";
 
   TVM_FFI_ICHECK_EQ(context_lens.ndim(), 2);
   TVM_FFI_ICHECK_EQ(context_lens.size(0), B);
   TVM_FFI_ICHECK_EQ(context_lens.size(1), NT);
-  TVM_FFI_ICHECK_EQ(context_lens.stride(1), 1);
+  TVM_FFI_ICHECK(NT <= 1 || context_lens.stride(1) == 1);
   TVM_FFI_ICHECK_EQ(context_lens.dtype().bits, 32);
   TVM_FFI_ICHECK_EQ(block_table.ndim(), 2);
   TVM_FFI_ICHECK_EQ(block_table.size(0), B);
-  TVM_FFI_ICHECK_EQ(block_table.stride(1), 1);
+  TVM_FFI_ICHECK(block_table.size(1) <= 1 || block_table.stride(1) == 1);
   TVM_FFI_ICHECK_EQ(block_table.dtype().bits, 32);
   TVM_FFI_ICHECK_EQ(out.ndim(), 2);
   TVM_FFI_ICHECK_EQ(out.size(0), B * NT);
@@ -287,7 +296,7 @@ void dsa_indexer_logits_sm80_paged(TensorView q, TensorView cache, TensorView w,
   TVM_FFI_ICHECK(out.size(0) <= 1 || out.stride(0) >= out.size(1)) << "out rows must not overlap";
   TVM_FFI_ICHECK(num_splits >= 1 && num_splits <= 65535);
 
-  cudaSetDevice(q.device().device_id);
+  ffi::CUDADeviceGuard device_guard(q.device().device_id);
   cudaStream_t stream = get_stream(q.device());
   if (B == 0 || out.size(1) == 0) return;
 
@@ -303,18 +312,27 @@ void dsa_indexer_logits_sm80_paged(TensorView q, TensorView cache, TensorView w,
   p.bt_ld = block_table.stride(0);
   p.ldo = out.stride(0);
   p.W = out.size(1);
-  p.bs_shift = __builtin_ctz(bs);
+  int bs_shift = 0;
+  while ((1 << bs_shift) < bs) ++bs_shift;
+  p.bs_shift = bs_shift;
   p.bt_cols = block_table.size(1);
   p.num_pages = cache.size(0);
 
   dim3 grid(B, (unsigned)num_splits);
   switch (NT) {
-    case 1: dsa_indexer_logits_paged_kernel<1><<<grid, kPThreads, 0, stream>>>(p, (int)num_splits); break;
-    case 2: dsa_indexer_logits_paged_kernel<2><<<grid, kPThreads, 0, stream>>>(p, (int)num_splits); break;
-    default: dsa_indexer_logits_paged_kernel<4><<<grid, kPThreads, 0, stream>>>(p, (int)num_splits); break;
+    case 1:
+      dsa_indexer_logits_paged_kernel<1><<<grid, kPThreads, 0, stream>>>(p, (int)num_splits);
+      break;
+    case 2:
+      dsa_indexer_logits_paged_kernel<2><<<grid, kPThreads, 0, stream>>>(p, (int)num_splits);
+      break;
+    default:
+      dsa_indexer_logits_paged_kernel<4><<<grid, kPThreads, 0, stream>>>(p, (int)num_splits);
+      break;
   }
   cudaError_t e = cudaGetLastError();
-  TVM_FFI_ICHECK(e == cudaSuccess) << "dsa_indexer_logits_sm80_paged launch: " << cudaGetErrorString(e);
+  TVM_FFI_ICHECK(e == cudaSuccess)
+      << "dsa_indexer_logits_sm80_paged launch: " << cudaGetErrorString(e);
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(dsa_indexer_logits_sm80_paged, dsa_indexer_logits_sm80_paged);

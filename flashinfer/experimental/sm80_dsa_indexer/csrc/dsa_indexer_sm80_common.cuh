@@ -4,10 +4,10 @@
  * No hardware FP8 conversion exists before SM89, so an e4m3 byte is moved into an fp16 bit
  * pattern and scaled by 2^4: every finite nonzero value maps into normal fp16 (2^-13 .. 28.0,
  * zero subnormals), and NaN bytes 0x7f / 0xff map to fp16 NaN (0x7e00).
- * The accumulator of a q . k product therefore holds (q . k) * 2^-8.  The ragged kernel restores the
- * 2^8 by loading the head weights as w * 2^8 (exact), so every head term w * relu(acc) is the very same
- * fp32 product as w * relu(q . k).  The module is compiled with use_fast_math=False (no FTZ).
- * Contract: |w| <= FLT_MAX / 2^8 for ragged; |w|, |k_scale| <= FLT_MAX / 16 for paged.
+ * The accumulator of a q . k product therefore holds (q . k) * 2^-8.  The ragged kernel restores
+ * the 2^8 by loading the head weights as w * 2^8 (exact), so every head term w * relu(acc) is the
+ * very same fp32 product as w * relu(q . k).  The module is compiled with use_fast_math=False (no
+ * FTZ). Contract: |w| <= FLT_MAX / 2^8 for ragged; |w|, |k_scale| <= FLT_MAX / 16 for paged.
  *
  * mma.sync m16n8k16 (fp16, fp32 accumulate): A = 16 keys x 16 D, B = D x 8 heads of one token,
  * C = 16 keys x 8 heads.  The D axis is permuted identically for q and k (the sum is
@@ -19,6 +19,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <string.h>
 
 namespace dsa_sm80 {
 
@@ -30,9 +31,11 @@ constexpr int kD = 128;
 // the normal FP16 range (avoiding unspecified MMA FP16 subnormal behavior) and preserves NaN.
 __device__ __forceinline__ uint32_t cvt_pair(uint32_t a) {
   const uint32_t raw = ((a << 7) & 0x3F803F80u) | ((a << 8) & 0x80008000u);
-  const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&raw),
-                            __halves2half2(__float2half(16.f), __float2half(16.f)));
-  uint32_t out = *reinterpret_cast<const uint32_t*>(&h);
+  __half2 raw_h;
+  memcpy(&raw_h, &raw, sizeof(raw_h));
+  const __half2 h = __hmul2(raw_h, __halves2half2(__float2half(16.f), __float2half(16.f)));
+  uint32_t out;
+  memcpy(&out, &h, sizeof(out));
   if ((a & 0x7Fu) == 0x7Fu) out = (out & 0xFFFF0000u) | 0x7E00u;
   if (((a >> 16) & 0x7Fu) == 0x7Fu) out = (out & 0x0000FFFFu) | 0x7E000000u;
   return out;
@@ -44,9 +47,7 @@ __device__ __forceinline__ void cvt_word(uint32_t x, uint32_t& r0, uint32_t& r1)
   r1 = cvt_pair((x >> 8) & 0x00FF00FFu);
 }
 
-__device__ __forceinline__ float relu_nan(float x) {
-  return x < 0.f ? 0.f : x;
-}
+__device__ __forceinline__ float relu_nan(float x) { return x < 0.f ? 0.f : x; }
 
 __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], uint32_t b0,
                                          uint32_t b1) {
@@ -61,6 +62,5 @@ __device__ __forceinline__ void mma16816(float (&c)[4], const uint32_t (&a)[4], 
 __device__ __forceinline__ int word_off(int t, int c) {
   return (c < 4) ? (16 * t + 4 * c) : (64 + 16 * t + 4 * (c - 4));
 }
-
 
 }  // namespace dsa_sm80

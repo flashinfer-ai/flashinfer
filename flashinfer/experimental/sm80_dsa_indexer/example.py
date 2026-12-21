@@ -13,9 +13,22 @@ def main() -> None:
     row_starts = torch.zeros((t,), dtype=torch.int32, device="cuda")
     row_ends = torch.full((t,), tkv, dtype=torch.int32, device="cuda")
     logits, _ = dsa_indexer_logits(
-        q, k, w, row_starts, row_ends, max_row_keys=max_row_keys, k_scale=k_scale, backend="sm80"
+        q,
+        k,
+        w,
+        row_starts,
+        row_ends,
+        max_row_keys=max_row_keys,
+        k_scale=k_scale,
+        backend="sm80",
     )
-    print("logits:", tuple(logits.shape), logits.dtype, "finite:", bool(logits.isfinite().all()))
+    print(
+        "logits:",
+        tuple(logits.shape),
+        logits.dtype,
+        "finite:",
+        bool(logits.isfinite().all()),
+    )
 
 
 if __name__ == "__main__":

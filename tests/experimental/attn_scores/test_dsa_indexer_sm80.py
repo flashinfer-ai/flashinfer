@@ -71,7 +71,9 @@ def _build_paged(k, k_scale, lens, bs, gen):
             table[b, r] = blk
             m = min(bs, n - r * bs)
             t0 = off + r * bs
-            cache[blk, : m * D] = k[t0 : t0 + m].contiguous().view(torch.uint8).reshape(-1)
+            cache[blk, : m * D] = (
+                k[t0 : t0 + m].contiguous().view(torch.uint8).reshape(-1)
+            )
             cache[blk, bs * D : bs * D + m * 4] = (
                 k_scale[t0 : t0 + m].contiguous().view(torch.uint8).reshape(-1)
             )
@@ -80,8 +82,15 @@ def _build_paged(k, k_scale, lens, bs, gen):
 
 
 def _assert_close(got, ref):
-    err = (got.double().cpu() - ref).abs().max().item()
-    assert err <= 1e-5 * max(ref.abs().max().item(), 1e-30), err
+    err = (got.double().cpu() - ref).abs()
+    denom = ref.abs().clamp(min=1e-30)
+    assert err.max().item() <= 1e-5 * max(ref.abs().max().item(), 1e-30), (
+        err.max().item()
+    )
+    # Per-element relative check for entries well above rounding noise floor.
+    big = ref.abs() >= 1e-4 * max(ref.abs().max().item(), 1e-30)
+    if big.any():
+        assert (err[big] <= 1e-4 * denom[big]).all()
 
 
 @requires_sm8x
@@ -97,9 +106,7 @@ def test_ragged_matches_reference(rows, keys):
     lens = ends - starts
     max_k = max(int(lens.max()), 1)
     dev = "cuda"
-    args = [
-        t.to(dev) for t in (q, k, w, starts.int(), ends.int())
-    ] + [k_scale.to(dev)]
+    args = [t.to(dev) for t in (q, k, w, starts.int(), ends.int())] + [k_scale.to(dev)]
     q_d, k_d, w_d, st_d, en_d, ks_d = args
     out, second = dsa_indexer_logits(
         q_d, k_d, w_d, st_d, en_d, max_row_keys=max_k, backend="sm80", k_scale=ks_d
@@ -107,7 +114,10 @@ def test_ragged_matches_reference(rows, keys):
     assert second is None and out.shape == (rows, max_k)
     got = torch.cat([out[i, : int(lens[i])].cpu() for i in range(rows)])
     ref = torch.cat(
-        [_ref(q[i], k[starts[i] : ends[i]], k_scale[starts[i] : ends[i]], w[i]) for i in range(rows)]
+        [
+            _ref(q[i], k[starts[i] : ends[i]], k_scale[starts[i] : ends[i]], w[i])
+            for i in range(rows)
+        ]
     )
     _assert_close(got, ref)
     # the result does not depend on how the key range is split
@@ -158,7 +168,12 @@ def test_paged_matches_reference(ctx_rows, bs):
             length = ctx_rows[b][j]
             got.append(out[b * n + j, :length].cpu())
             ref.append(
-                _ref(q[b, j], k[off : off + length], k_scale[off : off + length], w[b * n + j])
+                _ref(
+                    q[b, j],
+                    k[off : off + length],
+                    k_scale[off : off + length],
+                    w[b * n + j],
+                )
             )
         off += total
     _assert_close(torch.cat(got), torch.cat(ref))
@@ -240,24 +255,72 @@ _FMAX = float(torch.finfo(torch.float32).max)
 # and scales q/k by 2^-4 into normal FP16.  Ragged scales w by 2^8 (|w| <= FLT_MAX / 2^8); paged scales
 # w and k_scale by 2^4 each (|w|, |k_scale| <= FLT_MAX / 16).
 _RMAX = _FMAX / 256  # the ragged weight bound
-_PMAX = _FMAX / 16   # the paged w / k_scale bound
+_PMAX = _FMAX / 16  # the paged w / k_scale bound
 _EXACT_CASES = [
     ([_RMAX] + [0.0] * (H - 1), 1.0, 1.0, True, False),  # the ragged contract boundary
     ([_RMAX, -4e33] + [0.0] * (H - 2), 1.0, 1.0, True, False),
     ([5e33] + [0.0] * (H - 1), 1.0, 0.25, True, True),
     ([1e33] + [0.0] * (H - 1), 4.0, 1.0, True, True),
     ([1e-30] * H, 1.0, 1.0, True, True),
-    ([1.0 + 2.0**-23] + [0.0] * (H - 1), 1.0, 2.0**-126, True, True),  # normal result at the bottom of the range
-    ([2.0**-126] + [0.0] * (H - 1), 1.0, 2.0**126, True, False),  # smallest normal w (ragged)
-    ([2.0**-126] + [0.0] * (H - 1), 1.0, 2.0**122, True, True),  # smallest normal w (paged k_scale <= _PMAX)
+    (
+        [1.0 + 2.0**-23] + [0.0] * (H - 1),
+        1.0,
+        2.0**-126,
+        True,
+        True,
+    ),  # normal result at the bottom of the range
+    (
+        [2.0**-126] + [0.0] * (H - 1),
+        1.0,
+        2.0**126,
+        True,
+        False,
+    ),  # smallest normal w (ragged)
+    (
+        [2.0**-126] + [0.0] * (H - 1),
+        1.0,
+        2.0**122,
+        True,
+        True,
+    ),  # smallest normal w (paged k_scale <= _PMAX)
     ([3.0] * H, 0.5, 1.5, True, True),
-    ([_PMAX] + [0.0] * (H - 1), 1.0, 1.0, False, True),  # the paged contract boundary (w)
-    ([1.0] + [0.0] * (H - 1), 1.0, _PMAX, True, True),  # the paged contract boundary (k_scale)
-    ([2.0**-118] + [0.0] * (H - 1), 1.0, 1.0, True, True),  # smallest former paged head term
+    (
+        [_PMAX] + [0.0] * (H - 1),
+        1.0,
+        1.0,
+        False,
+        True,
+    ),  # the paged contract boundary (w)
+    (
+        [1.0] + [0.0] * (H - 1),
+        1.0,
+        _PMAX,
+        True,
+        True,
+    ),  # the paged contract boundary (k_scale)
+    (
+        [2.0**-118] + [0.0] * (H - 1),
+        1.0,
+        1.0,
+        True,
+        True,
+    ),  # smallest former paged head term
     ([_PMAX, -_PMAX] + [0.0] * (H - 2), 1.0, 1.0, False, True),
     # near cancellation: head sum 2^-118 times k_scale 2^100
-    ([2.0**-95 * (1.0 + 2.0**-23), -(2.0**-95)] + [0.0] * (H - 2), 1.0, 2.0**100, True, True),
-    ([-(2.0**-95), 2.0**-95 * (1.0 + 2.0**-23)] + [0.0] * (H - 2), 1.0, 2.0**100, True, True),
+    (
+        [2.0**-95 * (1.0 + 2.0**-23), -(2.0**-95)] + [0.0] * (H - 2),
+        1.0,
+        2.0**100,
+        True,
+        True,
+    ),
+    (
+        [-(2.0**-95), 2.0**-95 * (1.0 + 2.0**-23)] + [0.0] * (H - 2),
+        1.0,
+        2.0**100,
+        True,
+        True,
+    ),
 ]
 
 
@@ -286,7 +349,13 @@ def test_weight_range_bit_exact(wrow, dot, ksc, ragged, paged):
     ends = torch.full((rows,), keys, dtype=torch.int32)
     if ragged:
         got = sm80_logits(
-            q.cuda(), k.cuda(), k_scale.cuda(), w.cuda(), starts.cuda(), ends.cuda(), max_row_keys=keys
+            q.cuda(),
+            k.cuda(),
+            k_scale.cuda(),
+            w.cuda(),
+            starts.cuda(),
+            ends.cuda(),
+            max_row_keys=keys,
         ).cpu()
         assert torch.equal(got.view(torch.int32), expect.view(torch.int32))
     if not paged:
@@ -297,8 +366,15 @@ def test_weight_range_bit_exact(wrow, dot, ksc, ragged, paged):
     q2, w2 = q[:2].view(1, 2, H, D), w[:2]
     ctx = torch.tensor([[keys, keys]], dtype=torch.int32)
     out, _ = dsa_indexer_logits(
-        q2.cuda(), cache.cuda(), w2.cuda(), None, None, max_row_keys=keys, backend="sm80",
-        block_table=table.cuda(), context_lens=ctx.cuda(),
+        q2.cuda(),
+        cache.cuda(),
+        w2.cuda(),
+        None,
+        None,
+        max_row_keys=keys,
+        backend="sm80",
+        block_table=table.cuda(),
+        context_lens=ctx.cuda(),
     )
     assert torch.equal(out.cpu().view(torch.int32), expect[:2].view(torch.int32))
 
@@ -312,8 +388,12 @@ def test_out_rows_must_not_overlap():
     k, k_scale = k.cuda(), k_scale.cuda()
     starts = torch.zeros(rows, dtype=torch.int32, device="cuda")
     ends = torch.full((rows,), keys, dtype=torch.int32, device="cuda")
-    expanded = torch.zeros(1, keys, device="cuda").expand(rows, keys)  # every row aliases row 0
-    aliased = torch.zeros(rows * keys, device="cuda").as_strided((rows, keys), (keys - 1, 1))
+    expanded = torch.zeros(1, keys, device="cuda").expand(
+        rows, keys
+    )  # every row aliases row 0
+    aliased = torch.zeros(rows * keys, device="cuda").as_strided(
+        (rows, keys), (keys - 1, 1)
+    )
     for bad in (expanded, aliased):
         with pytest.raises(ValueError):
             sm80_logits(q, k, k_scale, w, starts, ends, max_row_keys=keys, out=bad)
@@ -325,8 +405,16 @@ def test_out_rows_must_not_overlap():
     for bad in (expanded[:4], aliased[:4]):
         with pytest.raises(ValueError):
             dsa_indexer_logits(
-                qp, cache.cuda(), wp, None, None, max_row_keys=keys, backend="sm80",
-                block_table=table.cuda(), context_lens=ctx, out=bad,
+                qp,
+                cache.cuda(),
+                wp,
+                None,
+                None,
+                max_row_keys=keys,
+                backend="sm80",
+                block_table=table.cuda(),
+                context_lens=ctx,
+                out=bad,
             )
 
 
@@ -391,7 +479,9 @@ def test_argument_checks():
     ends = torch.full((4,), 16, dtype=torch.int32, device=dev)
     kw = dict(max_row_keys=16)
     with pytest.raises(ValueError):  # sm80 needs the head weights
-        dsa_indexer_logits(q, k, None, starts, ends, backend="sm80", k_scale=k_scale, **kw)
+        dsa_indexer_logits(
+            q, k, None, starts, ends, backend="sm80", k_scale=k_scale, **kw
+        )
     with pytest.raises(ValueError):  # and the key scales in the ragged form
         dsa_indexer_logits(q, k, w, starts, ends, backend="sm80", **kw)
     with pytest.raises(ValueError):  # every tensor must live on the device of q
@@ -399,7 +489,9 @@ def test_argument_checks():
             q, k, w.cpu(), starts, ends, backend="sm80", k_scale=k_scale, **kw
         )
     with pytest.raises(ValueError):  # sm90 has neither
-        dsa_indexer_logits(q, k, None, starts, ends, backend="sm90", k_scale=k_scale, **kw)
+        dsa_indexer_logits(
+            q, k, None, starts, ends, backend="sm90", k_scale=k_scale, **kw
+        )
     with pytest.raises(ValueError):
         dsa_indexer_logits(q, k, w, starts, ends, backend="sm90", **kw)
     with pytest.raises(ValueError):
@@ -408,7 +500,14 @@ def test_argument_checks():
 
 @pytest.mark.parametrize(
     "batch,width,next_n,expect",
-    [(8, 32768, 1, 31), (64, 4096, 1, 3), (1, 131072, 1, 252), (4, 16384, 4, 94), (252, 4096, 1, 1), (3, 64, 2, 1)],
+    [
+        (8, 32768, 1, 31),
+        (64, 4096, 1, 3),
+        (1, 131072, 1, 252),
+        (4, 16384, 4, 94),
+        (252, 4096, 1, 1),
+        (3, 64, 2, 1),
+    ],
 )
 def test_paged_splits_fill_resident_waves(monkeypatch, batch, width, next_n, expect):
     from flashinfer.experimental.sm80_dsa_indexer import _api
@@ -468,11 +567,20 @@ def test_subnormal_weights_not_flushed():
     assert (out[0] > 0).all()
     torch.testing.assert_close(out[0], torch.full((16,), expected, device=dev))
     # Paged path with the same subnormal weight.
-    cache, bt = _build_paged(k.cpu(), ks.cpu(), [16], 16, torch.Generator().manual_seed(0))
+    cache, bt = _build_paged(
+        k.cpu(), ks.cpu(), [16], 16, torch.Generator().manual_seed(0)
+    )
     ctx = torch.full((1, 1), 16, dtype=torch.int32, device=dev)
     pout, _ = dsa_indexer_logits(
-        q.unsqueeze(1), cache.to(dev), w, None, None,
-        block_table=bt.to(dev), context_lens=ctx, max_row_keys=16, backend="sm80",
+        q.unsqueeze(1),
+        cache.to(dev),
+        w,
+        None,
+        None,
+        block_table=bt.to(dev),
+        context_lens=ctx,
+        max_row_keys=16,
+        backend="sm80",
     )
     assert (pout[0] > 0).all()
     torch.testing.assert_close(pout[0], torch.full((16,), expected, device=dev))
@@ -494,13 +602,25 @@ def test_output_input_overlap_rejected():
     starts = torch.zeros((1,), dtype=torch.int32, device=dev)
     ends = torch.full((1,), 128, dtype=torch.int32, device=dev)
     with pytest.raises(ValueError, match="overlap"):
-        sm80_ragged(q, k, ks, w, starts, ends, max_row_keys=128, out=buf[:128].view(1, 128), num_splits=2)
+        sm80_ragged(
+            q,
+            k,
+            ks,
+            w,
+            starts,
+            ends,
+            max_row_keys=128,
+            out=buf[:128].view(1, 128),
+            num_splits=2,
+        )
 
     cache = torch.zeros((1, 16, 1, D + 4), dtype=torch.uint8, device=dev)
     ctx = torch.full((1, 1), 16, dtype=torch.int32, device=dev)
     bt = torch.zeros((1, 1), dtype=torch.int32, device=dev)
     with pytest.raises(ValueError, match="overlap"):
-        sm80_paged(q.unsqueeze(1), cache, w, ctx, bt, out=buf[:16].view(1, 16), num_splits=2)
+        sm80_paged(
+            q.unsqueeze(1), cache, w, ctx, bt, out=buf[:16].view(1, 16), num_splits=2
+        )
 
 
 @requires_sm8x
@@ -511,7 +631,9 @@ def test_paged_context_lens_and_page_id_guards():
     w = torch.full((1, H), 1.0, dtype=torch.float32, device=dev)
     k_cpu = torch.full((bs, D), 1.0, dtype=torch.float8_e4m3fn)
     ks_cpu = torch.ones((bs,), dtype=torch.float32)
-    cache, valid_bt = _build_paged(k_cpu, ks_cpu, [bs], bs, torch.Generator().manual_seed(0))
+    cache, valid_bt = _build_paged(
+        k_cpu, ks_cpu, [bs], bs, torch.Generator().manual_seed(0)
+    )
     cache = cache.to(dev)
     valid_pid = int(valid_bt[0, 0])
     invalid_pid = cache.shape[0] + 10
@@ -521,10 +643,281 @@ def test_paged_context_lens_and_page_id_guards():
     sentinel = -123.0
     out = torch.full((1, 64), sentinel, dtype=torch.float32, device=dev)
     dsa_indexer_logits(
-        q, cache, w, None, None,
-        block_table=bt, context_lens=ctx, max_row_keys=64, out=out, backend="sm80",
+        q,
+        cache,
+        w,
+        None,
+        None,
+        block_table=bt,
+        context_lens=ctx,
+        max_row_keys=64,
+        out=out,
+        backend="sm80",
     )
     expected_valid = float(H * D)
     assert torch.equal(out[0, :bs], torch.full((bs,), expected_valid, device=dev))
     assert (out[0, bs : 2 * bs] == 0.0).all()
     assert (out[0, 2 * bs :] == sentinel).all()
+    # Negative page IDs (-1, INT_MIN) and negative context_lens must not OOB or crash.
+    bt_neg = torch.tensor([[valid_pid, -1, -(2**31)]], dtype=torch.int32, device=dev)
+    out_neg = torch.full((1, 64), sentinel, dtype=torch.float32, device=dev)
+    dsa_indexer_logits(
+        q,
+        cache,
+        w,
+        None,
+        None,
+        block_table=bt_neg,
+        context_lens=ctx,
+        max_row_keys=64,
+        out=out_neg,
+        backend="sm80",
+    )
+    assert torch.equal(out_neg[0, :bs], torch.full((bs,), expected_valid, device=dev))
+    assert (out_neg[0, bs : 3 * bs] == 0.0).all()
+    assert (out_neg[0, 3 * bs :] == sentinel).all()
+    ctx_neg = torch.tensor([[-5]], dtype=torch.int32, device=dev)
+    out_cn = torch.full((1, 64), sentinel, dtype=torch.float32, device=dev)
+    dsa_indexer_logits(
+        q,
+        cache,
+        w,
+        None,
+        None,
+        block_table=bt_neg,
+        context_lens=ctx_neg,
+        max_row_keys=64,
+        out=out_cn,
+        backend="sm80",
+    )
+    assert (out_cn == sentinel).all()
+
+
+@requires_sm8x
+def test_paged_sliced_b1_and_split_invariance_and_cuda_graph():
+    """Contiguous size-1 slices (B=1/next_n=1), paged split invariance, disjoint/DLPack overlap
+    checks, empty shapes, invalid Python args, subnormal k_scale, paged E4M3 all bytes, CUDA graph
+    capture/replay, and current_device preservation."""
+    from flashinfer.experimental.sm80_dsa_indexer import (
+        dsa_indexer_logits as sm80_ragged,
+        dsa_indexer_logits_paged as sm80_paged,
+    )
+
+    dev = "cuda"
+    cur_dev = torch.cuda.current_device()
+    gen = torch.Generator().manual_seed(42)
+    # B=1, next_n=1/2 contiguous slices from pre-allocated static buffers.
+    q_buf = _q(16, gen).view(4, 4, H, D).to(dev)
+    w_buf = torch.rand((4, 16), dtype=torch.float32, generator=gen).to(dev)
+    k_cpu, ks_cpu = _quant_k(torch.randn(192, D, generator=gen))
+    cache, bt = _build_paged(k_cpu, ks_cpu, [192], 64, gen)
+    cache, bt = cache.to(dev), bt.to(dev)
+    ctx_buf = torch.tensor([[150, 140], [10, 20]], dtype=torch.int32, device=dev)
+    for nt in (1, 2):
+        qs = q_buf[:1, :nt]
+        ws = w_buf[:1, :H] if nt == 1 else w_buf[:nt, :H].contiguous()
+        assert qs.is_contiguous() and ws.is_contiguous()
+        if nt == 1:
+            assert ws.stride(0) == 16
+        cs = ctx_buf[:1, :nt]
+        out1 = sm80_paged(qs, cache, ws, cs, bt, max_row_keys=192, num_splits=1)
+        out4 = sm80_paged(qs, cache, ws, cs, bt, max_row_keys=192, num_splits=4)
+        outd = sm80_paged(qs, cache, ws, cs, bt, max_row_keys=192)
+        for j in range(nt):
+            length = int(cs[0, j].item())
+            assert torch.equal(out1[j, :length], out4[j, :length])
+            assert torch.equal(out1[j, :length], outd[j, :length])
+            _assert_close(
+                out1[j, :length],
+                _ref(qs[0, j].cpu(), k_cpu[:length], ks_cpu[:length], ws[j].cpu()),
+            )
+
+    # DLPack sub-storage overlap must be rejected; disjoint slices of one buffer must pass.
+    buf = torch.zeros((4096,), dtype=torch.float32, device=dev)
+    w_view = buf[:H].view(1, H)
+    out_dl = torch.from_dlpack(buf[4 : 4 + 128].view(1, 128))
+    qr = q_buf[:1, 0]
+    kr = k_cpu[:128].to(dev)
+    ksr = ks_cpu[:128].to(dev)
+    starts = torch.zeros((1,), dtype=torch.int32, device=dev)
+    ends = torch.full((1,), 128, dtype=torch.int32, device=dev)
+    with pytest.raises(ValueError, match="overlap"):
+        sm80_ragged(
+            qr,
+            kr,
+            ksr,
+            w_view,
+            starts,
+            ends,
+            max_row_keys=128,
+            out=out_dl,
+            num_splits=2,
+        )
+    out_disjoint = buf[256 : 256 + 128].view(1, 128)
+    sm80_ragged(
+        qr,
+        kr,
+        ksr,
+        w_view,
+        starts,
+        ends,
+        max_row_keys=128,
+        out=out_disjoint,
+        num_splits=2,
+    )
+
+    # Zero-size inputs return cleanly without crashing.
+    out_e = sm80_ragged(
+        qr[:0], kr, ksr, w_view[:0], starts[:0], ends[:0], max_row_keys=16
+    )
+    assert out_e.shape == (0, 16)
+    out_e2 = sm80_ragged(qr, kr[:0], ksr[:0], w_view, starts, ends, max_row_keys=16)
+    assert out_e2.shape == (1, 16)
+    out_ep = sm80_paged(
+        qr.unsqueeze(1)[:0],
+        cache[:0],
+        w_view[:0],
+        ctx_buf[:0, :1],
+        bt[:0, :0],
+        max_row_keys=16,
+    )
+    assert out_ep.shape == (0, 16)
+
+    # Invalid num_splits / block_size / cache stride / block_table stride / negative max_row_keys
+    # raise ValueError even on empty shapes (before C++ / JIT).
+    for bad_s in (0, -1, 70000, True):
+        with pytest.raises(ValueError, match="num_splits"):
+            sm80_ragged(
+                qr[:0],
+                kr,
+                ksr,
+                w_view[:0],
+                starts[:0],
+                ends[:0],
+                max_row_keys=16,
+                num_splits=bad_s,
+            )
+        with pytest.raises(ValueError, match="num_splits"):
+            sm80_paged(
+                qr.unsqueeze(1)[:0],
+                cache,
+                w_view[:0],
+                ctx_buf[:0, :1],
+                bt[:0, :0],
+                max_row_keys=16,
+                num_splits=bad_s,
+            )
+    with pytest.raises(ValueError, match="block_size"):
+        sm80_paged(
+            qr.unsqueeze(1)[:0],
+            cache[:, :8],
+            w_view[:0],
+            ctx_buf[:0, :1],
+            bt[:0],
+            max_row_keys=16,
+        )
+    bt_bad = torch.zeros((2, 2), dtype=torch.int32, device=dev).T[:0]
+    with pytest.raises(ValueError, match="unit column stride"):
+        sm80_paged(
+            qr.unsqueeze(1)[:0],
+            cache,
+            w_view[:0],
+            ctx_buf[:0, :1],
+            bt_bad,
+            max_row_keys=16,
+        )
+    with pytest.raises(ValueError, match="max_row_keys"):
+        sm80_paged(
+            qr.unsqueeze(1),
+            cache,
+            w_view,
+            ctx_buf[:1, :1],
+            bt,
+            max_row_keys=-5,
+            out=out_disjoint,
+        )
+
+    # Non-power-of-two and subnormal k_scale check (ragged & paged).
+    k_sub = torch.full((16, D), 448.0, dtype=torch.float8_e4m3fn)
+    ks_sub = torch.full((16,), 2.0**-140 * 1.5, dtype=torch.float32)
+    q_sub = torch.full((1, H, D), 448.0, dtype=torch.float8_e4m3fn, device=dev)
+    w_one = torch.zeros((1, H), dtype=torch.float32, device=dev)
+    w_one[0, 0] = 1.0
+    exp_sub = float(D) * 448.0 * 448.0 * float(ks_sub[0].item())
+    r_sub = sm80_ragged(
+        q_sub,
+        k_sub.to(dev),
+        ks_sub.to(dev),
+        w_one,
+        starts,
+        torch.full((1,), 16, dtype=torch.int32, device=dev),
+        max_row_keys=16,
+    )
+    torch.testing.assert_close(r_sub[0], torch.full((16,), exp_sub, device=dev))
+    c_sub, bt_sub = _build_paged(k_sub, ks_sub, [16], 16, gen)
+    p_sub = sm80_paged(
+        q_sub.unsqueeze(1),
+        c_sub.to(dev),
+        w_one,
+        torch.full((1, 1), 16, dtype=torch.int32, device=dev),
+        bt_sub.to(dev),
+        max_row_keys=16,
+    )
+    torch.testing.assert_close(p_sub[0], torch.full((16,), exp_sub, device=dev))
+
+    # Paged all-256 E4M3 bytes including subnormals and NaNs.
+    all_b = torch.arange(256, dtype=torch.uint8)
+    qp_b = torch.zeros((1, 1, H, D), dtype=torch.uint8, device=dev)
+    qp_b[0, 0, 0, 0] = torch.tensor(1.0, dtype=torch.float8_e4m3fn).view(torch.uint8)
+    kp_b = torch.zeros((256, D), dtype=torch.uint8)
+    kp_b[:, 0] = all_b
+    cp_b, btp_b = _build_paged(
+        kp_b.view(torch.float8_e4m3fn), torch.ones((256,)), [256], 64, gen
+    )
+    out_pb = sm80_paged(
+        qp_b.view(torch.float8_e4m3fn),
+        cp_b.to(dev),
+        w_one,
+        torch.full((1, 1), 256, dtype=torch.int32, device=dev),
+        btp_b.to(dev),
+        max_row_keys=256,
+    )
+    finite_mask = (all_b.to(dev) & 0x7F) != 0x7F
+    ref_pb = (
+        kp_b.view(torch.float8_e4m3fn).to(dev)[finite_mask, 0].float().clamp(min=0.0)
+    )
+    assert torch.equal(out_pb[0, finite_mask], ref_pb)
+    assert torch.isnan(out_pb[0, ~finite_mask]).all()
+
+    # CUDA graph capture and replay for both ragged and paged.
+    g_out_r = torch.empty((1, 128), dtype=torch.float32, device=dev)
+    ref_gr = sm80_ragged(qr, kr, ksr, w_view, starts, ends, max_row_keys=128)
+    gr = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(gr):
+        sm80_ragged(qr, kr, ksr, w_view, starts, ends, max_row_keys=128, out=g_out_r)
+    g_out_r.zero_()
+    gr.replay()
+    assert torch.equal(g_out_r, ref_gr)
+
+    g_out_p = torch.empty((1, 192), dtype=torch.float32, device=dev)
+    ref_gp = sm80_paged(
+        qr.unsqueeze(1), cache, w_view, ctx_buf[:1, :1], bt, max_row_keys=192
+    )
+    gp = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(gp):
+        sm80_paged(
+            qr.unsqueeze(1),
+            cache,
+            w_view,
+            ctx_buf[:1, :1],
+            bt,
+            max_row_keys=192,
+            out=g_out_p,
+        )
+    g_out_p.zero_()
+    gp.replay()
+    valid_ctx = int(ctx_buf[0, 0].item())
+    assert torch.equal(g_out_p[:, :valid_ctx], ref_gp[:, :valid_ctx])
+    assert (g_out_p[:, valid_ctx:] == 0.0).all()
+
+    assert torch.cuda.current_device() == cur_dev
