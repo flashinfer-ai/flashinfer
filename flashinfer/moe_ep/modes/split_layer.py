@@ -332,6 +332,7 @@ def _communication_backend(backend, kernel: SplitKernelBackend):
         return dataclasses.replace(
             backend,
             sync_protocol="fence",
+            auto_protocol_token_threshold=None,
             cft=None,
             cft_max_tokens_for_dispatch=None,
             cft_max_tokens_for_combine=None,
