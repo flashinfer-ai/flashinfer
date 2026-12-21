@@ -194,9 +194,9 @@ def resolve_sparse_d576_reload_plan(
     max_extra_topk,
     q_dtype,
     use_attention_sinks,
-    return_lse,
     assume_valid_prefix,
     threshold,
+    return_lse=False,
 ):
     """Plan the native D576 reload schedule and its split-KV scratch.
 
