@@ -319,6 +319,10 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
       shared_storage.barrier_O.init(/*num_threads=*/1);
       shared_storage.barrier_empty.init(/*num_threads=*/1);
     }
+    if (role == WarpRole::MMA) {
+      tmem_allocator.allocate(TmemAllocator::Sm100TmemCapacityColumns,
+                              &shared_storage.tmem_base_ptr);
+    }
 
     __syncthreads();
 
@@ -439,10 +443,6 @@ struct Sm100FmhaFwdKernelTmaWarpspecialized {
 
     } else if (role == WarpRole::MMA) {
       warpgroup_reg_set<NumRegsOther>();
-
-      tmem_allocator.allocate(TmemAllocator::Sm100TmemCapacityColumns,
-                              &shared_storage.tmem_base_ptr);
-      __syncwarp();
 
       CUTLASS_PRAGMA_NO_UNROLL
       for (; tile_scheduler.is_valid(); ++tile_scheduler) {
