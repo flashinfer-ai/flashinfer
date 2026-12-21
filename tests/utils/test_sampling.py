@@ -2464,6 +2464,33 @@ def test_top_p_renorm_probs_per_request(batch_size, vocab_size):
     )
 
 
+
+@pytest.mark.parametrize("vocab_size", [2048, 4096])
+@pytest.mark.parametrize("is_deterministic", [False, True])
+def test_top_p_renorm_probs_empty_batch(vocab_size, is_deterministic):
+    # Regression test for #11156: an empty batch (batch_size == 0) must not
+    # crash the host with SIGFPE. The AIR top-p path evaluated
+    # ``numWaves * activeBlocks / batchSize`` with ``batchSize == 0`` in
+    # ``CalcAirTopPBlockNum``, terminating the process.
+    probs = torch.empty(0, vocab_size, device="cuda:0", dtype=torch.float32)
+    out = flashinfer.sampling.top_p_renorm_probs(
+        probs, 0.9, is_deterministic=is_deterministic
+    )
+    torch.cuda.synchronize()
+    assert out.shape == (0, vocab_size)
+
+
+@pytest.mark.parametrize("vocab_size", [2048, 4096])
+def test_top_p_renorm_probs_empty_batch_per_request(vocab_size):
+    # Regression test for #11156 (per-request top_p path): an empty batch with
+    # an empty per-request top_p tensor must not crash the host with SIGFPE.
+    probs = torch.empty(0, vocab_size, device="cuda:0", dtype=torch.float32)
+    top_p_arr = torch.empty(0, device="cuda:0", dtype=torch.float32)
+    out = flashinfer.sampling.top_p_renorm_probs(probs, top_p_arr)
+    torch.cuda.synchronize()
+    assert out.shape == (0, vocab_size)
+
+
 # top_p_renorm_probs on compute capability 10.3 (B300 / GB300): float32 ``probs`` with a per-row
 # float32 ``top_p`` tensor and ``is_deterministic=False`` are served by a thread-block-cluster
 # kernel (``flashinfer/_top_p_renorm_specialized.py``) for the exact (batch_size, vocab_size)

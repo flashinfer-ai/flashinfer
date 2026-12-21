@@ -325,7 +325,7 @@ __global__ void AirTopPRenormRadixKernel(Counter<T>* counters, HisT<IsDeterminis
   IdxT const bufLen = calcBufLen<T>(counter->oriLen);
   T const* inBuf = nullptr;
   T* outBuf = nullptr;
-  setBufPointers(counter->in, buf1 + bufLen * batchId, buf2 + bufLen * batchId, pass, inBuf,
+  setBufPointers(counter->in, buf1 + static_cast<size_t>(bufLen) * batchId, buf2 + static_cast<size_t>(bufLen) * batchId, pass, inBuf,
                  outBuf);
   if (pass == 0 || pass == 1 || previousLen > bufLen) {
     inBuf = counter->in;
@@ -334,8 +334,8 @@ __global__ void AirTopPRenormRadixKernel(Counter<T>* counters, HisT<IsDeterminis
   if (pass == 0 || currentLen > bufLen) {
     outBuf = nullptr;
   }
-  auto histogram = histograms + batchId * NUM_BUCKETS;
-  auto countHistogram = countHistograms + batchId * NUM_BUCKETS;
+  auto histogram = histograms + static_cast<size_t>(batchId) * NUM_BUCKETS;
+  auto countHistogram = countHistograms + static_cast<size_t>(batchId) * NUM_BUCKETS;
   __shared__ HisT_ histogramSmem[NUM_BUCKETS];
   __shared__ IdxT countHistogramSmem[NUM_BUCKETS];
   filterAndHistogram<IsDeterministic, T, HisT_>(inBuf, outBuf, previousLen, counter, histogram,
@@ -434,7 +434,7 @@ __global__ void AirTopPRenormInitKernel(Counter<T>* counters, int len, T const* 
   auto const batchIdx = blockIdx.x;
   Counter<T>* counter = counters + batchIdx;
   if (threadIdx.x == 0) {
-    counter->in = in + batchIdx * len;
+    counter->in = in + static_cast<size_t>(batchIdx) * len;
     counter->len = len;
     counter->oriLen = len;
     counter->previousLen = len;
@@ -462,7 +462,7 @@ __global__ void AirTopPRenormApplyKernel(T const* probs, T* renormedProbs, Count
   T const threshold = twiddleOut<T>(counters[batchId].kthValueBits, false);
   float threadSum = 0.0f;
   for (int i = tid; i < vocabSize; i += blockDim.x) {
-    T val = probs[batchId * vocabSize + i];
+    T val = probs[static_cast<size_t>(batchId) * vocabSize + i];
     if (val >= threshold) threadSum += static_cast<float>(val);
   }
   typedef cub::BlockReduce<float, 1024> BlockReduce;
@@ -473,8 +473,8 @@ __global__ void AirTopPRenormApplyKernel(T const* probs, T* renormedProbs, Count
   __syncthreads();
   float norm = sharedNorm;
   for (int i = tid; i < vocabSize; i += blockDim.x) {
-    T val = probs[batchId * vocabSize + i];
-    renormedProbs[batchId * vocabSize + i] =
+    T val = probs[static_cast<size_t>(batchId) * vocabSize + i];
+    renormedProbs[static_cast<size_t>(batchId) * vocabSize + i] =
         (val >= threshold) ? static_cast<T>(static_cast<float>(val) * norm) : static_cast<T>(0);
   }
 }
@@ -517,6 +517,7 @@ template <bool IsDeterministic, typename DType>
 cudaError_t AirTopPRenormProb(DType* probs, DType* renormed_prob, float* top_p_arr,
                               uint32_t batch_size, float top_p_val, uint32_t d, void* workspace,
                               cudaStream_t stream = 0) {
+  if (batch_size == 0) return cudaSuccess;
   using HisT_ = HisT<IsDeterministic, DType>;
 
   int dev, smCnt;
