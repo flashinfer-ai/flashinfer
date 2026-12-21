@@ -312,26 +312,28 @@ def test_cutlass_requirement_rejects_strided_operands_on_sm12x(
         a = torch.empty(32, 64, dtype=torch.uint8)[::2]
     else:
         b = torch.empty(64, 128, dtype=torch.uint8)
+    assert gemm_base._cutlass_gemm_fp4_requirement(a, b, *SCALES) is False
     with pytest.raises(ValueError, match="contiguous"):
-        gemm_base._cutlass_gemm_fp4_requirement(a, b, *SCALES)
+        gemm_base._cutlass_gemm_fp4_requirement(a, b, *SCALES, backend="cutlass")
 
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
 @pytest.mark.parametrize("n", [64, 128])
 def test_cutlass_requirement_checks_b_layout_on_sm12x(monkeypatch, cc, n):
-    # _fp4_transposed_copy returns False when b is square (N == K/2 = 64), so
-    # the requirement checks a square b by its strides. Square or not, the
-    # documented column-major b must pass and a contiguous (untransposed) b
-    # must be rejected.
+    # The requirement checks b by its strides, so a square b (N == K/2 = 64)
+    # is decided like any other. Square or not, the documented column-major b
+    # must pass and a contiguous (untransposed) b must be rejected.
     monkeypatch.setattr(gemm_base, "get_compute_capability", lambda device: cc)
     a = torch.empty(16, 64, dtype=torch.uint8)
     assert gemm_base._cutlass_gemm_fp4_requirement(
         a, torch.empty(n, 64, dtype=torch.uint8).T, *SCALES
     )
-    with pytest.raises(ValueError):
+    row_major_b = torch.empty(64, n, dtype=torch.uint8)
+    assert gemm_base._cutlass_gemm_fp4_requirement(a, row_major_b, *SCALES) is False
+    with pytest.raises(ValueError, match="contiguous"):
         gemm_base._cutlass_gemm_fp4_requirement(
-            a, torch.empty(64, n, dtype=torch.uint8), *SCALES
+            a, row_major_b, *SCALES, backend="cutlass"
         )
 
 

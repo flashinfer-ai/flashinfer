@@ -11184,11 +11184,11 @@ def _cutlass_gemm_fp4_requirement(
     if not use_nvfp4:
         raise ValueError("Only cudnn and auto FP4 GEMM supports mxfp4 quantization.")
     # On SM12x, require N (b.shape[1]) to be a multiple of 8, K (2 * a.shape[1])
-    # a multiple of 32, uint8-packed operands (not torch.float4_e2m1fn_x2), a
-    # contiguous a and a contiguous b.T. a, b, a_descale, b_descale and a given
-    # out must start at 16-byte aligned addresses. On the RTX 5090, calls
-    # outside these limits failed at kernel launch. A strided a returned wrong
-    # values without an error. An a, b, a_descale or b_descale offset by 1 or 8
+    # a multiple of 32 and uint8-packed operands (not torch.float4_e2m1fn_x2).
+    # a, b, a_descale, b_descale and a given out must start at 16-byte aligned
+    # addresses. The layout of a and b is checked below, on every arch. On the
+    # RTX 5090, calls outside these limits failed at kernel launch. An a, b,
+    # a_descale or b_descale offset by 1 or 8
     # bytes, or a bfloat16 out offset by 2, 4 or 8 bytes, raised an
     # illegal-instruction CUDA error, which leaves the CUDA context unusable.
     # Rejecting these calls here removes CUTLASS from auto's candidates for the
@@ -11208,18 +11208,6 @@ def _cutlass_gemm_fp4_requirement(
         if (a.shape[1] * 2) % 32 != 0:
             raise ValueError(
                 "The SM12x CUTLASS FP4 GEMM backend requires K to be a multiple of 32."
-            )
-        k_half, n = b.shape
-        if k_half == n:
-            # _fp4_transposed_copy cannot tell a square b from a transposed copy
-            # and returns False, so accept only the documented strides here.
-            b_column_major = b.stride() == (1, k_half)
-        else:
-            b_column_major = _fp4_transposed_copy(b, k_half, n)
-        if not a.is_contiguous() or not b_column_major:
-            raise ValueError(
-                "The SM12x CUTLASS FP4 GEMM backend requires a contiguous a and a "
-                "b whose transpose is contiguous."
             )
         if a.data_ptr() % 16 or b.data_ptr() % 16:
             raise ValueError(
