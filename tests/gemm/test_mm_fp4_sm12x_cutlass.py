@@ -336,10 +336,10 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
     graphs[1].replay()
     graphs[0].replay()
     torch.cuda.synchronize()
-    # On a GB10 (SM121), while the CUTLASS FP4 kernel launched with PDL and its
-    # epilogue read alpha before the PDL wait (NVIDIA/cutlass#3786), the first
-    # replay after the captures was wrong in up to half the elements. #10807
-    # launches it without PDL, so both replays are checked strictly.
+    # The CUTLASS FP4 kernel used to launch with PDL, and its epilogue read alpha
+    # before the PDL wait (NVIDIA/cutlass#3786). On a GB10 (SM121) the first
+    # replay after the captures was then wrong in up to half the elements.
+    # #10807 launches it without PDL, so both replays are checked strictly.
     _assert_untuned_cutlass_outputs_match(outs[0], ref)
     _assert_untuned_cutlass_outputs_match(outs[1], ref)
 
