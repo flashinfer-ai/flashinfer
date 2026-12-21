@@ -381,7 +381,7 @@ __device__ __forceinline__ void sparse_mla_prefill_math_pc(
       for (int w = 0; w < QK_WARPS; w++) ts += sm.reduce_buf[w * HPB + h];
       sm.l_smem[h] = ts;
     }
-    if (tid == 0) {
+    if (mwarp == 0 && tid == 0) {
       sm.m_smem[gid] = m0;
       sm.m_smem[gid + 8] = m1;
     }
@@ -1017,8 +1017,8 @@ __global__ void __launch_bounds__((Fp8PrefillResources<MT, QkMode, GatherSchedul
     }
 
     // Publish the register-resident row max for the sink-aware normalizer in
-    // the epilogue. Threads sharing a gid computed identical values.
-    if (tid == 0) {
+    // the epilogue. All warps computed the same maximum, so only warp 0 stores it.
+    if (mwarp == 0 && tid == 0) {
       sm.m_smem[gid] = m0;
       sm.m_smem[gid + 8] = m1;
     }
