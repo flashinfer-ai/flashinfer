@@ -1301,6 +1301,7 @@ kernel_cake_warp_decode_6b5216f21144ca9c3cec(const __grid_constant__ CUtensorMap
                     unsigned int stage_work_id = tile_work_id_1 * (unsigned int)K_tiles + (unsigned int)iter_k_4;
                     mbarrier_wait(a_full_addr + (stage_6) * 8, _phase_a_full);
                     mbarrier_wait(b_full_addr + (stage_6) * 8, _phase_b_full);
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     mbarrier_wait(tmem_sfa_full_addr + (stage_6) * 8, _phase_tmem_sfa_full);
                     mbarrier_wait(tmem_sfb_full_addr + (stage_6) * 8, _phase_tmem_sfb_full);
                     asm volatile("tcgen05.fence::after_thread_sync;");

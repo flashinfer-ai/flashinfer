@@ -69,15 +69,15 @@ __device__ __forceinline__ void mbarrier_init(int mbar_addr, int count) {
 
 
 
-// CTA-local pipelines have short, resident producer/consumer edges.  Omitting
-// suspendTimeHint keeps a miss on the lightweight TRYWAIT retry path; the
+// Peer arrivals require a cluster-scope acquire. Omitting suspendTimeHint
+// keeps a miss on the lightweight TRYWAIT retry path; the
 // explicit loop still makes this helper blocking until acquire succeeds.
 __device__ __forceinline__ void mbarrier_wait(int mbar_addr, int phase) {
     asm volatile(
         "{\n\t"
         ".reg .pred P1;\n\t"
         "LAB_WAIT:\n\t"
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64"
+        "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64"
         " P1, [%0], %1;\n\t"
         "@P1 bra.uni DONE;\n\t"
         "bra.uni LAB_WAIT;\n\t"
@@ -203,6 +203,16 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
     const unsigned int taddr = 0;
     const unsigned int tmem_accum = taddr;
 
+    // Paired allocation requires a live peer. Publish both allocations
+    // before any role can consume or deallocate the pair's TMEM.
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+    if (warp == 6) {
+        int _tmem_alloc_hold = smem + 296;
+        asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(_tmem_alloc_hold), "r"(512) : "memory");
+        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
+    }
+
     // ---- Role: epilogue ----
     if (warp <= 3) {
         { // epilogue_main
@@ -235,7 +245,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                 mbarrier_init(tmem_dealloc_addr, 1);
             }
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-            asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+            asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
             asm volatile("barrier.sync 1, 128;" ::: "memory");
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
             asm volatile("barrier.sync 2, %0;" :: "r"(32 * 5) : "memory");
@@ -366,7 +376,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                                     "{\n\t"
                                     ".reg .b32 remAddr32;\n\t"
                                     "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                                    "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                                    "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                                     "}"
                                     :: "r"(acc_empty_addr + (acc_buf) * 8), "r"(cta_rank - 1) : "memory");
                             }
@@ -384,7 +394,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(tmem_dealloc_addr), "r"(cta_rank ^ 1) : "memory");
                 }
@@ -397,7 +407,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
     // ---- Role: dma ----
     if (warp == 4) {
         { // dma_main
-            asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+            asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
             asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&A0))) : "memory");
             asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&B))) : "memory");
             asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&A1))) : "memory");
@@ -463,7 +473,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                         }
                         if (pair_rank_1 == 0) {
                             asm volatile(
-                                "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [%0], %1;"
+                                "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%0], %1;"
                                 :: "r"((full_addr + (ring) * 8) & 0xFEFFFFFF), "r"((uint32_t)(34816)) : "memory");
                         }
                         ring += 1;
@@ -484,11 +494,8 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
             int k_tiles_2 = k_tiles_all_2;
             int pair_id_2 = cta_rank >> 1;
             int k_begin_2 = 0;
-            asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+            asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
             asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&C))) : "memory");
-            int _tmem_alloc_hold = smem + 296;
-            asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(_tmem_alloc_hold), "r"(512) : "memory");
-            asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
             unsigned int mma_ring = 0;
             unsigned int mma_buf = 0;
@@ -603,7 +610,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                     }
                 }
             }
-            asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+            asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
             if (cta_rank == 0) {
                 if (warp == 5) {
                     if (lane == 0) {

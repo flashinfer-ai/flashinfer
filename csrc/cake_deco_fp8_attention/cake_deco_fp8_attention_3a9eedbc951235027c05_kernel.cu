@@ -2191,6 +2191,17 @@ kernel_cake_deco_fp8_attention_3a9eedbc951235027c05(const __grid_constant__ CUte
                 }
                 bx_3 = clc_x_3;
             }
+            // Each MMA warp multicasts an asynchronous release to both CTAs.
+            // Drain every local stage before the cluster exits. Slots before the
+            // next write cursor have already advanced to the opposite parity.
+            #pragma unroll 1
+            for (unsigned int s = 0; s < 2; ++s) {
+                mbarrier_wait_cluster_hint(q_empty_addr + s * 8, _phase_q_empty ^ (s < q_stage_1), 1000000);
+            }
+            #pragma unroll 1
+            for (unsigned int s = 0; s < 4; ++s) {
+                mbarrier_wait_cluster_hint(kv_empty_addr + s * 8, _phase_kv_empty ^ (s < load_stage), 1000000);
+            }
         }
     }
     // ---- Role: mma1 ----

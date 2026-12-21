@@ -4144,7 +4144,7 @@
     },
     {
       "arch": "sm_100a",
-      "closure_sha256": "9888c93868938584085670cf5ad8bb168dc07f2355b699b33589dbf85996feef",
+      "closure_sha256": "bef40a8637026c4874cc6e1b83f7c93294724daa064125d194ba3208e803b7a6",
       "entry": "run",
       "gencode": "-gencode=arch=compute_100a,code=sm_100a",
       "min_cuda": "12.8",
@@ -4156,7 +4156,7 @@
       "path": "aot/cake_gdp_c78137b48d0016494dfd_sm_100a.so",
       "sha256": {
         "csrc/cake_gdp_c78137b48d0016494dfd_binding.cu": "347eefc9592867f88b7213ac148543bdef293505d66341ca09a983a45222d7c2",
-        "csrc/cake_gdp_c78137b48d0016494dfd_kernel.cu": "38becf45d913704c599cf29bd9c9127acb98dbca134a4d727060f17901a11ba1"
+        "csrc/cake_gdp_c78137b48d0016494dfd_kernel.cu": "5b753f447e31b3634e6c533c7e9a7c41506b803938a1bac23e0fa61756925720"
       },
       "sources": [
         "csrc/cake_gdp_c78137b48d0016494dfd_kernel.cu",

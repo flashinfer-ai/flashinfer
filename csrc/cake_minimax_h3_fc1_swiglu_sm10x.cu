@@ -698,9 +698,11 @@ kernel_minimax_h3_fc1_swiglu_bf16(const __grid_constant__ CUtensorMap A, const _
                         }
                     }
                 }
+                asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+                __syncwarp();
                 if (elect_sync()) {
                     asm volatile(
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [%0];"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                         :: "r"((epilogue_done_addr + (epi_stage) * 8) & 0xFEFFFFFF) : "memory");
                 }
                 epi_stage += 1;
@@ -1339,9 +1341,11 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(_tmem_load_7[_lp*2 + 0], _tmem_load_7[_lp*2+1 + 0]));
                     up_pk[_lp + 48] = *(uint32_t*)&_bf2;
                 }
+                asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+                __syncwarp();
                 if (elect_sync()) {
                     asm volatile(
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [%0];"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                         :: "r"((epilogue_done_addr + (acc_stage_1) * 8) & 0xFEFFFFFF) : "memory");
                 }
                 _phase_mainloop_done ^= 1;
@@ -2350,9 +2354,11 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
                     __nv_bfloat162 _bf2 = __float22bfloat162_rn(make_float2(_tmem_load_7[_lp*2 + 0], _tmem_load_7[_lp*2+1 + 0]));
                     up_pk[_lp + 48] = *(uint32_t*)&_bf2;
                 }
+                asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+                __syncwarp();
                 if (elect_sync()) {
                     asm volatile(
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [%0];"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                         :: "r"((epilogue_done_addr + (acc_stage_1) * 8) & 0xFEFFFFFF) : "memory");
                 }
                 _phase_mainloop_done ^= 1;
