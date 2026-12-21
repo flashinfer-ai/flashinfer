@@ -286,7 +286,15 @@ def chunk_gated_delta_product(
     output_state_indices: Optional[torch.Tensor] = None,
     rand_seed: Optional[torch.Tensor] = None,
     philox_rounds: int = 10,
-) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+    state_checkpoints: Optional[torch.Tensor] = None,
+    checkpoint_every_n_tokens: int = 0,
+    checkpoint_after_block: bool = False,
+    checkpoint_dtype: Optional[torch.dtype] = None,
+) -> Union[
+    torch.Tensor,
+    Tuple[torch.Tensor, torch.Tensor],
+    Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor],
+]:
     r"""Chunked Gated DeltaProduct (GDP) attention for prefill.
 
     GDP generalizes :func:`flashinfer.chunk_gated_delta_rule` from one
@@ -371,7 +379,8 @@ def chunk_gated_delta_product(
         ``state_indices`` pool; a dense bfloat16 ``initial_state`` with
         ``output_final_state=True`` and ``output_state=None`` stays on cuDNN to
         preserve its bfloat16 return dtype), with or without
-        ``use_qk_l2norm_in_kernel``.  All other ``"auto"`` calls (including
+        ``use_qk_l2norm_in_kernel``. With checkpoints, auto selection of
+        Cake requires dense FP32 state. All other ``"auto"`` calls (including
         calls without ``cu_seqlens_cpu``) and ``"cudnn"`` run cuDNN's fused
         SM100 linear-attention engine through
         :func:`flashinfer.cudnn.cudnn_chunk_gated_delta_product`.  ``"cake"``
@@ -379,24 +388,25 @@ def chunk_gated_delta_product(
         (:func:`flashinfer.cake_gdp_backend.cake_chunk_gated_delta_product`):
         ``head_size == 128`` with a 64-wide value / state row, one head count
         for q, k and v, ``num_householder`` in 1..4 on an SM90 (H100 / H200)
-        device and 3 on an SM100 (B200 / GB200) or SM103 (B300 / GB300) device; the argument
-        contract is this function's.  The state is float32, bfloat16 or
+        device and 3 on SM100, SM103 or SM107. SM107 requires explicit
+        ``backend="cake"`` selection. The state is float32, bfloat16 or
         float16, one dtype for the initial and the output state (the
         bfloat16-to-float32 conversion above aside): a bfloat16 / float16
         state is read widened exactly and its final value rounded once when
         it is stored, to nearest even, or stochastically with ``rand_seed``.
-        On SM100 / SM103 pools and dense bfloat16 / float16 state tensors
+        On SM100 / SM103 / SM107 pools and dense bfloat16 / float16 state tensors
         may pad the slot stride (see
         ``state_indices``), a dense float32 ``output_state`` must be
         contiguous (a padded dense float32 ``initial_state`` is copied once).
         On SM90 a float32 call without ``output_state_indices`` takes
         contiguous float32 tensors; a bfloat16 / float16 state or
         ``output_state_indices`` runs the pool programs with write slots,
-        whose state tensors follow the SM100 / SM103 rules above.  One Cake kernel launch per call;
-        the split programs add a workspace clear and the item-table upload
+        whose state tensors follow the SM100 / SM103 / SM107 rules above. Selected
+        dense FP32 calls probe the input gates on the GPU and choose between
+        two programs on each replay. The split programs use a workspace and an item-table upload
         (from pinned host memory into a cached device buffer, so the call
         captures into a CUDA graph when ``cu_seqlens_cpu`` is given).  On
-        SM100 / SM103 one launch serves a mixed batch: the plan (the cuts of
+        SM100 / SM103 / SM107 one launch serves a mixed batch: the plan (the cuts of
         the long sequences and the build) is chosen per batch by a modeled
         launch time, and the short sequences run on the least-loaded CTAs
         after the long ones.  On SM90 one launch serves a mixed batch too: a long
@@ -411,7 +421,7 @@ def chunk_gated_delta_product(
         (the split rule reads the host copy); without it the sequence offsets
         are copied to the host once.  On SM90 ``g=None`` runs the kernel's
         unit-gate program and ``beta=None`` the unit-beta program, from a zero
-        state (on SM100 / SM103 unit tensors are filled in); ``g=None``
+        state (on SM100 / SM103 / SM107 unit tensors are filled in); ``g=None``
         together with ``beta=None``, on SM90 a unit-gate / unit-beta call with
         a float32 ``initial_state`` or a float32 ``state_indices`` pool and no
         ``output_state_indices`` (the pool programs fill unit tensors in),
@@ -433,7 +443,7 @@ def chunk_gated_delta_product(
         The Cake backend plans the launch from these host lengths, so a CUDA
         graph it captures is valid only for the batch it captured (the
         sequence offsets, ``N`` and ``T``): a batch with other lengths needs a
-        new capture or an eager call.  On SM100 / SM103 the kernel compares the
+        new capture or an eager call.  On SM100 / SM103 / SM107 the kernel compares the
         planned offsets with ``cu_seqlens`` on the device; a replay over changed
         offsets computes nothing and writes NaN to ``output[0, 0, :2]`` (and to
         ``output_state[0, 0, 0, 0]`` when a dense float32 final state is
@@ -455,7 +465,7 @@ def chunk_gated_delta_product(
         When false, neither pool is modified. Values are not read on the CPU.
         The Cake backend also takes int64 slots (converted once; an entry
         outside the int32 range counts as a slot outside the pool) and slots
-        outside the pool.  On SM100 / SM103 its pools are float32, bfloat16 or
+        outside the pool.  On SM100 / SM103 / SM107 its pools are float32, bfloat16 or
         float16 and may pad the slot stride (a multiple of 4 elements, rows
         dense); the read slot is checked against ``initial_state`` and the
         write slot against ``output_state``: a read slot outside
@@ -464,7 +474,7 @@ def chunk_gated_delta_product(
         float32 pool without ``output_state_indices`` is contiguous, and a
         slot outside either pool starts that sequence from a zero state and
         stores nothing; bfloat16 / float16 pools, or ``output_state_indices``,
-        follow the SM100 / SM103 rules.
+        follow the SM100 / SM103 / SM107 rules.
     output_state_indices : torch.Tensor, optional
         ``backend="cake"`` only: int32 / int64
         ``[num_seqs]`` slots of ``output_state`` the final states are written
@@ -479,7 +489,7 @@ def chunk_gated_delta_product(
         replay).  With it, the final state is rounded stochastically: each
         element takes 16 (bfloat16) or 13 (float16) random bits of a
         Philox-4x32 draw keyed by the seed, through the hardware ``cvt.rs``
-        instruction on SM100 / SM103 and a software form of it on SM90, which
+        instruction on SM100 / SM103 / SM107 and a software form of it on SM90, which
         has no ``cvt.rs``.  One draw covers columns ``k .. k+3`` and
         ``k+64 .. k+67`` (``k`` a multiple of 4 below 64) of one state row,
         and its counter is the element offset of column ``k`` of that row
@@ -495,10 +505,32 @@ def chunk_gated_delta_product(
     philox_rounds : int
         Philox rounds of a stochastic rounding, 5 to 16 (default 10); read
         only with ``rand_seed``.
+    state_checkpoints : torch.Tensor, optional
+        Contiguous output buffer, disjoint from other arguments, of shape
+        ``[capacity, H, V, K]``. Rows are packed in sequence order. For
+        interval ``C > 0``, capacity is ``max(T * num_householder // C + extra, 1)``,
+        with ``extra = 0`` after blocks and ``extra = num_seqs`` before blocks.
+        Only the packed prefix is defined. Empty sequences contribute no rows.
+    checkpoint_every_n_tokens : int
+        Interval in Householder updates, a multiple of 64. Zero disables
+        checkpoints. With three updates per token, use 192 to save every
+        64 real tokens. Cake supports dense FP32 recurrent state on SM100,
+        SM103 and SM107. Long single-sequence, 40-head calls saving FP32
+        states after every 64 tokens can use a parallel prefix scan on SM103
+        and SM107. Other calls use the regular split kernel.
+    checkpoint_after_block : bool
+        For a sequence of ``L`` expanded updates, save after each complete
+        interval (positions ``C, 2*C, ..., floor(L/C)*C``) when true.
+        Otherwise save before each interval (positions ``0, C, ... < L``).
+    checkpoint_dtype : torch.dtype, optional
+        Storage dtype, float32 or ``q.dtype``. Defaults to the supplied
+        checkpoint buffer's dtype, or ``q.dtype`` when allocating.
 
     Returns
     -------
-    torch.Tensor or Tuple[torch.Tensor, torch.Tensor]
+    torch.Tensor or tuple
+        With checkpoints, ``(output, final_state, state_checkpoints)``, with
+        ``final_state=None`` when ``output_final_state=False``. Otherwise
         ``output``, or ``(output, final_state)`` when ``output_final_state``.
 
     Note
@@ -545,6 +577,16 @@ def chunk_gated_delta_product(
             cu_seqlens_cpu,
         )
     )
+    if (
+        backend == "auto"
+        and use_cake
+        and isinstance(checkpoint_every_n_tokens, int)
+        and checkpoint_every_n_tokens
+    ):
+        use_cake = state_indices is None and all(
+            t is None or t.dtype == torch.float32
+            for t in (initial_state, output_state if output_final_state else None)
+        )
     if use_cake:
         from .cake_gdp_backend import cake_chunk_gated_delta_product
 
@@ -567,6 +609,10 @@ def chunk_gated_delta_product(
             output_state_indices=output_state_indices,
             rand_seed=rand_seed,
             philox_rounds=philox_rounds,
+            state_checkpoints=state_checkpoints,
+            checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            checkpoint_after_block=checkpoint_after_block,
+            checkpoint_dtype=checkpoint_dtype,
         )
 
     from .cudnn import cudnn_chunk_gated_delta_product
@@ -586,4 +632,8 @@ def chunk_gated_delta_product(
         output=output,
         output_state=output_state,
         state_indices=state_indices,
+        state_checkpoints=state_checkpoints,
+        checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+        checkpoint_after_block=checkpoint_after_block,
+        checkpoint_dtype=checkpoint_dtype,
     )

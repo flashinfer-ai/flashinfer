@@ -6,7 +6,7 @@ import contextlib
 import dataclasses
 import logging
 import weakref
-from typing import TYPE_CHECKING, Callable, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union
 
 import torch
 import torch.nn as nn
@@ -332,6 +332,7 @@ def _communication_backend(backend, kernel: SplitKernelBackend):
         return dataclasses.replace(
             backend,
             sync_protocol="fence",
+            auto_protocol_token_threshold=None,
             cft=None,
             cft_max_tokens_for_dispatch=None,
             cft_max_tokens_for_combine=None,
@@ -1053,7 +1054,7 @@ class MoEEpSplitLayer(nn.Module):
         comm = self._ensure_communication(t.topk_ids.shape[1])
         timings: dict[str, tuple[torch.cuda.Event, torch.cuda.Event]] = {}
         # Registered backends need not take the keyword unless it is used.
-        extra = (
+        extra: dict[str, Any] = (
             {}
             if t.runtime_max_tokens_per_rank is None
             else {"runtime_max_tokens_per_rank": t.runtime_max_tokens_per_rank}

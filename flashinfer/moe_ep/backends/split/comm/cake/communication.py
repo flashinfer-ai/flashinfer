@@ -10,7 +10,7 @@ symmetric workspace grows with ``ep_size * max_tokens_per_rank``.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Optional, Sequence
 
 from .....core.comm.communication import (
     MoEEpCommParams,
@@ -24,6 +24,7 @@ from ..nvlink_common import (
     nvlink_platform_supported,
     remap_mnnvl_memory,
     unmap_mnnvl_memory,
+    validate_extra_payloads,
 )
 from .config import CakeAlltoAllConfig
 
@@ -49,9 +50,10 @@ def _align(nbytes: int) -> int:
 class CakeAlltoAll(MoEEpCommunication):
     """Rank-major dispatch/combine with the generated Cake kernels.
 
-    ``hidden_states``, its optional scale factors, ``topk_ids`` and
-    ``topk_weights`` travel as payloads of a single dispatch. Received rows
-    beyond each source rank's token count get ``invalid_expert_id`` routing.
+    ``hidden_states``, its optional scale factors, ``topk_ids``,
+    ``topk_weights`` and ``extra_payloads`` travel as payloads of a single
+    dispatch, up to six of them. Received rows beyond each source rank's token
+    count get ``invalid_expert_id`` routing.
     """
 
     # Workspaces shared by instances with the same geometry, keyed by
@@ -220,6 +222,7 @@ class CakeAlltoAll(MoEEpCommunication):
         hidden_states_scale: "torch.Tensor | None" = None,
         runtime_max_tokens_per_rank: Optional[int] = None,
         eplb_local_stats: "torch.Tensor | None" = None,
+        extra_payloads: "Sequence[torch.Tensor]" = (),
         active_rank_mask: "torch.Tensor | None" = None,
     ) -> MoEEpDispatchResult:
         """See :meth:`MoEEpCommunication.dispatch`.
@@ -247,6 +250,9 @@ class CakeAlltoAll(MoEEpCommunication):
                 f"{tuple(eplb_local_stats.shape)}"
             )
         self._check_rank_mask(active_rank_mask)
+        extras = validate_extra_payloads(
+            extra_payloads, hidden_states, topk_ids.shape[0]
+        )
         if topk_ids.dtype != torch.int32:
             topk_ids = topk_ids.to(torch.int32)
 
@@ -257,6 +263,8 @@ class CakeAlltoAll(MoEEpCommunication):
         payloads.append(topk_ids)
         if topk_weights is not None:
             payloads.append(topk_weights)
+        extra_index = len(payloads)
+        payloads.extend(extras)
         dispatch_end = state["payload_offset"] + self.ep_size * tokens_per_rank * sum(
             p.shape[1] * p.element_size() for p in payloads
         )
@@ -267,9 +275,18 @@ class CakeAlltoAll(MoEEpCommunication):
                 "(MoEEpCommParams.dispatch_format, extra_payload_bytes_per_token)"
             )
 
-        recv, combine_offset, eplb_gathered_stats = kernels.dispatch(
+        # The Cake dispatch op packs receive buffers back to back and requires
+        # each cumulative end to stay aligned to its element size; sorting
+        # descending by element size guarantees alignment without padding.
+        order = sorted(
+            range(len(payloads)),
+            key=lambda i: payloads[i].element_size(),
+            reverse=True,
+        )
+        ordered_payloads = [payloads[i] for i in order]
+        ordered_recv, combine_offset, eplb_gathered_stats = kernels.dispatch(
             topk_ids,
-            payloads,
+            ordered_payloads,
             self.workspace,
             self.metainfo,
             tokens_per_rank,
@@ -283,6 +300,9 @@ class CakeAlltoAll(MoEEpCommunication):
             enable_pdl=self.config.enable_pdl,
             recv_view_cache=state["views"],
         )
+        recv: list[torch.Tensor] = [ordered_recv[0]] * len(payloads)
+        for pos, orig_idx in enumerate(order):
+            recv[orig_idx] = ordered_recv[pos]
         kernels.sanitize_expert_ids(
             recv[expert_id_index],
             self.workspace,
@@ -308,6 +328,7 @@ class CakeAlltoAll(MoEEpCommunication):
             else None,
             tokens_per_rank=tokens_per_rank,
             eplb_gathered_stats=eplb_gathered_stats,
+            extra_payloads=tuple(recv[extra_index:]),
         )
 
     def get_combine_input_buffer(self, dtype: "torch.dtype") -> "torch.Tensor":
