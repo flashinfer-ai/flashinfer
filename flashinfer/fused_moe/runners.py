@@ -12636,6 +12636,16 @@ class _CudnnGroupedGemmRunnerBase(MoERunner):
 
         return extras + (int(cudnn.backend_version()),)
 
+    def _plan_list_key(self) -> tuple:
+        """Tactic cache-key fields that decide which plans the indices refer to.
+
+        They go into the tactic lookup key but not into the runner's ``__hash__``.
+        """
+        return ()
+
+    def _input_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+        return super()._input_cache_key_extras(inputs) + self._plan_list_key()
+
 
 class CudnnGroupedGemmBf16Runner(_CudnnGroupedGemmRunnerBase):
     """BF16 MoE over ``grouped_mm_bf16``; no extra packed inputs."""
@@ -12809,6 +12819,22 @@ class _CudnnGroupedGemmBlockScaleRunnerBase(_CudnnGroupedGemmRunnerBase):
     _segment_alignment = _BLOCK_SCALE_TILE
     _block_size: ClassVar[int]
     _block_scale_dtype: ClassVar[torch.dtype]
+
+    def _plan_list_key(self) -> tuple:
+        # The tactic indices number the plans left after the engine exclusion. So
+        # the key holds the engines left out of this runner's graph. Settings of
+        # FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES that leave out the same engines share it.
+        # With nothing left out the indices are the ones before the exclusion
+        # existed, and so is the key: tactics saved then are still found.
+        from ..grouped_mm.cudnn.core import (
+            _block_scale_excluded_engines,
+            _token_is_fp4,
+        )
+
+        excluded = _block_scale_excluded_engines(
+            self.device, _token_is_fp4(self._x_dtype)
+        )
+        return (excluded,) if excluded else ()
 
     @property
     def _hidden_states_scale_input(self) -> int:
@@ -13185,7 +13211,12 @@ class _GroupedGemmStageRunner(TunableRunner):
         )
 
     def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
-        return (*self.parent._cache_key_extras(), "stage", self.stage)
+        return (
+            *self.parent._cache_key_extras(),
+            *self.parent._plan_list_key(),
+            "stage",
+            self.stage,
+        )
 
     def __hash__(self) -> int:
         return hash((hash(self.parent), "stage", self.stage))
