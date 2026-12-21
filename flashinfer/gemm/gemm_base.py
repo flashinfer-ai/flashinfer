@@ -10619,7 +10619,8 @@ def _cudnn_gemm_fp4_runner(tuning_config):
 
 
 _FP4_PACKED_DTYPES = frozenset({torch.uint8, get_native_fp4_dtype()})
-_FP4_SCALE_DTYPES = frozenset({torch.float8_e4m3fn, torch.uint8})
+_NVFP4_SCALE_DTYPES = frozenset({torch.float8_e4m3fn, torch.uint8})
+_MXFP4_SCALE_DTYPES = frozenset({torch.uint8})
 _MM_FP4_OUT_DTYPES = (torch.bfloat16, torch.float16)
 
 
@@ -10653,12 +10654,15 @@ def _check_mm_fp4_problem_size(
             f"a and b must have float4_e2m1fn_x2 packed into uint8. "
             f"Got {a.dtype} and {b.dtype}."
         )
-    if (
-        a_descale.dtype not in _FP4_SCALE_DTYPES
-        or b_descale.dtype not in _FP4_SCALE_DTYPES
-    ):
+    scale_dtypes = _NVFP4_SCALE_DTYPES if use_nvfp4 else _MXFP4_SCALE_DTYPES
+    if a_descale.dtype not in scale_dtypes or b_descale.dtype not in scale_dtypes:
+        expected = (
+            "NVFP4 E4M3 (float8_e4m3fn or uint8)"
+            if use_nvfp4
+            else "MXFP4 UE8M0 (uint8)"
+        )
         raise ValueError(
-            f"a_descale and b_descale must have float8_e4m3fnx2 packed into uint8. "
+            f"a_descale and b_descale must hold {expected} scales. "
             f"Got {a_descale.dtype} and {b_descale.dtype}."
         )
     if alpha is not None and alpha.dtype != torch.float:
@@ -12656,10 +12660,12 @@ def mm_fp4(
         Mat2 tensor, shape (k, n), should be column major, fp4 e2m1fn_x2 or uint8.
 
     a_descale: torch.Tensor
-        Block scale tensor for A, shape (m, k // block_size), float8_e4m3fn or uint8.
+        Block scales for A, shape (m, k // block_size) before padding.
+        NVFP4 uses E4M3 (float8_e4m3fn or uint8), MXFP4 uses UE8M0 (uint8).
 
     b_descale: torch.Tensor
-        Block scale tensor for B, shape (k, n // block_size), float8_e4m3fn or uint8.
+        Transpose of B's block scales, shape (k // block_size, n) before padding.
+        The same encoding rules apply as for a_descale.
 
     alpha: Optional[torch.Tensor]
         Global scale tensor, float scalar, or a float32 tensor of ``m``
@@ -12715,6 +12721,7 @@ def mm_fp4(
     use_nvfp4: bool
         Whether to use nvfp4 quantization or mxfp4 quantization, defaults to ``True``.
         See the ``block_size`` parameter for related constraints.
+        For raw uint8 scales, the caller must supply the matching encoding.
 
     enable_pdl: bool
         Whether to enable Programmatic Dependent Launch (PDL) for the ``cute_dsl``
