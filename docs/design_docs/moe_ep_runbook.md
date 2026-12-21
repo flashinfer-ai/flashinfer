@@ -8,6 +8,23 @@ stack. For the design/architecture, see
 
 ## Build & test environment
 
+### Batch-invariant MegaMoE
+
+The base installation requires `nvidia-cudnn-frontend>=1.36.0`. For rollout
+on multiple GPUs, use a CUDA 13 environment with NVSHMEM. The EP container
+and FlashInfer's `sm107` extra already include `nvshmem4py-cu13>=0.3.1`.
+To add it to another CUDA 13 installation, install cuDNN Frontend's
+communication extra.
+
+```shell
+python -m pip install 'nvidia-cudnn-frontend[cutedsl,comm]>=1.36.0' torch-c-dlpack-ext
+```
+
+Single-GPU rollout needs no NVSHMEM initialization. See
+[Batch-invariant MegaMoE](moe_ep_architecture.md#batch-invariant-megamoe)
+for supported activation and weight formats, compiler versions, migration
+from provider-specific weights and graph capture.
+
 ### Create the container
 
 Tested on 1×4 GB200 GPUs.
@@ -740,7 +757,8 @@ This applies to SM100 NVFP4/NVFP4, MXFP8/MXFP8 (E4M3 or E5M2), and
 MXFP8 activations with MXFP4 weights. Warm up as above, then call
 `layer.get_tuned_config()` to get the selected variant and its knobs.
 GenPhase participates when its existing feature and geometry checks pass.
-Batch-invariant and unfinalized execution require an explicit variant.
+Unfinalized execution requires an explicit variant. Batch-invariant layers
+use cuDNN's default plan and skip this variant search.
 
 The search retains the three admitted geometries and original/two/four/eight-wave
 grouped hints. It checks a sampled Torch oracle before and after timing, then

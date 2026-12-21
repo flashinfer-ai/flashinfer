@@ -121,7 +121,7 @@ else
   CUDA_PYTHON="cuda-python==${CUDA_MAJOR}.${CUDA_MINOR}"
 fi
 if [[ "${CUDA_TAG}" == cu13* ]]; then
-  NVSHMEM4PY="nvshmem4py-cu13"
+  NVSHMEM4PY="nvshmem4py-cu13>=0.3.1"
   CUDNN_PACKAGE="nvidia-cudnn-cu13"
 else
   # nvshmem4py-cu12 declares <=12.9. PEP 440 treats 12.9.7 as newer than

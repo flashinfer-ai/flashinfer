@@ -39,16 +39,17 @@ class Sm100_Bf16_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(Sm100_Bf16_Cutedsl_MegaMoeConf
     situ_linear_beta: float | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
-        from ..common.a16_batch_invariant import validate_a16_batch_invariant
+        if self.batch_invariant is not False:
+            from ...cudnn_config import cudnn_contract
+
+            cudnn_contract(self)
+            return
         from ..common.activation_batch_invariant import (
             batch_invariant_activation_fields,
         )
 
-        if not self.batch_invariant and batch_invariant_activation_fields(self):
-            raise ValueError("W8A16 activation variants require batch_invariant=True")
-        validate_a16_batch_invariant(
-            self, self.knobs if isinstance(self.knobs, dict) else None
-        )
+        if batch_invariant_activation_fields(self):
+            raise ValueError("W8A16 MegaMoE requires standard SwiGLU")
         validate_finalize_mode(
             self.finalize_mode,
             (

@@ -93,6 +93,11 @@ def create_mega_kernel(config: object) -> MegaKernelBackend:
         available = _available_mega_kernels()
         raise KeyError(f"unknown mega kernel {name!r}; available: {available}")
     _warn_if_deprecated_mega_name(name)
+    if getattr(config, "batch_invariant", False) is not False:
+        # Dispatch before selecting native variants or consulting their caches.
+        from ...backends.mega.kernel.cudnn import CudnnMegaKernel
+
+        return CudnnMegaKernel(config)
     return _MEGA_KERNEL_REGISTRY[name].create(config)
 
 

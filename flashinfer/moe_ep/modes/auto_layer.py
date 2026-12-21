@@ -447,30 +447,8 @@ class MoEEpAutoLayer(nn.Module):
             "recv_count",
             "num_tokens_per_expert",
         ):
-            allowed = self._numerical_contract.get("batch_invariant") is not None and (
-                name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const")
-                and self._numerical_contract["quantization"] in ("nvfp4", "bf16_nvfp4")
-                or name == "fc1_activation_per_token_scale"
-                and self._numerical_contract.get("per_token_activation", False)
-            )
-            if getattr(t, name) is not None and not allowed:
+            if getattr(t, name) is not None:
                 raise ValueError(f"EP selection does not accept {name}")
-            if allowed and getattr(t, name) is not None:
-                value = getattr(t, name)
-                count = (
-                    t.num_tokens
-                    if name == "fc1_activation_per_token_scale"
-                    else self._fleet.num_experts // self._bootstrap.world_size
-                )
-                if (
-                    value.dtype != torch.float32
-                    or value.device != t.hidden_states.device
-                    or tuple(value.shape) != (count,)
-                    or not value.is_contiguous()
-                ):
-                    raise ValueError(
-                        f"EP selection {name} must be contiguous FP32 [{count}] on the input device"
-                    )
         if t.output is not None and (
             t.output.shape != t.hidden_states.shape
             or t.output.dtype != torch.bfloat16

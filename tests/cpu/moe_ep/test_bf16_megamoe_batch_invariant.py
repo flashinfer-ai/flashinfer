@@ -9,8 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 from flashinfer.moe_ep import (
-    BootstrapConfig,
-    FleetParams,
     Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig,
 )
 from flashinfer.moe_ep.backends.mega.kernel.sm100.common.batch_invariant import (
@@ -242,7 +240,7 @@ def test_smem_capacity_uses_explicit_arch_or_current_device(monkeypatch):
             bf16_batch_invariant_smem_capacity(arch)
 
 
-def test_sm107_resource_filter_and_receipt_share_the_same_arch(monkeypatch):
+def test_sm107_resource_filter_respects_arch(monkeypatch):
     import flashinfer.moe_ep.backends.mega.kernel.sm100.common.batch_invariant as policy
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import autotune
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.tuner import (
@@ -251,9 +249,6 @@ def test_sm107_resource_filter_and_receipt_share_the_same_arch(monkeypatch):
 
     base = _config()
     knobs = {"mma_tiler_mnk": (128, 256, 256)}
-    public = Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(
-        intermediate_size=256, top_k=2, batch_invariant=True, knobs=knobs
-    )
     monkeypatch.setattr(
         "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.tuning_protocol.choose_knobs",
         lambda _frontend, _launch, candidates, **kwargs: kwargs["candidate_filter"](
@@ -276,16 +271,6 @@ def test_sm107_resource_filter_and_receipt_share_the_same_arch(monkeypatch):
                 for candidate in candidates
             )
             is expected
-        )
-    # Explicit receipt arch owns admission even on a different current device.
-    monkeypatch.setattr(policy, "bf16_batch_invariant_arch", lambda: "sm_100")
-    assert policy.bf16_batch_invariant_fingerprint(
-        public, hidden=256, num_experts=2, arch="sm_107"
-    ) == spec_fingerprint(256, 256, 2, 2, arch="sm_107")
-    monkeypatch.setattr(policy, "bf16_batch_invariant_arch", lambda: "sm_107")
-    with pytest.raises(ValueError, match="shared-memory bytes"):
-        policy.bf16_batch_invariant_fingerprint(
-            public, hidden=256, num_experts=2, arch="sm_100"
         )
 
 
@@ -456,10 +441,6 @@ def test_geometry_overrides_derive_cta_and_cluster_consistently(geometry):
 
     base = _config(hidden=224)
     knobs = {"mma_tiler_mnk": geometry.mma_tiler_mnk}
-    public = Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(
-        intermediate_size=256, top_k=2, batch_invariant=True, knobs=knobs
-    )
-    assert public.knobs == knobs
     assert is_valid_bf16_for_config(base, knobs)
     for apply in (with_knobs, with_checked_knobs):
         config = apply(base, knobs)
@@ -732,51 +713,6 @@ def test_factory_rejects_invalid_selected_plan_before_allocation(
         )
 
 
-@pytest.mark.parametrize(
-    "hidden,intermediate,tile,message",
-    [
-        (32, 128, (128, 128, 128), "rounding each to 64"),
-        (256, 64, (128, 128, 256), "rounding each to 64"),
-        (256, 256, (128, 256, 256), "shared-memory bytes"),
-    ],
-)
-def test_public_receipt_checks_pinned_plan_with_complete_dimensions(
-    hidden, intermediate, tile, message
-):
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.common.batch_invariant import (
-        bf16_batch_invariant_fingerprint,
-    )
-
-    public = Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(
-        intermediate_size=intermediate,
-        top_k=2,
-        batch_invariant=True,
-        knobs={"mma_tiler_mnk": tile},
-    )
-    # Public construction can defer checks until FleetParams supplies H/E;
-    # once those values are available, metadata must reject unusable plans.
-    with pytest.raises(ValueError, match=message):
-        bf16_batch_invariant_fingerprint(
-            public, hidden=hidden, num_experts=2, arch="sm_100"
-        )
-
-
-def test_public_receipt_for_valid_pinned_geometry_is_still_canonical():
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.common.batch_invariant import (
-        bf16_batch_invariant_fingerprint,
-    )
-
-    public = Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(
-        intermediate_size=256,
-        top_k=2,
-        batch_invariant=True,
-        knobs={"mma_tiler_mnk": (128, 256, 256)},
-    )
-    assert bf16_batch_invariant_fingerprint(
-        public, hidden=224, num_experts=2, arch="sm_100"
-    ) == spec_fingerprint(224, 256, 2, 2, arch="sm_100")
-
-
 def test_new_geometry_cache_records_invalidate_v2_and_roundtrip_tuples(
     monkeypatch, tmp_path
 ):
@@ -911,9 +847,7 @@ assert not any(name == prefix or name.startswith(prefix + '.') for name in sys.m
     ],
 )
 def test_mutated_public_config_is_rechecked_before_backend_creation(changes):
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.bf16_bf16_bf16_cutedsl.backend import (
-        Bf16CutedslMegaKernelBackend,
-    )
+    from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
     config = Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(
         intermediate_size=256, top_k=2, batch_invariant=True
@@ -921,7 +855,7 @@ def test_mutated_public_config_is_rechecked_before_backend_creation(changes):
     for name, value in changes.items():
         setattr(config, name, value)
     with pytest.raises(ValueError, match="batch_invariant"):
-        Bf16CutedslMegaKernelBackend(config)
+        create_mega_kernel(config)
 
 
 @pytest.mark.parametrize("candidate", (None, 0, 1))
@@ -977,16 +911,13 @@ def test_outer_selector_accepts_schedule_variants_of_one_calculation(candidate):
         top_k=2,
         batch_invariant=True,
         gate_up_clamp=2.0,
-        knobs={"load_balance_mode": "static"},
+        knobs="auto",
     )
     right = dataclasses.replace(
         left,
         gate_up_clamp=None,
         activation_clamp=2.0,
-        knobs={
-            "load_balance_mode": "atomic_counter",
-            "token_back_mode": "reuse_dispatch_warps",
-        },
+        knobs={},
     )
     config = AutoConfig(
         candidates=(MegaConfig(megakernel=left), MegaConfig(megakernel=right)),
@@ -1089,50 +1020,6 @@ def test_poisoned_cache_fails_before_allocating_or_launching(monkeypatch, tmp_pa
             apply_routing_weights_before_fc2=True,
         )
     assert not (tmp_path / "knobs.json").exists()
-
-
-def test_public_backend_propagates_and_isolates_policy(monkeypatch):
-    import torch
-
-    import flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification as package
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.bf16_bf16_bf16_cutedsl.backend import (
-        Bf16CutedslMegaKernelBackend,
-    )
-
-    fleet = FleetParams(num_experts=2, max_tokens_per_rank=257, token_hidden_size=256)
-    captured = {}
-
-    def fake_factory(*args, **kwargs):
-        captured.update(kwargs)
-        return SimpleNamespace()
-
-    monkeypatch.setattr(package, "get_symm_buffer_for_bf16_mega_moe", fake_factory)
-    # Pool identity only needs a stable device id; never create a CUDA context.
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    public = Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(
-        intermediate_size=256,
-        top_k=2,
-        batch_invariant=True,
-        apply_routing_weights_before_fc2=False,
-        knobs={},
-    )
-    backend = Bf16CutedslMegaKernelBackend(public)
-    backend.bind_ep_bootstrap(
-        BootstrapConfig(rank=0, world_size=1, auto_bootstrap=False)
-    )
-    backend._allocate_workspace(fleet)
-    assert captured["batch_invariant"] is True
-    assert captured["apply_routing_weights_before_fc2"] is False
-    key = backend._tuning_key(fleet)
-    assert key["batch_invariant"] is True
-    assert key["batch_invariant_version"] == BF16_BATCH_INVARIANT_VERSION
-    assert key["apply_routing_weights_before_fc2"] is False
-    plain = Bf16CutedslMegaKernelBackend(
-        dataclasses.replace(public, batch_invariant=False)
-    )
-    plain.bind_ep_bootstrap(BootstrapConfig(rank=0, world_size=1, auto_bootstrap=False))
-    assert backend._workspace_pool_key(fleet) != plain._workspace_pool_key(fleet)
-    assert backend._tuning_key(fleet) != plain._tuning_key(fleet)
 
 
 def test_cache_requires_the_arithmetic_fingerprint(monkeypatch, tmp_path):

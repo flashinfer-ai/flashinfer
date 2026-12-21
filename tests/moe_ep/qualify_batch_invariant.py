@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Focused MegaMoE BI proof, end-to-end and physical EP qualification.
+"""Qualify cuDNN MegaMoE BI host contracts, rollout and physical EP.
 
-Run from a provisioned SM100/SM103/SM107 environment. Unsupported numerical
-classes are explicitly deselected; missing dependencies, skips, empty runs and
-missing Lean are failures. Ordinary pytest suites retain their optional gates.
+Run from a provisioned SM100/SM103/SM107 environment. The GPU suites deselect
+unsupported formats. Missing dependencies, skips and empty runs are failures.
 """
 
 from __future__ import annotations
@@ -14,59 +13,18 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
 import signal
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-LEAN_DIR = ROOT / "flashinfer/batch_invariant/lean"
 FAMILIES = ("bf16", "nvfp4", "mxfp4", "mxfp8", "a16")
 SUPPORTED_CAPABILITIES = {(10, 0), (10, 3), (10, 7)}
 
 
-def suite_files(suite, families):
-    if suite == "host":
-        return [
-            *(
-                (
-                    "tests/batch_invariant/test_megamoe_lean.py"
-                    if family == "bf16"
-                    else f"tests/batch_invariant/test_{family}_megamoe_lean.py"
-                )
-                for family in families
-            ),
-            "tests/batch_invariant/test_megamoe_numerical_variants_lean.py",
-            "tests/cpu/moe_ep/test_legacy_autotune_collective_failures.py",
-            "tests/cpu/moe_ep/test_blackwell_bi_outer_autoconfig.py",
-        ]
-    files = [
-        f"tests/moe_ep/test_{family}_megamoe_batch_invariant.py" for family in families
-    ]
-    if any(family in ("nvfp4", "mxfp4", "mxfp8") for family in families):
-        files += ["tests/moe_ep/test_megamoe_quantized_tiles_batch_invariant.py"]
-    if any(family in ("bf16", "nvfp4", "mxfp4", "mxfp8") for family in families):
-        files += ["tests/moe_ep/test_megamoe_numerical_variants.py"]
-    if any(family in ("bf16", "nvfp4", "a16") for family in families):
-        files += ["tests/moe_ep/test_blackwell_bi_outer_autoconfig.py"]
-    return files
-
-
-def require_lean():
-    lake = shutil.which("lake")
-    if lake is None:
-        raise RuntimeError(
-            "BI qualification requires the pinned Lean toolchain; lake is missing"
-        )
-    pinned = (LEAN_DIR / "lean-toolchain").read_text().strip().rsplit(":v", 1)[-1]
-    result = subprocess.run(
-        [lake, "--version"], cwd=LEAN_DIR, capture_output=True, text=True, timeout=30
-    )
-    if result.returncode or f"Lean version {pinned}" not in result.stdout:
-        raise RuntimeError(
-            f"BI qualification requires Lean {pinned}: {result.stdout} {result.stderr}"
-        )
-    return lake
+def suite_files(suite):
+    directory = "tests/cpu/moe_ep" if suite == "host" else "tests/moe_ep"
+    return [f"{directory}/test_cudnn_megamoe_batch_invariant.py"]
 
 
 def preflight_gpu(world_size, expected_arch=None, *, allow_unsupported=False):
@@ -104,53 +62,21 @@ def preflight_gpu(world_size, expected_arch=None, *, allow_unsupported=False):
     return arch
 
 
-def supported_case(nodeid, params, arch):
-    if not any(
-        name in nodeid
-        for name in (
-            "megamoe_batch_invariant.py",
-            "megamoe_quantized_tiles_batch_invariant.py",
-            "test_megamoe_numerical_variants.py",
-            "test_blackwell_bi_outer_autoconfig.py",
-        )
-    ):
-        return True
-    source, _, case = nodeid.partition("::")
-    # The shared A16 provider exposes this ABI on Rubin. Block-scaled Rubin
-    # providers do not; admit only the two cases qualified on native SM107.
-    a16_persistent = Path(
-        source
-    ).name == "test_a16_megamoe_batch_invariant.py" and case in (
-        "test_w8a16_batch_invariant_persistent_live_count[w8a16_e4m3]",
-        "test_w8a16_batch_invariant_persistent_live_count[w8a16_e5m2]",
-    )
-    if arch == "sm_107" and (
-        params.get("provider") == "legacy"
-        or ("persistent_live_count" in nodeid and not a16_persistent)
-        or "blackwell_only" in nodeid
-    ):
-        return False
-    if arch != "sm_107" and params.get("kind") == "mxfp4":
-        return False
-    if (
-        ("test_mxfp8_" in nodeid or str(params.get("kind", "")).startswith("mxfp8_"))
-        and params.get("provider") == "legacy"
-        and params.get("early") is False
-    ):
-        return False
-    return True
-
-
-def _native_case_supported(item, arch):
+def _supported_case(item, arch, families=FAMILIES):
     params = getattr(getattr(item, "callspec", None), "params", {})
-    if str(params.get("kind", "")).startswith("w8a16"):
-        from flashinfer.moe_ep.core.validation.common import (
-            is_bf16_mxfp8_cutedsl_supported,
-        )
+    kind = params.get("kind")
+    if kind is None:
+        return True
+    family = "a16" if kind.startswith(("w4a16", "w8a16")) else kind.split("_", 1)[0]
+    if family not in families:
+        return False
+    if family == "a16":
+        # CuTe DSL selects its own compiler, which can differ from torch.version.cuda.
+        from cutlass import CUDA_VERSION
 
-        if not is_bf16_mxfp8_cutedsl_supported():
-            return False
-    return supported_case(item.nodeid, params, arch)
+        minimum = (13, 2) if kind == "w4a16" else (13, 0)
+        return (CUDA_VERSION.major, CUDA_VERSION.minor) >= minimum
+    return kind != "mxfp4" or arch == "sm_107"
 
 
 def configure_native_qualification(config, items, capability, collecting):
@@ -170,9 +96,7 @@ def configure_native_qualification(config, items, capability, collecting):
         ):
             retained.append(item)
             continue
-        if capability not in SUPPORTED_CAPABILITIES or _native_case_supported(
-            item, arch
-        ):
+        if capability not in SUPPORTED_CAPABILITIES or _supported_case(item, arch):
             retained.append(item)
             qualified.append(item)
         else:
@@ -210,7 +134,7 @@ def configure_native_qualification(config, items, capability, collecting):
 
 
 class QualificationGate:
-    def __init__(self, arch=None, expected_sources=()):
+    def __init__(self, arch=None, expected_sources=(), families=FAMILIES):
         # Planning can run before the test environment is installed.
         import pytest
 
@@ -232,6 +156,7 @@ class QualificationGate:
 
         self.pytest_runtest_makereport = pytest_runtest_makereport
         self.arch = arch
+        self.families = families
         self.passed = 0
         self.skipped = []
         self.deselected = []
@@ -244,10 +169,8 @@ class QualificationGate:
             return
         retained, excluded = [], []
         for item in items:
-            params = getattr(getattr(item, "callspec", None), "params", {})
-            (
-                retained if supported_case(item.nodeid, params, self.arch) else excluded
-            ).append(item)
+            selected = _supported_case(item, self.arch, self.families)
+            (retained if selected else excluded).append(item)
         if excluded:
             self.deselected.extend(item.nodeid for item in excluded)
             config.hook.pytest_deselected(items=excluded)
@@ -286,20 +209,7 @@ def worker(args):
     output = Path(args.output_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
     arch = None
-    if args.suite == "host":
-        require_lean()
-        # Keep generated build products outside the checked-out package.
-        lean_copy = output / "lean"
-        shutil.copytree(
-            LEAN_DIR,
-            lean_copy,
-            ignore=shutil.ignore_patterns(".lake"),
-            dirs_exist_ok=True,
-        )
-        from flashinfer.moe_ep.batch_invariant import lean_cases
-
-        lean_cases.LEAN_DIR = str(lean_copy)
-    else:
+    if args.suite != "host":
         import torch
 
         world = int(os.environ.get("WORLD_SIZE", "1")) if args.suite == "multi" else 1
@@ -313,8 +223,8 @@ def worker(args):
         else:
             os.environ["MEGA_NO_DIST"] = "1"
     rank = int(os.environ.get("RANK", "0"))
-    files = suite_files(args.suite, args.families)
-    gate = QualificationGate(arch, files)
+    files = suite_files(args.suite)
+    gate = QualificationGate(arch, files, args.families)
     arguments = [
         *files,
         "-v",
@@ -399,7 +309,11 @@ def main():
         "--suite", choices=("host", "single", "multi", "all"), default="all"
     )
     parser.add_argument(
-        "--families", nargs="+", choices=FAMILIES, default=list(FAMILIES)
+        "--families",
+        nargs="+",
+        choices=FAMILIES,
+        default=list(FAMILIES),
+        help="GPU format families (a16 covers W4A16 and W8A16)",
     )
     parser.add_argument("--arch", choices=("sm_100", "sm_103", "sm_107"))
     parser.add_argument("--world-size", choices=(2, 4, 8), type=int, default=4)
@@ -432,8 +346,6 @@ def main():
         print(json.dumps(manifest, indent=2))
         return
     try:
-        if "host" in stages:
-            require_lean()
         if args.suite != "host":
             manifest["arch"] = preflight_gpu(
                 args.world_size if "multi" in stages else 1, args.arch

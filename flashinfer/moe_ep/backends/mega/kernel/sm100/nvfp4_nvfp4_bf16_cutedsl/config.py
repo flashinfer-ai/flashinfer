@@ -112,22 +112,12 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     shared_expert: Sm100SharedExpertConfig | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
-        validate_shared_config(self)
-        if type(self.batch_invariant) is not bool:
-            raise ValueError("batch_invariant must be a bool.")
-        if self.batch_invariant:
-            from ..common.nvfp4_batch_invariant import validate_nvfp4_batch_invariant
+        if self.batch_invariant is not False:
+            from ...cudnn_config import cudnn_contract
 
-            if self.kernel_name == "sm100_nvfp4_nvfp4_bf16_cutedsl_internal":
-                raise ValueError("cutedsl_internal does not support batch invariance.")
-            if self.kernel_name not in (
-                "sm100_nvfp4_nvfp4_bf16_cutedsl",
-                "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
-            ):
-                raise ValueError(
-                    "batch_invariant requires a specified NVFP4 CuTeDSL backend"
-                )
-            validate_nvfp4_batch_invariant(self, arch="sm_100")
+            cudnn_contract(self)
+            return
+        validate_shared_config(self)
         validate_finalize_mode(
             self.finalize_mode, tuple(FinalizeMode), self.num_valid_tokens_tensor
         )
@@ -164,9 +154,7 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
                 raise ValueError(
                     "situ_linear_beta must be positive and finite when set."
                 )
-            if not self.batch_invariant and (
-                self.gate_up_clamp is not None or self.activation_clamp is not None
-            ):
+            if self.gate_up_clamp is not None or self.activation_clamp is not None:
                 raise ValueError("activation clamps are not supported with SiTU.")
         elif self.situ_beta is not None or self.situ_linear_beta is not None:
             raise ValueError("SiTU parameters require activation='situ'.")

@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""CPU admission, numerical identity and persisted-plan checks for NVFP4 BI."""
+"""Host checks for the NVFP4 MegaMoE shims, caches and input staging."""
 
 from copy import deepcopy
 from dataclasses import replace
@@ -9,166 +9,13 @@ import json
 import pytest
 import torch
 
-from flashinfer.moe_ep import (
-    AutoConfig,
-    BootstrapConfig,
-    FinalizeMode,
-    FleetParams,
-    MegaConfig,
-    Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig as BlackwellConfig,
-    Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig as RubinConfig,
-)
 from flashinfer.moe_ep.backends.mega.kernel.sm100.common.nvfp4_batch_invariant import (
     NVFP4_BATCH_INVARIANT_VERSION,
     nvfp4_batch_invariant_default_knobs,
     nvfp4_batch_invariant_fingerprint,
 )
-from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.usefixtures("host_only_cuda")]
-
-
-def _public(provider="legacy", **kwargs):
-    if provider.startswith("sm107"):
-        cls = RubinConfig
-        if provider.endswith("genphase"):
-            kwargs = dict(
-                kernel_variant="genphase",
-                cluster_shape_mn=(4, 1),
-                fc2_use_bulk=True,
-                **kwargs,
-            )
-    else:
-        cls = BlackwellConfig
-        selector = "sm100_nvfp4_nvfp4_bf16_cutedsl"
-        if provider == "legacy":
-            selector += "_legacy"
-        kwargs = dict(kernel_name=selector, **kwargs)
-        if provider == "genphase":
-            kwargs = dict(kernel_variant="genphase", **kwargs)
-    return cls(intermediate_size=256, top_k=2, batch_invariant=True, **kwargs)
-
-
-def _backend(provider, **kwargs):
-    backend = create_mega_kernel(_public(provider, **kwargs))
-    backend.bind_ep_bootstrap(
-        BootstrapConfig(world_size=1, rank=0, auto_bootstrap=False)
-    )
-    return backend
-
-
-def _fleet(capacity=16):
-    return FleetParams(
-        num_experts=4, max_tokens_per_rank=capacity, token_hidden_size=256
-    )
-
-
-@pytest.mark.parametrize(
-    "provider", ["legacy", "standard", "genphase", "sm107-standard", "sm107-genphase"]
-)
-def test_public_receipt_matches_actual_workspace_arithmetic(provider, monkeypatch):
-    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", "off")
-    backend = _backend(provider, gate_up_clamp=7.0, input_norm_const=2.0)
-    fleet = _fleet()
-    config = backend._config
-    arch = "sm_107" if provider.startswith("sm107") else "sm_100"
-    expected = nvfp4_batch_invariant_fingerprint(
-        config, hidden=256, num_experts=4, arch=arch, public_inputs=True
-    )
-    if provider == "legacy":
-        knobs = backend._workspace_knobs(fleet)
-        assert knobs["mma_tiler_mnk"] == (256, 128, 256)
-    else:
-        actual = (
-            backend._resolved_config(fleet)
-            if provider.startswith("sm107")
-            else backend._workspace_config(fleet)
-        )
-        assert actual.batch_invariant
-        assert actual.input_norm_const == 2.0
-        assert (
-            actual.has_fc1_alpha,
-            actual.has_fc2_alpha,
-            actual.has_fc1_norm_const,
-        ) == (True, True, True)
-        assert nvfp4_batch_invariant_fingerprint(actual, arch=arch) == expected
-    assert backend.batch_invariant_fingerprint(fleet) == expected
-    assert backend.batch_invariant_fingerprint(_fleet(64)) == expected
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"enable_in_kernel_fc2_reduce": True},
-        {"combine_dtype": "fp32"},
-        {"finalize_mode": FinalizeMode.CAKE},
-        {"finalize_mode": FinalizeMode.NONE, "combine_dtype": "mxfp8"},
-        {"activation": "situ", "situ_beta": -1.0},
-        {"swiglu_alpha": 1.702},
-        {"enable_fc1_activation_per_token_scale": 1},
-        {"knobs": {"unknown_future_knob": False}},
-        {"knobs": {"mma_tiler_mnk": (256, 256, 256)}},
-        {"knobs": {"in_kernel_fc2_reduce": True}},
-    ],
-)
-def test_public_rejects_unsupported_arithmetic_before_allocation(kwargs):
-    with pytest.raises(ValueError):
-        _public(**kwargs)
-
-
-def test_rubin_rejects_cross_variant_auto_and_wrong_geometry():
-    with pytest.raises(ValueError, match="kernel_variant='auto'"):
-        _public("sm107-standard", kernel_variant="auto", knobs="auto")
-    with pytest.raises(ValueError, match="mma_tiler_mnk"):
-        _public("sm107-standard", mma_tiler_mnk=(256, 256, 256))
-
-
-@pytest.mark.parametrize("cls", [BlackwellConfig, RubinConfig])
-@pytest.mark.parametrize("top_k", [0, 33, True, 2.0])
-def test_top_k_rejected_before_backend_allocation(cls, top_k):
-    with pytest.raises(ValueError, match="top_k"):
-        cls(intermediate_size=192, top_k=top_k, batch_invariant=True, knobs="auto")
-
-
-@pytest.mark.parametrize("cls", [BlackwellConfig, RubinConfig])
-@pytest.mark.parametrize("intermediate", [0, -64, 96, True, 192.0])
-def test_intermediate_rejected_before_backend_allocation(cls, intermediate):
-    with pytest.raises(ValueError, match="intermediate"):
-        cls(intermediate_size=intermediate, top_k=3, batch_invariant=True, knobs="auto")
-
-
-@pytest.mark.parametrize("cls", [BlackwellConfig, RubinConfig])
-@pytest.mark.parametrize("norm", [1e-50, 1e39, 0.0, float("inf"), float("nan"), True])
-def test_norm_rejected_in_actual_fp32_domain(cls, norm):
-    with pytest.raises(ValueError, match="input_norm_const"):
-        cls(intermediate_size=192, top_k=3, batch_invariant=True, input_norm_const=norm)
-
-
-@pytest.mark.parametrize("cls", [BlackwellConfig, RubinConfig])
-def test_routing_weight_placement_requires_bool(cls):
-    with pytest.raises(ValueError, match="must be a bool"):
-        cls(
-            intermediate_size=192,
-            top_k=3,
-            batch_invariant=True,
-            apply_routing_weights_before_fc2=1,
-        )
-
-
-@pytest.mark.parametrize(
-    "provider,knobs",
-    [
-        ("legacy", {"flag_batch": 4}),
-        ("legacy", {"epi_flag_batch": (2, 4)}),
-        ("standard", {"epi_flag_batches": (1, 1)}),
-        ("standard", {"token_in_flag_batch": 4}),
-        ("sm107-standard", {"epi_flag_batches": (1, 1)}),
-        ("sm107-standard", {"token_in_flag_batch": 4}),
-    ],
-)
-def test_only_validated_default_flag_batches_are_admitted(provider, knobs):
-    with pytest.raises(ValueError, match="does not admit"):
-        _public(provider, knobs=knobs)
 
 
 def test_legacy_full_fc1_width_must_describe_specified_intermediate():
@@ -188,42 +35,6 @@ def test_legacy_full_fc1_width_must_describe_specified_intermediate():
             batch_invariant=True,
             **nvfp4_batch_invariant_default_knobs("legacy"),
         )
-
-
-@pytest.mark.parametrize("provider", ["legacy", "standard"])
-def test_ordered_finalize_modes_share_receipt(provider):
-    default = _public(provider, finalize_mode=FinalizeMode.DEFAULT)
-    # Public tensor validation is independent of the arithmetic receipt. A real
-    # PERSISTENT execution additionally supplies a CUDA int32 live-count tensor.
-    persistent = deepcopy(default)
-    persistent.finalize_mode = FinalizeMode.PERSISTENT
-    assert nvfp4_batch_invariant_fingerprint(
-        default, hidden=256, num_experts=4, arch="sm_100", public_inputs=True
-    ) == nvfp4_batch_invariant_fingerprint(
-        persistent, hidden=256, num_experts=4, arch="sm_100", public_inputs=True
-    )
-
-
-@pytest.mark.parametrize("carrier", ["reuse_dispatch_warps", "standalone_warps"])
-def test_genphase_rejects_unsupported_carrier(carrier):
-    with pytest.raises(ValueError, match="unvalidated tuning knobs|token_back_mode"):
-        _public("genphase", knobs={"token_back_mode": carrier})
-    with pytest.raises(ValueError, match="token_back_mode"):
-        _public("sm107-genphase", token_back_mode=carrier)
-
-
-def test_auto_selector_requires_same_nvfp4_numerical_class():
-    a = MegaConfig(megakernel=_public())
-    AutoConfig(candidates=(a, replace(a)))
-    for other in (
-        MegaConfig(megakernel=replace(a.megakernel, batch_invariant=False)),
-        MegaConfig(megakernel=_public("standard")),
-        MegaConfig(megakernel=_public(apply_routing_weights_before_fc2=False)),
-        MegaConfig(megakernel=_public(gate_up_clamp=7.0)),
-        MegaConfig(megakernel=_public(input_norm_const=2.0)),
-    ):
-        with pytest.raises(ValueError, match="cannot mix|same calculation"):
-            AutoConfig(candidates=(a, other))
 
 
 def test_legacy_cache_isolates_arithmetic_and_rejects_corrupted_plan(

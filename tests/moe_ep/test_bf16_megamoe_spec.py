@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from itertools import product
 
 import cutlass
 import cutlass.cute as cute
@@ -18,7 +17,10 @@ from flashinfer.moe_ep.batch_invariant.spec import (
     fc1_activation_accumulator,
 )
 
-from .test_bf16_megamoe_batch_invariant import _assert_bits, _require_cuda
+from ._megamoe_bi_helpers import (
+    assert_bits as _assert_bits,
+    require_cuda as _require_cuda,
+)
 
 pytestmark = pytest.mark.gpu
 
@@ -354,31 +356,22 @@ def test_finalize_matches_ordered_exact_fold(weight_before_fc2):
 
 @pytest.mark.parametrize("weight_before_fc2", (False, True))
 @pytest.mark.parametrize("clamp", (1.25, -1.25, -0.0))
-@pytest.mark.parametrize("tile", tuple(product((128, 256), (128, 256), (64, 128, 256))))
+@pytest.mark.parametrize("hidden,intermediate", [(224, 256), (96, 128)])
 def test_whole_kernel_matches_independent_dense_reference(
-    weight_before_fc2, clamp, tile, monkeypatch
+    weight_before_fc2, clamp, hidden, intermediate, monkeypatch
 ):
     _require_cuda()
     import torch
 
-    from flashinfer.moe_ep import MoEWeightPack
-    from flashinfer.batch_invariant import fingerprint
+    from flashinfer import moe_ep
     from flashinfer.moe_ep.backends.mega.kernel.sm100.bf16_bf16_bf16_cutedsl.weights import (
         preprocess_mega_weights,
     )
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.common.bf16_staging import (
-        stage_mega_moe_inputs,
-    )
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        bf16_mega_moe,
         compute_megamoe_reference_bf16,
-        get_symm_buffer_for_bf16_mega_moe,
     )
 
     monkeypatch.setenv("MEGA_NO_DIST", "1")
-    # K256 needs the same 256-wide canonical padding in both GEMMs. H224
-    # also admits the single-stage M128/N256/K256 configuration in SMEM.
-    hidden, intermediate = (224, 256) if tile[2] == 256 else (96, 128)
     experts, topk, tokens = 4, 3, 17
     generator = torch.Generator(device="cuda").manual_seed(184)
     x = torch.randn(
@@ -412,8 +405,9 @@ def test_whole_kernel_matches_independent_dense_reference(
         .expand(tokens, topk)
         .contiguous()
     )
+    source = moe_ep.MoEWeightPack(w13=w13, w2=w2)
     transformed = preprocess_mega_weights(
-        MoEWeightPack(w13=w13, w2=w2),
+        source,
         intermediate_size=intermediate,
         hidden_size=hidden,
     )
@@ -451,45 +445,23 @@ def test_whole_kernel_matches_independent_dense_reference(
     expected = torch.tensor(expected, dtype=torch.bfloat16, device="cuda").view(
         tokens, hidden
     )
-    buffer = get_symm_buffer_for_bf16_mega_moe(
-        experts,
-        129,
-        topk,
-        hidden,
-        intermediate,
-        0,
-        1,
+    config = moe_ep.Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(
+        intermediate_size=intermediate,
+        top_k=topk,
         batch_invariant=True,
         gate_up_clamp=clamp,
         apply_routing_weights_before_fc2=weight_before_fc2,
-        knobs={"mma_tiler_mnk": tile},
+    )
+    layer = moe_ep.MoEEpMegaLayer(
+        bootstrap=moe_ep.BootstrapConfig(rank=0, world_size=1, auto_bootstrap=False),
+        fleet_params=moe_ep.FleetParams(
+            num_experts=experts, max_tokens_per_rank=129, token_hidden_size=hidden
+        ),
+        weights=source,
+        backend=moe_ep.MegaConfig(config),
     )
     try:
-        receipt = fingerprint(
-            "megamoe_bf16",
-            hidden=hidden,
-            intermediate=intermediate,
-            top_k=topk,
-            num_experts=experts,
-            apply_routing_weights_before_fc2=weight_before_fc2,
-            gate_up_clamp=clamp,
-        )
-        assert buffer._frontend.batch_invariant_fingerprint == receipt
-        assert receipt == fingerprint(
-            "megamoe_bf16",
-            hidden=hidden,
-            intermediate=intermediate,
-            top_k=topk,
-            num_experts=experts,
-            apply_routing_weights_before_fc2=weight_before_fc2,
-            gate_up_clamp=abs(clamp),
-        )
-        stage_mega_moe_inputs(
-            x, weights, ids, buffer.x, buffer.topk_idx, buffer.topk_weights
-        )
-        output = torch.empty_like(expected)
-        bf16_mega_moe(output, *transformed, buffer, num_tokens=tokens)
+        output = layer.forward(moe_ep.MoEEpTensors(x, ids, weights))
         _assert_bits(output, expected, "independent dense-reference whole kernel")
     finally:
-        torch.cuda.synchronize()
-        buffer.destroy()
+        layer.destroy()

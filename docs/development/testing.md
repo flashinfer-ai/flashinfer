@@ -322,14 +322,20 @@ GPU capacity, and the runner records that unavailable coverage.
 
 Direct torchrun selects BI cases matching its world size. In native multi-GPU
 runs, the `megamoe_bi` marker applies strict qualification. Collection deselects
-unsupported arithmetic classes on supported GPUs, including W8A16 on CUDA
-toolkits older than 13. A group of GPUs with the same unsupported architecture
+unsupported cuDNN formats on supported GPUs. Matching MXFP4 requires SM107.
+W4A16 and W8A16 require CuTe DSL CUDA compiler versions 13.2 and 13.0 or
+later, respectively. A group of GPUs with the same unsupported architecture
 reports its planned cases as skipped. On supported hardware, execution checks
 that the group is homogeneous, has local peer access and matches the declared
 world size. Skips, xfails or missing passing source coverage fail the batch.
 The common runner owns rank launch, timeouts and per-rank artifacts.
-The standalone `tests/moe_ep/qualify_batch_invariant.py` command remains available
-for host/Lean, single-GPU and explicitly sized multi-GPU qualification.
+
+The [standalone runner](../design_docs/moe_ep_architecture.md#strict-batch-invariant-qualification)
+checks the host adapter and compares the public FlashInfer layer with
+`cudnn.MoeEp` rollout on one GPU and an explicitly sized EP group. Use
+`--families` to restrict GPU cases to `bf16`, `nvfp4`, `mxfp4`, `mxfp8` or
+`a16`. The `mxfp4` family includes MXFP8 activations with MXFP4 weights, and
+`a16` includes W4A16 and W8A16. Independent arithmetic proofs run separately.
 
 ### Packing independent local GPU groups
 

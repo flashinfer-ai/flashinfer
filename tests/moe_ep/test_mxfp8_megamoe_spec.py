@@ -21,7 +21,7 @@ from flashinfer.moe_ep.batch_invariant.mxfp8_spec import (
     next_fc1_activation,
 )
 
-from .test_bf16_megamoe_batch_invariant import _require_cuda
+from ._megamoe_bi_helpers import require_cuda as _require_cuda
 from .test_bf16_megamoe_spec import _assert_numeric_bits, _launch, _sample
 from .test_nvfp4_megamoe_spec import _activation_oracle as _next_activation_oracle
 

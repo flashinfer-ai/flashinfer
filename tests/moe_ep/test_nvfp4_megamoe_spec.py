@@ -24,7 +24,7 @@ from flashinfer.moe_ep.batch_invariant.nvfp4_spec import (
     quantize_block_precast,
 )
 
-from .test_bf16_megamoe_batch_invariant import _require_cuda
+from ._megamoe_bi_helpers import require_cuda as _require_cuda
 from .test_bf16_megamoe_spec import _assert_numeric_bits, _launch, _sample
 
 pytestmark = pytest.mark.gpu
