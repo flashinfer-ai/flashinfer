@@ -1480,12 +1480,14 @@ void grouped_gemm_dispatch(__nv_fp8_e4m3* mat_a, __nv_fp8_e4m3* mat_b, __nv_bflo
   }
 
   constexpr uint32_t block_k = 128;
-  uint32_t m_per_expert_threshold =
-      num_device_sms == 78 ? 64 : 32;  // 64 for H20(sms=78), 32 for H100/H200
-  if (expected_m >= m_per_expert_threshold) {
+  // Keep SwapAB active through 64 rows/expert on H100/H200 and through 256 on 78-SM H20.
+  // Require shape_n to be a non-zero multiple of 64 so SwapAB BLOCK_M (64 or 128) matches TMA D
+  // pitch.
+  uint32_t const m_per_expert_threshold = num_device_sms == 78 ? 257 : 65;
+  if (expected_m >= m_per_expert_threshold || shape_n < 64 || (shape_n % 64) != 0) {
     auto [best_block_m, best_block_n, best_num_stages, best_num_tma_multicast, best_smem_size] =
         deep_gemm::jit::get_best_gemm_config(expected_m, shape_n, shape_k, num_problems,
-                                             num_device_sms);
+                                             num_device_sms, false, false, false);
 
     auto runtime = deep_gemm::jit::getGlobalCompiler().build(
         shape_n, shape_k, best_block_m, best_block_n, block_k, num_problems, best_num_stages,
@@ -1499,7 +1501,7 @@ void grouped_gemm_dispatch(__nv_fp8_e4m3* mat_a, __nv_fp8_e4m3* mat_b, __nv_bflo
   } else {
     auto [best_block_m, best_block_n, best_num_stages, best_num_tma_multicast, best_smem_size] =
         deep_gemm::jit::get_best_gemm_config(shape_n, expected_m, shape_k, num_problems,
-                                             num_device_sms, false, true);
+                                             num_device_sms, false, true, false);
     auto runtime = deep_gemm::jit::getGlobalCompiler().build(
         shape_n, shape_k, best_block_m, best_block_n, block_k, num_problems, best_num_stages,
         best_num_tma_multicast, deep_gemm::GemmType::GroupedWithOffset, true);
@@ -1587,7 +1589,8 @@ void strided_batch_gemm_dispatch(__nv_fp8_e4m3* mat_a, int ld_a, int stride_a, _
 
   // Select the best configuration based on shape dimensions
   auto [best_block_m, best_block_n, best_num_stages, best_num_tma_multicast, best_smem_size] =
-      deep_gemm::jit::get_best_gemm_config(shape_m, shape_n, shape_k, num_problems, num_device_sms);
+      deep_gemm::jit::get_best_gemm_config(shape_m, shape_n, shape_k, num_problems, num_device_sms,
+                                           false, false, false);
 
   auto runtime = deep_gemm::jit::getGlobalCompiler().build(
       shape_n, shape_k, best_block_m, best_block_n, block_k, num_problems, best_num_stages,

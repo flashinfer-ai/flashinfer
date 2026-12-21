@@ -40,6 +40,75 @@ CASES = [
         2, 256, 256, [132, 124], "per-expert M not 128-aligned", id="unaligned-M"
     ),
     pytest.param(2, 512, 1024, [128, 256], None, id="larger-NK"),
+    # Schedule enough work for persistent CTAs to wrap the input ring and reuse D.
+    pytest.param(32, 3072, 256, [1] * 32, None, id="swap-ab-32-short-k"),
+    pytest.param(
+        16, 4096, 384, [64, 0, 1, 63, 32, 0, 16, 16] + [8] * 8, None, id="h20-256-odd-k"
+    ),
+    pytest.param(16, 3072, 384, [128, 0, 65, 127] * 4, None, id="split-n-mixed-stores"),
+    pytest.param(
+        16, 2560, 128, [128, 0, 1, 3] * 4, None, id="single-k-block-mixed-stores"
+    ),
+    pytest.param(16, 2560, 640, [8] * 16, None, id="swap-ab-k640-general-ring"),
+    pytest.param(
+        16, 1280, 640, [320] * 16, None, id="normal-bn120-second-weight-scale"
+    ),
+    pytest.param(
+        64,
+        3072,
+        256,
+        [24, 25, 1, 15, 0, 17, 8, 22] * 8,
+        None,
+        id="three-cta-bn24-short-k-mixed-stores",
+    ),
+    pytest.param(
+        16,
+        3072,
+        256,
+        [32, 1, 15, 64, 0, 33, 8, 25] * 2,
+        None,
+        id="three-cta-bn32-short-k-mixed-stores",
+    ),
+    pytest.param(
+        8,
+        1024,
+        1024,
+        [72, 73, 1, 144, 0, 72, 110, 8],
+        None,
+        id="two-wg-bn72-1d-mixed-stores",
+    ),
+    pytest.param(
+        4,
+        4096,
+        1024,
+        [96, 97, 8, 119],
+        None,
+        id="two-wg-bn96-1d-mixed-stores",
+    ),
+    pytest.param(
+        4,
+        4096,
+        7168,
+        [88, 89, 8, 71],
+        None,
+        id="two-wg-bn80-long-k-mixed-stores",
+    ),
+    pytest.param(
+        32,
+        2048,
+        7168,
+        [8, 1, 0, 2, 9, 0, 0, 0] * 4,
+        None,
+        id="long-k-three-cta-64x8-mixed-stores",
+    ),
+    pytest.param(
+        1,
+        8192,
+        1024,
+        [1024],
+        None,
+        id="single-group-multicast-excluded",
+    ),
 ]
 
 
@@ -120,7 +189,8 @@ def test_moe_gemm_grouped_fp8(runner, G, N, K, m_per, probe):
         w_sf[e].copy_(s)
 
     out = torch.empty(M, N, device=dev, dtype=torch.bfloat16)
-    sz = runner.get_moe_workspace_size(max(M, 1), max(M, 1), N, K, G, True, True)
+    expected_m = max(M // G, 1)
+    sz = runner.get_moe_workspace_size(expected_m, max(M, 1), N, K, G, True, True)
     runner.configure_workspace(
         torch.empty(max(int(sz), 1), device=dev, dtype=torch.uint8)
     )

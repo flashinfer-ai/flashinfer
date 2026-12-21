@@ -72,3 +72,64 @@ template <typename T>
 __device__ __host__ constexpr T ceil_div(T a, T b) {
   return (a + b - 1) / b;
 }
+
+namespace deep_gemm {
+
+// The host launch and the standalone JIT kernel must agree on every byte of dynamic SMEM.
+struct GemmSmemLayout {
+  static constexpr int kCapacity = 232448;
+  // Cap dynamic SMEM below 228 KB/2 and 228 KB/3 to leave static SMEM and rounding headroom.
+  static constexpr int kTwoCtaCapacity = 114688;
+  static constexpr int kThreeCtaCapacity = 74752;
+  int d_bytes, a_stage_bytes, b_stage_bytes;
+  int scale_bytes, scale_stride_bytes;
+  int stages_and_barriers_bytes, num_d_buffers;
+
+  __host__ __device__ constexpr GemmSmemLayout(int stages, int m, int n, int k, bool swap_ab)
+      : d_bytes(m * n * 2),
+        a_stage_bytes(m * k),
+        b_stage_bytes(n * k),
+        scale_bytes((swap_ab ? n : m) * static_cast<int>(sizeof(float))),
+        scale_stride_bytes(ceil_div(scale_bytes, 128) * 128),
+        stages_and_barriers_bytes(stages *
+                                  (a_stage_bytes + b_stage_bytes + scale_stride_bytes + 2 * 8)),
+        num_d_buffers(2 * d_bytes + stages_and_barriers_bytes <= kCapacity ? 2 : 1) {}
+
+  __host__ __device__ constexpr int size() const {
+    return num_d_buffers * d_bytes + stages_and_barriers_bytes;
+  }
+};
+
+// Host launch grid sizing and device __launch_bounds__ must agree on CTA residency per SM.
+__host__ __device__ constexpr int get_ctas_per_sm(bool swap_ab, int block_m, int block_n,
+                                                  int smem_size, int num_groups, int shape_k,
+                                                  int num_tma_multicast) {
+  bool const is_short_k_narrow = (shape_k <= 512 && block_n <= 32);
+  bool const is_long_k_narrow = (block_n == 8 && shape_k > 512 && (shape_k % 512) == 0 &&
+                                 smem_size == GemmSmemLayout(4, 64, 8, 128, true).size());
+  if (swap_ab && block_m == 64 && num_groups > 1 && num_tma_multicast == 1) {
+    if (is_long_k_narrow) {
+      return 3;
+    }
+    if (is_short_k_narrow) {
+      if (smem_size <= GemmSmemLayout::kThreeCtaCapacity) {
+        return 3;
+      }
+      if (smem_size <= GemmSmemLayout::kTwoCtaCapacity) {
+        return 2;
+      }
+    }
+  }
+  return 1;
+}
+
+__host__ __device__ constexpr int get_ctas_per_sm_for_layout(bool swap_ab, int block_m, int block_n,
+                                                             int block_k, int num_stages,
+                                                             int num_groups, int shape_k,
+                                                             int num_tma_multicast) {
+  return get_ctas_per_sm(swap_ab, block_m, block_n,
+                         GemmSmemLayout(num_stages, block_m, block_n, block_k, swap_ab).size(),
+                         num_groups, shape_k, num_tma_multicast);
+}
+
+}  // namespace deep_gemm
