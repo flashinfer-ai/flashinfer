@@ -86,7 +86,7 @@ def qsa_forward(
     tok_base: torch.Tensor,
     block_first: torch.Tensor,
     block_last: torch.Tensor,
-    scale: float = 1 / 16,
+    scale: float,
     block_size: int = 4,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute packed query sparse attention from a block-selection bitmap.
