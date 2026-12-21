@@ -2326,8 +2326,10 @@ def nvfp4_batched_quantize(
         and a.dtype in _FP8_TO_FP4_INPUT_DTYPES
     ):
         raise nvfp4_4over6_fp8_input_error(a.dtype)
-    _check_block_scale_quantization_support(a.device, "nvfp4_batched_quantize")
     major, minor = get_compute_capability(a.device)
+    _check_block_scale_quantization_support(
+        a.device, "nvfp4_batched_quantize", (major, minor)
+    )
     device_arch = f"{major * 10 + minor}"
     a_fp4, a_sf = get_fp4_quantization_module(device_arch).fp4_batched_quantize_sm100(
         a,
@@ -2544,8 +2546,10 @@ def scaled_fp4_grouped_quantize(
         If ``a`` is on a CUDA device with compute capability below SM80 or SM90.
     """
     nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
-    _check_block_scale_quantization_support(a.device, "scaled_fp4_grouped_quantize")
     major, minor = get_compute_capability(a.device)
+    _check_block_scale_quantization_support(
+        a.device, "scaled_fp4_grouped_quantize", (major, minor)
+    )
     device_arch = f"{major * 10 + minor}"
     a_fp4, a_sf = get_fp4_quantization_module(
         device_arch

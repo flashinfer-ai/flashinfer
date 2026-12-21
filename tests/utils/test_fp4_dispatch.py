@@ -453,8 +453,7 @@ def test_batched_and_grouped_supported_arch_reaches_dispatch(
 
     expected_arch = f"{capability[0] * 10 + capability[1]}"
     factory.assert_called_once_with(expected_arch)
-    assert capability_query.call_count > 0
-    assert all(call.args[0] == device for call in capability_query.call_args_list)
+    capability_query.assert_called_once_with(device)
 
 
 @pytest.mark.parametrize("name,kwargs", _BATCHED_GROUPED_CASES)
