@@ -23,6 +23,8 @@ from flashinfer import autotune, bmm_fp8, mm_bf16
 from flashinfer.autotune_cache import autotune_v2
 from flashinfer.autotuner import (
     AutoTuner,
+    OptimizationProfile,
+    StaticDim,
     TuningConfig,
     _json_to_tactic,
     _tactic_to_json,
@@ -31,6 +33,7 @@ from flashinfer.autotuner.autotuner import _profile_measurement_scope
 from flashinfer.gemm import gemm_base
 from flashinfer.gemm.gemm_base import (
     _BF16_GEMM_SM100_TUNING_CONFIG,
+    _FP8_GEMM_SM100_TUNING_CONFIG,
     _check_cublaslt_descriptor_ran,
     _cublaslt_algo_tensor,
     _cublaslt_algos_to_tactics,
@@ -554,6 +557,25 @@ def test_fp8_same_identity_different_descriptor_bytes(tuner, monkeypatch):
             lookups.clear()
             assert runner.resolve_tactic(inputs, opaque) == tactic
             assert lookups == [None]
+
+    # The autotuner's cached-hit path resolves through the profile's bucket.
+    bucket_of = AutoTuner.get().get_effective_map_to_tuning_buckets(
+        _FP8_GEMM_SM100_TUNING_CONFIG
+    )
+    profile_m = 8
+    assert bucket_of(profile_m) != bucket_of(problem.a.shape[-2])
+    profile_tactics, profile_identities = runner._get_algos_and_identities(
+        inputs, algo_m=profile_m
+    )
+    assert profile_tactics
+    local = profile_tactics[0]
+    assert local in profile_identities
+    profile = OptimizationProfile(
+        [[StaticDim(profile_m), StaticDim(problem.a.shape[-1])]], [None]
+    )
+    lookups.clear()
+    assert runner.resolve_tactic_for_profile(inputs, local, profile) == local
+    assert lookups == [profile_m]
 
 
 def test_fp8_tuned_descriptor_changed_input_graph(tuner, monkeypatch):
