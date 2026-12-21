@@ -1633,7 +1633,7 @@ def _compile_sm100_ptx(tmp_path, monkeypatch, **cfg_overrides):
         "FLASHINFER_PRIMS_TS_COMPILE_OPTIONS",
         f"--opt-level 2 --gpu-arch sm_100a --keep-ptx --dump-dir {tmp_path}",
     )
-    _compile_for_launch(io, make_fake_stream())
+    _compile_for_launch(io, make_fake_stream(), persist=False)
     (ptx_path,) = tmp_path.glob("*.ptx")
     return ptx_path.read_text()
 

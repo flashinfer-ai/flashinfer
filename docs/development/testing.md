@@ -434,3 +434,19 @@ SM100-family persistent/split-K runner; see
 
 MXFP8 precompile workers use a dedicated interpreter entry point. They do not
 rerun application scripts or require callers to add a `__main__` guard.
+
+### Rubin shuffled GEMM cache prefill
+
+Pytest prefills the persistent CuTe DSL cache before running the two largest
+GPU matrices in `tests/prims_ts/test_batched_gemm_rubin_shuffled.py`. Each pytest
+process starts up to eight compiler workers, bounded by available CPU, memory,
+and selected cases. Set `FLASHINFER_PRIMS_TS_PREFILL_WORKERS` to override that
+limit, or set it to `0` to skip prefill and compile cache misses on demand.
+Prefill requires native SM107 compilation support in the installed CuTe DSL
+and an enabled cache. Workers use the same fixtures and cache keys as the
+numerical tests and exit before GEMM launch after confirming that a cached
+object can be loaded. Cache hits reuse the existing objects.
+
+Dedicated cases still compile with exhaustive schedule verification enabled.
+The remaining cases in those two matrices keep structural validation and run
+the full numerical assertions.

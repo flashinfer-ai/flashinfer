@@ -158,7 +158,10 @@ TMA_XLARGE_N = 1 << 35
 
 
 def _exhaustive_deadlock_race_check_enabled() -> bool:
-    value = os.environ.get("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0").lower()
+    value = os.environ.get(
+        "FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS",
+        os.environ.get("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0"),
+    ).lower()
     return value not in {"0", "false", "no", "off"}
 
 

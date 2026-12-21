@@ -214,7 +214,8 @@ def test_native_fp4_fc1_padding_graph_replay(
             "_load_tma_gather_tile_impl",
             SmemTmaGatherResource._load_tma_gather_full_tile,
         )
-        zero_fill = runner._compile_for_launch(io, stream)
+        # The substituted implementation has the same source-based key.
+        zero_fill = runner._compile_for_launch(io, stream, persist=False)
     graphs = []
     for fn in (zero_fill, optimized):
         fn(*runner._launch_arg_tuple(io, stream))

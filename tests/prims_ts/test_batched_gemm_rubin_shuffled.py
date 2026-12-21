@@ -14,6 +14,7 @@
 
 """Shuffled weights in the retained Rubin Batch-M epilogues."""
 
+import os
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -29,9 +30,33 @@ from flashinfer.prims_ts.batched_gemm.gmem_c_resources import GmemCResource
 from flashinfer.tllm_enums import WeightLayout
 from tests.prims_ts.python_body import python_body
 from tests.prims_ts.routing_matrix_utils import CGAS
+from tests.prims_ts.rubin_shuffled_prefill import (
+    PREFILL_COMPLETED,
+    PREFILL_WORKER_ENV,
+    verification_mode,
+)
 from tests.prims_ts.rubin_gemm_test_utils import rubin_gemm_options
 from tests.prims_ts.test_batched_gemm_eight_warp_fp4_fc1 import eight_warp_fc1_options
 from tests.prims_ts.test_batched_gemm_rolled_fp4_fc1 import rolled_fc1_options
+
+
+@pytest.fixture(autouse=True)
+def _rubin_shuffled_compile_mode(monkeypatch, request):
+    mode = verification_mode(request.node)
+    if mode is None:
+        return
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS", str(int(mode)))
+    if mode:
+        # The schedule checker must run even when an object was cached earlier.
+        monkeypatch.setenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", "1")
+    elif os.environ.get(PREFILL_WORKER_ENV) == "1":
+        compile_for_launch = runner._compile_for_launch
+
+        def prefill(*args, **kwargs):
+            compile_for_launch(*args, **kwargs, require_persistent=True)
+            pytest.skip(PREFILL_COMPLETED)
+
+        monkeypatch.setattr(runner, "_compile_for_launch", prefill)
 
 
 def shuffled_profile(mode, cga, weight_layout, group_size=1):
@@ -122,8 +147,8 @@ def test_shuffled_best_profile_contract(mode, group_size, layout, cga):
 @pytest.mark.parametrize(
     "layout", [WeightLayout.MajorK, WeightLayout.BlockMajorK], ids=lambda w: w.name
 )
-@pytest.mark.parametrize("cga", CGAS, ids=lambda c: f"{c[0]}x{c[1]}")
-def test_shuffled_best_profile_gpu(mode, group_size, layout, cga):
+@pytest.mark.parametrize("cluster_shape", CGAS, ids=lambda c: f"{c[0]}x{c[1]}")
+def test_shuffled_best_profile_gpu(mode, group_size, layout, cluster_shape):
     assert runner.reference_check(
         num_experts=8,
         num_tokens=1031,
@@ -133,8 +158,8 @@ def test_shuffled_best_profile_gpu(mode, group_size, layout, cga):
         routing="uniform",
         repeat_launches=3,
         output_guard_elements=256,
-        require_mixed_cga_runtime=cga != (2, 1),
-        **shuffled_profile(mode, cga, layout, group_size),
+        require_mixed_cga_runtime=cluster_shape != (2, 1),
+        **shuffled_profile(mode, cluster_shape, layout, group_size),
     )
 
 
