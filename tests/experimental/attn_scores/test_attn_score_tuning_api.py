@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 """Check autotuned public wrappers against the FP32 reference."""
 
+import pytest
 import torch
 
 from tests.experimental.attn_scores.attn_score_reference import (
@@ -24,7 +25,7 @@ PREFILL_KEYS = 32768
 PREFILL_RATIO = 4
 
 
-def decode_wrapper(case, heads, max_keys):
+def decode_wrapper(case, heads, max_keys, **kwargs):
     from flashinfer import FP8PagedMQATopKWrapper
 
     batch = case.seq_lens.numel()
@@ -35,6 +36,7 @@ def decode_wrapper(case, heads, max_keys):
         max_batch_size=batch,
         device="cuda",
         page_size=case.page_size,
+        **kwargs,
     )
 
 
@@ -99,14 +101,67 @@ def test_tuned_prefill_is_correct_eager_and_replayed(tmp_path):
 
 
 def test_tune_after_uniform_weight_change(tmp_path):
-    """Tuning a previously used wrapper must score with the new multiplier."""
+    """A zero first call must not freeze the scalar used by later calls."""
     from flashinfer.autotuner import autotune
 
     case = prefill_case(256, 8192, 8)
-    wrapper = prefill_wrapper(case, uniform_query_weight=True)
+    wrapper = prefill_wrapper(case, uniform_query_weight=True, return_topk_scores=True)
     wrapper.plan(case.qo_indptr, case.kv_indptr, num_query_rows=case.rows)
-    wrapper.run(case.q, 0.25, case.keys, k_scale=case.key_scales)
     with autotune(True, cache=str(tmp_path / "tune.json")):
-        indices = wrapper.run(case.q, -1.0, case.keys, k_scale=case.key_scales)
+        indices, scores = wrapper.run(case.q, 0.0, case.keys, k_scale=case.key_scales)
+        assert not scores.count_nonzero()
+        case.weights.zero_()
+        check_prefill(indices, case, 512)
+        indices, _ = wrapper.run(case.q, -1.0, case.keys, k_scale=case.key_scales)
     case.weights.fill_(-1.0)
     check_prefill(indices, case, 512)
+
+
+def test_tuned_decode_zero_then_nonzero(tmp_path):
+    from flashinfer.autotuner import autotune
+
+    case = decode_case([DECODE_KEYS] * 8, 1, 8, page_size=64, max_keys=DECODE_KEYS)
+    wrapper = decode_wrapper(
+        case, 8, DECODE_KEYS, uniform_query_weight=True, return_topk_scores=True
+    )
+    wrapper.plan(case.seq_lens, case.block_table, next_n=1)
+    with autotune(True, cache=str(tmp_path / "tune.json")):
+        indices, scores = wrapper.run(case.q, 0.0, case.pool)
+        assert not scores.count_nonzero()
+        case.weights.zero_()
+        check_decode(indices, case, 512)
+        indices, _ = wrapper.run(case.q, 0.25, case.pool)
+    case.weights.fill_(0.25)
+    check_decode(indices, case, 512)
+
+
+def test_decode_tuning_pool_limit_and_retry(tmp_path):
+    """A sparse live pool can fit while a full-capacity profiling pool cannot."""
+    from flashinfer.autotuner import AutoTuner, autotune
+
+    batch, keys, page = 256, 1 << 20, 64
+    case = decode_case([1024] * batch, 1, 8, page_size=page, max_keys=1024)
+    table = torch.zeros(batch, keys // page, dtype=torch.int32, device="cuda")
+    table[:, : case.block_table.shape[1]] = case.block_table
+    wrapper = decode_wrapper(case, 8, keys)
+    wrapper.plan(case.seq_lens, table, next_n=1)
+    needed = batch * keys * 132
+    AutoTuner.get().clear_cache()
+    original = torch.cuda.get_per_process_memory_fraction()
+    try:
+        # Bound the real allocator instead of consuming the device's free memory.
+        torch.cuda.set_per_process_memory_fraction(min(original, 0.05))
+        error = rf"{needed} bytes.*batch={batch}.*max_keys={keys}"
+        with (
+            autotune(True, cache=str(tmp_path / "tune.json")),
+            pytest.raises(RuntimeError, match=error),
+        ):
+            wrapper.run(case.q, case.weights, case.pool)
+    finally:
+        torch.cuda.set_per_process_memory_fraction(original)
+
+    small = decode_case([1024], 1, 8, page_size=page, max_keys=keys)
+    wrapper.plan(small.seq_lens, small.block_table, next_n=1)
+    with autotune(True, cache=str(tmp_path / "retry.json")):
+        result = wrapper.run(small.q, small.weights, small.pool)
+    check_decode(result, small, 512)

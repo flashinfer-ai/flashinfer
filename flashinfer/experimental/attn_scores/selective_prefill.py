@@ -1225,10 +1225,6 @@ class _CapacitySelectiveTopKPlan:
         else:
             engine.stages = bind_uniform_stages(engine.stages, uniform_weight)
         engine._sampler_args = engine.stages[0][1].arguments.args
-        if hasattr(engine, "_capacity_profile"):
-            engine._capacity_profile = partial(
-                engine._capacity_profile, uniform_weight=uniform_weight
-            )
         if key in self._score_bindings:
             launch, args = self._score_bindings[key]
             self._score_bindings[key] = launch, (*args[:4], uniform_weight, *args[5:])

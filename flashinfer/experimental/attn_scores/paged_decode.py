@@ -89,6 +89,8 @@ def _is_contiguous_tensor(tensor, device, dtype):
 
 
 def _capacity_tuning_inputs(inputs, max_keys):
+    if isinstance(inputs.weights, float):
+        inputs = replace(inputs, weights=128**-0.5)
     lengths = torch.full_like(inputs.seq_lens, max_keys)
     if torch.equal(inputs.seq_lens, lengths):
         return replace(inputs, seq_lens=lengths)
@@ -100,13 +102,31 @@ def _capacity_tuning_inputs(inputs, max_keys):
     pages_per_row = (max_keys + page_size - 1) // page_size
     batch, table_width = block_table.shape
     num_pages = batch * pages_per_row
+    device = inputs.pages.device
+    needed = num_pages * inputs.pages[0].nbytes
+    free, total = torch.cuda.mem_get_info(device)
+    allocated = torch.cuda.memory_allocated(device)
+    # The allocator can reuse cached blocks that CUDA counts as occupied.
+    available = free + torch.cuda.memory_reserved(device) - allocated
+    limit = torch.cuda.get_per_process_memory_fraction(device) * total
+    message = (
+        f"Decode tuning pool requires {needed} bytes for batch={batch}, "
+        f"max_keys={max_keys}"
+    )
+    if needed > min(available, limit - allocated):
+        raise RuntimeError(message)
+    try:
+        pages = inputs.pages.new_empty((num_pages, *inputs.pages.shape[1:]))
+    except torch.cuda.OutOfMemoryError as exc:
+        # A concurrent allocation or fragmentation can invalidate the estimate.
+        # The autotuner otherwise treats OOM as a request for the default tactic.
+        raise RuntimeError(message) from exc
     # Preserve the caller's table stride. Only the capacity prefix is live.
     columns = torch.arange(
         table_width, dtype=block_table.dtype, device=block_table.device
     ).clamp_max_(pages_per_row - 1)
     offsets = torch.arange(batch, dtype=block_table.dtype, device=block_table.device)
     table = offsets[:, None] * pages_per_row + columns
-    pages = inputs.pages.new_empty((num_pages, *inputs.pages.shape[1:]))
     payload = pages.view(num_pages, -1)
     key_bytes = pages.shape[1] * 128
     from flashinfer.experimental.attn_scores.prims_ts.runner import _fill_profile_fp8
