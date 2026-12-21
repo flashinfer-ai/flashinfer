@@ -11,12 +11,14 @@ import sys
 import sysconfig
 import threading
 import uuid
+from contextlib import contextmanager
 from packaging.version import Version
 from pathlib import Path
-from typing import List, Mapping, Optional
+from typing import Iterator, List, Mapping, Optional, Tuple
 
 import tvm_ffi
 import torch
+from filelock import FileLock
 
 from . import env as jit_env
 from .spdlog_patch import SPDLOG_FORMAT_HEADER, patch_bundled_format_h
@@ -28,6 +30,21 @@ _WINDOWS_OBJECT_PATH_BUDGET = 230
 
 is_windows = platform.system() == "Windows"
 logger = logging.getLogger(__name__)
+
+# Overlay preparation happens on the first build in every process. Guard it
+# both across threads and across processes: on Windows os.replace() onto a
+# header another process has open fails with PermissionError (WinError 5).
+_OVERLAY_INIT_LOCK = threading.Lock()
+
+
+@contextmanager
+def _overlay_init_lock(overlay_dir: Path) -> Iterator[None]:
+    overlay_dir.parent.mkdir(parents=True, exist_ok=True)
+    with (
+        _OVERLAY_INIT_LOCK,
+        FileLock(overlay_dir.parent / f".{overlay_dir.name}.lock", thread_local=False),
+    ):
+        yield
 
 
 def parse_env_flags(env_var_name) -> List[str]:
@@ -145,18 +162,23 @@ def get_cuda_include_overlay(cuda_home: str) -> Optional[Path]:
 
     overlay_dir = (
         jit_env.FLASHINFER_CACHE_DIR / "cuda_include_overlay" / str(get_cuda_version())
-    )
+    ).resolve()
     overlay_header = overlay_dir / "cuda.h"
     if not overlay_header.exists() or overlay_header.read_bytes() != patched_content:
-        overlay_dir.mkdir(parents=True, exist_ok=True)
-        temporary_header = overlay_header.with_name(
-            f"{overlay_header.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        )
-        try:
-            temporary_header.write_bytes(patched_content)
-            os.replace(temporary_header, overlay_header)
-        finally:
-            temporary_header.unlink(missing_ok=True)
+        with _overlay_init_lock(overlay_dir):
+            if (
+                not overlay_header.exists()
+                or overlay_header.read_bytes() != patched_content
+            ):
+                overlay_dir.mkdir(parents=True, exist_ok=True)
+                temporary_header = overlay_header.with_name(
+                    f"{overlay_header.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+                )
+                try:
+                    temporary_header.write_bytes(patched_content)
+                    os.replace(temporary_header, overlay_header)
+                finally:
+                    temporary_header.unlink(missing_ok=True)
     return overlay_dir
 
 
@@ -177,13 +199,22 @@ def _write_if_changed(target: Path, data: bytes) -> None:
 @functools.cache
 def _get_spdlog_include_overlay(source_dir: Path, overlay_dir: Path) -> Path:
     target_dir = overlay_dir / SPDLOG_FORMAT_HEADER.parent
+    files: List[Tuple[Path, bytes]] = []
+    needs_write = False
     for source in sorted(source_dir.iterdir()):
         if not source.is_file():
             continue
         data = source.read_bytes()
         if source.name == SPDLOG_FORMAT_HEADER.name:
             data = patch_bundled_format_h(data.decode("utf-8")).encode("utf-8")
-        _write_if_changed(target_dir / source.name, data)
+        target = target_dir / source.name
+        files.append((target, data))
+        if not target.exists() or target.read_bytes() != data:
+            needs_write = True
+    if needs_write:
+        with _overlay_init_lock(overlay_dir):
+            for target, data in files:
+                _write_if_changed(target, data)
     return overlay_dir
 
 
@@ -490,7 +521,7 @@ def generate_ninja_build_for_op(
     output_dir = jit_env.FLASHINFER_JIT_DIR / name
 
     if is_windows:
-        link_rsp = str((output_dir / "link.rsp").resolve()).replace(":\\", "$:\\")
+        link_rsp = _ninja_windows_path((output_dir / "link.rsp").resolve())
         rule_compile = [
             "rule compile",
             "  command = cl.exe /showIncludes $cflags -c $in /Fo$out $post_cflags",
@@ -599,11 +630,12 @@ def generate_ninja_build_for_op(
     output_dir = jit_env.FLASHINFER_JIT_DIR / name
 
     def ninja_path(path) -> str:
-        # ninja reads "C:" as a variable reference; escape the drive colon on Windows.
-        text = str(path)
-        if not is_windows:
-            return text
-        return text.replace("$", "$$").replace(" ", "$ ").replace(":\\", "$:\\")
+        # Ninja splits paths on spaces and reads "$" as an escape; escape both,
+        # and the drive colon on Windows.
+        text = str(path).replace("$", "$$").replace(" ", "$ ")
+        if is_windows:
+            text = text.replace(":\\", "$:\\")
+        return text
 
     objects = []
     for source in sources:

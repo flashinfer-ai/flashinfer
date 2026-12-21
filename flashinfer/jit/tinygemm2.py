@@ -56,7 +56,12 @@ class _PrebuiltOnlyJitSpec(JitSpecNvcc):
 
     reason: str = ""
 
-    def build(self, verbose: Optional[bool] = None, need_lock: bool = False) -> None:
+    def build(
+        self,
+        verbose: Optional[bool] = None,
+        need_lock: bool = False,
+        max_jobs: Optional[int] = None,
+    ) -> None:
         raise RuntimeError(self.reason)
 
 

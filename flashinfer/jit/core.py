@@ -7,6 +7,7 @@ import os
 import platform
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -629,7 +630,12 @@ class JitSpecNvcc(JitSpec):
             self._timed_build()
             return self.load()
 
-    def build(self, verbose: Optional[bool] = None, need_lock: bool = False) -> None:
+    def build(
+        self,
+        verbose: Optional[bool] = None,
+        need_lock: bool = False,
+        max_jobs: Optional[int] = None,
+    ) -> None:
         if os.environ.get("FLASHINFER_DISABLE_JIT"):
             raise MissingJITCacheError(
                 "JIT compilation is disabled via FLASHINFER_DISABLE_JIT environment variable, "
@@ -659,7 +665,7 @@ class JitSpecNvcc(JitSpec):
                         "this version; they are served from "
                         "https://flashinfer.ai/whl/cuXYZ (e.g. cu130), not PyPI."
                     )
-            run_ninja(self.build_dir, self.ninja_path, verbose)
+            run_ninja(self.build_dir, self.ninja_path, verbose, max_jobs=max_jobs)
 
     def load(self, so_path: Optional[Path] = None):
         module = tvm_ffi.load_module(str(so_path or self.jit_library_path))
@@ -931,7 +937,9 @@ def build_jit_specs(
     verbose: bool = False,
     skip_prebuilt: bool = True,
 ) -> None:
-    lines: List[str] = []
+    # Deduplicate by module name so two specs that share a lock and output
+    # directory are never built concurrently by this batch.
+    build_specs: Dict[str, JitSpecNvcc] = {}
     for spec in specs:
         if not isinstance(spec, JitSpecNvcc):
             raise TypeError(
@@ -940,36 +948,70 @@ def build_jit_specs(
             )
         if skip_prebuilt and spec.aot_path.exists():
             continue
-        spec_path = str(spec.ninja_path)
-        if platform.system() == "Windows":
-            spec_path = spec_path.replace(":\\", "$:\\")
-        lines.append(f"subninja {spec_path}")
-        with FileLock(spec.lock_path, thread_local=False):
-            spec.write_ninja()
-    if not lines:
+        build_specs[spec.name] = spec
+    if not build_specs:
         return
 
-    num_modules = len(lines)
-    lines = ["ninja_required_version = 1.3"] + lines + [""]
+    specs_to_build = list(build_specs.values())
+    if os.environ.get("FLASHINFER_DISABLE_JIT"):
+        raise MissingJITCacheError(
+            "JIT compilation is disabled via FLASHINFER_DISABLE_JIT "
+            "environment variable, but the required module is not "
+            "found in the JIT cache. Please add the missing module "
+            "to the JIT cache build configuration.",
+            spec=specs_to_build[0],
+        )
+
+    prebuild_max_jobs = os.environ.get("FLASHINFER_JIT_PREBUILD_MAX_JOBS")
+    max_jobs_env = os.environ.get("MAX_JOBS")
+    if (
+        prebuild_max_jobs is not None
+        and prebuild_max_jobs.isdigit()
+        and int(prebuild_max_jobs) > 0
+    ):
+        total_jobs = int(prebuild_max_jobs)
+    elif max_jobs_env is not None and max_jobs_env.isdigit() and int(max_jobs_env) > 0:
+        total_jobs = int(max_jobs_env)
+    else:
+        total_jobs = max(1, os.cpu_count() or 1)
+    max_sources = max((len(spec.sources) for spec in specs_to_build), default=1)
+    target_per_spec = 2 if total_jobs >= 2 and max_sources >= 2 else 1
+    workers = max(1, min(len(specs_to_build), total_jobs // target_per_spec))
+    per_spec_jobs = max(1, total_jobs // workers)
+
+    stop = threading.Event()
+
+    def _build_spec(spec: JitSpecNvcc) -> None:
+        # Build each module in its own directory, the same workdir (and Ninja
+        # log/deps state) that build_and_load() uses, and hold the per-spec
+        # lock across the whole build. The previous single umbrella ninja ran
+        # from the cache root with a different .ninja_log/.ninja_deps, so it
+        # recompiled and relinked modules the runtime path had already built
+        # (and mapped); Windows cannot overwrite a mapped DLL (LNK1104).
+        if stop.is_set():
+            return
+        try:
+            spec.build(verbose=verbose, need_lock=True, max_jobs=per_spec_jobs)
+        except BaseException:
+            stop.set()
+            raise
 
     tmpdir = get_tmpdir()
     with FileLock(tmpdir / "flashinfer_jit.lock", thread_local=False):
-        ninja_path = tmpdir / "flashinfer_jit.ninja"
-        write_if_different(ninja_path, "\n".join(lines))
-        prebuild_max_jobs = os.environ.get("FLASHINFER_JIT_PREBUILD_MAX_JOBS")
         started = time.perf_counter()
-        run_ninja(
-            jit_env.FLASHINFER_JIT_DIR,
-            ninja_path,
-            verbose,
-            max_jobs=(
-                int(prebuild_max_jobs)
-                if prebuild_max_jobs is not None and prebuild_max_jobs.isdigit()
-                else None
-            ),
-        )
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures = [pool.submit(_build_spec, spec) for spec in specs_to_build]
+        try:
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            stop.set()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
         _record_jit_build(
             JitSpecNvcc.toolchain,
-            f"prebuild[{num_modules} modules]",
+            f"prebuild[{len(specs_to_build)} modules]",
             time.perf_counter() - started,
         )
