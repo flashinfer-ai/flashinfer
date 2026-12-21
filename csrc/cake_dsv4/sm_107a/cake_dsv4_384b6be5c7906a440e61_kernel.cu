@@ -2035,8 +2035,6 @@ kernel_cake_dsv4_384b6be5c7906a440e61(const __grid_constant__ CUtensorMap tmap_q
                 source_work_x_3 = clc_ctaid_5 + (unsigned int)cta_rank;
                 source_work_z_3 = clc_ctaid_2_3;
             }
-            // Drain this warp's last index copies before the issuing lanes exit.
-            asm volatile("cp.async.wait_all;" ::: "memory");
         }
     }
     // ---- Role: scheduler ----

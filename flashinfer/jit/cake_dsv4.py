@@ -386,7 +386,7 @@ _NVFP4_PREFILL_RECORDS = {
         "nvfp4_h128_prefill": {
             "arg_plan": _PLAN_NVFP4_H128_PREFILL + _GRID,
             "compile_flags": ["--use_fast_math"],
-            "identity": "bdf594d8c529d28bc86eb72a4ee410c9c20dc27e6955a5f0b08b8c8d1935bf5c",
+            "identity": "bdf9ef79e705fc93daf38fb1ec6e87cadb12299fd350fc723f20dd949336e41a",
             "sources": [
                 "sm_100a/cake_dsv4_nvfp4_h128_prefill_kernel.cu",
                 "sm_100a/cake_dsv4_nvfp4_h128_prefill_binding.cu",
@@ -478,7 +478,7 @@ _NVFP4_PREFILL_RECORDS = {
         "nvfp4_h128_prefill": {
             "arg_plan": _PLAN_NVFP4_H128_PREFILL + _GRID,
             "compile_flags": ["--use_fast_math"],
-            "identity": "5917e569599ecbcf4e8188ea8a3ffa69e7629177695c4964af8e4207a3d46ce3",
+            "identity": "ed7af9522b27ceebfda98a94ff6a539d6ab4e4fbb496c7233b1454950f8a2f05",
             "sources": [
                 "sm_103a/cake_dsv4_nvfp4_h128_prefill_kernel.cu",
                 "sm_103a/cake_dsv4_nvfp4_h128_prefill_binding.cu",
@@ -487,7 +487,7 @@ _NVFP4_PREFILL_RECORDS = {
         "nvfp4_h128_v_unit_pairs_prefill": {
             "arg_plan": _PLAN_NVFP4_H128_PREFILL + _GRID,
             "compile_flags": ["--use_fast_math"],
-            "identity": "f6c14ccbf4f2fbee7cb6c2d14e76b03ee4b2853aeb62be32034134a214a25b56",
+            "identity": "b2d59a9f2b335ba02323931d610231f3ecedffa333f01cc2ad99aec7824e87e9",
             "sources": [
                 "sm_103a/cake_dsv4_nvfp4_h128_v_unit_pairs_prefill_kernel.cu",
                 "sm_103a/cake_dsv4_nvfp4_h128_v_unit_pairs_prefill_binding.cu",
@@ -1138,7 +1138,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
         "arches": ["sm_100a"],
         "identity": {
-            "sm_100a": "3b4f87283a9d415465807a81da20d3f6fd3d53b42bac0f9fd14236cc04af9f4d",
+            "sm_100a": "8287bd3483e9062481662126c66084f46bc4d7e05eebf9b9405e95fd3147c59d",
         },
     },
     "cake_dsv4_089147c4b5a5062fab1b": {
@@ -1175,7 +1175,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h128_prefill_source_persistent_no_pdl",
         "arches": ["sm_103a"],
         "identity": {
-            "sm_103a": "d4afdd0f219e68ae817fbbb016196bf2d243983341fd96fc7835f5ab9e8af82c",
+            "sm_103a": "37774c143b12b6115f2d994229deeae6ecc1af06d63a49bcd15b53da12aa3d69",
         },
     },
     "cake_dsv4_13f0ca13f90a32070cfe": {
@@ -1250,7 +1250,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
         "arches": ["sm_107a"],
         "identity": {
-            "sm_107a": "26a6bcc2dd475c58af1e7556dfceee39c8c786b1a52adf2c7b7837160aecf721",
+            "sm_107a": "380d1866f35e1ee80c88cbe92d4d95a59e513d55684e6829923236b5013444e3",
         },
     },
     "cake_dsv4_289be7e9a77a8bb87264": {
@@ -1302,7 +1302,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
         "arches": ["sm_107a"],
         "identity": {
-            "sm_107a": "105b3b144a3502cb9524e216dcd239f74f2510542bd832546fa80f6fbe5b4270",
+            "sm_107a": "3330858123876de4edfe2d533dbfe2cede2316e6c042f33edad13be9e428fe67",
         },
     },
     "cake_dsv4_3eaffaa117944ce5e14e": {
@@ -1328,7 +1328,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
         "arches": ["sm_103a"],
         "identity": {
-            "sm_103a": "23699248d46e621ac1c6943066a2cf8984f9eed8617906c6b5f7fdf10eec9703",
+            "sm_103a": "147e82a37af4791b7565ff78a576b41ffbbf525226f841b3d67002c4a118750e",
         },
     },
     "cake_dsv4_40932cb442b76026206f": {
@@ -1340,7 +1340,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
         "arches": ["sm_103a"],
         "identity": {
-            "sm_103a": "a529237a1170e21725a0efb22e51a3838f6f5b75358b9656865ca3989348fced",
+            "sm_103a": "bcf8fc2f3320ca8a1f2a6fa0991e0cd402ee461bf286e8fcd92b4ae3df24a689",
         },
     },
     "cake_dsv4_4869e52499bb527f3e84": {
@@ -1364,7 +1364,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
         "arches": ["sm_107a"],
         "identity": {
-            "sm_107a": "eae17eea98d249d69d32d4282193b31a53e600b0d4f078dc11783a2c60d3efa9",
+            "sm_107a": "954684e567b70122d1e315f5b6ed7a98f1ee4b272f7586676147da5cfbdfa388",
         },
     },
     "cake_dsv4_506e02d3d583a84bacdd": {
@@ -1376,7 +1376,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h128_prefill_source_persistent_no_pdl",
         "arches": ["sm_100a"],
         "identity": {
-            "sm_100a": "8c88403ab51aaa824e448c533434eed19780c7c09595516f1460cae78196366f",
+            "sm_100a": "e89081fea2e8534c42cfee9b5eceb944bc861b6a9ef4b8dd692016a829ff5a91",
         },
     },
     "cake_dsv4_50a2c6ca93259d30db6b": {
@@ -1415,7 +1415,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
         "arches": ["sm_100a"],
         "identity": {
-            "sm_100a": "ed67645f605fc0e3c2714c74be53fba46147945600abaa52ce1ceffef6e97fd6",
+            "sm_100a": "cb4870c193fc1110579dc4b36247f42d7fcffbdb0f18b674ed3cd5033a4d406d",
         },
     },
     "cake_dsv4_5b9d14c8ac3031e13487": {
@@ -1478,7 +1478,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
         "arches": ["sm_107a"],
         "identity": {
-            "sm_107a": "a21ac9f1b5d3437b2c2b23b69bc940e17d2f85d2cdc771884fb86ef4ea86b8b6",
+            "sm_107a": "e1e02c8bf09123ce9837336807bb88ecd36a0509d1ba018a72ffc2c179065474",
         },
     },
     "cake_dsv4_7850190a53cc07aba85a": {
@@ -1502,7 +1502,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile_kv4_l2pf",
         "arches": ["sm_107a"],
         "identity": {
-            "sm_107a": "91e2980d19e3b2ce35ef46d5cf0a5beac0af4cc9aef9a4feec6e7713a41ee282",
+            "sm_107a": "d4ce9398f53bd222d2368a09a1ecde458a371cdc91091c7872c44b1915bfa3d0",
         },
     },
     "cake_dsv4_7c51b4b6d5b345d4fe03": {
@@ -1514,7 +1514,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
         "arches": ["sm_103a"],
         "identity": {
-            "sm_103a": "7255f7396110b1ba7af087dc01de974d0cdeb791e64430e46ea8b7fe5198c6bc",
+            "sm_103a": "ac44c636adbd64873e4ca15fa914f27e95c8c90c6ec571f663ee5c3446c58e8d",
         },
     },
     "cake_dsv4_7d6d09e037a1a9e99d87": {
@@ -1577,7 +1577,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
         "arches": ["sm_107a"],
         "identity": {
-            "sm_107a": "c6b570756c65e8aebc136c96e9d8b3585c7573f9b69676c2bbd2ad5c28b72d73",
+            "sm_107a": "56a081bf317abfb7ff19f1270b24eb569d5bee93181c46f8131f5462a4badede",
         },
     },
     "cake_dsv4_8bcdc9f41a3d74231d15": {
@@ -1589,7 +1589,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
         "arches": ["sm_103a"],
         "identity": {
-            "sm_103a": "c6006467e6fb68b0d3b4377f705ff38f7f4f378d142441f2847ad021d2cbb928",
+            "sm_103a": "0409e5938c08aec662525ad558b0c68bbb2509892019bc75f69bf2cfcbe43c1a",
         },
     },
     "cake_dsv4_8e21f3bf00b9778e08c2": {
@@ -1626,7 +1626,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h128_prefill_source_persistent_uniform",
         "arches": ["sm_100a"],
         "identity": {
-            "sm_100a": "040cfc5ff6fd0797632b2940dd98fd456cfeb0dc1a9edf5ecbe05f4a3dbe1de1",
+            "sm_100a": "eed23e81f47b3907beab754067a37f0f5b40d6902187e8f2a5dd5a0210d61ec5",
         },
     },
     "cake_dsv4_b78d35b605cb10daf20f": {
@@ -1700,7 +1700,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h128_prefill_source_persistent_uniform_k64_split",
         "arches": ["sm_107a"],
         "identity": {
-            "sm_107a": "0626e75333032ee4ba54718b3651eeb8c1f3b799d5c552df9ef7affc31cfae0a",
+            "sm_107a": "6a6fc3dd2ff14e8001d87ccf001159cc6c7397a870c614bc2abc0082e54cc4d8",
         },
     },
     "cake_dsv4_d0233d0d9fe44a645212": {
@@ -1736,7 +1736,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
         "arches": ["sm_107a"],
         "identity": {
-            "sm_107a": "21496640e67c7314685dadc395ca44930fb973dd0fe2941379cbd3672f491de0",
+            "sm_107a": "e8e84bca5329e94abf29f10e4e48b2748eb9fb4900579c27dfae0ccbce55464e",
         },
     },
     "cake_dsv4_e1ae8472ce68a65facf8": {
@@ -1810,7 +1810,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
         "arches": ["sm_100a"],
         "identity": {
-            "sm_100a": "fa76aa1fb6b6e4a23d7e8d67c8009319df42d806192d4d0030b076a4950f47e1",
+            "sm_100a": "fec7317ee77f3bdab4feb97b72525afa540dd36c2d5855511e3e7d99d2b1be72",
         },
     },
     "cake_dsv4_f81486848bf3b4e05349": {
@@ -1859,7 +1859,7 @@ MODULES: dict[str, dict[str, Any]] = {
         "arg_plan": "fp8_h64_prefill_source_persistent_m64_multi_tile",
         "arches": ["sm_107a"],
         "identity": {
-            "sm_107a": "c7ddcff20d60685d820cf08eedfa7950194260ffffc739d85e36f1f1d2c89217",
+            "sm_107a": "0f5ba42603e09cc45e0da9e7cd30c76c47d630c64d0bd6018cdb2c8b5a09caea",
         },
     },
 }

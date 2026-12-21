@@ -776,8 +776,6 @@ kernel_cake_dsv4_nvfp4_h128_prefill_sm100a(const __grid_constant__ CUtensorMap t
                 source_work_x = clc_ctaid + (unsigned int)cta_rank;
                 source_work_z = clc_ctaid_2;
             }
-            // Drain this warp's last index copies before the issuing lanes exit.
-            asm volatile("cp.async.wait_all;" ::: "memory");
         }
     }
     // ---- Role: load_warp ----

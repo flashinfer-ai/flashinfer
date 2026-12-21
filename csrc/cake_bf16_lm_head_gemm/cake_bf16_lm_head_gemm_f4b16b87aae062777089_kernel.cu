@@ -109,7 +109,7 @@ __device__ __forceinline__ void elect_commit_cg2_multicast(int mbar_addr, uint16
 
 __device__ __forceinline__ void mbarrier_arrive(int mbar_addr) {
     asm volatile(
-        "mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];"
+        "mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];"
         :: "r"(mbar_addr) : "memory");
 }
 
@@ -171,7 +171,6 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
     #define empty_addr (mbar_base + 128)
     #define acc_full_addr (mbar_base + 256)
     #define acc_empty_addr (mbar_base + 272)
-    #define tmem_dealloc_addr (mbar_base + 288)
 
     const int bid = blockIdx.x;
     const int num_bids = gridDim.x;
@@ -240,9 +239,6 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
             }
             if (epi_tid < 2) {
                 mbarrier_init(acc_empty_addr + (epi_tid) * 8, 2);
-            }
-            if (epi_tid == 0) {
-                mbarrier_init(tmem_dealloc_addr, 1);
             }
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
             asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
@@ -389,18 +385,6 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
             }
             if (epi_warp == 0) {
                 asm volatile("cp.async.bulk.wait_group.read 0;");
-                if (elect_sync()) {
-                    asm volatile(
-                        "{\n\t"
-                        ".reg .b32 remAddr32;\n\t"
-                        "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
-                        "}"
-                        :: "r"(tmem_dealloc_addr), "r"(cta_rank ^ 1) : "memory");
-                }
-                mbarrier_wait(tmem_dealloc_addr, 0);
-                asm volatile("tcgen05.fence::after_thread_sync;");
-                asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, %1;" :: "r"(tmem_addr_storage[0]), "r"(512));
             }
         }
     }
@@ -430,7 +414,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                 : "=r"(_cluster_mapa_0) : "r"(words_addr), "r"(0));
             asm volatile("ld.shared::cluster.v2.b32 {%0,%1}, [%2];"
                 : "=r"(*reinterpret_cast<uint32_t*>(&claim[0])), "=r"(*reinterpret_cast<uint32_t*>(&claim[(0) + 1]))
-                : "r"(_cluster_mapa_0));
+                : "r"(_cluster_mapa_0) : "memory");
             int item_die = make_warp_uniform(claim[0]);
             int item = make_warp_uniform(claim[1]);
             if (elect_sync()) {
@@ -550,8 +534,11 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                     "@leader tcgen05.mma.cta_group::2.kind::f16 [%2], da, db, id, {m0, m1, m2, m3, m4, m5, m6, m7}, p1;\n\t"
                     "}\n"
                     :: "r"(_mma_a_lo_0), "r"(_mma_b_lo_0), "r"((tmem_accum + (mma_buf * 256))), "r"(((init_flag) ? 0 : 1)) : "memory");
-                        int release_mask = ((k_total > k_iter + 16) ? 15 : pair_mask);
-                        elect_commit_cg2_multicast(empty_addr + (mma_ring) * 8, (uint16_t)(release_mask));
+                        // Both pairs must release a slot before DMA reuses it.
+                        // No warp would wait for a multicast on its last use.
+                        if (k_total > k_iter + 16) {
+                            elect_commit_cg2_multicast(empty_addr + (mma_ring) * 8, (uint16_t)(15));
+                        }
                         k_iter = k_iter + 1;
                         mma_ring += 1;
                         if (mma_ring == 16) { mma_ring = 0; _phase_full ^= 1; }
@@ -625,10 +612,19 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                     }
                 }
             }
+            asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
         }
     }
 
-    // Cleanup
+    // Both CTA pairs read rank zero's claim. Keep it live through all remote
+    // reads and finish the epilogue in both partners before TMEM deallocation.
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+    if (warp == 0) {
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+        asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, %1;" :: "r"(tmem_addr_storage[0]), "r"(512));
+    }
 }
 
 } // extern "C"

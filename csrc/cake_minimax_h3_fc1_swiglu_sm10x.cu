@@ -73,23 +73,8 @@ __device__ __forceinline__ void mbarrier_init(int mbar_addr, int count) {
         :: "r"(mbar_addr), "r"(count) : "memory");
 }
 
-__device__ __forceinline__ void mbarrier_wait_hint(
-        int mbar_addr, int phase, uint32_t suspend_time_hint) {
-    asm volatile(
-        "{\n\t"
-        ".reg .pred P1;\n\t"
-        ".reg .u32 WAIT_ADDR;\n\t"
-        "mov.u32 WAIT_ADDR, %0;\n\t"
-        "LAB_WAIT_HINT:\n\t"
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64"
-        " P1, [WAIT_ADDR], %1, %2;\n\t"
-        "@P1 bra.uni DONE_HINT;\n\t"
-        "bra.uni LAB_WAIT_HINT;\n\t"
-        "DONE_HINT:\n\t"
-        "}\n"
-        :: "r"(mbar_addr), "r"(phase), "r"(suspend_time_hint) : "memory");
-}
-
+// The two CTAs share the work, TMA and epilogue pipelines. Even a local
+// barrier address can receive a peer arrival or a multicast completion.
 __device__ __forceinline__ void mbarrier_wait_cluster_hint(
         int mbar_addr, int phase, uint32_t suspend_time_hint) {
     asm volatile(
@@ -402,14 +387,14 @@ kernel_minimax_h3_fc1_swiglu_bf16(const __grid_constant__ CUtensorMap A, const _
                             "{\n\t"
                             ".reg .b32 remAddr32;\n\t"
                             "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                            "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [remAddr32], %2;\n\t"
+                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [remAddr32], %2;\n\t"
                             "}"
                             :: "r"(work_full_addr + work_stage * 8), "r"(0), "r"((uint32_t)(16)) : "memory");
                         asm volatile(
                             "{\n\t"
                             ".reg .b32 remAddr32;\n\t"
                             "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                            "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [remAddr32], %2;\n\t"
+                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [remAddr32], %2;\n\t"
                             "}"
                             :: "r"(work_full_addr + work_stage * 8), "r"(1), "r"((uint32_t)(16)) : "memory");
                         asm volatile(
@@ -431,17 +416,17 @@ kernel_minimax_h3_fc1_swiglu_bf16(const __grid_constant__ CUtensorMap A, const _
                     int off_n = bid_n * B_HALF_N;
                     #pragma unroll 1
                     for (int iter_k = 0; iter_k < NUM_K_ITERS; iter_k++) {
-                        mbarrier_wait_hint(mma_done_addr + (load_stage) * 8, _phase_mma_done, 10000000);
+                        mbarrier_wait_cluster_hint(mma_done_addr + (load_stage) * 8, _phase_mma_done, 10000000);
                         int off_k = iter_k * BLOCK_K;
                         tma_3d_gmem2smem_cta2(smem_a_addr + load_stage * 32768, (&A), 0, off_m, off_k / 64, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         tma_3d_gmem2smem_cta2(smem_b_addr + load_stage * 32768, (&B), 0, weight_row_base + off_n, off_k / 64, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         asm volatile(
-                            "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [%0], %1;"
+                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%0], %1;"
                             :: "r"((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF), "r"((uint32_t)(32768)) : "memory");
                         load_stage += 1;
                         if (load_stage == 7) { load_stage = 0; _phase_mma_done ^= 1; }
                     }
-                    mbarrier_wait_hint(work_full_addr + (work_stage) * 8, _phase_work_full, 10000000);
+                    mbarrier_wait_cluster_hint(work_full_addr + (work_stage) * 8, _phase_work_full, 10000000);
                     uint32_t _clc_valid_0 = 0;
                     asm volatile(
                         "{\n\t"
@@ -471,7 +456,7 @@ kernel_minimax_h3_fc1_swiglu_bf16(const __grid_constant__ CUtensorMap A, const _
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(work_empty_addr + work_stage * 8), "r"(0) : "memory");
                     work_stage += 1;
@@ -483,7 +468,7 @@ kernel_minimax_h3_fc1_swiglu_bf16(const __grid_constant__ CUtensorMap A, const _
                 }
                 #pragma unroll 1
                 for (int _ = 0; _ < 7; _++) {
-                    mbarrier_wait_hint(mma_done_addr + (load_stage) * 8, _phase_mma_done, 10000000);
+                    mbarrier_wait_cluster_hint(mma_done_addr + (load_stage) * 8, _phase_mma_done, 10000000);
                     load_stage += 1;
                     if (load_stage == 7) { load_stage = 0; _phase_mma_done ^= 1; }
                 }
@@ -502,10 +487,10 @@ kernel_minimax_h3_fc1_swiglu_bf16(const __grid_constant__ CUtensorMap A, const _
             if (cta_rank == 0) {
                 #pragma unroll 1
                 for (unsigned int _tile_iter_1 = 0; _tile_iter_1 < num_cluster_tiles; _tile_iter_1++) {
-                    mbarrier_wait_hint(epilogue_done_addr + (mma_epi_stage) * 8, _phase_epilogue_done, 10000000);
+                    mbarrier_wait_cluster_hint(epilogue_done_addr + (mma_epi_stage) * 8, _phase_epilogue_done, 10000000);
                     #pragma unroll 1
                     for (int iter_k_1 = 0; iter_k_1 < NUM_K_ITERS; iter_k_1++) {
-                        mbarrier_wait_hint(tma_full_addr + (mma_tma_stage) * 8, _phase_tma_full, 10000000);
+                        mbarrier_wait_cluster_hint(tma_full_addr + (mma_tma_stage) * 8, _phase_tma_full, 10000000);
                         asm volatile("tcgen05.fence::after_thread_sync;");
                         int init_flag = ((iter_k_1 == 0) ? 1 : 0);
                         int _mma_a_lo_0 = (((smem_a_addr) >> 4) & 0x3FFF) + (mma_tma_stage) * 2048;
@@ -551,7 +536,7 @@ kernel_minimax_h3_fc1_swiglu_bf16(const __grid_constant__ CUtensorMap A, const _
                     elect_commit_cg2_multicast(mainloop_done_addr + (mma_epi_stage) * 8, (uint16_t)(3));
                     mma_epi_stage += 1;
                     if (mma_epi_stage == 2) { mma_epi_stage = 0; _phase_epilogue_done ^= 1; }
-                    mbarrier_wait_hint(work_full_addr + (work_stage_1) * 8, _phase_work_full_1, 10000000);
+                    mbarrier_wait_cluster_hint(work_full_addr + (work_stage_1) * 8, _phase_work_full_1, 10000000);
                     uint32_t _clc_valid_1 = 0;
                     asm volatile(
                         "{\n\t"
@@ -581,7 +566,7 @@ kernel_minimax_h3_fc1_swiglu_bf16(const __grid_constant__ CUtensorMap A, const _
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(work_empty_addr + work_stage_1 * 8), "r"(0) : "memory");
                     work_stage_1 += 1;
@@ -605,7 +590,7 @@ kernel_minimax_h3_fc1_swiglu_bf16(const __grid_constant__ CUtensorMap A, const _
             unsigned int _phase_work_full_2 = 0;
             #pragma unroll 1
             for (unsigned int _tile_iter_2 = 0; _tile_iter_2 < num_cluster_tiles; _tile_iter_2++) {
-                mbarrier_wait_hint(mainloop_done_addr + (epi_stage) * 8, _phase_mainloop_done, 10000000);
+                mbarrier_wait_cluster_hint(mainloop_done_addr + (epi_stage) * 8, _phase_mainloop_done, 10000000);
                 asm volatile("tcgen05.fence::after_thread_sync;");
                 int group_1 = this_bid_1 / (unsigned int)tiles_per_group;
                 int first_m_1 = group_1 * GROUP_M;
@@ -707,7 +692,7 @@ kernel_minimax_h3_fc1_swiglu_bf16(const __grid_constant__ CUtensorMap A, const _
                 }
                 epi_stage += 1;
                 if (epi_stage == 2) { epi_stage = 0; _phase_mainloop_done ^= 1; }
-                mbarrier_wait_hint(work_full_addr + (work_stage_2) * 8, _phase_work_full_2, 10000000);
+                mbarrier_wait_cluster_hint(work_full_addr + (work_stage_2) * 8, _phase_work_full_2, 10000000);
                 uint32_t _clc_valid_2 = 0;
                 asm volatile(
                     "{\n\t"
@@ -737,7 +722,7 @@ kernel_minimax_h3_fc1_swiglu_bf16(const __grid_constant__ CUtensorMap A, const _
                     "{\n\t"
                     ".reg .b32 remAddr32;\n\t"
                     "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                    "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                    "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                     "}"
                     :: "r"(work_empty_addr + work_stage_2 * 8), "r"(0) : "memory");
                 work_stage_2 += 1;
@@ -1007,14 +992,14 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
                             "{\n\t"
                             ".reg .b32 remAddr32;\n\t"
                             "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                            "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [remAddr32], %2;\n\t"
+                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [remAddr32], %2;\n\t"
                             "}"
                             :: "r"(work_full_addr + work_stage * 8), "r"(0), "r"((uint32_t)(16)) : "memory");
                         asm volatile(
                             "{\n\t"
                             ".reg .b32 remAddr32;\n\t"
                             "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                            "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [remAddr32], %2;\n\t"
+                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [remAddr32], %2;\n\t"
                             "}"
                             :: "r"(work_full_addr + work_stage * 8), "r"(1), "r"((uint32_t)(16)) : "memory");
                         asm volatile(
@@ -1039,19 +1024,19 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
                     int sfb_tile_row1 = (bid_n * 2 + 1) * SF_K_TILES;
                     #pragma unroll 1
                     for (int iter_k = 0; iter_k < NUM_K_ITERS; iter_k++) {
-                        mbarrier_wait_hint(mma_done_addr + (load_stage) * 8, _phase_mma_done, 10000000);
+                        mbarrier_wait_cluster_hint(mma_done_addr + (load_stage) * 8, _phase_mma_done, 10000000);
                         tma_3d_gmem2smem_cta2(smem_a_addr + load_stage * 47616, (&A), 0, off_m, iter_k, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         tma_3d_gmem2smem_cta2(smem_b_addr + load_stage * 47616, (&B), 0, weight_row_base + off_n, iter_k, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         tma_3d_gmem2smem_cta2(smem_sfa_all_addr + load_stage * 47616, (&SFA), 0, 0, sfa_tile_row + iter_k, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         tma_3d_gmem2smem_cta2(smem_v6_addr + load_stage * 47616, (&SFB), 0, 0, sfb_tile_row0 + iter_k, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         tma_3d_gmem2smem_cta2(smem_v7_addr + load_stage * 47616, (&SFB), 0, 0, sfb_tile_row1 + iter_k, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         asm volatile(
-                            "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [%0], %1;"
+                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%0], %1;"
                             :: "r"((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF), "r"((uint32_t)(47616)) : "memory");
                         load_stage += 1;
                         if (load_stage == 4) { load_stage = 0; _phase_mma_done ^= 1; }
                     }
-                    mbarrier_wait_hint(work_full_addr + (work_stage) * 8, _phase_work_full, 10000000);
+                    mbarrier_wait_cluster_hint(work_full_addr + (work_stage) * 8, _phase_work_full, 10000000);
                     uint32_t _clc_valid_0 = 0;
                     asm volatile(
                         "{\n\t"
@@ -1081,7 +1066,7 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(work_empty_addr + work_stage * 8), "r"(0) : "memory");
                     work_stage += 1;
@@ -1093,7 +1078,7 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
                 }
                 #pragma unroll 1
                 for (int _ = 0; _ < 4; _++) {
-                    mbarrier_wait_hint(mma_done_addr + (load_stage) * 8, _phase_mma_done, 10000000);
+                    mbarrier_wait_cluster_hint(mma_done_addr + (load_stage) * 8, _phase_mma_done, 10000000);
                     load_stage += 1;
                     if (load_stage == 4) { load_stage = 0; _phase_mma_done ^= 1; }
                 }
@@ -1112,11 +1097,11 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
             if (cta_rank == 0) {
                 #pragma unroll 1
                 for (unsigned int _tile_iter_1 = 0; _tile_iter_1 < num_cluster_tiles; _tile_iter_1++) {
-                    mbarrier_wait_hint(epilogue_done_addr + (acc_stage) * 8, _phase_epilogue_done, 10000000);
+                    mbarrier_wait_cluster_hint(epilogue_done_addr + (acc_stage) * 8, _phase_epilogue_done, 10000000);
                     #pragma unroll 1
                     for (int iter_k2 = 0; iter_k2 < NUM_K_ITERS / 2; iter_k2++) {
                         int init_flag = ((iter_k2 == 0) ? 1 : 0);
-                        mbarrier_wait_hint(tma_full_addr + (mma_tma_stage) * 8, _phase_tma_full, 10000000);
+                        mbarrier_wait_cluster_hint(tma_full_addr + (mma_tma_stage) * 8, _phase_tma_full, 10000000);
                         asm volatile("tcgen05.fence::after_thread_sync;");
                         if (elect_sync()) {
                             tcgen05_cp_32x128b_warpx4_cta2(tmem_tmem_sfa, make_sf_cp_desc_lo_sbo128((((smem_sfa_addr) >> 4) + (mma_tma_stage) * 2976)));
@@ -1158,7 +1143,7 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
                         elect_commit_cg2_multicast(mma_done_addr + (mma_tma_stage) * 8, (uint16_t)(3));
                         mma_tma_stage += 1;
                         if (mma_tma_stage == 4) { mma_tma_stage = 0; _phase_tma_full ^= 1; }
-                        mbarrier_wait_hint(tma_full_addr + (mma_tma_stage) * 8, _phase_tma_full, 10000000);
+                        mbarrier_wait_cluster_hint(tma_full_addr + (mma_tma_stage) * 8, _phase_tma_full, 10000000);
                         asm volatile("tcgen05.fence::after_thread_sync;");
                         if (elect_sync()) {
                             tcgen05_cp_32x128b_warpx4_cta2(tmem_tmem_sfa + 4, make_sf_cp_desc_lo_sbo128((((smem_sfa_addr) >> 4) + (mma_tma_stage) * 2976)));
@@ -1203,7 +1188,7 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
                     }
                     elect_commit_cg2_multicast(mainloop_done_addr + (acc_stage) * 8, (uint16_t)(3));
                     _phase_epilogue_done ^= 1;
-                    mbarrier_wait_hint(work_full_addr + (work_stage_1) * 8, _phase_work_full_1, 10000000);
+                    mbarrier_wait_cluster_hint(work_full_addr + (work_stage_1) * 8, _phase_work_full_1, 10000000);
                     uint32_t _clc_valid_1 = 0;
                     asm volatile(
                         "{\n\t"
@@ -1233,7 +1218,7 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(work_empty_addr + work_stage_1 * 8), "r"(0) : "memory");
                     work_stage_1 += 1;
@@ -1258,7 +1243,7 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
             unsigned int _phase_work_full_2 = 0;
             #pragma unroll 1
             for (unsigned int _tile_iter_2 = 0; _tile_iter_2 < num_cluster_tiles; _tile_iter_2++) {
-                mbarrier_wait_hint(mainloop_done_addr + (acc_stage_1) * 8, _phase_mainloop_done, 10000000);
+                mbarrier_wait_cluster_hint(mainloop_done_addr + (acc_stage_1) * 8, _phase_mainloop_done, 10000000);
                 asm volatile("tcgen05.fence::after_thread_sync;");
                 int group_1 = this_bid_1 / (unsigned int)tiles_per_group;
                 int first_m_1 = group_1 * GROUP_M;
@@ -1418,7 +1403,7 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
                         }
                     }
                 }
-                mbarrier_wait_hint(work_full_addr + (work_stage_2) * 8, _phase_work_full_2, 10000000);
+                mbarrier_wait_cluster_hint(work_full_addr + (work_stage_2) * 8, _phase_work_full_2, 10000000);
                 uint32_t _clc_valid_2 = 0;
                 asm volatile(
                     "{\n\t"
@@ -1448,7 +1433,7 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
                     "{\n\t"
                     ".reg .b32 remAddr32;\n\t"
                     "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                    "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                    "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                     "}"
                     :: "r"(work_empty_addr + work_stage_2 * 8), "r"(0) : "memory");
                 work_stage_2 += 1;
@@ -1779,14 +1764,14 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
                             "{\n\t"
                             ".reg .b32 remAddr32;\n\t"
                             "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                            "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [remAddr32], %2;\n\t"
+                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [remAddr32], %2;\n\t"
                             "}"
                             :: "r"(work_full_addr + work_stage * 8), "r"(0), "r"((uint32_t)(16)) : "memory");
                         asm volatile(
                             "{\n\t"
                             ".reg .b32 remAddr32;\n\t"
                             "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                            "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [remAddr32], %2;\n\t"
+                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [remAddr32], %2;\n\t"
                             "}"
                             :: "r"(work_full_addr + work_stage * 8), "r"(1), "r"((uint32_t)(16)) : "memory");
                         asm volatile(
@@ -1811,7 +1796,7 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
                     int sfb_tile_row1 = (bid_n * 2 + 1) * SF_K_TILES;
                     #pragma unroll 1
                     for (int iter_k = 0; iter_k < NUM_K_ITERS; iter_k++) {
-                        mbarrier_wait_hint(mma_done_addr + (load_stage) * 8, _phase_mma_done, 10000000);
+                        mbarrier_wait_cluster_hint(mma_done_addr + (load_stage) * 8, _phase_mma_done, 10000000);
                         tma_3d_gmem2smem_cta2(smem_a_addr + load_stage * 55296, (&A), 0, off_m, iter_k, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         tma_3d_gmem2smem_cta2(smem_b_addr + load_stage * 55296, (&B), 0, weight_row_base + off_n, iter_k, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         int k_set_base = iter_k * 4;
@@ -1819,12 +1804,12 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
                         tma_3d_gmem2smem_cta2(smem_v5_addr + load_stage * 55296, (&SFB), 0, 0, sfb_tile_row0 + k_set_base, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         tma_3d_gmem2smem_cta2(smem_v6_addr + load_stage * 55296, (&SFB), 0, 0, sfb_tile_row1 + k_set_base, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         asm volatile(
-                            "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [%0], %1;"
+                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%0], %1;"
                             :: "r"((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF), "r"((uint32_t)(55296)) : "memory");
                         load_stage += 1;
                         if (load_stage == 4) { load_stage = 0; _phase_mma_done ^= 1; }
                     }
-                    mbarrier_wait_hint(work_full_addr + (work_stage) * 8, _phase_work_full, 10000000);
+                    mbarrier_wait_cluster_hint(work_full_addr + (work_stage) * 8, _phase_work_full, 10000000);
                     uint32_t _clc_valid_0 = 0;
                     asm volatile(
                         "{\n\t"
@@ -1854,7 +1839,7 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(work_empty_addr + work_stage * 8), "r"(0) : "memory");
                     work_stage += 1;
@@ -1866,7 +1851,7 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
                 }
                 #pragma unroll 1
                 for (int _ = 0; _ < 4; _++) {
-                    mbarrier_wait_hint(mma_done_addr + (load_stage) * 8, _phase_mma_done, 10000000);
+                    mbarrier_wait_cluster_hint(mma_done_addr + (load_stage) * 8, _phase_mma_done, 10000000);
                     load_stage += 1;
                     if (load_stage == 4) { load_stage = 0; _phase_mma_done ^= 1; }
                 }
@@ -1885,10 +1870,10 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
             if (cta_rank == 0) {
                 #pragma unroll 1
                 for (unsigned int _tile_iter_1 = 0; _tile_iter_1 < num_cluster_tiles; _tile_iter_1++) {
-                    mbarrier_wait_hint(epilogue_done_addr + (acc_stage) * 8, _phase_epilogue_done, 10000000);
+                    mbarrier_wait_cluster_hint(epilogue_done_addr + (acc_stage) * 8, _phase_epilogue_done, 10000000);
                     #pragma unroll 1
                     for (int iter_k_1 = 0; iter_k_1 < NUM_K_ITERS; iter_k_1++) {
-                        mbarrier_wait_hint(tma_full_addr + (mma_tma_stage) * 8, _phase_tma_full, 10000000);
+                        mbarrier_wait_cluster_hint(tma_full_addr + (mma_tma_stage) * 8, _phase_tma_full, 10000000);
                         asm volatile("tcgen05.fence::after_thread_sync;");
                         int init_flag = ((iter_k_1 == 0) ? 1 : 0);
                         if (elect_sync()) {
@@ -1991,7 +1976,7 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
                     }
                     elect_commit_cg2_multicast(mainloop_done_addr + (acc_stage) * 8, (uint16_t)(3));
                     _phase_epilogue_done ^= 1;
-                    mbarrier_wait_hint(work_full_addr + (work_stage_1) * 8, _phase_work_full_1, 10000000);
+                    mbarrier_wait_cluster_hint(work_full_addr + (work_stage_1) * 8, _phase_work_full_1, 10000000);
                     uint32_t _clc_valid_1 = 0;
                     asm volatile(
                         "{\n\t"
@@ -2021,7 +2006,7 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(work_empty_addr + work_stage_1 * 8), "r"(0) : "memory");
                     work_stage_1 += 1;
@@ -2047,7 +2032,7 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
             unsigned int _phase_work_full_2 = 0;
             #pragma unroll 1
             for (unsigned int _tile_iter_2 = 0; _tile_iter_2 < num_cluster_tiles; _tile_iter_2++) {
-                mbarrier_wait_hint(mainloop_done_addr + (acc_stage_1) * 8, _phase_mainloop_done, 10000000);
+                mbarrier_wait_cluster_hint(mainloop_done_addr + (acc_stage_1) * 8, _phase_mainloop_done, 10000000);
                 asm volatile("tcgen05.fence::after_thread_sync;");
                 int group_1 = this_bid_1 / (unsigned int)tiles_per_group;
                 int first_m_1 = group_1 * GROUP_M;
@@ -2431,7 +2416,7 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
                         }
                     }
                 }
-                mbarrier_wait_hint(work_full_addr + (work_stage_2) * 8, _phase_work_full_2, 10000000);
+                mbarrier_wait_cluster_hint(work_full_addr + (work_stage_2) * 8, _phase_work_full_2, 10000000);
                 uint32_t _clc_valid_2 = 0;
                 asm volatile(
                     "{\n\t"
@@ -2461,7 +2446,7 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
                     "{\n\t"
                     ".reg .b32 remAddr32;\n\t"
                     "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                    "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                    "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                     "}"
                     :: "r"(work_empty_addr + work_stage_2 * 8), "r"(0) : "memory");
                 work_stage_2 += 1;

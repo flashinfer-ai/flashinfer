@@ -499,7 +499,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c2_t
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 2;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -784,7 +784,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c4_t
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 4;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -1068,7 +1068,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c8_t
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 8;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -1352,7 +1352,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c8_t
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 8;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -1637,7 +1637,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c16_
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 16;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -1921,7 +1921,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c16_
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 16;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -2217,7 +2217,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c8_t
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 8;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -2874,7 +2874,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c16_
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 16;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -3532,7 +3532,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c8_t
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 8;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -4390,7 +4390,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c16_
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 16;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -5236,7 +5236,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c10_
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 10;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -5521,7 +5521,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c10_
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 10;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -5806,7 +5806,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c10_
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 10;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -6096,7 +6096,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c12_
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 12;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -6381,7 +6381,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c12_
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 12;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
@@ -6666,7 +6666,7 @@ __device__ __forceinline__ void flashinfer_blackwell_softmax_cached_cluster_c12_
     }
 
     // === Task calls (declaration order) ===
-    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
     int rank = cta_rank;
     int row = bid / 12;
     float temperature = ((parameter_kind == 2) ? parameter[row] : scalar_temperature);
