@@ -2973,8 +2973,12 @@ def qsa_sparse_paged_attention(
         When ``True`` on SM90a with an NVFP4 cache and ``backend="default"`` (or ``"auto"``),
         enables a prefill fast path for eligible ``G=8`` calls (``rows >= 128``, contiguous
         ``q``/``gate``/``out``, bounded transient stream-local workspace up to 160K active
-        token-heads). Ineligible calls and calls with
-        ``FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL=1`` fall back to the generic kernel.
+        token-heads). The fast path stages all supplied cache blocks (or all valid
+        ``block_table`` mappings in pool mode) into per-call scratch before attention, so
+        callers sharing a KV pool across streams must order writes to those blocks accordingly.
+        Ineligible calls, calls with ``FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL=1``, and
+        ``FLASHINFER_DISABLE_JIT=1`` deployments without the optional SM90 artifact fall back
+        to the generic kernel.
     out : Optional[torch.Tensor]
         Optional BF16 output with the shape of ``q``.
     k_scale, v_scale : float

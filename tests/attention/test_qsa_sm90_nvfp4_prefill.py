@@ -943,12 +943,12 @@ def test_aot_registration_and_no_jit_fallback(monkeypatch, tmp_path):
     # (b) No-JIT fallback with ONLY generic AOT artifact present.
     spec_generic = gen_qsa_sparse_paged_module()
     spec_generic.build_and_load()
+    generic_lib = spec_generic.get_library_path()
+    assert generic_lib.exists()
     aot_dir = tmp_path / "aot"
     generic_dir = aot_dir / "qsa_sparse_paged_attention"
     generic_dir.mkdir(parents=True)
-    shutil.copy2(
-        spec_generic.jit_library_path, generic_dir / "qsa_sparse_paged_attention.so"
-    )
+    shutil.copy2(generic_lib, generic_dir / generic_lib.name)
 
     rows, ps, width, nb, nh = 256, 64, 512, 16, 2
     k_c, v_c, k_sf, v_sf, ks, vs = _make_nvfp4_cache(
