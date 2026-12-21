@@ -1112,8 +1112,9 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                             sSF_KV_0[cute.arch.lane_idx() + sf_i * 32, 0] = (
                                 cutlass.Int32(0x7F7F7F7F)
                             )
-                        cute.arch.sync_warp()
+                        # Every lane must fence its KV scales before the elected lane copies them.
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                         # Transpose KV scales into UTCCP layout unless the host supplied that layout.
                         if cutlass.const_expr(not self.remove_online_sf_transpose):
                             sf_kv_atoms = self.block_kv // 128
@@ -1275,8 +1276,9 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                             sSF_KV_1[cute.arch.lane_idx() + sf_i * 32, 0] = (
                                 cutlass.Int32(0x7F7F7F7F)
                             )
-                        cute.arch.sync_warp()
+                        # Every lane must fence its KV scales before the elected lane copies them.
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                         # Transpose group 1 KV scales only when the input uses row-major layout.
                         if cutlass.const_expr(not self.remove_online_sf_transpose):
                             sf_kv_atoms_1 = self.block_kv // 128
