@@ -320,9 +320,8 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
     for _ in range(2):
         out = torch.empty([m, n], device="cuda", dtype=torch.bfloat16)
         graph = torch.cuda.CUDAGraph()
-        # The 1.0 for alpha=None is filled when the graph replays. The SM12x
-        # CUTLASS launch uses PDL and can read alpha before that fill
-        # (NVIDIA/cutlass#3786); flashinfer-ai/flashinfer#10807 removes PDL there.
+        # The 1.0 for alpha=None is filled when the graph replays, before the
+        # CUTLASS launch recorded after it.
         with torch.cuda.graph(graph):
             mm_fp4(
                 a_fp4, b_fp4.T, a_s, b_s.T, None, torch.bfloat16, out, backend="cutlass"
@@ -337,26 +336,12 @@ def test_mm_fp4_cutlass_without_alpha_in_cuda_graph(monkeypatch, tmp_path):
     graphs[1].replay()
     graphs[0].replay()
     torch.cuda.synchronize()
-    # Measured on a GB10 (SM121): only the first replay after the captures was
-    # wrong, whichever graph replayed first. It was wrong in up to half the
-    # elements, not in the last bits, and not on every run. The replay after it
-    # matched every time, so the second replay, of graphs[0], is checked strictly.
+    # On a GB10 (SM121), while the CUTLASS FP4 kernel launched with PDL and its
+    # epilogue read alpha before the PDL wait (NVIDIA/cutlass#3786), the first
+    # replay after the captures was wrong in up to half the elements. #10807
+    # launches it without PDL, so both replays are checked strictly.
     _assert_untuned_cutlass_outputs_match(outs[0], ref)
-    try:
-        _assert_untuned_cutlass_outputs_match(outs[1], ref)
-    except AssertionError:
-        # SM120 runs the same PDL launch but has not shown the mismatch (RTX 5090,
-        # RTX Pro 6000), so it stays strict: a mismatch there fails the test.
-        if (major, minor) != (12, 1):
-            raise
-        # Only this output mismatch is expected on SM121; capture and launch
-        # errors, and a wrong second replay, still fail.
-        pytest.xfail(
-            "SM121: the SM12x CUTLASS FP4 kernel launches with PDL and its "
-            "epilogue reads alpha before the PDL wait, so a replay can read the 1.0 "
-            "before the fill recorded just ahead of it has written it "
-            "(NVIDIA/cutlass#3786; fixed by flashinfer-ai/flashinfer#10807)"
-        )
+    _assert_untuned_cutlass_outputs_match(outs[1], ref)
 
 
 def test_mm_fp4_cutlass_without_alpha_on_two_streams(monkeypatch, tmp_path):
