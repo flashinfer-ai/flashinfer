@@ -12,8 +12,9 @@ Split-K reduce-scatter epilogue:
     at most one chunk, and each share is a contiguous token range of the tile.
   * Every rank sends the other owners' chunks from registers (st.async.v4 into
     the owner's mailbox slot, crediting its reduce mbarrier).
-  * Each owner waits on its mbarrier, adds the peers' slots to its own partial
-    in rank order (FADD2, deterministic), casts, and stores its token range.
+  * Each owner waits on its mbarrier, starts from its own partial and adds the
+    peers' slots in rank order (FADD2; deterministic run-to-run, though the FP32
+    summation order differs per owner), casts, and stores its token range.
 """
 
 from __future__ import annotations
@@ -50,6 +51,7 @@ _CTA_K = 128
 _SUPPORTED_MMA_M = (64, 128)
 
 #: Kernel-N carries public M; one token tile of up to 128.
+# With _MAX_M = 32, mma_n 40..128 is only reachable via explicit tactics here.
 _SUPPORTED_MMA_N = tuple(range(8, 129, 8))
 
 #: Physical cluster-K sizes; split 1 compiles out the DSMEM path.
@@ -66,7 +68,8 @@ _EPILOG_THREADS = 128
 _CHUNK_VALUES = 4
 
 #: Named barrier ordering PDL launch_dependents after TMEM allocation (MMA warp + one DMA warp).
-_PDL_TMEM_READY_BARRIER_ID = 1
+# Uses ID 2 to stay distinct from barrier 0 (CTA sync) and barrier 1 (store_tile_to_peers).
+_PDL_TMEM_READY_BARRIER_ID = 2
 _PDL_TMEM_READY_THREADS = 64
 
 #: DSMEM mailbox base alignment, in bytes.
