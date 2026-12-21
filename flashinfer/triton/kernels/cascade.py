@@ -5,14 +5,16 @@ import triton.language as tl  # type: ignore[import]
 @triton.jit
 def state_merge(o, m, d, other_o, other_m, other_d):
     m_max = tl.maximum(m, other_m)
-    d = d * tl.exp2(m - m_max) + other_d * tl.exp2(other_m - m_max)
-    o = o * tl.exp2(m - m_max) + other_o * tl.exp2(other_m - m_max)
+    f1 = tl.where(m == float("-inf"), 0.0, tl.exp2(m - m_max))
+    f2 = tl.where(other_m == float("-inf"), 0.0, tl.exp2(other_m - m_max))
+    d = d * f1 + other_d * f2
+    o = o * f1 + other_o * f2
     return o, m_max, d
 
 
 @triton.jit
 def state_normalize(o, m, d):
-    o = o / d
+    o = tl.where(d <= 0.0, o * 0.0, o / d)
     return o, m, d
 
 
@@ -112,7 +114,7 @@ def merge_states_kernel(
 
     for tx in tl.range(bdx):
         for head_idx in tl.range(bdy):
-            o, m, d = 0.0, -5e4, 1.0
+            o, m, d = 0.0, float("-inf"), 1.0
             for iter in tl.range(num_index_sets):
                 s = tl.load(
                     s_ptr + (pos * num_index_sets + iter) * num_heads + head_idx
@@ -146,7 +148,7 @@ def variable_length_merge_states_kernel(
     pos = tl.program_id(axis=0)
     for tx in tl.range(bdx):
         for head_idx in tl.range(bdy):
-            o, m, d = 0.0, -5e4, 1.0
+            o, m, d = 0.0, float("-inf"), 1.0
             for iter in tl.range(tl.load(indptr + pos), tl.load(indptr + pos + 1)):
                 iter_i64 = iter.to(tl.int64)
                 s = tl.load(s_ptr + iter_i64 * num_heads + head_idx)

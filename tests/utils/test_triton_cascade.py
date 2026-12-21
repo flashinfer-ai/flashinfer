@@ -84,3 +84,160 @@ def test_variable_length_merge_states(seq_len, num_heads, head_dim):
         assert v_merged[i].shape == v_merged_std.shape
         assert torch.allclose(v_merged[i], v_merged_std, atol=1e-2)
         assert torch.allclose(s_merged[i], s_merged_std, atol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "lse_values",
+    [
+        [-60000.0],
+        [-50000.0],
+        [-float("inf"), -float("inf")],
+        [-float("inf"), -60000.0],
+    ],
+)
+def test_merge_states_kernel_large_negative_and_neginf_lse(lse_values):
+    from flashinfer.triton.kernels.cascade import merge_states_kernel
+
+    seq_len, num_heads, head_dim = 2, 4, 64
+    num_states = len(lse_values)
+    v = torch.randn(
+        seq_len, num_states, num_heads, head_dim, dtype=torch.float16, device="cuda:0"
+    )
+    s = torch.empty(
+        seq_len, num_states, num_heads, dtype=torch.float32, device="cuda:0"
+    )
+    for idx, val in enumerate(lse_values):
+        s[:, idx, :] = val
+
+    v_merged = torch.empty(
+        seq_len, num_heads, head_dim, dtype=torch.float16, device="cuda:0"
+    )
+    s_merged = torch.empty(seq_len, num_heads, dtype=torch.float32, device="cuda:0")
+    merge_states_kernel[(seq_len,)](
+        v,
+        s,
+        v_merged,
+        s_merged,
+        num_states,
+        num_heads,
+        head_dim,
+        bdx=head_dim,
+        bdy=num_heads,
+    )
+
+    v_ref, s_ref = flashinfer.merge_states(v, s)
+    torch.testing.assert_close(v_merged, v_ref, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(s_merged, s_ref, rtol=1e-3, atol=1e-3, equal_nan=False)
+
+
+def test_merge_states_kernel_preserves_nan_lse():
+    from flashinfer.triton.kernels.cascade import merge_states_kernel
+
+    seq_len, num_states, num_heads, head_dim = 2, 2, 4, 64
+    v = torch.randn(
+        seq_len, num_states, num_heads, head_dim, dtype=torch.float16, device="cuda:0"
+    )
+    s = torch.full(
+        (seq_len, num_states, num_heads),
+        float("nan"),
+        dtype=torch.float32,
+        device="cuda:0",
+    )
+    v_merged = torch.empty(
+        seq_len, num_heads, head_dim, dtype=torch.float16, device="cuda:0"
+    )
+    s_merged = torch.empty(seq_len, num_heads, dtype=torch.float32, device="cuda:0")
+    merge_states_kernel[(seq_len,)](
+        v,
+        s,
+        v_merged,
+        s_merged,
+        num_states,
+        num_heads,
+        head_dim,
+        bdx=head_dim,
+        bdy=num_heads,
+    )
+    assert torch.isnan(v_merged).all()
+    assert torch.isnan(s_merged).all()
+
+    # NaN value with -inf LSE (d == 0) should also preserve NaN in v_merged.
+    v_nan = torch.full_like(v, float("nan"))
+    s_neginf = torch.full_like(s, -float("inf"))
+    merge_states_kernel[(seq_len,)](
+        v_nan,
+        s_neginf,
+        v_merged,
+        s_merged,
+        num_states,
+        num_heads,
+        head_dim,
+        bdx=head_dim,
+        bdy=num_heads,
+    )
+    assert torch.isnan(v_merged).all()
+    assert torch.isneginf(s_merged).all()
+
+
+def test_variable_length_merge_states_kernel_large_negative_neginf_and_empty():
+    from flashinfer.triton.kernels.cascade import variable_length_merge_states_kernel
+
+    num_heads, head_dim = 4, 64
+    # Segments: empty, [-60000], [-50000], [-inf, -inf], [-inf, -60000]
+    segment_lses = [
+        [],
+        [-60000.0],
+        [-50000.0],
+        [-float("inf"), -float("inf")],
+        [-float("inf"), -60000.0],
+    ]
+    indptr_list = [0]
+    flat_s = []
+    for seg in segment_lses:
+        indptr_list.append(indptr_list[-1] + len(seg))
+        flat_s.extend(seg)
+
+    total_states = indptr_list[-1]
+    v = torch.randn(
+        total_states, num_heads, head_dim, dtype=torch.float16, device="cuda:0"
+    )
+    s = (
+        torch.tensor(flat_s, dtype=torch.float32, device="cuda:0")
+        .unsqueeze(1)
+        .expand(total_states, num_heads)
+        .contiguous()
+    )
+    indptr = torch.tensor(indptr_list, dtype=torch.int32, device="cuda:0")
+
+    seq_len = len(segment_lses)
+    v_merged = torch.empty(
+        seq_len, num_heads, head_dim, dtype=torch.float16, device="cuda:0"
+    )
+    s_merged = torch.empty(seq_len, num_heads, dtype=torch.float32, device="cuda:0")
+    variable_length_merge_states_kernel[(seq_len,)](
+        v,
+        s,
+        indptr,
+        v_merged,
+        s_merged,
+        num_heads,
+        head_dim,
+        bdx=head_dim,
+        bdy=num_heads,
+    )
+
+    # Empty segment: zero output and -inf LSE (no NaN)
+    torch.testing.assert_close(
+        v_merged[0], torch.zeros_like(v_merged[0]), rtol=0, atol=0
+    )
+    assert torch.isneginf(s_merged[0]).all()
+
+    # Non-empty segments match CUDA merge_states
+    for i in range(1, seq_len):
+        sub_v = v[indptr_list[i] : indptr_list[i + 1]].unsqueeze(0)
+        sub_s = s[indptr_list[i] : indptr_list[i + 1]].unsqueeze(0)
+        v_ref, s_ref = flashinfer.merge_states(sub_v, sub_s)
+        torch.testing.assert_close(v_merged[i], v_ref.squeeze(0), rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(
+            s_merged[i], s_ref.squeeze(0), rtol=1e-3, atol=1e-3, equal_nan=False
+        )
