@@ -2464,6 +2464,26 @@ def test_top_p_renorm_probs_per_request(batch_size, vocab_size):
     )
 
 
+@pytest.mark.parametrize("vocab_size", [111, 2048])
+@pytest.mark.parametrize("is_deterministic", [False, True])
+@pytest.mark.parametrize("per_request_top_p", [False, True])
+def test_top_p_renorm_probs_empty_batch(
+    vocab_size, is_deterministic, per_request_top_p
+):
+    probs = torch.empty((0, vocab_size), dtype=torch.float32, device="cuda:0")
+    top_p = (
+        torch.empty((0,), dtype=torch.float32, device="cuda:0")
+        if per_request_top_p
+        else 0.9
+    )
+    renorm_prob = flashinfer.sampling.top_p_renorm_probs(
+        probs, top_p, is_deterministic=is_deterministic
+    )
+    assert renorm_prob.shape == probs.shape
+    assert renorm_prob.dtype == probs.dtype
+    assert renorm_prob.device == probs.device
+
+
 # top_p_renorm_probs on compute capability 10.3 (B300 / GB300): float32 ``probs`` with a per-row
 # float32 ``top_p`` tensor and ``is_deterministic=False`` are served by a thread-block-cluster
 # kernel (``flashinfer/_top_p_renorm_specialized.py``) for the exact (batch_size, vocab_size)

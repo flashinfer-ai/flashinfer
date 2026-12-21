@@ -33,6 +33,10 @@ void top_p_renorm_probs(TensorView probs, TensorView renorm_probs,
   check_tensor_param(maybe_top_p_arr, probs);
   bool has_top_p_arr = maybe_top_p_arr.has_value();
 
+  if (batch_size == 0) {
+    return;
+  }
+
   ffi::CUDADeviceGuard device_guard(probs.device().device_id);
   auto stream = get_stream(probs.device());
 
