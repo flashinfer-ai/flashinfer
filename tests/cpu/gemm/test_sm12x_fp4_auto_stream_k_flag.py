@@ -103,8 +103,8 @@ def test_flag_set_with_transposed_copy_scales_keeps_auto_unchanged(
     # A transposed copy of the quantizer's scales holds them in another byte
     # order, which the SM12x CUTLASS kernel reads wrongly.
     # _fp4_scale_byte_order_problem makes _cutlass_gemm_fp4_requirement return
-    # False for it in auto, so "cutlass" is not suitable and with the flag auto
-    # keeps the candidates it has without the flag.
+    # False for it in auto, so "cutlass" is not suitable and the flag does not
+    # narrow auto to it.
     monkeypatch.setattr(gemm_base, "get_compute_capability", lambda device: cc)
     monkeypatch.setattr(gemm_base, "get_cuda_version", lambda *a, **k: Version("13.0"))
     monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", False)
@@ -116,8 +116,10 @@ def test_flag_set_with_transposed_copy_scales_keeps_auto_unchanged(
         scales = (SCALES[0], SCALES[1].contiguous())
     assert gemm_base._cutlass_gemm_fp4_requirement(a, b, *SCALES)
     assert not gemm_base._cutlass_gemm_fp4_requirement(a, b, *scales)
-    # The other candidates come from their own requirement functions; with the
-    # flag, auto must keep the list it has without the flag, without CUTLASS.
+    # The other candidates come from their own requirement functions. b12x
+    # rejects such scales too (#8083's scale check) and cuDNN is mocked
+    # unavailable, so the list is empty with and without the flag. The flag
+    # must not put CUTLASS back.
     others = {
         "cudnn": gemm_base._cudnn_gemm_fp4_requirement,
         "b12x": gemm_base._b12x_gemm_fp4_requirement,
