@@ -33,6 +33,7 @@ from .test_core_attention_nvfp4 import (
     PAGE,
     PAGE_BYTES,
     PREFILL_CASES,
+    TOP_K,
     V_DATA,
     V_SCALES,
     _case_id,
@@ -137,6 +138,43 @@ def _call(a, workspace=None, out=None):
         bmm2_scale=BMM2,
         out=out,
     )
+
+
+def test_fp8_sliced_positions():
+    _module()
+    inputs = make_fp8_inputs(decode(32, 2, 512), heads=8)
+    expected = _call(inputs)
+    positions = inputs["positions"]
+    sliced = positions.new_empty(positions.numel() + 1)[1:].view_as(positions)
+    assert sliced.is_contiguous() and sliced.data_ptr() % 16 == positions.element_size()
+    inputs["positions"] = sliced.copy_(positions)
+    torch.testing.assert_close(_call(inputs), expected, rtol=0, atol=0)
+
+
+def test_fp8_padded_prefill_keeps_short_tail(monkeypatch):
+    _module()
+    rows = core._PAD_BYTES // (TOP_K * 4) + 1
+    positions = torch.full((rows, 4), -1, device="cuda", dtype=torch.int32)
+    positions[:, 0] = 0
+    inputs = dict(
+        query=torch.zeros(rows, 1, HEAD_DIM, device="cuda").to(torch.float8_e4m3fn),
+        kv_cache=torch.ones(1, PAGE, 2 * HEAD_DIM, device="cuda").to(
+            torch.float8_e4m3fn
+        ),
+        positions=positions,
+        block_table=torch.zeros(1, 1, device="cuda", dtype=torch.int32),
+    )
+    run = cake.run
+    launches = []
+
+    def record(target, kernel, query, *args):
+        launches.append((kernel, query.shape[0]))
+        run(target, kernel, query, *args)
+
+    monkeypatch.setattr(cake, "run", record)
+    out = _call(inputs)
+    assert launches == [(cake.PREFILL_FP8, rows - 1), (cake.PREFILL_FP8, 1)]
+    torch.testing.assert_close(out, torch.full_like(out, BMM2), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("heads", [32, 8])

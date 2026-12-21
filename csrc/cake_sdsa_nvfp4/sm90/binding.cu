@@ -59,6 +59,10 @@ const Kernel kKernels[] = {
 void run(int64_t kernel, TensorView query, TensorView kv_cache, TensorView positions,
          TensorView block_table, TensorView workspace, double bmm1_scale, double bmm2_scale,
          TensorView out) {
+  TVM_FFI_CHECK(
+      reinterpret_cast<uintptr_t>(flashinfer::sdsa_nvfp4::Ptr<int>(positions)) % alignof(int4) == 0,
+      ValueError)
+      << "the sm_90a kernels need positions at a 16-byte aligned address";
   flashinfer::sdsa_nvfp4::Run(kKernels, kernel, query, kv_cache, positions, block_table, workspace,
                               bmm1_scale, bmm2_scale, out);
 }

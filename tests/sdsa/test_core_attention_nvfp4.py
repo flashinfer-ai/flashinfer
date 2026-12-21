@@ -1007,6 +1007,22 @@ def test_sm90_sliced_block_table(offset):
 
 
 @pytest.mark.parametrize(
+    "case,heads",
+    [(decode(128, 2, 512), 32), (decode(128, 1, 512), 8), (decode(80, 2, 512), 8)],
+    ids=["pair", "swap", "small-union"],
+)
+def test_sm90_sliced_positions(case, heads):
+    _sm90()
+    inputs = make_inputs(case, heads=heads)
+    expected = _run(inputs)
+    positions = inputs["positions"]
+    sliced = positions.new_empty(positions.numel() + 1)[1:].view_as(positions)
+    assert sliced.is_contiguous() and sliced.data_ptr() % 16 == positions.element_size()
+    inputs["positions"] = sliced.copy_(positions)
+    torch.testing.assert_close(_run(inputs), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
     "kernel, heads, case",
     [(k, h, c) for k in ("small", "large") for h in (1, 4, 8) for c in DECODE_CASES],
     ids=lambda x: _case_id(x) if isinstance(x, tuple) else str(x),
