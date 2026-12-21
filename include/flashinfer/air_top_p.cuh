@@ -25,6 +25,7 @@
 #include <cub/cub.cuh>
 #include <cuda/atomic>
 #include <cuda/std/limits>
+#include <limits>
 #include <type_traits>
 
 namespace flashinfer {
@@ -464,8 +465,9 @@ __global__ void AirTopPRenormApplyKernel(T const* probs, T* renormedProbs, Count
   size_t const rowOffset = static_cast<size_t>(batchId) * static_cast<size_t>(vocabSize);
   T const threshold = twiddleOut<T>(counters[batchId].kthValueBits, false);
   float threadSum = 0.0f;
-  for (int i = tid; i < vocabSize; i += blockDim.x) {
-    T val = probs[rowOffset + static_cast<size_t>(i)];
+  for (size_t i = static_cast<size_t>(tid); i < static_cast<size_t>(vocabSize);
+       i += static_cast<size_t>(blockDim.x)) {
+    T val = probs[rowOffset + i];
     if (val >= threshold) threadSum += static_cast<float>(val);
   }
   typedef cub::BlockReduce<float, 1024> BlockReduce;
@@ -475,9 +477,10 @@ __global__ void AirTopPRenormApplyKernel(T const* probs, T* renormedProbs, Count
   if (tid == 0) sharedNorm = (totalSum > 1e-8f) ? (1.0f / totalSum) : 1.0f;
   __syncthreads();
   float norm = sharedNorm;
-  for (int i = tid; i < vocabSize; i += blockDim.x) {
-    T val = probs[rowOffset + static_cast<size_t>(i)];
-    renormedProbs[rowOffset + static_cast<size_t>(i)] =
+  for (size_t i = static_cast<size_t>(tid); i < static_cast<size_t>(vocabSize);
+       i += static_cast<size_t>(blockDim.x)) {
+    T val = probs[rowOffset + i];
+    renormedProbs[rowOffset + i] =
         (val >= threshold) ? static_cast<T>(static_cast<float>(val) * norm) : static_cast<T>(0);
   }
 }
@@ -520,6 +523,9 @@ template <bool IsDeterministic, typename DType>
 cudaError_t AirTopPRenormProb(DType* probs, DType* renormed_prob, float* top_p_arr,
                               uint32_t batch_size, float top_p_val, uint32_t d, void* workspace,
                               cudaStream_t stream = 0) {
+  if (d > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
+    return cudaErrorInvalidValue;
+  }
   if (batch_size == 0) {
     return cudaSuccess;
   }

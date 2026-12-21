@@ -15,6 +15,7 @@
  */
 #include <flashinfer/air_top_p.cuh>
 #include <flashinfer/sampling.cuh>
+#include <limits>
 
 #include "sampling_utils.h"
 #include "tvm_ffi_utils.h"
@@ -28,14 +29,16 @@ void top_p_renorm_probs(TensorView probs, TensorView renorm_probs,
                         bool is_deterministic, TensorView workspace) {
   CHECK_INPUT(probs);
   CHECK_DIM(2, probs);  // probs: (batch_size, vocab_size)
-  unsigned int batch_size = probs.size(0);
+  int64_t batch_size_i64 = probs.size(0);
+  TVM_FFI_ICHECK(batch_size_i64 <= static_cast<int64_t>(std::numeric_limits<unsigned int>::max()))
+      << "top_p_renorm_probs: batch_size exceeds uint32_t range";
+  if (batch_size_i64 == 0) {
+    return;
+  }
+  unsigned int batch_size = static_cast<unsigned int>(batch_size_i64);
   unsigned int vocab_size = probs.size(1);
   check_tensor_param(maybe_top_p_arr, probs);
   bool has_top_p_arr = maybe_top_p_arr.has_value();
-
-  if (batch_size == 0) {
-    return;
-  }
 
   ffi::CUDADeviceGuard device_guard(probs.device().device_id);
   auto stream = get_stream(probs.device());

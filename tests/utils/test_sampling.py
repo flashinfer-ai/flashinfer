@@ -2484,6 +2484,36 @@ def test_top_p_renorm_probs_empty_batch(
     assert renorm_prob.device == probs.device
 
 
+def test_top_p_renorm_probs_rejects_overflow_batch():
+    probs = torch.as_strided(
+        torch.empty((1,), dtype=torch.float32, device="cuda:0"),
+        (1 << 32, 0),
+        (0, 0),
+    )
+    with pytest.raises(ValueError, match="batch_size exceeds uint32_t range"):
+        flashinfer.sampling.top_p_renorm_probs(probs, 0.9)
+
+    # Direct module call verifies the C++ guard before any narrowing.
+    workspace = torch.empty((1,), dtype=torch.uint8, device="cuda:0")
+    with pytest.raises(Exception, match="batch_size exceeds uint32_t range"):
+        flashinfer.sampling.get_sampling_module().top_p_renorm_probs(
+            probs, None, 0.9, False, workspace
+        )
+
+
+@pytest.mark.parametrize("is_deterministic", [False, True])
+def test_top_p_renorm_probs_rejects_overflow_vocab(is_deterministic):
+    probs = torch.as_strided(
+        torch.empty((1,), dtype=torch.float32, device="cuda:0"),
+        (1, 1 << 31),
+        (0, 0),
+    )
+    with pytest.raises(ValueError, match="vocab_size exceeds int32_t range"):
+        flashinfer.sampling.top_p_renorm_probs(
+            probs, 0.9, is_deterministic=is_deterministic
+        )
+
+
 # top_p_renorm_probs on compute capability 10.3 (B300 / GB300): float32 ``probs`` with a per-row
 # float32 ``top_p`` tensor and ``is_deterministic=False`` are served by a thread-block-cluster
 # kernel (``flashinfer/_top_p_renorm_specialized.py``) for the exact (batch_size, vocab_size)

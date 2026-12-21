@@ -2869,6 +2869,10 @@ def top_p_renorm_probs(
     sampling_from_probs
     top_k_renorm_probs
     """
+    if probs.size(0) > (1 << 32) - 1:
+        raise ValueError("batch_size exceeds uint32_t range")
+    if probs.size(1) > (1 << 31) - 1:
+        raise ValueError("vocab_size exceeds int32_t range")
     specialized = _top_p_renorm_probs_specialized(probs, top_p, is_deterministic)
     if specialized is not None:
         return specialized
