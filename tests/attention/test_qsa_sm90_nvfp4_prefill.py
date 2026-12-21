@@ -827,3 +827,183 @@ def test_concurrent_streams_isolation(monkeypatch):
     for out, inp in ((out1, inputs[0]), (out2, inputs[1])):
         _, ref = _run_pair(monkeypatch, *inp)
         _assert_close_to_generic(out, ref)
+
+
+def test_ineligible_configs_do_not_initialize_sm90_jit_module(monkeypatch):
+    """Clearly unsupported configurations must fall back before loading or
+    compiling the specialized SM90 JIT module."""
+    import flashinfer.sparse as fi_sparse
+
+    def _fail_if_loaded():
+        raise AssertionError(
+            "SM90 JIT module must not be initialized for ineligible calls"
+        )
+
+    monkeypatch.setattr(
+        fi_sparse, "get_qsa_sparse_paged_sm90_nvfp4_module", _fail_if_loaded
+    )
+    monkeypatch.delenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", raising=False)
+
+    rows, ps, width = 256, 64, 512
+    nb = 16
+    k_c, v_c, k_sf, v_sf, ks, vs = _make_nvfp4_cache(nb, ps, 2, "NHD_INTERLEAVED", 8001)
+    g = torch.Generator(device="cuda").manual_seed(8002)
+    q = torch.randn(
+        rows, 16, HEAD_DIM, dtype=torch.bfloat16, device="cuda", generator=g
+    )
+    gate = torch.randn_like(q)
+    table = torch.arange(8, dtype=torch.int32, device="cuda").view(2, 4)
+    t2r = torch.randint(0, 2, (rows,), dtype=torch.int32, device="cuda", generator=g)
+    indices = torch.randint(
+        0, 4 * ps, (rows, width + 1), dtype=torch.int32, device="cuda", generator=g
+    )
+    indices[:, -1] = width
+
+    # 1. Decode (use_prefill_config=False)
+    out = qsa_sparse_paged_attention(
+        q,
+        k_c,
+        v_c,
+        indices,
+        table,
+        t2r,
+        False,
+        None,
+        ks,
+        vs,
+        output_gate=gate,
+        k_sf=k_sf,
+        v_sf=v_sf,
+        backend="default",
+    )
+    assert torch.isfinite(out).all()
+
+    # 2. Rows < 128
+    out = qsa_sparse_paged_attention(
+        q[:64],
+        k_c,
+        v_c,
+        indices[:64],
+        table,
+        t2r[:64],
+        True,
+        None,
+        ks,
+        vs,
+        output_gate=gate[:64],
+        k_sf=k_sf,
+        v_sf=v_sf,
+        backend="default",
+    )
+    assert torch.isfinite(out).all()
+
+    # 3. Non-G=8 (G=12)
+    q12 = torch.randn(
+        rows, 24, HEAD_DIM, dtype=torch.bfloat16, device="cuda", generator=g
+    )
+    g12 = torch.randn_like(q12)
+    out = qsa_sparse_paged_attention(
+        q12,
+        k_c,
+        v_c,
+        indices,
+        table,
+        t2r,
+        True,
+        None,
+        ks,
+        vs,
+        output_gate=g12,
+        k_sf=k_sf,
+        v_sf=v_sf,
+        backend="default",
+    )
+    assert torch.isfinite(out).all()
+
+    # 4. Non-contiguous q
+    q_padded = torch.randn(
+        rows, 17, HEAD_DIM, dtype=torch.bfloat16, device="cuda", generator=g
+    )
+    q_noncontig = q_padded[:, :16, :]
+    assert not q_noncontig.is_contiguous()
+    out = qsa_sparse_paged_attention(
+        q_noncontig,
+        k_c,
+        v_c,
+        indices,
+        table,
+        t2r,
+        True,
+        None,
+        ks,
+        vs,
+        output_gate=gate,
+        k_sf=k_sf,
+        v_sf=v_sf,
+        backend="default",
+    )
+    assert torch.isfinite(out).all()
+
+    # 5. out aliasing q
+    q_alias = q.clone()
+    out = qsa_sparse_paged_attention(
+        q_alias,
+        k_c,
+        v_c,
+        indices,
+        table,
+        t2r,
+        True,
+        q_alias,
+        ks,
+        vs,
+        output_gate=gate,
+        k_sf=k_sf,
+        v_sf=v_sf,
+        backend="default",
+    )
+    assert out.data_ptr() == q_alias.data_ptr() and torch.isfinite(out).all()
+
+    # 6. Workspace-cap (>160K token-heads)
+    k_big, v_big, ksf_big, vsf_big, ks_b, vs_b = _make_nvfp4_cache(
+        100, 2112, 2, "NHD_INTERLEAVED", 8009
+    )
+    bt_big = torch.arange(90, dtype=torch.int32, device="cuda").view(1, 90)
+    t2r_big = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    out = qsa_sparse_paged_attention(
+        q,
+        k_big,
+        v_big,
+        indices,
+        bt_big,
+        t2r_big,
+        True,
+        None,
+        ks_b,
+        vs_b,
+        output_gate=gate,
+        k_sf=ksf_big,
+        v_sf=vsf_big,
+        backend="default",
+    )
+    assert torch.isfinite(out).all()
+
+    # 7. Opt-out environment variable
+    monkeypatch.setenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", "1")
+    out = qsa_sparse_paged_attention(
+        q,
+        k_c,
+        v_c,
+        indices,
+        table,
+        t2r,
+        True,
+        None,
+        ks,
+        vs,
+        output_gate=gate,
+        k_sf=k_sf,
+        v_sf=v_sf,
+        backend="default",
+    )
+    assert torch.isfinite(out).all()

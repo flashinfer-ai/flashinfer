@@ -395,6 +395,7 @@ def _run_one_case(
     cfg: dict[str, Any],
     warmup_ms: int,
     measure_ms: int,
+    use_cupti: bool,
 ) -> dict[str, Any]:
     seed = 4200 + idx * 31
     tw = math.ceil(cfg["seq"] / cfg["ps"])
@@ -470,14 +471,28 @@ def _run_one_case(
     torch.cuda.synchronize()
     scratch_mib = max(0, torch.cuda.max_memory_allocated() - base_alloc) / (1024 * 1024)
 
-    times_ms = bench_gpu_time(
+    event_times_ms = bench_gpu_time(
         fn,
         dry_run_time_ms=warmup_ms,
         repeat_time_ms=measure_ms,
         cold_l2_cache=True,
         enable_cupti=False,
     )
-    med_ms = float(np.median(times_ms))
+    event_med_ms = float(np.median(event_times_ms))
+
+    cupti_med_ms: float | None = None
+    cupti_samples = 0
+    if use_cupti:
+        cupti_times_ms = bench_gpu_time(
+            fn,
+            dry_run_time_ms=warmup_ms,
+            repeat_time_ms=measure_ms,
+            cold_l2_cache=True,
+            enable_cupti=True,
+        )
+        cupti_med_ms = round(float(np.median(cupti_times_ms)), 4)
+        cupti_samples = len(cupti_times_ms)
+
     return {
         "id": cfg["id"],
         "rows": cfg["rows"],
@@ -489,9 +504,11 @@ def _run_one_case(
         "layout": cfg["layout"],
         "prefill": cfg["prefill"],
         "dispatch": dispatch,
-        "median_ms": round(med_ms, 4),
+        "cuda_event_ms": round(event_med_ms, 4),
+        "cupti_gpu_ms": cupti_med_ms,
         "scratch_mib": round(scratch_mib, 2),
-        "num_samples": len(times_ms),
+        "event_samples": len(event_times_ms),
+        "cupti_samples": cupti_samples,
     }
 
 
@@ -499,6 +516,7 @@ def run_benchmark(
     warmup_ms: int,
     measure_ms: int,
     disable_fast_path: bool,
+    use_cupti: bool,
 ) -> dict[str, Any]:
     prev_env = os.environ.get("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL")
     if disable_fast_path:
@@ -509,11 +527,17 @@ def run_benchmark(
     rows_out: list[dict[str, Any]] = []
     try:
         for idx, cfg in enumerate(DEFAULT_CASES):
-            rec = _run_one_case(idx, cfg, warmup_ms, measure_ms)
+            rec = _run_one_case(idx, cfg, warmup_ms, measure_ms, use_cupti)
             rows_out.append(rec)
+            cupti_str = (
+                f"{rec['cupti_gpu_ms']:7.4f} ms"
+                if rec["cupti_gpu_ms"] is not None
+                else "    n/a   "
+            )
             print(
-                f"  {rec['id']:26s} | {rec['median_ms']:7.4f} ms | "
-                f"dispatch={rec['dispatch']:18s} | scratch={rec['scratch_mib']:6.2f} MiB",
+                f"  {rec['id']:26s} | event={rec['cuda_event_ms']:7.4f} ms | "
+                f"cupti={cupti_str} | dispatch={rec['dispatch']:18s} | "
+                f"scratch={rec['scratch_mib']:6.2f} MiB",
                 flush=True,
             )
             gc.collect()
@@ -529,6 +553,7 @@ def run_benchmark(
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
         "disable_fast_path": disable_fast_path,
+        "use_cupti": use_cupti,
         "cases": rows_out,
     }
 
@@ -538,10 +563,16 @@ def main() -> None:
     parser.add_argument("--warmup-ms", type=int, default=100)
     parser.add_argument("--measure-ms", type=int, default=400)
     parser.add_argument("--disable-fast-path", action="store_true")
+    parser.add_argument("--no-cupti", action="store_true")
     parser.add_argument("--output-json", type=Path, default=None)
     args = parser.parse_args()
 
-    res = run_benchmark(args.warmup_ms, args.measure_ms, args.disable_fast_path)
+    res = run_benchmark(
+        args.warmup_ms,
+        args.measure_ms,
+        args.disable_fast_path,
+        use_cupti=not args.no_cupti,
+    )
     if args.output_json:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")

@@ -2315,6 +2315,44 @@ _QSA_FP8_ROW_FORMAT = 3
 
 
 _QSA_SM90_NVFP4_PREFILL_DISABLE = "FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL"
+_QSA_SM90_NVFP4_PREFILL_CAP = 160 * 1024
+
+
+def _qsa_sm90_nvfp4_prefill_eligible(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    output_gate: torch.Tensor,
+    out: torch.Tensor,
+    k_scale: float,
+    v_scale: float,
+) -> bool:
+    """Lightweight metadata pre-check to avoid JIT-building the SM90 fast path on
+    clearly ineligible calls. Authoritative bounds/alignment checks remain in C++."""
+    num_rows, num_qo_heads, _ = q.shape
+    num_blocks, page_size, num_kv_heads, _ = k_cache.shape
+    if num_rows < 128 or num_qo_heads != 8 * num_kv_heads:
+        return False
+    if not (math.isfinite(k_scale) and math.isfinite(v_scale)):
+        return False
+    if k_scale <= 0.0 or v_scale <= 0.0:
+        return False
+    if not (
+        q.is_contiguous()
+        and out.is_contiguous()
+        and logical_indices.is_contiguous()
+        and block_table.is_contiguous()
+    ):
+        return False
+    if out.data_ptr() == q.data_ptr() or out.data_ptr() == output_gate.data_ptr():
+        return False
+    table_numel = block_table.numel()
+    slots = table_numel if table_numel < num_blocks else num_blocks
+    if (slots * page_size + 3) * num_kv_heads > _QSA_SM90_NVFP4_PREFILL_CAP:
+        return False
+    width = logical_indices.shape[1] - 1
+    return num_rows * width >= 4 * slots * page_size
 
 
 @functools.cache
@@ -2595,6 +2633,16 @@ def _qsa_sparse_paged_attention_default(
         and nvfp4
         and is_sm90a_supported(device)
         and os.environ.get(_QSA_SM90_NVFP4_PREFILL_DISABLE) != "1"
+        and _qsa_sm90_nvfp4_prefill_eligible(
+            q,
+            k_cache,
+            logical_indices,
+            block_table,
+            output_gate,
+            out,
+            float(k_scale),
+            float(v_scale),
+        )
     ):
         if get_qsa_sparse_paged_sm90_nvfp4_module().try_run(
             q,
