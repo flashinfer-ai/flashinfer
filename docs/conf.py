@@ -86,7 +86,9 @@ html_theme_options = {
     "dark_logo": "FlashInfer-black-background.png",
 }
 
+redirect_html_template_file = "_templates/redirect.html"
 redirects = {
+    "api/moe_ep_communication": "../generated/flashinfer.moe_ep.MoEEpCommunication.html",
     "generated/flashinfer.moe_ep.MoEEpDispatchResult": (
         "flashinfer.moe_ep.MoEEpCommunication.html#flashinfer.moe_ep.MoEEpDispatchResult"
     ),
@@ -104,5 +106,18 @@ def _moe_ep_signature(app, what, name, obj, options, signature, return_annotatio
     return None
 
 
+def _wrap_moe_ep_titles(app, pagename, templatename, context, doctree):
+    # Add break opportunities after dots without changing copied names or search titles.
+    prefix = "flashinfer.moe_ep."
+    wrapped = prefix.replace(".", ".<wbr>")
+    if "furo_navigation_tree" in context:
+        context["furo_navigation_tree"] = context["furo_navigation_tree"].replace(
+            ">" + prefix, ">" + wrapped
+        )
+    if pagename.startswith("generated/" + prefix):
+        context["body"] = context["body"].replace("<h1>" + prefix, "<h1>" + wrapped, 1)
+
+
 def setup(app):
     app.connect("autodoc-process-signature", _moe_ep_signature)
+    app.connect("html-page-context", _wrap_moe_ep_titles, priority=600)

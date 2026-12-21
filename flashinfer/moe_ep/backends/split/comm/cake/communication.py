@@ -48,7 +48,7 @@ def _align(nbytes: int) -> int:
 
 @register_communication("cake")
 class CakeAlltoAll(MoEEpCommunication):
-    """Rank-major dispatch/combine with the generated Cake kernels.
+    """Run rank-major dispatch and combine with Cake kernels using :class:`CakeAlltoAllConfig`.
 
     ``hidden_states``, its optional scale factors, ``topk_ids``,
     ``topk_weights`` and ``extra_payloads`` travel as payloads of a single

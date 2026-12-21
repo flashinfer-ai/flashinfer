@@ -38,7 +38,7 @@ _MAX_ROW_BYTES = 240 * 1024
 
 @register_communication("nvlink_two_sided")
 class NVLinkTwoSidedAlltoAll(MoEEpCommunication):
-    """Rank-major dispatch/combine with NVLink two-sided all-to-all-v kernels.
+    """Run two-sided all-to-all-v over NVLink with :class:`NVLinkTwoSidedConfig`.
 
     Requires ``num_experts`` divisible by 4 and contiguous 2-D token rows
     (activations, scale factors, extra payloads) starting 16-byte aligned, with

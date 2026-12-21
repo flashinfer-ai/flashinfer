@@ -17,7 +17,7 @@ Expert-Parallel MoE with two execution modes:
 | Mode | Flow | When to use |
 |------|------|-------------|
 | **Split** | dispatch → inner kernel → combine | Pluggable comm + compute; NVLink one-/two-sided, NCCL-EP, NIXL-EP |
-| **Mega** | fused comm + MoE kernel | Single symmetric-memory kernel; no separate Fleet/Handle |
+| **Mega** | One operator handles dispatch, expert computation, and combine | The backend manages communication internally |
 
 Entry point: `MoEEpLayer(bootstrap, fleet_params, weights, fleet_knobs=(), backend=...)` → `MoEEpSplitLayer`, `MoEEpMegaLayer`, or `MoEEpAutoLayer`.
 
@@ -28,11 +28,13 @@ Backends resolve by name from the config object's `kernel_name` /
 `MoEEpCommunication` backends, and Fleet transports; deprecated aliases still
 resolve but warn).
 
-### Mega (fused comm + MoE kernel)
+<a id="mega-fused-comm--moe-kernel"></a>
 
-Selected via `MegaConfig(megakernel=<config>)`. One symmetric-memory kernel
-owns dispatch, expert compute, and combine; output is always BF16
-`[num_tokens, hidden]`.
+### Mega (integrated communication and expert computation)
+
+Use `MegaConfig(megakernel=<config>)` to select a Mega backend. The backend
+can launch one or more GPU kernels to execute the operator. It returns a
+BF16 tensor of shape `[num_tokens, hidden]`.
 
 | Backend | Activation | Weight | Output | Arch | Tuning |
 |---|---|---|---|---|---|
@@ -1210,14 +1212,12 @@ Every compute path is anchored to plain-torch ground truth, at two levels.
 **Why they exist.** The other correctness tests are *parity* tests: layer path
 vs direct-shim path, or EP vs non-EP. For the split paths that is a genuine
 cross-check (dispatch/combine and the compute kernel are separate stages, and
-the non-EP side exercises different communication code). For the **mega**
-paths it is not: communication and compute are fused into one kernel, so both
-sides of a parity test run the same CUDA kernel and a kernel that is *wrong
-but self-consistent* passes silently. Worse, bit-exact layer-vs-shim tests
-share the preprocessing on both sides, so wrong-preprocess bugs also pass
-silently (this class produced three real bugs on the day the single-GPU
-oracles landed: nvfp4 weight strides, nvfp4 norm_const, split-bf16 gated
-reorder). The oracles close both gaps.
+the non-EP side exercises different communication code). For **Mega**, both
+sides of a parity test run the same backend, so they can agree on an
+incorrect result. Layer-vs-shim tests also share the same preprocessing.
+Independent PyTorch oracles catch errors in both the backend and the
+preprocessing. For example, the single-GPU oracles exposed bugs in NVFP4
+weight strides, NVFP4 `norm_const`, and the Split BF16 gate reorder.
 
 **What an oracle does.**
 

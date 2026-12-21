@@ -343,7 +343,7 @@ def _communication_backend(backend, kernel: SplitKernelBackend):
 
 
 class MoEEpSplitLayer(nn.Module):
-    """Expert-Parallel layer: dispatch → inner kernel → combine.
+    """Choose the communication backend and expert kernel separately with :class:`SplitConfig`.
 
     The comm backend runs on one of two peer paths, each over its own
     transport interface:

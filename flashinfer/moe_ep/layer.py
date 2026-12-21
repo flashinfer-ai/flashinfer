@@ -34,23 +34,22 @@ def MoEEpLayer(
     backend: Union[str, SplitConfig, MegaConfig, AutoConfig, object] = "nccl_ep",
     nosync: NosyncOptions | None = None,
 ) -> Union[MoEEpSplitLayer, MoEEpMegaLayer, MoEEpAutoLayer, MoEEpNosyncLayer]:
-    """Construct the appropriate EP layer for ``backend``.
+    """Create an expert-parallel layer for the selected ``backend``.
 
-    - ``SplitConfig`` or a comm string/config → :class:`MoEEpSplitLayer`
-    - ``MegaConfig`` → :class:`MoEEpMegaLayer`
-    - ``AutoConfig`` → :class:`MoEEpAutoLayer`
+    Pass a :class:`SplitConfig`, :class:`MegaConfig`, or :class:`AutoConfig`
+    as ``backend``. A communication backend name or configuration also
+    selects :class:`MoEEpSplitLayer`.
 
-    ``weights`` is the canonical :class:`~flashinfer.moe_ep.weights.MoEWeightPack`
-    holding this rank's expert weights; it is validated and (depending on the
-    kernel) preprocessed at construction. The layer does not retain the pack
-    afterwards — the kernel's transformed/retained tensors own the memory, so
-    callers can drop their reference to reclaim the source copy.
+    :class:`BootstrapConfig` identifies the EP group. :class:`FleetParams`
+    describes the layer dimensions and token capacity. The layer validates
+    this rank's :class:`MoEWeightPack` and preprocesses the weights as needed.
+    The caller can release the pack after construction.
 
-    ``nosync`` (optional, SM120 MXFP4): also build the nosync kernel and run every call of at
-    most ``nosync.max_tokens_per_rank`` tokens per rank that averages at most
-    ``nosync.max_tokens_per_expert`` tokens per expert on it, every other call on the layer
-    ``backend`` configures (:class:`MoEEpNosyncLayer`). ``backend`` is configured as without
-    the option.
+    For SM120 MXFP4, the optional ``nosync`` argument wraps the selected
+    layer in ``MoEEpNosyncLayer``. It runs the nosync kernel when both the
+    per-rank token count and the average tokens per expert are within
+    ``nosync.max_tokens_per_rank`` and ``nosync.max_tokens_per_expert``,
+    respectively. Other batches use the selected layer.
     """
     if nosync is not None:
         base = MoEEpLayer(bootstrap, fleet_params, weights, fleet_knobs, backend)

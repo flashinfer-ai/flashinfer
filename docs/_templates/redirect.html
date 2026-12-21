@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Redirecting…</title>
+<script>
+  const target = new URL("${to_uri}", location.href);
+  if (!target.hash) target.hash = location.hash;
+  location.replace(target);
+</script>
+<noscript><meta http-equiv="refresh" content="0; url=${to_uri}"></noscript>
+<a href="${to_uri}">Continue to the documentation</a>

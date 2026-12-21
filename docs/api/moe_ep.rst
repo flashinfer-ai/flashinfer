@@ -1,37 +1,62 @@
 .. _apimoe_ep:
+.. _moe-expert-parallelism:
 
-MoE Expert Parallelism
-======================
+flashinfer.moe_ep
+=================
 
 .. currentmodule:: flashinfer.moe_ep
 
 Expert parallelism (EP) distributes the experts of a mixture-of-experts
-layer across GPUs. Each rank supplies its local tokens, the global IDs of
-their top-k experts, and the routing weights. :func:`MoEEpLayer` sends each
-token to the ranks that own its experts and returns the weighted sum of
-their outputs to the source rank, in the original token order.
+(MoE) layer across GPUs. Each rank starts with its local tokens, the global IDs
+of their top-k experts, and the routing weights. During a forward pass,
+each token travels to the ranks that own its selected experts. The source
+rank receives the weighted sum of their outputs in the original token order.
+
+FlashInfer offers two ways to run the layer. **Split** lets you choose
+the communication backend and expert kernel independently. In **Mega**
+mode, a single operator handles dispatch, expert computation, and combine.
 
 .. list-table::
    :header-rows: 1
-   :widths: 20 42 38
+   :widths: 15 55 30
 
    * - Mode
-     - Execution
      - When to use it
-   * - :class:`SplitConfig`
-     - Dispatch → expert computation → combine
-     - You want to pair an expert kernel with a specific communication backend.
-   * - :class:`MegaConfig`
-     - One kernel fuses communication and expert computation.
-     - A fused kernel supports your GPU, model dimensions, and precision.
+     - Configuration
+   * - :ref:`Split <split>`
+     - You need a specific communication backend or want to reuse an
+       existing expert kernel.
+     - :class:`SplitConfig`
+   * - :ref:`Mega <mega>`
+     - A Mega backend supports your GPU, model dimensions, and precision.
+     - :class:`MegaConfig`
+
+Pass the configuration as ``backend`` to :func:`MoEEpLayer` to create the
+layer. In either mode, call ``layer.forward(inputs)`` for each batch.
+
+GPU and interconnect requirements depend on the backend. For example,
+Mega has kernels for both Hopper and Blackwell. A single NVLink domain
+can span multiple hosts. For an EP group that spans NVLink domains,
+Split can use NCCL-EP or NIXL-EP over RDMA with a compatible layout.
+See the `backend support tables
+<https://github.com/flashinfer-ai/flashinfer/blob/main/docs/design_docs/moe_ep_architecture.md#available-backends>`_
+for supported combinations.
 
 Set up the EP group
 -------------------
 
-The examples below run the same BF16 SwiGLU layer on two NVLink-connected
-Blackwell GPUs (SM100 or SM103). The Mega example also requires NVSHMEM
-with ``nvshmem4py`` and CuTe DSL. Save the Python blocks in order as
-``ep.py`` and run ``torchrun --standalone --nproc-per-node=2 ep.py``.
+Run a BF16 SwiGLU layer first in Split mode and then in Mega mode.
+Both runs use the same inputs and expert weights.
+
+**Example requirements.** The BF16 kernels below target Blackwell
+(SM100 or SM103). Use two GPUs on one host in the same NVLink domain.
+The Mega kernel also requires NVSHMEM with ``nvshmem4py`` and CuTe DSL.
+
+Save the three Python blocks in order as ``ep.py``, then launch both ranks.
+
+.. code-block:: bash
+
+    torchrun --standalone --nproc-per-node=2 ep.py
 
 Each rank owns four of the eight experts. Rank 0 holds experts 0 through 3
 and rank 1 holds experts 4 through 7. The random tensors stand in for
@@ -75,15 +100,19 @@ local model weights, hidden states, and router scores.
     logits, ids = scores.topk(top_k)
     inputs = moe_ep.MoEEpTensors(x, ids, logits.softmax(dim=-1))
 
-Split
------
+.. _split:
 
-Set ``comm`` to the backend that exchanges tokens and ``kernel`` to the
-computation each rank runs on the tokens it receives. Here
-:class:`NVLinkOneSidedConfig` selects a backend that requires the
-low-latency, rank-major layout configured above.
-The TensorRT-LLM BF16 kernel takes the up projection followed by the gate
-projection in the first weight tensor.
+Run the layer in Split mode
+---------------------------
+
+In Split mode, ``forward()`` runs dispatch, expert computation, and
+combine in sequence. Set ``comm`` in :class:`SplitConfig` to handle dispatch
+and combine, and ``kernel`` to run the local experts.
+
+Here the NVLink one-sided backend requires the low-latency algorithm
+and rank-major layout configured above. The TensorRT-LLM BF16 kernel
+expects the up projection followed by the gate projection in the
+first weight tensor.
 
 .. code-block:: python
 
@@ -109,14 +138,26 @@ projection in the first weight tensor.
     torch.cuda.synchronize()
     layer.destroy()
 
-For a custom expert kernel, you can also call
-:doc:`dispatch and combine directly <moe_ep_communication>`.
+To run your own expert kernel between dispatch and combine, see the
+:ref:`communication example <nvlink-one-sided-example>`.
 
-Mega
-----
+.. _mega:
 
-Choose a fused kernel with ``megakernel``. It handles communication internally.
-This Blackwell BF16 kernel expects the gate projection first. Setting
+Run the layer in Mega mode
+--------------------------
+
+To run the same layer in Mega mode, pass the backend configuration as
+``megakernel`` to :class:`MegaConfig`. The backend handles communication
+internally.
+
+.. note::
+
+   Mega is an execution mode of :func:`MoEEpLayer`. It uses backends
+   registered in ``flashinfer.moe_ep``. With the separate :doc:`megamoe`
+   API, the user calls Hopper (SM90) W4A8 kernels directly and manages
+   the symmetric buffer.
+
+The BF16 kernel below expects the gate projection first. Setting
 ``apply_routing_weights_before_fc2=False`` applies the routing weights
 after the down projection, as in the Split example.
 
@@ -139,7 +180,9 @@ after the down projection, as in the Split example.
 Both outputs have shape ``[tokens, hidden]`` on each rank. In a serving
 loop, reuse the layer across calls to ``forward()``. Call ``destroy()`` on
 every rank after the final GPU work completes and before tearing down the
-process group. For the separate SM90 kernel API, see :doc:`megamoe`.
+process group.
+
+.. _moe-ep-autotuning:
 
 Autotuning
 ----------
@@ -159,23 +202,10 @@ API reference
 -------------
 
 .. autosummary::
-    :toctree: ../generated
-    :nosignatures:
+   :toctree: ../generated
+   :nosignatures:
+   :template: autosummary/moe_ep.rst
 
-    MoEEpLayer
-
-.. autosummary::
-    :toctree: ../generated
-    :nosignatures:
-    :template: autosummary/class_with_members.rst
-
-    FleetParams
-    MoEWeightPack
-    MoEEpTensors
-    SplitConfig
-    MoEEpSplitLayer
-    MegaConfig
-    MoEEpMegaLayer
-    AutoConfig
-    MoEEpAutoLayer
-    MoEEpAutoWorkspace
+   MoEEpLayer
+   MoEEpCommunication
+   BootstrapConfig

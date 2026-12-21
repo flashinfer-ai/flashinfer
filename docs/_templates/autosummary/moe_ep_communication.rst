@@ -1,32 +1,42 @@
 .. _apimoe_ep_communication:
+.. _flashinfer-moe-ep-expert-parallel-communication:
+.. _standalone-dispatch-and-combine:
+.. _moeepcommunication:
 
-flashinfer.moe_ep: Expert-Parallel Communication
-================================================
+{{ fullname | escape | underline }}
 
-.. currentmodule:: flashinfer.moe_ep
+.. currentmodule:: {{ module }}
 
-Use :func:`create_communication` to run dispatch and combine around your own
-expert kernel. The backends below communicate over NVLink.
+When running a custom expert kernel, call :meth:`~MoEEpCommunication.dispatch`
+before the kernel and :meth:`~MoEEpCommunication.combine` afterwards.
+For a layer that also runs the experts, see :func:`MoEEpLayer`.
 
-1. :meth:`~MoEEpCommunication.dispatch` sends each token to the ranks that
-   own its selected experts. A rank receives the token once, even if it
-   owns several of those experts.
-2. Your kernel applies the routing weights and sums the local expert
-   outputs for each received token.
-3. :meth:`~MoEEpCommunication.combine` sums the contributions from all
-   ranks. Each source rank gets its results in the original token order.
+Each rank receives a token only once, even if it owns several of the
+selected experts. The kernel must apply the routing weights and sum
+the contributions from those local experts into one output per token.
+
+.. autosummary::
+   :toctree: .
+   :nosignatures:
+   :template: autosummary/moe_ep.rst
+
+   create_communication
+   MoEEpCommParams
 
 .. _nvlink-one-sided-example:
 .. _one-sided-dispatch-and-combine:
+.. _dispatch-and-combine-example:
 
-Dispatch and combine example
-----------------------------
+Example
+-------
 
-This example assumes each process has selected its GPU and joined a
-``torch.distributed`` group called ``ep_group``. Each rank owns 16 experts.
-Set ``max_tokens_per_rank=4096`` to reserve space for up to 4096 input
-tokens per rank. For a step with at most 64 input tokens on any rank,
-pass ``runtime_max_tokens_per_rank=64`` on every rank. Omitting it uses
+This example assumes each rank owns 16 experts, has selected its GPU and
+has joined a ``torch.distributed`` group called ``ep_group``. Pass the group to
+:class:`BootstrapConfig` and set ``max_tokens_per_rank=4096`` in
+:class:`MoEEpCommParams` to reserve space for up to 4096 input tokens per rank.
+
+For a step with at most 64 input tokens on any rank, pass
+``runtime_max_tokens_per_rank=64`` on every rank. Omitting it uses
 the full capacity.
 
 .. code-block:: python
@@ -78,43 +88,41 @@ process group.
 See :class:`NVLinkOneSidedConfig` for how the token limit affects protocol
 selection and :class:`NVLinkOneSidedAlltoAll` for the per-call arguments.
 
-Communication API
------------------
+.. _communication-api:
 
-.. autosummary::
-    :toctree: ../generated
-    :nosignatures:
+Methods
+-------
 
-    create_communication
+.. autoclass:: MoEEpCommunication
+   :members:
+   :member-order: bysource
 
-.. autosummary::
-    :toctree: ../generated
-    :nosignatures:
-    :template: autosummary/class_with_members.rst
+Dispatch result
+---------------
 
-    BootstrapConfig
-    MoEEpCommParams
-    MoEEpCommunication
+.. autoclass:: MoEEpDispatchResult
 
 .. _nvlink-backends:
 
 Backends
 --------
 
-.. autosummary::
-    :toctree: ../generated
-    :nosignatures:
-    :template: autosummary/class_with_members.rst
+For direct calls to dispatch and combine, pass the backend configuration
+to :func:`create_communication` as ``backend``. In a Split layer, use the same
+configuration for ``comm`` in :class:`SplitConfig`.
 
-    NVLinkOneSidedConfig
-    NVLinkOneSidedAlltoAll
-    CakeAlltoAllConfig
-    CakeAlltoAll
-    NVLinkTwoSidedConfig
-    NVLinkTwoSidedAlltoAll
+.. autosummary::
+   :toctree: .
+   :nosignatures:
+   :template: autosummary/class_with_members.rst
+
+   NVLinkOneSidedAlltoAll
+   NVLinkTwoSidedAlltoAll
+   CakeAlltoAll
 
 .. _complete-ep-selection:
 
 .. seealso::
 
-    For complete MoE layers with expert computation, see :doc:`moe_ep`.
+   To compare complete layer implementations, see
+   :ref:`autotuning for MoE EP <moe-ep-autotuning>`.

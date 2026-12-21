@@ -124,7 +124,7 @@ def _sentinel_unsupported_reason(
 
 @register_communication("nvlink_one_sided")
 class NVLinkOneSidedAlltoAll(MoEEpCommunication):
-    """Dispatch tokens to experts and combine their outputs over NVLink.
+    """Dispatch and combine tokens over NVLink using :class:`NVLinkOneSidedConfig`.
 
     Each token travels to a destination rank once, even if several of its
     selected experts run there. Your expert kernel applies the routing
