@@ -37,6 +37,7 @@ void decode(tvm::ffi::TensorView codes, tvm::ffi::TensorView scales, tvm::ffi::T
                  scales.dtype().code == kDLInt && scales.dtype().bits == 32 &&
                  out.dtype().code == kDLInt && out.dtype().bits == 32);
   tvm::ffi::CUDADeviceGuard device_guard(codes.device().device_id);
+  if (n == 0) return;
   constexpr int kThreads = 256;
   decode_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, get_stream(codes.device())>>>(
       static_cast<const uint32_t*>(codes.data_ptr()),

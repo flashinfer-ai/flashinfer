@@ -32,7 +32,8 @@ namespace qsa_sparse_paged {
 // Sparse paged GQA attention over an NVFP4, FP8-e4m3 or BF16 KV cache (head_dim 256), with the
 // semantics of vLLM's Triton qsa_sparse_paged_attention: one CTA per (row, KV head, split) walks
 // tiles of the row's selection, the attention output is rounded to BF16 before the FP32 output
-// gate (a BF16 cache may omit it), and split selections are merged through their log2-domain LSE.
+// gate (a BF16 or kFP8Row cache may omit it), and split selections are merged from their (m, l)
+// statistics.
 //
 // Within a tile, QK splits tokens across the four warps (warp w scores its tokens over all 256
 // dims) and PV splits dims (warp w accumulates 64 output dims over all tokens), so a warp holds a
@@ -67,7 +68,7 @@ constexpr uint32_t kNumThreads = kNumWarps * 32;
 // and FP8 up to 128.
 template <KvFormat F>
 constexpr uint32_t kMergeWarps = F == KvFormat::kNVFP4 ? 8 : 16;
-constexpr int kMergeDepth = 8;            // splits in flight per merge warp
+constexpr int kMergeDepth = 8;  // splits in flight per merge warp
 // Masked entries use -inf so valid logits below any finite sentinel keep their exact softmax.
 
 template <KvFormat F>
@@ -114,7 +115,7 @@ struct Params {
   const nv_bfloat16* q;
   const uint8_t* k_data;
   const uint8_t* v_data;
-  const uint8_t* k_sf;  // NVFP4 only
+  const uint8_t* k_sf;  // NVFP4 block scales or kFP8Row row scales
   const uint8_t* v_sf;
   const int32_t* indices;
   const int32_t* block_table;
@@ -142,6 +143,7 @@ struct MergeParams {
   float* partial_out;
   float2* partial_ml;
   int64_t out_stride_row, out_stride_head;
+  float output_scale;  // V scale, applied once at final normalization
   int32_t num_rows, num_qo_heads, num_splits;
 };
 
@@ -387,10 +389,11 @@ __device__ __forceinline__ uint32_t splat_bf16(float power_of_two) {
 
 __device__ __forceinline__ RowScale make_row_scale(uint32_t scale_bits) {
   const float scale = __uint_as_float(scale_bits);
-  const float a = fminf(mul_f32_keep_subnormals(scale, __uint_as_float(0x7B800000u)),  // 2**120
-                        __uint_as_float(0x7F000000u));                                 // 2**127
-  const float b = fmaxf(mul_f32_keep_subnormals(scale, __uint_as_float(0x3C000000u)),  // 2**-7
-                        1.f);
+  const float s_hi = mul_f32_keep_subnormals(scale, __uint_as_float(0x7B800000u));  // 2**120
+  const float s_lo = mul_f32_keep_subnormals(scale, __uint_as_float(0x3C000000u));  // 2**-7
+  // Preserve NaN (fminf/fmaxf would drop NaN and return 2**127 / 1.0f).
+  const float a = s_hi > __uint_as_float(0x7F000000u) ? __uint_as_float(0x7F000000u) : s_hi;
+  const float b = s_lo < 1.f ? 1.f : s_lo;
   return {splat_bf16(a), splat_bf16(b)};
 }
 
@@ -410,231 +413,209 @@ __device__ __forceinline__ uint2 dequant_e4m3x4_row_scaled(uint32_t q, RowScale 
 
 template <KvFormat F, bool kHasGate = true>
 __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const Params p) {
-  using Traits = KvTraits<F>;
-  using PvType = typename Traits::PvType;
-  constexpr uint32_t kTileTokens = Traits::kTileTokens, kRowBytes = Traits::kRowBytes;
-  constexpr uint32_t kWarpTokens = kTileTokens / kNumWarps;  // QK tokens per warp: 16 or 8
-  constexpr uint32_t kQkTiles = kWarpTokens / 8;             // n8 tiles per warp
-  extern __shared__ __align__(16) uint8_t smem_buffer[];
-  SharedStorage<F>& smem = *reinterpret_cast<SharedStorage<F>*>(smem_buffer);
-  const int row = F == KvFormat::kNVFP4 ? blockIdx.y : blockIdx.x;
-  const int kv_head = F == KvFormat::kNVFP4 ? blockIdx.x : blockIdx.y, split = blockIdx.z;
-  const uint32_t warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
-  const int stride = p.num_splits;
-  const int64_t indices_row = int64_t(row) * p.indices_stride_row;
-
-  // Lane l < kWarpTokens owns this warp's token l of every tile.
-  const int owned_column = int(kWarpTokens * warp + lane);
-  auto load_index = [&](int tile) {
-    const int column = tile * int(kTileTokens) + owned_column;
-    return lane < kWarpTokens && tile < p.num_tiles && column < p.topk
-               ? p.indices[indices_row + column]
-               : -1;
-  };
-  // Tiles past the row's valid count are read here but never copied.
-  int index0 = load_index(split), index1 = load_index(split + stride);
-  int index2 = load_index(split + 2 * stride), index3 = load_index(split + 3 * stride);
-  const int request = p.token_to_req[row];
-  // The trailing column holds the row's valid-entry count, never a token index.
-  const int valid_count = p.indices[indices_row + p.topk];
-  const bool request_ok = request >= 0 && request < p.num_requests;
-  const int64_t table_row = int64_t(min(max(request, 0), p.num_requests - 1)) * p.table_stride_req;
-  const int first_head = kv_head * p.group_size;
-
-  // Q in A-fragment order: k-step s, lane (g, t) holds rows g and g + 8 at dims qk_dim(s, t) .. +3.
-  // NVFP4 holds Q in registers until the first tile's copies are issued, so its page lookups never
-  // wait on Q stores. FP8 and BF16 keep the strided loop: unrolled, it slowed their large split-1
-  // shapes (BF16 on SM80, FP8 on SM90).
-  constexpr bool kStoreQLate = F == KvFormat::kNVFP4;
-  constexpr uint32_t kQLoads = kHeadDim / 16 * 32 / kNumThreads;
-  uint2 q_lo[kQLoads], q_hi[kQLoads];
-  if constexpr (!kStoreQLate) {
-    for (uint32_t e = threadIdx.x; e < kHeadDim / 16 * 32; e += kNumThreads) {
-      const uint32_t s = e / 32, eg = e % 32 / 4, et = e % 4;
-      const nv_bfloat16* src = p.q + int64_t(row) * p.q_stride_row +
-                               (first_head + int(eg)) * p.q_stride_head + qk_dim<F>(s, et);
-      const uint2 lo =
-          int(eg) < p.group_size ? *reinterpret_cast<const uint2*>(src) : make_uint2(0, 0);
-      const uint2 hi = int(eg) + 8 < p.group_size
-                           ? *reinterpret_cast<const uint2*>(src + 8 * p.q_stride_head)
-                           : make_uint2(0, 0);
-      smem.q[s][e % 32] = make_uint4(lo.x, hi.x, lo.y, hi.y);
-    }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800 || __CUDA_ARCH__ >= 900)
+  if constexpr (F == KvFormat::kFP8Row) {
+    return;
   } else {
-#pragma unroll
-    for (uint32_t i = 0; i < kQLoads; ++i) {
-      const uint32_t e = threadIdx.x + i * kNumThreads, s = e / 32, eg = e % 32 / 4, et = e % 4;
-      const nv_bfloat16* src = p.q + int64_t(row) * p.q_stride_row +
-                               (first_head + int(eg)) * p.q_stride_head + qk_dim<F>(s, et);
-      q_lo[i] = int(eg) < p.group_size ? *reinterpret_cast<const uint2*>(src) : make_uint2(0, 0);
-      q_hi[i] = int(eg) + 8 < p.group_size
-                    ? *reinterpret_cast<const uint2*>(src + 8 * p.q_stride_head)
-                    : make_uint2(0, 0);
-    }
-  }
+#endif
+    using Traits = KvTraits<F>;
+    using PvType = typename Traits::PvType;
+    constexpr uint32_t kTileTokens = Traits::kTileTokens, kRowBytes = Traits::kRowBytes;
+    constexpr uint32_t kWarpTokens = kTileTokens / kNumWarps;  // QK tokens per warp: 16 or 8
+    constexpr uint32_t kQkTiles = kWarpTokens / 8;             // n8 tiles per warp
+    extern __shared__ __align__(16) uint8_t smem_buffer[];
+    SharedStorage<F>& smem = *reinterpret_cast<SharedStorage<F>*>(smem_buffer);
+    const int row = F == KvFormat::kNVFP4 ? blockIdx.y : blockIdx.x;
+    const int kv_head = F == KvFormat::kNVFP4 ? blockIdx.x : blockIdx.y, split = blockIdx.z;
+    const uint32_t warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    const int stride = p.num_splits;
+    const int64_t indices_row = int64_t(row) * p.indices_stride_row;
 
-  // Selection index -> (physical page or -1, page offset), then -> byte offsets and valid bits.
-  // NVFP4: index / page_size as (umulhi(index, mul) + index) >> shift, exact for 0 <= index < 2^31.
-  // mul - 1 = floor(n * 2^32 / page_size) with n = 2^shift - page_size < page_size: a reciprocal
-  // estimate within 2^12, then two exact remainder corrections. A 64-bit division here compiles to
-  // a call that first waits for every load issued above.
-  uint32_t page_shift = 0, page_mul = 0;
-  if constexpr (F == KvFormat::kNVFP4) {
-    const uint32_t page_size = uint32_t(p.page_size);
-    page_shift = 32 - __clz(page_size - 1);
-    const uint32_t n = (1u << page_shift) - page_size;
-    const int64_t scaled = int64_t(uint64_t(n) << 32);
-    const float rcp = math::ptx_rcp(float(page_size));
-    uint32_t q = __float2uint_rz(float(n) * 4294967296.f * rcp);
-    q += __float2int_rd(float(scaled - int64_t(uint64_t(q) * page_size)) * rcp);
-    const int64_t r = scaled - int64_t(uint64_t(q) * page_size);
-    page_mul = (r < 0 ? q - 1 : r >= page_size ? q + 1 : q) + 1;
-  }
-  auto lookup = [&](int index, int& page, int& offset) {
-    const int safe = max(index, 0);
-    const int logical_page =
-        F == KvFormat::kNVFP4
-            ? int((__umulhi(uint32_t(safe), page_mul) + uint32_t(safe)) >> page_shift)
-            : safe / p.page_size;
-    offset = safe - logical_page * p.page_size;
-    page = request_ok && index >= 0 && logical_page < p.table_width
-               ? p.block_table[table_row + logical_page]
-               : -1;
-  };
-  auto locate = [&](int page, int offset, int64_t& data_offset, int64_t& sf_offset) {
-    const bool valid = page >= 0 && page < p.num_blocks;
-    const int64_t block = valid ? page : 0;
-    data_offset =
-        block * p.data_stride_block + offset * p.data_stride_token + kv_head * p.data_stride_head;
-    if constexpr (kRowScales<F>) {
-      sf_offset =
-          block * p.sf_stride_block + offset * p.sf_stride_token + kv_head * p.sf_stride_head;
-    }
-    return __ballot_sync(0xffffffffu, valid);
-  };
-  const int tile_end =
-      min(p.num_tiles, (min(valid_count, p.topk) + int(kTileTokens) - 1) / int(kTileTokens));
-  int page, offset, next_page, next_offset;
-  int64_t data_offset, sf_offset = 0;
-  uint8_t* const k_rows = &smem.k[0][kWarpTokens * warp][0];
-  uint8_t* const v_rows = &smem.v[0][kWarpTokens * warp][0];
-  constexpr uint32_t kStageBytes = kTileTokens * kRowBytes;
-  Nvfp4Sources src, next_src;
-  auto copy_tile = [&](uint8_t* rows, const uint8_t* data, const uint8_t* sf, uint32_t tile_valid,
-                       const Nvfp4Sources& sources) {
-    if constexpr (F == KvFormat::kNVFP4) {
-      copy_nvfp4(rows, data, sf, sources, lane);
+    // Lane l < kWarpTokens owns this warp's token l of every tile.
+    const int owned_column = int(kWarpTokens * warp + lane);
+    auto load_index = [&](int tile) {
+      const int column = tile * int(kTileTokens) + owned_column;
+      return lane < kWarpTokens && tile < p.num_tiles && column < p.topk
+                 ? p.indices[indices_row + column]
+                 : -1;
+    };
+    // Tiles past the row's valid count are read here but never copied.
+    int index0 = load_index(split), index1 = load_index(split + stride);
+    int index2 = load_index(split + 2 * stride), index3 = load_index(split + 3 * stride);
+    const int request = p.token_to_req[row];
+    // The trailing column holds the row's valid-entry count, never a token index.
+    const int valid_count = p.indices[indices_row + p.topk];
+    const bool request_ok = request >= 0 && request < p.num_requests;
+    const int64_t table_row =
+        int64_t(min(max(request, 0), p.num_requests - 1)) * p.table_stride_req;
+    const int first_head = kv_head * p.group_size;
+
+    // Q in A-fragment order: k-step s, lane (g, t) holds rows g and g + 8 at dims qk_dim(s, t) ..
+    // +3. NVFP4 holds Q in registers until the first tile's copies are issued, so its page lookups
+    // never wait on Q stores. FP8 and BF16 keep the strided loop: unrolled, it slowed their large
+    // split-1 shapes (BF16 on SM80, FP8 on SM90).
+    constexpr bool kStoreQLate = F == KvFormat::kNVFP4;
+    constexpr uint32_t kQLoads = kHeadDim / 16 * 32 / kNumThreads;
+    uint2 q_lo[kQLoads], q_hi[kQLoads];
+    if constexpr (!kStoreQLate) {
+      for (uint32_t e = threadIdx.x; e < kHeadDim / 16 * 32; e += kNumThreads) {
+        const uint32_t s = e / 32, eg = e % 32 / 4, et = e % 4;
+        const nv_bfloat16* src = p.q + int64_t(row) * p.q_stride_row +
+                                 (first_head + int(eg)) * p.q_stride_head + qk_dim<F>(s, et);
+        const uint2 lo =
+            int(eg) < p.group_size ? *reinterpret_cast<const uint2*>(src) : make_uint2(0, 0);
+        const uint2 hi = int(eg) + 8 < p.group_size
+                             ? *reinterpret_cast<const uint2*>(src + 8 * p.q_stride_head)
+                             : make_uint2(0, 0);
+        smem.q[s][e % 32] = make_uint4(lo.x, hi.x, lo.y, hi.y);
+      }
     } else {
-      copy_rows<F>(rows, data, sf, data_offset, sf_offset, tile_valid, lane);
-    }
-  };
-  lookup(index0, page, offset);
-  lookup(index1, next_page, next_offset);
-  uint32_t valid = locate(page, offset, data_offset, sf_offset);
-  if constexpr (F == KvFormat::kNVFP4) src = gather_nvfp4(data_offset, sf_offset, valid, lane);
-  if (split < tile_end) {
-    copy_tile(k_rows, p.k_data, p.k_sf, valid, src);
-  }
-  cp_async::commit_group();
-  if (split < tile_end) {
-    copy_tile(v_rows, p.v_data, p.v_sf, valid, src);
-  }
-  cp_async::commit_group();
-  uint32_t next_valid = locate(next_page, next_offset, data_offset, sf_offset);
-  if constexpr (F == KvFormat::kNVFP4)
-    next_src = gather_nvfp4(data_offset, sf_offset, next_valid, lane);
-  lookup(index2, next_page, next_offset);
-  int ahead_index = index3;
-
-  if constexpr (kStoreQLate) {
 #pragma unroll
-    for (uint32_t i = 0; i < kQLoads; ++i) {
-      const uint32_t e = threadIdx.x + i * kNumThreads;
-      smem.q[e / 32][e % 32] = make_uint4(q_lo[i].x, q_hi[i].x, q_lo[i].y, q_hi[i].y);
+      for (uint32_t i = 0; i < kQLoads; ++i) {
+        const uint32_t e = threadIdx.x + i * kNumThreads, s = e / 32, eg = e % 32 / 4, et = e % 4;
+        const nv_bfloat16* src = p.q + int64_t(row) * p.q_stride_row +
+                                 (first_head + int(eg)) * p.q_stride_head + qk_dim<F>(s, et);
+        q_lo[i] = int(eg) < p.group_size ? *reinterpret_cast<const uint2*>(src) : make_uint2(0, 0);
+        q_hi[i] = int(eg) + 8 < p.group_size
+                      ? *reinterpret_cast<const uint2*>(src + 8 * p.q_stride_head)
+                      : make_uint2(0, 0);
+      }
     }
-  }
 
-  float o[4][8] = {};  // n16 accumulators: tiles 2c (o[c][0..3]) and 2c + 1 (o[c][4..7])
-  float m[2] = {-math::inf, -math::inf}, l[2] = {0.f, 0.f};  // rows g and g + 8
-  __syncthreads();                                               // Q
-
-  uint32_t stage = 0;
-  for (int tile = split; tile < tile_end; tile += stride, stage ^= 1) {
-    const bool has_next = tile + stride < tile_end;
-    // This warp's K rows are its own copies; V needs everyone's, published by the P barrier.
-    cp_async::wait_group<1>();
-    __syncwarp();
-    if (has_next) {
-      copy_tile(k_rows + (stage ^ 1) * kStageBytes, p.k_data, p.k_sf, next_valid, next_src);
+    // Selection index -> (physical page or -1, page offset), then -> byte offsets and valid bits.
+    // NVFP4: index / page_size as (umulhi(index, mul) + index) >> shift, exact for 0 <= index <
+    // 2^31. mul - 1 = floor(n * 2^32 / page_size) with n = 2^shift - page_size < page_size: a
+    // reciprocal estimate within 2^12, then two exact remainder corrections. A 64-bit division here
+    // compiles to a call that first waits for every load issued above.
+    uint32_t page_shift = 0, page_mul = 0;
+    if constexpr (F == KvFormat::kNVFP4) {
+      const uint32_t page_size = uint32_t(p.page_size);
+      page_shift = 32 - __clz(page_size - 1);
+      const uint32_t n = (1u << page_shift) - page_size;
+      const int64_t scaled = int64_t(uint64_t(n) << 32);
+      const float rcp = math::ptx_rcp(float(page_size));
+      uint32_t q = __float2uint_rz(float(n) * 4294967296.f * rcp);
+      q += __float2int_rd(float(scaled - int64_t(uint64_t(q) * page_size)) * rcp);
+      const int64_t r = scaled - int64_t(uint64_t(q) * page_size);
+      page_mul = (r < 0 ? q - 1 : r >= page_size ? q + 1 : q) + 1;
+    }
+    auto lookup = [&](int index, int& page, int& offset) {
+      const int safe = max(index, 0);
+      const int logical_page =
+          F == KvFormat::kNVFP4
+              ? int((__umulhi(uint32_t(safe), page_mul) + uint32_t(safe)) >> page_shift)
+              : safe / p.page_size;
+      offset = safe - logical_page * p.page_size;
+      page = request_ok && index >= 0 && logical_page < p.table_width
+                 ? p.block_table[table_row + logical_page]
+                 : -1;
+    };
+    auto locate = [&](int page, int offset, int64_t& data_offset, int64_t& sf_offset) {
+      const bool valid = page >= 0 && page < p.num_blocks;
+      const int64_t block = valid ? page : 0;
+      data_offset =
+          block * p.data_stride_block + offset * p.data_stride_token + kv_head * p.data_stride_head;
+      if constexpr (kRowScales<F>) {
+        sf_offset =
+            block * p.sf_stride_block + offset * p.sf_stride_token + kv_head * p.sf_stride_head;
+      }
+      return __ballot_sync(0xffffffffu, valid);
+    };
+    const int tile_end =
+        min(p.num_tiles, (min(valid_count, p.topk) + int(kTileTokens) - 1) / int(kTileTokens));
+    int page, offset, next_page, next_offset;
+    int64_t data_offset, sf_offset = 0;
+    uint8_t* const k_rows = &smem.k[0][kWarpTokens * warp][0];
+    uint8_t* const v_rows = &smem.v[0][kWarpTokens * warp][0];
+    constexpr uint32_t kStageBytes = kTileTokens * kRowBytes;
+    Nvfp4Sources src, next_src;
+    auto copy_tile = [&](uint8_t* rows, const uint8_t* data, const uint8_t* sf, uint32_t tile_valid,
+                         const Nvfp4Sources& sources) {
+      if constexpr (F == KvFormat::kNVFP4) {
+        copy_nvfp4(rows, data, sf, sources, lane);
+      } else {
+        copy_rows<F>(rows, data, sf, data_offset, sf_offset, tile_valid, lane);
+      }
+    };
+    lookup(index0, page, offset);
+    lookup(index1, next_page, next_offset);
+    uint32_t valid = locate(page, offset, data_offset, sf_offset);
+    if constexpr (F == KvFormat::kNVFP4) src = gather_nvfp4(data_offset, sf_offset, valid, lane);
+    if (split < tile_end) {
+      copy_tile(k_rows, p.k_data, p.k_sf, valid, src);
     }
     cp_async::commit_group();
+    if (split < tile_end) {
+      copy_tile(v_rows, p.v_data, p.v_sf, valid, src);
+    }
+    cp_async::commit_group();
+    uint32_t next_valid = locate(next_page, next_offset, data_offset, sf_offset);
+    if constexpr (F == KvFormat::kNVFP4)
+      next_src = gather_nvfp4(data_offset, sf_offset, next_valid, lane);
+    lookup(index2, next_page, next_offset);
+    int ahead_index = index3;
 
-    // QK, s[4 * i + j]: row g + 8 * (j / 2), warp-local token 8i + 2t + j % 2.
-    float s[4 * kQkTiles] = {};
-    const uint8_t* k0 = k_rows + stage * kStageBytes + g * kRowBytes;
-    if constexpr (F == KvFormat::kNVFP4) {
-      const uint8_t* k1 = k0 + 8 * kRowBytes;
-      uint2 sf0, sf1;  // block scales 4t .. 4t + 3 of each token
-      sf0 = e4m3x4_to_bf16x4_x2m120(*reinterpret_cast<const uint32_t*>(k0 + kHeadDim / 2 + 4 * t));
-      sf1 = e4m3x4_to_bf16x4_x2m120(*reinterpret_cast<const uint32_t*>(k1 + kHeadDim / 2 + 4 * t));
+    if constexpr (kStoreQLate) {
 #pragma unroll
-      for (uint32_t h = 0; h < 2; ++h) {
-        const uint4 raw0 = *reinterpret_cast<const uint4*>(k0 + 32 * t + 16 * h);
-        const uint4 raw1 = *reinterpret_cast<const uint4*>(k1 + 32 * t + 16 * h);
-        const uint32_t w0[4] = {raw0.x, raw0.y, raw0.z, raw0.w};
-        const uint32_t w1[4] = {raw1.x, raw1.y, raw1.z, raw1.w};
+      for (uint32_t i = 0; i < kQLoads; ++i) {
+        const uint32_t e = threadIdx.x + i * kNumThreads;
+        smem.q[e / 32][e % 32] = make_uint4(q_lo[i].x, q_hi[i].x, q_lo[i].y, q_hi[i].y);
+      }
+    }
+
+    float o[4][8] = {};  // n16 accumulators: tiles 2c (o[c][0..3]) and 2c + 1 (o[c][4..7])
+    float m[2] = {-math::inf, -math::inf}, l[2] = {0.f, 0.f};  // rows g and g + 8
+    __syncthreads();                                           // Q
+
+    uint32_t stage = 0;
+    for (int tile = split; tile < tile_end; tile += stride, stage ^= 1) {
+      const bool has_next = tile + stride < tile_end;
+      // This warp's K rows are its own copies; V needs everyone's, published by the P barrier.
+      cp_async::wait_group<1>();
+      __syncwarp();
+      if (has_next) {
+        copy_tile(k_rows + (stage ^ 1) * kStageBytes, p.k_data, p.k_sf, next_valid, next_src);
+      }
+      cp_async::commit_group();
+
+      // QK, s[4 * i + j]: row g + 8 * (j / 2), warp-local token 8i + 2t + j % 2.
+      float s[4 * kQkTiles] = {};
+      const uint8_t* k0 = k_rows + stage * kStageBytes + g * kRowBytes;
+      if constexpr (F == KvFormat::kNVFP4) {
+        const uint8_t* k1 = k0 + 8 * kRowBytes;
+        uint2 sf0, sf1;  // block scales 4t .. 4t + 3 of each token
+        sf0 =
+            e4m3x4_to_bf16x4_x2m120(*reinterpret_cast<const uint32_t*>(k0 + kHeadDim / 2 + 4 * t));
+        sf1 =
+            e4m3x4_to_bf16x4_x2m120(*reinterpret_cast<const uint32_t*>(k1 + kHeadDim / 2 + 4 * t));
 #pragma unroll
-        for (uint32_t i = 0; i < 4; ++i) {
-          const uint32_t pair = 4 * h + i;  // k-steps 2 * pair and 2 * pair + 1
-          uint32_t d0[4], d1[4];
-          e2m1x8_to_bf16x8_x2p120(w0[i], d0);
-          e2m1x8_to_bf16x8_x2p120(w1[i], d1);
-          const uint32_t scale0 = broadcast16(sf0, pair / 2), scale1 = broadcast16(sf1, pair / 2);
+        for (uint32_t h = 0; h < 2; ++h) {
+          const uint4 raw0 = *reinterpret_cast<const uint4*>(k0 + 32 * t + 16 * h);
+          const uint4 raw1 = *reinterpret_cast<const uint4*>(k1 + 32 * t + 16 * h);
+          const uint32_t w0[4] = {raw0.x, raw0.y, raw0.z, raw0.w};
+          const uint32_t w1[4] = {raw1.x, raw1.y, raw1.z, raw1.w};
 #pragma unroll
-          for (uint32_t k = 0; k < 4; ++k) {
-            d0[k] = mul_bf16x2(d0[k], scale0);
-            d1[k] = mul_bf16x2(d1[k], scale1);
+          for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t pair = 4 * h + i;  // k-steps 2 * pair and 2 * pair + 1
+            uint32_t d0[4], d1[4];
+            e2m1x8_to_bf16x8_x2p120(w0[i], d0);
+            e2m1x8_to_bf16x8_x2p120(w1[i], d1);
+            const uint32_t scale0 = broadcast16(sf0, pair / 2), scale1 = broadcast16(sf1, pair / 2);
+#pragma unroll
+            for (uint32_t k = 0; k < 4; ++k) {
+              d0[k] = mul_bf16x2(d0[k], scale0);
+              d1[k] = mul_bf16x2(d1[k], scale1);
+            }
+            uint4 a = smem.q[2 * pair][lane];
+            uint32_t b[4] = {d0[0], d0[1], d1[0], d1[1]};
+            mma::mma_sync_m16n16k16_row_col_f16f16f32<nv_bfloat16>(s, &a.x, b);
+            a = smem.q[2 * pair + 1][lane];
+            uint32_t b2[4] = {d0[2], d0[3], d1[2], d1[3]};
+            mma::mma_sync_m16n16k16_row_col_f16f16f32<nv_bfloat16>(s, &a.x, b2);
           }
-          uint4 a = smem.q[2 * pair][lane];
-          uint32_t b[4] = {d0[0], d0[1], d1[0], d1[1]};
-          mma::mma_sync_m16n16k16_row_col_f16f16f32<nv_bfloat16>(s, &a.x, b);
-          a = smem.q[2 * pair + 1][lane];
-          uint32_t b2[4] = {d0[2], d0[3], d1[2], d1[3]};
-          mma::mma_sync_m16n16k16_row_col_f16f16f32<nv_bfloat16>(s, &a.x, b2);
         }
-      }
-    } else if constexpr (F == KvFormat::kFP8) {
-      const uint8_t* k1 = k0 + 8 * kRowBytes;
-#pragma unroll
-      for (uint32_t c = 0; c < 4; ++c) {  // k-steps 4c .. 4c + 3
-        const uint32_t dim = qk_dim<F>(4 * c, t);
-        const uint4 raw0 = *reinterpret_cast<const uint4*>(k0 + dim);
-        const uint4 raw1 = *reinterpret_cast<const uint4*>(k1 + dim);
-        uint32_t w0[4] = {raw0.x, raw0.y, raw0.z, raw0.w};
-        uint32_t w1[4] = {raw1.x, raw1.y, raw1.z, raw1.w};
-#pragma unroll
-        for (uint32_t i = 0; i < 4; ++i) {
-          uint2 d0, d1;
-          fast_dequant_f8f16x4<__nv_fp8_e4m3, nv_bfloat16>(&w0[i], &d0);
-          fast_dequant_f8f16x4<__nv_fp8_e4m3, nv_bfloat16>(&w1[i], &d1);
-          uint4 a = smem.q[4 * c + i][lane];
-          uint32_t b[4] = {d0.x, d0.y, d1.x, d1.y};
-          mma::mma_sync_m16n16k16_row_col_f16f16f32<nv_bfloat16>(s, &a.x, b);
-        }
-      }
-    } else if constexpr (F == KvFormat::kFP8Row) {
-      const uint8_t* k1 = k0 + 8 * kRowBytes;
-      // Lane t's dims [64t, 64t + 64) all lie in K scale group t / 2, one per token.
-      const RowScale sk0 =
-          make_row_scale(*reinterpret_cast<const uint32_t*>(k0 + kRowScaleOffset + 4 * (t / 2)));
-      const RowScale sk1 =
-          make_row_scale(*reinterpret_cast<const uint32_t*>(k1 + kRowScaleOffset + 4 * (t / 2)));
-      // Every scale up to 2**7 has b == 1 (see RowScale). A warp whose tile has only such scales
-      // takes the loop without the second multiply; the branch is uniform per warp.
-      const bool unit_b =
-          __all_sync(0xffffffffu, sk0.b == kUnitScalePair && sk1.b == kUnitScalePair);
-      auto qk_steps = [&](auto unit) {
-        constexpr bool kUnitB = decltype(unit)::value;
+      } else if constexpr (F == KvFormat::kFP8) {
+        const uint8_t* k1 = k0 + 8 * kRowBytes;
 #pragma unroll
         for (uint32_t c = 0; c < 4; ++c) {  // k-steps 4c .. 4c + 3
           const uint32_t dim = qk_dim<F>(4 * c, t);
@@ -644,274 +625,308 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
           uint32_t w1[4] = {raw1.x, raw1.y, raw1.z, raw1.w};
 #pragma unroll
           for (uint32_t i = 0; i < 4; ++i) {
-            const uint2 d0 = dequant_e4m3x4_row_scaled<kUnitB>(w0[i], sk0);
-            const uint2 d1 = dequant_e4m3x4_row_scaled<kUnitB>(w1[i], sk1);
+            uint2 d0, d1;
+            fast_dequant_f8f16x4<__nv_fp8_e4m3, nv_bfloat16>(&w0[i], &d0);
+            fast_dequant_f8f16x4<__nv_fp8_e4m3, nv_bfloat16>(&w1[i], &d1);
             uint4 a = smem.q[4 * c + i][lane];
             uint32_t b[4] = {d0.x, d0.y, d1.x, d1.y};
             mma::mma_sync_m16n16k16_row_col_f16f16f32<nv_bfloat16>(s, &a.x, b);
           }
         }
-      };
-      if (unit_b) {
-        qk_steps(std::true_type{});
+      } else if constexpr (F == KvFormat::kFP8Row) {
+        const uint8_t* k1 = k0 + 8 * kRowBytes;
+        // Lane t's dims [64t, 64t + 64) all lie in K scale group t / 2, one per token.
+        const RowScale sk0 =
+            make_row_scale(*reinterpret_cast<const uint32_t*>(k0 + kRowScaleOffset + 4 * (t / 2)));
+        const RowScale sk1 =
+            make_row_scale(*reinterpret_cast<const uint32_t*>(k1 + kRowScaleOffset + 4 * (t / 2)));
+        // Every scale up to 2**7 has b == 1 (see RowScale). A warp whose tile has only such scales
+        // takes the loop without the second multiply; the branch is uniform per warp.
+        const bool unit_b =
+            __all_sync(0xffffffffu, sk0.b == kUnitScalePair && sk1.b == kUnitScalePair);
+        auto qk_steps = [&](auto unit) {
+          constexpr bool kUnitB = decltype(unit)::value;
+#pragma unroll
+          for (uint32_t c = 0; c < 4; ++c) {  // k-steps 4c .. 4c + 3
+            const uint32_t dim = qk_dim<F>(4 * c, t);
+            const uint4 raw0 = *reinterpret_cast<const uint4*>(k0 + dim);
+            const uint4 raw1 = *reinterpret_cast<const uint4*>(k1 + dim);
+            uint32_t w0[4] = {raw0.x, raw0.y, raw0.z, raw0.w};
+            uint32_t w1[4] = {raw1.x, raw1.y, raw1.z, raw1.w};
+#pragma unroll
+            for (uint32_t i = 0; i < 4; ++i) {
+              const uint2 d0 = dequant_e4m3x4_row_scaled<kUnitB>(w0[i], sk0);
+              const uint2 d1 = dequant_e4m3x4_row_scaled<kUnitB>(w1[i], sk1);
+              uint4 a = smem.q[4 * c + i][lane];
+              uint32_t b[4] = {d0.x, d0.y, d1.x, d1.y};
+              mma::mma_sync_m16n16k16_row_col_f16f16f32<nv_bfloat16>(s, &a.x, b);
+            }
+          }
+        };
+        if (unit_b) {
+          qk_steps(std::true_type{});
+        } else {
+          qk_steps(std::false_type{});
+        }
       } else {
-        qk_steps(std::false_type{});
+#pragma unroll
+        for (uint32_t c = 0; c < 8; ++c) {  // k-steps 2c and 2c + 1
+          const uint4 raw =
+              *reinterpret_cast<const uint4*>(k0 + chunk_offset<F>(qk_dim<F>(2 * c, t) / 8, g));
+          mma_m16n8k16_bf16(s, smem.q[2 * c][lane], raw.x, raw.y);
+          mma_m16n8k16_bf16(s, smem.q[2 * c + 1][lane], raw.z, raw.w);
+        }
       }
-    } else {
+
+      bool ok[4 * kQkTiles];
+      float row_max[2] = {-math::inf, -math::inf};
 #pragma unroll
-      for (uint32_t c = 0; c < 8; ++c) {  // k-steps 2c and 2c + 1
-        const uint4 raw =
-            *reinterpret_cast<const uint4*>(k0 + chunk_offset<F>(qk_dim<F>(2 * c, t) / 8, g));
-        mma_m16n8k16_bf16(s, smem.q[2 * c][lane], raw.x, raw.y);
-        mma_m16n8k16_bf16(s, smem.q[2 * c + 1][lane], raw.z, raw.w);
+      for (uint32_t j = 0; j < 4 * kQkTiles; ++j) {
+        ok[j] = (valid >> (8 * (j / 4) + 2 * t + j % 2)) & 1u;
+        s[j] = ok[j] ? s[j] * p.score_scale : -math::inf;
+        row_max[(j / 2) % 2] = fmaxf(row_max[(j / 2) % 2], s[j]);
       }
-    }
+#pragma unroll
+      for (uint32_t r = 0; r < 2; ++r) {
+        row_max[r] = fmaxf(row_max[r], math::shfl_xor_sync(row_max[r], 1));
+        row_max[r] = fmaxf(row_max[r], math::shfl_xor_sync(row_max[r], 2));
+        if (t == 0) smem.row_max[warp][g + 8 * r] = row_max[r];
+      }
+      // Also retires every warp's previous PV, which frees the other V stage.
+      __syncthreads();
+      if (has_next) {
+        copy_tile(v_rows + (stage ^ 1) * kStageBytes, p.v_data, p.v_sf, next_valid, next_src);
+      }
+      cp_async::commit_group();
 
-    bool ok[4 * kQkTiles];
-    float row_max[2] = {-math::inf, -math::inf};
+      float m_new[2], row_sum[2] = {0.f, 0.f};
 #pragma unroll
-    for (uint32_t j = 0; j < 4 * kQkTiles; ++j) {
-      ok[j] = (valid >> (8 * (j / 4) + 2 * t + j % 2)) & 1u;
-      s[j] = ok[j] ? s[j] * p.score_scale : -math::inf;
-      row_max[(j / 2) % 2] = fmaxf(row_max[(j / 2) % 2], s[j]);
-    }
+      for (uint32_t r = 0; r < 2; ++r) {
+        m_new[r] = m[r];
 #pragma unroll
-    for (uint32_t r = 0; r < 2; ++r) {
-      row_max[r] = fmaxf(row_max[r], math::shfl_xor_sync(row_max[r], 1));
-      row_max[r] = fmaxf(row_max[r], math::shfl_xor_sync(row_max[r], 2));
-      if (t == 0) smem.row_max[warp][g + 8 * r] = row_max[r];
-    }
-    // Also retires every warp's previous PV, which frees the other V stage.
-    __syncthreads();
-    if (has_next) {
-      copy_tile(v_rows + (stage ^ 1) * kStageBytes, p.v_data, p.v_sf, next_valid, next_src);
-    }
-    cp_async::commit_group();
-
-    float m_new[2], row_sum[2] = {0.f, 0.f};
+        for (uint32_t w = 0; w < kNumWarps; ++w)
+          m_new[r] = fmaxf(m_new[r], smem.row_max[w][g + 8 * r]);
+      }
 #pragma unroll
-    for (uint32_t r = 0; r < 2; ++r) {
-      m_new[r] = m[r];
+      for (uint32_t j = 0; j < 4 * kQkTiles; ++j) {
+        s[j] = (ok[j] && m_new[(j / 2) % 2] > -math::inf)
+                   ? math::ptx_exp2(s[j] - m_new[(j / 2) % 2])
+                   : 0.f;
+        row_sum[(j / 2) % 2] += s[j];
+      }
 #pragma unroll
-      for (uint32_t w = 0; w < kNumWarps; ++w)
-        m_new[r] = fmaxf(m_new[r], smem.row_max[w][g + 8 * r]);
-    }
+      for (uint32_t r = 0; r < 2; ++r) {
+        row_sum[r] += math::shfl_xor_sync(row_sum[r], 1);
+        row_sum[r] += math::shfl_xor_sync(row_sum[r], 2);
+        if (t == 0) smem.row_sum[warp][g + 8 * r] = row_sum[r];
+      }
+      // The S accumulator of each n8 tile is half of a PV A fragment: k-step token // 16, low or
+      // high eight tokens.
 #pragma unroll
-    for (uint32_t j = 0; j < 4 * kQkTiles; ++j) {
-      s[j] = (ok[j] && m_new[(j / 2) % 2] > -math::inf)
-                 ? math::ptx_exp2(s[j] - m_new[(j / 2) % 2])
-                 : 0.f;
-      row_sum[(j / 2) % 2] += s[j];
-    }
-#pragma unroll
-    for (uint32_t r = 0; r < 2; ++r) {
-      row_sum[r] += math::shfl_xor_sync(row_sum[r], 1);
-      row_sum[r] += math::shfl_xor_sync(row_sum[r], 2);
-      if (t == 0) smem.row_sum[warp][g + 8 * r] = row_sum[r];
-    }
-    // The S accumulator of each n8 tile is half of a PV A fragment: k-step token // 16, low or
-    // high eight tokens.
-#pragma unroll
-    for (uint32_t i = 0; i < kQkTiles; ++i) {
-      const uint32_t token = kWarpTokens * warp + 8 * i;
-      reinterpret_cast<uint2*>(&smem.p[token / 16][lane])[token / 8 % 2] = make_uint2(
-          pack2<PvType>(s[4 * i], s[4 * i + 1]), pack2<PvType>(s[4 * i + 2], s[4 * i + 3]));
-    }
-    cp_async::wait_group<2>();
-    __syncthreads();
+      for (uint32_t i = 0; i < kQkTiles; ++i) {
+        const uint32_t token = kWarpTokens * warp + 8 * i;
+        reinterpret_cast<uint2*>(&smem.p[token / 16][lane])[token / 8 % 2] = make_uint2(
+            pack2<PvType>(s[4 * i], s[4 * i + 1]), pack2<PvType>(s[4 * i + 2], s[4 * i + 3]));
+      }
+      cp_async::wait_group<2>();
+      __syncthreads();
 
 #pragma unroll
-    for (uint32_t r = 0; r < 2; ++r) {
-      const float alpha = m[r] > -math::inf ? math::ptx_exp2(m[r] - m_new[r]) : 0.f;
-      float tile_sum = 0.f;
+      for (uint32_t r = 0; r < 2; ++r) {
+        const float alpha = m[r] > -math::inf ? math::ptx_exp2(m[r] - m_new[r]) : 0.f;
+        float tile_sum = 0.f;
 #pragma unroll
-      for (uint32_t w = 0; w < kNumWarps; ++w) tile_sum += smem.row_sum[w][g + 8 * r];
-      l[r] = l[r] * alpha + tile_sum;
-      m[r] = m_new[r];
+        for (uint32_t w = 0; w < kNumWarps; ++w) tile_sum += smem.row_sum[w][g + 8 * r];
+        l[r] = l[r] * alpha + tile_sum;
+        m[r] = m_new[r];
 #pragma unroll
-      for (uint32_t c = 0; c < 4; ++c) {
-        o[c][2 * r] *= alpha;
-        o[c][2 * r + 1] *= alpha;
-        o[c][2 * r + 4] *= alpha;
-        o[c][2 * r + 5] *= alpha;
+        for (uint32_t c = 0; c < 4; ++c) {
+          o[c][2 * r] *= alpha;
+          o[c][2 * r + 1] *= alpha;
+          o[c][2 * r + 4] *= alpha;
+          o[c][2 * r + 5] *= alpha;
+        }
       }
-    }
 
-    // PV: k-step kk is tokens 16kk .. 16kk + 15; this lane needs tokens 2t, 2t + 1, 2t + 8, 2t + 9
-    // at physical dims 64 * warp + 8g .. + 7.
-    const uint8_t* v_tile = &smem.v[stage][0][0];
-    if constexpr (F == KvFormat::kFP8Row) {
-      // Warp w's 64 dims are V scale group w / 2. The scales come from the V rows, which the P
-      // barrier publishes: the K row's chunk may be refilled by the next tile's copy. Each lane
-      // turns two tokens' scales into {a, b} for the whole warp; the next tile's barrier retires
-      // the reads before it writes again.
-      bool unit = true;  // every V scale of this tile has b == 1
+      // PV: k-step kk is tokens 16kk .. 16kk + 15; this lane needs tokens 2t, 2t + 1, 2t + 8, 2t +
+      // 9 at physical dims 64 * warp + 8g .. + 7.
+      const uint8_t* v_tile = &smem.v[stage][0][0];
+      if constexpr (F == KvFormat::kFP8Row) {
+        // Warp w's 64 dims are V scale group w / 2. The scales come from the V rows, which the P
+        // barrier publishes: the K row's chunk may be refilled by the next tile's copy. Each lane
+        // turns two tokens' scales into {a, b} for the whole warp; the next tile's barrier retires
+        // the reads before it writes again.
+        bool unit = true;  // every V scale of this tile has b == 1
 #pragma unroll
-      for (uint32_t i = 0; i < kTileTokens / 32; ++i) {
-        const uint32_t token = 32 * i + lane;
-        const RowScale sv = make_row_scale(*reinterpret_cast<const uint32_t*>(
-            v_tile + token * kRowBytes + kRowScaleOffset + 4 * (2 + warp / 2)));
-        smem.v_scale[warp][token] = make_uint2(sv.a, sv.b);
-        unit = unit && sv.b == kUnitScalePair;
-      }
-      const bool unit_v = __all_sync(0xffffffffu, unit);
-      __syncwarp();
-      auto pv_steps = [&](auto unit_tag) {
-        constexpr bool kUnitB = decltype(unit_tag)::value;
+        for (uint32_t i = 0; i < kTileTokens / 32; ++i) {
+          const uint32_t token = 32 * i + lane;
+          const RowScale sv = make_row_scale(*reinterpret_cast<const uint32_t*>(
+              v_tile + token * kRowBytes + kRowScaleOffset + 4 * (2 + warp / 2)));
+          smem.v_scale[warp][token] = make_uint2(sv.a, sv.b);
+          unit = unit && sv.b == kUnitScalePair;
+        }
+        const bool unit_v = __all_sync(0xffffffffu, unit);
+        __syncwarp();
+        auto pv_steps = [&](auto unit_tag) {
+          constexpr bool kUnitB = decltype(unit_tag)::value;
+#pragma unroll
+          for (uint32_t kk = 0; kk < kTileTokens / 16; ++kk) {
+            uint4 a = smem.p[kk][lane];
+            uint32_t d[4][4];
+#pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) {
+              const uint32_t token = 16 * kk + 2 * t + j % 2 + 8 * (j / 2);
+              const uint2 sv_ab = smem.v_scale[warp][token];
+              const RowScale sv{sv_ab.x, sv_ab.y};
+              const uint2 raw =
+                  *reinterpret_cast<const uint2*>(v_tile + token * kRowBytes + 64 * warp + 8 * g);
+              *reinterpret_cast<uint2*>(d[j]) = dequant_e4m3x4_row_scaled<kUnitB>(raw.x, sv);
+              *reinterpret_cast<uint2*>(d[j] + 2) = dequant_e4m3x4_row_scaled<kUnitB>(raw.y, sv);
+            }
+#pragma unroll
+            for (uint32_t c = 0; c < 4; ++c) {
+              // Pair one dim across two tokens: n8 tile 2c takes the low halves, 2c + 1 the high.
+              uint32_t b[4];
+              b[0] = __byte_perm(d[0][c], d[1][c], 0x5410u),
+              b[1] = __byte_perm(d[2][c], d[3][c], 0x5410u);
+              b[2] = __byte_perm(d[0][c], d[1][c], 0x7632u),
+              b[3] = __byte_perm(d[2][c], d[3][c], 0x7632u);
+              mma::mma_sync_m16n16k16_row_col_f16f16f32<PvType>(o[c], &a.x, b);
+            }
+          }
+        };
+        if (unit_v) {
+          pv_steps(std::true_type{});
+        } else {
+          pv_steps(std::false_type{});
+        }
+      } else {
 #pragma unroll
         for (uint32_t kk = 0; kk < kTileTokens / 16; ++kk) {
           uint4 a = smem.p[kk][lane];
           uint32_t d[4][4];
+          if constexpr (F == KvFormat::kNVFP4) {
+            // d[2p + h][k]: dim 4h + k of tokens j = 2p and 2p + 1.
+            uint32_t w[4], sf_packed = 0;
 #pragma unroll
-          for (uint32_t j = 0; j < 4; ++j) {
-            const uint32_t token = 16 * kk + 2 * t + j % 2 + 8 * (j / 2);
-            const uint2 sv_ab = smem.v_scale[warp][token];
-            const RowScale sv{sv_ab.x, sv_ab.y};
-            const uint2 raw =
-                *reinterpret_cast<const uint2*>(v_tile + token * kRowBytes + 64 * warp + 8 * g);
-            *reinterpret_cast<uint2*>(d[j]) = dequant_e4m3x4_row_scaled<kUnitB>(raw.x, sv);
-            *reinterpret_cast<uint2*>(d[j] + 2) = dequant_e4m3x4_row_scaled<kUnitB>(raw.y, sv);
+            for (uint32_t j = 0; j < 4; ++j) {
+              const uint8_t* v_row = v_tile + (16 * kk + 2 * t + j % 2 + 8 * (j / 2)) * kRowBytes;
+              w[j] = *reinterpret_cast<const uint32_t*>(v_row + 32 * warp + 4 * g);
+              sf_packed |= uint32_t(v_row[kHeadDim / 2 + 4 * warp + g / 2]) << (8 * j);
+            }
+            const uint2 sf = e4m3x4_to_bf16x4_x2m120(sf_packed);
+#pragma unroll
+            for (uint32_t i = 0; i < 4; ++i) {
+              e2m1x8_pairs_to_bf16x8_x2p120(
+                  __byte_perm(w[i / 2 * 2], w[i / 2 * 2 + 1], i % 2 ? 0x7362u : 0x5140u), d[i]);
+#pragma unroll
+              for (uint32_t k = 0; k < 4; ++k) d[i][k] = mul_bf16x2(d[i][k], i < 2 ? sf.x : sf.y);
+            }
+          } else {
+#pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) {
+              const uint32_t token = 16 * kk + 2 * t + j % 2 + 8 * (j / 2);
+              const uint8_t* v_row = v_tile + token * kRowBytes;
+              if constexpr (F == KvFormat::kFP8) {
+                uint2 raw = *reinterpret_cast<const uint2*>(v_row + 64 * warp + 8 * g);
+                fast_dequant_f8f16x4<__nv_fp8_e4m3, half>(&raw.x, reinterpret_cast<uint2*>(d[j]));
+                fast_dequant_f8f16x4<__nv_fp8_e4m3, half>(&raw.y,
+                                                          reinterpret_cast<uint2*>(d[j] + 2));
+              } else {
+                const uint4 raw =
+                    *reinterpret_cast<const uint4*>(v_row + chunk_offset<F>(8 * warp + g, token));
+                d[j][0] = raw.x, d[j][1] = raw.y, d[j][2] = raw.z, d[j][3] = raw.w;
+              }
+            }
           }
 #pragma unroll
           for (uint32_t c = 0; c < 4; ++c) {
             // Pair one dim across two tokens: n8 tile 2c takes the low halves, 2c + 1 the high.
             uint32_t b[4];
-            b[0] = __byte_perm(d[0][c], d[1][c], 0x5410u),
-            b[1] = __byte_perm(d[2][c], d[3][c], 0x5410u);
-            b[2] = __byte_perm(d[0][c], d[1][c], 0x7632u),
-            b[3] = __byte_perm(d[2][c], d[3][c], 0x7632u);
+            if constexpr (F == KvFormat::kNVFP4) {
+              const uint32_t h = c / 2, k = 2 * (c % 2);
+              b[0] = d[h][k], b[1] = d[2 + h][k], b[2] = d[h][k + 1], b[3] = d[2 + h][k + 1];
+            } else {
+              b[0] = __byte_perm(d[0][c], d[1][c], 0x5410u),
+              b[1] = __byte_perm(d[2][c], d[3][c], 0x5410u);
+              b[2] = __byte_perm(d[0][c], d[1][c], 0x7632u),
+              b[3] = __byte_perm(d[2][c], d[3][c], 0x7632u);
+            }
             mma::mma_sync_m16n16k16_row_col_f16f16f32<PvType>(o[c], &a.x, b);
           }
         }
-      };
-      if (unit_v) {
-        pv_steps(std::true_type{});
-      } else {
-        pv_steps(std::false_type{});
       }
-    } else {
-#pragma unroll
-      for (uint32_t kk = 0; kk < kTileTokens / 16; ++kk) {
-        uint4 a = smem.p[kk][lane];
-        uint32_t d[4][4];
-        if constexpr (F == KvFormat::kNVFP4) {
-          // d[2p + h][k]: dim 4h + k of tokens j = 2p and 2p + 1.
-          uint32_t w[4], sf_packed = 0;
-#pragma unroll
-          for (uint32_t j = 0; j < 4; ++j) {
-            const uint8_t* v_row = v_tile + (16 * kk + 2 * t + j % 2 + 8 * (j / 2)) * kRowBytes;
-            w[j] = *reinterpret_cast<const uint32_t*>(v_row + 32 * warp + 4 * g);
-            sf_packed |= uint32_t(v_row[kHeadDim / 2 + 4 * warp + g / 2]) << (8 * j);
-          }
-          const uint2 sf = e4m3x4_to_bf16x4_x2m120(sf_packed);
-#pragma unroll
-          for (uint32_t i = 0; i < 4; ++i) {
-            e2m1x8_pairs_to_bf16x8_x2p120(
-                __byte_perm(w[i / 2 * 2], w[i / 2 * 2 + 1], i % 2 ? 0x7362u : 0x5140u), d[i]);
-#pragma unroll
-            for (uint32_t k = 0; k < 4; ++k) d[i][k] = mul_bf16x2(d[i][k], i < 2 ? sf.x : sf.y);
-          }
-        } else {
-#pragma unroll
-          for (uint32_t j = 0; j < 4; ++j) {
-            const uint32_t token = 16 * kk + 2 * t + j % 2 + 8 * (j / 2);
-            const uint8_t* v_row = v_tile + token * kRowBytes;
-            if constexpr (F == KvFormat::kFP8) {
-              uint2 raw = *reinterpret_cast<const uint2*>(v_row + 64 * warp + 8 * g);
-              fast_dequant_f8f16x4<__nv_fp8_e4m3, half>(&raw.x, reinterpret_cast<uint2*>(d[j]));
-              fast_dequant_f8f16x4<__nv_fp8_e4m3, half>(&raw.y, reinterpret_cast<uint2*>(d[j] + 2));
-            } else {
-              const uint4 raw =
-                  *reinterpret_cast<const uint4*>(v_row + chunk_offset<F>(8 * warp + g, token));
-              d[j][0] = raw.x, d[j][1] = raw.y, d[j][2] = raw.z, d[j][3] = raw.w;
-            }
-          }
-        }
-#pragma unroll
-        for (uint32_t c = 0; c < 4; ++c) {
-          // Pair one dim across two tokens: n8 tile 2c takes the low halves, 2c + 1 the high.
-          uint32_t b[4];
-          if constexpr (F == KvFormat::kNVFP4) {
-            const uint32_t h = c / 2, k = 2 * (c % 2);
-            b[0] = d[h][k], b[1] = d[2 + h][k], b[2] = d[h][k + 1], b[3] = d[2 + h][k + 1];
-          } else {
-            b[0] = __byte_perm(d[0][c], d[1][c], 0x5410u),
-            b[1] = __byte_perm(d[2][c], d[3][c], 0x5410u);
-            b[2] = __byte_perm(d[0][c], d[1][c], 0x7632u),
-            b[3] = __byte_perm(d[2][c], d[3][c], 0x7632u);
-          }
-          mma::mma_sync_m16n16k16_row_col_f16f16f32<PvType>(o[c], &a.x, b);
-        }
-      }
+
+      // Advance the lookups: offsets for the tile after next, pages and indices further ahead.
+      valid = next_valid;
+      next_valid = locate(next_page, next_offset, data_offset, sf_offset);
+      if constexpr (F == KvFormat::kNVFP4)
+        next_src = gather_nvfp4(data_offset, sf_offset, next_valid, lane);
+      lookup(ahead_index, next_page, next_offset);
+      ahead_index = load_index(tile + 4 * stride);
     }
 
-    // Advance the lookups: offsets for the tile after next, pages and indices further ahead.
-    valid = next_valid;
-    next_valid = locate(next_page, next_offset, data_offset, sf_offset);
-    if constexpr (F == KvFormat::kNVFP4)
-      next_src = gather_nvfp4(data_offset, sf_offset, next_valid, lane);
-    lookup(ahead_index, next_page, next_offset);
-    ahead_index = load_index(tile + 4 * stride);
-  }
-
-  const uint32_t dim0 = 64 * warp + 16 * t;
+    const uint32_t dim0 = 64 * warp + 16 * t;
 #pragma unroll
-  for (uint32_t r = 0; r < 2; ++r) {
-    const int head = int(g + 8 * r);
-    if (head >= p.group_size) continue;
-    const bool has_values = l[r] > 0.f;
-    const float inv = p.output_scale / fmaxf(l[r], 1.0e-20f);
-    float v[16];
+    for (uint32_t r = 0; r < 2; ++r) {
+      const int head = int(g + 8 * r);
+      if (head >= p.group_size) continue;
+      const bool has_values = l[r] > 0.f;
+      const float inv = (p.num_splits == 1 ? p.output_scale : 1.f) / fmaxf(l[r], 1.0e-20f);
+      float v[16];
 #pragma unroll
-    for (uint32_t c = 0; c < 4; ++c) {
-      v[2 * c] = o[c][2 * r];
-      v[2 * c + 1] = o[c][2 * r + 4];
-      v[8 + 2 * c] = o[c][2 * r + 1];
-      v[9 + 2 * c] = o[c][2 * r + 5];
-    }
-#pragma unroll
-    for (uint32_t j = 0; j < 16; ++j) v[j] = has_values ? v[j] * inv : 0.f;
-    const int qo_head = first_head + head;
-    if (p.num_splits == 1) {
-      // Round to BF16 like the unfused path, then apply the gate in FP32 if there is one.
-      // p.gate is null without a gate, so only form the pointer when it is used.
-      [[maybe_unused]] const nv_bfloat16* gate = nullptr;
-      if constexpr (kHasGate) {
-        gate = p.gate + (int64_t(row) * p.num_qo_heads + qo_head) * kHeadDim + dim0;
+      for (uint32_t c = 0; c < 4; ++c) {
+        v[2 * c] = o[c][2 * r];
+        v[2 * c + 1] = o[c][2 * r + 4];
+        v[8 + 2 * c] = o[c][2 * r + 1];
+        v[9 + 2 * c] = o[c][2 * r + 5];
       }
-      nv_bfloat16* out =
-          p.out + int64_t(row) * p.out_stride_row + qo_head * p.out_stride_head + dim0;
 #pragma unroll
-      for (uint32_t h = 0; h < 2; ++h) {
-        uint4 out8;
-        nv_bfloat16* ov = reinterpret_cast<nv_bfloat16*>(&out8);
+      for (uint32_t j = 0; j < 16; ++j) v[j] = has_values ? v[j] * inv : 0.f;
+      const int qo_head = first_head + head;
+      if (p.num_splits == 1) {
+        // Round to BF16 like the unfused path, then apply the gate in FP32 if there is one.
+        // p.gate is null without a gate, so only form the pointer when it is used.
+        [[maybe_unused]] const nv_bfloat16* gate = nullptr;
         if constexpr (kHasGate) {
-          const uint4 gate8 = reinterpret_cast<const uint4*>(gate)[h];
-          const nv_bfloat16* gv = reinterpret_cast<const nv_bfloat16*>(&gate8);
-#pragma unroll
-          for (uint32_t j = 0; j < 8; ++j) {
-            const float attn = __bfloat162float(__float2bfloat16(v[8 * h + j]));
-            ov[j] = __float2bfloat16(attn * sigmoid(__bfloat162float(gv[j])));
-          }
-        } else {
-#pragma unroll
-          for (uint32_t j = 0; j < 8; ++j) ov[j] = __float2bfloat16(v[8 * h + j]);
+          gate = p.gate + (int64_t(row) * p.num_qo_heads + qo_head) * kHeadDim + dim0;
         }
-        reinterpret_cast<uint4*>(out)[h] = out8;
-      }
-    } else {
-      const int64_t partial_row = (int64_t(split) * p.num_rows + row) * p.num_qo_heads + qo_head;
-      float4* partial = reinterpret_cast<float4*>(p.partial_out + partial_row * kHeadDim + dim0);
+        nv_bfloat16* out =
+            p.out + int64_t(row) * p.out_stride_row + qo_head * p.out_stride_head + dim0;
 #pragma unroll
-      for (uint32_t j = 0; j < 4; ++j) {
-        partial[j] = make_float4(v[4 * j], v[4 * j + 1], v[4 * j + 2], v[4 * j + 3]);
-      }
-      if (warp == 0 && t == 0) {
-        p.partial_ml[partial_row] =
-            has_values ? make_float2(m[r], l[r]) : make_float2(-math::inf, 0.f);
+        for (uint32_t h = 0; h < 2; ++h) {
+          uint4 out8;
+          nv_bfloat16* ov = reinterpret_cast<nv_bfloat16*>(&out8);
+          if constexpr (kHasGate) {
+            const uint4 gate8 = reinterpret_cast<const uint4*>(gate)[h];
+            const nv_bfloat16* gv = reinterpret_cast<const nv_bfloat16*>(&gate8);
+#pragma unroll
+            for (uint32_t j = 0; j < 8; ++j) {
+              const float attn = __bfloat162float(__float2bfloat16(v[8 * h + j]));
+              ov[j] = __float2bfloat16(attn * sigmoid(__bfloat162float(gv[j])));
+            }
+          } else {
+#pragma unroll
+            for (uint32_t j = 0; j < 8; ++j) ov[j] = __float2bfloat16(v[8 * h + j]);
+          }
+          reinterpret_cast<uint4*>(out)[h] = out8;
+        }
+      } else {
+        const int64_t partial_row = (int64_t(split) * p.num_rows + row) * p.num_qo_heads + qo_head;
+        float4* partial = reinterpret_cast<float4*>(p.partial_out + partial_row * kHeadDim + dim0);
+#pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+          partial[j] = make_float4(v[4 * j], v[4 * j + 1], v[4 * j + 2], v[4 * j + 3]);
+        }
+        if (warp == 0 && t == 0) {
+          p.partial_ml[partial_row] =
+              has_values ? make_float2(m[r], l[r]) : make_float2(-math::inf, 0.f);
+        }
       }
     }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800 || __CUDA_ARCH__ >= 900)
   }
+#endif
 }
 
 // One CTA per (row, query head): LSE-weighted sum of the split outputs, BF16 rounding, FP32 gate
@@ -923,118 +938,127 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
 // keeps its sum in registers.
 template <KvFormat F, bool kOneWarp = false, bool kHasGate = true>
 __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergeParams p) {
-  const int row = blockIdx.x, head = blockIdx.y;
-  const uint32_t num_warps = kOneWarp ? 1 : blockDim.x / 32, warp = kOneWarp ? 0 : threadIdx.x / 32;
-  const uint32_t lane = threadIdx.x % 32;
-  const uint32_t dim = 8 * lane;
-  const int64_t row_head = int64_t(row) * p.num_qo_heads + head;
-  const int64_t split_pitch = int64_t(p.num_rows) * p.num_qo_heads;
-  const int chunk = (p.num_splits + int(num_warps) - 1) / int(num_warps);
-  const int first = int(warp) * chunk, last = min(first + chunk, p.num_splits);
-  [[maybe_unused]] uint4 gate8 = make_uint4(0, 0, 0, 0);
-  if constexpr (kHasGate) {
-    if (warp == 0) gate8 = *reinterpret_cast<const uint4*>(p.gate + row_head * kHeadDim + dim);
-  }
-
-  float m = -math::inf, den = 0.f, acc[8] = {};
-  for (int base = first; base < last; base += kMergeDepth) {
-    const int depth = kOneWarp ? last - base : kMergeDepth;
-    float2 ml[kMergeDepth];
-    float4 part[kMergeDepth][2];
-#pragma unroll
-    for (int k = 0; k < kMergeDepth; ++k) {
-      if (k == depth) break;
-      const int64_t split_row = (base + k) * split_pitch + row_head;
-      const float4* src =
-          reinterpret_cast<const float4*>(p.partial_out + split_row * kHeadDim + dim);
-      const bool ok = kOneWarp || base + k < last;
-      ml[k] = ok ? p.partial_ml[split_row] : make_float2(-math::inf, 0.f);
-      part[k][0] = ok ? src[0] : make_float4(0.f, 0.f, 0.f, 0.f);
-      part[k][1] = ok ? src[1] : make_float4(0.f, 0.f, 0.f, 0.f);
-    }
-    float next_m = m;
-#pragma unroll
-    for (int k = 0; k < kMergeDepth; ++k) {
-      if (k == depth) break;
-      next_m = fmaxf(next_m, ml[k].x);
-    }
-    if (next_m == -math::inf) continue;  // no values yet
-    const float alpha = m > -math::inf ? math::ptx_exp2(m - next_m) : 0.f;
-    den *= alpha;
-#pragma unroll
-    for (uint32_t j = 0; j < 8; ++j) acc[j] *= alpha;
-    m = next_m;
-#pragma unroll
-    for (int k = 0; k < kMergeDepth; ++k) {
-      if (k == depth) break;
-      const float w = ml[k].y > 0.f ? math::ptx_exp2(ml[k].x - m) * ml[k].y : 0.f;
-      const float* v = reinterpret_cast<const float*>(part[k]);
-      den += w;
-#pragma unroll
-      for (uint32_t j = 0; j < 8; ++j) acc[j] += w * v[j];
-    }
-    if (depth < kMergeDepth) {  // the skipped slots would add +0, which turns a -0 sum into +0
-#pragma unroll
-      for (uint32_t j = 0; j < 8; ++j) acc[j] += 0.f;
-    }
-  }
-
-  // Normalizes the sum, rounds it to BF16, and applies the gate if there is one.
-  auto store = [&](float total, const float(&merged)[8]) {
-    const float inv = total > 0.f ? 1.f / total : 0.f;
-    uint4 out8;
-    nv_bfloat16* ov = reinterpret_cast<nv_bfloat16*>(&out8);
-    if constexpr (kHasGate) {
-      const nv_bfloat16* gv = reinterpret_cast<const nv_bfloat16*>(&gate8);
-#pragma unroll
-      for (uint32_t j = 0; j < 8; ++j) {
-        const float attn = __bfloat162float(__float2bfloat16(merged[j] * inv));
-        ov[j] = __float2bfloat16(attn * sigmoid(__bfloat162float(gv[j])));
-      }
-    } else {
-#pragma unroll
-      for (uint32_t j = 0; j < 8; ++j) ov[j] = __float2bfloat16(merged[j] * inv);
-    }
-    *reinterpret_cast<uint4*>(p.out + int64_t(row) * p.out_stride_row + head * p.out_stride_head +
-                              dim) = out8;
-  };
-  if constexpr (kOneWarp) {  // a lone warp already holds the whole sum
-    store(den, acc);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800 || __CUDA_ARCH__ >= 900)
+  if constexpr (F == KvFormat::kFP8Row) {
     return;
-  }
-
-  __shared__ float warp_m[kMergeWarps<F>], warp_den[kMergeWarps<F>];
-  float4(*warp_acc)[kHeadDim / 4];
-  if constexpr (F == KvFormat::kNVFP4) {
-    __shared__ float4 acc[kMergeWarps<F>][kHeadDim / 4];
-    warp_acc = acc;
   } else {
-    // Sized by the launch to the warps it runs, so few-split merges keep their occupancy.
-    extern __shared__ __align__(16) uint8_t smem_buffer[];
-    warp_acc = reinterpret_cast<float4(*)[kHeadDim / 4]>(smem_buffer);
-  }
-  if (lane == 0) {
-    warp_m[warp] = m;
-    warp_den[warp] = den;
-  }
-  warp_acc[warp][2 * lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
-  warp_acc[warp][2 * lane + 1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
-  __syncthreads();
-  if (warp != 0) return;
-
-  float max_m = -math::inf;
-  for (uint32_t w = 0; w < num_warps; ++w) max_m = fmaxf(max_m, warp_m[w]);
-  float total = 0.f, merged[8] = {};
-  if (max_m > -math::inf) {
-    for (uint32_t w = 0; w < num_warps; ++w) {
-      const float scale = warp_m[w] > -math::inf ? math::ptx_exp2(warp_m[w] - max_m) : 0.f;
-      const float* v = reinterpret_cast<const float*>(&warp_acc[w][2 * lane]);
-      total += scale * warp_den[w];
-#pragma unroll
-      for (uint32_t j = 0; j < 8; ++j) merged[j] += scale * v[j];
+#endif
+    const int row = blockIdx.x, head = blockIdx.y;
+    const uint32_t num_warps = kOneWarp ? 1 : blockDim.x / 32,
+                   warp = kOneWarp ? 0 : threadIdx.x / 32;
+    const uint32_t lane = threadIdx.x % 32;
+    const uint32_t dim = 8 * lane;
+    const int64_t row_head = int64_t(row) * p.num_qo_heads + head;
+    const int64_t split_pitch = int64_t(p.num_rows) * p.num_qo_heads;
+    const int chunk = (p.num_splits + int(num_warps) - 1) / int(num_warps);
+    const int first = int(warp) * chunk, last = min(first + chunk, p.num_splits);
+    [[maybe_unused]] uint4 gate8 = make_uint4(0, 0, 0, 0);
+    if constexpr (kHasGate) {
+      if (warp == 0) gate8 = *reinterpret_cast<const uint4*>(p.gate + row_head * kHeadDim + dim);
     }
+
+    float m = -math::inf, den = 0.f, acc[8] = {};
+    for (int base = first; base < last; base += kMergeDepth) {
+      const int depth = kOneWarp ? last - base : kMergeDepth;
+      float2 ml[kMergeDepth];
+      float4 part[kMergeDepth][2];
+#pragma unroll
+      for (int k = 0; k < kMergeDepth; ++k) {
+        if (k == depth) break;
+        const int64_t split_row = (base + k) * split_pitch + row_head;
+        const float4* src =
+            reinterpret_cast<const float4*>(p.partial_out + split_row * kHeadDim + dim);
+        const bool ok = kOneWarp || base + k < last;
+        ml[k] = ok ? p.partial_ml[split_row] : make_float2(-math::inf, 0.f);
+        part[k][0] = ok ? src[0] : make_float4(0.f, 0.f, 0.f, 0.f);
+        part[k][1] = ok ? src[1] : make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+      float next_m = m;
+#pragma unroll
+      for (int k = 0; k < kMergeDepth; ++k) {
+        if (k == depth) break;
+        next_m = fmaxf(next_m, ml[k].x);
+      }
+      if (next_m == -math::inf) continue;  // no values yet
+      const float alpha = m > -math::inf ? math::ptx_exp2(m - next_m) : 0.f;
+      den *= alpha;
+#pragma unroll
+      for (uint32_t j = 0; j < 8; ++j) acc[j] *= alpha;
+      m = next_m;
+#pragma unroll
+      for (int k = 0; k < kMergeDepth; ++k) {
+        if (k == depth) break;
+        const float w = ml[k].y > 0.f ? math::ptx_exp2(ml[k].x - m) * ml[k].y : 0.f;
+        const float* v = reinterpret_cast<const float*>(part[k]);
+        den += w;
+#pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) acc[j] += w * v[j];
+      }
+      if (depth < kMergeDepth) {  // the skipped slots would add +0, which turns a -0 sum into +0
+#pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) acc[j] += 0.f;
+      }
+    }
+
+    // Normalizes the sum, rounds it to BF16, and applies the gate if there is one.
+    auto store = [&](float total, const float(&merged)[8]) {
+      const float inv = total > 0.f ? p.output_scale / total : 0.f;
+      uint4 out8;
+      nv_bfloat16* ov = reinterpret_cast<nv_bfloat16*>(&out8);
+      if constexpr (kHasGate) {
+        const nv_bfloat16* gv = reinterpret_cast<const nv_bfloat16*>(&gate8);
+#pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) {
+          const float attn = __bfloat162float(__float2bfloat16(merged[j] * inv));
+          ov[j] = __float2bfloat16(attn * sigmoid(__bfloat162float(gv[j])));
+        }
+      } else {
+#pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) ov[j] = __float2bfloat16(merged[j] * inv);
+      }
+      *reinterpret_cast<uint4*>(p.out + int64_t(row) * p.out_stride_row + head * p.out_stride_head +
+                                dim) = out8;
+    };
+    if constexpr (kOneWarp) {  // a lone warp already holds the whole sum
+      store(den, acc);
+      return;
+    }
+
+    __shared__ float warp_m[kMergeWarps<F>], warp_den[kMergeWarps<F>];
+    float4(*warp_acc)[kHeadDim / 4];
+    if constexpr (F == KvFormat::kNVFP4) {
+      __shared__ float4 acc[kMergeWarps<F>][kHeadDim / 4];
+      warp_acc = acc;
+    } else {
+      // Sized by the launch to the warps it runs, so few-split merges keep their occupancy.
+      extern __shared__ __align__(16) uint8_t smem_buffer[];
+      warp_acc = reinterpret_cast<float4(*)[kHeadDim / 4]>(smem_buffer);
+    }
+    if (lane == 0) {
+      warp_m[warp] = m;
+      warp_den[warp] = den;
+    }
+    warp_acc[warp][2 * lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    warp_acc[warp][2 * lane + 1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+    __syncthreads();
+    if (warp != 0) return;
+
+    float max_m = -math::inf;
+    for (uint32_t w = 0; w < num_warps; ++w) max_m = fmaxf(max_m, warp_m[w]);
+    float total = 0.f, merged[8] = {};
+    if (max_m > -math::inf) {
+      for (uint32_t w = 0; w < num_warps; ++w) {
+        const float scale = warp_m[w] > -math::inf ? math::ptx_exp2(warp_m[w] - max_m) : 0.f;
+        const float* v = reinterpret_cast<const float*>(&warp_acc[w][2 * lane]);
+        total += scale * warp_den[w];
+#pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) merged[j] += scale * v[j];
+      }
+    }
+    store(total, merged);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800 || __CUDA_ARCH__ >= 900)
   }
-  store(total, merged);
+#endif
 }
 
 template <KvFormat F, bool kHasGate = true>
@@ -1090,8 +1114,8 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
     const MergeParams merge{p.gate,           p.out,
                             p.partial_out,    p.partial_ml,
                             p.out_stride_row, p.out_stride_head,
-                            p.num_rows,       p.num_qo_heads,
-                            p.num_splits};
+                            p.output_scale,   p.num_rows,
+                            p.num_qo_heads,   p.num_splits};
     const int warps = min(int(kMergeWarps<F>), (p.num_splits + kMergeDepth - 1) / kMergeDepth);
     const size_t acc_bytes = F == KvFormat::kNVFP4 ? 0 : warps * kHeadDim * sizeof(float);
     const dim3 grid(p.num_rows, p.num_qo_heads);

@@ -238,13 +238,17 @@ def _reference(
                     0.0,
                 )
                 pb = pt.to(p_dtype).double()
-                alpha = torch.where(m > -math.inf, torch.exp2(m - m_new), 0.0)[..., None]
+                alpha = torch.where(m > -math.inf, torch.exp2(m - m_new), 0.0)[
+                    ..., None
+                ]
                 acc = acc * alpha + torch.einsum("rhgw,rwhd->rhgd", pb, v[:, cols])
                 flip = flip * alpha + torch.einsum(
                     "rhgw,rwhd->rhgd", _ulp(pb, p_dtype), v[:, cols].abs()
                 )
                 l, m = l * alpha[..., 0] + pt.sum(-1), m_new
-            splits.append((acc / l[..., None], flip / l[..., None], m[..., None], l[..., None]))
+            splits.append(
+                (acc / l[..., None], flip / l[..., None], m[..., None], l[..., None])
+            )
         out, flip, ms, ls = (
             torch.stack(x).nan_to_num(0) for x in zip(*splits, strict=True)
         )
@@ -1281,7 +1285,10 @@ def test_specialized_reason_names_kv_row_scales():
 
 
 @requires_sm8x
-def test_row_scaled_split_merge_preserves_unequal_mass_at_large_logits():
+@pytest.mark.parametrize("forced_splits", [2, 33])
+def test_row_scaled_split_merge_preserves_unequal_mass_at_large_logits(
+    monkeypatch, forced_splits
+):
     """Splits with different token counts (64 vs 32) at scaled log2 logits ~ 2**36 must merge
     with weights 2/3 and 1/3 rather than collapsing m + log2(l) into m and returning 1/2."""
     page_size = 64
@@ -1292,7 +1299,9 @@ def test_row_scaled_split_merge_preserves_unequal_mass_at_large_logits():
     v0_code = torch.tensor(0.0, dtype=torch.float8_e4m3fn).view(torch.uint8).item()
     v1_code = torch.tensor(1.0, dtype=torch.float8_e4m3fn).view(torch.uint8).item()
     k_bytes = torch.full((slots, 1, HEAD_DIM), k_code, dtype=torch.uint8, device="cuda")
-    v_bytes = torch.full((slots, 1, HEAD_DIM), v0_code, dtype=torch.uint8, device="cuda")
+    v_bytes = torch.full(
+        (slots, 1, HEAD_DIM), v0_code, dtype=torch.uint8, device="cuda"
+    )
     v_bytes[64:96] = v1_code
     scales = torch.full((slots, 1, 4), 1.0, dtype=torch.float32, device="cuda")
     scales[:, :, :2] = 2.0**20  # q @ k = 256 * 2**20 = 2**28
@@ -1304,12 +1313,19 @@ def test_row_scaled_split_merge_preserves_unequal_mass_at_large_logits():
     indices[0, :64] = torch.arange(64, dtype=torch.int32, device="cuda")
     indices[0, 64:96] = torch.arange(64, 96, dtype=torch.int32, device="cuda")
     indices[0, -1] = 96
+    seen = []
+    monkeypatch.setattr(
+        flashinfer.sparse,
+        "_qsa_num_splits",
+        lambda *args: (seen.append(forced_splits), forced_splits)[1],
+    )
     # Force split-K across the two 64-token tiles: tile 0 has 64 valid (V=0), tile 1 has 32 valid (V=1).
     # With sm_scale = 2**8 / log2(e), scaled log2 logit = 2**36.
     sm_scale = (2.0**8) / math.log2(math.e)
     out = _run_row_scaled(
         q, cache, row_scales, (table, token_to_req, indices), sm_scale=sm_scale
     )
+    assert seen == [forced_splits] and forced_splits > 1
     torch.testing.assert_close(
         out, torch.full_like(out, 1.0 / 3.0), rtol=1e-2, atol=1e-2
     )
@@ -1323,8 +1339,12 @@ def test_row_scaled_all_valid_logits_below_old_sentinel():
     q = torch.full((1, 16, HEAD_DIM), -1.0, dtype=torch.bfloat16, device="cuda")
     k_code = torch.tensor(1.0, dtype=torch.float8_e4m3fn).view(torch.uint8).item()
     v_code = torch.tensor(2.0, dtype=torch.float8_e4m3fn).view(torch.uint8).item()
-    k_bytes = torch.full((page_size, 1, HEAD_DIM), k_code, dtype=torch.uint8, device="cuda")
-    v_bytes = torch.full((page_size, 1, HEAD_DIM), v_code, dtype=torch.uint8, device="cuda")
+    k_bytes = torch.full(
+        (page_size, 1, HEAD_DIM), k_code, dtype=torch.uint8, device="cuda"
+    )
+    v_bytes = torch.full(
+        (page_size, 1, HEAD_DIM), v_code, dtype=torch.uint8, device="cuda"
+    )
     scales = torch.full((page_size, 1, 4), 1.0, dtype=torch.float32, device="cuda")
     scales[:, :, :2] = 2.0**60  # q @ k = -256 * 2**60 = -2**68
     k, v, row_scales = _assemble_row_cache(k_bytes, v_bytes, scales, "NHD", page_size)
@@ -1339,3 +1359,223 @@ def test_row_scaled_all_valid_logits_below_old_sentinel():
         q, cache, row_scales, (table, token_to_req, indices), sm_scale=2.0**4
     )
     torch.testing.assert_close(out, torch.full_like(out, 2.0), rtol=1e-2, atol=1e-2)
+
+
+@requires_sm8x
+def test_row_scale_decode_propagates_nan():
+    """A NaN row scale must propagate NaN through make_row_scale rather than clamping to 128.0."""
+    mod = _decode_module()
+    codes = torch.tensor(
+        [0x38383838], dtype=torch.int32, device="cuda"
+    )  # four 1.0 codes
+    scales = torch.tensor([0x7FC00000], dtype=torch.int32, device="cuda")  # qNaN
+    out = torch.empty((1, 2), dtype=torch.int32, device="cuda")
+    mod.decode(codes, scales, out)
+    got = out.view(torch.bfloat16)
+    assert torch.isnan(got).all(), f"expected NaN, got {got}"
+    # Empty launch (n == 0) must be a clean no-op.
+    mod.decode(codes[:0], scales[:0], out[:0])
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.uint8, torch.bfloat16])
+def test_split_merge_nvfp4_and_bf16_large_and_low_logits(monkeypatch, kv_dtype):
+    """Unequal-mass split merge at scaled log2 logit ~ 2**36 (including NVFP4 kOneWarp=true at
+    num_splits=2) and all-valid logits below -1e20 must match exact values."""
+    page_size = 64
+    num_blocks = 2
+    if kv_dtype == torch.uint8:
+        k_data = torch.full(
+            (num_blocks, page_size, 1, HEAD_DIM // 2),
+            0x22,
+            dtype=torch.uint8,
+            device="cuda",
+        )  # E2M1 1.0
+        v_data = torch.zeros_like(k_data)
+        v_data[1, :32] = 0x22  # V = 1.0 on split 1's 32 valid tokens
+        k_sf = torch.full(
+            (num_blocks, page_size, 1, HEAD_DIM // 16), 256.0, device="cuda"
+        ).to(torch.float8_e4m3fn)
+        v_sf = torch.full(
+            (num_blocks, page_size, 1, HEAD_DIM // 16), 1.0, device="cuda"
+        ).to(torch.float8_e4m3fn)
+        k_scale = 2.0**8
+        gate = torch.zeros((1, 16, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+        gate_scale = 0.5  # sigmoid(0) = 0.5
+        cache = ((k_data, v_data), (k_sf, v_sf), (k_scale, 1.0), None)
+        q_val = 2.0**4  # q @ k = 256 * 16 * 256 = 2**20; * 2**8 * 2**8 = 2**36
+    else:
+        k_data = torch.full(
+            (num_blocks, page_size, 1, HEAD_DIM),
+            2.0**20,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        v_data = torch.zeros_like(k_data)
+        v_data[1, :32] = 1.0
+        k_scale = 1.0
+        gate = None
+        gate_scale = 1.0
+        cache = ((k_data, v_data), (None, None), (1.0, 1.0), None)
+        q_val = 1.0
+    table = torch.arange(num_blocks, dtype=torch.int32, device="cuda").unsqueeze(0)
+    token_to_req = torch.zeros(1, dtype=torch.int32, device="cuda")
+    indices = torch.full((1, WIDTH + 1), -1, dtype=torch.int32, device="cuda")
+    indices[0, :64] = torch.arange(64, dtype=torch.int32, device="cuda")
+    indices[0, 64:96] = torch.arange(64, 96, dtype=torch.int32, device="cuda")
+    indices[0, -1] = 96
+    q = torch.full((1, 16, HEAD_DIM), q_val, dtype=torch.bfloat16, device="cuda")
+    monkeypatch.setattr(flashinfer.sparse, "_qsa_num_splits", lambda *args: 2)
+    sm_scale = (2.0**8) / math.log2(math.e)
+    out = _run(q, cache, (table, token_to_req, indices), gate, sm_scale=sm_scale)
+    expected = (1.0 / 3.0) * gate_scale
+    torch.testing.assert_close(
+        out, torch.full_like(out, expected), rtol=2e-2, atol=2e-2
+    )
+    # Low-logit case: all valid scaled logits << -1e20.
+    if kv_dtype == torch.uint8:
+        q_neg = torch.full(
+            (1, 16, HEAD_DIM), -(2.0**60), dtype=torch.bfloat16, device="cuda"
+        )
+        cache_low = ((k_data, v_data), (k_sf, v_sf), (2.0**8, 1.0), None)
+        sm_low = 2.0**4
+    else:
+        q_neg = torch.full((1, 16, HEAD_DIM), -1.0, dtype=torch.bfloat16, device="cuda")
+        k_data_low = torch.full(
+            (num_blocks, page_size, 1, HEAD_DIM),
+            2.0**60,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        cache_low = ((k_data_low, v_data), (None, None), (1.0, 1.0), None)
+        sm_low = 2.0**4
+    out_low = _run(
+        q_neg, cache_low, (table, token_to_req, indices), gate, sm_scale=sm_low
+    )
+    torch.testing.assert_close(
+        out_low, torch.full_like(out_low, expected), rtol=2e-2, atol=2e-2
+    )
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.uint8])
+def test_split_merge_large_v_scale_no_overflow(monkeypatch, kv_dtype):
+    """With large v_scale (2**118) and num_splits > 1, output_scale must be applied once after
+    split normalization so split-K does not overflow to +Inf."""
+    page_size = 64
+    num_blocks = 4
+    v_scale = 2.0**118
+    if kv_dtype == torch.float8_e4m3fn:
+        k_data = torch.full(
+            (num_blocks, page_size, 1, HEAD_DIM), 1.0, device="cuda"
+        ).to(torch.float8_e4m3fn)
+        v_data = k_data.clone()
+        cache = ((k_data, v_data), (None, None), (1.0, v_scale), None)
+    else:
+        k_data = torch.full(
+            (num_blocks, page_size, 1, HEAD_DIM // 2),
+            0x22,
+            dtype=torch.uint8,
+            device="cuda",
+        )
+        v_data = k_data.clone()
+        sf = torch.full(
+            (num_blocks, page_size, 1, HEAD_DIM // 16), 1.0, device="cuda"
+        ).to(torch.float8_e4m3fn)
+        cache = ((k_data, v_data), (sf, sf), (1.0, v_scale), None)
+    table = torch.arange(num_blocks, dtype=torch.int32, device="cuda").unsqueeze(0)
+    token_to_req = torch.zeros(1, dtype=torch.int32, device="cuda")
+    indices = torch.full((1, WIDTH + 1), -1, dtype=torch.int32, device="cuda")
+    n_valid = num_blocks * page_size
+    indices[0, :n_valid] = torch.arange(n_valid, dtype=torch.int32, device="cuda")
+    indices[0, -1] = n_valid
+    q = torch.full((1, 16, HEAD_DIM), 1.0, dtype=torch.bfloat16, device="cuda")
+    gate = torch.zeros((1, 16, HEAD_DIM), dtype=torch.bfloat16, device="cuda")
+    monkeypatch.setattr(flashinfer.sparse, "_qsa_num_splits", lambda *args: 1)
+    out1 = _run(q, cache, (table, token_to_req, indices), gate)
+    monkeypatch.setattr(flashinfer.sparse, "_qsa_num_splits", lambda *args: 4)
+    out4 = _run(q, cache, (table, token_to_req, indices), gate)
+    assert torch.isfinite(out1).all() and torch.isfinite(out4).all()
+    assert torch.equal(out4.view(torch.int16), out1.view(torch.int16))
+
+
+@requires_sm8x
+def test_row_scaled_non_pow2_masked_split0_and_sm_scale(monkeypatch):
+    """Non-power-of-two row scales truncate to BF16 precision, an all-masked split 0 merges
+    cleanly with a valid split 1, and random logits with non-default sm_scale match ref."""
+    # Non-power-of-two scale truncation check in decode fixture.
+    mod = _decode_module()
+    codes = torch.tensor([0x38383838], dtype=torch.int32, device="cuda")
+    s_val = torch.tensor([1.0 + 2.0**-7 + 2.0**-8], dtype=torch.float32, device="cuda")
+    out = torch.empty((1, 2), dtype=torch.int32, device="cuda")
+    mod.decode(codes, s_val.view(torch.int32), out)
+    # splat_bf16 truncates the lower 16 mantissa bits of the FP32 scale.
+    expected_bf16_bits = (s_val.view(torch.int32) >> 16).to(torch.int16).item()
+    assert torch.equal(
+        out.view(torch.int16),
+        torch.full((1, 4), expected_bf16_bits, dtype=torch.int16, device="cuda"),
+    )
+    # All-masked split 0, valid split 1.
+    q, cache, row_scales, selection = _row_inputs(1, 24, 2, "NHD", 7)
+    table, token_to_req, indices = selection
+    masked_idx = torch.full_like(indices, -1)
+    masked_idx[0, 64:80] = torch.arange(64, 80, dtype=torch.int32, device="cuda")
+    masked_idx[0, -1] = 80
+    monkeypatch.setattr(flashinfer.sparse, "_qsa_num_splits", lambda *args: 2)
+    out_m = _run_row_scaled(
+        q, cache, row_scales, (table, token_to_req, masked_idx), sm_scale=0.1
+    )
+    monkeypatch.setattr(flashinfer.sparse, "_qsa_num_splits", lambda *args: 1)
+    ref_m = _run_row_scaled(
+        q, cache, row_scales, (table, token_to_req, masked_idx), sm_scale=0.1
+    )
+    assert out_m.isfinite().all()
+    torch.testing.assert_close(out_m, ref_m, rtol=1e-2, atol=1e-2)
+    # Non-default sm_scale with random logits matches reference.
+    out_s = _run_row_scaled(q, cache, row_scales, selection, sm_scale=0.125)
+    ref_s = _reference(
+        q, cache, selection, None, 1, torch.float8_e4m3fn, sm_scale=0.125
+    )[0]
+    torch.testing.assert_close(out_s.float(), ref_s.float(), rtol=2e-2, atol=2e-2)
+
+
+def test_k_scale_consistency_and_fi_trace_schemas():
+    """sm_scale=None and explicit 1/sqrt(256) enforce identical k_scale bounds, bool is rejected,
+    and plain FP8 vs row-scaled FP8 expose distinct, self-consistent fi_trace schemas."""
+    q, cache, row_scales, selection = _row_inputs(4, 24, 2, "NHD", 0)
+    (k, v), _, _, _ = cache
+    table, token_to_req, indices = selection
+    gate = torch.zeros_like(q)
+    base = dict(
+        q=q,
+        k_cache=k,
+        v_cache=v,
+        logical_indices=indices,
+        block_table=table,
+        token_to_req=token_to_req,
+        use_prefill_config=False,
+        v_scale=1.0,
+        output_gate=gate,
+        backend="default",
+    )
+    for bad_k in (float("nan"), float("inf"), 1e38, 1e-50, True):
+        for sm in (None, 1.0 / math.sqrt(HEAD_DIM)):
+            with pytest.raises(ValueError):
+                qsa_sparse_paged_attention(**base, k_scale=bad_k, sm_scale=sm)
+    # k_scale == 0.0 is consistent between sm_scale=None and explicit 1/sqrt(256).
+    out_none = qsa_sparse_paged_attention(**base, k_scale=0.0, sm_scale=None)
+    out_exp = qsa_sparse_paged_attention(
+        **base, k_scale=0.0, sm_scale=1.0 / math.sqrt(HEAD_DIM)
+    )
+    assert torch.equal(out_none.view(torch.int16), out_exp.view(torch.int16))
+    # fi_trace schemas for plain FP8 and row-scaled FP8 are distinct and valid.
+    plain_schema = qsa_sparse_paged_attention.fi_trace(**base, k_scale=1.0)
+    row_schema = qsa_sparse_paged_attention.fi_trace(
+        **{**base, "output_gate": None, "kv_row_scales": row_scales}, k_scale=1.0
+    )
+    assert plain_schema["name"] != row_schema["name"]
+    for schema in (plain_schema, row_schema):
+        axes = set(schema["axes"].keys())
+        for spec in (*schema["inputs"].values(), *schema["outputs"].values()):
+            assert spec["dtype"] != "unknown"
+            if spec["shape"] is not None:
+                for dim in spec["shape"]:
+                    assert dim in axes, f"undeclared axis {dim} in {schema['name']}"
