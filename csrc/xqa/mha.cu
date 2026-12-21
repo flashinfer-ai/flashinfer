@@ -2035,6 +2035,10 @@ CUBIN_EXPORT __global__
                                     smemKSfPart
 #endif
           );
+          if constexpr (!syncKTileEarly) {
+            // Finish every lane's matrix loads before the next prefetch reuses this K buffer.
+            __syncwarp();
+          }
           idxCurrSMemKBuf++;
         }
         return acc;
@@ -2141,6 +2145,9 @@ CUBIN_EXPORT __global__
       smem.warpRowSum[warpIdx.y][warpIdx.x].storeFromReg<false>(warp, regRowSum);
       unused(xBar.produced.arrive());
     }
+    // Retire the last K prefetch and publish its completion to the output warps.
+    ldgsts::waitGroup<0>();
+    asm volatile("barrier.arrive 1, %0;" : : "n"(ctaSize) : "memory");
   } else {
     assert(warpIdx.z == 1);
 #if CTA_ROW_MAX_BACKWARD_METHOD == 3
@@ -2570,6 +2577,9 @@ CUBIN_EXPORT __global__
             }
             if (grpLoadV) {
               unused(pWarpGrpBar->arrive());
+            } else if constexpr (!syncVTileEarly) {
+              // Warp-private V buffers have no group barrier protecting the next refill.
+              __syncwarp();
             }
             idxCurrSMemVBuf++;
           }
@@ -2583,6 +2593,15 @@ CUBIN_EXPORT __global__
       }  // xIter
       flip(xBarProducedParityNext);
     }  // seqIter
+    // Retire the lookahead tile before reusing shared memory for the output.
+    if constexpr (grpLoadV) {
+      syncVTileLoad(idxCurrSMemVBuf, vBarParity, false);
+    } else {
+      ldgsts::waitGroup<0>();
+    }
+
+    // The output and multi-block merge buffers can alias the K and V tiles.
+    asm volatile("barrier.sync 1, %0;" : : "n"(ctaSize) : "memory");
 
     auto const fullRescaleMask = UniformRescaleMask::filled(~0U);
 
@@ -2818,6 +2837,8 @@ CUBIN_EXPORT __global__
           ThrdRegRowMax partialMergedRowSum{};
           for (uint32_t n = warpGrpIdx; n < nbSubSeqPerSeq; n += gemm1NbWarpGrps) {
             if (n + gemm1NbWarpGrps < nbSubSeqPerSeq) {
+              // On reuse, all lanes must finish reading the previous tile and row statistics.
+              if (n != warpGrpIdx) __syncwarp();
               loadBufAsync(n + gemm1NbWarpGrps, hs);
             }
             ldgsts::commitGroup();
