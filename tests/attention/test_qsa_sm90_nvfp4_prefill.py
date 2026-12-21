@@ -14,11 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import importlib.util
 import math
+import shutil
+import warnings
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
+from packaging.version import Version
 from torch.utils.cpp_extension import load_inline
 
 import flashinfer
@@ -188,7 +193,7 @@ def _run_pair(
     return got, ref
 
 
-def _used_sm90_fast_path(fn) -> bool:
+def _sm90_kernel_names(fn) -> list[str]:
     fn()
     torch.cuda.synchronize()
     with torch.profiler.profile(
@@ -196,11 +201,16 @@ def _used_sm90_fast_path(fn) -> bool:
     ) as prof:
         fn()
         torch.cuda.synchronize()
-    return any(
-        "qsa_sparse_paged_sm90" in e.key
+    return [
+        e.key
         for e in prof.events()
         if getattr(e, "device_type", None) == torch.profiler.DeviceType.CUDA
-    )
+        and "qsa_sparse_paged_sm90" in e.key
+    ]
+
+
+def _used_sm90_fast_path(fn) -> bool:
+    return bool(_sm90_kernel_names(fn))
 
 
 def _assert_close_to_generic(got: torch.Tensor, ref: torch.Tensor) -> None:
@@ -653,35 +663,441 @@ def test_large_pool_prefix_sharing_and_invalid_mappings(monkeypatch):
     )
 
 
-def test_causal_prefix_false_positive_and_extreme_q_guard(monkeypatch):
-    """Verify: (a) single-index mutation inside a causal prefix rejects the prefix
-    fast path on-device; (b) |q| > 2^16 triggers the Q-rebias overflow guard."""
-    rows, ps, width = 512, 2112, 2051
-    nb = 20
-    k_c, v_c, k_sf, v_sf, ks, vs = _make_nvfp4_cache(nb, ps, 2, "NHD_INTERLEAVED", 5001)
+def test_paired_prefix_false_positive_guard(monkeypatch):
+    """Verify paired-prefix dispatch actually runs and rejects a single-index
+    mutation inside a causal prefix on-device via identity_prefixes."""
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    nh = 4
+    ps = 2112
+    width = 2051
+    rows = max(128, ((2 * sms + nh - 1) // nh) * 8)
+    assert rows <= ps and rows % 8 == 0
+    nb = 4
+    k_c, v_c, k_sf, v_sf, ks, vs = _make_nvfp4_cache(
+        nb, ps, nh, "NHD_INTERLEAVED", 5001
+    )
     g = torch.Generator(device="cuda").manual_seed(5002)
     q = torch.randn(
-        rows, 16, HEAD_DIM, dtype=torch.bfloat16, device="cuda", generator=g
+        rows, 8 * nh, HEAD_DIM, dtype=torch.bfloat16, device="cuda", generator=g
     )
-    # Half rows have |q| > 2^16 to stress both guarded and unguarded warp paths
-    q[:256] = (q[:256].float() * 1e5).clamp(-1e20, 1e20).to(torch.bfloat16)
     gate = torch.randn_like(q)
-    table = torch.tensor(
-        [[2, 5, 8, 11, 14, 17, 1, 4]], dtype=torch.int32, device="cuda"
-    )
+    # 1 page of 2112 tokens <= 2 * width (4102) with tiles >= 2 * sms selects
+    # attend<2, 4, Packing::Plain, true, true> (the paired-prefix kernel).
+    table = torch.tensor([[2]], dtype=torch.int32, device="cuda")
     t2r = torch.zeros(rows, dtype=torch.int32, device="cuda")
 
-    indices = torch.full((rows, width + 1), -1, dtype=torch.int32, device="cuda")
+    clean_indices = torch.full((rows, width + 1), -1, dtype=torch.int32, device="cuda")
     cols = torch.arange(width, dtype=torch.int32, device="cuda")[None, :]
     counts = torch.arange(1, rows + 1, dtype=torch.int32, device="cuda")
-    indices[:, :width] = torch.where(cols < counts[:, None], cols, -1)
-    indices[:, -1] = counts
-    indices[127, 63] = 200  # corrupt one entry inside a paired prefix group
+    clean_indices[:, :width] = torch.where(cols < counts[:, None], cols, -1)
+    clean_indices[:, -1] = counts
+
+    mutated_indices = clean_indices.clone()
+    mutated_indices[127, 63] = (
+        200  # corrupt one entry inside CTA tile 15 (rows 120..127)
+    )
+    # Bias row 127's query toward token 200 so a missed prefix check visibly fails.
+    q[127] = torch.full_like(q[127], 0.5)
+
+    monkeypatch.delenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", raising=False)
+    knames = _sm90_kernel_names(
+        lambda: qsa_sparse_paged_attention(
+            q,
+            k_c,
+            v_c,
+            mutated_indices,
+            table,
+            t2r,
+            True,
+            None,
+            ks,
+            vs,
+            output_gate=gate,
+            k_sf=k_sf,
+            v_sf=v_sf,
+            backend="default",
+        )
+    )
+    assert any("attend<2, 4," in k and "true, true>" in k for k in knames), (
+        f"Expected paired-prefix attend<2, 4, ..., true, true>, got: {knames}"
+    )
+
+    got_mut, ref_mut = _run_pair(
+        monkeypatch, q, k_c, v_c, k_sf, v_sf, mutated_indices, table, t2r, gate, ks, vs
+    )
+    got_clean, ref_clean = _run_pair(
+        monkeypatch, q, k_c, v_c, k_sf, v_sf, clean_indices, table, t2r, gate, ks, vs
+    )
+    _assert_close_to_generic(got_mut, ref_mut)
+    _assert_close_to_generic(got_clean, ref_clean)
+    # Ensure the single-index mutation genuinely affects row 127's output.
+    assert (ref_mut[127] - ref_clean[127]).abs().max().item() > 1e-2
+    torch.testing.assert_close(got_mut[127], ref_mut[127], rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("expected_packing", ["K", "KV"])
+def test_packed_k_q_rebias_guard(monkeypatch, expected_packing):
+    """Verify packed-K dispatch (Packing::K and Packing::KV) actually runs and
+    triggers the Q-rebias guard for |q| >= 2^16 and subnormal BF16 values."""
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    nh = 2
+    min_rows = max(512, (((3 * sms // 4) + nh - 1) // nh) * 8)
+    if expected_packing == "KV":
+        # pages=40 > 32, entries=40 <= 8*width -> Packing::KV (enum value 3)
+        rows, ps, width, reqs, pages, nb = min_rows, 64, 512, 1, 40, 44
+        packing_enum = "(flashinfer::qsa_sparse_paged_sm90::Packing)3"
+    else:
+        # pages=40 > 32, entries=2400 > 8*width (2048) -> Packing::K (enum value 1)
+        rows, ps, width, reqs, pages, nb = max(min_rows, 640), 16, 256, 60, 40, 2404
+        packing_enum = "(flashinfer::qsa_sparse_paged_sm90::Packing)1"
+
+    k_c, v_c, k_sf, v_sf, _, vs = _make_nvfp4_cache(
+        nb, ps, nh, "NHD_INTERLEAVED", 5101 if expected_packing == "KV" else 5102
+    )
+    # Use a small k_scale so |q| ~ 1e5 produces finite softmax scores on the generic path,
+    # while an unguarded q * 2^112 in BF16 would overflow to inf/NaN.
+    ks = 1e-6
+    g = torch.Generator(device="cuda").manual_seed(5103)
+    q = torch.randn(
+        rows, 8 * nh, HEAD_DIM, dtype=torch.bfloat16, device="cuda", generator=g
+    )
+    # Mix three row regimes: large |q| >= 2^16 (overflow guard), subnormal BF16
+    # (subnormal guard), and ordinary |q| < 2^16 (ScaledQ=true fast path).
+    n_large = rows // 3
+    n_sub = rows // 6
+    q[:n_large] = (q[:n_large].float() * 1e5).clamp(-1e6, 1e6).to(torch.bfloat16)
+    q[n_large : n_large + n_sub] = torch.tensor(
+        2.0**-130, dtype=torch.bfloat16, device="cuda"
+    )
+    gate = torch.randn_like(q)
+    table = (
+        torch.randperm(nb, device="cuda", generator=g)[: reqs * pages]
+        .view(reqs, pages)
+        .int()
+    )
+    t2r = torch.randint(0, reqs, (rows,), dtype=torch.int32, device="cuda", generator=g)
+    indices = torch.randint(
+        0, pages * ps, (rows, width + 1), dtype=torch.int32, device="cuda", generator=g
+    )
+    indices[:, -1] = width
+
+    monkeypatch.delenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", raising=False)
+    knames = _sm90_kernel_names(
+        lambda: qsa_sparse_paged_attention(
+            q,
+            k_c,
+            v_c,
+            indices,
+            table,
+            t2r,
+            True,
+            None,
+            ks,
+            vs,
+            output_gate=gate,
+            k_sf=k_sf,
+            v_sf=v_sf,
+            backend="default",
+        )
+    )
+    assert any("expand<1, true," in k for k in knames), (
+        f"Expected packed-K expand<1, true, ...>, got: {knames}"
+    )
+    assert any("attend<1, 8," in k and packing_enum in k for k in knames), (
+        f"Expected attend<1, 8, {packing_enum}, ...>, got: {knames}"
+    )
 
     got, ref = _run_pair(
         monkeypatch, q, k_c, v_c, k_sf, v_sf, indices, table, t2r, gate, ks, vs
     )
+    assert torch.isfinite(ref).all()
     _assert_close_to_generic(got, ref)
+
+
+def test_scale_conversion_order_extreme_scales(monkeypatch):
+    """Verify k_scale=1e39 applies log2(e)/sqrt(256) in FP64 before narrowing to
+    FP32 (matching generic finite single-token softmax), and out-of-FP32 scales
+    cleanly decline to generic."""
+    rows, ps, width, nb, nh = 256, 64, 512, 16, 2
+    q = torch.zeros(rows, 8 * nh, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    q[:, :, 0] = 1.0
+    gate = torch.zeros_like(q)
+    buf = torch.zeros(nb, 2, ps, nh, 144, dtype=torch.uint8, device="cuda")
+    k_c, v_c = buf[:, 0, ..., :128], buf[:, 1, ..., :128]
+    k_sf = buf[:, 0, ..., 128:].view(torch.float8_e4m3fn)
+    v_sf = buf[:, 1, ..., 128:].view(torch.float8_e4m3fn)
+    k_c[..., 0] = 0x02  # dim 0 = 1.0, dim 1 = 0.0 -> Q.K = 1.0
+    v_c[..., :] = 0x44  # all dims = 2.0
+    k_sf.fill_(1.0)
+    v_sf.fill_(1.0)
+    table = torch.arange(8, dtype=torch.int32, device="cuda").view(2, 4)
+    t2r = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    indices = torch.full((rows, width + 1), -1, dtype=torch.int32, device="cuda")
+    indices[:, 0] = 0
+    indices[:, -1] = 1
+
+    # k_scale=1e39 overflows FP32 directly, but 1e39 * log2(e)/16 ~= 9.016844e37 is finite.
+    monkeypatch.delenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", raising=False)
+    assert _used_sm90_fast_path(
+        lambda: qsa_sparse_paged_attention(
+            q,
+            k_c,
+            v_c,
+            indices,
+            table,
+            t2r,
+            True,
+            None,
+            1e39,
+            1.0,
+            output_gate=gate,
+            k_sf=k_sf,
+            v_sf=v_sf,
+            backend="default",
+        )
+    )
+    got, ref = _run_pair(
+        monkeypatch, q, k_c, v_c, k_sf, v_sf, indices, table, t2r, gate, 1e39, 1.0
+    )
+    assert torch.isfinite(ref).all()
+    _assert_close_to_generic(got, ref)
+    # V=2.0, sigmoid(0)=0.5 -> output should be 1.0 everywhere.
+    torch.testing.assert_close(got, torch.ones_like(got), rtol=1e-2, atol=1e-2)
+
+    # Scales that still overflow FP32 after conversion must decline cleanly.
+    for ks_bad, vs_bad in ((1e40, 1.0), (1.0, 1e39)):
+        assert not _used_sm90_fast_path(
+            lambda ks_b=ks_bad, vs_b=vs_bad: qsa_sparse_paged_attention(
+                q,
+                k_c,
+                v_c,
+                indices,
+                table,
+                t2r,
+                True,
+                None,
+                ks_b,
+                vs_b,
+                output_gate=gate,
+                k_sf=k_sf,
+                v_sf=v_sf,
+                backend="default",
+            )
+        )
+
+
+def test_aot_registration_and_no_jit_fallback(monkeypatch, tmp_path):
+    """Verify: (a) AOT registers gen_qsa_sparse_paged_sm90_nvfp4_module iff sm90;
+    (b) FLASHINFER_DISABLE_JIT=1 with only the generic AOT artifact falls back to
+    generic cleanly; (c) post-launch try_run errors are not silently caught."""
+    import flashinfer.sparse as fi_sparse
+    from flashinfer import aot
+    from flashinfer.jit import comm as jit_comm
+    from flashinfer.jit import env as jit_env
+    from flashinfer.jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
+
+    # (a) AOT registration check across SM targets (stubbed generators, fast).
+    with monkeypatch.context() as mp:
+        for mod in (aot, jit_comm):
+            for attr in dir(mod):
+                if (
+                    attr.startswith("gen_")
+                    and "_module" in attr
+                    and attr != "gen_all_modules"
+                ):
+                    spec = SimpleNamespace(name=attr)
+                    result = [spec] if attr.endswith("_modules") else spec
+                    mp.setattr(
+                        mod, attr, lambda *args, _result=result, **kwargs: _result
+                    )
+        mp.setattr(aot, "_gen_blackwell_bf16_bmm_aot_specs", lambda caps: [])
+        mp.setattr(aot, "get_cuda_version", lambda: Version("13.0"))
+
+        def _registered(caps):
+            return {
+                s.name
+                for s in aot.gen_all_modules(
+                    [],
+                    [],
+                    [],
+                    [],
+                    [False],
+                    [],
+                    caps,
+                    False,
+                    False,
+                    False,
+                    False,
+                    False,
+                    False,
+                    False,
+                )
+            }
+
+        assert "gen_qsa_sparse_paged_sm90_nvfp4_module" in _registered({"sm90": True})
+        for other in ("sm80", "sm100", "sm110", "sm120"):
+            assert "gen_qsa_sparse_paged_sm90_nvfp4_module" not in _registered(
+                {other: True}
+            )
+
+    # (b) No-JIT fallback with ONLY generic AOT artifact present.
+    spec_generic = gen_qsa_sparse_paged_module()
+    spec_generic.build_and_load()
+    aot_dir = tmp_path / "aot"
+    generic_dir = aot_dir / "qsa_sparse_paged_attention"
+    generic_dir.mkdir(parents=True)
+    shutil.copy2(
+        spec_generic.jit_library_path, generic_dir / "qsa_sparse_paged_attention.so"
+    )
+
+    rows, ps, width, nb, nh = 256, 64, 512, 16, 2
+    k_c, v_c, k_sf, v_sf, ks, vs = _make_nvfp4_cache(
+        nb, ps, nh, "NHD_INTERLEAVED", 5201
+    )
+    g = torch.Generator(device="cuda").manual_seed(5202)
+    q = torch.randn(
+        rows, 8 * nh, HEAD_DIM, dtype=torch.bfloat16, device="cuda", generator=g
+    )
+    gate = torch.randn_like(q)
+    table = torch.arange(8, dtype=torch.int32, device="cuda").view(2, 4)
+    t2r = torch.randint(0, 2, (rows,), dtype=torch.int32, device="cuda", generator=g)
+    indices = torch.randint(
+        0, 4 * ps, (rows, width + 1), dtype=torch.int32, device="cuda", generator=g
+    )
+    indices[:, -1] = width
+
+    _, ref_generic = _run_pair(
+        monkeypatch, q, k_c, v_c, k_sf, v_sf, indices, table, t2r, gate, ks, vs
+    )
+
+    try:
+        fi_sparse.get_qsa_sparse_paged_module.cache_clear()
+        fi_sparse.get_qsa_sparse_paged_sm90_nvfp4_module.cache_clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(jit_env, "FLASHINFER_AOT_DIR", aot_dir)
+            mp.setattr(jit_env, "FLASHINFER_AOT_PROVIDERS", ())
+            mp.setenv("FLASHINFER_DISABLE_JIT", "1")
+            mp.delenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", raising=False)
+            out_no_jit = qsa_sparse_paged_attention(
+                q,
+                k_c,
+                v_c,
+                indices,
+                table,
+                t2r,
+                True,
+                None,
+                ks,
+                vs,
+                output_gate=gate,
+                k_sf=k_sf,
+                v_sf=v_sf,
+                backend="default",
+            )
+            torch.testing.assert_close(out_no_jit, ref_generic, rtol=0, atol=0)
+    finally:
+        fi_sparse.get_qsa_sparse_paged_module.cache_clear()
+        fi_sparse.get_qsa_sparse_paged_sm90_nvfp4_module.cache_clear()
+
+    # (c) Post-launch try_run error must NOT be silently caught as a fallback.
+    class _FailingSm90Module:
+        def try_run(self, *args, **kwargs):
+            raise RuntimeError("simulated post-launch CUDA error")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            fi_sparse,
+            "get_qsa_sparse_paged_sm90_nvfp4_module",
+            lambda: _FailingSm90Module(),
+        )
+        mp.delenv("FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL", raising=False)
+        with pytest.raises(RuntimeError, match="simulated post-launch CUDA error"):
+            qsa_sparse_paged_attention(
+                q,
+                k_c,
+                v_c,
+                indices,
+                table,
+                t2r,
+                True,
+                None,
+                ks,
+                vs,
+                output_gate=gate,
+                k_sf=k_sf,
+                v_sf=v_sf,
+                backend="default",
+            )
+
+
+def test_benchmark_cupti_fallback_reporting(monkeypatch):
+    """Verify the benchmark does not label fallback CUDA-event timings as CUPTI."""
+    bench_path = (
+        Path(flashinfer.__file__).resolve().parent.parent
+        / "benchmarks"
+        / "bench_qsa_sparse_paged_attention.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_bench_qsa_sparse_paged_attention", bench_path
+    )
+    assert spec is not None and spec.loader is not None
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+
+    tiny_cfg = {
+        "id": "tiny_test",
+        "rows": 256,
+        "qo": 16,
+        "kv": 2,
+        "ps": 64,
+        "seq": 256,
+        "reqs": 2,
+        "pattern": "random",
+        "overlap": 0.0,
+        "pool_blocks": None,
+        "layout": "NHD_INTERLEAVED",
+        "prefill": True,
+    }
+
+    # Case 1: CUPTI unavailable -> cupti_gpu_ms is None, cupti_samples == 0,
+    # and run_benchmark reports use_cupti=False.
+    with monkeypatch.context() as mp:
+        mp.setattr(bench, "_cupti_available", lambda: False)
+        mp.setattr(bench, "DEFAULT_CASES", [tiny_cfg])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            summary = bench.run_benchmark(
+                warmup_ms=1, measure_ms=5, disable_fast_path=False, use_cupti=True
+            )
+        assert summary["use_cupti"] is False
+        rec = summary["cases"][0]
+        assert rec["cupti_gpu_ms"] is None
+        assert rec["cupti_samples"] == 0
+        assert rec["event_samples"] > 0
+
+    # Case 2: bench_gpu_time falls back with warning -> still None and 0.
+    def _fake_bench_gpu_time(fn, *, enable_cupti=False, **kwargs):
+        if enable_cupti:
+            warnings.warn(
+                "CUPTI is not installed. Falling back to CUDA events for benchmarking.",
+                category=UserWarning,
+                stacklevel=2,
+            )
+        return [0.123]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bench, "_cupti_available", lambda: True)
+        mp.setattr(bench, "bench_gpu_time", _fake_bench_gpu_time)
+        mp.setattr(bench, "DEFAULT_CASES", [tiny_cfg])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            summary = bench.run_benchmark(
+                warmup_ms=1, measure_ms=5, disable_fast_path=False, use_cupti=True
+            )
+        assert summary["use_cupti"] is False
+        rec = summary["cases"][0]
+        assert rec["cupti_gpu_ms"] is None
+        assert rec["cupti_samples"] == 0
 
 
 def test_cuda_graph_replay_mutated_inputs_and_kv(monkeypatch):

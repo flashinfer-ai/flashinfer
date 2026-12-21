@@ -47,6 +47,16 @@ bool QsaSparsePagedSm90Nvfp4TryRun(TensorView q, TensorView k_data, TensorView v
   if (!std::isfinite(k_scale) || !std::isfinite(v_scale) || k_scale <= 0.0 || v_scale <= 0.0) {
     return false;
   }
+  // Apply the softmax scale factor (log2(e) / sqrt(256)) in FP64 before narrowing
+  // to FP32 so large finite k_scale matches the generic path, and decline scales
+  // that overflow or underflow outside finite positive FP32.
+  constexpr double kLog2eOverSqrtHeadDim = 1.44269504088896340736 / 16.0;
+  const float score_scale = static_cast<float>(k_scale * kLog2eOverSqrtHeadDim);
+  const float output_scale = static_cast<float>(v_scale);
+  if (!std::isfinite(score_scale) || !std::isfinite(output_scale) || score_scale <= 0.0f ||
+      output_scale <= 0.0f) {
+    return false;
+  }
 
   // Bound transient scratch to at most 1 KiB per active token-head (<= 160 MiB
   // before 12-bit compaction and single-head L2 staging).
@@ -122,8 +132,8 @@ bool QsaSparsePagedSm90Nvfp4TryRun(TensorView q, TensorView k_data, TensorView v
       static_cast<int>(indices.size(1) - 1),
       static_cast<int>(num_requests),
       static_cast<int>(table_width),
-      static_cast<float>(k_scale),
-      static_cast<float>(v_scale),
+      score_scale,
+      output_scale,
       0,
       0,
       logical ? static_cast<int>(nb) : 0,

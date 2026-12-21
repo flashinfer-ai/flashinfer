@@ -46,7 +46,7 @@ struct Args {
   long long ds[3], ss[3];
   const int *indices, *table, *req;
   int rows, heads, blocks, page, width, requests, pages;
-  float kscale, vscale;
+  float score_scale, vscale;
   unsigned page_mul, page_shift;
   // blocks counts workspace slots. A nonzero pool selects table-order
   // expansion and bounds the source physical block IDs independently.
@@ -416,8 +416,7 @@ D uint2 update(const Args& a, float* out, float& mx, float& sum, float* s, u32 m
 // because mx starts finite, even in an all-masked row.
 #pragma unroll
   for (int j = 0; j < 4; ++j)
-    s[j] = (mask & (1u << (8 * (j / 2) + j % 2))) ? s[j] * (0.09016844005556f * a.kscale)
-                                                  : -CUDART_INF_F;
+    s[j] = (mask & (1u << (8 * (j / 2) + j % 2))) ? s[j] * a.score_scale : -CUDART_INF_F;
   float m = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3]));
   float rescale = 1.f;
   // Avoid rescaling 64 registers on every new maximum. Let the common

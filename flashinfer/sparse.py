@@ -34,6 +34,7 @@ from .trace.templates.attention import (
 from .trace.templates.qsa import qsa_sparse_paged_attention_trace
 from .decode import get_batch_decode_module
 from .prefill import _compute_page_mask_indptr, get_batch_prefill_module
+from .jit.core import MissingJITCacheError, _HeterogeneousAOTModule
 from .jit.qsa_sparse_paged import (
     gen_qsa_sparse_paged_module,
     gen_qsa_sparse_paged_sm90_nvfp4_module,
@@ -2644,7 +2645,14 @@ def _qsa_sparse_paged_attention_default(
             float(v_scale),
         )
     ):
-        if get_qsa_sparse_paged_sm90_nvfp4_module().try_run(
+        try:
+            sm90_module = get_qsa_sparse_paged_sm90_nvfp4_module()
+            if isinstance(sm90_module, _HeterogeneousAOTModule):
+                with torch.cuda.device(device):
+                    sm90_module = sm90_module._resolve_for_current_device()
+        except MissingJITCacheError:
+            sm90_module = None
+        if sm90_module is not None and sm90_module.try_run(
             q,
             k_cache,
             v_cache,

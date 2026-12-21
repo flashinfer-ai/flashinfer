@@ -26,6 +26,7 @@ import gc
 import json
 import math
 import os
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,16 @@ from flashinfer.testing.utils import bench_gpu_time
 
 HEAD_DIM = 256
 WIDTH = 2051
+
+
+def _cupti_available() -> bool:
+    try:
+        from importlib.metadata import version as importlib_metadata_version
+        from cupti import cupti  # noqa: F401
+
+        return int(importlib_metadata_version("cupti-python").split(".")[0]) >= 13
+    except Exception:
+        return False
 
 
 def _make_nvfp4_cache(
@@ -482,16 +493,24 @@ def _run_one_case(
 
     cupti_med_ms: float | None = None
     cupti_samples = 0
-    if use_cupti:
-        cupti_times_ms = bench_gpu_time(
-            fn,
-            dry_run_time_ms=warmup_ms,
-            repeat_time_ms=measure_ms,
-            cold_l2_cache=True,
-            enable_cupti=True,
+    if use_cupti and _cupti_available():
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cupti_times_ms = bench_gpu_time(
+                fn,
+                dry_run_time_ms=warmup_ms,
+                repeat_time_ms=measure_ms,
+                cold_l2_cache=True,
+                enable_cupti=True,
+            )
+        fell_back = any(
+            "falling back to cuda events" in str(w.message).lower() for w in caught
         )
-        cupti_med_ms = round(float(np.median(cupti_times_ms)), 4)
-        cupti_samples = len(cupti_times_ms)
+        for w in caught:
+            warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+        if not fell_back:
+            cupti_med_ms = round(float(np.median(cupti_times_ms)), 4)
+            cupti_samples = len(cupti_times_ms)
 
     return {
         "id": cfg["id"],
@@ -524,10 +543,18 @@ def run_benchmark(
     elif "FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL" in os.environ:
         del os.environ["FLASHINFER_DISABLE_QSA_SM90_NVFP4_PREFILL"]
 
+    cupti_enabled = use_cupti and _cupti_available()
+    if use_cupti and not cupti_enabled:
+        warnings.warn(
+            "cupti-python >= 13 is unavailable; omitting CUPTI measurements and "
+            "reporting only CUDA event timings.",
+            stacklevel=2,
+        )
+
     rows_out: list[dict[str, Any]] = []
     try:
         for idx, cfg in enumerate(DEFAULT_CASES):
-            rec = _run_one_case(idx, cfg, warmup_ms, measure_ms, use_cupti)
+            rec = _run_one_case(idx, cfg, warmup_ms, measure_ms, cupti_enabled)
             rows_out.append(rec)
             cupti_str = (
                 f"{rec['cupti_gpu_ms']:7.4f} ms"
@@ -553,7 +580,9 @@ def run_benchmark(
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
         "disable_fast_path": disable_fast_path,
-        "use_cupti": use_cupti,
+        "use_cupti": any(rec["cupti_samples"] > 0 for rec in rows_out)
+        if rows_out
+        else cupti_enabled,
         "cases": rows_out,
     }
 
