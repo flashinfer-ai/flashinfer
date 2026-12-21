@@ -265,6 +265,7 @@ def gen_w4a16_moe_sm80_module(
     act: Optional[int] = None,
     f16: Union[bool, str] = False,
     out: Optional[str] = None,
+    *,
     compact: bool = False,
 ) -> JitSpec:
     """SM80 W4A16 MoE kernels (BF16, or FP16 if ``f16``, or NVFP4 activations; ``f16="acc"``:

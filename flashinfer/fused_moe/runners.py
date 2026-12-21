@@ -9206,6 +9206,8 @@ class SM80Nvfp4Bf16Runner(MoERunner):
         from .w4a16_moe_sm80 import _w4a16_moe_sm80, _w4a16_moe_sm80_module
 
         _w4a16_moe_sm80_module()
+        if self.config.quant.weight is QuantFormat.MXFP4:
+            _w4a16_moe_sm80_module(compact=True)
         self._run: Callable[..., Any] = _w4a16_moe_sm80
         # The typed values TRT-LLM's parameter tensors cannot default to, as [1]
         act = self.config.activation
@@ -9270,15 +9272,13 @@ class SM80Nvfp4Bf16Runner(MoERunner):
         halves = gated and is_mxfp4
         bytes1 = _w4a16_sm80_geometry(inter * (1 + gated), hidden_size, gated)[3]
         bytes2 = _w4a16_sm80_geometry(hidden_size, inter, False)[3]
-        shapes1 = ((rows, bytes1),)
-        shapes2 = ((rows, bytes2),)
+        shapes1: tuple[tuple[int, int], ...] = ((rows, bytes1),)
+        shapes2: tuple[tuple[int, int], ...] = ((rows, bytes2),)
         if is_mxfp4:
             bytes1_c = _w4a16_sm80_geometry(
                 inter * (1 + gated), hidden_size, gated, compact=True
             )[3]
-            bytes2_c = _w4a16_sm80_geometry(
-                hidden_size, inter, False, compact=True
-            )[3]
+            bytes2_c = _w4a16_sm80_geometry(hidden_size, inter, False, compact=True)[3]
             shapes1 = ((rows, bytes1), (rows, bytes1_c))
             shapes2 = ((rows, bytes2), (rows, bytes2_c))
         expected = {

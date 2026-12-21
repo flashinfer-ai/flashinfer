@@ -3023,7 +3023,7 @@ W4A16_SM80_TACTICS = (
 
 
 def _w4a16_sm80_geometry(
-    n: int, k: int, gated: bool, compact: bool = False
+    n: int, k: int, gated: bool, *, compact: bool = False
 ) -> Tuple[int, int, bool, int]:
     """Packed columns, K steps of 128, whether the last is a tail tile, an expert's bytes.
     ``compact`` keeps one U5 scale byte per 32 weights (512 B per tile, 8704 / 4608 B)."""
@@ -3041,6 +3041,7 @@ def _sm80_pack_weights(
     scale: torch.Tensor,
     gated: bool,
     u5: bool = False,
+    *,
     compact: bool = False,
 ) -> torch.Tensor:
     """Packed NVFP4 [E, N, K / 2] (low nibble = even K; gated: up rows, then gate rows) and its
@@ -3203,7 +3204,7 @@ def prepare_sm80_nvfp4_weights(
 
 
 def _mxfp4_scales_to_u5(
-    w: torch.Tensor, scale: torch.Tensor, halves: int, compact: bool = False
+    w: torch.Tensor, scale: torch.Tensor, halves: int, *, compact: bool = False
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """U5 bytes [E, N, K / 16] (or [E, N, K / 32] if ``compact``) of MXFP4 ``w`` [E, N, K / 2]
     under E8M0 ``scale`` [E, N, K / 32], and the FP32 alphas [E, halves] that restore them: in

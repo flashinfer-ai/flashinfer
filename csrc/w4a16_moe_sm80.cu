@@ -57,7 +57,7 @@ constexpr int kSliceMinTiles = 16;  // gemm_fp4_sk_on: row tiles from which the 
 // partial sums a tile keeps in the grouped split (gemm_ow SK 2, 3): a CTA covers under 2 tiles'
 // share
 constexpr int kSkSlots = 3;
-constexpr int kWBytes = kTileN * kTileK / 2;   // 8192
+constexpr int kWBytes = kTileN * kTileK / 2;  // 8192
 #ifdef W4A16_SM80_COMPACT_SCALE
 constexpr bool kCompact = true;
 constexpr int kSBytes = kTileN * kTileK / 32;  // 512: one U5 scale byte per 32 weights
@@ -65,11 +65,11 @@ constexpr int kSBytes = kTileN * kTileK / 32;  // 512: one U5 scale byte per 32 
 constexpr bool kCompact = false;
 constexpr int kSBytes = kTileN * kTileK / 16;  // 1024
 #endif
-constexpr int kRec = kWBytes + kSBytes;        // 8704 or 9216
-constexpr int kHalfW = kWBytes / 2;            // 4096: k 0..63 of a tile, all warps
-constexpr int kTailRec = kHalfW + kSBytes;     // 4608 or 5120: a K tail of at most 64
-constexpr int kActPitch = 272;                 // 256 B row + 16 B against ldmatrix conflicts
-constexpr int kF8WBytes = kTileN * kTileK;     // 16384: a k-step's FP8 weights (F8)
+constexpr int kRec = kWBytes + kSBytes;     // 8704 or 9216
+constexpr int kHalfW = kWBytes / 2;         // 4096: k 0..63 of a tile, all warps
+constexpr int kTailRec = kHalfW + kSBytes;  // 4608 or 5120: a K tail of at most 64
+constexpr int kActPitch = 272;              // 256 B row + 16 B against ldmatrix conflicts
+constexpr int kF8WBytes = kTileN * kTileK;  // 16384: a k-step's FP8 weights (F8)
 // Smallest per-block shared memory limit of SM8x (sm_86, sm_89).
 constexpr int kSmemLimit = 99 * 1024;
 // The R < 64 prep zeroes kFinCnt counters (column chunks, H <= 2048) of the GEMM2's top-k sum.
@@ -878,6 +878,7 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
   constexpr int SC = 8 * NC / WC, WT = NW / WC, TW = R / WT, G = TW / 8;
   static_assert(!PT || (NC == 1 && SC < 4 && !G1E && !Q12F && !VS && (!FQ || !ACT)),
                 "PT: the kBase GEMM1 or GEMM2");
+  static_assert(!OW || !kCompact, "OW: not compact");
   static_assert(!OW || (ACT == 0 && NC == 1 && SC < 4 && !G1E && !Q12F && !VS && !FQ && !PT &&
                         (!kF16 || F8 == 3 || (F8 == 0 && !MX && !SH)) && !kExt),
                 "OW: the kBase GEMM2 on BF16 (FP16: F8 3, or NVFP4 unshuffled)");
@@ -1915,8 +1916,8 @@ __device__ __forceinline__ void gemm_body(GemmParamsT<FQ, OW, MX, F8> const& p) 
 #pragma unroll
           for (int s = 0; s < SC; ++s) {
             const uint32_t sw = kVS ? sc[s][kCompact ? (j2 >> 1) : j2] : sq[s];
-            const uint32_t s2 = kCompact ? ((j2 & 1) ? u5_odd(sw) : u5_even(sw))
-                                         : (h ? u5_odd(sw) : u5_even(sw));
+            const uint32_t s2 =
+                kCompact ? ((j2 & 1) ? u5_odd(sw) : u5_even(sw)) : (h ? u5_odd(sw) : u5_even(sw));
             uint32_t a[4];
             dq4(wq[s][h], s2, a);
 #pragma unroll
@@ -2320,9 +2321,10 @@ __global__ void __launch_bounds__(NW * 32) gemm(GemmParamsT<FQ> p) {
   gemm_body<R, WC, NW, ACT, STAGES, KT, NC, G1E, Q12F, VS, FQ, PT>(p);
 }
 
-// OW: the modules without epilogue extensions (no ACT) hold the dense GEMMs, gemm_fp4 (mm_fp4; a
-// 16-bit a is quantized in its prep) and gemm_fp8 (mm_fp8, bmm_fp8; F8 3: mm_fp16_fp8), prep_fp8.
-#if !defined(W4A16_SM80_ACT)
+// OW: the modules without epilogue extensions (no ACT) or compact scales hold the dense GEMMs,
+// gemm_fp4 (mm_fp4; a 16-bit a is quantized in its prep) and gemm_fp8 (mm_fp8, bmm_fp8; F8 3:
+// mm_fp16_fp8), prep_fp8.
+#if !defined(W4A16_SM80_ACT) && !defined(W4A16_SM80_COMPACT_SCALE)
 #define W4A16_SM80_OW
 // SK: split over K, gridDim.y splits, p.ws / p.cnt its partial sums and arrival counts; SK 2, 3:
 // the grouped split, mode 1, 2 (gemm_body)
@@ -3437,6 +3439,8 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
   TVM_FFI_ICHECK(x_fmt == 0 || ((x_fmt == 5 || (x_fmt == 6 && sf_swizzled)) && dq &&
                                 !slot_experts.has_value() && !x_ts.has_value()))
       << "x_fmt: 0, or with x 5 (MXFP4 for gemm_fp4) or 6 (NVFP4, 8x4 swizzled x_sf)";
+#else
+  TVM_FFI_ICHECK(x_fmt == 0) << "x_fmt != 0 takes a W4A16_SM80_ACT or W4A16_SM80_OW module";
 #endif
   if (dq) {
     TensorView xv = x.value(), sv = x_sf.value(), ov = x_out.value();
@@ -3689,8 +3693,10 @@ static void prep_host(TensorView topk_ids, TensorView meta, TensorView rowmap, T
     big(prepx_place<RT>, sm_p);
     if (!dq)
       prepx_count<<<nC, 1024, sm_e, st>>>(ids, M, e, ch, pc, d, al);
+#if defined(W4A16_SM80_ACT) || defined(W4A16_SM80_OW)
     else if (x_fmt)
       mx(true);
+#endif
     else if (d.ts)
       prepx_count<3><<<nC + dq_ctas, 1024, sm_q, st>>>(ids, M, e, ch, pc, d, al);
     else if (d.ids)

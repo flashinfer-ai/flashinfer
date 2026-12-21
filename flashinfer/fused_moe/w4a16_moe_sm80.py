@@ -50,6 +50,7 @@ def _w4a16_moe_sm80_module(
     disable_fp4_quant_fast_math=False,
     act=None,
     f16=False,
+    *,
     compact=False,
 ):
     return gen_w4a16_moe_sm80_module(
@@ -57,9 +58,7 @@ def _w4a16_moe_sm80_module(
     ).build_and_load()
 
 
-def _w4a16_sm80_compact_flag(
-    packed: torch.Tensor, n: int, k: int, gated: bool
-) -> bool:
+def _w4a16_sm80_compact_flag(packed: torch.Tensor, n: int, k: int, gated: bool) -> bool:
     """Whether ``packed`` holds compact (one U5 byte per 32 weights) or legacy SM80 tiles."""
     if packed.dim() != 2:
         raise ValueError(
@@ -276,7 +275,7 @@ def _w4a16_moe_sm80(
     act = rest[0].view(xrows, hidden) if dq else x
     f16 = xt == torch.float16
     module = _w4a16_moe_sm80_module(
-        nvfp4_4over6_config, disable_fp4_quant_fast_math, None, f16, c1
+        nvfp4_4over6_config, disable_fp4_quant_fast_math, None, f16, compact=c1
     )
     xa = None if ext is None else int(ext.act)  # the extension module's activation
     m1 = module
@@ -284,7 +283,7 @@ def _w4a16_moe_sm80(
         module
         if c2 == c1
         else _w4a16_moe_sm80_module(
-            nvfp4_4over6_config, disable_fp4_quant_fast_math, None, f16, c2
+            nvfp4_4over6_config, disable_fp4_quant_fast_math, None, f16, compact=c2
         )
     )
     e1 = e2 = _SM80_NO_EPILOGUE_EXT
@@ -292,14 +291,14 @@ def _w4a16_moe_sm80(
     if g1 is not None:
         m1, e1 = (
             _w4a16_moe_sm80_module(
-                nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, c1
+                nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, compact=c1
             ),
             g1,
         )
     if g2 is not None:
         m2, e2 = (
             _w4a16_moe_sm80_module(
-                nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, c2
+                nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, compact=c2
             ),
             g2,
         )
@@ -339,7 +338,7 @@ def _w4a16_moe_sm80(
     # MX inputs: the extension module's prep
     (
         _w4a16_moe_sm80_module(
-            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, c1
+            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, compact=c1
         )
         if xf
         else module
@@ -361,7 +360,7 @@ def _w4a16_moe_sm80(
     if ext is not None and ext.fq:  # GEMM2's MX or FP8 input, in place
         f4 = ext.fq == 4  # FP8 per row: rs2 alpha2 over the row's quant scale
         _w4a16_moe_sm80_module(
-            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, c1
+            nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, compact=c1
         ).row_mx(
             blocked, meta, row_tile, max_blocks, ext.fq, alpha2 if f4 else ext.fq_inv,
             rs2 if f4 else None,
@@ -372,7 +371,7 @@ def _w4a16_moe_sm80(
             module
             if fo is None
             else _w4a16_moe_sm80_module(
-                nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, c1
+                nvfp4_4over6_config, disable_fp4_quant_fast_math, xa, f16, compact=c1
             )
         )
         rq.row_quant(
@@ -554,7 +553,10 @@ def _sm80_moe(
     )
     compact = (
         (experts, _w4a16_sm80_geometry(rows1, hidden, gated, compact=True)[3]),
-        (experts, _w4a16_sm80_geometry(hidden, intermediate_size, False, compact=True)[3]),
+        (
+            experts,
+            _w4a16_sm80_geometry(hidden, intermediate_size, False, compact=True)[3],
+        ),
     )
     allowed_r1 = (legacy[0], compact[0]) if allow_compact else (legacy[0],)
     allowed_r2 = (legacy[1], compact[1]) if allow_compact else (legacy[1],)

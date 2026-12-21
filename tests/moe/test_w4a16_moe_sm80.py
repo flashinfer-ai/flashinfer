@@ -732,8 +732,18 @@ def _pack_mx_pair(w1, s1, w2, s2, act):
     return (r1_c, a1, r2_c, a2), (r1_l, a1, r2_l, a2)
 
 
-@pytest.mark.parametrize("gated", [True, False])
-@pytest.mark.parametrize("h,i", [(512, 256), (320, 192), (192, 64)])
+@pytest.mark.parametrize(
+    "gated,h,i",
+    [
+        (True, 512, 256),
+        (False, 512, 256),
+        (True, 320, 192),
+        (False, 320, 192),
+        (True, 192, 64),
+        (False, 192, 64),
+        (False, 192, 32),
+    ],
+)
 def test_mxfp4_compact_matches_legacy_bitwise(gated, h, i):
     """Compact MXFP4 packing (one U5 byte per 32 weights) saves 512 B/tile and is bit-identical
     to legacy packing across full K, K tail <= 64, gated/non-gated, and every tactic."""
@@ -821,8 +831,24 @@ def test_mxfp4_compact_matches_legacy_bitwise(gated, h, i):
     # MXFP8 activation path (extension module compiled with compact scales).
     codes, sf, _ = _mxfp8(x)
     x8 = codes.view(torch.float8_e4m3fn)
-    m_c = {"w1": w1, "w2": w2, "r1": r1_c, "r2": r2_c, "w1_g": a1, "w2_g": a2, "act": act}
-    m_l = {"w1": w1, "w2": w2, "r1": r1_l, "r2": r2_l, "w1_g": a1, "w2_g": a2, "act": act}
+    m_c = {
+        "w1": w1,
+        "w2": w2,
+        "r1": r1_c,
+        "r2": r2_c,
+        "w1_g": a1,
+        "w2_g": a2,
+        "act": act,
+    }
+    m_l = {
+        "w1": w1,
+        "w2": w2,
+        "r1": r1_l,
+        "r2": r2_l,
+        "w1_g": a1,
+        "w2_g": a2,
+        "act": act,
+    }
     assert torch.equal(
         _trt(m_c, x8, sf, ids, weights, None, a1, a2, inter=i, num_experts=experts),
         _trt(m_l, x8, sf, ids, weights, None, a1, a2, inter=i, num_experts=experts),
@@ -883,3 +909,124 @@ def test_mxfp4_compact_f16_and_long_tail(i):
             activation_type=act,
             use_packed_weights=False,
         )
+
+
+@pytest.mark.parametrize("gated", [True, False])
+def test_mxfp4_compact_pt8_and_humming(gated):
+    """Per-tensor FP8 (pt8) and Humming-style dynamic FP8 per-token/row paths stay bit-identical
+    between compact and legacy MXFP4 packing."""
+    torch.manual_seed(23)
+    experts, top_k, tokens, h, i = 4, 2, 37, 256, 128
+    act = fm.ActivationType.Swiglu if gated else fm.ActivationType.Relu2
+    rows1 = i * (2 if gated else 1)
+    u8 = {"dtype": torch.uint8, "device": "cuda"}
+    w1 = torch.randint(256, (experts, rows1, h // 2), **u8)
+    s1 = torch.randint(118, 124, (experts, rows1, h // 32), **u8)
+    w2 = torch.randint(256, (experts, h, i // 2), **u8)
+    s2 = torch.randint(118, 124, (experts, h, i // 32), **u8)
+    (r1_c, a1, r2_c, a2), (r1_l, _, r2_l, _) = _pack_mx_pair(w1, s1, w2, s2, act)
+    x = torch.randn(tokens, h, dtype=torch.bfloat16, device="cuda") / 4
+    ids = torch.randint(experts, (tokens, top_k), dtype=torch.int32, device="cuda")
+    weights = torch.randn(tokens, top_k, device="cuda").softmax(-1)
+    m_c = {
+        "w1": w1,
+        "w2": w2,
+        "r1": r1_c,
+        "r2": r2_c,
+        "w1_g": a1,
+        "w2_g": a2,
+        "act": act,
+    }
+    m_l = {
+        "w1": w1,
+        "w2": w2,
+        "r1": r1_l,
+        "r2": r2_l,
+        "w1_g": a1,
+        "w2_g": a2,
+        "act": act,
+    }
+    # Per-tensor FP8 (pt8): quant_scales = [r1, a1/q1, q2, r2, a2/q2]
+    q1, q2 = 448 / x.float().abs().amax(), torch.tensor([4.0], device="cuda")
+    x8 = (x.float() * q1).to(torch.float8_e4m3fn)
+    out_c = _cutlass(m_c, x8, ids, weights, [r1_c, a1 / q1, q2, r2_c, a2 / q2])
+    out_l = _cutlass(m_l, x8, ids, weights, [r1_l, a1 / q1, q2, r2_l, a2 / q2])
+    assert torch.equal(out_c, out_l)
+    # Humming-style FP8 (use_wfp4afp8_humming=True): BF16 x, quant_scales = [r1, a1, s_q, r2, a2]
+    s_q = torch.ones(experts, dtype=torch.float32, device="cuda")
+    hum_c = fm.cutlass_fused_moe(
+        x,
+        ids,
+        weights,
+        w1,
+        w2,
+        torch.bfloat16,
+        [r1_c, a1, s_q, r2_c, a2],
+        activation_type=act,
+        use_w4_group_scaling=True,
+        use_wfp4afp8_humming=True,
+    )[0]
+    hum_l = fm.cutlass_fused_moe(
+        x,
+        ids,
+        weights,
+        w1,
+        w2,
+        torch.bfloat16,
+        [r1_l, a1, s_q, r2_l, a2],
+        activation_type=act,
+        use_w4_group_scaling=True,
+        use_wfp4afp8_humming=True,
+    )[0]
+    assert hum_c.isfinite().all() and hum_c.abs().amax() > 0
+    assert torch.equal(hum_c, hum_l)
+
+
+def test_mxfp4_compact_runner_warmup(monkeypatch):
+    """Public SM80Mxfp4Config + MoELayer runner emits compact width and warms up compact module
+    in _build()."""
+    from flashinfer.fused_moe import w4a16_moe_sm80 as w4a16_mod
+
+    m = _model(True, mx=True)
+    backend = api.SM80Mxfp4Config()
+    view = backend.prepare_weights(
+        m["w1"], m["w1_sf"], m["w2"], m["w2_sf"], num_local_experts=E,
+        hidden_size=H, intermediate_size=I, activation=SWIGLU,
+    )  # fmt: skip
+    assert (
+        view["w1"].shape[1]
+        == fm.prepare._w4a16_sm80_geometry(2 * I, H, True, compact=True)[3]
+    )
+    assert (
+        view["w2"].shape[1]
+        == fm.prepare._w4a16_sm80_geometry(H, I, False, compact=True)[3]
+    )
+    calls = []
+    orig_mod = w4a16_mod._w4a16_moe_sm80_module
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("compact", False))
+        return orig_mod(*args, **kwargs)
+
+    monkeypatch.setattr(w4a16_mod, "_w4a16_moe_sm80_module", spy)
+    pack = fm.MoEWeightPack()
+    pack.prepare_for("sm80_mxfp4", view)
+    config = fm.MoEConfig(
+        routing=fm.RoutingConfig(
+            num_experts=E, top_k=K, method=fm.RoutingMethodType.Default
+        ),
+        quant=fm.QuantConfig(weight=MX, activation=BF16),
+        experts=fm.ExpertConfig(intermediate_size=I, local_num_experts=None),
+        activation=SWIGLU,
+        backend=fm.BackendOptions(candidates=(backend,)),
+        execution=fm.ExecutionConfig(tune_max_num_tokens=16),
+    )
+    layer = fm.MoELayer(config, device=torch.device("cuda"))
+    # _build() ran during construction or first forward; ensure compact=True is warmed up.
+    x, ids, weights = _inputs(16)
+    act = fm.MoEActivationPack(
+        hidden_states_q=x, hidden_states_scale=None, topk_ids=ids, topk_weights=weights
+    )
+    out = layer(act, pack)
+    assert True in calls
+    _close(out, _reference(m, x.float(), ids, weights, lambda a: a.float()), 2e-2)
