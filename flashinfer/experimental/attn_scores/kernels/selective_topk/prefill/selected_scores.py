@@ -302,6 +302,7 @@ class SelectedScores:
         self.fp4 = encoding == "mxfp4"
         self.page_size, self.next_n = page_size, next_n
         self.uniform_weight = uniform_weight
+        self.fast_relu = mode == "relu_fast"
         self.native = {
             "native_fp16": cutlass.Float16,
             "native_bf16": cutlass.BFloat16,
@@ -464,18 +465,30 @@ class SelectedScores:
                     + cute.arch.shuffle_sync_bfly(a, 1)
                     + cute.arch.shuffle_sync_bfly(b, 1)
                 )
-            # K2's fast ReLU doubles each term and halves its coefficient.
-            # The recompute uses the ordinary ReLU and the full coefficient.
-            if cutlass.const_expr(self.uniform_weight is not None):
-                value *= cutlass.Float32(self.uniform_weight)
-            elif cutlass.const_expr(not isinstance(w, cute.Tensor)):
-                value *= cutlass.Float32(w)
+            key = key0 if cutlass.const_expr(pair == 0) else key1
+            # Contiguous MX already applied its block scales in _scaled_dot.
+            scale = None
             if cutlass.const_expr(self.page_size):
-                key = key0 if cutlass.const_expr(pair == 0) else key1
                 offset = offset0 if cutlass.const_expr(pair == 0) else offset1
-                value *= ks[key, self.page_size * 32 + offset]
+                scale = ks[key, self.page_size * 32 + offset]
             elif cutlass.const_expr(not self.mx):
-                value *= ks[key0 if cutlass.const_expr(pair == 0) else key1]
+                scale = ks[key]
+            if cutlass.const_expr(
+                self.uniform_weight is not None or not isinstance(w, cute.Tensor)
+            ):
+                weight = cutlass.Float32(
+                    self.uniform_weight
+                    if cutlass.const_expr(self.uniform_weight is not None)
+                    else w
+                )
+                # Recompute uses ordinary ReLU. Reproduce K2's rounded
+                # coefficient, including its fast-mode factor of two.
+                if cutlass.const_expr(self.fast_relu):
+                    value += value
+                    weight *= 0.5
+                scale = weight if cutlass.const_expr(scale is None) else scale * weight
+            if cutlass.const_expr(scale is not None):
+                value *= scale
             if lane == 0:
                 idx = idx0 if cutlass.const_expr(pair == 0) else idx1
                 if idx < 0 or value != value:

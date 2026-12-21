@@ -753,6 +753,42 @@ def test_prefill_replay_stress():
         check_result(wrapper, indices, case, live_tokens=live)
 
 
+def test_uniform_cutoff_is_schedule_independent():
+    """A one-ULP difference at rank 512 must not depend on K2 or recovery."""
+    from flashinfer import ThrowawayTopKSpec
+    from flashinfer.experimental.attn_scores.prims_ts import AttnScoreTactic, use_tactic
+
+    case = prefill_case(8192, 32768, 4, compression_ratio=4)
+    case.q.fill_(1)
+    case.keys.fill_(3)
+    # These adjacent scales tie only if the key scale and weight round
+    # together. Weighting the sum first would discard key 2044.
+    case.key_scales.fill_(0.25)
+    case.key_scales[::4] = 0.75 + 3 * 2**-24
+    case.key_scales[:2044:4] = torch.linspace(1, 2, 511, device="cuda")
+    case.key_scales[2044] = 0.75 + 2 * 2**-24
+    ids = torch.arange(0, 2048, 4, dtype=torch.int32, device="cuda")
+    weight = 128**-0.5
+    scores = 1536 * (case.key_scales[ids] * weight)
+    for schedule in ("grid_stride", "balanced"):
+        for capacity in (16384, 512):
+            with use_tactic(AttnScoreTactic(sched_mode=schedule)):
+                wrapper = make_wrapper(
+                    "primsts",
+                    case,
+                    math_mode="relu_fast",
+                    uniform_query_weight=True,
+                    deterministic=True,
+                    sort=True,
+                    return_topk_scores=True,
+                    spec=ThrowawayTopKSpec(max_candidates=capacity),
+                )
+                indices, actual = run_eager(wrapper, replace(case, weights=weight))
+            assert wrapper.error.item() == wrapper.repair_error.item() == 0
+            assert torch.equal(indices, ids.expand_as(indices)), (schedule, capacity)
+            assert torch.equal(actual, scores.expand_as(actual)), (schedule, capacity)
+
+
 def test_uniform_query_weight_runtime_scalar_multiplier():
     """Replay keeps the captured scalar even after a different eager call."""
     case = prefill_case(64, 4096, 32)

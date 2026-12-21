@@ -25,7 +25,7 @@ from cutlass.experimental.task_scheduling.resources import (
     consumer_work,
 )
 
-from ..tmem_acc_resources import TmemAccResource
+from ..tmem_acc_resources import TmemAccResource, _uniform_weight_scale
 from .gmem_out_resources import GmemSampleOutResource
 from .smem_k_resources import ring_state
 from .smem_sf_k_resources import scale_index, scale_slot
@@ -95,19 +95,16 @@ class TmemSampleAccResource(TmemAccResource):
         )
 
     @cute.jit
+    def _key_scale(self, scale):
+        cfg = self.keys.owner.cfg
+        if cutlass.const_expr(cfg.uniform_query_weight):
+            return scale * _uniform_weight_scale(cfg, self.query_stage[1])
+        return scale
+
+    @cute.jit
     def _reduce_score(self, registers, weights, scale):
         cfg = self.keys.owner.cfg
-        uniform_weight = (
-            self.query_stage[1]
-            if cutlass.const_expr(cfg.uniform_query_weight)
-            else None
-        )
-        score = (
-            TmemAccResource.reduce_sample_fragment(
-                cfg, registers, weights, uniform_weight
-            )
-            * scale
-        )
+        score = TmemAccResource.reduce_sample_fragment(cfg, registers, weights) * scale
         # Proposal ranks NaNs after finite scores, matching the reference.
         if score != score:
             score = cutlass.Float32(float("-inf"))
@@ -132,6 +129,7 @@ class TmemSampleAccResource(TmemAccResource):
                 owner.page_size,
             )
         ]
+        scale = self._key_scale(scale)
         for group in cutlass.range_constexpr(owner.query_groups):
             full = ring_state(
                 count * owner.query_groups + group,
@@ -331,7 +329,9 @@ class TmemSampleAccResource(TmemAccResource):
                             owner.page_size,
                         )
                     ]
-                score = self._reduce_score(registers, shared_weights, scale)
+                score = self._reduce_score(
+                    registers, shared_weights, self._key_scale(scale)
+                )
                 GmemSampleOutResource.write_score(
                     values, upper, row, position, score, split_upper_index=True
                 )

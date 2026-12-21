@@ -138,7 +138,9 @@ class FP8PrefillMQALogitsKernel:
         self.mode, self.top_k, self.capacity = mode, top_k, capacity
         self.splits, self.packed = splits, packed
         self.persistent_sample = persistent_sample
-        self.weights_prepared = weights_prepared
+        # Uniform recovery stages unit weights. Correct fast ReLU in the
+        # per-key multiplier, just as K1 and K2 do at the admission cutoff.
+        self.weights_prepared = weights_prepared or uniform_query_weight
         self.sample_size = sample_size
         self.math_registers, self.store_registers = math_registers, store_registers
         self.block_kv = block_kv
@@ -1003,6 +1005,15 @@ class FP8PrefillMQALogitsKernel:
                 source_s,
             )
             cute.copy(atom_s, src_s, dest_s, tma_bar_ptr=barrier)
+
+    @cute.jit
+    def _key_scale(self, scale, weights):
+        if cutlass.const_expr(self.uniform_query_weight):
+            weight = cutlass.Float32(1.0 if cutlass.const_expr(weights is None) else weights)
+            if cutlass.const_expr(self.use_relu_trick):
+                weight *= 0.5
+            return scale * weight
+        return scale
 
     @cute.jit
     def _gemm_body(
@@ -2116,12 +2127,7 @@ class FP8PrefillMQALogitsKernel:
                             packed_zero = cute.full((4,), 0.0, dtype=cutlass.Float16)
 
                         sw_col = sW[(None, q_stage_local)]
-                        # When the relu trick is on, folds its missing /2 in
-                        # here; off by default, so this is just scale_val.
-                        if cutlass.const_expr(self.use_relu_trick):
-                            scale_half = scale_val
-                        else:
-                            scale_half = scale_val
+                        scale_half = self._key_scale(scale_val, mW_raw)
 
                         if cutlass.const_expr(False):
                             row_acc = cute.make_rmem_tensor(
@@ -2453,8 +2459,6 @@ class FP8PrefillMQALogitsKernel:
                                             self.output_dtype,
                                         )
                                 else:
-                                    if cutlass.const_expr(self.uniform_query_weight and mW_raw is not None):
-                                        result_t *= cutlass.Float32(mW_raw)
                                     emit(
                                         result_t * scale_half,
                                         (query_base + q_block_idx * block_q_val) + t,
@@ -2787,12 +2791,7 @@ class FP8PrefillMQALogitsKernel:
                             packed_zero = cute.full((4,), 0.0, dtype=cutlass.Float16)
 
                         sw_col = sW[(None, q_stage_local)]
-                        # When the relu trick is on, folds its missing /2 in
-                        # here; off by default, so this is just scale_val.
-                        if cutlass.const_expr(self.use_relu_trick):
-                            scale_half = scale_val
-                        else:
-                            scale_half = scale_val
+                        scale_half = self._key_scale(scale_val, mW_raw)
 
                         if cutlass.const_expr(False):
                             row_acc = cute.make_rmem_tensor(
@@ -3121,8 +3120,6 @@ class FP8PrefillMQALogitsKernel:
                                             self.output_dtype,
                                         )
                                 else:
-                                    if cutlass.const_expr(self.uniform_query_weight and mW_raw is not None):
-                                        result_t *= cutlass.Float32(mW_raw)
                                     emit(
                                         result_t * scale_half,
                                         (query_base + q_block_idx * block_q_val) + t,

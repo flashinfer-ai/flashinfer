@@ -1198,6 +1198,53 @@ def test_jit_cache_fills_once_across_processes_and_serves_read_only(tmp_path):
 SMOKE_TIMING = "--min-seconds=0.5 --warmup=0 --pause-seconds=0 --replay-batch=1 --activity-replays=1"
 
 
+@requires_packaged_shortlist
+def test_uniform_sampler_matches_candidate_bits():
+    """Compare the same keys before K3/K4 or score recomputation can mask a tie."""
+    from flashinfer.experimental.attn_scores.prims_ts.tools import (
+        bench_prims_ts_attn_score as bench,
+    )
+
+    flags = (
+        "--preset prefill --num-heads 4 --query-rows 128 --kv-len 8192 "
+        "--top-k 512 --compression-ratio 4 --math-mode relu_fast "
+        "--head-weights uniform --no-autotune"
+    )
+    workload = bench._Workload(
+        bench.parser().parse_args(f"--kernel sample {flags}".split())
+    )
+    args = bench.parser().parse_args(f"--kernel candidate {flags}".split())
+    bench.validate_args(args, gpu=True)
+    (arm,) = bench._arm_combos(args)
+    k2 = bench.CandidateScorer(arm)
+    q, (k,), _, _, _, _ = k2.inputs
+    workload.q.copy_(q)
+    workload.k.copy_(k)
+    # The default unit scales cannot distinguish the two FP32 orders.
+    workload.scale.fill_(1.3)
+    k2.aux.fill_(1.3)
+    _, _, k1 = workload.arm(autotune=False)
+    probe, buffers = k1.probe()
+    k1.kernel(*probe)
+    (positions,) = bench.sampler_probe_positions(k1.kind, buffers)
+    codes = positions.view(torch.float32)
+    sampled = k1.score_evidence(workload.rows)
+
+    k2.values.fill_(bench._RECORD_POISON)
+    k2.graph.replay()
+    records = k2.values[: workload.rows, k2.cfg.candidate_header_words :]
+    rows, slots = torch.where(records != bench._RECORD_POISON)
+    records = records[rows, slots]
+    bits = torch.full_like(workload.ends[:, None].expand(-1, len(k)), -1)
+    bits[rows, records & 0xFFFFFFFF] = (records >> 32).int()
+    # The probe encodes key+1; masked draws have no score to compare.
+    keys = torch.where(torch.isfinite(codes), codes - 1, 0).long()
+    expected = bits.gather(1, keys)
+    shared = torch.isfinite(codes) & (expected != -1)
+    assert shared.any()
+    assert torch.equal(sampled.contiguous().view(torch.int32)[shared], expected[shared])
+
+
 @gpu
 @pytest.mark.parametrize("phase", ["decode", "prefill"])
 def test_bench_chain_cli_reports_a_passing_cell(tmp_path, phase):

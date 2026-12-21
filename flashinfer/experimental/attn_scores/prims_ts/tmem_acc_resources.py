@@ -89,12 +89,6 @@ def _uniform_weight_scale(cfg, uniform_weight=None):
     return Float32(uniform_weight) * Float32(half)
 
 
-def _apply_uniform_weight(cfg, total, uniform_weight):
-    if cutlass.const_expr(cfg.uniform_query_weight or uniform_weight is not None):
-        total *= Float32(_uniform_weight_scale(cfg, uniform_weight))
-    return total
-
-
 @cute.jit
 def _accumulate_heads(
     cfg: Constexpr,
@@ -231,7 +225,7 @@ class TmemAccResource(MemoryResource):
 
     @staticmethod
     @cute.jit
-    def reduce_sample_fragment(cfg: Constexpr, fragment, weights, uniform_weight=None):
+    def reduce_sample_fragment(cfg: Constexpr, fragment, weights):
         """Reduce a sampled key with the accumulator's packed FP32 operation."""
         sums = cute.make_rmem_tensor((4,), Float32)
         sums.fill(0)
@@ -248,8 +242,9 @@ class TmemAccResource(MemoryResource):
                 sums,
                 half_weights=cfg.math_mode == "relu_fast" and not cfg.relu_alu_count,
             )
-        total = sums[0] + sums[1] + sums[2] + sums[3]
-        return _apply_uniform_weight(cfg, total, uniform_weight)
+        if cutlass.const_expr(cfg.uniform_query_weight):
+            return (sums[0] + sums[2]) + (sums[1] + sums[3])
+        return sums[0] + sums[1] + sums[2] + sums[3]
 
     def get_smem_requirements(self) -> list:
         # MMA-owned scales share accumulator full/empty barriers.
@@ -765,6 +760,9 @@ def _drain_row_chunks(
     stage mode defers completion until the accumulator stage's final fence.
     """
     columns = cfg.cols_per_epi_wg
+    if cutlass.const_expr(scale is not None and cfg.uniform_query_weight):
+        # Match the balanced drain: one FMUL per key in SASS, then one per sum.
+        scale = Float32(scale) * _uniform_weight_scale(cfg, uniform_weight)
     if cutlass.const_expr(fragment is not None):
         width = columns
         next_acc = fragment
@@ -792,8 +790,12 @@ def _drain_row_chunks(
                 x, y = cute.arch.add_packed_f32x2((s0, s1), (s2, s3))
                 score = Float32(x + y)
                 if cutlass.const_expr(scale is not None):
-                    total = _apply_uniform_weight(cfg, score, uniform_weight)
-                    score = total * Float32(scale)
+                    if cutlass.const_expr(
+                        not cfg.uniform_query_weight and uniform_weight is not None
+                    ):
+                        # The checked unit tensor still corrects the sum, not the scale.
+                        score *= _uniform_weight_scale(cfg, uniform_weight)
+                    score *= Float32(scale)
                 if cutlass.const_expr(emit is not None):
                     emit(n // cfg.num_heads, score)
         if cutlass.const_expr(cfg.tmem_ld_wait == "chunk" and first + width < columns):
@@ -830,6 +832,9 @@ def _reduce_rows_qi(
     queries_per_lane = 8 // num_heads
     head_pairs = num_heads // 2
     groups = cfg.queries_per_epi_wg // rows_per_group
+    if cutlass.const_expr(cfg.uniform_query_weight):
+        weight = _uniform_weight_scale(cfg, uniform_weight)
+        scales = tuple(Float32(scales[k]) * weight for k in range(4))
 
     def load(g):
         if cutlass.const_expr(fragment is not None):
@@ -877,10 +882,7 @@ def _reduce_rows_qi(
                 total = cute.arch.add_packed_f32x2(sum_x, sum_y)
                 for r in range(2):
                     k = 2 * half + r
-                    value = _apply_uniform_weight(
-                        cfg, Float32(total[r]), uniform_weight
-                    )
-                    score = selective_score_f32(value * Float32(scales[k]))
+                    score = selective_score_f32(Float32(total[r]) * Float32(scales[k]))
                     plane[
                         row + Int32((rows_per_group * g + 4 * u) * row_stride + 8 * k)
                     ] = score
