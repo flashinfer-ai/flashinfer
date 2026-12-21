@@ -18,6 +18,8 @@ CPU-only tests for the strict CuTe-DSL cache key
 (FLASHINFER_JIT_BUILD_LOG) that CI's persistent compile cache relies on.
 """
 
+import base64
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -137,10 +139,13 @@ def test_strict_key_tracks_package_export_shadowing_a_submodule(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("for_autotune", [False, True])
 @pytest.mark.parametrize(
     "dependency", ["apache-tvm-ffi", "torch", "nvidia-cutlass-dsl-libs-cu13"]
 )
-def test_compiler_fingerprint_tracks_resolved_dependencies(monkeypatch, dependency):
+def test_compiler_fingerprint_tracks_resolved_dependencies(
+    monkeypatch, dependency, for_autotune
+):
     import importlib.metadata
 
     class Distribution:
@@ -157,7 +162,7 @@ def test_compiler_fingerprint_tracks_resolved_dependencies(monkeypatch, dependen
 
     def fingerprint():
         cute_dsl_core._get_cute_dsl_version.cache_clear()
-        return cute_dsl_core._get_cute_dsl_version()
+        return cute_dsl_core._get_cute_dsl_version(for_autotune=for_autotune)
 
     try:
         first = fingerprint()
@@ -172,13 +177,82 @@ def test_compiler_fingerprint_tracks_resolved_dependencies(monkeypatch, dependen
 
 
 @pytest.mark.cpu_only
-def test_compiler_fingerprint_tracks_extension_abi(monkeypatch):
+@pytest.mark.parametrize("local_wheel", [False, True])
+def test_compiler_fingerprint_relocated_wheel(tmp_path, monkeypatch, local_wheel):
+    from importlib import metadata
+
+    from flashinfer.autotuner import _collect_metadata
+
+    site = tmp_path / "lib/python3/site-packages"
+    info = "torch-1.0.dist-info"
+    dist = metadata.PathDistribution(site / info)
+    monkeypatch.setattr(metadata, "distributions", lambda: [dist])
+    fingerprint = cute_dsl_core._get_cute_dsl_version
+
+    def install(prefix, *, payload="binary", command="main()", source=None, extra=""):
+        files = {
+            "torch/lib.so": payload,
+            "../../../bin/torchrun": f"#!/{prefix}/bin/python\n{command}\n",
+            f"{info}/METADATA": "Name: torch\nVersion: 1.0\n",
+            f"{info}/WHEEL": "Wheel-Version: 1.0\n",
+            f"{info}/entry_points.txt": "[console_scripts]\ntorchrun = torch:main\n",
+        }
+        if local_wheel:
+            files[f"{info}/direct_url.json"] = json.dumps(
+                source or {"url": f"file:///{prefix}/torch.whl", "archive_info": {}}
+            )
+            files[f"{info}/uv_cache.json"] = json.dumps(
+                {"timestamp": {"nanos_since_epoch": len(prefix)}, "commit": None}
+            )
+        record = []
+        for path, text in files.items():
+            target = site / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+            digest = hashlib.sha256(text.encode()).digest()
+            encoded = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+            record.append(f"{path},sha256={encoded},{len(text)}\n")
+        (site / info / "RECORD").write_text(
+            "".join(record) + f"{info}/RECORD,,\n" + extra
+        )
+        fingerprint.cache_clear()
+        return fingerprint(), fingerprint(for_autotune=True)
+
+    try:
+        strict, portable = install("a")
+        other, relocated = install("different")
+        assert strict != other and portable == relocated
+        assert _collect_metadata()["cutlass_dsl_version"] == portable
+        assert install("a", payload="rebuilt")[1] != portable
+        assert install("a", command="other()")[1] != portable
+        for extra in ("malformed\n", "torch/missing.so,,\n"):
+            strict, fallback = install("a", extra=extra)
+            assert strict == fallback
+        if local_wheel:
+            archive = {
+                "url": "file:///a/torch.whl",
+                "archive_info": {"hash": "changed"},
+            }
+            assert install("a", source=archive)[1] != portable
+            for source in (
+                {"url": "file:///repo", "vcs_info": {"commit_id": "one"}},
+                {"url": "file:///src", "dir_info": {"editable": True}},
+            ):
+                strict, fallback = install("a", source=source)
+                assert strict == fallback
+    finally:
+        fingerprint.cache_clear()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("for_autotune", [False, True])
+def test_compiler_fingerprint_tracks_extension_abi(monkeypatch, for_autotune):
     import sysconfig
 
     def fingerprint(abi):
         monkeypatch.setattr(sysconfig, "get_config_var", lambda name: abi)
         cute_dsl_core._get_cute_dsl_version.cache_clear()
-        return cute_dsl_core._get_cute_dsl_version()
+        return cute_dsl_core._get_cute_dsl_version(for_autotune=for_autotune)
 
     try:
         assert fingerprint("cpython-310-x86_64") != fingerprint("cpython-310d-x86_64")

@@ -75,8 +75,85 @@ def cute_dsl_cache_disabled() -> bool:
     return os.environ.get("FLASHINFER_CUTE_DSL_DISABLE_CACHE", "0") == "1"
 
 
+def _autotune_wheel_provenance(dist, record, direct_url):
+    """Ignore install locations when sharing tactic choices, never executable code."""
+    import csv
+    import io
+
+    original = record, direct_url
+    if not record or ".dist-info/WHEEL," not in record:
+        return original
+    try:
+        if direct_url is not None:
+            # A local wheel can have an empty archive_info. Its RECORD still
+            # fingerprints the installed payload. Keep VCS and source installs exact.
+            source = json.loads(direct_url)
+            if (
+                not isinstance(source, dict)
+                or not isinstance(source.get("archive_info"), dict)
+                or not isinstance(source.get("url"), str)
+                or not source["url"].startswith("file:///")
+                or not source["url"].endswith(".whl")
+                or "vcs_info" in source
+                or "dir_info" in source
+            ):
+                return original
+            source["url"] = source["url"].rsplit("/", 1)[-1]
+            direct_url = json.dumps(source, sort_keys=True)
+
+        rows = list(csv.reader(io.StringIO(record), strict=True))
+        if any(len(row) != 3 or not row[0] for row in rows):
+            return original
+        wheels = [p for p, h, _ in rows if p.endswith(".dist-info/WHEEL") and h]
+        if len(wheels) != 1 or "/" in wheels[0].removesuffix("/WHEEL"):
+            return original
+        info = wheels[0].removesuffix("WHEEL")
+        if [info + "RECORD", "", ""] not in rows or len({r[0] for r in rows}) != len(
+            rows
+        ):
+            return original
+        scripts = {
+            f"../../../bin/{ep.name}"
+            for ep in dist.entry_points
+            if ep.group == "console_scripts"
+        }
+        changed = has_payload = False
+        for row in rows:
+            path, digest, size = row
+            if (
+                not digest
+                and not size
+                and (path == info + "RECORD" or path.endswith(".pyc"))
+            ):
+                continue
+            if not size.isdecimal() or not re.fullmatch(
+                r"sha256=[a-zA-Z0-9_-]{43}", digest
+            ):
+                return original
+            if not path.startswith((info, "../", "/")):
+                has_payload = True
+            if path in scripts:
+                # Generated console scripts embed the venv in their shebang.
+                head, sep, body = dist.locate_file(path).read_bytes().partition(b"\n")
+                if sep and head.startswith(b"#!/") and head.endswith(b"/python"):
+                    row[1:] = [hashlib.sha256(body).hexdigest(), str(len(body))]
+                    changed = True
+            elif direct_url is not None and path == info + "direct_url.json":
+                row[1:] = ["", ""]  # The normalized URL is hashed separately.
+                changed = True
+            elif direct_url is not None and path == info + "uv_cache.json":
+                uv = json.loads(dist.read_text("uv_cache.json"))
+                if isinstance(uv, dict) and "timestamp" in uv:
+                    del uv["timestamp"]
+                    row[1:] = [json.dumps(uv, sort_keys=True), ""]
+                    changed = True
+        return (rows, direct_url) if changed and has_payload else original
+    except (AttributeError, OSError, ValueError, TypeError, csv.Error):
+        return original
+
+
 @functools.cache
-def _get_cute_dsl_version() -> str:
+def _get_cute_dsl_version(*, for_autotune: bool = False) -> str:
     """Fingerprint of the CuTe-DSL compiler stack.
 
     Covers TVM-FFI, Torch, Python's ABI, and every installed
@@ -99,9 +176,13 @@ def _get_cute_dsl_version() -> str:
         if name in {"torch", "apache-tvm-ffi"} or name.startswith("nvidia-cutlass-dsl"):
             # RECORD distinguishes rebuilt wheels with the same version;
             # direct_url carries the commit of a VCS dependency override.
-            provenance = json.dumps(
-                [dist.read_text("RECORD"), dist.read_text("direct_url.json")]
-            ).encode()
+            record = dist.read_text("RECORD")
+            direct_url = dist.read_text("direct_url.json")
+            if for_autotune:
+                record, direct_url = _autotune_wheel_provenance(
+                    dist, record, direct_url
+                )
+            provenance = json.dumps([record, direct_url]).encode()
             stack.append(
                 f"{name}=={dist.version}:{hashlib.sha256(provenance).hexdigest()}"
             )

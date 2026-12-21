@@ -425,12 +425,11 @@ def _collect_metadata() -> dict[str, str]:
     except Exception:
         meta["cudnn_frontend_version"] = "unknown"
     try:
-        # Reuse the JIT cache's fingerprint of the whole DSL stack (main
-        # package + libs variants); cached, so the site-packages scan runs
-        # once per process.
+        # Tactics can travel between installations of the same wheels.
+        # The executable JIT cache keeps its stricter provenance.
         from ..jit.cute_dsl_core import _get_cute_dsl_version
 
-        meta["cutlass_dsl_version"] = _get_cute_dsl_version()
+        meta["cutlass_dsl_version"] = _get_cute_dsl_version(for_autotune=True)
     except Exception:
         meta["cutlass_dsl_version"] = "unknown"
     try:
