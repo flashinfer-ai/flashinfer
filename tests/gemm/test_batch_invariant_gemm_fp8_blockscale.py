@@ -5,9 +5,9 @@ backend="auto", batch_invariant=True)``, the class ``gemm.e4m3.kblock128``.
 
 Per output element the class folds every 128-element K block with the 32-wide ``kind::f8f6f4`` step from +0 (the block
 partial ``P_kb``) and the block partials in block order from +0 with ``fma.rn(mul.rn(a_scale[m, kb], b_scale[n // 128, kb]),
-P_kb, acc)``, then converts once. The opaque part of the class is the block partial, which IS the per-tensor fp8 class at
-K = 128 with unit scales and an fp32 output (``x * 1.0`` is exact): ``block_partials`` computes it with
-``mm_fp8_batch_invariant`` block by block on the device. Everything after it is correctly rounded fp32 arithmetic the CPU
+P_kb, acc)``, then converts once. The opaque part of the class is the block partial, which IS the class itself at
+K = 128 with unit scales and an fp32 output (``fma(1, P, +0) = P`` up to the sign of an exact zero, which no later fma
+can observe from a +0 start): ``block_partials`` computes it block by block on the device. Everything after it is correctly rounded fp32 arithmetic the CPU
 reproduces bit for bit (``exact_promotion``), so GPU == exact model is a bitwise assertion here; then the launch-model
 properties R1 / R2 (the scales travelling with their rows), bit agreement across the enumerated configuration space (the
 hardware hypothesis for the fp8 instruction variants and the promotion's independence of the tile), both scale layouts,
@@ -31,7 +31,6 @@ from flashinfer.gemm.batch_invariant import tuning
 from flashinfer.gemm.batch_invariant.api import (
     GEMM_FP8BS_ARCHS,
     gemm_fp8_nt_groupwise_batch_invariant,
-    mm_fp8_batch_invariant,
     native_k_staging,
 )
 from flashinfer.gemm.batch_invariant.blocks.operands import can_implement
@@ -111,8 +110,8 @@ RECORDS = [
     Knobs((256, 128), (2, 1), True, True, "m", 1),
     Knobs((256, 128), (4, 1), True, True, "n", 2),
 ]
-#: One record of the per-tensor fp8 class the block partials run with (every record computes the same bits, R3), so the exact
-#: model does not depend on that class's dispatcher.
+#: The record the block partials run with (every record computes the same bits, R3), so the exact model does not depend on
+#: the dispatcher.
 PARTIAL_RECORD = Knobs((128, 64), (1, 1), False, True, "m", 1)
 
 
@@ -185,31 +184,25 @@ def api(a, w, sa, sb, mode: str = "K", **kw):
 
 
 def block_partials(a: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    """``P[kb, m, n]`` (fp32, on the device): the per-tensor fp8 class's fold of block ``kb`` from +0, through
-    ``mm_fp8_batch_invariant`` with unit scales and an fp32 output on the (M, 128) x (128, N) slices, at one pinned record.
-    The weight is padded to a multiple of 16 columns with zero rows (every output element is its own fold, so the padding
-    changes nothing) and the padding dropped."""
+    """``P[kb, m, n]`` (fp32, on the device): the fold of block ``kb`` from +0, through the class itself on the
+    (M, 128) x (N, 128) slices with unit scales and an fp32 output, at one pinned record."""
     M, K = a.shape
     N = w.shape[0]
-    N16 = -(-N // 16) * 16
-    if N16 != N:
-        w = torch.cat([w, torch.zeros(N16 - N, K, dtype=w.dtype, device=w.device)], 0)
-    one = torch.ones(1, dtype=torch.float32, device=a.device)
-    P = torch.empty(K // BLOCK_K, M, N16, dtype=torch.float32, device=a.device)
+    one_a = torch.ones(M, 1, dtype=torch.float32, device=a.device)
+    one_b = torch.ones(-(-N // SCALE_BLOCK_N), 1, dtype=torch.float32, device=a.device)
+    P = torch.empty(K // BLOCK_K, M, N, dtype=torch.float32, device=a.device)
     for kb in range(K // BLOCK_K):
-        a_blk = a[:, kb * BLOCK_K : (kb + 1) * BLOCK_K].contiguous()
-        b_blk = w[:, kb * BLOCK_K : (kb + 1) * BLOCK_K].contiguous().t()
-        mm_fp8_batch_invariant(
-            a_blk,
-            b_blk,
-            one,
-            one,
-            out=P[kb],
+        gemm_fp8_nt_groupwise_batch_invariant(
+            a[:, kb * BLOCK_K : (kb + 1) * BLOCK_K].contiguous(),
+            w[:, kb * BLOCK_K : (kb + 1) * BLOCK_K].contiguous(),
+            one_a,
+            one_b,
+            "K",
+            P[kb],
             out_dtype=torch.float32,
             config=PARTIAL_RECORD,
-            chunks=1,
         )
-    return P[:, :, :N] if N16 != N else P
+    return P
 
 
 def exact_promotion(
@@ -267,8 +260,8 @@ def test_fingerprint_is_a_function_of_k_and_the_output_format():
     }
     assert len(distinct) == 4
     assert f != bi.fingerprint(
-        "bmm_fp8", N=7168, K=7168, dtype=E4, out_dtype=torch.bfloat16
-    ), "the block fold is a different class from the per-tensor fold"
+        "bmm_fp8", N=7168, K=7168, dtype=E4, out_dtype=torch.bfloat16, arch="sm_100"
+    ), "the block fold is a different class from the per-tensor class"
     assert spec_fingerprint(7168, "bf16", 1, FMT) == f
     assert bi.class_name("gemm_fp8_nt_groupwise") == "gemm.e4m3.kblock128"
     with pytest.raises(TypeError):
@@ -364,6 +357,21 @@ def test_tactic_encoding_round_trips():
         assert tuning.knobs_from_tactic(tuning.knobs_to_tactic(k)) == k
 
 
+def test_saved_tactic_key_is_unchanged():
+    """A tactic saved before the other GEMM classes moved to cuDNN still matches: the runner's class name and extras."""
+    runner = tuning._runner(148, "sm100", "K")
+    assert type(runner).__name__ == "BatchInvariantGemmRunner"
+    assert runner.get_cache_key_extras([]) == (
+        "gemm_fp8_nt_groupwise",
+        "e4m3_bs",
+        "k",
+        1,
+        148,
+        "sm100",
+        "K",
+    )
+
+
 def test_flag_bypasses_the_operator_backend_selection():
     """Under ``batch_invariant=True`` the operator's auto-backend heuristic yields a non-empty list whatever the backends'
     availability: the flag path runs the class, so a missing backend never turns into a backend error."""
@@ -406,6 +414,22 @@ def test_gpu_equals_the_exact_model(M, N, K):
 
 
 @needs_device
+def test_reciprocal_scales_do_not_overflow_before_the_block_product():
+    """Scaling A or B separately overflows fp32 in one block each. Both scale products are exactly one."""
+    M, N, K = 16, 256, 256
+    a = torch.full((M, K), 16.0, device="cuda").to(E4)
+    w = torch.full((N, K), 8.0, device="cuda").to(E4)
+    pair = torch.tensor([2.0**125, 2.0**-125], dtype=torch.float32, device="cuda")
+    sa = pair.repeat(M, 1)
+    sb = pair.flip(0).repeat(N // SCALE_BLOCK_N, 1)
+    for dtype in (torch.bfloat16, torch.float16):
+        expected = torch.full((M, N), 16 * 8 * K, dtype=dtype, device="cuda")
+        for mode in ("K", "MN"):
+            got = api(a, w, sa, sb, mode, out_dtype=dtype)
+            assert torch.equal(bits(got), bits(expected)), (mode, dtype)
+
+
+@needs_device
 def test_exact_model_over_records_and_scale_corners():
     """Hand-picked records of the space (every tile N, both CTA groups, clusters, rasters, swizzles) on scales of a wide
     exponent range, exact powers of two and ones, bit for bit the exact model."""
@@ -426,33 +450,6 @@ def test_exact_model_over_records_and_scale_corners():
         for k in RECORDS:
             got = ours(a, w, sa, sb, config=k)
             assert torch.equal(bits(got).cpu(), ref), (name, k.describe())
-
-
-@needs_device
-def test_block_fold_is_a_different_class_from_the_per_tensor_fold():
-    """With unit scales the class is ``fold_kb fma(1, P_kb, acc)``: the block partials summed in block order -- not the
-    per-tensor class's single fold over all K steps (a different association), as the fingerprints say; at K = 128 (one
-    block) the two agree up to the sign of an exact zero (``fma(1, -0, +0) = +0``)."""
-    M, N, K = 64, 1024, 2048
-    a, w, _, _ = operands(M, N, K, seed=9)
-    one_a = torch.ones(M, K // BLOCK_K, device="cuda")
-    one_b = torch.ones(N // SCALE_BLOCK_N, K // BLOCK_K, device="cuda")
-    unit = torch.ones(1, device="cuda")
-    blk = ours(a, w, one_a, one_b, out_dtype=torch.float32)
-    fold = mm_fp8_batch_invariant(a, w.t(), unit, unit, out_dtype=torch.float32)
-    assert not torch.equal(bits(blk), bits(fold))
-    a1, w1 = a[:, :BLOCK_K].contiguous(), w[:, :BLOCK_K].contiguous()
-    blk1 = ours(
-        a1,
-        w1,
-        one_a[:, :1].contiguous(),
-        one_b[:, :1].contiguous(),
-        out_dtype=torch.float32,
-    )
-    fold1 = mm_fp8_batch_invariant(a1, w1.t(), unit, unit, out_dtype=torch.float32)
-    diff = bits(blk1) != bits(fold1)
-    assert torch.all((fold1 == 0) | ~diff)
-    assert not diff.any() or torch.all(blk1[diff] == 0)
 
 
 @needs_device
@@ -834,6 +831,26 @@ def test_public_path_equals_the_class_entry_and_checks_caller_buffers(M, N, K):
         bi.BatchInvariantUnsupportedError, match="A overlapping the output"
     ):
         api(alias_a, w, sa, sb, "K", out=alias_out)
+
+
+@needs_device
+def test_output_cannot_overlap_caller_buffers_copied_for_launch():
+    M, N, K = 128, 256, 512
+    a, w, sa, sb = operands(M, N, K)
+    # A's row pitch forces a copy. At this M the K-layout A scales are copied too.
+    storage = torch.empty((M, K + 1), dtype=torch.uint8, device="cuda")
+    pitched = storage[:, :K].view(E4)
+    out = storage.flatten()[: 2 * M * N].view(torch.bfloat16).view(M, N)
+    alias_sa = out.view(torch.float32).flatten()[: sa.numel()].view_as(sa)
+    for entry in (ours, api):
+        with pytest.raises(
+            bi.BatchInvariantUnsupportedError, match="A overlapping the output"
+        ):
+            entry(pitched, w, sa, sb, out=out)
+        with pytest.raises(
+            bi.BatchInvariantUnsupportedError, match="a_scale overlapping the output"
+        ):
+            entry(a, w, alias_sa, sb, out=out)
 
 
 @needs_device

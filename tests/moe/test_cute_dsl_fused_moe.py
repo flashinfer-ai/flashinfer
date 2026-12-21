@@ -1556,8 +1556,8 @@ class TestInputsHelperContract:
 
         assert torch.equal(out_a[2], out_b[2]), (
             "Two helpers with the same seed produced different "
-            "token_selected_experts tensors. The seeded "
-            "torch.random.fork_rng + manual_seed pattern in "
+            "token_selected_experts tensors. The seeded private "
+            "generator in "
             "generate_token_selected_experts is broken."
         )
 
@@ -2511,13 +2511,58 @@ class TestCuteDslMoeW4A16:
         assert _uses_dynamic_scheduler(
             m=intermediate_size,
             n=route_slots,
-            activation_type=ActivationType.Relu2,
             tactic=gemm_tactic,
             max_active_clusters=max_active_clusters,
+            k=hidden_size,
+            num_tokens=num_tokens,
+        )
+        assert _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+            k=intermediate_size,
+            num_tokens=num_tokens,
+        )
+        # Ultra-low token counts (<= 4), single-K-tile GEMMs (k_tiles <= 1),
+        # and short-K low-latency decode tiles (route_tile < 64 and k_tiles <= 3)
+        # stay static to avoid counter acquisition and atomic overhead.
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+            k=intermediate_size,
+            num_tokens=4,
+        )
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+            k=512,
+            num_tokens=num_tokens,
+        )
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=((256, 64, 256), (2, 1), True),
+            max_active_clusters=max_active_clusters,
+            k=256,
+            num_tokens=num_tokens,
+        )
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=((256, 128, 256), (2, 1), True),
+            max_active_clusters=max_active_clusters,
+            k=256,
+            num_tokens=num_tokens,
         )
         # Single-expert sparse fixture produces 1 route tile (20 M-clusters),
         # which must fit in a single wave so graph replay tests both branches.
         gemm1_m_clusters = intermediate_size // gemm_tactic[0][0]
+        gemm2_m_clusters = hidden_size // gemm_tactic[0][0]
         assert gemm1_m_clusters <= max_active_clusters
 
         def make_batch(seed: int, *, sparse: bool = False):
@@ -2560,7 +2605,19 @@ class TestCuteDslMoeW4A16:
                     ids[local_mask] - local_expert_offset, minlength=num_local_experts
                 )
                 active_route_tiles = int(((local_counts + 31) // 32).sum().item())
-                assert gemm1_m_clusters * active_route_tiles > max_active_clusters
+                # Both GEMM1 (k_tiles=8) and GEMM2 (k_tiles=20) use 2 tile-info
+                # stages on this low-latency tile (route_tile=32), so the kernel
+                # enters dynamic atomic claiming strictly above
+                # (num_tile_info_stage + 1) == 3 waves.
+                min_dynamic_waves = 3
+                assert (
+                    gemm1_m_clusters * active_route_tiles
+                    > min_dynamic_waves * max_active_clusters
+                )
+                assert (
+                    gemm2_m_clusters * active_route_tiles
+                    > min_dynamic_waves * max_active_clusters
+                )
             scales = torch.rand(
                 (num_tokens, top_k),
                 dtype=torch.float32,
@@ -2815,6 +2872,125 @@ class TestCuteDslMoeW4A16:
             torch.cuda.synchronize()
             gc.collect()
             moe_w4a16._acquire_sched_counter(device)
+
+    def test_dynamic_counter_capture_pool_ready_and_fallback(self):
+        """First eager acquisition populates ready slots for immediate capture,
+        in-flight pending refills never query CUDA events during capture, and
+        fallback allocations stay distinct within one graph and release afterward."""
+        from flashinfer.fused_moe.cute_dsl.blackwell import moe_scheduler
+
+        device = torch.device("cuda")
+        dev_idx = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        # Ensure pool exists and reset to verify cold initial fill makes slots
+        # immediately ready on the very first eager call without user sync.
+        moe_scheduler.acquire_sched_counter(device)
+        with moe_scheduler._sched_counter_lock:
+            pool = moe_scheduler._sched_capture_pools[dev_idx]
+            saved_state = (
+                pool.active_chunk,
+                pool.next_idx,
+                list(pool.ready_chunks),
+                list(pool.pending_chunks),
+                pool.remaining,
+                pool.pending_slots,
+            )
+            pool.active_chunk = None
+            pool.next_idx = 0
+            pool.ready_chunks.clear()
+            pool.pending_chunks.clear()
+            pool.remaining = 0
+            pool.pending_slots = 0
+
+        capture_stream = torch.cuda.Stream(device=device)
+        try:
+            # 1) Single eager call synchronously readies the first chunk.
+            moe_scheduler.acquire_sched_counter(device)
+            with moe_scheduler._sched_counter_lock:
+                assert pool.remaining >= moe_scheduler._SCHED_CAPTURE_POOL_CHUNK
+
+            g = torch.cuda.CUDAGraph()
+            try:
+                with torch.cuda.graph(g, stream=capture_stream):
+                    c0, e0 = moe_scheduler.acquire_sched_counter(device)
+                assert e0 is None
+                with moe_scheduler._sched_counter_lock:
+                    assert len(pool.capture_fallbacks) == 0
+                    assert pool.active_chunk is not None
+                    base = pool.active_chunk.data_ptr()
+                    end = (
+                        base
+                        + pool.active_chunk.numel() * pool.active_chunk.element_size()
+                    )
+                    assert base <= c0.data_ptr() < end
+            finally:
+                g.reset()
+
+            # 2) Empty ready pool with a pending refill event must NOT call
+            # event.query() during capture (which would invalidate the stream)
+            # and must keep fallback addresses distinct within one graph.
+            pending_chunk = torch.zeros((4, 2), dtype=torch.int32, device=device)
+            pending_ev = torch.cuda.Event()
+            pending_ev.record(torch.cuda.current_stream(device))
+            with moe_scheduler._sched_counter_lock:
+                pool.active_chunk = None
+                pool.next_idx = 0
+                pool.ready_chunks.clear()
+                pool.pending_chunks = [(pending_chunk, pending_ev)]
+                pool.remaining = 0
+                pool.pending_slots = pending_chunk.size(0)
+
+            g_fb1 = torch.cuda.CUDAGraph()
+            g_fb2 = torch.cuda.CUDAGraph()
+            ptrs1 = []
+            ptrs2 = []
+            try:
+                with torch.cuda.graph(g_fb1, stream=capture_stream):
+                    for _ in range(4):
+                        c, _ = moe_scheduler.acquire_sched_counter(device)
+                        ptrs1.append(c.data_ptr())
+                assert len(set(ptrs1)) == 4
+                with moe_scheduler._sched_counter_lock:
+                    retained = sum(
+                        len(tensors) for _, tensors in pool.capture_fallbacks.values()
+                    )
+                    assert retained == 4
+
+                # Capturing a second graph without any eager call must replace
+                # the previous capture's fallback entries rather than growing
+                # unboundedly, while leaving both captured graphs replayable.
+                with torch.cuda.graph(g_fb2, stream=capture_stream):
+                    for _ in range(2):
+                        c, _ = moe_scheduler.acquire_sched_counter(device)
+                        ptrs2.append(c.data_ptr())
+                assert len(set(ptrs2)) == 2
+                with moe_scheduler._sched_counter_lock:
+                    retained = sum(
+                        len(tensors) for _, tensors in pool.capture_fallbacks.values()
+                    )
+                    assert retained == 2
+
+                g_fb1.replay()
+                g_fb2.replay()
+                torch.cuda.synchronize()
+            finally:
+                g_fb1.reset()
+                g_fb2.reset()
+        finally:
+            with moe_scheduler._sched_counter_lock:
+                (
+                    pool.active_chunk,
+                    pool.next_idx,
+                    pool.ready_chunks,
+                    pool.pending_chunks,
+                    pool.remaining,
+                    pool.pending_slots,
+                ) = saved_state
+
+        moe_scheduler.acquire_sched_counter(device)
+        with moe_scheduler._sched_counter_lock:
+            assert len(pool.capture_fallbacks) == 0
 
 
 # =============================================================================
@@ -7085,3 +7261,88 @@ def test_localized_mxfp8_intermediate_split_matches_full_width(
         )
     for d, out in enumerate(buffers["gemm1_out"]):
         assert domains.pointer_domain(out) == d
+
+
+@cute_dsl_available
+def test_sm107_gather_swiglu_can_implement_sfa_row_alignment():
+    """SFA gather uses 16 B cp.async.cg copies, so scale rows must be 16 B aligned."""
+    import cutlass
+    from flashinfer.fused_moe.cute_dsl.rubin.blockscaled_contiguous_gather_grouped_gemm_swiglu_fusion import (
+        Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel as Kernel,
+    )
+
+    def check(sf_dtype, sf_vec_size: int, k: int) -> bool:
+        return Kernel.can_implement(
+            cutlass.Float4E2M1FN,
+            cutlass.Float4E2M1FN,
+            sf_dtype,
+            sf_vec_size,
+            cutlass.BFloat16,
+            (128, 128, 128),
+            (128, 128, 256),
+            (1, 1),
+            128,
+            256,
+            k,
+            4,
+            "k",
+            "k",
+            "n",
+        )
+
+    assert not check(cutlass.Float8E8M0FNU, 32, 256)
+    assert check(cutlass.Float8E8M0FNU, 32, 512)
+    assert not check(cutlass.Float8E4M3FN, 16, 128)
+    assert check(cutlass.Float8E4M3FN, 16, 256)
+
+
+@cute_dsl_available
+@pytest.mark.skipif(not is_sm107(), reason="Rubin (SM107) CuTe-DSL MoE only")
+def test_sm107_cute_dsl_moe_enable_pdl_false():
+    """Disabling PDL must omit griddepcontrol instructions and match reference."""
+    from flashinfer import cute_dsl_fused_moe
+
+    num_tokens, hidden_size, intermediate_size = 64, 256, 512
+    num_experts, top_k = 8, 2
+    tensors = create_moe_tensors(
+        num_tokens=num_tokens,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+        num_local_experts=num_experts,
+        top_k=top_k,
+    )
+    api_inputs, ref_inputs = _prepare_moe_quant_mode_inputs(tensors, "w4a4")
+    common = dict(
+        token_selected_experts=tensors["token_selected_experts"],
+        token_final_scales=tensors["token_final_scales"],
+        w1_weight=tensors["w1_weight"],
+        w1_weight_sf=tensors["w1_weight_sf"],
+        w1_alpha=tensors["w1_alpha"],
+        w2_weight=tensors["w2_weight"],
+        w2_weight_sf=tensors["w2_weight_sf"],
+        w2_alpha=tensors["w2_alpha"],
+        num_experts=num_experts,
+        top_k=top_k,
+        num_local_experts=num_experts,
+        quant_mode="w4a4",
+        **api_inputs,
+    )
+    out_no_pdl = cute_dsl_fused_moe(**common, enable_pdl=False)
+    out_pdl = cute_dsl_fused_moe(**common, enable_pdl=True)
+    torch.cuda.synchronize()
+    ref = _compute_moe_quant_mode_reference(
+        tensors,
+        "w4a4",
+        token_selected_experts=tensors["token_selected_experts"],
+        token_final_scales=tensors["token_final_scales"],
+        num_tokens=num_tokens,
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_local_experts=num_experts,
+        **ref_inputs,
+    )
+    _assert_moe_quant_mode_reference(out_no_pdl, ref, "w4a4")
+    _assert_moe_quant_mode_reference(out_pdl, ref, "w4a4")

@@ -120,60 +120,6 @@ def test_unmatched_scope_does_not_prepare_gpu_dependencies(tmp_path, wrapper):
     assert not marker.exists()
 
 
-@pytest.mark.parametrize("dry_run,absolute", [(False, False), (True, True)])
-def test_bi_only_scope_runs_qualifier_instead_of_claiming_an_empty_pass(
-    tmp_path, dry_run, absolute
-):
-    scripts = tmp_path / "scripts"
-    scripts.mkdir()
-    for name in (
-        "task_test_multi_gpu_comm_kernels.sh",
-        "test_utils.sh",
-        "test_path_scope.sh",
-        "test_run_status.sh",
-        "test_run_status.py",
-    ):
-        shutil.copy(REPO_ROOT / "scripts/infra" / name, scripts / name)
-    marker = tmp_path / "setup-called"
-    (scripts / "setup_test_env.sh").write_text(
-        f'install_and_verify() {{ touch "{marker}"; }}\n'
-    )
-    scope = tmp_path / "tests/moe_ep"
-    scope.mkdir(parents=True)
-    (scope / "test_bf16_megamoe_batch_invariant.py").write_text(
-        "import pytest\n@pytest.mark.gpu_resources(count=2, launcher='torchrun', ranks=2)\ndef test_placeholder(): raise AssertionError('qualifier owns this case')\n"
-    )
-    output = tmp_path / "qualifier-args"
-    (scope / "qualify_batch_invariant.py").write_text(
-        f'import sys\nfrom pathlib import Path\nPath({str(output)!r}).write_text(" ".join(sys.argv[1:]))\n'
-    )
-    env = dict(
-        os.environ,
-        PYTHONPATH=str(REPO_ROOT),
-        TEST_PATH=str(scope / "test_bf16_megamoe_batch_invariant.py")
-        if absolute
-        else "tests/moe_ep/test_bf16_megamoe_batch_invariant.py",
-        PIP_CONSTRAINT=os.devnull,
-        JUNIT_DIR=str(tmp_path / "junit"),
-    )
-    result = subprocess.run(
-        [
-            "bash",
-            str(scripts / "task_test_multi_gpu_comm_kernels.sh"),
-            *(["--dry-run"] if dry_run else []),
-        ],
-        cwd=tmp_path,
-        env=env,
-        text=True,
-        capture_output=True,
-        timeout=10,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    arguments = output.read_text().split()
-    assert ("--plan" in arguments) is dry_run
-    assert marker.exists() is not dry_run
-
-
 @pytest.mark.parametrize(
     "paths,cuda,installed",
     [
@@ -241,12 +187,14 @@ def test_directory_handoff_preserves_scope_exclusions_and_python_encodings(tmp_p
     shutil.copy(
         REPO_ROOT / "scripts/infra/task_test_multi_gpu_comm_kernels.sh", scripts
     )
-    (scripts / "test_utils.sh").write_text("""
+    (scripts / "test_utils.sh").write_text(
+        """
 test_status_begin() { :; }
 test_status_complete() { :; }
 parse_args() { DRY_RUN=true; EXIT_CODE=0; }
 print_test_mode_banner() { :; }
-""")
+"""
+    )
     (scripts / "task_run_unit_tests.sh").write_text(
         f'exec {shlex.quote(sys.executable)} {shlex.quote(str(REPO_ROOT / "scripts/infra/unit_test_runner.py"))} plan "$@"\n'
     )
@@ -262,7 +210,7 @@ print_test_mode_banner() { :; }
             content = source.encode()
         (scope / f"test_case_{index}.py").write_bytes(content)
     (scope / "test_bf16_megamoe_batch_invariant.py").write_text(
-        "import pytest\n@pytest.mark.gpu_resources(count=4)\ndef test_owned(): pass\nraise AssertionError('qualifier owns collection')\n"
+        "import pytest\n@pytest.mark.gpu_resources(count=4)\ndef test_owned(): pass\n"
     )
     qualifier = tmp_path / "qualified"
     (scope / "qualify_batch_invariant.py").write_text(
@@ -287,8 +235,8 @@ print_test_mode_banner() { :; }
     )
     assert result.returncode == 0, result.stdout + result.stderr
     manifest = json.loads((tmp_path / "junit/multi-gpu/manifest.json").read_text())
-    assert len(manifest["plan"]["nodeids"]) == 17
-    assert qualifier.exists()
+    assert len(manifest["plan"]["nodeids"]) == 18
+    assert not qualifier.exists()
 
 
 def test_multi_node_dry_run_preserves_execution_reports(tmp_path):

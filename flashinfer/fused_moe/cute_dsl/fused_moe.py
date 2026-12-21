@@ -75,6 +75,7 @@ from ...cute_dsl.utils import convert_sf_to_mma_layout
 from ...cute_dsl.utils import require_cute_dsl_arch as _require_cute_dsl_arch_for
 from ...quantization.kernels.nvfp4_quantize import (
     SF_LAYOUT_128x4,
+    _nvfp4_quantize_per_token_cute_dsl,
     nvfp4_quantize_per_token_cute_dsl,
 )
 from ...quantization.nvfp4_quantization_utils import (
@@ -101,6 +102,7 @@ from .moe_utils import (
     PRE_FC2_CLUSTER_SHAPE,
     validate_cute_dsl_moe_situ_config,
 )
+from .blackwell.moe_finalize import moe_unpermute
 from .blockscaled_contiguous_gather_grouped_gemm_act_fusion import (
     blockscaled_contiguous_gather_grouped_gemm_act_fusion,
 )
@@ -684,8 +686,8 @@ def _moe_core_impl(
     weight_dtype: Optional[str] = None,
     gemm1_k_steps: Optional[int] = None,
     gemm2_k_steps: Optional[int] = None,
-    gemm1_use_clc_scheduler: bool = True,
-    gemm2_use_clc_scheduler: bool = False,
+    gemm1_use_dynamic_scheduler: bool = True,
+    gemm2_use_dynamic_scheduler: bool = True,
     swap_ab: bool = False,
 ) -> torch.Tensor:
     """Core MoE implementation shared by functional and wrapper APIs.
@@ -1014,11 +1016,11 @@ def _moe_core_impl(
         finalize_gemm = launch_finalize_gemm
         gemm1_options: Dict[str, Any] = {
             "k_steps": gemm1_k_steps,
-            "use_clc_scheduler": gemm1_use_clc_scheduler,
+            "use_dynamic_scheduler": gemm1_use_dynamic_scheduler,
         }
         gemm2_options: Dict[str, Any] = {
             "k_steps": gemm2_k_steps,
-            "use_clc_scheduler": gemm2_use_clc_scheduler,
+            "use_dynamic_scheduler": gemm2_use_dynamic_scheduler,
         }
     else:
         gather_gemm = blockscaled_contiguous_gather_grouped_gemm_act_fusion
@@ -1330,24 +1332,39 @@ def _moe_core_impl(
             **gemm1_options,
         )
     if use_per_token_activation:
-        quantizer_options = {}
         if swap_ab:
-            quantizer_options = {
-                "valid_rows": total_num_padded_tokens,
-                "row_limits": tile_idx_to_mn_limit,
-                "rows_per_group": tile_size,
-                "sf_rows_per_group": (tile_size + 127) // 128 * 128,
-            }
-        intermediate, intermediate_sf, intermediate_per_token_scale = (
-            nvfp4_quantize_per_token_cute_dsl(
-                intermediate,
-                fc2_input_scale,
-                sf_layout=SF_LAYOUT_128x4,
-                enable_pdl=enable_pdl,
-                nvfp4_4over6=nvfp4_4over6,
-                **quantizer_options,
+            expected_active_rows = max(
+                tile_size,
+                (num_tokens * top_k * num_local_experts) // max(num_experts, 1),
             )
-        )
+            # Dynamic-N Swap-AB GEMM2 only reads scale rows up to the 16-row MMA
+            # alignment boundary inside each routed group; skip zeroing trailing
+            # unread inactive rows.
+            intermediate, intermediate_sf, intermediate_per_token_scale = (
+                _nvfp4_quantize_per_token_cute_dsl(
+                    intermediate,
+                    fc2_input_scale,
+                    sf_layout=SF_LAYOUT_128x4,
+                    enable_pdl=enable_pdl,
+                    nvfp4_4over6=nvfp4_4over6,
+                    valid_rows=total_num_padded_tokens,
+                    row_limits=tile_idx_to_mn_limit,
+                    rows_per_group=tile_size,
+                    sf_rows_per_group=(tile_size + 127) // 128 * 128,
+                    expected_rows=min(intermediate.shape[0], expected_active_rows),
+                    sf_zero_alignment=16 if tile_size % 16 == 0 else 0,
+                )
+            )
+        else:
+            intermediate, intermediate_sf, intermediate_per_token_scale = (
+                nvfp4_quantize_per_token_cute_dsl(
+                    intermediate,
+                    fc2_input_scale,
+                    sf_layout=SF_LAYOUT_128x4,
+                    enable_pdl=enable_pdl,
+                    nvfp4_4over6=nvfp4_4over6,
+                )
+            )
         intermediate_sf = convert_sf_to_mma_layout(
             intermediate_sf,
             m=intermediate_sf.shape[0] if swap_ab else intermediate.shape[0],
@@ -1467,8 +1484,6 @@ def _moe_core_impl(
 
     # Step 4: Deterministic routing-weight reduction
     if not use_fused_finalize:
-        from .blackwell.moe_finalize import moe_unpermute
-
         moe_unpermute(
             permuted_input=gemm2_output,
             output=moe_output,
@@ -1478,6 +1493,9 @@ def _moe_core_impl(
             top_k=top_k,
             input_is_expanded=not swap_ab,
             enable_pdl=enable_pdl,
+            expected_active_slots=max(
+                1, (top_k * num_local_experts) // max(num_experts, 1)
+            ),
         )
 
     return moe_output[:num_tokens]
@@ -1498,6 +1516,7 @@ class CuteDslMoEWrapper:
 
     Supported architectures: SM100, SM103, and SM107. W4A8 and W8A8 are limited to
     SM100 and SM103.
+    SM8x runs the SM80 path of :func:`cute_dsl_fused_moe`.
 
     Attributes:
         num_experts: Total number of experts.
@@ -1535,7 +1554,7 @@ class CuteDslMoEWrapper:
         ...     output = moe.run(x, x_sf, topk_ids, topk_weights, w1, w1_sf, ...)
     """
 
-    @supported_compute_capability([100, 103, 107])
+    @supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
     @flashinfer_api
     def __init__(
         self,
@@ -1713,6 +1732,16 @@ class CuteDslMoEWrapper:
                 and torch.cuda.get_device_capability(device_obj) == (10, 7)
             ):
                 raise ValueError(f"quant_mode={quant_mode!r} is not supported on SM107")
+            if (
+                quant_mode == "mxfp8"
+                and device_obj.type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability(device_obj)[0] == 8
+            ):
+                raise NotImplementedError(
+                    "On SM8x CuTe-DSL MoE runs W4A4, W4A16 and W4A8 on packed weights, "
+                    "not quant_mode='mxfp8'."
+                )
 
         # Persistent CUDA resources for async-memset / GEMM1 overlap. These
         # are created outside graph capture (so they can be reused inside it)
@@ -1844,8 +1873,8 @@ class CuteDslMoEWrapper:
         nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
         gemm1_k_steps: Optional[int] = None,
         gemm2_k_steps: Optional[int] = None,
-        gemm1_use_clc_scheduler: bool = True,
-        gemm2_use_clc_scheduler: bool = False,
+        gemm1_use_dynamic_scheduler: bool = True,
+        gemm2_use_dynamic_scheduler: bool = True,
         gemm2_raster_along_m: bool = False,
         gemm2_epilogue: Optional[Tuple[int, ...]] = None,
         **kwargs,
@@ -1899,8 +1928,8 @@ class CuteDslMoEWrapper:
             nvfp4_4over6=nvfp4_4over6,
             gemm1_k_steps=gemm1_k_steps,
             gemm2_k_steps=gemm2_k_steps,
-            gemm1_use_clc_scheduler=gemm1_use_clc_scheduler,
-            gemm2_use_clc_scheduler=gemm2_use_clc_scheduler,
+            gemm1_use_dynamic_scheduler=gemm1_use_dynamic_scheduler,
+            gemm2_use_dynamic_scheduler=gemm2_use_dynamic_scheduler,
             swap_ab=self.swap_ab,
             gemm2_raster_along_m=gemm2_raster_along_m,
             gemm2_epilogue=gemm2_epilogue,
@@ -1939,6 +1968,7 @@ class CuteDslMoEWrapper:
         x_sf : Optional[torch.Tensor]
             Scale factors for W4A4, W4A8, or W8A8;
             must be ``None`` for ``quant_mode="w4a16"``.
+            On SM8x, W4A4's are linear per token, ``[num_tokens, K / 16]``.
         token_selected_experts : torch.Tensor
             Expert assignments of shape ``[num_tokens, top_k]``.
         token_final_scales : torch.Tensor
@@ -1975,6 +2005,25 @@ class CuteDslMoEWrapper:
         torch.Tensor
             Output tensor of shape ``[num_tokens, hidden_size]``.
         """
+        if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 8:
+            # SM8x: the functional API's SM80 path under this configuration.
+            if w2_weight.shape[1] != self.hidden_size:
+                raise ValueError(
+                    f"w2_weight has {w2_weight.shape[1]} output rows, expected "
+                    f"hidden_size={self.hidden_size}"
+                )
+            return cute_dsl_fused_moe(
+                x, x_sf, token_selected_experts, token_final_scales, w1_weight, w1_weight_sf,
+                w1_alpha, fc2_input_scale, w2_weight, w2_weight_sf, w2_alpha, self.num_experts,
+                self.top_k, self.num_local_experts, self.local_expert_offset, self.output_dtype,
+                enable_pdl=self.enable_pdl, activation_type=self.activation_type.value,
+                swiglu_alpha=self.swiglu_alpha, swiglu_beta=self.swiglu_beta,
+                swiglu_limit=self.swiglu_limit, situ_beta=self.situ_beta,
+                situ_linear_beta=self.situ_linear_beta, quant_mode=self.quant_mode,
+                per_token_scale=per_token_scale, tactic=tactic, nvfp4_4over6=nvfp4_4over6,
+                clamped_relu2_limit=self.clamped_relu2_limit,
+                routing_weights_before_fc2=self.routing_weights_before_fc2,
+            )  # fmt: skip
         validate_pre_fc2_options(
             self.routing_weights_before_fc2,
             per_token_scale=per_token_scale is not None,
@@ -2087,6 +2136,16 @@ class CuteDslMoEWrapper:
 
     def get_valid_tactics(self) -> list:
         """Return list of valid tactics for this MoE configuration."""
+        cuda = torch.cuda.is_available()
+        if (
+            cuda and torch.cuda.get_device_capability(self.device)[0] == 8
+        ):  # SM80 W4A16 path
+            from ..w4a16_moe_sm80 import _W4A16_SM80_PER_TOKEN_TACTICS
+            from ..prepare import W4A16_SM80_TACTICS
+
+            # W4A4 may run per token, on a subset of the tactics
+            pt = self.quant_mode == "w4a4"
+            return list(_W4A16_SM80_PER_TOKEN_TACTICS if pt else W4A16_SM80_TACTICS)
         if self.routing_weights_before_fc2:
             return [DEFAULT_BLACKWELL_MOE_TACTIC]
         if self.swap_ab and self.quant_mode != "w4a16":
@@ -2180,8 +2239,8 @@ def _cute_dsl_fused_moe_impl(
     sm_count: Optional[int] = None,
     gemm1_k_steps: Optional[int] = None,
     gemm2_k_steps: Optional[int] = None,
-    gemm1_use_clc_scheduler: bool = True,
-    gemm2_use_clc_scheduler: bool = False,
+    gemm1_use_dynamic_scheduler: bool = True,
+    gemm2_use_dynamic_scheduler: bool = True,
     swap_ab: bool = False,
     routing_weights_before_fc2: bool = False,
     localized_options: Optional[dict] = None,
@@ -2236,8 +2295,8 @@ def _cute_dsl_fused_moe_impl(
         sm_count=sm_count,
         gemm1_k_steps=gemm1_k_steps,
         gemm2_k_steps=gemm2_k_steps,
-        gemm1_use_clc_scheduler=gemm1_use_clc_scheduler,
-        gemm2_use_clc_scheduler=gemm2_use_clc_scheduler,
+        gemm1_use_dynamic_scheduler=gemm1_use_dynamic_scheduler,
+        gemm2_use_dynamic_scheduler=gemm2_use_dynamic_scheduler,
         swap_ab=swap_ab,
         localized_options=localized_options,
         gemm2_raster_along_m=gemm2_raster_along_m,
@@ -2245,7 +2304,7 @@ def _cute_dsl_fused_moe_impl(
     )
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 @flashinfer_api(trace=cute_dsl_fused_moe_trace)
 def cute_dsl_fused_moe(
     x: torch.Tensor,
@@ -2297,6 +2356,9 @@ def cute_dsl_fused_moe(
     Supported architectures: SM100, SM103, and SM107. W4A8 and W8A8 are limited to
     SM100 and SM103. This is the simple functional API; for CUDA-graph support
     use :class:`CuteDslMoEWrapper` instead.
+    SM8x runs W4A4 and W4A16 on the packed weights of
+    :func:`prepare_sm80_nvfp4_weights` in ``w1_weight_sf`` and ``w2_weight_sf``, W4A8 on
+    those of :func:`prepare_sm80_mxfp4_weights` (their global scales in the alphas).
 
     Auto-tuning is controlled by the :func:`autotune` context manager::
 
@@ -2311,6 +2373,7 @@ def cute_dsl_fused_moe(
     x_sf : Optional[torch.Tensor]
         Scale factors for W4A4, W4A8, or W8A8;
         must be ``None`` for ``quant_mode="w4a16"``.
+        On SM8x, W4A4's are linear per token, ``[num_tokens, K / 16]``.
     token_selected_experts : torch.Tensor
         Expert assignments of shape ``[num_tokens, top_k]``.
     token_final_scales : torch.Tensor
@@ -2501,6 +2564,10 @@ def cute_dsl_fused_moe(
     """
     quant_mode = _canonicalize_quant_mode(quant_mode)
     recipe_kwargs = _cute_dsl_recipe_kwargs(nvfp4_4over6, quant_mode, per_token_scale)
+    if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 8:
+        from ..w4a16_moe_sm80 import sm8x_cute_dsl_fused_moe_nvfp4
+
+        return sm8x_cute_dsl_fused_moe_nvfp4(locals())
     _require_cute_dsl_arch_for(x.device, native_only=True)
     if swap_ab:
         from ..prepare import _cute_dsl_gated_weight_group_size
@@ -2701,7 +2768,7 @@ def cute_dsl_fused_moe(
     return best_runner(inputs, tactic=best_tactic, **call_kwargs)
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107])
 @flashinfer_api(trace=cute_dsl_fused_moe_trace)
 def cute_dsl_fused_moe_nvfp4(
     x: torch.Tensor,
@@ -2798,7 +2865,7 @@ def cute_dsl_fused_moe_nvfp4(
     )
 
 
-@supported_compute_capability([100, 103])
+@supported_compute_capability([80, 86, 87, 89, 100, 103])
 @flashinfer_api(trace=cute_dsl_fused_moe_mxfp8_mxfp4_trace)
 def cute_dsl_fused_moe_mxfp8_mxfp4(
     x: torch.Tensor,
@@ -2884,7 +2951,7 @@ class CuteDslMxfp8Mxfp4MoEWrapper(CuteDslMoEWrapper):
     instance to that call's CUDA stream; create one wrapper per stream.
     """
 
-    @supported_compute_capability([100, 103])
+    @supported_compute_capability([80, 86, 87, 89, 100, 103])
     @flashinfer_api
     def __init__(
         self,

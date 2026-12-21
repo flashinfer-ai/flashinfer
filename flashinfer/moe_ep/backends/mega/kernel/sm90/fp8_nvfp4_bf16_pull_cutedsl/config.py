@@ -31,6 +31,7 @@ class Sm90_Fp8_Nvfp4_Bf16_PullCutedsl_MegaMoeConfig(
     nvfp4_fc1_k256_overlap: bool | None = field(default=None, kw_only=True)
     _weight_format: ClassVar[str] = "NVFP4"
     _kind_contract: ClassVar[str] = "NVFP4 x FP8"
+    _supports_relu2_and_unfinalized: ClassVar[bool] = False
 
     def _validate_weight_format(self) -> None:
         validate_nvfp4_kperm(self.nvfp4_kperm)

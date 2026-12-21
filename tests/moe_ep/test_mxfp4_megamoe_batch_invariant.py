@@ -7,6 +7,8 @@ import os
 
 import pytest
 
+from tests.comm.test_helpers.distributed import gpu_cases
+
 from .test_nvfp4_megamoe_batch_invariant import (
     _assert_bits,
     _gather_packed_rows,
@@ -15,7 +17,7 @@ from .test_nvfp4_megamoe_batch_invariant import (
     _problem,
 )
 
-pytestmark = pytest.mark.gpu
+pytestmark = [pytest.mark.gpu, pytest.mark.megamoe_bi]
 _ieee_matmul = _ieee_precision_fixture
 KINDS = ("mxfp4_mxfp8", "mxfp4")
 PROVIDERS = ("standard", "genphase")
@@ -484,12 +486,12 @@ def test_mxfp4_batch_invariant_independent_reference(
         assert error.item() < (0.06 if kind == "mxfp4" else 0.02)
 
 
-@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
 @pytest.mark.parametrize("kind", KINDS)
 @pytest.mark.parametrize("provider", PROVIDERS)
 @pytest.mark.parametrize("early", (False, True))
 def test_mxfp4_batch_invariant_expert_parallel(
-    kind, provider, early, request, _ieee_matmul
+    ep_world_size, kind, provider, early, request, _ieee_matmul
 ):
     from flashinfer import moe_ep
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel

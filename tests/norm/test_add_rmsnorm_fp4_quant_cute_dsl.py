@@ -18,6 +18,11 @@ Unit tests for Fused Add + RMSNorm + FP4 Quantization using CuTe-DSL backend.
 import pytest
 import torch
 
+from tests.infra.test_helpers.parametrize import (
+    pairwise_product_cases,
+    parametrize_product,
+)
+
 from flashinfer.cute_dsl.utils import is_cute_dsl_arch_supported
 
 pytestmark = pytest.mark.skipif(
@@ -181,14 +186,15 @@ blackwell_required = pytest.mark.skipif(
 class TestAddRMSNormFP4QuantCuteDSL:
     """Tests for CuTe-DSL Add + RMSNorm + FP4 Quantization."""
 
-    @pytest.mark.parametrize(
-        "batch_size", [1, 4, 16, 32, 7, 13, 128, 512, 1000, 8192, 16384]
+    @parametrize_product(
+        {
+            "eps": [1e-5, 1e-6],
+            "dtype": [torch.float16, torch.bfloat16],
+            "hidden_size": [64, 128, 256, 512, 1024, 1536, 2048, 4096, 8192],
+            "batch_size": [1, 4, 16, 32, 7, 13, 128, 512, 1000, 8192, 16384],
+        },
+        regular=pairwise_product_cases,
     )
-    @pytest.mark.parametrize(
-        "hidden_size", [64, 128, 256, 512, 1024, 1536, 2048, 4096, 8192]
-    )
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-    @pytest.mark.parametrize("eps", [1e-5, 1e-6])
     def test_add_rmsnorm_fp4quant_2d(self, batch_size, hidden_size, dtype, eps):
         """Test fused Add + RMSNorm + FP4 quantization with 2D input."""
         from flashinfer.cute_dsl.add_rmsnorm_fp4quant import (
@@ -239,10 +245,15 @@ class TestAddRMSNormFP4QuantCuteDSL:
             tight_pct=0.99,
         )
 
-    @pytest.mark.parametrize("batch_size", [1, 4, 3, 7, 128])
-    @pytest.mark.parametrize("seq_len", [16, 64, 128, 37])
-    @pytest.mark.parametrize("hidden_size", [128, 256, 1536, 4096, 8192])
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize_product(
+        {
+            "dtype": [torch.float16, torch.bfloat16],
+            "hidden_size": [128, 256, 1536, 4096, 8192],
+            "seq_len": [16, 64, 128, 37],
+            "batch_size": [1, 4, 3, 7, 128],
+        },
+        regular=pairwise_product_cases,
+    )
     def test_add_rmsnorm_fp4quant_3d(self, batch_size, seq_len, hidden_size, dtype):
         """Test fused Add + RMSNorm + FP4 quantization with 3D input."""
         from flashinfer.cute_dsl.add_rmsnorm_fp4quant import (
@@ -354,9 +365,14 @@ class TestAddRMSNormFP4QuantCuteDSL:
 class TestAddRMSNormFP4QuantMXFP4:
     """Tests for MXFP4 format (block_size=32, UE8M0 scales)."""
 
-    @pytest.mark.parametrize("batch_size", [1, 4, 16, 7, 128, 8192])
-    @pytest.mark.parametrize("hidden_size", [128, 256, 512, 1536, 2048, 4096])
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize_product(
+        {
+            "dtype": [torch.float16, torch.bfloat16],
+            "hidden_size": [128, 256, 512, 1536, 2048, 4096],
+            "batch_size": [1, 4, 16, 7, 128, 8192],
+        },
+        regular=pairwise_product_cases,
+    )
     def test_mxfp4_basic(self, batch_size, hidden_size, dtype):
         """Test MXFP4 format (block_size=32, UE8M0 scales)."""
         from flashinfer.cute_dsl.add_rmsnorm_fp4quant import (
@@ -489,9 +505,14 @@ class TestFusedVsSeparateFP4Quantize:
     standalone fp4_quantize function.
     """
 
-    @pytest.mark.parametrize("batch_size", [1, 4, 16, 128])
-    @pytest.mark.parametrize("hidden_size", [64, 256, 512, 1024, 2048, 4096])
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize_product(
+        {
+            "dtype": [torch.float16, torch.bfloat16],
+            "hidden_size": [64, 256, 512, 1024, 2048, 4096],
+            "batch_size": [1, 4, 16, 128],
+        },
+        regular=pairwise_product_cases,
+    )
     def test_nvfp4_fused_matches_separate(self, batch_size, hidden_size, dtype):
         """
         Compare fused kernel against separate add + RMSNorm + fp4_quantize for NVFP4.
@@ -597,9 +618,14 @@ class TestFusedVsSeparateFP4Quantize:
             msg="Dequantized outputs from fused and separate paths should match closely",
         )
 
-    @pytest.mark.parametrize("batch_size", [1, 4, 16, 128])
-    @pytest.mark.parametrize("hidden_size", [128, 256, 512, 1024, 2048, 4096])
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize_product(
+        {
+            "dtype": [torch.float16, torch.bfloat16],
+            "hidden_size": [128, 256, 512, 1024, 2048, 4096],
+            "batch_size": [1, 4, 16, 128],
+        },
+        regular=pairwise_product_cases,
+    )
     def test_mxfp4_fused_matches_separate(self, batch_size, hidden_size, dtype):
         """
         Compare fused kernel against separate add + RMSNorm + fp4_quantize for MXFP4.
@@ -926,9 +952,14 @@ def unswizzle_sf(
 class TestSwizzledScaleFactors:
     """Tests for swizzled scale factor output layout."""
 
-    @pytest.mark.parametrize("batch_size", [1, 16, 128, 256])
-    @pytest.mark.parametrize("hidden_size", [512, 1024, 2048, 4096])
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize_product(
+        {
+            "dtype": [torch.float16, torch.bfloat16],
+            "hidden_size": [512, 1024, 2048, 4096],
+            "batch_size": [1, 16, 128, 256],
+        },
+        regular=pairwise_product_cases,
+    )
     def test_nvfp4_swizzled_vs_unswizzled(self, batch_size, hidden_size, dtype):
         """
         Test that swizzled output, when unswizzled, matches the non-swizzled output.
@@ -1004,9 +1035,14 @@ class TestSwizzledScaleFactors:
             block_scale_unswizzled.view(torch.uint8), block_scale_ref.view(torch.uint8)
         )
 
-    @pytest.mark.parametrize("batch_size", [1, 16, 128, 256])
-    @pytest.mark.parametrize("hidden_size", [512, 1024, 2048, 4096])
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize_product(
+        {
+            "dtype": [torch.float16, torch.bfloat16],
+            "hidden_size": [512, 1024, 2048, 4096],
+            "batch_size": [1, 16, 128, 256],
+        },
+        regular=pairwise_product_cases,
+    )
     def test_mxfp4_swizzled_vs_unswizzled(self, batch_size, hidden_size, dtype):
         """
         Test that swizzled output, when unswizzled, matches the non-swizzled output.
@@ -1325,9 +1361,14 @@ class TestAutoAllocation:
 class TestResidualInPlaceUpdate:
     """Tests to verify that the residual tensor is updated in-place with input + residual."""
 
-    @pytest.mark.parametrize("batch_size", [1, 4, 16, 128, 512])
-    @pytest.mark.parametrize("hidden_size", [256, 512, 1024, 4096])
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize_product(
+        {
+            "dtype": [torch.float16, torch.bfloat16],
+            "hidden_size": [256, 512, 1024, 4096],
+            "batch_size": [1, 4, 16, 128, 512],
+        },
+        regular=pairwise_product_cases,
+    )
     def test_residual_inplace_update_2d(self, batch_size, hidden_size, dtype):
         """Test that residual is updated in-place for 2D input."""
         from flashinfer.cute_dsl.add_rmsnorm_fp4quant import add_rmsnorm_fp4quant
@@ -1358,10 +1399,15 @@ class TestResidualInPlaceUpdate:
             msg="Residual should be exactly input + original_residual",
         )
 
-    @pytest.mark.parametrize("batch_size", [1, 4, 16])
-    @pytest.mark.parametrize("seq_len", [16, 64, 128])
-    @pytest.mark.parametrize("hidden_size", [256, 1024, 4096])
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize_product(
+        {
+            "dtype": [torch.float16, torch.bfloat16],
+            "hidden_size": [256, 1024, 4096],
+            "seq_len": [16, 64, 128],
+            "batch_size": [1, 4, 16],
+        },
+        regular=pairwise_product_cases,
+    )
     def test_residual_inplace_update_3d(self, batch_size, seq_len, hidden_size, dtype):
         """Test that residual is updated in-place for 3D input."""
         from flashinfer.cute_dsl.add_rmsnorm_fp4quant import add_rmsnorm_fp4quant
@@ -1631,9 +1677,14 @@ class TestResidualInPlaceUpdate:
 class TestOutputBothSFLayouts:
     """Tests for output_both_sf_layouts=True which returns both swizzled and unswizzled SFs."""
 
-    @pytest.mark.parametrize("batch_size", [1, 16, 128, 256])
-    @pytest.mark.parametrize("hidden_size", [256, 512, 1024, 4096])
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize_product(
+        {
+            "dtype": [torch.float16, torch.bfloat16],
+            "hidden_size": [256, 512, 1024, 4096],
+            "batch_size": [1, 16, 128, 256],
+        },
+        regular=pairwise_product_cases,
+    )
     def test_nvfp4_both_sf_layouts_basic(self, batch_size, hidden_size, dtype):
         """
         Test that output_both_sf_layouts=True returns 3 tensors and both SFs are correct.
@@ -1712,9 +1763,14 @@ class TestOutputBothSFLayouts:
             block_scale_ref_unswizzled.view(torch.uint8),
         ), "Unswizzled-from-swizzled scale factors should match reference"
 
-    @pytest.mark.parametrize("batch_size", [1, 16, 128, 256])
-    @pytest.mark.parametrize("hidden_size", [256, 512, 1024, 4096])
-    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @parametrize_product(
+        {
+            "dtype": [torch.float16, torch.bfloat16],
+            "hidden_size": [256, 512, 1024, 4096],
+            "batch_size": [1, 16, 128, 256],
+        },
+        regular=pairwise_product_cases,
+    )
     def test_mxfp4_both_sf_layouts_basic(self, batch_size, hidden_size, dtype):
         """
         Test that output_both_sf_layouts=True returns 3 tensors for MXFP4 format.

@@ -1385,6 +1385,8 @@ def _legacy_block_fp8_shared(pack, view, logits, bias, config, num_shared):
     ],
 )
 def test_block_fp8_fused_shared_experts_match_legacy(variant, num_shared):
+    if get_compute_capability(torch.device("cuda"))[0] < 10:
+        pytest.skip("the legacy flat FP8 launcher runs on the SM100 family only")
     pack, weights, config, view, (logits, bias) = _make_shared_expert_case(
         variant, num_shared=num_shared
     )
@@ -1395,6 +1397,8 @@ def test_block_fp8_fused_shared_experts_match_legacy(variant, num_shared):
 
 @pytest.mark.parametrize("activation", (GeGLU(), ReLU2()))
 def test_mxfp8_new_activations_match_flat_launcher(activation):
+    if get_compute_capability(torch.device("cuda"))[0] < 10:
+        pytest.skip("the legacy flat FP8 launcher runs on the SM100 family only")
     pack, weights, config, view, (logits, bias) = _make_shared_expert_case(
         QuantConfig(weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8),
         num_shared=0,

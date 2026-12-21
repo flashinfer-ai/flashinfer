@@ -302,13 +302,11 @@ class _RecordingModule:
         return getattr(self._module, name)
 
     def moe_a2a_dispatch(self, *args):
-        assert args[10] is False, "CFT counted writes requested"
-        self._launches.append(("dispatch", _protocol(args[13])))
+        self._launches.append(("dispatch", _protocol(args[12])))
         return self._module.moe_a2a_dispatch(*args)
 
     def moe_a2a_combine(self, *args):
-        assert args[11] is False, "CFT counted writes requested"
-        self._launches.append(("combine", _protocol(args[17])))
+        self._launches.append(("combine", _protocol(args[16])))
         return self._module.moe_a2a_combine(*args)
 
 
@@ -790,20 +788,67 @@ CASES += [
 ]
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param(
-            *case.values,
-            marks=[
-                *case.marks,
-                pytest.mark.gpu_resources(count=case.values[0].ep_size),
-            ],
-            id=case.id,
-        )
-        for case in CASES
-    ],
+# Cake's kernels are built for sm_100/sm_103 only, and the sentinel kernels
+# (moe_alltoall_sentinel.cuh) for sm_100/sm_103/sm_107 only. Marking those cases
+# at collection skips them before any rank is spawned.
+_SENTINEL_SKIP = pytest.mark.skipif(
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability(0) not in ((10, 0), (10, 3), (10, 7)),
+    reason="the sentinel protocol has kernels for sm_100, sm_103 and sm_107 only",
 )
+
+
+def _arch_marks(case: Case) -> list:
+    if case.backend == "cake":
+        return [pytest.mark.arch_blackwell]
+    return [_SENTINEL_SKIP] if case.mode == "sentinel" else []
+
+
+# Each case spawns one process per rank. The regular lane runs every model
+# shape at one token count (the three EP4 shapes together cover 1, 128 and
+# 1024 tokens; the EP8 shapes cost nothing on smaller runners), and drops
+# round sequences and combines that repeat another case's protocol path.
+# --full runs every case.
+_FULL_ONLY_CASES = frozenset(
+    (
+        "model-gpt_oss-ep4-tokens1",
+        "model-gpt_oss-ep4-tokens128",
+        "model-deepseek_v4_flash-ep4-tokens128",
+        "model-deepseek_v4_flash-ep4-tokens1024",
+        "model-deepseek_v41_flash_dspark-ep4-tokens1",
+        "model-deepseek_v41_flash_dspark-ep4-tokens1024",
+        # auto takes the sentinel protocol for every round on sm_10x and the
+        # fence protocol elsewhere: the sentinel and fence graph cases.
+        "round-sequence-ep4-auto-graph",
+        # The round sequences combine BF16 from the workspace.
+        "combine-bf16-workspace",
+    )
+)
+assert _FULL_ONLY_CASES.issubset(case.id for case in CASES)
+
+
+def pytest_generate_tests(metafunc):
+    if metafunc.definition.name != "test_nvlink_one_sided":
+        return
+    full = metafunc.config.getoption("--full")
+    metafunc.parametrize(
+        "case",
+        [
+            pytest.param(
+                *case.values,
+                marks=[
+                    *case.marks,
+                    *_arch_marks(case.values[0]),
+                    pytest.mark.gpu_resources(count=case.values[0].ep_size),
+                ],
+                id=case.id,
+            )
+            for case in CASES
+            if full or case.id not in _FULL_ONLY_CASES
+        ],
+    )
+
+
 def test_nvlink_one_sided(case: Case) -> None:
     _assert_results(case, _run(case))
 
@@ -813,34 +858,39 @@ def test_nvlink_one_sided(case: Case) -> None:
 # ----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("cft", [False, True])
-def test_workspace_layout(cft: bool) -> None:
-    """Regions are disjoint, aligned and fixed by the allocation-time capacities."""
+def test_workspace_layout() -> None:
+    """Regions are disjoint, aligned and fixed by the allocation-time capacities;
+    the sentinel regions follow the fence regions."""
     from flashinfer.moe_ep.backends.split.comm.nvlink_one_sided.kernels import (
         get_nvlink_one_sided_alltoall_module,
         layout_constants,
     )
 
     index = layout_constants()
-    ep_size, top_k, capacity, hidden = 8, 6, 128, 7168
+    ep_size, top_k, capacity, hidden, sentinel_tokens = 8, 6, 128, 7168, 32
     dispatch_bytes = ep_size * capacity * (hidden + 2 * top_k * 4)
     combine_input_bytes = ep_size * capacity * hidden * 2
-    combine_recv_bytes = ep_size * capacity * hidden if cft else 0
-    layout = torch.empty(index.NUM_METAINFO_FIELDS, dtype=torch.int64)
-    get_nvlink_one_sided_alltoall_module().moe_a2a_get_workspace_layout(
-        ep_size,
-        capacity,
-        top_k,
-        dispatch_bytes,
-        combine_input_bytes,
-        combine_recv_bytes,
-        0,
-        cft,
-        layout,
-    )
 
-    def field(name: str) -> int:
-        return int(layout[getattr(index, name)])
+    def layout(sentinel_max_tokens: int, fmt: str = "BF16") -> torch.Tensor:
+        metainfo = torch.empty(index.NUM_METAINFO_FIELDS, dtype=torch.int64)
+        get_nvlink_one_sided_alltoall_module().moe_a2a_get_workspace_layout(
+            ep_size,
+            capacity,
+            top_k,
+            dispatch_bytes,
+            combine_input_bytes,
+            0,
+            sentinel_max_tokens,
+            getattr(index, f"SENTINEL_FORMAT_{fmt}"),
+            hidden,
+            metainfo,
+        )
+        return metainfo
+
+    fence_only, both = layout(0), layout(sentinel_tokens)
+
+    def field(name: str, metainfo: torch.Tensor = both) -> int:
+        return int(metainfo[getattr(index, name)])
 
     alignment = index.WORKSPACE_ALIGNMENT
     dispatch_start = field("DISPATCH_PAYLOAD_OFFSET_INDEX")
@@ -860,20 +910,58 @@ def test_workspace_layout(cft: bool) -> None:
         "TOPK_TARGET_RANKS_OFFSET_INDEX"
     )
     assert capacity * top_k * 4 <= routes < capacity * (top_k + 1) * 4 + alignment
-    if cft:
-        recv_start = field("COMBINE_RECV_OFFSET_INDEX")
-        recv_bytes = field("COMBINE_RECV_SIZE_INDEX")
-        assert combine_end <= recv_start and recv_start % alignment == 0
-        assert recv_bytes == combine_recv_bytes
-        assert recv_start + recv_bytes <= total
-        assert (
-            dispatch_end
-            <= field("COMBINE_COUNTED_WRITE_COUNTERS_OFFSET_INDEX")
-            < combine_start
-        )
-    else:
-        assert field("COMBINE_RECV_SIZE_INDEX") == 0
-        assert combine_end <= total
+    fence_end = combine_end
+
+    # Without sentinel regions their fields are zero and the fence regions end
+    # the slice; with them the fence offsets stay and the sentinel regions
+    # follow in order, each sized by sentinel_max_tokens * ep_size rows.
+    sentinel_fields = [
+        name
+        for name in vars(index)
+        if name.startswith("SENTINEL_") and name.endswith("_INDEX")
+    ]
+    assert all(field(name, fence_only) == 0 for name in sentinel_fields)
+    assert fence_end <= field("WORKSPACE_SIZE_INDEX", fence_only)
+    fence_fields = [
+        name
+        for name in vars(index)
+        if name.endswith("_OFFSET_INDEX") and not name.startswith("SENTINEL_")
+    ]
+    assert all(field(name, fence_only) == field(name) for name in fence_fields)
+    rows = ep_size * sentinel_tokens
+    topk_row = 16 * -(-top_k * 4 // 16)
+    regions = [
+        ("SENTINEL_STATE_OFFSET_INDEX", 128 + sentinel_tokens * 8),
+        ("SENTINEL_PAYLOAD_ROWS_OFFSET_INDEX", rows * 2 * hidden),
+        ("SENTINEL_SCALE_ROWS_OFFSET_INDEX", 0),
+        ("SENTINEL_WEIGHT_ROWS_OFFSET_INDEX", rows * topk_row),
+        ("SENTINEL_ID_ROWS_OFFSET_INDEX", 2 * field("SENTINEL_ID_ROW_SET_SIZE_INDEX")),
+        ("SENTINEL_COMBINE_ROWS_OFFSET_INDEX", rows * 2 * hidden),
+        ("SENTINEL_RECV_PAYLOAD_OFFSET_INDEX", rows * 2 * hidden),
+        ("SENTINEL_RECV_SCALE_OFFSET_INDEX", 0),
+        ("SENTINEL_RECV_IDS_OFFSET_INDEX", rows * top_k * 4),
+        ("SENTINEL_RECV_WEIGHTS_OFFSET_INDEX", rows * top_k * 4),
+    ]
+    assert field("SENTINEL_ID_ROW_SET_SIZE_INDEX") >= rows * topk_row
+    end = fence_end
+    for name, size in regions:
+        assert field(name) >= end and field(name) % 128 == 0, name
+        end = field(name) + size
+    assert end <= total and total % alignment == 0
+    assert field("SENTINEL_MAX_NUM_TOKENS_INDEX") == sentinel_tokens
+    assert field("SENTINEL_HIDDEN_SIZE_INDEX") == hidden
+
+    # MXFP8 scales travel as 16-bit lanes: their landing rows are twice as wide
+    # as their receive rows.
+    mxfp8 = layout(sentinel_tokens, "MXFP8")
+    landing_scales = field("SENTINEL_WEIGHT_ROWS_OFFSET_INDEX", mxfp8) - field(
+        "SENTINEL_SCALE_ROWS_OFFSET_INDEX", mxfp8
+    )
+    recv_scales = field("SENTINEL_RECV_IDS_OFFSET_INDEX", mxfp8) - field(
+        "SENTINEL_RECV_SCALE_OFFSET_INDEX", mxfp8
+    )
+    assert rows * hidden // 16 <= landing_scales < rows * hidden // 16 + alignment
+    assert rows * hidden // 32 <= recv_scales < rows * hidden // 32 + 128
 
 
 def _cft_endpoints_worker(rank: int, world: int, out_dir: str) -> None:

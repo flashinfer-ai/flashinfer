@@ -11,12 +11,18 @@ import os
 
 import pytest
 
+from tests.comm.test_helpers.distributed import gpu_cases
+
 from ._megamoe_bi_helpers import assert_bits, assert_reference
 from .test_nvfp4_megamoe_batch_invariant import _layer, _problem
 from .test_nvfp4_megamoe_batch_invariant import _ieee_matmul as _precision_fixture
 
 _ieee_matmul = _precision_fixture
-pytestmark = [pytest.mark.gpu, pytest.mark.usefixtures("_ieee_matmul")]
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.megamoe_bi,
+    pytest.mark.usefixtures("_ieee_matmul"),
+]
 HIDDEN = INTERMEDIATE = 512
 
 
@@ -151,9 +157,9 @@ def _exercise(
             scores[order],
             scales=scale,
             output=output,
-            fc1_activation_per_token_scale=None
-            if token_scale is None
-            else token_scale[order],
+            fc1_activation_per_token_scale=(
+                None if token_scale is None else token_scale[order]
+            ),
         )
 
     order = torch.arange(129, device=x.device)
@@ -770,9 +776,9 @@ EP_CASES = (
 )
 
 
-@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
 @pytest.mark.parametrize("kind,wire,early,recipe", EP_CASES)
-def test_numerical_expert_parallel(kind, wire, early, recipe, request):
+def test_numerical_expert_parallel(ep_world_size, kind, wire, early, recipe, request):
     import torch
     from flashinfer import moe_ep
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
@@ -869,9 +875,11 @@ def test_numerical_expert_parallel(kind, wire, early, recipe, request):
         moe_ep.finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
 @pytest.mark.parametrize("provider", ("legacy", "standard"))
-def test_numerical_expert_parallel_per_token_blackwell_only(provider, request):
+def test_numerical_expert_parallel_per_token_blackwell_only(
+    ep_world_size, provider, request
+):
     """Remote per-token scales are gathered independently of native pool rows."""
     from types import SimpleNamespace
 
@@ -1053,9 +1061,11 @@ def _mxfp8_wire_reference(x, ids, scores, w13, w2, config, kind):
     return acc.bfloat16()
 
 
-@pytest.mark.gpu_resources(count=2, launcher="torchrun", ranks=2)
+@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
 @pytest.mark.parametrize("kind", ("mxfp8_e4m3", "mxfp8_e5m2"))
-def test_numerical_expert_parallel_blackwell_only_mxfp8_wire(kind, request):
+def test_numerical_expert_parallel_blackwell_only_mxfp8_wire(
+    ep_world_size, kind, request
+):
     """Quantized return carriers publish the remote scale factors."""
     import torch
     from flashinfer import moe_ep

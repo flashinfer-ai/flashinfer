@@ -60,6 +60,20 @@ def is_sm107_compile_target() -> bool:
     return RUBIN_CUTE_DSL_AVAILABLE and Arch.sm_107 <= arch <= Arch.sm_107f
 
 
+def is_sm107a_compile_target() -> bool:
+    """Whether the compile target is exactly ``sm_107a``, the target the sparse MLA
+    row-persistent kernel is built and validated for (family targets keep the
+    other schedules)."""
+    from cutlass.base_dsl.arch import Arch
+    from cutlass.cutlass_dsl import BaseDSL
+
+    from ..device.packing import RUBIN_CUTE_DSL_AVAILABLE
+
+    return (
+        RUBIN_CUTE_DSL_AVAILABLE and BaseDSL._get_dsl().get_arch_enum() == Arch.sm_107a
+    )
+
+
 @functools.cache
 def query_max_active_clusters(device_index: int, cluster_size: int) -> int:
     import torch

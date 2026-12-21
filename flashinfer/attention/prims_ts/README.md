@@ -5,13 +5,22 @@ attention kernels for NVIDIA Blackwell GPUs: FMHA context/prefill, paged FMHA
 decode, block-sparse FMHA, QToken-KV-block sparse attention, and dense and
 sparse MLA decode. Scheduling, tile selection, and split-KV reduction are
 private; the public interfaces describe attention and cache semantics and
-expose no tuning knobs.
+expose only opt-in compile-time numerical tuning via `AttentionTuning`
+(`softmax_rescale_threshold_log2`, default `0.0` for exact rescaling).
 
-- **Experimental API.** Public entry points are decorated with
-  `@flashinfer_experimental_api`. Each one emits an `ExperimentalWarning` once,
-  on first use, and carries no compatibility guarantee. Calling the API is the
-  opt-in; no environment variable is needed. API logging and `fi_trace`
-  bindings work as for stable APIs.
+- **API stability.** QToken-KV-block sparse attention entry points
+  (`QTokenKvBlockSparsePagedTSWrapper`,
+  `q_token_kv_block_sparse_attention_with_paged_kv_cache`,
+  `get_q_token_kv_block_sparse_workspace_size`,
+  `get_q_token_kv_block_sparse_max_workspace_size`,
+  `suggest_q_token_kv_block_sparse_group_size`,
+  `validate_q_token_kv_block_sparse_group_size`,
+  `make_q_token_kv_block_sparse_qo_indptr`) are stable (`@flashinfer_api`), and
+  the C++ metadata kernel ships precompiled in `flashinfer-jit-cache` for
+  SM100/SM103/SM107. All other PrimTS public entry points remain decorated with
+  `@flashinfer_experimental_api` (emit an `ExperimentalWarning` once on first
+  use, carry no compatibility guarantee, and require no environment variable to
+  opt in). API logging and `fi_trace` bindings work across both.
 - **Import cost.** `import flashinfer.attention.prims_ts` does not need the
   CuTe DSL. The family `__init__.py` modules are host-only; the `kernel/`
   subpackages load the CuTe DSL when a plan first compiles or loads a kernel.
@@ -82,8 +91,8 @@ Import every name below from `flashinfer.attention.prims_ts`.
 | Decode hot path for a framework that keeps page tables and workspace stable | `prepare_prims_ts_batch_decode_with_kv_cache`, `PrimsTSBatchDecodePlan` | [Decode](variants/decode/README.md) |
 | Per-query-token top-k K/V blocks over a paged cache | `QTokenKvBlockSparsePagedTSWrapper`, `q_token_kv_block_sparse_attention_with_paged_kv_cache`, `get_q_token_kv_block_sparse_workspace_size`, `get_q_token_kv_block_sparse_max_workspace_size`, `suggest_q_token_kv_block_sparse_group_size`, `validate_q_token_kv_block_sparse_group_size`, `make_q_token_kv_block_sparse_qo_indptr` | [QToken-KV-block sparse](variants/q_token_kv_block_sparse_metadata/README.md) |
 | Block-sparse FMHA over contiguous or paged K/V (BSR or bitmask) | `BlockSparseTSWrapper`, `block_sparse_attention`, `BlockSparsePagedTSWrapper`, `block_sparse_attention_with_paged_kv_cache`, `get_prims_ts_block_sparse_workspace_size` | [Block sparse](variants/block_sparse/README.md) |
-| Dense MLA decode | `BatchMLADecodePagedTSWrapper`, `batch_mla_decode_with_paged_kv_cache`, `get_prims_ts_batch_mla_decode_workspace_size`, `get_prims_ts_batch_mla_decode_max_workspace_size`, `MLAAttentionTuning` | [MLA decode](variants/mla_decode/README.md) |
-| Sparse (top-k index) MLA decode | `BatchSparseMLADecodePagedTSWrapper`, `batch_sparse_mla_decode_with_paged_kv_cache`, `get_prims_ts_sparse_mla_decode_workspace_size` | [MLA decode](variants/mla_decode/README.md) |
+| Dense MLA decode | `BatchMLADecodePagedTSWrapper`, `batch_mla_decode_with_paged_kv_cache`, `get_prims_ts_batch_mla_decode_workspace_size`, `get_prims_ts_batch_mla_decode_max_workspace_size`, `AttentionTuning` (`MLAAttentionTuning`) | [MLA decode](variants/mla_decode/README.md) |
+| Sparse (top-k index) MLA decode | `BatchSparseMLADecodePagedTSWrapper`, `batch_sparse_mla_decode_with_paged_kv_cache`, `get_prims_ts_sparse_mla_decode_workspace_size`, `precompile_prims_ts_sparse_mla_decode` | [MLA decode](variants/mla_decode/README.md) |
 
 Wrappers (`*TSWrapper`) split work into `plan()` and `run()` and suit
 repeated calls and CUDA graphs. The one-shot functions plan and run in one

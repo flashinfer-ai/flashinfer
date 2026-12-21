@@ -2,159 +2,38 @@
 """Publish a response-only internal /bot run gate without posting PR comments."""
 
 import argparse
-import ast
 import base64
-from contextlib import closing
 import copy
 from dataclasses import dataclass
 import hashlib
 import html
-import io
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
-import tokenize
 
 from ai_test_scope import (
-    EVIDENCE_PROMPT,
     GitHub,
-    InferenceHub,
-    PytestTargetSelector,
     TargetSelectionError,
     _public_prose,
     _remaining,
 )
-from gpu_impact import (
+from bot_run_rules import (
     EXEMPT_CLASSIFICATIONS,
-    changed_paths,
-    is_documentation,
-    is_experimental,
+    classify_bot_run,
+    classify_deterministic,
 )
 
-# The required merge gate is a commit status. GitHub Actions cannot attach an
-# API-created check run to this workflow's check suite: pull_request_target and
-# issue_comment runs belong to the default-branch SHA, so GitHub files a check
-# run on the PR head under an arbitrary other workflow. A status is listed by its
-# context alone, like `API compatibility`.
+# The required merge gate is a single commit status on the PR head whose
+# Details link opens this workflow run's Actions Summary. No separate check run
+# is created.
 STATUS_CONTEXT = "Bot Run Request Check"
-# The check run keeps the full details and the cached analysis.
-CHECK_NAME = "Bot run request details"
-# Check runs published under the status name before the move. Their conclusion
-# is mirrored so a stale result cannot disagree with the status of that name.
-LEGACY_CHECK_NAME = STATUS_CONTEXT
 BOT_ID = 236526959  # Stable GitHub account ID; never rely on copied display text.
 PUBLIC_NOTE = "<!-- flashinfer-bot:ci-bot-commands-note -->"
-VERSION = "bot-run-request-v1"
 # Python source is compared locally and does not consume model context.
 MAX_PYTHON_DOC_SOURCE_BYTES = 1_000_000
-
-
-class PinnedPRSource:
-    """Bind source analysis to one immutable base/head/file-list snapshot."""
-
-    def __init__(self, client, pr, base_sha, changed):
-        self.client = client
-        self.number = pr["number"]
-        self.base_sha = base_sha
-        self.changed = copy.deepcopy(changed)
-
-    def __getattr__(self, name):
-        return getattr(self.client, name)
-
-    @property
-    def deadline(self):
-        return self.client.deadline
-
-    @deadline.setter
-    def deadline(self, value):
-        self.client.deadline = value
-
-    def get_current_base_sha(self, pr):
-        # run_pr checks the real current base separately before publication.
-        return self.base_sha
-
-    def get_pr_files(self, number):
-        if number != self.number:
-            raise TargetSelectionError("Unexpected PR for pinned file list")
-        return copy.deepcopy(self.changed)
-
-
-class RetryingImpactInference:
-    """Reuse validated file requests only while their pinned context is identical."""
-
-    def __init__(self, model):
-        self.model = model
-        self.api_key = model.api_key
-        self.deadline = None
-        self.retry = False
-        self.evidence = None
-        self.evidence_context = None
-        self.confirmed = False
-
-    def complete(self, context, task):
-        if task == EVIDENCE_PROMPT:
-            key = json.dumps(context, sort_keys=True)
-            if self.retry and self.confirmed and key == self.evidence_context:
-                return copy.deepcopy(self.evidence)
-            self.confirmed = False
-        else:
-            # Selection is reached only after the selector validates read_paths.
-            self.confirmed = True
-        self.model.deadline = self.deadline
-        result = self.model.complete(context, task)
-        if task == EVIDENCE_PROMPT:
-            self.evidence = copy.deepcopy(result)
-            self.evidence_context = key
-        return result
-
-
-def analyze_gpu_impact(client, pr, read_ci_file, inference=None):
-    model = inference or InferenceHub()
-    wrapped = RetryingImpactInference(model)
-    deadline = client.deadline
-    attempts = []
-    warnings = []
-    secrets = (model.api_key, os.getenv("GH_TOKEN"), os.getenv("GITHUB_TOKEN"))
-    for index, effort in enumerate((None, "minimal")):
-        model.reasoning_effort = effort
-        wrapped.retry = index > 0
-        try:
-            # Share the outer budget between attempts and leave publication time.
-            available = _remaining(deadline, 540) - 60
-            if available <= 0:
-                raise TargetSelectionError("Insufficient time for analysis retry")
-            selector = PytestTargetSelector(client, read_ci_file, inference=wrapped)
-            selector.timeout = min(selector.timeout, available / (2 - index))
-            selection = selector.select(pr, include_gpu_impact=True)
-            impact = {**selection.gpu_impact, "targets": selection.paths}
-            warnings.extend(impact.get("evidence_warnings", []))
-            if impact["classification"] == "unknown":
-                raise TargetSelectionError(impact["reason"])
-        except (TargetSelectionError, ValueError) as error:
-            attempts.append(
-                {
-                    "effort": effort or "default",
-                    "error": _public_prose(str(error), secrets),
-                }
-            )
-        else:
-            attempts.append({"effort": effort or "default", "success": True})
-            return {**impact, "analysis_attempts": attempts}
-        finally:
-            client.deadline = deadline
-    return {
-        "classification": "unknown",
-        "reason": attempts[-1]["error"],
-        "evidence_paths": [],
-        "targets": [],
-        "case_gap": "",
-        "analysis_attempts": attempts,
-        "evidence_warnings": list(dict.fromkeys(warnings)),
-    }
 
 
 def is_run_command(body):
@@ -182,7 +61,7 @@ def is_bot_response(item):
     # These are the internal service's replies, including failures/advice. Public
     # Actions suggestions carry a different marker and must not satisfy this gate.
     patterns = (
-        r"GitLab MR \[!\d+\].*?(?:pipeline|trigger failed)",
+        r"(?:[A-Za-z]+\s+)?MR \[!\d+\].*?(?:pipeline|trigger failed)",
         r"\*\*AI[- ](?:found|suggested|recommends|could not).*?No CI pipeline was started",
         r"\*\*Automatic target selection unavailable\.\*\*",
         r"The PR changed during target selection\. No CI pipeline was started",
@@ -225,7 +104,7 @@ def bot_response_result(comments):
             "bot_response_found",
             "Bot response found",
             evidence_link(reply, "Internal bot response")
-            + "\n\nSource and LLM analysis skipped. Pipeline creation, result and commit correspondence are not evaluated.",
+            + "\n\nSource analysis skipped. Pipeline creation, result and commit correspondence are not evaluated.",
         )
     return None
 
@@ -246,48 +125,16 @@ def evaluate_impact(comments, analyze):
             "classification": "unknown",
             "reason": str(error),
             "evidence_paths": [],
-            "targets": [],
-            "case_gap": "",
         }
     kind = impact["classification"]
     details = _public_prose(
         impact["reason"],
-        (os.getenv("GH_TOKEN"), os.getenv("INFERENCE_API_KEY")),
+        (os.getenv("GH_TOKEN"), os.getenv("GITHUB_TOKEN")),
         limit=1500,
     )
     if impact.get("evidence_paths"):
         details += "\n\nEvidence: " + ", ".join(
             html.escape(path) for path in impact["evidence_paths"]
-        )
-    if impact.get("targets"):
-        details += "\n\nSuggested tests: " + ", ".join(
-            html.escape(path) for path in impact["targets"]
-        )
-    if impact.get("missing_patch_paths"):
-        details += "\n\nPatch content unavailable (informational): " + ", ".join(
-            html.escape(path) for path in impact["missing_patch_paths"]
-        )
-        count = impact["missing_patch_count"]
-        if count > len(impact["missing_patch_paths"]):
-            details += f" (showing the first 30 of {count} files)"
-    if impact.get("case_gap"):
-        details += "\n\nTest selection gap: " + _public_prose(
-            impact["case_gap"], limit=1000
-        )
-    if impact.get("evidence_warnings"):
-        details += "\n\nWarnings:\n" + "\n".join(
-            "- "
-            + _public_prose(
-                warning,
-                (os.getenv("GH_TOKEN"), os.getenv("INFERENCE_API_KEY")),
-                limit=300,
-            )
-            for warning in impact["evidence_warnings"]
-        )
-    if len(impact.get("analysis_attempts", [])) > 1:
-        details += "\n\nAnalysis attempts:\n" + "\n".join(
-            "- " + item["effort"] + ": " + item.get("error", "succeeded")
-            for item in impact["analysis_attempts"]
         )
     if kind in EXEMPT_CLASSIFICATIONS:
         if kind == "experimental_only":
@@ -299,13 +146,13 @@ def evaluate_impact(comments, analyze):
             )
         return Result("success", kind, "Bot run not required", details, impact)
     if kind == "unknown":
-        title, reason = "Unable to determine GPU impact", "unknown"
+        title, reason = "Unable to establish a bot-run exemption", "unknown"
         details += "\n\nNo exemption could be established. Comment `/bot run` and wait for the internal bot response."
     elif command:
         title, reason = "Waiting for flashinfer-bot", "waiting_for_bot"
     else:
         title, reason = "Bot run required", "command_missing"
-        details += "\n\nGPU-related changes: comment `/bot run` and wait for `flashinfer-bot` to reply."
+        details += "\n\nComment `/bot run` and wait for `flashinfer-bot` to reply."
     if command:
         details += (
             "\n\nDetected "
@@ -316,7 +163,7 @@ def evaluate_impact(comments, analyze):
 
 
 class PublicationBaseError(TargetSelectionError):
-    """Base verification stopped publication before the Check API write."""
+    """Base verification stopped publication before the commit-status write."""
 
     def __init__(self, message, *, changed=False):
         super().__init__(message)
@@ -324,6 +171,12 @@ class PublicationBaseError(TargetSelectionError):
 
 
 class Client(GitHub):
+    def run_url(self):
+        run = os.getenv("GITHUB_RUN_ID")
+        if not run:
+            return None
+        return f"https://github.com/{self.repository}/actions/runs/{int(run)}"
+
     def get_pr_files_at(self, pr, base_sha):
         head_sha = pr["head"]["sha"]
         if not all(
@@ -411,8 +264,8 @@ class Client(GitHub):
                         return
                     texts.append(text)
                 yield path, texts
-        except (TargetSelectionError, KeyError, TypeError, ValueError):
-            # This shortcut requires both complete versions. Continue with normal analysis.
+        except (KeyError, TypeError, ValueError):
+            # Non-transport malformed payload; do not grant an exemption.
             return
         finally:
             self.deadline = deadline
@@ -421,24 +274,52 @@ class Client(GitHub):
         args = ["gh", "api", "--method", method, endpoint]
         if data is not None:
             args += ["--input", "-"]
-        try:
-            response = subprocess.run(
-                args,
-                input=json.dumps(data) if data is not None else None,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=_remaining(self.deadline, 45),
-            )
-            if len(response.stdout) > 10_000_000:
-                raise TargetSelectionError(
-                    "GitHub response exceeds the evidence size limit"
+        max_attempts = 3 if method.upper() in ("GET", "HEAD") else 1
+        last_error = None
+        for attempt in range(max_attempts):
+            try:
+                response = subprocess.run(
+                    args,
+                    input=json.dumps(data) if data is not None else None,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=_remaining(self.deadline, 45),
                 )
-            return json.loads(response.stdout) if response.stdout.strip() else None
-        except (subprocess.SubprocessError, OSError, ValueError) as error:
-            raise TargetSelectionError(
-                f"GitHub {method} request failed; check permissions or rerun the check"
-            ) from error
+                if len(response.stdout) > 10_000_000:
+                    raise TargetSelectionError(
+                        "GitHub response exceeds the evidence size limit"
+                    )
+                return json.loads(response.stdout) if response.stdout.strip() else None
+            except (subprocess.SubprocessError, OSError, ValueError) as error:
+                last_error = error
+                if attempt + 1 < max_attempts:
+                    try:
+                        time.sleep(min(2**attempt, _remaining(self.deadline, 4)))
+                        continue
+                    except TargetSelectionError:
+                        break
+        raise TargetSelectionError(
+            f"GitHub {method} request failed; check permissions or rerun the check"
+        ) from last_error
+
+    def has_bot_response_success(self, pr):
+        statuses = self.pages(
+            f"repos/{self.repository}/commits/{pr['head']['sha']}/statuses"
+        )
+        matching = [
+            item
+            for item in statuses
+            if item.get("context") == STATUS_CONTEXT
+            and (item.get("creator") or {}).get("login") == "github-actions[bot]"
+        ]
+        if not matching:
+            return False
+        latest = max(matching, key=lambda item: item.get("id", 0))
+        return (
+            latest.get("state") == "success"
+            and latest.get("description") == "Bot response found"
+        )
 
     def pages(self, endpoint, field=None):
         items = []
@@ -451,72 +332,38 @@ class Client(GitHub):
             if len(batch) < 100:
                 return items
         raise TargetSelectionError(
-            "GitHub comment/check history exceeds 100 pages; evidence is incomplete"
+            "GitHub comment history exceeds 100 pages; evidence is incomplete"
         )
 
     def comments(self, number):
         return self.pages(f"repos/{self.repository}/issues/{number}/comments")
 
-    def checks(self, sha):
-        return self.pages(
-            f"repos/{self.repository}/commits/{sha}/check-runs?filter=all", "check_runs"
+    def shared_head(self, pr):
+        pulls = self.pages(f"repos/{self.repository}/pulls?state=open&base=main")
+        return any(
+            other.get("number") != pr["number"]
+            and (other.get("head") or {}).get("sha") == pr["head"]["sha"]
+            for other in pulls
         )
 
-    def begin(self, pr, check_id=None):
-        data = {
-            "name": CHECK_NAME,
-            "status": "in_progress",
-            "external_id": f"{VERSION}:{pr['number']}",
-            "output": {
-                "title": "Checking bot run request",
-                "summary": "Reading existing bot responses and exemption evidence.",
-            },
-        }
-        if check_id:
-            return self.request(
-                f"repos/{self.repository}/check-runs/{int(check_id)}", "PATCH", data
-            )["id"]
-        data["head_sha"] = pr["head"]["sha"]
-        return self.request(f"repos/{self.repository}/check-runs", "POST", data)["id"]
-
-    def publish(self, pr, result, check_id=None, base_sha=None):
-        data = {
-            "name": CHECK_NAME,
-            "status": "completed",
-            "conclusion": result.conclusion,
-            "external_id": f"{VERSION}:{pr['number']}",
-            "output": {
-                "title": result.title,
-                "summary": result.summary,
-                "text": json.dumps(
-                    {
-                        "reason": result.reason,
-                        "analysis": result.analysis,
-                        "base_sha": base_sha,
-                        "version": analysis_version(),
-                    }
-                ),
-            },
-        }
-        run = os.getenv("GITHUB_RUN_ID")
-        if run:
-            data["details_url"] = (
-                f"https://github.com/{self.repository}/actions/runs/{int(run)}"
-            )
-        method = "PATCH" if check_id else "POST"
-        endpoint = f"repos/{self.repository}/check-runs"
-        if check_id:
-            endpoint += f"/{int(check_id)}"
-        else:
-            data["head_sha"] = pr["head"]["sha"]
-
-        if base_sha is not None and result.reason not in {
-            "stale_evaluation",
-            "evidence_error",
-        }:
-            # The Checks API cannot condition a head Check write on the base
-            # ref. Recheck after preparing the payload to minimize the remaining
-            # window between the ref read and the Check write.
+    def set_status(
+        self,
+        pr,
+        state,
+        description,
+        target_url=None,
+        *,
+        base_sha=None,
+        verify_base=False,
+    ):
+        data = {"state": state, "context": STATUS_CONTEXT}
+        data["description"] = description[:140]
+        if target_url:
+            data["target_url"] = target_url
+        if verify_base and base_sha is not None:
+            # The Statuses API cannot condition a head status write on the base
+            # ref. Recheck immediately before posting to minimize the window
+            # between the ref read and the status write.
             try:
                 current_base = self.get_current_base_sha(pr)
             except TargetSelectionError as error:
@@ -525,138 +372,22 @@ class Client(GitHub):
                 raise PublicationBaseError(
                     "Base changed before publication", changed=True
                 )
-
-        return self.request(endpoint, method, data)
-
-    def set_status(self, pr, state, description, target_url=None):
-        data = {"state": state, "context": STATUS_CONTEXT}
-        data["description"] = description[:140]
-        if target_url:
-            data["target_url"] = target_url
         return self.request(
             f"repos/{self.repository}/statuses/{pr['head']['sha']}", "POST", data
         )
 
-    def mirror_legacy(self, check_id, result):
-        data = {
-            "status": "completed",
-            "conclusion": result.conclusion,
-            "output": {
-                "title": result.title,
-                "summary": f"Moved to the `{STATUS_CONTEXT}` commit status, "
-                f"with details in the `{CHECK_NAME}` check.",
-            },
-        }
-        return self.request(
-            f"repos/{self.repository}/check-runs/{int(check_id)}", "PATCH", data
-        )
-
-
-def analysis_version():
-    digest = hashlib.sha256()
-    for name in (
-        "ai_test_scope.py",
-        "gpu_impact.py",
-        "scope_evidence.py",
-        "check_bot_run_request.py",
-    ):
-        digest.update(Path(__file__).with_name(name).read_bytes())
-    digest.update(os.getenv("CI_BOT_TARGET_MODEL", "default").encode())
-    return digest.hexdigest()
-
-
-def cached_analysis(checks, pr, base_sha):
-    for item in sorted(checks, key=lambda check: check["id"], reverse=True):
-        if (
-            item.get("app", {}).get("slug") != "github-actions"
-            or item.get("external_id") != f"{VERSION}:{pr['number']}"
-        ):
-            continue
-        try:
-            stored = json.loads(item["output"]["text"])
-            if (
-                stored["base_sha"] == base_sha
-                and stored["version"] == analysis_version()
-                and isinstance(stored.get("analysis"), dict)
-                and stored["analysis"].get("classification")
-                in EXEMPT_CLASSIFICATIONS | {"gpu_required"}
-            ):
-                return stored["analysis"]
-        except (KeyError, TypeError, ValueError):
-            continue
-    return None
-
-
-def python_documentation_change(before, after):
-    def comparable(source):
-        tree = ast.parse(source, type_comments=True)
-        docstring_containers = (
-            ast.Module,
-            ast.ClassDef,
-            ast.FunctionDef,
-            ast.AsyncFunctionDef,
-        )
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, docstring_containers)
-                and ast.get_docstring(node) is not None
-            ):
-                node.body.pop(0)
-        if isinstance(source, str):
-            source = source.encode()
-        directives = [
-            token.string
-            for token in tokenize.tokenize(io.BytesIO(source).readline)
-            if token.type == tokenize.COMMENT
-            and re.match(
-                r"#\s*(?:!|///|.*coding[:=]|(?:type|noqa|ruff|fmt|pragma|cython|pyright|mypy|doctest)\b)",
-                token.string,
-                re.IGNORECASE,
-            )
-        ]
-        return ast.dump(tree), directives
-
-    try:
-        return comparable(before) == comparable(after)
-    except (SyntaxError, UnicodeError, ValueError, tokenize.TokenError):
-        return False
-
 
 def docs_only(changed, expected_count, read_python_sources=None):
-    if not changed or len(changed) != expected_count:
-        return False
-    python_paths = set()
-    for item in changed:
-        if all(is_documentation(path) for path in changed_paths(item)):
-            continue
-        path = item["filename"]
-        if (
-            not path.endswith(".py")
-            or item.get("status") != "modified"
-            or item.get("previous_filename")
-        ):
-            return False
-        python_paths.add(path)
-    if not python_paths:
-        return True
-    if read_python_sources is None:
-        return False
-    matched = set()
-    # Close the generator on an executable change so its temporary read budget is restored.
-    with closing(read_python_sources(python_paths)) as sources:
-        for path, (before, after) in sources:
-            if not python_documentation_change(before, after):
-                return False
-            matched.add(path)
-    return matched == python_paths
+    decision = classify_deterministic(changed, expected_count, read_python_sources)
+    return bool(decision and decision["classification"] == "docs_only")
 
 
-def experimental_only(changed, expected_count):
-    if not changed or len(changed) != expected_count:
-        return False
-    paths = [path for item in changed for path in changed_paths(item)]
-    return any(is_experimental(path) for path in paths) and all(
-        is_experimental(path) or is_documentation(path) for path in paths
+def shared_head_result():
+    return Result(
+        "failure",
+        "shared_head",
+        "Head commit is shared by multiple open PRs",
+        "Multiple open PRs targeting main share this head commit; push a distinct commit before retrying.",
     )
 
 
@@ -676,138 +407,147 @@ def stale_result(will_retry):
 
 def evidence_error(error):
     return Result(
-        "failure",
+        "error",
         "evidence_error",
         "Unable to read bot request evidence",
         _public_prose(str(error)),
     )
 
 
-def run_pr(client, number):
+def run_pr(
+    client,
+    number,
+    *,
+    expected_head=None,
+    event_name="",
+    comment_action="",
+):
     for attempt in range(2):
         pr = copy.deepcopy(client.get_pr_details(number))
         if pr["state"] != "open" or pr["base"]["ref"] != "main":
             return None
-        checks = client.checks(pr["head"]["sha"])
-        owned = [
-            item
-            for item in checks
-            if item.get("app", {}).get("slug") == "github-actions"
-            and item.get("external_id") == f"{VERSION}:{number}"
-            and item.get("name") == CHECK_NAME
-        ]
-        legacy = [
-            item["id"]
-            for item in checks
-            if item.get("app", {}).get("slug") == "github-actions"
-            and item.get("external_id") == f"{VERSION}:{number}"
-            and item.get("name") == LEGACY_CHECK_NAME
-        ]
-        existing_id = max((item["id"] for item in owned), default=None)
-        existing_id = client.begin(pr, existing_id)
-        client.set_status(pr, "pending", "Checking bot run request")
+        if expected_head and pr["head"]["sha"] != expected_head:
+            return None
+        run_url = client.run_url()
         base_sha = None
         retry = False
+        result = None
         try:
             comments = client.comments(number)
             result = bot_response_result(comments)
-            if result is None:
-                base_sha = client.get_current_base_sha(pr)
-                saved = cached_analysis(owned, pr, base_sha)
-
-                def analyze():
-                    if saved:
-                        return saved
-                    changed = client.get_pr_files_at(pr, base_sha)
-                    kind = None
-                    if docs_only(
-                        changed,
-                        pr.get("changed_files"),
-                        lambda paths: client.python_sources_at(pr, base_sha, paths),
-                    ):
-                        kind = "docs_only"
-                        reason = "Only documentation, comments, or docstrings changed."
-                    elif experimental_only(changed, pr.get("changed_files")):
-                        kind = "experimental_only"
-                        reason = "Changes are confined to experimental paths and documentation."
-                    if kind:
-                        return {
-                            "classification": kind,
-                            "reason": reason,
-                            "evidence_paths": [item["filename"] for item in changed],
-                            "case_gap": "",
-                            "targets": [],
-                        }
-                    root = Path(__file__).resolve().parents[3]
-                    return analyze_gpu_impact(
-                        PinnedPRSource(client, pr, base_sha, changed),
-                        pr,
-                        lambda path: (root / path).read_text(),
-                    )
-
-                result = evaluate_impact(comments, analyze)
-            latest = client.get_pr_details(number)
-            fresh = (
-                latest["head"]["sha"] == pr["head"]["sha"]
-                and latest["base"]["ref"] == pr["base"]["ref"]
-                and latest["state"] == "open"
-            )
-            if not fresh:
-                retry = latest["state"] == "open" and latest["base"]["ref"] == "main"
-                result = stale_result(attempt == 0 and retry)
         except TargetSelectionError as error:
             result = evidence_error(error)
-        # A read can exhaust the evidence deadline. Give completion its own
-        # bounded budget so an already-started Check is not left in progress.
-        deadline = client.deadline
-        client.deadline = time.monotonic() + 45
-        try:
+
+        if result is None:
+            client.set_status(pr, "pending", "Checking bot run request", run_url)
             try:
-                published = client.publish(pr, result, existing_id, base_sha)
-            except PublicationBaseError as error:
-                retry = error.changed
-                result = stale_result(attempt == 0) if retry else evidence_error(error)
-                # Verification can consume the whole deadline. The failure
-                # result needs its own bounded write and no second base read.
-                client.deadline = time.monotonic() + 45
-                published = client.publish(pr, result, existing_id, base_sha)
-            client.set_status(
-                pr,
-                result.conclusion,
-                result.title,
-                published.get("html_url") if isinstance(published, dict) else None,
-            )
-            for check_id in legacy:
-                client.mirror_legacy(check_id, result)
-        finally:
-            client.deadline = deadline
-        summary = f"## {STATUS_CONTEXT} — PR #{number}\n\n**{result.title}**\n\n{result.summary}\n"
+                base_sha = client.get_current_base_sha(pr)
+                changed = client.get_pr_files_at(pr, base_sha)
+                decision = classify_bot_run(
+                    changed,
+                    pr.get("changed_files"),
+                    lambda paths: client.python_sources_at(pr, base_sha, paths),
+                )
+                result = evaluate_impact(comments, lambda: decision)
+            except TargetSelectionError as error:
+                result = evidence_error(error)
+
+        if result.reason != "evidence_error":
+            try:
+                latest = client.get_pr_details(number)
+                fresh = (
+                    latest["head"]["sha"] == pr["head"]["sha"]
+                    and latest["base"]["ref"] == pr["base"]["ref"]
+                    and latest["state"] == "open"
+                )
+                if not fresh:
+                    retry = (
+                        latest["state"] == "open"
+                        and latest["base"]["ref"] == "main"
+                        and (
+                            not expected_head or latest["head"]["sha"] == expected_head
+                        )
+                    )
+                    result = stale_result(attempt == 0 and retry)
+                elif result.conclusion == "success" and client.shared_head(pr):
+                    result = shared_head_result()
+            except TargetSelectionError as error:
+                result = evidence_error(error)
+
+        preserved = False
+        if result.reason == "evidence_error" and not (
+            event_name == "issue_comment" and comment_action in ("edited", "deleted")
+        ):
+            deadline = client.deadline
+            client.deadline = time.monotonic() + 30
+            try:
+                if client.has_bot_response_success(pr) and not client.shared_head(pr):
+                    preserved = True
+                    result = Result(
+                        "success",
+                        "preserved_bot_response",
+                        "Bot response found",
+                        "Preserved existing verified Bot response success after transient evidence read error: "
+                        + result.summary,
+                    )
+            except TargetSelectionError:
+                pass
+            finally:
+                client.deadline = deadline
+
+        # A read can exhaust the evidence deadline. Give commit-status
+        # publication its own bounded budget so a pending status completes.
+        if not preserved:
+            deadline = client.deadline
+            client.deadline = time.monotonic() + 45
+            verify_base = base_sha is not None and result.reason not in {
+                "stale_evaluation",
+                "evidence_error",
+                "shared_head",
+            }
+            try:
+                try:
+                    client.set_status(
+                        pr,
+                        result.conclusion,
+                        result.title,
+                        run_url,
+                        base_sha=base_sha,
+                        verify_base=verify_base,
+                    )
+                    # Repair a success if a peer PR appeared between preflight and write.
+                    if result.conclusion == "success" and client.shared_head(pr):
+                        result = shared_head_result()
+                        client.deadline = time.monotonic() + 45
+                        client.set_status(pr, result.conclusion, result.title, run_url)
+                except PublicationBaseError as error:
+                    retry = error.changed
+                    result = (
+                        stale_result(attempt == 0) if retry else evidence_error(error)
+                    )
+                    # Verification can consume the whole deadline. The fallback
+                    # status write needs its own bounded budget and no second base read.
+                    client.deadline = time.monotonic() + 45
+                    client.set_status(pr, result.conclusion, result.title, run_url)
+            finally:
+                client.deadline = deadline
+
+        base_note = f"\n\nBase: `{base_sha[:12]}`" if base_sha else ""
+        summary = f"## {STATUS_CONTEXT} — PR #{number}\n\n**{result.title}**\n\n{result.summary}{base_note}\n"
         if os.getenv("GITHUB_STEP_SUMMARY"):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as stream:
                 stream.write(summary)
         if result.reason in {"unknown", "evidence_error"}:
-            # The details check can be overwritten by a later evaluation. Keep
-            # bounded, credential-redacted diagnostics with this run's logs.
+            # Keep bounded, credential-redacted diagnostics in job logs.
             secrets = (
                 os.getenv("GH_TOKEN"),
                 os.getenv("GITHUB_TOKEN"),
-                os.getenv("INFERENCE_API_KEY"),
             )
             diagnostic = {
                 "pr": number,
+                "base": base_sha[:12] if base_sha else "",
                 "verdict": result.reason,
                 "reason": _public_prose(result.summary, secrets, limit=800),
-                "attempts": [
-                    {
-                        "effort": _public_prose(
-                            item.get("effort", ""), secrets, limit=30
-                        ),
-                        "error": _public_prose(
-                            item.get("error", ""), secrets, limit=300
-                        ),
-                    }
-                    for item in (result.analysis or {}).get("analysis_attempts", [])[:2]
-                ],
             }
             print("Bot gate diagnostic: " + json.dumps(diagnostic, ensure_ascii=True))
         print(f"PR #{number}: {result.reason} ({result.conclusion})")
@@ -819,15 +559,31 @@ def run_pr(client, number):
             return result
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--pr", type=int, required=True)
-    args = parser.parse_args()
+    parser.add_argument("--head-sha", default="")
+    parser.add_argument("--event-name", default="")
+    parser.add_argument("--comment-action", default="")
+    args = parser.parse_args(argv)
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo) or args.pr <= 0:
         parser.error("Invalid repository or PR")
-    result = run_pr(Client(args.repo, timeout=540), args.pr)
-    return 1 if result and result.conclusion == "failure" else 0
+    head_sha = args.head_sha.strip()
+    if head_sha and not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        parser.error("Invalid head SHA")
+    # Normal publication exits 0 even when the published status is failure
+    # (e.g. "/bot run" required), so the workflow job does not leave a stale
+    # red alert after a later bot reply turns the status green. Publication
+    # errors propagate and fail the job non-zero.
+    run_pr(
+        Client(args.repo, timeout=540),
+        args.pr,
+        expected_head=head_sha or None,
+        event_name=args.event_name.strip(),
+        comment_action=args.comment_action.strip(),
+    )
+    return 0
 
 
 if __name__ == "__main__":
