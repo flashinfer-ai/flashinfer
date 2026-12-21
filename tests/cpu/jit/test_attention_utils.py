@@ -180,6 +180,41 @@ def test_batch_prefill_stride_module_surface(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "factory,uri_getter,flags",
+    [
+        ("gen_batch_prefill_module", "get_batch_prefill_uri", 4),
+        ("_gen_batch_prefill_primary_module", "get_batch_prefill_uri", 4),
+        ("_gen_batch_prefill_independent_full_module", "get_batch_prefill_uri", 4),
+        ("_gen_batch_prefill_independent_paged_module", "get_batch_prefill_uri", 4),
+        (
+            "gen_batch_prefill_attention_sink_module",
+            "get_batch_prefill_attention_sink_uri",
+            1,
+        ),
+    ],
+)
+def test_stale_fa2_prebuilt_planner_is_not_matched(
+    generated_sources, monkeypatch, tmp_path, factory, uri_getter, flags
+):
+    """A module prebuilt before the fa2 plan entry point took split_kv_headroom has the untagged name."""
+    dtypes = (torch.bfloat16, torch.bfloat16, torch.bfloat16, torch.int32)
+    args = (*dtypes, 64, 64, 0, *[False] * flags)
+    spec = getattr(attention_modules, factory)("fa2", *args)
+    monkeypatch.setattr(jit_env, "FLASHINFER_AOT_DIR", tmp_path / "aot")
+    stale_name = spec.name.replace("_planabi2", "")
+    stale = tmp_path / "aot" / stale_name / jit_env.jit_library_name(stale_name)
+    stale.parent.mkdir(parents=True)
+    stale.touch()
+    assert jit_env.get_aot_artifacts(stale_name)
+    assert not spec.aot_artifacts
+    # The planners behind the other backends did not change, so their artifacts stay valid.
+    for backend in ("fa3", "trtllm-gen"):
+        uri = getattr(attention_modules, uri_getter)(backend, *args)
+        assert "_planabi" not in uri
+
+
+@pytest.mark.cpu_only
 def test_gen_attention_aot_matrix_contains_equal_primaries_only(generated_sources):
     import flashinfer.aot as flashinfer_aot
 
