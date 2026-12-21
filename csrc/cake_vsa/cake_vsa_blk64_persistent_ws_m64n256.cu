@@ -1827,6 +1827,16 @@ kernel_flashinfer_vsa_blk64_persistent_per_head_m64n256_ws_sm100(const __grid_co
                     }
                 }
             }
+            // Producer tail: the MMA warp releases Q and the KV stages with tcgen05.commit, whose mbarrier
+            // arrive is asynchronous.  Wait for the last release of Q and of every KV stage so that no
+            // arrive can land in this CTA's shared memory after the CTA has exited.
+            mbarrier_wait(q_empty_addr, _phase_q_empty_0);
+            #pragma unroll 1
+            for (int s = 0; s < 3; s++) {
+                mbarrier_wait(kv_empty_addr + (load_stage) * 8, _phase_kv_empty);
+                load_stage += 1;
+                if (load_stage == 3) { load_stage = 0; _phase_kv_empty ^= 1; }
+            }
         }
     }
     // ---- Role: empty ----

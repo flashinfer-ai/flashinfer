@@ -15,6 +15,9 @@ from cutlass.base_dsl.compiler import DumpDir
 
 _in_mem_compile_cache: dict = {}
 _DISK_CACHE_MODULE = "gdn_delta_rule_dsl"
+# Set by the jit-cache export (gdn_delta_rule_dsl_aot): receives every
+# persisted compile instead of running it.
+_capture_hook = None
 
 
 @lru_cache(maxsize=8)
@@ -232,6 +235,33 @@ def _disk_module(func) -> tuple[str, tuple[str, ...]]:
     return module, files
 
 
+def _fake_arg(arg):
+    """A global-memory fake tensor with the layout ``from_dlpack`` gave ``arg``,
+    else ``arg``.
+
+    Persisted kernels compile from these, so a compile does not depend on the
+    tensors' addresses and the GPU-free jit-cache export compiles the same
+    inputs as a runtime miss.
+    """
+    if not isinstance(arg, cute.runtime._Tensor):
+        return arg
+    stride_sym = cute.sym_int if arg._use_32bit_stride else cute.sym_int64
+    return cute.runtime.make_fake_tensor(
+        arg.element_type,
+        tuple(
+            cute.sym_int() if dynamic else size
+            for size, dynamic in zip(arg.shape, arg.dynamic_shapes_mask, strict=True)
+        ),
+        tuple(
+            stride_sym() if dynamic else stride
+            for stride, dynamic in zip(
+                arg.stride, arg.dynamic_strides_mask, strict=True
+            )
+        ),
+        assumed_align=arg._assumed_align,
+    )
+
+
 def cached_compile(func, *args, compile_options=None, **kwargs):
     """Return the compiled ``func``, from memory, the disk cache or a fresh compile.
 
@@ -243,9 +273,6 @@ def cached_compile(func, *args, compile_options=None, **kwargs):
     if compiled_fn is not None:
         return compiled_fn
 
-    def compile_fn():
-        return _compile_uncached(func, *args, compile_options=compile_options, **kwargs)
-
     # TVM-FFI kernels (SM80/SM90/SM12x paths) are exported and reloaded through
     # the CuTe-DSL disk cache, so later processes skip the compilation.
     kernel_name = _disk_kernel_name(func, cache_key)
@@ -254,12 +281,24 @@ def cached_compile(func, *args, compile_options=None, **kwargs):
     ):
         from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
+        fake_args = tuple(_fake_arg(arg) for arg in args)
+        fake_kwargs = {name: _fake_arg(arg) for name, arg in kwargs.items()}
+
+        def compile_fn():
+            return _compile_uncached(
+                func, *fake_args, compile_options=compile_options, **fake_kwargs
+            )
+
         module, key_files = _disk_module(func)
+        if _capture_hook is not None:
+            return _capture_hook(module, kernel_name, compile_fn, key_files)
         compiled_fn = build_and_load_cute_dsl_kernel(
             module, kernel_name, compile_fn, key_files
         )
     else:
-        compiled_fn = compile_fn()
+        compiled_fn = _compile_uncached(
+            func, *args, compile_options=compile_options, **kwargs
+        )
     _in_mem_compile_cache[cache_key] = compiled_fn
     return compiled_fn
 

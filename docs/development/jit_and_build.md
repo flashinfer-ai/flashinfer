@@ -129,6 +129,24 @@ only: the speculative-decoding verify forms for a contiguous state pool, per
 B = 1..256. On that path the runtime compiles from fake tensors through
 `_mtp_kernel_spec_args`, the closure the export uses; the strided 4-D pool,
 per-token scatter and ReplaySSM paths keep compiling from the live tensors.
+The Blackwell chunked GDN prefill (`gdn_kernels/gdn_prefill_aot.py`) ships
+sm100a, sm103a, sm107a and sm110a: vLLM's warmup and serving forms (indexed
+state pool with and without write rows and checkpoints, plus the packed fp32
+call) per (key heads, value heads) of the listed models and TP sizes. Its SM
+count is a launch argument, and every call compiles from fake tensors through
+`_prefill_spec_args`, the closure the export uses. The delta-rule GDN prefill
+kernels (`gdn_kernels/gdn_delta_rule_dsl_aot.py`: SM90 and SM12x prefill, and
+the SM10x/SM11x context-parallel stages) are named by a hash of a key that
+several entry points derive from the call, so the export does not rebuild the
+key: it runs `chunk_gated_delta_rule` on CPU tensors against a simulated device
+and records each compile `cached_compile` would persist. Those compiles take
+fake tensors with the call's layouts at runtime too, so the export and a
+runtime miss compile the same inputs.
+
+A family provider (`sm120f`) carries CuTe-DSL kernels compiled for the
+arch-specific targets listed in `FAMILY_PROVIDER_TARGETS` (`sm120a`), and
+`JitSpecCuteDsl` accepts a provider whose architectures name the device arch
+or its family.
 
 ### Source-key coverage
 
