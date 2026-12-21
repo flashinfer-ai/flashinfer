@@ -453,21 +453,49 @@ def _get_workspace_dir_name() -> pathlib.Path:
     return FLASHINFER_CACHE_DIR / flashinfer_version / arch
 
 
+def _resolve_package_or_repo_dir(
+    packaged_rel: str,
+    repo_rel: str,
+    *,
+    package_root: pathlib.Path = _package_root,
+) -> pathlib.Path:
+    """Prefer packaged ``flashinfer/data/...``; fall back to an unprepared
+    source checkout or git worktree (e.g. ``PYTHONPATH=.``) when
+    ``flashinfer/data`` has not been populated by ``build_backend``."""
+    packaged = package_root / "data" / packaged_rel
+    if packaged.is_dir():
+        return packaged
+    repo_root = package_root.parent
+    if (repo_root / "csrc").is_dir() and (repo_root / "include").is_dir():
+        in_repo = repo_root / repo_rel
+        if in_repo.is_dir():
+            return in_repo
+    return packaged
+
+
 # use pathlib
 FLASHINFER_WORKSPACE_DIR: pathlib.Path = _get_workspace_dir_name()
 FLASHINFER_JIT_DIR: pathlib.Path = FLASHINFER_WORKSPACE_DIR / "cached_ops"
 FLASHINFER_GEN_SRC_DIR: pathlib.Path = FLASHINFER_WORKSPACE_DIR / "generated"
 FLASHINFER_DATA: pathlib.Path = _package_root / "data"
-FLASHINFER_INCLUDE_DIR: pathlib.Path = _package_root / "data" / "include"
-FLASHINFER_CSRC_DIR: pathlib.Path = _package_root / "data" / "csrc"
+FLASHINFER_INCLUDE_DIR: pathlib.Path = _resolve_package_or_repo_dir(
+    "include", "include"
+)
+FLASHINFER_CSRC_DIR: pathlib.Path = _resolve_package_or_repo_dir("csrc", "csrc")
 # FLASHINFER_SRC_DIR = _package_root / "data" / "src"
 CUTLASS_INCLUDE_DIRS: list[pathlib.Path] = [
-    _package_root / "data" / "cutlass" / "include",
-    _package_root / "data" / "cutlass" / "tools" / "util" / "include",
+    _resolve_package_or_repo_dir("cutlass/include", "3rdparty/cutlass/include"),
+    _resolve_package_or_repo_dir(
+        "cutlass/tools/util/include", "3rdparty/cutlass/tools/util/include"
+    ),
 ]
-SPDLOG_INCLUDE_DIR: pathlib.Path = _package_root / "data" / "spdlog" / "include"
+SPDLOG_INCLUDE_DIR: pathlib.Path = _resolve_package_or_repo_dir(
+    "spdlog/include", "3rdparty/spdlog/include"
+)
 CCCL_INCLUDE_DIRS: list[pathlib.Path] = [
-    _package_root / "data" / "cccl" / "cub",
-    _package_root / "data" / "cccl" / "libcudacxx" / "include",
-    _package_root / "data" / "cccl" / "thrust",
+    _resolve_package_or_repo_dir("cccl/cub", "3rdparty/cccl/cub"),
+    _resolve_package_or_repo_dir(
+        "cccl/libcudacxx/include", "3rdparty/cccl/libcudacxx/include"
+    ),
+    _resolve_package_or_repo_dir("cccl/thrust", "3rdparty/cccl/thrust"),
 ]
