@@ -96,8 +96,9 @@ class NVLinkOneSidedConfig:
         Enable programmatic dependent launch. ``None`` enables it on GPUs
         with compute capability 9.0 or higher.
     extra_payload_bytes_per_token : int
-        Total bytes to reserve per token for extra dispatch payloads.
-        For example, an extra ``int32`` ID needs 4 bytes. Defaults to 0.
+        Bytes reserved per token for ``extra_payloads`` (default 0). For
+        example, four ``int32`` values and 48 ``uint8`` values per token require
+        at least 64 bytes. Use ``sync_protocol="fence"`` to send extra payloads.
     eplb_stats_num_experts : int
         Maximum number of statistics per rank to gather for expert-parallel
         load balancing (EPLB). Cannot exceed ``num_experts``. Defaults to 0.

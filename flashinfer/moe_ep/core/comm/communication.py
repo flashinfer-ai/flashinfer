@@ -274,7 +274,14 @@ class MoEEpCommunication(ABC):
             Additional contiguous ``[local_num_tokens, cols]`` tensors on the
             same device as ``hidden_states``. All ranks must agree on their
             number, order, widths and dtypes. See the selected backend for
-            alignment and workspace requirements.
+            alignment requirements.
+
+            When creating the backend with :class:`NVLinkOneSidedConfig` or
+            :class:`CakeAlltoAllConfig`, set ``extra_payload_bytes_per_token``
+            to at least
+            ``sum(t.shape[1] * t.element_size() for t in extra_payloads)``.
+            If payloads vary across steps, reserve the largest per-token total.
+            One-sided dispatch also requires ``sync_protocol="fence"``.
 
         Returns
         -------

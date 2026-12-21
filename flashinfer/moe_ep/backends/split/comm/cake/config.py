@@ -16,11 +16,14 @@ class CakeAlltoAllConfig:
     Pass to ``create_communication(..., backend=CakeAlltoAllConfig(...))`` or
     ``MoEEpLayer(..., backend=SplitConfig(comm=CakeAlltoAllConfig()))``.
 
-    The dispatch workspace holds each token's activations as described by
-    ``MoEEpCommParams.dispatch_format`` plus its routing;
-    ``extra_payload_bytes_per_token`` reserves room for the dispatch's
-    ``extra_payloads``, the sum of their row sizes. ``eplb_stats_num_experts``
-    enables all-gathering EPLB statistics of that many experts during
+    The dispatch workspace holds each token's activations in
+    ``MoEEpCommParams.dispatch_format`` and its routing information.
+    Set ``extra_payload_bytes_per_token`` to cover the combined size of all
+    ``extra_payloads`` per token. If payloads vary across steps, reserve the
+    largest per-token total.
+
+    Set ``eplb_stats_num_experts`` to gather statistics for that many
+    experts for expert-parallel load balancing (EPLB) during
     dispatch. ``enable_rank_mask`` compiles in rank-mask support for
     ``active_rank_mask``. ``use_low_precision_combine`` sends combine payloads
     as FP8. ``comm_backend`` exchanges the MNNVL memory handles and defaults

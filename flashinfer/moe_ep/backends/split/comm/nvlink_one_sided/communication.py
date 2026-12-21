@@ -523,10 +523,13 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             ``eplb_stats_num_experts``. Gathering statistics selects fence.
         extra_payloads : Sequence[torch.Tensor], optional
             Additional tensors of shape ``[local_num_tokens, cols]`` to send
-            unchanged with each token. Reserve their total bytes per token
-            with ``extra_payload_bytes_per_token`` and set ``sync_protocol="fence"``
-            explicitly. Both ``"auto"`` and ``"sentinel"`` raise ``ValueError``
-            for nonempty extra payloads.
+            unchanged with each token. In :class:`NVLinkOneSidedConfig`, set
+            ``extra_payload_bytes_per_token`` to at least
+            ``sum(t.shape[1] * t.element_size() for t in extra_payloads)``.
+            If payloads vary across steps, reserve the largest per-token total.
+
+            Set ``sync_protocol="fence"`` explicitly. Both ``"auto"`` and
+            ``"sentinel"`` raise ``ValueError`` for nonempty extra payloads.
 
             Each dispatch supports six tensors in total, including
             ``hidden_states``, ``topk_ids`` and any scales and weights.
