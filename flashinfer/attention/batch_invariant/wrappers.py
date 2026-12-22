@@ -245,12 +245,12 @@ if hasattr(torch, "float4_e2m1fn_x2"):
 _SF_BLOCK = 16
 #: The compute capabilities the class is stated and tested for: SM100 (B200), SM103 (B300), SM107 (Rubin).
 ATTENTION_ARCHS = ((10, 0), (10, 3), (10, 7))
-#: Architectures where ``backend="auto"`` takes cuDNN's class even though FlashInfer's class serves them. SM107 stays on
-#: FlashInfer's class: a custom mask over requests of different query lengths has no cuDNN path there at head_dim 256 or in a
-#: use_cuda_graph=True wrapper, and no per-layer rule can route it.
+#: Architectures where ``backend="auto"`` takes cuDNN's class even though FlashInfer's class serves them. A custom mask over
+#: requests of different query lengths at head_dim 256 or in a use_cuda_graph=True wrapper has no cuDNN path on any of them;
+#: such a deployment selects FlashInfer's class process-wide with ``set_attention_class("flashinfer")``.
 #: The bidirectional-ranges wrapper has no cuDNN counterpart and keeps FlashInfer's class on every architecture, so on these
 #: architectures a ranged row with an empty range is no longer bit-identical to the causal row of the other wrappers.
-AUTO_CUDNN_ARCHS = ((10, 0), (10, 3))
+AUTO_CUDNN_ARCHS = ((10, 0), (10, 3), (10, 7))
 _MAX_PAGE = 128
 
 

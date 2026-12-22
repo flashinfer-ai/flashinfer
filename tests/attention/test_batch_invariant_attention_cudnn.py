@@ -25,8 +25,8 @@ _SM10X = ((10, 0), (10, 3), (10, 7))
 _LOW_BIT = ((9, 0),) + _SM10X
 _FP8_KV = _LOW_BIT
 _HALF_ONLY = ((12, 0), (12, 1))
-# where ``backend="auto"`` runs cuDNN's class: SM107 keeps FlashInfer's (mixed-length masks, see wrappers.AUTO_CUDNN_ARCHS)
-_CUDNN_ROUTED = ((9, 0), (10, 0), (10, 3), (12, 0), (12, 1))
+# where ``backend="auto"`` runs cuDNN's class
+_CUDNN_ROUTED = ((9, 0), (10, 0), (10, 3), (10, 7), (12, 0), (12, 1))
 
 
 def _cudnn_routed(cc) -> bool:
@@ -1889,8 +1889,8 @@ def test_half_only_members(cc, monkeypatch):
 
 
 def test_auto_routes_by_architecture(real_routing):
-    """``backend="auto"`` runs cuDNN's class on SM90, SM100, SM103, SM120 and SM121 and FlashInfer's on SM107; the mode takes
-    no other backend, so ``backend="cudnn"`` is refused."""
+    """``backend="auto"`` runs cuDNN's class on SM90, SM100, SM103, SM107, SM120 and SM121; the mode takes no other backend,
+    so ``backend="cudnn"`` is refused."""
     from flashinfer.batch_invariant import fingerprint
 
     major, minor = torch.cuda.get_device_capability()
@@ -1914,9 +1914,11 @@ def test_auto_routes_by_architecture(real_routing):
 
 
 def _skip_unless_auto_fallback():
-    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+    from flashinfer.attention.batch_invariant import wrappers
+
+    if torch.cuda.get_device_capability() not in wrappers.AUTO_CUDNN_ARCHS:
         pytest.skip(
-            "backend='auto' selects the class per configuration on SM100 / SM103"
+            "backend='auto' selects the class per configuration on SM100 / SM103 / SM107"
         )
 
 
@@ -1956,8 +1958,8 @@ def test_attention_class_takes_auto_or_flashinfer(attention_class, monkeypatch):
 @pytest.mark.parametrize("graph", [False, True])
 def test_auto_mixed_length_masked_prefill(graph, klass, real_routing, attention_class):
     """A custom mask over requests of different query lengths through ``backend="auto"`` as shipped, eager and on a
-    ``use_cuda_graph=True`` wrapper: served wherever FlashInfer's class is the delegate (SM107, or every architecture it
-    serves under ``set_attention_class("flashinfer")``) and, eagerly, by cuDNN's class with key_mask over THD queries
+    ``use_cuda_graph=True`` wrapper: served wherever FlashInfer's class is the delegate (every architecture it serves under
+    ``set_attention_class("flashinfer")``) and, eagerly, by cuDNN's class with key_mask over THD queries
     (cuDNN-FE #3413); refused at plan() with the typed error naming the opt-out elsewhere. A served graph wrapper is
     captured once, replanned with other query lengths, KV lengths and mask bits, and its replay has an eager plan's bits."""
     from flashinfer.attention.batch_invariant import wrappers
@@ -2046,10 +2048,10 @@ def test_auto_mixed_length_masked_prefill(graph, klass, real_routing, attention_
     served = on_fi or (not graph and cudnn_class.sm100_key_mask_thd(cc))
     first = batches[0]
     if not served:
-        sm100 = cc in ((10, 0), (10, 3))
+        auto_arch = cc in wrappers.AUTO_CUDNN_ARCHS
         with pytest.raises(
             BatchInvariantUnsupportedError,
-            match="set_attention_class" if sm100 else None,
+            match="set_attention_class" if auto_arch else None,
         ):
             plan(w, first)
             w.run(q[: first[0][-1]], cache)
