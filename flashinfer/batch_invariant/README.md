@@ -192,8 +192,8 @@ autotuner may profile.
 For standalone GEMMs that use cuDNN, see the [cuDNN Frontend GEMM proofs](https://github.com/NVIDIA/cudnn-frontend/tree/develop/test/python/gemm/batch_invariant/lean).
 They model the reduction order of plans satisfying `PlanOK` and check candidate records on a finite grid of shapes.
 
-FlashInfer's Lean 4 project in `lean/` models the native `gemm_fp8_nt_groupwise` kernel.
-Each 128-element K block starts a fresh fold of four opaque `mma32` steps. The epilogue
+FlashInfer's Lean 4 project in `lean/` models FlashInfer's native block-scale fp8 kernel. `gemm_fp8_nt_groupwise`
+runs cuDNN's block-scale class instead, which the cuDNN Frontend proofs above cover. Each 128-element K block starts a fresh fold of four opaque `mma32` steps. The epilogue
 multiplies the two block scales and accumulates the scaled partials in block order with
 `fma`, then converts the result once. The model proves that the tiled promotion loop
 computes this per-row term (`kblock128`) for every stage count and configuration.
