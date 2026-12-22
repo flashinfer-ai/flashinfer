@@ -103,19 +103,31 @@ def _mm_mxfp8_precompile_worker(payload):
 def _mm_mxfp8_precompile_main(builds_name=None, *builds_dirs):
     from ..jit.core import _set_build_listener
 
+    cut = set()  # directories whose file ends with a cut line, which the parent skips
+
     def send(build):
         line = (json.dumps(dataclasses.asdict(build)) + "\n").encode()
-        for directory in builds_dirs:  # the first that takes a file
+        for directory in builds_dirs:  # the first that takes the whole line
+            if directory in cut:
+                continue
             path = os.path.join(directory, f"{builds_name}.{os.getpid()}.jsonl")
             try:
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-                try:
-                    os.write(fd, line)
-                finally:
-                    os.close(fd)
             except OSError:
                 continue
-            return
+            try:
+                if os.write(fd, line) == len(line):
+                    return  # written whole, whatever close reports
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(fd)
+                except OSError as e:
+                    logger.warning(
+                        "[mm_mxfp8 cute-dsl] cannot close build records %s: %s", path, e
+                    )
+            cut.add(directory)
         logger.warning(
             "[mm_mxfp8 cute-dsl] no directory takes the build record of %s", build.name
         )
@@ -207,7 +219,10 @@ def _run_mm_mxfp8_precompile_pool(payloads, workers):
         for directory in dirs:
             for path in Path(directory).glob(name + ".*"):
                 try:
-                    records += path.read_bytes().splitlines()
+                    if not path.is_file():  # a FIFO would block the read
+                        raise OSError("not a regular file")
+                    # Whole lines only: a cut one has no newline yet.
+                    records += path.read_bytes().split(b"\n")[:-1]
                 except OSError as e:
                     logger.warning(
                         "[mm_mxfp8 cute-dsl] cannot read build records %s: %s", path, e
@@ -218,7 +233,7 @@ def _run_mm_mxfp8_precompile_pool(payloads, workers):
             try:
                 build = JitBuildEvent(**json.loads(line))
             except (ValueError, TypeError):
-                continue  # a worker killed mid-write leaves a partial line
+                continue  # not a build record
             _notify_build_listeners(build)
 
 

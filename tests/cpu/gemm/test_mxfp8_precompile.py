@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 from unittest.mock import Mock
 
@@ -371,6 +372,66 @@ def test_unreadable_builds_are_reported(cpu_cache, monkeypatch, caplog):
     assert "cannot read build records" in caplog.text
 
 
+@pytest.mark.skipif(os.name != "posix", reason="FIFOs in a directory")
+def test_a_fifo_in_place_of_a_builds_file_is_not_read(cpu_cache, monkeypatch, caplog):
+    build = JitBuildEvent("build", "cute_dsl", "a", 1.0, 2.0, 3)
+    fifos = []
+
+    def worker(command, **kwargs):
+        # Reading a FIFO that nobody writes to would never end.
+        fifo = os.path.join(command[4], f"{command[3]}.0.jsonl")
+        with contextlib.suppress(FileExistsError):
+            os.mkfifo(fifo)
+        fifos.append(fifo)
+        with open(os.path.join(command[4], f"{command[3]}.4.jsonl"), "a") as f:
+            f.write(json.dumps(dataclasses.asdict(build)) + "\n")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(core, "_build_listeners", [])
+    events = []
+    add_build_listener(events.append)
+    monkeypatch.setattr(precompile.subprocess, "run", worker)
+    # A read of the FIFO fails the test after 30 s instead of hanging it.
+    unblock = threading.Timer(30, lambda: os.close(os.open(fifos[0], os.O_RDWR)))
+    unblock.daemon = True
+    unblock.start()
+    start = time.monotonic()
+    try:
+        prepare([PERSISTENT, SPLITK])
+    finally:
+        unblock.cancel()
+        for fifo in fifos:
+            with contextlib.suppress(OSError):
+                os.unlink(fifo)
+    assert time.monotonic() - start < 30
+    assert events == [build, build]
+    assert "cannot read build records" in caplog.text
+
+
+def test_only_whole_build_records_are_read(cpu_cache, monkeypatch):
+    whole, cut = [
+        JitBuildEvent("build", "cute_dsl", name, 1.0, 2.0, 3) for name in "ab"
+    ]
+
+    def worker(command, **kwargs):
+        with open(os.path.join(command[4], f"{command[3]}.4.jsonl"), "a") as f:
+            # A whole line that is not a build record is skipped.
+            f.write("not a build record\n")
+            f.write(json.dumps(dataclasses.asdict(whole)) + "\n")
+        # Cut just before its newline, a record is still valid JSON; its
+        # worker has written it whole elsewhere.
+        with open(os.path.join(command[4], f"{command[3]}.5.jsonl"), "w") as f:
+            f.write(json.dumps(dataclasses.asdict(cut)))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(core, "_build_listeners", [])
+    events = []
+    add_build_listener(events.append)
+    monkeypatch.setattr(precompile.subprocess, "run", worker)
+    prepare([PERSISTENT, SPLITK])
+    assert events == [whole, whole]
+
+
 def test_a_killed_runs_builds_are_left_unread(cpu_cache, monkeypatch):
     old, new = [JitBuildEvent("build", "cute_dsl", name, 1.0, 2.0, 3) for name in "ab"]
     # Another run's token, a killed run's: its builds are not this run's.
@@ -436,6 +497,76 @@ def test_worker_writes_its_builds_for_the_parent_only(
     else:  # the parent has no listener: the worker keeps its own
         precompile._mm_mxfp8_precompile_main()
         assert [build.name for build in heard] == ["k0"]
+
+
+def test_a_cut_build_record_goes_whole_to_the_next_directory(monkeypatch, tmp_path):
+    monkeypatch.setattr(core, "_build_listeners", [])
+    monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
+    write, cut = os.write, []
+
+    def short_write(fd, data):  # a full disk, say, cuts k0's record short
+        if b'"k0"' in data and not cut:
+            cut.append(data)
+            return write(fd, data[:-1])  # all but the newline: still valid JSON
+        return write(fd, data)
+
+    def compile_payload(payload):
+        core._record_jit_build("cute_dsl", payload["kernel_name"], 1.0)
+        return payload["kernel_name"], None
+
+    monkeypatch.setattr(precompile.os, "write", short_write)
+    monkeypatch.setattr(precompile, "_mm_mxfp8_precompile_worker", compile_payload)
+    stdin = io.BytesIO(pickle.dumps([{"kernel_name": "k0"}, {"kernel_name": "k1"}]))
+    monkeypatch.setattr(precompile.sys, "stdin", Mock(buffer=stdin))
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    precompile._mm_mxfp8_precompile_main(
+        "builds", str(tmp_path / "first"), str(tmp_path / "second")
+    )
+    builds = f"builds.{os.getpid()}.jsonl"
+    # The cut line stays the last of its file, which the parent skips.
+    assert (tmp_path / "first" / builds).read_bytes() == cut[0][:-1]
+    records = (tmp_path / "second" / builds).read_text().splitlines()
+    assert [json.loads(record)["name"] for record in records] == ["k0", "k1"]
+
+
+def test_a_build_record_written_whole_is_not_resent_when_close_fails(
+    monkeypatch, tmp_path, caplog
+):
+    monkeypatch.setattr(core, "_build_listeners", [])
+    monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
+    write, close, fds, failed = os.write, os.close, [], []
+
+    def record_write(fd, data):
+        if b'"k0"' in data:
+            fds.append(fd)
+        return write(fd, data)
+
+    def failing_close(fd):  # NFS, say, reports a deferred write error on close
+        close(fd)
+        if fd in fds and not failed:
+            failed.append(fd)
+            raise OSError("deferred write error")
+
+    def compile_payload(payload):
+        core._record_jit_build("cute_dsl", payload["kernel_name"], 1.0)
+        return payload["kernel_name"], None
+
+    monkeypatch.setattr(precompile.os, "write", record_write)
+    monkeypatch.setattr(precompile.os, "close", failing_close)
+    monkeypatch.setattr(precompile, "_mm_mxfp8_precompile_worker", compile_payload)
+    stdin = io.BytesIO(pickle.dumps([{"kernel_name": "k0"}, {"kernel_name": "k1"}]))
+    monkeypatch.setattr(precompile.sys, "stdin", Mock(buffer=stdin))
+    (tmp_path / "first").mkdir()
+    (tmp_path / "second").mkdir()
+    precompile._mm_mxfp8_precompile_main(
+        "builds", str(tmp_path / "first"), str(tmp_path / "second")
+    )
+    builds = f"builds.{os.getpid()}.jsonl"
+    records = (tmp_path / "first" / builds).read_text().splitlines()
+    assert failed and [json.loads(record)["name"] for record in records] == ["k0", "k1"]
+    assert not (tmp_path / "second" / builds).exists()
+    assert "cannot close build records" in caplog.text
 
 
 def test_worker_warns_when_no_directory_takes_its_builds(monkeypatch, tmp_path, caplog):
