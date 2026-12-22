@@ -48,7 +48,13 @@ from flashinfer.attention.prims_ts.variants.vc_attention.quantization import (
     vc_token_permutation,
 )
 
-from tests.attention.test_attention_ts_context import _REQUIRES_CONTEXT_GPU
+# VC-Attention runs on SM100 (B200), SM103 (B300), and SM120 (RTX PRO 6000).
+_VC_CAPABILITIES = ((10, 0), (10, 3), (12, 0))
+_REQUIRES_CONTEXT_GPU = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in _VC_CAPABILITIES,
+    reason="PrimTS VC-Attention requires SM100, SM103, or SM120",
+)
 
 # The SM107 plan rejects VC-Attention, so tests that need a VC plan skip there.
 _VC_PLAN_GPU = pytest.mark.skipif(
@@ -63,12 +69,13 @@ _QK8_QUANTIZERS = {
     _FP8: (vc_quantize_fp8, vc_quantize_repair),
     _INT8: (vc_quantize_int8, vc_quantize_repair_int8),
 }
-# INT8 Q/K needs the INT8 tensor core of SM100 (B200).
+# INT8 Q/K needs INT8 tensor cores (SM100/B200 tcgen05 or SM120/RTX PRO 6000 mma.sync).
 _INT8_QK_GPU = pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() != (10, 0),
-    reason="INT8 Q/K needs the INT8 tcgen05 MMA of SM100",
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability() not in ((10, 0), (12, 0)),
+    reason="INT8 Q/K needs INT8 tensor cores (SM100 or SM120)",
 )
-# The code type VCAttentionPreprocessor picks on this GPU: INT8 on B200, E4M3 elsewhere.
+# The code type VCAttentionPreprocessor picks on this GPU: INT8 on B200/RTX PRO 6000, E4M3 elsewhere.
 _QK8 = vca.vc_qk8_dtype("cuda") if torch.cuda.is_available() else _FP8
 _HEAD_DIM = 128
 
@@ -506,7 +513,6 @@ def _relative_error(out: torch.Tensor, reference: torch.Tensor) -> float:
 
 
 @_REQUIRES_CONTEXT_GPU
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize("case", _CASES, ids=lambda case: case.name)
 def test_vc_attention_matches_dequantized_reference(case: _VCCase):
     out, reference, exact = _run_case(case)
@@ -520,7 +526,6 @@ def test_vc_attention_matches_dequantized_reference(case: _VCCase):
 
 
 @_REQUIRES_CONTEXT_GPU
-@pytest.mark.arch_blackwell
 def test_vc_mean_step():
     """A constant tile mean shifts every output by exactly that constant. A plan
     with demean off equals the means plan fed zero tile means and differs from a
@@ -658,9 +663,13 @@ def test_vc_run_rejects_mismatched_operands():
     with pytest.raises(ValueError, match="required by a VC plan"):
         wrapper.run(q, ops.k, ops.v)
     plain = BatchPrefillTSWrapper()
-    _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
-    with pytest.raises(ValueError, match="rejected by a plan without"):
-        plain.run(q, ops.k, ops.v, vc=good)
+    if torch.cuda.get_device_capability() == (12, 0):
+        with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
+            _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
+    else:
+        _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
+        with pytest.raises(ValueError, match="rejected by a plan without"):
+            plain.run(q, ops.k, ops.v, vc=good)
     ops8 = vc_quantize_fp8(q, k, v)
     with pytest.raises(ValueError, match="belong to VC-Attention-QK8"):
         wrapper.run(q, ops.k, ops.v, vc=replace(good, k_scale=ops8.k_scale))
@@ -877,7 +886,6 @@ def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
 
 
 @_REQUIRES_CONTEXT_GPU
-@pytest.mark.arch_blackwell
 def test_vc_preprocessor_step_schedule():
     """First 25% of steps: grouping + demeaning (refreshed every 4 steps); afterwards demeaning
     is off and the permutation the window left behind is kept (paper Section 3.4)."""
@@ -1034,3 +1042,70 @@ def test_vc_preprocessor_step_schedule():
         ranged_prep.prepare(k, v, grouped_tokens=(200, 900), denoise_step=(1, 40)).perm,
         ranged,
     )
+
+
+def test_vc_sm120_dispatch_and_validation(monkeypatch):
+    """SM120 routes VC plans for bf16, E4M3 and INT8 Q/K and rejects non-VC plans."""
+    from flashinfer.attention.prims_ts.variants.context import (
+        compile as context_compile,
+        geometry as context_geometry,
+    )
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel import sm120
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_k: (12, 0))
+    assert vca.vc_qk8_dtype("cuda") is _INT8
+
+    dispatched = []
+
+    def record(spec):
+        dispatched.append((spec.qk_dtype, spec.vc))
+        sm120._validate_sm120_vc_spec(spec)
+        return (lambda *a, **kw: None, (("vc_attention", True),))
+
+    monkeypatch.setattr(sm120, "compile_sm120_vc_context", record)
+    context_compile.get_compiled_context.cache_clear()
+    context_compile.context_compile_spec.cache_clear()
+
+    try:
+        for qk_dtype in (torch.bfloat16, _FP8, _INT8):
+            geom = context_geometry.resolve_context_plan_geometry(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                qk_dtype=qk_dtype,
+                pv_dtype=_FP8,
+                packed_query=False,
+                mask_type="dense",
+                window_left=-1,
+                out_dtype=torch.bfloat16,
+            )
+            spec = context_compile.context_compile_spec(replace(geom, vc=_MEAN_CONFIG))
+            context_compile.get_compiled_context(spec)
+        assert [dt for dt, _ in dispatched] == [torch.bfloat16, _FP8, _INT8]
+
+        plain_geom = context_geometry.resolve_context_plan_geometry(
+            device="cuda",
+            batch_size=1,
+            max_q_len=256,
+            max_kv_len=256,
+            num_qo_heads=2,
+            num_kv_heads=2,
+            head_dim=_HEAD_DIM,
+            qk_dtype=torch.bfloat16,
+            pv_dtype=torch.bfloat16,
+            packed_query=False,
+            mask_type="dense",
+            window_left=-1,
+            out_dtype=torch.bfloat16,
+        )
+        with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
+            context_compile.get_compiled_context(
+                context_compile.context_compile_spec(plain_geom)
+            )
+    finally:
+        context_compile.get_compiled_context.cache_clear()
+        context_compile.context_compile_spec.cache_clear()

@@ -205,7 +205,7 @@ Kernel notes (internal, not tunable):
 
 ## Limitations
 
-- INT8 Q/K needs SM100 (hardware/ABI): only SM100 has the INT8 tcgen05 MMA kind.
+- INT8 Q/K needs SM100 (for Sage and VC) or SM120 (for VC): SM103 and SM107 lack INT8 tensor cores.
 - Aggregate Q and K extents (`B*Sq`, `B*Sk`, `total_q`, `total_k`; paged: Q only)
   are at most `2**31 - 256` (hardware/ABI): Int32 coordinates reserve the padded tail of a 256-row Q work tile.
 - `window_left=0` is rejected; use `-1` to disable or a positive value (hardware/ABI).
@@ -213,7 +213,7 @@ Kernel notes (internal, not tunable):
 - Causal attention needs `Sq[b] <= Sk[b]` for every active request (not implemented).
 - QK192/V128 is contiguous only, with no positive left window; paged K/V keeps equal head dims (not implemented).
 - No custom masks; paged plans reject INT8; MXFP8 needs fixed tensors and no window (not implemented).
-- Sage and VC-Attention run only dense fixed-length contiguous D128 plans; VC also needs `Hq == Hkv` and rejects SM107 (not implemented).
+- Sage and VC-Attention run only dense fixed-length contiguous D128 plans; VC also needs `Hq == Hkv`, supports SM100/SM103/SM120, and rejects SM107 (not implemented).
 - Extremely small effective QK scales, such as `softmax_scale=1e-38`, are outside the supported masking range (not implemented).
 - SM107 is admitted but not measured (not yet validated).
 
