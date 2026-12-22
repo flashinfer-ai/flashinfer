@@ -913,11 +913,39 @@ def test_activation_loader_pdl_trigger_placement(factory, pdl, localized):
         return
     assert _stages(all_steps, launch) == [ScheduleStage.ProducerWork]
     (launch_step,) = (step for step in all_steps if step.memory_resource is launch)
-    trigger = _top_level_index(task, launch_step)
-    assert (trigger < tile_loop) == localized
+    # Localized kernels route the early trigger to the epilogue instead.
+    assert _top_level_index(task, launch_step) > tile_loop
     if pdl == "task_wait":
         (wait_step,) = (step for step in all_steps if step.memory_resource is wait)
-        assert _top_level_index(task, wait_step) < min(tile_loop, trigger)
+        assert _top_level_index(task, wait_step) < tile_loop
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("pdl", ("entry_wait", "task_wait"))
+def test_epilogue_pdl_trigger_precedes_work_tile_loop(pdl):
+    cfg = _cfg(use_early_exit=True, uses_locality_split=True)
+    wait = PdlWaitBarrier(name="PdlWait")
+    launch = PdlLaunchBarrier(name="PdlLaunch")
+    task = create_epilogue_task(
+        cfg,
+        _res("TmemC"),
+        _res("GmemC"),
+        _locality_work_queue(),
+        5,
+        pdl_wait_resource=wait if pdl == "task_wait" else None,
+        pdl_launch_resource=launch,
+    )
+    tile_loop = _top_level_index(task, _work_tile_loop(task))
+    all_steps = _steps(_body(task))
+    assert _stages(all_steps, launch) == [ScheduleStage.ProducerWork]
+    (launch_step,) = (step for step in all_steps if step.memory_resource is launch)
+    trigger = _top_level_index(task, launch_step)
+    assert trigger < tile_loop
+    if pdl == "task_wait":
+        (wait_step,) = (step for step in all_steps if step.memory_resource is wait)
+        assert _top_level_index(task, wait_step) < trigger
+    else:
+        assert not _stages(all_steps, wait)
 
 
 @pytest.mark.cpu_only
