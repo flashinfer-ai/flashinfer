@@ -1443,24 +1443,37 @@ def test_trtllm_gen_lse_kernel_reads_softmax_stats_coherently():
 
     spec = gen_trtllm_gen_fmha_module()
     spec.build_and_load()
-    sass = "".join(
-        subprocess.run(
-            [cuobjdump, "-sass", str(path)], capture_output=True, text=True, check=True
-        ).stdout
-        for path in spec.get_library_paths()
-    )
+    sass = _dump_sass(cuobjdump, spec.get_library_paths())
+    if not _sm10x_sass(sass):
+        # The installed AOT artifacts have no SM10x code, so calls on this GPU go to the JIT
+        # fallback, which build_and_load() leaves to the first call: build and inspect it.
+        spec.build(need_lock=True)
+        sass = _dump_sass(cuobjdump, [spec.jit_library_path])
     _check_lse_kernel_sass(sass)
 
 
-def _check_lse_kernel_sass(sass):
+def _dump_sass(cuobjdump, paths):
+    return "".join(
+        subprocess.run(
+            [cuobjdump, "-sass", str(path)], capture_output=True, text=True, check=True
+        ).stdout
+        for path in paths
+    )
+
+
+def _sm10x_sass(sass):
     # A multi-arch build also holds SASS for other targets, and below SM90 the kernel has no PDL
-    # wait: check the SM10x code only.
+    # wait: keep the SM10x code only.
     parts = re.split(r"\n\s*code for (sm_\w+)", sass)
-    sm10x = "".join(
+    return "".join(
         body
         for arch, body in zip(parts[1::2], parts[2::2], strict=True)
         if arch.startswith("sm_10")
     )
+
+
+def _check_lse_kernel_sass(sass):
+    sm10x = _sm10x_sass(sass)
     kernels = [
         body
         for body in re.split(r"\n\s*Function : ", sm10x)
