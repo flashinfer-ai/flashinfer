@@ -49,7 +49,7 @@ SUPPORTED_DTYPES = (
     torch.bfloat16,
     torch.float8_e4m3fn,
 )
-SUPPORTED_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7), (12, 0))
+SUPPORTED_COMPUTE_CAPABILITIES = ((9, 0), (10, 0), (10, 3), (10, 7), (12, 0))
 INT32_MAX = 2**31 - 1
 CUDA_GRID_YZ_MAX = 65_535
 CONTEXT_KV_TILE_N = 128
@@ -442,7 +442,7 @@ def validate_device(device: torch.device) -> int:
     if capability not in SUPPORTED_COMPUTE_CAPABILITIES:
         raise NotImplementedError(
             "attention-ts context requires an SM100a/B200, SM103a/B300, "
-            "SM107a/Rubin or SM120a/RTX PRO 6000 GPU; "
+            "SM107a/Rubin, SM90a or SM120a GPU; "
             f"device cuda:{device_index} has compute capability {capability}"
         )
     # Rubin runs through the sm_100f family target; a CuTe DSL older than 4.8

@@ -65,8 +65,8 @@ operands; `vc_config` without `vc` is rejected, and V repair operands need a wra
 
 | Input | Supported values |
 | --- | --- |
-| GPU | SM100a/B200, SM103a/B300, SM120a/RTX PRO 6000; VC plans are rejected on SM107 |
-| Q/K dtype | bf16 (QK16); INT8 on SM100/B200 and SM120/RTX PRO 6000 or E4M3 (QK8, `vc_qk8_dtype(device)`) |
+| GPU | SM90a, SM100a/B200, SM103a/B300, SM120a; VC plans are rejected on SM107 |
+| Q/K dtype | bf16 (QK16); INT8 on SM90/SM100/SM120 or E4M3 (QK8, `vc_qk8_dtype(device)`) |
 | V dtype | `torch.float8_e4m3fn` residuals |
 | Output dtype | `torch.bfloat16` or `torch.float16` |
 | Geometry | `head_dim=128`, `num_qo_heads == num_kv_heads`, `packed_query=False`, `mask_type="dense"` |
@@ -143,7 +143,7 @@ the largest residual energies) and `VcRepairRowsPass` (repair tiles and padding)
 
 ## Limitations
 
-- QK8 INT8 codes need SM100/B200 or SM120/RTX PRO 6000 (hardware/ABI): only SM100 and SM120 have the INT8 tensor core path.
+- QK8 INT8 codes need SM90, SM100, or SM120 (hardware/ABI): SM103 and SM107 lack INT8 tensor cores.
 - VC plans are rejected on SM107, where the dense FP8 kernel runs the softmax exp2 natively (not implemented).
 - Dense, fixed-length, `head_dim=128`, `Hq == Hkv` only; no packed, causal or
   variable-window kernel (not implemented).
@@ -166,7 +166,8 @@ flowchart LR
 | [`__init__.py`](__init__.py) | `VCAttentionConfig`, `VCAttentionParams`, `vc_scale_shapes`, `validate_vc_params`, `vc_qk8_dtype`, repair arithmetic, `vc_reference` |
 | [`quantization.py`](quantization.py) | `vc_token_permutation`, `vc_quantize*`, `VCAttentionOperands`, `VCAttentionPreprocessor` |
 | [`kernel/prepare.py`](kernel/prepare.py) | Preparation kernels `VcKvPass1`, `VcKvPass2`, `VcQKPass`, `VcSelectPass`, `VcRepairRowsPass` |
-| [`kernel/sm120.py`](kernel/sm120.py) | SM120 (RTX PRO 6000) warp-MMA + TMA VC-Attention kernel (`BF16`, `E4M3`, `INT8` Q/K) |
+| [`kernel/sm90.py`](kernel/sm90.py) | SM90 WGMMA + TMA VC-Attention kernel (`BF16`, `E4M3`, `INT8` Q/K) |
+| [`kernel/sm120.py`](kernel/sm120.py) | SM120 warp-MMA + TMA VC-Attention kernel (`BF16`, `E4M3`, `INT8` Q/K) |
 | [`../context/kernel/resources/smem_mu.py`](../context/kernel/resources/smem_mu.py) | `SmemMuResource` tile-mean ring |
 | [`../context/kernel/device/vc_scales.py`](../context/kernel/device/vc_scales.py) | QK8 Q/K scale addressing, `VCKScaleTable` |
 

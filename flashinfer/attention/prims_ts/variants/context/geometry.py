@@ -788,8 +788,11 @@ def resolve_context_plan_geometry(
     if sage is not None:
         validate_context_sage_config(geometry, sage)
     # The recipe is rejected before the device, as in block-sparse plans.
-    # SM120 supports INT8 Q/K for VC-Attention via warp-level mma.sync.
-    if not (sage is None and torch.cuda.get_device_capability(device_index) == (12, 0)):
+    # SM90 and SM120 support INT8 Q/K for VC-Attention.
+    if not (
+        sage is None
+        and torch.cuda.get_device_capability(device_index) in ((9, 0), (12, 0))
+    ):
         validate_int8_qk_device(qk_dtype, device_index)
     return geometry
 
@@ -797,7 +800,7 @@ def resolve_context_plan_geometry(
 def resolve_context_scheduler(geometry: ContextPlanGeometry) -> ContextScheduler:
     """Select a scheduler from plan-time work while keeping batch out of JIT."""
 
-    if torch.cuda.get_device_capability(geometry.device_index) == (12, 0):
+    if torch.cuda.get_device_capability(geometry.device_index) in ((9, 0), (12, 0)):
         return "nonpersistent"
     if two_cta_umma_geometry_eligible(geometry):
         return "nonpersistent"
@@ -1065,11 +1068,12 @@ def resolve_paged_geometry(
     window_left = validate_context_window_left(window_left, mask_type)
     page_size = validate_context_page_size(page_size)
     device_index = validate_device(q.device)
-    if torch.cuda.get_device_capability(device_index) == (12, 0):
+    capability = torch.cuda.get_device_capability(device_index)
+    if capability in ((9, 0), (12, 0)):
         raise NotImplementedError(
             "attention-ts paged context requires an SM100a/B200, "
             "SM103a/B300 or SM107a/Rubin GPU; "
-            f"device cuda:{device_index} has compute capability (12, 0)"
+            f"device cuda:{device_index} has compute capability {capability}"
         )
     device = torch.device("cuda", device_index)
 
@@ -1201,11 +1205,12 @@ def resolve_paged_plan_geometry(
     num_kv_heads = validate_static_extent(num_kv_heads, "num_kv_heads")
     head_dim = validate_static_extent(head_dim, "head_dim")
     device, device_index = resolve_context_device(device)
-    if torch.cuda.get_device_capability(device_index) == (12, 0):
+    capability = torch.cuda.get_device_capability(device_index)
+    if capability in ((9, 0), (12, 0)):
         raise NotImplementedError(
             "attention-ts paged context requires an SM100a/B200, "
             "SM103a/B300 or SM107a/Rubin GPU; "
-            f"device cuda:{device_index} has compute capability (12, 0)"
+            f"device cuda:{device_index} has compute capability {capability}"
         )
 
     validate_padded_data_extent(batch_size * max_q_len, "batch_size * max_q_len")
@@ -1319,7 +1324,7 @@ def two_cta_umma_geometry_eligible(
 
     if isinstance(geometry, PagedContextPlanGeometry):
         return False
-    if torch.cuda.get_device_capability(geometry.device_index) == (12, 0):
+    if torch.cuda.get_device_capability(geometry.device_index) in ((9, 0), (12, 0)):
         return False
 
     # Contiguous CTAs pair Q tiles of one head. The nonpersistent launch

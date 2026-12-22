@@ -48,12 +48,12 @@ from flashinfer.attention.prims_ts.variants.vc_attention.quantization import (
     vc_token_permutation,
 )
 
-# VC-Attention runs on SM100 (B200), SM103 (B300), and SM120 (RTX PRO 6000).
-_VC_CAPABILITIES = ((10, 0), (10, 3), (12, 0))
+# VC-Attention runs on SM90, SM100, SM103, and SM120.
+_VC_CAPABILITIES = ((9, 0), (10, 0), (10, 3), (12, 0))
 _REQUIRES_CONTEXT_GPU = pytest.mark.skipif(
     not torch.cuda.is_available()
     or torch.cuda.get_device_capability() not in _VC_CAPABILITIES,
-    reason="PrimTS VC-Attention requires SM100, SM103, or SM120",
+    reason="PrimTS VC-Attention requires SM90, SM100, SM103, or SM120",
 )
 
 # The SM107 plan rejects VC-Attention, so tests that need a VC plan skip there.
@@ -69,13 +69,13 @@ _QK8_QUANTIZERS = {
     _FP8: (vc_quantize_fp8, vc_quantize_repair),
     _INT8: (vc_quantize_int8, vc_quantize_repair_int8),
 }
-# INT8 Q/K needs INT8 tensor cores (SM100/B200 tcgen05 or SM120/RTX PRO 6000 mma.sync).
+# INT8 Q/K needs INT8 tensor cores (SM90, SM100, or SM120).
 _INT8_QK_GPU = pytest.mark.skipif(
     torch.cuda.is_available()
-    and torch.cuda.get_device_capability() not in ((10, 0), (12, 0)),
-    reason="INT8 Q/K needs INT8 tensor cores (SM100 or SM120)",
+    and torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (12, 0)),
+    reason="INT8 Q/K needs INT8 tensor cores (SM90, SM100, or SM120)",
 )
-# The code type VCAttentionPreprocessor picks on this GPU: INT8 on B200/RTX PRO 6000, E4M3 elsewhere.
+# The code type VCAttentionPreprocessor picks on this GPU: INT8 on SM90/SM100/SM120, E4M3 elsewhere.
 _QK8 = vca.vc_qk8_dtype("cuda") if torch.cuda.is_available() else _FP8
 _HEAD_DIM = 128
 
@@ -663,7 +663,7 @@ def test_vc_run_rejects_mismatched_operands():
     with pytest.raises(ValueError, match="required by a VC plan"):
         wrapper.run(q, ops.k, ops.v)
     plain = BatchPrefillTSWrapper()
-    if torch.cuda.get_device_capability() == (12, 0):
+    if torch.cuda.get_device_capability() in ((9, 0), (12, 0)):
         with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
             _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
     else:
@@ -1044,25 +1044,39 @@ def test_vc_preprocessor_step_schedule():
     )
 
 
-def test_vc_sm120_dispatch_and_validation(monkeypatch):
-    """SM120 routes VC plans for bf16, E4M3 and INT8 Q/K and rejects non-VC plans."""
+@pytest.mark.parametrize("capability", [(9, 0), (12, 0)], ids=["sm90", "sm120"])
+def test_vc_sm120_dispatch_and_validation(monkeypatch, capability):
+    """SM90 and SM120 route VC plans for bf16, E4M3 and INT8 Q/K and reject non-VC plans."""
     from flashinfer.attention.prims_ts.variants.context import (
         compile as context_compile,
         geometry as context_geometry,
     )
-    from flashinfer.attention.prims_ts.variants.vc_attention.kernel import sm120
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel import sm90, sm120
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_a, **_k: (12, 0))
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda *_a, **_k: capability
+    )
     assert vca.vc_qk8_dtype("cuda") is _INT8
 
+    target_mod = sm90 if capability == (9, 0) else sm120
+    fn_name = (
+        "compile_sm90_vc_context"
+        if capability == (9, 0)
+        else "compile_sm120_vc_context"
+    )
+    val_fn = (
+        sm90._validate_sm90_vc_spec
+        if capability == (9, 0)
+        else sm120._validate_sm120_vc_spec
+    )
     dispatched = []
 
     def record(spec):
         dispatched.append((spec.qk_dtype, spec.vc))
-        sm120._validate_sm120_vc_spec(spec)
+        val_fn(spec)
         return (lambda *a, **kw: None, (("vc_attention", True),))
 
-    monkeypatch.setattr(sm120, "compile_sm120_vc_context", record)
+    monkeypatch.setattr(target_mod, fn_name, record)
     context_compile.get_compiled_context.cache_clear()
     context_compile.context_compile_spec.cache_clear()
 

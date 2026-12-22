@@ -178,7 +178,7 @@ def mbar_wait(bar_addr: Int32, parity: Int32) -> None:
 # SM120 VC-Attention kernel
 # ---------------------------------------------------------------------------
 class Sm120VcAttentionKernel:
-    """Warp-MMA + TMA VC-Attention kernel for SM120 (RTX PRO 6000)."""
+    """Warp-MMA + TMA VC-Attention kernel for SM120."""
 
     def __init__(
         self,

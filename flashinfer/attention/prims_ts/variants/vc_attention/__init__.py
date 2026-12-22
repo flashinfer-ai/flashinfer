@@ -187,12 +187,11 @@ def vc_mean_operand_shape(head_dim: int) -> tuple[int, int]:
 
 
 def vc_qk8_dtype(device: torch.device | int | str) -> torch.dtype:
-    """The Q/K code type of VC-Attention-QK8 on ``device``: INT8 on SM100 (B200)
-    and SM120 (RTX PRO 6000), whose tensor cores multiply INT8 codes, and E4M3
-    on every other Blackwell, as the paper configures B200 and B300. VC plans
-    reject SM107, so the E4M3 answer there only names the preparation's code
-    type."""
-    if torch.cuda.get_device_capability(device) in ((10, 0), (12, 0)):
+    """The Q/K code type of VC-Attention-QK8 on ``device``: INT8 on SM90,
+    SM100, and SM120, whose tensor cores multiply INT8 codes, and E4M3 on
+    SM103 and SM107. VC plans reject SM107, so the E4M3 answer there only
+    names the preparation's code type."""
+    if torch.cuda.get_device_capability(device) in ((9, 0), (10, 0), (12, 0)):
         return torch.int8
     return torch.float8_e4m3fn
 

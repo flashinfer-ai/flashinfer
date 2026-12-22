@@ -297,12 +297,19 @@ def get_compiled_context(
     sage_scale_layout = compile_spec.sage_scale_layout
     vc_qk8 = vc_attention and compile_spec.qk_dtype in (torch.float8_e4m3fn, torch.int8)
 
-    if torch.cuda.get_device_capability(device_index) == (12, 0):
+    capability = torch.cuda.get_device_capability(device_index)
+    if capability in ((9, 0), (12, 0)):
         if not vc_attention:
             raise NotImplementedError(
-                "attention-ts context on SM120/RTX PRO 6000 requires a "
-                "VC-Attention recipe (vc_config=VCAttentionConfig(...))"
+                "attention-ts context requires an SM100a/B200, SM103a/B300 or "
+                "SM107a/Rubin GPU (SM90 and SM120 require a VC-Attention recipe "
+                "vc_config=VCAttentionConfig(...)); "
+                f"device cuda:{device_index} has compute capability {capability}"
             )
+        if capability == (9, 0):
+            from ..vc_attention.kernel.sm90 import compile_sm90_vc_context
+
+            return compile_sm90_vc_context(compile_spec)
         from ..vc_attention.kernel.sm120 import compile_sm120_vc_context
 
         return compile_sm120_vc_context(compile_spec)

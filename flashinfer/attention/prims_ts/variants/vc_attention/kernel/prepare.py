@@ -74,24 +74,38 @@ SELECT_BINS = 256
 assert THREADS == SELECT_BINS, "VcSelectPass owns one histogram bin per thread"
 
 
+def _has_packed_f32x2() -> bool:
+    from cutlass.base_dsl.arch import Arch
+    from cutlass.cutlass_dsl import BaseDSL
+
+    return BaseDSL._get_dsl().get_arch_enum() >= Arch.sm_100
+
+
 @cute.jit
 def hadamard128_row(vals, base: cutlass.Constexpr[int], cg: Int32):
     """Unnormalised 128-point Walsh-Hadamard transform of one row in place.
 
     This thread holds 8 columns and the 15 lanes of its column group hold the
     rest. The caller folds the normalisation into its scale. The butterflies run
-    as packed f32x2 pairs because the pass is issue-bound.
+    as packed f32x2 pairs on SM100+ and scalar fp32 on SM90.
     """
+    use_f32x2 = _has_packed_f32x2()
     for h in (1, 2, 4):
         lo = [i for i in range(COLS_PER_THREAD) if (i & h) == 0]
         for q in cutlass.range_constexpr(0, len(lo), 2):
             i0, i1 = lo[q], lo[q + 1]
             a = (vals[base + i0], vals[base + i1])
             b = (vals[base + (i0 ^ h)], vals[base + (i1 ^ h)])
-            vals[base + i0], vals[base + i1] = cute.arch.add_packed_f32x2(a, b)
-            vals[base + (i0 ^ h)], vals[base + (i1 ^ h)] = cute.arch.sub_packed_f32x2(
-                a, b
-            )
+            if cutlass.const_expr(use_f32x2):
+                vals[base + i0], vals[base + i1] = cute.arch.add_packed_f32x2(a, b)
+                vals[base + (i0 ^ h)], vals[base + (i1 ^ h)] = (
+                    cute.arch.sub_packed_f32x2(a, b)
+                )
+            else:
+                vals[base + i0] = a[0] + b[0]
+                vals[base + i1] = a[1] + b[1]
+                vals[base + (i0 ^ h)] = a[0] - b[0]
+                vals[base + (i1 ^ h)] = a[1] - b[1]
     for sbit in cutlass.range_constexpr(4):
         stride = 1 << sbit
         sign = Float32(1.0) - Float32(2.0) * Float32((cg >> sbit) & 1)
@@ -100,9 +114,13 @@ def hadamard128_row(vals, base: cutlass.Constexpr[int], cg: Int32):
             m1 = vals[base + j + 1]
             o0 = cute.arch.shuffle_sync_bfly(m0, stride)
             o1 = cute.arch.shuffle_sync_bfly(m1, stride)
-            vals[base + j], vals[base + j + 1] = cute.arch.fma_packed_f32x2(
-                (m0, m1), (sign, sign), (o0, o1)
-            )
+            if cutlass.const_expr(use_f32x2):
+                vals[base + j], vals[base + j + 1] = cute.arch.fma_packed_f32x2(
+                    (m0, m1), (sign, sign), (o0, o1)
+                )
+            else:
+                vals[base + j] = m0 * sign + o0
+                vals[base + j + 1] = m1 * sign + o1
 
 
 @cute.jit
