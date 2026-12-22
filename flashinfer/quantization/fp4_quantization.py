@@ -150,13 +150,15 @@ _E2M1_VALUES = torch.tensor(
     [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6],
     dtype=torch.float32,
 )
-_e2m1_values_cache: dict = {}
 
 
-def _get_e2m1_values(device: torch.device) -> torch.Tensor:
-    if device not in _e2m1_values_cache:
-        _e2m1_values_cache[device] = _E2M1_VALUES.to(device)
-    return _e2m1_values_cache[device]
+@functools.cache
+def _get_e2m1_pairs(device: torch.device) -> torch.Tensor:
+    # Each byte indexes (low nibble, high nibble). Copy values verbatim to
+    # preserve the sign of zero in either position.
+    return torch.stack(
+        (_E2M1_VALUES.repeat(16), _E2M1_VALUES.repeat_interleave(16)), dim=1
+    ).to(device)
 
 
 def _e2m1_and_ufp8sf_scale_to_float_cpu(
@@ -181,13 +183,8 @@ def _e2m1_and_ufp8sf_scale_to_float_cpu(
     m, k_half = e2m1_tensor.shape
     k = k_half * 2
 
-    # Unpack two E2M1 nibbles per byte: low nibble = even indices, high nibble = odd
-    fp4_vals = torch.empty(m, k, dtype=torch.uint8, device=device)
-    fp4_vals[:, 0::2] = e2m1_tensor & 0x0F
-    fp4_vals[:, 1::2] = (e2m1_tensor >> 4) & 0x0F
-
-    # Map 4-bit codes to float via LUT
-    float_vals = _get_e2m1_values(device)[fp4_vals.long()]  # [M, K]
+    indices = e2m1_tensor.byte().reshape(-1).int()
+    float_vals = _get_e2m1_pairs(device).index_select(0, indices).view(m, k)
 
     # [M, K / sf_vec_size] scales, or flat as the host module takes them
     ufp8_scale_tensor = ufp8_scale_tensor.reshape(m, k // sf_vec_size)
@@ -201,13 +198,11 @@ def _e2m1_and_ufp8sf_scale_to_float_cpu(
         sf_byte = ufp8_scale_tensor.float()
         sf_float = torch.where(sf_byte == 0, 0.0, torch.pow(2.0, sf_byte - 127.0))
 
-    # Broadcast each SF over its sf_vec_size consecutive FP4 elements
-    sf_expanded = sf_float.repeat_interleave(sf_vec_size, dim=-1)  # [M, K]
-
-    # Apply global scale
+    # Only the fresh lookup result is modified. Keep the two products in
+    # their original order, including when a scale is non-finite.
+    float_vals.view(m, k // sf_vec_size, sf_vec_size).mul_(sf_float.unsqueeze(-1))
     gs = global_scale_tensor.float().item() if global_scale_tensor is not None else 1.0
-
-    return (float_vals * sf_expanded * gs).float()
+    return float_vals.mul_(gs)
 
 
 def gen_fp4_quantization_sm100_module() -> JitSpec:
