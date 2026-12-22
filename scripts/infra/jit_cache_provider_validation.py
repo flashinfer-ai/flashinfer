@@ -33,6 +33,7 @@ _CUDA_ARCHITECTURE_SPEC.loader.exec_module(_cuda_architecture)
 cuda_binary_target_compatibility_score = (
     _cuda_architecture.cuda_binary_target_compatibility_score
 )
+provider_cute_dsl_targets = _cuda_architecture.provider_cute_dsl_targets
 
 
 def canonicalize_distribution(name: str) -> str:
@@ -201,24 +202,27 @@ def validate_provider(
         module_paths[parts[0]] = path
 
     require(module_paths, "Provider wheel contains no shared libraries")
-    # CuTe-DSL modules: <module>_<provider>_cute_dsl/{*.o, meta.json}.
-    cute_dsl_modules: dict[str, int] = {}
+    # CuTe-DSL modules: <module>_<target>_cute_dsl/{*.o, meta.json}, where the
+    # target is the provider's own tag or, for a family provider, a member's.
+    targets = provider_cute_dsl_targets(provider)
+    cute_dsl_modules: dict[str, str] = {}
     for path in wheel.contents:
         if not path.startswith(so_prefix) or not path.endswith(".o"):
             continue
         parts = path.removeprefix(so_prefix).split("/")
+        target = next((t for t in targets if parts[0].endswith(f"_{t}_cute_dsl")), None)
         require(
-            len(parts) == 2 and parts[0].endswith(f"_{provider}_cute_dsl"),
+            len(parts) == 2 and target is not None,
             f"Unexpected provider CuTe-DSL object path: {path}",
         )
-        cute_dsl_modules[parts[0]] = cute_dsl_modules.get(parts[0], 0) + 1
+        cute_dsl_modules[parts[0]] = target
     with zipfile.ZipFile(wheel.path) as archive:
-        for module in cute_dsl_modules:
+        for module, target in cute_dsl_modules.items():
             meta_path = f"{so_prefix}{module}/meta.json"
             require(meta_path in wheel.contents, f"Missing {meta_path}")
             meta = json.loads(archive.read(meta_path))
             require(
-                meta.get("arch") == provider
+                meta.get("arch") == target
                 and bool(meta.get("cute_dsl_provider_version"))
                 and bool(meta.get("source_sha256")),
                 f"Invalid CuTe-DSL provider metadata: {meta_path}",

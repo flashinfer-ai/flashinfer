@@ -540,6 +540,7 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
     clamped_relu2_limit: Optional[torch.Tensor] = None,
     routing_weights: Optional[torch.Tensor] = None,
     zero_output: Optional[torch.Tensor] = None,
+    _main_stream: Optional[torch.cuda.Stream] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Blockscaled contiguous gather grouped GEMM with fused FC1 activation.
 
@@ -1076,7 +1077,9 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
     )
 
     # Get CUDA stream
-    torch_stream = torch.cuda.current_stream()
+    torch_stream = (
+        _main_stream if _main_stream is not None else torch.cuda.current_stream()
+    )
     stream = cuda.CUstream(torch_stream.cuda_stream)
 
     compiled_gemm = _get_compiled_gather_kernel(
