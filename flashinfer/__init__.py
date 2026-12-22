@@ -459,6 +459,11 @@ from .sparse import (
     VariableBlockSparseAttentionWrapper as VariableBlockSparseAttentionWrapper,
 )
 from .sparse import qsa_sparse_paged_attention as qsa_sparse_paged_attention
+from .qsa_native import qsa_paged_mqa_logits as qsa_paged_mqa_logits
+from .qsa_native import (
+    qsa_paged_mqa_prefill_logits as qsa_paged_mqa_prefill_logits,
+)
+from .qsa_native import warmup_qsa_native as warmup_qsa_native
 from .trtllm_low_latency_gemm import (
     prepare_low_latency_gemm_weights as prepare_low_latency_gemm_weights,
 )

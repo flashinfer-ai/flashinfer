@@ -1,0 +1,109 @@
+{
+  "name": "qsa_paged_mqa_logits_h4_d128_ps16_kv1",
+  "description": "QSA native paged MQA indexer logits: sum_h relu(q . k) over a paged KV cache for contiguous decode query rows.",
+  "op_type": "paged_mqa_logits",
+  "tags": [
+    "fi_api:flashinfer.qsa_native.qsa_paged_mqa_logits"
+  ],
+  "axes": {
+    "num_rows": {
+      "type": "var"
+    },
+    "num_blocks": {
+      "type": "var"
+    },
+    "num_requests": {
+      "type": "var"
+    },
+    "table_width": {
+      "type": "var"
+    },
+    "logits_width": {
+      "type": "var"
+    },
+    "num_heads": {
+      "type": "const",
+      "value": 4
+    },
+    "head_dim": {
+      "type": "const",
+      "value": 128
+    },
+    "page_size": {
+      "type": "const",
+      "value": 16
+    },
+    "num_kv_heads": {
+      "type": "const",
+      "value": 1
+    }
+  },
+  "constraints": [
+    "decode_query_len >= 1",
+    "num_rows == decode_query_len * num_requests",
+    "num_rows > 0",
+    "num_blocks >= 1",
+    "num_requests > 0",
+    "table_width > 0",
+    "logits_width >= table_width * page_size",
+    "logits_width > 0",
+    "num_heads >= 1",
+    "num_heads <= 8",
+    "head_dim == 128",
+    "num_kv_heads == 1"
+  ],
+  "inputs": {
+    "q": {
+      "shape": [
+        "num_rows",
+        "num_heads",
+        "head_dim"
+      ],
+      "dtype": "float16"
+    },
+    "k_cache": {
+      "shape": [
+        "num_blocks",
+        "page_size",
+        "num_kv_heads",
+        "head_dim"
+      ],
+      "dtype": "float16"
+    },
+    "page_table": {
+      "shape": [
+        "num_requests",
+        "table_width"
+      ],
+      "dtype": "int32"
+    },
+    "visible_blocks": {
+      "shape": [
+        "num_rows"
+      ],
+      "dtype": "int32"
+    },
+    "logits": {
+      "shape": [
+        "num_rows",
+        "logits_width"
+      ],
+      "dtype": "float32"
+    },
+    "decode_query_len": {
+      "shape": null,
+      "dtype": "int32"
+    }
+  },
+  "outputs": {
+    "logits_out": {
+      "shape": [
+        "num_rows",
+        "logits_width"
+      ],
+      "dtype": "float32",
+      "param": "logits"
+    }
+  },
+  "check": "def standard_check(\n    reference_outputs: Any,\n    actual_outputs: Any,\n    *,\n    rtol: Optional[float] = None,\n    atol: Optional[float] = None,\n    max_mismatch_pct: float = 0.0,\n    min_cos_sim: Optional[float] = 1.0 - 1e-3,\n) -> bool:\n    \"\"\"Default trace correctness check used when a template does not override it.\"\"\"\n    from flashinfer.trace import default_check\n\n    return default_check(\n        reference_outputs,\n        actual_outputs,\n        rtol=rtol,\n        atol=atol,\n        max_mismatch_pct=max_mismatch_pct,\n        min_cos_sim=min_cos_sim,\n    )\n"
+}

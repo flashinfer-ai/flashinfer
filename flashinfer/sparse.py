@@ -34,7 +34,17 @@ from .trace.templates.attention import (
 from .trace.templates.qsa import qsa_sparse_paged_attention_trace
 from .decode import get_batch_decode_module
 from .prefill import _compute_page_mask_indptr, get_batch_prefill_module
+from .jit.qsa_native import qsa_native_arch_supported
 from .jit.qsa_sparse_paged import gen_qsa_sparse_paged_module
+from .qsa_native import (
+    _INPUT_DTYPES,
+    _OUTPUT_DTYPES,
+    _check,
+    _check_aligned,
+    _check_no_aliased_rows,
+    _check_no_storage_overlap,
+    _check_scale,
+)
 from .quantization import segment_packbits
 from .utils import (
     MaskMode,
@@ -2339,26 +2349,75 @@ def _qsa_num_splits(
     return math.ceil(num_tiles / math.ceil(num_tiles / splits))
 
 
-def _qsa_check(condition: bool, message: str) -> None:
-    if not condition:
-        raise ValueError(message)
+_QSA_DEFAULT_MAJOR_VERSIONS = (8, 9, 12)
 
 
-def _qsa_check_aligned(
-    tensor: torch.Tensor, name: str, num_bytes: int, stride: Tuple[int, ...]
-) -> None:
-    # The kernel moves rows in num_bytes vectors: base and every outer stride must be aligned,
-    # i.e. num_bytes divides the gcd of the base and the outer byte strides. stride is the
-    # tensor's strides, read once by the caller.
-    *outer, last = stride
-    if (
-        last != 1
-        or math.gcd(tensor.data_ptr(), tensor.element_size() * math.gcd(*outer))
-        % num_bytes
+def _qsa_default_arch_supported(major: int) -> bool:
+    return major in _QSA_DEFAULT_MAJOR_VERSIONS
+
+
+def _qsa_native_formats_supported(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    output_gate: torch.Tensor,
+) -> bool:
+    if not (
+        q.dtype in _INPUT_DTYPES
+        and k_cache.dtype in _INPUT_DTYPES
+        and output_gate.dtype in _OUTPUT_DTYPES
     ):
-        raise ValueError(
-            f"{name} needs a contiguous last dim and {num_bytes}-byte aligned base and strides"
-        )
+        return False
+    low_precision = {
+        dtype
+        for dtype in (q.dtype, k_cache.dtype, output_gate.dtype)
+        if dtype in _OUTPUT_DTYPES
+    }
+    return len(low_precision) <= 1
+
+
+def _qsa_native_eligible(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    output_gate: torch.Tensor,
+    k_sf: Optional[torch.Tensor] = None,
+    v_sf: Optional[torch.Tensor] = None,
+) -> bool:
+    """Whether the native implementation serves this call.
+
+    Native kernels only cover compute capabilities 7.5 through 9.x, accepted
+    by ``qsa_native_arch_supported``; newer capabilities keep their dedicated
+    QSA implementations. On devices the default implementation does not
+    support, every call with formats the native implementation accepts is
+    offered to it; calls it cannot serve still report the unsupported default
+    device. On devices the default implementation supports, the default stays
+    the route for its established BF16 Q / NVFP4, FP8 or BF16 cache / BF16
+    gate contract; the native path only picks up the FP16/FP8-Q, FP16-cache
+    and FP16-gate forms that the default kernel does not implement. FP8
+    per-token-head scales (float32 ``k_sf``/``v_sf`` with a float8_e4m3fn
+    cache) are served only by the native path on every supported capability.
+    The native kernels support float16, bfloat16 and FP8 element types;
+    bfloat16 queries, caches, gates or outputs require compute capability 8.0
+    or newer and are not offered to the native path on older supported
+    devices.
+    """
+    if not q.is_cuda:
+        return False
+    capability = get_compute_capability(q.device)
+    if not qsa_native_arch_supported(*capability):
+        return False
+    if not _qsa_native_formats_supported(q, k_cache, output_gate):
+        return False
+    if capability[0] < 8 and torch.bfloat16 in (
+        q.dtype,
+        k_cache.dtype,
+        output_gate.dtype,
+    ):
+        return False
+    if k_sf is not None or v_sf is not None:
+        return k_cache.dtype == torch.float8_e4m3fn
+    if not _qsa_default_arch_supported(capability[0]):
+        return True
+    return q.dtype != torch.bfloat16 or output_gate.dtype != torch.bfloat16
 
 
 def _qsa_sparse_paged_attention_default(
@@ -2377,34 +2436,64 @@ def _qsa_sparse_paged_attention_default(
     k_sf: Optional[torch.Tensor] = None,
     v_sf: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if _qsa_native_eligible(q, k_cache, output_gate, k_sf=k_sf, v_sf=v_sf):
+        from .qsa_native import qsa_sparse_paged_attention as _qsa_native_attention
+
+        result = _qsa_native_attention(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            use_prefill_config,
+            out,
+            k_scale,
+            v_scale,
+            output_gate=output_gate,
+            k_sf=k_sf,
+            v_sf=v_sf,
+        )
+        qsa_sparse_paged_attention_dispatch_stats["native"] += 1
+        return result
     del (
         use_prefill_config
     )  # kept for the signature; the split rule does not depend on it
     device = q.device
-    major = get_compute_capability(device)[0]
-    if major not in (8, 9, 12):
+    major, minor = get_compute_capability(device)
+    if not _qsa_default_arch_supported(major):
+        if (
+            major < 8
+            and qsa_native_arch_supported(major, minor)
+            and _qsa_native_formats_supported(q, k_cache, output_gate)
+            and torch.bfloat16 in (q.dtype, k_cache.dtype, output_gate.dtype)
+        ):
+            raise RuntimeError(
+                "QSA sparse paged attention requires compute capability 8.0 or newer "
+                f"for native bfloat16, got compute capability {major}.{minor}"
+            )
         raise RuntimeError(
             "QSA sparse paged attention supports SM80 through SM90 and SM12x, "
             f"got SM{major}x"
         )
-    _qsa_check(q.ndim == 3 and k_cache.ndim == 4, "q must be 3D and k_cache 4D")
+    _check(q.ndim == 3 and k_cache.ndim == 4, "q must be 3D and k_cache 4D")
     num_rows, num_qo_heads, head_dim = q.shape
     num_blocks, page_size, num_kv_heads, cache_dim = k_cache.shape
-    _qsa_check(q.dtype == torch.bfloat16, "q must be bfloat16")
-    _qsa_check(head_dim == _QSA_HEAD_DIM, f"head_dim must be {_QSA_HEAD_DIM}")
-    _qsa_check(
+    _check(q.dtype == torch.bfloat16, "q must be bfloat16")
+    _check(head_dim == _QSA_HEAD_DIM, f"head_dim must be {_QSA_HEAD_DIM}")
+    _check(
         k_cache.dtype in _QSA_FORMATS,
         "k_cache must be uint8 (NVFP4), float8_e4m3fn or bfloat16",
     )
     kv_format, tile_tokens = _QSA_FORMATS[k_cache.dtype]
     nvfp4 = k_cache.dtype == torch.uint8
-    _qsa_check(
+    _check(
         cache_dim == (head_dim // 2 if nvfp4 else head_dim),
         "k_cache must hold head_dim / 2 packed bytes (uint8 is NVFP4; view an FP8 cache "
         "as float8_e4m3fn) or head_dim values",
     )
     k_stride = k_cache.stride()
-    _qsa_check(
+    _check(
         v_cache.shape == k_cache.shape
         and v_cache.dtype == k_cache.dtype
         and v_cache.stride() == k_stride,
@@ -2425,16 +2514,18 @@ def _qsa_sparse_paged_attention_default(
                 f"k_sf and v_sf must be float8_e4m3fn views of shape {sf_shape} with the same strides"
             )
     else:
-        _qsa_check(
-            k_sf is None and v_sf is None, "k_sf and v_sf are only taken with NVFP4"
+        _check(
+            k_sf is None and v_sf is None,
+            "k_sf and v_sf are only supported with NVFP4 caches or the native "
+            "FP8 per-token-head path",
         )
-    _qsa_check(num_blocks > 0 and page_size > 0, "k_cache must not be empty")
-    _qsa_check(
+    _check(num_blocks > 0 and page_size > 0, "k_cache must not be empty")
+    _check(
         num_qo_heads % num_kv_heads == 0
         and num_qo_heads // num_kv_heads <= _QSA_MAX_GROUP_SIZE,
         f"num_qo_heads must be a multiple of num_kv_heads, at most {_QSA_MAX_GROUP_SIZE}x",
     )
-    _qsa_check(
+    _check(
         logical_indices.ndim == 2
         and logical_indices.shape[0] == num_rows
         and logical_indices.shape[1] >= 2
@@ -2442,14 +2533,14 @@ def _qsa_sparse_paged_attention_default(
         and logical_indices.stride(1) == 1,
         "logical_indices must be int32 [rows, selection_width + 1] with a contiguous last dim",
     )
-    _qsa_check(
+    _check(
         block_table.ndim == 2
         and block_table.numel() > 0
         and block_table.dtype == torch.int32
         and block_table.stride(1) == 1,
         "block_table must be a non-empty int32 2D tensor with a contiguous last dim",
     )
-    _qsa_check(
+    _check(
         token_to_req.shape == (num_rows,)
         and token_to_req.dtype == torch.int32
         and token_to_req.is_contiguous(),
@@ -2457,10 +2548,15 @@ def _qsa_sparse_paged_attention_default(
     )
     if k_cache.dtype == torch.bfloat16:
         k_scale = v_scale = 1.0
-    _qsa_check(
+    _check(
         k_scale is not None and v_scale is not None, "k_scale and v_scale are required"
     )
-    _qsa_check(
+    score_factor = math.log2(math.e) / math.sqrt(head_dim)
+    k_scale_value = _check_scale(
+        k_scale, "k_scale", "qsa_sparse_paged_attention", scale_factor=score_factor
+    )
+    v_scale_value = _check_scale(v_scale, "v_scale", "qsa_sparse_paged_attention")
+    _check(
         output_gate.shape == q.shape
         and output_gate.dtype == torch.bfloat16
         and output_gate.is_contiguous(),
@@ -2468,12 +2564,12 @@ def _qsa_sparse_paged_attention_default(
     )
     if out is None:
         out = torch.empty_like(q)
-    _qsa_check(
+    _check(
         out.shape == q.shape and out.dtype == q.dtype,
         "out must match q in shape and dtype",
     )
     tensors = (q, k_cache, v_cache, k_sf, v_sf, logical_indices, block_table)
-    _qsa_check(
+    _check(
         all(
             x is None or x.device == device
             for x in (*tensors, token_to_req, output_gate, out)
@@ -2481,15 +2577,31 @@ def _qsa_sparse_paged_attention_default(
         "all tensors must be on the same device",
     )
     # v_cache and v_sf share the dtype and strides of k_cache and k_sf.
-    _qsa_check_aligned(q, "q", 8, q.stride())
-    _qsa_check_aligned(k_cache, "k_cache", 16, k_stride)
-    _qsa_check_aligned(v_cache, "v_cache", 16, k_stride)
+    _check_aligned(q, "q", 8, q.stride())
+    _check_aligned(k_cache, "k_cache", 16, k_stride)
+    _check_aligned(v_cache, "v_cache", 16, k_stride)
     if nvfp4:
         sf_stride = k_sf.stride()
-        _qsa_check_aligned(k_sf, "k_sf", 16, sf_stride)
-        _qsa_check_aligned(v_sf, "v_sf", 16, sf_stride)
-    _qsa_check_aligned(output_gate, "output_gate", 16, output_gate.stride())
-    _qsa_check_aligned(out, "out", 16, out.stride())
+        _check_aligned(k_sf, "k_sf", 16, sf_stride)
+        _check_aligned(v_sf, "v_sf", 16, sf_stride)
+    _check_aligned(output_gate, "output_gate", 16, output_gate.stride())
+    _check_aligned(out, "out", 16, out.stride())
+    _check_no_aliased_rows(out, "out")
+    _check_no_storage_overlap(
+        out,
+        "out",
+        (
+            ("q", q),
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("k_sf", k_sf),
+            ("v_sf", v_sf),
+            ("logical_indices", logical_indices),
+            ("block_table", block_table),
+            ("token_to_req", token_to_req),
+            ("output_gate", output_gate),
+        ),
+    )
     if num_rows == 0:
         return out
 
@@ -2512,8 +2624,8 @@ def _qsa_sparse_paged_attention_default(
         token_to_req,
         output_gate,
         out,
-        float(k_scale) * math.log2(math.e) / math.sqrt(head_dim),
-        float(v_scale),
+        k_scale_value * score_factor,
+        v_scale_value,
         kv_format,
         num_splits,
     )
@@ -2561,7 +2673,7 @@ _QSA_SPECIALIZED_WIDTH = 2052
 
 # Observability: per-backend dispatch counts, and the reason recorded each
 # time "specialized" declined a call it is scoped for (an FP8 cache on SM107).
-qsa_sparse_paged_attention_dispatch_stats: dict = {"specialized": 0}
+qsa_sparse_paged_attention_dispatch_stats: dict = {"specialized": 0, "native": 0}
 qsa_sparse_paged_attention_fallback_reasons: list = []
 
 
@@ -2574,6 +2686,7 @@ def _qsa_specialized_unservable_reason(
     v_scale: Optional[float],
     k_sf: Optional[torch.Tensor],
     v_sf: Optional[torch.Tensor],
+    output_gate: torch.Tensor,
 ) -> Optional[str]:
     """Why the "specialized" backend cannot serve this call, or None.
 
@@ -2587,7 +2700,11 @@ def _qsa_specialized_unservable_reason(
     if k_cache.dtype != torch.float8_e4m3fn or v_cache.dtype != torch.float8_e4m3fn:
         return "specialized serves float8_e4m3fn caches only"
     if k_sf is not None or v_sf is not None:
-        return "specialized takes no NVFP4 block scales"
+        return "specialized serves unit-scale caches only"
+    if q.dtype != torch.bfloat16:
+        return "specialized serves bfloat16 queries only"
+    if output_gate.dtype != torch.bfloat16:
+        return "specialized serves bfloat16 output gates only"
     if q.ndim != 3 or q.shape[1:] != (_QSA_SPECIALIZED_NUM_QO_HEADS, _QSA_HEAD_DIM):
         return (
             f"specialized serves [rows, {_QSA_SPECIALIZED_NUM_QO_HEADS}, "
@@ -2645,26 +2762,26 @@ def _qsa_sparse_paged_attention_specialized(
     """
     device = q.device
     num_rows = q.shape[0]
-    _qsa_check(q.dtype == torch.bfloat16, "q must be bfloat16")
-    _qsa_check(
+    _check(q.dtype == torch.bfloat16, "q must be bfloat16")
+    _check(
         block_table.ndim == 2
         and block_table.numel() > 0
         and block_table.dtype == torch.int32
         and block_table.stride(1) == 1,
         "block_table must be a non-empty int32 2D tensor with a contiguous last dim",
     )
-    _qsa_check(k_cache.shape[0] > 0, "k_cache must not be empty")
-    _qsa_check(
+    _check(k_cache.shape[0] > 0, "k_cache must not be empty")
+    _check(
         logical_indices.shape[0] == num_rows and logical_indices.dtype == torch.int32,
         "logical_indices must be int32 [rows, selection_width + 1]",
     )
-    _qsa_check(
+    _check(
         token_to_req.shape == (num_rows,)
         and token_to_req.dtype == torch.int32
         and token_to_req.is_contiguous(),
         "token_to_req must be contiguous int32 [rows]",
     )
-    _qsa_check(
+    _check(
         output_gate.shape == q.shape
         and output_gate.dtype == torch.bfloat16
         and output_gate.is_contiguous(),
@@ -2672,11 +2789,11 @@ def _qsa_sparse_paged_attention_specialized(
     )
     if out is None:
         out = torch.empty_like(q)
-    _qsa_check(
+    _check(
         out.shape == q.shape and out.dtype == q.dtype and out.is_contiguous(),
         "out must be contiguous and match q in shape and dtype",
     )
-    _qsa_check(
+    _check(
         all(
             x.device == device
             for x in (
@@ -2690,6 +2807,19 @@ def _qsa_sparse_paged_attention_specialized(
             )
         ),
         "all tensors must be on the same device",
+    )
+    _check_no_storage_overlap(
+        out,
+        "out",
+        (
+            ("q", q),
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("logical_indices", logical_indices),
+            ("block_table", block_table),
+            ("token_to_req", token_to_req),
+            ("output_gate", output_gate),
+        ),
     )
     if num_rows == 0:
         return out
@@ -2759,23 +2889,36 @@ def qsa_sparse_paged_attention(
     v_sf: Optional[torch.Tensor] = None,
     backend: str = "auto",
 ) -> torch.Tensor:
-    r"""Gated sparse paged GQA attention over an NVFP4, FP8 or BF16 KV cache.
+    r"""Gated sparse paged GQA attention over an NVFP4, FP8, FP16 or BF16 KV cache.
 
     This is vLLM's ``qsa_sparse_paged_attention`` (Qwen QSA) contract: the same arguments in the
-    same order, plus the block scales ``k_sf`` / ``v_sf`` of an NVFP4 cache. The default
-    implementation runs every cache format on SM80 through SM90 and SM12x. NVFP4 on 10.0, 10.3,
-    10.7 and 12.0 is also served by the experimental Cake backend, and an FP8 cache on SM107 at the Qwen QSA
-    TP4 geometry (6 query heads over 1 kv head, page size 64, unit scales, selection width
-    2052) is served by the specialized backend (see ``backend``).
+    same order, plus the scales ``k_sf`` / ``v_sf``: E4M3 block scales of an NVFP4 cache
+    or float32 per-(token, KV head) scales of an FP8 per-token-head cache. The default
+    implementation runs every cache format it accepts (NVFP4, FP8 and BF16) on the compute
+    capabilities it targets. Calls outside that BF16 contract (float16 or float8_e4m3fn
+    queries, float16 caches, or float16 gate/output) on devices the default implementation
+    targets, and calls on other compute capabilities within the native kernels' range, are
+    served by the native implementation. FP16 KV caches, float16 gate/output and FP8
+    per-token-head caches are provided only by the native implementation, which supports
+    devices identified by ``qsa_native_arch_supported`` (compute capabilities 7.5 through
+    9.x); capabilities from 10.x onward keep their existing QSA implementations or report
+    the unsupported device.
+    NVFP4 on 10.0, 10.3, 10.7 and 12.0 is also served by the experimental Cake backend, and
+    an FP8 cache on SM107 at the Qwen QSA TP4 geometry (6 query heads over 1 kv head, page
+    size 64, unit scales, selection width 2052) is served by the specialized backend (see
+    ``backend``).
 
     Parameters
     ----------
     q : torch.Tensor
-        BF16 queries ``[rows, num_qo_heads, 256]``; ``num_qo_heads / num_kv_heads`` is 1 to 16.
+        Queries ``[rows, num_qo_heads, 256]``; ``num_qo_heads / num_kv_heads`` is 1 to 16.
+        BF16 for the default implementation; float16, bfloat16 or float8_e4m3fn on the
+        native path on supported devices, with bfloat16 requiring compute capability 8.0+.
     k_cache, v_cache : torch.Tensor
         ``[num_blocks, page_size, num_kv_heads, D]`` with ``D = 128`` packed E2M1 bytes (uint8,
-        NVFP4) or ``D = 256`` float8_e4m3fn or bfloat16 values. Any strides with a contiguous
-        last dim and 16-byte alignment, so NHD and HND (transposed) views both work.
+        NVFP4) or ``D = 256`` float8_e4m3fn, bfloat16 or float16 values. Any strides with a
+        contiguous last dim and 16-byte alignment, so NHD and HND (transposed) views both work.
+        Float16 caches are supported only by the native path on supported devices.
     logical_indices : torch.Tensor
         int32 ``[rows, selection_width + 1]``: logical token indices of each row's selection;
         the last column holds the row's valid-entry count. Entries that are negative, past the
@@ -2788,20 +2931,36 @@ def qsa_sparse_paged_attention(
     use_prefill_config : bool
         Accepted for signature compatibility; it does not change the result.
     out : Optional[torch.Tensor]
-        Optional BF16 output with the shape of ``q``.
+        Optional output with the shape of ``q``. BF16 for the default implementation;
+        float16 or bfloat16 (bfloat16 requires compute capability 8.0+) for the native
+        path on supported devices, matching ``output_gate``. When omitted, a new tensor
+        with ``output_gate``'s dtype is allocated. Must not have internally overlapping
+        elements or overlap any input tensor.
     k_scale, v_scale : float
-        Global (NVFP4) or per-tensor (FP8) dequantization scales of K and V; required for those
-        caches and ignored for BF16.
+        Positive finite global (NVFP4) or per-tensor (FP8) dequantization scales of K and V;
+        required for those caches (or omitted/1.0 with per-token-head ``k_sf``/``v_sf``) and
+        ignored for FP16 and BF16.
     output_gate : torch.Tensor
-        Contiguous BF16 gate with the shape of ``q``; the output is
-        ``bf16(attention) * sigmoid(output_gate)``, with the attention rounded to BF16 before
-        the FP32 gate.
+        Contiguous gate with the shape of ``q``. BF16 for the default implementation;
+        float16 or bfloat16 (bfloat16 requires compute capability 8.0+) matching ``out``
+        for the native path on supported devices.
+        The output is
+        ``dtype(attention) * sigmoid(output_gate)``, with the attention rounded to the
+        output dtype before the FP32 gate.
     k_sf, v_sf : Optional[torch.Tensor]
-        NVFP4 only: E4M3 block scales ``[num_blocks, page_size, num_kv_heads, 16]``, one per 16
-        dims. Data and scales use the layout that
-        ``nvfp4_quantize_append_paged_kv_cache_with_slot_mapping`` writes.
+        Cache scales. For an NVFP4 (uint8) cache, E4M3 block scales
+        ``[num_blocks, page_size, num_kv_heads, 16]``, one per 16 dims, using the layout that
+        ``nvfp4_quantize_append_paged_kv_cache_with_slot_mapping`` writes. For a float8_e4m3fn
+        per-token-head cache, float32 per-(token, KV head) scales
+        ``[num_blocks, page_size, num_kv_heads]`` (possibly non-contiguous inline views of the
+        cache slots), served only by the native path with a float16 or bfloat16 query and
+        omitted or unit ``k_scale``/``v_scale``.
     backend : str
-        ``"default"`` runs the default implementation (compute capability 8.x, 9.0 and 12.x).
+        ``"default"`` runs the default implementation on the compute capabilities it
+        targets, with the native implementation standing in for the FP16/FP8 calls
+        outside the default BF16 contract and on other compute capabilities in the
+        native kernels' supported range. Calls neither implementation can serve report
+        the unsupported device.
         ``"cake"`` runs the experimental Cake kernels of
         :mod:`flashinfer.experimental.cake_qsa_nvfp4` (NVFP4 only, on the capabilities that
         package exports a library for: 12.0 on the ``mma.sync`` programs; 10.0, 10.3 and 10.7
@@ -2821,7 +2980,9 @@ def qsa_sparse_paged_attention(
         The check synchronizes with the device and raises ``NotImplementedError`` if the
         layout is ineligible. For CUDA graph capture, select ``"specialized"`` explicitly
         and guarantee the layout on every replay. Outside the specialized geometry,
-        ``"auto"`` selects ``"default"`` for FP8 and BF16 caches. For an NVFP4 cache
+        ``"auto"`` selects ``"default"`` for FP8, FP16 and BF16 caches; within
+        ``"default"`` the native path stands in for the FP16/FP8 forms outside the
+        default BF16 contract on compute capabilities 7.5 through 9.x. For an NVFP4 cache
         on a capability the Cake package exports, ``"auto"`` selects ``"cake"`` only when
         ``FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS=1`` is set; without it, ``"auto"``
         selects ``"default"`` on 12.0 and raises ``RuntimeError`` on 10.x. Anywhere else it
@@ -2853,6 +3014,15 @@ def qsa_sparse_paged_attention(
     lifetime, so later larger eager calls may grow the scratch without invalidating
     earlier captured graphs.
 
+    The native path on compute capabilities 7.5 through 9.x accepts float16,
+    bfloat16 or float8_e4m3fn queries, float16, bfloat16 or float8_e4m3fn
+    caches (with the same dtype, shape and strides for K and V) and matching
+    float16 or bfloat16 gate/output. Bfloat16 queries, caches, gate or outputs
+    require compute capability 8.0 or newer; older supported devices handle
+    float16 and float8_e4m3fn formats only. Float8_e4m3fn may be combined with
+    float16 or bfloat16, but float16 and bfloat16 cannot be mixed within a
+    call.
+
     Returns
     -------
     torch.Tensor
@@ -2861,7 +3031,15 @@ def qsa_sparse_paged_attention(
     automatic = backend == "auto"
     if automatic:
         reason = _qsa_specialized_unservable_reason(
-            q, k_cache, v_cache, logical_indices, k_scale, v_scale, k_sf, v_sf
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            k_scale,
+            v_scale,
+            k_sf,
+            v_sf,
+            output_gate,
         )
         if reason is None:
             # Tensor metadata passes. The runner checks the layout values.
@@ -2873,10 +3051,14 @@ def qsa_sparse_paged_attention(
                 and get_compute_capability(q.device) == (10, 7)
             ):
                 # An SM107 FP8 call the specialized backend declined: record
-                # why, because "default" is about to report the device.
+                # why, because "default" takes over.
                 qsa_sparse_paged_attention_fallback_reasons.append(reason)
             # The Cake package takes NVFP4 caches only.
-            fp8_or_bf16 = k_cache.dtype in (torch.float8_e4m3fn, torch.bfloat16)
+            fp8_or_bf16 = k_cache.dtype in (
+                torch.float8_e4m3fn,
+                torch.bfloat16,
+                torch.float16,
+            )
             backend = "default" if fp8_or_bf16 else _qsa_auto_backend(q.device)
             if backend == "cake":
                 require_experimental_auto_backends("qsa_sparse_paged_attention -> cake")
@@ -2887,15 +3069,23 @@ def qsa_sparse_paged_attention(
         warn_experimental_backend_once("qsa_sparse_paged_attention", "cake")
     elif backend == "specialized":
         reason = _qsa_specialized_unservable_reason(
-            q, k_cache, v_cache, logical_indices, k_scale, v_scale, k_sf, v_sf
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            k_scale,
+            v_scale,
+            k_sf,
+            v_sf,
+            output_gate,
         )
         if reason is not None:
             qsa_sparse_paged_attention_fallback_reasons.append(reason)
             raise NotImplementedError(
                 "qsa_sparse_paged_attention backend='specialized' cannot serve "
                 f"this call ({reason}), and it is never silently swapped for "
-                "another backend; 'default' serves SM80 through SM90 and SM12x, and "
-                "'cake' serves NVFP4 caches."
+                "another backend; 'default' (or the native implementation on supported "
+                "devices) serves supported formats, and 'cake' serves NVFP4 caches."
             )
     if backend == "specialized":
         return _qsa_sparse_paged_attention_specialized(
