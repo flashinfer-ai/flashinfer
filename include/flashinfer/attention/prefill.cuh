@@ -804,7 +804,8 @@ __device__ __forceinline__ void page_load_kv_regs(
 template <bool produce_v, typename KTraits, typename DTypeKVGlobal, typename SmemStorage>
 __device__ __forceinline__ void page_store_kv_dequant(
     SmemStorage* smem_storage, uint32_t* smem_offset,
-    const uint2 (&regs)[KTraits::NUM_MMA_KV * 4 / KTraits::NUM_WARPS_Q][KTraits::NUM_MMA_D_QK / 4]) {
+    const uint2 (
+        &regs)[KTraits::NUM_MMA_KV * 4 / KTraits::NUM_WARPS_Q][KTraits::NUM_MMA_D_QK / 4]) {
   using DTypeKVSmem = typename KTraits::DTypeKV;
   static_assert(!KTraits::USE_KV_SHARED_SMEM);
   smem_t<KTraits::SWIZZLE_MODE_KV> smem(produce_v ? smem_storage->v_smem : smem_storage->k_smem);
@@ -822,9 +823,8 @@ __device__ __forceinline__ void page_store_kv_dequant(
       *(smem.base + *smem_offset) = *reinterpret_cast<const b128_t*>(converted);
       *smem_offset = smem.template advance_offset_by_column<8>(*smem_offset, j);
     }
-    *smem_offset =
-        smem.template advance_offset_by_row<NUM_WARPS * 4, UPCAST_STRIDE>(*smem_offset) -
-        sizeof(DTypeKVSmem) * NUM_MMA_D;
+    *smem_offset = smem.template advance_offset_by_row<NUM_WARPS * 4, UPCAST_STRIDE>(*smem_offset) -
+                   sizeof(DTypeKVSmem) * NUM_MMA_D;
   }
   *smem_offset -= KTraits::CTA_TILE_KV * UPCAST_STRIDE;
 }
@@ -4643,9 +4643,9 @@ __device__ __forceinline__ void BatchPrefillWithPagedKVCacheDevice(
           // Tile 0: issue both K and V loads before the first store so their latencies overlap.
           page_load_kv_regs<KTraits>(paged_kv.k_data, 0, thr_local_kv_offset_k, chunk_size,
                                      warp_idx, lane_idx, k_dequant_regs);
-          page_load_kv_regs<KTraits>(paged_kv.v_data, 0,
-                                     SAME_KV_STRIDES ? thr_local_kv_offset_k : thr_local_kv_offset_v,
-                                     chunk_size, warp_idx, lane_idx, v_dequant_regs);
+          page_load_kv_regs<KTraits>(
+              paged_kv.v_data, 0, SAME_KV_STRIDES ? thr_local_kv_offset_k : thr_local_kv_offset_v,
+              chunk_size, warp_idx, lane_idx, v_dequant_regs);
           page_store_kv_dequant<false, KTraits, DTypeKV>(&smem_storage, &k_smem_offset_w,
                                                          k_dequant_regs);
         } else {
@@ -5187,8 +5187,8 @@ cudaError_t BatchPrefillWithRaggedKVCacheDispatched(Params params, typename Para
       max_smem_per_sm >= 2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKV);
   const bool kTwoCtasFitWithoutRepack =
       max_smem_per_sm >= 2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKVNoRepack);
-  const bool disable_repack_for_occupancy = kUseRepack && !USE_TOKEN_HEAD_SF &&
-                                            !kTwoCtasFitWithRepack && kTwoCtasFitWithoutRepack;
+  const bool disable_repack_for_occupancy =
+      kUseRepack && !USE_TOKEN_HEAD_SF && !kTwoCtasFitWithRepack && kTwoCtasFitWithoutRepack;
   const bool disable_repack =
       (USE_TOKEN_HEAD_SF && !kSmemFitsRepackWithScale) || disable_repack_for_occupancy;
   const uint32_t kKVSmemPerMmaKVEffective =
@@ -5443,8 +5443,8 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
       max_smem_per_sm >= 2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKV);
   const bool kTwoCtasFitWithoutRepack =
       max_smem_per_sm >= 2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKVNoRepack);
-  const bool disable_repack_for_occupancy = kUseRepack && !USE_TOKEN_HEAD_SF &&
-                                            !kTwoCtasFitWithRepack && kTwoCtasFitWithoutRepack;
+  const bool disable_repack_for_occupancy =
+      kUseRepack && !USE_TOKEN_HEAD_SF && !kTwoCtasFitWithRepack && kTwoCtasFitWithoutRepack;
   const bool disable_repack =
       (USE_TOKEN_HEAD_SF && !kSmemFitsRepackWithScale) || disable_repack_for_occupancy;
   const uint32_t kKVSmemPerMmaKVEffective =
@@ -5486,10 +5486,10 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
   // KV occupancy. Global traffic stays one byte per element. The in-loop FP8 path instead
   // converts every K/V element again in each Q warp, and the repack path pays a staging buffer
   // that costs the second CTA.
-  constexpr bool kDequantCandidate =
-      sizeof(DTypeKV) == 1 && !is_fp4_type_v<DTypeKV> && sizeof(DTypeQ) == 2 &&
-      !USE_TOKEN_HEAD_SF && HEAD_DIM_QK == HEAD_DIM_VO && HEAD_DIM_VO <= 256 &&
-      POS_ENCODING_MODE != PosEncodingMode::kRoPELlama;
+  constexpr bool kDequantCandidate = sizeof(DTypeKV) == 1 && !is_fp4_type_v<DTypeKV> &&
+                                     sizeof(DTypeQ) == 2 && !USE_TOKEN_HEAD_SF &&
+                                     HEAD_DIM_QK == HEAD_DIM_VO && HEAD_DIM_VO <= 256 &&
+                                     POS_ENCODING_MODE != PosEncodingMode::kRoPELlama;
   using DTypeKVDequantSmem = std::conditional_t<kDequantCandidate, DTypeQ, DTypeKV>;
   constexpr uint32_t kKVSmemPerMmaKVDequant =
       (HEAD_DIM_QK + HEAD_DIM_VO) * 16 * NUM_WARPS_KV * sizeof(DTypeKVDequantSmem);
@@ -5498,9 +5498,9 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
       max_smem_per_sm >= 2 * static_cast<int>(kFixedSmem + kKVSmemPerMmaKVDequant);
   const uint32_t num_mma_kv_dequant =
       use_dequant_on_load
-          ? static_cast<uint32_t>(
-                (min(max_smem_per_sm / 2, max_smem_per_block_optin) - static_cast<int>(kFixedSmem)) /
-                static_cast<int>(kKVSmemPerMmaKVDequant))
+          ? static_cast<uint32_t>((min(max_smem_per_sm / 2, max_smem_per_block_optin) -
+                                   static_cast<int>(kFixedSmem)) /
+                                  static_cast<int>(kKVSmemPerMmaKVDequant))
           : 0u;
 
   auto launch = [&](auto kernel, size_t smem_size) -> cudaError_t {
@@ -5509,9 +5509,10 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
     // fail with a clear error instead of a launch-time cudaErrorInvalidValue.
     if (smem_size > (size_t)max_smem_per_block_optin) {
       std::ostringstream err_msg;
-      err_msg << "Required shared memory (" << smem_size << " bytes) for head_dim_qk="
-              << HEAD_DIM_QK << ", head_dim_vo=" << HEAD_DIM_VO << ", cta_tile_q=" << CTA_TILE_Q
-              << " exceeds this GPU's per-block limit (" << max_smem_per_block_optin
+      err_msg << "Required shared memory (" << smem_size
+              << " bytes) for head_dim_qk=" << HEAD_DIM_QK << ", head_dim_vo=" << HEAD_DIM_VO
+              << ", cta_tile_q=" << CTA_TILE_Q << " exceeds this GPU's per-block limit ("
+              << max_smem_per_block_optin
               << " bytes); this configuration is not supported on this architecture.";
       FLASHINFER_ERROR(err_msg.str());
     }
@@ -5568,61 +5569,58 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
   };
 
   // Computed up front: DISPATCH_NUM_MMA_KV does not parenthesize its argument.
-  const uint32_t num_mma_kv = use_dequant_on_load
-                                  ? min(num_mma_kv_dequant, max_num_mma_kv_reg)
-                                  : min(static_cast<uint32_t>(max_num_mma_kv_smem), max_num_mma_kv_reg);
-  DISPATCH_NUM_MMA_KV(
-      num_mma_kv, NUM_MMA_KV, {
-        using KTraits =
-            KernelTraits<MASK_MODE, CTA_TILE_Q, NUM_MMA_Q, NUM_MMA_KV, NUM_MMA_D_QK, NUM_MMA_D_VO,
-                         NUM_WARPS_Q, NUM_WARPS_KV, POS_ENCODING_MODE, DTypeQ, DTypeKV, DTypeO,
-                         DTypeQKAccum, typename Params::IdType, AttentionVariant,
-                         kPrefillLauncherRepacksFp4, USE_TOKEN_HEAD_SF>;
-        // 16-bit KV traits over the one-byte cache (see kDequantCandidate above).
-        using KTraitsDequant =
-            KernelTraits<MASK_MODE, CTA_TILE_Q, NUM_MMA_Q, NUM_MMA_KV, NUM_MMA_D_QK, NUM_MMA_D_VO,
-                         NUM_WARPS_Q, NUM_WARPS_KV, POS_ENCODING_MODE, DTypeQ, DTypeKVDequantSmem,
-                         DTypeO, DTypeQKAccum, typename Params::IdType, AttentionVariant>;
-        if constexpr (kDequantCandidate && !KTraitsDequant::IsInvalid()) {
-          if (use_dequant_on_load) {
-            return launch(BatchPrefillWithPagedKVCacheKernel<SAME_KV_STRIDES, KTraitsDequant, Params>,
-                          sizeof(typename KTraitsDequant::SharedStoragePaged));
-          }
+  const uint32_t num_mma_kv =
+      use_dequant_on_load ? min(num_mma_kv_dequant, max_num_mma_kv_reg)
+                          : min(static_cast<uint32_t>(max_num_mma_kv_smem), max_num_mma_kv_reg);
+  DISPATCH_NUM_MMA_KV(num_mma_kv, NUM_MMA_KV, {
+    using KTraits = KernelTraits<MASK_MODE, CTA_TILE_Q, NUM_MMA_Q, NUM_MMA_KV, NUM_MMA_D_QK,
+                                 NUM_MMA_D_VO, NUM_WARPS_Q, NUM_WARPS_KV, POS_ENCODING_MODE, DTypeQ,
+                                 DTypeKV, DTypeO, DTypeQKAccum, typename Params::IdType,
+                                 AttentionVariant, kPrefillLauncherRepacksFp4, USE_TOKEN_HEAD_SF>;
+    // 16-bit KV traits over the one-byte cache (see kDequantCandidate above).
+    using KTraitsDequant =
+        KernelTraits<MASK_MODE, CTA_TILE_Q, NUM_MMA_Q, NUM_MMA_KV, NUM_MMA_D_QK, NUM_MMA_D_VO,
+                     NUM_WARPS_Q, NUM_WARPS_KV, POS_ENCODING_MODE, DTypeQ, DTypeKVDequantSmem,
+                     DTypeO, DTypeQKAccum, typename Params::IdType, AttentionVariant>;
+    if constexpr (kDequantCandidate && !KTraitsDequant::IsInvalid()) {
+      if (use_dequant_on_load) {
+        return launch(BatchPrefillWithPagedKVCacheKernel<SAME_KV_STRIDES, KTraitsDequant, Params>,
+                      sizeof(typename KTraitsDequant::SharedStoragePaged));
+      }
+    }
+    if constexpr (KTraits::IsInvalid()) {
+      // Invalid configuration, skip
+      std::ostringstream err_msg;
+      err_msg << "FlashInfer Internal Error: Invalid configuration : NUM_MMA_Q=" << NUM_MMA_Q
+              << " NUM_MMA_D_QK=" << NUM_MMA_D_QK << " NUM_MMA_D_VO=" << NUM_MMA_D_VO
+              << " NUM_MMA_KV=" << NUM_MMA_KV << " NUM_WARPS_Q=" << NUM_WARPS_Q
+              << " NUM_WARPS_KV=" << NUM_WARPS_KV
+              << " please create an issue (https://github.com/flashinfer-ai/flashinfer/issues)"
+                 " and report the issue to the developers.";
+      FLASHINFER_ERROR(err_msg.str());
+    } else {
+      // FORCE_DISABLE_REPACK=true variant: host-side sizeof for the repack-disabled layout,
+      // and the kernel launched when the repack is dropped for occupancy.
+      using KTraitsNoRepack =
+          KernelTraits<MASK_MODE, CTA_TILE_Q, NUM_MMA_Q, NUM_MMA_KV, NUM_MMA_D_QK, NUM_MMA_D_VO,
+                       NUM_WARPS_Q, NUM_WARPS_KV, POS_ENCODING_MODE, DTypeQ, DTypeKV, DTypeO,
+                       DTypeQKAccum, typename Params::IdType, AttentionVariant,
+                       kPrefillLauncherRepacksFp4, USE_TOKEN_HEAD_SF,
+                       /*FORCE_DISABLE_REPACK=*/true>;
+      const size_t smem_size = disable_repack ? sizeof(typename KTraitsNoRepack::SharedStoragePaged)
+                                              : sizeof(typename KTraits::SharedStoragePaged);
+      auto kernel = BatchPrefillWithPagedKVCacheKernel<SAME_KV_STRIDES, KTraits, Params>;
+      // Only instantiate the no-repack kernel where the repack exists (one-byte KV); the
+      // token-head-scale case keeps launching KTraits, whose device-side traits already
+      // drop the repack when the scale buffer leaves no room for it.
+      if constexpr (kUseRepack && !USE_TOKEN_HEAD_SF) {
+        if (disable_repack_for_occupancy) {
+          kernel = BatchPrefillWithPagedKVCacheKernel<SAME_KV_STRIDES, KTraitsNoRepack, Params>;
         }
-        if constexpr (KTraits::IsInvalid()) {
-          // Invalid configuration, skip
-          std::ostringstream err_msg;
-          err_msg << "FlashInfer Internal Error: Invalid configuration : NUM_MMA_Q=" << NUM_MMA_Q
-                  << " NUM_MMA_D_QK=" << NUM_MMA_D_QK << " NUM_MMA_D_VO=" << NUM_MMA_D_VO
-                  << " NUM_MMA_KV=" << NUM_MMA_KV << " NUM_WARPS_Q=" << NUM_WARPS_Q
-                  << " NUM_WARPS_KV=" << NUM_WARPS_KV
-                  << " please create an issue (https://github.com/flashinfer-ai/flashinfer/issues)"
-                     " and report the issue to the developers.";
-          FLASHINFER_ERROR(err_msg.str());
-        } else {
-          // FORCE_DISABLE_REPACK=true variant: host-side sizeof for the repack-disabled layout,
-          // and the kernel launched when the repack is dropped for occupancy.
-          using KTraitsNoRepack =
-              KernelTraits<MASK_MODE, CTA_TILE_Q, NUM_MMA_Q, NUM_MMA_KV, NUM_MMA_D_QK, NUM_MMA_D_VO,
-                           NUM_WARPS_Q, NUM_WARPS_KV, POS_ENCODING_MODE, DTypeQ, DTypeKV, DTypeO,
-                           DTypeQKAccum, typename Params::IdType, AttentionVariant,
-                           kPrefillLauncherRepacksFp4, USE_TOKEN_HEAD_SF,
-                           /*FORCE_DISABLE_REPACK=*/true>;
-          const size_t smem_size = disable_repack
-                                       ? sizeof(typename KTraitsNoRepack::SharedStoragePaged)
-                                       : sizeof(typename KTraits::SharedStoragePaged);
-          auto kernel = BatchPrefillWithPagedKVCacheKernel<SAME_KV_STRIDES, KTraits, Params>;
-          // Only instantiate the no-repack kernel where the repack exists (one-byte KV); the
-          // token-head-scale case keeps launching KTraits, whose device-side traits already
-          // drop the repack when the scale buffer leaves no room for it.
-          if constexpr (kUseRepack && !USE_TOKEN_HEAD_SF) {
-            if (disable_repack_for_occupancy) {
-              kernel = BatchPrefillWithPagedKVCacheKernel<SAME_KV_STRIDES, KTraitsNoRepack, Params>;
-            }
-          }
-          return launch(kernel, smem_size);
-        }
-      });
+      }
+      return launch(kernel, smem_size);
+    }
+  });
   return cudaSuccess;
 }
 

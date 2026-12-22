@@ -499,3 +499,78 @@ if __name__ == "__main__":
     test_batch_decode_with_prefill_with_paged_kv_cache(
         12, 54, 1, 4, 4, 128, "NHD", torch.float8_e5m2
     )
+
+
+# ---------------------------------------------------------------------------
+# Long paged FP8-KV prefill vs. the same KV values stored as 16-bit
+#
+# Converting FP8 to bf16/fp16 is exact, so the FP8-KV kernel must produce the
+# same output as the 16-bit-KV kernel fed with the dequantized cache. Long
+# queries select CTA_TILE_Q=128, where small-smem GPUs (SM120/121) use the
+# dequantize-on-load path; lengths and page sizes are chosen so that tiles end
+# mid-page and mid-tile.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "qo_lens,kv_lens,page_size",
+    [
+        ([777], [777], 1),
+        ([1333, 517], [3001, 1333], 16),
+        ([2000], [2000], 7),
+    ],
+)
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.float16])
+def test_long_paged_prefill_fp8_kv_matches_16bit_kv(
+    qo_lens, kv_lens, page_size, head_dim, kv_dtype, q_dtype
+):
+    torch.manual_seed(0)
+    num_qo_heads, num_kv_heads = 24, 4
+    device = torch.device("cuda:0")
+    num_pages = [(kv_len + page_size - 1) // page_size for kv_len in kv_lens]
+    total_pages = sum(num_pages)
+
+    q = torch.randn(sum(qo_lens), num_qo_heads, head_dim, dtype=q_dtype, device=device)
+    kv_fp8 = torch.randn(
+        total_pages,
+        2,
+        page_size,
+        num_kv_heads,
+        head_dim,
+        dtype=torch.float16,
+        device=device,
+    ).to(kv_dtype)
+    qo_indptr = torch.tensor([0, *qo_lens], device=device).cumsum(0).int()
+    kv_indptr = torch.tensor([0, *num_pages], device=device).cumsum(0).int()
+    kv_indices = torch.arange(total_pages, device=device, dtype=torch.int32)
+    kv_last_page_len = torch.tensor(
+        [(kv_len - 1) % page_size + 1 for kv_len in kv_lens],
+        device=device,
+        dtype=torch.int32,
+    )
+
+    def run(kv_cache: torch.Tensor) -> torch.Tensor:
+        workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+        wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            workspace, "NHD", backend="fa2"
+        )
+        wrapper.plan(
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            kv_last_page_len,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            causal=True,
+            q_data_type=q_dtype,
+            kv_data_type=kv_cache.dtype,
+        )
+        return wrapper.run(q, kv_cache)
+
+    o_fp8 = run(kv_fp8)
+    o_16bit = run(kv_fp8.to(q_dtype))
+    torch.testing.assert_close(o_fp8, o_16bit, atol=2e-3, rtol=2e-3)
