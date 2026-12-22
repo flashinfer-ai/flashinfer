@@ -11193,7 +11193,9 @@ def _cutlass_gemm_fp4_requirement(
     # illegal-instruction CUDA error, which leaves the CUDA context unusable.
     # Rejecting these calls here removes CUTLASS from auto's candidates for the
     # call. An explicit backend="cutlass" call gets a ValueError instead.
-    if get_compute_capability(a.device)[0] == 12:
+    # mm_fp4 returns an empty batch (no rows in a) before any launch, so these
+    # limits do not apply to it.
+    if get_compute_capability(a.device)[0] == 12 and a.shape[0] != 0:
         # Reject the native FP4 dtype, which the binding does not take.
         native_fp4 = getattr(torch, "float4_e2m1fn_x2", None)
         if native_fp4 is not None and native_fp4 in (a.dtype, b.dtype):
