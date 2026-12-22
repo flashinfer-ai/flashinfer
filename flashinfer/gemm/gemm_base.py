@@ -4607,8 +4607,8 @@ def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
 
     Called on SM12x with the flag set when auto is not narrowed to CUTLASS,
     because CUTLASS cannot run the call. ``candidates`` is the list auto
-    returns, the same as without the flag. Nothing is logged when it is empty
-    (the call then raises), so such a call does not use up the log.
+    returns, the same as without the flag. Nothing is logged when it is empty,
+    because auto then has no backend to run, so such a call does not use up the log.
     """
     if not candidates:
         return
@@ -13320,8 +13320,8 @@ def mm_fp4(
         # copy is not allowed. The cuDNN backend passes alpha's address to its
         # kernel unchanged, so with a host alpha the kernel would read host
         # memory. The cake backend and the batch-invariant path require every
-        # operand on one CUDA device. An empty batch returns below without
-        # reading alpha.
+        # operand on one CUDA device. Without batch_invariant, an empty batch
+        # returns below without reading alpha.
         alpha = alpha.to(a.device)
 
     if batch_invariant:

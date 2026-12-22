@@ -211,10 +211,6 @@ def test_mm_fp4_cutlass_sm12x_flag_tuned_entry_kept_after_unset(monkeypatch, tmp
     monkeypatch.setenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", "1")
     with autotune(True):
         tuned = run()
-    if tuned[1] == -1:
-        # Tuning races the default tactic -1 too. When it wins, the tuned entry and
-        # an untuned call both run -1, so this test cannot tell them apart.
-        pytest.skip("the default tactic -1 won tuning; a kept entry is not observable")
     runner = gemm_base.get_gemm_sm120_module_cutlass_fp4().cutlass_fp4_gemm_runner()
     assert tuned[1] in runner.get_valid_tactics([], None)  # data-parallel
     assert run() == tuned
