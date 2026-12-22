@@ -911,15 +911,19 @@ def test_prefill_skip_check_refuses_other_backends():
             flashinfer.top_k_varlen(
                 lg, le, k, row_starts=rs, backend=b, skip_check=True
             )
-    # decode-mode arguments are refused by the API body before any dispatch;
-    # with the checkers bypassed this holds on every GPU, whatever the backend
+    # With an explicit backend the checkers are bypassed and the API body
+    # refuses decode-mode arguments before any dispatch; with backend="auto"
+    # selection still runs and refuses before the body when no backend matches.
     hint = torch.zeros(rows, k, dtype=torch.int32, device=_DEV)
     for kw in ({"next_n": 1}, {"compress_ratio": 1}, {"pre_idx": hint}):
-        for b in ("gvr_2", "auto"):
-            with pytest.raises(ValueError, match="decode-mode argument"):
-                flashinfer.top_k_varlen(
-                    lg, le, k, row_starts=rs, backend=b, skip_check=True, **kw
-                )
+        with pytest.raises(ValueError, match="decode-mode argument"):
+            flashinfer.top_k_varlen(
+                lg, le, k, row_starts=rs, backend="gvr_2", skip_check=True, **kw
+            )
+        with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+            flashinfer.top_k_varlen(
+                lg, le, k, row_starts=rs, backend="auto", skip_check=True, **kw
+            )
     if flashinfer.top_k_varlen.is_backend_supported("gvr_2", _cc()):
         out, _ = flashinfer.top_k_varlen(
             lg, le, k, row_starts=rs, backend="gvr_2", skip_check=True

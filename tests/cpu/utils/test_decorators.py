@@ -1,9 +1,13 @@
 """Host-only contracts for backend and capability decorators."""
 
+import asyncio
+import threading
+
 import pytest
 
 import flashinfer.api_logging as api_logging
 from flashinfer.utils import (
+    BackendSupportedError,
     supported_compute_capability,
     backend_requirement,
     experimental_backend,
@@ -248,3 +252,233 @@ def test_bypass_skips_backend_selection_and_checks():
 
     assert my_kernel(1) == "a"
     assert calls == ["common", "check_a", "heuristic"]
+
+
+def _make_sign_dispatch_kernel(body=None):
+    def _check_a(x, backend="auto"):
+        return x > 0
+
+    def _check_b(x, backend="auto"):
+        return x < 0
+
+    for checker in (_check_a, _check_b):
+        checker.is_compute_capability_supported = lambda cc: True
+
+    @backend_requirement(
+        {"a": _check_a, "b": _check_b},
+        heuristic_func=lambda backends, x, backend="auto": list(backends),
+    )
+    def kernel(x, backend="auto"):
+        if body is not None:
+            return body(kernel, x, backend)
+        return kernel.get_suitable_auto_backends() if backend == "auto" else [backend]
+
+    return kernel
+
+
+@pytest.mark.cpu_only
+def test_auto_backends_isolated_across_threads():
+    """Concurrent auto calls must not read each other's backend selection."""
+    paused = threading.Event()
+    proceed = threading.Event()
+
+    def _body(kernel, x, backend):
+        if x > 0:
+            paused.set()
+            assert proceed.wait(timeout=5)
+        return (kernel.get_suitable_auto_backends(), kernel.suitable_auto_backends)
+
+    kernel = _make_sign_dispatch_kernel(_body)
+    results = {}
+    errors = []
+
+    def _run_positive():
+        try:
+            results["pos"] = kernel(1)
+            results["pos_after_accessor"] = kernel.get_suitable_auto_backends()
+            results["pos_after_alias"] = kernel.suitable_auto_backends
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_run_positive)
+    thread.start()
+    assert paused.wait(timeout=5)
+    results["neg"] = kernel(-1)
+    proceed.set()
+    thread.join(timeout=5)
+
+    assert not errors
+    assert results["pos"] == (["a"], ["a"])
+    assert results["neg"] == (["b"], ["b"])
+    assert results["pos_after_accessor"] == []
+    assert results["pos_after_alias"] == ["a"]
+    assert kernel.get_suitable_auto_backends() == []
+    assert kernel.suitable_auto_backends == ["b"]
+
+
+@pytest.mark.cpu_only
+def test_auto_backends_isolated_across_asyncio_tasks():
+    """Concurrent asyncio tasks must keep independent auto backend selections."""
+    kernel = _make_sign_dispatch_kernel()
+    a_selected = asyncio.Event()
+    b_selected = asyncio.Event()
+
+    async def _task(x, mine, other):
+        seen_active = kernel(x)
+        mine.set()
+        await asyncio.wait_for(other.wait(), timeout=5)
+        return (
+            seen_active,
+            kernel.get_suitable_auto_backends(),
+            kernel.suitable_auto_backends,
+        )
+
+    async def _main():
+        return await asyncio.gather(
+            _task(1, a_selected, b_selected),
+            _task(-1, b_selected, a_selected),
+        )
+
+    res_a, res_b = asyncio.run(_main())
+    assert res_a == (["a"], [], ["a"])
+    assert res_b == (["b"], [], ["b"])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("inner_fails", [False, True])
+def test_auto_backends_nested_call_restores_outer(inner_fails):
+    """Nested auto calls must restore the outer selection on return or error."""
+    seen = {}
+
+    def _body(kernel, x, backend):
+        if x > 0:
+            seen["outer_before"] = (
+                kernel.get_suitable_auto_backends(),
+                kernel.suitable_auto_backends,
+            )
+            if inner_fails:
+                with pytest.raises(RuntimeError, match="inner boom"):
+                    kernel(-1)
+            else:
+                seen["inner"] = kernel(-1)
+            seen["outer_after"] = (
+                kernel.get_suitable_auto_backends(),
+                kernel.suitable_auto_backends,
+            )
+        else:
+            seen["inner_active"] = (
+                kernel.get_suitable_auto_backends(),
+                kernel.suitable_auto_backends,
+            )
+            if inner_fails:
+                raise RuntimeError("inner boom")
+        return kernel.get_suitable_auto_backends()
+
+    kernel = _make_sign_dispatch_kernel(_body)
+    assert kernel(1) == ["a"]
+    assert seen["outer_before"] == (["a"], ["a"])
+    assert seen["inner_active"] == (["b"], ["b"])
+    assert seen["outer_after"] == (["a"], ["a"])
+    assert kernel.get_suitable_auto_backends() == []
+    assert kernel.suitable_auto_backends == ["a"]
+
+
+@pytest.mark.cpu_only
+def test_auto_backends_exception_resets_and_alias_is_readonly():
+    """Exceptions must reset the active ContextVar and the alias must stay read-only."""
+
+    def _body(kernel, x, backend):
+        assert kernel.get_suitable_auto_backends() == ["a"]
+        raise RuntimeError("boom")
+
+    kernel = _make_sign_dispatch_kernel(_body)
+    assert kernel.get_suitable_auto_backends() == []
+    assert kernel.suitable_auto_backends == []
+
+    with pytest.raises(RuntimeError, match="boom"):
+        kernel(1)
+    assert kernel.get_suitable_auto_backends() == []
+    assert kernel.suitable_auto_backends == ["a"]
+
+    # Mutating returned copies must not corrupt decorator state.
+    alias = kernel.suitable_auto_backends
+    alias.append("tampered")
+    assert kernel.suitable_auto_backends == ["a"]
+
+    with pytest.raises(AttributeError):
+        kernel.suitable_auto_backends = ["tampered"]
+
+    # A failed selection must not clobber the previous completed alias value.
+    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+        kernel(0)
+    assert kernel.get_suitable_auto_backends() == []
+    assert kernel.suitable_auto_backends == ["a"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("form", ["keyword", "positional", "default"])
+def test_auto_backends_skip_check_selects_and_isolates(form):
+    """skip_check=True still selects per call for keyword, positional, and default auto."""
+    paused = threading.Event()
+    proceed = threading.Event()
+
+    def _call(kernel, x):
+        if form == "keyword":
+            return kernel(x, backend="auto", skip_check=True)
+        if form == "positional":
+            return kernel(x, "auto", skip_check=True)
+        return kernel(x, skip_check=True)
+
+    def _body(kernel, x, backend):
+        if x > 0:
+            paused.set()
+            assert proceed.wait(timeout=5)
+        return kernel.get_suitable_auto_backends()
+
+    kernel = _make_sign_dispatch_kernel(_body)
+    results = {}
+    errors = []
+
+    def _run_pos():
+        try:
+            results["pos"] = _call(kernel, 1)
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_run_pos)
+    thread.start()
+    assert paused.wait(timeout=5)
+    results["neg"] = _call(kernel, -1)
+    proceed.set()
+    thread.join(timeout=5)
+
+    assert not errors
+    assert results == {"pos": ["a"], "neg": ["b"]}
+
+    with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
+        _call(kernel, 0)
+
+    # Explicit backend with skip_check=True bypasses selection and leaves accessor empty.
+    assert kernel(0, backend="a", skip_check=True) == []
+    assert kernel.get_suitable_auto_backends() == []
+
+
+@pytest.mark.cpu_only
+def test_backend_requirement_binds_methods():
+    """The wrapper descriptor must bind cleanly when decorating a method."""
+
+    def _check_a(self, x, backend="auto"):
+        return x > 0
+
+    _check_a.is_compute_capability_supported = lambda cc: True
+
+    class Runner:
+        @backend_requirement(
+            {"a": _check_a},
+            heuristic_func=lambda backends, self, x, backend="auto": list(backends),
+        )
+        def run(self, x, backend="auto"):
+            return self.run.get_suitable_auto_backends()
+
+    runner = Runner()
+    assert runner.run(1) == ["a"]

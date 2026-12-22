@@ -17,7 +17,6 @@ limitations under the License.
 import functools
 from collections import Counter, OrderedDict
 from contextlib import nullcontext
-from contextvars import ContextVar
 import logging
 import os
 import struct
@@ -1445,7 +1444,7 @@ def mm_bf16(
         "mm_bf16_workspace", DEFAULT_WORKSPACE_SIZE, a.device
     )
     if backend == "auto":
-        backends = mm_bf16.suitable_auto_backends
+        backends = mm_bf16.get_suitable_auto_backends()
     elif backend == "cudnn":
         backends = _heuristic_func_mm_bf16(
             ["cudnn"], a, b, None, False, out, out_dtype, backend
@@ -1761,7 +1760,7 @@ def mm_tf32(
         )
 
         return run_tf32_splitk_dense(a, b, out, pdl, Tf32SplitKTactic(*tactic))
-    backends = mm_tf32.suitable_auto_backends if backend == "auto" else [backend]
+    backends = mm_tf32.get_suitable_auto_backends() if backend == "auto" else [backend]
     major, minor = torch.cuda.get_device_capability(a.device)
     runners = [
         _cute_dsl_tf32_splitk_gemm_runner(major * 10 + minor)
@@ -2077,7 +2076,7 @@ def bmm_bf16(
     )
 
     if backend == "auto":
-        backends = bmm_bf16.suitable_auto_backends
+        backends = bmm_bf16.get_suitable_auto_backends()
     else:
         backends = [backend]
 
@@ -8134,7 +8133,7 @@ def mm_fp8(
 
     runner_names: List[str] = []
     if backend == "auto":
-        runner_names = mm_fp8.suitable_auto_backends
+        runner_names = mm_fp8.get_suitable_auto_backends()
         if runner_names == ["trtllm_low_latency"]:
             backend = "trtllm_low_latency"
     elif backend in ("cublas", "cudnn"):
@@ -10028,33 +10027,6 @@ MM_MXFP8_BACKENDS = (
 )
 
 
-_mxfp8_auto_choice = ContextVar("mxfp8_auto_choice", default=None)
-
-
-def _scope_mxfp8_choice(fn):
-    @functools.wraps(fn)
-    def wrapped(*args, **kwargs):
-        requested = kwargs.get("backend", args[7] if len(args) > 7 else "auto")
-        if requested == "auto" and not kwargs.get("batch_invariant", False):
-            # Automatic dispatch needs candidates for this invocation, even
-            # when skip_check was requested. Explicit backends retain it.
-            kwargs["skip_check"] = False
-        token = _mxfp8_auto_choice.set(None)
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            _mxfp8_auto_choice.reset(token)
-
-    return wrapped
-
-
-def _resolve_mxfp8_choice(*args, **kwargs):
-    names = _heuristic_func_mm_mxfp8(*args, **kwargs)
-    _mxfp8_auto_choice.set(tuple(names))
-    return names
-
-
-@_scope_mxfp8_choice
 @backend_requirement(
     {
         "specialized": _specialized_mm_mxfp8_requirement,
@@ -10067,7 +10039,7 @@ def _resolve_mxfp8_choice(*args, **kwargs):
         "b12x": _b12x_gemm_mxfp8_requirement,
     },
     common_check=_check_mm_mxfp8_problem_size,
-    heuristic_func=_resolve_mxfp8_choice,
+    heuristic_func=_heuristic_func_mm_mxfp8,
     bypass=_batch_invariant_requested,
 )
 @flashinfer_api(trace=mm_mxfp8_trace)
@@ -10347,10 +10319,9 @@ def mm_mxfp8(
     )
 
     if backend == "auto":
-        choice = _mxfp8_auto_choice.get()
-        if not choice:
+        backends = mm_mxfp8.get_suitable_auto_backends()
+        if not backends:
             raise ValueError("No auto backend resolved for this mm_mxfp8 call")
-        backends = list(choice)
     else:
         backends = [backend]
 
@@ -13059,7 +13030,7 @@ _BMM_MXFP8_CUDNN_TUNING_CONFIG = TuningConfig(
         "cake": cake_mm_fp4_requirement,
     },
     common_check=_check_mm_fp4_problem_size,
-    heuristic_func=_heuristic_func_mm_fp4,  # result stored in mm_fp4.suitable_auto_backends
+    heuristic_func=_heuristic_func_mm_fp4,  # selected per call via mm_fp4.get_suitable_auto_backends()
     bypass=_batch_invariant_requested,
 )
 @flashinfer_api(trace=mm_fp4_trace, pdl_static=("b", "b_descale"))
@@ -13256,7 +13227,7 @@ def mm_fp4(
 
     # Auto-select the best backend
     if backend == "auto":
-        backends = mm_fp4.suitable_auto_backends
+        backends = mm_fp4.get_suitable_auto_backends()
     else:
         backends = [backend]
 
@@ -13740,9 +13711,10 @@ def bmm_fp8(
     )
 
     if backend == "auto":
-        # With a bias only cublas qualifies, whatever list the decorator last
-        # stored on the function (skip_check=True can leave it stale).
-        backends = ["cublas"] if bias is not None else bmm_fp8.suitable_auto_backends
+        # With a bias only cublas qualifies.
+        backends = (
+            ["cublas"] if bias is not None else bmm_fp8.get_suitable_auto_backends()
+        )
     elif backend == "cutlass":
         backends = _heuristic_func_bmm_fp8(
             ["cutlass"], A, B, A_scale, B_scale, dtype, out, backend
@@ -14027,41 +13999,6 @@ def _specialized_gemm_fp8_nt_groupwise_requirement(*args, **kwargs):
     return _groupwise_specialized_impl().check_specialized_requirement(*args, **kwargs)
 
 
-# Carry the heuristic's first eligible backend to the body of this auto call.
-# The decorator's suitable_auto_backends attribute is shared across callers.
-_groupwise_auto_choice = ContextVar("_groupwise_auto_choice", default=None)
-
-
-def _select_groupwise_auto_backend(*args, **kwargs):
-    choices = _heuristic_func_gemm_fp8_nt_groupwise(*args, **kwargs)
-    if choices:
-        _groupwise_auto_choice.set(choices[0])
-    return choices
-
-
-def _scope_groupwise_auto_choice(fn):
-    @functools.wraps(fn)
-    def scoped(*args, **kwargs):
-        # backend is the tenth positional parameter; its default is cutlass.
-        backend = args[9] if len(args) > 9 else kwargs.get("backend")
-        if backend != "auto":
-            return fn(*args, **kwargs)
-        token = _groupwise_auto_choice.set(None)
-        try:
-            # Even skip_check needs selection for auto. Use the bound-argument
-            # path so positional auto is selected too, and an empty list raises
-            # the decorator's normal error rather than reusing an old choice.
-            kwargs.pop("skip_check", None)
-            return fn(*args, **kwargs)
-        finally:
-            _groupwise_auto_choice.reset(token)
-
-    # Keep the decorator's live introspection attributes on the public API.
-    scoped.__dict__ = fn.__dict__
-    return scoped
-
-
-@_scope_groupwise_auto_choice
 @backend_requirement(
     {
         "specialized": _specialized_gemm_fp8_nt_groupwise_requirement,
@@ -14071,7 +14008,7 @@ def _scope_groupwise_auto_choice(fn):
         "cute-dsl": _cute_dsl_gemm_fp8_nt_groupwise_requirement,
     },
     common_check=_check_gemm_fp8_nt_groupwise_problem_size,
-    heuristic_func=_select_groupwise_auto_backend,
+    heuristic_func=_heuristic_func_gemm_fp8_nt_groupwise,
 )
 @flashinfer_api(trace=gemm_fp8_nt_groupwise_trace)
 def gemm_fp8_nt_groupwise(
@@ -14235,9 +14172,10 @@ def gemm_fp8_nt_groupwise(
 
     auto_requested = backend == "auto"
     if auto_requested:
-        backend = _groupwise_auto_choice.get()
-        if backend is None:
+        choices = gemm_fp8_nt_groupwise.get_suitable_auto_backends()
+        if not choices:
             raise RuntimeError("Missing groupwise auto backend selection")
+        backend = choices[0]
         if backend == "composable":
             return _groupwise_specialized_impl().run_composable_fallback(
                 a, b, a_scale, b_scale, out, scale_major_mode, scale_granularity_mnk
@@ -17048,9 +16986,10 @@ def bmm_mxfp8(
 
     resolved_backend = backend
     if resolved_backend == "auto":
-        if not bmm_mxfp8.suitable_auto_backends:
+        auto_backends = bmm_mxfp8.get_suitable_auto_backends()
+        if not auto_backends:
             raise ValueError("No suitable backend found for bmm_mxfp8")
-        resolved_backend = bmm_mxfp8.suitable_auto_backends[0]
+        resolved_backend = auto_backends[0]
 
     if resolved_backend == "cute-dsl":
         scale_out = (
