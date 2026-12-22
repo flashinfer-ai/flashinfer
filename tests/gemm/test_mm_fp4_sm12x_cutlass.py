@@ -501,6 +501,28 @@ def test_mm_fp4_cutlass_tunes_with_host_alpha(monkeypatch, tmp_path, backend, fl
     assert tuner.profiling_cache
 
 
+def test_mm_fp4_empty_batch_with_host_alpha_in_cuda_graph():
+    # An empty batch returns out without reading alpha, so a host alpha must not
+    # be copied to the GPU: that copy is not allowed during capture.
+    major, minor = get_compute_capability(torch.device("cuda"))
+    _skip_without_cutlass_runner(major, minor)
+    _, _, a_fp4, a_s, b_fp4, b_s, _ = _nvfp4_operands(16, 128, 128)
+    out = torch.empty([0, 128], device="cuda", dtype=torch.bfloat16)
+    alpha = torch.ones(1, dtype=torch.float32)
+    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+        got = mm_fp4(
+            a_fp4[:0],
+            b_fp4.T,
+            a_s[:0],
+            b_s.T,
+            alpha,
+            torch.bfloat16,
+            out,
+            backend="cutlass",
+        )
+    assert got is out
+
+
 @pytest.mark.parametrize(
     "n, k, match",
     [(65, 4096, "N to be a multiple of 8"), (4096, 112, "multiple of 32")],
@@ -551,7 +573,3 @@ def test_mm_fp4_auto_sm12x_flag_with_unaligned_shape(
     assert torch.equal(out, ref)
     assert len(offered) == 2  # one autotuner choice per mm_fp4 call
     assert offered[1] == offered[0]
-
-
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))

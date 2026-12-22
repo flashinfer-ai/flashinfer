@@ -13308,7 +13308,11 @@ def mm_fp4(
     >>> out.shape
     torch.Size([48, 256])
     """
-    if isinstance(alpha, torch.Tensor) and alpha.device != a.device:
+    if (
+        isinstance(alpha, torch.Tensor)
+        and alpha.device != a.device
+        and (batch_invariant or a.shape[0] != 0)
+    ):
         # Move an alpha on the host or on another GPU to a's device once,
         # before dispatch and tuning. The b12x and CUTLASS backends copy a
         # host alpha to the GPU at launch. Under autotune(True), however, the
@@ -13316,7 +13320,8 @@ def mm_fp4(
         # copy is not allowed. The cuDNN backend passes alpha's address to its
         # kernel unchanged, so with a host alpha the kernel would read host
         # memory. The cake backend and the batch-invariant path require every
-        # operand on one CUDA device.
+        # operand on one CUDA device. An empty batch returns below without
+        # reading alpha.
         alpha = alpha.to(a.device)
 
     if batch_invariant:
