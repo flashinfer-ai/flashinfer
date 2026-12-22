@@ -1214,6 +1214,9 @@ class _PrimsTsMoERunnerMixin:
         """Merge two side IOs and launch one localized FC1 and FC2 grid."""
         import cutlass
         from cutlass.cute.runtime import make_ptr
+        from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
+            _pdl_wait_completed_before_tasks,
+        )
         from flashinfer.prims_ts.batched_gemm.batched_gemm_run import (
             max_active_clusters,
         )
@@ -1232,6 +1235,10 @@ class _PrimsTsMoERunnerMixin:
         if fc2_cfg.locality_split != int(expected_fc2_split):
             raise ValueError(
                 f"localized FC2 must use locality_split={int(expected_fc2_split)}"
+            )
+        if fc1_cfg.use_pdl and not _pdl_wait_completed_before_tasks(fc1_cfg):
+            raise ValueError(
+                "localized FC1 requires a kernel-entry wait when PDL is enabled"
             )
 
         def merge_sides(

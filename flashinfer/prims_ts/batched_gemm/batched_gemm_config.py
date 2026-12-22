@@ -1062,8 +1062,9 @@ class BatchedGemmConfig:
     triggers ``launch_dependents``. In the MoE, routing produces them and FC1
     waits for routing before it triggers; FC2 launches after FC1 either
     directly or, for DeepSeek FP8, through an activation kernel that triggers
-    on entry. The epilogue still waits when it loads a per-token activation
-    scale, which the predecessor may write.
+    on entry. With :attr:`locality_split`, the routing-zeroed scheduler counters
+    rely on the same ordering. The epilogue still waits when it loads a
+    per-token activation scale, which the predecessor may write.
     """
 
     # Per-token scale factors. SF-A is consumed by the epilogue for plain FP8;

@@ -19,10 +19,14 @@ import pytest
 import torch
 
 from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
+from flashinfer.prims_ts.batched_gemm.batched_gemm_run import _compile_arg_tuple
+from flashinfer.prims_ts.batched_gemm.config_types import LocalitySplit
+from flashinfer.prims_ts.moe import config_mapper
 from flashinfer.prims_ts.moe.config_mapper import (
     PrimsTsConfigSpec,
     PrimsTsGemmPair,
     PrimsTsMoeGemmConfig,
+    _with_pdl_pair,
     with_locality_overrides,
 )
 from flashinfer.prims_ts.moe.partition import MoeLocalizedKernelResources
@@ -34,7 +38,6 @@ from flashinfer.prims_ts.moe.runner import (
     _locality_counter_views,
     _partition_stream_topology,
 )
-from flashinfer.prims_ts.batched_gemm.batched_gemm_run import _compile_arg_tuple
 
 
 def _pair(**kwargs) -> PrimsTsGemmPair:
@@ -73,6 +76,119 @@ def test_locality_overrides_preserve_unthrottled_split_tma_pipeline():
     for gemm in (pair.fc1, pair.fc2):
         assert gemm.cfg.kwargs["dense_split_tma_pipeline"] == 1
         assert gemm.cfg.kwargs["use_work_throttle"] == 0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("split_fc2_activations", [False, True], ids=["tp-n", "tp-k"])
+def test_localized_pdl_pair_preserves_fc1_entry_wait_contract(split_fc2_activations):
+    pair = _with_pdl_pair(_pair(use_early_exit=1), enable_pdl=True)
+    localized = with_locality_overrides(
+        pair, split_fc2_activations=split_fc2_activations
+    )
+
+    fc1 = localized.fc1.cfg.kwargs
+    assert fc1["use_pdl"] == 1
+    assert fc1["use_early_exit"] == 1
+    assert fc1["skip_early_exit_pdl"] == 0
+    assert localized.fc2.cfg.kwargs["skip_early_exit_pdl"] == 1
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "use_early_exit,skip_early_exit_pdl",
+    [(1, 1), (0, 0)],
+    ids=["skips-entry-wait", "no-early-exit"],
+)
+def test_localized_fc1_rejects_missing_pdl_entry_wait(
+    use_early_exit, skip_early_exit_pdl
+):
+    pdl = dict(
+        use_pdl=1,
+        use_early_exit=use_early_exit,
+        skip_early_exit_pdl=skip_early_exit_pdl,
+    )
+    error = "localized FC1 requires a kernel-entry wait when PDL is enabled"
+    with pytest.raises(ValueError, match=error):
+        with_locality_overrides(_pair(**pdl), split_fc2_activations=False)
+
+    # Bypass the mapper to test the guard on the final launch config.
+    runner = _FilterRunner((("single_kernel", 198, 2),))
+    localized = dict(
+        uses_locality_split=True, locality_split=int(LocalitySplit.WEIGHTS_OUTPUT)
+    )
+    with pytest.raises(ValueError, match=error):
+        runner._launch_localized_gemm_pair(
+            partition=None,
+            fc1_ios=[{"cfg": SimpleNamespace(**localized, **pdl)}],
+            fc2_ios=[{"cfg": SimpleNamespace(**localized)}],
+            fc1_label="fc1",
+            fc2_label="fc2",
+            caller_stream=None,
+            gemm2_output=None,
+            second_gemm2_output=None,
+            compile_only=False,
+        )
+
+
+@pytest.mark.cpu_only
+def test_localized_moe_catalog_pairs_keep_fc1_entry_pdl_wait():
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
+        _pdl_wait_completed_before_tasks,
+    )
+
+    # DeepSeek FP8 does not support partitioning. Pick pairs by scheduler
+    # properties so the test doesn't depend on tactic indices or menu order.
+    dtypes = (
+        "bf16",
+        "nvfp4",
+        "fp8_per_tensor",
+        "mxfp4_mxfp8",
+        "mxfp4_bf16",
+        "mxfp8_mxfp8",
+    )
+    shape = dict(num_tokens=64, top_k=8, num_local_experts=32, num_experts=32)
+    tested = 0
+    for sm_arch in (100, 107):
+        for dtype in dtypes:
+            valid_tactics = getattr(
+                config_mapper, f"valid_prims_ts_{dtype}_moe_tactics"
+            )
+            map_tactic = getattr(config_mapper, f"map_trtllm_{dtype}_moe_tactic")
+            options = dict(sm_arch=sm_arch, enable_pdl=True, **shape)
+            geometry_eligible = False
+            sampled = 0
+            for tactic in valid_tactics(**options):
+                pair = map_tactic(tactic, **options)
+                cfgs = (pair.fc1.cfg.build(), pair.fc2.cfg.build())
+                if not all(
+                    cfg.is_persistent
+                    and not cfg.is_static_persistent
+                    and cfg.is_swap_ab
+                    and cfg.fallback_cluster_shape is None
+                    for cfg in cfgs
+                ):
+                    continue
+                geometry_eligible = True
+                if not all(cfg.use_pdl for cfg in cfgs):
+                    continue
+                for split_fc2_activations in (False, True):
+                    localized = with_locality_overrides(
+                        pair, split_fc2_activations=split_fc2_activations
+                    )
+                    case = (dtype, sm_arch, tactic, split_fc2_activations)
+                    fc1 = localized.fc1.cfg.kwargs
+                    assert fc1["use_pdl"] == 1, case
+                    assert fc1["use_early_exit"] == 1, case
+                    assert fc1["skip_early_exit_pdl"] == 0, case
+                    assert _pdl_wait_completed_before_tasks(
+                        localized.fc1.cfg.build()
+                    ), case
+                sampled += 1
+                if sampled == 4:
+                    break
+            assert not geometry_eligible or sampled, (dtype, sm_arch)
+            tested += sampled
+    assert tested, "no PDL-enabled, locality-eligible tactic pairs were exercised"
 
 
 @pytest.mark.cpu_only
