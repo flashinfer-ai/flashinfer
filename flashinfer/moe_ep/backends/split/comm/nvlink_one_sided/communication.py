@@ -832,7 +832,9 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         Parameters
         ----------
         comm_backend : CommBackend
-            Fresh communicator with the same EP group size and rank IDs.
+            A fresh communicator for the original EP group. Each peer must
+            retain its original EP rank. FlashInfer checks only the local
+            rank and group size.
         """
         state = self._state
         if state is None:

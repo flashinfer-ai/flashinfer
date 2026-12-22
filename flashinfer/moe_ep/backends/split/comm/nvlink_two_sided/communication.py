@@ -45,6 +45,11 @@ class NVLinkTwoSidedAlltoAll(MoEEpCommunication):
     element size dividing 8 bytes and positive row width a multiple of 16 bytes
     up to 240 KiB. EPLB statistics, when passed to :meth:`dispatch`, must cover
     all ``num_experts`` experts.
+
+    **Layout.** Dispatch packs tokens consecutively in source rank order.
+    The first slot for a source follows all tokens received from lower
+    ranks. Order within a source is unspecified. Dispatch sets every
+    expert ID in the unused tail to ``invalid_expert_id``.
     """
 
     # FIFO and prepare workspaces keyed by (ep_rank, ep_size). The FIFO
@@ -211,14 +216,13 @@ class NVLinkTwoSidedAlltoAll(MoEEpCommunication):
             num_experts,
             self.params.top_k,
         )
-        # The prepare kernel fills rows past each source rank's token count
-        # with the slot count (== num_experts) as the invalid id.
+        # The prepare kernel uses num_experts for all IDs in the unused tail.
         if self.params.invalid_expert_id != num_experts:
             recv_topk_ids.masked_fill_(
                 recv_topk_ids == num_experts, self.params.invalid_expert_id
             )
 
-        # Received rows are laid out rank-major, tokens_per_rank per source.
+        # recv_indices places all received tokens at the start of this buffer.
         recv_rows = self.ep_size * tokens_per_rank
 
         def receive(payload: "torch.Tensor") -> "torch.Tensor":

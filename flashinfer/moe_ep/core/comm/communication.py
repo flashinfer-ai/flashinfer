@@ -119,17 +119,23 @@ class MoEEpCommParams:
 class MoEEpDispatchResult:
     """Tokens and routing information returned by :meth:`MoEEpCommunication.dispatch`.
 
-    **Layout.** Source rank ``src`` has a block of ``tokens_per_rank`` slots
-    starting at ``src * tokens_per_rank``. The backend determines where
-    tokens land within each block. All per-token tensors use the same
-    receive slot for a given token. Write the expert result to that slot
-    for :meth:`MoEEpCommunication.combine`.
+    **Layout.** The receive buffer has ``ep_size * tokens_per_rank`` slots.
+    All per-token tensors use the same slot for a given token. Write the
+    expert result to that slot for :meth:`MoEEpCommunication.combine`.
 
-    With :meth:`NVLinkOneSidedAlltoAll.dispatch`, fence packs valid slots
-    at the start of each block in unspecified order. Sentinel preserves
-    the source token index within the block, so gaps can occur anywhere.
-    Both protocols set every expert ID in each unused slot to
-    ``invalid_expert_id``. Ignore all other data in those slots.
+    * :class:`NVLinkOneSidedAlltoAll` reserves a block for each source rank
+      ``src`` starting at ``src * tokens_per_rank``. Fence packs valid slots
+      at the start of each block in unspecified order. Sentinel preserves
+      the source token index, so gaps can occur anywhere in the block.
+      Both protocols set every expert ID in each unused slot to
+      ``invalid_expert_id``.
+    * :class:`NVLinkTwoSidedAlltoAll` packs tokens by source rank with no
+      gaps between sources. Unused slots follow all received tokens.
+    * :class:`CakeAlltoAll` uses fixed blocks starting at
+      ``src * tokens_per_rank`` and packs valid slots at the start of each
+      active source's block.
+
+    Ignore all data other than expert IDs in unused slots.
 
     .. list-table::
        :header-rows: 1
@@ -149,7 +155,7 @@ class MoEEpDispatchResult:
          - Routing weights of shape ``[ep_size * tokens_per_rank, top_k]``,
            or ``None`` if omitted.
        * - ``tokens_per_rank``
-         - ``int``. Number of slots per source rank, including unused slots.
+         - ``int``. Upper bound on input tokens per rank for this step.
        * - ``hidden_states_scale``
          - Scale factors of shape ``[ep_size * tokens_per_rank, num_scales]``,
            or ``None`` if omitted.

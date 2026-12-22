@@ -81,9 +81,9 @@ kind, and both paths hand the inner kernel the same `SplitKernelContext`:
   to run your own expert kernel, or let `MoEEpSplitLayer` create the backend
   with `FleetParams(algorithm=EpAlgorithm.LOW_LATENCY, layout=EpLayout.RANK_MAJOR, ...)`.
 
-  Dispatch reserves `tokens_per_rank` slots for each source rank. Placement
-  within each block depends on the backend. Dispatch sets all expert IDs
-  in every unused slot to `invalid_expert_id`. For each valid slot, the
+  Dispatch reserves `ep_size * tokens_per_rank` slots in total. One-sided
+  and Cake use a fixed block per source rank. Two-sided packs tokens by
+  source rank, with all unused slots at the end. For each valid slot, the
   expert kernel writes the weighted sum of local expert outputs to the
   same slot. Combine adds the partial sums on the token's source rank.
 
