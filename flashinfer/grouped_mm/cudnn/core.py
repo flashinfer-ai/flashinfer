@@ -576,8 +576,12 @@ def _cudnn_moe_block_scale_grouped_gemm_plan_count(
     weight_descale_3d = b_descale.transpose(1, 2)
     fto = _cudnn_moe_first_token_offset(m_indptr, a.shape[0])
     if a.dtype in (torch.uint8, torch.float4_e2m1fn_x2):
-        token_shape, token_stride = _get_real_fp4_shape_from_packed_uint8(token_3d)
-        weight_shape, weight_stride = _get_real_fp4_shape_from_packed_uint8(weight_3d)
+        token_shape, token_stride = _get_real_fp4_shape_from_packed_uint8(
+            token_3d, packed_dim=-1
+        )
+        weight_shape, weight_stride = _get_real_fp4_shape_from_packed_uint8(
+            weight_3d, packed_dim=-2
+        )
         token_cudnn_dtype = weight_cudnn_dtype = cudnn.data_type.FP4_E2M1
     else:
         token_shape, token_stride = token_3d.shape, token_3d.stride()
@@ -768,10 +772,10 @@ def _run_cudnn_moe_block_scale_grouped_gemm_fp4(
     alpha_3d = alpha.unsqueeze(0).unsqueeze(0) if alpha is not None else None
 
     token_logical_shape, token_logical_stride = _get_real_fp4_shape_from_packed_uint8(
-        token_3d
+        token_3d, packed_dim=-1
     )
     weight_logical_shape, weight_logical_stride = _get_real_fp4_shape_from_packed_uint8(
-        weight_3d
+        weight_3d, packed_dim=-2
     )
 
     handle = _get_handle(a.device)
