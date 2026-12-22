@@ -79,7 +79,34 @@ def test_standalone_gemm_respects_disabled_jit_on_cache_miss(monkeypatch, tmp_pa
     assert runner._compile_for_launch(io, None) == object_bytes
     monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
     assert runner._compile_for_launch(io, None) == object_bytes
+
+    # The standalone kernel may inspect raw fields that MoE normalizes.
+    raw_x = io["cfg"].preferred_cluster_shape[0]
+    explicit_cluster_io = _io(cluster_dim_x=raw_x)
+    assert (
+        explicit_cluster_io["cfg"].compile_signature() == io["cfg"].compile_signature()
+    )
+    with pytest.raises(MissingJITCacheError) as explicit_miss:
+        runner._compile_for_launch(explicit_cluster_io, None)
+    assert explicit_miss.value.spec.kernel_name != miss.value.spec.kernel_name
     compiler.assert_called_once()
+
+
+def test_standalone_gemm_dump_request_bypasses_persistence(monkeypatch):
+    monkeypatch.setenv("CUTE_DSL_KEEP", "ptx")
+    monkeypatch.setattr(
+        runner, "_prepare_tma_descriptors", lambda *args, **kwargs: None
+    )
+    cache = mock.Mock(side_effect=AssertionError("dump request reached the disk cache"))
+    monkeypatch.setattr(gemm_cache, "build_and_load_gemm", cache)
+    kernel = object()
+    compiler = mock.Mock(return_value=kernel)
+    monkeypatch.setattr(runner, "_compile_gemm", compiler)
+
+    io = _io()
+    assert runner._compile_for_launch(io, None) is kernel
+    compiler.assert_called_once_with(io, None)
+    cache.assert_not_called()
 
 
 @pytest.mark.parametrize("sm_arch", [100, 103])

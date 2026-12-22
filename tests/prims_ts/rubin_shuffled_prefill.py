@@ -4,6 +4,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+import logging
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,8 @@ import time
 from xml.etree import ElementTree
 
 import pytest
+
+logger = logging.getLogger(__name__)
 
 PREFILL_COMPLETED = "GEMM cache prefill completed before numerical validation"
 PREFILL_WORKER_ENV = "FLASHINFER_PRIMS_TS_PREFILL_WORKER"
@@ -53,20 +56,23 @@ def verification_mode(item: pytest.Item) -> bool | None:
 
 
 def _worker_count(requested: int, cases: int) -> int:
-    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 1
-    # Rubin measurements peaked at 3.35 GiB RSS per compiler process.
-    bytes_per_worker = 4 << 30
+    from flashinfer.gemm.gemm_bf16_cute_dsl_precompile import (
+        cap_cute_dsl_compile_workers,
+    )
     from scripts.infra.test_sharding.resource_monitor import cgroup_memory, cgroup_paths
 
-    memory = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    # Rubin measurements peaked at 3.35 GiB RSS per compiler process.
+    worker_gib = 4
+    workers = cap_cute_dsl_compile_workers(min(requested, cases), worker_gib=worker_gib)
+    # The shared cap reads the cgroup mount root. Slurm steps can have tighter limits below it.
     with suppress(OSError, ValueError):
         for version, path in cgroup_paths():
             group = cgroup_memory(version, path)
             used = group["memory_used_bytes"]
             limit = group["memory_limit_bytes"]
             if used is not None and limit is not None:
-                memory = min(memory, limit - used)
-    return min(requested, cases, cpus, max(memory, 0) // bytes_per_worker)
+                workers = min(workers, max(limit - used, 0) // (worker_gib << 30))
+    return workers
 
 
 def prefill_rubin_shuffled(session: pytest.Session) -> None:
@@ -137,34 +143,53 @@ def prefill_rubin_shuffled(session: pytest.Session) -> None:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                errors="replace",
                 timeout=180 + 240 * len(cases),
                 check=False,
             )
         except subprocess.TimeoutExpired:
             return f"worker {index} timed out"
+        except OSError as exc:
+            return f"could not start worker {index}: {exc}"
         if result.returncode:
-            return result.stdout
-        completed = sum(
-            skip.get("message") == PREFILL_COMPLETED
-            for skip in ElementTree.parse(report).iter("skipped")
-        )
+            return f"worker {index} exited with status {result.returncode}:\n{result.stdout}"
+        try:
+            completed = sum(
+                skip.get("message") == PREFILL_COMPLETED
+                for skip in ElementTree.parse(report).iter("skipped")
+            )
+        except (OSError, ElementTree.ParseError) as exc:
+            return f"could not read worker {index}'s report: {exc}"
         if completed != len(cases):
             return f"worker {index} completed {completed}/{len(cases)} cache probes:\n{result.stdout}"
         return None
 
     started = time.monotonic()
-    with (
-        TemporaryDirectory(prefix="rubin-gemm-prefill-") as report_dir,
-        ThreadPoolExecutor(max_workers=workers) as pool,
-    ):
-        errors = list(
-            pool.map(lambda index: compile_group(index, report_dir), range(workers))
-        )
-    for error in errors:
-        if error is not None:
-            pytest.exit(f"Rubin GEMM prefill worker failed:\n{error}", returncode=1)
+    try:
+        with (
+            TemporaryDirectory(prefix="rubin-gemm-prefill-") as report_dir,
+            ThreadPoolExecutor(max_workers=workers) as pool,
+        ):
+            errors = [
+                error
+                for error in pool.map(
+                    lambda i: compile_group(i, report_dir), range(workers)
+                )
+                if error is not None
+            ]
+    except (OSError, RuntimeError) as exc:
+        errors = [str(exc)]
     reporter = session.config.pluginmanager.get_plugin("terminalreporter")
-    if reporter is not None:
+    if errors:
+        warning = (
+            "Rubin GEMM prefill failed; cache misses will compile on demand:\n"
+            + "\n".join(errors)
+        )
+        if reporter is None:
+            logger.warning("%s", warning)
+        else:
+            reporter.write_line(f"WARNING: {warning}", yellow=True)
+    elif reporter is not None:
         reporter.write_line(
             f"Rubin GEMM prefill: checked {len(nodes)} cache entries in {workers} "
             f"processes ({time.monotonic() - started:.2f}s)"

@@ -63,7 +63,7 @@ def _get_bf16_cute_dsl_compile_workers() -> int:
 
 def cap_cute_dsl_compile_workers(workers: int, worker_gib: int = 1) -> int:
     """``workers`` capped by the usable CPUs and by host memory at ``worker_gib`` each."""
-    if workers <= 1:
+    if workers <= 0:
         return workers
     cpu_count = (
         len(os.sched_getaffinity(0))

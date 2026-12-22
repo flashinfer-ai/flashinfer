@@ -90,19 +90,7 @@ def _gemm_dsl_environment() -> Any:
     return entry._dsl_object.envar
 
 
-def _cute_compile_environment_key() -> str:
-    environment = _gemm_dsl_environment()
-    native_key = getattr(environment, "cache_key_str", None)
-    if native_key is not None:
-        return native_key()
-    # Older CuTe releases expose effective settings without a native key.
-    settings = vars(environment).copy()
-    settings.pop("cache_dir", None)
-    settings.pop("dump_dir", None)
-    return json.dumps(settings, sort_keys=True, default=str)
-
-
-def _disk_kernel_name(cfg_hash: str, prefix: str, io: dict) -> str:
+def _disk_kernel_name(cfg_key: str, prefix: str, io: dict) -> str:
     """Name of a GEMM in the persistent module: everything its code depends on
     besides the module-level sources, CuTe-DSL stack and compile architecture.
 
@@ -122,10 +110,10 @@ def _disk_kernel_name(cfg_hash: str, prefix: str, io: dict) -> str:
     launch_args = (*_gemm_runtime_args(io), _tma_descriptor_storage(io))
     identity = json.dumps(
         {
-            "cfg": cfg_hash,
+            "cfg": cfg_key,
             "args": [_arg_type_key(arg) for arg in launch_args],
             "options": _cute_compile_options(),
-            "cute_environment": _cute_compile_environment_key(),
+            "cute_environment": _gemm_dsl_environment().cache_key_str(),
             # Read verbatim: the kernel and the compile entry point parse it
             # differently (line info, task-manager verification).
             "debug_checks": os.environ.get("FLASHINFER_PRIMS_TS_DEBUG_CHECKS"),
@@ -160,7 +148,7 @@ def _kernel_source_sha256() -> str | None:
 def build_and_load_gemm(
     module_name: str,
     prefix: str,
-    cfg_hash: str,
+    cfg_key: str,
     io: dict,
     compile_fn: Callable[[], Any],
     *,
@@ -172,7 +160,7 @@ def build_and_load_gemm(
         if source_sha256 is not None:
             spec = JitSpecCuteDsl(
                 module_name,
-                _disk_kernel_name(cfg_hash, prefix, io),
+                _disk_kernel_name(cfg_key, prefix, io),
                 compile_fn,
                 source_sha256,
                 enable_tvm_ffi=False,

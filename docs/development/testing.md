@@ -445,7 +445,8 @@ limit, or set it to `0` to skip prefill and compile cache misses on demand.
 Prefill requires native SM107 compilation support in the installed CuTe DSL
 and an enabled cache. Workers use the same fixtures and cache keys as the
 numerical tests and exit before GEMM launch after confirming that a cached
-object can be loaded. Cache hits reuse the existing objects.
+object can be loaded. Cache hits reuse the existing objects. If a worker fails
+or times out, pytest warns and continues. Tests compile cache misses on demand.
 
 Dedicated cases still compile with exhaustive schedule verification enabled.
 The remaining cases in those two matrices keep structural validation and run
