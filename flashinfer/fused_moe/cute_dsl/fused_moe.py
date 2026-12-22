@@ -88,6 +88,7 @@ from ...quantization.nvfp4_quantization_utils import (
 )
 from ...utils import supported_compute_capability
 from .moe_utils import (
+    _moe_output_memset_on_stream,
     moe_output_memset_inplace,
     moe_sort,
     normalize_cute_dsl_moe_activation_type,
@@ -1080,6 +1081,15 @@ def _moe_core_impl(
                     "num_non_exiting_tiles to match."
                 )
 
+    # Reuse the caller's stream only within this invocation. Any temporary
+    # stream switch must restore it before the next main-stream operation.
+    main_stream = (
+        torch.cuda.current_stream() if use_async_memset and use_fused_finalize else None
+    )
+    if main_stream is not None and not swap_ab and not use_localized_path:
+        gemm1_options["_main_stream"] = main_stream
+        gemm2_options["_main_stream"] = main_stream
+
     # Step 1: Sort tokens by expert
     moe_sort_kwargs = moe_sort_buffers or {}
     (
@@ -1098,6 +1108,7 @@ def _moe_core_impl(
         num_local_experts=num_local_experts,
         tile_tokens_dim=tile_size,
         enable_pdl=enable_pdl,
+        _main_stream=main_stream,
         **moe_sort_kwargs,
     )
 
@@ -1209,7 +1220,7 @@ def _moe_core_impl(
 
     # Record event for async memset synchronization
     if use_async_memset and use_fused_finalize:
-        main_event.record()
+        main_event.record(main_stream)
         moe_output.record_stream(aux_stream)
 
     # Step 2: GEMM1 + activation
@@ -1377,11 +1388,11 @@ def _moe_core_impl(
     # writes each route to a unique scratch row.
     if use_fused_finalize:
         if use_async_memset:
-            with torch.cuda.stream(aux_stream):
-                main_event.wait()
-                moe_output_memset_inplace(moe_output)
-                memset_event.record()
-            memset_event.wait()
+            # Keep the caller's current stream unchanged throughout the fork.
+            main_event.wait(aux_stream)
+            _moe_output_memset_on_stream(moe_output, aux_stream.cuda_stream)
+            memset_event.record(aux_stream)
+            memset_event.wait(main_stream)
         elif use_localized_path:
             if localized_memset_done is None:
                 # Pin to the main stream explicitly. The FC2 fan-out below forks
