@@ -16,6 +16,17 @@ from flashinfer.cudnn.utils import (
 from flashinfer.decode import _DECODE_AUTO_CUDNN_ENV
 from flashinfer.utils import get_compute_capability
 
+
+@pytest.fixture(autouse=True)
+def _without_the_trtllm_gen_auto_route(monkeypatch):
+    """These tests pin auto's cuDNN-versus-fa2 decode rule. On SM100 / SM103,
+    auto runs trtllm-gen ahead of both wherever it serves the plan; that route is
+    covered in test_sm10x_auto_trtllm_gen.py."""
+    monkeypatch.setattr(
+        flashinfer.decode, "_auto_decode_prefers_trtllm_gen", lambda **kw: False
+    )
+
+
 # The fallback (cubin) decode path is bf16-only and has no lse output; tests
 # exercising fp16 or return_lse need the cuDNN graph backend.
 requires_cudnn_graph = pytest.mark.skipif(

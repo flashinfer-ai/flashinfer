@@ -4035,7 +4035,6 @@ def _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability: int):
                     "warp_splitk",
                     dict(
                         dtype=str(a.dtype),
-                        n=n,
                         k=k,
                         tactic=tuple(config),
                         use_pdl=bool(pdl),
@@ -4143,7 +4142,6 @@ def _cute_dsl_direct_bf16_gemm_runner(
                     "direct",
                     dict(
                         dtype=str(a.dtype),
-                        n=n,
                         k=k,
                         tactic=tuple(config),
                         use_pdl=bool(pdl),
@@ -4625,6 +4623,11 @@ def _create_cutlass_fp4_gemm_module(
                 # is filled later.
                 self._stream_k_tactics_cache: Optional[FrozenSet[int]] = None
 
+            def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+                # The binding dispatches the epilogue on out.dtype, even though
+                # FP16 and BF16 share the same tactic indices.
+                return (inputs[6].dtype,)
+
             def _stream_k(self) -> FrozenSet[int]:
                 # Builds the set of stream-K tactics on the first call and caches it.
                 # Without is_stream_k_tactic it returns an empty set and caches nothing.
@@ -4819,6 +4822,34 @@ def get_tgv_gemm_sm10x_module(
     )
 
 
+def _check_cutedsl_low_latency_scale_alignment(
+    op_name: str,
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
+    *,
+    align: int = 16,
+    return_false: bool = False,
+) -> bool:
+    """Validate pointer alignment for cutedsl_low_latency block-scale tensors.
+
+    The kernel loads block scales via TMA from raw pointers declared with
+    ``assumed_align=align``. Under normal Python, ``make_ptr`` raises an
+    uncaught ``AssertionError`` on misaligned addresses (breaking ``"auto"``
+    fallback); with assertions disabled (``python -O``), TMA rounds the
+    address down to 16 bytes and silently returns wrong outputs.
+    """
+    a_rem = a_descale.data_ptr() % align
+    b_rem = b_descale.data_ptr() % align
+    if a_rem or b_rem:
+        if return_false:
+            return False
+        raise ValueError(
+            f"{op_name} requires {align}-byte aligned a_descale and b_descale, "
+            f"got data_ptr() % {align} = {a_rem} and {b_rem}."
+        )
+    return True
+
+
 @supported_compute_capability([100, 103, 107])
 def _cutedsl_low_latency_blockscaled_tgv_requirement(
     a: torch.Tensor,
@@ -4905,6 +4936,8 @@ def _cutedsl_low_latency_blockscaled_tgv_requirement(
     ):
         raise ValueError("Block-scaled TGV tensors must be on the same device")
 
+    _check_cutedsl_low_latency_scale_alignment("Block-scaled TGV", a_descale, b_descale)
+
     _check_cute_dsl_availability()
     return True
 
@@ -4962,6 +4995,7 @@ def tgv_gemm_sm100(
         - Dense inputs must have the same dtype and do not use scale factors.
         - Tensor b is expected to be in column-major layout (transposed from typical PyTorch row-major).
         - Block-scaled inputs require ``M <= 8`` and flattened 128x4 scale-factor layouts.
+        - Block-scaled ``a_descale`` and ``b_descale`` must start at a 16-byte aligned address.
         - NVFP4 requires two FP4 operands, FP8 E4M3 scales, and ``K`` divisible by 64.
         - MX scaling accepts FP4 or FP8 operands, including mixed operands, with FP8 E8M0 scales and ``K`` divisible by 128.
         - FP4 packs two values per byte, so its physical K dimension is ``K // 2``.
@@ -8313,6 +8347,10 @@ def _create_cutlass_mxfp8_gemm_module(module, op_name: str, tuner_name: str):
 
     def cutlass_mxfp8_gemm_runner():
         class CutlassMxfp8GemmRunner(TunableRunner):
+            def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+                # inputs: a, b, a_descale, b_descale, out_dtype, out, workspace
+                return (inputs[5].dtype,)
+
             def get_valid_tactics(
                 self,
                 inputs: List[torch.Tensor],
@@ -8661,6 +8699,13 @@ def _cutedsl_low_latency_gemm_mxfp8_requirement(
         raise ValueError(
             "cutedsl_low_latency mm_mxfp8 requires M <= 8 and K divisible by 128"
         )
+    if not _check_cutedsl_low_latency_scale_alignment(
+        "cutedsl_low_latency mm_mxfp8",
+        a_descale,
+        b_descale,
+        return_false=(backend != "cutedsl_low_latency"),
+    ):
+        return False
     return True
 
 
@@ -10211,7 +10256,8 @@ def mm_mxfp8(
         - The ``"cute-dsl"`` backend currently requires swizzled 1D scales
           (``mxfp8_quantize(..., is_sf_swizzled_layout=True)``).
         - The ``"cutedsl_low_latency"`` backend requires SM100/SM103, ``M <= 8``,
-          ``K % 128 == 0``, and swizzled 1D scales in the 128x4 layout.
+          ``K % 128 == 0``, and 16-byte aligned swizzled 1D scales in the 128x4
+          layout.
         - The ``"trtllm"`` requires b to be quantized with 128x4 swizzle layout and shuffled.
           a can be quantized with either 128x4 or 8x4 layout (controlled by `use_8x4_sf_layout`).
         - The ``"cutlass"`` backend only supports 1D swizzled scales
@@ -11407,6 +11453,13 @@ def _cutedsl_low_latency_gemm_fp4_requirement(
         if backend != "cutedsl_low_latency":
             return False
         raise ValueError(f"cutedsl_low_latency FP4 GEMM: {problem}")
+    if not _check_cutedsl_low_latency_scale_alignment(
+        "cutedsl_low_latency FP4 GEMM",
+        a_descale,
+        b_descale,
+        return_false=(backend != "cutedsl_low_latency"),
+    ):
+        return False
     return True
 
 
@@ -11742,7 +11795,7 @@ def _cutedsl_low_latency_blockscaled_gemm_runner(
 
             a_ptr = gmem_ptr(a_cutlass_dtype, a.data_ptr(), 16)
             b_ptr = gmem_ptr(b_cutlass_dtype, b.data_ptr(), 16)
-            sfa_ptr = gmem_ptr(sf_cutlass_dtype, a_descale.data_ptr(), 32)
+            sfa_ptr = gmem_ptr(sf_cutlass_dtype, a_descale.data_ptr(), 16)
             sfb_ptr = gmem_ptr(sf_cutlass_dtype, b_descale.data_ptr(), 16)
             c_ptr = gmem_ptr(c_cutlass_dtype, kernel_out.data_ptr(), 16)
             scale_tensor = None
@@ -11786,7 +11839,7 @@ def _cutedsl_low_latency_blockscaled_gemm_runner(
             if compiled_gemm is None:
                 fake_a_ptr = gmem_ptr(a_cutlass_dtype, 16, 16)
                 fake_b_ptr = gmem_ptr(b_cutlass_dtype, 16, 16)
-                fake_sfa_ptr = gmem_ptr(sf_cutlass_dtype, 32, 32)
+                fake_sfa_ptr = gmem_ptr(sf_cutlass_dtype, 16, 16)
                 fake_sfb_ptr = gmem_ptr(sf_cutlass_dtype, 16, 16)
                 fake_c_ptr = gmem_ptr(c_cutlass_dtype, 16, 16)
                 fake_scale_ptr = (
@@ -12411,6 +12464,17 @@ def _cute_dsl_gemm_fp4_runner(
                     use_tma_store,
                 ) = tactic
 
+            # Non-swapped SM103 direct stores require 32-byte alignment. Use the
+            # same tile's TMA-store variant to support 16-byte-aligned outputs.
+            if (
+                kernel_type == "sm103"
+                and use_tma_store is False
+                and not swap_ab
+                and out.data_ptr() % 32 != 0
+            ):
+                use_tma_store = True
+                tactic = (*tactic[:5], True)
+
             if swap_ab:
                 kernel_m, kernel_n = n, m
                 # Swap A/B: kernel expects both mA and mB with shape (*, K).
@@ -12563,6 +12627,7 @@ def _b12x_gemm_fp4_runner(
 
     from .kernels.dense_blockscaled_gemm_sm120_b12x import (
         Sm120B12xBlockScaledDenseGemmKernel,
+        _default_raster_along_m,
         _select_default_dense_gemm_plan,
     )
 
@@ -12695,6 +12760,8 @@ def _b12x_gemm_fp4_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
+            raster_along_m = _default_raster_along_m(m, n)
+
             cache_key = (
                 sf_vec_size,
                 mma_tiler_mn,
@@ -12705,6 +12772,7 @@ def _b12x_gemm_fp4_runner(
                 use_tma_store,
                 enable_pdl,
                 out_dtype,
+                raster_along_m,
             )
 
             # ctor takes mma_k/tile_k/single_work_tile_per_cta before use_prefetch,
@@ -12717,6 +12785,7 @@ def _b12x_gemm_fp4_runner(
                 enable_pdl=enable_pdl,
                 swap_ab=swap_ab,
                 use_tma_store=use_tma_store,
+                raster_along_m=raster_along_m,
             )
 
             # swap_ab is device-internal (applied in the kernel ctor); public C
@@ -13215,8 +13284,8 @@ def mm_fp4(
         ``"cute-dsl"`` backends are never auto-selected because they require
         different weight preparation. The ``"cutedsl_low_latency"`` backend is the last
         heuristic candidate for eligible SM100/SM103 problems and requires
-        ``M <= 8``, 128x4 scale factors, and K divisible by 64 for NVFP4 or 128
-        for MXFP4. The experimental ``"cake"`` backend (SM100/SM103) serves
+        ``M <= 8``, 16-byte aligned 128x4 scale factors, and K divisible by 64
+        for NVFP4 or 128 for MXFP4. The experimental ``"cake"`` backend (SM100/SM103) serves
         the per-token alpha NVFP4 case only: ``alpha`` of shape ``(m,)``,
         128x4 scale factors, ``b`` the column-major view of a contiguous
         ``(n, k)`` weight, ``N % 8 == 0`` and ``N >= 32``, ``K % 256 == 0``,
@@ -13264,7 +13333,8 @@ def mm_fp4(
     When trtllm backend is used, b must be quantized with 128x4 layout and `do_shuffle=True`. a can be quantized with either 128x4 or 8x4 layout (controlled by `use_8x4_sf_layout`) and `do_shuffle=False`.
     When cute_dsl backend is used, both a and b should be quantized with 128x4 scale factor layout:
     nvfp4_quantize(..., do_shuffle=False) for NVFP4, or mxfp4_quantize(...) for MXFP4.
-    The cutedsl_low_latency backend uses the same 128x4 scale factor layouts.
+    The cutedsl_low_latency backend uses the same 128x4 scale factor layouts and requires
+    a_descale and b_descale to start at a 16-byte aligned address.
     On SM8x every backend runs the SM8x dense GEMM, which sums each k128 in FP32. On SM86 and
     SM89, for an FP16 output of unshuffled NVFP4 operands with 128x4 scales, the autotuner may
     instead pick the candidate that sums each k128 in FP16, which loses products below FP16's

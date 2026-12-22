@@ -34,7 +34,11 @@ from .cake_zx_combined import EXACT, _once, build_variant
 # Only dense single-sequence launches with enough resident CTAs for every
 # chain role. The second number is prefix length as a percentage of one
 # interior piece. The latter computes both Z and I in the first launch.
-_LAYOUT = {("sm_103a", 152): (3, 154), ("sm_107a", 212): (5, 173)}
+_LAYOUT = {
+    ("sm_100a", 148): (3, 154),
+    ("sm_103a", 152): (3, 154),
+    ("sm_107a", 212): (5, 173),
+}
 _SUFFIX = 32
 _SINGLE = 64
 

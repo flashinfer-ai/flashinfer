@@ -38,6 +38,17 @@ import flashinfer
 from flashinfer.cudnn.prefill import _cudnn_supports_direct_seqlens
 from flashinfer.utils import is_sm100a_supported, is_sm110a_supported
 
+
+@pytest.fixture(autouse=True)
+def _without_the_trtllm_gen_auto_route(monkeypatch):
+    """These tests pin auto's cuDNN / CUTLASS ragged order. On SM100 / SM103, auto
+    runs DeepSeek MLA prefill (192 / 128) on trtllm-gen ahead of both; that route is
+    covered in test_sm10x_auto_trtllm_gen.py."""
+    monkeypatch.setattr(
+        flashinfer.prefill, "_blackwell_ragged_auto_trtllm_gen", lambda *a, **kw: False
+    )
+
+
 DTYPE = torch.bfloat16
 
 
