@@ -32,6 +32,9 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 
+from .narrow_cvt import target_arch, target_inline_asm
+from .utils import mbarrier_wait_acquire_cluster
+
 
 # =============================================================================
 # Constants
@@ -318,7 +321,7 @@ def ld_shared_v2_u32(smem_addr: Int32, *, loc=None, ip=None) -> Tuple[Uint32, Ui
         [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
         "ld.shared.v2.u32 {$0, $1}, [$2];",
         "=r,=r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -346,7 +349,7 @@ def ld_shared_v4_u32(
         [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
         "ld.shared.v4.u32 {$0, $1, $2, $3}, [$4];",
         "=r,=r,=r,=r,r",
-        has_side_effects=False,
+        has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -678,7 +681,7 @@ def half2_to_float2_scaled(
 def bfloat2_mul(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
     """Multiply two BFloat2 values element-wise: (a.x*b.x, a.y*b.y)."""
     return Uint32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.i32(),
             [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
             "mul.bf16x2 $0, $1, $2;",
@@ -811,7 +814,7 @@ def bfloat2_to_float2_scaled(
 def cvt_f32_to_e4m3(a: Float32, *, loc=None, ip=None) -> Uint32:
     """Convert float32 to E4M3 using native cvt.rn.satfinite.e4m3x2.f32."""
     return Uint32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.i32(),
             [Float32(a).ir_value(loc=loc, ip=ip)],
             """
@@ -841,7 +844,7 @@ def cvt_e4m3x4_to_f32x4(
     Input: uint32 containing bytes [b0, b1, b2, b3] (low to high).
     Output: (f0, f1, f2, f3) as Float32.
     """
-    result = llvm.inline_asm(
+    result = target_inline_asm(
         llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
         [Uint32(packed).ir_value(loc=loc, ip=ip)],
         """
@@ -941,7 +944,7 @@ def fp8_e4m3_to_f32_and_rcp(fp8_val: Uint32, *, loc=None, ip=None) -> Float32:
     core decodes the same byte.
     """
     return Float32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.f32(),
             [Uint32(fp8_val).ir_value(loc=loc, ip=ip)],
             """
@@ -983,7 +986,7 @@ def nvfp4_compute_output_scale(
         outputScale = rcp_approx(SFValue * rcp_approx(SFScaleVal));
     """
     return Float32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.f32(),
             [
                 Uint32(fp8_val).ir_value(loc=loc, ip=ip),
@@ -1024,7 +1027,7 @@ def nvfp4_compute_output_scale_rn(
 ) -> Float32:
     """Compute TE-exact NVFP4 output scale when FP4 quant fast math is disabled."""
     return Float32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.f32(),
             [
                 Uint32(fp8_val).ir_value(loc=loc, ip=ip),
@@ -1317,7 +1320,7 @@ def cvt_e2m1x8_f32(
 ) -> Uint32:
     """Convert eight float32 values to eight E2M1 (4-bit) values packed into uint32."""
     return Uint32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.i32(),
             [
                 Float32(v0).ir_value(loc=loc, ip=ip),
@@ -1427,8 +1430,7 @@ def cluster_reduce(
             peer_cta_rank_in_cluster=lane_idx,
         )
 
-    # Wait for all cluster writes
-    cute.arch.mbarrier_wait(mbar_ptr, phase=0)
+    mbarrier_wait_acquire_cluster(mbar_ptr, Int32(0))
 
     # Reduce across all values
     num_total = warps_per_row * cluster_n
@@ -1474,6 +1476,63 @@ def row_reduce(
             )
     else:
         return warp_val
+
+
+# =============================================================================
+# Swizzled Scale-Factor Padding
+# =============================================================================
+
+
+@cute.jit
+def zero_swizzled_sf_padding(
+    mS: cute.Tensor,
+    M: Int32,
+    row: Int32,
+    lane_in_row: Int32,
+    num_sf_blocks_per_row: cutlass.Constexpr[int],
+    num_k_tiles: cutlass.Constexpr[int],
+    threads_per_row: cutlass.Constexpr[int],
+):
+    """Zero the padding of a 128x4-tile swizzled scale-factor buffer for ``row``.
+
+    The swizzled layout covers ceil(M / 128) * 128 rows and num_k_tiles * 4
+    k-blocks. GEMMs that consume it read the entries past M rows and past
+    num_sf_blocks_per_row k-blocks, and fp4_quantize writes zeros there, so the
+    fused norm kernels do the same. Called by the threads of every row in
+    [0, ceil(M / 128) * 128); the kernels launch enough CTAs to cover the
+    padded rows, so each padded row is zeroed by its own CTA in parallel
+    instead of by the CTA that owns row M - 1:
+    - a row < M zeros its k-blocks [num_sf_blocks_per_row, num_k_tiles * 4);
+    - a row in [M, ceil(M / 128) * 128) zeros its 4 entries of every k tile
+      (contiguous and 4-byte aligned: one 32-bit store per k tile).
+    """
+    k_tile_stride = 512
+    m_tile_stride = num_k_tiles * k_tile_stride
+    row_offset = (
+        (row // Int32(128)) * m_tile_stride
+        + (row % Int32(32)) * Int32(16)
+        + ((row % Int32(128)) // Int32(32)) * Int32(4)
+    )
+    if row < M:
+        if cutlass.const_expr(num_k_tiles * 4 > num_sf_blocks_per_row):
+            if lane_in_row < num_k_tiles * 4 - num_sf_blocks_per_row:
+                sf_idx = lane_in_row + num_sf_blocks_per_row
+                mS[
+                    row_offset
+                    + (sf_idx // Int32(4)) * k_tile_stride
+                    + sf_idx % Int32(4)
+                ] = Uint8(0)
+    else:
+        if row < (M + Int32(127)) // Int32(128) * Int32(128):
+            for it in cutlass.range_constexpr(
+                (num_k_tiles + threads_per_row - 1) // threads_per_row
+            ):
+                k_tile = lane_in_row + it * threads_per_row
+                if k_tile < num_k_tiles:
+                    st_global_u32(
+                        get_ptr_as_int64(mS, row_offset + k_tile * k_tile_stride),
+                        Uint32(0),
+                    )
 
 
 # =============================================================================
@@ -2182,7 +2241,7 @@ def f16x2_to_f32x2(packed_h2: Uint32, *, loc=None, ip=None) -> Tuple[Float32, Fl
 def cvt_e4m3_to_f32_via_f16(fp8_val: Uint32, *, loc=None, ip=None) -> Float32:
     """Convert one E4M3 byte to f32 through native E4M3-to-f16 conversion."""
     return Float32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.f32(),
             [Uint32(fp8_val).ir_value(loc=loc, ip=ip)],
             """
@@ -2204,6 +2263,16 @@ def cvt_e4m3_to_f32_via_f16(fp8_val: Uint32, *, loc=None, ip=None) -> Float32:
             ip=ip,
         )
     )
+
+
+@dsl_user_op
+def cvt_e4m3_byte_to_dtype(byte, dtype, *, loc=None, ip=None):
+    """``byte.bitcast(Float8E4M3FN).to(dtype)``. The native E4M3 conversion needs
+    SM89; earlier targets decode the byte in software."""
+    if target_arch() >= (8, 9):
+        return byte.bitcast(cutlass.Float8E4M3FN).to(dtype)
+    value = cvt_e4m3_to_f32_via_f16(byte.to(Uint32), loc=loc, ip=ip)
+    return value if dtype is Float32 else value.to(dtype)
 
 
 @dsl_user_op
@@ -2304,7 +2373,7 @@ def fp4_decode_4bytes(
 def fp4_decode_2(byte_val: Uint32, *, loc=None, ip=None) -> Uint32:
     """Decode one FP4 byte into one f16x2 register."""
     return Uint32(
-        llvm.inline_asm(
+        target_inline_asm(
             T.i32(),
             [Uint32(byte_val).ir_value(loc=loc, ip=ip)],
             """

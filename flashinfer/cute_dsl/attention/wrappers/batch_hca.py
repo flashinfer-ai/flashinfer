@@ -24,9 +24,13 @@ from cutlass import Float32, Int32
 from flashinfer.cute_dsl.utils import (
     _as_cute_dsl_workspace_i8,
     get_max_active_clusters,
+    is_cute_dsl_arch_supported,
+    require_cute_dsl_arch,
 )
 
 from ..dsa.hca_fp8 import BlackwellHeavilyCompressedAttentionForwardFP8
+from ....gdn_kernels.cute_dsl_cache_naming import make_kernel_name
+from ....jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
 _HCA_HEAD_DIM = 512
 _HCA_WINDOW_CAPACITY = 128
@@ -207,77 +211,130 @@ def _make_hca_fake_tensors(
     )
 
 
+_CUTE_DSL_MODULE = "cute_dsl_hca_decode"
+
+
+def _kernel_source_files() -> Tuple[str, ...]:
+    """Source files whose content invalidates the on-disk kernel cache."""
+    from ..dsa import gather4_utils, hca_fp8, hca_helpers
+
+    return (__file__, hca_fp8.__file__, hca_helpers.__file__, gather4_utils.__file__)
+
+
 @functools.cache
 def _compile_hca_kernel(
     page_size_compressed: int,
-    q_len: int,
     is_causal: bool,
     is_persistent: bool,
     workspace_is_empty: bool,
     compute_capability: tuple[int, int],
 ) -> Callable:
     """Compile and cache one FP8-input/BF16-output HCA kernel."""
-    if compute_capability not in ((10, 0), (10, 3)):
+    if compute_capability not in ((10, 0), (10, 3), (10, 7)):
         raise ValueError(
-            "CuTe DSL HCA compilation requires SM100/SM103, got "
+            "CuTe DSL HCA compilation requires SM100/SM103/SM107, got "
             f"SM{compute_capability[0]}{compute_capability[1]}"
         )
-    kernel = BlackwellHeavilyCompressedAttentionForwardFP8(
-        acc_dtype=cutlass.Float32,
-        lse_dtype=cutlass.Float32,
-        mma_qk_tiler_mn=_MMA_QK_TILER_MN,
-        mma_pv_tiler_mn=_MMA_PV_TILER_MN,
-        max_active_clusters=get_max_active_clusters(
-            _CLUSTER_SHAPE_MNK[0] * _CLUSTER_SHAPE_MNK[1]
-        ),
-        page_size_cmp=page_size_compressed,
-        skip_correction_threshold=0.0,
-        is_persistent=is_persistent,
-        is_var_seq=True,
-        is_var_split_kv=False,
-        is_causal=is_causal,
-        seq_len_q=q_len,
-        hca_compress_ratio=128,
+    if not is_cute_dsl_arch_supported(*compute_capability):
+        raise NotImplementedError(
+            "the installed CuTe DSL does not support "
+            f"sm_{compute_capability[0]}{compute_capability[1]}"
+        )
+    max_active_clusters = get_max_active_clusters(
+        _CLUSTER_SHAPE_MNK[0] * _CLUSTER_SHAPE_MNK[1]
     )
-    (
-        query,
-        window_cache,
-        compressed_cache,
-        window_indices,
-        compressed_block_tables,
-        out,
-        lse,
-        workspace,
-        hca_seq_lens,
-        sparse_topk_lens,
-        window_valid_lens,
-        sinks,
-    ) = _make_hca_fake_tensors(
+    name, compile_fn = _hca_kernel_spec_args(
         page_size_compressed,
+        is_causal,
+        is_persistent,
         workspace_is_empty,
+        compute_capability,
+        max_active_clusters,
     )
-    stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
-    return cute.compile(
-        kernel,
-        query,
-        window_cache,
-        compressed_cache,
-        window_indices,
-        compressed_block_tables,
-        out,
-        lse,
-        workspace,
-        Int32(1),
-        hca_seq_lens,
-        None,
-        sparse_topk_lens,
-        window_valid_lens,
-        Float32(1.0),
-        Float32(1.0),
-        sinks,
-        stream,
-        options="--enable-tvm-ffi --opt-level 2",
+    return build_and_load_cute_dsl_kernel(
+        _CUTE_DSL_MODULE,
+        name,
+        compile_fn,
+        extra_key_files=_kernel_source_files(),
     )
+
+
+def _hca_kernel_spec_args(
+    page_size_compressed: int,
+    is_causal: bool,
+    is_persistent: bool,
+    workspace_is_empty: bool,
+    compute_capability: tuple[int, int],
+    max_active_clusters: int,
+) -> Tuple[str, Callable]:
+    """Kernel name and compile closure, shared with the jit-cache export."""
+    # max_active_clusters is baked into the persistent grid.
+    name = make_kernel_name(
+        "hca",
+        page_size_compressed,
+        is_causal,
+        is_persistent,
+        workspace_is_empty,
+        compute_capability,
+        "mac",
+        max_active_clusters,
+    )
+
+    def compile_fn():
+        kernel = BlackwellHeavilyCompressedAttentionForwardFP8(
+            acc_dtype=cutlass.Float32,
+            lse_dtype=cutlass.Float32,
+            mma_qk_tiler_mn=_MMA_QK_TILER_MN,
+            mma_pv_tiler_mn=_MMA_PV_TILER_MN,
+            max_active_clusters=max_active_clusters,
+            page_size_cmp=page_size_compressed,
+            skip_correction_threshold=0.0,
+            is_persistent=is_persistent,
+            is_var_seq=True,
+            is_var_split_kv=False,
+            is_causal=is_causal,
+            hca_compress_ratio=128,
+        )
+        (
+            query,
+            window_cache,
+            compressed_cache,
+            window_indices,
+            compressed_block_tables,
+            out,
+            lse,
+            workspace,
+            hca_seq_lens,
+            sparse_topk_lens,
+            window_valid_lens,
+            sinks,
+        ) = _make_hca_fake_tensors(
+            page_size_compressed,
+            workspace_is_empty,
+        )
+        return cute.compile(
+            kernel,
+            query,
+            window_cache,
+            compressed_cache,
+            window_indices,
+            compressed_block_tables,
+            out,
+            lse,
+            workspace,
+            Int32(1),
+            hca_seq_lens,
+            None,
+            sparse_topk_lens,
+            window_valid_lens,
+            Float32(1.0),
+            Float32(1.0),
+            sinks,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--enable-tvm-ffi --opt-level 2",
+        )
+
+    return name, compile_fn
 
 
 def _check_tensor(
@@ -433,11 +490,12 @@ def cute_dsl_hca_decode(
     if not query.is_cuda:
         raise ValueError("query must be on a CUDA device")
     compute_capability = torch.cuda.get_device_capability(query.device)
-    if compute_capability not in ((10, 0), (10, 3)):
+    if compute_capability not in ((10, 0), (10, 3), (10, 7)):
         raise ValueError(
-            "CuTe DSL HCA requires SM100/SM103, got "
+            "CuTe DSL HCA requires SM100/SM103/SM107, got "
             f"SM{compute_capability[0]}{compute_capability[1]}"
         )
+    require_cute_dsl_arch(query.device)
     if not is_causal:
         raise ValueError("CuTe DSL DSV4 HCA currently supports causal decode only")
     if not query.is_contiguous():
@@ -622,7 +680,6 @@ def cute_dsl_hca_decode(
     with torch.cuda.device(query.device):
         compiled_kernel = _compile_hca_kernel(
             page_size_compressed,
-            q_len,
             is_causal,
             is_persistent,
             workspace_size == 0,

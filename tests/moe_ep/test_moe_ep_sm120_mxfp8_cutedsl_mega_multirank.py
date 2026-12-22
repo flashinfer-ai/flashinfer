@@ -1,14 +1,12 @@
 """Multi-rank smoke + correctness tests for MoEEpMegaLayer (sm120_mxfp8_mxfp8_bf16_cutedsl).
 
 Launched via torchrun:
-    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm120_mxfp8_cutedsl_mega_multirank.py -v -m "gpu_4 and arch_sm120"
+    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm120_mxfp8_cutedsl_mega_multirank.py -v -m "gpu_resources and arch_sm120"
 
 Requires Blackwell-consumer (sm_120/sm_121), >=4 GPUs, and CuTeDSL runtime
-deps (``nvidia-cutlass-dsl``, ``nvshmem4py``).  Kernels ship in-tree under
-``flashinfer.moe_ep.kernel_src.sm120.swapab_cutedsl_megakernel``.  The SM120
-tree is process-exclusive with the sm_100/sm_90 trees (shared top-level kernel
-module names), so run this file in its own torchrun process (see
-run_tests.sh ``run_mega_sm120``).
+deps (``nvidia-cutlass-dsl``, ``nvshmem4py``). The
+``flashinfer.moe_ep.shims.sm120.swapab_cutedsl`` adapter loads kernels from
+``flashinfer/moe_ep/kernels/flashinfer/sm120_swapab/``.
 
 Runtime bootstrap (``torch.distributed`` + NVSHMEM) is handled by
 :class:`flashinfer.moe_ep.MoEEpMegaLayer` via :func:`bootstrap_moe_ep_runtime`.
@@ -26,7 +24,7 @@ ownership, cross-rank combine), because both sides run the same CUDA kernel.
 gap with the sm100 twin's methodology: every rank all-gathers the actual
 staged MXFP8 payloads, routing, and plain weight legs, runs the
 multi-rank-native SM120 ``compute_megamoe_reference_mxfp8`` (which pins
-``gate_up_interleave=8`` and ``apply_topk_in_fc1=True``) on the global
+``gate_up_interleave=8`` and routing weights before FC2) on the global
 problem, and checks its own rank's slice against the real-EP kernel output.
 """
 
@@ -36,10 +34,8 @@ import os
 
 import pytest
 
-# This test verifies the mega path only through the swapab_cutedsl_megakernel
-# shim public API; it never imports the src/ kernel packages directly, so a
-# new src/ drop can't silently break it.
-pytest.importorskip("flashinfer.moe_ep.kernel_src.sm120.swapab_cutedsl_megakernel")
+# Use the adapter to exercise the same imports as the production backend.
+pytest.importorskip("flashinfer.moe_ep.shims.sm120.swapab_cutedsl")
 
 from .mega_oracle_compare import (  # noqa: E402
     _assert_mega_oracle_term_band_close,
@@ -190,7 +186,7 @@ def _reference_sm120_mxfp8_mega_moe_staged(
     from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp8_mxfp8_bf16_cutedsl.weights import (
         preprocess_mega_weights,
     )
-    from flashinfer.moe_ep.kernel_src.sm120.swapab_cutedsl_megakernel import (
+    from flashinfer.moe_ep.shims.sm120.swapab_cutedsl import (
         get_symm_buffer_for_sm120_mxfp8_mega_moe,
         sm120_mxfp8_mega_moe,
     )
@@ -257,7 +253,7 @@ def _reference_sm120_mxfp8_mega_moe_prestaged(
     from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp8_mxfp8_bf16_cutedsl.weights import (
         preprocess_mega_weights,
     )
-    from flashinfer.moe_ep.kernel_src.sm120.swapab_cutedsl_megakernel import (
+    from flashinfer.moe_ep.shims.sm120.swapab_cutedsl import (
         get_symm_buffer_for_sm120_mxfp8_mega_moe,
         sm120_mxfp8_mega_moe,
     )
@@ -345,7 +341,7 @@ def _megakernel_config(
         kind=problem["kind"],
         gate_up_clamp=problem["gate_up_clamp"],
         fast_math=problem["fast_math"],
-        in_kernel_fc2_reduce=in_kernel_fc2_reduce,
+        enable_in_kernel_fc2_reduce=in_kernel_fc2_reduce,
         token_back_mode=token_back_mode,
         knobs=knobs,
     )
@@ -406,7 +402,7 @@ def _run_mega_layer(
             t_hidden = problem["hidden_states"]
             t_scales = None
         else:
-            from flashinfer.moe_ep.kernel_src.sm120.swapab_cutedsl_megakernel import (
+            from flashinfer.moe_ep.shims.sm120.swapab_cutedsl import (
                 get_symm_buffer_for_sm120_mxfp8_mega_moe,
             )
 
@@ -509,7 +505,11 @@ def _run_mega_layer(
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(
+    count=1 if os.environ.get("MEGA_SINGLE_GPU_GLOO") == "1" else 4,
+    launcher="torchrun",
+    ranks=4,
+)
 @pytest.mark.arch_sm120
 def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_matches_reference():
     """MoEEpMegaLayer (sm120_mxfp8_mxfp8_bf16_cutedsl) with on-the-fly bf16→MXFP8 staging."""
@@ -523,7 +523,11 @@ def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_matches_reference():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(
+    count=1 if os.environ.get("MEGA_SINGLE_GPU_GLOO") == "1" else 4,
+    launcher="torchrun",
+    ranks=4,
+)
 @pytest.mark.arch_sm120
 def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_prestaged_inputs_matches_reference():
     """MoEEpMegaLayer (sm120_mxfp8_mxfp8_bf16_cutedsl) with pre-staged MXFP8 activations."""
@@ -537,7 +541,11 @@ def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_prestaged_inputs_matches_referenc
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(
+    count=1 if os.environ.get("MEGA_SINGLE_GPU_GLOO") == "1" else 4,
+    launcher="torchrun",
+    ranks=4,
+)
 @pytest.mark.arch_sm120
 @_IKR_BROKEN_UPSTREAM
 def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_in_kernel_fc2_reduce():
@@ -562,7 +570,11 @@ def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_in_kernel_fc2_reduce():
     )
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(
+    count=1 if os.environ.get("MEGA_SINGLE_GPU_GLOO") == "1" else 4,
+    launcher="torchrun",
+    ranks=4,
+)
 @pytest.mark.arch_sm120
 def test_moe_ep_sm120_mxfp8_cutedsl_mega_layer_large_tokens_dispatch_token_back():
     """Large-token (>=2048) dispatch-warp token-back for SM120 MXFP8.
@@ -696,7 +708,7 @@ def _run_mega_torch_oracle(rank, world_size, *, in_kernel_fc2_reduce: bool = Fal
     activations + routing + plain (pre-swizzle) weight legs (no reliance on
     cross-rank RNG determinism) and feeds the global problem to the SM120
     ``compute_megamoe_reference_mxfp8`` — which is multi-rank native and pins
-    ``gate_up_interleave=8`` / ``apply_topk_in_fc1=True`` internally.  Each
+    ``gate_up_interleave=8`` / routing weights before FC2 internally. Each
     rank asserts its own output slice within the term-magnitude band.
     """
     import torch
@@ -716,7 +728,7 @@ def _run_mega_torch_oracle(rank, world_size, *, in_kernel_fc2_reduce: bool = Fal
         preprocess_mega_weights,
     )
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
-    from flashinfer.moe_ep.kernel_src.sm120.swapab_cutedsl_megakernel import (
+    from flashinfer.moe_ep.shims.sm120.swapab_cutedsl import (
         compute_megamoe_reference_mxfp8,
         get_symm_buffer_for_sm120_mxfp8_mega_moe,
         sm120_mxfp8_mega_moe,
@@ -798,7 +810,7 @@ def _run_mega_torch_oracle(rank, world_size, *, in_kernel_fc2_reduce: bool = Fal
 
         # Reassemble the global problem from the operands each rank staged;
         # the reference consumes (num_ranks, ...) stacks directly.  The SM120
-        # wrapper pins gate_up_interleave=8 and apply_topk_in_fc1=True itself.
+        # wrapper pins gate_up_interleave=8 and early routing-weight application.
         fc1_plain, fc1_sf, fc2_plain, fc2_sf = _plain_mxfp8_from_bf16(problem)
         combine_ref = compute_megamoe_reference_mxfp8(
             input_activation=_all_gather_stack(x_local),
@@ -838,7 +850,11 @@ def _run_mega_torch_oracle(rank, world_size, *, in_kernel_fc2_reduce: bool = Fal
         finalize_moe_ep_runtime(runtime)
 
 
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(
+    count=1 if os.environ.get("MEGA_SINGLE_GPU_GLOO") == "1" else 4,
+    launcher="torchrun",
+    ranks=4,
+)
 @pytest.mark.arch_sm120
 @pytest.mark.parametrize(
     "in_kernel_fc2_reduce",

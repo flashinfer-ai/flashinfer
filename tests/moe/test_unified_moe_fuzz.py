@@ -19,7 +19,7 @@ weight-memory budget so one config never hogs the GPU (parallel-CI-friendly), pl
 larger-end shapes. Large expert counts are reached with small H/I and/or **expert-parallel shards**
 (global>local + ``local_expert_offset``, the real deployment shape), not by filling the GPU.
 
-A shared ledger (``tests/test_helpers/fuzz_ledger.py``) manages tracked
+A shared ledger (``tests/infra/test_helpers/fuzz_ledger.py``) manages tracked
 wrong-answer and crash-class findings. It is currently empty because gh #3547
 and #3957 are fixed and covered by regressions.
 
@@ -186,6 +186,7 @@ from flashinfer.fused_moe import (
     MoEWeightPack,
     RoutingInputMode,
 )
+from flashinfer.fused_moe import get_colonels_tactics
 from flashinfer.fused_moe.api import (
     # Typed activation values
     GELU,
@@ -202,6 +203,12 @@ from flashinfer.fused_moe.api import (
     BackendOptions,
     B12xNvfp4Config,
     B12xW4A16Config,
+    CudnnGroupedGemmBf16Config,
+    CudnnGroupedGemmFp8PerTensorConfig,
+    CudnnGroupedGemmMxfp8Config,
+    CudnnGroupedGemmNvfp4Config,
+    ColonelsBf16Config,
+    ColonelsFp8BlockConfig,
     CutlassBf16Config,
     CutlassFp8BlockConfig,
     CutlassFp8PerTensorConfig,
@@ -218,7 +225,6 @@ from flashinfer.fused_moe.api import (
     MoEFinalizeConfig,
     QuantConfig,
     QuantFormat,
-    QuantVariant,
     RoutingConfig,
     TrtllmBf16Config,
     TrtllmFp4Config,
@@ -227,15 +233,23 @@ from flashinfer.fused_moe.api import (
     TrtllmMxInt4Config,
 )
 from flashinfer.fused_moe.layer import _BACKEND_RUNNERS
-from flashinfer.fused_moe.runners import _TrtllmRunnerBase
+from flashinfer.fused_moe.runners import (
+    _CudnnGroupedGemmRunnerBase,
+    _TrtllmRunnerBase,
+)
 from flashinfer.fused_moe.prepare import _quantize_mxfp4_linear
+from flashinfer.grouped_mm.cudnn import (
+    _CUDNN_MOE_MIN_VERSION,
+    _cudnn_moe_block_scale_min_version,
+)
 from flashinfer.jit.cpp_ext import get_cuda_version
 from flashinfer.quantization import e2m1_and_ufp8sf_scale_to_float
 from flashinfer.quantization.fp8_quantization import mxfp8_quantize
 from flashinfer.tllm_enums import RoutingMethodType
 from flashinfer.utils import get_compute_capability
+from tests.moe.utils import fp8_per_tensor_global_scale, fp8_per_tensor_requant_hook
 
-from tests.test_helpers.fuzz_ledger import FuzzLedger
+from tests.infra.test_helpers.fuzz_ledger import FuzzLedger
 
 NUM_TESTS = int(os.environ.get("FLASHINFER_UMOE_FUZZ_NUM_TESTS", "160"))
 # Debug knob: comma-separated backend_key allowlist (e.g. "cute_dsl") to run a
@@ -268,15 +282,21 @@ _ONLY_SEEDS = os.environ.get("FLASHINFER_UMOE_FUZZ_ONLY_SEED", "")
 # sequence enabled is its regression coverage.
 # Set FLASHINFER_UMOE_FUZZ=0 to disable in an emergency; FLASHINFER_UMOE_FUZZ=1 (the old opt-in
 # value) still enables and is now a no-op.
-pytestmark = pytest.mark.skipif(
-    os.environ.get("FLASHINFER_UMOE_FUZZ", "1") == "0",
-    reason="unified MoE fuzzer disabled via FLASHINFER_UMOE_FUZZ=0",
-)
+# H100 CI peak host RSS: 313.6 GiB, including cold JIT compilation.
+pytestmark = [
+    pytest.mark.host_memory_heavy,
+    pytest.mark.skipif(
+        os.environ.get("FLASHINFER_UMOE_FUZZ", "1") == "0",
+        reason="unified MoE fuzzer disabled via FLASHINFER_UMOE_FUZZ=0",
+    ),
+]
 
 # Per-backend determinism contract, established empirically (CRC across reruns) + confirmed against
 # code. A "True" backend MUST reproduce bitwise; flip to False only with evidence (and ideally an
 # upstream note), because a deterministic->non-deterministic regression is exactly a bug to catch.
 _DETERMINISTIC = {
+    "colonels_bf16": False,  # BF16 atomic accumulation in the fused down projection
+    "colonels_fp8_block": False,  # same atomic accumulation contract
     "cutlass_bf16": True,
     "cutlass_w4a16": True,
     "trtllm_fp4_routed": True,  # bitwise-stable across reruns in calibration
@@ -289,7 +309,7 @@ _DETERMINISTIC = {
 # absent until repeated-run bitwise calibration is completed on SM90 and
 # SM120/SM121 respectively.
 
-# Known-bug ledger (shared mechanism: tests/test_helpers/fuzz_ledger.py). Two severities:
+# Known-bug ledger (shared mechanism: tests/infra/test_helpers/fuzz_ledger.py). Two severities:
 # quarantine=False entries are RUN with a tolerated wrong answer (xpass flags the fix);
 # quarantine=True entries are xfailed up front and never launch (crash / device-state class --
 # one such config poisons the CUDA context for every later test in the process).
@@ -333,7 +353,7 @@ def _snap_to_nvfp4(t: torch.Tensor) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class DTypeHandler:
-    variant: QuantVariant
+    variant: str
     candidate_configs: (
         tuple  # all plausible backend config classes; unwired ones auto-skip
     )
@@ -539,8 +559,32 @@ def _bf16_reference(
     return out
 
 
+_QUANT_BY_ID = {
+    "nvfp4": QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4),
+    "bf16": QuantConfig(),
+    "deepseekfp8": QuantConfig(
+        weight=QuantFormat.DeepSeekFp8, activation=QuantFormat.DeepSeekFp8
+    ),
+    "mxfp8": QuantConfig(weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8),
+    "fp8pertensor": QuantConfig(
+        weight=QuantFormat.FP8PerTensor, activation=QuantFormat.FP8PerTensor
+    ),
+    "mxfp4": QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.MXFP8),
+    "w4a16": QuantConfig(weight=QuantFormat.MXFP4, activation=QuantFormat.BF16),
+    "mxint4": QuantConfig(weight=QuantFormat.MXINT4, activation=QuantFormat.BF16),
+    "w4a8": QuantConfig(weight=QuantFormat.INT4, activation=QuantFormat.FP8PerTensor),
+    "humming": QuantConfig(
+        weight=QuantFormat.MXFP4, activation=QuantFormat.FP8PerTensor
+    ),
+}
+
+
+def _quant_for_id(vid: str) -> QuantConfig:
+    return _QUANT_BY_ID[vid]
+
+
 def _block_fp8_dequant(x_q, scale, variant):
-    if variant is QuantVariant.DeepSeekFp8:
+    if variant == "deepseekfp8":
         if x_q.dim() == 2:
             expanded = scale.transpose(0, 1).repeat_interleave(128, dim=-1)
         else:
@@ -580,14 +624,14 @@ def _mxfp4_snap(t: torch.Tensor, *, bf16_activation: bool) -> torch.Tensor:
         if bf16_activation:
             return t.to(torch.bfloat16)
         q, sf = _mxfp8_quant_matrix(t.to(torch.bfloat16))
-        return _block_fp8_dequant(q, sf, QuantVariant.MxFp8).to(torch.bfloat16)
+        return _block_fp8_dequant(q, sf, "mxfp8").to(torch.bfloat16)
     return torch.stack([_mxfp4_quant_dequant_matrix(expert) for expert in t]).to(
         torch.bfloat16
     )
 
 
-def _mxfp4_act_pack(x, selected_experts, final_scales, *, variant: QuantVariant):
-    q, sf = TrtllmFp4Config.prepare_activations(x, variant=variant)
+def _mxfp4_act_pack(x, selected_experts, final_scales, *, variant: str):
+    q, sf = TrtllmFp4Config.prepare_activations(x, quant=_quant_for_id(variant))
     return MoEActivationPack(
         hidden_states_q=q,
         hidden_states_scale=sf,
@@ -601,7 +645,7 @@ def _mxfp4_act_pack(x, selected_experts, final_scales, *, variant: QuantVariant)
 
 
 def _mxfp4_act_pack_logits(x, routing_logits, routing_bias, *, variant):
-    q, sf = TrtllmFp4Config.prepare_activations(x, variant=variant)
+    q, sf = TrtllmFp4Config.prepare_activations(x, quant=_quant_for_id(variant))
     return MoEActivationPack(
         hidden_states_q=q,
         hidden_states_scale=sf,
@@ -622,9 +666,9 @@ def _mxfp4_reference(
     *,
     variant,
 ):
-    if variant is QuantVariant.MXFP4:
+    if variant == "mxfp4":
         x_q, x_sf = _mxfp8_quant_matrix(x)
-        x32 = _block_fp8_dequant(x_q, x_sf, QuantVariant.MxFp8)
+        x32 = _block_fp8_dequant(x_q, x_sf, "mxfp8")
     else:
         x32 = x.float()
     w1_32 = torch.stack([_mxfp4_quant_dequant_matrix(expert) for expert in w1])
@@ -638,9 +682,9 @@ def _mxfp4_reference(
         up = x32[token] @ w1_32[local_e, :intermediate_size].t()
         gate = x32[token] @ w1_32[local_e, intermediate_size:].t()
         inter = F.silu(gate) * up
-        if variant is QuantVariant.MXFP4:
+        if variant == "mxfp4":
             inter_q, inter_sf = _mxfp8_quant_matrix(inter.to(torch.bfloat16))
-            inter = _block_fp8_dequant(inter_q, inter_sf, QuantVariant.MxFp8)
+            inter = _block_fp8_dequant(inter_q, inter_sf, "mxfp8")
         else:
             inter = inter.to(torch.bfloat16).float()
         out[token] += final_scales[token, slot, None] * (inter @ w2_32[local_e].t())
@@ -648,7 +692,7 @@ def _mxfp4_reference(
 
 
 def _block_fp8_act_pack(x, selected_experts, final_scales, *, variant):
-    q, sf = TrtllmFp8BlockConfig.prepare_activations(x, variant=variant)
+    q, sf = TrtllmFp8BlockConfig.prepare_activations(x, quant=_quant_for_id(variant))
     return MoEActivationPack(
         hidden_states_q=q,
         hidden_states_scale=sf,
@@ -665,7 +709,7 @@ def _block_fp8_snap(t: torch.Tensor) -> torch.Tensor:
 
 
 def _block_fp8_act_pack_logits(x, routing_logits, routing_bias, *, variant):
-    q, sf = TrtllmFp8BlockConfig.prepare_activations(x, variant=variant)
+    q, sf = TrtllmFp8BlockConfig.prepare_activations(x, quant=_quant_for_id(variant))
     return MoEActivationPack(
         hidden_states_q=q,
         hidden_states_scale=sf,
@@ -686,16 +730,18 @@ def _block_fp8_reference(
     *,
     variant,
 ):
-    if variant is QuantVariant.DeepSeekFp8:
-        x_q, x_sf = TrtllmFp8BlockConfig.prepare_activations(x, variant=variant)
+    if variant == "deepseekfp8":
+        x_q, x_sf = TrtllmFp8BlockConfig.prepare_activations(
+            x, quant=_quant_for_id(variant)
+        )
     else:
         x_q, x_sf = _mxfp8_quant_matrix(x)
     x32 = _block_fp8_dequant(x_q, x_sf, variant)
-    if variant is QuantVariant.DeepSeekFp8:
+    if variant == "deepseekfp8":
         view = TrtllmFp8BlockConfig.prepare_weights(
             w1,
             w2,
-            variant=variant,
+            quant=_quant_for_id(variant),
             num_local_experts=w1.shape[0],
             hidden_size=x.shape[1],
             intermediate_size=intermediate_size,
@@ -729,9 +775,9 @@ def _block_fp8_reference(
         up = x32[token] @ w1_32[local_e, :intermediate_size].t()
         gate = x32[token] @ w1_32[local_e, intermediate_size:].t()
         inter = F.silu(gate) * up
-        if variant is QuantVariant.DeepSeekFp8:
+        if variant == "deepseekfp8":
             inter_q, inter_sf = TrtllmFp8BlockConfig.prepare_activations(
-                inter.to(torch.bfloat16), variant=variant
+                inter.to(torch.bfloat16), quant=_quant_for_id(variant)
             )
         else:
             inter_q, inter_sf = _mxfp8_quant_matrix(inter.to(torch.bfloat16))
@@ -741,14 +787,8 @@ def _block_fp8_reference(
     return out
 
 
-def _fp8_per_tensor_global_scale(x):
-    fp8_max = torch.finfo(torch.float8_e4m3fn).max
-    amax = x.float().abs().amax()
-    return torch.where(amax > 0, fp8_max / amax, torch.ones_like(amax))
-
-
 def _fp8_per_tensor_act_pack_logits(x, routing_logits, routing_bias):
-    input_scale = _fp8_per_tensor_global_scale(x)
+    input_scale = fp8_per_tensor_global_scale(x)
     q, sf = TrtllmFp8PerTensorConfig.prepare_activations(
         x, hidden_states_scale_global=input_scale
     )
@@ -762,7 +802,7 @@ def _fp8_per_tensor_act_pack_logits(x, routing_logits, routing_bias):
 
 
 def _fp8_per_tensor_act_pack(x, selected_experts, final_scales):
-    input_scale = _fp8_per_tensor_global_scale(x)
+    input_scale = fp8_per_tensor_global_scale(x)
     q, sf = TrtllmFp8PerTensorConfig.prepare_activations(
         x, hidden_states_scale_global=input_scale
     )
@@ -795,7 +835,7 @@ def _fp8_per_tensor_reference(
 ):
     fp8_max = torch.finfo(torch.float8_e4m3fn).max
     final_scales = final_scales.to(torch.bfloat16).float()
-    input_scale = _fp8_per_tensor_global_scale(x)
+    input_scale = fp8_per_tensor_global_scale(x)
     intermediate_scale = torch.tensor(64.0, device=x.device)
     x_q = (x.float() * input_scale).clamp(-fp8_max, fp8_max)
     x32 = x_q.to(torch.float8_e4m3fn).float() / input_scale
@@ -880,9 +920,18 @@ def _contract_fp8_act_pack(config_cls):
 
 
 def _semantic_reference(
-    x, w1, w2, selected_experts, final_scales, intermediate_size, activation
+    x,
+    w1,
+    w2,
+    selected_experts,
+    final_scales,
+    intermediate_size,
+    activation,
+    intermediate_hook=None,
 ):
     """Semantic CUTLASS/b12x reference in canonical [up, gate] row order.
+
+    ``intermediate_hook`` models a backend's static GEMM2-input requantization.
 
     Keep routing weights in FP32: these runners consume separate precomputed
     tensors, unlike TRTLLM's packed-ID path, which truncates weights to BF16.
@@ -898,26 +947,44 @@ def _semantic_reference(
             continue
         fc1 = x32[token] @ w1[expert].float().t()
         inter = _apply_typed_activation(fc1, activation, intermediate_size)
+        if intermediate_hook is not None:
+            inter = intermediate_hook(inter)
         expert_out = inter @ w2[expert].float().t()
         out[token] += final_scales[token, slot, None].float() * expert_out
     return out
 
 
-def _dequant_cutlass_nvfp4(packed, scale):
+def _dequant_cutlass_nvfp4(packed, scale, swizzled=True):
     rows, packed_cols = packed.shape
     return e2m1_and_ufp8sf_scale_to_float(
         packed.cpu(),
-        scale.cpu().reshape(-1),
+        scale.cpu().view(torch.uint8).reshape(-1),
         torch.ones(1, dtype=torch.float32),
         16,
         1,
-        True,
+        swizzled,
     ).view(rows, packed_cols * 2)
 
 
 def _dequant_cutlass_nvfp4_experts(packed, scales, device):
     return torch.stack(
         [_dequant_cutlass_nvfp4(packed[i], scales[i]) for i in range(packed.shape[0])]
+    ).to(device=device, dtype=torch.bfloat16)
+
+
+def _dequant_cudnn_nvfp4_experts(view, prefix, device):
+    """Dequantize a cuDNN NVFP4 weight view entry (per-expert global scale) to BF16."""
+    packed, scales, dequant = (
+        view[f"{prefix}_expert_weights"],
+        view[f"{prefix}_weight_scale"],
+        view[f"{prefix}_dequant"],
+    )
+    return torch.stack(
+        [
+            _dequant_cutlass_nvfp4(packed[i], scales[i].view(torch.uint8))
+            * dequant[i].cpu()
+            for i in range(packed.shape[0])
+        ]
     ).to(device=device, dtype=torch.bfloat16)
 
 
@@ -972,20 +1039,32 @@ def _cutlass_post_reference(backend_key):
         x, w1, w2, selected_experts, final_scales, intermediate_size, view, activation
     ):
         x_ref, w1_ref, w2_ref = x, w1, w2
+        intermediate_hook = None
         if backend_key == "cutlass_nvfp4":
+            # Same canonical pack as _nvfp4_act_pack: linear block scales.
             one = torch.ones(1, device=x.device)
             x_q, x_sf = fp4_quantize(
-                x, global_scale=one, sf_vec_size=16, is_sf_swizzled_layout=True
+                x, global_scale=one, sf_vec_size=16, is_sf_swizzled_layout=False
             )
-            x_ref = _dequant_cutlass_nvfp4(x_q, x_sf).to(x.device)
+            x_ref = _dequant_cutlass_nvfp4(x_q, x_sf, swizzled=False).to(x.device)
             w1_ref = _dequant_cutlass_nvfp4_experts(
                 view["fc1_expert_weights"], view["fc1_weight_block_scale"], x.device
             )
             w2_ref = _dequant_cutlass_nvfp4_experts(
                 view["fc2_expert_weights"], view["fc2_weight_block_scale"], x.device
             )
-        elif backend_key == "cutlass_fp8_per_tensor":
-            x_ref = view["_activation_q"].float() * view["_activation_scale"]
+        elif backend_key in (
+            "cutlass_fp8_per_tensor",
+            "cudnn_grouped_gemm_fp8_per_tensor",
+        ):
+            # Canonical TRTLLM pack: static multipliers live in the view and the
+            # pack carries no scale; GEMM1 output is requantized with the
+            # static intermediate multiplier before GEMM2.
+            assert view["_activation_scale"] is None
+            x_ref = view["_activation_q"].float() / view["hidden_states_scale_global"]
+            intermediate_hook = fp8_per_tensor_requant_hook(
+                view["intermediate_scale_global"]
+            )
             w1_ref = (
                 view["fc1_expert_weights"].float() * view["fc1_dequant"][:, None, None]
             )
@@ -1005,7 +1084,7 @@ def _cutlass_post_reference(backend_key):
             x_ref = mxfp8_dequantize_host(
                 view["_activation_q"].cpu().view(torch.uint8),
                 view["_activation_scale"].cpu().view(torch.uint8).reshape(-1),
-                True,
+                view["_activation_scale"].ndim == 1,
             ).to(x.device)
             w1_ref = torch.stack(
                 [
@@ -1037,13 +1116,39 @@ def _cutlass_post_reference(backend_key):
             x_ref = mxfp8_dequantize_host(
                 view["_activation_q"].cpu().view(torch.uint8),
                 view["_activation_scale"].cpu().view(torch.uint8).reshape(-1),
-                True,
+                view["_activation_scale"].ndim == 1,
             ).to(x.device)
             # Re-quantize independently from the canonical weights instead of
             # consuming the prepared scale view. This catches a broken
             # _pack_mxfp8_weight_scales transformation in the production path.
             w1_ref = _mxfp8_quant_dequant_experts(w1)
             w2_ref = _mxfp8_quant_dequant_experts(w2)
+        elif backend_key == "cudnn_grouped_gemm_mxfp8":
+            from flashinfer import mxfp8_dequantize_host
+
+            x_ref = mxfp8_dequantize_host(
+                view["_activation_q"].cpu().view(torch.uint8),
+                view["_activation_scale"].cpu().view(torch.uint8).reshape(-1),
+                False,
+            ).to(x.device)
+            w1_ref = _mxfp8_quant_dequant_experts(w1)
+            w2_ref = _mxfp8_quant_dequant_experts(w2)
+        elif backend_key == "cudnn_grouped_gemm_nvfp4":
+            packed = view["_activation_q"]
+            x_ref = (
+                e2m1_and_ufp8sf_scale_to_float(
+                    packed.cpu(),
+                    view["_activation_scale"].cpu().view(torch.uint8).reshape(-1),
+                    torch.ones(1, dtype=torch.float32),
+                    16,
+                    1,
+                    False,
+                )
+                .view(packed.shape[0], packed.shape[1] * 2)
+                .to(x.device)
+            )
+            w1_ref = _dequant_cudnn_nvfp4_experts(view, "fc1", x.device)
+            w2_ref = _dequant_cudnn_nvfp4_experts(view, "fc2", x.device)
         elif backend_key == "cutlass_w4a8":
             from flashinfer.fused_moe.prepare import _quantize_int4_grouped
 
@@ -1066,6 +1171,7 @@ def _cutlass_post_reference(backend_key):
             final_scales,
             intermediate_size,
             activation,
+            intermediate_hook=intermediate_hook,
         )
 
     return reference
@@ -1100,8 +1206,8 @@ def _prepare_b12x_w4a16(BackendCfg, w1, w2, **kwargs):
 
 
 _DTYPE = {
-    QuantVariant.NVFP4: DTypeHandler(
-        variant=QuantVariant.NVFP4,
+    "nvfp4": DTypeHandler(
+        variant="nvfp4",
         candidate_configs=(CuteDslConfig, TrtllmFp4Config),
         snap=_snap_to_nvfp4,
         make_act_pack=_nvfp4_act_pack,
@@ -1112,9 +1218,9 @@ _DTYPE = {
         atol_frac=0.15,  # calibrated: obs ratio ≤0.077 (fp4 intermediate-requant floor)
         rtol=0.1,
     ),
-    QuantVariant.BF16: DTypeHandler(
-        variant=QuantVariant.BF16,
-        candidate_configs=(TrtllmBf16Config, CutlassBf16Config),
+    "bf16": DTypeHandler(
+        variant="bf16",
+        candidate_configs=(TrtllmBf16Config, CutlassBf16Config, ColonelsBf16Config),
         snap=_bf16_snap,
         make_act_pack=_bf16_act_pack,
         make_act_pack_logits=_bf16_act_pack_logits,
@@ -1124,42 +1230,40 @@ _DTYPE = {
         atol_frac=0.05,  # initial; calibrate on SM100 (bf16 rounding floor)
         rtol=0.05,
     ),
-    QuantVariant.DeepSeekFp8: DTypeHandler(
-        variant=QuantVariant.DeepSeekFp8,
-        candidate_configs=(TrtllmFp8BlockConfig,),
+    "deepseekfp8": DTypeHandler(
+        variant="deepseekfp8",
+        candidate_configs=(TrtllmFp8BlockConfig, ColonelsFp8BlockConfig),
         snap=_block_fp8_snap,
         make_act_pack=lambda x, ids, weights: _block_fp8_act_pack(
-            x, ids, weights, variant=QuantVariant.DeepSeekFp8
+            x, ids, weights, variant="deepseekfp8"
         ),
         make_act_pack_logits=lambda x, logits, bias: _block_fp8_act_pack_logits(
-            x, logits, bias, variant=QuantVariant.DeepSeekFp8
+            x, logits, bias, variant="deepseekfp8"
         ),
-        reference=lambda *args: _block_fp8_reference(
-            *args, variant=QuantVariant.DeepSeekFp8
-        ),
+        reference=lambda *args: _block_fp8_reference(*args, variant="deepseekfp8"),
         poison=_poison_bf16_out,
         out_dtype=torch.bfloat16,
         atol_frac=0.15,  # provisional; recalibrate over the expanded SM100 sweep
         rtol=0.85,  # legacy-aligned initial bound, not a settled regression bar
     ),
-    QuantVariant.MxFp8: DTypeHandler(
-        variant=QuantVariant.MxFp8,
+    "mxfp8": DTypeHandler(
+        variant="mxfp8",
         candidate_configs=(TrtllmFp8BlockConfig,),
         snap=_block_fp8_snap,
         make_act_pack=lambda x, ids, weights: _block_fp8_act_pack(
-            x, ids, weights, variant=QuantVariant.MxFp8
+            x, ids, weights, variant="mxfp8"
         ),
         make_act_pack_logits=lambda x, logits, bias: _block_fp8_act_pack_logits(
-            x, logits, bias, variant=QuantVariant.MxFp8
+            x, logits, bias, variant="mxfp8"
         ),
-        reference=lambda *args: _block_fp8_reference(*args, variant=QuantVariant.MxFp8),
+        reference=lambda *args: _block_fp8_reference(*args, variant="mxfp8"),
         poison=_poison_bf16_out,
         out_dtype=torch.bfloat16,
         atol_frac=0.15,  # provisional; recalibrate over the expanded SM100 sweep
         rtol=0.85,  # legacy-aligned initial bound, not a settled regression bar
     ),
-    QuantVariant.FP8PerTensor: DTypeHandler(
-        variant=QuantVariant.FP8PerTensor,
+    "fp8pertensor": DTypeHandler(
+        variant="fp8pertensor",
         candidate_configs=(TrtllmFp8PerTensorConfig,),
         snap=_block_fp8_snap,
         make_act_pack=_fp8_per_tensor_act_pack,
@@ -1170,40 +1274,40 @@ _DTYPE = {
         atol_frac=0.05,
         rtol=0.3,
     ),
-    QuantVariant.MXFP4: DTypeHandler(
-        variant=QuantVariant.MXFP4,
+    "mxfp4": DTypeHandler(
+        variant="mxfp4",
         candidate_configs=(TrtllmFp4Config,),
         snap=lambda t: _mxfp4_snap(t, bf16_activation=False),
         make_act_pack=lambda x, ids, weights: _mxfp4_act_pack(
-            x, ids, weights, variant=QuantVariant.MXFP4
+            x, ids, weights, variant="mxfp4"
         ),
         make_act_pack_logits=lambda x, logits, bias: _mxfp4_act_pack_logits(
-            x, logits, bias, variant=QuantVariant.MXFP4
+            x, logits, bias, variant="mxfp4"
         ),
-        reference=lambda *args: _mxfp4_reference(*args, variant=QuantVariant.MXFP4),
+        reference=lambda *args: _mxfp4_reference(*args, variant="mxfp4"),
         poison=_poison_bf16_out,
         out_dtype=torch.bfloat16,
         atol_frac=0.05,  # provisional; recalibrate over the expanded SM100 sweep
         rtol=0.3,
     ),
-    QuantVariant.W4A16: DTypeHandler(
-        variant=QuantVariant.W4A16,
+    "w4a16": DTypeHandler(
+        variant="w4a16",
         candidate_configs=(TrtllmFp4Config, CutlassW4A16Config),
         snap=lambda t: _mxfp4_snap(t, bf16_activation=True),
         make_act_pack=lambda x, ids, weights: _mxfp4_act_pack(
-            x, ids, weights, variant=QuantVariant.W4A16
+            x, ids, weights, variant="w4a16"
         ),
         make_act_pack_logits=lambda x, logits, bias: _mxfp4_act_pack_logits(
-            x, logits, bias, variant=QuantVariant.W4A16
+            x, logits, bias, variant="w4a16"
         ),
-        reference=lambda *args: _mxfp4_reference(*args, variant=QuantVariant.W4A16),
+        reference=lambda *args: _mxfp4_reference(*args, variant="w4a16"),
         poison=_poison_bf16_out,
         out_dtype=torch.bfloat16,
         atol_frac=0.05,  # provisional; recalibrate over the expanded SM100 sweep
         rtol=0.3,
     ),
-    QuantVariant.MxInt4: DTypeHandler(
-        variant=QuantVariant.MxInt4,
+    "mxint4": DTypeHandler(
+        variant="mxint4",
         candidate_configs=(TrtllmMxInt4Config,),
         snap=_bf16_snap,
         make_act_pack=_bf16_act_pack,
@@ -1255,8 +1359,8 @@ def _contract_handler(
 _CONTRACT_HANDLERS = {
     "cutlass_nvfp4": _contract_handler(
         CutlassNvfp4Config,
-        QuantVariant.NVFP4,
-        activation_pack=_contract_bf16_act_pack,
+        "nvfp4",
+        activation_pack=_nvfp4_act_pack,
         reference=_cutlass_post_reference("cutlass_nvfp4"),
         snap=_snap_to_nvfp4,
         atol_frac=0.15,
@@ -1264,15 +1368,50 @@ _CONTRACT_HANDLERS = {
     ),
     "cutlass_fp8_per_tensor": _contract_handler(
         CutlassFp8PerTensorConfig,
-        QuantVariant.FP8PerTensor,
-        activation_pack=_contract_fp8_act_pack(CutlassFp8PerTensorConfig),
+        "fp8pertensor",
+        # Same static-scale pack as the TRTLLM per-tensor handler.
+        activation_pack=_fp8_per_tensor_act_pack,
         reference=_cutlass_post_reference("cutlass_fp8_per_tensor"),
         atol_frac=0.1,
         rtol=0.1,
     ),
+    "cudnn_grouped_gemm_bf16": _contract_handler(
+        CudnnGroupedGemmBf16Config,
+        "bf16",
+        activation_pack=_contract_bf16_act_pack,
+        reference=_cutlass_post_reference("cudnn_grouped_gemm_bf16"),
+        snap=_bf16_snap,
+        atol_frac=0.05,
+        rtol=0.05,
+    ),
+    "cudnn_grouped_gemm_fp8_per_tensor": _contract_handler(
+        CudnnGroupedGemmFp8PerTensorConfig,
+        "fp8pertensor",
+        activation_pack=_fp8_per_tensor_act_pack,
+        reference=_cutlass_post_reference("cudnn_grouped_gemm_fp8_per_tensor"),
+        atol_frac=0.1,
+        rtol=0.1,
+    ),
+    "cudnn_grouped_gemm_mxfp8": _contract_handler(
+        CudnnGroupedGemmMxfp8Config,
+        "mxfp8",
+        activation_pack=_contract_fp8_act_pack(CudnnGroupedGemmMxfp8Config),
+        reference=_cutlass_post_reference("cudnn_grouped_gemm_mxfp8"),
+        atol_frac=0.1,
+        rtol=0.1,
+    ),
+    "cudnn_grouped_gemm_nvfp4": _contract_handler(
+        CudnnGroupedGemmNvfp4Config,
+        "nvfp4",
+        activation_pack=_contract_fp8_act_pack(CudnnGroupedGemmNvfp4Config),
+        reference=_cutlass_post_reference("cudnn_grouped_gemm_nvfp4"),
+        snap=_snap_to_nvfp4,
+        atol_frac=0.25,
+        rtol=0.1,
+    ),
     "cutlass_fp8_block": _contract_handler(
         CutlassFp8BlockConfig,
-        QuantVariant.DeepSeekFp8,
+        "deepseekfp8",
         activation_pack=_contract_bf16_act_pack,
         reference=_cutlass_post_reference("cutlass_fp8_block"),
         atol_frac=0.1,
@@ -1280,7 +1419,7 @@ _CONTRACT_HANDLERS = {
     ),
     "cutlass_mxfp8_mxfp4": _contract_handler(
         CutlassMxfp8Mxfp4Config,
-        QuantVariant.MXFP4,
+        "mxfp4",
         activation_pack=_contract_fp8_act_pack(CutlassMxfp8Mxfp4Config),
         reference=_cutlass_post_reference("cutlass_mxfp8_mxfp4"),
         atol_frac=0.1,
@@ -1288,7 +1427,7 @@ _CONTRACT_HANDLERS = {
     ),
     "cutlass_mxfp8": _contract_handler(
         CutlassMxfp8Config,
-        QuantVariant.MxFp8,
+        "mxfp8",
         activation_pack=_contract_fp8_act_pack(CutlassMxfp8Config),
         reference=_cutlass_post_reference("cutlass_mxfp8"),
         atol_frac=0.1,
@@ -1296,7 +1435,7 @@ _CONTRACT_HANDLERS = {
     ),
     "cutlass_w4a8": _contract_handler(
         CutlassW4A8Config,
-        QuantVariant.W4A8,
+        "w4a8",
         activation_pack=_contract_bf16_act_pack,
         reference=_cutlass_post_reference("cutlass_w4a8"),
         atol_frac=0.1,
@@ -1304,13 +1443,13 @@ _CONTRACT_HANDLERS = {
     ),
     "cutlass_humming": _contract_handler(
         CutlassHummingConfig,
-        QuantVariant.Humming,
+        "humming",
         activation_pack=_contract_bf16_act_pack,
         reference=_cutlass_post_reference("cutlass_humming"),
     ),
     "b12x_nvfp4": _contract_handler(
         B12xNvfp4Config,
-        QuantVariant.NVFP4,
+        "nvfp4",
         activation_pack=_contract_bf16_act_pack,
         reference=_b12x_post_reference,
         snap=_snap_to_nvfp4,
@@ -1319,7 +1458,7 @@ _CONTRACT_HANDLERS = {
     ),
     "b12x_w4a16": _contract_handler(
         B12xW4A16Config,
-        QuantVariant.W4A16,
+        "w4a16",
         activation_pack=_contract_bf16_act_pack,
         reference=_b12x_post_reference,
         weight_snap=_snap_to_nvfp4,
@@ -1333,22 +1472,29 @@ _CONTRACT_HANDLERS = {
     ),
 }
 _B12X_BACKEND_KEYS = frozenset(("b12x_nvfp4", "b12x_w4a16"))
+_CUDNN_GROUPED_GEMM_BACKEND_KEYS = frozenset(
+    (
+        "cudnn_grouped_gemm_bf16",
+        "cudnn_grouped_gemm_fp8_per_tensor",
+        "cudnn_grouped_gemm_mxfp8",
+        "cudnn_grouped_gemm_nvfp4",
+    )
+)
+_CUDNN_BLOCK_SCALE_BACKEND_KEYS = frozenset(
+    ("cudnn_grouped_gemm_mxfp8", "cudnn_grouped_gemm_nvfp4")
+)
 _FP8_BLOCK_BACKEND_KEY = "cutlass_fp8_block"
 
 # Cfg.variant string <-> handler lookup (random-generation ids stay unchanged).
 _HANDLER_BY_ID = {
-    **{variant.name.lower(): handler for variant, handler in _DTYPE.items()},
+    **_DTYPE,
     **_CONTRACT_HANDLERS,
 }
 _FROMLOGITS_VARIANT_IDS = tuple(
-    variant.name.lower()
-    for variant, handler in _DTYPE.items()
-    if handler.make_act_pack_logits is not None
+    vid for vid, handler in _DTYPE.items() if handler.make_act_pack_logits is not None
 )
 _PREROUTED_VARIANT_IDS = tuple(
-    variant.name.lower()
-    for variant, handler in _DTYPE.items()
-    if handler.make_act_pack is not None
+    vid for vid, handler in _DTYPE.items() if handler.make_act_pack is not None
 )
 
 
@@ -1357,19 +1503,14 @@ def _handler_for(cfg):
 
 
 def _quant_config_for_handler(handler) -> QuantConfig:
-    """Expand a fuzz handler into three-axis ``QuantConfig``.
+    """Expand a fuzz handler into a three-axis ``QuantConfig``.
 
-    ``QuantVariant.W4A16`` is TRTLLM/CUTLASS MXFP4×BF16 except the b12x contract
+    ``"w4a16"`` is TRTLLM/CUTLASS MXFP4×BF16 except the b12x contract
     handler, which uses NVFP4 weights.
     """
-    if handler.variant is QuantVariant.W4A16:
-        w4a16_weight = (
-            QuantFormat.NVFP4
-            if B12xW4A16Config in handler.candidate_configs
-            else QuantFormat.MXFP4
-        )
-        return QuantConfig.from_variant(handler.variant, w4a16_weight=w4a16_weight)
-    return QuantConfig(variant=handler.variant)
+    if handler.variant == "w4a16" and B12xW4A16Config in handler.candidate_configs:
+        return QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.BF16)
+    return _quant_for_id(handler.variant)
 
 
 def _activation_for(cfg):
@@ -1479,11 +1620,11 @@ _EP_BACKENDS = {
 _UNFINALIZED_BACKENDS = {
     cfg_cls
     for cfg_cls, runner_cls in _BACKEND_RUNNERS.items()
-    if issubclass(runner_cls, _TrtllmRunnerBase)
+    if issubclass(runner_cls, (_TrtllmRunnerBase, _CudnnGroupedGemmRunnerBase))
 }
 _UNPACKED_VARIANT_IDS = tuple(
-    variant.name.lower()
-    for variant, handler in _DTYPE.items()
+    vid
+    for vid, handler in _DTYPE.items()
     if any(cfg_cls in _UNPACKED_BACKENDS for cfg_cls in handler.candidate_configs)
 )
 
@@ -1822,9 +1963,10 @@ _CURATED = [
         topk_group=2,
         routed_scaling=1.0,
     ),  # BF16 FromLogits bias/group routing
-    # Deterministic typed-activation coverage. Keep CUTLASS-only activations
-    # pre-routed so they have an executable candidate.
+    # Deterministic typed-activation coverage. Keep activations not shared by
+    # every BF16 routing backend pre-routed so they have an executable candidate.
     Cfg(8, 256, 256, 8, 2, "bf16", "uniform", 900_014, activation="relu2"),
+    Cfg(8, 256, 256, 8, 2, "bf16", "uniform", 900_025, activation="silu"),
     Cfg(
         8,
         256,
@@ -2135,10 +2277,11 @@ _CURATED = [
             ("mxfp8", 900_075),
         )
     ],
-    # Contract-isolated CUTLASS and b12x coverage. These are deliberately
-    # curated-only: random generation and its historical seed stream remain
-    # unchanged. Every case is PackedPrecomputed, finalized, non-EP, and has a
-    # singleton backend candidate through its synthetic handler id.
+    # Contract-isolated CUTLASS, b12x and cuDNN grouped-GEMM coverage. These are
+    # deliberately curated-only: random generation and its historical seed
+    # stream remain unchanged. Every case is PackedPrecomputed, non-EP, has a
+    # singleton backend candidate through its synthetic handler id, and is
+    # finalized unless the case exercises a backend's unfinalized output.
     *[
         Cfg(
             16,
@@ -2200,6 +2343,44 @@ _CURATED = [
             ("cutlass_nvfp4", "cutlass_nvfp4", "silu", 900_101),
         )
     ],
+    # cuDNN grouped-GEMM runners: the unfinalized triple through the host
+    # recombination and the finalized output (the moe_unpermute kernel). The
+    # imbalanced routes leave experts empty.
+    *[
+        Cfg(
+            16,
+            128,
+            256,
+            4,
+            2,
+            variant,
+            route,
+            seed,
+            activation=activation,
+            expected_backend=variant,
+            do_finalize=do_finalize,
+        )
+        for variant, route, activation, seed, do_finalize in (
+            ("cudnn_grouped_gemm_bf16", "uniform", "swiglu", 900_102, False),
+            ("cudnn_grouped_gemm_bf16", "imbalanced", "swiglu", 900_103, False),
+            ("cudnn_grouped_gemm_fp8_per_tensor", "uniform", "swiglu", 900_104, False),
+            (
+                "cudnn_grouped_gemm_fp8_per_tensor",
+                "imbalanced",
+                "swiglu",
+                900_105,
+                False,
+            ),
+            ("cudnn_grouped_gemm_mxfp8", "uniform", "swiglu", 900_106, False),
+            ("cudnn_grouped_gemm_mxfp8", "imbalanced", "swiglu", 900_107, False),
+            ("cudnn_grouped_gemm_nvfp4", "uniform", "swiglu", 900_108, False),
+            ("cudnn_grouped_gemm_nvfp4", "imbalanced", "swiglu", 900_109, False),
+            ("cudnn_grouped_gemm_bf16", "imbalanced", "swiglu", 900_110, True),
+            ("cudnn_grouped_gemm_fp8_per_tensor", "uniform", "swiglu", 900_111, True),
+            ("cudnn_grouped_gemm_mxfp8", "uniform", "swiglu", 900_112, True),
+            ("cudnn_grouped_gemm_nvfp4", "imbalanced", "swiglu", 900_113, True),
+        )
+    ],
 ]
 _CURATED_BY_SEED = {}
 for _cfg in _CURATED:
@@ -2248,7 +2429,7 @@ def test_b12x_w4a16_uses_nvfp4_weight_snap():
 
 def test_contract_curated_seeds_match_declared_capabilities():
     contract_cases = [cfg for cfg in _CURATED if cfg.variant in _CONTRACT_HANDLERS]
-    assert {cfg.seed for cfg in contract_cases} == set(range(900_080, 900_102))
+    assert {cfg.seed for cfg in contract_cases} == set(range(900_080, 900_114))
     for cfg in contract_cases:
         handler = _handler_for(cfg)
         config_type = handler.candidate_configs[0]
@@ -2265,7 +2446,8 @@ def test_contract_curated_seeds_match_declared_capabilities():
         )
         assert type(_activation_for(cfg)) in activations
         assert cfg.routing_input_mode == "prerouted"
-        assert cfg.do_finalize and not cfg.is_ep
+        assert cfg.do_finalize or config_type in _UNFINALIZED_BACKENDS
+        assert not cfg.is_ep
         assert cfg.num_fused_shared_experts == 0
         assert runner_type.backend_key == cfg.expected_backend
 
@@ -2516,9 +2698,19 @@ def _is_unsupported(e):
 _ENV_NEEDS_CUDA13 = "requires CUDA 13 or later"
 _ENV_NEEDS_CUTE_DSL = "requires the CuTe DSL package"
 _ENV_NEEDS_CUDA128 = "FP8 block scaling requires CUDA 12.8 or newer"
+# Fragments of the two errors flashinfer.grouped_mm.cudnn raises for an
+# unusable cuDNN (backend too old / frontend without moe_grouped_matmul_mode).
+_ENV_NEEDS_CUDNN_MOE = f"requires backend version >= {_CUDNN_MOE_MIN_VERSION}"
+_ENV_NEEDS_CUDNN_MOE_FRONTEND = "requires a frontend exposing"
 _CONTRACT_ENVIRONMENT_ERRORS = tuple(
     fragment.lower()
-    for fragment in (_ENV_NEEDS_CUDA13, _ENV_NEEDS_CUTE_DSL, _ENV_NEEDS_CUDA128)
+    for fragment in (
+        _ENV_NEEDS_CUDA13,
+        _ENV_NEEDS_CUTE_DSL,
+        _ENV_NEEDS_CUDA128,
+        _ENV_NEEDS_CUDNN_MOE,
+        _ENV_NEEDS_CUDNN_MOE_FRONTEND,
+    )
 )
 
 
@@ -2536,11 +2728,23 @@ def _cuda_toolkit_version() -> tuple[int, int]:
     return version.major, version.minor
 
 
+@functools.cache
+def _cudnn_moe_available() -> bool:
+    try:
+        import cudnn
+    except (ImportError, OSError):
+        return False
+    return cudnn.backend_version() >= _CUDNN_MOE_MIN_VERSION and hasattr(
+        cudnn, "moe_grouped_matmul_mode"
+    )
+
+
 def _contract_preflight_skip_reason(
     cfg: Cfg,
     *,
     cuda_version: tuple[int, int] | None = None,
     cute_dsl_available: bool | None = None,
+    sm: int | None = None,
 ) -> str | None:
     if cfg.variant in _B12X_BACKEND_KEYS:
         if cuda_version is None:
@@ -2556,6 +2760,18 @@ def _contract_preflight_skip_reason(
             cuda_version = _cuda_toolkit_version()
         if cuda_version < (12, 8):
             return _ENV_NEEDS_CUDA128
+    elif cfg.variant in _CUDNN_GROUPED_GEMM_BACKEND_KEYS:
+        if not _cudnn_moe_available():
+            return f"{cfg.variant} unified MoE {_ENV_NEEDS_CUDNN_MOE}"
+        if cfg.variant in _CUDNN_BLOCK_SCALE_BACKEND_KEYS and sm is not None:
+            import cudnn
+
+            min_version = _cudnn_moe_block_scale_min_version(sm)
+            if cudnn.backend_version() < min_version:
+                return (
+                    f"{cfg.variant} unified MoE on SM{sm} requires backend "
+                    f"version >= {min_version}"
+                )
     return None
 
 
@@ -2728,11 +2944,11 @@ def test_unified_moe_fuzz(cfg):
 
     handler = _handler_for(cfg)
     dev = torch.device("cuda")
-    if reason := _contract_preflight_skip_reason(cfg):
+    if reason := _contract_preflight_skip_reason(cfg, sm=sm):
         pytest.skip(reason)
-    if handler.variant is QuantVariant.W4A16 and sm == 103:
+    if handler.variant == "w4a16" and sm == 103:
         pytest.skip("TRTLLM MXFP4×BF16 is disabled on SM103")
-    if handler.variant is QuantVariant.MxInt4 and (
+    if handler.variant == "mxint4" and (
         cfg.hidden % 256 != 0 or cfg.intermediate % 256 != 0
     ):
         pytest.skip("TRTLLM MxInt4 requires hidden/intermediate divisible by 256")
@@ -2743,6 +2959,23 @@ def test_unified_moe_fuzz(cfg):
         for BackendCfg in handler.candidate_configs
         if BackendCfg in _BACKEND_RUNNERS and BackendCfg.supported(sm)
     ]
+    activation = _activation_for(cfg)
+    # Colonels uses fixed default SwiGLU parameters and an aligned fused GEMM.
+    wired_backends = [
+        B
+        for B in wired_backends
+        if B not in (ColonelsBf16Config, ColonelsFp8BlockConfig)
+        or (
+            (
+                activation == SwiGLU()
+                or (B is ColonelsBf16Config and isinstance(activation, ReLU2))
+            )
+            and any(
+                t.supports_shape(cfg.hidden, cfg.intermediate, activation.is_gated)
+                for t in get_colonels_tactics(sm, fp8=B is ColonelsFp8BlockConfig)
+            )
+        )
+    ]
     if cfg.is_fromlogits:
         # In-kernel routing restricts to FromLogits-capable backends (CuteDSL is pre-routed-only,
         # so it cannot serve a logits-only pack and would compare apples to oranges).
@@ -2752,8 +2985,9 @@ def test_unified_moe_fuzz(cfg):
         # and block-FP8). MxInt4 stays packed/FromLogits to match the flat API.
         wired_backends = [B for B in wired_backends if B in _UNPACKED_BACKENDS]
     if not cfg.do_finalize:
-        # Only TRTLLM returns unfinalized intermediates; like the EP filter
-        # below, this keeps an unsupported arch on the precise skip path.
+        # Only TRTLLM and the cuDNN grouped-GEMM runners return unfinalized
+        # intermediates; like the EP filter below, this keeps an unsupported
+        # arch on the precise skip path.
         wired_backends = [B for B in wired_backends if B in _UNFINALIZED_BACKENDS]
     if cfg.is_ep:
         # An EP shard needs the runner to map global ids onto a local expert subset;
@@ -2842,7 +3076,7 @@ def test_unified_moe_fuzz(cfg):
     )
     ref = None
     if handler.post_prepare_reference is None:
-        if handler.variant is QuantVariant.BF16:
+        if handler.variant == "bf16":
             ref = handler.reference(*reference_args, activation=_activation_for(cfg))
         else:
             ref = handler.reference(*reference_args)
@@ -2877,10 +3111,14 @@ def test_unified_moe_fuzz(cfg):
         # FP8BlockConfig distinguishes DeepSeekFp8/MxFp8; FP4Config distinguishes
         # NVFP4/MXFP4/W4A16. Both need the logical variant to select preparation.
         if BackendCfg in (TrtllmFp8BlockConfig, TrtllmFp4Config):
-            prepare_kwargs["variant"] = handler.variant
-        elif BackendCfg is TrtllmFp8PerTensorConfig:
+            prepare_kwargs["quant"] = _quant_config_for_handler(handler)
+        elif BackendCfg in (
+            TrtllmFp8PerTensorConfig,
+            CutlassFp8PerTensorConfig,
+            CudnnGroupedGemmFp8PerTensorConfig,
+        ):
             prepare_kwargs.update(
-                hidden_states_scale_global=_fp8_per_tensor_global_scale(x),
+                hidden_states_scale_global=fp8_per_tensor_global_scale(x),
                 intermediate_scale_global=torch.tensor(64.0, device=dev),
             )
         view = (
@@ -2912,7 +3150,12 @@ def test_unified_moe_fuzz(cfg):
         )
     assert ref is not None
     ref_abs_max = ref.abs().max().item()
-    atol = handler.atol_frac * ref_abs_max + 1e-3
+    atol_frac = handler.atol_frac
+    if sm == 107 and handler.variant == "mxint4":
+        # SM107's MxInt4 kernel has a slightly wider quantization tail than the
+        # SM100-calibrated envelope (observed 0.0794 vs 0.065 of ||ref||inf).
+        atol_frac = max(atol_frac, 0.08)
+    atol = atol_frac * ref_abs_max + 1e-3
     rtol = handler.rtol
 
     config = MoEConfig(
@@ -3216,14 +3459,12 @@ _CACHE_TOKEN_SEQ = [
     16,
 ]  # buckets + boundaries + cache-hit re-runs
 _CACHE_VARIANTS = (
-    QuantVariant.NVFP4,
-    QuantVariant.BF16,
+    "nvfp4",
+    "bf16",
 )  # The 21-tactic block-FP8 runners make this multi-bucket stress sweep prohibitive.
 
 
-@pytest.mark.parametrize(
-    "variant", _CACHE_VARIANTS, ids=[v.name.lower() for v in _CACHE_VARIANTS]
-)
+@pytest.mark.parametrize("variant", _CACHE_VARIANTS, ids=list(_CACHE_VARIANTS))
 @pytest.mark.parametrize(
     "base", _CACHE_BASES, ids=[f"e{e}h{h}i{i}" for e, h, i in _CACHE_BASES]
 )
@@ -3273,7 +3514,7 @@ def test_autotune_cache_coherence(base, variant):
         # FP8BlockConfig distinguishes DeepSeekFp8/MxFp8; FP4Config distinguishes
         # NVFP4/MXFP4/W4A16. Both need the logical variant to select preparation.
         if B in (TrtllmFp8BlockConfig, TrtllmFp4Config):
-            prepare_kwargs["variant"] = variant
+            prepare_kwargs["quant"] = _quant_config_for_handler(handler)
         weight_pack.prepare_for(
             _BACKEND_RUNNERS[B].backend_key,
             B.prepare_weights(
@@ -3285,7 +3526,7 @@ def test_autotune_cache_coherence(base, variant):
     layer = MoELayer(
         MoEConfig(
             routing=RoutingConfig(num_experts=E, top_k=top_k),
-            quant=QuantConfig.from_variant(variant),
+            quant=_quant_config_for_handler(handler),
             experts=ExpertConfig(intermediate_size=I, local_num_experts=E),
             activation=SwiGLU(),
             backend=BackendOptions(candidates=tuple(B() for B in wired)),

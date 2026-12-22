@@ -30,12 +30,42 @@ from .trace.templates.sampling import (
 )
 from .utils import (
     _get_cache_buf,
+    _get_stream_cache_buf,
     check_shape_dtype_device,
     get_compute_capability,
     get_shared_bytes_per_block_optin,
     register_custom_op,
     register_fake_op,
 )
+
+# RadixRowState's global histograms and inter-CTA counters require 1 MiB.
+_ROW_STATES_NBYTES = 1024 * 1024
+
+
+def _get_row_states_buffer(
+    name: str, device: torch.device, num_bytes: int = _ROW_STATES_NBYTES
+) -> torch.Tensor:
+    """Return zeroed ``row_states`` scratch for one multi-CTA radix top-k launch.
+
+    The multi-CTA radix kernels (``RadixTopKKernel_Unified`` and the mask-logits
+    and renorm-probs kernels in ``include/flashinfer/topk.cuh``, and the CuTe-DSL
+    varlen kernel in ``topk_varlen/kernels/radix_topk.py``) need zeroed
+    histograms and arrival counters when they start. Their last CTA zeroes those
+    again before it exits, every other field is re-initialised per row before
+    use, and the single-CTA regime never touches the buffer. A buffer zeroed
+    once therefore stays valid for every later launch that is ordered after the
+    previous one; only launches that may overlap need separate buffers
+    (flashinfer-ai/flashinfer#3618).
+
+    Outside CUDA graph capture, launches on one stream are ordered, so this
+    returns the current stream's cached buffer, zeroed when it was allocated.
+    Under capture the replay stream is unknown and two graphs may replay
+    concurrently, so each captured call gets its own allocation from the graph's
+    private pool, whose captured memset re-zeroes it on every replay.
+    """
+    if torch.cuda.is_current_stream_capturing():
+        return torch.zeros(num_bytes, dtype=torch.uint8, device=device)
+    return _get_stream_cache_buf(name, num_bytes, device, zero_init=True)
 
 
 class TopKTieBreak(IntEnum):
@@ -508,6 +538,12 @@ def can_implement_filtered_topk() -> bool:
     return get_topk_module().can_implement_filtered_topk()
 
 
+@functools.cache
+def _can_implement_filtered_topk(device: torch.device) -> bool:
+    with torch.cuda.device(device):
+        return can_implement_filtered_topk()
+
+
 def roundup_kbyte(x):
     return (x + 1023) // 1024 * 1024
 
@@ -646,6 +682,56 @@ def can_use_clusters_topk(algo, device, deterministic, tie_break, dsa_graph_safe
     return (algo is None or algo == "clusters") and not deterministic and cap[0] == 10
 
 
+# The SM90 sampled-threshold kernel serves only k == 512; below this many rows
+# the native radix backend's per-row launch latency is lower (H200, 32k-long rows).
+_SAMPLED_TOPK_K = 512
+_SAMPLED_TOPK_MIN_ROWS = 16
+
+
+def _check_ragged_row_args(num_rows, device, offsets, lengths, row_starts):
+    """The per-row tensors of ``top_k_ragged_transform``: int32 ``[num_rows]``,
+    contiguous, on the input's device (the kernel reads one entry per row)."""
+    for name, t in (
+        ("offsets", offsets),
+        ("lengths", lengths),
+        ("row_starts", row_starts),
+    ):
+        if t is None:
+            continue
+        if (
+            t.dim() != 1
+            or t.size(0) != num_rows
+            or t.dtype != torch.int32
+            or not t.is_contiguous()
+            or t.device != device
+        ):
+            raise ValueError(
+                f"{name} must be a contiguous int32 tensor of shape ({num_rows},) "
+                f"on {device}, got {tuple(t.shape)} {t.dtype} on {t.device}"
+            )
+
+
+def can_use_sampled_topk_sm90(algo, input_tensor, k, deterministic, tie_break):
+    """Whether the SM90 sampled-threshold top-512 kernel can serve a
+    ``top_k_ragged_transform`` call (``FLASHINFER_TOPK_ALGO="sampled"`` forces it
+    where it applies)."""
+    if algo is not None and algo != "sampled":
+        return False
+    if k != _SAMPLED_TOPK_K or deterministic or tie_break != TopKTieBreak.NONE:
+        return False
+    if get_compute_capability(input_tensor.device)[0] != 9:
+        return False
+    if algo is None and input_tensor.size(0) < _SAMPLED_TOPK_MIN_ROWS:
+        return False
+    from .cute_dsl.availability import is_cute_dsl_available
+
+    if not is_cute_dsl_available():
+        return False
+    from .topk_varlen.kernels import sampled_topk_sm90
+
+    return sampled_topk_sm90.supports(input_tensor)
+
+
 def can_use_cub_topk(algo, input_tensor, tie_break, deterministic, sorted_output=False):
     """Whether the CUB (DeviceBatchedTopK) backend can serve this call."""
 
@@ -666,6 +752,44 @@ def can_use_cub_topk(algo, input_tensor, tie_break, deterministic, sorted_output
         get_compute_capability(input_tensor.device)[0] < 9
     ):
         return False
+    return True
+
+
+def _resolve_topk_fallback(
+    api_name, k, algo, cub_supported, device, tie_break, dsa_graph_safe
+):
+    """Return whether a native-preferring call needs CUB to provide the requested mode."""
+    if not dsa_graph_safe and tie_break == TopKTieBreak.NONE:
+        return False
+
+    # Capability takes precedence over performance: FilteredTopK needs
+    # 128 KiB of shared memory, which does not fit on SM120/SM121.
+    # Keep the k limit in sync with FILTERED_TOPK_MAX_K in topk.cuh.
+    if k <= 2048:
+        # Resolve an implicit CUDA index before caching, as the current device can change.
+        if device.index is None and device.type == "cuda":
+            device = torch.device("cuda", torch.cuda.current_device())
+        if _can_implement_filtered_topk(device):
+            return False
+    if not cub_supported:
+        modes = []
+        if dsa_graph_safe:
+            modes.append("dsa_graph_safe=True")
+        if tie_break != TopKTieBreak.NONE:
+            tie_mode = (
+                repr(TopKTieBreak(tie_break))
+                if tie_break in (TopKTieBreak.SMALL, TopKTieBreak.LARGE)
+                else repr(tie_break)
+            )
+            modes.append(f"tie_break={tie_mode}")
+        raise NotImplementedError(
+            f"{api_name} with {' and '.join(modes)} requires "
+            "native FilteredTopK (k <= 2048 and 128 KiB shared memory) "
+            "or a supported CUB call. Native FilteredTopK cannot serve "
+            f"this call (k={k}, device={device}), and CUB is unavailable "
+            "for the requested dtype, shape, sorted output, deterministic mode, or "
+            f"FLASHINFER_TOPK_ALGO override ({algo!r})."
+        )
     return True
 
 
@@ -959,9 +1083,8 @@ def top_k(
         algo, input.device, deterministic, tie_break, dsa_graph_safe
     )
 
-    if can_use_cub_topk(
-        algo, input, tie_break, deterministic, sorted
-    ) and is_cub_topk_beneficial(
+    cub_supported = can_use_cub_topk(algo, input, tie_break, deterministic, sorted)
+    use_cub = cub_supported and is_cub_topk_beneficial(
         algo,
         batch_size,
         input.size(1),
@@ -970,7 +1093,13 @@ def top_k(
         tie_break,
         dsa_graph_safe,
         clusters_eligible,
-    ):
+    )
+    if not use_cub:
+        use_cub = _resolve_topk_fallback(
+            "top_k", k, algo, cub_supported, device, tie_break, dsa_graph_safe
+        )
+
+    if use_cub:
         topk_module = get_topk_module()
         # Host-side size query (launches nothing); the workspace is cached per device
         # so repeated calls (including under CUDA graph capture) reuse a stable
@@ -1005,15 +1134,7 @@ def top_k(
             return sorted_values, sorted_indices
         return output_values, indices
 
-    # Allocate row_states buffer for multi-CTA path
-    # 1MB is enough for any reasonable GPU (covers up to ~200 groups for deterministic
-    # mode and ~300 groups for non-deterministic mode)
-    row_states_buffer: Optional[torch.Tensor] = _get_cache_buf(
-        f"radix_topk_row_states_{input.device}",
-        1024 * 1024,  # 1MB
-        input.device,
-        zero_init=True,
-    )
+    row_states_buffer = _get_row_states_buffer("radix_topk_row_states", input.device)
 
     # Allocate output_values for kernel to write directly
     output_values = torch.empty(batch_size, k, dtype=input.dtype, device=device)
@@ -1159,8 +1280,10 @@ def top_k_page_table_transform(
     - This is specifically designed for sparse attention's second stage.
     - ``input`` may have padding between rows, but its last dimension must be
       contiguous.
-    - If ``lengths[i] <= k``, raw indices are ``0..lengths[i]-1`` and remaining
-      positions are set to -1.
+    - If ``lengths[i] <= k``, all valid indices ``0..lengths[i]-1`` are
+      selected, including when ``k > max_len``. Outputs retain shape
+      ``(num_rows, k)``; unused positions are ``-1`` in both the mapped output
+      and optional raw indices. Padding is not translated through the page table.
 
     Examples
     --------
@@ -1218,9 +1341,8 @@ def top_k_page_table_transform(
         and input.is_contiguous()
     )
 
-    if can_use_cub_topk(
-        algo, input, tie_break, deterministic
-    ) and is_cub_page_table_transform_beneficial(
+    cub_supported = can_use_cub_topk(algo, input, tie_break, deterministic)
+    use_cub = cub_supported and is_cub_page_table_transform_beneficial(
         algo,
         input.size(0),
         input.size(1),
@@ -1228,7 +1350,19 @@ def top_k_page_table_transform(
         tie_break,
         dsa_graph_safe,
         clusters_eligible,
-    ):
+    )
+    if not use_cub:
+        use_cub = _resolve_topk_fallback(
+            "top_k_page_table_transform",
+            k,
+            algo,
+            cub_supported,
+            device,
+            tie_break,
+            dsa_graph_safe,
+        )
+
+    if use_cub:
         topk_module = get_topk_module()
         # Host-side size query (launches nothing); the workspace is cached per device
         # so repeated calls (including under CUDA graph capture) reuse a stable
@@ -1264,13 +1398,7 @@ def top_k_page_table_transform(
     if clusters_eligible:
         return topk_clusters_page_table_transform(input, lengths, src_page_table, k)
 
-    # Allocate row_states buffer for multi-CTA path
-    row_states_buffer: Optional[torch.Tensor] = _get_cache_buf(
-        f"radix_topk_row_states_{device}",
-        1024 * 1024,  # 1MB
-        device,
-        zero_init=True,
-    )
+    row_states_buffer = _get_row_states_buffer("radix_topk_row_states", device)
 
     if out is None:
         out = torch.empty(num_rows, k, dtype=torch.int32, device=device)
@@ -1312,10 +1440,12 @@ def top_k_ragged_transform(
     selected indices by adding an offset in a single fused kernel.
     Used in sparse attention's second stage with ragged/variable-length KV cache.
     It automatically dispatches between several backends — the native
-    radix-based kernels, the clusters kernel (SM100), and CUB's
-    ``DeviceBatchedTopK`` — based on shape, dtype, and the requested modes. Set
-    ``FLASHINFER_TOPK_ALGO`` (``"default"``, ``"clusters"``, ``"cub"``) to
-    force a specific backend.
+    radix-based kernels, the clusters kernel (SM100), CUB's
+    ``DeviceBatchedTopK``, and a sampled-threshold kernel for ``k == 512`` on
+    float32 inputs on SM90 (16-byte aligned rows, at least 16 rows, neither
+    ``deterministic`` nor a ``tie_break``) — based on shape, dtype, and the
+    requested modes. Set ``FLASHINFER_TOPK_ALGO`` (``"default"``,
+    ``"clusters"``, ``"cub"``, ``"sampled"``) to force a specific backend.
 
     For each row i:
         output_indices[i, j] = topk_indices[j] + offsets[i]
@@ -1369,8 +1499,9 @@ def top_k_ragged_transform(
     ----
     - This is specifically designed for sparse attention's second stage with
       ragged KV cache layout.
-    - If lengths[i] <= k, the output contains [offsets[i], offsets[i]+1, ..., offsets[i]+lengths[i]-1]
-      with remaining positions set to -1.
+    - If ``lengths[i] <= k``, all valid indices receive ``offsets[i]``,
+      including when ``k > max_len``. Output retains shape ``(num_rows, k)``;
+      unused positions remain ``-1`` without adding the offset.
 
     Examples
     --------
@@ -1390,6 +1521,20 @@ def top_k_ragged_transform(
     num_rows = input.size(0)
 
     algo = os.environ.get("FLASHINFER_TOPK_ALGO")
+    if can_use_sampled_topk_sm90(algo, input, k, deterministic, tie_break):
+        from .topk_varlen.kernels import sampled_topk_sm90
+
+        _check_ragged_row_args(num_rows, device, offsets, lengths, row_starts)
+        output_indices = torch.empty(num_rows, k, dtype=torch.int32, device=device)
+        sampled_topk_sm90.run(
+            input,
+            torch.zeros_like(lengths) if row_starts is None else row_starts,
+            lengths,
+            offsets,
+            output_indices,
+        )
+        return output_indices
+
     clusters_eligible = (
         can_use_clusters_topk(
             algo, input.device, deterministic, tie_break, dsa_graph_safe
@@ -1397,9 +1542,8 @@ def top_k_ragged_transform(
         and row_starts is None
     )
 
-    if can_use_cub_topk(
-        algo, input, tie_break, deterministic
-    ) and is_cub_ragged_transform_beneficial(
+    cub_supported = can_use_cub_topk(algo, input, tie_break, deterministic)
+    use_cub = cub_supported and is_cub_ragged_transform_beneficial(
         algo,
         input.size(0),
         input.size(1),
@@ -1407,7 +1551,19 @@ def top_k_ragged_transform(
         tie_break,
         dsa_graph_safe,
         clusters_eligible,
-    ):
+    )
+    if not use_cub:
+        use_cub = _resolve_topk_fallback(
+            "top_k_ragged_transform",
+            k,
+            algo,
+            cub_supported,
+            device,
+            tie_break,
+            dsa_graph_safe,
+        )
+
+    if use_cub:
         topk_module = get_topk_module()
         # Host-side size query (launches nothing); the workspace is cached per device
         # so repeated calls (including under CUDA graph capture) reuse a stable
@@ -1434,13 +1590,7 @@ def top_k_ragged_transform(
     if clusters_eligible:
         return topk_clusters_ragged_transform(input, lengths, offsets, k)
 
-    # Allocate row_states buffer for multi-CTA path
-    row_states_buffer: Optional[torch.Tensor] = _get_cache_buf(
-        f"radix_topk_row_states_{device}",
-        1024 * 1024,  # 1MB
-        device,
-        zero_init=True,
-    )
+    row_states_buffer = _get_row_states_buffer("radix_topk_row_states", device)
 
     # Allocate output
     output_indices = torch.empty(num_rows, k, dtype=torch.int32, device=device)

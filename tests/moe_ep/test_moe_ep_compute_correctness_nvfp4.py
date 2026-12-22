@@ -1,7 +1,8 @@
 """Multi-GPU functional correctness for LL EXPERT_MAJOR + RANK_MAJOR (NVFP4).
 
-Mirrors ``test_moe_ep_compute_correctness.py`` (bf16) but exercises the
-``trtllm_fp4_routed`` path through ``FusedMoeSplitKernelBackend``.
+Exercises explicit TRT-LLM and CuTe/TRT-LLM selection through
+``FusedMoeSplitKernelBackend``. Multi-backend cases also check graph replay
+with changed activation and routing bytes.
 
 Asserts ``EP == non-EP kernel``; the ``non-EP kernel == torch oracle`` anchor
 for this dtype path is the single-GPU
@@ -10,7 +11,7 @@ for this dtype path is the single-GPU
 Launch (4 GPU, SM100+):
     torchrun --nproc_per_node=4 -m pytest \\
         tests/moe_ep/test_moe_ep_compute_correctness_nvfp4.py -v -s \\
-        -m "nvep and gpu_4 and arch_blackwell"
+        -m "nvep and gpu_resources"
 """
 
 from __future__ import annotations
@@ -19,6 +20,8 @@ import os
 from datetime import timedelta
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("require_split_backend")
 
 # First-use JIT compile of reference kernels (e.g. fused_moe_trtllm_sm100)
 # can exceed torch's 10-min default watchdog while other ranks wait in a
@@ -41,14 +44,14 @@ def _build_nvfp4_moe_config(*, offset, local_num_experts, max_tokens):
         ExpertConfig,
         MoEConfig,
         QuantConfig,
-        QuantVariant,
+        QuantFormat,
         RoutingConfig,
         TrtllmFp4Config,
     )
 
     return MoEConfig(
         routing=RoutingConfig(num_experts=NUM_EXPERTS, top_k=TOP_K),
-        quant=QuantConfig(variant=QuantVariant.NVFP4),
+        quant=QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4),
         experts=ExpertConfig(
             intermediate_size=INTERMEDIATE,
             local_expert_offset=offset,
@@ -76,10 +79,17 @@ def _quantize_activation(x):
     return hidden_states_q, hidden_states_scale
 
 
-def _kernel_full_moe_reference(x, w1_full, w2_full, topk_ids, topk_weights):
+def _kernel_full_moe_reference(
+    x, w1_full, w2_full, topk_ids, topk_weights, backend=None, finalize=None
+):
+    """The non-EP kernel on all experts: TRT-LLM, or ``backend`` with ``finalize``
+    (a backend whose NVFP4 recipe differs, e.g. Firefly's per-expert weight global
+    scales, is compared with itself)."""
+    from dataclasses import replace
+
     import torch
 
-    from flashinfer.fused_moe.api import MoEActivationPack
+    from flashinfer.fused_moe.api import BackendOptions, MoEActivationPack
     from flashinfer.fused_moe.layer import MoELayer
     from flashinfer.moe_ep import MoEWeightPack
     from flashinfer.moe_ep.backends.split.kernel.fused_moe.weights import (
@@ -90,6 +100,10 @@ def _kernel_full_moe_reference(x, w1_full, w2_full, topk_ids, topk_weights):
     cfg = _build_nvfp4_moe_config(
         offset=0, local_num_experts=NUM_EXPERTS, max_tokens=num_tokens
     )
+    if backend is not None:
+        cfg = replace(cfg, backend=BackendOptions(candidates=(backend,)))
+    if finalize is not None:
+        cfg = replace(cfg, finalize=finalize)
     canonical = MoEWeightPack(w13=w1_full, w2=w2_full)
     wp = materialize_fused_moe_weights(canonical, cfg)
     x_q, x_sf = _quantize_activation(x)
@@ -102,10 +116,19 @@ def _kernel_full_moe_reference(x, w1_full, w2_full, topk_ids, topk_weights):
     return MoELayer(cfg)(act, wp)
 
 
-def _run_one_layout(layout_str):
+def _run_one_layout(layout_str, compute_backends="trtllm"):
+    from dataclasses import replace
+
     import torch
     import torch.distributed as dist
 
+    from flashinfer.fused_moe.api import (
+        BackendOptions,
+        CuteDslConfig,
+        FireflyNvfp4Config,
+        MoEFinalizeConfig,
+        TrtllmFp4Config,
+    )
     from flashinfer.moe_ep import (
         BootstrapConfig,
         EpAlgorithm,
@@ -160,6 +183,23 @@ def _run_one_layout(layout_str):
         local_num_experts=local_num_experts,
         max_tokens=max_tokens,
     )
+    if compute_backends == "firefly":
+        # A separate finalize: deterministic, so the EP result differs from the
+        # non-EP one only by the per-rank BF16 partial sums, as TRT-LLM's does.
+        moe_config = replace(
+            moe_config,
+            backend=BackendOptions(candidates=(FireflyNvfp4Config(),)),
+            finalize=MoEFinalizeConfig(use_fused_finalize=False),
+        )
+    elif compute_backends != "trtllm":
+        candidates = (CuteDslConfig(), TrtllmFp4Config())
+        if compute_backends == "trtllm_first":
+            candidates = candidates[::-1]
+        moe_config = replace(
+            moe_config,
+            backend=BackendOptions(candidates=candidates),
+            finalize=MoEFinalizeConfig(use_fused_finalize=True),
+        )
     canonical_weights = MoEWeightPack(
         w13=w1_full[offset : offset + local_num_experts].contiguous(),
         w2=w2_full[offset : offset + local_num_experts].contiguous(),
@@ -193,7 +233,14 @@ def _run_one_layout(layout_str):
     torch.cuda.synchronize()
     assert y.shape == x.shape
 
-    y_kernel = _kernel_full_moe_reference(x, w1_full, w2_full, topk_ids, topk_weights)
+    ref = (
+        dict(backend=FireflyNvfp4Config(), finalize=moe_config.finalize)
+        if compute_backends == "firefly"
+        else {}
+    )
+    y_kernel = _kernel_full_moe_reference(
+        x, w1_full, w2_full, topk_ids, topk_weights, **ref
+    )
     yf, kf = y.float(), y_kernel.float()
 
     def _rel(a, b):
@@ -204,6 +251,41 @@ def _run_one_layout(layout_str):
         print(f"[nvfp4 {layout_str}] EP-vs-kernel rel-err={ep_vs_kernel:.4f}")
 
     torch.testing.assert_close(yf, kf, rtol=RTOL, atol=ATOL)
+    if compute_backends != "trtllm":
+        compute = layer._kernel._compute
+        keys = (
+            {"firefly_nvfp4"}
+            if compute_backends == "firefly"
+            else {"cute_dsl", "trtllm_fp4_routed"}
+        )
+        assert {r.backend_key for r in compute.runners} == keys
+        assert compute.winner_backend in keys
+        winners = dict(compute._winners)
+        state = layer.create_graph_state(t)
+        layer.forward(t, graph_state=state)
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            graph_y = layer.forward(t, graph_state=state)
+        # Change both activation and routing bytes at the captured addresses.
+        x.mul_(0.75)
+        topk_ids.add_(1).remainder_(NUM_EXPERTS)
+        expected = _kernel_full_moe_reference(
+            x, w1_full, w2_full, topk_ids, topk_weights, **ref
+        )
+        graph_y.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            graph_y.float(), expected.float(), rtol=RTOL, atol=ATOL
+        )
+        assert dict(compute._winners) == winners
+        print(
+            f"rank {rank}: {layout_str} {compute_backends} winner={compute.winner_backend}"
+        )
+        graph.reset()
+        state.destroy()
     layer.destroy()
     return rank, ep_vs_kernel
 
@@ -214,13 +296,30 @@ def pytest_generate_tests(metafunc):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
-@pytest.mark.arch_blackwell
-def test_moe_ep_nvfp4_compute_matches_dense_reference(layout):
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.parametrize(
+    "compute_backends", ["trtllm", "cute_first", "trtllm_first", "firefly"]
+)
+def test_moe_ep_nvfp4_compute_matches_dense_reference(layout, compute_backends):
     import torch
+
+    from flashinfer.fused_moe.api import (
+        CuteDslConfig,
+        FireflyNvfp4Config,
+        TrtllmFp4Config,
+    )
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("NVFP4 EP compute requires SM100+")
+    major, minor = torch.cuda.get_device_capability()
+    if not TrtllmFp4Config.supported(major * 10 + minor):
+        pytest.skip("requires TRT-LLM NVFP4")
+    if compute_backends == "firefly":
+        if not FireflyNvfp4Config.supported(major * 10 + minor):
+            pytest.skip("requires the Firefly NVFP4 backend")
+    elif compute_backends != "trtllm":
+        if not CuteDslConfig.supported(major * 10 + minor):
+            pytest.skip("requires both CuTe and TRT-LLM NVFP4 backends")
 
     import torch.distributed as dist
 
@@ -232,6 +331,6 @@ def test_moe_ep_nvfp4_compute_matches_dense_reference(layout):
             f"num_experts={NUM_EXPERTS} not divisible by world_size={world_size}"
         )
 
-    rank, ep_vs_kernel = _run_one_layout(layout)
+    rank, ep_vs_kernel = _run_one_layout(layout, compute_backends)
     dist.barrier()
     print(f"rank {rank}: nvfp4 {layout} EP==kernel OK (rel-err={ep_vs_kernel:.4f})")

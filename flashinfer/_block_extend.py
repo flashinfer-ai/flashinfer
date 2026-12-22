@@ -98,6 +98,20 @@ def get_block_extend_single_prefill_module(
     if backend == "fa3" and not is_sm90a_supported(device):
         raise RuntimeError("block_extend fa3 backend requires SM90/Hopper architecture")
 
+    return gen_block_extend_single_prefill_spec(
+        head_dim, dtype, backend, head_dim_vo, dtype_kv, dtype_o
+    ).build_and_load()
+
+
+def gen_block_extend_single_prefill_spec(
+    head_dim: int,
+    dtype: torch.dtype,
+    backend: str,
+    head_dim_vo: Optional[int] = None,
+    dtype_kv: Optional[torch.dtype] = None,
+    dtype_o: Optional[torch.dtype] = None,
+):
+    """Generate the same fixed-mode sources for offline and runtime builds."""
     head_dim_vo = head_dim if head_dim_vo is None else head_dim_vo
     dtype_kv = dtype if dtype_kv is None else dtype_kv
     dtype_o = dtype if dtype_o is None else dtype_o
@@ -109,7 +123,7 @@ def get_block_extend_single_prefill_module(
             _FA3_VARIANT_DECL,
         )
 
-    spec = gen_customize_block_extend_single_prefill_module(
+    return gen_customize_block_extend_single_prefill_module(
         backend=backend,
         uri=_get_uri(head_dim, head_dim_vo, dtype, dtype_kv, dtype_o, backend),
         dtype_q=dtype,
@@ -129,4 +143,3 @@ def get_block_extend_single_prefill_module(
         variant_name=variant_name,
         variant_decl=variant_decl,
     )
-    return spec.build_and_load()

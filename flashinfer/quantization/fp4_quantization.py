@@ -20,7 +20,7 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 
-from ..api_logging import flashinfer_api
+from ..api_logging import flashinfer_api, warn_experimental_backend_once
 from ..trace.templates.quantize import (
     fp4_quantize_trace,
     mxfp4_quantize_trace,
@@ -44,7 +44,9 @@ from ..jit import (
     sm90a_nvcc_flags,
 )
 from ..jit.cpp_ext import is_cuda_version_at_least
+from ..jit.fp4_quantization import gen_fp4_quantization_sm80_module
 from ..utils import (
+    _check_block_scale_quantization_support,
     backend_requirement,
     device_support_pdl,
     get_compute_capability,
@@ -58,6 +60,17 @@ from ..utils import (
     _unpack_paged_kv_cache,
 )
 from ..tllm_enums import SfLayout
+from .nvfp4_quantization_utils import (
+    _UNSET,
+    NVFP4_4OVER6_CODE_FROM_ENV,
+    NVFP44Over6Config,
+    nvfp4_4over6_code,
+    nvfp4_4over6_fp8_input_error,
+    NVFP4_PER_TOKEN_SCALE_RTOL,
+    nvfp4_per_token_scale_inv,
+    nvfp4_4over6_from_code,
+    resolve_nvfp4_4over6,
+)
 
 
 NVFP4_QUANT_ENV_VARS = (
@@ -67,6 +80,33 @@ NVFP4_QUANT_ENV_VARS = (
     "FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH",
     "FLASHINFER_NVFP4_4OVER6_E4M3_USE_256",
 )
+
+
+#: Input dtypes routed to the FP8->FP4 kernels, which have no 4over6 candidate
+#: search. Only e4m3: fp4Quantize.cpp maps ``dl_float8_e4m3fn`` alone onto
+#: ``__nv_fp8_e4m3``.
+_FP8_TO_FP4_INPUT_DTYPES = (torch.float8_e4m3fn,)
+
+
+def _check_per_token_global_scale(
+    scale_inv: float, nvfp4_4over6_config: Optional[NVFP44Over6Config]
+) -> None:
+    """Verify a per-token inverse global scale matches the 4over6 recipe.
+
+    The E4M3 clamp appears both in the global scale and in the kernel's
+    candidate search; mixing a ``448``-derived scale with a ``256`` recipe
+    silently rescales the whole tensor instead of failing.  Takes an already
+    materialized ``float`` so it can never add a device synchronization.
+    """
+    expected = nvfp4_per_token_scale_inv(nvfp4_4over6_config)
+    if abs(scale_inv - expected) > NVFP4_PER_TOKEN_SCALE_RTOL * expected:
+        raise ValueError(
+            f"a_global_sf={scale_inv!r} does not match the requested NVFP4 "
+            f"4over6 recipe {nvfp4_4over6_config!r}, which implies "
+            f"a_global_sf={expected!r}.  Build the scale from the same recipe: "
+            "flashinfer.make_nvfp4_global_scale(a, per_token_activation=True, "
+            "nvfp4_4over6_config=<the same value>)."
+        )
 
 
 def _compute_swizzled_layout_sf_size(total_row, total_column, row_size=128):
@@ -107,7 +147,7 @@ def _pad_scale_factors(
 # E2M1 lookup table: 16 possible 4-bit values (index = 4-bit code, value = float)
 # Format: bit3=sign, bits2-0=magnitude (exponent+mantissa)
 _E2M1_VALUES = torch.tensor(
-    [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, -6],
+    [0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6],
     dtype=torch.float32,
 )
 _e2m1_values_cache: dict = {}
@@ -149,13 +189,17 @@ def _e2m1_and_ufp8sf_scale_to_float_cpu(
     # Map 4-bit codes to float via LUT
     float_vals = _get_e2m1_values(device)[fp4_vals.long()]  # [M, K]
 
+    # [M, K / sf_vec_size] scales, or flat as the host module takes them
+    ufp8_scale_tensor = ufp8_scale_tensor.reshape(m, k // sf_vec_size)
+
     # Decode UFP8 scale factors
     if ufp8_type == 1:
         # E4M3: interpret raw bytes as float8_e4m3fn
         sf_float = ufp8_scale_tensor.view(torch.float8_e4m3fn).float()
     else:
-        # UE8M0: 2^(byte - 127)
-        sf_float = torch.pow(2.0, ufp8_scale_tensor.float() - 127.0)
+        # UE8M0: 2^(byte - 127); byte 0 decodes to zero, as in the native op
+        sf_byte = ufp8_scale_tensor.float()
+        sf_float = torch.where(sf_byte == 0, 0.0, torch.pow(2.0, sf_byte - 127.0))
 
     # Broadcast each SF over its sf_vec_size consecutive FP4 elements
     sf_expanded = sf_float.repeat_interleave(sf_vec_size, dim=-1)  # [M, K]
@@ -243,6 +287,7 @@ def get_fp4_quantization_module(backend: str = "100"):
         "103": gen_fp4_quantization_sm103_module,
         "100": gen_fp4_quantization_sm100_module,
         "90": gen_fp4_quantization_sm90_module,
+        **dict.fromkeys(("89", "87", "86", "80"), gen_fp4_quantization_sm80_module),
     }
 
     # Prefer 'f' (family / feature-set) variant for SM12x when CUDA >= 12.9,
@@ -273,6 +318,8 @@ def get_fp4_quantization_module(backend: str = "100"):
         is_sf_8x4_layout: bool = False,
         is_global_scale_inversed: bool = False,
         enable_pdl: Optional[bool] = None,
+        # Appended last so existing positional construction keeps working.
+        nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Quantize input tensor to FP4 format.
 
@@ -285,6 +332,10 @@ def get_fp4_quantization_module(backend: str = "100"):
             is_sf_8x4_layout (bool, optional): Whether to use 8x4 layout or 128x4 layout for scale factors. Defaults to False.
             enable_pdl (Optional[bool], optional): Whether to enable PDL (Programmatic Dependent Launch).
                 If None, automatically detects based on device capability. Defaults to None.
+            nvfp4_4over6_code (int, optional): Packed NVFP4 4over6 recipe (see
+                flashinfer.quantization.nvfp4_4over6_code). ``-1`` lets the
+                kernel read the legacy FLASHINFER_NVFP4_4OVER6* environment
+                variables. Defaults to ``-1``.
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor]: A tuple containing:
@@ -304,13 +355,9 @@ def get_fp4_quantization_module(backend: str = "100"):
             out_sf_size = _compute_swizzled_layout_sf_size(
                 m, k // sf_vec_size, 8 if is_sf_8x4_layout else 128
             )
-            out_sf_size_padded = out_sf_size
         else:
             out_sf_size = m * k // sf_vec_size
-            out_sf_size_padded = round_up(m, 16) * k // sf_vec_size
-        out_sf = torch.empty(
-            (out_sf_size_padded,), dtype=torch.uint8, device=input.device
-        )
+        out_sf = torch.empty((out_sf_size,), dtype=torch.uint8, device=input.device)
         module.fp4_quantize(
             input,
             global_scale,
@@ -322,8 +369,9 @@ def get_fp4_quantization_module(backend: str = "100"):
             is_sf_8x4_layout,
             is_global_scale_inversed,
             enable_pdl,
+            nvfp4_4over6_code,
         )
-        return out_val, out_sf[:out_sf_size]
+        return out_val, out_sf
 
     @register_fake_op("flashinfer::fp4_quantize_sm100")
     def _fake_fp4_quantize_sm100(
@@ -332,6 +380,14 @@ def get_fp4_quantization_module(backend: str = "100"):
         sf_vec_size: int = 16,
         sf_use_ue8m0: bool = False,
         is_sf_swizzled_layout: bool = True,
+        # Parity with fp4_quantize_sm100 above, positional included: a fake
+        # binds the real op's arguments by position, so a missing one here
+        # would make the next argument land in the wrong parameter.
+        is_sf_8x4_layout: bool = False,
+        is_global_scale_inversed: bool = False,
+        enable_pdl: Optional[bool] = None,
+        # Output shapes do not depend on the recipe; accepted and ignored.
+        nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         m, k = input.shape
         return (
@@ -407,6 +463,20 @@ def get_fp4_quantization_module(backend: str = "100"):
         )
 
     @register_custom_op(
+        "flashinfer::block_scale_interleave_sm100_out", mutates_args=("out",)
+    )
+    def block_scale_interleave_sm100_out(
+        unswizzled_sf: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        module.block_scale_interleave_sm100(unswizzled_sf, out)
+
+    @register_fake_op("flashinfer::block_scale_interleave_sm100_out")
+    def _fake_block_scale_interleave_sm100_out(
+        unswizzled_sf: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        pass
+
+    @register_custom_op(
         "flashinfer::fp4_batched_quantize_sm100",
         mutates_args=("",),
     )
@@ -415,6 +485,8 @@ def get_fp4_quantization_module(backend: str = "100"):
         global_scale: Optional[torch.Tensor] = None,
         sf_vec_size: int = 16,
         sf_use_ue8m0: bool = False,
+        # Appended last so existing positional construction keeps working.
+        nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Quantize a batched tensor to FP4 (E2M1x2) with per-block scale factors.
 
@@ -435,6 +507,10 @@ def get_fp4_quantization_module(backend: str = "100"):
                 Defaults to 16.
             sf_use_ue8m0 (bool, optional): Scale-factor encoding type.
                 False → UE4M3 (default), True → UE8M0.
+            nvfp4_4over6_code (int, optional): Packed NVFP4 4over6 recipe (see
+                flashinfer.quantization.nvfp4_4over6_code). ``-1`` lets the
+                kernel read the legacy FLASHINFER_NVFP4_4OVER6* environment
+                variables. Defaults to ``-1``.
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor]:
@@ -469,6 +545,7 @@ def get_fp4_quantization_module(backend: str = "100"):
             out_sf,
             sf_vec_size,
             sf_use_ue8m0,
+            nvfp4_4over6_code,
         )
         return out_val, out_sf
 
@@ -478,6 +555,8 @@ def get_fp4_quantization_module(backend: str = "100"):
         global_scale: Optional[torch.Tensor] = None,
         sf_vec_size: int = 16,
         sf_use_ue8m0: bool = False,
+        # Output shapes do not depend on the recipe; accepted and ignored.
+        nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         b, m, k = input.shape
         return (
@@ -489,6 +568,45 @@ def get_fp4_quantization_module(backend: str = "100"):
         )
 
     @register_custom_op(
+        "flashinfer::nvfp4_quant_and_per_token_scale_out_sm100",
+        mutates_args=("output", "output_scale", "output_per_token_scale"),
+    )
+    def nvfp4_quant_and_per_token_scale_out_sm100(
+        input: torch.Tensor,
+        scale_inv: float,
+        output: torch.Tensor,
+        output_scale: torch.Tensor,
+        output_per_token_scale: torch.Tensor,
+        expanded_idx_to_permuted_idx: Optional[torch.Tensor] = None,
+        sf_layout: int = SfLayout.layout_linear.value,
+        # Appended last so existing positional construction keeps working.
+        nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
+    ) -> None:
+        module.nvfp4_quant_and_per_token_scale(
+            input,
+            scale_inv,
+            output,
+            output_scale,
+            output_per_token_scale,
+            expanded_idx_to_permuted_idx,
+            sf_layout,
+            nvfp4_4over6_code,
+        )
+
+    @register_fake_op("flashinfer::nvfp4_quant_and_per_token_scale_out_sm100")
+    def _fake_nvfp4_quant_and_per_token_scale_out_sm100(
+        input: torch.Tensor,
+        scale_inv: float,
+        output: torch.Tensor,
+        output_scale: torch.Tensor,
+        output_per_token_scale: torch.Tensor,
+        expanded_idx_to_permuted_idx: Optional[torch.Tensor] = None,
+        sf_layout: int = SfLayout.layout_linear.value,
+        nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
+    ) -> None:
+        pass
+
+    @register_custom_op(
         "flashinfer::nvfp4_quant_and_per_token_scale_sm100",
         mutates_args=(""),
     )
@@ -497,6 +615,8 @@ def get_fp4_quantization_module(backend: str = "100"):
         scale_inv: float,
         expanded_idx_to_permuted_idx: Optional[torch.Tensor] = None,
         sf_layout: int = SfLayout.layout_linear.value,
+        # Appended last so existing positional construction keeps working.
+        nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         m, k = input.shape
         output = input.new_empty((m, k // 2), dtype=torch.uint8)
@@ -513,11 +633,23 @@ def get_fp4_quantization_module(backend: str = "100"):
             if sf_layout != SfLayout.layout_linear.value
             else m
         )
-        output_scale = input.new_zeros(
-            (out_scale_rows, out_scale_cols), dtype=torch.uint8
-        )
+        # Every scale byte of the linear layout is written by the kernel (one
+        # per 16 values of each row), so it needs no zero fill. The swizzled
+        # layouts have padding that is read as zeros, and a permutation may
+        # leave rows unwritten.
+        if (
+            sf_layout == SfLayout.layout_linear.value
+            and expanded_idx_to_permuted_idx is None
+        ):
+            output_scale = input.new_empty(
+                (out_scale_rows, out_scale_cols), dtype=torch.uint8
+            )
+        else:
+            output_scale = input.new_zeros(
+                (out_scale_rows, out_scale_cols), dtype=torch.uint8
+            )
         output_per_token_scale = input.new_empty((m,), dtype=torch.float32)
-        module.nvfp4_quant_and_per_token_scale(
+        nvfp4_quant_and_per_token_scale_out_sm100(
             input,
             scale_inv,
             output,
@@ -525,6 +657,7 @@ def get_fp4_quantization_module(backend: str = "100"):
             output_per_token_scale,
             expanded_idx_to_permuted_idx,
             sf_layout,
+            nvfp4_4over6_code,
         )
         return output, output_scale, output_per_token_scale
 
@@ -534,6 +667,8 @@ def get_fp4_quantization_module(backend: str = "100"):
         scale_inv: float,
         expanded_idx_to_permuted_idx: Optional[torch.Tensor] = None,
         sf_layout: int = SfLayout.layout_linear.value,
+        # Output shapes do not depend on the recipe; accepted and ignored.
+        nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         m, k = input.shape
         out_scale_cols = (
@@ -563,6 +698,8 @@ def get_fp4_quantization_module(backend: str = "100"):
         input: torch.Tensor,
         mask: torch.Tensor,
         global_scale: Optional[torch.Tensor] = None,
+        # Appended last so existing positional construction keeps working.
+        nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Quantize a silu and matmul with masked batched tensor to FP4 (E2M1x2) with per-block scale factors.
 
@@ -572,11 +709,15 @@ def get_fp4_quantization_module(backend: str = "100"):
         when requested, and an optional global scale can be applied.
 
         Args:
-            input (torch.Tensor): Input tensor of shape [B, M, K] with dtype torch.float16,
-                torch.bfloat16, or an FP8-quantized dtype supported by the kernel.
-            mask (torch.Tensor): mask tensor of shape [B] with dtype torch.int32.
-            global_scale (torch.Tensor, optional): Global scale factor of shape [1] and
-                dtype float32.
+            input (torch.Tensor): Input tensor of shape [B, M, 2 * K] (gate half, then up
+                half) with dtype torch.float16 or torch.bfloat16.
+            mask (torch.Tensor): valid row count per group, shape [B], dtype torch.int32.
+            global_scale (torch.Tensor, optional): Global scale factor, one per group,
+                of shape [B] and dtype float32.
+            nvfp4_4over6_code (int, optional): Packed NVFP4 4over6 recipe (see
+                flashinfer.quantization.nvfp4_4over6_code). ``-1`` lets the
+                kernel read the legacy FLASHINFER_NVFP4_4OVER6* environment
+                variables. Defaults to ``-1``.
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor]:
@@ -615,6 +756,7 @@ def get_fp4_quantization_module(backend: str = "100"):
             global_scale,
             mask,
             True,
+            nvfp4_4over6_code,
         )
         output = output.permute(1, 2, 0)
         output_scales = output_scales.view(torch.float8_e4m3fn).view(
@@ -628,6 +770,8 @@ def get_fp4_quantization_module(backend: str = "100"):
         input: torch.Tensor,
         mask: torch.Tensor,
         global_scale: Optional[torch.Tensor] = None,
+        # Output shapes do not depend on the recipe; accepted and ignored.
+        nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         device = input.device
         l, m, k_by_2 = input.shape
@@ -658,6 +802,8 @@ def get_fp4_quantization_module(backend: str = "100"):
         input_tensor: torch.Tensor,
         input_global_scale: torch.Tensor,
         mask: torch.Tensor,
+        # Appended last so existing positional construction keeps working.
+        nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Quantize input tensor to FP4 and return quantized tensor and scale, for
@@ -667,6 +813,10 @@ def get_fp4_quantization_module(backend: str = "100"):
                 l is number of groups, m is number of tokens per group, k is number of features.
             input_global_scale: A scalar scaling factor for the entire tensor, with
                 shape (l,).
+            nvfp4_4over6_code: Packed NVFP4 4over6 recipe (see
+                flashinfer.quantization.nvfp4_4over6_code). ``-1`` lets the
+                kernel read the legacy FLASHINFER_NVFP4_4OVER6* environment
+                variables.
         Outputs:
             output: The quantized tensor in FP4, with shape (m, k // 2, l) but the physical
                 layout is (l, m, k // 2). `// 2` is because two fp4 values are packed into
@@ -699,6 +849,7 @@ def get_fp4_quantization_module(backend: str = "100"):
             input_global_scale,
             mask,
             False,
+            nvfp4_4over6_code,
         )
         # The physical layout of the output is (l, m, k // 2), but we want to return a
         # logical layout (m, k // 2, l) required by the flashinfer masked group gemm.
@@ -717,6 +868,8 @@ def get_fp4_quantization_module(backend: str = "100"):
         input_tensor: torch.Tensor,
         input_global_scale: torch.Tensor,
         mask: torch.Tensor,
+        # Output shapes do not depend on the recipe; accepted and ignored.
+        nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         device = input_tensor.device
         l, m, k = input_tensor.shape
@@ -804,10 +957,12 @@ def get_fp4_quantization_module(backend: str = "100"):
     return SimpleNamespace(
         fp4_quantize_sm100=fp4_quantize_sm100,
         block_scale_interleave_sm100=block_scale_interleave_sm100,
+        block_scale_interleave_sm100_out=block_scale_interleave_sm100_out,
         e2m1_and_ufp8sf_scale_to_float_sm100=e2m1_and_ufp8sf_scale_to_float_sm100,
         mxfp4_dequantize_host=mxfp4_dequantize_host,
         fp4_batched_quantize_sm100=fp4_batched_quantize_sm100,
         nvfp4_quant_and_per_token_scale_sm100=nvfp4_quant_and_per_token_scale_sm100,
+        nvfp4_quant_and_per_token_scale_out_sm100=nvfp4_quant_and_per_token_scale_out_sm100,
         silu_and_mul_scaled_nvfp4_experts_quantize_sm100=silu_and_mul_scaled_nvfp4_experts_quantize_sm100,
         scaled_fp4_grouped_quant_sm100=scaled_fp4_grouped_quant_sm100,
     )
@@ -821,11 +976,13 @@ def silu_and_mul_nvfp4_quantize(
     is_sf_swizzled_layout: bool = True,
     is_sf_8x4_layout: bool = False,
     enable_pdl: Optional[bool] = None,
+    # Appended last so existing positional construction keeps working.
+    nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     r"""Apply SwiGLU and NVFP4 quantization in one CuTe-DSL kernel.
 
     Computes ``silu(input[..., :K]) * input[..., K:]`` before quantization.
-    Requires CuTe-DSL and an SM100+ GPU.
+    Requires CuTe-DSL and an SM8x or SM100+ GPU.
 
     Parameters
     ----------
@@ -843,12 +1000,23 @@ def silu_and_mul_nvfp4_quantize(
         Use the 8x4 rather than 128x4 swizzled layout.
     enable_pdl : bool, optional
         Enable Programmatic Dependent Launch. Auto-detected when None.
+    nvfp4_4over6 : NVFP44Over6Config or None
+        NVFP4 "4over6" scale-candidate search. Requires fp16 / bf16 input.
+
+        - omitted (the default): read the legacy ``FLASHINFER_NVFP4_4OVER6*``
+          environment variables.
+        - ``None``: 4over6 off. The environment is ignored.
+        - :class:`NVFP44Over6Config`: on with exactly that recipe. The
+          environment is ignored.
 
     Returns
     -------
     Tuple[torch.Tensor, torch.Tensor]
         Packed FP4 values of shape ``[M, K/2]`` and their scale factors.
     """
+    # Resolve once at the public boundary; the kernel driver receives the
+    # resolved recipe (``None`` = off) and does not read the environment again.
+    nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
     if sf_vec_size != 16:
         raise NotImplementedError(
             "sf_vec_size can only be 16 for silu_and_mul_nvfp4_quantize"
@@ -860,12 +1028,12 @@ def silu_and_mul_nvfp4_quantize(
     k = input.shape[-1] // 2
     assert k % sf_vec_size == 0
 
-    # Reject pre-Blackwell GPUs before CuTe-DSL compilation.
+    # Reject unsupported GPUs before CuTe-DSL compilation.
     major, minor = get_compute_capability(input.device)
-    if major < 10:
+    if major < 8 or major == 9:
         raise RuntimeError(
-            "silu_and_mul_nvfp4_quantize requires a Blackwell GPU (SM100+, compute "
-            f"capability >= 10.0); got SM{major}{minor}."
+            "silu_and_mul_nvfp4_quantize requires an SM8x or SM100+ GPU; "
+            f"got SM{major}{minor}."
         )
 
     from ..cute_dsl import is_cute_dsl_available
@@ -892,6 +1060,46 @@ def silu_and_mul_nvfp4_quantize(
         global_scale,
         sf_layout=sf_layout,
         enable_pdl=enable_pdl,
+        nvfp4_4over6=nvfp4_4over6_config,
+    )
+
+
+def _resolve_fp4_quantize_recipe(
+    input: torch.Tensor,
+    sf_vec_size: int,
+    sf_use_ue8m0: bool,
+    nvfp4_4over6: Optional[NVFP44Over6Config],
+) -> Optional[NVFP44Over6Config]:
+    # MXFP4 never reads the environment; only an explicit recipe is an error.
+    is_mxfp4 = sf_vec_size != 16 or sf_use_ue8m0
+    explicit = nvfp4_4over6 is not _UNSET
+    if is_mxfp4:
+        if explicit and nvfp4_4over6 is not None:
+            raise ValueError(
+                "nvfp4_4over6 applies to NVFP4 only (sf_vec_size=16, "
+                f"sf_use_ue8m0=False); got sf_vec_size={sf_vec_size}, "
+                f"sf_use_ue8m0={sf_use_ue8m0}."
+            )
+        return None
+
+    nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
+    if (
+        explicit
+        and nvfp4_4over6_config is not None
+        and input.dtype in _FP8_TO_FP4_INPUT_DTYPES
+    ):
+        raise nvfp4_4over6_fp8_input_error(input.dtype)
+    return nvfp4_4over6_config
+
+
+def _fp4_quantize_cute_dsl_parameter_error(
+    sf_vec_size: int, sf_use_ue8m0: bool
+) -> ValueError:
+    return ValueError(
+        f"CuTe-DSL backend does not support sf_vec_size={sf_vec_size} with "
+        f"sf_use_ue8m0={sf_use_ue8m0}. Supported: "
+        f"(sf_vec_size=16, sf_use_ue8m0=False) for NVFP4, "
+        f"(sf_vec_size=32, sf_use_ue8m0=True) for MXFP4."
     )
 
 
@@ -905,7 +1113,11 @@ def fp4_quantize(
     is_sf_8x4_layout: bool = False,
     is_global_scale_inversed: bool = False,
     enable_pdl: Optional[bool] = None,
-    backend: str = "cuda",
+    backend: str = "auto",
+    # Appended last so existing positional construction keeps working.
+    nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
+    *,
+    batch_invariant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     r"""Quantize input tensor to FP4 format.
 
@@ -940,14 +1152,45 @@ def fp4_quantize(
     backend : str
         Backend to use for quantization:
 
-        - ``"cuda"``: stable CUDA kernel (default).
-        - ``"cute-dsl"``: CuTe-DSL kernel (SM100+, **experimental**).
+        - ``"auto"`` (default): the CUDA kernel, or the batch-invariant class
+          under ``batch_invariant=True`` (which requires ``"auto"``).
+        - ``"cuda"``: stable CUDA kernel on SM8x and SM100+.
+        - ``"cute-dsl"``: CuTe-DSL kernel (SM8x and SM100+, **experimental**).
           Supported combinations:
 
           * ``sf_vec_size=16, sf_use_ue8m0=False``: all layouts,
             fp16/bf16/fp8 (NVFP4).
           * ``sf_vec_size=32, sf_use_ue8m0=True``: all layouts, fp16/bf16
             (MXFP4).
+    nvfp4_4over6 : NVFP44Over6Config or None
+        NVFP4 "4over6" scale-candidate search. Requires fp16 / bf16 input.
+
+        - omitted (the default): read the legacy ``FLASHINFER_NVFP4_4OVER6*``
+          environment variables.
+        - ``None``: 4over6 off. The environment is ignored.
+        - :class:`NVFP44Over6Config`: on with exactly that recipe. The
+          environment is ignored.
+
+    batch_invariant : bool
+        Run the batch-invariant class of the recipe instead of a backend:
+        ``nvfp4.quant`` for ``sf_vec_size=16, sf_use_ue8m0=False`` (the
+        per-tensor NVFP4 class; ``global_scale`` None is the scale 1.0 and
+        ``is_global_scale_inversed`` gives it ``1 / global_scale`` by one
+        correctly rounded fp32 division) and ``mxfp4.quant`` for
+        ``sf_vec_size=32, sf_use_ue8m0=True``; the same classes
+        :func:`nvfp4_quantize` and :func:`mxfp4_quantize` run. An explicit
+        ``nvfp4_4over6=NVFP44Over6Config(...)`` with
+        ``err_use_fast_math=False`` runs the per-tensor 4over6 class of its
+        error mode instead (``nvfp4.quant.4over6.mae`` / ``.mse``;
+        ``fingerprint("nvfp4_quantize_4over6", err_mode=)``). Other recipes,
+        fp8 input, a 4over6 recipe with ``err_use_fast_math=True`` and a
+        4over6 recipe enabled only through the ``FLASHINFER_NVFP4_4OVER6``
+        environment (``nvfp4_4over6`` omitted: the class is selected by the
+        call's arguments, never by the environment) raise
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
+        instead of falling back; an explicit recipe with MXFP4 parameters is
+        the operator's own ``ValueError``, raised before the class is reached.
+        See ``flashinfer/batch_invariant/README.md``.
 
     Returns
     -------
@@ -964,20 +1207,70 @@ def fp4_quantize(
         or ``sf_vec_size`` other than 16 or 32).
     ValueError
         If the ``"cute-dsl"`` backend is requested for an unsupported
-        parameter combination.
+        parameter combination, or if an explicit ``nvfp4_4over6`` recipe is
+        combined with MXFP4 parameters (``sf_vec_size=32`` /
+        ``sf_use_ue8m0=True``) or with fp8 input, none of which has a
+        4over6 candidate search.
 
     Warnings
     --------
     The ``"cute-dsl"`` backend is **experimental** and not part of the
     stable API.  It may change or be removed in future versions without
     notice.
+
+    Notes
+    -----
+    Build the global scale from the same recipe:
+    ``flashinfer.make_nvfp4_global_scale(..., nvfp4_4over6_config=<same value>)``.
     """
     if sf_vec_size != 16 and sf_vec_size != 32:
         raise NotImplementedError("sf_vec_size can only be 16 or 32")
 
-    # The quantize kernel reads global_scale as float32 on input's device. Normalize
-    # so a bf16/fp16 or off-device scale isn't misread byte-wise / cross-device-read
-    # into corrupt scale factors. This is a no-op when already float32 on input.device.
+    # Resolve exactly once; backends receive the resolved recipe (None = off).
+    # CUDA historically ignores environment-only recipes for FP8 input, while
+    # CuTe-DSL rejects them as well as explicit ones.
+    nvfp4_4over6_config = _resolve_fp4_quantize_recipe(
+        input, sf_vec_size, sf_use_ue8m0, nvfp4_4over6
+    )
+    if batch_invariant:
+        if backend != "auto":
+            raise ValueError(
+                "fp4_quantize: batch_invariant=True requires backend='auto' "
+                f"(got backend={backend!r})"
+            )
+        from ..batch_invariant.quantization.nvfp4_api import (
+            fp4_quantize_batch_invariant,
+        )
+
+        return fp4_quantize_batch_invariant(
+            input,
+            global_scale,
+            sf_vec_size,
+            sf_use_ue8m0,
+            is_sf_swizzled_layout,
+            is_sf_8x4_layout,
+            is_global_scale_inversed,
+            enable_pdl,
+            nvfp4_4over6_config,
+            nvfp4_4over6 is not _UNSET,
+        )
+    if backend == "auto":
+        backend = "cuda"
+
+    if backend == "cute-dsl":
+        if nvfp4_4over6_config is not None and input.dtype in _FP8_TO_FP4_INPUT_DTYPES:
+            raise nvfp4_4over6_fp8_input_error(input.dtype)
+        if not (
+            (sf_vec_size == 16 and not sf_use_ue8m0)
+            or (sf_vec_size == 32 and sf_use_ue8m0)
+        ):
+            raise _fp4_quantize_cute_dsl_parameter_error(sf_vec_size, sf_use_ue8m0)
+
+    if backend in ("cuda", "cute-dsl"):
+        _check_block_scale_quantization_support(input.device, "fp4_quantize")
+
+    # Normalize only after validation: the kernel reads an fp32 device scale.
+    # The batch-invariant path normalizes its scale in its own entry point.
     if global_scale is not None:
         global_scale = global_scale.to(device=input.device, dtype=torch.float32)
 
@@ -990,9 +1283,12 @@ def fp4_quantize(
             is_sf_swizzled_layout,
             is_sf_8x4_layout,
             enable_pdl,
+            nvfp4_4over6_config,
         )
     elif backend != "cuda":
-        raise ValueError(f"Unknown backend: {backend}. Must be 'cuda' or 'cute-dsl'.")
+        raise ValueError(
+            f"Unknown backend: {backend}. Must be 'auto', 'cuda' or 'cute-dsl'."
+        )
 
     # for column major input, we need to transpose the input
     is_column_major = input.stride(-2) == 1
@@ -1013,6 +1309,7 @@ def fp4_quantize(
         is_sf_8x4_layout,
         is_global_scale_inversed,
         enable_pdl,
+        nvfp4_4over6_code(nvfp4_4over6_config),
     )
     # Swizzled sf includes row/column padding from block_scale_interleave
     # (rows to multiple of 128, cols to multiple of 4), so we use the padded
@@ -1039,15 +1336,21 @@ def _fp4_quantize_custom_op(
     is_sf_swizzled_layout: bool = True,
     is_sf_8x4_layout: bool = False,
     enable_pdl: Optional[bool] = None,
+    # Appended last so existing positional construction keeps working. A flat
+    # int because only primitives cross the torch.library boundary.
+    nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    # Keyword forwarding: positional forwarding once landed ``enable_pdl`` in
+    # ``is_global_scale_inversed`` and silently inverted the global scale.
     return fp4_quantize(
         input,
         global_scale,
         sf_vec_size,
         sf_use_ue8m0,
-        is_sf_swizzled_layout,
-        is_sf_8x4_layout,
-        enable_pdl,
+        is_sf_swizzled_layout=is_sf_swizzled_layout,
+        is_sf_8x4_layout=is_sf_8x4_layout,
+        enable_pdl=enable_pdl,
+        nvfp4_4over6=nvfp4_4over6_from_code(nvfp4_4over6_code),
     )
 
 
@@ -1060,6 +1363,8 @@ def _fp4_quantize_fake(
     is_sf_swizzled_layout: bool = True,
     is_sf_8x4_layout: bool = False,
     enable_pdl: Optional[bool] = None,
+    # Output shapes do not depend on the recipe; accepted and ignored.
+    nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     is_column_major = input.stride(-2) == 1
     if is_column_major:
@@ -1096,8 +1401,13 @@ def _fp4_quantize_cute_dsl(
     is_sf_swizzled_layout: bool,
     is_sf_8x4_layout: bool,
     enable_pdl: Optional[bool],
+    nvfp4_4over6: Optional[NVFP44Over6Config],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """CuTe-DSL dispatch for fp4_quantize. Maps parameters to the appropriate kernel."""
+    """CuTe-DSL dispatch for fp4_quantize. Maps parameters to the appropriate kernel.
+
+    ``nvfp4_4over6`` is the **resolved** recipe (``None`` = off) from
+    :func:`fp4_quantize`; the MXFP4 kernel takes no recipe.
+    """
     from ..cute_dsl import is_cute_dsl_available
 
     if not is_cute_dsl_available():
@@ -1120,7 +1430,11 @@ def _fp4_quantize_cute_dsl(
             sf_layout = _nvfp4_kernels.SF_LAYOUT_128x4
 
         return _nvfp4_kernels.nvfp4_quantize_cute_dsl(
-            input, global_scale, sf_layout=sf_layout, enable_pdl=enable_pdl
+            input,
+            global_scale,
+            sf_layout=sf_layout,
+            enable_pdl=enable_pdl,
+            nvfp4_4over6=nvfp4_4over6,
         )
 
     elif sf_vec_size == 32 and sf_use_ue8m0:
@@ -1143,16 +1457,13 @@ def _fp4_quantize_cute_dsl(
         )
 
     else:
-        raise ValueError(
-            f"CuTe-DSL backend does not support sf_vec_size={sf_vec_size} with "
-            f"sf_use_ue8m0={sf_use_ue8m0}. Supported: "
-            f"(sf_vec_size=16, sf_use_ue8m0=False) for NVFP4, "
-            f"(sf_vec_size=32, sf_use_ue8m0=True) for MXFP4."
-        )
+        raise _fp4_quantize_cute_dsl_parameter_error(sf_vec_size, sf_use_ue8m0)
 
 
 @flashinfer_api
-def block_scale_interleave(unswizzled_sf: torch.Tensor) -> torch.Tensor:
+def block_scale_interleave(
+    unswizzled_sf: torch.Tensor, *, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
     r"""Swizzle a block-scale tensor for FP4 layouts.
 
     Reorders an unswizzled FP4 block-scale tensor to optimize memory access
@@ -1163,6 +1474,10 @@ def block_scale_interleave(unswizzled_sf: torch.Tensor) -> torch.Tensor:
     ----------
     unswizzled_sf : torch.Tensor
         Input scale-factor tensor with dtype ``uint8`` or ``bfloat16``.
+    out : Optional[torch.Tensor]
+        Preallocated contiguous, flat swizzled output on the input device,
+        with the same dtype and padded size. Reusing it preserves its address
+        across CUDA Graph captures and replay.
 
     Returns
     -------
@@ -1179,6 +1494,8 @@ def block_scale_interleave(unswizzled_sf: torch.Tensor) -> torch.Tensor:
     ------
     AssertionError
         If the input dtype is not ``uint8`` or ``bfloat16``.
+    ValueError
+        If ``out`` has an incompatible device, dtype, size, or layout.
     """
     # TODO(shuw): check input dtype is uint8
     assert (
@@ -1187,6 +1504,27 @@ def block_scale_interleave(unswizzled_sf: torch.Tensor) -> torch.Tensor:
 
     major, minor = get_compute_capability(unswizzled_sf.device)
     device_arch = f"{major * 10 + minor}"
+
+    if out is not None:
+        num_experts = unswizzled_sf.shape[0] if unswizzled_sf.ndim == 3 else 1
+        size = num_experts * _compute_swizzled_layout_sf_size(
+            unswizzled_sf.shape[-2], unswizzled_sf.shape[-1], 128
+        )
+        if (
+            out.device != unswizzled_sf.device
+            or out.dtype != unswizzled_sf.dtype
+            or out.shape != (size,)
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                "block_scale_interleave out must be a contiguous flat tensor "
+                f"of shape ({size},), dtype {unswizzled_sf.dtype}, "
+                f"on {unswizzled_sf.device}"
+            )
+        get_fp4_quantization_module(device_arch).block_scale_interleave_sm100_out(
+            unswizzled_sf, out
+        )
+        return out
 
     return get_fp4_quantization_module(device_arch).block_scale_interleave_sm100(
         unswizzled_sf,
@@ -1221,7 +1559,8 @@ def e2m1_and_ufp8sf_scale_to_float(
     ufp8_scale_tensor : torch.Tensor
         Scale-factor tensor in UFP8 format with dtype ``uint8``.
     global_scale_tensor : torch.Tensor, optional
-        Global scale factor of shape ``[1]`` and dtype ``float32``.
+        Global scale factor of shape ``[1]`` and dtype ``float32``.  On SM8x
+        and SM100+ it applies to E4M3 scales (``ufp8_type=1``) only.
     sf_vec_size : int
         Scale-factor vector size.  Defaults to ``16``.
     ufp8_type : int
@@ -1246,6 +1585,22 @@ def e2m1_and_ufp8sf_scale_to_float(
         torch.device("cuda:0")
     )  # select any cuda device to get a compute capability
     if major * 10 + minor < 90:
+        if major >= 8 and ufp8_type != 1:
+            # SM80 to SM89 dequantize both layouts here under the host op's
+            # contract, which applies the global scale to E4M3 scales only.
+            global_scale_tensor = None
+        if major >= 8 and is_sf_swizzled_layout:
+            # Untile the 128x4 or 8x4 scales into rows for the fallback.
+            rows = 8 if is_sf_8x4_layout else 128
+            m, sf_cols = e2m1_tensor.shape[0], e2m1_tensor.shape[1] * 2 // sf_vec_size
+            m_pad, cols_pad = round_up(m, rows), round_up(sf_cols, 4)
+            tile = (8, 4) if is_sf_8x4_layout else (32, 4, 4)
+            ufp8_scale_tensor = (
+                ufp8_scale_tensor.reshape(m_pad // rows, cols_pad // 4, *tile)
+                .transpose(1, 2 if is_sf_8x4_layout else 3)
+                .reshape(m_pad, cols_pad)[:m, :sf_cols]
+            )
+            is_sf_swizzled_layout = False
         # No kernel available; use pure-PyTorch fallback
         return _e2m1_and_ufp8sf_scale_to_float_cpu(
             e2m1_tensor,
@@ -1255,6 +1610,9 @@ def e2m1_and_ufp8sf_scale_to_float(
             ufp8_type,
             is_sf_swizzled_layout,
         )
+    if major == 8 and global_scale_tensor is None:
+        # As in the host fallback above: no global scale is 1.0.
+        global_scale_tensor = torch.ones(1, dtype=torch.float32)
     device_arch = f"{major * 10 + minor}"
     return get_fp4_quantization_module(
         device_arch
@@ -1329,17 +1687,33 @@ def shuffle_matrix_sf_a(
     return block_scale_interleave(w_shuffled)
 
 
+def _quantize_target_device(a: torch.Tensor) -> torch.device:
+    dev = getattr(a, "device", None)
+    if isinstance(dev, torch.device) and dev.type == "cuda":
+        return dev
+    return torch.device("cuda", torch.cuda.current_device())
+
+
+def _as_cuda(a: torch.Tensor) -> torch.Tensor:
+    return a if getattr(a, "is_cuda", False) else a.cuda()
+
+
 @flashinfer_api(trace=nvfp4_quantize_trace)
 def nvfp4_quantize(
-    a,
-    a_global_sf,
+    a: torch.Tensor,
+    a_global_sf: Union[torch.Tensor, float],
     sfLayout=SfLayout.layout_128x4,
     do_shuffle=False,
     sf_vec_size=16,
     enable_pdl=None,
-    backend: str = "cuda",
+    backend: str = "auto",
     per_token_activation: bool = False,
     expanded_idx_to_permuted_idx: Optional[torch.Tensor] = None,
+    out_scale: Optional[torch.Tensor] = None,
+    # Appended last so existing positional construction keeps working.
+    nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
+    *,
+    batch_invariant: bool = False,
 ):
     r"""Quantize input tensor to NVFP4 format.
 
@@ -1364,12 +1738,18 @@ def nvfp4_quantize(
     backend : str
         Backend to use for quantization:
 
-        - ``"cuda"``: stable CUDA kernel (default).
-        - ``"cute-dsl"``: CuTe-DSL kernel (SM100+, **experimental**);
+        - ``"auto"`` (default): ``"cuda"``, or the batch-invariant kernel
+          under ``batch_invariant=True`` (which requires ``"auto"``).
+        - ``"cuda"``: stable CUDA kernel on SM8x and SM100+.
+        - ``"cute-dsl"``: CuTe-DSL kernel (SM8x and SM100+, **experimental**);
           supports all ``sfLayout`` values
           (``layout_128x4`` / ``layout_8x4`` / ``layout_linear``)
           and input dtypes fp16/bf16/float8_e4m3fn, but only
           ``sf_vec_size == 16``.
+        - ``"cake"``: generated Cake per-token kernel (SM100/SM103,
+          **experimental**, explicit opt-in); ``per_token_activation=True``
+          with ``layout_128x4``, no shuffle and fp16/bf16 input only, outputs
+          bitwise equal to ``"cute-dsl"``.
     per_token_activation : bool
         Whether to use per-token NVFP4 activation scaling.  In this mode
         ``a_global_sf`` is the inverse base scale multiplier (typically
@@ -1378,6 +1758,46 @@ def nvfp4_quantize(
     expanded_idx_to_permuted_idx : torch.Tensor, optional
         Optional row-remapping buffer for per-token activation
         quantization.
+    out_scale : torch.Tensor, optional
+        Scalar the returned per-token scales are multiplied by.  Only for
+        ``per_token_activation=True`` with ``backend="cute-dsl"`` or
+        ``backend="cake"``.  Does not change the quantized values.
+    nvfp4_4over6 : NVFP44Over6Config or None
+        NVFP4 "4over6" scale-candidate search. Requires fp16 / bf16 input.
+
+        - omitted (the default): read the legacy ``FLASHINFER_NVFP4_4OVER6*``
+          environment variables.
+        - ``None``: 4over6 off. The environment is ignored.
+        - :class:`NVFP44Over6Config`: on with exactly that recipe. The
+          environment is ignored.
+    batch_invariant : bool
+        ``True`` runs the batch-invariant NVFP4 quantization class in place
+        of the backends (requires ``backend="auto"``): a row's bits depend on
+        its values and the global scale alone, not on the batch it is
+        quantized in, its position, the configuration chosen or the SM count,
+        and the result is deterministic. Per-tensor (the class
+        ``nvfp4.quant``: ``a_global_sf`` is an input;
+        ``flashinfer.batch_invariant.fingerprint("nvfp4_quantize")``) and
+        per-token (``nvfp4.quant.pertoken``: the row's scale is derived from
+        its amax; ``fingerprint("nvfp4_quantize_per_token", K=)``), all three
+        scale-factor layouts and ``do_shuffle``. An explicit
+        ``nvfp4_4over6=NVFP44Over6Config(...)`` with
+        ``err_use_fast_math=False`` runs the 4over6 class of that recipe
+        instead: per tensor ``nvfp4.quant.4over6.mae`` / ``.mse``
+        (``fingerprint("nvfp4_quantize_4over6", err_mode=)``), per token
+        ``nvfp4.quant.4over6.<mode>.pertoken.e4m3max448`` / ``256``
+        (``fingerprint("nvfp4_quantize_4over6_per_token", err_mode=,
+        e4m3_max=, K=)``). The class is selected by the call's arguments,
+        never by the environment: a 4over6 recipe enabled only through the
+        ``FLASHINFER_NVFP4_4OVER6`` environment (``nvfp4_4over6`` omitted)
+        raises, as do a recipe with ``err_use_fast_math=True``,
+        ``sf_vec_size != 16``, an fp8 input, ``expanded_idx_to_permuted_idx``
+        and ``out_scale``
+        (:class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`;
+        nothing falls back). Per token a host ``a_global_sf`` that
+        contradicts the recipe's ``e4m3_max`` raises ``ValueError``; a device
+        tensor is not read and is taken as given. See
+        ``flashinfer/batch_invariant/README.md``.
 
     Returns
     -------
@@ -1393,13 +1813,89 @@ def nvfp4_quantize(
     The ``"cute-dsl"`` backend is **experimental** and not part of the
     stable API.  It may change or be removed in future versions without
     notice.
+
+    Notes
+    -----
+    Build the global scale from the same recipe:
+    ``flashinfer.make_nvfp4_global_scale(..., nvfp4_4over6_config=<same value>)``.
+    With ``per_token_activation=True`` the pairing is checked when
+    ``nvfp4_4over6`` is explicit and ``a_global_sf`` is readable without a
+    device synchronization.
     """
+    nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
+    nvfp4_4over6_is_explicit = nvfp4_4over6 is not _UNSET
+    if batch_invariant:
+        if backend != "auto":
+            raise ValueError(
+                "nvfp4_quantize: batch_invariant=True requires backend='auto' "
+                f"(got backend={backend!r})"
+            )
+        from ..batch_invariant.quantization.nvfp4_api import (
+            nvfp4_quantize_batch_invariant,
+        )
+
+        return nvfp4_quantize_batch_invariant(
+            a,
+            a_global_sf,
+            sfLayout,
+            do_shuffle,
+            sf_vec_size,
+            enable_pdl,
+            per_token_activation,
+            expanded_idx_to_permuted_idx,
+            out_scale,
+            nvfp4_4over6_config,
+            nvfp4_4over6_is_explicit=nvfp4_4over6_is_explicit,
+        )
+    if backend == "auto":
+        backend = "cuda"
     if per_token_activation:
         if sf_vec_size != 16:
             raise ValueError(
                 "Per-token NVFP4 quantization only supports sf_vec_size=16"
             )
+        if out_scale is not None and backend not in ("cute-dsl", "cake"):
+            raise ValueError(
+                "out_scale is only supported with backend='cute-dsl' or 'cake'"
+            )
+    elif out_scale is not None:
+        raise ValueError("out_scale is only supported with per_token_activation=True")
 
+    if per_token_activation:
+        if backend == "cute-dsl" and expanded_idx_to_permuted_idx is not None:
+            raise ValueError(
+                "CuTe-DSL per-token NVFP4 quantization does not support "
+                "expanded_idx_to_permuted_idx"
+            )
+        if (
+            backend in ("cuda", "cute-dsl")
+            and nvfp4_4over6_is_explicit
+            and not isinstance(a_global_sf, torch.Tensor)
+        ):
+            _check_per_token_global_scale(float(a_global_sf), nvfp4_4over6_config)
+    elif backend == "cuda":
+        if expanded_idx_to_permuted_idx is not None:
+            raise ValueError(
+                "expanded_idx_to_permuted_idx is only supported with per_token_activation=True"
+            )
+        # fp4_quantize performs the same pure recipe validation after the copy.
+        # Other sf_vec_size values retain its preceding NotImplementedError.
+        if nvfp4_4over6_is_explicit and sf_vec_size in (16, 32):
+            _resolve_fp4_quantize_recipe(a, sf_vec_size, False, nvfp4_4over6)
+    elif backend == "cute-dsl":
+        if sf_vec_size != 16:
+            raise ValueError(
+                f"CuTe-DSL backend only supports sf_vec_size=16, got {sf_vec_size}"
+            )
+        if nvfp4_4over6_config is not None and a.dtype in _FP8_TO_FP4_INPUT_DTYPES:
+            raise nvfp4_4over6_fp8_input_error(a.dtype)
+
+    if backend in ("cuda", "cute-dsl"):
+        _check_block_scale_quantization_support(
+            _quantize_target_device(a), "nvfp4_quantize"
+        )
+
+    if per_token_activation:
         sf_layout = SfLayout.layout_linear if do_shuffle else sfLayout
         if do_shuffle:
             assert sfLayout == SfLayout.layout_128x4
@@ -1410,9 +1906,12 @@ def nvfp4_quantize(
                 if isinstance(a_global_sf, torch.Tensor)
                 else float(a_global_sf)
             )
-            a_cuda = a.cuda()
+            # Free: this path already materialized the scale on the host above.
+            if nvfp4_4over6_is_explicit and isinstance(a_global_sf, torch.Tensor):
+                _check_per_token_global_scale(scale_inv, nvfp4_4over6_config)
+            a_cuda = _as_cuda(a)
             expanded_idx_to_permuted_idx_cuda = (
-                expanded_idx_to_permuted_idx.cuda()
+                expanded_idx_to_permuted_idx.to(device=a_cuda.device)
                 if expanded_idx_to_permuted_idx is not None
                 else None
             )
@@ -1425,15 +1924,11 @@ def nvfp4_quantize(
                 scale_inv,
                 expanded_idx_to_permuted_idx_cuda,
                 sf_layout.value,
+                nvfp4_4over6_code(nvfp4_4over6_config),
             )
         elif backend == "cute-dsl":
             from ..cute_dsl import is_cute_dsl_available
 
-            if expanded_idx_to_permuted_idx is not None:
-                raise ValueError(
-                    "CuTe-DSL per-token NVFP4 quantization does not support "
-                    "expanded_idx_to_permuted_idx"
-                )
             if not is_cute_dsl_available():
                 raise RuntimeError(
                     "CuTe-DSL backend requested but CuTe-DSL is not available. "
@@ -1451,25 +1946,54 @@ def nvfp4_quantize(
                 SfLayout.layout_8x4: SF_LAYOUT_8x4,
                 SfLayout.layout_linear: SF_LAYOUT_LINEAR,
             }
+            # Device-tensor scales remain unchecked: reading them would add a
+            # stream synchronization and be illegal under CUDA graph capture.
             a_fp4, a_sf, per_token_scale = nvfp4_quantize_per_token_cute_dsl(
-                a.cuda(),
-                (
-                    a_global_sf.cuda()
-                    if isinstance(a_global_sf, torch.Tensor)
-                    else a_global_sf
-                ),
+                _as_cuda(a),
+                a_global_sf,
                 sf_layout=_sf_layout_map[sf_layout],
                 enable_pdl=enable_pdl,
+                out_scale=out_scale,
+                nvfp4_4over6=nvfp4_4over6_config,
             )
+        elif backend == "cake":
+            # Experimental generated-program backend (explicit opt-in).
+            if expanded_idx_to_permuted_idx is not None:
+                raise ValueError(
+                    "the cake per-token NVFP4 quantization does not support "
+                    "expanded_idx_to_permuted_idx"
+                )
+            if do_shuffle or sf_layout != SfLayout.layout_128x4:
+                raise ValueError(
+                    "the cake per-token NVFP4 quantization writes the 128x4 scale "
+                    "layout only (sfLayout=SfLayout.layout_128x4, do_shuffle=False)"
+                )
+            if nvfp4_4over6_config is not None:
+                raise ValueError(
+                    "the cake per-token NVFP4 quantization implements the plain "
+                    "NVFP4 recipe only (no 4over6 scale-candidate search); pass "
+                    "nvfp4_4over6=None or use backend='cute-dsl'"
+                )
+            if nvfp4_4over6_is_explicit and not isinstance(a_global_sf, torch.Tensor):
+                _check_per_token_global_scale(float(a_global_sf), nvfp4_4over6_config)
+            from ..experimental.cake_nvfp4_per_token.cake_backend import (
+                nvfp4_quantize_per_token as _cake_nvfp4_quantize_per_token,
+            )
+
+            warn_experimental_backend_once("nvfp4_quantize", "cake")
+            a_cuda = _as_cuda(a)
+            with torch.cuda.device(a_cuda.device):
+                a_fp4, a_sf, per_token_scale = _cake_nvfp4_quantize_per_token(
+                    a_cuda,
+                    a_global_sf,
+                    out_scale=out_scale,
+                    enable_pdl=enable_pdl,
+                )
         else:
             raise ValueError(
-                f"Unknown backend: {backend}. Must be 'cuda' or 'cute-dsl'."
+                f"Unknown backend: {backend}. Must be 'cuda', 'cute-dsl' or 'cake'."
             )
     elif backend == "cuda":
-        if expanded_idx_to_permuted_idx is not None:
-            raise ValueError(
-                "expanded_idx_to_permuted_idx is only supported with per_token_activation=True"
-            )
         if do_shuffle:
             assert sfLayout == SfLayout.layout_128x4
             is_sf_swizzled_layout = False
@@ -1477,15 +2001,23 @@ def nvfp4_quantize(
         else:
             is_sf_swizzled_layout = sfLayout != SfLayout.layout_linear
             is_sf_8x4_layout = sfLayout == SfLayout.layout_8x4
+        if not isinstance(a_global_sf, torch.Tensor):
+            raise TypeError(
+                "a_global_sf must be a tensor unless per_token_activation=True"
+            )
 
+        # Forward the caller's setting, not the resolved recipe: fp4_quantize
+        # is a public boundary that resolves for itself, and only an explicit
+        # recipe makes fp8 input an error there.
         a_fp4, a_sf = fp4_quantize(
-            a.cuda(),
-            a_global_sf.cuda(),
+            _as_cuda(a),
+            a_global_sf,
             sf_vec_size,
             sf_use_ue8m0=False,
             is_sf_swizzled_layout=is_sf_swizzled_layout,
             is_sf_8x4_layout=is_sf_8x4_layout,
             enable_pdl=enable_pdl,
+            nvfp4_4over6=nvfp4_4over6,
         )
     elif backend == "cute-dsl":
         from ..cute_dsl import is_cute_dsl_available
@@ -1494,10 +2026,6 @@ def nvfp4_quantize(
             raise RuntimeError(
                 "CuTe-DSL backend requested but CuTe-DSL is not available. "
                 "Please install the required dependencies."
-            )
-        if sf_vec_size != 16:
-            raise ValueError(
-                f"CuTe-DSL backend only supports sf_vec_size=16, got {sf_vec_size}"
             )
         from .kernels.nvfp4_quantize import (
             SF_LAYOUT_128x4,
@@ -1518,10 +2046,21 @@ def nvfp4_quantize(
             sf_layout_int = _sf_layout_map[sfLayout]
 
         a_fp4, a_sf = nvfp4_quantize_cute_dsl(
-            a.cuda(), a_global_sf, sf_layout=sf_layout_int, enable_pdl=enable_pdl
+            _as_cuda(a),
+            a_global_sf,
+            sf_layout=sf_layout_int,
+            enable_pdl=enable_pdl,
+            nvfp4_4over6=nvfp4_4over6_config,
+        )
+    elif backend == "cake":
+        raise ValueError(
+            "backend='cake' implements per_token_activation=True only; use "
+            "'cuda' or 'cute-dsl' for the global-scale quantization"
         )
     else:
-        raise ValueError(f"Unknown backend: {backend}. Must be 'cuda' or 'cute-dsl'.")
+        raise ValueError(
+            f"Unknown backend: {backend}. Must be 'cuda', 'cute-dsl' or 'cake'."
+        )
 
     if do_shuffle:
         epilogue_tile_m = 128
@@ -1545,9 +2084,11 @@ def nvfp4_quantize(
 @flashinfer_api(trace=mxfp4_quantize_trace)
 def mxfp4_quantize(
     a: torch.Tensor,
-    backend: str = "cuda",
+    backend: str = "auto",
     enable_pdl: Optional[bool] = None,
     sfLayout: SfLayout = SfLayout.layout_128x4,
+    *,
+    batch_invariant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     r"""Quantize input tensor to MXFP4 format.
 
@@ -1558,8 +2099,10 @@ def mxfp4_quantize(
     backend : str
         Backend to use for quantization:
 
-        - ``"cuda"``: stable CUDA kernel (default).
-        - ``"cute-dsl"``: CuTe-DSL kernel (SM100+, **experimental**).
+        - ``"auto"`` (default): ``"cuda"``, or the batch-invariant kernel
+          under ``batch_invariant=True`` (which requires ``"auto"``).
+        - ``"cuda"``: stable CUDA kernel on SM8x and SM100+.
+        - ``"cute-dsl"``: CuTe-DSL kernel (SM8x and SM100+, **experimental**).
     enable_pdl : bool, optional
         Whether to enable Programmatic Dependent Launch.  Only used when
         ``backend == "cute-dsl"``.  Auto-detected from device capability
@@ -1568,6 +2111,17 @@ def mxfp4_quantize(
         Scale-factor layout.  Defaults to ``SfLayout.layout_128x4``.
         Supported layouts are ``layout_128x4``, ``layout_8x4``, and
         ``layout_linear``.
+    batch_invariant : bool
+        ``True`` runs the batch-invariant MXFP4 quantization class in place
+        of the backends (requires ``backend="auto"``): a row's bits depend on
+        its values alone, not on the batch it is quantized in, its position,
+        the configuration chosen or the SM count, and the result is
+        deterministic. The dataflow is TransformerEngine's MX chain carried
+        to e2m1, fingerprinted as
+        ``flashinfer.batch_invariant.fingerprint("mxfp4_quantize")``.
+        Unsupported inputs raise
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
+        instead of falling back. See ``flashinfer/batch_invariant/README.md``.
 
     Returns
     -------
@@ -1584,6 +2138,23 @@ def mxfp4_quantize(
     notice.  Use at your own risk for production workloads.
     """
     sfLayout = SfLayout(sfLayout)
+    if batch_invariant:
+        if backend != "auto":
+            raise ValueError(
+                "mxfp4_quantize: batch_invariant=True requires backend='auto' "
+                f"(got backend={backend!r})"
+            )
+        from ..batch_invariant.quantization.mx_api import (
+            mxfp4_quantize_batch_invariant,
+        )
+
+        return mxfp4_quantize_batch_invariant(a, sfLayout, enable_pdl)
+    if backend == "auto":
+        backend = "cuda"
+    if backend in ("cuda", "cute-dsl"):
+        _check_block_scale_quantization_support(
+            _quantize_target_device(a), "mxfp4_quantize"
+        )
     if backend == "cute-dsl":
         from ..cute_dsl import is_cute_dsl_available
 
@@ -1606,22 +2177,25 @@ def mxfp4_quantize(
         }
 
         return mxfp4_quantize_cute_dsl(
-            a, sf_layout=_sf_layout_map[sfLayout], enable_pdl=enable_pdl
+            _as_cuda(a), sf_layout=_sf_layout_map[sfLayout], enable_pdl=enable_pdl
         )
     elif backend == "cuda":
         is_sf_swizzled_layout = sfLayout != SfLayout.layout_linear
         is_sf_8x4_layout = sfLayout == SfLayout.layout_8x4
         a_fp4, a_sf = fp4_quantize(
-            a.cuda(),
+            _as_cuda(a),
             global_scale=None,
             sf_vec_size=32,
             sf_use_ue8m0=True,
             is_sf_swizzled_layout=is_sf_swizzled_layout,
             is_sf_8x4_layout=is_sf_8x4_layout,
+            enable_pdl=enable_pdl,
         )
         return a_fp4, a_sf
     else:
-        raise ValueError(f"Unknown backend: {backend}. Must be 'cuda' or 'cute-dsl'.")
+        raise ValueError(
+            f"Unknown backend: {backend}. Must be 'auto', 'cuda' or 'cute-dsl'."
+        )
 
 
 @flashinfer_api
@@ -1702,6 +2276,8 @@ def nvfp4_batched_quantize(
     a,
     a_global_sf,
     sf_vec_size=16,
+    # Appended last so existing positional construction keeps working.
+    nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
 ):
     r"""Quantize batched input tensor to NVFP4 format.
 
@@ -1713,6 +2289,14 @@ def nvfp4_batched_quantize(
         Global scale factor of shape ``[1]`` with dtype ``float32``.
     sf_vec_size : int
         Scale-factor vector size.  Defaults to ``16``.
+    nvfp4_4over6 : NVFP44Over6Config or None
+        NVFP4 "4over6" scale-candidate search. Requires fp16 / bf16 input.
+
+        - omitted (the default): read the legacy ``FLASHINFER_NVFP4_4OVER6*``
+          environment variables.
+        - ``None``: 4over6 off. The environment is ignored.
+        - :class:`NVFP44Over6Config`: on with exactly that recipe. The
+          environment is ignored.
 
     Returns
     -------
@@ -1724,6 +2308,15 @@ def nvfp4_batched_quantize(
         (M is padded to a multiple of 128 and ``K / sf_vec_size`` is
         rounded up to a multiple of 4).
     """
+    nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
+    # e4m3 input reaches the recipe-less FP8 branch of invokeFP4Quantization;
+    # reject an explicit recipe there, as fp4_quantize does.
+    if (
+        nvfp4_4over6_config is not None
+        and nvfp4_4over6 is not _UNSET
+        and a.dtype in _FP8_TO_FP4_INPUT_DTYPES
+    ):
+        raise nvfp4_4over6_fp8_input_error(a.dtype)
     major, minor = get_compute_capability(a.device)
     device_arch = f"{major * 10 + minor}"
     a_fp4, a_sf = get_fp4_quantization_module(device_arch).fp4_batched_quantize_sm100(
@@ -1731,6 +2324,7 @@ def nvfp4_batched_quantize(
         a_global_sf,
         sf_vec_size,
         False,
+        nvfp4_4over6_code(nvfp4_4over6_config),
     )
     return a_fp4, a_sf
 
@@ -1895,6 +2489,8 @@ def scaled_fp4_grouped_quantize(
     a,
     mask,
     a_global_sf,
+    # Appended last so existing positional construction keeps working.
+    nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
 ):
     r"""Quantize a batched input tensor to NVFP4 with a per-row mask.
 
@@ -1903,9 +2499,19 @@ def scaled_fp4_grouped_quantize(
     a : torch.Tensor
         Input tensor of shape ``[B, M, K]`` with dtype fp16/bf16.
     mask : torch.Tensor
-        Mask tensor applied before quantization.
+        Valid row count per group, shape ``[B]``, dtype ``int32``. Only the
+        first ``mask[b]`` rows of group ``b`` are quantized; the entries of
+        ``x_q`` and ``sf`` for the remaining rows are unspecified.
     a_global_sf : torch.Tensor
-        Global scale factor of shape ``[1]`` with dtype ``float32``.
+        Global scale factor, one per group: shape ``[B]``, dtype ``float32``.
+    nvfp4_4over6 : NVFP44Over6Config or None
+        NVFP4 "4over6" scale-candidate search. Requires fp16 / bf16 input.
+
+        - omitted (the default): read the legacy ``FLASHINFER_NVFP4_4OVER6*``
+          environment variables.
+        - ``None``: 4over6 off. The environment is ignored.
+        - :class:`NVFP44Over6Config`: on with exactly that recipe. The
+          environment is ignored.
 
     Returns
     -------
@@ -1920,6 +2526,7 @@ def scaled_fp4_grouped_quantize(
         of 128 and ``padded_K`` rounds ``K // sf_vec_size`` (with
         ``sf_vec_size = 16``) up to a multiple of 4.
     """
+    nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
     major, minor = get_compute_capability(a.device)
     device_arch = f"{major * 10 + minor}"
     a_fp4, a_sf = get_fp4_quantization_module(
@@ -1928,6 +2535,7 @@ def scaled_fp4_grouped_quantize(
         a,
         a_global_sf,
         mask,
+        nvfp4_4over6_code(nvfp4_4over6_config),
     )
     return a_fp4, a_sf
 
@@ -2050,7 +2658,7 @@ def get_fp4_kv_quantization_module():
 _NVFP4_BLOCK_SIZE = 16
 
 
-@supported_compute_capability([80, 86, 89, 90, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _nvfp4_kv_dequant_check(fp4_data, block_scales, global_scale, output_dtype=None):
     return True
 
@@ -2097,7 +2705,7 @@ def nvfp4_kv_dequantize(
     return output
 
 
-@supported_compute_capability([80, 86, 89, 90, 100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 90, 100, 103, 107, 110, 120, 121])
 def _nvfp4_paged_kv_dequant_check(*args, **kwargs):
     return True
 
@@ -2206,7 +2814,7 @@ def nvfp4_kv_dequantize_paged(
     )
 
 
-@supported_compute_capability([100, 103, 107, 110, 120, 121])
+@supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 110, 120, 121])
 def _nvfp4_kv_quant_check(input, global_scale):
     return True
 
@@ -2219,14 +2827,15 @@ def nvfp4_kv_quantize(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     r"""GPU quantization to the NVFP4 KV-cache format with linear block-scale layout.
 
-    Requires SM100+ (Blackwell) for the ``cvt.rn.satfinite.e2m1x2.f32`` PTX
-    instruction.
+    Requires SM8x or SM100+. On SM8x the E2M1 conversion runs in software, with
+    the same results as the ``cvt.rn.satfinite.e2m1x2.f32`` PTX instruction.
 
     Parameters
     ----------
     input : torch.Tensor
         Input tensor of shape ``[M, K]`` with dtype bf16 or fp16; ``K``
-        must be divisible by 16.
+        must be divisible by 16. It must be contiguous with a 4-byte aligned
+        data pointer; copy an offset view with ``input.clone()``.
     global_scale : torch.Tensor
         Global scale factor of shape ``[1]`` with dtype ``float32``, on the
         same CUDA device as ``input``.
@@ -2242,10 +2851,29 @@ def nvfp4_kv_quantize(
     M, K = input.shape
     if K % _NVFP4_BLOCK_SIZE != 0:
         raise ValueError(f"K dimension ({K}) must be divisible by {_NVFP4_BLOCK_SIZE}")
+    # The SM8x path: its kernel reads one float32 global scale and loads the
+    # input in 4-byte element pairs, which the module does not check.
+    sw_cvt = input.is_cuda and get_compute_capability(input.device)[0] == 8
+    if sw_cvt:
+        if input.dtype not in (torch.float16, torch.bfloat16):
+            raise ValueError(
+                f"input must have dtype torch.float16 or torch.bfloat16, got {input.dtype}"
+            )
+        if global_scale.dtype != torch.float32 or global_scale.numel() != 1:
+            raise ValueError("global_scale must be a float32 tensor with one element")
+        if global_scale.device != input.device:
+            raise ValueError("global_scale must be on the same device as input")
+        if input.data_ptr() % 4 != 0:
+            raise ValueError(
+                "input must be 4-byte aligned; copy an offset view with input.clone()"
+            )
     fp4_output = torch.empty((M, K // 2), dtype=torch.uint8, device=input.device)
     block_scales = torch.empty(
         (M, K // _NVFP4_BLOCK_SIZE), dtype=torch.uint8, device=input.device
     )
+    if sw_cvt and M == 0:
+        # No rows: the module would launch an empty grid.
+        return fp4_output, block_scales
     get_fp4_kv_quantization_module().nvfp4_kv_quant(
         input, global_scale, fp4_output, block_scales
     )

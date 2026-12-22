@@ -46,6 +46,27 @@
 
 namespace deep_gemm::jit {
 
+// Version of the JIT kernel sources, part of the on-disk cache name. A cubin found in the cache is
+// loaded without recompiling, so bump this whenever fp8_gemm_impl.cuh or the generated source
+// changes what a kernel assumes about its launch (v1: the kernels run griddepcontrol.wait before
+// their first load and are launched with PDL).
+static constexpr char const* kKernelCacheVersion = "v1";
+
+// Name of a kernel's entry in the cache. Compiler::build writes entries under this name, and code
+// that only asks whether an entry exists has to build the same name, so both call this.
+// Simplified signature, no MD5 calculation; kKernelCacheVersion stands in for the source hash.
+inline std::string kernel_cache_name(uint32_t shape_n, uint32_t shape_k, uint32_t block_m,
+                                     uint32_t block_n, uint32_t block_k, uint32_t num_groups,
+                                     uint32_t num_stages, uint32_t num_tma_multicast,
+                                     deep_gemm::GemmType gemm_type, bool swapAB) {
+  return std::string(swapAB ? "gemm_swapAB_" : "gemm_") + kKernelCacheVersion + "_" +
+         std::to_string(shape_n) + "_" + std::to_string(shape_k) + "_" + std::to_string(block_m) +
+         "_" + std::to_string(block_n) + "_" + std::to_string(block_k) + "_" +
+         std::to_string(num_groups) + "_" + std::to_string(num_stages) +
+         std::to_string(num_groups) + "_" + std::to_string(num_stages) + "_" +
+         std::to_string(num_tma_multicast) + "_" + gemm_type_to_string(gemm_type);
+}
+
 // Generate a unique ID for temporary directories to avoid collisions
 inline std::string generateUniqueId() {
   // Use current time and random number to generate a unique ID
@@ -258,13 +279,8 @@ class Compiler {
           sm_version);
     }
 
-    // Build signature - simplified, no MD5 calculation
-    std::string name = std::string(swapAB ? "gemm_swapAB_" : "gemm_") + std::to_string(shape_n) +
-                       "_" + std::to_string(shape_k) + "_" + std::to_string(block_m) + "_" +
-                       std::to_string(block_n) + "_" + std::to_string(block_k) + "_" +
-                       std::to_string(num_groups) + "_" + std::to_string(num_stages) +
-                       std::to_string(num_groups) + "_" + std::to_string(num_stages) + "_" +
-                       std::to_string(num_tma_multicast) + "_" + gemm_type_to_string(gemm_type);
+    std::string name = kernel_cache_name(shape_n, shape_k, block_m, block_n, block_k, num_groups,
+                                         num_stages, num_tma_multicast, gemm_type, swapAB);
     std::filesystem::path path = getCacheDir() / name;
 
     // Check runtime cache or file system hit
@@ -354,6 +370,8 @@ class Compiler {
       for (auto const& arg : command) {
         cmd += arg + " ";
       }
+      // popen captures stdout only; keep nvcc's diagnostics for the error below.
+      cmd += "2>&1";
 
       // Buffer to store the output
       std::array<char, 128> buffer;
@@ -369,7 +387,10 @@ class Compiler {
       FILE* pipe = popen(cmd.c_str(), "r");
 #endif
 
-      if (pipe) {
+      if (!pipe) {
+        throw std::runtime_error("DeepGEMM JIT cannot start nvcc: " + cmd);
+      }
+      {
         // Read the output
         while (fgets(buffer.data(), buffer.size(), pipe) != nullptr) {
           result += buffer.data();
@@ -377,10 +398,14 @@ class Compiler {
 
 // Close the pipe
 #ifdef _MSC_VER
-        _pclose(pipe);
+        int const status = _pclose(pipe);
 #else
-        pclose(pipe);
+        int const status = pclose(pipe);
 #endif
+        if (status != 0 || !std::filesystem::exists(tmpCubinPath)) {
+          throw std::runtime_error("DeepGEMM JIT nvcc failed (status " + std::to_string(status) +
+                                   ") for " + name + ": " + cmd + "\n" + result);
+        }
 
         // Output result if debug enabled
         if (kJitDebugging) {

@@ -5,7 +5,7 @@ single-process dense MoE reference via the same ``MoELayer`` kernel.
 
 Launch (4 GPU):
     torchrun --nproc_per_node=4 -m pytest \\
-        tests/moe_ep/test_moe_ep_compute_correctness.py -v -s -m "nvep and gpu_4"
+        tests/moe_ep/test_moe_ep_compute_correctness.py -v -s -m "nvep and gpu_resources"
 """
 
 from __future__ import annotations
@@ -14,6 +14,8 @@ import os
 from datetime import timedelta
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("require_split_backend")
 
 # First-use JIT compile of reference kernels (e.g. fused_moe_trtllm_sm100)
 # can exceed torch's 10-min default watchdog while other ranks wait in a
@@ -46,14 +48,14 @@ def _build_bf16_moe_config(*, offset, local_num_experts, max_tokens):
         ExpertConfig,
         MoEConfig,
         QuantConfig,
-        QuantVariant,
+        QuantFormat,
         RoutingConfig,
         TrtllmBf16Config,
     )
 
     return MoEConfig(
         routing=RoutingConfig(num_experts=NUM_EXPERTS, top_k=TOP_K),
-        quant=QuantConfig(variant=QuantVariant.BF16),
+        quant=QuantConfig(weight=QuantFormat.BF16, activation=QuantFormat.BF16),
         experts=ExpertConfig(
             intermediate_size=INTERMEDIATE,
             local_expert_offset=offset,
@@ -274,7 +276,7 @@ def pytest_generate_tests(metafunc):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_compute_matches_dense_reference(layout):
     import torch.distributed as dist
@@ -358,7 +360,9 @@ def _run_w4a8_dispatch(layout_str, *, mxfp8_dispatch):
         max_tokens *= local_num_experts
     moe = fm.MoEConfig(
         routing=fm.RoutingConfig(num_experts=W4A8_NUM_EXPERTS, top_k=W4A8_TOP_K),
-        quant=fm.QuantConfig(variant=fm.QuantVariant.MXFP4),
+        quant=fm.QuantConfig(
+            weight=fm.QuantFormat.MXFP4, activation=fm.QuantFormat.MXFP8
+        ),
         experts=fm.ExpertConfig(
             intermediate_size=W4A8_INTERMEDIATE,
             local_expert_offset=offset,
@@ -399,7 +403,7 @@ def _run_w4a8_dispatch(layout_str, *, mxfp8_dispatch):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_w4a8_packed_dispatch_matches_bf16_dispatch(layout):
     import torch

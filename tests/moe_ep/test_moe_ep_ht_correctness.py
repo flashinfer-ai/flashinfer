@@ -9,7 +9,7 @@ single-GPU ``test_split_fused_moe_kernel_vs_reference.py`` bf16 test.
 
 Launch (4 GPU):
     torchrun --nproc_per_node=4 -m pytest \\
-        tests/moe_ep/test_moe_ep_ht_correctness.py -v -s -m "nvep and gpu_4"
+        tests/moe_ep/test_moe_ep_ht_correctness.py -v -s -m "nvep and gpu_resources"
 """
 
 from __future__ import annotations
@@ -18,6 +18,8 @@ import os
 from datetime import timedelta
 
 import pytest
+
+pytestmark = pytest.mark.usefixtures("require_split_backend")
 
 # First-use JIT compile of reference kernels (e.g. fused_moe_trtllm_sm100)
 # can exceed torch's 10-min default watchdog while other ranks wait in a
@@ -45,14 +47,14 @@ def _build_bf16_moe_config(*, num_experts, top_k, offset, local_n, max_tokens):
         ExpertConfig,
         MoEConfig,
         QuantConfig,
-        QuantVariant,
+        QuantFormat,
         RoutingConfig,
         TrtllmBf16Config,
     )
 
     return MoEConfig(
         routing=RoutingConfig(num_experts=num_experts, top_k=top_k),
-        quant=QuantConfig(variant=QuantVariant.BF16),
+        quant=QuantConfig(weight=QuantFormat.BF16, activation=QuantFormat.BF16),
         experts=ExpertConfig(
             intermediate_size=INTERMEDIATE,
             local_expert_offset=offset,
@@ -208,7 +210,7 @@ def pytest_generate_tests(metafunc):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 @pytest.mark.arch_blackwell
 def test_moe_ep_ht_matches_dense_reference(per_rank):
     import torch.distributed as dist

@@ -27,7 +27,7 @@ import numpy as np
 import torch
 from einops import rearrange, reduce, repeat
 
-from flashinfer.utils import round_up
+from flashinfer.utils import make_l2_flush, round_up
 
 
 # =============================================================================
@@ -267,6 +267,10 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
     """
     Quantizes a 2D or 3D tensor to FP8.
 
+    Supports partial final tiles when any dimension of ``x`` is not a multiple
+    of the corresponding tile size and ``scale_shape`` is sized with ceil
+    division.
+
     Args:
         x (torch.Tensor): The 2D or 3D input tensor.
         scale_shape (tuple): The shape of the scale tensor.
@@ -286,13 +290,44 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
     fp8_info = torch.finfo(torch.float8_e4m3fn)
     fp8_amax = torch.tensor(fp8_info.max, device=x.device, dtype=torch.float32)
 
-    # 2. Tiling and Scale Calculation
     if ndim == 2:
         s0, s1 = scale_shape
         t0, t1 = tile_shape
+        logical_scale_shape = (s0, s1) if scale_major_mode == "K" else (s1, s0)
+    else:
+        s0, s1, s2 = scale_shape
+        t0, t1, t2 = tile_shape
+        logical_scale_shape = (s0, s1, s2) if scale_major_mode == "K" else (s0, s2, s1)
+
+    padded_shape = tuple(
+        s * t for s, t in zip(logical_scale_shape, tile_shape, strict=True)
+    )
+    for dim, (d, p, t) in enumerate(
+        zip(x.shape, padded_shape, tile_shape, strict=True)
+    ):
+        if t <= 0:
+            raise ValueError(f"tile_shape[{dim}] must be positive, got {t}")
+        if p < d:
+            raise ValueError(
+                f"scale_shape {scale_shape} with tile_shape {tile_shape} "
+                f"(padded_shape={padded_shape}) is too small for input shape {tuple(x.shape)}"
+            )
+
+    if tuple(x.shape) != padded_shape:
+        pad = []
+        for d, p in zip(reversed(x.shape), reversed(padded_shape), strict=True):
+            pad.extend([0, p - d])
+        x_work = torch.nn.functional.pad(x, pad)
+    else:
+        x_work = x
+
+    # 2. Tiling and Scale Calculation
+    if ndim == 2:
         if scale_major_mode == "K":
             # Tile x and find the max absolute value in each tile
-            x_tiled = rearrange(x, "(s0 t0) (s1 t1) -> s0 s1 t0 t1", s0=s0, s1=s1)
+            x_tiled = rearrange(
+                x_work, "(s0 t0) (s1 t1) -> s0 s1 t0 t1", s0=s0, s1=s1, t0=t0, t1=t1
+            )
             abs_max = reduce(x_tiled.abs(), "s0 s1 t0 t1 -> s0 s1", "max").clamp(1e-4)
             x_scale = abs_max / fp8_amax
             x_scale = torch.pow(2.0, torch.ceil(torch.log2(x_scale.abs())))
@@ -301,7 +336,9 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
             scales_repeated = repeat(x_scale, "s0 s1 -> (s0 t0) (s1 t1)", t0=t0, t1=t1)
         else:
             # Handle column-major tiling
-            x_tiled = rearrange(x, "(s1 t0) (s0 t1) -> s0 s1 t0 t1", s0=s0, s1=s1)
+            x_tiled = rearrange(
+                x_work, "(s1 t0) (s0 t1) -> s0 s1 t0 t1", s0=s0, s1=s1, t0=t0, t1=t1
+            )
             abs_max = reduce(x_tiled.abs(), "s0 s1 t0 t1 -> s0 s1", "max").clamp(1e-4)
             x_scale = abs_max / fp8_amax
             x_scale = torch.pow(2.0, torch.ceil(torch.log2(x_scale.abs())))
@@ -313,12 +350,17 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
             )
 
     elif ndim == 3:
-        s0, s1, s2 = scale_shape
-        t0, t1, t2 = tile_shape
         if scale_major_mode == "K":
             # Tile x and find the max absolute value in each tile
             x_tiled = rearrange(
-                x, "(s0 t0) (s1 t1) (s2 t2) -> s0 s1 s2 t0 t1 t2", s0=s0, s1=s1, s2=s2
+                x_work,
+                "(s0 t0) (s1 t1) (s2 t2) -> s0 s1 s2 t0 t1 t2",
+                s0=s0,
+                s1=s1,
+                s2=s2,
+                t0=t0,
+                t1=t1,
+                t2=t2,
             )
             abs_max = reduce(
                 x_tiled.abs(), "s0 s1 s2 t0 t1 t2 -> s0 s1 s2", "max"
@@ -333,7 +375,14 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
         else:
             # Handle layout where the last two axes are swapped
             x_tiled = rearrange(
-                x, "(s0 t0) (s2 t1) (s1 t2) -> s0 s1 s2 t0 t1 t2", s0=s0, s1=s1, s2=s2
+                x_work,
+                "(s0 t0) (s2 t1) (s1 t2) -> s0 s1 s2 t0 t1 t2",
+                s0=s0,
+                s1=s1,
+                s2=s2,
+                t0=t0,
+                t1=t1,
+                t2=t2,
             )
             abs_max = reduce(
                 x_tiled.abs(), "s0 s1 s2 t0 t1 t2 -> s0 s1 s2", "max"
@@ -351,6 +400,9 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
                 t2=t2,
             )
 
+    if tuple(x.shape) != padded_shape:
+        scales_repeated = scales_repeated[tuple(slice(0, d) for d in x.shape)]
+
     # 3. Final Quantization
     # Divide the original tensor by the broadcasted scales
     x_fp32 = x / (scales_repeated + 1e-8)
@@ -361,20 +413,23 @@ def quantize_fp8(x, scale_shape, tile_shape, scale_major_mode):
     return x_fp8, x_scale
 
 
-def dequantize_fp8(x, x_scale, scale_major_mode):
+def dequantize_fp8(x, x_scale, scale_major_mode, tile_shape=None):
     """
-    Quantizes a 2D or 3D tensor to FP8.
+    Dequantizes a 2D or 3D FP8 tensor to float32 using blockwise scales.
 
     Args:
-        x (torch.Tensor): The 2D or 3D input tensor.
-        scale_shape (tuple): The shape of the scale tensor.
-        tile_shape (tuple): The shape of the tiles.
+        x (torch.Tensor): The 2D or 3D FP8 input tensor.
+        x_scale (torch.Tensor): The float32 block scale tensor.
         scale_major_mode (str): The tiling order, "K" for row-major like,
                                 or another value for column-major like.
+        tile_shape (tuple, optional): Tile size per axis of ``x``. Required when
+                                      any dimension of ``x`` is not a multiple of
+                                      its tile size (partial final tile) so each
+                                      scale covers its exact tile before slicing
+                                      to ``x.shape``.
 
     Returns:
-        tuple: A tuple containing the quantized FP8 tensor and the
-               calculated float32 scales.
+        torch.Tensor: The dequantized float32 tensor with the same shape as ``x``.
     """
     # 1. Assertions and Initial Setup
     ndim = x.ndim
@@ -382,6 +437,30 @@ def dequantize_fp8(x, x_scale, scale_major_mode):
     assert ndim == len(x_scale.shape)
 
     # 2. Tiling and Scale Calculation
+    if tile_shape is not None:
+        assert ndim == len(tile_shape)
+        if ndim == 2:
+            scale = x_scale if scale_major_mode == "K" else x_scale.transpose(0, 1)
+        else:
+            scale = x_scale if scale_major_mode == "K" else x_scale.transpose(1, 2)
+        for dim, (d, s, t) in enumerate(
+            zip(x.shape, scale.shape, tile_shape, strict=True)
+        ):
+            if t <= 0:
+                raise ValueError(f"tile_shape[{dim}] must be positive, got {t}")
+            if s * t < d:
+                raise ValueError(
+                    f"x_scale shape {tuple(x_scale.shape)} with tile_shape {tile_shape} "
+                    f"cannot cover input shape {tuple(x.shape)} along dim {dim}"
+                )
+        scale_full = scale.to(torch.float32)
+        for dim, (d, t) in enumerate(zip(x.shape, tile_shape, strict=True)):
+            if t != 1:
+                scale_full = scale_full.repeat_interleave(t, dim=dim)
+            if scale_full.shape[dim] != d:
+                scale_full = scale_full.narrow(dim, 0, d)
+        return x.to(torch.float32) * scale_full
+
     if ndim == 2:
         if scale_major_mode == "K":
             s0, s1 = x_scale.shape
@@ -414,6 +493,22 @@ def dequantize_fp8(x, x_scale, scale_major_mode):
             x_scale = rearrange(x_scale, "s0 s1 s2 -> s0 s2 s1 1 1 1")
         out = rearrange(x * x_scale, "s0 s1 s2 t0 t1 t2 -> (s0 t0) (s1 t1) (s2 t2)")
     return out
+
+
+def is_compute_sanitizer_active() -> bool:
+    """Detect whether the process runs under compute-sanitizer.
+
+    The tool injects itself through environment variables that child processes
+    inherit, so this also holds inside a subprocess a test spawns. CUDA 13.x
+    uses the NV_SANITIZER_INJECTION_* set; older toolkits use
+    CUDA_INJECTION64_PATH, which Nsight tools set too, hence the value check.
+    """
+    if any(name.startswith("NV_SANITIZER_INJECTION_") for name in os.environ):
+        return True
+    return any(
+        "sanitizer" in os.environ.get(name, "").lower()
+        for name in ("CUDA_INJECTION64_PATH", "NVTX_INJECTION64_PATH")
+    )
 
 
 def set_seed(random_seed):
@@ -472,7 +567,7 @@ def attention_flops(
         head_dim_qk (int): Head dimension of the query and key.
         head_dim_vo (int): Head dimension of the value.
         num_qo_heads (int): Number of query heads.
-        causal (bool): Whether to use causal masking. FLOPs is halved for causal masking.
+        causal (bool): Whether to use causal masking. FLOPs are halved for causal masking.
 
     Returns:
         total_flops (int): Total FLOPs for the layer.
@@ -664,11 +759,12 @@ def attention_tb_per_sec(
     num_kv_heads,
     time,
     q_dtype=torch.bfloat16,
-    kv_dtype=torch.bfloat16,
+    k_dtype=torch.bfloat16,
+    v_dtype=torch.bfloat16,
     o_dtype=torch.bfloat16,
 ):
     """
-    Calculate TB per second perf achieved for a given attention layer. Assumes all sequence lengths are the same within the batch.
+    Calculate the TB-per-second performance achieved for a given attention layer. Assumes all sequence lengths are the same within the batch.
 
     Args:
         batch_size (int): Batch size.
@@ -680,15 +776,16 @@ def attention_tb_per_sec(
         num_kv_heads (int): Number of key and value heads.
         time (float): Execution time in milliseconds.
         q_dtype (torch.dtype): Data type of the query.
-        kv_dtype (torch.dtype): Data type of the key and value.
+        k_dtype (torch.dtype): Data type of the key.
+        v_dtype (torch.dtype): Data type of the value.
         o_dtype (torch.dtype): Data type of the output.
 
     Returns:
         tb_per_sec (float): TB per second for the layer.
     """
     q_bytes = batch_size * qo_seqlen * num_qo_heads * head_dim_qk * q_dtype.itemsize
-    k_bytes = batch_size * kv_seqlen * num_kv_heads * head_dim_qk * kv_dtype.itemsize
-    v_bytes = batch_size * kv_seqlen * num_kv_heads * head_dim_vo * kv_dtype.itemsize
+    k_bytes = batch_size * kv_seqlen * num_kv_heads * head_dim_qk * k_dtype.itemsize
+    v_bytes = batch_size * kv_seqlen * num_kv_heads * head_dim_vo * v_dtype.itemsize
     o_bytes = batch_size * qo_seqlen * num_qo_heads * head_dim_vo * o_dtype.itemsize
     total_bytes = q_bytes + k_bytes + v_bytes + o_bytes
 
@@ -706,11 +803,12 @@ def attention_tb_per_sec_with_actual_seq_lens(
     num_kv_heads,
     time,
     q_dtype=torch.bfloat16,
-    kv_dtype=torch.bfloat16,
+    k_dtype=torch.bfloat16,
+    v_dtype=torch.bfloat16,
     o_dtype=torch.bfloat16,
 ):
     """
-    Calculate TB per second perf achieved for a given attention layer with actual sequence lengths.
+    Calculate the TB-per-second performance achieved for a given attention layer with actual sequence lengths.
     Does not assume all sequence lengths are the same within the batch.
 
     Args:
@@ -722,7 +820,8 @@ def attention_tb_per_sec_with_actual_seq_lens(
         num_kv_heads (int): Number of key and value heads.
         time (float): Execution time in milliseconds.
         q_dtype (torch.dtype): Data type of the query.
-        kv_dtype (torch.dtype): Data type of the key and value.
+        k_dtype (torch.dtype): Data type of the key.
+        v_dtype (torch.dtype): Data type of the value.
         o_dtype (torch.dtype): Data type of the output.
 
     Returns:
@@ -732,10 +831,10 @@ def attention_tb_per_sec_with_actual_seq_lens(
         torch.sum(actual_seq_lens_q) * num_qo_heads * head_dim_qk * q_dtype.itemsize
     )
     k_bytes = (
-        torch.sum(actual_seq_lens_kv) * num_kv_heads * head_dim_qk * kv_dtype.itemsize
+        torch.sum(actual_seq_lens_kv) * num_kv_heads * head_dim_qk * k_dtype.itemsize
     )
     v_bytes = (
-        torch.sum(actual_seq_lens_kv) * num_kv_heads * head_dim_vo * kv_dtype.itemsize
+        torch.sum(actual_seq_lens_kv) * num_kv_heads * head_dim_vo * v_dtype.itemsize
     )
     o_bytes = (
         torch.sum(actual_seq_lens_q) * num_qo_heads * head_dim_vo * o_dtype.itemsize
@@ -838,7 +937,7 @@ def bench_gpu_time_with_cuda_event(
         launch overhead. For microbenchmarking where launch latency matters,
         consider using ``bench_gpu_time_with_cudagraph`` instead.
 
-    .. deprecated::
+    .. deprecated:: 0.6.0
         The ``l2_flush``, ``l2_flush_size_mb``, and ``l2_flush_device`` parameters
         are deprecated. Use ``cold_l2_cache`` instead.
     """
@@ -875,10 +974,10 @@ def bench_gpu_time_with_cuda_event(
 
     start_event = torch.cuda.Event(enable_timing=True)
     end_event = torch.cuda.Event(enable_timing=True)
-    buffer = None
+    _l2_flush_fn = None
     if _do_l2_flush:
         l2_flush_size = int(_l2_flush_size_mb) * 1024 * 1024
-        buffer = torch.empty(l2_flush_size, device=_l2_flush_device, dtype=torch.int8)
+        _l2_flush_fn = make_l2_flush(l2_flush_size, _l2_flush_device)
 
     ## Estimate kernel execution time by running the kernel 5 times
     measurement_iters = 5
@@ -887,8 +986,8 @@ def bench_gpu_time_with_cuda_event(
     torch.cuda.synchronize()
     start_event.record()
     for _ in range(measurement_iters):
-        if _do_l2_flush:
-            buffer.zero_()
+        if _l2_flush_fn is not None:
+            _l2_flush_fn()
         call_fn()
     end_event.record()
     torch.cuda.synchronize()
@@ -906,8 +1005,8 @@ def bench_gpu_time_with_cuda_event(
     # Dry runs
     torch.cuda.synchronize()
     for _ in range(dry_run_iters):
-        if _do_l2_flush:
-            buffer.zero_()
+        if _l2_flush_fn is not None:
+            _l2_flush_fn()
         call_fn()
     torch.cuda.synchronize()
 
@@ -916,8 +1015,8 @@ def bench_gpu_time_with_cuda_event(
     end_events = [torch.cuda.Event(enable_timing=True) for _ in range(repeat_iters)]
     torch.cuda.synchronize()
     for iter_idx in range(repeat_iters):
-        if _do_l2_flush:
-            buffer.zero_()
+        if _l2_flush_fn is not None:
+            _l2_flush_fn()
         start_events[iter_idx].record()
         call_fn()
         end_events[iter_idx].record()
@@ -1009,7 +1108,7 @@ def bench_gpu_time_with_cupti(
         If CUPTI is not available, a warning is issued and the function
         automatically falls back to CUDA event or CUDA graph timing.
 
-    .. deprecated::
+    .. deprecated:: 0.6.0
         The ``l2_flush``, ``l2_flush_size_mb``, and ``l2_flush_device`` parameters
         are deprecated. Use ``cold_l2_cache`` instead.
     """
@@ -1170,10 +1269,10 @@ def bench_gpu_time_with_cupti(
         else:
             fn()
 
-    buffer = None
+    _l2_flush_fn = None
     if _do_l2_flush:
         l2_flush_size = int(_l2_flush_size_mb) * 1024 * 1024
-        buffer = torch.empty(l2_flush_size, device=_l2_flush_device, dtype=torch.int8)
+        _l2_flush_fn = make_l2_flush(l2_flush_size, _l2_flush_device)
 
     # Prepare runner (either direct fn or CUDA graph replay)
     runner = call_fn
@@ -1203,8 +1302,8 @@ def bench_gpu_time_with_cupti(
     end_event = torch.cuda.Event(enable_timing=True)
     start_event.record()
     for _ in range(measurement_iters):
-        if _do_l2_flush:
-            buffer.zero_()
+        if _l2_flush_fn is not None:
+            _l2_flush_fn()
         runner()
     end_event.record()
     torch.cuda.synchronize()
@@ -1222,8 +1321,8 @@ def bench_gpu_time_with_cupti(
     # Dry runs
     torch.cuda.synchronize()
     for _ in range(dry_run_iters):
-        if _do_l2_flush:
-            buffer.zero_()
+        if _l2_flush_fn is not None:
+            _l2_flush_fn()
         runner()
     torch.cuda.synchronize()
 
@@ -1240,8 +1339,8 @@ def bench_gpu_time_with_cupti(
         func_buffer_requested, partial(func_buffer_completed, launches, kernels)
     )
     for _ in range(repeat_iters):
-        if _do_l2_flush:
-            buffer.zero_()
+        if _l2_flush_fn is not None:
+            _l2_flush_fn()
         torch.cuda.synchronize()
         start_cpu = cupti.get_timestamp()
         runner()
@@ -1404,7 +1503,7 @@ def bench_gpu_time_with_cudagraph(
     See Also:
         - ``calculate_rotation_count``: Computes required buffer copies for cold-L2.
 
-    .. deprecated::
+    .. deprecated:: 0.6.0
         The ``l2_flush``, ``l2_flush_size_mb``, and ``l2_flush_device`` parameters
         are deprecated. Use ``cold_l2_cache`` instead.
     """
@@ -1639,7 +1738,7 @@ def bench_gpu_time(
         - ``bench_gpu_time_with_cudagraph``: Direct CUDA graph timing.
         - ``bench_gpu_time_with_cupti``: Direct CUPTI timing.
 
-    .. deprecated::
+    .. deprecated:: 0.6.0
         The ``l2_flush``, ``l2_flush_size_mb``, and ``l2_flush_device``
         parameters are deprecated. Use ``cold_l2_cache`` instead.
     """

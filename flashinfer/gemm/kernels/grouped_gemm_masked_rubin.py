@@ -6,6 +6,7 @@
 
 from typing import Callable, List, Literal, NamedTuple, Optional, Tuple, Type, Union
 import functools
+import logging
 
 import cuda.bindings.driver as cuda
 import torch
@@ -42,6 +43,8 @@ from cutlass.cutlass_dsl import (
     Uint8,
     Uint64,
 )
+
+logger = logging.getLogger(__name__)
 
 
 """
@@ -1764,6 +1767,9 @@ class Sm107BlockScaledPersistentDenseGemmKernel(
                     tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
                     cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
 
+                    # Wait for async tcgen05.ld to finish copy to tTR_rAcc
+                    cute.arch.fence_view_async_tmem_load()
+
                     #
                     # Convert to C type
                     #
@@ -2211,7 +2217,8 @@ class Sm107BlockScaledPersistentDenseGemmKernel(
                 m, n, k, l, a_dtype, b_dtype, c_dtype, a_major, b_major, c_major
             )
         except testing.CantImplementError as e:
-            print(f"[DSL ERROR] CantImplementError: {e}")
+            # Unsupported autotuning candidates are expected, not kernel failures.
+            logger.debug("Skipping unsupported GEMM candidate: %s", e)
             return False
         return True
 

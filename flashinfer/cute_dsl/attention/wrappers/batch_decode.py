@@ -207,6 +207,30 @@ def _pick_tile_shape(
     return grouped_head_tile, prediction_tile
 
 
+def _canonical_compile_axes(
+    num_qo_heads: int,
+    num_kv_heads: int,
+    prediction: int,
+    qkv_dtype_width: int,
+    window_left: Optional[int],
+    window_right: Optional[int],
+) -> Tuple[int, Optional[int], Optional[int]]:
+    """Collapse compile-key axes the kernel only sees at run time.
+
+    The compiled kernel depends on ``prediction`` only through
+    ``prediction_tile`` (the q tensor is symbolic), and on the window bounds
+    only through which mask class they select: sliding-window bounds are
+    ``Int32`` runtime arguments.
+    """
+    _, prediction_tile = _pick_tile_shape(
+        num_qo_heads, num_kv_heads, prediction, qkv_dtype_width
+    )
+    if not (window_left is None and window_right in (None, 0)):
+        window_left = None if window_left is None else 0
+        window_right = None if window_right is None else 1
+    return prediction_tile, window_left, window_right
+
+
 def _compute_kv_splits(
     batch_size: int,
     num_kv_heads: int,
@@ -882,16 +906,24 @@ class BatchDecodeCuteDSLWrapper:
 
         # Always compile the no-LSE/no-sink variant at plan() time; optional
         # feature variants are lazily fetched at run() time when needed.
+        key_prediction, key_window_left, key_window_right = _canonical_compile_axes(
+            num_qo_heads,
+            num_kv_heads,
+            q_len_per_req,
+            in_dtype.width,
+            window_left,
+            window_right,
+        )
         self._compile_args = (
             in_dtype,
             out_dtype,
             num_qo_heads,
             num_kv_heads,
             head_dim,
-            q_len_per_req,
+            key_prediction,
             reduction,
-            window_left,
-            window_right,
+            key_window_left,
+            key_window_right,
         )
         self._compiled_fmha_std = _get_compiled_decode_kernel(
             *self._compile_args, False, False
@@ -944,7 +976,7 @@ class BatchDecodeCuteDSLWrapper:
             Whether to launch with Programmatic Dependent Launch (PDL).
             Default ``True``. Set to ``False`` to disable PDL when the
             target device does not support it. See
-            https://docs.nvidia.com/cuda/cuda-c-programming-guide/#programmatic-dependent-launch-and-synchronization
+            https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/programmatic-dependent-launch.html
 
         Note
         ----
@@ -1396,6 +1428,14 @@ class BatchDecodePagedCuteDSLWrapper:
 
         # Compile args shared by std and BLASST variants. Stashed so run()
         # can lazily fetch the BLASST variant via the @functools.cache.
+        key_prediction, key_window_left, key_window_right = _canonical_compile_axes(
+            num_qo_heads,
+            num_kv_heads,
+            q_len_per_req,
+            in_dtype.width,
+            window_left,
+            window_right,
+        )
         self._compile_args = (
             in_dtype,
             out_dtype,
@@ -1403,10 +1443,10 @@ class BatchDecodePagedCuteDSLWrapper:
             num_qo_heads,
             num_kv_heads,
             head_dim,
-            q_len_per_req,
+            key_prediction,
             reduction,
-            window_left,
-            window_right,
+            key_window_left,
+            key_window_right,
         )
         # Standard (no-BLASST, no-LSE) variant — always compiled at plan().
         # BLASST and LSE variants compile lazily on first use via the cache.
@@ -1476,7 +1516,7 @@ class BatchDecodePagedCuteDSLWrapper:
             Whether to launch with Programmatic Dependent Launch (PDL).
             Default ``True``. Set to ``False`` to disable PDL when the
             target device does not support it. See
-            https://docs.nvidia.com/cuda/cuda-c-programming-guide/#programmatic-dependent-launch-and-synchronization
+            https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/programmatic-dependent-launch.html
 
         Note
         ----

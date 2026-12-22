@@ -33,53 +33,22 @@ L2_EVICT_FIRST = 0x12F0000000000000
 @dsl_user_op
 def load_global_u32x4(
     pointer: cute.Pointer,
+    predicate: Int32 | None = None,
     *,
     volatile: cutlass.Constexpr[bool] = False,
     loc=None,
     ip=None,
 ):
-    address = pointer.toint(loc=loc, ip=ip)
-    if volatile:
-        opcode = "ld.volatile.global.v4.u32"
-    else:
-        opcode = "ld.global.v4.u32"
-    loaded = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32()] * 4),
-        [address.ir_value(loc=loc, ip=ip)],
-        f"{opcode} {{$0, $1, $2, $3}}, [$4];",
-        "=r,=r,=r,=r,l",
-        has_side_effects=volatile,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    packed = vector.from_elements(
-        ir.VectorType.get([4], T.i32(), loc=loc),
-        [
-            llvm.extractvalue(T.i32(), loaded, [index], loc=loc, ip=ip)
-            for index in range(4)
-        ],
-        loc=loc,
-        ip=ip,
-    )
-    return cute.TensorSSA(packed, 4, Uint32)
+    """Load four words; an omitted predicate loads normally, false returns zeros."""
 
-
-@dsl_user_op
-def load_global_u32x4_predicated(
-    pointer: cute.Pointer,
-    predicate: Int32,
-    *,
-    loc=None,
-    ip=None,
-):
+    predicate = Int32(1) if predicate is None else Int32(predicate)
     address = pointer.toint(loc=loc, ip=ip)
+    opcode = "ld.volatile.global.v4.u32" if volatile else "ld.global.v4.u32"
     loaded = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [
             address.ir_value(loc=loc, ip=ip),
-            Int32(predicate).ir_value(loc=loc, ip=ip),
+            predicate.ir_value(loc=loc, ip=ip),
         ],
         (
             "{\n\t"
@@ -89,11 +58,11 @@ def load_global_u32x4_predicated(
             "@!p mov.u32 $1, 0;\n\t"
             "@!p mov.u32 $2, 0;\n\t"
             "@!p mov.u32 $3, 0;\n\t"
-            "@p ld.global.v4.u32 {$0, $1, $2, $3}, [$4];\n\t"
+            f"@p {opcode} {{$0, $1, $2, $3}}, [$4];\n\t"
             "}"
         ),
         "=r,=r,=r,=r,l,r",
-        has_side_effects=False,
+        has_side_effects=volatile,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -315,11 +284,12 @@ def store_global_u16_bits(
 @dsl_user_op
 def store_lamport_sentinel_u32x4(
     address: Int64,
+    sentinel_pair: int = NEGATIVE_ZERO_BF16_PAIR,
     *,
     loc=None,
     ip=None,
 ) -> None:
-    sentinel = Uint32(NEGATIVE_ZERO_BF16_PAIR).ir_value(loc=loc, ip=ip)
+    sentinel = Uint32(sentinel_pair).ir_value(loc=loc, ip=ip)
     llvm.inline_asm(
         None,
         [address.ir_value(loc=loc, ip=ip), sentinel, sentinel, sentinel, sentinel],
@@ -593,6 +563,51 @@ def fragment_has_negative_zero(packed):
     return dirty
 
 
+@cute.jit
+def mark_zero_u32x4(packed, atom_bytes: cutlass.Constexpr[int]):
+    """Make no Lamport atom of ``packed`` equal the zero sentinel.
+
+    ``atom_bytes`` 4: an all-zero 32-bit word is stored as 0x00008000 (its first
+    BF16 as -0). 2: every +0 BF16 is stored as -0.
+    """
+    marked = cute.make_rmem_tensor(cute.make_layout((4,)), Uint32)
+    for index in cutlass.range_constexpr(4):
+        word = packed[index]
+        if cutlass.const_expr(atom_bytes == 4):
+            if word == Uint32(0):
+                word = Uint32(NEGATIVE_ZERO_BF16_BITS)
+        else:
+            if Uint16(word & Uint32(0xFFFF)) == Uint16(0):
+                word = word | Uint32(NEGATIVE_ZERO_BF16_BITS)
+            if Uint16(word >> Uint32(16)) == Uint16(0):
+                word = word | Uint32(NEGATIVE_ZERO_BF16_BITS << 16)
+        marked[index] = word
+    return marked.load()
+
+
+@cute.jit
+def fragment_has_sentinel(
+    packed,
+    sentinel_pair: cutlass.Constexpr[int],
+    atom_bytes: cutlass.Constexpr[int],
+):
+    """Whether any Lamport atom (32-bit word or BF16) of ``packed`` still holds
+    the sentinel; ``sentinel_pair`` is the sentinel as a BF16 pair."""
+    pending = False
+    for index in cutlass.range_constexpr(4):
+        word = packed[index]
+        if cutlass.const_expr(atom_bytes == 4):
+            pending = pending | (word == Uint32(sentinel_pair))
+        else:
+            lane = Uint16(sentinel_pair & 0xFFFF)
+            pending = (
+                pending
+                | (Uint16(word & Uint32(0xFFFF)) == lane)
+                | (Uint16(word >> Uint32(16)) == lane)
+            )
+    return pending
+
+
 @dsl_user_op
 def map_shared_to_peer(
     smem_pointer: cute.Pointer,
@@ -784,6 +799,62 @@ def fence_proxy_async_shared_cta(*, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def atomic_add_global_i32(address: Int64, value: Int32, *, loc=None, ip=None) -> Int32:
+    """Relaxed GPU-scope atomic add on a global int32; returns the old value."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int64(address).ir_value(loc=loc, ip=ip),
+                Int32(value).ir_value(loc=loc, ip=ip),
+            ],
+            "atom.global.add.s32 $0, [$1], $2;",
+            "=r,l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def load_relaxed_gpu_u64(address: Int64, *, loc=None, ip=None) -> Int64:
+    return Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [Int64(address).ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.gpu.global.u64 $0, [$1];",
+            "=l,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def red_add_relaxed_gpu_u64(address: Int64, value: Int64, *, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [
+            Int64(address).ir_value(loc=loc, ip=ip),
+            Int64(value).ir_value(loc=loc, ip=ip),
+        ],
+        "red.relaxed.gpu.global.add.u64 [$0], $1;",
+        "l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def remote_release_add1_u32(address: Int64, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,
@@ -799,12 +870,35 @@ def remote_release_add1_u32(address: Int64, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def ldmc_bf16x8(address: Int64, *, loc=None, ip=None):
+def ldmc_bf16x8(
+    address: Int64,
+    predicate: Int32 | None = None,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Reduce-load eight BF16s; an omitted predicate loads, false returns zeros."""
+
+    predicate = Int32(1) if predicate is None else Int32(predicate)
     loaded = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32()] * 4),
-        [address.ir_value(loc=loc, ip=ip)],
-        "multimem.ld_reduce.relaxed.sys.global.add.acc::f32.v4.bf16x2 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
+        [
+            address.ir_value(loc=loc, ip=ip),
+            predicate.ir_value(loc=loc, ip=ip),
+        ],
+        (
+            "{\n\t"
+            ".reg .pred p;\n\t"
+            "setp.ne.s32 p, $5, 0;\n\t"
+            "@!p mov.u32 $0, 0;\n\t"
+            "@!p mov.u32 $1, 0;\n\t"
+            "@!p mov.u32 $2, 0;\n\t"
+            "@!p mov.u32 $3, 0;\n\t"
+            "@p multimem.ld_reduce.relaxed.sys.global.add.acc::f32.v4.bf16x2 "
+            "{$0, $1, $2, $3}, [$4];\n\t"
+            "}"
+        ),
+        "=r,=r,=r,=r,l,r",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -861,13 +955,150 @@ def stmc_bf16x4(address: Int64, values, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
-def stmc_bf16x8(address: Int64, values, *, loc=None, ip=None) -> None:
+def stmc_bf16x8(
+    address: Int64,
+    values,
+    predicate: Int32 | None = None,
+    word_atoms: bool = False,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Multicast-store eight BF16s; an omitted predicate stores, false skips.
+
+    ``word_atoms`` stores them as four 32-bit words (``.f32``), so a reader
+    never sees half of a word.
+    """
+
+    predicate = Int32(1) if predicate is None else Int32(predicate)
     words = [values[index].ir_value(loc=loc, ip=ip) for index in range(4)]
     llvm.inline_asm(
         None,
-        [address.ir_value(loc=loc, ip=ip), *words],
-        "multimem.st.relaxed.sys.global.v4.bf16x2 [$0], {$1, $2, $3, $4};",
-        "l,r,r,r,r",
+        [
+            address.ir_value(loc=loc, ip=ip),
+            *words,
+            predicate.ir_value(loc=loc, ip=ip),
+        ],
+        (
+            "{\n\t"
+            ".reg .pred p;\n\t"
+            "setp.ne.s32 p, $5, 0;\n\t"
+            "@p multimem.st.relaxed.sys.global.v4."
+            + ("f32" if word_atoms else "bf16x2")
+            + " [$0], {$1, $2, $3, $4};\n\t"
+            "}"
+        ),
+        "l,r,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@cute.jit
+def load_f32x8(base: cute.Tensor, offset: Int64):
+    pointer = cute.make_ptr(
+        Float32,
+        (base.iterator + offset).llvm_ptr,
+        cute.AddressSpace.gmem,
+        assumed_align=32,
+    )
+    fragment = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
+    cute.autovec_copy(
+        cute.make_tensor(pointer, cute.make_layout((VEC_BF16,))), fragment
+    )
+    return fragment.load()
+
+
+@cute.jit
+def store_f32x8(base: cute.Tensor, offset: Int64, values) -> None:
+    pointer = cute.make_ptr(
+        Float32,
+        (base.iterator + offset).llvm_ptr,
+        cute.AddressSpace.gmem,
+        assumed_align=32,
+    )
+    fragment = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
+    fragment.store(values)
+    cute.autovec_copy(
+        fragment, cute.make_tensor(pointer, cute.make_layout((VEC_BF16,)))
+    )
+
+
+@cute.jit
+def load_bf16x8_as_f32(base: cute.Tensor, offset: Int64):
+    pointer = cute.make_ptr(
+        BFloat16,
+        (base.iterator + offset).llvm_ptr,
+        cute.AddressSpace.gmem,
+        assumed_align=16,
+    )
+    return packed_u32x4_to_bf16x8(load_global_u32x4(pointer)).to(Float32)
+
+
+@dsl_user_op
+def store_shared_u32x4_address(
+    shared_address: Int32, packed, *, loc=None, ip=None
+) -> None:
+    """Store four words to a 16-byte-aligned ``shared::cta`` address."""
+    words = [packed[index].ir_value(loc=loc, ip=ip) for index in range(4)]
+    llvm.inline_asm(
+        None,
+        [shared_address.ir_value(loc=loc, ip=ip), *words],
+        "st.shared.v4.u32 [$0], {$1, $2, $3, $4};",
+        "r,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def bulk_store_shared_to_global(
+    global_address: Int64,
+    shared_address: Int32,
+    size_bytes: Int32,
+    *,
+    loc=None,
+    ip=None,
+) -> None:
+    """Copy ``size_bytes`` from shared to global memory as one bulk async-group.
+
+    Both addresses must be 16-byte aligned and ``size_bytes`` a multiple of 16.
+    The shared source must be made visible to the async proxy first
+    (``fence_proxy_async_shared_cta`` after the stores that fill it), and may
+    only be overwritten after ``bulk_wait_group_read`` has retired the group.
+    """
+    llvm.inline_asm(
+        None,
+        [
+            global_address.ir_value(loc=loc, ip=ip),
+            shared_address.ir_value(loc=loc, ip=ip),
+            size_bytes.ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.bulk.global.shared::cta.bulk_group [$0], [$1], $2;\n\t"
+        "cp.async.bulk.commit_group;",
+        "l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def bulk_wait_group_read(pending: cutlass.Constexpr[int], *, loc=None, ip=None) -> None:
+    """Wait until at most ``pending`` of this thread's bulk groups still read shared memory."""
+    llvm.inline_asm(
+        None,
+        [],
+        f"cp.async.bulk.wait_group.read {pending};",
+        "",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

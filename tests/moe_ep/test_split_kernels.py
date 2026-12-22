@@ -1,7 +1,7 @@
 """Unit tests for split-path inner kernels (identity + registry).
 
 4-GPU multirank test:
-    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_split_kernels.py -v -m "nvep and gpu_4" --backend=nccl_ep      # or nixl_ep
+    torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_split_kernels.py -v -m "nvep and gpu_resources" --backend=nccl_ep      # or nixl_ep
 """
 
 from __future__ import annotations
@@ -10,6 +10,8 @@ import os
 from datetime import timedelta
 
 import pytest
+
+from tests.comm.test_helpers.distributed import new_rank_tcp_store
 
 # First-use JIT compile of reference kernels (e.g. fused_moe_trtllm_sm100)
 # can exceed torch's 10-min default watchdog while other ranks wait in a
@@ -54,11 +56,13 @@ class TestKernelRequiresWeights:
 
         moe = fm.MoEConfig(
             routing=fm.RoutingConfig(num_experts=2, top_k=1),
-            quant=fm.QuantConfig(
-                variant=(
-                    fm.QuantVariant.MXFP4
-                    if variant == "mxfp4"
-                    else fm.QuantVariant.NVFP4
+            quant=(
+                fm.QuantConfig(
+                    weight=fm.QuantFormat.MXFP4, activation=fm.QuantFormat.MXFP8
+                )
+                if variant == "mxfp4"
+                else fm.QuantConfig(
+                    weight=fm.QuantFormat.NVFP4, activation=fm.QuantFormat.NVFP4
                 )
             ),
             experts=fm.ExpertConfig(intermediate_size=128, local_num_experts=2),
@@ -144,7 +148,7 @@ class TestSplitKernelRegistry:
 @pytest.fixture
 def capturing_stub_fleet():
     """Stub fleet that records tensors at dispatch and combine boundaries."""
-    from flashinfer.moe_ep.core.comm.fleet import _BACKEND_REGISTRY
+    from flashinfer.moe_ep.core.comm.fleet import _FLEET_REGISTRY
 
     captured: dict[str, object] = {}
 
@@ -185,17 +189,39 @@ def capturing_stub_fleet():
 
     from unittest import mock
 
-    saved = _BACKEND_REGISTRY.get("nccl_ep")
-    _BACKEND_REGISTRY["nccl_ep"] = _StubFleet
+    saved = _FLEET_REGISTRY.get("nccl_ep")
+    _FLEET_REGISTRY["nccl_ep"] = _StubFleet
     with mock.patch("flashinfer.moe_ep.modes.split_layer.validate_arch_for_backend"):
         yield captured
     if saved is not None:
-        _BACKEND_REGISTRY["nccl_ep"] = saved
+        _FLEET_REGISTRY["nccl_ep"] = saved
     else:
-        _BACKEND_REGISTRY.pop("nccl_ep", None)
+        _FLEET_REGISTRY.pop("nccl_ep", None)
 
 
-def test_split_layer_identity_kernel_wires_dispatch_to_combine(capturing_stub_fleet):
+@pytest.fixture
+def isolated_single_rank_gloo(tmp_path):
+    """Keep this singleton test off the port used by concurrent torchrun jobs."""
+    import torch.distributed as dist
+
+    initialized_here = not dist.is_initialized()
+    if initialized_here:
+        dist.init_process_group(
+            backend="gloo",
+            rank=0,
+            world_size=1,
+            init_method=(tmp_path / "gloo-rendezvous").as_uri(),
+        )
+    try:
+        yield
+    finally:
+        if initialized_here:
+            dist.destroy_process_group()
+
+
+def test_split_layer_identity_kernel_wires_dispatch_to_combine(
+    capturing_stub_fleet, isolated_single_rank_gloo
+):
     """MoEEpSplitLayer + IdentityConfig passes dispatch output into combine."""
     import torch
 
@@ -249,7 +275,8 @@ def pytest_generate_tests(metafunc):
 
 
 @pytest.mark.nvep
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
+@pytest.mark.usefixtures("require_split_backend")
 def test_identity_split_kernel_multirank_roundtrip(comm_backend):
     """SplitConfig + IdentityConfig roundtrips hidden_states on 4+ GPUs."""
     import torch
@@ -305,17 +332,7 @@ def test_identity_split_kernel_multirank_roundtrip(comm_backend):
         torch.randn(num_tokens, topk, device="cuda", generator=g), dim=-1
     )
 
-    if comm_backend == "nixl_ep":
-        master_addr = os.environ.get("MASTER_ADDR", "127.0.0.1")
-        master_port = int(os.environ.get("MASTER_PORT", "29500"))
-        tcp_store = dist.TCPStore(
-            host_name=master_addr,
-            port=master_port + 1,
-            world_size=world_size,
-            is_master=(rank == 0),
-        )
-    else:
-        tcp_store = None
+    tcp_store = new_rank_tcp_store() if comm_backend == "nixl_ep" else None
 
     comm = NvepConfig() if comm_backend == "nixl_ep" else NCCLEPConfig()
     split = MoEEpSplitLayer(

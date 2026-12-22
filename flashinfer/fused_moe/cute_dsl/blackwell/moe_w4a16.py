@@ -4,6 +4,7 @@
 """SM100 NVFP4-weight, BF16-activation fused MoE launcher."""
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Dict, Optional, Tuple
 
 import cutlass
@@ -19,12 +20,12 @@ from flashinfer.fused_moe.cute_dsl.moe_utils import (
     allocate_moe_sort_buffers,
     get_max_num_permuted_tokens,
     moe_output_memset_inplace,
-    moe_permute,
     moe_sort,
-    moe_unpermute,
+    W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES,
     normalize_cute_dsl_moe_activation_type,
     validate_cute_dsl_moe_situ_config,
 )
+from flashinfer.jit.cute_dsl_core import _compile_in_process
 from flashinfer.tllm_enums import (
     ActivationType,
     DEFAULT_SWIGLU_ALPHA,
@@ -32,6 +33,12 @@ from flashinfer.tllm_enums import (
     DEFAULT_SWIGLU_LIMIT,
 )
 
+from .moe_finalize import moe_unpermute
+from .moe_scheduler import (
+    _retired_sched_counters as _retired_sched_counters,
+    _sched_counter_lock as _sched_counter_lock,
+    acquire_sched_counter as _acquire_sched_counter,
+)
 from .moe_w4a16_kernel import Sm100W4A16GroupedGemmKernel
 
 
@@ -54,6 +61,51 @@ class _W4A16Workspace:
 
 
 _kernel_cache: Dict[Tuple, object] = {}
+_gated_weight_group_size_cache: Dict[Tuple[Optional[int], bool], int] = {}
+
+
+def _get_gated_weight_group_size(device: torch.device, swap_ab: bool) -> int:
+    key = (device.index, swap_ab)
+    group_size = _gated_weight_group_size_cache.get(key)
+    if group_size is None:
+        from flashinfer.fused_moe.prepare import _cute_dsl_gated_weight_group_size
+
+        group_size = _cute_dsl_gated_weight_group_size(device, swap_ab)
+        _gated_weight_group_size_cache[key] = group_size
+    return group_size
+
+
+def _uses_dynamic_scheduler(
+    m: int,
+    n: int,
+    tactic: W4A16GemmTactic,
+    max_active_clusters: int,
+    k: Optional[int] = None,
+    num_tokens: Optional[int] = None,
+) -> bool:
+    """Select exact-bound dynamic counter scheduling for multi-wave GEMMs.
+
+    Skip dynamic scheduling at ultra-low token counts (<= 4, where active
+    experts have ~1 token each), on single-K-tile GEMMs (k_tiles <= 1, where
+    there is no multi-stage K-loop to hide atomic claim / DSMEM broadcast
+    latency), and on short-K low-latency decode tiles (route_tile < 64 and
+    k_tiles <= 3).
+    """
+    (mma_tiler_m, route_tile, mma_tiler_k), cluster_shape_mn, _ = tactic
+    if num_tokens is not None and num_tokens <= 4:
+        return False
+    if k is not None:
+        k_tiles = (k + mma_tiler_k - 1) // mma_tiler_k
+        if k_tiles <= 1 or (route_tile < 64 and k_tiles <= 3):
+            return False
+    cta_group_size = 2 if mma_tiler_m == 256 else 1
+    cta_tile_m = mma_tiler_m // cta_group_size
+    num_ctas_m = (m + cta_tile_m - 1) // cta_tile_m
+    num_ctas_n = (n + route_tile - 1) // route_tile
+    num_problem_clusters = (
+        (num_ctas_m + cluster_shape_mn[0] - 1) // cluster_shape_mn[0]
+    ) * ((num_ctas_n + cluster_shape_mn[1] - 1) // cluster_shape_mn[1])
+    return num_problem_clusters > max_active_clusters
 
 
 def _get_workspace(
@@ -103,6 +155,7 @@ def _get_compiled_kernel(
     output_ptr,
     permuted_idx_to_expanded_idx_ptr,
     token_final_scales_ptr,
+    sched_counter_ptr,
     m: int,
     n: int,
     k: int,
@@ -118,18 +171,23 @@ def _get_compiled_kernel(
     situ_linear_beta: Optional[float],
     use_fused_finalize: bool,
     enable_pdl: bool,
-    use_clc_scheduler: bool,
+    use_dynamic_scheduler: bool,
     mma_tiler_mnk: Tuple[int, int, int],
     cluster_shape_mn: Tuple[int, int],
     raster_along_m: bool,
+    gated_weight_group_size: int,
+    gather_input: bool,
 ):
     mma_tiler_m, route_tile, mma_tiler_k = mma_tiler_mnk
     use_2cta_instrs = mma_tiler_m == 256
-    transform_fragment_size = (
-        128 if activation_type is not None or k == mma_tiler_k else 32
-    )
+    cta_tile_m = mma_tiler_m // (2 if use_2cta_instrs else 1)
+    m_cluster_aligned = m > 0 and m % (cta_tile_m * cluster_shape_mn[0]) == 0
+    transform_fragment_size = 128
     cache_key = (
         num_local_experts,
+        m,
+        k,
+        max_active_clusters,
         activation_type,
         swiglu_alpha,
         swiglu_beta,
@@ -137,14 +195,21 @@ def _get_compiled_kernel(
         situ_beta,
         situ_linear_beta,
         use_fused_finalize,
+        top_k,
         enable_pdl,
-        use_clc_scheduler,
+        use_dynamic_scheduler,
         mma_tiler_m,
         mma_tiler_k,
         route_tile,
         cluster_shape_mn,
         raster_along_m,
         transform_fragment_size,
+        m_cluster_aligned,
+        gated_weight_group_size,
+        gather_input,
+        permuted_idx_to_expanded_idx_ptr is not None,
+        token_final_scales_ptr is not None,
+        sched_counter_ptr is not None,
     )
     compiled = _kernel_cache.get(cache_key)
     if compiled is None:
@@ -164,11 +229,16 @@ def _get_compiled_kernel(
             situ_linear_beta=situ_linear_beta,
             use_fused_finalize=use_fused_finalize,
             enable_pdl=enable_pdl,
-            use_clc_scheduler=use_clc_scheduler,
+            use_dynamic_scheduler=use_dynamic_scheduler,
             raster_along_m=raster_along_m,
             transform_fragment_size=transform_fragment_size,
+            m_cluster_aligned=m_cluster_aligned,
+            gated_weight_group_size=gated_weight_group_size,
+            gather_input=gather_input,
+            gather_top_k=top_k if gather_input else 1,
         )
-        compiled = cute.compile(
+        compile_fn = partial(
+            cute.compile,
             kernel.wrapper,
             weight_ptr,
             weight_sf_ptr,
@@ -180,6 +250,7 @@ def _get_compiled_kernel(
             output_ptr,
             permuted_idx_to_expanded_idx_ptr,
             token_final_scales_ptr,
+            sched_counter_ptr,
             m,
             n,
             k,
@@ -187,9 +258,39 @@ def _get_compiled_kernel(
             top_k,
             max_active_clusters=max_active_clusters,
             stream=stream,
+            options=(
+                "--ptxas-options='-maxrregcount=96'"
+                if kernel.threads_per_cta > 512
+                else ""
+            ),
         )
+        compiled = _compile_in_process(compile_fn)
         _kernel_cache[cache_key] = compiled
     return compiled
+
+
+def _prepare_sched_counter(
+    device: torch.device,
+    m: int,
+    n: int,
+    k: int,
+    num_tokens: int,
+    tactic: W4A16GemmTactic,
+    max_active_clusters: int,
+    slot: int,
+) -> Tuple[bool, Optional[torch.Tensor], Optional[torch.cuda.Event]]:
+    use_dynamic = _uses_dynamic_scheduler(
+        m=m,
+        n=n,
+        k=k,
+        num_tokens=num_tokens,
+        tactic=tactic,
+        max_active_clusters=max_active_clusters,
+    )
+    if not use_dynamic:
+        return False, None, None
+    counter, event = _acquire_sched_counter(device, slot=slot)
+    return True, counter, event
 
 
 def _run_grouped_gemm(
@@ -213,26 +314,38 @@ def _run_grouped_gemm(
     token_final_scales: Optional[torch.Tensor],
     enable_pdl: bool,
     tactic: W4A16GemmTactic,
+    swap_ab: bool,
+    gather_input: bool = False,
+    gather_top_k: int = 1,
+    sched_counter: Optional[torch.Tensor] = None,
+    sched_counter_event: Optional[torch.cuda.Event] = None,
+    use_dynamic_scheduler: Optional[bool] = None,
+    max_active_clusters: Optional[int] = None,
+    gated_weight_group_size: Optional[int] = None,
 ) -> None:
+    if gated_weight_group_size is None:
+        gated_weight_group_size = _get_gated_weight_group_size(weight.device, swap_ab)
     m = int(weight.size(1))
     k = int(weight.size(2)) * 2
-    n = int(activations.size(0))
-    stream = current_cuda_stream()
+    n = int(output.size(0)) if gather_input else int(activations.size(0))
     mma_tiler_mnk, cluster_shape_mn, raster_along_m = tactic
-    mma_tiler_m, route_tile, _ = mma_tiler_mnk
-    max_active_clusters = get_max_active_clusters(
-        cluster_shape_mn[0] * cluster_shape_mn[1]
-    )
-    cta_group_size = 2 if mma_tiler_m == 256 else 1
-    cta_tile_m = mma_tiler_m // cta_group_size
-    num_ctas_m = (m + cta_tile_m - 1) // cta_tile_m
-    num_ctas_n = (n + route_tile - 1) // route_tile
-    num_problem_clusters = (
-        (num_ctas_m + cluster_shape_mn[0] - 1) // cluster_shape_mn[0]
-    ) * ((num_ctas_n + cluster_shape_mn[1] - 1) // cluster_shape_mn[1])
-    use_clc_scheduler = (
-        activation_type is not None and num_problem_clusters > max_active_clusters
-    )
+    if max_active_clusters is None:
+        max_active_clusters = get_max_active_clusters(
+            cluster_shape_mn[0] * cluster_shape_mn[1], weight.device
+        )
+    if use_dynamic_scheduler is None:
+        use_dynamic_scheduler = _uses_dynamic_scheduler(
+            m=m,
+            n=n,
+            k=k,
+            num_tokens=int(activations.size(0)) if gather_input else None,
+            tactic=tactic,
+            max_active_clusters=max_active_clusters,
+        )
+    if use_dynamic_scheduler and sched_counter is None:
+        sched_counter, sched_counter_event = _acquire_sched_counter(
+            weight.device, slot=0 if activation_type is not None else 1
+        )
     weight_ptr = make_ptr(
         cutlass.Float4E2M1FN,
         weight.data_ptr(),
@@ -249,7 +362,7 @@ def _run_grouped_gemm(
         cutlass.BFloat16,
         activations.data_ptr(),
         cute.AddressSpace.gmem,
-        assumed_align=32,
+        assumed_align=16,
     )
     tile_idx_to_expert_idx_ptr = make_ptr(
         cutlass.Int32,
@@ -301,58 +414,94 @@ def _run_grouped_gemm(
         if token_final_scales is not None
         else None
     )
-    num_tokens = int(output.size(0)) if use_fused_finalize else 0
-    top_k = int(token_final_scales.size(1)) if token_final_scales is not None else 0
-    compiled = _get_compiled_kernel(
-        num_local_experts,
-        weight_ptr,
-        weight_sf_ptr,
-        activation_ptr,
-        tile_idx_to_expert_idx_ptr,
-        tile_idx_to_mn_limit_ptr,
-        num_non_exiting_tiles_ptr,
-        alpha_ptr,
-        output_ptr,
-        permuted_idx_to_expanded_idx_ptr,
-        token_final_scales_ptr,
-        m,
-        n,
-        k,
-        num_tokens,
-        top_k,
-        max_active_clusters,
-        stream,
-        activation_type,
-        swiglu_alpha,
-        swiglu_beta,
-        swiglu_limit,
-        situ_beta,
-        situ_linear_beta,
-        use_fused_finalize,
-        enable_pdl,
-        use_clc_scheduler,
-        mma_tiler_mnk,
-        cluster_shape_mn,
-        raster_along_m,
+    sched_counter_ptr = (
+        make_ptr(
+            cutlass.Int32,
+            sched_counter.data_ptr(),
+            cute.AddressSpace.gmem,
+            assumed_align=8,
+        )
+        if use_dynamic_scheduler and sched_counter is not None
+        else None
     )
-    compiled(
-        weight_ptr,
-        weight_sf_ptr,
-        activation_ptr,
-        tile_idx_to_expert_idx_ptr,
-        tile_idx_to_mn_limit_ptr,
-        num_non_exiting_tiles_ptr,
-        alpha_ptr,
-        output_ptr,
-        permuted_idx_to_expanded_idx_ptr,
-        token_final_scales_ptr,
-        m,
-        n,
-        k,
-        num_tokens,
-        top_k,
-        stream=stream,
+    num_tokens = (
+        int(activations.size(0))
+        if gather_input
+        else int(output.size(0))
+        if use_fused_finalize
+        else 0
     )
+    top_k = (
+        gather_top_k
+        if gather_input
+        else int(token_final_scales.size(1))
+        if token_final_scales is not None
+        else 0
+    )
+
+    dev_idx = weight.device.index
+    prev_dev = torch.cuda.current_device()
+    switch_dev = dev_idx is not None and dev_idx != prev_dev
+    if switch_dev:
+        torch.cuda.set_device(dev_idx)
+    try:
+        stream = current_cuda_stream()
+        compiled = _get_compiled_kernel(
+            num_local_experts,
+            weight_ptr,
+            weight_sf_ptr,
+            activation_ptr,
+            tile_idx_to_expert_idx_ptr,
+            tile_idx_to_mn_limit_ptr,
+            num_non_exiting_tiles_ptr,
+            alpha_ptr,
+            output_ptr,
+            permuted_idx_to_expanded_idx_ptr,
+            token_final_scales_ptr,
+            sched_counter_ptr,
+            m,
+            n,
+            k,
+            num_tokens,
+            top_k,
+            max_active_clusters,
+            stream,
+            activation_type,
+            swiglu_alpha,
+            swiglu_beta,
+            swiglu_limit,
+            situ_beta,
+            situ_linear_beta,
+            use_fused_finalize,
+            enable_pdl,
+            use_dynamic_scheduler,
+            mma_tiler_mnk,
+            cluster_shape_mn,
+            raster_along_m,
+            gated_weight_group_size,
+            gather_input,
+        )
+        compiled(
+            weight_ptr,
+            weight_sf_ptr,
+            activation_ptr,
+            tile_idx_to_expert_idx_ptr,
+            tile_idx_to_mn_limit_ptr,
+            num_non_exiting_tiles_ptr,
+            alpha_ptr,
+            output_ptr,
+            permuted_idx_to_expanded_idx_ptr,
+            token_final_scales_ptr,
+            sched_counter_ptr,
+            n,
+            num_tokens,
+            stream=stream,
+        )
+        if sched_counter_event is not None:
+            sched_counter_event.record(torch.cuda.current_stream(weight.device))
+    finally:
+        if switch_dev:
+            torch.cuda.set_device(prev_dev)
 
 
 def launch_w4a16_moe(
@@ -378,11 +527,14 @@ def launch_w4a16_moe(
     situ_beta: Optional[float] = None,
     situ_linear_beta: Optional[float] = None,
     tactic: Optional[W4A16MoeTactic] = None,
+    swap_ab: bool = False,
 ) -> torch.Tensor:
     """Run BF16 activations against online-decoded NVFP4 expert weights."""
     top_k = int(token_selected_experts.size(1))
     intermediate_size = int(w2_weight.size(2)) * 2
-    activation_type, gated = normalize_cute_dsl_moe_activation_type(activation_type)
+    activation_type, gated = normalize_cute_dsl_moe_activation_type(
+        activation_type, W4A16_CUTE_DSL_MOE_ACTIVATION_TYPES, backend="W4A16"
+    )
     validate_cute_dsl_moe_situ_config(activation_type, situ_beta, situ_linear_beta)
     gemm1_output_size = intermediate_size * (2 if gated else 1)
     if int(w1_weight.size(1)) != gemm1_output_size:
@@ -396,6 +548,8 @@ def launch_w4a16_moe(
     route_tile = gemm1_tactic[0][1]
     if gemm2_tactic[0][1] != route_tile:
         raise ValueError("W4A16 GEMM tactics must use the same routed-row tile")
+    if gemm1_tactic[1][1] != 1 or gemm2_tactic[1][1] != 1:
+        raise ValueError("W4A16 grouped GEMM tactics require cluster N == 1")
     workspace = _get_workspace(
         x,
         top_k,
@@ -403,6 +557,38 @@ def launch_w4a16_moe(
         num_local_experts,
         intermediate_size,
         route_tile,
+    )
+    dev_idx = x.device.index
+    gated_weight_group_size = _get_gated_weight_group_size(x.device, swap_ab)
+    num_tokens = int(x.size(0))
+    route_slots = int(workspace.intermediate.size(0))
+    gemm1_cluster_size = gemm1_tactic[1][0] * gemm1_tactic[1][1]
+    gemm2_cluster_size = gemm2_tactic[1][0] * gemm2_tactic[1][1]
+    gemm1_max_active_clusters = get_max_active_clusters(gemm1_cluster_size, dev_idx)
+    gemm2_max_active_clusters = (
+        gemm1_max_active_clusters
+        if gemm2_cluster_size == gemm1_cluster_size
+        else get_max_active_clusters(gemm2_cluster_size, dev_idx)
+    )
+    gemm1_use_dynamic, gemm1_sched_counter, gemm1_sched_event = _prepare_sched_counter(
+        x.device,
+        int(w1_weight.size(1)),
+        route_slots,
+        int(w1_weight.size(2)) * 2,
+        num_tokens,
+        gemm1_tactic,
+        gemm1_max_active_clusters,
+        slot=0,
+    )
+    gemm2_use_dynamic, gemm2_sched_counter, gemm2_sched_event = _prepare_sched_counter(
+        x.device,
+        int(w2_weight.size(1)),
+        route_slots,
+        intermediate_size,
+        num_tokens,
+        gemm2_tactic,
+        gemm2_max_active_clusters,
+        slot=1,
     )
 
     (
@@ -423,32 +609,12 @@ def launch_w4a16_moe(
         enable_pdl=enable_pdl,
         **workspace.moe_sort_buffers,
     )
-    num_tokens = int(x.size(0))
-    route_slots = get_max_num_permuted_tokens(
-        num_tokens, top_k, num_local_experts, route_tile
-    )
-    num_route_tiles = route_slots // route_tile
-    tile_idx_to_expert_idx = tile_idx_to_expert_idx[:num_route_tiles]
-    tile_idx_to_mn_limit = tile_idx_to_mn_limit[:num_route_tiles]
-    expanded_idx_to_permuted_idx = expanded_idx_to_permuted_idx[:num_tokens]
-    permuted_idx_to_expanded_idx = permuted_idx_to_expanded_idx[:route_slots]
-    hidden_workspace = workspace.hidden_workspace[:route_slots]
-    intermediate = workspace.intermediate[:route_slots]
-    moe_permute(
-        input=x,
-        permuted_output=hidden_workspace,
-        tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-        permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-        num_non_exiting_tiles=num_non_exiting_tiles,
-        max_num_permuted_tokens=route_slots,
-        top_k=top_k,
-        tile_size=route_tile,
-        enable_pdl=enable_pdl,
-    )
+    hidden_workspace = workspace.hidden_workspace
+    intermediate = workspace.intermediate
     _run_grouped_gemm(
         weight=w1_weight,
         weight_sf=w1_weight_sf,
-        activations=hidden_workspace,
+        activations=x,
         tile_idx_to_expert_idx=tile_idx_to_expert_idx,
         tile_idx_to_mn_limit=tile_idx_to_mn_limit,
         num_non_exiting_tiles=num_non_exiting_tiles,
@@ -462,10 +628,18 @@ def launch_w4a16_moe(
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
         use_fused_finalize=False,
-        permuted_idx_to_expanded_idx=None,
+        permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
         token_final_scales=None,
         enable_pdl=enable_pdl,
         tactic=gemm1_tactic,
+        swap_ab=swap_ab,
+        gather_input=True,
+        gather_top_k=top_k,
+        sched_counter=gemm1_sched_counter,
+        sched_counter_event=gemm1_sched_event,
+        use_dynamic_scheduler=gemm1_use_dynamic,
+        max_active_clusters=gemm1_max_active_clusters,
+        gated_weight_group_size=gated_weight_group_size,
     )
     gemm2_output = moe_output if use_fused_finalize else hidden_workspace
     if use_fused_finalize:
@@ -493,6 +667,14 @@ def launch_w4a16_moe(
         token_final_scales=token_final_scales if use_fused_finalize else None,
         enable_pdl=enable_pdl,
         tactic=gemm2_tactic,
+        swap_ab=swap_ab,
+        gather_input=False,
+        gather_top_k=1,
+        sched_counter=gemm2_sched_counter,
+        sched_counter_event=gemm2_sched_event,
+        use_dynamic_scheduler=gemm2_use_dynamic,
+        max_active_clusters=gemm2_max_active_clusters,
+        gated_weight_group_size=gated_weight_group_size,
     )
     if not use_fused_finalize:
         moe_unpermute(
@@ -503,6 +685,9 @@ def launch_w4a16_moe(
             num_tokens=int(x.size(0)),
             top_k=top_k,
             enable_pdl=enable_pdl,
+            expected_active_slots=max(
+                1, (top_k * num_local_experts) // max(num_experts, 1)
+            ),
         )
     return moe_output
 

@@ -1,8 +1,13 @@
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <limits>
+#include <type_traits>
 
+#include "flashinfer/trtllm/common/config.h"
 #include "flashinfer/trtllm/fused_moe/noAuxTcKernels.h"
 #include "moeTopKFuncs.cuh"
 #include "tensorrt_llm/common/cudaTypeUtils.cuh"
@@ -11,6 +16,8 @@
 
 #ifdef FLASHINFER_CAKE_BACKEND
 #include "cake_deepseek_fused_routing/cake_deepseek_fused_routing_kernels.cu"
+#include "cake_deepseek_fused_routing/cake_deepseek_fused_routing_kernels_sm107a_mt.cu"
+#include "cake_deepseek_fused_routing/cake_deepseek_fused_routing_kernels_sm107a_single.cu"
 #include "cake_deepseek_fused_routing_launch.cuh"
 #endif
 
@@ -19,7 +26,9 @@ using tvm::ffi::Optional;
 namespace cg = cooperative_groups;
 using namespace tensorrt_llm::common;
 
-namespace tensorrt_llm::kernels {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels {
 static constexpr int WARP_SIZE = 32;
 static constexpr int NumKimiK2Experts = 384;
 static constexpr int NumDeepseekExperts = 256;
@@ -28,10 +37,86 @@ static constexpr int NumTopGroupScores = 2;
 static constexpr int MaxNumTopExperts = 8;
 static constexpr int MaxNumTopGroups = 4;
 
-static __device__ inline float sigmoid_accurate(float x) { return 0.5f * tanhf(0.5f * x) + 0.5f; }
+static __device__ inline float sigmoid_accurate(float x) {
+  // Avoid cancellation when the sigmoid is close to zero.
+  return 1.0f / (1.0f + expf(-x));
+}
+
+// Decode a positive double scaling factor in [2^-20, 2^20] with <= 20 significant mantissa bits
+// (low 33 mantissa bits zero) into float using integer bit operations, issuing no FP64 ops.
+static __device__ __forceinline__ bool scalingFactorAsShortFloat(double factor,
+                                                                 float& factorFloat) {
+  uint64_t const bits = static_cast<uint64_t>(__double_as_longlong(factor));
+  int const exponent = static_cast<int>((bits >> 52) & 0x7FFU) - 1023;
+  uint64_t const mantissa = bits & ((uint64_t{1} << 52) - 1);
+  factorFloat = __uint_as_float((static_cast<uint32_t>(exponent + 127) << 23) |
+                                static_cast<uint32_t>(mantissa >> 29));
+  bool const shortMantissa = (mantissa & ((uint64_t{1} << 33) - 1)) == 0;
+  bool const inRange = exponent >= -20 && (exponent < 20 || (exponent == 20 && mantissa == 0));
+  return (bits >> 63) == 0 && shortMantissa && inRange;
+}
+
+static __device__ __noinline__ float noAuxTcRoutingWeightFp64(float s, float S, double c) {
+  return static_cast<float>(s * c / (S + 1e-20));
+}
+
+// Evaluate static_cast<float>(s * c / (S + 1e-20)) without FP64 instructions on the common path
+// (on SM107 an FP64 instruction throttles GPC clock). When c has <= 20 significant bits,
+// S >= 2^-13, and s * c >= 2^-60, s * c is exact as a two-float sum (pHi + pLo), S + 1e-20 rounds
+// to S in double, and the double expression equals the float rounding of s * c / S whenever the
+// quotient lies > 2^-20 ulp from a midpoint and is not an exact power of two; rare boundary cases
+// call the out-of-line FP64 helper so every output bit matches the FP64 expression.
+static __device__ __forceinline__ float noAuxTcRoutingWeight(float s, float S, double c) {
+  float cFloat;
+  if (scalingFactorAsShortFloat(c, cFloat) && S >= 0x1p-13f) {
+    float const pHi = __fmul_rn(s, cFloat);
+    if (pHi >= 0x1p-60f) {
+      float const pLo = __fmaf_rn(s, cFloat, -pHi);
+      float const q = __fdiv_rn(pHi, S);
+      float const r = __fmaf_rn(-q, S, pHi);
+      float const e = __fdiv_rn(__fadd_rn(r, pLo), S);
+      float const y = __fadd_rn(q, e);
+      uint32_t const bits = __float_as_uint(y);
+      if ((bits & 0x7FFFFFU) != 0 && (bits & 0x7F800000U) != 0x7F800000U) {
+        float const ulp = __fmul_rn(__uint_as_float(bits & 0x7F800000U), 0x1p-23f);
+        float const g = __fsub_rn(e, __fsub_rn(y, q));
+        if (fabsf(g) < __fsub_rn(__fmul_rn(0.5F, ulp), __fmul_rn(0x1p-20f, ulp))) {
+          return y;
+        }
+      }
+    }
+  }
+  return noAuxTcRoutingWeightFp64(s, S, c);
+}
+
+static bool envFlagSet(char const* name) {
+  char const* val = std::getenv(name);
+  return val != nullptr && val[0] != '\0' && val[0] != '0';
+}
+
+static bool noAuxTcFp32WeightEnabled() {
+  if (envFlagSet("FLASHINFER_DISABLE_NOAUX_TC_FP32_WEIGHT") ||
+      envFlagSet("TRTLLM_DISABLE_NOAUX_TC_FP32_WEIGHT")) {
+    return false;
+  }
+  int dev = 0;
+  TLLM_CUDA_CHECK(cudaGetDevice(&dev));
+  static std::atomic<int> cached_sm[64]{};
+  int sm = (dev >= 0 && dev < 64) ? cached_sm[dev].load(std::memory_order_relaxed) : 0;
+  if (sm == 0) {
+    int major = 0, minor = 0;
+    TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+    TLLM_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+    sm = major * 10 + minor;
+    if (dev >= 0 && dev < 64) {
+      cached_sm[dev].store(sm, std::memory_order_relaxed);
+    }
+  }
+  return sm == 107;
+}
 
 template <typename InputT, typename BiasT, typename OutputT, typename IdxT, int MaxNumExperts,
-          bool UseGroups>
+          bool UseGroups, bool Fp32Weight = false>
 __global__ void deepseek_v3_topk_kernel(InputT* scores, OutputT* topkValues, IdxT* topkIndices,
                                         BiasT* routingBias, int64_t const numTokens,
                                         int64_t const numGroup, int64_t const topkGroup,
@@ -40,16 +125,18 @@ __global__ void deepseek_v3_topk_kernel(InputT* scores, OutputT* topkValues, Idx
                                         double const routedScalingFactor,
                                         int16_t* routingReplayOut) {
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.wait;");
+  // cudaGridDependencySynchronize() is griddepcontrol.wait plus a compiler memory barrier. Without
+  // the barrier the scores / bias loads could be hoisted above the wait.
+  cudaGridDependencySynchronize();
 #endif
 
   // declare shared memory structure
   // number of experts is bounded by number of threads
-  __shared__ float __attribute((aligned(128))) smemScoreSigmoid[MaxNumExperts];
-  __shared__ float __attribute((aligned(128))) smemScoreBias[MaxNumExperts];
+  __shared__ float __align__(128) smemScoreSigmoid[MaxNumExperts];
+  __shared__ float __align__(128) smemScoreBias[MaxNumExperts];
   // number of expert groups is bounded by number of warps
   int constexpr NumWarps = MaxNumExperts / WARP_SIZE;
-  __shared__ float __attribute((aligned(128))) smemGroupScores[NumWarps];
+  __shared__ float __align__(128) smemGroupScores[NumWarps];
 
   // needed for warp reduce
   auto block = cg::this_thread_block();
@@ -68,7 +155,7 @@ __global__ void deepseek_v3_topk_kernel(InputT* scores, OutputT* topkValues, Idx
   // note that for invalid scores, we simply use a negative value:
   // they work well even with the compacted format used in topK, and
   // sigmoid / bias activated scores cannot be negative
-  static constexpr float invalidScoreFloat = float{-INFINITY};
+  static constexpr float invalidScoreFloat = -std::numeric_limits<float>::infinity();
   const OutputT invalidScore = OutputT{invalidScoreFloat};
 
   // load bias already; each warp represents one expert group
@@ -156,8 +243,8 @@ __global__ void deepseek_v3_topk_kernel(InputT* scores, OutputT* topkValues, Idx
 
     int constexpr NumExpertWarps = (MaxNumExperts - 1) / MaxNumExpertsUnit + 1;
     int constexpr NumInterTopK = NumExpertWarps * MaxNumTopExperts;
-    __shared__ float __attribute((aligned(128))) smemInterTopScores[NumInterTopK];
-    __shared__ int32_t __attribute((aligned(128))) smemInterTopExperts[NumInterTopK];
+    __shared__ float __align__(128) smemInterTopScores[NumInterTopK];
+    __shared__ int32_t __align__(128) smemInterTopExperts[NumInterTopK];
     if (warpIdx < NumExpertWarps) {
       int offset = warpIdx * WARP_SIZE * MaxNumTopGroups;
 #pragma unroll
@@ -173,11 +260,16 @@ __global__ void deepseek_v3_topk_kernel(InputT* scores, OutputT* topkValues, Idx
       if (laneIdx < topk) {
         smemInterTopScores[warpIdx * MaxNumTopExperts + laneIdx] = topScores[laneIdx];
         smemInterTopExperts[warpIdx * MaxNumTopExperts + laneIdx] = topExperts[laneIdx];
+      } else if (laneIdx < MaxNumTopExperts) {
+        // warp 0 reduces all MaxNumTopExperts slots of every warp: the slots past topk must not
+        // be whatever the previous kernel left in shared memory
+        smemInterTopScores[warpIdx * MaxNumTopExperts + laneIdx] = invalidScoreFloat;
+        smemInterTopExperts[warpIdx * MaxNumTopExperts + laneIdx] = MaxNumExperts - 1;
       }
     }
     __syncthreads();
     if (warpIdx == 0) {
-      int constexpr NumInterTopKPerThread = (NumInterTopK * NumExpertWarps - 1) / WARP_SIZE + 1;
+      int constexpr NumInterTopKPerThread = (NumInterTopK - 1) / WARP_SIZE + 1;
       float intermidiateScore[NumInterTopKPerThread];
       int32_t intermidiateExpert[NumInterTopKPerThread];
       for (int i = laneIdx; i < NumInterTopKPerThread * WARP_SIZE; i += WARP_SIZE) {
@@ -215,20 +307,30 @@ __global__ void deepseek_v3_topk_kernel(InputT* scores, OutputT* topkValues, Idx
     // norm the value
     float scoreNorm = laneIdx < topk ? smemScoreSigmoid[expertIdx] : 0.F;
     auto redNorm = cg::reduce(warp, scoreNorm, cg::plus<float>{});
-    auto finalScore = static_cast<OutputT>(scoreNorm * routedScalingFactor / (redNorm + 1e-20));
-    // store the topk scores and experts to output
-    if (laneIdx < topk) {
-      topkValues[laneIdx] = static_cast<OutputT>(finalScore);
-      topkIndices[laneIdx] = expertIdx;
-      // Routing replay: record selected expert IDs per token
-      if (routingReplayOut != nullptr) {
-        routingReplayOut[blockIdx.x * topk + laneIdx] = static_cast<int16_t>(expertIdx);
+    if constexpr (Fp32Weight && std::is_same_v<OutputT, float>) {
+      if (laneIdx < topk) {
+        topkValues[laneIdx] = noAuxTcRoutingWeight(scoreNorm, redNorm, routedScalingFactor);
+        topkIndices[laneIdx] = expertIdx;
+        if (routingReplayOut != nullptr) {
+          routingReplayOut[blockIdx.x * topk + laneIdx] = static_cast<int16_t>(expertIdx);
+        }
+      }
+    } else {
+      auto finalScore = static_cast<OutputT>(scoreNorm * routedScalingFactor / (redNorm + 1e-20));
+      // store the topk scores and experts to output
+      if (laneIdx < topk) {
+        topkValues[laneIdx] = static_cast<OutputT>(finalScore);
+        topkIndices[laneIdx] = expertIdx;
+        // Routing replay: record selected expert IDs per token
+        if (routingReplayOut != nullptr) {
+          routingReplayOut[blockIdx.x * topk + laneIdx] = static_cast<int16_t>(expertIdx);
+        }
       }
     }
   }
 
 #if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
-  asm volatile("griddepcontrol.launch_dependents;");
+  cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
 
@@ -260,9 +362,7 @@ void invokeNoAuxTc(InputT* scores, BiasT* bias, OutputT* topk_values, IdxT* topk
   TLLM_CHECK_WITH_INFO(status == cudaSuccess, "Cake fused routing launch failed: %s",
                        cudaGetErrorString(status));
   sync_check_cuda_error(stream);
-  return;
-#endif
-
+#else
   // Check if we can use the optimized deepseek_v3_topk_kernel
   bool const is_single_group = (n_group == 1) && (num_experts <= NumKimiK2Experts);
 
@@ -272,18 +372,29 @@ void invokeNoAuxTc(InputT* scores, BiasT* bias, OutputT* topk_values, IdxT* topk
                               (experts_per_group * topk_group <= MaxNumExpertsUnit);
 
   if (is_single_group || is_multi_group) {
+    if (num_tokens == 0) {
+      return;  // a zero-sized grid is a launch error, not an empty launch
+    }
+    bool const fp32_weight = std::is_same_v<OutputT, float> && noAuxTcFp32WeightEnabled();
     cudaLaunchConfig_t config;
     auto* kernel_instance =
-        &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, NumDeepseekExperts, true>;
+        fp32_weight
+            ? &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, NumDeepseekExperts, true, true>
+            : &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, NumDeepseekExperts, true,
+                                       false>;
     int num_threads = NumDeepseekExperts;
     if (is_single_group) {
       if (num_experts > MaxNumExpertsUnit) {
-        kernel_instance =
-            &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, NumKimiK2Experts, false>;
+        kernel_instance = fp32_weight ? &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT,
+                                                                 NumKimiK2Experts, false, true>
+                                      : &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT,
+                                                                 NumKimiK2Experts, false, false>;
         num_threads = NumKimiK2Experts;
       } else {
-        kernel_instance =
-            &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT, MaxNumExpertsUnit, false>;
+        kernel_instance = fp32_weight ? &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT,
+                                                                 MaxNumExpertsUnit, false, true>
+                                      : &deepseek_v3_topk_kernel<InputT, BiasT, OutputT, IdxT,
+                                                                 MaxNumExpertsUnit, false, false>;
         num_threads = MaxNumExpertsUnit;
       }
     }
@@ -298,9 +409,10 @@ void invokeNoAuxTc(InputT* scores, BiasT* bias, OutputT* topk_values, IdxT* topk
     config.numAttrs = 1;
     config.attrs = attrs;
 
-    cudaLaunchKernelEx(&config, kernel_instance, scores, topk_values, topk_indices, bias,
-                       num_tokens, n_group, topk_group, topk, num_experts, num_experts / n_group,
-                       routed_scaling_factor, routing_replay_out);
+    TLLM_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel_instance, scores, topk_values, topk_indices,
+                                       bias, num_tokens, n_group, topk_group, topk, num_experts,
+                                       num_experts / n_group, routed_scaling_factor,
+                                       routing_replay_out));
     sync_check_cuda_error(stream);
   } else {
     // TODO: call the generic path (previous implementation) or signal unsupported config.
@@ -310,6 +422,7 @@ void invokeNoAuxTc(InputT* scores, BiasT* bias, OutputT* topk_values, IdxT* topk
                          "original pytorch implementation.",
                          n_group, num_experts, topk_group);
   }
+#endif
 }
 
 #define INSTANTIATE_NOAUX_TC(InputT, BiasT, OutputT, IdxT)                              \
@@ -334,7 +447,9 @@ INSTANTIATE_NOAUX_TC(__nv_bfloat16, float, __nv_bfloat16, int32_t);
 INSTANTIATE_NOAUX_TC(__nv_bfloat16, half, __nv_bfloat16, int32_t);
 #endif
 
-}  // namespace tensorrt_llm::kernels
+}  // namespace kernels
+
+TRTLLM_NAMESPACE_END
 
 namespace flashinfer::trtllm_dsv3_fused_routing {
 // th::Tensor const& scores, th::Tensor const& bias, int64_t n_group,
@@ -356,6 +471,12 @@ void NoAuxTc(TensorView scores, TensorView bias, int64_t n_group, int64_t topk_g
       << "scores and bias must be CUDA tensors";
   TVM_FFI_ICHECK(scores.device().device_id == bias.device().device_id)
       << "scores and bias must be on the same device";
+  // Both kernels address scores as a dense [num_tokens, num_experts] row-major matrix and write
+  // dense [num_tokens, topk] outputs; strided views are rejected instead of silently misread.
+  CHECK_CONTIGUOUS(scores);
+  CHECK_CONTIGUOUS(bias);
+  CHECK_CONTIGUOUS(topk_values);
+  CHECK_CONTIGUOUS(topk_indices);
   TVM_FFI_ICHECK(bias.dim() == 1 && bias.numel() == num_experts)
       << "bias must be 1D with length == number of experts (%ld)";
   TVM_FFI_ICHECK(num_experts % n_group == 0) << "num_experts should be divisible by n_group";
@@ -397,9 +518,11 @@ void NoAuxTc(TensorView scores, TensorView bias, int64_t n_group, int64_t topk_g
     TVM_FFI_ICHECK(replay.sizes()[1] == topk) << "routing_replay_out dim1 must equal topk";
     TVM_FFI_ICHECK(encode_dlpack_dtype(replay.dtype()) == int16_code_val)
         << "routing_replay_out must be int16 dtype";
+    CHECK_CONTIGUOUS(replay);
     replay_ptr = reinterpret_cast<int16_t*>(replay.data_ptr());
   }
 
+  ffi::CUDADeviceGuard device_guard(scores.device().device_id);
   auto stream = get_stream(scores.device());
   using namespace tensorrt_llm::kernels;
   switch (encode_dlpack_dtype(data_type)) {

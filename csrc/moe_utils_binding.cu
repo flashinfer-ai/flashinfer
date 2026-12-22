@@ -17,12 +17,15 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <tvm/ffi/optional.h>
 #ifdef ENABLE_FP8
 #include <cuda_fp8.h>
 #endif
 #ifdef ENABLE_FP4
 #include <cuda_fp4.h>
 #endif
+
+#include <limits>
 
 #include "flashinfer/trtllm/fused_moe/RoutingKernel.h"
 #include "tensorrt_llm/kernels/cuteDslKernels/moeUtils.h"
@@ -31,6 +34,10 @@
 using namespace tensorrt_llm::kernels::cute_dsl;
 
 namespace {
+__global__ void read_num_sm_ids_kernel(int* output) {
+  asm volatile("mov.u32 %0, %%nsmid;" : "=r"(*output));
+}
+
 // Helper function to compute log2 of a value (returns -1 if not power of 2)
 inline int32_t computeLog2(int32_t val) {
   int32_t n = val;
@@ -44,6 +51,15 @@ inline int32_t computeLog2(int32_t val) {
   return out;
 }
 }  // namespace
+
+void read_num_sm_ids(int64_t output_ptr, int64_t stream_ptr) {
+  read_num_sm_ids_kernel<<<1, 1, 0, reinterpret_cast<cudaStream_t>(stream_ptr)>>>(
+      reinterpret_cast<int*>(output_ptr));
+  auto status = cudaGetLastError();
+  TVM_FFI_ICHECK_EQ(status, cudaSuccess) << cudaGetErrorString(status);
+}
+
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(read_num_sm_ids, read_num_sm_ids);
 
 // ============================ moePermute bindings ============================
 
@@ -267,26 +283,29 @@ void moe_output_memset_inplace_bf16(int64_t input_ptr, int64_t num_tokens, int64
 void moe_activation_fp16(int64_t input_ptr, int64_t output_ptr, int64_t tile_idx_to_mn_limit_ptr,
                          int64_t num_non_exiting_tiles_ptr, int32_t activation_type,
                          int32_t max_num_permuted_tokens, int32_t interm_size, int32_t tile_size,
-                         bool enable_pdl) {
+                         bool enable_pdl, int64_t cuda_stream_ptr) {
+  cudaStream_t stream =
+      cuda_stream_ptr != 0 ? reinterpret_cast<cudaStream_t>(cuda_stream_ptr) : get_current_stream();
   moeActivation<half>(reinterpret_cast<half const*>(input_ptr), reinterpret_cast<half*>(output_ptr),
                       reinterpret_cast<int32_t const*>(tile_idx_to_mn_limit_ptr),
                       reinterpret_cast<int32_t const*>(num_non_exiting_tiles_ptr),
                       static_cast<MoeActivationType>(activation_type), max_num_permuted_tokens,
-                      interm_size, tile_size, enable_pdl, get_current_stream());
+                      interm_size, tile_size, enable_pdl, stream);
 }
 
 #ifdef ENABLE_BF16
 void moe_activation_bf16(int64_t input_ptr, int64_t output_ptr, int64_t tile_idx_to_mn_limit_ptr,
                          int64_t num_non_exiting_tiles_ptr, int32_t activation_type,
                          int32_t max_num_permuted_tokens, int32_t interm_size, int32_t tile_size,
-                         bool enable_pdl) {
+                         bool enable_pdl, int64_t cuda_stream_ptr) {
+  cudaStream_t stream =
+      cuda_stream_ptr != 0 ? reinterpret_cast<cudaStream_t>(cuda_stream_ptr) : get_current_stream();
   moeActivation<__nv_bfloat16>(reinterpret_cast<__nv_bfloat16 const*>(input_ptr),
                                reinterpret_cast<__nv_bfloat16*>(output_ptr),
                                reinterpret_cast<int32_t const*>(tile_idx_to_mn_limit_ptr),
                                reinterpret_cast<int32_t const*>(num_non_exiting_tiles_ptr),
                                static_cast<MoeActivationType>(activation_type),
-                               max_num_permuted_tokens, interm_size, tile_size, enable_pdl,
-                               get_current_stream());
+                               max_num_permuted_tokens, interm_size, tile_size, enable_pdl, stream);
 }
 #endif
 
@@ -361,18 +380,26 @@ void moe_sort(
     int64_t tile_idx_to_expert_idx_ptr, int64_t tile_idx_to_mn_limit_ptr,
     int64_t expanded_idx_to_permuted_idx_ptr, int64_t permuted_idx_to_expanded_idx_ptr,
     int64_t total_num_padded_tokens_ptr, int64_t num_non_exiting_tiles_ptr,
-    // Optional: expert counts buffer for large token counts (>1024)
+    // Optional: expert counts buffer for the cooperative and multi-kernel routing paths
     // Should be size 2 * num_experts, int32
     int64_t expert_counts_ptr,
     // Optional: explicit CUDA stream pointer for CUDA graph compatibility
     // If 0, uses TVM FFI's current stream
-    int64_t cuda_stream_ptr) {
+    int64_t cuda_stream_ptr, ffi::Optional<int64_t> padding) {
   // Set up the routing data structure
   moe::dev::routing::routingDeepSeek::Data routingData;
 
   // Configure dtypes
   routingData.mDtypeOutput = batchedGemm::trtllm::gen::Dtype::Bfloat16;
   routingData.mUsePdl = use_pdl;
+  routingData.mFillExpandedIdxPadding = padding.has_value();
+  if (padding.has_value()) {
+    auto const value = padding.value();
+    TVM_FFI_ICHECK(value >= std::numeric_limits<int32_t>::min() &&
+                   value <= std::numeric_limits<int32_t>::max())
+        << "padding must fit in int32";
+    routingData.mExpandedIdxPadding = static_cast<int32_t>(value);
+  }
   routingData.mUseContiguousRouteWindows = num_tokens >= kContiguousRouteWindowMinTokens;
 
   // Input tensors (pre-computed expert selections)
@@ -395,8 +422,8 @@ void moe_sort(
   // Not using packed format since we have explicit TopK IDs
   routingData.mPtrTopKPacked = nullptr;
 
-  // Expert counts buffer: required when num_tokens > 1024
-  // The kernel will set this to nullptr internally for small token counts
+  // Expert counts buffer: required by the cooperative and multi-kernel routing paths;
+  // 0 (nullptr) when the caller's token count takes neither path.
   routingData.mPtrExpertCounts = reinterpret_cast<int32_t*>(expert_counts_ptr);
 
   // Metadata

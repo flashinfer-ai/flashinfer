@@ -34,18 +34,26 @@ from __future__ import annotations
 import functools
 import struct
 import warnings
-from typing import Dict, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, Optional, Tuple, Union
 
 import torch
 
 from ..api_logging import flashinfer_api
 from ..tllm_enums import ActivationType
+from ..quantization.nvfp4_quantization_utils import (
+    NVFP44Over6Config,
+    make_nvfp4_global_scale,
+    resolve_nvfp4_4over6,
+)
 from ..trace.templates.moe import (
     sm90_mixed_gemm_humming_weight_preprocess_trace_dispatch,
     sm90_mixed_gemm_scale_interleave_trace,
     sm90_mixed_gemm_weight_interleave_trace,
 )
-from ..utils import get_compute_capability, round_up
+from ..utils import check_shape_dtype_device, get_compute_capability, round_up
+
+if TYPE_CHECKING:
+    from .api import QuantConfig
 
 # Module-level permute-index caches. Permute indices depend on weight geometry
 # and layout parameters, so matching keys are safe to reuse across calls.
@@ -75,7 +83,7 @@ def _activation_param_view(
     activation, num_expert_rows: int, device: torch.device
 ) -> Dict[str, torch.Tensor]:
     """Expand typed scalar semantics into the existing per-expert launcher ABI."""
-    from .api import SiTU, SwiGLU
+    from .api import SiTU, SwiGLU, SwiGLUStep
 
     activation = _normalize_activation(activation)
     values: Dict[str, torch.Tensor] = {}
@@ -92,6 +100,8 @@ def _activation_param_view(
             ("gemm1_beta", activation.linear_scale),
             ("gemm1_clamp_limit", activation.clamp_limit),
         )
+    elif isinstance(activation, SwiGLUStep) and activation != SwiGLUStep():
+        params = (("gemm1_clamp_limit", activation.limit),)
     else:
         params = ()
     for name, value in params:
@@ -459,7 +469,7 @@ def prepare_trtllm_fp4_weights(
     w1_bf16: torch.Tensor,
     w2_bf16: torch.Tensor,
     *,
-    variant=None,
+    quant: QuantConfig,
     num_local_experts: int,
     hidden_size: int,
     intermediate_size: int,
@@ -469,10 +479,10 @@ def prepare_trtllm_fp4_weights(
 ) -> Dict[str, torch.Tensor]:
     """Build a TRTLLM FP4 ``trtllm_fp4_routed`` weight view.
 
-    ``NVFP4`` uses 16-element E4M3 scale blocks. ``MXFP4`` (W4A8) and
-    ``W4A16`` use the same MXFP4 weights with 32-element UE8M0 scale blocks.
-    All variants use per-expert gated-act reorder + MMA shuffle on the packed
-    weights and ``block_scale_interleave`` on the block scales.
+    NVFP4×NVFP4 uses 16-element E4M3 scale blocks. MXFP4×MXFP8 (W4A8) and
+    MXFP4×BF16 (TRTLLM W4A16) use the same MXFP4 weights with 32-element UE8M0
+    scale blocks. All pairs use per-expert gated-act reorder + MMA shuffle on
+    the packed weights and ``block_scale_interleave`` on the block scales.
 
     Parameters
     ----------
@@ -483,6 +493,8 @@ def prepare_trtllm_fp4_weights(
         ``[num_local_experts, intermediate_size, hidden_size]``.
     w2_bf16 : Tensor
         Down-projection expert weights ``[num_local_experts, hidden_size, intermediate_size]``.
+    quant : QuantConfig
+        MMA pair: NVFP4×NVFP4, MXFP4×MXFP8, or MXFP4×BF16 (TRTLLM W4A16).
     num_local_experts, hidden_size, intermediate_size : int
         Expert geometry.
     device : torch.device, optional
@@ -500,24 +512,23 @@ def prepare_trtllm_fp4_weights(
     """
     from ..fp4_quantization import fp4_quantize
     from ..quantization.fp4_quantization import block_scale_interleave
-    from .api import QuantVariant
+    from .api import QuantFormat
     from .core import (
         _maybe_get_cached_w3_w1_permute_indices,
         get_w2_permute_indices_with_cache,
     )
 
-    if variant is None:
-        variant = QuantVariant.NVFP4
-    if variant not in (
-        QuantVariant.NVFP4,
-        QuantVariant.MXFP4,
-        QuantVariant.W4A16,
-    ):
+    allowed = {
+        (QuantFormat.NVFP4, QuantFormat.NVFP4),
+        (QuantFormat.MXFP4, QuantFormat.MXFP8),
+        (QuantFormat.MXFP4, QuantFormat.BF16),
+    }
+    if quant.pair not in allowed:
         raise ValueError(
-            "TRTLLM FP4 weight preparation requires QuantVariant.NVFP4, "
-            f"QuantVariant.MXFP4, or QuantVariant.W4A16; got {variant!r}."
+            "TRTLLM FP4 weight preparation requires NVFP4×NVFP4, MXFP4×MXFP8, "
+            f"or MXFP4×BF16; got {quant!r}."
         )
-    is_mxfp4 = variant in (QuantVariant.MXFP4, QuantVariant.W4A16)
+    is_mxfp4 = quant.weight is QuantFormat.MXFP4
     sf_vec_size = 32 if is_mxfp4 else 16
     required_alignment = 128 if is_mxfp4 else sf_vec_size
     if (
@@ -525,7 +536,7 @@ def prepare_trtllm_fp4_weights(
         or intermediate_size % required_alignment != 0
     ):
         raise ValueError(
-            f"{variant.name} requires hidden_size and intermediate_size divisible "
+            f"{quant.weight.name}×{quant.activation.name} requires hidden_size and intermediate_size divisible "
             f"by {required_alignment}."
         )
 
@@ -551,7 +562,7 @@ def prepare_trtllm_fp4_weights(
     # bare AssertionError from inside the permutation.
     if gemm1_rows % epilogue_tile_m != 0:
         raise ValueError(
-            f"{variant.name} requires GEMM1 rows divisible by {epilogue_tile_m}; "
+            f"{quant.weight.name}×{quant.activation.name} requires GEMM1 rows divisible by {epilogue_tile_m}; "
             f"{type(activation).__name__} gives {gemm1_rows} rows for "
             f"intermediate_size={intermediate_size}."
         )
@@ -650,7 +661,9 @@ def prepare_trtllm_fp4_weights(
         "output1_scale_gate_scalar": ones,
         "output2_scale_scalar": ones,
     }
-    if not is_mxfp4 and activation.is_gated:
+    from .api import SwiGLUStep
+
+    if not is_mxfp4 and activation.is_gated and not isinstance(activation, SwiGLUStep):
         # NVFP4 gated kernels consume a per-expert gate alpha; non-gated
         # activations do not, so ReLU2 must not receive this placeholder.
         result["gemm1_alpha"] = ones
@@ -661,10 +674,10 @@ def prepare_trtllm_fp4_weights(
 def prepare_trtllm_fp4_activations(
     hidden_states_bf16: torch.Tensor,
     *,
-    variant,
+    quant: QuantConfig,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Prepare activations for a unified TRTLLM FP4 quantization variant."""
-    from .api import QuantVariant
+    """Prepare activations for a unified TRTLLM FP4 MMA pair."""
+    from .api import QuantFormat
 
     if hidden_states_bf16.ndim != 2:
         raise ValueError(
@@ -676,16 +689,16 @@ def prepare_trtllm_fp4_activations(
             f"hidden_states_bf16 must be torch.bfloat16, got {hidden_states_bf16.dtype}."
         )
 
-    if variant is QuantVariant.W4A16:
+    if quant.pair == (QuantFormat.MXFP4, QuantFormat.BF16):
         return hidden_states_bf16, None
-    if variant is QuantVariant.MXFP4:
+    if quant.pair == (QuantFormat.MXFP4, QuantFormat.MXFP8):
         from ..quantization.fp8_quantization import mxfp8_quantize
 
         if hidden_states_bf16.shape[1] % 32 != 0:
             raise ValueError("MXFP4 requires hidden_size divisible by 32.")
         q, sf = mxfp8_quantize(hidden_states_bf16, is_sf_swizzled_layout=False)
         return q, sf.view(torch.float8_e4m3fn).reshape(hidden_states_bf16.shape[0], -1)
-    if variant is QuantVariant.NVFP4:
+    if quant.pair == (QuantFormat.NVFP4, QuantFormat.NVFP4):
         from ..fp4_quantization import fp4_quantize
 
         if hidden_states_bf16.shape[1] % 16 != 0:
@@ -702,8 +715,8 @@ def prepare_trtllm_fp4_activations(
         )
         return q, sf.view(torch.float8_e4m3fn).reshape(hidden_states_bf16.shape[0], -1)
     raise ValueError(
-        "TRTLLM FP4 activation preparation requires QuantVariant.NVFP4, "
-        f"QuantVariant.MXFP4, or QuantVariant.W4A16; got {variant!r}."
+        "TRTLLM FP4 activation preparation requires NVFP4×NVFP4, MXFP4×MXFP8, "
+        f"or MXFP4×BF16; got {quant!r}."
     )
 
 
@@ -775,7 +788,7 @@ def prepare_trtllm_fp8_block_weights(
     w1_bf16: torch.Tensor,
     w2_bf16: torch.Tensor,
     *,
-    variant,
+    quant: QuantConfig,
     num_local_experts: int,
     hidden_size: int,
     intermediate_size: int,
@@ -787,17 +800,20 @@ def prepare_trtllm_fp8_block_weights(
     DeepSeek FP8 uses E4M3 payloads with FP32 128x128 block scales. MXFP8
     uses E4M3 payloads with linear UE8M0 scales over 32-element K blocks.
     Both native views remain in ``MajorK`` layout; the unified runner records
-    the exact variant and passes the corresponding kernel enum. Shuffled
+    the MMA pair and passes the corresponding kernel enum. Shuffled
     MXFP8 preparation requires ``hidden_size`` and ``intermediate_size`` to be
     divisible by 128 because the returned scales use TRTLLM's unpadded 128x4
     physical layout.
     """
-    from .api import QuantVariant
+    from .api import QuantFormat
 
-    if variant not in (QuantVariant.DeepSeekFp8, QuantVariant.MxFp8):
+    allowed = {
+        (QuantFormat.DeepSeekFp8, QuantFormat.DeepSeekFp8),
+        (QuantFormat.MXFP8, QuantFormat.MXFP8),
+    }
+    if quant.pair not in allowed:
         raise ValueError(
-            "variant must be QuantVariant.DeepSeekFp8 or QuantVariant.MxFp8, "
-            f"got {variant!r}."
+            f"quant must be DeepSeekFp8×DeepSeekFp8 or MXFP8×MXFP8, got {quant!r}."
         )
     activation = _normalize_activation(activation)
     gemm1_rows = _gemm1_rows(intermediate_size, activation)
@@ -814,7 +830,7 @@ def prepare_trtllm_fp8_block_weights(
     w1_bf16 = w1_bf16.to(device).contiguous()
     w2_bf16 = w2_bf16.to(device).contiguous()
 
-    if variant is QuantVariant.DeepSeekFp8:
+    if quant.pair == (QuantFormat.DeepSeekFp8, QuantFormat.DeepSeekFp8):
         for name, dim in (
             ("hidden_size", hidden_size),
             ("intermediate_size", intermediate_size),
@@ -898,10 +914,10 @@ def prepare_trtllm_fp8_block_weights(
 def prepare_trtllm_fp8_block_activations(
     hidden_states_bf16: torch.Tensor,
     *,
-    variant,
+    quant: QuantConfig,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Quantize ``[M, H]`` BF16 activations for TRTLLM block-FP8 MoE."""
-    from .api import QuantVariant
+    from .api import QuantFormat
 
     if hidden_states_bf16.dtype != torch.bfloat16 or hidden_states_bf16.dim() != 2:
         raise ValueError(
@@ -910,26 +926,38 @@ def prepare_trtllm_fp8_block_activations(
             f"dtype={hidden_states_bf16.dtype}."
         )
     hidden_states_bf16 = hidden_states_bf16.contiguous()
-    if variant is QuantVariant.DeepSeekFp8:
+    if quant.pair == (QuantFormat.DeepSeekFp8, QuantFormat.DeepSeekFp8):
         if hidden_states_bf16.shape[1] % 128 != 0:
             raise ValueError("DeepSeek FP8 hidden_size must be divisible by 128.")
         return _deepseek_fp8_quantize_activations(hidden_states_bf16)
-    if variant is QuantVariant.MxFp8:
+    if quant.pair == (QuantFormat.MXFP8, QuantFormat.MXFP8):
         from ..quantization.fp8_quantization import mxfp8_quantize
 
         q, sf = mxfp8_quantize(hidden_states_bf16, is_sf_swizzled_layout=False)
         return q, sf.view(torch.uint8).reshape(hidden_states_bf16.shape[0], -1)
     raise ValueError(
-        "variant must be QuantVariant.DeepSeekFp8 or QuantVariant.MxFp8, "
-        f"got {variant!r}."
+        f"quant must be DeepSeekFp8×DeepSeekFp8 or MXFP8×MXFP8, got {quant!r}."
     )
 
 
 def _fp8_per_tensor_scale(
-    scale: Union[float, torch.Tensor], *, name: str, device: torch.device
+    scale: Union[float, torch.Tensor],
+    *,
+    name: str,
+    device: torch.device,
+    validate: bool = True,
 ) -> torch.Tensor:
+    """Return ``scale`` as a 0-dim float32 tensor on ``device``.
+
+    ``validate=False`` skips the finite / positive checks, which read the value
+    back to the host. Weight preparation always validates; activation
+    preparation passes ``validate=False`` for a scale that is already a device
+    tensor, so the per-step path launches no sync and can be graph-captured.
+    """
     value = torch.as_tensor(scale, dtype=torch.float32, device=device)
-    if value.numel() != 1 or not bool(torch.isfinite(value).all()) or value.item() <= 0:
+    if value.numel() != 1:
+        raise ValueError(f"{name} must be one FP32 value, got {scale!r}.")
+    if validate and (not bool(torch.isfinite(value).all()) or value.item() <= 0):
         raise ValueError(
             f"{name} must be one finite positive FP32 value, got {scale!r}."
         )
@@ -1041,7 +1069,7 @@ def prepare_trtllm_fp8_per_tensor_weights(
         if activation.is_gated
         else torch.ones_like(w1_scale) * intermediate_scale
     )
-    return {
+    result = {
         "gemm1_weights": torch.stack(w1_shuffled),
         "gemm2_weights": torch.stack(w2_shuffled),
         "output1_scales_scalar": output1_scale.contiguous(),
@@ -1052,6 +1080,15 @@ def prepare_trtllm_fp8_per_tensor_weights(
         "hidden_states_scale_global": input_scale,
         "intermediate_scale_global": intermediate_scale,
     }
+    from .api import SwiGLUStep
+
+    if isinstance(activation, SwiGLUStep) and activation != SwiGLUStep():
+        # The exported BMM ABI clamps raw GEMM accumulators. Gate scale is the
+        # FC1 dequant scale, so convert the typed physical limit per expert.
+        result["gemm1_clamp_limit"] = (
+            activation.limit / result["output1_scales_gate_scalar"]
+        ).contiguous()
+    return result
 
 
 def prepare_trtllm_fp8_per_tensor_activations(
@@ -1059,7 +1096,13 @@ def prepare_trtllm_fp8_per_tensor_activations(
     *,
     hidden_states_scale_global: Union[float, torch.Tensor],
 ) -> Tuple[torch.Tensor, None]:
-    """Quantize ``[M, H]`` BF16 activations with one calibrated E4M3 scale."""
+    """Quantize ``[M, H]`` BF16 activations with one calibrated E4M3 scale.
+
+    A ``hidden_states_scale_global`` that is already a CUDA tensor (the value
+    ``prepare_weights`` validated and stored in the view) is used as-is, so
+    this is a pure device op that can run under CUDA graph capture. A Python
+    float or CPU tensor is validated and copied to the device.
+    """
     if hidden_states_bf16.dtype != torch.bfloat16 or hidden_states_bf16.dim() != 2:
         raise ValueError(
             "prepare_trtllm_fp8_per_tensor_activations expects a 2D BF16 tensor, "
@@ -1070,6 +1113,10 @@ def prepare_trtllm_fp8_per_tensor_activations(
         hidden_states_scale_global,
         name="hidden_states_scale_global",
         device=hidden_states_bf16.device,
+        validate=not (
+            isinstance(hidden_states_scale_global, torch.Tensor)
+            and hidden_states_scale_global.is_cuda
+        ),
     )
     fp8_max = torch.finfo(torch.float8_e4m3fn).max
     quantized = (hidden_states_bf16.float() * scale).clamp(-fp8_max, fp8_max)
@@ -1375,23 +1422,53 @@ def prepare_cutlass_bf16_weights(
     }
 
 
-def _swizzle_cutile_nvfp4_scales(scale: torch.Tensor) -> torch.Tensor:
-    """Convert ``[E, N, K/16]`` scales to the layout used by scaled MMA."""
+def _swizzle_cutile_fp4_scales(
+    scale: torch.Tensor, *, scale_block_size: int
+) -> torch.Tensor:
+    """Convert logical FP4 scales to the layout consumed by scaled MMA.
+
+    Keeping this layout for both W4A4 and W4A16 lets a prepared weight view
+    switch activation precision without retaining a second scale tensor.
+    """
     num_experts, n, k_groups = scale.shape
-    if n % 64 != 0 or k_groups % 4 != 0:
-        raise ValueError("cuTile W4A4 scales require N and K divisible by 64.")
+    if scale_block_size not in (16, 32):
+        raise ValueError(f"unsupported FP4 scale block size {scale_block_size}.")
     padded_n = (n + 127) // 128 * 128
-    if padded_n != n:
-        padded = scale.new_zeros((num_experts, padded_n, k_groups))
-        padded[:, :n] = scale
+    padded_k_groups = (k_groups + 3) // 4 * 4
+    if padded_n != n or padded_k_groups != k_groups:
+        padded = scale.new_zeros((num_experts, padded_n, padded_k_groups))
+        padded[:, :n, :k_groups] = scale
         scale = padded
-    reshaped = scale.reshape(num_experts * padded_n, k_groups)
-    reshaped = reshaped.reshape(num_experts * padded_n // 128, 4, 32, k_groups // 4, 4)
+    reshaped = scale.reshape(num_experts * padded_n, padded_k_groups)
+    reshaped = reshaped.reshape(
+        num_experts * padded_n // 128, 4, 32, padded_k_groups // 4, 4
+    )
     return (
         reshaped.permute(0, 3, 2, 1, 4)
         .contiguous()
-        .reshape(num_experts, padded_n // 128, k_groups // 4, 32, 16)
+        .reshape(num_experts, padded_n // 128, padded_k_groups // 4, 32, 16)
     )
+
+
+def _prepare_cutile_fp4_scales(
+    scale: torch.Tensor,
+    *,
+    scale_block_size: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Select the FP4 scale layout for the target architecture.
+
+    SM89/SM90 only run the W4A16 path, so retaining logical row-major scales
+    avoids undoing the W4A4 scaled-MMA swizzle in every GEMM tile. SM12x keeps
+    the swizzle so one prepared view remains usable by both W4A4 and W4A16.
+    Both layouts retain the checkpoint scale dtype and element count (apart
+    from the padding required by the W4A4 layout).
+    """
+    if device.type == "cuda":
+        major, _ = torch.cuda.get_device_capability(device)
+        if major < 10:
+            return scale.contiguous()
+    return _swizzle_cutile_fp4_scales(scale, scale_block_size=scale_block_size)
 
 
 def prepare_cutile_nvfp4_weights(
@@ -1413,9 +1490,8 @@ def prepare_cutile_nvfp4_weights(
 
     Packed values use two E2M1 elements per byte along K. Block scales are
     E4M3 with a 16-element K group, and global scales are per expert or, for a
-    gated GEMM1, optionally per ``[up, gate]`` shard. W4A4 weights retain their
-    logical dimensions while their scaled-MMA layout pads outer scale rows to
-    a multiple of 128.
+    gated GEMM1, optionally per ``[up, gate]`` shard. On SM12x, the shared
+    W4A4/W4A16 scaled-MMA layout pads outer scale rows to a multiple of 128.
     """
     from .api import _CUTILE_SUPPORTED_ACTIVATIONS
 
@@ -1424,7 +1500,7 @@ def prepare_cutile_nvfp4_weights(
         raise ValueError(f"unsupported cuTile NVFP4 activation {activation_type!r}.")
     if hidden_size % 64 != 0 or intermediate_size % 64 != 0:
         raise ValueError(
-            "cuTile W4A4 requires hidden_size and intermediate_size divisible by 64."
+            "cuTile NVFP4 requires hidden_size and intermediate_size divisible by 64."
         )
     if device is None:
         device = w1_fp4.device
@@ -1510,8 +1586,186 @@ def prepare_cutile_nvfp4_weights(
         "w2_scale": w2_block_scale.contiguous(),
         "w2_global_scale": w2_global_scale.contiguous(),
     }
-    result["w1_scale"] = _swizzle_cutile_nvfp4_scales(result["w1_scale"])
-    result["w2_scale"] = _swizzle_cutile_nvfp4_scales(result["w2_scale"])
+    result["w1_scale"] = _prepare_cutile_fp4_scales(
+        result["w1_scale"],
+        scale_block_size=16,
+        device=device,
+    )
+    result["w2_scale"] = _prepare_cutile_fp4_scales(
+        result["w2_scale"],
+        scale_block_size=16,
+        device=device,
+    )
+    return result
+
+
+def prepare_cutile_mxfp4_weights(
+    w1_fp4: torch.Tensor,
+    w1_block_scale: torch.Tensor,
+    w2_fp4: torch.Tensor,
+    w2_block_scale: torch.Tensor,
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    activation_type: ActivationType = ActivationType.Swiglu,
+    device: Optional[torch.device] = None,
+) -> Dict[str, torch.Tensor]:
+    """Build an architecture-native MXFP4 weight view for cuTile.
+
+    Packed values remain checkpoint-native E2M1 pairs. Logical UE8M0 scales
+    use 32-element K groups. SM12x converts them once to the scaled-MMA layout
+    shared by W4A4 and W4A16; SM89/SM90 retain a compact row-major layout for
+    W4A16.
+    """
+    from .api import _CUTILE_SUPPORTED_ACTIVATIONS
+
+    activation_type = ActivationType(activation_type)
+    if activation_type not in _CUTILE_SUPPORTED_ACTIVATIONS:
+        raise ValueError(f"unsupported cuTile MXFP4 activation {activation_type!r}.")
+    if hidden_size % 32 != 0 or intermediate_size % 32 != 0:
+        raise ValueError(
+            "cuTile MXFP4 requires hidden_size and intermediate_size divisible by 32."
+        )
+    if device is None:
+        device = w1_fp4.device
+    device = torch.device(device)
+    tensors = (w1_fp4, w1_block_scale, w2_fp4, w2_block_scale)
+    if any(t.device != tensors[0].device for t in tensors):
+        raise ValueError("cuTile MXFP4 checkpoint tensors must share one device.")
+    if w1_fp4.dtype != torch.uint8 or w2_fp4.dtype != torch.uint8:
+        raise TypeError("cuTile MXFP4 packed weights must use torch.uint8.")
+    e8m0_dtype = getattr(torch, "float8_e8m0fnu", None)
+    if e8m0_dtype is None:
+        raise RuntimeError("cuTile MXFP4 requires torch.float8_e8m0fnu support.")
+    if w1_block_scale.dtype not in (
+        torch.uint8,
+        e8m0_dtype,
+    ) or w2_block_scale.dtype not in (
+        torch.uint8,
+        e8m0_dtype,
+    ):
+        raise TypeError("cuTile MXFP4 block scales must use uint8 or float8_e8m0fnu.")
+
+    w1_rows = intermediate_size * (2 if activation_type.is_gated else 1)
+    expected_w1 = (num_local_experts, w1_rows, hidden_size // 2)
+    expected_w1_scale = (num_local_experts, w1_rows, hidden_size // 32)
+    expected_w2 = (num_local_experts, hidden_size, intermediate_size // 2)
+    expected_w2_scale = (num_local_experts, hidden_size, intermediate_size // 32)
+    if tuple(w1_fp4.shape) != expected_w1 or tuple(w2_fp4.shape) != expected_w2:
+        raise ValueError(
+            f"cuTile MXFP4 weight shapes {tuple(w1_fp4.shape)}/{tuple(w2_fp4.shape)} "
+            f"!= expected {expected_w1}/{expected_w2}."
+        )
+    if (
+        tuple(w1_block_scale.shape) != expected_w1_scale
+        or tuple(w2_block_scale.shape) != expected_w2_scale
+    ):
+        raise ValueError(
+            "cuTile MXFP4 block-scale shapes "
+            f"{tuple(w1_block_scale.shape)}/{tuple(w2_block_scale.shape)} != "
+            f"expected {expected_w1_scale}/{expected_w2_scale}."
+        )
+
+    w1_fp4 = w1_fp4.to(device)
+    w2_fp4 = w2_fp4.to(device)
+    w1_block_scale = w1_block_scale.to(device).contiguous().view(e8m0_dtype)
+    w2_block_scale = w2_block_scale.to(device).contiguous().view(e8m0_dtype)
+    if activation_type.is_gated:
+        up, gate = w1_fp4.chunk(2, dim=1)
+        w1_fp4 = torch.cat((gate, up), dim=1)
+        up_scale, gate_scale = w1_block_scale.chunk(2, dim=1)
+        w1_block_scale = torch.cat(
+            (gate_scale.view(torch.uint8), up_scale.view(torch.uint8)), dim=1
+        ).view(e8m0_dtype)
+
+    return {
+        "w1": w1_fp4.contiguous(),
+        "w1_scale": _prepare_cutile_fp4_scales(
+            w1_block_scale.contiguous(),
+            scale_block_size=32,
+            device=device,
+        ),
+        "w1_global_scale": torch.ones(
+            num_local_experts, dtype=torch.float32, device=device
+        ),
+        "w2": w2_fp4.contiguous(),
+        "w2_scale": _prepare_cutile_fp4_scales(
+            w2_block_scale.contiguous(),
+            scale_block_size=32,
+            device=device,
+        ),
+        "w2_global_scale": torch.ones(
+            num_local_experts, dtype=torch.float32, device=device
+        ),
+    }
+
+
+def prepare_cutile_fp8_weights(
+    w1_fp8: torch.Tensor,
+    w1_scale: torch.Tensor,
+    w2_fp8: torch.Tensor,
+    w2_scale: torch.Tensor,
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    block_scaled: bool,
+    activation_type: ActivationType = ActivationType.Swiglu,
+    device: Optional[torch.device] = None,
+) -> Dict[str, torch.Tensor]:
+    """Prepare checkpoint E4M3 weights without requantizing or expanding them.
+
+    Per-tensor scales are FP32, one per expert GEMM (shape ``[E]``).
+    MXFP8 scales are E8M0 bytes in logical ``[E, N, K/32]`` order.
+    Both A16 and A8 consume the same prepared tensors on every supported GPU.
+    Canonical gated GEMM1 rows arrive as ``[up, gate]`` and are prepared in the
+    kernel-consumed ``[gate, up]`` order.
+    """
+    from .api import _CUTILE_SUPPORTED_ACTIVATIONS
+
+    activation_type = ActivationType(activation_type)
+    if activation_type not in _CUTILE_SUPPORTED_ACTIVATIONS:
+        raise ValueError(f"unsupported cuTile FP8 activation {activation_type!r}.")
+    if (
+        min(hidden_size, intermediate_size) <= 0
+        or hidden_size % 32
+        or intermediate_size % 32
+    ):
+        raise ValueError(
+            "cuTile FP8 requires positive hidden/intermediate sizes divisible by 32."
+        )
+    if device is None:
+        device = w1_fp8.device
+    device = torch.device(device)
+    rows = intermediate_size * (2 if activation_type.is_gated else 1)
+    result = {}
+    for name, weight, scale, n, k in (
+        ("w1", w1_fp8, w1_scale, rows, hidden_size),
+        ("w2", w2_fp8, w2_scale, hidden_size, intermediate_size),
+    ):
+        if weight.dtype != torch.float8_e4m3fn:
+            raise TypeError("cuTile FP8 weights must use torch.float8_e4m3fn.")
+        if tuple(weight.shape) != (num_local_experts, n, k):
+            raise ValueError(f"{name} must have shape {(num_local_experts, n, k)}.")
+        shape = (
+            (num_local_experts, n, k // 32) if block_scaled else (num_local_experts,)
+        )
+        if tuple(scale.shape) != shape:
+            raise ValueError(f"{name}_scale must have shape {shape}.")
+        dtype = torch.float8_e8m0fnu if block_scaled else torch.float32
+        if scale.dtype not in ((dtype, torch.uint8) if block_scaled else (dtype,)):
+            raise TypeError(f"{name}_scale must use {dtype}.")
+        weight = weight.to(device).contiguous()
+        scale = scale.to(device).contiguous().view(dtype)
+        if name == "w1" and activation_type.is_gated:
+            up, gate = weight.view(torch.uint8).chunk(2, dim=1)
+            weight = torch.cat((gate, up), dim=1).view(torch.float8_e4m3fn)
+            if block_scaled:
+                up, gate = scale.view(torch.uint8).chunk(2, dim=1)
+                scale = torch.cat((gate, up), dim=1).view(dtype)
+        result[name] = weight
+        result[f"{name}_scale"] = scale
     return result
 
 
@@ -1678,6 +1932,10 @@ def prepare_cutlass_w4a16_weights(
 
 
 _NVFP4_SF_VEC_SIZE = 16
+# MinKDimAlignmentNVFP4 of the CUTLASS expand kernel: the row stride of the
+# linear activation block scale is padded to hidden_size / 16 rounded up to
+# this alignment / 16, so hidden_size itself must be a multiple of it.
+_CUTLASS_NVFP4_HIDDEN_ALIGNMENT = 64
 _NVFP4_SF_SWIZZLE_ROWS = 128
 
 
@@ -1719,13 +1977,20 @@ def prepare_cutlass_nvfp4_weights(
             "prepare_cutlass_nvfp4_weights expects BF16 weights, got "
             f"w1={w1_bf16.dtype}, w2={w2_bf16.dtype}."
         )
-    if (
-        hidden_size % _NVFP4_SF_VEC_SIZE != 0
-        or intermediate_size % _NVFP4_SF_VEC_SIZE != 0
-    ):
+    # The expand kernel reads the canonical linear input_sf with a row stride
+    # padded to MinKDimAlignmentNVFP4 (64), so a compact [M, H / 16] pack is
+    # only correct for H % 64 == 0. GEMM2's input is quantized in-kernel, so
+    # I only needs the 16-element block. Reject here, at load time, rather
+    # than on the first forward.
+    if hidden_size % _CUTLASS_NVFP4_HIDDEN_ALIGNMENT != 0:
         raise ValueError(
-            "Cutlass NVFP4 requires hidden_size and intermediate_size "
-            f"divisible by {_NVFP4_SF_VEC_SIZE}."
+            "Cutlass NVFP4 requires hidden_size divisible by "
+            f"{_CUTLASS_NVFP4_HIDDEN_ALIGNMENT}, got {hidden_size}."
+        )
+    if intermediate_size % _NVFP4_SF_VEC_SIZE != 0:
+        raise ValueError(
+            "Cutlass NVFP4 requires intermediate_size divisible by "
+            f"{_NVFP4_SF_VEC_SIZE}, got {intermediate_size}."
         )
     activation = _normalize_activation(activation)
     gemm1_rows = _gemm1_rows(intermediate_size, activation)
@@ -1825,29 +2090,12 @@ def _require_canonical_cutlass_bf16_weights(
     return w1_bf16.to(device).contiguous(), w2_bf16.to(device).contiguous(), device
 
 
-def prepare_cutlass_fp8_per_tensor_activations(
-    hidden_states_bf16: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Quantize ``[M, H]`` BF16 activations to E4M3 plus a scalar dequant scale."""
-    if hidden_states_bf16.dtype != torch.bfloat16 or hidden_states_bf16.dim() != 2:
-        raise ValueError(
-            "prepare_cutlass_fp8_per_tensor_activations expects a 2D BF16 tensor, "
-            f"got shape={tuple(hidden_states_bf16.shape)}, "
-            f"dtype={hidden_states_bf16.dtype}."
-        )
-    fp8_max = torch.finfo(torch.float8_e4m3fn).max
-    amax = hidden_states_bf16.float().abs().amax()
-    dequant = torch.where(
-        amax > 0, amax / fp8_max, torch.ones_like(amax, dtype=torch.float32)
-    ).to(torch.float32)
-    quantized = (hidden_states_bf16.float() / dequant).clamp(-fp8_max, fp8_max)
-    return quantized.to(torch.float8_e4m3fn), dequant.reshape(())
-
-
 def prepare_cutlass_fp8_per_tensor_weights(
     w1_bf16: torch.Tensor,
     w2_bf16: torch.Tensor,
     *,
+    hidden_states_scale_global: Union[float, torch.Tensor],
+    intermediate_scale_global: Union[float, torch.Tensor],
     num_local_experts: int,
     hidden_size: int,
     intermediate_size: int,
@@ -1856,9 +2104,23 @@ def prepare_cutlass_fp8_per_tensor_weights(
 ) -> Dict[str, torch.Tensor]:
     """Build the unshuffled per-tensor FP8 view for ``CutlassFp8PerTensorRunner``.
 
-    Each expert uses one E4M3 multiplier. The returned ``fc1_dequant`` /
-    ``fc2_dequant`` tensors are the CUTLASS dequant scales (``amax / fp8_max``),
-    not TRTLLM's inverted calibration multipliers.
+    Each expert uses one E4M3 multiplier. ``hidden_states_scale_global`` and
+    ``intermediate_scale_global`` are the same static calibration
+    *multipliers* the TRTLLM per-tensor view carries (``q = x * scale``);
+    activations are quantized with the former by
+    ``prepare_trtllm_fp8_per_tensor_activations`` and carry no pack scale, and
+    GEMM1 output is requantized with the latter before GEMM2.
+
+    The flat CUTLASS ``quant_scales`` ABI is folded here, once at load time:
+    ``fc1_dequant_scale = fc1_dequant / hidden_states_scale_global`` (``[E]``),
+    ``fc2_act_quant_scale = intermediate_scale_global`` (0-dim),
+    ``fc2_dequant_scale = fc2_dequant / intermediate_scale_global`` (``[E]``),
+    ``fc1_act_dequant_scale = 1 / hidden_states_scale_global`` (0-dim). The
+    runner passes these four through unchanged. ``fc1_dequant`` /
+    ``fc2_dequant`` (per-expert weight dequant, ``amax / fp8_max``) and the two
+    global multipliers are kept as calibration metadata for callers preparing
+    activations or building a reference; the runner ignores them. To
+    re-calibrate, call this function again.
     """
     w1_bf16, w2_bf16, device = _require_canonical_cutlass_bf16_weights(
         w1_bf16,
@@ -1872,11 +2134,29 @@ def prepare_cutlass_fp8_per_tensor_weights(
     )
     w1_q, w1_mult = _quantize_fp8_per_expert(w1_bf16)
     w2_q, w2_mult = _quantize_fp8_per_expert(w2_bf16)
+    act_scale = _fp8_per_tensor_scale(
+        hidden_states_scale_global, name="hidden_states_scale_global", device=device
+    )
+    inter_scale = _fp8_per_tensor_scale(
+        intermediate_scale_global, name="intermediate_scale_global", device=device
+    )
+    fc1_dequant = (1.0 / w1_mult).contiguous()
+    fc2_dequant = (1.0 / w2_mult).contiguous()
     return {
         "fc1_expert_weights": w1_q,
         "fc2_expert_weights": w2_q,
-        "fc1_dequant": (1.0 / w1_mult).contiguous(),
-        "fc2_dequant": (1.0 / w2_mult).contiguous(),
+        # Flat quant_scales ABI, in slot order.
+        "fc1_dequant_scale": (fc1_dequant / act_scale).contiguous(),
+        "fc2_act_quant_scale": inter_scale.clone(),
+        "fc2_dequant_scale": (fc2_dequant / inter_scale).contiguous(),
+        "fc1_act_dequant_scale": act_scale.reciprocal(),
+        # Calibration metadata; the runner ignores these keys.
+        "fc1_dequant": fc1_dequant,
+        "fc2_dequant": fc2_dequant,
+        # Copies, so the view never aliases a caller tensor that may be written
+        # in place after preparation.
+        "hidden_states_scale_global": act_scale.clone(),
+        "intermediate_scale_global": inter_scale.clone(),
     }
 
 
@@ -2212,6 +2492,34 @@ def prepare_cutlass_humming_weights(
     }
 
 
+def _cute_dsl_gated_weight_group_size(
+    device: torch.device, swap_ab: bool = False, pair=None
+) -> int:
+    """Resolve the gated row layout and reject unsupported swap-AB targets.
+
+    ``pair``: the (weight, activation) ``QuantFormat`` pair, given by the
+    weight preparation and the runner: SM107 takes swap-AB for NVFP4×NVFP4
+    only, so the other pairs are rejected before any weight is quantized
+    (None: the layout only, no pair check)."""
+    if not isinstance(swap_ab, bool):
+        raise TypeError("swap_ab must be a bool")
+    if not swap_ab:
+        return 64
+    arch = get_compute_capability(torch.device(device))
+    if arch in ((10, 0), (10, 3)):
+        return 16
+    if arch == (10, 7):
+        from .api import QuantFormat
+
+        if pair is None or pair == (QuantFormat.NVFP4, QuantFormat.NVFP4):
+            return 16
+        raise ValueError(
+            "CuTe DSL MoE swap_ab=True on SM107 supports NVFP4×NVFP4 only, "
+            f"got {pair[0].name}×{pair[1].name}"
+        )
+    raise ValueError("CuTe DSL MoE swap_ab=True requires SM100, SM103 or SM107")
+
+
 def _interleave_linear_and_gate(
     x: torch.Tensor, group_size: int = 64, dim: int = -1
 ) -> torch.Tensor:
@@ -2226,75 +2534,160 @@ def _interleave_linear_and_gate(
     return x
 
 
+@flashinfer_api
+def interleave_cute_dsl_moe_weights(
+    weight: torch.Tensor, block_scales: torch.Tensor, swap_ab: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Interleave gated FC1 weights and row-major scales for split CuTe DSL MoE.
+
+    Inputs have shape ``[experts, 2 * intermediate_size, packed_k]`` and
+    ``[experts, 2 * intermediate_size, scale_k]``, with contiguous ``[up, gate]``
+    halves. ``swap_ab`` must match the execution API: False uses 64-row groups;
+    True uses 16-row groups for SM100/SM103. CPU and CUDA tensors are supported.
+    Use this before scale swizzling and MMA-layout conversion, once per
+    checkpoint load.
+
+    Returns tensors with the same shapes and dtypes. This only permutes rows;
+    it does not requantize weights or change global/input scales. It applies to
+    gated FC1 in W4A4, W4A8, W4A16 and MXFP8 modes, not FC2 or non-gated FC1.
+
+    Parameters
+    ----------
+    weight : torch.Tensor
+        Expert weights with contiguous ``[up, gate]`` halves.
+    block_scales : torch.Tensor
+        Corresponding row-major block scales on the same device as ``weight``.
+    swap_ab : bool
+        Use the 16-row swap-AB layout instead of the original 64-row layout.
+    """
+    if weight.ndim != 3 or block_scales.ndim != 3:
+        raise ValueError("Expected 3D expert weights and row-major block scales")
+    if weight.shape[:2] != block_scales.shape[:2]:
+        raise ValueError(
+            "Weights and block scales must have matching expert/row dimensions"
+        )
+    if weight.device != block_scales.device:
+        raise ValueError("Weights and block scales must be on the same device")
+    if not isinstance(swap_ab, bool):
+        raise TypeError("swap_ab must be a bool")
+    group_size = 16 if swap_ab else 64
+    if weight.shape[1] % (2 * group_size):
+        raise ValueError(f"Each up/gate half must have a multiple of {group_size} rows")
+    return (
+        _interleave_linear_and_gate(weight, group_size=group_size, dim=1),
+        _interleave_linear_and_gate(block_scales, group_size=group_size, dim=1),
+    )
+
+
 def prepare_cute_dsl_weights(
     w1_bf16: torch.Tensor,
     w2_bf16: torch.Tensor,
     *,
-    variant=None,
+    quant: QuantConfig,
     num_local_experts: int,
     hidden_size: int,
     intermediate_size: int,
     activation=None,
     device: Optional[torch.device] = None,
-) -> Dict[str, torch.Tensor]:
-    """Build the CuteDSL FP4 ``cute_dsl`` weight view.
+    nvfp4_4over6: Optional[NVFP44Over6Config] = None,
+    swap_ab: bool = False,
+) -> Dict[str, Union[torch.Tensor, int]]:
+    """Build the CuteDSL ``cute_dsl`` weight view.
 
     Gemm1 weights get the linear/gate interleave only for gated activations;
     non-gated ones (ReLU2) skip it and keep their ``[E, I, H]`` rows as-is.
-    ``variant`` selects NVFP4/W4A4, MXFP4/W4A8, or W4A16 weights.
-    Starts from the same canonical bf16 expert weights as
+    The default preserves 64-row up/gate groups. ``swap_ab=True`` selects
+    16-row groups on SM100/SM103 (and on SM107 for NVFP4×NVFP4 only; other
+    pairs are rejected there before anything is quantized) and must match the
+    execution configuration.
+    ``quant`` selects NVFP4×NVFP4, MXFP4×MXFP8, MXFP8×MXFP8, or NVFP4×BF16
+    (CuTe-DSL W4A16). Starts from the same canonical bf16 expert weights as
     :func:`prepare_trtllm_fp4_weights`, so a single weight set can feed both
     backends and a shared reference.
+
+    Parameters
+    ----------
+    w1_bf16, w2_bf16 : torch.Tensor
+        Canonical BF16 expert weights.
+    num_local_experts, hidden_size, intermediate_size : int
+        Expert geometry.
+    device : torch.device, optional
+        Target device; defaults to ``w1_bf16.device``.
+    swap_ab : bool
+        Select the Blackwell activations-on-B layout; defaults to False.
+    nvfp4_4over6 : NVFP44Over6Config or None
+        The 4over6 recipe the runtime activation quantizer will be given.
+        Selects ``fc2_input_scale`` only (``1 / (6 * e4m3_max)``, the value
+        the GEMM2-input candidate search requires). The weights are quantized
+        standard-NVFP4 either way. ``None`` keeps the historical
+        ``fc2_input_scale = 1.0``.
 
     Returns
     -------
     dict
         Keys expected by ``CuteDslRunner.pack_inputs``: ``w1_weight``,
         ``w1_weight_sf``, ``w1_alpha``, ``fc2_input_scale``, ``w2_weight``,
-        ``w2_weight_sf``, ``w2_alpha``.
+        ``w2_weight_sf``, ``w2_alpha``. Gated views also record
+        ``gated_weight_group_size`` for layout validation.
     """
     from ..cute_dsl.utils import convert_sf_to_mma_layout
     from ..fp4_quantization import fp4_quantize
-    from .api import QuantVariant
+    from ..quantization.fp8_quantization import mxfp8_quantize
+    from .api import QuantFormat
 
-    if variant is None:
-        variant = QuantVariant.NVFP4
-    if variant not in (QuantVariant.NVFP4, QuantVariant.MXFP4, QuantVariant.W4A16):
-        raise ValueError(
-            f"CuTe-DSL FP4 weight preparation does not support {variant!r}"
-        )
+    allowed = {
+        (QuantFormat.NVFP4, QuantFormat.NVFP4),
+        (QuantFormat.MXFP4, QuantFormat.MXFP8),
+        (QuantFormat.MXFP8, QuantFormat.MXFP8),
+        (QuantFormat.NVFP4, QuantFormat.BF16),
+    }
+    if quant.pair not in allowed:
+        raise ValueError(f"CuTe-DSL weight preparation does not support {quant!r}")
 
     if device is None:
         device = w1_bf16.device
+    group_size = _cute_dsl_gated_weight_group_size(device, swap_ab, quant.pair)
     # Honor the documented device target (no-op if already resident); avoids
     # mixed-device ops when canonical weights are on CPU.
     w1_bf16 = w1_bf16.to(device)
     w2_bf16 = w2_bf16.to(device)
 
-    is_mxfp4 = variant is QuantVariant.MXFP4
-    if is_mxfp4 and (hidden_size % 128 or intermediate_size % 128):
+    is_mxfp4 = quant.pair == (QuantFormat.MXFP4, QuantFormat.MXFP8)
+    is_mxfp8 = quant.pair == (QuantFormat.MXFP8, QuantFormat.MXFP8)
+    if (is_mxfp4 or is_mxfp8) and (hidden_size % 128 or intermediate_size % 128):
         raise ValueError(
-            "CuTe-DSL MXFP4 requires hidden and intermediate sizes divisible by 128"
+            f"CuTe-DSL {quant.weight.name} requires hidden and intermediate sizes "
+            "divisible by 128"
         )
-    sf_vec_size = 32 if is_mxfp4 else 16
+    sf_vec_size = 32 if is_mxfp4 or is_mxfp8 else 16
+    # FP4 packs two elements per byte; MXFP8 weights are one E4M3 byte each.
+    elems_per_byte = 1 if is_mxfp8 else 2
+
+    def quantize(flat: torch.Tensor):
+        if is_mxfp8:
+            return mxfp8_quantize(flat, is_sf_swizzled_layout=True)
+        return fp4_quantize(
+            flat,
+            global_scale=gs,
+            sf_vec_size=sf_vec_size,
+            sf_use_ue8m0=is_mxfp4,
+            is_sf_swizzled_layout=True,
+        )
+
     gs = torch.tensor([1.0], device=device, dtype=torch.float32)
 
     activation = _normalize_activation(activation)
     gemm1_rows = _gemm1_rows(intermediate_size, activation)
     w1_interleaved = (
-        _interleave_linear_and_gate(w1_bf16, group_size=64, dim=1)
+        _interleave_linear_and_gate(w1_bf16, group_size=group_size, dim=1)
         if activation.is_gated
         else w1_bf16
     )
     w1_flat = w1_interleaved.view(num_local_experts * gemm1_rows, hidden_size)
-    w1_q_flat, w1_sf_flat = fp4_quantize(
-        w1_flat,
-        global_scale=gs,
-        sf_vec_size=sf_vec_size,
-        sf_use_ue8m0=is_mxfp4,
-        is_sf_swizzled_layout=True,
+    w1_q_flat, w1_sf_flat = quantize(w1_flat)
+    w1_weight = w1_q_flat.view(
+        num_local_experts, gemm1_rows, hidden_size // elems_per_byte
     )
-    w1_weight = w1_q_flat.view(num_local_experts, gemm1_rows, hidden_size // 2)
     w1_weight_sf = convert_sf_to_mma_layout(
         w1_sf_flat,
         m=gemm1_rows,
@@ -2304,14 +2697,10 @@ def prepare_cute_dsl_weights(
     )
 
     w2_flat = w2_bf16.view(num_local_experts * hidden_size, intermediate_size)
-    w2_q_flat, w2_sf_flat = fp4_quantize(
-        w2_flat,
-        global_scale=gs,
-        sf_vec_size=sf_vec_size,
-        sf_use_ue8m0=is_mxfp4,
-        is_sf_swizzled_layout=True,
+    w2_q_flat, w2_sf_flat = quantize(w2_flat)
+    w2_weight = w2_q_flat.view(
+        num_local_experts, hidden_size, intermediate_size // elems_per_byte
     )
-    w2_weight = w2_q_flat.view(num_local_experts, hidden_size, intermediate_size // 2)
     w2_weight_sf = convert_sf_to_mma_layout(
         w2_sf_flat,
         m=hidden_size,
@@ -2321,7 +2710,7 @@ def prepare_cute_dsl_weights(
     )
 
     ones = torch.ones(num_local_experts, device=device, dtype=torch.float32)
-    view = {
+    view: Dict[str, Union[torch.Tensor, int]] = {
         "w1_weight": w1_weight,
         "w1_weight_sf": w1_weight_sf,
         "w1_alpha": ones,
@@ -2329,8 +2718,21 @@ def prepare_cute_dsl_weights(
         "w2_weight_sf": w2_weight_sf,
         "w2_alpha": ones,
     }
-    if not is_mxfp4:
-        view["fc2_input_scale"] = gs
+    if activation.is_gated:
+        view["gated_weight_group_size"] = group_size
+    if not (is_mxfp4 or is_mxfp8):
+        # A pinned recipe fixes the GEMM2-input scale to 1 / (6 * e4m3_max).
+        # w2_bf16 is passed for its device only.
+        nvfp4_4over6_config = resolve_nvfp4_4over6(nvfp4_4over6)
+        view["fc2_input_scale"] = (
+            gs
+            if nvfp4_4over6_config is None
+            else make_nvfp4_global_scale(
+                w2_bf16,
+                per_token_activation=True,
+                nvfp4_4over6_config=nvfp4_4over6_config,
+            )
+        )
     return view
 
 
@@ -2444,6 +2846,96 @@ def prepare_b12x_nvfp4_weights(
     }
 
 
+def prepare_specialized_w4a16_weights(
+    w1_fp4: torch.Tensor,
+    w1_blockscale: torch.Tensor,
+    w1_global_scale: torch.Tensor,
+    w2_fp4: torch.Tensor,
+    w2_blockscale: torch.Tensor,
+    w2_global_scale: torch.Tensor,
+    *,
+    activation: str,
+    source_format: str = "modelopt",
+) -> Dict[str, Union[torch.Tensor, str]]:
+    """Build the SM120 ``specialized_w4a16`` weight view.
+
+    The specialized module's documented contract: ROW-MAJOR group-16 block
+    scales at the exact unpadded geometry (``w1_weight_sf`` is
+    ``[E, I, H/16]``, ``w2_weight_sf`` is ``[E, H, I/16]``), fixed to
+    E=128, top_k=6, H=2688, I=1856, non-gated ReLU^2. This is NOT the stock
+    b12x layout — the stock path stores scales in 128-row-padded swizzled
+    form (``[E, 1920, 168]`` for w1 at this geometry) — so the two views are
+    not interchangeable and neither runner aliases the other's.
+
+    No conversion is performed: checkpoint tensors already in the row-major
+    group-16 layout are validated and returned (the per-expert global scales
+    are normalized to FP32 alphas, with the ``compressed_tensors``
+    reciprocal convention applied). A layout mismatch raises here, at
+    preparation time, instead of at the first forward. Deliberately
+    independent of the stock CuTe-DSL machinery: the specialized backend
+    needs neither that package nor the swizzled scale cache.
+
+    Register the result with
+    ``MoEWeightPack.prepare_for("specialized_w4a16", ...)``.
+    """
+    from .specialized_moe_nvfp4_w4a16_sm120 import _C
+
+    E = int(_C["num_experts"])
+    H = int(_C["hidden_size"])
+    I = int(_C["intermediate_size"])
+    if activation != _C["activation"]:
+        raise ValueError(
+            f"the specialized W4A16 kernels serve only "
+            f"activation={_C['activation']!r}; got {activation!r}"
+        )
+    source_format = source_format.lower()
+    if source_format not in ("modelopt", "compressed_tensors"):
+        raise ValueError(
+            "the specialized W4A16 view takes source_format 'modelopt' or "
+            f"'compressed_tensors', got {source_format!r}"
+        )
+
+    def _source_global_scale(global_scale, *, source_format):
+        # Same convention as the stock path: compressed_tensors stores the
+        # reciprocal of the modelopt per-expert alpha.
+        if source_format == "compressed_tensors":
+            return (1.0 / global_scale).to(torch.float32).contiguous()
+        return global_scale.contiguous()
+
+    def _checked(name, t, shape, dtype):
+        if not isinstance(t, torch.Tensor) or t.dtype != dtype:
+            raise TypeError(f"{name} must be a {dtype} tensor")
+        if tuple(t.shape) != shape:
+            raise ValueError(
+                f"{name} must have the specialized row-major shape "
+                f"{shape} (unpadded group-16 layout; the swizzled "
+                f"128-row-padded b12x storage is a different view), got "
+                f"{tuple(t.shape)}"
+            )
+        return t.contiguous()
+
+    w1_alpha = _source_global_scale(w1_global_scale, source_format=source_format)
+    w2_alpha = _source_global_scale(w2_global_scale, source_format=source_format)
+    if tuple(w1_alpha.shape) != (E,) or tuple(w2_alpha.shape) != (E,):
+        raise ValueError(
+            f"global scales must be per-expert [{E}] tensors, got "
+            f"{tuple(w1_alpha.shape)} / {tuple(w2_alpha.shape)}"
+        )
+    return {
+        "w1_weight": _checked("w1_fp4", w1_fp4, (E, I, H // 2), torch.uint8),
+        "w1_weight_sf": _checked(
+            "w1_blockscale", w1_blockscale, (E, I, H // 16), torch.float8_e4m3fn
+        ),
+        "w1_alpha": w1_alpha.to(torch.float32).contiguous(),
+        "w2_weight": _checked("w2_fp4", w2_fp4, (E, H, I // 2), torch.uint8),
+        "w2_weight_sf": _checked(
+            "w2_blockscale", w2_blockscale, (E, H, I // 16), torch.float8_e4m3fn
+        ),
+        "w2_alpha": w2_alpha.to(torch.float32).contiguous(),
+        "scale_layout": "rowmajor_group16",
+    }
+
+
 def prepare_b12x_w4a16_weights(
     w1_fp4: torch.Tensor,
     w1_blockscale: torch.Tensor,
@@ -2513,11 +3005,752 @@ def prepare_b12x_w4a16_weights(
     }
 
 
+# On SM8x W4A16 MoE runs on packed weights (csrc/w4a16_moe_sm80.cu), kept in views. A tile
+# covers one expert, 128 output columns and 128 K: 8192 B of E2M1 codes in MMA fragment order, then
+# 1024 B of U5 block scale bytes; a K tail of at most 64 takes a 5120 B tile.
+# (m0, e0, e1, sign) bit positions per output register in a 16-bit half (hi half = +16).
+_W4A16_CODE_BITS = ((0, 1, 2, 9), (3, 4, 5, 12), (6, 7, 8, 15), (13, 10, 11, 14))
+
+# On SM8x the SM80 W4A16 kernels' (csrc/w4a16_moe_sm80.cu) tactics: row tile, GEMM1 and GEMM2
+# variant. Variants: 0 the row tile's own; at row tile 64, 1 GEMM1 at 2 stages (GEMM2 as 0), 2 GEMM2
+# at 2 stages, 3 GEMM1 and 4 GEMM2 over two 128-column weight tiles per CTA, 5 GEMM2 as 4 with
+# vector scale loads; at row tile 96, 6 and 7 the 2-stage paths, 7 with 12 row parts. Untuned: row
+# tile 64.
+W4A16_SM80_TACTICS = (
+    (8, 0, 0), (16, 0, 0), (32, 0, 0), (64, 0, 0), (96, 0, 0), (64, 1, 1), (64, 1, 2),
+    (64, 3, 2), (64, 3, 4), (64, 1, 4), (64, 3, 5), (64, 1, 5), (96, 6, 6), (96, 7, 7),
+)  # fmt: skip
+
+
+# Wide block scales (prepare_sm80_mxfp4_weights) end each expert's packed weights in this many bytes
+# the kernels never read: the size tells the scale encodings apart, as the kernels' module differs.
+# A multiple of 128 keeps every expert's weights on the 128 B lines the GEMMs' cp.async read
+# (a 16 B shift costs them 3 to 7 %).
+_SM80_WIDE_SCALE_PAD = 128
+
+
+def _w4a16_sm80_geometry(
+    n: int, k: int, gated: bool, wide: bool = False
+) -> Tuple[int, int, bool, int]:
+    """Packed columns, K steps of 128, whether the last is a 5120 B tile, an expert's bytes."""
+    cols = 2 * round_up(n // 2, 64) if gated else round_up(n, 128)
+    steps = (k + 127) // 128
+    half = k % 128 != 0 and k - 128 * (steps - 1) <= 64
+    size = cols // 128 * ((steps - 1) * 9216 + (5120 if half else 9216))
+    return cols, steps, half, size + _SM80_WIDE_SCALE_PAD * wide
+
+
+def _sm80_wide_scales(w1: torch.Tensor, rows: int, hidden: int, gated: bool) -> bool:
+    """Whether FC1's packed weights ``w1`` [E, bytes] hold wide block scales: a tensor of any other
+    rank is left to the callers' shape checks."""
+    return (
+        w1.ndim == 2
+        and w1.shape[-1] == _w4a16_sm80_geometry(rows, hidden, gated, True)[3]
+    )
+
+
+def _sm80_pack_weights(
+    w: torch.Tensor,
+    scale: torch.Tensor,
+    gated: bool,
+    u5: bool = False,
+    wide: bool = False,
+) -> torch.Tensor:
+    """Packed NVFP4 [E, N, K / 2] (low nibble = even K; gated: up rows, then gate rows) and its
+    linear E4M3 block scales [E, N, K / 16] (or with ``u5`` their U5 bytes, 0 a zero block) as
+    packed weights [E, columns / 128 x K steps x tile]: codes [half 2][warp 8][lane 32][4 words],
+    3 + 1 bits each; scales [warp 8][g 8][16 B] U5 bytes, byte 4 j2 + 2 hi + jl; padding zero.
+    ``wide`` (with ``u5``): the scale bytes are BF16 exponents, see ``_mxfp4_scales_to_u5``."""
+    if wide and not u5:
+        raise ValueError("Wide block scales are U5 bytes: pass u5=True.")
+    w = w.view(torch.uint8)
+    num_experts, n, half_k = w.shape
+    k, dev = 2 * half_k, w.device
+    sf, rows_from = scale.view(torch.uint8), None
+    if gated:  # to 64 up rows, then 64 gate rows, alternating
+        rows_from = (
+            torch.arange(n, device=dev).view(2, -1, 64).transpose(0, 1).flatten()
+        )
+    cols, steps, half, size = _w4a16_sm80_geometry(n, k, gated, wide)
+    chunks, kf = cols // 128, 128 * steps
+    # Up to two int32 copies of an expert's padded codes live at once: cp and x.
+    chunk = max(1, (1 << 30) // (2 * 4 * cols * kf))
+    r = torch.arange(n, device=dev)
+    # Packed column of each weight row (gated: stored rows alternate 64 up and 64 gate rows, and
+    # each warp's 16 packed columns take 8 gate rows, then the matching 8 up rows).
+    col = r.view(-1, 8, 2, 8).flip(2).transpose(1, 2).flatten() if gated else r
+    # U5 byte of each E4M3 magnitude byte s (0..127): f(5) m(3), f = floor(log2 s) + 22. 0 -> 0 (the
+    # block's codes are zeroed), 0x7F (NaN) -> 0xFF (BF16 NaN). The kernels decode U5 u as the BF16
+    # bits 0x7000 | u << 4, s x 2^119. Built on the device, so CUDA graphs can capture it.
+    b = torch.arange(128, dtype=torch.uint8, device=dev)
+    # s = mant x 2^exp, mant >= 0.5
+    mant, exp = torch.frexp(b.view(torch.float8_e4m3fn).float())
+    enc = (exp + 21) << 3 | ((mant * 2 - 1) * 8).int()
+    u5_table = torch.where(b == 0, 0, torch.where(b == 127, 0xFF, enc))
+    body = size - _SM80_WIDE_SCALE_PAD * wide
+    out = torch.empty(num_experts, size, dtype=torch.uint8, device=dev)
+    out[:, body:] = 0
+    for e0 in range(0, num_experts, chunk):
+        q, sb = w[e0 : e0 + chunk, :, : k // 2], sf[e0 : e0 + chunk, :, : k // 16]
+        if rows_from is not None:
+            q, sb = q[:, rows_from], sb[:, rows_from]
+        sb = sb.to(torch.int32)
+        m = q.shape[0]
+        codes = torch.stack((q & 0xF, q >> 4), dim=-1).view(m, n, k).to(torch.int32)
+        mag = sb if u5 else sb & 0x7F
+        # The scale's sign moves into the codes; a zero scale zeroes the magnitudes, keeping signs.
+        if not u5:
+            codes = codes ^ ((sb >> 7) << 3).repeat_interleave(16, dim=-1)
+        codes = torch.where((mag == 0).repeat_interleave(16, dim=-1), codes & 8, codes)
+        cp = torch.zeros(m, cols, kf, dtype=torch.int32, device=dev)
+        cp[:, col, :k] = codes
+        mp = torch.zeros(m, cols, kf // 16, dtype=torch.int32, device=dev)
+        mp[:, col, : k // 16] = mag
+        del codes, sb, mag
+        # (m, C, S, Jhi, W, g, t, Jlo, kh, hi, kl); i = 4 kh + 2 hi + kl -> reg i >> 1, half i & 1
+        x = cp.view(m, chunks, 8, 2, 8, steps, 2, 4, 2, 4, 2)
+        x = x.permute(0, 1, 5, 6, 2, 4, 9, 7, 8, 3, 10).contiguous()
+        x = x.view(m, chunks, steps, 2048, 8)
+        word = torch.zeros(m, chunks, steps, 2048, dtype=torch.int32, device=dev)
+        for i in range(8):
+            v, sh = x[..., i], 16 * (i & 1)
+            for bit, pos in enumerate(_W4A16_CODE_BITS[i >> 1]):
+                word |= ((v >> bit) & 1) << (pos + sh)
+        del x, cp
+        # (m, C, W, hi, g, S, Jhi, Jlo) -> (m, C, S, W, g, Jhi, hi, Jlo)
+        ub = (mp if u5 else u5_table[mp]).view(m, chunks, 8, 2, 8, steps, 4, 2)
+        sbytes = ub.permute(0, 1, 5, 2, 4, 6, 3, 7).contiguous().to(torch.uint8)
+        rec = torch.cat([word.view(torch.uint8), sbytes.flatten(3)], dim=-1)
+        if half:
+            tail = torch.cat([rec[:, :, -1, :4096], rec[:, :, -1, 8192:]], dim=-1)
+            rec = torch.cat([rec[:, :, :-1].reshape(m, chunks, -1), tail], dim=-1)
+        out[e0 : e0 + m, :body] = rec.reshape(m, -1)
+        del mp, word, ub, sbytes, rec
+    return out
+
+
+@flashinfer_api
+def prepare_sm80_nvfp4_weights(
+    w1_fp4: torch.Tensor,
+    w1_block_scale: torch.Tensor,
+    w1_global_scale: torch.Tensor,
+    w2_fp4: torch.Tensor,
+    w2_block_scale: torch.Tensor,
+    w2_global_scale: torch.Tensor,
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    activation_type: ActivationType = ActivationType.Swiglu,
+    source_format: str = "modelopt",
+    device: Optional[torch.device] = None,
+) -> Dict[str, torch.Tensor]:
+    """Build the packed-weight view of the SM8x NVFP4 runners from checkpoint NVFP4 weights.
+
+    Takes packed E2M1 ``w1_fp4 [E, rows, H / 2]`` (``rows`` ``2 * I`` in ``[up, gate]`` order
+    for a gated activation, else ``I``) and ``w2_fp4 [E, H, I / 2]``, their linear E4M3 block
+    scales (16-element K groups) and per-expert FP32 global scales. ``w1``/``w2`` of the view
+    are uint8 packed weights (codes and block scales together, see ``csrc/w4a16_moe_sm80.cu``), so
+    the checkpoint tensors can be freed once it is built.
+
+    Parameters
+    ----------
+    w1_fp4, w2_fp4 : torch.Tensor
+        Packed E2M1 FC1 and FC2 weights, uint8.
+    w1_block_scale, w2_block_scale : torch.Tensor
+        Their linear float8_e4m3fn block scales.
+    w1_global_scale, w2_global_scale : torch.Tensor
+        Per-expert FP32 global scales ``[E]``.
+    num_local_experts, hidden_size, intermediate_size : int
+        ``E``, ``H`` and ``I``.
+    activation_type : ActivationType
+        A gated activation (``[up, gate]`` FC1 rows) or a plain one.
+    source_format : str
+        ``"modelopt"``, or ``"compressed_tensors"``, whose global scales are inverted.
+    device : Optional[torch.device]
+        Device of the packed weights, by default that of ``w1_fp4``.
+
+    Returns
+    -------
+    Dict[str, torch.Tensor]
+        ``w1`` and ``w2`` packed weights with ``w1_global_scale`` and ``w2_global_scale``.
+    """
+    activation_type = ActivationType(activation_type)
+    gated = activation_type.is_gated
+    if activation_type == ActivationType.InvalidType:
+        raise ValueError(f"unsupported SM80 NVFP4 activation {activation_type!r}.")
+    if hidden_size % 16 or intermediate_size % (64 if gated else 16):
+        raise ValueError(
+            "SM80 NVFP4 requires hidden_size % 16 == 0 and intermediate_size % 64 == 0 "
+            "(16 not gated)."
+        )
+    experts, rows = num_local_experts, intermediate_size * (2 if gated else 1)
+    for name, t, dtype, shape in (
+        ("w1_fp4", w1_fp4, torch.uint8, (experts, rows, hidden_size // 2)),
+        ("w1_block_scale", w1_block_scale, torch.float8_e4m3fn, (experts, rows, hidden_size // 16)),
+        ("w1_global_scale", w1_global_scale, torch.float32, (experts,)),
+        ("w2_fp4", w2_fp4, torch.uint8, (experts, hidden_size, intermediate_size // 2)),
+        ("w2_block_scale", w2_block_scale, torch.float8_e4m3fn, (experts, hidden_size, intermediate_size // 16)),
+        ("w2_global_scale", w2_global_scale, torch.float32, (experts,)),
+    ):  # fmt: skip
+        check_shape_dtype_device(t, shape, dtype, None, name)
+    source = source_format.lower().replace("-", "_")
+    if source not in ("modelopt", "modelopt_nvfp4", "compressed_tensors"):
+        raise ValueError(
+            f"source_format must be 'modelopt' or 'compressed_tensors', got {source_format!r}."
+        )
+    if source == "compressed_tensors":
+        w1_global_scale, w2_global_scale = 1.0 / w1_global_scale, 1.0 / w2_global_scale
+    device = torch.device(device if device is not None else w1_fp4.device)
+    return {
+        "w1": _sm80_pack_weights(w1_fp4.to(device), w1_block_scale.to(device), gated),
+        "w1_global_scale": w1_global_scale.to(device).contiguous(),
+        "w2": _sm80_pack_weights(w2_fp4.to(device), w2_block_scale.to(device), False),
+        "w2_global_scale": w2_global_scale.to(device).contiguous(),
+    }
+
+
+# The U5 codes of a nonzero block scale (0 is a zero block): the code of an expert's (row half's)
+# largest one, the lowest, and the code's shift into the byte. Narrow: the 5-bit f (30 binades,
+# byte f << 3). Wide: the BF16 exponent (127 binades, the byte itself; codes below 128 would leave
+# the BF16 normal range).
+_MXFP4_U5_CODES = {False: (30, 1, 3), True: (254, 128, 0)}
+
+
+def _mxfp4_scale_groups(
+    w: torch.Tensor, scale: torch.Tensor, halves: int
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """E8M0 bytes of ``scale`` [E, N, K / 32] by (expert, row half) [E, halves, N K / 32 / halves],
+    their nonzero blocks (of MXFP4 ``w`` [E, N, K / 2]), and each group's largest and lowest
+    nonzero byte (-1, 255: none)."""
+    b = scale.view(torch.uint8).to(torch.int32)
+    e, n, kb = b.shape
+    nonzero = (w.view(torch.uint8) & 0x77).view(e, n, kb, 16).amax(-1).bool()
+    if (b == 255).any():
+        raise ValueError("SM80 MXFP4: E8M0 byte 255 (NaN) in the weight scales.")
+    grouped = b.reshape(e, halves, -1)  # a strided (e.g. transposed) scale copies here
+    nz = nonzero.view(e, halves, -1)
+    top = torch.where(nz, grouped, -1).amax(-1)
+    low = torch.where(nz, grouped, 255).amin(-1)
+    return grouped, nz, top, low
+
+
+def _mxfp4_groups_fit(top: torch.Tensor, low: torch.Tensor, wide: bool) -> torch.Tensor:
+    """Which groups' nonzero scales (largest ``top``, lowest ``low``) the encoding holds."""
+    top_code, low_code, _ = _MXFP4_U5_CODES[wide]
+    return (top < 0) | (top - low <= top_code - low_code)
+
+
+def _mxfp4_scales_fit(
+    w: torch.Tensor, scale: torch.Tensor, halves: int, wide: bool
+) -> bool:
+    """Whether every expert's (``halves`` row halves') nonzero block scales fit the encoding."""
+    _, _, top, low = _mxfp4_scale_groups(w, scale, halves)
+    return bool(_mxfp4_groups_fit(top, low, wide).all())
+
+
+def _mxfp4_scales_to_u5(
+    w: torch.Tensor, scale: torch.Tensor, halves: int, wide: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """U5 bytes [E, N, K / 16] of MXFP4 ``w`` [E, N, K / 2] under E8M0 ``scale`` [E, N, K / 32],
+    and the FP32 alphas [E, halves] that restore them: in each expert's row half (``halves``
+    of N) the largest nonzero block, E8M0 byte top, gets the U5 code ``top_code`` and a block of
+    byte b the code b - top + top_code, 2^(top - 135) going to the alpha (``_MXFP4_U5_CODES``).
+    Scales beyond the encoding's binades raise."""
+    top_code, low_code, shift = _MXFP4_U5_CODES[wide]
+    grouped, nz, top, low = _mxfp4_scale_groups(w, scale, halves)
+    fits = _mxfp4_groups_fit(top, low, wide)
+    if not fits.all():
+        bad = torch.nonzero(~fits)[0].tolist()
+        binades = top_code - low_code + 1
+        raise ValueError(
+            f"SM80 MXFP4: expert {bad[0]} spans more than {binades} binades of nonzero block "
+            f"scales; the packed weights hold {binades} per expert (and gated half)."
+        )
+    base = torch.where(top >= 0, top - top_code, 135 - top_code)  # code = b - base
+    e, n, kb = scale.shape
+    code = grouped - base.unsqueeze(-1)
+    u5 = torch.where(nz, code << shift, 0).view(e, n, kb).repeat_interleave(2, dim=-1)
+    return u5.to(torch.uint8), torch.exp2((base + top_code - 135).float())
+
+
+def _mxfp4_expert_scales(
+    w: torch.Tensor, scale: torch.Tensor, gated: bool, wide: bool
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``_mxfp4_scales_to_u5`` with one alpha per expert, else (``gated``, the halves apart) per
+    row half."""
+    halves = 2 if gated and not _mxfp4_scales_fit(w, scale, 1, wide) else 1
+    u5, alpha = _mxfp4_scales_to_u5(w, scale, halves, wide)
+    if halves == 1:
+        return u5, alpha
+    # An all-zero half's packed weights are zeros under any alpha: it takes the other's
+    nz = (w.view(torch.uint8) & 0x77).view(w.shape[0], 2, -1).amax(-1).bool()
+    return u5, torch.where(nz, alpha, alpha.flip(-1))
+
+
+@flashinfer_api
+def prepare_sm80_mxfp4_weights(
+    w1_fp4: torch.Tensor,
+    w1_block_scale: torch.Tensor,
+    w2_fp4: torch.Tensor,
+    w2_block_scale: torch.Tensor,
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    activation_type: ActivationType = ActivationType.Swiglu,
+    device: Optional[torch.device] = None,
+) -> Dict[str, torch.Tensor]:
+    """Build the packed-weight view of the SM8x MXFP4 runners from checkpoint MXFP4 weights.
+
+    Takes packed E2M1 ``w1_fp4 [E, rows, H / 2]`` (``rows`` ``2 * I`` in ``[up, gate]`` order
+    for a gated activation, else ``I``) and ``w2_fp4 [E, H, I / 2]`` with their linear E8M0 block
+    scales (uint8, 32-element K groups). The packed weights hold 30 binades of block scales per
+    expert, the expert's power of two going to the FP32 ``w1_global_scale`` ([E], or [E, 2] up then
+    gate when a gated expert's halves need their own) and ``w2_global_scale`` [E] that scale the
+    GEMMs as NVFP4's global scales do. All-zero blocks hold no scale. BF16 activations restore all
+    30 binades exactly; FP16 ones restore the top 24 exactly and round blocks further below to
+    FP16 subnormals. If an expert (or gated half) spans more, both weights are stored with the
+    block scales as BF16 exponents instead: 127 binades per expert (and gated half), exact for
+    BF16 activations, the same alphas, 128 more bytes per expert, and a BF16-only kernel module
+    (selected by the packed weights' size; FP16 activations raise). More than 127 raises.
+
+    Parameters
+    ----------
+    w1_fp4, w2_fp4 : torch.Tensor
+        Packed E2M1 FC1 and FC2 weights, uint8.
+    w1_block_scale, w2_block_scale : torch.Tensor
+        Their linear E8M0 block scales, uint8.
+    num_local_experts, hidden_size, intermediate_size : int
+        ``E``, ``H`` and ``I``.
+    activation_type : ActivationType
+        A gated activation (``[up, gate]`` FC1 rows) or a plain one.
+    device : Optional[torch.device]
+        Device of the packed weights, by default that of ``w1_fp4``.
+
+    Returns
+    -------
+    Dict[str, torch.Tensor]
+        ``w1`` and ``w2`` packed weights with ``w1_global_scale`` and ``w2_global_scale``.
+    """
+    activation_type = ActivationType(activation_type)
+    gated = activation_type.is_gated
+    if activation_type == ActivationType.InvalidType:
+        raise ValueError(f"unsupported SM80 MXFP4 activation {activation_type!r}.")
+    if hidden_size % 32 or intermediate_size % (64 if gated else 32):
+        raise ValueError(
+            "SM80 MXFP4 requires hidden_size % 32 == 0 and intermediate_size % 64 == 0 "
+            "(32 not gated)."
+        )
+    experts, rows = num_local_experts, intermediate_size * (2 if gated else 1)
+    for name, t, shape in (
+        ("w1_fp4", w1_fp4, (experts, rows, hidden_size // 2)),
+        ("w1_block_scale", w1_block_scale, (experts, rows, hidden_size // 32)),
+        ("w2_fp4", w2_fp4, (experts, hidden_size, intermediate_size // 2)),
+        ("w2_block_scale", w2_block_scale, (experts, hidden_size, intermediate_size // 32)),
+    ):  # fmt: skip
+        if t.element_size() != 1 or t.dtype == torch.bool or tuple(t.shape) != shape:
+            raise ValueError(  # their bytes, as uint8 or a byte type
+                f"{name} must be uint8 {shape}, got {t.dtype} {tuple(t.shape)}."
+            )
+    device = torch.device(device if device is not None else w1_fp4.device)
+    w1, s1, w2, s2 = (
+        t.to(device) for t in (w1_fp4, w1_block_scale, w2_fp4, w2_block_scale)
+    )
+    # The narrow encoding while every expert (gated: row half) fits its 30 binades, else the
+    # BF16 exponent in both GEMMs' weights
+    wide = not (
+        _mxfp4_scales_fit(w1, s1, 1 + gated, False)
+        and _mxfp4_scales_fit(w2, s2, 1, False)
+    )
+    u1, a1 = _mxfp4_expert_scales(w1, s1, gated, wide)
+    u2, a2 = _mxfp4_expert_scales(w2, s2, False, wide)
+    return {
+        "w1": _sm80_pack_weights(w1, u1, gated, u5=True, wide=wide),
+        "w1_global_scale": a1.view(experts, -1).squeeze(-1).contiguous(),
+        "w2": _sm80_pack_weights(w2, u2, False, u5=True, wide=wide),
+        "w2_global_scale": a2.view(experts).contiguous(),
+    }
+
+
+def _checked_cudnn_grouped_gemm_weights(
+    w1_bf16: torch.Tensor,
+    w2_bf16: torch.Tensor,
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    name: str,
+    activation=None,
+    device: Optional[torch.device] = None,
+    alignment: int = 1,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Validate canonical BF16 expert weights (``w1 [E, 2*I | I, H]`` in
+    ``[up, gate]`` order, ``w2 [E, H, I]``) and return them on ``device``; each
+    aliases its input when it is already contiguous there.
+    """
+    if w1_bf16.ndim != 3 or w2_bf16.ndim != 3:
+        raise ValueError(
+            f"{name} expects 3D (num_experts, n, k) weights, got "
+            f"w1.ndim={w1_bf16.ndim}, w2.ndim={w2_bf16.ndim}."
+        )
+    w1, w2, device = _require_canonical_cutlass_bf16_weights(
+        w1_bf16,
+        w2_bf16,
+        num_local_experts=num_local_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        name=name,
+        activation=activation,
+        alignment=alignment if alignment > 1 else None,
+        device=device,
+    )
+    return w1, w2
+
+
+def prepare_cudnn_grouped_gemm_bf16_weights(
+    w1_bf16: torch.Tensor,
+    w2_bf16: torch.Tensor,
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    activation=None,
+    device: Optional[torch.device] = None,
+) -> Dict[str, torch.Tensor]:
+    """Build the weight view consumed by ``CudnnGroupedGemmBf16Runner``.
+
+    Returns ``{"fc1_expert_weights", "fc2_expert_weights"}``: the two
+    ``grouped_mm_bf16`` operands, contiguous BF16 on ``device`` (each aliases its
+    input when it already is). GEMM1 computes
+    ``permuted_tokens @ fc1_expert_weights[e].T`` and GEMM2 computes
+    ``intermediate @ fc2_expert_weights[e].T``. Gated ``fc1_expert_weights`` rows
+    keep the canonical ``[up, gate]`` order.
+    """
+    w1, w2 = _checked_cudnn_grouped_gemm_weights(
+        w1_bf16,
+        w2_bf16,
+        num_local_experts=num_local_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        name="prepare_cudnn_grouped_gemm_bf16_weights",
+        activation=activation,
+        device=device,
+    )
+    return {"fc1_expert_weights": w1, "fc2_expert_weights": w2}
+
+
+def prepare_cudnn_grouped_gemm_fp8_per_tensor_weights(
+    w1_bf16: torch.Tensor,
+    w2_bf16: torch.Tensor,
+    *,
+    hidden_states_scale_global: Union[float, torch.Tensor],
+    intermediate_scale_global: Union[float, torch.Tensor],
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    activation=None,
+    device: Optional[torch.device] = None,
+) -> Dict[str, torch.Tensor]:
+    """Build the weight view consumed by ``CudnnGroupedGemmFp8PerTensorRunner``.
+
+    Each expert is quantized with one E4M3 multiplier; the static calibration
+    multipliers are folded into
+    ``fc1_dequant_scale = fc1_dequant / hidden_states_scale_global``,
+    ``fc2_act_quant_scale = intermediate_scale_global`` and
+    ``fc2_dequant_scale = fc2_dequant / intermediate_scale_global``. The
+    unfolded values stay in the view as calibration metadata. Gated
+    ``fc1_expert_weights`` rows keep the canonical ``[up, gate]`` order.
+    """
+    w1, w2 = _checked_cudnn_grouped_gemm_weights(
+        w1_bf16,
+        w2_bf16,
+        num_local_experts=num_local_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        name="prepare_cudnn_grouped_gemm_fp8_per_tensor_weights",
+        activation=activation,
+        device=device,
+    )
+    w1_q, w1_mult = _quantize_fp8_per_expert(w1)
+    w2_q, w2_mult = _quantize_fp8_per_expert(w2)
+    act_scale = _fp8_per_tensor_scale(
+        hidden_states_scale_global, name="hidden_states_scale_global", device=w1.device
+    )
+    inter_scale = _fp8_per_tensor_scale(
+        intermediate_scale_global, name="intermediate_scale_global", device=w1.device
+    )
+    fc1_dequant = (1.0 / w1_mult).contiguous()
+    fc2_dequant = (1.0 / w2_mult).contiguous()
+    return {
+        "fc1_expert_weights": w1_q,
+        "fc2_expert_weights": w2_q,
+        "fc1_dequant_scale": (fc1_dequant / act_scale).contiguous(),
+        "fc2_act_quant_scale": inter_scale.clone(),
+        "fc2_dequant_scale": (fc2_dequant / inter_scale).contiguous(),
+        # Calibration metadata; the runner ignores these keys.
+        "fc1_dequant": fc1_dequant,
+        "fc2_dequant": fc2_dequant,
+        "hidden_states_scale_global": act_scale.clone(),
+        "intermediate_scale_global": inter_scale.clone(),
+    }
+
+
+def _quantize_mxfp8_rows(values: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """MXFP8-quantize ``[rows, k]`` BF16 rows for the cuDNN block-scaled grouped GEMMs.
+
+    Returns E4M3 values and the UE8M0 block scales as ``uint8 [rows, k // 32]``
+    in cuDNN's swizzled 128x4 layout; ``rows`` and ``k`` must be multiples of
+    128 so the scales fill whole tiles.
+    """
+    from ..quantization.fp8_quantization import mxfp8_quantize
+
+    _require_swizzled_scale_tiles(values, "_quantize_mxfp8_rows")
+    q, sf = mxfp8_quantize(values, is_sf_swizzled_layout=True, alignment=32)
+    return q, sf.view(torch.uint8).reshape(values.shape[0], values.shape[1] // 32)
+
+
+def _quantize_mxfp8_per_expert(
+    weight: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """MXFP8-quantize ``[E, n, k]`` BF16 expert weights.
+
+    :func:`_quantize_mxfp8_rows` runs on the flattened ``[E * n, k]`` tensor;
+    with ``n`` and ``k`` multiples of 128, whole 128-row scale tiles keep each
+    expert's swizzled scales contiguous, so the result equals quantizing every
+    expert on its own. Returns E4M3 ``[E, n, k]`` and ``uint8 [E, n, k // 32]``.
+    """
+    num_experts, rows, k = weight.shape
+    quantized, scale = _quantize_mxfp8_rows(weight.reshape(num_experts * rows, k))
+    return (
+        quantized.reshape(num_experts, rows, k),
+        scale.reshape(num_experts, rows, k // 32),
+    )
+
+
+def prepare_cudnn_grouped_gemm_mxfp8_activations(
+    hidden_states_bf16: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``[M, H]`` BF16 activations into the MXFP8 activation pack.
+
+    Returns E4M3 ``[M, H]`` values and token-major ``uint8 [M, H // 32]`` UE8M0
+    block scales, the unified API's MXFP8 activation encoding. ``H`` must be a
+    multiple of 128, the row tile of the cuDNN block-scaled grouped GEMM.
+    """
+    if hidden_states_bf16.dtype is not torch.bfloat16 or hidden_states_bf16.ndim != 2:
+        raise ValueError(
+            "prepare_cudnn_grouped_gemm_mxfp8_activations expects a 2D BF16 tensor, "
+            f"got shape={tuple(hidden_states_bf16.shape)}, "
+            f"dtype={hidden_states_bf16.dtype}."
+        )
+    if hidden_states_bf16.shape[1] % 128:
+        raise ValueError(
+            "cuDNN MXFP8 activations require hidden_size divisible by 128, got "
+            f"{hidden_states_bf16.shape[1]}."
+        )
+    from .api import QuantConfig, QuantFormat
+
+    return prepare_trtllm_fp8_block_activations(
+        hidden_states_bf16,
+        quant=QuantConfig(weight=QuantFormat.MXFP8, activation=QuantFormat.MXFP8),
+    )
+
+
+def prepare_cudnn_grouped_gemm_mxfp8_weights(
+    w1_bf16: torch.Tensor,
+    w2_bf16: torch.Tensor,
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    activation=None,
+    device: Optional[torch.device] = None,
+) -> Dict[str, torch.Tensor]:
+    """Build the weight view consumed by ``CudnnGroupedGemmMxfp8Runner``.
+
+    Each expert is quantized to MXFP8 (E4M3 values, UE8M0 scales per 32-wide
+    block). Returns the ``grouped_mm_mxfp8`` operands ``fc1_expert_weights``
+    / ``fc2_expert_weights`` (E4M3, same shapes as the BF16 view) and
+    ``fc1_weight_scale`` / ``fc2_weight_scale`` (``uint8 [E_local, n, k // 32]``
+    swizzled 128x4 block scales). ``hidden_size`` and ``intermediate_size``
+    must be multiples of 128. Gated ``fc1_expert_weights`` rows keep the
+    canonical ``[up, gate]`` order.
+    """
+    w1, w2 = _checked_cudnn_grouped_gemm_weights(
+        w1_bf16,
+        w2_bf16,
+        num_local_experts=num_local_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        name="prepare_cudnn_grouped_gemm_mxfp8_weights",
+        activation=activation,
+        device=device,
+        alignment=128,
+    )
+    w1_q, w1_scale = _quantize_mxfp8_per_expert(w1)
+    w2_q, w2_scale = _quantize_mxfp8_per_expert(w2)
+    return {
+        "fc1_expert_weights": w1_q,
+        "fc2_expert_weights": w2_q,
+        "fc1_weight_scale": w1_scale,
+        "fc2_weight_scale": w2_scale,
+    }
+
+
+def _require_swizzled_scale_tiles(values: torch.Tensor, name: str) -> None:
+    """Fail unless ``[rows, k]`` ``values`` fill whole 128x4 block-scale tiles."""
+    rows, k = values.shape
+    if rows % 128 or k % 128:
+        raise ValueError(
+            f"{name} needs rows and k divisible by 128 for cuDNN's swizzled "
+            f"block-scale layout, got {rows} x {k}."
+        )
+
+
+def _quantize_nvfp4_rows(
+    values: torch.Tensor, *, amax: Optional[torch.Tensor] = None
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """NVFP4-quantize ``[rows, k]`` BF16 rows for the cuDNN block-scaled grouped GEMMs.
+
+    The global scale is one, or ``(448 * 6) / amax`` for a 0-dim or ``[rows]``
+    float32 ``amax``. Returns packed E2M1 ``uint8 [rows, k // 2]``, E4M3 block
+    scales ``[rows, k // 16]`` in cuDNN's swizzled 128x4 layout (``rows`` and
+    ``k`` multiples of 128) and the float32 global dequant, ``[1]`` or ``[rows]``.
+    """
+    from ..quantization.fp4_quantization import fp4_quantize
+
+    _require_swizzled_scale_tiles(values, "_quantize_nvfp4_rows")
+    if amax is None:
+        global_scale = torch.ones(1, dtype=torch.float32, device=values.device)
+    else:
+        nvfp4_max = 6.0  # largest E2M1 magnitude
+        nvfp4_scale_max = 448.0  # largest E4M3 block scale
+        global_scale = torch.where(
+            amax > 0, (nvfp4_scale_max * nvfp4_max) / amax, torch.ones_like(amax)
+        ).reshape(-1)
+    quantized, scale = fp4_quantize(
+        values, global_scale=global_scale, sf_vec_size=16, is_sf_swizzled_layout=True
+    )
+    return (
+        quantized.view(torch.uint8),
+        scale.view(torch.float8_e4m3fn).reshape(values.shape[0], values.shape[1] // 16),
+        1.0 / global_scale,
+    )
+
+
+def prepare_cudnn_grouped_gemm_nvfp4_activations(
+    hidden_states_bf16: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Quantize ``[M, H]`` BF16 activations into the NVFP4 activation pack.
+
+    Returns packed E2M1 ``uint8 [M, H // 2]`` values and token-major
+    ``float8_e4m3fn [M, H // 16]`` block scales with a global scale of one, the
+    unified API's NVFP4 activation encoding. ``H`` must be a multiple of 128,
+    the row tile of the cuDNN block-scaled grouped GEMM.
+    Each block's E4M3 scale is its largest magnitude over 6: blocks below about
+    0.09 in magnitude get subnormal scales with reduced precision and blocks
+    below about 0.006 quantize to zero.
+    """
+    if hidden_states_bf16.dtype is not torch.bfloat16 or hidden_states_bf16.ndim != 2:
+        raise ValueError(
+            "prepare_cudnn_grouped_gemm_nvfp4_activations expects a 2D BF16 tensor, "
+            f"got shape={tuple(hidden_states_bf16.shape)}, "
+            f"dtype={hidden_states_bf16.dtype}."
+        )
+    hidden_size = hidden_states_bf16.shape[1]
+    if hidden_size % 128:
+        raise ValueError(
+            "cuDNN NVFP4 activations require hidden_size divisible by 128, got "
+            f"{hidden_size}."
+        )
+    from .api import QuantConfig, QuantFormat
+
+    quantized, scale = prepare_trtllm_fp4_activations(
+        hidden_states_bf16.contiguous(),
+        quant=QuantConfig(weight=QuantFormat.NVFP4, activation=QuantFormat.NVFP4),
+    )
+    assert scale is not None
+    return quantized, scale
+
+
+def _quantize_nvfp4_per_expert(
+    weight: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """NVFP4-quantize each expert of ``[E, n, k]`` BF16 weights with its own
+    global scale in one launch.
+
+    Expert ``e`` uses the global scale ``(448 * 6) / amax_e`` (1 for an
+    all-zero expert): :func:`_quantize_nvfp4_rows` runs once on the flattened
+    ``[E * n, k]`` tensor with that scale on every row of the expert. Returns
+    packed E2M1 ``uint8 [E, n, k // 2]``, E4M3 block scales ``[E, n, k // 16]``
+    in cuDNN's swizzled 128x4 layout and the ``float32 [E]`` global dequant
+    factors (the inverse global scales). ``n`` and ``k`` must be multiples of
+    128 so whole 128-row scale tiles keep each expert's swizzled scales
+    contiguous; the result equals quantizing every expert on its own.
+    """
+    num_experts, rows, k = weight.shape
+    _require_swizzled_scale_tiles(weight[0], "_quantize_nvfp4_per_expert")
+    amax = torch.linalg.vector_norm(weight, float("inf"), dim=(1, 2)).float()
+    quantized, scale, dequant = _quantize_nvfp4_rows(
+        weight.reshape(num_experts * rows, k), amax=amax.repeat_interleave(rows)
+    )
+    return (
+        quantized.reshape(num_experts, rows, k // 2),
+        scale.reshape(num_experts, rows, k // 16),
+        dequant[::rows].contiguous(),
+    )
+
+
+def prepare_cudnn_grouped_gemm_nvfp4_weights(
+    w1_bf16: torch.Tensor,
+    w2_bf16: torch.Tensor,
+    *,
+    num_local_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    activation=None,
+    device: Optional[torch.device] = None,
+) -> Dict[str, torch.Tensor]:
+    """Build the weight view consumed by ``CudnnGroupedGemmNvfp4Runner``.
+
+    Each expert is quantized to NVFP4 with its own global scale ``(448 * 6) /
+    amax`` and E4M3 scales per 16-wide block. Returns the ``grouped_mm_fp4``
+    operands ``fc1_expert_weights`` / ``fc2_expert_weights`` (packed E2M1
+    ``uint8 [E_local, n, k // 2]``), ``fc1_weight_scale`` / ``fc2_weight_scale``
+    (``float8_e4m3fn [E_local, n, k // 16]`` swizzled 128x4 block scales) and
+    ``fc1_dequant`` / ``fc2_dequant`` (``float32 [E_local]``, the inverse global
+    scale the runner applies per output row). ``hidden_size`` and
+    ``intermediate_size`` must be multiples of 128. Gated ``fc1_expert_weights``
+    rows keep the canonical ``[up, gate]`` order.
+    """
+    w1, w2 = _checked_cudnn_grouped_gemm_weights(
+        w1_bf16,
+        w2_bf16,
+        num_local_experts=num_local_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        name="prepare_cudnn_grouped_gemm_nvfp4_weights",
+        activation=activation,
+        device=device,
+        alignment=128,
+    )
+    w1_q, w1_scale, w1_dequant = _quantize_nvfp4_per_expert(w1)
+    w2_q, w2_scale, w2_dequant = _quantize_nvfp4_per_expert(w2)
+    return {
+        "fc1_expert_weights": w1_q,
+        "fc2_expert_weights": w2_q,
+        "fc1_weight_scale": w1_scale,
+        "fc2_weight_scale": w2_scale,
+        "fc1_dequant": w1_dequant,
+        "fc2_dequant": w2_dequant,
+    }
+
+
 def __getattr__(name: str):
     if name == "prepare_cute_dsl_nvfp4_weights":
         warnings.warn(
             "prepare_cute_dsl_nvfp4_weights is deprecated; use "
-            "prepare_cute_dsl_weights with variant=QuantVariant.NVFP4 instead.",
+            "prepare_cute_dsl_weights with NVFP4×NVFP4 instead.",
             DeprecationWarning,
             stacklevel=2,
         )

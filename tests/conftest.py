@@ -1,8 +1,24 @@
 import json
 import os
+import subprocess
+import sys
+import traceback
 import types
 from pathlib import Path
 from typing import Any, Dict, Set
+
+
+def _configure_cute_dsl_cache_dir():
+    if "CUTE_DSL_CACHE_DIR" not in os.environ:
+        workspace_base = Path(
+            os.environ.get("FLASHINFER_WORKSPACE_BASE", Path.home().as_posix())
+        ).expanduser()
+        os.environ["CUTE_DSL_CACHE_DIR"] = str(
+            workspace_base / ".cache" / "flashinfer" / "cute_dsl"
+        )
+
+
+_configure_cute_dsl_cache_dir()
 
 import pytest
 import torch
@@ -23,7 +39,12 @@ def _patch_cutlass_dsl_operand_major_mode():
 _patch_cutlass_dsl_operand_major_mode()
 
 import flashinfer
-from flashinfer.jit import MissingJITCacheError
+from flashinfer.jit import JitSpec, JitSpecNvcc, MissingJITCacheError
+
+pytest_plugins = [
+    "tests.infra.test_helpers.parametrize",
+    "tests.infra.test_helpers.cuda_matmul",
+]
 
 # Global tracking for JIT cache coverage
 # Store tuples of (test_name, module_name, spec_info)
@@ -76,6 +97,21 @@ TORCH_COMPILE_FNS = [
 ]
 
 _TORCH_COMPILE_CACHE: Dict[str, Any] = dict()
+
+
+def _missing_jit_cache_spec_info(spec: JitSpec) -> Dict[str, Any]:
+    """Return report metadata without assuming a particular JIT backend."""
+    if isinstance(spec, JitSpecNvcc):
+        return {
+            "name": spec.name,
+            "sources": [str(s) for s in spec.sources],
+            "needs_device_linking": spec.needs_device_linking,
+            "aot_path": str(spec.aot_path),
+        }
+    return {
+        "name": spec.name,
+        "artifact_path": str(spec.get_library_path()),
+    }
 
 
 def _set_torch_compile_options():
@@ -138,7 +174,13 @@ def _monkeypatch_add_torch_compile(func):
 
 
 def pytest_addoption(parser):
-    """moe_ep-specific CLI flags."""
+    """GPU resource selection and moe_ep backend options."""
+    parser.addoption(
+        "--gpu-resources-mode",
+        choices=("all", "single", "multi"),
+        default="all",
+        help="Select ordinary or declared distributed GPU cases without launching ranks",
+    )
     parser.addoption(
         "--backend",
         action="store",
@@ -149,6 +191,7 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    _install_guardword_checks(config)
     if os.environ.get("FLASHINFER_TEST_TORCH_COMPILE", "0") == "1":
         if torch_version < TorchVersion("2.4"):
             pytest.skip("torch.compile requires torch >= 2.4")
@@ -159,21 +202,33 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "nvep: requires a moe_ep-enabled install (default)"
     )
+    config.addinivalue_line(
+        "markers",
+        "gpu_resources(count, launcher='self', ranks=None): physical GPUs and process launcher",
+    )
     config.addinivalue_line("markers", "gpu: requires at least one CUDA GPU")
-    config.addinivalue_line("markers", "gpu_2: requires >=2 GPUs")
-    config.addinivalue_line("markers", "gpu_4: requires >=4 GPUs")
-    config.addinivalue_line("markers", "gpu_8: requires >=8 GPUs")
+    config.addinivalue_line("markers", "megamoe_bi: strict MegaMoE BI qualification")
     config.addinivalue_line("markers", "arch_blackwell: requires sm_100 or sm_103")
     config.addinivalue_line("markers", "arch_hopper: requires sm_90 (Hopper)")
+    config.addinivalue_line("markers", "arch_rubin: requires sm_107 (Rubin)")
     config.addinivalue_line(
         "markers", "arch_sm120: requires sm_120/sm_121 (Blackwell-consumer)"
     )
     config.addinivalue_line(
         "markers",
-        "long_running: front-load this test file at the start of the parallel CI queue",
+        "long_running: prioritize runnable units from this source over normal work",
     )
     config.addinivalue_line(
-        "markers", "solo: run this whole test file alone (memory-heavy)"
+        "markers",
+        "node_exclusive: run this whole file alone across the allocation, after "
+        "parallel work; GPU visibility is declared separately; use for allocation-wide "
+        "requirements such as multi-GPU execution or host-memory OOM risk",
+    )
+    config.addinivalue_line(
+        "markers", "gpu_exclusive: run this whole test file alone on its assigned GPU"
+    )
+    config.addinivalue_line(
+        "markers", "host_memory_heavy: serialize this file with other host-heavy files"
     )
     config.addinivalue_line(
         "markers",
@@ -181,8 +236,53 @@ def pytest_configure(config):
     )
 
 
+# What installing the guardword checks printed, for the report header.
+_GUARDWORD_LINES = []
+
+
+def _install_guardword_checks(config):
+    # Does nothing outside NVIDIA; see "Guardword Hooks" in CONTRIBUTING.md.
+    # Not in the report header, which -q and --no-header skip; once per run,
+    # not in each pytest-xdist worker.
+    if hasattr(config, "workerinput"):
+        return
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts" / "infra" / "guardword_hooks.py"
+    if not script.is_file():
+        return
+    result = subprocess.run(
+        [sys.executable, str(script), "ensure"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    _GUARDWORD_LINES[:] = result.stderr.splitlines()
+
+
+def pytest_report_header(config):
+    return _GUARDWORD_LINES or None
+
+
+@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config, items):
-    """Skip moe_ep tests on hosts that lack the requisite env / GPUs / arch."""
+    """Deselect incompatible EP runtimes and skip unavailable GPU configurations."""
+    # Deselect before the sharding plugin exports collected nodes.
+    cuda_version = torch.version.cuda
+    try:
+        cuda_major = int(cuda_version.split(".")[0]) if cuda_version else None
+    except ValueError:
+        cuda_major = None
+    if cuda_major is not None and cuda_major < 13:
+        deselected = [
+            item for item in items if "require_ep_cuda13" in item.fixturenames
+        ]
+        if deselected:
+            config.hook.pytest_deselected(items=deselected)
+            items[:] = [
+                item for item in items if "require_ep_cuda13" not in item.fixturenames
+            ]
+
     nvep_built = False
     try:
         from importlib import import_module
@@ -198,6 +298,39 @@ def pytest_collection_modifyitems(config, items):
         else (0, 0)
     )
 
+    from scripts.infra.test_sharding.gpu_resources import (
+        RESOURCE_SKIP_PREFIX,
+        matches_gpu_mode,
+        launched_rank_count,
+        resources_for_item,
+    )
+
+    mode = config.getoption("gpu_resources_mode")
+    collecting_resources = (
+        config.getoption("--flashinfer-collection-json", default=None) is not None
+    )
+    native_batch = config.getoption("--flashinfer-node-file", default=None) is not None
+    native_run = collecting_resources or native_batch
+    has_bi = any(item.get_closest_marker("megamoe_bi") for item in items)
+    direct_ep_world = (
+        launched_rank_count("torchrun") if has_bi and not native_run else 0
+    )
+    selected, excluded = [], []
+    for item in items:
+        matches_mode = matches_gpu_mode(item, mode)
+        if direct_ep_world > 1 and item.get_closest_marker("megamoe_bi"):
+            params = getattr(getattr(item, "callspec", None), "params", {})
+            matches_mode = matches_mode and (
+                params.get("ep_world_size", direct_ep_world) == direct_ep_world
+            )
+        (selected if matches_mode else excluded).append(item)
+    if excluded:
+        config.hook.pytest_deselected(items=excluded)
+        items[:] = selected
+    if native_run and has_bi:
+        from tests.moe_ep.qualify_batch_invariant import configure_native_qualification
+
+        configure_native_qualification(config, items, cc, collecting_resources)
     for item in items:
         if "nvep" in item.keywords and not nvep_built:
             item.add_marker(
@@ -206,32 +339,43 @@ def pytest_collection_modifyitems(config, items):
                     "check install log for skipped-backend warnings)"
                 )
             )
-        launched_ranks = int(os.environ.get("WORLD_SIZE", "0"))
-        for mk, req in (("gpu_2", 2), ("gpu_4", 4), ("gpu_8", 8)):
-            if mk not in item.keywords:
-                continue
-            if "WORLD_SIZE" not in os.environ:
-                # Multi-rank tests must be launched via torchrun (see
-                # tests/moe_ep/run_tests.sh); under plain pytest auto-discovery
-                # (e.g. CI unit-test sweeps) they would hang on dist init.
+        resources = resources_for_item(item)
+        if resources is not None and not collecting_resources:
+            if resources.launcher == "self":
+                if ngpu < resources.count:
+                    item.add_marker(
+                        pytest.mark.skip(
+                            reason=RESOURCE_SKIP_PREFIX
+                            + f"requires {resources.count} physical GPUs"
+                        )
+                    )
+            elif launched_rank_count(resources.launcher) < resources.ranks:
+                reason = (
+                    RESOURCE_SKIP_PREFIX
+                    + f"requires {resources.launcher} launch with at least {resources.ranks} ranks"
+                )
+                if os.environ.get("FAIL_ON_DISTRIBUTED_SKIP") == "1":
+                    raise pytest.UsageError(f"{item.nodeid}: {reason}")
+                item.add_marker(pytest.mark.skip(reason=reason))
+        # Explicitly launched external groups retain their backend's physical
+        # device checks, including the opt-in single-GPU Gloo sharing mode.
+        # SM100 kernels cannot compile for Rubin (10.7).
+        if "arch_blackwell" in item.keywords and (cc < (10, 0) or cc >= (10, 7)):
+            item.add_marker(pytest.mark.skip(reason="needs sm_100/sm_103 (Blackwell)"))
+        # Exactly sm_107: the Rubin mega kernels compile for sm_107a only.
+        if "arch_rubin" in item.keywords and cc != (10, 7):
+            item.add_marker(pytest.mark.skip(reason="needs sm_107 (Rubin)"))
+        elif "arch_rubin" in item.keywords:
+            from flashinfer.cute_dsl.availability import (
+                is_cute_dsl_arch_supported,
+            )
+
+            if not is_cute_dsl_arch_supported(10, 7, native_only=True):
                 item.add_marker(
                     pytest.mark.skip(
-                        reason="requires torchrun launch (WORLD_SIZE unset)"
+                        reason="installed CuTe DSL cannot natively target sm_107"
                     )
                 )
-            elif ngpu < req and launched_ranks < req:
-                # An explicit torchrun with WORLD_SIZE >= req overrides the
-                # physical GPU count: single-GPU sm_12x boxes (RTX/GB10,
-                # DGX-Spark style) run multirank with ranks sharing one GPU
-                # (the sm120 kernel drop's bootstrap maps
-                # local_rank % device_count and supports MEGA_SINGLE_GPU_GLOO).
-                item.add_marker(pytest.mark.skip(reason=f"needs >= {req} GPUs"))
-        # Exactly the sm_10x family: the sm_100 tree's kernels do not target
-        # Hopper (below) or the consumer sm_11x/sm_12x families (which use
-        # their own kernel trees), so >= would let them collect on hosts
-        # where the kernel cannot compile.
-        if "arch_blackwell" in item.keywords and cc[0] != 10:
-            item.add_marker(pytest.mark.skip(reason="needs sm_100/sm_103"))
         # Exactly sm_90: the SM90 mega kernels are Hopper-only (Blackwell
         # hosts use the sm_100 tree's kernels instead).
         if "arch_hopper" in item.keywords and cc != (9, 0):
@@ -246,13 +390,42 @@ def is_cuda_oom_error_str(e: str) -> bool:
     return "CUDA" in e and "out of memory" in e
 
 
+def _release_cuda_oom(e: BaseException) -> bool:
+    """Return whether ``e`` or a linked exception is a CUDA OOM; if so, free its frames.
+
+    torch.testing.assert_close re-raises an OOM from inside its comparison as a
+    RuntimeError caused by the OOM, so both ``__cause__`` and ``__context__`` are
+    followed. The skip exception keeps these exceptions alive, and their
+    tracebacks would keep the test's frames and GPU tensors allocated into the
+    tests that follow.
+    """
+    chain: list[BaseException] = []
+    pending: list[BaseException | None] = [e]
+    while pending:
+        x = pending.pop()
+        if x is None or any(x is seen for seen in chain):
+            continue
+        chain.append(x)
+        pending += [x.__cause__, x.__context__]
+    if not any(
+        isinstance(x, torch.cuda.OutOfMemoryError) or is_cuda_oom_error_str(str(x))
+        for x in chain
+    ):
+        return False
+    for x in chain:
+        traceback.clear_frames(x.__traceback__)
+    return True
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_call(item):
     # skip OOM error and missing JIT cache errors
     try:
         yield
     except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
-        if isinstance(e, torch.cuda.OutOfMemoryError) or is_cuda_oom_error_str(str(e)):
+        if os.environ.get("FLASHINFER_STRICT_MOE_EP_TESTS") == "1":
+            raise
+        if _release_cuda_oom(e):
             pytest.skip("Skipping due to OOM")
         elif isinstance(e, MissingJITCacheError):
             # Record the test that was skipped due to missing JIT cache
@@ -261,14 +434,7 @@ def pytest_runtest_call(item):
             module_name = spec.name if spec else "unknown"
 
             # Create a dict with module info for reporting
-            spec_info = None
-            if spec:
-                spec_info = {
-                    "name": spec.name,
-                    "sources": [str(s) for s in spec.sources],
-                    "needs_device_linking": spec.needs_device_linking,
-                    "aot_path": str(spec.aot_path),
-                }
+            spec_info = _missing_jit_cache_spec_info(spec) if spec else None
 
             _MISSING_JIT_CACHE_MODULES.add((test_name, module_name, str(spec_info)))
             pytest.skip(f"Skipping due to missing JIT cache for module: {module_name}")

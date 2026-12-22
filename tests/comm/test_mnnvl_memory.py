@@ -14,23 +14,26 @@
 # limitations under the License.
 import socket
 
-import pynvml
 import pytest
 import torch
 
 from flashinfer.comm.mapping import Mapping
 from flashinfer.comm.mnnvl import MnnvlMemory, MpiComm
-from flashinfer.comm.trtllm_alltoall import MnnvlMoe, MoEAlltoallInfo
+from flashinfer.moe_ep.backends.split.comm.nvlink_two_sided.kernels import (
+    alltoallv,
+    comm_workspace_size_per_rank,
+)
 
-from .conftest import mnnvl_available
+from .conftest import init_nvml, mnnvl_available
 
-pynvml.nvmlInit()
+init_nvml()
 
 
 @pytest.mark.skipif(
     not mnnvl_available(),
     reason="Mnnvl memory is not supported on this platform",
 )
+@pytest.mark.gpu_resources(count=4, launcher="mpi", ranks=4, nodes=(1, 4))
 class TestMnnvlMemory:
     @pytest.fixture(autouse=True)
     def setup(self):
@@ -65,7 +68,15 @@ class TestMnnvlMemory:
         not mnnvl_available(),
         reason="Mnnvl memory is not supported on this platform",
     )
-    def test_mnnvl_memory(self):
+    @pytest.mark.parametrize("preexisting_bytes", [0, 58 * 1024 * 1024])
+    def test_mnnvl_memory(self, preexisting_bytes):
+        # Other distributed tests can leave the shared arena partly occupied.
+        # Keep a prior allocation alive to cover that order, but reserve this
+        # test's own arena so its offset and rollover checks remain meaningful.
+        prior_allocation = (
+            MnnvlMemory(self.mapping, preexisting_bytes) if preexisting_bytes else None
+        )
+        MnnvlMemory.new_mnnvl_memory_address(self.mapping, MnnvlMemory.fabric_page_size)
         # allocate un-aligned memory
         allocate0_size = 4 * 1024 * 1024 - 3 * 1024
         mnnvl_memory0 = MnnvlMemory(self.mapping, allocate0_size)
@@ -117,7 +128,7 @@ class TestMnnvlMemory:
         assert MnnvlMemory.current_mem_offset == allocate2_size_aligned
         assert large_mnnvl_memory2.rank_stride == (1 << 30)
 
-        del tensor1
+        del tensor1, mnnvl_memory1, large_mnnvl_memory2, prior_allocation
 
     @pytest.mark.skipif(
         not mnnvl_available(),
@@ -243,23 +254,26 @@ class TestMnnvlMemory:
             )
             recv_ids_all_ranks.append(local_recv_ids)
 
-        alltoall_info = MoEAlltoallInfo(
-            None,
-            send_cumsum_all_ranks[self.rank],
-            send_ids_all_ranks[self.rank],
-            recv_cumsum_all_ranks[self.rank],
-            recv_ids_all_ranks[self.rank],
-            None,
-            ref_output_tensors_all_ranks[self.rank].shape[0],
+        workspace_memory = MnnvlMemory(
+            self.mapping, comm_workspace_size_per_rank(self.world_size)
         )
-
-        alltoall_workspace = MnnvlMoe.get_moe_workspaces(self.mapping)
+        alltoall_workspace = workspace_memory.as_torch_strided_tensor(torch.uint64)
+        output = torch.empty(
+            ref_output_tensors_all_ranks[self.rank].shape[0],
+            vector_dim,
+            dtype=dtype,
+            device=torch.device("cuda"),
+        )
 
         self.comm.Barrier()
 
-        output = MnnvlMoe.mnnvl_moe_alltoallv(
+        alltoallv(
             input_tensors_all_ranks[self.rank],
-            alltoall_info,
+            send_cumsum_all_ranks[self.rank],
+            send_ids_all_ranks[self.rank],
+            output,
+            recv_cumsum_all_ranks[self.rank],
+            recv_ids_all_ranks[self.rank],
             alltoall_workspace,
             self.rank,
             self.world_size,

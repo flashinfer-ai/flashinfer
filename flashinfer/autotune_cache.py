@@ -4,7 +4,7 @@ Design doc: ``docs/design_docs/autotuner_v2.md`` — read it before changing the
 store layout, the environment identity, or the attach semantics, and update it
 in the same PR if this file's behavior changes.
 
-This module owns *persistence only*: given an already-canonical lookup key
+This module owns managed persistence and its context controls. Given a canonical lookup key
 (the same ``str((custom_op, runner_class_name, profile, extras))`` string the
 :class:`~flashinfer.autotuner.AutoTuner` uses for its JSON config files), it
 stores one winner per key as one small JSON file under an
@@ -15,6 +15,7 @@ environment-hashed directory:
     <root>/v2/<environment_hash>/
         manifest.json               # canonical environment, human-readable
         entries/<operation_hash>.json
+        locks/<operation_hash>.lock   # writers of that entry take turns
 
 Design rules (kept deliberately minimal for the first version):
 
@@ -23,7 +24,9 @@ Design rules (kept deliberately minimal for the first version):
   simply produces a new directory; old directories are left untouched.
 * One entry file per tuned operation, published with a same-directory
   temporary file + atomic ``os.replace``. Concurrent writers may do
-  redundant work; the last valid atomic write wins. No locks.
+  redundant work; the last valid atomic write wins. Writers of one entry
+  (publish and discard) hold its ``flock`` lock only around the file
+  operation, never while tuning; readers never lock.
 * A missing, malformed, or key-mismatched entry is a cache miss, never an
   error. Cache failures must not affect correctness.
 * This module does not interpret tactics. Callers pass JSON-safe tactic
@@ -32,7 +35,7 @@ Design rules (kept deliberately minimal for the first version):
 
 The cache root defaults to ``FLASHINFER_CACHE_DIR/autotune`` and can be
 overridden with the ``FLASHINFER_AUTOTUNE_CACHE_DIR`` environment variable
-or ``autotune_v2(root=...)`` (always a directory, never a schema-bearing
+or ``autotune_v2(cache_root=...)`` (always a directory, never a schema-bearing
 filename: the location is placement only, so no choice of root can mix
 incompatible entries).
 """
@@ -44,9 +47,59 @@ import json
 import os
 import pathlib
 import tempfile
-from typing import Any, Dict, Optional, Set, Tuple, Union
+import threading
+import time
+from typing import Any, Callable, Dict, NamedTuple, Optional, Set, Tuple, Union
 
 from .jit.core import logger
+
+try:
+    import fcntl
+except ImportError:  # Windows: writers proceed unlocked
+    fcntl = None  # type: ignore[assignment]
+
+# A writer waits this long for an entry's lock, then proceeds unlocked.
+_LOCK_TIMEOUT_S = 10.0
+_held_lock_fds: Set[int] = set()
+_fd_registry_lock = threading.Lock()
+_unlocked_env_dirs: Set[str] = set()
+
+
+def _close_inherited_locks() -> None:
+    # A forked child must not keep holding its parent's entry locks.
+    for fd in list(_held_lock_fds):
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    _held_lock_fds.clear()
+    _fd_registry_lock.release()
+
+
+if hasattr(os, "register_at_fork"):
+    # Fork must see either a registered, open fd or a closed fd. Never hold
+    # this guard while waiting for a file lock or doing cache I/O.
+    os.register_at_fork(
+        before=_fd_registry_lock.acquire,
+        after_in_parent=_fd_registry_lock.release,
+        after_in_child=_close_inherited_locks,
+    )
+
+
+def _lock_exclusive(fd: int) -> None:
+    """flock *fd*, waiting at most ``_LOCK_TIMEOUT_S``."""
+    deadline = time.monotonic() + _LOCK_TIMEOUT_S
+    delay = 0.001
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"lock held for over {_LOCK_TIMEOUT_S:g} s"
+                ) from None
+            time.sleep(delay)
+            delay = min(delay * 2, 0.05)
+
 
 # Bump the schema directory (v2 -> v3) on any incompatible change to the
 # directory layout or entry format; do not add per-entry format versions.
@@ -61,6 +114,66 @@ _SCHEMA = "v2"
 # Sentinel for "this value has no round-trippable encoding" (distinct from a
 # legitimately-stored None).
 _UNENCODABLE = object()
+
+
+@dataclasses.dataclass
+class ReplayCoverage:
+    """Bounded diagnostics for Python cache lookups in a replay region.
+
+    Counts include every observed lookup; ``records`` retains only the first
+    ``max_records`` decisions. CUDA graph replay executes no Python lookups.
+    A hit describes the tuner's selection, not a backend's executed kernel.
+    Read the report after leaving the context; concurrent tuning is unsupported.
+    """
+
+    max_records: int = 64
+    hits: int = dataclasses.field(default=0, init=False)
+    misses: int = dataclasses.field(default=0, init=False)
+    skipped: int = dataclasses.field(default=0, init=False)
+    dropped_records: int = dataclasses.field(default=0, init=False)
+    records: list[dict[str, Any]] = dataclasses.field(default_factory=list, init=False)
+
+    def __post_init__(self):
+        if type(self.max_records) is not int or self.max_records < 0:
+            raise ValueError("max_records must be a nonnegative integer")
+
+    def _record(
+        self,
+        op,
+        shapes,
+        identity,
+        *,
+        status,
+        source,
+        runner,
+        tactic,
+        reasons=(),
+        requested_policy=None,
+        stored_policy=None,
+    ):
+        if status == "hit":
+            self.hits += 1
+        elif status == "skipped":
+            self.skipped += 1
+        else:
+            self.misses += 1
+        if len(self.records) >= self.max_records:
+            self.dropped_records += 1
+            return
+        self.records.append(
+            dict(
+                op=op,
+                input_shapes=shapes,
+                cache_identity=identity,
+                status=status,
+                source=source,
+                runner=runner,
+                selected_tactic=repr(tactic)[:256],
+                requested_policy=requested_policy,
+                stored_policy=stored_policy,
+                reasons=tuple(reasons),
+            )
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -95,6 +208,10 @@ class MeasurementPolicy:
         cold_l2: Force cold-/hot-L2 profiling; ``None`` (default)
             inherits each op's ``TuningConfig.use_cold_l2_cache``.
             Orthogonal to ``execution_mode``.
+        graph_timing: Hot-L2 graph measurement objective: ``"amortized"``
+            averages a repeated replay window; ``"individual"`` takes the
+            median of instrumented per-call intervals. ``None`` inherits the
+            op's setting. Cold-L2 profiling retains its own timing path.
     """
 
     execution_mode: str = "auto"
@@ -105,8 +222,20 @@ class MeasurementPolicy:
     # implementations; explicit values are identity-bearing (manifest) so
     # diagnostic runs never overwrite default entries.
     _timer: str = "auto"
+    graph_timing: Optional[str] = None
 
     def __post_init__(self):
+        if self.graph_timing not in (None, "amortized", "individual"):
+            raise ValueError(
+                "MeasurementPolicy.graph_timing must be None, 'amortized', "
+                f"or 'individual', got {self.graph_timing!r}"
+            )
+        if self.graph_timing is not None and (
+            self.execution_mode == "eager" or self._timer == "cupti"
+        ):
+            raise ValueError(
+                "MeasurementPolicy.graph_timing cannot override eager or CUPTI timing"
+            )
         if self.execution_mode not in ("auto", "cuda_graph", "eager"):
             raise ValueError(
                 f"MeasurementPolicy.execution_mode must be 'cuda_graph', "
@@ -154,6 +283,8 @@ class MeasurementPolicy:
             fields["measure_cold_l2"] = str(self.cold_l2)
         if self._timer != "auto":
             fields["measure_timer"] = self._timer
+        if self.graph_timing is not None:
+            fields["measure_graph_timing"] = self.graph_timing
         return fields
 
 
@@ -252,6 +383,40 @@ def _atomic_write_json(path: pathlib.Path, obj: Any) -> None:
         raise
 
 
+class ManagedCacheEntry(NamedTuple):
+    runner: str
+    tactic: Any
+    profiling_policy: Optional[tuple] = None
+
+    @classmethod
+    def from_json(cls, entry):
+        policy = entry.get("profiling_policy")
+        return cls(
+            entry["runner"],
+            entry["tactic"],
+            tuple(policy) if isinstance(policy, list) else None,
+        )
+
+
+class _ManagedCacheRecord(NamedTuple):
+    runner: str
+    tactic: Any
+    profiling_policy: Optional[tuple]
+    candidate_keys: Optional[tuple[str, ...]]
+
+    @property
+    def entry(self) -> ManagedCacheEntry:
+        return ManagedCacheEntry(self.runner, self.tactic, self.profiling_policy)
+
+    @classmethod
+    def from_json(cls, entry):
+        candidates = entry.get("candidate_keys")
+        return cls(
+            *ManagedCacheEntry.from_json(entry),
+            tuple(candidates) if isinstance(candidates, list) else None,
+        )
+
+
 class ManagedAutotuneCache:
     """Per-entry, environment-hashed persistence for autotune winners.
 
@@ -278,12 +443,50 @@ class ManagedAutotuneCache:
         # Positive/negative lookup memos: at most one filesystem probe per
         # key per process.  A concurrent process's publish becomes visible
         # on the next attach.
-        self._hits: Dict[str, Tuple[str, Any]] = {}
+        self._hits: Dict[str, _ManagedCacheRecord] = {}
         self._missing: Set[str] = set()
 
     def _entry_path(self, file_key: str) -> pathlib.Path:
         op_hash = hashlib.sha256(file_key.encode()).hexdigest()[:24]
         return self.entries_dir / f"{op_hash}.json"
+
+    def _lock_path(self, file_key: str) -> pathlib.Path:
+        return self.env_dir / "locks" / f"{self._entry_path(file_key).stem}.lock"
+
+    @contextlib.contextmanager
+    def _writer_lock(self, file_key: str):
+        """Hold *file_key*'s writer lock for one file operation.
+
+        Publish and a conditional discard of one entry take turns, so the
+        discard's check and removal see the same record. Without ``fcntl``,
+        on a filesystem without ``flock``, or after waiting
+        ``_LOCK_TIMEOUT_S`` for a stuck holder, the writer proceeds unlocked.
+        """
+        fd = None
+        owner_pid = os.getpid()
+        try:
+            if fcntl is not None:
+                try:
+                    path = self._lock_path(file_key)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with _fd_registry_lock:
+                        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+                        _held_lock_fds.add(fd)
+                    _lock_exclusive(fd)
+                except OSError as e:
+                    if str(self.env_dir) not in _unlocked_env_dirs:
+                        _unlocked_env_dirs.add(str(self.env_dir))
+                        logger.warning(
+                            f"[Autotuner]: Managed cache writers under "
+                            f"{self.env_dir} proceed without a lock: {e}"
+                        )
+            yield
+        finally:
+            if fd is not None and owner_pid == os.getpid():
+                with _fd_registry_lock:
+                    _held_lock_fds.discard(fd)
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
 
     def _ensure_dirs(self) -> None:
         self.entries_dir.mkdir(parents=True, exist_ok=True)
@@ -292,12 +495,16 @@ class ManagedAutotuneCache:
         if not manifest_path.exists():
             _atomic_write_json(manifest_path, self.manifest)
 
-    def lookup(self, file_key: str) -> Optional[Tuple[str, Any]]:
-        """Return ``(runner_class_name, json_tactic)`` for *file_key*, or None.
+    def lookup(self, file_key: str) -> Optional[ManagedCacheEntry]:
+        """Return the winner and optional profiling provenance, or None.
 
         Any failure (missing file, malformed JSON, embedded-key mismatch)
         is a cache miss.
         """
+        record = self._lookup_record(file_key)
+        return record.entry if record is not None else None
+
+    def _lookup_record(self, file_key: str) -> Optional[_ManagedCacheRecord]:
         hit = self._hits.get(file_key)
         if hit is not None:
             return hit
@@ -305,13 +512,7 @@ class ManagedAutotuneCache:
             return None
         path = self._entry_path(file_key)
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                entry = json.load(f)
-            # Guard against hash collisions and foreign/corrupt files: the
-            # entry must embed the exact canonical key it was stored under.
-            if entry["key"] != file_key:
-                raise ValueError(f"embedded key mismatch (found {entry['key']!r})")
-            hit = (entry["runner"], entry["tactic"])
+            hit = self._read_record(path, file_key)
             self._hits[file_key] = hit
             return hit
         except FileNotFoundError:
@@ -325,18 +526,88 @@ class ManagedAutotuneCache:
             self._missing.add(file_key)
             return None
 
+    @staticmethod
+    def _read_record(path: pathlib.Path, file_key: str) -> _ManagedCacheRecord:
+        with open(path, "r", encoding="utf-8") as f:
+            entry = json.load(f)
+        # Guard against hash collisions and foreign/corrupt files: the
+        # entry must embed the exact canonical key it was stored under.
+        if entry["key"] != file_key:
+            raise ValueError(f"embedded key mismatch (found {entry['key']!r})")
+        return _ManagedCacheRecord.from_json(entry)
+
+    def _keeps(
+        self,
+        path: pathlib.Path,
+        file_key: str,
+        keep: Callable[[_ManagedCacheRecord], bool],
+    ) -> bool:
+        """Whether the record at *path* stays: *keep* accepts it, or it
+        exists but cannot be read or checked."""
+        try:
+            record = self._read_record(path, file_key)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        except Exception:
+            return False  # malformed, like a lookup miss
+        try:
+            return bool(keep(record))
+        except Exception as e:
+            logger.warning(
+                f"[Autotuner]: Keeping managed cache entry {file_key}: "
+                f"its retirement check failed: {e}"
+            )
+            return True
+
+    def discard(
+        self,
+        file_key: str,
+        keep: Optional[Callable[[_ManagedCacheRecord], bool]] = None,
+    ) -> None:
+        """Forget an entry before collective re-profiling (best-effort).
+
+        With *keep*, the record on disk decides, not the lookup memos: a
+        record that *keep* accepts, or that cannot be read or checked, stays.
+        The check and the removal run under the entry's writer lock, which
+        publish also takes, so no publish lands between them. Without *keep*
+        the removal is a single unlink and takes no lock.
+        """
+        self._hits.pop(file_key, None)
+        self._missing.add(file_key)
+        path = self._entry_path(file_key)
+        try:
+            if keep is None:
+                path.unlink(missing_ok=True)
+                return
+            if not os.path.exists(path):
+                return
+            with self._writer_lock(file_key):
+                if not self._keeps(path, file_key, keep):
+                    path.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning(
+                f"[Autotuner]: Failed to remove managed cache entry {file_key}: {e}"
+            )
+
     def publish(
         self,
         file_key: str,
         runner_name: str,
         json_tactic: Any,
         key_fields: Any = None,
+        profiling_policy: Optional[tuple] = None,
+        candidate_keys: Optional[tuple[str, ...]] = None,
     ) -> None:
         """Atomically persist the tuned winner for *file_key* (best-effort).
 
         *key_fields* is the structural form of the same key; when supplied and
         encodable it is stored alongside, enabling preload().  Optional so that
         callers that predate preloading keep working unchanged.
+        *profiling_policy* records effective per-entry measurement provenance;
+        absent provenance permits replay but not reuse during tuning.
+        *candidate_keys* records the runners compared in a multi-runner tune.
         """
         try:
             self._ensure_dirs()
@@ -345,6 +616,10 @@ class ManagedAutotuneCache:
                 "runner": runner_name,
                 "tactic": json_tactic,
             }
+            if profiling_policy is not None:
+                entry["profiling_policy"] = list(profiling_policy)
+            if candidate_keys is not None:
+                entry["candidate_keys"] = list(candidate_keys)
             # Structural, round-trippable form of the same key so the store can
             # be preloaded into memory (see preload()).  Additive: readers that
             # predate this field ignore it, and an entry without it is simply
@@ -353,8 +628,11 @@ class ManagedAutotuneCache:
                 encoded = _encode_key_fields(key_fields)
                 if encoded is not None:
                     entry["key_fields"] = encoded
-            _atomic_write_json(self._entry_path(file_key), entry)
-            self._hits[file_key] = (runner_name, json_tactic)
+            with self._writer_lock(file_key):
+                _atomic_write_json(self._entry_path(file_key), entry)
+            self._hits[file_key] = _ManagedCacheRecord(
+                runner_name, json_tactic, profiling_policy, candidate_keys
+            )
             self._missing.discard(file_key)
         except Exception as e:
             logger.warning(
@@ -366,8 +644,8 @@ class ManagedAutotuneCache:
     def preload(self) -> Tuple[list, int, int]:
         """Read every entry once, returning what can be served from memory.
 
-        Returns ``(triples, n_total, n_skipped)`` where each triple is
-        ``(key_fields_tuple, runner_name, json_tactic)``.  Entries written
+        Returns ``(entries, n_total, n_skipped)`` where each item is
+        ``(key_fields_tuple, ManagedCacheEntry)``.  Entries written
         before the ``key_fields`` field existed, or whose extras have no
         round-trippable encoding, are counted in *n_skipped* and left to the
         normal lazy path -- preloading is an optimisation, never a
@@ -377,12 +655,16 @@ class ManagedAutotuneCache:
         fewer preloaded entries, never an exception: the cache must not be able
         to break correctness.
         """
-        triples: list = []
+        entries, total, skipped = self._preload_records()
+        return [(fields, record.entry) for fields, record in entries], total, skipped
+
+    def _preload_records(self) -> Tuple[list, int, int]:
+        entries: list = []
         total = skipped = 0
         try:
             paths = sorted(self.entries_dir.glob("*.json"))
         except Exception:
-            return triples, 0, 0
+            return entries, 0, 0
         for path in paths:
             total += 1
             try:
@@ -410,13 +692,14 @@ class ManagedAutotuneCache:
                 if path.stem != expect:
                     skipped += 1
                     continue
-                triples.append((fields, entry["runner"], entry["tactic"]))
+                hit = _ManagedCacheRecord.from_json(entry)
+                entries.append((fields, hit))
                 # Warm the string-keyed memo too, so a lookup that does build a
                 # file_key (cold-miss path, load_from_file) also avoids the read.
-                self._hits[entry["key"]] = (entry["runner"], entry["tactic"])
+                self._hits[entry["key"]] = hit
             except Exception:
                 skipped += 1
-        return triples, total, skipped
+        return entries, total, skipped
 
     def clear_memo(self) -> None:
         """Forget memoized lookups (e.g. after AutoTuner.clear_cache)."""
@@ -430,16 +713,14 @@ class ManagedAutotuneCache:
         )
 
 
-def _resolve_managed_store(tuner, cache_root, manifest: Dict[str, str]):
-    """Return the managed store for ``(cache_root, manifest)`` and set it as
-    the process ambient (last-wins).
+def _resolve_managed_store(
+    tuner, cache_root, manifest: Dict[str, str], *, attach_ambient: bool = True
+):
+    """Resolve and hydrate an identity, optionally attaching it for bare serving.
 
-    A persistent autotune_v2 context always attaches its store as the ambient
-    the moment it opens, so bare, context-free serving after the context
-    exits resolves to it.  autotune_v2 does not nest, so there is no scoped
-    variant to preserve an outer ambient for; sequential contexts are simply
-    last-wins.  The store object (and its memos) is reused across identity
-    switches via the registry.
+    Context scopes never change the ambient pointer. Swapping and restoring
+    it would overwrite another thread's intervening process attachment.
+    Both scopes reuse the same store registry and persistence format.
     """
     resolved = (
         pathlib.Path(cache_root) if cache_root is not None else get_default_cache_root()
@@ -454,7 +735,7 @@ def _resolve_managed_store(tuner, cache_root, manifest: Dict[str, str]):
         if store is None:
             store = ManagedAutotuneCache(manifest=manifest, root=resolved)
             tuner._managed_stores[reg_key] = store
-        if store is not tuner._managed_cache:
+        if attach_ambient and store is not tuner._managed_cache:
             if tuner._managed_cache is not None:
                 logger.info(
                     f"[Autotuner]: Re-attaching managed autotune cache at "
@@ -462,6 +743,9 @@ def _resolve_managed_store(tuner, cache_root, manifest: Dict[str, str]):
                     f"env {tuner._managed_cache.env_hash})."
                 )
             tuner._managed_cache = store
+            from .autotuner.protocol import _advance_execution_generation
+
+            _advance_execution_generation()
             # Deliberately NOT clearing _managed_decoded: it is keyed by
             # (root, env_hash, file_key), so entries decoded under other
             # identities coexist safely and are never served cross-identity.
@@ -475,6 +759,44 @@ def _resolve_managed_store(tuner, cache_root, manifest: Dict[str, str]):
             )
         _hydrate_from_store(tuner, store)
         return store
+
+
+def _warn_other_environments(store) -> None:
+    """Say why an empty store re-tunes when the root holds other environments.
+
+    After an upgrade the new environment hash starts empty while the old
+    directory keeps its entries; without this, the minutes of re-tuning on
+    the next start have no visible cause.
+    """
+    others = []
+    for env_dir in (store.root / _SCHEMA).glob("*/"):
+        if env_dir.name == store.env_hash:
+            continue
+        try:
+            with open(env_dir / "manifest.json", encoding="utf-8") as f:
+                manifest = json.load(f)
+            entries = sum(1 for _ in (env_dir / "entries").glob("*.json"))
+            mtime = (env_dir / "entries").stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if entries and isinstance(manifest, dict):
+            others.append((mtime, entries, manifest))
+    if not others:
+        return
+    _, _, latest = max(others, key=lambda o: o[0])
+    diff = ", ".join(
+        f"{k}: {latest.get(k)} -> {v}"
+        for k, v in sorted(store.manifest.items())
+        if latest.get(k) != v
+    )
+    logger.warning(
+        f"[Autotuner]: Managed autotune cache {store.root} has no entries for "
+        f"this environment; {sum(o[1] for o in others)} entries from "
+        f"{len(others)} other environment(s) are not reused (most recent "
+        f"differs in {diff or 'measurement policy'}). Operations are tuned "
+        f"again on first use; stale environment directories under "
+        f"{store.root / _SCHEMA} can be deleted."
+    )
 
 
 def _hydrate_from_store(tuner, store) -> None:
@@ -493,20 +815,37 @@ def _hydrate_from_store(tuner, store) -> None:
         return
     try:
         from .autotuner.autotuner import _json_to_tactic
+        from .autotuner.protocol import _PROTOCOL_KEY, _protocol_cache_key
 
-        triples, total, skipped = store.preload()
-        for key_fields, runner_name, json_tactic in triples:
+        entries, total, skipped = store._preload_records()
+        for key_fields, entry in entries:
+            if key_fields[:1] == (_PROTOCOL_KEY,):
+                try:
+                    _, namespace, key = key_fields
+                    _protocol_cache_key(namespace, key)
+                    if entry.runner != namespace:
+                        raise ValueError("protocol identifier mismatch")
+                except (ValueError, TypeError) as exc:
+                    logger.warning(f"[Autotuner]: Ignoring protocol entry: {exc}")
+                    continue
+                records = tuner._protocol_record_partitions.setdefault(
+                    marker, {}
+                ).setdefault(namespace, {})
+                records.setdefault(key, entry.tactic)
+                continue
             memo_key = (*marker, key_fields)
             tuner._managed_decoded.setdefault(
-                memo_key, (runner_name, _json_to_tactic(json_tactic))
+                memo_key, entry._replace(tactic=_json_to_tactic(entry.tactic))
             )
         tuner._preloaded_stores.add(marker)
         if total:
             logger.info(
-                f"[Autotuner]: Preloaded {len(triples)}/{total} managed cache "
+                f"[Autotuner]: Preloaded {len(entries)}/{total} managed cache "
                 f"entries into memory"
                 + (f" ({skipped} not preloadable, served lazily)" if skipped else "")
             )
+        else:
+            _warn_other_environments(store)
     except Exception as e:  # never let a cache optimisation break serving
         logger.warning(
             f"[Autotuner]: Managed cache preload skipped ({e}); entries will "
@@ -529,17 +868,33 @@ def autotune_v2_reload() -> None:
     Only meaningful when tuning published to a store: winners that were
     never published (e.g. ``persistent_cache=False`` segments) fall back to
     heuristics after the reload.
+
+    Call outside context-scoped caches. Reload clears all in-process
+    partitions and eagerly hydrates the ambient store; scoped stores hydrate
+    when next selected. Reload inside a context scope raises ``RuntimeError``.
     """
     from .autotuner import AutoTuner
+    from .autotuner.protocol import _advance_execution_generation
 
     tuner = AutoTuner.get()
+    if tuner._v2_local.active and tuner._v2_local.cache_scope == "context":
+        raise RuntimeError("reload inside a context-scoped cache is not supported")
     with tuner._lock:
         tuner.profiling_cache.clear()
+        tuner._ranked_tactics_cache.clear()
+        tuner._ranked_tactics_partitions.clear()
         tuner._winner_partitions.clear()
+        tuner._protocol_record_partitions.clear()
+        tuner._protocol_cache_generation += 1
+        tuner._profiling_cache_policies.clear()
+        tuner._profiling_cache_selections.clear()
+        tuner._profiling_cache_candidates.clear()
         tuner._managed_decoded.clear()
         # Drop the hydration markers so every store re-hydrates on its next
         # attach instead of silently degrading to lazy per-key disk reads.
         tuner._preloaded_stores.clear()
+        for registered_store in tuner._managed_stores.values():
+            registered_store.clear_memo()
         store = tuner._managed_cache
         if store is not None:
             store.clear_memo()
@@ -548,6 +903,7 @@ def autotune_v2_reload() -> None:
             # store's final published state is wanted -- serving afterwards
             # is warm from memory rather than paying a disk read per key.
             _hydrate_from_store(tuner, store)
+        _advance_execution_generation()
     logger.info(
         "[Autotuner]: autotune_v2_reload(): in-memory winners dropped; "
         "lookups now serve the managed store's current state."
@@ -561,6 +917,9 @@ def autotune_v2(
     cache_root: Union[str, os.PathLike, None] = None,
     measurement_policy: Optional[MeasurementPolicy] = None,
     *,
+    cache_scope: str = "process",
+    replay_report: Optional[ReplayCoverage] = None,
+    strict_replay: bool = False,
     tuning_buckets: Optional[Tuple[int, ...]] = None,
     round_up: Optional[bool] = None,
     skip_ops: Optional[Union[str, Set[str]]] = None,
@@ -596,7 +955,7 @@ def autotune_v2(
     serves only what is already in the in-memory winner cache (e.g. tuned
     in-memory earlier this process).
 
-    **Attach semantics**: ``persistent_cache=True`` attaches the managed
+    **Attach semantics**: by default, ``persistent_cache=True`` attaches the managed
     store for the remainder of the process (like v1's ``load_configs``),
     so inference *after* the context exits keeps reusing on-disk entries.
     Publishing only happens while tuning inside a context.  See the module
@@ -617,6 +976,26 @@ def autotune_v2(
             choice of root can mix incompatible entries).  Defaults to
             ``FLASHINFER_CACHE_DIR/autotune``, overridable with the
             ``FLASHINFER_AUTOTUNE_CACHE_DIR`` environment variable.
+        cache_scope: ``"process"`` (default) attaches the store for bare
+            serving after exit. ``"context"`` selects it only inside the
+            context, without changing the ambient store. An identified
+            context (a managed store or nonempty measurement policy) ignores
+            legacy-loaded and bundled configs. With persistence disabled and
+            no policy, legacy memory/file behavior is unchanged. Use the same
+            identity for tuning and capture-time lookup; graph replay itself
+            runs no Python lookup. Nested v2 contexts and scoped reload are
+            unsupported. Concurrent tuning/serving and distributed scoped
+            stores require separate qualification.
+        replay_report: Optional bounded report for ``mode="replay"``. Records
+            hits, fallback misses and explicit ``skip_ops`` exclusions, with
+            selected runner/tactic and cache source. Backend-internal fallback
+            is not observable here. Profiling is forbidden while reporting.
+        strict_replay: Require a policy-compatible cached winner for every
+            non-skipped operation. Only supported for identified context scopes
+            in single-rank replay, before or during capture-time lookup. Run
+            all planned profiles through replay before capturing. A miss raises
+            without profiling or publishing replacement winners. Creates a report
+            if none was supplied; the context yields that report. Defaults to False.
         tuning_buckets: Forwarded to :func:`flashinfer.autotune`.
         round_up: Forwarded to :func:`flashinfer.autotune`.  Context-
             scoped: post-context lookups use each op's default bucket
@@ -642,7 +1021,12 @@ def autotune_v2(
             pass
         model(inputs)  # reuses tuned winners, no context needed
     """
-    from .autotuner import AutoTuner, _collect_metadata, autotune
+    from .autotuner import (
+        AutoTuner,
+        _collect_metadata,
+        autotune,
+        get_autotune_process_group,
+    )
 
     if mode not in ("tune", "replay"):
         raise ValueError(
@@ -657,9 +1041,38 @@ def autotune_v2(
             f"{type(persistent_cache).__name__!r}; to place the store, pass "
             f"cache_root=<directory> instead."
         )
+    if cache_scope not in ("process", "context"):
+        raise ValueError("cache_scope must be 'process' or 'context'")
+    if not isinstance(strict_replay, bool):
+        raise TypeError("strict_replay must be a bool")
+    if replay_report is not None and not isinstance(replay_report, ReplayCoverage):
+        raise TypeError("replay_report must be ReplayCoverage or None")
+    if mode != "replay" and (strict_replay or replay_report is not None):
+        raise ValueError("replay diagnostics require mode='replay'")
+    if strict_replay:
+        import torch.distributed as dist
+
+        if cache_scope != "context" or not (
+            persistent_cache
+            or (measurement_policy and measurement_policy.manifest_fields())
+        ):
+            raise ValueError(
+                "strict_replay requires an identified context-scoped cache"
+            )
+        if get_autotune_process_group() is not None or (
+            dist.is_initialized() and dist.get_world_size() > 1
+        ):
+            raise RuntimeError(
+                "strict_replay requires single-rank execution; use replay_report "
+                "and coordinate distributed coverage validation before capture"
+            )
+        if replay_report is None:
+            replay_report = ReplayCoverage()
     enable_tuning = mode == "tune"
 
     tuner = AutoTuner.get()
+    if replay_report is not None and tuner.is_tuning_mode:
+        raise RuntimeError("replay diagnostics cannot run while tuning is enabled")
     # autotune_v2 does not nest: a v2-inside-v2 context would have ambiguous
     # store/policy targeting (which store does the outer's later work publish
     # to?).  Fail fast instead of silently last-wins.  Nesting a plain v1
@@ -683,10 +1096,13 @@ def autotune_v2(
             if measurement_policy is not None:
                 # The policy is part of the environment identity.
                 manifest.update(measurement_policy.manifest_fields())
-            # A persistent context always attaches its store as the process
-            # ambient (last-wins), so bare serving after it exits resolves
-            # to it.
-            store = _resolve_managed_store(tuner, cache_root, manifest)
+            store = _resolve_managed_store(
+                tuner, cache_root, manifest, attach_ambient=cache_scope == "process"
+            )
+            if enable_tuning and not any(store.entries_dir.glob("*.json")):
+                from .autotuner.autotuner import _log_cold_cache_hint
+
+                _log_cold_cache_hint(str(store.root))
         else:
             # Disk forbidden for this context: lookups and publishes skip the
             # managed store even if one is attached as ambient (the ambient
@@ -702,9 +1118,15 @@ def autotune_v2(
         local.active = True
         local.store = store
         local.measure = measurement_policy
+        local.cache_scope = cache_scope
+        local.replay_report = replay_report
+        local.strict_replay = strict_replay
         try:
-            yield
+            yield replay_report
         finally:
             local.active = False
             local.store = None
             local.measure = None
+            local.cache_scope = "process"
+            local.replay_report = None
+            local.strict_replay = False

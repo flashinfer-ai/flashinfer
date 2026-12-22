@@ -13,28 +13,25 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from flashinfer.testing import is_compute_sanitizer_active
+
 pytestmark = pytest.mark.usefixtures("isolated_deep_gemm_cache")
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_PACKAGE_NAME = "flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe"
+_PACKAGE_NAME = "flashinfer.moe_ep.shims.sm90.push_style_megamoe"
 _SOURCE_TREE_PACKAGE_ROOT = (
-    _PROJECT_ROOT
-    / "flashinfer"
-    / "moe_ep"
-    / "kernel_src"
-    / "sm90"
-    / "push_style_megamoe"
+    _PROJECT_ROOT / "flashinfer" / "moe_ep" / "shims" / "sm90" / "push_style_megamoe"
 )
 
 
 def _package_text(*parts: str) -> str:
-    source_tree = _SOURCE_TREE_PACKAGE_ROOT.joinpath(*parts)
-    if source_tree.is_file():
-        return source_tree.read_text(encoding="utf-8")
-
-    resource = importlib_resources.files(_PACKAGE_NAME)
-    for part in parts:
-        resource = resource / part
+    if parts[0] == "src":
+        package = "flashinfer.moe_ep.kernels.flashinfer.push_style_megamoe"
+    else:
+        package = _PACKAGE_NAME
+    resource = importlib_resources.files(package)
+    for part in parts[1:]:
+        resource = resource.joinpath(part)
     return resource.read_text(encoding="utf-8")
 
 
@@ -122,25 +119,19 @@ def test_private_fp8_jit_checks_exact_caches_before_nvcc() -> None:
     assert "fp8_moe_fc1_fused_jit_cache_ready" in launcher
 
     compiler = _csrc_source("nv_internal/tensorrt_llm/deep_gemm/compiler.cuh")
-    upstream_start = compiler.index(
-        'std::string name = std::string(swapAB ? "gemm_swapAB_" : "gemm_")'
-    )
-    private_start = jit.index(
-        "std::string const name =", jit.index("grouped_kernel_cache_path")
-    )
-    upstream_key = compiler[upstream_start : compiler.index(";", upstream_start) + 1]
-    private_key = jit[private_start : jit.index(";", private_start) + 1]
-
-    def normalize_key(source: str) -> str:
-        return (
-            "".join(source.split())
-            .replace("const", "")
-            .replace("swap_ab", "swapAB")
-            .replace("gemm_type_to_string(gemm_type)", '"GroupedWithOffset"')
-            .replace('+"_"+"GroupedWithOffset"', '+"_GroupedWithOffset"')
-        )
-
-    assert normalize_key(private_key) == normalize_key(upstream_key)
+    # The probe and Compiler::build get the cache name from one helper, so the
+    # probe cannot fall behind when the name changes (e.g. its version token).
+    helper_start = compiler.index("inline std::string kernel_cache_name(")
+    helper = compiler[helper_start : compiler.index("\n}", helper_start)]
+    assert "kKernelCacheVersion" in helper
+    build = compiler[compiler.index("Runtime* build(") :]
+    assert "std::string name = kernel_cache_name(" in build
+    assert '"gemm_' not in build
+    private_start = jit.index("grouped_kernel_cache_path")
+    private_key = jit[private_start : jit.index("getCacheDir()", private_start)]
+    assert "deep_gemm::jit::kernel_cache_name(" in private_key
+    assert "deep_gemm::GemmType::GroupedWithOffset, swap_ab)" in private_key
+    assert '"gemm_' not in private_key
 
     _assert_in_order(
         runner,
@@ -364,7 +355,7 @@ requires_sm90 = pytest.mark.skipif(
 
 
 def _create_runner():
-    from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe.shim.gemm import (
+    from flashinfer.moe_ep.shims.sm90.push_style_megamoe.gemm import (
         create_sm90_push_fp8_moe_gemm_runner,
     )
 
@@ -637,6 +628,11 @@ def _assert_device_trap(result: subprocess.CompletedProcess[str], marker: str) -
         assert bad_marker not in combined, combined[-1500:]
 
 
+@pytest.mark.skipif(
+    is_compute_sanitizer_active(),
+    reason="the test makes a kernel execute its `trap;` guard on purpose, "
+    "which compute-sanitizer reports as errors",
+)
 @requires_sm90
 @pytest.mark.parametrize(
     "fused,offset_values,marker",
@@ -665,7 +661,7 @@ def test_moe_gemm_invalid_offsets_trap(
     )
     code = f"""
 import torch
-from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe.shim.gemm import create_sm90_push_fp8_moe_gemm_runner
+from flashinfer.moe_ep.shims.sm90.push_style_megamoe.gemm import create_sm90_push_fp8_moe_gemm_runner
 device = torch.device("cuda", 0)
 groups, m, h, i = 2, 64, 256, 256
 runner = create_sm90_push_fp8_moe_gemm_runner()
@@ -691,6 +687,11 @@ print("UNEXPECTED-SURVIVAL")
     _assert_device_trap(result, marker)
 
 
+@pytest.mark.skipif(
+    is_compute_sanitizer_active(),
+    reason="the test makes a kernel execute its `trap;` guard on purpose, "
+    "which compute-sanitizer reports as errors",
+)
 @requires_sm90
 @pytest.mark.parametrize("fused", [False, True])
 def test_moe_gemm_offsets_exceed_input_capacity_trap(fused: bool) -> None:
@@ -721,7 +722,7 @@ runner.moe_gemm(d, a, b, offsets, 2 * i, h, sfa, sfb, False)
 """
     code = f"""
 import torch
-from flashinfer.moe_ep.kernel_src.sm90.push_style_megamoe.shim.gemm import create_sm90_push_fp8_moe_gemm_runner
+from flashinfer.moe_ep.shims.sm90.push_style_megamoe.gemm import create_sm90_push_fp8_moe_gemm_runner
 device = torch.device("cuda", 0)
 groups, m, h, i = 2, 64, 256, 256
 runner = create_sm90_push_fp8_moe_gemm_runner()

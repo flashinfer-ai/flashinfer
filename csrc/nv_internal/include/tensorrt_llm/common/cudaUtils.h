@@ -41,13 +41,17 @@
 #include <sys/sysinfo.h>
 #endif  // not WIN32
 #include <vector>
+
+#include "flashinfer/trtllm/common/config.h"
 #ifdef _WIN32  // Windows
 #include <windows.h>
 #undef ERROR  // A Windows header file defines ERROR as 0, but it's used in our logger.h enum.
               // Logging breaks without this undef.
 #endif        // WIN32
 
-namespace tensorrt_llm::common {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace common {
 
 // workspace for cublas gemm : 32MB
 #define CUBLAS_WORKSPACE_SIZE 33554432
@@ -138,12 +142,11 @@ void checkEx(T ptr, std::initializer_list<T> const& validReturns, char const* co
 inline std::optional<bool> isCudaLaunchBlocking() {
   thread_local bool firstCall = true;
   thread_local std::optional<bool> result = std::nullopt;
-  if (!firstCall) {
+  if (firstCall) {
+    // Unset leaves result disengaged so doCheckError keeps its debug-build default.
     char const* env = std::getenv("CUDA_LAUNCH_BLOCKING");
-    if (env != nullptr && std::string(env) == "1") {
-      result = true;
-    } else {
-      result = false;
+    if (env != nullptr) {
+      result = std::string(env) == "1";
     }
     firstCall = false;
   }
@@ -1218,7 +1221,9 @@ DEFINE_MEMBER_CHECKER(deq)
 DEFINE_MEMBER_CHECKER(qua)
 DEFINE_MEMBER_CHECKER(high_preciecion_normed_output)
 
-}  // namespace tensorrt_llm::common
+}  // namespace common
+
+TRTLLM_NAMESPACE_END
 
 /*
  * Macros compliant with TensorRT coding conventions

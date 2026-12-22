@@ -46,9 +46,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import cutlass
 import cutlass.cute as cute
+
 import cuda.bindings.driver as cuda
 import torch
 
+from flashinfer.jit.cute_dsl_core import _compile_in_process
 from flashinfer.utils import get_compute_capability
 from flashinfer.cute_dsl.utils import (
     get_cutlass_dtype,
@@ -222,6 +224,12 @@ def _get_compiled_finalize_kernel(
     enable_pdl: bool = True,
     use_a_per_token_scale: bool = False,
     use_fused_finalize: bool = True,
+    # Blackwell store-warp epilogue
+    num_c_stage: int = 1,
+    num_store_warps: int = 0,
+    swizzle_size: int = 1,
+    use_l2_hints: bool = False,
+    unit_token_scales: bool = False,
 ):
     """Get or compile the grouped GEMM with finalize fusion kernel.
 
@@ -254,31 +262,35 @@ def _get_compiled_finalize_kernel(
         sf_dtype,
         out_dtype,
         final_scale_dtype,
+        # The persistent grid size is a compile-time constant.
+        max_active_clusters,
         enable_pdl,
         use_a_per_token_scale,
         use_fused_finalize,
+        num_c_stage,
+        num_store_warps,
+        swizzle_size,
+        use_l2_hints,
+        # Constant router scale 1.0 (default False builds the unchanged kernel).
+        bool(unit_token_scales),
     )
 
     if cache_key not in _finalize_kernel_cache:
         if is_rubin:
+            if (num_c_stage, num_store_warps, swizzle_size) != (1, 0, 1) or (
+                use_l2_hints
+            ):
+                raise NotImplementedError(
+                    "num_c_stage / num_store_warps / swizzle_size / use_l2_hints "
+                    "are only supported by the Blackwell finalize grouped GEMM "
+                    "kernel."
+                )
             if use_a_per_token_scale:
                 raise NotImplementedError(
                     "use_a_per_token_scale (per-token activation scale) is "
                     "not supported by the Rubin (SM107) finalize grouped "
                     "GEMM kernel yet: its wrapper has no "
                     "a_per_token_scale_ptr parameter."
-                )
-            if not use_fused_finalize:
-                # The Rubin kernel takes no use_fused_finalize parameter: it
-                # always does the atomic scatter-add into token rows.  The
-                # caller allocates `out` with torch.empty (not torch.zeros)
-                # and shape (seq_len * topk, n) in the unfused case, so
-                # silently ignoring this would accumulate into uninitialized
-                # memory at the wrong shape.
-                raise NotImplementedError(
-                    "use_fused_finalize=False is not supported by the Rubin "
-                    "(SM107) finalize grouped GEMM kernel: it always performs "
-                    "the fused atomic scatter-add."
                 )
             if final_scale_dtype is not cutlass.Float32:
                 # The Rubin kernel hardcodes self.final_scale_dtype =
@@ -296,6 +308,7 @@ def _get_compiled_finalize_kernel(
                 raster_along_m=raster_along_m,
                 topK=topk,
                 enable_pdl=enable_pdl,
+                use_fused_finalize=use_fused_finalize,
             )
             wrapper_fn = gemm_rubin.wrapper  # type: ignore[attr-defined]
         else:
@@ -307,6 +320,11 @@ def _get_compiled_finalize_kernel(
                 enable_pdl=enable_pdl,
                 use_a_per_token_scale=use_a_per_token_scale,
                 use_fused_finalize=use_fused_finalize,
+                num_c_stage=num_c_stage,
+                num_store_warps=num_store_warps,
+                swizzle_size=swizzle_size,
+                use_l2_hints=use_l2_hints,
+                unit_token_scales=unit_token_scales,
             )
             wrapper_fn = gemm_bw.wrapper
 
@@ -322,7 +340,8 @@ def _get_compiled_finalize_kernel(
         #  token_final_scales_ptr, [a_per_token_scale_ptr],
         #  m, n, k, l, num_tokens, top_k,
         #  tile_size, scaling_vector_size, max_active_clusters, stream)
-        compiled_gemm = cute.compile(
+        compile_fn = functools.partial(
+            cute.compile,
             wrapper_fn,
             a_ptr,
             b_ptr,
@@ -346,9 +365,13 @@ def _get_compiled_finalize_kernel(
             scaling_vector_size=sf_vec_size,
             max_active_clusters=max_active_clusters,
             stream=stream,
+            **({} if is_rubin else {"options": "--enable-tvm-ffi"}),
+            # Rubin strides must be runtime Int64s, not Python constexprs.
+            **({"c_stride_row": cutlass.Int64(0)} if is_rubin else {}),
         )
 
-        _finalize_kernel_cache[cache_key] = compiled_gemm
+        # CuTe compiler options are shared across kernels in this process.
+        _finalize_kernel_cache[cache_key] = _compile_in_process(compile_fn)
 
     return _finalize_kernel_cache[cache_key]
 
@@ -376,11 +399,18 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     cluster_shape_mn: Tuple[int, int] = (2, 1),
     raster_along_m: bool = False,
     sm_count: Optional[int] = None,
+    domain_id: int = -1,
     # Rubin-specific parameters (optional; when set, use SM107 kernel)
     mma_tiler: Optional[Tuple[int, int, int]] = None,
     mma_inst_shape: Optional[Tuple[int, int, int]] = None,
     enable_pdl: bool = True,
     use_fused_finalize: bool = True,
+    num_c_stage: int = 1,
+    num_store_warps: int = 0,
+    swizzle_size: int = 1,
+    use_l2_hints: bool = False,
+    unit_token_scales: bool = False,
+    _main_stream: Optional[torch.cuda.Stream] = None,
 ) -> torch.Tensor:
     """Blockscaled contiguous grouped GEMM for MoE GEMM2 workloads.
 
@@ -402,7 +432,8 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         token_final_scales: Router scaling factors, shape (seq_len, topk), float32/bf16/fp16
         out: Optional output tensor. Shape is ``(seq_len, n)`` in fused mode
              and ``(seq_len * topk, n)`` in deterministic mode. In fused mode,
-             a provided buffer must already be zero-initialized.
+             a provided buffer must already be zero-initialized. Caller-provided
+             buffers must be contiguous and on the same device as A.
         a_per_token_scale: Optional per-row operand-A scale, shape (permuted_m,).
              Used when GEMM1 output is quantized by a standalone per-token
              W4A4 quantizer instead of the fused GEMM1 epilogue.
@@ -415,8 +446,15 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         cluster_shape_mn: Cluster shape (ClusterM, ClusterN). Default: (2, 1)
         raster_along_m: If True, raster tiles along M dimension. Default: False
         sm_count: Number of SMs to use. Default: max available.
+        domain_id: Locality-domain index (0 or 1), or -1 for ordinary output.
+             Rubin localized execution writes this shard's hidden columns into
+             a caller-provided output with twice the shard's output width.
         use_fused_finalize: Use atomic fused finalize; otherwise write expanded
              rows for deterministic reduction. Default: True.
+        unit_token_scales: All router scales are 1 (pre-FC2 routing): the
+             kernel uses the constant 1.0 and never reads
+             ``token_final_scales`` (any float32 tensor of the right shape may
+             be passed). Blackwell only. Default: False.
 
     Returns:
         out: Output tensor with dtype out_dtype. The shape is ``(seq_len, n)``
@@ -500,6 +538,8 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     # Check compute capability
     major, minor = get_compute_capability(a.device)
     is_rubin = mma_tiler is not None and mma_inst_shape is not None
+    if is_rubin and unit_token_scales:
+        raise NotImplementedError("unit_token_scales is Blackwell (SM100/SM103) only")
     if major != 10:
         raise ValueError(
             f"Blockscaled contiguous grouped GEMM with finalize fusion requires SM10x family. "
@@ -573,8 +613,32 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
             f"mma_tiler_mn={mma_tiler_mn}, mma_tiler={mma_tiler}, mma_inst_shape={mma_inst_shape}, "
             f"cluster_shape_mn={cluster_shape_mn}, shape=({permuted_m}, {n}, {k}, {num_experts})"
         )
+    if use_l2_hints and not (
+        use_fused_finalize and out_dtype_cutlass == cutlass.BFloat16
+    ):
+        raise ValueError(
+            "use_l2_hints requires use_fused_finalize and a bfloat16 output, got "
+            f"use_fused_finalize={use_fused_finalize}, out_dtype={out_dtype}"
+        )
 
     output_rows = seq_len if use_fused_finalize else seq_len * topk
+
+    # Both domains write disjoint column ranges of one full-width output.
+    localized_half_gemm = domain_id >= 0
+    if localized_half_gemm:
+        if not is_rubin:
+            raise ValueError(
+                "locality-domain hidden-shard (domain_id >= 0) is Rubin (SM107) only"
+            )
+        if domain_id >= 2:
+            raise ValueError(f"domain_id must be 0 or 1, got {domain_id}")
+        if out is None:
+            raise ValueError(
+                "locality-domain hidden-shard requires a caller-provided full-width out. Both "
+                "dies write disjoint column halves of one shared buffer, which the "
+                "caller must also have zeroed before the fused atomic finalize."
+            )
+    expected_n = n * 2 if localized_half_gemm else n
 
     # Atomic fused finalize requires zero-initialized output.
     if out is None:
@@ -586,23 +650,39 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         )
     else:
         expected_out_dtype = cutlass_to_torch_dtype(out_dtype_cutlass)
-        if out.shape != (output_rows, n):
+        if out.shape != (output_rows, expected_n):
             raise ValueError(
-                f"out must have shape ({output_rows}, {n}), got {tuple(out.shape)}"
+                f"out must have shape ({output_rows}, {expected_n}), got {tuple(out.shape)}"
             )
         if out.dtype != expected_out_dtype:
             raise TypeError(
                 f"out must have dtype {expected_out_dtype}, got {out.dtype}"
             )
+        if out.device != a.device:
+            raise ValueError(f"out must be on {a.device}, got {out.device}")
+        if not out.is_contiguous():
+            raise ValueError("out must be contiguous")
 
     # Get SM count
+    total_sm = get_num_sm(a.device)
     if sm_count is None:
-        sm_count = get_num_sm(a.device)
+        sm_count = total_sm
 
     # Compute max active clusters (cached to avoid expensive HardwareInfo queries)
     max_active_clusters = get_max_active_clusters(
         cluster_shape_mn[0] * cluster_shape_mn[1]
     )
+    # Scale full-device occupancy to the green context's SM allocation.
+    if sm_count < total_sm:
+        max_active_clusters = max(1, max_active_clusters * sm_count // total_sm)
+
+    # Each domain writes its own columns with the full output row stride.
+    if localized_half_gemm:
+        c_stride_row_val = cutlass.Int64(n * 2)
+        c_data_ptr = out.data_ptr() + domain_id * n * out.element_size()
+    else:
+        c_stride_row_val = cutlass.Int64(0)
+        c_data_ptr = out.data_ptr()
 
     tile_size = mma_tiler[0] if is_rubin else mma_tiler_mn[0]
 
@@ -619,8 +699,10 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     b_sf_ptr = make_ptr(
         sf_dtype_cutlass, b_scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
     )
+    # c_data_ptr carries this die's column offset in locality-domain mode (== out.data_ptr()
+    # otherwise).
     c_ptr = make_ptr(
-        out_dtype_cutlass, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
+        out_dtype_cutlass, c_data_ptr, cute.AddressSpace.gmem, assumed_align=32
     )
 
     alpha_ptr = make_ptr(cutlass.Float32, alpha.data_ptr(), cute.AddressSpace.gmem)
@@ -654,7 +736,9 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         a_per_token_scale_ptr = None
 
     # Get CUDA stream
-    torch_stream = torch.cuda.current_stream()
+    torch_stream = (
+        _main_stream if _main_stream is not None else torch.cuda.current_stream()
+    )
     stream = cuda.CUstream(torch_stream.cuda_stream)
 
     compiled_gemm = _get_compiled_finalize_kernel(
@@ -693,6 +777,11 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         enable_pdl=enable_pdl,
         use_fused_finalize=use_fused_finalize,
         use_a_per_token_scale=use_a_per_token_scale,
+        num_c_stage=num_c_stage,
+        num_store_warps=num_store_warps,
+        swizzle_size=swizzle_size,
+        use_l2_hints=use_l2_hints,
+        unit_token_scales=unit_token_scales,
     )
 
     # Execute kernel with runtime parameters.
@@ -702,27 +791,55 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     # (a_ptr, b_ptr, a_sf_ptr, b_sf_ptr, c_ptr, alpha_ptr, tile_idx_ptr,
     #  mn_limit_ptr, permuted_idx_ptr, num_tiles_ptr, token_scales_ptr,
     #  [a_per_token_scale_ptr], m, n, k, l, num_tokens, top_k, stream)
-    compiled_gemm(
-        a_ptr,
-        b_ptr,
-        a_sf_ptr,
-        b_sf_ptr,
-        c_ptr,
-        alpha_ptr,
-        tile_idx_ptr,
-        mn_limit_ptr,
-        permuted_idx_ptr,
-        num_tiles_ptr,
-        token_scales_ptr,
-        *([] if is_rubin else [a_per_token_scale_ptr]),
-        permuted_m,
-        n,
-        k,
-        num_experts,
-        seq_len,
-        topk,
-        stream=stream,
-    )
+    # Preserve the native executor for signatures with extra runtime keywords.
+    if is_rubin:
+        compiled_gemm(
+            a_ptr,
+            b_ptr,
+            a_sf_ptr,
+            b_sf_ptr,
+            c_ptr,
+            alpha_ptr,
+            tile_idx_ptr,
+            mn_limit_ptr,
+            permuted_idx_ptr,
+            num_tiles_ptr,
+            token_scales_ptr,
+            *([] if is_rubin else [a_per_token_scale_ptr]),
+            permuted_m,
+            n,
+            k,
+            num_experts,
+            seq_len,
+            topk,
+            stream=stream,
+            # Match the runtime stride traced by the Rubin wrapper.
+            **({"c_stride_row": c_stride_row_val} if is_rubin else {}),
+        )
+    else:
+        compiled_gemm(
+            a_ptr.address,
+            b_ptr.address,
+            a_sf_ptr.address,
+            b_sf_ptr.address,
+            c_ptr.address,
+            alpha_ptr.address,
+            tile_idx_ptr.address,
+            mn_limit_ptr.address,
+            permuted_idx_ptr.address,
+            num_tiles_ptr.address,
+            token_scales_ptr.address,
+            a_per_token_scale_ptr.address
+            if a_per_token_scale_ptr is not None
+            else None,
+            permuted_m,
+            n,
+            k,
+            num_experts,
+            seq_len,
+            topk,
+            torch_stream.cuda_stream,
+        )
 
     return out
 

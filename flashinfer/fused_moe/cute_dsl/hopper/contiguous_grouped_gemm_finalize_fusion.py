@@ -51,30 +51,94 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
     """Persistent warp-specialized MoE GEMM2 with fused finalize.
 
     :param acc_dtype: Accumulator dtype (Float32 for bf16 inputs).
-    :param tile_shape_mn: CTA tile (M, N). M in {64, 128}; N % 8 == 0,
+    :param tile_shape_mn: CTA tile (M, N). M in {64, 128}; N % 32 == 0,
         N <= 256. tile M must equal ``moe_sort``'s ``tile_tokens_dim``.
-    :param topk: MoE top-k.
     :param use_fused_finalize: True -> atomic scatter-reduce into the
         zero-initialized ``[num_tokens, N_total]`` output; False -> plain
         scatter into ``[num_tokens * topk, N_total]`` (deterministic order,
         host applies scales via ``moe_unpermute``).
     """
 
+    @staticmethod
+    def is_valid_tile_and_cluster_shape(
+        tile_shape_mn: tuple[int, int],
+        cluster_shape_mn: tuple[int, int],
+    ) -> bool:
+        """Tile and cluster constraints of the kernel itself: M in {64, 128},
+        N a multiple of 32 up to 256, with N > 128 (two consumer warpgroups)
+        at M = 128 only, cluster (1, 1) or (1, 2)."""
+        tile_m, tile_n = tile_shape_mn
+        return (
+            tile_m in (64, 128)
+            and (tile_n <= 128 or tile_m == 128)
+            and tile_n % 32 == 0
+            and 32 <= tile_n <= 256
+            and cluster_shape_mn in ((1, 1), (1, 2))
+        )
+
+    @classmethod
+    def can_implement(
+        cls,
+        a_dtype: type[cutlass.Numeric],
+        b_dtype: type[cutlass.Numeric],
+        c_dtype: type[cutlass.Numeric],
+        tile_shape_mn: tuple[int, int],
+        cluster_shape_mn: tuple[int, int],
+        m: int,
+        n: int,
+        k: int,
+        l: int,  # noqa: E741
+    ) -> bool:
+        """Whether the kernel can run this problem with these options.
+
+        :param a_dtype: intermediate dtype, bf16 or fp16, equal to ``b_dtype``
+        :param b_dtype: weight dtype
+        :param c_dtype: output dtype, bf16, fp16 or fp32
+        :param tile_shape_mn: CTA tile (M, N); M is ``moe_sort``'s tile size
+        :param cluster_shape_mn: (1, 1) or (1, 2)
+        :param m: permuted rows, a multiple of the M tile (``moe_sort`` pads
+            every expert to whole tiles)
+        :param n: hidden size; each output row must be a multiple of 16 B
+            (the scatter is a bulk copy); (1, 2) also needs an even N-tile count
+            so that every CTA pair is complete
+        :param k: per-rank intermediate size; a partial last K tile is
+            zero-filled by TMA, so it only has to keep 16 B rows
+        :param l: local experts, at least 1
+        """
+        if (
+            a_dtype.width != 16
+            or a_dtype != b_dtype
+            or c_dtype not in (cutlass.BFloat16, cutlass.Float16, cutlass.Float32)
+        ):
+            return False
+        if not cls.is_valid_tile_and_cluster_shape(tile_shape_mn, cluster_shape_mn):
+            return False
+        tile_m, tile_n = tile_shape_mn
+        if (
+            m % tile_m != 0
+            or (n * c_dtype.width) % 128 != 0
+            or (k * a_dtype.width) % 128 != 0
+            or l < 1
+        ):
+            return False
+        n_tiles = (n + tile_n - 1) // tile_n
+        if cluster_shape_mn == (1, 2) and n_tiles % 2 != 0:
+            return False
+        return True
+
     def __init__(
         self,
         acc_dtype: type[cutlass.Numeric],
         tile_shape_mn: tuple[int, int],
-        topk: int,
         use_fused_finalize: bool = True,
-        tile_k: int = 64,
         cluster_shape_mn: tuple[int, int] = (1, 1),
         swizzle_size: int = 1,
         raster_along_m: bool = False,
         enable_pdl: bool = True,
     ):
-        """``tile_k``: CTA K-tile in elements — 64 (default) or 32. A 32-wide
-        tile supports reduction dimensions not divisible by 64 and halves the
-        SMEM atom to SW64, increasing the stage count allowed by capacity.
+        """The CTA K tile is four WGMMA K-steps (64 elements for 16-bit
+        inputs, one SW128 atom); a partial last K tile is zero-filled by TMA
+        on both operands.
 
         ``cluster_shape_mn``: (1, 1) or (1, 2). (1, 2) pairs two N-tile CTAs
         of the same M-tile and TMA-multicasts A between them — halves the
@@ -82,13 +146,12 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
         the ncu roofline showed both GEMMs L2/DRAM-bound). The two CTAs read
         different B N-slices, so B is never multicast; the meta warp runs in
         both CTAs on the same rows (duplicated but harmless)."""
-        if tile_k not in (32, 64):
-            raise ValueError("tile_k must be 32 or 64 for 16-bit inputs")
-        if cluster_shape_mn not in ((1, 1), (1, 2)):
-            raise ValueError("cluster_shape_mn must be (1, 1) or (1, 2)")
-        self.tile_k = tile_k
+        if not self.is_valid_tile_and_cluster_shape(tile_shape_mn, cluster_shape_mn):
+            raise ValueError(
+                f"unsupported tile_shape_mn={tile_shape_mn}, "
+                f"cluster_shape_mn={cluster_shape_mn}"
+            )
         self.acc_dtype = acc_dtype
-        self.topk = topk
         self.use_fused_finalize = use_fused_finalize
         self.cluster_shape_mn = cluster_shape_mn
         self.swizzle_size = swizzle_size
@@ -135,11 +198,6 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
         self.c_row_pad = None  # set in _setup_attributes (dtype dependent)
 
     def _setup_attributes(self):
-        if self.tile_shape_mnk[0] not in [64, 128]:
-            raise ValueError("CTA tile shape M must be 64/128")
-        if self.tile_shape_mnk[1] % 8 != 0 or not 8 <= self.tile_shape_mnk[1] <= 256:
-            raise ValueError("CTA tile shape N must be a multiple of 8, <= 256")
-
         self.tiled_mma = sm90_utils.make_trivial_tiled_mma(
             self.a_dtype,
             self.b_dtype,
@@ -150,15 +208,11 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
             tiler_mn=(64, self.tile_shape_mnk[1]),
         )
         mma_inst_shape_k = cute.size(self.tiled_mma.shape_mnk, mode=[2])
-        if self.tile_k % mma_inst_shape_k != 0:
-            raise ValueError(
-                f"tile_k={self.tile_k} not a multiple of the MMA instruction "
-                f"K ({mma_inst_shape_k})"
-            )
+        mma_inst_tile_k = 4
         self.tile_shape_mnk = (
             self.tile_shape_mnk[0],
             self.tile_shape_mnk[1],
-            self.tile_k,
+            mma_inst_shape_k * mma_inst_tile_k,
         )
 
         self.cta_layout_mnk = cute.make_layout((*self.cluster_shape_mn, 1))
@@ -208,7 +262,8 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
         :param b: Expert weights (N, K, E), K-major.
         :param out: (num_tokens, N, 1) zero-initialized (fused) or
             (num_tokens * topk, N, 1) (deterministic), N-major.
-        :param token_final_scales: (num_tokens, topk) Float32 router scales.
+        :param token_final_scales: (num_tokens, topk) Float32 router scales;
+            its runtime extent supplies topk.
         """
         self.a_dtype = a.element_type
         self.b_dtype = b.element_type
@@ -561,6 +616,7 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
             )
             lane = tidx % 32
             rows_per_pass = self.tile_shape_mnk[0] // 32
+            topk = cute.fast_divmod_create_divisor(token_final_scales.shape[1])
 
             while work_tile.is_valid_tile:
                 tile_coord_mnl = work_tile.tile_idx
@@ -578,8 +634,7 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
                         # Padding rows hold garbage (not -1) — clamp
                         # branchlessly, then zero out via validity.
                         safe_idx = cutlass.max(expanded_idx, 0)
-                        token_idx = safe_idx // self.topk
-                        k_slot = safe_idx % self.topk
+                        token_idx, k_slot = divmod(safe_idx, topk)
                         is_valid_row = cutlass.Int32(row_global < mn_limit)
                         gather_tok = token_idx * is_valid_row
                         gather_k = k_slot * is_valid_row
@@ -669,7 +724,7 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
             k_pipe_mmas = 1
             prologue_mma_cnt = cutlass.min(k_pipe_mmas, k_tile_cnt)
 
-            copy_bytes = cutlass.Int32(self.tile_shape_mnk[1] * self.c_dtype.width // 8)
+            n_total = cutlass.Int32(cute.size(mOut, mode=[1]))
             epi_tidx = tidx - self.num_dma_warp_groups * self.num_threads_per_warp_group
 
             while work_tile.is_valid_tile:
@@ -774,6 +829,14 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
                         if row_global < mn_limit:
                             out_row = sMetaTokenIdx[(epi_tidx, meta_stage_idx)]
                             coord_n = tile_coord_mnl[1] * self.tile_shape_mnk[1]
+                            # A partial last N tile scatters only the columns
+                            # inside N; TMA zero-filled the matching B rows, so
+                            # the accumulator columns past N are zero and are
+                            # simply not written.
+                            copy_bytes = cutlass.Int32(
+                                cutlass.min(self.tile_shape_mnk[1], n_total - coord_n)
+                                * (self.c_dtype.width // 8)
+                            )
                             dst = cute.domain_offset((out_row, coord_n, 0), mOut)
                             src_row = sC[(epi_tidx, None, 0)]
                             if cutlass.const_expr(self.use_fused_finalize):
@@ -822,6 +885,7 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
         l: cutlass.Int64,  # noqa: E741
         num_tokens: cutlass.Int64,
         out_rows: cutlass.Int64,
+        topk: cutlass.Int32,
         max_active_clusters: cutlass.Constexpr,
         stream: cuda.CUstream,
     ):
@@ -851,7 +915,7 @@ class Sm90ContiguousGroupedGemmFinalizeFusionKernel:
         )
         token_final_scales = cute.make_tensor(
             token_final_scales_ptr,
-            layout=cute.make_ordered_layout((num_tokens, self.topk), order=(1, 0)),
+            layout=cute.make_ordered_layout((num_tokens, topk), order=(1, 0)),
         )
         return self(
             a,

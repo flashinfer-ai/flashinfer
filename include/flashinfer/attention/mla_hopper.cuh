@@ -540,7 +540,9 @@ __device__ __forceinline__ void compute_mla_pv(typename KTraits::SharedStorage* 
   for (uint32_t mma_kv = 0; mma_kv < KTraits::NUM_MMA_KV; ++mma_kv) {
     wgmma::op</*init=*/false>(desc_p, desc_ckv, o_frag);
     desc_p += 2;
-    desc_ckv += 1024;
+    // WGMMA consumes 16 KV rows, and descriptor addresses use 16-byte units.
+    // The descriptor step therefore equals the byte size of one value row.
+    desc_ckv += KTraits::HEAD_DIM_CKV * sizeof(KVDescType);
   }
   warpgroup_commit_batch();
   warpgroup_fence_frag<KTraits::NUM_REGS_O_FRAG>(o_frag);
@@ -1229,8 +1231,12 @@ __global__ __launch_bounds__(KTraits::NUM_THREADS) void BatchMLAPageAttentionHop
 
 #pragma unroll
       for (uint32_t j = 0; j < 2; ++j) {
-        d[j] += __shfl_xor_sync(0x11111111, d[j], 0x2);
-        d[j] += __shfl_xor_sync(0x11111111, d[j], 0x1);
+        // Quad reduction: every lane of the warp executes the shuffles and lane i reads lanes i^2,
+        // i^1, so the member mask must name the whole warp (0x11111111 named only lanes 0,4,...,28:
+        // undefined behaviour, and an illegal-instruction trap whenever the warp is not converged
+        // here).
+        d[j] += __shfl_xor_sync(0xffffffff, d[j], 0x2);
+        d[j] += __shfl_xor_sync(0xffffffff, d[j], 0x1);
         if (lane_idx % 4 == 0) {
           smem_storage.m[warp_idx_in_wg * 16 + j * 8 + lane_idx / 4] = m[j];
           smem_storage.d[warp_idx_in_wg * 16 + j * 8 + lane_idx / 4] = d[j];

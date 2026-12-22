@@ -67,8 +67,8 @@ struct DataBase {
   int32_t* mPtrPermutedIdxToExpandedIdx{nullptr};
   // optional: if `nullptr`, it is not filled
   // dim: [mTileTokensDim * mTopK + (mNumExperts × mTileTokensDim) - mNumExperts]
-  // Note: this array (mPtrPermutedIdxToTokenIdx) is uninitialized
-  // Any out-of-bounds values are undefined.
+  // Unused rows within active expert tiles are set to -1 to suppress TMA gathers.
+  // Entries beyond the actual padded count remain undefined.
   int32_t* mPtrPermutedIdxToTokenIdx{nullptr};
 
   // optional: if `nullptr`, it is not filled
@@ -107,6 +107,10 @@ struct DataBase {
   // Metadata
   //
   int32_t mNumTokens;
+  // Optional device int32 count of leading tokens that carry routing. Tokens at or beyond it are
+  // skipped (their ids may be stale), so a CUDA graph captured over a fixed buffer pays for the
+  // live prefix only. Null means every one of mNumTokens tokens is live.
+  int32_t const* mPtrNumActiveTokens{nullptr};
   int32_t mNumExperts;
   int32_t mTopK;
   int32_t mTileTokensDim;
@@ -130,6 +134,9 @@ struct DataBase {
   int16_t* mPtrRoutingReplayOut{nullptr};
   // optional: final token count for each expert, separate from histogram scratch
   int32_t* mPtrNumTokensPerExpert{nullptr};
+  // Opt-in padding for mPtrPermutedIdxToExpandedIdx; unused capacity is untouched.
+  bool mFillExpandedIdxPadding{false};
+  int32_t mExpandedIdxPadding{0};
 };
 
 template <typename InputT_, typename OutputT_, int MaxNumExperts_, int MaxNumTopExperts_>
@@ -157,6 +164,7 @@ struct KernelParamsBase {
 
   // Public scalar members
   int32_t mNumTokens = 0;
+  int32_t const* mPtrNumActiveTokens = nullptr;
   int32_t mNumExperts = 0;
 
   int32_t mPaddingLog2 = -1;
@@ -176,6 +184,8 @@ struct KernelParamsBase {
   bool mUseContiguousRouteWindows = false;
   // Optional final token count for each expert, separate from histogram scratch.
   int32_t* mPtrNumTokensPerExpert = nullptr;
+  bool mFillExpandedIdxPadding = false;
+  int32_t mExpandedIdxPadding = 0;
 
   // Public initialization function - make it a template to accept different Data types
   template <typename DataType>
@@ -196,8 +206,11 @@ struct KernelParamsBase {
     mPtrScores = (InputT const*)data.mPtrScores;
     mPtrRoutingReplayOut = data.mPtrRoutingReplayOut;
     mPtrNumTokensPerExpert = data.mPtrNumTokensPerExpert;
+    mFillExpandedIdxPadding = data.mFillExpandedIdxPadding;
+    mExpandedIdxPadding = data.mExpandedIdxPadding;
 
     mNumTokens = data.mNumTokens;
+    mPtrNumActiveTokens = data.mPtrNumActiveTokens;
     mNumExperts = data.mNumExperts;
 
     mPaddingLog2 = data.mPaddingLog2;
@@ -212,6 +225,18 @@ struct KernelParamsBase {
     mTotalExpertsPerToken = data.mTotalExpertsPerToken;
   }
 };
+
+#if defined(__CUDACC__)
+// Tokens that carry routing: the host count, clamped by the optional device count. A value below
+// zero counts as zero: the histogram and offsets kernels size unsigned loops from its product with
+// the top-k.
+template <typename KernelParams>
+__device__ __forceinline__ int32_t routingActiveTokenCount(KernelParams const& params) {
+  return params.mPtrNumActiveTokens == nullptr
+             ? params.mNumTokens
+             : max(0, min(params.mNumTokens, __ldg(params.mPtrNumActiveTokens)));
+}
+#endif
 
 namespace routingPrecomputed {
 
@@ -375,6 +400,7 @@ enum class RoutingPreprocessType {
   Softmax,      // Apply softmax on all expert scores before topK
   Sigmoid,      // Apply sigmoid(score) for topK selection (no bias)
   SigmoidBias,  // Apply sigmoid(score) + bias for topK selection (DeepSeek-style)
+  LogitBias,    // Apply score + bias for topK selection (bias in logit space)
 };
 
 enum class RoutingPostprocessType {
@@ -382,7 +408,8 @@ enum class RoutingPostprocessType {
   Softmax,             // Apply softmax on top-K scores
   Sigmoid,             // Apply sigmoid on top-K scores (selection ranks the raw logits)
   SumNormalize,        // Normalize top-K scores by their sum
-  ScaledSumNormalize,  // Recover sigmoid scores, normalize by sum and scale (DeepSeek-style)
+  ScaledSumNormalize,  // Un-biased sigmoid scores, normalized by sum and scaled (LogitBias:
+                       // normalized only if mNormTopkProb)
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

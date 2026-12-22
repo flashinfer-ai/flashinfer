@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 Unified AllReduce Fusion API
 
 This module provides a unified interface for AllReduce + RMSNorm fusion operations
-across different backends (TensorRT-LLM, MNNVL, MNNVL CuTe DSL).
+across different backends (TensorRT-LLM, MNNVL, MNNVL CuTe DSL, specialized).
 
 Example usage:
     >>> # Auto-select best backend based on topology
@@ -52,8 +52,11 @@ Example usage:
         >>> workspace.destroy()
 """
 
-from typing import Union, Literal, Optional, Tuple, List, cast, Any
+from typing import TYPE_CHECKING, Union, Literal, Optional, Tuple, List, cast, Any
 from .workspace_base import AllReduceFusionWorkspace
+
+if TYPE_CHECKING:
+    from .mnnvl_cutedsl import MNNVLCuteDSLConfig
 
 import torch
 from torch.distributed import ProcessGroup
@@ -70,6 +73,8 @@ from .trtllm_ar import trtllm_moe_allreduce_fusion
 from .trtllm_ar import trtllm_moe_finalize_allreduce_fusion
 
 from .mapping import Mapping
+
+from . import _allreduce_fusion_ws2_specialized as _ar_ws2
 
 from .mnnvl import (
     CommBackend,
@@ -97,6 +102,8 @@ from .trtllm_mnnvl_ar import trtllm_mnnvl_fused_allreduce_add_rmsnorm_quant
 # - TRTLLMAllReduceFusionWorkspace: Wraps trtllm_create_ipc_workspace_for_all_reduce_fusion
 # - MNNVLAllReduceFusionWorkspace: Wraps MNNVL workspace (see trtllm_mnnvl_ar.py)
 # - MNNVLCuteDSLAllReduceFusionWorkspace: Shared LL/BT/HT backend workspace
+# - SpecializedAllReduceFusionWorkspace: State of FlashInfer's specialized kernels
+#   plus a fallback workspace (TRT-LLM or MNNVL) for every other call
 #
 # Each workspace:
 # 1. Calls the backend-specific workspace creation function in __init__
@@ -274,6 +281,125 @@ class TRTLLMAllReduceFusionWorkspace(AllReduceFusionWorkspace):
         self._destroyed = True
 
 
+class SpecializedAllReduceFusionWorkspace(AllReduceFusionWorkspace):
+    """Workspace of the ``"specialized"`` backend.
+
+    Holds the state of FlashInfer's specialized all-reduce fusion kernels and a
+    fallback workspace: the stock workspace (TRT-LLM or MNNVL) that
+    ``create_allreduce_fusion_workspace(backend="auto")`` would otherwise build.
+    :func:`allreduce_fusion` runs a specialized kernel for a call inside its
+    envelope and the fallback backend, with the same arguments, for every other
+    call, so a call outside the envelopes runs exactly what ``auto`` ran before
+    the specialized backend existed.
+
+    Today it holds one kernel: ``kARResidualRMSNorm`` with ``fp32_acc=True`` on
+    two ranks of one node, hidden size 6144, bfloat16, compute capability 10.3,
+    for the allowlisted ``weight_bias`` values and token counts. Its state is
+    one more peer-mapped buffer per rank (about 135.6 MB for 5461 tokens) next
+    to the fallback workspace.
+
+    Create it with :func:`create_allreduce_fusion_workspace`; with
+    ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` at creation an explicit
+    ``backend="specialized"`` workspace holds no kernel state, and every call
+    runs the fallback backend (the A/B arm of the kill switch).
+    """
+
+    def __init__(self, fallback: AllReduceFusionWorkspace, ar_ws2_state: Any = None):
+        """Wrap ``fallback`` (it is destroyed with this workspace) and the agreed
+        state of the two-rank kernel (``None``: no specialized kernel)."""
+        super().__init__(fallback.world_size, fallback.rank)
+        self.fallback = fallback
+        self._ar_ws2 = ar_ws2_state
+
+    @property
+    def backend(self) -> str:
+        return "specialized"
+
+    @property
+    def fallback_backend(self) -> str:
+        """Backend of the fallback workspace (``"trtllm"`` or ``"mnnvl"``): it serves
+        every call no specialized kernel serves, so per-call options that depend on
+        the backend (such as ``use_oneshot``) follow it."""
+        return self.fallback.backend
+
+    @property
+    def has_specialized_kernels(self) -> bool:
+        """Whether any specialized kernel can serve calls on this workspace."""
+        return self._ar_ws2 is not None
+
+    def is_buffer_size_sufficient(
+        self,
+        tp_size: int,
+        num_tokens: int,
+        hidden_dim: int,
+        dtype: torch.dtype,
+        use_oneshot: Optional[Any] = None,
+    ) -> bool:
+        """The fallback workspace's check, with ``use_oneshot`` as
+        :func:`allreduce_fusion` passes it to that backend: an MNNVL fallback
+        takes a one-shot / two-shot strategy, so a boolean is translated as the
+        call would translate it; ``None`` keeps the backend's default."""
+        if use_oneshot is None:
+            return self.fallback.is_buffer_size_sufficient(
+                tp_size, num_tokens, hidden_dim, dtype
+            )
+        if isinstance(use_oneshot, bool) and isinstance(
+            self.fallback, MNNVLAllReduceFusionWorkspace
+        ):
+            use_oneshot = (
+                MNNVLAllreduceFusionStrategy.ONESHOT
+                if use_oneshot
+                else MNNVLAllreduceFusionStrategy.TWOSHOT
+            )
+        return self.fallback.is_buffer_size_sufficient(
+            tp_size, num_tokens, hidden_dim, dtype, use_oneshot
+        )
+
+    @flashinfer_api
+    def checkpoint_prepare(self) -> None:
+        """Detach physical backing of the fallback workspace and of the specialized
+        kernels' buffers; repeated successful calls are no-ops."""
+        prepare = getattr(self.fallback, "checkpoint_prepare", None)
+        if prepare is None:
+            raise NotImplementedError(
+                f"the {self.fallback_backend} fallback workspace has no checkpoint lifecycle"
+            )
+        prepare()
+        if _ar_ws2.checkpoint_prepare_state(self):
+            # Do not return until every rank has released the specialized buffers.
+            self._ar_ws2.handle.comm_backend.barrier()
+
+    @flashinfer_api
+    def checkpoint_restore(self, comm_backend: CommBackend) -> None:
+        """Restore physical backing; repeated successful calls are no-ops.
+
+        Parameters
+        ----------
+        comm_backend : CommBackend
+            Communication backend used to recreate and exchange workspace
+            memory handles. It must have the same rank and world size as the
+            original allocation.
+        """
+        restore = getattr(self.fallback, "checkpoint_restore", None)
+        if restore is None:
+            raise NotImplementedError(
+                f"the {self.fallback_backend} fallback workspace has no checkpoint lifecycle"
+            )
+        restore(comm_backend)
+        if _ar_ws2.checkpoint_restore_state(self, comm_backend):
+            torch.cuda.synchronize()
+            comm_backend.barrier()
+
+    def destroy(self) -> None:
+        """Destroy the specialized kernels' state and the fallback workspace."""
+        if getattr(self, "_destroyed", False):
+            return  # Already destroyed, nothing to do
+
+        _ar_ws2.release_state(self)
+        self.fallback.destroy()
+        self._destroyed = True
+
+
 # ============================================================================
 # BACKEND CHECKS - Hard requirements for backend selection
 # ============================================================================
@@ -342,7 +468,7 @@ def _workspace_creation_heuristic(
     # Single-node scenarios
     # From benchmarking data, we can see that MNNVL is either on par (smaller problem sizes) or significantly faster than TRTLLM (larger problem sizes such as hidden_dim=8192, token_num=64 for TP=4), for single-node scenarios.
     # TRTLLM still has the larger specialized-fusion surface, such as MoE
-    # patterns and packed group FP8 quantization.
+    # patterns.
     if "mnnvl" in suitable_backends:
         return ["mnnvl"]
     else:
@@ -356,7 +482,9 @@ def _workspace_creation_heuristic(
 
 @flashinfer_api
 def create_allreduce_fusion_workspace(
-    backend: Literal["trtllm", "mnnvl", "auto"] = "auto",
+    backend: Literal[
+        "trtllm", "mnnvl", "mnnvl-cutedsl", "specialized", "auto"
+    ] = "auto",
     world_size: int = None,
     rank: int = None,
     max_token_num: int = None,
@@ -366,6 +494,19 @@ def create_allreduce_fusion_workspace(
     comm_backend: Optional[CommBackend] = None,
     force_oneshot_support: bool = False,
     group: Optional[ProcessGroup] = None,
+    *,
+    top_k: Optional[int] = None,
+    rms_eps: Optional[float] = None,
+    weight_bias: Optional[float] = None,
+    routed_scaling_factor: Optional[float] = None,
+    include_shared_expert: Optional[bool] = None,
+    add_residual: Optional[bool] = None,
+    write_residual_output: Optional[bool] = None,
+    apply_rms_norm: Optional[bool] = None,
+    output_dtype: Optional[torch.dtype] = None,
+    dynamic_fp8: Optional[bool] = None,
+    write_norm_output: Optional[bool] = None,
+    config: Optional["MNNVLCuteDSLConfig"] = None,
 ) -> AllReduceFusionWorkspace:
     r"""Create workspace for AllReduce fusion operations.
 
@@ -381,9 +522,31 @@ def create_allreduce_fusion_workspace(
 
     Parameters
     ----------
-    backend : Literal["trtllm", "mnnvl", "auto"]
-        Backend to use. ``"auto"`` uses a topology-based heuristic to pick
-        between ``"trtllm"`` and ``"mnnvl"``.
+    backend : Literal["trtllm", "mnnvl", "mnnvl-cutedsl", "specialized", "auto"]
+        Backend to use. ``"auto"`` builds a ``"specialized"`` workspace first
+        when one of FlashInfer's specialized kernels covers the workspace (see
+        below), else uses a topology-based heuristic to pick between
+        ``"trtllm"`` and ``"mnnvl"``; it never selects ``"mnnvl-cutedsl"``,
+        which must be requested explicitly and builds an
+        :class:`~flashinfer.comm.mnnvl_cutedsl_ar.MNNVLCuteDSLAllReduceFusionWorkspace`.
+
+        ``"specialized"`` builds a :class:`SpecializedAllReduceFusionWorkspace`:
+        the state of FlashInfer's specialized kernels plus a fallback workspace
+        of the stock backend ``"auto"`` would otherwise pick, which serves every
+        call outside the kernels' envelope with the same arguments. Today one
+        kernel: ``kARResidualRMSNorm`` on two ranks of one node, hidden size
+        6144, bfloat16, compute capability 10.3 (``max_token_num`` must reach
+        its smallest token count); it costs one more peer-mapped buffer of
+        about 135.6 MB per rank at 5461 tokens. The ranks agree collectively at
+        creation (compute capability, one node, free memory, JIT build, the
+        kill switch): ``"auto"`` then falls back to the stock pick, while an
+        explicit ``"specialized"`` raises ``ValueError``, except that when the
+        vote rejects the kernel because of
+        ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (set identically on every
+        rank) it returns a workspace whose calls all run the fallback; outside
+        the static envelope an explicit ``"specialized"`` raises before the
+        variable is read.
+        ``"trtllm"`` and ``"mnnvl"`` never run a specialized kernel.
     world_size : int
         Number of ranks in the process group.
     rank : int
@@ -408,21 +571,70 @@ def create_allreduce_fusion_workspace(
         backend needs to be initialized with the correct strategy; the
         TRT-LLM backend works for both.
     group : Optional[ProcessGroup]
-        Process group used for symmetric-memory rendezvous (TRT-LLM backend
-        only). Defaults to ``torch.distributed.group.WORLD``.
+        Process group used for symmetric-memory rendezvous (TRT-LLM and MNNVL
+        CuTe DSL backends). Defaults to ``torch.distributed.group.WORLD``.
+
+    The keyword-only arguments below configure ``backend="mnnvl-cutedsl"``
+    and are rejected by every other backend. The CuTe DSL kernels are
+    compiled for them when the workspace is built, so every call must use
+    the same values; ``None`` keeps the workspace default shown.
+
+    top_k : Optional[int]
+        Routed experts per token for the MoE finalize patterns; part of the
+        static profile key. Default ``10``.
+    rms_eps : Optional[float]
+        RMSNorm epsilon compiled into the kernels. Default ``1e-6``.
+    weight_bias : Optional[float]
+        Offset added to ``rms_gamma`` (``1.0`` for Gemma-style norms).
+        Default ``0.0``.
+    routed_scaling_factor : Optional[float]
+        Scale applied to the routed-expert sum of the finalize patterns.
+        Default ``1.0``.
+    include_shared_expert : Optional[bool]
+        Whether the finalize patterns add ``shared_expert_output``. Default
+        ``True``.
+    add_residual : Optional[bool]
+        Whether ``residual_in`` is added to the reduced sum. ``residual_in``
+        must then be identical on every rank. Default ``True``.
+    write_residual_output : Optional[bool]
+        Whether the pre-norm sum is written to ``residual_out``. Default
+        ``True``.
+    apply_rms_norm : Optional[bool]
+        Whether the RMSNorm is compiled in. With ``apply_rms_norm=False`` and
+        ``add_residual=False`` the workspace serves ``kAllReduce``. Default
+        ``True``.
+    output_dtype : Optional[torch.dtype]
+        ``torch.bfloat16`` (default) or ``torch.float8_e4m3fn`` for the FP8
+        quantized patterns.
+    dynamic_fp8 : Optional[bool]
+        Per-token dynamic FP8 scales (patterns 10 and 11) instead of a static
+        scale; requires ``output_dtype=torch.float8_e4m3fn``. Default
+        ``False``.
+    write_norm_output : Optional[bool]
+        Also write the BF16 norm for the ``*Out*`` FP8 patterns (4 and 11).
+        Default ``False``.
+    config : Optional[MNNVLCuteDSLConfig]
+        Static profiles and token-count routes. Defaults to
+        ``DEFAULT_CONFIG`` with the norm and ``NO_NORM_CONFIG`` without it.
+        Construction fails if no profile matches the shape and the device's
+        compute capability; :func:`~flashinfer.comm.is_mnnvl_cutedsl_supported`
+        checks this without raising.
 
     Returns
     -------
     AllReduceFusionWorkspace
-        Either a ``TRTLLMAllReduceFusionWorkspace`` or
-        ``MNNVLAllReduceFusionWorkspace``. The workspace type determines
+        A ``TRTLLMAllReduceFusionWorkspace``,
+        ``MNNVLAllReduceFusionWorkspace``,
+        ``MNNVLCuteDSLAllReduceFusionWorkspace`` or
+        ``SpecializedAllReduceFusionWorkspace``. The workspace type determines
         which backend :func:`allreduce_fusion` will dispatch to.
 
     Raises
     ------
     ValueError
         If no suitable backend is available for the requested configuration,
-        or if the problem size is not supported by the chosen backend.
+        if the problem size is not supported by the chosen backend, or if
+        ``backend="specialized"`` has no kernel for the workspace.
     RuntimeError
         If an explicit ``backend`` argument is passed that does not match
         any known backend implementation.
@@ -441,6 +653,17 @@ def create_allreduce_fusion_workspace(
     ... )
     >>> print(workspace.backend)  # "trtllm"
 
+    >>> # Specialized backend: the two-rank kernel of compute capability 10.3,
+    >>> # the stock "auto" pick (workspace.fallback_backend) for every other call
+    >>> workspace = create_allreduce_fusion_workspace(
+    ...     backend="specialized",
+    ...     world_size=2,
+    ...     rank=rank,
+    ...     max_token_num=5461,
+    ...     hidden_dim=6144,
+    ...     dtype=torch.bfloat16,
+    ... )
+
     >>> # Explicit backend selection
     >>> workspace = create_allreduce_fusion_workspace(
     ...     backend="mnnvl",
@@ -451,47 +674,209 @@ def create_allreduce_fusion_workspace(
     ...     dtype=torch.bfloat16,
     ... )
 
+    >>> # MNNVL CuTe DSL plain all-reduce (collective; every rank calls it)
+    >>> workspace = create_allreduce_fusion_workspace(
+    ...     backend="mnnvl-cutedsl",
+    ...     world_size=4,
+    ...     rank=rank,
+    ...     max_token_num=2048,
+    ...     hidden_dim=8192,
+    ...     dtype=torch.bfloat16,
+    ...     apply_rms_norm=False,
+    ...     add_residual=False,
+    ... )
+    >>> out = allreduce_fusion(
+    ...     input=x, workspace=workspace, pattern=AllReduceFusionPattern.kAllReduce
+    ... )
+
     """
+    cutedsl_options: dict[str, Any] = {
+        name: value
+        for name, value in (
+            ("top_k", top_k),
+            ("rms_eps", rms_eps),
+            ("weight_bias", weight_bias),
+            ("routed_scaling_factor", routed_scaling_factor),
+            ("include_shared_expert", include_shared_expert),
+            ("add_residual", add_residual),
+            ("write_residual_output", write_residual_output),
+            ("apply_rms_norm", apply_rms_norm),
+            ("output_dtype", output_dtype),
+            ("dynamic_fp8", dynamic_fp8),
+            ("write_norm_output", write_norm_output),
+            ("config", config),
+        )
+        if value is not None
+    }
+    if backend == "mnnvl-cutedsl":
+        ignored = [
+            name
+            for name, value in (
+                ("gpus_per_node", gpus_per_node),
+                ("comm_backend", comm_backend),
+            )
+            if value is not None
+        ]
+        if force_oneshot_support:
+            ignored.append("force_oneshot_support")
+        if ignored:
+            raise ValueError(
+                "backend='mnnvl-cutedsl' does not use: " + ", ".join(ignored)
+            )
+        from .mnnvl_cutedsl_ar import MNNVLCuteDSLAllReduceFusionWorkspace
+
+        return MNNVLCuteDSLAllReduceFusionWorkspace(
+            tp_size=world_size,
+            tp_rank=rank,
+            max_token_num=max_token_num,
+            hidden_dim=hidden_dim,
+            dtype=dtype,
+            group=group,
+            **cutedsl_options,
+        )
+    if cutedsl_options:
+        raise ValueError(
+            "Only backend='mnnvl-cutedsl' accepts: " + ", ".join(cutedsl_options)
+        )
+
     if gpus_per_node is None:
         gpus_per_node = min(torch.cuda.device_count(), world_size)
-    # Determine the actual backend to use
-    if backend == "auto":
-        # Find suitable backends (any compute capability check needs to be checked at kernel runtime, since there are no tensor available at this point)
-        suitable_backends = []
-        if _trtllm_workspace_check(
-            backend=backend,
+
+    if backend not in ("auto", "specialized"):
+        return _create_stock_workspace(
+            backend,
             world_size=world_size,
             rank=rank,
             max_token_num=max_token_num,
             hidden_dim=hidden_dim,
             dtype=dtype,
-        ):
-            suitable_backends.append("trtllm")
-        local_mnnvl_supported = is_multicast_supported(torch.cuda.current_device())
-        if all_ranks_support_mnnvl(
-            local_mnnvl_supported, world_size, comm_backend, group
-        ):
-            suitable_backends.append("mnnvl")
-
-        if not suitable_backends:
-            raise ValueError("No suitable backend found. ")
-
-        # Apply heuristic to select best backend
-        selected = _workspace_creation_heuristic(
-            suitable_backends=suitable_backends,
-            backend=backend,
-            world_size=world_size,
-            rank=rank,
-            max_token_num=max_token_num,
-            hidden_dim=hidden_dim,
-            dtype=dtype,
+            gpus_per_node=gpus_per_node,
+            comm_backend=comm_backend,
+            force_oneshot_support=force_oneshot_support,
+            group=group,
         )
-        actual_backend = selected[0]
-    else:
-        actual_backend = backend
 
-    # Create workspace for selected backend using workspace constructors
-    if actual_backend == "trtllm":
+    # "specialized" and "auto": the static part of the specialized kernels' envelope
+    # reads only arguments every rank passes identically, so either every rank or no
+    # rank runs the collectives below.
+    specialized_miss = _ar_ws2.creation_envelope_reason(
+        world_size,
+        hidden_dim,
+        dtype,
+        max_token_num,
+        use_symm_dev_mem=not is_confidential_compute(),
+    )
+    if backend == "specialized" and specialized_miss is not None:
+        raise ValueError(
+            "backend='specialized' has no kernel for this workspace: "
+            f"{specialized_miss}. Use backend='auto' to fall back to the stock backends."
+        )
+    # The fallback is the stock backend "auto" picks without the specialized backend,
+    # so a call outside the specialized kernels' envelope runs exactly what it ran
+    # before the specialized backend existed.
+    stock_backend = _select_stock_backend(
+        world_size=world_size,
+        rank=rank,
+        max_token_num=max_token_num,
+        hidden_dim=hidden_dim,
+        dtype=dtype,
+        comm_backend=comm_backend,
+        group=group,
+    )
+    stock_workspace = _create_stock_workspace(
+        stock_backend,
+        world_size=world_size,
+        rank=rank,
+        max_token_num=max_token_num,
+        hidden_dim=hidden_dim,
+        dtype=dtype,
+        gpus_per_node=gpus_per_node,
+        comm_backend=comm_backend,
+        force_oneshot_support=force_oneshot_support,
+        group=group,
+    )
+    if specialized_miss is not None:
+        return stock_workspace  # "auto" outside the envelope: unchanged
+
+    # Collective vote of the ranks (compute capability, one node, kill switch, JIT
+    # build, free memory); the outcome is the same on every rank. Never raises.
+    state, rejection = _ar_ws2.create_state(
+        tp_rank=rank,
+        max_token_num=max_token_num,
+        comm_backend=comm_backend,
+        group=group,
+    )
+    if state is not None:
+        return SpecializedAllReduceFusionWorkspace(stock_workspace, state)
+    if backend == "auto":
+        return stock_workspace
+    assert rejection is not None
+    if rejection[0] == "kill_switch":
+        # The A/B arm: the specialized backend with every call on its fallback.
+        return SpecializedAllReduceFusionWorkspace(stock_workspace, None)
+    stock_workspace.destroy()
+    raise ValueError(
+        "backend='specialized' has no kernel for this workspace: "
+        f"{rejection[0]} ({rejection[1]}). Use backend='auto' to fall back to the "
+        "stock backends."
+    )
+
+
+def _select_stock_backend(
+    world_size: int,
+    rank: int,
+    max_token_num: int,
+    hidden_dim: int,
+    dtype: torch.dtype,
+    comm_backend: Optional[CommBackend],
+    group: Optional[ProcessGroup],
+) -> str:
+    """The stock backend ``auto`` picks ("trtllm" or "mnnvl"); collective (MNNVL vote)."""
+    # Find suitable backends (any compute capability check needs to be checked at kernel runtime, since there are no tensor available at this point)
+    suitable_backends = []
+    if _trtllm_workspace_check(
+        backend="auto",
+        world_size=world_size,
+        rank=rank,
+        max_token_num=max_token_num,
+        hidden_dim=hidden_dim,
+        dtype=dtype,
+    ):
+        suitable_backends.append("trtllm")
+    local_mnnvl_supported = is_multicast_supported(torch.cuda.current_device())
+    if all_ranks_support_mnnvl(local_mnnvl_supported, world_size, comm_backend, group):
+        suitable_backends.append("mnnvl")
+
+    if not suitable_backends:
+        raise ValueError("No suitable backend found. ")
+
+    # Apply heuristic to select best backend
+    selected = _workspace_creation_heuristic(
+        suitable_backends=suitable_backends,
+        backend="auto",
+        world_size=world_size,
+        rank=rank,
+        max_token_num=max_token_num,
+        hidden_dim=hidden_dim,
+        dtype=dtype,
+    )
+    return selected[0]
+
+
+def _create_stock_workspace(
+    backend: str,
+    world_size: int,
+    rank: int,
+    max_token_num: int,
+    hidden_dim: int,
+    dtype: torch.dtype,
+    gpus_per_node: int,
+    comm_backend: Optional[CommBackend],
+    force_oneshot_support: bool,
+    group: Optional[ProcessGroup],
+) -> AllReduceFusionWorkspace:
+    """Create the workspace of a stock backend ("trtllm" or "mnnvl")."""
+    if backend == "trtllm":
         return TRTLLMAllReduceFusionWorkspace(
             tp_size=world_size,
             tp_rank=rank,
@@ -502,7 +887,7 @@ def create_allreduce_fusion_workspace(
             group=group,
         )
 
-    elif actual_backend == "mnnvl":
+    elif backend == "mnnvl":
         if is_confidential_compute():
             raise ValueError(
                 "NVIDIA Confidential Computing is not supported by the mnnvl AllReduce fusion backend "
@@ -536,12 +921,158 @@ def create_allreduce_fusion_workspace(
             buffer_size_in_bytes=buffer_size_in_bytes,
         )
     else:
-        raise RuntimeError(f"Unknown backend: {actual_backend}")
+        raise RuntimeError(f"Unknown backend: {backend}")
+
+
+def is_mnnvl_cutedsl_supported(
+    tp_size: int,
+    hidden_dim: int,
+    dtype: torch.dtype,
+    *,
+    max_token_num: int,
+    top_k: int = 10,
+    apply_rms_norm: bool = True,
+    write_residual_output: bool = True,
+    output_dtype: torch.dtype = torch.bfloat16,
+    dynamic_fp8: bool = False,
+    write_norm_output: bool = False,
+    config: Optional["MNNVLCuteDSLConfig"] = None,
+    device: Optional[Union[torch.device, int, str]] = None,
+) -> bool:
+    r"""Whether this rank passes the ``backend="mnnvl-cutedsl"`` workspace checks.
+
+    Runs the checks of the MNNVL CuTe DSL workspace that neither allocate nor
+    communicate, and returns ``False`` instead of raising: the CuTe DSL is
+    importable, ``tp_size`` is 2, 4, 8 or 16, ``dtype`` is ``torch.bfloat16``,
+    ``max_token_num`` is positive, the output settings are a valid
+    combination, ``config`` has a static profile for
+    ``(tp_size, hidden_dim, top_k, dtype)`` on the device's compute capability
+    whose routes cover ``max_token_num`` and suit ``apply_rms_norm`` and
+    ``dynamic_fp8``, and the device is a Blackwell-class GPU with PyTorch
+    symmetric memory and NVLink multicast. The workspace constructor runs the
+    same checks with the same arguments.
+
+    ``True`` does not guarantee that construction succeeds: building the
+    workspace also allocates symmetric and multicast memory, which can fail
+    for lack of device memory or multicast resources, and compiles the
+    kernels.
+
+    The answer describes this rank only. Workspace construction is
+    collective, so combine the answers of all ranks (for example a ``MIN``
+    all-reduce of the flag) and build the workspace only when every rank
+    supports it.
+
+    Parameters
+    ----------
+    tp_size : int
+        Number of ranks in the tensor-parallel group.
+    hidden_dim : int
+        Hidden dimension of the communicated activations.
+    dtype : torch.dtype
+        Activation dtype.
+    max_token_num : int
+        Workspace capacity in tokens.
+    top_k : int
+        Routed experts per token; part of the profile key. Default ``10``.
+    apply_rms_norm : bool
+        Whether the workspace would compile the RMSNorm in. Default ``True``.
+    write_residual_output : bool
+        As the workspace argument. Default ``True``.
+    output_dtype : torch.dtype
+        As the workspace argument. Default ``torch.bfloat16``.
+    dynamic_fp8 : bool
+        As the workspace argument. Default ``False``.
+    write_norm_output : bool
+        As the workspace argument. Default ``False``.
+    config : Optional[MNNVLCuteDSLConfig]
+        Routing configuration. Defaults to ``DEFAULT_CONFIG`` with the norm
+        and ``NO_NORM_CONFIG`` without it, as the workspace does.
+    device : Optional[Union[torch.device, int, str]]
+        CUDA device to check. Defaults to the current device.
+
+    Returns
+    -------
+    bool
+        ``True`` if this rank passes every check.
+    """
+    try:
+        from .mnnvl_cutedsl_ar import _probe_support
+    except ImportError:
+        return False
+    return _probe_support(
+        tp_size,
+        hidden_dim,
+        dtype,
+        max_token_num=max_token_num,
+        top_k=top_k,
+        apply_rms_norm=apply_rms_norm,
+        write_residual_output=write_residual_output,
+        output_dtype=output_dtype,
+        dynamic_fp8=dynamic_fp8,
+        write_norm_output=write_norm_output,
+        config=config,
+        device=device,
+    )
 
 
 # ============================================================================
-# MAIN API - NO backend parameter, infers from workspace type
+# MAIN API - workspace type selects the AllReduce backend
 # ============================================================================
+
+
+def _check_mxfp8_fusion_args(
+    pattern: int,
+    input: torch.Tensor,
+    residual_in: Optional[torch.Tensor],
+    residual_out: Optional[torch.Tensor],
+    rms_gamma: Optional[torch.Tensor],
+    quant_out: Optional[torch.Tensor],
+    scale_out: Optional[torch.Tensor],
+    norm_out: Optional[torch.Tensor],
+    layout_code: Optional[int],
+) -> None:
+    """Validate the arguments of the MXFP8 allreduce fusion patterns.
+
+    ``quant_out`` is ``[token_num, hidden_dim]`` float8_e4m3fn and ``scale_out`` is a
+    1D uint8 UE8M0 tensor in the same layout ``mxfp8_quantize`` returns: for
+    SWIZZLED_128x4, rows padded to 128 and scale columns padded to 4. The kernel writes
+    the scales of rows ``< token_num`` (including their column padding) and leaves the
+    padding rows untouched; GEMMs read them only into output rows that are not stored.
+    """
+    token_num, hidden_dim = input.shape
+    if hidden_dim % 32 != 0:
+        raise ValueError(
+            f"hidden_dim must be divisible by 32 for MXFP8, got {hidden_dim}"
+        )
+    if residual_in is None or residual_out is None or rms_gamma is None:
+        raise ValueError(
+            f"residual_in, residual_out and rms_gamma are required for pattern: {pattern}"
+        )
+    if quant_out is None or scale_out is None:
+        raise ValueError(f"quant_out and scale_out are required for pattern: {pattern}")
+    if quant_out.shape != input.shape or quant_out.dtype != torch.float8_e4m3fn:
+        raise ValueError(
+            "quant_out must be float8_e4m3fn with shape [token_num, hidden_dim] for MXFP8"
+        )
+    layout = QuantizationSFLayout.SWIZZLED_128x4 if layout_code is None else layout_code
+    num_sf_cols = hidden_dim // 32
+    if layout == QuantizationSFLayout.SWIZZLED_128x4:
+        expected = ((token_num + 127) // 128 * 128) * ((num_sf_cols + 3) // 4 * 4)
+    elif layout == QuantizationSFLayout.LINEAR:
+        expected = token_num * num_sf_cols
+    else:
+        raise ValueError("MXFP8 fusion supports SWIZZLED_128x4 or LINEAR scale layouts")
+    if scale_out.dtype != torch.uint8 or not scale_out.is_contiguous():
+        raise ValueError("scale_out must be a contiguous uint8 tensor for MXFP8")
+    if scale_out.numel() < expected:
+        raise ValueError(
+            f"scale_out must hold at least {expected} scale factors, got {scale_out.numel()}"
+        )
+    if (
+        pattern == AllReduceFusionPattern.kARResidualRMSNormOutMXFP8Quant
+        and norm_out is None
+    ):
+        raise ValueError("norm_out is required for kARResidualRMSNormOutMXFP8Quant")
 
 
 @flashinfer_api(trace=allreduce_fusion_trace)
@@ -579,12 +1110,16 @@ def allreduce_fusion(
     block_quant_group_size: Optional[int] = None,
     # ===== RMSNorm variant =====
     weight_bias: float = 0.0,
+    *,
+    moe_finalize_backend: Literal["trtllm", "cake"] = "trtllm",
 ) -> torch.Tensor:
     r"""AllReduce + RMSNorm fusion operation, with optional FP8/NVFP4
     quantization for supported backends.
 
-    Backend is automatically determined from workspace type. If you need a
-    different backend, create the workspace for that backend.
+    The AllReduce backend is automatically determined from workspace type. If
+    you need a different AllReduce backend, create the workspace for that
+    backend. ``moe_finalize_backend`` only selects the implementation of the
+    MoE finalize pattern on a TRT-LLM workspace.
 
     Supports multiple fusion patterns:
 
@@ -599,17 +1134,35 @@ def allreduce_fusion(
         ``workspace.is_buffer_size_sufficient(tp_size, num_tokens, hidden_dim, dtype)``
         returns ``True``.
 
+    .. note::
+
+        On a :class:`SpecializedAllReduceFusionWorkspace` (``backend="specialized"``,
+        or ``backend="auto"`` when it picks it), a call inside the envelope of one of
+        FlashInfer's specialized kernels runs that kernel, and every other call runs
+        the workspace's fallback backend (``workspace.fallback_backend``) with the
+        same arguments. Today: ``kARResidualRMSNorm`` with ``fp32_acc=True`` on two
+        ranks of one node, hidden size 6144, bfloat16, compute capability 10.3, for
+        the allowlisted ``weight_bias`` values and token counts; an omitted
+        ``residual_out`` or ``norm_out`` is allocated, as the MNNVL backend does.
+        ``FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1`` (read at call time and at
+        workspace creation; set it identically on every rank) sends every call to
+        the fallback backend; a CUDA graph captured before it was set keeps its
+        specialized launches, so recapture it. Per-call options that depend on the
+        backend, such as ``use_oneshot``, follow ``workspace.fallback_backend``.
+
     Parameters
     ----------
     input : torch.Tensor
         Input tensor of shape ``[token_num, hidden_dim]`` for standard
-        allreduce patterns. For ``kMoEFinalizeARResidualRMSNorm``, this is
+        allreduce patterns. For the MoE finalize patterns (7 and 12), this is
         the permuted/padded MoE expert output of shape
         ``[num_permuted_rows, hidden_dim]``; the token output shape is
         determined by ``residual_in``.
     workspace : AllReduceFusionWorkspace
         Workspace object created by the generic factory or a backend-specific
-        constructor. Its concrete type determines the backend.
+        constructor. Its concrete type determines the backend; a
+        :class:`SpecializedAllReduceFusionWorkspace` runs its fallback
+        workspace's backend for every call its specialized kernels do not serve.
     pattern : int
         Fusion pattern (``AllReduceFusionPattern`` constant):
 
@@ -621,17 +1174,36 @@ def allreduce_fusion(
         * ``kARResidualRMSNormOutFP4Quant = 5``
         * ``kMoEReductionARResidualRMSNorm = 6`` (TRT-LLM only)
         * ``kMoEFinalizeARResidualRMSNorm = 7``
-        * ``kARResidualRMSNormPerTokenGroupFP8PackedQuant = 8`` (TRT-LLM only)
-        * ``kARResidualRMSNormOutPerTokenGroupFP8PackedQuant = 9`` (TRT-LLM only)
+        * ``kARResidualRMSNormPerTokenGroupFP8PackedQuant = 8``
+        * ``kARResidualRMSNormOutPerTokenGroupFP8PackedQuant = 9``
         * ``kARResidualRMSNormDynamicFP8Quant = 10``
         * ``kARResidualRMSNormOutDynamicFP8Quant = 11``
+        * ``kMoEFinalizeARResidualRMSNormFP8Quant = 12`` (MNNVL CuTe DSL only)
+        * ``kARResidualRMSNormMXFP8Quant = 13``
+        * ``kARResidualRMSNormOutMXFP8Quant = 14``
 
-        MNNVL supports the standard FP8/NVFP4 quant patterns (2-5) and
-        dynamic FP8 patterns (10-11). Packed group quant patterns remain
-        TRT-LLM only.
+        MNNVL supports the standard FP8/NVFP4 quant patterns (2-5), packed
+        per-token-group FP8 patterns (8-9), dynamic FP8 patterns (10-11),
+        and MXFP8 patterns (13-14).
 
-        ``kMoEFinalizeARResidualRMSNorm`` is available through TRT-LLM and
-        the explicit MNNVL CuTe DSL backend.
+        ``kMoEFinalizeARResidualRMSNorm`` is available through TRT-LLM,
+        Cake on a TRT-LLM workspace, and the explicit MNNVL CuTe DSL backend.
+
+        The MNNVL CuTe DSL backend serves ``kAllReduce`` on a workspace built
+        with ``apply_rms_norm=False`` and ``add_residual=False``, and the norm
+        patterns on a workspace built with the norm.
+
+        The MNNVL CuTe DSL backend supports static per-tensor E4M3 output
+        through patterns 2, 4 and 12 on a workspace constructed with
+        ``output_dtype=torch.float8_e4m3fn``. Patterns 2 and 12 require the
+        workspace's ``write_norm_output=False``; pattern 4 requires ``True``
+        and a caller-provided ``norm_out``. Patterns 1 and 7 require a BF16
+        workspace, so pattern 7 returns BF16 ``norm_out`` on every backend.
+        Dynamic per-token E4M3 output (patterns 10 and 11) needs a workspace
+        constructed with ``output_dtype=torch.float8_e4m3fn`` and
+        ``dynamic_fp8=True``; pattern 10 requires ``write_norm_output=False``,
+        pattern 11 ``True``. Both write ``scale_out`` and take no
+        ``scale_factor``. Communication and residual outputs stay BF16.
     launch_with_pdl : bool
         Use Programmatic Dependent Launch. MNNVL CuTe DSL presets determine
         their compiled PDL mode and warn when it differs from this value.
@@ -650,14 +1222,21 @@ def allreduce_fusion(
     norm_out : Optional[torch.Tensor]
         Pre-allocated normalized output, shape ``[token_num, hidden_dim]``.
     quant_out : Optional[torch.Tensor]
-        Pre-allocated quantized output. FP8 uses shape
-        ``[token_num, hidden_dim]`` and NVFP4 uses shape
-        ``[token_num, hidden_dim / 2]``.
+        Pre-allocated quantized output. FP8 and MXFP8 use shape
+        ``[token_num, hidden_dim]`` (``torch.float8_e4m3fn``) and NVFP4 uses
+        shape ``[token_num, hidden_dim / 2]``.
     scale_out : Optional[torch.Tensor]
         Pre-allocated quantization scale-factor buffer. Dynamic FP8 uses
         shape ``[token_num, 1]`` and dtype ``torch.float32``. NVFP4 uses
-        the layout selected by ``layout_code``. Per-tensor FP8 does not use
-        ``scale_out``.
+        the layout selected by ``layout_code``. MXFP8 uses a 1D contiguous
+        ``torch.uint8`` buffer of UE8M0 scales, one per 32 elements, in the
+        layout selected by ``layout_code`` and sized as ``mxfp8_quantize``
+        returns it (rows padded to 128 and scale columns to 4 for
+        ``SWIZZLED_128x4``); the scales of the padding rows are not written.
+        Packed per-token-group FP8
+        uses shape ``[token_num, ceil(groups_per_row / 4)]``, dtype
+        ``torch.int32``, and stride ``(1, ceil(token_num / 4) * 4)``.
+        Per-tensor FP8 does not use ``scale_out``.
     residual_in : Optional[torch.Tensor]
         Residual tensor to add, shape ``[token_num, hidden_dim]``.
     rms_gamma : Optional[torch.Tensor]
@@ -666,8 +1245,16 @@ def allreduce_fusion(
         RMSNorm epsilon for numerical stability.
     scale_factor : Optional[Union[torch.Tensor, float]]
         Output scale used by FP8/NVFP4 quantization.
+        On the MNNVL CuTe DSL backend the static FP8 path computes
+        ``quant_out = FP8(norm_bf16 * (1 / scale))`` with a saturating E4M3
+        conversion. It accepts a Python float or a one-element tensor (cast
+        to FP32 on the input's device); the value must be positive, finite
+        and identical across ranks. An FP32 device tensor is read on the GPU
+        and is used in place, so it may be updated between CUDA Graph replays.
+        No per-token scale estimation or ``scale_out`` is used.
     layout_code : Optional[int]
-        NVFP4 scale-factor layout (``QuantizationSFLayout``). MNNVL
+        NVFP4/MXFP8 scale-factor layout (``QuantizationSFLayout``). MXFP8
+        supports ``SWIZZLED_128x4`` (default) and ``LINEAR``. MNNVL
         supports ``SWIZZLED_128x4`` and ``LINEAR``; ``SWIZZLED_8x4``
         remains TRT-LLM only.
     use_oneshot : Optional[bool]
@@ -690,8 +1277,8 @@ def allreduce_fusion(
         ``[token_num, hidden_dim]``.
     expanded_idx_to_permuted_idx : Optional[torch.Tensor]
         Mapping from ``(token, topk_idx)`` to permuted expert output row.
-        Shape ``[token_num, top_k]``, dtype ``int32``. Required for
-        ``pattern=kMoEFinalizeARResidualRMSNorm``.
+        Shape ``[token_num, top_k]``, dtype ``int32``. Required for the MoE
+        finalize patterns (7 and 12).
     expert_scale_factor : Optional[torch.Tensor]
         Router weights for each selected expert, shape
         ``[token_num, top_k]``.
@@ -699,8 +1286,10 @@ def allreduce_fusion(
         Optional shared-expert output to add, shape
         ``[token_num, hidden_dim]``.
     block_quant_group_size : Optional[int]
-        Group size for per-token-group FP8 packed quantization patterns
-        (TRT-LLM only).
+        Group size for per-token-group FP8 packed quantization patterns. The
+        MNNVL backend requires an exact row partition in which each CTA owns an
+        integral number of groups; unsupported ``(hidden_dim, group_size)``
+        pairs raise ``ValueError`` before launch.
     weight_bias : float
         Bias added to ``rms_gamma`` before scaling.
 
@@ -710,15 +1299,20 @@ def allreduce_fusion(
           (``out = (1 + gamma) * x * rsqrt(...)``).
 
         Supported by both TRT-LLM and MNNVL backends for standard RMSNorm
-        and quant patterns (1-5), and by TRT-LLM for MoE RMSNorm
+        and quant patterns (1-5, 8-11), and by TRT-LLM for MoE RMSNorm
         variants. Ignored for ``kAllReduce``.
+    moe_finalize_backend : {"trtllm", "cake"}
+        Implementation for ``kMoEFinalizeARResidualRMSNorm`` on a TRT-LLM
+        workspace. Defaults to ``"trtllm"``.
 
     Returns
     -------
     torch.Tensor
         Output tensor for the selected pattern. Quant patterns return
         ``quant_out``, RMSNorm patterns return ``norm_out``, and
-        ``kAllReduce`` returns ``output``.
+        ``kAllReduce`` returns ``output``. ``kMoEFinalizeARResidualRMSNorm``
+        returns ``norm_out`` and ``kMoEFinalizeARResidualRMSNormFP8Quant``
+        returns ``quant_out``.
 
     Examples
     --------
@@ -741,6 +1335,37 @@ def allreduce_fusion(
     ...     rms_gamma=norm_weight,
     ... )
     """
+    if isinstance(workspace, SpecializedAllReduceFusionWorkspace):
+        # The specialized backend: a FlashInfer specialized kernel when the call is inside
+        # its envelope, else the workspace's fallback backend below (the stock backend
+        # ``auto`` would otherwise have chosen), with the same arguments.
+        if (
+            pattern == AllReduceFusionPattern.kARResidualRMSNorm
+            and not _ar_ws2.outside_token_ranges(workspace, input)
+        ):
+            specialized_out = _ar_ws2.try_dispatch(
+                workspace,
+                input,
+                residual_in=residual_in,
+                residual_out=residual_out,
+                norm_out=norm_out,
+                rms_gamma=rms_gamma,
+                rms_eps=rms_eps,
+                weight_bias=weight_bias,
+                fp32_acc=fp32_acc,
+                launch_with_pdl=launch_with_pdl,
+            )
+            if specialized_out is not None:
+                return specialized_out
+        workspace = workspace.fallback
+
+    if moe_finalize_backend == "cake" and not isinstance(
+        workspace, TRTLLMAllReduceFusionWorkspace
+    ):
+        raise ValueError(
+            "moe_finalize_backend='cake' requires a TRTLLMAllReduceFusionWorkspace"
+        )
+
     # Dispatch based on workspace type
     if isinstance(workspace, TRTLLMAllReduceFusionWorkspace):
         # TensorRT-LLM backend implementation
@@ -749,6 +1374,12 @@ def allreduce_fusion(
             for handle in workspace.mem_handles
         ):
             raise RuntimeError("TRT-LLM symmetric-memory handles are not attached")
+
+        if pattern == AllReduceFusionPattern.kMoEFinalizeARResidualRMSNormFP8Quant:
+            raise ValueError(
+                "kMoEFinalizeARResidualRMSNormFP8Quant requires an "
+                "MNNVLCuteDSLAllReduceFusionWorkspace with FP8 output"
+            )
 
         # ---- MOE Reduction pattern ----
         if pattern == AllReduceFusionPattern.kMoEReductionARResidualRMSNorm:
@@ -859,6 +1490,7 @@ def allreduce_fusion(
                 expert_scale_factor=expert_scale_factor,
                 routed_scaling_factor=None,
                 weight_bias=weight_bias,
+                backend=moe_finalize_backend,
             )
 
             return norm_out
@@ -903,6 +1535,22 @@ def allreduce_fusion(
                     f"scale_out dtype must be torch.int32, got {scale_out.dtype}"
                 )
 
+        if pattern in (
+            AllReduceFusionPattern.kARResidualRMSNormMXFP8Quant,
+            AllReduceFusionPattern.kARResidualRMSNormOutMXFP8Quant,
+        ):
+            _check_mxfp8_fusion_args(
+                pattern,
+                input,
+                residual_in,
+                residual_out,
+                rms_gamma,
+                quant_out,
+                scale_out,
+                norm_out,
+                layout_code,
+            )
+
         dynamic_fp8_patterns = (
             AllReduceFusionPattern.kARResidualRMSNormDynamicFP8Quant,
             AllReduceFusionPattern.kARResidualRMSNormOutDynamicFP8Quant,
@@ -946,10 +1594,14 @@ def allreduce_fusion(
                     "norm_out is required for kARResidualRMSNormOutDynamicFP8Quant"
                 )
 
-        # Dynamic FP8 patterns do not materialize allreduce_out, so avoid
-        # allocating an unused tensor. This keeps the preallocated dynamic path
+        # Dynamic FP8 and MXFP8 patterns do not materialize allreduce_out, so
+        # avoid allocating an unused tensor. This keeps the preallocated paths
         # compatible with CUDA Graph capture.
-        if output is None and pattern not in dynamic_fp8_patterns:
+        if output is None and pattern not in (
+            *dynamic_fp8_patterns,
+            AllReduceFusionPattern.kARResidualRMSNormMXFP8Quant,
+            AllReduceFusionPattern.kARResidualRMSNormOutMXFP8Quant,
+        ):
             output = torch.empty_like(input)
 
         # Flatten all tensors to 1D for legacy trtllm_allreduce_fusion API
@@ -1009,7 +1661,11 @@ def allreduce_fusion(
             block_quant_group_size=block_quant_group_size,
         )
 
-        # Return the most downstream output (already in 2D shape from input views)
+        # Return the most downstream output (already in 2D shape from input views).
+        # This MXFP8 pattern also writes norm_out but returns quant_out as documented
+        # (and as the MNNVL path does).
+        if pattern == AllReduceFusionPattern.kARResidualRMSNormOutMXFP8Quant:
+            return quant_out
         if norm_out is not None:
             return norm_out
         elif quant_out is not None:
@@ -1080,12 +1736,28 @@ def allreduce_fusion(
                 MNNVLQuantType.NVFP4,
                 True,
             ),
+            AllReduceFusionPattern.kARResidualRMSNormPerTokenGroupFP8PackedQuant: (
+                MNNVLQuantType.PER_TOKEN_GROUP_FP8_PACKED,
+                False,
+            ),
+            AllReduceFusionPattern.kARResidualRMSNormOutPerTokenGroupFP8PackedQuant: (
+                MNNVLQuantType.PER_TOKEN_GROUP_FP8_PACKED,
+                True,
+            ),
             AllReduceFusionPattern.kARResidualRMSNormDynamicFP8Quant: (
                 MNNVLQuantType.DYNAMIC_FP8,
                 False,
             ),
             AllReduceFusionPattern.kARResidualRMSNormOutDynamicFP8Quant: (
                 MNNVLQuantType.DYNAMIC_FP8,
+                True,
+            ),
+            AllReduceFusionPattern.kARResidualRMSNormMXFP8Quant: (
+                MNNVLQuantType.MXFP8,
+                False,
+            ),
+            AllReduceFusionPattern.kARResidualRMSNormOutMXFP8Quant: (
+                MNNVLQuantType.MXFP8,
                 True,
             ),
         }
@@ -1163,23 +1835,38 @@ def allreduce_fusion(
                 )
 
             quant_type, has_norm_out = mnnvl_quant_patterns[pattern]
-            is_dynamic_fp8 = quant_type == MNNVLQuantType.DYNAMIC_FP8
-            if is_dynamic_fp8:
+            requires_preallocated_outputs = quant_type in (
+                MNNVLQuantType.DYNAMIC_FP8,
+                MNNVLQuantType.PER_TOKEN_GROUP_FP8_PACKED,
+            )
+            if quant_type == MNNVLQuantType.MXFP8:
+                _check_mxfp8_fusion_args(
+                    pattern,
+                    input,
+                    residual_in,
+                    residual_out,
+                    rms_gamma,
+                    quant_out,
+                    scale_out,
+                    norm_out,
+                    mnnvl_layout_code,
+                )
+            elif requires_preallocated_outputs:
                 if residual_out is None:
                     raise ValueError(
-                        "residual_out is required for MNNVL dynamic FP8 patterns"
+                        "residual_out is required for MNNVL preallocated quantization patterns"
                     )
                 if quant_out is None:
                     raise ValueError(
-                        "quant_out is required for MNNVL dynamic FP8 patterns"
+                        "quant_out is required for MNNVL preallocated quantization patterns"
                     )
                 if scale_out is None:
                     raise ValueError(
-                        "scale_out is required for MNNVL dynamic FP8 patterns"
+                        "scale_out is required for MNNVL preallocated quantization patterns"
                     )
                 if has_norm_out and norm_out is None:
                     raise ValueError(
-                        "norm_out is required for MNNVL dynamic FP8 norm-out pattern"
+                        "norm_out is required for MNNVL preallocated quantization norm-out patterns"
                     )
             elif has_norm_out and norm_out is None:
                 norm_out = torch.empty_like(input)
@@ -1202,6 +1889,7 @@ def allreduce_fusion(
                 launch_with_pdl=launch_with_pdl,
                 strategy=strategy,
                 weight_bias=weight_bias,
+                block_quant_group_size=block_quant_group_size,
             )
             return quant_result
 
@@ -1212,6 +1900,7 @@ def allreduce_fusion(
         raise TypeError(
             f"Unknown workspace type: {type(workspace)}. "
             "Expected TRTLLMAllReduceFusionWorkspace, "
-            "MNNVLAllReduceFusionWorkspace, or "
-            "MNNVLCuteDSLAllReduceFusionWorkspace"
+            "MNNVLAllReduceFusionWorkspace, "
+            "MNNVLCuteDSLAllReduceFusionWorkspace, or "
+            "SpecializedAllReduceFusionWorkspace"
         )

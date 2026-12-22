@@ -6,7 +6,6 @@ you may not use this file except in compliance with the License.
 """
 
 import functools
-import inspect
 import math
 import warnings
 from dataclasses import replace
@@ -14,27 +13,58 @@ from typing import Any, ClassVar, Literal, Optional, Protocol, Tuple, Union, ove
 
 import torch
 
-from ...api_logging import flashinfer_api
+from ._decode_fp8_sm90 import (
+    _mla_dec_fp8q_sm90_dispatch,
+    _mla_dec_fp8q_sm90_prepare,
+)
+
+from ...api_logging import (
+    _warn_from_external_caller,
+    flashinfer_api,
+    warn_experimental_backend_once,
+)
 from ...trace.templates.attention import mla_paged_decode_trace
-from ...utils import determine_mla_backend, get_compute_capability
-from ._backends._capabilities import MLAPlanCapabilities
+from ...utils import get_compute_capability
+from ._backends._capabilities import (
+    _BackendPlanUnsupportedError,
+    MLAPlanCapabilities,
+    plan_capability_rejection_reason,
+)
 from ._backends.cutlass_backend import _BatchMLAPagedAttentionCutlassBackend
+from ._backends.cute_dsl_modular_backend import (
+    _BatchMLAPagedAttentionCuteDslModularBackend,
+)
+from ._backends.cute_dsl_monolithic_backend import (
+    _BatchMLAPagedAttentionCuteDslMonolithicBackend,
+)
+from ._backends.cute_dsl_rubin_mtp_backend import (
+    _BatchMLAPagedAttentionCuteDslRubinMtpBackend,
+)
 from ._backends.cutile_backend import (
-    _CUTILE_SUPPORTED_COMPUTE_CAPABILITIES,
     _BatchMLAPagedAttentionCutileBackend,
 )
 from ._backends.fa2_backend import _BatchMLAPagedAttentionFa2Backend
 from ._backends.fa3_backend import _BatchMLAPagedAttentionFa3Backend
+from ._backends.trtllm_gen_backend import _BatchMLAPagedAttentionTrtllmGenBackend
+from ._backends.xqa_backend import _BatchMLAPagedAttentionXqaBackend
 from ._contracts import (
+    MLABmmScale,
     MLAInputContract,
     MLAPlanMetadata,
     _resolve_structural_mla_input,
     _structural_mla_input_facts,
 )
 from ._planning import _MLAPlanArguments
+from ._auto_policy import (
+    _BatchMLAPagedAttentionAutoBackend,
+    _BatchMLAPagedAttentionAutotuneBackend,
+)
 
 
 class _PlannedBackend(Protocol):
+    _backend: str
+    _plan_capabilities: ClassVar[MLAPlanCapabilities]
+
     def run_from_wrapper(
         self,
         *,
@@ -51,18 +81,61 @@ class _PlannedBackend(Protocol):
         ckv_scale: Optional[float],
         ckv_scale_arr: Optional[torch.Tensor],
         kpe_scale: Optional[float],
+        sinks: Optional[torch.Tensor],
+        skip_softmax_threshold_scale_factor: Optional[float],
+        bmm1_scale: Optional[MLABmmScale],
+        bmm2_scale: Optional[MLABmmScale],
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]: ...
 
 
 class _WrapperBackendType(Protocol):
-    _plan_capabilities: ClassVar[MLAPlanCapabilities]
-
     @classmethod
     def plan_from_wrapper(cls, args: _MLAPlanArguments) -> _PlannedBackend: ...
 
 
+class _ConcreteWrapperBackendType(_WrapperBackendType, Protocol):
+    _plan_capabilities: ClassVar[MLAPlanCapabilities]
+
+
 def _get_compute_capability(device: torch.device):
     return get_compute_capability(device)
+
+
+class _BatchMLAPagedAttentionCuteDslBackend:
+    """Compatibility planner for the ``cute-dsl`` backend family alias."""
+
+    _candidate_types: ClassVar[tuple[type[_ConcreteWrapperBackendType], ...]] = (
+        _BatchMLAPagedAttentionCuteDslMonolithicBackend,
+        _BatchMLAPagedAttentionCuteDslModularBackend,
+        _BatchMLAPagedAttentionCuteDslRubinMtpBackend,
+    )
+
+    @classmethod
+    def plan_from_wrapper(cls, plan_args: _MLAPlanArguments) -> _PlannedBackend:
+        """Lower the family alias to one concrete CuTe DSL backend."""
+        candidate_types = cls._candidate_types
+
+        if plan_args.use_sinks:
+            sink_candidate_types = tuple(
+                backend_type
+                for backend_type in candidate_types
+                if backend_type._plan_capabilities.supports_sinks
+            )
+            if sink_candidate_types:
+                candidate_types = sink_candidate_types
+
+        typed_rejections: list[str] = []
+        for backend_type in candidate_types:
+            capabilities = backend_type._plan_capabilities
+            try:
+                if reason := plan_capability_rejection_reason(plan_args, capabilities):
+                    raise _BackendPlanUnsupportedError(reason)
+                return backend_type.plan_from_wrapper(plan_args)
+            except _BackendPlanUnsupportedError as exc:
+                typed_rejections.append(f"{capabilities.backend_name}: {exc}")
+                continue
+
+        raise _BackendPlanUnsupportedError("; ".join(typed_rejections))
 
 
 _BACKEND_TYPES: dict[str, type[_WrapperBackendType]] = {
@@ -70,28 +143,22 @@ _BACKEND_TYPES: dict[str, type[_WrapperBackendType]] = {
     "fa3": _BatchMLAPagedAttentionFa3Backend,
     "cutlass": _BatchMLAPagedAttentionCutlassBackend,
     "cutile": _BatchMLAPagedAttentionCutileBackend,
+    "trtllm-gen": _BatchMLAPagedAttentionTrtllmGenBackend,
+    "xqa": _BatchMLAPagedAttentionXqaBackend,
+    "cute-dsl-monolithic": _BatchMLAPagedAttentionCuteDslMonolithicBackend,
+    "cute-dsl-modular": _BatchMLAPagedAttentionCuteDslModularBackend,
+    "cute-dsl-rubin-mtp": _BatchMLAPagedAttentionCuteDslRubinMtpBackend,
+    "autotune": _BatchMLAPagedAttentionAutotuneBackend,  # dispatch wrapper, see _auto_policy.py
+    "auto": _BatchMLAPagedAttentionAutoBackend,  # dispatch wrapper, see _auto_policy.py
+    "cute-dsl": _BatchMLAPagedAttentionCuteDslBackend,  # dispatch wrapper
 }
+
 
 _MIRRORED_BACKEND_ATTRS = (
     "_cached_module",
     "_int_workspace_buffer",
     "_pin_memory_int_workspace_buffer",
 )
-
-
-def _warn_from_external_caller(message: str, category: type[Warning]) -> None:
-    """Warn at the first caller outside the local and API-logging wrappers."""
-
-    frame = inspect.currentframe()
-    stacklevel = 1
-    internal_modules = {__name__, flashinfer_api.__module__}
-    try:
-        while frame is not None and frame.f_globals.get("__name__") in internal_modules:
-            stacklevel += 1
-            frame = frame.f_back
-    finally:
-        del frame
-    warnings.warn(message, category, stacklevel=stacklevel)
 
 
 def _warn_on_positional_mla_arguments(method: Any) -> Any:
@@ -114,48 +181,19 @@ class BatchMLAPagedAttentionWrapper:
     projections are absorbed before attention. For the non-absorbed MLA
     prefill path, use the appropriate prefill wrapper instead.
 
-    The planned-wrapper surface owns FA2, FA3, CUTLASS, and cuTile planning
-    and execution. Call :meth:`plan` once with canonical metadata before
-    invoking :meth:`run`; the plan captures the supported input/output contract
-    and the concrete backend's metadata representation.
+    The planned-wrapper surface owns FA2, FA3, CUTLASS, cuTile, TRTLLM-GEN,
+    XQA, and CuTe DSL planning and execution. Call :meth:`plan` once with
+    canonical metadata before invoking :meth:`run`; the plan captures the
+    supported input/output contract and the concrete backend's metadata
+    representation.
 
     See :ref:`MLA Page Layout <mla-page-layout>` for the paged KV-cache layout
-    and the `FlashInfer MLA blog post
-    <http://flashinfer.ai/2025/02/10/flashinfer-deepseek-mla.html>`_ for the
+    and the `FlashInfer 0.2 release post
+    <https://flashinfer.ai/2024/12/16/flashinfer-v02-release.html#fused-multi-head-latent-attention-mla-decoding-kernel>`_ for the
     computation and Matrix Absorption background.
     """
 
-    _blackwell_auto_fallback_warned: bool = False
     _legacy_plan_warned: bool = False
-
-    @classmethod
-    def _maybe_warn_blackwell_auto_fallback(
-        cls, device: torch.device, selected_backend: str
-    ) -> None:
-        if cls._blackwell_auto_fallback_warned:
-            return
-        major, minor = _get_compute_capability(device)
-        if major < 10:
-            return
-        cls._blackwell_auto_fallback_warned = True
-        if (major, minor) in _CUTILE_SUPPORTED_COMPUTE_CAPABILITIES:
-            in_wrapper_alternative = (
-                "backend='cutile' is the native in-wrapper cuda.tile alternative."
-            )
-        else:
-            in_wrapper_alternative = (
-                "backend='cutlass' is the closest in-wrapper alternative but may be "
-                "slower than this fallback for decode shapes."
-            )
-        warnings.warn(
-            f"BatchMLAPagedAttentionWrapper: backend='auto' selected "
-            f"'{selected_backend}' on SM{major}{minor}, which is not Blackwell-native "
-            f"and gives poor MLA decode performance. For decode, use "
-            f"flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla "
-            f"(Blackwell-native trtllm-gen); {in_wrapper_alternative}",
-            UserWarning,
-            stacklevel=3,
-        )
 
     @classmethod
     def _warn_legacy_plan_once(cls) -> None:
@@ -228,6 +266,7 @@ class BatchMLAPagedAttentionWrapper:
         kv_indices: Optional[torch.Tensor] = None,
         kv_len_arr: Optional[torch.Tensor] = None,
         backend: str = "auto",
+        fp8q_backend: str = "auto",
     ) -> None:
         r"""Construct a planned MLA wrapper.
 
@@ -250,15 +289,40 @@ class BatchMLAPagedAttentionWrapper:
         kv_len_arr : Optional[torch.Tensor]
             Caller-reserved ``int32`` buffer of shape ``[batch_size]`` for CSR
             KV lengths. Used only with CUDA graphs.
-        backend : {"auto", "fa2", "fa3", "cutlass", "cutile"}
-            Requested concrete backend. ``"auto"`` selects the architecture
-            default exposed by :func:`flashinfer.utils.determine_mla_backend`.
-            Explicit CUTLASS callers should plan with canonical dense metadata;
-            its historical planless ``run`` path remains deprecated.
-            Explicit cuTile callers should plan packed or split FP16/BF16
-            DeepSeek MLA decode inputs with canonical dense or CSR metadata.
-            cuTile is not selected automatically.
+        backend : {"auto", "autotune", "fa2", "fa3", "cutlass", "cutile", "trtllm-gen", "xqa", "cute-dsl", "cute-dsl-monolithic", "cute-dsl-modular", "cute-dsl-rubin-mtp"}
+            Requested policy or concrete backend. ``"auto"`` selects a backend
+            in :meth:`plan` based on architecture and request facts.
+            See ``_auto_policy.py``.
+            Explicit requests remain strict; ``"cute-dsl"`` is a family alias.
+            ``"cute-dsl-rubin-mtp"`` supports SM107 causal absorbed MLA with
+            uniform Q=2/4, 128 heads, latent/RoPE widths 512/64, page size
+            64/128, and FP8 E4M3 query, KV, and output tensors. It requires
+            a CuTe DSL compiler with native SM107 and mixed-CGA support.
+            ``"autotune"`` benchmarks and selects among eligible backends during
+            :meth:`run` inside ``with flashinfer.autotune(True):``.
+            See ``_auto_policy.py``.
+            Canonical dense or CSR metadata is accepted; independent split query
+            or KV storage requires a backend with native split-input support.
+            Existing non-FA graph plans allow one plan per wrapper. Use a new
+            wrapper when preparing a different backend for a new capture.
+        fp8q_backend : {"auto", "specialized", "dequant"}
+            Execution selector for the SM90 E4M3-query/E4M3-cache route with
+            BF16 output; separate from the planner ``backend``. ``"auto"``
+            uses the all-FP8 kernel when eligible, otherwise dequantises Q for
+            the stock plan. ``"specialized"`` raises rather than substituting
+            that fallback. ``"dequant"`` never prepares the all-FP8 kernel.
         """
+        if fp8q_backend not in ("auto", "specialized", "dequant"):
+            raise ValueError(
+                "fp8q_backend must be one of ('auto', 'specialized', "
+                "'dequant'), got %r" % (fp8q_backend,)
+            )
+        # SM90 fp8-query fast-path selector (orthogonal to `backend`, which
+        # names the PLANNER backend): 'auto' = guarded dispatch with
+        # fail-closed dequant fallback; 'specialized' = explicit selection,
+        # never silently swapped (ineligible plans/calls raise); 'dequant' =
+        # never prepare the fast path.
+        self._fp8q_backend = fp8q_backend
         self._float_workspace_buffer = float_workspace_buffer
         self.device = float_workspace_buffer.device
         self._use_cuda_graph = use_cuda_graph
@@ -266,19 +330,19 @@ class BatchMLAPagedAttentionWrapper:
         self._kv_indptr_buf = kv_indptr
         self._kv_indices_buf = kv_indices
         self._kv_len_arr_buf = kv_len_arr
-        self._requested_backend = backend
-        if backend == "auto":
-            self._backend = determine_mla_backend(self.device)
-            self._maybe_warn_blackwell_auto_fallback(self.device, self._backend)
-        elif backend in _BACKEND_TYPES:
+        if backend in _BACKEND_TYPES:
+            self._backend_type = _BACKEND_TYPES[backend]
             self._backend = backend
         else:
+            accepted = sorted(_BACKEND_TYPES)
             raise ValueError(
-                "backend must be one of 'auto', 'fa2', 'fa3', 'cutlass', or "
-                "'cutile', "
-                f"got {backend!r}."
+                "backend must be one of "
+                + ", ".join(repr(name) for name in accepted)
+                + f", got {backend!r}."
             )
         self._planned_backend: Optional[_PlannedBackend] = None
+        self._planned_backend_name: Optional[str] = None
+        self._planned_backend_capabilities: Optional[MLAPlanCapabilities] = None
         self._input_contract: Optional[MLAInputContract] = None
         self._planned_query_layout: Optional[Literal["packed", "split"]] = None
         self._planned_kv_cache_layout: Optional[Literal["packed", "split"]] = None
@@ -307,8 +371,12 @@ class BatchMLAPagedAttentionWrapper:
         lse_mode: Literal["none", "base2", "basee"] = "none",
         output_dtype: Optional[torch.dtype] = None,
         output_scale: Literal["none", "per-tensor"] = "none",
-        scale_mode: Literal["default", "kv-per-tensor"] = "default",
+        scale_mode: Literal[
+            "default", "kv-per-tensor", "bmm-scalar", "bmm-tensor"
+        ] = "default",
         skip_softmax: bool = False,
+        enable_pdl: Optional[bool] = None,
+        use_sinks: bool = False,
     ) -> None: ...
 
     # Legacy flat-metadata compatibility: canonical CSR metadata, native for
@@ -335,8 +403,12 @@ class BatchMLAPagedAttentionWrapper:
         lse_mode: Literal["none", "base2", "basee"] = "none",
         output_dtype: Optional[torch.dtype] = None,
         output_scale: Literal["none", "per-tensor"] = "none",
-        scale_mode: Literal["default", "kv-per-tensor"] = "default",
+        scale_mode: Literal[
+            "default", "kv-per-tensor", "bmm-scalar", "bmm-tensor"
+        ] = "default",
         skip_softmax: bool = False,
+        enable_pdl: Optional[bool] = None,
+        use_sinks: bool = False,
     ) -> None: ...
 
     # Legacy flat-metadata compatibility: canonical dense page-table metadata,
@@ -363,8 +435,12 @@ class BatchMLAPagedAttentionWrapper:
         lse_mode: Literal["none", "base2", "basee"] = "none",
         output_dtype: Optional[torch.dtype] = None,
         output_scale: Literal["none", "per-tensor"] = "none",
-        scale_mode: Literal["default", "kv-per-tensor"] = "default",
+        scale_mode: Literal[
+            "default", "kv-per-tensor", "bmm-scalar", "bmm-tensor"
+        ] = "default",
         skip_softmax: bool = False,
+        enable_pdl: Optional[bool] = None,
+        use_sinks: bool = False,
     ) -> None: ...
 
     @_warn_on_positional_mla_arguments
@@ -395,8 +471,12 @@ class BatchMLAPagedAttentionWrapper:
         lse_mode: Literal["none", "base2", "basee"] = "none",
         output_dtype: Optional[torch.dtype] = None,
         output_scale: Literal["none", "per-tensor"] = "none",
-        scale_mode: Literal["default", "kv-per-tensor"] = "default",
+        scale_mode: Literal[
+            "default", "kv-per-tensor", "bmm-scalar", "bmm-tensor"
+        ] = "default",
         skip_softmax: bool = False,
+        enable_pdl: Optional[bool] = None,
+        use_sinks: bool = False,
     ) -> None:
         r"""Plan a concrete MLA backend from canonical metadata.
 
@@ -412,15 +492,40 @@ class BatchMLAPagedAttentionWrapper:
         normalized to the device required by the selected backend; tensors on
         another accelerator device are rejected. Passing flat CSR or dense
         metadata fields remains supported for compatibility, but is deprecated
-        in favor of the ``metadata=`` object form.
+        in favor of the ``metadata=`` object form. TRTLLM-GEN, XQA, and CuTe
+        DSL CUDA graph plans require supplied contiguous ``int32`` dense
+        metadata on the wrapper device. Retain and update those device tensors
+        in place for replay; CPU and CSR-only graph metadata are rejected.
+        Query offsets and lengths must remain fixed after graph planning,
+        except for the CuTe DSL monolithic case described under ``max_q_len``.
+        ``backend="autotune"`` instead snapshots metadata during planning;
+        modifying caller metadata does not update that plan. Replan eagerly,
+        or create a new wrapper for a different CUDA graph workload.
+
+        SM90 fp8-query fast path under CUDA graphs: on a
+        ``use_cuda_graph=True`` wrapper the fast path's prepared metadata
+        (block table, sequence lengths) lives in wrapper-owned buffers whose
+        addresses never change. A successful replan at the prepared buffer
+        geometry (same batch size, query length, and table width) refreshes
+        those buffers' contents in place, so previously captured graphs
+        replay the NEW plan. A successful replan that cannot be refreshed
+        through those buffers — a different geometry, or a plan outside the
+        fast-path contract — leaves their contents untouched and INVALIDATES
+        previously captured graphs: their replays keep computing the
+        previous plan's values, so discard them and capture anew. A FAILED
+        (backend-rejected) replan restores the buffer contents, and existing
+        captures stay valid.
 
         The plan also declares the later :meth:`run` contract. In particular,
         ``query_layout``, ``kv_cache_layout``, ``lse_mode``, ``output_dtype``,
-        ``output_scale``, and ``scale_mode`` must agree with the subsequent
-        call. Canonical metadata defaults to packed inputs; the legacy flat
-        forms retain their historical split-input defaults. Deprecated flat
-        CSR plans also temporarily retain dynamic LSE behavior on FA2/FA3 and
-        emit a warning when it is used.
+        ``output_scale``, ``scale_mode``, ``skip_softmax``, and ``use_sinks``
+        must agree with the subsequent call. Backends may also consume
+        ``enable_pdl`` at plan time. Sequence variability is inferred from
+        canonical metadata by backends that require a specialized plan.
+        Canonical metadata defaults to packed inputs; the legacy flat forms
+        retain their historical split-input defaults. Deprecated flat CSR plans
+        also temporarily retain dynamic LSE behavior on FA2/FA3 and emit a
+        warning when it is used.
 
         Parameters
         ----------
@@ -432,7 +537,15 @@ class BatchMLAPagedAttentionWrapper:
             Deprecated flat dense page-table metadata fields.
         max_q_len : Optional[int]
             Maximum dense query length; inferred from query metadata when
-            omitted.
+            omitted. For CuTe DSL monolithic plans created with nonuniform
+            query lengths, this also sets the per-request CUDA graph launch
+            capacity. Those plans may update query offsets in place while
+            preserving batch size, total tokens, tensor addresses/shapes, and
+            positive request lengths within this capacity. Initially uniform
+            plans keep query lengths fixed. Other selected backends retain
+            their own graph contracts; automatic selection does not guarantee
+            support for query redistribution. Direct graph replay does not
+            validate updated offsets in Python.
         num_heads : Optional[int]
             Number of query heads.
         head_dim_ckv, head_dim_kpe : Optional[int]
@@ -453,12 +566,18 @@ class BatchMLAPagedAttentionWrapper:
             Required log-sum-exp output mode.
         output_dtype : Optional[torch.dtype]
             Required output dtype; defaults to ``q_data_type``.
+            Set ``torch.float8_e4m3fn`` for Rubin MTP; monolithic CuTe also
+            supports this output dtype, while modular CuTe requires FP16/BF16.
         output_scale : {"none", "per-tensor"}
             Required output scaling mode.
-        scale_mode : {"default", "kv-per-tensor"}
-            Required KV-scale mode for subsequent :meth:`run` calls.
+        scale_mode : {"default", "kv-per-tensor", "bmm-scalar", "bmm-tensor"}
+            Required KV or BMM scale mode for subsequent :meth:`run` calls.
+            TRTLLM-GEN supports ``"bmm-tensor"`` for FP8 query/KV inputs.
         skip_softmax : bool
             Whether the plan must support the skip-softmax threshold feature.
+        enable_pdl, use_sinks : optional
+            Backend-specific planning controls. A backend that does not support
+            a non-default value rejects it during planning.
 
         Notes
         -----
@@ -466,6 +585,25 @@ class BatchMLAPagedAttentionWrapper:
         ``plan()`` parameters. Flat metadata arguments are also deprecated;
         use an ``MLAPlanMetadata`` object instead.
         """
+        previous_backend = getattr(self, "_planned_backend", None)
+        previous_backend_name = getattr(self, "_planned_backend_name", None)
+        previous_backend_capabilities = getattr(
+            self, "_planned_backend_capabilities", None
+        )
+        if (
+            self._use_cuda_graph
+            and previous_backend is not None
+            and (
+                previous_backend_capabilities is None
+                or not previous_backend_capabilities.supports_cuda_graph_replan
+            )
+        ):
+            raise RuntimeError(
+                f"CUDA graph plans for backend {previous_backend_name!r} "
+                "cannot replan because captured metadata pointers must remain "
+                "stable."
+            )
+
         # ---------------------------------------------------------------------------
         # Normalize metadata and handle legacy forms
         # ---------------------------------------------------------------------------
@@ -537,12 +675,105 @@ class BatchMLAPagedAttentionWrapper:
             query_layout = "split" if legacy_flat else "packed"
         if kv_cache_layout is None:
             kv_cache_layout = "split" if legacy_flat else "packed"
+        _fp8q_sm90_explicit_output_dtype = output_dtype
         output_dtype = q_data_type if output_dtype is None else output_dtype
-        if kv_data_type == torch.float8_e4m3fn and scale_mode == "default":
+        # mla_decode_fp8_paged_sm90: fp8 Q over an fp8 packed paged cache on
+        # SM90, where no stock backend has an fp8-Q MLA form. The underlying
+        # plan is made for the exact bf16-dequantised query (bf16 holds every
+        # e4m3 value exactly) with bf16 output; run() dispatches the
+        # specialized all-fp8 kernel at the supported contract and otherwise
+        # dequantises Q into this stock plan (see
+        # flashinfer/mla/_batch_mla/_decode_fp8_sm90.py).
+        self._mla_dec_fp8q_sm90_state = None
+        self._mla_dec_fp8q_sm90_requested = False
+        _fp8q_sm90_prospective = False
+        _fp8q_sm90_prospective_state = None
+        _fp8q_sm90_graph_buf_snapshot = None
+
+        def _fp8q_restore_graph_bufs() -> None:
+            # A rejected replan must leave every buffer a captured graph
+            # reads unchanged, WHATEVER step rejected it: the fp8-Q prepare
+            # itself, plan-argument validation (_MLAPlanArguments), or the
+            # backend plan. The specialized state is only held in locals
+            # until the backend plan succeeds, but prepare rewrites the
+            # reused block-table and sequence-length buffer CONTENTS in
+            # place; restore the snapshot so a graph captured from the
+            # previous plan does not replay with the rejected plan's page
+            # IDs and lengths.
+            if _fp8q_sm90_graph_buf_snapshot:
+                _fp8q_bufs = getattr(self, "_mla_dec_fp8q_sm90_bufs", None) or {}
+                for _name, _saved in _fp8q_sm90_graph_buf_snapshot.items():
+                    _live = _fp8q_bufs.get(_name)
+                    if (
+                        isinstance(_live, torch.Tensor)
+                        and _live.shape == _saved.shape
+                        and _live.dtype == _saved.dtype
+                    ):
+                        _live.copy_(_saved)
+
+        if (
+            q_data_type == torch.float8_e4m3fn
+            and kv_data_type == torch.float8_e4m3fn
+            and _fp8q_sm90_explicit_output_dtype in (None, torch.bfloat16)
+            and _get_compute_capability(self.device) == (9, 0)
+        ):
+            _fp8q_sm90_prospective = True
+            if self._use_cuda_graph:
+                # prepare below rewrites the reused block-table and
+                # sequence-length buffers IN PLACE when the geometry matches.
+                # A graph captured from the previous plan reads those
+                # buffers, so snapshot their contents: if ANY later step
+                # rejects this plan — prepare itself, plan-argument
+                # validation (_MLAPlanArguments), or the backend plan — they
+                # are restored (_fp8q_restore_graph_bufs) and the old
+                # capture stays valid.
+                _fp8q_bufs = getattr(self, "_mla_dec_fp8q_sm90_bufs", None) or {}
+                _fp8q_sm90_graph_buf_snapshot = {
+                    name: _fp8q_bufs[name].clone()
+                    for name in ("block_table", "seq_lens")
+                    if isinstance(_fp8q_bufs.get(name), torch.Tensor)
+                }
+            try:
+                _mla_dec_fp8q_sm90_prepare(
+                    self,
+                    plan_metadata,
+                    num_heads,
+                    head_dim_ckv,
+                    head_dim_kpe,
+                    page_size,
+                    causal,
+                    sm_scale,
+                    lse_mode,
+                    skip_softmax,
+                    use_sinks,
+                    _fp8q_sm90_explicit_output_dtype,
+                    use_profiler=use_profiler,
+                )
+            except Exception:
+                # e.g. fp8q_backend='specialized' raising after a partial
+                # in-place refresh: the capture must keep its plan intact.
+                _fp8q_restore_graph_bufs()
+                raise
+            # Hold the prospective fast-path decision in locals until the
+            # backend plan below validates and succeeds: a plan the backend
+            # rejects must not leave fresh specialized state (or the
+            # requested flag) next to the previous backend plan, which run()
+            # would then mix.
+            _fp8q_sm90_prospective_state = self._mla_dec_fp8q_sm90_state
+            self._mla_dec_fp8q_sm90_state = None
+            q_data_type = torch.bfloat16
+            output_dtype = torch.bfloat16
+        if (
+            kv_data_type == torch.float8_e4m3fn
+            and scale_mode == "default"
+            and not (
+                q_data_type == torch.float8_e4m3fn
+                and _get_compute_capability(self.device) in ((10, 0), (10, 3), (10, 7))
+            )
+        ):
             # Existing FP8 callers always supply CKV/KPE scales at run time.
             scale_mode = "kv-per-tensor"
 
-        previous_backend = getattr(self, "_planned_backend", None)
         graph_plan_int_workspace_buffer = None
         if (
             self._use_cuda_graph
@@ -552,118 +783,110 @@ class BatchMLAPagedAttentionWrapper:
         ):
             graph_plan_int_workspace_buffer = previous_backend._int_workspace_buffer
 
-        backend_type = _BACKEND_TYPES[self._backend]
-        planned_capabilities = backend_type._plan_capabilities
-        planned_query_layout: Literal["packed", "split"] = (
-            "packed" if planned_capabilities.requires_packed_query else "split"
-        )
-        planned_kv_cache_layout: Literal["packed", "split"] = (
-            "packed" if planned_capabilities.requires_packed_kv_cache else "split"
-        )
-        input_contract = MLAInputContract(
-            lse_mode=lse_mode,
-            output_dtype=output_dtype,
-            output_scale=output_scale,
-            scale_mode=scale_mode,
-            query_layout=query_layout,
-            kv_cache_layout=kv_cache_layout,
-            head_dim_ckv=head_dim_ckv,
-            head_dim_kpe=head_dim_kpe,
-        )
-
-        # ---------------------------------------------------------------------------
-        # Lower wrapper inputs to backend plan arguments
-        # ---------------------------------------------------------------------------
-        kv_layout: Literal["combined", "independent-split"] = (
-            "combined" if kv_cache_layout == "packed" else "independent-split"
-        )
-        plan_args = _MLAPlanArguments(
-            metadata=plan_metadata,
-            num_heads=num_heads,
-            head_dim_ckv=head_dim_ckv,
-            head_dim_kpe=head_dim_kpe,
-            page_size=page_size,
-            causal=causal,
-            sm_scale=sm_scale,
-            q_data_type=q_data_type,
-            kv_data_type=kv_data_type,
-            query_kind=("packed" if query_layout == "packed" else "independent-split"),
-            kv_kind=("packed" if kv_cache_layout == "packed" else "independent-split"),
-            query_layout=query_layout,
-            kv_cache_layout=kv_cache_layout,
-            lse_mode=lse_mode,
-            kv_layout=kv_layout,
-            output_dtype=output_dtype,
-            output_scale=output_scale,
-            scale_mode=scale_mode,
-            skip_softmax=skip_softmax,
-            use_profiler=use_profiler,
-            legacy_flat_csr=legacy_flat_csr,
-            _float_workspace_buffer=self._float_workspace_buffer,
-            _use_cuda_graph=self._use_cuda_graph,
-            _qo_indptr_buf=self._qo_indptr_buf,
-            _kv_indptr_buf=self._kv_indptr_buf,
-            _kv_indices_buf=self._kv_indices_buf,
-            _kv_len_arr_buf=self._kv_len_arr_buf,
-            _graph_plan_int_workspace_buffer=graph_plan_int_workspace_buffer,
-        )
-
-        # ---------------------------------------------------------------------------
-        # Enforce CUDA graph replanning constraints
-        # ---------------------------------------------------------------------------
-        planned_backend_name = getattr(
-            getattr(self, "_planned_backend", None), "_backend", None
-        )
-        if (
-            self._use_cuda_graph
-            and getattr(self, "_planned_backend", None) is not None
-            and planned_backend_name in ("cutlass", "cutile")
-        ):
-            graph_backend_name = (
-                "CUTLASS" if planned_backend_name == "cutlass" else "cuTile"
-            )
-            raise RuntimeError(
-                f"CUDA graph {graph_backend_name} plans cannot replan because "
-                "dense metadata "
-                "pointers must remain stable."
-            )
-
-        # ---------------------------------------------------------------------------
-        # Plan with the selected backend
-        # ---------------------------------------------------------------------------
-        graph_workspace_snapshot = None
-        if graph_plan_int_workspace_buffer is not None:
-            prior_plan_workspace_bytes = int(
-                getattr(previous_backend, "_staged_int_workspace_bytes", 0)
-            )
-            if not (
-                0
-                <= prior_plan_workspace_bytes
-                <= graph_plan_int_workspace_buffer.numel()
-            ):
-                raise RuntimeError(
-                    "previous CUDA graph plan has an invalid device int workspace "
-                    "usage size."
-                )
-            graph_workspace_snapshot = graph_plan_int_workspace_buffer[
-                :prior_plan_workspace_bytes
-            ].clone()
+        # Everything from here through the backend plan is one rollback
+        # transaction for the fp8-Q graph buffers: the input contract,
+        # plan-argument VALIDATION (_MLAPlanArguments.__post_init__, e.g. an
+        # unsupported scale_mode), and the backend plan itself can all reject
+        # the plan AFTER prepare refreshed the captured buffers in place.
         try:
-            planned_backend = backend_type.plan_from_wrapper(plan_args)
+            input_contract = MLAInputContract(
+                lse_mode=lse_mode,
+                output_dtype=output_dtype,
+                output_scale=output_scale,
+                scale_mode=scale_mode,
+                query_layout=query_layout,
+                kv_cache_layout=kv_cache_layout,
+                head_dim_ckv=head_dim_ckv,
+                head_dim_kpe=head_dim_kpe,
+                skip_softmax=skip_softmax,
+                use_sinks=use_sinks,
+            )
+
+            # -----------------------------------------------------------------------
+            # Lower wrapper inputs to backend plan arguments
+            # -----------------------------------------------------------------------
+            kv_layout: Literal["combined", "independent-split"] = (
+                "combined" if kv_cache_layout == "packed" else "independent-split"
+            )
+            plan_args = _MLAPlanArguments(
+                metadata=plan_metadata,
+                num_heads=num_heads,
+                head_dim_ckv=head_dim_ckv,
+                head_dim_kpe=head_dim_kpe,
+                page_size=page_size,
+                causal=causal,
+                sm_scale=sm_scale,
+                q_data_type=q_data_type,
+                kv_data_type=kv_data_type,
+                query_kind=(
+                    "packed" if query_layout == "packed" else "independent-split"
+                ),
+                kv_kind=(
+                    "packed" if kv_cache_layout == "packed" else "independent-split"
+                ),
+                query_layout=query_layout,
+                kv_cache_layout=kv_cache_layout,
+                lse_mode=lse_mode,
+                kv_layout=kv_layout,
+                output_dtype=output_dtype,
+                output_scale=output_scale,
+                scale_mode=scale_mode,
+                skip_softmax=skip_softmax,
+                enable_pdl=enable_pdl,
+                use_sinks=use_sinks,
+                use_profiler=use_profiler,
+                legacy_flat_csr=legacy_flat_csr,
+                _float_workspace_buffer=self._float_workspace_buffer,
+                _use_cuda_graph=self._use_cuda_graph,
+                _qo_indptr_buf=self._qo_indptr_buf,
+                _kv_indptr_buf=self._kv_indptr_buf,
+                _kv_indices_buf=self._kv_indices_buf,
+                _kv_len_arr_buf=self._kv_len_arr_buf,
+                _graph_plan_int_workspace_buffer=graph_plan_int_workspace_buffer,
+                _previous_backend_name=previous_backend_name,
+            )
+
+            # -----------------------------------------------------------------------
+            # Plan with the selected backend
+            # -----------------------------------------------------------------------
+            planned_backend = self._backend_type.plan_from_wrapper(plan_args)
         except Exception:
-            if graph_workspace_snapshot is not None:
-                graph_plan_int_workspace_buffer[
-                    : graph_workspace_snapshot.numel()
-                ].copy_(graph_workspace_snapshot)
+            _fp8q_restore_graph_bufs()
             raise
+        capabilities = planned_backend._plan_capabilities
+        if capabilities.is_experimental:
+            warn_experimental_backend_once(
+                "BatchMLAPagedAttentionWrapper",
+                capabilities.backend_name,
+                automatic=self._backend_type is _BatchMLAPagedAttentionAutoBackend,
+            )
 
         # ---------------------------------------------------------------------------
         # Publish the successful plan state
         # ---------------------------------------------------------------------------
+        if _fp8q_sm90_prospective:
+            self._mla_dec_fp8q_sm90_requested = True
+            self._mla_dec_fp8q_sm90_state = _fp8q_sm90_prospective_state
+        self._backend = planned_backend._backend
         self._planned_backend = planned_backend
+        self._planned_backend_name = planned_backend._backend
+        self._planned_backend_capabilities = planned_backend._plan_capabilities
         self._input_contract = input_contract
-        self._planned_query_layout = planned_query_layout
-        self._planned_kv_cache_layout = planned_kv_cache_layout
+        self._planned_query_layout = (
+            "packed"
+            if planned_backend._plan_capabilities.requires_packed_query
+            else "split"
+        )
+        self._planned_kv_cache_layout = (
+            "packed"
+            if planned_backend._plan_capabilities.requires_packed_kv_cache
+            else "split"
+        )
+        if self._backend_type is _BatchMLAPagedAttentionAutotuneBackend:
+            # A policy has no selected backend layout at plan time. Preserve
+            # the declared representation for each candidate's adapter.
+            self._planned_query_layout = query_layout
+            self._planned_kv_cache_layout = kv_cache_layout
         self._publish_backend_mirrors(planned_backend)
         self._legacy_flat_csr_plan = legacy_flat_csr
         self._qo_indptr_buf = getattr(
@@ -706,6 +929,11 @@ class BatchMLAPagedAttentionWrapper:
         ckv_scale: Optional[float] = None,
         ckv_scale_arr: Optional[torch.Tensor] = None,
         kpe_scale: Optional[float] = None,
+        sinks: Optional[torch.Tensor] = None,
+        skip_softmax_threshold_scale_factor: Optional[float] = None,
+        bmm1_scale: Optional[MLABmmScale] = None,
+        bmm2_scale: Optional[MLABmmScale] = None,
+        q_scale: Optional[Union[float, torch.Tensor]] = None,
     ) -> torch.Tensor: ...
 
     # Output-and-LSE form -- ``return_lse=True`` returns ``(output, lse)``.
@@ -727,6 +955,11 @@ class BatchMLAPagedAttentionWrapper:
         ckv_scale: Optional[float] = None,
         ckv_scale_arr: Optional[torch.Tensor] = None,
         kpe_scale: Optional[float] = None,
+        sinks: Optional[torch.Tensor] = None,
+        skip_softmax_threshold_scale_factor: Optional[float] = None,
+        bmm1_scale: Optional[MLABmmScale] = None,
+        bmm2_scale: Optional[MLABmmScale] = None,
+        q_scale: Optional[Union[float, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]: ...
 
     # Deprecated separate-tensor output-only form. Pass split pairs through
@@ -750,6 +983,11 @@ class BatchMLAPagedAttentionWrapper:
         ckv_scale: Optional[float] = None,
         ckv_scale_arr: Optional[torch.Tensor] = None,
         kpe_scale: Optional[float] = None,
+        sinks: Optional[torch.Tensor] = None,
+        skip_softmax_threshold_scale_factor: Optional[float] = None,
+        bmm1_scale: Optional[MLABmmScale] = None,
+        bmm2_scale: Optional[MLABmmScale] = None,
+        q_scale: Optional[Union[float, torch.Tensor]] = None,
     ) -> torch.Tensor: ...
 
     # Deprecated separate-tensor output-and-LSE form. Pass split pairs through
@@ -773,6 +1011,11 @@ class BatchMLAPagedAttentionWrapper:
         ckv_scale: Optional[float] = None,
         ckv_scale_arr: Optional[torch.Tensor] = None,
         kpe_scale: Optional[float] = None,
+        sinks: Optional[torch.Tensor] = None,
+        skip_softmax_threshold_scale_factor: Optional[float] = None,
+        bmm1_scale: Optional[MLABmmScale] = None,
+        bmm2_scale: Optional[MLABmmScale] = None,
+        q_scale: Optional[Union[float, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]: ...
 
     @_warn_on_positional_mla_arguments
@@ -797,6 +1040,11 @@ class BatchMLAPagedAttentionWrapper:
         ckv_scale: Optional[float] = None,
         ckv_scale_arr: Optional[torch.Tensor] = None,
         kpe_scale: Optional[float] = None,
+        q_scale: Optional[Union[float, torch.Tensor]] = None,
+        sinks: Optional[torch.Tensor] = None,
+        skip_softmax_threshold_scale_factor: Optional[float] = None,
+        bmm1_scale: Optional[MLABmmScale] = None,
+        bmm2_scale: Optional[MLABmmScale] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         r"""Run one planned MLA attention request.
 
@@ -864,6 +1112,24 @@ class BatchMLAPagedAttentionWrapper:
         ckv_scale, ckv_scale_arr, kpe_scale : optional
             Per-tensor or per-token FP8 KV-cache scales required by plans that
             selected ``scale_mode="kv-per-tensor"``.
+        q_scale : float or torch.Tensor, optional
+            Per-tensor query descale (default 1) for E4M3 queries on the SM90
+            FP8-query route. A non-None value is rejected off that route.
+            Specialization requires a finite positive value. For graph capture,
+            pass a Python float or a one-element CPU tensor: the value is baked
+            into the graph. Reading a CUDA scalar is supported only eagerly.
+        sinks : Optional[torch.Tensor]
+            Per-head sink values. This must be present exactly when the plan
+            used ``use_sinks=True``.
+        skip_softmax_threshold_scale_factor : Optional[float]
+            Skip-softmax threshold scale. This must be present exactly when the
+            plan used ``skip_softmax=True``.
+        bmm1_scale, bmm2_scale : Optional[float or torch.Tensor]
+            Backend-specific BMM scale pair. Both values must be provided
+            together, use the same scalar/tensor family, and match the planned
+            ``scale_mode``. TRTLLM-GEN tensor scales must each contain one
+            float32 value on the query device. Their values may change between
+            runs and CUDA graph replays; graph replay reads the captured tensors.
 
         Notes
         -----
@@ -908,6 +1174,88 @@ class BatchMLAPagedAttentionWrapper:
             raise RuntimeError(
                 "BatchMLAPagedAttentionWrapper.run() called before plan()."
             )
+
+        # ---------------------------------------------------------------------------
+        # Validate the declared run contract (planned wrappers)
+        # ---------------------------------------------------------------------------
+        # This runs before any specialized dispatch so that options the plan
+        # does not support (o_scale, BMM scales, a missing kpe_scale, ...)
+        # are rejected on every path instead of being silently ignored by a
+        # fast-path return.
+        contract: Optional[MLAInputContract] = None
+        if not is_unplanned_cutlass:
+            contract = self._input_contract
+            assert contract is not None
+            if (
+                getattr(self, "_legacy_flat_csr_plan", False)
+                and self._planned_query_layout == "split"
+                and self._planned_kv_cache_layout == "split"
+                and contract.lse_mode == "none"
+                and (return_lse or lse is not None or return_lse_base_on_e)
+            ):
+                self._warn_legacy_dynamic_lse_once()
+                contract = replace(
+                    contract,
+                    lse_mode="basee" if return_lse_base_on_e else "base2",
+                )
+            contract.validate_run_options(
+                out=out,
+                lse=lse,
+                return_lse=return_lse,
+                return_lse_base_on_e=return_lse_base_on_e,
+                o_scale=o_scale,
+                ckv_scale=ckv_scale,
+                ckv_scale_arr=ckv_scale_arr,
+                kpe_scale=kpe_scale,
+                sinks=sinks,
+                skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
+            )
+
+        # mla_decode_fp8_paged_sm90: fp8 Q on the SM90 MLA route — the
+        # specialized all-fp8 kernel at the supported contract, exact
+        # dequantisation into the stock plan otherwise (including under
+        # FLASHINFER_DISABLE_MLA_DECODE_FP8_PAGED_SM90). `q_scale` is the
+        # scalar fp8-q descale; on the fallback it is applied during
+        # dequantisation and consumed.
+        # Route on the first tensor LEAF of the structural form, so the
+        # reversed dual form ((nope, pe), packed) reaches the fp8-Q dispatch
+        # (whose shared structural parser decides the form) instead of the
+        # stock lowering's dtype check.
+        _fp8q_first = query[0] if isinstance(query, (tuple, list)) else query
+        if isinstance(_fp8q_first, (tuple, list)) and len(_fp8q_first) > 0:
+            _fp8q_first = _fp8q_first[0]
+        _fp8q_route = getattr(self, "_mla_dec_fp8q_sm90_requested", False) and (
+            isinstance(_fp8q_first, torch.Tensor)
+            and _fp8q_first.dtype == torch.float8_e4m3fn
+        )
+        if q_scale is not None and not _fp8q_route:
+            # Only the fp8-Q route consumes q_scale (kernel descale, or
+            # applied during the dequant fallback). Any other plan/query
+            # combination would drop it silently, so reject it here.
+            raise ValueError(
+                "q_scale is only supported for fp8 e4m3 queries on a plan "
+                "that requested the SM90 fp8-query MLA decode route; this "
+                "plan or query would silently ignore it."
+            )
+        if _fp8q_route:
+            _fp8q_res, query = _mla_dec_fp8q_sm90_dispatch(
+                self,
+                query,
+                kv_cache,
+                out,
+                lse,
+                return_lse,
+                q_scale,
+                ckv_scale,
+                ckv_scale_arr,
+                kpe_scale,
+                sinks,
+                skip_softmax_threshold_scale_factor,
+            )
+            if _fp8q_res is not None:
+                return _fp8q_res
 
         if is_unplanned_cutlass:
             widths = (512, 64)
@@ -986,36 +1334,9 @@ class BatchMLAPagedAttentionWrapper:
             )
 
         # ---------------------------------------------------------------------------
-        # Validate the declared run contract
-        # ---------------------------------------------------------------------------
-        contract = self._input_contract
-        assert contract is not None
-        if (
-            getattr(self, "_legacy_flat_csr_plan", False)
-            and self._planned_query_layout == "split"
-            and self._planned_kv_cache_layout == "split"
-            and contract.lse_mode == "none"
-            and (return_lse or lse is not None or return_lse_base_on_e)
-        ):
-            self._warn_legacy_dynamic_lse_once()
-            contract = replace(
-                contract,
-                lse_mode="basee" if return_lse_base_on_e else "base2",
-            )
-        contract.validate_run_options(
-            out=out,
-            lse=lse,
-            return_lse=return_lse,
-            return_lse_base_on_e=return_lse_base_on_e,
-            o_scale=o_scale,
-            ckv_scale=ckv_scale,
-            ckv_scale_arr=ckv_scale_arr,
-            kpe_scale=kpe_scale,
-        )
-
-        # ---------------------------------------------------------------------------
         # Lower structural inputs to backend layouts
         # ---------------------------------------------------------------------------
+        assert contract is not None
         widths = (contract.head_dim_ckv, contract.head_dim_kpe)
         assert widths[0] is not None and widths[1] is not None
         typed_widths = (widths[0], widths[1])
@@ -1049,6 +1370,21 @@ class BatchMLAPagedAttentionWrapper:
         # ---------------------------------------------------------------------------
         planned_backend = self._planned_backend
         assert planned_backend is not None
+        if _fp8q_route:
+            # Dequantisation replaced Q only. Check the KV leaves selected by
+            # layout lowering, and the actual store destination, on every exit
+            # to stock (including a kill switch set after planning).
+            kv_leaves = (
+                (kv_for_backend,)
+                if isinstance(kv_for_backend, torch.Tensor)
+                else kv_for_backend
+            )
+            if any(t.data_ptr() % 16 for t in kv_leaves):
+                raise ValueError(
+                    "fp8-Q stock fallback requires 16-byte aligned KV cache"
+                )
+            if out is not None and out.data_ptr() % 16:
+                raise ValueError("fp8-Q stock fallback requires 16-byte aligned out")
         return planned_backend.run_from_wrapper(
             query=query_for_backend,
             kv_cache=kv_for_backend,
@@ -1063,6 +1399,10 @@ class BatchMLAPagedAttentionWrapper:
             ckv_scale=ckv_scale,
             ckv_scale_arr=ckv_scale_arr,
             kpe_scale=kpe_scale,
+            sinks=sinks,
+            skip_softmax_threshold_scale_factor=skip_softmax_threshold_scale_factor,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
         )
 
 

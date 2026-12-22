@@ -26,6 +26,7 @@ support for recurrent KDA prefill.  The stable public dispatcher remains in
 import functools
 import heapq
 import math
+import os
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -43,6 +44,7 @@ from typing import (
 
 import torch
 
+from .kda_host_offsets import host_cu_seqlens_for
 from .utils import get_compute_capability
 
 if TYPE_CHECKING:
@@ -96,6 +98,12 @@ _FLASH_KDA_H12_DIRECT_N32_EARLY_STATE_PACK_MAX_SEQUENCE_LENGTH = 128
 _FLASH_KDA_N32_REGISTER_INVERSE_MIN_SEQUENCE_LENGTH = 256
 _FLASH_KDA_N32_PREDICTION_FIRST_MIN_HEADS = 24
 _FLASH_KDA_N32_PREDICTION_FIRST_MIXED_MIN_SEQUENCE_LENGTH = 512
+# The SM103 tensor-core state-decay schedule (the m128_tensor_state_decay
+# variant and the generated tensor_state_decay specialization) returns wrong
+# outputs from the second 32-token chunk on whenever the recurrent state
+# outlives a chunk. It passes only when the gates decay the state to nearly
+# zero within each chunk. Keep it off; the plain N32 schedule runs instead.
+_FLASH_KDA_N32_TENSOR_STATE_DECAY_ENABLED = False
 _FLASH_KDA_INDEPENDENT_DVSPLIT_CTAS = 2
 _FLASH_KDA_INDEPENDENT_DVSPLIT_MIN_SEQUENCE_LENGTH = 512
 _FLASH_KDA_SOURCE_VTILE_PERSISTENT_WORKERS = 128
@@ -104,7 +112,7 @@ _FLASH_KDA_ROUTE_DIRECT_M128_N16 = "direct_m128_n16"
 _FLASH_KDA_ROUTE_HEAD_GROUPED_M128 = "head_grouped_persistent_m128"
 _FLASH_KDA_ROUTE_LPT_M128 = "lpt_persistent_m128"
 _FLASH_KDA_ROUTE_SCALAR_CHUNK_LPT_M128 = "scalar_chunk_lpt_m128"
-_FLASH_KDA_ROUTE_SOURCE_VTILE_M128 = "source599_vtile_m128"
+_FLASH_KDA_ROUTE_SOURCE_VTILE_M128 = "vtile_m128"
 _FLASH_KDA_ROUTE_PERSISTENT_M128 = "persistent_m128"
 _FLASH_KDA_ROUTE_PIECE_PERSISTENT_M128 = "piece_persistent_m128"
 _FLASH_KDA_ROUTE_M64 = "independent_dvsplit_m64"
@@ -220,7 +228,7 @@ _FLASH_KDA_PERSISTENT_TASK_REFILL_CHUNKS = 2
 _flash_kda_tensor_cache: dict[tuple, torch.Tensor] = {}
 _flash_kda_tensor_cache_lock = threading.Lock()
 
-_PackedMetadataSignature = tuple[int, int, int, int, bool]
+_PackedMetadataSignature = tuple[Optional[int], int, int, int, bool]
 _PersistentTaskPlan = tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]
 _PackedTaskMetadata = tuple[
     tuple[int, ...],
@@ -518,10 +526,25 @@ class _RecurrentKDAPrefillWorkspaceBase:
         self._generated_affine_state_indices_destination_ptr: Optional[int] = None
         self._packed_metadata_lock = threading.Lock()
         self._packed_metadata_tensor: Optional[torch.Tensor] = None
+        self._packed_metadata_host_key: Optional[tuple] = None
         self._packed_metadata_signature: Optional[_PackedMetadataSignature] = None
         self._packed_metadata: Optional[_PackedTaskMetadata] = None
         self._bound_stream_ptr: Optional[int] = None
         self._captured = False
+        # The prepared Cake launches of the calls that
+        # ``_prepared_kda_bridge_compute_dtype`` hands to them, created on the
+        # first such call; a hit rebinds addresses only, so a warmed workspace
+        # captures them.
+        self._prepared_plan_cache: Optional["KDAPrefillPlanCache"] = None
+        # The FP32 and BF16 copies of a BF16 state's slots, and the int64
+        # slots, through which a bridged BF16-state call runs; see
+        # ``_prepared_kda_bridge_staging``.
+        self._prepared_bridge_state_f32: Optional[torch.Tensor] = None
+        self._prepared_bridge_state_bf16: Optional[torch.Tensor] = None
+        self._prepared_bridge_slots: Optional[torch.Tensor] = None
+        self._prepared_bridge_views: Optional[
+            tuple[tuple[int, ...], torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = None
         # The SM120 backend's per-workspace state, created on first use by
         # ``_sm120_prefill_resources``. A Cake-only caller carries this one
         # ``None`` field and never imports CuTe DSL; composing rather than
@@ -539,25 +562,29 @@ class _RecurrentKDAPrefillWorkspaceBase:
 
 
 class RecurrentKDAPrefillWorkspace(_RecurrentKDAPrefillWorkspaceBase):
-    """Caller-owned storage required for recurrent-KDA CUDA graph capture.
+    """Caller-owned storage for native recurrent-KDA CUDA graph capture.
+
+    Auto-selected cuDNN leaves this workspace unused and manages its own scratch.
 
     Construct one workspace per captured
     :func:`flashinfer.kda.recurrent_kda` invocation on the graph's CUDA
     device. Warm it by invoking that function eagerly with the exact tensors
-    and capture stream, then synchronize that stream before capture. The
-    workspace owns optional final-state scratch, backend metadata, TMA
+    and capture stream, then synchronize that stream before capture. Packed
+    offsets must retain their warmed values through capture and replay.
+    Inference tensors have no version counter, so their offsets are reread on
+    every eager call.
+
+    The workspace owns optional final-state scratch, backend metadata, TMA
     descriptors, and schedule-specific scratch for the lifetime of the graph.
     On SM100-family devices this includes beta padding, M64/M128-N32/M128-N16
     and BT64 descriptor storage, small-BH packet-ring storage, and BT16
     prepare/chain metadata, factors, and independent descriptor storage.
-    Persistent M128 is an eager-only B200/GB200 route; explicit workspaces use
-    non-persistent direct, M64, small-BH, or eligible BT16 schedules so graph
-    capture never synchronizes sequence lengths to construct host task bins.
+    Cake's persistent M128 route is eager-only; its explicit workspaces use
+    non-persistent schedules to avoid reading sequence lengths on the host.
 
-    A workspace binds to its first stream. Once it participates in capture it
-    cannot be passed to Python again, either eagerly or in another capture.
-    Graph replay does not invoke Python and remains valid for the lifetime of
-    the workspace.
+    Native use binds the workspace to its first stream. After native capture,
+    another native Python call cannot reuse it. Graph replay remains valid
+    for the lifetime of the workspace.
     """
 
 
@@ -606,6 +633,22 @@ def _is_contiguous_cuda_tensor(
     )
 
 
+def _supports_strided_qkv(tensor: torch.Tensor) -> bool:
+    """Layout contract for rank-4 BF16 Q/K/V after shape validation."""
+    if tensor.is_contiguous():
+        return tensor.data_ptr() % 16 == 0
+    return (
+        tensor.stride()[-2:] == (tensor.shape[-1], 1)
+        and tensor.stride(1) >= tensor.shape[2] * tensor.shape[3]
+        and tensor.stride(1) % 8 == 0
+        and tensor.data_ptr() % 16 == 0
+        and (
+            tensor.shape[0] == 1
+            or tensor.stride(0) == tensor.shape[1] * tensor.stride(1)
+        )
+    )
+
+
 def _is_token_row_strided_cuda_tensor(
     tensor: Optional[torch.Tensor],
     *,
@@ -620,6 +663,16 @@ def _is_token_row_strided_cuda_tensor(
         and tensor.ndim >= 2
         and tensor.stride(-1) == 1
         and tensor.stride(-2) >= tensor.shape[-1]
+    )
+
+
+def _supports_cute_beta_layout(beta: torch.Tensor) -> bool:
+    """Whether [B, T, H] beta can be flattened without moving token rows."""
+    _, tokens, heads = beta.shape
+    return beta.is_contiguous() or (
+        beta.stride(-1) == 1
+        and beta.stride(-2) >= heads
+        and (beta.shape[0] == 1 or beta.stride(0) == tokens * beta.stride(1))
     )
 
 
@@ -772,6 +825,14 @@ def _flash_kda_prefill_is_eligible(
         # Compact FP32 state has no metadata-backed product route, so accepting
         # it here would let dispatch invent an unobserved physical contract.
         if initial_state.dtype == torch.float32 and ssm_state_indices is None:
+            return False
+        # Only the prepared launch serves an FP32 state with lower_bound=None,
+        # and the standard AOT build has none of its modules.
+        if (
+            initial_state.dtype == torch.float32
+            and lower_bound is None
+            and _FLASHINFER_JIT_DISABLED
+        ):
             return False
         if ssm_state_indices is None and initial_state.shape[0] != num_sequences:
             return False
@@ -1578,10 +1639,14 @@ def _should_use_n32_tensor_state_decay(
     total_tasks: int,
     max_sequence_length: int,
 ) -> bool:
-    """Select the measured full-tile tensor-core state-decay schedule."""
+    """Select the measured full-tile tensor-core state-decay schedule.
+
+    Off unless ``_FLASH_KDA_N32_TENSOR_STATE_DECAY_ENABLED`` is set.
+    """
 
     return (
-        compute_capability == (10, 3)
+        _FLASH_KDA_N32_TENSOR_STATE_DECAY_ENABLED
+        and compute_capability == (10, 3)
         and route == _FLASH_KDA_ROUTE_DIRECT_M128
         and uniform_sequences
         and num_heads >= 64
@@ -2648,8 +2713,11 @@ def _cached_packed_task_metadata(
 ) -> _PackedTaskMetadata:
     """Cache host-built sequence order and optional persistent task bins."""
 
+    host_offsets = host_cu_seqlens_for(cu_seqlens)
+    version = None if cu_seqlens.is_inference() else int(cu_seqlens._version)
+    capturing = torch.cuda.is_current_stream_capturing()
     signature = (
-        int(cu_seqlens._version),
+        version,
         total_tokens,
         num_heads,
         sm_count,
@@ -2657,19 +2725,41 @@ def _cached_packed_task_metadata(
     )
     with workspace._packed_metadata_lock:
         cached_metadata = workspace._packed_metadata
+        host_key = (
+            None
+            if host_offsets is None
+            else (
+                host_offsets,
+                total_tokens,
+                num_heads,
+                sm_count,
+                build_persistent_plan,
+            )
+        )
         if (
-            workspace._packed_metadata_tensor is cu_seqlens
+            host_key is not None
+            and workspace._packed_metadata_host_key == host_key
+            and cached_metadata is not None
+        ):
+            return cached_metadata
+        if (
+            (version is not None or capturing)
+            and workspace._packed_metadata_tensor is cu_seqlens
             and workspace._packed_metadata_signature == signature
             and cached_metadata is not None
         ):
             return cached_metadata
-        if torch.cuda.is_current_stream_capturing():
+        if capturing:
             raise RuntimeError(
                 "packed recurrent_kda prefill metadata is not warmed for "
                 "CUDA graph capture; eagerly invoke the same offsets once "
                 "with this RecurrentKDAPrefillWorkspace before capture"
             )
-        offsets = tuple(int(value) for value in cu_seqlens.tolist())
+        offsets = (
+            host_offsets
+            if host_offsets is not None
+            else tuple(int(value) for value in cu_seqlens.tolist())
+        )
         if (
             not offsets
             or offsets[0] != 0
@@ -2708,7 +2798,8 @@ def _cached_packed_task_metadata(
             offsets,
             sequence_lengths,
         )
-        workspace._packed_metadata_tensor = cu_seqlens
+        workspace._packed_metadata_tensor = cu_seqlens if host_key is None else None
+        workspace._packed_metadata_host_key = host_key
         workspace._packed_metadata_signature = signature
         workspace._packed_metadata = metadata
         return metadata
@@ -3138,6 +3229,23 @@ def _bind_workspace(
         )
 
 
+def _tensor_byte_range(tensor: torch.Tensor) -> tuple[int, int]:
+    start = tensor.data_ptr()
+    if tensor.is_contiguous():
+        return start, start + tensor.nbytes
+    span = 1 + sum(
+        (size - 1) * stride
+        for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
+        if size > 0
+    )
+    return start, start + span * tensor.element_size()
+
+
+def _overlaps_range(start: int, end: int, tensor: torch.Tensor) -> bool:
+    other_start, other_end = _tensor_byte_range(tensor)
+    return start < other_end and other_start < end
+
+
 def _storage_ranges_overlap(
     left: torch.Tensor,
     right: torch.Tensor,
@@ -3145,23 +3253,11 @@ def _storage_ranges_overlap(
     if left.device != right.device or left.numel() == 0 or right.numel() == 0:
         return False
 
-    def storage_end(tensor: torch.Tensor) -> int:
-        max_element_offset = sum(
-            (size - 1) * stride
-            for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
-            if size > 0
-        )
-        return tensor.data_ptr() + (max_element_offset + 1) * tensor.element_size()
-
-    left_start = left.data_ptr()
-    right_start = right.data_ptr()
-    left_end = storage_end(left)
-    right_end = storage_end(right)
-    return left_start < right_end and right_start < left_end
+    return _overlaps_range(*_tensor_byte_range(left), right)
 
 
 def _check_output_does_not_overlap_inputs(
-    output: torch.Tensor,
+    output: Optional[torch.Tensor],
     *,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -3170,6 +3266,10 @@ def _check_output_does_not_overlap_inputs(
     beta: torch.Tensor,
     initial_state: Optional[torch.Tensor],
 ) -> None:
+    if output is None or output.numel() == 0:
+        return
+    output_device = output.device
+    output_start, output_end = _tensor_byte_range(output)
     for name, tensor in (
         ("q", q),
         ("k", k),
@@ -3178,7 +3278,9 @@ def _check_output_does_not_overlap_inputs(
         ("beta", beta),
         ("initial_state", initial_state),
     ):
-        if tensor is not None and _storage_ranges_overlap(output, tensor):
+        if tensor is None or tensor.device != output_device or tensor.numel() == 0:
+            continue
+        if _overlaps_range(output_start, output_end, tensor):
             raise ValueError(
                 f"output must not overlap {name} for frozen recurrent_kda prefill"
             )
@@ -5492,10 +5594,13 @@ def _generated_affine_state_indices_i64(
 ) -> torch.Tensor:
     """Return the warmed int64 carrier used by the affine state scatter."""
 
-    source_version = int(state_indices._version)
+    source_version = (
+        None if state_indices.is_inference() else int(state_indices._version)
+    )
     destination_ptr = plan.state_indices_i64.data_ptr()
     if not (
         not capturing
+        and source_version is not None
         and workspace._generated_affine_state_indices_tensor is state_indices
         and workspace._generated_affine_state_indices_version == source_version
         and workspace._generated_affine_state_indices_destination_ptr == destination_ptr
@@ -5722,6 +5827,364 @@ def _get_cake_kda_prefill_module(variant: "CakeKDAVariant", target: "CakeKDATarg
     return get_cake_kda_prefill_module(variant, target)
 
 
+# Plans one workspace keeps for the calls that the prepared bridge serves.
+_PREPARED_KDA_BRIDGE_PLAN_CAPACITY = 8
+# The prepared launch takes calls of at most this many sequence x head tasks
+# with a BF16 state or a lower bound; with more, the routes of
+# ``_run_flash_kda_prefill`` keep up with it.
+_PREPARED_KDA_BRIDGE_MAX_TASKS = 64
+# With ``lower_bound=None``, a BF16 state takes the prepared launch through FP32
+# copies of its slots where the owner/helper split of the prepared direct body
+# pays the copies back. With an explicit workspace, that is from this sequence
+# length on at up to this many tasks,
+_PREPARED_KDA_BRIDGE_MIN_STAGED_TOKENS = 1024
+_PREPARED_KDA_BRIDGE_MAX_SHORT_STAGED_TASKS = 32
+# and from this length on at up to the task limit;
+_PREPARED_KDA_BRIDGE_MIN_WIDE_STAGED_TOKENS = 2048
+# without one, from this length on and up to this many tasks, where it also
+# pays back one launch build per eager forward step.
+_PREPARED_KDA_BRIDGE_MIN_EAGER_STAGED_TOKENS = 3072
+_PREPARED_KDA_BRIDGE_MAX_EAGER_STAGED_TASKS = 32
+# With a lower bound and an explicit workspace, an FP32 state pool takes the
+# prepared launch from this sequence length on, for the bounds that the
+# prepared launches take.
+_PREPARED_KDA_BRIDGE_MIN_BOUNDED_TOKENS = 512
+_PREPARED_KDA_BRIDGE_MIN_LOWER_BOUND = -5.0
+
+
+# Whether ``FLASHINFER_DISABLE_JIT`` limits the modules to the AOT build.
+# flashinfer.jit then raises ``MissingJITCacheError`` for any module that the
+# JIT cache lacks, and the standard AOT build has no module of the prepared
+# launch, so the calls it would serve keep their other routes. Read once at
+# import: a read per call costs up to 1% of a host-bound eager forward step
+# on GB300.
+_FLASHINFER_JIT_DISABLED = bool(os.environ.get("FLASHINFER_DISABLE_JIT"))
+
+
+def _prepared_kda_bridge_compute_dtype(
+    *,
+    compute_capability: tuple[int, int],
+    lower_bound: Optional[float],
+    initial_state: Optional[torch.Tensor],
+    has_checkpoints: bool,
+    fixed_layout: bool,
+    num_sequences: int,
+    num_heads: int,
+    max_sequence_length: int,
+    has_affine_plan: bool,
+    explicit_workspace: bool,
+) -> Optional[str]:
+    """The compute dtype of the prepared Cake launch that serves this call, or None.
+
+    A prepared launch (:func:`prepare_bf16_kda_prefill`) is built once per call
+    structure, which takes 1 to 5 ms of host time on GB300, and the workspace
+    keeps the last ``_PREPARED_KDA_BRIDGE_PLAN_CAPACITY`` of them. A call with
+    an explicit workspace, which CUDA graph capture warms once per structure,
+    takes the prepared launch wherever its kernels are faster. The layers of
+    an eager forward share their stream's workspace, and serving changes the
+    sequence lengths on most steps, so an eager call without a workspace pays
+    one build per forward step and takes the prepared launch only where its
+    kernels pay that back. It also keeps the sequential body of the prepared
+    launch where the affine split composite serves a call with a workspace,
+    since the composite takes longer to build than its kernels save.
+
+    The prepared BF16 launch serves a call with a state and without state
+    checkpoints in three regions:
+
+    * ``lower_bound=None`` with an FP32 state, which the routes of
+      :func:`_run_flash_kda_prefill` lack;
+    * ``lower_bound=None`` with a BF16 state, through FP32 copies of its
+      slots: with an explicit workspace from
+      ``_PREPARED_KDA_BRIDGE_MIN_STAGED_TOKENS`` tokens at up to
+      ``_PREPARED_KDA_BRIDGE_MAX_SHORT_STAGED_TASKS`` sequence x head tasks
+      and from ``_PREPARED_KDA_BRIDGE_MIN_WIDE_STAGED_TOKENS`` tokens at up to
+      ``_PREPARED_KDA_BRIDGE_MAX_TASKS``, and without one from
+      ``_PREPARED_KDA_BRIDGE_MIN_EAGER_STAGED_TOKENS`` tokens and up to
+      ``_PREPARED_KDA_BRIDGE_MAX_EAGER_STAGED_TASKS`` tasks, unless the sealed
+      affine export takes the eager call, whose 20-layer eager steps it runs
+      2 to 15% faster on GB300. A packed sequence of 8192 tokens
+      takes 108 to 320 us at 1 to 48 heads on GB300 and 117 to 346 us on
+      B200, where the BF16-state route takes 674 to 677 us and 717 to 727 us.
+      With an explicit workspace, one fixed sequence of 8192 tokens, which
+      that export takes at up to 19 heads on GB300 and 18 on B200, takes 107
+      to 334 us there on GB300 and 116 to 366 us on B200, where the export
+      takes 1.02 to 2.8 times as long. Two 1024-token sequences at 32 heads
+      take 102 us on GB300, where the BF16-state route takes 95 us. A 20-layer
+      eager forward step of one 4096-token sequence at 16 heads, with new
+      sequence lengths every step, takes 4.6 ms on GB300 and B200, instead of
+      6.9 ms and 7.3 ms;
+    * with an explicit workspace, a lower bound of at least
+      ``_PREPARED_KDA_BRIDGE_MIN_LOWER_BOUND`` with an FP32 state pool, from
+      ``_PREPARED_KDA_BRIDGE_MIN_BOUNDED_TOKENS`` tokens, up to
+      ``_PREPARED_KDA_BRIDGE_MAX_TASKS`` tasks, or fewer in the fixed layout,
+      where the M64 schedule serves 64 heads. One sequence of 8192 tokens
+      takes 92 to 283 us at 1 to 48 heads on GB300, where the FP32-state
+      routes take 205 to 406 us, and 96 to 313 us on B200, where they take 219
+      to 436 us. Eager calls keep those routes: the prepared split launches
+      there take up to 5 ms to build, more than a forward step saves.
+
+    The kernel times are CUDA-graph replays. A prepared launch orders its own
+    tasks, so it ignores the ``seq_order`` hint.
+
+    The standard AOT build has no module of the prepared launch, so with
+    ``FLASHINFER_DISABLE_JIT`` set when FlashInfer is imported, the BF16-state
+    and lower-bound calls keep their other Cake routes, and
+    :func:`_flash_kda_prefill_is_eligible` keeps the FP32-state calls with
+    ``lower_bound=None`` off Cake.
+    """
+    if (
+        compute_capability not in _FLASH_KDA_SUPPORTED_COMPUTE_CAPABILITIES
+        or initial_state is None
+        or has_checkpoints
+    ):
+        return None
+    fp32_state = initial_state.dtype == torch.float32
+    tasks = num_sequences * num_heads
+    if lower_bound is None:
+        if fp32_state:
+            return "bf16"
+        if explicit_workspace:
+            min_tokens = (
+                _PREPARED_KDA_BRIDGE_MIN_STAGED_TOKENS
+                if tasks <= _PREPARED_KDA_BRIDGE_MAX_SHORT_STAGED_TASKS
+                else _PREPARED_KDA_BRIDGE_MIN_WIDE_STAGED_TOKENS
+            )
+            max_tasks = _PREPARED_KDA_BRIDGE_MAX_TASKS
+        else:
+            min_tokens = _PREPARED_KDA_BRIDGE_MIN_EAGER_STAGED_TOKENS
+            max_tasks = _PREPARED_KDA_BRIDGE_MAX_EAGER_STAGED_TASKS
+        if (
+            (explicit_workspace or not has_affine_plan)
+            and tasks <= max_tasks
+            and max_sequence_length >= min_tokens
+            and not _FLASHINFER_JIT_DISABLED
+        ):
+            return "bf16"
+        return None
+    if (
+        explicit_workspace
+        and fp32_state
+        and float(lower_bound) >= _PREPARED_KDA_BRIDGE_MIN_LOWER_BOUND
+        and (
+            tasks < _PREPARED_KDA_BRIDGE_MAX_TASKS
+            if fixed_layout
+            else tasks <= _PREPARED_KDA_BRIDGE_MAX_TASKS
+        )
+        and max_sequence_length >= _PREPARED_KDA_BRIDGE_MIN_BOUNDED_TOKENS
+        and not _FLASHINFER_JIT_DISABLED
+    ):
+        return "bf16"
+    return None
+
+
+def _prepared_kda_bridge_staging(
+    workspace: "_RecurrentKDAPrefillWorkspaceBase",
+    *,
+    shape: tuple[int, int, int, int],
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """FP32 and BF16 copies of a staged call's states, and its int64 slots.
+
+    The workspace keeps the views of the last shape, so a repeated call builds
+    none.
+    """
+
+    views = workspace._prepared_bridge_views
+    if views is not None and views[0] == shape:
+        return views[1], views[2], views[3]
+    numel = math.prod(shape)
+    capture_error = (
+        "recurrent_kda prefill state staging is not large enough for CUDA "
+        "graph capture; warm the largest shape on this stream before capture"
+    )
+    state_f32 = _workspace_buffer(
+        workspace=workspace,
+        attribute="_prepared_bridge_state_f32",
+        device=device,
+        numel=numel,
+        capture_error=capture_error,
+        dtype=torch.float32,
+    ).view(shape)
+    state_bf16 = _workspace_buffer(
+        workspace=workspace,
+        attribute="_prepared_bridge_state_bf16",
+        device=device,
+        numel=numel,
+        capture_error=capture_error,
+    ).view(shape)
+    slots = _workspace_buffer(
+        workspace=workspace,
+        attribute="_prepared_bridge_slots",
+        device=device,
+        numel=shape[0],
+        capture_error=capture_error,
+        dtype=torch.int64,
+    )
+    workspace._prepared_bridge_views = (shape, state_f32, state_bf16, slots)
+    return state_f32, state_bf16, slots
+
+
+def _run_prepared_kda_bridge(
+    *,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    scale: Optional[float],
+    initial_state: torch.Tensor,
+    final_state: Optional[torch.Tensor],
+    output_final_state: bool,
+    lower_bound: Optional[float],
+    cu_seqlens: Optional[torch.Tensor],
+    sequence_lengths: tuple[int, ...],
+    state_indices: Optional[torch.Tensor],
+    output: Optional[torch.Tensor],
+    workspace: "_RecurrentKDAPrefillWorkspaceBase",
+    explicit_workspace: bool,
+    capturing: bool,
+    compute_dtype: str,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Run a call with a state on the prepared Cake launch of ``compute_dtype``.
+
+    The workspace keeps the prepared launches in a :class:`KDAPrefillPlanCache`
+    keyed by the call's structure, so a repeated call rebinds the tensor
+    addresses and uploads the descriptors only. An explicit workspace can hold
+    the tensors of each launch's last call until its next call; the stream's
+    own workspace holds those of its last call at most. A BF16 state runs from
+    an FP32 copy of its slots in the workspace, and the final states are
+    rounded back into the BF16 slots. A capture therefore needs a workspace
+    warmed on the capture stream with the exact tensors of the captured call.
+
+    The launch takes the tensors without autograd history, as the kernels of
+    the other routes do, so an ``A_log`` or ``dt_bias`` parameter that requires
+    grad runs. The launch and the state copies run in inference mode: they
+    record no history and also write a state or an output made in inference
+    mode.
+    """
+    if final_state is not None and not output_final_state:
+        raise ValueError(
+            "a separate final_state requires initial_state and output_final_state=True"
+        )
+    if output is None:
+        if capturing:
+            raise RuntimeError(
+                "CUDA graph capture requires a preallocated output tensor for "
+                "recurrent_kda prefill"
+            )
+        out_buf = torch.empty_like(q)
+    else:
+        out_buf = output
+    _check_output_does_not_overlap_inputs(
+        output,
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=initial_state,
+    )
+    num_heads = q.shape[2]
+    num_sequences = len(sequence_lengths)
+    final_state_arg = initial_state if final_state is None else final_state
+    staged = initial_state.dtype != torch.float32
+    stream_ptr = int(torch.cuda.current_stream(q.device).cuda_stream)
+    with workspace._lock:
+        _bind_workspace(
+            workspace,
+            device=q.device,
+            stream_ptr=stream_ptr,
+            capturing=capturing,
+            explicit=explicit_workspace,
+        )
+        if workspace._prepared_plan_cache is None:
+            workspace._prepared_plan_cache = KDAPrefillPlanCache(
+                capacity=_PREPARED_KDA_BRIDGE_PLAN_CAPACITY
+            )
+        if staged:
+            launch_state, state_bf16, slots = _prepared_kda_bridge_staging(
+                workspace,
+                shape=(
+                    num_sequences,
+                    num_heads,
+                    _FLASH_KDA_HEAD_DIM,
+                    _FLASH_KDA_HEAD_DIM,
+                ),
+                device=q.device,
+            )
+            with torch.inference_mode():
+                if state_indices is None:
+                    launch_state.copy_(initial_state)
+                else:
+                    torch.index_select(initial_state, 0, state_indices, out=state_bf16)
+                    launch_state.copy_(state_bf16)
+            launch_final_state = launch_state
+            launch_state_indices = _identity_seq_order(
+                device=q.device, num_sequences=num_sequences
+            )
+        else:
+            launch_state = _detached(initial_state)
+            launch_final_state = (
+                launch_state
+                if final_state_arg is initial_state
+                else _detached(final_state_arg)
+            )
+            launch_state_indices = state_indices
+        prepared = _prepare_kda_prefill(
+            _detached(q),
+            _detached(k),
+            _detached(v),
+            _detached(g),
+            _detached(beta),
+            A_log=_detached(A_log),
+            dt_bias=_detached(dt_bias).view(num_heads, _FLASH_KDA_HEAD_DIM),
+            out=_detached(out_buf),
+            initial_state=launch_state,
+            final_state=launch_final_state,
+            scale=scale,
+            lower_bound=lower_bound,
+            cu_seqlens=cu_seqlens,
+            sequence_lengths=None if cu_seqlens is None else sequence_lengths,
+            state_indices=launch_state_indices,
+            state_checkpoints=None,
+            checkpoint_cu_starts=None,
+            checkpoint_every_n_tokens=0,
+            beta_is_logit=True,
+            compute_dtype=compute_dtype,
+            plan_cache=workspace._prepared_plan_cache,
+            # An eager call builds its launch once per forward step, where the
+            # affine split composite costs more host time to build than its
+            # kernels save: an eager 20-layer step of one 4352-token sequence
+            # at 16 heads takes 4.4 ms with the sequential body and 7.6 ms on
+            # B200 and 9.9 ms on GB300 with the composite.
+            affine_split=explicit_workspace,
+        )
+        with torch.inference_mode():
+            prepared.launch()
+            if staged:
+                if state_indices is None:
+                    final_state_arg.copy_(launch_state)
+                else:
+                    state_bf16.copy_(launch_state)
+                    slots.copy_(state_indices)
+                    final_state_arg.index_copy_(0, slots, state_bf16)
+        if not explicit_workspace:
+            # The stream's own workspace outlives every call, so it holds the
+            # tensors of its last call at most; the layers of a forward that
+            # share a structure still rebind just the inputs that moved.
+            workspace._prepared_plan_cache.release_other_inputs(prepared)
+        if capturing and explicit_workspace:
+            workspace._captured = True
+    return (out_buf, final_state_arg if output_final_state else None)
+
+
+def _detached(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor`` without autograd history, as the other routes take it."""
+    return tensor.detach() if tensor.requires_grad else tensor
+
+
 def _run_flash_kda_prefill(
     *,
     q: torch.Tensor,
@@ -5885,6 +6348,66 @@ def _run_flash_kda_prefill(
                 or checkpoint_cu_starts is not None
             ),
             lower_bound=lower_bound,
+        )
+    bridge_compute_dtype = _prepared_kda_bridge_compute_dtype(
+        compute_capability=compute_capability,
+        lower_bound=lower_bound,
+        initial_state=initial_state,
+        has_checkpoints=(
+            checkpoint_every_n_tokens != 0
+            or state_checkpoints is not None
+            or checkpoint_cu_starts is not None
+        ),
+        fixed_layout=fixed_layout,
+        num_sequences=len(sequence_lengths),
+        num_heads=num_heads,
+        max_sequence_length=max_sequence_length,
+        has_affine_plan=affine_plan is not None,
+        explicit_workspace=prefill_workspace is not None,
+    )
+    if bridge_compute_dtype is not None:
+        assert initial_state is not None
+        if scale is not None and not math.isfinite(float(scale)):
+            raise ValueError(f"scale must be finite, got {float(scale)}")
+        if seq_order is not None:
+            # The prepared launch orders its own tasks and ignores the hint;
+            # the hint is still checked as on the other routes.
+            _validate_prefill_seq_order(
+                seq_order,
+                fixed_layout=fixed_layout,
+                num_sequences=len(sequence_lengths),
+                device=q.device,
+            )
+        return _run_prepared_kda_bridge(
+            q=q,
+            k=k,
+            v=v,
+            g=g,
+            beta=beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            scale=scale,
+            initial_state=initial_state,
+            final_state=final_state,
+            output_final_state=output_final_state,
+            lower_bound=lower_bound,
+            cu_seqlens=cu_seqlens_i64,
+            sequence_lengths=tuple(sequence_lengths),
+            state_indices=state_indices,
+            output=output,
+            workspace=metadata_workspace,
+            explicit_workspace=prefill_workspace is not None,
+            capturing=capturing,
+            compute_dtype=bridge_compute_dtype,
+        )
+    if (
+        lower_bound is None
+        and initial_state is not None
+        and initial_state.dtype == torch.float32
+    ):
+        raise ValueError(
+            "backend='cake' takes an FP32 state with lower_bound=None only "
+            "without state checkpoints"
         )
     use_exact_n16 = (
         checkpoint_every_n_tokens != 0
@@ -6179,7 +6702,7 @@ def _run_flash_kda_prefill(
     else:
         out_buf = output
     _check_output_does_not_overlap_inputs(
-        out_buf,
+        output,
         q=q,
         k=k,
         v=v,
@@ -6543,6 +7066,76 @@ def _run_flash_kda_prefill(
             if flash_target is not None
             else False
         )
+        state_dtype_is_fp32 = (
+            initial_state is not None and initial_state.dtype == torch.float32
+        )
+        if (
+            not generated_route_launched
+            and state_dtype_is_fp32
+            and flash_target is not None
+            and route != _FLASH_KDA_ROUTE_DIRECT_M128
+            and variant not in ("m128_n16", "m128_n16_checkpoint", "m128_n16_short")
+            and _direct_m128_route(
+                num_heads=num_heads,
+                max_sequence_length=max_sequence_length,
+            )
+            == _FLASH_KDA_ROUTE_DIRECT_M128
+        ):
+            # The established public kernels below take BF16 state only. As an
+            # M64 miss runs on the generic M128 ABI below, an FP32 miss runs on
+            # the generated direct M128 family.
+            generated_route_launched = _run_generated_single_route(
+                workspace=workspace,
+                target=flash_target,
+                route=_FLASH_KDA_ROUTE_DIRECT_M128,
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                beta_tma=beta_tma,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                cu_seqlens=cu_seqlens_i64,
+                seq_order=seq_order_i32,
+                state_indices=(
+                    launch_state_indices
+                    if launch_state_indices is not None
+                    else _dummy_i32(q.device)
+                ),
+                initial_state=initial_state_arg,
+                out=out_buf,
+                final_state=final_state_arg,
+                state_checkpoints=generated_state_checkpoints,
+                checkpoint_cu_starts=generated_checkpoint_cu_starts,
+                checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+                sequence_lengths=sequence_lengths,
+                fixed_layout=fixed_layout,
+                uniform_sequences=uniform_sequences,
+                num_heads=num_heads,
+                sm_count=sm_count,
+                use_state_indices=use_state_indices,
+                use_initial_state=use_initial_state,
+                store_final_state=store_final_state,
+                state_slot_stride=state_slot_stride,
+                state_dtype_is_fp32=True,
+                scale=scale_value,
+                lower_bound=float(lower_bound),
+                persistent_task_ids=None,
+                persistent_task_offsets=None,
+                piece_task_token_starts=None,
+                piece_task_token_counts=None,
+                piece_task_state_sources=None,
+                piece_task_state_destinations=None,
+                piece_mid_state=None,
+                piece_mid_state_ready=None,
+                packet_workspace=None,
+                packet_ready=None,
+                packet_consumed=None,
+                helper_done=None,
+                stream_ptr=stream_ptr,
+                capturing=capturing,
+            )
         if generated_route_launched:
             if capturing and explicit_workspace:
                 workspace._captured = True
@@ -6551,11 +7144,20 @@ def _run_flash_kda_prefill(
                 assert state_checkpoints is not None
                 return (*result, state_checkpoints)
             return result
+        if state_dtype_is_fp32:
+            from .jit.flash_kda import _GeneratedFlashKDASelectorNotFoundError
 
-        if variant == "m64" and num_heads != 64:
-            # The legacy M64 ABI is specialized for exactly 64 heads. If an
-            # otherwise valid small-head M64 schedule is outside the sealed
-            # generated selector portfolio, use the established generic ABI.
+            raise _GeneratedFlashKDASelectorNotFoundError(
+                "backend='cake' has no FP32-state prefill kernel for this "
+                f"{route} call with {num_heads} heads; the remaining kernels "
+                "take a BF16 state"
+            )
+
+        if variant == "m64" and (num_heads != 64 or use_state_indices):
+            # The legacy M64 ABI is specialized for exactly 64 heads and a
+            # compact state without a slot map. If an otherwise valid M64
+            # schedule is outside the sealed generated selector portfolio,
+            # use the established generic ABI.
             variant = "m128"
             dummy_i32 = _dummy_i32(q.device)
             dummy_i64 = _dummy_i64(q.device)
@@ -6898,8 +7500,8 @@ def _sm120_kda_prefill_rejection_reason(
         return "device compute capability is not 12.0"
 
     device = q.device
-    if not _is_contiguous_cuda_tensor(q, dtype=torch.bfloat16, device=device):
-        return "q must be a contiguous CUDA bfloat16 tensor"
+    if q.dtype != torch.bfloat16:
+        return "q must be a CUDA bfloat16 tensor"
     if q.ndim != 4:
         return "q must be rank 4"
     batch_size, tokens, num_heads, head_dim = q.shape
@@ -6907,11 +7509,21 @@ def _sm120_kda_prefill_rejection_reason(
         return f"the head dimension is fixed at {_FLASH_KDA_HEAD_DIM}"
     if num_heads <= 0 or batch_size <= 0:
         return "B and H must be positive"
-    for name, tensor in (("k", k), ("v", v), ("g", g)):
-        if not _is_contiguous_cuda_tensor(tensor, dtype=torch.bfloat16, device=device):
-            return f"{name} must be a contiguous CUDA bfloat16 tensor"
+    for name, tensor in (("q", q), ("k", k), ("v", v)):
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.device != device
+            or tensor.dtype != torch.bfloat16
+        ):
+            return f"{name} must be a CUDA bfloat16 tensor on q's device"
         if tensor.shape != q.shape:
             return f"{name} must have q's shape; GQA and V != K are unsupported"
+        if not _supports_strided_qkv(tensor):
+            return f"{name} must have dense head/features and aligned token rows with a flattenable batch"
+    if not _is_contiguous_cuda_tensor(g, dtype=torch.bfloat16, device=device):
+        return "g must be a contiguous CUDA bfloat16 tensor"
+    if g.shape != q.shape:
+        return "g must have q's shape"
     if not _is_contiguous_cuda_tensor(
         beta, dtype=torch.bfloat16, device=device
     ) or beta.shape != (batch_size, tokens, num_heads):
@@ -7254,3 +7866,582 @@ def _run_sm120_kda_prefill(
             resources.captured = True
             prefill_workspace._captured = True
     return result
+
+
+def prepare_tf32_kda_prefill(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    *,
+    A_log,
+    dt_bias,
+    out,
+    initial_state=None,
+    final_state=None,
+    scale=None,
+    lower_bound=-5.0,
+    cu_seqlens=None,
+    sequence_lengths=None,
+    state_indices=None,
+    state_checkpoints=None,
+    checkpoint_cu_starts=None,
+    checkpoint_every_n_tokens=0,
+    beta_is_logit=True,
+):
+    """Prepare a TF32 KDA inference call on SM100a or SM103a.
+
+    Q/K/V and output are BF16; initial/final state must be FP32. Checkpoints
+    remain BF16. Packed calls require host ``sequence_lengths`` matching
+    ``cu_seqlens``; checkpoint offsets are their canonical chunk-count prefix
+    sums. Tensor storage must remain alive and at the same addresses.
+
+    Preparation allocates workspace and compiles on first use. The returned
+    object's ``launch()`` only submits work on the current stream and may be
+    captured in a caller-owned CUDA graph. Beta may contain BF16 logits or
+    active FP32 probabilities. Training is unsupported.
+    """
+    return _prepare_kda_prefill(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        out=out,
+        initial_state=initial_state,
+        final_state=final_state,
+        scale=scale,
+        lower_bound=lower_bound,
+        cu_seqlens=cu_seqlens,
+        sequence_lengths=sequence_lengths,
+        state_indices=state_indices,
+        state_checkpoints=state_checkpoints,
+        checkpoint_cu_starts=checkpoint_cu_starts,
+        checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+        beta_is_logit=beta_is_logit,
+        compute_dtype="tf32",
+    )
+
+
+def prepare_bf16_kda_prefill(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    *,
+    A_log,
+    dt_bias,
+    out,
+    initial_state=None,
+    final_state=None,
+    scale=None,
+    lower_bound=-5.0,
+    cu_seqlens=None,
+    sequence_lengths=None,
+    state_indices=None,
+    state_checkpoints=None,
+    checkpoint_cu_starts=None,
+    checkpoint_every_n_tokens=0,
+    beta_is_logit=True,
+    plan_cache=None,
+):
+    """Prepare a BF16 KDA inference call on SM100a or SM103a.
+
+    Q/K/V and output are BF16; external initial/final state is FP32.
+    Checkpoints are BF16 observations or, when ``state_checkpoints`` is FP32,
+    exact FP32 intermediate states: the fused direct M128 body then keeps its
+    recurrent carrier FP32 across every chunk boundary and stores the rows at
+    full precision (see :func:`kda_prefill_supports_fp32_checkpoints`). Packed calls
+    require host ``sequence_lengths``
+    matching ``cu_seqlens``; checkpoint offsets are canonical chunk-count
+    prefix sums. Tensor storage must remain alive and at the same addresses.
+
+    Beta contains BF16 logits by default. With ``beta_is_logit=False``, beta
+    contains active FP32 probabilities. Routes requiring logits convert beta
+    with ``logit(eps=1e-6)`` and a BF16 copy on every ``launch()``. Padded or
+    strided beta storage is allowed; only logical token rows are converted.
+
+    Preparation allocates workspace and compiles on first use. The returned
+    object's ``launch()`` submits the complete operation on the current stream
+    and supports caller-owned CUDA graph capture. Training is unsupported.
+
+    With ``plan_cache`` (a :class:`KDAPrefillPlanCache`), a previously prepared
+    launch with the same structural signature (shapes, strides, dtypes,
+    alignment, which tensors share a storage and at which byte offsets,
+    ``sequence_lengths`` and checkpoint plan) is rebound to the new tensor
+    addresses instead of being prepared again; only the TMA descriptors are
+    re-encoded and uploaded on the current stream.  Cached launches are owned
+    by the cache: do not ``close()`` them, and do not use the same cache
+    concurrently from several streams.
+    """
+    return _prepare_kda_prefill(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        out=out,
+        initial_state=initial_state,
+        final_state=final_state,
+        scale=scale,
+        lower_bound=lower_bound,
+        cu_seqlens=cu_seqlens,
+        sequence_lengths=sequence_lengths,
+        state_indices=state_indices,
+        state_checkpoints=state_checkpoints,
+        checkpoint_cu_starts=checkpoint_cu_starts,
+        checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+        beta_is_logit=beta_is_logit,
+        compute_dtype="bf16",
+        plan_cache=plan_cache,
+    )
+
+
+def kda_prefill_supports_fp32_checkpoints(device=None, *, lower_bound=None) -> bool:
+    """Whether this build exports FP32 intermediate states for ``device``.
+
+    FP32 ``state_checkpoints`` select the FP32-carrier specialization of the
+    fused direct M128 body.  The specialization is exported per gate kind:
+    ``lower_bound=None`` asks about the unbounded softplus gate (Kimi-Linear /
+    Kimi-K3, the contract that radix prefix caching resumes from), any other
+    value about the bounded gate.  The check inspects the exported module
+    registry for the device's architecture, so an installation whose registry
+    lacks that variant reports ``False`` and callers keep BF16 checkpoint rows
+    for that gate kind.
+    """
+    from .jit.cake_kda_tf32 import FACTORIES, device_arch
+
+    try:
+        arch = device_arch(device)
+    except Exception:  # noqa: BLE001 - no CUDA device or unsupported arch
+        return False
+    gate_kind = "unbounded_softplus" if lower_bound is None else "lower_bound"
+    variants = cast(
+        "Mapping[tuple, str]",
+        FACTORIES.get(arch, {}).get("compiled_bf16_fused_m128", {}),
+    )
+    return any(
+        ("checkpoint_dtype_is_fp32", True) in key[1]
+        and ("gate_kind", gate_kind) in key[1]
+        for key in variants
+    )
+
+
+class KDAPrefillPlanCache:
+    """Bounded LRU of prepared KDA launches keyed by structural signature.
+
+    Serving calls the prepared export once per layer per forward batch with a
+    fresh output, fresh checkpoint rows and a per-layer state pool, but the
+    same token shape and ``sequence_lengths`` as the other layers of the same
+    batch.  Preparation (host validation, route selection, bin packing,
+    metadata upload, workspace allocation) is address-independent, so the
+    cache keeps one prepared launch per signature and rebinds its
+    pointer-bearing arguments on a hit.  Hits perform only host view
+    construction plus one descriptor upload kernel: no device synchronization
+    and no data-dependent host branch, so a hit is CUDA-graph capturable.
+    """
+
+    #: Default budget for workspace retained by cached launches.  An affine
+    #: composite for a 16K-token pack with checkpoint rows retains ~0.7 GiB
+    #: (row windows, part states, tail outputs); serving sees a new pack
+    #: signature on most packed forwards, so an entry-count bound alone let
+    #: the cache grow past the free device memory.
+    DEFAULT_MAX_BYTES = 8 << 30
+
+    def __init__(self, capacity: int = 64, max_bytes: int | None = None):
+        import os
+        from collections import OrderedDict
+
+        if capacity <= 0:
+            raise ValueError("plan cache capacity must be positive")
+        if max_bytes is None:
+            max_bytes = int(
+                os.environ.get(
+                    "FLASHINFER_KDA_PLAN_CACHE_MAX_BYTES", self.DEFAULT_MAX_BYTES
+                )
+            )
+        if max_bytes <= 0:
+            raise ValueError("plan cache byte budget must be positive")
+        self.capacity = int(capacity)
+        self.max_bytes = int(max_bytes)
+        self._entries: "OrderedDict[object, object]" = OrderedDict()
+        self._bytes: dict[object, int] = {}
+        self.bytes = 0
+        self.hits = 0
+        self.fast_hits = 0
+        self.misses = 0
+        self.uncacheable = 0
+        self.evictions = 0
+        # Last hit: (address-level signature, entry).  A repeat call whose
+        # caller tensors kept their addresses, layouts and dtypes needs no
+        # rebind at all (static buffers, CUDA-graph style loops, allocator
+        # reuse between forwards), so ``get`` answers it from this memo.
+        self._last_fast = None
+        self._last_entry = None
+        # Address-level facts of the inputs each entry is currently bound to;
+        # a hit rebinds only the inputs whose facts changed.
+        self._facts: dict[object, tuple] = {}
+
+    def __len__(self):
+        return len(self._entries)
+
+    def clear(self):
+        for prepared, _ in self._entries.values():
+            close = getattr(prepared, "close", None)
+            if callable(close):
+                close()
+        self._entries.clear()
+        self._bytes.clear()
+        self._facts.clear()
+        self.bytes = 0
+        self._last_fast = None
+        self._last_entry = None
+
+    def _evict_oldest(self):
+        key, (evicted, _) = self._entries.popitem(last=False)
+        self.bytes -= self._bytes.pop(key, 0)
+        self._facts.pop(key, None)
+        self.evictions += 1
+        if self._last_entry is not None and self._last_entry[0] is evicted:
+            self._last_fast = None
+            self._last_entry = None
+        close = getattr(evicted, "close", None)
+        if callable(close):
+            close()
+
+    @staticmethod
+    def _key(inputs, **scalars):
+        from .cake_kda_tf32_runtime import rebind_signature
+
+        return (rebind_signature(inputs), tuple(sorted(scalars.items())))
+
+    def get(self, inputs, **scalars):
+        """Return a prepared launch rebound to ``inputs`` or ``None`` on a miss.
+
+        Descriptor re-encoding is deferred into the launch's stream context
+        and skipped when no TMA-described tensor moved, except while a CUDA
+        graph is being captured: a captured launch always re-encodes so the
+        graph replays with self-contained descriptor contents.
+        """
+        import torch
+        from .cake_kda_tf32_runtime import (
+            AFFINE_DEFERRED_PARTS,
+            REBIND_INPUT_NAMES,
+            rebind_prepared_launch,
+            rebind_signature_and_facts,
+        )
+
+        signature, facts = rebind_signature_and_facts(inputs)
+        scalar_key = tuple(sorted(scalars.items()))
+        fast = (facts, scalar_key)
+        if fast == self._last_fast:
+            # Same addresses, layouts, dtypes and scalars as the previous hit:
+            # the prepared launch is already bound to these tensors.
+            prepared, _ = self._last_entry
+            if torch.cuda.is_current_stream_capturing():
+                getattr(prepared, "_impl", prepared)._descriptors_stale = True
+            self.hits += 1
+            self.fast_hits += 1
+            return prepared
+        key = (signature, scalar_key)
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        self._entries.move_to_end(key)
+        prepared, plan = entry
+        owner = getattr(prepared, "_impl", prepared)
+        bound = self._facts.get(key)
+        if bound == facts:
+            # Bound to exactly these tensors already (another entry was hit in
+            # between); nothing to re-point.
+            self.fast_hits += 1
+        else:
+            changed = None
+            if bound is not None:
+                # Same structural key, so only addresses can differ: re-point
+                # the views and addresses of the moved inputs only.
+                changed = frozenset(
+                    name
+                    for name, before, after in zip(
+                        REBIND_INPUT_NAMES, bound, facts, strict=True
+                    )
+                    if before != after
+                )
+            # The rebind marks the launches whose descriptor sources moved.
+            rebind_prepared_launch(
+                owner,
+                plan,
+                inputs,
+                signature=key[0],
+                changed=changed,
+                addresses=facts,
+                defer_parts=AFFINE_DEFERRED_PARTS if hasattr(owner, "_main") else (),
+            )
+            self._facts[key] = facts
+        if torch.cuda.is_current_stream_capturing():
+            # A captured launch always re-encodes so the graph replays with
+            # self-contained descriptor contents; outside capture the rebind
+            # marked exactly the launches whose descriptor sources moved.
+            owner._descriptors_stale = True
+        self.hits += 1
+        self._last_fast = fast
+        self._last_entry = entry
+        return prepared
+
+    def put(self, prepared, inputs, *, retained_bytes: int = 0, **scalars):
+        """Record a freshly prepared launch; returns False when not cacheable.
+
+        ``retained_bytes`` is the device memory the launch keeps alive (the
+        caller measures the allocator delta across preparation); the cache
+        evicts least-recently-used entries until both the entry count and the
+        byte budget hold, always keeping the newest entry.
+        """
+        from .cake_kda_tf32_runtime import (
+            capture_rebind_plan,
+            rebind_signature_and_facts,
+        )
+
+        owner = getattr(prepared, "_impl", prepared)
+        if not (hasattr(owner, "args") or hasattr(owner, "_main")):
+            self.uncacheable += 1
+            return False
+        plan = capture_rebind_plan(owner, inputs)
+        key = self._key(inputs, **scalars)
+        if key in self._entries:
+            self.bytes -= self._bytes.pop(key, 0)
+        self._last_fast = None
+        self._last_entry = None
+        self._entries[key] = (prepared, plan)
+        self._facts[key] = rebind_signature_and_facts(inputs)[1]
+        self._entries.move_to_end(key)
+        self._bytes[key] = int(retained_bytes)
+        self.bytes += int(retained_bytes)
+        self.misses += 1
+        while len(self._entries) > 1 and (
+            len(self._entries) > self.capacity or self.bytes > self.max_bytes
+        ):
+            self._evict_oldest()
+        return True
+
+    def release_other_inputs(self, prepared):
+        """Drop the caller tensors of every cached launch but ``prepared``.
+
+        The released launches stay cached; the next hit of one re-points all
+        of its inputs and re-encodes its descriptors.
+        """
+        from .cake_kda_tf32_runtime import release_prepared_launch
+
+        released = [key for key in self._facts if self._entries[key][0] is not prepared]
+        for key in released:
+            entry = self._entries[key]
+            release_prepared_launch(getattr(entry[0], "_impl", entry[0]), entry[1])
+            del self._facts[key]
+            if self._last_entry is entry:
+                self._last_fast = None
+                self._last_entry = None
+
+
+def _prepare_kda_prefill(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    *,
+    A_log,
+    dt_bias,
+    out,
+    initial_state,
+    final_state,
+    scale,
+    lower_bound,
+    cu_seqlens,
+    sequence_lengths,
+    state_indices,
+    state_checkpoints,
+    checkpoint_cu_starts,
+    checkpoint_every_n_tokens,
+    beta_is_logit,
+    compute_dtype,
+    plan_cache=None,
+    affine_split=True,
+):
+    from .cake_kda_tf32_runtime import (
+        FlashKDABlackwellLaunch,
+        PreparedBF16ActiveBetaKDA,
+        prepare_active_beta_fwd,
+    )
+    import torch
+
+    cache_inputs = None
+    cache_scalars = None
+    if plan_cache is not None and beta_is_logit:
+        if q.ndim == 4 and cu_seqlens is None:
+            resolved_lengths = (int(q.shape[1]),) * int(q.shape[0])
+        elif sequence_lengths is not None:
+            resolved_lengths = tuple(int(n) for n in sequence_lengths)
+        else:
+            resolved_lengths = None
+        if resolved_lengths is not None:
+            cache_inputs = dict(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                out=out,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                initial_state=initial_state,
+                final_state=final_state,
+                cu_seqlens=cu_seqlens,
+                state_indices=state_indices,
+                state_checkpoints=state_checkpoints,
+                checkpoint_cu_starts=checkpoint_cu_starts,
+            )
+            cache_scalars = dict(
+                compute_dtype=compute_dtype,
+                scale=None if scale is None else float(scale),
+                lower_bound=None if lower_bound is None else float(lower_bound),
+                sequence_lengths=resolved_lengths,
+                checkpoint_every_n_tokens=int(checkpoint_every_n_tokens),
+                in_place_state=initial_state is final_state,
+            )
+            # ``torch.cuda.device`` costs several microseconds per entry; the
+            # hit path only needs it when another device is current.
+            device_index = q.get_device()
+            if torch.cuda.current_device() == device_index:
+                cached = plan_cache.get(cache_inputs, **cache_scalars)
+            else:
+                with torch.cuda.device(device_index):
+                    cached = plan_cache.get(cache_inputs, **cache_scalars)
+            if cached is not None:
+                return cached
+
+    if any(
+        t is not None and t.requires_grad
+        for t in (q, k, v, g, beta, A_log, dt_bias, initial_state)
+    ):
+        raise NotImplementedError(
+            f"{compute_dtype.upper()} KDA training is not supported"
+        )
+    if compute_dtype == "bf16":
+        for name, state in (
+            ("initial_state", initial_state),
+            ("final_state", final_state),
+        ):
+            if state is not None and state.dtype != torch.float32:
+                raise ValueError(
+                    f"BF16 KDA export requires FP32 external {name}; got {state.dtype}"
+                )
+    from .jit.cake_kda_tf32 import device_arch, prepare_descriptors
+
+    device_arch(q.device)
+    kwargs = dict(
+        initial_state=initial_state,
+        final_state=final_state,
+        cu_seqlens=cu_seqlens,
+        sequence_lengths=sequence_lengths,
+        state_indices=state_indices,
+        state_checkpoints=state_checkpoints,
+        checkpoint_cu_starts=checkpoint_cu_starts,
+        checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+        compute_dtype=compute_dtype,
+    )
+    args = (
+        q,
+        k,
+        v,
+        g,
+        beta,
+        128**-0.5 if scale is None else scale,
+        out,
+        A_log,
+        dt_bias,
+        lower_bound,
+    )
+    with torch.cuda.device(q.device):
+        if beta_is_logit:
+            prepared = FlashKDABlackwellLaunch(
+                *args, affine_split=affine_split, **kwargs
+            )
+        elif compute_dtype == "bf16":
+            prepared = PreparedBF16ActiveBetaKDA(*args, **kwargs)
+        else:
+            if lower_bound is None:
+                raise NotImplementedError(
+                    "Active-beta TF32 export requires a bounded gate"
+                )
+            prepared = prepare_active_beta_fwd(*args, **kwargs)
+        prepare_descriptors(getattr(prepared, "prepared", prepared))
+        if cache_inputs is not None:
+            plan_cache.put(
+                prepared,
+                cache_inputs,
+                retained_bytes=_retained_device_bytes(prepared, cache_inputs),
+                **cache_scalars,
+            )
+    return prepared
+
+
+def _retained_device_bytes(prepared, inputs) -> int:
+    """Device bytes a prepared launch keeps alive beyond the caller's tensors.
+
+    Walks the launch's own attributes (workspaces, staging buffers, packed
+    metadata, sub-launches of a composite) and sums each distinct CUDA storage
+    once, skipping storages that back the caller-owned ``inputs``.  This must
+    not consult ``torch.cuda.memory_allocated``/``memory_stats``: in a serving
+    process with hundreds of captured CUDA graphs that call flattens a stats
+    tree of ~10^5 entries in Python and costs ~150 ms, which was two GPU-idle
+    stalls per prefill step on Kimi-K3 (one plan miss per step).
+    """
+    import torch
+
+    caller = {
+        t.untyped_storage().data_ptr()
+        for t in inputs.values()
+        if isinstance(t, torch.Tensor) and t.is_cuda
+    }
+    seen_storage: set[int] = set()
+    seen_obj: set[int] = set()
+    total = 0
+    # Values that hold no tensor.  The packed metadata of a launch is mostly
+    # tuples of ints, so the loops below test these inline instead of calling
+    # ``visit`` on each: that call was most of the walk's cost on a plan miss.
+    leaves = (int, float, str, bytes, type(None), torch.dtype, torch.device)
+
+    def visit(obj, depth):
+        nonlocal total
+        if depth > 6 or id(obj) in seen_obj:
+            return
+        seen_obj.add(id(obj))
+        if isinstance(obj, torch.Tensor):
+            if not obj.is_cuda:
+                return
+            storage = obj.untyped_storage()
+            ptr = storage.data_ptr()
+            if ptr in caller or ptr in seen_storage:
+                return
+            seen_storage.add(ptr)
+            total += int(storage.nbytes())
+            return
+        if isinstance(obj, dict):
+            values = obj.values()
+        elif isinstance(obj, (tuple, list, set, frozenset)):
+            values = obj
+        elif type(obj).__module__.startswith("flashinfer") and hasattr(obj, "__dict__"):
+            values = vars(obj).values()
+        else:
+            return
+        for value in values:
+            if not isinstance(value, leaves):
+                visit(value, depth + 1)
+
+    visit(prepared, 0)
+    return total

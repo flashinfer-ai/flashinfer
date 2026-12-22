@@ -2,6 +2,7 @@ import dataclasses
 import math
 import random
 from typing import Literal
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -9,7 +10,11 @@ import torch
 import flashinfer.mla._core as mla_core
 from flashinfer.mla import trtllm_batch_decode_sparse_mla_dsv4
 from flashinfer.mla._core import get_trtllm_gen_fmha_module
-from flashinfer.utils import get_compute_capability
+from flashinfer.utils import (
+    get_compute_capability,
+    _get_trtllm_gen_multi_ctas_kv_counter_buffer,
+)
+from tests.attention.test_helpers.test_helpers import tensor_at_unmapped_boundary
 
 WORKSPACE_SIZE = 128 * 1024 * 1024
 DSV4_HEAD_DIM = 512
@@ -875,13 +880,13 @@ def _assert_close(out: torch.Tensor, ref: torch.Tensor, dtype: torch.dtype) -> N
         torch.testing.assert_close(out.float(), ref.float(), rtol=2e-2, atol=8e-4)
 
 
-def _skip_unless_sm100_or_sm103() -> None:
+def _skip_unless_sm100_or_sm103_or_sm107() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required for TRTLLM-GEN sparse MLA tests")
     compute_capability = get_compute_capability(torch.device("cuda"))
-    if compute_capability not in ((10, 0), (10, 3)):
+    if compute_capability not in ((10, 0), (10, 3), (10, 7)):
         pytest.skip(
-            "TRTLLM-GEN DeepSeek V4 sparse MLA requires SM100/SM103, "
+            "TRTLLM-GEN DeepSeek V4 sparse MLA requires SM100/SM103/SM107, "
             f"got SM{compute_capability[0]}{compute_capability[1]}"
         )
 
@@ -980,7 +985,7 @@ def test_trtllm_gen_sparse_mla_rejects_aliasing_remap_buffer(
 @pytest.mark.parametrize("p", TESTCASES, ids=lambda p: p.id)
 @torch.inference_mode()
 def test_trtllm_gen_sparse_mla_dsv4(p: TestParam) -> None:
-    _skip_unless_sm100_or_sm103()
+    _skip_unless_sm100_or_sm103_or_sm107()
     testcase = generate_testcase_for_decode(p)
     out_ans = run_flashinfer_decode(p, testcase)
     out_ref, _ = ref_sparse_attn_decode(p, testcase)
@@ -1000,7 +1005,7 @@ def test_trtllm_gen_sparse_mla_dsv4_strided_pages(
     dtype: torch.dtype,
     sparse_indices_are_storage_offsets: bool,
 ) -> None:
-    _skip_unless_sm100_or_sm103()
+    _skip_unless_sm100_or_sm103_or_sm107()
     p = RawTestParamForDecode(
         b=2,
         h_q=64,
@@ -1044,7 +1049,7 @@ def test_trtllm_gen_sparse_mla_dsv4_strided_pages(
 
 @torch.inference_mode()
 def test_trtllm_gen_sparse_mla_dsv4_strided_pages_cuda_graph(monkeypatch) -> None:
-    _skip_unless_sm100_or_sm103()
+    _skip_unless_sm100_or_sm103_or_sm107()
     monkeypatch.setenv("FLASHINFER_VALIDATE_INPUTS", "1")
     p = RawTestParamForDecode(
         b=2,
@@ -1299,8 +1304,8 @@ def _inverse_rope_reference(
 def test_trtllm_gen_dsv4_rope_quant_correctness(batch_size, q_len, topk, is_varlen):
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
-    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
-        pytest.skip("TRTLLM-GEN DSv4 RopeQuant requires SM100/SM103")
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("TRTLLM-GEN DSv4 RopeQuant requires SM100/SM103/SM107")
 
     torch.manual_seed(7)
     device = torch.device("cuda")
@@ -1465,3 +1470,364 @@ def test_trtllm_gen_dsv4_rope_quant_correctness(batch_size, q_len, topk, is_varl
     torch.testing.assert_close(out, expected_out, atol=0, rtol=0)
     torch.testing.assert_close(out_scale, expected_scale, atol=0, rtol=0)
     assert torch.all(scale_storage[..., num_tokens:] == 0)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("padded_pages", [False, True])
+def test_trtllm_gen_sparse_mla_dsv4_small_swa_pool(
+    dtype: torch.dtype, padded_pages: bool
+) -> None:
+    """DSv4 sliding-window pool < 128 KiB with -1 SWA slots must not fault at an unmapped boundary."""
+    _skip_unless_sm100_or_sm103_or_sm107()
+    torch.manual_seed(42)
+    batch, heads, d, swa_topk = 3, 64, DSV4_HEAD_DIM, DSV4_SWA_TOPK
+    # Logical index 47 remaps to storage row 51 (the last of 52 padded rows),
+    # so an under-declared num_pages * page_size = 48 extent would zero it out.
+    seq_lens = torch.tensor([5, 17, 48], dtype=torch.int32, device="cuda")
+    swa = torch.full((batch, swa_topk), -1, dtype=torch.int32, device="cuda")
+    for b, n in enumerate(seq_lens.tolist()):
+        swa[b, :n] = torch.arange(n, dtype=torch.int32, device="cuda")
+    swa[0, 0] = -1
+    query = (torch.randn(batch, 1, heads, d, device="cuda") * 0.25).to(dtype)
+    compressed = (torch.randn(4, 1, 64, d, device="cuda") * 0.25).to(dtype)
+    workspace = torch.zeros(WORKSPACE_SIZE, dtype=torch.uint8, device="cuda")
+    topk_lens = torch.full((batch,), swa_topk, dtype=torch.int32, device="cuda")
+
+    def run(swa_pool: torch.Tensor) -> torch.Tensor:
+        return trtllm_batch_decode_sparse_mla_dsv4(
+            query=query,
+            swa_kv_cache=swa_pool,
+            workspace_buffer=workspace,
+            sparse_indices=swa,
+            compressed_kv_cache=compressed,
+            sparse_topk_lens=topk_lens,
+            seq_lens=seq_lens,
+            bmm1_scale=1.0 / math.sqrt(d),
+            kv_layout="HND",
+            sparse_indices_are_storage_offsets=False if padded_pages else None,
+            backend="trtllm-gen",
+        )
+
+    if not padded_pages:
+        # 1 page of 64 rows: 64 KiB (BF16) / 32 KiB (FP8), both < 128 KiB.
+        with tensor_at_unmapped_boundary((1, 1, 64, d), dtype) as swa_pool:
+            swa_pool.copy_(
+                (torch.randn(swa_pool.shape, device="cuda") * 0.25).to(dtype)
+            )
+            out = run(swa_pool)
+            expected = run(swa_pool.clone())
+    else:
+        # 2 pages of 24 rows with 4-row padding between pages: 52 rows total
+        # (52 KiB BF16 / 26 KiB FP8, both < 128 KiB).
+        num_pages, page_size, page_stride_rows = 2, 24, 28
+        total_rows = (num_pages - 1) * page_stride_rows + page_size
+        with tensor_at_unmapped_boundary((total_rows, d), dtype) as backing:
+            backing.copy_((torch.randn(backing.shape, device="cuda") * 0.25).to(dtype))
+            swa_pool = torch.as_strided(
+                backing,
+                (num_pages, 1, page_size, d),
+                (page_stride_rows * d, page_size * d, d, 1),
+            )
+            out = run(swa_pool)
+            expected = run(swa_pool.contiguous().clone())
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_trtllm_gen_sparse_mla_dsv4_aliased_larger_swa_pool() -> None:
+    """When swa_kv_cache and compressed_kv_cache share a base pointer with different
+    page counts, tmaKSlidingWindowKvPool_ must use swa_kv_cache's own row count."""
+    _skip_unless_sm100_or_sm103_or_sm107()
+    torch.manual_seed(43)
+    dtype = torch.bfloat16
+    batch, heads, d, swa_topk, page_size = 2, 64, DSV4_HEAD_DIM, DSV4_SWA_TOPK, 32
+    shared_pool = (torch.randn(4, 1, page_size, d, device="cuda") * 0.25).to(dtype)
+    compressed_slice = shared_pool[:1]  # 32 rows, same data_ptr() as shared_pool
+    # Index tokens in page 3 (rows 96..127), strictly beyond compressed_slice's 32 rows.
+    seq_lens = torch.tensor([128, 128], dtype=torch.int32, device="cuda")
+    swa = (
+        torch.arange(96, 128, dtype=torch.int32, device="cuda")
+        .repeat(4)
+        .view(1, swa_topk)
+        .expand(batch, swa_topk)
+        .contiguous()
+    )
+    query = (torch.randn(batch, 1, heads, d, device="cuda") * 0.25).to(dtype)
+    workspace = torch.zeros(WORKSPACE_SIZE, dtype=torch.uint8, device="cuda")
+    topk_lens = torch.full((batch,), swa_topk, dtype=torch.int32, device="cuda")
+
+    def run(swa_pool: torch.Tensor, comp_pool: torch.Tensor) -> torch.Tensor:
+        return trtllm_batch_decode_sparse_mla_dsv4(
+            query=query,
+            swa_kv_cache=swa_pool,
+            workspace_buffer=workspace,
+            sparse_indices=swa,
+            compressed_kv_cache=comp_pool,
+            sparse_topk_lens=topk_lens,
+            seq_lens=seq_lens,
+            bmm1_scale=1.0 / math.sqrt(d),
+            kv_layout="HND",
+            backend="trtllm-gen",
+        )
+
+    out_aliased = run(shared_pool, compressed_slice)
+    out_full = run(shared_pool.clone(), shared_pool.clone())
+    torch.testing.assert_close(out_aliased, out_full, rtol=0, atol=0)
+    # Cross-check against an independent reference so silent zero-fill in both runs
+    # cannot pass.
+    kv_page3 = shared_pool[3, 0].float()
+    logits = (query[:, 0].float() @ kv_page3.T) / math.sqrt(d)
+    ref = (logits.softmax(dim=-1) @ kv_page3).unsqueeze(1)
+    torch.testing.assert_close(out_aliased.float(), ref, rtol=2e-2, atol=2e-2)
+
+
+def _row_swa_inputs(query, rows):
+    device, dtype = query.device, query.dtype
+    workspace_bytes = WORKSPACE_SIZE if query.is_cuda else 1
+    indices = torch.zeros((rows, 132), dtype=torch.int32, device=device)
+    indices[:, 129] = 1
+    compressed = torch.full((1, 1, 64, 512), 4.0, device=device)
+    compressed[:, :, 0] = 2.0
+    return dict(
+        query=query,
+        swa_kv_cache=torch.full((1, 1, 256, 512), 10.0, device=device).to(dtype),
+        compressed_kv_cache=compressed.to(dtype),
+        sparse_indices=indices,
+        sparse_topk_lens=indices.new_full((rows,), 130),
+        workspace_buffer=query.new_empty((workspace_bytes,), dtype=torch.uint8),
+        multi_ctas_kv_counter_buffer=_get_trtllm_gen_multi_ctas_kv_counter_buffer(
+            rows, query.size(-2), mla_core.get_device_sm_count(device), device
+        ),
+        enable_pdl=False,
+        backend="trtllm-gen",
+    )
+
+
+@pytest.mark.parametrize("backend", ("auto", "trtllm-gen"))
+@pytest.mark.parametrize("padded", (False, True))
+@pytest.mark.parametrize("explicit_swa", (False, True))
+def test_trtllm_gen_sparse_mla_swa_topk_lens_dispatch(
+    monkeypatch, backend, padded, explicit_swa
+):
+    op = Mock()
+    monkeypatch.setattr(mla_core, "get_compute_capability", lambda _: (10, 3))
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda _: 1)
+    monkeypatch.setattr(mla_core, "get_trtllm_gen_fmha_module", lambda: op)
+    monkeypatch.setenv("FLASHINFER_VALIDATE_INPUTS", "1")
+    query = torch.empty((6 if padded else 4, 8, 512), dtype=torch.bfloat16)
+    kwargs = _row_swa_inputs(query, 4)
+    seq = torch.tensor([2, 5, 7], dtype=torch.int32)
+    swa = seq.new_tensor([1, 2, 128, 3])
+    kwargs.update(
+        backend=backend,
+        cum_seq_lens_q=seq.new_tensor([0, 1, 4, len(query)]),
+        max_q_len=3,
+        seq_lens=None if explicit_swa else seq,
+        swa_topk_lens=swa if explicit_swa else None,
+    )
+
+    def run(**changes):
+        return trtllm_batch_decode_sparse_mla_dsv4(**(kwargs | changes))
+
+    ffi = op.trtllm_paged_attention_decode_sparse_mla_dsv4
+    if explicit_swa:
+        monkeypatch.setattr(torch.Tensor, "tolist", Mock(side_effect=AssertionError))
+    assert run().shape == (4, 8, 512)
+    args = ffi.call_args.args
+    assert args[13:15] == ((4, 1) if explicit_swa else (2 if padded else 3, 3))
+    assert (args[19] is None) == explicit_swa
+    assert args[9].data_ptr() == (swa if explicit_swa else seq).data_ptr()
+    with pytest.raises(ValueError, match="Expected 1 <="):
+        run(query=query[:0], sparse_indices=kwargs["sparse_indices"][:0])
+    if not explicit_swa:
+        with pytest.raises(ValueError, match="seq_lens"):
+            run(seq_lens=None)
+        return
+    for invalid_seq in (seq[:1], torch.zeros_like(seq)):
+        with pytest.raises(ValueError, match="seq_lens"):
+            run(seq_lens=invalid_seq)
+    with pytest.raises(ValueError, match="must be contiguous"):
+        run(swa_topk_lens=swa.repeat(2)[::2])
+    with pytest.raises(ValueError, match="counter_buffer is too small"):
+        run(multi_ctas_kv_counter_buffer=torch.zeros(3 * 8 * 4, dtype=torch.uint8))
+    with pytest.raises(ValueError, match="absolute query positions"):
+        run(dsv4_inv_rope_cos_sin_cache=torch.empty(1))
+    with pytest.raises(ValueError, match="does not accept swa_topk_lens"):
+        run(backend="cake")
+    for value in (0, -1, 129):
+        with pytest.raises(ValueError, match=r"swa_topk_lens.*\[1, 128\]"):
+            run(swa_topk_lens=torch.full_like(swa, value))
+    if not padded and backend == "trtllm-gen":
+        # The mock never reads Q or writes output. Broadcast Q and keep the
+        # preallocated output uninitialized and contiguous.
+        counters = _get_trtllm_gen_multi_ctas_kv_counter_buffer(
+            65536, 8, 1, query.device
+        )
+        boundary_out = query.new_empty((65536, *query.shape[-2:]))
+
+        def run_rows(rows):
+            run(
+                query=query[:1].expand(rows, -1, -1),
+                out=boundary_out[:rows],
+                cum_seq_lens_q=seq.new_tensor([0, rows]),
+                max_q_len=rows,
+                sparse_indices=seq.new_empty((rows, 128)),
+                sparse_topk_lens=seq.new_full((rows,), 128),
+                swa_topk_lens=seq.new_ones((rows,)),
+                multi_ctas_kv_counter_buffer=counters,
+            )
+
+        ffi.reset_mock()
+        run_rows(65535)
+        assert ffi.call_args.args[13:15] == (65535, 1)
+        with pytest.raises(ValueError, match=r"65535.*gridDim\.z"):
+            run_rows(65536)
+        ffi.assert_called_once()
+    monkeypatch.setenv("FLASHINFER_VALIDATE_INPUTS", "0")
+    unchecked = torch.zeros_like(swa)
+    run(swa_topk_lens=unchecked)
+    assert ffi.call_args.args[9].data_ptr() == unchecked.data_ptr()
+
+
+def test_trtllm_gen_sparse_mla_swa_topk_lens_partial_dense_out(monkeypatch):
+    op = Mock()
+    monkeypatch.setattr(mla_core, "get_compute_capability", lambda _: (10, 3))
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda _: 1)
+    monkeypatch.setattr(mla_core, "get_trtllm_gen_fmha_module", lambda: op)
+    monkeypatch.setenv("FLASHINFER_VALIDATE_INPUTS", "0")
+    query = torch.empty((2, 2, 8, 512), dtype=torch.bfloat16)
+    kwargs = _row_swa_inputs(query, 3)
+    kwargs["swa_topk_lens"] = torch.tensor([1, 2, 128], dtype=torch.int32)
+
+    def write_output(out, *_):
+        out.fill_(7)
+
+    ffi = op.trtllm_paged_attention_decode_sparse_mla_dsv4
+    ffi.side_effect = write_output
+    out = torch.full_like(query, -99)
+    result = trtllm_batch_decode_sparse_mla_dsv4(**kwargs, out=out)
+    assert result.shape == (3, 8, 512)
+    assert result.data_ptr() == out.data_ptr()
+    assert (out.flatten(0, 1)[:3] == 7).all()
+    assert (out[1, 1] == -99).all()
+    ffi.assert_called_once()
+
+    ffi.reset_mock()
+    for strided_out in (
+        torch.empty((2, 3, 8, 512), dtype=query.dtype)[:, :2],
+        torch.empty((2, 2, 8, 1024), dtype=query.dtype)[..., ::2],
+    ):
+        with pytest.raises(ValueError, match="out must be contiguous"):
+            trtllm_batch_decode_sparse_mla_dsv4(**kwargs, out=strided_out)
+    ffi.assert_not_called()
+
+
+@pytest.mark.parametrize("num_heads", (8, 64, 128))
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float8_e4m3fn))
+@pytest.mark.parametrize("layout", ("dense", "ragged", "ragged-padded"))
+@torch.inference_mode()
+def test_trtllm_gen_sparse_mla_swa_topk_lens_cuda_graph(
+    monkeypatch, num_heads, dtype, layout
+):
+    _skip_unless_sm100_or_sm103_or_sm107()
+    monkeypatch.setenv("FLASHINFER_VALIDATE_INPUTS", "1")
+    prefix = (2, 2) if layout == "dense" else (6 if layout == "ragged-padded" else 4,)
+    query = torch.zeros((*prefix, num_heads, 512), device="cuda", dtype=dtype)
+    kwargs = _row_swa_inputs(query, 4)
+    a = torch.tensor([1, 2, 128, 3], dtype=torch.int32, device="cuda")
+    b = a.new_tensor([7, 128, 2, 1])
+    lengths = a.clone()
+    out = torch.full_like(query, -99, dtype=torch.bfloat16)
+    kwargs.update(swa_topk_lens=lengths, seq_lens=None, out=out)
+    if layout != "dense":
+        kwargs.update(cum_seq_lens_q=a.new_tensor([0, 1, 3, len(query)]), max_q_len=3)
+
+    def check(result, lens):
+        expected = ((10 * lens.float() + 6) / (lens + 2)).view(4, 1, 1)
+        actual = result.reshape(4, num_heads, 512).float()
+        ref = expected.expand_as(actual)
+        torch.testing.assert_close(actual, ref, rtol=0.005, atol=0.04)
+        if layout == "ragged-padded":
+            assert (out[4:] == -99).all().item()
+
+    check(trtllm_batch_decode_sparse_mla_dsv4(**kwargs), a)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = trtllm_batch_decode_sparse_mla_dsv4(**kwargs)
+    for current in (a, b, a):
+        lengths.copy_(current)
+        graph.replay()
+        check(result, current)
+
+
+@pytest.mark.parametrize("cp_size", (2, 4, 8))
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float8_e4m3fn))
+@torch.inference_mode()
+def test_trtllm_gen_sparse_mla_interleaved_cp_prefill(cp_size, dtype):
+    _skip_unless_sm100_or_sm103_or_sm107()
+    torch.manual_seed(4447)
+    chunks = [1, 17, 11]
+    q_lens = torch.tensor(chunks, dtype=torch.int32, device="cuda")
+    seq_lens = q_lens + q_lens.new_tensor([0, 3, 124])
+    offsets = _make_cum_seq_lens(q_lens)
+    rows = torch.arange(sum(chunks), device="cuda")
+    req = torch.repeat_interleave(torch.arange(len(chunks), device="cuda"), q_lens)
+    visible = seq_lens[req] - q_lens[req] + (rows - offsets[req]).int() + 1
+    swa_lens = visible.clamp(max=128)
+    c4_lens = (visible // 4).clamp(max=4)
+    query = torch.randn(len(rows), 64, 512, device="cuda").mul_(0.05).to(dtype)
+
+    def pool_and_indices(page_size, logical, offset):
+        # Each request fits on one page in each pool. Shuffle the pages independently.
+        pages = _make_block_table(q_lens, page_size)
+        pool = _make_kv_cache(len(chunks), page_size, 1, dtype, offset)
+        return pool.transpose(1, 2), (pages[req] * page_size + logical).int()
+
+    swa_slots = torch.arange(128, device=query.device)
+    c4_slots = swa_slots[:4]
+    # Padding points at a real row with a distinctive value to expose over-reading.
+    logical = (visible - swa_lens)[:, None] + swa_slots
+    swa, si = pool_and_indices(256, logical, SWA_KV_OFFSET)
+    swa.flatten(0, 2)[255].fill_(3)
+    valid_swa = swa_slots < swa_lens[:, None]
+    si.masked_fill_(~valid_swa, 255)
+    c4_logical = (visible // 4 - c4_lens)[:, None] + c4_slots
+    compressed, ci = pool_and_indices(64, c4_logical, COMPRESSED_KV_OFFSET)
+    indices = torch.cat((si, ci), dim=1)
+    kv = torch.cat(
+        (swa.float().view(-1, 512)[si], compressed.float().view(-1, 512)[ci]), dim=1
+    )
+    mask = torch.cat((valid_swa, c4_slots < c4_lens[:, None]), dim=1)
+    scores = (query.float() @ kv.transpose(1, 2)) / math.sqrt(512)
+    ref = scores.masked_fill(~mask[:, None], -torch.inf).softmax(-1) @ kv
+    workspace = torch.empty(WORKSPACE_SIZE, dtype=torch.uint8, device="cuda")
+
+    def run(ids, local_q, explicit):
+        return trtllm_batch_decode_sparse_mla_dsv4(
+            query=query.index_select(0, ids),
+            sparse_indices=indices[ids],
+            sparse_topk_lens=128 + c4_lens[ids],
+            swa_topk_lens=swa_lens[ids] if explicit else None,
+            swa_kv_cache=swa,
+            compressed_kv_cache=compressed,
+            workspace_buffer=workspace,
+            seq_lens=None if explicit else seq_lens,
+            cum_seq_lens_q=_make_cum_seq_lens(local_q),
+            max_q_len=int(local_q.max()),
+            bmm1_scale=1 / math.sqrt(512),
+            backend="trtllm-gen",
+        )
+
+    baseline = run(rows, q_lens, False)
+    _assert_close(baseline, ref, dtype)
+    gathered = torch.empty_like(baseline)
+    for rank in range(cp_size):
+        ids = rows[(rows % cp_size) == rank]
+        local_q = torch.bincount(req[ids], minlength=len(chunks)).to(torch.int32)
+        gathered[ids] = run(ids, local_q, True)
+        if rank == 0:
+            wrong = run(ids, local_q, False)
+            assert (wrong.float() - ref[ids]).abs().max().item() > 0.3
+    _assert_close(gathered, ref, dtype)
+    torch.testing.assert_close(gathered, baseline, atol=0.002, rtol=0.01)

@@ -24,6 +24,8 @@
 
 #include <tvm/ffi/extra/module.h>
 
+#include <algorithm>
+
 #include "../../tvm_ffi_utils.h"
 #include "cutlass_kernel_selector.h"
 #include "moe_gemm_kernels.h"
@@ -83,13 +85,41 @@ class DtypeUtils {
 
 // Validates one of the optional per-expert activation scale tensors (swiglu_alpha, situ_beta, ...)
 // and returns its data pointer, or nullptr when the caller did not supply it.
-inline float const* checkedPerExpertScale(Optional<TensorView> const& scale,
-                                          int num_experts_on_rank, char const* name) {
+inline float const* checkedActivationScale(Optional<TensorView> const& scale, int expected_elements,
+                                           char const* name) {
   if (!scale.has_value()) return nullptr;
   CHECK_INPUT_AND_TYPE(scale.value(), dl_float32);
-  TVM_FFI_ICHECK_EQ(scale.value().size(0), num_experts_on_rank)
-      << name << " must have num_experts_on_rank elements.";
+  CHECK_DIM(1, scale.value());
+  TVM_FFI_ICHECK_EQ(scale.value().size(0), expected_elements)
+      << name << " must have " << expected_elements << " element(s).";
   return static_cast<float const*>(scale.value().data_ptr());
+}
+
+inline ActivationParams checkedActivationParams(
+    ActivationType activation_type, int num_experts_on_rank,
+    Optional<TensorView> const& swiglu_alpha, Optional<TensorView> const& swiglu_beta,
+    Optional<TensorView> const& swiglu_limit, Optional<TensorView> const& clamped_relu2_limit,
+    Optional<TensorView> const& situ_beta, Optional<TensorView> const& situ_linear_beta) {
+  if (activation_type == ActivationType::ClampedRelu2) {
+    TVM_FFI_ICHECK(!swiglu_alpha.has_value() && !swiglu_beta.has_value() &&
+                   !swiglu_limit.has_value() && !situ_beta.has_value() &&
+                   !situ_linear_beta.has_value())
+        << "ClampedRelu2 accepts only clamped_relu2_limit.";
+    TVM_FFI_ICHECK(clamped_relu2_limit.has_value())
+        << "ClampedRelu2 requires a model-wide scalar clamped_relu2_limit tensor.";
+    return ActivationParams::ClampedRelu2(
+        checkedActivationScale(clamped_relu2_limit, 1, "ClampedRelu2 clamped_relu2_limit"));
+  }
+
+  TVM_FFI_ICHECK(!clamped_relu2_limit.has_value())
+      << "clamped_relu2_limit is supported only with ClampedRelu2.";
+
+  return ActivationParams(
+      activation_type, checkedActivationScale(swiglu_alpha, num_experts_on_rank, "swiglu_alpha"),
+      checkedActivationScale(swiglu_beta, num_experts_on_rank, "swiglu_beta"),
+      checkedActivationScale(swiglu_limit, num_experts_on_rank, "swiglu_limit"),
+      checkedActivationScale(situ_beta, num_experts_on_rank, "situ_beta"),
+      checkedActivationScale(situ_linear_beta, num_experts_on_rank, "situ_linear_beta"));
 }
 
 class FusedMoeRunner : public tvm::ffi::ModuleObj {
@@ -115,6 +145,9 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
                                                               half, IsMXFPX, Sm90Wfp4Afp8Mode>>();
         }
 #ifdef ENABLE_BF16
+      // fp32 output is a finalize-side conversion: the GEMMs run the bf16 runner and the unfused
+      // finalize converts on store (fp32_final_output_, set by the constructor).
+      case float32_code:
       case bfloat16_code:
         if constexpr (NeedQuant) {
           return std::make_unique<
@@ -149,20 +182,6 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
     mUseWfp4Afp8Humming = use_wfp4afp8_humming;
     mSm90Wfp4Afp8Mode = kernels::Sm90Wfp4Afp8ScaleMode::kDisabled;
     mInnerDimMultiplier = 1;
-
-    auto make_humming_runner = [&] {
-      mInnerDimMultiplier = 2;
-      mSm90Wfp4Afp8Mode = kernels::Sm90Wfp4Afp8ScaleMode::kHummingPreMmaE8M0;
-      TVM_FFI_ICHECK(mActivationDtype == dl_float16 || mActivationDtype == dl_bfloat16)
-          << "Humming-style MXFP4 x FP8 requires FP16/BF16 inputs and online FP8 activation "
-             "quantization.";
-      TVM_FFI_ICHECK(mActivationDtype == mOutputDtype)
-          << "Humming-style MXFP4 x FP8 online activation quantization currently requires "
-             "activation dtype and output dtype to match.";
-      mKernelRunner =
-          switch_output_type<__nv_fp8_e4m3, kernels::Fp4Type, true, false,
-                             kernels::Sm90Wfp4Afp8ScaleMode::kHummingPreMmaE8M0>(mOutputDtype);
-    };
 
     // keep consistent with cpp/tensorrt_llm/plugins/mixtureOfExperts/mixtureOfExpertsPlugin.cpp
     if (mActivationDtype == dl_float16 && mWeightDtype == dl_float16) {
@@ -214,6 +233,20 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
           kernels::Sm90Wfp4Afp8ScaleMode::kPostMmaMxfp8Act>(mOutputDtype);
     }
 #endif
+
+    auto make_humming_runner = [&] {
+      mInnerDimMultiplier = 2;
+      mSm90Wfp4Afp8Mode = kernels::Sm90Wfp4Afp8ScaleMode::kHummingPreMmaE8M0;
+      TVM_FFI_ICHECK(mActivationDtype == dl_float16 || mActivationDtype == dl_bfloat16)
+          << "Humming-style MXFP4 x FP8 requires FP16/BF16 inputs and online FP8 activation "
+             "quantization.";
+      TVM_FFI_ICHECK(mActivationDtype == mOutputDtype)
+          << "Humming-style MXFP4 x FP8 online activation quantization currently requires "
+             "activation dtype and output dtype to match.";
+      mKernelRunner =
+          switch_output_type<__nv_fp8_e4m3, kernels::Fp4Type, true, false,
+                             kernels::Sm90Wfp4Afp8ScaleMode::kHummingPreMmaE8M0>(mOutputDtype);
+    };
 
     if (isWMxfp4AFp8HummingQuant()) {
       TVM_FFI_ICHECK_EQ(sm, 90) << "Humming-style MXFP4 x FP8 is only supported on SM90.";
@@ -288,6 +321,32 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
           << ", Output: " << DLDataTypeToString(mOutputDtype);
     }
 
+    // fp32 output is a finalize-side conversion. The GEMMs keep the runner's native output type
+    // (the activation dtype for bf16/fp16 activations, bf16 for MXFP8-scaled e4m3 activations),
+    // the unfused finalize accumulates in fp32 and stores fp32 without the final rounding, and
+    // finalize fusion is off because that epilogue writes the native type. Biases are read in the
+    // native type. Supported: bf16/fp16 activations with weights of the same dtype, and e4m3
+    // activations with MXFP8 activation scaling.
+    bool const fp32_output = mOutputDtype == dl_float32;
+    mGemmOutputDtype = mOutputDtype;
+    if (fp32_output) {
+      bool const half_activations =
+          mActivationDtype == dl_bfloat16 || mActivationDtype == dl_float16;
+      bool const plain_runner = half_activations && mWeightDtype == mActivationDtype &&
+                                !mUseDeepSeekFP8BlockScaling && !mUseW4GroupScaling &&
+                                !mUseMxfp8ActScaling;
+      TVM_FFI_ICHECK(plain_runner || isWMxfp8AMxfp8Quant())
+          << "float32 output is supported for bfloat16/float16 activations with weights of the "
+             "same dtype and for float8_e4m3fn activations with MXFP8 activation scaling; got "
+             "activation "
+          << DLDataTypeToString(mActivationDtype) << ", weight "
+          << DLDataTypeToString(mWeightDtype);
+      mGemmOutputDtype = isWMxfp8AMxfp8Quant() ? dl_bfloat16 : mActivationDtype;
+      mKernelRunner->fp32_final_output_ = true;
+      mUseFusedFinalize = false;
+    }
+    mBiasDtype = mGemmOutputDtype;
+
     // Must be set before enumerating tactics below: it gates whether GEMM2 finalize-fusion
     // tactics are produced (mayHaveFinalizeFused) and the corresponding workspace sizing.
     mKernelRunner->use_fused_finalize_ = mUseFusedFinalize;
@@ -308,27 +367,53 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
   }
 
   void runMoe(TensorView output, TensorView input, TensorView token_selected_experts,
-              Optional<TensorView> token_final_scales, TensorView fc1_expert_weights,
-              Optional<TensorView> fc1_expert_biases, TensorView fc2_expert_weights,
-              Optional<TensorView> fc2_expert_biases, Optional<Array<Tensor>> quant_scales,
-              Optional<TensorView> input_sf, Optional<TensorView> swiglu_alpha,
-              Optional<TensorView> swiglu_beta, Optional<TensorView> swiglu_limit,
+              Optional<TensorView> token_final_scales, Optional<TensorView> num_active_tokens,
+              TensorView fc1_expert_weights, Optional<TensorView> fc1_expert_biases,
+              TensorView fc2_expert_weights, Optional<TensorView> fc2_expert_biases,
+              Optional<Array<Tensor>> quant_scales, Optional<TensorView> input_sf,
+              Optional<TensorView> swiglu_alpha, Optional<TensorView> swiglu_beta,
+              Optional<TensorView> swiglu_limit, Optional<TensorView> clamped_relu2_limit,
               Optional<TensorView> situ_beta, Optional<TensorView> situ_linear_beta,
               bool swizzled_input_sf, int64_t tp_size, int64_t tp_rank, int64_t ep_size,
               int64_t ep_rank, int64_t cluster_size, int64_t cluster_rank, bool enable_alltoall,
               bool min_latency_mode, Optional<Array<int64_t>> profile_ids, bool enable_pdl,
               ActivationType base_activation_type = ActivationType::Swiglu,
-              Optional<TensorView> workspace_buffer = Optional<TensorView>{}) {
+              Optional<TensorView> workspace_buffer = Optional<TensorView>{},
+              int64_t nvfp4_4over6_code = tensorrt_llm::kernels::kNVFP44Over6FromEnv) {
     std::lock_guard<std::mutex> lock(mMutex);
     ffi::CUDADeviceGuard device_guard(input.device().device_id);
 
     TVM_FFI_ICHECK(cluster_size == 1 && cluster_rank == 0)
         << "smart_router is supported in min_latency mode";
 
+    CHECK_CONTIGUOUS(input);
+    CHECK_CONTIGUOUS(output);
+    CHECK_CONTIGUOUS(token_selected_experts);
+    CHECK_CONTIGUOUS(fc1_expert_weights);
+    CHECK_CONTIGUOUS(fc2_expert_weights);
     CHECK_INPUT_TYPE(input, mActivationDtype)
+    CHECK_INPUT_TYPE(output, mOutputDtype)
     CHECK_INPUT_TYPE(token_selected_experts, dl_int32)
     if (token_final_scales) {
+      CHECK_CONTIGUOUS(token_final_scales.value());
       CHECK_INPUT_TYPE(token_final_scales.value(), dl_float32)
+    }
+    int const* num_active_tokens_ptr = nullptr;
+    if (num_active_tokens.has_value()) {
+      CHECK_INPUT_TYPE(num_active_tokens.value(), dl_int32)
+      TVM_FFI_ICHECK_EQ(num_active_tokens.value().numel(), 1)
+          << "num_active_tokens must be a single int32 count";
+      TVM_FFI_ICHECK(num_active_tokens.value().device().device_type == kDLCUDA)
+          << "num_active_tokens must be a CUDA tensor";
+      TVM_FFI_ICHECK_EQ(num_active_tokens.value().device().device_id, input.device().device_id)
+          << "num_active_tokens must live on the input's device";
+      num_active_tokens_ptr = static_cast<int const*>(num_active_tokens.value().data_ptr());
+      TVM_FFI_ICHECK(!mUseFusedFinalize)
+          << "num_active_tokens requires the unfused finalize (use_fused_finalize=False): the "
+             "fused GEMM2 epilogue zero-fills every row of the output";
+      TVM_FFI_ICHECK(!mUseDeepSeekFP8BlockScaling)
+          << "num_active_tokens is not supported with DeepSeek FP8 block scaling: the block-scale "
+             "grouped GEMMs need at least one local row and only an empty EP rank is padded";
     }
     if (mWeightDtype == dl_uint4x2) {
       // Since dlpack does not support uint4x2, here uses uint8 to bypass
@@ -346,8 +431,10 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
     CHECK_DIM(3, fc2_expert_weights);
 
     if (fc1_expert_biases.has_value() || fc2_expert_biases.has_value()) {
-      CHECK_INPUT_TYPE(fc1_expert_biases.value(), mOutputDtype);
-      CHECK_INPUT_TYPE(fc2_expert_biases.value(), mOutputDtype);
+      CHECK_CONTIGUOUS(fc1_expert_biases.value());
+      CHECK_CONTIGUOUS(fc2_expert_biases.value());
+      CHECK_INPUT_TYPE(fc1_expert_biases.value(), mBiasDtype);
+      CHECK_INPUT_TYPE(fc2_expert_biases.value(), mBiasDtype);
 
       CHECK_DIM(2, fc1_expert_biases.value());
       CHECK_DIM(2, fc2_expert_biases.value());
@@ -415,15 +502,11 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
         (swiglu_alpha.has_value() || swiglu_beta.has_value() || swiglu_limit.has_value())) {
       base_activation_type = ActivationType::SwigluBias;
     }
-    auto activation_params = ActivationParams(
-        base_activation_type,
-        checkedPerExpertScale(swiglu_alpha, num_experts_on_rank, "swiglu_alpha"),
-        checkedPerExpertScale(swiglu_beta, num_experts_on_rank, "swiglu_beta"),
-        checkedPerExpertScale(swiglu_limit, num_experts_on_rank, "swiglu_limit"),
-        checkedPerExpertScale(situ_beta, num_experts_on_rank, "situ_beta"),
-        checkedPerExpertScale(situ_linear_beta, num_experts_on_rank, "situ_linear_beta"));
+    auto activation_params = checkedActivationParams(
+        base_activation_type, num_experts_on_rank, swiglu_alpha, swiglu_beta, swiglu_limit,
+        clamped_relu2_limit, situ_beta, situ_linear_beta);
 
-    setRunnerProfiles(profile_ids);
+    setRunnerProfiles(profile_ids, base_activation_type);
 
     auto stream = get_stream(input.device());
 
@@ -433,7 +516,7 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
                          parallelism_config, min_latency_mode, input.device(), workspace_buffer);
 
     auto const quant_params = getQuantParams(num_experts_on_rank, hidden_size, inter_size,
-                                             quant_scales, base_activation_type);
+                                             quant_scales, base_activation_type, nvfp4_4over6_code);
     kernels::MoeMinLatencyParams min_latency_params{};
 
     // TODO: support lora in the future
@@ -456,8 +539,10 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
         static_cast<int>(experts_per_token), static_cast<char*>(workspace_info.workspace_ptr),
         output.data_ptr(), static_cast<int*>(workspace_info.src_to_dest_map), parallelism_config,
         enable_alltoall, use_lora, lora_params, mUseDeepSeekFP8BlockScaling, mUseMxfp8ActScaling,
-        min_latency_mode, min_latency_params, enable_pdl, stream);
+        min_latency_mode, min_latency_params, enable_pdl, stream, num_active_tokens_ptr);
 #else
+    TVM_FFI_ICHECK(num_active_tokens_ptr == nullptr)
+        << "num_active_tokens needs the OSS CUTLASS MoE GEMM";
     mKernelRunner->runMoe(
         input.data_ptr(), input_sf.has_value() ? input_sf.value().data_ptr() : nullptr,
         swizzled_input_sf, reinterpret_cast<int const*>(token_selected_experts.data_ptr()),
@@ -477,12 +562,14 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
   }
 
   void runMoeMinLantency(TensorView output, TensorView input, TensorView token_selected_experts,
-                         Optional<TensorView> token_final_scales, TensorView fc1_expert_weights,
+                         Optional<TensorView> token_final_scales,
+                         Optional<TensorView> num_active_tokens, TensorView fc1_expert_weights,
                          Optional<TensorView> fc1_expert_biases, TensorView fc2_expert_weights,
                          Optional<TensorView> fc2_expert_biases,
                          Optional<Array<Tensor>> quant_scales, Optional<TensorView> input_sf,
                          Optional<TensorView> swiglu_alpha, Optional<TensorView> swiglu_beta,
-                         Optional<TensorView> swiglu_limit, Optional<TensorView> situ_beta,
+                         Optional<TensorView> swiglu_limit,
+                         Optional<TensorView> clamped_relu2_limit, Optional<TensorView> situ_beta,
                          Optional<TensorView> situ_linear_beta, bool swizzled_input_sf,
                          TensorView num_active_experts_per_node, TensorView experts_to_token_score,
                          TensorView active_expert_global_ids, int64_t tp_size, int64_t tp_rank,
@@ -490,15 +577,24 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
                          int64_t cluster_rank, bool enable_alltoall, bool min_latency_mode,
                          Optional<Array<int64_t>> profile_ids, bool enable_pdl,
                          ActivationType base_activation_type = ActivationType::Swiglu,
-                         Optional<TensorView> workspace_buffer = Optional<TensorView>{}) {
+                         Optional<TensorView> workspace_buffer = Optional<TensorView>{},
+                         int64_t nvfp4_4over6_code = tensorrt_llm::kernels::kNVFP44Over6FromEnv) {
     std::lock_guard<std::mutex> lock(mMutex);
     ffi::CUDADeviceGuard device_guard(input.device().device_id);
 
+    CHECK_CONTIGUOUS(input);
+    CHECK_CONTIGUOUS(output);
+    CHECK_CONTIGUOUS(token_selected_experts);
+    CHECK_CONTIGUOUS(fc1_expert_weights);
+    CHECK_CONTIGUOUS(fc2_expert_weights);
     CHECK_INPUT_TYPE(input, mActivationDtype)
     CHECK_INPUT_TYPE(token_selected_experts, dl_int32)
     if (token_final_scales) {
+      CHECK_CONTIGUOUS(token_final_scales.value());
       CHECK_INPUT_TYPE(token_final_scales.value(), dl_float32)
     }
+    TVM_FFI_ICHECK(!num_active_tokens.has_value())
+        << "num_active_tokens is not supported in min_latency_mode";
     if (mWeightDtype == dl_uint4x2) {
       // Since dlpack does not support uint4x2, here uses uint8 to bypass
       CHECK_INPUT_TYPE(fc1_expert_weights, dl_uint8);
@@ -515,8 +611,10 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
     CHECK_DIM(3, fc2_expert_weights);
 
     if (fc1_expert_biases.has_value() || fc2_expert_biases.has_value()) {
-      CHECK_INPUT_TYPE(fc1_expert_biases.value(), mOutputDtype);
-      CHECK_INPUT_TYPE(fc2_expert_biases.value(), mOutputDtype);
+      CHECK_CONTIGUOUS(fc1_expert_biases.value());
+      CHECK_CONTIGUOUS(fc2_expert_biases.value());
+      CHECK_INPUT_TYPE(fc1_expert_biases.value(), mBiasDtype);
+      CHECK_INPUT_TYPE(fc2_expert_biases.value(), mBiasDtype);
       CHECK_DIM(2, fc1_expert_biases.value());
       CHECK_DIM(2, fc2_expert_biases.value());
       TVM_FFI_ICHECK_EQ(fc1_expert_weights.size(0), fc1_expert_biases.value().size(0))
@@ -570,15 +668,11 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
         (swiglu_alpha.has_value() || swiglu_beta.has_value() || swiglu_limit.has_value())) {
       base_activation_type = ActivationType::SwigluBias;
     }
-    auto activation_params = ActivationParams(
-        base_activation_type,
-        checkedPerExpertScale(swiglu_alpha, num_experts_on_rank, "swiglu_alpha"),
-        checkedPerExpertScale(swiglu_beta, num_experts_on_rank, "swiglu_beta"),
-        checkedPerExpertScale(swiglu_limit, num_experts_on_rank, "swiglu_limit"),
-        checkedPerExpertScale(situ_beta, num_experts_on_rank, "situ_beta"),
-        checkedPerExpertScale(situ_linear_beta, num_experts_on_rank, "situ_linear_beta"));
+    auto activation_params = checkedActivationParams(
+        base_activation_type, num_experts_on_rank, swiglu_alpha, swiglu_beta, swiglu_limit,
+        clamped_relu2_limit, situ_beta, situ_linear_beta);
 
-    setRunnerProfiles(profile_ids);
+    setRunnerProfiles(profile_ids, base_activation_type);
 
     auto stream = get_stream(input.device());
 
@@ -609,7 +703,7 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
                          parallelism_config, min_latency_mode, input.device(), workspace_buffer);
 
     auto const quant_params = getQuantParams(num_experts_on_rank, hidden_size, inter_size,
-                                             quant_scales, base_activation_type);
+                                             quant_scales, base_activation_type, nvfp4_4over6_code);
 
     // TODO: support lora in the future
     ::tensorrt_llm::kernels::LoraParams lora_params{};
@@ -683,10 +777,20 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
             : group_size_;
     int const num_experts = static_cast<int>(fc2_expert_weights.size(0) * ep_size);
 
-    // Get specific profile configs according to the profile_id.
-    // Fallback tactic is set to be 0
-    // TODO: use the best tactic id found offline for a better default inference perf
-    auto profile = profile_id == -1 ? mAllProfiles.front() : mAllProfiles[profile_id];
+    bool const requires_activation_fusion =
+        gemm_idx == 1 && requiresActivationFusionProfile(activation_type);
+    Profile profile;
+    if (profile_id == -1 && requires_activation_fusion) {
+      profile = defaultActivationFusionProfile();
+    } else {
+      TVM_FFI_ICHECK(profile_id == -1 ||
+                     (profile_id >= 0 && profile_id < static_cast<int64_t>(mAllProfiles.size())))
+          << "Invalid profile id: " << profile_id;
+      profile = profile_id == -1 ? mAllProfiles.front() : mAllProfiles[profile_id];
+    }
+    TVM_FFI_ICHECK(!requires_activation_fusion || isActivationFusionProfileSupported(profile))
+        << "ClampedRelu2 GEMM1 tactic " << profile_id
+        << " has no generated activation-fusion epilogue kernel";
 
     auto stream = get_stream(input.device());
 
@@ -705,7 +809,7 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
           static_cast<int>(ep_rank), static_cast<int>(cluster_size),
           static_cast<int>(cluster_rank));
 
-      bool USE_BIAS = fc1_expert_biases.has_value() || fc2_expert_biases.has_value();
+      bool USE_BIAS = gemm_idx == 1 ? fc1_expert_biases.has_value() : fc2_expert_biases.has_value();
       bool USE_LORA = false;
       auto activation_dtype =
           (mUseW4GroupScaling && !isWFP4A16Quant()) ? dl_float8_e4m3fn : mActivationDtype;
@@ -714,7 +818,7 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
 #ifdef USING_OSS_CUTLASS_MOE_GEMM
       mProfiler->init(*mKernelRunner.get(), mProfiler->mGemmToProfile,
                       DtypeUtils::dataType(activation_dtype), DtypeUtils::dataType(mWeightDtype),
-                      DtypeUtils::dataType(mOutputDtype), num_experts, static_cast<int>(top_k),
+                      DtypeUtils::dataType(mGemmOutputDtype), num_experts, static_cast<int>(top_k),
                       hidden_size, unpadded_hidden_size_profiler, inter_size, group_size,
                       activation_type, USE_BIAS, USE_LORA, min_latency_mode,
                       /*need_weights*/ false, parallelism_config, enable_alltoall,
@@ -722,7 +826,7 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
 #else
       mProfiler->init(*mKernelRunner.get(), mProfiler->mGemmToProfile,
                       DtypeUtils::dataType(activation_dtype), DtypeUtils::dataType(mWeightDtype),
-                      DtypeUtils::dataType(mOutputDtype), num_experts, static_cast<int>(top_k),
+                      DtypeUtils::dataType(mGemmOutputDtype), num_experts, static_cast<int>(top_k),
                       hidden_size, unpadded_hidden_size_profiler, inter_size, group_size,
                       activation_type, USE_BIAS, USE_LORA, min_latency_mode,
                       /*need_weights*/ false, parallelism_config,
@@ -734,12 +838,13 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
       mProfileWorkspace =
           alloc_tensor({static_cast<int64_t>(profile_workspace_size)}, dl_int8, input.device());
 
-      mProfiler->prepare(num_rows, static_cast<char*>(mProfileWorkspace.data_ptr()),
+      mProfiler->prepare(num_rows, static_cast<char*>(mProfileWorkspace.value().data_ptr()),
                          expert_weights_ptr, enable_pdl, stream);
     }
 
     // Profile specific tactic. Assuming at least one preparation phase has been executed already.
-    mProfiler->runProfiler(num_rows, profile, static_cast<char*>(mProfileWorkspace.data_ptr()),
+    mProfiler->runProfiler(num_rows, profile,
+                           static_cast<char*>(mProfileWorkspace.value().data_ptr()),
                            expert_weights_ptr, enable_pdl, stream);
   }
 
@@ -778,6 +883,13 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
         return static_cast<int64_t>(
             mKernelRunner->queryOccupancyForConfig(mAllProfiles[tactic_id]));
       });
+    } else if (name == "get_tactic_supports_activation_fusion") {
+      return Function::FromTyped([this](int64_t tactic_id) -> bool {
+        std::lock_guard<std::mutex> lock(mMutex);
+        TVM_FFI_ICHECK(tactic_id >= 0 && tactic_id < static_cast<int64_t>(mAllProfiles.size()))
+            << "Invalid tactic id: " << tactic_id;
+        return isActivationFusionProfileSupported(mAllProfiles[tactic_id]);
+      });
     } else if (name == "get_valid_tactics_for_shape") {
       return Function::FromTyped(
           [this](int64_t stage, int64_t gemm_n, int64_t gemm_k) -> Array<int64_t> {
@@ -787,46 +899,54 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
     } else if (name == "run_moe") {
       return Function::FromTyped(
           [this](TensorView output, TensorView input, TensorView token_selected_experts,
-                 Optional<TensorView> token_final_scales, TensorView fc1_expert_weights,
-                 Optional<TensorView> fc1_expert_biases, TensorView fc2_expert_weights,
-                 Optional<TensorView> fc2_expert_biases, Optional<Array<Tensor>> quant_scales,
-                 Optional<TensorView> input_sf, Optional<TensorView> swiglu_alpha,
-                 Optional<TensorView> swiglu_beta, Optional<TensorView> swiglu_limit,
+                 Optional<TensorView> token_final_scales, Optional<TensorView> num_active_tokens,
+                 TensorView fc1_expert_weights, Optional<TensorView> fc1_expert_biases,
+                 TensorView fc2_expert_weights, Optional<TensorView> fc2_expert_biases,
+                 Optional<Array<Tensor>> quant_scales, Optional<TensorView> input_sf,
+                 Optional<TensorView> swiglu_alpha, Optional<TensorView> swiglu_beta,
+                 Optional<TensorView> swiglu_limit, Optional<TensorView> clamped_relu2_limit,
                  Optional<TensorView> situ_beta, Optional<TensorView> situ_linear_beta,
                  bool swizzled_input_sf, int64_t tp_size, int64_t tp_rank, int64_t ep_size,
                  int64_t ep_rank, int64_t cluster_size, int64_t cluster_rank, bool enable_alltoall,
                  bool min_latency_mode, Optional<Array<int64_t>> profile_ids, bool enable_pdl,
-                 int64_t base_activation_type, Optional<TensorView> workspace_buffer) {
-            runMoe(output, input, token_selected_experts, token_final_scales, fc1_expert_weights,
-                   fc1_expert_biases, fc2_expert_weights, fc2_expert_biases, quant_scales, input_sf,
-                   swiglu_alpha, swiglu_beta, swiglu_limit, situ_beta, situ_linear_beta,
-                   swizzled_input_sf, tp_size, tp_rank, ep_size, ep_rank, cluster_size,
-                   cluster_rank, enable_alltoall, min_latency_mode, profile_ids, enable_pdl,
-                   static_cast<ActivationType>(base_activation_type), workspace_buffer);
+                 int64_t base_activation_type, Optional<TensorView> workspace_buffer,
+                 int64_t nvfp4_4over6_code) {
+            runMoe(output, input, token_selected_experts, token_final_scales, num_active_tokens,
+                   fc1_expert_weights, fc1_expert_biases, fc2_expert_weights, fc2_expert_biases,
+                   quant_scales, input_sf, swiglu_alpha, swiglu_beta, swiglu_limit,
+                   clamped_relu2_limit, situ_beta, situ_linear_beta, swizzled_input_sf, tp_size,
+                   tp_rank, ep_size, ep_rank, cluster_size, cluster_rank, enable_alltoall,
+                   min_latency_mode, profile_ids, enable_pdl,
+                   static_cast<ActivationType>(base_activation_type), workspace_buffer,
+                   nvfp4_4over6_code);
           });
     } else if (name == "run_moe_min_latency") {
       return Function::FromTyped(
           [this](TensorView output, TensorView input, TensorView token_selected_experts,
-                 Optional<TensorView> token_final_scales, TensorView fc1_expert_weights,
-                 Optional<TensorView> fc1_expert_biases, TensorView fc2_expert_weights,
-                 Optional<TensorView> fc2_expert_biases, Optional<Array<Tensor>> quant_scales,
-                 Optional<TensorView> input_sf, Optional<TensorView> swiglu_alpha,
-                 Optional<TensorView> swiglu_beta, Optional<TensorView> swiglu_limit,
+                 Optional<TensorView> token_final_scales, Optional<TensorView> num_active_tokens,
+                 TensorView fc1_expert_weights, Optional<TensorView> fc1_expert_biases,
+                 TensorView fc2_expert_weights, Optional<TensorView> fc2_expert_biases,
+                 Optional<Array<Tensor>> quant_scales, Optional<TensorView> input_sf,
+                 Optional<TensorView> swiglu_alpha, Optional<TensorView> swiglu_beta,
+                 Optional<TensorView> swiglu_limit, Optional<TensorView> clamped_relu2_limit,
                  Optional<TensorView> situ_beta, Optional<TensorView> situ_linear_beta,
                  bool swizzled_input_sf, TensorView num_active_experts_per_node,
                  TensorView experts_to_token_score, TensorView active_expert_global_ids,
                  int64_t tp_size, int64_t tp_rank, int64_t ep_size, int64_t ep_rank,
                  int64_t cluster_size, int64_t cluster_rank, bool enable_alltoall,
                  bool min_latency_mode, Optional<Array<int64_t>> profile_ids, bool enable_pdl,
-                 int64_t base_activation_type, Optional<TensorView> workspace_buffer) {
+                 int64_t base_activation_type, Optional<TensorView> workspace_buffer,
+                 int64_t nvfp4_4over6_code) {
             runMoeMinLantency(
-                output, input, token_selected_experts, token_final_scales, fc1_expert_weights,
-                fc1_expert_biases, fc2_expert_weights, fc2_expert_biases, quant_scales, input_sf,
-                swiglu_alpha, swiglu_beta, swiglu_limit, situ_beta, situ_linear_beta,
-                swizzled_input_sf, num_active_experts_per_node, experts_to_token_score,
-                active_expert_global_ids, tp_size, tp_rank, ep_size, ep_rank, cluster_size,
-                cluster_rank, enable_alltoall, min_latency_mode, profile_ids, enable_pdl,
-                static_cast<ActivationType>(base_activation_type), workspace_buffer);
+                output, input, token_selected_experts, token_final_scales, num_active_tokens,
+                fc1_expert_weights, fc1_expert_biases, fc2_expert_weights, fc2_expert_biases,
+                quant_scales, input_sf, swiglu_alpha, swiglu_beta, swiglu_limit,
+                clamped_relu2_limit, situ_beta, situ_linear_beta, swizzled_input_sf,
+                num_active_experts_per_node, experts_to_token_score, active_expert_global_ids,
+                tp_size, tp_rank, ep_size, ep_rank, cluster_size, cluster_rank, enable_alltoall,
+                min_latency_mode, profile_ids, enable_pdl,
+                static_cast<ActivationType>(base_activation_type), workspace_buffer,
+                nvfp4_4over6_code);
           });
     } else if (name == "get_workspace_size") {
       return Function::FromTyped([this](int64_t num_rows, int64_t hidden_size, int64_t inter_size,
@@ -844,14 +964,14 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
         return static_cast<int64_t>(common::calculateTotalWorkspaceSize(ws.data(), ws.size()));
       });
     } else {
-      return Function(nullptr);
+      return std::nullopt;
     }
   }
 
  private:
   struct WorkspaceInfo {
-    Tensor workspace{};     // owns allocation when caller does not provide a buffer
-    void* workspace_ptr{};  // raw pointer valid in both cases
+    Optional<Tensor> workspace;  // owns allocation when caller does not provide a buffer
+    void* workspace_ptr{};       // raw pointer valid in both cases
     void* src_to_dest_map{};
   };
 
@@ -861,10 +981,13 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
   DLDataType mActivationDtype;
   DLDataType mWeightDtype;
   DLDataType mOutputDtype;
+  // What the GEMMs produce: mOutputDtype, except bf16/fp16 for fp32 output (finalize converts).
+  DLDataType mGemmOutputDtype;
+  DLDataType mBiasDtype;
   // number of elements packed into the inner dimension of a matrix
   // e.g. 16 nvfp4 elements are packed into a single int64 element
   int64_t mInnerDimMultiplier;
-  Tensor mProfileWorkspace;
+  Optional<Tensor> mProfileWorkspace;
 
   bool mUseDeepSeekFP8BlockScaling = false;
   bool mUseW4GroupScaling = false;
@@ -922,7 +1045,7 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
             tensorrt_llm::cutlass_extensions::MainloopScheduleType::SINGLE_WARPGROUP_ROLLING;
     if (is_single_warpgroup) {
       if (!mUseWfp4Afp8Humming || profile.sm_version != 90 || tile_m != 128 || tile_k != 128 ||
-          (tile_n != 8 && tile_n != 16 && tile_n != 32 && tile_n != 40) ||
+          (tile_n != 8 && tile_n != 16 && tile_n != 32 && tile_n != 40 && tile_n != 64) ||
           profile.cluster_shape !=
               tensorrt_llm::cutlass_extensions::ClusterShape::ClusterShape_1x1x1 ||
           gemm_n % 128 != 0) {
@@ -943,6 +1066,40 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
       }
     }
     return true;
+  }
+
+  bool isActivationFusionProfileSupported(Profile const& profile) const {
+    if (profile.sm_version < 100 || profile.sm_version >= 110 || !profile.is_tma_warp_specialized ||
+        profile.epilogue_schedule != tensorrt_llm::cutlass_extensions::EpilogueScheduleType::TMA ||
+        profile.swap_ab) {
+      return false;
+    }
+
+    auto const [tile_m, tile_n, tile_k] =
+        tensorrt_llm::cutlass_extensions::enum_to_shape_tuple(profile.tile_config_sm100);
+    bool const supported_cluster =
+        profile.cluster_shape ==
+            tensorrt_llm::cutlass_extensions::ClusterShape::ClusterShape_1x1x1 ||
+        profile.cluster_shape == tensorrt_llm::cutlass_extensions::ClusterShape::ClusterShape_2x1x1;
+    return tile_m == 128 && tile_k == 128 && (tile_n == 64 || tile_n == 128 || tile_n == 256) &&
+           supported_cluster;
+  }
+
+  bool requiresActivationFusionProfile(ActivationType activation_type) const {
+    int const sm = common::getSMVersion();
+    bool const is_bf16 = mActivationDtype == dl_bfloat16 && mWeightDtype == dl_bfloat16;
+    return sm >= 100 && sm < 110 && activation_type == ActivationType::ClampedRelu2 &&
+           (isWMxfp8AMxfp8Quant() || is_bf16);
+  }
+
+  Profile const& defaultActivationFusionProfile() const {
+    auto const end = mAllProfiles.begin() + mGemm1TacticCount;
+    auto const profile = std::find_if(mAllProfiles.begin(), end, [this](Profile const& candidate) {
+      return isActivationFusionProfileSupported(candidate);
+    });
+    TVM_FFI_ICHECK(profile != end)
+        << "ClampedRelu2 has no generated activation-fusion GEMM1 tactic";
+    return *profile;
   }
 
   Array<int64_t> getValidTacticsForShape(int64_t stage, int64_t gemm_n, int64_t gemm_k) const {
@@ -978,7 +1135,12 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
     return tactics;
   }
 
-  void setRunnerProfiles(Optional<Array<int64_t>> profile_ids) {
+  void setRunnerProfiles(Optional<Array<int64_t>> profile_ids, ActivationType activation_type) {
+    bool const is_clamped_relu2 = activation_type == ActivationType::ClampedRelu2;
+    bool const requires_activation_fusion_gemm1 = requiresActivationFusionProfile(activation_type);
+    TVM_FFI_ICHECK(!is_clamped_relu2 || requires_activation_fusion_gemm1)
+        << "ClampedRelu2 is supported only for SM10x BF16xBF16 or MXFP8xMXFP8 MoE";
+
     if (mUseDeepSeekFP8BlockScaling) {
       auto config = tensorrt_llm::cutlass_extensions::CutlassGemmConfig(
           tensorrt_llm::cutlass_extensions::CutlassTileConfigSM90::CtaShape128x16x128B,
@@ -990,6 +1152,9 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
     }
 
     auto best_gemm1_profile = mAllProfiles.front();
+    if (requires_activation_fusion_gemm1) {
+      best_gemm1_profile = defaultActivationFusionProfile();
+    }
     // Default GEMM2 profile should come from the GEMM2 subrange if present
     auto best_gemm2_profile =
         (mGemm2TacticCount > 0 && mAllProfiles.size() > static_cast<size_t>(mGemm1TacticCount))
@@ -1001,6 +1166,10 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
       auto id1 = profile_ids.value()[0];
       if (id1 != -1) {
         TVM_FFI_ICHECK(id1 >= 0 && id1 < mGemm1TacticCount) << "Invalid gemm1 profile id: " << id1;
+        TVM_FFI_ICHECK(!requires_activation_fusion_gemm1 ||
+                       isActivationFusionProfileSupported(mAllProfiles.at(id1)))
+            << "ClampedRelu2 GEMM1 tactic " << id1
+            << " has no generated activation-fusion epilogue kernel";
         best_gemm1_profile = mAllProfiles.at(id1);
       }
 
@@ -1072,7 +1241,7 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
     } else {
       info.workspace =
           alloc_tensor({static_cast<int64_t>(total_workspace_size)}, dl_int8, expected_device);
-      info.workspace_ptr = info.workspace.data_ptr();
+      info.workspace_ptr = info.workspace.value().data_ptr();
     }
     info.src_to_dest_map =
         common::nextWorkspacePtr(static_cast<int8_t*>(info.workspace_ptr), moe_workspace_size);
@@ -1083,7 +1252,8 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
   kernels::QuantParams getQuantParams(
       int64_t num_experts_on_rank, int64_t hidden_size, int64_t inter_size,
       Optional<Array<Tensor>> quant_scales,
-      ActivationType base_activation_type = ActivationType::Swiglu) const {
+      ActivationType base_activation_type = ActivationType::Swiglu,
+      int64_t nvfp4_4over6_code = tensorrt_llm::kernels::kNVFP44Over6FromEnv) const {
     if (isWMxfp8AMxfp8Quant()) {
 #ifdef USING_OSS_CUTLASS_MOE_GEMM
       TVM_FFI_ICHECK(quant_scales.has_value())
@@ -1450,7 +1620,7 @@ class FusedMoeRunner : public tvm::ffi::ModuleObj {
           static_cast<float const*>(fc2_act_global.data_ptr()),
           static_cast<TmaWarpSpecializedGroupedGemmInput::ElementSF*>(fc2_weight_block.data_ptr()),
           static_cast<float const*>(fc2_global.data_ptr()), fc1_act_global.ndim() == 1,
-          fc2_act_global.ndim() == 1);
+          fc2_act_global.ndim() == 1, nvfp4_4over6_code);
     } else if (mUseDeepSeekFP8BlockScaling) {
       auto const& fc1_scales = quant_scales.value()[0];
       auto const& fc2_scales = quant_scales.value()[1];

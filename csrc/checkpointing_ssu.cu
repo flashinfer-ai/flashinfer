@@ -60,7 +60,8 @@ void checkpointing_ssu(
     Optional<TensorView> cb_old,       // two-kernel: bf16 (batch, nheads, 32, K_old/2) fragA-native
     int64_t precompute_heads_per_cta,  // two-kernel PRECOMPUTE: heads per CTA (0 = heuristic)
     int64_t main_pipeline_stages,      // two-kernel MAIN: pipeline depth (0 = heuristic)
-    int64_t main_ctas_per_sm) {        // two-kernel MAIN: grid cap (0 = heuristic)
+    int64_t main_ctas_per_sm,          // two-kernel MAIN: grid cap (0 = heuristic)
+    Optional<TensorView> tree_mask) {  // (batch, NPREDICTED) int32 draft-tree ancestor masks
 
   bool const is_varlen = cu_seqlens.has_value();
 
@@ -291,14 +292,23 @@ void checkpointing_ssu(
   FLASHINFER_CHECK(ring_start.size(0) == state_cache_size,
                    "ring_start.size(0)=", ring_start.size(0),
                    " must equal state_cache_size=", state_cache_size);
-  CHECK_CONTIGUOUS(ring_start);
+  // Strided 1-D views are allowed (e.g. a per-slot field inside a larger cache
+  // page); stride 0 would alias every slot.
+  FLASHINFER_CHECK(
+      ring_start.size(0) <= 1 || (ring_start.stride(0) >= 1 && ring_start.stride(0) <= INT32_MAX),
+      "ring_start.stride(0)=", ring_start.stride(0), " must be in [1, 2^31)");
 
   CHECK_CUDA(prev_num_accepted);
   CHECK_DIM(1, prev_num_accepted);
   FLASHINFER_CHECK(prev_num_accepted.size(0) == state_cache_size,
                    "prev_num_accepted.size(0)=", prev_num_accepted.size(0),
                    " must equal state_cache_size=", state_cache_size);
-  CHECK_CONTIGUOUS(prev_num_accepted);
+  // Strided 1-D views are allowed (e.g. a per-slot field inside a larger cache
+  // page); stride 0 would alias every slot.
+  FLASHINFER_CHECK(
+      prev_num_accepted.size(0) <= 1 ||
+          (prev_num_accepted.stride(0) >= 1 && prev_num_accepted.stride(0) <= INT32_MAX),
+      "prev_num_accepted.stride(0)=", prev_num_accepted.stride(0), " must be in [1, 2^31)");
 
   // ── Validate optional D ──
   if (D.has_value()) {
@@ -344,6 +354,24 @@ void checkpointing_ssu(
     CHECK_LAST_DIM_CONTIGUOUS(zv);
     FLASHINFER_CHECK(zv.stride(2) == dim, "z.stride(2)=", zv.stride(2), " must equal dim=", dim,
                      " ((nheads, dim) must be contiguous)");
+  }
+
+  // ── Validate optional tree_mask: (batch, NPREDICTED) int32, contiguous ──
+  // Bit c of tree_mask[b, t] is set iff new row c is row t or one of its
+  // ancestors.  Only a module JIT-compiled with TREE_MASK reads it, and such a
+  // module needs it, so its presence must match the JIT key.
+  FLASHINFER_CHECK(tree_mask.has_value() == TREE_MASK, "tree_mask presence (",
+                   tree_mask.has_value(), ") must match the JIT TREE_MASK=", TREE_MASK);
+  if (tree_mask.has_value()) {
+    auto const& tm = tree_mask.value();
+    FLASHINFER_CHECK(!is_varlen, "tree_mask is not supported with cu_seqlens (varlen)");
+    CHECK_CUDA(tm);
+    CHECK_DIM(2, tm);
+    CHECK_CONTIGUOUS(tm);
+    FLASHINFER_CHECK(tm.dtype().code == kDLInt && tm.dtype().bits == 32, "tree_mask must be int32");
+    FLASHINFER_CHECK(tm.size(0) == batch && tm.size(1) == npredicted,
+                     "tree_mask must be (batch, npredicted) = (", batch, ", ", npredicted,
+                     "), got (", tm.size(0), ", ", tm.size(1), ")");
   }
 
   // ── Validate optional state_batch_indices ──
@@ -494,8 +522,10 @@ void checkpointing_ssu(
   p.B_cache = B_cache.data_ptr();
   p.dt_cache = dt_cache.data_ptr();
   p.ring_start = const_cast<void*>(ring_start.data_ptr());
+  p.ring_start_stride = ring_start.stride(0);
   p.ring_buffer_len = static_cast<int32_t>(ring_buffer_len);
   p.prev_num_accepted = const_cast<void*>(prev_num_accepted.data_ptr());
+  p.prev_num_accepted_stride = prev_num_accepted.stride(0);
 
   if (D.has_value()) p.D = const_cast<void*>(D.value().data_ptr());
   if (z.has_value()) {
@@ -510,6 +540,7 @@ void checkpointing_ssu(
   if (is_varlen) {
     p.cu_seqlens = const_cast<void*>(cu_seqlens.value().data_ptr());
   }
+  if (tree_mask.has_value()) p.tree_mask = const_cast<void*>(tree_mask.value().data_ptr());
   if (state_scale.has_value()) {
     p.state_scale = state_scale.value().data_ptr();
     p.state_scale_stride_seq = state_scale.value().stride(0);
@@ -517,6 +548,8 @@ void checkpointing_ssu(
   if (rand_seed.has_value()) {
     auto const& rs = rand_seed.value();
     CHECK_CUDA(rs);
+    FLASHINFER_CHECK(rs.device().device_id == state.device().device_id,
+                     "rand_seed must be on the same device as state");
     FLASHINFER_CHECK(rs.numel() == 1, "rand_seed must be single-element, got numel=", rs.numel());
     FLASHINFER_CHECK(rs.dtype().code == kDLInt && rs.dtype().bits == 64, "rand_seed must be int64");
     p.rand_seed = static_cast<const int64_t*>(rs.data_ptr());

@@ -52,12 +52,15 @@
 #include <sstream>
 
 #include "../include/moe_gemm_kernels.h"
+#include "flashinfer/trtllm/common/config.h"
 #include "launchers/moe_gemm_tma_ws_mixed_input_launcher.h"
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/kernels/cutlass_kernels/cutlass_heuristic.h"
 
-namespace tensorrt_llm::kernels::cutlass_kernels_oss {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::cutlass_kernels_oss {
 
 #if defined(ENABLE_FP4)
 using tensorrt_llm::kernels::cutlass_kernels::Fp4Type;
@@ -306,7 +309,7 @@ void sm90_dispatch_moe_mixed_dtype_gemm_to_cutlass(
     DISPATCH_MIXED_DTYPE_MOE_TILE(CtaShape128x32x256B, 128, 32, 256);
     DISPATCH_MIXED_DTYPE_MOE_TILE(CtaShape128x32x512B, 128, 32, 512);
     DISPATCH_MIXED_DTYPE_MOE_SMALL_K_TILE(CtaShape128x40x128B, 128, 40, 128);
-    DISPATCH_MIXED_DTYPE_MOE_TILE(CtaShape128x64x128B, 128, 64, 128);
+    DISPATCH_MIXED_DTYPE_MOE_TILE_WITH_SMALL_K(CtaShape128x64x128B, 128, 64, 128);
     DISPATCH_MIXED_DTYPE_MOE_TILE(CtaShape128x64x256B, 128, 64, 256);
     DISPATCH_MIXED_DTYPE_MOE_TILE(CtaShape128x64x512B, 128, 64, 512);
     DISPATCH_MIXED_DTYPE_MOE_TILE(CtaShape128x128x128B, 128, 128, 128);
@@ -371,4 +374,6 @@ size_t calcMaxWorkspaceSizeTmaWarpSpecializedMixedInput(int num_experts, int sm_
   return count;
 }
 
-}  // namespace tensorrt_llm::kernels::cutlass_kernels_oss
+}  // namespace kernels::cutlass_kernels_oss
+
+TRTLLM_NAMESPACE_END

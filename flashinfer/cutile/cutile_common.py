@@ -87,7 +87,26 @@ def _tileiras_supports_arch(tileiras_path: str, sm_arch: str) -> bool:
         return True  # assume supported if we can't check
 
 
-def is_cuda_tile_available() -> bool:
+def _tile_arch_supported(tileiras_path, major: int, minor: int) -> bool:
+    if not _tileiras_supports_arch(tileiras_path, f"sm_{major}{minor}"):
+        return False
+    # cuda.tile also compiles through NVRTC; an NVRTC older than the device arch
+    # fails at launch with "invalid value for --gpu-architecture" even when
+    # tileiras itself is fine.
+    try:
+        from cuda.bindings import nvrtc as _nvrtc
+
+        err, num_archs = _nvrtc.nvrtcGetNumSupportedArchs()
+        if int(err) == 0 and num_archs > 0:
+            err, archs = _nvrtc.nvrtcGetSupportedArchs()
+            if int(err) == 0 and (major * 10 + minor) not in list(archs):
+                return False
+    except Exception:
+        pass  # bindings missing/too old — fall through to tileiras verdict
+    return True
+
+
+def is_cuda_tile_available(device=None) -> bool:
     """Return True iff cuTile kernels can actually JIT-compile in this env.
 
     A working cuTile setup requires *both*:
@@ -102,8 +121,8 @@ def is_cuda_tile_available() -> bool:
        b. As ``tileiras`` on ``PATH``.
        c. As ``${CUDA_HOME:-/usr/local/cuda}/bin/tileiras`` (system CTK 13.1+).
 
-    Also verifies that the installed tileiras binary supports the current GPU's
-    SM architecture (e.g. ``sm_90`` for Hopper).  Some cuda-tile wheel builds
+    Also verifies that the installed tileiras binary supports the requested GPU's
+    SM architecture (the current GPU when ``device`` is omitted). Some cuda-tile wheel builds
     (e.g. the cu13 toolchain shipped with ``9.9.99.dev*``) do not include SM90
     support even though the Python API lists it as a valid target; calling
     ``compile_cubin`` with ``--gpu-name sm_90`` would crash mid-autotune with a
@@ -121,36 +140,51 @@ def is_cuda_tile_available() -> bool:
     has no ``pip`` module to call). On cu12x CI images that don't pre-install
     tileiras, this skip-guard prevents cuTile tests from crashing mid-JIT.
     """
-    if importlib.util.find_spec("cuda.tile.tune") is None:
+    # find_spec imports parent packages for a dotted name. The optional
+    # cuda.tile package can itself be absent in an otherwise valid install.
+    try:
+        if importlib.util.find_spec("cuda.tile.tune") is None:
+            return False
+    except ModuleNotFoundError:
         return False
 
     tileiras_path = _find_tileiras_binary()
     if tileiras_path is None:
         return False
 
-    # Check that the installed tileiras supports the current GPU's SM arch.
+    # Check that the installed tileiras supports the requested GPU's SM arch.
     # Some toolchain builds omit certain architectures (e.g. cu13 drops sm_90).
     try:
         import torch
 
         if torch.cuda.is_available():
-            major, minor = torch.cuda.get_device_capability()
-            sm_arch = f"sm_{major}{minor}"
-            if not _tileiras_supports_arch(tileiras_path, sm_arch):
-                return False
-            # cuda.tile also compiles through NVRTC; an NVRTC older than the
-            # device arch fails at launch with "invalid value for
-            # --gpu-architecture" even when tileiras itself is fine.
-            try:
-                from cuda.bindings import nvrtc as _nvrtc
+            if torch.cuda.is_initialized():
+                candidates = [torch.cuda.get_device_capability(device)]
+            else:
+                # torch.cuda.get_device_capability would create a CUDA context
+                # here (#4889); NVML reports the same capability without one.
+                from ..compilation_context import (
+                    get_visible_device_capabilities,
+                    get_visible_device_capabilities_by_ordinal,
+                )
 
-                err, num_archs = _nvrtc.nvrtcGetNumSupportedArchs()
-                if int(err) == 0 and num_archs > 0:
-                    err, archs = _nvrtc.nvrtcGetSupportedArchs()
-                    if int(err) == 0 and (major * 10 + minor) not in list(archs):
-                        return False
-            except Exception:
-                pass  # bindings missing/too old — fall through to tileiras verdict
+                if isinstance(device, str):
+                    device = torch.device(device)
+                idx = (
+                    device.index if isinstance(device, torch.device) else device
+                ) or 0
+                caps = get_visible_device_capabilities_by_ordinal()
+                if caps is None:
+                    # Mixed GPUs in an order only CUDA knows: whichever one
+                    # `device` is, every GPU must pass.
+                    candidates = sorted(set(get_visible_device_capabilities()))
+                elif idx >= len(caps):
+                    return False
+                else:
+                    candidates = [caps[idx]]
+            for major, minor in candidates:
+                if not _tile_arch_supported(tileiras_path, major, minor):
+                    return False
     except Exception:
         pass  # no torch or no GPU — skip arch check, let the caller decide
 

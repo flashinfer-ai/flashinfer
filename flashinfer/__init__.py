@@ -15,12 +15,12 @@ limitations under the License.
 """
 
 import contextlib
+import importlib
 import importlib.util
 
 from .version import __version__ as __version__
 from .version import __git_commit__ as __git_commit__
 from .version import __git_version__ as __git_version__  # backward compat
-
 
 from . import jit as jit
 from .activation import gelu_and_mul as gelu_and_mul
@@ -29,17 +29,14 @@ from .activation import silu_and_mul as silu_and_mul
 from .activation import (
     silu_and_mul_scaled_nvfp4_experts_quantize as silu_and_mul_scaled_nvfp4_experts_quantize,
 )
-from .gated_act_mxfp8 import (
-    silu_and_mul_mxfp8_quantize as silu_and_mul_mxfp8_quantize,
-)
-from .gated_act_mxfp8 import (
-    silu_and_mul_mxfp8_quantize_backward as silu_and_mul_mxfp8_quantize_backward,
-)
 from .attention import BatchAttention as BatchAttention
 from .attention import (
     BatchAttentionWithAttentionSinkWrapper as BatchAttentionWithAttentionSinkWrapper,
+    BatchDecodeWithAttentionSinkWrapper as BatchDecodeWithAttentionSinkWrapper,
+    BatchPrefillWithCausalBidirectionalRangesWrapper as BatchPrefillWithCausalBidirectionalRangesWrapper,
 )
 from .autotune_cache import MeasurementPolicy as MeasurementPolicy
+from .autotune_cache import ReplayCoverage as ReplayCoverage
 from .autotune_cache import autotune_v2 as autotune_v2
 from .autotune_cache import autotune_v2_reload as autotune_v2_reload
 from .autotuner import autotune as autotune
@@ -55,8 +52,28 @@ from .cascade import (
 from .cascade import merge_state as merge_state
 from .cascade import merge_state_in_place as merge_state_in_place
 from .cascade import merge_states as merge_states
-from .decode import (
-    BatchDecodeMlaWithPagedKVCacheWrapper as BatchDecodeMlaWithPagedKVCacheWrapper,
+from .cake_deco_fp8_attention import (
+    DecoFP8AttentionRunner as DecoFP8AttentionRunner,
+)
+from .cake_deco_fp8_attention import (
+    deco_fp8_attention_workspace_bytes as deco_fp8_attention_workspace_bytes,
+)
+from .prefill import deco_fp8_attention as deco_fp8_attention
+from .cake_fmha import (
+    cake_batch_context_with_kv_cache as cake_batch_context_with_kv_cache,
+)
+from .cake_fmha import (
+    cake_batch_decode_with_kv_cache as cake_batch_decode_with_kv_cache,
+)
+from .cake_fmha import cake_fmha_manifest as cake_fmha_manifest
+from .cake_sampling import (
+    top_k_top_p_sampling_from_probs as cake_top_k_top_p_sampling_from_probs,
+)
+from .cake_fmha import (
+    CakeFmhaRequestOrderedDecodePlan as CakeFmhaRequestOrderedDecodePlan,
+)
+from .cake_fmha import (
+    plan_cake_fmha_request_ordered_paged_decode as plan_cake_fmha_request_ordered_paged_decode,
 )
 from .decode import (
     BatchDecodeWithPagedKVCacheWrapper as BatchDecodeWithPagedKVCacheWrapper,
@@ -67,6 +84,13 @@ from .decode import (
 from .decode import (
     fast_decode_plan as fast_decode_plan,
 )
+from .decode import (
+    launch_sm110_gqa_decode_prepared as launch_sm110_gqa_decode_prepared,
+)
+from .decode import (
+    prepare_balanced_batch_decode_with_kv_cache as prepare_balanced_batch_decode_with_kv_cache,
+)
+from .decode import prepare_sm110_gqa_decode as prepare_sm110_gqa_decode
 from .decode import cudnn_batch_decode_with_kv_cache as cudnn_batch_decode_with_kv_cache
 from .decode import single_decode_with_kv_cache as single_decode_with_kv_cache
 from .decode import sm110_gqa_decode as sm110_gqa_decode
@@ -94,20 +118,32 @@ from .quantization.fp4_quantization import (
     nvfp4_kv_dequantize_paged,
     nvfp4_kv_quantize,
 )
+from .quantization.nvfp4_quantization_utils import (
+    NVFP44Over6Config,
+    NVFP44Over6ErrMode,
+    make_nvfp4_global_scale,
+    resolve_nvfp4_4over6,
+)
 from .quantization.fp8_quantization import (
     mxfp8_dequantize_host,
     mxfp8_grouped_quantize,
     mxfp8_quantize,
+    silu_and_mul_mxfp8_experts_quantize,
 )
-from .attn_scores import padded_context_len as padded_context_len
+from .attn_scores import min_block_table_width as min_block_table_width
+from .attn_scores import padded_seq_len as padded_seq_len
 from .attn_scores import (
     compute_paged_mqa_logits_schedule as compute_paged_mqa_logits_schedule,
 )
 from .attn_scores import fp4_paged_mqa_logits as fp4_paged_mqa_logits
 from .attn_scores import fp8_paged_mqa_logits as fp8_paged_mqa_logits
+from .attn_scores import FP8MQATopKWrapper as FP8MQATopKWrapper
 from .attn_scores import precompile_paged_mqa_logits as precompile_paged_mqa_logits
 from .fused_moe import (
     cutlass_fused_moe,
+    cudnn_frost_grouped_gemm1_swiglu,
+    cudnn_frost_grouped_gemm1_swiglu_workspace_size,
+    deinterleave_gated_rows,
     reorder_rows_for_gated_act_gemm,
     trtllm_bf16_moe,
     trtllm_bf16_routed_moe,
@@ -118,6 +154,77 @@ from .fused_moe import (
     trtllm_fp8_per_tensor_scale_moe,
     trtllm_fp8_per_tensor_scale_routed_moe,
 )
+
+_PRIMS_TS_LAZY_EXPORTS = frozenset(
+    {
+        "prims_ts_bf16_moe",
+        "prims_ts_bf16_moe_partitioned",
+        "prims_ts_bf16_routed_moe",
+        "prims_ts_fp4_block_scale_moe",
+        "prims_ts_fp4_block_scale_moe_partitioned",
+        "prims_ts_fp4_block_scale_routed_moe",
+        "prims_ts_fp8_block_scale_moe",
+        "prims_ts_fp8_block_scale_moe_partitioned",
+        "prims_ts_fp8_block_scale_routed_moe",
+        "prims_ts_fp8_per_tensor_scale_moe",
+        "prims_ts_fp8_per_tensor_scale_moe_partitioned",
+    }
+)
+
+# Top-level names bound on first access instead of by ``import flashinfer``:
+# ``name -> (module, attribute)``.  ``module`` is resolved relative to this
+# package when it starts with ``.``; an ``attribute`` of ``None`` binds the
+# module itself.  Packages whose backend sits under ``flashinfer.experimental``
+# or optional/heavier subpackages (such as graduated PrimTS attention) add
+# their top-level names here so ``import flashinfer`` stays lightweight.
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    **{name: (".fused_moe", name) for name in sorted(_PRIMS_TS_LAZY_EXPORTS)},
+    "QTokenKvBlockSparsePagedTSWrapper": (
+        ".attention.prims_ts",
+        "QTokenKvBlockSparsePagedTSWrapper",
+    ),
+    "get_q_token_kv_block_sparse_max_workspace_size": (
+        ".attention.prims_ts",
+        "get_q_token_kv_block_sparse_max_workspace_size",
+    ),
+    "get_q_token_kv_block_sparse_workspace_size": (
+        ".attention.prims_ts",
+        "get_q_token_kv_block_sparse_workspace_size",
+    ),
+    "make_q_token_kv_block_sparse_qo_indptr": (
+        ".attention.prims_ts",
+        "make_q_token_kv_block_sparse_qo_indptr",
+    ),
+    "q_token_kv_block_sparse_attention_with_paged_kv_cache": (
+        ".attention.prims_ts",
+        "q_token_kv_block_sparse_attention_with_paged_kv_cache",
+    ),
+    "suggest_q_token_kv_block_sparse_group_size": (
+        ".attention.prims_ts",
+        "suggest_q_token_kv_block_sparse_group_size",
+    ),
+    "validate_q_token_kv_block_sparse_group_size": (
+        ".attention.prims_ts",
+        "validate_q_token_kv_block_sparse_group_size",
+    ),
+}
+
+
+def __getattr__(name: str):
+    try:
+        module_name, attribute = _LAZY_EXPORTS[name]
+    except KeyError:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
+    module = importlib.import_module(module_name, __name__)
+    value = module if attribute is None else getattr(module, attribute)
+    if not getattr(value, "_trace_apply", False):
+        globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+
 
 # CuteDSL high-level APIs (conditionally if cute_dsl available)
 with contextlib.suppress(ImportError):
@@ -133,6 +240,22 @@ with contextlib.suppress(ImportError):
         CuteDslBf16MoEWrapper as CuteDslBf16MoEWrapper,
     )
     from .gdn_prefill import chunk_gated_delta_rule as chunk_gated_delta_rule
+    from .gdn_paged import (
+        chunk_gated_delta_rule_paged as chunk_gated_delta_rule_paged,
+        gated_delta_rule_decode_paged as gated_delta_rule_decode_paged,
+        gdn_paged_decode_slots as gdn_paged_decode_slots,
+        gdn_paged_prefill_slots as gdn_paged_prefill_slots,
+    )
+from .gdn2_prefill import chunk_gated_delta_rule2 as chunk_gated_delta_rule2
+from .gdp_prefill import chunk_gated_delta_product as chunk_gated_delta_product
+
+# GDP speculative-decode replay (CuTe DSL, sm_100a / sm_103a); absent without the CuTe DSL.
+with contextlib.suppress(ImportError):
+    from .gdp_conv_replay_decode import gdp_conv_replay as gdp_conv_replay
+    from .gdp_conv_replay_decode import (
+        gdp_conv_replay_materialize as gdp_conv_replay_materialize,
+    )
+    from .gdp_conv_replay_decode import gdp_gated_rmsnorm as gdp_gated_rmsnorm
 
 
 # The fused GDN decode step is surfaced here like the other GDN APIs; the
@@ -148,37 +271,37 @@ from .gdn_kernels.experimental import (
     gdn_fused_decode_step as gdn_fused_decode_step,
     gdn_fused_decode_step_supported as gdn_fused_decode_step_supported,
 )
-from .gemm import SegmentGEMMWrapper as SegmentGEMMWrapper
 from .gemm import bmm_bf16 as bmm_bf16
 from .gemm import bmm_fp8 as bmm_fp8
 from .gemm import bmm_mxfp8 as bmm_mxfp8
 from .gemm import mm_bf16 as mm_bf16
-from .gemm import mm_fp4 as mm_fp4
-from .gemm import mm_nvfp4_svdquant as mm_nvfp4_svdquant
-from .gemm import nvfp4_quantize_smooth as nvfp4_quantize_smooth
-from .gemm import svdquant_linear as svdquant_linear
 from .gemm import mm_bf16_fp4 as mm_bf16_fp4
-from .gemm import prepare_bf16_fp4_weights as prepare_bf16_fp4_weights
+from .gemm import gemv_bf16_fp4_gather as gemv_bf16_fp4_gather
+from .gemm import mm_fp4_gelu_quantize as mm_fp4_gelu_quantize
+from .gemm import mm_fp4 as mm_fp4
 from .gemm import mm_fp8 as mm_fp8
+from .gemm import mm_fp8_lora as mm_fp8_lora
 from .gemm import mm_mxfp8 as mm_mxfp8
+from .gemm import mm_mxfp8_mxfp4 as mm_mxfp8_mxfp4
+from .gemm import mm_nvfp4_lora as mm_nvfp4_lora
+from .gemm import mm_nvfp4_svdquant as mm_nvfp4_svdquant
+from .gemm import mm_tf32 as mm_tf32
+from .gemm import nvfp4_quantize_smooth as nvfp4_quantize_smooth
+from .gemm import prepare_bf16_fp4_weights as prepare_bf16_fp4_weights
+from .gemm import prepare_nvfp4_lora_adapter as prepare_nvfp4_lora_adapter
+from .gemm import PreparedNvFp4LoraAdapter as PreparedNvFp4LoraAdapter
+from .gemm import SegmentGEMMWrapper as SegmentGEMMWrapper
+from .gemm import StaleAdapterError as StaleAdapterError
+from .gemm import svdquant_linear as svdquant_linear
 from .gemm import tgv_gemm_sm100 as tgv_gemm_sm100
+from .gemm import mm_bf16_fp8 as mm_bf16_fp8
+from .gemm import mm_bf16_fp8_workspace_bytes as mm_bf16_fp8_workspace_bytes
+from .gemm import mm_fp16_fp8 as mm_fp16_fp8
+from .gemm import mm_fp16_fp8_workspace_bytes as mm_fp16_fp8_workspace_bytes
 from .grouped_mm import grouped_mm_bf16 as grouped_mm_bf16
 from .grouped_mm import grouped_mm_fp8 as grouped_mm_fp8
 from .grouped_mm import grouped_mm_mxfp8 as grouped_mm_mxfp8
 from .grouped_mm import grouped_mm_fp4 as grouped_mm_fp4
-from .kda_backward import (
-    RecurrentKDABackwardWorkspace as RecurrentKDABackwardWorkspace,
-)
-from .kda_backward import recurrent_kda_backward as recurrent_kda_backward
-from .kda_training import (
-    RecurrentKDATrainingContext as RecurrentKDATrainingContext,
-)
-from .kda_training import (
-    recurrent_kda_training_backward as recurrent_kda_training_backward,
-)
-from .kda_training import (
-    recurrent_kda_training_forward as recurrent_kda_training_forward,
-)
 from .kda_prefill import (
     RecurrentKDAPrefillWorkspace as RecurrentKDAPrefillWorkspace,
 )
@@ -186,7 +309,10 @@ from .kda import RecurrentKDAPrefillWrapper as RecurrentKDAPrefillWrapper
 from .kda import recurrent_kda as recurrent_kda
 from .kda_decode import fused_kda_decode as fused_kda_decode
 from .kda_decode import packed_kda_decode as packed_kda_decode
+from .kda_decode import packed_fused_kda_decode
 from .cake_minimax_h3 import MiniMaxH3Mxfp8PreAttention as MiniMaxH3Mxfp8PreAttention
+from .cake_minimax_h3 import MiniMaxH3Nvfp4PreAttention as MiniMaxH3Nvfp4PreAttention
+from .cake_minimax_h3 import MiniMaxH3QkvQuantizePack as MiniMaxH3QkvQuantizePack
 from .mla import BatchMLAPagedAttentionWrapper as BatchMLAPagedAttentionWrapper
 from . import mhc as mhc
 from . import msa_ops as msa_ops
@@ -203,6 +329,22 @@ from .norm import rmsnorm as rmsnorm
 from .norm import rmsnorm_quant as rmsnorm_quant
 from .norm import fused_rmsnorm_silu as fused_rmsnorm_silu
 from .norm import fused_qk_rmsnorm_rope as fused_qk_rmsnorm_rope
+
+from .cake_gdp import (
+    cake_gated_delta_product_mtp as cake_gated_delta_product_mtp,
+)
+from .norm import gated_residual_rmsnorm as gated_residual_rmsnorm
+from .norm import gated_residual_next_rmsnorm as gated_residual_next_rmsnorm
+from .norm import rmsnorm_sigmoid_gate as rmsnorm_sigmoid_gate
+from .norm import (
+    supports_gated_residual_next_rmsnorm as supports_gated_residual_next_rmsnorm,
+)
+from .norm import (
+    supports_gated_residual_rmsnorm as supports_gated_residual_rmsnorm,
+)
+from .norm import (
+    supports_rmsnorm_sigmoid_gate as supports_rmsnorm_sigmoid_gate,
+)
 from . import nvfp4_attention_sm120 as nvfp4_attention_sm120
 from .nvfp4_attention_sm120 import (
     nvfp4_attention_sm120_fwd as nvfp4_attention_sm120_fwd,
@@ -236,6 +378,9 @@ from .page import (
     nvfp4_quantize_append_paged_kv_cache_with_slot_mapping as nvfp4_quantize_append_paged_kv_cache_with_slot_mapping,
 )
 from .page import (
+    fp8_token_head_quantize_append_paged_kv_cache_with_slot_mapping as fp8_token_head_quantize_append_paged_kv_cache_with_slot_mapping,
+)
+from .page import (
     nvfp4_quantize_append_paged_mla_kv_cache as nvfp4_quantize_append_paged_mla_kv_cache,
 )
 from .pod import PODWithPagedKVCacheWrapper as PODWithPagedKVCacheWrapper
@@ -256,6 +401,10 @@ from .prefill import (
 )
 from .quantization import packbits as packbits
 from .quantization import segment_packbits as segment_packbits
+from .qsa import qsa_forward as qsa_forward
+from .qsa import qsa_indexed_forward as qsa_indexed_forward
+from .qsa import qsa_prefill_topk_indexer as qsa_prefill_topk_indexer
+from .qsa import qsa_topk_indexer as qsa_topk_indexer
 from .rope import apply_llama31_rope as apply_llama31_rope
 from .rope import apply_llama31_rope_inplace as apply_llama31_rope_inplace
 from .rope import apply_llama31_rope_pos_ids as apply_llama31_rope_pos_ids
@@ -270,10 +419,14 @@ from .rope import apply_rope_with_cos_sin_cache as apply_rope_with_cos_sin_cache
 from .rope import (
     apply_rope_with_cos_sin_cache_inplace as apply_rope_with_cos_sin_cache_inplace,
 )
+from .fused_qk_norm_rope import fused_qk_norm_rope as fused_qk_norm_rope
 from .sampling import chain_speculative_sampling as chain_speculative_sampling
 from .sampling import min_p_sampling_from_probs as min_p_sampling_from_probs
+from .sampling import log_probs as log_probs
+from .sampling import log_softmax as log_softmax
 from .sampling import sampling_from_logits as sampling_from_logits
 from .sampling import sampling_from_probs as sampling_from_probs
+from .sampling import softcap_sampling_from_logits as softcap_sampling_from_logits
 from .sampling import softmax as softmax
 from .sampling import top_k_mask_logits as top_k_mask_logits
 from .sampling import top_k_renorm_probs as top_k_renorm_probs
@@ -296,14 +449,23 @@ from .topk import top_k_page_table_transform as top_k_page_table_transform
 from .topk import top_k_ragged_transform as top_k_ragged_transform
 from .topk import TopKTieBreak as TopKTieBreak
 from .topk_varlen.topk_varlen import top_k_varlen as top_k_varlen
+from .deco import DecoAttentionOperands as DecoAttentionOperands
+from .deco import deco_attention as deco_attention
+from .deco import deco_attention_prepare as deco_attention_prepare
+from .deco import deco_attention_run as deco_attention_run
+from .deco import deco_attention_workspace_size as deco_attention_workspace_size
 from .sparse import BlockSparseAttentionWrapper as BlockSparseAttentionWrapper
 from .sparse import (
     VariableBlockSparseAttentionWrapper as VariableBlockSparseAttentionWrapper,
 )
+from .sparse import qsa_sparse_paged_attention as qsa_sparse_paged_attention
 from .trtllm_low_latency_gemm import (
     prepare_low_latency_gemm_weights as prepare_low_latency_gemm_weights,
 )
 from .utils import next_positive_power_of_2 as next_positive_power_of_2
+from .utils import set_sm_budget as set_sm_budget
+from .utils import sm_budget as sm_budget
+from .mla_kv_pack import concat_mla_kv_quant_fp8 as concat_mla_kv_quant_fp8
 from .xqa import xqa as xqa
 from .xqa import xqa_mla as xqa_mla
 from . import mamba as mamba
@@ -311,14 +473,14 @@ from .fi_trace import fi_trace as fi_trace
 
 # ---------------------------------------------------------------------------
 # Trace Apply (opt-in): zero-code kernel substitution from the FlashInfer Trace.
-# Activated only when FLASHINFER_TRACE_APPLY=1. This is the single edit to
-# existing flashinfer code required by the Trace Apply design — the package
-# itself lives in flashinfer/trace_apply/. Failures here must never break a
-# normal import, so the install is best-effort.
+# Activated only when FLASHINFER_TRACE_APPLY=1 (exactly "1": anything else is
+# refused by _enable_apply_from_env, so the gate here must match it exactly).
+# The package itself lives in flashinfer/trace_apply/. Failures here must
+# never break a normal import, so the install is best-effort.
 # ---------------------------------------------------------------------------
 import os as _os
 
-if _os.environ.get("FLASHINFER_TRACE_APPLY", "0") not in ("0", "", "false", "False"):
+if _os.environ.get("FLASHINFER_TRACE_APPLY", "0") == "1":
     try:
         from . import trace_apply as trace_apply
 
@@ -330,6 +492,32 @@ if _os.environ.get("FLASHINFER_TRACE_APPLY", "0") not in ("0", "", "false", "Fal
             "FLASHINFER_TRACE_APPLY is set but enabling Trace Apply failed: %s "
             "(continuing without Trace Apply).",
             _trace_apply_err,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Sealed kernel packages (opt-in): digest-named package directories whose
+# every byte is pinned by a sha256 chain (manifest digest == directory name,
+# exact bundle file set, per-file digests, sealed sidecars) before anything
+# is imported. Named by FLASHINFER_KERNEL_PACKAGES (comma-separated digests)
+# under FLASHINFER_KERNEL_PACKAGE_ROOT. The same best-effort rule as above: a
+# bad package warns and never breaks import flashinfer. See
+# flashinfer/trace_apply/packages.py.
+# ---------------------------------------------------------------------------
+if _os.environ.get("FLASHINFER_KERNEL_PACKAGES", "") or _os.environ.get(
+    "FLASHINFER_KERNEL_PACKAGE_ROOT", ""
+):
+    try:
+        from . import trace_apply as _trace_apply_sealed
+
+        _trace_apply_sealed._load_packages_from_env()
+    except Exception as _sealed_err:  # noqa: BLE001
+        import logging as _sealed_logging
+
+        _sealed_logging.getLogger("flashinfer.trace_apply").warning(
+            "FLASHINFER_KERNEL_PACKAGES is set but sealed package loading failed: %s "
+            "(continuing with stock kernels).",
+            _sealed_err,
         )
 
 
@@ -375,3 +563,11 @@ def _log_import_version() -> None:
 
 _log_import_version()
 del _log_import_version
+
+from .kda_prefill import prepare_tf32_kda_prefill as prepare_tf32_kda_prefill
+from .kda_prefill import prepare_bf16_kda_prefill as prepare_bf16_kda_prefill
+from .kda_prefill import KDAPrefillPlanCache as KDAPrefillPlanCache
+from .kda_prefill import (
+    kda_prefill_supports_fp32_checkpoints as kda_prefill_supports_fp32_checkpoints,
+)
+from . import megamoe as megamoe

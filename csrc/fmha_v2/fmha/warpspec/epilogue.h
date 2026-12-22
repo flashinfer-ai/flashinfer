@@ -1,13 +1,22 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2011-2024 NVIDIA CORPORATION & AFFILIATES. All rights
- * reserved. SPDX-License-Identifier: NVIDIA TensorRT Source Code License Agreement
+ * SPDX-FileCopyrightText: Copyright (c) 2011-2025 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved.
  *
- * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
- * property and proprietary rights in and to this material, related
- * documentation and any modifications thereto. Any use, reproduction,
- * disclosure or distribution of this material and related documentation
- * without an express license agreement from NVIDIA CORPORATION or
- * its affiliates is strictly prohibited.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * Modified for FlashInfer integration. See the repository history.
  */
 
 #pragma once
@@ -15,6 +24,8 @@
 #include <fmha/softmax.h>
 #include <fmha/traits.h>
 #include <fmha/utils.h>
+
+#include <flashinfer/math.cuh>
 
 #include "fmha/hopper/arrive_wait.h"
 
@@ -984,7 +995,7 @@ struct Tile_o_epilogue_base {
     if (has_attention_sink_) {
       // The global max needs to be scaled by the bmm1 scale if exp2f optimization is enabled.
       if constexpr (EXP2F_OPTIMIZATION) {
-        sum += exp2f(attention_sink_ * M_LOG2E - max * scale_bmm1_f_);
+        sum += exp2f(attention_sink_ * flashinfer::math::log2e_d - max * scale_bmm1_f_);
       } else {
         sum += expf(attention_sink_ - max);
       }
@@ -1156,7 +1167,7 @@ struct Tile_o_epilogue<Hopper_qgmma_e4m3_fp32_traits, Kernel_traits>
       // applied to sum.
       float quant_scale_in_log2 = log2f(Traits_o::SOFTMAX_FP_QUANT_SCALE);
       if constexpr (EXP2F_OPTIMIZATION) {
-        sum += exp2f(this->attention_sink_ * M_LOG2E - max * this->scale_bmm1_f_ +
+        sum += exp2f(this->attention_sink_ * flashinfer::math::log2e_d - max * this->scale_bmm1_f_ +
                      quant_scale_in_log2);
       } else {
         sum += expf(this->attention_sink_ - max + quant_scale_in_log2);

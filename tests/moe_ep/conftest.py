@@ -18,6 +18,12 @@ sys.path[:] = [
 ]
 
 
+def pytest_make_parametrize_id(config, val, argname):
+    from tests.moe.utils import parametrize_id
+
+    return parametrize_id(val)
+
+
 @pytest.fixture
 def dist_not_initialized():
     """Hide a prior torch.distributed init from bootstrap validation.
@@ -50,7 +56,7 @@ def isolated_deep_gemm_cache():
         shutil.rmtree(cache_dir, ignore_errors=True)
 
 
-# NOTE: ``pytest_addoption`` (--backend), ``pytest_configure`` (nvep/gpu_*/
+# NOTE: ``pytest_addoption`` (--backend), ``pytest_configure`` (nvep/gpu_resources/
 # arch_blackwell markers), and ``pytest_collection_modifyitems`` (env/GPU/arch
 # auto-skips) are intentionally defined ONLY in the root ``tests/conftest.py``.
 # Re-declaring them here triggers a duplicate-option error
@@ -58,12 +64,33 @@ def isolated_deep_gemm_cache():
 # parent and child conftests. Keep the shared fixtures below in this file.
 
 
+@pytest.fixture(scope="session")
+def require_ep_cuda13():
+    """Declare CUDA 13 EP runtime eligibility, enforced during collection."""
+
+
+@pytest.fixture
+def require_split_backend(request, require_ep_cuda13):
+    """Skip split tests whose backend (``backend``/``comm_backend`` param, default nccl_ep) is unavailable."""
+
+    from flashinfer.moe_ep import available_backends
+
+    callspec = getattr(request.node, "callspec", None)
+    params = callspec.params if callspec else {}
+    backend = params.get("backend") or params.get("comm_backend") or "nccl_ep"
+    selected = request.config.getoption("--backend")
+    if selected not in (None, "both", backend):
+        pytest.skip(f"requires {backend}; --backend={selected}")
+    if backend not in available_backends():
+        pytest.skip(f"{backend} backend is not available")
+
+
 @pytest.fixture
 def stubbed_fleet_registry():
     """Inject a stub Fleet class that records dispatch/combine/destroy calls."""
     from unittest import mock
 
-    from flashinfer.moe_ep.core.comm.fleet import _BACKEND_REGISTRY
+    from flashinfer.moe_ep.core.comm.fleet import _FLEET_REGISTRY
 
     log: list[str] = []
 
@@ -103,20 +130,20 @@ def stubbed_fleet_registry():
         def destroy(self):
             log.append("destroy")
 
-    saved_nccl = _BACKEND_REGISTRY.get("nccl_ep")
-    saved_nixl = _BACKEND_REGISTRY.get("nixl_ep")
-    _BACKEND_REGISTRY["nccl_ep"] = _StubFleet
-    _BACKEND_REGISTRY["nixl_ep"] = _StubFleet
+    saved_nccl = _FLEET_REGISTRY.get("nccl_ep")
+    saved_nixl = _FLEET_REGISTRY.get("nixl_ep")
+    _FLEET_REGISTRY["nccl_ep"] = _StubFleet
+    _FLEET_REGISTRY["nixl_ep"] = _StubFleet
     with mock.patch("flashinfer.moe_ep.modes.split_layer.validate_arch_for_backend"):
         yield log
     if saved_nccl is not None:
-        _BACKEND_REGISTRY["nccl_ep"] = saved_nccl
+        _FLEET_REGISTRY["nccl_ep"] = saved_nccl
     else:
-        _BACKEND_REGISTRY.pop("nccl_ep", None)
+        _FLEET_REGISTRY.pop("nccl_ep", None)
     if saved_nixl is not None:
-        _BACKEND_REGISTRY["nixl_ep"] = saved_nixl
+        _FLEET_REGISTRY["nixl_ep"] = saved_nixl
     else:
-        _BACKEND_REGISTRY.pop("nixl_ep", None)
+        _FLEET_REGISTRY.pop("nixl_ep", None)
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -124,7 +151,7 @@ def pytest_sessionfinish(session, exitstatus):
 
     NCCL cannot be re-initialized after destroy_process_group() within the
     same torchrun worker processes, so we must not destroy the process group
-    between individual tests (e.g. mega multirank runs two gpu_4 tests).
+    between individual tests (e.g. mega multirank runs two distributed tests).
     """
     import torch.distributed as dist
 

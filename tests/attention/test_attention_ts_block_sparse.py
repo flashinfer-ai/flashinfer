@@ -33,29 +33,53 @@ import warnings
 import pytest
 import torch
 
+# Version strings are unreliable (internal builds report 0.x), so detect the
+# task-scheduling API the PrimTS kernels need instead.
 pytest.importorskip(
-    "cutlass",
-    minversion="4.7.0",
+    "cutlass.experimental.task_scheduling",
     reason="PrimTS attention tests require nvidia-cutlass-dsl>=4.7.0",
 )
 
 import flashinfer.attention.prims_ts as prims_ts
-from flashinfer.attention.prims_ts import block_sparse as block_sparse_module
-from flashinfer.attention.prims_ts._block_sparse import config as block_sparse_config
-from flashinfer.attention.prims_ts._block_sparse import plan as block_sparse_plan
-from flashinfer.attention.prims_ts._block_sparse.prepared import (
-    _BlockSparseRouteLayout,
+from flashinfer.attention.prims_ts.variants.block_sparse.config import (
+    BlockSparseStaticProfile,
+)
+from flashinfer.attention.prims_ts.variants import block_sparse as block_sparse_module
+from flashinfer.attention.prims_ts.variants.block_sparse import (
+    config as block_sparse_config,
+)
+from flashinfer.attention.prims_ts.variants.block_sparse import (
+    plan as block_sparse_plan,
+)
+from flashinfer.attention.prims_ts.variants.block_sparse.prepared import (
+    BlockSparseRouteLayout,
 )
 
 
 _REQUIRES_PRIMTS_GPU = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
-    reason="PrimTS block-sparse attention requires SM100 or SM103",
+    or torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)),
+    reason="PrimTS block-sparse attention requires SM100, SM103 or SM107",
 )
 
 _HEAD_DIM = 128
 _Patterns = tuple[tuple[tuple[tuple[int, ...], ...], ...], ...]
+
+
+def _patch_decode_config(monkeypatch, name, value):
+    """Patch a decode-config helper in every module that looks it up."""
+    from flashinfer.attention.prims_ts.variants.decode.kernel import (
+        config,
+        selection,
+        warp_roles,
+    )
+
+    patched = False
+    for module in (config, selection, warp_roles):
+        if hasattr(module, name):
+            monkeypatch.setattr(module, name, value)
+            patched = True
+    assert patched, name
 
 
 @dataclass(frozen=True)
@@ -516,6 +540,24 @@ _GQA_CASES = (
 
 
 _PROXY_ROUTE_CASES = (
+    # The Tile-Q=8 SWAP profile keeps its own P path; its proxy branch is
+    # covered here with the same ragged tail.
+    _Case(
+        "proxy_bk8_swaps_q8",
+        1,
+        1,
+        16,
+        269,
+        8,
+        8,
+        torch.bfloat16,
+        "dense",
+        "holey",
+        "static",
+        pattern="proxy_tail",
+        expected_q_tile=8,
+        expected_kv_tile=128,
+    ),
     _Case(
         "proxy_bk8_swaps",
         1,
@@ -587,7 +629,9 @@ _PROXY_ROUTE_CASES = (
 
 def _stub_block_sparse_config(_key):
     """Stand in for the decode config where only the launch policy matters."""
-    return SimpleNamespace(uses_prepared_score_keep_words=False)
+    return SimpleNamespace(
+        uses_prepared_score_keep_words=False, use_sage_attention=False
+    )
 
 
 def _make_patterns(case: _Case) -> _Patterns:
@@ -708,7 +752,7 @@ def _summarize_kv(
     for begin in range(0, k.shape[1], kv_block_size):
         end = min(begin + kv_block_size, k.shape[1])
         k_blocks.append(k[:, begin:end].float().mean(dim=1).to(k.dtype))
-        v_blocks.append(v[:, begin:end].float().sum(dim=1).to(v.dtype))
+        v_blocks.append(v[:, begin:end].float().mean(dim=1).to(v.dtype))
     return torch.stack(k_blocks, dim=1), torch.stack(v_blocks, dim=1)
 
 
@@ -830,7 +874,12 @@ def _single_row_proxy_reference(
     v_summary: torch.Tensor,
     sm_scale: float,
 ) -> torch.Tensor:
-    """Evaluate one MHA row with exact tokens and proxy block summaries."""
+    """Evaluate one MHA row with exact tokens and proxy block summaries.
+
+    A proxy block of ``mass`` structural tokens stands for ``mass`` identical
+    tokens with its mean K and mean V, so its probability is weighted by the
+    mass in both the numerator and the denominator.
+    """
 
     assert case.batch_size == case.num_heads == case.effective_num_kv_heads == 1
     assert q.shape[1] <= case.q_block_size
@@ -856,9 +905,6 @@ def _single_row_proxy_reference(
     weights = torch.exp(logits - logits.amax(dim=1, keepdim=True))
     exact_count = exact_logits.shape[1]
     exact_weights = weights[:, :exact_count]
-    proxy_weights = weights[:, exact_count:]
-    numerator = exact_weights @ v[0, exact_tokens, 0].float()
-    numerator = numerator + proxy_weights @ v_summary[0, proxy_blocks, 0].float()
     proxy_masses = torch.tensor(
         [
             min(
@@ -870,11 +916,11 @@ def _single_row_proxy_reference(
         device=q.device,
         dtype=torch.float32,
     )
+    proxy_weights = weights[:, exact_count:] * proxy_masses[None, :]
+    numerator = exact_weights @ v[0, exact_tokens, 0].float()
+    numerator = numerator + proxy_weights @ v_summary[0, proxy_blocks, 0].float()
     denominator = exact_weights.sum(dim=1, keepdim=True)
-    denominator = denominator + (proxy_weights * proxy_masses[None, :]).sum(
-        dim=1,
-        keepdim=True,
-    )
+    denominator = denominator + proxy_weights.sum(dim=1, keepdim=True)
     return (numerator / denominator).to(case.dtype)[None, :, None]
 
 
@@ -975,8 +1021,8 @@ def test_block_sparse_wrapper_routes_are_run_inputs() -> None:
 
     from dataclasses import fields
 
-    from flashinfer.attention.prims_ts._block_sparse.plan import (
-        _BlockSparsePlanState,
+    from flashinfer.attention.prims_ts.variants.block_sparse.plan import (
+        BlockSparsePlanState,
     )
 
     plan_parameters = inspect.signature(
@@ -992,8 +1038,13 @@ def test_block_sparse_wrapper_routes_are_run_inputs() -> None:
         "dynamic_metadata",
     }
     assert plan_routing_parameters.isdisjoint(plan_parameters)
-    for name in ("device", "max_blocks_per_row", "use_kv_valid_bits"):
-        assert plan_parameters[name].default is inspect.Parameter.empty
+    assert plan_parameters["device"].default is inspect.Parameter.empty
+    assert plan_parameters["use_block_sparse"].default is True
+    # A block-sparse plan declares its route capacity before any device work.
+    with pytest.raises(ValueError, match="max_blocks_per_row is required"):
+        block_sparse_module.BlockSparseTSWrapper().plan(
+            1, 8, 64, 8, 1, _HEAD_DIM, 8, 64, device="cuda"
+        )
 
     run_parameters = inspect.signature(
         block_sparse_module.BlockSparseTSWrapper.run
@@ -1007,7 +1058,7 @@ def test_block_sparse_wrapper_routes_are_run_inputs() -> None:
         "kv_valid_bits",
     } <= set(run_parameters)
 
-    state_fields = {field.name for field in fields(_BlockSparsePlanState)}
+    state_fields = {field.name for field in fields(BlockSparsePlanState)}
     assert plan_routing_parameters.isdisjoint(state_fields)
     assert {
         "num_qo_heads",
@@ -1044,7 +1095,7 @@ def test_block_sparse_contiguous_wrapper_trace_uses_bound_plan_state() -> None:
         fi_trace(wrapper.run, **kwargs)
 
     # A successful plan atomically publishes this state. Avoid a CUDA plan here.
-    wrapper._plan_state = SimpleNamespace(
+    wrapper.plan_state = SimpleNamespace(
         sparse_format="bsr",
         use_proxy_routes=False,
     )
@@ -1087,14 +1138,17 @@ def test_contiguous_one_shot_forwards_route_mode_and_capacity(
     calls: list[tuple[str, dict[str, object]]] = []
     sentinel = object()
     monkeypatch.setattr(
+        block_sparse_module, "validate_runtime_device", lambda _device: None
+    )
+    monkeypatch.setattr(
         block_sparse_module,
-        "_resolve_cuda_device",
+        "resolve_cuda_device",
         lambda _device: (torch.device("cpu"), 0),
     )
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: object())
     monkeypatch.setattr(
         block_sparse_module,
-        "_inspect_block_sparse_bsr",
+        "inspect_block_sparse_bsr",
         lambda *_args, **_kwargs: 3,
     )
     monkeypatch.setattr(
@@ -1156,8 +1210,7 @@ def test_block_sparse_paged_wrapper_trace_uses_bound_plan_state() -> None:
     v_cache = torch.empty_like(k_cache)
     common_kwargs = {
         "q": q,
-        "paged_kv_indptr": torch.empty((3,), dtype=torch.int32),
-        "paged_kv_indices": torch.empty((8,), dtype=torch.int32),
+        "block_tables": torch.empty((2, 4), dtype=torch.int32),
         "seq_lens_kv": torch.empty((2,), dtype=torch.int32),
         "block_indptr": torch.empty((2, 4, 2), dtype=torch.int32),
         "block_indices": torch.empty((16,), dtype=torch.int32),
@@ -1175,7 +1228,7 @@ def test_block_sparse_paged_wrapper_trace_uses_bound_plan_state() -> None:
             **common_kwargs,
         )
 
-    wrapper._plan_state = SimpleNamespace()
+    wrapper.plan_state = SimpleNamespace()
     cache_forms = (
         ((k_cache, v_cache), "tuple"),
         (torch.stack((k_cache, v_cache), dim=1), "combined"),
@@ -1197,8 +1250,7 @@ def test_block_sparse_paged_wrapper_trace_uses_bound_plan_state() -> None:
         ):
             assert defn["inputs"][name]["optional"] is True
         for name in (
-            "paged_kv_indptr",
-            "paged_kv_indices",
+            "block_tables",
             "seq_lens_kv",
             "block_indptr",
             "block_indices",
@@ -1209,8 +1261,8 @@ def test_block_sparse_paged_wrapper_trace_uses_bound_plan_state() -> None:
 def test_public_paged_wrapper_uses_only_live_run_metadata() -> None:
     """Paged plans own capacity, while attention consumes caller live lengths."""
 
-    from flashinfer.attention.prims_ts._block_sparse import (
-        runtime as block_sparse_runtime,
+    from flashinfer.attention.prims_ts.variants.block_sparse import (
+        launch as block_sparse_runtime,
     )
 
     plan_parameters = inspect.signature(
@@ -1228,9 +1280,7 @@ def test_public_paged_wrapper_uses_only_live_run_metadata() -> None:
         "kv_block_size",
         "page_size",
     )
-    assert {"paged_kv_indptr", "paged_kv_indices", "seq_lens_kv"}.isdisjoint(
-        plan_parameters
-    )
+    assert {"block_tables", "seq_lens_kv"}.isdisjoint(plan_parameters)
     for name in (
         "device",
         "max_blocks_per_row",
@@ -1242,8 +1292,7 @@ def test_public_paged_wrapper_uses_only_live_run_metadata() -> None:
         block_sparse_module.BlockSparsePagedTSWrapper.run
     ).parameters
     for name in (
-        "paged_kv_indptr",
-        "paged_kv_indices",
+        "block_tables",
         "seq_lens_kv",
         "block_indptr",
         "block_indices",
@@ -1255,11 +1304,13 @@ def test_public_paged_wrapper_uses_only_live_run_metadata() -> None:
     ).parameters
     assert "max_seq_len_kv" in one_shot_parameters
     assert "seq_len_kv" not in one_shot_parameters
+    assert {"paged_kv_indptr", "paged_kv_indices"}.isdisjoint(one_shot_parameters)
     assert one_shot_parameters["max_seq_len_kv"].default is inspect.Parameter.empty
-    assert one_shot_parameters["seq_lens_kv"].default is inspect.Parameter.empty
+    for name in ("block_tables", "seq_lens_kv"):
+        assert one_shot_parameters[name].default is inspect.Parameter.empty
 
     state_fields = {
-        field.name for field in fields(block_sparse_plan._BlockSparsePlanState)
+        field.name for field in fields(block_sparse_plan.BlockSparsePlanState)
     }
     assert {
         "paged_kv_indptr",
@@ -1270,7 +1321,22 @@ def test_public_paged_wrapper_uses_only_live_run_metadata() -> None:
     }.isdisjoint(state_fields)
     assert "page_size" in state_fields
     assert "validated_seq_lens_kv" not in {
-        field.name for field in fields(block_sparse_runtime._PagedKVLaunchPayload)
+        field.name for field in fields(block_sparse_runtime.PagedKVLaunchPayload)
+    }
+    assert {
+        "block_tables",
+        "block_table_row_stride",
+    }.issubset(
+        field.name for field in fields(block_sparse_runtime.PagedKVLaunchPayload)
+    )
+    assert {
+        "paged_kv_indptr",
+        "paged_kv_indices",
+    }.isdisjoint(
+        field.name for field in fields(block_sparse_runtime.PagedKVLaunchPayload)
+    )
+    assert "block_table_row_stride" not in {
+        field.name for field in fields(block_sparse_config.BlockSparseCompileKey)
     }
 
 
@@ -1279,7 +1345,6 @@ def test_public_paged_wrapper_uses_only_live_run_metadata() -> None:
     reason="fatal device assertions require explicit isolated-test opt-in",
 )
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 def test_reusable_paged_invalid_seq_len_triggers_one_device_assert(
     tmp_path: Path,
 ) -> None:
@@ -1289,7 +1354,7 @@ def test_reusable_paged_invalid_seq_len_triggers_one_device_assert(
         """
         import torch
 
-        from flashinfer.attention.prims_ts.block_sparse import (
+        from flashinfer.attention.prims_ts.variants.block_sparse import (
             BlockSparsePagedTSWrapper,
         )
 
@@ -1297,8 +1362,7 @@ def test_reusable_paged_invalid_seq_len_triggers_one_device_assert(
         paged_kv_cache = torch.empty(
             (1, 2, 1, 64, 128), device="cuda", dtype=torch.float16
         )
-        paged_kv_indptr = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
-        paged_kv_indices = torch.tensor([0], device="cuda", dtype=torch.int32)
+        block_tables = torch.tensor([[0]], device="cuda", dtype=torch.int32)
         seq_lens_kv = torch.tensor([0], device="cuda", dtype=torch.int32)
         block_indptr = torch.tensor([[[0, 1]]], device="cuda", dtype=torch.int32)
         block_indices = torch.tensor([0], device="cuda", dtype=torch.int32)
@@ -1321,8 +1385,7 @@ def test_reusable_paged_invalid_seq_len_triggers_one_device_assert(
         wrapper.run(
             q,
             paged_kv_cache,
-            paged_kv_indptr,
-            paged_kv_indices,
+            block_tables,
             seq_lens_kv,
             block_indptr,
             block_indices,
@@ -1357,8 +1420,11 @@ def test_block_sparse_plan_rejects_cuda_graph_capture_before_allocation(
     device = torch.device("cuda:0")
     plan_stream = object()
     monkeypatch.setattr(
+        block_sparse_module, "validate_runtime_device", lambda _device: None
+    )
+    monkeypatch.setattr(
         block_sparse_module,
-        "_resolve_cuda_device",
+        "resolve_cuda_device",
         lambda _device: (device, 0),
     )
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: plan_stream)
@@ -1371,7 +1437,7 @@ def test_block_sparse_plan_rejects_cuda_graph_capture_before_allocation(
 
     monkeypatch.setattr(
         block_sparse_module,
-        "_build_block_sparse_plan_state",
+        "build_block_sparse_plan_state",
         unexpected_builder,
     )
 
@@ -1401,7 +1467,7 @@ def test_block_sparse_plan_rejects_int32_sequence_overflow_before_device_work(
 
     monkeypatch.setattr(
         block_sparse_module,
-        "_resolve_cuda_device",
+        "resolve_cuda_device",
         unexpected_device_work,
     )
     arguments = {
@@ -1428,7 +1494,7 @@ def test_one_shot_rejects_invalid_static_profile_before_inspection(
 ) -> None:
     monkeypatch.setattr(
         block_sparse_module,
-        "_resolve_cuda_device",
+        "resolve_cuda_device",
         lambda _device: (torch.device("cpu"), 0),
     )
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: object())
@@ -1438,7 +1504,7 @@ def test_one_shot_rejects_invalid_static_profile_before_inspection(
 
     monkeypatch.setattr(
         block_sparse_module,
-        "_inspect_block_sparse_bsr",
+        "inspect_block_sparse_bsr",
         unexpected_inspection,
     )
     q = torch.empty((1, 0, 1, _HEAD_DIM), dtype=torch.float16)
@@ -1459,16 +1525,14 @@ def test_one_shot_rejects_invalid_static_profile_before_inspection(
 
 
 def test_one_shot_inspection_publishes_only_the_semantic_row_bound() -> None:
-    from flashinfer.attention.prims_ts._block_sparse.inspection import (
-        _inspect_block_sparse_bsr,
+    from flashinfer.attention.prims_ts.variants.block_sparse.inspection import (
+        inspect_block_sparse_bsr,
     )
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.block_sparse_inspect import (
+    from flashinfer.attention.prims_ts.variants.block_sparse.kernel.inspect import (
         compile_block_sparse_inspection,
     )
 
-    assert (
-        "kv_route_size" not in inspect.signature(_inspect_block_sparse_bsr).parameters
-    )
+    assert "kv_route_size" not in inspect.signature(inspect_block_sparse_bsr).parameters
     assert (
         "kv_route_size"
         not in inspect.signature(compile_block_sparse_inspection).parameters
@@ -1480,16 +1544,17 @@ def test_block_sparse_bshd_tma_strides_use_int64_for_large_batches() -> None:
 
     import cutlass
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_kernel import (
-        _block_sparse_bshd_tma_strides,
+    from flashinfer.attention.prims_ts.variants.decode.kernel.kernel import (
+        block_sparse_bshd_tma_strides,
     )
 
-    q_strides, kv_strides = _block_sparse_bshd_tma_strides(
+    q_strides, kv_strides = block_sparse_bshd_tma_strides(
         q_seq=cutlass.Int32(8192),
         h_q=cutlass.Int32(16384),
         h_k=cutlass.Int32(16384),
         s_k=cutlass.Int32(8192),
         d=cutlass.Int32(128),
+        element_bytes=2,
     )
 
     assert all(type(stride) is cutlass.Int64 for stride in (*q_strides, *kv_strides))
@@ -1500,7 +1565,7 @@ def test_block_sparse_bshd_tma_strides_use_int64_for_large_batches() -> None:
 def test_block_sparse_selects_native_kv256_only_for_qualified_geometry() -> None:
     """Keep the native route selection narrow and independent of live BSR data."""
 
-    select = block_sparse_config._select_block_sparse_kv_route_size
+    select = block_sparse_config.select_block_sparse_kv_route_size
     assert (
         select(
             q_tile_size=64,
@@ -1553,7 +1618,7 @@ def test_block_sparse_q_tile_groups_effective_q_rows(
     kv_block_size: int,
     expected_q_tile: int,
 ) -> None:
-    q_tile_size = block_sparse_config._select_block_sparse_q_tile_size(
+    q_tile_size = block_sparse_config.select_block_sparse_q_tile_size(
         q_block_size=q_block_size,
         heads_q_per_kv=heads_q_per_kv,
         kv_block_size=kv_block_size,
@@ -1567,8 +1632,8 @@ def test_block_sparse_q_tile_groups_effective_q_rows(
 def _validate_static_block_sparse_heads(
     num_qo_heads: int,
     num_kv_heads: int,
-) -> block_sparse_module._BlockSparseStaticProfile:
-    return block_sparse_module._validate_block_sparse_static_profile(
+) -> BlockSparseStaticProfile:
+    return block_sparse_module.validate_block_sparse_static_profile(
         batch_size=1,
         seq_len_q=8,
         seq_len_kv=64,
@@ -1605,7 +1670,7 @@ def test_block_sparse_static_profile_accepts_supported_gqa_groups(
 def test_paged_block_sparse_static_profile_accepts_token_q_blocks() -> None:
     """A token-level route maps one GQA16 token to one physical Q16 tile."""
 
-    profile = block_sparse_module._validate_block_sparse_static_profile(
+    profile = block_sparse_module.validate_block_sparse_static_profile(
         batch_size=1,
         seq_len_q=4,
         seq_len_kv=512,
@@ -1640,7 +1705,7 @@ def test_block_sparse_rejects_q_geometry_that_crosses_route_rows(
     heads_q_per_kv: int,
 ) -> None:
     with pytest.raises(ValueError, match="no row-pure Q tile"):
-        block_sparse_config._select_block_sparse_q_tile_size(
+        block_sparse_config.select_block_sparse_q_tile_size(
             q_block_size=q_block_size,
             heads_q_per_kv=heads_q_per_kv,
             kv_block_size=128,
@@ -1660,7 +1725,7 @@ def test_block_sparse_rejects_unrepresentable_q_block_sizes(
     message: str,
 ) -> None:
     with pytest.raises(error_type, match=message):
-        block_sparse_config._select_block_sparse_q_tile_size(
+        block_sparse_config.select_block_sparse_q_tile_size(
             q_block_size=q_block_size,
             heads_q_per_kv=8,
             kv_block_size=128,
@@ -1682,6 +1747,40 @@ def test_block_sparse_static_profile_rejects_unsupported_gqa_groups(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         _validate_static_block_sparse_heads(num_qo_heads, num_kv_heads)
+
+
+def _loop_schedule(task):
+    """Return the task's loop steps as ``(resource, stage, ..., label)`` tuples.
+
+    DSL < 4.9 tasks expose ``loop_schedule_list``; tree-walking tasks keep the
+    schedule tree, whose first ``DomainLoop`` holds the loop steps.
+    """
+    if hasattr(task, "loop_schedule_list"):
+        return task.loop_schedule_list
+    from cutlass.experimental.task_scheduling.schedule_builder import (
+        DomainLoop,
+        Step,
+    )
+
+    def steps(nodes):
+        for node in nodes:
+            if isinstance(node, Step):
+                yield (node.memory_resource, node.schedule_stage, node.label)
+            elif hasattr(node, "body"):
+                yield from steps(node.body)
+
+    def first_domain_loop(nodes):
+        for node in nodes:
+            if isinstance(node, DomainLoop):
+                return node
+            if hasattr(node, "body"):
+                found = first_domain_loop(node.body)
+                if found is not None:
+                    return found
+        return None
+
+    loop = first_domain_loop(task.schedule.body)
+    return [] if loop is None else list(steps(loop.body))
 
 
 @pytest.mark.parametrize(
@@ -1716,15 +1815,15 @@ def test_block_sparse_builds_standard_decode_schedule(
 
     from cutlass.experimental.task_scheduling.enums import ScheduleStage
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_kernel import (
-        _build_decode_gen_schedule,
+    from flashinfer.attention.prims_ts.variants.decode.kernel.schedule import (
+        build_decode_gen_schedule,
     )
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_resources import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.resources import (
         TmemSResource,
     )
 
-    cfg = block_sparse_config._make_block_sparse_config(
-        block_sparse_config._BlockSparseCompileKey(
+    cfg = block_sparse_config.make_block_sparse_config(
+        block_sparse_config.BlockSparseCompileKey(
             device_index=0,
             batch_size=1,
             seq_len_q=q_block_size,
@@ -1736,6 +1835,8 @@ def test_block_sparse_builds_standard_decode_schedule(
             kv_block_size=kv_block_size,
             kv_route_size=kv_route_size,
             dtype_key="float16",
+            out_dtype_key="float16",
+            v_dtype_key="float16",
             mask_type="dense",
             use_kv_valid_bits=token_mask,
             use_persistent_scheduler=persistent,
@@ -1747,7 +1848,7 @@ def test_block_sparse_builds_standard_decode_schedule(
     assert cfg.q_tokens_per_cta == expected_q_tile // cfg.heads_q_per_kv
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        tasks, *_ = _build_decode_gen_schedule(
+        tasks, *_ = build_decode_gen_schedule(
             cfg,
             total_kv_tiles=8,
             num_heads_kv=num_kv_heads,
@@ -1782,15 +1883,16 @@ def test_block_sparse_builds_standard_decode_schedule(
             if resource.name == resource_name
         )
         assert type(tmem_s) is TmemSResource
+        loop_schedule = _loop_schedule(softmax_task)
         consumer_labels = [
             entry[-1]
-            for entry in softmax_task.loop_schedule_list
+            for entry in loop_schedule
             if entry[0] is tmem_s and entry[1] == ScheduleStage.ConsumerWork
         ]
         assert consumer_labels == ["compute_block_sparse_softmax_loop"]
         schedule_positions = {
             (entry[0].name, entry[1], entry[-1]): position
-            for position, entry in enumerate(softmax_task.loop_schedule_list)
+            for position, entry in enumerate(loop_schedule)
         }
         metadata_wait = schedule_positions[
             (metadata_name, ScheduleStage.ConsumerWait, None)
@@ -1813,11 +1915,11 @@ def test_decode_schedule_revalidates_mutable_paged_staging_config(
 ) -> None:
     """The schedule boundary rejects invalid post-construction mutations."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.config import (
         FmhaDecodeConfig,
     )
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_kernel import (
-        _build_decode_gen_schedule,
+    from flashinfer.attention.prims_ts.variants.decode.kernel.schedule import (
+        build_decode_gen_schedule,
     )
 
     if storage == "dense":
@@ -1827,10 +1929,10 @@ def test_decode_schedule_revalidates_mutable_paged_staging_config(
             tile_size_kv=128,
             page_offsets_num_warps=2,
         )
-        message = "exactly one producer warp"
+        message = "page-offset staging requires one producer warp"
     else:
-        cfg = block_sparse_config._make_block_sparse_config(
-            block_sparse_config._BlockSparseCompileKey(
+        cfg = block_sparse_config.make_block_sparse_config(
+            block_sparse_config.BlockSparseCompileKey(
                 device_index=0,
                 batch_size=1,
                 seq_len_q=8,
@@ -1842,6 +1944,8 @@ def test_decode_schedule_revalidates_mutable_paged_staging_config(
                 kv_block_size=64,
                 kv_route_size=256,
                 dtype_key="float16",
+                out_dtype_key="float16",
+                v_dtype_key="float16",
                 mask_type="dense",
                 use_kv_valid_bits=False,
                 use_persistent_scheduler=False,
@@ -1850,10 +1954,11 @@ def test_decode_schedule_revalidates_mutable_paged_staging_config(
             )
         )
         cfg.num_tokens_per_page = 32
+        cfg.storage_tokens_per_page = 32
         message = "atom size must not exceed page size"
 
     with pytest.raises(ValueError, match=message):
-        _build_decode_gen_schedule(
+        build_decode_gen_schedule(
             cfg,
             total_kv_tiles=1,
             num_heads_kv=1,
@@ -1861,8 +1966,8 @@ def test_decode_schedule_revalidates_mutable_paged_staging_config(
 
 
 def test_sparse_paged_staging_does_not_require_a_dense_page_offset_warp() -> None:
-    cfg = block_sparse_config._make_block_sparse_config(
-        block_sparse_config._BlockSparseCompileKey(
+    cfg = block_sparse_config.make_block_sparse_config(
+        block_sparse_config.BlockSparseCompileKey(
             device_index=0,
             batch_size=1,
             seq_len_q=8,
@@ -1874,6 +1979,8 @@ def test_sparse_paged_staging_does_not_require_a_dense_page_offset_warp() -> Non
             kv_block_size=64,
             kv_route_size=256,
             dtype_key="float16",
+            out_dtype_key="float16",
+            v_dtype_key="float16",
             mask_type="dense",
             use_kv_valid_bits=False,
             use_persistent_scheduler=False,
@@ -1889,12 +1996,12 @@ def test_sparse_paged_staging_does_not_require_a_dense_page_offset_warp() -> Non
 def test_q8_b8_parallel_load_tasks_partition_resources() -> None:
     """The two KV issuers own disjoint instruction-local resources."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_kernel import (
-        _build_decode_gen_schedule,
+    from flashinfer.attention.prims_ts.variants.decode.kernel.schedule import (
+        build_decode_gen_schedule,
     )
 
-    cfg = block_sparse_config._make_block_sparse_config(
-        block_sparse_config._BlockSparseCompileKey(
+    cfg = block_sparse_config.make_block_sparse_config(
+        block_sparse_config.BlockSparseCompileKey(
             device_index=0,
             batch_size=1,
             seq_len_q=128,
@@ -1906,6 +2013,8 @@ def test_q8_b8_parallel_load_tasks_partition_resources() -> None:
             kv_block_size=8,
             kv_route_size=128,
             dtype_key="bfloat16",
+            out_dtype_key="bfloat16",
+            v_dtype_key="bfloat16",
             mask_type="dense",
             use_kv_valid_bits=True,
             use_persistent_scheduler=True,
@@ -1914,7 +2023,7 @@ def test_q8_b8_parallel_load_tasks_partition_resources() -> None:
     )
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        tasks, resource_dependency_graph, *_ = _build_decode_gen_schedule(
+        tasks, resource_dependency_graph, *_ = build_decode_gen_schedule(
             cfg,
             total_kv_tiles=18,
             num_heads_kv=8,
@@ -1948,7 +2057,6 @@ def test_q8_b8_parallel_load_tasks_partition_resources() -> None:
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     ("q_block_size", "dtype", "route_size"),
     (
@@ -1956,16 +2064,19 @@ def test_q8_b8_parallel_load_tasks_partition_resources() -> None:
         pytest.param(64, torch.float16, 256, id="kv256-fp16"),
     ),
 )
+@pytest.mark.parametrize("threshold", (8.0, 0.0), ids=("threshold8", "threshold0"))
 @torch.no_grad()
 def test_block_sparse_keeps_rescale_threshold_gpu_edges(
     q_block_size: int,
     dtype: torch.dtype,
     route_size: int,
+    threshold: float,
 ) -> None:
     """Exercise one deferred anchor, one re-anchor, and an all-masked replay."""
 
     # The two KV instructions own alternating routes. Instruction 0 therefore
-    # observes route maxima 0 -> 7.5log2 -> 9log2: defer once, then re-anchor.
+    # observes route maxima 0 -> 7.5log2 -> 9log2: threshold 8 defers once, then
+    # re-anchors; the default threshold 0 re-anchors on both rises.
     route_scores = (
         0.0,
         0.0,
@@ -2030,8 +2141,9 @@ def test_block_sparse_keeps_rescale_threshold_gpu_edges(
         max_blocks_per_row=num_kv_blocks,
         use_kv_valid_bits=True,
         q_data_type=dtype,
+        softmax_rescale_threshold_log2=threshold,
     )
-    state = wrapper._published_state()
+    state = wrapper.published_state()
     policy = dict(state.policy)
     assert policy["tile_size_q"] == q_block_size
     assert policy["tile_size_kv"] == route_size
@@ -2068,7 +2180,6 @@ def test_block_sparse_keeps_rescale_threshold_gpu_edges(
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @torch.no_grad()
 def test_q8_sparse_p_discards_dead_paired_instance() -> None:
     """The straight-line Q8 P helper must discard a dead paired instance."""
@@ -2138,7 +2249,7 @@ def test_q8_sparse_p_discards_dead_paired_instance() -> None:
 def test_attention_core_sparse_abi_uses_only_prepared_metadata() -> None:
     """The attention launch must not retain a second raw-BSR parsing path."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_kernel import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.kernel import (
         fmha_block_sparse_launch,
     )
 
@@ -2181,7 +2292,7 @@ def test_prepared_block_sparse_layout_geometry(
     has_token_bits: bool,
     expected_geometry: tuple[int, int, int, int, int, int | None, int],
 ) -> None:
-    layout = _BlockSparseRouteLayout.create(
+    layout = BlockSparseRouteLayout.create(
         kv_route_size=kv_route_size,
         kv_block_size=kv_block_size,
         has_token_bits=has_token_bits,
@@ -2219,7 +2330,7 @@ def test_prepared_route_layout_selects_one_warp_transport(
     page_size: int | None,
     expected: bool,
 ) -> None:
-    layout = _BlockSparseRouteLayout.create(
+    layout = BlockSparseRouteLayout.create(
         kv_route_size=kv_route_size,
         kv_block_size=kv_block_size,
         has_token_bits=has_token_bits,
@@ -2234,8 +2345,8 @@ def test_prepared_route_layout_selects_one_warp_transport(
 def test_keeps_softmax_staging_rejects_more_than_four_route_origins() -> None:
     """Keeps consumers have registers for at most four staged origins."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_resources.smem_block_sparse_metadata import (
-        _BlockSparseSoftmaxStagingLayout,
+    from flashinfer.attention.prims_ts.variants.decode.kernel.resources.smem_block_sparse_metadata import (
+        BlockSparseSoftmaxStagingLayout,
     )
 
     route_layout = SimpleNamespace(
@@ -2245,7 +2356,7 @@ def test_keeps_softmax_staging_rejects_more_than_four_route_origins() -> None:
     )
 
     with pytest.raises(AssertionError, match="at most four route origins"):
-        _BlockSparseSoftmaxStagingLayout.create(
+        BlockSparseSoftmaxStagingLayout.create(
             use_keeps_mma_ab=True,
             route_layout=route_layout,
             num_stages=2,
@@ -2257,24 +2368,24 @@ def test_sparse_task_cache_accessors_reuse_the_existing_two_slots() -> None:
 
     from cutlass import Int32
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_resources import (
-        helpers_common,
+    from flashinfer.attention.prims_ts.variants.decode.kernel.device import (
+        common as helpers_common,
     )
 
     assert len(get_args(helpers_common.TaskCache)) == 10
     assert (
-        helpers_common._TASK_CACHE_SPARSE_ROUTE_BEGIN
-        == helpers_common._TASK_CACHE_KV_REQUEST_BEGIN
+        helpers_common.TASK_CACHE_SPARSE_ROUTE_BEGIN
+        == helpers_common.TASK_CACHE_KV_REQUEST_BEGIN
         == 5
     )
     assert (
-        helpers_common._TASK_CACHE_SPARSE_ROUTE_COUNT
-        == helpers_common._TASK_CACHE_KV_PAGE_IDX_UB
+        helpers_common.TASK_CACHE_SPARSE_ROUTE_COUNT
+        == helpers_common.TASK_CACHE_KV_PAGE_IDX_UB
         == 6
     )
     cache = tuple(Int32(i) for i in range(10))
-    route_begin = helpers_common._sparse_task_cache_route_begin.__wrapped__(cache)
-    route_count = helpers_common._sparse_task_cache_route_count.__wrapped__(cache)
+    route_begin = helpers_common.sparse_task_cache_route_begin.__wrapped__(cache)
+    route_count = helpers_common.sparse_task_cache_route_count.__wrapped__(cache)
     assert (int(route_begin), int(route_count)) == (5, 6)
 
 
@@ -2285,12 +2396,14 @@ def test_sparse_task_cache_accessors_reuse_the_existing_two_slots() -> None:
         pytest.param(64, True, id="paged"),
     ),
 )
+@pytest.mark.parametrize("enable_pdl", (False, True))
 def test_block_sparse_config_derives_storage_layout_from_page_size(
     page_size: int | None,
     expected_use_paged_kv: bool,
+    enable_pdl: bool,
 ) -> None:
-    cfg = block_sparse_config._make_block_sparse_config(
-        block_sparse_config._BlockSparseCompileKey(
+    cfg = block_sparse_config.make_block_sparse_config(
+        block_sparse_config.BlockSparseCompileKey(
             device_index=0,
             batch_size=1,
             seq_len_q=64,
@@ -2302,17 +2415,181 @@ def test_block_sparse_config_derives_storage_layout_from_page_size(
             kv_block_size=64,
             kv_route_size=256,
             dtype_key="float16",
+            out_dtype_key="float16",
+            v_dtype_key="float16",
             mask_type="dense",
             use_kv_valid_bits=True,
             use_persistent_scheduler=False,
             use_parallel_sparse_kv_loads=False,
             page_size=page_size,
+            enable_pdl=enable_pdl,
         )
     )
 
     assert cfg.use_paged_kv is expected_use_paged_kv
+    assert cfg.use_pdl is enable_pdl
     if page_size is not None:
         assert cfg.num_tokens_per_page == page_size
+
+
+class _RoutePrepareBuilt(Exception):
+    """Ends a CPU adapter compile once its route prepare is built."""
+
+
+@pytest.mark.parametrize("sparse_format", ("bsr", "bitmask"))
+@pytest.mark.parametrize("enable_pdl", (False, True))
+def test_block_sparse_prepares_follow_enable_pdl(
+    monkeypatch: pytest.MonkeyPatch, sparse_format: str, enable_pdl: bool
+) -> None:
+    """A Sage block-sparse plan's two prepares launch under its enable_pdl."""
+    from flashinfer.attention.prims_ts.variants.block_sparse import (
+        compile as compiler,
+    )
+    from flashinfer.attention.prims_ts.variants.block_sparse.kernel import (
+        prepare as block_sparse_prepare,
+    )
+    from flashinfer.attention.prims_ts.variants.sage.kernel import (
+        prepare as sage_prepare,
+    )
+
+    built = {}
+
+    def record(name: str, prepare_type: type, stop: bool) -> Callable[..., object]:
+        def build(**kwargs: object) -> object:
+            built[name] = prepare_type(**kwargs)
+            if stop:
+                raise _RoutePrepareBuilt
+            return built[name]
+
+        return build
+
+    monkeypatch.setattr(
+        sage_prepare,
+        "PrepareSageScales",
+        record("sage", sage_prepare.PrepareSageScales, stop=False),
+    )
+    for name in ("PrepareBsrRoutes", "PrepareBitmaskRoutes"):
+        prepare_type = getattr(block_sparse_prepare, name)
+        monkeypatch.setattr(
+            block_sparse_prepare, name, record("routes", prepare_type, stop=True)
+        )
+    # A CPU stand-in for one B200: the config reads the device capability.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args: (10, 0))
+    key = block_sparse_config.BlockSparseCompileKey(
+        device_index=0,
+        batch_size=1,
+        seq_len_q=64,
+        seq_len_kv=4096,
+        num_qo_heads=8,
+        num_kv_heads=8,
+        head_dim=_HEAD_DIM,
+        q_block_size=64,
+        kv_block_size=64,
+        kv_route_size=256,
+        dtype_key="int8",
+        out_dtype_key="bfloat16",
+        v_dtype_key="float8_e4m3fn",
+        mask_type="dense",
+        use_kv_valid_bits=False,
+        use_persistent_scheduler=True,
+        use_parallel_sparse_kv_loads=False,
+        sparse_format=sparse_format,
+        sage=prims_ts.SageAttentionConfig(k_block_size=16),
+        enable_pdl=enable_pdl,
+    )
+    with pytest.raises(_RoutePrepareBuilt):
+        compiler.compile_block_sparse(key)
+    assert built["routes"].use_pdl is enable_pdl
+    assert built["sage"].enable_pdl is enable_pdl
+
+
+class _PlanReachedCompile(Exception):
+    """Ends a CPU plan at its compile-cache lookup, carrying the compile key."""
+
+
+@pytest.mark.parametrize(
+    ("enable_pdl", "device_supports_pdl", "expected_pdl"),
+    (
+        pytest.param(False, True, False, id="false"),
+        pytest.param(True, False, True, id="true"),
+        pytest.param(None, False, False, id="none-unsupported"),
+        pytest.param(None, True, True, id="none-supported"),
+    ),
+)
+@pytest.mark.parametrize("paged", (False, True), ids=("contiguous", "paged"))
+def test_block_sparse_plan_enable_pdl_reaches_compile_key(
+    monkeypatch: pytest.MonkeyPatch,
+    paged: bool,
+    enable_pdl: bool | None,
+    device_supports_pdl: bool,
+    expected_pdl: bool,
+) -> None:
+    """plan() keys the compiled adapter by its resolved enable_pdl."""
+    import flashinfer.utils
+    from flashinfer.attention.prims_ts.variants.decode.kernel import (
+        selection as decode_selection,
+    )
+
+    device = torch.device("cuda", 1)
+
+    def device_support_pdl(queried: torch.device) -> bool:
+        assert queried == device
+        return device_supports_pdl
+
+    def stop_at_compile(key: object) -> None:
+        raise _PlanReachedCompile(key)
+
+    monkeypatch.setattr(flashinfer.utils, "device_support_pdl", device_support_pdl)
+    monkeypatch.setattr(
+        block_sparse_module,
+        "resolve_cuda_device",
+        lambda _device: (device, device.index),
+    )
+    monkeypatch.setattr(
+        block_sparse_module, "validate_runtime_device", lambda _device: None
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: object())
+    monkeypatch.setattr(torch.cuda, "device", lambda _index: nullcontext())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _stream: nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args: (10, 0))
+    monkeypatch.setattr(
+        decode_selection, "select_auto_launch_mode", lambda **_kwargs: "static"
+    )
+    # Resolve uncached, so no launch spec built on these stubs stays cached.
+    monkeypatch.setattr(
+        block_sparse_plan,
+        "resolve_block_sparse_launch_spec",
+        block_sparse_config.resolve_block_sparse_launch_spec.__wrapped__,
+    )
+    monkeypatch.setattr(block_sparse_plan, "get_compiled_block_sparse", stop_at_compile)
+
+    wrapper_type = (
+        block_sparse_module.BlockSparsePagedTSWrapper
+        if paged
+        else block_sparse_module.BlockSparseTSWrapper
+    )
+    page_size = (64,) if paged else ()
+    with pytest.raises(_PlanReachedCompile) as reached:
+        wrapper_type().plan(
+            1,
+            64,
+            256,
+            1,
+            1,
+            _HEAD_DIM,
+            64,
+            64,
+            *page_size,
+            device=device,
+            max_blocks_per_row=4,
+            use_kv_valid_bits=False,
+            enable_pdl=enable_pdl,
+        )
+
+    (key,) = reached.value.args
+    assert isinstance(key, block_sparse_config.BlockSparseCompileKey)
+    assert key.enable_pdl is expected_pdl
 
 
 @pytest.mark.parametrize(
@@ -2325,11 +2602,11 @@ def test_kv_retained_route_storage_follows_origin_count(
 ) -> None:
     """K-to-V retention keeps only origins and coarse route validity."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_resources.smem_block_sparse_metadata import (
-        _kv_retained_route_words,
+    from flashinfer.attention.prims_ts.variants.decode.kernel.resources.smem_block_sparse_metadata import (
+        kv_retained_route_words,
     )
 
-    layout = _BlockSparseRouteLayout.create(
+    layout = BlockSparseRouteLayout.create(
         kv_route_size=128,
         kv_block_size=kv_block_size,
         has_token_bits=True,
@@ -2337,7 +2614,7 @@ def test_kv_retained_route_storage_follows_origin_count(
         num_rows=1,
     )
 
-    assert _kv_retained_route_words(layout) == expected_words
+    assert kv_retained_route_words(layout) == expected_words
 
 
 @pytest.mark.parametrize(
@@ -2354,14 +2631,14 @@ def test_route_storage_capacity_follows_route_width(
 ) -> None:
     """Static row packing must use the same route width as its metadata."""
 
-    route_layout = _BlockSparseRouteLayout.create(
+    route_layout = BlockSparseRouteLayout.create(
         kv_route_size=kv_route_size,
         kv_block_size=64,
         has_token_bits=False,
         route_metadata_capacity=route_capacity,
         num_rows=1,
     )
-    row_route_offsets, _ = block_sparse_plan._allocate_route_storage(
+    row_route_offsets, _ = block_sparse_plan.allocate_route_storage(
         device=torch.device("cpu"),
         route_layout=route_layout,
         uniform_row_route_capacity=route_capacity,
@@ -2386,7 +2663,7 @@ def test_route_storage_rejects_int32_offset_overflow_before_allocation(
     )
 
     with pytest.raises(OverflowError, match="route capacity.*signed int32"):
-        block_sparse_plan._allocate_route_storage(
+        block_sparse_plan.allocate_route_storage(
             device=torch.device("cpu"),
             route_layout=route_layout,
             uniform_row_route_capacity=1 << 30,
@@ -2396,13 +2673,13 @@ def test_route_storage_rejects_int32_offset_overflow_before_allocation(
 def test_prepared_route_alignment_uses_route_width() -> None:
     """TensorMap eligibility is relative to one complete prepared route."""
 
-    from flashinfer.attention.prims_ts._block_sparse.common import (
-        _prepared_kv_routes_are_block_aligned,
+    from flashinfer.attention.prims_ts.variants.block_sparse.common import (
+        prepared_kv_routes_are_block_aligned,
     )
 
-    assert _prepared_kv_routes_are_block_aligned(128, 128)
-    assert not _prepared_kv_routes_are_block_aligned(128, 256)
-    assert _prepared_kv_routes_are_block_aligned(256, 256)
+    assert prepared_kv_routes_are_block_aligned(128, 128)
+    assert not prepared_kv_routes_are_block_aligned(128, 256)
+    assert prepared_kv_routes_are_block_aligned(256, 256)
 
 
 @pytest.mark.parametrize(
@@ -2445,12 +2722,12 @@ def test_prepared_block_sparse_layout_rejects_invalid_extents(
     arguments.update(overrides)
 
     with pytest.raises(error_type, match=message):
-        _BlockSparseRouteLayout.create(**arguments)
+        BlockSparseRouteLayout.create(**arguments)
 
 
 def test_prepared_block_sparse_layout_rejects_unsupported_route_width() -> None:
     with pytest.raises(ValueError, match="kv_route_size must be 128 or 256"):
-        _BlockSparseRouteLayout.create(
+        BlockSparseRouteLayout.create(
             kv_route_size=192,
             kv_block_size=64,
             has_token_bits=True,
@@ -2460,7 +2737,7 @@ def test_prepared_block_sparse_layout_rejects_unsupported_route_width() -> None:
 
 
 def test_prepared_block_sparse_layout_allows_empty_route_metadata() -> None:
-    layout = _BlockSparseRouteLayout.create(
+    layout = BlockSparseRouteLayout.create(
         kv_route_size=128,
         kv_block_size=64,
         has_token_bits=False,
@@ -2475,7 +2752,7 @@ def test_prepared_block_sparse_layout_allows_empty_route_metadata() -> None:
 
 def test_dense_keeps_plans_prepare_structural_score_words() -> None:
     """Dense Keeps plans carry trusted score words; causal and Swaps do not."""
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.config import (
         CAUSAL,
         DENSE,
         FmhaDecodeConfig,
@@ -2540,7 +2817,7 @@ def test_public_api_rejects_invalid_usage(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr(
         block_sparse_module,
-        "_resolve_cuda_device",
+        "resolve_cuda_device",
         unexpected_device_work,
     )
     with pytest.raises(ValueError, match="proxy routes require mask_type='dense'"):
@@ -2560,7 +2837,7 @@ def test_public_api_rejects_invalid_usage(monkeypatch: pytest.MonkeyPatch) -> No
             mask_type="causal",
         )
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.config import (
         CAUSAL,
         FmhaDecodeConfig,
     )
@@ -2607,7 +2884,7 @@ def _validate_cpu_routing(
     kv_valid_bits: torch.Tensor | None = None,
     use_kv_valid_bits: bool = False,
 ) -> None:
-    from flashinfer.attention.prims_ts._block_sparse.runtime import (
+    from flashinfer.attention.prims_ts.variants.block_sparse.launch import (
         validate_block_sparse_metadata,
     )
 
@@ -2629,7 +2906,7 @@ def _validate_cpu_routing(
         batch_size=1,
         seq_len_q=1,
         seq_len_kv=1,
-        num_kv_heads=1,
+        num_pattern_heads=1,
         q_block_size=1,
         kv_block_size=8,
         use_kv_valid_bits=use_kv_valid_bits,
@@ -2732,7 +3009,7 @@ def test_max_blocks_per_row_validation(
     message: str,
 ) -> None:
     with pytest.raises(error_type, match=message):
-        block_sparse_config._validate_max_blocks_per_row(
+        block_sparse_config.validate_max_blocks_per_row(
             value,
             seq_len_kv=128,
             kv_block_size=64,
@@ -2740,12 +3017,13 @@ def test_max_blocks_per_row_validation(
 
 
 def test_gqa_runtime_uses_distinct_q_and_kv_head_shapes() -> None:
-    from flashinfer.attention.prims_ts._block_sparse.runtime import (
-        _ContiguousKVStorage,
+    from flashinfer.attention.prims_ts.variants.block_sparse.launch import (
+        ContiguousKVStorage,
         validate_block_sparse_run,
     )
 
     state = SimpleNamespace(
+        share_pattern_across_kv_heads=False,
         device=torch.device("cpu"),
         batch_size=1,
         seq_len_q=8,
@@ -2755,16 +3033,21 @@ def test_gqa_runtime_uses_distinct_q_and_kv_head_shapes() -> None:
         head_dim=_HEAD_DIM,
         q_block_size=8,
         kv_block_size=64,
+        use_block_sparse=True,
         sparse_format="bsr",
         use_proxy_routes=False,
         use_kv_valid_bits=False,
         q_dtype=torch.float16,
         kv_dtype=torch.float16,
+        v_dtype=torch.float16,
         output_dtype=torch.float16,
+        sage=None,
         dummy_kv_valid_bits=torch.zeros((1, 2), dtype=torch.uint32),
         row_route_offsets=torch.zeros(2, dtype=torch.int32),
         route_workspace=torch.zeros(4, dtype=torch.int32),
         page_size=None,
+        sm_scale=1.0 / math.sqrt(_HEAD_DIM),
+        output_scale=1.0,
     )
     q = torch.empty((1, 8, 8, _HEAD_DIM), dtype=torch.float16)
     k = torch.empty((1, 64, 1, _HEAD_DIM), dtype=torch.float16)
@@ -2772,7 +3055,7 @@ def test_gqa_runtime_uses_distinct_q_and_kv_head_shapes() -> None:
     out = torch.empty_like(q)
     run_args = validate_block_sparse_run(
         q,
-        _ContiguousKVStorage(k=k, v=v),
+        ContiguousKVStorage(k=k, v=v),
         state=state,
         block_indptr=torch.zeros((1, 1, 2), dtype=torch.int32),
         block_indices=torch.empty(0, dtype=torch.int32),
@@ -2788,8 +3071,8 @@ def test_gqa_runtime_uses_distinct_q_and_kv_head_shapes() -> None:
 
 
 def test_contiguous_runtime_records_every_launch_tensor_on_the_run_stream() -> None:
-    from flashinfer.attention.prims_ts._block_sparse.runtime import (
-        _BlockSparseRunArgs,
+    from flashinfer.attention.prims_ts.variants.block_sparse.launch import (
+        BlockSparseRunArgs,
         record_block_sparse_run_args,
     )
 
@@ -2812,7 +3095,7 @@ def test_contiguous_runtime_records_every_launch_tensor_on_the_run_stream() -> N
         "kv_valid_bits",
     )
     tensors = {name: RecordableTensor(name) for name in tensor_names}
-    run_args = _BlockSparseRunArgs(
+    run_args = BlockSparseRunArgs(
         **tensors,
         kv_valid_bits_is_live=True,
         sm_scale=1.0,
@@ -2826,8 +3109,8 @@ def test_contiguous_runtime_records_every_launch_tensor_on_the_run_stream() -> N
 
 
 def test_contiguous_launch_forwards_the_exact_compiled_adapter_abi() -> None:
-    from flashinfer.attention.prims_ts._block_sparse.runtime import (
-        _BlockSparseRunArgs,
+    from flashinfer.attention.prims_ts.variants.block_sparse.launch import (
+        BlockSparseRunArgs,
         launch_block_sparse,
     )
 
@@ -2837,6 +3120,7 @@ def test_contiguous_launch_forwards_the_exact_compiled_adapter_abi() -> None:
         use_proxy_routes=False,
         row_route_offsets=object(),
         route_workspace=object(),
+        sage_scales=None,
         max_blocks_per_row=3,
         compiled=lambda *args: calls.append(args),
     )
@@ -2854,7 +3138,7 @@ def test_contiguous_launch_forwards_the_exact_compiled_adapter_abi() -> None:
     }
     calls: list[tuple[object, ...]] = []
     state.compiled = lambda *args: calls.append(args)
-    run_args = _BlockSparseRunArgs(
+    run_args = BlockSparseRunArgs(
         **values,
         kv_valid_bits_is_live=True,
         sm_scale=1.25,
@@ -2872,22 +3156,32 @@ def test_contiguous_launch_forwards_the_exact_compiled_adapter_abi() -> None:
             run_args.q,
             run_args.k,
             run_args.v,
+            None,  # k_summary
+            None,  # v_summary
             run_args.out,
             run_args.block_indptr,
             run_args.block_indices,
+            None,  # exact_block_bits
             run_args.kv_valid_bits,
             state.row_route_offsets,
             state.route_workspace,
+            None,  # sage_scales
             3,
+            None,  # q_scale
+            None,  # k_scale
+            None,  # k_summary_scale
+            None,  # v_scale
+            None,  # v_mean
             1.25,
+            1.0,
         )
     ]
 
 
 def test_paged_launch_forwards_caller_live_lengths_to_attention() -> None:
-    from flashinfer.attention.prims_ts._block_sparse.runtime import (
-        _BlockSparseRunArgs,
-        _PagedKVLaunchPayload,
+    from flashinfer.attention.prims_ts.variants.block_sparse.launch import (
+        BlockSparseRunArgs,
+        PagedKVLaunchPayload,
         launch_block_sparse,
     )
 
@@ -2914,15 +3208,15 @@ def test_paged_launch_forwards_caller_live_lengths_to_attention() -> None:
         )
     }
     live_seq_lens_kv = object()
-    paged_kv = _PagedKVLaunchPayload(
-        paged_kv_indptr=object(),
-        paged_kv_indices=object(),
+    paged_kv = PagedKVLaunchPayload(
+        block_tables=object(),
+        block_table_row_stride=29,
         seq_lens_kv=live_seq_lens_kv,
         num_physical_kv_pages=17,
         k_page_stride=19,
         v_page_stride=23,
     )
-    run_args = _BlockSparseRunArgs(
+    run_args = BlockSparseRunArgs(
         **values,
         kv_valid_bits_is_live=True,
         sm_scale=1.25,
@@ -2941,139 +3235,19 @@ def test_paged_launch_forwards_caller_live_lengths_to_attention() -> None:
             run_args.block_indptr,
             run_args.block_indices,
             run_args.kv_valid_bits,
-            paged_kv.paged_kv_indptr,
-            paged_kv.paged_kv_indices,
+            paged_kv.block_tables,
             live_seq_lens_kv,
             state.row_route_offsets,
             state.route_workspace,
             3,
             17,
+            29,
             19,
             23,
             1.25,
+            1.0,
         )
     ]
-
-
-@pytest.mark.parametrize(
-    "aliased_name",
-    ("block_indptr", "block_indices", "kv_valid_bits"),
-)
-def test_runtime_output_must_not_alias_sparse_metadata(aliased_name: str) -> None:
-    from flashinfer.attention.prims_ts._block_sparse.runtime import (
-        _ContiguousKVStorage,
-        validate_block_sparse_run,
-    )
-
-    shape = (1, 1, 1, _HEAD_DIM)
-    q = torch.empty(shape, dtype=torch.float16)
-    k = torch.empty_like(q)
-    v = torch.empty_like(q)
-    block_indptr_storage = torch.empty(_HEAD_DIM // 2, dtype=torch.int32)
-    block_indices = torch.empty(_HEAD_DIM // 2, dtype=torch.int32)
-    kv_valid_bits_storage = torch.empty(_HEAD_DIM // 2, dtype=torch.uint32)
-    block_indptr = block_indptr_storage[:2].view(1, 1, 2)
-    kv_valid_bits = kv_valid_bits_storage[:1].view(1, 1)
-    aliased_tensor = {
-        "block_indptr": block_indptr_storage,
-        "block_indices": block_indices,
-        "kv_valid_bits": kv_valid_bits_storage,
-    }[aliased_name]
-    out = torch.empty(0, dtype=torch.float16).set_(
-        aliased_tensor.untyped_storage(),
-        0,
-        shape,
-    )
-
-    with pytest.raises(
-        ValueError,
-        match=rf"out must not overlap {aliased_name} storage",
-    ):
-        state = SimpleNamespace(
-            device=torch.device("cpu"),
-            batch_size=1,
-            seq_len_q=1,
-            seq_len_kv=1,
-            num_qo_heads=1,
-            num_kv_heads=1,
-            head_dim=_HEAD_DIM,
-            q_block_size=1,
-            kv_block_size=8,
-            sparse_format="bsr",
-            use_proxy_routes=False,
-            use_kv_valid_bits=True,
-            q_dtype=torch.float16,
-            kv_dtype=torch.float16,
-            output_dtype=torch.float16,
-            dummy_kv_valid_bits=None,
-            row_route_offsets=torch.zeros(2, dtype=torch.int32),
-            route_workspace=torch.zeros(4, dtype=torch.int32),
-            page_size=None,
-        )
-        validate_block_sparse_run(
-            q,
-            _ContiguousKVStorage(k=k, v=v),
-            state=state,
-            block_indptr=block_indptr,
-            block_indices=block_indices,
-            kv_valid_bits=kv_valid_bits,
-            sm_scale=None,
-            out=out,
-        )
-
-
-def test_runtime_output_must_not_alias_plan_owned_route_workspace() -> None:
-    from flashinfer.attention.prims_ts._block_sparse.runtime import (
-        _ContiguousKVStorage,
-        validate_block_sparse_run,
-    )
-
-    shape = (1, 1, 1, _HEAD_DIM)
-    q = torch.empty(shape, dtype=torch.float16)
-    k = torch.empty_like(q)
-    v = torch.empty_like(q)
-    route_workspace = torch.empty(_HEAD_DIM // 2, dtype=torch.int32)
-    out = torch.empty(0, dtype=torch.float16).set_(
-        route_workspace.untyped_storage(),
-        0,
-        shape,
-    )
-    state = SimpleNamespace(
-        device=torch.device("cpu"),
-        batch_size=1,
-        seq_len_q=1,
-        seq_len_kv=1,
-        num_qo_heads=1,
-        num_kv_heads=1,
-        head_dim=_HEAD_DIM,
-        q_block_size=1,
-        kv_block_size=8,
-        sparse_format="bsr",
-        use_proxy_routes=False,
-        use_kv_valid_bits=False,
-        q_dtype=torch.float16,
-        kv_dtype=torch.float16,
-        output_dtype=torch.float16,
-        dummy_kv_valid_bits=torch.zeros((1, 1), dtype=torch.uint32),
-        row_route_offsets=torch.zeros(2, dtype=torch.int32),
-        route_workspace=route_workspace,
-        page_size=None,
-    )
-
-    with pytest.raises(
-        ValueError,
-        match=r"out must not overlap route_workspace storage",
-    ):
-        validate_block_sparse_run(
-            q,
-            _ContiguousKVStorage(k=k, v=v),
-            state=state,
-            block_indptr=torch.zeros((1, 1, 2), dtype=torch.int32),
-            block_indices=torch.empty(0, dtype=torch.int32),
-            kv_valid_bits=None,
-            sm_scale=None,
-            out=out,
-        )
 
 
 @pytest.mark.parametrize(
@@ -3150,7 +3324,7 @@ def test_block_sparse_clc_candidate_capacity_gate(
     expected: bool,
 ) -> None:
     assert (
-        block_sparse_config._should_consider_clc(
+        block_sparse_config.should_consider_clc(
             q_tile_size=q_tile_size,
             kv_block_size=kv_block_size,
             mask_type=mask_type,
@@ -3187,7 +3361,7 @@ def test_block_sparse_parallel_kv_load_policy(
     expected: bool,
 ) -> None:
     assert (
-        block_sparse_config._select_parallel_sparse_kv_loads(
+        block_sparse_config.select_parallel_sparse_kv_loads(
             kv_block_size=kv_block_size,
             use_kv_valid_bits=use_kv_valid_bits,
             max_row_route_capacity=max_row_route_capacity,
@@ -3198,7 +3372,7 @@ def test_block_sparse_parallel_kv_load_policy(
 
 
 def test_sparse_execution_policy_rejects_dense_decode_config() -> None:
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.config import (
         FmhaDecodeConfig,
     )
 
@@ -3208,7 +3382,7 @@ def test_sparse_execution_policy_rejects_dense_decode_config() -> None:
 
 
 def test_sparse_execution_policy_rejects_b32_parallel_loads() -> None:
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.config import (
         FmhaDecodeConfig,
     )
 
@@ -3227,7 +3401,7 @@ def test_sparse_execution_policy_rejects_b32_parallel_loads() -> None:
 def test_parallel_sparse_kv_load_capability_is_independent_of_q_tile_size() -> None:
     """A Swaps Q32 profile may reuse the same fine-KV issuer topology."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+    from flashinfer.attention.prims_ts.variants.decode.kernel.config import (
         FmhaDecodeConfig,
     )
 
@@ -3247,10 +3421,12 @@ def test_block_sparse_clc_requires_about_two_sm_waves(
 ) -> None:
     """A partial second wave stays static; CLC starts beyond two waves."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
+    from flashinfer.attention.prims_ts.variants.decode.kernel import (
+        config as fmha_decode_config,
+    )
 
     config_module = importlib.import_module(
-        "flashinfer.attention.prims_ts._block_sparse.config"
+        "flashinfer.attention.prims_ts.variants.block_sparse.config"
     )
 
     class _FourSmHardware:
@@ -3264,7 +3440,7 @@ def test_block_sparse_clc_requires_about_two_sm_waves(
     )
     monkeypatch.setattr(
         config_module,
-        "_make_block_sparse_config",
+        "make_block_sparse_config",
         _stub_block_sparse_config,
     )
     monkeypatch.setattr(torch.cuda, "device", lambda _index: nullcontext())
@@ -3280,15 +3456,17 @@ def test_block_sparse_clc_requires_about_two_sm_waves(
         kv_block_size=64,
         kv_route_size=256,
         dtype_key="bfloat16",
+        out_dtype_key="bfloat16",
+        v_dtype_key="bfloat16",
         mask_type="dense",
         use_kv_valid_bits=True,
         max_row_route_capacity=8,
     )
-    block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+    block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
     try:
         launch_specs = tuple(
             dict(
-                block_sparse_config._resolve_block_sparse_launch_spec(
+                block_sparse_config.resolve_block_sparse_launch_spec(
                     **common_arguments,
                     seq_len_q=seq_len_q,
                 ).policy
@@ -3296,7 +3474,7 @@ def test_block_sparse_clc_requires_about_two_sm_waves(
             for seq_len_q in (64, 128)
         )
     finally:
-        block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+        block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
 
     # Five CTAs are only 1.25 waves on this synthetic device; ten CTAs provide
     # enough work for CLC to steal after its request/response overhead.
@@ -3309,10 +3487,8 @@ def test_block_sparse_clc_requires_about_two_sm_waves(
 def test_gqa_launch_spec_uses_q_token_cta_geometry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
     config_module = importlib.import_module(
-        "flashinfer.attention.prims_ts._block_sparse.config"
+        "flashinfer.attention.prims_ts.variants.block_sparse.config"
     )
     selector_calls: list[dict[str, object]] = []
 
@@ -3320,21 +3496,21 @@ def test_gqa_launch_spec_uses_q_token_cta_geometry(
         selector_calls.append(kwargs)
         return "static"
 
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_select_auto_launch_mode",
+    _patch_decode_config(
+        monkeypatch,
+        "select_auto_launch_mode",
         select_static,
     )
     monkeypatch.setattr(
         config_module,
-        "_make_block_sparse_config",
+        "make_block_sparse_config",
         _stub_block_sparse_config,
     )
     monkeypatch.setattr(torch.cuda, "device", lambda _index: nullcontext())
 
-    block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+    block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
     try:
-        spec = block_sparse_config._resolve_block_sparse_launch_spec(
+        spec = block_sparse_config.resolve_block_sparse_launch_spec(
             device_index=0,
             batch_size=1,
             seq_len_q=17,
@@ -3346,12 +3522,14 @@ def test_gqa_launch_spec_uses_q_token_cta_geometry(
             kv_block_size=64,
             kv_route_size=256,
             dtype_key="float16",
+            out_dtype_key="float16",
+            v_dtype_key="float16",
             mask_type="dense",
             use_kv_valid_bits=False,
             max_row_route_capacity=4,
         )
     finally:
-        block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+        block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
 
     assert selector_calls == [
         {
@@ -3373,29 +3551,27 @@ def test_proxy_routes_share_exact_route_scheduler_selection(
     monkeypatch: pytest.MonkeyPatch,
     use_proxy_routes: bool,
 ) -> None:
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
     selector_calls: list[dict[str, object]] = []
 
     def select_persistent(**kwargs: object) -> str:
         selector_calls.append(kwargs)
         return "persistent"
 
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_select_auto_launch_mode",
+    _patch_decode_config(
+        monkeypatch,
+        "select_auto_launch_mode",
         select_persistent,
     )
     monkeypatch.setattr(
         block_sparse_config,
-        "_make_block_sparse_config",
+        "make_block_sparse_config",
         _stub_block_sparse_config,
     )
     monkeypatch.setattr(torch.cuda, "device", lambda _index: nullcontext())
 
-    block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+    block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
     try:
-        spec = block_sparse_config._resolve_block_sparse_launch_spec(
+        spec = block_sparse_config.resolve_block_sparse_launch_spec(
             device_index=0,
             batch_size=1,
             seq_len_q=128,
@@ -3407,6 +3583,8 @@ def test_proxy_routes_share_exact_route_scheduler_selection(
             kv_block_size=64,
             kv_route_size=256,
             dtype_key="bfloat16",
+            out_dtype_key="bfloat16",
+            v_dtype_key="bfloat16",
             mask_type="dense",
             use_kv_valid_bits=False,
             max_row_route_capacity=16,
@@ -3414,7 +3592,7 @@ def test_proxy_routes_share_exact_route_scheduler_selection(
             use_proxy_routes=use_proxy_routes,
         )
     finally:
-        block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+        block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
 
     policy = dict(spec.policy)
     # Proxy and exact routes consult the same launch-mode selector, so the
@@ -3431,10 +3609,8 @@ def test_clc_capacity_gates_control_launch_resolution(
 ) -> None:
     """Route bounds must gate the selector used by the final policy."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
     config_module = importlib.import_module(
-        "flashinfer.attention.prims_ts._block_sparse.config"
+        "flashinfer.attention.prims_ts.variants.block_sparse.config"
     )
     selector_calls: list[dict[str, object]] = []
 
@@ -3442,14 +3618,14 @@ def test_clc_capacity_gates_control_launch_resolution(
         selector_calls.append(kwargs)
         return "persistent"
 
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_select_auto_launch_mode",
+    _patch_decode_config(
+        monkeypatch,
+        "select_auto_launch_mode",
         select_persistent,
     )
     monkeypatch.setattr(
         config_module,
-        "_make_block_sparse_config",
+        "make_block_sparse_config",
         _stub_block_sparse_config,
     )
     monkeypatch.setattr(torch.cuda, "device", lambda _index: nullcontext())
@@ -3466,13 +3642,15 @@ def test_clc_capacity_gates_control_launch_resolution(
         kv_block_size=8,
         kv_route_size=128,
         dtype_key="bfloat16",
+        out_dtype_key="bfloat16",
+        v_dtype_key="bfloat16",
         mask_type="dense",
     )
-    block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+    block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
     try:
         for capacity, expected_persistent in ((12, True), (13, False)):
             selector_calls.clear()
-            spec = block_sparse_config._resolve_block_sparse_launch_spec(
+            spec = block_sparse_config.resolve_block_sparse_launch_spec(
                 **common_arguments,
                 use_kv_valid_bits=True,
                 max_row_route_capacity=capacity,
@@ -3481,7 +3659,7 @@ def test_clc_capacity_gates_control_launch_resolution(
             assert dict(spec.policy)["use_parallel_sparse_kv_loads"] is True
             assert len(selector_calls) == int(expected_persistent)
     finally:
-        block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+        block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
 
 
 def test_static_fallback_reselects_sparse_load_policy(
@@ -3489,10 +3667,8 @@ def test_static_fallback_reselects_sparse_load_policy(
 ) -> None:
     """A rejected CLC profile must reselect its sparse load topology."""
 
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
     config_module = importlib.import_module(
-        "flashinfer.attention.prims_ts._block_sparse.config"
+        "flashinfer.attention.prims_ts.variants.block_sparse.config"
     )
     config_calls: list[object] = []
 
@@ -3502,21 +3678,21 @@ def test_static_fallback_reselects_sparse_load_policy(
             raise ValueError("reject persistent profile")
         return _stub_block_sparse_config(key)
 
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_select_auto_launch_mode",
+    _patch_decode_config(
+        monkeypatch,
+        "select_auto_launch_mode",
         lambda **_kwargs: "persistent",
     )
     monkeypatch.setattr(
         config_module,
-        "_make_block_sparse_config",
+        "make_block_sparse_config",
         validate_config,
     )
     monkeypatch.setattr(torch.cuda, "device", lambda _index: nullcontext())
 
-    block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+    block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
     try:
-        spec = block_sparse_config._resolve_block_sparse_launch_spec(
+        spec = block_sparse_config.resolve_block_sparse_launch_spec(
             device_index=0,
             batch_size=1,
             seq_len_q=128,
@@ -3528,12 +3704,14 @@ def test_static_fallback_reselects_sparse_load_policy(
             kv_block_size=8,
             kv_route_size=128,
             dtype_key="bfloat16",
+            out_dtype_key="bfloat16",
+            v_dtype_key="bfloat16",
             mask_type="dense",
             use_kv_valid_bits=True,
             max_row_route_capacity=4,
         )
     finally:
-        block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+        block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
 
     assert [key.use_persistent_scheduler for key in config_calls] == [True, False]
     assert config_calls[0].use_parallel_sparse_kv_loads is False
@@ -3546,8 +3724,7 @@ def test_static_fallback_reselects_sparse_load_policy(
 @dataclass(frozen=True)
 class _PagedOneShotCase:
     lengths: tuple[int, ...] = (64,)
-    page_ptr: tuple[int, ...] = (0, 1)
-    pages: tuple[int, ...] = (0,)
+    tables: tuple[tuple[int, ...], ...] = ((0, -1),)
     mask: str = "dense"
     bsr: tuple[int, ...] = (0,)
     bsr_ptr: object | None = None
@@ -3569,14 +3746,13 @@ class _PagedOneShotCase:
                 device="cuda",
                 dtype=torch.float16,
             ),
-            "paged_kv_indptr": torch.tensor(self.page_ptr, **cuda_i32),
-            "paged_kv_indices": torch.tensor(self.pages, **cuda_i32),
+            "block_tables": torch.tensor(self.tables, **cuda_i32),
+            "seq_lens_kv": torch.tensor(self.lengths, **cuda_i32),
             "block_indptr": torch.tensor(bsr_ptr, **cuda_i32),
             "block_indices": torch.tensor(self.bsr, **cuda_i32),
             "q_block_size": 64,
             "kv_block_size": 64,
             "max_seq_len_kv": 128,
-            "seq_lens_kv": torch.tensor(self.lengths, **cuda_i32),
             "kv_valid_bits": torch.empty((batch, 4), device="cuda", dtype=torch.uint32),
             "mask_type": self.mask,
         }
@@ -3610,33 +3786,20 @@ def _fail_if_planned(
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     ("case", "message"),
     (
         (_PagedOneShotCase((0,)), r"seq_lens_kv.*\[1, 128\]"),
-        (_PagedOneShotCase((129,), (0, 2), (0, 1)), r"seq_lens_kv.*\[1, 128\]"),
+        (_PagedOneShotCase((129,), ((0, 1),)), r"seq_lens_kv.*\[1, 128\]"),
         (_PagedOneShotCase((63,), mask="causal"), r"seq_lens_kv.*\[64, 128\]"),
         (
-            _PagedOneShotCase(page_ptr=(1, 2), pages=(0, 1)),
-            r"paged_kv_indptr.*start at zero",
+            _PagedOneShotCase(tables=((0,),)),
+            r"block_tables must cover the planned K/V capacity",
         ),
+        (_PagedOneShotCase(tables=((2, 0),)), r"block_tables.*physical page ID"),
+        (_PagedOneShotCase((128,), ((0, 2),)), r"block_tables.*physical page ID"),
         (
-            _PagedOneShotCase((64, 64), (0, 2, 1), (0, 1), bsr=(0, 0)),
-            r"paged_kv_indptr.*bounded and monotone",
-        ),
-        (
-            _PagedOneShotCase(page_ptr=(0, 2)),
-            r"paged_kv_indptr.*bounded and monotone",
-        ),
-        (_PagedOneShotCase((65,)), r"paged_kv_indptr.*enough pages.*seq_lens_kv"),
-        (_PagedOneShotCase(pages=(2,)), r"paged_kv_indices.*physical page ID"),
-        (
-            _PagedOneShotCase(page_ptr=(0, 2), pages=(0, 2)),
-            r"paged_kv_indices.*physical page ID",
-        ),
-        (
-            _PagedOneShotCase((128, 64), (0, 2, 3), (0, 1, 0), bsr=(1, 1)),
+            _PagedOneShotCase((128, 64), ((0, 1), (0, -1)), bsr=(1, 1)),
             r"block_indptr/block_indices.*live seq_lens_kv",
         ),
     ),
@@ -3657,17 +3820,15 @@ def test_paged_one_shot_rejects_invalid_live_metadata_before_plan(
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "case",
     (
         _PagedOneShotCase((1,)),
-        _PagedOneShotCase((128,), (0, 2), (1, 1)),
-        _PagedOneShotCase(pages=(0, 2), mask="causal"),
+        _PagedOneShotCase((128,), ((1, 1),)),
+        _PagedOneShotCase(tables=((0, 2),), mask="causal"),
         _PagedOneShotCase(
             (64, 128),
-            (0, 1, 3),
-            (0, 0, 1),
+            ((0, 0), (0, 1)),
             bsr=(0, 1),
             bsr_ptr=(((0, 1),), ((1, 2),)),
         ),
@@ -3706,80 +3867,180 @@ def test_paged_one_shot_accepts_valid_live_metadata_capacity(
     assert calls == [("plan", 1), ("run", None)]
 
 
-@_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
-@pytest.mark.parametrize(
-    ("field", "violation"),
-    [
-        pytest.param(field, violation, id=f"{field}-{violation}")
-        for field in ("paged_kv_indptr", "paged_kv_indices", "seq_lens_kv")
-        for violation in (
-            "rank",
-            "dtype",
-            "device",
-            "compactness",
-            "alignment",
-            "int32_extent",
-        )
+def _paged_one_shot_metadata_abi_cases() -> list[object]:
+    cuda_i32 = {"device": "cuda", "dtype": torch.int32}
+
+    def block_tables(**kwargs: object) -> torch.Tensor:
+        return torch.tensor([[0, -1]], **cuda_i32).to(**kwargs)
+
+    return [
+        pytest.param(
+            "block_tables",
+            lambda: block_tables().flatten(),
+            ValueError,
+            r"block_tables must have shape \[B, C\]",
+            id="block_tables-rank",
+        ),
+        pytest.param(
+            "block_tables",
+            lambda: block_tables(dtype=torch.int64),
+            TypeError,
+            "block_tables must have dtype torch.int32",
+            id="block_tables-dtype",
+        ),
+        pytest.param(
+            "block_tables",
+            lambda: block_tables(device="cpu"),
+            ValueError,
+            "block_tables must be a CUDA tensor",
+            id="block_tables-device",
+        ),
+        pytest.param(
+            "block_tables",
+            lambda: torch.tensor([[0, -1, -1, -1]], **cuda_i32)[:, ::2],
+            ValueError,
+            "block_tables must be contiguous within each row",
+            id="block_tables-row-compactness",
+        ),
+        pytest.param(
+            "block_tables",
+            lambda: torch.as_strided(torch.tensor([0, -1], **cuda_i32), (1, 2), (1, 1)),
+            ValueError,
+            "block_tables rows must not overlap",
+            id="block_tables-row-overlap",
+        ),
+        pytest.param(
+            "block_tables",
+            lambda: _MetadataTensorAbiOverride.wrap(block_tables(), "alignment"),
+            ValueError,
+            "block_tables data pointer must be 4-byte aligned",
+            id="block_tables-alignment",
+        ),
+        pytest.param(
+            "block_tables",
+            lambda: torch.tensor([[0, -1], [0, -1]], **cuda_i32),
+            ValueError,
+            "block_tables must have one row per request",
+            id="block_tables-rows",
+        ),
+        pytest.param(
+            "seq_lens_kv",
+            lambda: torch.tensor([[64]], **cuda_i32),
+            ValueError,
+            "seq_lens_kv must be one-dimensional",
+            id="seq_lens_kv-rank",
+        ),
+        pytest.param(
+            "seq_lens_kv",
+            lambda: torch.tensor([64], device="cuda", dtype=torch.int64),
+            TypeError,
+            "seq_lens_kv must have dtype torch.int32",
+            id="seq_lens_kv-dtype",
+        ),
+        pytest.param(
+            "seq_lens_kv",
+            lambda: torch.tensor([64], dtype=torch.int32),
+            ValueError,
+            "seq_lens_kv must be a CUDA tensor",
+            id="seq_lens_kv-device",
+        ),
+        pytest.param(
+            "seq_lens_kv",
+            lambda: torch.tensor([64, 64], **cuda_i32),
+            ValueError,
+            "block_tables must have one row per request",
+            id="seq_lens_kv-shape",
+        ),
     ]
-    + [
-        pytest.param(field, "shape", id=f"{field}-shape")
-        for field in ("paged_kv_indptr", "seq_lens_kv")
-    ],
+
+
+@_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize(
+    ("field", "make_tensor", "error_type", "message"),
+    _paged_one_shot_metadata_abi_cases(),
 )
 def test_paged_one_shot_rejects_invalid_metadata_abi_before_plan(
     monkeypatch: pytest.MonkeyPatch,
     field: str,
-    violation: str,
+    make_tensor: Callable[[], torch.Tensor],
+    error_type: type[Exception],
+    message: str,
 ) -> None:
-    error_type = {
-        "dtype": TypeError,
-        "int32_extent": OverflowError,
-    }.get(violation, ValueError)
-    messages = {
-        "rank": f"{field} must be rank 1",
-        "dtype": f"{field} must have dtype torch.int32",
-        "device": f"{field} must be on planned device cuda",
-        "compactness": f"{field} must have compact rank-1 strides",
-        "alignment": f"{field} data pointer must be 4-byte aligned",
-        "int32_extent": rf"{field}\.numel\(\).*signed int32",
-        "shape": rf"{field} must have shape "
-        + (r"\(2,\)" if field == "paged_kv_indptr" else r"\(1,\)"),
-    }
     _fail_if_planned(
         monkeypatch,
         block_sparse_module.BlockSparsePagedTSWrapper,
     )
     arguments = _PagedOneShotCase().arguments()
-    tensor = arguments[field]
-    assert isinstance(tensor, torch.Tensor)
-    if violation == "rank":
-        arguments[field] = tensor.unsqueeze(0)
-    elif violation == "dtype":
-        arguments[field] = tensor.to(torch.int64)
-    elif violation == "device":
-        arguments[field] = tensor.cpu()
-    elif violation == "compactness":
-        arguments[field] = torch.empty(
-            tensor.numel() * 2, dtype=tensor.dtype, device=tensor.device
-        )[::2]
-    elif violation in ("alignment", "int32_extent"):
-        arguments[field] = _MetadataTensorAbiOverride.wrap(tensor, violation)
-    elif field == "paged_kv_indptr":
-        arguments[field] = torch.tensor([0, 1, 1], dtype=torch.int32, device="cuda")
-    else:
-        arguments[field] = torch.tensor([64, 64], dtype=torch.int32, device="cuda")
-    with pytest.raises(error_type, match=messages[violation]):
+    arguments[field] = make_tensor()
+    with pytest.raises(error_type, match=message):
         block_sparse_module.block_sparse_attention_with_paged_kv_cache(**arguments)
+
+
+@_REQUIRES_PRIMTS_GPU
+def test_paged_one_shot_rejects_batch_mismatch_before_plan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fail_if_planned(
+        monkeypatch,
+        block_sparse_module.BlockSparsePagedTSWrapper,
+    )
+    arguments = _PagedOneShotCase((64, 64), ((0, -1), (0, -1))).arguments()
+    arguments["q"] = arguments["q"][:1]
+    with pytest.raises(ValueError, match="seq_lens_kv must have one entry per request"):
+        block_sparse_module.block_sparse_attention_with_paged_kv_cache(**arguments)
+
+
+@pytest.mark.parametrize("paged", (False, True), ids=("contiguous", "paged"))
+def test_wrapper_run_validate_false_skips_explicit_checks(
+    monkeypatch: pytest.MonkeyPatch, paged: bool
+) -> None:
+    """The trusted run path canonicalizes and launches without validators."""
+
+    wrapper_type = (
+        block_sparse_module.BlockSparsePagedTSWrapper
+        if paged
+        else block_sparse_module.BlockSparseTSWrapper
+    )
+    wrapper = wrapper_type()
+    wrapper.plan_state = SimpleNamespace(device=torch.device("cpu"))
+    run_args = object()
+    output = object()
+
+    def fail_validation(*_args, **_kwargs):
+        raise AssertionError("explicit validation must be skipped")
+
+    monkeypatch.setattr(
+        block_sparse_module, "validate_block_sparse_run", fail_validation
+    )
+    monkeypatch.setattr(
+        block_sparse_module,
+        "prepare_block_sparse_run_unchecked",
+        lambda *_args, **_kwargs: run_args,
+    )
+    monkeypatch.setattr(
+        wrapper_type,
+        "launch_validated_run",
+        lambda _self, _state, actual_run_args, _stream: (
+            output if actual_run_args is run_args else fail_validation()
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: object())
+    tensors = [object() for _ in range(6 if paged else 5)]
+
+    assert wrapper.run(*tensors, validate=False) is output
+    with pytest.raises(TypeError, match="validate must be a bool"):
+        wrapper.run(*tensors, validate="no")
 
 
 def test_paged_inspection_launches_share_one_summary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from flashinfer.attention.prims_ts._block_sparse import inspection
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import block_sparse_inspect
+    from flashinfer.attention.prims_ts.variants.block_sparse import inspection
+    from flashinfer.attention.prims_ts.variants.block_sparse.kernel import (
+        inspect as block_sparse_inspect,
+    )
 
-    inspect_paged = inspection._inspect_paged_block_sparse_metadata
+    inspect_paged = inspection.inspect_paged_block_sparse_metadata
 
     tolist_calls: list[None] = []
     summary = SimpleNamespace(tolist=lambda: tolist_calls.append(None) or [0, 3])
@@ -3820,11 +4081,12 @@ def test_paged_inspection_launches_share_one_summary(
 
     metadata = tuple(
         torch.tensor(value, dtype=torch.int32)
-        for value in ([[[0, 1]]], [0], [0, 1], [0], [64])
+        for value in ([[[0, 1]]], [0], [[0, -1]], [64])
     )
     result = inspect_paged(
         *metadata,
         static=SimpleNamespace(
+            share_pattern_across_kv_heads=False,
             batch_size=1,
             num_kv_heads=1,
             seq_len_q=64,
@@ -3846,7 +4108,9 @@ def test_paged_inspection_launches_share_one_summary(
 
 
 def test_paged_metadata_compile_adapter_launch_order_contract() -> None:
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import block_sparse_inspect
+    from flashinfer.attention.prims_ts.variants.block_sparse.kernel import (
+        inspect as block_sparse_inspect,
+    )
 
     call_sequence: list[tuple[str, tuple[object, ...]]] = []
 
@@ -3857,25 +4121,25 @@ def test_paged_metadata_compile_adapter_launch_order_contract() -> None:
         def __call__(self, *args: object) -> None:
             call_sequence.append((self.name, args))
 
-    adapter = block_sparse_inspect._InspectPagedBlockSparseMetadata(
+    adapter = block_sparse_inspect.InspectPagedBlockSparseMetadata(
         inspect_requests=_FakeInspector("request"),
         inspect_bsr=_FakeInspector("bsr"),
     )
     block_indptr = object()
     block_indices = object()
-    paged_kv_indptr = object()
-    paged_kv_indices = object()
+    block_tables = object()
+    block_table_row_stride = object()
     seq_lens_kv = object()
     num_physical_kv_pages = object()
     summary = object()
     stream = object()
 
-    block_sparse_inspect._InspectPagedBlockSparseMetadata.__call__.__wrapped__(
+    block_sparse_inspect.InspectPagedBlockSparseMetadata.__call__.__wrapped__(
         adapter,
         block_indptr,
         block_indices,
-        paged_kv_indptr,
-        paged_kv_indices,
+        block_tables,
+        block_table_row_stride,
         seq_lens_kv,
         num_physical_kv_pages,
         summary,
@@ -3886,8 +4150,8 @@ def test_paged_metadata_compile_adapter_launch_order_contract() -> None:
     _, request_args = call_sequence[0]
     _, bsr_args = call_sequence[1]
     assert request_args == (
-        paged_kv_indptr,
-        paged_kv_indices,
+        block_tables,
+        block_table_row_stride,
         seq_lens_kv,
         num_physical_kv_pages,
         summary,
@@ -3909,26 +4173,27 @@ def test_paged_metadata_compile_adapter_launch_order_contract() -> None:
 
 
 def test_metadata_inspection_scan_positions_use_int64() -> None:
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import block_sparse_inspect
+    from flashinfer.attention.prims_ts.variants.block_sparse.kernel import (
+        inspect as block_sparse_inspect,
+    )
 
     contracts = (
         (
-            block_sparse_inspect._validate_bsr_row_lane,
+            block_sparse_inspect.validate_bsr_row_lane,
             ("selected_kv_block_count", "bsr_entry_offset", "entry_position"),
         ),
         (
-            block_sparse_inspect._InspectPagedKvMetadata.kernel,
-            ("request_page_count", "page_offset", "page_position"),
+            block_sparse_inspect.InspectPagedKvMetadata.kernel,
+            ("row_begin", "page_offset", "page_position"),
         ),
     )
     for target, names in contracts:
         source = inspect.getsource(target)
         assert all(f"{name} = cutlass.Int64(" in source for name in names)
-        assert "+= cutlass.Int64(_WARP_SIZE)" in source
+        assert "+= cutlass.Int64(WARP_SIZE)" in source
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     ("indptr", "indices", "message"),
     (
@@ -3970,7 +4235,6 @@ def test_one_shot_rejects_noncanonical_bsr(
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @torch.no_grad()
 def test_one_shot_all_empty_bsr_returns_finite_zero() -> None:
     q = torch.randn((1, 64, 1, _HEAD_DIM), device="cuda", dtype=torch.float16)
@@ -3995,7 +4259,6 @@ def test_one_shot_all_empty_bsr_returns_finite_zero() -> None:
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 def test_plan_owns_uniform_route_storage_for_skewed_rows() -> None:
     """Every row receives the declared maximum route capacity."""
 
@@ -4018,9 +4281,9 @@ def test_plan_owns_uniform_route_storage_for_skewed_rows() -> None:
         kv_block_size=256,
     )
 
-    state = wrapper._published_state()
+    state = wrapper.published_state()
     policy = dict(state.policy)
-    route_layout = _BlockSparseRouteLayout.create(
+    route_layout = BlockSparseRouteLayout.create(
         kv_route_size=policy["tile_size_kv"],
         kv_block_size=256,
         # Dense Keeps plans store structural score words with every route.
@@ -4034,21 +4297,18 @@ def test_plan_owns_uniform_route_storage_for_skewed_rows() -> None:
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize("case", _CASES, ids=lambda case: case.name)
 @torch.no_grad()
 def test_public_block_sparse_correctness(
     monkeypatch: pytest.MonkeyPatch,
     case: _Case,
 ) -> None:
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_select_auto_launch_mode",
+    _patch_decode_config(
+        monkeypatch,
+        "select_auto_launch_mode",
         lambda **_kwargs: case.scheduler,
     )
-    block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+    block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
     torch.manual_seed(20260716)
     patterns = _make_patterns(case)
     block_indptr, block_indices = _make_bsr(patterns)
@@ -4096,7 +4356,7 @@ def test_public_block_sparse_correctness(
             mask_type=case.mask_type,
             q_data_type=case.dtype,
         )
-        policy = dict(wrapper._policy)
+        policy = dict(wrapper.policy)
         assert policy["use_persistent_scheduler"] == (case.scheduler == "persistent")
         assert policy["use_kv_valid_bits"] == (valid_bits is not None)
         if case.q_block_size == 64 and case.kv_block_size % 64 == 0:
@@ -4129,7 +4389,7 @@ def test_public_block_sparse_correctness(
             )
         torch.cuda.synchronize()
     finally:
-        block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+        block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
 
     if case.include_empty_row:
         empty_row_begin = (
@@ -4148,7 +4408,6 @@ def test_public_block_sparse_correctness(
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize(
     "case",
     _PROXY_ROUTE_CASES,
@@ -4160,7 +4419,7 @@ def test_public_proxy_bsr_and_bitmask_match_reference_for_tail(
 ) -> None:
     """Both route frontends preserve exact/proxy mass, including the KV tail."""
 
-    block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+    block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
     torch.manual_seed(2026082602)
     patterns = _make_patterns(case)
     block_indptr, block_indices = _make_bsr(patterns)
@@ -4227,7 +4486,7 @@ def test_public_proxy_bsr_and_bitmask_match_reference_for_tail(
                 mask_type=case.mask_type,
                 q_data_type=case.dtype,
             )
-            policy = dict(wrapper._policy)
+            policy = dict(wrapper.policy)
             assert policy["tile_size_q"] == case.expected_q_tile
             assert policy["tile_size_kv"] == case.expected_kv_tile
             assert policy["scheduler"] == case.scheduler
@@ -4256,7 +4515,7 @@ def test_public_proxy_bsr_and_bitmask_match_reference_for_tail(
             outputs.append(out)
         torch.cuda.synchronize()
     finally:
-        block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+        block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
 
     tolerance = 2e-2
     for output in outputs:
@@ -4276,21 +4535,109 @@ def test_public_proxy_bsr_and_bitmask_match_reference_for_tail(
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
+@torch.no_grad()
+def test_public_bitmask_rows_spanning_word_batches_match_reference() -> None:
+    """Bitmask rows wider than one prepare batch keep their semantic blocks.
+
+    Route preparation compacts 32 exact words (1024 blocks) per batch. Row 0
+    selects 1000 blocks of the first batch and more after it, so one prepared
+    pass straddles the batch boundary; row 1 leaves a whole all-zero batch
+    between its selected blocks; row 2 selects every block.
+    """
+
+    case = _Case(
+        "q8_kv8_bf16_bitmask_multi_batch",
+        1,
+        1,
+        24,
+        8 * 2100 - 5,
+        8,
+        8,
+        torch.bfloat16,
+        "dense",
+        "holey",
+        "auto",
+    )
+    num_kv_blocks = math.ceil(case.seq_len_kv / case.kv_block_size)
+    generator = torch.Generator().manual_seed(2026093001)
+    straddling_row = sorted(
+        torch.randperm(1024, generator=generator)[:1000].tolist()
+        + list(range(1024, 1324))
+    )
+    gapped_row = [*range(5, 900, 3), *range(2 * 1024 + 7, num_kv_blocks, 5)]
+    patterns: _Patterns = (
+        (
+            (
+                tuple(straddling_row),
+                tuple(gapped_row),
+                tuple(range(num_kv_blocks)),
+            ),
+        ),
+    )
+    exact_block_bits = _make_exact_block_bits(patterns, num_kv_blocks)
+    valid_bits, valid_by_batch = _make_token_mask(case)
+    torch.manual_seed(2026093002)
+    q = torch.randn(
+        (case.batch_size, case.seq_len_q, case.num_heads, _HEAD_DIM),
+        device="cuda",
+        dtype=case.dtype,
+    )
+    k = torch.randn(
+        (case.batch_size, case.seq_len_kv, case.num_heads, _HEAD_DIM),
+        device="cuda",
+        dtype=case.dtype,
+    )
+    v = torch.randn_like(k)
+    sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
+    expected = _reference(case, q, k, v, patterns, valid_by_batch, sm_scale)
+
+    block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
+    try:
+        wrapper = block_sparse_module.BlockSparseTSWrapper()
+        wrapper.plan(
+            case.batch_size,
+            case.seq_len_q,
+            case.seq_len_kv,
+            case.num_heads,
+            case.num_heads,
+            _HEAD_DIM,
+            case.q_block_size,
+            case.kv_block_size,
+            device=q.device,
+            max_blocks_per_row=num_kv_blocks,
+            use_kv_valid_bits=True,
+            sparse_format="bitmask",
+            mask_type=case.mask_type,
+            q_data_type=case.dtype,
+        )
+        actual = wrapper.run(
+            q,
+            k,
+            v,
+            exact_block_bits=exact_block_bits,
+            kv_valid_bits=valid_bits,
+            sm_scale=sm_scale,
+        )
+        torch.cuda.synchronize()
+    finally:
+        block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
+
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+
+@_REQUIRES_PRIMTS_GPU
 @pytest.mark.parametrize("case", _GQA_CASES, ids=lambda case: case.name)
 @torch.no_grad()
 def test_public_block_sparse_gqa_correctness(
     monkeypatch: pytest.MonkeyPatch,
     case: _Case,
 ) -> None:
-    from flashinfer.attention.prims_ts.kernels.fmha_decode import fmha_decode_config
-
-    monkeypatch.setattr(
-        fmha_decode_config,
-        "_select_auto_launch_mode",
+    _patch_decode_config(
+        monkeypatch,
+        "select_auto_launch_mode",
         lambda **_kwargs: case.scheduler,
     )
-    block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+    block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
     torch.manual_seed(20260814)
     patterns = _make_patterns(case)
     block_indptr, block_indices = _make_bsr(patterns)
@@ -4342,7 +4689,7 @@ def test_public_block_sparse_gqa_correctness(
             mask_type=case.mask_type,
             q_data_type=case.dtype,
         )
-        policy = dict(wrapper._policy)
+        policy = dict(wrapper.policy)
         assert policy["tile_size_q"] == case.expected_q_tile
         assert policy["tile_size_kv"] == case.expected_kv_tile
         assert policy["use_persistent_scheduler"] == (case.scheduler == "persistent")
@@ -4373,7 +4720,7 @@ def test_public_block_sparse_gqa_correctness(
         )
         torch.cuda.synchronize()
     finally:
-        block_sparse_config._resolve_block_sparse_launch_spec.cache_clear()
+        block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
 
     for output in (actual, one_shot_actual):
         assert torch.isfinite(output).all()
@@ -4398,7 +4745,6 @@ def test_public_block_sparse_gqa_correctness(
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @torch.no_grad()
 def test_one_block_sparse_plan_runs_distinct_layer_routes() -> None:
     """One capacity plan accepts distinct eager and captured route storage."""
@@ -4546,11 +4892,10 @@ def _make_lifecycle_problem() -> tuple[
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @torch.no_grad()
 def test_failed_replan_preserves_runnable_plan() -> None:
     wrapper, q, k, v, block_indptr, block_indices = _make_lifecycle_problem()
-    old_state = wrapper._published_state()
+    old_state = wrapper.published_state()
     expected = wrapper.run(q, k, v, block_indptr, block_indices)
 
     with pytest.raises(ValueError, match="non-negative"):
@@ -4561,14 +4906,13 @@ def test_failed_replan_preserves_runnable_plan() -> None:
             max_blocks_per_row=-1,
         )
 
-    assert wrapper._published_state() is old_state
+    assert wrapper.published_state() is old_state
     actual = wrapper.run(q, k, v, block_indptr, block_indices)
     torch.cuda.synchronize()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @torch.no_grad()
 def test_run_uses_callers_current_stream() -> None:
     wrapper, q, k, v, block_indptr, block_indices = _make_lifecycle_problem()
@@ -4587,7 +4931,6 @@ def test_run_uses_callers_current_stream() -> None:
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @torch.no_grad()
 def test_cuda_graph_keeps_captured_plan_after_replan() -> None:
     wrapper, q, k, v, old_indptr, old_indices = _make_lifecycle_problem()
@@ -4599,15 +4942,15 @@ def test_cuda_graph_keeps_captured_plan_after_replan() -> None:
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         wrapper.run(q, k, v, old_indptr, old_indices, out=graph_out)
-    captured_state_id = id(wrapper._plan_state)
-    assert captured_state_id in wrapper._captured_plan_states
+    captured_state_id = id(wrapper.plan_state)
+    assert captured_state_id in wrapper.captured_plan_states
 
     _plan(
         wrapper,
         torch.zeros((1, 1, 2), device="cuda", dtype=torch.int32),
         torch.empty(0, device="cuda", dtype=torch.int32),
     )
-    assert id(wrapper._plan_state) != captured_state_id
+    assert id(wrapper.plan_state) != captured_state_id
 
     graph_out.fill_(float("nan"))
     graph.replay()
@@ -4616,7 +4959,6 @@ def test_cuda_graph_keeps_captured_plan_after_replan() -> None:
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @torch.no_grad()
 def test_runtime_routes_cuda_graph_replays_routes_and_token_mask() -> None:
     """A captured run observes in-place metadata updates without replanning."""
@@ -4706,7 +5048,7 @@ def test_runtime_routes_cuda_graph_replays_routes_and_token_mask() -> None:
     assert captured_result is graph_out
     torch.cuda.synchronize()
     torch.testing.assert_close(graph_out, initial_expected, rtol=1e-2, atol=1e-2)
-    state = wrapper._published_state()
+    state = wrapper.published_state()
     # Two KV192 blocks contain six KV64 atoms, which require two KV256 routes.
     assert state.route_workspace[0].item() == 2
 
@@ -4731,7 +5073,6 @@ def test_runtime_routes_cuda_graph_replays_routes_and_token_mask() -> None:
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @torch.no_grad()
 def test_runtime_routes_repartition_rows_with_declared_capacity() -> None:
     """One plan accepts changing indptr rows inside a declared BSR envelope."""
@@ -4784,7 +5125,7 @@ def test_runtime_routes_repartition_rows_with_declared_capacity() -> None:
         max_blocks_per_row=3,
     )
 
-    state = wrapper._published_state()
+    state = wrapper.published_state()
     assert state.row_route_offsets.tolist() == [0, 2, 4]
     assert state.row_route_offsets[-1].item() == 4
     assert dict(state.policy)["max_row_route_capacity"] == 2
@@ -4818,9 +5159,29 @@ def test_runtime_routes_repartition_rows_with_declared_capacity() -> None:
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @torch.no_grad()
-def test_public_paged_one_shot_q64_kv256_gqa_matches_reference() -> None:
+@pytest.mark.parametrize(
+    ("live_seq_len_kv", "physical_page_ids", "patterns"),
+    (
+        pytest.param(
+            96,
+            (0, 2),
+            ((((0,),), ((1,),)),),
+            id="live96-two-pages",
+        ),
+        pytest.param(
+            64,
+            (0,),
+            ((((0,),), ((0,),)),),
+            id="live64-plan128-padded",
+        ),
+    ),
+)
+def test_public_paged_one_shot_q64_kv256_gqa_matches_reference(
+    live_seq_len_kv: int,
+    physical_page_ids: tuple[int, ...],
+    patterns: _Patterns,
+) -> None:
     torch.manual_seed(20260818)
     case = _Case(
         "paged_one_shot_q64_kv256_gqa",
@@ -4839,17 +5200,13 @@ def test_public_paged_one_shot_q64_kv256_gqa_matches_reference() -> None:
         expected_kv_tile=256,
     )
     page_size = 64
-    live_seq_len_kv = 96
-    paged_kv_indptr = torch.tensor([0, 2], device="cuda", dtype=torch.int32)
-    paged_kv_indices = torch.tensor([0, 2], device="cuda", dtype=torch.int32)
-    block_indptr, block_indices = _make_bsr(
-        (
-            (
-                ((0,),),
-                ((1,),),
-            ),
-        )
+    block_tables = torch.full(
+        (1, case.seq_len_kv // page_size), -1, device="cuda", dtype=torch.int32
     )
+    block_tables[0, : len(physical_page_ids)] = torch.tensor(
+        physical_page_ids, device="cuda", dtype=torch.int32
+    )
+    block_indptr, block_indices = _make_bsr(patterns)
     q = (
         torch.randn(
             (case.batch_size, case.seq_len_q, case.num_heads, _HEAD_DIM),
@@ -4869,31 +5226,20 @@ def test_public_paged_one_shot_q64_kv256_gqa_matches_reference() -> None:
     v_pages = torch.randn_like(k_pages)
     paged_kv_cache = torch.stack((k_pages, v_pages), dim=1)
     logical_k = torch.cat(
-        [
-            paged_kv_cache[page_id, 0].transpose(0, 1)
-            for page_id in paged_kv_indices.tolist()
-        ],
+        [paged_kv_cache[page_id, 0].transpose(0, 1) for page_id in physical_page_ids],
         dim=0,
     ).unsqueeze(0)
     logical_v = torch.cat(
-        [
-            paged_kv_cache[page_id, 1].transpose(0, 1)
-            for page_id in paged_kv_indices.tolist()
-        ],
+        [paged_kv_cache[page_id, 1].transpose(0, 1) for page_id in physical_page_ids],
         dim=0,
     ).unsqueeze(0)
     sm_scale = _HEAD_DIM**-0.5
     expected = _reference(
-        case,
+        replace(case, seq_len_kv=len(physical_page_ids) * page_size),
         q,
         logical_k,
         logical_v,
-        (
-            (
-                ((0,),),
-                ((1,),),
-            ),
-        ),
+        patterns,
         (frozenset(range(live_seq_len_kv)),),
         sm_scale,
     )
@@ -4901,14 +5247,13 @@ def test_public_paged_one_shot_q64_kv256_gqa_matches_reference() -> None:
     actual = prims_ts.block_sparse_attention_with_paged_kv_cache(
         q,
         paged_kv_cache,
-        paged_kv_indptr,
-        paged_kv_indices,
+        block_tables,
+        torch.tensor([live_seq_len_kv], dtype=torch.int32, device=q.device),
         block_indptr,
         block_indices,
         case.q_block_size,
         case.kv_block_size,
         max_seq_len_kv=case.seq_len_kv,
-        seq_lens_kv=torch.tensor([live_seq_len_kv], dtype=torch.int32, device=q.device),
         sm_scale=sm_scale,
     )
     torch.cuda.synchronize()
@@ -4925,7 +5270,6 @@ def test_public_paged_one_shot_q64_kv256_gqa_matches_reference() -> None:
         pytest.param(4, 2, 8, id="q4-gqa2"),
     ),
 )
-@pytest.mark.arch_blackwell
 @torch.no_grad()
 def test_public_paged_gqa_small_q_blocks_match_reference(
     q_block_size: int,
@@ -4967,7 +5311,6 @@ def test_public_paged_gqa_small_q_blocks_match_reference(
     assert all(route == tuple(sorted(route)) for route in patterns[0][0])
     block_indptr, block_indices = _make_bsr(patterns)
 
-    paged_kv_indptr = torch.tensor([0, 8], device="cuda", dtype=torch.int32)
     paged_kv_indices = torch.tensor(
         [8, 1, 6, 3, 9, 0, 7, 2],
         device="cuda",
@@ -5033,7 +5376,7 @@ def test_public_paged_gqa_small_q_blocks_match_reference(
         mask_type="dense",
         q_data_type=case.dtype,
     )
-    policy = dict(wrapper._policy)
+    policy = dict(wrapper.policy)
     assert policy["tile_size_q"] == case.expected_q_tile
     assert policy["tile_size_kv"] == case.expected_kv_tile
     assert policy["use_persistent_scheduler"] is False
@@ -5041,8 +5384,7 @@ def test_public_paged_gqa_small_q_blocks_match_reference(
     actual = wrapper.run(
         q,
         paged_kv_cache,
-        paged_kv_indptr,
-        paged_kv_indices,
+        paged_kv_indices.view(case.batch_size, -1),
         seq_lens_kv,
         block_indptr,
         block_indices,
@@ -5051,14 +5393,26 @@ def test_public_paged_gqa_small_q_blocks_match_reference(
     torch.cuda.synchronize()
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
+    trusted = wrapper.run(
+        q,
+        paged_kv_cache,
+        paged_kv_indices.view(case.batch_size, -1),
+        seq_lens_kv,
+        block_indptr,
+        block_indices,
+        sm_scale=sm_scale,
+        validate=False,
+    )
+    torch.cuda.synchronize()
+    torch.testing.assert_close(trusted, actual, rtol=0.0, atol=0.0)
+
     graph_out = torch.empty_like(q)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = wrapper.run(
             q,
             paged_kv_cache,
-            paged_kv_indptr,
-            paged_kv_indices,
+            paged_kv_indices.view(case.batch_size, -1),
             seq_lens_kv,
             block_indptr,
             block_indices,
@@ -5088,7 +5442,6 @@ def test_public_paged_gqa_small_q_blocks_match_reference(
     ),
     ids=("q32-kv128-page64-fp16", "q64-kv256-page128-bf16"),
 )
-@pytest.mark.arch_blackwell
 @torch.no_grad()
 def test_public_paged_gqa_graph_reloads_routes_and_pages(
     kv_block_size: int,
@@ -5200,8 +5553,11 @@ def test_public_paged_gqa_graph_reloads_routes_and_pages(
 
     block_indptr = indptr_a.clone()
     block_indices = indices_a.clone()
-    paged_kv_indices = page_ids_a.clone()
-    paged_kv_indptr = torch.tensor([0, 2], device="cuda", dtype=torch.int32)
+    block_table_storage = torch.full(
+        (case.batch_size, 3), -1, device="cuda", dtype=torch.int32
+    )
+    block_tables = block_table_storage[:, :2]
+    block_tables.copy_(page_ids_a.view(case.batch_size, 2))
     seq_lens_kv = torch.full(
         (case.batch_size,),
         case.seq_len_kv,
@@ -5225,8 +5581,8 @@ def test_public_paged_gqa_graph_reloads_routes_and_pages(
         mask_type="dense",
         q_data_type=case.dtype,
     )
-    planned_state = wrapper._published_state()
-    policy = dict(wrapper._policy)
+    planned_state = wrapper.published_state()
+    policy = dict(wrapper.policy)
     assert policy["tile_size_q"] == expected_q_tile
     assert policy["tile_size_kv"] == expected_kv_tile
     assert policy["page_size"] == page_size
@@ -5234,8 +5590,7 @@ def test_public_paged_gqa_graph_reloads_routes_and_pages(
     eager = wrapper.run(
         q,
         paged_kv_cache,
-        paged_kv_indptr,
-        paged_kv_indices,
+        block_tables,
         seq_lens_kv,
         block_indptr,
         block_indices,
@@ -5250,8 +5605,7 @@ def test_public_paged_gqa_graph_reloads_routes_and_pages(
         captured = wrapper.run(
             q,
             paged_kv_cache,
-            paged_kv_indptr,
-            paged_kv_indices,
+            block_tables,
             seq_lens_kv,
             block_indptr,
             block_indices,
@@ -5273,15 +5627,14 @@ def test_public_paged_gqa_graph_reloads_routes_and_pages(
     # Copies and the next replay share the current stream, preserving ordering.
     block_indptr.copy_(indptr_b)
     block_indices.copy_(indices_b)
-    paged_kv_indices.copy_(page_ids_b)
+    block_tables.copy_(page_ids_b.view(case.batch_size, 2))
     replay()
     assert torch.isfinite(graph_out).all()
     torch.testing.assert_close(graph_out, expected_b, rtol=1e-2, atol=1e-2)
-    assert wrapper._published_state() is planned_state
+    assert wrapper.published_state() is planned_state
 
 
 @_REQUIRES_PRIMTS_GPU
-@pytest.mark.arch_blackwell
 @torch.no_grad()
 def test_public_paged_varlen_gqa_q64_kv256_graph_reloads_live_pages_bits_and_sparse_routes() -> (
     None
@@ -5311,8 +5664,6 @@ def test_public_paged_varlen_gqa_q64_kv256_graph_reloads_live_pages_bits_and_spa
     sm_scale = _HEAD_DIM**-0.5
     seq_lens_a = torch.tensor([48, 128], device="cuda", dtype=torch.int32)
     seq_lens_b = torch.tensor([96, 64], device="cuda", dtype=torch.int32)
-    paged_kv_indptr_a = torch.tensor([0, 1, 4], device="cuda", dtype=torch.int32)
-    paged_kv_indptr_b = torch.tensor([0, 2, 3], device="cuda", dtype=torch.int32)
     patterns_a = (
         (
             ((0,),),
@@ -5425,8 +5776,16 @@ def test_public_paged_varlen_gqa_q64_kv256_graph_reloads_live_pages_bits_and_spa
     )
     kv_valid_bits_a = _pack_token_mask(case.seq_len_kv, valid_by_batch_a)
     kv_valid_bits_b = _pack_token_mask(case.seq_len_kv, valid_by_batch_b)
-    page_ids_a = torch.tensor([0, 2, 3, 5], device="cuda", dtype=torch.int32)
-    page_ids_b = torch.tensor([1, 4, 2, 5], device="cuda", dtype=torch.int32)
+    # Page-table rows per request. Only the live prefix of a row is read: the
+    # first request of round A (48 tokens) and the second request of round B
+    # (64 tokens) each own one 64-token page, so their trailing entries point
+    # at pages that belong to the other request and must be ignored.
+    block_table_rows_a = torch.tensor(
+        [[0, 2], [2, 3]], device="cuda", dtype=torch.int32
+    )
+    block_table_rows_b = torch.tensor(
+        [[1, 4], [2, 2]], device="cuda", dtype=torch.int32
+    )
 
     wrapper = prims_ts.BlockSparsePagedTSWrapper()
     wrapper.plan(
@@ -5445,10 +5804,10 @@ def test_public_paged_varlen_gqa_q64_kv256_graph_reloads_live_pages_bits_and_spa
         mask_type=case.mask_type,
         q_data_type=case.dtype,
     )
-    planned_state = wrapper._published_state()
+    planned_state = wrapper.published_state()
     assert planned_state.page_size == page_size
-    assert ("tile_size_q", case.expected_q_tile) in wrapper._policy
-    assert ("tile_size_kv", case.expected_kv_tile) in wrapper._policy
+    assert ("tile_size_q", case.expected_q_tile) in wrapper.policy
+    assert ("tile_size_kv", case.expected_kv_tile) in wrapper.policy
 
     k_a, v_a = logical_kv(((0, 1), (2, 3)))
     k_b, v_b = logical_kv(((1, 4), (2, 0)))
@@ -5517,16 +5876,18 @@ def test_public_paged_varlen_gqa_q64_kv256_graph_reloads_live_pages_bits_and_spa
 
     block_indptr = indptr_a.clone()
     block_indices = indices_a.clone()
-    paged_kv_indices = page_ids_a.clone()
-    paged_kv_indptr = paged_kv_indptr_a.clone()
+    block_table_storage = torch.full(
+        (case.batch_size, 3), -1, device="cuda", dtype=torch.int32
+    )
+    block_tables = block_table_storage[:, :2]
+    block_tables.copy_(block_table_rows_a)
     seq_lens_kv = seq_lens_a.clone()
     kv_valid_bits = kv_valid_bits_a.clone()
 
     eager = wrapper.run(
         q,
         paged_kv_cache,
-        paged_kv_indptr,
-        paged_kv_indices,
+        block_tables,
         seq_lens_kv,
         block_indptr,
         block_indices,
@@ -5542,8 +5903,7 @@ def test_public_paged_varlen_gqa_q64_kv256_graph_reloads_live_pages_bits_and_spa
         captured = wrapper.run(
             q,
             paged_kv_cache,
-            paged_kv_indptr,
-            paged_kv_indices,
+            block_tables,
             seq_lens_kv,
             block_indptr,
             block_indices,
@@ -5564,11 +5924,429 @@ def test_public_paged_varlen_gqa_q64_kv256_graph_reloads_live_pages_bits_and_spa
 
     block_indptr.copy_(indptr_b)
     block_indices.copy_(indices_b)
-    paged_kv_indptr.copy_(paged_kv_indptr_b)
-    paged_kv_indices.copy_(page_ids_b)
+    block_tables.copy_(block_table_rows_b)
     seq_lens_kv.copy_(seq_lens_b)
     kv_valid_bits.copy_(kv_valid_bits_b)
     replay()
     assert torch.isfinite(graph_out).all()
     torch.testing.assert_close(graph_out, expected_b, rtol=1e-2, atol=1e-2)
-    assert wrapper._published_state() is planned_state
+    assert wrapper.published_state() is planned_state
+
+
+def test_kv256_explicit_ring_depth_beyond_smem_capacity_is_rejected() -> None:
+    """A ring depth that fits the pipeline bound but not the SM is rejected.
+
+    The static KV256 check counts the Q and K/V pipelines only; the metadata,
+    the Sage scales, the tail exchange and the barriers are known once the
+    schedule is built, and that is where an explicit ``kv_stages`` past the
+    capacity has to fail.
+    """
+    from flashinfer.attention.prims_ts.common.hardware import is_sm107_compile_target
+    from flashinfer.attention.prims_ts.variants.decode.kernel.config import (
+        validate_kv256_static_config,
+    )
+    from flashinfer.attention.prims_ts.variants.decode.kernel.device.constants import (
+        BYTES_PER_KIB,
+        TOTAL_SMEM_BUDGET_KIB,
+    )
+    from flashinfer.attention.prims_ts.variants.decode.kernel.schedule import (
+        build_decode_gen_schedule,
+    )
+
+    key = block_sparse_config.BlockSparseCompileKey(
+        device_index=0,
+        batch_size=1,
+        seq_len_q=64,
+        seq_len_kv=4096,
+        num_qo_heads=8,
+        num_kv_heads=8,
+        head_dim=_HEAD_DIM,
+        q_block_size=64,
+        kv_block_size=64,
+        kv_route_size=256,
+        dtype_key="int8",
+        out_dtype_key="bfloat16",
+        v_dtype_key="float8_e4m3fn",
+        mask_type="dense",
+        use_kv_valid_bits=False,
+        use_persistent_scheduler=True,
+        use_parallel_sparse_kv_loads=False,
+        sparse_format="bitmask",
+        sage=prims_ts.SageAttentionConfig(k_block_size=16),
+    )
+    base = block_sparse_config.make_block_sparse_config(key)
+    # Deepest ring the static Q + K/V pipeline budget admits.
+    kv_stages = (
+        TOTAL_SMEM_BUDGET_KIB * BYTES_PER_KIB - base.q_stages * base.smem_q_tile_bytes
+    ) // base.smem_kv_tile_bytes
+    cfg = replace(base, kv_stages=kv_stages)
+    validate_kv256_static_config(cfg)
+    if is_sm107_compile_target():
+        pytest.skip("SM107's 327-KiB SMEM holds every statically legal KV256 ring")
+    cfg.total_kv_tiles = 16
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with pytest.raises(ValueError, match="shared-memory capacity"):
+            build_decode_gen_schedule(cfg, total_kv_tiles=16, num_heads_kv=8)
+
+
+# Dense contiguous plans cover the Q64/KV256, Q128/KV128 and SwapsMmaAb
+# profiles; ragged K/V lengths exercise the batch stride and the TMA tail, and
+# the persistent cases exceed one resident wave.
+_DENSE_CONTIGUOUS_CASES = (
+    _Case(
+        "q64_kv256_mha_b2_ragged_persistent",
+        2,
+        8,
+        960,
+        1000,
+        64,
+        64,
+        torch.bfloat16,
+        "dense",
+        "none",
+        "persistent",
+        num_kv_heads=8,
+        expected_q_tile=64,
+        expected_kv_tile=256,
+    ),
+    _Case(
+        "q128_kv128_gqa8_b2_ragged_causal",
+        2,
+        8,
+        256,
+        500,
+        16,
+        64,
+        torch.bfloat16,
+        "causal",
+        "none",
+        "static",
+        num_kv_heads=1,
+        expected_q_tile=128,
+        expected_kv_tile=128,
+    ),
+    _Case(
+        "q8_kv8_mha_causal",
+        1,
+        4,
+        16,
+        200,
+        8,
+        8,
+        torch.float16,
+        "causal",
+        "none",
+        "static",
+        num_kv_heads=4,
+        expected_q_tile=8,
+        expected_kv_tile=128,
+    ),
+    _Case(
+        "q32_kv32_gqa4_b12_persistent",
+        12,
+        16,
+        64,
+        512,
+        8,
+        32,
+        torch.float16,
+        "dense",
+        "none",
+        "persistent",
+        num_kv_heads=4,
+        expected_q_tile=32,
+        expected_kv_tile=128,
+    ),
+)
+
+
+def _plan_dense_contiguous(case: _Case) -> block_sparse_module.BlockSparseTSWrapper:
+    wrapper = block_sparse_module.BlockSparseTSWrapper()
+    block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
+    try:
+        wrapper.plan(
+            case.batch_size,
+            case.seq_len_q,
+            case.seq_len_kv,
+            case.num_heads,
+            case.effective_num_kv_heads,
+            _HEAD_DIM,
+            case.q_block_size,
+            case.kv_block_size,
+            device=torch.device("cuda", 0),
+            use_block_sparse=False,
+            mask_type=case.mask_type,
+            q_data_type=case.dtype,
+        )
+    finally:
+        block_sparse_config.resolve_block_sparse_launch_spec.cache_clear()
+    return wrapper
+
+
+def _dense_contiguous_inputs(case: _Case) -> tuple[torch.Tensor, ...]:
+    q = torch.randn(
+        (case.batch_size, case.seq_len_q, case.num_heads, _HEAD_DIM),
+        device="cuda",
+        dtype=case.dtype,
+    )
+    k = torch.randn(
+        (case.batch_size, case.seq_len_kv, case.effective_num_kv_heads, _HEAD_DIM),
+        device="cuda",
+        dtype=case.dtype,
+    )
+    return q * 0.25, k * 0.25, torch.randn_like(k)
+
+
+@_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize(
+    ("overrides", "error", "match"),
+    (
+        ({"max_blocks_per_row": 1}, ValueError, "max_blocks_per_row"),
+        ({"use_kv_valid_bits": True}, ValueError, "use_kv_valid_bits"),
+        ({"use_proxy_routes": True}, ValueError, "use_proxy_routes"),
+        ({"sparse_format": "bitmask"}, ValueError, "sparse_format"),
+        # The contiguous launch carries the K/V batch stride as Int32.
+        ({"seq_len_kv": 1 << 24, "num_kv_heads": 8}, OverflowError, "batch stride"),
+    ),
+)
+def test_dense_contiguous_plan_rejects_unsupported_arguments(
+    overrides: dict[str, object], error: type[Exception], match: str
+) -> None:
+    """Dense planning owns no routing capacity, mask or route format."""
+
+    arguments: dict[str, object] = dict(
+        batch_size=1,
+        seq_len_q=64,
+        seq_len_kv=128,
+        num_qo_heads=8,
+        num_kv_heads=1,
+        head_dim=_HEAD_DIM,
+        q_block_size=64,
+        kv_block_size=64,
+        device=torch.device("cuda", 0),
+        use_block_sparse=False,
+    )
+    with pytest.raises(error, match=match):
+        block_sparse_module.BlockSparseTSWrapper().plan(**{**arguments, **overrides})
+
+
+@_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize(
+    "argument",
+    (
+        "block_indptr",
+        "block_indices",
+        "exact_block_bits",
+        "k_summary",
+        "v_summary",
+        "kv_valid_bits",
+        "sage",
+    ),
+)
+def test_dense_contiguous_run_rejects_routing_inputs(argument: str) -> None:
+    """A dense 16-bit run consumes Q/K/V only; routes and Sage scales are usage errors."""
+
+    case = _DENSE_CONTIGUOUS_CASES[1]
+    wrapper = _plan_dense_contiguous(case)
+    q, k, v = _dense_contiguous_inputs(case)
+    placeholder = torch.zeros((1, 1, 2), device="cuda", dtype=torch.int32)
+    value = {
+        "k_summary": torch.zeros_like(k),
+        "v_summary": torch.zeros_like(k),
+        "sage": prims_ts.SageAttentionParams(
+            q_scale=placeholder, k_scale=placeholder, v_scale=placeholder
+        ),
+    }.get(argument, placeholder)
+    match = "plan without Sage" if argument == "sage" else argument
+    with pytest.raises(ValueError, match=match):
+        wrapper.run(q, k, v, **{argument: value})
+
+
+@_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize("case", _DENSE_CONTIGUOUS_CASES, ids=lambda case: case.name)
+@torch.no_grad()
+def test_dense_contiguous_run_matches_reference(case: _Case) -> None:
+    """Dense contiguous plans and the dense one-shot reproduce the FP32 oracle."""
+
+    torch.manual_seed(20260908)
+    q, k, v = _dense_contiguous_inputs(case)
+    sm_scale = _HEAD_DIM**-0.5
+    num_kv_blocks = math.ceil(case.seq_len_kv / case.kv_block_size)
+    num_q_rows = math.ceil(case.seq_len_q / case.q_block_size)
+    all_blocks = (tuple(range(num_kv_blocks)),) * num_q_rows
+    expected = _reference(
+        case,
+        q,
+        k,
+        v,
+        ((all_blocks,) * case.effective_num_kv_heads,) * case.batch_size,
+        (frozenset(range(case.seq_len_kv)),) * case.batch_size,
+        sm_scale,
+    )
+
+    wrapper = _plan_dense_contiguous(case)
+    policy = dict(wrapper.policy)
+    assert policy["tile_size_q"] == case.expected_q_tile
+    assert policy["tile_size_kv"] == case.expected_kv_tile
+    assert policy["scheduler"] == case.scheduler
+    actual = wrapper.run(q, k, v, sm_scale=sm_scale)
+    unchecked = wrapper.run(q, k, v, sm_scale=sm_scale, validate=False)
+    one_shot = block_sparse_module.block_sparse_attention(
+        q,
+        k,
+        v,
+        None,
+        None,
+        case.q_block_size,
+        case.kv_block_size,
+        use_block_sparse=False,
+        mask_type=case.mask_type,
+        sm_scale=sm_scale,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(actual, unchecked)
+    assert torch.equal(actual, one_shot)
+    tolerance = 2e-2 if case.dtype is torch.bfloat16 else 1e-2
+    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+
+
+def _global_scale_case(kind, sm_scale, output_scale):
+    torch.manual_seed(911)
+    q = torch.randn((1, 16, 1, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn((1, 128, 1, 128), device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    indptr = torch.tensor([[[0, 1, 2]]], device="cuda", dtype=torch.int32)
+    indices = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    plan_args = dict(
+        device=q.device,
+        q_data_type=q.dtype,
+        sm_scale=sm_scale,
+        output_scale=output_scale,
+    )
+    if kind == "paged":
+        wrapper = block_sparse_module.BlockSparsePagedTSWrapper()
+        wrapper.plan(
+            1,
+            16,
+            128,
+            1,
+            1,
+            128,
+            8,
+            64,
+            64,
+            max_blocks_per_row=1,
+            use_kv_valid_bits=False,
+            **plan_args,
+        )
+        # Allocate canonical HND strides, including the singleton head axis.
+        k_cache = torch.empty((2, 1, 64, 128), device=k.device, dtype=k.dtype)
+        v_cache = torch.empty_like(k_cache)
+        k_cache.copy_(k.view(2, 64, 1, 128).transpose(1, 2))
+        v_cache.copy_(v.view(2, 64, 1, 128).transpose(1, 2))
+        tables = torch.tensor([[0, 1]], device="cuda", dtype=torch.int32)
+        lengths = torch.tensor([128], device="cuda", dtype=torch.int32)
+        run_args = (q, (k_cache, v_cache), tables, lengths, indptr, indices)
+    else:
+        wrapper = block_sparse_module.BlockSparseTSWrapper()
+        wrapper.plan(
+            1,
+            16,
+            128,
+            1,
+            1,
+            128,
+            8,
+            64,
+            max_blocks_per_row=1,
+            **plan_args,
+        )
+        run_args = (q, k, v, indptr, indices)
+    return wrapper, run_args, (q, k, v)
+
+
+def _global_scale_reference(inputs, sm_scale, output_scale):
+    q, k, v = (x[0, :, 0].float() for x in inputs)
+    logits = q @ k.T * sm_scale
+    allowed = torch.arange(16, device=q.device)[:, None] // 8 == (
+        torch.arange(128, device=q.device)[None, :] // 64
+    )
+    logits.masked_fill_(~allowed, -torch.inf)
+    return (logits.softmax(-1) @ v * output_scale)[None, :, None]
+
+
+@_REQUIRES_PRIMTS_GPU
+@pytest.mark.parametrize("kind", ("sparse", "paged"))
+@torch.no_grad()
+def test_block_sparse_global_scales_graph_replay(kind):
+    sm_scale = torch.tensor(0.0625, device="cuda") if kind == "sparse" else 0.0625
+    output_scale = 1.75 if kind == "sparse" else torch.tensor(1.75, device="cuda")
+    wrapper, args, inputs = _global_scale_case(kind, sm_scale, output_scale)
+    out = wrapper.run(*args)
+    expected = _global_scale_reference(inputs, 0.0625, 1.75)
+    torch.testing.assert_close(out.float(), expected, atol=5e-3, rtol=5e-3)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        wrapper.run(*args, out=out, validate=False)
+    if kind == "sparse":
+        sm_scale.fill_(0.09375)
+        changed = (0.09375, 1.75)
+    else:
+        output_scale.fill_(0.75)
+        changed = (0.0625, 0.75)
+    graph.replay()
+    expected = _global_scale_reference(inputs, *changed)
+    torch.testing.assert_close(out.float(), expected, atol=5e-3, rtol=5e-3)
+    kwargs = dict(
+        q_block_size=8, kv_block_size=64, sm_scale=sm_scale, output_scale=output_scale
+    )
+    if kind == "paged":
+        eager = prims_ts.block_sparse_attention_with_paged_kv_cache(
+            *args, max_seq_len_kv=128, **kwargs
+        )
+    else:
+        eager = prims_ts.block_sparse_attention(
+            *args,
+            **kwargs,
+        )
+    torch.testing.assert_close(eager.float(), expected, atol=5e-3, rtol=5e-3)
+
+
+@_REQUIRES_PRIMTS_GPU
+@torch.no_grad()
+def test_sage_global_scales_include_restored_mean():
+    from tests.attention.test_attention_ts_sage import _SageCase, _random_inputs
+
+    case = _SageCase(
+        "global_mean",
+        batch_size=1,
+        seq_len_q=64,
+        seq_len_kv=256,
+        num_qo_heads=1,
+        num_kv_heads=1,
+        q_block_size=64,
+        kv_block_size=64,
+        kv_tile=256,
+        sage=prims_ts.SageAttentionConfig(v_mean=True),
+    )
+    q, k, v, params, _ = _random_inputs(case)
+    # Dequantized V is exactly its channel mean, independent of P rounding.
+    v = torch.zeros(v.shape, device=v.device).to(v.dtype)
+    output_scale = torch.tensor(1.75, device="cuda")
+    result = prims_ts.block_sparse_attention(
+        q,
+        k,
+        v,
+        None,
+        None,
+        use_block_sparse=False,
+        q_block_size=64,
+        kv_block_size=64,
+        sm_scale=0.0625,
+        output_scale=output_scale,
+        sage=params,
+        sage_config=case.sage,
+    )
+    expected = (params.v_mean[:, None] * 1.75).expand_as(result).to(result.dtype)
+    torch.testing.assert_close(result, expected, atol=2e-3, rtol=8e-3)

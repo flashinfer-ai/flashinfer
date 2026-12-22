@@ -300,6 +300,8 @@ def test_blackwell_prefill_workspace_not_in_compile_cache():
 
     # White-box: no workspace tensors may live in the compile-cache value.
     cache = prefill_mod._get_compiled_cache(
+        prefill_mod._prefill_kernel_variant(*torch.cuda.get_device_capability(device)),
+        prefill_mod.gdn_device_target(device).compile_key,
         str(x1["q"].dtype),
         str(x1["initial_state"].dtype),
         HQ,
@@ -314,7 +316,9 @@ def test_blackwell_prefill_workspace_not_in_compile_cache():
         "none",
         None,
         None,
+        1,
     )
-    assert set(cache.keys()) <= {"compiled", "num_sm"}, (
+    # The kernel ran, so this lookup must hit its entry, not a fresh dict.
+    assert set(cache.keys()) == {"compiled"}, (
         f"compile cache holds mutable execution state: {set(cache.keys())}"
     )

@@ -1,4 +1,4 @@
-apache-tvm-ffi>=0.1.6,!=0.1.8,!=0.1.8.post0,<0.2
+apache-tvm-ffi>=0.1.11,<0.2
 click
 # cuda-python + nccl-extensions: runtime deps for the moe_ep EP transport
 # backends (default since the EP install became opt-out; CUDA-13 wheels only
@@ -41,14 +41,16 @@ click
 cuda-python>=12.0
 cuda-tile>=1.4.0
 einops
-nccl-extensions>=0.1.0
-nccl4py>=0.4.1
+filelock>=4.0.2
+nccl-extensions>=0.2.0; sys_platform != "win32"
+nccl4py>=0.4.1; sys_platform != "win32"
 ninja
 numpy
-nvidia-cudnn-frontend>=1.25.0
-nvidia-cutlass-dsl>=4.6.2a0
+nvidia-cudnn-frontend>=1.34.0
+nvidia-cutlass-dsl>=4.8.0
 nvidia-ml-py
 packaging>=24.2
+portalocker[win32]>=4.4.2
 requests
 tabulate
 torch

@@ -7,8 +7,9 @@ quantizes, interleaves (groups of 8), and swizzles them. Pass pre-quantized
 MXFP8 weights via ``w13``/``w2`` plus ``w13_scale``/``w2_scale`` to skip
 re-quantization.
 
-Requires sm_120/sm_121 (Blackwell-consumer); the kernel tree is
-process-exclusive with the sm_100 and sm_90 trees.
+Requires sm_120/sm_121 (Blackwell-consumer). The swap-AB sources load
+unqualified packages, so they require a separate process from other
+implementations that load different versions of those packages.
 """
 
 from __future__ import annotations
@@ -51,14 +52,14 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
     def __init__(self, config: Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig) -> None:
         super().__init__(config)
         self._kernel_config: Sm120_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig = config
-        if config.in_kernel_fc2_reduce:
+        if config.enable_in_kernel_fc2_reduce:
             # Verified 2026-08-06 on RTX PRO 6000 (sm_120): the vendored
             # drop's REDG path is broken upstream — the kernel team's own
             # mega_runner crashes with an illegal memory access under
             # --in_kernel_fc2_reduce, and the path is absent from their test
             # scripts. Re-enable after a drop that validates it (VENDOR.md).
             raise NotImplementedError(
-                "in_kernel_fc2_reduce is not functional in the current SM120 "
+                "enable_in_kernel_fc2_reduce is not functional in the current SM120 "
                 "kernel drop (upstream REDG path crashes); use the default "
                 "explicit topk reduce."
             )
@@ -135,7 +136,7 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
         )
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> Any:
-        from ......kernel_src.sm120.swapab_cutedsl_megakernel import (
+        from flashinfer.moe_ep.shims.sm120.swapab_cutedsl import (
             get_symm_buffer_for_sm120_mxfp8_mega_moe,
         )
 
@@ -165,7 +166,7 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
             kind=k.kind,
             gate_up_clamp=_resolve_gate_up_clamp(k),
             activation_clamp=k.activation_clamp,
-            in_kernel_fc2_reduce=k.in_kernel_fc2_reduce,
+            in_kernel_fc2_reduce=k.enable_in_kernel_fc2_reduce,
             token_back_mode=k.token_back_mode,
             knobs=knobs,
         )
@@ -210,7 +211,7 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
         else:
             # Backend talks only to the swapab_cutedsl_megakernel shim
             # (never src/ directly).
-            from ......kernel_src.sm120.swapab_cutedsl_megakernel import (
+            from flashinfer.moe_ep.shims.sm120.swapab_cutedsl import (
                 Mxfp8BlockSize,
                 ceil_div,
                 round_up,
@@ -248,7 +249,7 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
         *,
         output: torch.Tensor | None,
     ) -> torch.Tensor:
-        from ......kernel_src.sm120.swapab_cutedsl_megakernel import (
+        from flashinfer.moe_ep.shims.sm120.swapab_cutedsl import (
             sm120_mxfp8_mega_moe,
         )
 
@@ -299,7 +300,7 @@ class Sm120Mxfp8CutedslMegaKernelBackend(MegaKernelBackend):
             k.intermediate_size,
             k.kind,
             _resolve_gate_up_clamp(k),
-            k.in_kernel_fc2_reduce,
+            k.enable_in_kernel_fc2_reduce,
             k.token_back_mode,
             knobs_pool_key(k.knobs),
         )

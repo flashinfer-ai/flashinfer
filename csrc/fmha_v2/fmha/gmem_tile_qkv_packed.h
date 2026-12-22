@@ -1,13 +1,22 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2011-2024 NVIDIA CORPORATION & AFFILIATES. All rights
- * reserved. SPDX-License-Identifier: NVIDIA TensorRT Source Code License Agreement
+ * SPDX-FileCopyrightText: Copyright (c) 2011-2025 NVIDIA CORPORATION & AFFILIATES. All rights
+ * reserved.
  *
- * NVIDIA CORPORATION, its affiliates and licensors retain all intellectual
- * property and proprietary rights in and to this material, related
- * documentation and any modifications thereto. Any use, reproduction,
- * disclosure or distribution of this material and related documentation
- * without an express license agreement from NVIDIA CORPORATION or
- * its affiliates is strictly prohibited.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * Modified for FlashInfer integration. See the repository history.
  */
 
 #pragma once
@@ -444,8 +453,8 @@ struct Gmem_tile_q_k_v {
     // The row offset in the batched GEMM, including the sequence offset.
     int64_t row_offset =
         (int64_t)(row + cta_row_offset + seq_offset) * params_q_k_v_stride_in_bytes_;
-    // Add the head index.
-    int64_t idx = binfo.bidh;
+    // Grouped query heads share one K/V head; Q retains its own head index.
+    int64_t idx = qkv_offset == 0 ? binfo.bidh : binfo.bidh / params.h_q_per_kv;
 
     // Assemble the final pointer.
     q_k_v_ptr_ += row_offset + idx * VALID_BYTES_PER_ROW + col_in_bytes_;

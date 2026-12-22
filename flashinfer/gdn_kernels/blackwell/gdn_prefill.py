@@ -26,6 +26,7 @@ State layout: ``[N, H, V, K]``.
 """
 
 import functools
+import os
 from typing import Optional
 
 import torch
@@ -33,11 +34,12 @@ import torch
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute.runtime import from_dlpack
 
 from flashinfer.cute_dsl.utils import get_num_sm
 
+from ..device_target import arch_compile_options, gdn_device_target, target_arch
 from .gated_delta_net_chunked import GatedDeltaNetChunkedKernel
+from .gated_delta_net_chunked_sm107 import RubinGatedDeltaNetChunkedKernel
 from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from ..cute_dsl_cache_naming import make_kernel_name
 
@@ -54,16 +56,37 @@ _CUTE_DSL_MODULE = "gdn_blackwell_prefill"
 
 def _kernel_source_files() -> tuple:
     """Source files whose content invalidates the on-disk kernel cache."""
-    from . import gated_delta_net_chunked, gated_delta_net_tile_scheduler
+    from . import (
+        gated_delta_net_chunked,
+        gated_delta_net_chunked_sm107,
+        gated_delta_net_tile_scheduler,
+    )
 
     return (
         __file__,
         gated_delta_net_chunked.__file__,
+        gated_delta_net_chunked_sm107.__file__,
         gated_delta_net_tile_scheduler.__file__,
     )
 
 
+def _prefill_kernel_variant(major: int, minor: int) -> str:
+    """``"sm107"`` on Rubin unless FLASHINFER_GDN_SM107_PREFILL_KERNEL=sm100."""
+    if (major, minor) == (10, 7):
+        forced = os.environ.get("FLASHINFER_GDN_SM107_PREFILL_KERNEL", "sm107")
+        return "sm100" if forced == "sm100" else "sm107"
+    return "sm100"
+
+
+_PREFILL_KERNEL_CLASSES = {
+    "sm100": GatedDeltaNetChunkedKernel,
+    "sm107": RubinGatedDeltaNetChunkedKernel,
+}
+
+
 def _prefill_kernel_name(
+    kernel_variant: str,
+    target_key: tuple,
     io_dtype_str: str,
     state_dtype_str: str,
     HQ: int,
@@ -78,14 +101,17 @@ def _prefill_kernel_name(
     cu_checkpoints_dtype_str: str,
     initial_state_inner_strides,
     output_state_inner_strides,
-    num_sm: int,
+    state_stride_divisibility: int,
+    slot_key: tuple | None = None,
 ) -> str:
     """Specialization name within the gdn_blackwell_prefill module.
 
-    Encodes every ``_get_compiled_cache`` key component plus ``num_sm``, which
-    the compile below bakes in as ``max_active_clusters``.
+    Encodes every ``_get_compiled_cache`` key component. ``slot_key`` (see
+    :func:`_slot_key`) is appended only for slot-addressed calls.
     """
     return make_kernel_name(
+        target_arch(target_key)
+        + ("" if kernel_variant == "sm100" else f"_{kernel_variant}"),
         io_dtype_str,
         state_dtype_str,
         HQ,
@@ -100,12 +126,15 @@ def _prefill_kernel_name(
         cu_checkpoints_dtype_str,
         initial_state_inner_strides,
         output_state_inner_strides,
-        num_sm,
+        state_stride_divisibility,
+        *(() if slot_key is None else ("slot", slot_key)),
     )
 
 
 @functools.cache
 def _get_compiled_cache(
+    kernel_variant: str,
+    target_key: tuple,
     io_dtype_str: str,
     state_dtype_str: str,
     HQ: int,
@@ -120,15 +149,61 @@ def _get_compiled_cache(
     cu_checkpoints_dtype_str: str,
     initial_state_inner_strides: tuple[int, ...] | None,
     output_state_inner_strides: tuple[int, ...] | None,
+    state_stride_divisibility: int,
+    slot_key: tuple | None = None,
 ):
     """Return a mutable dict that lazily stores the compiled kernel.
 
-    Holds only the compiled callable and static metadata (``num_sm``). Mutable
-    execution state such as workspaces must not be stored here: the dict is
+    Holds only the compiled callable. Mutable execution state such as workspaces must not be stored here: the dict is
     process-global per specialization, so any buffer it holds is shared across
     streams and CUDA graphs.
     """
     return {}
+
+
+def _slot_key(
+    output_state_indices: Optional[torch.Tensor],
+    checkpoint_state_indices: Optional[torch.Tensor],
+    prefix_lens: Optional[torch.Tensor],
+    output_checkpoints: Optional[torch.Tensor],
+    state_align: tuple = (16, 16),
+) -> tuple | None:
+    """Compile key of the slot arguments; None when no slot argument is given.
+
+    Each argument is a compile-time switch, so its presence and dtype select the
+    kernel; a checkpoint pool also keys its inner strides like the state pools,
+    and the assumed byte alignments (stored, loaded) of the state tensors are
+    part of the key.
+    """
+    slot_args = (output_state_indices, checkpoint_state_indices, prefix_lens)
+    if all(t is None for t in slot_args):
+        return None
+    return (
+        "none" if output_state_indices is None else str(output_state_indices.dtype),
+        (
+            "none"
+            if checkpoint_state_indices is None
+            else str(checkpoint_state_indices.dtype)
+        ),
+        "none" if prefix_lens is None else str(prefix_lens.dtype),
+        (
+            tuple(output_checkpoints.stride()[1:])
+            if checkpoint_state_indices is not None
+            else None
+        ),
+        state_align,
+    )
+
+
+def _state_align(*states: Optional[torch.Tensor]) -> int:
+    """32 when every given state tensor starts on a 32-byte boundary, else 16.
+
+    Slot calls compile with this alignment so the state rows move in 256-bit
+    accesses (full 32-byte sectors) when the tensors allow it.
+    """
+    if all(s.data_ptr() % 32 == 0 for s in states if s is not None):
+        return 32
+    return 16
 
 
 def _cutlass_io_dtype(torch_dtype: torch.dtype):
@@ -160,6 +235,21 @@ def _cutlass_state_dtype(torch_dtype: torch.dtype):
         )
 
 
+def _state_stride_divisibility(states, max_divisibility: int) -> int:
+    """Largest power of two <= ``max_divisibility`` dividing all slot/head/V strides."""
+    divisibility = max_divisibility
+    for state in states:
+        if state is None:
+            continue
+        strides = state.stride()
+        if strides[3] != 1:
+            return 1
+        for stride in strides[:3]:
+            while divisibility > 1 and stride % divisibility:
+                divisibility //= 2
+    return divisibility
+
+
 def _mark_state_layout(s_cute, use_state_indices: bool, DK: int) -> None:
     """Mark the recurrent-state tensor layout for compilation.
 
@@ -168,21 +258,10 @@ def _mark_state_layout(s_cute, use_state_indices: bool, DK: int) -> None:
     makes the layout dynamic (stride-1 K dim auto-deduced) and attaches a
     ``divisibility=DK`` hint on the K dim for wider vectorized state copies.
 
-    Pool/indexed mode (``use_state_indices=True``): the caller passes its real
-    SSM state pool ``[N_pool, H, V, K]`` whose dim-0 (slot) stride is padded by
-    the mamba conv+ssm cache packing, i.e. ``stride[0] > H*V*K`` -> the layout is
-    NON-COMPACT. ``mark_compact_shape_dynamic`` asserts a compact layout and
-    raises ``RuntimeError: The stride_order is not consistent with the layout``.
-    ``mark_layout_dynamic()`` alone pins the single stride-1 dim (mode 3 = K) to
-    stride 1 and carries every other stride (including the padded dim-0) through
-    as a dynamic runtime value. The kernel addresses the state purely via
-    ``s.stride[...]`` (reshape at ~475-497 and ``mS_init/mS_out[..., state_row]``),
-    so a padded dim-0 stride is handled correctly. cutlass-dsl offers no way to
-    attach a divisibility hint without also requiring compactness, so this path
-    drops the ``divisibility=DK`` hint; the stride-1 K dim is retained, so the
-    128x128 state autovec copy still vectorizes (possibly a narrower vector).
-    That copy is a negligible fraction of the kernel, so correctness is kept
-    with no meaningful perf cost.
+    Pool/indexed mode (``use_state_indices=True``): the caller passes its SSM
+    state pool ``[N_pool, H, V, K]``, whose slot stride may be padded, so only
+    ``mark_layout_dynamic()`` applies. It carries no stride alignment; the
+    kernel restores it from ``state_stride_divisibility`` via ``cute.assume``.
     """
     if use_state_indices:
         s_cute.mark_layout_dynamic()
@@ -190,6 +269,162 @@ def _mark_state_layout(s_cute, use_state_indices: bool, DK: int) -> None:
         s_cute.mark_layout_dynamic().mark_compact_shape_dynamic(
             mode=3, stride_order=(0, 1, 2, 3), divisibility=DK
         )
+
+
+_HEAD_DIM = 128
+
+_CUTE_DTYPES = {
+    "torch.float32": cutlass.Float32,
+    "torch.bfloat16": cutlass.BFloat16,
+    "torch.float16": cutlass.Float16,
+    "torch.float8_e4m3fn": cutlass.Float8E4M3FN,
+    "torch.float8_e5m2": cutlass.Float8E5M2,
+    "torch.int32": cutlass.Int32,
+    "torch.int64": cutlass.Int64,
+}
+
+
+def _prefill_fake_args(key: tuple) -> tuple:
+    """Compile-time operands matching what the runtime passes for ``key``.
+
+    Token counts, batch and pool rows are dynamic; head counts and the head
+    dim are static. Packed states are compact with a ``divisibility=DK`` K
+    extent; pools (indexed rows, possibly padded) keep only a unit stride
+    static, and the kernel restores their alignment from
+    ``state_stride_divisibility``.
+    """
+    (
+        _variant,
+        _target_key,
+        io_dtype_str,
+        state_dtype_str,
+        HQ,
+        HV,
+        _is_GQA,
+        use_initial_state,
+        store_final_state,
+        enable_checkpoints,
+        use_state_indices,
+        cu_seqlens_dtype_str,
+        state_indices_dtype_str,
+        cu_checkpoints_dtype_str,
+        initial_strides,
+        output_strides,
+        _divisibility,
+        *rest,
+    ) = key
+    slot_key = rest[0] if rest else None
+    store_align, load_align = slot_key[4] if slot_key is not None else (16, 16)
+    io = _CUTE_DTYPES[io_dtype_str]
+    state = _CUTE_DTYPES[state_dtype_str]
+    D = _HEAD_DIM
+    fake = cute.runtime
+
+    def tokens(dtype, *static):
+        return fake.make_fake_compact_tensor(
+            dtype,
+            (cute.sym_int(), *static),
+            stride_order=tuple(range(len(static), -1, -1)),
+            assumed_align=16,
+        )
+
+    def vector(dtype_str):
+        if dtype_str == "none":
+            return None
+        return fake.make_fake_tensor(
+            _CUTE_DTYPES[dtype_str], (cute.sym_int(),), (1,), assumed_align=4
+        )
+
+    def state_tensor(inner_strides, align: int):
+        if inner_strides is not None:
+            # mark_layout_dynamic: only a unit stride stays static.
+            return fake.make_fake_tensor(
+                state,
+                tuple(cute.sym_int() for _ in range(4)),
+                (cute.sym_int64(),)
+                + tuple(1 if s == 1 else cute.sym_int64() for s in inner_strides),
+                assumed_align=align,
+            )
+        return fake.make_fake_compact_tensor(
+            state,
+            (
+                cute.sym_int(),
+                cute.sym_int(),
+                cute.sym_int(),
+                cute.sym_int(divisibility=D),
+            ),
+            stride_order=(3, 2, 1, 0),
+            assumed_align=align,
+        )
+
+    HK, HO = min(HQ, HV), max(HQ, HV)
+    checkpoint_pool = slot_key[3] if slot_key is not None else None
+    return (
+        tokens(io, HQ, D),
+        tokens(io, HK, D),
+        tokens(io, HV, D),
+        tokens(cutlass.Float32, HO),
+        tokens(cutlass.Float32, HO),
+        tokens(io, HO, D),
+        vector(cu_seqlens_dtype_str),
+        state_tensor(initial_strides, load_align) if use_initial_state else None,
+        state_tensor(output_strides, store_align) if store_final_state else None,
+        vector(state_indices_dtype_str) if use_state_indices else None,
+        state_tensor(checkpoint_pool, store_align) if enable_checkpoints else None,
+        vector(cu_checkpoints_dtype_str) if enable_checkpoints else None,
+        vector(slot_key[0]) if slot_key is not None else None,
+        vector(slot_key[1]) if slot_key is not None else None,
+        vector(slot_key[2]) if slot_key is not None else None,
+        0,  # checkpoint_every_n_tokens
+        1.0,  # scale
+        1,  # max_active_clusters
+        fake.make_fake_tensor(cutlass.Int8, (cute.sym_int(),), (1,), assumed_align=16),
+        cuda.CUstream(0),
+    )
+
+
+def _make_prefill_kernel(key: tuple):
+    variant, _, io_dtype_str, state_dtype_str, _, _, is_GQA = key[:7]
+    use_initial_state, store_final_state, enable_checkpoints = key[7:10]
+    slot_key = key[17] if len(key) > 17 else None
+    io = _CUTE_DTYPES[io_dtype_str]
+    return _PREFILL_KERNEL_CLASSES[variant](
+        io_dtype=io,
+        # The kernel requires the triangular-inverse dtype to match io_dtype
+        # (asserted in its __init__); pass io_dtype so bf16 uses the same
+        # validated path as fp16 instead of the default Float16.
+        inverse_dtype=io,
+        acc_dtype=cutlass.Float32,
+        state_dtype=_CUTE_DTYPES[state_dtype_str],
+        mma_tiler_qk=(64, 64, 128),
+        mma_tiler_qs=(128, 64, 128),
+        mma_tiler_qkv=(128, 64, 64),
+        mma_tiler_kv=(128, 128, 64),
+        is_GQA=is_GQA,
+        use_initial_state=use_initial_state,
+        store_final_state=store_final_state,
+        enable_checkpoints=enable_checkpoints,
+        is_persistent=True,
+        state_stride_divisibility=key[16],
+        use_output_state_indices=slot_key is not None and slot_key[0] != "none",
+        use_checkpoint_state_indices=slot_key is not None and slot_key[1] != "none",
+        use_prefix_lens=slot_key is not None and slot_key[2] != "none",
+    )
+
+
+def _prefill_spec_args(key: tuple):
+    """Kernel name and GPU-free compile closure for ``key``, shared with the
+    jit-cache export (``gdn_prefill_aot.py``)."""
+
+    def compile_fn():
+        options = arch_compile_options(
+            target_arch(key[1]), cute.EnableTVMFFI(True), cute.OptLevel(3)
+        )
+        return cute.compile[options](
+            _make_prefill_kernel(key), *_prefill_fake_args(key)
+        )
+
+    return _prefill_kernel_name(*key), compile_fn
 
 
 # ---------------------------------------------------------------------------
@@ -212,10 +447,14 @@ def chunk_gated_delta_rule_sm100(
     cu_checkpoints: Optional[torch.Tensor] = None,
     output_checkpoints: Optional[torch.Tensor] = None,
     state_indices: Optional[torch.Tensor] = None,
+    output_state_indices: Optional[torch.Tensor] = None,
+    checkpoint_state_indices: Optional[torch.Tensor] = None,
+    prefix_lens: Optional[torch.Tensor] = None,
 ) -> None:
     """Execute the Blackwell chunked GDN prefill kernel.
 
-    All tensors must be contiguous and on the same CUDA device.
+    All tensors are on the same CUDA device and contiguous, except the indexed
+    state and checkpoint pools, whose row stride may be padded.
 
     Args:
         q: ``(total_tokens, HQ, DK)`` float16/bfloat16
@@ -229,8 +468,22 @@ def chunk_gated_delta_rule_sm100(
         output_state: ``(num_seqs, HO, DK, DK)`` float32/bfloat16/float16/fp8, or None
         scale: attention scale factor (must not be 0)
         checkpoint_every_n_tokens: store intermediate state every N tokens (0 = disabled)
-        cu_checkpoints: ``(num_seqs + 1,)`` int32, cumulative checkpoint counts
-        output_checkpoints: ``(total_checkpoints, HO, DK, DK)`` float32/bfloat16/float16/fp8, or None
+        cu_checkpoints: ``(num_seqs + 1,)`` int32/int64 cumulative checkpoint counts;
+            with ``checkpoint_state_indices`` only entry ``b`` is read, so
+            ``(num_seqs,)`` first entries are accepted
+        output_checkpoints: ``(total_checkpoints, HO, DK, DK)`` float32/bfloat16/float16/fp8,
+            or, with ``checkpoint_state_indices``, a ``[C, HO, DK, DK]`` pool; or None
+        state_indices: ``(num_seqs,)`` int32/int64 rows of the initial/output state pools
+        output_state_indices: ``(num_seqs,)`` int32/int64 final-state rows of ``output_state``
+        checkpoint_state_indices: int32/int64 ``output_checkpoints`` pool row of each
+            checkpoint entry (``cu_checkpoints[b] + j``)
+        prefix_lens: ``(num_seqs,)`` int32/int64 tokens processed before this call
+
+    With any of the last three (slot mode), a negative read row starts from the
+    zero state, and a negative final-state or checkpoint row skips that store.
+    ``prefix_lens`` places checkpoints at absolute positions; a sequence whose
+    prefix is not a multiple of 64 is chunked from its aligned absolute position
+    with leading identity rows (gate 1, beta 0), so checkpoints land on chunk ends.
     """
     HQ = q.size(1)
     HV = v.size(1)
@@ -239,24 +492,70 @@ def chunk_gated_delta_rule_sm100(
     use_initial_state = initial_state is not None
     store_final_state = output_state is not None
     enable_checkpoints = checkpoint_every_n_tokens > 0
-    io_dtype = _cutlass_io_dtype(q.dtype)
+    _cutlass_io_dtype(q.dtype)  # rejects unsupported dtypes
 
-    # Auto-detect state dtype from initial_state, default to float32
+    # State dtype: from initial_state, else output_state, else the checkpoint
+    # buffer of a checkpoint-only call; float32 by default.
     if initial_state is not None:
         state_torch_dtype = initial_state.dtype
     elif output_state is not None:
         state_torch_dtype = output_state.dtype
+    elif enable_checkpoints and output_checkpoints is not None:
+        state_torch_dtype = output_checkpoints.dtype
     else:
         state_torch_dtype = torch.float32
-    state_dtype = _cutlass_state_dtype(state_torch_dtype)
+    _cutlass_state_dtype(state_torch_dtype)  # rejects unsupported dtypes
 
     _initial_state = initial_state if use_initial_state else None
     B = cu_seqlens.size(0) - 1
     _output_state = output_state if store_final_state else None
     use_state_indices = state_indices is not None
     _state_indices = state_indices if use_state_indices else None
+    use_checkpoint_state_indices = checkpoint_state_indices is not None
+    slot_call = not (
+        output_state_indices is None
+        and checkpoint_state_indices is None
+        and prefix_lens is None
+    )
+    target = gdn_device_target(q.device)
+    kernel_variant = _prefill_kernel_variant(target.major, target.minor)
+    # Slot calls store final states and checkpoints with 256-bit accesses when
+    # those tensors are 32-byte aligned; the initial state is loaded that way
+    # too except on SM107, where the wider load measured slower.
+    store_align = (
+        _state_align(
+            output_state if store_final_state else None,
+            output_checkpoints if enable_checkpoints else None,
+        )
+        if slot_call
+        else 16
+    )
+    load_align = (
+        _state_align(initial_state) if slot_call and kernel_variant != "sm107" else 16
+    )
+    state_align = (store_align, load_align)
+    slot_key = _slot_key(
+        output_state_indices,
+        checkpoint_state_indices,
+        prefix_lens,
+        output_checkpoints,
+        state_align,
+    )
+    # Pools (indexed rows, possibly padded) restore their stride alignment from
+    # this divisibility; a checkpoint pool joins the state pools.
+    pools: tuple[Optional[torch.Tensor], ...]
+    if use_checkpoint_state_indices:
+        pools = (_initial_state, _output_state, output_checkpoints)
+    elif use_state_indices:
+        pools = (_initial_state, _output_state)
+    else:
+        pools = ()
+    state_stride_divisibility = _state_stride_divisibility(pools, DK) if pools else 1
 
-    cache_key = (
+    num_sm = get_num_sm(q.device)
+    cache_key: tuple = (
+        kernel_variant,
+        target.compile_key,
         str(q.dtype),
         str(state_torch_dtype),
         HQ,
@@ -279,132 +578,22 @@ def chunk_gated_delta_rule_sm100(
             if use_state_indices and output_state is not None
             else None
         ),
+        state_stride_divisibility,
     )
+    if slot_key is not None:
+        cache_key += (slot_key,)
     cache = _get_compiled_cache(*cache_key)
 
     if "compiled" not in cache:
-        # --- First call: compile the kernel ---
-        num_sm = get_num_sm(q.device)
-        max_active_clusters = num_sm
-
-        gdn = GatedDeltaNetChunkedKernel(
-            io_dtype=io_dtype,
-            # The kernel requires the triangular-inverse dtype to match io_dtype
-            # (asserted in its __init__); pass io_dtype so bf16 uses the same
-            # validated path as fp16 instead of the default Float16.
-            inverse_dtype=io_dtype,
-            acc_dtype=cutlass.Float32,
-            state_dtype=state_dtype,
-            mma_tiler_qk=(64, 64, 128),
-            mma_tiler_qs=(128, 64, 128),
-            mma_tiler_qkv=(128, 64, 64),
-            mma_tiler_kv=(128, 128, 64),
-            max_active_clusters=max_active_clusters,
-            num_sm=num_sm,
-            is_GQA=is_GQA,
-            use_initial_state=use_initial_state,
-            store_final_state=store_final_state,
-            enable_checkpoints=enable_checkpoints,
-            is_persistent=True,
+        if DK != _HEAD_DIM:
+            raise ValueError(f"Blackwell GDN prefill requires head_size=128, got {DK}")
+        name, compile_fn = _prefill_spec_args(cache_key)
+        cache["compiled"] = build_and_load_cute_dsl_kernel(
+            _CUTE_DSL_MODULE, name, compile_fn, extra_key_files=_kernel_source_files()
         )
-
-        # Convert PyTorch tensors to CuTe tensors for compilation.
-        # Token dimension (dim 0) must be dynamic to handle varying seq lengths.
-        # Head and head_dim dimensions stay static (part of cache key).
-        q_cute = from_dlpack(q, assumed_align=16)
-        q_cute.mark_compact_shape_dynamic(
-            mode=0, stride_order=(0, 1, 2), divisibility=1
-        )
-        k_cute = from_dlpack(k, assumed_align=16)
-        k_cute.mark_compact_shape_dynamic(
-            mode=0, stride_order=(0, 1, 2), divisibility=1
-        )
-        v_cute = from_dlpack(v, assumed_align=16)
-        v_cute.mark_compact_shape_dynamic(
-            mode=0, stride_order=(0, 1, 2), divisibility=1
-        )
-        gate_cute = from_dlpack(gate, assumed_align=16)
-        gate_cute.mark_compact_shape_dynamic(
-            mode=0, stride_order=(0, 1), divisibility=1
-        )
-        beta_cute = from_dlpack(beta, assumed_align=16)
-        beta_cute.mark_compact_shape_dynamic(
-            mode=0, stride_order=(0, 1), divisibility=1
-        )
-        o_cute = from_dlpack(output, assumed_align=16)
-        o_cute.mark_compact_shape_dynamic(
-            mode=0, stride_order=(0, 1, 2), divisibility=1
-        )
-        cu_seqlens_cute = from_dlpack(cu_seqlens, assumed_align=4).mark_layout_dynamic()
-
-        s_in_cute = None
-        if use_initial_state:
-            s_in_cute = from_dlpack(_initial_state, assumed_align=16)
-            _mark_state_layout(s_in_cute, use_state_indices, DK)
-
-        s_out_cute = None
-        if store_final_state:
-            s_out_cute = from_dlpack(_output_state, assumed_align=16)
-            _mark_state_layout(s_out_cute, use_state_indices, DK)
-
-        s_indices_cute = None
-        if use_state_indices:
-            s_indices_cute = from_dlpack(
-                _state_indices, assumed_align=4
-            ).mark_layout_dynamic()
-
-        s_checkpoints_cute = None
-        cu_checkpoints_cute = None
-        if enable_checkpoints:
-            s_checkpoints_cute = from_dlpack(output_checkpoints, assumed_align=16)
-            s_checkpoints_cute.mark_layout_dynamic().mark_compact_shape_dynamic(
-                mode=3, stride_order=(0, 1, 2, 3), divisibility=DK
-            )
-            cu_checkpoints_cute = from_dlpack(
-                cu_checkpoints, assumed_align=4
-            ).mark_layout_dynamic()
-
-        workspace_size = GatedDeltaNetChunkedKernel.get_workspace_size(
-            num_sm, B, HQ, HV, True
-        )
-        workspace = torch.empty(workspace_size, dtype=torch.int8, device=q.device)
-        workspace_cute = from_dlpack(workspace, assumed_align=16)
-
-        stream = cuda.CUstream(torch.cuda.current_stream(device=q.device).cuda_stream)
-
-        compiled = build_and_load_cute_dsl_kernel(
-            _CUTE_DSL_MODULE,
-            _prefill_kernel_name(*cache_key, num_sm),
-            lambda: cute.compile(
-                gdn,
-                q_cute,
-                k_cute,
-                v_cute,
-                gate_cute,
-                beta_cute,
-                o_cute,
-                cu_seqlens_cute,
-                s_in_cute,
-                s_out_cute,
-                s_indices_cute,
-                s_checkpoints_cute,
-                cu_checkpoints_cute,
-                checkpoint_every_n_tokens,
-                scale,
-                workspace_cute,
-                stream,
-                options="--enable-tvm-ffi --opt-level 3",
-            ),
-            extra_key_files=_kernel_source_files(),
-        )
-
-        cache["compiled"] = compiled
-        cache["num_sm"] = num_sm
 
     # --- Execute ---
     compiled = cache["compiled"]
-    num_sm = cache["num_sm"]
-
     workspace_size = GatedDeltaNetChunkedKernel.get_workspace_size(
         num_sm, B, HQ, HV, True
     )
@@ -428,8 +617,12 @@ def chunk_gated_delta_rule_sm100(
         _state_indices,
         output_checkpoints,
         cu_checkpoints,
+        output_state_indices,
+        checkpoint_state_indices,
+        prefix_lens,
         checkpoint_every_n_tokens,
         scale,
+        num_sm,
         workspace,
         stream,
     )

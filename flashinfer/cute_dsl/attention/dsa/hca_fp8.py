@@ -54,6 +54,11 @@ from .hca_helpers import (
 )
 from .gather4_utils import make_gather4_2sm_tma_atom
 
+# An older DSL has no sm_107; fall back to the sm_103 bounds so it behaves exactly
+# as before.
+_ARCH_SM107 = getattr(Arch, "sm_107", Arch.sm_103f)
+_ARCH_SM107F = getattr(Arch, "sm_107f", Arch.sm_103f)
+
 """
 A Heavily Compressed Attention (HCA) kernel using FP8 input and FP8 or BF16
 output for the NVIDIA Blackwell SM100 architecture using CuTe DSL.
@@ -170,7 +175,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         :type is_var_split_kv: bool
         :param is_causal: Whether to apply HCA sparse causal masking
         :type is_causal: bool
-        :param seq_len_q: Sequence length of Q, used for causal visibility
+        :param seq_len_q: Unused; the kernel reads the query length at run time
         :type seq_len_q: int
         :param hca_compress_ratio: Number of raw KV tokens represented by one compressed HCA slot
         :type hca_compress_ratio: int
@@ -315,7 +320,10 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         self.load_k_stage = 3
         self.load_v_stage = 2
         self.mma_s_stage = 2
+        # The compute groups' exit drain (one producer_acquire per group) covers the
+        # last two P releases only with exactly two stages.
         self.p_mma_stage = 2
+        assert self.p_mma_stage == 2
         self.p_cor_stage = 2
         self.mma_o_stage = 2
 
@@ -832,6 +840,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
             block_split_kvs,
             sparse_mla_topk_lens,
             window_valid_lens,
+            q_latent.shape[2],
             softmax_scale_log2,
             output_scale,
             attn_sink_unscaled,
@@ -932,6 +941,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         block_split_kvs: cute.Tensor,
         sparse_mla_topk_lens: cute.Tensor,
         window_valid_lens: cute.Tensor,
+        seq_len_q: cutlass.Int32,
         softmax_scale_log2: cutlass.Float32,
         output_scale: cutlass.Float32,
         attn_sink_unscaled: cute.Tensor,
@@ -1161,6 +1171,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                     # Construct fixed common/tma_qk/tma_pv params for load_tma
                     tma_common_params = SimpleNamespace(
                         blk_coord=blk_coord,
+                        seq_len_q=seq_len_q,
                         load_q_pipeline=load_q_pipeline,
                         load_k_pipeline=load_k_pipeline,
                         mPT_cmp=mPT_cmp,
@@ -1210,6 +1221,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                     # Construct fixed common/tma_qk/tma_pv params for load_tma
                     tma_common_params = SimpleNamespace(
                         blk_coord=blk_coord,
+                        seq_len_q=seq_len_q,
                         load_v_pipeline=load_v_pipeline,
                         mPT_cmp=mPT_cmp,
                     )
@@ -1398,10 +1410,10 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                             cache_seqs[blk_coord[2]], self.mma_qk_tiler[1]
                         ),
                         K_valid=self.get_effective_hca_k(
-                            sparse_mla_topk_lens, blk_coord
+                            sparse_mla_topk_lens, blk_coord, seq_len_q
                         ),
                         window_valid_len=self.get_window_valid_len(
-                            window_valid_lens, blk_coord
+                            window_valid_lens, blk_coord, seq_len_q
                         ),
                         L=mCL_cmp.shape[1],
                         tmem_ptr=tmem_ptr,
@@ -1430,6 +1442,12 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                     )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
+            # The MMA warp releases P with an async tcgen05.commit multicast to both CTAs of the pair, so
+            # wait for the last releases before the warps exit. Both groups walk the shared P fill
+            # sequence (each skips the other's fills) and finish one fill apart: with
+            # p_mma_stage == 2 this group's acquire waits for one of the last two releases and g1's
+            # acquire for the other. A full producer_tail would wait for a fill that never comes.
+            p_mma_pipeline.producer_acquire(p_mma_producer_state)
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  Compute warp - second group (g1, warps 12-15, odd k-tiles).
@@ -1486,6 +1504,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                         # gather4 tensor tree crosses the other copy segment.
                         swa_load_qk_common_params = SimpleNamespace(
                             blk_coord=blk_coord,
+                            seq_len_q=seq_len_q,
                             load_k_pipeline=load_k_pipeline,
                             mWindowIndices=mWindowIndices,
                             swa_load_warp_idx=(warp_idx - self.swa_load_warp_ids[0]),
@@ -1504,6 +1523,7 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
 
                         swa_load_pv_common_params = SimpleNamespace(
                             blk_coord=blk_coord,
+                            seq_len_q=seq_len_q,
                             load_v_pipeline=load_v_pipeline,
                             mWindowIndices=mWindowIndices,
                             swa_load_warp_idx=(warp_idx - self.swa_load_warp_ids[0]),
@@ -1532,10 +1552,10 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                             cache_seqs[blk_coord[2]], self.mma_qk_tiler[1]
                         ),
                         K_valid=self.get_effective_hca_k(
-                            sparse_mla_topk_lens, blk_coord
+                            sparse_mla_topk_lens, blk_coord, seq_len_q
                         ),
                         window_valid_len=self.get_window_valid_len(
-                            window_valid_lens, blk_coord
+                            window_valid_lens, blk_coord, seq_len_q
                         ),
                         L=mCL_cmp.shape[1],
                         tmem_ptr=tmem_ptr,
@@ -1564,6 +1584,8 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                     )
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
+            # See the g0 exit above: g1's single acquire covers the other of the last two P releases.
+            p_mma_pipeline.producer_acquire(p_mma_producer_state)
 
         # ///////////////////////////////////////////////////////////////////////////////
         #  Correction warp
@@ -1761,9 +1783,6 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         max_splits = ceil_div(K, mma_qk_tiler_mn[1])
         blocks_per_batch = max(1, max_active_blocks // B // (S * 2))
         split_heur = min(max_splits, blocks_per_batch)
-        # {$nv-internal-release begin}
-        # TODO: figure out the error of make_tile with dynamic int_tuple
-        # {$nv-internal-release end}
         k_waves = ceil_div(max_splits, split_heur)
         split_wave_aware = ceil_div(max_splits, k_waves)
         max_split_kv = 32
@@ -1774,22 +1793,26 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         self,
         sparse_mla_topk_lens: cute.Tensor,
         blk_coord: cute.Coord,
+        seq_len_q: cutlass.Int32,
     ) -> cutlass.Int32:
-        return sparse_mla_topk_lens[self.get_page_table_row(blk_coord)]
+        return sparse_mla_topk_lens[self.get_page_table_row(blk_coord, seq_len_q)]
 
     @cute.jit
     def get_window_valid_len(
         self,
         window_valid_lens: cute.Tensor,
         blk_coord: cute.Coord,
+        seq_len_q: cutlass.Int32,
     ) -> cutlass.Int32:
-        return window_valid_lens[self.get_page_table_row(blk_coord)]
+        return window_valid_lens[self.get_page_table_row(blk_coord, seq_len_q)]
 
     @cute.jit
-    def get_page_table_row(self, blk_coord: cute.Coord) -> cutlass.Int32:
+    def get_page_table_row(
+        self, blk_coord: cute.Coord, seq_len_q: cutlass.Int32
+    ) -> cutlass.Int32:
         row = blk_coord[2]
         if cutlass.const_expr(self.is_causal):
-            row = blk_coord[2] * self.seq_len_q + blk_coord[1]
+            row = blk_coord[2] * seq_len_q + blk_coord[1]
         return row
 
     @cute.jit
@@ -1818,9 +1841,6 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
             split_kv = block_split_kvs[blk_coord[2]]
 
         k_tile_total = cute.ceil_div(K, self.mma_qk_tiler[1])
-        # {$nv-internal-release begin}
-        # TODO: figure out the error of make_tile with dynamic int_tuple
-        # {$nv-internal-release end}
         k_tile_per_cta = cute.ceil_div(k_tile_total, split_kv)
         k_index = blk_coord[3] * k_tile_per_cta
         k_tile_count = max(0, min(k_tile_total, k_index + k_tile_per_cta) - k_index)
@@ -1888,7 +1908,8 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         cluster_n_qk = qk_params.tiled_mma_qk.thr_id.shape
         cta_in_cluster_qk = common_params.blk_coord[0] % cluster_n_qk
         window_k_tile_idx = (
-            self.get_page_table_row(common_params.blk_coord) * cluster_n_qk
+            self.get_page_table_row(common_params.blk_coord, common_params.seq_len_q)
+            * cluster_n_qk
             + cta_in_cluster_qk
         )
         k_iter_offset = common_params.swa_load_warp_idx * self.swa_k_iters_per_warp
@@ -1938,7 +1959,9 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         )
         cluster_m_pv = v_params.tiled_mma_pv.thr_id.shape
         cta_in_cluster_pv = common_params.blk_coord[0] % cluster_m_pv
-        window_row = self.get_page_table_row(common_params.blk_coord)
+        window_row = self.get_page_table_row(
+            common_params.blk_coord, common_params.seq_len_q
+        )
         v_iter_offset = common_params.swa_load_warp_idx * self.swa_v_iters_per_warp
         for local_iter in cutlass.range_constexpr(self.swa_v_iters_per_warp):
             v_iter = v_iter_offset + local_iter
@@ -1984,7 +2007,9 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         :return: The load q producer state and load k producer state
         :rtype: tuple[pipeline.PipelineState, pipeline.PipelineState]
         """
-        page_table_row = self.get_page_table_row(common_params.blk_coord)
+        page_table_row = self.get_page_table_row(
+            common_params.blk_coord, common_params.seq_len_q
+        )
         mPT_cmp_b = common_params.mPT_cmp[None, page_table_row]
 
         # Flatten divide and partition global tensors for QK TMA load
@@ -2049,9 +2074,6 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
 
         k_tile_count_init = k_tile_count
         while k_tile_count > 0:
-            # {$nv-internal-release begin}
-            # TODO: figure out how to support SingleNamespace/struct in ast
-            # {$nv-internal-release end}
             load_q_producer_state, load_k_producer_state = self.load_tma_qk_one_k_tile(
                 common_params,
                 qk_params,
@@ -2091,7 +2113,9 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         :return: The load v producer state
         :rtype: pipeline.PipelineState
         """
-        page_table_row = self.get_page_table_row(common_params.blk_coord)
+        page_table_row = self.get_page_table_row(
+            common_params.blk_coord, common_params.seq_len_q
+        )
         mPT_cmp_b = common_params.mPT_cmp[None, page_table_row]
 
         cta_n = self.mma_pv_tiler[1] // v_params.tiled_mma_pv.thr_id.shape
@@ -2122,9 +2146,6 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
         v_params.tVCsVC_cmp = tVCsVC_cmp
 
         while k_tile_count > 0:
-            # {$nv-internal-release begin}
-            # TODO: figure out how to support SingleNamespace/struct in ast
-            # {$nv-internal-release end}
             load_v_producer_state = self.load_tma_v_one_k_tile(
                 common_params,
                 v_params,
@@ -3055,6 +3076,8 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
 
         row_max_new = row_max
         arch = BaseDSL._get_dsl().get_arch_enum()
+        # SM100, SM103 and SM107. Any other arch must fail here, because with no
+        # matching arm the accumulator fragment is never written.
         if cutlass.const_expr(arch >= Arch.sm_100 and arch <= Arch.sm_100f):
             cute.copy(tmem_tiled_copy, tTR_tAcc, tTR_rAcc)
             for i in cutlass.range_constexpr(cute.size(tTR_rAcc)):
@@ -3063,7 +3086,10 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                     is_valid = cute.elem_less(sparse_k_idx, tile_valid_len)
                     tTR_rAcc[i] = tTR_rAcc[i] if is_valid else -self.acc_dtype.inf
             row_max_new = tTR_rAcc.load().reduce(cute.ReductionOp.MAX, row_max_new, 0)
-        elif cutlass.const_expr(arch >= Arch.sm_103 and arch <= Arch.sm_103f):
+        elif cutlass.const_expr(
+            (arch >= Arch.sm_103 and arch <= Arch.sm_103f)
+            or (arch >= _ARCH_SM107 and arch <= _ARCH_SM107F)
+        ):
             tmem_load_red_atom = cute.make_copy_atom(
                 tcgen05.copy.LdRed32x32bOp(
                     tcgen05.copy.Repetition(64), redOp=tcgen05.TmemLoadRedOp.MAX
@@ -3091,6 +3117,10 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
                 )
             else:
                 row_max_new = cute.arch.fmax(row_max_new, tTR_rMax[0])
+        else:
+            raise NotImplementedError(
+                f"HCA softmax supports sm_100, sm_103 and sm_107 only, got {arch}"
+            )
 
         cute.arch.fence_view_async_tmem_load()
         softmax_params.mma_s_pipeline.consumer_release(mma_s_consumer_state)
@@ -3280,9 +3310,6 @@ class BlackwellHeavilyCompressedAttentionForwardFP8:
             tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(32)), self.acc_dtype
         )
         tmem_load_tiled_copy = tcgen05.make_tmem_copy(tmem_load_atom, tAcc)
-        # {$nv-internal-release begin}
-        # TODO: supports size() on tiled copy.
-        # {$nv-internal-release end}
         tmem_load_thr_copy = tmem_load_tiled_copy.get_slice(
             common_params.tidx % (self.num_compute_warps * self.threads_per_warp)
         )

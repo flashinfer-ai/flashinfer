@@ -16,7 +16,9 @@ from __future__ import annotations
 import pytest
 
 
-def _make_fleet(fake_nccl_ep, *, algorithm=None, world=4, max_tokens=128, hidden=2048):
+def _make_fleet(
+    fake_nccl_ep, *, algorithm=None, world=4, max_tokens=128, hidden=2048, knobs=()
+):
     from flashinfer.moe_ep.config import BootstrapConfig, EpAlgorithm, FleetParams
     from flashinfer.moe_ep.backends.split.comm.nccl_ep.fleet import NcclEpFleet
 
@@ -27,7 +29,7 @@ def _make_fleet(fake_nccl_ep, *, algorithm=None, world=4, max_tokens=128, hidden
         dtype_bytes=2,
         algorithm=algorithm if algorithm is not None else EpAlgorithm.LOW_LATENCY,
     )
-    return NcclEpFleet(BootstrapConfig(world_size=world, rank=0), params)
+    return NcclEpFleet(BootstrapConfig(world_size=world, rank=0), params, knobs)
 
 
 def _make_handle(fleet, *, num_tokens=16, top_k=2, with_weights=True, extra_knobs=()):
@@ -51,6 +53,140 @@ def _dispatch(handle, x):
     from flashinfer.moe_ep.config import DispatchInputParams
 
     return handle.dispatch(DispatchInputParams(x=[x]))
+
+
+def test_eager_ht_receive_capacity_and_empty_rows(fake_nccl_ep, bypass_build_checks):
+    import torch
+
+    from flashinfer.moe_ep import EpAlgorithm, FleetAlgoKnobNcclEpConfig
+
+    fake_nccl_ep.get_lib_version = lambda: "0.3.0"
+    fleet = _make_fleet(
+        fake_nccl_ep,
+        algorithm=EpAlgorithm.HIGH_THROUGHPUT,
+        knobs=[FleetAlgoKnobNcclEpConfig(eager_recv=True)],
+    )
+    assert fleet.group.config.max_recv_tokens_per_rank == 0
+    handle = _make_handle(fleet)
+    x = torch.zeros(16, 2048, dtype=torch.bfloat16)
+    for count in (7, 0, 19):
+        handle._recv_total_target.fill_(count)
+        dispatched = _dispatch(handle, x)
+        assert dispatched.num_tokens == count
+        assert dispatched.expert_tensors.shape == (1, max(1, count), 2048)
+        assert dispatched.recv_topk_idx.shape == (max(1, count), 2)
+        if count == 0:
+            assert dispatched.recv_topk_idx.eq(-1).all()
+            assert dispatched.recv_topk_weights.eq(0).all()
+            assert dispatched.expert_tensors.eq(0).all()
+    assert handle._wrap(x) is not handle._wrap(x)
+
+
+def test_eager_ht_capture_fails_before_provider_calls(
+    fake_nccl_ep, bypass_build_checks, monkeypatch
+):
+    import torch
+
+    from flashinfer.moe_ep import EpAlgorithm, FleetAlgoKnobNcclEpConfig, HandleParams
+
+    fake_nccl_ep.get_lib_version = lambda: "0.3.0"
+    fleet = _make_fleet(
+        fake_nccl_ep,
+        algorithm=EpAlgorithm.HIGH_THROUGHPUT,
+        knobs=[FleetAlgoKnobNcclEpConfig(eager_recv=True)],
+    )
+    handle = _make_handle(fleet)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    params = HandleParams(topk_ids=torch.zeros(16, 2, dtype=torch.int64))
+    native_handles = list(fake_nccl_ep._log["handles"])
+    for operation in (
+        lambda: fleet.create_handle(params),
+        lambda: handle.update(params),
+        lambda: _dispatch(handle, torch.zeros(16, 2048, dtype=torch.bfloat16)),
+    ):
+        with pytest.raises(ValueError, match="capture"):
+            operation()
+    assert handle._handle.calls == []
+    assert fake_nccl_ep._log["handles"] == native_handles
+
+
+@pytest.mark.parametrize("forward", [False, True])
+def test_empty_ht_rows_use_the_operation_stream(
+    fake_nccl_ep, bypass_build_checks, monkeypatch, forward
+):
+    from types import SimpleNamespace
+
+    import torch
+
+    from flashinfer.moe_ep import (
+        DispatchInputParams,
+        EpAlgorithm,
+        FleetAlgoKnobNcclEpConfig,
+        HandleAlgoKnobUserStream,
+    )
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA streams")
+    fake_nccl_ep.get_lib_version = lambda: "0.3.0"
+    fake_nccl_ep.DispatchQuantizationRecipe = SimpleNamespace(FWD=1)
+    operation, caller = torch.cuda.Stream(), torch.cuda.Stream()
+    fleet = _make_fleet(
+        fake_nccl_ep,
+        algorithm=EpAlgorithm.HIGH_THROUGHPUT,
+        knobs=[
+            FleetAlgoKnobNcclEpConfig(
+                eager_recv=True, dispatch_quantization="forward" if forward else "none"
+            )
+        ],
+    )
+    handle = _make_handle(
+        fleet, extra_knobs=[HandleAlgoKnobUserStream(operation.cuda_stream)]
+    )
+    handle._recv_total_target.zero_()
+    values = torch.ones(16, 2048, device="cuda", dtype=torch.bfloat16)
+    payload = (
+        [values.to(torch.float8_e4m3fn), torch.empty(16, 16, device="cuda")]
+        if forward
+        else [values]
+    )
+    streams, allocations = [], []
+    original_empty = torch.empty
+    original_zero, original_fill = torch.Tensor.zero_, torch.Tensor.fill_
+
+    def empty(*args, **kwargs):
+        tensor = original_empty(*args, **kwargs)
+        if tensor.is_cuda:
+            allocations.append(torch.cuda.current_stream().cuda_stream)
+        return tensor
+
+    def zero(tensor, *args, **kwargs):
+        if tensor.is_cuda:
+            streams.append(torch.cuda.current_stream().cuda_stream)
+        return original_zero(tensor, *args, **kwargs)
+
+    def fill(tensor, *args, **kwargs):
+        if tensor.is_cuda:
+            streams.append(torch.cuda.current_stream().cuda_stream)
+        return original_fill(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "zero_", zero)
+    monkeypatch.setattr(torch.Tensor, "fill_", fill)
+    monkeypatch.setattr(torch, "empty", empty)
+    try:
+        with torch.cuda.stream(caller):
+            handle.dispatch(DispatchInputParams(x=payload))
+            assert torch.cuda.current_stream() == caller
+        torch.cuda.synchronize()
+        assert streams == [operation.cuda_stream] * (4 if forward else 3)
+        assert allocations == [operation.cuda_stream] * (4 if forward else 3)
+        assert handle._dispatch_output_t.eq(0).all()
+        assert handle._dispatch_out_w.eq(0).all()
+        assert handle._dispatch_out_idx.eq(-1).all()
+        if forward:
+            assert handle._dispatch_scale_t.eq(0).all()
+    finally:
+        handle.destroy()
+        fleet.destroy()
 
 
 # -------------------------------------------------------------------- _wrap
@@ -94,7 +230,7 @@ def test_wrap_never_caches_large_tensors(fake_nccl_ep, bypass_build_checks):
     assert key not in handle._hot
 
 
-def test_wrap_bounds_cache_size_by_clearing(fake_nccl_ep, bypass_build_checks):
+def test_wrap_bounds_cache_size_by_evicting_wrappers(fake_nccl_ep, bypass_build_checks):
     import torch
 
     handle = _make_handle(_make_fleet(fake_nccl_ep))
@@ -105,6 +241,41 @@ def test_wrap_bounds_cache_size_by_clearing(fake_nccl_ep, bypass_build_checks):
     # The bound is enforced by clearing, so the cache never grows unbounded
     # (a small overshoot past MAX_ENTRIES before the clear triggers is fine).
     assert len(handle._hot) <= handle._WRAP_MEMO_MAX_ENTRIES + 2
+
+
+@pytest.mark.parametrize("algo_name", ["LOW_LATENCY", "HIGH_THROUGHPUT"])
+def test_wrap_eviction_preserves_transport_buffers_and_configs(
+    fake_nccl_ep, bypass_build_checks, algo_name
+):
+    """Memo churn must not replace allocations an existing graph references."""
+    import weakref
+
+    import torch
+
+    from flashinfer.moe_ep.config import CombineInputParams, EpAlgorithm
+
+    fleet = _make_fleet(fake_nccl_ep, algorithm=EpAlgorithm[algo_name])
+    handle = _make_handle(fleet)
+    x = torch.zeros(16, 2048, dtype=torch.bfloat16)
+    first = _dispatch(handle, x)
+    handle.combine(CombineInputParams(x=[first.expert_tensors]))
+    dispatch_outputs = handle._dispatch_outputs
+    named_entries = {
+        key: value
+        for key, value in fleet._hot_cache.items()
+        if isinstance(key, str) or isinstance(key[0], str)
+    }
+    ephemeral = weakref.ref(handle._wrap(torch.zeros(1)))
+
+    for _ in range(handle._WRAP_MEMO_MAX_ENTRIES + 1):
+        handle._wrap(torch.zeros(1))
+
+    assert ephemeral() is None, "eviction must release old wrapper allocations"
+    for key, value in named_entries.items():
+        assert fleet._hot_cache.get(key) is value, f"eviction replaced {key!r}"
+    second = _dispatch(handle, x)
+    assert second.expert_tensors.data_ptr() == first.expert_tensors.data_ptr()
+    assert handle._dispatch_outputs is dispatch_outputs
 
 
 # ----------------------------------------------------- LL dispatch hot cache
@@ -187,6 +358,71 @@ def test_update_topology_clears_hot_cache(fake_nccl_ep, bypass_build_checks):
 
 
 # ------------------------------------------------------------------ combine
+
+
+@pytest.mark.parametrize("algo_name", ["LOW_LATENCY", "HIGH_THROUGHPUT"])
+@pytest.mark.parametrize("out_is_stable", [False, True])
+@pytest.mark.parametrize("provide_out", [False, True])
+def test_combine_caches_only_stable_caller_outputs(
+    fake_nccl_ep, bypass_build_checks, algo_name, out_is_stable, provide_out
+):
+    """Retain graph buffers, but never a fresh caller or backend allocation."""
+    import torch
+
+    from flashinfer.moe_ep.config import CombineInputParams, EpAlgorithm
+
+    fleet = _make_fleet(fake_nccl_ep, algorithm=EpAlgorithm[algo_name])
+    handle = _make_handle(fleet)
+    x = torch.zeros(16, 2048, dtype=torch.bfloat16)
+    dispatched = _dispatch(handle, x)
+    out = torch.empty_like(x) if provide_out else None
+    params = CombineInputParams(
+        x=[dispatched.expert_tensors], out=out, out_is_stable=out_is_stable
+    )
+
+    first = handle.combine(params).x
+    first_wrapper = handle._combine_outputs.tokens
+    second = handle.combine(params).x
+    second_wrapper = handle._combine_outputs.tokens
+
+    assert first_wrapper.buffer is first
+    assert second_wrapper.buffer is second
+    if provide_out:
+        assert first is second is out
+    else:
+        assert first is not second
+    should_cache = provide_out and out_is_stable
+    assert (first_wrapper is second_wrapper) == should_cache
+    for result in (first, second):
+        key = (result.data_ptr(), result.dtype, tuple(result.shape))
+        assert (key in fleet._hot_cache) == should_cache
+
+
+@pytest.mark.parametrize("algo_name", ["LOW_LATENCY", "HIGH_THROUGHPUT"])
+def test_combine_releases_eager_outputs_with_the_handle(
+    fake_nccl_ep, bypass_build_checks, algo_name
+):
+    """Fleet caching must not extend the lifetime of completed eager outputs."""
+    import weakref
+
+    import torch
+
+    from flashinfer.moe_ep.config import CombineInputParams, EpAlgorithm
+
+    fleet = _make_fleet(fake_nccl_ep, algorithm=EpAlgorithm[algo_name])
+    handle = _make_handle(fleet)
+    dispatched = _dispatch(handle, torch.zeros(16, 2048, dtype=torch.bfloat16))
+    refs = []
+    for _ in range(8):
+        result = handle.combine(CombineInputParams(x=[dispatched.expert_tensors]))
+        refs.append(weakref.ref(result.x))
+        # The recording transport otherwise holds every past call alive.
+        handle._handle.calls.clear()
+        del result
+    handle.destroy()
+    del handle
+
+    assert all(ref() is None for ref in refs)
 
 
 def test_ll_combine_requires_topk_weights(fake_nccl_ep, bypass_build_checks):

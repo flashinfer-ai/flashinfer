@@ -16,7 +16,11 @@
 
 #pragma once
 
-namespace tensorrt_llm::kernels::cutlass_kernels {
+#include "flashinfer/trtllm/common/config.h"
+
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels::cutlass_kernels {
 
 // Note update flashinfer/fused_moe/core.py to match
 enum class ActivationType {
@@ -31,7 +35,13 @@ enum class ActivationType {
   GegluTanh,
   Identity,
   Situ,
-  InvalidType
+  InvalidType,
+  // CUTLASS-backend only (see cutlass_fused_moe_kernels.cuh). Keep existing
+  // activation values stable for the TRT-LLM backend.
+  ClampedRelu2 = 12,
+  PowLU = 13
 };
 
-}  // namespace tensorrt_llm::kernels::cutlass_kernels
+}  // namespace kernels::cutlass_kernels
+
+TRTLLM_NAMESPACE_END

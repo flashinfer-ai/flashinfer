@@ -12,27 +12,49 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import importlib
-import json
 import math
+import sys
 import threading
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
-import torch.nn.functional as F
 from packaging.version import Version
 
 import flashinfer
-from flashinfer.kda import RecurrentKDAPrefillWrapper, recurrent_kda
+from flashinfer.cute_dsl.availability import is_cute_dsl_available
+from flashinfer.kda import recurrent_kda
 from flashinfer.kda_prefill import RecurrentKDAPrefillWorkspace
 from flashinfer.utils import get_compute_capability
+
+from tests.kda.test_helpers.kda_prefill import (
+    _chunk16_debug_reference,
+    _h12_bf16_residual_carriers,
+    _make_inputs,
+    _reference,
+    _strict_prefill_kwargs,
+    cpu_route_tensors,
+)
 
 kda_decode_api = importlib.import_module("flashinfer.kda_decode")
 kda_api = importlib.import_module("flashinfer.kda")
 kda_prefill_api = importlib.import_module("flashinfer.kda_prefill")
 kda_prefill_cute_api = importlib.import_module("flashinfer.kda_prefill_cute")
+small_bh_api = importlib.import_module("flashinfer.kda_prefill_cute_small_bh")
 cake_kda_jit_api = importlib.import_module("flashinfer.jit.cake_kda")
+cake_kda_runtime_api = importlib.import_module("flashinfer.cake_kda_tf32_runtime")
+
+_SMALL_BH_KERNEL_MODULE = "flashinfer.kda_kernels.kda_chunked_bt16_small_bh"
+
+# cutlass.experimental only exists in nvidia-cutlass-dsl>=4.7.0 (issue #4911).
+_xfail_without_cute_dsl_experimental = pytest.mark.xfail(
+    not kda_prefill_cute_api._is_cute_dsl_kda_runtime_available(),
+    reason="cute-dsl KDA prefill requires nvidia-cutlass-dsl>=4.7.0 (cutlass.experimental)",
+    raises=ImportError,
+    strict=True,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -67,7 +89,6 @@ def test_public_api_uses_phase_neutral_facade_and_prefill_workspace():
         flashinfer.RecurrentKDAPrefillWorkspace
         is kda_prefill_api.RecurrentKDAPrefillWorkspace
     )
-    assert flashinfer.RecurrentKDAPrefillWrapper is RecurrentKDAPrefillWrapper
 
 
 @pytest.mark.parametrize(
@@ -91,7 +112,7 @@ def test_cake_kda_prefill_jit_surface_includes_checkpoint_aligned_bt64():
             "m128_bt64_unbounded_softplus", target
         )
         assert n32_uri != bt64_uri
-        assert bt64_uri.endswith(f"_8f5147c17f_{target}")
+        assert bt64_uri.endswith(f"_{target}")
     csrc_dir = cake_kda_jit_api._get_cake_kda_csrc_dir()
     assert (csrc_dir / "cake_kda_bf16_fused_m128_bt64_unbounded_softplus.cu").is_file()
     assert (
@@ -99,31 +120,26 @@ def test_cake_kda_prefill_jit_surface_includes_checkpoint_aligned_bt64():
     ).is_file()
 
 
-def test_cake_kda_affine_manifest_controls_export_availability():
-    csrc_dir = cake_kda_jit_api._get_cake_kda_csrc_dir()
-    manifest = json.loads(
-        (
-            csrc_dir / "cake_kda_bf16_affine_unbounded_softplus_import_manifest.json"
-        ).read_text()
-    )
+def test_cake_kda_affine_module_table_is_complete():
     cake_kda_jit_api.get_cake_kda_affine_module_specs.cache_clear()
     specs = cake_kda_jit_api.get_cake_kda_affine_module_specs()
-    if manifest["status"] == "pending_generated_sources":
-        assert manifest["modules"] == []
-        assert manifest["remaining_generated_inputs"]
-        assert specs == ()
-        assert not cake_kda_jit_api.cake_kda_affine_is_available()
-    else:
-        assert manifest["status"] == "complete"
-        assert len(specs) == 8
-        assert cake_kda_jit_api.cake_kda_affine_is_available()
-        assert {spec.target for spec in specs} == {"sm100a", "sm103a"}
-        assert {spec.role for spec in specs} == {
-            "main",
-            "map",
-            "scan",
-            "correction",
-        }
+    assert len(specs) == 8
+    assert cake_kda_jit_api.cake_kda_affine_is_available()
+    assert {spec.target for spec in specs} == {"sm100a", "sm103a"}
+    assert {spec.role for spec in specs} == {
+        "main",
+        "map",
+        "scan",
+        "correction",
+    }
+    for spec in specs:
+        assert spec.binding_path.is_file()
+        assert all(source.is_file() for source in spec.sources)
+    uris = {
+        cake_kda_jit_api.get_cake_kda_affine_uri(spec.target, spec.role)
+        for spec in specs
+    }
+    assert len(uris) == 8
 
 
 def _valid_cake_kda_affine_selector_kwargs():
@@ -239,74 +255,536 @@ def test_cake_kda_affine_workspace_buffer_is_grow_only(monkeypatch):
         )
 
 
-def test_prefill_wrapper_plan_builds_stable_device_metadata(cuda_device, monkeypatch):
-    wrapper = RecurrentKDAPrefillWrapper(cuda_device)
-    offsets = torch.tensor([0, 0, 7, 7, 12], device=cuda_device)
-    original_to = torch.Tensor.to
-
-    def reject_device_to_host(self, *args, **kwargs):
-        if args and torch.device(args[0]).type == "cpu" and self.is_cuda:
-            pytest.fail("wrapper plan must not read CUDA offsets on the host")
-        return original_to(self, *args, **kwargs)
-
-    monkeypatch.setattr(torch.Tensor, "to", reject_device_to_host)
-    wrapper.plan(offsets)
-
-    cu_seqlens_ptr = wrapper._cu_seqlens_buf.data_ptr()
-    seq_order_ptr = wrapper._seq_order_buf.data_ptr()
-    cu_chunks_ptr = wrapper._cu_chunks_buf.data_ptr()
-    assert wrapper._cu_seqlens_buf.dtype == torch.int64
-    assert wrapper._cu_seqlens_buf.tolist() == [0, 0, 7, 7, 12]
-    assert wrapper._workspace._cute_dsl_generate_planned_metadata is True
-
-    wrapper.plan(torch.tensor([0, 0, 2, 2, 12], device=cuda_device))
-    assert wrapper._cu_seqlens_buf.data_ptr() == cu_seqlens_ptr
-    assert wrapper._seq_order_buf.data_ptr() == seq_order_ptr
-    assert wrapper._cu_chunks_buf.data_ptr() == cu_chunks_ptr
-
-    with pytest.raises(ValueError, match="number of sequences is fixed"):
-        wrapper.plan(torch.tensor([0, 2, 12], device=cuda_device))
-
-
-def test_prefill_wrapper_run_forwards_planned_buffers(cuda_device, monkeypatch):
-    wrapper = RecurrentKDAPrefillWrapper(cuda_device)
-    wrapper.plan(torch.tensor([0, 1, 3], device=cuda_device))
-    calls = []
-    sentinel = (object(), object())
-    monkeypatch.setattr(
-        kda_api,
-        "recurrent_kda",
-        lambda **kwargs: calls.append(kwargs) or sentinel,
-    )
-    tensors = _cpu_route_tensors(token_count=3)
-    tensors = {
-        key: value.to(cuda_device) if isinstance(value, torch.Tensor) else value
-        for key, value in tensors.items()
-    }
-
-    assert wrapper.run(**tensors) is sentinel
-    assert calls[0]["cu_seqlens"] is wrapper._cu_seqlens_buf
-    assert calls[0]["seq_order"] is wrapper._seq_order_buf
-    assert calls[0]["prefill_workspace"] is wrapper._workspace
-    assert calls[0]["backend"] == "cute-dsl"
-    assert wrapper._workspace._cute_dsl_cu_chunks is wrapper._cu_chunks_buf
-    assert wrapper._workspace._cute_dsl_generate_planned_metadata is True
-
-
-def _cpu_route_tensors(token_count=2):
-    shape = (1, token_count, 1, 128)
+def _small_bh_inputs(*, batch_size=1, token_count=2, num_heads=1):
+    shape = (batch_size, token_count, num_heads, 128)
     return {
         "q": torch.empty(shape, dtype=torch.bfloat16),
         "k": torch.empty(shape, dtype=torch.bfloat16),
         "v": torch.empty(shape, dtype=torch.bfloat16),
         "g": torch.empty(shape, dtype=torch.bfloat16),
-        "beta": torch.empty((1, token_count, 1), dtype=torch.bfloat16),
-        "A_log": torch.empty(1, dtype=torch.float32),
-        "dt_bias": torch.empty((1, 128), dtype=torch.float32),
-        "use_gate_in_kernel": True,
-        "lower_bound": -5.0,
-        "beta_is_logit": True,
+        "beta": torch.empty((batch_size, token_count, num_heads), dtype=torch.bfloat16),
+        "A_log": torch.empty(num_heads, dtype=torch.float32),
+        "dt_bias": torch.empty((num_heads, 128), dtype=torch.float32),
     }
+
+
+def _small_bh_run_kwargs(inputs, **overrides):
+    kwargs = {
+        **inputs,
+        "scale": None,
+        "initial_state": None,
+        "output_final_state": False,
+        "lower_bound": -5.0,
+        "cu_seqlens": None,
+        "output": torch.empty_like(inputs["q"]),
+        "prefill_workspace": None,
+    }
+    kwargs.update(overrides)
+    return kwargs
+
+
+def _mock_small_bh_cuda(monkeypatch):
+    def packed_max_sequence_length(q, cu_seqlens, prefill_workspace):
+        offsets = cu_seqlens.tolist()
+        return max(
+            right - left for left, right in zip(offsets, offsets[1:], strict=False)
+        )
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        small_bh_api,
+        "_packed_max_sequence_length",
+        packed_max_sequence_length,
+    )
+
+
+def _mock_small_bh_kernel(monkeypatch, implementation):
+    module = ModuleType(_SMALL_BH_KERNEL_MODULE)
+    module.chunk_kda_fwd = implementation
+    monkeypatch.setitem(sys.modules, _SMALL_BH_KERNEL_MODULE, module)
+
+
+def test_public_backend_requires_cute_dsl_runtime(monkeypatch):
+    monkeypatch.setattr(
+        kda_api,
+        "is_cute_dsl_available",
+        lambda: False,
+    )
+    monkeypatch.setattr(
+        small_bh_api,
+        "_is_kda_prefill_cute_small_bh_eligible",
+        lambda **kwargs: pytest.fail("eligibility must not run without CuTe DSL"),
+    )
+    with pytest.raises(ImportError, match="optional CuTe DSL runtime"):
+        recurrent_kda(
+            **_small_bh_inputs(),
+            use_gate_in_kernel=True,
+            lower_bound=-5.0,
+            beta_is_logit=True,
+            backend="small-bh",
+        )
+
+
+def test_explicit_small_bh_rejects_ineligible_contract(monkeypatch):
+    monkeypatch.setattr(kda_api, "is_cute_dsl_available", lambda: True)
+    monkeypatch.setattr(
+        small_bh_api,
+        "_is_kda_prefill_cute_small_bh_eligible",
+        lambda **kwargs: False,
+    )
+    monkeypatch.setattr(
+        small_bh_api,
+        "_run_kda_prefill_cute_small_bh",
+        lambda **kwargs: pytest.fail("an ineligible small-bh call must not run"),
+    )
+
+    with pytest.raises(ValueError, match="does not support this recurrent_kda"):
+        recurrent_kda(
+            **_small_bh_inputs(),
+            use_gate_in_kernel=True,
+            lower_bound=-5.0,
+            beta_is_logit=True,
+            backend="small-bh",
+        )
+
+
+@pytest.mark.parametrize("backend", ["auto", "small-bh"])
+def test_small_bh_does_not_consume_checkpoint_state_indices(monkeypatch, backend):
+    monkeypatch.setattr(kda_api, "is_cute_dsl_available", lambda: True)
+    monkeypatch.setattr(
+        small_bh_api,
+        "_is_kda_prefill_cute_small_bh_eligible",
+        lambda **kwargs: pytest.fail("small-bh cannot handle checkpoint indices"),
+    )
+    monkeypatch.setattr(
+        kda_prefill_cute_api,
+        "_is_cute_dsl_kda_prefill_eligible",
+        lambda **kwargs: True,
+    )
+    calls = []
+    sentinel = (object(), object())
+    monkeypatch.setattr(
+        kda_prefill_cute_api,
+        "_run_cute_dsl_kda_prefill",
+        lambda **kwargs: calls.append(kwargs) or sentinel,
+    )
+    indices = torch.tensor([0], dtype=torch.int32)
+    kwargs = {
+        **cpu_route_tensors(),
+        "checkpoint_state_indices": indices,
+        "backend": backend,
+    }
+    if backend == "small-bh":
+        with pytest.raises(ValueError, match="backend='small-bh' does not support"):
+            recurrent_kda(**kwargs)
+        assert not calls
+    else:
+        assert recurrent_kda(**kwargs) is sentinel
+        assert calls[0]["checkpoint_state_indices"] is indices
+
+
+def test_frozen_state_rejects_checkpoint_state_indices():
+    with pytest.raises(ValueError, match="prefill-only arguments are incompatible"):
+        recurrent_kda(
+            **cpu_route_tensors(),
+            disable_state_update=True,
+            checkpoint_state_indices=torch.tensor([0], dtype=torch.int32),
+        )
+
+
+@pytest.mark.parametrize("backend", ["auto", "cute-dsl"])
+def test_frozen_state_uses_shared_decode_dispatcher_before_prefill(
+    monkeypatch, backend
+):
+    calls = []
+    sentinel = (object(), None)
+    dispatch = kda_decode_api._dispatch_recurrent_kda_decode
+
+    def run(**kwargs):
+        calls.append(kwargs)
+        return dispatch(**kwargs)
+
+    monkeypatch.setattr(kda_decode_api, "_dispatch_recurrent_kda_decode", run)
+    monkeypatch.setattr(
+        kda_decode_api, "_run_frozen_recurrent_kda", lambda **kwargs: sentinel
+    )
+    monkeypatch.setattr(
+        kda_prefill_api,
+        "_is_plain_multi_token_prefill",
+        lambda *args: pytest.fail("frozen-state calls must bypass prefill selection"),
+    )
+    correction_cache = object()
+    kg_cache = object()
+
+    assert (
+        recurrent_kda(
+            **cpu_route_tensors(),
+            disable_state_update=True,
+            correction_cache=correction_cache,
+            kg_cache=kg_cache,
+            backend=backend,
+        )
+        is sentinel
+    )
+    assert len(calls) == 1
+    assert calls[0]["disable_state_update"] is True
+    assert calls[0]["backend"] == backend
+    assert calls[0]["correction_cache"] is correction_cache
+    assert calls[0]["kg_cache"] is kg_cache
+
+
+@pytest.mark.parametrize("backend", ["cake", "small-bh"])
+def test_frozen_state_rejects_unsupported_backends(monkeypatch, backend):
+    monkeypatch.setattr(
+        kda_decode_api,
+        "_run_frozen_recurrent_kda",
+        lambda **kwargs: pytest.fail("unsupported frozen-state backend must not run"),
+    )
+    with pytest.raises(ValueError, match="has no frozen-state kernels"):
+        recurrent_kda(
+            **cpu_route_tensors(),
+            disable_state_update=True,
+            backend=backend,
+        )
+
+
+def test_auto_backend_selects_small_bh_at_half_sm_count_boundary(monkeypatch):
+    sentinel = (object(), object())
+    monkeypatch.setattr(kda_api, "is_cute_dsl_available", lambda: True)
+    monkeypatch.setattr(
+        small_bh_api,
+        "_is_kda_prefill_cute_small_bh_eligible",
+        lambda **kwargs: True,
+    )
+    monkeypatch.setattr(
+        small_bh_api,
+        "_run_kda_prefill_cute_small_bh",
+        lambda **kwargs: sentinel,
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=None: SimpleNamespace(multi_processor_count=16),
+    )
+
+    assert (
+        recurrent_kda(
+            **_small_bh_inputs(batch_size=2, num_heads=4),
+            use_gate_in_kernel=True,
+            lower_bound=-5.0,
+            beta_is_logit=True,
+            backend="auto",
+        )
+        is sentinel
+    )
+
+
+def test_auto_backend_uses_logical_batch_size_for_packed_input(monkeypatch):
+    fallback = (object(), object())
+    monkeypatch.setattr(kda_api, "is_cute_dsl_available", lambda: True)
+    monkeypatch.setattr(
+        small_bh_api,
+        "_is_kda_prefill_cute_small_bh_eligible",
+        lambda **kwargs: True,
+    )
+    monkeypatch.setattr(
+        small_bh_api,
+        "_run_kda_prefill_cute_small_bh",
+        lambda **kwargs: pytest.fail("small-bh must not run above half the SM count"),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=None: SimpleNamespace(multi_processor_count=5),
+    )
+    monkeypatch.setattr(
+        kda_api._kda_prefill,
+        "_sm120_kda_prefill_is_eligible",
+        lambda **kwargs: False,
+    )
+    monkeypatch.setattr(
+        kda_api._kda_prefill_cute,
+        "_is_cute_dsl_kda_prefill_eligible",
+        lambda **kwargs: True,
+    )
+    monkeypatch.setattr(
+        kda_api._kda_prefill_cute,
+        "_run_cute_dsl_kda_prefill",
+        lambda **kwargs: fallback,
+    )
+
+    inputs = _small_bh_inputs(token_count=6, num_heads=2)
+    assert (
+        recurrent_kda(
+            **inputs,
+            use_gate_in_kernel=True,
+            lower_bound=-5.0,
+            cu_seqlens=torch.tensor([0, 2, 4, 6], dtype=torch.int64),
+            beta_is_logit=True,
+            backend="auto",
+        )
+        is fallback
+    )
+
+
+def test_auto_backend_keeps_indexed_state_off_small_bh(monkeypatch):
+    fallback = (object(), object())
+    monkeypatch.setattr(kda_api, "is_cute_dsl_available", lambda: True)
+    monkeypatch.setattr(
+        small_bh_api,
+        "_is_kda_prefill_cute_small_bh_eligible",
+        lambda **kwargs: True,
+    )
+    monkeypatch.setattr(
+        small_bh_api,
+        "_run_kda_prefill_cute_small_bh",
+        lambda **kwargs: pytest.fail("auto must not route indexed state to small-bh"),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device=None: SimpleNamespace(multi_processor_count=16),
+    )
+    monkeypatch.setattr(
+        kda_api._kda_prefill,
+        "_sm120_kda_prefill_is_eligible",
+        lambda **kwargs: False,
+    )
+    monkeypatch.setattr(
+        kda_api._kda_prefill_cute,
+        "_is_cute_dsl_kda_prefill_eligible",
+        lambda **kwargs: True,
+    )
+    monkeypatch.setattr(
+        kda_api._kda_prefill_cute,
+        "_run_cute_dsl_kda_prefill",
+        lambda **kwargs: fallback,
+    )
+
+    inputs = _small_bh_inputs(batch_size=2, num_heads=4)
+    assert (
+        recurrent_kda(
+            **inputs,
+            initial_state=torch.empty((3, 4, 128, 128), dtype=torch.bfloat16),
+            ssm_state_indices=torch.tensor([2, 0], dtype=torch.int32),
+            use_gate_in_kernel=True,
+            lower_bound=-5.0,
+            beta_is_logit=True,
+            backend="auto",
+        )
+        is fallback
+    )
+
+
+@pytest.mark.parametrize(
+    ("small_bh_available", "expected_eligibility_calls", "expected_backend"),
+    ((False, 0, "cake"), (True, 1, "cute-dsl")),
+)
+def test_auto_backend_falls_through_when_small_bh_cannot_run(
+    monkeypatch,
+    small_bh_available,
+    expected_eligibility_calls,
+    expected_backend,
+):
+    fallback = (object(), object())
+    eligibility_calls = []
+    route_calls = []
+    monkeypatch.setattr(
+        kda_api,
+        "is_cute_dsl_available",
+        lambda: small_bh_available,
+    )
+    monkeypatch.setattr(
+        small_bh_api,
+        "_is_kda_prefill_cute_small_bh_eligible",
+        lambda **kwargs: eligibility_calls.append(kwargs) or False,
+    )
+    monkeypatch.setattr(
+        small_bh_api,
+        "_run_kda_prefill_cute_small_bh",
+        lambda **kwargs: pytest.fail("small-bh must not run"),
+    )
+    monkeypatch.setattr(
+        kda_api._kda_prefill,
+        "_sm120_kda_prefill_is_eligible",
+        lambda **kwargs: False,
+    )
+    monkeypatch.setattr(
+        kda_api._kda_prefill_cute,
+        "_is_cute_dsl_kda_prefill_eligible",
+        lambda **kwargs: small_bh_available,
+    )
+    monkeypatch.setattr(
+        kda_api._kda_prefill_cute,
+        "_run_cute_dsl_kda_prefill",
+        lambda **kwargs: route_calls.append("cute-dsl") or fallback,
+    )
+    monkeypatch.setattr(
+        kda_api._kda_prefill,
+        "_flash_kda_prefill_is_eligible",
+        lambda **kwargs: True,
+    )
+    monkeypatch.setattr(
+        kda_api._kda_prefill,
+        "_run_flash_kda_prefill",
+        lambda **kwargs: route_calls.append("cake") or fallback,
+    )
+
+    assert (
+        recurrent_kda(
+            **_small_bh_inputs(),
+            use_gate_in_kernel=True,
+            lower_bound=-5.0,
+            beta_is_logit=True,
+            backend="auto",
+        )
+        is fallback
+    )
+    assert len(eligibility_calls) == expected_eligibility_calls
+    assert route_calls == [expected_backend]
+
+
+@pytest.mark.parametrize(
+    ("lower_bound", "expected_gate_scale", "expected_gate_lower_bound"),
+    ((-5.0, -5.0, True),),
+)
+def test_small_bh_dense_runner_translates_gate_and_reuses_initial_state(
+    monkeypatch,
+    lower_bound,
+    expected_gate_scale,
+    expected_gate_lower_bound,
+):
+    _mock_small_bh_cuda(monkeypatch)
+    calls = []
+
+    def implementation(*args, **kwargs):
+        calls.append((args, kwargs))
+        return kwargs["output"], kwargs["state_output"]
+
+    _mock_small_bh_kernel(monkeypatch, implementation)
+    inputs = _small_bh_inputs(num_heads=1)
+    state = torch.empty((1, 1, 128, 128), dtype=torch.bfloat16)
+    output = torch.empty_like(inputs["q"])
+
+    result = small_bh_api._run_kda_prefill_cute_small_bh(
+        **_small_bh_run_kwargs(
+            inputs,
+            initial_state=state,
+            output=output,
+            lower_bound=lower_bound,
+        )
+    )
+
+    assert result[0] is output
+    assert result[1] is None
+    args, kwargs = calls[0]
+    assert args[0] is inputs["q"]
+    assert args[1] is inputs["k"]
+    assert args[2] is inputs["v"]
+    assert args[3] is inputs["g"]
+    assert args[4] is inputs["beta"]
+    assert kwargs["gate_scale"] == expected_gate_scale
+    assert kwargs["gate_lower_bound"] is expected_gate_lower_bound
+    assert kwargs["transpose_state"] is True
+    assert kwargs["state_input"] is state
+    assert kwargs["state_output"] is state
+    assert kwargs["output"] is output
+    assert len(kwargs["workspace_tensors"]) == 6
+
+
+def test_small_bh_packed_runner_uses_flat_abi_and_padded_workspace(
+    monkeypatch,
+):
+    _mock_small_bh_cuda(monkeypatch)
+    calls = []
+
+    def implementation(*args, **kwargs):
+        calls.append((args, kwargs))
+        return kwargs["output"], kwargs["state_output"]
+
+    _mock_small_bh_kernel(monkeypatch, implementation)
+    inputs = _small_bh_inputs(token_count=3, num_heads=8)
+    output = torch.empty_like(inputs["q"])
+    state = torch.empty((2, 8, 128, 128), dtype=torch.bfloat16)
+    cu_seqlens = torch.tensor([0, 1, 3], dtype=torch.int64)
+
+    result = small_bh_api._run_kda_prefill_cute_small_bh(
+        **_small_bh_run_kwargs(
+            inputs,
+            initial_state=state,
+            output_final_state=True,
+            output=output,
+            cu_seqlens=cu_seqlens,
+        )
+    )
+
+    assert result[0] is output
+    assert result[1] is state
+    args, kwargs = calls[0]
+    for index, name in enumerate(("q", "k", "v", "g", "beta")):
+        assert args[index].data_ptr() == inputs[name].data_ptr()
+        assert args[index].ndim == inputs[name].ndim - 1
+    assert kwargs["output"].data_ptr() == output.data_ptr()
+    assert kwargs["cu_seqlens"] is cu_seqlens
+    assert kwargs["cu_seqlens"].dtype == torch.int64
+    assert kwargs["max_seqlen"] == 2
+    qd, kd, kr, mqk, mkk, gk = kwargs["workspace_tensors"]
+    assert qd.shape == kd.shape == kr.shape == (131, 8, 128)
+    assert mqk.shape == mkk.shape == (9, 8, 16, 16)
+    assert gk.shape == (9, 8, 128)
+
+
+def test_small_bh_runner_forwards_state_indices_and_returns_pool(monkeypatch):
+    _mock_small_bh_cuda(monkeypatch)
+    calls = []
+
+    def implementation(*args, **kwargs):
+        calls.append((args, kwargs))
+        return kwargs["output"], kwargs["state_output"]
+
+    _mock_small_bh_kernel(monkeypatch, implementation)
+    inputs = _small_bh_inputs(batch_size=2, num_heads=4)
+    pool = torch.empty((5, 4, 128, 128), dtype=torch.bfloat16)
+    state_indices = torch.tensor([3, 1], dtype=torch.int32)
+
+    result = small_bh_api._run_kda_prefill_cute_small_bh(
+        **_small_bh_run_kwargs(
+            inputs,
+            initial_state=pool,
+            output_final_state=True,
+            ssm_state_indices=state_indices,
+        )
+    )
+
+    assert result[1] is pool
+    _, kwargs = calls[0]
+    assert kwargs["state_input"] is pool
+    assert kwargs["state_output"] is pool
+    assert kwargs["state_indices"] is state_indices
+
+
+def test_small_bh_packed_max_sequence_length_reuses_warmed_metadata(monkeypatch):
+    workspace = SimpleNamespace(
+        _packed_metadata_lock=threading.Lock(),
+        _packed_metadata_tensor=None,
+        _packed_metadata_signature=None,
+        _packed_metadata=None,
+    )
+    q = torch.empty((1, 6, 8, 128), dtype=torch.bfloat16)
+    cu_seqlens = torch.tensor([0, 1, 2, 6], dtype=torch.int64)
+    monkeypatch.setattr(small_bh_api, "_get_stream_workspace", lambda device: workspace)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    assert small_bh_api._packed_max_sequence_length(q, cu_seqlens, None) == 4
+    warmed_metadata = workspace._packed_metadata
+    assert small_bh_api._packed_max_sequence_length(q, cu_seqlens, None) == 4
+    assert workspace._packed_metadata is warmed_metadata
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    assert small_bh_api._packed_max_sequence_length(q, cu_seqlens, workspace) == 4
+    cu_seqlens.copy_(torch.tensor([0, 3, 4, 6], dtype=torch.int64))
+    with pytest.raises(RuntimeError, match="metadata is not warmed"):
+        small_bh_api._packed_max_sequence_length(q, cu_seqlens, workspace)
 
 
 def test_public_prefill_backend_option_routes_to_cute_dsl(monkeypatch):
@@ -322,7 +800,7 @@ def test_public_prefill_backend_option_routes_to_cute_dsl(monkeypatch):
         lambda **kwargs: sentinel,
     )
 
-    assert recurrent_kda(**_cpu_route_tensors(), backend="cute-dsl") is sentinel
+    assert recurrent_kda(**cpu_route_tensors(), backend="cute-dsl") is sentinel
 
 
 def test_public_prefill_auto_prefers_cute_dsl(monkeypatch):
@@ -343,7 +821,7 @@ def test_public_prefill_auto_prefers_cute_dsl(monkeypatch):
         lambda **kwargs: pytest.fail("auto should not probe Cake after a CuTe match"),
     )
 
-    assert recurrent_kda(**_cpu_route_tensors()) is sentinel
+    assert recurrent_kda(**cpu_route_tensors()) is sentinel
 
 
 def test_public_prefill_forwards_sequence_order_to_cute_dsl(monkeypatch):
@@ -363,7 +841,7 @@ def test_public_prefill_forwards_sequence_order_to_cute_dsl(monkeypatch):
     seq_order = torch.tensor([1, 0], dtype=torch.int32)
     assert (
         recurrent_kda(
-            **_cpu_route_tensors(token_count=3),
+            **cpu_route_tensors(token_count=3),
             cu_seqlens=torch.tensor([0, 1, 3], dtype=torch.int64),
             seq_order=seq_order,
         )
@@ -390,7 +868,7 @@ def test_public_prefill_auto_falls_back_to_cake(monkeypatch):
         lambda **kwargs: sentinel,
     )
 
-    assert recurrent_kda(**_cpu_route_tensors()) is sentinel
+    assert recurrent_kda(**cpu_route_tensors()) is sentinel
 
 
 def test_public_prefill_explicit_cake_skips_cute_dsl_probe_with_checkpoints(
@@ -417,7 +895,7 @@ def test_public_prefill_explicit_cake_skips_cute_dsl_probe_with_checkpoints(
     checkpoint_starts = torch.tensor([0, 1], dtype=torch.int64)
     assert (
         recurrent_kda(
-            **_cpu_route_tensors(),
+            **cpu_route_tensors(),
             state_checkpoints=checkpoint_state,
             checkpoint_cu_starts=checkpoint_starts,
             checkpoint_every_n_tokens=32,
@@ -445,7 +923,7 @@ def test_public_prefill_auto_routes_supported_checkpoints_to_cute_dsl(monkeypatc
     starts = torch.tensor([0, 1], dtype=torch.int64)
     assert (
         recurrent_kda(
-            **_cpu_route_tensors(),
+            **cpu_route_tensors(),
             state_checkpoints=checkpoints,
             checkpoint_cu_starts=starts,
             checkpoint_every_n_tokens=32,
@@ -478,7 +956,7 @@ def test_public_prefill_forwards_checkpoint_state_indices_only_to_cute_dsl(
     indices = torch.tensor([3, 1], dtype=torch.int32)
     assert (
         recurrent_kda(
-            **_cpu_route_tensors(token_count=64),
+            **cpu_route_tensors(token_count=64),
             state_checkpoints=checkpoints,
             checkpoint_cu_starts=starts,
             checkpoint_state_indices=indices,
@@ -491,7 +969,7 @@ def test_public_prefill_forwards_checkpoint_state_indices_only_to_cute_dsl(
 
     with pytest.raises(ValueError, match="checkpoint_state_indices.*CuTe DSL"):
         recurrent_kda(
-            **_cpu_route_tensors(token_count=64),
+            **cpu_route_tensors(token_count=64),
             state_checkpoints=checkpoints,
             checkpoint_cu_starts=starts,
             checkpoint_state_indices=indices,
@@ -508,7 +986,7 @@ def test_public_prefill_cake_backend_is_strict(monkeypatch):
     )
 
     with pytest.raises(ValueError, match="backend='cake' does not support"):
-        recurrent_kda(**_cpu_route_tensors(), backend="cake")
+        recurrent_kda(**cpu_route_tensors(), backend="cake")
 
 
 def test_public_decode_backend_option_forwards_to_decode_layer(monkeypatch):
@@ -520,15 +998,13 @@ def test_public_decode_backend_option_forwards_to_decode_layer(monkeypatch):
         return sentinel
 
     monkeypatch.setattr(kda_decode_api, "_run_recurrent_kda", run)
-    assert (
-        recurrent_kda(**_cpu_route_tensors(token_count=1), backend="cake") is sentinel
-    )
+    assert recurrent_kda(**cpu_route_tensors(token_count=1), backend="cake") is sentinel
     assert calls[0]["backend"] == "cake"
 
 
 def test_public_backend_option_rejects_unknown_value():
     with pytest.raises(ValueError, match="backend must be"):
-        recurrent_kda(**_cpu_route_tensors(), backend="unknown")
+        recurrent_kda(**cpu_route_tensors(), backend="unknown")
 
 
 def test_cute_dsl_prefill_adapter_preserves_indexed_in_place_state_semantics(
@@ -565,7 +1041,7 @@ def test_cute_dsl_prefill_adapter_preserves_indexed_in_place_state_semantics(
         torch.cuda, "current_stream", lambda device=None: SimpleNamespace(cuda_stream=7)
     )
 
-    inputs = _cpu_route_tensors()
+    inputs = cpu_route_tensors()
     state = torch.empty((3, 1, 128, 128), dtype=torch.bfloat16)
     state_indices = torch.tensor([2], dtype=torch.int32)
     output = torch.empty_like(inputs["q"])
@@ -602,6 +1078,7 @@ def test_cute_dsl_prefill_adapter_preserves_indexed_in_place_state_semantics(
             "has_state_ckpt": False,
             "has_state_indices": True,
             "has_checkpoint_state_indices": False,
+            "strided_beta": False,
         }
     ]
     args, kwargs = calls[0]
@@ -644,7 +1121,7 @@ def test_cute_dsl_prefill_adapter_compiles_fp32_state_and_checkpoints(monkeypatc
         torch.cuda, "current_stream", lambda device=None: SimpleNamespace(cuda_stream=7)
     )
 
-    inputs = _cpu_route_tensors(token_count=65)
+    inputs = cpu_route_tensors(token_count=65)
     state = torch.empty((1, 1, 128, 128), dtype=torch.float32)
     checkpoints = torch.empty((2, 1, 128, 128), dtype=torch.float32)
     checkpoint_starts = torch.tensor([0, 2], dtype=torch.int64)
@@ -705,7 +1182,7 @@ def test_cute_dsl_prefill_adapter_indexes_checkpoint_pool_and_auto_allocates(
         torch.cuda, "current_stream", lambda device=None: SimpleNamespace(cuda_stream=7)
     )
 
-    inputs = _cpu_route_tensors(token_count=64)
+    inputs = cpu_route_tensors(token_count=64)
     adapter_inputs = {
         key: inputs[key]
         for key in ("q", "k", "v", "g", "beta", "A_log", "dt_bias", "lower_bound")
@@ -774,7 +1251,7 @@ def test_cute_dsl_prefill_adapter_narrows_padded_gate_and_beta_without_copy(
         torch.cuda, "current_stream", lambda device=None: SimpleNamespace(cuda_stream=7)
     )
 
-    inputs = _cpu_route_tensors(token_count=2)
+    inputs = cpu_route_tensors(token_count=2)
     padded_g = torch.empty((1, 4, 1, 128), dtype=torch.bfloat16)
     padded_beta = torch.empty((1, 4, 1), dtype=torch.bfloat16)
     output = torch.empty_like(inputs["q"])
@@ -834,7 +1311,7 @@ def test_cute_dsl_prefill_adapter_forwards_packed_sequence_order(
         torch.cuda, "current_stream", lambda device=None: SimpleNamespace(cuda_stream=7)
     )
 
-    inputs = _cpu_route_tensors()
+    inputs = cpu_route_tensors()
     output = torch.empty_like(inputs["q"])
     cu_seqlens = torch.tensor([0, 1, 2], dtype=torch.int64)
     seq_order = torch.tensor([1, 0], dtype=torch.int32) if explicit_order else None
@@ -877,6 +1354,7 @@ def test_cute_dsl_prefill_adapter_forwards_packed_sequence_order(
     assert kwargs["generate_planned_metadata"] is False
 
 
+@_xfail_without_cute_dsl_experimental
 def test_cute_dsl_device_sequence_order_buffer_is_stream_cached(monkeypatch):
     kernel_module = importlib.import_module("flashinfer.kda_kernels.kda_chunked_bt16")
     monkeypatch.setattr(kernel_module, "_DEVICE_SEQUENCE_ORDER_CACHE", {})
@@ -892,6 +1370,7 @@ def test_cute_dsl_device_sequence_order_buffer_is_stream_cached(monkeypatch):
     assert other_stream.data_ptr() != first.data_ptr()
 
 
+@_xfail_without_cute_dsl_experimental
 def test_cute_dsl_unplanned_packed_engine_rejects_graph_capture(monkeypatch):
     kernel_module = importlib.import_module("flashinfer.kda_kernels.kda_chunked_bt16")
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
@@ -916,7 +1395,7 @@ def test_cute_dsl_unplanned_packed_engine_rejects_graph_capture(monkeypatch):
             "has_state_indices": False,
         },
     )
-    inputs = _cpu_route_tensors()
+    inputs = cpu_route_tensors()
     cu_seqlens = torch.tensor([0, 1, 2], dtype=torch.int64)
 
     with pytest.raises(RuntimeError, match="device sequence order must be warmed"):
@@ -937,6 +1416,7 @@ def test_cute_dsl_unplanned_packed_engine_rejects_graph_capture(monkeypatch):
         )
 
 
+@_xfail_without_cute_dsl_experimental
 def test_cute_dsl_engine_workspace_query_does_not_read_device_offsets(monkeypatch):
     kernel_module = importlib.import_module("flashinfer.kda_kernels.kda_chunked_bt16")
     monkeypatch.setattr(kernel_module, "_device_sm_count", lambda device: 148)
@@ -948,76 +1428,6 @@ def test_cute_dsl_engine_workspace_query_does_not_read_device_offsets(monkeypatc
 
     cu_seqlens = torch.tensor([0, 3, 7, 12, 18, 25], dtype=torch.int64)
     assert kernel_module.workspace_size(cu_seqlens, heads=64) == 0
-
-
-def _strict_prefill_kwargs(inputs, *, lower_bound=-5.0):
-    return {
-        **inputs,
-        "use_qk_l2norm_in_kernel": True,
-        "use_gate_in_kernel": True,
-        "lower_bound": lower_bound,
-        "beta_is_logit": True,
-    }
-
-
-def _make_inputs(
-    *,
-    seq_lens,
-    num_heads: int,
-    packed: bool,
-    initial_state: bool = False,
-    state_dtype: torch.dtype = torch.bfloat16,
-    seed: int = 0,
-):
-    torch.manual_seed(seed)
-    if packed:
-        batch_size = 1
-        seq_len = sum(seq_lens)
-    else:
-        if len(set(seq_lens)) != 1:
-            raise ValueError("fixed test inputs require equal sequence lengths")
-        batch_size = len(seq_lens)
-        seq_len = seq_lens[0]
-    shape = (batch_size, seq_len, num_heads, 128)
-    q = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
-    k = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
-    v = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
-    g = (0.1 * torch.randn(shape, dtype=torch.float32, device="cuda")).to(
-        torch.bfloat16
-    )
-    beta = torch.randn(
-        (batch_size, seq_len, num_heads),
-        dtype=torch.bfloat16,
-        device="cuda",
-    )
-    A_log = 0.1 * torch.randn(num_heads, dtype=torch.float32, device="cuda")
-    dt_bias = 0.1 * torch.randn((num_heads, 128), dtype=torch.float32, device="cuda")
-    offsets = [0]
-    for length in seq_lens:
-        offsets.append(offsets[-1] + length)
-    state = None
-    if initial_state:
-        state = (
-            0.1
-            * torch.randn(
-                (len(seq_lens), num_heads, 128, 128),
-                dtype=torch.float32,
-                device="cuda",
-            )
-        ).to(state_dtype)
-    return {
-        "q": q,
-        "k": k,
-        "v": v,
-        "g": g,
-        "beta": beta,
-        "A_log": A_log,
-        "dt_bias": dt_bias,
-        "initial_state": state,
-        "cu_seqlens": (
-            torch.tensor(offsets, dtype=torch.int64, device="cuda") if packed else None
-        ),
-    }
 
 
 @pytest.mark.parametrize(
@@ -1068,6 +1478,7 @@ def test_cute_dsl_prefill_accepts_padded_gate_and_beta_token_extents(
     )
 
 
+@_xfail_without_cute_dsl_experimental
 def test_cute_dsl_padded_gate_and_beta_match_compact_inputs(flash_kda_device):
     inputs = _make_inputs(
         seq_lens=[26, 42],
@@ -1105,6 +1516,7 @@ def test_cute_dsl_padded_gate_and_beta_match_compact_inputs(flash_kda_device):
     torch.testing.assert_close(padded_final_state, compact_final_state, atol=0, rtol=0)
 
 
+@_xfail_without_cute_dsl_experimental
 def test_cute_dsl_fp32_indexed_state_checkpoints_match_prefix_runs(
     flash_kda_device,
 ):
@@ -1175,6 +1587,7 @@ def test_cute_dsl_fp32_indexed_state_checkpoints_match_prefix_runs(
     )
 
 
+@_xfail_without_cute_dsl_experimental
 def test_cute_dsl_checkpoint_state_indices_write_pool_and_aligned_final_boundary(
     flash_kda_device,
 ):
@@ -1276,6 +1689,7 @@ def test_cute_dsl_checkpoint_state_indices_write_pool_and_aligned_final_boundary
     )
 
 
+@_xfail_without_cute_dsl_experimental
 def test_cute_dsl_checkpoint_state_indices_engine_route_matches_packed_states(
     flash_kda_device,
 ):
@@ -1341,6 +1755,7 @@ def test_cute_dsl_checkpoint_state_indices_engine_route_matches_packed_states(
     )
 
 
+@_xfail_without_cute_dsl_experimental
 def test_cute_dsl_rejects_mixed_state_and_checkpoint_dtypes(flash_kda_device):
     inputs = _make_inputs(
         seq_lens=[65],
@@ -1410,80 +1825,6 @@ def test_public_prefill_auto_falls_back_for_non_tensor_arguments(
     assert recurrent_kda(**kwargs) is sentinel
 
 
-def _reference(inputs, *, lower_bound=-5.0, scale=None, checkpoint_every_n_tokens=0):
-    q = inputs["q"]
-    batch_size, seq_len, num_heads, head_dim = q.shape
-    scale = head_dim**-0.5 if scale is None else scale
-    q_flat = F.normalize(q.float(), dim=-1).reshape(-1, num_heads, head_dim)
-    k_flat = F.normalize(inputs["k"].float(), dim=-1).reshape(-1, num_heads, head_dim)
-    v_flat = inputs["v"].float().reshape(-1, num_heads, head_dim)
-    g_flat = inputs["g"].float().reshape(-1, num_heads, head_dim)
-    beta_flat = torch.sigmoid(inputs["beta"].float().reshape(-1, num_heads))
-    gate_input = g_flat + inputs["dt_bias"].reshape(1, num_heads, head_dim)
-    if lower_bound is None:
-        gate = -torch.exp(inputs["A_log"]).reshape(1, num_heads, 1) * F.softplus(
-            gate_input
-        )
-    else:
-        gate = lower_bound * torch.sigmoid(
-            torch.exp(inputs["A_log"]).reshape(1, num_heads, 1) * gate_input
-        )
-    decay = torch.exp(gate)
-    if inputs["cu_seqlens"] is None:
-        offsets = [index * seq_len for index in range(batch_size + 1)]
-    else:
-        offsets = [int(value) for value in inputs["cu_seqlens"].tolist()]
-    if inputs["initial_state"] is None:
-        state = torch.zeros(
-            (len(offsets) - 1, num_heads, head_dim, head_dim),
-            dtype=torch.bfloat16,
-            device=q.device,
-        )
-    else:
-        state = inputs["initial_state"].clone()
-    out = torch.empty_like(q_flat)
-    checkpoints = []
-    for sequence in range(len(offsets) - 1):
-        if checkpoint_every_n_tokens:
-            checkpoints.append(state[sequence].clone())
-        sequence_length = offsets[sequence + 1] - offsets[sequence]
-        for local_token, token in enumerate(
-            range(offsets[sequence], offsets[sequence + 1]), start=1
-        ):
-            state_f32 = state[sequence].float()
-            decayed = state_f32 * decay[token].unsqueeze(1)
-            predicted = torch.einsum("hk,hvk->hv", k_flat[token], decayed)
-            residual = beta_flat[token].unsqueeze(-1) * (v_flat[token] - predicted)
-            updated = decayed + residual.unsqueeze(-1) * k_flat[token].unsqueeze(1)
-            state[sequence] = updated.to(torch.bfloat16)
-            projected = torch.einsum(
-                "hk,hvk->hv", q_flat[token], state[sequence].float()
-            )
-            out[token] = (scale * projected).to(torch.bfloat16)
-            if (
-                checkpoint_every_n_tokens
-                and local_token % checkpoint_every_n_tokens == 0
-                and local_token < sequence_length
-            ):
-                checkpoints.append(state[sequence].clone())
-    result = (out.reshape_as(q), state)
-    if checkpoint_every_n_tokens:
-        return (*result, torch.stack(checkpoints))
-    return result
-
-
-def _h12_bf16_residual_carriers(torch, *, value, prediction, beta_logit):
-    """Apply the four BF16 residual carriers selected by the public H12 ABI."""
-
-    prediction_carrier = prediction.to(torch.bfloat16).float()
-    delta_carrier = (value - prediction_carrier).to(torch.bfloat16).float()
-    beta_carrier = torch.sigmoid(beta_logit).to(torch.bfloat16).float()
-    update_carrier = (
-        (beta_carrier.unsqueeze(-1) * delta_carrier).to(torch.bfloat16).float()
-    )
-    return prediction_carrier, delta_carrier, beta_carrier, update_carrier
-
-
 def test_h12_smoke_reference_residual_carriers_round_every_boundary_on_cpu():
     prediction = torch.tensor(
         [[-15.22768497, -1.95509577, 3.25501537, 0.3333]],
@@ -1521,81 +1862,6 @@ def test_h12_smoke_reference_residual_carriers_round_every_boundary_on_cpu():
     assert not torch.equal(update_carrier, unrounded_update)
 
 
-def _chunk16_debug_reference(
-    inputs, *, lower_bound=-5.0, scale=None, checkpoint_every_n_tokens=0
-):
-    """Clean-room H12 smoke reference for focused numerical diagnostics.
-
-    The recurrent state carrier stays in FP32 within each 16-token chunk, but
-    the state/K prediction, V-minus-prediction delta, sigmoid beta, and
-    post-beta update carrier each round through BF16.  A BF16 state snapshot
-    becomes the next chunk's carrier, while each output projects the unrounded
-    FP32 state for its token.  The public benchmark separately compares output
-    and complete final state against the pinned FlashKDA implementation.
-    """
-
-    q = inputs["q"]
-    batch_size, seq_len, num_heads, head_dim = q.shape
-    scale = head_dim**-0.5 if scale is None else scale
-    q_flat = F.normalize(q.float(), dim=-1).reshape(-1, num_heads, head_dim)
-    k_flat = F.normalize(inputs["k"].float(), dim=-1).reshape(-1, num_heads, head_dim)
-    v_flat = inputs["v"].float().reshape(-1, num_heads, head_dim)
-    g_flat = inputs["g"].float().reshape(-1, num_heads, head_dim)
-    beta_logits_flat = inputs["beta"].float().reshape(-1, num_heads)
-    gate = lower_bound * torch.sigmoid(
-        torch.exp(inputs["A_log"]).reshape(1, num_heads, 1)
-        * (g_flat + inputs["dt_bias"].reshape(1, num_heads, head_dim))
-    )
-    decay = torch.exp(gate)
-    if inputs["cu_seqlens"] is None:
-        offsets = [index * seq_len for index in range(batch_size + 1)]
-    else:
-        offsets = [int(value) for value in inputs["cu_seqlens"].tolist()]
-    if inputs["initial_state"] is None:
-        state = torch.zeros(
-            (len(offsets) - 1, num_heads, head_dim, head_dim),
-            dtype=torch.bfloat16,
-            device=q.device,
-        )
-    else:
-        state = inputs["initial_state"].clone()
-    out = torch.empty_like(q_flat)
-    checkpoints = []
-    for sequence in range(len(offsets) - 1):
-        if checkpoint_every_n_tokens:
-            checkpoints.append(state[sequence].clone())
-        carrier = state[sequence].float()
-        sequence_length = offsets[sequence + 1] - offsets[sequence]
-        for local_token, token in enumerate(
-            range(offsets[sequence], offsets[sequence + 1]), start=1
-        ):
-            decayed = carrier * decay[token].unsqueeze(1)
-            predicted = torch.einsum("hk,hvk->hv", k_flat[token], decayed)
-            _, _, _, update_carrier = _h12_bf16_residual_carriers(
-                torch,
-                value=v_flat[token],
-                prediction=predicted,
-                beta_logit=beta_logits_flat[token],
-            )
-            updated = decayed + update_carrier.unsqueeze(-1) * k_flat[token].unsqueeze(
-                1
-            )
-            state[sequence] = updated.to(torch.bfloat16)
-            projected = torch.einsum("hk,hvk->hv", q_flat[token], updated)
-            out[token] = (scale * projected).to(torch.bfloat16)
-            carrier = state[sequence].float() if local_token % 16 == 0 else updated
-            if (
-                checkpoint_every_n_tokens
-                and local_token % checkpoint_every_n_tokens == 0
-                and local_token < sequence_length
-            ):
-                checkpoints.append(state[sequence].clone())
-    result = (out.reshape_as(q), state)
-    if checkpoint_every_n_tokens:
-        return (*result, torch.stack(checkpoints))
-    return result
-
-
 @pytest.fixture
 def cuda_device():
     if not torch.cuda.is_available():
@@ -1611,6 +1877,21 @@ def flash_kda_device(cuda_device):
             "(SM100a; B200/GB200) or CC 10.3 (SM103a; B300/GB300)"
         )
     return cuda_device
+
+
+@pytest.fixture
+def prepared_launch_needs_jit():
+    """Skip a test of the prepared launch under ``FLASHINFER_DISABLE_JIT``: the
+    standard AOT build has none of its modules, so its calls keep other routes."""
+    if kda_prefill_api._FLASHINFER_JIT_DISABLED:
+        pytest.skip("the prepared launch needs JIT (FLASHINFER_DISABLE_JIT is set)")
+
+
+@pytest.fixture
+def small_bh_device(flash_kda_device):
+    if not is_cute_dsl_available():
+        pytest.skip("small-bh prefill requires the optional CuTe DSL runtime")
+    return flash_kda_device
 
 
 @pytest.mark.parametrize(
@@ -1795,6 +2076,1651 @@ def test_frozen_prefill_state_pool_eligibility_rejects_compact_fp32_state(
         )
 
 
+def _filled_fp32_state_pool(*, slots, num_heads, device):
+    pool = _make_padded_state_pool(
+        slots=slots, num_heads=num_heads, dtype=torch.float32, device=device
+    )
+    pool.copy_(0.1 * torch.randn(pool.shape, device=device))
+    return pool
+
+
+def _unrounded_state_reference(inputs, *, lower_bound=-5.0):
+    """``_reference`` for fixed-layout inputs, with a float64 state that is
+    never rounded to BF16, as an FP32-state kernel keeps it."""
+
+    q = inputs["q"]
+    batch_size, seq_len, num_heads, head_dim = q.shape
+    normalize = torch.nn.functional.normalize
+    q_flat = normalize(q.double(), dim=-1).reshape(-1, num_heads, head_dim)
+    k_flat = normalize(inputs["k"].double(), dim=-1).reshape(-1, num_heads, head_dim)
+    v_flat = inputs["v"].double().reshape(-1, num_heads, head_dim)
+    gate_input = inputs["g"].double().reshape(-1, num_heads, head_dim) + inputs[
+        "dt_bias"
+    ].double().reshape(1, num_heads, head_dim)
+    gate = lower_bound * torch.sigmoid(
+        torch.exp(inputs["A_log"].double()).reshape(1, num_heads, 1) * gate_input
+    )
+    decay = torch.exp(gate)
+    beta = torch.sigmoid(inputs["beta"].double().reshape(-1, num_heads))
+    state = inputs["initial_state"].double().clone()
+    out = torch.empty_like(q_flat)
+    for token in range(batch_size * seq_len):
+        sequence = token // seq_len
+        decayed = state[sequence] * decay[token].unsqueeze(1)
+        predicted = torch.einsum("hk,hvk->hv", k_flat[token], decayed)
+        residual = beta[token].unsqueeze(-1) * (v_flat[token] - predicted)
+        state[sequence] = decayed + residual.unsqueeze(-1) * k_flat[token].unsqueeze(1)
+        out[token] = head_dim**-0.5 * torch.einsum(
+            "hk,hvk->hv", q_flat[token], state[sequence]
+        )
+    return out.reshape(q.shape), state
+
+
+def _max_head_relative_error(actual, expected, *, head_axis):
+    """Largest per-head Frobenius-norm error relative to the expected head."""
+
+    expected = expected.double()
+    diff = (actual.double() - expected).movedim(head_axis, 0).flatten(1)
+    reference = expected.movedim(head_axis, 0).flatten(1)
+    return float((diff.norm(dim=1) / reference.norm(dim=1)).max())
+
+
+def _unrounded_pool_reference(
+    inputs, pool, state_indices, *, lower_bound, checkpoint_every_n_tokens=0
+):
+    """The FP64 token recurrence of every sequence from its pool slot, fixed or
+    packed, with a state that is never rounded; returns the output and the
+    final state of each sequence and, with ``checkpoint_every_n_tokens``, the
+    checkpoint rows: the state entering each block of that many tokens of a
+    sequence, sequence by sequence."""
+
+    q = inputs["q"]
+    batch_size, seq_len, num_heads, head_dim = q.shape
+    normalize = torch.nn.functional.normalize
+    q_flat = normalize(q.double(), dim=-1).reshape(-1, num_heads, head_dim)
+    k_flat = normalize(inputs["k"].double(), dim=-1).reshape(-1, num_heads, head_dim)
+    v_flat = inputs["v"].double().reshape(-1, num_heads, head_dim)
+    gate_input = inputs["g"].double().reshape(-1, num_heads, head_dim) + inputs[
+        "dt_bias"
+    ].double().reshape(1, num_heads, head_dim)
+    rate = torch.exp(inputs["A_log"].double()).reshape(1, num_heads, 1)
+    if lower_bound is None:
+        gate = -rate * torch.nn.functional.softplus(gate_input)
+    else:
+        gate = lower_bound * torch.sigmoid(rate * gate_input)
+    decay = torch.exp(gate)
+    beta = torch.sigmoid(inputs["beta"].double().reshape(-1, num_heads))
+    if inputs["cu_seqlens"] is None:
+        offsets = [index * seq_len for index in range(batch_size + 1)]
+    else:
+        offsets = [int(value) for value in inputs["cu_seqlens"].tolist()]
+    out = torch.empty_like(q_flat)
+    states = []
+    rows = []
+    for sequence, slot in enumerate(state_indices.tolist()):
+        state = pool[slot].double().clone()
+        for token in range(offsets[sequence], offsets[sequence + 1]):
+            if (
+                checkpoint_every_n_tokens
+                and (token - offsets[sequence]) % checkpoint_every_n_tokens == 0
+            ):
+                rows.append(state.clone())
+            state.mul_(decay[token].unsqueeze(1))
+            predicted = torch.einsum("hk,hvk->hv", k_flat[token], state)
+            residual = beta[token].unsqueeze(-1) * (v_flat[token] - predicted)
+            state.add_(residual.unsqueeze(-1) * k_flat[token].unsqueeze(1))
+            out[token] = head_dim**-0.5 * torch.einsum(
+                "hk,hvk->hv", q_flat[token], state
+            )
+        states.append(state)
+    if checkpoint_every_n_tokens:
+        return out.reshape(q.shape), torch.stack(states), torch.stack(rows)
+    return out.reshape(q.shape), torch.stack(states)
+
+
+@pytest.mark.parametrize("lower_bound", [None, -5.0], ids=["unbounded", "bounded"])
+@pytest.mark.parametrize("packed", [False, True], ids=["fixed", "packed"])
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_fp32_pool_runs_the_prepared_bf16_launch(
+    flash_kda_device, monkeypatch, packed, lower_bound
+):
+    """An FP32 pool runs on the prepared BF16 launch with ``lower_bound=None``,
+    and with a lower bound, an explicit workspace and at most 64 sequence x
+    head tasks.
+
+    ``backend="cake"`` gives the bits of
+    :func:`flashinfer.prepare_bf16_kda_prefill` on the same tensors, and so
+    does ``backend="auto"`` without a lower bound. With one, ``"auto"`` can
+    select cuDNN or a CuTe DSL kernel, so its output and slots are held to the
+    FP64 bound instead. Slots outside ``ssm_state_indices`` keep their bits,
+    and the output and the indexed slots match an FP64 recurrence whose state
+    is never rounded. An eager bounded call on the stream's workspace keeps
+    the FP32-state routes.
+    """
+
+    seq_lens = [17, 33, 1056] if packed else [1056, 1056]
+    num_heads = 6
+    inputs = _make_inputs(
+        seq_lens=seq_lens, num_heads=num_heads, packed=packed, seed=23_059
+    )
+    # A state that outlives each 32-token chunk, so a wrong slot or carried
+    # state cannot hide; unbounded, 1056 tokens take the owner/helper split.
+    inputs["dt_bias"].sub_(6.0)
+    pool = _filled_fp32_state_pool(
+        slots=5, num_heads=num_heads, device=flash_kda_device
+    )
+    state_indices = torch.tensor(
+        [3, 1, 4][: len(seq_lens)], dtype=torch.int32, device=flash_kda_device
+    )
+    eligibility_kwargs = _frozen_prefill_eligibility_kwargs(
+        {**inputs, "initial_state": pool},
+        output=torch.empty_like(inputs["q"]),
+        state_indices=state_indices,
+    )
+    eligibility_kwargs["lower_bound"] = lower_bound
+    assert kda_prefill_api._flash_kda_prefill_is_eligible(**eligibility_kwargs)
+    expected_output, expected_states = _unrounded_pool_reference(
+        inputs, pool, state_indices, lower_bound=lower_bound
+    )
+
+    pools = {}
+    for name in ("prepared", "cake", "auto"):
+        pools[name] = _make_padded_state_pool(
+            slots=5, num_heads=num_heads, dtype=torch.float32, device=flash_kda_device
+        )
+        pools[name].copy_(pool)
+    prepared_output = torch.empty_like(inputs["q"])
+    packed_kwargs = (
+        {"cu_seqlens": inputs["cu_seqlens"], "sequence_lengths": tuple(seq_lens)}
+        if packed
+        else {}
+    )
+    flashinfer.prepare_bf16_kda_prefill(
+        inputs["q"],
+        inputs["k"],
+        inputs["v"],
+        inputs["g"],
+        inputs["beta"],
+        A_log=inputs["A_log"],
+        dt_bias=inputs["dt_bias"],
+        out=prepared_output,
+        initial_state=pools["prepared"],
+        final_state=pools["prepared"],
+        lower_bound=lower_bound,
+        state_indices=state_indices,
+        **packed_kwargs,
+    ).launch()
+    selected = state_indices.long()
+    unselected = [slot for slot in range(5) if slot not in state_indices.tolist()]
+    for backend in ("cake", "auto"):
+        actual_output, actual_state = recurrent_kda(
+            **_strict_prefill_kwargs(
+                {**inputs, "initial_state": pools[backend]}, lower_bound=lower_bound
+            ),
+            ssm_state_indices=state_indices,
+            output=torch.empty_like(inputs["q"]),
+            output_final_state=True,
+            prefill_workspace=(
+                None
+                if lower_bound is None
+                else RecurrentKDAPrefillWorkspace(flash_kda_device)
+            ),
+            backend=backend,
+        )
+        assert actual_state is pools[backend]
+        assert torch.equal(pools[backend][unselected], pool[unselected])
+        if backend == "auto" and lower_bound is not None:
+            assert (
+                _max_head_relative_error(actual_output, expected_output, head_axis=2)
+                < 2e-2
+            )
+            assert (
+                _max_head_relative_error(
+                    pools[backend][selected], expected_states, head_axis=1
+                )
+                < 2e-2
+            )
+            continue
+        assert torch.equal(actual_output, prepared_output)
+        assert torch.equal(pools[backend], pools["prepared"])
+
+    assert (
+        _max_head_relative_error(prepared_output, expected_output, head_axis=2) < 2e-2
+    )
+    assert (
+        _max_head_relative_error(
+            pools["prepared"][selected], expected_states, head_axis=1
+        )
+        < 2e-2
+    )
+    if lower_bound is None:
+        return
+
+    def prepared_launch(**kwargs):
+        raise AssertionError("an eager bounded call took the prepared launch")
+
+    monkeypatch.setattr(kda_prefill_api, "_run_prepared_kda_bridge", prepared_launch)
+    eager_pool = _make_padded_state_pool(
+        slots=5, num_heads=num_heads, dtype=torch.float32, device=flash_kda_device
+    )
+    eager_pool.copy_(pool)
+    eager_output, _ = recurrent_kda(
+        **_strict_prefill_kwargs(
+            {**inputs, "initial_state": eager_pool}, lower_bound=lower_bound
+        ),
+        ssm_state_indices=state_indices,
+        output=torch.empty_like(inputs["q"]),
+        output_final_state=True,
+        backend="cake",
+    )
+    assert _max_head_relative_error(eager_output, expected_output, head_axis=2) < 2e-2
+    assert (
+        _max_head_relative_error(eager_pool[selected], expected_states, head_axis=1)
+        < 2e-2
+    )
+
+
+def _bridge_policy(**overrides):
+    call = dict(
+        compute_capability=(10, 3),
+        lower_bound=None,
+        state_dtype=torch.float32,
+        has_checkpoints=False,
+        fixed_layout=False,
+        num_sequences=2,
+        num_heads=8,
+        max_sequence_length=1024,
+        has_affine_plan=False,
+        explicit_workspace=False,
+    )
+    call.update(overrides)
+    state_dtype = call.pop("state_dtype")
+    return kda_prefill_api._prepared_kda_bridge_compute_dtype(
+        initial_state=torch.empty(0, dtype=state_dtype), **call
+    )
+
+
+_BF16 = {"state_dtype": torch.bfloat16}
+_BOUNDED = {"lower_bound": -5.0}
+_EXPLICIT = {"explicit_workspace": True}
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        pytest.param({}, "bf16", id="fp32"),
+        pytest.param({"compute_capability": (10, 0)}, "bf16", id="fp32-sm100"),
+        pytest.param({**_BF16, "max_sequence_length": 3072}, "bf16", id="bf16-eager"),
+        pytest.param(
+            {**_BF16, "max_sequence_length": 3071}, None, id="bf16-eager-short"
+        ),
+        pytest.param(
+            {
+                **_BF16,
+                "num_sequences": 4,
+                "num_heads": 9,
+                "max_sequence_length": 8192,
+            },
+            None,
+            id="bf16-eager-wide",
+        ),
+        pytest.param({**_BF16, **_EXPLICIT}, "bf16", id="bf16-explicit"),
+        pytest.param(
+            {**_BF16, **_EXPLICIT, "max_sequence_length": 1023},
+            None,
+            id="bf16-explicit-short",
+        ),
+        pytest.param(
+            {**_BF16, **_EXPLICIT, "num_sequences": 1, "num_heads": 32},
+            "bf16",
+            id="bf16-explicit-32",
+        ),
+        pytest.param(
+            {
+                **_BF16,
+                **_EXPLICIT,
+                "num_sequences": 3,
+                "num_heads": 11,
+                "max_sequence_length": 2047,
+            },
+            None,
+            id="bf16-explicit-33-short",
+        ),
+        pytest.param(
+            {
+                **_BF16,
+                **_EXPLICIT,
+                "num_sequences": 2,
+                "num_heads": 32,
+                "max_sequence_length": 2048,
+            },
+            "bf16",
+            id="bf16-explicit-64",
+        ),
+        pytest.param(
+            {
+                **_BF16,
+                **_EXPLICIT,
+                "num_sequences": 4,
+                "num_heads": 17,
+                "max_sequence_length": 8192,
+            },
+            None,
+            id="bf16-wide",
+        ),
+        pytest.param(
+            {**_BF16, **_EXPLICIT, "has_affine_plan": True}, "bf16", id="bf16-affine"
+        ),
+        pytest.param(
+            {**_BF16, "max_sequence_length": 8192, "has_affine_plan": True},
+            None,
+            id="bf16-eager-affine",
+        ),
+        pytest.param(
+            {**_BF16, **_EXPLICIT, "compute_capability": (10, 0)},
+            "bf16",
+            id="bf16-sm100",
+        ),
+        pytest.param(
+            {
+                **_BOUNDED,
+                **_EXPLICIT,
+                "num_sequences": 4,
+                "num_heads": 16,
+                "max_sequence_length": 512,
+            },
+            "bf16",
+            id="bounded",
+        ),
+        pytest.param(
+            {
+                **_BOUNDED,
+                "num_sequences": 4,
+                "num_heads": 16,
+                "max_sequence_length": 8192,
+            },
+            None,
+            id="bounded-eager",
+        ),
+        pytest.param(
+            {**_BOUNDED, **_EXPLICIT, "num_sequences": 4, "num_heads": 17},
+            None,
+            id="bounded-wide",
+        ),
+        pytest.param(
+            {
+                **_BOUNDED,
+                **_EXPLICIT,
+                "fixed_layout": True,
+                "num_sequences": 1,
+                "num_heads": 63,
+            },
+            "bf16",
+            id="bounded-fixed-63",
+        ),
+        pytest.param(
+            {
+                **_BOUNDED,
+                **_EXPLICIT,
+                "fixed_layout": True,
+                "num_sequences": 1,
+                "num_heads": 64,
+            },
+            None,
+            id="bounded-fixed-64",
+        ),
+        pytest.param(
+            {**_BOUNDED, **_EXPLICIT, "max_sequence_length": 511},
+            None,
+            id="bounded-short",
+        ),
+        pytest.param({"lower_bound": -6.0, **_EXPLICIT}, None, id="bound-below-5"),
+        pytest.param({**_BOUNDED, **_EXPLICIT, **_BF16}, None, id="bounded-bf16"),
+        pytest.param(
+            {**_BOUNDED, **_EXPLICIT, "compute_capability": (10, 0)},
+            "bf16",
+            id="bounded-sm100",
+        ),
+    ],
+)
+def test_prepared_launch_serves_the_measured_regions(monkeypatch, overrides, expected):
+    """On SM100 and SM103 the prepared launch serves an FP32 state with
+    ``lower_bound=None``, and with an explicit workspace an FP32 pool with a
+    bound in [-5, 0) from 512 tokens, up to 64 tasks (fewer in the fixed
+    layout). It also serves a BF16 state with ``lower_bound=None``: eagerly from
+    3072 tokens and up to 32 sequence x head tasks, unless the affine export
+    takes the call, and with an explicit workspace from 1024 tokens at up to 32
+    tasks and from 2048 tokens at up to 64. State checkpoints keep the other
+    routes."""
+
+    monkeypatch.setattr(kda_prefill_api, "_FLASHINFER_JIT_DISABLED", False)
+    assert _bridge_policy(**overrides) == expected
+    assert _bridge_policy(**overrides, has_checkpoints=True) is None
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        pytest.param({}, "bf16", id="fp32"),
+        pytest.param({**_BF16, "max_sequence_length": 3072}, None, id="bf16-eager"),
+        pytest.param({**_BF16, **_EXPLICIT}, None, id="bf16-explicit"),
+        pytest.param(
+            {
+                **_BOUNDED,
+                **_EXPLICIT,
+                "num_sequences": 4,
+                "num_heads": 16,
+                "max_sequence_length": 512,
+            },
+            None,
+            id="bounded",
+        ),
+    ],
+)
+def test_prepared_launch_without_jit_keeps_the_calls_of_other_cake_routes(
+    monkeypatch, overrides, expected
+):
+    """The standard AOT build has no module of the prepared launch, so with
+    ``FLASHINFER_DISABLE_JIT`` set the BF16-state and bounded calls keep their
+    other Cake routes."""
+
+    monkeypatch.setattr(kda_prefill_api, "_FLASHINFER_JIT_DISABLED", True)
+    assert _bridge_policy(**overrides) == expected
+
+
+def test_cake_takes_an_unbounded_fp32_state_pool_only_with_jit(
+    flash_kda_device, monkeypatch
+):
+    """Only the prepared launch serves an FP32 state pool with
+    ``lower_bound=None``. With ``FLASHINFER_DISABLE_JIT`` set, Cake declines
+    such a call, and since no other backend takes it, ``backend="cake"`` and
+    ``backend="auto"`` raise ValueError and leave the pool unchanged. A
+    bounded call stays eligible."""
+
+    monkeypatch.setattr(kda_prefill_api, "_FLASHINFER_JIT_DISABLED", False)
+    inputs = _make_inputs(seq_lens=[17, 33], num_heads=6, packed=True, seed=23_077)
+    inputs["initial_state"] = _filled_fp32_state_pool(
+        slots=5, num_heads=6, device=flash_kda_device
+    )
+    state_indices = torch.tensor([3, 1], dtype=torch.int32, device=flash_kda_device)
+    eligibility_kwargs = _frozen_prefill_eligibility_kwargs(
+        inputs,
+        output=torch.empty_like(inputs["q"]),
+        state_indices=state_indices,
+    )
+    eligibility_kwargs["lower_bound"] = None
+    assert kda_prefill_api._flash_kda_prefill_is_eligible(**eligibility_kwargs)
+    monkeypatch.setattr(kda_prefill_api, "_FLASHINFER_JIT_DISABLED", True)
+    assert not kda_prefill_api._flash_kda_prefill_is_eligible(**eligibility_kwargs)
+
+    def prepared_launch(**kwargs):
+        raise AssertionError("an unbounded FP32 pool took the prepared launch")
+
+    # A module that an earlier test loaded would let the prepared launch run.
+    monkeypatch.setattr(kda_prefill_api, "_run_prepared_kda_bridge", prepared_launch)
+    pool_before = inputs["initial_state"].clone()
+    for backend, message in (
+        ("cake", "backend='cake' does not support"),
+        ("auto", "found no prefill backend"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            recurrent_kda(
+                **_strict_prefill_kwargs(inputs, lower_bound=None),
+                ssm_state_indices=state_indices,
+                output=torch.empty_like(inputs["q"]),
+                backend=backend,
+            )
+    assert torch.equal(inputs["initial_state"], pool_before)
+    eligibility_kwargs["lower_bound"] = -5.0
+    assert kda_prefill_api._flash_kda_prefill_is_eligible(**eligibility_kwargs)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["eager", "explicit"])
+@pytest.mark.parametrize("indexed", [False, True], ids=["compact", "indexed"])
+@pytest.mark.parametrize("packed", [False, True], ids=["fixed", "packed"])
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_unbounded_bf16_state_runs_the_prepared_launch_on_fp32_slots(
+    flash_kda_device, packed, indexed, explicit
+):
+    """With ``lower_bound=None``, a BF16 state runs on the prepared BF16 launch
+    through FP32 copies of its slots: eagerly with a 4128-token sequence, and
+    with an explicit workspace from a 1056-token one.
+
+    ``backend="cake"`` and ``backend="auto"`` give the output of
+    :func:`flashinfer.prepare_bf16_kda_prefill` on FP32 copies of the selected
+    slots, and write its final states rounded to BF16 into those slots. Other
+    slots keep their bits, and the output and the slots match an FP64
+    recurrence.
+    """
+
+    longest = 1056 if explicit else 4128
+    # 18 sequence x head tasks: at up to 16, the prepared API takes the affine
+    # split composite for the long fixed sequences, which an eager call skips.
+    seq_lens = [17, 33, longest] if packed else [longest] * 3
+    num_sequences = len(seq_lens)
+    num_heads = 6
+    inputs = _make_inputs(
+        seq_lens=seq_lens, num_heads=num_heads, packed=packed, seed=23_064
+    )
+    inputs["dt_bias"].sub_(6.0)
+    slots = 5 if indexed else num_sequences
+    pool = _make_padded_state_pool(
+        slots=slots, num_heads=num_heads, dtype=torch.bfloat16, device=flash_kda_device
+    )
+    pool.copy_(0.1 * torch.randn(pool.shape, device=flash_kda_device))
+    identity = torch.arange(num_sequences, dtype=torch.int32, device=flash_kda_device)
+    state_indices = (
+        torch.tensor(
+            [3, 1, 4][:num_sequences], dtype=torch.int32, device=flash_kda_device
+        )
+        if indexed
+        else None
+    )
+    selected = (identity if state_indices is None else state_indices).long()
+    eligibility_kwargs = _frozen_prefill_eligibility_kwargs(
+        {**inputs, "initial_state": pool},
+        output=torch.empty_like(inputs["q"]),
+        state_indices=state_indices,
+    )
+    eligibility_kwargs["lower_bound"] = None
+    assert kda_prefill_api._flash_kda_prefill_is_eligible(**eligibility_kwargs)
+    expected_output, expected_states = _unrounded_pool_reference(
+        inputs, pool, selected, lower_bound=None
+    )
+
+    staged = pool[selected].float()
+    prepared_output = torch.empty_like(inputs["q"])
+    packed_kwargs = (
+        {"cu_seqlens": inputs["cu_seqlens"], "sequence_lengths": tuple(seq_lens)}
+        if packed
+        else {}
+    )
+    flashinfer.prepare_bf16_kda_prefill(
+        inputs["q"],
+        inputs["k"],
+        inputs["v"],
+        inputs["g"],
+        inputs["beta"],
+        A_log=inputs["A_log"],
+        dt_bias=inputs["dt_bias"],
+        out=prepared_output,
+        initial_state=staged,
+        final_state=staged,
+        lower_bound=None,
+        state_indices=identity,
+        **packed_kwargs,
+    ).launch()
+    expected_pool = pool.clone()
+    expected_pool[selected] = staged.bfloat16()
+    for backend in ("cake", "auto"):
+        state_pool = _make_padded_state_pool(
+            slots=slots,
+            num_heads=num_heads,
+            dtype=torch.bfloat16,
+            device=flash_kda_device,
+        )
+        state_pool.copy_(pool)
+        actual_output, actual_state = recurrent_kda(
+            **_strict_prefill_kwargs(
+                {**inputs, "initial_state": state_pool}, lower_bound=None
+            ),
+            ssm_state_indices=state_indices,
+            output=torch.empty_like(inputs["q"]),
+            output_final_state=True,
+            prefill_workspace=(
+                RecurrentKDAPrefillWorkspace(flash_kda_device) if explicit else None
+            ),
+            backend=backend,
+        )
+        assert actual_state is state_pool
+        assert torch.equal(actual_output, prepared_output)
+        assert torch.equal(state_pool, expected_pool)
+
+    assert (
+        _max_head_relative_error(prepared_output, expected_output, head_axis=2) < 2e-2
+    )
+    assert (
+        _max_head_relative_error(expected_pool[selected], expected_states, head_axis=1)
+        < 2e-2
+    )
+
+
+@pytest.mark.parametrize(
+    "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
+)
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_unbounded_pool_prepared_launch_replays_in_a_cuda_graph(
+    flash_kda_device, state_dtype
+):
+    """A workspace warmed on the capture stream captures the prepared launch,
+    with the FP32 copies of a BF16 state's slots, and a replay gives the bits
+    of an eager call."""
+
+    num_heads = 4
+    inputs = _make_inputs(
+        seq_lens=[1056], num_heads=num_heads, packed=True, seed=23_063
+    )
+    inputs["dt_bias"].sub_(6.0)
+    pool = _make_padded_state_pool(
+        slots=2, num_heads=num_heads, dtype=state_dtype, device=flash_kda_device
+    )
+    pool.copy_(0.1 * torch.randn(pool.shape, device=flash_kda_device))
+    state_indices = torch.tensor([1], dtype=torch.int32, device=flash_kda_device)
+
+    def pool_copy():
+        copy = _make_padded_state_pool(
+            slots=2, num_heads=num_heads, dtype=state_dtype, device=flash_kda_device
+        )
+        return copy.copy_(pool)
+
+    def call(state_pool, output, workspace):
+        return recurrent_kda(
+            **_strict_prefill_kwargs(
+                {**inputs, "initial_state": state_pool}, lower_bound=None
+            ),
+            ssm_state_indices=state_indices,
+            output=output,
+            output_final_state=True,
+            prefill_workspace=workspace,
+            backend="cake",
+        )
+
+    eager_pool = pool_copy()
+    eager_output = torch.empty_like(inputs["q"])
+    call(eager_pool, eager_output, RecurrentKDAPrefillWorkspace(flash_kda_device))
+
+    graph_pool = pool_copy()
+    graph_output = torch.empty_like(inputs["q"])
+    workspace = RecurrentKDAPrefillWorkspace(flash_kda_device)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        call(graph_pool, graph_output, workspace)
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        call(graph_pool, graph_output, workspace)
+    graph_pool.copy_(pool)
+    graph_output.zero_()
+    torch.cuda.synchronize()
+    graph.replay()
+    torch.cuda.synchronize()
+
+    assert torch.equal(graph_output, eager_output)
+    assert torch.equal(graph_pool, eager_pool)
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["eager", "explicit"])
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_eager_bridge_calls_keep_the_sequential_body(flash_kda_device, explicit):
+    """An eager call builds its prepared launch on every forward step, so it
+    keeps the sequential body where the affine split composite serves the
+    same call with an explicit workspace.
+
+    One 4352-token sequence at 16 heads with ``lower_bound=None``, an FP32
+    pool and beta as serving allocators hand it over (a slice of a wider row)
+    takes the composite with an explicit workspace and the sequential body
+    eagerly. Both match an FP64 recurrence.
+    """
+
+    num_heads = 16
+    inputs = _make_inputs(
+        seq_lens=[4352], num_heads=num_heads, packed=True, seed=23_071
+    )
+    inputs["dt_bias"].sub_(6.0)
+    wide = torch.zeros(
+        (*inputs["beta"].shape[:2], num_heads + 24),
+        dtype=inputs["beta"].dtype,
+        device=flash_kda_device,
+    )
+    wide[..., 8 : 8 + num_heads].copy_(inputs["beta"])
+    inputs["beta"] = wide[..., 8 : 8 + num_heads]
+    pool = _filled_fp32_state_pool(
+        slots=2, num_heads=num_heads, device=flash_kda_device
+    )
+    state_indices = torch.tensor([1], dtype=torch.int32, device=flash_kda_device)
+    expected_output, expected_states = _unrounded_pool_reference(
+        inputs, pool, state_indices, lower_bound=None
+    )
+
+    workspace = RecurrentKDAPrefillWorkspace(flash_kda_device) if explicit else None
+    state_pool = _make_padded_state_pool(
+        slots=2, num_heads=num_heads, dtype=torch.float32, device=flash_kda_device
+    )
+    state_pool.copy_(pool)
+    output, _ = recurrent_kda(
+        **_strict_prefill_kwargs(
+            {**inputs, "initial_state": state_pool}, lower_bound=None
+        ),
+        ssm_state_indices=state_indices,
+        output=torch.empty_like(inputs["q"]),
+        output_final_state=True,
+        prefill_workspace=workspace,
+        backend="cake",
+    )
+    if workspace is None:
+        workspace = kda_prefill_api._get_stream_workspace(inputs["q"].device)
+    prepared, _ = next(reversed(workspace._prepared_plan_cache._entries.values()))
+    assert ("affine" in str(prepared.schedule)) == explicit
+    assert _max_head_relative_error(output, expected_output, head_axis=2) < 2e-2
+    assert (
+        _max_head_relative_error(
+            state_pool[state_indices.long()], expected_states, head_axis=1
+        )
+        < 2e-2
+    )
+
+
+@pytest.mark.parametrize(
+    "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
+)
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_stream_workspace_keeps_the_tensors_of_its_last_call_only(
+    flash_kda_device, state_dtype
+):
+    """The stream's own workspace keeps the prepared launch of each eager call
+    structure, but the tensors of its last call at most.
+
+    A call with new tensors of the same structure hits the cached launch and
+    gives the bits of the first call. A call of another structure lets go of
+    the tensors of the calls before it, so those the caller dropped are
+    freed; its own launch, which had let go of its tensors, rebinds all of
+    them and gives the bits of its first call.
+    """
+
+    num_heads = 6
+    pool = _make_padded_state_pool(
+        slots=5, num_heads=num_heads, dtype=state_dtype, device=flash_kda_device
+    )
+    pool.copy_(0.1 * torch.randn(pool.shape, device=flash_kda_device))
+    state_indices = torch.tensor([3, 1, 4], dtype=torch.int32, device=flash_kda_device)
+
+    def call(seq_lens):
+        tensors = _make_inputs(
+            seq_lens=seq_lens, num_heads=num_heads, packed=True, seed=23_072
+        )
+        tensors["dt_bias"].sub_(6.0)
+        tensors["initial_state"] = _make_padded_state_pool(
+            slots=5, num_heads=num_heads, dtype=state_dtype, device=flash_kda_device
+        ).copy_(pool)
+        tensors["output"] = torch.empty_like(tensors["q"])
+        recurrent_kda(
+            **_strict_prefill_kwargs(tensors, lower_bound=None),
+            ssm_state_indices=state_indices,
+            output_final_state=True,
+            backend="cake",
+        )
+        return tensors
+
+    # The caller keeps the tensors of these two calls, so a launch that kept
+    # later tensors could not free these in exchange.
+    first, other = [17, 33, 4128], [33, 17, 4128]
+    kept_other, kept_first = call(other), call(first)
+    cache = kda_prefill_api._get_stream_workspace(flash_kda_device)._prepared_plan_cache
+    hits, misses = cache.hits, cache.misses
+    allocated = torch.cuda.memory_allocated(flash_kda_device)
+    second = call(first)
+    assert torch.equal(second["output"], kept_first["output"])
+    assert torch.equal(second["initial_state"], kept_first["initial_state"])
+    del second
+    last = call(other)
+    assert (cache.hits, cache.misses) == (hits + 2, misses)
+    assert torch.equal(last["output"], kept_other["output"])
+    assert torch.equal(last["initial_state"], kept_other["initial_state"])
+
+    gc.collect()
+    last_bytes = sum(tensor.untyped_storage().nbytes() for tensor in last.values())
+    assert last_bytes > 16 << 20
+    assert (
+        torch.cuda.memory_allocated(flash_kda_device) - allocated - last_bytes < 1 << 20
+    )
+
+
+@pytest.mark.parametrize(
+    "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
+)
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_stream_workspace_lets_go_of_a_repeated_calls_tensors(
+    flash_kda_device, state_dtype
+):
+    """A call repeated on the same tensors launches its binding twice, and the
+    second launch exports those tensors for reuse; a call of another structure
+    lets go of them too, so they are freed when the caller drops them.
+    """
+
+    if state_dtype == torch.bfloat16 and (
+        torch.cuda.get_device_capability(flash_kda_device) != (10, 3)
+    ):
+        pytest.skip("a BF16 state takes the prepared launch on SM103")
+    num_heads = 6
+    state_indices = torch.tensor([3, 1, 4], dtype=torch.int32, device=flash_kda_device)
+
+    def tensors(seq_lens):
+        result = _make_inputs(
+            seq_lens=seq_lens, num_heads=num_heads, packed=True, seed=23_076
+        )
+        result["dt_bias"].sub_(6.0)
+        result["initial_state"] = _make_padded_state_pool(
+            slots=5, num_heads=num_heads, dtype=state_dtype, device=flash_kda_device
+        )
+        result["initial_state"].copy_(
+            0.1 * torch.randn(result["initial_state"].shape, device=flash_kda_device)
+        )
+        result["output"] = torch.empty_like(result["q"])
+        return result
+
+    def call(inputs):
+        recurrent_kda(
+            **_strict_prefill_kwargs(inputs, lower_bound=None),
+            ssm_state_indices=state_indices,
+            output_final_state=True,
+            backend="cake",
+        )
+
+    # Sequence lengths that no other test uses: the first call builds a launch.
+    first = tensors([21, 29, 4128])
+    call(first)
+    cache = kda_prefill_api._get_stream_workspace(flash_kda_device)._prepared_plan_cache
+    fast_hits = cache.fast_hits
+    call(first)
+    assert cache.fast_hits == fast_hits + 1
+    call(tensors([29, 21, 4128]))
+    torch.cuda.synchronize()
+    first_bytes = sum(tensor.untyped_storage().nbytes() for tensor in first.values())
+    gc.collect()
+    allocated = torch.cuda.memory_allocated(flash_kda_device)
+    del first
+    gc.collect()
+    assert first_bytes > 16 << 20
+    assert allocated - torch.cuda.memory_allocated(flash_kda_device) >= first_bytes
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["eager", "explicit"])
+@pytest.mark.parametrize(
+    "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
+)
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_bridge_calls_take_parameters_and_inference_states(
+    flash_kda_device, state_dtype, explicit
+):
+    """Tensors with autograd metadata run on the prepared launch as plain
+    tensors do.
+
+    In grad mode, ``A_log`` and ``dt_bias`` parameters that require grad build
+    the launch of a call; a plain call, a state pool made in inference mode and
+    a state pool that requires grad then give its bits. The pool that requires
+    grad stays a leaf, and a later plain call leaves its pool without autograd
+    history. A call of a new structure builds its launch from a state pool
+    that requires grad and matches an FP64 recurrence.
+    """
+
+    num_heads = 6
+    # Sequence lengths that no other test uses: the first call builds a launch.
+    inputs = _make_inputs(
+        seq_lens=[19, 31, 4128], num_heads=num_heads, packed=True, seed=23_073
+    )
+    inputs["dt_bias"].sub_(6.0)
+    pool = _make_padded_state_pool(
+        slots=5, num_heads=num_heads, dtype=state_dtype, device=flash_kda_device
+    )
+    pool.copy_(0.1 * torch.randn(pool.shape, device=flash_kda_device))
+    state_indices = torch.tensor([3, 1, 4], dtype=torch.int32, device=flash_kda_device)
+    workspace = RecurrentKDAPrefillWorkspace(flash_kda_device) if explicit else None
+
+    def pool_copy():
+        return _make_padded_state_pool(
+            slots=5, num_heads=num_heads, dtype=state_dtype, device=flash_kda_device
+        ).copy_(pool)
+
+    def call(tensors, state_pool):
+        output, _ = recurrent_kda(
+            **_strict_prefill_kwargs(
+                {**tensors, "initial_state": state_pool}, lower_bound=None
+            ),
+            ssm_state_indices=state_indices,
+            output=torch.empty_like(tensors["q"]),
+            output_final_state=True,
+            prefill_workspace=workspace,
+            backend="cake",
+        )
+        return output
+
+    parameters = {
+        name: torch.nn.Parameter(inputs[name].clone()) for name in ("A_log", "dt_bias")
+    }
+    built_pool = pool_copy()
+    built_output = call({**inputs, **parameters}, built_pool)
+    cache = (
+        kda_prefill_api._get_stream_workspace(flash_kda_device)
+        if workspace is None
+        else workspace
+    )._prepared_plan_cache
+    hits = cache.hits
+    with torch.inference_mode():
+        inference_pool = pool_copy()
+    assert inference_pool.is_inference()
+    grad_pool = pool_copy().requires_grad_()
+    for state_pool in (pool_copy(), inference_pool, grad_pool):
+        assert torch.equal(call(inputs, state_pool), built_output)
+        assert torch.equal(state_pool.detach(), built_pool)
+    assert cache.hits == hits + 3
+    assert grad_pool.is_leaf and grad_pool.requires_grad
+
+    again_pool = pool_copy()
+    assert torch.equal(call(inputs, again_pool), built_output)
+    assert torch.equal(again_pool, built_pool)
+    assert again_pool.grad_fn is None
+
+    reordered = _make_inputs(
+        seq_lens=[31, 19, 4128], num_heads=num_heads, packed=True, seed=23_073
+    )
+    reordered["dt_bias"].sub_(6.0)
+    expected_output, expected_states = _unrounded_pool_reference(
+        reordered, pool, state_indices, lower_bound=None
+    )
+    reordered_pool = pool_copy().requires_grad_()
+    output = call(reordered, reordered_pool)
+    assert _max_head_relative_error(output, expected_output, head_axis=2) < 2e-2
+    assert (
+        _max_head_relative_error(
+            reordered_pool.detach()[state_indices.long()], expected_states, head_axis=1
+        )
+        < 2e-2
+    )
+
+
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_bridge_beta_off_the_tma_address_grid_matches_an_aligned_beta(
+    flash_kda_device,
+):
+    """A beta that starts off the 16-byte grid of a TMA descriptor runs from
+    the prepared launch's carrier.
+
+    Serving allocators hand beta over as a slice of a wider row, which can
+    start at any element. A slice at element 7 gives the bits of the same
+    values in the slice at element 8, which the launch reads in place, and
+    both match an FP64 recurrence.
+    """
+
+    num_heads = 8
+    inputs = _make_inputs(
+        seq_lens=[1056], num_heads=num_heads, packed=True, seed=23_074
+    )
+    inputs["dt_bias"].sub_(6.0)
+    pool = _filled_fp32_state_pool(
+        slots=2, num_heads=num_heads, device=flash_kda_device
+    )
+    state_indices = torch.tensor([1], dtype=torch.int32, device=flash_kda_device)
+    expected_output, expected_states = _unrounded_pool_reference(
+        inputs, pool, state_indices, lower_bound=None
+    )
+
+    def call(start):
+        wide = torch.zeros(
+            (*inputs["beta"].shape[:2], 32),
+            dtype=inputs["beta"].dtype,
+            device=flash_kda_device,
+        )
+        beta = wide[..., start : start + num_heads].copy_(inputs["beta"])
+        state_pool = _make_padded_state_pool(
+            slots=2, num_heads=num_heads, dtype=torch.float32, device=flash_kda_device
+        ).copy_(pool)
+        output, _ = recurrent_kda(
+            **_strict_prefill_kwargs(
+                {**inputs, "beta": beta, "initial_state": state_pool},
+                lower_bound=None,
+            ),
+            ssm_state_indices=state_indices,
+            output=torch.empty_like(inputs["q"]),
+            output_final_state=True,
+            backend="cake",
+        )
+        return output, state_pool, beta.data_ptr() % 16
+
+    aligned_output, aligned_pool, aligned_offset = call(8)
+    output, state_pool, offset = call(7)
+    assert (aligned_offset, offset) == (0, 14)
+    assert torch.equal(output, aligned_output)
+    assert torch.equal(state_pool, aligned_pool)
+    assert _max_head_relative_error(output, expected_output, head_axis=2) < 2e-2
+    assert (
+        _max_head_relative_error(
+            state_pool[state_indices.long()], expected_states, head_axis=1
+        )
+        < 2e-2
+    )
+
+
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_composite_beta_off_the_tma_address_grid_matches_an_aligned_beta(
+    flash_kda_device,
+):
+    """With an explicit workspace, a beta that starts off the 16-byte grid of a
+    TMA descriptor runs through the affine split composite from one padded
+    carrier that its parts share.
+
+    One 4352-token sequence at 16 heads with ``lower_bound=None`` and an FP32
+    pool takes the composite (``AFFINE_OWNER_HELPER_REGIONS``). A beta slice at
+    element 7 of a wider row gives the bits of the same values in the slice at
+    element 8, which every part reads in place, and both match an FP64
+    recurrence.
+    """
+
+    num_heads = 16
+    inputs = _make_inputs(
+        seq_lens=[4352], num_heads=num_heads, packed=True, seed=23_076
+    )
+    inputs["dt_bias"].sub_(6.0)
+    pool = _filled_fp32_state_pool(
+        slots=2, num_heads=num_heads, device=flash_kda_device
+    )
+    state_indices = torch.tensor([1], dtype=torch.int32, device=flash_kda_device)
+    expected_output, expected_states = _unrounded_pool_reference(
+        inputs, pool, state_indices, lower_bound=None
+    )
+
+    def call(start):
+        wide = torch.zeros(
+            (*inputs["beta"].shape[:2], 32),
+            dtype=inputs["beta"].dtype,
+            device=flash_kda_device,
+        )
+        beta = wide[..., start : start + num_heads].copy_(inputs["beta"])
+        state_pool = _make_padded_state_pool(
+            slots=2, num_heads=num_heads, dtype=torch.float32, device=flash_kda_device
+        ).copy_(pool)
+        workspace = RecurrentKDAPrefillWorkspace(flash_kda_device)
+        output, _ = recurrent_kda(
+            **_strict_prefill_kwargs(
+                {**inputs, "beta": beta, "initial_state": state_pool},
+                lower_bound=None,
+            ),
+            ssm_state_indices=state_indices,
+            output=torch.empty_like(inputs["q"]),
+            output_final_state=True,
+            prefill_workspace=workspace,
+            backend="cake",
+        )
+        prepared, _ = next(reversed(workspace._prepared_plan_cache._entries.values()))
+        return output, state_pool, beta.data_ptr() % 16, str(prepared.schedule)
+
+    aligned_output, aligned_pool, aligned_offset, aligned_schedule = call(8)
+    output, state_pool, offset, schedule = call(7)
+    assert (aligned_offset, offset) == (0, 14)
+    assert "affine" in aligned_schedule, aligned_schedule
+    assert "affine" in schedule, schedule
+    # Only the beta off the grid takes a carrier, which the parts share.
+    assert "_shared_beta" not in aligned_schedule, aligned_schedule
+    assert "_shared_beta" in schedule, schedule
+    assert torch.equal(output, aligned_output)
+    assert torch.equal(state_pool, aligned_pool)
+    assert _max_head_relative_error(output, expected_output, head_axis=2) < 2e-2
+    assert (
+        _max_head_relative_error(
+            state_pool[state_indices.long()], expected_states, head_axis=1
+        )
+        < 2e-2
+    )
+
+
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_bridge_calls_check_scale_and_seq_order(flash_kda_device):
+    """Calls on the prepared launch check ``scale`` and ``seq_order`` as the
+    other routes do. The launch orders its own tasks, so a valid
+    ``seq_order`` gives the bits of the same call without one."""
+
+    num_heads = 4
+    pool = _filled_fp32_state_pool(
+        slots=3, num_heads=num_heads, device=flash_kda_device
+    )
+    state_indices = torch.tensor([2, 0], dtype=torch.int32, device=flash_kda_device)
+
+    def call(packed, **kwargs):
+        inputs = _make_inputs(
+            seq_lens=[64, 1056] if packed else [64, 64],
+            num_heads=num_heads,
+            packed=packed,
+            seed=23_075,
+        )
+        state_pool = _make_padded_state_pool(
+            slots=3, num_heads=num_heads, dtype=torch.float32, device=flash_kda_device
+        ).copy_(pool)
+        output, _ = recurrent_kda(
+            **_strict_prefill_kwargs(
+                {**inputs, "initial_state": state_pool}, lower_bound=None
+            ),
+            ssm_state_indices=state_indices,
+            output=torch.empty_like(inputs["q"]),
+            output_final_state=True,
+            backend="cake",
+            **kwargs,
+        )
+        return output, state_pool
+
+    def order(dtype):
+        return torch.tensor([1, 0], dtype=dtype, device=flash_kda_device)
+
+    with pytest.raises(ValueError, match="scale must be finite"):
+        call(True, scale=float("nan"))
+    with pytest.raises(ValueError, match="seq_order is only supported for packed"):
+        call(False, seq_order=order(torch.int32))
+    with pytest.raises(ValueError, match="seq_order must be a contiguous CUDA int32"):
+        call(True, seq_order=order(torch.int64))
+    output, state_pool = call(True)
+    hinted_output, hinted_pool = call(True, seq_order=order(torch.int32))
+    assert torch.equal(hinted_output, output)
+    assert torch.equal(hinted_pool, state_pool)
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "composite", "scan"),
+    [
+        ([2048], True, ("split_k", 32)),
+        ([2048, 2048], True, (None, 8)),
+        ([1024, 1024], False, None),
+    ],
+    ids=["one-sequence", "two-sequences", "two-short-sequences"],
+)
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_bounded_bridge_calls_take_the_faster_measured_schedule(
+    flash_kda_device, seq_lens, composite, scan
+):
+    """A bounded call on an FP32 pool with an explicit workspace takes the
+    affine split composite where the ``lower_bound_fp32_pool`` cost model
+    finds it faster than the sequential body, and the composite's scan takes
+    the body with the cheapest modelled window at the call's load: a body of
+    the scan-body routes (``scan_body``) or a head-count route's CTAs.
+
+    At 8 heads, one 2048-token sequence takes the composite with the split-K
+    scan (59.2 us instead of 71.6 on GB300, 62.8 instead of 74.6 on B200), and
+    two take it with the 8-CTA banded scan (67.5 instead of 72.7, 72.8
+    instead of 76.0). Two 1024-token sequences keep the sequential body (41.4
+    instead of 59.4, 43.7 instead of 63.2). All match an FP64 recurrence.
+    """
+
+    num_heads = 8
+    slots = len(seq_lens) + 1
+    inputs = _make_inputs(
+        seq_lens=seq_lens, num_heads=num_heads, packed=True, seed=23_073
+    )
+    inputs["dt_bias"].sub_(6.0)
+    pool = _filled_fp32_state_pool(
+        slots=slots, num_heads=num_heads, device=flash_kda_device
+    )
+    state_indices = torch.arange(1, slots, dtype=torch.int32, device=flash_kda_device)
+    expected_output, expected_states = _unrounded_pool_reference(
+        inputs, pool, state_indices, lower_bound=-5.0
+    )
+
+    workspace = RecurrentKDAPrefillWorkspace(flash_kda_device)
+    state_pool = _make_padded_state_pool(
+        slots=slots, num_heads=num_heads, dtype=torch.float32, device=flash_kda_device
+    )
+    state_pool.copy_(pool)
+    output, _ = recurrent_kda(
+        **_strict_prefill_kwargs(
+            {**inputs, "initial_state": state_pool}, lower_bound=-5.0
+        ),
+        ssm_state_indices=state_indices,
+        output=torch.empty_like(inputs["q"]),
+        output_final_state=True,
+        prefill_workspace=workspace,
+        backend="cake",
+    )
+    prepared, _ = next(reversed(workspace._prepared_plan_cache._entries.values()))
+    assert ("affine" in str(prepared.schedule)) == composite, prepared.schedule
+    if composite:
+        taken = (
+            getattr(prepared._scan_module, "scan_body", None),
+            prepared._scan_ctas_per_head,
+        )
+        assert taken == scan, prepared.schedule
+    assert _max_head_relative_error(output, expected_output, head_axis=2) < 2e-2
+    assert (
+        _max_head_relative_error(
+            state_pool[state_indices.long()], expected_states, head_axis=1
+        )
+        < 2e-2
+    )
+
+
+def _force_affine_composite(monkeypatch, *, route_heads=None, scan_body=None):
+    """Build the test's prepared launches on the affine split composite,
+    whatever its gate finds, with the plain scan on the body of the head-count
+    route ``route_heads`` or of the scan-body route ``scan_body``, or on the
+    row-per-warp body with neither. The composite still plans its windows
+    with the window cost of the body that the scan model takes."""
+
+    modelled = cake_kda_runtime_api._affine_scan_body
+
+    def forced(gpu_arch, **load):
+        return route_heads, scan_body, modelled(gpu_arch, **load)[2]
+
+    monkeypatch.setattr(
+        cake_kda_runtime_api,
+        "_supports_affine_split_launch",
+        lambda args, kwargs: True,
+    )
+    monkeypatch.setattr(cake_kda_runtime_api, "_affine_scan_body", forced)
+
+
+def _skip_without_scan_body(device, scan_body):
+    """Skip a test of a scan body that no scan-body route of the device's
+    architecture renders."""
+
+    arch = cake_kda_runtime_api.detect_gpu_arch(device)
+    routes = cake_kda_runtime_api._kda_registry._RENDERED_SCAN_BODY_ROUTES
+    if not any(scan_body in bodies for bodies in routes.get(arch, {}).values()):
+        pytest.skip(f"the {arch} scan-body routes render no {scan_body} body")
+
+
+@pytest.mark.parametrize("checkpoints", [False, True], ids=["fp32", "checkpoints"])
+@pytest.mark.parametrize(
+    ("route_heads", "scan_body", "ctas"),
+    [
+        pytest.param(None, None, 32, id="rpw"),
+        pytest.param(12, None, 11, id="band12"),
+        pytest.param(16, None, 8, id="band16"),
+        pytest.param(None, "split_k", 32, id="split_k"),
+    ],
+)
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_bounded_composite_scan_bodies_match_the_fp64_recurrence(
+    flash_kda_device,
+    monkeypatch,
+    route_heads,
+    scan_body,
+    ctas,
+    checkpoints,
+):
+    """Every body of the affine split composite's plain scan carries a bounded
+    call as the FP64 recurrence does: the row-per-warp body (no route), the
+    banded bodies of the head-count routes 12 and 16 (11 and 8 CTAs per
+    sequence-head) and the split-K body of the scan-body routes, which splits
+    each window's 128-step reduction over a CTA's four warps.
+
+    The gate (``_supports_affine_split_launch``) and ``_affine_scan_body``
+    force the composite and the body on two packed sequences of 1024 and 512
+    tokens at 8 heads, which the cost model keeps on the sequential body; the
+    composite plans six 256-token windows. An FP32 pool takes the prepared
+    launch with an explicit workspace. BF16 checkpoint rows of an FP32 pool,
+    which the bridge never takes, run on
+    :func:`flashinfer.prepare_bf16_kda_prefill`. The scan reports the forced
+    body, and the output, the final states and every row of every head match
+    the FP64 recurrence. Where the architecture's scan-body routes lack the
+    split-K body, its cases skip.
+    """
+
+    if scan_body is not None:
+        _skip_without_scan_body(flash_kda_device, scan_body)
+    _force_affine_composite(monkeypatch, route_heads=route_heads, scan_body=scan_body)
+    num_heads = 8
+    seq_lens = [1024, 512]
+    slots = len(seq_lens) + 1
+    inputs = _make_inputs(
+        seq_lens=seq_lens, num_heads=num_heads, packed=True, seed=23_078
+    )
+    inputs["dt_bias"].sub_(6.0)
+    pool = _make_padded_state_pool(
+        slots=slots, num_heads=num_heads, dtype=torch.float32, device=flash_kda_device
+    )
+    pool.copy_(0.1 * torch.randn(pool.shape, device=flash_kda_device))
+    state_indices = torch.arange(1, slots, dtype=torch.int32, device=flash_kda_device)
+    expected_output, expected_states, expected_rows = _unrounded_pool_reference(
+        inputs, pool, state_indices, lower_bound=-5.0, checkpoint_every_n_tokens=64
+    )
+
+    state_pool = _make_padded_state_pool(
+        slots=slots, num_heads=num_heads, dtype=torch.float32, device=flash_kda_device
+    ).copy_(pool)
+    output = torch.empty_like(inputs["q"])
+    if checkpoints:
+        # One row per 64-token block of each sequence (16 and 8); the bounded
+        # gate exports no FP32 rows.
+        rows = torch.zeros(
+            (24, num_heads, 128, 128), dtype=torch.bfloat16, device=flash_kda_device
+        )
+        prepared = flashinfer.prepare_bf16_kda_prefill(
+            inputs["q"],
+            inputs["k"],
+            inputs["v"],
+            inputs["g"],
+            inputs["beta"],
+            A_log=inputs["A_log"],
+            dt_bias=inputs["dt_bias"],
+            out=output,
+            initial_state=state_pool,
+            final_state=state_pool,
+            lower_bound=-5.0,
+            cu_seqlens=inputs["cu_seqlens"],
+            sequence_lengths=tuple(seq_lens),
+            state_indices=state_indices,
+            state_checkpoints=rows,
+            checkpoint_cu_starts=torch.tensor(
+                [0, 16, 24], dtype=torch.int64, device=flash_kda_device
+            ),
+            checkpoint_every_n_tokens=64,
+        )
+        prepared.launch()
+    else:
+        workspace = RecurrentKDAPrefillWorkspace(flash_kda_device)
+        recurrent_kda(
+            **_strict_prefill_kwargs(
+                {**inputs, "initial_state": state_pool}, lower_bound=-5.0
+            ),
+            ssm_state_indices=state_indices,
+            output=output,
+            output_final_state=True,
+            prefill_workspace=workspace,
+            backend="cake",
+        )
+        prepared, _ = next(reversed(workspace._prepared_plan_cache._entries.values()))
+    schedule = str(prepared.schedule)
+    assert "affine" in schedule, schedule
+    taken = (
+        getattr(prepared._scan_module, "scan_body", None),
+        prepared._scan_ctas_per_head,
+    )
+    assert taken == (scan_body, ctas), schedule
+    assert ("_split_k" in schedule) == (scan_body == "split_k"), schedule
+    assert _max_head_relative_error(output, expected_output, head_axis=2) < 2e-2
+    assert (
+        _max_head_relative_error(
+            state_pool[state_indices.long()], expected_states, head_axis=1
+        )
+        < 2e-2
+    )
+    if checkpoints:
+        # Each row of each head: a window's carry moves the rows from that
+        # window on, which an error over all rows of a head could average out.
+        assert (
+            _max_head_relative_error(
+                rows.flatten(0, 1), expected_rows.flatten(0, 1), head_axis=0
+            )
+            < 2e-2
+        )
+
+
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_split_k_scan_keeps_the_bits_of_one_call_structure(
+    flash_kda_device, monkeypatch
+):
+    """The split-K scan sums each window's reduction in another order, so it
+    writes other bits than the other bodies, but one call structure keeps its
+    bits. With the composite and the split-K body forced, a bounded call on an
+    FP32 pool repeated on fresh identical states through one explicit
+    workspace hits the plan cache and gives the bits of its first call, and a
+    fresh workspace, which builds the composite again, gives them too.
+    """
+
+    _skip_without_scan_body(flash_kda_device, "split_k")
+    _force_affine_composite(monkeypatch, scan_body="split_k")
+    num_heads = 8
+    seq_lens = [1024, 512]
+    slots = len(seq_lens) + 1
+    inputs = _make_inputs(
+        seq_lens=seq_lens, num_heads=num_heads, packed=True, seed=23_079
+    )
+    inputs["dt_bias"].sub_(6.0)
+    pool = _filled_fp32_state_pool(
+        slots=slots, num_heads=num_heads, device=flash_kda_device
+    )
+    state_indices = torch.arange(1, slots, dtype=torch.int32, device=flash_kda_device)
+
+    def call(workspace):
+        state_pool = _make_padded_state_pool(
+            slots=slots, num_heads=num_heads, dtype=pool.dtype, device=flash_kda_device
+        ).copy_(pool)
+        output, _ = recurrent_kda(
+            **_strict_prefill_kwargs(
+                {**inputs, "initial_state": state_pool}, lower_bound=-5.0
+            ),
+            ssm_state_indices=state_indices,
+            output=torch.empty_like(inputs["q"]),
+            output_final_state=True,
+            prefill_workspace=workspace,
+            backend="cake",
+        )
+        return output, state_pool
+
+    workspace = RecurrentKDAPrefillWorkspace(flash_kda_device)
+    output, state_pool = call(workspace)
+    cache = workspace._prepared_plan_cache
+    prepared, _ = next(reversed(cache._entries.values()))
+    taken = getattr(prepared._scan_module, "scan_body", None)
+    assert taken == "split_k", prepared.schedule
+    hits, misses = cache.hits, cache.misses
+    repeat_output, repeat_pool = call(workspace)
+    assert (cache.hits, cache.misses) == (hits + 1, misses)
+    assert torch.equal(repeat_output, output)
+    assert torch.equal(repeat_pool, state_pool)
+    fresh_output, fresh_pool = call(RecurrentKDAPrefillWorkspace(flash_kda_device))
+    assert torch.equal(fresh_output, output)
+    assert torch.equal(fresh_pool, state_pool)
+
+
+@pytest.mark.usefixtures("prepared_launch_needs_jit")
+def test_apply_composite_scan_takes_no_scan_body(flash_kda_device, monkeypatch):
+    """The apply route takes no scan body: with ``lower_bound=None`` the affine
+    split composite of an FP32 pool evaluates its correction with the fused
+    apply kernel, whose hi/lo carry scan keeps the call's head-count route, and
+    only the plain scan takes the body of ``_affine_scan_body``.
+
+    With the composite forced and ``_affine_scan_body`` naming the split-K
+    body, one 512-token sequence at 16 heads builds that scan on the 8-CTA
+    banded body of 16 heads, without a scan body, and matches an FP64
+    recurrence.
+    """
+
+    monkeypatch.delenv("CAKE_KDA_AFFINE_APPLY", raising=False)
+    _force_affine_composite(monkeypatch, scan_body="split_k")
+    num_heads = 16
+    inputs = _make_inputs(seq_lens=[512], num_heads=num_heads, packed=True, seed=23_080)
+    inputs["dt_bias"].sub_(6.0)
+    pool = _filled_fp32_state_pool(
+        slots=2, num_heads=num_heads, device=flash_kda_device
+    )
+    state_indices = torch.tensor([1], dtype=torch.int32, device=flash_kda_device)
+    expected_output, expected_states = _unrounded_pool_reference(
+        inputs, pool, state_indices, lower_bound=None
+    )
+
+    workspace = RecurrentKDAPrefillWorkspace(flash_kda_device)
+    state_pool = _make_padded_state_pool(
+        slots=2, num_heads=num_heads, dtype=torch.float32, device=flash_kda_device
+    ).copy_(pool)
+    output, _ = recurrent_kda(
+        **_strict_prefill_kwargs(
+            {**inputs, "initial_state": state_pool}, lower_bound=None
+        ),
+        ssm_state_indices=state_indices,
+        output=torch.empty_like(inputs["q"]),
+        output_final_state=True,
+        prefill_workspace=workspace,
+        backend="cake",
+    )
+    prepared, _ = next(reversed(workspace._prepared_plan_cache._entries.values()))
+    schedule = str(prepared.schedule)
+    assert "_apply" in schedule and "split_k" not in schedule, schedule
+    taken = (
+        getattr(prepared._scan_module, "scan_body", None),
+        prepared._scan_ctas_per_head,
+    )
+    assert taken == (None, 8), schedule
+    assert _max_head_relative_error(output, expected_output, head_axis=2) < 2e-2
+    assert (
+        _max_head_relative_error(
+            state_pool[state_indices.long()], expected_states, head_axis=1
+        )
+        < 2e-2
+    )
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["fixed", "packed"])
+def test_auto_prefill_without_a_backend_does_not_reach_decode(
+    flash_kda_device, monkeypatch, packed
+):
+    """No prefill backend takes ``lower_bound=None`` with a compact FP32 state.
+
+    The decode kernels advance one token per sequence; given this packed call
+    they returned wrong outputs instead of failing.
+    """
+
+    inputs = _make_inputs(
+        seq_lens=[64, 64],
+        num_heads=4,
+        packed=packed,
+        initial_state=True,
+        state_dtype=torch.float32,
+        seed=23_060,
+    )
+
+    def decode(**kwargs):
+        raise AssertionError("a multi-token prefill reached the decode kernels")
+
+    monkeypatch.setattr(kda_decode_api, "_dispatch_recurrent_kda_decode", decode)
+    state_before = inputs["initial_state"].clone()
+    with pytest.raises(ValueError, match="found no prefill backend"):
+        recurrent_kda(
+            **_strict_prefill_kwargs(inputs, lower_bound=None),
+            output_final_state=True,
+            backend="auto",
+        )
+    assert torch.equal(inputs["initial_state"], state_before)
+
+
+@pytest.mark.parametrize("num_heads", [38, 52])
+def test_cake_fp32_pool_outside_its_route_portfolio_matches_reference(
+    flash_kda_device, monkeypatch, num_heads
+):
+    """An FP32 pool runs on generated FP32-state kernels only.
+
+    One fixed sequence at these head counts selects the M64 schedule, whose
+    generated portfolio does not cover them. The BF16-state public kernels
+    must not receive the FP32 pool; the direct M128 family serves it.
+    """
+
+    # The prepared launch takes a bounded pool only with an explicit workspace;
+    # the pin keeps this eager call on the routes under test if that changes.
+    monkeypatch.setattr(
+        kda_prefill_api, "_prepared_kda_bridge_compute_dtype", lambda **kwargs: None
+    )
+    inputs = _make_inputs(
+        seq_lens=[512], num_heads=num_heads, packed=False, seed=23_061 + num_heads
+    )
+    # A state that outlives each 32-token chunk, so a wrong slot or carried
+    # state cannot hide.
+    inputs["dt_bias"].sub_(6.0)
+    pool = _filled_fp32_state_pool(
+        slots=3, num_heads=num_heads, device=flash_kda_device
+    )
+    state_indices = torch.tensor([2], dtype=torch.int32, device=flash_kda_device)
+    expected_output, expected_state = _unrounded_state_reference(
+        {**inputs, "initial_state": pool[2:3]}
+    )
+    unselected_before = pool[:2].clone()
+    launches = []
+    run_generated_route = kda_prefill_api._run_generated_single_route
+
+    def recording_run_generated_route(**kwargs):
+        launched = run_generated_route(**kwargs)
+        launches.append((kwargs["route"], kwargs["state_dtype_is_fp32"], launched))
+        return launched
+
+    monkeypatch.setattr(
+        kda_prefill_api, "_run_generated_single_route", recording_run_generated_route
+    )
+    actual_output, actual_state = recurrent_kda(
+        **_strict_prefill_kwargs({**inputs, "initial_state": pool}),
+        ssm_state_indices=state_indices,
+        output=torch.empty_like(inputs["q"]),
+        output_final_state=True,
+        backend="cake",
+    )
+
+    assert launches and launches[-1][1:] == (True, True)
+    assert actual_state is pool
+    assert _max_head_relative_error(actual_output, expected_output, head_axis=2) < 2e-2
+    assert _max_head_relative_error(pool[2], expected_state[0], head_axis=0) < 2e-2
+    assert torch.equal(pool[:2], unselected_before)
+
+
+def test_cake_fp32_pool_selector_miss_does_not_reach_bf16_state_kernels(
+    flash_kda_device, monkeypatch
+):
+    # The prepared launch takes a bounded pool only with an explicit workspace;
+    # the pin keeps this eager call on the routes under test if that changes.
+    monkeypatch.setattr(
+        kda_prefill_api, "_prepared_kda_bridge_compute_dtype", lambda **kwargs: None
+    )
+    inputs = _make_inputs(seq_lens=[512], num_heads=38, packed=False, seed=23_062)
+    pool = _filled_fp32_state_pool(slots=3, num_heads=38, device=flash_kda_device)
+    state_indices = torch.tensor([2], dtype=torch.int32, device=flash_kda_device)
+
+    def bf16_state_module(variant, target):
+        raise AssertionError(f"an FP32 pool reached the BF16-state {variant} kernel")
+
+    # Stubbing the public-kernel resolver makes every generated selector miss.
+    monkeypatch.setattr(
+        kda_prefill_api, "_get_flash_kda_prefill_module", bf16_state_module
+    )
+    pool_before = pool.clone()
+    with pytest.raises(ValueError, match="no FP32-state prefill kernel"):
+        recurrent_kda(
+            **_strict_prefill_kwargs({**inputs, "initial_state": pool}),
+            ssm_state_indices=state_indices,
+            output=torch.empty_like(inputs["q"]),
+            backend="cake",
+        )
+    assert torch.equal(pool, pool_before)
+
+
+def test_cake_bf16_pool_outside_the_m64_portfolio_runs_the_indexed_public_kernel(
+    flash_kda_device, monkeypatch
+):
+    """The 64-head public M64 kernel takes no slot map; a pool runs on M128.
+
+    The generated M64 portfolio is keyed by the gate bound, so ``-3`` misses
+    it at the 64 heads it covers for ``-5``.
+    """
+
+    inputs = _make_inputs(seq_lens=[512], num_heads=64, packed=False, seed=23_063)
+    inputs["dt_bias"].sub_(6.0)
+    pool = _make_padded_state_pool(
+        slots=3, num_heads=64, dtype=torch.bfloat16, device=flash_kda_device
+    )
+    pool.copy_(0.1 * torch.randn(pool.shape, device=flash_kda_device))
+    state_indices = torch.tensor([2], dtype=torch.int32, device=flash_kda_device)
+    expected_output, expected_state = _reference(
+        {**inputs, "initial_state": pool[2:3]}, lower_bound=-3.0
+    )
+    unselected_before = pool[:2].clone()
+    variants = []
+    get_module = kda_prefill_api._get_flash_kda_prefill_module
+
+    def recording_get_module(variant, target):
+        variants.append(variant)
+        return get_module(variant, target)
+
+    # Stubbing the public-kernel resolver makes every generated selector miss.
+    monkeypatch.setattr(
+        kda_prefill_api, "_get_flash_kda_prefill_module", recording_get_module
+    )
+    actual_output, actual_state = recurrent_kda(
+        **_strict_prefill_kwargs({**inputs, "initial_state": pool}, lower_bound=-3.0),
+        ssm_state_indices=state_indices,
+        output=torch.empty_like(inputs["q"]),
+        output_final_state=True,
+        backend="cake",
+    )
+
+    assert variants == ["m128"]
+    assert actual_state is pool
+    assert _max_head_relative_error(actual_output, expected_output, head_axis=2) < 2e-2
+    assert _max_head_relative_error(pool[2], expected_state[0], head_axis=0) < 2e-2
+    assert torch.equal(pool[:2], unselected_before)
+
+
 @pytest.mark.parametrize(
     "invalid_contract",
     [
@@ -1870,7 +3796,7 @@ def test_frozen_prefill_state_pool_eligibility_rejects_invalid_contracts(
         )
 
 
-def test_frozen_prefill_auto_falls_back_only_when_state_contract_is_ineligible(
+def test_frozen_prefill_auto_skips_cake_when_state_contract_is_ineligible(
     flash_kda_device,
     monkeypatch,
 ):
@@ -1882,7 +3808,6 @@ def test_frozen_prefill_auto_falls_back_only_when_state_contract_is_ineligible(
         seed=23_206,
     )
     inputs["initial_state"] = inputs["initial_state"].to(torch.float16)
-    sentinel = (object(), object())
     monkeypatch.setattr(
         kda_prefill_cute_api,
         "_is_cute_dsl_kda_prefill_eligible",
@@ -1893,9 +3818,14 @@ def test_frozen_prefill_auto_falls_back_only_when_state_contract_is_ineligible(
         "_run_flash_kda_prefill",
         lambda **kwargs: pytest.fail("an ineligible state must not enter Cake prefill"),
     )
-    monkeypatch.setattr(kda_decode_api, "_run_recurrent_kda", lambda **kwargs: sentinel)
+    monkeypatch.setattr(
+        kda_decode_api,
+        "_run_recurrent_kda",
+        lambda **kwargs: pytest.fail("a multi-token prefill must not reach decode"),
+    )
 
-    assert recurrent_kda(**_strict_prefill_kwargs(inputs)) is sentinel
+    with pytest.raises(ValueError, match="found no prefill backend"):
+        recurrent_kda(**_strict_prefill_kwargs(inputs))
 
 
 @pytest.mark.parametrize("backend", ["auto", "cake"])
@@ -1910,6 +3840,11 @@ def test_frozen_prefill_missing_selected_module_is_fail_closed(
         packed=False,
         initial_state=True,
         seed=23_306,
+    )
+    monkeypatch.setattr(
+        small_bh_api,
+        "_is_kda_prefill_cute_small_bh_eligible",
+        lambda **kwargs: False,
     )
     monkeypatch.setattr(
         kda_prefill_cute_api,
@@ -2194,7 +4129,7 @@ def test_persistent_policy_uses_physical_arch_and_sm_count_independently():
             "direct_m128",
         ),
         (
-            "source599_vtile_m128",
+            "vtile_m128",
             "main",
             "bf16",
             {
@@ -2953,7 +4888,7 @@ def test_generated_affine_direct_role_uses_supplied_carriers(monkeypatch):
     assert len(module.calls) == 3
 
 
-def test_generated_prefill_runtime_specialization_helpers():
+def test_generated_prefill_runtime_specialization_helpers(monkeypatch):
     assert not kda_prefill_api._flash_kda_generated_serving_native_abi(
         use_state_indices=False,
         checkpoint_every_n_tokens=0,
@@ -2989,7 +4924,7 @@ def test_generated_prefill_runtime_specialization_helpers():
     assert kda_prefill_api._flash_kda_generated_full_n32_chunks((32, 64))
     assert not kda_prefill_api._flash_kda_generated_full_n32_chunks((32, 63))
 
-    direct = kda_prefill_api._flash_kda_generated_direct_specialization(
+    direct_kwargs = dict(
         target="sm103a",
         route="direct_m128",
         num_heads=96,
@@ -3002,10 +4937,18 @@ def test_generated_prefill_runtime_specialization_helpers():
         pair_packed_beta=False,
         state_dtype_is_fp32=False,
     )
+    direct = kda_prefill_api._flash_kda_generated_direct_specialization(**direct_kwargs)
     assert direct["chunk"] == 32
     assert direct["generic_register_inverse"]
     assert direct["n32_prediction_first"]
-    assert direct["tensor_state_decay"]
+    assert not direct["tensor_state_decay"]
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            kda_prefill_api, "_FLASH_KDA_N32_TENSOR_STATE_DECAY_ENABLED", True
+        )
+        assert kda_prefill_api._flash_kda_generated_direct_specialization(
+            **direct_kwargs
+        )["tensor_state_decay"]
 
     with pytest.raises(
         ValueError, match="affine indexed initial state requires FP32 state I/O"
@@ -3101,6 +5044,7 @@ def test_generated_prefill_runtime_specialization_helpers():
     ],
 )
 def test_n32_tensor_state_decay_policy_matches_measured_region(
+    monkeypatch,
     compute_capability,
     route,
     uniform_sequences,
@@ -3109,17 +5053,19 @@ def test_n32_tensor_state_decay_policy_matches_measured_region(
     max_sequence_length,
     expected,
 ):
-    assert (
-        kda_prefill_api._should_use_n32_tensor_state_decay(
-            compute_capability=compute_capability,
-            route=route,
-            uniform_sequences=uniform_sequences,
-            num_heads=num_heads,
-            total_tasks=total_tasks,
-            max_sequence_length=max_sequence_length,
-        )
-        is expected
+    kwargs = dict(
+        compute_capability=compute_capability,
+        route=route,
+        uniform_sequences=uniform_sequences,
+        num_heads=num_heads,
+        total_tasks=total_tasks,
+        max_sequence_length=max_sequence_length,
     )
+    assert kda_prefill_api._should_use_n32_tensor_state_decay(**kwargs) is False
+    monkeypatch.setattr(
+        kda_prefill_api, "_FLASH_KDA_N32_TENSOR_STATE_DECAY_ENABLED", True
+    )
+    assert kda_prefill_api._should_use_n32_tensor_state_decay(**kwargs) is expected
 
 
 def test_variant_selector_exposes_specialized_routes_only_when_requested():
@@ -3779,12 +5725,17 @@ def test_decode_and_spec_stay_on_existing_backend(monkeypatch):
     assert len(calls) == 2
 
 
-def test_multi_token_gqa_stays_on_existing_backend(cuda_device, monkeypatch):
-    sentinel = (object(), object())
+def test_multi_token_gqa_without_a_prefill_backend_does_not_reach_decode(
+    cuda_device, monkeypatch
+):
     monkeypatch.setattr(
         kda_prefill_api, "get_compute_capability", lambda device: (10, 0)
     )
-    monkeypatch.setattr(kda_decode_api, "_run_recurrent_kda", lambda **kwargs: sentinel)
+    monkeypatch.setattr(
+        kda_decode_api,
+        "_run_recurrent_kda",
+        lambda **kwargs: pytest.fail("a multi-token prefill must not reach decode"),
+    )
     monkeypatch.setattr(
         kda_prefill_api,
         "_get_flash_kda_prefill_module",
@@ -3792,20 +5743,20 @@ def test_multi_token_gqa_stays_on_existing_backend(cuda_device, monkeypatch):
     )
     q = torch.randn((1, 2, 2, 128), dtype=torch.bfloat16, device=cuda_device)
     v = torch.randn((1, 2, 4, 128), dtype=torch.bfloat16, device=cuda_device)
-    result = recurrent_kda(
-        q,
-        q.clone(),
-        v,
-        v.clone(),
-        torch.randn((1, 2, 4), dtype=torch.bfloat16, device=cuda_device),
-        A_log=torch.randn(2, device=cuda_device),
-        dt_bias=torch.randn((2, 128), device=cuda_device),
-        use_qk_l2norm_in_kernel=True,
-        use_gate_in_kernel=True,
-        lower_bound=-5.0,
-        beta_is_logit=True,
-    )
-    assert result is sentinel
+    with pytest.raises(ValueError, match="found no prefill backend"):
+        recurrent_kda(
+            q,
+            q.clone(),
+            v,
+            v.clone(),
+            torch.randn((1, 2, 4), dtype=torch.bfloat16, device=cuda_device),
+            A_log=torch.randn(2, device=cuda_device),
+            dt_bias=torch.randn((2, 128), device=cuda_device),
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            lower_bound=-5.0,
+            beta_is_logit=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -3962,10 +5913,19 @@ def test_h12_n32_specializations_reach_ffi(
     assert (args[5].data_ptr() == inputs["beta"].data_ptr()) is expect_alias
 
 
+@pytest.mark.parametrize(
+    ("enabled", "expected_variant"),
+    [(False, "m128"), (True, "m128_tensor_state_decay")],
+)
 def test_sm103_uniform_n32_tensor_state_decay_reaches_m128_ffi(
     cuda_device,
     monkeypatch,
+    enabled,
+    expected_variant,
 ):
+    monkeypatch.setattr(
+        kda_prefill_api, "_FLASH_KDA_N32_TENSOR_STATE_DECAY_ENABLED", enabled
+    )
     monkeypatch.setattr(
         kda_prefill_api, "get_compute_capability", lambda device: (10, 3)
     )
@@ -3991,70 +5951,85 @@ def test_sm103_uniform_n32_tensor_state_decay_reaches_m128_ffi(
         backend="cake",
     )
 
-    assert routes == [("m128_tensor_state_decay", "sm103a")]
+    assert routes == [(expected_variant, "sm103a")]
     assert len(module.calls[0]) == 28
 
 
-def test_frozen_sm103_tensor_state_decay_matches_scalar_control(
+@pytest.mark.parametrize("kernels", ["generated", "public"])
+@pytest.mark.parametrize("packed", [False, True])
+def test_frozen_sm103_h96_long_lived_state_matches_reference(
     flash_kda_device,
     monkeypatch,
+    packed,
+    kernels,
 ):
+    """The 96-head N32 schedule must carry the state across 32-token chunks.
+
+    The default test gates decay the state by about exp(-80) per chunk, which
+    hides a wrong carried state. Shifting dt_bias by -6 keeps about exp(-0.4).
+    """
+
     if get_compute_capability(flash_kda_device) != (10, 3):
-        pytest.skip("tensor-core state decay is selected only on CC 10.3")
+        pytest.skip("the 96-head N32 schedules are selected only on CC 10.3")
 
     inputs = _make_inputs(
         seq_lens=[256],
         num_heads=96,
-        packed=False,
+        packed=packed,
         initial_state=True,
         seed=25696,
     )
-    initial_state_seed = inputs["initial_state"].clone()
-    routes = []
-    get_module = kda_prefill_api._get_flash_kda_prefill_module
+    inputs["dt_bias"].sub_(6.0)
+    reference_inputs = {
+        **inputs,
+        "initial_state": inputs["initial_state"].clone(),
+    }
+    expected_output, expected_state = _reference(reference_inputs)
+    launches = []
+    if kernels == "public":
+        get_module = kda_prefill_api._get_flash_kda_prefill_module
 
-    def recording_get_module(variant, target):
-        routes.append((variant, target))
-        return get_module(variant, target)
+        def recording_get_module(variant, target):
+            launches.append((variant, target))
+            return get_module(variant, target)
 
-    monkeypatch.setattr(
-        kda_prefill_api,
-        "_get_flash_kda_prefill_module",
-        recording_get_module,
-    )
+        # Stubbing the public-kernel resolver makes every generated selector miss.
+        monkeypatch.setattr(
+            kda_prefill_api,
+            "_get_flash_kda_prefill_module",
+            recording_get_module,
+        )
+    else:
+        run_generated_route = kda_prefill_api._run_generated_single_route
+
+        def recording_run_generated_route(**kwargs):
+            launched = run_generated_route(**kwargs)
+            launches.append((kwargs["route"], launched))
+            return launched
+
+        monkeypatch.setattr(
+            kda_prefill_api,
+            "_run_generated_single_route",
+            recording_run_generated_route,
+        )
     actual_output, actual_state = recurrent_kda(
         **_strict_prefill_kwargs(inputs),
         output=torch.empty_like(inputs["q"]),
         output_final_state=True,
         backend="cake",
     )
-    actual_output = actual_output.clone()
-    actual_state = actual_state.clone()
 
-    inputs["initial_state"].copy_(initial_state_seed)
-    monkeypatch.setattr(
-        kda_prefill_api,
-        "_should_use_n32_tensor_state_decay",
-        lambda **kwargs: False,
-    )
-    expected_output, expected_state = recurrent_kda(
-        **_strict_prefill_kwargs(inputs),
-        output=torch.empty_like(inputs["q"]),
-        output_final_state=True,
-        backend="cake",
-    )
-
-    expected_target = kda_prefill_api._select_flash_kda_prefill_target(flash_kda_device)
-    assert routes == [
-        ("m128_tensor_state_decay", expected_target),
-        ("m128", expected_target),
-    ]
-    torch.testing.assert_close(
-        actual_output.float(), expected_output.float(), atol=1e-2, rtol=1e-2
-    )
-    torch.testing.assert_close(
-        actual_state.float(), expected_state.float(), atol=1e-2, rtol=1e-2
-    )
+    # Per-head norms absorb the reference's per-token BF16 state rounding; a
+    # wrong carried state gives errors of order one.
+    assert _max_head_relative_error(actual_output, expected_output, head_axis=2) < 2e-2
+    assert _max_head_relative_error(actual_state, expected_state, head_axis=1) < 2e-2
+    if kernels == "public":
+        expected_target = kda_prefill_api._select_flash_kda_prefill_target(
+            flash_kda_device
+        )
+        assert launches == [("m128", expected_target)]
+    else:
+        assert launches == [(kda_prefill_api._FLASH_KDA_ROUTE_DIRECT_M128, True)]
 
 
 def test_pair_packed_h12_beta_requires_an_even_dense_carrier(cuda_device):
@@ -4272,6 +6247,7 @@ def test_unbounded_softplus_prefill_routes_to_cake_runtime_head_module(
     output, state = recurrent_kda(
         **_strict_prefill_kwargs(inputs, lower_bound=None),
         output=torch.empty_like(inputs["q"]),
+        backend="cake",
     )
 
     assert output.shape == inputs["q"].shape
@@ -4594,15 +6570,10 @@ def test_frozen_uniform_piece_prefill_repeats_and_matches_direct_control(
     )
 
     expected_target = kda_prefill_api._select_flash_kda_prefill_target(flash_kda_device)
-    direct_variant = (
-        "m128_tensor_state_decay"
-        if get_compute_capability(flash_kda_device) == (10, 3) and num_heads >= 64
-        else "m128"
-    )
     assert routes == [
         ("piece_persistent_m128", expected_target),
         ("piece_persistent_m128", expected_target),
-        (direct_variant, expected_target),
+        ("m128", expected_target),
     ]
     for piece_output, piece_state in piece_results:
         torch.testing.assert_close(
@@ -4945,6 +6916,7 @@ def test_strided_beta_indexed_state_and_checkpoints_reach_native_ffi(
         state_checkpoints=state_checkpoints,
         checkpoint_cu_starts=checkpoint_cu_starts,
         checkpoint_every_n_tokens=16,
+        backend="cake",
     )
     assert output.shape == inputs["q"].shape
     assert returned_state is state_pool
@@ -4981,7 +6953,9 @@ def test_unaligned_strided_beta_uses_internal_tma_workspace(cuda_device, monkeyp
     inputs["beta"] = beta_carrier[None, :, 7:19]
 
     recurrent_kda(
-        **_strict_prefill_kwargs(inputs), output=torch.empty_like(inputs["q"])
+        **_strict_prefill_kwargs(inputs),
+        output=torch.empty_like(inputs["q"]),
+        backend="cake",
     )
 
     (args,) = module.calls
@@ -5011,7 +6985,9 @@ def test_aligned_h6_strided_beta_uses_head_padded_tma_workspace(
     assert inputs["beta"].stride(-2) == 32
 
     recurrent_kda(
-        **_strict_prefill_kwargs(inputs), output=torch.empty_like(inputs["q"])
+        **_strict_prefill_kwargs(inputs),
+        output=torch.empty_like(inputs["q"]),
+        backend="cake",
     )
 
     (args,) = module.calls
@@ -5058,8 +7034,51 @@ def test_frozen_route_rejects_output_overlap(cuda_device, monkeypatch):
         recurrent_kda(
             **_strict_prefill_kwargs(inputs),
             output=inputs["q"].view_as(inputs["q"]),
+            backend="cake",
         )
     assert module.calls == []
+
+
+@pytest.mark.parametrize("name", ["q", "k", "v", "g", "beta", "initial_state"])
+@pytest.mark.parametrize("layout", ["contiguous", "transposed", "gapped", "expanded"])
+def test_output_overlap_checks_current_storage(cuda_device, name, layout):
+    storage = torch.empty(64, device=cuda_device, dtype=torch.bfloat16)
+    output = storage[16:32].view(4, 4)
+    if layout == "transposed":
+        output = output.T
+    elif layout == "gapped":
+        output = storage[16:32:2]
+    elif layout == "expanded":
+        output = storage[16:17].expand(4, 4)
+    inputs = {
+        key: torch.empty(4, device=cuda_device)
+        for key in ("q", "k", "v", "g", "beta", "initial_state")
+    }
+    inputs[name] = storage[:16]
+    kda_prefill_api._check_output_does_not_overlap_inputs(output, **inputs)
+    inputs[name] = storage[32:]
+    kda_prefill_api._check_output_does_not_overlap_inputs(output, **inputs)
+    inputs[name] = storage[16:17].view(torch.uint8)[1:2]
+    with pytest.raises(ValueError, match=f"output must not overlap {name}"):
+        kda_prefill_api._check_output_does_not_overlap_inputs(output, **inputs)
+    inputs[name] = storage[30:31] if layout == "gapped" else storage[16:17]
+    with pytest.raises(ValueError, match=f"output must not overlap {name}"):
+        kda_prefill_api._check_output_does_not_overlap_inputs(output, **inputs)
+    if layout == "expanded":
+        inputs[name] = storage[17:18]
+        kda_prefill_api._check_output_does_not_overlap_inputs(output, **inputs)
+    inputs[name] = storage[16:16]
+    kda_prefill_api._check_output_does_not_overlap_inputs(output, **inputs)
+    kda_prefill_api._check_output_does_not_overlap_inputs(output[:0], **inputs)
+
+
+def test_allocated_output_needs_no_overlap_check(monkeypatch):
+    def unexpected_range(tensor):
+        raise AssertionError("Fresh output cannot overlap live input storage")
+
+    monkeypatch.setattr(kda_prefill_api, "_tensor_byte_range", unexpected_range)
+    inputs = dict.fromkeys(("q", "k", "v", "g", "beta", "initial_state"))
+    kda_prefill_api._check_output_does_not_overlap_inputs(None, **inputs)
 
 
 def test_initial_state_is_updated_in_place(cuda_device, monkeypatch):
@@ -5633,6 +7652,7 @@ def test_frozen_bt16_policy_routes_padded_compact_state_to_direct(
     torch.testing.assert_close(state_storage[:, slot_numel:], padding_seed)
 
 
+@_xfail_without_cute_dsl_experimental
 def test_frozen_bt16_combined_h12_fixed512_matches_cute(flash_kda_device):
     inputs = _make_inputs(
         seq_lens=[512],
@@ -5795,6 +7815,407 @@ def test_frozen_bt16_scalar_prepare_subgroup_heads_cuda_graph_replay(
     )
 
 
+@pytest.mark.parametrize(
+    ("seq_lens", "num_heads", "packed", "has_initial_state", "lower_bound"),
+    (
+        pytest.param((17,), 1, False, False, -5.0, id="fixed-h1-bounded"),
+        pytest.param((65,), 4, False, True, -5.0, id="fixed-h4-bounded"),
+        pytest.param((17, 33), 8, True, False, -5.0, id="packed-h8-bounded"),
+        pytest.param((1, 65), 12, True, True, -5.0, id="packed-h12-bounded"),
+    ),
+)
+def test_small_bh_prefill_matches_reference(
+    small_bh_device,
+    seq_lens,
+    num_heads,
+    packed,
+    has_initial_state,
+    lower_bound,
+):
+    inputs = _make_inputs(
+        seq_lens=seq_lens,
+        num_heads=num_heads,
+        packed=packed,
+        initial_state=has_initial_state,
+        seed=3100 + num_heads,
+    )
+    reference_inputs = {
+        **inputs,
+        "initial_state": (
+            inputs["initial_state"].clone()
+            if inputs["initial_state"] is not None
+            else None
+        ),
+    }
+    expected_output, expected_state = _reference(
+        reference_inputs,
+        lower_bound=lower_bound,
+    )
+    output = torch.empty_like(inputs["q"])
+    state_identity = inputs["initial_state"]
+    seq_order = (
+        torch.arange(
+            len(seq_lens) - 1,
+            -1,
+            -1,
+            dtype=torch.int32,
+            device=small_bh_device,
+        )
+        if packed
+        else None
+    )
+
+    actual_output, actual_state = recurrent_kda(
+        **_strict_prefill_kwargs(inputs, lower_bound=lower_bound),
+        output=output,
+        output_final_state=True,
+        seq_order=seq_order,
+        backend="small-bh",
+    )
+
+    assert actual_output.data_ptr() == output.data_ptr()
+    if state_identity is None:
+        assert actual_state is not None
+    else:
+        assert actual_state is state_identity
+    torch.testing.assert_close(
+        actual_output.float(), expected_output.float(), atol=1e-2, rtol=1e-2
+    )
+    torch.testing.assert_close(
+        actual_state.float(), expected_state.float(), atol=1e-2, rtol=1e-2
+    )
+
+
+def test_small_bh_prefill_cuda_graph_replay_matches_reference(small_bh_device):
+    inputs = _make_inputs(
+        seq_lens=(17, 33),
+        num_heads=4,
+        packed=True,
+        initial_state=True,
+        seed=3141,
+    )
+    initial_state_seed = inputs["initial_state"].clone()
+    output = torch.empty_like(inputs["q"])
+    workspace = RecurrentKDAPrefillWorkspace(small_bh_device)
+    seq_order = torch.tensor([1, 0], dtype=torch.int32, device=small_bh_device)
+    call_kwargs = {
+        **_strict_prefill_kwargs(inputs),
+        "output": output,
+        "output_final_state": True,
+        "seq_order": seq_order,
+        "prefill_workspace": workspace,
+        "backend": "small-bh",
+    }
+    capture_stream = torch.cuda.Stream(device=small_bh_device)
+    capture_stream.wait_stream(torch.cuda.current_stream(small_bh_device))
+
+    with torch.cuda.stream(capture_stream):
+        recurrent_kda(**call_kwargs)
+        inputs["initial_state"].copy_(initial_state_seed)
+        output.zero_()
+    capture_stream.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=capture_stream):
+        captured_output, captured_state = recurrent_kda(**call_kwargs)
+
+    with torch.cuda.stream(capture_stream):
+        inputs["q"].mul_(0.875)
+        inputs["beta"].add_(0.125)
+        inputs["initial_state"].copy_(initial_state_seed)
+        output.fill_(float("nan"))
+    capture_stream.synchronize()
+    graph.replay()
+    torch.cuda.synchronize()
+    replay_output = captured_output.clone()
+    replay_state = captured_state.clone()
+
+    expected_output, expected_state = _reference(
+        {
+            **inputs,
+            "initial_state": initial_state_seed.clone(),
+        }
+    )
+    inputs["initial_state"].copy_(initial_state_seed)
+    eager_output, eager_state = recurrent_kda(
+        **_strict_prefill_kwargs(inputs),
+        output=torch.empty_like(output),
+        output_final_state=True,
+        backend="small-bh",
+    )
+    assert workspace._captured
+    assert captured_output.data_ptr() == output.data_ptr()
+    assert captured_state is inputs["initial_state"]
+    torch.testing.assert_close(replay_output, eager_output, atol=0, rtol=0)
+    torch.testing.assert_close(replay_state, eager_state, atol=0, rtol=0)
+    torch.testing.assert_close(
+        replay_output.float(), expected_output.float(), atol=1e-2, rtol=1e-2
+    )
+    torch.testing.assert_close(
+        replay_state.float(), expected_state.float(), atol=1e-2, rtol=1e-2
+    )
+
+
+def _small_bh_eligibility_kwargs(inputs, **overrides):
+    kwargs = {
+        **_strict_prefill_kwargs(inputs),
+        "seq_order": None,
+        "ssm_state_indices": None,
+        "num_spec_tokens": None,
+        "num_accepted_tokens": None,
+        "output": None,
+        "initial_state_source": None,
+        "initial_state_indices": None,
+        "state_checkpoints": None,
+        "checkpoint_cu_starts": None,
+        "checkpoint_every_n_tokens": 0,
+    }
+    kwargs.update(overrides)
+    return kwargs
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["fixed", "packed"])
+def test_small_bh_eligibility_accepts_indexed_state_pool(small_bh_device, packed):
+    inputs = _make_inputs(seq_lens=[33, 33], num_heads=4, packed=packed)
+    pool = _make_padded_state_pool(
+        slots=5, num_heads=4, dtype=torch.bfloat16, device=small_bh_device
+    )
+    state_indices = torch.tensor([3, 1], dtype=torch.int32, device=small_bh_device)
+
+    assert small_bh_api._is_kda_prefill_cute_small_bh_eligible(
+        **_small_bh_eligibility_kwargs(
+            inputs, initial_state=pool, ssm_state_indices=state_indices
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "no_initial_state",
+        "int64_indices",
+        "wrong_length",
+        "noncontiguous_indices",
+        "fp32_pool",
+        "wrong_heads",
+    ),
+)
+def test_small_bh_eligibility_rejects_invalid_indexed_state(small_bh_device, case):
+    inputs = _make_inputs(seq_lens=[17, 33], num_heads=4, packed=True)
+    pool = _make_padded_state_pool(
+        slots=5, num_heads=4, dtype=torch.bfloat16, device=small_bh_device
+    )
+    state_indices = torch.tensor([3, 1], dtype=torch.int32, device=small_bh_device)
+    if case == "no_initial_state":
+        pool = None
+    elif case == "int64_indices":
+        state_indices = state_indices.to(torch.int64)
+    elif case == "wrong_length":
+        state_indices = torch.tensor([3], dtype=torch.int32, device=small_bh_device)
+    elif case == "noncontiguous_indices":
+        state_indices = torch.tensor(
+            [3, 0, 1, 0], dtype=torch.int32, device=small_bh_device
+        )[::2]
+    elif case == "fp32_pool":
+        pool = _make_padded_state_pool(
+            slots=5, num_heads=4, dtype=torch.float32, device=small_bh_device
+        )
+    elif case == "wrong_heads":
+        pool = _make_padded_state_pool(
+            slots=5, num_heads=2, dtype=torch.bfloat16, device=small_bh_device
+        )
+
+    assert not small_bh_api._is_kda_prefill_cute_small_bh_eligible(
+        **_small_bh_eligibility_kwargs(
+            inputs, initial_state=pool, ssm_state_indices=state_indices
+        )
+    )
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["fixed", "packed"])
+@pytest.mark.parametrize("num_heads", [4, 12], ids=["h4", "h12"])
+def test_small_bh_indexed_state_pool_matches_compact_state(
+    small_bh_device, packed, num_heads
+):
+    """Pool slots selected by ssm_state_indices behave like compact state."""
+
+    inputs = _make_inputs(
+        seq_lens=[17, 33] if packed else [33, 33],
+        num_heads=num_heads,
+        packed=packed,
+        initial_state=True,
+        seed=3200 + num_heads + int(packed),
+    )
+    state_seed = inputs.pop("initial_state")
+    compact_state = state_seed.clone()
+    compact_output, compact_final = recurrent_kda(
+        **_strict_prefill_kwargs({**inputs, "initial_state": compact_state}),
+        output=torch.empty_like(inputs["q"]),
+        output_final_state=True,
+        backend="small-bh",
+    )
+
+    state_indices = torch.tensor([3, 1], dtype=torch.int32, device=small_bh_device)
+    pool = _make_padded_state_pool(
+        slots=5, num_heads=num_heads, dtype=torch.bfloat16, device=small_bh_device
+    )
+    pool.copy_(0.1 * torch.randn(pool.shape, device=small_bh_device))
+    pool.index_copy_(0, state_indices.to(torch.int64), state_seed)
+    pool_before = pool.clone()
+    indexed_output, indexed_final = recurrent_kda(
+        **_strict_prefill_kwargs({**inputs, "initial_state": pool}),
+        ssm_state_indices=state_indices,
+        output=torch.empty_like(inputs["q"]),
+        output_final_state=True,
+        backend="small-bh",
+    )
+
+    assert indexed_final is pool
+    assert torch.equal(indexed_output, compact_output)
+    assert torch.equal(
+        pool.index_select(0, state_indices.to(torch.int64)), compact_final
+    )
+    unselected = torch.tensor([0, 2, 4], dtype=torch.int64, device=small_bh_device)
+    assert torch.equal(
+        pool.index_select(0, unselected), pool_before.index_select(0, unselected)
+    )
+
+
+@pytest.mark.parametrize(
+    ("row_stride", "slot"),
+    (
+        # The row stride itself does not fit in int32.
+        pytest.param(2**31 + 128 * 128, 1, id="large_pitch"),
+        # The row stride fits in int32 but slot * stride does not: the common
+        # serving-arena shape of a small pitch and a large slot index.
+        pytest.param(128 * 128 + 64, 131072, id="large_slot_index"),
+    ),
+)
+def test_small_bh_indexed_state_slot_beyond_int32_element_offset(
+    small_bh_device, row_stride, slot
+):
+    """A pool slot more than 2**31 elements from the pool base is addressed
+    with a 64-bit offset instead of wrapping."""
+
+    num_heads = 1
+    slot_numel = num_heads * 128 * 128
+    assert slot * row_stride >= 2**31
+    storage_numel = slot * row_stride + slot_numel
+    required_bytes = storage_numel * torch.bfloat16.itemsize
+    free_bytes, _ = torch.cuda.mem_get_info(small_bh_device)
+    if free_bytes < required_bytes + (1 << 30):
+        pytest.skip("needs about 5 GiB of free GPU memory")
+
+    inputs = _make_inputs(
+        seq_lens=[33], num_heads=num_heads, packed=True, initial_state=True, seed=3300
+    )
+    state_seed = inputs.pop("initial_state")
+    compact_state = state_seed.clone()
+    compact_output, compact_final = recurrent_kda(
+        **_strict_prefill_kwargs({**inputs, "initial_state": compact_state}),
+        output=torch.empty_like(inputs["q"]),
+        output_final_state=True,
+        backend="small-bh",
+    )
+
+    storage = torch.zeros(storage_numel, dtype=torch.bfloat16, device=small_bh_device)
+    pool = storage.as_strided(
+        (slot + 1, num_heads, 128, 128), (row_stride, 128 * 128, 128, 1)
+    )
+    pool[slot].copy_(state_seed[0])
+    state_indices = torch.tensor([slot], dtype=torch.int32, device=small_bh_device)
+    indexed_output, _ = recurrent_kda(
+        **_strict_prefill_kwargs({**inputs, "initial_state": pool}),
+        ssm_state_indices=state_indices,
+        output=torch.empty_like(inputs["q"]),
+        output_final_state=True,
+        backend="small-bh",
+    )
+    torch.cuda.synchronize(small_bh_device)
+
+    assert torch.equal(indexed_output, compact_output)
+    assert torch.equal(pool[slot], compact_final[0])
+    # Only the selected slot may change; a wrapped offset would land elsewhere.
+    pool[slot].zero_()
+    assert not storage.any()
+
+
+def test_small_bh_k1_keeps_results_on_a_small_grid(small_bh_device):
+    """A three-block Small-BH K1 launch writes bitwise the same tiles as a clean reference.
+
+    Each block of a small persistent grid passes many tiles through its two
+    shared-memory stages, so a tile TMA-stored before its shared-memory writes
+    were visible to the store would keep values of the stage's previous tile.
+    Repeated launches give such a store many chances to show. The reference
+    launch gives every scheduled tile its own block, so no reference block
+    reuses a stage and a stale value cannot land in the expected tensors.
+    """
+    small_bh = importlib.import_module(_SMALL_BH_KERNEL_MODULE)
+
+    heads = 8
+    head_dim = 128
+    sequence_lengths = [640, 100, 1000, 37]
+    tokens = sum(sequence_lengths)
+    device = small_bh_device
+    cu_seqlens = torch.tensor(
+        [0, *torch.tensor(sequence_lengths).cumsum(0).tolist()],
+        dtype=torch.int64,
+        device=device,
+    )
+    gen = torch.Generator(device=device).manual_seed(0)
+    q, k, g = (
+        torch.randn(tokens, heads, head_dim, generator=gen, device=device).to(
+            torch.bfloat16
+        )
+        for _ in range(3)
+    )
+    beta = torch.randn(tokens, heads, generator=gen, device=device).to(torch.bfloat16)
+    dt_bias = torch.zeros(heads, head_dim, device=device)
+    a_log = torch.zeros(heads, device=device)
+
+    def run(max_active_clusters, like=None):
+        # Padding rows between packed sequences are never written; zero-filled
+        # preallocated outputs keep launches comparable.
+        outputs = None if like is None else tuple(torch.zeros_like(t) for t in like)
+        return small_bh.chunk_kda_fwd_k1(
+            q,
+            k,
+            g,
+            beta,
+            dt_bias,
+            a_log,
+            scale=head_dim**-0.5,
+            gate_scale=-5.0,
+            gate_lower_bound=True,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=tokens,
+            outputs=outputs,
+            max_active_clusters=max_active_clusters,
+        )
+
+    # A grid at least as large as the scheduled tile count gives the reference
+    # launch one block per tile (the scheduler clamps the grid to the problem
+    # size), so no reference block runs a second tile and reuses a stage.
+    scheduled_tiles = (
+        ((tokens + small_bh._TT - 1) // small_bh._TT) * heads * len(sequence_lengths)
+    )
+    expected = run(scheduled_tiles, like=run(scheduled_tiles))
+    for launch in range(32):
+        for name, got, want in zip(
+            ("qd", "kd", "kr", "mqk", "mkk", "gk"),
+            run(3, like=expected),
+            expected,
+            strict=True,
+        ):
+            if not torch.equal(got, want):
+                diff = got != want
+                raise AssertionError(
+                    f"{name} differs on launch {launch}: "
+                    f"{int(diff.sum())} of {got.numel()} elements differ, "
+                    f"first at {diff.nonzero()[0].tolist()}"
+                )
+
+
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("non_default_stream", [False, True])
 def test_frozen_prefill_matches_reference(flash_kda_device, packed, non_default_stream):
@@ -5827,6 +8248,7 @@ def test_frozen_prefill_matches_reference(flash_kda_device, packed, non_default_
                 output=output,
                 output_final_state=True,
                 seq_order=seq_order,
+                backend="cake",
             )
         stream.synchronize()
     else:
@@ -5835,6 +8257,7 @@ def test_frozen_prefill_matches_reference(flash_kda_device, packed, non_default_
             output=output,
             output_final_state=True,
             seq_order=seq_order,
+            backend="cake",
         )
 
     assert actual_output.data_ptr() == output.data_ptr()
@@ -6109,6 +8532,7 @@ def test_frozen_prefill_h12_strided_beta_indexed_state_and_checkpoints_match_ref
         ((33, 65), 12, True, True),
     ],
 )
+@_xfail_without_cute_dsl_experimental
 def test_cute_dsl_checkpoints_match_cake(
     flash_kda_device,
     seq_lens,
@@ -6158,12 +8582,7 @@ def test_cute_dsl_checkpoints_match_cake(
             "checkpoint_cu_starts": checkpoint_cu_starts,
             "checkpoint_every_n_tokens": interval,
         }
-        if backend == "cute-dsl" and packed:
-            wrapper = RecurrentKDAPrefillWrapper(flash_kda_device)
-            wrapper.plan(run_kwargs.pop("cu_seqlens"))
-            results[backend] = wrapper.run(**run_kwargs)
-        else:
-            results[backend] = recurrent_kda(**run_kwargs, backend=backend)
+        results[backend] = recurrent_kda(**run_kwargs, backend=backend)
 
     for cute_value, cake_value in zip(
         results["cute-dsl"], results["cake"], strict=True
@@ -6224,6 +8643,7 @@ def test_dsl_version_guard_is_scoped_to_the_sm100_family(cuda_device, monkeypatc
     ("seq_lens", "num_heads", "packed"),
     [((17,), 96, False), ((17, 33), 12, True)],
 )
+@_xfail_without_cute_dsl_experimental
 def test_cute_dsl_padded_indexed_state_matches_cake(
     flash_kda_device, seq_lens, num_heads, packed
 ):
@@ -6265,12 +8685,7 @@ def test_cute_dsl_padded_indexed_state_matches_cake(
             "output_final_state": True,
             "ssm_state_indices": state_indices,
         }
-        if backend == "cute-dsl" and packed:
-            wrapper = RecurrentKDAPrefillWrapper(flash_kda_device)
-            wrapper.plan(run_kwargs.pop("cu_seqlens"))
-            results[backend] = wrapper.run(**run_kwargs)
-        else:
-            results[backend] = recurrent_kda(**run_kwargs, backend=backend)
+        results[backend] = recurrent_kda(**run_kwargs, backend=backend)
 
     for cute_value, cake_value in zip(
         results["cute-dsl"], results["cake"], strict=True
@@ -6354,6 +8769,7 @@ def test_frozen_unbounded_softplus_tp_shapes_strided_beta_state_and_checkpoints(
         state_checkpoints=state_checkpoints,
         checkpoint_cu_starts=checkpoint_cu_starts,
         checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+        backend="cake",
     )
 
     assert actual_state is state_pool
@@ -6404,6 +8820,7 @@ def test_frozen_unbounded_softplus_h32_prefix_resume_matches_uninterrupted(
         return recurrent_kda(
             **_strict_prefill_kwargs(sliced, lower_bound=None),
             output_final_state=True,
+            backend="cake",
         )
 
     full_output, full_state = run_slice(0, 321, initial_state.clone())
@@ -6419,6 +8836,7 @@ def test_frozen_unbounded_softplus_h32_prefix_resume_matches_uninterrupted(
 
 
 @pytest.mark.parametrize("num_sequences", [171, 256])
+@_xfail_without_cute_dsl_experimental
 def test_cute_dsl_packed_tensor_map_stride_above_int32_matches_cake(
     flash_kda_device,
     num_sequences,
@@ -6641,290 +9059,6 @@ def test_frozen_prefill_cuda_graph_capture_and_replay(
         )
 
 
-@pytest.mark.parametrize("num_heads", [12, 64])
-def test_cute_dsl_planned_zero_length_cuda_graph_capture_and_replay(
-    flash_kda_device, num_heads
-):
-    inputs = _make_inputs(
-        seq_lens=[0, 17, 0, 33],
-        num_heads=num_heads,
-        packed=True,
-        initial_state=True,
-        seed=2040 + num_heads,
-    )
-    initial_state_seed = inputs["initial_state"].clone()
-    reference_inputs = {
-        **inputs,
-        "initial_state": initial_state_seed.clone(),
-    }
-    reference = _chunk16_debug_reference if num_heads == 12 else _reference
-    expected_output, expected_state = reference(reference_inputs)
-
-    wrapper = RecurrentKDAPrefillWrapper(flash_kda_device)
-    wrapper.plan(inputs["cu_seqlens"])
-    output = torch.empty_like(inputs["q"])
-    run_kwargs = {
-        **_strict_prefill_kwargs(inputs),
-        "output": output,
-        "output_final_state": True,
-    }
-    run_kwargs.pop("cu_seqlens")
-
-    capture_stream = torch.cuda.Stream(device=flash_kda_device)
-    capture_stream.wait_stream(torch.cuda.current_stream(flash_kda_device))
-    with torch.cuda.stream(capture_stream):
-        wrapper.run(**run_kwargs)
-        inputs["initial_state"].copy_(initial_state_seed)
-        output.zero_()
-    capture_stream.synchronize()
-    assert wrapper._seq_order_buf.tolist() == [3, 1, 0, 2]
-    if num_heads == 12:
-        assert wrapper._cu_chunks_buf.tolist() == [0, 0, 2, 2, 5]
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=capture_stream):
-        captured_output, captured_state = wrapper.run(**run_kwargs)
-
-    with torch.cuda.stream(capture_stream):
-        inputs["initial_state"].copy_(initial_state_seed)
-        output.fill_(float("nan"))
-    capture_stream.synchronize()
-    graph.replay()
-    torch.cuda.synchronize()
-
-    assert captured_output.data_ptr() == output.data_ptr()
-    assert captured_state is inputs["initial_state"]
-    assert wrapper._workspace._captured
-    torch.testing.assert_close(
-        captured_output.float(), expected_output.float(), atol=1e-2, rtol=1e-2
-    )
-    torch.testing.assert_close(
-        captured_state.float(), expected_state.float(), atol=1e-2, rtol=1e-2
-    )
-
-    # Reuse the captured graph with different device-resident offsets.  The
-    # graph's metadata prepass must refresh both scheduling buffers without a
-    # data-dependent host read or a changed launch geometry.
-    replay_seq_lens = [8, 0, 25, 17]
-    replay_offsets = torch.tensor(
-        [0, 8, 8, 33, 50], dtype=torch.int64, device=flash_kda_device
-    )
-    replay_inputs = {**inputs, "cu_seqlens": replay_offsets}
-    expected_replay_output, expected_replay_state = reference(
-        {**replay_inputs, "initial_state": initial_state_seed.clone()}
-    )
-    with torch.cuda.stream(capture_stream):
-        wrapper.plan(replay_offsets)
-        inputs["initial_state"].copy_(initial_state_seed)
-        output.fill_(float("nan"))
-        graph.replay()
-    capture_stream.synchronize()
-
-    assert wrapper._seq_order_buf.tolist() == [2, 3, 0, 1]
-    if num_heads == 12:
-        assert wrapper._cu_chunks_buf.tolist() == [0, 1, 1, 3, 5]
-    assert sum(replay_seq_lens) == output.shape[1]
-    torch.testing.assert_close(
-        captured_output.float(),
-        expected_replay_output.float(),
-        atol=1e-2,
-        rtol=1e-2,
-    )
-    torch.testing.assert_close(
-        captured_state.float(),
-        expected_replay_state.float(),
-        atol=1e-2,
-        rtol=1e-2,
-    )
-
-
-def test_cute_dsl_cuda_graph_replay_updates_offsets_and_indexed_checkpoints(
-    flash_kda_device,
-):
-    inputs = _make_inputs(
-        seq_lens=[64, 131],
-        num_heads=12,
-        packed=True,
-        initial_state=True,
-        seed=4898,
-    )
-    initial_states = inputs["initial_state"].clone()
-
-    def eager_control(offsets, state_indices, checkpoint_starts, checkpoint_indices):
-        state_pool = torch.zeros(
-            (4, 12, 128, 128),
-            dtype=initial_states.dtype,
-            device=flash_kda_device,
-        )
-        state_pool[state_indices.long()] = initial_states
-        checkpoint_pool = torch.full(
-            (6, 12, 128, 128),
-            torch.nan,
-            dtype=initial_states.dtype,
-            device=flash_kda_device,
-        )
-        output, returned_state, returned_checkpoints = recurrent_kda(
-            **_strict_prefill_kwargs(
-                {
-                    **inputs,
-                    "cu_seqlens": offsets,
-                    "initial_state": state_pool,
-                }
-            ),
-            output=torch.empty_like(inputs["q"]),
-            output_final_state=True,
-            ssm_state_indices=state_indices,
-            state_checkpoints=checkpoint_pool,
-            checkpoint_cu_starts=checkpoint_starts,
-            checkpoint_state_indices=checkpoint_indices,
-            checkpoint_every_n_tokens=64,
-            backend="cute-dsl",
-        )
-        assert returned_state is state_pool
-        assert returned_checkpoints is checkpoint_pool
-        return (
-            output.clone(),
-            state_pool[state_indices.long()].clone(),
-            checkpoint_pool[checkpoint_indices.long()].clone(),
-        )
-
-    offsets = inputs["cu_seqlens"]
-    state_indices = torch.tensor([0, 2], dtype=torch.int32, device=flash_kda_device)
-    checkpoint_starts = torch.tensor(
-        [0, 1, 3], dtype=torch.int64, device=flash_kda_device
-    )
-    checkpoint_indices = torch.tensor(
-        [5, 1, 4], dtype=torch.int32, device=flash_kda_device
-    )
-    expected = eager_control(
-        offsets, state_indices, checkpoint_starts, checkpoint_indices
-    )
-
-    state_pool = torch.zeros(
-        (4, 12, 128, 128),
-        dtype=initial_states.dtype,
-        device=flash_kda_device,
-    )
-    checkpoint_pool = torch.full(
-        (6, 12, 128, 128),
-        torch.nan,
-        dtype=initial_states.dtype,
-        device=flash_kda_device,
-    )
-    output = torch.empty_like(inputs["q"])
-    wrapper = RecurrentKDAPrefillWrapper(flash_kda_device)
-    wrapper.plan(offsets)
-    run_kwargs = {
-        **_strict_prefill_kwargs({**inputs, "initial_state": state_pool}),
-        "output": output,
-        "output_final_state": True,
-        "ssm_state_indices": state_indices,
-        "state_checkpoints": checkpoint_pool,
-        "checkpoint_cu_starts": checkpoint_starts,
-        "checkpoint_state_indices": checkpoint_indices,
-        "checkpoint_every_n_tokens": 64,
-    }
-    run_kwargs.pop("cu_seqlens")
-
-    capture_stream = torch.cuda.Stream(device=flash_kda_device)
-    capture_stream.wait_stream(torch.cuda.current_stream(flash_kda_device))
-    with torch.cuda.stream(capture_stream):
-        state_pool[state_indices.long()] = initial_states
-        wrapper.run(**run_kwargs)
-        state_pool.zero_()
-        state_pool[state_indices.long()] = initial_states
-        checkpoint_pool.fill_(float("nan"))
-        output.fill_(float("nan"))
-    capture_stream.synchronize()
-
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=capture_stream):
-        captured_output, captured_state, captured_checkpoints = wrapper.run(
-            **run_kwargs
-        )
-
-    with torch.cuda.stream(capture_stream):
-        state_pool.zero_()
-        state_pool[state_indices.long()] = initial_states
-        checkpoint_pool.fill_(float("nan"))
-        output.fill_(float("nan"))
-        graph.replay()
-    capture_stream.synchronize()
-
-    assert captured_output is output
-    assert captured_state is state_pool
-    assert captured_checkpoints is checkpoint_pool
-    torch.testing.assert_close(
-        output.float(), expected[0].float(), atol=1e-2, rtol=1e-2
-    )
-    torch.testing.assert_close(
-        state_pool[state_indices.long()].float(),
-        expected[1].float(),
-        atol=1e-2,
-        rtol=1e-2,
-    )
-    torch.testing.assert_close(
-        checkpoint_pool[checkpoint_indices.long()].float(),
-        expected[2].float(),
-        atol=1e-2,
-        rtol=1e-2,
-    )
-    assert torch.count_nonzero(state_pool[[1, 3]]) == 0
-    assert torch.isnan(checkpoint_pool[[0, 2, 3]]).all()
-
-    # Keep all captured addresses fixed while changing the sequence split,
-    # initial-state slots, checkpoint prefix, and checkpoint destinations.
-    replay_offsets = torch.tensor(
-        [0, 129, 195], dtype=torch.int64, device=flash_kda_device
-    )
-    replay_state_indices = torch.tensor(
-        [3, 1], dtype=torch.int32, device=flash_kda_device
-    )
-    replay_checkpoint_starts = torch.tensor(
-        [0, 2, 3], dtype=torch.int64, device=flash_kda_device
-    )
-    replay_checkpoint_indices = torch.tensor(
-        [0, 3, 2], dtype=torch.int32, device=flash_kda_device
-    )
-    expected_replay = eager_control(
-        replay_offsets,
-        replay_state_indices,
-        replay_checkpoint_starts,
-        replay_checkpoint_indices,
-    )
-    with torch.cuda.stream(capture_stream):
-        wrapper.plan(replay_offsets)
-        state_indices.copy_(replay_state_indices)
-        checkpoint_starts.copy_(replay_checkpoint_starts)
-        checkpoint_indices.copy_(replay_checkpoint_indices)
-        state_pool.zero_()
-        state_pool[replay_state_indices.long()] = initial_states
-        checkpoint_pool.fill_(float("nan"))
-        output.fill_(float("nan"))
-        graph.replay()
-    capture_stream.synchronize()
-
-    assert wrapper._seq_order_buf.tolist() == [0, 1]
-    assert wrapper._cu_chunks_buf.tolist() == [0, 9, 14]
-    torch.testing.assert_close(
-        output.float(), expected_replay[0].float(), atol=1e-2, rtol=1e-2
-    )
-    torch.testing.assert_close(
-        state_pool[replay_state_indices.long()].float(),
-        expected_replay[1].float(),
-        atol=1e-2,
-        rtol=1e-2,
-    )
-    torch.testing.assert_close(
-        checkpoint_pool[replay_checkpoint_indices.long()].float(),
-        expected_replay[2].float(),
-        atol=1e-2,
-        rtol=1e-2,
-    )
-    assert torch.count_nonzero(state_pool[[0, 2]]) == 0
-    assert torch.isnan(checkpoint_pool[[1, 4, 5]]).all()
-
-
 @pytest.mark.parametrize("num_heads", [6, 12])
 def test_frozen_prefill_non_aligned_heads_graph_refreshes_beta(
     flash_kda_device, num_heads
@@ -6946,6 +9080,7 @@ def test_frozen_prefill_non_aligned_heads_graph_refreshes_beta(
         "output": output,
         "output_final_state": True,
         "prefill_workspace": workspace,
+        "backend": "cake",
     }
 
     with torch.cuda.stream(capture_stream):
@@ -6989,6 +9124,7 @@ def test_frozen_prefill_non_aligned_heads_graph_refreshes_beta(
         output=eager_output_storage,
         output_final_state=True,
         prefill_workspace=eager_workspace,
+        backend="cake",
     )
     torch.cuda.synchronize()
 
@@ -7029,6 +9165,7 @@ def test_frozen_prefill_cuda_graph_workspaces_are_isolated(flash_kda_device):
             "output": output,
             "output_final_state": True,
             "prefill_workspace": workspace,
+            "backend": "cake",
         }
         capture_stream.wait_stream(torch.cuda.current_stream(flash_kda_device))
         with torch.cuda.stream(capture_stream):

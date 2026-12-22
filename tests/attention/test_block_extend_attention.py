@@ -522,7 +522,12 @@ def test_block_extend_non_power_of_two_batch(dtype: torch.dtype):
     num_heads, num_kv_heads, head_dim = 32, 8, 128
     page_size = 16
 
-    configs = [(24, 128, 128, 0, 0), (48, 200, 300, 50, 0), (100, 50, 200, 10, 30)]
+    configs = [
+        (24, 128, 128, 0, 0),
+        (48, 200, 300, 50, 0),
+        (100, 50, 200, 10, 30),
+        (100, 128, 300, 99, 0),
+    ]
     for block_size, qo_len, kv_len, q_offset, kv_offset in configs:
         q = torch.randn(qo_len, num_heads, head_dim, dtype=dtype, device=device)
 
@@ -647,3 +652,79 @@ def test_block_extend_non_power_of_two_batch(dtype: torch.dtype):
             assert diff < tol, (
                 f"paged backend={backend} block_size={block_size} diff={diff:.6f}"
             )
+
+
+@pytest.mark.parametrize("backend", ["fa2", "fa3"])
+def test_block_extend_aot_specs(backend):
+    from flashinfer.aot import gen_block_extend_attention
+
+    specs = list(
+        gen_block_extend_attention(
+            backend, [torch.float16, torch.bfloat16], [(64, 64), (128, 128), (256, 256)]
+        )
+    )
+    assert len(specs) == 12
+    assert len({spec.name for spec in specs}) == 12
+
+
+def _torch_masked_prefill(q, k, v, mask):
+    # Compute logits and probabilities independently of FlashInfer and SDPA.
+    scores = torch.einsum("qhd,khd->hqk", q.float(), k.float()) / math.sqrt(q.size(-1))
+    probs = scores.masked_fill(~mask, -torch.inf).softmax(dim=-1)
+    return torch.einsum("hqk,khd->qhd", probs, v.float())
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    "block_size,q_offset,kv_offset,kv_len",
+    [
+        (100, 99, 0, 300),
+        (256, 255, 200, 312),
+        (512, 511, 400, 624),
+    ],
+)
+def test_fa3_block_extend_multiple_partial_tiles(
+    dtype, block_size, q_offset, kv_offset, kv_len
+):
+    device = torch.device("cuda:0")
+    if "fa3" not in get_available_backends(device):
+        pytest.skip("FA3 requires SM90a")
+    # Future keys carry a one so a single leaked tile changes row zero.
+    q = torch.zeros(128, 2, 128, device=device, dtype=dtype)
+    k = torch.zeros(kv_len, 2, 128, device=device, dtype=dtype)
+    v = torch.zeros_like(k)
+    v[block_size - kv_offset :] = 1
+    qi = torch.arange(len(q), device=device) + q_offset
+    ki = torch.arange(kv_len, device=device) + kv_offset
+    mask = qi[:, None] // block_size >= ki[None, :] // block_size
+    ref = _torch_masked_prefill(q, k, v, mask)
+    out = single_prefill_with_kv_cache(
+        q,
+        k,
+        v,
+        backend="fa3",
+        block_extend=True,
+        block_size=block_size,
+        q_offset=q_offset,
+        kv_offset=kv_offset,
+    )
+    torch.testing.assert_close(out.float(), ref, atol=tolerance_for(dtype), rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fa3_single_custom_mask_partial_tiles(dtype):
+    device = torch.device("cuda:0")
+    if "fa3" not in get_available_backends(device):
+        pytest.skip("FA3 requires SM90a")
+    # Odd row stride exercises packed bits across byte and tile boundaries.
+    q = torch.randn(137, 2, 128, dtype=dtype, device=device)
+    k = torch.randn(301, 2, 128, dtype=dtype, device=device)
+    v = torch.randn_like(k)
+    rows = torch.arange(len(q), device=device)[:, None]
+    cols = torch.arange(len(k), device=device)[None, :]
+    mask = (3 * rows + 5 * cols) % 11 < 4
+    ref = _torch_masked_prefill(q, k, v, mask)
+    out = single_prefill_with_kv_cache(q, k, v, backend="fa3", custom_mask=mask)
+    torch.testing.assert_close(
+        out.float(), ref, atol=tolerance_for(dtype), rtol=tolerance_for(dtype)
+    )

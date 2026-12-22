@@ -252,11 +252,17 @@ CUTLASS_DEVICE void mma_f16(
   Tensor tOrP = make_tensor(convert_type<DTypeKV>(tSrS).data(),
                             convert_layout_acc_Aregs<typename Ktraits::TiledMmaPV>(tSrS.layout()));
 
-  constexpr int n_masking_steps =
-      MULTIITEMSCORING ? (cute::ceil_div(CTA_Q, CTA_KV) + 1)
-                       : ((CAUSAL || BLOCK_EXTEND) ? cute::ceil_div(CTA_Q, CTA_KV) : 0);
+  // The highest tile was already masked above. Block boundaries can jump by
+  // more than CTA_Q, so only tiles entirely visible to the first row may skip
+  // masking. All later rows in this query tile see at least as many keys.
+  int n_masking_steps = MULTIITEMSCORING ? (cute::ceil_div(CTA_Q, CTA_KV) + 1)
+                                         : (CAUSAL ? cute::ceil_div(CTA_Q, CTA_KV) : 0);
+  if constexpr (BLOCK_EXTEND) {
+    const int full_tiles = block_extend_col_limit(q_tile_idx * CTA_Q) / CTA_KV;
+    n_masking_steps = std::max(0, kv_tile_idx - full_tiles);
+  }
   // masking loops
-  // ziangl@nvidia.com: for multi item scoring, we use this loop only to mask along the diagonal
+  // For multi item scoring, we use this loop only to mask along the diagonal
 #pragma unroll
   for (int masking_step = 0; masking_step < n_masking_steps && kv_tile_idx > swa_begin_kv_tile_idx;
        ++masking_step, kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {

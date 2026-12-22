@@ -118,8 +118,18 @@ def test_mega_layer_forward_rejects_token_overflow():
         topk_ids=torch.zeros(65, 2, dtype=torch.int64),
         topk_weights=torch.zeros(65, 2),
     )
-    with pytest.raises(MoEEpConfigError, match="max_tokens_per_rank"):
+    with (
+        mock.patch.object(layer, "_ensure_workspace") as ensure_workspace,
+        mock.patch.object(layer._kernel, "stage_inputs") as stage_inputs,
+        mock.patch.object(layer._kernel, "compute") as compute,
+        pytest.raises(MoEEpConfigError, match="max_tokens_per_rank"),
+    ):
         layer.forward(t)
+
+    ensure_workspace.assert_not_called()
+    stage_inputs.assert_not_called()
+    compute.assert_not_called()
+    assert layer._workspace is None  # type: ignore[attr-defined]
 
 
 def test_mega_layer_forward_accepts_partial_batch():
@@ -256,6 +266,7 @@ def test_mega_layer_prepare_workspace_requires_dist(mock_dist_init):
     layer = _mega_layer()
     with (
         mock.patch.dict(sys.modules, {"deep_gemm": mock.MagicMock()}),
+        mock.patch("torch.cuda.current_device", return_value=0),
         pytest.raises(RuntimeError, match="torch.distributed"),
     ):
         layer._ensure_workspace()
@@ -434,6 +445,47 @@ def test_mega_layer_init_skips_fleet_weights_when_transformed_supplied(
     assert layer._transformed is not None
 
 
+def test_mega_layer_init_requires_weights_it_can_use(dist_not_initialized):
+    """preprocess_weights=False without transformed_weights leaves the layer no
+    weights to run: refused at construction, where the ranks agree on their
+    weights, not at the first forward."""
+    import torch
+
+    from flashinfer.moe_ep import (
+        BootstrapConfig,
+        FleetParams,
+        MegaConfig,
+        MoEEpConfigError,
+        MoEEpMegaLayer,
+        MoEWeightPack,
+        Sm100_Fp8_Fp4_Bf16_Deepgemm_MegaMoeConfig,
+    )
+
+    with (
+        mock.patch(
+            "flashinfer.moe_ep.backends.mega.kernel.sm100.fp8_fp4_bf16_deepgemm.backend.validate_mega_arch"
+        ),
+        pytest.raises(
+            MoEEpConfigError, match="requires MegaConfig.transformed_weights"
+        ),
+    ):
+        MoEEpMegaLayer(
+            bootstrap=BootstrapConfig(world_size=1, rank=0, auto_bootstrap=False),
+            fleet_params=FleetParams(
+                num_experts=1, max_tokens_per_rank=64, token_hidden_size=128
+            ),
+            weights=MoEWeightPack(
+                w13=torch.zeros(1, 256, 128), w2=torch.zeros(1, 128, 128)
+            ),
+            backend=MegaConfig(
+                megakernel=Sm100_Fp8_Fp4_Bf16_Deepgemm_MegaMoeConfig(
+                    intermediate_size=128, top_k=2
+                ),
+                preprocess_weights=False,
+            ),
+        )
+
+
 def test_mega_layer_forward_deferred_bootstrap_validation():
     import torch
 
@@ -509,6 +561,31 @@ def test_deep_gemm_stage_inputs_copy_path_stages_prequantized():
 def test_mega_layer_init_accepts_valid_transformed_weights():
     layer = _mega_layer()
     assert layer._transformed is not None
+
+
+def test_mega_layer_transformed_weight_aliases_include_scales():
+    transformed = _fake_deep_gemm_transformed()
+    layer = _mega_layer(transformed_weights=transformed)
+    try:
+        prepared = layer.get_transformed_weights()
+        assert prepared is transformed
+        for stage in prepared:
+            for tensor in stage:
+                tensor.fill_(3)
+        for stage in transformed:
+            for tensor in stage:
+                assert (tensor == 3).all()
+    finally:
+        layer.destroy()
+
+
+def test_mega_layer_transformed_weights_reject_destroyed_layer():
+    from flashinfer.moe_ep import MoEEpConfigError
+
+    layer = _mega_layer()
+    layer.destroy()
+    with pytest.raises(MoEEpConfigError, match="destroyed"):
+        layer.get_transformed_weights()
 
 
 def test_mega_layer_init_rejects_invalid_transformed_weight_dtype():
@@ -691,9 +768,9 @@ def test_mega_layer_workspace_alloc_raises_during_capture():
 
 def test_shim_capture_guard_raises_when_capturing():
     """ensure_not_capturing raises with a warmup hint during capture."""
-    pytest.importorskip("flashinfer.moe_ep.kernel_src.cutedsl_megamoe")
+    pytest.importorskip("flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification")
 
-    from flashinfer.moe_ep.kernel_src.cutedsl_megamoe import (
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
         ensure_not_capturing,
     )
 
@@ -713,5 +790,195 @@ def test_mega_layer_warmup_requires_tensors_when_prestaged():
     from flashinfer.moe_ep import MoEEpConfigError
 
     layer = _mega_layer(quantize_input=False)
-    with pytest.raises(MoEEpConfigError, match="quantize_input=False"):
+    with (
+        mock.patch.object(layer, "_resolve_workspace") as resolve_workspace,
+        pytest.raises(MoEEpConfigError, match="quantize_input=False"),
+    ):
         layer.warmup()
+
+    resolve_workspace.assert_not_called()
+    assert layer._workspace is None  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("layout", ["fp32", "bf16", "broadcast", "strided", "mixed"])
+@pytest.mark.parametrize("mask", range(8))
+def test_nvfp4_stage_epilogues_preserve_copy_semantics(
+    monkeypatch, device, layout, mask
+):
+    import torch
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    from flashinfer.moe_ep import MoEEpTensors
+    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl import (
+        backend as nvfp4_backend,
+    )
+
+    backend = nvfp4_backend.Nvfp4CutedslMegaKernelBackend(
+        nvfp4_backend.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+            intermediate_size=128, top_k=2
+        )
+    )
+    monkeypatch.setattr(nvfp4_backend, "stage_mega_moe_inputs", lambda *a, **kw: None)
+    names = ("fc1_alpha", "fc2_alpha", "fc1_norm_const")
+    workspace = SimpleNamespace(
+        x=None,
+        x_sf=None,
+        topk_idx=None,
+        topk_weights=None,
+        _epilogue_default_ones=torch.ones(16, device=device),
+        **{name: torch.full((16,), -1.0, device=device) for name in names},
+    )
+    expected = {name: torch.ones_like(getattr(workspace, name)) for name in names}
+    sources = []
+    for i in range(3):
+        source = torch.arange(32, dtype=torch.float32, device=device) + i
+        if layout == "bf16" or (layout == "mixed" and i == 1):
+            source = source.to(torch.bfloat16)
+        if layout == "broadcast":
+            source = source[:1]
+        elif layout == "strided":
+            source = source[::2]
+        else:
+            source = source[:16]
+        sources.append(source)
+    t = MoEEpTensors(
+        hidden_states=torch.empty(0, 128, device=device),
+        topk_ids=None,
+        topk_weights=None,
+        **{
+            name: sources[i] if mask & (1 << i) else None
+            for i, name in enumerate(names)
+        },
+    )
+    for name in names:
+        source = getattr(t, name)
+        if source is not None:
+            expected[name].copy_(source)
+    backend.stage_inputs(t, workspace, quantize_input=True)
+    for source in sources:
+        source.add_(100)
+    for name in names:
+        torch.testing.assert_close(
+            getattr(workspace, name), expected[name], rtol=0, atol=0
+        )
+        setattr(t, name, None)
+    # Omitted overrides restore the configuration defaults (ones here).
+    backend.stage_inputs(t, workspace, quantize_input=True)
+    for name in names:
+        torch.testing.assert_close(
+            getattr(workspace, name), torch.ones_like(expected[name]), rtol=0, atol=0
+        )
+
+
+@pytest.mark.parametrize("layout", ["fp32", "bf16", "broadcast", "strided", "mixed"])
+def test_nvfp4_stage_epilogues_graph_shared_workspace(monkeypatch, layout):
+    import torch
+
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    from flashinfer.moe_ep import MoEEpTensors
+    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl import (
+        backend as nvfp4_backend,
+    )
+
+    monkeypatch.setattr(nvfp4_backend, "stage_mega_moe_inputs", lambda *a, **kw: None)
+    names = ("fc1_alpha", "fc2_alpha", "fc1_norm_const")
+    workspace = SimpleNamespace(
+        x=None,
+        x_sf=None,
+        topk_idx=None,
+        topk_weights=None,
+        _epilogue_default_ones=torch.ones(16, device="cuda"),
+        **{name: torch.zeros(16, device="cuda") for name in names},
+    )
+    layers = []
+    for layer in range(2):
+        backend = nvfp4_backend.Nvfp4CutedslMegaKernelBackend(
+            nvfp4_backend.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+                intermediate_size=128, top_k=2
+            )
+        )
+        sources = {}
+        for i, name in enumerate(names):
+            source = (
+                torch.arange(32, device="cuda", dtype=torch.float32) + 10 * layer + i
+            )
+            if layout == "bf16" or (layout == "mixed" and i == 1):
+                source = source.to(torch.bfloat16)
+            sources[name] = (
+                source[:1]
+                if layout == "broadcast"
+                else source[::2]
+                if layout == "strided"
+                else source[:16]
+            )
+        if layer == 1:
+            sources["fc2_alpha"] = None
+        t = MoEEpTensors(
+            hidden_states=torch.empty(0, 128, device="cuda"),
+            topk_ids=None,
+            topk_weights=None,
+            **sources,
+        )
+        backend.stage_inputs(t, workspace, quantize_input=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            backend.stage_inputs(t, workspace, quantize_input=True)
+        layers.append((graph, sources))
+    expected = {name: getattr(workspace, name).clone() for name in names}
+    for layer in (0, 1, 0, 1):
+        graph, sources = layers[layer]
+        for source in sources.values():
+            if source is not None:
+                source.add_(10)
+        graph.replay()
+        for name, source in sources.items():
+            if source is not None:
+                expected[name].copy_(source)
+            else:
+                expected[name].fill_(1)
+            torch.testing.assert_close(
+                getattr(workspace, name), expected[name], rtol=0, atol=0
+            )
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_nvfp4_stage_epilogues_preserve_workspace_alias_order(monkeypatch, device):
+    import torch
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    from flashinfer.moe_ep import MoEEpTensors
+    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl import (
+        backend as nvfp4_backend,
+    )
+
+    backend = nvfp4_backend.Nvfp4CutedslMegaKernelBackend(
+        nvfp4_backend.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+            intermediate_size=128, top_k=2
+        )
+    )
+    monkeypatch.setattr(nvfp4_backend, "stage_mega_moe_inputs", lambda *a, **kw: None)
+    workspace = SimpleNamespace(
+        x=None,
+        x_sf=None,
+        topk_idx=None,
+        topk_weights=None,
+        fc1_alpha=torch.ones(16, device=device),
+        fc2_alpha=torch.full((16,), 2.0, device=device),
+        fc1_norm_const=torch.ones(16, device=device),
+        _epilogue_default_ones=torch.ones(16, device=device),
+    )
+    t = MoEEpTensors(
+        hidden_states=torch.empty(0, 128, device=device),
+        topk_ids=None,
+        topk_weights=None,
+        fc1_alpha=workspace.fc2_alpha,
+        fc2_alpha=workspace.fc1_alpha,
+    )
+    backend.stage_inputs(t, workspace, quantize_input=True)
+    expected = torch.full((16,), 2.0, device=device)
+    torch.testing.assert_close(workspace.fc1_alpha, expected, rtol=0, atol=0)
+    torch.testing.assert_close(workspace.fc2_alpha, expected, rtol=0, atol=0)

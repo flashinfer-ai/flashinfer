@@ -50,6 +50,7 @@ from .jit.cubin_loader import get_artifact
 from .jit.env import FLASHINFER_CUBIN_DIR
 from .utils import (
     ceil_div,
+    get_compute_capability,
     round_up,
     supported_compute_capability,
     backend_requirement,
@@ -805,9 +806,6 @@ pytypes_to_ctypes = {
 }
 
 
-RUNTIME_CACHE = {}
-
-
 class SM100FP8GemmRuntime:
     def __init__(self, path: str, symbol: str) -> None:
         self.path = path
@@ -948,17 +946,27 @@ static void __instantiate_kernel() {{
         return cbd.cuLaunchKernelEx(config, kernel, (arg_values, arg_types), 0)
 
 
+RUNTIME_CACHE: Dict[str, SM100FP8GemmRuntime] = {}
+
+
+def _load_runtime(cubin_name: str) -> SM100FP8GemmRuntime:
+    # RUNTIME_CACHE is keyed by the KERNEL_MAP name (no ".cubin" suffix), so a
+    # cubin is fetched and its module loaded once per process.
+    if cubin_name in RUNTIME_CACHE:
+        return RUNTIME_CACHE[cubin_name]
+    symbol, sha256 = KERNEL_MAP[cubin_name]
+    file_name = cubin_name + ".cubin"
+    artifact_path = get_deepgemm_artifact_path()
+    get_artifact(artifact_path + "/" + file_name, sha256)
+    path = FLASHINFER_CUBIN_DIR / artifact_path / file_name
+    assert path.exists()
+    RUNTIME_CACHE[cubin_name] = SM100FP8GemmRuntime(str(path), symbol)
+    return RUNTIME_CACHE[cubin_name]
+
+
 def load_all():
     for cubin_name in KERNEL_MAP:
-        if cubin_name in RUNTIME_CACHE:
-            continue
-        symbol, sha256 = KERNEL_MAP[cubin_name]
-        cubin_name = cubin_name + ".cubin"
-        artifact_path = get_deepgemm_artifact_path()
-        get_artifact(artifact_path + "/" + cubin_name, sha256)
-        path = FLASHINFER_CUBIN_DIR / artifact_path / cubin_name
-        assert path.exists()
-        RUNTIME_CACHE[cubin_name] = SM100FP8GemmRuntime(str(path), symbol)
+        _load_runtime(cubin_name)
 
 
 def load(name: str, code: str) -> SM100FP8GemmRuntime:
@@ -966,16 +974,7 @@ def load(name: str, code: str) -> SM100FP8GemmRuntime:
     cubin_name = f"kernel.{name}.{hash_to_hex(signature)}"
     if cubin_name not in KERNEL_MAP:
         raise ValueError(f"cubin not registered: {cubin_name}")
-    if cubin_name in RUNTIME_CACHE:
-        return RUNTIME_CACHE[cubin_name]
-    symbol, sha256 = KERNEL_MAP[cubin_name]
-    cubin_name = cubin_name + ".cubin"
-    artifact_path = get_deepgemm_artifact_path()
-    get_artifact(artifact_path + "/" + cubin_name, sha256)
-    path = FLASHINFER_CUBIN_DIR / artifact_path / cubin_name
-    assert path.exists()
-    RUNTIME_CACHE[cubin_name] = SM100FP8GemmRuntime(str(path), symbol)
-    return RUNTIME_CACHE[cubin_name]
+    return _load_runtime(cubin_name)
 
 
 def m_grouped_fp8_gemm_nt_contiguous_static_kwargs_gen(
@@ -1393,7 +1392,12 @@ def _check_group_deepgemm_fp8_nt_contiguous_problem_size(
     major_b = get_major_type_ab(b_fp8[0])
     if major_a != MajorTypeAB.KMajor:
         raise ValueError(f"major_a must be KMajor, but got {major_a}")
-    if must_be_k_major() and (major_b != MajorTypeAB.KMajor):
+    # SM8x takes the SM100 operand contract and leaves the cached arch to the device that runs DeepGEMM
+    if (
+        get_compute_capability(a_fp8[0].device)[0] != 8
+        and must_be_k_major()
+        and major_b != MajorTypeAB.KMajor
+    ):
         raise ValueError(f"major_b must be KMajor, but got {major_b}")
 
     if not m_indices.is_contiguous():

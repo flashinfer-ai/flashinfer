@@ -31,6 +31,7 @@ import cuda.bindings.driver as cuda
 
 from ..jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from .cute_dsl_cache_naming import make_kernel_name
+from .device_target import gdn_compile_options, gdn_device_target, target_arch
 
 # ============================================================================
 # Constants for NONTRANSPOSE version ([pool, HV, K, V])
@@ -68,7 +69,7 @@ def gdn_decode_kernel_small_batch_nontranspose(
     h0_indices: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
     use_qk_l2norm: cutlass.Constexpr[bool],
@@ -310,7 +311,7 @@ def gdn_decode_kernel_big_batch_nontranspose(
     h0_indices: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
     use_qk_l2norm: cutlass.Constexpr[bool],
@@ -530,7 +531,7 @@ def run_gdn_decode_kernel_small_batch_nontranspose(
     o: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     T: cutlass.Constexpr[int],
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
@@ -610,7 +611,7 @@ def run_gdn_decode_kernel_big_batch_nontranspose(
     o: cute.Tensor,
     softplus_beta: cutlass.Constexpr[float],
     softplus_threshold: cutlass.Constexpr[float],
-    scale: cutlass.Constexpr[float],
+    scale: cutlass.Float32,
     T: cutlass.Constexpr[int],
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
@@ -682,41 +683,41 @@ _CUTE_DSL_MODULE = "gdn_decode_nontranspose"
 
 
 def _nontranspose_kernel_name(
+    target_key: tuple,
     use_small_batch: bool,
     T: int,
     H: int,
     HV: int,
     K: int,
     V: int,
-    dtype: torch.dtype,
-    scale: float,
+    dtype_key: tuple,
     use_qk_l2norm: bool,
 ) -> str:
     """Specialization name within the gdn_decode_nontranspose module, encoding
     every parameter that affects codegen."""
     return make_kernel_name(
+        target_arch(target_key),
         "small" if use_small_batch else "big",
         T,
         H,
         HV,
         K,
         V,
-        dtype,
-        scale,
+        dtype_key,
         use_qk_l2norm,
     )
 
 
 @functools.cache
 def _get_compiled_decode_kernel_nontranspose(
+    target_key: tuple,
     use_small_batch: bool,
     T: int,
     H: int,
     HV: int,
     K: int,
     V: int,
-    dtype: torch.dtype,
-    scale: float,
+    dtype_key: tuple,
     use_qk_l2norm: bool,
 ):
     """Cache compiled kernel for given configuration (nontranspose version)."""
@@ -754,7 +755,32 @@ def run_nontranspose_decode(
         use_qk_l2norm: Whether to apply L2 normalization.
     """
     use_small_batch = B < SMALL_BATCH_THRESHOLD_NT
-    cache_key = (use_small_batch, T, H, HV, K, V, q.dtype, scale, use_qk_l2norm)
+    target = gdn_device_target(q.device)
+    # from_dlpack bakes every operand dtype into the compiled signature, and the key
+    # also names the on-disk artifact, so an omission collides across processes too
+    # (#4214). Every operand converts on load here, so none need pinning to bf16.
+    dtype_key = (
+        h0_source.dtype,
+        A_log.dtype,
+        a.dtype,
+        dt_bias.dtype,
+        q.dtype,
+        k.dtype,
+        v.dtype,
+        b.dtype,
+        output.dtype,
+    )
+    cache_key = (
+        target.compile_key,
+        use_small_batch,
+        T,
+        H,
+        HV,
+        K,
+        V,
+        dtype_key,
+        use_qk_l2norm,
+    )
     cache = _get_compiled_decode_kernel_nontranspose(*cache_key)
 
     aux_map = cache.setdefault("aux", {})
@@ -767,7 +793,7 @@ def run_nontranspose_decode(
     h0_indices, cu_seqlens = aux_map[aux_key]
 
     if "compiled" not in cache:
-        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        stream = cuda.CUstream(torch.cuda.current_stream(device=q.device).cuda_stream)
 
         # Choose kernel based on batch size
         if use_small_batch:
@@ -778,14 +804,14 @@ def run_nontranspose_decode(
         h0_source_tensor = from_dlpack(
             h0_source, assumed_align=16
         ).mark_compact_shape_dynamic(mode=0, stride_order=(0, 1, 2), divisibility=1)
-        A_log_tensor = from_dlpack(A_log, assumed_align=16)
+        A_log_tensor = from_dlpack(A_log)
         # mark_layout_dynamic accepts non-compact packed q/k/v (SGLang fused QKV).
-        a_tensor = from_dlpack(a, assumed_align=16).mark_layout_dynamic()
-        dt_bias_tensor = from_dlpack(dt_bias, assumed_align=16)
+        a_tensor = from_dlpack(a).mark_layout_dynamic()
+        dt_bias_tensor = from_dlpack(dt_bias)
         q_tensor = from_dlpack(q, assumed_align=16).mark_layout_dynamic()
         k_tensor = from_dlpack(k, assumed_align=16).mark_layout_dynamic()
         v_tensor = from_dlpack(v, assumed_align=16).mark_layout_dynamic()
-        b_tensor = from_dlpack(b, assumed_align=16).mark_layout_dynamic()
+        b_tensor = from_dlpack(b).mark_layout_dynamic()
         o_tensor = from_dlpack(output, assumed_align=16).mark_layout_dynamic()
         h0_indices_tensor = from_dlpack(
             h0_indices, assumed_align=16
@@ -798,7 +824,9 @@ def run_nontranspose_decode(
         compiled = build_and_load_cute_dsl_kernel(
             _CUTE_DSL_MODULE,
             _nontranspose_kernel_name(*cache_key),
-            lambda: cute.compile(
+            lambda: cute.compile[
+                gdn_compile_options(q.device, cute.EnableTVMFFI(True))
+            ](
                 run_func,
                 cu_seqlens_tensor,
                 q_tensor,
@@ -813,7 +841,7 @@ def run_nontranspose_decode(
                 o_tensor,
                 softplus_beta=1.0,
                 softplus_threshold=20.0,
-                scale=scale,
+                scale=scale,  # runtime Float32, not part of the key
                 T=T,
                 H=H,
                 HV=HV,
@@ -822,7 +850,6 @@ def run_nontranspose_decode(
                 use_initial_state=True,
                 use_qk_l2norm=use_qk_l2norm,
                 stream=stream,
-                options="--enable-tvm-ffi",
             ),
             extra_key_files=(__file__,),
         )
@@ -831,7 +858,7 @@ def run_nontranspose_decode(
         compiled = cache["compiled"]
 
     # Run kernel directly with PyTorch tensors (no from_dlpack needed)
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    stream = cuda.CUstream(torch.cuda.current_stream(device=q.device).cuda_stream)
     compiled(
         cu_seqlens,
         q,
@@ -844,5 +871,6 @@ def run_nontranspose_decode(
         h0_source,
         h0_indices,
         output,
+        scale,
         stream,
     )

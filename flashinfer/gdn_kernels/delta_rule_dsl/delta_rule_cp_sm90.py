@@ -21,6 +21,7 @@ from .collective_inverse_hmma import CollectiveInverse
 from .collective_store_tma import CollectiveStoreTma
 from .custom_compile_cache import KeyedCompileMixin, cached_compile, get_cached_compile
 from .helpers import (
+    get_device_nsmid,
     SM90,
     TF32,
     WarpMmaTF32Op,
@@ -2357,6 +2358,9 @@ class CPDeltaRuleFixupHmmaSm90(KeyedCompileMixin):
 
 
 class CPDeltaRuleFixupSimtSm90(KeyedCompileMixin):
+    # setmaxnreg exists from sm_90 on; the SM80 subclass turns it off.
+    use_setmaxnreg = True
+
     def __init__(
         self,
         needs_initial_state: bool = False,
@@ -2605,11 +2609,14 @@ class CPDeltaRuleFixupSimtSm90(KeyedCompileMixin):
                 seq_idx + cutlass.Int32(1), seq_end, 0, chunk_len
             )
 
-        cute.arch.setmaxregister_increase(self.registers_per_thread)
+        if cutlass.const_expr(self.use_setmaxnreg):
+            cute.arch.setmaxregister_increase(self.registers_per_thread)
         state_layout = cute.make_layout((self.rows_per_cta, self.D), stride=(self.D, 1))
+        # Int64: chunks * heads * D * D can exceed 2^31.
+        block_stride = self.D * self.D * cutlass.Int64(num_heads)
         out_layout = cute.make_layout(
             (self.D, self.D, num_heads, total_cp_chunks),
-            stride=(self.D, 1, self.D * self.D, self.D * self.D * num_heads),
+            stride=(self.D, 1, self.D * self.D, block_stride),
         )
         workspace_layout = out_layout
         allocator = cutlass.utils.SmemAllocator()
@@ -2621,7 +2628,7 @@ class CPDeltaRuleFixupSimtSm90(KeyedCompileMixin):
         gFixedState = cute.make_tensor(g_fixed_state_t.iterator.align(128), out_layout)
         fixed_state_layout = cute.make_layout(
             (self.D, self.D, num_heads, num_seqs),
-            stride=(self.D, 1, self.D * self.D, self.D * self.D * num_heads),
+            stride=(self.D, 1, self.D * self.D, block_stride),
         )
         state_idx = seq_idx
         if cutlass.const_expr(self.use_state_indices):
@@ -4543,7 +4550,7 @@ def cp_delta_rule_prefill_dsl_sm90(
         torch.bfloat16: cutlass.BFloat16,
     }[q.dtype]
 
-    workspace_size = get_device_sm_count(device) * 128
+    workspace_size = get_device_nsmid(device) * 128
     tensormaps_t = _get_cache_buf("gdn_cp_prefill_tensormaps", workspace_size, device)
     stream = (
         _stream
