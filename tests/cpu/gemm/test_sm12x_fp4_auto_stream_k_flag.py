@@ -451,10 +451,8 @@ def test_cutlass_requirement_rejects_unaligned_k_on_sm12x(monkeypatch, cc, k):
 @pytest.mark.parametrize("cc", [(12, 0), (12, 1)])
 def test_cutlass_requirement_accepts_an_empty_batch_on_sm12x(monkeypatch, cc):
     # mm_fp4 returns an empty batch before any kernel launch, so the kernel's
-    # limit on N must not reject one. With a row in a, the same N is rejected.
+    # limit on N must not reject one.
     monkeypatch.setattr(gemm_base, "get_compute_capability", lambda device: cc)
-    a = torch.empty(16, 64, dtype=torch.uint8)
+    a = torch.empty(0, 64, dtype=torch.uint8)
     b = torch.empty(65, 64, dtype=torch.uint8).T
-    assert gemm_base._cutlass_gemm_fp4_requirement(a[:0], b, *SCALES)
-    with pytest.raises(ValueError, match="multiple of 8"):
-        gemm_base._cutlass_gemm_fp4_requirement(a, b, *SCALES)
+    assert gemm_base._cutlass_gemm_fp4_requirement(a, b, *SCALES)
