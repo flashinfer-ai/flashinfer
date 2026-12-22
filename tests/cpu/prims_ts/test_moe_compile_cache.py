@@ -23,6 +23,7 @@ import torch
 
 from flashinfer.jit import cute_dsl_core
 from flashinfer.prims_ts.batched_gemm import compile_cache as gemm_cache
+from flashinfer.prims_ts.batched_gemm.compile_settings import gemm_compile_settings
 from flashinfer.prims_ts.moe import compile_cache
 
 
@@ -31,6 +32,7 @@ def test_compiled_gemm_cache_is_partitioned_by_target_and_checks(monkeypatch, re
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_REENCODE_TMA", "0")
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS", "0")
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 2")
     compiled = []
     target = [(0, "sm100a")]
 
@@ -73,14 +75,17 @@ def test_compiled_gemm_cache_is_partitioned_by_target_and_checks(monkeypatch, re
     structural_checks = compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream")
     assert structural_checks is not bound
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS", "1")
+    exhaustive_checks = compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream")
+    assert exhaustive_checks is not structural_checks
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 1")
     assert (
         compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream")
-        is not structural_checks
+        is not exhaustive_checks
     )
 
     assert first is not second
     assert second is not third
-    assert len(compiled) == 7
+    assert len(compiled) == 8
 
 
 def _fake_launch_io(address: int = 1 << 20, *, align: int = 16, shape=None) -> dict:
@@ -138,12 +143,16 @@ def _sm103(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (10, 3))
 
 
+def _disk_kernel_name(config, prefix, io):
+    return gemm_cache._disk_kernel_name(config, prefix, io, gemm_compile_settings())
+
+
 @pytest.mark.cpu_only
 @pytest.mark.usefixtures("_sm103")
 def test_disk_kernel_name_ignores_runtime_values():
-    name = gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io())
+    name = _disk_kernel_name("cfg", "fc1", _fake_launch_io())
     # Addresses and the problem shape are runtime arguments of the kernel.
-    assert name == gemm_cache._disk_kernel_name(
+    assert name == _disk_kernel_name(
         "cfg", "fc1", _fake_launch_io(1 << 30, shape=(9216, 64, 5120, 48, 8))
     )
 
@@ -153,12 +162,13 @@ def test_disk_kernel_name_ignores_runtime_values():
 def test_disk_kernel_name_covers_compile_time_inputs(monkeypatch):
     monkeypatch.delenv("FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS", raising=False)
     monkeypatch.delenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", raising=False)
-    name = gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io())
+    monkeypatch.delenv("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", raising=False)
+    name = _disk_kernel_name("cfg", "fc1", _fake_launch_io())
     others = [
-        gemm_cache._disk_kernel_name("cfg2", "fc1", _fake_launch_io()),
-        gemm_cache._disk_kernel_name("cfg", "fc2", _fake_launch_io()),
+        _disk_kernel_name("cfg2", "fc1", _fake_launch_io()),
+        _disk_kernel_name("cfg", "fc2", _fake_launch_io()),
         # A pointer's assumed alignment is part of the kernel's signature.
-        gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io(align=32)),
+        _disk_kernel_name("cfg", "fc1", _fake_launch_io(align=32)),
     ]
     io = _fake_launch_io()
     import cutlass
@@ -167,22 +177,22 @@ def test_disk_kernel_name_covers_compile_time_inputs(monkeypatch):
     io["c0_dp"] = make_ptr(
         cutlass.BFloat16, 1 << 20, cutlass.AddressSpace.gmem, assumed_align=16
     )
-    others.append(gemm_cache._disk_kernel_name("cfg", "fc1", io))
+    others.append(_disk_kernel_name("cfg", "fc1", io))
     io = _fake_launch_io()
     io["tma_desc_storage_dp"] = None
-    others.append(gemm_cache._disk_kernel_name("cfg", "fc1", io))
+    others.append(_disk_kernel_name("cfg", "fc1", io))
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 3")
-    others.append(gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io()))
+    others.append(_disk_kernel_name("cfg", "fc1", _fake_launch_io()))
     monkeypatch.delenv("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS")
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "1")
-    others.append(gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io()))
+    others.append(_disk_kernel_name("cfg", "fc1", _fake_launch_io()))
     # Structural verification remains on while the exhaustive search is disabled.
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS", "0")
-    others.append(gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io()))
+    others.append(_disk_kernel_name("cfg", "fc1", _fake_launch_io()))
     monkeypatch.delenv("FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS")
     monkeypatch.delenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (10, 0))
-    others.append(gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io()))
+    others.append(_disk_kernel_name("cfg", "fc1", _fake_launch_io()))
 
     assert len({name, *others}) == len(others) + 1
 
@@ -400,7 +410,7 @@ def test_disk_cache_prepares_each_workspace_before_keying(monkeypatch, disk_hit)
         io["descriptor_binding"] = io["binding"]
         prepared.append((io["binding"], stream))
 
-    def name(cfg_hash, fc1_or_fc2, io):
+    def name(cfg_hash, fc1_or_fc2, io, settings):
         assert io["descriptor_binding"] == io["binding"]
         return "gemm"
 

@@ -26,6 +26,7 @@ from flashinfer.jit import cute_dsl_core
 from flashinfer.jit.core import MissingJITCacheError
 from flashinfer.prims_ts.batched_gemm import batched_gemm_run as runner
 from flashinfer.prims_ts.batched_gemm import compile_cache as gemm_cache
+from flashinfer.prims_ts.batched_gemm import compile_settings
 from flashinfer.prims_ts.batched_gemm.batched_gemm_config import make_config
 from tests.cpu.prims_ts.test_moe_compile_cache import _fake_launch_io
 
@@ -127,7 +128,7 @@ def test_standalone_gemm_handles_reload_failure(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 7))
     monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path / "jit")
     monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
-    monkeypatch.setattr(runner, "prims_ts_compile_dump_requested", lambda: False)
+    monkeypatch.setattr(runner, "prims_ts_compile_dump_requested", lambda _: False)
     loader = mock.Mock(side_effect=OSError("injected reload failure"))
     monkeypatch.setattr(cute_dsl_core.JitSpecCuteDsl, "_load_object", loader)
     compiled = mock.Mock(capi_func=object() if has_entry_point else None)
@@ -143,6 +144,71 @@ def test_standalone_gemm_handles_reload_failure(
         assert runner._compile_for_launch(_io(), None, **options) is compiled
     compiler.assert_called_once()
     loader.assert_called_once()
+
+
+def test_standalone_builds_use_settings_captured_in_the_cache_keys(
+    monkeypatch, tmp_path
+):
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    variables = {
+        "FLASHINFER_PRIMS_TS_COMPILE_OPTIONS": ("--opt-level 2", "--opt-level 1"),
+        "FLASHINFER_PRIMS_TS_DEBUG_CHECKS": ("0", "1"),
+        "FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS": ("0", "1"),
+        "FLASHINFER_PRIMS_TS_CLC_EXIT_BARRIER": ("0", "1"),
+    }
+    for name, (before, _) in variables.items():
+        monkeypatch.setenv(name, before)
+    initial = compile_settings.gemm_compile_settings()
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_107a")
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 7))
+    compiler_env = CuTeDSL._get_dsl().envar
+    arch_field = "_arch" if "_arch" in vars(compiler_env) else "arch"
+    monkeypatch.setattr(compiler_env, arch_field, "sm_107a")
+    monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path / "jit")
+    monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
+    monkeypatch.setattr(gemm_cache, "_kernel_source_sha256", lambda: "sources")
+    monkeypatch.setattr(runner, "prims_ts_compile_dump_requested", lambda _: False)
+
+    compiled = mock.Mock()
+    compiled.dump_to_object.return_value = b"compiled object"
+    monkeypatch.setattr(
+        cute_dsl_core.JitSpecCuteDsl, "_load_object", lambda self, _: compiled
+    )
+    build = cute_dsl_core.JitSpecCuteDsl.build
+    disk_name = gemm_cache._disk_kernel_name
+    keys, builds = [], []
+
+    def record_key(config, prefix, io, settings):
+        keys.append((prefix, settings))
+        return disk_name(config, prefix, io, settings)
+
+    def build_after_settings_change(spec):
+        for name, (_, after) in variables.items():
+            monkeypatch.setenv(name, after)
+        return build(spec)
+
+    def compile_kernel(fn, *args, options):
+        builds.append((fn, options))
+        assert not compile_settings.gemm_debug_checks_enabled()
+        assert not compile_settings.gemm_exhaustive_checks_enabled()
+        assert not compile_settings.gemm_clc_exit_barrier_required()
+        return compiled
+
+    monkeypatch.setattr(gemm_cache, "_disk_kernel_name", record_key)
+    monkeypatch.setattr(
+        cute_dsl_core.JitSpecCuteDsl, "build", build_after_settings_change
+    )
+    monkeypatch.setattr(runner.cute, "compile", compile_kernel)
+    assert runner._compile_for_launch(_io(), None, reencode_tma=False) is compiled
+    assert keys == [("prepare_descriptors", initial), ("gemm", initial)]
+    assert builds == [
+        (runner.prepare_gemm_descriptors, "--opt-level 2"),
+        (runner.gemm, "--opt-level 2"),
+    ]
+    assert compile_settings.gemm_compile_settings().options == "--opt-level 1"
 
 
 @pytest.mark.parametrize(

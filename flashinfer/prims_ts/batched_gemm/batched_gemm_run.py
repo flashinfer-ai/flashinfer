@@ -33,9 +33,13 @@ import random
 
 from ..cutlass_dsl import task_scheduling_scope
 from ..utils import (
-    get_prims_ts_compile_options,
     is_prims_ts_arch_available,
     prims_ts_compile_dump_requested,
+)
+from .compile_settings import (
+    gemm_compile_settings,
+    gemm_compile_settings_scope,
+    gemm_debug_checks_enabled,
 )
 
 
@@ -73,10 +77,6 @@ def _routing_cli_arg(value: str) -> str:
     except ValueError as err:
         raise argparse.ArgumentTypeError(str(err)) from err
     return value
-
-
-def _generate_line_info_enabled() -> bool:
-    return _env_flag_enabled("FLASHINFER_PRIMS_TS_DEBUG_CHECKS")
 
 
 import torch
@@ -4857,8 +4857,11 @@ def _prepare_tma_descriptors(
     if prepare is None:
         from flashinfer.jit.cute_dsl_core import _compile_in_process
 
-        persist = persist and not prims_ts_compile_dump_requested()
-        options = get_prims_ts_compile_options()
+        settings = gemm_compile_settings()
+        options = settings.options
+        persist = persist and not prims_ts_compile_dump_requested(options)
+        if require_persistent and not persist:
+            raise RuntimeError("Compiler settings bypass the persistent GEMM cache")
 
         def compile_prepare():
             if persist:
@@ -4886,11 +4889,13 @@ def _prepare_tma_descriptors(
                 _standalone_gemm_config_key(io["cfg"]),
                 preparation_io,
                 compile_prepare,
+                settings=settings,
                 require_persistent=require_persistent,
                 allow_in_process_on_reload_error=True,
             )
         else:
-            prepare = _compile_in_process(compile_prepare)
+            with gemm_compile_settings_scope(settings):
+                prepare = _compile_in_process(compile_prepare)
     prepare(args)
     io.update(
         tma_desc_storage_dp=descriptor_ptr,
@@ -4909,24 +4914,27 @@ def _compile_for_launch(
 
     from .compile_cache import build_and_load_gemm
 
-    persist = persist and not prims_ts_compile_dump_requested()
+    settings = gemm_compile_settings()
+    persist = persist and not prims_ts_compile_dump_requested(settings.options)
     if require_persistent and not persist:
         raise RuntimeError("Compiler settings bypass the persistent GEMM cache")
-    _prepare_tma_descriptors(
-        io,
-        stream,
-        reencode_tma=reencode_tma,
-        persist=persist,
-        require_persistent=require_persistent,
-    )
-    if not persist:
-        return _compile_in_process(lambda: _compile_gemm(io, stream))
+    with gemm_compile_settings_scope(settings):
+        _prepare_tma_descriptors(
+            io,
+            stream,
+            reencode_tma=reencode_tma,
+            persist=persist,
+            require_persistent=require_persistent,
+        )
+        if not persist:
+            return _compile_in_process(lambda: _compile_gemm(io, stream))
     return build_and_load_gemm(
         _STANDALONE_GEMM_CACHE_MODULE,
         "gemm",
         _standalone_gemm_config_key(io["cfg"]),
         io,
         lambda: _compile_gemm(io, stream),
+        settings=settings,
         require_persistent=require_persistent,
         allow_in_process_on_reload_error=True,
     )
@@ -4938,10 +4946,10 @@ def _compile_gemm(io: dict, stream) -> object:
 
     from flashinfer.jit.cute_dsl_core import _require_cute_dsl_compile_target
 
-    options = get_prims_ts_compile_options()
+    options = gemm_compile_settings().options
     _require_cute_dsl_compile_target(CuTeDSL._get_dsl().envar, options)
     compile_entry = cute.compile
-    if _generate_line_info_enabled():
+    if gemm_debug_checks_enabled():
         compile_entry = cute.compile[cute.GenerateLineInfo(True)]
 
     # Resolve the cached warp layout as plain Python. Interpreting the packing
