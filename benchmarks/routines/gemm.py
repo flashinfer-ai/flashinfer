@@ -2959,6 +2959,7 @@ def _run_mm_tf32(args):
     for backend in backends:
         if (
             getattr(args, "autotune", False)
+            and backend != "batch_invariant"
             and backend not in autotune_supported_backends
         ):
             print(f"[INFO] {backend} backend does not support autotune")
@@ -2985,11 +2986,12 @@ def _run_mm_tf32(args):
             args.dry_run_iters if args.dry_run_iters and args.dry_run_iters > 0 else 10
         )
         for cur_backend in backends:
-            if args.verbose >= 1:
-                print(f"[INFO] Autotune warmup for mm_tf32: {warmup_iters} iters")
-            with autotune(True, cache=cache_path):
-                for _ in range(warmup_iters):
-                    run_backend(cur_backend, a, b, use_pdl)
+            if cur_backend in autotune_supported_backends:
+                if args.verbose >= 1:
+                    print(f"[INFO] Autotune warmup for mm_tf32: {warmup_iters} iters")
+                with autotune(True, cache=cache_path):
+                    for _ in range(warmup_iters):
+                        run_backend(cur_backend, a, b, use_pdl)
     elif cache_path:
         with autotune(False, cache=cache_path):
             pass
@@ -3010,6 +3012,19 @@ def _run_mm_tf32(args):
             input_args=(cur_backend, a, b, use_pdl),
         )
 
+    if run_refcheck and "batch_invariant" in outputs:
+        # Bitwise: the same rows of a alone / in a sub-batch / permuted give the same bits.
+        def run_rows(rows):
+            return run_backend("batch_invariant", a.index_select(0, rows), b, use_pdl)
+
+        check_batch_invariance(
+            "mm_tf32/batch_invariant",
+            run_rows,
+            m,
+            outputs["batch_invariant"],
+            verbose=args.verbose,
+        )
+
     if run_refcheck:
         reference_output = torch.mm(a.double(), b.double())
         for backend, output in outputs.items():
@@ -3027,7 +3042,12 @@ def _run_mm_tf32(args):
 
     for backend in backends:
         backend_name = backend + (
-            "_autotune" if getattr(args, "autotune", False) else ""
+            "_autotune"
+            if (
+                getattr(args, "autotune", False)
+                and backend in autotune_supported_backends
+            )
+            else ""
         )
         if len(backend_times[backend]) > 0:
             median_time = np.median(backend_times[backend])

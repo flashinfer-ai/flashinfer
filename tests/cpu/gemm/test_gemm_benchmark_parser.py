@@ -6,6 +6,10 @@ import shlex
 from pathlib import Path
 
 import pytest
+import torch
+
+import flashinfer
+from flashinfer.autotuner import AutoTuner
 
 _BENCHMARKS = Path(__file__).resolve().parents[3] / "benchmarks"
 
@@ -73,3 +77,41 @@ def test_probe_reraises_benchmark_bugs_only(monkeypatch):
         raise TypeError("unsupported configuration")
 
     assert gemm._drop_failing_backends(["x"], rejects) == []
+
+
+@pytest.mark.parametrize("batch_dependent", [False, True])
+def test_mm_tf32_batch_invariant_backend(batch_dependent, monkeypatch):
+    # --autotune times the batch_invariant backend as it is: no warmup in tuning mode and no "_autotune" suffix.
+    # --refcheck compares its rows bit for bit: a last bit that moves with the batch fails, which a cosine check misses.
+    torch.manual_seed(0)
+    entry = _entry(monkeypatch)
+    gemm = importlib.import_module("routines.gemm")
+    m, tuned = 8, set()
+
+    def mm_tf32(a, b, pdl=False, backend="auto", batch_invariant=False):
+        if AutoTuner.get().is_tuning_mode:
+            tuned.add("batch_invariant" if batch_invariant else backend)
+        out = (a.double() @ b.double()).float()
+        if batch_invariant and batch_dependent and a.shape[0] < m:
+            out = torch.nextafter(out, torch.full_like(out, torch.inf))
+        return out
+
+    monkeypatch.setattr(flashinfer, "mm_tf32", mm_tf32)
+    monkeypatch.setattr(gemm, "get_device", lambda _args: torch.device("cpu"))
+    monkeypatch.setattr(
+        gemm,
+        "filter_backends_by_compute_capability",
+        lambda backends, _routine, _device: list(backends),
+    )
+    monkeypatch.setattr(gemm, "bench_gpu_time", lambda **_kwargs: [0.1])
+    line = f"--routine mm_tf32 --backends batch_invariant cublas --m {m} --n 16 --k 32"
+    args = entry.parse_args(
+        [*line.split(), "--autotune", "--refcheck", "--output_path", "unused.csv"]
+    )
+    if batch_dependent:
+        with pytest.raises(AssertionError, match="batch-invariance check"):
+            gemm.testMmTf32(args)
+        return
+    results = gemm.testMmTf32(args)
+    assert [r["backend"] for r in results] == ["batch_invariant", "cublas_autotune"]
+    assert tuned == {"cublas"}
