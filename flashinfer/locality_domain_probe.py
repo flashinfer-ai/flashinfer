@@ -1,5 +1,22 @@
-"""The SM-table probe of ``locality.sm_table``: one CTA per SM (each asks for an SM's whole shared memory, so no two
-share an SM); thread 0 reads its SM id and times a chain of dependent loads from each die's memory."""
+"""
+Copyright (c) 2026 by FlashInfer team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+The probe of :func:`flashinfer.locality_domain.sm_die_map`: one CTA per SM (each
+asks for an SM's whole shared memory, so no two share an SM); thread 0 reads its
+SM id and times a chain of dependent loads from each domain's memory.
+"""
 
 import cutlass
 import cutlass.cute as cute
@@ -65,8 +82,9 @@ _COMPILED: dict = {}
 
 
 def probe_latency(b0, b1, ctas: int, hops: int, slot: int):
-    """``(sm, cycles over die 0's buffer, cycles over die 1's)`` of each of ``ctas`` CTAs (``locality._chain`` buffers);
-    synchronizes the device."""
+    """``(sm, cycles over domain 0's buffer, cycles over domain 1's)`` per load of
+    each of ``ctas`` CTAs (``locality_domain._chain`` buffers); synchronizes the
+    device."""
     import torch
     import cuda.bindings.driver as cuda
 

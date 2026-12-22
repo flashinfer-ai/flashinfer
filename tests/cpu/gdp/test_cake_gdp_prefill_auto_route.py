@@ -655,3 +655,27 @@ def test_auto_falls_back_when_cake_route_or_state_form_unavailable(monkeypatch):
     monkeypatch.setattr(cake_loader, "v6_state_forms", lambda arch: frozenset())
     chosen, _, _ = _dispatch(monkeypatch, (10, 3), **args)
     assert chosen == "cudnn"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("pool", [False, True])
+def test_checkpoint_auto_dispatch(monkeypatch, pool):
+    args = _qualified_call(H=4)
+    buffer = _fake((3, 4, V, K), torch.float32, address=0xA00000)
+    args.update(
+        checkpoint_every_n_tokens=192,
+        checkpoint_after_block=True,
+        checkpoint_dtype=torch.float32,
+        state_checkpoints=buffer,
+    )
+    if pool:
+        args.update(
+            initial_state=_fake((4, 4, V, K), torch.float32, address=0x700000),
+            state_indices=_fake((2,), torch.int32, address=0x800000),
+        )
+    chosen, _, recorded = _dispatch(monkeypatch, (10, 3), **args)
+    assert chosen == ("cudnn" if pool else "cake")
+    assert recorded["checkpoint_every_n_tokens"] == 192
+    assert recorded["checkpoint_after_block"] is True
+    assert recorded["checkpoint_dtype"] == torch.float32
+    assert recorded["state_checkpoints"] is buffer

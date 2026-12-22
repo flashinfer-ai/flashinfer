@@ -720,9 +720,12 @@ def store_tile_to_peers(
     n_idx,
     cta_m: cutlass.Constexpr,
     cta_n: cutlass.Constexpr,
+    token_begin=0,
+    tokens: cutlass.Constexpr = None,
 ):
     """Peer-store epilogue of the TMEM GEMMs (128 epilogue threads, named barrier 1): the
-    ``cta_m`` x ``cta_n`` tile ``rD`` of the (N, M) output ``mC``, staged in A's first stage ``sA``."""
+    ``cta_m`` x ``cta_n`` tile ``rD`` of the (N, M) output ``mC``, staged in A's first stage ``sA``.
+    Only tile tokens ``[token_begin, token_begin + tokens)`` are stored (default: all)."""
     c_dtype = rD.element_type
     # (1) stmatrix the tile into A's stage 0 (idle after the MMAs), token-major
     #     with the 16 B chunks of each token XOR-swizzled by token % 8.
@@ -747,7 +750,7 @@ def store_tile_to_peers(
     n = cute.size(mC, mode=[0])
     m = cute.size(mC, mode=[1])
     feat_chunks = cta_m // 8
-    chunks = feat_chunks * cta_n
+    chunks = feat_chunks * (cta_n if tokens is None else tokens)
     # The stage as 32-bit words: (word, 16 B chunk, token).
     stage_words = cute.make_tensor(
         cute.recast_ptr(sA.iterator, dtype=cutlass.Uint32),
@@ -758,7 +761,7 @@ def store_tile_to_peers(
         # warp stores whole rows to the peers.
         chunk = c_iter * 128 + epi_tid
         feature_block = chunk % feat_chunks
-        token_in_tile = chunk // feat_chunks
+        token_in_tile = token_begin + chunk // feat_chunks
         token = n_idx * cta_n + token_in_tile
         feature = m_idx * cta_m + feature_block * 8
         if chunk < chunks:
@@ -1140,14 +1143,19 @@ class CpAsyncWarpSplitKKernel:
                 cute.arch.griddepcontrol_wait()
             output_base = output_tile_idx * self.output_tile
             token_base = token_tile_idx * self.token_tile
+            # Each lane stores one feature column; its tokens step by whole rows.
+            token_step = cute.arch.WARP_SIZE // self.output_tile
+            lane_token = token_base + lane_idx // self.output_tile
+            row_stride = output.layout.stride[0]
+            lane_out = output.iterator + (
+                lane_token * row_stride + output_base + lane_idx % self.output_tile
+            )
             for value in cutlass.range_constexpr(reduced_values):
-                linear = value * cute.arch.WARP_SIZE + lane_idx
-                feature = linear % self.output_tile
-                token = linear // self.output_tile
-                if token_base + token < cute.size(output, mode=[0]):
-                    output[token_base + token, output_base + feature] = final_acc[
-                        value
-                    ].to(output.element_type)
+                if lane_token + value * token_step < cute.size(output, mode=[0]):
+                    cute.make_tensor(
+                        lane_out + value * token_step * row_stride,
+                        cute.make_layout(1),
+                    )[0] = final_acc[value].to(output.element_type)
             if const_expr(self.peer_store is not None):
                 peer_store = bind_peer_store_args(self.peer_store, peer_args)
                 # Ordered after the prerequisite grids by the griddepcontrol_wait above
@@ -1202,12 +1210,17 @@ class CpAsyncWarpSplitKKernel:
                             )
 
 
-def _from_dlpack(tensor: _torch.Tensor, *, dynamic_m: bool = False):
-    tensor = from_dlpack(tensor.detach(), assumed_align=32)
-    if dynamic_m:
-        # Only M varies; the row stride and N/K extents stay static.
+def _from_dlpack(tensor: _torch.Tensor, *dynamic_modes: int):
+    """Row-major ``tensor`` with ``dynamic_modes`` as runtime extents.
+
+    K and the row stride of the operands stay static; a dynamic N also makes
+    the row stride of ``out`` dynamic.
+    """
+    stride_order = tuple(range(tensor.ndim))
+    tensor = from_dlpack(tensor.detach(), assumed_align=32, use_32bit_stride=True)
+    for mode in dynamic_modes:
         tensor = tensor.mark_compact_shape_dynamic(
-            mode=0, stride_order=(0, 1), divisibility=1
+            mode=mode, stride_order=stride_order, divisibility=1
         )
     return tensor
 
@@ -1217,11 +1230,11 @@ _DISK_MODULE = "bf16_gemm_warp_splitk"
 
 
 def _disk_kernel_name(
-    dtype, n: int, k: int, tactic: WarpSplitKTactic, use_pdl: bool, has_bias: bool
+    dtype, k: int, tactic: WarpSplitKTactic, use_pdl: bool, has_bias: bool
 ) -> str:
-    """On-disk name covering every compile parameter; M is dynamic."""
+    """On-disk name covering every compile parameter; M and N are dynamic."""
     return (
-        f"{str(dtype).removeprefix('torch.')}_n{n}_k{k}_ot{tactic.output_tile}"
+        f"{str(dtype).removeprefix('torch.')}_k{k}_ot{tactic.output_tile}"
         f"_tt{tactic.token_tile}_kt{tactic.k_tile}_st{tactic.stages}"
         f"_bl{tactic.b_loader_warps}_pdl{int(use_pdl)}_bias{int(has_bias)}"
     )
@@ -1232,7 +1245,6 @@ _CUTLASS_DTYPES = {_torch.bfloat16: cutlass.BFloat16, _torch.float16: cutlass.Fl
 
 def _make_compile_fn(
     dtype,
-    n: int,
     k: int,
     tactic: WarpSplitKTactic,
     use_pdl: bool,
@@ -1240,21 +1252,25 @@ def _make_compile_fn(
 ):
     def compile_fn():
         # Fake operands with the layouts ``_from_dlpack`` gives the runtime
-        # tensors (row-major, 32-byte aligned, M dynamic): no device memory.
+        # tensors (row-major, 32-byte aligned, M and N dynamic): no device memory.
         def fake(shape):
             return make_fake_compact_tensor(
                 _CUTLASS_DTYPES[dtype],
                 shape,
                 stride_order=tuple(reversed(range(len(shape)))),
                 assumed_align=32,
+                use_32bit_stride=True,
             )
+
+        def sym():
+            return cute.sym_int(divisibility=1)
 
         return cute_ext.compile(
             CpAsyncWarpSplitKKernel(tactic, use_pdl, has_bias),
-            fake((n, k)),
-            fake((cute.sym_int(divisibility=1), k)),
-            fake((n,)),
-            fake((cute.sym_int(divisibility=1), n)),
+            fake((sym(), k)),
+            fake((sym(), k)),
+            fake((sym(),)),
+            fake((sym(), sym())),
             make_fake_stream(),
         )
 
@@ -1273,7 +1289,6 @@ def _cache_key_files() -> tuple[str, ...]:
 def _compile(
     device_index: int,
     dtype,
-    n: int,
     k: int,
     tactic: WarpSplitKTactic,
     use_pdl: bool,
@@ -1285,8 +1300,8 @@ def _compile(
     with _torch.cuda.device(device_index):
         return build_and_load_cute_dsl_kernel(
             _DISK_MODULE,
-            _disk_kernel_name(dtype, n, k, tactic, use_pdl, has_bias),
-            _make_compile_fn(dtype, n, k, tactic, use_pdl, has_bias),
+            _disk_kernel_name(dtype, k, tactic, use_pdl, has_bias),
+            _make_compile_fn(dtype, k, tactic, use_pdl, has_bias),
             extra_key_files=_cache_key_files(),
             enable_tvm_ffi=False,
         )
@@ -1298,14 +1313,14 @@ def run_warp_splitk_dense(a, b, out, pdl: bool, tactic: WarpSplitKTactic, bias=N
     device_index = a.device.index
     assert device_index is not None
     with _torch.cuda.device(a.device):
-        compiled = _compile(device_index, a.dtype, n, k, tactic, pdl, bias is not None)
+        compiled = _compile(device_index, a.dtype, k, tactic, pdl, bias is not None)
         # Without bias the kernel never reads its bias argument; pass a row of
         # ``out`` so the launch signature stays fixed.
         compiled(
-            _from_dlpack(b.T),
-            _from_dlpack(a, dynamic_m=True),
-            _from_dlpack(bias if bias is not None else out[0]),
-            _from_dlpack(out, dynamic_m=True),
+            _from_dlpack(b.T, 0),
+            _from_dlpack(a, 0),
+            _from_dlpack(bias if bias is not None else out[0], 0),
+            _from_dlpack(out, 0, 1),
             _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream),
         )
     return out
@@ -1347,9 +1362,9 @@ def run_warp_splitk_dense_peer_store(
     with _torch.cuda.device(a.device):
         args = (
             _from_dlpack(b.T),
-            _from_dlpack(a, dynamic_m=True),
+            _from_dlpack(a, 0),
             _from_dlpack(out[0]),
-            _from_dlpack(out, dynamic_m=True),
+            _from_dlpack(out, 0),
             _cuda.CUstream(_torch.cuda.current_stream(a.device).cuda_stream),
             peer_args,
         )

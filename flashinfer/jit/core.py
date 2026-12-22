@@ -651,6 +651,14 @@ class JitSpecNvcc(JitSpec):
                     "first use.",
                     self.name,
                 )
+                if not jit_env.has_flashinfer_jit_cache():
+                    logger.warning_once(
+                        "flashinfer-jit-cache is not installed, so FlashInfer "
+                        "compiles its kernels on first use. Run `flashinfer "
+                        "download-kernels` to install the prebuilt kernels for "
+                        "this version; they are served from "
+                        "https://flashinfer.ai/whl/cuXYZ (e.g. cu130), not PyPI."
+                    )
             run_ninja(self.build_dir, self.ninja_path, verbose)
 
     def load(self, so_path: Optional[Path] = None):

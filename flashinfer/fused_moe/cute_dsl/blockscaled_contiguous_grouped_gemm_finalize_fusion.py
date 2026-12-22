@@ -410,6 +410,7 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     swizzle_size: int = 1,
     use_l2_hints: bool = False,
     unit_token_scales: bool = False,
+    _main_stream: Optional[torch.cuda.Stream] = None,
 ) -> torch.Tensor:
     """Blockscaled contiguous grouped GEMM for MoE GEMM2 workloads.
 
@@ -735,7 +736,9 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         a_per_token_scale_ptr = None
 
     # Get CUDA stream
-    torch_stream = torch.cuda.current_stream()
+    torch_stream = (
+        _main_stream if _main_stream is not None else torch.cuda.current_stream()
+    )
     stream = cuda.CUstream(torch_stream.cuda_stream)
 
     compiled_gemm = _get_compiled_finalize_kernel(

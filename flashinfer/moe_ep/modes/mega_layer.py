@@ -148,20 +148,6 @@ class MoEEpMegaLayer(nn.Module):
                 self._kernel.runtime_requirements(bootstrap),
             )
 
-        validate_bootstrap_world_size(bootstrap)
-
-        if backend.transformed_weights is None:
-            validate_fleet_weights(
-                weights,
-                fleet_params,
-                bootstrap.world_size,
-                **(
-                    {"allow_shared_expert": True}
-                    if getattr(self._kernel, "supports_shared_expert", False)
-                    else {}
-                ),
-            )
-
         self._weights: Optional[MoEWeightPack] = (
             weights if backend.transformed_weights is None else None
         )
@@ -181,14 +167,62 @@ class MoEEpMegaLayer(nn.Module):
         self._staged_workspace: Any = None
         self._staged_transformed: Any = None
 
-        if backend.transformed_weights is not None:
-            self._transformed = self._kernel.prepare_transformed_weights(
-                backend.transformed_weights,
-                self._bootstrap,
-                self._fleet_params,
-            )
-        elif backend.preprocess_weights:
-            self._preprocess_weights()
+        try:
+            validate_bootstrap_world_size(bootstrap)
+
+            def validate_pack() -> None:
+                if backend.transformed_weights is None:
+                    if not backend.preprocess_weights:
+                        raise MoEEpConfigError(
+                            "preprocess_weights=False requires "
+                            "MegaConfig.transformed_weights at init"
+                        )
+                    validate_fleet_weights(
+                        weights,
+                        fleet_params,
+                        bootstrap.world_size,
+                        **(
+                            {"allow_shared_expert": True}
+                            if getattr(self._kernel, "supports_shared_expert", False)
+                            else {}
+                        ),
+                    )
+
+            # With the backend's weight preparation, where that is a collective
+            # step: a rank whose pack is rejected (or that has neither weights
+            # to preprocess nor kernel-ready ones) then fails every rank instead
+            # of leaving them waiting in it. Also with kernel-ready weights
+            # (the preparation checks those), so that the ranks issue the same
+            # collective steps whichever weight input each has.
+            self._kernel.agree_on_weights(validate_pack)
+
+            if backend.transformed_weights is not None:
+                self._transformed = self._kernel.prepare_transformed_weights(
+                    backend.transformed_weights,
+                    self._bootstrap,
+                    self._fleet_params,
+                )
+                # Execution reads only the prepared weights; where the backend
+                # copied the caller's tensors (e.g. into a die placement), the
+                # caller decides whether to keep them.
+                self._mega_config = dataclasses.replace(
+                    backend, transformed_weights=None
+                )
+            elif backend.preprocess_weights:
+                self._preprocess_weights()
+        except Exception:
+            # As destroy() releases them: the weights (and memory the backend
+            # placed for them), then the runtime reference this layer took.
+            self._transformed = None
+            self._weights = None
+            try:
+                self._kernel.release_weights()
+            finally:
+                if self._runtime is not None:
+                    finalize_moe_ep_runtime(self._runtime)
+                    self._runtime = None
+                self._destroyed = True
+            raise
 
     @property
     def batch_invariant_fingerprint(self) -> str | None:
@@ -647,11 +681,6 @@ class MoEEpMegaLayer(nn.Module):
         if self._destroyed:
             raise MoEEpConfigError("MegaMoE layer has been destroyed")
         if self._transformed is None:
-            if not self._mega_config.preprocess_weights:
-                raise MoEEpConfigError(
-                    "preprocess_weights=False requires "
-                    "MegaConfig.transformed_weights at init"
-                )
             self._preprocess_weights()
         assert self._transformed is not None
         return self._transformed
@@ -1264,7 +1293,11 @@ class MoEEpMegaLayer(nn.Module):
         """Collectively release all profiles and runtime resources.
 
         Call this explicitly, in the same order on every EP rank, after all
-        CUDA work and captured graphs that reference the layer have retired.
+        CUDA work and captured graphs that reference the layer have retired,
+        and while no CUDA graph capture is underway on the layer's device, on
+        any stream: memory a backend allocated outside PyTorch (e.g. die-aware
+        weights) is released after a device synchronize, which would break
+        such a capture.
         """
 
         if self._destroyed:
@@ -1284,6 +1317,12 @@ class MoEEpMegaLayer(nn.Module):
         self._staged_kernel = None
         self._staged_workspace = None
         self._staged_transformed = None
+        # The layer's own weight references; aliases a caller took with
+        # get_transformed_weights() stay valid. Then the backend returns memory
+        # it allocated outside PyTorch that only these references held.
+        self._transformed = None
+        self._weights = None
+        self._kernel.release_weights()
         if self._runtime is not None:
             finalize_moe_ep_runtime(self._runtime)
             self._runtime = None

@@ -28,13 +28,14 @@ from __future__ import annotations
 import dataclasses
 import math
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Protocol, Tuple
 
 import torch
 
 from flashinfer.moe_ep._compat import deprecated_aliases
 from flashinfer.moe_ep.shims.cutedsl_provider import (
     CuTeDslProviderName,
+    kernel_entry_point,
     load_cutedsl_provider,
 )
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import comm
@@ -194,9 +195,19 @@ class Sm107BlockScaledMoeConfig:
     epilogue_warpgroups: int = 1
     shared_expert: Sm107SharedExpertConfig | None = None
     combine_dedup: bool = False
+    # GenPhase decode only: "on" (die-major weight halves, n_split) or
+    # "expert_half" (each die half the local experts); see die_id.py.
+    die_aware: str = "off"
     genphase_pusher_ctas: tuple[int, int] | None = dataclasses.field(
         default=None, kw_only=True
     )
+    fc2_scale_tma: bool = dataclasses.field(default=False, kw_only=True)
+    comm_stage_depths: tuple[int, int] = dataclasses.field(default=(1, 1), kw_only=True)
+    dispatch_sf_group: int = dataclasses.field(default=1, kw_only=True)
+    token_back_ready_granularity: str = dataclasses.field(
+        default="expert", kw_only=True
+    )
+    dedup_copies_per_fill: int | None = dataclasses.field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         validate_feature_config(self)
@@ -213,6 +224,8 @@ class Sm107BlockScaledMoeConfig:
                     "Internal Rubin Inference requires early routing weights. "
                     "Select kernel_variant='genphase' for late routing weights."
                 )
+        if self.die_aware not in ("off", "on", "expert_half"):
+            raise ValueError(f"unknown die_aware {self.die_aware!r}.")
         if self.shared_expert is not None:
             if self.hidden % 128:
                 raise ValueError("shared fusion requires hidden size divisible by 128")
@@ -226,13 +239,12 @@ class Sm107BlockScaledMoeConfig:
             or not self.apply_routing_weights_before_fc2
             or not self.fc2_use_bulk
             or self.token_back_mode not in ("reuse_dispatch_warps", "standalone_warps")
-            or self.epilogue_warpgroups != 1
             or self.reduce_topk_in_kernel
             or self.world_size > 32
         ):
             raise ValueError(
                 "combine_dedup requires standard inference, early weights, BF16 bulk "
-                "combine, separate reduction, one epilogue warpgroup, at most 32 ranks, "
+                "combine, separate reduction, at most 32 ranks, "
                 "and reuse_dispatch_warps or standalone_warps"
             )
         if self.quant_kind not in _KIND_TABLE:
@@ -254,6 +266,45 @@ class Sm107BlockScaledMoeConfig:
                     "genphase_pusher_ctas requires GenPhase and a (total, scale) pair "
                     "with 0 < scale < total."
                 )
+        if type(self.fc2_scale_tma) is not bool:
+            raise ValueError("fc2_scale_tma must be a bool.")
+        if self.fc2_scale_tma and (
+            self.kernel_variant != "inference"
+            or self.combine_dtype != "nvfp4"
+            or not self.fc2_use_bulk
+            or self.token_back_mode not in ("standalone_warps", "reuse_dispatch_warps")
+        ):
+            raise ValueError(
+                "fc2_scale_tma requires inference, NVFP4 combine, fc2_use_bulk, "
+                "and standalone_warps or reuse_dispatch_warps."
+            )
+        if self.dedup_copies_per_fill is not None and (
+            not self.combine_dedup
+            or type(self.dedup_copies_per_fill) is not int
+            or not 1 <= self.dedup_copies_per_fill <= 4
+        ):
+            raise ValueError(
+                "dedup_copies_per_fill requires combine_dedup and an integer in [1, 4]."
+            )
+        if (
+            self.comm_stage_depths != (1, 1)
+            or self.dispatch_sf_group != 1
+            or self.token_back_ready_granularity != "expert"
+        ) and not (
+            (
+                self.fc2_scale_tma
+                and self.token_back_mode == "standalone_warps"
+                or self.combine_dedup
+                and self.quant_kind == "nvfp4"
+            )
+            and self.work_id_mode == "atomic_counter"
+            and self.token_back_ready_granularity in ("expert", "token_tile")
+            and self.comm_stage_depths in ((1, 1), (2, 1), (4, 1))
+            and self.dispatch_sf_group == (1 if self.comm_stage_depths == (1, 1) else 4)
+        ):
+            raise ValueError(
+                "The fused dispatch tactic requires NVFP4 TMA scale stores with standalone warps or NVFP4 with BF16 combine dedup."
+            )
         if self.kernel_variant == "genphase" and self.combine_dtype != "bf16":
             raise ValueError("GenPhase requires BF16 combine.")
         if self.combine_dtype != "bf16" and self.reduce_topk_in_kernel:
@@ -280,12 +331,18 @@ class Sm107BlockScaledMoeConfig:
             raise ValueError("epilogue_warpgroups must be 1 or 2.")
         if self.epilogue_warpgroups == 2 and (
             self.kernel_variant != "inference"
-            or self.combine_dtype != "bf16"
             or not self.fc2_use_bulk
-            or self.token_back_mode != "epi_warps"
+            or not (
+                self.combine_dtype == "bf16"
+                and self.token_back_mode == "epi_warps"
+                or self.fc2_scale_tma
+                or self.combine_dedup
+                and self.quant_kind == "nvfp4"
+            )
         ):
             raise ValueError(
-                "Two epilogue warpgroups require standard inference with BF16 bulk combine and epi_warps."
+                "Two epilogue warpgroups require BF16 epilogue bulk combine, "
+                "NVFP4 with BF16 combine dedup, or local NVFP4 TMA scale stores."
             )
         if self.activation not in ("swiglu", "situ", "clamped_relu2"):
             raise ValueError("activation must be 'swiglu', 'situ', or 'clamped_relu2'.")
@@ -363,6 +420,12 @@ class Sm107BlockScaledMoeConfig:
             )
         if tiler[0] not in (128, 256):
             raise ValueError(f"Rubin instruction M must be 128 or 256, got {tiler[0]}.")
+        if self.token_back_ready_granularity == "token_tile" and (
+            self.quant_kind != "nvfp4" or tiler[0] != 256
+        ):
+            raise ValueError(
+                "token_tile return-ready requires NVFP4 input and two-CTA MMA."
+            )
         if tiler[1] not in (64, 128, 256):
             raise ValueError(
                 f"Rubin instruction N must be 64, 128, or 256, got {tiler[1]}."
@@ -446,6 +509,26 @@ class Sm107BlockScaledMoeConfig:
             )
         if mode not in ("grouped", "phase_interleave", "decode"):
             raise ValueError(f"unknown schedule mode {mode!r}.")
+        if self.die_aware != "off" and (
+            self.kernel_variant != "genphase" or mode != "decode"
+        ):
+            raise ValueError(
+                "die_aware requires GenPhase with schedule_policy 'decode'."
+            )
+        if self.die_aware == "on":
+            # Each die's half of every expert's weight rows must be whole
+            # cluster tiles (128 rows per CTA), so that no tile straddles the
+            # dies and each die computes exactly the half in its own memory.
+            tile_rows = 128 * self.cluster_shape_mn[0]
+            fc1_half = fc1_rows_per_intermediate(self.activation) * self.intermediate
+            fc1_half //= 2
+            if fc1_half % tile_rows or (self.hidden // 2) % tile_rows:
+                raise ValueError(
+                    f"die_aware 'on' needs each die's half of the weight rows "
+                    f"(FC1 {fc1_half}, FC2 {self.hidden // 2}) to be whole "
+                    f"cluster tiles ({tile_rows} rows at cluster "
+                    f"{tuple(self.cluster_shape_mn)})."
+                )
         if hint is not None:
             if mode == "decode":
                 if type(hint) is not int or not 0 <= hint < 65536:
@@ -698,6 +781,9 @@ class Sm107BlockScaledSymmBuffer:
         self._shared_weights: (
             tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights] | None
         ) = None
+        # die_aware "on": the streams the ranks agreed reach every SM, by the
+        # driver's stream ID (a new stream can get a destroyed one's handle).
+        self._agreed_streams: set[int] = set()
 
         self._allocate_execution_state(prepared=execution, allocate_staging=True)
 
@@ -763,7 +849,90 @@ class Sm107BlockScaledSymmBuffer:
                 )
         if prepared["topk_idx"].data_ptr() % 16:
             raise RuntimeError("routing index tensor must be 16-byte aligned.")
+        if cfg.die_aware != "off":
+            # Here, inside the collective preparation, so that a rank that
+            # cannot tell its SMs' dies, or (for "on") cannot use every SM,
+            # fails every rank before any of them launches the cross-rank kernel.
+            cls._require_die_ids(device)
+            if cfg.die_aware == "on":
+                cls._require_whole_device(torch.cuda.current_stream())
         return prepared
+
+    @staticmethod
+    def _require_whole_device(stream) -> None:
+        """die_aware "on" (n_split) needs a resident cluster on each die: its
+        decode schedule never lets a die take the other's FC1 work (the
+        scheduler's K6). A launch from a context that cannot use every SM (a
+        green context, an MPS share) could leave a die without one and stall,
+        so the stream must be known to reach every SM: an SM count the driver
+        cannot report is refused too."""
+        from .die_id import usable_sm_count
+
+        total = torch.cuda.get_device_properties(stream.device).multi_processor_count
+        usable = usable_sm_count(stream.cuda_stream)
+        if usable is None or usable < total:
+            reach = (
+                "the driver cannot report how many SMs it can use"
+                if usable is None
+                else f"it has {usable} of {total} (a green context or an MPS share)"
+            )
+            raise RuntimeError(
+                "die_aware='on' needs a resident cluster on each die, so the "
+                f"launching stream must be able to use every SM; {reach}. Use "
+                "die_aware='expert_half' or 'off' there."
+            )
+
+    def _prepare_launch_stream(self, stream, prepare: Callable[[], None]) -> None:
+        """die_aware "on": ``prepare()`` (the launch's :meth:`prepare`; the
+        workspace's compile on its first launch), then the check that the
+        launching stream reaches every SM. The ranks agree on each eager launch
+        stream once, with that launch's preparation (each rank's first eager
+        launch on a stream is a collective step, so ranks must take up their
+        launch streams in the same order; a stream is told by the driver's
+        stream ID, and one whose ID the driver cannot report is refused in that
+        step), so that a rank that cannot launch stops every rank before any of
+        them launches: a peer already in the kernel would wait for it (with
+        in-kernel top-k reduction, in the cross-rank barrier). Under capture
+        nothing executes (nor compiles): each capture checks the rank's own
+        stream, and records no agreement."""
+        if torch.cuda.is_current_stream_capturing():
+            prepare()
+            self._require_whole_device(stream)
+            return
+        from .die_id import stream_id
+
+        key = stream_id(stream.cuda_stream)
+        if key is not None and key in self._agreed_streams:
+            prepare()
+            return
+
+        def agreed() -> None:
+            if key is None:
+                raise RuntimeError(
+                    "die_aware='on' agrees on each launching stream by its ID, "
+                    "which the driver cannot report here (cuStreamGetId)."
+                )
+            prepare()
+            self._require_whole_device(stream)
+
+        comm.prepare_local(
+            agreed,
+            self.config.world_size,
+            self._process_group,
+            phase="die_aware launch preparation (compile, stream check)",
+        )
+        assert key is not None
+        self._agreed_streams.add(key)
+
+    @staticmethod
+    def _require_die_ids(device) -> None:
+        from .die_id import ensure_locality_domain_id
+
+        if not ensure_locality_domain_id(device):
+            raise RuntimeError(
+                "die_aware needs the die of each SM: this CuTe DSL has no "
+                "locality_domain_id and the GPU no probed SM-to-die table."
+            )
 
     def _validate_batch_invariant_scalars(self) -> None:
         if not self.config.batch_invariant:
@@ -1121,9 +1290,21 @@ class Sm107BlockScaledSymmBuffer:
             "token_back_mode": cfg.token_back_mode,
             "reduce_topk_in_kernel": cfg.reduce_topk_in_kernel,
         }
+        if cfg.die_aware != "off":
+            impl_fields["die_aware"] = cfg.die_aware
         if cfg.kernel_variant == "inference":
             impl_fields["epilogue_warpgroups"] = cfg.epilogue_warpgroups
             impl_fields["combine_dedup"] = cfg.combine_dedup
+            if cfg.fc2_scale_tma:
+                impl_fields["fc2_scale_tma"] = True
+            if cfg.fc2_scale_tma or cfg.combine_dedup:
+                impl_fields["comm_stage_depths"] = cfg.comm_stage_depths
+                impl_fields["dispatch_sf_group"] = cfg.dispatch_sf_group
+                impl_fields["token_back_ready_granularity"] = (
+                    cfg.token_back_ready_granularity
+                )
+            if cfg.dedup_copies_per_fill is not None:
+                impl_fields["dedup_copies_per_fill"] = cfg.dedup_copies_per_fill
         elif cfg.genphase_pusher_ctas is not None:
             (impl_fields["pusher_cta_count"], impl_fields["sf_pusher_cta_count"]) = (
                 cfg.genphase_pusher_ctas
@@ -1146,13 +1327,14 @@ class Sm107BlockScaledSymmBuffer:
             impl_fields["fallback_cluster_count"] = fallback_count
         impl_desc = provider.api.ImplDesc(impl_fields)
         if cfg.kernel_variant == "genphase":
-            kernel_type = provider.kernels.RubinInferenceGenphaseMegaMoE
+            kernel_type = kernel_entry_point(cfg.provider, "sm107", "genphase")
             if cfg.provider == "cutedsl_internal":
                 return kernel_type(problem_desc, impl_desc)
             return kernel_type(
                 problem_desc, impl_desc, separate_tmp_buffer=separate_tmp
             )
-        return provider.kernels.RubinInferenceMegaMoE(problem_desc, impl_desc)
+        kernel_type = kernel_entry_point(cfg.provider, "sm107", "inference")
+        return kernel_type(problem_desc, impl_desc)
 
     def note_staged_tokens(self, num_tokens: int) -> None:
         self._staged_tokens = int(num_tokens)
@@ -1396,6 +1578,10 @@ class Sm107BlockScaledSymmBuffer:
                 else self._runtime_kwargs(transformed_l1, transformed_l2, output)
             )
             if self._compiled is None:
+                if self.config.die_aware != "off":
+                    # the die stand-in (if any) for this device's SM table,
+                    # probed at the collective preparation
+                    self._require_die_ids(self.device)
                 self._compiled = cute.compile(self.kernel, **kwargs)
             self._launch_key = key
             self._launch_kwargs = kwargs
@@ -1414,7 +1600,13 @@ class Sm107BlockScaledSymmBuffer:
         """Compile on first use, then launch the fused mega kernel."""
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             self._tuning_state.graph_captured = True
-        self.prepare(transformed_l1, transformed_l2, output=output)
+        if self.config.die_aware == "on":
+            self._prepare_launch_stream(
+                torch.cuda.current_stream(),
+                lambda: self.prepare(transformed_l1, transformed_l2, output=output),
+            )
+        else:
+            self.prepare(transformed_l1, transformed_l2, output=output)
         if "shared_execution_rows" in self._launch_kwargs:
             from cutlass import Int32
 
@@ -1458,13 +1650,18 @@ class Sm107BlockScaledSymmBuffer:
                 scales.masked_fill_(invalid, sf_byte)
         self._compiled(**self._launch_kwargs)
 
-    def _release_execution_state(self) -> None:
-        """Drop cached tensor references and free owned symmetric buffers."""
-        self._compiled = None
+    def forget_launch_binding(self) -> None:
+        """Drop the cached launch arguments and the tensors they reference; the
+        next launch binds its own (the compiled kernel stays)."""
+        self._launch_key = None
         self._launch_kwargs = None
         self._launch_weights = None
         self._launch_output = None
-        self._launch_key = None
+
+    def _release_execution_state(self) -> None:
+        """Drop cached tensor references and free owned symmetric buffers."""
+        self._compiled = None
+        self.forget_launch_binding()
         self._pre_reduced_activation = None
         self._pre_reduced_activation_sf = None
         comm.free_sym_tensor(getattr(self, "shared_workspace", None))
@@ -1673,6 +1870,13 @@ def _expected_weight_shapes(
         fc2_shape = (experts, cfg.intermediate, cfg.hidden)
     fc1_sf = swizzled_flat_sf_size(fc1_out, cfg.hidden // vec)
     fc2_sf = swizzled_flat_sf_size(cfg.hidden, cfg.intermediate // vec)
+    if cfg.die_aware == "on":
+        # Die-major halves: entry half * E + e holds expert e's half of the
+        # weight rows (and of its 128-row scale blocks).
+        fc1_shape = (2 * experts, fc1_shape[1], fc1_out // 2)
+        fc2_shape = (2 * experts, fc2_shape[1], cfg.hidden // 2)
+        fc1_sf = swizzled_flat_sf_size(fc1_out // 2, cfg.hidden // vec)
+        fc2_sf = swizzled_flat_sf_size(cfg.hidden // 2, cfg.intermediate // vec)
     return fc1_shape, fc2_shape, fc1_sf, fc2_sf
 
 
