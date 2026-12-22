@@ -90,6 +90,38 @@ def test_unit_mode_matches_default(num_tokens, seed):
     torch.testing.assert_close(pts[live], pts_ref[live], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("k", [2560, 2752])
+def test_unit_mode_matches_default_wide_rows(k):
+    """Rows wide enough that the ring needs the above-48 KB shared-memory opt-in (2560 is
+    about 53 KB), up to the widest supported width."""
+    x, limits, valid = _routed_activation(1224, 7, k=k)
+    fp4_ref, sf_ref, pts_ref = _quantize(x, limits, valid, sf_unit=0)
+    fp4, sf, pts = _quantize(x, limits, valid, sf_unit=2)
+    rows = torch.arange(x.shape[0], device="cuda")
+    live = rows < limits[rows // TILE]
+    torch.testing.assert_close(fp4[live], fp4_ref[live], rtol=0, atol=0)
+    torch.testing.assert_close(sf, sf_ref, rtol=0, atol=0)
+    torch.testing.assert_close(pts[live], pts_ref[live], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("k", [2816, 4096, 5632, 8192])
+def test_unit_mode_unsupported_width_uses_default(k):
+    """Rows wider than the supported width fit in shared memory but must not reach the
+    unit-mode kernel (it faults at several of these widths): the request falls back to
+    the default kernel and gives its result."""
+    from flashinfer.quantization.kernels.nvfp4_quantize import _unit_mode_fits
+
+    assert not _unit_mode_fits(k, torch.device("cuda"))
+    x, limits, valid = _routed_activation(300, 8, k=k)
+    ref = _quantize(x, limits, valid, sf_unit=0)
+    out = _quantize(x, limits, valid, sf_unit=2)
+    rows = torch.arange(x.shape[0], device="cuda")
+    live = rows < limits[rows // TILE]
+    torch.testing.assert_close(out[0][live], ref[0][live], rtol=0, atol=0)
+    torch.testing.assert_close(out[1], ref[1], rtol=0, atol=0)
+    torch.testing.assert_close(out[2][live], ref[2][live], rtol=0, atol=0)
+
+
 def test_unit_mode_ignored_when_not_eligible():
     """fp16 input is outside unit mode: the request must still give the default result."""
     x, limits, valid = _routed_activation(300, 4)

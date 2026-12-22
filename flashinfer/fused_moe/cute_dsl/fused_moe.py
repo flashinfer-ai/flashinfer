@@ -159,10 +159,17 @@ def _mid_quant_sf_unit(num_routed_rows: int) -> int:
     """Unit-mode mid-activation quantizer on Rubin (bit-identical to the default one).
 
     On by default for large calls; ``FLASHINFER_CUTE_MOE_MID_QUANT_SF_UNIT`` overrides
-    it (``0`` = never, ``2`` = always).
+    it (``0`` = never, ``2`` = always). Other values are rejected: the number is the
+    kernel's ring stage count and only 2 is built and tested. Row widths the unit mode
+    does not support use the default quantizer either way.
     """
     default = "2" if num_routed_rows >= _MID_QUANT_SF_UNIT_MIN_ROUTED_ROWS else "0"
-    return int(os.environ.get("FLASHINFER_CUTE_MOE_MID_QUANT_SF_UNIT", default))
+    value = os.environ.get("FLASHINFER_CUTE_MOE_MID_QUANT_SF_UNIT", default)
+    if value not in ("0", "2"):
+        raise ValueError(
+            "FLASHINFER_CUTE_MOE_MID_QUANT_SF_UNIT must be 0 or 2, got " + repr(value)
+        )
+    return int(value)
 
 
 def _check_clamped_relu2_supported(

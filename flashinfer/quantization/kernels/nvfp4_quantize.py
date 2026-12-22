@@ -1122,9 +1122,19 @@ def _unit_mode_smem_bytes(k: int, itemsize: int = 2) -> int:
     return ring + 4 * _UNIT_MODE_STAGES * 8 + 2 * ncg * _SSTRIDE + 4 + 3 * 128
 
 
+# Widest row the unit-mode kernel is supported for. It was timed and tested up to K=2560
+# (K=2752 launches cleanly). On Rubin it faults (CUDA_ERROR_LAUNCH_FAILED) at K=2816 to
+# 5120, 5760, 6144 and 7168 although these widths fit in shared memory, and it is slower
+# than the default kernel from K=8192. Wider rows use the default kernel.
+_UNIT_MODE_MAX_K = 2752
+
+
 def _unit_mode_fits(k: int, device: torch.device) -> bool:
-    """Whether the unit-mode CTA fits in the device's opt-in per-block shared memory
+    """Whether the unit-mode kernel supports row width ``k``: no wider than
+    ``_UNIT_MODE_MAX_K`` and the CTA fits in the device's opt-in per-block shared memory
     (1 KiB is reserved by the driver)."""
+    if k > _UNIT_MODE_MAX_K:
+        return False
     smem = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
     return _unit_mode_smem_bytes(k) <= smem - 1024
 
