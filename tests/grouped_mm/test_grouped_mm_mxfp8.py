@@ -12,11 +12,19 @@ import torch.nn.functional as F
 from flashinfer.fp8_quantization import mxfp8_quantize
 from flashinfer.grouped_mm import grouped_mm_mxfp8
 from flashinfer.grouped_mm.cudnn import _cudnn_moe_block_scale_min_version
+from flashinfer.utils import get_compute_capability
 
 from .conftest import (
     ref_grouped_mm,
     requires_cudnn_moe_block_scale,
     requires_grouped_mm_mxfp8_cc,
+)
+
+# SM8x runs the plan-less SM8x GEMM (#9959): no cuDNN plans to count, index or exclude.
+requires_cudnn_block_scale_plans = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or get_compute_capability(torch.device("cuda"))[0] == 8,
+    reason="SM8x runs grouped_mm_mxfp8 without cuDNN plans",
 )
 
 
@@ -284,6 +292,7 @@ class TestGroupedMmMxfp8:
         return (out[:, 0] / k != want).nonzero().flatten().tolist()
 
     @requires_cudnn_moe_block_scale
+    @requires_cudnn_block_scale_plans
     @pytest.mark.parametrize("seg_lens", [[64, 64], [16, 48, 64]])
     def test_token_scale_rows_read_per_group_every_tactic(self, seg_lens):
         """Every tactic the plan-count query reports runs and reads its own rows.
@@ -316,6 +325,7 @@ class TestGroupedMmMxfp8:
             assert out is None
 
     @requires_cudnn_moe_block_scale
+    @requires_cudnn_block_scale_plans
     def test_listed_engine_is_left_out(self, monkeypatch):
         """A listed engine is neither counted nor run; the other plans still run.
 
@@ -427,6 +437,7 @@ class TestGroupedMmMxfp8:
             core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
 
     @requires_cudnn_moe_block_scale
+    @requires_cudnn_block_scale_plans
     def test_every_plan_listed_raises(self, monkeypatch):
         """With every offered plan listed, the call raises and names the override."""
         from flashinfer.grouped_mm.cudnn import core
@@ -471,6 +482,7 @@ class TestGroupedMmMxfp8:
             core._build_cudnn_moe_block_scale_grouped_gemm_graph.cache_clear()
 
     @requires_cudnn_moe_block_scale
+    @requires_cudnn_block_scale_plans
     def test_bad_engine_table_is_current(self, monkeypatch):
         """Listed engines still misread here, and no unlisted engine does.
 
