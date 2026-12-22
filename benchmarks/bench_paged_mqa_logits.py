@@ -261,6 +261,8 @@ def main():
         "where the device supports it)",
     )
     args = p.parse_args()
+    if args.calls_per_graph < 1:
+        p.error("--calls-per-graph must be at least 1")
 
     dev = torch.device("cuda", torch.cuda.current_device())
     print(
