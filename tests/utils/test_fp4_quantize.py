@@ -3285,7 +3285,9 @@ def test_nvfp4_per_token_sf_rows_per_group_zeroes_all_inactive_rows(
 @pytest.mark.parametrize("k", [1040, 1552, 7200])
 @pytest.mark.parametrize("device", CUDA_DEVICES)
 @torch.inference_mode()
-def test_nvfp4_per_token_routed_rows_masked_last_block(k: int, device: str) -> None:
+def test_nvfp4_per_token_routed_rows_masked_last_block(
+    k: int, device: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The routed-rows per-token kernel (128x4 SF, valid_rows, row_limits,
     sf_zero_alignment=16) must compile and match the CUDA per-token kernel on live
     rows when every thread's only scale block is masked off or padding."""
@@ -3301,6 +3303,8 @@ def test_nvfp4_per_token_routed_rows_masked_last_block(k: int, device: str) -> N
         _per_token_cta_config,
     )
 
+    # The shape premise below needs the default per-token CTA config.
+    monkeypatch.delenv("FLASHINFER_NVFP4_PER_TOKEN_THREADS", raising=False)
     rows_per_group = 128
     expected_rows = 16
     _, threads_per_row = _per_token_cta_config(k, expected_rows)
