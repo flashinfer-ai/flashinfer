@@ -21,7 +21,9 @@ def _fp4_inputs(
     b = torch.empty((k // 2, n), device="meta", dtype=torch.uint8)
     a_sf = torch.empty((m, k // block_size), device="meta", dtype=torch.uint8)
     b_sf = torch.empty((k // block_size, n), device="meta", dtype=torch.uint8)
-    alpha = torch.empty((1,), device="meta", dtype=torch.float32) if with_alpha else None
+    alpha = (
+        torch.empty((1,), device="meta", dtype=torch.float32) if with_alpha else None
+    )
     out = torch.empty((m, n), device="meta", dtype=out_dtype)
     return [a, b, a_sf, b_sf, alpha, out_dtype, out, block_size, use_nvfp4, None]
 
@@ -48,7 +50,9 @@ def test_fp4_runner_cache_key_extras_distinguish_config(factory, sm):
     sm_major, sm_minor = sm
 
     base_runner = factory(sm_major, sm_minor, True, torch.bfloat16, True)
-    base_inputs = _fp4_inputs(torch.bfloat16, block_size=16, use_nvfp4=True, with_alpha=True)
+    base_inputs = _fp4_inputs(
+        torch.bfloat16, block_size=16, use_nvfp4=True, with_alpha=True
+    )
     base_key = AutoTuner._get_cache_key(
         "fp4_gemm",
         base_runner,
@@ -68,11 +72,15 @@ def test_fp4_runner_cache_key_extras_distinguish_config(factory, sm):
         ),
         (
             factory(sm_major, sm_minor, True, torch.bfloat16, False),
-            _fp4_inputs(torch.bfloat16, block_size=32, use_nvfp4=False, with_alpha=True),
+            _fp4_inputs(
+                torch.bfloat16, block_size=32, use_nvfp4=False, with_alpha=True
+            ),
         ),
         (
             factory(sm_major, sm_minor, True, torch.bfloat16, True),
-            _fp4_inputs(torch.bfloat16, block_size=16, use_nvfp4=True, with_alpha=False),
+            _fp4_inputs(
+                torch.bfloat16, block_size=16, use_nvfp4=True, with_alpha=False
+            ),
         ),
     ]
 
