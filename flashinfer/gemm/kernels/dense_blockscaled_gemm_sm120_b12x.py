@@ -259,6 +259,7 @@ class DenseGemmKernel:
         swap_ab: bool = False,
         enable_iket: bool = False,
         use_tma_store: bool = True,
+        raster_along_m: bool = True,
     ):
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = sf_vec_size
@@ -289,6 +290,7 @@ class DenseGemmKernel:
         self.load_path = load_path
         self.swap_ab = swap_ab
         self.use_tma_store = use_tma_store
+        self.raster_along_m = raster_along_m
         if not use_tma_store and split_k_slices != 1:
             raise ValueError("Non-TMA output stores require split_k_slices=1")
         # IKET is a compile-time diagnostic. Every marker is guarded with
@@ -618,6 +620,7 @@ class DenseGemmKernel:
             max_active_clusters,
             self.direct_one_m_tile_scheduler,
             self.split_k_slices,
+            self.raster_along_m,
         )
 
         @cute.struct
@@ -2346,6 +2349,7 @@ class DenseGemmKernel:
 
                 for _k_tile in range(0, k_tile_iter_cnt, 1, unroll=2):  # type: ignore[call-overload]
                     mainloop_pipeline.producer_acquire(mainloop_producer_state)
+                    cute.arch.fence_proxy("async.shared", space="cta")
 
                     k_tile_global = k_tile_start + mainloop_producer_state.count
                     if cutlass.const_expr(self.load_path == "tma"):
@@ -2631,6 +2635,7 @@ class DenseGemmKernel:
                             mainloop_producer_state.index,
                             mainloop_producer_state.phase,
                         )
+                        cute.arch.fence_proxy("async.shared", space="cta")
                         mainloop_pipeline.sync_object_full.arrive_and_expect_tx(
                             mainloop_producer_state.index,
                             ab_copy_bytes,
@@ -2814,13 +2819,14 @@ class DenseGemmKernel:
         max_active_clusters,
         direct_one_m_tile_scheduler: bool,
         split_k_slices: int,
+        raster_along_m: bool = True,
     ) -> tuple:
         c_shape = cute.slice_(tile_shape_mnk, (None, None, 0))
         gc = cute.zipped_divide(c, tiler=c_shape)
         num_ctas_mnl = gc[(0, (None, None, None))].shape
         cluster_shape_mnl = (1, 1, 1)
         tile_sched_params = utils.PersistentTileSchedulerParams(
-            num_ctas_mnl, cluster_shape_mnl
+            num_ctas_mnl, cluster_shape_mnl, raster_along_m=raster_along_m
         )
         if cutlass.const_expr(split_k_slices > 1):
             grid = (1, split_k_slices, num_ctas_mnl[1])
@@ -3189,6 +3195,12 @@ def _select_default_mma_tiler_mn(
             return (64, 64)
         return (128, 64)
     return coarse_tile
+
+
+def _default_raster_along_m(m: int, n: int) -> bool:
+    # Walking along M re-reads A for each column of tiles, along N re-reads B
+    # for each row. Use the actual launch shape even for a cached tactic.
+    return m < n
 
 
 def _select_default_dense_gemm_plan(

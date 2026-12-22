@@ -6,7 +6,7 @@ import importlib
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar
 
 if TYPE_CHECKING:
     import torch
@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     from ...config import BootstrapConfig, FleetParams
     from ...tensors import EplbRouting, MoEEpTensors
     from ...weights import MoEWeightPack
+
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
@@ -146,6 +148,7 @@ class MegaKernelBackend(ABC):
     # Opt-out adapters must support use_cache=False in their knob resolver.
     _default_knobs_from_cache: bool = True
     supports_auto_workspaces: bool = False
+    supports_variant_tuning: bool = False
     _knob_cache_module: str
 
     def __init__(self, config: object) -> None:
@@ -162,6 +165,24 @@ class MegaKernelBackend(ABC):
     def create(cls, config: Any) -> MegaKernelBackend:
         """Construct a backend, including an opt-in variant selector."""
         return cls(config)
+
+    def workspace_override_config(self, config: Any, overrides: dict[str, Any]) -> Any:
+        """Apply a workspace's kernel_variant and knobs overrides to the layer config."""
+        import dataclasses
+
+        return dataclasses.replace(config, **overrides)
+
+    def workspace_tuning_backend(
+        self, config: Any, kernel_variant: str
+    ) -> MegaKernelBackend:
+        """Build the selector used to prepare a workspace plan."""
+        import dataclasses
+
+        from .registry import create_mega_kernel
+
+        return create_mega_kernel(
+            dataclasses.replace(config, kernel_variant="auto", knobs="auto")
+        )
 
     def ep_weight_pack(self, weights):
         """Convert the selector's [up, gate] FC1 rows to the backend's input order."""
@@ -462,6 +483,22 @@ class MegaKernelBackend(ABC):
         """Validate and return the kernel-ready weights the layer will retain."""
         self.validate_transformed_weights(transformed_weights, bootstrap, fleet_params)
         return transformed_weights
+
+    def release_weights(self) -> None:  # noqa: B027 - intentional no-op default
+        """Return memory the backend allocated for prepared weights outside
+        PyTorch's allocator, where nothing references it any more. The layer
+        calls this from ``destroy()`` (and from a constructor that fails) after
+        dropping its own references to the weights; ``destroy()``'s caller
+        ensures that no CUDA graph capture is underway on the device, on any
+        stream, since releasing may synchronize the device."""
+
+    def agree_on_weights(self, step: Callable[[], _T]) -> _T:
+        """Run ``step``, a part of the layer's weight preparation at
+        construction (e.g. validating the weight pack), and return its result.
+        A backend whose weight preparation is a collective step runs it on
+        every rank together, so that a rank whose weights fail does not leave
+        the others waiting there: every rank raises. By default, locally."""
+        return step()
 
     def set_compile_tokens_per_rank(  # noqa: B027 - intentional no-op default
         self,

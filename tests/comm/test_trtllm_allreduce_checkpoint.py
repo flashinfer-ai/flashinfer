@@ -1,11 +1,10 @@
-import socket
 import sys
 from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
+from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 
 
 def test_protocol_restore_resets_inference_flags(monkeypatch) -> None:
@@ -155,19 +154,13 @@ def test_specialized_checkpoint_lifecycle_covers_kernel_state_and_fallback(
     assert workspace._ar_ws2 is None
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def _run_worker(
-    rank: int, world_size: int, port: int, num_tokens: int, use_oneshot: bool
+    rank: int, world_size: int, init_method: str, num_tokens: int, use_oneshot: bool
 ) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -229,6 +222,7 @@ def _run_worker(
         dist.destroy_process_group()
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("num_tokens,use_oneshot", [(1, True), (4, False)])
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < 2,
@@ -243,15 +237,14 @@ def test_graph_replay_after_symmetric_memory_remap(
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
 
-    mp.spawn(
-        _run_worker,
-        args=(2, _free_port(), num_tokens, use_oneshot),
-        nprocs=2,
-        join=True,
-    )
+    with file_rendezvous() as init_method:
+        run_processes(
+            _run_worker,
+            [(rank, 2, init_method, num_tokens, use_oneshot) for rank in range(2)],
+        )
 
 
-def _run_ws2_worker(rank: int, world_size: int, port: int, backend: str) -> None:
+def _run_ws2_worker(rank: int, world_size: int, init_method: str, backend: str) -> None:
     """A specialized workspace (backend="specialized", or "auto", which picks it here):
     the two-rank AR + residual + RMSNorm kernel (compute capability 10.3, hidden size 6144)
     and a call on the fallback backend, captured in one graph, survive prepare/restore of
@@ -259,7 +252,7 @@ def _run_ws2_worker(rank: int, world_size: int, port: int, backend: str) -> None
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "gloo",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=init_method,
         rank=rank,
         world_size=world_size,
     )
@@ -403,9 +396,13 @@ def _is_compute_capability_10_3() -> bool:
     reason="the specialized two-rank kernel needs two compute capability 10.3 devices",
 )
 @pytest.mark.parametrize("backend", ["specialized", "auto"])
+@pytest.mark.gpu_resources(count=2)
 def test_graph_replay_after_symmetric_memory_remap_ws2_specialized(backend) -> None:
     repo_root = str(Path(__file__).resolve().parents[2])
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
 
-    mp.spawn(_run_ws2_worker, args=(2, _free_port(), backend), nprocs=2, join=True)
+    with file_rendezvous() as init_method:
+        run_processes(
+            _run_ws2_worker, [(rank, 2, init_method, backend) for rank in range(2)]
+        )

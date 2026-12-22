@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import contextlib
+import contextvars
 import os
 import logging
 import functools
@@ -38,6 +39,7 @@ from .api_logging import (
 from .jit.spdlog import gen_spdlog_module
 
 logger = logging.getLogger(__name__)
+_get_current_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 
 class PosEncodingMode(Enum):
@@ -427,12 +429,12 @@ def get_compute_capability(device: torch.device) -> Tuple[int, int]:
 
 
 def _check_block_scale_quantization_support(device: torch.device, op_name: str) -> None:
-    # The CUDA quantization kernels have no implementation below SM100.
+    # The CUDA quantization kernels run on SM8x and SM100 or newer.
     if device.type == "cuda":
         major, minor = get_compute_capability(device)
-        if major < 10:
+        if major < 8 or major == 9:
             raise RuntimeError(
-                f"{op_name} requires SM100 or newer; got SM{major}{minor}"
+                f"{op_name} requires SM8x or SM100 or newer; got SM{major}{minor}"
             )
 
 
@@ -772,6 +774,32 @@ from .jit.env import (
 )
 
 
+@functools.cache
+def _configure_cudnn_compiled_cache() -> Optional[str]:
+    """Once per process, before the first cuDNN handle: keep cuDNN-FE's persistent
+    cache of compiled kernels under ``FLASHINFER_CACHE_DIR``, unless the application
+    already chose a location (``CUDNN_FRONTEND_COMPILED_CACHE`` or cuDNN-FE's
+    ``compiled_cache.set_cache_dir()``).
+
+    Returns the directory FlashInfer chose, or None when the caller's setting stands or
+    the installed frontend has no such cache.
+    """
+    if os.environ.get("CUDNN_FRONTEND_COMPILED_CACHE"):
+        return None
+    try:
+        from cudnn.frost import compiled_cache
+    except ImportError:
+        return None
+    # cuDNN-FE has no public query for a set_cache_dir() choice; this is its storage.
+    if getattr(compiled_cache, "_dir_override", None) is not None:
+        return None
+    from .jit.env import FLASHINFER_CACHE_DIR
+
+    path = FLASHINFER_CACHE_DIR / "cudnn_frontend" / "compiled_plans"
+    compiled_cache.set_cache_dir(path)
+    return str(path)
+
+
 def get_cuda_python_version() -> str:
     import cuda
 
@@ -1036,6 +1064,78 @@ def get_device_sm_count(device: torch.device) -> int:
     return get_device_properties(device).multi_processor_count
 
 
+# Two layers, so a budget reaches every thread that launches kernels:
+# - the process default (set_sm_budget) is seen by all threads, including
+#   threads started later, such as vLLM's dual-batch-overlap workers;
+# - the scoped budget (sm_budget) is per thread / per asyncio task, so one
+#   thread's block never leaks into another thread's launches.
+# The effective budget is the smaller of the two.
+_default_sm_budget: Optional[int] = None
+_scoped_sm_budget: "contextvars.ContextVar[Optional[int]]" = contextvars.ContextVar(
+    "flashinfer_sm_budget", default=None
+)
+
+
+def _check_sm_budget(num_sms: int) -> None:
+    if num_sms < 1:
+        raise ValueError(f"SM budget must be positive, got {num_sms}")
+
+
+def set_sm_budget(num_sms: Optional[int]) -> None:
+    """Set the process-wide SM budget for persistent kernels; None clears it.
+
+    Applies to every thread, including threads started later. Use it when the
+    SMs held back are reserved for the life of the process, for example for a
+    communication kernel that runs beside every GEMM. See :func:`sm_budget`.
+    """
+    global _default_sm_budget
+    if num_sms is not None:
+        _check_sm_budget(num_sms)
+    _default_sm_budget = num_sms
+
+
+@contextlib.contextmanager
+def sm_budget(num_sms: int):
+    """Cap the SMs that persistent kernels launched inside the block may use.
+
+    A static persistent kernel fixes each cluster's work at launch, so a kernel
+    on another stream that holds a few SMs delays it until those SMs free up.
+    Under a budget, kernels that honor it size their grid to ``num_sms`` SMs and
+    leave the rest free. Nested budgets keep the smaller value. The budget is
+    part of the compile and autotune cache keys, so each budget gets its own
+    kernels and tactics, and a CUDA graph keeps the budget it was captured with.
+
+    The block applies to the current thread (and asyncio task) only. Threads
+    started inside it do not inherit it; for a budget every thread should see,
+    use :func:`set_sm_budget`. The effective budget is the smaller of the two.
+
+    Honored by the CuTe-DSL ``mm_mxfp8`` and ``mm_fp4`` backends.
+    """
+    _check_sm_budget(num_sms)
+    previous = _scoped_sm_budget.get()
+    token = _scoped_sm_budget.set(
+        num_sms if previous is None else min(previous, num_sms)
+    )
+    try:
+        yield
+    finally:
+        _scoped_sm_budget.reset(token)
+
+
+def get_sm_budget() -> Optional[int]:
+    """The effective SM budget for the calling thread, or None when unset."""
+    budgets = [
+        b for b in (_default_sm_budget, _scoped_sm_budget.get()) if b is not None
+    ]
+    return min(budgets) if budgets else None
+
+
+def sm_budget_cache_key() -> tuple:
+    """Autotune cache-key extras for runners that honor :func:`sm_budget`."""
+    budget = get_sm_budget()
+    return () if budget is None else (("num_sms", budget),)
+
+
 @functools.cache
 def get_device_name(device: torch.device) -> str:
     return get_device_properties(device).name
@@ -1074,6 +1174,85 @@ def _get_trtllm_gen_multi_ctas_kv_counter_buffer(
     return torch.zeros(counter_bytes, dtype=torch.uint8, device=device)
 
 
+def _get_trtllm_gen_workspace_counter_buffer(
+    workspace_buffer: torch.Tensor,
+    batch_size: int,
+    num_qo_heads: int,
+    sm_count: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Reuse zero-once counters owned by the caller's workspace tensor.
+
+    Workspace users must serialize their launches, including graph replay, as
+    they already do for the native scratch storage. Retain replaced counters
+    because older captured graphs can still reference them.
+    """
+    state_attr = "_flashinfer_trtllm_gen_multi_ctas_kv_counter_buffers"
+    owner_attr = "_flashinfer_trtllm_gen_counter_workspace_id"
+    allocation_stream_attr = "_flashinfer_trtllm_gen_counter_allocation_stream"
+    workspace_id = id(workspace_buffer)
+    counters = None
+    # A deep copy can carry the cached buffers and stream tags into new
+    # storage. Only the original workspace can use those tags.
+    if getattr(workspace_buffer, owner_attr, None) == workspace_id:
+        counters = getattr(workspace_buffer, state_attr, None)
+    required_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+        batch_size, num_qo_heads, sm_count
+    )
+    eager_bytes = required_bytes
+    if counters:
+        counter = counters[-1]
+        if counter.device == device:
+            if counter.numel() >= required_bytes:
+                stream = None
+                if (
+                    _get_current_raw_stream is not None
+                    and isinstance(device, torch.device)
+                    and device.type == "cuda"
+                    and device.index is not None
+                    and torch.cuda.is_initialized()
+                ):
+                    # Read the thread-current stream without constructing a
+                    # Stream object on the usual allocation-stream path.
+                    stream_ptr = _get_current_raw_stream(device.index)
+                else:
+                    stream = torch.cuda.current_stream(device)
+                    stream_ptr = stream.cuda_stream
+                if stream_ptr != getattr(counter, allocation_stream_attr, None):
+                    # Other streams can outlive the workspace owner. Preserve
+                    # their registration, including capture bookkeeping.
+                    if stream is None:
+                        stream = torch.cuda.current_stream(device)
+                    counter.record_stream(stream)
+                return counter
+            # Retain old graph pointers without accumulating an allocation for
+            # every small batch increase. All retained capacities sum to less
+            # than twice the newest capacity on this workspace's device.
+            eager_bytes = max(required_bytes, 2 * counter.numel())
+
+    with torch.cuda.device(device):
+        capturing = torch.cuda.is_current_stream_capturing()
+    # A capture miss is private to the graph, so spare capacity cannot be reused.
+    counter = torch.zeros(
+        required_bytes if capturing else eager_bytes, dtype=torch.uint8, device=device
+    )
+    if not capturing:
+        setattr(
+            counter,
+            allocation_stream_attr,
+            torch.cuda.current_stream(device).cuda_stream,
+        )
+        if counters is None:
+            counters = []
+            setattr(workspace_buffer, state_attr, counters)
+            setattr(workspace_buffer, owner_attr, workspace_id)
+        counters.append(counter)
+    # During capture, zeros() records initialization without executing it. Do
+    # not publish that buffer for an eager call or another graph to reuse before
+    # initialization. A warmup outside capture enables the zero-free path.
+    return counter
+
+
 def _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
     counter_buffer: Optional[torch.Tensor],
     batch_size: int,
@@ -1103,6 +1282,25 @@ def _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
             f"{counter_buffer_bytes} bytes, need {required_counter_bytes} bytes"
         )
     return counter_buffer
+
+
+def _check_trtllm_gen_fmha_io(
+    device: torch.device,
+    compact: Sequence[Tuple[str, Optional[torch.Tensor]]],
+    scales: Sequence[Tuple[str, Union[float, torch.Tensor]]],
+) -> None:
+    """Validate caller tensors that the trtllm-gen FMHA launcher passes as bare pointers.
+
+    The kernels read or write each ``compact`` tensor as a dense row-major block from
+    its data pointer, whatever its strides, and read each tensor in ``scales`` through
+    a device pointer.
+    """
+    for name, tensor in compact:
+        if isinstance(tensor, torch.Tensor) and not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous")
+    for name, scale in scales:
+        if isinstance(scale, torch.Tensor) and scale.device != device:
+            raise ValueError(f"{name} must be on the same device as query")
 
 
 class FP4Tensor:

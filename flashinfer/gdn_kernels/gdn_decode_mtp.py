@@ -48,7 +48,7 @@ import cuda.bindings.driver as cuda
 
 from ..jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from .cute_dsl_cache_naming import make_kernel_name
-from .device_target import gdn_compile_options, gdn_device_target, target_arch
+from .device_target import arch_compile_options, gdn_device_target, target_arch
 from .dtype_compat import as_bf16
 from . import _softplus
 from ._softplus import softplus_fp32
@@ -2987,6 +2987,191 @@ def _get_compiled_mtp_kernel_inline(
     return {}
 
 
+_SOURCE_FILES = (__file__, _softplus.__file__)
+
+
+def _mtp_variant(B: int, HV: int) -> str:
+    """ "inline" (register-resident, few CTAs) or "warp" (warp-specialized)."""
+    return "inline" if B * HV <= 128 else "warp"
+
+
+def _mtp_dtype_key(
+    A_log, a, dt_bias, q, k, v, b, output, read_indices, write_indices
+) -> tuple:
+    # Dynamic layouts still specialize on the inferred unit-stride dimension.
+    # Strided gate/input views must not reuse a contiguous tensor's ABI.
+    layout_key = tuple(
+        tuple(i for i, stride in enumerate(t.stride()) if stride == 1)
+        for t in (A_log, a, dt_bias, q, k, v, b, output, read_indices, write_indices)
+    )
+    return (A_log.dtype, dt_bias.dtype, read_indices.dtype, layout_key)
+
+
+def _mtp_compile(variant: str, key: tuple, tensors: tuple, stream):
+    """``cute.compile`` one MTP specialization from its 18 tensor arguments."""
+    (
+        target_key,
+        T,
+        H,
+        HV,
+        K,
+        V,
+        cache_steps,
+        disable_state_update,
+        use_pool_indexing,
+        _pool_strides_key,
+        scale,
+        use_qk_l2norm,
+        tile_v,
+        vec_size,
+        _dtype_key,
+        ilp_rows,
+        use_smem_v,
+        use_packed_fma,
+        per_token_pool_scatter,
+        cache_replayssm,
+    ) = key
+    options = arch_compile_options(
+        target_arch(target_key), cute.EnableTVMFFI(True), cute.GenerateLineInfo(True)
+    )
+    launcher = (
+        run_gdn_verify_kernel_mtp_inline
+        if variant == "inline"
+        else run_gdn_verify_kernel_mtp
+    )
+    return cute.compile[options](
+        launcher,
+        *tensors,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+        scale=scale,
+        HV=HV,
+        T=T,
+        cache_steps=cache_steps,
+        H=H,
+        K=K,
+        V=V,
+        tile_v=tile_v,
+        vec_size=vec_size,
+        use_initial_state=True,
+        use_qk_l2norm=use_qk_l2norm,
+        is_varlen=False,
+        disable_state_update=disable_state_update,
+        # Runtime argument; the value here does not reach codegen.
+        cache_intermediate_states=cutlass.Boolean(True),
+        use_pool_indexing=use_pool_indexing,
+        ilp_rows=ilp_rows,
+        use_smem_v=use_smem_v,
+        use_packed_fma=use_packed_fma,
+        per_token_pool_scatter=per_token_pool_scatter,
+        cache_replayssm=cache_replayssm,
+        stream=stream,
+    )
+
+
+_TORCH_TO_CUTE = {
+    torch.float32: cutlass.Float32,
+    torch.bfloat16: cutlass.BFloat16,
+    torch.int32: cutlass.Int32,
+    torch.int64: cutlass.Int64,
+}
+
+
+def _fake_args_supported(key: tuple) -> bool:
+    """Whether fake tensors reproduce ``from_dlpack``'s types for ``key``.
+
+    True for the flat contiguous pool without per-token scatter or ReplaySSM
+    buffers when every operand has exactly one unit-stride dimension and the
+    gate parameters are contiguous: ``mark_layout_dynamic`` then keeps exactly
+    that stride static.
+    """
+    use_pool_indexing, per_token_pool_scatter, cache_replayssm = (
+        key[8],
+        key[18],
+        key[19],
+    )
+    A_log_dtype, dt_bias_dtype, index_dtype, layout_key = key[14]
+    return (
+        not use_pool_indexing
+        and not per_token_pool_scatter
+        and not cache_replayssm
+        and A_log_dtype in _TORCH_TO_CUTE
+        and dt_bias_dtype in _TORCH_TO_CUTE
+        and index_dtype in _TORCH_TO_CUTE
+        and layout_key[0] == (0,)
+        and layout_key[2] == (0,)
+        and all(len(dims) == 1 for dims in layout_key)
+    )
+
+
+def _mtp_fake_tensors(key: tuple) -> tuple:
+    """Compile-time descriptors equal to the runtime's ``from_dlpack`` ones."""
+    HV, K, V = key[3:6]
+    A_log_dtype, dt_bias_dtype, index_dtype, layout_key = key[14]
+    fake = cute.runtime
+
+    def dynamic(dtype, rank, unit_dim, assumed_align=None):
+        # mark_layout_dynamic: every extent and every non-unit stride dynamic.
+        return fake.make_fake_tensor(
+            dtype,
+            tuple(cute.sym_int() for _ in range(rank)),
+            tuple(1 if i == unit_dim else cute.sym_int64() for i in range(rank)),
+            assumed_align=assumed_align,
+        )
+
+    def flat_pool():
+        # mark_compact_shape_dynamic(mode=0) of a compact [rows, V, K] pool.
+        return fake.make_fake_compact_tensor(
+            cutlass.Float32,
+            (cute.sym_int(), V, K),
+            stride_order=(2, 1, 0),
+            assumed_align=16,
+        )
+
+    (_, (a_dim,), _, (q_dim,), (k_dim,), (v_dim,), (b_dim,), (o_dim,)) = layout_key[:8]
+    (read_dim,), (write_dim,) = layout_key[8:]
+    bf16 = cutlass.BFloat16
+    index = _TORCH_TO_CUTE[index_dtype]
+
+    def gate():
+        return fake.make_fake_tensor(_TORCH_TO_CUTE[A_log_dtype], (HV,), (1,))
+
+    return (
+        flat_pool(),
+        flat_pool(),
+        gate(),
+        dynamic(bf16, 3, a_dim),
+        fake.make_fake_tensor(_TORCH_TO_CUTE[dt_bias_dtype], (HV,), (1,)),
+        dynamic(bf16, 4, q_dim, 16),
+        dynamic(bf16, 4, k_dim, 16),
+        dynamic(bf16, 4, v_dim, 16),
+        dynamic(bf16, 3, b_dim),
+        dynamic(bf16, 4, o_dim, 16),
+        dynamic(index, 1, read_dim, 16),
+        dynamic(index, 1, write_dim, 16),
+        dynamic(cutlass.Int32, 1, 0, 16),  # cu_seqlens
+        dynamic(cutlass.Int32, 2, 1, 16),  # ssm_state_indices
+        # ReplaySSM operands are compile-time dead here; the runtime passes
+        # v, k and A_log in their place.
+        dynamic(bf16, 4, v_dim, 16),
+        dynamic(bf16, 4, k_dim, 16),
+        gate(),
+        gate(),
+    )
+
+
+def _mtp_kernel_spec_args(variant: str, key: tuple):
+    """Kernel name and GPU-free compile closure, shared with the jit-cache export.
+
+    Only for keys where :func:`_fake_args_supported` holds.
+    """
+
+    def compile_fn():
+        return _mtp_compile(variant, key, _mtp_fake_tensors(key), cuda.CUstream(0))
+
+    return _mtp_kernel_name(variant, *key), compile_fn
+
+
 def run_mtp_decode(
     h0_source: torch.Tensor,
     intermediate_states: torch.Tensor,
@@ -3074,7 +3259,7 @@ def run_mtp_decode(
 
     # Dispatch between inline kernel and warp-specialized kernel based on CTA work units
     tile_v, _, ilp_rows, use_smem_v = get_mtp_config(B, T, HV, V, disable_state_update)
-    use_inline_kernel = (B * HV) <= 128
+    use_inline_kernel = _mtp_variant(B, HV) == "inline"
     target = gdn_device_target(q.device)
     use_packed_fma = target.use_packed_fma
 
@@ -3208,80 +3393,47 @@ def run_mtp_decode(
     else:
         pool_strides_key = None
 
-    # Dynamic layouts still specialize on the inferred unit-stride dimension.
-    # Strided gate/input views must not reuse a contiguous tensor's ABI.
-    layout_key = tuple(
-        tuple(i for i, stride in enumerate(t.stride()) if stride == 1)
-        for t in (
-            A_log,
-            a,
-            dt_bias,
-            q,
-            k,
-            v,
-            b,
-            output,
-            initial_state_indices,
-            output_state_indices
-            if output_state_indices is not None
-            else initial_state_indices,
-        )
+    dtype_key = _mtp_dtype_key(
+        A_log,
+        a,
+        dt_bias,
+        q,
+        k,
+        v,
+        b,
+        output,
+        initial_state_indices,
+        output_state_indices
+        if output_state_indices is not None
+        else initial_state_indices,
     )
-    dtype_key = (
-        A_log.dtype,
-        dt_bias.dtype,
-        initial_state_indices.dtype,
-        layout_key,
+    variant = _mtp_variant(B, HV)
+    cache_key = (
+        target.compile_key,
+        T,
+        H,
+        HV,
+        K,
+        V,
+        cache_steps,
+        disable_state_update,
+        use_pool_indexing,
+        pool_strides_key,
+        scale,
+        use_qk_l2norm,
+        tile_v,
+        vec_size,
+        dtype_key,
+        ilp_rows,
+        use_smem_v,
+        use_packed_fma,
+        per_token_pool_scatter,
+        cache_replayssm,
     )
-
-    if use_inline_kernel:
-        inline_cache_key = (
-            target.compile_key,
-            T,
-            H,
-            HV,
-            K,
-            V,
-            cache_steps,
-            disable_state_update,
-            use_pool_indexing,
-            pool_strides_key,
-            scale,
-            use_qk_l2norm,
-            tile_v,
-            vec_size,
-            dtype_key,
-            ilp_rows,
-            use_smem_v,
-            use_packed_fma,
-            per_token_pool_scatter,
-            cache_replayssm,
-        )
-        cache = _get_compiled_mtp_kernel_inline(*inline_cache_key)
+    if variant == "inline":
+        cache = _get_compiled_mtp_kernel_inline(*cache_key)
     else:
-        warp_cache_key = (
-            target.compile_key,
-            T,
-            H,
-            HV,
-            K,
-            V,
-            cache_steps,
-            disable_state_update,
-            use_pool_indexing,
-            pool_strides_key,
-            scale,
-            use_qk_l2norm,
-            tile_v,
-            vec_size,
-            dtype_key,
-            ilp_rows,
-            use_smem_v,
-            use_packed_fma,
-            per_token_pool_scatter,
-            cache_replayssm,
-        )
-        cache = _get_compiled_mtp_kernel(*warp_cache_key)
+        cache = _get_compiled_mtp_kernel(*cache_key)
 
     if not cache_intermediate_states:
         # TVM-FFI validates static inner dimensions even when the runtime flag
@@ -3339,169 +3491,105 @@ def run_mtp_decode(
         h0_out_indices = initial_state_indices
 
     if "compiled" not in cache:
-        stream = cuda.CUstream(torch.cuda.current_stream(device=q.device).cuda_stream)
+        if _fake_args_supported(cache_key):
+            kernel_name, compile_fn = _mtp_kernel_spec_args(variant, cache_key)
+        else:
+            kernel_name = _mtp_kernel_name(variant, *cache_key)
 
-        if use_pool_indexing:
-            # 4D pool [pool, HV, V, K], possibly non-contiguous (e.g. a strided
-            # slice of an oversized backing tensor). main's mark_compact_shape_dynamic
-            # assumes a compact 3D flat pool (wrong rank + compactness here), and
-            # mark_layout_dynamic would make V/K dynamic (the kernel needs them as
-            # compile-time constants, e.g. num_v_tiles). So pass the layout through
-            # statically: shape[0] and the strides are both baked into the
-            # 4D compile and keyed via pool_strides_key, so a compiled
-            # kernel is reused across batch sizes but not across pool
-            # capacities.
-            h0_source_tensor = from_dlpack(h0_source, assumed_align=16)
-        else:
-            # 3D flat pool [pool*HV, V, K], compact.
-            h0_source_tensor = from_dlpack(
-                h0_source, assumed_align=16
-            ).mark_compact_shape_dynamic(mode=0, stride_order=(0, 1, 2), divisibility=1)
-        intermediate_states_tensor = from_dlpack(intermediate_states, assumed_align=16)
-        intermediate_states_tensor = (
-            intermediate_states_tensor.mark_compact_shape_dynamic(
-                mode=0, stride_order=(0, 1, 2), divisibility=1
-            )
-        )
-        A_log_tensor = from_dlpack(A_log)
-        # mark_layout_dynamic accepts non-compact packed q/k/v (SGLang fused QKV).
-        a_tensor = from_dlpack(a).mark_layout_dynamic()
-        dt_bias_tensor = from_dlpack(dt_bias)
-        q_tensor = from_dlpack(q, assumed_align=16).mark_layout_dynamic()
-        k_tensor = from_dlpack(k, assumed_align=16).mark_layout_dynamic()
-        v_tensor = from_dlpack(v, assumed_align=16).mark_layout_dynamic()
-        b_tensor = from_dlpack(b).mark_layout_dynamic()
-        o_tensor = from_dlpack(output, assumed_align=16).mark_layout_dynamic()
-        h0_indices_tensor = from_dlpack(
-            initial_state_indices, assumed_align=16
-        ).mark_layout_dynamic()
-        h0_out_indices_tensor = from_dlpack(
-            h0_out_indices, assumed_align=16
-        ).mark_layout_dynamic()
-        cu_seqlens_tensor = from_dlpack(
-            cu_seqlens, assumed_align=16
-        ).mark_layout_dynamic()
-        ssm_idx_tensor = from_dlpack(
-            ssm_state_indices_arg, assumed_align=16
-        ).mark_layout_dynamic()
-        if cache_replayssm:
-            replayssm_rawv_tensor = _mark_slot_dynamic(replayssm_rawv)
-            replayssm_rawk_tensor = _mark_slot_dynamic(replayssm_rawk)
-            replayssm_g_tensor = _mark_slot_dynamic(replayssm_g)
-            replayssm_beta_tensor = _mark_slot_dynamic(replayssm_beta)
-        else:
-            replayssm_rawv_tensor = v_tensor
-            replayssm_rawk_tensor = k_tensor
-            replayssm_g_tensor = A_log_tensor
-            replayssm_beta_tensor = A_log_tensor
+            def compile_fn():
+                stream = cuda.CUstream(
+                    torch.cuda.current_stream(device=q.device).cuda_stream
+                )
 
-        compile_options = gdn_compile_options(
-            q.device, cute.EnableTVMFFI(True), cute.GenerateLineInfo(True)
+                if use_pool_indexing:
+                    # 4D pool [pool, HV, V, K], possibly non-contiguous (e.g. a strided
+                    # slice of an oversized backing tensor). main's mark_compact_shape_dynamic
+                    # assumes a compact 3D flat pool (wrong rank + compactness here), and
+                    # mark_layout_dynamic would make V/K dynamic (the kernel needs them as
+                    # compile-time constants, e.g. num_v_tiles). So pass the layout through
+                    # statically: shape[0] and the strides are both baked into the
+                    # 4D compile and keyed via pool_strides_key, so a compiled
+                    # kernel is reused across batch sizes but not across pool
+                    # capacities.
+                    h0_source_tensor = from_dlpack(h0_source, assumed_align=16)
+                else:
+                    # 3D flat pool [pool*HV, V, K], compact.
+                    h0_source_tensor = from_dlpack(
+                        h0_source, assumed_align=16
+                    ).mark_compact_shape_dynamic(
+                        mode=0, stride_order=(0, 1, 2), divisibility=1
+                    )
+                intermediate_states_tensor = from_dlpack(
+                    intermediate_states, assumed_align=16
+                )
+                intermediate_states_tensor = (
+                    intermediate_states_tensor.mark_compact_shape_dynamic(
+                        mode=0, stride_order=(0, 1, 2), divisibility=1
+                    )
+                )
+                A_log_tensor = from_dlpack(A_log)
+                # mark_layout_dynamic accepts non-compact packed q/k/v (SGLang fused QKV).
+                a_tensor = from_dlpack(a).mark_layout_dynamic()
+                dt_bias_tensor = from_dlpack(dt_bias)
+                q_tensor = from_dlpack(q, assumed_align=16).mark_layout_dynamic()
+                k_tensor = from_dlpack(k, assumed_align=16).mark_layout_dynamic()
+                v_tensor = from_dlpack(v, assumed_align=16).mark_layout_dynamic()
+                b_tensor = from_dlpack(b).mark_layout_dynamic()
+                o_tensor = from_dlpack(output, assumed_align=16).mark_layout_dynamic()
+                h0_indices_tensor = from_dlpack(
+                    initial_state_indices, assumed_align=16
+                ).mark_layout_dynamic()
+                h0_out_indices_tensor = from_dlpack(
+                    h0_out_indices, assumed_align=16
+                ).mark_layout_dynamic()
+                cu_seqlens_tensor = from_dlpack(
+                    cu_seqlens, assumed_align=16
+                ).mark_layout_dynamic()
+                ssm_idx_tensor = from_dlpack(
+                    ssm_state_indices_arg, assumed_align=16
+                ).mark_layout_dynamic()
+                if cache_replayssm:
+                    replayssm_rawv_tensor = _mark_slot_dynamic(replayssm_rawv)
+                    replayssm_rawk_tensor = _mark_slot_dynamic(replayssm_rawk)
+                    replayssm_g_tensor = _mark_slot_dynamic(replayssm_g)
+                    replayssm_beta_tensor = _mark_slot_dynamic(replayssm_beta)
+                else:
+                    replayssm_rawv_tensor = v_tensor
+                    replayssm_rawk_tensor = k_tensor
+                    replayssm_g_tensor = A_log_tensor
+                    replayssm_beta_tensor = A_log_tensor
+                return _mtp_compile(
+                    variant,
+                    cache_key,
+                    (
+                        h0_source_tensor,
+                        intermediate_states_tensor,
+                        A_log_tensor,
+                        a_tensor,
+                        dt_bias_tensor,
+                        q_tensor,
+                        k_tensor,
+                        v_tensor,
+                        b_tensor,
+                        o_tensor,
+                        h0_indices_tensor,
+                        h0_out_indices_tensor,
+                        cu_seqlens_tensor,
+                        ssm_idx_tensor,
+                        replayssm_rawv_tensor,
+                        replayssm_rawk_tensor,
+                        replayssm_g_tensor,
+                        replayssm_beta_tensor,
+                    ),
+                    stream,
+                )
+
+        compiled = build_and_load_cute_dsl_kernel(
+            _CUTE_DSL_MODULE,
+            kernel_name,
+            compile_fn,
+            extra_key_files=_SOURCE_FILES,
         )
-        if use_inline_kernel:
-            compiled = build_and_load_cute_dsl_kernel(
-                _CUTE_DSL_MODULE,
-                _mtp_kernel_name("inline", *inline_cache_key),
-                lambda: cute.compile[compile_options](
-                    run_gdn_verify_kernel_mtp_inline,
-                    h0_source_tensor,
-                    intermediate_states_tensor,
-                    A_log_tensor,
-                    a_tensor,
-                    dt_bias_tensor,
-                    q_tensor,
-                    k_tensor,
-                    v_tensor,
-                    b_tensor,
-                    o_tensor,
-                    h0_indices_tensor,
-                    h0_out_indices_tensor,
-                    cu_seqlens_tensor,
-                    ssm_idx_tensor,
-                    replayssm_rawv_tensor,
-                    replayssm_rawk_tensor,
-                    replayssm_g_tensor,
-                    replayssm_beta_tensor,
-                    softplus_beta=1.0,
-                    softplus_threshold=20.0,
-                    scale=scale,
-                    HV=HV,
-                    T=T,
-                    cache_steps=cache_steps,
-                    H=H,
-                    K=K,
-                    V=V,
-                    tile_v=tile_v,
-                    vec_size=vec_size,
-                    use_initial_state=True,
-                    use_qk_l2norm=use_qk_l2norm,
-                    is_varlen=False,
-                    disable_state_update=disable_state_update,
-                    cache_intermediate_states=cutlass.Boolean(
-                        cache_intermediate_states
-                    ),
-                    use_pool_indexing=use_pool_indexing,
-                    ilp_rows=ilp_rows,
-                    use_smem_v=use_smem_v,
-                    use_packed_fma=use_packed_fma,
-                    per_token_pool_scatter=per_token_pool_scatter,
-                    cache_replayssm=cache_replayssm,
-                    stream=stream,
-                ),
-                extra_key_files=(__file__, _softplus.__file__),
-            )
-        else:
-            compiled = build_and_load_cute_dsl_kernel(
-                _CUTE_DSL_MODULE,
-                _mtp_kernel_name("warp", *warp_cache_key),
-                lambda: cute.compile[compile_options](
-                    run_gdn_verify_kernel_mtp,
-                    h0_source_tensor,
-                    intermediate_states_tensor,
-                    A_log_tensor,
-                    a_tensor,
-                    dt_bias_tensor,
-                    q_tensor,
-                    k_tensor,
-                    v_tensor,
-                    b_tensor,
-                    o_tensor,
-                    h0_indices_tensor,
-                    h0_out_indices_tensor,
-                    cu_seqlens_tensor,
-                    ssm_idx_tensor,
-                    replayssm_rawv_tensor,
-                    replayssm_rawk_tensor,
-                    replayssm_g_tensor,
-                    replayssm_beta_tensor,
-                    softplus_beta=1.0,
-                    softplus_threshold=20.0,
-                    scale=scale,
-                    HV=HV,
-                    T=T,
-                    cache_steps=cache_steps,
-                    H=H,
-                    K=K,
-                    V=V,
-                    tile_v=tile_v,
-                    vec_size=vec_size,
-                    use_initial_state=True,
-                    use_qk_l2norm=use_qk_l2norm,
-                    is_varlen=False,
-                    disable_state_update=disable_state_update,
-                    cache_intermediate_states=cutlass.Boolean(
-                        cache_intermediate_states
-                    ),
-                    use_pool_indexing=use_pool_indexing,
-                    ilp_rows=ilp_rows,
-                    use_smem_v=use_smem_v,
-                    use_packed_fma=use_packed_fma,
-                    per_token_pool_scatter=per_token_pool_scatter,
-                    cache_replayssm=cache_replayssm,
-                    stream=stream,
-                ),
-                extra_key_files=(__file__, _softplus.__file__),
-            )
         cache["compiled"] = compiled
     else:
         compiled = cache["compiled"]

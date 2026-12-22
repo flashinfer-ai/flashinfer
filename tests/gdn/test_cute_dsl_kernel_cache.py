@@ -132,7 +132,6 @@ NONTRANSPOSE_BASELINE = {
         torch.bfloat16,
         torch.bfloat16,
     ),
-    "scale": 0.08838834764831845,
     "use_qk_l2norm": True,
 }
 
@@ -203,7 +202,6 @@ PREFILL_BASELINE = {
     "initial_state_inner_strides": None,
     "output_state_inner_strides": None,
     "state_stride_divisibility": 1,
-    "num_sm": 148,
 }
 
 # In-process cache tuples as built at each gdn_decode_bf16_state call site.
@@ -221,7 +219,6 @@ BF16_STATE_BASELINES = {
         False,  # effective_disable_final
         False,  # cache_intermediate_states
         True,  # use_qk_l2norm_in_kernel
-        0.08838834764831845,  # scale
         1.0,  # softplus_beta
         20.0,  # softplus_threshold
         True,  # use_packed_fma
@@ -247,7 +244,6 @@ BF16_STATE_BASELINES = {
         False,
         False,
         True,
-        0.08838834764831845,
         1.0,
         20.0,
         True,
@@ -359,7 +355,6 @@ def test_kernel_name_signature_covers_getter_params(getter, name_fn):
             _with_dtype(NONTRANSPOSE_BASELINE, 2, torch.float16),
             id="dtype_key-a",
         ),
-        ("scale", 0.0625),
         ("use_qk_l2norm", False),
     ],
 )
@@ -461,7 +456,6 @@ def test_mtp_name_varies_with_every_argument(param, alternate):
         ("initial_state_inner_strides", (16384, 128, 1)),
         ("output_state_inner_strides", (16384, 128, 1)),
         ("state_stride_divisibility", 128),
-        ("num_sm", 132),
         ("target_key", (0, "sm90a")),
         ("kernel_variant", "sm107"),
     ],

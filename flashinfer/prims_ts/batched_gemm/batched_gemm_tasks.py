@@ -43,8 +43,8 @@ from .batched_gemm_cga import (
     has_multiple_umma_atoms,
     sfb_copy_uses_atom_leader,
 )
-from .mixed_cga_ts import CgaTask, DenseTmaLoadTask, InputTmaTask
-from .smem_misc_resources import BatchedGemmWorkQueue
+from .mixed_cga_ts import _TS_LOWERS_STEPS, CgaTask, DenseTmaLoadTask, InputTmaTask
+from .smem_misc_resources import BatchedGemmWorkQueue, StaticBatchedGemmWorkQueue
 
 Constexpr = cutlass.Constexpr
 
@@ -683,7 +683,9 @@ def create_dense_pair_tma_load_tasks(
                         )
                         sf.load_sfa_tile(coord_sfa_k=sk, coord_sfa_mn=smn)
                     operand.commit()
-                    if not cfg.uses_routed_weight_pipeline:
+                    # Newer TS rejects an acquired member without a commit;
+                    # DenseTmaLoadTask drops the shared-cursor alias's commit.
+                    if not cfg.uses_routed_weight_pipeline or _TS_LOWERS_STEPS:
                         sf.commit()
 
         captured = load_pair(
@@ -1032,7 +1034,7 @@ def create_sync_task(
             if not releases_local_sfb:
                 proxy.try_acquire()
                 proxy.acquire()
-            proxy.producer_work()
+            proxy.publish_smem_writes()
             proxy.commit()
             if releases_local_sfb:
                 ready[-1].release()
@@ -1055,7 +1057,7 @@ def create_sync_task(
         warp_idx=sync_warp_idx,
         num_warps=1,
         schedule=captured_schedule,
-        num_registers=cfg.sync_regs,
+        num_registers=cfg.sync_task_regs,
         name="SyncTask",
     )
 
@@ -1293,7 +1295,7 @@ def create_copy_sfa_task(
         with _k_tile_schedule_loop(cfg, wq, num_k_tiles):
             if has_relay:
                 proxy.wait()
-                proxy.consumer_aux_work()
+                proxy.acquire_sf_copy_visibility()
             if not (
                 has_relay and cfg.sfa_smem_to_tmem_copy == int(SfSmemToTmemCopy.UTCCP)
             ):
@@ -1364,7 +1366,7 @@ def create_copy_sfb_task(
         def issue_sfb_copy() -> None:
             if has_relay:
                 proxy.wait()
-                proxy.consumer_aux_work()
+                proxy.acquire_sf_copy_visibility()
             if not (has_relay and sfb_copy_uses_atom_leader(cfg)):
                 smem.try_wait()
                 smem.wait()
@@ -1442,7 +1444,7 @@ def create_copy_sfab_task(
         def issue_sfab_copy():
             if has_relay:
                 proxy.wait()
-                proxy.consumer_aux_work()
+                proxy.acquire_sf_copy_visibility()
             if not (has_relay and not cfg.is_swap_ab):
                 smem_a.try_wait()
             if not (has_relay and cfg.is_swap_ab):
@@ -2586,7 +2588,9 @@ def create_non_swap_pair_task(
                     )
                     smem_sf_res.load_sfb_tile(coord_sfb_k=sf_k, coord_sfb_mn=sf_mn)
                 smem_res.commit()
-                if not shared_cursor:
+                # Newer TS rejects an acquired member without a commit;
+                # DenseTmaLoadTask drops the shared-cursor alias's commit.
+                if not shared_cursor or _TS_LOWERS_STEPS:
                     smem_sf_res.commit()
         if pdl_launch is not None:
             pdl_launch.launch_griddep()
@@ -2631,6 +2635,38 @@ def create_non_swap_pair_task(
     )
 
 
+class StaticWorkIdTask(Task):
+    """Scheduler task publishing the static persistent tile sequence.
+
+    Step-lowering TS takes the work-tile loop's next tile only from the
+    queue-advance step, and runs auxiliary work in a body scope whose attribute
+    writes are not loop-carried. ``advance_static_tile`` therefore lowers as the
+    queue advance there; otherwise the loop republishes its first tile forever.
+    """
+
+    if _TS_LOWERS_STEPS:
+
+        @staticmethod
+        def _is_static_tile_advance(step) -> bool:
+            return (
+                isinstance(step.memory_resource, StaticBatchedGemmWorkQueue)
+                and step.label == "advance_static_tile"
+            )
+
+        @staticmethod
+        def _is_queue_advance_step(step) -> bool:
+            return StaticWorkIdTask._is_static_tile_advance(
+                step
+            ) or Task._is_queue_advance_step(step)
+
+        def _run_queue_advance(self, step, ctx):
+            if cutlass.const_expr(not self._is_static_tile_advance(step)):
+                return super()._run_queue_advance(step, ctx)
+            resource = step.memory_resource
+            self._step_comment(step, f"{resource.name}.{step.label}")
+            return resource._advance_static_tile_impl()
+
+
 def create_static_workid_task(cfg, work_queue, num_k_tiles, work_throttle=None):
     assert work_throttle is None
 
@@ -2644,8 +2680,7 @@ def create_static_workid_task(cfg, work_queue, num_k_tiles, work_throttle=None):
             wq.commit()
             wq.advance_static_tile()
 
-    return _make_task(
-        cfg,
+    return StaticWorkIdTask(
         src_resources=[work_queue],
         dst_resources=[work_queue],
         warp_idx=cfg.warp_layout.workid_warp_idx,

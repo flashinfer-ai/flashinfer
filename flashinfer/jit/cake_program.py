@@ -46,7 +46,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from . import env as jit_env
 from .core import (
@@ -141,7 +141,9 @@ class CakeProgram:
     three grid arguments, and ``tensors`` the subset passed as tensors.  The
     launch fields (``block``, ``cluster``, ``dynamic_smem_bytes``, ``use_pdl``,
     ``cooperative``) state the launch the binding performs; the grid is the
-    caller's, through the grid arguments.  The host module that owns the
+    caller's, through the grid arguments.  ``use_pdl`` is ``"runtime"`` when
+    each call decides: the binding then takes ``enable_pdl`` (0 or 1) among
+    its ``args``.  The host module that owns the
     operation assembles the positional call from ``args`` once, at
     preparation, and calls ``entry(target)`` with it; nothing here interprets
     an argument plan per call.
@@ -158,7 +160,7 @@ class CakeProgram:
     block: tuple[int, int, int]
     cluster: tuple[int, int, int]
     dynamic_smem_bytes: int
-    use_pdl: bool
+    use_pdl: bool | Literal["runtime"]
     cooperative: bool
     needs_device_linking: bool
 

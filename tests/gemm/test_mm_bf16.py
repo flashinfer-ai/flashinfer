@@ -5,6 +5,7 @@
 
 import functools
 import inspect
+import math
 import typing
 
 import pytest
@@ -15,7 +16,12 @@ from flashinfer import autotune, mm_bf16
 from flashinfer.autotuner import AutoTuner
 from flashinfer.gemm.gemm_base import CUDNN_AVAILABLE
 from flashinfer.gemm import is_cuda_tile_available
-from flashinfer.utils import get_compute_capability, is_sm100a_supported
+from flashinfer.utils import (
+    LibraryError,
+    get_compute_capability,
+    is_sm100a_supported,
+    is_sm120a_supported,
+)
 from tests.utils.test_helpers import pdl as pdl_helper
 from tests.utils.test_helpers.pdl import late_store
 
@@ -88,8 +94,12 @@ def test_mm_bf16(
             )
 
     if backend == "cute-dsl":
-        if not is_sm100a_supported(torch.device("cuda")):
-            pytest.skip("CuTeDSL low-M backend requires SM100/SM103 with CUDA 12.8+.")
+        device = torch.device("cuda")
+        if not (is_sm100a_supported(device) or is_sm120a_supported(device)):
+            pytest.skip(
+                "CuTeDSL low-M backend requires SM100/SM103/SM107 or SM120 with "
+                "CUDA 12.8+."
+            )
 
         from flashinfer.cute_dsl.utils import is_cute_dsl_available
 
@@ -130,6 +140,17 @@ def test_mm_bf16(
         reference = torch.mm(input, mat2.T)
 
     out = torch.empty([m, n], device="cuda", dtype=res_dtype)
+    if (
+        backend == "cute-dsl"
+        and is_sm120a_supported(torch.device("cuda"))
+        and k % 256
+        and k // 128 > 64
+    ):
+        # SM120 has no cluster Split-K, and this K is neither within the warp
+        # Split-K tile bound nor a direct K tiling.
+        with pytest.raises(ValueError, match="on SM120"):
+            mm_bf16(input, mat2.T, bias, pdl, out, res_dtype, backend)
+        return
     with autotune(auto_tuning):
         mm_bf16(input, mat2.T, bias, pdl, out, res_dtype, backend)
 
@@ -140,6 +161,50 @@ def test_mm_bf16(
             input.float(), mat2.float(), bias.float() if bias is not None else None
         ).to(res_dtype)
         torch.testing.assert_close(out, fp32_reference, rtol=2e-2, atol=5e-2)
+
+
+@pytest.mark.parametrize("backend", ["cudnn", "cublaslt", "auto"])
+@pytest.mark.parametrize("operand", ["out", "bias"])
+def test_mm_bf16_rejects_strided_out_and_bias(backend, operand):
+    if backend != "auto":
+        _skip_unless_supported(backend)
+    a = torch.empty((3, 512), device="cuda", dtype=torch.bfloat16)
+    b = torch.empty((256, 512), device=a.device, dtype=a.dtype).T
+    shape = (3, 512) if operand == "out" else (512,)
+    strided = torch.empty(shape, device=a.device, dtype=a.dtype)[..., ::2]
+
+    with pytest.raises(ValueError, match=f"requires contiguous {operand}"):
+        mm_bf16(a, b, backend=backend, **{operand: strided})
+
+
+@pytest.mark.parametrize("backend", ["cudnn", "cutlass", "cublaslt"])
+def test_mm_bf16_rejects_row_padded_out(backend):
+    _skip_unless_supported(backend)
+    a = torch.empty((3, 512), device="cuda", dtype=torch.bfloat16)
+    b = torch.empty((256, 512), device=a.device, dtype=a.dtype).T
+    # Each row starts at an aligned address, but the row stride exceeds n.
+    out = torch.empty((3, 264), device=a.device, dtype=a.dtype)[:, :256]
+    with pytest.raises(ValueError, match="requires contiguous out"):
+        mm_bf16(a, b, out=out, backend=backend)
+
+
+@pytest.mark.parametrize("backend", ["cudnn", "cublaslt", "auto"])
+@pytest.mark.parametrize("operand", ["a", "b", "out", "bias"])
+def test_mm_bf16_rejects_misaligned_addresses(backend, operand):
+    if backend != "auto":
+        _skip_unless_supported(backend)
+    shapes = {"a": (3, 512), "b": (256, 512), "out": (3, 256), "bias": (256,)}
+    tensors = {}
+    for name, shape in shapes.items():
+        offset = int(name == operand)
+        storage = torch.empty(
+            math.prod(shape) + offset, device="cuda", dtype=torch.bfloat16
+        )
+        tensors[name] = storage[offset:].view(shape)
+    tensors["b"] = tensors["b"].T
+
+    with pytest.raises(ValueError, match=f"requires 16-byte aligned {operand}"):
+        mm_bf16(backend=backend, **tensors)
 
 
 @pytest.mark.parametrize("backend", ["auto", "cudnn"])
@@ -527,8 +592,13 @@ def test_cublaslt_bf16_runner_zero_algos(monkeypatch):
 @pytest.mark.parametrize("pdl", [False, True])
 def test_mm_bf16_cute_dsl_direct_fallback(pdl: bool):
     """The no-autotune fallback uses direct in its measured crossover band."""
-    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107.")
+    if get_compute_capability(torch.device("cuda")) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
 
     from flashinfer.cute_dsl.utils import is_cute_dsl_available
 
@@ -547,8 +617,13 @@ def test_mm_bf16_cute_dsl_direct_fallback(pdl: bool):
 @pytest.mark.parametrize("enable_bias", [False, True])
 def test_mm_bf16_cute_dsl_one_stage_splitk(enable_bias: bool):
     """K=128 exercises the shallow one-stage tensor-core pipeline."""
-    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107.")
+    if get_compute_capability(torch.device("cuda")) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
 
     from flashinfer.cute_dsl.utils import is_cute_dsl_available
 
@@ -568,8 +643,13 @@ def test_mm_bf16_cute_dsl_one_stage_splitk(enable_bias: bool):
 
 
 def test_mm_bf16_cute_dsl_warp_splitk_pdl_waits_for_bias():
-    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107.")
+    if get_compute_capability(torch.device("cuda")) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
 
     from flashinfer.cute_dsl.utils import is_cute_dsl_available
 
@@ -611,11 +691,17 @@ def test_mm_bf16_cute_dsl_warp_splitk_pdl_waits_for_bias():
 
 @pytest.mark.parametrize("pdl", [False, True])
 def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
-    """backend="cute-dsl" serves M <= 32 only. Under "auto", a larger M still
-    lists its low-M runners (one large-M warm-up tunes the M <= 32 buckets)
-    and cuBLASLt only once, as its own backend."""
-    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)):
-        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107.")
+    """backend="cute-dsl" serves M <= 32 only, except on SM107, where a
+    persistent kernel serves larger M. Under "auto", a larger M still lists the
+    low-M runners (one large-M warm-up tunes the M <= 32 buckets), cuBLASLt
+    only once, as its own backend, and not the SM107 persistent runner."""
+    if get_compute_capability(torch.device("cuda")) not in (
+        (10, 0),
+        (10, 3),
+        (10, 7),
+        (12, 0),
+    ):
+        pytest.skip("CuTeDSL low-M backend requires SM100/SM103/SM107/SM120.")
 
     from flashinfer.cute_dsl.utils import is_cute_dsl_available
     from flashinfer.gemm import gemm_base
@@ -625,8 +711,18 @@ def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
 
     a = torch.randn(64, 1024, device="cuda", dtype=torch.bfloat16)
     b = torch.randn(2048, 1024, device="cuda", dtype=torch.bfloat16).T
-    with pytest.raises(ValueError, match="M <= 32"):
-        mm_bf16(a, b, pdl=pdl, backend="cute-dsl")
+    from flashinfer.cute_dsl.availability import is_rubin_cute_dsl_available
+
+    if get_compute_capability(a.device) == (10, 7) and is_rubin_cute_dsl_available():
+        if pdl:
+            with pytest.raises(ValueError, match="PDL"):
+                mm_bf16(a, b, pdl=pdl, backend="cute-dsl")
+        else:
+            out = mm_bf16(a, b, pdl=pdl, backend="cute-dsl")
+            torch.testing.assert_close(out, a @ b, rtol=2e-2, atol=5e-2)
+    else:
+        with pytest.raises((ValueError, LibraryError), match="SM107"):
+            mm_bf16(a, b, pdl=pdl, backend="cute-dsl")
 
     choose_one = AutoTuner.choose_one
     runner_lists = []
@@ -642,6 +738,7 @@ def test_mm_bf16_cute_dsl_low_m_only(monkeypatch, pdl):
     names = [type(runner).__name__ for runner in runners]
     assert sum("Cublaslt" in name for name in names) == 1, names
     assert any(isinstance(r, gemm_base._CuteDSLBf16Runner) for r in runners), names
+    assert "CuteDSLSm107PersistentBf16Runner" not in names, names
     torch.testing.assert_close(out, a @ b, rtol=2e-2, atol=5e-2)
 
 
@@ -699,8 +796,26 @@ def _skip_unless_runnable(backend: str) -> None:
 
         if not is_cute_dsl_available():
             pytest.skip("nvidia-cutlass-dsl is not available.")
-    if backend == "cute-dsl" and not is_sm100a_supported(torch.device("cuda")):
-        pytest.skip("CuTeDSL low-M backend requires SM100/SM103 with CUDA 12.8+.")
+    device = torch.device("cuda")
+    if backend == "cute-dsl" and not (
+        is_sm100a_supported(device) or is_sm120a_supported(device)
+    ):
+        pytest.skip(
+            "CuTeDSL low-M backend requires SM100/SM103/SM107 or SM120 with CUDA 12.8+."
+        )
+
+
+def test_mm_bf16_cute_dsl_sm120_rejects_unserved_shape():
+    """On SM120 a shape beyond the warp Split-K K bound and outside the direct
+    M x N region fails the requirement instead of reaching dispatch."""
+    _skip_unless_runnable("cute-dsl")
+    if not is_sm120a_supported(torch.device("cuda")):
+        pytest.skip("SM120 has its own cute-dsl shape check.")
+    # K = 32768 is 256 K tiles (warp Split-K takes at most 64); M * N > 4096.
+    a = torch.randn(32, 32768, device="cuda", dtype=torch.bfloat16)
+    b = torch.randn(256, 32768, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="on SM120"):
+        mm_bf16(a, b.T, backend="cute-dsl")
 
 
 def _record_pdl_launches(monkeypatch, backend: str) -> list:
@@ -820,6 +935,9 @@ def test_mm_bf16_auto_pdl(monkeypatch, winner, bias, pdl):
     for it. Whichever candidate wins, TGV, TinyGEMM and CuTeDSL launch with
     PDL, the others without it."""
     _skip_unless_runnable(winner)
+    # Full search lists every backend; the default auto list on SM100/SM103
+    # leaves out CUTLASS and TinyGEMM.
+    monkeypatch.setenv("FLASHINFER_AUTOTUNE_MAX_CANDIDATES", "0")
     launches = _record_pdl_launches(monkeypatch, winner)
     choose_one = AutoTuner.choose_one
     selections = []
@@ -845,6 +963,42 @@ def test_mm_bf16_auto_pdl(monkeypatch, winner, bias, pdl):
     if _EXPLICIT_PDL_TRUE[winner] == "pdl":
         assert launches == [bool(pdl)]
     torch.testing.assert_close(out, reference, rtol=2e-2, atol=5e-2)
+
+
+@pytest.mark.parametrize("full_search", [False, True])
+def test_mm_bf16_auto_candidates_sm100(monkeypatch, full_search):
+    """On SM100/SM103 auto tuning skips CUTLASS and TinyGEMM and profiles the
+    TGV auto shortlist; full search profiles every backend and TGV tactic."""
+    _skip_unless_runnable("tgv")
+    if get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3)):
+        pytest.skip("auto shortlist is SM100/SM103 only")
+    from flashinfer.gemm.kernels import tgv_gemm_cute_ext as tgv
+
+    monkeypatch.setenv(
+        "FLASHINFER_AUTOTUNE_MAX_CANDIDATES", "0" if full_search else "16"
+    )
+    monkeypatch.setattr(AutoTuner, "_instance", AutoTuner())
+    profiled = []
+
+    def fake_profile(self, runner, inputs, tactic, *args, **kwargs):
+        profiled.append((_runner_backend(runner), tactic))
+        return 1.0
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", fake_profile)
+    a, b, _, reference = _pdl_problem()
+    with autotune(True):
+        out = mm_bf16(a, b, backend="auto")
+    torch.testing.assert_close(out, reference, rtol=2e-2, atol=5e-2)
+
+    backends = {backend for backend, _ in profiled}
+    tgv_tactics = {t for backend, t in profiled if backend == "tgv" and t != -1}
+    dev = torch.device("cuda")
+    if full_search:
+        assert {"cutlass", "tinygemm"} <= backends, backends
+        assert tgv_tactics == set(tgv.get_tgv_cute_ext_valid_tactics(dev))
+    else:
+        assert not backends & {"cutlass", "tinygemm"}, backends
+        assert tgv_tactics == set(tgv.get_tgv_cute_ext_auto_tactics(dev))
 
 
 def test_mm_bf16_pdl_tunes_under_its_own_op(monkeypatch):
