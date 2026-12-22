@@ -1268,8 +1268,8 @@ def mm_bf16(
         backends (requires ``backend="auto"`` and bf16 output): a
         row of the output is bit-identical whatever the number of rows, the
         row's position in the batch or the configuration chosen, and the
-        result is deterministic. This mode requires
-        ``nvidia-cudnn-frontend >= 1.36``. cuDNN selects the execution plan, including
+        result is deterministic. This mode requires a cuDNN Frontend with
+        the ``BATCH_INVARIANT`` numerical note. cuDNN selects the execution plan, including
         inside ``flashinfer.autotune()``. ``b`` may be the row-major ``(k, n)``
         tensor or the transpose of a row-major ``(n, k)`` weight. A bf16
         ``bias`` of shape ``(n,)`` is added once, in fp32, to the fully reduced
@@ -7179,22 +7179,26 @@ def _batch_invariant_plan_error(cls, reason):
 
 
 def _require_cudnn_batch_invariant(cls):
-    """The gate of every batch-invariant call into cuDNN Frontend: the BATCH_INVARIANT numerical note, then
-    ``nvidia-cudnn-frontend >= 1.36``. Raises :class:`BatchInvariantUnsupportedError`."""
+    """The gate of a batch-invariant call into cuDNN Frontend: the BATCH_INVARIANT numerical note and, for a class of
+    :data:`~flashinfer.batch_invariant.support.CUDNN_FRONTEND_MIN_VERSION_CLASSES` (``mm_tf32``, ``bmm_fp8``,
+    ``gemm_fp8_nt_groupwise``), ``nvidia-cudnn-frontend >= 1.36``. Raises :class:`BatchInvariantUnsupportedError`."""
     from ..batch_invariant.support import (
+        CUDNN_FRONTEND_MIN_VERSION_CLASSES,
         CUDNN_FRONTEND_REQUIREMENT,
         require_cudnn_frontend,
     )
 
+    versioned = cls in CUDNN_FRONTEND_MIN_VERSION_CLASSES
     if not CUDNN_AVAILABLE or not hasattr(
         getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT"
     ):
         raise _batch_invariant_plan_error(
             cls,
-            "the installed cuDNN Frontend lacks the BATCH_INVARIANT numerical note "
-            f"({CUDNN_FRONTEND_REQUIREMENT} is required)",
+            "the installed cuDNN Frontend lacks the BATCH_INVARIANT numerical note"
+            + (f" ({CUDNN_FRONTEND_REQUIREMENT} is required)" if versioned else ""),
         )
-    require_cudnn_frontend(cls, cudnn)
+    if versioned:
+        require_cudnn_frontend(cls, cudnn)
 
 
 def _batch_invariant_device(device):

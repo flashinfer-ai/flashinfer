@@ -83,13 +83,36 @@ def test_receipt_names_the_cudnn_plan(op, cudnn_fe, monkeypatch):
         assert fp() != f
     monkeypatch.setattr(cudnn_fe, "__version__", "1.36.0+receipt-test")
     assert fp() != f
-    # a release below 1.36 gives no receipt: the operators refuse it too
+
+
+#: the ops whose operators need nvidia-cudnn-frontend >= 1.36; the other cuDNN GEMMs need only the BATCH_INVARIANT note
+NEEDS_FE_1_36 = ("mm_tf32", "bmm_fp8", "gemm_fp8_nt_groupwise")
+
+
+@pytest.mark.parametrize("op", [*CASES, "gemm_fp8_nt_groupwise"])
+def test_receipt_requires_what_the_operator_requires(op, cudnn_fe, monkeypatch):
+    from flashinfer.batch_invariant.support import CUDNN_FRONTEND_MIN_VERSION_CLASSES
+
+    if op in CASES:
+        dims = {"N": 4096, "K": 4096, **CASES[op][0]}
+    else:
+        dims = {"K": 7168, "out_dtype": BF16}
+    versioned = op in NEEDS_FE_1_36
+    assert (bi.class_name(op) in CUDNN_FRONTEND_MIN_VERSION_CLASSES) == versioned
+    f = bi.fingerprint(op, **dims, arch="sm_100")
+    # a 1.35 release that carries the note: a receipt (of its own version) unless the operator needs 1.36
     monkeypatch.setattr(cudnn_fe, "__version__", "1.35.1")
-    with pytest.raises(bi.BatchInvariantUnsupportedError, match="1.36"):
-        fp()
+    if versioned:
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match=r">= 1\.36"):
+            bi.fingerprint(op, **dims, arch="sm_100")
+    else:
+        assert bi.fingerprint(op, **dims, arch="sm_100") not in ("", f)
     monkeypatch.setitem(sys.modules, "cudnn", None)  # no cuDNN Frontend installed
-    with pytest.raises(bi.BatchInvariantUnsupportedError, match="1.36"):
-        fp()
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError,
+        match=r">= 1\.36" if versioned else r">= 1\.34",
+    ):
+        bi.fingerprint(op, **dims, arch="sm_100")
 
 
 def test_formats_and_bias_are_dimensions(cudnn_fe):

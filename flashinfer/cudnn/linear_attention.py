@@ -165,19 +165,13 @@ def _linear_attention_auto_available() -> bool:
         return False
 
 
-def _check_cudnn_frontend(feature: str, batch_invariant: bool = False) -> None:
-    """Require the optional cuDNN runtime for explicit calls, and
-    ``nvidia-cudnn-frontend >= 1.36`` for ``batch_invariant=True`` (raises
-    :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`)."""
+def _check_cudnn_frontend(feature: str) -> None:
+    """Require the optional cuDNN runtime for explicit calls."""
     if not CUDNN_AVAILABLE:
         raise RuntimeError(
             f"cuDNN {feature} requires the cudnn Python frontend. Install with: "
             "pip install -U 'nvidia-cudnn-frontend[cutedsl]'"
         )
-    if batch_invariant:
-        from ..batch_invariant.support import require_cudnn_frontend
-
-        require_cudnn_frontend(f"cudnn_{feature}", cudnn)
 
 
 def _create_cudnn_handle(stream: torch.cuda.Stream):
@@ -724,9 +718,7 @@ def cudnn_chunk_gated_delta_rule(
         Disable the split-K partition so the reduction order, and hence the
         result, does not depend on how sequences are batched. Costs the
         parallelism split-K exists to create on few long sequences and saves
-        its fixed scheduling cost on many short ones. Requires
-        ``nvidia-cudnn-frontend >= 1.36``; an older frontend raises
-        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`.
+        its fixed scheduling cost on many short ones.
     state_indices : torch.Tensor, optional
         Contiguous int32 ``[num_seqs]`` pool slots on q's device, requiring
         cuDNN frontend 1.31+. Both states are pools ``[N_pool, H, V, K]``
@@ -751,7 +743,7 @@ def cudnn_chunk_gated_delta_rule(
     torch.Tensor or Tuple[torch.Tensor, torch.Tensor]
         ``output``, or ``(output, final_state)`` when ``output_final_state``.
     """
-    _check_cudnn_frontend("chunk_gated_delta_rule", batch_invariant)
+    _check_cudnn_frontend("chunk_gated_delta_rule")
     if cu_seqlens is None:
         raise ValueError("cudnn_chunk_gated_delta_rule: cu_seqlens is required")
 
@@ -937,7 +929,7 @@ def cudnn_chunk_gated_delta_product(
     torch.Tensor or Tuple[torch.Tensor, torch.Tensor]
         ``output``, or ``(output, final_state)`` when ``output_final_state``.
     """
-    _check_cudnn_frontend("chunk_gated_delta_product", batch_invariant)
+    _check_cudnn_frontend("chunk_gated_delta_product")
     if cu_seqlens is None:
         raise ValueError("cudnn_chunk_gated_delta_product: cu_seqlens is required")
 
@@ -1100,7 +1092,7 @@ def cudnn_chunk_gated_delta_rule2(
     torch.Tensor or Tuple[torch.Tensor, torch.Tensor]
         ``output``, or ``(output, final_state)`` when ``output_final_state``.
     """
-    _check_cudnn_frontend("chunk_gated_delta_rule2", batch_invariant)
+    _check_cudnn_frontend("chunk_gated_delta_rule2")
     if cu_seqlens is None:
         raise ValueError("cudnn_chunk_gated_delta_rule2: cu_seqlens is required")
 
@@ -1285,7 +1277,7 @@ def cudnn_recurrent_kda(
         ``(output, final_state)``, with ``final_state`` ``None`` when
         ``output_final_state=False``.
     """
-    _check_cudnn_frontend("recurrent_kda", batch_invariant)
+    _check_cudnn_frontend("recurrent_kda")
     if cu_seqlens is None:
         raise ValueError("cudnn_recurrent_kda: cu_seqlens is required")
     if use_gate_in_kernel and (A_log is None or dt_bias is None):

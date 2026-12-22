@@ -17,9 +17,7 @@ or dtypes. General workflow rules are in [AGENTS.md](../../AGENTS.md).
 ## cuDNN linear attention
 
 Use `nvidia-cudnn-frontend>=1.34.0`; automatic selection also requires CuTe DSL
-4.7+. `batch_invariant=True` requires `nvidia-cudnn-frontend>=1.36.0` and raises
-`BatchInvariantUnsupportedError` with an older release, as the batch-invariant
-GEMMs do. KDA/GDN normalization adds `1e-6`, without an epsilon argument. KDA's
+4.7+. KDA/GDN normalization adds `1e-6`, without an epsilon argument. KDA's
 SM100/SM103 policies live in `flashinfer/kda.py`; GDN's SM100 policy lives in
 `flashinfer/gdn_prefill.py`. See [KDA shape regions](../api/kda.rst).
 

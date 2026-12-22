@@ -89,9 +89,11 @@ MM_TF32_OUT_DTYPES = (torch.float32, torch.bfloat16)
 
 
 def _require_cudnn(cls: str) -> None:
-    """The first check of every entry here (each runs a cuDNN batch-invariant plan): the installed cuDNN Frontend has
-    the BATCH_INVARIANT numerical note and is ``nvidia-cudnn-frontend >= 1.36``, or the call raises
-    :class:`BatchInvariantUnsupportedError`, a call with no rows included."""
+    """The first check of the entries whose class needs ``nvidia-cudnn-frontend >= 1.36``
+    (:data:`~flashinfer.batch_invariant.support.CUDNN_FRONTEND_MIN_VERSION_CLASSES`: ``mm_tf32``, ``mm_fp8`` /
+    ``bmm_fp8``, ``gemm_fp8_nt_groupwise``): the installed cuDNN Frontend has the BATCH_INVARIANT numerical note and that
+    release, or the call raises :class:`BatchInvariantUnsupportedError`, a call with no rows included. The other entries
+    reach the note check in their cuDNN graph runner (``cudnn_gemm``)."""
     from ..gemm_base import _require_cudnn_batch_invariant
 
     _require_cudnn_batch_invariant(cls)
@@ -461,7 +463,6 @@ def mm_bf16_batch_invariant(
     workspace: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run BF16 A @ B with optional BF16 bias using the cuDNN batch-invariant plan."""
-    _require_cudnn(CLASS)
     from .cudnn_gemm import bf16_gemm
 
     return bf16_gemm(a, b, out, bias, config, chunks, workspace)
@@ -921,7 +922,6 @@ def mm_mxfp8_batch_invariant(
     in_fmt: Optional[str] = None,
 ) -> torch.Tensor:
     """Run MXFP8 A @ B with swizzled UE8M0 scales."""
-    _require_cudnn(CLASS_MXFP8)
     out_fresh = out is None
     caller_a = a
     a, b, sfa, sfb, _, out, M, N, K, oversized_scales = _prepare_block_scaled_gemm(
@@ -1150,7 +1150,6 @@ def mm_fp4_batch_invariant(
     in_fmt: Optional[str] = None,
 ) -> torch.Tensor:
     """Run NVFP4 or MXFP4 A @ B with swizzled block scales and optional FP32 alpha."""
-    _require_cudnn(CLASS_FP4)
     if block_size != (16 if use_nvfp4 else 32):
         raise unsupported(
             CLASS_FP4,
@@ -1311,7 +1310,6 @@ def mm_mxfp8_mxfp4_batch_invariant(
 
     The packed weight requires 32-byte base alignment on SM100/SM103 and 16-byte alignment on SM107.
     """
-    _require_cudnn(CLASS_MXW48)
     out_fresh = out is None
     caller_a = a
     a, b, sfa, sfb, alpha, out, M, N, K, oversized_scales = _prepare_block_scaled_gemm(

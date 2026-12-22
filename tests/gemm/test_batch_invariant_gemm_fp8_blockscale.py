@@ -40,7 +40,7 @@ from flashinfer.gemm.batch_invariant.spec import BLOCK_K, SCALE_BLOCK_N
 
 E4, E5 = torch.float8_e4m3fn, torch.float8_e5m2
 FMT = "e4m3_bs"
-needs_device = pytest.mark.usefixtures("cudnn_batch_invariant_device")
+needs_device = pytest.mark.usefixtures("cudnn_batch_invariant_fe136_device")
 
 #: The DeepSeek-V3 dense weight shapes (N, K) and the row counts the dispatcher is checked at.
 DS_PAIRS = (

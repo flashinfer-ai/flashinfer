@@ -1,7 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""cuDNN graphs for batch-invariant GEMMs. The public entries (``api.py``) check the installed cuDNN Frontend
-(``gemm_base._require_cudnn_batch_invariant``) before they reach this module."""
+"""cuDNN graphs for batch-invariant GEMMs."""
 
 import threading
 from collections import OrderedDict
@@ -80,6 +79,7 @@ def bf16_gemm(a, b, out, bias, config, chunks, workspace):
         out = torch.empty((a_shape[0], b_shape[1]), dtype=torch.bfloat16, device=device)
     if config is not None or chunks is not None:
         _check_plan_options(CLASS, config, chunks, b_shape[1], b_shape[0], "bf16")
+    gemm_base._require_cudnn_batch_invariant(CLASS)
     with gemm_base._batch_invariant_device(device):
         try:
             graph = gemm_base.build_cudnn_gemm_bf16_graph(
@@ -120,7 +120,8 @@ def bf16_gemm(a, b, out, bias, config, chunks, workspace):
 
 def tf32_gemm(a, b, out, out_fresh, caller_a, workspace):
     """Execute the fp32-weight (TF32) class on the entry's validated tensors: ``a`` (M, K) row-major, ``b`` (K, N)
-    K-major, ``out`` (M, N) row-major."""
+    K-major, ``out`` (M, N) row-major. The entry has already checked the installed cuDNN Frontend
+    (``api._require_cudnn``)."""
     m, k = a.shape
     if a.stride(0) < k:
         # Expanded or overlapping rows: the same values with a complete row pitch.
@@ -284,6 +285,8 @@ def quantized_gemm(
 ):
     """Execute the FE graph using the public entry's validated tensors. ``groupwise`` selects the e4m3 class with
     FP32 1 x 128 / 128 x 128 block scales (``sa`` (M, K / 128), ``sb`` (K / 128, ceil(N / 128)))."""
+    gemm_base._require_cudnn_batch_invariant(cls)
+
     if a.stride(-2) < a.size(-1):
         # Expanded or overlapping A rows have the same scalar values when
         # materialized. Give the GEMM a complete row pitch for the TMA load.

@@ -64,29 +64,6 @@ requires_cudnn_linear_attention = pytest.mark.skipif(
 )
 
 
-def _batch_invariant_unavailable_reason() -> Optional[str]:
-    """Why ``batch_invariant=True`` cannot reach cuDNN here: every batch-invariant
-    call requires ``nvidia-cudnn-frontend >= 1.36``."""
-    if _UNAVAILABLE_REASON is not None:
-        return _UNAVAILABLE_REASON
-    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
-    from flashinfer.batch_invariant.support import require_cudnn_frontend
-
-    try:
-        require_cudnn_frontend("cudnn linear attention", cudnn)
-    except BatchInvariantUnsupportedError:
-        return f"batch_invariant=True needs nvidia-cudnn-frontend >= 1.36, found {cudnn.__version__}"
-    return None
-
-
-_BATCH_INVARIANT_UNAVAILABLE_REASON = _batch_invariant_unavailable_reason()
-
-requires_cudnn_batch_invariant = pytest.mark.skipif(
-    _BATCH_INVARIANT_UNAVAILABLE_REASON is not None,
-    reason=f"cuDNN batch_invariant=True unavailable: {_BATCH_INVARIANT_UNAVAILABLE_REASON}",
-)
-
-
 def reference_kernel_or_skip(fn, *args, **kwargs):
     """Run a FlashInfer kernel used as an oracle, skipping if it cannot serve.
 

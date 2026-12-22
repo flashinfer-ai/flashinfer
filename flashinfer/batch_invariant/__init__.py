@@ -54,12 +54,19 @@ def _cudnn_gemm_receipt(
     ``gemm-cudnn-<tag>-sm<cc>-<digest>``. The digest covers the class, its numerical note and engine, the architecture,
     the formats, the weight shape, the cuDNN-FE version and the CuTe DSL version it compiles with; M and the plan cuDNN
     picks do not enter it (they do not change the bits), nor does N where ``N`` is None (a class without a split
-    variant, whose bits never depend on it). The rule of the cuDNN attention class's receipt. Requires
-    ``nvidia-cudnn-frontend >= 1.36``, as the operators do."""
+    variant, whose bits never depend on it). The rule of the cuDNN attention class's receipt. Requires the
+    BATCH_INVARIANT note and, for a class of :data:`.support.CUDNN_FRONTEND_MIN_VERSION_CLASSES` (``mm_tf32``,
+    ``bmm_fp8``, ``gemm_fp8_nt_groupwise``), ``nvidia-cudnn-frontend >= 1.36``, as the operators do."""
     import hashlib
 
-    from .support import CUDNN_FRONTEND_REQUIREMENT, require_cudnn_frontend, unsupported
+    from .support import (
+        CUDNN_FRONTEND_MIN_VERSION_CLASSES,
+        CUDNN_FRONTEND_REQUIREMENT,
+        require_cudnn_frontend,
+        unsupported,
+    )
 
+    versioned = cls in CUDNN_FRONTEND_MIN_VERSION_CLASSES
     try:
         import cudnn
     except ImportError:
@@ -68,9 +75,12 @@ def _cudnn_gemm_receipt(
         raise unsupported(
             cls,
             "a missing cuDNN-FE (or one without the BATCH_INVARIANT note)",
-            CUDNN_FRONTEND_REQUIREMENT,
+            CUDNN_FRONTEND_REQUIREMENT
+            if versioned
+            else "nvidia-cudnn-frontend >= 1.34",
         )
-    require_cudnn_frontend(cls, cudnn)
+    if versioned:
+        require_cudnn_frontend(cls, cudnn)
     family = _cudnn_family(arch, op)
     ident = "|".join(
         (
@@ -1316,8 +1326,8 @@ def fingerprint(op: str, **dims) -> str:
     ``N, K``, the class and formats, the architecture, and the cuDNN Frontend and CuTe DSL versions. The batch size,
     row count, scale values and selected execution plan do not enter the digest. The optional ``arch`` defaults to
     the current CUDA device. Pass an architecture name (``"sm_100"``, ``"sm_103"`` or ``"sm_107"``; ``"sm_90"`` for
-    ``bmm_fp8``), a compute capability or a ``torch.device`` to select it explicitly. A receipt requires
-    ``nvidia-cudnn-frontend >= 1.36``, as the operators do.
+    ``bmm_fp8``), a compute capability or a ``torch.device`` to select it explicitly. The receipts of ``mm_tf32``,
+    ``bmm_fp8`` and ``gemm_fp8_nt_groupwise`` require ``nvidia-cudnn-frontend >= 1.36``, as those operators do.
 
     * ``mm_bf16`` accepts ``bias=True`` for the biased epilogue.
     * ``mm_tf32`` (the fp32-weight class ``gemm.tf32``) accepts ``out_dtype`` (fp32, the default, or bf16); the

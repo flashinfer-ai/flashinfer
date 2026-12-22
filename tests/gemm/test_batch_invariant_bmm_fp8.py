@@ -31,7 +31,7 @@ from flashinfer.gemm.batch_invariant.schedule import (
 from flashinfer.utils import get_compute_capability
 
 E4, E5 = torch.float8_e4m3fn, torch.float8_e5m2
-needs_device = pytest.mark.usefixtures("cudnn_batch_invariant_device")
+needs_device = pytest.mark.usefixtures("cudnn_batch_invariant_fe136_device")
 # SM90 runs the class too (a K-major weight only): the tests that use that layout run there as well
 needs_fp8_device = pytest.mark.usefixtures("cudnn_batch_invariant_fp8_device")
 

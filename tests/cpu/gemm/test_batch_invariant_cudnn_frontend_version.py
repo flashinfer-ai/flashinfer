@@ -1,8 +1,9 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The cuDNN Frontend version gate of the batch-invariant calls into cuDNN, without a device: each one needs
-``nvidia-cudnn-frontend >= 1.36`` and raises :class:`BatchInvariantUnsupportedError` below it, even when the older release
-carries the BATCH_INVARIANT note, and before it reads its inputs."""
+"""The cuDNN Frontend version gate of the batch-invariant GEMMs, without a device. The classes of ``mm_tf32``,
+``bmm_fp8`` (and its 2-D entry) and ``gemm_fp8_nt_groupwise`` need ``nvidia-cudnn-frontend >= 1.36``: below it they raise
+:class:`BatchInvariantUnsupportedError` before reading their inputs, even when the older release carries the
+BATCH_INVARIANT note. The other cuDNN classes need only the note, so a 1.35 release reaches their input checks."""
 
 import types
 
@@ -40,7 +41,7 @@ def _frontend(version):
     ],
 )
 def test_releases_from_1_36_pass(version):
-    require_cudnn_frontend("gemm.bf16", _frontend(version))
+    require_cudnn_frontend("gemm.tf32", _frontend(version))
 
 
 @pytest.mark.parametrize(
@@ -48,12 +49,12 @@ def test_releases_from_1_36_pass(version):
 )
 def test_older_or_unknown_releases_raise(version):
     with pytest.raises(BatchInvariantUnsupportedError, match=REQUIREMENT):
-        require_cudnn_frontend("gemm.bf16", _frontend(version))
+        require_cudnn_frontend("gemm.tf32", _frontend(version))
 
 
 def test_a_missing_frontend_raises():
     with pytest.raises(BatchInvariantUnsupportedError, match=REQUIREMENT):
-        require_cudnn_frontend("gemm.bf16", None)
+        require_cudnn_frontend("gemm.tf32", None)
 
 
 def _zeros(*shape, dtype=torch.float32):
@@ -61,10 +62,7 @@ def _zeros(*shape, dtype=torch.float32):
 
 
 #: class -> a call of its API entry on CPU inputs: the gate must refuse it before any input check
-ENTRIES = {
-    "gemm.bf16": lambda api: api.mm_bf16_batch_invariant(
-        _zeros(4, 64, dtype=torch.bfloat16), _zeros(64, 64, dtype=torch.bfloat16)
-    ),
+NEEDS_1_36 = {
     "gemm.tf32": lambda api: api.mm_tf32_batch_invariant(_zeros(4, 64), _zeros(64, 64)),
     "gemm.fp8 (mm)": lambda api: api.mm_fp8_batch_invariant(
         _zeros(4, 64, dtype=E4), _zeros(64, 64, dtype=E4), _zeros(1), _zeros(1)
@@ -81,6 +79,27 @@ ENTRIES = {
         _zeros(64, 128, dtype=E4),
         _zeros(4, 1),
         _zeros(1, 1),
+    ),
+}
+
+
+def _public_mm_mxfp8_mxfp4(api):
+    import flashinfer
+
+    # both values of batch_invariant run this class; the default call must not need 1.36
+    return flashinfer.mm_mxfp8_mxfp4(
+        _zeros(4, 64, dtype=E4),
+        _zeros(32, 64, dtype=torch.uint8),
+        _zeros(512, dtype=torch.uint8),
+        _zeros(512, dtype=torch.uint8),
+    )
+
+
+#: class -> a call of its API entry on CPU inputs: a 1.35 release with the note passes the gate, so the call reaches its
+#: device check
+NEEDS_THE_NOTE = {
+    "gemm.bf16": lambda api: api.mm_bf16_batch_invariant(
+        _zeros(4, 64, dtype=torch.bfloat16), _zeros(64, 64, dtype=torch.bfloat16)
     ),
     "gemm.mxfp8": lambda api: api.mm_mxfp8_batch_invariant(
         _zeros(4, 64, dtype=E4),
@@ -100,6 +119,7 @@ ENTRIES = {
         _zeros(512, dtype=torch.uint8),
         _zeros(512, dtype=torch.uint8),
     ),
+    "gemm.mxfp4w8a (public, flag omitted)": _public_mm_mxfp8_mxfp4,
 }
 
 
@@ -113,12 +133,20 @@ def frontend_1_35(monkeypatch):
     return gemm_base
 
 
-@pytest.mark.parametrize("entry", ENTRIES)
-def test_gemm_entries_refuse_an_older_frontend(entry, frontend_1_35):
+@pytest.mark.parametrize("entry", NEEDS_1_36)
+def test_entries_needing_1_36_refuse_an_older_frontend(entry, frontend_1_35):
     from flashinfer.gemm.batch_invariant import api
 
     with pytest.raises(BatchInvariantUnsupportedError, match=REQUIREMENT):
-        ENTRIES[entry](api)
+        NEEDS_1_36[entry](api)
+
+
+@pytest.mark.parametrize("entry", NEEDS_THE_NOTE)
+def test_other_entries_take_an_older_frontend_with_the_note(entry, frontend_1_35):
+    from flashinfer.gemm.batch_invariant import api
+
+    with pytest.raises(BatchInvariantUnsupportedError, match="device cpu"):
+        NEEDS_THE_NOTE[entry](api)
 
 
 def test_public_mm_tf32_refuses_an_older_frontend(frontend_1_35):
@@ -127,17 +155,3 @@ def test_public_mm_tf32_refuses_an_older_frontend(frontend_1_35):
     a, b = _zeros(4, 64), _zeros(64, 64)
     with pytest.raises(BatchInvariantUnsupportedError, match=REQUIREMENT):
         flashinfer.mm_tf32(a, b, backend="auto", batch_invariant=True)
-
-
-def test_linear_attention_needs_1_36_only_when_batch_invariant(monkeypatch):
-    from flashinfer.cudnn import linear_attention as la
-    from flashinfer.cudnn import cudnn_chunk_gated_delta_rule
-
-    monkeypatch.setattr(la, "CUDNN_AVAILABLE", True)
-    monkeypatch.setattr(la, "cudnn", _frontend("1.35.1"), raising=False)
-    q = k = v = _zeros(1, 16, 1, 128, dtype=torch.bfloat16)
-    with pytest.raises(BatchInvariantUnsupportedError, match=REQUIREMENT):
-        cudnn_chunk_gated_delta_rule(q, k, v, batch_invariant=True)
-    # the regular mode keeps its own floor: the call goes on to its input checks
-    with pytest.raises(ValueError, match="cu_seqlens"):
-        cudnn_chunk_gated_delta_rule(q, k, v)

@@ -23,7 +23,7 @@ from flashinfer.gemm import gemm_base
 from flashinfer.gemm.batch_invariant.api import mm_tf32_batch_invariant
 from flashinfer.utils import get_compute_capability
 
-needs_device = pytest.mark.usefixtures("cudnn_batch_invariant_device")
+needs_device = pytest.mark.usefixtures("cudnn_batch_invariant_fe136_device")
 
 
 def bits(t: torch.Tensor) -> torch.Tensor:

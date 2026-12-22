@@ -27,8 +27,8 @@ fingerprint is a cuDNN receipt of the form `gemm-cudnn-<tag>-sm<cc>-<digest>`. T
 cuDNN Frontend version and CuTe DSL version. It excludes the row count and the particular plan cuDNN selects.
 The optional `arch` defaults to the current CUDA device. Pass it explicitly when querying without a GPU.
 `bmm_fp8` also takes `arch="sm_90"`: its SM90 bits are not the SM100 family's.
-These operators and their receipts require `nvidia-cudnn-frontend >= 1.36`; with an older release, or none, they raise
-`BatchInvariantUnsupportedError`.
+`mm_tf32`, `bmm_fp8` and `gemm_fp8_nt_groupwise` and their receipts require `nvidia-cudnn-frontend >= 1.36`; with an
+older release, or none, they raise `BatchInvariantUnsupportedError`.
 
 Bitwise equality is the acceptance criterion of every test of the mode (`tests/gemm/test_batch_invariant_mm_bf16.py`, `tests/gemm/test_batch_invariant_mm_tf32.py`, `tests/gemm/test_batch_invariant_bmm_fp8.py`, `tests/gemm/test_batch_invariant_gemm_fp8_blockscale.py`, `tests/gemm/test_batch_invariant_mm_mxfp8.py`, `tests/gemm/test_batch_invariant_mm_fp4.py`,
 `tests/gemm/test_batch_invariant_mm_mxfp8_mxfp4.py`, `tests/moe/test_unified_moe_batch_invariant_bf16.py`,
@@ -144,8 +144,9 @@ per-tensor scales needs another wrapper (`tests/attention/test_batch_invariant_a
 ## The dispatcher and the launch grid
 
 For `mm_bf16`, `mm_tf32`, `bmm_fp8`, `gemm_fp8_nt_groupwise`, `mm_mxfp8`, `mm_fp4` and `mm_mxfp8_mxfp4`, FlashInfer
-requests the `BATCH_INVARIANT` numerical note from cuDNN Frontend (1.36.0 or newer; an older release raises
-`BatchInvariantUnsupportedError` before any input is read) when `batch_invariant=True`.
+requests the `BATCH_INVARIANT` numerical note from cuDNN Frontend (1.34.0 or newer) when `batch_invariant=True`.
+`mm_tf32`, `bmm_fp8` and `gemm_fp8_nt_groupwise` need 1.36.0 or newer; with an older release they raise
+`BatchInvariantUnsupportedError` before any input is read.
 cuDNN owns plan selection for both rollout and training forward. The required
 Frontend build must support the requested operand and scale formats on the input device.
 Its CuTe DSL implementation requires `nvidia-cutlass-dsl>=4.8.0`.

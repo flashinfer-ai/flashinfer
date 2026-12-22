@@ -51,7 +51,6 @@ from tests.gdn.test_helpers.cudnn_linear_attention import (
     packed_offsets,
     reference_kernel_or_skip,
     rel_err,
-    requires_cudnn_batch_invariant,
     requires_cudnn_linear_attention,
     serial_delta_rule,
     widened_view,
@@ -407,7 +406,6 @@ def test_cudnn_backend_keys_the_graph_cache_on_qk_l2norm():
         assert_rel_close(f"use_qk_l2norm={l2norm}", out, ref_out, SERIAL_TOLERANCE)
 
 
-@requires_cudnn_batch_invariant
 def test_cudnn_backend_serves_both_batch_invariant_settings():
     """Both split-K settings build and serve the same call correctly.
 
@@ -433,7 +431,6 @@ def test_cudnn_backend_serves_both_batch_invariant_settings():
         )
 
 
-@requires_cudnn_batch_invariant
 def test_cudnn_backend_batch_invariant_is_independent_of_packing():
     """What ``batch_invariant`` buys: a row's result does not depend on its pack.
 
