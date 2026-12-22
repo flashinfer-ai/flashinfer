@@ -251,9 +251,13 @@ class _FakeDist:
         self._all_info = all_info
         self.created: list[tuple[int, ...]] = []  # sub-groups created, in order
         self.barriers: list[Any] = []  # groups barriered on, in order
+        self.local_sync_calls: list[tuple[tuple[int, ...], bool]] = []
 
     def get_rank(self, group: Any = None) -> int:
         return self._rank if group is None else group.ranks.index(self._rank)
+
+    def get_global_rank(self, group: Any, group_rank: int) -> int:
+        return group_rank if group is None else group.ranks[group_rank]
 
     def get_world_size(self, group: Any = None) -> int:
         return self._world if group is None else len(group.ranks)
@@ -263,9 +267,10 @@ class _FakeDist:
     ) -> None:
         # Simulate the collective: every rank observes all ranks' contributions,
         # and its own slot must match what it put in.
+        ranks = range(self._world) if group is None else group.ranks
         assert data == self._all_info[self._rank]
-        for i, info in enumerate(self._all_info):
-            out_list[i] = info
+        for i, r in enumerate(ranks):
+            out_list[i] = self._all_info[r]
 
     def new_subgroups_by_enumeration(
         self, ranks_per_subgroup_list: list[list[int]]
@@ -278,12 +283,14 @@ class _FakeDist:
     def barrier(self, group: Any = None) -> None:
         self.barriers.append(group)
 
-    def new_group(self, ranks: list[int]) -> Any:
-        # Unused by the fixed Split, but recorded so a regression to the buggy
-        # "create only my own color" implementation is caught by the same
-        # created-sequence assertion below.
+    def new_group(
+        self, ranks: list[int], use_local_synchronization: bool = False
+    ) -> Any:
+        # Record both the ranks and sync mode so strict-subgroup Split() calls
+        # are verified to stay local and avoid colliding with non-members.
         g = _FakeGroup(tuple(ranks))
         self.created.append(g.ranks)
+        self.local_sync_calls.append((g.ranks, use_local_synchronization))
         return g
 
 
@@ -326,6 +333,49 @@ def test_torch_dist_backend_split_creates_every_subgroup_on_every_rank(
         # rank can race ahead and tear down while a peer is still inside the
         # sub-group rendezvous (gloo then fails connectFullMesh -- see #4193).
         assert fake.barriers == [None], f"rank {rank}: {fake.barriers}"
+
+
+def test_torch_dist_backend_split_on_strict_subgroup_uses_global_ranks_and_local_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # World size 8, only global ranks {4, 5, 6, 7} belong to the parent subgroup.
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    subgroup_ranks = (4, 5, 6, 7)
+    parent = _FakeGroup(subgroup_ranks)
+    all_info = [(r % 2, r, r) for r in range(8)]
+    expected_by_color = {0: (4, 6), 1: (5, 7)}
+
+    for rank in subgroup_ranks:
+        fake = _FakeDist(rank, 8, all_info)
+        b = object.__new__(TorchDistBackend)
+        b._group = parent  # pyright: ignore[reportPrivateUsage]
+        b._dist = fake  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+        sub = b.Split(rank % 2, rank)
+        expected = expected_by_color[rank % 2]
+        assert fake.created == [expected], f"rank {rank}: {fake.created}"
+        assert fake.local_sync_calls == [(expected, True)]
+        assert sub._group.ranks == expected  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+        assert fake.barriers == [parent], f"rank {rank}: {fake.barriers}"
+
+
+def test_torch_dist_backend_split_on_full_world_group_uses_enumeration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    parent = _FakeGroup((0, 1, 2, 3))
+    all_info = [(r % 2, r, r) for r in range(4)]
+    expected = [(0, 2), (1, 3)]
+
+    for rank in range(4):
+        fake = _FakeDist(rank, 4, all_info)
+        b = object.__new__(TorchDistBackend)
+        b._group = parent  # pyright: ignore[reportPrivateUsage]
+        b._dist = fake  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+        sub = b.Split(rank % 2, rank)
+        assert fake.created == expected
+        assert fake.local_sync_calls == []
+        assert sub._group.ranks == expected[rank % 2]  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
+        assert fake.barriers == [parent]
 
 
 def test_split_partition_covers_all_colors_ordered_by_key() -> None:

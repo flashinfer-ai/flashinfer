@@ -172,13 +172,31 @@ class TorchDistBackend:
         Returns:
             New TorchDistBackend with the split process group
         """
-        # Gather (color, key, global_rank) from every rank, then create the full
-        # color partition on *every* rank (see _split_partition) and let
-        # new_subgroups_by_enumeration hand back the sub-group this rank is in.
-        all_info = self.allgather((color, key, self.Get_rank()))
-        cur_group, _ = self._dist.new_subgroups_by_enumeration(
-            _split_partition(all_info)
-        )  # pyright: ignore
+        # Gather (color, key, global_rank) from every rank. For a subgroup,
+        # Get_rank() is group-local while torch.distributed group constructors
+        # take global ranks.
+        global_rank = (
+            self._dist.get_global_rank(self._group, self.Get_rank())
+            if self._group is not None
+            else self.Get_rank()
+        )
+        all_info = self.allgather((color, key, global_rank))
+        partition = _split_partition(all_info)
+        if self._group is None or self.Get_size() == self._dist.get_world_size():
+            # All WORLD ranks enter Split(), so create the full color partition
+            # on every rank (see _split_partition) and let
+            # new_subgroups_by_enumeration return this rank's sub-group.
+            cur_group, _ = self._dist.new_subgroups_by_enumeration(
+                partition
+            )  # pyright: ignore
+        else:
+            # Strict subgroup: non-members do not enter Split(), so
+            # new_subgroups_by_enumeration() (global new_group()) would hang
+            # waiting for WORLD. Create only this rank's color with local sync.
+            my_ranks = next(r for r in partition if global_rank in r)
+            cur_group = self._dist.new_group(
+                my_ranks, use_local_synchronization=True
+            )  # pyright: ignore
         # new_group() does not synchronize the ranks by default (torch only runs
         # its post-init store barrier when TORCH_DIST_INIT_BARRIER=1), so a rank
         # can return from a sub-group rendezvous while a peer is still inside it.
