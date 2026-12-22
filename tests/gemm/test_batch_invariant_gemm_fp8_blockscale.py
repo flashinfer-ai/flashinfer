@@ -719,6 +719,17 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
                 backend="auto",
                 batch_invariant=True,
             )
+    # A lazy negative view's storage holds the opposite sign: refused after a warm call of the layout too, on the
+    # public path and the class entry. ``x.conj().imag`` is one: here sa's values with the negative bit set.
+    out = ours(a, w, sa, sb)
+    sa_conj_imag = torch.complex(torch.zeros_like(sa), -sa).conj().imag
+    for name, run in (
+        ("A's scales", lambda: api(a, w, sa_conj_imag, sb)),
+        ("B's scales", lambda: ours(a, w, sa, torch._neg_view(sb))),
+        ("the output", lambda: ours(a, w, sa, sb, out=torch._neg_view(out))),
+    ):
+        with pytest.raises(E, match=f"{name} with the negative bit"):
+            run()
     out = ours(a[:0], w, sa[:0], sb)
     assert out.shape == (0, N) and out.dtype == torch.bfloat16
     out = torch.empty(M, N, dtype=torch.float16, device="cuda")

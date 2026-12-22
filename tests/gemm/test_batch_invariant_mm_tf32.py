@@ -250,6 +250,15 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
     buf = torch.empty(M * max(K, N), device="cuda")
     with pytest.raises(E, match="A overlapping the output"):
         ours(buf[: M * K].view(M, K), b, out=buf[: M * N].view(M, N))
+    # A lazy negative view's storage holds the opposite sign: refused after a warm call of the layout too.
+    out = ours(a, b)
+    for name, run in (
+        ("A", lambda: ours(torch._neg_view(a), b)),
+        ("B", lambda: ours(a, torch._neg_view(b))),
+        ("the output", lambda: api(a, b, out=torch._neg_view(out))),
+    ):
+        with pytest.raises(E, match=f"{name} with the negative bit"):
+            run()
     out = ours(a[:0], b)
     assert out.shape == (0, N) and out.dtype == torch.float32
 
