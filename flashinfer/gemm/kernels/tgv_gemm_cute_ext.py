@@ -121,7 +121,8 @@ from cutlass.cute.runtime import from_dlpack, make_fake_stream
 from cutlass.cute.nvgpu import tcgen05
 import cutlass.utils.blackwell_helpers as sm100_utils
 
-from .dense_bf16_gemm_sm100_splitk import _tcgen05_fence
+from flashinfer.cute_dsl.utils import _tcgen05_fence
+
 from .dense_bf16_gemm_warp_splitk import (
     LamportPeerStoreConfig,
     bind_peer_store_args,

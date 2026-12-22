@@ -214,8 +214,9 @@ def load_nvfp4_source_stage(
             current.phase ^ Int32(next_stage == Int32(0)),
         )
         k.page_window.pipeline.consumer_wait(upcoming)
-    # Each K commit advances the raw gather by one phase, including FP8 tiles.
-    # The producer count persists across work tiles while loop_offset restarts.
+    # The K count starts at zero for any ring depth and advances once per
+    # combined-load commit, including FP8. It survives work-tile boundaries.
+    # The raw barrier flips per tile, unlike the K phase which flips per wrap.
     wait_raw_load(raw_bar, k.producer_state.count & Int32(1))
     if fp8_source:
         convert_k_and_exchange_v(

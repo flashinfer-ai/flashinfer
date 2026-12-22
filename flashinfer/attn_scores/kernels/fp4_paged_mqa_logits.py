@@ -77,6 +77,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import BaseDSL, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from flashinfer.cute_dsl.utils import _tcgen05_fence
+
 # CuTe DSL CUDA 13 validates rounding modes as string literals. The string
 # form is also accepted by older wrappers, so keep it version-independent.
 _RND_RN = "rn"
@@ -350,21 +352,6 @@ def st_shared_b32(smem_ptr, val: Int32, *, loc=None, ip=None) -> None:
         [smem_addr.ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
         "st.shared.b32 [$0], $1;",
         "r,r",
-        has_side_effects=True,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _tmem_thread_fence(*, before: bool, loc=None, ip=None):
-    llvm.inline_asm(
-        None,
-        [],
-        "tcgen05.fence::before_thread_sync;"
-        if before
-        else "tcgen05.fence::after_thread_sync;",
-        "~{memory}",
         has_side_effects=True,
         loc=loc,
         ip=ip,
@@ -1959,7 +1946,7 @@ class FP4MQALogitsKernel:
                             tcgen05.commit(sfb_ready)
                         cute.arch.mbarrier_wait(sfb_ready, sfb_phase)
                         sfb_phase ^= 1
-                        _tmem_thread_fence(before=False)
+                        _tcgen05_fence(before=False, memory_clobber=True)
 
                     # Process KV block for group 0 (kv_idx + 0)
                     # Unconditional UMMA: OOB iterations
@@ -2150,7 +2137,7 @@ class FP4MQALogitsKernel:
                         q_stage_1 = q_cons_state_umma_1.index
                         cute.arch.mbarrier_wait(sfb_ready, sfb_phase)
                         sfb_phase ^= 1
-                        _tmem_thread_fence(before=False)
+                        _tcgen05_fence(before=False, memory_clobber=True)
 
                     # Process KV block for group 1 (kv_idx + 1)
                     # Unconditional UMMA

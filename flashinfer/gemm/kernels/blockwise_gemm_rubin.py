@@ -47,8 +47,9 @@ from cutlass.cute.nvgpu.tcgen05 import CollectorOp
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+from flashinfer.cute_dsl.utils import _tcgen05_fence
+
 from .blockwise_gemm_blackwell import BlockwiseGemmKernel
-from .dense_bf16_gemm_sm100_splitk import _tcgen05_fence
 
 """
 A high-performance persistent blockwise dense GEMM (C = (SFA * A) * (SFB * B)) example for the NVIDIA Rubin SM107 architecture
