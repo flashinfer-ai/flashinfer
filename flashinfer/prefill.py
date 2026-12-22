@@ -8808,6 +8808,8 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             The data type of the key/value tensor. If None, will be set to :attr:`q_data_type`.
         o_data_type : Optional[Union[str, torch.dtype]]
             The data type of the output tensor. Defaults to :attr:`q_data_type` unless specified below.
+            For backends supporting FP8 queries, an FP8 query defaults to torch.bfloat16 output
+            when this argument is None.
             For FP8 inputs, this should typically be set to torch.float16 or torch.bfloat16.
             ``cute-dsl-rubin`` defaults to torch.bfloat16 and requires torch.bfloat16
             when this argument is provided explicitly.

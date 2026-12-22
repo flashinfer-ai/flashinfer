@@ -368,7 +368,9 @@ def chunk_gated_delta_product(
         CTAs, so the CTA reading the incoming state would race the one writing
         the outgoing state.  Its dtype is the state dtype of the call: when
         ``initial_state`` is given too, both share it, except that a bfloat16
-        ``initial_state`` with a float32 ``output_state`` is accepted and converted.
+        ``initial_state`` with a float32 ``output_state`` is accepted and converted
+        only with ``backend="cake"`` and without ``state_indices``. Indexed input
+        and output pools must have matching dtypes.
         Cake allocates the final state as float32. cuDNN uses the dtype of
         ``initial_state`` if provided, otherwise float32.
     backend : Literal["auto", "cudnn", "cake"], optional

@@ -1104,11 +1104,12 @@ def gated_delta_rule_decode_pretranspose(
         **Padding / inactive sequences**: set the index to ``-1`` for any
         batch entry that should be treated as padding:
 
-        - **bf16 fast path** (bfloat16 state, K=V=128): ``-1`` is redirected
+        - **bf16 fast path** (bfloat16 state, K=V=128): ``-1`` may be redirected
           to ``initial_state[0]``, which acts as a sacrificial *null
-          buffer*.  The kernel reads from and writes back to slot 0; the
-          output for that batch entry is computed but **undefined** (caller
-          should not use it).  The caller must therefore allocate the pool
+          buffer*. Depending on the backend and checkpoint path, the kernel
+          may read from and write back to slot 0 or skip the padded row.
+          The output for that batch entry is **undefined** in either case
+          (caller should not use it). The caller must therefore allocate the pool
           with an extra leading slot (``pool_size = num_real_slots + 1``)
           and keep real slots at indices ``1..pool_size-1``.
         - **float32 legacy path** (T=1): ``-1`` entries are skipped
