@@ -945,6 +945,12 @@ class TmemSResource(MlaResource):
                     reduced_max[scale_idx]
                 )
                 self.new_max_state[scale_idx] = new_max_vals[scale_idx]
+            if cutlass.const_expr(cfg.one_insts_kv_swap):
+                # Two score stages share one maximum buffer. Finish every
+                # reload before the next tile can update that buffer.
+                prims.barrier_cta_sync(
+                    barrier_id=self.sync_barrier_id, thread_count=WARPGROUP_THREADS
+                )
         for scale_idx in cutlass.range_constexpr(num_scale_groups):
             if cutlass.const_expr(cfg.softmax_rescale_threshold_log2 > 0.0):
                 # Threshold skip correction: keep the previous row max while
