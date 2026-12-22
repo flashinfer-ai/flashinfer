@@ -787,7 +787,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
 
     vec_t<DType, VEC_SIZE> gumbel_noise = GenerateGumbelNoise<DType, VEC_SIZE>(
         philox_seed, philox_offset,
-        static_cast<uint64_t>(bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE));
+        static_cast<uint64_t>(bx) * d + static_cast<uint64_t>(i * BLOCK_THREADS + tx) * VEC_SIZE);
 #pragma unroll
     for (uint32_t j = 0; j < VEC_SIZE; ++j) {
       const uint32_t token_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;

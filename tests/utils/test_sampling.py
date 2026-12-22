@@ -4907,3 +4907,22 @@ def test_top_k_first_fast_path_negative_indices(indices_dtype, from_logits):
         )
         assert valid.tolist() == [False, True, True, False]
     assert result.tolist() == [0, 42, 7, 0]
+
+
+def test_sampling_from_logits_large_batch_gumbel_subsequence():
+    # At d=131072, bx=32768 yields bx * d == 2**32.
+    logits = torch.zeros((1, 131072), device="cuda", dtype=torch.float32)
+    indices = torch.zeros(32769, device="cuda", dtype=torch.int32)
+    samples_ref = flashinfer.sampling.sampling_from_logits(
+        logits, indices=indices[:8], seed=42, offset=0
+    )
+    distinct = False
+    for seed in (42, 43, 44):
+        samples = flashinfer.sampling.sampling_from_logits(
+            logits, indices=indices, seed=seed, offset=0
+        )
+        if seed == 42:
+            assert samples[:8].tolist() == samples_ref.tolist()
+        if samples[32768].item() != samples[0].item():
+            distinct = True
+    assert distinct
