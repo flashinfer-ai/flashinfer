@@ -2363,6 +2363,7 @@ CAKE_KDA_KERNEL_SYMBOL(__nv_bfloat16* __restrict__ q, CakeTensorMap const* q_tma
                                 }
                             }
                         }
+                        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                         state_buffer = next_state_buffer;
                         asm volatile("barrier.sync 4, 128;" ::: "memory");
                         {
