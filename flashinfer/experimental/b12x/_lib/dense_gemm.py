@@ -7064,7 +7064,7 @@ def _get_compiled_dense_gemm_mxfp6(
                 device=a_tensor_gpu.device,
             )
         if alpha_tensor_gpu is None:
-            alpha_tensor_gpu = _cached_alpha_one(a_tensor_gpu.device)
+            alpha_tensor_gpu = _cached_alpha_one(a_tensor_gpu.device, stream_int)
 
         nonlocal compiled_kernel
         compiled_kernel(
@@ -7820,7 +7820,7 @@ def dense_gemm_fused_quant_a_grouped(
         b,
         sfb,
         out,
-        _cached_alpha_one(source.device),
+        _cached_alpha_one(source.device, stream),
         cuda_stream_to_int(stream),
     )
 
@@ -8097,7 +8097,7 @@ def _get_compiled_dense_gemm(
                 device=a_tensor_gpu.device,
             )
         if alpha_tensor_gpu is None:
-            alpha_tensor_gpu = _cached_alpha_one(a_tensor_gpu.device)
+            alpha_tensor_gpu = _cached_alpha_one(a_tensor_gpu.device, stream_int)
         quant_c_tensors = None
         if quantize_c:
             if (
@@ -8139,7 +8139,7 @@ def _dense_gemm_launch_flat(
     sfa_tensor_gpu: torch.Tensor,
     sfb_tensor_gpu: torch.Tensor,
     c_tensor_gpu: torch.Tensor,
-    alpha_tensor_gpu: torch.Tensor,
+    alpha_tensor_gpu: Optional[torch.Tensor],
     n: int,
     k: int,
     l: int,
@@ -8255,7 +8255,7 @@ def _dense_gemm_launch_op(
     sfa_tensor_gpu: torch.Tensor,
     sfb_tensor_gpu: torch.Tensor,
     c_tensor_gpu: torch.Tensor,
-    alpha_tensor_gpu: torch.Tensor,
+    alpha_tensor_gpu: Optional[torch.Tensor],
     n: int,
     k: int,
     l: int,
@@ -8330,7 +8330,7 @@ def _dense_gemm_launch_fake(
     sfa_tensor_gpu: torch.Tensor,
     sfb_tensor_gpu: torch.Tensor,
     c_tensor_gpu: torch.Tensor,
-    alpha_tensor_gpu: torch.Tensor,
+    alpha_tensor_gpu: Optional[torch.Tensor],
     n: int,
     k: int,
     l: int,
@@ -8364,22 +8364,51 @@ def _dense_gemm_launch_fake(
 
 
 _ALPHA_ONE_CACHE: dict = {}
+# The 1.0 to cache next, with the event that marks its fill as done.
+_ALPHA_ONE_PENDING: dict = {}
 
 
-def _cached_alpha_one(device: torch.device | str) -> torch.Tensor:
+def _cached_alpha_one(
+    device: torch.device | str, stream: object = None
+) -> torch.Tensor:
     # Per-device cached scalar-one alpha, to avoid a per-call torch.ones((1,))
-    # host/device alloc on the generic FP8 dense-GEMM path. Mirrors
-    # wo_projection._cached_alpha_one (not imported -- wo_projection imports
-    # dense, so importing back would be circular).
+    # host/device alloc on the generic FP8 dense-GEMM path. ``stream`` is the
+    # stream the kernel launches on (None: the current stream). Until the
+    # cached 1.0 is known to be filled, each call fills its own on that stream,
+    # so the fill runs before the launch.
     resolved = torch.device(device)
     if resolved.type == "cuda" and resolved.index is None:
         resolved = torch.device("cuda", torch.cuda.current_device())
     key = (resolved.type, resolved.index)
     alpha = _ALPHA_ONE_CACHE.get(key)
-    if alpha is None or alpha.device != resolved:
-        alpha = torch.ones((1,), dtype=torch.float32, device=resolved)
-        _ALPHA_ONE_CACHE[key] = alpha
-    return alpha
+    if alpha is not None:
+        return alpha
+    handle = cuda_stream_to_int(stream)
+    if handle is None:
+        handle = torch.cuda.current_stream(resolved).cuda_stream
+    # Handles 0 and 1 are the legacy default stream; ExternalStream rejects 1.
+    launch_stream = (
+        torch.cuda.default_stream(resolved)
+        if handle in (0, 1)
+        else torch.cuda.ExternalStream(handle, device=resolved)
+    )
+    # A capture open on another stream or thread may forbid the event query and
+    # the allocation, so relax this thread's capture mode around them.
+    _, mode = cuda.cuThreadExchangeStreamCaptureMode(
+        cuda.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_RELAXED
+    )
+    try:
+        pending = _ALPHA_ONE_PENDING.get(key)
+        if pending is not None and pending[1].query():
+            return _ALPHA_ONE_CACHE.setdefault(key, pending[0])
+        with torch.cuda.stream(launch_stream):
+            alpha = torch.ones((1,), dtype=torch.float32, device=resolved)
+            # A captured fill runs only when that graph replays: never cache it.
+            if pending is None and not torch.cuda.is_current_stream_capturing():
+                _ALPHA_ONE_PENDING[key] = (alpha, launch_stream.record_event())
+        return alpha
+    finally:
+        cuda.cuThreadExchangeStreamCaptureMode(mode)
 
 
 def _empty_dense_gemm_output(
@@ -8416,7 +8445,7 @@ def _dense_gemm_launch_functional_op(
     b_tensor_gpu: torch.Tensor,
     sfa_tensor_gpu: torch.Tensor,
     sfb_tensor_gpu: torch.Tensor,
-    alpha_tensor_gpu: torch.Tensor,
+    alpha_tensor_gpu: Optional[torch.Tensor],
     n: int,
     k: int,
     l: int,
@@ -8515,7 +8544,7 @@ def _dense_gemm_launch_functional_fake(
     b_tensor_gpu: torch.Tensor,
     sfa_tensor_gpu: torch.Tensor,
     sfb_tensor_gpu: torch.Tensor,
-    alpha_tensor_gpu: torch.Tensor,
+    alpha_tensor_gpu: Optional[torch.Tensor],
     n: int,
     k: int,
     l: int,
@@ -9200,7 +9229,7 @@ def dense_gemm_fused_quant_a(
         b_launch,
         sfb,
         c_tensor_gpu,
-        _cached_alpha_one(source.device),
+        _cached_alpha_one(source.device, stream),
         cuda_stream_to_int(stream),
     )
     if split_storage is not None:
@@ -9758,8 +9787,6 @@ def dense_gemm(
     else:
         kernel_c_l = l
     alpha_is_one = alpha is None
-    if alpha is None:
-        alpha = _cached_alpha_one(a_torch.device)
     stream_int = cuda_stream_to_int(stream)
     kernel_c_dtype_name = (
         "float32" if split_k_output and not split_k_atomic_bf16 else c_dtype
@@ -9996,8 +10023,6 @@ def dense_gemm(
             dtype=cutlass_to_torch_dtype(c_cutlass_dtype),
             device=a_torch.device,
         )
-    if alpha is None:
-        alpha = _cached_alpha_one(a_torch.device)
 
     t0 = time.perf_counter() if _B12X_TIMING else 0.0
     cache_before = _get_compiled_dense_gemm.cache_info() if _B12X_TIMING else None

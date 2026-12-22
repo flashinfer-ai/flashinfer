@@ -12,6 +12,7 @@ import triton.language as tl
 
 from b12x._lib.dense_gemm import (
     _WO_SPARK_MAX_SMS,
+    _cached_alpha_one,
     _select_default_dense_gemm_plan,
     dense_gemm,
     dense_gemm_fused_quant_a,
@@ -53,8 +54,6 @@ if _WO_QUANT_CHUNKS_PER_PROGRAM not in (1, 2, 4, 8, 16, 32):
         "B12X_WO_QUANT_CHUNKS_PER_PROGRAM must be one of 1, 2, 4, 8, 16, or 32, got "
         f"{_WO_QUANT_CHUNKS_PER_PROGRAM}"
     )
-_ALPHA_ONE_CACHE: dict[tuple[str, int | None], torch.Tensor] = {}
-
 _WO_QUANTIZER_CACHE: dict[tuple[object, ...], "_WOQuantizers"] = {}
 _WO_QUANTIZER_CACHE_LOCK = RLock()
 register_program_cache(_WO_QUANTIZER_CACHE, lock=_WO_QUANTIZER_CACHE_LOCK)
@@ -467,18 +466,6 @@ def _wo_quant_chunks_per_program(
     while chunks % chunks_per_program:
         chunks_per_program //= 2
     return chunks_per_program
-
-
-def _cached_alpha_one(device: torch.device | str) -> torch.Tensor:
-    resolved = torch.device(device)
-    if resolved.type == "cuda" and resolved.index is None:
-        resolved = torch.device("cuda", torch.cuda.current_device())
-    key = (resolved.type, resolved.index)
-    alpha = _ALPHA_ONE_CACHE.get(key)
-    if alpha is None or alpha.device != resolved:
-        alpha = torch.ones((1,), dtype=torch.float32, device=resolved)
-        _ALPHA_ONE_CACHE[key] = alpha
-    return alpha
 
 
 @triton.jit
@@ -3043,7 +3030,7 @@ def wo_projection_mxfp8(
     if x_q is None or tmp is None or tmp_q is None or output is None:
         raise TypeError("wo_projection_mxfp8 requires binding for caller-owned scratch")
 
-    alpha_one = _cached_alpha_one(source_tgd.device)
+    alpha_one = _cached_alpha_one(source_tgd.device, stream)
     # WO-A stays on the standalone quantizer + GEMM; fusing quant into the
     # WO-A GEMM measured ~2x slower at M=1 (small N, deep K, per-n-tile
     # requantization) -- see wo_a_dense_gemm_fused_quant_mxfp8.
@@ -3136,7 +3123,7 @@ def _wo_projection_inv_rope_mxfp8_fused_op(
         hidden=hidden,
         sfb_k_replicated=sfb_k_replicated,
     )
-    alpha_one = _cached_alpha_one(o.device)
+    alpha_one = _cached_alpha_one(o.device, stream_int)
     tokens = int(o.shape[0])
     # Tiny-M WO-B uses atomic split-K. Clear its output inside the initial
     # inverse-RoPE quantizer so the decode graph does not need a fill launch.
