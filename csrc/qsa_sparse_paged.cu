@@ -40,8 +40,9 @@ cudaError_t dispatch_format(int64_t kv_format, Fn&& fn) {
 void QsaSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorView v_data,
                                 Optional<TensorView> k_sf, Optional<TensorView> v_sf,
                                 TensorView indices, TensorView block_table, TensorView token_to_req,
-                                TensorView gate, TensorView out, double score_scale,
-                                double output_scale, int64_t kv_format, int64_t num_splits) {
+                                Optional<TensorView> gate, Optional<TensorView> seq_lens,
+                                TensorView out, double score_scale, double output_scale,
+                                int64_t kv_format, int64_t num_splits) {
   qsa_sparse_paged::Params p;
   const int64_t element_bytes = get_element_size(k_data);
   p.q = static_cast<const nv_bfloat16*>(q.data_ptr());
@@ -52,7 +53,7 @@ void QsaSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorView v_da
   p.indices = static_cast<const int32_t*>(indices.data_ptr());
   p.block_table = static_cast<const int32_t*>(block_table.data_ptr());
   p.token_to_req = static_cast<const int32_t*>(token_to_req.data_ptr());
-  p.gate = static_cast<const nv_bfloat16*>(gate.data_ptr());
+  p.gate = gate.has_value() ? static_cast<const nv_bfloat16*>(gate.value().data_ptr()) : nullptr;
   p.out = static_cast<nv_bfloat16*>(out.data_ptr());
   p.q_stride_row = q.strides()[0];
   p.q_stride_head = q.strides()[1];
@@ -77,13 +78,26 @@ void QsaSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorView v_da
   p.page_size = k_data.size(1);
   p.num_requests = block_table.size(0);
   p.table_width = block_table.size(1);
-  p.topk = indices.size(1) - 1;
+  p.seq_lens =
+      seq_lens.has_value() ? static_cast<const int32_t*>(seq_lens.value().data_ptr()) : nullptr;
+  p.topk = indices.size(1) - (p.seq_lens ? 0 : 1);
   p.num_splits = static_cast<int32_t>(num_splits);
 
   ffi::CUDADeviceGuard device_guard(q.device().device_id);
   // Split partials, merged into out on the same stream; a single split writes out directly.
   Optional<ffi::Tensor> partial_out, partial_lse;
   p.partial_out = p.partial_lse = nullptr;
+  // One byte per group. The allocation stays alive until dispatch is enqueued.
+  Optional<ffi::Tensor> mask;
+  uint8_t* prefix_mask = nullptr;
+  if (kv_format == 0 && num_splits == 1 && p.num_qo_heads == 24 && p.seq_lens && !p.gate &&
+      p.page_size == 1 && p.topk == 2051 && p.num_rows >= 1024 && p.num_rows <= 8192 &&
+      p.group_size == 12 && p.q_stride_head == 256 && p.out_stride_head == 256 &&
+      p.data_stride_block == 256 && p.sf_stride_block == 32 &&
+      GetCudaComputeCapability() == std::make_pair(12, 0)) {
+    mask = alloc_tensor({128}, dl_float32, q.device());
+    prefix_mask = static_cast<uint8_t*>(mask.value().data_ptr());
+  }
   if (num_splits > 1) {
     partial_out =
         alloc_tensor({num_splits, q.size(0), q.size(1), q.size(2)}, dl_float32, q.device());
@@ -95,8 +109,8 @@ void QsaSparsePagedAttentionRun(TensorView q, TensorView k_data, TensorView v_da
     constexpr uint32_t kTileTokens =
         qsa_sparse_paged::KvTraits<decltype(format)::value>::kTileTokens;
     p.num_tiles = (p.topk + kTileTokens - 1) / kTileTokens;
-    return qsa_sparse_paged::SparsePagedAttention<decltype(format)::value>(p,
-                                                                           get_stream(q.device()));
+    return qsa_sparse_paged::SparsePagedAttention<decltype(format)::value>(
+        p, get_stream(q.device()), prefix_mask);
   });
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "QSA sparse paged attention failed: " << cudaGetErrorString(status);

@@ -620,6 +620,19 @@ def cake_sparse_mla_sm120_dsv41_mixed_plan_splits(
                 and base_ctas * 4 * 5 <= num_sms * 7
             ):
                 splits = 4
+            # A 128-row V4.1 chunk on 110 SMs leaves 92 SMs idle for the
+            # second wave. Four splits balance the tail even with the merge.
+            if (
+                ragged
+                and num_sms == 110
+                and num_tokens == 128
+                and num_heads in (8, 16)
+                and head_tiles == 1
+                and topk == 128
+                and extra_topk == 512
+                and max_splits >= 4
+            ):
+                splits = 4
     cpb = -(-chunks // splits)
     splits = -(-chunks // cpb)
     return splits, cpb

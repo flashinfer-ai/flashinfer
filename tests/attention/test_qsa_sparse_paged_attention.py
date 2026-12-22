@@ -346,3 +346,370 @@ def test_rejects_invalid_inputs():
     ):
         with pytest.raises(ValueError):
             qsa_sparse_paged_attention(**{**args, **change}, backend="default")
+
+
+@pytest.mark.parametrize("kv_dtype", FORMATS)
+@pytest.mark.parametrize("rows", [1, 512])
+def test_ungated_paged_attention(rows, kv_dtype):
+    # Identity sigmoid tests both the split merge and the direct store against
+    # the gated implementation, which is independently checked in FP64 above.
+    q, cache, selection, gate = _inputs(rows, 24, 2, "NHD", 42, kv_dtype)
+    expected = _run(q, cache, selection, gate.fill_(float("inf")))
+    actual = _run(q, cache, selection, None)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kv_dtype", FORMATS)
+def test_direct_slot_table_with_logical_lengths(kv_dtype):
+    q, cache, selection, gate = _inputs(8, 24, 2, "NHD", 3, kv_dtype)
+    data, sf, scales, _ = cache
+    table, req, counted = selection
+    offsets = torch.arange(PAGE_SIZE, dtype=torch.int32, device=q.device)
+    slots = (table.unsqueeze(-1) * PAGE_SIZE + offsets).flatten(1)
+    lengths = torch.tensor(
+        [1000, 0, 6, 30, 10, 4096, 1, 237], dtype=torch.int32, device=q.device
+    )
+    positions = counted[:, :-1]
+    masked = counted.clone()
+    masked[:, :-1].masked_fill_(positions >= lengths[:, None], -1)
+    expected = _run(q, cache, (table, req, masked), gate.fill_(float("inf")))
+
+    def pages(t):
+        return t.flatten(0, 1).unsqueeze(1) if t is not None else None
+
+    actual = qsa_sparse_paged_attention(
+        q,
+        pages(data[0]),
+        pages(data[1]),
+        positions,
+        slots,
+        req,
+        False,
+        k_scale=scales[0],
+        v_scale=scales[1],
+        k_sf=pages(sf[0]),
+        v_sf=pages(sf[1]),
+        seq_lens=lengths,
+        output_gate=None,
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "rows,kv_heads",
+    [
+        (1, 1),
+        (8, 1),
+        (128, 1),
+        (256, 1),
+        (1, 2),
+        (2, 2),
+        (3, 2),
+        (4, 2),
+        (8, 2),
+        (128, 2),
+        (320, 1),
+        (512, 2),
+        (1024, 1),
+        (1024, 2),
+    ],
+)
+def test_slot_table_nvfp4_graph_replay(rows, kv_heads):
+    q, cache, selection, _ = _inputs(rows, 12 * kv_heads, kv_heads, "NHD", 9)
+    data, sf, scales, _ = cache
+    table, req, counted = selection
+    offsets = torch.arange(PAGE_SIZE, dtype=torch.int32, device=q.device)
+    slots = (table.unsqueeze(-1) * PAGE_SIZE + offsets).flatten(1)
+    positions = counted[:, :-1]
+    lengths = torch.full_like(req, 129)
+    k, v, ks, vs = (t.flatten(0, 1).unsqueeze(1) for t in (*data, *sf))
+
+    def run():
+        return qsa_sparse_paged_attention(
+            q,
+            k,
+            v,
+            positions,
+            slots,
+            req,
+            False,
+            k_scale=scales[0],
+            v_scale=scales[1],
+            k_sf=ks,
+            v_sf=vs,
+            seq_lens=lengths,
+            output_gate=None,
+        )
+
+    before = run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run()
+    lengths.zero_()
+    graph.replay()
+    assert not actual.count_nonzero().item()
+    lengths.fill_(129)
+    graph.replay()
+    torch.testing.assert_close(actual, before, rtol=0, atol=0)
+    # Reuse the captured tensors with new selection holes and a partial final tile.
+    positions.fill_(-1)
+    positions[:, -3:] = 0
+    req.zero_()
+    slots[:, 0] = 0
+    expected = run()
+    graph.replay()
+    assert expected.count_nonzero().item()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="seq_lens"):
+        qsa_sparse_paged_attention(
+            q,
+            k,
+            v,
+            positions,
+            slots,
+            req,
+            False,
+            k_scale=scales[0],
+            v_scale=scales[1],
+            k_sf=ks,
+            v_sf=vs,
+            seq_lens=lengths[:-1],
+            output_gate=None,
+        )
+
+
+@pytest.mark.parametrize("kv_heads", [1, 2])
+@pytest.mark.parametrize("rows", [8, 319, 320, 512, 1023, 1024, 1025, 2049])
+def test_slot_table_nvfp4_sm120_query_alignment(kv_heads, rows):
+    """Check vector-load eligibility, trailing holes and the last 3 columns."""
+    q, cache, selection, _ = _inputs(rows, 12 * kv_heads, kv_heads, "NHD", 724)
+    data, sf, scales, _ = cache
+    table, req, counted = selection
+    offsets = torch.arange(PAGE_SIZE, dtype=torch.int32, device=q.device)
+    slots = (table.unsqueeze(-1) * PAGE_SIZE + offsets).flatten(1)
+    positions = counted[:, :-1].contiguous()
+    positions[::5] = -1
+    positions[1::5, 2048:] = 0
+    positions[2::5, 1:] = -1
+    lengths = torch.full_like(req, TABLE_WIDTH * PAGE_SIZE)
+    lengths[::7] = 0
+    k, v, ks, vs = (t.flatten(0, 1).unsqueeze(1) for t in (*data, *sf))
+
+    def run(query):
+        return qsa_sparse_paged_attention(
+            query,
+            k,
+            v,
+            positions,
+            slots,
+            req,
+            False,
+            k_scale=scales[0],
+            v_scale=scales[1],
+            k_sf=ks,
+            v_sf=vs,
+            seq_lens=lengths,
+            output_gate=None,
+            backend="default",
+        )
+
+    # A four-element BF16 offset is legal for the default 8-byte loads.
+    # It must never dispatch a vectorized 16-byte query load.
+    n = q.numel()
+    storage = q.new_empty(n + 4)
+    unaligned = storage[4:].view_as(q).copy_(q)
+    padded = q.new_empty(rows, q.stride(0) + 4)[:, :-4].view_as(q).copy_(q)
+    assert unaligned.data_ptr() % 16 == 8 and padded.stride(0) % 8 == 4
+    expected = run(unaligned)
+    assert torch.isfinite(expected).all()
+    assert not expected[::5].count_nonzero()
+    assert not expected[::7].count_nonzero()
+    for query in (q, padded):
+        torch.testing.assert_close(run(query), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("kv_heads", [1, 2])
+def test_slot_table_nvfp4_sm120_ballot_masks(kv_heads):
+    """Compare all 16-bit gather masks to the generic NVFP4 path."""
+    rows = 1024
+    q, cache, _, _ = _inputs(rows, 12 * kv_heads, kv_heads, "NHD", 763)
+    data, sf, scales, _ = cache
+    k, v, ks, vs = (t.flatten(0, 1).unsqueeze(1).contiguous() for t in (*data, *sf))
+    assert q.data_ptr() % 16 == 0 and q.stride(0) % 8 == 0
+
+    def ids(n):
+        return torch.arange(n, device=q.device, dtype=torch.int32)
+
+    # Each warp owns 16 keys. Exercise all 65536 masks twice, once via
+    # selection holes and once via invalid slot IDs, in opposite order.
+    masks = ids(1 << 16).view(rows, 64, 1)
+    live = ((masks >> ids(16)) & 1).bool().view(rows, 1024)
+    positions = ids(WIDTH).repeat(rows, 1)
+    positions[:, :1024].masked_fill_(~live, -1)
+    positions[:, 1024:2048].masked_fill_(~live.flip(0), WIDTH)
+    slots = ids(WIDTH + 1).repeat(2, 1)
+    slots[0, -1], slots[1, -1] = -1, k.size(0)
+    # Include all eight possible tails in the last, partial tile.
+    tail = ((ids(rows)[:, None] >> ids(3)) & 1).bool()
+    positions[:, 2048:].masked_fill_(~tail, -1)
+    req = ids(rows) % 2
+    lengths = torch.full_like(req, slots.size(1))
+
+    def run(query):
+        return qsa_sparse_paged_attention(
+            query,
+            k,
+            v,
+            positions,
+            slots,
+            req,
+            False,
+            k_scale=scales[0],
+            v_scale=scales[1],
+            k_sf=ks,
+            v_sf=vs,
+            seq_lens=lengths,
+            output_gate=None,
+            backend="default",
+        )
+
+    # Force the same logical tensor down the generic (8-byte aligned) path.
+    ref = q.new_empty(q.numel() + 4)[4:].view_as(q).copy_(q)
+    assert ref.data_ptr() % 16 == 8
+    expected = run(ref)
+    assert torch.isfinite(expected).all()
+    torch.testing.assert_close(run(q), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("rows,width", [(8, 2054), (24, 2051), (8, 2053), (8, 2055)])
+def test_nvfp4_speculative_slot_table(rows, width):
+    """Exercise the full draft tail and four-split verification through graph replay."""
+    q, cache, selection, _ = _inputs(rows, 24, 2, "NHD", 724)
+    data, sf, scales, _ = cache
+    table, req, _ = selection
+    offsets = torch.arange(PAGE_SIZE, dtype=torch.int32, device=q.device)
+    slots = (table.unsqueeze(-1) * PAGE_SIZE + offsets).flatten(1)
+    slots[:, :6] = offsets[:6]
+    slots[:, 6] = -1
+    positions = torch.full((rows, width), -1, dtype=torch.int32, device=q.device)
+    lengths = torch.full_like(req, 7)
+    req.zero_()
+    k, v, ks, vs = (x.flatten(0, 1).unsqueeze(1) for x in (*data, *sf))
+
+    def run(query, indices):
+        return qsa_sparse_paged_attention(
+            query,
+            k,
+            v,
+            indices,
+            slots,
+            req,
+            False,
+            k_scale=scales[0],
+            v_scale=scales[1],
+            k_sf=ks,
+            v_sf=vs,
+            seq_lens=lengths,
+            output_gate=None,
+            backend="default",
+        )
+
+    # Padding with holes keeps the split count and tile order, and forces the general path.
+    reference = torch.full((rows, 2060), -1, dtype=torch.int32, device=q.device)
+    storage = q.new_empty(q.numel() + 4)
+    shifted = storage[4:].view_as(q).copy_(q)
+    run(q, positions)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(q, positions)
+    graph.replay()
+    assert not actual.count_nonzero().item()
+
+    for tail in range(1, width - 2048 + 1):
+        positions.fill_(-1)
+        positions[:, -tail] = tail % 6
+        positions[1::3, 63] = 6
+        positions[2::3, 64] = 7
+        reference[:, :width].copy_(positions)
+        expected = run(q, reference)
+        graph.replay()
+        assert expected.count_nonzero().item()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(run(shifted, positions), expected, atol=0, rtol=0)
+    lengths.zero_()
+    graph.replay()
+    assert not actual.count_nonzero().item()
+
+
+@pytest.mark.parametrize(
+    "rows,offset", [(1024, 0), (1024, 1024), (1664, 1664), (2049, 0)]
+)
+def test_slot_table_nvfp4_sm120_causal_groups(rows, offset):
+    """Replay dense groups, mixed requests and hidden non-finite scale bytes."""
+    if get_compute_capability(torch.device("cuda")) != (12, 0):
+        pytest.skip("Packed prefill requires SM120")
+    q, cache, selection, _ = _inputs(rows, 24, 2, "NHD", 725)
+    data, sf, scales, _ = cache
+    table, req, _ = selection
+    k, v, ks, vs = (t.flatten(0, 1).unsqueeze(1) for t in (*data, *sf))
+    slots = (
+        table.unsqueeze(-1) * PAGE_SIZE
+        + torch.arange(PAGE_SIZE, device=q.device, dtype=torch.int32)
+    ).flatten(1)
+    req.zero_()
+    columns = torch.arange(WIDTH, dtype=torch.int32, device=q.device)
+    lengths = (
+        offset + 1 + torch.arange(rows, device=q.device, dtype=torch.int32)
+    ).clamp_max(2048)
+    positions = torch.where(columns < lengths[:, None], columns, -1)
+    ref = q.new_empty(q.numel() + 4)[4:].view_as(q).copy_(q)
+    assert ref.data_ptr() % 16 == 8
+
+    def run(query):
+        return qsa_sparse_paged_attention(
+            query,
+            k,
+            v,
+            positions,
+            slots,
+            req,
+            True,
+            k_scale=scales[0],
+            v_scale=scales[1],
+            k_sf=ks,
+            v_sf=vs,
+            seq_lens=lengths,
+            output_gate=None,
+            backend="default",
+        )
+
+    run(q)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(q)
+
+    def compare():
+        graph.replay()
+        expected = run(ref)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+    compare()
+    # Mutate one member per group. Only groups still passing every check can share K/V.
+    positions[1, -1] = 0
+    lengths[6] = 1
+    req[11] = 1
+    positions[12, 2] = -1
+    positions[16, 0] = 1
+    positions[20, 8:10] = positions[20, 8:10].flip(0)
+    req[25] = -1
+    slots[0, offset + 30] = -1
+    slots[0, offset + 31] = k.size(0)
+    compare()
+    # A later row can contain a V scale NaN that the first row must never read.
+    slots[0, :offset] = 4 + torch.arange(offset, dtype=torch.int32, device=q.device)
+    slots[0, offset : offset + 4] = torch.arange(4, dtype=torch.int32, device=q.device)
+    positions[1, -1] = -1
+    vs.view(torch.uint8)[1, 0, 0, 0] = 0x7F
+    vs.view(torch.uint8)[2, 0, 1, 15] = 0xFF
+    compare()
+    assert torch.isfinite(actual[0]).all()
