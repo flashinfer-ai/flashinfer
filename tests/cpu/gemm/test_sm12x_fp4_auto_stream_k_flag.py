@@ -240,7 +240,8 @@ def test_flag_set_makes_cached_stream_k_tactic_a_strict_replay_miss(
     )
     policy = MeasurementPolicy(execution_mode="eager", cold_l2=False)
     config = TuningConfig()
-    inputs = [torch.ones(2)]
+    # get_cache_key_extras reads out (inputs[6]) for its dtype.
+    inputs = [torch.ones(2)] * 6 + [torch.empty(0, dtype=torch.bfloat16)]
 
     def choose():
         return tuner.choose_one("fp4_gemm", [runner], config, inputs)[1]
