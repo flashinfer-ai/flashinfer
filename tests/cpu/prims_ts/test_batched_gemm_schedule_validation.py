@@ -4056,9 +4056,62 @@ def test_locality_kernel_compiles(
     ptx = _compile_sm100_ptx(tmp_path, monkeypatch, cfg=cfg)
     # Check our inline-asm publish variants, not compiler-selected instructions.
     remote_publish = "st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.u64"
+    cluster_release_fence = "fence.release.sync_restrict::shared::cta.cluster"
+    cluster_relaxed_arrive = "mbarrier.arrive.relaxed.cluster.shared::cluster.b64"
     assert (remote_publish in ptx) == (umma_cta_count > 1)
+    assert (cluster_release_fence in ptx) == (umma_cta_count > 1)
+    assert (cluster_relaxed_arrive in ptx) == (umma_cta_count > 1)
     if umma_cta_count == 1:
         assert "mbarrier.complete_tx.relaxed.cta.shared::cta.b64" in ptx
+
+
+@pytest.mark.cpu_only
+@pytest.mark.timeout(180)
+def test_locality_work_queue_release_is_cluster_scoped(tmp_path, monkeypatch):
+    from flashinfer.prims_ts.batched_gemm.config_types import (
+        LocalitySideSource,
+        LocalitySplit,
+    )
+
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
+    shared_2cta = dict(
+        umma_cta_count=2,
+        mma_m=256,
+        mma_n=16,
+        epi_tile_n=16,
+        locality_side_source=int(LocalitySideSource.ONE),
+    )
+    loc_2cta_dir = tmp_path / "loc_2cta"
+    base_2cta_dir = tmp_path / "base_2cta"
+    loc_1cta_dir = tmp_path / "loc_1cta"
+    loc_2cta_dir.mkdir()
+    base_2cta_dir.mkdir()
+    loc_1cta_dir.mkdir()
+
+    loc_2cta_ptx = _compile_sm100_ptx(
+        loc_2cta_dir, monkeypatch, cfg=_locality_config(**shared_2cta)
+    )
+    base_2cta_ptx = _compile_sm100_ptx(
+        base_2cta_dir,
+        monkeypatch,
+        cfg=_locality_config(locality_split=int(LocalitySplit.OFF), **shared_2cta),
+    )
+    loc_1cta_ptx = _compile_sm100_ptx(
+        loc_1cta_dir,
+        monkeypatch,
+        cfg=_locality_config(locality_side_source=int(LocalitySideSource.ONE)),
+    )
+
+    cluster_release_fence = "fence.release.sync_restrict::shared::cta.cluster"
+    cluster_relaxed_arrive = "mbarrier.arrive.relaxed.cluster.shared::cluster.b64"
+    proxy_fence = "fence.proxy.async.shared::cta"
+
+    assert cluster_release_fence in loc_2cta_ptx
+    assert cluster_relaxed_arrive in loc_2cta_ptx
+    assert loc_2cta_ptx.count(proxy_fence) < base_2cta_ptx.count(proxy_fence)
+
+    assert cluster_release_fence not in loc_1cta_ptx
+    assert cluster_relaxed_arrive not in loc_1cta_ptx
 
 
 @pytest.mark.cpu_only
@@ -4163,3 +4216,82 @@ def test_locality_activation_split_rejects_routed_operands(route_field, match):
                 **{route_field: int(RouteImpl.TMA)},
             )
         )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("skip_early_exit_pdl", "expect_epilogue_wait"),
+    ((0, False), (1, True)),
+    ids=("entry_wait", "task_wait"),
+)
+def test_locality_pdl_trigger_owned_by_epilogue(
+    skip_early_exit_pdl, expect_epilogue_wait
+):
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
+        BatchMode,
+        DType,
+        TileScheduler,
+    )
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
+        build_batched_gemm_task_manager,
+    )
+    from flashinfer.prims_ts.batched_gemm.config_types import LocalitySplit
+    from flashinfer.prims_ts.batched_gemm.mixed_cga_ts import CgaTask
+    from flashinfer.prims_ts.batched_gemm.pdl_resources import (
+        PdlLaunchBarrier,
+        PdlWaitBarrier,
+    )
+
+    task_manager = build_batched_gemm_task_manager(
+        num_experts=2,
+        num_tokens=256,
+        top_k=1,
+        verbose=False,
+        batch_mode=int(BatchMode.BATCH_N),
+        tile_scheduler=int(TileScheduler.PERSISTENT),
+        dtype_a=int(DType.BF16),
+        dtype_b=int(DType.BF16),
+        dtype_c=int(DType.BF16),
+        mma_k=16,
+        tile_k=64,
+        tile_n=16,
+        use_early_exit=1,
+        use_clc_fast_drain=0,
+        locality_split=int(LocalitySplit.WEIGHTS_OUTPUT),
+        use_pdl=1,
+        skip_early_exit_pdl=skip_early_exit_pdl,
+    )
+    launch_holders = [
+        t
+        for t in task_manager.tasks
+        if any(isinstance(r, PdlLaunchBarrier) for r in t.dst_resources)
+    ]
+    assert [t.name for t in launch_holders] == ["EpilogueTask0"]
+    epilogue = launch_holders[0]
+    assert not isinstance(epilogue, CgaTask)
+    assert epilogue.run_only_on_cta_id is None
+    has_wait = any(isinstance(r, PdlWaitBarrier) for r in epilogue.src_resources)
+    assert has_wait == expect_epilogue_wait
+    task_manager._verify_pdl_wait_ordering()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize(
+    "skip_early_exit_pdl",
+    (0, 1),
+    ids=("fc1_entry_wait", "fc2_task_wait"),
+)
+def test_locality_pdl_ptx_launch_dependents_count(
+    tmp_path, monkeypatch, skip_early_exit_pdl
+):
+    from flashinfer.prims_ts.batched_gemm.config_types import LocalitySideSource
+
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
+    cfg = _locality_config(
+        locality_side_source=int(LocalitySideSource.ONE),
+        use_pdl=1,
+        skip_early_exit_pdl=skip_early_exit_pdl,
+    )
+    ptx = _compile_sm100_ptx(tmp_path, monkeypatch, cfg=cfg)
+    assert ptx.count("griddepcontrol.launch_dependents") == 1

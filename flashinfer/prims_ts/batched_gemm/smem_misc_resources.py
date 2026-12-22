@@ -89,6 +89,52 @@ class _RubinClcPipeline(PipelineClcFetchAsync):
         )
 
 
+@dataclass(frozen=True)
+class _ClusterScopedClcPipeline(PipelineClcFetchAsync):
+    """Locality work-queue pipeline with ordered stage release."""
+
+    cluster_size: int = 1
+
+    @dsl_user_op
+    def consumer_release(self, state, *, loc=None, ip=None) -> None:
+        barrier = self.sync_object_empty.get_barrier(state.index, loc=loc, ip=ip)
+        # Order this thread's reads of the work record before CTA 0 can refill
+        # the stage. Keep mapping and arrival together so the remote address is
+        # not hoisted across the gather loop and spilled by 32-register loaders.
+        if cutlass.const_expr(self.cluster_size > 1):
+            asm = (
+                "{\n"
+                ".reg .b32 remote_barrier;\n"
+                "fence.release.sync_restrict::shared::cta.cluster;\n"
+                "mapa.shared::cluster.u32 remote_barrier, $0, $1;\n"
+                "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 "
+                "_, [remote_barrier], 1;\n"
+                "}"
+            )
+        else:
+            asm = (
+                "{\n"
+                ".reg .b32 remote_barrier;\n"
+                "mapa.shared::cluster.u32 remote_barrier, $0, $1;\n"
+                "mbarrier.arrive.shared::cluster.b64 _, [remote_barrier], 1;\n"
+                "}"
+            )
+        llvm.inline_asm(
+            None,
+            [
+                Int32(barrier.toint()).ir_value(loc=loc, ip=ip),
+                Int32(self.consumer_mask).ir_value(loc=loc, ip=ip),
+            ],
+            asm,
+            "r,r,~{memory}",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+
 class MixedCgaClcDynamicPersistentTileScheduler(ClcDynamicPersistentTileScheduler):
     """Decode the shared launch grid for preferred and fallback CGAs.
 
@@ -637,6 +683,23 @@ class LocalityBatchedGemmWorkQueue(BatchedGemmWorkQueue):
         self.locality_counter1_tensor = locality_counter1_tensor
         self.locality_tile_divisor = locality_tile_divisor
 
+    def create_pipeline(self, pipeline_config):
+        result = super().create_pipeline(pipeline_config)
+        if pipeline_config.pipeline_type != PipelineType.ClcFetchAsync:
+            return result
+        cluster_size = (
+            self.cfg.preferred_cluster_shape[0] * self.cfg.preferred_cluster_shape[1]
+        )
+        return _ClusterScopedClcPipeline(
+            result.sync_object_full,
+            result.sync_object_empty,
+            result.num_stages,
+            result.producer_mask,
+            result.consumer_mask,
+            result.is_signaling_thread,
+            cluster_size=cluster_size,
+        )
+
     def create_tile_scheduler(self):
         params = self.tile_scheduler_config.tile_scheduler_params
         bidx, bidy, bidz = cute.arch.block_idx()
@@ -780,7 +843,6 @@ class LocalityBatchedGemmWorkQueue(BatchedGemmWorkQueue):
             cute.recast_ptr(response_ptr, dtype=cutlass.Int64),
             cute.make_layout((2,), stride=(1,)),
         )
-        cute.arch.fence_proxy("async.shared", space="cta")
         packed = tensor.load().to_elements()[0]
         assert self.tile_scheduler is not None
         cta_m, cta_n, _ = self.tile_scheduler.cta_id_in_cluster

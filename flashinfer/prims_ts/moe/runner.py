@@ -174,6 +174,124 @@ def _locality_counter_views(
     )
 
 
+def _check_localized_pair(fc1_cfg, fc2_cfg, strategy: str | None) -> None:
+    """Validate the paired FC1/FC2 locality split and FC1 PDL entry-wait contract."""
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
+        _pdl_wait_completed_before_tasks,
+    )
+
+    expected_fc2_split = (
+        LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT
+        if strategy == "tp_n_tp_k"
+        else LocalitySplit.WEIGHTS_OUTPUT
+    )
+    if not fc1_cfg.uses_locality_split or not fc2_cfg.uses_locality_split:
+        raise ValueError("localized GEMM launch requires locality-enabled configs")
+    if fc1_cfg.locality_split != int(LocalitySplit.WEIGHTS_OUTPUT):
+        raise ValueError("localized FC1 must split weights and output")
+    if fc2_cfg.locality_split != int(expected_fc2_split):
+        raise ValueError(
+            f"localized FC2 must use locality_split={int(expected_fc2_split)}"
+        )
+    if fc1_cfg.use_pdl and not _pdl_wait_completed_before_tasks(fc1_cfg):
+        raise ValueError(
+            "localized FC1 requires a kernel-entry wait when PDL is enabled"
+        )
+
+
+def _is_runtime_ptr(value: Any) -> bool:
+    return hasattr(value, "_pointer") and hasattr(value, "dtype")
+
+
+def _side_io_value_matches(
+    primary_value: Any,
+    secondary_value: Any,
+    primary_c0_ptr: int | None,
+    secondary_c0_ptr: int | None,
+) -> bool:
+    if _is_runtime_ptr(primary_value) or _is_runtime_ptr(secondary_value):
+        if not (_is_runtime_ptr(primary_value) and _is_runtime_ptr(secondary_value)):
+            return False
+        if primary_value.dtype != secondary_value.dtype:
+            return False
+        if int(primary_value._pointer) == int(secondary_value._pointer):
+            return True
+        # Unused optional pointers alias each side's output buffer.
+        return (
+            primary_c0_ptr is not None
+            and secondary_c0_ptr is not None
+            and int(primary_value._pointer) == primary_c0_ptr
+            and int(secondary_value._pointer) == secondary_c0_ptr
+        )
+    if isinstance(primary_value, tuple) or isinstance(secondary_value, tuple):
+        if not (
+            isinstance(primary_value, tuple) and isinstance(secondary_value, tuple)
+        ):
+            return False
+        if len(primary_value) != len(secondary_value):
+            return False
+        return all(
+            _side_io_value_matches(a, b, primary_c0_ptr, secondary_c0_ptr)
+            for a, b in zip(primary_value, secondary_value, strict=True)
+        )
+    return primary_value == secondary_value
+
+
+def _check_localized_side_ios(
+    primary: dict[str, Any], secondary: dict[str, Any]
+) -> None:
+    """Verify that all shared fields match across the two locality sides."""
+    missing = object()
+    primary_cfg = primary.get("cfg", missing)
+    secondary_cfg = secondary.get("cfg", missing)
+    if (
+        primary_cfg is missing
+        or secondary_cfg is missing
+        or primary_cfg != secondary_cfg
+    ):
+        raise ValueError(
+            f"localized side IO field 'cfg' must match: "
+            f"{primary_cfg!r} != {secondary_cfg!r}"
+        )
+
+    side_specific = {
+        "a_dp",
+        "sfa_dp",
+        "c0_dp",
+        "sf_c_dp",
+        "sf_c_m_offset",
+        "_keepalive",
+    }
+    if primary_cfg.splits_activation_operands:
+        side_specific.update({"b_dp", "sfb_dp"})
+    if not primary_cfg.has_gather:
+        side_specific.add("act_dp")
+
+    primary_c0 = primary.get("c0_dp")
+    secondary_c0 = secondary.get("c0_dp")
+    primary_c0_ptr = int(primary_c0._pointer) if _is_runtime_ptr(primary_c0) else None
+    secondary_c0_ptr = (
+        int(secondary_c0._pointer) if _is_runtime_ptr(secondary_c0) else None
+    )
+
+    for key in primary.keys() | secondary.keys():
+        if key in side_specific or key == "cfg":
+            continue
+        primary_value = primary.get(key, missing)
+        secondary_value = secondary.get(key, missing)
+        if (
+            primary_value is missing
+            or secondary_value is missing
+            or not _side_io_value_matches(
+                primary_value, secondary_value, primary_c0_ptr, secondary_c0_ptr
+            )
+        ):
+            raise ValueError(
+                f"localized side IO field {key!r} must match: "
+                f"{primary_value!r} != {secondary_value!r}"
+            )
+
+
 def _moe_topk_ids_init_for_routing(
     num_experts: int, routing_input_mode: RoutingInputMode
 ):
@@ -1214,67 +1332,19 @@ class _PrimsTsMoERunnerMixin:
         """Merge two side IOs and launch one localized FC1 and FC2 grid."""
         import cutlass
         from cutlass.cute.runtime import make_ptr
-        from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
-            _pdl_wait_completed_before_tasks,
-        )
         from flashinfer.prims_ts.batched_gemm.batched_gemm_run import (
             max_active_clusters,
         )
 
         fc1_cfg = fc1_ios[0]["cfg"]
         fc2_cfg = fc2_ios[0]["cfg"]
-        expected_fc2_split = (
-            LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT
-            if self._partition_strategy == "tp_n_tp_k"
-            else LocalitySplit.WEIGHTS_OUTPUT
-        )
-        if not fc1_cfg.uses_locality_split or not fc2_cfg.uses_locality_split:
-            raise ValueError("localized GEMM launch requires locality-enabled configs")
-        if fc1_cfg.locality_split != int(LocalitySplit.WEIGHTS_OUTPUT):
-            raise ValueError("localized FC1 must split weights and output")
-        if fc2_cfg.locality_split != int(expected_fc2_split):
-            raise ValueError(
-                f"localized FC2 must use locality_split={int(expected_fc2_split)}"
-            )
-        if fc1_cfg.use_pdl and not _pdl_wait_completed_before_tasks(fc1_cfg):
-            raise ValueError(
-                "localized FC1 requires a kernel-entry wait when PDL is enabled"
-            )
+        _check_localized_pair(fc1_cfg, fc2_cfg, self._partition_strategy)
 
         def merge_sides(
             ios: list[dict[str, Any]], counter_offset: int
         ) -> dict[str, Any]:
             primary, secondary = ios
-            side_specific = {
-                "a_dp",
-                "b_dp",
-                "sfa_dp",
-                "sfb_dp",
-                "c0_dp",
-                "sf_c_dp",
-                "sf_c_m_offset",
-                "_keepalive",
-            }
-            missing = object()
-            for key in primary.keys() | secondary.keys():
-                if key in side_specific:
-                    continue
-                primary_value = primary.get(key, missing)
-                secondary_value = secondary.get(key, missing)
-                is_scalar = (
-                    key == "cfg"
-                    or isinstance(primary_value, (bool, int))
-                    or isinstance(secondary_value, (bool, int))
-                )
-                if is_scalar and (
-                    primary_value is missing
-                    or secondary_value is missing
-                    or primary_value != secondary_value
-                ):
-                    raise ValueError(
-                        f"localized side IO field {key!r} must match: "
-                        f"{primary_value!r} != {secondary_value!r}"
-                    )
+            _check_localized_side_ios(primary, secondary)
             counter0, counter1 = _locality_counter_views(partition, counter_offset)
             counter0_dp = make_ptr(
                 cutlass.Int32,
@@ -1510,13 +1580,11 @@ class _PrimsTsMoERunnerMixin:
     def _check_localized_tactic(self, fc1_cfg, fc2_cfg) -> None:
         if not self._is_localized:
             return
-        if not fc1_cfg.is_persistent or not fc2_cfg.is_persistent:
-            raise ValueError("single-kernel localization requires persistent tactics")
-        if (
-            fc1_cfg.fallback_cluster_shape is not None
-            or fc2_cfg.fallback_cluster_shape is not None
-        ):
-            raise ValueError("single-kernel localization requires fixed cluster shapes")
+        from ..batched_gemm.batched_gemm_config import validate_locality_config
+
+        _check_localized_pair(fc1_cfg, fc2_cfg, self._partition_strategy)
+        validate_locality_config(fc1_cfg)
+        validate_locality_config(fc2_cfg)
 
     def _filter_partition_geometry_tactics(
         self, tactics: List[Any], inputs: List[torch.Tensor], cache_key: tuple
@@ -3900,14 +3968,13 @@ class _PartitionedPrimsTsRunnerMixin:
     def _precompile_tactic_compile_only(
         self, inputs: List[torch.Tensor], tactic: Any, **kwargs
     ) -> None:
-        if not self._is_localized:
-            self.forward(inputs, tactic=tactic, **kwargs)
-            torch.cuda.current_stream(
-                device=MoeRunnerInputs.from_list(inputs).hidden_states.device
-            ).synchronize()
-            return
-        kwargs["_prims_ts_compile_only"] = True
+        if self._is_localized:
+            kwargs["_prims_ts_compile_only"] = True
+            kwargs["routing_replay_out"] = None
         self.forward(inputs, tactic=tactic, **kwargs)
+        torch.cuda.current_stream(
+            device=MoeRunnerInputs.from_list(inputs).hidden_states.device
+        ).synchronize()
 
     def forward(self, inputs: List[torch.Tensor], tactic: Any = -1, **kwargs):
         # The autotuner falls back to -1 without consulting get_valid_tactics, and the

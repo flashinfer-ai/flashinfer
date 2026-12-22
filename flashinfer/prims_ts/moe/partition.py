@@ -313,9 +313,11 @@ class MoeLocalizedKernelResources:
 
     Routing zeroes the counters before FC1 may claim work. Eager launches are
     ordered across caller streams: moving to a new stream makes it wait for the
-    previous one. A handle may also back any number of non-concurrent graph
-    captures. Concurrent use, including concurrent graph replays, requires
-    distinct handles.
+    previous one. The caller stream should span the full device rather than a
+    green-context SM partition, because the persistent grid is sized for all
+    SMs and spans both locality domains. A handle may also back any number of
+    non-concurrent graph captures. Concurrent use, including concurrent graph
+    replays, requires distinct handles.
     """
 
     device: torch.device | str | int | None = None

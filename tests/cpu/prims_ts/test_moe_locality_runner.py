@@ -35,6 +35,7 @@ from flashinfer.prims_ts.moe.runner import (
     PrimsTsPartitionedMxfp4Mxfp8MoERunner,
     _PartitionedPrimsTsRunnerMixin,
     _PrimsTsMoERunnerMixin,
+    _check_localized_side_ios,
     _locality_counter_views,
     _partition_stream_topology,
 )
@@ -93,34 +94,62 @@ def test_localized_pdl_pair_preserves_fc1_entry_wait_contract(split_fc2_activati
     assert localized.fc2.cfg.kwargs["skip_early_exit_pdl"] == 1
 
 
+def _make_locality_cfg(**overrides):
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
+        BatchMode,
+        TileScheduler,
+        make_config,
+    )
+
+    values = dict(
+        batch_mode=int(BatchMode.BATCH_N),
+        tile_scheduler=int(TileScheduler.PERSISTENT),
+        use_early_exit=1,
+        use_clc_fast_drain=0,
+        locality_split=int(LocalitySplit.WEIGHTS_OUTPUT),
+    )
+    values.update(overrides)
+    return make_config(**values)
+
+
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "use_early_exit,skip_early_exit_pdl",
-    [(1, 1), (0, 0)],
-    ids=["skips-entry-wait", "no-early-exit"],
+    [(1, 1), (0, 0), (None, 0)],
+    ids=["skips-entry-wait", "no-early-exit", "omitted-early-exit"],
 )
 def test_localized_fc1_rejects_missing_pdl_entry_wait(
     use_early_exit, skip_early_exit_pdl
 ):
-    pdl = dict(
-        use_pdl=1,
-        use_early_exit=use_early_exit,
-        skip_early_exit_pdl=skip_early_exit_pdl,
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import (
+        BatchMode,
+        TileScheduler,
     )
-    error = "localized FC1 requires a kernel-entry wait when PDL is enabled"
-    with pytest.raises(ValueError, match=error):
-        with_locality_overrides(_pair(**pdl), split_fc2_activations=False)
 
-    # Bypass the mapper to test the guard on the final launch config.
+    pdl = dict(use_pdl=1, skip_early_exit_pdl=skip_early_exit_pdl)
+    if use_early_exit is not None:
+        pdl["use_early_exit"] = use_early_exit
+
+    error = "localized FC1 requires a kernel-entry wait when PDL is enabled"
     runner = _FilterRunner((("single_kernel", 198, 2),))
-    localized = dict(
-        uses_locality_split=True, locality_split=int(LocalitySplit.WEIGHTS_OUTPUT)
+    base = dict(
+        batch_mode=int(BatchMode.BATCH_N),
+        tile_scheduler=int(TileScheduler.PERSISTENT),
     )
+    localized_pair = with_locality_overrides(
+        _pair(**base, **pdl), split_fc2_activations=False
+    )
+    fc1_cfg = localized_pair.fc1.cfg.build()
+    fc2_cfg = _make_locality_cfg()
+    with pytest.raises(ValueError, match=error):
+        runner._check_localized_tactic(fc1_cfg, fc2_cfg)
+
+    # Also test the guard on the final launch path directly.
     with pytest.raises(ValueError, match=error):
         runner._launch_localized_gemm_pair(
             partition=None,
-            fc1_ios=[{"cfg": SimpleNamespace(**localized, **pdl)}],
-            fc2_ios=[{"cfg": SimpleNamespace(**localized)}],
+            fc1_ios=[{"cfg": fc1_cfg}],
+            fc2_ios=[{"cfg": fc2_cfg}],
             fc1_label="fc1",
             fc2_label="fc2",
             caller_stream=None,
@@ -315,10 +344,12 @@ class _FilterRunner(_PartitionedPrimsTsRunnerMixin, _PrimsTsMoERunnerMixin):
 
     def _map_tactic(self, tactic, _moe_inputs, kwargs=None):
         del kwargs
-        cfg = SimpleNamespace(
-            is_persistent=tactic == "persistent",
-            fallback_cluster_shape=None,
+        from flashinfer.prims_ts.batched_gemm.batched_gemm_config import TileScheduler
+
+        scheduler = (
+            TileScheduler.PERSISTENT if tactic == "persistent" else TileScheduler.STATIC
         )
+        cfg = _make_locality_cfg(tile_scheduler=int(scheduler))
         spec = SimpleNamespace(build=lambda: cfg)
         gemm = SimpleNamespace(cfg=spec)
         return SimpleNamespace(fc1=gemm, fc2=gemm)
@@ -341,13 +372,14 @@ def test_geometry_filter_cache_separates_stream_and_single_kernel_topologies():
 
 @pytest.mark.cpu_only
 def test_explicit_static_tactic_is_rejected():
-    runner = _FilterRunner((("single_kernel", 198, 2),))
-    static_cfg = SimpleNamespace(
-        is_persistent=False,
-        fallback_cluster_shape=None,
-    )
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import TileScheduler
 
-    with pytest.raises(ValueError, match="requires persistent tactics"):
+    runner = _FilterRunner((("single_kernel", 198, 2),))
+    static_cfg = _make_locality_cfg(tile_scheduler=int(TileScheduler.STATIC))
+
+    with pytest.raises(
+        ValueError, match="locality_split requires persistent scheduling"
+    ):
         runner._check_localized_tactic(static_cfg, static_cfg)
 
 
@@ -393,14 +425,435 @@ def test_partitioned_mxfp4_mxfp8_precompile_runs_under_launch_guard(monkeypatch)
     calls = []
 
     def forward(self, inputs, tactic=-1, **kwargs):
-        calls.append((tactic, kwargs.get("_prims_ts_compile_only"), list(guard)))
+        calls.append(
+            (
+                tactic,
+                kwargs.get("_prims_ts_compile_only"),
+                kwargs.get("routing_replay_out"),
+                list(guard),
+            )
+        )
+
+    class _DummyStream:
+        def synchronize(self):
+            guard.append("sync")
 
     monkeypatch.setattr(PrimsTsMxfp4Mxfp8MoERunner, "forward", forward)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda *args, **kwargs: _DummyStream()
+    )
     inputs = [torch.empty(1)] * len(MoeRunnerInputs._FIELDS)
 
     assert runner.precompile_tactics(
-        inputs, [[1, 2]], None, partition_resources=resources
+        inputs,
+        [[1, 2]],
+        None,
+        partition_resources=resources,
+        routing_replay_out=object(),
     )
-    assert calls == [([1, 2], True, ["enter"])]
-    assert guard == ["enter", "exit"]
+    assert calls == [([1, 2], True, None, ["enter"])]
+    assert guard == ["enter", "exit", "sync"]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("strategy", ["tp_n_tp_n", "tp_n_tp_k"])
+def test_check_localized_side_ios_accepts_real_bf16_builder_ios(strategy):
+    from flashinfer.fused_moe.utils import ActivationType
+    from flashinfer.prims_ts.batched_gemm.config_types import ActKind, DType, RouteImpl
+    from flashinfer.prims_ts.moe.tensor_adapter import build_bf16_launch_io
+
+    num_experts = 2
+    num_tokens = 16
+    top_k = 1
+    hidden_size = 256
+    intermediate_size = 512
+    local_intermediate = intermediate_size // 2
+    token_cap = 32
+    activation_type = int(ActivationType.Swiglu)
+
+    fc1_cfg = _make_locality_cfg(
+        dtype_a=int(DType.BF16),
+        dtype_b=int(DType.BF16),
+        dtype_c=int(DType.BF16),
+        mma_k=16,
+        tile_k=64,
+        tile_n=16,
+        act_kind=int(ActKind.SWIGLU),
+        route_act=int(RouteImpl.TMA),
+        locality_split=int(LocalitySplit.WEIGHTS_OUTPUT),
+    )
+    fc2_cfg = _make_locality_cfg(
+        dtype_a=int(DType.BF16),
+        dtype_b=int(DType.BF16),
+        dtype_c=int(DType.BF16),
+        mma_k=16,
+        tile_k=64,
+        tile_n=16,
+        route_act=int(RouteImpl.NONE),
+        locality_split=int(
+            LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT
+            if strategy == "tp_n_tp_k"
+            else LocalitySplit.WEIGHTS_OUTPUT
+        ),
+    )
+
+    hidden_states = torch.empty((num_tokens, hidden_size), dtype=torch.bfloat16)
+    fc1_weights = [
+        torch.empty(
+            (num_experts, local_intermediate * 2, hidden_size), dtype=torch.bfloat16
+        )
+        for _ in range(2)
+    ]
+    fc2_out_w = hidden_size if strategy == "tp_n_tp_k" else hidden_size // 2
+    fc2_in_w = local_intermediate if strategy == "tp_n_tp_k" else intermediate_size
+    fc2_weights = [
+        torch.empty((num_experts, fc2_out_w, fc2_in_w), dtype=torch.bfloat16)
+        for _ in range(2)
+    ]
+    tile_idx = torch.zeros((4,), dtype=torch.int32)
+    mn_limit = torch.zeros((4,), dtype=torch.int32)
+    route_map = torch.zeros((token_cap,), dtype=torch.int32)
+    num_non_exiting_ctas = torch.tensor([1], dtype=torch.int32)
+    total_num_padded_tokens = torch.tensor([token_cap], dtype=torch.int32)
+
+    gemm1_full = torch.empty((token_cap, intermediate_size), dtype=torch.bfloat16)
+    gemm2_full = torch.empty((token_cap, hidden_size), dtype=torch.bfloat16)
+    if strategy == "tp_n_tp_n":
+        fc1_outputs = [
+            gemm1_full[:, :local_intermediate],
+            gemm1_full[:, local_intermediate:],
+        ]
+        fc1_row_stride = intermediate_size
+        fc2_activations = [gemm1_full, gemm1_full]
+        fc2_outputs = [
+            gemm2_full[:, : hidden_size // 2],
+            gemm2_full[:, hidden_size // 2 :],
+        ]
+        fc2_row_stride = hidden_size
+    else:
+        fc1_outputs = [
+            torch.empty((token_cap, local_intermediate), dtype=torch.bfloat16)
+            for _ in range(2)
+        ]
+        fc1_row_stride = None
+        fc2_activations = fc1_outputs
+        fc2_outputs = [
+            gemm2_full,
+            torch.empty((token_cap, hidden_size), dtype=torch.bfloat16),
+        ]
+        fc2_row_stride = None
+
+    common = dict(
+        hidden_states=hidden_states,
+        tile_idx=tile_idx,
+        mn_limit=mn_limit,
+        route_map=route_map,
+        num_non_exiting_ctas=num_non_exiting_ctas,
+        total_num_padded_tokens=total_num_padded_tokens,
+        routed_token_capacity=token_cap,
+        activation_type=activation_type,
+        num_experts=num_experts,
+        num_tokens=num_tokens,
+        top_k=top_k,
+    )
+    fc1_ios = [
+        build_bf16_launch_io(
+            fc="fc1",
+            cfg=fc1_cfg,
+            gemm1_weights=fc1_weights[side],
+            gemm2_weights=fc2_weights[side],
+            gemm1_output=fc1_outputs[side],
+            gemm2_output=gemm2_full,
+            intermediate_size=local_intermediate,
+            hidden_size=hidden_size,
+            c_row_stride=fc1_row_stride,
+            **common,
+        )
+        for side in range(2)
+    ]
+    fc2_ios = [
+        build_bf16_launch_io(
+            fc="fc2",
+            cfg=fc2_cfg,
+            gemm1_weights=fc1_weights[side],
+            gemm2_weights=fc2_weights[side],
+            gemm1_output=fc2_activations[side],
+            gemm2_output=fc2_outputs[side],
+            intermediate_size=fc2_in_w,
+            hidden_size=fc2_out_w,
+            c_row_stride=fc2_row_stride,
+            **common,
+        )
+        for side in range(2)
+    ]
+
+    _check_localized_side_ios(fc1_ios[0], fc1_ios[1])
+    _check_localized_side_ios(fc2_ios[0], fc2_ios[1])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("strategy", ["tp_n_tp_n", "tp_n_tp_k"])
+def test_check_localized_side_ios_accepts_real_mxfp4_mxfp8_builder_ios(strategy):
+    from flashinfer.fused_moe.utils import ActivationType
+    from flashinfer.prims_ts.batched_gemm.config_types import (
+        ActKind,
+        DType,
+        RouteImpl,
+        SfLayout,
+    )
+    from flashinfer.prims_ts.moe.tensor_adapter import build_mxfp4_mxfp8_launch_io
+
+    num_experts = 2
+    num_tokens = 16
+    top_k = 1
+    hidden_size = 256
+    intermediate_size = 512
+    local_intermediate = intermediate_size // 2
+    token_cap = 32
+    activation_type = int(ActivationType.Swiglu)
+
+    fc1_cfg = _make_locality_cfg(
+        dtype_a=int(DType.MXE2M1),
+        dtype_b=int(DType.MXE4M3),
+        dtype_c=int(DType.MXE4M3),
+        mma_m=128,
+        mma_n=16,
+        mma_k=32,
+        tile_n=16,
+        tile_k=256,
+        epi_tile_n=16,
+        act_kind=int(ActKind.SWIGLU),
+        route_act=int(RouteImpl.TMA),
+        route_sfs_act=int(RouteImpl.TMA),
+        sf_layout_a=int(SfLayout.R128c4),
+        sf_layout_b=int(SfLayout.R8c4),
+        sf_layout_c=int(SfLayout.R8c4),
+        locality_split=int(LocalitySplit.WEIGHTS_OUTPUT),
+    )
+    fc2_cfg = _make_locality_cfg(
+        dtype_a=int(DType.MXE2M1),
+        dtype_b=int(DType.MXE4M3),
+        dtype_c=int(DType.BF16),
+        mma_m=128,
+        mma_n=16,
+        mma_k=32,
+        tile_n=16,
+        tile_k=256,
+        epi_tile_n=16,
+        route_act=int(RouteImpl.NONE),
+        route_sfs_act=int(RouteImpl.NONE),
+        sf_layout_a=int(SfLayout.R128c4),
+        sf_layout_b=int(SfLayout.R8c4),
+        locality_split=int(
+            LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT
+            if strategy == "tp_n_tp_k"
+            else LocalitySplit.WEIGHTS_OUTPUT
+        ),
+    )
+
+    hidden_states = torch.empty((num_tokens, hidden_size), dtype=torch.float8_e4m3fn)
+    hidden_states_scale = torch.empty(
+        (num_tokens, hidden_size // 32), dtype=torch.uint8
+    )
+    fc1_weights = [
+        torch.empty(
+            (num_experts, local_intermediate * 2, hidden_size // 2), dtype=torch.uint8
+        )
+        for _ in range(2)
+    ]
+    fc1_scales = [
+        torch.empty(
+            (num_experts, local_intermediate * 2, hidden_size // 32), dtype=torch.uint8
+        )
+        for _ in range(2)
+    ]
+    fc2_out_w = hidden_size if strategy == "tp_n_tp_k" else hidden_size // 2
+    fc2_in_w = local_intermediate if strategy == "tp_n_tp_k" else intermediate_size
+    fc2_weights = [
+        torch.empty((num_experts, fc2_out_w, fc2_in_w // 2), dtype=torch.uint8)
+        for _ in range(2)
+    ]
+    fc2_scales = [
+        torch.empty((num_experts, fc2_out_w, fc2_in_w // 32), dtype=torch.uint8)
+        for _ in range(2)
+    ]
+    tile_idx = torch.zeros((4,), dtype=torch.int32)
+    mn_limit = torch.zeros((4,), dtype=torch.int32)
+    route_map = torch.zeros((token_cap,), dtype=torch.int32)
+    num_non_exiting_ctas = torch.tensor([1], dtype=torch.int32)
+    total_num_padded_tokens = torch.tensor([token_cap], dtype=torch.int32)
+    ones = torch.ones((num_experts,), dtype=torch.float32)
+
+    gemm1_full = torch.empty((token_cap, intermediate_size), dtype=torch.float8_e4m3fn)
+    gemm1_sf_full = torch.empty((token_cap, intermediate_size // 32), dtype=torch.uint8)
+    gemm2_full = torch.empty((token_cap, hidden_size), dtype=torch.bfloat16)
+    if strategy == "tp_n_tp_n":
+        fc1_outputs = [
+            gemm1_full[:, :local_intermediate],
+            gemm1_full[:, local_intermediate:],
+        ]
+        fc1_scales_out = [gemm1_sf_full, gemm1_sf_full]
+        fc1_sf_offsets = [0, local_intermediate]
+        fc1_row_stride = intermediate_size
+        fc2_activations = [gemm1_full, gemm1_full]
+        fc2_act_scales = [gemm1_sf_full, gemm1_sf_full]
+        fc2_outputs = [
+            gemm2_full[:, : hidden_size // 2],
+            gemm2_full[:, hidden_size // 2 :],
+        ]
+        fc2_row_stride = hidden_size
+    else:
+        fc1_outputs = [
+            torch.empty((token_cap, local_intermediate), dtype=torch.float8_e4m3fn)
+            for _ in range(2)
+        ]
+        fc1_scales_out = [
+            torch.empty((token_cap, local_intermediate // 32), dtype=torch.uint8)
+            for _ in range(2)
+        ]
+        fc1_sf_offsets = [0, 0]
+        fc1_row_stride = None
+        fc2_activations = fc1_outputs
+        fc2_act_scales = fc1_scales_out
+        fc2_outputs = [
+            gemm2_full,
+            torch.empty((token_cap, hidden_size), dtype=torch.bfloat16),
+        ]
+        fc2_row_stride = None
+
+    common = dict(
+        hidden_states=hidden_states,
+        hidden_states_scale=hidden_states_scale,
+        output1_scale_scalar=ones,
+        output1_scale_gate_scalar=ones,
+        output2_scale_scalar=ones,
+        tile_idx=tile_idx,
+        mn_limit=mn_limit,
+        route_map=route_map,
+        num_non_exiting_ctas=num_non_exiting_ctas,
+        total_num_padded_tokens=total_num_padded_tokens,
+        routed_token_capacity=token_cap,
+        activation_type=activation_type,
+        num_experts=num_experts,
+        num_tokens=num_tokens,
+        top_k=top_k,
+    )
+    fc1_ios = [
+        build_mxfp4_mxfp8_launch_io(
+            fc="fc1",
+            cfg=fc1_cfg,
+            gemm1_weights=fc1_weights[side],
+            gemm1_weights_scale=fc1_scales[side],
+            gemm2_weights=fc2_weights[side],
+            gemm2_weights_scale=fc2_scales[side],
+            gemm1_output=fc1_outputs[side],
+            gemm1_output_scale=fc1_scales_out[side],
+            gemm2_output=gemm2_full,
+            intermediate_size=local_intermediate,
+            hidden_size=hidden_size,
+            c_row_stride=fc1_row_stride,
+            sf_c_m_offset=fc1_sf_offsets[side],
+            **common,
+        )
+        for side in range(2)
+    ]
+    fc2_ios = [
+        build_mxfp4_mxfp8_launch_io(
+            fc="fc2",
+            cfg=fc2_cfg,
+            gemm1_weights=fc1_weights[side],
+            gemm1_weights_scale=fc1_scales[side],
+            gemm2_weights=fc2_weights[side],
+            gemm2_weights_scale=fc2_scales[side],
+            gemm1_output=fc2_activations[side],
+            gemm1_output_scale=fc2_act_scales[side],
+            gemm2_output=fc2_outputs[side],
+            intermediate_size=fc2_in_w,
+            hidden_size=fc2_out_w,
+            c_row_stride=fc2_row_stride,
+            **common,
+        )
+        for side in range(2)
+    ]
+
+    _check_localized_side_ios(fc1_ios[0], fc1_ios[1])
+    _check_localized_side_ios(fc2_ios[0], fc2_ios[1])
+
+
+@pytest.mark.cpu_only
+def test_check_localized_side_ios_rejects_mismatched_shared_pointers_and_tuples():
+    import cutlass
+    from cutlass.cute.runtime import make_ptr
+    from flashinfer.prims_ts.batched_gemm.config_types import RouteImpl
+
+    def ptr(addr: int, dtype=cutlass.BFloat16):
+        return make_ptr(dtype, addr, cutlass.AddressSpace.gmem, assumed_align=16)
+
+    def make_pair(cfg):
+        base = dict(
+            cfg=cfg,
+            shape=(128, 32, 256, 2, 16),
+            b_dp=ptr(0x3000),
+            sfb_dp=ptr(0x4000),
+            tile_idx_dp=ptr(0x5000, cutlass.Int32),
+            act_dp=ptr(0x6000),
+        )
+        p0 = {
+            **base,
+            "a_dp": ptr(0x1000),
+            "c0_dp": ptr(0x2000),
+            "bias_dp": ptr(0x2000, cutlass.Float32),
+        }
+        p1 = {
+            **base,
+            "a_dp": ptr(0x1100),
+            "c0_dp": ptr(0x2100),
+            "bias_dp": ptr(0x2100, cutlass.Float32),
+        }
+        return p0, p1
+
+    cfg_no_split = _make_locality_cfg(
+        route_act=int(RouteImpl.NONE),
+        locality_split=int(LocalitySplit.WEIGHTS_OUTPUT),
+    )
+    p0, p1 = make_pair(cfg_no_split)
+    _check_localized_side_ios(p0, p1)
+
+    # Mismatched non-placeholder shared pointer raises.
+    bad = {**p1, "tile_idx_dp": ptr(0x5100, cutlass.Int32)}
+    with pytest.raises(ValueError, match="tile_idx_dp"):
+        _check_localized_side_ios(p0, bad)
+
+    # Placeholder alias with mismatched dtype raises.
+    bad_dtype = {**p1, "bias_dp": ptr(0x2100, cutlass.BFloat16)}
+    with pytest.raises(ValueError, match="bias_dp"):
+        _check_localized_side_ios(p0, bad_dtype)
+
+    # Mismatched tuple raises.
+    bad_shape = {**p1, "shape": (128, 64, 256, 2, 16)}
+    with pytest.raises(ValueError, match="shape"):
+        _check_localized_side_ios(p0, bad_shape)
+
+    # b_dp and sfb_dp must match when not splitting activation operands.
+    with pytest.raises(ValueError, match="b_dp"):
+        _check_localized_side_ios(p0, {**p1, "b_dp": ptr(0x3100)})
+    with pytest.raises(ValueError, match="sfb_dp"):
+        _check_localized_side_ios(p0, {**p1, "sfb_dp": ptr(0x4100)})
+
+    # act_dp may differ when gather is off, but must match when gather is on.
+    _check_localized_side_ios(p0, {**p1, "act_dp": ptr(0x6100)})
+    cfg_gather = _make_locality_cfg(
+        route_act=int(RouteImpl.LDGSTS),
+        locality_split=int(LocalitySplit.WEIGHTS_OUTPUT),
+    )
+    g0, g1 = make_pair(cfg_gather)
+    with pytest.raises(ValueError, match="act_dp"):
+        _check_localized_side_ios(g0, {**g1, "act_dp": ptr(0x6100)})
+
+    # b_dp and sfb_dp may differ when splitting activation operands.
+    cfg_split = _make_locality_cfg(
+        route_act=int(RouteImpl.NONE),
+        locality_split=int(LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT),
+    )
+    s0, s1 = make_pair(cfg_split)
+    _check_localized_side_ios(s0, {**s1, "b_dp": ptr(0x3100), "sfb_dp": ptr(0x4100)})

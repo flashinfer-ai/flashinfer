@@ -267,12 +267,17 @@ def _pdl_epilogue_waits(cfg: BatchedGemmConfig) -> bool:
     weights), the expert's scales and bias, and any per-token scales. Under
     ``skip_early_exit_pdl`` only a per-token activation scale can come from the
     predecessor: the routing outputs fall under the option's precondition and
-    the rest are static per-expert operands. Every other task-level-wait config
-    waits.
+    the rest are static per-expert operands. Locality configs also wait in the
+    epilogue because it owns the dependent-grid trigger across every CTA.
+    Every other task-level-wait config waits.
     """
     if not _pdl_task_waits(cfg):
         return False
-    return bool(not cfg.skip_early_exit_pdl or _epilogue_reads_token_scale(cfg))
+    return bool(
+        cfg.uses_locality_split
+        or not cfg.skip_early_exit_pdl
+        or _epilogue_reads_token_scale(cfg)
+    )
 
 
 def _register_pipeline_smem_resources(smem_allocator, *resources) -> None:
@@ -1452,6 +1457,10 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
     # The epilogue too, unless it reads only what _pdl_epilogue_waits allows.
     epilogue_pdl_wait_resource = pdl_wait_resource if _pdl_epilogue_waits(cfg) else None
     pdl_launch_resource = PdlLaunchBarrier(name="PdlLaunch") if cfg.use_pdl else None
+    load_pdl_launch_resource = None if cfg.uses_locality_split else pdl_launch_resource
+    epilogue_pdl_launch_resource = (
+        pdl_launch_resource if cfg.uses_locality_split else None
+    )
 
     # Tasks: LoadA/LoadB (or Gather replacing one of them), MMA, Epilogue
     proxy_cluster = (
@@ -1485,7 +1494,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 work_queue,
                 num_k_tiles,
                 pdl_wait_resource=pdl_wait_resource,
-                pdl_launch_resource=pdl_launch_resource,
+                pdl_launch_resource=load_pdl_launch_resource,
             )
             smem_b = smem_gather
             task_list = [load_a, gather]
@@ -1497,7 +1506,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 work_queue,
                 num_k_tiles,
                 pdl_wait_resource=pdl_wait_resource,
-                pdl_launch_resource=pdl_launch_resource,
+                pdl_launch_resource=load_pdl_launch_resource,
             )
             load_b = create_load_b_task(
                 cfg,
@@ -1536,7 +1545,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 work_queue,
                 num_k_tiles,
                 pdl_wait_resource=pdl_wait_resource,
-                pdl_launch_resource=pdl_launch_resource,
+                pdl_launch_resource=load_pdl_launch_resource,
             )
             smem_b = smem_tma_gather
             task_list = [load_a, load_b]
@@ -1549,7 +1558,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 num_k_tiles,
                 work_throttle=work_throttle,
                 pdl_wait_resource=pdl_wait_resource,
-                pdl_launch_resource=pdl_launch_resource,
+                pdl_launch_resource=load_pdl_launch_resource,
             )
             load_b = create_load_b_task(
                 cfg,
@@ -1572,7 +1581,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
             pdl_wait_resource=(
                 weight_pdl_wait_resource if cfg.is_swap_ab else pdl_wait_resource
             ),
-            pdl_launch_resource=None if cfg.is_swap_ab else pdl_launch_resource,
+            pdl_launch_resource=None if cfg.is_swap_ab else load_pdl_launch_resource,
         )
         load_b = create_load_b_task(
             cfg,
@@ -1583,7 +1592,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
             pdl_wait_resource=(
                 pdl_wait_resource if cfg.is_swap_ab else weight_pdl_wait_resource
             ),
-            pdl_launch_resource=pdl_launch_resource if cfg.is_swap_ab else None,
+            pdl_launch_resource=load_pdl_launch_resource if cfg.is_swap_ab else None,
         )
         task_list = [load_a, load_b]
 
@@ -1610,7 +1619,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
             pdl_wait_resource=(
                 weight_pdl_wait_resource if cfg.is_swap_ab else pdl_wait_resource
             ),
-            pdl_launch_resource=None if cfg.is_swap_ab else pdl_launch_resource,
+            pdl_launch_resource=None if cfg.is_swap_ab else load_pdl_launch_resource,
         )
         cast_a = create_cast_a_task(
             cfg,
@@ -1717,7 +1726,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 work_queue,
                 num_k_tiles,
                 pdl_wait_resource=pdl_wait_resource,
-                pdl_launch_resource=pdl_launch_resource,
+                pdl_launch_resource=load_pdl_launch_resource,
             )
 
         if cfg.dense_fuse_tma_pipeline:
@@ -1747,7 +1756,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                     num_k_tiles,
                     operand="a",
                     pdl_wait_resource=pdl_wait_resource,
-                    pdl_launch_resource=pdl_launch_resource,
+                    pdl_launch_resource=load_pdl_launch_resource,
                 ),
                 create_non_swap_pair_task(
                     cfg,
@@ -1783,7 +1792,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                     work_queue,
                     num_k_tiles,
                     pdl_wait_resource=pdl_wait_resource,
-                    pdl_launch_resource=pdl_launch_resource,
+                    pdl_launch_resource=load_pdl_launch_resource,
                 ),
             ]
         else:
@@ -1796,7 +1805,9 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 pdl_wait_resource=(
                     weight_pdl_wait_resource if cfg.is_swap_ab else pdl_wait_resource
                 ),
-                pdl_launch_resource=None if cfg.is_swap_ab else pdl_launch_resource,
+                pdl_launch_resource=None
+                if cfg.is_swap_ab
+                else load_pdl_launch_resource,
             )
             load_sfb = create_load_sfb_task(
                 cfg,
@@ -1807,7 +1818,9 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
                 pdl_wait_resource=(
                     pdl_wait_resource if cfg.is_swap_ab else weight_pdl_wait_resource
                 ),
-                pdl_launch_resource=pdl_launch_resource if cfg.is_swap_ab else None,
+                pdl_launch_resource=load_pdl_launch_resource
+                if cfg.is_swap_ab
+                else None,
             )
             task_list += [load_sfa, load_sfb]
 
@@ -1991,7 +2004,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
             work_queue,
             num_k_tiles,
             pdl_wait_resource=pdl_wait_resource,
-            pdl_launch_resource=pdl_launch_resource,
+            pdl_launch_resource=load_pdl_launch_resource,
         )
         epi = create_epilogue_task_dsfp8(
             cfg,
@@ -2011,6 +2024,7 @@ def _build_schedule_validate(cfg, num_k_tiles=4):
             work_queue,
             num_k_tiles,
             pdl_wait_resource=epilogue_pdl_wait_resource,
+            pdl_launch_resource=epilogue_pdl_launch_resource,
         )
         task_list += [mma, epi]
 
@@ -2661,14 +2675,14 @@ def _batched_gemm_kernel_bf16_body_impl(
     prims.prefetch_tensormap(tma_b_ptr)
     if cutlass.const_expr(cfg.uses_locality_split):
         assert side1_tma_a_desc is not None
-        assert side1_tma_b_desc is not None
         assert side1_tma_c_desc is not None
         side1_tma_a_ptr = side1_tma_a_desc.get_ptr()
-        side1_tma_b_ptr = side1_tma_b_desc.get_ptr()
         side1_tma_c_ptr = side1_tma_c_desc.get_ptr()
         prims.prefetch_tensormap(side1_tma_a_ptr)
         prims.prefetch_tensormap(side1_tma_c_ptr)
         if cutlass.const_expr(cfg.splits_activation_operands):
+            assert side1_tma_b_desc is not None
+            side1_tma_b_ptr = side1_tma_b_desc.get_ptr()
             prims.prefetch_tensormap(side1_tma_b_ptr)
     if cutlass.const_expr(uses_sfa_tma_desc(cfg)):
         assert tma_sfa_desc is not None
@@ -2850,7 +2864,7 @@ def _batched_gemm_kernel_bf16_body_impl(
         if cutlass.const_expr(uses_sfb_tma_desc(cfg)):
             assert tma_sfb_desc is not None
             tma_sfb_ptr = tma_sfb_desc.get_ptr()
-            if cutlass.const_expr(cfg.uses_locality_split):
+            if cutlass.const_expr(cfg.splits_activation_operands):
                 assert side1_tma_sfb_desc is not None
                 side1_tma_sfb_ptr = side1_tma_sfb_desc.get_ptr()
         gmem_sfa = GmemSfAResource(
@@ -3393,6 +3407,12 @@ def _batched_gemm_kernel_bf16_body_impl(
     pdl_launch_resource = (
         PdlLaunchBarrier(name="PdlLaunch") if cutlass.const_expr(cfg.use_pdl) else None
     )
+    load_pdl_launch_resource = (
+        None if cutlass.const_expr(cfg.uses_locality_split) else pdl_launch_resource
+    )
+    epilogue_pdl_launch_resource = (
+        pdl_launch_resource if cutlass.const_expr(cfg.uses_locality_split) else None
+    )
 
     # Tasks
     if cutlass.const_expr(cfg.has_gather):
@@ -3418,7 +3438,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                     work_queue,
                     k_tile_cnt,
                     pdl_wait_resource=pdl_wait_resource,
-                    pdl_launch_resource=pdl_launch_resource,
+                    pdl_launch_resource=load_pdl_launch_resource,
                 )
             else:
                 load_a = create_load_a_task(
@@ -3437,7 +3457,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                     work_queue,
                     k_tile_cnt,
                     pdl_wait_resource=pdl_wait_resource,
-                    pdl_launch_resource=pdl_launch_resource,
+                    pdl_launch_resource=load_pdl_launch_resource,
                 )
             task_list = [load_a, gather]
         elif cutlass.const_expr(cfg.fuse_operand_sf_loads):
@@ -3451,7 +3471,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                 k_tile_cnt,
                 operand="a",
                 pdl_wait_resource=pdl_wait_resource,
-                pdl_launch_resource=pdl_launch_resource,
+                pdl_launch_resource=load_pdl_launch_resource,
             )
             load_b = create_non_swap_pair_task(
                 cfg,
@@ -3474,7 +3494,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                 work_queue,
                 k_tile_cnt,
                 pdl_wait_resource=pdl_wait_resource,
-                pdl_launch_resource=pdl_launch_resource,
+                pdl_launch_resource=load_pdl_launch_resource,
             )
             load_b = create_load_b_task(
                 cfg,
@@ -3500,7 +3520,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                 else pdl_wait_resource
             ),
             pdl_launch_resource=(
-                None if cutlass.const_expr(cfg.is_swap_ab) else pdl_launch_resource
+                None if cutlass.const_expr(cfg.is_swap_ab) else load_pdl_launch_resource
             ),
         )
         load_b = create_load_b_task(
@@ -3515,7 +3535,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                 else weight_pdl_wait_resource
             ),
             pdl_launch_resource=(
-                pdl_launch_resource if cutlass.const_expr(cfg.is_swap_ab) else None
+                load_pdl_launch_resource if cutlass.const_expr(cfg.is_swap_ab) else None
             ),
         )
         task_list = [load_a, load_b]
@@ -3533,7 +3553,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                 else pdl_wait_resource
             ),
             pdl_launch_resource=(
-                None if cutlass.const_expr(cfg.is_swap_ab) else pdl_launch_resource
+                None if cutlass.const_expr(cfg.is_swap_ab) else load_pdl_launch_resource
             ),
         )
         cast_a = create_cast_a_task(
@@ -3561,7 +3581,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                 else pdl_wait_resource
             ),
             pdl_launch_resource=(
-                None if cutlass.const_expr(cfg.is_swap_ab) else pdl_launch_resource
+                None if cutlass.const_expr(cfg.is_swap_ab) else load_pdl_launch_resource
             ),
         )
         load_sfb = create_load_sfb_task(
@@ -3576,7 +3596,7 @@ def _batched_gemm_kernel_bf16_body_impl(
                 else weight_pdl_wait_resource
             ),
             pdl_launch_resource=(
-                pdl_launch_resource if cutlass.const_expr(cfg.is_swap_ab) else None
+                load_pdl_launch_resource if cutlass.const_expr(cfg.is_swap_ab) else None
             ),
         )
         task_list += [load_sfa, load_sfb]
@@ -3746,7 +3766,7 @@ def _batched_gemm_kernel_bf16_body_impl(
             work_queue,
             k_tile_cnt,
             pdl_wait_resource=pdl_wait_resource,
-            pdl_launch_resource=pdl_launch_resource,
+            pdl_launch_resource=load_pdl_launch_resource,
         )
         epi = create_epilogue_task_dsfp8(
             cfg,
@@ -3766,6 +3786,7 @@ def _batched_gemm_kernel_bf16_body_impl(
             work_queue,
             k_tile_cnt,
             pdl_wait_resource=epilogue_pdl_wait_resource,
+            pdl_launch_resource=epilogue_pdl_launch_resource,
         )
         task_list += [mma, epi]
 
@@ -4287,8 +4308,6 @@ def _make_operand_descs(
     tma_desc_storage,
     prepare_only,
     side,
-    reuse_b_desc=None,
-    reuse_sfb_desc=None,
     reuse_activation_operands=False,
 ):
     """Build one side's operand descriptors and output views."""
@@ -4434,7 +4453,7 @@ def _make_operand_descs(
             tma_format=tma_format_a,
         )
 
-    tma_b_desc = reuse_b_desc
+    tma_b_desc = None
     if cutlass.const_expr(not reuse_activation_operands):
         if cutlass.const_expr(cfg.uses_block_major_k_weight_b):
             b_block_k = cfg.block_major_k_elems
@@ -4526,7 +4545,7 @@ def _make_operand_descs(
     # SF TMA descriptors (only for FP4/FP8/CastA with scale factors).
     # E8M0 scale factors are packed 2 per uint16 for TMA transport.
     tma_sfa_desc = None
-    tma_sfb_desc = reuse_sfb_desc
+    tma_sfb_desc = None
     if cutlass.const_expr(cfg.has_scale_factor_a):
         sf_vec_size = cfg.input_sf_block_size_a
         sf_tma_ptr_dtype = cutlass.Uint8
@@ -5194,8 +5213,6 @@ def gemm(
             tma_desc_storage=tma_desc_storage,
             prepare_only=prepare_only,
             side=1,
-            reuse_b_desc=tma_b_desc,
-            reuse_sfb_desc=tma_sfb_desc,
             reuse_activation_operands=not cfg.splits_activation_operands,
         )
 

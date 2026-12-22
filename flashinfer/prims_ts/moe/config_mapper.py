@@ -1422,15 +1422,6 @@ def with_locality_overrides(
     """Apply the scheduler settings required by single-kernel localization."""
     from ..batched_gemm.config_types import LocalitySplit
 
-    fc1_kwargs = pair.fc1.cfg.kwargs
-    if fc1_kwargs.get("use_pdl", 0) and (
-        fc1_kwargs.get("skip_early_exit_pdl", 0)
-        or not fc1_kwargs.get("use_early_exit", 1)
-    ):
-        raise ValueError(
-            "localized FC1 requires a kernel-entry wait when PDL is enabled"
-        )
-
     pair = _with_spec_overrides_pair(
         pair,
         locality_split=int(LocalitySplit.WEIGHTS_OUTPUT),

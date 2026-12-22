@@ -3762,52 +3762,8 @@ def resolve_problem_config(cfg: BatchedGemmConfig, problem_k: int) -> BatchedGem
     return result
 
 
-def validate_config(
-    cfg: BatchedGemmConfig,
-    problem_mnk: tuple[int, int, int] | None = None,
-) -> None:
-    """Validate config before kernel launch.  Raises ValueError for invalid
-    or unsupported combinations, RuntimeError for untested-but-plausible ones.
-
-    Called at the top of kernel assembly (both validation and GPU paths).
-    """
-    # ── Hard errors: combinations that are known to fail or are nonsensical ──
-
-    if cfg.batch_mode not in (int(BatchMode.BATCH_N), int(BatchMode.BATCH_M)):
-        raise ValueError(f"batch_mode must be BATCH_N or BATCH_M, got {cfg.batch_mode}")
-
-    if cfg.weight_layout_kind not in (
-        int(WeightLayout.MajorK),
-        int(WeightLayout.BlockMajorK),
-    ):
-        if cfg.weight_layout_kind == int(WeightLayout.MajorMn):
-            raise ValueError("weight_layout=MajorMn is not supported by Prims-TS")
-        raise ValueError(f"Unsupported weight_layout={cfg.weight_layout}")
-
-    _validate_binary_config_option(
-        "transpose_mma_output",
-        cfg.transpose_mma_output,
-    )
-    _validate_binary_config_option(
-        "use_shuffled_matrix",
-        cfg.use_shuffled_matrix,
-    )
-    if cfg.transpose_mma_output != int(cfg.is_swap_ab):
-        raise ValueError(
-            "transpose_mma_output must match the batch_mode-selected swap_ab "
-            f"path, got transpose_mma_output={cfg.transpose_mma_output}, "
-            f"batch_mode={BatchMode(cfg.batch_mode).name}"
-        )
-
-    if cfg.tile_scheduler not in (
-        int(TileScheduler.STATIC),
-        int(TileScheduler.PERSISTENT),
-        int(TileScheduler.STATIC_PERSISTENT),
-    ):
-        raise ValueError(
-            f"tile_scheduler must be STATIC, PERSISTENT or STATIC_PERSISTENT, got {cfg.tile_scheduler}"
-        )
-
+def validate_locality_config(cfg: BatchedGemmConfig) -> None:
+    """Validate single-kernel locality configuration invariants."""
     if cfg.locality_split not in (
         int(LocalitySplit.OFF),
         int(LocalitySplit.WEIGHTS_OUTPUT),
@@ -3862,6 +3818,55 @@ def validate_config(
                 )
         if cfg.use_deepseek_fp8:
             raise ValueError("locality_split does not support DeepSeek FP8 scales")
+
+
+def validate_config(
+    cfg: BatchedGemmConfig,
+    problem_mnk: tuple[int, int, int] | None = None,
+) -> None:
+    """Validate config before kernel launch.  Raises ValueError for invalid
+    or unsupported combinations, RuntimeError for untested-but-plausible ones.
+
+    Called at the top of kernel assembly (both validation and GPU paths).
+    """
+    # ── Hard errors: combinations that are known to fail or are nonsensical ──
+
+    if cfg.batch_mode not in (int(BatchMode.BATCH_N), int(BatchMode.BATCH_M)):
+        raise ValueError(f"batch_mode must be BATCH_N or BATCH_M, got {cfg.batch_mode}")
+
+    if cfg.weight_layout_kind not in (
+        int(WeightLayout.MajorK),
+        int(WeightLayout.BlockMajorK),
+    ):
+        if cfg.weight_layout_kind == int(WeightLayout.MajorMn):
+            raise ValueError("weight_layout=MajorMn is not supported by Prims-TS")
+        raise ValueError(f"Unsupported weight_layout={cfg.weight_layout}")
+
+    _validate_binary_config_option(
+        "transpose_mma_output",
+        cfg.transpose_mma_output,
+    )
+    _validate_binary_config_option(
+        "use_shuffled_matrix",
+        cfg.use_shuffled_matrix,
+    )
+    if cfg.transpose_mma_output != int(cfg.is_swap_ab):
+        raise ValueError(
+            "transpose_mma_output must match the batch_mode-selected swap_ab "
+            f"path, got transpose_mma_output={cfg.transpose_mma_output}, "
+            f"batch_mode={BatchMode(cfg.batch_mode).name}"
+        )
+
+    if cfg.tile_scheduler not in (
+        int(TileScheduler.STATIC),
+        int(TileScheduler.PERSISTENT),
+        int(TileScheduler.STATIC_PERSISTENT),
+    ):
+        raise ValueError(
+            f"tile_scheduler must be STATIC, PERSISTENT or STATIC_PERSISTENT, got {cfg.tile_scheduler}"
+        )
+
+    validate_locality_config(cfg)
 
     if cfg.cta_raster_order not in (
         int(CtaRasterOrder.ALONG_M),
