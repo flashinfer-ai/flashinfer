@@ -1583,12 +1583,17 @@ class _PrimsTsMoERunnerMixin:
                 )
 
         tactics = _node_rank_rotated(tactics)
-        # Run serially: the DSL's trace-time bytecode rewriting leaks callee
-        # rewriting into other threads, which then evaluate config helpers
-        # outside a trace and segfault. Threads add no parallelism, because task_scheduling_scope()
-        # already serializes every compile.
-        for tactic in tactics:
-            _precompile_one(tactic)
+        # Threads can overlap tactic preparation and cache loads. CuTe compiler
+        # entry is serialized within a process; different ranks compile independently.
+        max_workers = min(4, max(1, len(tactics)))
+        if max_workers == 1 or len(tactics) <= 1:
+            for tactic in tactics:
+                _precompile_one(tactic)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                list(pool.map(_precompile_one, tactics))
         return True
 
 
