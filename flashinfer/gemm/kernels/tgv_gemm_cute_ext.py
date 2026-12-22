@@ -117,7 +117,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass.cute import experimental as cute_ext
 import cutlass.utils as utils
-from cutlass.cute.runtime import from_dlpack, make_fake_stream
+from cutlass.cute.runtime import from_dlpack, make_fake_stream, make_fake_tensor
 from cutlass.cute.nvgpu import tcgen05
 import cutlass.utils.blackwell_helpers as sm100_utils
 
@@ -1372,38 +1372,110 @@ def _get_compiled_cute_ext_kernel(
             f"TGV cute_ext output supports {list(_TORCH_TO_CUTLASS_OUT_DTYPE)}; got {c_dtype}."
         )
 
-    gemm = TgvGemmCuteExtKernel(
-        acc_dtype=cutlass.Float32,
-        cta_m=cta_m,
-        cta_n=cta_n,
-        cta_k=cta_k,
-        num_ab_stage=num_ab_stage,
-        use_2cta=use_2cta,
-        use_pdl=use_pdl,
-        has_bias=has_bias,
-        arch=arch,
-        peer_store=peer_store,
-        out_dtype=_TORCH_TO_CUTLASS_OUT_DTYPE[c_dtype],
-    )
+    compile_fn = _make_compile_fn(key, peer_args)
 
-    a_, b_, c_, bias_ = _make_compile_repr_tensors(
-        dtype,
-        c_dtype,
-        has_bias,
-        a_leading,
-        b_leading,
-        c_leading,
-    )
-    fake_stream = make_fake_stream()
+    if peer_store is None:
+        # Shape-independent (mark_layout_dynamic), so one object per config
+        # serves every GEMM shape across processes.
+        from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 
-    if has_bias:
-        compiled = cute_ext.compile(_bmm_bias, gemm, a_, b_, c_, bias_, fake_stream)
+        compiled = build_and_load_cute_dsl_kernel(
+            "tgv_gemm_cute_ext",
+            _disk_kernel_name(key),
+            compile_fn,
+            extra_key_files=_cache_key_files(),
+            enable_tvm_ffi=False,
+        )
     else:
-        extra = () if peer_store is None else (peer_args,)
-        compiled = cute_ext.compile(_bmm_no_bias, gemm, a_, b_, c_, fake_stream, *extra)
+        # peer_args is captured at trace time; keep it in-process.
+        compiled = compile_fn()
 
     _TGV_CUTE_EXT_COMPILE_CACHE[key] = compiled
     return compiled
+
+
+def _make_compile_fn(key, peer_args=None):
+    """Zero-argument closure compiling the kernel for ``key``.
+
+    Without a peer store it traces fake tensors, so it needs no GPU and can
+    run in the precompile workers and the jit-cache provider build.
+    """
+    (dtype, c_dtype, cta_m, cta_n, cta_k, num_ab_stage, use_2cta, use_pdl,
+     has_bias, a_leading, b_leading, c_leading, arch, peer_store) = key  # fmt: skip
+
+    def compile_fn():
+        gemm = TgvGemmCuteExtKernel(
+            acc_dtype=cutlass.Float32,
+            cta_m=cta_m,
+            cta_n=cta_n,
+            cta_k=cta_k,
+            num_ab_stage=num_ab_stage,
+            use_2cta=use_2cta,
+            use_pdl=use_pdl,
+            has_bias=has_bias,
+            arch=arch,
+            peer_store=peer_store,
+            out_dtype=_TORCH_TO_CUTLASS_OUT_DTYPE[c_dtype],
+        )
+        make = (
+            _make_compile_repr_tensors
+            if peer_store is not None
+            else _make_fake_compile_tensors
+        )
+        a_, b_, c_, bias_ = make(
+            dtype, c_dtype, has_bias, a_leading, b_leading, c_leading
+        )
+        fake_stream = make_fake_stream()
+        if has_bias:
+            return cute_ext.compile(_bmm_bias, gemm, a_, b_, c_, bias_, fake_stream)
+        extra = () if peer_store is None else (peer_args,)
+        return cute_ext.compile(_bmm_no_bias, gemm, a_, b_, c_, fake_stream, *extra)
+
+    return compile_fn
+
+
+def _make_fake_compile_tensors(
+    dtype, c_dtype, has_bias, a_leading, b_leading, c_leading
+):
+    """Device-free stand-ins for ``_make_compile_repr_tensors``: every extent
+    and non-unit stride dynamic, the leading dim stride 1, 32-byte aligned;
+    the bias broadcast with strides (0, 1, 0)."""
+
+    def fake(element, leading):
+        return make_fake_tensor(
+            element,
+            tuple(cute.sym_int() for _ in range(3)),
+            tuple(1 if d == leading else cute.sym_int(width=64) for d in range(3)),
+            assumed_align=32,
+        )
+
+    elem = _TORCH_TO_CUTLASS_DTYPE[dtype]
+    a_ = fake(elem, a_leading)
+    b_ = fake(elem, b_leading)
+    c_ = fake(_TORCH_TO_CUTLASS_OUT_DTYPE[c_dtype], c_leading)
+    if not has_bias:
+        return a_, b_, c_, None
+    bias_ = make_fake_tensor(
+        elem, tuple(cute.sym_int() for _ in range(3)), (0, 1, 0), assumed_align=2
+    )
+    return a_, b_, c_, bias_
+
+
+def _cache_key_files() -> Tuple[str, ...]:
+    from . import dense_bf16_gemm_sm100_splitk
+
+    return (__file__, *dense_bf16_gemm_sm100_splitk._cache_key_files())
+
+
+def _disk_kernel_name(key) -> str:
+    (dtype, c_dtype, cta_m, cta_n, cta_k, stages, use_2cta, use_pdl, has_bias,
+     a_lead, b_lead, c_lead, arch, _peer_store) = key  # fmt: skip
+    dt = str(dtype).removeprefix("torch.")
+    cdt = str(c_dtype).removeprefix("torch.")
+    return (
+        f"{dt}_{cdt}_m{cta_m}_n{cta_n}_k{cta_k}_s{stages}_c{int(use_2cta)}"
+        f"_pdl{int(use_pdl)}_b{int(has_bias)}_l{a_lead}{b_lead}{c_lead}_{arch}"
+    )
 
 
 # =====================================================================

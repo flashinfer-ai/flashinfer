@@ -2122,7 +2122,7 @@ def to_cute_tensors(
 
     a_ = _gmem_ptr_from_torch(A, 16)
     b_ = _gmem_ptr_from_torch(B, 16)
-    sfa_ = _gmem_ptr_from_torch(SFA, 32)
+    sfa_ = _gmem_ptr_from_torch(SFA, 16)
     sfb_ = _gmem_ptr_from_torch(SFB, 16)
     c_ = _gmem_ptr_from_torch(C, 16)
     scale_ = _gmem_ptr_from_torch(scale, 4) if scale is not None else None

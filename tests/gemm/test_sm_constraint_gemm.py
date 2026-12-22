@@ -185,3 +185,57 @@ def print_max_diff_on_failure(target1, target2, out_dtype):
         max_diff_index = torch.unravel_index(max_diff_index, target1.shape)
     print(f"target1[max_diff_index]: {target1[max_diff_index]}")
     print(f"target2[max_diff_index]: {target2[max_diff_index]}")
+
+
+@pytest.mark.parametrize(
+    "M,N,K,dtype,out_dtype",
+    [
+        (64, 64, 0, torch.bfloat16, None),
+        (64, 0, 64, torch.bfloat16, None),
+        (64, 64, 12, torch.bfloat16, None),
+        (64, 12, 64, torch.bfloat16, None),
+        (64, 64, 20, torch.float16, None),
+        (64, 64, 24, torch.float8_e4m3fn, None),
+        (64, 20, 64, torch.float8_e4m3fn, torch.bfloat16),
+        (64, 24, 64, torch.float8_e4m3fn, torch.float8_e4m3fn),
+    ],
+)
+def test_gemm_descriptor_persistent_rejects_unaligned_tma_strides(
+    M, N, K, dtype, out_dtype
+):
+    a = torch.randn((M, K), device="cuda", dtype=torch.float16).to(dtype)
+    b = torch.randn((N, K), device="cuda", dtype=torch.float16).to(dtype)
+    with pytest.raises(AssertionError, match="multiple of 16 bytes"):
+        flashinfer.triton.sm_constraint_gemm.gemm_descriptor_persistent(
+            a, b, out_dtype=out_dtype
+        )
+
+
+@pytest.mark.parametrize("N", [8, 24])
+def test_gemm_descriptor_persistent_fp8_bf16_out_aligned_and_c_dtype_check(N):
+    compute_capability = get_compute_capability(torch.device(device="cuda"))
+    if compute_capability[0] != 9:
+        pytest.skip("These tests are only guaranteed to work on Hopper GPUs.")
+
+    # FP8 inputs with BF16 output: N=8 (16B exact boundary) and N=24 (48B) are 16B aligned.
+    # Pass an explicit zeroed output buffer to avoid pre-existing `beta == 0` epilogue
+    # reads of uninitialized `torch.empty` memory (tracked in #4724 / #4725).
+    a = torch.randn((64, 64), device="cuda", dtype=torch.float16).to(
+        torch.float8_e4m3fn
+    )
+    b = torch.randn((N, 64), device="cuda", dtype=torch.float16).to(torch.float8_e4m3fn)
+    c = torch.zeros((64, N), device="cuda", dtype=torch.bfloat16)
+    out = flashinfer.triton.sm_constraint_gemm.gemm_descriptor_persistent(
+        a, b, c=c, out_dtype=torch.bfloat16
+    )
+    ref = torch.matmul(a.float(), b.float().T).to(torch.bfloat16)
+    assert not torch.isnan(out).any()
+    torch.testing.assert_close(out, ref, atol=1.0, rtol=1e-1)
+
+    c_wrong = torch.empty((64, N), device="cuda", dtype=torch.float16)
+    with pytest.raises(
+        AssertionError, match="Incompatible dtypes between c and out_dtype"
+    ):
+        flashinfer.triton.sm_constraint_gemm.gemm_descriptor_persistent(
+            a, b, c=c_wrong, out_dtype=torch.bfloat16
+        )
