@@ -92,18 +92,7 @@ class BatchInvariantMxfp8Runner(BatchInvariantFp8BlockRunner):
         super().__init__(config, device)
         self._in_fmt: Optional[str] = None
 
-    # ---- support ---------------------------------------------------------------------------------------------------
-    def _check_support(self) -> None:
-        # the pack's layout flag first (a rule of the configuration alone, before the device is consulted): the pack's
-        # scales are the token-major rows, so the flag names a layout the class does not take
-        if self.config.quant.swizzled_scale_factors is True:
-            raise unsupported(
-                self.CLASS,
-                "QuantConfig(swizzled_scale_factors=True)",
-                "the token-major linear scale layout of the canonical MXFP8 pack (swizzled_scale_factors unset or False)",
-            )
-        super()._check_support()
-
+    # ---- build -----------------------------------------------------------------------------------------------------
     def _build(self) -> None:
         super()._build()
         from .api_mxfp8 import mx_class_of

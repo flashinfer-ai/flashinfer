@@ -74,13 +74,14 @@ def test_p3_words_match_low_half_lcg():
     assert torch.equal(decode_codes(P3, seeds), _nibbles(low, 4))
 
 
-def test_decode_folds_signed_scales_per_group():
+@pytest.mark.parametrize("group", [64, 128, 256])
+def test_decode_folds_signed_scales_per_group(group):
     g = torch.Generator().manual_seed(7)
-    seeds = torch.randint(65536, (2, 32), generator=g).to(torch.uint16)
+    seeds = torch.randint(65536, (2, 2 * group // 8), generator=g).to(torch.uint16)
     scales = torch.tensor([[0.5, -0.25], [-0.0, 2.0]]).to(torch.float8_e4m3fn)
-    out = decode(P2, seeds, scales, 128)
+    out = decode(P2, seeds, scales, group)
     values = torch.tensor(E2M1_VALUES)[decode_codes(P2, seeds)]
-    assert torch.equal(out, values * scales.float().repeat_interleave(128, -1))
+    assert torch.equal(out, values * scales.float().repeat_interleave(group, -1))
     with pytest.raises(ValueError):
         decode(P2, seeds, scales, 8)
 
@@ -235,7 +236,7 @@ def test_dense_codec_names_carry_the_p1_codebook():
         "prq3_g16",
     ]
     assert list(module.PRQ_DENSE_CODECS)[:9] == plain
-    for group in (128, 32, 16):
+    for group in (16, 32, 64, 128, 256):
         base = "prq1" if group == 128 else f"prq1_g{group}"
         for book in ("dual32", "lcg64", "knuth64"):
             name = module.prq_codec_name("prq1", group, book)
@@ -252,8 +253,6 @@ def test_dense_codec_names_carry_the_p1_codebook():
             assert module.prq_p1_codebook(name) == "dual32"
             with pytest.raises(ValueError):
                 module.prq_codec_name(family, group, "knuth64")
-    # + prq1[_gG]_dual32: explicit dual32 packed under another default codebook.
-    assert len(module.PRQ_DENSE_CODECS) == 18
     with pytest.raises(ValueError):
         module.prq_codec_name("prq1", 128, "x")
 
@@ -276,21 +275,14 @@ def test_unsuffixed_p1_dense_names_follow_the_default_codebook(monkeypatch):
 def test_moe_p1_rows_scale_formats_name_the_codebook():
     formats = prq_codec.P1_ROWS_SCALE_FORMATS
     assert formats["prq1_r128"] == ("dual32", "prq1_r128")
-    assert formats["prq1_r128_w2g64"] == ("dual32", "prq1_r128_w2g64")
     assert formats["prq1_r32"] == ("dual32", "prq1_r32")
-    assert formats["prq1_knuth64_r128_w2g64"] == ("knuth64", "prq1_r128_w2g64")
     assert formats["prq1_lcg64_r16"] == ("lcg64", "prq1_r16")
-    assert len(formats) == 12
     for book in prq_codec.P1_CODEBOOKS:
-        for group, w2g64 in ((128, False), (128, True), (32, False), (16, False)):
-            fmt = prq_codec.p1_rows_scale_format(book, w2g64, group)
-            assert prq_codec.split_p1_rows_scale_format(fmt) == formats[fmt]
-            assert formats[fmt][0] == book
-            assert formats[fmt][1].startswith(f"prq1_r{group}")
+        for group in (16, 32, 64, 128, 256):
+            fmt = prq_codec.p1_rows_scale_format(book, group)
+            assert prq_codec.split_p1_rows_scale_format(fmt) == (book, f"prq1_r{group}")
         with pytest.raises(ValueError):
-            prq_codec.p1_rows_scale_format(book, True, 32)
-        with pytest.raises(ValueError):
-            prq_codec.p1_rows_scale_format(book, False, 64)
+            prq_codec.p1_rows_scale_format(book, 8)
     assert prq_codec.split_p1_rows_scale_format("prq2_r128") == ("dual32", "prq2_r128")
     assert prq_codec.split_p1_rows_scale_format(None) == ("dual32", None)
 

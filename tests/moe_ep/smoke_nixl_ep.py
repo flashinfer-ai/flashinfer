@@ -12,17 +12,15 @@ hard error.
 from __future__ import annotations
 
 import os
+import sys
+from datetime import timedelta
+from pathlib import Path
 
 # Support direct execution by torchrun as well as module execution.
 if not __package__:
-    import sys
-    from pathlib import Path
-
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from tests.comm.test_helpers.distributed import new_rank_tcp_store
-from datetime import timedelta
-import sys
 
 # First-use JIT compile of reference kernels (e.g. fused_moe_trtllm_sm100)
 # can exceed torch's 10-min default watchdog while other ranks wait in a

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from flashinfer.moe_ep.backends.mega.kernel import shared_expert as common_shared_expert
 from flashinfer.moe_ep.backends.mega.kernel.sm107 import shared_expert
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.kernel_helpers import (
     quantize_mxfp8_block32,
@@ -165,7 +166,7 @@ def test_shared_staging_graphs_share_workspace(cuda_device):
 @pytest.mark.parametrize("prequantized", [False, True])
 def test_bucket_bounded_shared_staging_graphs(cuda_device, prequantized, monkeypatch):
     if not prequantized:
-        stage = shared_expert._shared_bf16_stager()
+        stage = common_shared_expert._shared_bf16_stager()
         if stage is None:
             pytest.skip("requires the fused BF16 stager")
         monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "1")
@@ -229,7 +230,9 @@ def test_shared_staging_fallback(cuda_device, monkeypatch, mode):
     def unexpected_fast_path():
         raise AssertionError("unsupported input entered the fused stager")
 
-    monkeypatch.setattr(shared_expert, "_shared_bf16_stager", unexpected_fast_path)
+    monkeypatch.setattr(
+        common_shared_expert, "_shared_bf16_stager", unexpected_fast_path
+    )
     if mode == "disabled":
         monkeypatch.setenv("FLASHINFER_MEGA_FUSED_STAGE", "0")
     capacity = 65_536 if mode == "large_capacity" else 137
@@ -254,7 +257,7 @@ def test_shared_staging_fallback(cuda_device, monkeypatch, mode):
 def test_shared_stager_requires_saturating_cast(
     monkeypatch, torch_version, cuda_version
 ):
-    stager = shared_expert._shared_bf16_stager
+    stager = common_shared_expert._shared_bf16_stager
     stager.cache_clear()
     try:
         monkeypatch.setattr(torch, "__version__", torch_version)

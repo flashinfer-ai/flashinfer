@@ -172,6 +172,7 @@ MTP_BASELINE = {
     "disable_state_update": False,
     "use_pool_indexing": False,
     "pool_strides_key": None,
+    "scale": 0.08838834764831845,
     "use_qk_l2norm": True,
     "tile_v": 64,
     "vec_size": 8,
@@ -201,7 +202,6 @@ PREFILL_BASELINE = {
     "initial_state_inner_strides": None,
     "output_state_inner_strides": None,
     "state_stride_divisibility": 1,
-    "num_sm": 148,
 }
 
 # In-process cache tuples as built at each gdn_decode_bf16_state call site.
@@ -419,6 +419,7 @@ def test_pretranspose_name_varies_with_every_argument(param, alternate):
         ("disable_state_update", True),
         ("use_pool_indexing", True),
         ("pool_strides_key", (262144, 16384, 128, 1)),
+        ("scale", 0.0625),
         ("use_qk_l2norm", False),
         ("tile_v", 128),
         ("vec_size", 4),
@@ -455,7 +456,6 @@ def test_mtp_name_varies_with_every_argument(param, alternate):
         ("initial_state_inner_strides", (16384, 128, 1)),
         ("output_state_inner_strides", (16384, 128, 1)),
         ("state_stride_divisibility", 128),
-        ("num_sm", 132),
         ("target_key", (0, "sm90a")),
         ("kernel_variant", "sm107"),
     ],

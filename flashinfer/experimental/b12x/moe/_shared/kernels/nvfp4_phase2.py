@@ -47,9 +47,7 @@ from b12x._lib.intrinsics import (
 from b12x.moe._shared.kernels.prq_staging import (
     _prq2_pipeline,
     prq1_b_fragments,
-    prq1_b_fragments_halves,
     prq1_half_max_ring,
-    prq1_half_slot_bytes,
     prq1_max_ring,
     PRQ3_SHARED_LIMIT,
     PRQ3_SLICE_BYTES,
@@ -66,14 +64,12 @@ from b12x.moe._shared.kernels.prq_staging import (
     prq3_small_group_pipeline,
     prq3_small_group_slot_bytes,
     prq3_window_count,
-    stage_prq1_seed_block_halves,
     stage_prq3_seed_window,
     stage_prq3_seed_window_small_groups,
     prq2_b_fragments,
     prq_w2s_build_table,
     prq_w2s_sfb,
     W2S_TABLE_BYTES,
-    prq2_b_fragments_units,
     prq2_unit_window_count,
     stage_prq2_seed_block_units,
     prq2_window_count,
@@ -171,42 +167,11 @@ class Nvfp4MaterializedPhase2Kernel:
             # ring - 1 <= chunks * (slots - 1).
             # Rows start up to chunks - 2 units after a window boundary (odd K128),
             # so window w is first read at slice w * chunks - (chunks - 2).
-            self.prq2_g64_units = 0
             self.set_prq2_k_parity(odd=False)
             self.b_offset = self.stages * self.stage_bytes
             self.pipeline_bytes = self.b_offset + self.prq2_slots * self.prq2_slot_bytes
             self.shared_bytes = self.pipeline_bytes
             self.shared_words = (self.shared_bytes + 3) // 4
-
-    def set_prq2_fc2_g64(self, k64_units: int):
-        """Compile for FC2 G64 scales (one per K64 unit) and K = 64 * k64_units
-        (Gemma 4 I 704 = 11 units): rows start up to chunks - 1 units after a
-        window boundary when the unit count is odd."""
-        self._check_layout_open()
-        if not self.prq2:
-            raise ValueError("FC2 G64 requires PRQ2 weights")
-        self.prq2_g64_units = int(k64_units)
-        if self.prq3:
-            # P3: the same windows; set_prq3 already took the I/64 unit count (rows
-            # start 8-byte aligned when it is odd).
-            if self.prq2_g64_units != self.prq3_units:
-                raise ValueError("P3 FC2 G64 needs set_prq3 with the same K/64")
-            return
-        if self.prq1:
-            # P1: 8-byte halves (K64 each); slots keep 16 scale bytes per row.
-            self.prq2_slot_bytes = prq1_half_slot_bytes(self.prq2_chunks)
-            self.pipeline_bytes = self.b_offset + self.prq2_slots * self.prq2_slot_bytes
-            self.shared_bytes = self.pipeline_bytes
-            self.shared_words = (self.shared_bytes + 3) // 4
-            self.prq2_max_ring = prq1_half_max_ring(
-                self.prq2_g64_units, self.prq2_chunks, self.prq2_slots
-            )
-            assert self.stages <= self.prq2_max_ring
-            return
-        self.prq2_max_ring = (
-            self.prq2_chunks * (self.prq2_slots - 1) - (self.prq2_chunks - 1) + 1
-        )
-        assert self.stages <= self.prq2_max_ring
 
     def set_prq1(self, codebook: str = "dual32"):
         """Compile for P1 (PRQ1) seeds (see Nvfp4MaterializedPhase1Kernel.set_prq1).
@@ -214,22 +179,17 @@ class Nvfp4MaterializedPhase2Kernel:
         self._check_layout_open()
         if not self.prq2:
             raise ValueError("P1 (PRQ1) seeds require the PRQ2 phase pipeline")
-        if self.prq2_g64_units:
-            raise ValueError("call set_prq1 before set_prq2_fc2_g64")
         self.prq1 = True
         self.p1_codebook = codebook
 
     def set_prq3(self, k64_units: int):
         """Compile for P3 (PRQ3) seeds (see Nvfp4MaterializedPhase1Kernel.set_prq3),
-        K = I = 64 * k64_units.  Call right after construction, then
-        set_prq2_fc2_g64 for FC2 G64; set_prq2_k_parity is not needed."""
+        K = I = 64 * k64_units. Call right after construction."""
         self._check_layout_open()
         if not self.prq2 or self.prq1:
             raise ValueError(
                 "P3 (PRQ3) seeds require the PRQ2 phase pipeline without P1"
             )
-        if self.prq2_g64_units:
-            raise ValueError("call set_prq3 before set_prq2_fc2_g64")
         self.prq3 = True
         self.prq2_k_odd = False
         self.prq3_units = int(k64_units)
@@ -246,13 +206,10 @@ class Nvfp4MaterializedPhase2Kernel:
 
     def set_prq3_small_groups(self, group_size: int):
         """Compile for P3 G32/G16 FC2 scales (see the phase 1 kernel); K = I = 64 *
-        prq3_units from set_prq3 (odd for I % 128 == 64).  Call after set_prq3,
-        without set_prq2_fc2_g64."""
+        prq3_units from set_prq3 (odd for I % 128 == 64)."""
         self._check_layout_open()
-        if not self.prq3 or self.prq2_g64_units or int(group_size) not in (16, 32):
-            raise ValueError(
-                "P3 G32/G16 FC2 scales need set_prq3, no FC2 G64, and G 16 or 32"
-            )
+        if not self.prq3 or int(group_size) not in (16, 32, 64, 256):
+            raise ValueError("P3 FC2 scales need set_prq3 and G16, G32, G64 or G256")
         self.prq3_small_g16 = int(group_size) // 16
         _, slots, stages = _prq2_pipeline(False, self.tile_m, phase=2)
         self.prq3_chunks, self.prq2_slots, self.stages, self.prq2_max_ring = (
@@ -277,10 +234,11 @@ class Nvfp4MaterializedPhase2Kernel:
             not self.prq2
             or self.prq1
             or self.prq3
-            or self.prq2_g64_units
-            or int(group_size) not in (16, 32)
+            or int(group_size) not in (16, 32, 64, 256)
         ):
-            raise ValueError("G32/G16 scales need the P2 phase pipeline and G 16 or 32")
+            raise ValueError(
+                "scales need the P2 phase pipeline and G16, G32, G64 or G256"
+            )
         self.prq2_small_g16 = int(group_size) // 16
         self.prq2_small_units = int(k64_units)
         self.prq2_slot_bytes = prq2_small_group_slot_bytes(
@@ -309,16 +267,11 @@ class Nvfp4MaterializedPhase2Kernel:
     def set_prq1_small_groups(self, group_size: int, k64_units: int):
         """Compile for P1 G32/G16 FC2 scales (see the phase 1 kernel), K = I = 64 *
         k64_units (odd for Gemma 4 I 704).  Call after set_prq1 and
-        set_prq2_k_parity, without set_prq2_fc2_g64."""
+        set_prq2_k_parity."""
         self._check_layout_open()
-        if (
-            not self.prq1
-            or self.prq3
-            or self.prq2_g64_units
-            or int(group_size) not in (16, 32)
-        ):
+        if not self.prq1 or self.prq3 or int(group_size) not in (16, 32, 64, 256):
             raise ValueError(
-                "P1 G32/G16 scales need the P1 phase pipeline and G 16 or 32"
+                "P1 scales need the P1 phase pipeline and G16, G32, G64 or G256"
             )
         self.prq1_small_g16 = int(group_size) // 16
         self.prq1_small_halves = int(k64_units)
@@ -376,16 +329,15 @@ class Nvfp4MaterializedPhase2Kernel:
             self.prq2_max_ring = prq1_max_ring(
                 int(k128_tiles), self.prq2_chunks, self.prq2_slots
             )
-            halves = self.prq2_g64_units or self.prq1_small_halves
+            halves = self.prq1_small_halves
             if halves:
                 self.prq2_max_ring = prq1_half_max_ring(
                     halves, self.prq2_chunks, self.prq2_slots
                 )
             assert self.stages <= self.prq2_max_ring
             return
-        # FC2 G64 and an odd K64 count of G32/G16 shift rows by up to chunks - 1
-        # units (set_prq2_fc2_g64, set_prq2_small_groups): keep that ring.
-        if self.prq2_g64_units or self.prq2_small_units % 2:
+        # An odd K64 count shifts rows by up to chunks - 1 units.
+        if self.prq2_small_units % 2:
             shift_slack = self.prq2_chunks - 1
         else:
             shift_slack = self.prq2_chunks - 2 if odd else 0
@@ -590,8 +542,6 @@ class Nvfp4MaterializedPhase2Kernel:
                 tid,
             )
         elif cutlass.const_expr(self.prq3):
-            # P3: aligned memory windows; FC2 G64 (I/64 slices and scales) or G128.
-            g64 = self.prq2_g64_units > 0
             stage_prq3_seed_window(
                 down_b_u32,
                 sfb_down,
@@ -599,9 +549,9 @@ class Nvfp4MaterializedPhase2Kernel:
                 + Int32(self.b_offset)
                 + (block % Int32(self.prq2_slots)) * Int32(self.prq2_slot_bytes),
                 row_base,
-                Int32(self.prq2_g64_units) if g64 else intermediate_tiles * Int32(2),
-                Int32(self.prq2_g64_units) if g64 else intermediate_tiles,
-                1 if g64 else 2,
+                intermediate_tiles * Int32(2),
+                intermediate_tiles,
+                2,
                 Int32(128),
                 block,
                 self.prq3_chunks,
@@ -619,20 +569,6 @@ class Nvfp4MaterializedPhase2Kernel:
                 Int32(self.prq1_small_halves),
                 self.prq1_small_g16,
                 Int32(128),
-                block,
-                self.prq2_chunks,
-                tid,
-            )
-        elif cutlass.const_expr(self.prq1 and self.prq2_g64_units > 0):
-            # P1 FC2 G64: rows of I/64 8-byte halves, one G64 scale per half.
-            stage_prq1_seed_block_halves(
-                down_b_u32,
-                sfb_down,
-                smem_base
-                + Int32(self.b_offset)
-                + (block % Int32(self.prq2_slots)) * Int32(self.prq2_slot_bytes),
-                row_base,
-                Int32(self.prq2_g64_units),
                 block,
                 self.prq2_chunks,
                 tid,
@@ -664,22 +600,6 @@ class Nvfp4MaterializedPhase2Kernel:
                 row_base,
                 intermediate_tiles,
                 intermediate_tiles,
-                1,
-                Int32(128),
-                block,
-                self.prq2_chunks,
-                tid,
-            )
-        elif cutlass.const_expr(self.prq2_g64_units > 0):
-            stage_prq2_seed_block_units(
-                down_b_u32,
-                sfb_down,
-                smem_base
-                + Int32(self.b_offset)
-                + (block % Int32(self.prq2_slots)) * Int32(self.prq2_slot_bytes),
-                row_base,
-                Int32(self.prq2_g64_units),
-                Int32(self.prq2_g64_units),
                 1,
                 Int32(128),
                 block,
@@ -793,13 +713,6 @@ class Nvfp4MaterializedPhase2Kernel:
             )
         intermediate_k64_tiles = intermediate_tiles * Int32(2)
         num_windows = prq2_window_count(intermediate_tiles, self.prq2_chunks)
-        if cutlass.const_expr(self.prq2_g64_units > 0):
-            # FC2 G64: K = 64 * units (a half last K128 unit of the intermediate
-            # is never read).
-            intermediate_k64_tiles = Int32(self.prq2_g64_units)
-            num_windows = prq2_unit_window_count(
-                intermediate_k64_tiles, self.prq2_chunks
-            )
         if cutlass.const_expr(self.prq2_small_g16 > 0):
             # P2 G32/G16: K = 64 * units (odd for I % 128 == 64).
             intermediate_k64_tiles = Int32(self.prq2_small_units)
@@ -817,10 +730,6 @@ class Nvfp4MaterializedPhase2Kernel:
         if cutlass.const_expr(self.prq3):
             num_windows = prq3_window_count(intermediate_k64_tiles, self.prq3_chunks)
         elif cutlass.const_expr(self.prq1_small_g16 > 0):
-            num_windows = prq2_unit_window_count(
-                intermediate_k64_tiles, 2 * self.prq2_chunks
-            )
-        elif cutlass.const_expr(self.prq1 and self.prq2_g64_units > 0):
             num_windows = prq2_unit_window_count(
                 intermediate_k64_tiles, 2 * self.prq2_chunks
             )
@@ -952,10 +861,8 @@ class Nvfp4MaterializedPhase2Kernel:
                     self.prq2_slots,
                     self.prq2_slot_bytes,
                     intermediate_k64_tiles,
-                    intermediate_k64_tiles
-                    if self.prq2_g64_units > 0
-                    else intermediate_tiles,
-                    1 if self.prq2_g64_units > 0 else 2,
+                    intermediate_tiles,
+                    2,
                     Int32(128),
                     k64_slice,
                     self.prq3_chunks,
@@ -973,21 +880,6 @@ class Nvfp4MaterializedPhase2Kernel:
                     intermediate_k64_tiles,
                     self.prq1_small_g16,
                     Int32(128),
-                    k64_slice,
-                    self.prq2_chunks,
-                    warp_idx,
-                    lane,
-                    b_lo,
-                    b_hi,
-                    sfb_w,
-                    self.p1_codebook,
-                )
-            elif cutlass.const_expr(self.prq1 and self.prq2_g64_units > 0):
-                prq1_b_fragments_halves(
-                    smem_base + Int32(self.b_offset),
-                    self.prq2_slots,
-                    self.prq2_slot_bytes,
-                    intermediate_k64_tiles,
                     k64_slice,
                     self.prq2_chunks,
                     warp_idx,
@@ -1020,23 +912,6 @@ class Nvfp4MaterializedPhase2Kernel:
                     self.prq2_slot_bytes,
                     intermediate_k64_tiles,
                     self.prq2_small_g16,
-                    Int32(128),
-                    k64_slice,
-                    self.prq2_chunks,
-                    warp_idx,
-                    lane,
-                    b_lo,
-                    b_hi,
-                    sfb_w,
-                )
-            elif cutlass.const_expr(self.prq2_g64_units > 0):
-                prq2_b_fragments_units(
-                    smem_base + Int32(self.b_offset),
-                    self.prq2_slots,
-                    self.prq2_slot_bytes,
-                    intermediate_k64_tiles,
-                    intermediate_k64_tiles,
-                    1,
                     Int32(128),
                     k64_slice,
                     self.prq2_chunks,

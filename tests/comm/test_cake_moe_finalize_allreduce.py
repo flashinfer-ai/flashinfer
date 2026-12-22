@@ -394,6 +394,20 @@ def _run_backend(
 def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) -> None:
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
+    # CUDA activity may be unavailable in a worker even though kernels run.
+    # Probe it independently so a missing Cake launch still fails when tracing works.
+    can_trace_kernels = False
+    if torch.profiler.ProfilerActivity.CUDA in torch.profiler.supported_activities():
+        probe = torch.zeros(1, device=device)
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as profiler:
+            probe.add_(1)
+            torch.cuda.synchronize()
+        can_trace_kernels = any(
+            event.device_type == torch.autograd.DeviceType.CUDA
+            for event in profiler.events()
+        )
     dist.init_process_group(
         backend="nccl",
         init_method=init_method,
@@ -487,7 +501,8 @@ def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) ->
                     world_size, tokens, top_k, use_shared, dtype, output_profile
                 )
                 if (
-                    not launch_with_pdl
+                    can_trace_kernels
+                    and not launch_with_pdl
                     and weight_bias == 0.0
                     and (
                         small_token_extended

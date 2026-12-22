@@ -124,6 +124,7 @@ from b12x._lib.intrinsics import (
     get_ptr_as_int64,
     ld_shared_u8,
     ld_global_b16,
+    ld_global_v2_u32,
     ld_global_v4_u32,
     ld_shared_v4_u32,
     mma_m16n8k32_f32_e4m3,
@@ -136,6 +137,7 @@ from b12x._lib.intrinsics import (
     st_shared_u16,
     st_shared_u8,
     st_shared_v4_u32,
+    store_shared_u32_complete,
     u32_as_f32,
     ue8m0_to_output_scale,
     warp_reduce,
@@ -1443,7 +1445,7 @@ class DenseGemmKernel:
                 * prq_codec.payload_bytes
                 // prq_codec.block_weights
             )
-            if self.prq_group < 128 and self.tile_shape_mnk[2] % 128:
+            if self.prq_group < 64 and self.tile_shape_mnk[2] % 128:
                 raise ValueError("PRQ G32/G16 A4 requires a K tile divisible by 128")
             # Scale units per K tile times rows times bytes per row and unit.
             # G32/G16 (K128 units) need at most the NVFP4 SFB tile bytes.
@@ -1943,11 +1945,7 @@ class DenseGemmKernel:
     def _stage_prq2_metadata(
         self, source, target, stage, n_tile, k_tile, size_n, barrier
     ):
-        """Copy signed scale units without expansion.
-
-        A unit holds ``prq_unit_bytes`` scale bytes per row: two G128 scales
-        per K256, or 128 / G scales per K128 for G32 and G16.
-        """
+        """Stage the packed scale bytes of each row and K unit."""
         rows = self.sfb_tile_shape_nk[0]
         unit_k, unit_bytes = self.prq_unit_k, self.prq_unit_bytes
         base_n = Int64(n_tile // self.sfb_tiles_per_block) * rows
@@ -1958,12 +1956,12 @@ class DenseGemmKernel:
             destination = shared_ptr_to_u32(
                 elem_pointer(target, (unit * rows * unit_bytes, 0, stage))
             )
-            if base_n + rows <= size_n:
+            if base_n + rows <= size_n and size_n * unit_bytes % 16 == 0:
                 self._prq_scale_copy(
                     destination,
                     get_ptr_as_int64(source, (block_k * size_n + base_n) * unit_bytes),
-                    Int32(rows * unit_bytes),
-                    shared_ptr_to_u32(barrier),
+                    rows * unit_bytes,
+                    barrier,
                     k_tile,
                 )
             else:
@@ -1974,8 +1972,8 @@ class DenseGemmKernel:
                     self._prq_scale_copy(
                         destination + Int32(chunk * 8 * unit_bytes),
                         get_ptr_as_int64(source, (block_k * size_n + row) * unit_bytes),
-                        Int32(8 * unit_bytes),
-                        shared_ptr_to_u32(barrier),
+                        8 * unit_bytes,
+                        barrier,
                         k_tile,
                     )
 
@@ -1985,19 +1983,21 @@ class DenseGemmKernel:
         return Int32(k_tile) * self.tile_shape_mnk[2] >= self.prq_k_bulk
 
     @cute.jit
-    def _prq_scale_copy(self, destination, source, nbytes, barrier, k_tile):
-        """Stage one scale unit; a K-tail tile completes the bytes instead.
-
-        K-tail tiles read their scales from global memory, so their staged
-        scale bytes are never loaded.
-        """
-        if cutlass.const_expr(self.prq_k % 256 != 0):
-            if self._prq_tail_tile(k_tile):
-                mbarrier_complete_tx(barrier, nbytes)
-            else:
-                cp_async_bulk_g2s_mbar(destination, source, nbytes, barrier)
+    def _prq_scale_copy(
+        self, destination, source, nbytes: cutlass.Constexpr, barrier, k_tile
+    ):
+        """Stage scales; a K-tail tile reads global scales and needs no copy."""
+        if cutlass.const_expr(self.prq_k % 256 != 0) and self._prq_tail_tile(k_tile):
+            mbarrier_complete_tx(shared_ptr_to_u32(barrier), Int32(nbytes))
+        elif cutlass.const_expr(nbytes == 8):
+            # Eight G256 rows occupy 8 bytes, below the 16-byte bulk-copy minimum.
+            lo, hi = ld_global_v2_u32(source)
+            store_shared_u32_complete(lo, destination, barrier)
+            store_shared_u32_complete(hi, destination + Int32(4), barrier)
         else:
-            cp_async_bulk_g2s_mbar(destination, source, nbytes, barrier)
+            cp_async_bulk_g2s_mbar(
+                destination, source, Int32(nbytes), shared_ptr_to_u32(barrier)
+            )
 
     @cute.jit
     def _copy_prq_tail_b(self, source, target, stage, n_tile, k_tile, size_n, barrier):
@@ -2082,7 +2082,7 @@ class DenseGemmKernel:
         unit_k, unit_bytes = self.prq_unit_k, self.prq_unit_bytes
         group = self.prq_group
         full = self.prq_k // unit_k
-        partial = (self.prq_k % unit_k + group - 1) // group
+        partial = (self.prq_k % unit_k) // group
         meta = (Int64(k // unit_k) * size_n + n) * unit_bytes + (k % unit_k) // group
         if k // unit_k >= full:
             meta = (
@@ -2169,7 +2169,7 @@ class DenseGemmKernel:
                 scale_words[rr] = _w2s_scale_word(
                     scale_words[rr],
                     w2s_table,
-                    self.prq_group == 128 and self.prq_k % 256 == 0,
+                    self.prq_group >= 64 and self.prq_k % 256 == 0,
                 )
 
     @cute.jit
@@ -2185,7 +2185,7 @@ class DenseGemmKernel:
         k_tile,
         size_n,
     ):
-        if cutlass.const_expr(self.prq_group < 128):
+        if cutlass.const_expr(self.prq_group < 64):
             self._load_prq_small_group_b_fragment(
                 fragment,
                 coordinates,
@@ -2197,7 +2197,7 @@ class DenseGemmKernel:
                 size_n,
             )
         else:
-            self._load_prq_g128_b_fragment(
+            self._load_prq_single_scale_b_fragment(
                 fragment,
                 coordinates,
                 scale_words,
@@ -2250,7 +2250,7 @@ class DenseGemmKernel:
                 )
 
     @cute.jit
-    def _load_prq_g128_b_fragment(
+    def _load_prq_single_scale_b_fragment(
         self,
         fragment,
         coordinates,
@@ -2262,9 +2262,9 @@ class DenseGemmKernel:
         k_tile,
         size_n,
     ):
-        """G128: one signed scale per K128, replicated to the four SFB bytes."""
+        """G64 and larger share one scale across all four K16 blocks of a K64 atom."""
         seeds = cute.recast_tensor(packed, cutlass.Uint16)
-        bases = cute.recast_tensor(metadata, cutlass.Uint16)
+        bases = cute.recast_tensor(metadata, Uint8)
         words_per_atom = cute.size(fragment, mode=[0]) // 8
         words = cute.recast_tensor(fragment, Uint32)
         for rr in cutlass.range_constexpr(cute.size(coordinates, mode=[1])):
@@ -2275,16 +2275,14 @@ class DenseGemmKernel:
                 scale_row = (
                     row + (n_tile % self.sfb_tiles_per_block) * self.tile_shape_mnk[1]
                 )
-                scale = (
-                    Uint32(
-                        bases[
-                            local_k // 256 * self.sfb_tile_shape_nk[0] + scale_row,
-                            0,
-                            stage,
-                        ]
-                    )
-                    >> ((k_tile * self.tile_shape_mnk[2] + local_k) // 128 % 2 * 8)
-                ) & Uint32(255)
+                unit = local_k // self.prq_unit_k
+                k = k_tile * self.tile_shape_mnk[2] + local_k
+                offset = (
+                    unit * self.sfb_tile_shape_nk[0] + scale_row
+                ) * self.prq_unit_bytes
+                scale = Uint32(
+                    bases[offset + k % self.prq_unit_k // self.prq_group, 0, stage]
+                )
             scale_words[rr] = (scale & Uint32(127)) * Uint32(0x01010101)
             for ww in cutlass.range_constexpr(words_per_atom):
                 vc = cute.idx2crd(ww * 8, coordinates.shape[0])
@@ -2500,26 +2498,14 @@ class DenseGemmKernel:
                             Uint32(packed_u16[local_n, (local_k + 8) // 2, stage]), base
                         )
                     elif cutlass.const_expr(self.a16_prq2):
-                        # A uint16 seed defines eight E2M1 nibbles. The two
-                        # metadata bytes scale the lower and upper K128 halves.
-                        if cutlass.const_expr(self.prq_group < 128):
-                            # G32/G16: 128 / G bytes per row and K128 unit;
-                            # both K8 halves of the pair share one K16 group.
-                            unit_k = (
-                                local_k // 128 if self.tile_shape_mnk[2] >= 128 else 0
-                            )
-                            scale = Uint32(
-                                scales[
-                                    (unit_k * 128 + scale_n) * self.prq_unit_bytes
-                                    + block_k % 128 // self.prq_group,
-                                    0,
-                                    stage,
-                                ]
-                            )
-                        else:
-                            scale = (
-                                Uint32(bases[scale_n, 0, stage]) >> (block_k // 128 * 8)
-                            ) & Uint32(255)
+                        unit = local_k // self.prq_unit_k
+                        k = k_tile * self.tile_shape_mnk[2] + local_k
+                        offset = (unit * 128 + scale_n) * self.prq_unit_bytes
+                        scale = Uint32(
+                            scales[
+                                offset + k % self.prq_unit_k // self.prq_group, 0, stage
+                            ]
+                        )
                         if cutlass.const_expr(prq_tail):
                             # K-tail tile: the scale of this row and K group
                             # from global memory (0 at or past the logical K).
@@ -5396,17 +5382,13 @@ class DenseGemmKernel:
                                         * 128
                                     )
                                     block_k = 32 if self.a16_q8 else 256
-                                    # Scale bytes per row and unit: 2, or
-                                    # 128 / G per K128 for PRQ G32 / G16.
                                     unit_bytes = 2
                                     if cutlass.const_expr(self.a16_prq2):
                                         block_k = self.prq_unit_k
                                         unit_bytes = self.prq_unit_bytes
                                     units = self.a16_scale_bytes // (128 * unit_bytes)
-                                    barrier = shared_ptr_to_u32(
-                                        mainloop_pipeline.producer_get_barrier(
-                                            mainloop_producer_state
-                                        )
+                                    barrier = mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
                                     )
                                     for unit in cutlass.range_constexpr(units):
                                         base_k = (
@@ -5429,7 +5411,10 @@ class DenseGemmKernel:
                                         )
                                         base_chunk = 0
                                         base_row = Int64(0)
-                                        if base_n + 128 <= size_n:
+                                        if (
+                                            base_n + 128 <= size_n
+                                            and size_n * unit_bytes % 16 == 0
+                                        ):
                                             self._prq_scale_copy(
                                                 dst,
                                                 get_ptr_as_int64(
@@ -5437,13 +5422,12 @@ class DenseGemmKernel:
                                                     (base_k * size_n + base_n)
                                                     * unit_bytes,
                                                 ),
-                                                Int32(128 * unit_bytes),
+                                                128 * unit_bytes,
                                                 barrier,
                                                 k_tile_global,
                                             )
                                         else:
-                                            # N8 alignment permits whole 16-byte transfers;
-                                            # masked channels reuse a valid base span.
+                                            # Masked rows reuse a valid eight-row span.
                                             for base_chunk in cutlass.range_constexpr(
                                                 16
                                             ):
@@ -5462,7 +5446,7 @@ class DenseGemmKernel:
                                                         (base_k * size_n + base_row)
                                                         * unit_bytes,
                                                     ),
-                                                    Int32(8 * unit_bytes),
+                                                    8 * unit_bytes,
                                                     barrier,
                                                     k_tile_global,
                                                 )
@@ -6642,7 +6626,7 @@ class _DenseGemmLaunch:
             group = prq_group_size(self._weight_codec)
             sfb_tensor = cute.make_tensor(
                 sfb_ptr,
-                layout=cute.make_layout((self._n * ((self._k + group - 1) // group),)),
+                layout=cute.make_layout((self._n * (self._k // group),)),
             )
         elif cutlass.const_expr(self._block_fp8):
             sfa_tensor = cute.make_tensor(

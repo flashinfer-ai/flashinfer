@@ -79,12 +79,13 @@ split-KV rules are in the [runtime contract](../../docs/runtime_contract.md).
   `validate=False` (plus `max_q_len` for packed Q); plan the sparse wrapper before capture.
 - `FLASHINFER_PRIMS_TS_DEBUG_CHECKS=1` before a cold build shows task-builder advisories.
 - Startup: `precompile_prims_ts_sparse_mla_decode(device, heads, batch_sizes, **plan_kwargs)`
-  compiles the distinct kernels of those batch sizes in parallel GPU-less workers (only the
-  split schedule chosen from the row count is specialized, so many sizes share one). Call it on
+  compiles the distinct kernels of those batch sizes (including any eligible
+  row-persistent kernel) in parallel GPU-less workers (only the split schedule
+  chosen from the row count is specialized, so many sizes share one). Call it on
   every rank before planning; ranks sharing a cache compile each kernel once. Disk entries are
   keyed by a digest of all PrimsTS sources, so after upgrading FlashInfer none of the old ones
   match. Before a `FLASHINFER_DISABLE_JIT=1` startup, refill the cache with JIT enabled (this
-  helper, or one `plan()` per kernel).
+  helper when at least two kernels are missing, or one `plan()` per kernel).
 
 **Context parallelism (dense).** `plan(cp_world=C, cp_interleave_size=I)` compiles the CP
 geometry; `run(cp_rank=r)` passes the rank as a runtime scalar (captured by value in a graph).
@@ -99,10 +100,11 @@ The neutral-row launch is a plain launch even under `enable_pdl`: stream order c
 and the attention grid's entry wait covers its stores.
 C = 1 is ordinary dense/causal MLA. CP adds no workspace.
 
-**Softmax rescale threshold.** `MLAAttentionTuning(softmax_rescale_threshold_log2=T)` skips the O
-correction while a row maximum rises by at most T binades (0 to 8 for E4M3, 0 to 32 for BF16).
-Positive T quantizes FP8 P at `448 * 2**-T`, trading tail precision for fewer corrections. `None`
-keeps each entry point's default, `0.0` rescales on every new maximum, and each T compiles a kernel.
+**Softmax rescale threshold.** `AttentionTuning(softmax_rescale_threshold_log2=T)` (aliased as
+`MLAAttentionTuning`) skips the O correction while a row maximum rises by at most T binades
+(0 to 8 for E4M3, 0 to 32 for BF16). Positive T quantizes FP8 P at `448 * 2**-T`, trading tail
+precision for fewer corrections. `None` (default) and `0.0` rescale on every new maximum across
+both dense and sparse schedules, and each positive T compiles a kernel.
 
 ## Kernel selection
 
@@ -138,10 +140,12 @@ The row-persistent schedule ([kernel/row_persistent/](kernel/row_persistent), se
 `select_sparse_mla_row_persistent` in [kernel/sparse_selection.py](kernel/sparse_selection.py)) serves
 SM107 sparse plans (compile target `sm_107a`) with H96, D576 E4M3 Q, a native E4M3 pool,
 `max_topk <= 2048`, host-float scales, no extra pool, sinks, LSE or output quantization, and an
-explicit `MLAAttentionTuning(softmax_rescale_threshold_log2=T)` with `T > 0`. It keeps the numerics
+explicit `AttentionTuning(softmax_rescale_threshold_log2=T)` with `T > 0`. It keeps the numerics
 that T requests from the schedules above (T binades of anchor headroom, E4M3 P at `448 * 2**-T`);
-`tuning=None` plans are unaffected. Such plans also compile it, and `run()` uses it for launches
-of at least `resolve_row_persistent_min_rows` rows with compact Q, no caller `lse` and an output
+`tuning=None` and `T = 0` plans are unaffected. When planned row capacity
+(`batch_size * max_q_len`) is at least `resolve_row_persistent_min_rows`, those positive-threshold
+plans also compile it, and `run()` uses it for live launches of at least
+`resolve_row_persistent_min_rows` rows with compact Q, no caller `lse` and an output
 scale of at least `2**-126 * 512 * max_topk`; other launches keep the split-KV schedules. It
 launches one CTA per row; one resident CTA per SM serves whole rows and takes over the rows of
 CTAs that have not started through cluster launch control. It keeps Q's latent channels in TMEM

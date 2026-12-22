@@ -25,6 +25,27 @@ from typing import Iterable
 
 _CUDA_ARCHITECTURE_PATTERN = re.compile(r"^sm([0-9]{1,2})([0-9])([af]?)$")
 
+# A family provider (``sm120f``) carries CuTe-DSL kernels compiled for the
+# arch-specific targets it serves, in ``<module>_<target>_cute_dsl`` dirs.
+FAMILY_PROVIDER_TARGETS = {"sm120f": ("sm120a",)}
+
+
+def provider_cute_dsl_targets(provider: str) -> tuple[str, ...]:
+    """The arch tags a provider's CuTe-DSL kernels are compiled and named for."""
+    return FAMILY_PROVIDER_TARGETS.get(provider, (provider,))
+
+
+def cute_dsl_providers_for(arch: str) -> frozenset[str]:
+    """The provider tags that may carry CuTe-DSL kernels compiled for ``arch``."""
+    return frozenset(
+        {arch}
+        | {
+            family
+            for family, targets in FAMILY_PROVIDER_TARGETS.items()
+            if arch in targets
+        }
+    )
+
 
 @dataclass(frozen=True)
 class CUDAArchitecture:
