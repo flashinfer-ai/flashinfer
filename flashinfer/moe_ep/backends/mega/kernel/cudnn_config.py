@@ -11,8 +11,7 @@ import struct
 from ....config import FinalizeMode
 
 
-# (weight, activation). The old kernel names remain valid configuration
-# spellings, but neither architecture nor the provider selects a BI kernel.
+# (weight, activation). cuDNN selects the BI kernel for each data path.
 _FORMATS = {
     "sm100_bf16_bf16_bf16_cutedsl": ("bf16", "bf16"),
     "sm100_bf16_nvfp4_bf16_cutedsl": ("nvfp4", "bf16"),
@@ -25,7 +24,6 @@ _FORMATS = {
 _MXFP8 = {"mxfp8_e4m3": "mxfp8", "mxfp8_e5m2": "mxfp8_e5m2"}
 _ALIASES = {
     "bf16_cutedsl": "sm100_bf16_bf16_bf16_cutedsl",
-    "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy": "sm100_nvfp4_nvfp4_bf16_cutedsl",
 }
 
 

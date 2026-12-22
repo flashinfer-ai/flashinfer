@@ -33,8 +33,6 @@ def validate_shared_config(config):
         return
     if not isinstance(shared, Sm100SharedExpertConfig):
         raise MoEEpConfigError("shared_expert requires Sm100SharedExpertConfig")
-    if config.kernel_name.endswith("_legacy"):
-        raise MoEEpConfigError("shared_expert requires a unified Blackwell backend")
     if config.swiglu_alpha is not None or config.swiglu_beta is not None:
         raise MoEEpConfigError("shared_expert requires default SwiGLU constants")
     if (

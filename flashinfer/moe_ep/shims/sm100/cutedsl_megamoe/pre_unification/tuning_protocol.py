@@ -55,9 +55,9 @@ def _json(value):
 
 
 def _current_knobs(cfg):
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.ep_tuning import _legacy_knobs
+    from flashinfer.moe_ep.backends.mega.kernel.sm100.ep_tuning import _frontend_knobs
 
-    return _legacy_knobs(cfg)
+    return _frontend_knobs(cfg)
 
 
 class RetainedTuningProtocol:

@@ -30,12 +30,6 @@ _FLEET = moe_ep.FleetParams(num_experts=2, token_hidden_size=128, max_tokens_per
     [
         (_BF16, {}, "bf16", "bf16"),
         (_NVFP4, {}, "nvfp4", "nvfp4"),
-        (
-            _NVFP4,
-            {"kernel_name": "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"},
-            "nvfp4",
-            "nvfp4",
-        ),
         (moe_ep.Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, {}, "nvfp4", "nvfp4"),
         (moe_ep.Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, {}, "mxfp4", "mxfp4"),
         (moe_ep.Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, {}, "mxfp4", "mxfp8"),
@@ -134,12 +128,7 @@ def test_unsupported_options_do_not_change_arithmetic(cls, options, field):
     "config",
     [
         _BF16(256, 2, batch_invariant=True),
-        _NVFP4(
-            256,
-            2,
-            batch_invariant=True,
-            kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
-        ),
+        _NVFP4(256, 2, batch_invariant=True),
     ],
 )
 def test_unavailable_cudnn_does_not_fall_back(monkeypatch, config):
@@ -148,18 +137,24 @@ def test_unavailable_cudnn_does_not_fall_back(monkeypatch, config):
         registry.create_mega_kernel(config)
 
 
-def test_legacy_nvfp4_uses_cudnn_without_native_shims(monkeypatch):
-    # Exercise checkpoint conversion, workspace selection and rollout. Neither
-    # the retained NVFP4 shim nor its tuning cache is a dependency of BI.
+def test_retired_nvfp4_selector_is_not_registered_or_aliased():
+    retired = _NVFP4.kernel_name + "_legacy"
+    assert retired not in registry._MEGA_KERNEL_REGISTRY
+    with pytest.raises(KeyError, match="unknown mega kernel"):
+        registry.create_mega_kernel(_NVFP4(64, 2, kernel_name=retired))
+    with pytest.raises(ValueError, match="kernel_name"):
+        _NVFP4(64, 2, kernel_name=retired, batch_invariant=True)
+
+
+def test_nvfp4_uses_cudnn_without_native_shims(monkeypatch):
+    # Exercise checkpoint conversion, workspace selection and rollout.
     for name in (
         "sm100.cutedsl_megamoe.pre_unification",
         "sm100.cutedsl_megamoe.sources",
         "sm107.cutedsl_megamoe",
     ):
         monkeypatch.setitem(sys.modules, f"flashinfer.moe_ep.shims.{name}", None)
-    config = _NVFP4(
-        64, 2, kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy", batch_invariant=True
-    )
+    config = _NVFP4(64, 2, batch_invariant=True)
     weights = moe_ep.MoEWeightPack(
         torch.ones((2, 128, 128), dtype=torch.bfloat16),
         torch.ones((2, 128, 64), dtype=torch.bfloat16),
@@ -184,9 +179,9 @@ def test_legacy_nvfp4_uses_cudnn_without_native_shims(monkeypatch):
         layer.stage_inputs(t, workspace=workspace)
         layer.compute_staged(output=None)
         assert len(calls) == 2 and calls[0] is not calls[1]
-        assert layer.batch_invariant_fingerprint == registry.create_mega_kernel(
-            replace(config, kernel_name=_NVFP4.kernel_name)
-        ).batch_invariant_fingerprint(_FLEET)
+        assert (
+            json.loads(layer.batch_invariant_fingerprint)["provider"] == "cudnn.MoeEp"
+        )
     finally:
         layer.destroy()
 

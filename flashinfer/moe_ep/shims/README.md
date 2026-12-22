@@ -7,7 +7,7 @@ Kernel sources live under `../kernels/` and retain their independent update
 records.
 
 Blackwell uses `sm100/cutedsl_megamoe/sources/` for standard and GenPhase
-and `sm100/cutedsl_megamoe/pre_unification/` for retained NVFP4 and BF16.
+and `sm100/cutedsl_megamoe/pre_unification/` for BF16, BF16/MXFP8 and shared helpers.
 Rubin uses `sm107/cutedsl_megamoe/`; Hopper uses `sm90/cutedsl_megamoe/`.
 SM120's branch implementations use sibling `split_cutedsl/`,
 `nvfp4_split_cutedsl/` and `swapab_cutedsl/` adapters. Implementation-specific helpers stay with their

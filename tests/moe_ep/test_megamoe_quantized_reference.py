@@ -63,8 +63,6 @@ def _config(kind, provider, early, intermediate):
             return moe_ep.Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig(**common)
         return moe_ep.Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(kind=kind, **common)
     if kind == "nvfp4":
-        if provider == "legacy":
-            common["kernel_name"] = "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"
         return moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(**common)
     if kind == "mxfp4_mxfp8" and not genphase:
         return moe_ep.Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig(**common)
@@ -198,15 +196,8 @@ def _ieee_matmul():
         torch.set_float32_matmul_precision(previous)
 
 
-@pytest.mark.parametrize(
-    "kind,provider",
-    [
-        (kind, provider)
-        for kind in ("nvfp4", *_MX_KINDS)
-        for provider in ("standard", "genphase")
-    ]
-    + [("nvfp4", "legacy")],
-)
+@pytest.mark.parametrize("kind", ["nvfp4", *_MX_KINDS])
+@pytest.mark.parametrize("provider", ["standard", "genphase"])
 @pytest.mark.parametrize("early", (False, True))
 def test_megamoe_quantized_reference(kind, provider, early, monkeypatch, _ieee_matmul):
     from flashinfer import moe_ep
@@ -216,7 +207,7 @@ def test_megamoe_quantized_reference(kind, provider, early, monkeypatch, _ieee_m
         pytest.skip("single-rank test")
     require_cuda()
     rubin = torch.cuda.get_device_capability() == (10, 7)
-    if (kind == "mxfp4" and not rubin) or (provider == "legacy" and rubin):
+    if kind == "mxfp4" and not rubin:
         pytest.skip("provider unavailable on this architecture")
     monkeypatch.setenv("MEGA_NO_DIST", "1")
     intermediate = 192 if kind == "nvfp4" else 384

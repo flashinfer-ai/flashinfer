@@ -207,9 +207,20 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         return FinalizeMode.DEFAULT
 
     def _cake_reducer_supported(self, fleet):
-        from .nvfp4_nvfp4_bf16_cutedsl.backend import _cake_reducer_supported
+        if self._kind() != "nvfp4":
+            return False
+        from flashinfer.jit.cake_megamoe_topk_reduce import supports_device
 
-        return self._kind() == "nvfp4" and _cake_reducer_supported(self._config, fleet)
+        config = self._config
+        return (
+            fleet.max_tokens_per_rank in (256, 4096)
+            and fleet.token_hidden_size == 4096
+            and config.top_k == 6
+            and not config.enable_in_kernel_fc2_reduce
+            and config.combine_dtype == "bf16"
+            and config.apply_routing_weights_before_fc2
+            and supports_device()
+        )
 
     def _kind(self):
         return self.quant_kind or self._config.kind

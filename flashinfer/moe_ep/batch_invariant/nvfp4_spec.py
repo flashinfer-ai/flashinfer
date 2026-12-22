@@ -3,7 +3,7 @@
 """Ordered, architecture-scoped NVFP4 MegaMoE arithmetic.
 
 The block-scaled MMA primitives consume E2M1 values and E4M3 scales per 16
-elements. Legacy Blackwell uses K64 instructions; Rubin next uses K128.
+elements. Blackwell uses K64 instructions and Rubin uses K128.
 Neither is a fold of BF16 K16 instructions. Initialization is a distinct
 primitive, and full physical K stages, including zero-filled instructions,
 remain in the trace. Geometry is fixed separately for each provider.
@@ -196,12 +196,8 @@ class NumericalClass:
 def numerical_class(arch: str, implementation: str) -> NumericalClass:
     if arch not in ("sm_100", "sm_103", "sm_107"):
         raise ValueError("NVFP4 MegaMoE requires sm_100, sm_103 or sm_107")
-    if implementation not in ("legacy", "standard", "genphase"):
-        raise ValueError("implementation must be legacy, standard or genphase")
-    if implementation == "legacy":
-        if arch == "sm_107":
-            raise ValueError("legacy NVFP4 MegaMoE is not admitted on sm_107")
-        return NumericalClass(arch, implementation, 64, 256)
+    if implementation not in ("standard", "genphase"):
+        raise ValueError("implementation must be standard or genphase")
     instruction_k = 128 if arch == "sm_107" else 64
     stage_k = 256 if arch == "sm_107" or implementation == "genphase" else 128
     return NumericalClass(arch, implementation, instruction_k, stage_k)

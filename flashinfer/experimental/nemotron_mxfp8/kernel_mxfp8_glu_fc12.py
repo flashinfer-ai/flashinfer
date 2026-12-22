@@ -11,10 +11,6 @@ from typing import Optional, Tuple, Type, Union
 
 import cuda.bindings.driver as cuda
 
-from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.moe_nvfp4_swapab.kernel_fc12 import (
-    Sm100SwapABSwigluFp4Fc12Kernel as _BaseFc12Kernel,
-)
-
 import cutlass
 import cutlass.cute as cute
 
@@ -55,8 +51,7 @@ from flashinfer.moe_ep.kernels.cutedsl_megamoe.pre_unification.comm.token_comm i
 # =============================================================================
 
 
-class Sm100ClampedRelu2Mxfp8Fc12Kernel(_BaseFc12Kernel):
-    # Reuse shared geometry/copy helpers; MXFP8 setup and execution are defined here.
+class Sm100ClampedRelu2Mxfp8Fc12Kernel:
     token_comm: TokenInPullTokenBackPush
     # SMEM budget for all "non-problem-tensor" buffers (mbarriers, sched
     # work-tile buffer, TMEM allocator state).  Reserved at host side in
@@ -127,6 +122,54 @@ class Sm100ClampedRelu2Mxfp8Fc12Kernel(_BaseFc12Kernel):
         self.epi_subtile_bar_ids = (4, 5, 6, 7)
         self.smem_capacity = utils.get_smem_capacity_in_bytes()
         self.num_tmem_alloc_cols = cute.arch.get_max_tmem_alloc_cols(self.arch)
+
+    # Geometry and scale-factor copy helpers from the BSD-3-Clause
+    # CuTe DSL MegaMoE FC12 implementation in the NVIDIA provider export.
+    def _create_tiled_mmas(self) -> Tuple[cute.TiledMma, cute.TiledMma]:
+        """Build MMA descriptors for the operands and the scale factors."""
+        common = (
+            self.a_dtype,
+            self.b_dtype,
+            self.a_major_mode,
+            self.b_major_mode,
+            self.sf_dtype,
+            self.sf_vec_size,
+        )
+        tiled_mma = sm100_utils.make_blockscaled_trivial_tiled_mma(
+            *common, self.cta_group, self.mma_inst_shape_mn
+        )
+        tiled_mma_sfb = sm100_utils.make_blockscaled_trivial_tiled_mma(
+            *common, tcgen05.CtaGroup.ONE, self.mma_inst_shape_mn_sfb
+        )
+        return tiled_mma, tiled_mma_sfb
+
+    def _smem_misc_budget_bytes(self) -> int:
+        """Reserve scratch space before the dispatch subclass adds its buffers."""
+        return self._SmemMiscBudget
+
+    def mainloop_s2t_copy_and_partition(
+        self,
+        sSF: cute.Tensor,
+        tSF: cute.Tensor,
+    ) -> Tuple[cute.TiledCopy, cute.Tensor, cute.Tensor]:
+        """SMEM → TMEM tiled copy + partition for SFA / SFB."""
+        tCsSF_compact = cute.filter_zeros(sSF)
+        tCtSF_compact = cute.filter_zeros(tSF)
+
+        copy_atom_s2t = cute.make_copy_atom(
+            tcgen05.Cp4x32x128bOp(self.cta_group),
+            self.sf_dtype,
+        )
+        tiled_copy_s2t = tcgen05.make_s2t_copy(copy_atom_s2t, tCtSF_compact)
+        thr_copy_s2t = tiled_copy_s2t.get_slice(0)
+
+        tCsSF_compact_s2t_ = thr_copy_s2t.partition_S(tCsSF_compact)
+        tCsSF_compact_s2t = tcgen05.get_s2t_smem_desc_tensor(
+            tiled_copy_s2t, tCsSF_compact_s2t_
+        )
+        tCtSF_compact_s2t = thr_copy_s2t.partition_D(tCtSF_compact)
+
+        return tiled_copy_s2t, tCsSF_compact_s2t, tCtSF_compact_s2t
 
     def _create_fc2_mma(self):
         return sm100_utils.make_blockscaled_trivial_tiled_mma(
@@ -394,13 +437,6 @@ class Sm100ClampedRelu2Mxfp8Fc12Kernel(_BaseFc12Kernel):
             unused_smem = unused_smem - b_bytes_per_stage
 
         return num_acc_stage, num_a_stage, num_b_stage, num_sched_stages
-
-    # ── MegaMoE communication hook stubs ─────────────────────────────────────
-    #
-    # No-op base implementations for the lean fc1+fc2 path.  Mirroring the
-    # identically-named stubs in the NVFP4 base (`kernel_fc12.py`).
-    # `Sm100NemotronMegaMoEMxfp8Kernel` (megamoe_kernel_mxfp8.py) overrides all of
-    # them to delegate to `src/token_comm.py`.
 
     def token_comm_extra_smem_storage_class(self) -> type:
         return self.token_comm.extra_smem_storage_class()

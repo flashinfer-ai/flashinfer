@@ -23,11 +23,9 @@ from dataclasses import dataclass, field
 LOG2_E = 1.4426950408889634
 FAMILIES = (
     "bf16",
-    "nvfp4_legacy",
     "next100",
     "next107",
     "w4a16",
-    "mxfp8_legacy",
 )
 
 
@@ -56,8 +54,8 @@ class ActivationVariant:
     """One scalar recipe and its effective constant-bit signature.
 
     All families permit mathematically defined custom/SiTU combinations here;
-    kernel availability is checked separately. ``bf16``, ``mxfp8_legacy`` and
-    ``w4a16`` use NaN-propagating min/max clamp atoms. NVFP4 and next families
+    kernel availability is checked separately. ``bf16`` and ``w4a16`` use
+    NaN-propagating min/max clamp atoms. The remaining families
     use the original number-preferring min and sign-preserving magnitude min.
     Clamp arguments denote a magnitude, as in the existing BI specifications.
     """
@@ -97,17 +95,8 @@ class ActivationVariant:
         if self.gate_up_clamp is not None:
             limit = abs(float(self.gate_up_clamp))
             values.extend((("clamp", limit), ("negative_clamp", -limit)))
-        factored_alpha = self.family in ("nvfp4_legacy", "mxfp8_legacy")
         if self.activation == "swiglu" and self.swiglu_alpha is not None:
-            if factored_alpha:
-                values.extend(
-                    (
-                        ("swiglu_alpha", float(self.swiglu_alpha)),
-                        ("negative_log2e", -LOG2_E),
-                    )
-                )
-            else:
-                values.append(("negative_alpha_log2e", -self.swiglu_alpha * LOG2_E))
+            values.append(("negative_alpha_log2e", -self.swiglu_alpha * LOG2_E))
             values.append(("swiglu_beta", float(self.swiglu_beta)))
         else:
             values.append(("negative_log2e", -LOG2_E))
@@ -210,27 +199,20 @@ def activation_accumulator(
         gate, up = fp.mul(gate, alpha), fp.mul(up, alpha)
     if variant.gate_up_clamp is not None:
         limit = const("clamp")
-        if variant.family in ("bf16", "mxfp8_legacy", "w4a16"):
+        if variant.family in ("bf16", "w4a16"):
             gate = fp.fmin_nan(gate, limit)
             up = fp.fmax_nan(fp.fmin_nan(up, limit), const("negative_clamp"))
         else:
             gate, up = fp.fmin(gate, limit), fp.min_xorsign_abs(up, limit)
     one = const("one")
     if variant.activation == "swiglu":
-        sigmoid_input = gate
         if variant.swiglu_alpha is not None:
-            if variant.family in ("nvfp4_legacy", "mxfp8_legacy"):
-                sigmoid_input = fp.mul(gate, const("swiglu_alpha"))
-                coefficient = const("negative_log2e")
-            else:
-                coefficient = const("negative_alpha_log2e")
+            coefficient = const("negative_alpha_log2e")
             up = fp.add(up, const("swiglu_beta"))
         else:
             coefficient = const("negative_log2e")
-        sigmoid = _sigmoid(fp, sigmoid_input, coefficient, one)
-        if variant.family == "mxfp8_legacy":
-            result = fp.mul(fp.mul(sigmoid, gate), up)
-        elif variant.family == "w4a16" and variant.swiglu_alpha is None:
+        sigmoid = _sigmoid(fp, gate, coefficient, one)
+        if variant.family == "w4a16" and variant.swiglu_alpha is None:
             result = fp.mul(up, fp.mul(gate, sigmoid))
         else:
             result = fp.mul(fp.mul(up, gate), sigmoid)

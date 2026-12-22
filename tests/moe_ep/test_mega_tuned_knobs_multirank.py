@@ -35,13 +35,21 @@ def test_tuned_knobs_create_fixed_layer(monkeypatch, tmp_path):
         Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
         ensure_moe_ep_cuda_device,
     )
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import autotune
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import tuning_protocol
 
     bootstrap = BootstrapConfig(world_size=world_size, rank=rank)
     ensure_moe_ep_cuda_device(bootstrap)
     problem = _mega_problem(rank, world_size)
-    candidates = autotune.nvfp4_candidates()[:2]
-    monkeypatch.setattr(autotune, "nvfp4_candidates", lambda **kwargs: candidates)
+    candidates = []
+    original = tuning_protocol.sm100_standard_candidates
+
+    def limited_candidates(config, **kwargs):
+        candidates[:] = original(config, **kwargs)[:2]
+        return candidates
+
+    monkeypatch.setattr(
+        tuning_protocol, "sm100_standard_candidates", limited_candidates
+    )
     monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "tuning.json"))
     fleet = FleetParams(
         num_experts=problem["num_experts"],
@@ -49,7 +57,6 @@ def test_tuned_knobs_create_fixed_layer(monkeypatch, tmp_path):
         token_hidden_size=problem["hidden"],
     )
     config = Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-        kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
         intermediate_size=problem["intermediate"],
         top_k=problem["topk"],
         gate_up_clamp=problem["gate_up_clamp"],

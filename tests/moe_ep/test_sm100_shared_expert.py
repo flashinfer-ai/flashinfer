@@ -104,7 +104,6 @@ def test_shared_weights_use_same_layout_for_bf16_and_prequantized(kind):
         {"enable_in_kernel_fc2_reduce": True},
         {"combine_dtype": "mxfp8"},
         {"finalize_mode": moe_ep.FinalizeMode.NONE},
-        {"kernel_name": "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"},
         {"swiglu_alpha": 1.702, "swiglu_beta": 1.0},
     ],
 )

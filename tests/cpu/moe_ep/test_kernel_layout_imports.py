@@ -12,8 +12,8 @@ import pytest
     [
         (
             "shims.sm100.cutedsl_megamoe.pre_unification",
-            "nvfp4",
-            "MegaMoENvfp4Config",
+            "bf16",
+            "MegaMoEBf16Config",
         ),
         (
             "shims.sm100.cutedsl_megamoe.sources",
@@ -130,20 +130,3 @@ assert not torch.cuda.is_initialized()
         timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-
-
-@pytest.mark.cpu_only
-def test_blackwell_adapter_module_cli_accepts_help():
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification",
-            "--help",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "--val-atol" in result.stdout

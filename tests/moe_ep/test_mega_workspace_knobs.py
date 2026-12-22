@@ -47,7 +47,7 @@ def _mxfp8_backend(*, capacity=129, hidden=384, **kwargs):
 def test_blackwell_genphase_backend_selects_own_workspace(
     tile, cluster, monkeypatch, dist_not_initialized
 ):
-    """GenPhase allocation and pool identity stay separate from legacy inference."""
+    """GenPhase allocation and pool identity stay separate from standard inference."""
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources as pkg
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
@@ -79,8 +79,8 @@ def test_blackwell_genphase_backend_selects_own_workspace(
         cluster_shape_mn=config.cluster_shape_mn,
     )
     assert kernel._workspace_pool_key(fleet) == explicit._workspace_pool_key(fleet)
-    legacy, _, _ = _mxfp8_backend()
-    assert kernel._workspace_pool_key(fleet) != legacy._workspace_pool_key(fleet)
+    standard, _, _ = _mxfp8_backend()
+    assert kernel._workspace_pool_key(fleet) != standard._workspace_pool_key(fleet)
     other, _, _ = _mxfp8_backend(
         kernel_variant="genphase",
         mma_tiler_mnk=(256, 64, 128),
@@ -258,17 +258,16 @@ def make_layer(monkeypatch):
         MegaConfig,
         MoEEpMegaLayer,
         MoEWeightPack,
-        Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
+        Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig,
     )
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl import (
+    from flashinfer.moe_ep.backends.mega.kernel.sm100.bf16_bf16_bf16_cutedsl import (
         backend,
     )
     from flashinfer.moe_ep.core.kernel import workspace_pool
 
-    cls = backend.Nvfp4CutedslMegaKernelBackend
+    cls = backend.Bf16CutedslMegaKernelBackend
     monkeypatch.setattr(backend, "validate_mega_arch", lambda: None)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(cls, "_cake_reducer_supported", lambda *args: False)
     monkeypatch.setattr(cls, "validate_transformed_weights", mock.Mock())
     monkeypatch.setattr(workspace_pool, "_POOL", {})
     monkeypatch.setattr(workspace_pool, "_KEY_BY_ID", {})
@@ -287,10 +286,9 @@ def make_layer(monkeypatch):
             FleetParams(num_experts=4, max_tokens_per_rank=64, token_hidden_size=128),
             MoEWeightPack(w13=torch.empty(0), w2=torch.empty(0)),
             MegaConfig(
-                megakernel=Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+                megakernel=Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(
                     intermediate_size=128,
                     top_k=2,
-                    kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
                     knobs=knobs,
                     finalize_mode=FinalizeMode.DEFAULT,
                 ),
@@ -397,9 +395,7 @@ def test_execution_uses_selected_backend_and_clears_destroyed_state(
     other.destroy()
     layer.compute_staged(output=output)
     raw = default._backend_workspace
-    default._kernel._thunk_states[(id(raw),)] = mock.sentinel.thunk
     default.destroy()
-    assert not default._kernel._thunk_states
     assert id(raw) not in layer._forward_signatures
     with pytest.raises(ValueError, match="requires a prior"):
         layer.compute_staged(output=output)
@@ -1596,7 +1592,7 @@ def test_standard_persistent_pool_tracks_storage(monkeypatch):
     assert backend._workspace_config(fleet).use_persistent_finalize_kernel
 
 
-def test_standard_auto_cake_matches_legacy(monkeypatch):
+def test_standard_auto_selects_cake(monkeypatch):
     from flashinfer import moe_ep
     from flashinfer.moe_ep.config import FinalizeMode
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel

@@ -3,7 +3,8 @@
 """Tile, cluster and scheduler controls for retained SM100 frontends.
 
 Validate candidates against the frontend configuration before compilation.
-The sources-backed standard and GenPhase adapters use their own tuning module.
+The standard block-scaled adapter also uses the NVFP4 and MXFP8 default
+profiles. Its candidate grids and those for GenPhase live in ``sources.tuning``.
 
 Two knob classes:
   * **correctness knobs** change a code path / output, so an autotuner must keep
@@ -373,31 +374,13 @@ def default_knobs(
     )
 
 
-def is_valid(knobs: Dict[str, Any], *, combine_format: str = "bf16") -> bool:
-    """``True`` if ``knobs`` is a compilable ``Sm100MegaMoEKernel`` combo.
-
-    Mirrors ``inference_solver.filter_invalid`` (negated).  ``combine_format`` is
-    the cross-rank combine wire format (``"bf16"`` for the default moe_ep path,
-    or ``"16e2m1xbf16"`` / ``"32e4m3xe8m0"`` when quantized).  Unspecified knobs
-    fall back to the kernel defaults, so a partial dict is fine.
-    """
-    combine_quantized = combine_format != "bf16"
-    in_kernel = knobs.get("in_kernel_fc2_reduce", False)
+def is_valid(knobs: Dict[str, Any]) -> bool:
+    """Check the shared token-back and cluster constraints for BF16 combine."""
     token_back_mode = knobs.get("token_back_mode", "epi_warps")
     non_ubulk = knobs.get("non_ubulk_fc2_store", True)
     mma_tiler = knobs.get("mma_tiler_mnk", (128, 128, 256))
     cluster = knobs.get("cluster_shape_mnk", (1, 1, 1))
 
-    # quantized combine uses the explicit topk-reduce path; no in-kernel REDG.
-    if combine_quantized and in_kernel:
-        return False
-    # quantized combine wires are only wired for dispatch-warp token-back
-    # (mirrors the NVFP4 config validation).
-    if combine_quantized and token_back_mode != "reuse_dispatch_warps":
-        return False
-    # FP4 combine data cannot use the UBLK fc2 store (sub-byte scalar deref).
-    if combine_format == "16e2m1xbf16" and not non_ubulk:
-        return False
     # dispatch-warp token-back requires STG (non-UBLK) fc2 store.
     if token_back_mode != "epi_warps" and not non_ubulk:
         return False
@@ -594,16 +577,6 @@ def is_valid_bf16_mxfp8_for_config(config: Any, knobs: Dict[str, Any]) -> bool:
     )
 
 
-def is_valid_nvfp4_for_config(config: Any, knobs: Dict[str, Any]) -> bool:
-    """Validate NVFP4 geometry and the selected combine format."""
-    wire = {"bf16": "bf16", "mxfp8": "32e4m3xe8m0", "nvfp4": "16e2m1xbf16"}[
-        config.combine_dtype
-    ]
-    return _ikr_knob_permitted(config, knobs) and is_valid(
-        _effective_knobs(config, knobs), combine_format=wire
-    )
-
-
 def is_valid_mxfp8_for_config(config: Any, knobs: Dict[str, Any]) -> bool:
     """Validate the MXFP8 schedule and reduction mode."""
     return _ikr_knob_permitted(config, knobs) and is_valid(
@@ -622,7 +595,6 @@ def is_valid_bf16_nvfp4_for_config(config: Any, knobs: Dict[str, Any]) -> bool:
 def iter_candidates(
     *,
     include_correctness: bool = False,
-    combine_format: str = "bf16",
     base: Optional[Dict[str, Any]] = None,
 ) -> Iterator[Dict[str, Any]]:
     """Yield valid knob dicts (cross-product), each merged onto ``base``.
@@ -638,7 +610,7 @@ def iter_candidates(
     for values in itertools.product(*(space[n] for n in names)):
         knobs = dict(base or {})
         knobs.update(zip(names, values, strict=False))
-        if is_valid(knobs, combine_format=combine_format):
+        if is_valid(knobs):
             yield knobs
 
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 import dataclasses
 
 
-def _legacy_knobs(config):
+def _frontend_knobs(config):
     names = (
         "mma_tiler_mnk",
         "cluster_shape_mnk",
@@ -74,13 +74,7 @@ class BlackwellEpTuningMixin:
             else getattr(cfg, "kind", None)
         )
         if kind is None:
-            kind = (
-                "bf16_nvfp4"
-                if "bf16_nvfp4" in cfg.kernel_name
-                else "nvfp4"
-                if "nvfp4" in cfg.kernel_name
-                else "bf16"
-            )
+            kind = "bf16_nvfp4" if "bf16_nvfp4" in cfg.kernel_name else "bf16"
         return {
             "revision": "blackwell-complete-ep-v1",
             "quantization": kind,
@@ -104,7 +98,7 @@ class BlackwellEpTuningMixin:
 
     def ep_selected_config(self, workspace):
         if hasattr(workspace, "_frontend"):
-            knobs = _legacy_knobs(workspace._frontend.config)
+            knobs = _frontend_knobs(workspace._frontend.config)
         else:
             from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning import (
                 knob_keys,
@@ -158,7 +152,6 @@ class BlackwellEpTuningMixin:
 
         launchers = {
             "MegaMoEBf16Config": api.bf16_mega_launch_thunk,
-            "MegaMoENvfp4Config": api.nvfp4_mega_launch_thunk,
             "MegaMoEBf16Mxfp8Config": api.bf16_mxfp8_mega_launch_thunk,
         }
         launchers[name](*weights, workspace)

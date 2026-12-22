@@ -37,14 +37,7 @@ from ..common.moe_utils import fmin, fmax, swiglu_act, quant_sfd_row
 from cutlass.cute.typing import Float32
 from ..moe_nvfp4_swapab.epilogue import (
     _TmemTranspose16x32Core,
-    _red_add_release_gpu_s32,
     _red_add_relaxed_sys_v2_bf16x2,
-    SwapABSwigluFp4Epilogue,
-    EpilogueTokenTile,
-    Fc2AccLoadAndPack,
-    TmemTranspose16x32Packed,
-    Fc2UnpackPermuteStg,
-    Region,
 )
 
 Fc1GateUpInterleave = 32
@@ -64,10 +57,6 @@ Fc1CTMAStages = 1
 @dataclasses.dataclass(frozen=True)
 class Fc2OutputDest:
     """fc2 output destination in MoE-domain ``(token_max, topk, hidden)`` layout.
-
-    Mirrors the indirect-mode resolution used by the NVFP4 ``Fc2ReturnTile``
-    (``pre_unification.moe_nvfp4_swapab.epilogue``) but specialised for the non-swap-AB MXFP8
-    epilogue, whose fc2 STG is already a simple per-(token_row, hidden) store.
 
     * ``metadata`` / ``peer_rank_ptr_mapper`` both ``None`` -- **direct mode**:
       the row is ``tensor[pool_token, 0, :]`` on the local rank.
@@ -467,10 +456,7 @@ class GluMxfp8Epilogue:
         """
         Build a (gate, up) pair of TMEM tensor views for the MXFP8 fc1 epilogue.
 
-        Owns the per-warp lane offset, per-stage col offset (overlap-acc
-        phase aware), and per-subtile col offset arithmetic.  Returned
-        tensor is what ``_run_fc{1,2}_subtile`` and
-        ``_TmemTranspose16x32Core.load_subtile_raw_acc`` consume.
+        Compute the offsets for the warp, accumulator stage and subtile.
 
         ``cute.assume(divby=16)`` is applied here once -- callees can
         derive ``+32`` first/second-half ptrs from the returned tensor's

@@ -33,7 +33,7 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     ``(up + beta) * gate * sigmoid(alpha * gate)``, after ``gate_up_clamp``.
     These are scalar activation constants, distinct from ``fc1_alpha``.
 
-    Both kernel names route ``batch_invariant=True`` to cuDNN MoeEp.
+    Set ``batch_invariant=True`` to use cuDNN MoeEp.
     The following provider and scheduling options apply to ordinary mode.
 
     ``kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl"`` selects the standard
@@ -46,11 +46,6 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
 
     Set ``kernel_variant="auto", knobs="auto"`` to compare standard and
     GenPhase complete forwards during warmup.
-
-    ``kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"`` retains the older
-    implementation and its tuning cache. Its knobs use the legacy scheduler
-    names; the sources-backed adapter translates equivalent controls and
-    rejects those without a native equivalent.
     """
 
     intermediate_size: int
@@ -98,7 +93,6 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     # a dictionary supplies explicit knobs.
     # "auto" replays compatible v2 results and searches inside autotune_v2().
     knobs: dict | str | None = None
-    # GenPhase is available through the unsuffixed selector.
     kernel_variant: Literal["inference", "genphase", "auto"] = field(
         default="inference", kw_only=True
     )
@@ -108,8 +102,7 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     # Uniform per-layer SwiGLU constants; None/None keeps standard SwiGLU.
     swiglu_alpha: float | None = None
     swiglu_beta: float | None = None
-    # NONE exposes per-route outputs through forward_unfinalized(). The legacy
-    # selector requires fixed/offline-tuned knobs for this mode.
+    # NONE exposes per-route outputs through forward_unfinalized().
     finalize_mode: FinalizeMode = FinalizeMode.AUTO
 
     shared_expert: Sm100SharedExpertConfig | None = field(default=None, kw_only=True)
@@ -129,14 +122,6 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
                 raise ValueError(
                     "finalize_mode=NONE requires enable_in_kernel_fc2_reduce=False "
                     "and combine_dtype='bf16'."
-                )
-            if (
-                self.knobs == "auto"
-                and self.kernel_name.removesuffix("_internal")
-                != "sm100_nvfp4_nvfp4_bf16_cutedsl"
-            ):
-                raise ValueError(
-                    "finalize_mode=NONE requires fixed/offline-tuned knobs."
                 )
         if (self.swiglu_alpha is None) != (self.swiglu_beta is None):
             raise ValueError("swiglu_alpha and swiglu_beta must be set together.")

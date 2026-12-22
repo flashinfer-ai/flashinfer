@@ -1,13 +1,9 @@
 """Authoritative regression artifact: zero-token idle-batch livelock repro
 for in_kernel_fc2_reduce (NVFP4).
 
-NVFP4 mirror of tests/repro_ikr_zero_token_idle.py -- same bug, same fix,
-same kernel architecture (Sm100MegaMoEKernel shares the persistent-megakernel
-scheduler infra with MXFP8), different dtype. nvfp4_mega_moe()
-(kernel_src/sm100/cutedsl_megamoe/shim/nvfp4.py) had the identical num_tokens==0
-shortcut spelled via the ``fc2_reduces_topk`` property (just
-``in_kernel_fc2_reduce`` under a different name). See the MXFP8 script's
-docstring for the full bug writeup.
+An idle rank must participate in the same collective kernel launch as its
+peers, even when it has zero tokens. This exercises the same regression as
+tests/repro_ikr_zero_token_idle.py with NVFP4 expert weights and activations.
 
 Run (single node, 4 GPUs), from a flashinfer checkout root:
     torchrun --nproc_per_node=4 --standalone tests/repro_ikr_zero_token_idle_nvfp4.py
@@ -94,7 +90,7 @@ def main() -> None:
         MoEEpMegaLayer,
         MoEEpTensors,
         MoEWeightPack,
-        Nvfp4CutedslMegaMoeConfig,
+        Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
     )
 
     g = torch.Generator(device="cuda").manual_seed(13 + rank)
@@ -119,7 +115,7 @@ def main() -> None:
     fc2_alpha = torch.rand(num_local_experts, device="cuda", generator=gg) + 0.5
     fc1_norm_const = torch.rand(num_local_experts, device="cuda", generator=gg) + 0.5
 
-    megakernel_config = Nvfp4CutedslMegaMoeConfig(
+    megakernel_config = Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
         intermediate_size=intermediate,
         top_k=top_k,
         enable_in_kernel_fc2_reduce=ikr,

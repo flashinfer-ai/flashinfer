@@ -20,56 +20,11 @@ from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.tuner import 
     default_knobs,
     describe_invalid_knobs,
     fit_bf16_mxfp8_stages,
-    is_valid,
     is_valid_bf16,
     is_valid_bf16_for_config,
     is_valid_bf16_mxfp8,
     is_valid_bf16_mxfp8_for_config,
-    is_valid_nvfp4_for_config,
 )
-
-# Shared base of the sweep restriction (values that won every profile so far).
-_SWEEP_BASE: Dict[str, Any] = {
-    "cluster_shape_mnk": (2, 1, 1),
-    "group_hint": 512,
-    "epi_flag_batch": (2, 4),
-    "load_balance_mode": "atomic_counter",
-}
-
-
-def nvfp4_candidates(
-    *,
-    combine_format: str = "bf16",
-    enable_in_kernel_fc2_reduce: bool = False,
-) -> List[Dict[str, Any]]:
-    """Default NVFP4 candidate knob dicts (tile x flag_batch x token-back x ikr).
-
-    12 candidates for the default bf16 combine, doubled to 24 (and with them
-    the one-time compile cost) when ``enable_in_kernel_fc2_reduce`` adds the
-    ikr axis; quantized ``combine_format`` values prune to the valid subset
-    (dispatch-warp token-back only, no ikr).  Leave the permission unset when
-    the session cannot run ikr (``apply_routing_weights_before_fc2=False``) or
-    must stay deterministic.
-    """
-    out: List[Dict[str, Any]] = []
-    for tile in ((256, 128, 256), (256, 256, 256)):
-        for flag_batch in (4, 8):
-            for token_back in (
-                "epi_warps",
-                "standalone_warps",
-                "reuse_dispatch_warps",
-            ):
-                for ikr in (False, True) if enable_in_kernel_fc2_reduce else (False,):
-                    knobs = dict(
-                        _SWEEP_BASE,
-                        mma_tiler_mnk=tile,
-                        flag_batch=flag_batch,
-                        token_back_mode=token_back,
-                        in_kernel_fc2_reduce=ikr,
-                    )
-                    if is_valid(knobs, combine_format=combine_format):
-                        out.append(knobs)
-    return out
 
 
 def bf16_candidates(
@@ -369,9 +324,8 @@ def autotune_knobs(
 ) -> Dict[str, Any]:
     """Time each candidate on the live problem and apply the winner.
 
-    ``frontend`` is a NVFP4/MXFP8 mega frontend (must have ``apply_knobs``);
-    ``launch`` is a zero-arg closure that runs one synchronized forward with
-    the caller's real staged inputs (e.g. a ``nvfp4_mega_moe(...)`` call).
+    ``frontend`` must implement ``apply_knobs``. The ``launch`` closure runs
+    one synchronized forward on the caller's staged inputs.
     ``prepare_launch``, when supplied, builds that callable after each knob
     change, outside the timed interval.
     ``candidate_filter`` runs after agreement on the unfiltered proposal;
@@ -572,165 +526,6 @@ def autotune_knobs(
     return winner
 
 
-def autotune_nvfp4_mega_moe(
-    y: torch.Tensor,
-    transformed_l1: Any,
-    transformed_l2: Any,
-    symm_buffer: Any,
-    *,
-    num_tokens: Optional[int] = None,
-    swiglu_alpha: Optional[float] = None,
-    swiglu_beta: Optional[float] = None,
-    gate_up_clamp: Optional[float] = None,
-    activation_clamp: Optional[float] = None,
-    candidates: Optional[List[Dict[str, Any]]] = None,
-    warmup_iters: int = 3,
-    timed_iters: int = 10,
-    process_group: Any = None,
-    force_tune: bool = True,
-    prepare_candidate: Optional[Callable] = None,
-    execution_contract: Optional[Dict[str, Any]] = None,
-) -> Optional[Dict[str, Any]]:
-    """Autotune the NVFP4 mega session on the caller's staged inputs.
-
-    Arguments mirror :func:`.nvfp4.nvfp4_mega_moe`; ``y`` is clobbered by the
-    candidate launches. Deferred sessions leave ``y`` untouched and time only
-    the megakernel, excluding the caller's finalizer. Apply the winner and
-    return its knob dict; rebuild any earlier launch thunks or borrowed views.
-    Every EP rank participates through ``process_group``. Explicit calls search
-    afresh by default. ``force_tune=False`` follows the current v2 context and
-    returns None on a replay miss. See :func:`autotune_knobs` for native timing.
-    ``prepare_candidate`` can include a caller-owned finalizer in each trial.
-    """
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.comm import (
-        resolve_gate_up_clamp,
-    )
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.nvfp4 import (
-        COMBINE_FORMAT_NAMES,
-        nvfp4_mega_launch_thunk,
-        nvfp4_mega_moe,
-    )
-
-    def launch(*, sync: bool = True) -> None:
-        # sync=True: the tune loop times launches with perf_counter, so the
-        # call must block until the kernel (and output copy) complete.
-        nvfp4_mega_moe(
-            y,
-            transformed_l1,
-            transformed_l2,
-            symm_buffer,
-            num_tokens=num_tokens,
-            swiglu_alpha=swiglu_alpha,
-            swiglu_beta=swiglu_beta,
-            gate_up_clamp=gate_up_clamp,
-            activation_clamp=activation_clamp,
-            sync=sync,
-        )
-
-    frontend = symm_buffer._frontend
-    overrides: Dict[str, Any] = {}
-    if swiglu_alpha is not None or swiglu_beta is not None:
-        overrides.update(swiglu_alpha=swiglu_alpha, swiglu_beta=swiglu_beta)
-    clamp = resolve_gate_up_clamp(
-        gate_up_clamp=gate_up_clamp, activation_clamp=activation_clamp
-    )
-    if clamp is not None:
-        overrides["gate_up_clamp"] = clamp
-    cfg = frontend.config
-
-    def prepare_launch(*, sync: bool = True) -> Callable[[], None]:
-        _validate_tuning_output(y, frontend, num_tokens)
-        nvfp4_mega_launch_thunk(transformed_l1, transformed_l2, symm_buffer)
-        return lambda: launch(sync=sync)
-
-    if cfg.use_custom_finalize:
-        n = num_tokens if num_tokens is not None else cfg.num_tokens_per_rank
-        if n < 0 or n > cfg.num_tokens_per_rank:
-            raise ValueError(
-                f"num_tokens must be in [0, {cfg.num_tokens_per_rank}], got {n}."
-            )
-
-        def prepare_launch(*, sync: bool = True) -> Callable[[], None]:
-            thunk = nvfp4_mega_launch_thunk(transformed_l1, transformed_l2, symm_buffer)
-            if not sync:
-                stream = torch.cuda.current_stream().cuda_stream
-
-                def launch_unreduced_async() -> None:
-                    nonlocal stream, thunk
-                    current = torch.cuda.current_stream().cuda_stream
-                    if current != stream:
-                        thunk = nvfp4_mega_launch_thunk(
-                            transformed_l1, transformed_l2, symm_buffer
-                        )
-                        stream = current
-                    thunk()
-
-                return launch_unreduced_async
-
-            def launch_unreduced() -> None:
-                thunk()
-                if sync:
-                    torch.cuda.synchronize()
-
-            return launch_unreduced
-
-    if candidates is None:
-        # Session-aware default sweep: prune ikr when the session did not
-        # permit it or cannot run it, and quantized-combine-invalid combos.
-        candidates = nvfp4_candidates(
-            combine_format=COMBINE_FORMAT_NAMES[cfg.combine_dtype],
-            enable_in_kernel_fc2_reduce=(
-                cfg.enable_in_kernel_fc2_reduce
-                and cfg.apply_routing_weights_before_fc2
-                and not cfg.use_custom_finalize
-            ),
-        )
-
-    def record_fields():
-        cfg = symm_buffer._frontend.config
-        return dict(
-            dtype="nvfp4",
-            world_size=cfg.world_size,
-            hidden=cfg.hidden,
-            intermediate=cfg.intermediate,
-            num_experts=cfg.num_total_experts,
-            topk=cfg.num_topk,
-            max_tokens=cfg.num_tokens_per_rank,
-            combine_dtype=cfg.combine_dtype,
-            apply_routing_weights_before_fc2=cfg.apply_routing_weights_before_fc2,
-            use_custom_finalize=cfg.use_custom_finalize,
-            source="autotune",
-        )
-
-    if prepare_candidate is not None:
-        prepare_launch = prepare_candidate
-
-    from .tuning_protocol import choose_knobs
-
-    return choose_knobs(
-        symm_buffer._frontend,
-        launch,
-        candidates,
-        label="nvfp4_mega",
-        warmup_iters=warmup_iters,
-        timed_iters=timed_iters,
-        prepare_launch=prepare_launch,
-        config_overrides=overrides,
-        workspace=symm_buffer,
-        record_fields=record_fields,
-        num_tokens=num_tokens,
-        process_group=process_group,
-        force_tune=force_tune,
-        prepare_async=lambda: prepare_launch(sync=False),
-        valid_knobs=is_valid_nvfp4_for_config,
-        execution_contract=execution_contract
-        or {
-            "finalizer": "unfinalized" if cfg.use_custom_finalize else "native",
-            "output": "view" if y is None else "copy",
-        },
-    )
-
-
 def autotune_bf16_mega_moe(
     y: torch.Tensor,
     transformed_l1: Any,
@@ -928,8 +723,6 @@ __all__ = [
     "autotune_knobs",
     "autotune_bf16_mega_moe",
     "autotune_bf16_mxfp8_mega_moe",
-    "autotune_nvfp4_mega_moe",
     "bf16_candidates",
     "bf16_mxfp8_candidates",
-    "nvfp4_candidates",
 ]

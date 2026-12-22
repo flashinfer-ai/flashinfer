@@ -17,7 +17,6 @@ def test_generated_nvfp4_megamoe_cases_are_current():
     assert len(cases) == 8
     assert {c["params"]["arch"] for c in cases} == {"sm_100", "sm_103", "sm_107"}
     assert {c["params"]["implementation"] for c in cases} == {
-        "legacy",
         "standard",
         "genphase",
     }

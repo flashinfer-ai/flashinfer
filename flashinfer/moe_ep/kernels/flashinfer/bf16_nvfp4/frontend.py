@@ -835,6 +835,35 @@ class MegaMoEBf16Nvfp4SymmBuffer:
 TransformedWeights = Tuple[torch.Tensor, torch.Tensor]
 
 
+def _resolve_per_expert_epilogue(
+    name: str,
+    value: torch.Tensor | int | float | None,
+    num_experts_per_rank: int,
+) -> torch.Tensor:
+    """Build a per-local-expert fp32 CUDA vector (default 1.0)."""
+    out = torch.ones(
+        (num_experts_per_rank,),
+        dtype=torch.float32,
+        device="cuda",
+    )
+    if value is None:
+        return out
+    if isinstance(value, (int, float)):
+        out.fill_(float(value))
+        return out
+    if not value.is_cuda:
+        raise ValueError(f"{name} must be a CUDA tensor, got device {value.device}.")
+    if value.shape != (num_experts_per_rank,):
+        raise ValueError(
+            f"{name} must have shape ({num_experts_per_rank},), "
+            f"got {tuple(value.shape)}."
+        )
+    if value.dtype != torch.float32:
+        raise ValueError(f"{name} must be float32, got {value.dtype}.")
+    out.copy_(value)
+    return out
+
+
 @deprecated_aliases(
     apply_topk_in_fc1="apply_routing_weights_before_fc2",
     defer_topk_reduce="use_custom_finalize",
@@ -882,7 +911,6 @@ def get_symm_buffer_for_bf16_nvfp4_mega_moe(
         gate_up_clamp=gate_up_clamp, activation_clamp=activation_clamp
     )
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        _resolve_per_expert_epilogue,
         resolve_knobs,
         tuner,
         with_knobs,

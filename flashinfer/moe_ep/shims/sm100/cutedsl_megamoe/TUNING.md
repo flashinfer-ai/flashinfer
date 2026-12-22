@@ -1,22 +1,20 @@
 # SM100 MegaMoE tuning
 
-The unsuffixed NVFP4 and MXFP8 selectors use the provider's `sources/`
-implementation. Set `kernel_variant="genphase"` to pin GenPhase, or use
-`kernel_variant="auto", knobs="auto"` to compare eligible variants during
-`autotune_v2()` warmup. The retained
-NVFP4 implementation uses `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`; BF16/BF16
-and BF16/MXFP8 keep their selectors. The `_next` selectors and the short
-`nvfp4_cutedsl` / `mxfp8_cutedsl` aliases are removed.
+These controls apply to ordinary MegaMoE execution. With
+`batch_invariant=True`, FlashInfer calls cuDNN MoeEp and bypasses native tuning.
 
-Standard and GenPhase tuning keep their existing production grids. Compatible
-records from the former `_next` route keep their identities through the rename;
-legacy MXFP8 records do not apply to the replacement. The offline NVFP4 tuner
-defaults to standard inference. Use `--implementation legacy` for the retained
-NVFP4 inference kernel. The `next` option is a deprecated alias for the default.
+NVFP4 and MXFP8 use the provider's `sources/` implementation.
+Set `kernel_variant="genphase"` to pin GenPhase, or use
+`kernel_variant="auto", knobs="auto"` to compare eligible variants during
+`autotune_v2()` warmup. The offline NVFP4 tuner defaults to standard inference.
+The `next` option is a deprecated alias for the default.
+
+Standard and GenPhase keep their production candidate grids and compatible
+records from the former `_next` route. Retune saved results from the retired
+NVFP4 and MXFP8 kernels with `python -m flashinfer.moe_ep.tune`.
 Keep graph workspace capacity representative of the serving workload.
-Native SM100 knobs use `cluster_shape_mn=(M, N)`. Legacy
-`cluster_shape_mnk` dictionaries require retuning; renaming the key does not
-make the saved tactic compatible.
+Native SM100 tuning uses `cluster_shape_mn=(M, N)`. Renaming the key in an old
+`cluster_shape_mnk` dictionary does not make the saved tactic compatible.
 
 See [VENDOR.md](../../../kernels/cutedsl_megamoe/VENDOR.md) for source pins and
 [SKILL.md](../../../kernels/cutedsl_megamoe/SKILL.md) for regeneration.
@@ -27,8 +25,7 @@ The comparison uses four B200 GPUs at EP4 and CuTe DSL 4.8.1. The baseline is
 FlashInfer `9e37595004d839e934a5444b4a71d6026034b136`; each refreshed path is
 compared with the same implementation on that baseline. Measurements
 predate the Hopper reconciliation of shared legacy helpers. Standard and GenPhase
-are measured separately. The retained NVFP4 and BF16 paths are included as
-regression controls.
+are measured separately. The BF16 paths serve as regression controls.
 
 Times are microseconds for a complete public forward under CUDA graph replay,
 including staging and finalization. Weight preparation and tuning are outside
@@ -64,37 +61,12 @@ Every row uses BF16 input and BF16 combine. Negative change means lower latency.
 | NVFP4/NVFP4 standard | 4096 / 1024 / 512 / 10 | 32 | 200.7 / 198.7 | 186.4 / 184.2 | -1.18% |
 | NVFP4/NVFP4 standard | 4096 / 1024 / 512 / 10 | 512 | 256.0 / 251.3 | 213.1 / 210.9 | -1.02% |
 | NVFP4/NVFP4 standard | 2048 / 512 / 512 / 10 | 2048 | 331.8 / 331.8 | 202.7 / 198.8 | -1.95% |
-| NVFP4/NVFP4 standard legacy | 4096 / 1024 / 512 / 10 | 2048 | 481.2 / 477.2 | 440.4 / 438.1 | -0.52% |
-| NVFP4/NVFP4 standard legacy | 4096 / 1024 / 512 / 10 | 32 | 215.0 / 215.0 | 215.0 / 215.0 | +0.00% |
 
 These results cover routed-layer forwards, not full-model serving. GenPhase
 NVFP4 improves at the two measured decode points; standard-kernel differences
 are smaller and include slowdowns. The largest measured tuned slowdown is
 1.70% for BF16/MXFP8 at T2048. Three timing rounds in one process do not establish
-run-to-run uncertainty. The retired legacy MXFP8 implementation is not included
-as an after-refresh path.
-
-
-The following notes retain their original measurement dates and protocols.
-Examples for the retained NVFP4 implementation now need the `_legacy` selector.
-The removed legacy MXFP8 kernel's controls and measurements are historical;
-use the sources-backed adapter's controls for its replacement.
-
-## Earlier integration notes
-
-This document collects the performance work on the CuTeDSL mega
-backends: the tuning surface (knobs, per-size default profiles, online
-autotuning), how tuning resolves at runtime, the measured results for
-each backend and combine-leg variant, and the benchmark methodology
-behind those numbers — including the measurement pitfalls we hit and how
-to avoid them.  It is the companion to `SKILL.md`, which covers the
-kernel drop-update workflow.
-
-Unless noted otherwise, all measurements were taken 2026-07-21 on a
-single GB200 node (4x GPUs, EP=4) at a DeepSeek-V3-like geometry:
-256 experts, top-8, hidden 7168, intermediate 2048.  A full reproduce
-recipe (hardware, container, versions, harness invocation) is in the
-"Sweep methodology" and "Runbook" sections below.
+run-to-run uncertainty.
 
 ## BF16 input and output fusion
 
@@ -202,8 +174,9 @@ staging equality checks.
 
 ## Microbenchmark results (2026-07-22, e2e_pipelined p50 µs)
 
-The July NVFP4 results use the implementation now selected with
-`sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`.
+The July 2026 benchmarks and runtime notes below cover the retired NVFP4
+and MXFP8 kernels. See [Refresh measurements](#refresh-measurements) for
+the standard and GenPhase implementations.
 
 Measured with `nvidia-cutlass-dsl==4.5.2`, using the mainloop workaround
 below. Geometry: hidden 7168, intermediate 2048, 256 experts, top-8,
@@ -366,12 +339,10 @@ while the frontend compiles the kernel's TMA layout from the tensor's actual
 strides, so those
 runs used a faster-but-wrong load pattern and produced incorrect results
 (the old "uniform 1.5-1.7x at every token count" claim was this artifact).
-Caught by the torch-oracle tests
-(`tests/moe_ep/test_nvfp4_cutedsl_kernel_vs_reference.py`); fixed in
-`backends/mega/kernel/sm100/nvfp4_nvfp4_bf16_cutedsl/weights.py` (K-major transpose views).
+The K-major transpose fix restored the expected layout.
 `sm100_fp8_fp4_bf16_deepgemm` / `sm100_mxfp8_mxfp8_bf16_cutedsl` numbers were unaffected.  The corrected
 2026-07-15 full sweep reproduces at the 2026-07-21 branch tip within run
-noise (<= ~4% per cell); the tables above are the current reference.
+noise (<= ~4% per cell); the tables above record those corrected results.
 
 ## CuTe-DSL runtime sensitivity: `nvidia-cutlass-dsl[cu13]==4.5.2` (2026-07-15) — OBSOLETE
 
@@ -414,7 +385,7 @@ follow-up below.**
 
 ### Follow-up 2026-07-22: mainloop workaround recovers nvfp4 on 4.5.2
 
-`moe_nvfp4_swapab/kernel_fc12.py` peels the last k-tile out of the
+The retired NVFP4 kernel peeled the last K tile out of the
 MMA-consumer mainloop when `cutlass.__version__ == 4.5.2` exactly
 (`cutlass.const_expr`-gated, so 4.6.1+ traces are unchanged). Rerun of the
 same sweep recipe with 4.5.2 pinned (e2e_pipelined p50 µs, ratio vs same-run dg):
@@ -459,34 +430,23 @@ Support statement: **>= 4.5.2 at full performance** (4.5.2 via the mainloop
 workaround; 4.5.3 / 4.6.0 / 4.6.1 verified natively fast); < 4.5.2 unsupported
 (4.5.0 fails at `cute.compile`, 4.5.1 unmeasured — the shim warns).
 
-## The knob system (`flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/pre_unification/tuner.py`, `flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/pre_unification/autotune.py`)
+## The knob system
 
-- `tuner.py` mirrors the kernel team's `tester/solvers/inference_solver.py`
-  knob taxonomy (re-audit on every drop).  Correctness knobs change a code
-  path/output (`token_back_mode`, `mma_tiler_mnk`, `in_kernel_fc2_reduce`,
-  ...); perf knobs are output-invariant (`group_hint`, `flag_batch`,
-  `epi_flag_batch`).
-- `default_knobs(num_tokens, dtype=...)` — the measured per-size profiles
-  (provenance in the profile dict comments).  NVFP4 has FOUR profiles
-  (re-validated 2026-07-15 on the corrected weight layout: the online
-  autotuner confirmed all four non-ikr NVFP4 defaults within run noise;
-  only ikr candidates beat them, -4..5% at >=2048, kept opt-in for
-  determinism); the dominant axis is `token_back_mode`:
-  - `epi_warps` wins at small batch but falls off a cliff mid-range
-    (measured pre-fix as +18% at 512 tokens / +35% at 1024 with every
-    dispatch-warp candidate ahead; the 07-15 re-validation kept the same
-    per-bucket choices).
-  - tile (256x128 vs 256x256) and `flag_batch` are second-order (~1-5%).
-  MXFP8 has TWO profiles (re-derived 2026-07-15): fb4 + epi_warps below
-  2048 tokens, fb4 + reuse_dispatch_warps at >=2048 (-14.5% at 2048:
-  1010.6 vs 1181.6 us kernel-mode; supersedes the 07-14 "dispatch-warp is
-  ~5% slower for MXFP8" reading, which conflated it with fb8).
-  BF16 has ONE profile: `dtype="bf16"` returns the single validated fixed
+The standard adapter uses the capacity profiles in
+[`pre_unification/tuner.py`](pre_unification/tuner.py) for NVFP4 and MXFP8
+defaults. Standard and GenPhase candidate generation lives in
+[`sources/tuning.py`](sources/tuning.py). Its collective tuner validates
+candidates and minimizes median latency across samples, using the slowest
+EP rank for each sample.
+
+BF16 and mixed BF16/MXFP8 use [`pre_unification/autotune.py`](pre_unification/autotune.py).
+
+- BF16 has one profile. `dtype="bf16"` returns the single validated fixed
   MMA/cluster geometry regardless of token count (candidate validity via
   `is_valid_bf16`); per-size bf16 profiles are pending a tuning pass.  Its
   token-back defaults to `epi_warps` when `enable_in_kernel_fc2_reduce=False`,
-  and `reuse_dispatch_warps` when `enable_in_kernel_fc2_reduce=False`.
-  Mixed BF16×MXFP8 has per-size measured profiles.  Four legal impl tuples
+  and `reuse_dispatch_warps` when `enable_in_kernel_fc2_reduce=True`.
+- Mixed BF16×MXFP8 has per-size measured profiles.  Four legal impl tuples
   (`is_valid_bf16_mxfp8`; others fail at kernel construction):
   - N64/tmem/no-overlap/tk128
   - N128/tmem/no-overlap/tk128 + `epi_warps` — recommended <1024 tok/rank
@@ -502,32 +462,10 @@ workaround; 4.5.3 / 4.6.0 / 4.6.1 verified natively fast); < 4.5.2 unsupported
   point).
   `runtime_mma_split` (N128 only, on in the default knobs): uses an N64 MMA
   instead of N128 for each CTA tile with at most 64 valid tokens.
-- Backend configs (`Nvfp4/Mxfp8/Bf16/Bf16_Mxfp8 ..._Cutedsl_MegaMoeConfig.knobs`): explicit dict
-  overrides the heuristic ENTIRELY (pin every knob you care about);
-  `None` uses built-in defaults and `"cache"` loads offline results with
-  heuristic fallback. Callers that used `None` for offline lookup must switch
-  to `"cache"`.
-  `"auto"` replays compatible results and searches inside `autotune_v2()`.
-- `autotune.py` — collective online tuner: every EP rank compiles+times the
-  same candidate list in lockstep, per-candidate medians are all-reduced
-  MAX (slowest rank = collective latency), argmin winner applied
-  identically everywhere.  Cost: one `cute.compile` per candidate
-  (~1-2 min), once per session.  Candidates mirror the tester sweep
-  restriction; that INCLUDES `in_kernel_fc2_reduce`
-  whenever the config sets `enable_in_kernel_fc2_reduce=True` (NVFP4 24,
-  MXFP8 6, mixed BF16×MXFP8 36, BF16 2 — each session sym-heap allocates all
-  of its combine destinations up front, so the knob flips per-compile).  ikr
-  is ~par with the bf16 wire at the FI default geometry at >=1024 tok/rank
-  and slower at small batch — see "Measured results" below; it stays a sweep
-  candidate rather than a default because the tuner keeps it only if it wins
-  the live problem.  An ikr winner makes the output accumulation order
-  nondeterministic — leave `enable_in_kernel_fc2_reduce=False` if
-  bit-reproducibility matters.
-- The kernel-repo tester remains the wide-sweep tool
-  (`torchrun -m tester.tester --mode Perf --sweep --use_knob ...`); winners
-  transfer via the `knobs=` dict.  Its problems (`nvfp4_perf.jsonl`) are
-  top-6 with different inter/experts — never compare its numbers to
-  FI-default-geometry runs directly.
+- The BF16 collective tuner times the same candidate list on each rank
+  and selects the lowest maximum per-rank median. Enabling in-kernel FC2
+  reduction admits nondeterministic accumulation. Keep
+  `enable_in_kernel_fc2_reduce=False` for deterministic reduction.
 
 ## How a forward gets its knobs (runtime flow)
 
@@ -552,9 +490,9 @@ forwards launch it at the prepared capacity and use the live output rows.
 Callers can prepare separate decode and prefill workspaces, then choose the
 appropriate handle without adding serving-time tuning.
 
-### Caller finalization for BF16, MXFP8, BF16xMXFP8 and W4A16
+### Caller finalization
 
-SM100 BF16, MXFP8, BF16xMXFP8 and W4A16 MegaMoE also accept
+SM100 standard block-scaled, BF16, BF16xMXFP8 and W4A16 MegaMoE accept
 `finalize_mode=FinalizeMode.NONE` in their kernel configs. Call `layer.forward_unfinalized(t)` to receive borrowed, contiguous
 BF16 `[T * top_k, hidden]` rows, FP32 `[T, top_k]` remaining routing weights,
 and an int32 `[T, top_k]` identity route map. Consume the results on the current
@@ -562,7 +500,8 @@ stream before the pooled workspace is reused. EP communication completes even
 on zero-token ranks; warm up on all ranks before CUDA graph capture.
 
 BF16 applies routing weights in FC1 by default and returns remaining weights of one.
-MXFP8 and BF16xMXFP8 always apply them in FC1 and return ones.
+Standard block-scaled kernels return ones for early weighting and the remaining
+routing weights for late weighting. BF16xMXFP8 applies weights in FC1 and returns ones.
 W4A16 returns the staged routing weights by default, or ones with
 `apply_routing_weights_before_fc2=True`. Caller finalization can use:
 
@@ -575,10 +514,10 @@ output = (partials * weights.unsqueeze(-1)).sum(dim=1).bfloat16()
 W4A16's built-in weighted reducer uses fused multiply-add. A caller's separate
 multiply and sum can therefore round differently despite identical per-route rows.
 
-These backends require `enable_in_kernel_fc2_reduce=False` and reject
-`knobs="auto"` in this mode. Use `knobs=None` for defaults, `knobs="cache"`
-for offline results, or an explicit knob dictionary.
-The `--no-do-finalize` offline tuning CLI remains specific to SM100 NVFP4.
+Caller finalization requires `enable_in_kernel_fc2_reduce=False`.
+BF16, BF16xMXFP8 and W4A16 also reject `knobs="auto"` in this mode. Use
+`knobs=None` for defaults, `knobs="cache"` for offline results, or an explicit
+knob dictionary.
 
 ### Offline tuning for unfinalized NVFP4 output
 
@@ -593,19 +532,16 @@ placement with `--apply-routing-weights-before-fc2` (default) or
 
 ```bash
 torchrun --nproc_per_node=4 -m flashinfer.moe_ep.tune \
-    --arch sm100 --dtype nvfp4 --implementation legacy \
+    --arch sm100 --dtype nvfp4 \
     --hidden 7168 --intermediate 2048 \
     --num-experts 256 --topk 8 --max-tokens 64 2048 \
     --no-do-finalize --no-apply-routing-weights-before-fc2
 ```
 
 This mode requires BF16 combine and deterministic reduction. Each candidate
-prepares a fresh launch thunk before timing; the measured operation excludes
-input staging, output copying, and the caller's finalizer. The existing offline
-sweep synchronizes launches and selects the slowest-rank median latency.
-Finalized and unfinalized output, and both routing-weight placements, have separate
-cache entries. Older entries without an output-mode field describe reduced
-output; entries from the removed explicit startup tuner are ignored.
+runs on staged inputs. The timed operation excludes input staging, output
+copying, and the caller's finalizer. Finalized and unfinalized output, and
+both routing-weight placements, have separate cache entries.
 
 Use the actual per-rank workspace capacities for `--max-tokens`. The cache records
 `--live-tokens` alongside capacity, so distinct workload winners at the same
@@ -614,62 +550,19 @@ capacity can share one cache file. Serving loads the winner with
 falling back to the heuristic on a cache miss. Retune NVFP4 entries previously
 recorded without the correct routing-weight placement.
 
-### Session setup + steady-state forward (defaults, cache or explicit dict)
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant L as MoEEpMegaLayer<br/>(modes/mega_layer)
-    participant B as Backend<br/>(sm100_nvfp4_nvfp4_bf16_cutedsl_legacy)
-    participant S as get_symm_buffer_for_mega_moe<br/>(shim)
-    participant T as tuner.py
-    participant F as Frontend<br/>(shim nvfp4/mxfp8)
-    participant C as cute.compile
-
-    Note over L,C: session setup — knobs bind HERE, once,<br/>keyed on num_max_tokens
-    L->>B: _allocate_workspace(fleet_params)
-    Note over B: None resolves built-in defaults;<br/>cache resolves offline results or defaults before allocation
-    B->>S: get_symm_buffer_for_mega_moe(..., enable_ikr, combine_dtype, knobs)
-    alt knobs is an explicit dict
-        S->>T: with_knobs(cfg, knobs) — explicit knob overrides
-    else direct shim caller passes knobs=None
-        S->>T: knob-cache lookup (knob_cache.lookup_knobs),<br/>else with_knobs(cfg, default_knobs(num_max_tokens, dtype))
-        Note over S,T: a quantized combine_dtype auto-adjusts the default<br/>token_back_mode to reuse_dispatch_warps
-    end
-    Note over S: enable_ikr / combine_dtype are config<br/>params (not knobs) — output_activation always sym-heap
-    S-->>B: MegaMoESymmBuffer (frontend + staging tensors)
-
-    Note over L,C: every forward (any num_tokens up to capacity)
-    L->>B: stage_inputs() then compute()
-    B->>F: nvfp4_mega_moe(...) -> frontend.run()
-    alt compile-key miss (first launch / config changed)
-        F->>C: compile Sm100MegaMoEKernel @ num_max_tokens
-        C-->>F: _CompiledMega (single slot)
-        F->>F: validate + build cute views, cache launch entry
-    else launch-cache hit (same ptrs + num_tokens + stream)
-        Note over F: pointer-tuple compare only —<br/>skip validation + view rebuild
-    end
-    F->>F: ikr only: enqueue output_activation.zero_()<br/>(accumulate-from-zero contract)
-    F->>F: enqueue kernel (sync=False), copy y[:num_tokens]
-```
-
 ### Retained `knobs="auto"` selection
 
-Retained NVFP4, BF16, BF16/MXFP8 and BF16/NVFP4 use `autotune_v2()` controls.
+BF16, BF16/MXFP8 and BF16/NVFP4 use `autotune_v2()` controls.
 Warm up on all EP ranks inside an enabled context before capture. A compatible
 managed record avoids searching; on a miss the adapter checks the MegaMoE file.
 Replay misses keep the existing defaults. `persistent_cache=False` disables both
 managed disk access and the compatibility file within that context.
 
-The candidate grids, legality filters and default timing methods remain unchanged.
-Retained NVFP4 searches 12 choices for BF16 combine, or 24 when the configuration
-permits in-kernel reduction. BF16 and BF16/MXFP8 retain synchronized host timing;
-BF16/NVFP4 retains its private CUDA-graph sampler. Explicit measurement policies
-can request eager or graph timing. One-time compilation and candidate preparation
+BF16 and BF16/MXFP8 use synchronized host timing. BF16/NVFP4 uses its
+private CUDA-graph sampler. Explicit measurement policies can request
+eager or graph timing. One-time compilation and candidate preparation
 remain outside measurement. Native scores use the slowest rank's median.
-View-mode trials omit the caller output copy. Finalized retained NVFP4 layer trials
-include the selected CAKE reducer; unfinalized low-level trials omit caller
-finalization. These execution modes keep separate profiling records.
+View-mode trials omit the caller output copy.
 
 Managed records and the MegaMoE file share a result payload. Enabled tuning
 requires an exact capacity/live-token match, while replay preserves compatible
@@ -685,28 +578,6 @@ one. Callers own graph retirement and handle destruction.
 If a sweep fails after modifying a candidate, that workspace is invalid for
 further selection. Create another workspace; restart the EP job after a
 collective launch failure.
-
-## Launch-path work (why FI now matches the bare kernel)
-
-Steady-state cost of the full FI forward over the bare kernel launch is now
-**2-13 µs** (mostly the output copy at large tokens).  What it took:
-
-1. **Launch-kwargs cache** (`_CompiledMega.launch_*`): `frontend.run()`
-   used to rebuild all 12 cute tensor views (`from_dlpack`) + a
-   `SymBufferHost` on EVERY launch.  Now keyed on input data_ptrs + token
-   count + stream; a hit also skips input validation (validated when the
-   entry was built).  Any config change nulls the cache.
-2. **No per-launch workspace reset**: workspaces are allocated zeroed and
-   the kernel TAIL-CLEANS its own counters/flags (the kernel-team drivers
-   and tester never host-reset; the NVLink phase slots must NOT be reset).
-   `run(reset_counters=False)` is the default; `True` only recovers an
-   aborted launch.  Guarded by repeated-forward bit-exact tests.
-3. **Async wrappers**: `nvfp4/mxfp8_mega_moe(sync=False)` default — kernel
-   + output copy are stream-enqueued, no host sync (matches dg).  Anything
-   timing with `perf_counter` must pass `sync=True` (the autotuner does).
-4. **Launch thunks** (`{nvfp4,mxfp8}_mega_launch_thunk`): prebuilt bare
-   launch closures matching the tester's `perf_run` timed region — for
-   benchmark loops, tuners, and (future) CUDA-graph capture.
 
 ## Benchmarking lessons (how the 2x-slower misread happened)
 
@@ -732,32 +603,10 @@ launch path against dg's thin wrapper, and (b) a geometry mismatch vs the
 tester problems.  Rule: match BOTH the problem shape and the timed region
 before comparing MoE backends.
 
-## TRT-LLM-import knobs (landed)
+## Historical combine measurements
 
-Imported from TRT-LLM PR #16190, both idea families are
-plumbed through `get_symm_buffer_for_mega_moe` and the backend configs
-(`Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig`):
-
-- `in_kernel_fc2_reduce` (permitted by the config's
-  `enable_in_kernel_fc2_reduce`, selected by the knobs) — in-flight top-k
-  combine via cross-rank REDG
-  atomic-add; its main win is that the multi-GB per-topk combine staging
-  disappears from `shared_workspace` (latency is geometry-dependent — see
-  "Measured results").  Contract:
-  `output_activation` lives on the sym heap (now unconditional) and is
-  zeroed before EVERY launch by `frontend.run()` / the launch thunk
-  (accumulate-from-zero); output accumulation order is nondeterministic AND
-  the K terms accumulate in bf16 (vs fp32 in the explicit reduce), so where
-  large terms nearly cancel the agreement is bounded by the bf16 ULP of the
-  largest TERM — validate with a row-scaled band (tests'
-  `_assert_ikr_close`: K x 2^-8 x safety 8 x row max), never a flat
-  atol/rtol. Requires `apply_routing_weights_before_fc2=True` + bf16 combine
-  wire.
-- `combine_dtype` — quantized cross-rank combine wire (`"mxfp8"` =
-  `32e4m3xe8m0`, 2x less NVLink combine traffic; `"nvfp4"` = `16e2m1xbf16`,
-  4x less).  Numerics tradeoff (wire-quantizes the per-topk fc2 outputs);
-  requires the explicit-reduce path with dispatch-warp token-back (the
-  default knobs are adjusted automatically; explicit knobs must comply).
+These notes describe the retired NVFP4 implementation measured in July 2026.
+Its combine variants used in-kernel reduction or a quantized combine wire.
 
 ### What the variants mean (all share identical dispatch + fp4xfp4 compute)
 
@@ -830,7 +679,7 @@ activations quantized at staging; random (uneven) routing from
 
 **Timed region** (`MEGA_TIMING`):
 - `kernel` — tester-parity: a prebuilt zero-arg launch thunk
-  (`nvfp4_mega_launch_thunk`; for `+ikr` the thunk is the required
+  (for `+ikr` the thunk is the required
   `output.zero_()` + launch, so the contract cost is included), 20
   warmup + 50 timed iters enqueued back-to-back with no host sync,
   per-iter CUDA events, 300 MB L2 flush outside each event window.
@@ -841,13 +690,3 @@ activations quantized at staging; random (uneven) routing from
 Reported number = rank-0 median of the 50 iters (p50); min/max in the
 CSVs.  `sm100_fp8_fp4_bf16_deepgemm` has no thunk API, so its "kernel" number loops
 `compute()` (includes its thin FI wrapper).
-
-
-## Next levers
-
-CUDA-graph capture of the launch thunk (landed — `MoEEpMegaLayer.warmup()`
-+ capture guards, `tests/moe_ep/test_mega_cuda_graph*.py`; with ikr
-the thunk is zero+launch, both graphable), streaming weight reload
-(on demand — from TRT-LLM PR #16190: a load/reload lifecycle with
-partial-group coverage tracking for serving-oriented live weight updates;
-import only if the FI serving integration needs reload).
