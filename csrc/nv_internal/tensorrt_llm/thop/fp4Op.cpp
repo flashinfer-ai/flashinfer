@@ -334,6 +334,9 @@ void E2M1AndUFP8SFScaleToFloatV2(TensorView valueE2M1, TensorView scaleFP8SF,
   float globalScaleVal{1.0f};
   if (sfType == 1) {
     TVM_FFI_ICHECK(globalScale.has_value()) << "globalScale is required when sfType is 1.";
+    CHECK_CPU_INPUT(globalScale.value(), dl_float32);
+    TVM_FFI_ICHECK_EQ(globalScale.value().numel(), 1)
+        << "globalScale must contain exactly 1 element, got " << globalScale.value().numel() << ".";
     globalScaleVal = static_cast<float*>(globalScale.value().data_ptr())[0];
   }
 
