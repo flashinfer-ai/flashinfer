@@ -344,6 +344,39 @@ def _replay(layer, tensors, expected, *, workspace=None):
         graph.reset()
 
 
+def _replay_staged(layer, tensors, expected, *, workspace=None):
+    """Capture compute alone, then restage different inputs outside the graph."""
+    rows = torch.arange(17, device="cuda")
+    output = torch.empty_like(expected[:17])
+    layer.warmup(_select(tensors, rows), workspace=workspace)
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            layer.compute_staged(output=output)
+        for selected in (rows.flip(0), rows + 17):
+            # Neither direct forwards nor a smaller staged batch may evict
+            # the storage from which the graph reads activations and routes.
+            small = _select(tensors, rows[:3])
+            layer.forward(small, workspace=workspace)
+            layer.stage_inputs(small, workspace=workspace)
+            batch = _select(tensors, selected)
+            masked = batch.topk_weights == 0
+            batch.topk_ids.masked_fill_(masked, -1)
+            batch.topk_weights.masked_fill_(masked, float("nan"))
+            layer.stage_inputs(batch, workspace=workspace)
+            batch.hidden_states.view(torch.uint8).zero_()
+            if batch.scales is not None:
+                batch.scales.view(torch.uint8).zero_()
+            batch.topk_ids.zero_()
+            batch.topk_weights.zero_()
+            output.fill_(float("nan"))
+            graph.replay()
+            assert_bits(output, expected[selected], "compute_staged graph replay")
+    finally:
+        torch.cuda.synchronize()
+        graph.reset()
+
+
 def _check(kind, *, early=True, group=None, prequantized=False):
     import cudnn
     from flashinfer.moe_ep import MoEEpConfigError
@@ -412,6 +445,7 @@ def _check(kind, *, early=True, group=None, prequantized=False):
             result = layer.forward(batch)
             assert_bits(result, expected[rows], f"{kind} rows={selection}")
         _replay(layer, tensors, expected)
+        _replay_staged(layer, tensors, expected)
         assert_bits(owned, expected, f"{kind} owned output after reuse")
         assert layer.batch_invariant_fingerprint == fingerprint
 
@@ -460,6 +494,7 @@ def test_cudnn_megamoe_bf16_source_weights(kind, single_rank):
         workspace = layer.create_workspace(17)
         try:
             _replay(layer, tensors, expected, workspace=workspace)
+            _replay_staged(layer, tensors, expected, workspace=workspace)
         finally:
             workspace.destroy()
         assert_bits(layer.forward(tensors), expected, "default workspace after reuse")

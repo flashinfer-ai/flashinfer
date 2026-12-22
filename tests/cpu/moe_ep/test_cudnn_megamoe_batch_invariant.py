@@ -291,6 +291,49 @@ def test_retry_after_failed_launch_repeats_adapter_preflight(monkeypatch):
         layer.destroy()
 
 
+def test_compute_capture_keeps_one_staging_buffer_per_input(monkeypatch):
+    def launch(op, x, w1, w2, ids, scores):
+        return x.clone()
+
+    monkeypatch.setattr(cudnn.MoeEp, "__call__", launch)
+    layer = _layer()
+    try:
+        t = _request()
+        with torch.inference_mode():
+            layer.stage_inputs(t)
+            layer.compute_staged(output=None)
+        workspace = layer._staged_workspace
+        # Ordinary forward should reclaim staging when no graph uses it.
+        layer.forward(t)
+        assert not workspace.staging
+        with torch.inference_mode():
+            layer.stage_inputs(t)
+        with monkeypatch.context() as capture:
+            capture.setattr(torch.cuda, "is_available", lambda: True)
+            capture.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            layer.compute_staged(output=None)
+        refs = [weakref.ref(buf) for buf in workspace.staging.values()]
+        assert len(refs) == 3
+        layer.forward(t)
+        for n in (0, 8, 1):
+            batch = moe_ep.MoEEpTensors(
+                t.hidden_states.expand(n, -1),
+                t.topk_ids.long().expand(n, -1),
+                t.topk_weights.half().expand(n, -1),
+            )
+            layer.stage_inputs(batch)
+            assert layer.compute_staged(output=None).shape == (n, 128)
+            assert len(workspace.staging) == len(refs)
+            assert all(ref() is not None for ref in refs)
+        with pytest.raises(moe_ep.MoEEpConfigError, match="int32 or int64"):
+            layer.stage_inputs(replace(t, topk_ids=t.topk_ids.float()))
+        with pytest.raises(moe_ep.MoEEpConfigError, match="floating point"):
+            layer.stage_inputs(replace(t, topk_weights=t.topk_weights.int()))
+    finally:
+        layer.destroy()
+    assert all(ref() is None for ref in refs)
+
+
 def test_quantized_weights_keep_bytes_and_scale_order():
     from flashinfer.moe_ep.backends.mega.kernel.cudnn_weights import prepare_weights
 
@@ -302,3 +345,71 @@ def test_quantized_weights_keep_bytes_and_scale_order():
     assert not w1.data.is_inference() and not w2.scale.is_inference()
     assert torch.equal(w1.data.transpose(1, 2), data)
     assert torch.equal(w2.scale.transpose(1, 2).view(torch.uint8), scale[:, :, :4])
+
+
+def _packed_layer(config, weights):
+    return moe_ep.MoEEpLayer(
+        _BOOTSTRAP,
+        _FLEET,
+        weights,
+        backend=moe_ep.MegaConfig(config(128, 2, batch_invariant=True)),
+    )
+
+
+def _packed_fp4(block):
+    dtype = torch.float8_e4m3fn if block == 16 else torch.float8_e8m0fnu
+    return (
+        torch.full((2, 256, 64), 0x22, dtype=torch.uint8),
+        torch.full((2, 128, 64), 0x22, dtype=torch.uint8),
+        torch.ones((2, 256, 128 // block), dtype=dtype),
+        torch.full((2, 128, 128 // block), 2.0, dtype=dtype),
+    )
+
+
+@pytest.mark.parametrize(
+    "config,block",
+    [
+        (moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 16),
+        (moe_ep.Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig, 16),
+        (moe_ep.Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, 32),
+    ],
+)
+def test_accepts_fp4_with_complete_block_scales(config, block):
+    layer = _packed_layer(config, moe_ep.MoEWeightPack(*_packed_fp4(block)))
+    try:
+        weights = layer.get_transformed_weights()
+        # Both E2M1 nibbles encode 1.0, so dequantization yields the scales.
+        assert (weights.fc1.dequantize() == 1.0).all()
+        assert (weights.fc2.dequantize() == 2.0).all()
+    finally:
+        layer.destroy()
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
+        moe_ep.Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
+    ],
+)
+@pytest.mark.parametrize("pack", [moe_ep.Nvfp4MoEWeights, moe_ep.Nvfp4WeightPack])
+def test_rejects_separate_nvfp4_global_scales(config, pack):
+    weights = pack(
+        *_packed_fp4(16),
+        w13_global_scale=torch.ones(2),
+        w2_global_scale=torch.tensor([1.0, 2.0]),
+    )
+    with pytest.raises(moe_ep.MoEEpConfigError, match="global scale"):
+        _packed_layer(config, weights)
+
+
+def test_rejects_separate_shared_expert_weights():
+    weights = moe_ep.CakePrequantizedMoEWeightsWithSharedExpert(
+        *_packed_fp4(32),
+        shared_w13=torch.ones((256, 128), dtype=torch.float8_e4m3fn),
+        shared_w2=torch.ones((128, 128), dtype=torch.float8_e4m3fn),
+        shared_w13_scale=torch.ones((256, 4), dtype=torch.float8_e8m0fnu),
+        shared_w2_scale=torch.ones((128, 4), dtype=torch.float8_e8m0fnu),
+    )
+    with pytest.raises(moe_ep.MoEEpConfigError, match="shared expert"):
+        _packed_layer(moe_ep.Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig, weights)

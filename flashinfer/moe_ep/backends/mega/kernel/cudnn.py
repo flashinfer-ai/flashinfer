@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import json
 from typing import TYPE_CHECKING
 
@@ -36,10 +36,28 @@ class _Workspace:
         tuple[torch.Tensor | cudnn.BlockScaledTensor, torch.Tensor, torch.Tensor] | None
     ) = None
     ready: bool = False
+    staging: dict[str, torch.Tensor] = field(default_factory=dict)
+    staging_captured: bool = False
+
+    def stage(self, name, src, *, dtype=None):
+        # compute_staged() can be captured without stage_inputs(). All batch
+        # sizes must update the same storage, even across intervening forwards.
+        buf = self.staging.get(name)
+        if buf is None:
+            # Warmup and subsequent staging may use different inference modes.
+            with torch.inference_mode(False):
+                buf = src.new_empty(
+                    (self.op.max_tokens_per_rank, src.shape[1]), dtype=dtype
+                )
+            self.staging[name] = buf
+        if buf.device != src.device:
+            raise MoEEpConfigError("Cannot change the cuDNN workspace device")
+        return buf[: src.shape[0]].copy_(src)
 
     def destroy(self):
         self.op.close()
         self.inputs = None
+        self.staging.clear()
 
 
 class CudnnMegaKernel(MegaKernelBackend):
@@ -168,7 +186,7 @@ class CudnnMegaKernel(MegaKernelBackend):
                 "Expected a BF16 output covering the live token rows"
             )
 
-    def _inputs(self, t, workspace, *, quantize_input):
+    def _inputs(self, t, workspace, *, quantize_input, stage=False):
         for name in (
             "fc1_alpha",
             "fc2_alpha",
@@ -197,6 +215,24 @@ class CudnnMegaKernel(MegaKernelBackend):
         # MoeEp consumes dense global IDs. Keep each slot in its original
         # position and suppress masked scores, including NaN padding.
         mask = t.topk_ids == -1
+        if stage:
+            if t.num_tokens > workspace.op.max_tokens_per_rank:
+                raise MoEEpConfigError("Token count exceeds max_tokens_per_rank")
+            if t.topk_ids.dtype not in (torch.int32, torch.int64):
+                raise MoEEpConfigError("topk_ids must be int32 or int64")
+            if not t.topk_weights.is_floating_point():
+                raise MoEEpConfigError("topk_weights must be floating point")
+            if isinstance(x, torch.Tensor):
+                x = workspace.stage("activation", x)
+            else:
+                x = replace(
+                    x,
+                    data=workspace.stage("activation", x.data),
+                    scale=workspace.stage("scale", x.scale),
+                )
+            ids = workspace.stage("ids", t.topk_ids, dtype=torch.int64)
+            scores = workspace.stage("scores", t.topk_weights, dtype=torch.float32)
+            return x, ids.masked_fill_(mask, 0), scores.masked_fill_(mask, 0)
         return (
             x,
             t.topk_ids.masked_fill(mask, 0),
@@ -219,6 +255,8 @@ class CudnnMegaKernel(MegaKernelBackend):
         # Keep immediate inputs local. Holding the previous activation on every
         # layer would retain the entire batch (or its backing allocation).
         workspace.inputs = None
+        if not workspace.staging_captured:
+            workspace.staging.clear()
 
         def prepare():
             if (
@@ -237,6 +275,7 @@ class CudnnMegaKernel(MegaKernelBackend):
         inputs = self._preflight(workspace, prepare)
         return self._launch(workspace, transformed_weights, inputs, t.output)
 
+    @torch.no_grad()
     def stage_inputs(
         self, t, workspace, *, quantize_input, compile_tokens_per_rank=None
     ):
@@ -248,15 +287,11 @@ class CudnnMegaKernel(MegaKernelBackend):
                 raise MoEEpConfigError(
                     "compile_tokens_per_rank cannot be smaller than the live token count"
                 )
-            # The caller may overwrite its inputs before compute_staged().
-            snapshot = replace(
-                t,
-                hidden_states=t.hidden_states.clone(),
-                scales=None if t.scales is None else t.scales.clone(),
-            )
-            return self._inputs(snapshot, workspace, quantize_input=quantize_input)
+            return self._inputs(t, workspace, quantize_input=quantize_input, stage=True)
 
         workspace.inputs = self._preflight(workspace, prepare)
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            workspace.staging_captured = True
 
     def compute(self, workspace, transformed_weights, *, output):
         # Explicit compute_staged() may supply a new destination after staging.
@@ -264,6 +299,8 @@ class CudnnMegaKernel(MegaKernelBackend):
             workspace,
             lambda: self._validate_output(output, workspace, workspace.inputs[1]),
         )
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            workspace.staging_captured = True
         return self._launch(workspace, transformed_weights, workspace.inputs, output)
 
     @staticmethod

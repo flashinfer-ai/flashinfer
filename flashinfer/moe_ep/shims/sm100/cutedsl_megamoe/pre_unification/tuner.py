@@ -667,6 +667,11 @@ _EXPLICIT_CONFIG_FIELDS = frozenset(
         "use_persistent_finalize_kernel",
         "combine_dtype",
         "enable_fc1_activation_per_token_scale",
+        "batch_invariant",
+        "input_norm_const",
+        "has_fc1_alpha",
+        "has_fc2_alpha",
+        "has_fc1_norm_const",
     }
 )
 

@@ -153,6 +153,9 @@ class MegaKernelBackend(ABC):
     _knob_cache_module: str
 
     def __init__(self, config: object) -> None:
+        knobs = getattr(config, "knobs", None)
+        if isinstance(knobs, dict) and "batch_invariant" in knobs:
+            raise ValueError("Set batch_invariant on the MegaMoE config, outside knobs")
         # A direct native constructor must never silently run an ordinary
         # kernel for a BI config, even if a caller bypasses the registry.
         if getattr(config, "batch_invariant", False) is not self.is_batch_invariant:

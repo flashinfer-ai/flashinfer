@@ -48,3 +48,27 @@ def normalized_contract(saved, current):
                 del fields[key]
         return {**saved, name: fields}
     return saved
+
+
+def previous_variant_contract(contract):
+    """Reconstruct the old ordinary variant key before hashing the full contract."""
+    if "inference" in contract.get("kernels", {}):
+        # Only the Blackwell standard variant carried a CAKE finalize flag.
+        kernels = contract["kernels"]
+        standard = kernels["inference"]
+        problem = {"batch_invariant_cake_finalize": False, **standard["problem"]}
+        standard = {**standard, "problem": problem}
+        return {**contract, "kernels": {**kernels, "inference": standard}}
+    if "native" in contract:
+        native = contract["native"]
+        config = {
+            "batch_invariant": False,
+            "has_fc1_alpha": True,
+            "has_fc2_alpha": True,
+            "has_fc1_norm_const": True,
+            "swiglu_alpha": None,
+            "swiglu_beta": None,
+            **native["config"],
+        }
+        return {**contract, "native": {**native, "config": config}}
+    return None

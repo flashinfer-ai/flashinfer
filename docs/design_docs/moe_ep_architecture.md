@@ -339,7 +339,11 @@ domain and require `4 * max_tokens_per_rank * top_k * num_experts <= 2**31`.
   order described in [Complete EP selection](#complete-ep-selection).
   For prequantized weights provide both unswizzled scale planes. NVFP4 uses
   one E4M3 scale per 16 values, including the full dequantization factor.
-  MX formats use one E8M0 scale per 32 values.
+  MX formats use one E8M0 scale per 32 values. Use the standard
+  `PrequantizedMoEWeights` returned by `MoEWeightPack`. Specialized packs
+  such as `Nvfp4MoEWeights` and `Nvfp4WeightPack` carry separate global
+  scales and are rejected. Folding an arbitrary FP32 multiplier into E4M3
+  can change the weights.
 - For quantized activations, pass BF16 `hidden_states` with the default
   `MegaConfig.quantize_input=True`, or supply prequantized `hidden_states`
   and `scales` with `quantize_input=False`.
@@ -359,14 +363,22 @@ domain and require `4 * max_tokens_per_rank * top_k * num_experts <= 2**31`.
   to the source tensors. Inference tensors without version counters are
   copied once at initialization. Keep weights fixed through graph replay.
   Warm up and recapture after changing weights.
-- cuDNN uses its default plan for `knobs=None`, `{}`, `"auto"` or `"cache"`.
-  Explicit FlashInfer launch knobs and `kernel_variant="genphase"` are
-  unsupported. Read `layer.batch_invariant_fingerprint` for the current
+- Set `batch_invariant` directly on the kernel config. cuDNN uses its
+  default plan for `knobs=None`, `{}`, `"auto"` or `"cache"`. Explicit
+  FlashInfer launch knobs, `kernel_variant="genphase"` and `NosyncOptions`
+  are unsupported. Read `layer.batch_invariant_fingerprint` for the current
   arithmetic contract.
 - Warm up each workspace and input profile eagerly on every EP rank before
   CUDA graph capture. Keep weights, the layer, workspaces and captured
   buffers alive through the last replay. Call `layer.destroy()` on every
   rank before tearing down the process group.
+- When capturing only `compute_staged()`, call `stage_inputs()` on the same
+  workspace with the captured token count before each replay. Order staging
+  and replay on the stream so the next batch cannot overwrite live inputs.
+  Staging reserves one set of activation, scale (if present) and routing
+  buffers sized to workspace capacity. Captured buffers remain allocated
+  until workspace destruction. Capturing a full `forward()` needs no
+  persistent staging buffers.
 - Use the same CUDA device and ordered EP membership throughout the process.
   cuDNN keeps its process runtime alive across operator closes. Let cuDNN
   initialize NVSHMEM for subgroups. If an external owner initialized

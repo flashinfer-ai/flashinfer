@@ -367,6 +367,29 @@ def test_explicit_graph_capture_rejection_scores_only_that_candidate_as_unusable
 
 
 @pytest.mark.parametrize("state", ["bf16_nvfp4"], indirect=True)
+@pytest.mark.parametrize("normalized", [False, True])
+def test_w4a16_replay_preserves_normalization_in_old_contracts(state, normalized):
+    workspace, run = state.create()
+    workspace._use_fc1_norm_const = normalized
+    with autotune_v2(persistent_cache=False):
+        run()
+        (record,) = state.tuner.protocol_context(protocol.NAMESPACE).records().values()
+    fields = record["protocol_contract"]["configuration"]
+    assert fields["has_fc1_norm_const"] is normalized
+    fields["batch_invariant"] = False
+    state.tuner.clear_cache()
+    with autotune_v2(mode="replay", persistent_cache=False):
+        state.tuner.protocol_context(protocol.NAMESPACE).publish("previous", record)
+        workspace, replay = state.create()
+        workspace._use_fc1_norm_const = not normalized
+        assert replay() is None
+        workspace, replay = state.create()
+        workspace._use_fc1_norm_const = normalized
+        assert replay() == state.grid[-1]
+    assert len(state.searches) == 1
+
+
+@pytest.mark.parametrize("state", ["bf16_nvfp4"], indirect=True)
 def test_w4a16_cache_distinguishes_staging_specializations_and_normalization(state):
     def make(layout, norm=False):
         workspace, run = state.create()

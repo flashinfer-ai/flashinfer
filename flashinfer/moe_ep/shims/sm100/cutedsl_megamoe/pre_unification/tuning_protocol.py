@@ -116,6 +116,11 @@ class RetainedTuningProtocol:
             if f.name not in knobs | {"rank", "num_tokens_per_rank"}
         }
         fields.update(self.overrides or {})
+        if self.native_measure is not None:
+            # W4A16 can bind normalization from staged inputs at runtime.
+            fields["has_fc1_norm_const"] = bool(
+                getattr(self.workspace, "_use_fc1_norm_const", False)
+            )
         return plain(
             {
                 "version": IMPLEMENTATION_VERSION,

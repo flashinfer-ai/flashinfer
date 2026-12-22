@@ -106,6 +106,14 @@ def prepare_weights(
         raise MoEEpConfigError("w13 must be a nonempty 3D expert tensor")
     experts = weights.w13.shape[0]
     packed = isinstance(weights, PrequantizedMoEWeights)
+    # BlockScaledTensor has no place for extra operands from backend-specific
+    # packs. Folding an FP32 multiplier into E4M3 can change the weights.
+    if packed and type(weights) is not PrequantizedMoEWeights:
+        raise MoEEpConfigError(
+            f"cuDNN batch_invariant does not support {type(weights).__name__}. "
+            "Pass PrequantizedMoEWeights with the full dequantization factor in "
+            "each block scale and no separate global scales or shared experts."
+        )
     if packed and weight_format == MoeFormat.BF16:
         raise MoEEpConfigError("BF16 weights do not accept block scales")
     if weights.w2.device != weights.w13.device:
