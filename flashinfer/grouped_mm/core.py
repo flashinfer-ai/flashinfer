@@ -607,10 +607,10 @@ def grouped_mm_fp4(
         the SM8x dense FP4 GEMM (``K % 32 == 0``, no execution plans).
     tactic : int
         cuDNN execution-plan index.  ``-1`` (default) uses the heuristic-best
-        plan; non-negative values select a specific plan. Some cuDNN engines are
-        known to give wrong results on some devices and cuDNN versions; they are
-        excluded (see ``FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES``). The indices number
-        the remaining plans contiguously.
+        plan; non-negative values select a specific plan. The table of cuDNN
+        engines known to give wrong results (see
+        ``FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES``) has no entry for the FP4 graph,
+        so no plan is excluded here.
 
     Returns
     -------
