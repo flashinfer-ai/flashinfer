@@ -492,15 +492,6 @@ def test_ragged_fp8_calibration_scales(q_dtype, kv_dtype, causal, k_scale, v_sca
     torch.testing.assert_close(actual_lse, expected_lse, atol=1e-3, rtol=1e-3)
 
 
-if __name__ == "__main__":
-    test_batch_prefill_with_paged_kv_cache_fp8_calibration_scale(
-        12, 7, 54, 1, 4, 4, 128, "NHD", torch.float8_e5m2
-    )
-    test_batch_decode_with_prefill_with_paged_kv_cache(
-        12, 54, 1, 4, 4, 128, "NHD", torch.float8_e5m2
-    )
-
-
 # ---------------------------------------------------------------------------
 # Long paged FP8-KV prefill vs. the same KV values stored as 16-bit
 #
@@ -526,6 +517,11 @@ if __name__ == "__main__":
 def test_long_paged_prefill_fp8_kv_matches_16bit_kv(
     qo_lens, kv_lens, page_size, head_dim, kv_dtype, q_dtype
 ):
+    if (
+        q_dtype == torch.bfloat16
+        and get_compute_capability(torch.device("cuda:0"))[0] < 8
+    ):
+        pytest.skip("FA2 prefill with bf16 Q requires SM80 or newer")
     torch.manual_seed(0)
     num_qo_heads, num_kv_heads = 24, 4
     device = torch.device("cuda:0")
@@ -574,3 +570,12 @@ def test_long_paged_prefill_fp8_kv_matches_16bit_kv(
     o_fp8 = run(kv_fp8)
     o_16bit = run(kv_fp8.to(q_dtype))
     torch.testing.assert_close(o_fp8, o_16bit, atol=2e-3, rtol=2e-3)
+
+
+if __name__ == "__main__":
+    test_batch_prefill_with_paged_kv_cache_fp8_calibration_scale(
+        12, 7, 54, 1, 4, 4, 128, "NHD", torch.float8_e5m2
+    )
+    test_batch_decode_with_prefill_with_paged_kv_cache(
+        12, 54, 1, 4, 4, 128, "NHD", torch.float8_e5m2
+    )
