@@ -118,6 +118,7 @@ from .kernels.utils import (
     _SM100_MMA_TILER_MN_CANDIDATES,
     _SM107_MXFP8_MMA_INST_SHAPE_K,
     _SM107_MXFP8_MMA_TILER_K,
+    _check_sm12x_blockscaled_alignment,
     _get_sm107_mxfp8_tactics,
     _rank_mm_fp4_autotune_tactics,
     _MM_MXFP8_RANK_POLICY,
@@ -129,6 +130,7 @@ from .kernels.utils import (
     _select_sm107_mm_mxfp8_cute_dsl_tactic,
 )
 from ..utils import (
+    device_support_pdl,
     get_device_index,
     get_device_sm_count,
     get_native_fp4_dtype,
@@ -445,6 +447,9 @@ class _CublasltGemmRunner(TunableRunner):
         _, identity_cache = self._get_algos_and_identities(inputs, algo_m=algo_m)
         if tactic in identity_cache:
             return ("cublasLt", identity_cache[tactic])
+        return ("cublasLt", self._read_algo_identity(inputs, tactic))
+
+    def _read_algo_identity(self, inputs, tactic):
         identity_buf = torch.empty(
             _CUBLASLT_ALGO_IDENTITY_FIELDS, dtype=torch.int64, device="cpu"
         )
@@ -458,41 +463,35 @@ class _CublasltGemmRunner(TunableRunner):
                 f"cuBLASLt {self._cublaslt_label} algorithm attribute "
                 f"{-status - 1001} is unavailable"
             )
-        return ("cublasLt", tuple(identity_buf.tolist()))
+        return tuple(identity_buf.tolist())
 
     def can_resolve_tactic(self, inputs, tactic):
         return not torch.cuda.is_current_stream_capturing()
 
-    def _local_descriptor(self, inputs, identity, *, algo_m=None):
-        _, identity_cache = self._get_algos_and_identities(inputs, algo_m=algo_m)
-        for descriptor, candidate_identity in identity_cache.items():
-            if candidate_identity == identity:
+    def resolve_tactic(self, inputs, tactic):
+        return self.resolve_tactic_for_profile(inputs, tactic, None)
+
+    def resolve_tactic_for_profile(self, inputs, tactic, profile):
+        if tactic == -1:
+            return tactic
+        # Use one snapshot for both directions. A winner already in this
+        # bucket is local, even if another thread evicts the bucket next.
+        # The winner key belongs to the profile's bucket, which may differ
+        # from the runtime M used by the current call.
+        algo_m = profile.get_opt_shapes()[0][-2] if profile is not None else None
+        _, identities = self._get_algos_and_identities(inputs, algo_m=algo_m)
+        if _is_cublaslt_algo_tactic(tactic):
+            if tactic in identities:
+                return tactic
+            identity = self._read_algo_identity(inputs, tactic)
+        else:
+            identity = tuple(tactic)
+        for descriptor, candidate in identities.items():
+            if candidate == identity:
                 return descriptor
         raise ValueError(
             f"Persisted cuBLASLt {self._cublaslt_label} tactic is unavailable"
         )
-
-    def resolve_tactic(self, inputs, tactic):
-        if tactic == -1:
-            return tactic
-        if _is_cublaslt_algo_tactic(tactic):
-            return self._local_descriptor(
-                inputs, self.get_tactic_identity(inputs, tactic)[1]
-            )
-        return self._local_descriptor(inputs, tuple(tactic))
-
-    def resolve_tactic_for_profile(self, inputs, tactic, profile):
-        if profile is None:
-            return self.resolve_tactic(inputs, tactic)
-        if tactic == -1:
-            return tactic
-        # The winner key belongs to this profile's bucket, which may
-        # differ from the runtime M used by the current call.
-        algo_m = profile.get_opt_shapes()[0][-2]
-        if _is_cublaslt_algo_tactic(tactic):
-            identity = self.get_tactic_identity(inputs, tactic, algo_m=algo_m)[1]
-            return self._local_descriptor(inputs, identity, algo_m=algo_m)
-        return self._local_descriptor(inputs, tuple(tactic), algo_m=algo_m)
 
     def get_valid_tactics(
         self,
@@ -897,12 +896,13 @@ def _cute_dsl_bf16_tactic_families(device: torch.device) -> frozenset[str]:
     ``_cute_dsl_mm_bf16_requirement``, explicit-tactic dispatch, and
     ``is_mm_bf16_tactic_supported``.
     """
+    from .. import utils as _utils
     from ..cute_dsl.availability import (
         is_cute_dsl_arch_supported,
         is_cute_dsl_available,
     )
 
-    major, minor = get_compute_capability(device)
+    major, minor = _utils.get_compute_capability(device)
     if not mm_bf16.is_backend_supported("cute-dsl", major * 10 + minor):
         return frozenset()
     if not is_cute_dsl_available() or not is_cute_dsl_arch_supported(major, minor):
@@ -933,11 +933,16 @@ def _parse_cute_dsl_bf16_tactic(tactic: Any, device: torch.device):
             f"CuTeDSL BF16 explicit tactics are not supported on {device}."
         )
 
-    from .kernels import (
-        dense_bf16_gemm_direct as direct,
-        dense_bf16_gemm_sm100_splitk as cluster,
-        dense_bf16_gemm_warp_splitk as warp,
-    )
+    try:
+        from .kernels import (
+            dense_bf16_gemm_direct as direct,
+            dense_bf16_gemm_sm100_splitk as cluster,
+            dense_bf16_gemm_warp_splitk as warp,
+        )
+    except ImportError as exc:
+        raise LibraryError(
+            f"CuTeDSL BF16 explicit tactics require a compatible nvidia-cutlass-dsl: {exc}"
+        ) from exc
 
     is_int_seq = isinstance(tactic, (tuple, list)) and all(
         isinstance(x, int) and not isinstance(x, bool) for x in tactic
@@ -1073,7 +1078,7 @@ def _run_cute_dsl_bf16_explicit_tactic(
     return mod.run_direct_dense(a, b, out, pdl, parsed)
 
 
-@supported_compute_capability([100, 103, 107])
+@supported_compute_capability([100, 103, 107, 120])
 def _cute_dsl_mm_bf16_requirement(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -1119,8 +1124,8 @@ def _cute_dsl_mm_bf16_requirement(
         raise LibraryError("The CuTeDSL low-M backend requires nvidia-cutlass-dsl.")
     if not _cute_dsl_bf16_tactic_families(a.device):
         raise ValueError(
-            "The CuTeDSL low-M backend requires SM100/SM103/SM107 with CUDA 12.8+ "
-            "and a compatible nvidia-cutlass-dsl."
+            "The CuTeDSL low-M backend requires SM100/SM103/SM107 or SM120 with "
+            "CUDA 12.8+ and a compatible nvidia-cutlass-dsl."
         )
 
     if tactic is not None:
@@ -1142,10 +1147,13 @@ def _cute_dsl_mm_bf16_requirement(
             f"128 for M <= {_CUTE_DSL_BF16_MAX_M}, got K={a.shape[1]}."
         )
 
-    from .kernels.dense_bf16_gemm_sm100_splitk import default_tactic
+    if not is_sm120a_supported(a.device):
+        from .kernels.dense_bf16_gemm_sm100_splitk import default_tactic
 
-    with torch.cuda.device(a.device):
-        default_tactic(a.shape[0], b.shape[1], a.shape[1])
+        with torch.cuda.device(a.device):
+            default_tactic(a.shape[0], b.shape[1], a.shape[1])
+        return True
+    _check_cute_dsl_bf16_sm120_shape(a, b, out, bias)
     return True
 
 
@@ -1187,6 +1195,48 @@ def _check_cute_dsl_sm107_persistent_bf16(
         validate_inputs(a, b, out)
     # Raises when no tactic implements the shape.
     default_tactic(m, n, k, a.device)
+
+
+def _check_cute_dsl_bf16_sm120_shape(a, b, out, bias) -> None:
+    """SM120 has no cluster Split-K (it needs tcgen05): warp Split-K or direct
+    must serve the problem."""
+    from ..cute_dsl.availability import is_cute_dsl_experimental_available
+
+    if any(t is not None and t.data_ptr() % 32 for t in (a, b, out)):
+        raise ValueError(
+            "The CuTeDSL low-M backend on SM120 needs 32-byte aligned A, B and out."
+        )
+    m, k = a.shape
+    n = b.shape[1]
+    if is_cute_dsl_experimental_available():
+        from .kernels.dense_bf16_gemm_warp_splitk import (
+            default_tactic as warp_default_tactic,
+        )
+
+        try:
+            with torch.cuda.device(a.device):
+                warp_default_tactic(m, n, k)
+            return
+        except ValueError:
+            pass
+    if bias is None:
+        from .kernels.dense_bf16_gemm_direct import (
+            default_tactic as direct_default_tactic,
+            is_direct_bf16_gemm_candidate_sm100,
+        )
+
+        # The same region the direct runner accepts in supports_inputs.
+        if is_direct_bf16_gemm_candidate_sm100(m, n):
+            try:
+                direct_default_tactic(m, n, k)
+                return
+            except ValueError:
+                pass
+    raise ValueError(
+        "The CuTeDSL low-M backend on SM120 needs N % 16 == 0 and K <= 16384 "
+        "(warp Split-K, CuTe DSL >= 4.7), or no bias with M <= 3 or M * N <= 4096 "
+        f"(direct); got M={m}, N={n}, K={k}."
+    )
 
 
 @supported_compute_capability([90, 100, 103, 107, 110, 120, 121])
@@ -1498,12 +1548,16 @@ def mm_bf16(
         autotuning, the direct kernel runs where its shape heuristic applies,
         otherwise the warp Split-K kernel whenever it is eligible (N % 16 == 0,
         K % 128 == 0 with at most 64 K tiles; requires CuTe DSL >= 4.7), and
-        cluster Split-K otherwise. With autotuning, one call profiles direct
-        and warp Split-K on M <= 32 buckets and cluster Split-K on M <= 256
-        buckets; under ``"auto"`` a single large-M warm-up also tunes these
-        buckets. The direct kernel is profiled only for M <= 3 or M * N <=
-        4096, and never with bias. The SM107 persistent kernel is profiled only
-        under explicit ``"cute-dsl"``, not under ``"auto"``.
+        cluster Split-K otherwise. SM120 has no cluster Split-K (it needs
+        tcgen05), so there it serves only the shapes direct or warp Split-K
+        accept, and needs 32-byte aligned A, B and out; shapes that only
+        direct serves (M <= 3 or M * N <= 4096) take no bias. With autotuning,
+        one call profiles direct and warp Split-K on M <= 32 buckets and
+        cluster Split-K on M <= 256 buckets (where supported); under ``"auto"``
+        a single large-M warm-up also tunes these buckets. The direct kernel is
+        profiled only for M <= 3 or M * N <= 4096, and never with bias. The
+        SM107 persistent kernel is profiled only under explicit ``"cute-dsl"``,
+        not under ``"auto"``.
         Direct and warp Split-K reuse compiled kernels across M for matching
         tactics, while each M bucket still tunes independently.
         M <= 32 (and explicit cluster Split-K tactics up to M <= 256) requires
@@ -4257,9 +4311,11 @@ def _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability: int):
                 return False
             a, b, *_ = inputs
             try:
-                validate_tactic(
-                    WarpSplitKTactic(*tactic), a.shape[0], b.shape[1], a.shape[1]
-                )
+                # The SMEM bound is the device's.
+                with torch.cuda.device(a.device):
+                    validate_tactic(
+                        WarpSplitKTactic(*tactic), a.shape[0], b.shape[1], a.shape[1]
+                    )
             except (TypeError, ValueError):
                 return False
             return True
@@ -4291,7 +4347,6 @@ def _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability: int):
                     "warp_splitk",
                     dict(
                         dtype=str(a.dtype),
-                        n=n,
                         k=k,
                         tactic=tuple(config),
                         use_pdl=bool(pdl),
@@ -4399,7 +4454,6 @@ def _cute_dsl_direct_bf16_gemm_runner(
                     "direct",
                     dict(
                         dtype=str(a.dtype),
-                        n=n,
                         k=k,
                         tactic=tuple(config),
                         use_pdl=bool(pdl),
@@ -4519,7 +4573,10 @@ def _cute_dsl_bf16_runners(
     default. Within that group, prefer direct where its shape heuristic
     applies, then warp, then cluster Split-K.
     """
-    from ..cute_dsl.availability import is_rubin_cute_dsl_available
+    from ..cute_dsl.availability import (
+        is_cute_dsl_experimental_available,
+        is_rubin_cute_dsl_available,
+    )
     from .kernels.dense_bf16_gemm_direct import prefer_direct_bf16_gemm_sm100
 
     a, b, *_ = inputs
@@ -4535,7 +4592,7 @@ def _cute_dsl_bf16_runners(
     )
     warp_splitk = (
         _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability)
-        if "warp_splitk" in families
+        if "warp_splitk" in families and is_cute_dsl_experimental_available()
         else None
     )
     cluster_splitk = (
@@ -4889,6 +4946,11 @@ def _create_cutlass_fp4_gemm_module(
                 # is filled later.
                 self._stream_k_tactics_cache: Optional[FrozenSet[int]] = None
 
+            def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+                # The binding dispatches the epilogue on out.dtype, even though
+                # FP16 and BF16 share the same tactic indices.
+                return (inputs[6].dtype,)
+
             def _stream_k(self) -> FrozenSet[int]:
                 # Builds the set of stream-K tactics on the first call and caches it.
                 # Without is_stream_k_tactic it returns an empty set and caches nothing.
@@ -5083,6 +5145,34 @@ def get_tgv_gemm_sm10x_module(
     )
 
 
+def _check_cutedsl_low_latency_scale_alignment(
+    op_name: str,
+    a_descale: torch.Tensor,
+    b_descale: torch.Tensor,
+    *,
+    align: int = 16,
+    return_false: bool = False,
+) -> bool:
+    """Validate pointer alignment for cutedsl_low_latency block-scale tensors.
+
+    The kernel loads block scales via TMA from raw pointers declared with
+    ``assumed_align=align``. Under normal Python, ``make_ptr`` raises an
+    uncaught ``AssertionError`` on misaligned addresses (breaking ``"auto"``
+    fallback); with assertions disabled (``python -O``), TMA rounds the
+    address down to 16 bytes and silently returns wrong outputs.
+    """
+    a_rem = a_descale.data_ptr() % align
+    b_rem = b_descale.data_ptr() % align
+    if a_rem or b_rem:
+        if return_false:
+            return False
+        raise ValueError(
+            f"{op_name} requires {align}-byte aligned a_descale and b_descale, "
+            f"got data_ptr() % {align} = {a_rem} and {b_rem}."
+        )
+    return True
+
+
 @supported_compute_capability([100, 103, 107])
 def _cutedsl_low_latency_blockscaled_tgv_requirement(
     a: torch.Tensor,
@@ -5169,6 +5259,8 @@ def _cutedsl_low_latency_blockscaled_tgv_requirement(
     ):
         raise ValueError("Block-scaled TGV tensors must be on the same device")
 
+    _check_cutedsl_low_latency_scale_alignment("Block-scaled TGV", a_descale, b_descale)
+
     _check_cute_dsl_availability()
     return True
 
@@ -5226,6 +5318,7 @@ def tgv_gemm_sm100(
         - Dense inputs must have the same dtype and do not use scale factors.
         - Tensor b is expected to be in column-major layout (transposed from typical PyTorch row-major).
         - Block-scaled inputs require ``M <= 8`` and flattened 128x4 scale-factor layouts.
+        - Block-scaled ``a_descale`` and ``b_descale`` must start at a 16-byte aligned address.
         - NVFP4 requires two FP4 operands, FP8 E4M3 scales, and ``K`` divisible by 64.
         - MX scaling accepts FP4 or FP8 operands, including mixed operands, with FP8 E8M0 scales and ``K`` divisible by 128.
         - FP4 packs two values per byte, so its physical K dimension is ``K // 2``.
@@ -5939,6 +6032,40 @@ def _is_cudnn_engine_knob_tactic(tactic) -> bool:
     return isinstance(tactic, tuple) and len(tactic) == 2
 
 
+def _is_valid_cudnn_engine_knob_tactic(tactic: Any) -> bool:
+    if not _is_cudnn_engine_knob_tactic(tactic):
+        return False
+    engine_id, knob_items = tactic
+    if isinstance(engine_id, bool) or not isinstance(engine_id, int) or engine_id < 0:
+        return False
+    if not isinstance(knob_items, tuple):
+        return False
+    prev_knob_id: int | None = None
+    for item in knob_items:
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or isinstance(item[0], bool)
+            or not isinstance(item[0], int)
+            or isinstance(item[1], bool)
+            or not isinstance(item[1], int)
+        ):
+            return False
+        # Require strictly sorted unique knob IDs matching _cudnn_graph_engine_knob_tactics
+        # so TacticsBlocklist lookup and cuDNN plan dispatch use the same canonical identity.
+        if prev_knob_id is not None and item[0] <= prev_knob_id:
+            return False
+        prev_knob_id = item[0]
+        if CUDNN_AVAILABLE:
+            try:
+                kt = cudnn.knob_type(item[0])
+            except (ValueError, TypeError, AttributeError):
+                return False
+            if getattr(kt, "name", None) is None:
+                return False
+    return True
+
+
 _cudnn_override_all_plans: weakref.WeakValueDictionary[tuple, Any] = (
     weakref.WeakValueDictionary()
 )
@@ -6587,8 +6714,12 @@ def execute_cudnn_gemm_fp4_graph_override_shape(
     """Execute FP4 GEMM cuDNN graph with dynamic-shape overrides."""
     _retain_cudnn_graph_if_capturing(graph)
 
-    real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(a)
-    real_b_shape, real_b_stride = _get_real_fp4_shape_from_packed_uint8(b)
+    real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(
+        a, packed_dim=-1
+    )
+    real_b_shape, real_b_stride = _get_real_fp4_shape_from_packed_uint8(
+        b, packed_dim=-2
+    )
     batch = real_a_shape[0]
     expanded_a_descale_shape, expanded_a_descale_stride = (
         _expand_block_scale_tensor_shape(a_descale, batch)
@@ -7371,6 +7502,20 @@ def _cudnn_gemm_fp8_runner():
                 )
             return _cudnn_graph_engine_knob_tactics(graph)
 
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
+
+        def rank_tactics_heuristic(
+            self,
+            inputs: List[torch.Tensor],
+            profile: OptimizationProfile,
+            tactics: List[Any],
+        ) -> List[Any]:
+            # cuDNN heur_mode.A plans are already enumerated best-first.
+            return list(tactics)
+
         def forward(
             self,
             inputs: List[torch.Tensor],
@@ -8002,6 +8147,20 @@ def _cudnn_gemm_bf16_runner(
 
             return _cudnn_graph_engine_knob_tactics(graph)
 
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
+
+        def rank_tactics_heuristic(
+            self,
+            inputs: List[torch.Tensor],
+            profile: OptimizationProfile,
+            tactics: List[Any],
+        ) -> List[Any]:
+            # cuDNN heur_mode.A plans are already enumerated best-first.
+            return list(tactics)
+
         def forward(
             self,
             inputs: List[torch.Tensor],
@@ -8055,16 +8214,44 @@ def _cudnn_gemm_bf16_runner(
     return CudnnBf16GemmRunner(is_a_k_major, is_b_k_major)
 
 
-def _get_real_fp4_shape_from_packed_uint8(packed_fp4_tensor):
-    # the FP4 data are packed into uint8, we need to expand the shape and stride information to get the real shape and stride to be used in the cuDNN graph.
+def _get_real_fp4_shape_from_packed_uint8(
+    packed_fp4_tensor, *, packed_dim: Optional[int] = None
+):
     return _real_fp4_shape_stride(
-        tuple(packed_fp4_tensor.shape), tuple(packed_fp4_tensor.stride())
+        tuple(packed_fp4_tensor.shape), tuple(packed_fp4_tensor.stride()), packed_dim
     )
 
 
 @functools.lru_cache(maxsize=1024)
-def _real_fp4_shape_stride(shape: tuple, stride: tuple):
-    is_column_major = stride[-2] == 1
+def _real_fp4_shape_stride(
+    shape: tuple, stride: tuple, packed_dim: Optional[int] = None
+):
+    if len(shape) < 2 or len(stride) != len(shape):
+        raise ValueError(
+            "Packed FP4 tensors require at least two dimensions and matching "
+            f"shape and stride lengths, got {shape=}, {stride=}."
+        )
+
+    if packed_dim is not None:
+        if packed_dim not in (-1, -2):
+            raise ValueError(f"packed_dim must be -1 or -2, got {packed_dim}.")
+        if stride[packed_dim] != 1:
+            raise ValueError(
+                "Packed FP4 operands cannot be strided along their packed K dimension, "
+                f"got {packed_dim=}, {shape=}, {stride=}."
+            )
+        is_column_major = packed_dim == -2
+    else:
+        if stride[-2] != 1 and stride[-1] != 1:
+            raise ValueError(
+                "A packed FP4 tensor must have stride 1 along its packed dimension "
+                f"(dim -1 or dim -2), got {shape=}, {stride=}."
+            )
+        # A single row can have unit stride in both dimensions.
+        is_column_major = stride[-2] == 1 and not (
+            stride[-1] == 1 and shape[-2] == 1 and shape[-1] > 1
+        )
+
     real_shape = list(shape)
     real_stride = list(stride)
 
@@ -8483,6 +8670,10 @@ def _create_cutlass_mxfp8_gemm_module(module, op_name: str, tuner_name: str):
 
     def cutlass_mxfp8_gemm_runner():
         class CutlassMxfp8GemmRunner(TunableRunner):
+            def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+                # inputs: a, b, a_descale, b_descale, out_dtype, out, workspace
+                return (inputs[5].dtype,)
+
             def get_valid_tactics(
                 self,
                 inputs: List[torch.Tensor],
@@ -8740,6 +8931,7 @@ def _cutlass_gemm_mxfp8_requirement(
         # K and N must be multiples of 32.
         if a.shape[1] % 32 != 0 or b.shape[1] % 32 != 0:
             return False
+        _check_sm12x_blockscaled_alignment("cutlass", a, b, a_descale, b_descale, out)
     elif use_8x4_sf_layout or a_descale.ndim != 1 or b_descale.ndim != 1:
         raise ValueError(
             "cutlass mm_mxfp8 requires 1D 128x4-swizzled block scales; the "
@@ -8831,6 +9023,13 @@ def _cutedsl_low_latency_gemm_mxfp8_requirement(
         raise ValueError(
             "cutedsl_low_latency mm_mxfp8 requires M <= 8 and K divisible by 128"
         )
+    if not _check_cutedsl_low_latency_scale_alignment(
+        "cutedsl_low_latency mm_mxfp8",
+        a_descale,
+        b_descale,
+        return_false=(backend != "cutedsl_low_latency"),
+    ):
+        return False
     return True
 
 
@@ -8853,6 +9052,8 @@ def _cudnn_mm_mxfp8_requirement(
         return False
     if a_descale.ndim != 1 or b_descale.ndim != 1:
         return False
+    if _match_sm_version(a.device, ["120", "121"]):
+        _check_sm12x_blockscaled_alignment("cudnn", a, b, a_descale, b_descale, out)
     return _cudnn_available_or_raise_for_backend(backend)
 
 
@@ -9861,9 +10062,14 @@ def _cute_dsl_warp_splitk_mxfp8_gemm_runner(enable_pdl: bool):
                 return False
             a, b, *_ = inputs
             try:
-                validate_tactic(
-                    MxFp8WarpSplitKTactic(*tactic), a.shape[0], b.shape[1], a.shape[1]
-                )
+                # The SMEM bound is the device's.
+                with torch.cuda.device(a.device):
+                    validate_tactic(
+                        MxFp8WarpSplitKTactic(*tactic),
+                        a.shape[0],
+                        b.shape[1],
+                        a.shape[1],
+                    )
             except (TypeError, ValueError):
                 return False
             return True
@@ -10065,6 +10271,11 @@ def _cudnn_mm_mxfp8_runner():
                 logger.debug("cuDNN mm_mxfp8 graph unsupported, no tactics: %s", exc)
                 return []
             return _cudnn_graph_engine_knob_tactics(graph)
+
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
 
         def forward(
             self,
@@ -10373,10 +10584,14 @@ def mm_mxfp8(
         - The ``"b12x"`` backend (SM120/SM121) is a warp-level MMA kernel with
           small-M decode tiles. It requires CUDA 13+, nvidia-cutlass-dsl >=
           4.6.0, 1D swizzled 128x4 scales, and K divisible by 128.
+        - On SM120/SM121, b12x, CUTLASS and cuDNN require nonempty, 16-byte
+          aligned inputs, scales and output. b12x requires 32-byte alignment
+          for ``a`` and ``b``. Auto skips incompatible backends.
         - The ``"cute-dsl"`` backend currently requires swizzled 1D scales
           (``mxfp8_quantize(..., is_sf_swizzled_layout=True)``).
         - The ``"cutedsl_low_latency"`` backend requires SM100/SM103, ``M <= 8``,
-          ``K % 128 == 0``, and swizzled 1D scales in the 128x4 layout.
+          ``K % 128 == 0``, and 16-byte aligned swizzled 1D scales in the 128x4
+          layout.
         - The ``"trtllm"`` requires b to be quantized with 128x4 swizzle layout and shuffled.
           a can be quantized with either 128x4 or 8x4 layout (controlled by `use_8x4_sf_layout`).
         - The ``"cutlass"`` backend only supports 1D swizzled scales
@@ -10689,8 +10904,12 @@ def _cudnn_gemm_fp4(
     # the fp4 cudnn graph will be shared for both mm and bmm, so
     # here we need to get the 3d shape and stride including the
     # batch dimension for both input and block scale tensors.
-    real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(a)
-    real_b_shape, real_b_stride = _get_real_fp4_shape_from_packed_uint8(b)
+    real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(
+        a, packed_dim=-1
+    )
+    real_b_shape, real_b_stride = _get_real_fp4_shape_from_packed_uint8(
+        b, packed_dim=-2
+    )
     batch = real_a_shape[0]
     expanded_a_descale_shape, expanded_a_descale_stride = (
         _expand_block_scale_tensor_shape(a_descale, batch)
@@ -10761,8 +10980,8 @@ def _cudnn_gemm_fp4_runner(tuning_config):
         def _get_override_graph(
             self, a, b, alpha, out_dtype, block_size, use_nvfp4, tactic=-1, shared=False
         ):
-            real_a_shape, _ = _get_real_fp4_shape_from_packed_uint8(a)
-            real_b_shape, _ = _get_real_fp4_shape_from_packed_uint8(b)
+            real_a_shape, _ = _get_real_fp4_shape_from_packed_uint8(a, packed_dim=-1)
+            real_b_shape, _ = _get_real_fp4_shape_from_packed_uint8(b, packed_dim=-2)
 
             batch = real_a_shape[0]
             actual_m = real_a_shape[1]
@@ -10819,8 +11038,12 @@ def _cudnn_gemm_fp4_runner(tuning_config):
                     a, b, alpha, out_dtype, block_size, use_nvfp4, shared=True
                 )
             else:
-                real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(a)
-                real_b_shape, real_b_stride = _get_real_fp4_shape_from_packed_uint8(b)
+                real_a_shape, real_a_stride = _get_real_fp4_shape_from_packed_uint8(
+                    a, packed_dim=-1
+                )
+                real_b_shape, real_b_stride = _get_real_fp4_shape_from_packed_uint8(
+                    b, packed_dim=-2
+                )
                 batch = real_a_shape[0]
                 expanded_a_descale_shape, expanded_a_descale_stride = (
                     _expand_block_scale_tensor_shape(a_descale, batch)
@@ -10851,6 +11074,11 @@ def _cudnn_gemm_fp4_runner(tuning_config):
                 )
 
             return _cudnn_graph_engine_knob_tactics(graph)
+
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
 
         def forward(
             self,
@@ -10946,7 +11174,8 @@ def _cudnn_gemm_fp4_runner(tuning_config):
 
 
 _FP4_PACKED_DTYPES = frozenset({torch.uint8, get_native_fp4_dtype()})
-_FP4_SCALE_DTYPES = frozenset({torch.float8_e4m3fn, torch.uint8})
+_NVFP4_SCALE_DTYPES = frozenset({torch.float8_e4m3fn, torch.uint8})
+_MXFP4_SCALE_DTYPES = frozenset({torch.uint8})
 _MM_FP4_OUT_DTYPES = (torch.bfloat16, torch.float16)
 
 
@@ -10980,12 +11209,15 @@ def _check_mm_fp4_problem_size(
             f"a and b must have float4_e2m1fn_x2 packed into uint8. "
             f"Got {a.dtype} and {b.dtype}."
         )
-    if (
-        a_descale.dtype not in _FP4_SCALE_DTYPES
-        or b_descale.dtype not in _FP4_SCALE_DTYPES
-    ):
+    scale_dtypes = _NVFP4_SCALE_DTYPES if use_nvfp4 else _MXFP4_SCALE_DTYPES
+    if a_descale.dtype not in scale_dtypes or b_descale.dtype not in scale_dtypes:
+        expected = (
+            "NVFP4 E4M3 (float8_e4m3fn or uint8)"
+            if use_nvfp4
+            else "MXFP4 UE8M0 (uint8)"
+        )
         raise ValueError(
-            f"a_descale and b_descale must have float8_e4m3fnx2 packed into uint8. "
+            f"a_descale and b_descale must hold {expected} scales. "
             f"Got {a_descale.dtype} and {b_descale.dtype}."
         )
     if alpha is not None and alpha.dtype != torch.float:
@@ -11216,12 +11448,10 @@ def _cudnn_gemm_fp4_requirement(
     b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,
-    out: Optional[torch.Tensor] = None,  # unused
+    out: Optional[torch.Tensor] = None,
     block_size: int = 16,
     use_8x4_sf_layout: bool = False,
-    backend: Literal[
-        "cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"
-    ] = "auto",  # unused
+    backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"] = "auto",
     use_nvfp4: bool = True,
     enable_pdl: bool = True,  # unused
     batch_invariant: bool = False,  # unused
@@ -11238,6 +11468,15 @@ def _cudnn_gemm_fp4_requirement(
         raise ValueError("Only TRTLLM FP4 GEMM supports 8x4 scale factor layout.")
     if get_compute_capability(a.device)[0] == 8:  # SM8x runs its dense GEMM, not cuDNN
         return True
+
+    if a.stride(-1) != 1 or b.stride(-2) != 1:
+        if backend == "cudnn":
+            raise ValueError(
+                "mm_fp4 with backend='cudnn' requires packed FP4 operands to have "
+                "unit stride along K (a.stride(-1) == 1 and b.stride(-2) == 1), "
+                f"got {a.shape=}, {a.stride()=}, {b.shape=}, {b.stride()=}."
+            )
+        return False
 
     if (
         out is not None
@@ -11260,14 +11499,16 @@ def _cudnn_gemm_fp4_requirement(
             raise
         return False
 
-    if (
-        not use_nvfp4
-        and _match_sm_version(a.device, ["120", "121"])
-        and cudnn.backend_version() < 91400
-    ):
-        if backend != "cudnn":
-            return False
-        raise LibraryError(CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR)
+    # cuDNN builds a batched descriptor with _expand_block_scale_tensor_shape.
+    if a_descale.ndim not in (2, 3) or b_descale.ndim not in (2, 3):
+        raise ValueError("cuDNN mm_fp4 requires 2D or 3D block scales.")
+
+    if _match_sm_version(a.device, ["120", "121"]):
+        if not use_nvfp4 and cudnn.backend_version() < 91400:
+            if backend != "cudnn":
+                return False
+            raise LibraryError(CUDNN_FP4_MXFP4_SM120_CUDNN_VERSION_ERROR)
+        _check_sm12x_blockscaled_alignment("cudnn", a, b, a_descale, b_descale, out)
 
     # cuDNN reads the scale bytes at the data pointer as a 128x4 layout. A linear
     # 2-D array or a short 3-D tensor holds fewer bytes than that, so cuDNN reads
@@ -11552,6 +11793,13 @@ def _cutedsl_low_latency_gemm_fp4_requirement(
         if backend != "cutedsl_low_latency":
             return False
         raise ValueError(f"cutedsl_low_latency FP4 GEMM: {problem}")
+    if not _check_cutedsl_low_latency_scale_alignment(
+        "cutedsl_low_latency FP4 GEMM",
+        a_descale,
+        b_descale,
+        return_false=(backend != "cutedsl_low_latency"),
+    ):
+        return False
     return True
 
 
@@ -11563,7 +11811,7 @@ def _b12x_gemm_fp4_requirement(
     b_descale: torch.Tensor,
     alpha: Optional[torch.Tensor] = None,  # unused
     out_dtype: torch.dtype = torch.bfloat16,  # unused
-    out: Optional[torch.Tensor] = None,  # unused
+    out: Optional[torch.Tensor] = None,
     block_size: int = 16,
     use_8x4_sf_layout: bool = False,
     backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "b12x", "auto"] = "auto",
@@ -11591,6 +11839,7 @@ def _b12x_gemm_fp4_requirement(
             "b12x FP4 GEMM requires the contraction dim K to be a multiple of 32 "
             f"(TMA 16-byte alignment). Got K={real_k}."
         )
+    _check_sm12x_blockscaled_alignment("b12x", a, b, a_descale, b_descale, out)
     problem = _fp4_scale_byte_order_problem(a, b, a_descale, b_descale, block_size)
     if problem is not None:
         if backend != "b12x":
@@ -11887,7 +12136,7 @@ def _cutedsl_low_latency_blockscaled_gemm_runner(
 
             a_ptr = gmem_ptr(a_cutlass_dtype, a.data_ptr(), 16)
             b_ptr = gmem_ptr(b_cutlass_dtype, b.data_ptr(), 16)
-            sfa_ptr = gmem_ptr(sf_cutlass_dtype, a_descale.data_ptr(), 32)
+            sfa_ptr = gmem_ptr(sf_cutlass_dtype, a_descale.data_ptr(), 16)
             sfb_ptr = gmem_ptr(sf_cutlass_dtype, b_descale.data_ptr(), 16)
             c_ptr = gmem_ptr(c_cutlass_dtype, kernel_out.data_ptr(), 16)
             scale_tensor = None
@@ -11931,7 +12180,7 @@ def _cutedsl_low_latency_blockscaled_gemm_runner(
             if compiled_gemm is None:
                 fake_a_ptr = gmem_ptr(a_cutlass_dtype, 16, 16)
                 fake_b_ptr = gmem_ptr(b_cutlass_dtype, 16, 16)
-                fake_sfa_ptr = gmem_ptr(sf_cutlass_dtype, 32, 32)
+                fake_sfa_ptr = gmem_ptr(sf_cutlass_dtype, 16, 16)
                 fake_sfb_ptr = gmem_ptr(sf_cutlass_dtype, 16, 16)
                 fake_c_ptr = gmem_ptr(c_cutlass_dtype, 16, 16)
                 fake_scale_ptr = (
@@ -12556,6 +12805,17 @@ def _cute_dsl_gemm_fp4_runner(
                     use_tma_store,
                 ) = tactic
 
+            # Non-swapped SM103 direct stores require 32-byte alignment. Use the
+            # same tile's TMA-store variant to support 16-byte-aligned outputs.
+            if (
+                kernel_type == "sm103"
+                and use_tma_store is False
+                and not swap_ab
+                and out.data_ptr() % 32 != 0
+            ):
+                use_tma_store = True
+                tactic = (*tactic[:5], True)
+
             if swap_ab:
                 kernel_m, kernel_n = n, m
                 # Swap A/B: kernel expects both mA and mB with shape (*, K).
@@ -12708,6 +12968,7 @@ def _b12x_gemm_fp4_runner(
 
     from .kernels.dense_blockscaled_gemm_sm120_b12x import (
         Sm120B12xBlockScaledDenseGemmKernel,
+        _default_raster_along_m,
         _select_default_dense_gemm_plan,
     )
 
@@ -12840,6 +13101,8 @@ def _b12x_gemm_fp4_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
+            raster_along_m = _default_raster_along_m(m, n)
+
             cache_key = (
                 sf_vec_size,
                 mma_tiler_mn,
@@ -12850,6 +13113,7 @@ def _b12x_gemm_fp4_runner(
                 use_tma_store,
                 enable_pdl,
                 out_dtype,
+                raster_along_m,
             )
 
             # ctor takes mma_k/tile_k/single_work_tile_per_cta before use_prefetch,
@@ -12862,6 +13126,7 @@ def _b12x_gemm_fp4_runner(
                 enable_pdl=enable_pdl,
                 swap_ab=swap_ab,
                 use_tma_store=use_tma_store,
+                raster_along_m=raster_along_m,
             )
 
             # swap_ab is device-internal (applied in the kernel ctor); public C
@@ -13311,21 +13576,24 @@ def mm_fp4(
     ----------
     a: torch.Tensor
         Input tensor, shape (m, k), fp4 e2m1fn_x2 or uint8.
+        ``backend="cudnn"`` requires unit stride along packed K (``a.stride(-1) == 1``).
 
     b: torch.Tensor
         Mat2 tensor, shape (k, n), should be column major, fp4 e2m1fn_x2 or uint8.
+        ``backend="cudnn"`` requires unit stride along packed K (``b.stride(-2) == 1``).
 
     a_descale: torch.Tensor
-        Block scale tensor for A, shape (m, k // block_size), float8_e4m3fn or uint8:
-        the scales that fp4 quantization of A returns, unchanged. With the 128x4
-        layout both dimensions are padded (m to a multiple of 128, k // block_size
-        to a multiple of 4).
+        Block scale tensor for A, shape (m, k // block_size): the scales that fp4
+        quantization of A returns, unchanged. NVFP4 uses E4M3 (float8_e4m3fn or
+        uint8), MXFP4 uses UE8M0 (uint8). With the 128x4 layout both dimensions
+        are padded (m to a multiple of 128, k // block_size to a multiple of 4).
 
     b_descale: torch.Tensor
-        Block scale tensor for B, shape (k // block_size, n), float8_e4m3fn or uint8:
-        the transpose of the (n, k // block_size) scales that fp4 quantization of B
-        returns. With the 128x4 layout both dimensions are padded (k // block_size to a
-        multiple of 4, n to a multiple of 128).
+        Block scale tensor for B, shape (k // block_size, n): the transpose of the
+        (n, k // block_size) scales that fp4 quantization of B returns. The same
+        encoding rules apply as for a_descale. With the 128x4 layout both
+        dimensions are padded (k // block_size to a multiple of 4, n to a
+        multiple of 128).
 
     alpha: Optional[torch.Tensor]
         Global scale tensor, float scalar, or a float32 tensor of ``m``
@@ -13358,8 +13626,8 @@ def mm_fp4(
         ``"cute-dsl"`` backends are never auto-selected because they require
         different weight preparation. The ``"cutedsl_low_latency"`` backend is the last
         heuristic candidate for eligible SM100/SM103 problems and requires
-        ``M <= 8``, 128x4 scale factors, and K divisible by 64 for NVFP4 or 128
-        for MXFP4. The experimental ``"cake"`` backend (SM100/SM103) serves
+        ``M <= 8``, 16-byte aligned 128x4 scale factors, and K divisible by 64
+        for NVFP4 or 128 for MXFP4. The experimental ``"cake"`` backend (SM100/SM103) serves
         the per-token alpha NVFP4 case only: ``alpha`` of shape ``(m,)``,
         128x4 scale factors, ``b`` the column-major view of a contiguous
         ``(n, k)`` weight, ``N % 8 == 0`` and ``N >= 32``, ``K % 256 == 0``,
@@ -13381,6 +13649,7 @@ def mm_fp4(
     use_nvfp4: bool
         Whether to use nvfp4 quantization or mxfp4 quantization, defaults to ``True``.
         See the ``block_size`` parameter for related constraints.
+        For raw uint8 scales, the caller must supply the matching encoding.
 
     enable_pdl: bool
         Whether to enable Programmatic Dependent Launch (PDL) for the ``cute_dsl``
@@ -13403,11 +13672,23 @@ def mm_fp4(
 
     Notes
     -----
-    When the cudnn/cutlass backend is used, both a and b should use the 128x4 scale factor layout: nvfp4_quantize(..., do_shuffle=False) when use_nvfp4=True, or mxfp4_quantize(...) when use_nvfp4=False.
+    On SM120 and SM121, b12x and cuDNN require nonempty, 16-byte aligned inputs,
+    scales and output. b12x requires 32-byte alignment for ``a`` and ``b``.
+
+    For NVFP4 with cuDNN or CUTLASS, use the 128x4 scale layout for both
+    operands with ``nvfp4_quantize(..., do_shuffle=False)``. For MXFP4 with
+    cuDNN, use ``mxfp4_quantize(...)``.
+
+    On all supported architectures, cuDNN requires ``a_descale`` and
+    ``b_descale`` to each be 2D or 3D.
+    A flat scale tensor raises ``ValueError`` with ``backend="cudnn"`` and
+    excludes cuDNN from ``backend="auto"``.
+
     When trtllm backend is used, b must be quantized with 128x4 layout and `do_shuffle=True`. a can be quantized with either 128x4 or 8x4 layout (controlled by `use_8x4_sf_layout`) and `do_shuffle=False`.
     When cute_dsl backend is used, both a and b should be quantized with 128x4 scale factor layout:
     nvfp4_quantize(..., do_shuffle=False) for NVFP4, or mxfp4_quantize(...) for MXFP4.
-    The cutedsl_low_latency backend uses the same 128x4 scale factor layouts.
+    The cutedsl_low_latency backend uses the same 128x4 scale factor layouts and requires
+    a_descale and b_descale to start at a 16-byte aligned address.
     On SM8x every backend runs the SM8x dense GEMM, which sums each k128 in FP32. On SM86 and
     SM89, for an FP16 output of unshuffled NVFP4 operands with 128x4 scales, the autotuner may
     instead pick the candidate that sums each k128 in FP16, which loses products below FP16's
@@ -16365,6 +16646,7 @@ def fp8_blockscale_gemm_sm90(
     weight_scale: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
     out_dtype: Optional[torch.dtype] = None,
+    enable_pdl: Optional[bool] = None,
     *,
     backend: Literal["auto", "specialized", "deepgemm"] = "auto",
 ) -> torch.Tensor:
@@ -16396,6 +16678,12 @@ def fp8_blockscale_gemm_sm90(
         Output tensor of shape (M, N). If None, will be allocated.
     out_dtype : torch.dtype, optional
         Output data type. Default is torch.bfloat16.
+    enable_pdl : bool, optional
+        Launch the activation quantization and the GEMM with programmatic
+        dependent launch (PDL), so each kernel can start while the previous
+        kernel in the stream drains. Defaults to True on SM90 and newer.
+        Applies to the DeepGEMM-backed route; the specialized decode-M
+        backend ignores it.
     backend : str
         One of ``("auto", "specialized", "deepgemm")``, keyword-only.
         ``"auto"`` (the default) is the stock route, except that it routes
@@ -16622,7 +16910,9 @@ def fp8_blockscale_gemm_sm90(
         workspace = torch.empty(workspace_size, dtype=torch.uint8, device=input.device)
         runner.configure_workspace(workspace)
 
-    runner.run_gemm(input, weight, out, input_scale, weight_scale)
+    if enable_pdl is None:
+        enable_pdl = device_support_pdl(input.device)
+    runner.run_gemm(input, weight, out, input_scale, weight_scale, enable_pdl)
     return out
 
 
@@ -16879,6 +17169,11 @@ def _cudnn_gemm_mxfp8_runner():
                 )
 
             return _cudnn_graph_engine_knob_tactics(graph)
+
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
 
         def forward(
             self,

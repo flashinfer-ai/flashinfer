@@ -1343,6 +1343,7 @@ MM_MXFP8_SM120_NAME_BASELINE = {
     "use_tma_store": None,
     "enable_pdl": False,
     "out_dtype": torch.bfloat16,
+    "raster_along_m": True,
     "batch_size": 1,
     "max_active_clusters": 1,
 }
@@ -1356,6 +1357,7 @@ MM_MXFP8_SM120_NAME_PERTURBED = {
     "use_tma_store": True,
     "enable_pdl": True,
     "out_dtype": torch.float16,
+    "raster_along_m": False,
     "batch_size": 2,
     "max_active_clusters": 2,
 }
@@ -1388,6 +1390,57 @@ def test_mm_mxfp8_sm120_kernel_name_varies_with_every_argument(param):
     )
     for name in (baseline_name, perturbed_name):
         assert re.fullmatch(r"[0-9A-Za-z_]+", name), name
+
+
+@pytest.mark.parametrize("op", ["fp4", "mxfp8"])
+@pytest.mark.parametrize(
+    "tactic",
+    [None, ((64, 128), (1, 1), False, True, "sm120", None)],
+    ids=["default", "tuned"],
+)
+@pytest.mark.parametrize("m,expected", [(127, True), (128, False), (129, False)])
+def test_sm120_b12x_runner_raster_order(monkeypatch, op, tactic, m, expected):
+    """The launch shape must agree with both the compile key and the kernel."""
+    from flashinfer.gemm import gemm_base, gemm_mm_mxfp8_cute_dsl
+
+    n, k = 128, 256
+    out = torch.empty(m, n, dtype=torch.bfloat16)
+    padded_m = (m + 127) // 128 * 128
+    if op == "mxfp8":
+        module = gemm_mm_mxfp8_cute_dsl
+        monkeypatch.setattr(module, "get_device_index", lambda device: 0)
+        runner = module._b12x_gemm_mxfp8_runner(12, 0, False, out.dtype)
+        a = torch.empty(m, k, dtype=torch.float8_e4m3fn)
+        b = torch.empty(n, k, dtype=a.dtype)
+        sa = torch.empty(padded_m * k // 32, dtype=torch.uint8)
+        sb = torch.empty(n * k // 32, dtype=torch.uint8)
+        inputs = [a, b.T, sa, sb, out.dtype, out, None]
+    else:
+        module = gemm_base
+        runner = module._b12x_gemm_fp4_runner(12, 0, False, out.dtype, True)
+        a = torch.empty(m, k // 2, dtype=torch.uint8)
+        b = torch.empty(n, k // 2, dtype=a.dtype)
+        sa = torch.empty(padded_m, k // 16, dtype=torch.uint8)
+        sb = torch.empty(n, k // 16, dtype=torch.uint8)
+        inputs = [a, b.T, sa, sb.T, None, out.dtype, out, 16, True, None]
+
+    calls = []
+
+    def fake_compile(cache, key, make_kernel, **kwargs):
+        calls.append((key, make_kernel(), kwargs))
+        return (lambda *args: None), 110
+
+    monkeypatch.setattr(module, "get_device_sm_count", lambda device: 110)
+    monkeypatch.setattr(module, "_compile_block_scaled_gemm", fake_compile)
+    runner.forward(inputs, tactic=tactic)
+
+    ((key, kernel, kwargs),) = calls
+    assert key[-1] is expected
+    assert kernel.raster_along_m is expected
+    if op == "mxfp8":
+        assert kwargs["cache_module_name"] == "mm_mxfp8_sm120_raster"
+        name = kwargs["disk_kernel_name_fn"](key, 1, 110)
+        assert f"_rm{int(expected)}_" in name
 
 
 def test_mm_mxfp8_sm120_source_fingerprint_covers_kernel():
