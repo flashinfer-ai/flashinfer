@@ -47,8 +47,6 @@ from .dense_bf16_gemm_warp_splitk import (
     _MAILBOX_PADDED_GROUP_VALUES,
     _MAX_K_TILES,
     _MAX_STAGES,
-    _SM_SMEM_BYTES,
-    _SMEM_CAPACITY,
     _SUPPORTED_B_LOADER_WARPS,
     _SUPPORTED_OUTPUT_TILES,
     _a_fragment_offset,
@@ -59,6 +57,8 @@ from .dense_bf16_gemm_warp_splitk import (
     _ldmatrix_x4,
     _make_smem_layout,
     _partial_offset,
+    _sm_smem_bytes,
+    _smem_capacity,
 )
 
 # One K block per MMA step: m16n8k32 in E4M3, run as two FP16 m16n8k16.
@@ -243,6 +243,7 @@ def _legal_stages(
     k_tile_count = k // k_tile
     if k_tile_count > _MAX_K_TILES or not _k_tile_count_supported(k_tile, k_tile_count):
         return ()
+    capacity = _smem_capacity()
     return tuple(
         stages
         for stages in range(_min_stages(k, k_tile), min(_MAX_STAGES, k_tile_count) + 1)
@@ -251,7 +252,7 @@ def _legal_stages(
                 output_tile, token_tile, k_tile, stages, b_loader_warps
             )
         )
-        <= _SMEM_CAPACITY
+        <= capacity
     )
 
 
@@ -314,7 +315,7 @@ def validate_tactic(tactic: MxFp8WarpSplitKTactic, m: int, n: int, k: int) -> No
     ):
         raise ValueError(f"invalid stages={tactic.stages}")
     required_smem = _smem_bytes(tactic)
-    if required_smem > _SMEM_CAPACITY:
+    if required_smem > _smem_capacity():
         raise ValueError(f"tactic requires {required_smem} bytes of shared memory")
 
 
@@ -428,7 +429,7 @@ def default_tactic(m: int, n: int, k: int) -> MxFp8WarpSplitKTactic:
             )
             + _CTA_RESERVED_SMEM
         )
-        <= _SM_SMEM_BYTES
+        <= _sm_smem_bytes()
     )
     # The ring closest to _TARGET_RING_BYTES (deeper on ties).
     stages = min(
@@ -1030,10 +1031,11 @@ def run_mxfp8_warp_splitk(
     a, b, a_descale, b_descale, out, pdl: bool, tactic: MxFp8WarpSplitKTactic
 ):
     m, n, k = validate_inputs(a, b, a_descale, b_descale, out)
-    validate_tactic(tactic, m, n, k)
     device_index = a.device.index
     assert device_index is not None
     with _torch.cuda.device(a.device):
+        # The SMEM bound is the device's.
+        validate_tactic(tactic, m, n, k)
         compiled = _compile(device_index, out.dtype, n, k, tactic, pdl)
         # Two E4M3 bytes read as one 16-bit element; the kernel only moves them.
         compiled(

@@ -536,6 +536,10 @@ inline ProblemDims CheckInputs(const TensorView& input, const TensorView& weight
 // the activation descriptor (box_rows = kTileN) may exceed the batch for
 // batch 1..7 and TMA zero-fills those rows.
 inline CUtensorMap EncodeTma(const TensorView& matrix, int box_rows, const char* name) {
+  TVM_FFI_ICHECK(reinterpret_cast<uintptr_t>(matrix.data_ptr()) % 16 == 0)
+      << name << " must be 16-byte aligned for TMA";
+  TVM_FFI_ICHECK((static_cast<uint64_t>(matrix.stride(0)) * sizeof(__nv_bfloat16)) % 16 == 0)
+      << name << " row stride must be a multiple of 16 bytes for TMA";
   const uint64_t global_dim[2] = {static_cast<uint64_t>(matrix.size(1)),
                                   static_cast<uint64_t>(matrix.size(0))};
   const uint64_t global_strides[1] = {static_cast<uint64_t>(matrix.stride(0)) *

@@ -51,8 +51,9 @@ split program on SM100, SM103 and SM107 for checkpointed prefill.
 Auto dispatch uses cuDNN for indexed state pools or low-precision state
 when checkpoints are requested.
 
-For one 40-head sequence of 8,192 to 262,144 tokens on a 152-SM SM103 or
-212-SM SM107 device, the configuration above can use a parallel scan.
+For one 40-head sequence of 8,192 to 262,144 tokens on a 148-SM SM100,
+152-SM SM103 or 212-SM SM107 device, the configuration above can use a
+parallel scan.
 The GPU selects the path on each graph replay. With slow decay, Cake
 computes the incoming state for each piece and then processes the pieces
 in parallel. Starting at 16,384 tokens, if only one head decays slowly

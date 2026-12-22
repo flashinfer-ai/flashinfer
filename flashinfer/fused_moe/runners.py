@@ -112,7 +112,7 @@ from .api import (
     QuantFormat,
     RoutingInputMode,
 )
-from .prepare import W4A16_SM80_TACTICS, _w4a16_sm80_geometry
+from .prepare import W4A16_SM80_TACTICS, _sm80_wide_scales, _w4a16_sm80_geometry
 from .utils import (
     _CUTILE_PERMUTE_SMALL_MAX_ASSIGNMENTS,
     _cutile_max_permuted_rows,
@@ -9265,10 +9265,18 @@ class SM80Nvfp4Bf16Runner(MoERunner):
                     f"{view.get(name)}, the layer's is {want}; prepare the view "
                     f"with the backend config's prepare_weights."
                 )
-        # A gated MXFP4 expert may scale its halves apart: [rows, 2], up then gate.
-        halves = gated and self.config.quant.weight is QuantFormat.MXFP4
-        bytes1 = _w4a16_sm80_geometry(inter * (1 + gated), hidden_size, gated)[3]
-        bytes2 = _w4a16_sm80_geometry(hidden_size, inter, False)[3]
+        # A gated MXFP4 expert may scale its halves apart: [rows, 2], up then gate. Only MXFP4
+        # weights come with block scales beyond 30 binades (wide), as NVFP4 ones never do.
+        mxfp4 = self.config.quant.weight is QuantFormat.MXFP4
+        halves = gated and mxfp4
+        w1 = view.get("w1")
+        wide = (
+            mxfp4
+            and w1 is not None
+            and _sm80_wide_scales(w1, inter * (1 + gated), hidden_size, gated)
+        )
+        bytes1 = _w4a16_sm80_geometry(inter * (1 + gated), hidden_size, gated, wide)[3]
+        bytes2 = _w4a16_sm80_geometry(hidden_size, inter, False, wide)[3]
         expected = {
             "w1": (((rows, bytes1),), torch.uint8),
             "w1_global_scale": (((rows,), (rows, 2))[: 1 + halves], torch.float32),
