@@ -152,7 +152,9 @@ def test_dsl_version_in_meta(tmp_path, monkeypatch):
         f"nvidia-cutlass-dsl=={installed}:" in stack
         and str(cutlass.__version__) == installed
     )
-    assert spec.module_dir == tmp_path / f"{host.DISK_CACHE_MODULE}_sm100a_cute_dsl"
+    assert spec.module_dir.parent == tmp_path
+    assert spec.module_name == host.DISK_CACHE_MODULE
+    assert spec.expected_meta["arch"] == "sm100a"
 
 
 def test_key_files():
@@ -213,7 +215,7 @@ def test_miss_hit_bytes(tmp_path):
     )
     # one module per export format (materialize: no TVM-FFI)
     assert sorted(p.name for p in jit.glob("*_cute_dsl")) == sorted(
-        f"{m}_{core._get_compile_arch()}_cute_dsl"
+        core.JitSpecCuteDsl(m, "test", lambda: None, "").module_dir_name
         for m in (host.DISK_CACHE_MODULE, host.DISK_CACHE_MODULE_PLAIN)
     )
     hit, hit_out = _run_worker(jit, tmp_path / "hit")

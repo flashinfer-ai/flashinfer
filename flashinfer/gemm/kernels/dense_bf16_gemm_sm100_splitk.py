@@ -1377,7 +1377,12 @@ def _make_compile_fn(
     leading_dims: tuple[int, int, int],
     arch: str,
 ):
+    from cutlass.cutlass_dsl.cutlass import CuteExperimentalDSL
+
+    from ...jit.cute_dsl_core import _require_cute_dsl_compile_target
+
     def compile_fn():
+        _require_cute_dsl_compile_target(CuteExperimentalDSL._get_dsl().envar)
         compile_tensors = _make_compile_repr_tensors(dtype, has_bias, *leading_dims)
         return cute_ext.compile(
             _bmm_bias if has_bias else _bmm_no_bias,
