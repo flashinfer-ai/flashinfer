@@ -734,10 +734,11 @@ __global__ void __launch_bounds__(kNumThreads) SparsePagedAttentionKernel(const 
 // Each warp merges a contiguous chunk of the splits, kMergeDepth at a time, issuing a group's
 // loads before using any of them, and lane l owns dims [8l, 8l + 8); the warps' sums are then
 // rescaled to a common max. The launch gives one warp per kMergeDepth splits, at most kMergeWarps;
-// kOneWarp is the single-warp NVFP4 launch: its splits fit one group, which it stops after, and it
-// keeps its sum in registers.
+// kOneWarp is the single-warp launch (2 <= num_splits <= kMergeDepth): its splits fit one group,
+// which it stops after, and it keeps its sum in registers with zero shared memory.
 template <KvFormat F, bool kOneWarp = false>
-__global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergeParams p) {
+__global__ void __launch_bounds__(kOneWarp ? 32 : 32 * kMergeWarps<F>)
+    MergeKernel(const MergeParams p) {
   const int row = blockIdx.x, head = blockIdx.y;
   const uint32_t num_warps = kOneWarp ? 1 : blockDim.x / 32, warp = kOneWarp ? 0 : threadIdx.x / 32;
   const uint32_t lane = threadIdx.x % 32;
@@ -808,41 +809,40 @@ __global__ void __launch_bounds__(32 * kMergeWarps<F>) MergeKernel(const MergePa
   };
   if constexpr (kOneWarp) {  // a lone warp already holds the whole sum
     store(den, acc);
-    return;
-  }
-
-  __shared__ float warp_m[kMergeWarps<F>], warp_den[kMergeWarps<F>];
-  float4(*warp_acc)[kHeadDim / 4];
-  if constexpr (F == KvFormat::kNVFP4) {
-    __shared__ float4 acc[kMergeWarps<F>][kHeadDim / 4];
-    warp_acc = acc;
   } else {
-    // Sized by the launch to the warps it runs, so few-split merges keep their occupancy.
-    extern __shared__ __align__(16) uint8_t smem_buffer[];
-    warp_acc = reinterpret_cast<float4(*)[kHeadDim / 4]>(smem_buffer);
-  }
-  if (lane == 0) {
-    warp_m[warp] = m;
-    warp_den[warp] = den;
-  }
-  warp_acc[warp][2 * lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
-  warp_acc[warp][2 * lane + 1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
-  __syncthreads();
-  if (warp != 0) return;
-
-  float max_m = -math::inf;
-  for (uint32_t w = 0; w < num_warps; ++w) max_m = fmaxf(max_m, warp_m[w]);
-  float total = 0.f, merged[8] = {};
-  if (max_m > -math::inf) {
-    for (uint32_t w = 0; w < num_warps; ++w) {
-      const float scale = math::ptx_exp2(warp_m[w] - max_m);
-      const float* v = reinterpret_cast<const float*>(&warp_acc[w][2 * lane]);
-      total += scale * warp_den[w];
-#pragma unroll
-      for (uint32_t j = 0; j < 8; ++j) merged[j] += scale * v[j];
+    __shared__ float warp_m[kMergeWarps<F>], warp_den[kMergeWarps<F>];
+    float4(*warp_acc)[kHeadDim / 4];
+    if constexpr (F == KvFormat::kNVFP4) {
+      __shared__ float4 acc[kMergeWarps<F>][kHeadDim / 4];
+      warp_acc = acc;
+    } else {
+      // Sized by the launch to the warps it runs, so few-split merges keep their occupancy.
+      extern __shared__ __align__(16) uint8_t smem_buffer[];
+      warp_acc = reinterpret_cast<float4(*)[kHeadDim / 4]>(smem_buffer);
     }
+    if (lane == 0) {
+      warp_m[warp] = m;
+      warp_den[warp] = den;
+    }
+    warp_acc[warp][2 * lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    warp_acc[warp][2 * lane + 1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+    __syncthreads();
+    if (warp != 0) return;
+
+    float max_m = -math::inf;
+    for (uint32_t w = 0; w < num_warps; ++w) max_m = fmaxf(max_m, warp_m[w]);
+    float total = 0.f, merged[8] = {};
+    if (max_m > -math::inf) {
+      for (uint32_t w = 0; w < num_warps; ++w) {
+        const float scale = math::ptx_exp2(warp_m[w] - max_m);
+        const float* v = reinterpret_cast<const float*>(&warp_acc[w][2 * lane]);
+        total += scale * warp_den[w];
+#pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) merged[j] += scale * v[j];
+      }
+    }
+    store(total, merged);
   }
-  store(total, merged);
 }
 
 template <KvFormat F>
@@ -901,11 +901,9 @@ inline cudaError_t SparsePagedAttention(const Params& p, cudaStream_t stream) {
     const int warps = min(int(kMergeWarps<F>), (p.num_splits + kMergeDepth - 1) / kMergeDepth);
     const size_t acc_bytes = F == KvFormat::kNVFP4 ? 0 : warps * kHeadDim * sizeof(float);
     const dim3 grid(p.num_rows, p.num_qo_heads);
-    if constexpr (F == KvFormat::kNVFP4) {
-      if (warps == 1) {
-        MergeKernel<F, true><<<grid, 32, 0, stream>>>(merge);
-        return cudaGetLastError();
-      }
+    if (warps == 1) {
+      MergeKernel<F, true><<<grid, 32, 0, stream>>>(merge);
+      return cudaGetLastError();
     }
     MergeKernel<F><<<grid, 32 * warps, acc_bytes, stream>>>(merge);
   }
