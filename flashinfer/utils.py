@@ -1773,6 +1773,13 @@ def backend_requirement(
       provide fine-grained control over backend and architecture support.
     """
 
+    class _AutoSelectionFrame:
+        __slots__ = ("backends", "active")
+
+        def __init__(self, backends: Tuple[str, ...]) -> None:
+            self.backends = backends
+            self.active = True
+
     class _BackendRequirementWrapper:
         def __init__(self, func, call_impl, active_backends, last_backends):
             functools.update_wrapper(self, func)
@@ -1790,14 +1797,15 @@ def backend_requirement(
             return types.MethodType(self, instance)
 
         def get_suitable_auto_backends(self) -> List[str]:
-            selected = self._active_auto_backends.get()
-            return list(selected) if selected is not None else []
+            frame = self._active_auto_backends.get()
+            return list(frame.backends) if frame is not None and frame.active else []
 
         @property
         def suitable_auto_backends(self) -> List[str]:
-            selected = self._active_auto_backends.get()
-            if selected is None:
-                selected = self._last_auto_backends.get()
+            frame = self._active_auto_backends.get()
+            if frame is not None and frame.active:
+                return list(frame.backends)
+            selected = self._last_auto_backends.get()
             return list(selected) if selected is not None else []
 
     def decorator(func):
@@ -1823,7 +1831,7 @@ def backend_requirement(
             ),
             None,
         )
-        active_auto_backends: contextvars.ContextVar[Optional[Tuple[str, ...]]] = (
+        active_auto_backends: contextvars.ContextVar[Optional[_AutoSelectionFrame]] = (
             contextvars.ContextVar(
                 f"flashinfer_auto_backends_{func.__qualname__}", default=None
             )
@@ -2078,12 +2086,14 @@ def backend_requirement(
                 return func(*args, **kwargs)
 
             prev = active_auto_backends.get()
-            token = active_auto_backends.set(selected_auto_backends)
-            if prev is None:
+            frame = _AutoSelectionFrame(selected_auto_backends)
+            token = active_auto_backends.set(frame)
+            if prev is None or not prev.active:
                 last_auto_backends.set(selected_auto_backends)
             try:
                 return func(*args, **kwargs)
             finally:
+                frame.active = False
                 active_auto_backends.reset(token)
 
         wrapper = _BackendRequirementWrapper(

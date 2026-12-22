@@ -482,3 +482,42 @@ def test_backend_requirement_binds_methods():
 
     runner = Runner()
     assert runner.run(1) == ["a"]
+
+
+@pytest.mark.cpu_only
+def test_auto_backends_child_task_after_parent_returns():
+    """Child asyncio tasks must not observe an exited parent call's frame."""
+    parent_done = None
+    child_task = None
+    observed = {}
+
+    async def _child(kernel):
+        await parent_done.wait()
+        observed["before_child_call_accessor"] = kernel.get_suitable_auto_backends()
+        observed["child_call"] = kernel(-1, backend="auto")
+        observed["after_child_call_accessor"] = kernel.get_suitable_auto_backends()
+        observed["after_child_call_alias"] = kernel.suitable_auto_backends
+
+    def _body(kernel, x, backend):
+        nonlocal child_task
+        if x > 0:
+            child_task = asyncio.create_task(_child(kernel))
+        return kernel.get_suitable_auto_backends()
+
+    kernel = _make_sign_dispatch_kernel(_body)
+
+    async def _run():
+        nonlocal parent_done
+        parent_done = asyncio.Event()
+        observed["parent_call"] = kernel(1, backend="auto")
+        parent_done.set()
+        await child_task
+
+    asyncio.run(_run())
+    assert observed == {
+        "parent_call": ["a"],
+        "before_child_call_accessor": [],
+        "child_call": ["b"],
+        "after_child_call_accessor": [],
+        "after_child_call_alias": ["b"],
+    }
