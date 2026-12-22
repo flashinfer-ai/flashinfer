@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -16,6 +17,11 @@ namespace kernels = tensorrt_llm::kernels::fp8_blockscale_gemm;
 using tvm::ffi::Function;
 using tvm::ffi::Optional;
 using tvm::ffi::TensorView;
+
+inline void* tensor_data_ptr(const TensorView& t) {
+  auto* base = static_cast<char*>(t.data_ptr());
+  return base != nullptr ? static_cast<void*>(base + t.byte_offset()) : nullptr;
+}
 
 #ifdef FLASHINFER_ENABLE_FP8_E4M3
 inline bool is_fp8_e4m3fn(DLDataType dtype) {
@@ -62,15 +68,25 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
         runGemm(input, weight, output, scales_a, scales_b, enable_pdl);
       });
     } else if (name == "fp8_quantize_1x128") {
-      return Function::FromTyped([this](TensorView input, TensorView outValueE4M3,
-                                        TensorView outScaleFP8SF, bool use_ue8m0) {
-        fp8_quantize_1x128(input, outValueE4M3, outScaleFP8SF, use_ue8m0);
-      });
+      return Function::FromTyped(
+          [this](TensorView input, TensorView output, TensorView scales, bool use_ue8m0) {
+            fp8_quantize_1x128(input, output, scales, use_ue8m0);
+          });
     } else if (name == "get_workspace_size") {
       return Function::FromTyped(
           [this](int64_t shape_m, int64_t shape_n, int64_t shape_k) -> int64_t {
-            return getWorkspaceSize(shape_m, shape_n, shape_k);
+            // Legacy callers need space for both internal quantizations.
+            return getWorkspaceSizeForDtypes(shape_m, shape_n, shape_k, false, false);
           });
+    } else if (name == "get_workspace_size_for_dtypes") {
+      return Function::FromTyped([this](int64_t shape_m, int64_t shape_n, int64_t shape_k,
+                                        bool input_is_fp8, bool weight_is_fp8) -> int64_t {
+        return getWorkspaceSizeForDtypes(shape_m, shape_n, shape_k, input_is_fp8, weight_is_fp8);
+      });
+    } else if (name == "get_swap_ab_m_threshold") {
+      return Function::FromTyped([](int64_t num_device_sms) -> int64_t {
+        return static_cast<int64_t>(kernels::getSwapAbMThreshold(static_cast<int>(num_device_sms)));
+      });
     } else if (name == "configure_workspace") {
       return Function::FromTyped([this](TensorView workspace) { configureWorkspace(workspace); });
     }
@@ -98,36 +114,66 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
   void runGemm(const TensorView& input, const TensorView& weight, const TensorView& output,
                const Optional<TensorView>& scales_a, const Optional<TensorView>& scales_b,
                bool enable_pdl) {
+    CHECK_CUDA(input);
+    CHECK_DEVICE(weight, input);
+    CHECK_DEVICE(output, input);
+    CHECK_DIM(2, input);
+    CHECK_DIM(2, weight);
+    CHECK_DIM(2, output);
+
+    ffi::CUDADeviceGuard device_guard(input.device().device_id);
     auto stream = get_stream(input.device());
 
-    auto input_ptr = input.data_ptr();
-    auto weight_ptr = weight.data_ptr();
-    auto output_ptr = output.data_ptr();
+    auto input_ptr = tensor_data_ptr(input);
+    auto weight_ptr = tensor_data_ptr(weight);
+    auto output_ptr = tensor_data_ptr(output);
 
     int64_t shape_m = input.size(0);
     int64_t shape_k = input.size(1);
     int64_t shape_n = weight.size(0);
 
-    TVM_FFI_ICHECK(input_ptr != nullptr) << "input is null";
-    TVM_FFI_ICHECK(weight_ptr != nullptr) << "weight is null";
-    TVM_FFI_ICHECK(output_ptr != nullptr) << "output is null";
     TVM_FFI_ICHECK(shape_k == weight.size(1)) << "K dimension mismatch";
-    TVM_FFI_ICHECK(shape_k % 16 == 0) << "N must be a multiple of 16, (K=" << shape_k << ")";
+    TVM_FFI_ICHECK(output.size(0) == shape_m && output.size(1) == shape_n)
+        << "output shape mismatch";
+    TVM_FFI_ICHECK(shape_k % 16 == 0) << "K must be a multiple of 16, (K=" << shape_k << ")";
     TVM_FFI_ICHECK(shape_n % 16 == 0) << "N must be a multiple of 16, (N=" << shape_n << ")";
 
-    // Determine dtypes for runner selection
     bool input_is_fp8 = is_fp8_e4m3fn(input.dtype());
     bool weight_is_fp8 = is_fp8_e4m3fn(weight.dtype());
+    auto* runner = selectRunner(input_is_fp8, weight_is_fp8);
+    TVM_FFI_ICHECK(runner != nullptr) << "Unsupported dtype combination";
+    if (shape_m == 0 || shape_n == 0) return;
+    TVM_FFI_ICHECK(output_ptr != nullptr) << "output is null";
+    if (shape_k == 0) {
+      auto const out_dtype = encode_dlpack_dtype(output.dtype());
+      TVM_FFI_ICHECK(out_dtype == bfloat16_code || out_dtype == float16_code)
+          << "output must be bfloat16 or float16";
+      TVM_FFI_ICHECK(output.stride(1) == 1 && (shape_m == 1 || output.stride(0) >= shape_n))
+          << "output must be row-major contiguous along N";
+      auto* output_bytes = static_cast<char*>(output_ptr);
+      size_t const row_bytes = static_cast<size_t>(shape_n) * sizeof(uint16_t);
+      size_t const pitch_bytes =
+          shape_m == 1 ? row_bytes : static_cast<size_t>(output.stride(0)) * sizeof(uint16_t);
+      cudaError_t err = cudaMemset2DAsync(output_bytes, pitch_bytes, 0, row_bytes,
+                                          static_cast<size_t>(shape_m), stream);
+      TVM_FFI_ICHECK(err == cudaSuccess) << "cudaMemset2DAsync failed: " << cudaGetErrorString(err);
+      return;
+    }
+
+    TVM_FFI_ICHECK(input_ptr != nullptr) << "input is null";
+    TVM_FFI_ICHECK(weight_ptr != nullptr) << "weight is null";
 
     // Validate scale requirements
     if (input_is_fp8) {
       TVM_FFI_ICHECK(scales_a.has_value() && scales_a.value().data_ptr() != nullptr)
           << "scales_a is required for FP8 input";
+      CHECK_DEVICE(scales_a.value(), input);
     }
 
     if (weight_is_fp8) {
       TVM_FFI_ICHECK(scales_b.has_value() && scales_b.value().data_ptr() != nullptr)
           << "scales_b is required for FP8 weight";
+      CHECK_DEVICE(scales_b.value(), input);
       // Validate scale shape: should be (N, K/128) for per-token or (N/128, K/128) for per-block
       int64_t expected_scale_k = (shape_k + 127) / 128;
       int64_t scale_dim0 = scales_b.value().size(0);
@@ -143,18 +189,17 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
     }
 
     // Extract scale pointers
-    float const* scales_a_ptr = scales_a.has_value()
-                                    ? reinterpret_cast<float const*>(scales_a.value().data_ptr())
-                                    : nullptr;
-    float const* scales_b_ptr = scales_b.has_value()
-                                    ? reinterpret_cast<float const*>(scales_b.value().data_ptr())
-                                    : nullptr;
+    float const* scales_a_ptr =
+        scales_a.has_value() ? reinterpret_cast<float const*>(tensor_data_ptr(scales_a.value()))
+                             : nullptr;
+    float const* scales_b_ptr =
+        scales_b.has_value() ? reinterpret_cast<float const*>(tensor_data_ptr(scales_b.value()))
+                             : nullptr;
 
-    // Select appropriate runner
-    auto* runner = selectRunner(input_is_fp8, weight_is_fp8);
-    TVM_FFI_ICHECK(runner != nullptr) << "Unsupported dtype combination";
-    TVM_FFI_ICHECK(workspace_ != nullptr)
-        << "Workspace not configured. Call configure_workspace first.";
+    if (!(input_is_fp8 && weight_is_fp8)) {
+      TVM_FFI_ICHECK(workspace_ != nullptr)
+          << "Workspace not configured. Call configure_workspace first.";
+    }
 
     // TensorRT-LLM has two gemm() methods:
     // 1. gemm(void*, ...) - for internal quantization (BF16 inputs)
@@ -176,43 +221,85 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
     }
   }
 
-  void fp8_quantize_1x128(const TensorView input, TensorView valueE4M3, TensorView scaleFP8SF,
+  void fp8_quantize_1x128(const TensorView input, TensorView output, TensorView scales,
                           bool use_ue8m0) {
-    auto data_shape = input.sizes();
-    TVM_FFI_ICHECK_EQ(data_shape.size(), 2) << "input should be 2D tensor.";
+    TVM_FFI_ICHECK(!use_ue8m0) << "use_ue8m0 is not supported by fp8_quantize_1x128";
+    CHECK_DIM(2, input);
+    CHECK_DIM(2, output);
+    CHECK_DIM(2, scales);
+    CHECK_INPUT(input);
+    CHECK_INPUT(output);
+    CHECK_INPUT(scales);
+    CHECK_DEVICE(output, input);
+    CHECK_DEVICE(scales, input);
 
-    auto const m = data_shape[0];
-    auto const n = data_shape[1];
+    auto const m = input.size(0);
+    auto const n = input.size(1);
 
-    TVM_FFI_ICHECK_LE(m, std::numeric_limits<int32_t>::max()) << "M must be within int32";
-    TVM_FFI_ICHECK_LE(n, std::numeric_limits<int32_t>::max()) << "N must be within int32";
-    TVM_FFI_ICHECK_EQ(n % 16, 0) << "n must be divisible by 16";
+    TVM_FFI_ICHECK(m >= 0 && m <= std::numeric_limits<int32_t>::max())
+        << "M must be a nonnegative int32";
+    TVM_FFI_ICHECK(n >= 0 && n <= std::numeric_limits<int32_t>::max())
+        << "N must be a nonnegative int32";
+    const auto dtype = encode_dlpack_dtype(input.dtype());
+    TVM_FFI_ICHECK(dtype == bfloat16_code || dtype == float16_code)
+        << "Expected BF16 or FP16 for 1x128 quantization";
+    TVM_FFI_ICHECK(is_fp8_e4m3fn(output.dtype())) << "output must be float8_e4m3fn";
+    TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(scales.dtype()), float32_code)
+        << "scales must be float32";
+    CHECK_SHAPE(output, input);
+    int64_t const k_groups = (n + 127) / 128;
+    int64_t const padded_m = ((m + 3) / 4) * 4;
+    TVM_FFI_ICHECK(scales.size(0) == k_groups && scales.size(1) == padded_m)
+        << "scales shape mismatch";
+    if (m == 0 || n == 0) return;
+    TVM_FFI_ICHECK(input.data_ptr() != nullptr && output.data_ptr() != nullptr &&
+                   scales.data_ptr() != nullptr)
+        << "quantize input/output tensors must be non-null";
 
-    __nv_fp8_e4m3* act_buffer = reinterpret_cast<__nv_fp8_e4m3*>(valueE4M3.data_ptr());
-    float* act_scale_buffer = reinterpret_cast<float*>(scaleFP8SF.data_ptr());
+    // Check view start addresses so neither vectorized nor scalar loads/stores misalign.
+    auto* input_bytes = static_cast<char*>(tensor_data_ptr(input));
+    auto* output_bytes = static_cast<char*>(tensor_data_ptr(output));
+    auto* scale_bytes = static_cast<char*>(tensor_data_ptr(scales));
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(input_bytes) % 2, 0u)
+        << "input must be 2-byte aligned";
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(scale_bytes) % 4, 0u)
+        << "scales must be 4-byte aligned";
 
+    ffi::CUDADeviceGuard device_guard(input.device().device_id);
+    auto* act_buffer = reinterpret_cast<__nv_fp8_e4m3*>(output_bytes);
+    auto* act_scale_buffer = reinterpret_cast<float*>(scale_bytes);
     auto stream = get_stream(input.device());
 
-    runner_bf16_fp8_->fp8CS1x128(act_buffer, act_scale_buffer,
-                                 reinterpret_cast<__nv_bfloat16 const*>(input.data_ptr()), n, m,
-                                 stream);
+    if (dtype == float16_code) {
+      kernels::fp8_1x128_cs(act_buffer, act_scale_buffer,
+                            reinterpret_cast<__half const*>(input_bytes), n, m, stream);
+    } else {
+      runner_bf16_fp8_->fp8CS1x128(act_buffer, act_scale_buffer,
+                                   reinterpret_cast<__nv_bfloat16 const*>(input_bytes), n, m,
+                                   stream);
+    }
   }
 
-  int64_t getWorkspaceSize(int64_t shape_m, int64_t shape_n, int64_t shape_k) {
-    size_t max_size = 0;
-
-    max_size =
-        std::max(max_size, runner_bf16_bf16_->getWorkspaceSizeBase(shape_m, shape_n, shape_k, 1));
-    max_size =
-        std::max(max_size, runner_bf16_fp8_->getWorkspaceSizeBase(shape_m, shape_n, shape_k, 1));
-    max_size =
-        std::max(max_size, runner_fp8_fp8_->getWorkspaceSizeBase(shape_m, shape_n, shape_k, 1));
-
-    return max_size;
+  int64_t getWorkspaceSizeForDtypes(int64_t shape_m, int64_t shape_n, int64_t shape_k,
+                                    bool input_is_fp8, bool weight_is_fp8) {
+    auto* runner = selectRunner(input_is_fp8, weight_is_fp8);
+    TVM_FFI_ICHECK(runner != nullptr) << "Unsupported dtype combination";
+    for (int64_t dim : {shape_m, shape_n, shape_k}) {
+      TVM_FFI_ICHECK(dim >= 0 && dim <= std::numeric_limits<int>::max())
+          << "GEMM dimensions must fit in a nonnegative int32";
+    }
+    if (shape_m == 0 || shape_n == 0 || shape_k == 0) {
+      return 0;
+    }
+    size_t const act_ws = runner->getActWorkspaceSize(shape_m, shape_k);
+    size_t const weight_ws = runner->getWeightWorkspaceSize(shape_n, shape_k);
+    TVM_FFI_ICHECK(act_ws <= static_cast<size_t>(std::numeric_limits<int64_t>::max()) - weight_ws)
+        << "Workspace size overflows int64";
+    return static_cast<int64_t>(act_ws + weight_ws);
   }
 
   void configureWorkspace(const TensorView& workspace) {
-    auto workspace_ptr = reinterpret_cast<char*>(workspace.data_ptr());
+    auto workspace_ptr = static_cast<char*>(tensor_data_ptr(workspace));
     workspace_ = workspace_ptr;
 
     runner_bf16_bf16_->configureWorkspace(workspace_ptr);

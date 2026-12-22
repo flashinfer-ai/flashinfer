@@ -15,6 +15,11 @@
         [2624, 6144],
         [6144, 2048]
       ],
+      "low_sm_threshold": 114,
+      "low_sm_note": "Full Hopper GPUs (H100 PCIe 114 SMs, SXM 132 SMs) meet >= 114; lower-SM parts (such as 78-SM H20 or MIG slices) underfill Split-K clusters, so auto restricts them to the measured MWG cases below.",
+      "low_sm_allowlist": [
+        {"nk": [8192, 1536], "m_values": [1, 8]}
+      ],
       "alignment": {"k_multiple_of": 128, "n_multiple_of": 64},
       "compute_capability": [9, 0]
     }

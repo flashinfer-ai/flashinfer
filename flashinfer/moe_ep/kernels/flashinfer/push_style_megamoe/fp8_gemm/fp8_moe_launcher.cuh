@@ -45,18 +45,18 @@ inline bool fp8_moe_gemm_jit_cache_ready(int64_t expected_m, int shape_n, int sh
                                          int num_problems) {
   using namespace tensorrt_llm::kernels::fp8_blockscale_gemm;
   if (!getDeepGemmEnabled()) return true;
-  if (kNumDeviceSMs < 0) kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
+  int const num_device_sms = getNumDeviceSMs();
 
   constexpr uint32_t block_k = 128;
-  uint32_t const m_per_expert_threshold = kNumDeviceSMs == 78 ? 64 : 32;
+  uint32_t const m_per_expert_threshold = getSwapAbMThreshold(num_device_sms);
   bool const swap_ab = expected_m < m_per_expert_threshold;
   auto const [block_m, block_n, num_stages, num_tma_multicast, smem_size] =
       swap_ab ? deep_gemm::jit::get_best_gemm_config(
                     static_cast<uint32_t>(shape_n), static_cast<uint32_t>(expected_m),
-                    static_cast<uint32_t>(shape_k), num_problems, kNumDeviceSMs, false, true)
+                    static_cast<uint32_t>(shape_k), num_problems, num_device_sms, false, true)
               : deep_gemm::jit::get_best_gemm_config(
                     static_cast<uint32_t>(expected_m), static_cast<uint32_t>(shape_n),
-                    static_cast<uint32_t>(shape_k), num_problems, kNumDeviceSMs);
+                    static_cast<uint32_t>(shape_k), num_problems, num_device_sms);
   static_cast<void>(smem_size);
   return jit::grouped_kernel_cache_ready(
       static_cast<uint32_t>(shape_n), static_cast<uint32_t>(shape_k),
@@ -139,7 +139,7 @@ inline void fp8_moe_fc1_fused(__nv_fp8_e4m3* mat_a, float* scales_a, __nv_fp8_e4
                               int64_t expected_m, int64_t max_shape_m, int64_t max_shape_m_padded,
                               int shape_n_interleaved, int shape_k, cudaStream_t stream) {
   using namespace tensorrt_llm::kernels::fp8_blockscale_gemm;
-  if (kNumDeviceSMs < 0) kNumDeviceSMs = tensorrt_llm::common::getMultiProcessorCount();
+  int const num_device_sms = getNumDeviceSMs();
   TLLM_CHECK_WITH_INFO(getDeepGemmEnabled(),
                        "moe_gemm_fc1_fused requires the SM90 DeepGEMM JIT path");
   TLLM_CHECK_WITH_INFO(shape_n_interleaved % 256 == 0,
@@ -159,7 +159,7 @@ inline void fp8_moe_fc1_fused(__nv_fp8_e4m3* mat_a, float* scales_a, __nv_fp8_e4
                    static_cast<uint32_t>(max_shape_m), static_cast<uint32_t>(shape_n_interleaved),
                    static_cast<uint32_t>(shape_k), static_cast<uint32_t>(block_m), block_n, block_k,
                    static_cast<uint32_t>(num_problems), const_cast<int64_t*>(problem_m_offsets),
-                   stream, kNumDeviceSMs, static_cast<uint32_t>(smem_size),
+                   stream, num_device_sms, static_cast<uint32_t>(smem_size),
                    static_cast<uint32_t>(max_shape_m_padded));
 }
 
