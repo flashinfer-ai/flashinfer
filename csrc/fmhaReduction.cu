@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2)
 
     // Reduce max, sum and partialO vectors from different CtasKv.
     float sumVal{0.f};
-    float oldMaxVal{-FLT_MAX}, maxVal{-FLT_MAX};
+    float oldMaxVal{-INFINITY}, maxVal{-INFINITY};
     float outputVals[NumEltsPer16BVec] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int32_t ii = 0; ii < numCtasKv; ii += UnrollSize) {
       // The partialStats array and partialO array.
@@ -277,34 +277,54 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2)
       }
 #pragma unroll
       for (int32_t jj = 0; jj < UnrollSize; ++jj) {
-        // Whether the ctaIdxKv is valid.
+        // Whether the ctaIdxKv is valid and contributes non-zero weight.
         bool const isValidCtaIdxKv = (ii + jj) < numCtasKv;
         // The local max and sum values.
         auto partialStats = partialStatsArray[jj];
         float localMax = partialStats.x;
         float localSum = partialStats.y;
-        // Update the max value.
-        maxVal = fmaxf(maxVal, localMax);
-        // Compute the correction scales.
-        float corrScale0 = isValidCtaIdxKv ? exp2f(softmaxScaleLog2 * (oldMaxVal - maxVal)) : 1.f;
-        float corrScale1 = isValidCtaIdxKv ? exp2f(softmaxScaleLog2 * (localMax - maxVal)) : 0.f;
-        // Update the old max value.
-        oldMaxVal = maxVal;
-        // The partialO value.
-        uint4 vec = partialOArray[jj];
-        // Reduce sum and finalO.
-        sumVal = sumVal * corrScale0 + localSum * corrScale1;
-        convertToFloatAndAccumulate<DtypePartialO>(outputVals, vec, corrScale0, corrScale1);
+        bool const isActiveSplit = isValidCtaIdxKv && (localSum > 0.f);
+        if (isActiveSplit) {
+          // Update the max value.
+          maxVal = fmaxf(maxVal, localMax);
+          // Compute the correction scales without forming (-inf - -inf).
+          float corrScale0 = (sumVal > 0.f) ? exp2f(softmaxScaleLog2 * (oldMaxVal - maxVal)) : 0.f;
+          float corrScale1 = exp2f(softmaxScaleLog2 * (localMax - maxVal));
+          // Update the old max value.
+          oldMaxVal = maxVal;
+          // The partialO value.
+          uint4 vec = partialOArray[jj];
+          // Reduce sum and finalO.
+          sumVal = sumVal * corrScale0 + localSum * corrScale1;
+          convertToFloatAndAccumulate<DtypePartialO>(outputVals, vec, corrScale0, corrScale1);
+        }
       }
     }
 
     // Update the sums with the attention sink value.
     if (attentionSinksPtr != nullptr) {
-      float attentionSinkVal = exp2f(attentionSinksPtr[localHeadIdxO] * flashinfer::math::log2e_d -
-                                     maxVal * softmaxScaleLog2);
+      float const sinkScaled =
+          static_cast<float>(attentionSinksPtr[localHeadIdxO] * flashinfer::math::log2e_d);
+      float const maxValScaled = (sumVal > 0.f) ? (maxVal * softmaxScaleLog2) : -INFINITY;
       // Multiply the attention sink value by 448.f if the MMA data type is e4m3 as the sum value
       // has also included the 448.f quantization scale.
-      sumVal += IsE4m3Bmm ? attentionSinkVal * 448.f : attentionSinkVal;
+      float const sinkWeight = IsE4m3Bmm ? 448.f : 1.f;
+      if (sinkScaled > maxValScaled) {
+        if (sumVal > 0.f) {
+          float const rescale = exp2f(maxValScaled - sinkScaled);
+          sumVal *= rescale;
+          float2 rescale2{rescale, rescale};
+          for (int ii = 0; ii < NumEltsPer16BVec / 2; ++ii) {
+            float2& f2 = reinterpret_cast<float2*>(outputVals)[ii];
+            mul(f2, f2, rescale2);
+          }
+        }
+        maxVal = (softmaxScaleLog2 > 0.f) ? (sinkScaled / softmaxScaleLog2) : maxVal;
+        sumVal += sinkWeight;
+      } else if (sinkScaled > -INFINITY) {
+        float attentionSinkVal = exp2f(sinkScaled - maxValScaled);
+        sumVal += attentionSinkVal * sinkWeight;
+      }
     }
 
     // Stores the final softmax stats values to global memory if needed (Helix attention, which
@@ -323,7 +343,7 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2)
     // The final normalized scale.
     // If the output data type is e4m3, make sure that sumVal is divided by the quantization scale
     // (448.f), so 1.0f / (sumVal / 448.f) = 448.f / sumVal.
-    float normalizedScale{IsE4m3Bmm ? (448.f / sumVal) : (1.0f / sumVal)};
+    float normalizedScale{sumVal > 0.f ? (IsE4m3Bmm ? (448.f / sumVal) : (1.0f / sumVal)) : 0.f};
     float2 normalizedScale2{normalizedScale, normalizedScale};
 
     // Apply the normalized scale to the reduced O values.
