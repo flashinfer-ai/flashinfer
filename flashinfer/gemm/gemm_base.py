@@ -5762,6 +5762,40 @@ def _is_cudnn_engine_knob_tactic(tactic) -> bool:
     return isinstance(tactic, tuple) and len(tactic) == 2
 
 
+def _is_valid_cudnn_engine_knob_tactic(tactic: Any) -> bool:
+    if not _is_cudnn_engine_knob_tactic(tactic):
+        return False
+    engine_id, knob_items = tactic
+    if isinstance(engine_id, bool) or not isinstance(engine_id, int) or engine_id < 0:
+        return False
+    if not isinstance(knob_items, tuple):
+        return False
+    prev_knob_id: int | None = None
+    for item in knob_items:
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or isinstance(item[0], bool)
+            or not isinstance(item[0], int)
+            or isinstance(item[1], bool)
+            or not isinstance(item[1], int)
+        ):
+            return False
+        # Require strictly sorted unique knob IDs matching _cudnn_graph_engine_knob_tactics
+        # so TacticsBlocklist lookup and cuDNN plan dispatch use the same canonical identity.
+        if prev_knob_id is not None and item[0] <= prev_knob_id:
+            return False
+        prev_knob_id = item[0]
+        if CUDNN_AVAILABLE:
+            try:
+                kt = cudnn.knob_type(item[0])
+            except (ValueError, TypeError, AttributeError):
+                return False
+            if getattr(kt, "name", None) is None:
+                return False
+    return True
+
+
 _cudnn_override_all_plans: weakref.WeakValueDictionary[tuple, Any] = (
     weakref.WeakValueDictionary()
 )
@@ -7198,6 +7232,20 @@ def _cudnn_gemm_fp8_runner():
                 )
             return _cudnn_graph_engine_knob_tactics(graph)
 
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
+
+        def rank_tactics_heuristic(
+            self,
+            inputs: List[torch.Tensor],
+            profile: OptimizationProfile,
+            tactics: List[Any],
+        ) -> List[Any]:
+            # cuDNN heur_mode.A plans are already enumerated best-first.
+            return list(tactics)
+
         def forward(
             self,
             inputs: List[torch.Tensor],
@@ -7828,6 +7876,20 @@ def _cudnn_gemm_bf16_runner(
                 )
 
             return _cudnn_graph_engine_knob_tactics(graph)
+
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
+
+        def rank_tactics_heuristic(
+            self,
+            inputs: List[torch.Tensor],
+            profile: OptimizationProfile,
+            tactics: List[Any],
+        ) -> List[Any]:
+            # cuDNN heur_mode.A plans are already enumerated best-first.
+            return list(tactics)
 
         def forward(
             self,
@@ -9940,6 +10002,11 @@ def _cudnn_mm_mxfp8_runner():
                 return []
             return _cudnn_graph_engine_knob_tactics(graph)
 
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
+
         def forward(
             self,
             inputs: List[torch.Tensor],
@@ -10737,6 +10804,11 @@ def _cudnn_gemm_fp4_runner(tuning_config):
                 )
 
             return _cudnn_graph_engine_knob_tactics(graph)
+
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
 
         def forward(
             self,
@@ -16827,6 +16899,11 @@ def _cudnn_gemm_mxfp8_runner():
                 )
 
             return _cudnn_graph_engine_knob_tactics(graph)
+
+        def validate_tactic(self, inputs: List[torch.Tensor], tactic) -> bool:
+            return (
+                type(tactic) is int and tactic == -1
+            ) or _is_valid_cudnn_engine_knob_tactic(tactic)
 
         def forward(
             self,
