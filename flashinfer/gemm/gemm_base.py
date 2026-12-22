@@ -12555,6 +12555,7 @@ def _b12x_gemm_fp4_runner(
 
     from .kernels.dense_blockscaled_gemm_sm120_b12x import (
         Sm120B12xBlockScaledDenseGemmKernel,
+        _default_raster_along_m,
         _select_default_dense_gemm_plan,
     )
 
@@ -12687,6 +12688,8 @@ def _b12x_gemm_fp4_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
+            raster_along_m = _default_raster_along_m(m, n)
+
             cache_key = (
                 sf_vec_size,
                 mma_tiler_mn,
@@ -12697,6 +12700,7 @@ def _b12x_gemm_fp4_runner(
                 use_tma_store,
                 enable_pdl,
                 out_dtype,
+                raster_along_m,
             )
 
             # ctor takes mma_k/tile_k/single_work_tile_per_cta before use_prefetch,
@@ -12709,6 +12713,7 @@ def _b12x_gemm_fp4_runner(
                 enable_pdl=enable_pdl,
                 swap_ab=swap_ab,
                 use_tma_store=use_tma_store,
+                raster_along_m=raster_along_m,
             )
 
             # swap_ab is device-internal (applied in the kernel ctor); public C
