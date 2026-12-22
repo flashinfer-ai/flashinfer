@@ -3,6 +3,7 @@ from .gemm_base import bmm_bf16 as bmm_bf16
 from .gemm_base import bmm_fp8 as bmm_fp8
 from .gemm_base import bmm_mxfp8 as bmm_mxfp8
 from .gemm_base import gemm_alpha_beta as gemm_alpha_beta
+from .gemm_base import is_mm_bf16_tactic_supported as is_mm_bf16_tactic_supported
 from .gemm_base import masked_bmm as masked_bmm
 from .gemm_base import masked_scaled_bmm as masked_scaled_bmm
 from .gemm_base import mm_bf16 as mm_bf16
@@ -205,6 +206,7 @@ __all__ = (
         "bmm_bf16",
         "bmm_fp8",
         "bmm_mxfp8",
+        "is_mm_bf16_tactic_supported",
         "mm_bf16",
         "mm_fp4",
         "mm_fp8",
