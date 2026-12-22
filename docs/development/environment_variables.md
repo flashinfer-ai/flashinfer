@@ -314,6 +314,8 @@ users should normally leave the batch-size policy at its defaults.
 | Override MoE EP knob-cache path | `export FLASHINFER_MOE_EP_KNOB_CACHE=/path/to/knobs.json` |
 | Link stock NCCL device bitcode into the SM90 internode MegaMoE kernel | `export FLASHINFER_MOE_EP_NCCL_INLINE_BITCODE=0` |
 | Set SM90 internode MegaMoE node dedup (`off` / `on` / `auto`) | `export FLASHINFER_MOE_EP_GIN_NODE_DEDUP=off` |
+| Override SM90 MoE EP dispatch when the caller uses `dispatch_mode="auto"` (unset keeps the default policy; accepts `auto`, `pull`, or `push`; explicit caller choices take precedence) | `export FLASHINFER_MOE_EP_DISPATCH_MODE=pull` |
+| Override the SM90 internode rail-proxy GIN pull pipeline depth for eligible layouts (unset uses the workload policy; use `1` to disable pipelining, or `2`, `4`, `8` for in-flight rows) | `export FLASHINFER_MOE_EP_GIN_PULL_DEPTH=4` |
 | Disable MoE EP fused staging kernel | `export FLASHINFER_MEGA_FUSED_STAGE=0` |
 | Disable SM107 fused routing tail masking (enabled by default; use a separate fill) | `export FLASHINFER_SM107_FUSED_TAIL_MASK=0` |
 | Enable MoE EP EXPERT_MAJOR padding-row exclusion (opt-in; shape-dependent) | `export FLASHINFER_MOE_EP_EXCLUDE_PADDING_ROWS=1` |
