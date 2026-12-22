@@ -28,6 +28,7 @@ import torch.distributed as dist
 
 from flashinfer.comm.trtllm_mnnvl_ar import _spin_timeout_ns
 from flashinfer.jit.comm import gen_trtllm_mnnvl_comm_module
+from flashinfer.jit.core import current_compilation_context
 from tests.comm.test_helpers.distributed import file_rendezvous, run_processes
 
 from .conftest import init_nvml, mnnvl_available
@@ -54,7 +55,14 @@ def test_timeout_env_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
             _spin_timeout_ns()
 
 
-def test_default_module_is_unchanged() -> None:
+@pytest.fixture
+def supported_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The generator accepts only SM9x/SM10x targets. Pin one, so the spec tests
+    # do not depend on the host GPU or FLASHINFER_CUDA_ARCH_LIST.
+    monkeypatch.setattr(current_compilation_context, "TARGET_CUDA_ARCHS", {(9, "0a")})
+
+
+def test_default_module_is_unchanged(supported_target: None) -> None:
     # The default (and AOT) build must keep its name and flags: the guard is
     # compiled out unless a timeout is requested.
     spec = gen_trtllm_mnnvl_comm_module()
@@ -63,7 +71,7 @@ def test_default_module_is_unchanged() -> None:
     assert not any("SPIN_TIMEOUT" in f for f in flags)
 
 
-def test_timeout_module_is_separate() -> None:
+def test_timeout_module_is_separate(supported_target: None) -> None:
     spec = gen_trtllm_mnnvl_comm_module(5_000_000_000)
     assert spec.name != "trtllm_mnnvl_comm"
     flags = getattr(spec, "extra_cuda_cflags", None) or []
