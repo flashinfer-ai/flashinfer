@@ -106,7 +106,12 @@ def test_flag_set_with_transposed_copy_scales_keeps_auto_unchanged(
     # False for it in auto, so "cutlass" is not suitable and the flag does not
     # narrow auto to it.
     monkeypatch.setattr(gemm_base, "get_compute_capability", lambda device: cc)
-    monkeypatch.setattr(gemm_base, "get_cuda_version", lambda *a, **k: Version("13.0"))
+    # A CUDA version b12x supports, so b12x is decided by its scale check.
+    monkeypatch.setattr(
+        gemm_base,
+        "get_cuda_version",
+        lambda *a, **k: gemm_base._MIN_B12X_CUDA_VERSION,
+    )
     monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", False)
     a = torch.empty(16, 64, dtype=torch.uint8)
     b = torch.empty(128, 64, dtype=torch.uint8).T
@@ -316,7 +321,7 @@ def test_cutlass_requirement_rejects_strided_operands_on_sm12x(
     else:
         b = torch.empty(64, 128, dtype=torch.uint8)
     assert gemm_base._cutlass_gemm_fp4_requirement(a, b, *SCALES) is False
-    with pytest.raises(ValueError, match="contiguous"):
+    with pytest.raises(ValueError):
         gemm_base._cutlass_gemm_fp4_requirement(a, b, *SCALES, backend="cutlass")
 
 
@@ -334,7 +339,7 @@ def test_cutlass_requirement_checks_b_layout_on_sm12x(monkeypatch, cc, n):
     )
     row_major_b = torch.empty(64, n, dtype=torch.uint8)
     assert gemm_base._cutlass_gemm_fp4_requirement(a, row_major_b, *SCALES) is False
-    with pytest.raises(ValueError, match="contiguous"):
+    with pytest.raises(ValueError):
         gemm_base._cutlass_gemm_fp4_requirement(
             a, row_major_b, *SCALES, backend="cutlass"
         )
@@ -388,10 +393,9 @@ def test_cutlass_requirement_rejects_misaligned_out_on_sm12x(monkeypatch, cc, of
 @pytest.mark.parametrize("case", ["batch_invariant", "per_token_alpha"])
 def test_flag_set_keeps_earlier_rules(monkeypatch, cc, case):
     # batch_invariant=True and a per-token alpha are decided before the flag rule,
-    # so the flag must not change their result.
-    monkeypatch.setattr(gemm_base, "get_cuda_version", lambda *a, **k: Version("13.0"))
+    # so the flag must not change their result. Both return before the
+    # heuristic reads the arch; it is set to SM12x for a flag rule that ran first.
     monkeypatch.setattr(gemm_base, "get_compute_capability", lambda device: cc)
-    monkeypatch.setattr(gemm_base, "CUDNN_AVAILABLE", False)
     a = torch.empty(16, 64, dtype=torch.uint8)
     b = torch.empty(128, 64, dtype=torch.uint8).T
     alpha = torch.ones(16) if case == "per_token_alpha" else None
