@@ -31,8 +31,13 @@ pytestmark = pytest.mark.cpu_only
 def _nvfp4_cpu_operands(m: int = 16, n: int = 32, k: int = 64):
     a = torch.zeros((m, k // 2), dtype=torch.uint8)
     b = torch.zeros((n, k // 2), dtype=torch.uint8).T
-    a_descale = torch.zeros((m, k // 16), dtype=torch.float8_e4m3fn)
-    b_descale = torch.zeros((n, k // 16), dtype=torch.float8_e4m3fn).T
+    # Pad scale storage to the 128x4 layout so validation reaches the stride
+    # contract under test. B's scales use the quantizer output's transpose.
+    sf_m = (m + 127) // 128 * 128
+    sf_n = (n + 127) // 128 * 128
+    sf_k = (k // 16 + 3) // 4 * 4
+    a_descale = torch.zeros((sf_m, sf_k), dtype=torch.float8_e4m3fn)
+    b_descale = torch.zeros((sf_n, sf_k), dtype=torch.float8_e4m3fn).T
     alpha = torch.ones((1,), dtype=torch.float32)
     return a, b, a_descale, b_descale, alpha
 
