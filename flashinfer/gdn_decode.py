@@ -1123,7 +1123,11 @@ def gated_delta_rule_decode_pretranspose(
         where to write the updated state for each batch entry in the pool.
         Requires ``initial_state`` to be provided.  If ``None``, the kernel
         writes the updated state back to the same slot it read from (i.e.
-        ``initial_state_indices``).
+        ``initial_state_indices``). For a padded BF16 row with a separate write
+        index, set the corresponding ``output_state_indices`` entry to ``-1``
+        or the reserved slot 0 as well. A negative read index alone does not
+        suppress final-state writeback on the generic FlashInfer path: a live
+        write index would overwrite that slot with the padded row's state.
     intermediate_states_buffer : torch.Tensor, optional
         Caller-owned checkpoint buffer of shape ``[B, >=T, HV, V, K]``, or a
         leading slice ``cache[:, :T]`` of such a buffer; only the first ``T``
