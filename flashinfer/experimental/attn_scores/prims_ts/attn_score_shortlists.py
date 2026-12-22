@@ -164,13 +164,7 @@ def serving_key(
     bound = AttnScoreBindingEnvelope
     prefill = next_n is None
     try:
-        bound.validate_context(
-            max_keys,
-            decode=not prefill,
-            prefill_heads=num_heads if prefill else None,
-            top_k=top_k,
-            math_mode=math_mode,
-        )
+        bound.validate_context(max_keys)
     except ValueError:
         if allow_outside:
             return None

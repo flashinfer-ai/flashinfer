@@ -235,6 +235,42 @@ def test_mixed_relu_returns_topk_scores(heads, compressed_keys, period, slot_per
     )
 
 
+@pytest.mark.parametrize(
+    ("heads", "top_k", "math_mode"), [(4, 512, "relu_fast"), (64, 2048, "relu_strict")]
+)
+def test_million_key_prefill_matches_reference(heads, top_k, math_mode):
+    """Prefill serves the same 1,048,576 compressed keys as paged decode."""
+    rows, ratio = 384, 4
+    tokens = (1 << 20) * ratio
+    case = prefill_case(rows, tokens, heads, seed=heads, compression_ratio=ratio)
+    wrapper = make_wrapper(
+        "primsts", case, top_k=top_k, math_mode=math_mode, return_topk_scores=True
+    )
+    indices, scores = run_eager(wrapper, case)
+    assert wrapper.resolved_backend == "primsts"
+    assert wrapper.error.item() == wrapper.repair_error.item() == 0
+
+    selected_rows = [0, rows // 2, rows - 1]
+    expected = reference_scores(
+        case.q.float()[selected_rows],
+        case.weights[selected_rows],
+        case.keys,
+        case.key_scales,
+    )
+    selected = indices[selected_rows].cpu()
+    assert_topk_rows(selected, expected, case.visible(tokens)[selected_rows], top_k)
+    torch.testing.assert_close(
+        scores[selected_rows].cpu(),
+        expected.gather(1, selected.long()),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+
+    over = replace(case, kv_indptr=case.kv_indptr + ratio)
+    with pytest.raises(ValueError, match="1048576 compressed keys"):
+        make_wrapper("primsts", over, top_k=top_k, math_mode=math_mode)
+
+
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_strict_math_selects_reference_keys(backend):
     case = serving_case(seed=5)

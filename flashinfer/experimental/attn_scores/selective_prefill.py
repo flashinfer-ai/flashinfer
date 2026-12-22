@@ -346,12 +346,7 @@ class _CapacitySelectiveTopKPlan:
                 AttnScoreBindingEnvelope,
             )
 
-            AttnScoreBindingEnvelope.validate_context(
-                physical,
-                prefill_heads=num_heads if max_batch_size == 1 else None,
-                top_k=top_k,
-                math_mode=math_mode,
-            )
+            AttnScoreBindingEnvelope.validate_context(physical)
             if max_chunk_size > AttnScoreBindingEnvelope.prefill_query_rows:
                 raise ValueError(
                     f"PrimsTS prefill shortlist supports at most {AttnScoreBindingEnvelope.prefill_query_rows} query rows"
