@@ -17,7 +17,7 @@ dense or ``state_indices`` FP32/BF16 state, with or without
 SM100-family device and cudnn-frontend 1.28+ with the ``cutedsl`` extra, and
 declines anything else it cannot serve.  ``backend="cake"`` runs the Cake GDP
 prefill kernel (K=128, V=64; one to four Householder steps per token on SM90,
-three on SM100 / SM103) with the same argument contract.
+three on SM100 / SM103 / SM107) with the same argument contract.
 
 .. currentmodule:: flashinfer.gdp_prefill
 
@@ -25,6 +25,42 @@ three on SM100 / SM103) with the same argument contract.
     :toctree: ../generated
 
     chunk_gated_delta_product
+
+Intermediate states for prefix caching
+--------------------------------------
+
+The checkpoint interval counts Householder updates. For three updates per
+token, the following call saves an FP32 state after every 64 real tokens.
+For a single sequence with at least 64 tokens, ``states[0:1]`` can serve as
+the initial state for a call starting at token 64.
+
+.. code-block:: python
+
+    output, final, states = chunk_gated_delta_product(
+        q, k, v, g, beta, num_householder=3, backend="cake",
+        cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu,
+        output_final_state=True, checkpoint_every_n_tokens=192,
+        checkpoint_after_block=True, checkpoint_dtype=torch.float32,
+    )
+
+Each sequence starts its own interval count. For lengths 63, 65 and 128
+the first three rows hold states at token 64 of the second sequence and
+tokens 64 and 128 of the third. The fourth allocated row is unused.
+Pass ``state_checkpoints`` to reuse a buffer. Cake uses its dense FP32
+split program on SM100, SM103 and SM107 for checkpointed prefill.
+Auto dispatch uses cuDNN for indexed state pools or low-precision state
+when checkpoints are requested.
+
+For one 40-head sequence of 8,192 to 262,144 tokens on a 152-SM SM103 or
+212-SM SM107 device, the configuration above can use a parallel scan.
+The GPU selects the path on each graph replay. With slow decay, Cake
+computes the incoming state for each piece and then processes the pieces
+in parallel. Starting at 16,384 tokens, if only one head decays slowly
+and the other heads decay quickly in all sampled windows, the GPU can
+scan that head alone and run the regular split for the others.
+The scan uses the unwritten part of the checkpoint buffer
+as temporary storage. A buffer starting at an address that is not
+128-byte aligned uses the regular split kernel.
 
 Decode and MTP verification (Cake, SM90 / SM100 / SM103 / SM107)
 ----------------------------------------------------------------

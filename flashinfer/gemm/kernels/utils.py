@@ -661,6 +661,119 @@ def _select_sm107_mm_mxfp8_cute_dsl_tactic(m, n, real_k, sm_count):
     return bucket_tactics[bucket]
 
 
+# Bump when _rank_sm107_mxfp8_autotune_tactics or its portfolio changes: it is part
+# of the SM107 runner's tactic cache key, so cached shortlist winners retune once.
+_SM107_MXFP8_RANK_POLICY = "portfolio-v1"
+
+# Upper M of each band of _SM107_MXFP8_PORTFOLIO; the last band is unbounded.
+_SM107_MXFP8_PORTFOLIO_M_BANDS = (32, 256, 1024, 4096)
+
+# Per M band, tactics (mma_tiler_mn, cluster_shape_mn, swap_ab, mma_inst_shape_m)
+# picked greedily from full-search sweeps over public dense shapes to cover the
+# winners the untuned selector misses. Up to M = 32 the split-K runners win, so the
+# SM107 kernel only offers the selector's pick there.
+_SM107_MXFP8_PORTFOLIO = (
+    (),
+    (
+        ((256, 64), (2, 1), True, 256),
+        ((128, 64), (1, 1), True, 128),
+        ((256, 64), (2, 4), False, 256),
+        ((256, 128), (2, 1), True, 256),
+        ((256, 192), (2, 4), False, 256),
+        ((256, 128), (2, 2), False, 256),
+        ((256, 128), (2, 4), False, 256),
+        ((256, 64), (2, 1), False, 256),
+        ((128, 64), (1, 1), False, 128),
+        ((256, 256), (2, 2), False, 256),
+        ((256, 192), (2, 2), False, 256),
+    ),
+    (
+        ((256, 256), (2, 4), False, 256),
+        ((256, 192), (2, 2), False, 256),
+        ((512, 192), (2, 1), False, 256),
+        ((256, 128), (2, 4), False, 256),
+        ((256, 256), (2, 2), False, 256),
+        ((512, 256), (2, 1), False, 256),
+        ((256, 64), (2, 4), False, 256),
+        ((256, 256), (1, 4), False, 128),
+        ((512, 256), (4, 1), True, 256),
+        ((256, 192), (2, 1), False, 256),
+        ((256, 192), (1, 2), True, 128),
+        ((256, 256), (2, 1), False, 256),
+        ((512, 256), (4, 1), False, 256),
+        ((128, 128), (1, 1), False, 128),
+        ((256, 128), (2, 1), False, 256),
+    ),
+    (
+        ((256, 256), (2, 4), False, 256),
+        ((512, 256), (2, 4), False, 256),
+        ((256, 256), (2, 2), False, 256),
+        ((256, 192), (2, 1), False, 256),
+        ((512, 192), (2, 1), False, 256),
+        ((512, 256), (2, 2), False, 256),
+        ((256, 128), (2, 2), False, 256),
+        ((512, 128), (2, 4), False, 256),
+        ((256, 256), (1, 4), False, 128),
+        ((256, 192), (2, 2), False, 256),
+        ((256, 256), (2, 1), False, 256),
+        ((256, 192), (1, 2), False, 128),
+        ((256, 128), (2, 4), False, 256),
+        ((512, 192), (2, 4), False, 256),
+        ((256, 256), (4, 1), False, 256),
+    ),
+    (
+        ((256, 256), (2, 4), False, 256),
+        ((256, 256), (1, 2), False, 128),
+        ((512, 256), (2, 2), False, 256),
+        ((512, 128), (2, 4), False, 256),
+        ((256, 256), (2, 2), False, 256),
+        ((512, 256), (2, 4), False, 256),
+        ((256, 256), (2, 1), False, 256),
+        ((256, 256), (1, 1), False, 128),
+        ((512, 128), (2, 4), True, 256),
+        ((512, 256), (2, 1), False, 256),
+        ((256, 256), (4, 2), False, 256),
+        ((256, 192), (2, 1), False, 256),
+        ((256, 192), (2, 1), True, 256),
+        ((256, 192), (1, 2), False, 128),
+        ((512, 192), (2, 1), False, 256),
+    ),
+)
+
+
+def _rank_sm107_mxfp8_autotune_tactics(
+    valid_tactics, m, n, real_k, sm_count, max_tactics
+):
+    """Return at most ``max_tactics`` of the SM107 kernel's ``valid_tactics`` worth
+    profiling: the untuned selector's pick, then the M band's portfolio entries that
+    can run the shape, topped up from the selector's score to the band's size when
+    some cannot. 0 keeps the full search.
+    """
+    if max_tactics == 0 or len(valid_tactics) <= max_tactics:
+        return valid_tactics
+    valid = set(valid_tactics)
+    band = sum(m > upper for upper in _SM107_MXFP8_PORTFOLIO_M_BANDS)
+    portfolio = _SM107_MXFP8_PORTFOLIO[band]
+    target = min(max_tactics, 1 + len(portfolio))
+    shortlist = []
+    pick = _select_sm107_mm_mxfp8_cute_dsl_tactic(m, n, real_k, sm_count)
+    if pick in valid:
+        shortlist.append(pick)
+    shortlist += [t for t in portfolio if t in valid and t not in shortlist]
+    if len(shortlist) < target:
+
+        def score(t):
+            tile, cluster, swap_ab, inst_m = t
+            s = _score_block_scaled_tactic(
+                m, n, real_k, sm_count, tile, cluster, swap_ab, inst_m
+            )
+            return s * _SM107_MXFP8_B_REUSE_WEIGHT if inst_m != tile[0] else s
+
+        rest = sorted((t for t in valid_tactics if t not in shortlist), key=score)
+        shortlist += rest[::-1][: target - len(shortlist)]
+    return shortlist[:target]
+
+
 def validate_tf32_gemm_inputs(a, b, out=None) -> tuple[int, int, int]:
     """Check ``a[M, K]`` row-major, ``b[K, N]`` column-major and (if given)
     ``out[M, N]`` row-major FP32 tensors on one CUDA device; return ``(M, N, K)``."""

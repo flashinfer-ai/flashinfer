@@ -780,7 +780,7 @@ def test_tuning_stops_after_a_tactic_loses_the_cuda_context(
     if grouped:
         monkeypatch.setattr(f"{module}._tune_process_group", object())
         monkeypatch.setattr(f"{module}._check_tuning_group_phase", lambda *a, **k: None)
-        monkeypatch.setattr(f"{module}._all_ranks_hit_cache", lambda hit, *a: hit)
+        monkeypatch.setattr(f"{module}._all_ranks_hit_cache", lambda hit, *a, **kw: hit)
         monkeypatch.setattr(
             f"{module}._sync_oom_across_tune_group", lambda oom, **k: oom
         )
@@ -1006,13 +1006,18 @@ def test_rank_tactics_preparation_oom_error_and_input_lifetime(
             fail_preparation()
         return tensors
 
+    oom_reports = []
+
     def sync_oom(local_oom, **kwargs):
+        # Record only OOM flags so the mock does not retain the input tensors.
+        oom_reports.append(local_oom)
         if local_oom:
             gc.collect()
             assert synthetic_ref() is None
         return local_oom
 
     monkeypatch.setattr(AutoTuner, "_prepare_input_tensors", prepare_inputs)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(
         "flashinfer.autotuner.autotuner._tune_process_group",
         object() if distributed else None,
@@ -1024,11 +1029,11 @@ def test_rank_tactics_preparation_oom_error_and_input_lifetime(
     # The sentinel group models OOM handling; real collectives are covered
     # by test_autotuner_distributed.py.
     monkeypatch.setattr(
-        "flashinfer.autotuner.autotuner._all_ranks_hit_cache", lambda hit, *args: hit
+        "flashinfer.autotuner.autotuner._all_ranks_hit_cache",
+        lambda hit, *args, **kwargs: hit,
     )
-    sync = MagicMock(side_effect=sync_oom)
     monkeypatch.setattr(
-        "flashinfer.autotuner.autotuner._sync_oom_across_tune_group", sync
+        "flashinfer.autotuner.autotuner._sync_oom_across_tune_group", sync_oom
     )
     profile = MagicMock()
     monkeypatch.setattr(AutoTuner, "_profile_single_kernel", profile)
@@ -1046,7 +1051,7 @@ def test_rank_tactics_preparation_oom_error_and_input_lifetime(
         )
 
     if distributed:
-        assert any(call.args == (True,) for call in sync.call_args_list)
+        assert any(oom_reports)
     else:
         assert exc.value is local_errors[0]
     profile.assert_not_called()
@@ -2399,7 +2404,7 @@ def test_group_rejection_retires_runner_hash_aliases(monkeypatch):
     monkeypatch.setattr(
         autotuner_module,
         "_all_ranks_hit_cache",
-        lambda local_hit, selection=None, *, phase="cache": (
+        lambda local_hit, selection=None, *, phase="cache", **kwargs: (
             local_hit and phase == "cache"
         ),
     )
@@ -2520,7 +2525,7 @@ def test_group_agreement_does_not_clear_other_bucket_rejection(monkeypatch):
     monkeypatch.setattr(
         autotuner_module,
         "_all_ranks_hit_cache",
-        lambda local_hit, selection=None, *, phase="cache": (
+        lambda local_hit, selection=None, *, phase="cache", **kwargs: (
             local_hit and phase == "cache"
         ),
     )
@@ -2544,7 +2549,7 @@ def test_group_agreement_does_not_clear_other_bucket_rejection(monkeypatch):
     monkeypatch.setattr(
         autotuner_module,
         "_all_ranks_hit_cache",
-        lambda local_hit, selection=None, *, phase="cache": local_hit,
+        lambda local_hit, selection=None, **kwargs: local_hit,
     )
     with autotune(True):
         assert tuner.choose_one(

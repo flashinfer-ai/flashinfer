@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """GEMM knob, reduction and epilogue models used by Lean conformance and grouped MoE.
 
-``lean_cases.py`` emits the configuration spaces and reference selections checked
-in GEMMConfig.lean. The grouped MoE kernels also use Knobs and MainloopBlock.
-cuDNN builds and executes the plans for standalone batch-invariant GEMMs.
+``lean_cases.py`` emits the MX configuration spaces used by the grouped MoE proofs
+and the block-scale FP8 kernel's configuration space and dispatch records.
+The grouped MoE kernels also use Knobs and MainloopBlock.
 """
 
 from __future__ import annotations
@@ -110,9 +110,8 @@ CTA_CHUNKS_MAX_TN = {
 TILES_N_BLOCKSCALED = (64, 128, 192, 256)
 TILES_M_BLOCKSCALED = {False: (128,), True: (256,)}
 #: The block-scale fp8 class (``e4m3_bs``: the dense ``kind::f8f6f4`` body with a per-block promotion by the epilogue warps): the
-#: 128-row CTA tile of the one-row-per-thread promotion (MMA M 128 1-CTA / 256 2-CTA), tile N dividing the 128-column weight
-#: scale block (the register running sum bounds it at 128), the 16-wide tile on the 1-CTA instruction only; no split variant,
-#: no in-CTA fold, no swapped record.
+#: 128-row CTA tiles (MMA M 128 for 1-CTA or 256 for 2-CTA). The 16-wide tile requires the 1-CTA instruction.
+#: The configuration space excludes split, in-CTA fold and swapped records.
 TILES_N_FP8BS = (16, 32, 64, 128, 256)
 TILES_M_FP8BS = TILES_M_BLOCKSCALED
 MAX_CLUSTER_DIM_BLOCKSCALED = 4
@@ -201,8 +200,10 @@ class Knobs:
         return self.tile_m // 2 if self.b_reuse else self.tile_m
 
     def well_formed(self, in_fmt: str = "bf16") -> bool:
-        """The body's static knob constraints (mirror of ``BIK.GEMM.ConfigOK`` / ``ConfigOKFp8`` / ``ConfigOKBlockScaled*``):
-        for the dense classes the 8-wide decode tile exists on the 1-CTA ``kind::f16`` instruction only (``kind::f8f6f4``
+        """The body's static knob constraints. The grouped MoE and block-scale FP8 proofs
+        model their constraints in ``BIKernels/GEMMConfig.lean``.
+
+        For the dense classes the 8-wide decode tile exists on the 1-CTA ``kind::f16`` instruction only (``kind::f8f6f4``
         admits N >= 16) and the block-scaled knobs are off; for the block-scaled classes the instruction's own
         restrictions (MMA M 128 / 256, tile N 64 .. 256 or a swapped token tile, cluster dims at most 4, the in-cluster
         split and B-reuse records' shapes)."""

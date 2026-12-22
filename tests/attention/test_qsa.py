@@ -79,7 +79,7 @@ def _reference(data, scale):
     lse = scores.logsumexp(-1)
     probs = scores.softmax(-1).nan_to_num()
     out32 = torch.einsum("hts,shd->thd", probs, v)
-    return out32.to(data["q"].dtype), out32, lse
+    return out32.to(data["q"].dtype), lse
 
 
 @pytest.fixture
@@ -144,8 +144,7 @@ def test_changed_selection_replay(supported_gpu, indexed):
         data["sel_blocks"].zero_()
     graph.replay()
     assert torch.count_nonzero(captured[0]) == 0
-    assert torch.count_nonzero(captured[1]) == 0
-    assert torch.isneginf(captured[2]).all()
+    assert torch.isneginf(captured[1]).all()
 
 
 def test_invalid_inputs(supported_gpu):
@@ -166,5 +165,7 @@ def test_trace_contracts():
     )
     for trace in (bitmap, indexed):
         assert trace["outputs"]["lse"]["shape"] == ["num_q_heads", "num_tokens"]
-        assert trace["outputs"]["out_fp32"]["dtype"] == "float32"
+        assert tuple(trace["outputs"]) == ("out", "lse")
+        assert trace["outputs"]["out"]["dtype"] == "bfloat16"
+        assert trace["outputs"]["lse"]["dtype"] == "float32"
         assert trace["axes"]["head_dim"]["value"] == 256

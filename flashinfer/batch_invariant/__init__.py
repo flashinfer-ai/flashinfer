@@ -4,7 +4,7 @@
 
 The package holds the engine of the batch-invariant kernels (the canonical reduction plan, the floating-point interface
 ``fp_interface`` in its symbolic and device backends, the term language and its fingerprints) and the Lean project that
-proves the engine's reduction orders; each kernel class lives next to its FlashInfer operator (``flashinfer/gemm/batch_invariant``) or, for the
+proves the engine's reduction orders; each kernel class lives next to its FlashInfer operator (``flashinfer/gemm/batch_invariant``, ``flashinfer/norm/batch_invariant``) or, for the
 operators without a package of their own, in a subpackage here (``quantization``, ``sampling``, ``gdn``, ``kda``, ``mla``). ``README.md``
 next to this file is the contract: the guarantee (R1-R4), the flag semantics, the tests and how to check the proofs.
 """
@@ -322,6 +322,47 @@ def _mm_mxfp4w8a_fingerprint(
         )
     tag = f"mxfp4w8a-{_out_fmt(out_dtype, 'mm_mxfp8_mxfp4')}"
     return _cudnn_gemm_receipt("mm_mxfp8_mxfp4", "gemm.mxfp4w8a", tag, N, K, family)
+
+
+def _rmsnorm_fingerprint(hidden: int, dtype: Union[torch.dtype, str], arch=None) -> str:
+    """The receipt of cuDNN's batch-invariant RMSNorm plan: ``rmsnorm-cudnn-<dtype>-sm<cc>-<digest>``. The digest covers
+    the cuDNN-FE class of the row (``rmsnorm.bi.v1[<dtype>,H=,V=,L=]``: the hidden size and the input dtype fix the
+    granule ``V`` and the lane count ``L`` of the sum of squares), its numerical note and engine, the architecture, the
+    cuDNN-FE version and the CuTe DSL version it compiles with, as for the cuDNN GEMMs' receipts. The rows, the weight
+    dtype (widened exactly) and the output dtype (the class's FP32 result rounded once) do not enter it."""
+    import hashlib
+
+    from ..norm.batch_invariant.api import CLASS, DTYPES
+    from ..norm.batch_invariant.cudnn_rmsnorm import ENGINE, class_name, frontend
+
+    names = {
+        **{dt: dt for dt in DTYPES},
+        **{tag: dt for dt, tag in DTYPES.items()},
+        "f16": torch.float16,
+        "f32": torch.float32,
+    }
+    if dtype not in names:
+        raise ValueError(
+            "fingerprint('rmsnorm') takes dtype torch.bfloat16, torch.float16 or torch.float32 (or 'bf16' / 'fp16' / "
+            f"'fp32'), not {dtype!r}"
+        )
+    dtype = names[dtype]
+    if int(hidden) <= 0:
+        raise ValueError(f"fingerprint('rmsnorm'): hidden {hidden} must be positive")
+    family = _mx_family(arch, "rmsnorm")
+    ident = "|".join(
+        (
+            CLASS,
+            class_name(int(hidden), dtype),
+            "BATCH_INVARIANT",
+            ENGINE,
+            family,
+            f"cudnn-frontend {frontend().__version__}",
+            f"nvidia-cutlass-dsl {_dist_version('nvidia-cutlass-dsl')}",
+        )
+    )
+    digest = hashlib.sha256(ident.encode()).hexdigest()[:16]
+    return f"rmsnorm-cudnn-{DTYPES[dtype]}-{family.replace('_', '')}-{digest}"
 
 
 def _moe_class_terms(
@@ -1086,6 +1127,12 @@ CLASSES: Dict[str, ClassInfo] = {
         _mm_mxfp4w8a_fingerprint,
         ("arch",),
     ),
+    # rmsnorm(batch_invariant=True) runs cuDNN's batch-invariant RMSNorm plan: the hidden size and the input dtype are
+    # the class's dimensions (cuDNN-FE names the class of a row by them); the receipt is cuDNN's, named per architecture
+    # as for the cuDNN GEMMs (`arch` defaults to the current CUDA device's)
+    "rmsnorm": ClassInfo(
+        "rmsnorm", ("hidden", "dtype"), _rmsnorm_fingerprint, ("arch",)
+    ),
     # the three attention wrappers compute one class per head dim and mask mode: under the causal class a token's output depends
     # on its KV position, its head and the window alone, under the non-causal class (`causal=False`) on its request's key count
     # and its head alone; prefill and decode (and the paged and ragged KV layouts) are one class per mode. The mode is a fixed
@@ -1260,6 +1307,10 @@ def fingerprint(op: str, **dims) -> str:
     * ``mm_mxfp8``, ``mm_fp4`` and ``mm_mxfp8_mxfp4`` require ``out_dtype`` (bf16 / fp16). For ``mm_fp4``,
       ``use_nvfp4=True`` (the default) selects NVFP4 and ``False`` selects MXFP4.
 
+    ``rmsnorm`` returns ``rmsnorm-cudnn-<dtype>-sm<cc>-<digest>`` under the same rule. It requires the ``hidden`` size and
+    the input ``dtype`` (``torch.bfloat16``, ``torch.float16`` or ``torch.float32``), which name the cuDNN Frontend's
+    class of a row; the row count and the weight and output dtypes do not enter the digest. ``arch`` is as above.
+
     ``gemm_fp8_nt_groupwise`` takes ``K`` and ``out_dtype`` (bf16 / fp16): the block-scale class ``gemm.e4m3.kblock128``
     (e4m3 operands, fp32 scales per 1x128 block of A and per 128x128 block of B) folds each 128-element K block with the
     32-wide fp8 step from +0 and the block partials in block order with ``fma.rn(mul.rn(s_a, s_b), P, acc)``; the scales'
@@ -1359,6 +1410,8 @@ def fingerprint(op: str, **dims) -> str:
     'gemm-cudnn-nvfp4-bf16-sm100-...'
     >>> fingerprint("mm_mxfp8_mxfp4", N=4096, K=4096, out_dtype=torch.bfloat16, arch="sm_100")  # doctest: +SKIP
     'gemm-cudnn-mxfp4w8a-bf16-sm100-...'
+    >>> fingerprint("rmsnorm", hidden=4096, dtype=torch.bfloat16, arch="sm_100")  # doctest: +SKIP
+    'rmsnorm-cudnn-bf16-sm100-...'
     >>> fingerprint("BatchDecodeWithPagedKVCacheWrapper", head_dim=128, kv_dtype=torch.float8_e4m3fn)  # doctest: +SKIP
     'attn-e4m3kv-d128-...'
     >>> fingerprint("BatchDecodeWithPagedKVCacheWrapper", head_dim=128, kv_dtype=torch.float8_e4m3fn, use_token_head_sf=True)  # doctest: +SKIP

@@ -172,11 +172,14 @@ def test_genphase_decode_schedule_validation():
     ]
     assert {knobs["mma_tiler_mnk"][1] for knobs in candidates} == {128, 256}
     assert all(is_valid_sm107(knobs, distributed) for knobs in candidates)
+    n64 = {**decode, "world_size": 2, "mma_tiler_mnk": (256, 64, 128)}
+    assert cfg_cls(**n64).schedule_policy == ("decode", None)
+    with pytest.raises(ValueError, match="shared experts requires tile N128 or N256"):
+        cfg_cls(**n64, shared_expert=shared)
     for overrides in (
         {"work_id_mode": "grid_stride"},
         {"kernel_variant": "inference"},
         {"batch_invariant": True},
-        {"world_size": 2, "mma_tiler_mnk": (256, 64, 128)},
     ):
         with pytest.raises(ValueError, match="decode"):
             cfg_cls(**{**decode, **overrides})

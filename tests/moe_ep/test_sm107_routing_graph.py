@@ -124,20 +124,20 @@ def test_routing_graph_changes(monkeypatch, kind, early, family, capacity):
 
 @pytest.mark.arch_rubin
 @pytest.mark.parametrize(
-    "family,world,capacity,experts,topk,ncu,single_cta",
+    "family,world,capacity,experts,topk,ncu",
     [
-        ("inference", 1, 1024, 16, 4, False, False),
-        ("inference", 4, 1024, 16, 4, False, True),
-        ("inference", 4, 1024, 16, 4, True, False),
-        ("inference", 4, 16384, 16, 4, False, False),
-        ("genphase", 1, 1024, 16, 4, False, None),
-        ("genphase", 4, 1024, 16, 4, False, None),
-        ("genphase", 4, 1024, 16, 4, True, None),
-        ("genphase", 16, 1024, 256, 16, False, None),
+        ("inference", 1, 32, 8, 4, False),
+        ("inference", 4, 32, 8, 4, False),
+        ("inference", 4, 32, 8, 4, True),
+        ("inference", 4, 16384, 16, 4, False),
+        ("genphase", 1, 1024, 16, 4, False),
+        ("genphase", 4, 1024, 16, 4, False),
+        ("genphase", 4, 1024, 16, 4, True),
+        ("genphase", 16, 1024, 256, 16, False),
     ],
 )
 def test_tail_reset_ownership_for_workspace(
-    monkeypatch, family, world, capacity, experts, topk, ncu, single_cta
+    monkeypatch, family, world, capacity, experts, topk, ncu
 ):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 7):
         pytest.skip("Requires SM107")
@@ -160,7 +160,9 @@ def test_tail_reset_ownership_for_workspace(
         fc2_tma_stages=1,
         fc2_use_bulk=True,
     )
-    # Build real layouts without allocating weights or buffers.
+    # CUTLASS queries occupancy while building the layout. Initialize the CUDA
+    # context even when this test runs without the graph tests above.
+    torch.empty((), device="cuda")
     kernel = pkg.Sm107BlockScaledSymmBuffer._build_kernel(cfg)
     workspace = kernel._device_workspace
     if family == "genphase":
@@ -188,6 +190,11 @@ def test_tail_reset_ownership_for_workspace(
     reset_bytes = sum(
         workspace.tail_reset_bytes(space) for space in ("local", "shared")
     )
-    assert (reset_bytes > 16384) == (world > 1 and not ncu and not single_cta)
+    # The small fixture must fit so both rank count and profiling affect ownership.
+    if capacity == 32:
+        assert reset_bytes <= 16384
+    # Reset ownership follows the allocated layout, which can change at the
+    # same token capacity as fields are added or rearranged.
+    single_cta = world > 1 and not ncu and reset_bytes <= 16384
     assert kernel.token_comm.tail_reset_single_cta is single_cta
     assert f"singlectareset{int(single_cta)}_" in kernel.name()
