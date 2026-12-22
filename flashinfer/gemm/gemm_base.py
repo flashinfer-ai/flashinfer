@@ -4035,7 +4035,6 @@ def _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability: int):
                     "warp_splitk",
                     dict(
                         dtype=str(a.dtype),
-                        n=n,
                         k=k,
                         tactic=tuple(config),
                         use_pdl=bool(pdl),
@@ -4143,7 +4142,6 @@ def _cute_dsl_direct_bf16_gemm_runner(
                     "direct",
                     dict(
                         dtype=str(a.dtype),
-                        n=n,
                         k=k,
                         tactic=tuple(config),
                         use_pdl=bool(pdl),
