@@ -181,6 +181,8 @@ def _build_backend(args, rank, world_size, max_tokens):
     else:
         config_type = Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig
         extra = {"kind": args.dtype}
+    if getattr(args, "implementation", "default") == "internal":
+        extra["kernel_name"] = f"{config_type.kernel_name}_internal"
     config = config_type(
         intermediate_size=args.intermediate,
         top_k=args.topk,
@@ -329,6 +331,11 @@ def tune_one(args, rank, world_size, max_tokens):
             situ_linear_beta=args.situ_linear_beta,
             apply_routing_weights_before_fc2=args.apply_routing_weights_before_fc2,
             use_custom_finalize=True,
+            **(
+                {"provider": "cutedsl_internal"}
+                if getattr(args, "implementation", "default") == "internal"
+                else {}
+            ),
         )
     genphase = cfg.kernel_variant == "genphase"
     sms = torch.cuda.get_device_properties(

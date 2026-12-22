@@ -266,47 +266,9 @@ _LUT_E4M3_SMEM_REGION_BYTES = _LUT_E4M3_VALUE_TABLE_ENTRIES
 # shared memory from compressed bytes instead of a pre-expanded scale copy.
 _CSF_SCALE_FORMAT = "e4m3_k16_csf"
 _CSF_HEADER_BYTES = 1024
-_PRQ2_ROWS_SCALE_FORMAT = "prq2_r128"
-# Row-major A4 planes with one scale per 64 weights (FC2 of prq2_r128_w2g64 only).
-_PRQ2_ROWS64_SCALE_FORMAT = "prq2_r64"
-# P2 row-major A4 planes with one scale per 32 or 16 weights (P2_B32 / P2_B16,
-# FC1 and FC2), read only by the A4 loop (prq2_rows_g16).
-_PRQ2_ROWS32_SCALE_FORMAT = "prq2_r32"
-_PRQ2_ROWS16_SCALE_FORMAT = "prq2_r16"
-_PRQ2_ROWS_SCALE_FORMATS = (
-    _PRQ2_ROWS_SCALE_FORMAT,
-    _PRQ2_ROWS64_SCALE_FORMAT,
-    _PRQ2_ROWS32_SCALE_FORMAT,
-    _PRQ2_ROWS16_SCALE_FORMAT,
-)
-# Row formats that take the prq2_r128 A16 tiles and tuning rules (128x64 at small
-# M, 128x128, 64x256): G32/G16 stage one scale set per K64 slice of a K128 tile.
-_PRQ2_ROWS_A16_TILE_FORMATS = (
-    _PRQ2_ROWS_SCALE_FORMAT,
-    _PRQ2_ROWS32_SCALE_FORMAT,
-    _PRQ2_ROWS16_SCALE_FORMAT,
-)
-# Row formats whose groups fit in a K64 slice: K % 64 == 0 suffices (the A4 loop
-# reads one scale set per K64 slice and skips the second slice of a half tile).
-_PRQ2_ROWS_K64_SCALE_FORMATS = (
-    _PRQ2_ROWS64_SCALE_FORMAT,
-    _PRQ2_ROWS32_SCALE_FORMAT,
-    _PRQ2_ROWS16_SCALE_FORMAT,
-)
-# Fused-MoE format: FC1 prq2_r128, FC2 prq2_r64 (Gemma 4 FC2 K = I = 704).
-_PRQ2_ROWS_W2G64_SCALE_FORMAT = "prq2_r128_w2g64"
+_PRQ2_ROWS_SCALE_FORMATS = tuple(f"prq2_r{g}" for g in (16, 32, 64, 128, 256))
 _PRQ2_ROWS_SLOT_BYTES = 128
-# P1 (PRQ1) row planes ([E,N,K/16] uint16 seeds, [E,N,K/128] scales), G128.
-# compile_w4a16_fused_moe runs it as prq2_r128 with the GEMM prq1 flag.
-_PRQ1_ROWS_SCALE_FORMAT = "prq1_r128"
-_PRQ1_ROWS_W2G64_SCALE_FORMAT = "prq1_r128_w2g64"
-# P3 (PRQ3) row planes ([E,N,3K/32] int32 packed 12-bit seeds, [E,N,K/128]
-# scales; FC2 [E,H,I/64] scales for _w2g64). 48 seed bytes per row and K128.
-_PRQ3_ROWS_SCALE_FORMAT = "prq3_r128"
-_PRQ3_ROWS_W2G64_SCALE_FORMAT = "prq3_r128_w2g64"
-# P3 row planes with one scale per 32 or 16 weights (P3_B32 / P3_B16, FC1 and
-# FC2); compile_w4a16_fused_moe runs them as prq2_r32 / prq2_r16 with the prq3 flag.
-_PRQ3_ROWS_SMALL_GROUP_SCALE_FORMATS = ("prq3_r32", "prq3_r16")
+_PRQ3_ROWS_SCALE_FORMATS = tuple(f"prq3_r{g}" for g in (16, 32, 64, 128, 256))
 # Largest M that uses the 128x64 tiles on the PRQ2 row-major planes.
 _PRQ2_ROWS_NARROW_MAX_M = 2
 _SCALE_FORMATS = {
@@ -318,26 +280,11 @@ _SCALE_FORMATS = {
     "iq2_xxs": "iq2_xxs",
     "q8_0": "q8_0",
     **{f"prq2_g{g}": f"prq2_g{g}" for g in (16, 32, 64, 128)},
-    # Row-major A4 planes ([E,N,K/16] seeds, [E,N,K/128] scales) read in place.
-    _PRQ2_ROWS_SCALE_FORMAT: _PRQ2_ROWS_SCALE_FORMAT,
-    _PRQ2_ROWS64_SCALE_FORMAT: _PRQ2_ROWS64_SCALE_FORMAT,
-    _PRQ2_ROWS32_SCALE_FORMAT: _PRQ2_ROWS32_SCALE_FORMAT,
-    _PRQ2_ROWS16_SCALE_FORMAT: _PRQ2_ROWS16_SCALE_FORMAT,
-    _PRQ2_ROWS_W2G64_SCALE_FORMAT: _PRQ2_ROWS_W2G64_SCALE_FORMAT,
-    # P1 rows: prq1_r128[_w2g64], prq1_r32, prq1_r16 (dual32) and
-    # prq1_<codebook>_r128[_w2g64], _r32, _r16.
+    # Row-major seed and scale planes.
+    **{f: f for f in _PRQ2_ROWS_SCALE_FORMATS},
     **{f: f for f in P1_ROWS_SCALE_FORMATS},
-    _PRQ3_ROWS_SCALE_FORMAT: _PRQ3_ROWS_SCALE_FORMAT,
-    _PRQ3_ROWS_W2G64_SCALE_FORMAT: _PRQ3_ROWS_W2G64_SCALE_FORMAT,
-    **{f: f for f in _PRQ3_ROWS_SMALL_GROUP_SCALE_FORMATS},
+    **{f: f for f in _PRQ3_ROWS_SCALE_FORMATS},
 }
-
-
-def _split_prq2_scale_format(scale_format: str) -> tuple[str, str]:
-    """(FC1, FC2) GEMM scale formats of a fused-MoE scale format."""
-    if scale_format == _PRQ2_ROWS_W2G64_SCALE_FORMAT:
-        return _PRQ2_ROWS_SCALE_FORMAT, _PRQ2_ROWS64_SCALE_FORMAT
-    return scale_format, scale_format
 
 
 _E8M0_K32_FP16_GLOBAL_COMPENSATION = float(2.0**7)
@@ -780,12 +727,12 @@ def _w4a16_num_regs(
         # GB10 G128 M1/M8 kernels use 96-102 registers with this two-stage tile.
         # Keep the existing 128-register compact-codec budget for this case.
         if (
-            scale_format in ("prq2_g128", *_PRQ2_ROWS_A16_TILE_FORMATS)
+            scale_format in ("prq2_g128", *_PRQ2_ROWS_SCALE_FORMATS)
             and key == (256, 1, 8, 8, True)
             and (
                 pipeline_stages in (None, 2)
                 or (
-                    scale_format in _PRQ2_ROWS_A16_TILE_FORMATS
+                    scale_format in _PRQ2_ROWS_SCALE_FORMATS
                     and pipeline_stages in (3, 4)
                 )
             )
@@ -832,7 +779,7 @@ def _w4a16_pipeline_stages(
             raise ValueError("W4A16 pipeline_stages must be 2, 3, 4 or 5")
         return pipeline_stages
     if (
-        scale_format in _PRQ2_ROWS_A16_TILE_FORMATS
+        scale_format in _PRQ2_ROWS_SCALE_FORMATS
         and uses_m_block_8
         and tile_n == 128
         and tile_k == 128
@@ -1092,20 +1039,13 @@ def _determine_blocks_per_sm(
 
 
 def _prq2_tile_supported(tile_k: int, tile_n: int, scale_format: str) -> bool:
-    if scale_format == _PRQ2_ROWS64_SCALE_FORMAT:
-        # A16 tile selection: one G64 scale per K64 tile. (The PRQ2 A4 128x128
-        # tile reads two per K128 tile; W4A16GemmKernel admits it for A4 only.)
-        return (int(tile_k), int(tile_n)) in ((64, 128), (64, 256))
-    # G32/G16 rows (prq2_r32 / prq2_r16) take the prq2_r128 tiles: one aligned scale
-    # word per row and K64 slice (two per K128 tile). K64/N128 stays for K % 128 ==
-    # 64 (Gemma 4 FC2 K = I = 704), whose only small-batch candidate it is.
-    if scale_format in (_PRQ2_ROWS32_SCALE_FORMAT, _PRQ2_ROWS16_SCALE_FORMAT) and (
+    if scale_format in ("prq2_r16", "prq2_r32", "prq2_r64") and (
         int(tile_k),
         int(tile_n),
     ) == (64, 128):
         return True
     return (int(tile_k), int(tile_n)) == (128, 64) or (
-        scale_format in ("prq2_g128", *_PRQ2_ROWS_A16_TILE_FORMATS)
+        scale_format in ("prq2_g128", *_PRQ2_ROWS_SCALE_FORMATS)
         and (int(tile_k), int(tile_n)) in ((128, 128), (64, 256))
     )
 
@@ -1163,15 +1103,14 @@ def _candidate_tile_fits(
     exact_n = int(problem_n) % int(tile_n) == 0
     # Native NVFP4 (ModelOpt E4M3 K16) with K % 128 == 64 (Gemma 4 FC2, I = 704):
     # the last K128 tile is half full (W4A16GemmKernel modelopt_k_half_tail).
-    # PRQ row planes read a half last K128 tile and a partial last scale group
-    # (W4A16GemmKernel prq_rows_k_half_tail).
+    # PRQ row planes can end in a K64 half tile with complete scale groups.
     prq_rows = weight_layout == "prq2" and scale_format in _PRQ2_ROWS_SCALE_FORMATS
     exact_k = (
         int(problem_k) % int(tile_k) == 0
         or _modelopt_k_half_tail(weight_layout, scale_format, problem_k, tile_k)
         or (prq_rows and int(problem_k) % int(tile_k) == 64)
     )
-    exact_scale_k = int(problem_k) % scale_group_size == 0 or prq_rows
+    exact_scale_k = int(problem_k) % scale_group_size == 0
     if not allow_logical_tail:
         if not exact_n or not exact_k:
             return False
@@ -1630,20 +1569,9 @@ class W4A16GemmKernel:
                 epilogue_activation not in ("silu", GELU_TANH)
                 or (size_n % 128 == 0 and source_n_rotation == 0)
             )
-            # G64 rows are the FC2 (K) side of the A4 loop only; G32/G16 rows
-            # (P2_B32/B16) serve FC1 and FC2.
-            and (
-                scale_format
-                in (
-                    _PRQ2_ROWS_SCALE_FORMAT,
-                    _PRQ2_ROWS32_SCALE_FORMAT,
-                    _PRQ2_ROWS16_SCALE_FORMAT,
-                )
-                or epilogue_activation is None
-            )
         ):
             raise ValueError(
-                "PRQ2 A4 needs prq2_r128/r32/r16 BF16 weights, M8 or M16 route blocks, "
+                "PRQ A4 needs row-major BF16-activation weights, M8 or M16 route blocks, "
                 "a 128x128 tile, and no top-k weight multiply before the activation requant"
             )
         if epilogue_activation in ("silu", GELU_TANH) and not self.prq2_a4:
@@ -1689,19 +1617,11 @@ class W4A16GemmKernel:
                 raise ValueError(
                     "PRQ2 requires BF16 activations and signed PRQ2 scales"
                 )
-            r64_a4_tile = (
-                self.prq2_a4
-                and scale_format in _PRQ2_ROWS_K64_SCALE_FORMATS
-                and (int(tile_k), int(tile_n)) == (128, 128)
-            )
             if (
-                # Row planes take K % 64 (a partial last G128 group and a half
-                # last K128 tile, see prq_rows_k_half_tail); paired planes K128.
+                # Row planes take K64 tails. Paired planes require K128.
                 size_k % (64 if scale_format in _PRQ2_ROWS_SCALE_FORMATS else 128)
                 or size_n % 64
-                or not (
-                    _prq2_tile_supported(tile_k, tile_n, scale_format) or r64_a4_tile
-                )
+                or not _prq2_tile_supported(tile_k, tile_n, scale_format)
             ):
                 raise ValueError("PRQ2 requires K128/N64 geometry and supported tiles")
         elif weight_layout in BLOCK_CODECS:
@@ -1775,7 +1695,7 @@ class W4A16GemmKernel:
         # PRQ row planes with K % 128 == 64 (Gemma 4 I = 704; any FC1/FC2 K % 64):
         # the last K128 tile holds one K64 slice. A4 skips the second slice
         # (_prq2_a4_k64_step); A16 zero-fills its activations (finite stale seeds
-        # times zero). A G128 row has ceil(K/128) scales (partial last group).
+        # times zero).
         prq_rows_k_half_tail = bool(
             weight_layout == "prq2"
             and scale_format in _PRQ2_ROWS_SCALE_FORMATS
@@ -1784,9 +1704,7 @@ class W4A16GemmKernel:
         self.prq2_a4_k_half_tail = bool(prq2_a4) and prq_rows_k_half_tail
         self.prq_rows_a16_k_half_tail = not bool(prq2_a4) and prq_rows_k_half_tail
         has_k_tile_tail = int(size_k) % int(tile_k) != 0 and not prq_rows_k_half_tail
-        has_scale_k_tail = int(size_k) % scale_group_size != 0 and not (
-            weight_layout == "prq2" and scale_format in _PRQ2_ROWS_SCALE_FORMATS
-        )
+        has_scale_k_tail = int(size_k) % scale_group_size != 0
         has_logical_tail = has_n_tile_tail or has_k_tile_tail or has_scale_k_tail
         # Native NVFP4 K128 tiles with a half last tile: the K-tail part of the
         # logical-tail staging (zero activations, weights and scales past K).
@@ -6053,7 +5971,7 @@ class W4A16GemmKernel:
                 slot_region + self._prq2_rows_word_offset(n0 + Int32(8), chunk, word)
             )
         scale_region = region
-        if cutlass.const_expr(self.prq2_rows_g16 > 0 and self.prq2_rows_two_scales):
+        if cutlass.const_expr(self.prq2_rows_two_scales):
             # K128 tile: K16 steps 0..3 read set 0, steps 4..7 set 1 (per K64 slice).
             scale_region = region + (kt >> Int32(2)) * Int32(self.tile_n * 5)
         offsets = Uint32(
@@ -9928,13 +9846,7 @@ class W4A16FusedMoeKernel:
                 # Gated PRQ2 A4 planes keep up-first ([up, gate]) FC1 rows (G128,
                 # and G32/G16: prq2_r32 / prq2_r16).
                 or (
-                    weight_layout == "prq2"
-                    and _split_prq2_scale_format(scale_format)[0]
-                    in (
-                        _PRQ2_ROWS_SCALE_FORMAT,
-                        _PRQ2_ROWS32_SCALE_FORMAT,
-                        _PRQ2_ROWS16_SCALE_FORMAT,
-                    )
+                    weight_layout == "prq2" and scale_format in _PRQ2_ROWS_SCALE_FORMATS
                 )
             )
             else 0
@@ -9959,7 +9871,7 @@ class W4A16FusedMoeKernel:
                 else "relu2"
             ),
             weight_layout=weight_layout,
-            scale_format=_split_prq2_scale_format(scale_format)[0],
+            scale_format=scale_format,
             w13_layout=w13_layout,
             trellis_bits=self.trellis_bits,
             trellis_codebook=self.trellis_codebook,
@@ -10003,7 +9915,7 @@ class W4A16FusedMoeKernel:
             ),
             element_dtype=element_dtype,
             weight_layout=weight_layout,
-            scale_format=_split_prq2_scale_format(scale_format)[1],
+            scale_format=scale_format,
             w13_layout=("packed" if weight_layout == "trellis_t256" else w13_layout),
             trellis_bits=self.trellis_bits,
             trellis_codebook=self.trellis_codebook,
@@ -12848,18 +12760,8 @@ def _normalize_scale_format(scale_format: str) -> str:
 
 def _scale_group_size(scale_format: str) -> int:
     scale_format = split_p1_rows_scale_format(_normalize_scale_format(scale_format))[1]
-    if scale_format.endswith("_w2g64"):
-        raise ValueError(f"split {scale_format} into its FC1 and FC2 formats first")
-    # P3 rows share the P2 row groups (the kernels read them as prq2_r*).
-    scale_format = scale_format.replace("prq3_r", "prq2_r")
-    if scale_format in (_PRQ2_ROWS_SCALE_FORMAT, _PRQ1_ROWS_SCALE_FORMAT):
-        return 128
-    if scale_format == _PRQ2_ROWS64_SCALE_FORMAT:
-        return 64
-    if scale_format in (_PRQ2_ROWS32_SCALE_FORMAT, "prq1_r32"):
-        return 32
-    if scale_format in (_PRQ2_ROWS16_SCALE_FORMAT, "prq1_r16"):
-        return 16
+    if scale_format.startswith(("prq1_r", "prq2_r", "prq3_r")):
+        return int(scale_format.rsplit("_r", 1)[1])
     if scale_format.startswith("prq2_g"):
         return int(scale_format.removeprefix("prq2_g"))
     if scale_format.startswith("prq"):
@@ -12881,22 +12783,17 @@ def _scale_fake_int32_elements(
     size_k: int,
     size_n: int,
     scale_format: str,
-    allow_k_tail: bool = False,
     allow_n_tail: bool = False,
 ) -> int:
     group_size = _scale_group_size(scale_format)
     if int(size_n) % 16 != 0:
         raise ValueError(f"W4A16 {scale_format} scales require size_n divisible by 16")
-    if int(size_k) % group_size != 0 and not allow_k_tail:
+    if int(size_k) % group_size != 0:
         raise ValueError(
             f"W4A16 {scale_format} scales require size_k divisible by {group_size}, "
             f"got {size_k}"
         )
-    groups_k = (
-        _covering_count(int(size_k), group_size)
-        if allow_k_tail
-        else int(size_k) // group_size
-    )
+    groups_k = int(size_k) // group_size
     scale_size_n = (
         _e8m0_logical_tail_scale_n(int(size_n)) if allow_n_tail else int(size_n)
     )
@@ -13333,9 +13230,6 @@ def compile_w4a16_gemm(
                 size_k=size_k,
                 size_n=size_n,
                 scale_format=scale_format,
-                # PRQ row planes: a partial last scale group (K % G != 0).
-                allow_k_tail=weight_layout == "prq2"
-                and scale_format in _PRQ2_ROWS_SCALE_FORMATS,
             ),
         ),
         assumed_align=16,
@@ -13486,25 +13380,18 @@ def compile_w4a16_fused_moe(
         small_m_occupancy = _w4a16_small_m_occupancy()
     scale_format = _normalize_scale_format(scale_format)
     prq1 = scale_format in P1_ROWS_SCALE_FORMATS
-    prq3 = scale_format in (
-        _PRQ3_ROWS_SCALE_FORMAT,
-        _PRQ3_ROWS_W2G64_SCALE_FORMAT,
-        *_PRQ3_ROWS_SMALL_GROUP_SCALE_FORMATS,
-    )
+    prq3 = scale_format in _PRQ3_ROWS_SCALE_FORMATS
     requested_scale_format = scale_format
     # The P1 seed codebook rides in the scale format (prq1_knuth64_r128, ...).
     p1_codebook, scale_format = split_p1_rows_scale_format(scale_format)
     if prq1:
         if weight_layout != "prq2":
             raise ValueError("prq1 scales require PRQ2-layout (row-plane) weights")
-        # P1 runs the prq2_r128[_w2g64] tile and stage choices with the GEMM prq1 flag.
         scale_format = scale_format.replace("prq1_", "prq2_")
     if prq3:
         if weight_layout != "prq2":
             raise ValueError("prq3 scales require PRQ2-layout (row-plane) weights")
-        # P3 runs the prq2_r128[_w2g64] tile and stage choices with the GEMM prq3 flag.
         scale_format = scale_format.replace("prq3_", "prq2_")
-    fc1_scale_format, fc2_scale_format = _split_prq2_scale_format(scale_format)
     intermediate_rotation = bool(intermediate_rotation)
     full_rotation = bool(full_rotation)
     intermediate_hadamard = bool(intermediate_hadamard)
@@ -13641,7 +13528,7 @@ def compile_w4a16_fused_moe(
             moe_block_size=moe_block_size,
             sms=sms,
             max_shared_mem=max_shared_mem,
-            scale_format=fc1_scale_format,
+            scale_format=scale_format,
             weight_layout=weight_layout,
             weight_bits=weight_bits,
             allow_logical_tail=allow_native_logical_tail,
@@ -13655,7 +13542,7 @@ def compile_w4a16_fused_moe(
             moe_block_size=moe_block_size,
             sms=sms,
             max_shared_mem=max_shared_mem,
-            scale_format=fc2_scale_format,
+            scale_format=scale_format,
             weight_layout=weight_layout,
             weight_bits=weight_bits,
             allow_logical_tail=allow_native_logical_tail,
@@ -13672,7 +13559,7 @@ def compile_w4a16_fused_moe(
                 sms=sms,
                 max_shared_mem=max_shared_mem,
                 required_cta_threads=common_cta_threads,
-                scale_format=fc1_scale_format,
+                scale_format=scale_format,
                 weight_layout=weight_layout,
                 weight_bits=weight_bits,
                 allow_logical_tail=allow_native_logical_tail,
@@ -13687,7 +13574,7 @@ def compile_w4a16_fused_moe(
                 sms=sms,
                 max_shared_mem=max_shared_mem,
                 required_cta_threads=common_cta_threads,
-                scale_format=fc2_scale_format,
+                scale_format=scale_format,
                 weight_layout=weight_layout,
                 weight_bits=weight_bits,
                 allow_logical_tail=allow_native_logical_tail,
@@ -13703,7 +13590,7 @@ def compile_w4a16_fused_moe(
         # Nemotron-H E432/I2304 M1 +4.4% -> +1.2% against IQ2; no shape slower at M <= 2).
         if (
             weight_layout == "prq2"
-            and scale_format in _PRQ2_ROWS_A16_TILE_FORMATS
+            and scale_format in _PRQ2_ROWS_SCALE_FORMATS
             and int(moe_block_size) == 8
             and int(size_m) <= _PRQ2_ROWS_NARROW_MAX_M
             and all(
@@ -13715,9 +13602,7 @@ def compile_w4a16_fused_moe(
                     tile_k=128,
                     cta_threads=128,
                     max_shared_mem=int(max_shared_mem) - 512,
-                    scale_format=(
-                        fc1_scale_format if k == hidden_size else fc2_scale_format
-                    ),
+                    scale_format=scale_format,
                     weight_layout=weight_layout,
                     weight_bits=weight_bits,
                     uses_m_block_8=True,
@@ -13769,7 +13654,7 @@ def compile_w4a16_fused_moe(
                 tile_k=wide_fc1_tile_k,
                 cta_threads=256,
                 max_shared_mem=int(max_shared_mem) - 512,
-                scale_format=fc1_scale_format,
+                scale_format=scale_format,
                 weight_layout=weight_layout,
                 weight_bits=weight_bits,
                 small_m_occupancy=small_m_occupancy,
@@ -13805,7 +13690,7 @@ def compile_w4a16_fused_moe(
                 tile_k=wide_fc2_tile_k,
                 cta_threads=256,
                 max_shared_mem=int(max_shared_mem) - 512,
-                scale_format=fc2_scale_format,
+                scale_format=scale_format,
                 weight_layout=weight_layout,
                 weight_bits=weight_bits,
                 small_m_occupancy=small_m_occupancy,
@@ -13856,7 +13741,7 @@ def compile_w4a16_fused_moe(
                 tile_k=ultra_fc2_tile_k,
                 cta_threads=256,
                 max_shared_mem=int(max_shared_mem) - 512,
-                scale_format=fc2_scale_format,
+                scale_format=scale_format,
                 weight_layout=weight_layout,
                 weight_bits=weight_bits,
                 allow_qualified_fc2_tile=True,
@@ -13896,7 +13781,7 @@ def compile_w4a16_fused_moe(
                     "B12X_PRQ2_A4_STAGES",
                     "4"
                     if int(size_m) == 1
-                    and scale_format in _PRQ2_ROWS_A16_TILE_FORMATS
+                    and scale_format in _PRQ2_ROWS_SCALE_FORMATS
                     and int(hidden_size) >= 2048
                     else "3",
                 )
@@ -13914,7 +13799,7 @@ def compile_w4a16_fused_moe(
     # which re-pins the selected tiles, compiles the same launch.
     elif (
         weight_layout == "prq2"
-        and scale_format in _PRQ2_ROWS_A16_TILE_FORMATS
+        and scale_format in _PRQ2_ROWS_SCALE_FORMATS
         and int(moe_block_size) > 8
         and pipeline_stages is None
     ):
@@ -13958,7 +13843,7 @@ def compile_w4a16_fused_moe(
     if (
         not prq2_a4
         and weight_layout == "prq2"
-        and scale_format in _PRQ2_ROWS_A16_TILE_FORMATS
+        and scale_format in _PRQ2_ROWS_SCALE_FORMATS
         and direct_topk_routes
         and int(size_m) == 1
         and pipeline_stages is None
@@ -13998,7 +13883,7 @@ def compile_w4a16_fused_moe(
                 tile_k=forced_tk,
                 cta_threads=fc1_cta_threads,
                 max_shared_mem=int(max_shared_mem) - 512,
-                scale_format=(fc2_scale_format if name == "fc2" else fc1_scale_format),
+                scale_format=scale_format,
                 weight_layout=weight_layout,
                 weight_bits=weight_bits,
                 allow_logical_tail=allow_native_logical_tail,

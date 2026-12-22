@@ -14,7 +14,6 @@
 # limitations under the License.
 import socket
 
-import pynvml
 import pytest
 import torch
 
@@ -25,9 +24,9 @@ from flashinfer.moe_ep.backends.split.comm.nvlink_two_sided.kernels import (
     comm_workspace_size_per_rank,
 )
 
-from .conftest import mnnvl_available
+from .conftest import init_nvml, mnnvl_available
 
-pynvml.nvmlInit()
+init_nvml()
 
 
 @pytest.mark.skipif(

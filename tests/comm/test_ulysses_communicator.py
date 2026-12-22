@@ -17,17 +17,24 @@ import os
 import queue as queue_mod
 import time
 import warnings
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from tests.comm.test_helpers.distributed import gpu_cases
+from tests.infra.test_helpers.parametrize import parametrize_product
 import torch
 import torch.distributed as dist
 
 from flashinfer.comm import UlyssesCommunicator, UlyssesWorkspace
 from flashinfer.comm.ulysses import missing_ulysses_pcie_dependencies
-from flashinfer.comm.ulysses_topology import UlyssesBackendError
+from flashinfer.comm.ulysses_topology import (
+    _PCIE_GID_INDICES_ENV,
+    PCIE_AUTO_RDMA_WORLD_SIZES,
+    UlyssesBackendError,
+    _probe_rocev2_ipv4_gid,
+)
 from tests.comm.test_helpers.ulysses import (
     forbid_ipc_and_jit,
     fresh_rendezvous_path,
@@ -2963,6 +2970,47 @@ def _run_multi_rank(body_name, world_size, arg, timeout=300, allow_skip=False):
     return results
 
 
+def _skip_without_rdma_nics(world_size):
+    """Skip before spawning ranks when no RDMA route can be planned.
+
+    An RDMA-carrying route needs a distinct mlx5 NIC with an IPv4 RoCE v2 GID
+    per rank. Explicit NIC/GID overrides are left to the in-rank planner.
+    """
+    if os.environ.get("FLASHINFER_ULYSSES_PCIE_NICS") or os.environ.get(
+        _PCIE_GID_INDICES_ENV
+    ):
+        return
+    usable = 0
+    for nic in Path("/sys/class/infiniband").glob("mlx5_*"):
+        try:
+            _probe_rocev2_ipv4_gid(nic.name)
+        except (RuntimeError, ValueError):
+            continue
+        usable += 1
+    if usable < world_size:
+        pytest.skip(
+            f"an RDMA route needs {world_size} mlx5 NICs with an IPv4 RoCE v2 GID; "
+            f"found {usable}"
+        )
+
+
+def _run_scenarios(body, rank, world_size, group, scenarios):
+    """Run several scenarios in one process group, naming the one that fails.
+
+    The topology skip class passes through unchanged so allow_skip still works.
+    """
+    for scenario in scenarios:
+        try:
+            body(rank, world_size, group, scenario)
+        except UlyssesBackendError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise AssertionError(
+                f"scenario {scenario!r}: {type(e).__name__}: {e}"
+            ) from e
+    return ("ok", tuple(scenarios))
+
+
 # ---- multi-rank tests ------------------------------------------------------------
 
 
@@ -2982,10 +3030,18 @@ def test_portable_nvlink_mixed_rank_alignment():
     _run_multi_rank("_mixed_alignment_body", 2, None, allow_skip=True)
 
 
+def _mixed_capacity_shapes_body(rank, world_size, group, shapes):
+    return _run_scenarios(_mixed_capacity_body, rank, world_size, group, shapes)
+
+
 @pytest.mark.gpu_resources(count=2)
-@pytest.mark.parametrize("shape", [(1, 11, 24, 16), (1, 19, 6, 7)])
-def test_portable_nvlink_mixed_rank_capacity(shape):
-    _run_multi_rank("_mixed_capacity_body", 2, shape, allow_skip=True)
+def test_portable_nvlink_mixed_rank_capacity():
+    _run_multi_rank(
+        "_mixed_capacity_shapes_body",
+        2,
+        ((1, 11, 24, 16), (1, 19, 6, 7)),
+        allow_skip=True,
+    )
 
 
 @pytest.mark.parametrize("world_size", gpu_cases([2, 3]))
@@ -3005,7 +3061,10 @@ def test_destination_passing_forced_nvlink():
     _run_multi_rank("_destination_passing_body", 2, "nvlink", allow_skip=True)
 
 
-@pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
+# fp16 and bf16 share the 2-byte Triton pack and the NCCL exchange.
+@parametrize_product(
+    {"dtype_name": ["float16", "bfloat16"]}, regular=[("bfloat16",)], ids="-".join
+)
 @pytest.mark.parametrize("world_size", gpu_cases([2, 4]))
 def test_head_chunk_forced_nccl(world_size, dtype_name):
     _run_multi_rank("_head_chunk_body", world_size, ("nccl", dtype_name))
@@ -3030,6 +3089,9 @@ def test_head_chunk_forced_nvlink():
     ),
 )
 def test_correctness_forced_pcie(world_size, dtype_name):
+    if world_size in PCIE_AUTO_RDMA_WORLD_SIZES:
+        # auto plans all-RDMA here and the body skips any other route.
+        _skip_without_rdma_nics(world_size)
     _run_multi_rank(
         "_pcie_correctness_body",
         world_size,
@@ -3247,6 +3309,8 @@ def _pcie_exchange_chunks_body(rank, world_size, group, route):
 @pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_correctness_forced_pcie_exchange_chunks(world_size, route):
     """A packed payload past the stride limit crosses both routes unchanged."""
+    if route == "rdma":
+        _skip_without_rdma_nics(world_size)
     _run_multi_rank(
         "_pcie_exchange_chunks_body",
         world_size,
@@ -3259,6 +3323,7 @@ def test_correctness_forced_pcie_exchange_chunks(world_size, route):
 @pytest.mark.parametrize("world_size", gpu_cases([2, 8]))
 def test_correctness_forced_pcie_input_landing(world_size):
     """Direct-written input is bit-identical to the staged path it replaces."""
+    _skip_without_rdma_nics(world_size)
     _run_multi_rank(
         "_pcie_input_landing_body",
         world_size,
@@ -3268,8 +3333,14 @@ def test_correctness_forced_pcie_input_landing(world_size):
     )
 
 
+# Both operands reach the same fail-stop path; the validators themselves are
+# covered by the single-rank tests.
 @pytest.mark.gpu_resources(count=2)
-@pytest.mark.parametrize("bad_kind", ["noncontiguous", "indivisible_heads"])
+@parametrize_product(
+    {"bad_kind": ["noncontiguous", "indivisible_heads"]},
+    regular=[("noncontiguous",)],
+    ids="-".join,
+)
 def test_pcie_p2p_validation_fail_stop_two_ranks(bad_kind):
     """The shared validators reject bad operands on the pcie path too, and the
     rejection lands as the all-P2P fail-stop contract (BROKEN, close refused),
@@ -3333,6 +3404,7 @@ def _pcie_native_validation_breaks_group_body(rank, world_size, group, _arg):
 
 @pytest.mark.gpu_resources(count=2)
 def test_pcie_native_validation_failure_breaks_group_rdma():
+    _skip_without_rdma_nics(2)
     _run_multi_rank(
         "_pcie_native_validation_breaks_group_body", 2, None, allow_skip=True
     )
@@ -3423,6 +3495,7 @@ def test_correctness_forced_pcie_dtypes(world_size, dtype_name):
 @pytest.mark.parametrize("world_size", gpu_cases([2, 4, 8]))
 def test_correctness_forced_pcie_rdma(world_size):
     """All-RDMA route forced by FLASHINFER_ULYSSES_PCIE_ROUTE=rdma."""
+    _skip_without_rdma_nics(world_size)
     _run_multi_rank(
         "_pcie_correctness_body",
         world_size,
@@ -3458,6 +3531,7 @@ def test_correctness_forced_pcie_ws8_all_p2p():
 
 @pytest.mark.gpu_resources(count=8)
 def test_correctness_forced_pcie_ws8_hybrid():
+    _skip_without_rdma_nics(8)
     _run_multi_rank(
         "_pcie_correctness_body",
         8,
@@ -3518,11 +3592,24 @@ def test_topology_fallback_supported_ws_never_touches_ipc_jit(kind):
     _run_multi_rank("_topology_fallback_body", 2, kind)
 
 
+# Every stage fails once in the regular lane; the joint raise (nvlink) and the
+# joint fallback (auto) follow the same staged cleanup whatever the stage.
 @pytest.mark.gpu_resources(count=2)
-@pytest.mark.parametrize(
-    "fault", ["malloc", "get_handle", "open", "init", "jit", "sync_after_init"]
+@parametrize_product(
+    {
+        "fault": ["malloc", "get_handle", "open", "init", "jit", "sync_after_init"],
+        "requested": ["nvlink", "auto"],
+    },
+    regular=[
+        ("malloc", "auto"),
+        ("get_handle", "nvlink"),
+        ("open", "auto"),
+        ("init", "nvlink"),
+        ("jit", "nvlink"),
+        ("sync_after_init", "auto"),
+    ],
+    ids="-".join,
 )
-@pytest.mark.parametrize("requested", ["nvlink", "auto"])
 def test_init_fault_one_rank(fault, requested):
     # a single rank failing at any init stage: all ranks exit the constructor
     # together (joint raise for forced, joint NCCL fallback for auto) with
@@ -3530,19 +3617,32 @@ def test_init_fault_one_rank(fault, requested):
     _run_multi_rank("_init_fault_body", 2, (fault, requested))
 
 
+# All stages share one retry envelope. The regular lane drops the second heal
+# case (oneshot_close; dispose_fault and helper_transient heal) and the second
+# whole-step exhaust case (helper_persistent; three per-pointer stages exhaust).
 @pytest.mark.gpu_resources(count=2)
-@pytest.mark.parametrize(
-    "scenario",
-    [
-        "oneshot_close",
-        "persistent_close",
-        "persistent_free",
-        "sync_fault",
-        "dispose_fault",
-        "dispose_guard_exit",
-        "helper_transient",
-        "helper_persistent",
+@parametrize_product(
+    {
+        "scenario": [
+            "oneshot_close",
+            "persistent_close",
+            "persistent_free",
+            "sync_fault",
+            "dispose_fault",
+            "dispose_guard_exit",
+            "helper_transient",
+            "helper_persistent",
+        ]
+    },
+    regular=[
+        ("persistent_close",),
+        ("persistent_free",),
+        ("sync_fault",),
+        ("dispose_fault",),
+        ("dispose_guard_exit",),
+        ("helper_transient",),
     ],
+    ids="-".join,
 )
 def test_close_fault_scenarios(scenario):
     # oneshot faults heal inside the drain retry; persistent free / sync
@@ -3552,10 +3652,16 @@ def test_close_fault_scenarios(scenario):
     _run_multi_rank("_close_fault_body", 2, scenario, allow_skip=True)
 
 
+# A persistent cleanup fault fails jointly for both requests; auto is the one
+# that must not fall back.
 @pytest.mark.gpu_resources(count=2)
-@pytest.mark.parametrize("requested", ["nvlink", "auto"])
-@pytest.mark.parametrize(
-    "cleanup_fault", ["oneshot_close_rank1", "persistent_free_rank1"]
+@parametrize_product(
+    {
+        "cleanup_fault": ["oneshot_close_rank1", "persistent_free_rank1"],
+        "requested": ["nvlink", "auto"],
+    },
+    regular=[("oneshot_close_rank1", "nvlink"), ("persistent_free_rank1", "auto")],
+    ids="-".join,
 )
 def test_init_cleanup_fault(cleanup_fault, requested):
     # main init failure + cleanup fault: transient cleanup faults drain to
@@ -3565,13 +3671,19 @@ def test_init_cleanup_fault(cleanup_fault, requested):
     _run_multi_rank("_init_cleanup_fault_body", 2, (cleanup_fault, requested))
 
 
+def _lifecycle_nvlink_scenarios_body(rank, world_size, group, scenarios):
+    return _run_scenarios(_lifecycle_nvlink_body, rank, world_size, group, scenarios)
+
+
 @pytest.mark.gpu_resources(count=2)
-@pytest.mark.parametrize(
-    "scenario",
-    ["ctx_exit", "ctx_body_raises", "repeat", "double_close", "raw_shape_reject"],
-)
-def test_lifecycle_nvlink_two_ranks(scenario):
-    _run_multi_rank("_lifecycle_nvlink_body", 2, scenario, allow_skip=True)
+def test_lifecycle_nvlink_two_ranks():
+    # Every scenario closes its communicator, so they share one process group.
+    _run_multi_rank(
+        "_lifecycle_nvlink_scenarios_body",
+        2,
+        ("ctx_exit", "ctx_body_raises", "repeat", "double_close", "raw_shape_reject"),
+        allow_skip=True,
+    )
 
 
 def _gloo_group_body(rank, world_size, group, backend):
@@ -3598,18 +3710,27 @@ def _gloo_group_body(rank, world_size, group, backend):
         return ("ok", backend)
 
 
+# One capability check serves both backends; nvlink also proves it precedes IPC.
 @pytest.mark.gpu_resources(count=2)
-@pytest.mark.parametrize("backend", ["nvlink", "nccl"])
+@parametrize_product(
+    {"backend": ["nvlink", "nccl"]}, regular=[("nvlink",)], ids="-".join
+)
 def test_gloo_group_rejected_before_ipc(backend):
     _run_multi_rank("_gloo_group_body", 2, backend)
 
 
+def _config_fault_kinds_body(rank, world_size, group, kinds):
+    return _run_scenarios(_config_fault_body, rank, world_size, group, kinds)
+
+
 @pytest.mark.gpu_resources(count=2)
-@pytest.mark.parametrize(
-    "kind", ["invalid_one_rank", "inconsistent", "kernel_mismatch"]
-)
-def test_config_fault_collective_safe(kind):
-    _run_multi_rank("_config_fault_body", 2, kind)
+def test_config_fault_collective_safe():
+    # Each rejection precedes any resource, so the kinds share one process group.
+    _run_multi_rank(
+        "_config_fault_kinds_body",
+        2,
+        ("invalid_one_rank", "inconsistent", "kernel_mismatch"),
+    )
 
 
 @pytest.mark.gpu_resources(count=2)

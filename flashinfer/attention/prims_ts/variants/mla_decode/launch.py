@@ -27,6 +27,7 @@ from ...common.attention_args import validate_positive_int
 from ...common.hardware import get_max_active_clusters
 from ...common.scales import GlobalScale, fake_scale, normalize_scale
 from ...common.tensors import attention_dtype_key, validate_16byte_alignment
+from ...common.tuning import canonicalize_softmax_rescale_threshold_log2
 from ...common.workspace import (
     WorkspaceSection,
     align_up,
@@ -40,6 +41,8 @@ from typing import Any, Optional, cast
 
 
 COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 2"
+# The row-persistent kernel is built for sm_107a (see is_sm107a_compile_target).
+ROW_PERSISTENT_COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3 --gpu-arch sm_107a"
 MLA_LATENT_DIM = 512
 MLA_ROPE_DIM = 64
 MLA_QUERY_DIM = MLA_LATENT_DIM + MLA_ROPE_DIM
@@ -115,6 +118,17 @@ class MLAWorkspaceLayout:
 class MLAWorkspaceViews:
     kernel_workspace: Optional[torch.Tensor]
     lse: Optional[torch.Tensor]
+
+
+@dataclass(frozen=True)
+class RowPersistentCompileSpec:
+    """Compile identity of the row-persistent sparse kernel: the index capacity, the
+    softmax headroom and PDL; rows, pool rows, the index stride and scales are runtime."""
+
+    device_index: int
+    max_topk: int
+    softmax_rescale_threshold_log2: float
+    enable_pdl: bool
 
 
 def bind_mla_workspace(
@@ -339,6 +353,17 @@ def compile_mla_decode(compile_spec: MLADecodeCompileSpec):
         )
 
 
+def compile_mla_row_persistent(compile_spec: RowPersistentCompileSpec):
+    from .kernel.row_persistent.kernel import compile_row_persistent
+
+    return compile_row_persistent(
+        compile_spec.max_topk,
+        compile_spec.softmax_rescale_threshold_log2,
+        compile_spec.enable_pdl,
+        ROW_PERSISTENT_COMPILE_OPTIONS,
+    )
+
+
 def derive_max_seq_len_q(
     qo_indptr: torch.Tensor,
     *,
@@ -399,6 +424,11 @@ def mla_decode_compile_fn(compile_spec: MLADecodeCompileSpec):
     return functools.partial(compile_mla_decode, compile_spec)
 
 
+def mla_row_persistent_compile_fn(compile_spec: RowPersistentCompileSpec):
+    """compile_fn of ``compile_spec`` for the GPU-less precompile workers."""
+    return functools.partial(compile_mla_row_persistent, compile_spec)
+
+
 @functools.cache
 def get_compiled_mla_decode(compile_spec: MLADecodeCompileSpec):
     """Compile and cache one batch-dynamic TS MLA topology."""
@@ -409,6 +439,19 @@ def get_compiled_mla_decode(compile_spec: MLADecodeCompileSpec):
             compile_spec,
             COMPILE_OPTIONS,
             functools.partial(compile_mla_decode, compile_spec),
+        )
+
+
+@functools.cache
+def get_compiled_mla_row_persistent(compile_spec: RowPersistentCompileSpec):
+    """Compile and cache one row-persistent sparse kernel."""
+    with torch.cuda.device(compile_spec.device_index):
+        return build_and_load_attention_kernel(
+            "mla_decode",
+            "row_persistent",
+            compile_spec,
+            ROW_PERSISTENT_COMPILE_OPTIONS,
+            functools.partial(compile_mla_row_persistent, compile_spec),
         )
 
 
@@ -522,6 +565,33 @@ def launch_mla_decode(
     return runtime.out
 
 
+def launch_mla_row_persistent(
+    compiled,
+    query,
+    pool,
+    indices,
+    lengths,
+    out,
+    *,
+    softmax_scale: float,
+    output_scale: float,
+    rows: int,
+):
+    """Enqueue the row-persistent kernel on ``rows`` query rows (one CTA per row).
+
+    ``pool`` is the normalized ``[rows, 1, 576]`` storage-row view.
+    """
+    compiled(
+        query.view(rows, query.shape[-2], query.shape[-1]),
+        pool.view(pool.shape[0], pool.shape[-1]),
+        indices,
+        lengths,
+        out.view(rows, out.shape[-2], out.shape[-1]),
+        softmax_scale,
+        output_scale,
+    )
+
+
 def make_mla_decode_compile_spec(
     launch_spec: MLADecodeLaunchSpec,
     *,
@@ -603,6 +673,15 @@ def make_mla_workspace_layout(
         kernel_workspace=kernel_workspace,
         lse=lse,
         total_bytes=align_up(byte_end),
+    )
+
+
+def make_row_persistent_compile_spec(
+    device, profile, enable_pdl: bool
+) -> RowPersistentCompileSpec:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return RowPersistentCompileSpec(
+        index, profile.max_topk, profile.softmax_rescale_threshold_log2, enable_pdl
     )
 
 
@@ -821,7 +900,7 @@ def resolve_max_seq_len_q_alias(
 
 # CPU policies are small and tensor-free. Cache them across layers and decode
 # steps; native compilation remains cached independently by its static signature.
-@functools.cache
+@functools.lru_cache(maxsize=None, typed=True)
 def resolve_mla_decode_launch_spec(
     device_index: int,
     batch_size: int,
@@ -873,6 +952,10 @@ def resolve_mla_decode_launch_spec(
     )
     validate_mla_dims(kv_lora_rank, qk_rope_head_dim)
     qkv_dtype_name = kernel_dtype_name(q_dtype_key)
+    softmax_rescale_threshold_log2 = canonicalize_softmax_rescale_threshold_log2(
+        softmax_rescale_threshold_log2,
+        p_dtype=qkv_dtype_name,
+    )
     output_dtype_name = kernel_dtype_name(out_dtype_key)
 
     with torch.cuda.device(device_index):
@@ -1600,13 +1683,12 @@ def validate_softmax_rescale_threshold_log2(
     Values outside ``[0, bound]`` (E4M3: 8, BF16: 32) raise instead of being
     clamped, as trtllm-gen's ``checkSkipCorrThreshold`` does.
     """
+    from ...common.tuning import canonicalize_softmax_rescale_threshold_log2
 
-    from .kernel.device.math import canonicalize_softmax_rescale_threshold_log2
-
-    if threshold == 0.0 and type(threshold) in (int, float):
+    if threshold is None or (type(threshold) in (int, float) and threshold == 0.0):
         # Zero selects the default kernel for every dtype, including ones
         # without a threshold bound.
         return 0.0
     return canonicalize_softmax_rescale_threshold_log2(
-        threshold, qkv_dtype=kernel_dtype_name(attention_dtype_key(q_dtype))
+        threshold, p_dtype=kernel_dtype_name(attention_dtype_key(q_dtype))
     )

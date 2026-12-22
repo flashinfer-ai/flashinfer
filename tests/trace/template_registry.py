@@ -82,6 +82,7 @@ _TRACE_REGISTRATION_MODULES = (
     "flashinfer.fused_moe.w4a16_mxfp4_moe",
     "flashinfer.gdn2_prefill",
     "flashinfer.gdp_prefill",
+    "flashinfer.gdp_conv_replay_decode",
     "flashinfer.gdn_decode",
     "flashinfer.gdn_kernels.experimental.gdn_fused_decode",
     "flashinfer.gdn_paged",

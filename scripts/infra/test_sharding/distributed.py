@@ -15,6 +15,15 @@ from .io import atomic_write_json
 from .junit import element_properties, test_suites, testcase_outcome, validate_batch_xml
 
 
+def has_fixed_rendezvous(*, uses_torchrun: bool) -> bool:
+    """Whether independent packed groups must share a caller-owned endpoint."""
+    prefix = os.environ.get("TORCHRUN_PREFIX")
+    return bool(
+        os.environ.get("MASTER_PORT")
+        or (uses_torchrun and prefix and "--standalone" not in shlex.split(prefix))
+    )
+
+
 def rank_path(directory: Path, rank: int, kind: str) -> Path:
     return directory / f"rank-{rank}.{kind}"
 

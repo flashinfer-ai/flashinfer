@@ -377,7 +377,9 @@ jobs:
           fi
           TEST_RUNNER_ARGS=()
           if [ "${MATRIX_KIND}" = "h100" ]; then
-            TEST_RUNNER_ARGS+=(--workers-per-gpu 2)
+            # The multi-GPU tail runs 2-GPU groups side by side on the 4-GPU
+            # allocation instead of one group at a time.
+            TEST_RUNNER_ARGS+=(--workers-per-gpu 2 --pack-gpu-groups)
             if [ -n "${GPU_MODE}" ]; then
               TEST_RUNNER_ARGS+=(--gpu-mode "${GPU_MODE}")
             fi

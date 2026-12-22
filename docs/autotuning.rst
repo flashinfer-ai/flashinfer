@@ -15,7 +15,7 @@ tactics (e.g. tile sizes, pipeline stages).  The best choice depends on the
 hardware, data types, and input shapes of your workload.
 
 Without autotuning, FlashInfer picks a default (fallback) tactic.  With
-autotuning enabled, the autotuner profiles every candidate for a given shape and
+autotuning enabled, the default search profiles every candidate for a given shape and
 automatically selects the fastest one.
 
 Enabling Autotuning
@@ -54,6 +54,53 @@ only uses previously cached or loaded configs. This is equivalent to ``flashinfe
     with flashinfer.autotune(False):
         # No profiling -- uses default/fallback tactic if nothing is cached.
         model(inputs)
+
+Factorized MoE search
+^^^^^^^^^^^^^^^^^^^^^
+
+Ordinary TRT-LLM MoE calls use a factorized search by default. To profile
+every legal pair of GEMM configurations instead, set
+``FLASHINFER_MOE_SEARCH_STRATEGY=exhaustive`` or pass the strategy explicitly:
+
+.. code-block:: python
+
+    with flashinfer.autotune(moe_search_strategy="exhaustive"):
+        model(inputs)
+
+For each tile size, this strategy uses the runner's native factorization to
+alternate between the first and second GEMM configurations for up to two
+sweeps. It profiles each visited tactic once, using the same warmups, CUDA
+graphs and timing policy as exhaustive search. This can reduce preparation
+time, but it can miss a faster pair of configurations. Check the selected
+kernel's latency on your workload before deploying it.
+
+The default is ``"factorized"``, or the value of
+``FLASHINFER_MOE_SEARCH_STRATEGY``. A nested context inherits its enclosing
+strategy unless you supply one explicitly. The strategy only affects cache
+misses; changing it does not invalidate a previously selected tactic.
+Use a fresh cache when you want an exhaustive comparison, including when a
+factorized winner was saved through ``autotune(cache=...)``.
+
+The strategy applies to ``autotune()`` and ``autotune_v2``. ``autotune_v2``
+also races the default tactic: it profiles that tactic on its own, then runs
+the factorized search over the runner's legal tactics. Debug logs report
+shortened searches and fallback.
+
+Runners without complete factorization metadata use exhaustive search. A
+filtered tactic list (for example a blocklist) is searched factorized when
+every remaining tile keeps its anchor tactic, and exhaustively otherwise. If a
+candidate fails during factorized search, the ordinary fallback reuses
+measurements already taken.
+The existing out-of-memory handling still applies.
+
+With a distributed tuning group, every participant must use the same strategy
+and enter the same tuning calls with compatible cache state. Before factorized
+profiling, ranks compare the ordered legal tactics and factorization metadata.
+A metadata rejection selects exhaustive search on all ranks. Inconsistent legal
+tactics fail before profiling. This agreement does not recover an absent rank
+or make mismatched cache hits safe.
+Factorized search adds one metadata all-gather per uncached MoE
+runner/profile. Runners without factorization metadata skip it.
 
 Autotuning in the Benchmark Harness
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -139,6 +186,31 @@ with the same cache path:
     with flashinfer.autotune(False, cache="my_configs.json"):
         # Configs are loaded on entry.  No profiling occurs.
         model(inputs)
+
+Persisting Caches Across Restarts
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A fresh machine or container starts with empty caches, so the first launch
+pays for autotuning and for compiling or downloading kernels. On large MoE
+models that cold start can take many minutes, while a restart that finds the
+caches takes a small fraction of it. When autotuning starts with no tuned
+configs, FlashInfer logs one ``INFO`` line naming the location it looked in.
+
+To keep warm restarts, persist these locations (for example on a mounted
+volume, or baked into the container image):
+
+* The autotune cache: the ``cache`` file passed to ``flashinfer.autotune``,
+  or the :func:`flashinfer.autotune_v2` store root (``FLASHINFER_CACHE_DIR/autotune``
+  unless ``cache_root`` or ``FLASHINFER_AUTOTUNE_CACHE_DIR`` moves it). A
+  serving engine may choose this path itself; its documentation names it.
+* The FlashInfer cache directory, ``<base>/.cache/flashinfer`` where
+  ``<base>`` is ``FLASHINFER_WORKSPACE_BASE`` or ``$HOME``. It holds JIT
+  builds, downloaded cubins, and compiled CuTe DSL kernels.
+* Caches the serving engine and its other libraries keep (for example their
+  own JIT kernel and DeepGEMM caches). See the engine's documentation.
+
+Tuned configs and compiled kernels depend on the GPU, driver, and library
+versions; reuse them only on matching environments.
 
 Custom Buckets and Round-Up
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -423,6 +495,14 @@ tactic (default 10; some operations set their own through
 ``TuningConfig.profiling_repeat``). A larger budget makes each measurement less
 noisy but does not make near-ties reproducible. It is not part of the cache
 identity either, so set it before tuning into a fresh file.
+
+TensorRT-LLM-gen MoE operations spend most of their tuning time running the
+kernels being measured. They therefore use one untimed warmup per tactic
+(``TuningConfig.profile_warmup``) instead of three, and stop sampling early
+(``TuningConfig.early_stop_ratio``): after three samples, a tactic whose median
+is more than 1.1 times the fastest time measured so far for the same shape
+reports that median and skips its remaining samples. Tactics within that
+margin always receive the full sample budget.
 
 To keep compilation out of tuning, run the workload once with autotuning off
 before entering ``autotune(True)``, so that each operation's modules are compiled

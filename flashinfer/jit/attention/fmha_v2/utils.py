@@ -192,30 +192,6 @@ kernel_spec.__new__.__defaults__ = (
     False,
 )  # use MTP or not
 
-generate_cu_trtllm = os.environ.get("GENERATE_CU_TRTLLM", "False").lower() == "true"
-
-ns_open = (
-    r"""
-namespace tensorrt_llm
-{
-namespace kernels
-{
-// clang-format off
-"""
-    if generate_cu_trtllm
-    else ""
-)
-
-ns_close = (
-    r"""
-// clang-format on
-} // namespace kernels
-} // namespace tensorrt_llm
-"""
-    if generate_cu_trtllm
-    else ""
-)
-
 MAX_STGS_PER_LOOP = 4
 
 

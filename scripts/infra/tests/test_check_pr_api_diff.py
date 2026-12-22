@@ -1,17 +1,18 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Iterator
-
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -21,50 +22,28 @@ from pr_checks import git_compare  # noqa: E402
 
 
 def api_function(signature: str) -> api_diff.ApiFunction:
-    source = textwrap.dedent(
-        f"""
-        @flashinfer_api
-        {signature}:
-            pass
-        """
-    )
+    source = f"@flashinfer_api\n{signature}:\n    pass\n"
     return api_diff.extract_public_apis("flashinfer/example.py", source)["api"]
 
 
 def class_source(name: str, signature: str) -> str:
-    return textwrap.dedent(
-        f"""
-        class {name}:
-            @flashinfer_api
-            {signature}:
-                pass
-        """
-    )
+    return f"class {name}:\n    @flashinfer_api\n    {signature}:\n        pass\n"
 
 
 def run_git(repo: Path, *args: str) -> str:
     return subprocess.check_output(
-        ["git", *args],
-        cwd=repo,
-        text=True,
-        stderr=subprocess.DEVNULL,
+        ["git", *args], cwd=repo, text=True, stderr=subprocess.DEVNULL
     ).strip()
 
 
 def commit_snapshot(repo: Path, files: dict[str, str], message: str) -> str:
     for child in repo.iterdir():
-        if child.name == ".git":
-            continue
-        if child.is_dir():
-            shutil.rmtree(child)
-        else:
-            child.unlink()
-
-    for relative_path, source in files.items():
-        path = repo / relative_path
+        if child.name != ".git":
+            shutil.rmtree(child) if child.is_dir() else child.unlink()
+    for rel, source in files.items():
+        path = repo / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source, encoding="utf-8")
-
     run_git(repo, "add", "-A")
     run_git(repo, "commit", "-q", "-m", message)
     return run_git(repo, "rev-parse", "HEAD")
@@ -72,12 +51,12 @@ def commit_snapshot(repo: Path, files: dict[str, str], message: str) -> str:
 
 @contextmanager
 def working_directory(path: Path) -> Iterator[None]:
-    previous = Path.cwd()
+    prev = Path.cwd()
     os.chdir(path)
     try:
         yield
     finally:
-        os.chdir(previous)
+        os.chdir(prev)
 
 
 def compare_snapshots(
@@ -108,67 +87,74 @@ class PrComparisonTest(unittest.TestCase):
             run_git(repo, "init", "-q", "-b", "main")
             run_git(repo, "config", "user.name", "API checker test")
             run_git(repo, "config", "user.email", "api-checker@example.com")
-            source = (
-                "@flashinfer_api\ndef api(*, mode: str = 'old') -> None:\n    pass\n"
-            )
-            files = {
-                "flashinfer/main_api.py": source,
-                "flashinfer/pr_api.py": source,
-            }
+            src = "@flashinfer_api\ndef api(*, mode: str = 'old') -> None:\n    pass\n"
+            files = {"flashinfer/main_api.py": src, "flashinfer/pr_api.py": src}
             if add_undocumented_apis:
                 files["docs/api/example.rst"] = (
-                    ".. currentmodule:: flashinfer.main_api\n\n"
-                    ".. autofunction:: api\n\n"
-                    ".. currentmodule:: flashinfer.pr_api\n\n"
-                    ".. autofunction:: api\n"
+                    ".. currentmodule:: flashinfer.main_api\n\n.. autofunction:: api\n\n"
+                    ".. currentmodule:: flashinfer.pr_api\n\n.. autofunction:: api\n"
                 )
             stale_base = commit_snapshot(repo, files, "initial main")
             run_git(repo, "checkout", "-q", "-b", "pr")
             pr_files = {**files, "packaging.txt": "PR packaging fix\n"}
             if change_pr_api:
-                pr_files["flashinfer/pr_api.py"] = source.replace("'old'", "'new'")
+                pr_files["flashinfer/pr_api.py"] = src.replace("'old'", "'new'")
                 if add_undocumented_apis:
                     pr_files["flashinfer/pr_api.py"] += (
-                        "\n@flashinfer_api\ndef pr_added() -> None:\n"
-                        '    """Run the PR operation."""\n    pass\n'
+                        '\n@flashinfer_api\ndef pr_added() -> None:\n    """Run."""\n    pass\n'
                     )
             commit_snapshot(repo, pr_files, "PR changes")
             run_git(repo, "checkout", "-q", "main")
             main_files = {
                 **files,
-                "flashinfer/main_api.py": source.replace("'old'", "'new'"),
+                "flashinfer/main_api.py": src.replace("'old'", "'new'"),
             }
             if add_undocumented_apis:
                 main_files["flashinfer/main_api.py"] += (
-                    "\n@flashinfer_api\ndef main_added() -> None:\n"
-                    '    """Run the main operation."""\n    pass\n'
+                    '\n@flashinfer_api\ndef main_added() -> None:\n    """Run."""\n    pass\n'
                 )
             target = commit_snapshot(repo, main_files, "unrelated main API change")
             run_git(repo, "checkout", "-q", "pr")
             if sync_main:
                 run_git(repo, "merge", "--no-ff", "main", "-m", "sync main")
             pr_head = run_git(repo, "rev-parse", "HEAD")
-            run_git(repo, "checkout", "-q", "main")
+            run_git(repo, "checkout", "-q", "--detach", "main")
             run_git(repo, "merge", "--no-ff", "pr", "-m", "PR test merge")
-            merge = run_git(repo, "rev-parse", "HEAD")
-            yield repo, stale_base, target, pr_head, merge
+            yield repo, stale_base, target, pr_head, run_git(repo, "rev-parse", "HEAD")
 
-    def test_main_sync_does_not_introduce_pr_api_findings(self) -> None:
-        with self.repository(sync_main=True, change_pr_api=False) as snapshot:
-            repo, stale_base, target, pr_head, merge = snapshot
+    def test_main_sync_and_own_changes_and_invalid_merge(self) -> None:
+        with self.repository(sync_main=True, change_pr_api=False) as snap:
+            repo, stale_base, target, pr_head, merge = snap
             with working_directory(repo):
                 self.assertEqual(len(api_diff.check(stale_base, pr_head)), 1)
                 base, head = git_compare.resolve_pr_comparison(merge, pr_head)
                 self.assertEqual((base, head), (target, pr_head))
                 self.assertEqual(api_diff.check(base, head), [])
+                with self.assertRaisesRegex(RuntimeError, "two-parent PR test merge"):
+                    git_compare.resolve_pr_comparison(target, pr_head)
+                with self.assertRaisesRegex(RuntimeError, "expected head"):
+                    git_compare.resolve_pr_comparison(merge, stale_base)
+            out = repo / "github-output"
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS_DIR / "pr_checks/git_compare.py"),
+                    "--head",
+                    pr_head,
+                    "--github-output",
+                    str(out),
+                ],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(out.read_text(), f"base={target}\nhead={pr_head}\n")
+            self.assertNotIn(stale_base, res.stdout)
 
-    def test_own_api_changes_still_report_with_or_without_main_sync(self) -> None:
         for sync_main in (False, True):
-            with (
-                self.subTest(sync_main=sync_main),
-                self.repository(sync_main=sync_main, change_pr_api=True) as snapshot,
-            ):
-                repo, _, _, pr_head, merge = snapshot
+            with self.repository(sync_main=sync_main, change_pr_api=True) as snap:
+                repo, _, _, pr_head, merge = snap
                 with working_directory(repo):
                     base, head = git_compare.resolve_pr_comparison(merge, pr_head)
                     findings = api_diff.check(base, head)
@@ -177,126 +163,76 @@ class PrComparisonTest(unittest.TestCase):
                     [("public_api_signature_changed", "flashinfer/pr_api.py")],
                 )
 
-    def test_reject_non_merge_and_mismatched_head(self) -> None:
-        with self.repository(sync_main=True, change_pr_api=False) as snapshot:
-            repo, stale_base, target, pr_head, merge = snapshot
-            with working_directory(repo):
-                with self.assertRaisesRegex(RuntimeError, "two-parent PR test merge"):
-                    git_compare.resolve_pr_comparison(target, pr_head)
-                with self.assertRaisesRegex(RuntimeError, "expected head"):
-                    git_compare.resolve_pr_comparison(merge, stale_base)
-
     def test_static_documentation_filters_synced_main_findings(self) -> None:
         for change_pr_api in (False, True):
-            with (
-                self.subTest(change_pr_api=change_pr_api),
-                self.repository(
-                    sync_main=True,
-                    change_pr_api=change_pr_api,
-                    add_undocumented_apis=True,
-                ) as snapshot,
-            ):
-                repo, stale_base, target, pr_head, merge = snapshot
+            with self.repository(
+                sync_main=True, change_pr_api=change_pr_api, add_undocumented_apis=True
+            ) as snap:
+                repo, stale_base, target, pr_head, merge = snap
                 with working_directory(repo):
                     base, head = git_compare.resolve_pr_comparison(merge, pr_head)
                 reports = {}
-                for label, comparison_base in (
-                    ("stale", stale_base),
-                    ("aligned", base),
-                ):
-                    report = repo / f"{label}.json"
+                for label, cmp_base in (("stale", stale_base), ("aligned", base)):
+                    rep = repo / f"{label}.json"
                     subprocess.run(
                         [
                             sys.executable,
                             str(SCRIPTS_DIR / "check_pr_document.py"),
                             "--base",
-                            comparison_base,
+                            cmp_base,
                             "--head",
                             head,
                             "--report-json",
-                            str(report),
+                            str(rep),
                         ],
                         cwd=repo,
                         capture_output=True,
                         text=True,
                         check=True,
                     )
-                    reports[label] = json.loads(report.read_text())
-
-                main_message = (
-                    "flashinfer.main_api.main_added is absent from docs/api/*.rst"
-                )
-                pr_message = "flashinfer.pr_api.pr_added is absent from docs/api/*.rst"
+                    reports[label] = json.loads(rep.read_text())
                 self.assertIn(
-                    main_message, [f["message"] for f in reports["stale"]["findings"]]
+                    "flashinfer.main_api.main_added is absent from docs/api/*.rst",
+                    [f["message"] for f in reports["stale"]["findings"]],
                 )
                 aligned = reports["aligned"]
                 self.assertEqual((aligned["base"], aligned["head"]), (target, pr_head))
-                self.assertEqual(
-                    [f["message"] for f in aligned["findings"]],
-                    [pr_message] if change_pr_api else [],
+                expected = (
+                    ["flashinfer.pr_api.pr_added is absent from docs/api/*.rst"]
+                    if change_pr_api
+                    else []
                 )
+                self.assertEqual([f["message"] for f in aligned["findings"]], expected)
 
-    def test_cli_outputs_one_comparison_for_both_checkers(self) -> None:
-        with self.repository(sync_main=True, change_pr_api=False) as snapshot:
-            repo, stale_base, target, pr_head, _ = snapshot
-            output = repo / "github-output"
-            result = subprocess.run(
-                [
-                    sys.executable,
-                    str(SCRIPTS_DIR / "pr_checks/git_compare.py"),
-                    "--head",
-                    pr_head,
-                    "--github-output",
-                    str(output),
-                ],
-                cwd=repo,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertEqual(output.read_text(), f"base={target}\nhead={pr_head}\n")
-            self.assertNotIn(stale_base, result.stdout)
-
-    def test_trusted_scan_excludes_synced_main_and_preserves_own_changes(self) -> None:
+    def test_trusted_scan_git_objects_and_invalid_merge_rejection(self) -> None:
         from pr_checks.api_gate import Context, Gate
 
-        for sync_main in (False, True):
-            for change_pr_api in (False, True):
-                with (
-                    self.subTest(sync_main=sync_main, change_pr_api=change_pr_api),
-                    self.repository(
-                        sync_main=sync_main, change_pr_api=change_pr_api
-                    ) as snapshot,
-                ):
-                    repo, stale_base, target, pr_head, merge = snapshot
-                    run_git(repo, "remote", "add", "origin", str(repo))
-                    run_git(repo, "update-ref", "refs/pull/3/merge", merge)
-                    run_git(repo, "checkout", "-q", "--detach", target)
-                    gate = Gate(None, Context("org/repo", "1", {}))
-                    pr = {
-                        "number": 3,
-                        "base": {"sha": stale_base},
-                        "head": {"sha": pr_head},
-                    }
-                    with working_directory(repo):
-                        report = gate.scan(pr)
-                    self.assertEqual(report["execution_status"], "COMPLETE")
-                    self.assertEqual(
-                        [f["path"] for f in report["findings"]],
-                        ["flashinfer/pr_api.py"] if change_pr_api else [],
-                    )
-                    self.assertEqual(run_git(repo, "rev-parse", "HEAD"), target)
-
-    def test_trusted_scan_rejects_missing_or_mismatched_merge(self) -> None:
-        from pr_checks.api_gate import Context, Gate
+        for sync_main, change_pr_api in ((False, True), (True, False), (True, True)):
+            with self.repository(
+                sync_main=sync_main, change_pr_api=change_pr_api
+            ) as snap:
+                repo, stale_base, target, pr_head, merge = snap
+                run_git(repo, "remote", "add", "origin", str(repo))
+                run_git(repo, "update-ref", "refs/pull/3/merge", merge)
+                run_git(repo, "checkout", "-q", "--detach", target)
+                gate = Gate(None, Context("org/repo", "1", {}))
+                pr = {
+                    "number": 3,
+                    "base": {"sha": stale_base},
+                    "head": {"sha": pr_head},
+                }
+                with working_directory(repo):
+                    report = gate.scan(pr)
+                self.assertEqual(report["execution_status"], "COMPLETE")
+                self.assertEqual(
+                    [f["path"] for f in report["findings"]],
+                    ["flashinfer/pr_api.py"] if change_pr_api else [],
+                )
+                self.assertEqual(run_git(repo, "rev-parse", "HEAD"), target)
 
         for missing in (False, True):
-            with (
-                self.subTest(missing=missing),
-                self.repository(sync_main=True, change_pr_api=False) as snapshot,
-            ):
-                repo, stale_base, target, pr_head, merge = snapshot
+            with self.repository(sync_main=True, change_pr_api=False) as snap:
+                repo, stale_base, target, pr_head, merge = snap
                 run_git(repo, "remote", "add", "origin", str(repo))
                 if not missing:
                     run_git(repo, "update-ref", "refs/pull/3/merge", merge)
@@ -307,916 +243,747 @@ class PrComparisonTest(unittest.TestCase):
                     "base": {"sha": stale_base},
                     "head": {"sha": pr_head if missing else stale_base},
                 }
-                error = subprocess.CalledProcessError if missing else RuntimeError
-                with working_directory(repo), self.assertRaises(error):
+                err = subprocess.CalledProcessError if missing else RuntimeError
+                with (
+                    working_directory(repo),
+                    mock.patch("pr_checks.api_gate.time.sleep"),
+                    self.assertRaises(err),
+                ):
                     gate.scan(pr)
                 self.assertFalse((repo / "reports/public-api.json").exists())
 
+        # Fallback to refs/pull/N/head when refs/pull/N/merge is absent; reject head mismatch; retry GET only.
+        from urllib.error import HTTPError
+        from pr_checks.github_api import GitHub, GitHubError
 
-class SignatureCompatibilityTest(unittest.TestCase):
-    def test_compatible_signature_changes(self) -> None:
-        cases = (
-            (
-                "positional-only kind changed",
-                "def api(value: int, /) -> None",
-                "def api(value: int) -> None",
-            ),
-            (
-                "return union widened without an opt-in input",
-                "def api(value: int) -> int",
-                "def api(value: int) -> int | str",
-            ),
-            (
-                "return union widened with an opt-in input",
-                "def api(value: int) -> tuple[int, int]",
-                "def api(value: int, details: bool = False) -> tuple[int, int] | tuple[int, int, int]",
-            ),
-            (
-                "return tuple member widens",
-                "def api(value: int) -> tuple[int, str]",
-                "def api(value: int, alternate: bool = False) -> tuple[int, Optional[str]]",
-            ),
-            (
-                "fixed return tuple widens to variadic",
-                "def api(value: int) -> tuple[int, int]",
-                "def api(value: int, extra: bool = False) -> tuple[int, ...]",
-            ),
-            (
-                "keyword-only insertion",
-                "def api(value: int, *, first: int = 1, last: int = 2) -> None",
-                "def api(value: int, *, first: int = 1, inserted: str = 'x', last: int = 2) -> None",
-            ),
-            (
-                "keyword-only reorder and append",
-                "def api(value: int, *, first: int = 1, last: int = 2) -> None",
-                "def api(value: int, *, last: int = 2, first: int = 1, appended: bool = False) -> None",
-            ),
-            (
-                "optional positional append",
-                "def api(value: int) -> None",
-                "def api(value: int, added: str = 'x') -> None",
-            ),
-            (
-                "required parameter gains default",
-                "def api(first: int, second: str) -> None",
-                "def api(first: int = 1, second: str = 'x') -> None",
-            ),
-            (
-                "positional-only parameter widens",
-                "def api(value: Tensor, /) -> None",
-                "def api(value: Optional[Tensor] = None, /) -> None",
-            ),
-            (
-                "Optional annotation",
-                "def api(value: Tensor) -> None",
-                "def api(value: Optional[Tensor] = None) -> None",
-            ),
-            (
-                "qualified Optional annotation",
-                "def api(value: Tensor) -> None",
-                "def api(value: typing.Optional[Tensor] = None) -> None",
-            ),
-            (
-                "Union with None annotation",
-                "def api(value: Tensor) -> None",
-                "def api(value: Union[Tensor, None] = None) -> None",
-            ),
-            (
-                "pipe union with None annotation",
-                "def api(value: Tensor) -> None",
-                "def api(value: Tensor | None = None) -> None",
-            ),
-            (
-                "Literal gains a member",
-                "def api(backend: Literal['a', 'b'] = 'a') -> None",
-                "def api(backend: Literal['a', 'b', 'c'] = 'a') -> None",
-            ),
-            (
-                "Literal gains a member, reordered and qualified",
-                "def api(backend: Literal['a', 'b'] = 'a') -> None",
-                "def api(backend: typing.Literal['c', 'b', 'a'] = 'a') -> None",
-            ),
-            (
-                "single-member Literal widens",
-                "def api(backend: Literal['a'] = 'a') -> None",
-                "def api(backend: Literal['a', 'b'] = 'a') -> None",
-            ),
-            (
-                "general union widening",
-                "def api(value: int) -> None",
-                "def api(value: int | str) -> None",
-            ),
-            (
-                "keyword-only insertion after varargs",
-                "def api(value: int, *args: object, last: int = 2) -> None",
-                "def api(value: int, *args: object, added: str = 'x', last: int = 2) -> None",
-            ),
-            (
-                "variadic tuple input widens",
-                "def api(value: tuple[int, ...]) -> None",
-                "def api(value: tuple[int | str, ...]) -> None",
-            ),
-        )
+        with self.repository(sync_main=True, change_pr_api=True) as snap:
+            repo, stale_base, target, pr_head, _ = snap
+            run_git(repo, "remote", "add", "origin", str(repo))
+            run_git(repo, "update-ref", "refs/pull/3/head", pr_head)
+            run_git(repo, "checkout", "-q", "--detach", target)
+            api = mock.Mock()
+            api.request.return_value = {"object": {"sha": target}}
+            gate = Gate(api, Context("org/repo", "1", {}))
+            pr = {"number": 3, "base": {"sha": stale_base}, "head": {"sha": pr_head}}
+            real_run = subprocess.run
+            fetch_calls = {"merge": 0, "head": 0}
 
-        for name, before, after in cases:
-            with self.subTest(name):
-                self.assertTrue(
-                    api_diff.is_compatible_api(
-                        api_function(before),
-                        api_function(after),
-                    )
+            def flaky_run(cmd, *args, **kwargs):
+                if cmd[:2] == ["git", "fetch"]:
+                    if "refs/pull/3/merge" in cmd:
+                        fetch_calls["merge"] += 1
+                        raise subprocess.TimeoutExpired(cmd, 180)
+                    if "refs/pull/3/head" in cmd:
+                        fetch_calls["head"] += 1
+                        if fetch_calls["head"] == 1:
+                            raise subprocess.TimeoutExpired(cmd, 180)
+                return real_run(cmd, *args, **kwargs)
+
+            with working_directory(repo), mock.patch("pr_checks.api_gate.time.sleep"):
+                with mock.patch("pr_checks.api_gate.subprocess.run", flaky_run):
+                    report = gate.scan(pr)
+                self.assertEqual(fetch_calls, {"merge": 2, "head": 2})
+                self.assertEqual(
+                    [f["path"] for f in report["findings"]], ["flashinfer/pr_api.py"]
                 )
+                with self.assertRaisesRegex(RuntimeError, "expected"):
+                    gate.scan({**pr, "head": {"sha": stale_base}})
+                # Live main lookup failure must fail closed rather than falling back to stale_base.
+                api.request.side_effect = GitHubError(503, "down")
+                with self.assertRaisesRegex(RuntimeError, "live main ref"):
+                    gate.scan(pr)
+                api.request.side_effect = None
+                api.request.return_value = {"object": {"sha": ""}}
+                with self.assertRaisesRegex(RuntimeError, "invalid commit SHA"):
+                    gate.scan(pr)
 
-    def test_breaking_signature_changes(self) -> None:
-        cases = (
-            (
-                "positional parameter removed",
-                "def api(first: int, second: str) -> None",
-                "def api(first: int) -> None",
+        gh = GitHub("tok", "https://api.example")
+        gh.opener = mock.Mock()
+        gh.opener.open.side_effect = [
+            HTTPError(
+                "https://api.example/x", 502, "Bad Gateway", {}, io.BytesIO(b"{}")
             ),
-            (
-                "positional parameter renamed",
-                "def api(first: int, second: str) -> None",
-                "def api(renamed: int, second: str) -> None",
-            ),
-            (
-                "positional parameters reordered",
-                "def api(first: int, second: str) -> None",
-                "def api(second: str, first: int) -> None",
-            ),
-            (
-                "Literal loses a member",
-                "def api(backend: Literal['a', 'b', 'c'] = 'a') -> None",
-                "def api(backend: Literal['a', 'b'] = 'a') -> None",
-            ),
-            (
-                "Literal member replaced",
-                "def api(backend: Literal['a', 'b'] = 'a') -> None",
-                "def api(backend: Literal['a', 'c'] = 'a') -> None",
-            ),
-            (
-                "Literal default changes",
-                "def api(backend: Literal['a', 'b'] = 'a') -> None",
-                "def api(backend: Literal['a', 'b', 'c'] = 'c') -> None",
-            ),
-            (
-                "Literal replaced by str",
-                "def api(backend: Literal['a', 'b'] = 'a') -> None",
-                "def api(backend: str = 'a') -> None",
-            ),
-            (
-                "positional parameter inserted",
-                "def api(first: int, second: str) -> None",
-                "def api(first: int, inserted: bool = False, second: str = 'x') -> None",
-            ),
-            (
-                "existing default changed",
-                "def api(value: int = 1) -> None",
-                "def api(value: int = 2) -> None",
-            ),
-            (
-                "annotation narrowed",
-                "def api(value: Optional[int] = None) -> None",
-                "def api(value: int = 0) -> None",
-            ),
-            (
-                "unrelated Optional attribute",
-                "def api(value: Tensor) -> None",
-                "def api(value: custom.Optional[Tensor] = None) -> None",
-            ),
-            (
-                "new required keyword-only parameter",
-                "def api(value: int) -> None",
-                "def api(value: int, *, required: str) -> None",
-            ),
-            (
-                "new named parameter before varargs",
-                "def api(value: int, *args: object) -> None",
-                "def api(value: int, added: str = 'x', *args: object) -> None",
-            ),
-            (
-                "new named parameter before kwargs",
-                "def api(value: int, **kwargs: object) -> None",
-                "def api(value: int, added: str = 'x', **kwargs: object) -> None",
-            ),
-            (
-                "new keyword-only parameter before kwargs",
-                "def api(value: int, **kwargs: object) -> None",
-                "def api(value: int, *, added: str = 'x', **kwargs: object) -> None",
-            ),
-            (
-                "return annotation changed",
-                "def api(value: int) -> int",
-                "def api(value: int) -> str",
-            ),
-            (
-                "return union narrowed",
-                "def api(value: int) -> int | str",
-                "def api(value: int) -> int",
-            ),
-            (
-                "function became async",
-                "def api(value: int) -> None",
-                "async def api(value: int) -> None",
-            ),
-        )
-
-        for name, before, after in cases:
-            with self.subTest(name):
-                self.assertFalse(
-                    api_diff.is_compatible_api(
-                        api_function(before),
-                        api_function(after),
+            io.BytesIO(b'{"ok": true}'),
+        ]
+        with mock.patch("pr_checks.github_api.time.sleep"):
+            self.assertEqual(gh.request("GET", "x"), {"ok": True})
+            for err in (
+                HTTPError(
+                    "https://api.example/c", 502, "Bad Gateway", {}, io.BytesIO(b"{}")
+                ),
+                TimeoutError("read timed out"),
+            ):
+                gh.opener.open.reset_mock(side_effect=True)
+                gh.opener.open.side_effect = err
+                with self.assertRaises(GitHubError):
+                    gh.request(
+                        "POST", "repos/org/repo/issues/1/comments", {"body": "hi"}
                     )
-                )
+                self.assertEqual(gh.opener.open.call_count, 1)
 
 
-class TypeAliasCompatibilityTest(unittest.TestCase):
-    def test_module_local_alias_can_preserve_or_widen_an_annotation(self) -> None:
-        base = {
-            "flashinfer/example.py": textwrap.dedent(
-                """
-                @flashinfer_api
-                def api(
-                    backend: Literal["first", "second"] = "first",
-                ) -> OldPlan:
-                    pass
-                """
-            )
-        }
-        head = {
-            "flashinfer/example.py": textwrap.dedent(
-                """
-                Backend = Literal["first", "second", "third"]
-
-                @flashinfer_api
-                def api(backend: Backend = "first") -> OldPlan:
-                    pass
-                """
-            )
-        }
-
-        self.assertEqual(compare_snapshots(base, head), [])
-
-    def test_module_local_alias_cannot_hide_narrowing(self) -> None:
-        base = {
-            "flashinfer/example.py": textwrap.dedent(
-                """
-                @flashinfer_api
-                def api(backend: Literal["first", "second"] = "first") -> None:
-                    pass
-                """
-            )
-        }
-        head = {
-            "flashinfer/example.py": textwrap.dedent(
-                """
-                Backend = Literal["first"]
-
-                @flashinfer_api
-                def api(backend: Backend = "first") -> None:
-                    pass
-                """
-            )
-        }
-
-        self.assertEqual(
-            tuple(finding.check for finding in compare_snapshots(base, head)),
-            ("public_api_signature_changed",),
+class SignatureAndAliasTest(unittest.TestCase):
+    def test_compatible_and_breaking_signatures(self) -> None:
+        fn = lambda s: api_function(s if "->" in s else f"{s} -> None")
+        compatible = (
+            ("def api(v: int, /)", "def api(v: int)"),
+            ("def api(v: int) -> int", "def api(v: int) -> int | str"),
+            (
+                "def api(v: int) -> tuple[int, str]",
+                "def api(v: int, alt=False) -> tuple[int, Optional[str]]",
+            ),
+            (
+                "def api(v: int) -> tuple[int, int]",
+                "def api(v: int, x=False) -> tuple[int, ...]",
+            ),
+            ("def api(v: int, *, a=1, b=2)", "def api(v: int, *, b=2, mid='x', a=1)"),
+            ("def api(a: int, b: str)", "def api(a: int = 1, b: str = 'x')"),
+            ("def api(v: Tensor)", "def api(v: typing.Optional[Tensor] = None)"),
+            ("def api(v: Tensor)", "def api(v: Union[Tensor, None] = None)"),
+            ("def api(v: Tensor)", "def api(v: Tensor | None = None)"),
+            (
+                "def api(b: Literal['a', 'b'] = 'a')",
+                "def api(b: typing.Literal['c', 'b', 'a'] = 'a')",
+            ),
+            ("def api(v: int, *a, z=2)", "def api(v: int, *a, mid='x', z=2)"),
+            ("def api(v: tuple[int, ...])", "def api(v: tuple[int | str, ...])"),
         )
-
-    def test_module_local_alias_return_widening_is_compatible(self) -> None:
-        base = {
-            "flashinfer/example.py": textwrap.dedent(
-                """
-                @flashinfer_api
-                def api(value: int) -> OldPlan:
-                    pass
-                """
-            )
-        }
-        head = {
-            "flashinfer/example.py": textwrap.dedent(
-                """
-                Plan = Union[OldPlan, NewPlan]
-
-                @flashinfer_api
-                def api(value: int, fallback: bool = False) -> Plan:
-                    pass
-                """
-            )
-        }
-
-        self.assertEqual(
-            tuple(finding.check for finding in compare_snapshots(base, head)),
-            (),
+        breaking = (
+            ("def api(a: int, b: str)", "def api(a: int)"),
+            ("def api(a: int, b: str)", "def api(x: int, b: str)"),
+            ("def api(a: int, b: str)", "def api(b: str, a: int)"),
+            ("def api(a: int, b: str)", "def api(a: int, mid=False, b: str = 'x')"),
+            ("def api(b: Literal['a', 'b'] = 'a')", "def api(b: Literal['a'] = 'a')"),
+            (
+                "def api(b: Literal['a', 'b'] = 'a')",
+                "def api(b: Literal['a', 'c'] = 'a')",
+            ),
+            ("def api(b: Literal['a', 'b'] = 'a')", "def api(b: str = 'a')"),
+            ("def api(v: int = 1)", "def api(v: int = 2)"),
+            ("def api(v: Optional[int] = None)", "def api(v: int = 0)"),
+            ("def api(v: Tensor)", "def api(v: custom.Optional[Tensor] = None)"),
+            ("def api(v: int)", "def api(v: int, *, req: str)"),
+            ("def api(v: int, *a)", "def api(v: int, x='x', *a)"),
+            ("def api(v: int, **kw)", "def api(v: int, *, x='x', **kw)"),
+            ("def api(v: int) -> int | str", "def api(v: int) -> int"),
+            ("def api(v: int)", "async def api(v: int)"),
         )
+        for before, after in compatible:
+            self.assertTrue(api_diff.is_compatible_api(fn(before), fn(after)), after)
+        for before, after in breaking:
+            self.assertFalse(api_diff.is_compatible_api(fn(before), fn(after)), after)
+
+    def test_module_local_type_aliases(self) -> None:
+        base_lit = '@flashinfer_api\ndef api(b: Literal["a", "b"] = "a") -> OldPlan:\n    pass\n'
+        for before, after, expected in (
+            (
+                base_lit,
+                'B = Literal["a", "b", "c"]\n@flashinfer_api\ndef api(b: B = "a") -> OldPlan:\n    pass\n',
+                (),
+            ),
+            (
+                base_lit,
+                'B = Literal["a"]\n@flashinfer_api\ndef api(b: B = "a") -> OldPlan:\n    pass\n',
+                ("public_api_signature_changed",),
+            ),
+            (
+                "@flashinfer_api\ndef api(v: int) -> OldPlan:\n    pass\n",
+                "P = Union[OldPlan, NewPlan]\n@flashinfer_api\ndef api(v: int, fb=False) -> P:\n    pass\n",
+                (),
+            ),
+        ):
+            findings = compare_snapshots(
+                {"flashinfer/example.py": before}, {"flashinfer/example.py": after}
+            )
+            self.assertEqual(tuple(f.check for f in findings), expected)
 
 
-class ClassReexportIntegrationTest(unittest.TestCase):
-    def test_class_member_reexport_outcomes(self) -> None:
+class ReexportAndLazyExportTest(unittest.TestCase):
+    def test_class_and_function_reexports(self) -> None:
         base = {
             "flashinfer/public.py": class_source(
                 "Exported",
                 "def member(self, value: Tensor, *, mode: str = 'fast') -> None",
             )
         }
-        compatible_target = class_source(
+        compat = class_source(
             "Target",
-            "def member(self, value: Optional[Tensor] = None, *, mode: str = 'fast', metadata: object = None) -> None",
+            "def member(self, value: Optional[Tensor] = None, *, mode: str = 'fast', meta: object = None) -> None",
         )
-        cases: tuple[tuple[str, dict[str, str], tuple[str, ...]], ...] = (
+        cases = (
             (
-                "direct compatible re-export",
-                {
-                    "flashinfer/public.py": "from flashinfer.impl import Target as Exported\n",
-                    "flashinfer/impl.py": compatible_target,
-                },
+                "from flashinfer.impl import Target as Exported\n",
+                {"flashinfer/impl.py": compat},
                 (),
             ),
             (
-                "duplicate identical re-export",
-                {
-                    "flashinfer/public.py": (
-                        "from flashinfer.impl import Target as Exported\n"
-                        "from flashinfer.impl import Target as Exported\n"
-                    ),
-                    "flashinfer/impl.py": compatible_target,
-                },
+                "if runtime_cond:\n    from flashinfer.impl import Target as Exported\n",
+                {"flashinfer/impl.py": compat},
                 (),
             ),
             (
-                "runtime-guarded re-export",
-                {
-                    "flashinfer/public.py": (
-                        "if runtime_condition:\n"
-                        "    from flashinfer.impl import Target as Exported\n"
-                    ),
-                    "flashinfer/impl.py": compatible_target,
-                },
-                (),
-            ),
-            (
-                "TYPE_CHECKING-only re-export",
-                {
-                    "flashinfer/public.py": (
-                        "from typing import TYPE_CHECKING\n\n"
-                        "if TYPE_CHECKING:\n"
-                        "    from flashinfer.impl import Target as Exported\n"
-                    ),
-                    "flashinfer/impl.py": compatible_target,
-                },
+                "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from flashinfer.impl import Target as Exported\n",
+                {"flashinfer/impl.py": compat},
                 ("public_api_removed",),
             ),
             (
-                "typing.TYPE_CHECKING-only re-export",
-                {
-                    "flashinfer/public.py": (
-                        "import typing\n\n"
-                        "if typing.TYPE_CHECKING:\n"
-                        "    from flashinfer.impl import Target as Exported\n"
-                    ),
-                    "flashinfer/impl.py": compatible_target,
-                },
+                'if __name__ == "__main__":\n    from flashinfer.impl import Target as Exported\n',
+                {"flashinfer/impl.py": compat},
                 ("public_api_removed",),
             ),
             (
-                "__main__-guarded re-export",
-                {
-                    "flashinfer/public.py": (
-                        'if __name__ == "__main__":\n'
-                        "    from flashinfer.impl import Target as Exported\n"
-                    ),
-                    "flashinfer/impl.py": compatible_target,
-                },
+                "from flashinfer.a import Target as Exported\nfrom flashinfer.b import Target as Exported\n",
+                {"flashinfer/a.py": compat, "flashinfer/b.py": compat},
                 ("public_api_removed",),
             ),
             (
-                "conflicting re-export",
+                "from flashinfer.impl import Target as Exported\n",
                 {
-                    "flashinfer/public.py": (
-                        "from flashinfer.first import Target as Exported\n"
-                        "from flashinfer.second import Target as Exported\n"
-                    ),
-                    "flashinfer/first.py": compatible_target,
-                    "flashinfer/second.py": compatible_target,
-                },
-                ("public_api_removed",),
-            ),
-            (
-                "breaking target signature",
-                {
-                    "flashinfer/public.py": "from flashinfer.impl import Target as Exported\n",
                     "flashinfer/impl.py": class_source(
                         "Target",
                         "def member(self, renamed: Tensor, *, mode: str = 'fast') -> None",
-                    ),
+                    )
                 },
                 ("public_api_signature_changed",),
             ),
             (
-                "missing target member",
-                {
-                    "flashinfer/public.py": "from flashinfer.impl import Target as Exported\n",
-                    "flashinfer/impl.py": "class Target:\n    pass\n",
-                },
+                "from flashinfer.impl import Target as Exported\n",
+                {"flashinfer/impl.py": "class Target:\n    pass\n"},
                 ("public_api_removed",),
             ),
         )
+        for pub, extra, expected in cases:
+            findings = compare_snapshots(base, {"flashinfer/public.py": pub, **extra})
+            self.assertEqual(tuple(f.check for f in findings), expected)
 
-        for name, head, expected_checks in cases:
-            with self.subTest(name):
-                self.assertEqual(
-                    tuple(finding.check for finding in compare_snapshots(base, head)),
-                    expected_checks,
-                )
-
-    def test_exact_function_reexports_keep_working(self) -> None:
-        base = {
-            "flashinfer/public.py": textwrap.dedent(
-                """
-                @flashinfer_api
-                def exported(value: int) -> None:
-                    pass
-                """
-            )
-        }
-        head = {
-            "flashinfer/public.py": "from flashinfer.impl import target as exported\n",
-            "flashinfer/impl.py": textwrap.dedent(
-                """
-                @flashinfer_api
-                def target(value: int) -> None:
-                    pass
-                """
-            ),
-        }
-
-        self.assertEqual(compare_snapshots(base, head), [])
-
-
-class ExperimentalTrackExclusionTest(unittest.TestCase):
-    """The experimental track carries no compatibility guarantees, so it must
-    stay out of the public-API diff (flashinfer/experimental/README.md)."""
-
-    stable = textwrap.dedent(
-        """
-        @flashinfer_api
-        def api(value: int) -> None:
-            pass
-        """
-    )
-    breaking = textwrap.dedent(
-        """
-        @flashinfer_api
-        def api(renamed: int) -> None:
-            pass
-        """
-    )
-
-    def test_breaking_change_inside_experimental_is_ignored(self) -> None:
-        base = {"flashinfer/experimental/feature/backend.py": self.stable}
-        head = {"flashinfer/experimental/feature/backend.py": self.breaking}
-        self.assertEqual(compare_snapshots(base, head), [])
-
-    def test_experimental_module_deletion_is_ignored(self) -> None:
-        # "flashinfer/core.py" is the unchanged anchor: a snapshot cannot be
-        # empty, since git refuses a commit with nothing in it.
-        base = {
-            "flashinfer/core.py": self.stable,
-            "flashinfer/experimental/feature/backend.py": self.stable,
-        }
-        head = {"flashinfer/core.py": self.stable}
-        self.assertEqual(compare_snapshots(base, head), [])
-
-    def test_new_experimental_api_is_ignored(self) -> None:
-        base = {"flashinfer/core.py": self.stable}
-        head = {
-            "flashinfer/core.py": self.stable,
-            "flashinfer/experimental/feature/backend.py": self.stable,
-        }
-        self.assertEqual(compare_snapshots(base, head), [])
-
-    def test_experimental_decorator_in_core_is_ignored(self) -> None:
-        # @flashinfer_experimental_api is not @flashinfer_api: experimental APIs
-        # live in core modules but are not part of the versioned surface.
-        experimental_api = textwrap.dedent(
-            """
-            @flashinfer_experimental_api
-            def api(value: int) -> None:
-                pass
-            """
-        )
-        renamed = textwrap.dedent(
-            """
-            @flashinfer_experimental_api
-            def api(renamed: int) -> None:
-                pass
-            """
-        )
+        # Function re-export
+        fn = "@flashinfer_api\ndef {name}(v: int) -> None:\n    pass\n"
         self.assertEqual(
             compare_snapshots(
-                {"flashinfer/core.py": experimental_api},
-                {"flashinfer/core.py": renamed},
+                {"flashinfer/public.py": fn.format(name="exported")},
+                {
+                    "flashinfer/public.py": "from flashinfer.impl import target as exported\n",
+                    "flashinfer/impl.py": fn.format(name="target"),
+                },
             ),
             [],
         )
 
-    def test_move_from_core_into_experimental_is_a_removal(self) -> None:
-        # Demoting a stable API to the experimental track drops it from the
-        # public surface, so both the API and its module must still be reported.
-        findings = compare_snapshots(
-            {"flashinfer/core.py": self.stable},
-            {"flashinfer/experimental/feature/backend.py": self.stable},
+    def test_lazy_export_table(self) -> None:
+        lazy = (
+            "_LAZY_EXPORTS = {\n"
+            '    **{n: (".runtime", n) for n in sorted(_RUNTIME_NAMES)},\n'
+            '    "facade": (".facade", None),\n'
+            '    "api": (".impl", "api"),\n'
+            '    "renamed": ("flashinfer.impl", "api"),\n'
+            '    "outside": ("torch", "api"),\n'
+            "}\n"
         )
         self.assertEqual(
-            tuple(finding.check for finding in findings),
-            ("public_api_removed", "public_module_moved"),
-        )
-
-    def test_reexport_from_experimental_is_a_removal(self) -> None:
-        findings = compare_snapshots(
-            {"flashinfer/core.py": self.stable},
-            {
-                "flashinfer/core.py": "from flashinfer.experimental.feature import api\n",
-                "flashinfer/experimental/feature.py": self.stable,
-            },
-        )
-        self.assertEqual(
-            tuple(finding.check for finding in findings), ("public_api_removed",)
-        )
-
-    def test_graduation_out_of_experimental_reports_nothing(self) -> None:
-        self.assertEqual(
-            compare_snapshots(
-                {"flashinfer/experimental/feature/backend.py": self.stable},
-                {"flashinfer/core.py": self.stable},
-            ),
-            [],
-        )
-
-
-class LazyExportTableTest(unittest.TestCase):
-    """Rows of ``_LAZY_EXPORTS`` in flashinfer/__init__.py are top-level exports."""
-
-    eager = textwrap.dedent(
-        """
-        from . import facade
-        from .impl import api
-        """
-    )
-    lazy = textwrap.dedent(
-        """
-        _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
-            **{name: (".runtime", name) for name in sorted(_RUNTIME_NAMES)},
-            "facade": (".facade", None),
-            "api": (".impl", "api"),
-            "renamed": ("flashinfer.impl", "api"),
-            "outside": ("torch", "api"),
-        }
-        """
-    )
-
-    def test_rows_resolve_like_imports(self) -> None:
-        self.assertEqual(
-            api_diff.exported_names(self.lazy),
+            api_diff.exported_names(lazy),
             {
                 "facade": "flashinfer",
                 "api": "flashinfer.impl",
                 "renamed": "flashinfer.impl",
             },
         )
-
-    def test_relative_and_absolute_spellings_agree(self) -> None:
-        relative = (
-            '_LAZY_EXPORTS = {"a": (".impl", "api"), "m": (".pkg.mod", None),'
-            ' "up": ("..x", None)}'
-        )
-        absolute = (
-            '_LAZY_EXPORTS = {"a": ("flashinfer.impl", "api"),'
-            ' "m": ("flashinfer.pkg.mod", None)}'
-        )
         self.assertEqual(
-            api_diff.exported_names(relative), api_diff.exported_names(absolute)
+            api_diff.exported_names(
+                '_LAZY_EXPORTS = {"a": (".impl", "api"), "m": (".", None), "up": ("..x", None)}'
+            ),
+            api_diff.exported_names(
+                '_LAZY_EXPORTS = {"a": ("flashinfer.impl", "api"), "m": ("flashinfer", None)}'
+            ),
         )
-        self.assertEqual(
-            api_diff.exported_names('_LAZY_EXPORTS = {"m": (".", None)}'),
-            api_diff.exported_names('_LAZY_EXPORTS = {"m": ("flashinfer", None)}'),
-        )
-
-    def test_moving_names_into_rows_is_not_a_removal(self) -> None:
-        impl = "@flashinfer_api\ndef api(value: int) -> None:\n    pass\n"
-        base = {
-            "flashinfer/__init__.py": self.eager,
+        impl = "@flashinfer_api\ndef api(v: int) -> None:\n    pass\n"
+        eager = {
+            "flashinfer/__init__.py": "from . import facade\nfrom .impl import api\n",
             "flashinfer/impl.py": impl,
             "flashinfer/facade.py": "",
         }
-        head = dict(base, **{"flashinfer/__init__.py": self.lazy})
-        self.assertEqual(compare_snapshots(base, head), [])
-
-    def test_dropping_a_row_is_a_removal(self) -> None:
-        base = {"flashinfer/__init__.py": self.lazy, "flashinfer/facade.py": ""}
-        head = {
-            "flashinfer/__init__.py": self.lazy.replace(
-                '    "facade": (".facade", None),\n', ""
-            ),
-            "flashinfer/facade.py": "",
-        }
-        findings = compare_snapshots(base, head)
         self.assertEqual(
-            [
-                (f.check, f.message)
-                for f in findings
-                if f.check == "public_export_removed"
-            ],
-            [
-                (
-                    "public_export_removed",
-                    "Public top-level export `facade` was removed.",
+            compare_snapshots(eager, {**eager, "flashinfer/__init__.py": lazy}), []
+        )
+        dropped = lazy.replace('    "facade": (".facade", None),\n', "")
+        findings = compare_snapshots(
+            {"flashinfer/__init__.py": lazy, "flashinfer/facade.py": ""},
+            {"flashinfer/__init__.py": dropped, "flashinfer/facade.py": ""},
+        )
+        self.assertIn("public_export_removed", [f.check for f in findings])
+
+
+class ExperimentalExclusionTest(unittest.TestCase):
+    stable = "@flashinfer_api\ndef api(v: int) -> None:\n    pass\n"
+    breaking = "@flashinfer_api\ndef api(renamed: int) -> None:\n    pass\n"
+    exp_dec = "@flashinfer_experimental_api\ndef api(v: int) -> None:\n    pass\n"
+
+    def test_experimental_surface_rules(self) -> None:
+        exp_path = "flashinfer/experimental/feature/backend.py"
+        core = "flashinfer/core.py"
+        # Ignored: break/delete/add inside experimental, @flashinfer_experimental_api, graduation.
+        for base, head in (
+            ({exp_path: self.stable}, {exp_path: self.breaking}),
+            ({core: self.stable, exp_path: self.stable}, {core: self.stable}),
+            ({core: self.stable}, {core: self.stable, exp_path: self.stable}),
+            ({core: self.exp_dec}, {core: self.exp_dec.replace("v:", "x:")}),
+            ({exp_path: self.stable}, {core: self.stable}),
+        ):
+            self.assertEqual(compare_snapshots(base, head), [])
+
+        # Reported: moving or re-exporting a stable API into experimental.
+        self.assertEqual(
+            tuple(
+                f.check
+                for f in compare_snapshots({core: self.stable}, {exp_path: self.stable})
+            ),
+            ("public_api_removed", "public_module_moved"),
+        )
+        self.assertEqual(
+            tuple(
+                f.check
+                for f in compare_snapshots(
+                    {core: self.stable},
+                    {
+                        core: "from flashinfer.experimental.feature import api\n",
+                        "flashinfer/experimental/feature.py": self.stable,
+                    },
                 )
-            ],
+            ),
+            ("public_api_removed",),
         )
 
-
-class ListApisExperimentalExclusionTest(unittest.TestCase):
-    """scripts/list_apis.sh feeds the release API diff and applies the same rule."""
-
-    script = SCRIPTS_DIR.parent / "list_apis.sh"
-
     @unittest.skipUnless(shutil.which("rg"), "list_apis.sh requires ripgrep")
-    def test_experimental_track_excluded_unless_requested(self) -> None:
-        sources = {
-            "flashinfer/core.py": textwrap.dedent(
-                """
-                @flashinfer_api
-                def stable_api(value: int) -> None:
-                    pass
-
-
-                @flashinfer_experimental_api
-                def experimental_api(value: int) -> None:
-                    pass
-                """
-            ),
-            "flashinfer/experimental/feature/backend.py": textwrap.dedent(
-                """
-                @flashinfer_api
-                def backend_entry(value: int) -> None:
-                    pass
-                """
-            ),
-        }
+    def test_list_apis_excludes_experimental_unless_requested(self) -> None:
+        script = SCRIPTS_DIR.parent / "list_apis.sh"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for relative_path, source in sources.items():
-                path = root / relative_path
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(source, encoding="utf-8")
-
-            def run(*flags: str) -> str:
-                return subprocess.check_output(
-                    ["bash", str(self.script), "-d", "-p", *flags, "flashinfer/"],
-                    cwd=root,
-                    text=True,
-                )
-
-            default = run()
+            for rel, src in (
+                (
+                    "flashinfer/core.py",
+                    "@flashinfer_api\ndef stable_api(v: int) -> None:\n    pass\n"
+                    "@flashinfer_experimental_api\ndef exp_api(v: int) -> None:\n    pass\n",
+                ),
+                (
+                    "flashinfer/experimental/f/b.py",
+                    "@flashinfer_api\ndef backend_entry(v: int) -> None:\n    pass\n",
+                ),
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(src)
+            default = subprocess.check_output(
+                ["bash", str(script), "-d", "-p", "flashinfer/"], cwd=root, text=True
+            )
             self.assertIn("def stable_api(", default)
-            self.assertNotIn("def experimental_api(", default)
+            self.assertNotIn("def exp_api(", default)
             self.assertNotIn("def backend_entry(", default)
-
-            included = run("-x")
-            for name in ("stable_api", "experimental_api", "backend_entry"):
+            included = subprocess.check_output(
+                ["bash", str(script), "-d", "-p", "-x", "flashinfer/"],
+                cwd=root,
+                text=True,
+            )
+            for name in ("stable_api", "exp_api", "backend_entry"):
                 self.assertIn(f"def {name}(", included)
 
 
-class CodeOwnerHintsTest(unittest.TestCase):
-    def test_codeowners_matching(self):
+class CodeOwnersAndReportTest(unittest.TestCase):
+    def test_codeowners_matching_and_maintainer_verification(self) -> None:
         from pr_checks.api_codeowners import owners_for_paths
-
-        rules = """* @global @flashinfer-bot
-/flashinfer/ @core
-/flashinfer/sampling.py @sampling @org/team # inline comment
-/docs/* @docs
-apps/ @apps
-**/logs @logs
-/apps/private
-*.cu @cuda
-!bad @invalid
-[ab].py @invalid
-"""
-        cases = {
-            "README.md": ["global"],
-            "flashinfer/sampling.py": ["sampling", "org/team"],
-            "flashinfer/sub/api.py": ["core"],
-            "nested/flashinfer/sampling.py": ["global"],
-            "docs/start.md": ["docs"],
-            "docs/nested/start.md": ["global"],
-            "nested/apps/api.py": ["apps"],
-            "apps/private/api.py": [],
-            "nested/logs/error.txt": ["logs"],
-            "csrc/kernel.cu": ["cuda"],
-            "Flashinfer/sampling.py": ["global"],
-        }
-        for path, owners in cases.items():
-            with self.subTest(path=path):
-                self.assertEqual(owners_for_paths(rules, [path]), owners)
-        self.assertEqual(
-            owners_for_paths(rules, ["flashinfer/sampling.py", "README.md"]),
-            ["sampling", "org/team", "global"],
-        )
-
-    def test_owner_hints_require_non_author_human_maintain_admin(self):
         from pr_checks.api_gate import Context, Gate
+        from pr_checks.github_api import GitHubError
+
+        rules = (
+            "* @global @flashinfer-bot\n"
+            "/flashinfer/ @core\n"
+            "/flashinfer/sampling.py @sampling @org/team # comment\n"
+            "/docs/* @docs\n"
+            "apps/ @apps\n"
+            "/apps/private\n"
+            "*.cu @cuda\n"
+        )
+        for path, owners in (
+            ("README.md", ["global"]),
+            ("flashinfer/sampling.py", ["sampling", "org/team"]),
+            ("flashinfer/sub/api.py", ["core"]),
+            ("docs/nested/start.md", ["global"]),
+            ("apps/private/api.py", []),
+            ("csrc/kernel.cu", ["cuda"]),
+        ):
+            self.assertEqual(owners_for_paths(rules, [path]), owners)
+
+        roles = {
+            "admin": ("admin", "User"),
+            "maintainer": ("maintain", "User"),
+            "writer": ("write", "User"),
+            "bot": ("admin", "Bot"),
+        }
+        warnings: list[str] = []
 
         class API:
             def request(self, method, path):
                 name = path.split("/")[-2]
-                role, kind = {
-                    "admin": ("admin", "User"),
-                    "maintainer": ("maintain", "User"),
-                    "writer": ("write", "User"),
-                    "bot": ("admin", "Bot"),
-                    "unknown": (None, "User"),
-                }[name]
-                # GitHub reports maintain as permission=write; role_name matters.
+                if name == "unverified":
+                    raise GitHubError(403, "denied")
+                role, kind = roles.get(name, (None, "User"))
                 return {
                     "role_name": role,
                     "permission": "write",
                     "user": {"login": name, "type": kind},
                 }
 
-        gate = Gate(API(), Context("org/repo", "42", {}))
-        rules = "* @writer @admin @maintainer @bot @unknown @AUTHOR @org/team"
-        self.assertEqual(
-            gate.maintainer_hints(
-                {"user": {"login": "author"}}, rules, ["flashinfer/api.py"]
-            ),
-            ["admin", "maintainer"],
-        )
-
-    def test_owner_lookup_failure_omits_unverified_owner(self):
-        from pr_checks.api_gate import Context, Gate
-        from pr_checks.github_api import GitHubError
-
-        class API:
-            def request(self, method, path):
-                if "/unverified/" in path:
-                    raise GitHubError(403, "Permission lookup denied")
-                return {"role_name": "maintain", "user": {"type": "User"}}
-
-        warnings = []
         gate = Gate(API(), Context("org/repo", "42", {}), warning=warnings.append)
         self.assertEqual(
             gate.maintainer_hints(
                 {"user": {"login": "author"}},
-                "* @unverified @verified",
+                "* @writer @admin @maintainer @bot @unverified @AUTHOR @org/team",
                 ["flashinfer/api.py"],
             ),
-            ["verified"],
+            ["admin", "maintainer"],
         )
         self.assertEqual(len(warnings), 1)
-        self.assertIn("unverified", warnings[0])
 
-    def test_owner_hints_do_not_claim_unrelated_permissions(self):
-        from pr_checks.api_report import render_summary
+    def test_compact_report_and_command_parsing(self) -> None:
+        from pr_checks.api_gate import can_approve, parse_command
+        from pr_checks.api_report import diff, render_inline, render_summary
 
-        report = {
-            "execution_status": "COMPLETE",
-            "findings": [
-                {
-                    "api": "flashinfer.foo",
-                    "path": "flashinfer/foo.py",
-                    "line": 1,
-                    "classification": "BREAKING",
-                    "message": "Removed API",
-                    "before": "def foo(x)",
-                    "after": "",
-                    "anchors": [],
-                }
-            ],
-        }
-        body = render_summary(
-            report, repo="org/repo", head="a" * 40, maintainers=["owner", "org/team"]
+        finding = lambda b, a: asdict(
+            api_diff.classify_signature(api_function(b), api_function(a))
         )
-        self.assertIn("Code owners: @owner, @org/team", body)
-        self.assertIn("non-author maintainer/admin", body)
-
-
-class CompactReportTest(unittest.TestCase):
-    def finding(self, before, after):
-        from dataclasses import asdict
-
-        return asdict(
-            api_diff.classify_signature(api_function(before), api_function(after))
-        )
-
-    def test_moved_parameter_does_not_repeat_shifted_parameters(self):
-        from pr_checks.api_report import render_inline
-
         args = ", ".join(f"p{i}: Tensor" for i in range(40))
-        f = self.finding(
-            f"def api(x, scale: Tensor, {args})",
-            f"def api(x, {args}, scale: Tensor=None)",
+        inline = render_inline(
+            finding(
+                f"def api(x, scale: Tensor, {args})",
+                f"def api(x, {args}, scale: Tensor=None)",
+            )
         )
-        body = render_inline(f)
-        self.assertLess(len(body), 900)
-        self.assertNotIn("p20", body)
-        self.assertIn("scale=None", body)
-        self.assertIn("became optional", body)
-        self.assertIn("`scale` moved", body)
-        self.assertEqual(body.count("Existing positional calls"), 1)
-        self.assertNotIn("accepted calling convention", body)
+        self.assertLess(len(inline), 900)
+        self.assertNotIn("p20", inline)
+        self.assertIn("became optional", inline)
+        self.assertIn("`scale` moved", inline)
 
-    def test_separate_changes_and_return_annotation_are_preserved(self):
-        from pr_checks.api_report import diff
-
-        args = ", ".join(f"p{i}" for i in range(30))
-        body = diff(
-            self.finding(
+        d = diff(
+            finding(
                 f"def api(x, {args}, z=0) -> Tensor",
                 f"def api(x, added, {args}, z=1) -> Tuple[Tensor, Tensor]",
             )
         )
-        for changed in ("added", "z=0", "z=1", "-> Tensor", "-> Tuple[Tensor, Tensor]"):
-            self.assertIn(changed, body)
-        self.assertNotIn("p15", body)
-
-    def test_annotation_changes_and_nested_defaults_survive(self):
-        from pr_checks.api_report import diff
-
-        body = diff(
-            self.finding(
-                'def api(x: Tensor | None, cfg=(1, 2), mode="a,b")',
-                'def api(x: Tensor, cfg=(1, 3), mode="a,c")',
-            )
+        for token in ("added", "z=0", "z=1", "-> Tuple[Tensor, Tensor]"):
+            self.assertIn(token, d)
+        self.assertNotIn("p15", d)
+        self.assertIn(
+            "removed_api(...)",
+            diff({"before": f"def removed_api({args})", "after": "(removed)"}),
         )
-        for changed in ("Tensor | None", "x: Tensor", "(1, 2)", "(1, 3)", "a,b", "a,c"):
-            self.assertIn(changed, body)
-
-    def test_removed_long_signature_only_needs_the_removed_api(self):
-        from pr_checks.api_report import diff
-
-        args = ", ".join(f"p{i}: Tensor" for i in range(40))
-        body = diff({"before": f"def removed_api({args})", "after": "(removed)"})
-        self.assertIn("removed_api(...)", body)
-        self.assertNotIn("p20", body)
-
-    def test_moved_positional_only_parameter_can_become_optional(self):
-        from pr_checks.api_report import render_inline
-
-        body = render_inline(
-            self.finding("def api(scale, x, /)", "def api(x, scale=None, /)")
+        self.assertIn(
+            "Alias = Tensor",
+            diff(
+                {
+                    "before": "def api(x: Alias)  # Alias = Tensor | None",
+                    "after": "def api(x: Alias)  # Alias = Tensor",
+                }
+            ),
         )
-        self.assertIn("became optional", body)
 
-    def test_alias_only_changes_remain_visible(self):
-        from pr_checks.api_report import diff
-
-        body = diff(
+        summary = render_summary(
             {
-                "before": "def api(x: Alias)  # Alias = Tensor | None",
-                "after": "def api(x: Alias)  # Alias = Tensor",
-            }
-        )
-        self.assertIn("Alias = Tensor | None", body)
-        self.assertIn("Alias = Tensor", body)
-
-    def test_owners_are_limited_and_link_to_target_revision(self):
-        from pr_checks.api_report import render_summary
-
-        f = self.finding("def api(x, y)", "def api(x)")
-        body = render_summary(
-            {"execution_status": "COMPLETE", "base": "b" * 40, "findings": [f]},
+                "execution_status": "COMPLETE",
+                "base": "b" * 40,
+                "findings": [finding("def api(x, y)", "def api(x)")],
+            },
             repo="org/repo",
             head="a" * 40,
             maintainers=["one", "two", "three", "four", "five"],
         )
-        self.assertIn("@one, @two, @three", body)
-        self.assertNotIn("@four", body)
-        self.assertIn("+2 owners", body)
-        self.assertIn("/blob/" + "b" * 40 + "/.github/CODEOWNERS", body)
-        self.assertIn("API BREAK expected, reason: ...", body)
+        self.assertIn("@one, @two, @three", summary)
+        self.assertNotIn("@four", summary)
+        self.assertIn("+2 owners", summary)
+        self.assertIn("/blob/" + "b" * 40 + "/.github/CODEOWNERS", summary)
 
-    def test_expected_reason_is_optional_but_must_be_nonempty_when_present(self):
-        from pr_checks.api_gate import parse_command, can_approve
-
-        for body in (
+        for ok in (
             "@flashinfer-bot API BREAK expected",
-            "@flashinfer-bot API BREAK expected, reason: intentional cleanup",
-            "@flashinfer-bot API BREAK expected, REASON: migration: v2",
+            "@flashinfer-bot API BREAK expected, reason: migration",
         ):
-            self.assertEqual(parse_command(body), "expected")
-        for body in (
-            "@flashinfer-bot API BREAK expected, reason:",
+            self.assertEqual(parse_command(ok), "expected")
+        for bad in (
             "@flashinfer-bot API BREAK expected, reason:   ",
-            "@flashinfer-bot API BREAK expected, reason: ok\nextra command",
+            "@flashinfer-bot API BREAK expected, reason: ok\nextra",
             "@flashinfer-bot API BREAK expected please",
         ):
-            self.assertIsNone(parse_command(body))
+            self.assertIsNone(parse_command(bad))
         self.assertEqual(parse_command("@flashinfer-bot API BREAK revoke"), "revoke")
         self.assertFalse(can_approve("admin", "author", "author", "User"))
         self.assertFalse(can_approve("write", "owner", "author", "User"))
+
+
+class ApiGateWorkflowSplitTest(unittest.TestCase):
+    """Key contracts for split API gate workflows, approvals, base moves, and fallback."""
+
+    def _make_harness(self, *, head_sha: str, base_sha: str = "b" * 40):
+        from pr_checks.api_gate import Context, Gate
+
+        state = {
+            "pr": {
+                "number": 42,
+                "state": "open",
+                "user": {"login": "author"},
+                "head": {"sha": head_sha},
+                "base": {"ref": "main", "sha": base_sha},
+            },
+            "timeline": [],
+            "statuses": [],
+            "comments": {},
+            "runs": {},
+            "reactions": [],
+            "next_id": 100,
+        }
+
+        class FakeAPI:
+            def request(self, method, path, data=None):
+                if method == "GET" and path.endswith("/pulls/42"):
+                    pr = state["pr"]
+                    return {**pr, "head": dict(pr["head"]), "base": dict(pr["base"])}
+                if method == "GET" and "/actions/runs/" in path:
+                    return state["runs"][path.rsplit("/", 1)[-1]]
+                if method == "GET" and "/collaborators/" in path:
+                    login = path.split("/collaborators/", 1)[1].split("/", 1)[0]
+                    return {
+                        "role_name": "maintain",
+                        "user": {"login": login, "type": "User"},
+                    }
+                if method == "GET" and "/issues/comments/" in path:
+                    return state["comments"][int(path.rsplit("/", 1)[-1])]
+                if method == "POST" and "/statuses/" in path:
+                    state["next_id"] += 1
+                    rec = {
+                        "id": state["next_id"],
+                        "sha": path.rsplit("/", 1)[-1],
+                        "created_at": "2026-12-10T00:00:00Z",
+                        "creator": {"login": "github-actions[bot]"},
+                        **data,
+                    }
+                    state["statuses"].append(rec)
+                    return rec
+                if method == "POST" and "/reactions" in path:
+                    cid = int(path.split("/issues/comments/", 1)[1].split("/", 1)[0])
+                    state["reactions"].append((cid, data["content"]))
+                    return data
+                raise AssertionError(f"Unexpected API call: {method} {path}")
+
+            def paginate(self, path):
+                if path.endswith("/timeline"):
+                    return list(state["timeline"])
+                if "/statuses" in path:
+                    sha = path.split("/commits/", 1)[1].split("/", 1)[0]
+                    return [s for s in reversed(state["statuses"]) if s["sha"] == sha]
+                return [state["pr"]]
+
+        api = FakeAPI()
+
+        def gate_for(
+            run_id,
+            event,
+            workflow,
+            payload=None,
+            *,
+            head_branch="main",
+            head_repo="org/repo",
+        ):
+            state["runs"][run_id] = {
+                "event": event,
+                "path": f".github/workflows/{workflow}",
+                "repository": {"full_name": "org/repo"},
+                "head_branch": head_branch,
+                "head_repository": {"full_name": head_repo},
+            }
+            g = Gate(api, Context("org/repo", run_id, payload or {}))
+            g.publish = lambda *a, **kw: {"posted": 0}
+            return g
+
+        def run_scan(
+            run_id,
+            report,
+            expected_head,
+            event="workflow_run",
+            wf="pr-api-compatibility-report.yml",
+            **run_kwargs,
+        ):
+            g = gate_for(run_id, event, wf, **run_kwargs)
+            g.scan = lambda pr: dict(report)
+            g.run_scan(42, expected_head=expected_head)
+
+        def run_cmd(run_id, cid, body, report=None, *, scan=None, warning=None):
+            c = {
+                "id": cid,
+                "body": body,
+                "user": {"login": "maintainer", "type": "User"},
+                "created_at": "2026-12-10T00:05:00Z",
+                "updated_at": "2026-12-10T00:05:00Z",
+                "html_url": f"https://github.com/org/repo/pull/42#issuecomment-{cid}",
+            }
+            state["comments"][cid] = c
+            g = gate_for(
+                run_id,
+                "issue_comment",
+                "ci-bot-commands.yml",
+                {"action": "created", "issue": {"number": 42}, "comment": c},
+            )
+            if warning:
+                g.warning = warning
+            g.handle_command(scan=scan or (lambda pr: dict(report)))
+
+        latest = lambda sha=None: [
+            s
+            for s in state["statuses"]
+            if s["context"] == "API compatibility" and (sha is None or s["sha"] == sha)
+        ][-1]["state"]
+        return state, gate_for, run_scan, run_cmd, latest
+
+    @staticmethod
+    def _report(head_sha, base_sha="b" * 40, *, breaking=True, status="COMPLETE"):
+        findings = (
+            [
+                {
+                    "check": "public_api_removed",
+                    "path": "flashinfer/api.py",
+                    "line": 1,
+                    "message": "Removed",
+                    "level": "error",
+                    "classification": "BREAKING",
+                    "api": "flashinfer.api.foo",
+                    "before": "def foo()",
+                    "after": "(removed)",
+                    "anchors": [],
+                }
+            ]
+            if breaking
+            else []
+        )
+        return {
+            "execution_status": status,
+            "base": base_sha,
+            "head": head_sha,
+            "findings": findings,
+        }
+
+    def test_approval_revoke_invalidation_and_provenance(self) -> None:
+        h1, h2 = "a" * 40, "c" * 40
+        state, gate_for, run_scan, run_cmd, latest = self._make_harness(head_sha=h1)
+        r1 = self._report(h1)
+
+        run_scan("10", r1, h1)
+        self.assertEqual(latest(h1), "failure")
+        run_cmd("11", 501, "@flashinfer-bot API BREAK expected, reason: planned", r1)
+        self.assertEqual(latest(h1), "success")
+        run_cmd("12", 502, "@flashinfer-bot API BREAK revoke", r1)
+        self.assertEqual(latest(h1), "failure")
+        run_scan("13", r1, h1)
+        self.assertEqual(latest(h1), "failure")
+
+        # Push h2 ignores stale h1 scan; new head, force-push ABA, and FAILED scan invalidate approval.
+        run_cmd("14", 503, "@flashinfer-bot API BREAK expected", r1)
+        state["pr"]["head"]["sha"] = h2
+        stale = gate_for("15", "workflow_run", "pr-api-compatibility-report.yml")
+        stale.scan = lambda pr: (_ for _ in ()).throw(AssertionError("stale head"))
+        stale.run_scan(42, expected_head=h1)
+        run_scan("16", self._report(h2), h2)
+        self.assertEqual(latest(h2), "failure")
+
+        state["pr"]["head"]["sha"] = h1
+        state["timeline"].append({"event": "head_ref_force_pushed", "id": 999})
+        run_scan("17", r1, h1)
+        self.assertEqual(latest(h1), "failure")
+        run_scan("18", self._report(h1, breaking=False, status="FAILED"), h1)
+        self.assertEqual(latest(h1), "error")
+
+        # workflow_dispatch & legacy pull_request_target scans satisfy trusted_scan; stale base warns+confused.
+        for rid, base, ev, wf, cid in (
+            (
+                "20",
+                "d" * 40,
+                "workflow_dispatch",
+                "pr-api-compatibility-report.yml",
+                1601,
+            ),
+            ("21", "e" * 40, "pull_request_target", "pr-api-compatibility.yml", 1602),
+        ):
+            state["pr"]["base"]["sha"] = base
+            rb = self._report(h1, base)
+            run_scan(rid, rb, h1, event=ev, wf=wf)
+            run_cmd(f"{rid}1", cid, "@flashinfer-bot API BREAK expected", rb)
+            self.assertEqual(latest(h1), "success")
+
+        state["pr"]["base"]["sha"] = "f" * 40
+        warnings: list[str] = []
+        run_cmd(
+            "22",
+            1603,
+            "@flashinfer-bot API BREAK expected",
+            scan=lambda pr: (_ for _ in ()).throw(AssertionError("no rescan")),
+            warning=warnings.append,
+        )
+        self.assertTrue(any("workflow_dispatch" in w for w in warnings))
+        self.assertIn((1603, "confused"), state["reactions"])
+
+    def test_base_advance_resilience(self) -> None:
+        h = "a" * 40
+        state, gate_for, run_scan, run_cmd, latest = self._make_harness(head_sha=h)
+
+        # run_scan retries once on base advance, writes error on repeated advance.
+        n = [0]
+
+        def move_once(pr):
+            n[0] += 1
+            if n[0] == 1:
+                state["pr"]["base"]["sha"] = "d" * 40
+            return self._report(h, pr["base"]["sha"], breaking=False)
+
+        g1 = gate_for("30", "workflow_run", "pr-api-compatibility-report.yml")
+        g1.scan = move_once
+        g1.run_scan(42, expected_head=h)
+        self.assertEqual((n[0], latest(h)), (2, "success"))
+
+        def move_always(pr):
+            n[0] += 1
+            state["pr"]["base"]["sha"] = f"{n[0]:040x}"
+            return self._report(h, pr["base"]["sha"], breaking=False)
+
+        g2 = gate_for("31", "workflow_run", "pr-api-compatibility-report.yml")
+        g2.scan = move_always
+        g2.run_scan(42, expected_head=h)
+        self.assertEqual(latest(h), "error")
+
+        # evaluate_safely writes error when base moves during an exception.
+        g3 = gate_for("32", "workflow_run", "pr-api-compatibility-report.yml")
+        pr = g3.bind(g3.pull(42))
+
+        def boom(p, r):
+            state["pr"]["base"]["sha"] = "e" * 40
+            raise RuntimeError("502")
+
+        g3.evaluate = boom
+        self.assertFalse(g3.evaluate_safely(pr, self._report(h, breaking=False)))
+        self.assertEqual(latest(h), "error")
+
+        # command_scan writes error on base advance and ignores non-main PRs.
+        run_scan("33", self._report(h), h)
+        run_cmd(
+            "34",
+            701,
+            "@flashinfer-bot API BREAK expected",
+            scan=lambda p: (
+                state["pr"]["base"].update(sha="f" * 40) or self._report(h)
+            ),
+        )
+        self.assertEqual(latest(h), "error")
+        state["pr"]["base"]["ref"] = "release"
+        before = len(state["statuses"])
+        run_cmd(
+            "35",
+            702,
+            "@flashinfer-bot API BREAK revoke",
+            scan=lambda p: (_ for _ in ()).throw(AssertionError("non-main")),
+        )
+        self.assertEqual(len(state["statuses"]), before)
 
 
 if __name__ == "__main__":

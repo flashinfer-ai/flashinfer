@@ -110,11 +110,11 @@ groups are refused by `plan()`.
 
 `plan()` binds the single caller-owned byte workspace and fixes `batch_size`,
 `group_size`, head geometry, `block_topk`, `max_seq_len_kv`, dtypes, Q layout
-and `split_kv`. The first `run()` binds the tensor ABI and compiles the
+and the split and precision policies. The first `run()` binds the tensor ABI and compiles the
 kernels. It may be captured once the same configuration has run eagerly on
 the workspace (as in a capture warmup); preparation is then host-only. K/V are
 launch arguments, so one preparation serves every layer. Pass the same
-`group_size`, `split_kv`, `share_pattern_across_kv_heads` and
+`group_size`, `split_kv`, `partial_o_dtype`, `share_pattern_across_kv_heads` and
 `count_current_block_in_topk` to workspace sizing and `plan()`.
 
 - `count_current_block_in_topk=True` selects completed blocks and appends the
@@ -129,6 +129,17 @@ launch arguments, so one preparation serves every layer. Pass the same
   scratch (typical for prefill; NVFP4 persistent Tail-64 wave balancing still
   reserves its bounded 64-route tail scratch); True permits automatic splits
   (typical for decode).
+- `tuning=AttentionTuning(softmax_rescale_threshold_log2=0.0)` rebases the
+  online softmax on every increase of the maximum. This is also the default
+  for `tuning=None`. Positive thresholds defer rescaling in log2 units.
+- `partial_o_dtype=torch.float32` retains the normalized output of each split in FP32
+  until the standalone reducer writes the final BF16 result. The log2-LSE
+  already uses FP32. The partial output buffer uses twice as many bytes.
+  Only fixed G1 on SM103 with 16 query heads, 2 KV heads, D256, 4-token
+  blocks, 64-token pages, shared indices and separate NVFP4 scales is
+  supported. Pass `split_kv=True`. Automatic single-partition launches do
+  not need partial outputs. To force a short single-partition plan instead,
+  set `split_kv=False` and `partial_o_dtype=None` before capture.
 - `run(validate=False)` skips the checks on runs that reuse the prepared plan;
   preparing a plan (e.g. the first run after `plan()`) always validates. Shapes, strides,
   dtypes and alignment must not change (K/V may change page count and

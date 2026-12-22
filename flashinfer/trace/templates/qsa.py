@@ -37,7 +37,6 @@ qsa_forward_trace = TraceTemplate(
     },
     outputs={
         "out": Tensor(["num_tokens", "num_q_heads", "head_dim"], dtype="bfloat16"),
-        "out_fp32": Tensor(["num_tokens", "num_q_heads", "head_dim"], dtype="float32"),
         "lse": Tensor(["num_q_heads", "num_tokens"], dtype="float32"),
     },
 )
@@ -61,7 +60,6 @@ qsa_indexed_forward_trace = TraceTemplate(
     },
     outputs={
         "out": Tensor(["num_tokens", "num_q_heads", "head_dim"], dtype="bfloat16"),
-        "out_fp32": Tensor(["num_tokens", "num_q_heads", "head_dim"], dtype="float32"),
         "lse": Tensor(["num_q_heads", "num_tokens"], dtype="float32"),
     },
 )

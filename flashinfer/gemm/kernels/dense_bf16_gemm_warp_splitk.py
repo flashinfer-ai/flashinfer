@@ -720,9 +720,12 @@ def store_tile_to_peers(
     n_idx,
     cta_m: cutlass.Constexpr,
     cta_n: cutlass.Constexpr,
+    token_begin=0,
+    tokens: cutlass.Constexpr = None,
 ):
     """Peer-store epilogue of the TMEM GEMMs (128 epilogue threads, named barrier 1): the
-    ``cta_m`` x ``cta_n`` tile ``rD`` of the (N, M) output ``mC``, staged in A's first stage ``sA``."""
+    ``cta_m`` x ``cta_n`` tile ``rD`` of the (N, M) output ``mC``, staged in A's first stage ``sA``.
+    Only tile tokens ``[token_begin, token_begin + tokens)`` are stored (default: all)."""
     c_dtype = rD.element_type
     # (1) stmatrix the tile into A's stage 0 (idle after the MMAs), token-major
     #     with the 16 B chunks of each token XOR-swizzled by token % 8.
@@ -747,7 +750,7 @@ def store_tile_to_peers(
     n = cute.size(mC, mode=[0])
     m = cute.size(mC, mode=[1])
     feat_chunks = cta_m // 8
-    chunks = feat_chunks * cta_n
+    chunks = feat_chunks * (cta_n if tokens is None else tokens)
     # The stage as 32-bit words: (word, 16 B chunk, token).
     stage_words = cute.make_tensor(
         cute.recast_ptr(sA.iterator, dtype=cutlass.Uint32),
@@ -758,7 +761,7 @@ def store_tile_to_peers(
         # warp stores whole rows to the peers.
         chunk = c_iter * 128 + epi_tid
         feature_block = chunk % feat_chunks
-        token_in_tile = chunk // feat_chunks
+        token_in_tile = token_begin + chunk // feat_chunks
         token = n_idx * cta_n + token_in_tile
         feature = m_idx * cta_m + feature_block * 8
         if chunk < chunks:

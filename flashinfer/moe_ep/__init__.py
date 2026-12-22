@@ -132,6 +132,12 @@ from .backends.mega.kernel.sm90.fp8_fp8_bf16_push_cuda import (
     Sm90_Fp8_Fp8_Bf16_PushCuda_MegaMoeConfig,
     preprocess_mega_weights as preprocess_sm90_push_fp8_mega_weights,
 )
+from .backends.mega.kernel.sm107.cutedsl_internal import (
+    Sm107_Mxfp4_Mxfp4_Bf16_CutedslInternal_MegaMoeConfig,
+    Sm107_Mxfp8_Mxfp4_Bf16_CutedslInternal_MegaMoeConfig,
+    Sm107_Mxfp8_Mxfp8_Bf16_CutedslInternal_MegaMoeConfig,
+    Sm107_Nvfp4_Nvfp4_Bf16_CutedslInternal_MegaMoeConfig,
+)
 from .backends.mega.kernel.sm107.mxfp4_mxfp4_bf16_cutedsl import (
     Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig,
 )
@@ -191,6 +197,7 @@ from .config import (
     FleetParams,
     HandleParams,
     QuantType,
+    Sm100SharedExpertConfig,
 )
 from .core.bootstrap_utils import (
     bootstrap_comm_group,
@@ -258,6 +265,8 @@ from .weights import (
 )
 
 __all__ = [
+    "Sm100SharedExpertConfig",
+    "Sm100SharedExpertWeights",
     "Sm107SharedExpertConfig",
     "Sm107SharedExpertWeights",
     "AutoConfig",
@@ -343,6 +352,10 @@ __all__ = [
     "CakePrequantizedMoEWeightsWithSharedExpert",
     "NvepConfig",
     "QuantType",
+    "Sm107_Mxfp4_Mxfp4_Bf16_CutedslInternal_MegaMoeConfig",
+    "Sm107_Mxfp8_Mxfp4_Bf16_CutedslInternal_MegaMoeConfig",
+    "Sm107_Mxfp8_Mxfp8_Bf16_CutedslInternal_MegaMoeConfig",
+    "Sm107_Nvfp4_Nvfp4_Bf16_CutedslInternal_MegaMoeConfig",
     "Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig",
     "Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig",
     "Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig",
@@ -546,6 +559,7 @@ from .backends.split.comm.nvlink_two_sided.communication import (  # noqa: E402
     NVLinkTwoSidedAlltoAll,
 )
 
+from .backends.mega.kernel.sm100.shared_expert import Sm100SharedExpertWeights
 from .backends.mega.kernel.sm107.shared_expert import (
     Sm107SharedExpertConfig,
     Sm107SharedExpertWeights,

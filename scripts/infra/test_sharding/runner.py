@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -18,6 +17,7 @@ from typing import Any, Sequence
 
 from .gpu_resources import GpuResources, architecture_environment
 from .discovery import discover, declared_architecture
+from .distributed import has_fixed_rendezvous
 from .estimates import EstimateBook
 from .io import atomic_write_json
 from .junit import (
@@ -61,6 +61,7 @@ from .summary import (
     batch_xml_path,
     exit_code_for_summary,
     exit_code_for_shard,
+    planning_summary,
     publish_summary,
     publish_summary_under_lock,
 )
@@ -809,12 +810,9 @@ def plan_description(plan: Plan, *, workers: int = 1, deadline_seconds: int = 0)
         deadline_seconds=deadline_seconds,
     )
     shard_loads = metrics["estimated_shard_load_ms"]
-    batch_count = 0
-    for unit in plan.units:
-        batch_count += len(unit.batches)
     lines = [
         f"Collected nodes: {len(plan.nodes)}",
-        f"Checkpoint batches: {batch_count}",
+        f"Checkpoint batches: {sum(metrics['batches_by_shard'].values())}",
         f"Logical units: {len(plan.units)}",
         f"External shards: {plan.options.shard_count}",
         "Oversized: "
@@ -822,8 +820,16 @@ def plan_description(plan: Plan, *, workers: int = 1, deadline_seconds: int = 0)
         f"{sum(unit.oversized for unit in plan.units)} units",
     ]
     for index in range(plan.options.shard_count):
-        load = shard_loads[str(index)]
-        lines.append(f"  shard {index}: {load / 1000:.1f}s estimated")
+        key = str(index)
+        load = shard_loads[key]
+        lines.append(
+            f"  shard {index}: {load / 1000:.1f}s estimated, "
+            f"units={metrics['units_by_shard'][key]} "
+            f"batches={metrics['batches_by_shard'][key]} "
+            f"workers={workers} "
+            f"estimated_makespan={metrics['estimated_shard_makespan_ms'][key] / 1000:.1f}s "
+            f"estimated_overhead={metrics['estimated_shard_overhead_ms'][key] / 1000:.1f}s"
+        )
     lines.append(
         f"Estimated makespan at {workers} worker(s) per shard: "
         f"{metrics['estimated_makespan_ms'] / 1000:.1f}s"
@@ -845,11 +851,12 @@ def plan_description(plan: Plan, *, workers: int = 1, deadline_seconds: int = 0)
         f"Estimated process/warm-up overhead: "
         f"{metrics['total_estimated_overhead_ms'] / 1000:.1f}s"
     )
+    coverage = planning_summary(plan)["timing_coverage"]
     lines.append(
-        "Fallbacks: "
-        + ", ".join(
-            f"{name}={count}" for name, count in sorted(plan.fallback_counts.items())
-        )
+        f"Timing coverage (cases): provided={coverage['provided_cases']} "
+        f"default={coverage['default_cases']} "
+        f"other_fallback={coverage['other_fallback_cases']} "
+        f"unclassified={coverage['unclassified_cases']}"
     )
     return "\n".join(lines)
 
@@ -1376,12 +1383,11 @@ class _ShardExecutor:
             else {},
         )
         workers = max(1, min(len(devices), len(queue.pending)))
-        torchrun_prefix = os.environ.get("TORCHRUN_PREFIX")
         # A fixed rendezvous belongs to one group; do not share it concurrently.
-        if os.environ.get("MASTER_PORT") or (
-            torchrun_prefix
-            and any(resources.launcher == "torchrun" for resources in pending_resources)
-            and "--standalone" not in shlex.split(torchrun_prefix)
+        if has_fixed_rendezvous(
+            uses_torchrun=any(
+                resources.launcher == "torchrun" for resources in pending_resources
+            )
         ):
             workers = 1
             write_console(

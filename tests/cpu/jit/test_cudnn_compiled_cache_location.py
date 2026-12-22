@@ -4,6 +4,7 @@
 and never overrides a location the user chose."""
 
 import pytest
+import torch
 
 from flashinfer import utils
 from flashinfer.jit import env as jit_env
@@ -29,6 +30,14 @@ def test_unset_points_the_cache_under_flashinfer_cache_dir(monkeypatch, calls):
     assert calls == [expected]
     utils._configure_cudnn_compiled_cache()
     assert len(calls) == 1
+
+
+def test_batch_invariant_gemm_configures_cache_without_a_handle(monkeypatch, calls):
+    from flashinfer.gemm import gemm_base
+
+    monkeypatch.delenv("CUDNN_FRONTEND_COMPILED_CACHE", raising=False)
+    assert gemm_base._cudnn_graph_handle(torch.device("cuda:0"), True) is None
+    assert calls == [jit_env.FLASHINFER_CACHE_DIR / "cudnn_frontend" / "compiled_plans"]
 
 
 def test_a_user_location_is_never_overridden(monkeypatch, calls, tmp_path):
