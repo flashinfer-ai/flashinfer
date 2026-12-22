@@ -81,6 +81,83 @@ def test_provider_hit_with_jit_disabled(cache, monkeypatch):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
+    ("dsl_name", "setting"),
+    [("CuTeDSL", "enable_assertions"), ("CuteExperimentalDSL", "lineinfo")],
+)
+def test_compile_environment_isolates_provider_and_jit_objects(
+    cache, monkeypatch, dsl_name, setting
+):
+    cutlass_dsl = pytest.importorskip("cutlass.cutlass_dsl.cutlass")
+    original = _spec(payload=b"original")
+    assert original.build_and_load() == b"original"
+    _install_provider(monkeypatch, cache / "provider", [original])
+
+    environment = getattr(cutlass_dsl, dsl_name)._get_dsl().envar
+    with monkeypatch.context() as alternate:
+        alternate.setattr(environment, setting, not getattr(environment, setting))
+        changed = _spec(payload=b"alternate")
+        assert changed.symbol == original.symbol
+        assert not changed.is_compiled
+        assert changed.build_and_load() == b"alternate"
+
+    assert _spec().build_and_load() == b"provider"
+    monkeypatch.setattr(jit_env, "FLASHINFER_AOT_PROVIDERS", ())
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+    assert _spec().build_and_load() == b"original"
+    with monkeypatch.context() as alternate:
+        alternate.setattr(environment, setting, not getattr(environment, setting))
+        assert _spec().build_and_load() == b"alternate"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("setting", ["auto_m2s", "tolerate_m2m"])
+def test_legacy_frontend_settings_isolate_cache_objects(cache, monkeypatch, setting):
+    cutlass_dsl = pytest.importorskip("cutlass.cutlass_dsl.cutlass")
+    environment = cutlass_dsl.CuTeDSL._get_dsl().envar
+    if not hasattr(environment, setting):
+        pytest.skip(f"compiler does not expose {setting}")
+    # Exercise the 4.7 fallback on newer wheels too.
+    for dsl in (cutlass_dsl.CuTeDSL, cutlass_dsl.CuteExperimentalDSL):
+        monkeypatch.setattr(
+            type(dsl._get_dsl().envar), "cache_key_str", None, raising=False
+        )
+
+    original = _spec(payload=b"original")
+    assert original.build_and_load() == b"original"
+    with monkeypatch.context() as alternate:
+        alternate.setattr(environment, setting, not getattr(environment, setting))
+        changed = _spec(payload=b"alternate")
+        assert not changed.is_compiled
+        assert changed.build_and_load() == b"alternate"
+
+    assert _spec().try_load() == b"original"
+
+
+@pytest.mark.cpu_only
+def test_provider_key_is_independent_of_cutlass_wheel_location(cache, monkeypatch):
+    cutlass = pytest.importorskip("cutlass")
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
+
+    def relocate_wheel(prefix, cuda_variant):
+        wheel = cache / prefix / "nvidia_cutlass_dsl"
+        monkeypatch.setattr(
+            cutlass, "__file__", str(wheel / "dsl_packages/cutlass/__init__.py")
+        )
+        library = wheel / cuda_variant / "lib/libcute_dsl_runtime.so"
+        for dsl in (CuTeDSL, CuteExperimentalDSL):
+            monkeypatch.setattr(dsl._get_dsl().envar, "shared_libs", str(library))
+
+    relocate_wheel("builder", "cu13")
+    _install_provider(monkeypatch, cache / "provider", [_spec()])
+    relocate_wheel("consumer", "cu13")
+    assert _spec().build_and_load() == b"provider"
+
+    relocate_wheel("consumer", "cu12")
+    assert not _spec().is_compiled
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
     "case",
     ["other_kernel", "other_source", "other_arch", "other_dsl", "tvm_ffi_off"],
 )
@@ -168,6 +245,12 @@ def _fake_configs(arch):
 
 @pytest.mark.cpu_only
 def test_package_then_serve(cache, monkeypatch):
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
+
+    # AOT sets the architecture in both DSLs before import in its spawned
+    # workers. Mirror that in this already initialized consumer process.
+    for dsl in (CuTeDSL, CuteExperimentalDSL):
+        monkeypatch.setattr(dsl._get_dsl().envar, "arch", "sm_103a")
     operation = cute_dsl_aot.CuteDslAOTOperation(
         "fam", frozenset({"sm103a"}), _fake_configs, make_fake_spec
     )
@@ -175,8 +258,9 @@ def test_package_then_serve(cache, monkeypatch):
     summary = cute_dsl_aot.compile_and_package_cute_dsl(
         "sm103a", out, [operation], workers=1
     )
-    assert summary == {"fam_sm103a_cute_dsl": 2}
-    module_dir = out / "fam_sm103a_cute_dsl"
+    spec = make_fake_spec(("k0", ""))
+    assert summary == {spec.module_dir_name: 2}
+    module_dir = out / spec.module_dir_name
     assert json.loads((module_dir / "meta.json").read_text()) == (
         make_fake_spec(("k0", "")).provider_meta
     )
@@ -187,6 +271,15 @@ def test_package_then_serve(cache, monkeypatch):
     )
     monkeypatch.setattr(jit_env, "FLASHINFER_AOT_PROVIDERS", (provider,))
     cute_dsl_core._read_provider_meta.cache_clear()
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+    # The selected device still matches the provider, while one live
+    # compiler can follow a different first visible device on a mixed host.
+    with monkeypatch.context() as mixed:
+        mixed.setattr(CuTeDSL._get_dsl().envar, "arch", "sm_100a")
+        mixed_spec = make_fake_spec(("k0", ""))
+        assert mixed_spec.expected_meta["arch"] == "sm103a"
+        with pytest.raises(cute_dsl_core.MissingJITCacheError):
+            mixed_spec.build_and_load()
     for name, payload in (("k0", b"zero"), ("k1", b"one")):
         spec = cute_dsl_core.JitSpecCuteDsl(
             "fam", name, lambda: pytest.fail("compiled"), "src"

@@ -18,6 +18,7 @@ Utilities for the FlashInfer Prims-TS integration.
 
 import importlib.util
 import os
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -57,3 +58,42 @@ def is_prims_ts_arch_available(major: int, minor: int) -> bool:
 
 def get_prims_ts_compile_options() -> str:
     return os.environ.get("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 2")
+
+
+def prims_ts_compile_dump_requested() -> bool:
+    """Whether the standard CuTe DSL compiler would dump artifacts on a build."""
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    environment = CuTeDSL._get_dsl().envar
+    if environment.keep_ir or environment.keep_ir_clean:
+        return True
+    return _compiler_options_request_dump(
+        get_prims_ts_compile_options(),
+        environment.compiler_opt,
+        (environment.keep_ptx, environment.keep_cubin, environment.keep_sass),
+    )
+
+
+@lru_cache(maxsize=32)
+def _compiler_options_request_dump(
+    options: str, environment_options: str, keep_files: tuple[bool, bool, bool]
+) -> bool:
+    from cutlass.base_dsl.compiler import (
+        KeepCUBIN,
+        KeepPTX,
+        KeepSASS,
+        _parse_compile_options_from_str,
+    )
+
+    # Match CompileOptions.apply_envar_settings without resolving device info
+    # or dump paths. Only the three artifact flags matter here.
+    compile_options = _parse_compile_options_from_str(options)
+    artifact_options = [
+        compile_options.options[option] for option in (KeepPTX, KeepCUBIN, KeepSASS)
+    ]
+    for option, keep in zip(artifact_options, keep_files, strict=True):
+        if keep:
+            option.value = True
+    if environment_options:
+        compile_options._apply_opt_string(environment_options)
+    return any(option.value for option in artifact_options)

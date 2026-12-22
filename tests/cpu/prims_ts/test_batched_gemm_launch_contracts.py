@@ -17,10 +17,15 @@ from dataclasses import replace
 import gc
 import weakref
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
+import torch
 
+from flashinfer.jit import cute_dsl_core
+from flashinfer.jit.core import MissingJITCacheError
 from flashinfer.prims_ts.batched_gemm import batched_gemm_run as runner
+from flashinfer.prims_ts.batched_gemm import compile_cache as gemm_cache
 from flashinfer.prims_ts.batched_gemm.batched_gemm_config import make_config
 from tests.cpu.prims_ts.test_moe_compile_cache import _fake_launch_io
 
@@ -31,6 +36,145 @@ def _io(**options):
     io = _fake_launch_io()
     io["cfg"] = make_config(sm_arch=107, **options)
     return io
+
+
+def test_standalone_gemm_respects_disabled_jit_on_cache_miss(monkeypatch, tmp_path):
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm107a")
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    monkeypatch.delenv("FLASHINFER_PRIMS_TS_REENCODE_TMA", raising=False)
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 2")
+    monkeypatch.setenv("CUTE_DSL_KEEP_PTX", "0")
+    environment = CuTeDSL._get_dsl().envar
+    arch_field = "_arch" if "_arch" in vars(environment) else "arch"
+    monkeypatch.setattr(environment, arch_field, "sm_107a")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 7))
+    monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path / "jit")
+    monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
+    monkeypatch.setattr(gemm_cache, "_kernel_source_sha256", lambda: "sources")
+    prepare = mock.Mock()
+    descriptor_bytes = b"descriptor preparation object"
+    descriptor_compiler = mock.Mock(
+        return_value=SimpleNamespace(dump_to_object=lambda _: descriptor_bytes)
+    )
+    monkeypatch.setattr(runner.cute, "compile", descriptor_compiler)
+
+    def load_object(self, path):
+        contents = path.read_bytes()
+        return prepare if contents == descriptor_bytes else contents
+
+    monkeypatch.setattr(
+        cute_dsl_core.JitSpecCuteDsl,
+        "_load_object",
+        load_object,
+    )
+    object_bytes = b"standalone GEMM object"
+    compiler = mock.Mock(
+        return_value=SimpleNamespace(dump_to_object=lambda _: object_bytes)
+    )
+    monkeypatch.setattr(runner, "_compile_gemm", compiler)
+    io = _io()
+
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+    with pytest.raises(MissingJITCacheError) as miss:
+        runner._compile_for_launch(io, None)
+    assert miss.value.spec.module_name == "prims_ts_batched_gemm"
+    assert miss.value.spec.kernel_name.startswith("prepare_descriptors_")
+    descriptor_compiler.assert_not_called()
+    compiler.assert_not_called()
+
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT")
+    assert runner._compile_for_launch(io, None) == object_bytes
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+    fresh_io = _io()
+    assert runner._compile_for_launch(fresh_io, None) == object_bytes
+    assert prepare.call_count == 2
+    assert fresh_io["tma_desc_storage_dp"] is not io["tma_desc_storage_dp"]
+    next(tmp_path.rglob("gemm_sm*.o")).unlink()
+    with pytest.raises(MissingJITCacheError) as gemm_miss:
+        runner._compile_for_launch(_io(), None)
+    assert gemm_miss.value.spec.kernel_name.startswith("gemm_")
+
+    # The standalone kernel may inspect raw fields that MoE normalizes.
+    raw_x = io["cfg"].preferred_cluster_shape[0]
+    explicit_cluster_io = _io(cluster_dim_x=raw_x)
+    assert (
+        explicit_cluster_io["cfg"].compile_signature() == io["cfg"].compile_signature()
+    )
+    with pytest.raises(MissingJITCacheError) as implicit_miss:
+        runner._compile_for_launch(_io(), None, reencode_tma=True)
+    with pytest.raises(MissingJITCacheError) as explicit_miss:
+        runner._compile_for_launch(explicit_cluster_io, None, reencode_tma=True)
+    implicit_name = implicit_miss.value.spec.kernel_name
+    explicit_name = explicit_miss.value.spec.kernel_name
+    assert implicit_name.startswith("gemm_") and explicit_name.startswith("gemm_")
+    assert implicit_name != explicit_name
+    descriptor_compiler.assert_called_once()
+    compiler.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "require_persistent,has_entry_point",
+    [(False, True), (True, True), (False, False)],
+    ids=["usable-kernel", "prefill", "no-entry-point"],
+)
+def test_standalone_gemm_handles_reload_failure(
+    monkeypatch, tmp_path, require_persistent, has_entry_point
+):
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 7))
+    monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path / "jit")
+    monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
+    monkeypatch.setattr(runner, "prims_ts_compile_dump_requested", lambda: False)
+    loader = mock.Mock(side_effect=OSError("injected reload failure"))
+    monkeypatch.setattr(cute_dsl_core.JitSpecCuteDsl, "_load_object", loader)
+    compiled = mock.Mock(capi_func=object() if has_entry_point else None)
+    compiled.dump_to_object.return_value = b"standalone GEMM object"
+    compiler = mock.Mock(return_value=compiled)
+    monkeypatch.setattr(runner, "_compile_gemm", compiler)
+
+    options = dict(reencode_tma=True, require_persistent=require_persistent)
+    if require_persistent or not has_entry_point:
+        with pytest.raises(OSError, match="injected reload failure"):
+            runner._compile_for_launch(_io(), None, **options)
+    else:
+        assert runner._compile_for_launch(_io(), None, **options) is compiled
+    compiler.assert_called_once()
+    loader.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("legacy_flag", "options", "environment_options"),
+    [
+        (True, "--opt-level 2", ""),
+        (False, '"--keep-ptx"', ""),
+        (False, "--opt-level 2", "dump-ptx-path"),
+    ],
+)
+def test_standalone_gemm_dump_request_bypasses_persistence(
+    monkeypatch, legacy_flag, options, environment_options
+):
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    compiler_environment = CuTeDSL._get_dsl().envar
+    monkeypatch.setattr(compiler_environment, "keep_ptx", legacy_flag)
+    monkeypatch.setattr(compiler_environment, "compiler_opt", environment_options)
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", options)
+    monkeypatch.setattr(
+        runner, "_prepare_tma_descriptors", lambda *args, **kwargs: None
+    )
+    cache = mock.Mock(side_effect=AssertionError("dump request reached the disk cache"))
+    monkeypatch.setattr(gemm_cache, "build_and_load_gemm", cache)
+    kernel = object()
+    compiler = mock.Mock(return_value=kernel)
+    monkeypatch.setattr(runner, "_compile_gemm", compiler)
+
+    io = _io()
+    assert runner._compile_for_launch(io, None) is kernel
+    compiler.assert_called_once_with(io, None)
+    cache.assert_not_called()
 
 
 @pytest.mark.parametrize("sm_arch", [100, 103])
@@ -216,7 +360,7 @@ def test_executable_rejects_descriptor_mode_change(monkeypatch, reencode):
         runner.torch.cuda, "Stream", lambda: SimpleNamespace(cuda_stream=0)
     )
 
-    def prepare(io, stream, *, reencode_tma=None):
+    def prepare(io, stream, *, reencode_tma=None, persist=False):
         io["_reencode_tma"] = (
             runner._env_flag_enabled("FLASHINFER_PRIMS_TS_REENCODE_TMA")
             if reencode_tma is None
@@ -273,12 +417,9 @@ def test_executable_rejects_configuration_change_before_preparation(monkeypatch)
 
 @pytest.mark.parametrize("reencode", [False, True])
 def test_run_binds_compiled_mode_across_environment_change(monkeypatch, reencode):
-    from cutlass.cutlass_dsl import BaseDSL
-
-    monkeypatch.setattr(BaseDSL, "enable_pyir", contextlib.nullcontext)
     preparations, launches, reads = [], [], []
     monkeypatch.setattr(
-        runner.cute, "compile", lambda *args, **kwargs: preparations.append
+        gemm_cache, "build_and_load_gemm", lambda *args, **kwargs: preparations.append
     )
     flag = "FLASHINFER_PRIMS_TS_REENCODE_TMA"
     monkeypatch.setenv(flag, str(int(reencode)))

@@ -1288,7 +1288,13 @@ def _make_compile_fn(
     has_bias: bool,
     out_dtype=_torch.bfloat16,
 ):
+    from cutlass.cutlass_dsl.cutlass import CuteExperimentalDSL
+
+    from ...jit.cute_dsl_core import _require_cute_dsl_compile_target
+
     def compile_fn():
+        _require_cute_dsl_compile_target(CuteExperimentalDSL._get_dsl().envar)
+
         # Fake operands with the layouts ``_from_dlpack`` gives the runtime
         # tensors (row-major, 32-byte aligned, M and N dynamic): no device memory.
         def fake(shape, tensor_dtype=dtype):
