@@ -895,6 +895,7 @@ kernel_cake_fused_moe_w4a16_0b00013b06119e105c73(const __grid_constant__ CUtenso
                 if (s_1 > 0) {
                     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
                     asm volatile("tcgen05.fence::before_thread_sync;");
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     asm volatile("barrier.sync 2, 256;" ::: "memory");
                     asm volatile("tcgen05.fence::after_thread_sync;");
                     if (warp == 8) {
@@ -941,6 +942,7 @@ kernel_cake_fused_moe_w4a16_0b00013b06119e105c73(const __grid_constant__ CUtenso
             if (total > 0) {
                 asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
                 asm volatile("tcgen05.fence::before_thread_sync;");
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 asm volatile("barrier.sync 2, 256;" ::: "memory");
                 if (warp == 8) {
                     if (elect_sync()) {

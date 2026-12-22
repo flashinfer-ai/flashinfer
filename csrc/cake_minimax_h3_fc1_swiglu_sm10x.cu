@@ -420,8 +420,9 @@ kernel_minimax_h3_fc1_swiglu_bf16(const __grid_constant__ CUtensorMap A, const _
                         int off_k = iter_k * BLOCK_K;
                         tma_3d_gmem2smem_cta2(smem_a_addr + load_stage * 32768, (&A), 0, off_m, off_k / 64, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         tma_3d_gmem2smem_cta2(smem_b_addr + load_stage * 32768, (&B), 0, weight_row_base + off_n, off_k / 64, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
+                        // TMA complete_tx publishes the payload. This arrival only counts bytes.
                         asm volatile(
-                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%0], %1;"
+                            "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
                             :: "r"((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF), "r"((uint32_t)(32768)) : "memory");
                         load_stage += 1;
                         if (load_stage == 7) { load_stage = 0; _phase_mma_done ^= 1; }
@@ -1030,8 +1031,9 @@ kernel_minimax_h3_fc1_swiglu_e4m3(const __grid_constant__ CUtensorMap A, const _
                         tma_3d_gmem2smem_cta2(smem_sfa_all_addr + load_stage * 47616, (&SFA), 0, 0, sfa_tile_row + iter_k, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         tma_3d_gmem2smem_cta2(smem_v6_addr + load_stage * 47616, (&SFB), 0, 0, sfb_tile_row0 + iter_k, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         tma_3d_gmem2smem_cta2(smem_v7_addr + load_stage * 47616, (&SFB), 0, 0, sfb_tile_row1 + iter_k, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
+                        // TMA complete_tx publishes the payload. This arrival only counts bytes.
                         asm volatile(
-                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%0], %1;"
+                            "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
                             :: "r"((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF), "r"((uint32_t)(47616)) : "memory");
                         load_stage += 1;
                         if (load_stage == 4) { load_stage = 0; _phase_mma_done ^= 1; }
@@ -1803,8 +1805,9 @@ kernel_minimax_h3_fc1_swiglu_e2m1(const __grid_constant__ CUtensorMap A, const _
                         tma_3d_gmem2smem_cta2(smem_sfa_all_addr + load_stage * 55296, (&SFA), 0, 0, sfa_tile_row + k_set_base, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         tma_3d_gmem2smem_cta2(smem_v5_addr + load_stage * 55296, (&SFB), 0, 0, sfb_tile_row0 + k_set_base, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
                         tma_3d_gmem2smem_cta2(smem_v6_addr + load_stage * 55296, (&SFB), 0, 0, sfb_tile_row1 + k_set_base, ((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF));
+                        // TMA complete_tx publishes the payload. This arrival only counts bytes.
                         asm volatile(
-                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%0], %1;"
+                            "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
                             :: "r"((tma_full_addr + (load_stage) * 8) & 0xFEFFFFFF), "r"((uint32_t)(55296)) : "memory");
                         load_stage += 1;
                         if (load_stage == 4) { load_stage = 0; _phase_mma_done ^= 1; }

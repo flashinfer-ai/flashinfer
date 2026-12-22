@@ -219,6 +219,32 @@ def test_deco_fp8_attention_dense(
 
 
 @pytest.mark.parametrize("head_dim", [128, 64])
+@pytest.mark.parametrize(
+    "rank,v_smooth",
+    [(0, "head"), (16, "head"), (16, "block"), (32, "head"), (32, "block")],
+)
+def test_deco_fp8_attention_cluster_tail(
+    head_dim: int, rank: int, v_smooth: str
+) -> None:
+    """Exercise unused slots and wraparound in each two-CTA attention program."""
+    target = _current_target()
+    if target == "sm_90a" or (target == "sm_107a" and rank == 16):
+        pytest.skip("No two-CTA program for this target and rank")
+
+    # A single Q row leaves a Q stage unused. The KV ring has 3, 4 or 5
+    # stages depending on the program, so exercise both sides of every wrap.
+    for skv in (64, 2049):
+        q, k, v = _make_dit_qkv(1, 1, skv, 4, 2, head_dim, regime="randn", seed=17)
+        out = flashinfer.deco_fp8_attention(
+            q, k, v, causal=True, rank=rank, v_smooth=v_smooth, backend="cake"
+        )
+        ref = _exact_attention_dense(
+            q, k, v, layout="NHD", causal=True, scale=head_dim**-0.5
+        )
+        assert _rel_l2(out, ref) < 0.08
+
+
+@pytest.mark.parametrize("head_dim", [128, 64])
 @pytest.mark.parametrize("causal", [False, True])
 def test_deco_fp8_attention_varlen_gqa(head_dim: int, causal: bool) -> None:
     target = _current_target()

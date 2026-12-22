@@ -456,8 +456,9 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                                    "r"(((full_addr + (ring) * 8) & 0xFEFFFFFF)), "h"((uint16_t)(10)) : "memory");
                         }
                         if (pair_rank_1 == 0) {
+                            // TMA complete_tx publishes the payload. This arrival only counts bytes.
                             asm volatile(
-                                "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%0], %1;"
+                                "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
                                 :: "r"((full_addr + (ring) * 8) & 0xFEFFFFFF), "r"((uint32_t)(34816)) : "memory");
                         }
                         ring += 1;

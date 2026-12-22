@@ -2107,8 +2107,9 @@ kernel_cake_deco_fp8_attention_3a9eedbc951235027c05(const __grid_constant__ CUte
                 if (num_blocks_3 > 0) {
                     mbarrier_wait_cluster(q_empty_addr + (q_stage_1) * 8, _phase_q_empty);
                     if (elect_sync()) {
+                        // TMA complete_tx publishes the payload. This arrival only counts bytes.
                         asm volatile(
-                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%0], %1;"
+                            "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
                             :: "r"((q_full_addr + (q_stage_1) * 8) & 0xFEFFFFFF), "r"((uint32_t)(20480)) : "memory");
                         int q_row_cta = q0_3 + cta_rank * 128;
                         tma_3d_gmem2smem_cta2(smem_q_addr + q_stage_1 * 20480, (&Q8), 0, q_row_cta, bh_q_3, ((q_full_addr + (q_stage_1) * 8) & 0xFEFFFFFF));
@@ -2124,8 +2125,9 @@ kernel_cake_deco_fp8_attention_3a9eedbc951235027c05(const __grid_constant__ CUte
                         mbarrier_wait_cluster_hint(kv_empty_addr + (load_stage) * 8, _phase_kv_empty, 1000000);
                         if (elect_sync()) {
                             int nbytes = ((s < num_blocks_3) ? k_tx_bytes : 0) + ((s >= lag) ? v_tx_bytes : 0);
+                            // TMA complete_tx publishes the payload. This arrival only counts bytes.
                             asm volatile(
-                                "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%0], %1;"
+                                "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
                                 :: "r"((kv_full_addr + (load_stage) * 8) & 0xFEFFFFFF), "r"((uint32_t)(nbytes)) : "memory");
                             if (s < num_blocks_3) {
                                 int k_row_cta_0 = s * 256 + cta_rank * 64;

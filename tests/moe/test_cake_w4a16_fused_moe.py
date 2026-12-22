@@ -232,28 +232,25 @@ class _ieee_fp32:
 
     def __enter__(self):
         m = torch.backends.cuda.matmul
-        self.saved = (
-            m.allow_tf32,
-            m.allow_bf16_reduced_precision_reduction,
-            torch.backends.cudnn.allow_tf32,
-        )
-        m.allow_tf32 = False
-        m.allow_bf16_reduced_precision_reduction = False
-        torch.backends.cudnn.allow_tf32 = False
+        # Mixing the legacy and per-backend TF32 settings breaks the next
+        # reference call on PyTorch versions that check their consistency.
         if hasattr(m, "fp32_precision"):
             self.saved_precision = m.fp32_precision
             m.fp32_precision = "ieee"
+        else:
+            self.saved_tf32 = m.allow_tf32
+            m.allow_tf32 = False
+        self.saved_reduction = m.allow_bf16_reduced_precision_reduction
+        m.allow_bf16_reduced_precision_reduction = False
         return self
 
     def __exit__(self, *exc):
         m = torch.backends.cuda.matmul
-        (
-            m.allow_tf32,
-            m.allow_bf16_reduced_precision_reduction,
-            torch.backends.cudnn.allow_tf32,
-        ) = self.saved
+        m.allow_bf16_reduced_precision_reduction = self.saved_reduction
         if hasattr(self, "saved_precision"):
             m.fp32_precision = self.saved_precision
+        else:
+            m.allow_tf32 = self.saved_tf32
 
 
 @torch.no_grad()
