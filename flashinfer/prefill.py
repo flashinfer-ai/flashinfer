@@ -5072,8 +5072,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
         the mask mode :meth:`plan` will run, so pass the same ``causal`` and
         ``window_left`` as to :meth:`plan`: ``causal`` defaults to ``False``
         here as it does there (the non-causal class, which takes no window), a
-        causal plan is sized with ``causal=True``, and an input :meth:`plan`
-        refuses raises the same
+        causal plan is sized with ``causal=True``, and inputs rejected by :meth:`plan`
+        trigger the same
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` here.
 
         Parameters
