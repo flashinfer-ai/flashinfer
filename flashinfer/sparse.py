@@ -1325,6 +1325,7 @@ class BlockSparseAttentionWrapper:
                 args.append(0)  # num_colocated_ctas
                 args.append(0)  # uniform_q_len
                 args.append(False)  # fixed_uniform_q_len
+                args.append(0)  # split_kv_headroom
             self._plan_info = self._cached_module.plan(
                 *args,
             )
@@ -2099,6 +2100,7 @@ class VariableBlockSparseAttentionWrapper:
             args.append(0)  # num_colocated_ctas
             args.append(0)  # uniform_q_len
             args.append(False)  # fixed_uniform_q_len
+            args.append(0)  # split_kv_headroom
         self._plan_info = self._cached_module.plan(
             *args,
         )

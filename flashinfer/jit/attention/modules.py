@@ -444,6 +444,11 @@ def get_pod_uri(
     )
 
 
+# AOT artifacts are matched by module name, not by signature. Bump this tag when the arguments of the fa2 plan or
+# workspace_size entry point change, so that a module prebuilt with the old ones is rebuilt instead of loaded.
+_FA2_PLAN_ABI_TAG = "_planabi2"
+
+
 def get_batch_prefill_uri(
     backend: str,
     dtype_q: torch.dtype,
@@ -470,6 +475,7 @@ def get_batch_prefill_uri(
         f"use_logits_cap_{use_logits_soft_cap}_"
         f"f16qk_{use_fp16_qk_reduction}"
         + ("_token_head_sf" if use_token_head_sf else "")
+        + (_FA2_PLAN_ABI_TAG if backend == "fa2" else "")
         + ("_sm90" if backend == "fa3" else "")
     )
 
@@ -492,7 +498,9 @@ def get_batch_prefill_attention_sink_uri(
         f"dtype_idx_{filename_safe_dtype_map[dtype_idx]}_"
         f"head_dim_qk_{head_dim_qk}_"
         f"head_dim_vo_{head_dim_vo}_"
-        f"use_swa_{use_sliding_window}_" + ("_sm90" if backend == "fa3" else "")
+        f"use_swa_{use_sliding_window}_"
+        + (_FA2_PLAN_ABI_TAG if backend == "fa2" else "")
+        + ("_sm90" if backend == "fa3" else "")
     )
 
 

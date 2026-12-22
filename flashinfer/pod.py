@@ -438,6 +438,7 @@ class PODWithPagedKVCacheWrapper:
             0,  # num_colocated_ctas
             0,  # uniform_q_len
             False,  # fixed_uniform_q_len
+            0,  # split_kv_headroom
         )
 
         self._indptr_type = indptr.dtype
@@ -1083,6 +1084,7 @@ class BatchPODWithPagedKVCacheWrapper:
             0,  # num_colocated_ctas
             0,  # uniform_q_len
             False,  # fixed_uniform_q_len
+            0,  # split_kv_headroom
         )
 
         num_colocated_ctas = self._plan_info_d[0]
@@ -1111,6 +1113,7 @@ class BatchPODWithPagedKVCacheWrapper:
             num_colocated_ctas,
             0,  # uniform_q_len
             False,  # fixed_uniform_q_len
+            0,  # split_kv_headroom
         )
         self._indptr_type = kv_indptr_p.dtype
         self._pos_encoding_mode = pos_encoding_mode

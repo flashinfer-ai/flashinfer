@@ -561,7 +561,8 @@ inline auto PrefillSplitQOKVIndptr(IdType* qo_indptr_h, IdType* kv_indptr_h,
                                    bool enable_cuda_graph, int32_t window_left,
                                    int32_t fixed_split_size, bool disable_split_kv,
                                    int64_t uniform_q_len, bool fixed_uniform_q_len,
-                                   uint32_t head_dim_qk = 0, uint32_t kv_dtype_bytes = 2) {
+                                   uint32_t head_dim_qk = 0, uint32_t kv_dtype_bytes = 2,
+                                   int64_t split_kv_headroom = 0) {
   std::vector<IdType> request_indices, qo_tile_indices, kv_tile_indices, merge_indptr, o_indptr;
   merge_indptr.push_back(0);
   o_indptr.push_back(0);
@@ -634,6 +635,17 @@ inline auto PrefillSplitQOKVIndptr(IdType* qo_indptr_h, IdType* kv_indptr_h,
     for (uint32_t i = 0; i < batch_size; ++i) {
       total_num_tiles_q += ceil_div(packed_qo_len_arr[i], cta_tile_q);
     }
+  }
+
+  // split_kv_headroom: let the split-KV search use up to total_num_tiles_q + split_kv_headroom work
+  // items per KV head, also when that is above the budget of 2 CTAs per SM. Past that budget
+  // nothing is split, so in a batch of many short requests and one long one, the long request's KV
+  // is read by one CTA per head and sets the duration of the whole call. The raised budget depends
+  // only on the tile count, which is fixed for a CUDA graph, so every plan of a graph has the same
+  // grid.
+  if (split_kv_headroom > 0 && !disable_split_kv && fixed_split_size <= 0) {
+    max_batch_size_if_split = static_cast<uint32_t>(std::max<int64_t>(
+        max_batch_size_if_split, static_cast<int64_t>(total_num_tiles_q) + split_kv_headroom));
   }
 
   // Calculate the actual needed CTA when considering sliding window
@@ -791,7 +803,7 @@ inline cudaError_t PrefillPlanImpl(
     int64_t num_colocated_ctas,  // for POD attention, limit prefill
                                  // splits by #colocated decode CTAs
     int64_t uniform_q_len, bool fixed_uniform_q_len, cudaStream_t stream,
-    uint32_t kv_dtype_bytes = 2) {
+    uint32_t kv_dtype_bytes = 2, int64_t split_kv_headroom = 0) {
   (void)sizeof_dtype_o;
   if (num_qo_heads % num_kv_heads != 0) {
     std::ostringstream err_msg;
@@ -816,7 +828,8 @@ inline cudaError_t PrefillPlanImpl(
       PrefillSplitQOKVIndptr(qo_indptr_h, kv_indptr_h, total_num_rows, batch_size, num_qo_heads,
                              num_kv_heads, head_dim_vo, page_size, max_batch_size_if_split,
                              enable_cuda_graph, window_left, fixed_split_size, disable_split_kv,
-                             uniform_q_len, fixed_uniform_q_len, head_dim_qk, kv_dtype_bytes);
+                             uniform_q_len, fixed_uniform_q_len, head_dim_qk, kv_dtype_bytes,
+                             split_kv_headroom);
 
   plan_info.cta_tile_q = cta_tile_q;
   plan_info.total_num_rows = total_num_rows;
@@ -959,16 +972,16 @@ inline cudaError_t PrefillPlan(void* float_buffer, size_t float_workspace_size_i
                                int64_t num_colocated_ctas,  // for POD attention, limit prefill
                                                             // splits by #colocated decode CTAs
                                int64_t uniform_q_len, bool fixed_uniform_q_len, cudaStream_t stream,
-                               uint32_t kv_dtype_bytes = 2) {
+                               uint32_t kv_dtype_bytes = 2, int64_t split_kv_headroom = 0) {
   size_t used_float_workspace_size = 0;
   size_t used_int_workspace_size = 0;
-  return PrefillPlanImpl<true>(used_float_workspace_size, used_int_workspace_size, float_buffer,
-                               float_workspace_size_in_bytes, int_buffer, page_locked_int_buffer,
-                               int_workspace_size_in_bytes, plan_info, qo_indptr_h, kv_indptr_h,
-                               total_num_rows, batch_size, num_qo_heads, num_kv_heads, head_dim_qk,
-                               head_dim_vo, page_size, enable_cuda_graph, sizeof_dtype_o,
-                               window_left, fixed_split_size, disable_split_kv, num_colocated_ctas,
-                               uniform_q_len, fixed_uniform_q_len, stream, kv_dtype_bytes);
+  return PrefillPlanImpl<true>(
+      used_float_workspace_size, used_int_workspace_size, float_buffer,
+      float_workspace_size_in_bytes, int_buffer, page_locked_int_buffer,
+      int_workspace_size_in_bytes, plan_info, qo_indptr_h, kv_indptr_h, total_num_rows, batch_size,
+      num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo, page_size, enable_cuda_graph,
+      sizeof_dtype_o, window_left, fixed_split_size, disable_split_kv, num_colocated_ctas,
+      uniform_q_len, fixed_uniform_q_len, stream, kv_dtype_bytes, split_kv_headroom);
 }
 
 template <typename IdType>
@@ -978,16 +991,18 @@ inline cudaError_t PrefillPlanWorkspaceSize(
     uint32_t num_kv_heads, uint32_t head_dim_qk, uint32_t head_dim_vo, uint32_t page_size,
     bool enable_cuda_graph, uint32_t sizeof_dtype_o, int32_t window_left, int32_t fixed_split_size,
     bool disable_split_kv, int64_t num_colocated_ctas, int64_t uniform_q_len,
-    bool fixed_uniform_q_len, cudaStream_t stream, uint32_t kv_dtype_bytes = 2) {
+    bool fixed_uniform_q_len, cudaStream_t stream, uint32_t kv_dtype_bytes = 2,
+    int64_t split_kv_headroom = 0) {
   PrefillPlanInfo plan_info;
-  return PrefillPlanImpl<false>(
-      float_workspace_size_in_bytes, int_workspace_size_in_bytes,
-      /*float_buffer=*/nullptr, /*float_workspace_size_in_bytes=*/0,
-      /*int_buffer=*/nullptr, /*page_locked_int_buffer=*/nullptr,
-      /*int_workspace_size_in_bytes=*/0, plan_info, qo_indptr_h, kv_indptr_h, total_num_rows,
-      batch_size, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo, page_size,
-      enable_cuda_graph, sizeof_dtype_o, window_left, fixed_split_size, disable_split_kv,
-      num_colocated_ctas, uniform_q_len, fixed_uniform_q_len, stream, kv_dtype_bytes);
+  return PrefillPlanImpl<false>(float_workspace_size_in_bytes, int_workspace_size_in_bytes,
+                                /*float_buffer=*/nullptr, /*float_workspace_size_in_bytes=*/0,
+                                /*int_buffer=*/nullptr, /*page_locked_int_buffer=*/nullptr,
+                                /*int_workspace_size_in_bytes=*/0, plan_info, qo_indptr_h,
+                                kv_indptr_h, total_num_rows, batch_size, num_qo_heads, num_kv_heads,
+                                head_dim_qk, head_dim_vo, page_size, enable_cuda_graph,
+                                sizeof_dtype_o, window_left, fixed_split_size, disable_split_kv,
+                                num_colocated_ctas, uniform_q_len, fixed_uniform_q_len, stream,
+                                kv_dtype_bytes, split_kv_headroom);
 }
 
 inline float cost_function(int qo_len, int kv_len) { return 2 * float(qo_len) + kv_len; }
