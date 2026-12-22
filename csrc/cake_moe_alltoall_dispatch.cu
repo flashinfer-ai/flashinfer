@@ -473,6 +473,36 @@ void moe_a2a_prepare_combine_launch(MoeA2ACombineParams const& params) {
       params.ep_rank, params.enable_pdl);
 }
 
+namespace {
+
+__global__ void publishCombineWithoutWait(uint8_t* workspace, uint64_t stride, uint64_t flag_offset,
+                                          uint64_t completion_offset, int rank, int size,
+                                          uint64_t active_ranks) {
+  int const target = threadIdx.x;
+  if (target < size && ((active_ranks >> target) & 1)) {
+    auto const* generation =
+        reinterpret_cast<uint32_t const*>(workspace + rank * stride + flag_offset);
+    auto* completion = reinterpret_cast<uint32_t*>(workspace + target * stride + completion_offset);
+    asm volatile("st.release.sys.u32 [%0], %1;"
+                 :
+                 : "l"(completion + rank), "r"(*generation)
+                 : "memory");
+  }
+}
+
+}  // namespace
+
+void moe_a2a_publish_combine_launch(MoeA2ACombineParams const& params) {
+  auto const* rank_workspace =
+      localWorkspace(params.workspace, params.workspace_stride_bytes, params.ep_rank);
+  // A regular stream launch waits for the staging kernel to finish producing
+  // this generation and any staged payload before it makes the flag visible.
+  publishCombineWithoutWait<<<1, kPublicationThreads, 0, params.stream>>>(
+      params.workspace, params.workspace_stride_bytes, byteOffset(params.flag_val, rank_workspace),
+      byteOffset(params.completion_flags[params.ep_rank], rank_workspace), params.ep_rank,
+      params.ep_size, params.enable_rank_mask ? params.active_rank_mask[0] : ~uint64_t{0});
+}
+
 void moe_a2a_combine_launch(MoeA2ACombineParams const& params) {
   FLASHINFER_CHECK(params.workspace != nullptr, "workspace must be defined");
   FLASHINFER_CHECK(params.top_k > 0 && params.top_k <= kMaxTopK, "top_k is out of range");

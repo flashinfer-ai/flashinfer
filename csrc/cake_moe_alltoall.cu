@@ -384,14 +384,15 @@ nvinfer1::DataType toNvDataType(DLDataType dtype) {
   return nvinfer1::DataType::kFLOAT;
 }
 
-void moeA2ACombineIntoOp(TensorView payload, int64_t localNumTokens, TensorView workspace,
-                         TensorView metainfo, int64_t runtimeMaxTokensPerRank, int64_t epRank,
-                         int64_t epSize, int64_t topK, int64_t combinePayloadOffset,
-                         bool payloadInWorkspace, Optional<DLDataType> outputDtype_,
-                         Optional<TensorView> outputScales, double outputScalarScale,
-                         int64_t sfLayout, bool useLowPrecision, bool enablePdl,
-                         bool enableRankMask, Optional<TensorView> activeRankMask,
-                         TensorView output) {
+enum class CombinePhase { Complete, Publish, Reduce };
+
+void moeA2ACombineInto(TensorView payload, int64_t localNumTokens, TensorView workspace,
+                       TensorView metainfo, int64_t runtimeMaxTokensPerRank, int64_t epRank,
+                       int64_t epSize, int64_t topK, int64_t combinePayloadOffset,
+                       bool payloadInWorkspace, Optional<DLDataType> outputDtype_,
+                       Optional<TensorView> outputScales, double outputScalarScale,
+                       int64_t sfLayout, bool useLowPrecision, bool enablePdl, bool enableRankMask,
+                       Optional<TensorView> activeRankMask, TensorView output, CombinePhase phase) {
   using tl_throughput::MoeA2ACombineParams;
   using tl_throughput::MoeA2ACombineQuantMode;
   using tl_throughput::MoeA2ACombineSwizzleSFMode;
@@ -536,7 +537,8 @@ void moeA2ACombineIntoOp(TensorView payload, int64_t localNumTokens, TensorView 
     // The cake backend fuses the combine with block quantization for rows
     // whose hidden size is a whole number of 32-column blocks and never
     // writes the intermediate; see moe_a2a_combine_fuses_quantization.
-    if (!tl_throughput::moe_a2a_combine_fuses_quantization(params)) {
+    if (phase != CombinePhase::Publish &&
+        !tl_throughput::moe_a2a_combine_fuses_quantization(params)) {
       accumulationStorage =
           alloc_tensor({localNumTokens, elementsPerToken}, payload.dtype(), payload.device());
       params.accumulation_data = accumulationStorage.data_ptr();
@@ -584,11 +586,46 @@ void moeA2ACombineIntoOp(TensorView payload, int64_t localNumTokens, TensorView 
 
   params.stream = stream;
 
-  tl_throughput::moe_a2a_prepare_combine_launch(params);
-  tl_throughput::moe_a2a_combine_launch(params);
+  if (phase != CombinePhase::Reduce) {
+    tl_throughput::moe_a2a_prepare_combine_launch(params);
+  }
+  if (phase == CombinePhase::Publish) {
+    tl_throughput::moe_a2a_publish_combine_launch(params);
+  } else {
+    tl_throughput::moe_a2a_combine_launch(params);
+  }
   auto err = cudaGetLastError();
   TVM_FFI_ICHECK(err == cudaSuccess)
       << "moe_a2a_combine launch failed: " << cudaGetErrorString(err);
+}
+
+void moeA2ACombineIntoOp(TensorView payload, int64_t localNumTokens, TensorView workspace,
+                         TensorView metainfo, int64_t runtimeMaxTokensPerRank, int64_t epRank,
+                         int64_t epSize, int64_t topK, int64_t combinePayloadOffset,
+                         bool payloadInWorkspace, Optional<DLDataType> outputDtype,
+                         Optional<TensorView> outputScales, double outputScalarScale,
+                         int64_t sfLayout, bool useLowPrecision, bool enablePdl,
+                         bool enableRankMask, Optional<TensorView> activeRankMask,
+                         TensorView output) {
+  moeA2ACombineInto(payload, localNumTokens, workspace, metainfo, runtimeMaxTokensPerRank, epRank,
+                    epSize, topK, combinePayloadOffset, payloadInWorkspace, outputDtype,
+                    outputScales, outputScalarScale, sfLayout, useLowPrecision, enablePdl,
+                    enableRankMask, activeRankMask, output, CombinePhase::Complete);
+}
+
+void moeA2ACombinePhaseIntoOp(TensorView payload, int64_t localNumTokens, TensorView workspace,
+                              TensorView metainfo, int64_t runtimeMaxTokensPerRank, int64_t epRank,
+                              int64_t epSize, int64_t topK, int64_t combinePayloadOffset,
+                              bool payloadInWorkspace, Optional<DLDataType> outputDtype,
+                              Optional<TensorView> outputScales, double outputScalarScale,
+                              int64_t sfLayout, bool useLowPrecision, bool enablePdl,
+                              bool enableRankMask, Optional<TensorView> activeRankMask,
+                              TensorView output, bool publish) {
+  moeA2ACombineInto(payload, localNumTokens, workspace, metainfo, runtimeMaxTokensPerRank, epRank,
+                    epSize, topK, combinePayloadOffset, payloadInWorkspace, outputDtype,
+                    outputScales, outputScalarScale, sfLayout, useLowPrecision, enablePdl,
+                    enableRankMask, activeRankMask, output,
+                    publish ? CombinePhase::Publish : CombinePhase::Reduce);
 }
 
 Tensor moeA2ACombineOp(TensorView payload, int64_t localNumTokens, TensorView workspace,
@@ -674,5 +711,6 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_initialize, moeA2AInitializeOp);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_dispatch, moeA2ADispatchOp);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_combine, moeA2ACombineOp);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_combine_into, moeA2ACombineIntoOp);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_combine_phase_into, moeA2ACombinePhaseIntoOp);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_sanitize_expert_ids, moeA2ASanitizeExpertIdsOp);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(moe_a2a_get_metainfo_index_pairs, getMoeA2AMetaInfoIndexPairs);
