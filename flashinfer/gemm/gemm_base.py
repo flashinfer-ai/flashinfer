@@ -24,7 +24,7 @@ import struct
 import threading
 import warnings
 import weakref
-from dataclasses import astuple, replace
+from dataclasses import astuple, fields, replace
 from enum import Enum
 from types import SimpleNamespace
 from typing import (
@@ -938,7 +938,7 @@ def _parse_cute_dsl_bf16_tactic(tactic: Any):
             "CuTeDSL split-K tactics require nvidia-cutlass-dsl with cutlass.experimental."
         )
 
-    families: tuple[tuple[str, int, Any, type], ...] = (
+    families: tuple[tuple[str, int, Any, Any], ...] = (
         ("direct", 3, direct, direct.DirectTactic),
         *(
             (
@@ -951,6 +951,11 @@ def _parse_cute_dsl_bf16_tactic(tactic: Any):
     )
     for name, arity, mod, tactic_cls in families:
         if isinstance(tactic, tactic_cls):
+            values = tuple(getattr(tactic, f.name) for f in fields(tactic))
+            if not all(isinstance(x, int) and not isinstance(x, bool) for x in values):
+                raise ValueError(
+                    f"CuTeDSL BF16 {tactic_cls.__name__} fields must be ints, got {tactic!r}."
+                )
             return name, mod, tactic
         if is_int_seq and len(tactic) == arity:
             return name, mod, tactic_cls(*tactic)

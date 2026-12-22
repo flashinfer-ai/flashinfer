@@ -836,6 +836,9 @@ def test_is_mm_bf16_tactic_supported(monkeypatch):
         assert is_mm_bf16_tactic_supported(
             "cute-dsl", SplitKTactic(128, 128, 2, 2), 128, 1024, 2048, has_bias=True
         )
+        assert not is_mm_bf16_tactic_supported(
+            "cute-dsl", SplitKTactic(64, 64, 2, None), 64, 1024, 2048
+        )
         assert is_mm_bf16_tactic_supported("cute-dsl", (64, 64, 2, 4), 256, 1024, 2048)
         assert is_mm_bf16_tactic_supported(
             "cute-dsl", (16, 16, 256, 4, 2), 16, 1024, 2048, has_bias=True
@@ -844,7 +847,12 @@ def test_is_mm_bf16_tactic_supported(monkeypatch):
     assert not is_mm_bf16_tactic_supported(
         "cute-dsl", (16, 16, 256, 4, 2), 33, 1024, 2048, has_bias=True
     )
+    from flashinfer.gemm.kernels.dense_bf16_gemm_direct import DirectTactic
+
     assert is_mm_bf16_tactic_supported("cute-dsl", (64, 4, 8), 8, 1024, 2048)
+    assert not is_mm_bf16_tactic_supported(
+        "cute-dsl", DirectTactic(64, 4, None), 8, 1024, 2048
+    )
     assert not is_mm_bf16_tactic_supported(
         "cute-dsl", (64, 4, 8), 8, 1024, 2048, has_bias=True
     )
