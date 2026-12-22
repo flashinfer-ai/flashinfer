@@ -1586,7 +1586,7 @@ def vc_prepare_fp8(
 def vc_prepare_int8(
     q, k, v, perm, *, demean: bool = True, enable_pdl: Optional[bool] = None
 ):
-    """``prepare_qk8`` with INT8 Q/K codes, for the INT8 tensor core of SM100."""
+    """``prepare_qk8`` with INT8 Q/K codes, for GPUs with INT8 tensor cores."""
     return prepare_qk8(
         q, k, v, perm, qk8_dtype=torch.int8, demean=demean, enable_pdl=enable_pdl
     )
@@ -1656,7 +1656,7 @@ def vc_prepare_repair_int8(
     repair_tokens: int,
     enable_pdl: Optional[bool] = None,
 ):
-    """``prepare_repair`` with INT8 Q/K codes, for the INT8 tensor core of SM100."""
+    """``prepare_repair`` with INT8 Q/K codes, for GPUs with INT8 tensor cores."""
     return prepare_repair(
         q,
         k,

@@ -26,8 +26,8 @@ E4M3 through the ExpCast path in both recipes of the Q/K side:
 * VC-Attention-QK8 (plan ``q_dtype`` E4M3 or INT8) centres K by its per-head
   channel mean, rotates Q and K by the normalised 128-point Hadamard matrix and
   quantizes them with one scale per 128-token Q block and per 128-token K tile.
-  INT8 Q/K is the paper's B200 configuration and needs the INT8 tensor core
-  of SM100; E4M3 Q/K is its B300 configuration.
+  INT8 Q/K uses INT8 tensor cores on SM90, SM100, and SM120; E4M3 Q/K runs on
+  SM103 and other supported architectures.
 
 This module holds what the kernel and the plan need: the tile constants, the
 mean operand shapes, ``VCAttentionConfig`` and ``VCAttentionParams`` with
@@ -65,7 +65,7 @@ VC_MEAN_MMA_K = 16
 VC_MEAN_OPERANDS = 2
 VC_MEAN_GROUP_TILES = VC_MEAN_OPERANDS * VC_MEAN_MMA_K // 2
 E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
-# Largest magnitude of the symmetric INT8 Q/K code of VC-Attention-QK8 on B200.
+# Largest magnitude of the symmetric INT8 Q/K code of VC-Attention-QK8.
 INT8_QK_MAX = float(torch.iinfo(torch.int8).max)
 
 

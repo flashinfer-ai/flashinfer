@@ -9,7 +9,7 @@ the planned Q/K dtype selects the Q/K side:
 
 - **VC-Attention-QK16** (`q_dtype`/`k_dtype` bf16): Q and K stay bf16.
 - **VC-Attention-QK8** (`q_dtype`/`k_dtype` = `vc_qk8_dtype(device)`: INT8 on
-  SM100/B200, E4M3 elsewhere): K is centred by its per-head channel mean, Q and K
+  SM90/SM100/SM120, E4M3 elsewhere): K is centred by its per-head channel mean, Q and K
   are rotated by the normalised 128-point Hadamard matrix and quantized with one
   scale per 128-token Q block and per 128-token K tile.
 
@@ -70,7 +70,7 @@ operands; `vc_config` without `vc` is rejected, and V repair operands need a wra
 | V dtype | `torch.float8_e4m3fn` residuals |
 | Output dtype | `torch.bfloat16` or `torch.float16` |
 | Geometry | `head_dim=128`, `num_qo_heads == num_kv_heads`, `packed_query=False`, `mask_type="dense"` |
-| Kernel form | QK16 runs the two-CTA UMMA form; QK8 follows the device default |
+| Kernel form | SM100/SM103: QK16 runs two-CTA UMMA, QK8 follows the device default; SM90: WGMMA + TMA; SM120: warp-MMA + TMA (static persistent when work exceeds one wave) |
 | Recipes | Tile means (`demean=True`, default); plain E4M3 V (`demean=False`); V repair (`demean=False`, `repair_tiles > 0`) |
 | Preparation inputs | CUDA bf16/fp16 `[B, S, H, 128]` K/V (and Q under QK8); QK16 plans need bf16 Q/K |
 | LSE / attention sinks | Unsupported |
@@ -166,8 +166,7 @@ flowchart LR
 | [`__init__.py`](__init__.py) | `VCAttentionConfig`, `VCAttentionParams`, `vc_scale_shapes`, `validate_vc_params`, `vc_qk8_dtype`, repair arithmetic, `vc_reference` |
 | [`quantization.py`](quantization.py) | `vc_token_permutation`, `vc_quantize*`, `VCAttentionOperands`, `VCAttentionPreprocessor` |
 | [`kernel/prepare.py`](kernel/prepare.py) | Preparation kernels `VcKvPass1`, `VcKvPass2`, `VcQKPass`, `VcSelectPass`, `VcRepairRowsPass` |
-| [`kernel/sm90.py`](kernel/sm90.py) | SM90 WGMMA + TMA VC-Attention kernel (`BF16`, `E4M3`, `INT8` Q/K) |
-| [`kernel/sm120.py`](kernel/sm120.py) | SM120 warp-MMA + TMA VC-Attention kernel (`BF16`, `E4M3`, `INT8` Q/K) |
+| [`kernel/attention.py`](kernel/attention.py) | SM90 WGMMA and SM120 warp-MMA + TMA VC-Attention kernel (`BF16`, `E4M3`, `INT8` Q/K) |
 | [`../context/kernel/resources/smem_mu.py`](../context/kernel/resources/smem_mu.py) | `SmemMuResource` tile-mean ring |
 | [`../context/kernel/device/vc_scales.py`](../context/kernel/device/vc_scales.py) | QK8 Q/K scale addressing, `VCKScaleTable` |
 
