@@ -51,6 +51,7 @@ from .geometry import (
 from .validation import (
     CONTEXT_KV_TILE_N,
     CONTEXT_TILE_SIZE_Q,
+    TCGEN05_COMPUTE_CAPABILITIES,
     fixed_kv_rows,
     kernel_out_scale_dtype,
     validate_query_work_tile_span,
@@ -298,7 +299,7 @@ def get_compiled_context(
     vc_qk8 = vc_attention and compile_spec.qk_dtype in (torch.float8_e4m3fn, torch.int8)
 
     capability = torch.cuda.get_device_capability(device_index)
-    if capability in ((9, 0), (12, 0)):
+    if capability not in TCGEN05_COMPUTE_CAPABILITIES:
         if not vc_attention:
             raise NotImplementedError(
                 "attention-ts context requires an SM100a/B200, SM103a/B300 or "
@@ -306,13 +307,9 @@ def get_compiled_context(
                 "vc_config=VCAttentionConfig(...)); "
                 f"device cuda:{device_index} has compute capability {capability}"
             )
-        if capability == (9, 0):
-            from ..vc_attention.kernel.sm90 import compile_sm90_vc_context
+        from ..vc_attention.kernel.attention import compile_vc_context
 
-            return compile_sm90_vc_context(compile_spec)
-        from ..vc_attention.kernel.sm120 import compile_sm120_vc_context
-
-        return compile_sm120_vc_context(compile_spec)
+        return compile_vc_context(compile_spec)
 
     import cutlass
     import cutlass.cute as cute

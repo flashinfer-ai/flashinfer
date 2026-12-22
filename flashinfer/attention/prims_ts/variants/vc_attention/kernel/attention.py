@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""VC-Attention dense fixed-length context kernel for SM90."""
+"""VC-Attention dense fixed-length context kernel for SM90 and SM120."""
 
 import math
 from typing import Any
@@ -21,13 +21,14 @@ import cuda.bindings.driver as cuda_drv
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint8
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.experimental import primitives as prims
 
+from ....common.hardware import get_max_active_clusters
 from ....common.scales import fake_scale
 from ....compile_cache import build_and_load_attention_kernel
 from ....device.packing import pack_float2_to_bf16, pack_float2_to_fp16
@@ -36,6 +37,7 @@ from ...context.kernel.device.expcast import (
     E4M3_CODES_PER_OCTAVE,
     VC_EXPCAST_CODE_BIAS,
     expcast_e4m3_quad_relu,
+    f16x2_to_f32x2,
     split_bf16_hi_lo_word,
 )
 from ...context.validation import fixed_kv_rows
@@ -45,21 +47,20 @@ COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3"
 LOG2E = math.log2(math.e)
 
 QT = 128
-KT = VC_K_BLOCK_SIZE  # 128
-HEAD_DIM = VC_HEAD_DIM  # 128
-NUM_WARPS = 8
-THREADS = NUM_WARPS * 32  # 256 (two warpgroups)
-V_STAGE_BYTES = KT * HEAD_DIM  # 16 KiB
-MU_OPERAND_BYTES = 4096  # one bf16 [128 x 16] mean operand (8 K/V tiles)
-EP_ROW_STRIDE_BYTES = 272  # 128 * 2B + 16B padding to avoid SMEM bank conflicts
+KT = VC_K_BLOCK_SIZE
+HEAD_DIM = VC_HEAD_DIM
+THREADS = 256
+V_STAGE_BYTES = KT * HEAD_DIM
+MU_OPERAND_BYTES = 4096
+EP_ROW_STRIDE_BYTES = 272
 
-# Key offsets within a 16-key group for slot-permuted V^T (half8 == 0; add 4 for half8 == 1).
+# Key offsets within a 16-key group for SM90 slot-permuted V^T (add 4 for upper half).
 _SLOT_KEY_HALF0 = (0, 1, 8, 9, 2, 3, 10, 11)
 _WGMMA_D_OPS = ",".join(f"${i}" for i in range(64))
 
 
 # ---------------------------------------------------------------------------
-# Inline PTX WGMMA, transpose, reduction and mbarrier helpers
+# Architecture-specific MMA and memory helpers
 # ---------------------------------------------------------------------------
 @dsl_user_op
 def _wgmma_asm(
@@ -122,31 +123,37 @@ def make_wgmma_desc(
 
 
 @cute.jit
-def wgmma_fence() -> None:
-    cute.arch.inline_ptx("wgmma.fence.sync.aligned;")
-
-
-@cute.jit
-def wgmma_commit_wait() -> None:
-    cute.arch.inline_ptx("wgmma.commit_group.sync.aligned;")
-    cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
-
-
-@cute.jit
-def ptx_wgmma_bf16_m64n128k16(
+def ptx_wgmma(
     acc,
     a0: Int32,
     a1: Int32,
     a2: Int32,
     a3: Int32,
     desc_b: Int64,
+    kind: cutlass.Constexpr[str],
     scale_d: cutlass.Constexpr[int],
 ) -> None:
-    ptx = (
-        "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 "
-        "{" + _WGMMA_D_OPS + "}, {$64,$65,$66,$67}, $68, "
-        f"{scale_d}, 1, 1, 0;"
-    )
+    if cutlass.const_expr(kind == "bf16"):
+        ptx = (
+            "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 "
+            "{" + _WGMMA_D_OPS + "}, {$64,$65,$66,$67}, $68, "
+            f"{scale_d}, 1, 1, 0;"
+        )
+        acc_dtype = Float32
+    elif cutlass.const_expr(kind == "e4m3"):
+        ptx = (
+            "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
+            "{" + _WGMMA_D_OPS + "}, {$64,$65,$66,$67}, $68, "
+            f"{scale_d}, 1, 1;"
+        )
+        acc_dtype = Float32
+    else:
+        ptx = (
+            "wgmma.mma_async.sync.aligned.m64n128k32.s32.s8.s8 "
+            "{" + _WGMMA_D_OPS + "}, {$64,$65,$66,$67}, $68, "
+            f"{scale_d};"
+        )
+        acc_dtype = Int32
     res = _wgmma_asm(
         [acc[i] for i in range(64)],
         a0,
@@ -154,7 +161,7 @@ def ptx_wgmma_bf16_m64n128k16(
         a2,
         a3,
         desc_b,
-        acc_dtype=Float32,
+        acc_dtype=acc_dtype,
         ptx_inst=ptx,
     )
     for i in cutlass.range_constexpr(64):
@@ -162,61 +169,49 @@ def ptx_wgmma_bf16_m64n128k16(
 
 
 @cute.jit
-def ptx_wgmma_e4m3_m64n128k32(
-    acc,
+def ptx_mma_sync(
     a0: Int32,
     a1: Int32,
     a2: Int32,
     a3: Int32,
-    desc_b: Int64,
-    scale_d: cutlass.Constexpr[int],
-) -> None:
-    ptx = (
-        "wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
-        "{" + _WGMMA_D_OPS + "}, {$64,$65,$66,$67}, $68, "
-        f"{scale_d}, 1, 1;"
+    b0: Int32,
+    b1: Int32,
+    c0,
+    c1,
+    c2,
+    c3,
+    kind: cutlass.Constexpr[str],
+):
+    if cutlass.const_expr(kind == "bf16"):
+        inst = "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"
+        out_ty = Float32
+    elif cutlass.const_expr(kind == "e4m3"):
+        inst = "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32"
+        out_ty = Float32
+    else:
+        inst = "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"
+        out_ty = Int32
+    return cute.arch.inline_ptx(
+        f"{inst} {{$0,$1,$2,$3}}, {{$4,$5,$6,$7}}, {{$8,$9}}, {{$10,$11,$12,$13}};",
+        write_only_types=[out_ty, out_ty, out_ty, out_ty],
+        read_only_args=[a0, a1, a2, a3, b0, b1, c0, c1, c2, c3],
     )
-    res = _wgmma_asm(
-        [acc[i] for i in range(64)],
-        a0,
-        a1,
-        a2,
-        a3,
-        desc_b,
-        acc_dtype=Float32,
-        ptx_inst=ptx,
-    )
-    for i in cutlass.range_constexpr(64):
-        acc[i] = res[i]
 
 
 @cute.jit
-def ptx_wgmma_int8_m64n128k32(
-    acc,
-    a0: Int32,
-    a1: Int32,
-    a2: Int32,
-    a3: Int32,
-    desc_b: Int64,
-    scale_d: cutlass.Constexpr[int],
-) -> None:
-    ptx = (
-        "wgmma.mma_async.sync.aligned.m64n128k32.s32.s8.s8 "
-        "{" + _WGMMA_D_OPS + "}, {$64,$65,$66,$67}, $68, "
-        f"{scale_d};"
+def ptx_ldmatrix(
+    smem_addr: Int32, trans_b8: cutlass.Constexpr[bool]
+) -> tuple[Int32, Int32, Int32, Int32]:
+    inst = (
+        "ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8"
+        if trans_b8
+        else "ldmatrix.sync.aligned.m8n8.x4.shared.b16"
     )
-    res = _wgmma_asm(
-        [acc[i] for i in range(64)],
-        a0,
-        a1,
-        a2,
-        a3,
-        desc_b,
-        acc_dtype=Int32,
-        ptx_inst=ptx,
+    return cute.arch.inline_ptx(
+        f"{inst} {{$0,$1,$2,$3}}, [$4];",
+        write_only_types=[Int32, Int32, Int32, Int32],
+        read_only_args=[smem_addr],
     )
-    for i in cutlass.range_constexpr(64):
-        acc[i] = res[i]
 
 
 @cute.jit
@@ -243,7 +238,7 @@ def transpose_4x4_bytes(
 
 @cute.jit
 def transpose_v_tile_smem(sV_raw_stage: Int32, sV_t_base: Int32, tidx: Int32) -> None:
-    """Transpose [128 keys, 128 channels] SW128 V into slot-permuted [128 ch, 128 slots] SW128."""
+    """Transpose [128 keys, 128 ch] SW128 V into slot-permuted [128 ch, 128 slots] SW128."""
     cb = tidx & Int32(15)
     kb = tidx >> Int32(4)
     ch_base = cb << Int32(3)
@@ -281,51 +276,23 @@ def transpose_v_tile_smem(sV_raw_stage: Int32, sV_t_base: Int32, tidx: Int32) ->
 
 
 @cute.jit
-def f16x2_sum2(a0: Int32, a1: Int32) -> Float32:
-    """FP32 sum of the four FP16 halves held in two f16x2 registers."""
-    h0 = cutlass.Vector.from_elements((a0,), Int32).bitcast(Float16)
-    h1 = cutlass.Vector.from_elements((a1,), Int32).bitcast(Float16)
-    return (h0[0].to(Float32) + h0[1].to(Float32)) + (
-        h1[0].to(Float32) + h1[1].to(Float32)
-    )
-
-
-@cute.jit
-def quad_max(val: Float32) -> Float32:
-    val = cute.arch.fmax(val, cute.arch.shuffle_sync_bfly(val, 2))
-    val = cute.arch.fmax(val, cute.arch.shuffle_sync_bfly(val, 1))
-    return val
-
-
-@cute.jit
-def quad_sum(val: Float32) -> Float32:
-    val = val + cute.arch.shuffle_sync_bfly(val, 2)
-    val = val + cute.arch.shuffle_sync_bfly(val, 1)
-    return val
-
-
-@cute.jit
-def sptr(dtype, addr: Int32, align: cutlass.Constexpr[int | None] = None):
-    return cute.make_ptr(dtype, addr, cutlass.AddressSpace.smem, assumed_align=align)
-
-
-@cute.jit
 def mbar_wait(bar_addr: Int32, parity: Int32) -> None:
-    ptr = sptr(Int64, bar_addr)
+    ptr = cute.make_ptr(Int64, bar_addr, cutlass.AddressSpace.smem)
     done = cutlass.Boolean(False)
     while not done:
         done = cute.arch.mbarrier_try_wait(ptr, parity)
 
 
 # ---------------------------------------------------------------------------
-# SM90 VC-Attention kernel
+# Unified SM90 / SM120 VC-Attention kernel
 # ---------------------------------------------------------------------------
-class Sm90VcAttentionKernel:
-    """WGMMA + TMA VC-Attention kernel for SM90."""
+class VcAttentionKernel:
+    """TMA VC-Attention kernel for SM90 (WGMMA) and SM120 (warp mma.sync)."""
 
     def __init__(
         self,
         *,
+        is_sm90: bool,
         qk_kind: str,
         out_is_bf16: bool,
         demean: bool,
@@ -333,8 +300,11 @@ class Sm90VcAttentionKernel:
         num_heads: int,
         seq_len_q: int,
         seq_len_kv: int,
+        is_persistent: bool,
+        max_active_clusters: int,
         enable_pdl: bool,
     ) -> None:
+        self.is_sm90 = is_sm90
         self.qk_kind = qk_kind
         self.is_bf16_qk = qk_kind == "bf16"
         self.is_int8_qk = qk_kind == "int8"
@@ -345,6 +315,8 @@ class Sm90VcAttentionKernel:
         self.num_heads = num_heads
         self.seq_len_q = seq_len_q
         self.seq_len_kv = seq_len_kv
+        self.is_persistent = is_persistent
+        self.max_active_clusters = max_active_clusters
         self.enable_pdl = enable_pdl
 
         self.kv_rows = (
@@ -368,13 +340,14 @@ class Sm90VcAttentionKernel:
         self.k_elem_bytes = 2 if self.is_bf16_qk else 1
         self.k_stage_bytes = KT * HEAD_DIM * self.k_elem_bytes
         self.k_stages = 2
-        self.v_stages = 2
+        self.v_stages = 2 if (is_sm90 or self.is_qk8) else 1
+        self.vt_bytes = V_STAGE_BYTES if is_sm90 else 0
         self.mu_bytes = MU_OPERAND_BYTES if demean else 0
 
         self.k_off = 0
         self.v_off = self.k_stages * self.k_stage_bytes
         self.vt_off = self.v_off + self.v_stages * V_STAGE_BYTES
-        self.mu_off = self.vt_off + V_STAGE_BYTES
+        self.mu_off = self.vt_off + self.vt_bytes
         self.k_bar_off = self.mu_off + self.mu_bytes
         self.v_bar_off = self.k_bar_off + self.k_stages * 8
         self.smem_bytes = max(
@@ -400,8 +373,7 @@ class Sm90VcAttentionKernel:
         kv_rows = Int32(self.kv_rows)
         num_heads = Int32(self.num_heads)
 
-        # Build byte-level TMA atoms for K and V so 128-byte swizzle works
-        # identically for 8-bit and 16-bit operands.
+        # Build byte-level TMA atoms so 128-byte swizzle works for 8-bit and 16-bit K/V.
         k_byte_ptr = cute.recast_ptr(k.iterator, dtype=Uint8)
         v_byte_ptr = cute.recast_ptr(v.iterator, dtype=Uint8)
 
@@ -469,7 +441,12 @@ class Sm90VcAttentionKernel:
         else:
             scale_arg = Float32(softmax_scale) * Float32(LOG2E)
 
-        total_ctas = Int32(self.num_q_tiles * self.num_heads) * Int32(batch_size)
+        total_tiles = Int32(self.num_q_tiles * self.num_heads) * Int32(batch_size)
+        if cutlass.const_expr(self.is_persistent):
+            grid_ctas = cute.math.min(total_tiles, Int32(self.max_active_clusters))
+        else:
+            grid_ctas = total_tiles
+
         self.kernel(
             q,
             out,
@@ -482,20 +459,29 @@ class Sm90VcAttentionKernel:
             tma_k,
             tma_atom_v,
             tma_v,
+            total_tiles,
         ).launch(
-            grid=[total_ctas, 1, 1],
+            grid=[grid_ctas, 1, 1],
             block=[THREADS, 1, 1],
             smem=self.smem_bytes,
             stream=stream,
             use_pdl=self.enable_pdl,
         )
 
-    @cute.kernel
-    def kernel(
+    @cute.jit
+    def _run_work_tile(
         self,
+        cta_tile: Int32,
+        tidx: Int32,
+        warp: Int32,
+        lane: Int32,
+        g: Int32,
+        qlane: Int32,
+        sp,
+        smem_base: Int32,
         q: cute.Tensor,
         out: cute.Tensor,
-        softmax_scale: Float32 | cute.Tensor,
+        scale_log2: Float32,
         output_scale: cute.Tensor,
         vc_mu: cute.Tensor | None,
         vc_q_scale: cute.Tensor | None,
@@ -505,26 +491,16 @@ class Sm90VcAttentionKernel:
         tma_atom_v: cute.CopyAtom,
         tma_v: cute.Tensor,
     ) -> None:
-        if cutlass.const_expr(self.enable_pdl):
-            prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
-
-        tidx, _, _ = cute.arch.thread_idx()
-        cta_idx, _, _ = cute.arch.block_idx()
-
         num_q_tiles = Int32(self.num_q_tiles)
         num_heads = Int32(self.num_heads)
-        qt = cta_idx % num_q_tiles
-        bh = cta_idx // num_q_tiles
+        qt = cta_tile % num_q_tiles
+        bh = cta_tile // num_q_tiles
         hh = bh % num_heads
         bb = bh // num_heads
 
-        warp = tidx >> Int32(5)
-        lane = tidx & Int32(31)
-        g = lane >> Int32(2)
-        qlane = lane & Int32(3)
+        m_ld = lane >> Int32(3)
+        r_ld = lane & Int32(7)
 
-        sp = cute.arch.get_dyn_smem(Uint8, alignment=1024)
-        smem_base = Int32(sp.toint())
         sK_base = smem_base + Int32(self.k_off)
         sV_base = smem_base + Int32(self.v_off)
         sVt_base = smem_base + Int32(self.vt_off)
@@ -532,7 +508,7 @@ class Sm90VcAttentionKernel:
         k_bar_base = smem_base + Int32(self.k_bar_off)
         v_bar_base = smem_base + Int32(self.v_bar_off)
 
-        # Partition TMA shared/global views for this (batch, head).
+        # Partition TMA views for this (batch, head).
         if cutlass.const_expr(self.is_bf16_qk):
             sK_view = cute.make_tensor(
                 sp + self.k_off,
@@ -602,9 +578,19 @@ class Sm90VcAttentionKernel:
         # Initialize mbarriers and prefetch initial K and V stages.
         if tidx == Int32(0):
             for st in cutlass.range_constexpr(self.k_stages):
-                cute.arch.mbarrier_init(sptr(Int64, k_bar_base + Int32(st * 8)), 1)
+                cute.arch.mbarrier_init(
+                    cute.make_ptr(
+                        Int64, k_bar_base + Int32(st * 8), cutlass.AddressSpace.smem
+                    ),
+                    1,
+                )
             for st in cutlass.range_constexpr(self.v_stages):
-                cute.arch.mbarrier_init(sptr(Int64, v_bar_base + Int32(st * 8)), 1)
+                cute.arch.mbarrier_init(
+                    cute.make_ptr(
+                        Int64, v_bar_base + Int32(st * 8), cutlass.AddressSpace.smem
+                    ),
+                    1,
+                )
             cute.arch.mbarrier_init_fence()
         cute.arch.sync_threads()
 
@@ -613,7 +599,11 @@ class Sm90VcAttentionKernel:
                 if cutlass.const_expr(st < self.num_total_tiles):
                     if lane == Int32(0):
                         cute.arch.mbarrier_arrive_and_expect_tx(
-                            sptr(Int64, k_bar_base + Int32(st * 8)),
+                            cute.make_ptr(
+                                Int64,
+                                k_bar_base + Int32(st * 8),
+                                cutlass.AddressSpace.smem,
+                            ),
                             self.k_stage_bytes,
                         )
                     cute.copy(
@@ -626,7 +616,11 @@ class Sm90VcAttentionKernel:
                 if cutlass.const_expr(st < self.num_total_tiles):
                     if lane == Int32(0):
                         cute.arch.mbarrier_arrive_and_expect_tx(
-                            sptr(Int64, v_bar_base + Int32(st * 8)),
+                            cute.make_ptr(
+                                Int64,
+                                v_bar_base + Int32(st * 8),
+                                cutlass.AddressSpace.smem,
+                            ),
                             V_STAGE_BYTES,
                         )
                     cute.copy(
@@ -685,12 +679,6 @@ class Sm90VcAttentionKernel:
             q_frags[ks * 4 + 2] = a2
             q_frags[ks * 4 + 3] = a3
 
-        # Resolve per-CTA score scale in log2 units.
-        if cutlass.const_expr(isinstance(softmax_scale, cute.Tensor)):
-            scale_log2 = Float32(softmax_scale[Int32(0)]) * Float32(LOG2E)
-        else:
-            scale_log2 = Float32(softmax_scale)
-
         row_scale = scale_log2
         if cutlass.const_expr(self.is_qk8):
             q_slot = bb * num_q_tiles + qt
@@ -698,8 +686,18 @@ class Sm90VcAttentionKernel:
 
         k_scale_base = bb * Int32(self.num_total_tiles)
 
-        desc_vt_base = make_wgmma_desc(sVt_base, 16, 1024, 1)
-        desc_mu_base = make_wgmma_desc(sMu_base, 128, 256, 0)
+        if cutlass.const_expr(self.is_sm90):
+            desc_vt_base = make_wgmma_desc(sVt_base, 16, 1024, 1)
+            desc_mu_base = make_wgmma_desc(sMu_base, 128, 256, 0)
+        else:
+            v_k16 = lane & Int32(15)
+            v_row_in_32 = (
+                (lane & Int32(16))
+                + ((v_k16 >> Int32(2)) << Int32(1))
+                + (v_k16 & Int32(1))
+                + (((v_k16 & Int32(3)) >> Int32(1)) << Int32(3))
+            )
+            v_swz_bits = (v_row_in_32 & Int32(7)) << Int32(4)
 
         o_regs = cute.make_rmem_tensor(cute.make_layout(64), Float32)
         o_regs.fill(0.0)
@@ -714,76 +712,126 @@ class Sm90VcAttentionKernel:
         ms0_hi = Float32(0.0)
         ms1_hi = Float32(0.0)
 
-        # -------------------------------------------------------------------
-        # Main K/V tile loop
-        # -------------------------------------------------------------------
+        # Main K/V tile loop.
         for tile_idx in cutlass.range(0, self.num_total_tiles, unroll=1):
             ks_idx = tile_idx % Int32(self.k_stages)
             kp = (tile_idx // Int32(self.k_stages)) & Int32(1)
             vs_idx = tile_idx % Int32(self.v_stages)
             vp = (tile_idx // Int32(self.v_stages)) & Int32(1)
 
-            # 1. Wait for K[tile_idx] and compute S = Q @ K[tile_idx]^T via WGMMA
+            # 1. Wait for K[tile_idx] and compute S = Q @ K[tile_idx]^T.
             mbar_wait(k_bar_base + ks_idx * Int32(8), kp)
             sK_stage = sK_base + ks_idx * Int32(self.k_stage_bytes)
 
             s_f32 = cute.make_rmem_tensor(cute.make_layout(64), Float32)
-            if cutlass.const_expr(self.is_int8_qk):
-                s_i32 = cute.make_rmem_tensor(cute.make_layout(64), Int32)
-                s_i32.fill(0)
-                desc_k = make_wgmma_desc(sK_stage, 16, 1024, 1)
-                wgmma_fence()
-                for ks in cutlass.range_constexpr(4):
-                    ptx_wgmma_int8_m64n128k32(
-                        s_i32,
-                        q_frags[ks * 4 + 0],
-                        q_frags[ks * 4 + 1],
-                        q_frags[ks * 4 + 2],
-                        q_frags[ks * 4 + 3],
-                        desc_k + Int64(ks * 2),
-                        0 if ks == 0 else 1,
-                    )
-                wgmma_commit_wait()
-                for idx in cutlass.range(64, unroll_full=True):
-                    s_f32[idx] = Float32(s_i32[idx])
-            elif cutlass.const_expr(self.is_bf16_qk):
-                s_f32.fill(0.0)
-                desc_k0 = make_wgmma_desc(sK_stage, 16, 1024, 1)
-                desc_k1 = make_wgmma_desc(sK_stage + Int32(16384), 16, 1024, 1)
-                wgmma_fence()
-                for ks in cutlass.range_constexpr(8):
-                    desc_step = (
-                        desc_k0 + Int64(ks * 2)
-                        if ks < 4
-                        else desc_k1 + Int64((ks - 4) * 2)
-                    )
-                    ptx_wgmma_bf16_m64n128k16(
-                        s_f32,
-                        q_frags[ks * 4 + 0],
-                        q_frags[ks * 4 + 1],
-                        q_frags[ks * 4 + 2],
-                        q_frags[ks * 4 + 3],
-                        desc_step,
-                        0 if ks == 0 else 1,
-                    )
-                wgmma_commit_wait()
+            if cutlass.const_expr(self.is_sm90):
+                if cutlass.const_expr(self.is_int8_qk):
+                    s_i32 = cute.make_rmem_tensor(cute.make_layout(64), Int32)
+                    s_i32.fill(0)
+                    desc_k = make_wgmma_desc(sK_stage, 16, 1024, 1)
+                    cute.arch.inline_ptx("wgmma.fence.sync.aligned;")
+                    for ks in cutlass.range_constexpr(4):
+                        ptx_wgmma(
+                            s_i32,
+                            q_frags[ks * 4 + 0],
+                            q_frags[ks * 4 + 1],
+                            q_frags[ks * 4 + 2],
+                            q_frags[ks * 4 + 3],
+                            desc_k + Int64(ks * 2),
+                            "int8",
+                            0 if ks == 0 else 1,
+                        )
+                    cute.arch.inline_ptx("wgmma.commit_group.sync.aligned;")
+                    cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+                    for idx in cutlass.range(64, unroll_full=True):
+                        s_f32[idx] = Float32(s_i32[idx])
+                else:
+                    s_f32.fill(0.0)
+                    desc_k0 = make_wgmma_desc(sK_stage, 16, 1024, 1)
+                    desc_k1 = make_wgmma_desc(sK_stage + Int32(16384), 16, 1024, 1)
+                    cute.arch.inline_ptx("wgmma.fence.sync.aligned;")
+                    for ks in cutlass.range_constexpr(qk_k_steps):
+                        desc_step = (
+                            desc_k0 + Int64(ks * 2)
+                            if ks < 4
+                            else desc_k1 + Int64((ks - 4) * 2)
+                        )
+                        ptx_wgmma(
+                            s_f32,
+                            q_frags[ks * 4 + 0],
+                            q_frags[ks * 4 + 1],
+                            q_frags[ks * 4 + 2],
+                            q_frags[ks * 4 + 3],
+                            desc_step,
+                            self.qk_kind,
+                            0 if ks == 0 else 1,
+                        )
+                    cute.arch.inline_ptx("wgmma.commit_group.sync.aligned;")
+                    cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
             else:
-                s_f32.fill(0.0)
-                desc_k = make_wgmma_desc(sK_stage, 16, 1024, 1)
-                wgmma_fence()
-                for ks in cutlass.range_constexpr(4):
-                    ptx_wgmma_e4m3_m64n128k32(
-                        s_f32,
-                        q_frags[ks * 4 + 0],
-                        q_frags[ks * 4 + 1],
-                        q_frags[ks * 4 + 2],
-                        q_frags[ks * 4 + 3],
-                        desc_k + Int64(ks * 2),
-                        0 if ks == 0 else 1,
+                if cutlass.const_expr(self.is_int8_qk):
+                    s_acc = cute.make_rmem_tensor(cute.make_layout(64), Int32)
+                    s_acc.fill(0)
+                else:
+                    s_acc = s_f32
+                    s_acc.fill(0.0)
+                for ks in cutlass.range_constexpr(qk_k_steps):
+                    a0 = q_frags[ks * 4 + 0]
+                    a1 = q_frags[ks * 4 + 1]
+                    a2 = q_frags[ks * 4 + 2]
+                    a3 = q_frags[ks * 4 + 3]
+                    half_off = Int32((ks >> 2) * 16384)
+                    col = (Int32((ks & 3) * 32) + ((m_ld & Int32(1)) << Int32(4))) ^ (
+                        r_ld << Int32(4)
                     )
-                wgmma_commit_wait()
+                    for k_pair in cutlass.range_constexpr(8):
+                        row = (
+                            Int32(k_pair * 16) + ((m_ld >> Int32(1)) << Int32(3)) + r_ld
+                        )
+                        b0_lo, b0_hi, b1_lo, b1_hi = ptx_ldmatrix(
+                            sK_stage + half_off + row * Int32(128) + col, False
+                        )
+                        n0 = k_pair * 8
+                        d0, d1, d2, d3 = ptx_mma_sync(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b0_lo,
+                            b0_hi,
+                            s_acc[n0 + 0],
+                            s_acc[n0 + 1],
+                            s_acc[n0 + 2],
+                            s_acc[n0 + 3],
+                            self.qk_kind,
+                        )
+                        s_acc[n0 + 0] = d0
+                        s_acc[n0 + 1] = d1
+                        s_acc[n0 + 2] = d2
+                        s_acc[n0 + 3] = d3
+                        n1 = n0 + 4
+                        d4, d5, d6, d7 = ptx_mma_sync(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            b1_lo,
+                            b1_hi,
+                            s_acc[n1 + 0],
+                            s_acc[n1 + 1],
+                            s_acc[n1 + 2],
+                            s_acc[n1 + 3],
+                            self.qk_kind,
+                        )
+                        s_acc[n1 + 0] = d4
+                        s_acc[n1 + 1] = d5
+                        s_acc[n1 + 2] = d6
+                        s_acc[n1 + 3] = d7
+                if cutlass.const_expr(self.is_int8_qk):
+                    for idx in cutlass.range(64, unroll_full=True):
+                        s_f32[idx] = Float32(s_acc[idx])
 
-            # 2. Release sK[ks_idx] and prefetch K[tile_idx + k_stages]
+            # 2. Release sK[ks_idx] and prefetch K[tile_idx + k_stages].
             cute.arch.sync_threads()
             next_k = tile_idx + Int32(self.k_stages)
             if next_k < Int32(self.num_total_tiles):
@@ -791,7 +839,11 @@ class Sm90VcAttentionKernel:
                     cute.arch.fence_proxy("async.shared", space="cta")
                     if lane == Int32(0):
                         cute.arch.mbarrier_arrive_and_expect_tx(
-                            sptr(Int64, k_bar_base + ks_idx * Int32(8)),
+                            cute.make_ptr(
+                                Int64,
+                                k_bar_base + ks_idx * Int32(8),
+                                cutlass.AddressSpace.smem,
+                            ),
                             self.k_stage_bytes,
                         )
                     cute.copy(
@@ -801,7 +853,7 @@ class Sm90VcAttentionKernel:
                         tma_bar_ptr=k_bar_ptr + ks_idx,
                     )
 
-            # 3. Mask out-of-bounds keys on the partial last K/V tile
+            # 3. Mask out-of-bounds keys on the partial last K/V tile.
             if cutlass.const_expr(self.has_tail):
                 if tile_idx == Int32(self.num_total_tiles - 1):
                     for nt in cutlass.range_constexpr(16):
@@ -813,7 +865,7 @@ class Sm90VcAttentionKernel:
                             s_f32[nt * 4 + 1] = Float32(-math.inf)
                             s_f32[nt * 4 + 3] = Float32(-math.inf)
 
-            # 4. Online softmax max & rescaling in log2 units
+            # 4. Online softmax max and rescaling in log2 units.
             tile_scale = row_scale
             if cutlass.const_expr(self.is_qk8):
                 tile_scale = row_scale * Float32(
@@ -829,8 +881,8 @@ class Sm90VcAttentionKernel:
                 lm1 = cute.arch.fmax(
                     lm1, cute.arch.fmax(s_f32[nt * 4 + 2], s_f32[nt * 4 + 3])
                 )
-            tm0 = quad_max(lm0) * tile_scale
-            tm1 = quad_max(lm1) * tile_scale
+            tm0 = cute.arch.warp_reduction_max(lm0, threads_in_group=4) * tile_scale
+            tm1 = cute.arch.warp_reduction_max(lm1, threads_in_group=4) * tile_scale
 
             if tile_idx == Int32(0):
                 m0 = tm0
@@ -855,7 +907,7 @@ class Sm90VcAttentionKernel:
                 m0 = new_m0
                 m1 = new_m1
 
-            # 5. ExpCast-FP8 into register P fragments + quantized tile row sums
+            # 5. ExpCast-FP8 into register P fragments and quantized tile row sums.
             code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
             code_bias0 = (Float32(0.0) - m0) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
                 VC_EXPCAST_CODE_BIAS
@@ -876,28 +928,56 @@ class Sm90VcAttentionKernel:
                     nt1 = nt0 + 1
                     is_init = (vf == 0) and (half == 0)
 
-                    # Row g
-                    c0 = s_f32[nt0 * 4 + 0] * code_scale + code_bias0
-                    c1 = s_f32[nt0 * 4 + 1] * code_scale + code_bias0
-                    c2 = s_f32[nt1 * 4 + 0] * code_scale + code_bias0
-                    c3 = s_f32[nt1 * 4 + 1] * code_scale + code_bias0
+                    if cutlass.const_expr(self.is_sm90):
+                        c0 = s_f32[nt0 * 4 + 0] * code_scale + code_bias0
+                        c1 = s_f32[nt0 * 4 + 1] * code_scale + code_bias0
+                        c2 = s_f32[nt1 * 4 + 0] * code_scale + code_bias0
+                        c3 = s_f32[nt1 * 4 + 1] * code_scale + code_bias0
+                        d0 = s_f32[nt0 * 4 + 2] * code_scale + code_bias1
+                        d1 = s_f32[nt0 * 4 + 3] * code_scale + code_bias1
+                        d2 = s_f32[nt1 * 4 + 2] * code_scale + code_bias1
+                        d3 = s_f32[nt1 * 4 + 3] * code_scale + code_bias1
+                    else:
+                        c0, c1 = cute.arch.fma_packed_f32x2(
+                            (s_f32[nt0 * 4 + 0], s_f32[nt0 * 4 + 1]),
+                            (code_scale, code_scale),
+                            (code_bias0, code_bias0),
+                        )
+                        c2, c3 = cute.arch.fma_packed_f32x2(
+                            (s_f32[nt1 * 4 + 0], s_f32[nt1 * 4 + 1]),
+                            (code_scale, code_scale),
+                            (code_bias0, code_bias0),
+                        )
+                        d0, d1 = cute.arch.fma_packed_f32x2(
+                            (s_f32[nt0 * 4 + 2], s_f32[nt0 * 4 + 3]),
+                            (code_scale, code_scale),
+                            (code_bias1, code_bias1),
+                        )
+                        d2, d3 = cute.arch.fma_packed_f32x2(
+                            (s_f32[nt1 * 4 + 2], s_f32[nt1 * 4 + 3]),
+                            (code_scale, code_scale),
+                            (code_bias1, code_bias1),
+                        )
+
                     w0, s0_acc0, s0_acc1 = expcast_e4m3_quad_relu(
                         c0, c1, c2, c3, s0_acc0, s0_acc1, is_init
                     )
                     p_regs[vf * 4 + half * 2 + 0] = w0
-
-                    # Row g + 8
-                    d0 = s_f32[nt0 * 4 + 2] * code_scale + code_bias1
-                    d1 = s_f32[nt0 * 4 + 3] * code_scale + code_bias1
-                    d2 = s_f32[nt1 * 4 + 2] * code_scale + code_bias1
-                    d3 = s_f32[nt1 * 4 + 3] * code_scale + code_bias1
                     w1, s1_acc0, s1_acc1 = expcast_e4m3_quad_relu(
                         d0, d1, d2, d3, s1_acc0, s1_acc1, is_init
                     )
                     p_regs[vf * 4 + half * 2 + 1] = w1
 
-            tile_sum0 = quad_sum(f16x2_sum2(s0_acc0, s0_acc1))
-            tile_sum1 = quad_sum(f16x2_sum2(s1_acc0, s1_acc1))
+            s0_a, s0_b = f16x2_to_f32x2(s0_acc0)
+            s0_c, s0_d = f16x2_to_f32x2(s0_acc1)
+            s1_a, s1_b = f16x2_to_f32x2(s1_acc0)
+            s1_c, s1_d = f16x2_to_f32x2(s1_acc1)
+            tile_sum0 = cute.arch.warp_reduction_sum(
+                (s0_a + s0_b) + (s0_c + s0_d), threads_in_group=4
+            )
+            tile_sum1 = cute.arch.warp_reduction_sum(
+                (s1_a + s1_b) + (s1_c + s1_d), threads_in_group=4
+            )
 
             if cutlass.const_expr(self.repair_tiles > 0):
                 # Repair tiles occupy [num_whole, num_whole + repair_tiles).
@@ -921,51 +1001,124 @@ class Sm90VcAttentionKernel:
                     ms0_hi = tile_sum0
                     ms1_hi = tile_sum1
 
-            # 6. Wait for V[tile_idx], transpose into slot-permuted sVt, run PV WGMMA
+            # 6. Wait for V[tile_idx], compute O += P @ V[tile_idx], prefetch next V.
             mbar_wait(v_bar_base + vs_idx * Int32(8), vp)
             sV_stage = sV_base + vs_idx * Int32(V_STAGE_BYTES)
-            transpose_v_tile_smem(sV_stage, sVt_base, tidx)
-            cute.arch.sync_threads()
 
-            # Release sV_raw[vs_idx] immediately after transpose and prefetch next V
-            next_v = tile_idx + Int32(self.v_stages)
-            if next_v < Int32(self.num_total_tiles):
-                if warp == Int32(0):
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    if lane == Int32(0):
-                        cute.arch.mbarrier_arrive_and_expect_tx(
-                            sptr(Int64, v_bar_base + vs_idx * Int32(8)),
-                            V_STAGE_BYTES,
+            if cutlass.const_expr(self.is_sm90):
+                transpose_v_tile_smem(sV_stage, sVt_base, tidx)
+                cute.arch.sync_threads()
+
+                next_v = tile_idx + Int32(self.v_stages)
+                if next_v < Int32(self.num_total_tiles):
+                    if warp == Int32(0):
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        if lane == Int32(0):
+                            cute.arch.mbarrier_arrive_and_expect_tx(
+                                cute.make_ptr(
+                                    Int64,
+                                    v_bar_base + vs_idx * Int32(8),
+                                    cutlass.AddressSpace.smem,
+                                ),
+                                V_STAGE_BYTES,
+                            )
+                        cute.copy(
+                            tma_atom_v,
+                            tVgV[(None, next_v)],
+                            tVsV[(None, vs_idx)],
+                            tma_bar_ptr=v_bar_ptr + vs_idx,
                         )
-                    cute.copy(
-                        tma_atom_v,
-                        tVgV[(None, next_v)],
-                        tVsV[(None, vs_idx)],
-                        tma_bar_ptr=v_bar_ptr + vs_idx,
+
+                # Promote each PV tile in full FP32 to avoid Hopper FP8 WGMMA drift.
+                pv_tile = cute.make_rmem_tensor(cute.make_layout(64), Float32)
+                pv_tile.fill(0.0)
+                cute.arch.fence_proxy("async.shared", space="cta")
+                cute.arch.inline_ptx("wgmma.fence.sync.aligned;")
+                for vf in cutlass.range_constexpr(4):
+                    ptx_wgmma(
+                        pv_tile,
+                        p_regs[vf * 4 + 0],
+                        p_regs[vf * 4 + 1],
+                        p_regs[vf * 4 + 2],
+                        p_regs[vf * 4 + 3],
+                        desc_vt_base + Int64(vf * 2),
+                        "e4m3",
+                        0 if vf == 0 else 1,
                     )
+                cute.arch.inline_ptx("wgmma.commit_group.sync.aligned;")
+                cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+                for idx in cutlass.range(64, unroll_full=True):
+                    o_regs[idx] = o_regs[idx] + pv_tile[idx]
+                cute.arch.sync_threads()
+            else:
+                for vf in cutlass.range_constexpr(4):
+                    p0 = p_regs[vf * 4 + 0]
+                    p1 = p_regs[vf * 4 + 1]
+                    p2 = p_regs[vf * 4 + 2]
+                    p3 = p_regs[vf * 4 + 3]
+                    v_row_addr = sV_stage + (Int32(vf * 32) + v_row_in_32) * Int32(128)
+                    for d_pair in cutlass.range_constexpr(8):
+                        v_col_swz = Int32(d_pair * 16) ^ v_swz_bits
+                        v0, v1, v2, v3 = ptx_ldmatrix(v_row_addr + v_col_swz, True)
+                        o0 = d_pair * 8
+                        r0, r1, r2, r3 = ptx_mma_sync(
+                            p0,
+                            p1,
+                            p2,
+                            p3,
+                            v0,
+                            v2,
+                            o_regs[o0 + 0],
+                            o_regs[o0 + 1],
+                            o_regs[o0 + 2],
+                            o_regs[o0 + 3],
+                            "e4m3",
+                        )
+                        o_regs[o0 + 0] = r0
+                        o_regs[o0 + 1] = r1
+                        o_regs[o0 + 2] = r2
+                        o_regs[o0 + 3] = r3
+                        o1 = o0 + 4
+                        r4, r5, r6, r7 = ptx_mma_sync(
+                            p0,
+                            p1,
+                            p2,
+                            p3,
+                            v1,
+                            v3,
+                            o_regs[o1 + 0],
+                            o_regs[o1 + 1],
+                            o_regs[o1 + 2],
+                            o_regs[o1 + 3],
+                            "e4m3",
+                        )
+                        o_regs[o1 + 0] = r4
+                        o_regs[o1 + 1] = r5
+                        o_regs[o1 + 2] = r6
+                        o_regs[o1 + 3] = r7
 
-            # Accumulate each tile into pv_tile then promote in full FP32 to avoid
-            # Hopper FP8 WGMMA low-precision accumulator drift over long sequences.
-            pv_tile = cute.make_rmem_tensor(cute.make_layout(64), Float32)
-            pv_tile.fill(0.0)
-            cute.arch.fence_proxy("async.shared", space="cta")
-            wgmma_fence()
-            for vf in cutlass.range_constexpr(4):
-                ptx_wgmma_e4m3_m64n128k32(
-                    pv_tile,
-                    p_regs[vf * 4 + 0],
-                    p_regs[vf * 4 + 1],
-                    p_regs[vf * 4 + 2],
-                    p_regs[vf * 4 + 3],
-                    desc_vt_base + Int64(vf * 2),
-                    0 if vf == 0 else 1,
-                )
-            wgmma_commit_wait()
-            for idx in cutlass.range(64, unroll_full=True):
-                o_regs[idx] = o_regs[idx] + pv_tile[idx]
-            cute.arch.sync_threads()
+                cute.arch.sync_threads()
+                next_v = tile_idx + Int32(self.v_stages)
+                if next_v < Int32(self.num_total_tiles):
+                    if warp == Int32(0):
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        if lane == Int32(0):
+                            cute.arch.mbarrier_arrive_and_expect_tx(
+                                cute.make_ptr(
+                                    Int64,
+                                    v_bar_base + vs_idx * Int32(8),
+                                    cutlass.AddressSpace.smem,
+                                ),
+                                V_STAGE_BYTES,
+                            )
+                        cute.copy(
+                            tma_atom_v,
+                            tVgV[(None, next_v)],
+                            tVsV[(None, vs_idx)],
+                            tma_bar_ptr=v_bar_ptr + vs_idx,
+                        )
 
-            # 7. Tile-mean restoration once every 8 tiles and at the final tile
+            # 7. Tile-mean restoration once every 8 tiles and at the final tile.
             if cutlass.const_expr(self.demean):
                 is_mean_step = ((tile_idx & Int32(7)) == Int32(7)) | (
                     tile_idx == Int32(self.num_total_tiles - 1)
@@ -990,7 +1143,8 @@ class Sm90VcAttentionKernel:
                     cutlass.inttoptr(
                         sMu_base + tidx * Int32(16), mem_space=3, dtype=Int32
                     ).store(mu_vec, alignment=16)
-                    cute.arch.fence_proxy("async.shared", space="cta")
+                    if cutlass.const_expr(self.is_sm90):
+                        cute.arch.fence_proxy("async.shared", space="cta")
                     cute.arch.sync_threads()
 
                     ma0 = split_bf16_hi_lo_word(ms0_lo)
@@ -998,11 +1152,57 @@ class Sm90VcAttentionKernel:
                     ma2 = split_bf16_hi_lo_word(ms0_hi)
                     ma3 = split_bf16_hi_lo_word(ms1_hi)
 
-                    wgmma_fence()
-                    ptx_wgmma_bf16_m64n128k16(
-                        o_regs, ma0, ma1, ma2, ma3, desc_mu_base, 1
-                    )
-                    wgmma_commit_wait()
+                    if cutlass.const_expr(self.is_sm90):
+                        cute.arch.inline_ptx("wgmma.fence.sync.aligned;")
+                        ptx_wgmma(o_regs, ma0, ma1, ma2, ma3, desc_mu_base, "bf16", 1)
+                        cute.arch.inline_ptx("wgmma.commit_group.sync.aligned;")
+                        cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+                    else:
+                        mu_lane_off = (
+                            ((m_ld >> Int32(1)) << Int32(8))
+                            + ((m_ld & Int32(1)) << Int32(7))
+                            + (r_ld << Int32(4))
+                        )
+                        for d_pair in cutlass.range_constexpr(8):
+                            b0_lo, b0_hi, b1_lo, b1_hi = ptx_ldmatrix(
+                                sMu_base + Int32(d_pair * 512) + mu_lane_off, False
+                            )
+                            o0 = d_pair * 8
+                            r0, r1, r2, r3 = ptx_mma_sync(
+                                ma0,
+                                ma1,
+                                ma2,
+                                ma3,
+                                b0_lo,
+                                b0_hi,
+                                o_regs[o0 + 0],
+                                o_regs[o0 + 1],
+                                o_regs[o0 + 2],
+                                o_regs[o0 + 3],
+                                "bf16",
+                            )
+                            o_regs[o0 + 0] = r0
+                            o_regs[o0 + 1] = r1
+                            o_regs[o0 + 2] = r2
+                            o_regs[o0 + 3] = r3
+                            o1 = o0 + 4
+                            r4, r5, r6, r7 = ptx_mma_sync(
+                                ma0,
+                                ma1,
+                                ma2,
+                                ma3,
+                                b1_lo,
+                                b1_hi,
+                                o_regs[o1 + 0],
+                                o_regs[o1 + 1],
+                                o_regs[o1 + 2],
+                                o_regs[o1 + 3],
+                                "bf16",
+                            )
+                            o_regs[o1 + 0] = r4
+                            o_regs[o1 + 1] = r5
+                            o_regs[o1 + 2] = r6
+                            o_regs[o1 + 3] = r7
 
                     ms0_lo = Float32(0.0)
                     ms1_lo = Float32(0.0)
@@ -1011,9 +1211,7 @@ class Sm90VcAttentionKernel:
                     if tile_idx + Int32(1) < Int32(self.num_total_tiles):
                         cute.arch.sync_threads()
 
-        # -------------------------------------------------------------------
-        # Epilogue: O = (O / row_sum) * output_scale[b, h, d], staged via SMEM
-        # -------------------------------------------------------------------
+        # Epilogue: O = (O / row_sum) * output_scale[b, h, d], staged via SMEM.
         cute.arch.sync_threads()
 
         inv_l0 = Float32(1.0) / row_sum0
@@ -1047,7 +1245,6 @@ class Sm90VcAttentionKernel:
 
         cute.arch.sync_warp()
 
-        # Coalesced 16-byte global stores (16 lanes x 16B = 256B = 1 row)
         out_base_ptr = Int64(out.iterator.toint())
         out_row_stride_bytes = Int64(self.num_heads * HEAD_DIM * 2)
         out_batch_stride_bytes = Int64(self.seq_len_q) * out_row_stride_bytes
@@ -1076,17 +1273,101 @@ class Sm90VcAttentionKernel:
                     vals, alignment=16
                 )
 
+    @cute.kernel
+    def kernel(
+        self,
+        q: cute.Tensor,
+        out: cute.Tensor,
+        softmax_scale: Float32 | cute.Tensor,
+        output_scale: cute.Tensor,
+        vc_mu: cute.Tensor | None,
+        vc_q_scale: cute.Tensor | None,
+        vc_k_scale: cute.Tensor | None,
+        tma_atom_k: cute.CopyAtom,
+        tma_k: cute.Tensor,
+        tma_atom_v: cute.CopyAtom,
+        tma_v: cute.Tensor,
+        total_tiles: Int32,
+    ) -> None:
+        if cutlass.const_expr(self.enable_pdl):
+            prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
+
+        tidx, _, _ = cute.arch.thread_idx()
+        cta_idx, _, _ = cute.arch.block_idx()
+        warp = tidx >> Int32(5)
+        lane = tidx & Int32(31)
+        g = lane >> Int32(2)
+        qlane = lane & Int32(3)
+
+        sp = cute.arch.get_dyn_smem(Uint8, alignment=1024)
+        smem_base = Int32(sp.toint())
+
+        if cutlass.const_expr(isinstance(softmax_scale, cute.Tensor)):
+            scale_log2 = Float32(softmax_scale[Int32(0)]) * Float32(LOG2E)
+        else:
+            scale_log2 = Float32(softmax_scale)
+
+        if cutlass.const_expr(self.is_persistent):
+            grid_x, _, _ = cute.arch.grid_dim()
+            cta_tile = cta_idx
+            while cta_tile < total_tiles:
+                self._run_work_tile(
+                    cta_tile,
+                    tidx,
+                    warp,
+                    lane,
+                    g,
+                    qlane,
+                    sp,
+                    smem_base,
+                    q,
+                    out,
+                    scale_log2,
+                    output_scale,
+                    vc_mu,
+                    vc_q_scale,
+                    vc_k_scale,
+                    tma_atom_k,
+                    tma_k,
+                    tma_atom_v,
+                    tma_v,
+                )
+                cute.arch.sync_threads()
+                cta_tile = cta_tile + grid_x
+        else:
+            self._run_work_tile(
+                cta_idx,
+                tidx,
+                warp,
+                lane,
+                g,
+                qlane,
+                sp,
+                smem_base,
+                q,
+                out,
+                scale_log2,
+                output_scale,
+                vc_mu,
+                vc_q_scale,
+                vc_k_scale,
+                tma_atom_k,
+                tma_k,
+                tma_atom_v,
+                tma_v,
+            )
+
         if cutlass.const_expr(self.enable_pdl):
             prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
 
 # ---------------------------------------------------------------------------
-# Validation and ContextCompileSpec adapter for SM90
+# Validation and ContextCompileSpec adapter
 # ---------------------------------------------------------------------------
-def _validate_sm90_vc_spec(compile_spec: Any) -> str:
-    """Validate a VC-Attention context compile spec for SM90 and return qk_kind."""
+def _validate_vc_spec(compile_spec: Any) -> str:
+    """Validate a VC-Attention context compile spec and return qk_kind."""
     if compile_spec.vc is None:
-        raise ValueError("SM90 VC context compiler requires vc_config")
+        raise ValueError("VC context compiler requires vc_config")
     if (
         compile_spec.mask_type != "dense"
         or compile_spec.packed_query
@@ -1116,21 +1397,28 @@ def _validate_sm90_vc_spec(compile_spec: Any) -> str:
     }[compile_spec.qk_dtype]
 
 
-def compile_sm90_vc_context(compile_spec: Any):
-    """Compile one SM90 VC-Attention specialization matching ``BatchPrefillTSWrapper``."""
-    qk_kind = _validate_sm90_vc_spec(compile_spec)
+def compile_vc_context(compile_spec: Any):
+    """Compile one SM90 or SM120 VC-Attention specialization."""
+    qk_kind = _validate_vc_spec(compile_spec)
     device_index = compile_spec.device_index
+    capability = torch.cuda.get_device_capability(device_index)
+    is_sm90 = capability == (9, 0)
     max_q_len = compile_spec.max_q_len
     max_seq_len_k = compile_spec.max_seq_len_k
     num_heads = compile_spec.num_qo_heads
     vc_cfg = compile_spec.vc
     vc_qk8 = qk_kind in ("e4m3", "int8")
+    is_persistent = compile_spec.scheduler != "nonpersistent"
+
+    with torch.cuda.device(device_index):
+        max_active_clusters = get_max_active_clusters(1)
 
     qk_cutlass_dtype = context_cutlass_dtype(compile_spec.q_data_dtype)
     v_cutlass_dtype = context_cutlass_dtype(compile_spec.v_dtype)
     out_cutlass_dtype = context_cutlass_dtype(compile_spec.out_dtype)
 
-    kernel = Sm90VcAttentionKernel(
+    kernel = VcAttentionKernel(
+        is_sm90=is_sm90,
         qk_kind=qk_kind,
         out_is_bf16=compile_spec.out_dtype == torch.bfloat16,
         demean=vc_cfg.demean,
@@ -1138,6 +1426,8 @@ def compile_sm90_vc_context(compile_spec: Any):
         num_heads=num_heads,
         seq_len_q=max_q_len,
         seq_len_kv=max_seq_len_k,
+        is_persistent=is_persistent,
+        max_active_clusters=max_active_clusters,
         enable_pdl=compile_spec.enable_pdl,
     )
 
@@ -1245,8 +1535,8 @@ def compile_sm90_vc_context(compile_spec: Any):
 
     with torch.cuda.device(device_index):
         compiled = build_and_load_attention_kernel(
-            "vc_sm90",
-            qk_kind,
+            "context",
+            f"vc_{qk_kind}",
             compile_spec,
             COMPILE_OPTIONS,
             lambda: cute.compile(
@@ -1277,10 +1567,11 @@ def compile_sm90_vc_context(compile_spec: Any):
                 Int32(0),
                 options=COMPILE_OPTIONS,
             ),
+            extra=(max_active_clusters,),
         )
 
     policy = (
-        ("scheduler", "nonpersistent"),
+        ("scheduler", compile_spec.scheduler),
         ("pairing", "query"),
         ("uniform_packed_lengths", False),
         ("causal_single_kv_tile", False),
@@ -1291,4 +1582,4 @@ def compile_sm90_vc_context(compile_spec: Any):
     return compiled, policy
 
 
-__all__ = ["Sm90VcAttentionKernel", "compile_sm90_vc_context"]
+__all__ = ["VcAttentionKernel", "compile_vc_context"]

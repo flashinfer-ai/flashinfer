@@ -25,6 +25,7 @@ from .validation import (
     CONTEXT_KV_TILE_N,
     CONTEXT_TILE_SIZE_Q,
     CUDA_GRID_YZ_MAX,
+    TCGEN05_COMPUTE_CAPABILITIES,
     kernel_out_scale_dtype,
     read_indptr,
     read_int32_values,
@@ -534,6 +535,24 @@ def make_context_scheduler_probe(
 ) -> ContextSchedulerProbe:
     """Build the common static probe and logical work count for policy."""
 
+    capability = torch.cuda.get_device_capability(geometry.device_index)
+    if capability not in TCGEN05_COMPUTE_CAPABILITIES:
+        if isinstance(geometry, PagedContextPlanGeometry):
+            raise NotImplementedError(
+                "attention-ts paged context requires an SM100a/B200, "
+                "SM103a/B300 or SM107a/Rubin GPU; "
+                f"device cuda:{geometry.device_index} has compute capability {capability}"
+            )
+        with torch.cuda.device(geometry.device_index):
+            max_active_clusters = get_max_active_clusters(1)
+        num_seq_tiles = math.ceil(geometry.max_q_len / CONTEXT_TILE_SIZE_Q)
+        logical_work_tiles = geometry.batch_size * num_seq_tiles * geometry.num_qo_heads
+        return ContextSchedulerProbe(
+            single_qkv_instance=True,
+            logical_work_tiles=int(logical_work_tiles),
+            max_active_clusters=max_active_clusters,
+        )
+
     probe = make_context_kernel(
         input_k_dtype=context_cutlass_dtype(geometry.k_dtype),
         device_index=geometry.device_index,
@@ -800,8 +819,6 @@ def resolve_context_plan_geometry(
 def resolve_context_scheduler(geometry: ContextPlanGeometry) -> ContextScheduler:
     """Select a scheduler from plan-time work while keeping batch out of JIT."""
 
-    if torch.cuda.get_device_capability(geometry.device_index) in ((9, 0), (12, 0)):
-        return "nonpersistent"
     if two_cta_umma_geometry_eligible(geometry):
         return "nonpersistent"
     probe = make_context_scheduler_probe(
@@ -1068,13 +1085,6 @@ def resolve_paged_geometry(
     window_left = validate_context_window_left(window_left, mask_type)
     page_size = validate_context_page_size(page_size)
     device_index = validate_device(q.device)
-    capability = torch.cuda.get_device_capability(device_index)
-    if capability in ((9, 0), (12, 0)):
-        raise NotImplementedError(
-            "attention-ts paged context requires an SM100a/B200, "
-            "SM103a/B300 or SM107a/Rubin GPU; "
-            f"device cuda:{device_index} has compute capability {capability}"
-        )
     device = torch.device("cuda", device_index)
 
     if q.ndim != 3:
@@ -1205,13 +1215,6 @@ def resolve_paged_plan_geometry(
     num_kv_heads = validate_static_extent(num_kv_heads, "num_kv_heads")
     head_dim = validate_static_extent(head_dim, "head_dim")
     device, device_index = resolve_context_device(device)
-    capability = torch.cuda.get_device_capability(device_index)
-    if capability in ((9, 0), (12, 0)):
-        raise NotImplementedError(
-            "attention-ts paged context requires an SM100a/B200, "
-            "SM103a/B300 or SM107a/Rubin GPU; "
-            f"device cuda:{device_index} has compute capability {capability}"
-        )
 
     validate_padded_data_extent(batch_size * max_q_len, "batch_size * max_q_len")
     head_ratio = validate_context_head_geometry(num_qo_heads, num_kv_heads)
@@ -1324,18 +1327,22 @@ def two_cta_umma_geometry_eligible(
 
     if isinstance(geometry, PagedContextPlanGeometry):
         return False
-    if torch.cuda.get_device_capability(geometry.device_index) in ((9, 0), (12, 0)):
-        return False
 
     # Contiguous CTAs pair Q tiles of one head. The nonpersistent launch
     # places heads on grid Y and batch on grid Z, each limited to 65,535.
-    # VC-Attention-QK16 always runs two-CTA. With P in SMEM, the bf16 K ring,
-    # tile-mean ring and row-sum operands leave room for one K/V stage per CTA
-    # at one CTA and three in the halved form. The VC tail needs two.
+    # VC-Attention-QK16 always runs two-CTA on tcgen05 GPUs. With P in SMEM,
+    # the bf16 K ring, tile-mean ring and row-sum operands leave room for one
+    # K/V stage per CTA at one CTA and three in the halved form.
     # VC-Attention-QK8 keeps the E4M3 K ring and follows the device default.
-    vc_qk16 = geometry.vc is not None and geometry.qk_dtype not in (
-        torch.float8_e4m3fn,
-        torch.int8,
+    capability = torch.cuda.get_device_capability(geometry.device_index)
+    vc_qk16 = (
+        geometry.vc is not None
+        and capability in TCGEN05_COMPUTE_CAPABILITIES
+        and geometry.qk_dtype
+        not in (
+            torch.float8_e4m3fn,
+            torch.int8,
+        )
     )
     two_cta = default_two_cta_umma(
         geometry.device_index, geometry.qk_dtype.itemsize * 8

@@ -295,6 +295,8 @@ _CASES = (
     _VCCase("one-shot", 1, 2000, 2, one_shot=True),
     _VCCase("qk8", 2, 2048, 2, qk_dtype=_FP8),
     _VCCase("qk8-partial-tile", 1, 2000, 2, qk_dtype=_FP8),
+    # Exceeds one resident wave on SM90 and SM120 to exercise static_persistent.
+    _VCCase("persistent-multi-wave", 2, 4096, 8, qk_dtype=_FP8),
     # V repair. 2000 tokens place one repair tile before the masked partial tail,
     # 4096 two tiles with no tail, 35 a repair tile ahead of a tail whose zero
     # padding outnumbers the tokens.
@@ -1045,38 +1047,28 @@ def test_vc_preprocessor_step_schedule():
 
 
 @pytest.mark.parametrize("capability", [(9, 0), (12, 0)], ids=["sm90", "sm120"])
-def test_vc_sm120_dispatch_and_validation(monkeypatch, capability):
-    """SM90 and SM120 route VC plans for bf16, E4M3 and INT8 Q/K and reject non-VC plans."""
+def test_vc_non_tcgen05_dispatch_and_validation(monkeypatch, capability):
+    """SM90 and SM120 route VC plans for bf16, E4M3 and INT8 Q/K, select
+    persistent scheduling above one wave, and reject non-VC plans."""
     from flashinfer.attention.prims_ts.variants.context import (
         compile as context_compile,
         geometry as context_geometry,
     )
-    from flashinfer.attention.prims_ts.variants.vc_attention.kernel import sm90, sm120
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel import attention
 
     monkeypatch.setattr(
         torch.cuda, "get_device_capability", lambda *_a, **_k: capability
     )
     assert vca.vc_qk8_dtype("cuda") is _INT8
 
-    target_mod = sm90 if capability == (9, 0) else sm120
-    fn_name = (
-        "compile_sm90_vc_context"
-        if capability == (9, 0)
-        else "compile_sm120_vc_context"
-    )
-    val_fn = (
-        sm90._validate_sm90_vc_spec
-        if capability == (9, 0)
-        else sm120._validate_sm120_vc_spec
-    )
     dispatched = []
 
     def record(spec):
-        dispatched.append((spec.qk_dtype, spec.vc))
-        val_fn(spec)
+        dispatched.append((spec.qk_dtype, spec.scheduler, spec.vc))
+        attention._validate_vc_spec(spec)
         return (lambda *a, **kw: None, (("vc_attention", True),))
 
-    monkeypatch.setattr(target_mod, fn_name, record)
+    monkeypatch.setattr(attention, "compile_vc_context", record)
     context_compile.get_compiled_context.cache_clear()
     context_compile.context_compile_spec.cache_clear()
 
@@ -1099,7 +1091,29 @@ def test_vc_sm120_dispatch_and_validation(monkeypatch, capability):
             )
             spec = context_compile.context_compile_spec(replace(geom, vc=_MEAN_CONFIG))
             context_compile.get_compiled_context(spec)
-        assert [dt for dt, _ in dispatched] == [torch.bfloat16, _FP8, _INT8]
+        assert [dt for dt, _, _ in dispatched] == [torch.bfloat16, _FP8, _INT8]
+        assert all(sched == "nonpersistent" for _, sched, _ in dispatched)
+
+        # Oversized work exceeding one wave selects static_persistent.
+        large_geom = context_geometry.resolve_context_plan_geometry(
+            device="cuda",
+            batch_size=2,
+            max_q_len=4096,
+            max_kv_len=4096,
+            num_qo_heads=8,
+            num_kv_heads=8,
+            head_dim=_HEAD_DIM,
+            qk_dtype=torch.bfloat16,
+            pv_dtype=_FP8,
+            packed_query=False,
+            mask_type="dense",
+            window_left=-1,
+            out_dtype=torch.bfloat16,
+        )
+        large_spec = context_compile.context_compile_spec(
+            replace(large_geom, vc=_MEAN_CONFIG)
+        )
+        assert large_spec.scheduler == "static_persistent"
 
         plain_geom = context_geometry.resolve_context_plan_geometry(
             device="cuda",
