@@ -21,7 +21,7 @@ MTP-verification kernels behind :mod:`flashinfer.cake_gdp`
 (:func:`cake_gated_delta_product_mtp`; SM90 / SM100 / SM103 / SM107) and the chunked varlen
 prefill kernels behind
 ``flashinfer.gdp_prefill.chunk_gated_delta_product(..., backend="cake")``
-(:func:`cake_chunk_gated_delta_product`; SM90 / SM100 / SM103).  The stable,
+(:func:`cake_chunk_gated_delta_product`; SM90 / SM100 / SM103 / SM107).  The stable,
 ``@flashinfer_api``-decorated entry points and the full user-facing
 documentation live in those modules; import them.
 """
@@ -1238,12 +1238,20 @@ def cake_chunk_gated_delta_product(
     output_state_indices: Optional[torch.Tensor] = None,
     rand_seed: Optional[torch.Tensor] = None,
     philox_rounds: int = 10,
-) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    state_checkpoints: Optional[torch.Tensor] = None,
+    checkpoint_every_n_tokens: int = 0,
+    checkpoint_after_block: bool = False,
+    checkpoint_dtype: Optional[torch.dtype] = None,
+) -> Union[
+    torch.Tensor,
+    tuple[torch.Tensor, torch.Tensor],
+    tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor],
+]:
     """Chunked varlen Gated DeltaProduct prefill on the Cake kernels.
 
     The body of ``flashinfer.gdp_prefill.chunk_gated_delta_product(..., backend="cake")``; see that function for
     the full documentation of the arguments and semantics.  Every check here reads shapes, dtypes, strides and
-    Python scalars only.  On SM100 / SM103 the call is one launch of the Blackwell body over the item table of
+    Python scalars only.  On SM100 / SM103 / SM107 the call uses the V6 programs over the item table of
     ``prefill_v6_plan`` (the candidate plan of least modeled time for the batch -- the plan of record unless
     another cut floor or row placement is modeled 3% faster -- cached per batch; short sequences' rows go to the
     least-loaded CTAs; ``num_householder=3``; ``g=None`` / ``beta=None`` filled with ones) on the program of the call's state
@@ -1501,6 +1509,31 @@ def cake_chunk_gated_delta_product(
                 )
         else:
             output_in = None
+    checkpoints = None
+    if (
+        type(checkpoint_every_n_tokens) is not int
+        or checkpoint_every_n_tokens != 0
+        or checkpoint_after_block is not False
+        or checkpoint_dtype is not None
+        or state_checkpoints is not None
+    ):
+        from ..gdp_checkpoint import check_disjoint, prepare_checkpoints
+
+        if not blackwell or v6_state is None or v6_state.pool:
+            raise NotImplementedError(
+                "Cake GDP checkpoints require dense FP32 state on SM100, SM103 or SM107"
+            )
+        checkpoints = prepare_checkpoints(
+            q,
+            v,
+            cu_seqlens,
+            n,
+            checkpoint_every_n_tokens,
+            checkpoint_after_block,
+            checkpoint_dtype,
+            state_checkpoints,
+        )
+        check_disjoint(checkpoints, k, g, beta, output, initial_state, output_state)
     if N == 0:
         # No sequence: nothing is read or written; the kernel wants at least one.
         out = (
@@ -1516,6 +1549,8 @@ def cake_chunk_gated_delta_product(
                 device=device,
                 dtypes=_PREFILL_IO_DTYPES,
             )
+        if checkpoints is not None:
+            return out, output_in, checkpoints
         if not output_final_state:
             return out
         return out, (
@@ -1599,6 +1634,9 @@ def cake_chunk_gated_delta_product(
             H,
             n,
             cu_seqlens_cpu,
+            checkpoints,
+            checkpoint_every_n_tokens,
+            checkpoint_after_block,
         )
     elif v6_state is not None:
         _run_hopper_pool(
@@ -1657,6 +1695,8 @@ def cake_chunk_gated_delta_product(
         result = out.to(io_dtype)
     else:
         result = out
+    if checkpoints is not None:
+        return result, output_in, checkpoints
     if not output_final_state:
         return result
     return result, output_in
@@ -2673,6 +2713,9 @@ def _run_blackwell_v6(
     H,
     n,
     cu_cpu,
+    checkpoints=None,
+    checkpoint_interval=0,
+    checkpoint_after=False,
 ) -> None:
     """One launch of the Blackwell prefill body over the item table of ``prefill_v6_launch`` (``cu_cpu``: the CPU
     offsets tensor): the split build over per-CTA row lists, or the block build (see the BLACKWELL V6 LAUNCH PLAN,
@@ -2697,17 +2740,32 @@ def _run_blackwell_v6(
         else:
             output_in.zero_()
         return
-    launch = _loader.prefill_v6_launch(
-        cu_cpu,
-        num_heads=H,
-        num_householder=n,
-        sm_count=sm_count,
-        arch=arch,
-        total_tokens=T,
-        state_dtype=state.dtype,
-        pool=state.pool,
-        hybrid=_PREFILL_ROWS_HYBRID,
-    )
+    if checkpoints is not None:
+        from . import cake_checkpoints
+
+        checkpoint_cu = tuple(cu_cpu.tolist())
+        launch = cake_checkpoints.plan(
+            arch,
+            checkpoint_cu,
+            T,
+            H,
+            n,
+            sm_count,
+            checkpoint_interval,
+            checkpoint_after,
+        )
+    else:
+        launch = _loader.prefill_v6_launch(
+            cu_cpu,
+            num_heads=H,
+            num_householder=n,
+            sm_count=sm_count,
+            arch=arch,
+            total_tokens=T,
+            state_dtype=state.dtype,
+            pool=state.pool,
+            hybrid=_PREFILL_ROWS_HYBRID,
+        )
     name = launch.name
     if mask & _CU_SEQLENS_INT64:
         # the body reads int32 offsets: one small copy of the N + 1 entries
@@ -2842,6 +2900,21 @@ def _run_blackwell_v6(
         )
     if state.dtype != "f32":
         values.update(rand_seed=state.seed, philox_rounds=state.rounds)
+    if checkpoints is not None:
+        with torch.cuda.device(device):
+            cake_checkpoints.run(
+                arch,
+                launch,
+                values,
+                checkpoints,
+                checkpoint_interval,
+                checkpoint_after,
+                device_index,
+                stream.cuda_stream,
+                sm_count,
+                checkpoint_cu,
+            )
+        return
     if launch.num_rows:
         # a HYBRID ROWS launch: the prefill-rows launch, then this prefill launch, in one host call
         _launch_hybrid(
@@ -2863,17 +2936,27 @@ def _run_blackwell_v6(
         )
         return
     if zx is not None:
-        # ZX ROUTE: the probe, the C program on the probe's copy of its item table, then the ZX program (each
-        # program runs this call or, as the probe's mode of this call's gates says, runs no item / returns at once);
-        # the C and ZX programs are programmatic dependents (their records' launches), each waiting for the launch
-        # before it ahead of its first read of the route words
+        # The probe selects the C or ZX program on the device. Separate launches
+        # wait for the preceding program before reading the route words. The
+        # combined SM107 launch branches on the same mode in stream order.
         ncw = len(launch.words) // 4
         raw = stream.cuda_stream
         launcher = _loader.v6_zx_launcher(
-            name, zx.name, arch, _zx_probe.zx_probe_entry(arch)
+            name,
+            zx.name,
+            arch,
+            _zx_probe.zx_probe_entry(arch),
+            combined=(
+                arch == "sm_107a"
+                and sm_count == 212
+                and H == 40
+                and N == 1
+                and 14337 <= T <= 32768
+                and launch.grid <= zx.grid
+            ),
         )
         if launcher is not None:
-            # the three launches in one host call (the probe's arguments as ``zx_probe`` takes them, in its order)
+            # Submit the probe and its dependent work in one host call.
             values["@c_items"] = bufs.ctab  # the probe's copy
             values["@c_tmap"] = tmap_ws
             values["@c_num_items"] = launch.num_items
@@ -2912,6 +2995,7 @@ def _run_blackwell_v6(
                         bufs.mode,
                         4 * launch.num_items,
                         launch.grid + 1,
+                        int(bool(launch.flags & _loader.V6_FLAG_RECORD_CUTS)),
                         device_index,
                         raw,
                     ),
@@ -2939,6 +3023,7 @@ def _run_blackwell_v6(
                 bound=zx.bound,
                 csr_at=4 * launch.num_items,
                 csr_words=launch.grid + 1,
+                record_cuts=bool(launch.flags & _loader.V6_FLAG_RECORD_CUTS),
                 arch=arch,
                 device_index=device_index,
                 stream=raw,

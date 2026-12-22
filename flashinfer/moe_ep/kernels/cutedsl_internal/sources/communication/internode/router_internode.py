@@ -31,7 +31,7 @@ rail peer's ``relay_recv_buffer[my slot]`` with a bundled ADD signal carrying th
 credit (sum of the row's expert counts), which is the receiver's completion target (I4, I5, I8;
 the coalesced ``internode_push`` from ``pre_unification/``). The puts are issued by warp 0 of the
 last pack CTA once its own share is packed (the HELPER's push duties wait for every node peer's
-size broadcast first).
+size broadcast first). The single-DATA-CTA pack this replaces cost about 200 us at N2R4 T=256.
 """
 
 from __future__ import annotations
@@ -93,7 +93,8 @@ class InternodeMetadataRouter(_MetadataPushRouter):
         "records_complete",
         "fc2_local_done",
     )
-    # Each Stage 1 pack CTA handles up to one message per warp per round.
+    # Stage 1 pack CTAs appended after the base router grid (16 warps each, one message per warp
+    # per round); 48 CTAs cover the production N4R8 message count (about 640 per rank) in two rounds.
     default_router_pack_cta_count: ClassVar[int] = 48
     relay_send_buffer_region: ClassVar[str] = "internode.relay.send_buffer"
     relay_recv_buffer_region: ClassVar[str] = "internode.relay.recv_buffer"
@@ -120,7 +121,8 @@ class InternodeMetadataRouter(_MetadataPushRouter):
     rail_barrier_counter_region: ClassVar[str] = "internode.rail_barrier_counter"
     # Combine: the rail peer's landing region (source slot, message, top-k slot, hidden) BF16; the
     # owners' FC2 epilogues push relay rows into it over the LSA mapping during FC2, so the rail
-    # peer's reduction reads local memory instead of gathering over NVLink after the last FC2 tile.
+    # peer's reduce reads local memory (the pull-style gather over NVLink after the last FC2 tile
+    # cost 35 us at N2R4 and 64 us at N4R8).
     combine_landing_rows_region: ClassVar[str] = "internode.combine.landing_rows"
     # Combine: local mirror of every node peer's per-expert fc2_done counters, indexed by node expert
     # (owner in node x experts + local expert). The owners' FC2 epilogues fan their per-tile
@@ -192,7 +194,7 @@ class InternodeMetadataRouter(_MetadataPushRouter):
         if self.router_pack_cta_count > 0:
             # The last pack CTA issues the Step 3 row and Stage 1 range puts right after the pack
             # instead of the HELPER, whose push duties first wait for every node peer's size
-            # broadcast.
+            # broadcast (13 to 32 us of skew under IKET; remote landing at 55 us at N4R8).
             self.router_exchange_cta_index = self.router_grid_cta_count - 1
 
     def _resolve_pack_cta_count(self, impl_desc: ImplDesc) -> int:
@@ -739,8 +741,10 @@ class InternodeMetadataRouter(_MetadataPushRouter):
         The expected count is the expert's final size minus its intra count (both from the final
         layout); the node peer that received a message pushes the record into this rank's final
         layout and releases one increment per record after its system fence, so an expert's relay
-        tokens start as soon as its own records are complete instead of waiting for the slowest
-        relay warp of the grid.
+        tokens start as soon as its own records are complete instead of after the slowest relay
+        warp of the grid (2026-09-28 IKET: the grid-wide count arrived 65 us after layout_ready at
+        N2R4 T=256 while the mean scan warp took 8 us; at N4R8 the pull-style scan of every node
+        message by every rank took up to 340 us).
         """
         thread_idx, _, _ = cute.arch.thread_idx()
         if thread_idx % Int32(32) == Int32(0):
@@ -965,7 +969,7 @@ class InternodeMetadataRouter(_MetadataPushRouter):
                 # Step 3 row plus header plane: both are final once every DATA CTA published
                 # list_done (its histogram fold precedes its list and header stores in program order,
                 # so list_done covers histogram_done). Same lane and queue pair as the payload put,
-                # so the block is transmitted first.
+                # so the block is transmitted first; a put issue costs about 10 us (doorbell path).
                 iket.range_push("router.wait_lists_done")
                 if self._router_lane_idx == Int32(0):
                     list_done = self._device_workspace.ptr(self.list_done_region)

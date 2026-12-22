@@ -196,6 +196,8 @@ def _skip_unless_backend(backend):
     if backend == "cublas":
         if not bmm_fp8.is_backend_supported("cublas", cc):
             pytest.skip(f"bmm_fp8 cublas backend not supported on sm{cc}.")
+        if cc // 10 == 8 and cc != 89:
+            pytest.skip("SM8x runs bmm_fp8 on its own FP8 GEMM, not cuBLASLt.")
         return
     if not mm_bf16.is_backend_supported(backend, cc):
         pytest.skip(f"mm_bf16 {backend} backend not supported on sm{cc}.")
@@ -445,6 +447,44 @@ def test_fp8_algorithm_identity_buffer_is_validated():
         )
 
 
+def test_bf16_algorithm_identity_buffer_is_validated():
+    _skip_unless_backend("cublaslt")
+    _, _, inputs = _runner_and_inputs("cublaslt", 16)
+    a, b, bias, _, out, workspace = inputs
+    module = get_mm_bf16_cublaslt_module()
+    with torch.cuda.device(a.device):
+        cublas_handle = torch.cuda.current_blas_handle()
+    descriptors = torch.empty(100 * 64, dtype=torch.uint8)
+    identities_with_guard = torch.full((1001,), 0x1234, dtype=torch.int64)
+
+    with pytest.raises(RuntimeError, match="identity_buffer must hold"):
+        module.mm_bf16_cublaslt_get_algos(
+            a,
+            b.transpose(-2, -1),
+            bias,
+            out,
+            workspace,
+            cublas_handle,
+            descriptors,
+            identities_with_guard[:-2],
+            16,
+        )
+    assert identities_with_guard[-2:].tolist() == [0x1234, 0x1234]
+
+    with pytest.raises(RuntimeError):
+        module.mm_bf16_cublaslt_get_algos(
+            a,
+            b.transpose(-2, -1),
+            bias,
+            out,
+            workspace,
+            cublas_handle,
+            descriptors.to(torch.int8),
+            torch.empty(1000, dtype=torch.int64),
+            16,
+        )
+
+
 @pytest.mark.parametrize("backend", ["cublas", "cublaslt"])
 def test_invalid_descriptor_runs_heuristic_default(
     backend, descriptor_runs, monkeypatch
@@ -534,11 +574,36 @@ def test_tuned_descriptor_persists(backend, tmp_path, tuner, descriptor_runs):
     assert descriptor_runs == [(1, winner)]
 
 
-def test_fp8_same_identity_different_descriptor_bytes(tuner, monkeypatch):
-    _skip_unless_backend("cublas")
-    problem, runner, inputs = _runner_and_inputs("cublas", 16)
+@pytest.mark.parametrize("backend", ["cublas", "cublaslt"])
+def test_same_identity_different_descriptor_bytes(backend, tuner):
+    _skip_unless_backend(backend)
+    _, runner, inputs = _runner_and_inputs(backend, 16)
     tactics, identities = runner._get_algos_and_identities(inputs)
     assert len(identities) == len(set(identities.values()))
+    pid_tag = (os.getpid() & 0xFFFF) or 0x1234
+    for tactic, identity in identities.items():
+        for mask in (pid_tag, pid_tag << 16):
+            opaque = (*tactic[:4], tactic[4] ^ mask, *tactic[5:])
+            if opaque != tactic and opaque not in identities:
+                assert runner.get_tactic_identity(inputs, opaque) == (
+                    "cublasLt",
+                    identity,
+                )
+                assert runner.resolve_tactic(inputs, opaque) == tactic
+                assert runner.resolve_tactic(inputs, identity) == tactic
+
+
+_TUNING_CONFIGS = {
+    "cublas": _FP8_GEMM_SM100_TUNING_CONFIG,
+    "cublaslt": _BF16_GEMM_SM100_TUNING_CONFIG,
+}
+
+
+@pytest.mark.parametrize("backend", ["cublas", "cublaslt"])
+def test_resolve_uses_one_bucket_lookup(backend, tuner, monkeypatch):
+    _skip_unless_backend(backend)
+    problem, runner, inputs = _runner_and_inputs(backend, 16)
+    tactics, identities = runner._get_algos_and_identities(inputs)
     lookups = []
     original = runner._get_algos_and_identities
 
@@ -550,23 +615,21 @@ def test_fp8_same_identity_different_descriptor_bytes(tuner, monkeypatch):
     assert tactics
     assert runner.resolve_tactic(inputs, tactics[0]) == tactics[0]
     assert lookups == [None]
-    for tactic, identity in identities.items():
-        opaque = (*tactic[:4], tactic[4] ^ (os.getpid() & 0xFFFF), *tactic[5:])
+    pid_tag = (os.getpid() & 0xFFFF) or 0x1234
+    for tactic in identities:
+        opaque = (*tactic[:4], tactic[4] ^ pid_tag, *tactic[5:])
         if opaque != tactic and opaque not in identities:
-            assert runner.get_tactic_identity(inputs, opaque) == ("cublasLt", identity)
             lookups.clear()
             assert runner.resolve_tactic(inputs, opaque) == tactic
             assert lookups == [None]
 
     # The autotuner's cached-hit path resolves through the profile's bucket.
     bucket_of = AutoTuner.get().get_effective_map_to_tuning_buckets(
-        _FP8_GEMM_SM100_TUNING_CONFIG
+        _TUNING_CONFIGS[backend]
     )
     profile_m = 8
     assert bucket_of(profile_m) != bucket_of(problem.a.shape[-2])
-    profile_tactics, profile_identities = runner._get_algos_and_identities(
-        inputs, algo_m=profile_m
-    )
+    profile_tactics, profile_identities = original(inputs, algo_m=profile_m)
     assert profile_tactics
     local = profile_tactics[0]
     assert local in profile_identities
@@ -578,9 +641,10 @@ def test_fp8_same_identity_different_descriptor_bytes(tuner, monkeypatch):
     assert lookups == [profile_m]
 
 
-def test_fp8_tuned_descriptor_changed_input_graph(tuner, monkeypatch):
-    _skip_unless_backend("cublas")
-    problem, runner, inputs = _runner_and_inputs("cublas", 16)
+@pytest.mark.parametrize("backend", ["cublas", "cublaslt"])
+def test_tuned_descriptor_changed_input_graph(backend, tuner, monkeypatch):
+    _skip_unless_backend(backend)
+    problem, runner, inputs = _runner_and_inputs(backend, 16)
     tactic = runner._get_algos(inputs)[0]
     used = []
     original = gemm_base._check_cublaslt_descriptor_ran
@@ -596,7 +660,7 @@ def test_fp8_tuned_descriptor_changed_input_graph(tuner, monkeypatch):
     with torch.cuda.graph(graph):
         runner.forward(inputs, tactic=tactic)
     for seed in (1, 2):
-        changed = _Problem("cublas", 16, seed=seed)
+        changed = _Problem(backend, 16, seed=seed)
         problem.a.copy_(changed.a)
         problem.b.copy_(changed.b)
         problem.reference = changed.reference

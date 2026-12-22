@@ -1735,11 +1735,15 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._kv_layout = kv_layout
         self._float_workspace_buffer = float_workspace_buffer
         self.device = float_workspace_buffer.device
+        # The batch-invariant class keeps its plan in its own buffers and never reads the integer workspace.
+        int_workspace_bytes = (
+            0 if self._batch_invariant is not None else 8 * 1024 * 1024
+        )
         self._int_workspace_buffer = torch.empty(
-            (8 * 1024 * 1024,), dtype=torch.uint8, device=self.device
+            (int_workspace_bytes,), dtype=torch.uint8, device=self.device
         )
         self._pin_memory_int_workspace_buffer = torch.empty(
-            (8 * 1024 * 1024,),
+            (int_workspace_bytes,),
             dtype=torch.uint8,
             pin_memory=True,
             device="cpu",
@@ -1952,7 +1956,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         self._float_workspace_buffer = float_workspace_buffer
         self._int_workspace_buffer = int_workspace_buffer
         self._pin_memory_int_workspace_buffer = torch.empty(
-            self._int_workspace_buffer.shape,
+            (0,) if self._batch_invariant is not None else int_workspace_buffer.shape,
             dtype=self._int_workspace_buffer.dtype,
             device="cpu",
             pin_memory=True,

@@ -357,7 +357,7 @@ class BlockScaledSwapAbLocalMegaMoeKernel(KernelClass):
             raise ValueError("mma_tiler K must be divisible by four scale-factor vectors.")
         if (mma_n, mma_k) == (256, 512):
             raise ValueError(
-                'Rubin Local MegaMoE does not support NVFP4 N256 K512.'
+                "Rubin Local MegaMoE excludes NVFP4 N256 K512 because its multi-window path has no measured gain."
             )
         if self.intermediate_gateup_size % (self.sf_vec_size * 4) != 0:
             raise ValueError("The intermediate dimension must be divisible by four scale-factor vectors.")

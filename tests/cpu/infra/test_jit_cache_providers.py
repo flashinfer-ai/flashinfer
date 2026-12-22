@@ -1558,12 +1558,20 @@ def test_aot_script_overlaps_providers_in_private_package_copies():
     assert "AOT_PROVIDER_CONCURRENCY > MAX_JOBS" in text
 
 
-def _cute_dsl_provider_wheel(tmp_path, validation, *, meta=None, manifest_extra=()):
-    provider = "sm103a"
+def _cute_dsl_provider_wheel(
+    tmp_path,
+    validation,
+    *,
+    meta=None,
+    manifest_extra=(),
+    provider="sm103a",
+    target=None,
+):
+    target = target or provider
     prefix = f"flashinfer_jit_cache/providers/{provider}"
-    module = f"bf16_gemm_direct_{provider}_cute_dsl"
+    module = f"bf16_gemm_direct_{target}_cute_dsl"
     meta = meta or {
-        "arch": provider,
+        "arch": target,
         "cute_dsl_provider_version": "nvidia-cutlass-dsl==4.8.0",
         "source_sha256": "0" * 64,
     }
@@ -1620,3 +1628,49 @@ def test_provider_validation_rejects_bad_cute_dsl_modules(
         match = "manifest modules"
     with pytest.raises(ValueError, match=match):
         validation.validate_provider(wheel, "sm103a", "0.7.8+cu130")
+
+
+@pytest.mark.cpu_only
+def test_family_provider_validation_accepts_member_cute_dsl_modules(
+    tmp_path, provider_validation_module
+):
+    # sm120f ships CuTe-DSL kernels compiled for sm120a (FAMILY_PROVIDER_TARGETS).
+    validation = provider_validation_module
+    wheel = _cute_dsl_provider_wheel(
+        tmp_path, validation, provider="sm120f", target="sm120a"
+    )
+    with pytest.raises(ValueError, match="entry point"):
+        # Module checks pass; the synthetic wheel has no entry points file.
+        validation.validate_provider(wheel, "sm120f", "0.7.8+cu130")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("provider", "target", "meta_arch", "match"),
+    [
+        # A foreign arch inside a family wheel.
+        ("sm120f", "sm121a", None, "Unexpected provider CuTe-DSL object path"),
+        # The family tag itself is not a CuTe-DSL compile target.
+        ("sm120f", "sm120f", None, "Unexpected provider CuTe-DSL object path"),
+        # A family member's dir in a non-family wheel.
+        ("sm121a", "sm120a", None, "Unexpected provider CuTe-DSL object path"),
+        # A member dir whose metadata names another arch.
+        ("sm120f", "sm120a", "sm120f", "Invalid CuTe-DSL provider metadata"),
+    ],
+)
+def test_family_provider_validation_rejects_other_cute_dsl_targets(
+    tmp_path, provider_validation_module, provider, target, meta_arch, match
+):
+    validation = provider_validation_module
+    meta = None
+    if meta_arch is not None:
+        meta = {
+            "arch": meta_arch,
+            "cute_dsl_provider_version": "nvidia-cutlass-dsl==4.8.0",
+            "source_sha256": "0" * 64,
+        }
+    wheel = _cute_dsl_provider_wheel(
+        tmp_path, validation, provider=provider, target=target, meta=meta
+    )
+    with pytest.raises(ValueError, match=match):
+        validation.validate_provider(wheel, provider, "0.7.8+cu130")

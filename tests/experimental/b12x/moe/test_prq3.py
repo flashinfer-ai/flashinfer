@@ -2,7 +2,7 @@
 
 P3 stores one 12-bit seed per 4 weights, packed 8 seeds in 3 int32 per 32
 weights (seeds int32[E,N,3K/32], 48 bytes per row and K128), and the PRQ2 signed
-E4M3 G128 scales (FC2 G64 at Gemma 4 I 704: 264-byte rows, 8-byte aligned).
+E4M3 G128 scales (G64 at Gemma 4 I 704: 264-byte rows, 8-byte aligned).
 Plans are A4 with an A16 cutoff, as P1: A16 (W2A16 kernel on the row planes)
 serves N <= cutoff, the fused A4 loop N <= 128, the staged phases larger N.
 Gates: A16 against the FP32 decoded reference, A4 against an expanded NVFP4
@@ -25,9 +25,7 @@ from b12x.moe import fused_moe as moe
 from tests.experimental.b12x.moe.prq2_validation import drop_cached_expert_views  # noqa: F401
 
 
-def _plan(
-    cutoff, geometry, nonlinearity="relu2", *, mode="a4", group=128, w2_group=None
-):
+def _plan(cutoff, geometry, nonlinearity="relu2", *, mode="a4", group=128):
     e, h, i = geometry
     return moe.plan_weights(
         source=moe.PackedSource(
@@ -35,7 +33,6 @@ def _plan(
             prq2_group_size=group,
             w13_layout="w13",
             prq_codec="p3",
-            prq2_w2_group_size=w2_group,
         ),
         activation=moe.ActivationSpec(
             mode=mode,
@@ -51,20 +48,16 @@ def test_p3_plans_select_prq3_r128():
     plan = _plan(8, (2, 128, 256))._impl
     assert plan.w4a16_scale_format == "prq3_r128"
     assert plan.prq_codec == "p3"
-    g64 = _plan(8, (2, 256, 704), "gelu_tanh", w2_group=64)._impl
-    assert g64.w4a16_scale_format == "prq3_r128_w2g64"
+    g64 = _plan(8, (2, 256, 704), "gelu_tanh", group=64)._impl
+    assert g64.w4a16_scale_format == "prq3_r64"
 
 
-@pytest.mark.parametrize(
-    "kwargs,match",
-    [(dict(mode="a16"), "A4 mode"), (dict(group=64), "G128|A4 requires")],
-)
-def test_p3_rejects_unsupported_plans(kwargs, match):
-    with pytest.raises(ValueError, match=match):
-        _plan(0, (2, 128, 256), **kwargs)
+def test_p3_rejects_incomplete_g256():
+    with pytest.raises(ValueError, match="divisible by 256"):
+        _plan(0, (2, 128, 256), group=256)
 
 
-def _random_p3(e, n13, h, i, gen, device, w2_group=128):
+def _random_p3(e, n13, h, i, gen, device, group=128):
     def seeds(rows, k):
         s = torch.randint(0, 4096, (e, rows, k // 4), generator=gen)
         return pack_p3_seeds(s).to(device)  # int32 [E, rows, 3K/32]
@@ -78,15 +71,15 @@ def _random_p3(e, n13, h, i, gen, device, w2_group=128):
 
     return moe.PRQ2Weights(
         w13_seeds=seeds(n13, h).view(torch.uint8),
-        w13_scales=scales(e, n13, h // 128),
+        w13_scales=scales(e, n13, h // group),
         w2_seeds=seeds(h, i).view(torch.uint8),
-        w2_scales=scales(e, h, i // w2_group),
+        w2_scales=scales(e, h, i // group),
     )
 
 
 def test_p3_random_weights_have_kernel_geometry():
     w = _random_p3(
-        2, 1536, 1024, 704, torch.Generator().manual_seed(0), "cpu", w2_group=64
+        2, 1536, 1024, 704, torch.Generator().manual_seed(0), "cpu", group=64
     )
     assert w.w13_seeds.shape == (2, 1536, 384) and w.w13_seeds.dtype == torch.uint8
     assert w.w2_seeds.shape == (2, 1024, 264)  # 264 bytes per FC2 row (Gemma 4 I 704)
@@ -239,8 +232,8 @@ def test_p3_a16_and_a4_match_their_references(geometry, topk, activation, token_
 
 
 @pytest.mark.parametrize("tokens", [1, 8, 64, 128])
-def test_p3_gemma4_fc2_g64_at_i_704(tokens):
-    """Gemma 4 at the true I 704: FC1 G128, FC2 G64 (264-byte P3 rows, 8-byte
+def test_p3_gemma4_g64_at_i_704(tokens):
+    """Gemma 4 at the true I 704: G64 (264-byte P3 rows, 8-byte
     row starts, 8-byte copies). A16 (N <= 8) meets the BF16 bound; the fused A4
     loop meets the NVFP4-oracle bound."""
     device = _require_gb10()
@@ -248,11 +241,11 @@ def test_p3_gemma4_fc2_g64_at_i_704(tokens):
 
     e, h, i, topk, activation = 128, 2816, 704, 8, "gelu_tanh"
     gen = torch.Generator().manual_seed(7043)
-    weights = _random_p3(e, 2 * i, h, i, gen, device, w2_group=64)
+    weights = _random_p3(e, 2 * i, h, i, gen, device, group=64)
     experts = moe.prepare_weights(
-        plan=_plan(8, (e, h, i), activation, w2_group=64), weights=weights
+        plan=_plan(8, (e, h, i), activation, group=64), weights=weights
     )
-    assert experts.plan._impl.w4a16_scale_format == "prq3_r128_w2g64"
+    assert experts.plan._impl.w4a16_scale_format == "prq3_r64"
     x, ids, route_weights = _routes(tokens, e, topk, h, gen, device, 0.5)
     _, actual = _run(experts, x, ids, route_weights)
     previous = torch.backends.cuda.matmul.fp32_precision
@@ -285,10 +278,10 @@ A16_DECODE_CASES = [
 ]
 
 
-@pytest.mark.parametrize("geometry,topk,activation,w2_group", A16_DECODE_CASES)
+@pytest.mark.parametrize("geometry,topk,activation,group", A16_DECODE_CASES)
 @pytest.mark.parametrize("tokens", [1, 8, 32, 128])
 def test_p3_a16_decode_up_to_128_rows_matches_the_reference(
-    geometry, topk, activation, w2_group, tokens
+    geometry, topk, activation, group, tokens
 ):
     device = _require_gb10()
     from .test_prq2_hybrid import _assert_bf16_bound, _run
@@ -296,13 +289,9 @@ def test_p3_a16_decode_up_to_128_rows_matches_the_reference(
     e, h, i = geometry
     gated = activation != "relu2"
     gen = torch.Generator().manual_seed(4245 + tokens)
-    weights = _random_p3(
-        e, (2 if gated else 1) * i, h, i, gen, device, w2_group=w2_group
-    )
+    weights = _random_p3(e, (2 if gated else 1) * i, h, i, gen, device, group=group)
     experts = moe.prepare_weights(
-        plan=_plan(
-            128, geometry, activation, w2_group=None if w2_group == 128 else w2_group
-        ),
+        plan=_plan(128, geometry, activation, group=group),
         weights=weights,
     )
     assert experts._impl.w1_fp4.data_ptr() == weights.w13_seeds.data_ptr()  # no copy
@@ -597,12 +586,12 @@ def test_p3_kernel_byte_counts_come_from_the_codec():
 
 def test_p3_explicit_w4a16_tiles_use_the_prq2_rules_and_the_window_limit():
     """moe.fused_moe._tuning: an explicit W4A16 tile/pipeline choice on P1/P3 row planes
-    is checked with the prq2_r128[_w2g64] tile rules (as compile_w4a16_fused_moe maps
+    is checked with the prq2_r128 tile rules (as compile_w4a16_fused_moe maps
     them); P3 also checks stages - 1 <= _prq3_ring_max_lag."""
     from b12x.moe.fused_moe._tuning import _w4a16_tile_scale_format
 
     assert _w4a16_tile_scale_format("prq3_r128") == ("prq2_r128", True)
-    assert _w4a16_tile_scale_format("prq3_r128_w2g64") == ("prq2_r128_w2g64", True)
+    assert _w4a16_tile_scale_format("prq3_r64") == ("prq2_r64", True)
     assert _w4a16_tile_scale_format("prq1_r128") == ("prq2_r128", False)
     assert _w4a16_tile_scale_format("prq2_r128") == ("prq2_r128", False)
     assert _w4a16_tile_scale_format(None) == ("e4m3_k16", False)

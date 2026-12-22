@@ -37,6 +37,7 @@ from ...helpers.utils import ceil_div, round_up, worst_case_padded_rows
 from ...quant_def import CombineFormat, QuantKind
 from ..token_protocol import TokenSrcMetadata
 from .adaptive_route import AdaptiveRouteMixin
+from .cta_split import CtaSplitMixin
 from .symmetric_buffer import SymmetricBufferDevice
 
 
@@ -112,6 +113,9 @@ def _copy_atom(dtype, num_bits_per_copy: int):
     return cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), dtype, num_bits_per_copy=num_bits_per_copy)
 
 
+DEFAULT_POOL_SOURCE_INTERLEAVE: int = 128
+
+
 class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
     """Sort and push routing metadata into each destination rank's final pool."""
 
@@ -147,6 +151,11 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
     router_helper_prefix_region = "nvlink.token_comm.router_smem.helper_prefix"
     router_helper_warp_totals_region = "nvlink.token_comm.router_smem.helper_warp_totals"
     router_helper_load_mbarrier_region = "nvlink.token_comm.router_smem.helper_load_mbarrier"
+    router_push_expert_base_region = "nvlink.token_comm.router_smem.push_expert_base"
+    router_push_destination_base_region = "nvlink.token_comm.router_smem.push_destination_base"
+    router_push_size_matrix_region = "nvlink.token_comm.router_smem.push_size_matrix"
+    router_push_min_count_region = "nvlink.token_comm.router_smem.push_min_count"
+    router_push_load_mbarrier_region = "nvlink.token_comm.router_smem.push_load_mbarrier"
 
     @classmethod
     def problem_desc_require(cls) -> dict[str, type]:
@@ -173,6 +182,9 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
             # > 0: the staged ids are this many experts' ids, mapped to slots and counted by the adaptive route
             # (adaptive_route.py). 0 (the default) reads them as slot ids.
             "adaptive_route_experts": OptionalRequirement(int),
+            # > 0: inside an expert the source ranks take turns in blocks of this many tokens instead of
+            # each owning one contiguous segment. Defaults to 128 for one NVLink domain (0 disables it).
+            "pool_source_interleave": OptionalRequirement(int),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -184,6 +196,13 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         if self.ranks_per_node <= 0 or self.world_size % self.ranks_per_node != 0:
             raise ValueError(f"ranks_per_node={self.ranks_per_node} must divide world_size={self.world_size}.")
         self.num_nodes = self.world_size // self.ranks_per_node
+        default_interleave = DEFAULT_POOL_SOURCE_INTERLEAVE if self.num_nodes == 1 else 0
+        raw_interleave = impl_desc.get("pool_source_interleave", default_interleave)
+        if raw_interleave is None:
+            raw_interleave = default_interleave
+        if isinstance(raw_interleave, bool) or not isinstance(raw_interleave, int):
+            raise ValueError(f"pool_source_interleave must be a Python int, got {raw_interleave!r}.")
+        self.pool_source_interleave = raw_interleave
         self.expert_count = problem_desc["expert_count"]
         self.topk = problem_desc["topk"]
         if not 0 <= self.adaptive_route_experts <= self.expert_count:
@@ -215,6 +234,11 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                 "Router grid exceeds promised_launchable_sm_count; all metadata-push CTAs must be concurrently resident."
             )
         self.worst_case_token_count = self.worst_case_padded_tokens(self.token_padding_block)
+        if self.pool_source_interleave < 0:
+            raise ValueError("pool_source_interleave must not be negative.")
+        if self.pool_source_interleave > 0:
+            if self.num_nodes != 1:
+                raise NotImplementedError("pool_source_interleave is implemented for one NVLink domain only.")
         self._router_smem_workspace = self._build_router_smem_workspace()
 
         self._device_workspace = None
@@ -281,6 +305,8 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
     def _build_router_smem_workspace(self) -> SmemWorkspace:
         workspace = SmemWorkspace()
         workspace.register_mbarrier(self.router_helper_load_mbarrier_region, 1)
+        if self.pool_source_interleave > 0:
+            workspace.register_mbarrier(self.router_push_load_mbarrier_region, 1)
         overlay = workspace.create_overlay("nvlink.token_comm.router_smem.role")
         data_lifetime = overlay.add_lifetime("data_cta")
         data_lifetime.register_tensor(self.router_data_histogram_region, cutlass.Int32, (self.expert_count_with_trash,))
@@ -317,6 +343,24 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         helper_lifetime.register_tensor(
             self.router_helper_warp_totals_region, cutlass.Int32, (self.router_warps_per_cta,), byte_alignment=16
         )
+        if self.pool_source_interleave > 0:
+            push_lifetime = overlay.add_lifetime("push_cta")
+            push_lifetime.register_tensor(
+                self.router_push_expert_base_region, cutlass.Int32, (self.expert_count_padded,), byte_alignment=16
+            )
+            push_lifetime.register_tensor(
+                self.router_push_destination_base_region, cutlass.Int32, (self.expert_count_padded,), byte_alignment=16
+            )
+            push_lifetime.register_tensor(
+                self.router_push_size_matrix_region,
+                cutlass.Int32,
+                (self.world_size, self.expert_count_padded),
+                stride=(self.expert_count_padded, 1),
+                byte_alignment=16,
+            )
+            push_lifetime.register_tensor(
+                self.router_push_min_count_region, cutlass.Int32, (self.expert_count_padded,), byte_alignment=16
+            )
         workspace.finalize(max_bytes=self.router_smem_limit_bytes)
         return workspace
 
@@ -827,6 +871,27 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         block_thread_count = self.router_warps_per_cta * 32
         sorted_metadata_ready = self._device_workspace.ptr(self.sorted_metadata_ready_region)
         push_table_ready = self._device_workspace.ptr(self.push_table_ready_region)
+        if cutlass.const_expr(self.pool_source_interleave > 0):
+            # The size matrix is final once every rank's sizes arrived, before the push table; start its bulk
+            # copy now so it lands under the waits below. Uses its own mbarrier so the HELPER CTA never
+            # re-initializes router_helper_load_mbarrier_region without invalidation.
+            matrix_mbarrier = self._router_smem_workspace.ptr(self.router_push_load_mbarrier_region, smem_base)
+            if self._router_thread_idx == Int32(0):
+                cute.arch.mbarrier_init(matrix_mbarrier, 1)
+                cute.arch.mbarrier_init_fence()
+                sizes_ready = self._device_workspace.ptr(self.sizes_ready_region)
+                while cute.arch.load(sizes_ready, Int32, sem="acquire", scope="sys") != Int32(self.ranks_per_node):
+                    nanosleep(150)
+                cute.arch.fence_proxy("async.global")
+                cute.arch.mbarrier_arrive_and_expect_tx(
+                    matrix_mbarrier, Int32(self.world_size * self.expert_count_padded * 4)
+                )
+                tma_load_1d(
+                    self._router_smem_workspace.ptr(self.router_push_size_matrix_region, smem_base),
+                    self._device_workspace.ptr(self.sizes_by_rank_region),
+                    matrix_mbarrier,
+                    Int32(self.world_size * self.expert_count_padded * 4),
+                )
         if self._router_thread_idx == Int32(0):
             while cute.arch.load(sorted_metadata_ready, Int32, sem="acquire", scope="gpu") != Int32(
                 self.router_data_cta_count
@@ -848,14 +913,33 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         # Stage both tables in smem for the per-lane lookups below (the DATA-phase prefix/histogram regions are dead
         # once sorted_metadata_ready == data_cta_count, which this CTA already waited for); the binary search would
         # otherwise issue 8 dependent global loads per route.
-        source_expert_base = self._router_smem_workspace.tensor(self.router_data_prefix_region, smem_base)
-        push_destination_base = self._router_smem_workspace.tensor(self.router_data_histogram_region, smem_base)
+        if cutlass.const_expr(self.pool_source_interleave > 0):
+            source_expert_base = self._router_smem_workspace.tensor(self.router_push_expert_base_region, smem_base)
+            push_destination_base = self._router_smem_workspace.tensor(
+                self.router_push_destination_base_region, smem_base
+            )
+        else:
+            source_expert_base = self._router_smem_workspace.tensor(self.router_data_prefix_region, smem_base)
+            push_destination_base = self._router_smem_workspace.tensor(self.router_data_histogram_region, smem_base)
         table_rounds = ceil_div(self.expert_count_padded, block_thread_count)
         for table_round in cutlass.range_constexpr(table_rounds):
             table_expert = Int32(table_round * block_thread_count) + self._router_thread_idx
             if table_expert < Int32(self.expert_count_padded):
                 source_expert_base[table_expert] = source_expert_base_gmem[table_expert]
                 push_destination_base[table_expert] = push_destination_base_gmem[table_expert]
+        if cutlass.const_expr(self.pool_source_interleave > 0):
+            # Every source's count per expert, staged in push_cta lifetime.
+            size_matrix = self._router_smem_workspace.tensor(self.router_push_size_matrix_region, smem_base)
+            cute.arch.mbarrier_wait(matrix_mbarrier, 0)
+            # Smallest source count of every expert: rounds below it are full, and their offset needs no lookup.
+            min_source_count = self._router_smem_workspace.tensor(self.router_push_min_count_region, smem_base)
+            for min_round in cutlass.range_constexpr(ceil_div(self.expert_count_padded, block_thread_count)):
+                min_expert = Int32(min_round * block_thread_count) + self._router_thread_idx
+                if min_expert < Int32(self.expert_count_padded):
+                    smallest = size_matrix[Int32(0), min_expert]
+                    for min_rank in cutlass.range_constexpr(1, self.world_size):
+                        smallest = cutlass.min(smallest, size_matrix[Int32(min_rank), min_expert])
+                    min_source_count[min_expert] = smallest
         cute.arch.sync_threads()
         source_metadata = self._device_workspace.ptr(self.sorted_metadata_region)
         destination_metadata_base = self._device_workspace.ptr(self.token_src_metadata_region).toint()
@@ -889,6 +973,33 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                 expert = self._expert_of_route(source_expert_base, route)
                 destination_position = push_destination_base[expert] + (route - source_expert_base[expert])
                 destination_rank = expert // Int32(self.experts_per_rank)
+                if cutlass.const_expr(self.pool_source_interleave > 0):
+                    # Round-robin of the sources in blocks, in ring order from the destination: every block of
+                    # every source before this route's round, then the blocks of this round the ring puts first.
+                    block = Int32(self.pool_source_interleave)
+                    route_in_expert = route - source_expert_base[expert]
+                    round_begin = (route_in_expert // block) * block
+                    # One NVLink domain (checked in __init__), so the ring over the node's ranks spans every source.
+                    local_ring_position = (
+                        Int32(self._router_local_rank) - destination_rank + Int32(self.ranks_per_node)
+                    ) % Int32(self.ranks_per_node)
+                    round_offset = push_destination_base[expert] + (route_in_expert - round_begin)
+                    # Every source still fills this round: whole rounds before it, whole blocks ahead in the ring.
+                    destination_position = (
+                        round_offset + round_begin * Int32(self.ranks_per_node) + local_ring_position * block
+                    )
+                    if round_begin + block > min_source_count[expert]:
+                        destination_position = round_offset
+                        for ring_position in cutlass.range_constexpr(self.ranks_per_node):
+                            source_rank = (destination_rank + Int32(ring_position)) % Int32(self.ranks_per_node)
+                            source_count = size_matrix[source_rank, expert]
+                            before_round = cutlass.min(source_count, round_begin)
+                            ahead_of_local = Int32(Int32(ring_position) < local_ring_position)
+                            destination_position = (
+                                destination_position
+                                + before_round
+                                + ahead_of_local * (cutlass.min(source_count, round_begin + block) - before_round)
+                            )
                 if cutlass.const_expr(self.num_nodes == 1):
                     # One logical node: every owner is node-local (main's push, no owner test).
                     self._push_route_record(
@@ -1102,6 +1213,11 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
                     )
                     if Int32(ring_position) < local_ring_position:
                         source_ring_offset = source_ring_offset + size_matrix[source_rank, global_expert]
+                if cutlass.const_expr(self.pool_source_interleave > 0):
+                    # The push adds the round-robin offset per route; the table keeps the expert's pool base.
+                    source_ring_offset = Int32(0)
+                else:
+                    source_ring_offset = source_ring_offset
                 push_destination_base[global_expert] = destination_pool_base + source_ring_offset
         cute.arch.sync_threads()
         if self._router_thread_idx == Int32(0):
@@ -1364,7 +1480,7 @@ class _MetadataPushRouter(AdaptiveRouteMixin, KernelComponent):
         return device_workspace.tensor(self.fc1_activation_scales_region)
 
 
-class TokenCommNonDeterministic(KernelComponent):
+class TokenCommNonDeterministic(CtaSplitMixin, KernelComponent):
     """Public fused-kernel token communication component."""
 
     transfer_warp_count: ClassVar[int] = 4
@@ -1386,6 +1502,10 @@ class TokenCommNonDeterministic(KernelComponent):
     supported_token_back_modes: ClassVar[tuple] = ("epi_warps", "standalone_warps", "reuse_dispatch_warps")
     # Modes whose combine runs on the four warps above the dispatch warps.
     standalone_combine_modes: ClassVar[tuple] = ("standalone_warps",)
+    # Combine warps per CTA held until the local dispatch finished; zero keeps every warp free.
+    combine_gated_warps: int = 0
+    # Share of the dispatch warps that must be done before the gated combine warps start.
+    gate_release_percent: int = 100
 
     fc1_ready_region = "nvlink.token_comm.fc1_ready"
     fc1_activation_region = "nvlink.token_comm.fc1_activation"
@@ -1396,6 +1516,7 @@ class TokenCommNonDeterministic(KernelComponent):
     pre_reduced_activation_region = "nvlink.token_comm.pre_reduced_activation"
     pre_reduced_activation_sf_region = "nvlink.token_comm.pre_reduced_activation_sf"
     token_back_schedule_region = "nvlink.token_comm.token_back_schedule"
+    dispatch_done_region = "nvlink.token_comm.dispatch_done"
 
     token_in_mbarrier_region = "nvlink.token_comm.main_smem.token_in_mbarriers"
     token_back_mbarrier_region = "nvlink.token_comm.main_smem.token_back_mbarriers"
@@ -1444,6 +1565,11 @@ class TokenCommNonDeterministic(KernelComponent):
             "token_back_chunk_bytes": OptionalRequirement(int),
             "dispatch_sf_group": OptionalRequirement(int),
             "token_in_stage_split": OptionalRequirement(bool),
+            "pool_source_interleave": OptionalRequirement(int),
+            "combine_gated_warps": OptionalRequirement(int),
+            "combine_warp_start": OptionalRequirement(int),
+            "combine_gate_release_percent": OptionalRequirement(int),
+            "rejoined_ctas_combine": OptionalRequirement(bool),
             "ring_token_blocks": OptionalRequirement(Optional[int]),
             "ring_retire_region": OptionalRequirement(Optional[str]),
             "ring_retire_threshold": OptionalRequirement(Optional[int]),
@@ -1507,10 +1633,15 @@ class TokenCommNonDeterministic(KernelComponent):
             self.dispatch_warp_count, self.combine_warp_count = comm_warps
             back_on_compute = impl_desc.get("token_back_on_compute_ctas", False)
             self.dispatch_warp_start = 0
-            self.combine_warp_start = 8 if back_on_compute else self.dispatch_warp_count
+            self.combine_warp_start = (
+                impl_desc.get("combine_warp_start", 8) if back_on_compute else self.dispatch_warp_count
+            )
             self.dispatch_cta_count = comm_cta_count
+            rejoined_combine = bool(impl_desc.get("rejoined_ctas_combine", False))
             self.combine_cta_count = (
-                self.promised_launchable_sm_count - comm_cta_count if back_on_compute else comm_cta_count
+                self.promised_launchable_sm_count
+                if back_on_compute and rejoined_combine
+                else (self.promised_launchable_sm_count - comm_cta_count if back_on_compute else comm_cta_count)
             )
         else:
             # FC12 occupies warps 0..7. Legacy primitive callers retain their
@@ -1527,6 +1658,20 @@ class TokenCommNonDeterministic(KernelComponent):
         self.dispatch_sf_group = impl_desc.get("dispatch_sf_group", 1)
         self.token_in_stage_split = impl_desc.get("token_in_stage_split", False)
         self._token_in_stage_chunk_count = 2 if self.token_in_stage_split else 1
+        self.combine_gated_warps = impl_desc.get("combine_gated_warps", 0)
+        if isinstance(self.combine_gated_warps, bool) or not isinstance(self.combine_gated_warps, int):
+            raise ValueError(f"combine_gated_warps must be a Python int, got {self.combine_gated_warps!r}.")
+        if not 0 <= self.combine_gated_warps <= self.combine_warp_count:
+            raise ValueError("combine_gated_warps must lie between zero and the combine warps of one CTA.")
+        if self.combine_gated_warps > 0 and not self.cta_specialized:
+            raise ValueError("combine_gated_warps requires dedicated communication CTAs (comm_clusters > 0).")
+        self.gate_release_percent = impl_desc.get("combine_gate_release_percent", 100)
+        if isinstance(self.gate_release_percent, bool) or not isinstance(self.gate_release_percent, int):
+            raise ValueError(f"combine_gate_release_percent must be a Python int, got {self.gate_release_percent!r}.")
+        if not 1 <= self.gate_release_percent <= 100:
+            raise ValueError("combine_gate_release_percent must lie in [1, 100].")
+        if self.gate_release_percent != 100 and self.combine_gated_warps == 0:
+            raise ValueError("combine_gate_release_percent requires combine_gated_warps > 0.")
 
         self._validate_configuration()
         self._router = self._make_router(problem_desc, impl_desc)
@@ -1630,6 +1775,7 @@ class TokenCommNonDeterministic(KernelComponent):
                 combine_stage_depth=self.combine_stage_depth,
                 token_back_schedule_mode=self.token_back_schedule_mode,
                 token_back_mode=self.token_back_mode,
+                tokens_per_block=self.tokens_per_fc1_ready_slot,
             )
             if self.fc2_output_in_ring and self.token_back_ready_granularity != "token_tile":
                 # token_back finds the ring rows of a token through its ready slot, the token block, which it
@@ -1691,12 +1837,16 @@ class TokenCommNonDeterministic(KernelComponent):
         if self.sf_padding_block % 128 != 0:
             raise ValueError("sf_padding_block must be a multiple of 128.")
         if self.token_in_stage_split:
-            if self.activation_is_quantized or self.token_back_enabled:
+            if self.activation_is_quantized or self.token_back_push_sf:
                 raise NotImplementedError(
-                    "token_in_stage_split requires the BF16 wire with token_back disabled (epi_warps)."
+                    "token_in_stage_split requires the BF16 wire and an unquantized combine format."
                 )
             if self.bytes_per_token % (self._token_in_stage_chunk_count * 16) != 0:
                 raise ValueError("token_in_stage_split must cut a token row into whole 16-byte chunks.")
+            if self.token_back_mode == "reuse_dispatch_warps" and self.combine_stage_depth != 1:
+                raise NotImplementedError(
+                    "token_in_stage_split with reuse_dispatch_warps requires comm_stage_depths[1]=1."
+                )
 
         if self.token_back_enabled and self.combine_stage_depth > 1:
             if self.token_back_schedule_mode != "static":
@@ -1706,7 +1856,12 @@ class TokenCommNonDeterministic(KernelComponent):
 
     @staticmethod
     def validate_ring_paths(
-        *, dispatch_stage_depth: int, combine_stage_depth: int, token_back_schedule_mode: str, token_back_mode: str
+        *,
+        dispatch_stage_depth: int,
+        combine_stage_depth: int,
+        token_back_schedule_mode: str,
+        token_back_mode: str,
+        tokens_per_block: int,
     ) -> None:
         """Refuse a ring workspace that the token-in and token-back paths of this component cannot serve.
 
@@ -1715,9 +1870,13 @@ class TokenCommNonDeterministic(KernelComponent):
         where that ring would save nothing the kernel runs without it and the component never sees it, and a
         requested ring is checked as a ring whatever the problem size.
         """
-        if dispatch_stage_depth != 1:
-            # The staged token_in loop has no ring rows and no admission.
-            raise NotImplementedError("The ring workspace requires comm_stage_depths[0]=1.")
+        if dispatch_stage_depth != 1 and tokens_per_block % 128 != 0:
+            # Grouped scale stores of _token_in_multi_stage span one 128-row scale atom; every 128-row atom must
+            # sit inside one ring token block.
+            raise NotImplementedError(
+                "The ring workspace with comm_stage_depths[0]>1 requires a token tile divisible by 128 "
+                f"(got {tokens_per_block})."
+            )
         if token_back_mode == "standalone_warps":
             # The local FC2 output of this mode is in the ring (fc2_output_in_ring).
             if combine_stage_depth != 1:
@@ -2232,6 +2391,8 @@ class TokenCommNonDeterministic(KernelComponent):
             workspace.register(
                 self.token_back_schedule_region, cutlass.Int32, (1,), buffer_space="local", reset="tail_reset"
             )
+        if self.combine_gated_warps > 0:
+            workspace.register(self.dispatch_done_region, cutlass.Int32, (1,), buffer_space="local", reset="tail_reset")
 
         if not self.reduce_topk_in_kernel:
             workspace.register(
@@ -2322,25 +2483,26 @@ class TokenCommNonDeterministic(KernelComponent):
                 byte_alignment=16,
             )
 
-    def _register_token_back_staging(self, staging_lifetime) -> None:
+    def _register_token_back_staging(self, staging_lifetime, rings: Optional[int] = None) -> None:
         """Declare output tensors in the caller-selected lifetime."""
         if not self.token_back_enabled:
             return
-        combine_rings = self.combine_warp_count
+        combine_rings = self.combine_warp_count if rings is None else rings
         combine_depth = self.combine_stage_depth
         sf_padded = self.activation_sf_hidden_padded
         if self.token_back_mode == "standalone_warps":
             available_bytes_per_warp = self.token_back_chunk_bytes
         else:
+            token_in_stage_bytes = self.bytes_per_token // self._token_in_stage_chunk_count
             sf_bytes = sf_padded * int(self.activation_sf_dtype.width) // 8 if self.activation_is_quantized else 0
-            available_bytes_per_warp = self.bytes_per_token + sf_bytes
+            available_bytes_per_warp = token_in_stage_bytes + sf_bytes
 
         if self.token_back_push_data:
             bytes_per_output_token = self.hidden_size * int(self.combine_format.act_dtype.width) // 8
             if self.token_back_mode == "standalone_warps":
                 chunk_bytes = self.token_back_chunk_bytes
             elif available_bytes_per_warp < bytes_per_output_token:
-                chunk_bytes = self.bytes_per_token
+                chunk_bytes = token_in_stage_bytes
             else:
                 chunk_bytes = bytes_per_output_token
             if self.token_back_mode != "standalone_warps" and bytes_per_output_token % chunk_bytes != 0:
@@ -2583,6 +2745,37 @@ class TokenCommNonDeterministic(KernelComponent):
                 group_in_this_expert = first_group_in_this_expert + group_round * global_warp_count - expert_group_begin
                 block_idx = group_in_this_expert // Int32(32)
                 column_in_block = group_in_this_expert - block_idx * Int32(32)
+                if cutlass.const_expr(self.ring_enabled):
+                    # Each 128-row scale atom sits inside one ring token block (validated: tokens_per_fc1_ready_slot % 128 == 0),
+                    # so all tokens in this group share one ready slot and one ring slot. Skip empty padding groups so a
+                    # warp that contributes no ready flag never writes into a ring slot after that block can retire.
+                    sf_blocks_per_ring_slot = self.tokens_per_fc1_ready_slot // 128
+                    group_has_valid_token = block_idx * Int32(128) + column_in_block < expert_token_count
+                    ring_ready_slot_idx = expert_ready_slot_begin + block_idx // Int32(sf_blocks_per_ring_slot)
+                    ring_slot = ring_ready_slot_idx % Int32(self.ring_token_blocks)
+                    ring_sub_block = block_idx % Int32(sf_blocks_per_ring_slot)
+                    ring_group_row_base = (
+                        ring_slot * Int32(self.tokens_per_fc1_ready_slot)
+                        + ring_sub_block * Int32(128)
+                        + column_in_block
+                    )
+                    # Keep loop-carried state order explicit when flag_tracker is rebound on ring wait.
+                    pull_phase_mask = pull_phase_mask
+                    if group_has_valid_token:
+                        if ring_ready_slot_idx >= Int32(self.ring_token_blocks):
+                            retired = self._previous_occupant_retired(ring_ready_slot_idx)
+                            if not retired:
+                                if cutlass.const_expr(self.token_in_flag_batch > 1):
+                                    # Drain any in-flight bulk stores before publishing held flags and sleeping.
+                                    cute.arch.cp_async_bulk_wait_group(0)
+                                    cute.arch.sync_warp()
+                                    flag_tracker.fire()
+                                    flag_tracker = flag_tracker.drained()
+                                iket.range_push("token_in.ring_wait")
+                                while not retired:
+                                    nanosleep(500)
+                                    retired = self._previous_occupant_retired(ring_ready_slot_idx)
+                                iket.range_pop()
 
                 for token_in_group in cutlass.range_constexpr(group_size):
                     if cutlass.const_expr(group_stage_sets == 0 and token_in_group % batch_tokens == 0):
@@ -2614,10 +2807,13 @@ class TokenCommNonDeterministic(KernelComponent):
                             (pull_phase_mask >> stage_idx) & Int32(1),
                         )
                         pull_phase_mask = pull_phase_mask ^ (Int32(1) << stage_idx)
+                        if cutlass.const_expr(self.ring_enabled):
+                            pool_row_idx = ring_group_row_base + Int32(32 * token_in_group)
+                        else:
+                            pool_row_idx = pool_expert_base + token_in_expert
                         destination_activation = cute.make_ptr(
                             self.activation_dtype,
-                            fc1_activation_pointer.toint()
-                            + Int64(pool_expert_base + token_in_expert) * Int64(self.bytes_per_token),
+                            fc1_activation_pointer.toint() + Int64(pool_row_idx) * Int64(self.bytes_per_token),
                             AddressSpace.gmem,
                             assumed_align=16,
                         )
@@ -2648,34 +2844,68 @@ class TokenCommNonDeterministic(KernelComponent):
                         pull_phase_mask = pull_phase_mask
                 cute.arch.sync_warp()
 
-                # The activation rows have to be visible before the flags, and the flags carry release
-                # semantics that cover the scale stores, so one drain covers the whole group.
+                # The stages are free once the stores have read them.
                 if lane_idx == Int32(0):
-                    cute.arch.cp_async_bulk_wait_group(0)
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                cute.arch.sync_warp()
+                if cutlass.const_expr(group_stage_sets == 1):
+                    # The ring is exactly one group wide: the next reads run under this group's drain.
+                    if group_round + Int32(1) < group_count:
+                        self._issue_token_group(
+                            smem_workspace,
+                            smem_base,
+                            group_round + Int32(1),
+                            first_group_in_this_expert,
+                            expert_group_begin,
+                            global_warp_count,
+                            expert_token_count,
+                            pool_expert_base,
+                            next_stage_base,
+                            transfer_warp_idx,
+                            lane_idx,
+                        )
+                # The rows a flag covers have to be complete before the group that publishes it.
+                if cutlass.const_expr(self.token_in_flag_batch == 1):
+                    if lane_idx == Int32(0):
+                        cute.arch.cp_async_bulk_wait_group(0)
+                else:
+                    if (lane_idx == Int32(0)) & (
+                        flag_tracker.accumulated_flags + Int32(group_size) >= Int32(self.token_in_flag_batch)
+                    ):
+                        cute.arch.cp_async_bulk_wait_group(0)
                 cute.arch.sync_warp()
 
-                sf_block_byte_base = Int64(expert_sf_begin + block_idx * Int32(128)) // Int64(128) * Int64(
-                    sf_block_bytes
-                ) + Int64(column_in_block) * Int64(4 * group_size)
-                for store_round in cutlass.range_constexpr(ceil_div(k_groups, 32)):
-                    k_group_idx = Int32(store_round * 32) + lane_idx
-                    if k_group_idx < Int32(k_groups):
-                        destination_sf = cute.make_tensor(
-                            cute.make_ptr(
-                                self.activation_sf_dtype,
-                                fc1_activation_sf_pointer.toint()
-                                + sf_block_byte_base
-                                + Int64(k_group_idx) * Int64(512),
-                                AddressSpace.gmem,
-                                assumed_align=16,
-                            ),
-                            cute.make_layout(4 * group_size),
-                        )
-                        cute.copy(
-                            store_atom,
-                            sf_group[transfer_warp_idx, k_group_idx, None],
-                            destination_sf,
-                        )
+                if cutlass.const_expr(self.ring_enabled):
+                    ring_sf_block_idx = ring_slot * Int32(sf_blocks_per_ring_slot) + ring_sub_block
+                    sf_block_byte_base = Int64(ring_sf_block_idx) * Int64(sf_block_bytes) + Int64(
+                        column_in_block
+                    ) * Int64(4 * group_size)
+                    store_sf = group_has_valid_token
+                else:
+                    sf_block_byte_base = Int64(expert_sf_begin + block_idx * Int32(128)) // Int64(128) * Int64(
+                        sf_block_bytes
+                    ) + Int64(column_in_block) * Int64(4 * group_size)
+                    store_sf = True
+                if store_sf:
+                    for store_round in cutlass.range_constexpr(ceil_div(k_groups, 32)):
+                        k_group_idx = Int32(store_round * 32) + lane_idx
+                        if k_group_idx < Int32(k_groups):
+                            destination_sf = cute.make_tensor(
+                                cute.make_ptr(
+                                    self.activation_sf_dtype,
+                                    fc1_activation_sf_pointer.toint()
+                                    + sf_block_byte_base
+                                    + Int64(k_group_idx) * Int64(512),
+                                    AddressSpace.gmem,
+                                    assumed_align=16,
+                                ),
+                                cute.make_layout(4 * group_size),
+                            )
+                            cute.copy(
+                                store_atom,
+                                sf_group[transfer_warp_idx, k_group_idx, None],
+                                destination_sf,
+                            )
                 cute.arch.sync_warp()
 
                 for token_in_group in cutlass.range_constexpr(group_size):
@@ -2693,22 +2923,6 @@ class TokenCommNonDeterministic(KernelComponent):
                         flag_tracker = flag_tracker
                     cute.arch.sync_warp()
 
-                if cutlass.const_expr(group_stage_sets == 1):
-                    # The ring is exactly one group wide, so the stages are free only now.
-                    if group_round + Int32(1) < group_count:
-                        self._issue_token_group(
-                            smem_workspace,
-                            smem_base,
-                            group_round + Int32(1),
-                            first_group_in_this_expert,
-                            expert_group_begin,
-                            global_warp_count,
-                            expert_token_count,
-                            pool_expert_base,
-                            next_stage_base,
-                            transfer_warp_idx,
-                            lane_idx,
-                        )
                 stage_base = next_stage_base
 
             first_group_in_this_expert = first_group_in_this_expert + group_count * global_warp_count
@@ -2722,6 +2936,10 @@ class TokenCommNonDeterministic(KernelComponent):
             )
             local_expert = local_expert + Int32(1)
 
+        # The tail flush publishes a batch that never filled.
+        if lane_idx == Int32(0):
+            cute.arch.cp_async_bulk_wait_group(0)
+        cute.arch.sync_warp()
         flag_tracker.fire()
         cute.arch.sync_warp()
 
@@ -2767,13 +2985,26 @@ class TokenCommNonDeterministic(KernelComponent):
         column_in_block = group_in_this_expert - block_idx * Int32(32)
         if cutlass.const_expr(token_count is None):
             token_count = group_size
+        # Load the group's routing records first so their misses overlap.
+        packed_records = cute.make_rmem_tensor((group_size,), Int64)
         for token_in_group in cutlass.range_constexpr(token_begin, token_begin + token_count):
             token_in_expert = block_idx * Int32(128) + column_in_block + Int32(32 * token_in_group)
             if token_in_expert < expert_token_count:
-                pool_token_idx = pool_expert_base + token_in_expert
-                metadata = TokenSrcMetadata.load(
-                    metadata_pointer.toint() + Int64(pool_token_idx) * Int64(TokenSrcMetadata.nbytes),
-                    wide_topk=self.wide_topk_records,
+                packed_records[token_in_group - token_begin] = Int64(
+                    cute.arch.load(
+                        TokenSrcMetadata._pointer(
+                            metadata_pointer.toint()
+                            + Int64(pool_expert_base + token_in_expert) * Int64(TokenSrcMetadata.nbytes)
+                        ),
+                        Int64,
+                        scope="gpu",
+                    )
+                )
+        for token_in_group in cutlass.range_constexpr(token_begin, token_begin + token_count):
+            token_in_expert = block_idx * Int32(128) + column_in_block + Int32(32 * token_in_group)
+            if token_in_expert < expert_token_count:
+                metadata = TokenSrcMetadata.unpack(
+                    packed_records[token_in_group - token_begin], wide_topk=self.wide_topk_records
                 )
                 peer_offset = self._token_comm_args.peer_rank_ptr_mapper.map(Int64(0), metadata.src_rank, Int64(0))
                 remote_activation_address = (
@@ -2913,6 +3144,7 @@ class TokenCommNonDeterministic(KernelComponent):
                 global_warp_idx,
                 global_warp_count,
             )
+            self._publish_dispatch_done(lane_idx)
             if cutlass.const_expr(self.token_back_enabled and self.token_back_mode != "standalone_warps"):
                 # The staged loop drained every group, so its stages are free for the combine laid over them.
                 iket.range_push("token_in.transfer_barrier")
@@ -3128,6 +3360,7 @@ class TokenCommNonDeterministic(KernelComponent):
             cute.arch.sync_warp()
         flag_tracker.fire()
         cute.arch.sync_warp()
+        self._publish_dispatch_done(lane_idx)
         if cutlass.const_expr(self.token_back_enabled and self.token_back_mode != "standalone_warps"):
             iket.range_push("token_in.transfer_barrier")
             transfer_lifetime_barrier = pipeline.NamedBarrier(
@@ -3136,6 +3369,34 @@ class TokenCommNonDeterministic(KernelComponent):
             )
             transfer_lifetime_barrier.arrive_and_wait()
             iket.range_pop()
+
+    @cute.jit
+    def _publish_dispatch_done(self, lane_idx: Int32) -> None:
+        """Count one finished dispatch warp for the gated combine warps."""
+        if cutlass.const_expr(self.combine_gated_warps > 0):
+            if lane_idx == Int32(0):
+                red_add_relaxed_gpu_s32(self._device_workspace.ptr(self.dispatch_done_region), Int32(1))
+            cute.arch.sync_warp()
+
+    @cute.jit
+    def _wait_dispatch_done(
+        self, combine_warp_idx: Int32, lane_idx: Int32, *, from_dispatch_warp: bool = False
+    ) -> None:
+        """Hold gated combine warps until gate_release_percent of local dispatch warps finished."""
+        if cutlass.const_expr(self.combine_gated_warps > 0):
+            if cutlass.const_expr(from_dispatch_warp):
+                is_gated = lane_idx == Int32(0)
+            else:
+                is_gated = (combine_warp_idx >= Int32(self.combine_warp_count - self.combine_gated_warps)) & (
+                    lane_idx == Int32(0)
+                )
+            if is_gated:
+                dispatch_done = self._device_workspace.ptr(self.dispatch_done_region)
+                while cute.arch.load(dispatch_done, Int32, sem="relaxed", scope="gpu") < Int32(
+                    self.dispatch_cta_count * self.dispatch_warp_count * self.gate_release_percent // 100
+                ):
+                    nanosleep(2000)
+            cute.arch.sync_warp()
 
     @cute.jit
     def _stateless_pace(self, reference_window: Int32, current_window: Int32) -> None:
@@ -3406,9 +3667,11 @@ class TokenCommNonDeterministic(KernelComponent):
         cute.arch.sync_warp()
 
     @cute.jit
-    def token_back(self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer) -> None:
+    def token_back(
+        self, smem_workspace: SmemWorkspace, smem_base: cute.Pointer, warp_slot: Optional[Int32] = None
+    ) -> None:
         """Push completed FC2 data and scale rows to source ranks."""
-        transfer_warp_idx = self._combine_warp_idx
+        transfer_warp_idx = self._combine_warp_idx if warp_slot is None else warp_slot
         combine_worker_idx = self._combine_worker_idx
         lane_idx = self._lane_idx
         if cutlass.const_expr(not self.token_back_enabled):
@@ -3427,6 +3690,7 @@ class TokenCommNonDeterministic(KernelComponent):
         else:
             owned_sizes = smem_workspace.tensor(self.expert_sizes_smem_region, smem_base)
 
+        self._wait_dispatch_done(transfer_warp_idx, lane_idx, from_dispatch_warp=warp_slot is not None)
         global_worker_idx = combine_worker_idx
         global_worker_count = Int32(self.combine_cta_count * self.combine_warp_count)
         if cutlass.const_expr(self.combine_stage_depth > 1):

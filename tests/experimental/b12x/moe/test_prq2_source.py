@@ -38,13 +38,13 @@ def test_source_group_reaches_compact_preparation_contract(group):
     assert spec.weight_encoding is OperandEncoding.PRQ2
     assert spec.activation_encoding is OperandEncoding.BF16
     assert spec.activation_scale is None
-    assert plan.w4a16_scale_format == f"prq2_g{group}"
+    assert plan.w4a16_scale_format == f"prq2_r{group}"
     assert plan.w4a16_weight_layout == "prq2"
     assert plan.required_weight_layout("w4a16") is PreparedWeightLayout.PRQ2_COMPACT
     assert plan.discards_source_parameters
 
 
-@pytest.mark.parametrize("group", [128, 32, 16])
+@pytest.mark.parametrize("group", [16, 32, 64, 128, 256])
 def test_a4_only_plan_reads_the_row_planes(group):
     """quant_modes=("nvfp4",) alone (no A16 cutoff) still names the row format."""
     spec = make_moe_spec(
@@ -62,7 +62,7 @@ def test_a4_only_plan_reads_the_row_planes(group):
     assert plan.w4a16_scale_format == f"prq2_r{group}"
 
 
-@pytest.mark.parametrize("group", [True, 0, 8, 256, 32.0])
+@pytest.mark.parametrize("group", [True, 0, 8, 32.0])
 def test_source_rejects_invalid_group(group):
     with pytest.raises(ValueError, match="scale group"):
         PackedSource(format="prq2", prq2_group_size=group)
@@ -79,7 +79,7 @@ def test_group_changes_plan_identity_and_is_not_applied_to_other_formats():
     "activation,dtype", [("situ", "bfloat16"), ("relu2", "float16")]
 )
 def test_unsupported_arithmetic_is_rejected(activation, dtype):
-    with pytest.raises(ValueError, match="BF16 A16"):
+    with pytest.raises(ValueError, match="BF16"):
         plan_moe_weight_preparation(
             _spec(activation=activation, dtype=dtype),
             num_experts=2,
@@ -137,7 +137,7 @@ def test_public_plan_to_prepared_owner(group):
     value = prepared._impl.representation_for("w4a16")
     assert prepared.plan is plan
     assert value.weight_layout == "prq2"
-    assert value.scale_format == f"prq2_g{group}"
+    assert value.scale_format == f"prq2_r{group}"
     assert not value.is_gated
     assert value.w13.data_ptr() == prepared._impl.w1_fp4.data_ptr()
     assert value.w13_scale.data_ptr() == prepared._impl.w1_blockscale.data_ptr()
@@ -241,7 +241,7 @@ def _check_public_execution(
         session.prepare((request,))
         state = require_prepared(request.plan, "moe.decode")
         state = state.variants[tokens] if hasattr(state, "variants") else state
-        assert state.scratch.caps.w4a16_scale_format == f"prq2_g{group}"
+        assert state.scratch.caps.w4a16_scale_format == f"prq2_r{group}"
         if config is not None:
             assert state.config.to_dict() == config.to_dict()
         scratch = allocate(state)
@@ -294,32 +294,11 @@ def test_public_plan_rejects_activation_quantization(mode):
         )
 
 
-def test_a16_only_small_groups_need_i_divisible_by_128():
-    """Pure A16 G32/G16 plans use paired planes (I % 128); I % 64 is for row planes."""
-    from b12x.moe import fused_moe as moe
-
-    def plan(mode, i):
-        return moe.plan_weights(
-            source=moe.PackedSource(format="prq2", prq2_group_size=32),
-            activation=moe.ActivationSpec(
-                mode=mode, nonlinearity="silu", io_dtype=torch.bfloat16
-            ),
-            geometry=moe.MoEGeometry(
-                num_experts=2, hidden_size=2816, intermediate_size=i
-            ),
-        )
-
-    with pytest.raises(ValueError, match="divisible by 128"):
-        plan("a16", 192)
-    plan("a16", 256)
-    plan("a4", 192)  # A4 row planes take I % 64 (gated)
-
-
 @pytest.mark.parametrize(
     "tokens,tiles,block,stages,route",
     [
         pytest.param(1, (128, 128, 128, 128), 8, 2, "direct", id="matched-decode"),
-        pytest.param(4096, (64, 256, 64, 256), 64, 4, "packed", id="matched-prefill"),
+        pytest.param(4096, (64, 256, 64, 256), 64, 2, "packed", id="matched-prefill"),
     ],
 )
 @pytest.mark.usefixtures("ieee_fp32_matmul")
@@ -553,20 +532,6 @@ def test_a4_source_plan_retains_compact_g128_and_quantized_activation():
     assert plan.quant_modes == frozenset({"nvfp4"})
     assert plan.required_weight_layout("nvfp4") is PreparedWeightLayout.PRQ2_COMPACT
     assert plan.discards_source_parameters
-    with pytest.raises(ValueError, match="G128"):
-        plan_moe_weight_preparation(
-            make_moe_spec(
-                quant_mode="nvfp4",
-                source_format="prq2",
-                activation="relu2",
-                io_dtype="bfloat16",
-                w13_layout="w13",
-                prq2_group_size=64,
-            ),
-            num_experts=2,
-            hidden_size=128,
-            intermediate_size=256,
-        )
 
 
 @pytest.mark.parametrize(
