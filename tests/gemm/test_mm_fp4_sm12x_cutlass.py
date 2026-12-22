@@ -459,8 +459,8 @@ def test_mm_fp4_cutlass_tunes_with_host_alpha(monkeypatch, tmp_path, backend, fl
     # Under autotune(True) the tuner profiles each tactic inside CUDA graph
     # capture, where a host alpha cannot be copied to the GPU. A host alpha must
     # still be tuned: no tactic may fail profiling, and the tuner caches a choice.
-    # Without the flag, auto on SM12x also tunes b12x and cuDNN. The host alpha
-    # must also be offered the same runners as the same alpha on the GPU.
+    # Without the flag, auto can also tune cuDNN, and b12x on SM120. The host
+    # alpha must also be offered the same runners as the same alpha on the GPU.
     major, minor = get_compute_capability(torch.device("cuda"))
     _skip_without_cutlass_runner(major, minor)
     if backend == "auto" and not is_sm12x_supported(torch.device("cuda")):
