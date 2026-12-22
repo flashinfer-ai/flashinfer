@@ -15,6 +15,7 @@ from flashinfer.autotuner import AutoTuner, TuningContext, TuningResult
 from flashinfer.jit.core import logger
 from flashinfer.moe_ep.core.selection import plain
 from flashinfer.moe_ep.core.tuning_state import AutoTuningState
+from flashinfer.moe_ep.shims._cache_compat import normalized_contract
 from . import knob_cache
 
 NAMESPACE = "moe_ep.sm100.retained_cutedsl.native.v1"
@@ -165,7 +166,8 @@ class RetainedTuningProtocol:
                     continue
                 knobs = knob_cache._knobs_from_json(entry["knobs"])
                 admitted = (
-                    entry.get("protocol_contract") in (None, contract)
+                    normalized_contract(entry.get("protocol_contract"), contract)
+                    in (None, contract)
                     and entry.get("measurement_policy", {}) == policy
                     and (self.valid_knobs is None or self.valid_knobs(self.cfg, knobs))
                 )

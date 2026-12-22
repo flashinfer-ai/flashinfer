@@ -33,6 +33,9 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     ``(up + beta) * gate * sigmoid(alpha * gate)``, after ``gate_up_clamp``.
     These are scalar activation constants, distinct from ``fc1_alpha``.
 
+    Both kernel names route ``batch_invariant=True`` to cuDNN MoeEp.
+    The following provider and scheduling options apply to ordinary mode.
+
     ``kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl"`` selects the standard
     provider export. It accepts default or fixed ``knobs``, activation controls
     and the finalization modes below. With ``knobs="auto"``, warm up inside

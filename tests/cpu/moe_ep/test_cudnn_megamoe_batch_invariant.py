@@ -4,6 +4,7 @@
 
 from dataclasses import replace
 import json
+import sys
 import weakref
 
 import cudnn
@@ -51,6 +52,9 @@ _FLEET = moe_ep.FleetParams(num_experts=2, token_hidden_size=128, max_tokens_per
 def test_only_bi_routes_to_cudnn(cls, options, w, a, monkeypatch):
     config = cls(256, 2, batch_invariant=True, gate_up_clamp=-2.5, **options)
     native = registry._MEGA_KERNEL_REGISTRY[config.kernel_name]
+    # Direct construction of a native backend must also fail closed.
+    with pytest.raises(ValueError, match="cuDNN MoeEp"):
+        native(config)
     sentinel = object()
     monkeypatch.setattr(native, "create", lambda config: sentinel)
     assert (
@@ -94,6 +98,18 @@ def test_only_bi_routes_to_cudnn(cls, options, w, a, monkeypatch):
         (_BF16, dict(enable_in_kernel_fc2_reduce=True), "in_kernel_fc2_reduce"),
         (_BF16, dict(knobs={"load_balance_mode": "static"}), "knobs"),
         (_BF16, dict(batch_invariant=1), "bool"),
+        (_BF16, dict(knobs="unknown"), "knobs"),
+        (_BF16, dict(kernel_name=_NVFP4.kernel_name), "kernel_name"),
+        (
+            _NVFP4,
+            dict(shared_expert=moe_ep.Sm100SharedExpertConfig(128)),
+            "shared_expert",
+        ),
+        (
+            moe_ep.Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig,
+            dict(activation="clamped_relu2"),
+            "activation",
+        ),
         (_NVFP4, dict(input_norm_const=2.0), "input_norm_const"),
         (_NVFP4, dict(combine_dtype="mxfp8"), "combine_dtype"),
         (_NVFP4, dict(fc1_alpha=torch.ones(2)), "fc1_alpha"),
@@ -114,10 +130,65 @@ def test_unsupported_options_do_not_change_arithmetic(cls, options, field):
         )
 
 
-def test_unavailable_cudnn_does_not_fall_back(monkeypatch):
+@pytest.mark.parametrize(
+    "config",
+    [
+        _BF16(256, 2, batch_invariant=True),
+        _NVFP4(
+            256,
+            2,
+            batch_invariant=True,
+            kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
+        ),
+    ],
+)
+def test_unavailable_cudnn_does_not_fall_back(monkeypatch, config):
     monkeypatch.setattr(cudnn, "MoeEpDataPathConfig", None)
     with pytest.raises(ImportError, match="nvidia-cudnn-frontend>=1.36"):
-        registry.create_mega_kernel(_BF16(256, 2, batch_invariant=True))
+        registry.create_mega_kernel(config)
+
+
+def test_legacy_nvfp4_uses_cudnn_without_native_shims(monkeypatch):
+    # Exercise checkpoint conversion, workspace selection and rollout. Neither
+    # the retained NVFP4 shim nor its tuning cache is a dependency of BI.
+    for name in (
+        "sm100.cutedsl_megamoe.pre_unification",
+        "sm100.cutedsl_megamoe.sources",
+        "sm107.cutedsl_megamoe",
+    ):
+        monkeypatch.setitem(sys.modules, f"flashinfer.moe_ep.shims.{name}", None)
+    config = _NVFP4(
+        64, 2, kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy", batch_invariant=True
+    )
+    weights = moe_ep.MoEWeightPack(
+        torch.ones((2, 128, 128), dtype=torch.bfloat16),
+        torch.ones((2, 128, 64), dtype=torch.bfloat16),
+    )
+    calls = []
+
+    def rollout(op, x, fc1, fc2, ids, scores):
+        calls.append(op)
+        assert op.config.batch_invariant
+        assert fc1.format == fc2.format == cudnn.MoeFormat.NVFP4
+        assert ids.tolist() == [[1, 0]] and scores.tolist() == [[0.75, 0.0]]
+        return x.clone()
+
+    monkeypatch.setattr(cudnn.MoeEp, "__call__", rollout)
+    layer = moe_ep.MoEEpLayer(
+        _BOOTSTRAP, _FLEET, weights, backend=moe_ep.MegaConfig(config)
+    )
+    try:
+        t = _request()
+        layer.forward(t)
+        workspace = layer.create_workspace(4)
+        layer.stage_inputs(t, workspace=workspace)
+        layer.compute_staged(output=None)
+        assert len(calls) == 2 and calls[0] is not calls[1]
+        assert layer.batch_invariant_fingerprint == registry.create_mega_kernel(
+            replace(config, kernel_name=_NVFP4.kernel_name)
+        ).batch_invariant_fingerprint(_FLEET)
+    finally:
+        layer.destroy()
 
 
 def _layer(transformed=None):

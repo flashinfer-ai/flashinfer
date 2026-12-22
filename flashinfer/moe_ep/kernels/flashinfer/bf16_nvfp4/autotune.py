@@ -15,7 +15,7 @@ class _CollectiveGraphTimingError(RuntimeError):
 
 
 def bf16_nvfp4_candidates(
-    *, enable_in_kernel_fc2_reduce: bool = False, batch_invariant: bool = False
+    *, enable_in_kernel_fc2_reduce: bool = False
 ) -> List[Dict[str, Any]]:
     """W4A16 tactics across geometry, return mode and FC1 group size.
 
@@ -24,17 +24,6 @@ def bf16_nvfp4_candidates(
     trade phase-transition overhead against earlier FC2 work and token return.
     Opting into in-kernel reduction adds dispatch-return tactics.
     """
-    if batch_invariant:
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.a16_batch_invariant import (
-            a16_batch_invariant_default_knobs,
-        )
-
-        base = a16_batch_invariant_default_knobs()
-        return [
-            {**base, "load_balance_mode": schedule, "token_back_mode": carrier}
-            for schedule in ("static", "atomic_counter")
-            for carrier in ("epi_warps", "reuse_dispatch_warps")
-        ]
     return [
         dict(
             cluster_shape_mnk=(2, 1, 1),
@@ -178,9 +167,6 @@ def autotune_bf16_nvfp4_mega_moe(
         resolve_gate_up_clamp,
         tuner,
     )
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.common.activation_batch_invariant import (
-        batch_invariant_variant_kwargs,
-    )
     from flashinfer.moe_ep.kernels.flashinfer.bf16_nvfp4.frontend import (
         MegaMoEBf16Nvfp4Inputs,
     )
@@ -198,7 +184,6 @@ def autotune_bf16_nvfp4_mega_moe(
     if candidates is None:
         candidates = bf16_nvfp4_candidates(
             enable_in_kernel_fc2_reduce=cfg.enable_in_kernel_fc2_reduce,
-            batch_invariant=cfg.batch_invariant,
         )
 
     def prepare_launch():
@@ -267,12 +252,6 @@ def autotune_bf16_nvfp4_mega_moe(
             combine_dtype="bf16",
             apply_routing_weights_before_fc2=current.apply_routing_weights_before_fc2,
             use_custom_finalize=current.use_custom_finalize,
-            gate_up_clamp=current.gate_up_clamp,
-            batch_invariant=current.batch_invariant,
-            handoff_norm=current.has_fc1_norm_const,
-            **batch_invariant_variant_kwargs(current)
-            if current.batch_invariant
-            else {},
             source="autotune_graph_events",
         )
 

@@ -46,6 +46,7 @@ class CudnnMegaKernel(MegaKernelBackend):
     """One MoeEp instance per layer and capacity, shared by all batch sizes."""
 
     supports_auto_workspaces = True
+    is_batch_invariant = True
 
     def __init__(self, config):
         super().__init__(config)

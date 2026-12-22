@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from flashinfer.autotuner import TuningContext, TuningResult
 from flashinfer.jit.core import logger
-
+from flashinfer.moe_ep.shims._cache_compat import normalized_contract
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.autotune import (
     KNOB_KEYS,
@@ -89,17 +89,7 @@ def tuning_contract(cfg, execution):
         config.pop("die_aware", None)
     for key in (*KNOB_KEYS, "rank", "max_tokens_per_rank"):
         config.pop(key, None)
-    if getattr(cfg, "batch_invariant", False):
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-            block_scaled_batch_invariant_version,
-            block_scaled_batch_invariant_fingerprint,
-        )
-
-        config["batch_invariant_version"] = block_scaled_batch_invariant_version(cfg)
-        config["batch_invariant_fingerprint"] = (
-            block_scaled_batch_invariant_fingerprint(cfg, arch="sm_107")
-        )
-    elif execution is not None and "input_norm_const" in config:
+    if execution is not None and "input_norm_const" in config:
         config["input_norm_const"] = 1.0
     device = None
     if torch.cuda.is_available():
@@ -148,7 +138,6 @@ class RubinTuningProtocol:
                 self.cfg.quant_kind,
                 provider=self.cfg.provider,
                 kernel_variant=self.cfg.kernel_variant,
-                batch_invariant=getattr(self.cfg, "batch_invariant", False),
                 combine_dedup=self.cfg.combine_dedup,
                 token_back_mode=self.cfg.token_back_mode,
                 die_aware=self.cfg.die_aware,
@@ -196,16 +185,12 @@ class RubinTuningProtocol:
             activation=cfg.activation,
             situ_beta=cfg.situ_beta,
             situ_linear_beta=cfg.situ_linear_beta,
-            swiglu_alpha=getattr(cfg, "swiglu_alpha", None),
-            swiglu_beta=getattr(cfg, "swiglu_beta", None),
             use_tanh_sigmoid=cfg.use_tanh_sigmoid,
             epilogue_warpgroups=cfg.epilogue_warpgroups,
             shared_expert=cfg.shared_expert,
             combine_dedup=cfg.combine_dedup,
             die_aware=cfg.die_aware,
             gate_up_clamp=cfg.gate_up_clamp,
-            batch_invariant=getattr(cfg, "batch_invariant", False),
-            input_norm_const=getattr(cfg, "input_norm_const", 1.0),
         )
 
     def _contract(self):
@@ -222,9 +207,10 @@ class RubinTuningProtocol:
         boundary = "complete_forward" if self.make_trial is not None else "kernel"
         if record.get("timing_boundary", "kernel") != boundary:
             return False
-        if self.make_trial is not None and record.get("protocol_contract") != contract:
+        saved = normalized_contract(record.get("protocol_contract"), contract)
+        if self.make_trial is not None and saved != contract:
             return False
-        if record.get("protocol_contract") not in (None, contract):
+        if saved not in (None, contract):
             return False
         policy = context.measurement_policy
         policy_fields = policy.manifest_fields() if policy is not None else {}

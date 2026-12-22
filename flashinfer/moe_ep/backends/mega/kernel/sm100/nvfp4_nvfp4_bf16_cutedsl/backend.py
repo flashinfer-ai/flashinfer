@@ -36,10 +36,6 @@ from .weights import (
     validate_transformed_mega_weights,
 )
 
-from flashinfer.moe_ep.backends.mega.kernel.sm100.common.activation_batch_invariant import (
-    batch_invariant_variant_kwargs,
-)
-
 if TYPE_CHECKING:
     from ......tensors import MoEEpTensors
 
@@ -78,10 +74,6 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
                 "NVFP4 GenPhase requires kernel_name='sm100_nvfp4_nvfp4_bf16_cutedsl'."
             )
         self._kernel_config: Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig = config
-        if config.batch_invariant:
-            from ..common.nvfp4_batch_invariant import nvfp4_batch_invariant_arch
-
-            self._arithmetic_arch = nvfp4_batch_invariant_arch()
         self.supports_unfinalized_output = config.finalize_mode is FinalizeMode.NONE
         self._thunk_states: dict[tuple, tuple] = {}
 
@@ -98,16 +90,6 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
         fleet_params: FleetParams,
     ) -> None:
         validate_mega_arch()
-        if self._kernel_config.batch_invariant:
-            from ..common.nvfp4_batch_invariant import (
-                nvfp4_batch_invariant_arch,
-                validate_nvfp4_batch_invariant,
-            )
-
-            self._arithmetic_arch = nvfp4_batch_invariant_arch()
-            validate_nvfp4_batch_invariant(
-                self._kernel_config, arch=self._arithmetic_arch
-            )
         validate_mega_fleet_params(
             fleet_params,
             bootstrap.world_size,
@@ -162,8 +144,6 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
 
     def _tuning_key(self, fleet_params: FleetParams) -> dict[str, Any]:
         k = self._kernel_config
-        from ..common.nvfp4_batch_invariant import NVFP4_BATCH_INVARIANT_VERSION
-
         return dict(
             dtype="nvfp4",
             world_size=self.ep_world_size,
@@ -177,62 +157,12 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
             apply_routing_weights_before_fc2=k.apply_routing_weights_before_fc2,
             use_custom_finalize=self._finalize_mode(fleet_params)
             in (FinalizeMode.NONE, FinalizeMode.CAKE),
-            batch_invariant=k.batch_invariant,
-            batch_invariant_version=NVFP4_BATCH_INVARIANT_VERSION
-            if k.batch_invariant
-            else None,
-            gate_up_clamp=_resolve_gate_up_clamp(k),
-            input_norm_const=k.input_norm_const,
-            **(batch_invariant_variant_kwargs(k) if k.batch_invariant else {}),
-        )
-
-    def _workspace_knobs(self, fleet_params):
-        from ..common.nvfp4_batch_invariant import (
-            nvfp4_batch_invariant_default_knobs,
-            validate_nvfp4_batch_invariant,
-        )
-
-        selected = super()._workspace_knobs(fleet_params)
-        if not self._kernel_config.batch_invariant:
-            return selected
-        if selected is None:
-            selected = nvfp4_batch_invariant_default_knobs("legacy")
-            if self._kernel_config.combine_dtype != "bf16":
-                selected["token_back_mode"] = "reuse_dispatch_warps"
-        validate_nvfp4_batch_invariant(
-            self._kernel_config,
-            selected,
-            implementation="legacy",
-            arch=self._arithmetic_arch,
-        )
-        return selected
-
-    def batch_invariant_fingerprint(self, fleet_params):
-        if not self._kernel_config.batch_invariant:
-            return None
-        from ..common.nvfp4_batch_invariant import (
-            nvfp4_batch_invariant_fingerprint,
-            validate_nvfp4_batch_invariant,
-        )
-
-        validate_nvfp4_batch_invariant(
-            self._kernel_config,
-            self._workspace_knobs(fleet_params),
-            arch=self._arithmetic_arch,
-        )
-        return nvfp4_batch_invariant_fingerprint(
-            self._kernel_config,
-            hidden=fleet_params.token_hidden_size,
-            num_experts=fleet_params.num_experts,
-            arch=self._arithmetic_arch,
-            public_inputs=True,
         )
 
     def _allocate_workspace(self, fleet_params: FleetParams) -> Any:
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
             get_symm_buffer_for_mega_moe,
         )
-        from ..common.nvfp4_batch_invariant import nvfp4_batch_invariant_metadata
 
         k = self._kernel_config
         fp = fleet_params
@@ -245,7 +175,6 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
             2 * k.intermediate_size,
             self.ep_rank,
             self.ep_world_size,
-            **nvfp4_batch_invariant_metadata(k),
             gate_up_clamp=_resolve_gate_up_clamp(k),
             swiglu_alpha=k.swiglu_alpha,
             swiglu_beta=k.swiglu_beta,
@@ -277,11 +206,7 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
             workspace._unfinalized_weights = (
                 torch.ones_like(workspace.topk_weights)
                 if workspace._frontend.config.apply_routing_weights_before_fc2
-                else (
-                    torch.empty_like(workspace.topk_weights)
-                    if k.batch_invariant
-                    else workspace.topk_weights
-                )
+                else workspace.topk_weights
             )
         return workspace
 
@@ -299,9 +224,7 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
         return self._finalize_mode(fleet_params) is FinalizeMode.CAKE
 
     def _cake_reducer_supported(self, fleet_params: FleetParams) -> bool:
-        return not self._kernel_config.batch_invariant and _cake_reducer_supported(
-            self._kernel_config, fleet_params
-        )
+        return _cake_reducer_supported(self._kernel_config, fleet_params)
 
     def validate_forward(
         self,
@@ -354,7 +277,6 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
                 workspace.topk_idx,
                 workspace.topk_weights,
                 norm_const=self._kernel_config.input_norm_const,
-                batch_invariant=self._kernel_config.batch_invariant,
             )
         else:
             from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
@@ -632,17 +554,6 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
         gemm2_permuted = partials[:num_tokens].view(num_tokens * top_k, hidden)
         weights = workspace._unfinalized_weights[:num_tokens]
         expanded_idx_to_permuted_idx = workspace._unfinalized_route_map[:num_tokens]
-        if self._kernel_config.batch_invariant:
-            weights = workspace._unfinalized_weights[:num_tokens]
-            if self._kernel_config.apply_routing_weights_before_fc2:
-                weights.fill_(1.0)
-            else:
-                weights.copy_(workspace.topk_weights[:num_tokens])
-            weights.masked_fill_(
-                (workspace.topk_idx[:num_tokens] < 0)
-                | (workspace.topk_idx[:num_tokens] >= workspace.num_total_experts),
-                0,
-            )
         # The full-capacity communication launch is required even for T=0.
         thunk()
         return gemm2_permuted, weights, expanded_idx_to_permuted_idx
@@ -660,8 +571,6 @@ class Nvfp4CutedslMegaKernelBackend(RetainedBlackwellTuningMixin, MegaKernelBack
         fp = fleet_params
         return (
             "sm100_nvfp4_nvfp4_bf16_cutedsl",
-            k.batch_invariant,
-            self.batch_invariant_fingerprint(fleet_params),
             torch.cuda.current_device(),
             self.ep_rank,
             self.ep_world_size,

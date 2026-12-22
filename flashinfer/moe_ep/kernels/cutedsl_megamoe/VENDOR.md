@@ -194,9 +194,6 @@ until the source has the same corrections.
 - `TopkReduce._wait_ready` reads the counter of rank r at r strides of
   `ready_flags`. The source reads consecutive elements and can wait on an
   element outside a strided view.
-- The Blackwell GenPhase and Rubin FC12 epilogues refuse `batch_invariant`
-  with `swiglu_alpha` and `swiglu_beta` when `batch_invariant_activation` is
-  absent. The source then computes SwiGLU without the constants.
 - The Blackwell GenPhase FC12 epilogue passes the FC1 bias to
   `_whole_subtile` by keyword. The source passes it by position, where it
   takes the place of `preload_acc`.
@@ -248,6 +245,15 @@ changes on SM100, SM103 and SM107.
 default, the release threshold, the delayed combine warps with a ring, the
 column stride check and the 64-bit row offsets.
 
+FlashInfer routes batch-invariant MegaMoE through cuDNN's `MoeEp` API.
+When refreshing this export, omit the provider's separate arithmetic path
+from both `pre_unification/` and `sources/`. This includes its descriptor
+fields, activation and quantization helpers, fixed instruction shapes, top-k
+reducers, and compiled-name suffixes. Keep the ordinary kernels' dynamic
+instruction shapes, shared routing masks and reduction options. The manifest
+records the resulting files after this in-tree change. Refresh both reducer
+hashes in `benchmarks/bench_cake_megamoe_topk_reduce.py` when their files change.
+
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
 the source export records and are not included in this package. Make kernel
@@ -263,8 +269,8 @@ the exported architectures can coexist without global `common` or `src` aliases.
 ## Retained integration changes
 
 Blackwell standard and GenPhase preserve FlashInfer's supported quantization
-formats, N64 GenPhase geometries, batch-invariant arithmetic and compiled
-identities. Routing guards, invalid-route reduction, per-token activation scales,
+formats, N64 GenPhase geometries and compiled identities.
+Routing guards, invalid-route reduction, per-token activation scales,
 deferred outputs and persistent finalization remain part of the export.
 FC1 writes padded scale columns before FC2 can read them from temporary storage.
 The temporary buffer remains caller-owned and is retained across graph replay.
@@ -275,7 +281,7 @@ retain their existing barrier path.
 Rubin retains the integration changes from [FlashInfer #9426](https://github.com/flashinfer-ai/flashinfer/pull/9426):
 READY publication after bulk-store completion, scale-padding initialization,
 shared-expert fusion, deduplicated combine, GenPhase inbox lifetime and rollover
-handling, and batch-invariant arithmetic. Both variants keep their supported
+handling. Both variants keep their supported
 communication settings and separate compiled identities.
 
 Rubin inference can use ready-tagged route records for fused dispatch within
@@ -385,7 +391,7 @@ refreshing these records.
 `activation='clamped_relu2'` selects `(16*tanh(relu(x)/16))**2` with hardware
 tanh and nongated FC1 weights. It supports MXFP8 E4M3 GenPhase with BF16 combine,
 one epilogue warpgroup, an intermediate width divisible by 128, and
-`die_aware="off"`. Shared experts, dedup, and batch invariance are not supported
+`die_aware="off"`. Shared experts and dedup are not supported
 for this activation.
 
 Canonical FC1 weights have shape `[E, I, H]`, without gate/up interleaving;

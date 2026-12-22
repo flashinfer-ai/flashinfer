@@ -44,11 +44,13 @@ class Sm100_Bf16_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(Sm100_Bf16_Cutedsl_MegaMoeConf
 
             cudnn_contract(self)
             return
-        from ..common.activation_batch_invariant import (
-            batch_invariant_activation_fields,
-        )
-
-        if batch_invariant_activation_fields(self):
+        if (
+            self.activation != "swiglu"
+            or self.swiglu_alpha is not None
+            or self.swiglu_beta is not None
+            or self.situ_beta is not None
+            or self.situ_linear_beta is not None
+        ):
             raise ValueError("W8A16 MegaMoE requires standard SwiGLU")
         validate_finalize_mode(
             self.finalize_mode,

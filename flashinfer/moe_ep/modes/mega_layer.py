@@ -135,9 +135,6 @@ class MoEEpMegaLayer(nn.Module):
         ensure_moe_ep_cuda_device(bootstrap)
 
         self._kernel = create_mega_kernel(self._megakernel_config)
-        self._batch_invariant = getattr(
-            self._megakernel_config, "batch_invariant", False
-        )
         self._kernel.bind_ep_bootstrap(bootstrap)
         # id(workspace handle) -> the backend's flat-path plan, or False.
         self._eager_flat_plans: dict[int, Any] = {}
@@ -236,7 +233,7 @@ class MoEEpMegaLayer(nn.Module):
         EP topology and expert placement. Batch and workspace capacity do not
         enter it. Routing IDs and weights are supplied by the caller.
         """
-        if not self._batch_invariant:
+        if not self._kernel.is_batch_invariant:
             return None
         return self._kernel.batch_invariant_fingerprint(self._fleet_params)
 
@@ -405,7 +402,7 @@ class MoEEpMegaLayer(nn.Module):
         """
         if self._destroyed:
             raise MoEEpConfigError("MegaMoE layer has been destroyed")
-        if self._batch_invariant:
+        if self._kernel.is_batch_invariant:
             raise MoEEpConfigError(
                 "This backend owns its scratch buffers. Use create_workspace() per capacity"
             )
@@ -779,7 +776,7 @@ class MoEEpMegaLayer(nn.Module):
                     device=device,
                 ),
             )
-        if self._batch_invariant and eplb_routing is None:
+        if self._kernel.is_batch_invariant and eplb_routing is None:
             # Warmup also prepares an explicit compute_staged() invocation.
             self.stage_inputs(t, workspace=workspace)
             self.compute_staged(output=t.output)
@@ -1108,7 +1105,7 @@ class MoEEpMegaLayer(nn.Module):
         use the same bucket for an invocation.
         """
 
-        if self._batch_invariant:
+        if self._kernel.is_batch_invariant:
             backend_workspace, bi_kernel = self._resolve_bi_workspace(workspace)
             bi_kernel.stage_inputs(
                 t,
@@ -1194,7 +1191,7 @@ class MoEEpMegaLayer(nn.Module):
         ``before_reduce`` (with ``output_addend``) is called once between the
         fused kernel's launch and the first kernel that reads the addend.
         """
-        if self._batch_invariant:
+        if self._kernel.is_batch_invariant:
             backend_workspace, bi_kernel = self._resolve_bi_workspace(workspace)
             if self._staged_workspace is backend_workspace:
                 self._staged_kernel = None

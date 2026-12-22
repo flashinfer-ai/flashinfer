@@ -394,6 +394,12 @@ finally:
     layer.destroy()
 ```
 
+The SM100 NVFP4 compatibility name
+`sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` also uses cuDNN in BI mode.
+Only ordinary mode can select the retained native implementation.
+The native tuning cache never supplies a BI plan. If cuDNN is unavailable
+or a configuration is unsupported, the layer raises an error.
+
 For a fixed token, changing the size, contents or order of the surrounding
 batch preserves the bits of its finalized output. Keep the token's inputs,
 ordered routes and scores, expert weights and scales, activation settings,

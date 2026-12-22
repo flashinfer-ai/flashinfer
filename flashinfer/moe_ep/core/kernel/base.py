@@ -145,6 +145,7 @@ class MegaKernelBackend(ABC):
     supports_output_addend: bool = False
     supports_unfinalized_output: bool = False
     supports_live_token_tuning: bool = False
+    is_batch_invariant: bool = False
     # Opt-out adapters must support use_cache=False in their knob resolver.
     _default_knobs_from_cache: bool = True
     supports_auto_workspaces: bool = False
@@ -152,6 +153,12 @@ class MegaKernelBackend(ABC):
     _knob_cache_module: str
 
     def __init__(self, config: object) -> None:
+        # A direct native constructor must never silently run an ordinary
+        # kernel for a BI config, even if a caller bypasses the registry.
+        if getattr(config, "batch_invariant", False) is not self.is_batch_invariant:
+            raise ValueError(
+                "Use create_mega_kernel for batch_invariant=True (cuDNN MoeEp)"
+            )
         self._config = config
         self._transformed_weights: Any = None
         self._ep_bootstrap: BootstrapConfig | None = None
@@ -228,7 +235,7 @@ class MegaKernelBackend(ABC):
         kernel = create_mega_kernel(config)
         kernel.bind_ep_bootstrap(self._ep_bootstrap)
         kernel.validate_init(self._ep_bootstrap, fleet_params)
-        if getattr(self._config, "batch_invariant", False):
+        if self.is_batch_invariant:
             self.validate_init(self._ep_bootstrap, fleet_params)
             if kernel.batch_invariant_fingerprint(
                 fleet_params

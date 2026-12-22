@@ -73,9 +73,9 @@ class BlackwellVariantBackend(VariantBackend):
     _measurement_settings = staticmethod(measurement_settings)
 
     def __init__(self, config, backend_type, *, genphase_pins=None):
-        if config.batch_invariant or config.finalize_mode is FinalizeMode.NONE:
+        if config.finalize_mode is FinalizeMode.NONE:
             raise MoEEpConfigError(
-                "Batch-invariant and unfinalized execution require an explicit kernel_variant"
+                "Unfinalized execution requires an explicit kernel_variant"
             )
         if config.kernel_variant == "auto" and any(
             getattr(config, name) is not None

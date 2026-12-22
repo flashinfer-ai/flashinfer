@@ -16,10 +16,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
-from flashinfer.moe_ep.backends.mega.kernel.sm100.common.activation_batch_invariant import (
-    batch_invariant_variant_kwargs,
-)
-
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification.tuner import (
     default_knobs,
     describe_invalid_knobs,
@@ -45,7 +41,6 @@ def nvfp4_candidates(
     *,
     combine_format: str = "bf16",
     enable_in_kernel_fc2_reduce: bool = False,
-    batch_invariant: bool = False,
 ) -> List[Dict[str, Any]]:
     """Default NVFP4 candidate knob dicts (tile x flag_batch x token-back x ikr).
 
@@ -56,23 +51,6 @@ def nvfp4_candidates(
     the session cannot run ikr (``apply_routing_weights_before_fc2=False``) or
     must stay deterministic.
     """
-    if batch_invariant:
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.nvfp4_batch_invariant import (
-            nvfp4_batch_invariant_default_knobs,
-        )
-
-        if enable_in_kernel_fc2_reduce:
-            raise ValueError("batch_invariant NVFP4 requires no in-kernel reduction")
-        base = nvfp4_batch_invariant_default_knobs("legacy")
-        return [
-            dict(base, token_back_mode=carrier, load_balance_mode=balance)
-            for carrier in (
-                ("epi_warps", "standalone_warps", "reuse_dispatch_warps")
-                if combine_format == "bf16"
-                else ("reuse_dispatch_warps",)
-            )
-            for balance in ("static", "atomic_counter")
-        ]
     out: List[Dict[str, Any]] = []
     for tile in ((256, 128, 256), (256, 256, 256)):
         for flag_batch in (4, 8):
@@ -97,45 +75,10 @@ def nvfp4_candidates(
 def bf16_candidates(
     *,
     enable_in_kernel_fc2_reduce: bool = False,
-    batch_invariant: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Return supported BF16 candidates for a session's output contract.
-
-    Ordinary sessions keep their baseline geometry. BI sessions sweep the
-    admitted geometry/schedule/carrier product; the final session filter checks
-    canonical K padding and resource feasibility before any launch.
-    """
-    if batch_invariant:
-        import dataclasses
-
-        from flashinfer.moe_ep.batch_invariant.spec import (
-            ALLOWED_PLAN_CONFIGS,
-            ALLOWED_PLANS,
-            PlanConfig,
-        )
-
-        baseline = PlanConfig()
-        geometries = (baseline,) + tuple(
-            geometry for geometry in ALLOWED_PLAN_CONFIGS if geometry != baseline
-        )
-        base = default_knobs(0, dtype="bf16")
-        return [
-            {
-                **base,
-                **dataclasses.asdict(geometry),
-                "load_balance_mode": schedule,
-                "token_back_mode": carrier,
-            }
-            for geometry in geometries
-            for schedule, carrier in ALLOWED_PLANS
-            if is_valid_bf16({**base, **dataclasses.asdict(geometry)})
-        ]
+    """Return supported BF16 candidates for the current reduction mode."""
     out: List[Dict[str, Any]] = []
-    for ikr in (
-        (False, True)
-        if enable_in_kernel_fc2_reduce and not batch_invariant
-        else (False,)
-    ):
+    for ikr in (False, True) if enable_in_kernel_fc2_reduce else (False,):
         knobs = default_knobs(0, dtype="bf16", enable_in_kernel_fc2_reduce=ikr)
         if is_valid_bf16(knobs):
             out.append(knobs)
@@ -154,7 +97,6 @@ def _bf16_mxfp8_epi_flag_batches(token_back: str) -> Tuple[Tuple[int, int], ...]
 def bf16_mxfp8_candidates(
     *,
     enable_in_kernel_fc2_reduce: bool = False,
-    batch_invariant: bool = False,
 ) -> List[Dict[str, Any]]:
     """Default BF16/MXFP8 candidate knob dicts (ikr x impl tuple x flag_batch x token-back).
 
@@ -168,17 +110,6 @@ def bf16_mxfp8_candidates(
     is unsupported.
     Enabling IKR doubles the number of candidates to 48.
     """
-    if batch_invariant:
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.a16_batch_invariant import (
-            a16_batch_invariant_default_knobs,
-        )
-
-        bi_base = a16_batch_invariant_default_knobs("bf16_mxfp8_e4m3")
-        return [
-            {**bi_base, "load_balance_mode": schedule, "token_back_mode": carrier}
-            for schedule in ("static", "atomic_counter")
-            for carrier in ("epi_warps", "reuse_dispatch_warps")
-        ]
     out: List[Dict[str, Any]] = []
     impl_specs = (
         {
@@ -747,7 +678,6 @@ def autotune_nvfp4_mega_moe(
         # Session-aware default sweep: prune ikr when the session did not
         # permit it or cannot run it, and quantized-combine-invalid combos.
         candidates = nvfp4_candidates(
-            batch_invariant=getattr(cfg, "batch_invariant", False),
             combine_format=COMBINE_FORMAT_NAMES[cfg.combine_dtype],
             enable_in_kernel_fc2_reduce=(
                 cfg.enable_in_kernel_fc2_reduce
@@ -770,10 +700,6 @@ def autotune_nvfp4_mega_moe(
             apply_routing_weights_before_fc2=cfg.apply_routing_weights_before_fc2,
             use_custom_finalize=cfg.use_custom_finalize,
             source="autotune",
-            batch_invariant=getattr(cfg, "batch_invariant", False),
-            gate_up_clamp=cfg.gate_up_clamp,
-            input_norm_const=getattr(cfg, "input_norm_const", 1.0),
-            **batch_invariant_variant_kwargs(cfg) if cfg.batch_invariant else {},
         )
 
     if prepare_candidate is not None:
@@ -790,13 +716,6 @@ def autotune_nvfp4_mega_moe(
         timed_iters=timed_iters,
         prepare_launch=prepare_launch,
         config_overrides=overrides,
-        candidate_filter=(
-            lambda proposed: _session_candidates(
-                proposed, cfg, is_valid_nvfp4_for_config, what="NVFP4 MegaMoE"
-            )
-        )
-        if getattr(cfg, "batch_invariant", False)
-        else None,
         workspace=symm_buffer,
         record_fields=record_fields,
         num_tokens=num_tokens,
@@ -862,11 +781,8 @@ def autotune_bf16_mega_moe(
     cfg = frontend.config
     builtin_candidates = candidates is None
     if candidates is None:
-        # Shape and SMEM filtering is expected for the built-in geometry
-        # product. Warn only when a caller explicitly supplies an invalid plan.
         candidates = bf16_candidates(
             enable_in_kernel_fc2_reduce=cfg.enable_in_kernel_fc2_reduce,
-            batch_invariant=cfg.batch_invariant,
         )
 
     def filter_candidates(proposed):
@@ -890,10 +806,7 @@ def autotune_bf16_mega_moe(
             max_tokens=cfg.num_tokens_per_rank,
             apply_routing_weights_before_fc2=cfg.apply_routing_weights_before_fc2,
             use_custom_finalize=cfg.use_custom_finalize,
-            batch_invariant=cfg.batch_invariant,
-            gate_up_clamp=cfg.gate_up_clamp,
             source="autotune",
-            **batch_invariant_variant_kwargs(cfg) if cfg.batch_invariant else {},
         )
 
     from .tuning_protocol import choose_knobs
@@ -966,7 +879,6 @@ def autotune_bf16_mxfp8_mega_moe(
             )
             for knobs in bf16_mxfp8_candidates(
                 enable_in_kernel_fc2_reduce=cfg.enable_in_kernel_fc2_reduce,
-                batch_invariant=cfg.batch_invariant,
             )
         ]
 
@@ -981,11 +893,7 @@ def autotune_bf16_mxfp8_mega_moe(
             topk=cfg.num_topk,
             max_tokens=cfg.num_tokens_per_rank,
             source="autotune",
-            batch_invariant=cfg.batch_invariant,
-            apply_routing_weights_before_fc2=cfg.batch_invariant,
-            gate_up_clamp=cfg.gate_up_clamp,
             use_custom_finalize=cfg.use_custom_finalize,
-            **batch_invariant_variant_kwargs(cfg) if cfg.batch_invariant else {},
         )
 
     from .tuning_protocol import choose_knobs

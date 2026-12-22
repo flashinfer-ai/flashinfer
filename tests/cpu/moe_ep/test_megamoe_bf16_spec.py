@@ -9,7 +9,6 @@ from pathlib import Path
 import subprocess
 import struct
 import sys
-from types import SimpleNamespace
 
 import pytest
 
@@ -442,66 +441,3 @@ print(value)
     assert result.stdout.strip().splitlines()[-1] == spec_fingerprint(
         **SHAPE, arch=arch
     )
-
-
-@pytest.mark.parametrize("clamp_argument", ("gate_up_clamp", "activation_clamp"))
-@pytest.mark.parametrize("original,override", ((1.0, 2.0), (1.0, -2.0)))
-def test_autotune_records_the_effective_launch_clamp_receipt(
-    monkeypatch, tmp_path, clamp_argument, original, override
-):
-    import torch
-
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        autotune,
-        bf16,
-        knob_cache,
-    )
-
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setenv("FLASHINFER_MOE_EP_KNOB_CACHE", str(tmp_path / "knobs.json"))
-    frontend = bf16.MegaMoEBf16Frontend(
-        bf16.MegaMoEBf16Config(
-            rank=0,
-            world_size=1,
-            num_tokens_per_rank=32,
-            num_topk=2,
-            num_total_experts=4,
-            hidden=64,
-            intermediate=64,
-            gate_up_clamp=original,
-            batch_invariant=True,
-        )
-    )
-    buffer = SimpleNamespace(_frontend=frontend)
-
-    def fake_launch(*_args, **kwargs):
-        # The real launch updates the existing frontend before compiling or
-        # running. Exercise the same mutation without invoking a GPU benchmark.
-        frontend.set_gate_up_clamp(kwargs[clamp_argument])
-
-    def fake_sweep(frontend, launch, candidates, *, on_winner, **_kwargs):
-        winner = candidates[0]
-        frontend.apply_knobs(winner)
-        launch()
-        on_winner(winner, 1e-6)
-        return winner
-
-    monkeypatch.setattr(bf16, "bf16_mega_moe", fake_launch)
-    monkeypatch.setattr(autotune, "autotune_knobs", fake_sweep)
-    winner = autotune.autotune_bf16_mega_moe(
-        None, None, None, buffer, num_tokens=1, **{clamp_argument: override}
-    )
-    key = dict(
-        dtype="bf16",
-        world_size=1,
-        hidden=64,
-        intermediate=64,
-        num_experts=4,
-        topk=2,
-        max_tokens=32,
-        live_tokens=1,
-        apply_routing_weights_before_fc2=True,
-        batch_invariant=True,
-    )
-    assert knob_cache.lookup_knobs(**key, gate_up_clamp=override) == winner
-    assert knob_cache.lookup_knobs(**key, gate_up_clamp=original) is None

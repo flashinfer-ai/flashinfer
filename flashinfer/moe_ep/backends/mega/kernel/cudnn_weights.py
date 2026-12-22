@@ -46,7 +46,7 @@ def _quantize_weights(weight, fmt):
     from cudnn import MoeFormat
 
     # These Torch helpers also define MegaMoE's FP4 signed-zero convention.
-    from ....shims.sm107.cutedsl_megamoe import (
+    from ...._block_quantization import (
         quantize_mxfp4_block32,
         quantize_mxfp8_block32,
         quantize_nvfp4_block16,

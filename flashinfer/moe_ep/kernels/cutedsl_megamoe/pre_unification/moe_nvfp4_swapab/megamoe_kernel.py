@@ -1599,14 +1599,6 @@ class Sm100MegaMoEKernel(Sm100SwapABSwigluFp4Fc12Kernel):
         act_scale = (
             "_fc1actptscale" if self.enable_fc1_activation_per_token_scale else ""
         )
-        bi_enabled = bool(getattr(self, "batch_invariant_chain", False))
-        bi_variant = getattr(self, "batch_invariant_activation", None)
-        bi_suffix = f"_bi{int(bi_enabled)}" if bi_enabled or bi_variant is not None else ""
-        if bi_variant is not None:
-            import hashlib
-            bi_suffix += "_act" + hashlib.sha256(
-                repr(bi_variant.signature).encode()
-            ).hexdigest()[:16]
         return (
             "megamoe_nvfp4"
             f"_mmatiler_{m}x{n}x{k}_cluster_{cm}x{cn}_{cta}_sched_{self.load_balance_mode}"
@@ -1626,7 +1618,6 @@ class Sm100MegaMoEKernel(Sm100SwapABSwigluFp4Fc12Kernel):
             # Codegen options and diagnostics (MegaMoEConfig.name_suffix):
             # one token per non-default value, fixed order.
             f"{self.config.name_suffix()}"
-            + bi_suffix
         )
 
     # -- AOT compile / load (TVM-FFI calling convention) ----------------------
@@ -2479,7 +2470,6 @@ class Sm100MegaMoEKernel(Sm100SwapABSwigluFp4Fc12Kernel):
                 combine_slot_indexed=self.enable_nccl_gin,
                 f4cvt_use_manual=self.config.diagnostics.f4cvt_use_manual,
                 num_experts=self.num_total_experts,
-                batch_invariant=self.batch_invariant_chain,
                 persistent=self.topk_reduce_persistent,
                 num_sms=self.topk_reduce_num_sms,
             )
@@ -2503,7 +2493,7 @@ class Sm100MegaMoEKernel(Sm100SwapABSwigluFp4Fc12Kernel):
                     num_tokens_dev=num_valid_tokens,
                     topk_indices=(
                         topk_idx
-                        if cutlass.const_expr(not self.combine_format.is_quantized or self.batch_invariant_chain)
+                        if cutlass.const_expr(not self.combine_format.is_quantized)
                         else None
                     ),
                 )
@@ -2516,7 +2506,7 @@ class Sm100MegaMoEKernel(Sm100SwapABSwigluFp4Fc12Kernel):
                     stream,
                     topk_indices=(
                         topk_idx
-                        if cutlass.const_expr(not self.combine_format.is_quantized or self.batch_invariant_chain)
+                        if cutlass.const_expr(not self.combine_format.is_quantized)
                         else None
                     ),
                 )

@@ -1305,7 +1305,7 @@ def test_forward_cache_contract_shares_runtime_input_norm(state, arch, config_at
     module = import_module(
         f"flashinfer.moe_ep.backends.mega.kernel.{arch}.forward_tuning"
     )
-    cfg = SimpleNamespace(batch_invariant=False, input_norm_const=1.0)
+    cfg = SimpleNamespace(input_norm_const=1.0)
     execution = module.ForwardExecution(
         SimpleNamespace(**{config_attr: cfg}),
         _stage_for_auto(state.workspace),
@@ -1316,11 +1316,6 @@ def test_forward_cache_contract_shares_runtime_input_norm(state, arch, config_at
     assert unit["input_norm_const"] == 1.0
     cfg.input_norm_const = 1.5
     assert execution.contract() == unit
-
-    cfg.batch_invariant = True
-    assert execution.contract()["input_norm_const"] == 1.5
-    cfg.input_norm_const = 1.0
-    assert execution.contract()["input_norm_const"] == 1.0
 
 
 def test_full_forward_reuses_tuning_across_input_norms(state):

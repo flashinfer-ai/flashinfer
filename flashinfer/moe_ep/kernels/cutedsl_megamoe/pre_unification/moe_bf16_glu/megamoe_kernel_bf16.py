@@ -101,7 +101,6 @@ class Sm100MegaMoEBf16Kernel(Sm100SwigluBf16Fc12Kernel):
         hidden: int,
         fc2_in_kernel_topk_reduce: bool = False,
         skip_topk_reduce: bool = False,
-        mask_invalid_routes: bool = False,
         token_back_by_dispatch: bool = False,
         token_back_mode: Literal[
             "epi_warps", "standalone_warps", "reuse_dispatch_warps"
@@ -205,7 +204,6 @@ class Sm100MegaMoEBf16Kernel(Sm100SwigluBf16Fc12Kernel):
         self.hidden = hidden
         self.fc2_in_kernel_topk_reduce = fc2_in_kernel_topk_reduce
         self.skip_topk_reduce = skip_topk_reduce
-        self.mask_invalid_routes = mask_invalid_routes
 
         # static_expert_shape = (num_experts_per_rank, intermediate_gateup, hidden).
         self.num_experts_per_rank = static_expert_shape[0]
@@ -875,18 +873,12 @@ class Sm100MegaMoEBf16Kernel(Sm100SwigluBf16Fc12Kernel):
                 self.num_topk,
                 self.combine_format,
                 sm_arch=get_cutedsl_target_arch(),
-                num_experts=(self.num_total_experts if self.mask_invalid_routes else None),
             )(
                 combine_target,
                 None,
                 output_activation,
                 score,
                 stream,
-                # Dispatch skips invalid routes without overwriting their
-                # combine cells. BI must ignore stale cells on every replay.
-                topk_indices=(
-                    topk_idx if cutlass.const_expr(self.mask_invalid_routes) else None
-                ),
             )
 
     # =========================================================================

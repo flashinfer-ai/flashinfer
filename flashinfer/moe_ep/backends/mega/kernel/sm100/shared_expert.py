@@ -38,15 +38,13 @@ def validate_shared_config(config):
     if config.swiglu_alpha is not None or config.swiglu_beta is not None:
         raise MoEEpConfigError("shared_expert requires default SwiGLU constants")
     if (
-        config.batch_invariant
-        or config.combine_dtype != "bf16"
+        config.combine_dtype != "bf16"
         or config.enable_in_kernel_fc2_reduce
         or config.finalize_mode not in (FinalizeMode.AUTO, FinalizeMode.DEFAULT)
         or config.num_valid_tokens_tensor is not None
     ):
         raise MoEEpConfigError(
-            "Blackwell shared_expert requires non-batch-invariant execution "
-            "with separate BF16 reduction"
+            "Blackwell shared_expert requires separate BF16 reduction"
         )
 
 

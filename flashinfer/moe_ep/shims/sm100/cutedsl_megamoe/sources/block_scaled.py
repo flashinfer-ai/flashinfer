@@ -145,11 +145,6 @@ class BlockScaledMoeConfig:
 
     kernel_variant: Literal["inference", "genphase"] = "inference"
     combine_dtype: Literal["bf16", "nvfp4", "mxfp8"] = "bf16"
-    batch_invariant: bool = dataclasses.field(default=False, kw_only=True)
-    input_norm_const: float = dataclasses.field(default=1.0, kw_only=True)
-    has_fc1_alpha: bool = dataclasses.field(default=True, kw_only=True)
-    has_fc2_alpha: bool = dataclasses.field(default=True, kw_only=True)
-    has_fc1_norm_const: bool = dataclasses.field(default=True, kw_only=True)
     shared_expert: Sm100SharedExpertConfig | None = dataclasses.field(
         default=None, kw_only=True
     )
@@ -161,8 +156,6 @@ class BlockScaledMoeConfig:
         """Validate dtype, geometry, epilogue and architecture-specific constraints."""
         if self.provider not in ("cutedsl_megamoe", "cutedsl_internal"):
             raise ValueError(f"unsupported CuTe DSL provider {self.provider!r}.")
-        if self.provider == "cutedsl_internal" and self.batch_invariant:
-            raise ValueError("cutedsl_internal does not support batch invariance.")
         if self.quant_kind not in _KIND_TABLE:
             raise ValueError(f"unsupported quant_kind {self.quant_kind!r}.")
         if self.kernel_variant not in ("inference", "genphase"):
@@ -189,8 +182,7 @@ class BlockScaledMoeConfig:
             if self.swiglu_alpha is not None or self.swiglu_beta is not None:
                 raise ValueError("Shared fusion requires default SwiGLU constants.")
             if (
-                self.batch_invariant
-                or self.reduce_topk_in_kernel
+                self.reduce_topk_in_kernel
                 or self.combine_dtype != "bf16"
                 or getattr(self, "use_custom_finalize", False)
                 or getattr(self, "use_persistent_finalize_kernel", False)
@@ -211,15 +203,13 @@ class BlockScaledMoeConfig:
             raise ValueError(
                 "NVFP4 combine bulk stores require a token-back data path."
             )
-        if (
-            not self.batch_invariant
-            and type(self).__name__ != "Sm100BlockScaledMoeConfig"
-            and (self.swiglu_alpha is not None or self.swiglu_beta is not None)
+        if type(self).__name__ != "Sm100BlockScaledMoeConfig" and (
+            self.swiglu_alpha is not None or self.swiglu_beta is not None
         ):
-            raise ValueError("custom activation constants require batch_invariant=True")
+            raise ValueError("Custom activation constants require standard inference.")
         if self.activation not in ("swiglu", "situ"):
             raise ValueError("activation must be 'swiglu' or 'situ'.")
-        if self.activation == "situ" and not self.batch_invariant:
+        if self.activation == "situ":
             for name in ("situ_beta", "situ_linear_beta"):
                 value = getattr(self, name)
                 if name == "situ_linear_beta" and value is None:
@@ -228,9 +218,7 @@ class BlockScaledMoeConfig:
                     raise ValueError(f"SiTU requires positive, finite {name}.")
             if self.gate_up_clamp is not None:
                 raise ValueError("SiTU does not support gate_up_clamp.")
-        elif self.activation != "situ" and (
-            self.situ_beta is not None or self.situ_linear_beta is not None
-        ):
+        elif self.situ_beta is not None or self.situ_linear_beta is not None:
             raise ValueError("SiTU beta parameters require activation='situ'.")
         for name in (
             "num_total_experts",
@@ -300,13 +288,6 @@ class BlockScaledMoeConfig:
                 f"block-scaled instruction N must be 64, 128, or 256, got {tiler[1]}."
             )
         allowed_k: tuple[int, ...] = (2 * instruction_k, 4 * instruction_k)
-        if (
-            self.batch_invariant
-            and self.kernel_variant == "inference"
-            and self.quant_kind != "nvfp4"
-        ):
-            # Blackwell MX's canonical K128 stage may also group eight K32 atoms.
-            allowed_k += (256,)
         if tiler[2] not in allowed_k:
             raise ValueError(
                 f"block-scaled {self.quant_kind} tile K must be {2 * instruction_k} or "
@@ -415,10 +396,8 @@ class BlockScaledMoeConfig:
             type(self.max_sm_count) is not int or self.max_sm_count < cm
         ):
             raise ValueError("max_sm_count must accommodate at least one cluster.")
-        if (
-            not self.batch_invariant
-            and self.gate_up_clamp is not None
-            and (not math.isfinite(self.gate_up_clamp) or self.gate_up_clamp < 0)
+        if self.gate_up_clamp is not None and (
+            not math.isfinite(self.gate_up_clamp) or self.gate_up_clamp < 0
         ):
             raise ValueError("gate_up_clamp must be finite and nonnegative.")
         if self.fc2_tma_stages is not None and not (
@@ -485,22 +464,6 @@ class BlockScaledMoeConfig:
                 raise ValueError(
                     "GenPhase does not use token-back or token-in flag knobs."
                 )
-
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-            validate_block_scaled_batch_invariant,
-        )
-
-        if type(self.batch_invariant) is not bool:
-            raise ValueError("batch_invariant must be a bool.")
-        if self.batch_invariant:
-            # NVFP4 binds three expert scalars; MX modes have no such operands.
-            expected_scalars = self.quant_kind == "nvfp4"
-            for name in ("has_fc1_alpha", "has_fc2_alpha", "has_fc1_norm_const"):
-                if getattr(self, name) is not expected_scalars:
-                    raise ValueError(
-                        f"batch_invariant workspace requires {name}={expected_scalars}."
-                    )
-        validate_block_scaled_batch_invariant(self)
 
     @property
     def experts_per_rank(self) -> int:
@@ -690,12 +653,6 @@ class BlockScaledSymmBuffer:
                 if cfg.quant_kind == "nvfp4"
                 else None
             )
-            if cfg.batch_invariant and getattr(cfg, f"has_{name}") is not (
-                prepared[name] is not None
-            ):
-                raise ValueError(
-                    f"batch_invariant scale presence does not match {name}."
-                )
         if prepared["topk_idx"].data_ptr() % 16:
             raise RuntimeError("routing index tensor must be 16-byte aligned.")
         return prepared
@@ -752,7 +709,6 @@ class BlockScaledSymmBuffer:
             if self.fc1_activation_per_token_scale is not None:
                 self.fc1_activation_per_token_scale.fill_(1)
             self._bind_kernel_workspace(self.kernel)
-            self._validate_batch_invariant_scalars()
 
         if not grouped:
             for name, (shape, dtype) in sizes.items():
@@ -802,28 +758,6 @@ class BlockScaledSymmBuffer:
                 setattr(self, name, None)
                 comm.free_sym_root(root)
             raise
-
-    def _validate_batch_invariant_scalars(self) -> None:
-        if not self.config.batch_invariant:
-            return
-        for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
-            if getattr(self.config, f"has_{name}") is not (
-                getattr(self, name) is not None
-            ):
-                raise ValueError(
-                    f"batch_invariant scale presence does not match {name}."
-                )
-
-    @property
-    def batch_invariant_fingerprint(self) -> Optional[str]:
-        if not self.config.batch_invariant:
-            return None
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-            block_scaled_batch_invariant_fingerprint,
-        )
-
-        self._validate_batch_invariant_scalars()
-        return block_scaled_batch_invariant_fingerprint(self.config)
 
     @staticmethod
     def _prepare_kernel_workspace_local(kernel) -> torch.Tensor:
@@ -916,10 +850,6 @@ class BlockScaledSymmBuffer:
         import cutlass
         from cutlass.cute.nvgpu import OperandMajorMode
 
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-            validate_block_scaled_batch_invariant,
-        )
-
         if (
             cfg.provider == "cutedsl_internal"
             and cfg.kernel_variant == "genphase"
@@ -933,7 +863,6 @@ class BlockScaledSymmBuffer:
         ImplDesc = provider.api.ImplDesc
         CombineFormat = provider.quant_def.CombineFormat
 
-        validate_block_scaled_batch_invariant(cfg)
         tiler = cfg.resolved_mma_tiler_mnk
         cluster_size = cfg.cluster_shape_mn[0] * cfg.cluster_shape_mn[1]
         preferred_count: Optional[int] = None
@@ -974,24 +903,9 @@ class BlockScaledSymmBuffer:
             fallback_count = remaining // split_factor * split_factor
             launch_clusters = preferred_count + fallback_count // split_factor
 
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.activation_batch_invariant import (
-            batch_invariant_activation,
-        )
-
-        activation_variant = (
-            batch_invariant_activation(cfg, family="next100", nondefault_only=True)
-            if cfg.batch_invariant
-            else None
-        )
         problem_desc = ProblemDesc(
             {
                 "expert_count": cfg.num_total_experts,
-                "batch_invariant": cfg.batch_invariant,
-                **(
-                    {"batch_invariant_activation": activation_variant}
-                    if activation_variant is not None
-                    else {}
-                ),
                 "intermediate_gateup_size": 2 * cfg.intermediate,
                 "hidden_size": cfg.hidden,
                 "quant_kind": cfg.quant_kind,
@@ -1004,13 +918,9 @@ class BlockScaledSymmBuffer:
                         "mxfp8": "32e4m3xe8m0",
                     }[cfg.combine_dtype]
                 ),
-                "gate_up_clamp": None
-                if activation_variant is not None
-                else cfg.gate_up_clamp,
-                "situ_beta": None if activation_variant is not None else cfg.situ_beta,
-                "situ_linear_beta": None
-                if activation_variant is not None
-                else cfg.situ_linear_beta,
+                "gate_up_clamp": cfg.gate_up_clamp,
+                "situ_beta": cfg.situ_beta,
+                "situ_linear_beta": cfg.situ_linear_beta,
                 "world_size": cfg.world_size,
                 "topk": cfg.num_topk,
                 "topk_index_dtype": cutlass.Int32,
@@ -1069,16 +979,8 @@ class BlockScaledSymmBuffer:
             fields["fc1_activation_per_token_scale"] = getattr(
                 cfg, "enable_fc1_activation_per_token_scale", False
             )
-            fields["swiglu_alpha"] = (
-                None
-                if activation_variant is not None
-                else getattr(cfg, "swiglu_alpha", None)
-            )
-            fields["swiglu_beta"] = (
-                None
-                if activation_variant is not None
-                else getattr(cfg, "swiglu_beta", None)
-            )
+            fields["swiglu_alpha"] = getattr(cfg, "swiglu_alpha", None)
+            fields["swiglu_beta"] = getattr(cfg, "swiglu_beta", None)
             problem_desc = ProblemDesc(fields)
             impl_fields["skip_topk_reduce"] = getattr(cfg, "use_custom_finalize", False)
             impl_fields["topk_reduce_persistent"] = getattr(
@@ -1214,9 +1116,7 @@ class BlockScaledSymmBuffer:
             raise RuntimeError(
                 "block-scaled workspace must launch on the CUDA device that owns it."
             )
-        self._validate_batch_invariant_scalars()
         key: tuple[Any, ...] = (
-            self.batch_invariant_fingerprint,
             transformed_l1[0].data_ptr(),
             transformed_l1[1].data_ptr(),
             transformed_l2[0].data_ptr(),
@@ -1251,11 +1151,6 @@ class BlockScaledSymmBuffer:
             if rows is None:
                 rows = self.config.max_tokens_per_rank
             self._launch_kwargs["shared_execution_rows"] = Int32(rows)
-        if self.config.batch_invariant and getattr(
-            self.config, "use_custom_finalize", False
-        ):
-            assert self._pre_reduced_activation is not None
-            self._pre_reduced_activation.zero_()
         if self.config.reduce_topk_in_kernel:
             # red.add accumulation base: zero the output every launch.
             self.output_activation.zero_()

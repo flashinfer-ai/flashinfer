@@ -463,6 +463,19 @@ def test_cudnn_megamoe_bf16_source_weights(kind, single_rank):
         finally:
             workspace.destroy()
         assert_bits(layer.forward(tensors), expected, "default workspace after reuse")
+    if kind == "nvfp4":
+        from flashinfer import moe_ep
+
+        legacy = moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+            intermediate_size=_INTERMEDIATE,
+            top_k=_TOP_K,
+            batch_invariant=True,
+            gate_up_clamp=_CLAMP,
+            kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
+        )
+        with _layer(legacy, weights) as alias:
+            assert alias.batch_invariant_fingerprint == fingerprint
+            assert_bits(alias.forward(tensors), expected, "legacy NVFP4 name via cuDNN")
     with _layer(replace(kernel, knobs={}), weights) as fixed:
         assert fixed.batch_invariant_fingerprint == fingerprint
 

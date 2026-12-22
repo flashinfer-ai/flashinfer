@@ -463,7 +463,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 # bulk reduce-add.
                 "token_back_push_data": False,
                 # The standalone reduce below polls the self-validating combine plane.
-                "combine_ll_encoded": not self.reduce_topk_in_kernel and self.topk <= 31 and not bool(problem_desc.get("batch_invariant", False)),
+                "combine_ll_encoded": not self.reduce_topk_in_kernel and self.topk <= 31,
                 "fc1_epi_flag_batch": self.epi_flag_batches[0],
                 "fc2_epi_flag_batch": self.epi_flag_batches[1],
                 **({"die_aware": self.die_aware} if self.die_aware != "off" else {}),
@@ -516,7 +516,7 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
         self._device_workspace = self._build_device_workspace()
         self._mainloop, self._smem_workspace = self._build_mainloop_and_smem(fc12_problem_desc, resolved_impl_desc)
         self.masks_invalid_combine_slots = not self.reduce_topk_in_kernel
-        if self.epilogue.combine_ll_encoded != (not self.reduce_topk_in_kernel and self.topk <= 31 and not bool(problem_desc.get("batch_invariant", False))):
+        if self.epilogue.combine_ll_encoded != (not self.reduce_topk_in_kernel and self.topk <= 31):
             raise ValueError("The standalone top-k reduce expects the self-validating bf16 combine plane.")
         self._check_shared_tile_k()
         self._topk_reduce = (
@@ -530,7 +530,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 # The reduce reads the caller's ids: with the adaptive route those are expert ids, of which the
                 # token comm routes [0, adaptive_route_experts) only, so the rest are dropped on both sides.
                 num_experts=self.adaptive_route_experts or self.expert_count,
-                batch_invariant=bool(problem_desc.get("batch_invariant", False)),
                 shared_term=self.reduce_shared_output,
                 # Even an all-masked reduction must finish after the producer before tmp reuse.
                 outlive_producer=(self.shared_expert or self.separate_tmp_buffer) and self.epilogue.combine_ll_encoded,
@@ -818,14 +817,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
             else f"sched{self.schedule_mode}_hint{self.hint}"
         )
         die_tag = {"off": "", "on": "die_aware_", "expert_half": "die_aware_expert_half_"}[self.die_aware]
-        bi_enabled = bool(getattr(self.epilogue, "batch_invariant", False))
-        bi_variant = getattr(self.epilogue, "batch_invariant_activation", None)
-        bi_suffix = f"_bi{int(bi_enabled)}" if bi_enabled or bi_variant is not None else ""
-        if bi_variant is not None:
-            import hashlib
-            bi_suffix += "_act" + hashlib.sha256(
-                repr(bi_variant.signature).encode()
-            ).hexdigest()[:16]
         return (
             f"sm100_block_scaled_swap_ab_gen_phase_specialized_g4{int(BlockScaledSwapAbFc12MainloopGenSpecialized.native_gather4)}dtx{int(BlockScaledSwapAbFc12MainloopGenSpecialized.dynamic_token_tx)}pf{self.l2_prefetch_budget_bytes >> 20}tp{BlockScaledSwapAbFc12MainloopGenSpecialized.tile_prefetch_mask}pe{int(self.prefetch_early)}wp{os.environ.get('MEGA_GENPHASE_WPOL', '0')}bp{os.environ.get('MEGA_GENPHASE_BPOL', '0')}gp{os.environ.get('MEGA_GENPHASE_GPOL', '0')}pd{os.environ.get('MEGA_GENPHASE_PDL_FIRST', '0')}bl{self.blind_prefetch_bytes >> 20}_moe_{self.quant_kind}_"
             f"{dtype_name(self.a_dtype)}_{dtype_name(self.b_dtype)}_{dtype_name(self.acc_dtype)}_"
@@ -876,7 +867,6 @@ class BlockScaledSwapAbGenphaseMoeKernel(SharedExpertKernelMixin, KernelClass):
                 else ""
             )
             + "_llparity"
-            + bi_suffix
             + ("_separate_tmp" if self.separate_tmp_buffer else "")
             # A bias is one more operand, an ABI change: each keys the compiled kernel.
             + ("_fc1bias" if self.fc1_bias else "")

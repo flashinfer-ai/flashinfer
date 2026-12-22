@@ -58,20 +58,16 @@ class BlackwellEpTuningMixin:
         )
 
     def ep_tuning_contract(self, fleet_params):
-        from .common.activation_batch_invariant import batch_invariant_output_mode
+        from .....config import FinalizeMode
 
         self.validate_init(self._ep_bootstrap, fleet_params)
         cfg = self._config
-        if batch_invariant_output_mode(cfg) != "finalized":
+        if cfg.finalize_mode is FinalizeMode.NONE:
             raise NotImplementedError("EP selection requires finalized output")
-        if not getattr(cfg, "batch_invariant", False) and (
-            getattr(cfg, "swiglu_alpha", None) not in (None, 1.0)
-            or getattr(cfg, "swiglu_beta", None) not in (None, 0.0)
-        ):
-            raise NotImplementedError(
-                "EP selection requires standard SwiGLU constants unless "
-                "batch_invariant=True"
-            )
+        if getattr(cfg, "swiglu_alpha", None) not in (None, 1.0) or getattr(
+            cfg, "swiglu_beta", None
+        ) not in (None, 0.0):
+            raise NotImplementedError("EP selection requires standard SwiGLU constants")
         kind = (
             self._kind()
             if callable(getattr(self, "_kind", None))
@@ -85,7 +81,7 @@ class BlackwellEpTuningMixin:
                 if "nvfp4" in cfg.kernel_name
                 else "bf16"
             )
-        result = {
+        return {
             "revision": "blackwell-complete-ep-v1",
             "quantization": kind,
             "intermediate": cfg.intermediate_size,
@@ -105,11 +101,6 @@ class BlackwellEpTuningMixin:
             ),
             "combine_dtype": getattr(cfg, "combine_dtype", "bf16"),
         }
-        if getattr(cfg, "batch_invariant", False):
-            result["batch_invariant_fingerprint"] = self.batch_invariant_fingerprint(
-                fleet_params
-            )
-        return result
 
     def ep_selected_config(self, workspace):
         if hasattr(workspace, "_frontend"):
