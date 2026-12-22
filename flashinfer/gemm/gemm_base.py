@@ -13448,18 +13448,20 @@ def mm_fp4(
         backend (explicit opt-in, or a tuned ``"auto"`` candidate; see
         ``backend``).
 
-        With ``"cutlass"``, ``None`` means a scalar 1.0, also under CUDA graph
-        capture: a call under capture uses the cached 1.0 of
-        ``_prepare_alpha_for_launch``, or, while none is cached on that device,
-        a new 1.0 created inside the graph.
+        With ``"cutlass"`` on GPUs other than SM8x, ``None`` means a scalar
+        1.0, also under CUDA graph capture: a call under capture uses the
+        cached 1.0 of ``_prepare_alpha_for_launch``, or, while none is cached
+        on that device, a new 1.0 created inside the graph. On SM8x every
+        backend runs the SM8x dense FP4 GEMM, where ``None`` also means 1.0,
+        but the first such call on a device must run outside capture.
 
-        Cost: with ``"cutlass"`` (and ``"auto"`` when it runs CUTLASS), a
-        call with ``alpha=None`` outside capture may find no 1.0 cached for
-        its device. It then fills one on a private stream and synchronizes
-        that stream before caching it. On the RTX 5090 there was one more
-        wait. When this private stream was the first CUDA stream the process
-        created, creating it also waited for work queued on the default
-        stream.
+        Cost: with ``"cutlass"`` (and ``"auto"`` when it runs CUTLASS) on
+        GPUs other than SM8x, a call with ``alpha=None`` outside capture may
+        find no 1.0 cached for its device. It then fills one on a private
+        stream and synchronizes that stream before caching it. On the RTX 5090
+        there was one more wait. When this private stream was the first CUDA
+        stream the process created, creating it also waited for work queued
+        on the default stream.
 
     out_dtype: torch.dtype
         Output dtype, bf16 or fp16. When ``backend="trtllm"``, only ``bf16`` is supported.
