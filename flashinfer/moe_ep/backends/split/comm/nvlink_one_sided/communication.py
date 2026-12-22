@@ -152,10 +152,10 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
     Note
     ----
     **Call order.** All ranks create, use and destroy their instances in
-    the same order. A rank with no input tokens still calls :meth:`dispatch`
-    with empty tensors, processes any tokens it receives and calls
-    :meth:`combine`. Reuse the instance across steps and call :meth:`destroy`
-    after the last step.
+    the same order. A rank with no local work still calls :meth:`dispatch`,
+    processes any tokens it receives and calls :meth:`combine`. It can pass
+    empty tensors or pad its inputs to the captured shape. Reuse the
+    instance across steps and call :meth:`destroy` after the last step.
 
     **Shared workspaces.** Instances with the same layout share buffers
     and routing state. Only one dispatch/combine pair can be in flight
@@ -164,10 +164,12 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
     Creating a second instance with the same layout does not provide a
     separate workspace for overlap.
 
-    **CUDA Graphs.** Create the instance before capture. Use a separate
-    graph for each value of ``runtime_max_tokens_per_rank``. With
-    ``sync_protocol="auto"``, each dispatch reuses the protocol selected
-    at capture time. Rank masking requires eager execution.
+    **CUDA Graphs.** Create the instance before capture. Capture fixes both
+    the local input shape (including padding) and ``runtime_max_tokens_per_rank``.
+    All ranks must agree on the limit, but their local token counts can
+    differ. If the local shape and the limit vary independently, match
+    both when selecting a graph. With ``sync_protocol="auto"``, replay uses
+    the protocol selected at capture. Rank masking requires eager execution.
     """
 
     # Dispatch sends a token only to the ranks owning one of its valid expert
@@ -514,17 +516,17 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
             For wider weights, include the excess in
             ``extra_payload_bytes_per_token`` as described in
             :meth:`MoEEpCommunication.dispatch`. Either all ranks supply
-            weights or all omit them. When sending weights, a rank with no
-            tokens passes an empty ``[0, top_k]`` tensor. A mismatch can return
-            stale weights or cause a timeout.
+            weights or all omit them. When sending weights, use shape
+            ``[0, top_k]`` for an empty input. A mismatch can return stale
+            weights or cause a timeout.
         hidden_states_scale : torch.Tensor, optional
             Block scales of shape ``[local_num_tokens, num_scales]`` for
             quantized activations.
         runtime_max_tokens_per_rank : int, optional
-            Positive upper bound on ``local_num_tokens`` across the EP group.
-            Defaults to ``MoEEpCommParams.max_tokens_per_rank`` and cannot
-            exceed it. This bound sets ``tokens_per_rank`` in the result
-            and determines which steps qualify for sentinel in ``"auto"`` mode.
+            Positive upper bound on ``local_num_tokens`` across the EP group,
+            including input padding. Defaults to
+            ``MoEEpCommParams.max_tokens_per_rank`` and cannot exceed it.
+            In ``"auto"`` mode, dispatch uses this limit to choose the protocol.
         eplb_local_stats : torch.Tensor, optional
             Local statistics for expert-parallel load balancing (EPLB).
             Pass a 1-D ``int32`` tensor of the same length on every rank,
@@ -555,12 +557,22 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
 
         Note
         ----
-        **Layout.** Each source rank has a block of ``tokens_per_rank`` slots.
+        **Input padding.** For each padding token, set all entries in
+        ``topk_ids`` to ``MoEEpCommParams.invalid_expert_id`` (default ``-1``).
+        Both protocols still check the IDs but skip sending the token's
+        activations, scales and routing weights. Sentinel sends invalid IDs
+        to peers to signal that the slot is unused. Setting only the routing
+        weights to zero still sends the token to its selected experts.
+
+        **Receive layout.** In the result ``recv``, each source rank has a block
+        of ``recv.tokens_per_rank`` slots. This field holds the limit passed
+        as ``runtime_max_tokens_per_rank``. If you omit the limit or pass
+        ``None``, it holds ``MoEEpCommParams.max_tokens_per_rank``.
 
         * **Fence** packs valid slots at the start of each block in
           unspecified order.
         * **Sentinel** places token ``t`` from rank ``src`` at slot
-          ``src * tokens_per_rank + t`` if routed here. Unused slots
+          ``src * recv.tokens_per_rank + t`` if routed here. Unused slots
           can occur anywhere in the block.
 
         Both protocols set every expert ID in each unused slot to
@@ -698,7 +710,7 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         Returns
         -------
         torch.Tensor
-            Workspace view of shape ``[ep_size * tokens_per_rank, hidden_size]``
+            Workspace view of shape ``[ep_size * recv.tokens_per_rank, hidden_size]``
             in ``dtype``, valid until the matching :meth:`combine`.
         """
         if self._round is None:
@@ -727,8 +739,9 @@ class NVLinkOneSidedAlltoAll(MoEEpCommunication):
         Parameters
         ----------
         expert_output : torch.Tensor
-            Local expert outputs of shape ``[ep_size * tokens_per_rank, hidden_size]``
-            or ``[ep_size, tokens_per_rank, hidden_size]``. For each valid slot
+            Local expert outputs of shape
+            ``[ep_size * recv.tokens_per_rank, hidden_size]`` or
+            ``[ep_size, recv.tokens_per_rank, hidden_size]``. For each valid slot
             from :meth:`dispatch`, apply the routing weights and sum over
             local experts before calling this method.
 

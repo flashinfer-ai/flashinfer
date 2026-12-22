@@ -332,8 +332,11 @@ class CakeAlltoAll(MoEEpCommunication):
         )
 
     def get_combine_input_buffer(self, dtype: "torch.dtype") -> "torch.Tensor":
-        """``[ep_size * tokens_per_rank, hidden_size]`` view of the combine
-        payload region of this rank's workspace."""
+        """Return a view of this rank's combine buffer.
+
+        For the result ``recv`` of :meth:`dispatch`, the view has shape
+        ``[ep_size * recv.tokens_per_rank, hidden_size]``.
+        """
         from .kernels import wrap_workspace
 
         self._live_state()

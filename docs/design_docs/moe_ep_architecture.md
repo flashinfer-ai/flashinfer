@@ -81,11 +81,13 @@ kind, and both paths hand the inner kernel the same `SplitKernelContext`:
   to run your own expert kernel, or let `MoEEpSplitLayer` create the backend
   with `FleetParams(algorithm=EpAlgorithm.LOW_LATENCY, layout=EpLayout.RANK_MAJOR, ...)`.
 
-  Dispatch reserves `ep_size * tokens_per_rank` slots in total. One-sided
-  and Cake use a fixed block per source rank. Two-sided packs tokens by
-  source rank, with all unused slots at the end. For each valid slot, the
-  expert kernel writes the weighted sum of local expert outputs to the
-  same slot. Combine adds the partial sums on the token's source rank.
+  For `recv = comm.dispatch(...)`, `recv.tokens_per_rank` is the per-rank
+  input limit for this step. Dispatch reserves `ep_size * recv.tokens_per_rank`
+  slots in total. One-sided and Cake use a fixed block per source rank.
+  Two-sided packs tokens by source rank, with all unused slots at the end.
+  For each valid slot, the expert kernel writes the weighted sum of local
+  expert outputs to the same slot. Combine adds the partial sums on the
+  token's source rank.
 
   Instances with the same layout in one EP group share a workspace in
   [symmetric memory](./symmetric_memory.md). Each dispatch records routing
@@ -119,8 +121,9 @@ Fleet transports:
 
 `MoEEpCommParams.max_tokens_per_rank` sets the workspace capacity per rank.
 For each dispatch, all ranks can pass a smaller `runtime_max_tokens_per_rank`
-that covers every rank's local token count. Omitting it uses the capacity.
-This bound determines both the number of receive slots and the protocol
+that covers every rank's local token count, including padding. Omitting
+it uses the capacity. Dispatch returns this limit as `recv.tokens_per_rank`.
+It determines both the number of receive slots and the protocol
 selected by `NVLinkOneSidedConfig.sync_protocol`.
 
 - `auto` (default) uses sentinel for eligible steps up to
@@ -134,7 +137,7 @@ selected by `NVLinkOneSidedConfig.sync_protocol`.
 
 Fence packs valid slots at the start of each source block in unspecified
 order. Sentinel places token `t` from rank `src` at slot
-`src * tokens_per_rank + t` if routed here, so gaps can occur anywhere.
+`src * recv.tokens_per_rank + t` if routed here, so gaps can occur anywhere.
 Both protocols set every expert ID in unused slots to `invalid_expert_id`.
 
 All ranks must agree on the protocol and any explicit cutoff. Sentinel

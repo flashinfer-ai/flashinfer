@@ -73,9 +73,10 @@ the full capacity.
     comm.destroy()
 
 Replace ``run_local_experts`` with a kernel that writes into ``out``.
-Here ``recv`` has 64 slots per source rank. For each valid slot, write
-the weighted sum of local expert outputs to the same slot in
-``expert_output``, a BF16 tensor of shape ``[bootstrap.world_size * 64, 7168]``.
+Here ``recv.tokens_per_rank`` is 64, the limit passed to ``dispatch()``.
+For each valid slot, write the weighted sum of local expert outputs to
+the same slot in ``expert_output``. This BF16 tensor has shape
+``[bootstrap.world_size * 64, 7168]``.
 See :class:`MoEEpDispatchResult` for how to identify unused slots.
 The combined output has shape ``[N, 7168]`` in the original token order.
 

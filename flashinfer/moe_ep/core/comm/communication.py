@@ -119,12 +119,17 @@ class MoEEpCommParams:
 class MoEEpDispatchResult:
     """Tokens and routing information returned by :meth:`MoEEpCommunication.dispatch`.
 
-    **Layout.** The receive buffer has ``ep_size * tokens_per_rank`` slots.
+    For ``recv = comm.dispatch(...)``, ``recv.tokens_per_rank`` is the input
+    limit per rank for this step. It equals ``runtime_max_tokens_per_rank``
+    unless you omit that argument or pass ``None``, in which case it equals
+    ``MoEEpCommParams.max_tokens_per_rank``.
+
+    **Layout.** The receive buffer has ``ep_size * recv.tokens_per_rank`` slots.
     All per-token tensors use the same slot for a given token. Write the
     expert result to that slot for :meth:`MoEEpCommunication.combine`.
 
     * :class:`NVLinkOneSidedAlltoAll` reserves a block for each source rank
-      ``src`` starting at ``src * tokens_per_rank``. Fence packs valid slots
+      ``src`` starting at ``src * recv.tokens_per_rank``. Fence packs valid slots
       at the start of each block in unspecified order. Sentinel preserves
       the source token index, so gaps can occur anywhere in the block.
       Both protocols set every expert ID in each unused slot to
@@ -132,7 +137,7 @@ class MoEEpDispatchResult:
     * :class:`NVLinkTwoSidedAlltoAll` packs tokens by source rank with no
       gaps between sources. Unused slots follow all received tokens.
     * :class:`CakeAlltoAll` uses fixed blocks starting at
-      ``src * tokens_per_rank`` and packs valid slots at the start of each
+      ``src * recv.tokens_per_rank`` and packs valid slots at the start of each
       active source's block.
 
     Ignore all data other than expert IDs in unused slots.
@@ -144,27 +149,28 @@ class MoEEpDispatchResult:
        * - Field
          - Type, shape and meaning
        * - ``hidden_states``
-         - Activations of shape ``[ep_size * tokens_per_rank, hidden_size]``
+         - Activations of shape ``[ep_size * recv.tokens_per_rank, hidden_size]``
            for unpacked inputs. For packed inputs, the width matches the
            packed tensor passed to ``dispatch()``.
        * - ``topk_ids``
-         - Global expert IDs of shape ``[ep_size * tokens_per_rank, top_k]``.
+         - Global expert IDs of shape ``[ep_size * recv.tokens_per_rank, top_k]``.
            Evaluate only IDs that belong to this rank. Other ranks' IDs
            may be masked with ``invalid_expert_id``.
        * - ``topk_weights``
-         - Routing weights of shape ``[ep_size * tokens_per_rank, top_k]``,
+         - Routing weights of shape ``[ep_size * recv.tokens_per_rank, top_k]``,
            or ``None`` if omitted.
        * - ``tokens_per_rank``
-         - ``int``. Upper bound on input tokens per rank for this step.
+         - ``int``. Upper bound on input tokens per rank for this step,
+           including padding.
        * - ``hidden_states_scale``
-         - Scale factors of shape ``[ep_size * tokens_per_rank, num_scales]``,
+         - Scale factors of shape ``[ep_size * recv.tokens_per_rank, num_scales]``,
            or ``None`` if omitted.
        * - ``eplb_gathered_stats``
          - Expert-parallel load balancing (EPLB) statistics of shape
            ``[ep_size, eplb_local_stats.numel()]`` and dtype ``int32``,
            or ``None`` if ``eplb_local_stats`` was omitted.
        * - ``extra_payloads``
-         - Tuple of ``[ep_size * tokens_per_rank, cols]`` tensors in
+         - Tuple of ``[ep_size * recv.tokens_per_rank, cols]`` tensors in
            dispatch order. Each keeps its input width and dtype.
            The tuple is empty if none were sent.
 
@@ -317,8 +323,9 @@ class MoEEpCommunication(ABC):
         Parameters
         ----------
         expert_output : torch.Tensor
-            ``[ep_size * tokens_per_rank, hidden_size]`` or
-            ``[ep_size, tokens_per_rank, hidden_size]``. For each received
+            For the result ``recv`` of :meth:`dispatch`, use shape
+            ``[ep_size * recv.tokens_per_rank, hidden_size]`` or
+            ``[ep_size, recv.tokens_per_rank, hidden_size]``. For each received
             token, apply the routing weights, sum the local expert outputs
             and store the result in the corresponding receive slot.
         output : torch.Tensor, optional
@@ -336,8 +343,9 @@ class MoEEpCommunication(ABC):
     def get_combine_input_buffer(self, dtype: "torch.dtype") -> "torch.Tensor | None":
         """Return a buffer for local expert outputs, or ``None`` if unavailable.
 
-        Set ``dtype`` to the expert output type. It determines how the
-        ``[ep_size * tokens_per_rank, hidden_size]`` view interprets the
+        For the result ``recv`` of :meth:`dispatch`, the view has shape
+        ``[ep_size * recv.tokens_per_rank, hidden_size]``. Set ``dtype`` to the
+        expert output type. It determines how the view interprets the
         workspace and how many bytes it needs. No data is converted.
 
         Writing directly into this buffer can save a copy. Use it only between
