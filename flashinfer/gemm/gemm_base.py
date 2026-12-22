@@ -844,7 +844,12 @@ def _validate_tgv_bf16_tactic(k: int, device: torch.device, tactic: Any) -> None
     _check_tgv_bf16_available(device)
     if not isinstance(tactic, int) or isinstance(tactic, bool) or tactic < 0:
         raise ValueError(f"TGV tactic {tactic!r} is not valid on {device}.")
-    from .kernels.tgv_gemm_cute_ext import get_tgv_cute_ext_valid_tactics
+    try:
+        from .kernels.tgv_gemm_cute_ext import get_tgv_cute_ext_valid_tactics
+    except ImportError as e:
+        raise LibraryError(
+            "TGV CuTeDSL backend requires nvidia-cutlass-dsl with cutlass.experimental."
+        ) from e
 
     if tactic not in get_tgv_cute_ext_valid_tactics(device):
         raise ValueError(f"TGV tactic {tactic} is not valid on {device}.")
@@ -924,36 +929,23 @@ def _parse_cute_dsl_bf16_tactic(tactic: Any):
 
         cluster = dense_bf16_gemm_sm100_splitk
         warp = dense_bf16_gemm_warp_splitk
-    else:
-        try:
-            from .kernels import dense_bf16_gemm_sm100_splitk
-
-            cluster = dense_bf16_gemm_sm100_splitk
-        except ImportError:
-            cluster = None
 
     is_int_seq = isinstance(tactic, (tuple, list)) and all(
         isinstance(x, int) and not isinstance(x, bool) for x in tactic
     )
-    if is_int_seq and len(tactic) == 4 and cluster is None:
+    if is_int_seq and len(tactic) in (4, 5) and cluster is None:
         raise LibraryError(
-            "CuTeDSL cluster split-K requires nvidia-cutlass-dsl with cutlass.experimental."
-        )
-    if is_int_seq and len(tactic) == 5 and warp is None:
-        raise LibraryError(
-            "CuTeDSL warp split-K requires nvidia-cutlass-dsl with cutlass.experimental."
+            "CuTeDSL split-K tactics require nvidia-cutlass-dsl with cutlass.experimental."
         )
 
     families: tuple[tuple[str, int, Any, type], ...] = (
         ("direct", 3, direct, direct.DirectTactic),
         *(
-            (("splitk", 4, cluster, cluster.SplitKTactic),)
+            (
+                ("splitk", 4, cluster, cluster.SplitKTactic),
+                ("warp_splitk", 5, warp, warp.WarpSplitKTactic),
+            )
             if cluster is not None
-            else ()
-        ),
-        *(
-            (("warp_splitk", 5, warp, warp.WarpSplitKTactic),)
-            if warp is not None
             else ()
         ),
     )
