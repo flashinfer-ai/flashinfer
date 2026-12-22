@@ -14,7 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-import contextlib
 import logging
 import os
 from typing import Optional
@@ -793,18 +792,18 @@ def _run_mm_fp4_precompile_pool(payloads) -> None:
     # Size once: live workers themselves lower the available host memory.
     key = ("mm_fp4_compile_pool", payloads[0]["device_index"])
     pool = get_tuning_resource(key, make_pool)
-    with make_pool() if pool is None else contextlib.nullcontext(pool) as pool:
-        # Each worker's builds as soon as it returns: an interrupted call
-        # still passes on those of the workers that have returned.
-        for kernel_name, err, builds in pool.imap_unordered(
-            _mm_fp4_precompile_worker, payloads
-        ):
-            for build in builds:
-                _notify_build_listeners(build)
-            if err is not None:
-                logger.debug(
-                    f"[mm_fp4 cute-dsl] precompile failed for {kernel_name}: {err}"
-                )
+    if pool is None:
+        with make_pool() as pool:
+            results = pool.map(_mm_fp4_precompile_worker, payloads)
+    else:
+        results = pool.map(_mm_fp4_precompile_worker, payloads)
+    for kernel_name, err, builds in results:
+        for build in builds:
+            _notify_build_listeners(build)
+        if err is not None:
+            logger.debug(
+                f"[mm_fp4 cute-dsl] precompile failed for {kernel_name}: {err}"
+            )
 
 
 def per_token_alpha_mode(per_token_alpha, swap_ab):

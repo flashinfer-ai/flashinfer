@@ -165,8 +165,8 @@ def _notify_build_listeners(event: JitBuildEvent) -> None:
 
 
 def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
-    """Append one build's wall time to ``FLASHINFER_JIT_BUILD_LOG`` as JSONL,
-    then pass the build to the build listeners.
+    """Notify the build listeners, then append one build's wall time to
+    ``FLASHINFER_JIT_BUILD_LOG`` as JSONL.
 
     Lets CI attribute compile time to each toolchain. A single ``O_APPEND``
     write of one short line keeps concurrent test processes from
@@ -174,9 +174,9 @@ def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
     no-ops) are recorded too; their near-zero times show up as such.
     """
     event = JitBuildEvent("build", toolchain, name, seconds, time.time(), os.getpid())
+    _notify_build_listeners(event)
     log_path = os.environ.get("FLASHINFER_JIT_BUILD_LOG")
     if not log_path:
-        _notify_build_listeners(event)
         return
     line = json.dumps(
         {
@@ -195,7 +195,6 @@ def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
             os.close(fd)
     except OSError as e:
         logger.warning_once("Cannot write JIT build log %s: %s", log_path, str(e))
-    _notify_build_listeners(event)
 
 
 def refresh_current_compilation_context() -> CompilationContext:

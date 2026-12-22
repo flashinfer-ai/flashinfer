@@ -162,6 +162,8 @@ _BUILDING_WORKER = (
 def building_workers(echo_workers, monkeypatch):
     """The builds the listeners hear, with the thread that heard each."""
     monkeypatch.setattr(pre._CompileWorkers, "_ENTRY", _BUILDING_WORKER)
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
     monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
     monkeypatch.setattr(core, "_build_listeners", [])
     heard = []
@@ -185,6 +187,7 @@ def test_waited_builds_reach_the_callers_listeners(building_workers, monkeypatch
         assert sorted(building_workers) == [
             (name, thread) for name in ["a0", "a1", "a2", "dies"]
         ]
+    assert len(building_workers) == 4  # not heard again on close
 
 
 def test_other_builds_reach_the_listeners_when_the_workers_close(building_workers):

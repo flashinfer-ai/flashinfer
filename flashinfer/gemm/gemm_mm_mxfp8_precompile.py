@@ -1,6 +1,5 @@
 """Precompile SM100-family MXFP8 tactics into the CuTe-DSL disk cache."""
 
-import contextlib
 import dataclasses
 import hashlib
 import json
@@ -8,11 +7,11 @@ import logging
 import math
 import os
 import pickle
-import secrets
+import shutil
 import subprocess
 import sys
+import uuid
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import torch
 from filelock import FileLock
@@ -100,39 +99,15 @@ def _mm_mxfp8_precompile_worker(payload):
         return name, f"{type(exc).__name__}: {exc}"
 
 
-def _mm_mxfp8_precompile_main(builds_name=None, *builds_dirs):
+def _mm_mxfp8_precompile_main(builds_dir=None):
     from ..jit.core import _set_build_listener
 
-    cut = set()  # directories whose file ends with a cut line, which the parent skips
-
     def send(build):
-        line = (json.dumps(dataclasses.asdict(build)) + "\n").encode()
-        for directory in builds_dirs:  # the first that takes the whole line
-            if directory in cut:
-                continue
-            path = os.path.join(directory, f"{builds_name}.{os.getpid()}.jsonl")
-            try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-            except OSError:
-                continue
-            try:
-                if os.write(fd, line) == len(line):
-                    return  # written whole, whatever close reports
-            except OSError:
-                pass
-            finally:
-                try:
-                    os.close(fd)
-                except OSError as e:
-                    logger.warning(
-                        "[mm_mxfp8 cute-dsl] cannot close build records %s: %s", path, e
-                    )
-            cut.add(directory)
-        logger.warning(
-            "[mm_mxfp8 cute-dsl] no directory takes the build record of %s", build.name
-        )
+        path = os.path.join(builds_dir, f"{os.getpid()}.jsonl")
+        with open(path, "a") as f:
+            f.write(json.dumps(dataclasses.asdict(build)) + "\n")
 
-    if builds_name:
+    if builds_dir:
         _set_build_listener(send)
     for payload in pickle.load(sys.stdin.buffer):
         name, error = _mm_mxfp8_precompile_worker(payload)
@@ -172,14 +147,12 @@ def _run_mm_mxfp8_precompile_chunk(payloads, builds_args):
 
 
 def _run_mm_mxfp8_precompile_pool(payloads, workers):
-    from ..jit import env as jit_env
     from ..jit.core import (
         JitBuildEvent,
         _has_build_listeners,
         _notify_build_listeners,
         get_tmpdir,
     )
-    from ..jit.cute_dsl_core import JitSpecCuteDsl, _read_meta
 
     logger.info(
         "[mm_mxfp8 cute-dsl] precompiling %d tactics with %d workers",
@@ -187,53 +160,29 @@ def _run_mm_mxfp8_precompile_pool(payloads, workers):
         workers,
     )
     chunks = [payloads[i::workers] for i in range(min(workers, len(payloads)))]
-    name = "mm_mxfp8.builds." + secrets.token_hex(8)
-    dirs = []
-    if _has_build_listeners():  # nobody to pass the workers' builds to otherwise
-        # Workers record their builds in the first of these that takes a file: the
-        # cache's, so a worker that can keep a kernel can keep its record. The
-        # module directory comes after the JIT directory, and only if it is
-        # current: invalidating it removes the files in it.
-        module = JitSpecCuteDsl(
-            "mm_mxfp8", "precompile", None, payloads[0]["source_sha256"]
-        )
-        dirs = [str(get_tmpdir()), str(jit_env.FLASHINFER_JIT_DIR)]
-        if (
-            not module.module_dir.exists()
-            or _read_meta(module.meta_path) == module.expected_meta
-        ):
-            dirs.append(str(module.module_dir))
+    builds_dir = None
+    if _has_build_listeners():
+        builds_dir = get_tmpdir() / f"mm_mxfp8.builds.{uuid.uuid4().hex}"
+        builds_dir.mkdir()
+    builds_args = [str(builds_dir)] if builds_dir else []
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             list(
                 pool.map(
-                    _run_mm_mxfp8_precompile_chunk,
-                    chunks,
-                    [[name, *dirs] if dirs else []] * len(chunks),
+                    _run_mm_mxfp8_precompile_chunk, chunks, [builds_args] * len(chunks)
                 )
             )
     finally:
-        # Only ours: a killed run leaves its files, as a killed export does, and
-        # its builds are not this run's.
-        records = []
-        for directory in dirs:
-            for path in Path(directory).glob(name + ".*"):
-                try:
-                    if not path.is_file():  # a FIFO would block the read
-                        raise OSError("not a regular file")
-                    # Whole lines only: a cut one has no newline yet.
-                    records += path.read_bytes().split(b"\n")[:-1]
-                except OSError as e:
-                    logger.warning(
-                        "[mm_mxfp8 cute-dsl] cannot read build records %s: %s", path, e
-                    )
-                with contextlib.suppress(OSError):
-                    path.unlink()
-        for line in records:
+        lines = []
+        if builds_dir:
+            for path in builds_dir.glob("*.jsonl"):
+                lines += path.read_bytes().splitlines()
+            shutil.rmtree(builds_dir, ignore_errors=True)
+        for line in lines:
             try:
                 build = JitBuildEvent(**json.loads(line))
             except (ValueError, TypeError):
-                continue  # not a build record
+                continue  # a worker killed mid-write leaves a partial line
             _notify_build_listeners(build)
 
 

@@ -34,7 +34,7 @@ def pools(monkeypatch):
         def __exit__(self, *exc):
             self.closed = True
 
-        def imap_unordered(self, function, payloads):
+        def map(self, function, payloads):
             assert not self.closed
             self.batches.append(payloads)
             # Each worker reports one build, named after its kernel.
@@ -148,23 +148,6 @@ def test_worker_builds_reach_the_callers_listeners(pools, monkeypatch):
     fp4._run_mm_fp4_precompile_pool(payloads())
     thread = threading.current_thread()
     assert heard == [(f"kernel_{i}", thread) for i in range(4)]
-
-
-def test_interrupted_call_passes_on_returned_builds(pools, monkeypatch):
-    """An interrupted call still passes on the builds of the workers that returned."""
-
-    def imap_unordered(self, function, payloads):
-        yield (payloads[0]["kernel_name"], None, [payloads[0]["kernel_name"]])
-        raise KeyboardInterrupt
-
-    pool = multiprocessing.get_context("spawn").Pool
-    monkeypatch.setattr(pool, "imap_unordered", imap_unordered)
-    monkeypatch.setattr(jit_core, "_build_listeners", [])
-    heard = []
-    add_build_listener(heard.append)
-    with pytest.raises(KeyboardInterrupt):
-        fp4._run_mm_fp4_precompile_pool(payloads())
-    assert heard == ["kernel_0"]
 
 
 def test_worker_returns_its_builds_for_the_parent_only(monkeypatch):
