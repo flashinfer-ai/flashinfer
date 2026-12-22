@@ -380,6 +380,38 @@ def test_environment_hash_isolates_entries(cache_root, monkeypatch):
     assert len(_entry_files(cache_root)) == 2
 
 
+def test_empty_environment_names_the_environments_it_cannot_reuse(
+    cache_root, monkeypatch
+):
+    _tune_once(monkeypatch, times={0: 3.0, 1: 1.0, 2: 2.0})
+    (manifest_file,) = cache_root.glob("v2/*/manifest.json")
+    old = json.loads(manifest_file.read_text())
+    old_meta = {k: v for k, v in old.items() if k != "cache_schema"}
+    warnings = []
+    monkeypatch.setattr(autotune_cache_module.logger, "warning", warnings.append)
+
+    # The same deployment after an upgrade: one warning per process.
+    monkeypatch.setattr(
+        "flashinfer.autotuner._collect_metadata",
+        lambda: old_meta | {"flashinfer_version": "99.0.0"},
+    )
+    _fresh_process()
+    for _ in range(2):
+        with autotune_v2(mode="replay"):
+            pass
+    (warning,) = (w for w in warnings if "not reused" in w)
+    assert "1 entries from 1 other environment(s)" in warning
+    assert f"flashinfer_version: {old['flashinfer_version']} -> 99.0.0" in warning
+
+    # A store that has its own entries says nothing.
+    warnings.clear()
+    monkeypatch.setattr("flashinfer.autotuner._collect_metadata", lambda: old_meta)
+    _fresh_process()
+    with autotune_v2(mode="replay"):
+        pass
+    assert not [w for w in warnings if "not reused" in w]
+
+
 def test_compound_tuple_tactic_roundtrip(cache_root, monkeypatch):
     tactics = ((128, (1, 2)), (256, (2, 1)))
     times = {tactics[0]: 2.0, tactics[1]: 1.0}

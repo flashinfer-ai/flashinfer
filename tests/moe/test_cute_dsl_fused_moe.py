@@ -2513,12 +2513,51 @@ class TestCuteDslMoeW4A16:
             n=route_slots,
             tactic=gemm_tactic,
             max_active_clusters=max_active_clusters,
+            k=hidden_size,
+            num_tokens=num_tokens,
         )
         assert _uses_dynamic_scheduler(
             m=hidden_size,
             n=route_slots,
             tactic=gemm_tactic,
             max_active_clusters=max_active_clusters,
+            k=intermediate_size,
+            num_tokens=num_tokens,
+        )
+        # Ultra-low token counts (<= 4), single-K-tile GEMMs (k_tiles <= 1),
+        # and short-K low-latency decode tiles (route_tile < 64 and k_tiles <= 3)
+        # stay static to avoid counter acquisition and atomic overhead.
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+            k=intermediate_size,
+            num_tokens=4,
+        )
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=gemm_tactic,
+            max_active_clusters=max_active_clusters,
+            k=512,
+            num_tokens=num_tokens,
+        )
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=((256, 64, 256), (2, 1), True),
+            max_active_clusters=max_active_clusters,
+            k=256,
+            num_tokens=num_tokens,
+        )
+        assert not _uses_dynamic_scheduler(
+            m=hidden_size,
+            n=route_slots,
+            tactic=((256, 128, 256), (2, 1), True),
+            max_active_clusters=max_active_clusters,
+            k=256,
+            num_tokens=num_tokens,
         )
         # Single-expert sparse fixture produces 1 route tile (20 M-clusters),
         # which must fit in a single wave so graph replay tests both branches.
@@ -3973,6 +4012,83 @@ class TestCuteDslMoEWrapper:
 
     pytestmark = _requires_dsl_arch
 
+    def test_main_and_aux_streams(self, monkeypatch):
+        """Resolve the main stream per call and zero on the auxiliary stream."""
+        from flashinfer import CuteDslMoEWrapper
+        from flashinfer.fused_moe.cute_dsl import fused_moe
+
+        config = dict(num_experts=256, top_k=2, hidden_size=256, intermediate_size=512)
+        moe = CuteDslMoEWrapper(**config, use_cuda_graph=True, quant_mode="w4a4")
+        tensors = create_moe_tensors(**config, num_tokens=16, num_local_experts=256)
+        kwargs, _ = _prepare_moe_quant_mode_inputs(tensors, "w4a4")
+        for key in (
+            "token_selected_experts",
+            "token_final_scales",
+            "w1_weight",
+            "w1_weight_sf",
+            "w1_alpha",
+            "w2_weight",
+            "w2_weight_sf",
+            "w2_alpha",
+        ):
+            kwargs[key] = tensors[key]
+        from flashinfer.fused_moe.cute_dsl.tuner import (
+            DEFAULT_BLACKWELL_MOE_TACTIC,
+            DEFAULT_RUBIN_MOE_TACTIC,
+        )
+
+        tactic = (
+            DEFAULT_RUBIN_MOE_TACTIC if is_sm107() else DEFAULT_BLACKWELL_MOE_TACTIC
+        )
+        launches = []
+
+        def trace(name):
+            launch = getattr(fused_moe, name)
+
+            def wrapped(*args, **kw):
+                launches.append((name, kw["_main_stream"]))
+                return launch(*args, **kw)
+
+            monkeypatch.setattr(fused_moe, name, wrapped)
+
+        stages = (
+            "moe_sort",
+            "blockscaled_contiguous_gather_grouped_gemm_act_fusion",
+            "blockscaled_contiguous_grouped_gemm_finalize_fusion",
+        )
+        for name in stages:
+            trace(name)
+
+        original = fused_moe._moe_output_memset_on_stream
+        seen = []
+
+        def observe(x, ptr):
+            seen.append((torch.cuda.current_stream().cuda_stream, ptr))
+            return original(x, ptr)
+
+        monkeypatch.setattr(fused_moe, "_moe_output_memset_on_stream", observe)
+        owner = torch.cuda.Stream()
+        streams = [
+            torch.cuda.default_stream(),
+            torch.cuda.Stream(),
+            torch.cuda.ExternalStream(owner.cuda_stream),
+        ]
+        torch.cuda.synchronize()
+        outputs = []
+        for stream in streams:
+            with torch.cuda.stream(stream):
+                launches.clear()
+                outputs.append(moe.run(**kwargs, tactic=tactic))
+                assert tuple(name for name, _ in launches) == stages
+                main = launches[0][1]
+                assert main == stream
+                assert all(s is main for _, s in launches)
+                assert torch.cuda.current_stream() == stream
+        torch.cuda.synchronize()
+        assert seen == [(s.cuda_stream, moe._aux_stream.cuda_stream) for s in streams]
+        for output in outputs[1:]:
+            _assert_moe_quant_mode_reference(output, outputs[0], "w4a4")
+
     @pytest.mark.parametrize("num_tokens", [128, 256, 512])
     @pytest.mark.parametrize(
         "quant_mode,use_per_token_activation,use_fused_finalize,swap_ab",
@@ -5317,6 +5433,25 @@ class TestMoeOutputMemsetInplaceContract:
     getter), so it runs everywhere and catches the highest-priority
     Python-side regressions deterministically.
     """
+
+    @pytest.mark.parametrize("ptr", [0, 12345])
+    def test_explicit_memset_stream_ptr(self, monkeypatch, ptr):
+        from flashinfer.fused_moe.cute_dsl import moe_utils
+
+        calls = []
+        tensor = torch.empty((3, 16), dtype=torch.bfloat16)
+        monkeypatch.setattr(
+            moe_utils,
+            "_get_moe_utils_module",
+            lambda: {
+                "flashinfer_moe_output_memset_inplace_bf16": lambda *a: calls.append(a)
+            },
+        )
+        monkeypatch.setattr(
+            moe_utils, "_get_cuda_stream_ptr", lambda: pytest.fail("unexpected lookup")
+        )
+        moe_utils._moe_output_memset_on_stream(tensor, ptr)
+        assert calls == [(tensor.data_ptr(), 3, 16, ptr)]
 
     def test_passes_current_torch_stream_ptr_to_binding(self, monkeypatch):
         """
@@ -7222,3 +7357,88 @@ def test_localized_mxfp8_intermediate_split_matches_full_width(
         )
     for d, out in enumerate(buffers["gemm1_out"]):
         assert domains.pointer_domain(out) == d
+
+
+@cute_dsl_available
+def test_sm107_gather_swiglu_can_implement_sfa_row_alignment():
+    """SFA gather uses 16 B cp.async.cg copies, so scale rows must be 16 B aligned."""
+    import cutlass
+    from flashinfer.fused_moe.cute_dsl.rubin.blockscaled_contiguous_gather_grouped_gemm_swiglu_fusion import (
+        Sm107BlockScaledContiguousGatherGroupedGemmSwigluFusionKernel as Kernel,
+    )
+
+    def check(sf_dtype, sf_vec_size: int, k: int) -> bool:
+        return Kernel.can_implement(
+            cutlass.Float4E2M1FN,
+            cutlass.Float4E2M1FN,
+            sf_dtype,
+            sf_vec_size,
+            cutlass.BFloat16,
+            (128, 128, 128),
+            (128, 128, 256),
+            (1, 1),
+            128,
+            256,
+            k,
+            4,
+            "k",
+            "k",
+            "n",
+        )
+
+    assert not check(cutlass.Float8E8M0FNU, 32, 256)
+    assert check(cutlass.Float8E8M0FNU, 32, 512)
+    assert not check(cutlass.Float8E4M3FN, 16, 128)
+    assert check(cutlass.Float8E4M3FN, 16, 256)
+
+
+@cute_dsl_available
+@pytest.mark.skipif(not is_sm107(), reason="Rubin (SM107) CuTe-DSL MoE only")
+def test_sm107_cute_dsl_moe_enable_pdl_false():
+    """Disabling PDL must omit griddepcontrol instructions and match reference."""
+    from flashinfer import cute_dsl_fused_moe
+
+    num_tokens, hidden_size, intermediate_size = 64, 256, 512
+    num_experts, top_k = 8, 2
+    tensors = create_moe_tensors(
+        num_tokens=num_tokens,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+        num_local_experts=num_experts,
+        top_k=top_k,
+    )
+    api_inputs, ref_inputs = _prepare_moe_quant_mode_inputs(tensors, "w4a4")
+    common = dict(
+        token_selected_experts=tensors["token_selected_experts"],
+        token_final_scales=tensors["token_final_scales"],
+        w1_weight=tensors["w1_weight"],
+        w1_weight_sf=tensors["w1_weight_sf"],
+        w1_alpha=tensors["w1_alpha"],
+        w2_weight=tensors["w2_weight"],
+        w2_weight_sf=tensors["w2_weight_sf"],
+        w2_alpha=tensors["w2_alpha"],
+        num_experts=num_experts,
+        top_k=top_k,
+        num_local_experts=num_experts,
+        quant_mode="w4a4",
+        **api_inputs,
+    )
+    out_no_pdl = cute_dsl_fused_moe(**common, enable_pdl=False)
+    out_pdl = cute_dsl_fused_moe(**common, enable_pdl=True)
+    torch.cuda.synchronize()
+    ref = _compute_moe_quant_mode_reference(
+        tensors,
+        "w4a4",
+        token_selected_experts=tensors["token_selected_experts"],
+        token_final_scales=tensors["token_final_scales"],
+        num_tokens=num_tokens,
+        num_experts=num_experts,
+        top_k=top_k,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_local_experts=num_experts,
+        **ref_inputs,
+    )
+    _assert_moe_quant_mode_reference(out_no_pdl, ref, "w4a4")
+    _assert_moe_quant_mode_reference(out_pdl, ref, "w4a4")

@@ -30,8 +30,12 @@ pytestmark = pytest.mark.cpu_only
 def _nvfp4_cpu_operands(m: int = 16, n: int = 32, k: int = 64):
     a = torch.zeros((m, k // 2), dtype=torch.uint8)
     b = torch.zeros((n, k // 2), dtype=torch.uint8).T
-    a_descale = torch.zeros((m, k // 16), dtype=torch.float8_e4m3fn)
-    b_descale = torch.zeros((n, k // 16), dtype=torch.float8_e4m3fn).T
+    # Scales in the 128x4 layout mm_fp4 reads: rows padded to 128, scale
+    # columns to 4. A linear (m, k // 16) array is shorter than that layout. The
+    # storage check runs after the out check and would reject a call that the
+    # out check lets through.
+    a_descale = torch.zeros((128, 4), dtype=torch.float8_e4m3fn)
+    b_descale = torch.zeros((128, 4), dtype=torch.float8_e4m3fn).T
     alpha = torch.ones((1,), dtype=torch.float32)
     return a, b, a_descale, b_descale, alpha
 

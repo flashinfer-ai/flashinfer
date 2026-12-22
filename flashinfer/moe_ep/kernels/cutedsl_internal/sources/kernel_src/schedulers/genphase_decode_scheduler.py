@@ -169,6 +169,7 @@ from .fc12_mapping import (
     create_phase_interleaved_fc12_mapping_state,
     make_fc12_done_tile,
     map_phase_interleaved_fc12_work_id,
+    cursor_owner_blocks,
     reset_phase_interleaved_cursors_for_owner,
 )
 from .fc12_scheduler import (
@@ -193,7 +194,7 @@ _DIE_FC1_OWN, _DIE_FC1_OTHER, _DIE_FC2_OWN, _DIE_FC2_OTHER, _DIE_SHARED_DONE = r
 
 @cute.jit
 def _decode_lead(
-    work_id: Int32, token_blocks: Int32, blocks_fc1: int, blocks_fc2: int, lead: int
+    work_id: Int32, token_blocks: Int32, blocks_fc1: Int32, blocks_fc2: Int32, lead: int
 ) -> Tuple[Int32, Int32]:
     """Exact lead layout of one die's counter over its ``token_blocks`` (K) token blocks (module docstring):
     ``(is_fc2 as 0 / 1, phase-local id)``. Signed Int32 math: a stream with K = 0 gives L' = -1, P = M = 0, so
@@ -285,9 +286,14 @@ def _seek_cursor_in_batches(work_id: Int32, cursor, mapping):
                 if _lead_slot_owner(mapping, slot) != Int32(mapping.owner_index):
                     owns_slot = Int32(0)
         token_blocks = (tokens + Int32(tile_m - 1)) // Int32(tile_m)
-        tiles = token_blocks * owns_slot * Int32(cursor.blocks_per_token_block)
-        data_rows = padded_expert_rows(tokens, Int32(mapping.token_padding_block))
-        sf_rows = padded_expert_rows(tokens, Int32(mapping.sf_padding_block))
+        tiles = token_blocks * owns_slot * cursor_owner_blocks(cursor, mapping)
+        if cutlass.const_expr(tile_m == 192):
+            strided_n192_rows = token_blocks * Int32(256)
+            data_rows = strided_n192_rows
+            sf_rows = strided_n192_rows
+        else:
+            data_rows = padded_expert_rows(tokens, Int32(mapping.token_padding_block))
+            sf_rows = padded_expert_rows(tokens, Int32(mapping.sf_padding_block))
         tiles_through = _warp_inclusive_sum(tiles, lane)
         data_before = _warp_inclusive_sum(data_rows, lane) - data_rows
         sf_before = _warp_inclusive_sum(sf_rows, lane) - sf_rows
@@ -300,16 +306,21 @@ def _seek_cursor_in_batches(work_id: Int32, cursor, mapping):
         if target < Int32(0):
             target = Int32(31)  # 32 more slots and none stops the walk: the cursor moves to the last of them
         target_tile_end = expert_tile_end + Int32(cute.arch.shuffle_sync(tiles_through, target))
-        cursor.data_cumulative = (
-            cursor.data_cumulative
-            + padded_expert_rows(cursor.current_expert_token_count, Int32(mapping.token_padding_block))
-            + Int32(cute.arch.shuffle_sync(data_before, target))
-        )
-        cursor.sf_cumulative = (
-            cursor.sf_cumulative
-            + padded_expert_rows(cursor.current_expert_token_count, Int32(mapping.sf_padding_block))
-            + Int32(cute.arch.shuffle_sync(sf_before, target))
-        )
+        if cutlass.const_expr(tile_m == 192):
+            cur_strided = cursor.current_token_block_count * Int32(256)
+            cursor.data_cumulative = cursor.data_cumulative + cur_strided + Int32(cute.arch.shuffle_sync(data_before, target))
+            cursor.sf_cumulative = cursor.sf_cumulative + cur_strided + Int32(cute.arch.shuffle_sync(sf_before, target))
+        else:
+            cursor.data_cumulative = (
+                cursor.data_cumulative
+                + padded_expert_rows(cursor.current_expert_token_count, Int32(mapping.token_padding_block))
+                + Int32(cute.arch.shuffle_sync(data_before, target))
+            )
+            cursor.sf_cumulative = (
+                cursor.sf_cumulative
+                + padded_expert_rows(cursor.current_expert_token_count, Int32(mapping.sf_padding_block))
+                + Int32(cute.arch.shuffle_sync(sf_before, target))
+            )
         cursor.token_block_cumulative = (
             cursor.token_block_cumulative
             + cursor.current_token_block_count
@@ -557,13 +568,16 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
                 raise ValueError(f"{name} must be a positive Python int below 2**31, got {value!r}.")
         feature_tile = self.feature_tile
         if self.die_aware == "on" and (
-            self.intermediate_gateup_size % (2 * feature_tile) or self.hidden_size % (2 * feature_tile)
+            self.intermediate_gateup_size % feature_tile
+            or self.hidden_size % feature_tile
+            or self.intermediate_gateup_size < 2 * feature_tile
+            or self.hidden_size < 2 * feature_tile
         ):
             # each die's half must be whole cluster tiles, so a block never straddles the dies
             raise ValueError(
-                f"n_split halves every expert's weight rows between the dies: intermediate "
-                f"{self.intermediate_gateup_size} and hidden {self.hidden_size} must be multiples of two cluster "
-                f"feature tiles ({2 * feature_tile} rows)."
+                f"n_split splits every expert's weight rows across the two dies: intermediate "
+                f"{self.intermediate_gateup_size} and hidden {self.hidden_size} must be multiples of a cluster "
+                f"feature tile ({feature_tile} rows) and at least two cluster feature tiles ({2 * feature_tile} rows)."
             )
         if self.die_aware == "expert_half" and self.expert_count % 2:
             raise ValueError("die_aware expert_half needs an even local expert count (each die owns an expert half).")
@@ -766,8 +780,8 @@ class GenphaseDecodeFc12Scheduler(SharedExpertStreamMixin, SchedulerBase):
                     is_fc2, work_id = _decode_lead(
                         work_id,
                         token_blocks,
-                        mapping.fc1_cursor.blocks_per_token_block,
-                        mapping.fc2_cursor.blocks_per_token_block,
+                        cursor_owner_blocks(mapping.fc1_cursor, mapping),
+                        cursor_owner_blocks(mapping.fc2_cursor, mapping),
                         self.decode_lead,
                     )
                     ends_source = is_fc2 == Int32(1)  # FC1 local ids stay below K * b1; FC2 past the end ends it

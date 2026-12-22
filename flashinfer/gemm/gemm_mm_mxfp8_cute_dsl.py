@@ -25,6 +25,7 @@ from ..jit.cpp_ext import get_cuda_version
 from ..utils import (
     get_device_index,
     get_device_sm_count,
+    sm_budget_cache_key,
     supported_compute_capability,
 )
 from .gemm_mm_fp4_cute_dsl import (
@@ -34,6 +35,7 @@ from .gemm_mm_fp4_cute_dsl import (
     _mxfp8_sm120_kernel_disk_name,
     _prepare_alpha_for_launch,
 )
+from .kernels.utils import _check_sm12x_blockscaled_alignment
 
 
 @functools.cache
@@ -93,6 +95,7 @@ def _b12x_gemm_mxfp8_requirement(
             "b12x mm_mxfp8 requires nvidia-cutlass-dsl >= 4.6.0 "
             "(cute.nvgpu.warp.MmaMXF8Op)."
         )
+    _check_sm12x_blockscaled_alignment("b12x", a, b, a_descale, b_descale, out)
     return True
 
 
@@ -115,6 +118,7 @@ def _b12x_gemm_mxfp8_runner(
 
     from .kernels.dense_blockscaled_gemm_sm120_b12x import (
         Sm120B12xBlockScaledDenseGemmKernel,
+        _default_raster_along_m,
         _select_default_dense_gemm_plan,
     )
 
@@ -139,6 +143,9 @@ def _b12x_gemm_mxfp8_runner(
 
     class B12xMxfp8GemmRunner(TunableRunner):
         """TunableRunner for b12x block-scaled MXFP8 dense GEMM on SM12x."""
+
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            return sm_budget_cache_key()
 
         def get_valid_tactics(
             self,
@@ -246,6 +253,8 @@ def _b12x_gemm_mxfp8_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
+            raster_along_m = _default_raster_along_m(m, n)
+
             cache_key = _mm_mxfp8_sm120_cache_key(
                 sf_vec_size,
                 mma_tiler_mn,
@@ -256,6 +265,7 @@ def _b12x_gemm_mxfp8_runner(
                 use_tma_store,
                 enable_pdl,
                 out_dtype,
+                raster_along_m,
             )
 
             make_kernel = lambda: Sm120B12xBlockScaledDenseGemmKernel(
@@ -268,6 +278,7 @@ def _b12x_gemm_mxfp8_runner(
                 enable_pdl=enable_pdl,
                 swap_ab=swap_ab,
                 use_tma_store=use_tma_store,
+                raster_along_m=raster_along_m,
             )
 
             # swap_ab is applied inside the kernel, so the public C tensor
@@ -286,7 +297,9 @@ def _b12x_gemm_mxfp8_runner(
                 sf_n=sf_n,
                 sf_k=sf_k,
                 batch_size=batch_size,
-                cache_module_name="mm_mxfp8_sm120",
+                # A source change invalidates the entire CuTe DSL module. Keep
+                # pre-raster objects available for rollback with JIT disabled.
+                cache_module_name="mm_mxfp8_sm120_raster",
                 device_index=get_device_index(a.device),
                 disk_kernel_name_fn=_mxfp8_sm120_kernel_disk_name,
                 cache_key_files_fn=_blockscaled_mxfp8_sm120_cache_key_files,

@@ -798,12 +798,23 @@ def _tinygemm_bf16_shape_checks(input, weight, out, bias, use_pdl):
         raise ValueError(
             f"out.shape[1] ({out.shape[1]}) must equal weight.shape[0] ({weight.shape[0]})"
         )
+    input_features = input.shape[1]
     output_features = weight.shape[0]
 
+    if input_features % 8 != 0:
+        raise ValueError(
+            f"input_features ({input_features}) must be a multiple of 8 (16-byte TMA row stride)"
+        )
     if output_features % 16 != 0:
         raise ValueError(
             f"output_features ({output_features}) must be a multiple of 16 (tile alignment)"
         )
+    # Contiguous views can still start at a misaligned storage offset; TMA
+    # tensor maps require 16-byte aligned base addresses.
+    if input.data_ptr() % 16 != 0:
+        raise ValueError("input must be 16-byte aligned")
+    if weight.data_ptr() % 16 != 0:
+        raise ValueError("weight must be 16-byte aligned")
 
     if input.dtype != torch.bfloat16:
         raise ValueError("input must be bfloat16")
@@ -2854,11 +2865,12 @@ def tinygemm_bf16(
     ----------
     input : torch.Tensor
         Input activations of shape ``(batch_size, input_features)``.  Must be
-        bfloat16, contiguous.  ``input_features`` must be a multiple of 64.
+        bfloat16, contiguous, and 16-byte aligned.  ``input_features`` must be
+        a multiple of 8.
     weight : torch.Tensor
         Weight matrix of shape ``(output_features, input_features)``.  Must be
-        bfloat16, contiguous (row-major).  ``output_features`` must be a multiple
-        of 16.
+        bfloat16, contiguous (row-major), and 16-byte aligned.
+        ``output_features`` must be a multiple of 16.
     out : torch.Tensor
         Pre-allocated output tensor of shape ``(batch_size, output_features)``.
         Must be bfloat16, contiguous.  Mutated in place.
@@ -2878,8 +2890,8 @@ def tinygemm_bf16(
     Requires SM90+ (Hopper or newer).  Raises ``ValueError`` if tensor
     dimensions, dtypes, or alignment constraints are violated.
 
-    On SM100/SM103 (B200/B300 class) devices the bias path dispatches to
-    ``tinygemm2_sm100`` — generated variants of the same kernel with
+    On SM100/SM103 (B200/B300 class) devices the bias path (for
+    ``input_features >= 64``) dispatches to ``tinygemm2_sm100`` — generated variants of the same kernel with
     bit-identical outputs and lower latency (see
     ``csrc/tinygemm2_sm100.cu``).  Set ``FLASHINFER_DISABLE_TINYGEMM2_SM100=1``
     to force the reference implementation everywhere.
@@ -2902,7 +2914,7 @@ def tinygemm_bf16(
         _tinygemm_bf16_cake(program, input, weight, bias, out, backend="cake")
     elif bias is None:
         get_tinygemm2_module().tinygemm2_nobias_op(input, weight, out, use_pdl)
-    elif _use_tinygemm2_sm100(input.device):
+    elif input.shape[1] >= 64 and _use_tinygemm2_sm100(input.device):
         get_tinygemm2_sm100_module().tinygemm2_sm100_op(
             input, weight, bias, out, use_pdl
         )

@@ -107,7 +107,6 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
         mxfp6_fmt_b: str | None = None,
         w4a8_csf_inline: bool = False,
         prq2: bool = False,
-        prq2_w2_g64: bool = False,
         prq2_i_tail: bool = False,
         prq_w2s: bool = False,
     ):
@@ -140,7 +139,6 @@ class MoEDynamicKernelSilu(MoEDynamicKernelBackend):
             mxfp6_fmt_b=mxfp6_fmt_b,
             w4a8_csf_inline=w4a8_csf_inline,
             prq2=prq2,
-            prq2_w2_g64=prq2_w2_g64,
             prq2_i_tail=prq2_i_tail,
             prq_w2s=prq_w2s,
         )

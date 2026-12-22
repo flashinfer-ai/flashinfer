@@ -131,8 +131,12 @@ exclude = [
 "flashinfer.experimental.cake_nvfp4_per_token" = ["csrc/**"]
 # CUDA sources of the experimental SM120 DSA indexer, JIT-compiled on first use.
 "flashinfer.experimental.sm120_dsa_indexer" = ["csrc/**"]
+# CUDA sources of the experimental SM80-89 DSA indexer, JIT-compiled on first use.
+"flashinfer.experimental.sm80_dsa_indexer" = ["csrc/**"]
 # JIT source closure for the experimental SM107 QSA token indexer.
 "flashinfer.experimental.qsa_topk_indexer" = ["csrc/**", "README.md"]
+# JIT source of the experimental SM107 QSA prefill token indexer over flat BF16 keys.
+"flashinfer.experimental.qsa_prefill_topk_indexer" = ["csrc/**", "README.md"]
 # Route catalog of the experimental SM120 paged MQA-logits export, read at runtime next to its module.
 "flashinfer.experimental.deepgemm_sm120_paged_mqa_logits" = ["*.json"]
 # Route catalog of the experimental SM100/SM103 dense and paged MQA-logits export, read at runtime
@@ -322,6 +326,8 @@ exclude = [
   "flashinfer/msa_ops/cute_dsl/sparse_decode_nvfp4_sm100.py",
   # The vendored cuDNN Frontend tree of the Qwen 3.5 gated attention block (see the ruff exclude note).
   "flashinfer/experimental/qwen_3_5_block/_cudnn_frost/",
+  # GDP conv replay CuTe DSL kernels: hand-formatted device code (see the ruff exclude note).
+  "flashinfer/gdp_conv_replay_kernels/",
   "build/",
 ]
 
@@ -370,6 +376,9 @@ extend-exclude = [
   # the validated artifact (dispatch-only integration edits); the backend
   # wrapper in flashinfer/sparse.py and its tests stay linted.
   "flashinfer/triton/kernels/qsa_sparse_attention.py",
+  # GDP conv replay CuTe DSL kernels: hand-formatted device code whose layout follows the kernel structure; the public
+  # wrapper (flashinfer/gdp_conv_replay_decode.py), its tests and benchmark stay linted.
+  "flashinfer/gdp_conv_replay_kernels",
 ]
 force-exclude = true
 

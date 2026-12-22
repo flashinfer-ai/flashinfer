@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 
 from scripts.infra.test_sharding import summary as summary_module
+from scripts.infra.test_sharding.estimates import DurationEstimate, EstimateBook
+from scripts.infra.test_sharding.planner import build_plan
 from scripts.infra.test_sharding.models import (
     Batch,
     CollectedNode,
@@ -56,6 +58,49 @@ def test_summary_publication_waits_for_the_state_lock(
 
     assert summary["complete"] is True
     assert summary["schema_version"] == 4
+
+
+def test_plan_summary_exposes_timing_provenance_and_resource_constraints(
+    tmp_path: Path,
+) -> None:
+    nodes = [
+        CollectedNode.from_nodeid(
+            "tests/test_a.py::test_known", 0, node_exclusive=True
+        ),
+        CollectedNode.from_nodeid(
+            "tests/test_b.py::test_new", 1, host_memory_heavy=True
+        ),
+    ]
+    plan = build_plan(
+        nodes,
+        EstimateBook([DurationEstimate("example", nodes[0].nodeid, 10, 1)]),
+        PlanningOptions(shard_count=2),
+    )
+    summary_module.publish_summary(tmp_path, plan)
+    saved = json.loads((tmp_path / "run-summary.json").read_text())
+    assert saved["planning"] == {
+        "options": plan.options.to_dict(),
+        "timing_coverage": {
+            "provided_cases": 1,
+            "default_cases": 1,
+            "other_fallback_cases": 0,
+            "unclassified_cases": 0,
+            "default_fraction": 0.5,
+        },
+        "resource_sources": {
+            "node_exclusive": ["tests/test_a.py"],
+            "host_memory_heavy": ["tests/test_b.py"],
+            "gpu_exclusive": [],
+            "long_running": [],
+        },
+    }
+
+
+def test_legacy_plan_without_timing_provenance_reports_unclassified_cases() -> None:
+    coverage = summary_module.planning_summary(_summary_plan())["timing_coverage"]
+    assert coverage["unclassified_cases"] == 2
+    assert coverage["provided_cases"] == coverage["default_cases"] == 0
+    assert coverage["default_fraction"] is None
 
 
 def test_failure_exit_code_wins_over_incomplete() -> None:

@@ -145,19 +145,6 @@ class BatchInvariantDeepSeekFp8Runner(BatchInvariantFp8BlockRunner):
         # default picks are in the base's memo of picks, which a clear of the rankings drops)
         self._fits: Dict[tuple, tuple] = {}
 
-    # ---- support ---------------------------------------------------------------------------------------------------
-    def _check_support(self) -> None:
-        # the pack's layout flag first (a rule of the configuration alone, before the device is consulted): the fp32 block
-        # scales have one layout, so the flag names a layout the class does not take
-        if self.config.quant.swizzled_scale_factors is True:
-            raise unsupported(
-                self.CLASS,
-                "QuantConfig(swizzled_scale_factors=True)",
-                "the [hidden_size / block, num_tokens] fp32 block scales of the DeepSeek pair (swizzled_scale_factors "
-                "unset or False)",
-            )
-        super()._check_support()
-
     # ---- inputs ----------------------------------------------------------------------------------------------------
     def accepts(self, act: MoEActivationPack, weights: MoEWeightPack) -> bool:
         """The layer's candidate filter: the shared rule (a view under the backend's key, the input geometry) and the view
