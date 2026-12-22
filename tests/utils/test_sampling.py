@@ -4818,3 +4818,92 @@ def test_per_request_param_indexed_by_row(api, vocab_size, remap, expanded):
         else:
             # rows 0 and 2 keep their argmax alone, and row i's argmax is class i.
             assert counts[row_idx].item() == lanes, (remap, lane, counts)
+
+
+def test_sampling_large_row_offset():
+    # The element offset of row 16384 is exactly 2**32.
+    d = 262144
+    required = (16385 * d * 4) + 1024**3
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < required:
+        pytest.skip("requires at least 17 GiB of free GPU memory")
+    probs = None
+    try:
+        probs = torch.zeros((16385, d), device="cuda", dtype=torch.float32)
+        probs[0, 7] = 1
+        probs[16384, 42] = 1
+        indices = torch.tensor([0, 16384], device="cuda", dtype=torch.int32)
+        samples, valid = flashinfer.sampling.sampling_from_probs(
+            probs, indices=indices, seed=42, offset=0, return_valid=True
+        )
+        assert samples.tolist() == [7, 42]
+        assert valid.tolist() == [True, True]
+    finally:
+        del probs
+        torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("indices_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize(
+    "kind", ["plain", "top_k", "top_p", "min_p", "joint", "logits"]
+)
+def test_sampling_negative_indices(indices_dtype, kind):
+    probs = torch.zeros((2, 64), device="cuda")
+    probs[0, 7] = 1
+    probs[1, 42] = 1
+    indices = torch.tensor([-1, 1, 0], device="cuda", dtype=indices_dtype)
+    kwargs = dict(indices=indices, seed=42, offset=0)
+    top_k = torch.ones(2, device="cuda", dtype=indices_dtype)
+    threshold = torch.full((2,), 0.5, device="cuda")
+    if kind == "logits":
+        logits = torch.full_like(probs, float("-inf"))
+        logits[0, 7] = logits[1, 42] = 0
+        samples = flashinfer.sampling.sampling_from_logits(logits, **kwargs)
+        assert samples.tolist() == [0, 42, 7]
+        return
+    if kind == "plain":
+        samples, valid = flashinfer.sampling.sampling_from_probs(
+            probs, return_valid=True, **kwargs
+        )
+    elif kind == "top_k":
+        samples, valid = flashinfer.sampling.top_k_sampling_from_probs(
+            probs, top_k, return_valid=True, **kwargs
+        )
+    elif kind == "top_p":
+        samples, valid = flashinfer.sampling.top_p_sampling_from_probs(
+            probs, threshold, return_valid=True, **kwargs
+        )
+    elif kind == "min_p":
+        samples, valid = flashinfer.sampling.min_p_sampling_from_probs(
+            probs, threshold, return_valid=True, **kwargs
+        )
+    else:
+        samples, valid = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            probs,
+            top_k,
+            threshold,
+            filter_apply_order="joint",
+            return_valid=True,
+            **kwargs,
+        )
+    assert samples.tolist() == [0, 42, 7]
+    assert valid.tolist() == [False, True, True]
+
+
+@pytest.mark.parametrize("indices_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("from_logits", [False, True])
+def test_top_k_first_fast_path_negative_indices(indices_dtype, from_logits):
+    x = torch.zeros((2, 65536), device="cuda")
+    x[0, 7] = 1
+    x[1, 42] = 1
+    indices = torch.tensor([-1, 1, 0, -3], dtype=indices_dtype, device="cuda")
+    if from_logits:
+        result = flashinfer.sampling.top_k_top_p_sampling_from_logits(
+            x, 1, 0.5, indices=indices, seed=42, offset=0
+        )
+    else:
+        result, valid = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            x, 1, 0.5, indices=indices, seed=42, offset=0, return_valid=True
+        )
+        assert valid.tolist() == [False, True, True, False]
+    assert result.tolist() == [0, 42, 7, 0]
