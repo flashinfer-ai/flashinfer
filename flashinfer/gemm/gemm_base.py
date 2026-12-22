@@ -13226,7 +13226,8 @@ def mm_fp4(
         uint8-packed operands, a contiguous ``a``, and a ``b`` whose
         transpose is contiguous, both starting at 16-byte aligned addresses.
         ``a_descale``, ``b_descale`` and a given ``out`` must also start at
-        16-byte aligned addresses.
+        16-byte aligned addresses. The N, K, dtype and address limits do not
+        apply to an ``a`` with no rows.
         On other
         architectures, ``"auto"`` selects between ``"cudnn"`` and ``"cutlass"``
         based on the current CUDA and cuDNN versions. The ``"trtllm"`` and
