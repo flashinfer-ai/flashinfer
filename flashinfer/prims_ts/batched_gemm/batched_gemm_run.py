@@ -5466,13 +5466,9 @@ def _compile_for_launch(io: dict, stream, *, reencode_tma=None) -> object:
     if cfg.uses_locality_split and cfg.locality_side_source == int(
         LocalitySideSource.DOMAIN
     ):
-        from .locality_requirements import (
-            locality_domain_register_unsupported_reason,
-        )
+        from flashinfer.locality_domain import locality_domain_id_unsupported_reason
 
-        reason = locality_domain_register_unsupported_reason(
-            torch.cuda.current_device()
-        )
+        reason = locality_domain_id_unsupported_reason(torch.cuda.current_device())
         if reason is not None:
             raise RuntimeError(reason)
 

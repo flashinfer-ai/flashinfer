@@ -541,6 +541,7 @@ class _Driver:
         )
         for name, args in {
             "cuInit": (ctypes.c_uint,),
+            "cuDriverGetVersion": (p(i32),),
             "cuDeviceGetAttribute": (p(i32), i32, i32),
             "cuPointerGetAttribute": (p(i32), i32, u64),
             "cuMemGetAllocationGranularity": (p(size), p(_MemAllocationProp), i32),
@@ -989,6 +990,83 @@ def _probe(idx: int) -> SmDieMap | None:
     return SmDieMap(tuple(dies), (counts[0], counts[1]), _median(near), _median(far))
 
 
+# ---------------------------------------------------------------------------
+# The %locality_domain_id register
+# ---------------------------------------------------------------------------
+#
+# PTX %locality_domain_id gives the locality domain of the SM a thread runs on.
+# ptxas knows it from CUDA 13.5, so a kernel that reads it
+# (flashinfer.locality_domain_device.locality_domain_id) needs a CuTe DSL built
+# with CUDA 13.5 or newer, and a driver of that version to load it.
+
+_LOCALITY_DOMAIN_ID_TOOLKIT = (13, 5)
+_LOCALITY_DOMAIN_ID_DRIVER = 13050
+
+
+@functools.cache
+def _dsl_cuda_version() -> tuple[int, int]:
+    """The CUDA toolkit the CuTe DSL was built with, (0, 0) where unknown."""
+    try:
+        from cutlass.base_dsl.version_info import CUDA_VERSION
+
+        return int(CUDA_VERSION.major), int(CUDA_VERSION.minor)
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return (0, 0)
+
+
+@functools.cache
+def _driver_version() -> int:
+    """``cuDriverGetVersion`` (e.g. 13050), 0 where it cannot be read."""
+    try:
+        return _driver().out("cuDriverGetVersion", ctypes.c_int)
+    except Exception:  # noqa: BLE001 - no driver library, or the call failed
+        return 0
+
+
+def _locality_domain_id_toolkit_reason() -> str | None:
+    """Why a kernel reading ``%locality_domain_id`` cannot be compiled, or None."""
+    toolkit = _dsl_cuda_version()
+    if toolkit >= _LOCALITY_DOMAIN_ID_TOOLKIT:
+        return None
+    found = f"{toolkit[0]}.{toolkit[1]}" if toolkit != (0, 0) else "unknown"
+    return (
+        "%locality_domain_id requires a CUTLASS DSL built with CUDA 13.5 "
+        f"or newer, but found {found}"
+    )
+
+
+def locality_domain_id_unsupported_reason(
+    device: torch.device | str | int | None = None,
+) -> str | None:
+    """Why a kernel reading ``%locality_domain_id`` cannot run on ``device``, or
+    None: it needs a CuTe DSL built with CUDA 13.5 or newer, a CUDA 13.5 driver,
+    and a device that reports two locality domains. Unlike
+    :func:`locality_domain_unsupported_reason`, this compiles nothing and
+    creates no streams."""
+    reason = _locality_domain_id_toolkit_reason()
+    if reason is not None:
+        return reason
+    driver = _driver_version()
+    if driver < _LOCALITY_DOMAIN_ID_DRIVER:
+        found = str(driver) if driver else "unknown"
+        return (
+            "%locality_domain_id requires a CUDA 13.5-compatible driver "
+            f"(cuDriverGetVersion >= {_LOCALITY_DOMAIN_ID_DRIVER}), but found {found}"
+        )
+    try:
+        count = _domain_count(_index(device))
+    except (RuntimeError, ValueError) as exc:
+        return str(exc)
+    if count is None:
+        return "cannot query the CUDA locality-domain count"
+    if count < _DOMAIN_COUNT:
+        return (
+            "%locality_domain_id scheduling requires at least two locality "
+            f"domains, but the device exposes {count}"
+        )
+    return None
+
+
 __all__ = [
     "LocalizedDomains",
     "LocalityDomainPools",
@@ -998,6 +1076,7 @@ __all__ = [
     "SmSplit",
     "get_localized_domains",
     "get_locality_domain_pools",
+    "locality_domain_id_unsupported_reason",
     "locality_domain_unsupported_reason",
     "pointer_domain",
     "release_deferred",

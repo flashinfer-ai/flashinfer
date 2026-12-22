@@ -132,11 +132,9 @@ def test_bf16_locality_scheduler_matches_reference(
 def test_bf16_domain_locality_scheduler_matches_reference(
     num_persistent_clusters,
 ):
-    from flashinfer.prims_ts.batched_gemm.locality_requirements import (
-        locality_domain_register_unsupported_reason,
-    )
+    from flashinfer.locality_domain import locality_domain_id_unsupported_reason
 
-    reason = locality_domain_register_unsupported_reason()
+    reason = locality_domain_id_unsupported_reason()
     if reason is not None:
         pytest.skip(reason)
     assert _bf16_persistent_reference_check(

@@ -196,8 +196,7 @@ def test_single_kernel_topology_uses_device_sm_count(monkeypatch):
     device = torch.device("cuda:1")
     pools = SimpleNamespace(device=device, domain_count=2, empty=lambda *_: object())
     monkeypatch.setattr(
-        "flashinfer.prims_ts.batched_gemm.locality_requirements."
-        "locality_domain_register_unsupported_reason",
+        "flashinfer.locality_domain.locality_domain_id_unsupported_reason",
         lambda _: None,
     )
     monkeypatch.setattr(

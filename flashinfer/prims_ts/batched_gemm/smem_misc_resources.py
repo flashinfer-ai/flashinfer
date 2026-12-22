@@ -49,6 +49,8 @@ from cutlass.utils.dynamic_persistent_tile_scheduler import (
     ClcDynamicPersistentTileScheduler,
 )
 
+from flashinfer.locality_domain_device import locality_domain_id
+
 from .batched_gemm_config import BatchedGemmConfig
 from .config_types import (
     LOCALITY_TILE_PLACEHOLDER,
@@ -522,14 +524,6 @@ class BatchedGemmWorkQueue(WorkQueue):
             self.tile_scheduler._num_tiles_executed += cutlass.Int32(1)
 
 
-@cute.jit
-def _locality_domain_id() -> cutlass.Int32:
-    return cute.arch.inline_ptx(
-        "mov.u32 {$w0}, %locality_domain_id;",
-        write_only_types=[cutlass.Int32],
-    )
-
-
 @dsl_user_op
 def _st_async_u64x2_to_peer(
     dst, mbarrier, cta_rank, lo, hi, *, loc=None, ip=None
@@ -655,14 +649,14 @@ class LocalityBatchedGemmWorkQueue(BatchedGemmWorkQueue):
         # Every thread of a CTA shares one SM, so each thread derives the same
         # home side without a branch; the claiming thread is chosen later.
         source = self.cfg.locality_side_source
-        if source == int(LocalitySideSource.SMID_PARITY):
+        if cutlass.const_expr(source == int(LocalitySideSource.SMID_PARITY)):
             home_side = cute.arch.smid() & cutlass.Int32(1)
-        elif source == int(LocalitySideSource.ZERO):
+        elif cutlass.const_expr(source == int(LocalitySideSource.ZERO)):
             home_side = cutlass.Int32(0)
-        elif source == int(LocalitySideSource.ONE):
+        elif cutlass.const_expr(source == int(LocalitySideSource.ONE)):
             home_side = cutlass.Int32(1)
         else:
-            home_side = _locality_domain_id() & cutlass.Int32(1)
+            home_side = locality_domain_id() & cutlass.Int32(1)
         # Resolve both counter addresses once so a claim's atomic depends only
         # on carried registers, not on a per-claim parameter load.
         counter0 = Int64(self.locality_counter0_tensor.iterator.toint())

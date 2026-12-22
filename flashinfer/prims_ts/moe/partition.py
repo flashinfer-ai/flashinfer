@@ -332,12 +332,12 @@ class MoeLocalizedKernelResources:
     )
 
     def __post_init__(self) -> None:
-        from flashinfer.locality_domain import get_locality_domain_pools
-        from flashinfer.prims_ts.batched_gemm.locality_requirements import (
-            locality_domain_register_unsupported_reason,
+        from flashinfer.locality_domain import (
+            get_locality_domain_pools,
+            locality_domain_id_unsupported_reason,
         )
 
-        reason = locality_domain_register_unsupported_reason(self.device)
+        reason = locality_domain_id_unsupported_reason(self.device)
         if reason is not None:
             raise RuntimeError(reason)
         self.pools = get_locality_domain_pools(self.device)

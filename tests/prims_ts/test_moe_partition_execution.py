@@ -212,11 +212,9 @@ def _single_kernel_partition_setup() -> tuple[
     tuple[Any, ...],
     Callable[[torch.Tensor], int],
 ]:
-    from flashinfer.prims_ts.batched_gemm.locality_requirements import (
-        locality_domain_register_unsupported_reason,
-    )
+    from flashinfer.locality_domain import locality_domain_id_unsupported_reason
 
-    reason = locality_domain_register_unsupported_reason(_DEVICE)
+    reason = locality_domain_id_unsupported_reason(_DEVICE)
     if reason is not None:
         pytest.skip(reason)
     resources = MoeLocalizedKernelResources(_DEVICE)

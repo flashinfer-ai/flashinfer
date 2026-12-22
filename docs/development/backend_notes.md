@@ -457,8 +457,10 @@ skips routing, is rejected with single-kernel resources.
 
 The `DOMAIN` side source reads `%locality_domain_id` and requires CUTLASS DSL
 built with CUDA 13.5 or newer, a CUDA driver reporting
-`cuDriverGetVersion >= 13050`, and a device exposing two locality domains.
-The register reports the SM's physical domain. Domain SM counts can be unequal
+`cuDriverGetVersion >= 13050`, and a device exposing two locality domains;
+`flashinfer.locality_domain.locality_domain_id_unsupported_reason` checks all
+three, and kernels read the register with
+`flashinfer.locality_domain_device.locality_domain_id`. The register reports the SM's physical domain. Domain SM counts can be unequal
 and vary between GPUs of the same SKU. Clusters claim work from their home
 domain first and then steal from the other, so the split affects locality, not
 correctness. Single-kernel tuning keys use the device-wide SM count and the

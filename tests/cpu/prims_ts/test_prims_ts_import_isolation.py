@@ -68,10 +68,8 @@ assert MoeLocalizedKernelResources
 assert "cutlass.experimental.task_scheduling" not in sys.modules
 assert "cutlass.experimental.task_scheduling.resources" not in sys.modules
 
-from flashinfer.prims_ts.batched_gemm.locality_requirements import (
-    locality_domain_register_unsupported_reason,
-)
-assert callable(locality_domain_register_unsupported_reason)
+from flashinfer.locality_domain import locality_domain_id_unsupported_reason
+assert callable(locality_domain_id_unsupported_reason)
 assert "cutlass.experimental.task_scheduling" not in sys.modules
 assert "cutlass.experimental.task_scheduling.resources" not in sys.modules
 """
