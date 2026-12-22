@@ -497,9 +497,12 @@ def test_ragged_fp8_calibration_scales(q_dtype, kv_dtype, causal, k_scale, v_sca
 #
 # Converting FP8 to bf16/fp16 is exact, so the FP8-KV kernel must produce the
 # same output as the 16-bit-KV kernel fed with the dequantized cache. Long
-# queries select CTA_TILE_Q=128, where small-smem GPUs (SM120/121) use the
-# dequantize-on-load path; lengths and page sizes are chosen so that tiles end
-# mid-page and mid-tile.
+# queries select CTA_TILE_Q=64 for head_dim 256 and 128 for head_dim 128. The
+# launcher picks the kernel from shared-memory capacity: on ~100 KB-per-SM GPUs
+# (SM120/121, SM86/89) head_dim 256 takes the dequantize-on-load path, while
+# head_dim 128 and GPUs with more shared memory keep the repack path, so this
+# test only covers the new path on those small-smem GPUs. Lengths and page
+# sizes are chosen so that tiles end mid-page and mid-tile.
 # ---------------------------------------------------------------------------
 
 

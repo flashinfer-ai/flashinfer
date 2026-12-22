@@ -5437,7 +5437,8 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
   // staging buffer can be the only thing keeping a second CTA off the SM: head_dim 256 with FP8
   // KV at CTA_TILE_Q=64 needs 2 x 64 KB with the buffer but 2 x 48 KB without it. A single
   // 4-warp CTA per SM cannot hide the mma.sync / shared-memory latency, so in that case take
-  // the in-loop FP8 conversion path (FORCE_DISABLE_REPACK) and run two CTAs per SM. Parts whose
+  // the in-loop FP8 conversion path (FORCE_DISABLE_REPACK) and run two CTAs per SM; shapes
+  // eligible for dequant-on-load (kDequantCandidate below) take that path instead. Parts whose
   // shared memory already fits two CTAs with the buffer keep the repack path unchanged.
   const bool kTwoCtasFitWithRepack =
       max_smem_per_sm >= 2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKV);
