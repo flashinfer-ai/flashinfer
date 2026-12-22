@@ -1525,8 +1525,10 @@ class NVFP4QuantizePerTokenKernel:
         if cutlass.const_expr(self.sf_layout != SF_LAYOUT_LINEAR):
             sf_col_idx = num_sf_blocks_per_row + lane_in_row
             while sf_col_idx < padded_sf_cols:
-                sf_offset = self._compute_sf_offset(row_idx, sf_col_idx, padded_sf_cols)
-                mScales[sf_offset] = Uint8(0)
+                pad_sf_offset = self._compute_sf_offset(
+                    row_idx, sf_col_idx, padded_sf_cols
+                )
+                mScales[pad_sf_offset] = Uint8(0)
                 sf_col_idx = sf_col_idx + threads
 
 

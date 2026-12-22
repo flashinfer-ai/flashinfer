@@ -3278,3 +3278,77 @@ def test_nvfp4_per_token_sf_rows_per_group_zeroes_all_inactive_rows(
         for r in range(lv, zero_end):
             idxs = _row_sf_indices(g * sf_rows_per_group + r)
             assert (sf_opt_flat[idxs] == 0).all()
+
+
+# Scale-block counts (k / 16 = 65, 97, 450) below the latency CTA's threads per row
+# (96, 128, 512), each padded to a multiple of 4 in the 128x4 layout.
+@pytest.mark.parametrize("k", [1040, 1552, 7200])
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_nvfp4_per_token_routed_rows_masked_last_block(k: int, device: str) -> None:
+    """The routed-rows per-token kernel (128x4 SF, valid_rows, row_limits,
+    sf_zero_alignment=16) must compile and match the CUDA per-token kernel on live
+    rows when every thread's only scale block is masked off or padding."""
+    dev = torch.device(device)
+    if not _is_fp4_supported(dev):
+        pytest.skip("Nvfp4 Requires compute capability >= 10 and CUDA >= 12.8")
+    if not _is_cute_dsl_available():
+        pytest.skip("CuTe-DSL not available")
+
+    from flashinfer.quantization.kernels.nvfp4_quantize import (
+        SF_LAYOUT_128x4,
+        _nvfp4_quantize_per_token_cute_dsl,
+        _per_token_cta_config,
+    )
+
+    rows_per_group = 128
+    expected_rows = 16
+    _, threads_per_row = _per_token_cta_config(k, expected_rows)
+    assert k // 16 < threads_per_row and (k // 16) % 4 != 0
+
+    torch.manual_seed(0)
+    lives = [5, rows_per_group, 0, 40]
+    m = rows_per_group * len(lives)
+    x = torch.randn((m, k), dtype=torch.bfloat16, device=dev) * 3.0
+    gs_inv = 1.0 / (448 * 6)
+    row_limits = torch.tensor(
+        [g * rows_per_group + lv for g, lv in enumerate(lives)],
+        dtype=torch.int32,
+        device=dev,
+    )
+    q, sf, pts = _nvfp4_quantize_per_token_cute_dsl(
+        x,
+        torch.tensor([gs_inv], dtype=torch.float32, device=dev),
+        sf_layout=SF_LAYOUT_128x4,
+        valid_rows=torch.tensor([m], dtype=torch.int32, device=dev),
+        row_limits=row_limits,
+        rows_per_group=rows_per_group,
+        sf_rows_per_group=rows_per_group,
+        expected_rows=expected_rows,
+        sf_zero_alignment=16,
+    )
+    q_ref, sf_ref, pts_ref = nvfp4_quantize(
+        x,
+        torch.tensor(gs_inv, dtype=torch.float32, device=dev),
+        sfLayout=SfLayout.layout_128x4,
+        per_token_activation=True,
+        backend="cuda",
+    )
+
+    # sf_rows_per_group == rows_per_group keeps the 128x4 SF rows of the full matrix.
+    padded_cols = ((k // 16 + 3) // 4) * 4
+    sf_flat, sf_ref_flat = sf.reshape(-1), sf_ref.reshape(-1)
+    for g, lv in enumerate(lives):
+        rows = slice(g * rows_per_group, g * rows_per_group + lv)
+        assert torch.equal(q[rows], q_ref[rows])
+        assert torch.equal(pts[rows], pts_ref[rows])
+        for r in range(rows.start, rows.stop):
+            m_tile, row_in_tile = divmod(r, 128)
+            idxs = [
+                (m_tile * (padded_cols // 4) + c // 4) * 512
+                + (row_in_tile % 32) * 16
+                + (row_in_tile // 32) * 4
+                + c % 4
+                for c in range(padded_cols)
+            ]
+            assert torch.equal(sf_flat[idxs], sf_ref_flat[idxs])
