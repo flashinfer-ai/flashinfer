@@ -44,6 +44,11 @@ from ...common.scales import (
     resolve_scale,
     scale_types,
 )
+from ...common.tuning import (
+    AttentionTuning,
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    resolve_attention_tuning,
+)
 
 from ..vc_attention import (
     VCAttentionConfig,
@@ -135,6 +140,7 @@ class ContextPlanState:
     lse_mode: str = "none"
     use_attention_sinks: bool = False
     sage: Optional[SagePreparedScales] = None
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
 
 
 @dataclass(frozen=True)
@@ -148,6 +154,7 @@ class PagedContextPlanState:
     policy: tuple[tuple[str, object], ...]
     lse_mode: str = "none"
     use_attention_sinks: bool = False
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
 
 
 def prepare_out(
@@ -305,6 +312,7 @@ class BatchPrefillTSWrapper:
         has_q_offset: bool = True,
         enable_pdl: Optional[bool] = None,
         workspace_buffer: Optional[torch.Tensor] = None,
+        tuning: Optional[AttentionTuning] = None,
     ) -> None:
         """Select/cache one execution policy, obtain compiled kernels, and bind resources.
 
@@ -347,6 +355,10 @@ class BatchPrefillTSWrapper:
         kernel with programmatic dependent launch (PDL); each kernel waits
         in-kernel for the preceding grid before it reads its inputs. ``None``
         (default) enables it on devices that support PDL.
+
+        ``tuning`` accepts an optional :class:`AttentionTuning` controlling
+        ``softmax_rescale_threshold_log2`` (default ``0.0`` for exact rescaling;
+        VC-Attention requires ``0.0``).
         """
 
         lse_mode = validate_lse_mode(lse_mode)
@@ -420,6 +432,13 @@ class BatchPrefillTSWrapper:
         validate_quant_output(geometry, out_scale_dtype)
         if vc_config is not None and out_scale_dtype is not None:
             raise NotImplementedError("VC-Attention writes a 16-bit output")
+        softmax_rescale_threshold_log2 = resolve_attention_tuning(
+            tuning, p_dtype=geometry.pv_dtype
+        )
+        if softmax_rescale_threshold_log2 > 0.0 and vc_config is not None:
+            raise ValueError(
+                "VC-Attention requires softmax_rescale_threshold_log2 == 0.0"
+            )
         geometry = replace(geometry, vc=vc_config, out_scale_dtype=out_scale_dtype)
         if softmax_scale is None:
             softmax_scale = geometry.head_dim**-0.5
@@ -526,6 +545,7 @@ class BatchPrefillTSWrapper:
                 use_attention_sinks=use_attention_sinks,
                 scale_types=scale_types(softmax_scale, output_scale),
                 enable_pdl=enable_pdl,
+                softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
             )
         )
         self.plan_state = ContextPlanState(
@@ -542,6 +562,7 @@ class BatchPrefillTSWrapper:
             lse_mode=lse_mode,
             use_attention_sinks=use_attention_sinks,
             sage=sage_state,
+            softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
         )
 
     @flashinfer_experimental_api(trace=prims_ts_context_wrapper_trace_dispatch)
@@ -903,6 +924,7 @@ class BatchPrefillPagedTSWrapper:
         has_q_offset: bool = True,
         paged_v_tail_is_zero: bool = False,
         enable_pdl: Optional[bool] = None,
+        tuning: Optional[AttentionTuning] = None,
     ) -> None:
         """Select/cache one execution policy, obtain compiled kernels, and bind resources.
 
@@ -925,6 +947,9 @@ class BatchPrefillPagedTSWrapper:
         dependent launch (PDL); it waits in-kernel for the preceding grid
         before it reads its inputs. ``None`` (default) enables it on devices
         that support PDL.
+
+        ``tuning`` accepts an optional :class:`AttentionTuning` controlling
+        ``softmax_rescale_threshold_log2`` (default ``0.0`` for exact rescaling).
         """
 
         lse_mode = validate_lse_mode(lse_mode)
@@ -958,6 +983,9 @@ class BatchPrefillPagedTSWrapper:
             paged_v_tail_is_zero=paged_v_tail_is_zero,
         )
         validate_quant_output(geometry, out_scale_dtype)
+        softmax_rescale_threshold_log2 = resolve_attention_tuning(
+            tuning, p_dtype=geometry.pv_dtype
+        )
         geometry = replace(geometry, out_scale_dtype=out_scale_dtype)
         enable_pdl = resolve_enable_pdl(enable_pdl, geometry.device)
         if softmax_scale is None:
@@ -985,6 +1013,7 @@ class BatchPrefillPagedTSWrapper:
                 use_attention_sinks=use_attention_sinks,
                 scale_types=scale_types(softmax_scale, output_scale),
                 enable_pdl=enable_pdl,
+                softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
             )
         )
         policy = tuple(
@@ -1000,6 +1029,7 @@ class BatchPrefillPagedTSWrapper:
             policy=policy,
             lse_mode=lse_mode,
             use_attention_sinks=use_attention_sinks,
+            softmax_rescale_threshold_log2=softmax_rescale_threshold_log2,
         )
 
     @flashinfer_experimental_api(trace=prims_ts_paged_context_wrapper_trace_dispatch)
@@ -1223,6 +1253,7 @@ def batch_prefill(
     attention_sinks: Optional[torch.Tensor] = None,
     lse_mode: Literal["base2"] = "base2",
     enable_pdl: Optional[bool] = None,
+    tuning: Optional[AttentionTuning] = None,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Run one-shot fixed or packed-ragged task-scheduled context attention.
 
@@ -1374,6 +1405,7 @@ def batch_prefill(
         else "none",
         has_q_offset=geometry.has_q_offset,
         enable_pdl=enable_pdl,
+        tuning=tuning,
     )
     return wrapper.run(
         q,
@@ -1417,6 +1449,7 @@ def batch_prefill_with_paged_kv_cache(
     attention_sinks: Optional[torch.Tensor] = None,
     lse_mode: Literal["base2"] = "base2",
     enable_pdl: Optional[bool] = None,
+    tuning: Optional[AttentionTuning] = None,
 ) -> torch.Tensor | tuple[torch.Tensor, ...]:
     """Run one-shot packed-Q context attention over HND or NHD page pools.
 
@@ -1565,6 +1598,7 @@ def batch_prefill_with_paged_kv_cache(
         has_q_offset=geometry.has_q_offset,
         paged_v_tail_is_zero=geometry.paged_v_tail_is_zero,
         enable_pdl=enable_pdl,
+        tuning=tuning,
     )
     return wrapper.run(
         q,

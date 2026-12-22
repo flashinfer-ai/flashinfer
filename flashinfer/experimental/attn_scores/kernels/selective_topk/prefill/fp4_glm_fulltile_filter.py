@@ -57,7 +57,7 @@ def predicated_store32(ptr, value, predicate, *, loc=None, ip=None):
     )
 
 
-from .subset_barrier import subset_barrier
+from .subset_barrier import subset_barrier, tmem_thread_fence
 
 """MXFP4 contiguous MQA stages with block-scaled MMA.
 
@@ -1675,13 +1675,18 @@ class FP4PrefillMQALogitsKernel:
                         )
                         tCtSFB_s2t = thr_copy_s2t_sfb.partition_D(tCtSFB_compact)
                         cute.copy(tiled_copy_s2t_sfb, tCsSFB_s2t, tCtSFB_s2t)
-                        # Make SFB TMEM write visible to umma_warp_1 before its
-                        # MMA reads the same SFB region. fence orders the async
-                        # s2t; barrier crosses the warp boundary.
-                        cute.arch.fence_view_async_tmem_store()
+                        # Order the Q-scale copy before either UMMA warp reads SFB.
+                        # tcgen05.wait::st does not cover tcgen05.cp, so a cross-warp
+                        # handoff needs the tcgen05 thread-sync fence pair.
+                        if cutlass.const_expr(self.num_groups == 2):
+                            tmem_thread_fence(before=True)
+                        else:
+                            cute.arch.fence_view_async_tmem_store()
                         subset_barrier(
                             barrier_id=2, number_of_threads=32 * self.num_groups
                         )
+                        if cutlass.const_expr(self.num_groups == 2):
+                            tmem_thread_fence(before=False)
 
                     # Wait for KV, then TMEM capacity. Padded iterations compute unused results.
                     kv_pipeline_0.consumer_wait(kv_cons_state_umma_0)
@@ -1836,11 +1841,11 @@ class FP4PrefillMQALogitsKernel:
                             q_cons_state_umma_1.advance()
                         q_pipeline.consumer_wait(q_cons_state_umma_1)
                         q_stage_1 = q_cons_state_umma_1.index
-                        # Warp 0 owns the Q-scale copy. Warp 1 waits for cross-warp TMEM visibility
-                        # before reading SFB; the Q pipeline covers only TMA-to-SMEM ordering.
+                        # Pair with warp 0's copy before reading the shared SFB.
                         subset_barrier(
                             barrier_id=2, number_of_threads=32 * self.num_groups
                         )
+                        tmem_thread_fence(before=False)
 
                     # Process KV block for group 1 (kv_idx + 1)
                     # Unconditional UMMA
@@ -4467,6 +4472,8 @@ class FP4PrefillMQALogitsKernel:
                         has_work = next_q_block_idx < num_q_blocks
             if cutlass.const_expr(self.num_heads != 32):
                 tmem.relinquish_alloc_permit()
+            # Retire every math warp before freeing shared TMEM.
+            subset_barrier(barrier_id=1, number_of_threads=self.num_math_threads)
             tmem.free(tmem_ptr)
 
         else:

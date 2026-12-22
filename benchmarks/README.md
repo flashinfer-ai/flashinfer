@@ -90,7 +90,7 @@ Currently supports testing attention, gemm, fused MOE, normalization, quantizati
     - `bgmv_moe` - Multi-LoRA BGMV shrink + expand kernels for MoE experts.
     - `moe_routing` - Standalone MoE routing kernels on the same logits: `trtllm` (`trtllm_gen_routing`, every routing method), `dsv3` (`fused_topk_deepseek`), `alphamoe` (`alphamoe_fused_router`) and `hash` (`hash_topk`, DeepSeek-V4). `--refcheck` compares each backend's expert selection with a torch reference. `deepseek_v3` needs `--n_group` and `--topk_group`.
     - `unified_moe` - Unified MoE API (`MoELayer` runners) comparison on identical inputs across the CUTLASS, cuTile, b12x, SM12x, cuDNN grouped-GEMM, TRT-LLM Gen (`trtllm`), CuTe-DSL (`cute_dsl`), Prims-TS (`prims_ts`), cuDNN Frost (`cudnn_frost`, SM107/SM120), Frost low-latency decode (`frost_low_latency`, 1-8 tokens) and Cake StepFun (`cake_stepfun`) backends. It supports BF16, NVFP4 and MXFP4 W4A4/W4A16, per-tensor FP8 W8A8/W8A16, DeepSeek block FP8 (`deepseek_fp8`), MXFP8 W8A8/W8A16, MXFP4 W4A8 and MxInt4 W4A16 with gated SwiGLU, SwiGLU-Step, GeGLU, GeGLU-Tanh, SiTU and PowLU or non-gated GELU, ReLU, SiLU, ReLU2, and Identity; filters unsupported backends at runtime; and can autotune each backend independently.
-- MOE Communication: no routine yet; standalone scripts cover it. `benchmarks/moe_ep/bench_moe_ep_comm.py` times dispatch + combine of the `flashinfer.moe_ep` communication backends (launched with `torchrun`), `benchmarks/moe_ep/bench_moe_ep.py` times one MoE layer (quantize + dispatch + expert computation + combine) per stage over the same backends, and `benchmarks/moe_ep/bench_moe_ep_fleet.py` times the layer over the Fleet/Handle transports (`nccl_ep`, `nixl_ep`), including the NCCL-EP `ep_bench` reference cases.
+- MOE Communication: no routine yet; standalone scripts cover it. `benchmarks/moe_ep/bench_moe_ep_comm.py` times dispatch + combine of the `flashinfer.moe_ep` communication backends (launched with `torchrun`), `benchmarks/moe_ep/bench_moe_ep_split_layer.py` times one MoE layer of separate kernels (quantize + dispatch + expert computation + combine) per stage over the same backends, `benchmarks/moe_ep/bench_moe_ep_mega_layer.py` times one fused MegaMoE layer (`MoEEpMegaLayer`) of any registered MegaMoE backend, and `benchmarks/moe_ep/bench_moe_ep_fleet.py` times the layer over the Fleet/Handle transports (`nccl_ep`, `nixl_ep`), including the NCCL-EP `ep_bench` reference cases.
 - AllReduce Communication:
     - `allreduce_fusion` - AllReduce fusion benchmark for multi-GPU inference. Requires `mpirun` for multi-GPU execution. Supports TRTLLM and TRTLLM MNNVL backends with multiple fusion patterns (plain allreduce, allreduce + residual + RMSNorm).
 - Norm:
@@ -102,6 +102,7 @@ Currently supports testing attention, gemm, fused MOE, normalization, quantizati
     - `fused_add_rmsnorm_quant` - Fused residual add + RMSNorm with FP8 quantized output.
     - `rmsnorm_fp4quant` - RMSNorm with FP4 quantized output (CuTe-DSL, Blackwell SM10.0+).
     - `add_rmsnorm_fp4quant` - Fused residual add + RMSNorm with FP4 quantized output (CuTe-DSL, Blackwell SM10.0+).
+    - Batch-invariant mode: `--backends batch_invariant` runs `rmsnorm` with `batch_invariant=True` (SM100 / SM103 / SM107). See [Batch-invariant mode](#batch-invariant-mode).
 - Quantization:
     - `mxfp8_quantize` - Quantize tensor to MxFP8 format (Blackwell SM10.0+).
     - `mxfp4_quantize` - Quantize tensor to MxFP4 format (Blackwell SM10.0+).
@@ -303,7 +304,8 @@ The output CSV will contain detailed metrics including:
 | `--backends`             | Space-separated list of backends to test, e.g. fa2, fa2_tc, fa3, auto, cudnn, cudnn-native, cutlass, trtllm, trtllm-gen, trtllm-native, prims-ts, cake, cute-dsl, cute-dsl-prims, cublas, trtllm_low_latency, batch_invariant. (`prims_ts` aliases `prims-ts`; `auto` support is routine-dependent; `batch_invariant` is described below.)|
 
 ### Batch-invariant mode
-`--backends batch_invariant` runs the routine's operator with `batch_invariant=True` (and `backend="auto"`): the
+`--backends batch_invariant` runs the routine's operator with `batch_invariant=True` and uses `backend="auto"`
+where the operator accepts a backend argument. This selects the
 batch-invariant classes of `flashinfer.batch_invariant`, whose output bits for a row depend only on that row's inputs,
 never on the batch size, the row's position in the batch or the kernel configuration (see
 `flashinfer/batch_invariant/README.md`). It can be listed next to a routine's other backends, so one run compares it with them.
@@ -313,10 +315,12 @@ never on the batch size, the row's position in the batch or the kernel configura
   batch (run-to-run too). A mismatch is an error regardless of `--allow_output_mismatch`. For `nvfp4_quantize`, whose
   refcheck compares the backends' codes and scales bit for bit, set `FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH=1` so the
   `cuda` / `cute-dsl` backends take the exact path the class computes.
-- `--autotune` makes the GEMM classes profile their top configurations through FlashInfer's autotuner (reported as
-  `batch_invariant_autotune`); without it the class's dispatcher picks the configuration.
-- `log_softmax`, `log_probs` and `mm_mxfp8_mxfp4` have the batch-invariant class as their only kernel, so
-  `batch_invariant` is their only backend and their default.
+- cuDNN selects the batch-invariant GEMM execution plan, except for `gemm_fp8_nt_groupwise`, whose class keeps FlashInfer's
+  kernel: there `--autotune` profiles the class's top configurations (reported as `batch_invariant_autotune`).
+  `--autotune` also applies to the other GEMM backends that support it.
+- `log_softmax`, `log_probs` and `mm_mxfp8_mxfp4` use `batch_invariant` as their sole benchmark backend and select it by default.
+- `rmsnorm` runs cuDNN's batch-invariant RMSNorm plan; the warm-up builds its graph, so the timed calls are the kernel's.
+  `benchmarks/bench_batch_invariant_rmsnorm.py` measures the host time of an eager call against the regular `rmsnorm`.
 
 ### Attention Flags
 | Flag                     | Description                                                                                                 |
@@ -369,7 +373,7 @@ never on the batch size, the row's position in the batch or the kernel configura
 | `--mat2_dtype`           | Data type for second matrix (for FP8 GEMM, e.g. `fp8_e4m3`)                                                |
 | `--use_128x4_sf_layout`  | Use 128x4 scale/format layout for FP4 GEMM (for `mm_fp4` routine)                                          |
 | `--use_nvfp4`            | Whether to use nvfp4 quantization or mxfp4 quantization, defaults to False.(for `mm_fp4` routine)          |
-| `--autotune`             | Enable autotune for supported operation (`mm_fp4`, `bmm_fp8`, `mm_fp8`, `bmm_mxfp8`, `mm_mxfp8`, `mm_bf16`, `mm_tf32`, `bmm_bf16` routines; the `batch_invariant` backend of those and of `gemm_fp8_nt_groupwise`) |
+| `--autotune`             | Enable autotune for supported operation (`mm_fp4`, `bmm_fp8`, `mm_fp8`, `bmm_mxfp8`, `mm_mxfp8`, `mm_bf16`, `mm_tf32`, `bmm_bf16` routines; the `batch_invariant` backend of `gemm_fp8_nt_groupwise`) |
 | `--bias`                 | Use bias for `mm_bf16` (Enabled for TGV backend), `tinygemm_bf16`, `mm_nvfp4_svdquant`, `fused_linear` (`linear` / `swiglu` epilogues only) |
 | `--scale_granularity_m`  | `gemm_fp8_nt_groupwise`: rows per A scale; `128` benchmarks `gemm_fp8_nt_blockscaled` (CUTLASS only)       |
 | `--expected_m`           | `masked_grouped_gemm`: requested mean valid rows per group (default `m // 2`). The CSV column records this request; the log prints the mean actually drawn |
@@ -482,7 +486,7 @@ mpirun -np 8 python benchmarks/flashinfer_benchmark.py \
 | `--out_dtype`            | Output dtype: `fp8_e4m3`, `fp8_e5m2` (for FP8 quant); `nvfp4`, `mxfp4` (for FP4 quant). Default: `fp8_e4m3`|
 | `--use_global_scale`     | Use global scale factor for NVFP4 format (FP4 routines only)                                               |
 | `--is_sf_swizzled_layout`| Use swizzled scale factor layout for tensor core GEMM (FP4 routines only)                                  |
-| `--backends`             | Backend to test. Defaults to `cute-dsl` for rmsnorm/rmsnorm_quant/fused_add_rmsnorm/fused_add_rmsnorm_quant/gemma_rmsnorm/gemma_fused_add_rmsnorm/rmsnorm_fp4quant/add_rmsnorm_fp4quant (CuTe-DSL kernels) and `cuda` otherwise. Pass `--backends cuda` to force the CUDA JIT fallback (set `FLASHINFER_USE_CUDA_NORM=1` to actually run the CUDA path). |
+| `--backends`             | Backend to test. Defaults to `cute-dsl` for rmsnorm/rmsnorm_quant/fused_add_rmsnorm/fused_add_rmsnorm_quant/gemma_rmsnorm/gemma_fused_add_rmsnorm/rmsnorm_fp4quant/add_rmsnorm_fp4quant (CuTe-DSL kernels) and `cuda` otherwise. Pass `--backends cuda` to force the CUDA JIT fallback (set `FLASHINFER_USE_CUDA_NORM=1` to actually run the CUDA path). `--backends batch_invariant` (rmsnorm only, SM100 / SM103 / SM107) runs `rmsnorm(batch_invariant=True)`, the cuDNN Frontend's batch-invariant class. |
 
 ### Quantization Flags
 | Flag                     | Description                                                                                                 |
@@ -664,7 +668,7 @@ Legend:
 | **cute_dsl_bf16_moe** |  |  |  |  | cute-dsl |  |  |  |
 | **unified_moe** |  | cudnn (BF16) | cudnn (BF16) | cutlass (BF16), cutile (BF16, NVFP4/MXFP4 W4A16), cudnn (BF16, FP8) | cutlass (BF16, MXFP4 W4A16), cutile (BF16, NVFP4/MXFP4 W4A16), cudnn (BF16, FP8) | cutlass, cudnn | cutlass, cudnn | cutlass (BF16, NVFP4 W4A4), cutile (BF16, NVFP4/MXFP4 W4A4/W4A16), b12x (NVFP4 W4A4/W4A16), cudnn |
 | **allreduce_fusion** |  |  |  |  |  | allreduce | allreduce |  |
-| **rmsnorm** | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl |
+| **rmsnorm** | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl, batch_invariant | cute-dsl, batch_invariant | cute-dsl |
 | **fused_add_rmsnorm** | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl |
 | **gemma_rmsnorm** | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl |
 | **gemma_fused_add_rmsnorm** | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl | cute-dsl |
@@ -747,7 +751,7 @@ Backend Legend:
 - cake: Cake FMHA (Blackwell SM100)
 - cuda: FlashInfer CUDA kernels
 - cute-dsl: FlashInfer CuTe-DSL kernels (Hopper SM90; Blackwell SM100+)
-- batch_invariant: FlashInfer's batch-invariant kernels (`batch_invariant=True`: a row's bits depend only on its own
+- batch_invariant: batch-invariant operators, with cuDNN execution plans for GEMM except `gemm_fp8_nt_groupwise`, which keeps FlashInfer's kernel (`batch_invariant=True`: a row's bits depend only on its own
   inputs, never on the batch size, its position or the configuration; Blackwell SM100 / SM103 / SM107; see
   `flashinfer/batch_invariant/README.md` and [Batch-invariant mode](#batch-invariant-mode))
 - cute-dsl-prims: SM120 PRIMS FP8 batch-prefill kernels. Ragged inputs use

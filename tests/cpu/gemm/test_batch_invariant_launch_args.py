@@ -1,6 +1,6 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The batch-invariant GEMM records' runtime launch arguments, without a device: the persistent grid, the swizzle size and
+"""The block-scale fp8 GEMM records' runtime launch arguments, without a device: the persistent grid, the swizzle size and
 the raster order reach the kernel as arguments, so an invalid forced value is a typed error on the host, not a launch
 failure, and a forced grid overrides the device's co-resident count."""
 
@@ -9,7 +9,10 @@ import re
 
 import pytest
 
-from flashinfer.gemm.batch_invariant.blocks.compile import launch_args, object_record
+from flashinfer.gemm.batch_invariant.blocks.compile_fp8bs import (
+    launch_args,
+    object_record,
+)
 from flashinfer.gemm.batch_invariant.generator import Knobs
 
 pytestmark = pytest.mark.cpu_only

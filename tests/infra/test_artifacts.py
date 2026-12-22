@@ -542,7 +542,6 @@ def test_get_checksums_falls_back_to_cached_manifest(monkeypatch, tmp_path):
 
 @responses.activate
 def test_get_subdir_file_list(monkeypatch, tmp_path):
-    _mock_file_index_responses()
     from flashinfer import artifacts
 
     # Set up temporary directory for downloading checksums
@@ -606,25 +605,16 @@ f9a0b1c2d3e4 kernel.fp8_m_grouped_gemm.0457375eb02f.cubin
         responses.GET, deepgemm_checksums_url, body=checksums_deepgemm, status=200
     )
 
-    # Mock DSL_FMHA checksums + directory index for the host cpu_arch.
+    # Mock DSL_FMHA checksums for the host cpu_arch.
     # Pin to x86_64 so the test is deterministic regardless of the runner arch.
     monkeypatch.setattr(artifacts, "_get_host_cpu_arch", lambda: "x86_64")
     checksums_dsl_fmha = "aabbccdd11223344 cute_dsl_fmha_bf16_h128_causal_nonpersistent_varlen_tvmffi.so\n"
-    # Minimal directory index: an empty HTML page with no cubin/header hrefs.
-    # This avoids 404 retry overhead while still exercising the code path.
-    empty_dir_index = '<html><body><pre><a href="../">../</a></pre></body></html>'
     for sm_arch in artifact_paths.DSL_FMHA_ARCHS:
         subdir = safe_urljoin(artifact_paths.DSL_FMHA, f"x86_64/{sm_arch}/")
         responses.add(
             responses.GET,
             safe_urljoin(test_cubin_repository, safe_urljoin(subdir, "checksums.txt")),
             body=checksums_dsl_fmha,
-            status=200,
-        )
-        responses.add(
-            responses.GET,
-            safe_urljoin(test_cubin_repository, subdir),
-            body=empty_dir_index,
             status=200,
         )
 
@@ -679,6 +669,43 @@ f9a0b1c2d3e4 kernel.fp8_m_grouped_gemm.0457375eb02f.cubin
 
     by_path = dict(cubin_files)
     assert len(by_path) == len(cubin_files), "duplicate paths in cubin file list"
+
+    # The list comes from the manifests alone: no HTML directory index is
+    # fetched, and only .cubin/.h entries (plus the manifests) are listed.
+    requested = [call.request.url for call in responses.calls]
+    assert all(url.endswith("checksums.txt") for url in requested), requested
+    assert safe_urljoin(artifact_paths.DEEPGEMM, "kernel_map.json") not in by_path
+    assert not any(path.endswith(".so") for path in by_path)
+    fmha_cubins = {
+        path.rsplit("/", 1)[1]
+        for path in by_path
+        if path.startswith(artifact_paths.TRTLLM_GEN_FMHA) and path.endswith(".cubin")
+    }
+    assert fmha_cubins == expected_fmha_cubin_files
+
+
+@responses.activate
+def test_get_checksums_reuses_pinned_cached_manifest(monkeypatch, tmp_path):
+    """A cached manifest whose sha256 matches its pin is used without a request."""
+    from flashinfer import artifacts
+
+    subdir = "pin-a/"
+    manifest = b"abc123 kernel.cubin\n"
+    cubin_dir = tmp_path / "cubins"
+    cached = cubin_dir / safe_urljoin(subdir, "checksums.txt")
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(manifest)
+    monkeypatch.setattr(artifacts, "FLASHINFER_CUBIN_DIR", cubin_dir)
+    monkeypatch.setattr(artifacts, "FLASHINFER_CUBINS_REPOSITORY", "https://example/")
+    monkeypatch.setitem(
+        artifacts.CheckSumHash.map_checksums,
+        safe_urljoin(subdir, "checksums.txt"),
+        hashlib.sha256(manifest).hexdigest(),
+    )
+
+    checksums = artifacts.get_checksums([subdir])
+    assert checksums == {safe_urljoin(subdir, "kernel.cubin"): "abc123"}
+    assert len(responses.calls) == 0
 
 
 def test_get_checksums_keys_by_full_path(monkeypatch, tmp_path):

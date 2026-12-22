@@ -356,10 +356,12 @@ echo "========================================"
 echo "Running verification tests"
 echo "========================================"
 
-# Test with show-config
-echo "[STEP 1/2] Running 'python -m flashinfer show-config'..."
-run_with_aot_memory_monitor "flashinfer_show_config" python -m flashinfer show-config || {
-    echo "ERROR: Failed to run 'python -m flashinfer show-config'"
+# Test with show-config. Offline: no cubin wheel is installed here, and step 2
+# checks every provider's modules, so listing the cubin repository adds nothing
+# but its timeouts.
+echo "[STEP 1/2] Running 'python -m flashinfer show-config --offline'..."
+run_with_aot_memory_monitor "flashinfer_show_config" python -m flashinfer show-config --offline || {
+    echo "ERROR: Failed to run 'python -m flashinfer show-config --offline'"
     exit 1
 }
 echo "✓ show-config completed successfully"

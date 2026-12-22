@@ -20,11 +20,16 @@ import torch
 
 from .api_logging import flashinfer_experimental_api
 
-# Thin experimental entry point of the SM120 serving form; validation of the
-# backend contract, launch binding and JIT registration live in
-# flashinfer.experimental.sm120_dsa_indexer (backend="sm120").
+# Thin experimental entry points; validation of each backend's contract,
+# launch binding and JIT registration live in
+# flashinfer.experimental.sm120_dsa_indexer (backend="sm120") and
+# flashinfer.experimental.sm90_dsa_indexer (backend="sm90").
 
-_FEATURE = "DSA indexer top-k selection (sm120: FP8 / MXFP4 32/64x128 on SM120)"
+_FEATURE = (
+    "DSA indexer top-k selection (sm120: FP8 / MXFP4 32/64x128 on SM120; "
+    "sm90: BF16 4x128 on SM90)"
+)
+_LOGITS_FEATURE = "DSA indexer logits (sm90: BF16 4x128 on SM90)"
 
 _CAKE_REMOVED = (
     "the Cake DSA indexer training form was removed from FlashInfer; "
@@ -36,7 +41,7 @@ _CAKE_REMOVED = (
 def dsa_indexer_det_topk(
     q: torch.Tensor,
     k: torch.Tensor,
-    w: torch.Tensor,
+    w: Optional[torch.Tensor],
     cu_seqlens_q: Optional[torch.Tensor],
     cu_seqlens_k: Optional[torch.Tensor],
     *,
@@ -61,8 +66,9 @@ def dsa_indexer_det_topk(
     candidate_out: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     r"""Fused DSA indexer scoring and exact top-k selection (DeepSeek Sparse
-    Attention indexer), the experimental FP8 / MXFP4 serving form on SM120:
-    ``backend="sm120"``, the only backend.
+    Attention indexer): the experimental FP8 / MXFP4 serving form on SM120
+    (``backend="sm120"``) and the BF16 four-head form without head weights on
+    SM90 (``backend="sm90"``, Qwen3.8's QSA indexer).
 
     The Cake training form was removed from FlashInfer;
     ``backend="cake"`` raises a ``ValueError``.
@@ -81,9 +87,9 @@ def dsa_indexer_det_topk(
         FP8 (e4m3) ``[Tkv, 128]`` packed indexer keys; packed MXFP4
         ``[Tkv, 64]`` with ``q_scale``; the paged form: the paged indexer cache
         (see ``block_table``).
-    w : torch.Tensor
+    w : Optional[torch.Tensor]
         FP32 ``[T, H]`` head weights carrying the query scale and every
-        softmax / head scale.
+        softmax / head scale; ``None`` with ``backend="sm90"`` (no weights).
     cu_seqlens_q, cu_seqlens_k : torch.Tensor
         int32 ``[S + 1]`` independent query and key segment boundaries on the
         device (``cu_seqlens_q[-1] == T``, ``cu_seqlens_k[-1] == Tkv``).  They
@@ -109,7 +115,11 @@ def dsa_indexer_det_topk(
         without it.  It must bound every segment's keys, and lets a call of
         short segments skip the long-row launches.
     workspace_buffer : Optional[torch.Tensor]
-        Accepted for signature parity; not used.
+        ``backend="sm90"``: the fp32 score workspace of the ragged form (any
+        dtype, read as bytes; default: 512 MB allocated per call).  Rows are
+        scored and selected in equal chunks of a multiple of 64 rows whose
+        scores fit it.  ``backend="sm120"``: accepted for signature parity;
+        not used.
     indices, scores : Optional[torch.Tensor]
         Caller-owned ``[T, top_k]`` int32 / float32 outputs; allocated when
         omitted.
@@ -130,6 +140,16 @@ def dsa_indexer_det_topk(
         ``top_k <= 4096``; ``max_seqlen_q`` and ``workspace_buffer`` are not
         used.  A selected ``-0.0`` score is returned as ``+0.0``.  Only
         SM12x GPUs are supported.
+        ``"sm90"``: BF16 ``q [T, 4, 128]`` and ``k [Tkv, 128]`` (or ``[Tkv, 1,
+        128]``), ``w``, ``k_scale`` and ``q_scale`` ``None``;
+        ``s[t, j] = sum_h relu(q[t, h] . k[j])`` in fp32, unscaled
+        (bit-identical to SGLang's TileLang QSA scorers at unit scale);
+        ``top_k == 512``.  The paged form takes ``q [B, next_n, 4, 128]``
+        (a head slice of a wider tensor is read in place), ``next_n <= 4``, and
+        a BF16 cache of 16-key pages ``k [pages, 16, 128]`` (or ``[pages, 16,
+        1, 128]``), and returns its rows in ascending id order with aligned
+        scores like the ragged form.  ``enable_pdl`` and the candidate
+        arguments are not supported.  Only SM90 GPUs are supported.
     k_scale : Optional[torch.Tensor]
         Per-key dequantization scale: FP32 ``[Tkv]`` for FP8 keys
         (contiguous), int32 ``[Tkv]`` block scales for MXFP4 keys.
@@ -211,15 +231,21 @@ def dsa_indexer_det_topk(
     """
     if backend == "cake":
         raise ValueError(_CAKE_REMOVED)
-    if backend != "sm120":
+    if backend not in ("sm120", "sm90"):
         raise ValueError(
-            f"DSA indexer top-k supports backend='sm120' only, got {backend!r}"
+            f"DSA indexer top-k supports backend='sm120' or 'sm90', got {backend!r}"
         )
     paged = block_table is not None or context_lens is not None
     if softmax_scale is not None:
         raise ValueError(
-            "backend='sm120' takes all scales folded into w; pass softmax_scale=None"
+            f"backend={backend!r} takes all scales folded into w; pass softmax_scale=None"
         )
+    if backend == "sm90":
+        _check_sm90_args(
+            w, k_scale, q_scale, enable_pdl, candidate_blocks, candidate_out
+        )
+    elif w is None:
+        raise ValueError("backend='sm120' requires w")
     if paged:
         if block_table is None or context_lens is None:
             raise ValueError("the paged form needs both block_table and context_lens")
@@ -231,6 +257,21 @@ def dsa_indexer_det_topk(
         if q_causal_offsets is not None or ratio != 1 or max_seqlen_k is not None:
             raise ValueError(
                 "q_causal_offsets, ratio and max_seqlen_k apply to the ragged form only"
+            )
+        if backend == "sm90":
+            from .experimental.sm90_dsa_indexer import (
+                dsa_indexer_det_topk_paged as sm90_paged,
+            )
+
+            return sm90_paged(
+                q,
+                k,
+                context_lens,
+                block_table,
+                top_k=top_k,
+                indices=indices,
+                scores=scores,
+                return_scores=return_scores,
             )
         from .experimental.sm120_dsa_indexer import dsa_indexer_det_topk_paged
 
@@ -252,10 +293,29 @@ def dsa_indexer_det_topk(
             candidate_block_size=candidate_block_size,
             candidate_out=candidate_out,
         )
-    if k_scale is None:
-        raise ValueError("backend='sm120' requires k_scale")
     if cu_seqlens_q is None or cu_seqlens_k is None:
         raise ValueError("the ragged form needs cu_seqlens_q and cu_seqlens_k")
+    if backend == "sm90":
+        from .experimental.sm90_dsa_indexer import (
+            dsa_indexer_det_topk as sm90_ragged,
+        )
+
+        return sm90_ragged(
+            q,
+            k,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            top_k=top_k,
+            q_causal_offsets=q_causal_offsets,
+            ratio=ratio,
+            max_seqlen_k=max_seqlen_k,
+            workspace_buffer=workspace_buffer,
+            indices=indices,
+            scores=scores,
+            return_scores=return_scores,
+        )
+    if k_scale is None:
+        raise ValueError("backend='sm120' requires k_scale")
     from .experimental.sm120_dsa_indexer import (
         dsa_indexer_det_topk as sm120_dsa_indexer_topk,
     )
@@ -279,4 +339,138 @@ def dsa_indexer_det_topk(
         candidate_block_size=candidate_block_size,
         candidate_out=candidate_out,
         candidate_blocks=candidate_blocks,
+    )
+
+
+def _check_sm90_args(w, k_scale, q_scale, enable_pdl, candidate_blocks, candidate_out):
+    if w is not None or k_scale is not None or q_scale is not None:
+        raise ValueError(
+            "backend='sm90' scores BF16 q and k without head weights or scales: "
+            "pass w=None, k_scale=None and q_scale=None"
+        )
+    if enable_pdl or candidate_blocks is not None or candidate_out is not None:
+        raise ValueError(
+            "backend='sm90' does not support enable_pdl or candidate blocks"
+        )
+
+
+@flashinfer_experimental_api(feature=_LOGITS_FEATURE)
+def dsa_indexer_logits(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    w: Optional[torch.Tensor],
+    row_starts: Optional[torch.Tensor],
+    row_ends: Optional[torch.Tensor],
+    *,
+    max_row_keys: Optional[int] = None,
+    min_scored_len: int = 0,
+    out: Optional[torch.Tensor] = None,
+    backend: str,
+    block_table: Optional[torch.Tensor] = None,
+    context_lens: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    r"""DSA indexer scores (logits) without the selection: the scoring half of
+    :func:`dsa_indexer_det_topk`, for callers that select with
+    :func:`flashinfer.top_k_ragged_transform` (non-deterministic, faster).
+
+    Ragged form (prefill)::
+
+        logits, col_starts = dsa_indexer_logits(
+            q, k, None, row_starts, row_ends, max_row_keys=W, backend="sm90")
+        lengths = row_ends - row_starts
+        ids = top_k_ragged_transform(
+            logits, offsets, lengths, 512, row_starts=col_starts)
+
+    Paged form (decode)::
+
+        logits, _ = dsa_indexer_logits(
+            q, k_cache, None, None, None, block_table=bt, context_lens=lens,
+            backend="sm90")
+        ids = top_k_ragged_transform(logits, offsets, lens.flatten(), 512)
+
+    Parameters
+    ----------
+    q : torch.Tensor
+        BF16 ``[T, 4, 128]``; the paged form: ``[B, next_n, 4, 128]``,
+        ``next_n <= 4`` (a head slice of a wider tensor is read in place).
+    k : torch.Tensor
+        BF16 ``[Tkv, 128]`` (or ``[Tkv, 1, 128]``) packed keys; the paged form:
+        a cache of 16-key pages ``[pages, 16, 128]`` (or ``[pages, 16, 1, 128]``).
+    w : Optional[torch.Tensor]
+        Head weights; must be ``None`` (``backend="sm90"`` has none).
+    row_starts, row_ends : Optional[torch.Tensor]
+        int32 ``[T]`` on the device: row ``r`` scores keys ``[row_starts[r],
+        row_ends[r])`` of ``k`` (any windows, e.g. a request's causal prefix).
+        ``None`` in the paged form.
+    max_row_keys : Optional[int]
+        Host bound on every ragged window's length; sizes the output (see
+        :func:`flashinfer.experimental.sm90_dsa_indexer.logits_width`).
+    min_scored_len : int
+        Ragged rows with at most this many keys are not scored (their logits
+        stay unwritten): pass the top-k's ``k`` when the top-k selects every
+        key of such rows without reading them, as
+        :func:`flashinfer.top_k_ragged_transform` does on SM90 for ``k == 512``.
+    out : Optional[torch.Tensor]
+        Caller-owned fp32 output: ragged ``[T, >= logits_width(max_row_keys)]``
+        with a unit column stride, a row pitch that is a multiple of 4 and a
+        16-byte aligned base; paged ``[B * next_n, >= block_table.shape[1] *
+        16]`` with a unit column stride.  Allocated when omitted.
+    backend : str
+        Required; ``"sm90"``: ``s[t, j] = sum_h relu(q[t, h] . k[j])`` in fp32,
+        unscaled, bit-identical to SGLang's TileLang QSA scorers at unit
+        scale.  Only SM90 GPUs are supported.
+    block_table, context_lens : Optional[torch.Tensor]
+        The paged form: int32 ``[B, max_blocks]`` and int32 ``[B, next_n]``;
+        row ``j`` of request ``b`` scores the request's keys ``[0,
+        context_lens[b, j])`` (every length at most ``block_table.shape[1] *
+        16``, not checked on the device).
+
+    Returns
+    -------
+    logits : torch.Tensor
+        fp32.  Ragged: ``[T, width]``, row ``r``'s score of key ``row_starts[r]
+        + j`` at column ``col_starts[r] + j``.  Paged: ``[B * next_n,
+        block_table.shape[1] * 16]``, the score of key ``j`` at column ``j``.
+        Columns outside a row's keys are unspecified.
+    col_starts : Optional[torch.Tensor]
+        Ragged: int32 ``[T]``, each row's first column (``row_starts % 64``),
+        the ``row_starts`` argument of :func:`flashinfer.top_k_ragged_transform`.
+        Paged: ``None`` (rows start at column 0).
+
+    No call synchronizes with the host, so calls can be captured into a CUDA
+    graph; the launches depend only on shapes and on ``max_row_keys`` /
+    ``block_table.shape[1]``.
+    """
+    if backend != "sm90":
+        raise ValueError(
+            f"DSA indexer logits support backend='sm90' only, got {backend!r}"
+        )
+    if w is not None:
+        raise ValueError("backend='sm90' has no head weights: pass w=None")
+    if block_table is not None or context_lens is not None:
+        if block_table is None or context_lens is None:
+            raise ValueError("the paged form needs both block_table and context_lens")
+        if row_starts is not None or row_ends is not None or max_row_keys is not None:
+            raise ValueError(
+                "the paged form takes row_starts=None, row_ends=None and max_row_keys=None"
+            )
+        if min_scored_len:
+            raise ValueError("min_scored_len applies to the ragged form only")
+        from .experimental.sm90_dsa_indexer import dsa_indexer_logits_paged
+
+        return dsa_indexer_logits_paged(q, k, context_lens, block_table, out=out), None
+    if row_starts is None or row_ends is None or max_row_keys is None:
+        raise ValueError("the ragged form needs row_starts, row_ends and max_row_keys")
+    from .experimental.sm90_dsa_indexer import (
+        dsa_indexer_logits as sm90_dsa_indexer_logits,
+    )
+
+    return sm90_dsa_indexer_logits(
+        q,
+        k,
+        row_starts,
+        row_ends,
+        max_row_keys=max_row_keys,
+        min_scored_len=min_scored_len,
+        out=out,
     )

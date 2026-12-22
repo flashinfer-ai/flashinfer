@@ -17,11 +17,14 @@
 
 #include <cstdint>
 
+#include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/assert.h"
 #include "tensorrt_llm/common/envUtils.h"
 #include "tensorrt_llm/common/quantization.h"
 
-namespace tensorrt_llm::kernels {
+TRTLLM_NAMESPACE_BEGIN
+
+namespace kernels {
 
 // The enum lives in tensorrt_llm::common; pulled in here the same way
 // kernels/quantization.h pulls in flashinfer::QuantizationSFLayout.
@@ -105,4 +108,6 @@ inline NVFP4RecipeSpec resolveNVFP4Recipe(int64_t code) {
   return spec;
 }
 
-}  // namespace tensorrt_llm::kernels
+}  // namespace kernels
+
+TRTLLM_NAMESPACE_END

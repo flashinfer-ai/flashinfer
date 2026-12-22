@@ -6,7 +6,7 @@ from __future__ import annotations
 # ``MegaMoEDiagnostics.pipeline_timing`` / ``fc_tile_timeline``
 # (pre_unification/comm/megamoe_config.py); this module holds only the schema.
 
-# The fused kernel launches one resident CTA per SM.
+# The fused kernel currently launches one resident CTA per SM (152 on GB300).
 # Keep explicit headroom and fail compilation if a future launch exceeds it.
 PIPELINE_TIMING_MAX_CTAS = 512
 PIPELINE_TIMING_MAX_WARPS = 16

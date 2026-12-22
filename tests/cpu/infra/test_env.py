@@ -7,12 +7,12 @@ with lightweight stubs to keep tests runnable without a GPU.
     python -m pytest tests/cpu/infra/test_env.py -v --noconftest
 """
 
-import pytest
-
 import importlib.util
 import pathlib
 import sys
 import types
+
+import pytest
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 
