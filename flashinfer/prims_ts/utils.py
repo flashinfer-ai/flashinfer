@@ -60,7 +60,7 @@ def get_prims_ts_compile_options() -> str:
     return os.environ.get("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 2")
 
 
-def prims_ts_compile_dump_requested() -> bool:
+def prims_ts_compile_dump_requested(options: str | None = None) -> bool:
     """Whether the standard CuTe DSL compiler would dump artifacts on a build."""
     from cutlass.cutlass_dsl import CuTeDSL
 
@@ -68,7 +68,7 @@ def prims_ts_compile_dump_requested() -> bool:
     if environment.keep_ir or environment.keep_ir_clean:
         return True
     return _compiler_options_request_dump(
-        get_prims_ts_compile_options(),
+        get_prims_ts_compile_options() if options is None else options,
         environment.compiler_opt,
         (environment.keep_ptx, environment.keep_cubin, environment.keep_sass),
     )

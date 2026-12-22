@@ -25,16 +25,17 @@ code depends on.
 
 from __future__ import annotations
 
-import functools
 import json
-import os
 from dataclasses import asdict, dataclass, is_dataclass
 from typing import Any
 
 from flashinfer.jit.cute_dsl_core import _get_compile_arch
 from flashinfer.prims_ts.batched_gemm.compile_cache import build_and_load_gemm
-from flashinfer.prims_ts.cutlass_dsl import clc_exit_cluster_barrier_required
-from flashinfer.prims_ts.utils import get_prims_ts_compile_options
+from flashinfer.prims_ts.batched_gemm.compile_settings import (
+    GemmCompileSettings,
+    gemm_compile_settings,
+    gemm_compile_settings_scope,
+)
 
 _DISK_MODULE_NAME = "prims_ts_moe_gemm"
 
@@ -59,11 +60,6 @@ def stable_config_hash(cfg: Any, **constexpr_args: Any) -> str:
     )
 
 
-@functools.cache
-def get_compile_options() -> str:
-    return get_prims_ts_compile_options()
-
-
 @dataclass
 class _CompiledGemm:
     kernel: Any
@@ -72,7 +68,7 @@ class _CompiledGemm:
 
 
 _COMPILED_GEMM_CACHE: dict[
-    tuple[str, str, str, bool, bool, str | None, bool, int, str], _CompiledGemm
+    tuple[str, str, GemmCompileSettings, bool, int, str], _CompiledGemm
 ] = {}
 
 
@@ -138,23 +134,18 @@ def get_compiled_gemm(cfg_hash: str, fc1_or_fc2: str, io: dict, stream: Any) -> 
 
     import torch
 
-    from flashinfer.prims_ts.batched_gemm.batched_gemm_kernel import (
-        _exhaustive_deadlock_race_check_enabled,
-    )
     from flashinfer.prims_ts.batched_gemm.batched_gemm_run import (
         _reencode_tma_on_launch,
     )
 
     device_index, compile_arch = _compile_target_key(io)
     reencode_tma = _reencode_tma_on_launch(io["cfg"])
+    settings = gemm_compile_settings()
     key = (
         cfg_hash,
         fc1_or_fc2,
-        get_compile_options(),
+        settings,
         reencode_tma,
-        clc_exit_cluster_barrier_required(),
-        os.environ.get("FLASHINFER_PRIMS_TS_DEBUG_CHECKS"),
-        _exhaustive_deadlock_race_check_enabled(),
         device_index,
         compile_arch,
     )
@@ -177,8 +168,9 @@ def get_compiled_gemm(cfg_hash: str, fc1_or_fc2: str, io: dict, stream: Any) -> 
                 reencode_tma=reencode_tma,
             )
         return compiled.kernel
-    compiled = _compile_or_load(
-        cfg_hash, fc1_or_fc2, io, stream, device_index, reencode_tma=reencode_tma
-    )
+    with gemm_compile_settings_scope(settings):
+        compiled = _compile_or_load(
+            cfg_hash, fc1_or_fc2, io, stream, device_index, reencode_tma=reencode_tma
+        )
     _COMPILED_GEMM_CACHE[key] = compiled
     return compiled.kernel

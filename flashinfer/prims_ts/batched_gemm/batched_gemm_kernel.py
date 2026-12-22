@@ -20,14 +20,12 @@ Entry points:
   - gemm()                            — host-side launcher (creates TMA descs, compiles, launches)
 """
 
-import os
 import threading
 from copy import copy
 from dataclasses import replace
 from typing import Any
 
 from ..cutlass_dsl import (
-    clc_exit_cluster_barrier_required,
     require_cutlass_dsl_experimental,
     task_scheduling_scope,
 )
@@ -148,6 +146,11 @@ from .batched_gemm_tasks import (
 )
 from .mixed_cga_ts import CgaTask
 from .pdl_resources import PdlLaunchBarrier, PdlWaitBarrier
+from .compile_settings import (
+    gemm_clc_exit_barrier_required,
+    gemm_debug_checks_enabled,
+    gemm_exhaustive_checks_enabled,
+)
 from cutlass.experimental import primitives as prims
 
 from .mixed_cga_ts import DenseTmaPipelineGroup, LdgstsPipelineGroup
@@ -155,25 +158,6 @@ from .routed_smem import make_smem_allocator
 
 TMA_DIM_MAX = 1 << 31
 TMA_XLARGE_N = 1 << 35
-
-
-def _exhaustive_deadlock_race_check_enabled() -> bool:
-    value = os.environ.get(
-        "FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS",
-        os.environ.get("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0"),
-    ).lower()
-    return value not in {"0", "false", "no", "off"}
-
-
-def _env_flag_enabled(name: str, default: bool = False) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    return value.lower() in {"1", "true", "yes", "on"}
-
-
-def _task_manager_verify_enabled() -> bool:
-    return _env_flag_enabled("FLASHINFER_PRIMS_TS_DEBUG_CHECKS")
 
 
 def _pdl_wait_completed_before_tasks(cfg: BatchedGemmConfig) -> bool:
@@ -223,7 +207,7 @@ def _uses_clc_exit_cluster_barrier(cfg: BatchedGemmConfig) -> bool:
     return bool(
         cfg.tile_scheduler == int(TileScheduler.PERSISTENT)
         and cluster_x * cluster_y * cluster_z > 1
-        and clc_exit_cluster_barrier_required()
+        and gemm_clc_exit_barrier_required()
     )
 
 
@@ -2239,7 +2223,7 @@ def _build_batched_gemm_task_manager(
         smem_capacity_bytes=cfg.smem_capacity_bytes,
         tmem_capacity_columns=cfg.tmem_capacity_columns,
         assume_pdl_wait_completed=_pdl_wait_completed_before_tasks(cfg),
-        exhaustive_deadlock_race_check=_exhaustive_deadlock_race_check_enabled(),
+        exhaustive_deadlock_race_check=gemm_exhaustive_checks_enabled(),
         verbose=verbose,
     )
 
@@ -3771,7 +3755,7 @@ def _batched_gemm_kernel_bf16_body_impl(
     _verify_rank_gated_register_donation(task_list)
     task_manager_cls = (
         _BatchedGemmTaskManager
-        if _task_manager_verify_enabled()
+        if gemm_debug_checks_enabled()
         else _ProductionTaskManager
     )
     task_manager = task_manager_cls(
@@ -3781,10 +3765,10 @@ def _batched_gemm_kernel_bf16_body_impl(
         tmem_allocator=tmem_allocator,
         smem_capacity_bytes=cfg.smem_capacity_bytes,
         tmem_capacity_columns=cfg.tmem_capacity_columns,
-        verbose=cutlass.const_expr(_task_manager_verify_enabled()),
+        verbose=cutlass.const_expr(gemm_debug_checks_enabled()),
         assume_pdl_wait_completed=pdl_wait_completed_before_tasks,
         exhaustive_deadlock_race_check=cutlass.const_expr(
-            _exhaustive_deadlock_race_check_enabled()
+            gemm_exhaustive_checks_enabled()
         ),
     )
 

@@ -20,7 +20,6 @@ import enum
 import functools
 import hashlib
 import json
-import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -30,8 +29,12 @@ from flashinfer.jit.cute_dsl_core import (
     _compile_in_process,
     cute_dsl_cache_disabled,
 )
-from flashinfer.prims_ts.cutlass_dsl import clc_exit_cluster_barrier_required
-from flashinfer.prims_ts.utils import get_prims_ts_compile_options
+
+from .compile_settings import (
+    GemmCompileSettings,
+    gemm_compile_settings,
+    gemm_compile_settings_scope,
+)
 
 
 @functools.cache
@@ -78,7 +81,9 @@ def _arg_type_key(value: Any) -> Any:
     return type(value).__qualname__
 
 
-def _disk_kernel_name(cfg_key: str, prefix: str, io: dict) -> str:
+def _disk_kernel_name(
+    cfg_key: str, prefix: str, io: dict, settings: GemmCompileSettings
+) -> str:
     """Name of a GEMM in the persistent module: everything its code depends on
     besides the shared cache's module-level sources, compiler and environment.
 
@@ -87,7 +92,6 @@ def _disk_kernel_name(cfg_key: str, prefix: str, io: dict) -> str:
     """
     import torch
 
-    from .batched_gemm_kernel import _exhaustive_deadlock_race_check_enabled
     from .batched_gemm_run import (
         _gemm_runtime_args,
         _tma_descriptor_storage,
@@ -99,12 +103,10 @@ def _disk_kernel_name(cfg_key: str, prefix: str, io: dict) -> str:
         {
             "cfg": cfg_key,
             "args": [_arg_type_key(arg) for arg in launch_args],
-            "options": get_prims_ts_compile_options(),
-            # Read verbatim: the kernel and the compile entry point parse it
-            # differently (line info, task-manager verification).
-            "debug_checks": os.environ.get("FLASHINFER_PRIMS_TS_DEBUG_CHECKS"),
-            "exhaustive_checks": _exhaustive_deadlock_race_check_enabled(),
-            "clc_exit_barrier": clc_exit_cluster_barrier_required(),
+            "options": settings.options,
+            "debug_checks": settings.debug_checks,
+            "exhaustive_checks": settings.exhaustive_checks,
+            "clc_exit_barrier": settings.clc_exit_barrier,
         },
         sort_keys=True,
     )
@@ -138,17 +140,25 @@ def build_and_load_gemm(
     io: dict,
     compile_fn: Callable[[], Any],
     *,
+    settings: GemmCompileSettings | None = None,
     require_persistent: bool = False,
     allow_in_process_on_reload_error: bool = False,
 ) -> Any:
     """Persist only the kernel code. The caller prepares descriptors for each IO."""
+    if settings is None:
+        settings = gemm_compile_settings()
+
+    def compile_with_settings():
+        with gemm_compile_settings_scope(settings):
+            return compile_fn()
+
     if not cute_dsl_cache_disabled():
         source_sha256 = _kernel_source_sha256()
         if source_sha256 is not None:
             spec = JitSpecCuteDsl(
                 module_name,
-                _disk_kernel_name(cfg_key, prefix, io),
-                compile_fn,
+                _disk_kernel_name(cfg_key, prefix, io, settings),
+                compile_with_settings,
                 source_sha256,
                 enable_tvm_ffi=False,
                 require_persistent=require_persistent,
@@ -157,4 +167,4 @@ def build_and_load_gemm(
             return spec.build_and_load()
     if require_persistent:
         raise RuntimeError("Persistent GEMM caching is unavailable")
-    return _compile_in_process(compile_fn)
+    return _compile_in_process(compile_with_settings)
