@@ -1421,3 +1421,106 @@ def top_k_page_table_transform_trace_dispatch(save_dir=None, name=None, **kwargs
 top_k_page_table_transform_trace_dispatch.templates = (  # type: ignore[attr-defined]
     top_k_page_table_transform_trace,
 )
+
+
+# ── Softcap sampling with row statistics (diffusion-LM sampler tail) ──────────
+
+
+@torch.no_grad()
+def _softcap_sampling_from_logits_reference(
+    logits, temperature, seed, softcap, **_unused
+):
+    """FP32 evaluation of ``softcap_sampling_from_logits``, 32 rows at a time.
+
+    ``x = tanh(logits / softcap) * softcap``; row ``r`` uses
+    ``t = temperature[r // (R // temperature.numel())]`` and ``inv = 1 / max(t, 1e-10)``.
+    ``argmax``, ``entropy`` and ``probs`` follow the contract. ``sample`` is a Gumbel-max draw
+    from ``softmax(x * inv)`` (``argmax`` at ``t == 0``) with torch's generator, so it agrees
+    with the kernel in distribution only; the kernel's Philox stream is checked bit for bit in
+    ``tests/utils/test_sampling_softcap.py``.
+    """
+    del seed
+    R = logits.shape[0]
+    temps = temperature.to(torch.float32).repeat_interleave(R // temperature.numel())
+    argmax = torch.empty(R, dtype=torch.int64, device=logits.device)
+    sample = torch.empty_like(argmax)
+    entropy = torch.empty(R, dtype=torch.float32, device=logits.device)
+    probs = torch.empty(logits.shape, dtype=torch.bfloat16, device=logits.device)
+    for r0 in range(0, R, 32):
+        r1 = min(R, r0 + 32)
+        t = temps[r0:r1, None]
+        x = torch.tanh(logits[r0:r1].float() / softcap) * softcap
+        argmax[r0:r1] = x.argmax(dim=-1)
+        scaled = x * (1.0 / t.clamp_min(1e-10))
+        logp = torch.log_softmax(scaled, dim=-1)
+        p = logp.exp()
+        entropy[r0:r1] = -(p * logp).sum(dim=-1)
+        probs[r0:r1] = p.to(torch.bfloat16)
+        u = torch.rand_like(scaled).clamp_min(1e-20)
+        sample[r0:r1] = torch.where(
+            t > 0, scaled - torch.log(-torch.log(u)), scaled
+        ).argmax(dim=-1)
+    return argmax, sample, entropy, probs
+
+
+def _softcap_sampling_from_logits_init(
+    *,
+    batch_size: int,
+    num_temperatures: int = 1,
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """Build inputs for ``flashinfer.softcap_sampling_from_logits``.
+
+    Gemma-vocabulary BF16 logits (``V = 262144``, the one vocabulary the kernels serve), one
+    temperature per group of ``batch_size // num_temperatures`` rows, softcap 30, an int seed.
+    """
+    torch.manual_seed(seed)
+    return {
+        "logits": (make_logits(batch_size, 262144, device=device) * 3.0).to(
+            torch.bfloat16
+        ),
+        "temperature": 0.4
+        + 0.4 * torch.rand(num_temperatures, dtype=torch.float32, device=device),
+        "seed": 1234,
+        "softcap": 30.0,
+    }
+
+
+softcap_sampling_from_logits_trace = TraceTemplate(
+    op_type="sampling",
+    name_prefix="softcap_sampling_from_logits",
+    description=(
+        "Fused final-logit softcap x = tanh(logits / softcap) * softcap, then per row the "
+        "argmax of x, a Gumbel-max sample from softmax(x / t) (Philox4x32-10 stream, see the "
+        "API docs), and the entropy and BF16 probabilities of softmax(x / t)."
+    ),
+    axes={
+        "batch_size": Var(description="Rows (requests x canvas positions)."),
+        "vocab_size": Const(abbrev="v"),
+        "num_temperatures": Var(
+            description="Temperature groups; each covers batch_size / num_temperatures rows."
+        ),
+    },
+    inputs={
+        "logits": Tensor(["batch_size", "vocab_size"]),
+        "temperature": Tensor(["num_temperatures"]),
+        "seed": Scalar(
+            "int64",
+            description=(
+                "Philox key: an int in [0, 2**32), or an int64 device tensor whose element 0 "
+                "is read on the device."
+            ),
+        ),
+        "softcap": Scalar("float32"),
+    },
+    outputs={
+        "argmax": Tensor(["batch_size"], dtype="int64"),
+        "sample": Tensor(["batch_size"], dtype="int64"),
+        "entropy": Tensor(["batch_size"], dtype="float32"),
+        "probs": Tensor(["batch_size", "vocab_size"], dtype="bfloat16"),
+    },
+    tags=["status:verified", "fused"],
+    reference=_softcap_sampling_from_logits_reference,
+    init=_softcap_sampling_from_logits_init,
+)

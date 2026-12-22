@@ -1,0 +1,847 @@
+[
+  {
+    "files": [
+      {
+        "filename": "version.txt",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1 +1 @@\n-0.7.7\n+0.7.8\n"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only"
+  },
+  {
+    "files": [
+      {
+        "filename": "version.txt",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1 +1 @@\n-0.7.7\n+launch()\n"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "version.txt",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1 +1 @@\n-0.7.7\n+0.7.8\n",
+        "previous_filename": "kernel.cu"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "csrc/experimental/test.cu",
+        "status": "added"
+      }
+    ],
+    "state": "success",
+    "classification": "experimental_only"
+  },
+  {
+    "files": [
+      {
+        "filename": "flashinfer/rope.py",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "version.txt",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1 +1 @@\n-0.7.7\n+0.7.8\n"
+      },
+      {
+        "filename": "csrc/test.cu",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "gpu_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "version.txt",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1 +1 @@\n-0.7.7\n+0.7.8\n"
+      },
+      {
+        "filename": "flashinfer/rope.py",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "version.txt",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": null
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "version.txt",
+        "status": "modified",
+        "additions": 1,
+        "deletions": 1,
+        "patch": "@@ -1 +1 @@\n-0.7.7\n+0.7.8\n"
+      },
+      {
+        "filename": "csrc/experimental/test.cu",
+        "status": "added"
+      }
+    ],
+    "state": "success",
+    "classification": "experimental_only"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/pr_checks/check_bot_run_request.py",
+        "status": "modified"
+      },
+      {
+        "filename": "scripts/infra/tests/test_check_bot_run_request.py",
+        "status": "modified"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/pr_checks/check_bot_run_request.py",
+        "status": "modified"
+      },
+      {
+        "filename": "flashinfer/rope.py",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/tests/test_check_bot_run_request.py",
+        "status": "modified"
+      },
+      {
+        "filename": "csrc/rope.cu",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "gpu_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/pr_checks/helper.py",
+        "previous_filename": "flashinfer/rope.py",
+        "status": "renamed"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/pr_checks_gpu/helper.py",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/test_sharding/runner.py",
+        "status": "modified"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only"
+  },
+  {
+    "files": [],
+    "state": "success",
+    "classification": "cpu_only"
+  },
+  {
+    "files": [],
+    "expected_count": 1,
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/pr_checks/helper.py",
+        "status": "modified"
+      }
+    ],
+    "expected_count": 2,
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/pr_checks/helper.py",
+        "status": "modified"
+      },
+      {
+        "filename": "flashinfer/rope.py",
+        "status": "modified"
+      }
+    ],
+    "sources": [
+      [
+        "flashinfer/rope.py",
+        [
+          "def f():\n    \"\"\"Old.\"\"\"\n    return 1\n",
+          "def f():\n    \"\"\"New.\"\"\"\n    return 1\n"
+        ]
+      ]
+    ],
+    "state": "success",
+    "classification": "cpu_only"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/test_sharding/runner.py",
+        "status": "modified"
+      },
+      {
+        "filename": "tests/infra/test_sharding/test_runner_cli.py",
+        "status": "modified"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/test_sharding/resource_monitor.py",
+        "status": "modified"
+      },
+      {
+        "filename": "tests/infra/test_sharding/test_resource_monitor.py",
+        "status": "modified"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only"
+  },
+  {
+    "files": [
+      {
+        "filename": "ci/scripts/controller/git_utils.py",
+        "status": "modified"
+      },
+      {
+        "filename": "ci/tests/test_compile_cache.py",
+        "status": "modified"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/guardword_hooks.py",
+        "status": "modified"
+      },
+      {
+        "filename": "scripts/infra/tests/test_guardword_hooks.py",
+        "status": "modified"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/check_pr_api_diff.py",
+        "status": "modified"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/update_whl_index.py",
+        "status": "modified"
+      },
+      {
+        "filename": "tests/infra/test_whl_index.py",
+        "status": "modified"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only"
+  },
+  {
+    "files": [
+      {
+        "filename": "ci/validate_cuda_versions.py",
+        "status": "modified"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/task_test_multi_gpu_comm_kernels.sh",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/setup_test_env.sh",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/build_in_container.sh",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/install_cudnn_frontend_preview.py",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "ci/docker-tags.yml",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "ci/cuda-versions.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "ci/setup_python.env",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "docker/Dockerfile.ci",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "docker/test_ci_image.py",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "tests/infra/test_helpers/cuda_matmul.py",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "tests/infra/test_import_no_cuda_init.py",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "ci/tests/actual_kernel.cu",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/test_sharding/kernels/test.cuh",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "tests/infra/test_sharding_gpu/helper.py",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/test_sharding/runner.py",
+        "status": "modified"
+      },
+      {
+        "filename": "flashinfer/rope.py",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/test_sharding/runner.py",
+        "status": "modified"
+      },
+      {
+        "filename": "csrc/rope.cu",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "gpu_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/test_sharding/helper.py",
+        "previous_filename": "flashinfer/rope.py",
+        "status": "renamed"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": "scripts/infra/test_sharding/runner.py",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "expected_count": 2
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      },
+      {
+        "filename": "scripts/infra/guardword_hooks.py",
+        "status": "modified"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {}}",
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\", \"FLASHINFER_SCAN_REPO_URL\": \"${localEnv:FLASHINFER_SCAN_REPO_URL}\"}, \"remoteEnv\": {}}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}}",
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {\"FLASHINFER_SCAN_REPO_URL\": \"${localEnv:FLASHINFER_SCAN_REPO_URL}\"}}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "success",
+    "classification": "cpu_only",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\", \"FLASHINFER_SCAN_REPO_URL\": \"${localEnv:FLASHINFER_SCAN_REPO_URL}\"}, \"remoteEnv\": {}}",
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {}}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {}}",
+          "{\"image\": \"registry/image:new\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\", \"FLASHINFER_SCAN_REPO_URL\": \"${localEnv:FLASHINFER_SCAN_REPO_URL}\"}, \"remoteEnv\": {}}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {}}",
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\", \"FLASHINFER_SCAN_REPO_URL\": \"${localEnv:FLASHINFER_SCAN_REPO_URL}\"}, \"remoteEnv\": {}, \"runArgs\": [\"--gpus\", \"all\"]}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {}}",
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"1\", \"FLASHINFER_SCAN_REPO_URL\": \"${localEnv:FLASHINFER_SCAN_REPO_URL}\"}, \"remoteEnv\": {}}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {}}",
+          "{\"image\":\"hidden\", \"image\":\"registry/image:old\", \"containerEnv\":{\"CUDA_VISIBLE_DEVICES\":\"0\"}, \"remoteEnv\":{}}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {}}",
+          "{\"image\":NaN}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {}}",
+          "{// comment\n\"image\":\"registry/image:old\"}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {}}",
+          "{\"containerEnv\": [\"FLASHINFER_SCAN_REPO_URL\"]}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required"
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/other/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {}}",
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\", \"FLASHINFER_SCAN_REPO_URL\": \"${localEnv:FLASHINFER_SCAN_REPO_URL}\"}, \"remoteEnv\": {}}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      },
+      {
+        "filename": "flashinfer/rope.py",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {}}",
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\", \"FLASHINFER_SCAN_REPO_URL\": \"${localEnv:FLASHINFER_SCAN_REPO_URL}\"}, \"remoteEnv\": {}}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "previous_filename": "flashinfer/runtime.json",
+        "status": "renamed"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\"}, \"remoteEnv\": {}}",
+          "{\"image\": \"registry/image:old\", \"containerEnv\": {\"CUDA_VISIBLE_DEVICES\": \"0\", \"FLASHINFER_SCAN_REPO_URL\": \"${localEnv:FLASHINFER_SCAN_REPO_URL}\"}, \"remoteEnv\": {}}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"image\": NaN, \"remoteEnv\": {}}",
+          "{\"image\": NaN, \"remoteEnv\": {\"FLASHINFER_SCAN_REPO_URL\": \"${localEnv:FLASHINFER_SCAN_REPO_URL}\"}}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"privileged\": true, \"remoteEnv\": {}}",
+          "{\"privileged\": 1, \"remoteEnv\": {}}"
+        ]
+      ]
+    ]
+  },
+  {
+    "files": [
+      {
+        "filename": ".devcontainer/cu134/devcontainer.json",
+        "status": "modified"
+      }
+    ],
+    "state": "failure",
+    "classification": "bot_required",
+    "sources": [
+      [
+        ".devcontainer/cu134/devcontainer.json",
+        [
+          "{\"hostRequirements\": {\"cpus\": 1}, \"remoteEnv\": {}}",
+          "{\"hostRequirements\": {\"cpus\": 1.0}, \"remoteEnv\": {}}"
+        ]
+      ]
+    ]
+  }
+]

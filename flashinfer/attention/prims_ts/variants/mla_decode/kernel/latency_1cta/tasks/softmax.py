@@ -19,6 +19,7 @@ from cutlass.experimental.task_scheduling.schedule_builder import domain_loop, s
 from cutlass.experimental.task_scheduling.task import Task
 from ......device.stage import WorkStage
 from ...device.schedule import runtime_work_tile_skip_if, work_tile_schedule_loop
+from ......device.task import runtime_domain_end
 from .common import MlaDecodeTask
 
 
@@ -249,7 +250,7 @@ def create_throughput_latency_softmax_task_impl(
                     local_sum_arr,
                     s_arr,
                 ) = work_tile_state
-            with domain_loop(0, domain, 1) as d:
+            with domain_loop(0, runtime_domain_end(domain), 1) as d:
                 tmem_s.wait()
                 (
                     old_max_arr,

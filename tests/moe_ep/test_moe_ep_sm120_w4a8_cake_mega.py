@@ -18,7 +18,7 @@ Launch on 4 or 8 sm_120 GPUs of one host (NCCL 2.30.7 with the Device API), or o
 16 ranks over two hosts (``torchrun --nnodes 2``):
 
     torchrun --nproc_per_node=4 -m pytest tests/moe_ep/test_moe_ep_sm120_w4a8_cake_mega.py \
-        -m "gpu_4 and arch_sm120" -v
+        -m "gpu_resources and arch_sm120" -v
 
 ``CAKE_SM120_MEGAMOE_CASES`` selects ``shape:variant[:l<L>]`` cases (default
 :data:`DEFAULT_CASES`; shapes in :data:`SHAPES`) and ``CAKE_SM120_MEGAMOE_TABLE`` the
@@ -659,7 +659,7 @@ def _protocol_clean(layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_transport_table_is_rank_uniform(ep_layer) -> None:
     import torch.distributed as dist
 
@@ -673,7 +673,7 @@ def test_transport_table_is_rank_uniform(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_small_rows_use_m64_and_match_oracle(ep_layer) -> None:
     rank, world_size, layer, oracle, shape = ep_layer
     tensors = make_inputs(512, seed=100 + rank, shape=shape)
@@ -685,7 +685,7 @@ def test_small_rows_use_m64_and_match_oracle(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_large_rows_use_m128_and_match_oracle(ep_layer) -> None:
     rank, world_size, layer, oracle, shape = ep_layer
     tensors = make_inputs(2048, seed=150 + rank, shape=shape)
@@ -697,7 +697,7 @@ def test_large_rows_use_m128_and_match_oracle(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_heterogeneous_rows_including_empty_rank(ep_layer) -> None:
     """Per-rank row counts may differ in one call; a rank may hold no token at all."""
 
@@ -716,7 +716,7 @@ def test_heterogeneous_rows_including_empty_rank(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_schedule_switching_is_bitwise_stable(ep_layer) -> None:
     """M64 and M128 calls share the session state; alternating them changes nothing."""
 
@@ -735,7 +735,7 @@ def test_schedule_switching_is_bitwise_stable(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_fully_masked_rank_returns_routed_zeros(ep_layer) -> None:
     """A rank whose routes are all masked (-1) gets only the shared expert (or zeros)."""
 
@@ -753,7 +753,7 @@ def test_fully_masked_rank_returns_routed_zeros(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_all_ranks_empty_call_is_skipped(ep_layer) -> None:
     rank, world_size, layer, _, shape = ep_layer
     out = layer(make_inputs(0, seed=600 + rank, shape=shape))
@@ -768,7 +768,7 @@ def test_all_ranks_empty_call_is_skipped(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_swiglu_limit_is_compiled_in(ep_layer) -> None:
     """The kernel applies its build's clamp and not another one.
 
@@ -797,7 +797,7 @@ def test_swiglu_limit_is_compiled_in(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_device_epoch_advances_once_per_launch(ep_layer) -> None:
     """The kernel owns its epoch: +1 per launched call (both schedules), +0 per skipped call."""
 
@@ -817,7 +817,7 @@ def test_device_epoch_advances_once_per_launch(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_repeated_epochs_are_bitwise_identical(ep_layer) -> None:
     rank, world_size, layer, _, shape = ep_layer
     tensors = make_inputs(1024, seed=400 + rank, shape=shape)
@@ -830,7 +830,7 @@ def test_repeated_epochs_are_bitwise_identical(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_first_call_on_a_non_default_stream(ep_layer) -> None:
     """A layer first called on a non-blocking stream (serving frameworks run the forward on one) is correct.
 
@@ -878,7 +878,7 @@ def _bucketed(layer, tensors, bound: int) -> torch.Tensor:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_bucket_skips_the_routing_exchange_bitwise(ep_layer) -> None:
     """With ``compile_tokens_per_rank`` the call has no host synchronization (no routing
     all-gather, grid from the bound) and returns the same bits as the exchanged call, for
@@ -915,7 +915,7 @@ def test_bucket_skips_the_routing_exchange_bitwise(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_bucket_with_routing_onto_one_rank(ep_layer) -> None:
     """Every route of every rank lands on rank 0's experts (and the next ones when a rank
     owns fewer than top-k): the bound-sized grid leaves most workers without a tile on the
@@ -939,7 +939,7 @@ def test_bucket_with_routing_onto_one_rank(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_bucket_all_empty_and_invalid(ep_layer) -> None:
     from flashinfer.moe_ep import MoEEpConfigError
 
@@ -961,7 +961,7 @@ def test_bucket_all_empty_and_invalid(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_cuda_graph_buckets_replay_in_mixed_order(ep_layer) -> None:
     """The serving pattern: one graph per token bucket, captured on one workspace after the
     layer ran eagerly, all kept alive and replayed in a mixed order (the same sequence on
@@ -1017,7 +1017,7 @@ def test_cuda_graph_buckets_replay_in_mixed_order(ep_layer) -> None:
 
 
 @pytest.mark.arch_sm120
-@pytest.mark.gpu_4
+@pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4)
 def test_cuda_graph_capture_needs_bucket(ep_layer) -> None:
     from flashinfer.moe_ep import MoEEpConfigError
 

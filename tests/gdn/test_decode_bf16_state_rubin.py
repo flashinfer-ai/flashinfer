@@ -474,6 +474,7 @@ def test_rubin_ugpu_cuda_graph():
     assert torch.equal(_as_4d(st), st_ref)
 
 
+@pytest.mark.gpu_resources(count=2)
 @pytest.mark.parametrize("eager_per_die", [False, True])
 def test_rubin_ugpu_on_non_current_device(eager_per_die, monkeypatch):
     """A uGPU decode on cuda:1 while cuda:0 is current: per-die streams and events of cuda:1,

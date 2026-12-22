@@ -277,3 +277,36 @@ def test_int4_offline_tuner_dispatch(monkeypatch):
     assert args.max_tokens == [128, 512]
     assert tune.main([*argv, "--live-tokens", "64"]) == 2
     run.assert_called_once()
+
+
+def test_int4_fc2_activation_scale_block():
+    tuner = importlib.import_module(_SHIM + ".int4_tuner")
+    frontend = importlib.import_module(_SHIM + ".hopper_int4")
+    mxfp4 = importlib.import_module(_SHIM + ".hopper_mxfp4")
+    # 1x128 only keeps M=256 cooperative schedules, under their own cache identity.
+    h64 = tuner.hopper_int4_candidates(2048, **_SHAPE)
+    h128 = tuner.hopper_int4_candidates(2048, **_SHAPE, fc2_act_scale_k=128)
+    assert h128 and set(map(json.dumps, h128)) <= set(map(json.dumps, h64))
+    assert all(c["mma_tiler_mnk"][0] == 256 and not c["pingpong"] for c in h128)
+    assert tuner.hopper_int4_cache_provenance_sha256(
+        max_tokens=2048, **_SHAPE
+    ) == tuner.int4_candidate_sha256(h64)
+    assert tuner.hopper_int4_cache_provenance_sha256(
+        max_tokens=2048, **_SHAPE, fc2_act_scale_k=128
+    ) != tuner.int4_candidate_sha256(h128)
+    # Same per-shape default as MXFP4 / NVFP4; an M128 tile cannot form 1x128.
+    assert mxfp4.default_fp4_fc2_act_scale_k(384, 6) == 128
+    common = dict(
+        rank=0,
+        world_size=2,
+        num_tokens_per_rank=64,
+        num_topk=4,
+        num_total_experts=8,
+        hidden=384,
+        intermediate=384,
+    )
+    frontend.MegaMoEHopperInt4Config(**common, fc2_act_scale_k=128)
+    with pytest.raises(ValueError, match="fc2_act_scale_k=128"):
+        frontend.MegaMoEHopperInt4Config(
+            **common, fc2_act_scale_k=128, mma_tiler_mnk=(128, 32, 128)
+        )

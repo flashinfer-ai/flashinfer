@@ -248,7 +248,7 @@ def _profile_worker_arguments(args, num_tokens):
             (
                 "--megamoe-knobs",
                 args.megamoe_knobs
-                if args.megamoe_knobs == "auto"
+                if args.megamoe_knobs in ("cache", "auto")
                 else json.dumps(args.megamoe_knobs, sort_keys=True),
             )
         )
@@ -1989,17 +1989,17 @@ def _run_distributed_benchmark(args, token_counts):
 
 
 def _parse_megamoe_knobs(value):
-    if value == "auto":
+    if value in ("cache", "auto"):
         return value
     try:
         knobs = json.loads(value)
     except json.JSONDecodeError as error:
         raise argparse.ArgumentTypeError(
-            "--megamoe-knobs must be a JSON object or 'auto'"
+            "--megamoe-knobs must be a JSON object, 'cache', or 'auto'"
         ) from error
     if not isinstance(knobs, dict):
         raise argparse.ArgumentTypeError(
-            "--megamoe-knobs must be a JSON object or 'auto'"
+            "--megamoe-knobs must be a JSON object, 'cache', or 'auto'"
         )
     # Native AUTO uses tuples; JSON arrays must recover that representation
     # before CuTe consumes shapes or uses tactics as compilation-cache keys.
@@ -2061,7 +2061,9 @@ def main():
         default=None,
         help=(
             "JSON object of kernel knobs for the selected MegaMoE variants, or "
+            "cache to load offline results, or "
             "auto to tune each backend's native candidates during warmup. "
+            "Omitting this uses built-in defaults without cache lookup. "
             "Recorded in benchmark output."
         ),
     )

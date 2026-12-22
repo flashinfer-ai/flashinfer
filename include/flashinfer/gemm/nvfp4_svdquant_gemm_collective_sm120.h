@@ -2085,7 +2085,7 @@ class GemmUniversalLoRaSm120 {
     }
     implementable &= CollectiveMainloop::can_implement(args.problem_shape, args.mainloop);
     implementable &= CollectiveEpilogue::can_implement(args.problem_shape, args.epilogue);
-    implementable &= TileScheduler::can_implement(args.scheduler);
+    implementable &= TileScheduler::can_implement(args.scheduler, args.hw_info);
     // Separate-reduction Stream-K units obtain their accumulator purely from workspace and
     // never run the mainloop load path, so they would not receive a LoRA stage. This kernel
     // keeps separate reduction off structurally: to_underlying_arguments passes

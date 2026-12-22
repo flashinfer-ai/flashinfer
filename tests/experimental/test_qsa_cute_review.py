@@ -141,7 +141,7 @@ def test_benchmark_records_paired_execution_order(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(bench, "version", lambda name: "13.0.0")
     data = {key: torch.ones(1) for key in ("q", "k", "v")}
-    expected = tuple(torch.ones(1) for _ in range(3))
+    expected = (torch.ones(1), torch.ones(1))
     fixture = SimpleNamespace(
         _inputs=lambda **kwargs: data,
         _indices=lambda data: torch.zeros(1, dtype=torch.int32),

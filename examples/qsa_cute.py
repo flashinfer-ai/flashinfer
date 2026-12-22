@@ -11,7 +11,7 @@ v = torch.randn_like(k)
 lo = torch.zeros(t, device="cuda", dtype=torch.int32)
 hi = torch.arange(t, device="cuda", dtype=torch.int32)
 first = torch.arange(0, t, 4, device="cuda", dtype=torch.int32)
-out, out_fp32, lse = flashinfer.qsa_forward(
+out, lse = flashinfer.qsa_forward(
     q,
     k,
     v,
@@ -24,4 +24,4 @@ out, out_fp32, lse = flashinfer.qsa_forward(
     first + 3,
     backend="qsa_cute",
 )
-print(out.shape, out_fp32.shape, lse.shape)
+print(out.shape, lse.shape)

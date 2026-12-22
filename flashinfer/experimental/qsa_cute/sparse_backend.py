@@ -76,7 +76,8 @@ def bitmap(
     from .qsa_kernel import run
 
     with torch.cuda.device(q.device):
-        return run(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, scale, False)
+        out, _, lse = run(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, scale, False)
+    return out, lse
 
 
 def indexed(q, k, v, indices, scale):
@@ -90,4 +91,5 @@ def indexed(q, k, v, indices, scale):
     from .qsa_kernel import run
 
     with torch.cuda.device(q.device):
-        return run(q, k, v, indices, dummy, dummy, dummy, dummy, scale, True)
+        out, _, lse = run(q, k, v, indices, dummy, dummy, dummy, dummy, scale, True)
+    return out, lse

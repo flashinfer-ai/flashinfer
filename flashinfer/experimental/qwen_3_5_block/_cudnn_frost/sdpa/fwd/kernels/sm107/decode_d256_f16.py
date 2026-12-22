@@ -514,6 +514,11 @@ def _tmaldg_warp_group(
             bars.mb_kv_full[kv_state.idx].arrive(n_bytes=KV_TX_BYTES, pred=nvvm.elect_sync())
             _load_kv(sKV[kv_state.idx], tma_v, block_table_v_tensor, batch_idx, kv_head_idx, n_pages_b, kv_tile, bars.mb_kv_full[kv_state.idx].smem_ptr)
             kv_state = advance(kv_state, STAGES)
+        # [vendor.py P8] Producer tail: the MMA warp frees each slot with an async tcgen05.commit on kv_empty, and the
+        # last STAGES of those are waited by nobody above; wait for them so none lands after the CTA has exited.
+        for _s in cutlass.range_constexpr(STAGES):
+            bars.mb_kv_empty[kv_state.idx].wait(kv_state.phase, spin=SPIN_RING_WAITS)
+            kv_state = advance(kv_state, STAGES)
 
 
 @cute.jit

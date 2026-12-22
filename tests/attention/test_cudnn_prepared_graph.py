@@ -129,13 +129,41 @@ def test_prepared_history_alternating_shapes_and_retained_capture(paged, return_
             index, wrapper._cudnn_prepared
         )
 
+    eager_wrapper = wrapper
     captured_case = cases[1]
-    # Explicitly retain the metadata passed to the captured call. Eager wrappers
-    # do not promise to update a previous capture's metadata on later plan().
-    captured_metadata = wrapper._cudnn_plan
+    # Keep the replay metadata separate from the eager wrapper's changing batch.
+    batch = captured_case[0].size(0) // 4
+    indptr = torch.empty(batch + 1, dtype=torch.int32, device="cuda")
+    if paged:
+        graph_buffers = dict(
+            paged_kv_indptr_buf=torch.empty_like(indptr),
+            paged_kv_indices_buf=indptr.new_empty(batch),
+            paged_kv_last_page_len_buf=indptr.new_empty(batch),
+        )
+    else:
+        graph_buffers = dict(kv_indptr_buf=torch.empty_like(indptr))
+    captured_workspace = torch.empty_like(workspace)
+    graph_wrapper = cls(
+        captured_workspace,
+        "NHD",
+        backend="cudnn",
+        use_cuda_graph=True,
+        qo_indptr_buf=indptr,
+        **graph_buffers,
+    )
+    wrapper = graph_wrapper
+    plan(captured_case, scale)
+    run(captured_case)
+    captured_prepared = wrapper._cudnn_prepared
+    assert captured_prepared in wrapper._cudnn_prepared_cache
     capture = torch.cuda.CUDAGraph()
     with torch.cuda.graph(capture):
         run(captured_case)
+    # Drop the graph wrapper's preparation while leaving its captured buffers
+    # live. Exercise cache churn on the eager wrapper with its own metadata.
+    graph_wrapper.reset_workspace_buffer(workspace, graph_wrapper._int_workspace_buffer)
+    assert captured_prepared not in graph_wrapper._cudnn_prepared_cache
+    wrapper = eager_wrapper
     for multiplier in [2, 3, 4, 5]:
         plan(cases[0], scale * multiplier)
         run(cases[0])
@@ -144,7 +172,6 @@ def test_prepared_history_alternating_shapes_and_retained_capture(paged, return_
         prepared not in wrapper._cudnn_prepared_cache for prepared in seen.values()
     )
     assert len(wrapper._cudnn_prepared_cache) == 4
-    assert captured_metadata is not wrapper._cudnn_plan
     captured_case[0].mul_(0.5)
     captured_case[2].neg_()
     captured_case[3].fill_(torch.nan)
@@ -579,7 +606,8 @@ def test_paged_explicit_lengths_cudnn924_retained_capture(dtype, backend, return
     ):
         pytest.skip("requires B200, cuDNN 9.24+, FE 1.32+ and its DSL runtime")
     torch.manual_seed(171)
-    batch, capacity, max_kv, hq, hk, dim, page = 2, 128, 4096, 32, 8, 128, 16
+    # A group of eight keeps auto eligible for short queries in both plans.
+    batch, capacity, max_kv, hq, hk, dim, page = 2, 128, 4096, 32, 4, 128, 16
     pages = max_kv // page
     # T3HD Q storage must not be confused with the contiguous output stride.
     q_storage = torch.randn(batch * capacity, 3, hq, dim, device="cuda", dtype=dtype)

@@ -604,6 +604,14 @@ def moe_output_memset_inplace(output: torch.Tensor) -> None:
         output: Output tensor to zero. Shape: ``[num_tokens, hidden_size]``.
                 Supported dtypes: ``torch.float16``, ``torch.bfloat16``.
     """
+    _moe_output_memset_on_stream(output, None)
+
+
+def _moe_output_memset_on_stream(
+    output: torch.Tensor, stream_ptr: Optional[int]
+) -> None:
+    # The caller may still be on the main stream. Enqueue all GPU work
+    # on the supplied stream without relying on PyTorch's current stream.
     if output.dtype not in (torch.float16, torch.bfloat16):
         raise ValueError(
             "moe_output_memset_inplace only supports torch.float16 and "
@@ -628,7 +636,9 @@ def moe_output_memset_inplace(output: torch.Tensor) -> None:
     func_name = f"flashinfer_moe_output_memset_inplace_{dtype_suffix}"
     func = module[func_name]
 
-    func(output.data_ptr(), num_tokens, hidden_size, _get_cuda_stream_ptr())
+    if stream_ptr is None:
+        stream_ptr = _get_cuda_stream_ptr()
+    func(output.data_ptr(), num_tokens, hidden_size, stream_ptr)
 
 
 # ============================ moe_sort ============================
@@ -727,6 +737,9 @@ def moe_sort(
     out_permuted_idx_to_expanded_idx: Optional[torch.Tensor] = None,
     out_total_num_padded_tokens: Optional[torch.Tensor] = None,
     out_num_non_exiting_tiles: Optional[torch.Tensor] = None,
+    padding: int | None = None,
+    *,
+    _main_stream: Optional[torch.cuda.Stream] = None,
 ) -> Tuple[
     torch.Tensor,  # tile_idx_to_expert_idx
     torch.Tensor,  # tile_idx_to_mn_limit
@@ -776,6 +789,9 @@ def moe_sort(
         out_permuted_idx_to_expanded_idx: Pre-allocated buffer for permuted_idx_to_expanded_idx.
         out_total_num_padded_tokens: Pre-allocated buffer for total_num_padded_tokens.
         out_num_non_exiting_tiles: Pre-allocated buffer for num_non_exiting_tiles.
+        padding: Optional int32 value for unused rows within active tiles of
+            permuted_idx_to_expanded_idx. None leaves those rows untouched.
+            Entries beyond total_num_padded_tokens are always left untouched.
 
     Returns:
         tuple: A tuple of 6 elements:
@@ -787,7 +803,9 @@ def moe_sort(
                 Mapping from expanded index to permuted index.
                 -1 indicates a masked/non-local expert.
             - permuted_idx_to_expanded_idx: [max_num_permuted_tokens], int32
-                Mapping from permuted index to expanded index.
+                Mapping from permuted index to expanded index. Unused rows within
+                active tiles are filled with padding when provided; otherwise they
+                are untouched. Entries beyond total_num_padded_tokens are untouched.
             - total_num_padded_tokens: [1], int32 (device tensor)
                 Total number of padded tokens. Returned as tensor for CUDA graph compatibility.
             - num_non_exiting_tiles: [1], int32 (device tensor)
@@ -914,7 +932,9 @@ def moe_sort(
     func = module["flashinfer_moe_sort"]
 
     # Get PyTorch's current stream for CUDA graph compatibility
-    cuda_stream_ptr = _get_cuda_stream_ptr()
+    cuda_stream_ptr = (
+        _get_cuda_stream_ptr() if _main_stream is None else _main_stream.cuda_stream
+    )
 
     func(
         # Inputs
@@ -938,6 +958,7 @@ def moe_sort(
         expert_counts_ptr,
         # CUDA stream for CUDA graph compatibility
         cuda_stream_ptr,
+        padding,
     )
 
     # Return total_num_padded_tokens as tensor for CUDA graph compatibility

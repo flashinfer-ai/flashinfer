@@ -20,7 +20,7 @@ ROOT = Path(__file__).absolute().parents[1]
 SOURCE = ROOT / "tests/attention/test_qsa.py"
 
 
-REFERENCE_COMMIT = "c15d50bcb39317db9d71ad658131693b67b24183"
+REFERENCE_COMMIT = "9681b0d9b83e3d4d7eb5e3c0f67c036022a26f0c"
 
 
 def accelerator_mode(props):
@@ -123,9 +123,7 @@ def cases():
 
 def errors(actual, expected):
     result = []
-    for field, observed, target in zip(
-        ("out", "out_fp32", "lse"), actual, expected, strict=True
-    ):
+    for field, observed, target in zip(("out", "lse"), actual, expected, strict=True):
         assert observed.shape == target.shape and observed.dtype == target.dtype
         torch.testing.assert_close(observed, target, atol=0.02, rtol=0.02)
         finite = torch.isfinite(target)
@@ -205,7 +203,7 @@ def main():
         "cupti": version("cupti-python"),
         "gpu": props.name,
         "uuid": str(props.uuid),
-        "protocol": "Complete bitmap/indexed API, including selection processing and BF16/FP32 outputs plus natural-log LSE; CUPTI full GPU span, CUDA graphs, cold L2, median of 7 paired samples with alternating order per round; compilation/input generation/reference excluded",
+        "protocol": "Complete bitmap/indexed API, including selection processing, BF16 output and FP32 natural-log LSE; CUPTI full GPU span, CUDA graphs, cold L2, median of 7 paired samples with alternating order per round; compilation/input generation/reference excluded",
         "cases": [],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
