@@ -239,7 +239,7 @@ def run_lse(
     lse: torch.Tensor,
     lengths: Optional[torch.Tensor] = None,
 ) -> None:
-    """``mtp0`` (sm103 only) with the base-2 LSE of every (row, head) written to ``lse``
+    """``mtp0`` (sm103 and sm107) with the base-2 LSE of every (row, head) written to ``lse``
     (float32 ``[rows, 32]``; ``-inf`` for a row without keys, whose output is zero), the
     quantity decode context parallelism combines ranks with. ``lengths`` (int32 ``[rows]``,
     optional) is each row's count of valid keys (they come first in ``positions``).
@@ -273,7 +273,7 @@ def run_prefill_lse(
     out: torch.Tensor,
     lse: torch.Tensor,
 ) -> bool:
-    """sm103 ``prefill`` with the base-2 LSE of every (row, head) written to ``lse``
+    """sm103 and sm107 ``prefill`` with the base-2 LSE of every (row, head) written to ``lse``
     (float32 ``[rows, 32]``; ``-inf`` for a row without keys, whose output is zero).
     Returns ``False`` without running when the block table is wider than the workspace's
     key capacity (the caller runs another route)."""

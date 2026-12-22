@@ -179,7 +179,7 @@ def core_attention_nvfp4(
         block_table.shape[0] != 1 or lse is None or _cake.module(target) is None
     ):
         raise ValueError(
-            "shared_block_table needs a one-row block_table, lse, and the Cake mtp0 kernel (sm103, 32 heads, top_k 2048)"
+            "shared_block_table needs a one-row block_table, lse, and the Cake mtp0 kernel (sm103 or sm107, 32 heads, top_k 2048)"
         )
     if (
         lse is not None

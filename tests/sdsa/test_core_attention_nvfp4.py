@@ -683,8 +683,8 @@ def test_mtp0_legacy_splits(rows, baseline):
     """Without lengths, the 300 partial slots allow four splits through 75
     rows and two through 150, even on a 148-SM device with only 296 resident CTAs.
     """
-    if _target_module() != "sm103":
-        pytest.skip("sm103 mtp0 split policy")
+    if _target_module() not in ("sm103", "sm107"):
+        pytest.skip("mtp0 split policy (sm103 and sm107)")
     a = make_inputs(decode(rows, 1, TOP_K))
     prefix = {k: v if k == "kv_cache" else v[:baseline] for k, v in a.items()}
     expected = _run(prefix)
@@ -702,8 +702,8 @@ def test_mtp0_legacy_splits(rows, baseline):
 
 def test_mtp0_length_split_rounding():
     """Moving key 128 to a new split changes the maximum used to round FP8 probabilities."""
-    if _target_module() != "sm103":
-        pytest.skip("sm103 mtp0 length-based splits")
+    if _target_module() not in ("sm103", "sm107"):
+        pytest.skip("mtp0 length-based splits (sm103 and sm107)")
     rows = 114
     if core._sm_count(torch.cuda.current_device()) < rows:
         pytest.skip("two length-based splits per row need at least 114 SMs")
