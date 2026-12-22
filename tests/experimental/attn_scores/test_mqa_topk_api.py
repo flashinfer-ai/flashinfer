@@ -1055,7 +1055,8 @@ def test_benchmark_cli_smoke(tmp_path, protocol, extra, summary_text):
         ],
         capture_output=True,
         text=True,
-        timeout=180,
+        # A cold JIT cache compiles the whole chain inside this subprocess.
+        timeout=600,
     )
     assert run.returncode == 0, run.stdout + run.stderr
     data = json.loads(output.read_text())
