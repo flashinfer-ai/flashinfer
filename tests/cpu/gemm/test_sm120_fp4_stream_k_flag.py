@@ -122,7 +122,9 @@ def test_stream_k_pool_expansion_retunes_a_valid_cached_winner(
         return 1.0 if tactic == 2 else 3.0 + tactic
 
     monkeypatch.setattr(AutoTuner, "_profile_single_kernel", profile)
-    inputs, config = [torch.zeros(4, 8)], TuningConfig()
+    out = torch.zeros(4, 8)
+    inputs = [out, None, None, None, None, out.dtype, out, 16, True, None]
+    config = TuningConfig()
     with autotune():
         assert tuner.choose_one("stream-k", [runner], config, inputs)[1] == 0
         assert set(calls) == {0, 1, 3, 4, 6, 7}

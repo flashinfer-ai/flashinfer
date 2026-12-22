@@ -27,7 +27,7 @@
 // with every CTA's item list empty: the C program runs no item and writes nothing), and the mode
 // word after the ZX program's tensormap slots, which the ZX program reads (on a fast call it
 // returns at once). On a slow call it also zeroes the ZX program's flag words, which that launch
-// leaves zero again. On SM103, an intermediate decay can favor three evenly spaced splits
+// leaves zero again. On SM100 and SM103, an intermediate decay can favor three evenly spaced splits
 // per head. These use the C program with fewer active CTAs and the same plan guard.
 //
 // CTA k sums window k: thread t reads head t % H at tokens r, r + R, ... of the window (r = t / H,
@@ -93,8 +93,10 @@ __global__ void __launch_bounds__(kThreads) zx_probe_kernel(Args a) {
   asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(rank));
   const int t = threadIdx.x;
   const int H = a.heads;
-#if __CUDA_ARCH__ == 1030
-  const bool three_way = a.span != 0;
+#if __CUDA_ARCH__ == 1000
+  const bool three_way = a.span != 0 && a.csr_words == 149;
+#elif __CUDA_ARCH__ == 1030
+  const bool three_way = a.span != 0 && a.csr_words == 153;
 #else
   constexpr bool three_way = false;
 #endif
@@ -297,14 +299,19 @@ void Run(int64_t gate, int64_t ctab, int64_t ctab_words, int64_t out, int64_t ou
                    !record_cuts && csr_at + csr_words + 6 <= ctab_words);
     // Require approximately 0.99 or faster geometric decay on the other heads.
     a.mid_bound = static_cast<int32_t>(bound < -60816 ? bound : -60816);
-  }
-  if (record_cuts && heads == 40 && windows == 8 && window == 64 && rs == 0 && re == total &&
-      len >= 8192 && len <= 14336 && csr_words == 153 && csr_at >= 480 && csr_at % 4 == 0 &&
-      ctab_words == csr_at + csr_words + 3 && out % 16 == 0) {
-    // Three chunks per 64 tokens. Round each third up to the six-chunk split quantum.
-    a.span = static_cast<int32_t>(((len + 383) / 384) * 6);
-    // The same fixed-point log2 threshold as the split, scaled to a replay of len / 24.
-    a.mid_bound = static_cast<int32_t>((-945684LL * 64 * 24) / len);
+  } else {
+    const bool short_record =
+        record_cuts && len >= 8192 && len <= 14336 && (csr_words == 149 || csr_words == 153);
+    const bool sm100_two_wave =
+        !record_cuts && csr_words == 149 && csr_at == 1120 && len >= 14337 && len <= 22528;
+    if ((short_record || sm100_two_wave) && heads == 40 && windows == 8 && window == 64 &&
+        rs == 0 && re == total && csr_at >= 480 && csr_at % 4 == 0 &&
+        ctab_words == csr_at + csr_words + 3 && out % 16 == 0) {
+      // Three chunks per 64 tokens. Round each third up to the six-chunk split quantum.
+      a.span = static_cast<int32_t>(((len + 383) / 384) * 6);
+      // The same fixed-point log2 threshold as the split, scaled to a replay of len / 24.
+      a.mid_bound = static_cast<int32_t>((-945684LL * 64 * 24) / len);
+    }
   }
   a.mode = reinterpret_cast<int32_t*>(mode);
   a.flags = reinterpret_cast<int32_t*>(flags);
