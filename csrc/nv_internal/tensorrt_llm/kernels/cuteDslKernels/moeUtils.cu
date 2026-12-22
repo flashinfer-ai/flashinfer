@@ -230,6 +230,71 @@ __global__ void moeUnpermuteKernel(InputType const* permuted_input, InputType* o
 #endif
 }
 
+#ifdef ENABLE_BF16
+// Independent column tiles for deterministic expert reduction on SM90.
+namespace small_expanded {
+
+using Bf16 = __nv_bfloat16;
+
+template <int N>
+struct alignas(2 * N) Pack {
+  Bf16 values[N];
+};
+
+template <int N>
+__device__ __forceinline__ void write(Bf16* dst, int pack, float const (&acc)[N]) {
+  Pack<N> output;
+#pragma unroll
+  for (int j = 0; j < N; ++j) {
+    output.values[j] = __float2bfloat16_rn(acc[j]);
+  }
+  reinterpret_cast<Pack<N>*>(dst)[pack] = output;
+}
+
+template <int N, int Threads>
+__global__ void moeFixedEight(Bf16 const* __restrict__ x, Bf16* __restrict__ out,
+                              int32_t const* __restrict__ ids, float const* __restrict__ weights) {
+  static_assert(2048 % (Threads * N) == 0);
+  constexpr int packs = 2048 / N;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaGridDependencySynchronize();
+#endif
+  int const token = blockIdx.y;
+  int const col = threadIdx.x + blockIdx.x * Threads;
+  int const base = token * 8;
+  bool valid[8];
+  Pack<N> input[8];
+  float weight[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    valid[i] = ids[base + i] >= 0;
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    if (valid[i]) {
+      input[i] = reinterpret_cast<Pack<N> const*>(x)[(base + i) * packs + col];
+      weight[i] = weights[base + i];
+    }
+  }
+  float acc[N] = {};
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    if (valid[i]) {
+#pragma unroll
+      for (int j = 0; j < N; ++j) {
+        acc[j] = __fmaf_rn(float(input[i].values[j]), weight[i], acc[j]);
+      }
+    }
+  }
+  write(out, token * packs + col, acc);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+}  // namespace small_expanded
+#endif
+
 template <typename InputType, typename TopKScaleType>
 void moeUnpermute(InputType const* permuted_input, InputType* output,
                   int32_t const* expanded_idx_to_permuted_idx, TopKScaleType const* topk_scales,
@@ -255,6 +320,26 @@ void moeUnpermute(InputType const* permuted_input, InputType* output,
   attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl;
   config.numAttrs = 1;
   config.attrs = attrs;
+#ifdef ENABLE_BF16
+  if constexpr (std::is_same_v<InputType, __nv_bfloat16> && std::is_same_v<TopKScaleType, float>) {
+    if (input_is_expanded && hidden_size == 2048 && top_k == 8 && num_tokens >= 1 &&
+        num_tokens <= 8 &&
+        ((reinterpret_cast<uintptr_t>(permuted_input) | reinterpret_cast<uintptr_t>(output) |
+          reinterpret_cast<uintptr_t>(expanded_idx_to_permuted_idx) |
+          reinterpret_cast<uintptr_t>(topk_scales)) &
+         15u) == 0 &&
+        tensorrt_llm::common::getSMVersion() == 90) {
+      config.blockDim = dim3(128);
+      config.gridDim = dim3(4, num_tokens);
+      auto fast = &small_expanded::moeFixedEight<4, 128>;
+      auto result = cudaLaunchKernelEx(&config, fast, permuted_input, output,
+                                       expanded_idx_to_permuted_idx, topk_scales);
+      TLLM_CHECK_WITH_INFO(result == cudaSuccess, "Expanded reduction failed (%s)",
+                           cudaGetErrorString(result));
+      return;
+    }
+  }
+#endif
   cudaLaunchKernelEx(&config, kernel, permuted_input, output, expanded_idx_to_permuted_idx,
                      topk_scales, hidden_size, top_k, input_is_expanded);
 }
