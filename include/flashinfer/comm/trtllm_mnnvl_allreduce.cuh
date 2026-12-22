@@ -481,15 +481,15 @@ template <int Rank, uint8_t WorldSize, uint8_t LocalRank, typename T, typename P
 inline __device__ bool pollOneshotRemoteRank(PackedVec<PackedType, T>* remoteValues,
                                              T* stagePtrLocal, int token, int tokenDim,
                                              int packedIdx) {
-  if constexpr (Rank == LocalRank) {
-    return true;
-  } else {
-    auto loaded = loadPackedVolatile<PackedType>(
-        &stagePtrLocal[token * tokenDim * WorldSize + Rank * tokenDim +
-                       packedIdx * kELTS_PER_THREAD]);
+  // The local rank's share is polled too: its multicast store may land after the next call has
+  // cleared this buffer, and a call with another row size would read it as a peer's share.
+  auto loaded =
+      loadPackedVolatile<PackedType>(&stagePtrLocal[token * tokenDim * WorldSize + Rank * tokenDim +
+                                                    packedIdx * kELTS_PER_THREAD]);
+  if constexpr (Rank != LocalRank) {
     remoteValues[Rank].packed = loaded.packed;
-    return !isLamportDirty(loaded);
   }
+  return !isLamportDirty(loaded);
 }
 
 template <uint8_t WorldSize, uint8_t LocalRank, typename T, typename PackedType,
