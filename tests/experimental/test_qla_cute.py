@@ -229,6 +229,25 @@ def test_benchmark_candidate_qualification(
         return us, [us], 1
 
     monkeypatch.setattr(bench, "bench", timing)
+    git_output = {
+        ("git", "rev-parse", "HEAD"): "test-revision\n",
+        (
+            "git",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--",
+            "flashinfer",
+            "benchmarks/bench_qla_cute.py",
+        ): "",
+    }
+    monkeypatch.setattr(
+        bench,
+        "subprocess",
+        SimpleNamespace(
+            check_output=lambda command, **kwargs: git_output[tuple(command)]
+        ),
+    )
     output = tmp_path / "results.json"
     monkeypatch.setattr(
         bench.sys, "argv", ["bench_qla_cute.py", "--output", str(output)]
@@ -236,6 +255,8 @@ def test_benchmark_candidate_qualification(
     passed = candidate_value == 1.0
     assert bench.main() == (0 if passed else 1)
     report = json.loads(output.read_text())
+    assert report["measured_commit"] == "test-revision"
+    assert report["measured_source_dirty"] is False
     first, second = report["cases"]
     for index, row in enumerate(report["cases"]):
         assert row["measurement_order"] == [
