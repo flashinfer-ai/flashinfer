@@ -135,6 +135,7 @@ from ..utils import (
     get_sm_budget,
     is_sm100a_supported,
     is_sm100f_supported,
+    is_sm120a_supported,
     is_sm12x_supported,
     LibraryError,
     sm_budget_cache_key,
@@ -831,10 +832,10 @@ def _check_tgv_bf16_available(device: torch.device) -> None:
             "_TGV_DEBUG_USE_CPP in flashinfer/gemm/gemm_base.py."
         )
     major, minor = get_compute_capability(device)
-    if not is_cute_dsl_arch_supported(major, minor) or not _has_cute_ext_experimental():
+    if not is_cute_dsl_arch_supported(major, minor):
         raise LibraryError(
             "TGV CuTeDSL backend requires nvidia-cutlass-dsl with "
-            f"SM{major * 10 + minor} and cutlass.cute.experimental support."
+            f"SM{major * 10 + minor} support."
         )
 
 
@@ -889,66 +890,65 @@ def _tgv_gemm_requirement(
     return True
 
 
-@functools.cache
-def _has_cute_ext_experimental() -> bool:
-    """Return whether ``cutlass.cute.experimental`` is importable (used by
-    ``@cute.experimental.jit`` in cluster split-K, warp split-K, and direct)."""
-    from ..cute_dsl.availability import is_cute_dsl_available
+def _cute_dsl_bf16_tactic_families(device: torch.device) -> frozenset[str]:
+    """Return the low-M CuTe-DSL BF16 tactic families served on ``device``.
 
-    if not is_cute_dsl_available():
-        return False
-    try:
-        from cutlass.cute import experimental  # noqa: F401
-    except ImportError:
-        return False
-    return True
+    Single source of truth shared by ``_cute_dsl_bf16_runners``,
+    ``_cute_dsl_mm_bf16_requirement``, explicit-tactic dispatch, and
+    ``is_mm_bf16_tactic_supported``.
+    """
+    from ..cute_dsl.availability import (
+        is_cute_dsl_arch_supported,
+        is_cute_dsl_available,
+    )
+
+    major, minor = get_compute_capability(device)
+    if not mm_bf16.is_backend_supported("cute-dsl", major * 10 + minor):
+        return frozenset()
+    if not is_cute_dsl_available() or not is_cute_dsl_arch_supported(major, minor):
+        return frozenset()
+    if is_sm100a_supported(device):
+        return frozenset({"direct", "warp_splitk", "splitk"})
+    if is_sm120a_supported(device):
+        # Cluster Split-K needs tcgen05, which SM120 lacks.
+        return frozenset({"direct", "warp_splitk"})
+    return frozenset()
 
 
-def _parse_cute_dsl_bf16_tactic(tactic: Any):
+def _parse_cute_dsl_bf16_tactic(tactic: Any, device: torch.device):
     """Parse an explicit ``backend="cute-dsl"`` tactic into ``(family, module, parsed)``.
 
     Accepts ``SplitKTactic`` (4-tuple, M <= 256), ``WarpSplitKTactic``
-    (5-tuple, M <= 32), or ``DirectTactic`` (3-tuple, M <= 32).
+    (5-tuple, M <= 32), or ``DirectTactic`` (3-tuple, M <= 32), and verifies
+    that ``device`` serves that tactic family.
     """
-    from ..cute_dsl.availability import is_cute_dsl_experimental_available
+    from ..cute_dsl.availability import is_cute_dsl_available
 
-    if not _has_cute_ext_experimental():
-        raise LibraryError(
-            "CuTeDSL BF16 explicit tactics require nvidia-cutlass-dsl with cutlass.cute.experimental."
+    if not is_cute_dsl_available():
+        raise LibraryError("CuTeDSL BF16 explicit tactics require nvidia-cutlass-dsl.")
+
+    supported_families = _cute_dsl_bf16_tactic_families(device)
+    if not supported_families:
+        raise ValueError(
+            f"CuTeDSL BF16 explicit tactics are not supported on {device}."
         )
 
-    from .kernels import dense_bf16_gemm_direct as direct
-
-    cluster: Any = None
-    warp: Any = None
-    if is_cute_dsl_experimental_available():
-        from .kernels import (
-            dense_bf16_gemm_sm100_splitk,
-            dense_bf16_gemm_warp_splitk,
-        )
-
-        cluster = dense_bf16_gemm_sm100_splitk
-        warp = dense_bf16_gemm_warp_splitk
+    from .kernels import (
+        dense_bf16_gemm_direct as direct,
+        dense_bf16_gemm_sm100_splitk as cluster,
+        dense_bf16_gemm_warp_splitk as warp,
+    )
 
     is_int_seq = isinstance(tactic, (tuple, list)) and all(
         isinstance(x, int) and not isinstance(x, bool) for x in tactic
     )
-    if is_int_seq and len(tactic) in (4, 5) and cluster is None:
-        raise LibraryError(
-            "CuTeDSL split-K tactics require nvidia-cutlass-dsl with cutlass.experimental."
-        )
 
     families: tuple[tuple[str, int, Any, Any], ...] = (
         ("direct", 3, direct, direct.DirectTactic),
-        *(
-            (
-                ("splitk", 4, cluster, cluster.SplitKTactic),
-                ("warp_splitk", 5, warp, warp.WarpSplitKTactic),
-            )
-            if cluster is not None
-            else ()
-        ),
+        ("splitk", 4, cluster, cluster.SplitKTactic),
+        ("warp_splitk", 5, warp, warp.WarpSplitKTactic),
     )
+    matched: Optional[tuple[str, Any, Any]] = None
     for name, arity, mod, tactic_cls in families:
         if isinstance(tactic, tactic_cls):
             values = tuple(getattr(tactic, f.name) for f in fields(tactic))
@@ -956,14 +956,24 @@ def _parse_cute_dsl_bf16_tactic(tactic: Any):
                 raise ValueError(
                     f"CuTeDSL BF16 {tactic_cls.__name__} fields must be ints, got {tactic!r}."
                 )
-            return name, mod, tactic
+            matched = (name, mod, tactic)
+            break
         if is_int_seq and len(tactic) == arity:
-            return name, mod, tactic_cls(*tactic)
+            matched = (name, mod, tactic_cls(*tactic))
+            break
 
-    raise ValueError(
-        "CuTeDSL BF16 tactic must be a SplitKTactic (4-tuple), "
-        f"WarpSplitKTactic (5-tuple), or DirectTactic (3-tuple), got {tactic!r}."
-    )
+    if matched is None:
+        raise ValueError(
+            "CuTeDSL BF16 tactic must be a SplitKTactic (4-tuple), "
+            f"WarpSplitKTactic (5-tuple), or DirectTactic (3-tuple), got {tactic!r}."
+        )
+
+    name, mod, parsed = matched
+    if name not in supported_families:
+        raise ValueError(
+            f"CuTeDSL BF16 {name!r} tactics are not supported on {device}."
+        )
+    return name, mod, parsed
 
 
 def _validate_cute_dsl_bf16_tactic(
@@ -975,7 +985,7 @@ def _validate_cute_dsl_bf16_tactic(
     tactic: Any,
 ) -> None:
     """Validate an explicit ``backend="cute-dsl"`` tactic without allocating tensors."""
-    family, mod, parsed = _parse_cute_dsl_bf16_tactic(tactic)
+    family, mod, parsed = _parse_cute_dsl_bf16_tactic(tactic, device)
     if family == "direct" and has_bias:
         raise ValueError("CuTeDSL direct GEMM does not support bias.")
     if family == "splitk":
@@ -986,7 +996,8 @@ def _validate_cute_dsl_bf16_tactic(
             parsed, m, n, k, smem_capacity=mod._smem_capacity_bytes(device_index)
         )
         return
-    mod.validate_tactic(parsed, m, n, k)
+    with torch.cuda.device(device):
+        mod.validate_tactic(parsed, m, n, k)
 
 
 def is_mm_bf16_tactic_supported(
@@ -1001,9 +1012,12 @@ def is_mm_bf16_tactic_supported(
 ) -> bool:
     """Return whether ``mm_bf16(..., backend=backend, tactic=tactic)`` is supported.
 
-    Checks backend availability, compute capability, shape alignment, and
-    tactic validity for ``backend="tgv"`` and ``backend="cute-dsl"`` without
-    allocating tensors or launching kernels.
+    Checks backend availability, compute capability, device-supported tactic
+    families, shape alignment, and tactic validity for ``backend="tgv"`` and
+    ``backend="cute-dsl"`` (accepting ``SplitKTactic``, ``WarpSplitKTactic``,
+    ``DirectTactic``, or their corresponding int tuples) without allocating
+    tensors or launching kernels. Intended for serving frameworks that filter
+    or validate static tactic tables ahead of time (e.g. at model init).
     """
     if m <= 0 or n <= 0 or k <= 0:
         return False
@@ -1032,18 +1046,7 @@ def is_mm_bf16_tactic_supported(
             return False
         return True
 
-    from ..cute_dsl.availability import (
-        is_cute_dsl_arch_supported,
-        is_cute_dsl_available,
-    )
-
     if k % 128 != 0:
-        return False
-    if (
-        not is_sm100a_supported(dev)
-        or not is_cute_dsl_available()
-        or not is_cute_dsl_arch_supported(major, minor)
-    ):
         return False
     try:
         _validate_cute_dsl_bf16_tactic(m, n, k, has_bias, dev, tactic)
@@ -1060,7 +1063,7 @@ def _run_cute_dsl_bf16_explicit_tactic(
     pdl: bool,
     tactic: Any,
 ) -> torch.Tensor:
-    family, mod, parsed = _parse_cute_dsl_bf16_tactic(tactic)
+    family, mod, parsed = _parse_cute_dsl_bf16_tactic(tactic, a.device)
     if family == "splitk":
         return mod.run_splitk_dense(a, b, bias, out, pdl, parsed)
     if family == "warp_splitk":
@@ -1088,10 +1091,6 @@ def _cute_dsl_mm_bf16_requirement(
         raise ValueError("The CuTeDSL low-M backend requires bfloat16 output.")
     if out is not None and out.dtype != torch.bfloat16:
         raise ValueError("The CuTeDSL low-M backend requires a bfloat16 out tensor.")
-    if not is_sm100a_supported(a.device):
-        raise ValueError(
-            "The CuTeDSL low-M backend requires SM100/SM103 with CUDA 12.8+."
-        )
     if a.ndim != 2 or b.ndim != 2:
         raise ValueError("The CuTeDSL low-M backend requires 2D inputs.")
     if not a.is_contiguous():
@@ -1118,6 +1117,11 @@ def _cute_dsl_mm_bf16_requirement(
 
     if not is_cute_dsl_available():
         raise LibraryError("The CuTeDSL low-M backend requires nvidia-cutlass-dsl.")
+    if not _cute_dsl_bf16_tactic_families(a.device):
+        raise ValueError(
+            "The CuTeDSL low-M backend requires SM100/SM103/SM107 with CUDA 12.8+ "
+            "and a compatible nvidia-cutlass-dsl."
+        )
 
     if tactic is not None:
         # Explicit tactics are validated in _run_cute_dsl_bf16_explicit_tactic
@@ -1568,11 +1572,17 @@ def mm_bf16(
         run this tactic directly and skip the default and the autotuner, also
         inside ``autotune()``. For ``backend="tgv"``, pass an int id
         (``0 .. 28`` on SM100/SM103, ``0 .. 46`` on SM107). For
-        ``backend="cute-dsl"``, pass a ``SplitKTactic`` / 4-tuple
-        ``(mma_m, mma_n, split_k, ab_stages)``, ``WarpSplitKTactic`` / 5-tuple
-        ``(output_tile, token_tile, k_tile, stages, b_loader_warps)``, or
-        ``DirectTactic`` / 3-tuple ``(block_size, outputs_per_block,
-        rows_per_block)``. Defaults to ``None``.
+        ``backend="cute-dsl"``, pass a tactic dataclass (re-exported from
+        ``flashinfer.gemm``) or its corresponding stable int tuple:
+        ``SplitKTactic`` / 4-tuple ``(mma_m, mma_n, split_k, ab_stages)``
+        (M <= 256, SM100/SM103/SM107),
+        ``WarpSplitKTactic`` / 5-tuple
+        ``(output_tile, token_tile, k_tile, stages, b_loader_warps)``
+        (M <= 32), or ``DirectTactic`` / 3-tuple
+        ``(block_size, outputs_per_block, rows_per_block)`` (M <= 32, no bias).
+        Use :func:`flashinfer.gemm.is_mm_bf16_tactic_supported` to validate
+        tactics for a shape and device without allocating tensors. Defaults to
+        ``None``.
 
     Returns
     -------
@@ -4123,11 +4133,9 @@ def _cute_dsl_splitk_bf16_gemm_runner(
         SplitKTactic,
         _arch,
         _leading_dims,
-        _smem_capacity_bytes,
         autotune_tactics,
         default_tactic,
         run_splitk_dense,
-        validate_tactic,
     )
 
     # Serves M <= 256 (with pruned autotune tactics for M > 32) whenever K is a
@@ -4144,27 +4152,6 @@ def _cute_dsl_splitk_bf16_gemm_runner(
                 and b.data_ptr() % 32 == 0
                 and (out is None or out.data_ptr() % 32 == 0)
             )
-
-        def is_tactic_compatible(
-            self, inputs: List[torch.Tensor], tactic: object
-        ) -> bool:
-            if tactic == -1:
-                return True
-            if not isinstance(tactic, (tuple, list)):
-                return False
-            a, b, *_ = inputs
-            device_index = a.get_device()
-            try:
-                validate_tactic(
-                    SplitKTactic(*tactic),
-                    a.shape[0],
-                    b.shape[1],
-                    a.shape[1],
-                    smem_capacity=_smem_capacity_bytes(device_index),
-                )
-            except (TypeError, ValueError):
-                return False
-            return True
 
         def get_valid_tactics(
             self,
@@ -4532,10 +4519,7 @@ def _cute_dsl_bf16_runners(
     default. Within that group, prefer direct where its shape heuristic
     applies, then warp, then cluster Split-K.
     """
-    from ..cute_dsl.availability import (
-        is_cute_dsl_experimental_available,
-        is_rubin_cute_dsl_available,
-    )
+    from ..cute_dsl.availability import is_rubin_cute_dsl_available
     from .kernels.dense_bf16_gemm_direct import prefer_direct_bf16_gemm_sm100
 
     a, b, *_ = inputs
@@ -4543,14 +4527,22 @@ def _cute_dsl_bf16_runners(
     n = b.shape[1]
     major, minor = torch.cuda.get_device_capability(a.device)
     compute_capability = major * 10 + minor
-    direct = _cute_dsl_direct_bf16_gemm_runner(compute_capability)
-    # Older DSLs lack cutlass.experimental but can use the other runners.
-    warp_splitk = (
-        _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability)
-        if is_cute_dsl_experimental_available()
+    families = _cute_dsl_bf16_tactic_families(a.device)
+    direct = (
+        _cute_dsl_direct_bf16_gemm_runner(compute_capability)
+        if "direct" in families
         else None
     )
-    cluster_splitk = _cute_dsl_splitk_bf16_gemm_runner(compute_capability)
+    warp_splitk = (
+        _cute_dsl_warp_splitk_bf16_gemm_runner(compute_capability)
+        if "warp_splitk" in families
+        else None
+    )
+    cluster_splitk = (
+        _cute_dsl_splitk_bf16_gemm_runner(compute_capability)
+        if "splitk" in families
+        else None
+    )
     sm107_persistent = (
         _cute_dsl_sm107_persistent_bf16_gemm_runner(compute_capability)
         if include_sm107_persistent
@@ -4559,8 +4551,10 @@ def _cute_dsl_bf16_runners(
         else None
     )
 
-    prefer_direct = direct.supports_inputs(inputs) and prefer_direct_bf16_gemm_sm100(
-        m, n, k
+    prefer_direct = (
+        direct is not None
+        and direct.supports_inputs(inputs)
+        and prefer_direct_bf16_gemm_sm100(m, n, k)
     )
     if m > _CUTE_DSL_BF16_MAX_M:
         ordered = (sm107_persistent, cluster_splitk, warp_splitk, direct)

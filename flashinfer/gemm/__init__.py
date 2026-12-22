@@ -125,6 +125,7 @@ _cute_dsl_kernels = []
 try:
     from flashinfer.cute_dsl.availability import (
         is_cute_dsl_available,
+        is_cute_dsl_experimental_available,
         is_rubin_cute_dsl_available,
     )
 
@@ -139,13 +140,27 @@ try:
         from .kernels.cute_dsl.low_latency_blockscaled_gemm import (
             LowLatencyBlockscaledGemmKernel as LowLatencyBlockscaledGemmKernel,
         )
+        from .kernels.dense_bf16_gemm_direct import (
+            DirectTactic as DirectTactic,
+        )
 
         _cute_dsl_kernels = [
             "grouped_gemm_nt_masked",
             "Sm100BlockScaledPersistentDenseGemmKernel",
             "create_scale_factor_tensor",
             "LowLatencyBlockscaledGemmKernel",
+            "DirectTactic",
         ]
+
+        if is_cute_dsl_experimental_available():
+            from .kernels.dense_bf16_gemm_sm100_splitk import (
+                SplitKTactic as SplitKTactic,
+            )
+            from .kernels.dense_bf16_gemm_warp_splitk import (
+                WarpSplitKTactic as WarpSplitKTactic,
+            )
+
+            _cute_dsl_kernels.extend(["SplitKTactic", "WarpSplitKTactic"])
 
         # The SM107 kernel imports cutlass.utils.rubin_helpers at module scope,
         # which only exists from CuTe DSL 4.8. Gate it separately and extend the

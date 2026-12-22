@@ -2,10 +2,11 @@
 
 Enumerates, without a GPU, the dense BF16 CuTe-DSL kernels that
 ``mm_bf16(backend="cute-dsl")`` compiles for the (N, K) shapes of the model
-table below: for every M the backend serves (1.._CUTE_DSL_BF16_MAX_M), the
-default tactic of each runner plus its autotune candidates, as the runners'
-``_compile_requests`` name them. Tactic pruning reads the SM count, so the
-lists are the union over the SM counts in ``SM_COUNTS``.
+table below: for every M each family serves (1.._CUTE_DSL_BF16_MAX_M for direct
+and warp split-K, 1..ks._MAX_M for cluster split-K), the default tactic of each
+runner plus its autotune candidates, as the runners' ``_compile_requests`` name
+them. Tactic pruning reads the SM count, so the lists are the union over the SM
+counts in ``SM_COUNTS``.
 
 usage: python scripts/gen_cute_dsl_aot_bf16_forms.py [--check]
 """
@@ -118,6 +119,7 @@ def _forms_for(cc, sm_count, shapes):
             if tactics:
                 for t in (*tactics, kw.default_tactic(m, n, k)):
                     forms["warp_splitk"].add((n, k, astuple(t)))
+        for m in range(1, ks._MAX_M + 1):
             try:
                 default = ks.default_tactic(m, n, k)
             except ValueError:
