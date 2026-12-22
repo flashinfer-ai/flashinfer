@@ -5063,11 +5063,19 @@ cudaError_t BatchPrefillWithRaggedKVCacheDispatched(Params params, typename Para
   const bool kSmemFitsRepackWithScale =
       (kFixedSmem + kMinValidMmaKV * (kKVSmemPerMmaKV + kScaleSmemPerMmaKV)) <=
       (uint32_t)max_smem_per_block_optin;
-  const bool disable_repack = USE_TOKEN_HEAD_SF && !kSmemFitsRepackWithScale;
+  // See BatchPrefillWithPagedKVCacheDispatched: drop the repack staging buffer when it is the
+  // only thing keeping a second CTA off the SM (~100 KB shared memory per SM parts).
+  const bool kTwoCtasFitWithRepack =
+      max_smem_per_sm >= 2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKV);
+  const bool kTwoCtasFitWithoutRepack =
+      max_smem_per_sm >= 2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKVNoRepack);
+  const bool disable_repack_for_occupancy = kUseRepack && !USE_TOKEN_HEAD_SF &&
+                                            !kTwoCtasFitWithRepack && kTwoCtasFitWithoutRepack;
+  const bool disable_repack =
+      (USE_TOKEN_HEAD_SF && !kSmemFitsRepackWithScale) || disable_repack_for_occupancy;
   const uint32_t kKVSmemPerMmaKVEffective =
       disable_repack ? kKVSmemPerMmaKVNoRepack : kKVSmemPerMmaKV;
-  const int num_ctas_per_sm =
-      max_smem_per_sm >= 2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKV) ? 2 : 1;
+  const int num_ctas_per_sm = (kTwoCtasFitWithRepack || disable_repack_for_occupancy) ? 2 : 1;
   // The occupancy budget (max_smem_per_sm / num_ctas_per_sm) can exceed the
   // hard per-block opt-in limit when only one CTA fits per SM (the two
   // attributes differ by 1KB on most arches), which would make
@@ -5136,6 +5144,11 @@ cudaError_t BatchPrefillWithRaggedKVCacheDispatched(Params params, typename Para
                                                     typename KTraitsNoRepack::SharedStorage>;
           const size_t smem_size = disable_repack ? sizeof(SmemStorageOff) : sizeof(SmemStorageOn);
           auto kernel = BatchPrefillWithRaggedKVCacheKernel<KTraits, Params>;
+          if constexpr (kUseRepack && !USE_TOKEN_HEAD_SF) {
+            if (disable_repack_for_occupancy) {
+              kernel = BatchPrefillWithRaggedKVCacheKernel<KTraitsNoRepack, Params>;
+            }
+          }
           // Exact final check: the analytic NUM_MMA_KV budget can slightly
           // under-count the real struct (cross-warp merge buffers, padding);
           // fail with a clear error instead of a launch-time cudaErrorInvalidValue.
@@ -5302,11 +5315,23 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
   const bool kSmemFitsRepackWithScale =
       (kFixedSmem + kMinValidMmaKV * (kKVSmemPerMmaKV + kScaleSmemPerMmaKV)) <=
       (uint32_t)max_smem_per_block_optin;
-  const bool disable_repack = USE_TOKEN_HEAD_SF && !kSmemFitsRepackWithScale;
+  // On parts with ~100 KB of shared memory per SM (SM120/121, also SM86/89), the 16-bit repack
+  // staging buffer can be the only thing keeping a second CTA off the SM: head_dim 256 with FP8
+  // KV at CTA_TILE_Q=64 needs 2 x 64 KB with the buffer but 2 x 48 KB without it. A single
+  // 4-warp CTA per SM cannot hide the mma.sync / shared-memory latency, so in that case take
+  // the in-loop FP8 conversion path (FORCE_DISABLE_REPACK) and run two CTAs per SM. Parts whose
+  // shared memory already fits two CTAs with the buffer keep the repack path unchanged.
+  const bool kTwoCtasFitWithRepack =
+      max_smem_per_sm >= 2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKV);
+  const bool kTwoCtasFitWithoutRepack =
+      max_smem_per_sm >= 2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKVNoRepack);
+  const bool disable_repack_for_occupancy = kUseRepack && !USE_TOKEN_HEAD_SF &&
+                                            !kTwoCtasFitWithRepack && kTwoCtasFitWithoutRepack;
+  const bool disable_repack =
+      (USE_TOKEN_HEAD_SF && !kSmemFitsRepackWithScale) || disable_repack_for_occupancy;
   const uint32_t kKVSmemPerMmaKVEffective =
       disable_repack ? kKVSmemPerMmaKVNoRepack : kKVSmemPerMmaKV;
-  const int num_ctas_per_sm =
-      max_smem_per_sm >= 2 * (kFixedSmem + kMinValidMmaKV * kKVSmemPerMmaKV) ? 2 : 1;
+  const int num_ctas_per_sm = (kTwoCtasFitWithRepack || disable_repack_for_occupancy) ? 2 : 1;
   const int max_smem_per_threadblock =
       min(max_smem_per_sm / num_ctas_per_sm, max_smem_per_block_optin);
 
@@ -5354,7 +5379,8 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
                      " and report the issue to the developers.";
           FLASHINFER_ERROR(err_msg.str());
         } else {
-          // FORCE_DISABLE_REPACK=true variant: host-side sizeof for the repack-disabled layout.
+          // FORCE_DISABLE_REPACK=true variant: host-side sizeof for the repack-disabled layout,
+          // and the kernel launched when the repack is dropped for occupancy.
           using KTraitsNoRepack =
               KernelTraits<MASK_MODE, CTA_TILE_Q, NUM_MMA_Q, NUM_MMA_KV, NUM_MMA_D_QK, NUM_MMA_D_VO,
                            NUM_WARPS_Q, NUM_WARPS_KV, POS_ENCODING_MODE, DTypeQ, DTypeKV, DTypeO,
@@ -5365,6 +5391,14 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
                                        ? sizeof(typename KTraitsNoRepack::SharedStoragePaged)
                                        : sizeof(typename KTraits::SharedStoragePaged);
           auto kernel = BatchPrefillWithPagedKVCacheKernel<SAME_KV_STRIDES, KTraits, Params>;
+          // Only instantiate the no-repack kernel where the repack exists (one-byte KV); the
+          // token-head-scale case keeps launching KTraits, whose device-side traits already
+          // drop the repack when the scale buffer leaves no room for it.
+          if constexpr (kUseRepack && !USE_TOKEN_HEAD_SF) {
+            if (disable_repack_for_occupancy) {
+              kernel = BatchPrefillWithPagedKVCacheKernel<SAME_KV_STRIDES, KTraitsNoRepack, Params>;
+            }
+          }
           // Exact final check: the analytic NUM_MMA_KV budget can slightly
           // under-count the real struct (cross-warp merge buffers, padding);
           // fail with a clear error instead of a launch-time cudaErrorInvalidValue.
