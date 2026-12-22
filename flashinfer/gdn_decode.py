@@ -1171,9 +1171,8 @@ def gated_delta_rule_decode_pretranspose(
       supported on both the bf16 fast path (K=V=128) and the float32 legacy
       path (T=1).  Both paths support ``-1`` padding indices (see
       ``initial_state_indices`` above for per-backend semantics).
-    - Legacy path (float32 state, T=1): ``K`` and ``V`` must each be
-      ``>= 128``, and ``V`` must be a multiple of 8 (the pretranspose tile
-      size ``TILE_V``).
+    - Legacy path (float32 state, T=1): ``K = V = 128``; other head dims
+      raise ``ValueError``.
     - GDN non-CP alignment (``initial_state`` pool, ``backend="auto"`` or
       ``"cake_gdn"``): a call that passes its tensor checks raises
       ``ValueError`` under both backends, whatever its row, unless q and k
@@ -1477,12 +1476,12 @@ def gated_delta_rule_decode_pretranspose(
 
     assert T == 1, f"Decode only supports T=1, got T={T}"
 
-    # Validate K and V constraints
-    assert K >= 128, f"K must be at least 128, got K={K}"
-    assert V >= 128, f"V must be at least 128, got V={V}"
-    assert V % TILE_V == 0, (
-        f"V must be divisible by {TILE_V} to prevent out-of-bounds access, got V={V}"
-    )
+    # The float32 kernel covers one 128-wide K tile and writes 128 output rows
+    # per state, so any other head dim leaves part of the result unwritten.
+    if K != 128 or V != 128:
+        raise ValueError(
+            f"float32-state pretranspose decode supports K=V=128, got K={K}, V={V}"
+        )
 
     # Validate dtypes
     assert q.dtype in (torch.float16, torch.bfloat16), (
@@ -1632,11 +1631,10 @@ def gated_delta_rule_decode(
     -----
     - Requires SM90 (Hopper) architecture.
     - State is updated in-place.
-    - ``K`` and ``V`` must each be ``>= 128``.  ``V`` must be a multiple
-      of 32 (``TILE_V_NT``): the launcher conservatively asserts the
-      large-batch tile size to cover both code paths, even though the
-      small-batch kernel could in principle accept ``V % 16 == 0``
-      (``TILE_V_SMALL_NT``).
+    - ``K`` must be 128 (other values raise ``ValueError``).  ``V`` must
+      be ``>= 128`` and a multiple of 32 (``TILE_V_NT``).  The small-batch
+      kernel (``B < 32``) serves a ``V`` that is a multiple of 128; any
+      other ``V`` runs the large-batch kernel.
     - State layout is k-major: ``[B, HV, K, V]`` (no transpose needed).
     """
     # Validate input shapes
@@ -1650,7 +1648,9 @@ def gated_delta_rule_decode(
     )
 
     # Validate K and V constraints
-    assert K >= 128, f"K must be at least 128, got K={K}"
+    # The kernels cover one 128-wide K tile; any other K is silently wrong.
+    if K != 128:
+        raise ValueError(f"float32-state decode supports K=128, got K={K}")
     assert V >= 128, f"V must be at least 128, got V={V}"
     # V must be divisible by tile size to prevent out-of-bounds access
     # For small batch: TILE_V_SMALL_NT=16, for large batch: TILE_V_NT=32
@@ -1911,6 +1911,7 @@ def gated_delta_rule_mtp(
       or SM120.
     - Supports ``T > 1`` (multiple token processing).
     - State layout is K-last: ``[pool_size, HV, V, K]``.
+    - ``K`` must be 128 (other values raise ``ValueError``).
     - Optimized for speculative decoding verification scenarios.
     """
     # Handle deprecation of disable_state_update default value
@@ -1938,7 +1939,9 @@ def gated_delta_rule_mtp(
     )
 
     # Validate K and V constraints
-    assert K >= 128, f"K must be at least 128, got K={K}"
+    # The kernels split one 128-wide K over a warp; any other K cannot be built.
+    if K != 128:
+        raise ValueError(f"float32-state MTP decode supports K=128, got K={K}")
     assert V >= 128, f"V must be at least 128, got V={V}"
     assert V % tile_v == 0, (
         f"V must be divisible by {tile_v} to prevent out-of-bounds access, got V={V}"

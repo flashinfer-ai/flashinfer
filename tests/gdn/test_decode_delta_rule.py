@@ -478,6 +478,90 @@ def test_decode_kernel_basic_nontranspose(
     )
 
 
+def _fp32_decode_inputs(batch_size, seq_len, head_k, head_v, H=16, HV=32):
+    with torch.device("cuda"):
+        q = torch.randn(batch_size, seq_len, H, head_k, dtype=torch.bfloat16)
+        k = torch.randn(batch_size, seq_len, H, head_k, dtype=torch.bfloat16)
+        v = torch.randn(batch_size, seq_len, HV, head_v, dtype=torch.bfloat16)
+        gates = dict(
+            A_log=torch.randn(HV, dtype=torch.float32) * 0.1,
+            a=torch.randn(batch_size, seq_len, HV, dtype=torch.bfloat16) * 0.1,
+            dt_bias=torch.randn(HV, dtype=torch.float32) * 0.1,
+            b=torch.randn(batch_size, seq_len, HV, dtype=torch.bfloat16),
+        )
+    return q, k, v, gates
+
+
+# The float32-state kernels cover one 128-wide K tile, and the pretranspose
+# kernel writes 128 output rows per state: other head dims ran and returned a
+# wrong output and state (K=256), faulted (pretranspose V=256) or failed to
+# build (MTP K=256).
+@pytest.mark.parametrize(
+    "api, head_k, head_v",
+    [
+        ("pretranspose", 256, 128),
+        ("pretranspose", 128, 256),
+        ("pretranspose", 256, 256),
+        ("nontranspose", 256, 128),
+        ("mtp", 256, 128),
+    ],
+)
+def test_fp32_state_decode_rejects_unsupported_head_dim(api, head_k, head_v):
+    _skip_if_not_sm90_or_later()
+    torch.manual_seed(0)
+    batch_size = 2
+    q, k, v, gates = _fp32_decode_inputs(
+        batch_size, 2 if api == "mtp" else 1, head_k, head_v
+    )
+    state = torch.zeros(
+        batch_size, 32, head_v, head_k, dtype=torch.float32, device="cuda"
+    )
+    with pytest.raises(ValueError, match=f"K={head_k}"):
+        if api == "pretranspose":
+            gated_delta_rule_decode_pretranspose(q, k, v, state, **gates)
+        elif api == "nontranspose":
+            gated_delta_rule_decode(
+                q, k, v, state.transpose(-2, -1).contiguous(), **gates
+            )
+        else:
+            indices = torch.arange(batch_size, dtype=torch.int32, device="cuda")
+            gated_delta_rule_mtp(
+                q, k, v, state, indices, **gates, disable_state_update=False
+            )
+    torch.cuda.synchronize()
+
+
+# B < 32 runs the small-batch kernel, which splits a state's 16-wide V tiles
+# evenly over 8 CTAs; a V that is not a multiple of 128 must still be covered.
+@pytest.mark.parametrize("head_v", [160, 192])
+@pytest.mark.parametrize("batch_size", [2, 64])
+def test_decode_kernel_nontranspose_head_v_not_multiple_of_128(batch_size, head_v):
+    _skip_if_not_sm90_or_later()
+    torch.manual_seed(0)
+    q, k, v, gates = _fp32_decode_inputs(batch_size, 1, 128, head_v)
+    k = torch.nn.functional.normalize(k, p=2.0, dim=-1)
+    state = torch.randn(batch_size, 32, 128, head_v, device="cuda")
+    out, new_state = gated_delta_rule_decode(
+        q, k, v, state.clone(), **gates, scale=128**-0.5
+    )
+    ref_o, ref_state = decode_delta_rule(
+        q.squeeze(1).float(),
+        k.squeeze(1).float(),
+        v.squeeze(1).float(),
+        state,
+        A_log=gates["A_log"],
+        a=gates["a"].squeeze(1),
+        dt_bias=gates["dt_bias"],
+        b=gates["b"].squeeze(1),
+        scale_factor=128**-0.5,
+        use_l2_norm=True,
+    )
+    torch.testing.assert_close(
+        out.squeeze(1), ref_o.to(out.dtype), atol=0.016, rtol=5e-3
+    )
+    torch.testing.assert_close(new_state, ref_state, atol=0.016, rtol=5e-3)
+
+
 # ============================================================================
 # Test pretranspose kernel with pool + indices path
 # Verifies that passing initial_state=[pool,HV,V,K] + initial_state_indices=[B]
