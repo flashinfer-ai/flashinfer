@@ -85,7 +85,7 @@ class NVLinkOneSidedConfig:
         Exchanges memory handles during setup. Defaults to the
         ``torch.distributed`` group in :class:`BootstrapConfig`, or the
         default group. See the `CommBackend interface
-        <https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/comm/abstractions.py#L20-L46>`__.
+        <https://github.com/flashinfer-ai/flashinfer/blob/main/flashinfer/comm/abstractions.py>`__.
     timeout_sec : int
         Timeout for each peer wait in seconds (1 to 86400, default 300).
         The kernel traps on timeout.
@@ -98,7 +98,10 @@ class NVLinkOneSidedConfig:
     extra_payload_bytes_per_token : int
         Bytes reserved per token for ``extra_payloads`` (default 0). For
         example, four ``int32`` values and 48 ``uint8`` values per token require
-        at least 64 bytes. Use ``sync_protocol="fence"`` to send extra payloads.
+        at least 64 bytes. For routing weights wider than four bytes, also
+        reserve space for the excess as described in
+        :meth:`MoEEpCommunication.dispatch`. Use ``sync_protocol="fence"``
+        to send extra payloads.
     eplb_stats_num_experts : int
         Maximum number of statistics per rank to gather for expert-parallel
         load balancing (EPLB). Cannot exceed ``num_experts``. Defaults to 0.
@@ -150,20 +153,35 @@ class NVLinkOneSidedConfig:
         Omitting the limit selects fence even if every rank sends fewer than
         64 tokens.
 
+        **Tuning.** Compare dispatch plus combine time with
+        ``sync_protocol="fence"`` and ``sync_protocol="sentinel"`` at the token
+        limits you serve. Keep the EP group, hidden size, and dispatch
+        format fixed. Check that sentinel is available before comparing.
+        Set ``auto_protocol_token_threshold`` to the largest limit in the
+        range of small batches where sentinel is faster. If fence is
+        faster at every limit, use ``sync_protocol="fence"``.
+
         **Workspace size.** In ``"auto"`` mode, sentinel capacity per rank is
         the smaller of the threshold and ``max_tokens_per_rank``. In
         ``"sentinel"`` mode, sentinel buffers use the full capacity. Lowering
         the runtime limit leaves the allocation unchanged.
 
-        **Timeout.** The timeout assumes a 2 GHz SM clock. Actual wait times
-        vary with clock speed. CUDA graphs fix the timeout at capture.
+        **Timeout.** The timeout assumes a 2 GHz SM clock. Lower clock
+        speeds lengthen the wait. CUDA graphs fix the timeout at capture.
+        If the kernel traps, restart the affected processes. Check that
+        every rank calls dispatch and combine in the same order, including
+        ranks with no input tokens, and that all ranks agree on whether
+        to pass ``topk_weights``.
+
+    .. _moe-ep-sentinel-requirements:
 
     .. admonition:: Sentinel requirements
         :class: note
 
         Sentinel supports up to 64 EP ranks on GPUs with compute capability
         10.0, 10.3 or 10.7. Larger groups (up to 256 ranks) use fence.
-        Combine requires BF16 expert outputs.
+        Combine requires BF16 expert outputs. The 32-bit representation of
+        ``invalid_expert_id`` must differ from the reserved value ``0x88888888``.
 
         .. list-table::
            :header-rows: 1
@@ -182,14 +200,14 @@ class NVLinkOneSidedConfig:
         EPLB statistics or send payloads of an unexpected width also use fence.
 
         Use the configured ``dispatch_format`` even when two formats occupy
-        the same number of bytes. Sentinel may rewrite a reserved bit pattern
-        while preserving its numerical value. Use ``"fence"`` for packed data
-        that must arrive byte for byte.
+        the same number of bytes. See :ref:`moe-ep-sentinel-bit-patterns`
+        for the values sentinel rewrites. Use ``"fence"`` if packed data
+        must arrive byte for byte.
 
-    **Migration to v0.9.0.** Pass all options by keyword and omit
+    **Constructor changes.** Pass all options by keyword and omit
     ``backend_name``. Positional arguments and explicit ``backend_name``
     values trigger a ``DeprecationWarning``. Both forms are scheduled for
-    removal in v0.9.0.
+    removal no earlier than v0.9.0.
 
     .. deprecated:: 0.7.5
         Setting any of the following options emits a ``DeprecationWarning``.

@@ -165,10 +165,16 @@ class BootstrapConfig:
     """Identify the expert-parallel group and this process's rank within it.
 
     Set ``world_size`` to the number of ranks in the EP group and ``rank``
-    to the rank within that group. For a subgroup, pass its
-    ``torch.distributed.ProcessGroup`` as ``process_group``. The NVLink
-    backends use this group by default to set up symmetric memory.
-    Mega kernels also use it for collectives.
+    to the rank within that group. Mega kernels use ``process_group``
+    for collectives.
+
+    .. note::
+
+        For NVLink communication, use the default ``torch.distributed``
+        group when possible. The default memory setup can fail for
+        subgroups whose local ranks differ from their global ranks.
+        Keep EP membership fixed within a worker. Workspace caches can
+        reuse a mapping from a different group with the same rank and size.
 
     NIXL-EP uses ``tcp_store``. NCCL-EP uses ``stream`` and selects a
     communicator in the following order.

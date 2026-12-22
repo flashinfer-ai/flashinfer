@@ -30,10 +30,10 @@ the contributions from those local experts into one output per token.
 Example
 -------
 
-This example assumes each rank owns 16 experts, has selected its GPU and
-has joined a ``torch.distributed`` group called ``ep_group``. Pass the group to
-:class:`BootstrapConfig` and set ``max_tokens_per_rank=4096`` in
-:class:`MoEEpCommParams` to reserve space for up to 4096 input tokens per rank.
+This example uses the default ``torch.distributed`` process group for EP.
+Each rank owns 16 experts and has already selected its GPU and initialized
+the group. Set ``max_tokens_per_rank=4096`` in :class:`MoEEpCommParams`
+to reserve space for up to 4096 input tokens per rank.
 
 For a step with at most 64 input tokens on any rank, pass
 ``runtime_max_tokens_per_rank=64`` on every rank. Omitting it uses
@@ -50,11 +50,7 @@ the full capacity.
         create_communication,
     )
 
-    bootstrap = BootstrapConfig(
-        world_size=dist.get_world_size(ep_group),
-        rank=dist.get_rank(ep_group),
-        process_group=ep_group,
-    )
+    bootstrap = BootstrapConfig(world_size=dist.get_world_size(), rank=dist.get_rank())
     params = MoEEpCommParams(
         num_experts=16 * bootstrap.world_size,
         top_k=8,
@@ -68,25 +64,34 @@ the full capacity.
     recv = comm.dispatch(
         hidden_states, topk_ids, topk_weights, runtime_max_tokens_per_rank=64
     )
-    expert_output = run_local_experts(recv)
+    expert_output = comm.get_combine_input_buffer(torch.bfloat16)
+    run_local_experts(recv, out=expert_output)
     output = comm.combine(expert_output)
 
     # Run once on each rank after the last step.
     torch.cuda.synchronize()
     comm.destroy()
 
-Replace ``run_local_experts`` with your expert kernel. Its input is a
-:class:`MoEEpDispatchResult` with 64 slots per source rank. Ignore
-unused slots and write each token's result to the corresponding slot
-in a BF16 tensor of shape ``[bootstrap.world_size * 64, 7168]``.
-The combined output has shape ``[N, 7168]``.
+Replace ``run_local_experts`` with a kernel that writes into ``out``.
+Here ``recv`` has 64 slots per source rank. For each valid slot, write
+the weighted sum of local expert outputs to the same slot in
+``expert_output``, a BF16 tensor of shape ``[bootstrap.world_size * 64, 7168]``.
+See :class:`MoEEpDispatchResult` for how to identify unused slots.
+The combined output has shape ``[N, 7168]`` in the original token order.
+
+Both protocols accept the buffer returned by
+:meth:`~NVLinkOneSidedAlltoAll.get_combine_input_buffer`. With fence,
+writing directly into this buffer avoids a copy. If your kernel allocates
+its own output or another backend returns ``None`` for the buffer, pass
+the kernel's output directly to ``comm.combine()``.
 
 In a serving loop, reuse ``comm`` across steps. Call
 :meth:`~MoEEpCommunication.destroy` on every rank before closing the
 process group.
 
 See :class:`NVLinkOneSidedConfig` for how the token limit affects protocol
-selection and :class:`NVLinkOneSidedAlltoAll` for the per-call arguments.
+selection and :class:`NVLinkOneSidedAlltoAll` for the per-call arguments
+and CUDA Graph support.
 
 .. _communication-api:
 
@@ -114,7 +119,7 @@ configuration for ``comm`` in :class:`SplitConfig`.
 .. autosummary::
    :toctree: .
    :nosignatures:
-   :template: autosummary/class_with_members.rst
+   :template: autosummary/moe_ep_class.rst
 
    NVLinkOneSidedAlltoAll
    NVLinkTwoSidedAlltoAll

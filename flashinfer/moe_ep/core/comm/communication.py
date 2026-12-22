@@ -119,11 +119,17 @@ class MoEEpCommParams:
 class MoEEpDispatchResult:
     """Tokens and routing information returned by :meth:`MoEEpCommunication.dispatch`.
 
-    **Layout.** Each source rank has a block of ``tokens_per_rank`` slots,
-    for a total of ``ep_size * tokens_per_rank`` slots. All per-token tensors
-    use the same slot for a given token. In each unused slot, dispatch
-    sets all expert IDs to ``invalid_expert_id``. Ignore the other data
-    in those slots.
+    **Layout.** Source rank ``src`` has a block of ``tokens_per_rank`` slots
+    starting at ``src * tokens_per_rank``. The backend determines where
+    tokens land within each block. All per-token tensors use the same
+    receive slot for a given token. Write the expert result to that slot
+    for :meth:`MoEEpCommunication.combine`.
+
+    With :meth:`NVLinkOneSidedAlltoAll.dispatch`, fence packs valid slots
+    at the start of each block in unspecified order. Sentinel preserves
+    the source token index within the block, so gaps can occur anywhere.
+    Both protocols set every expert ID in each unused slot to
+    ``invalid_expert_id``. Ignore all other data in those slots.
 
     .. list-table::
        :header-rows: 1
@@ -258,7 +264,8 @@ class MoEEpCommunication(ABC):
             ``[local_num_tokens, top_k]`` global expert IDs.
         topk_weights : torch.Tensor, optional
             ``[local_num_tokens, top_k]`` routing weights for the selected
-            experts.
+            experts. The one-sided and Cake backends reserve four bytes
+            per weight. Use FP32 for one-sided sentinel dispatch.
         hidden_states_scale : torch.Tensor, optional
             Scale factors of shape ``[local_num_tokens, num_scales]`` for
             quantized activations. Each token has ``num_scales`` scale factors.
@@ -280,8 +287,11 @@ class MoEEpCommunication(ABC):
             :class:`CakeAlltoAllConfig`, set ``extra_payload_bytes_per_token``
             to at least
             ``sum(t.shape[1] * t.element_size() for t in extra_payloads)``.
-            If payloads vary across steps, reserve the largest per-token total.
-            One-sided dispatch also requires ``sync_protocol="fence"``.
+            If ``topk_weights`` uses more than four bytes per weight, add
+            ``top_k * (topk_weights.element_size() - 4)`` bytes per token.
+            Reserve the largest per-token total across steps.
+            One-sided dispatch also requires ``sync_protocol="fence"`` for
+            extra payloads.
 
         Returns
         -------

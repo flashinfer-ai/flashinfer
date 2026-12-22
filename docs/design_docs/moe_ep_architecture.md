@@ -81,10 +81,11 @@ kind, and both paths hand the inner kernel the same `SplitKernelContext`:
   to run your own expert kernel, or let `MoEEpSplitLayer` create the backend
   with `FleetParams(algorithm=EpAlgorithm.LOW_LATENCY, layout=EpLayout.RANK_MAJOR, ...)`.
 
-  Dispatch reserves `tokens_per_rank` slots for each source rank. In unused
-  slots, all expert IDs are set to `invalid_expert_id`. The expert kernel
-  computes a weighted sum over local experts for each valid slot. Combine
-  adds the partial sums on the token's source rank.
+  Dispatch reserves `tokens_per_rank` slots for each source rank. Placement
+  within each block depends on the backend. Dispatch sets all expert IDs
+  in every unused slot to `invalid_expert_id`. For each valid slot, the
+  expert kernel writes the weighted sum of local expert outputs to the
+  same slot. Combine adds the partial sums on the token's source rank.
 
   Instances with the same layout in one EP group share a workspace in
   [symmetric memory](./symmetric_memory.md). Each dispatch records routing
@@ -130,6 +131,11 @@ selected by `NVLinkOneSidedConfig.sync_protocol`.
 - `sentinel` uses the data itself to signal arrival. Each expert rank pushes
   its contribution back to the source. This mode allows eligible steps up
   to the full workspace capacity.
+
+Fence packs valid slots at the start of each source block in unspecified
+order. Sentinel places token `t` from rank `src` at slot
+`src * tokens_per_rank + t` if routed here, so gaps can occur anywhere.
+Both protocols set every expert ID in unused slots to `invalid_expert_id`.
 
 All ranks must agree on the protocol and any explicit cutoff. Sentinel
 supports up to 64 ranks on SM100, SM103 and SM107. If any rank lacks

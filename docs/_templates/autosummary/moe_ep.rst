@@ -1,7 +1,7 @@
 {% if objname == "MoEEpCommunication" %}
 {% include "autosummary/moe_ep_communication.rst" %}
 {% elif objtype == "class" %}
-{% include "autosummary/class_with_members.rst" %}
+{% include "autosummary/moe_ep_class.rst" %}
 {% else %}
 {% include "autosummary/base.rst" %}
 {% endif %}
@@ -13,7 +13,7 @@ Layer implementations
 .. autosummary::
    :toctree: .
    :nosignatures:
-   :template: autosummary/class_with_members.rst
+   :template: autosummary/moe_ep_class.rst
 
    MoEEpSplitLayer
    MoEEpMegaLayer
@@ -25,7 +25,7 @@ Inputs
 .. autosummary::
    :toctree: .
    :nosignatures:
-   :template: autosummary/class_with_members.rst
+   :template: autosummary/moe_ep_class.rst
 
    FleetParams
    MoEWeightPack

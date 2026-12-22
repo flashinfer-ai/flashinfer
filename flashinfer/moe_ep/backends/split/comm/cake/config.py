@@ -20,7 +20,8 @@ class CakeAlltoAllConfig:
     ``MoEEpCommParams.dispatch_format`` and its routing information.
     Set ``extra_payload_bytes_per_token`` to cover the combined size of all
     ``extra_payloads`` per token. If payloads vary across steps, reserve the
-    largest per-token total.
+    largest per-token total. Routing weights wider than four bytes also
+    need space for the excess. See :meth:`MoEEpCommunication.dispatch`.
 
     Set ``eplb_stats_num_experts`` to gather statistics for that many
     experts for expert-parallel load balancing (EPLB) during

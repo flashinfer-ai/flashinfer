@@ -21,26 +21,27 @@ rank receives the weighted sum of their outputs in the original token order.
   kernel and :meth:`~MoEEpCommunication.combine` afterwards. See the
   :ref:`communication example <nvlink-one-sided-example>`.
 
-:func:`MoEEpLayer` supports two execution modes. **Split** lets you choose
-the communication backend and expert kernel independently. In **Mega**
-mode, a single operator handles dispatch, expert computation, and combine.
+To select an execution mode, pass its configuration as ``backend`` to
+:func:`MoEEpLayer`.
 
 .. list-table::
    :header-rows: 1
    :widths: 15 55 30
 
    * - Mode
-     - When to use it
+     - How it runs
      - Configuration
    * - :ref:`Split <split>`
-     - You need a specific communication backend or want to reuse an
-       existing expert kernel.
+     - Dispatch, expert computation, and combine run in sequence. Choose
+       the communication backend and expert kernel independently.
      - :class:`SplitConfig`
    * - :ref:`Mega <mega>`
-     - A Mega backend supports your GPU, model dimensions, and precision.
+     - A single operator handles dispatch, expert computation, and combine.
      - :class:`MegaConfig`
 
-Pass the configuration for the selected mode as ``backend`` to :func:`MoEEpLayer`.
+Which mode is faster depends on the token count per rank, model dimensions,
+and precision. Use :class:`AutoConfig` to compare compatible configurations
+on your workload during :ref:`autotuning <moe-ep-autotuning>`.
 
 GPU and interconnect requirements depend on the backend. For example,
 Mega has kernels for both Hopper and Blackwell. A single NVLink domain
@@ -54,7 +55,9 @@ Set up the EP group
 -------------------
 
 This example runs a BF16 SwiGLU layer in both Split and Mega modes
-using the same inputs and expert weights.
+using the same inputs and expert weights. The two kernels expect the gate
+and up projections in different orders. See :class:`MoEWeightPack` for the
+``w13`` layout each configuration requires.
 
 **Example requirements.** The BF16 kernels below target Blackwell
 (SM100 or SM103). Use two GPUs on one host in the same NVLink domain.
@@ -119,8 +122,7 @@ and combine, and ``kernel`` to run the local experts.
 
 Here the NVLink one-sided backend requires the low-latency algorithm
 and rank-major layout configured above. The TensorRT-LLM BF16 kernel
-expects the up projection followed by the gate projection in the
-first weight tensor.
+expects ``w13`` in ``[up, gate]`` order.
 
 .. code-block:: python
 
@@ -162,9 +164,9 @@ internally.
    API, the user calls Hopper (SM90) W4A8 kernels directly and manages
    the symmetric buffer.
 
-The BF16 kernel below expects the gate projection first. Setting
-``apply_routing_weights_before_fc2=False`` applies the routing weights
-after the down projection, as in the Split example.
+The SM100 BF16 CuTe DSL kernel below expects ``w13`` in ``[gate, up]`` order.
+Setting ``apply_routing_weights_before_fc2=False`` applies the routing
+weights after the down projection, as in the Split example.
 
 .. code-block:: python
 
@@ -186,6 +188,26 @@ Both outputs have shape ``[tokens, hidden]`` on each rank. In a serving
 loop, reuse the layer across calls to ``forward()``. Call ``destroy()`` on
 every rank after the final GPU work completes and before tearing down the
 process group.
+
+CUDA graphs
+-----------
+
+Warm up on all EP ranks before capturing ``forward()``. Capture a separate
+graph for each token bucket, using the same input shapes as in warmup.
+Update the input buffers in place before each replay.
+
+* **Split.** Create ``state = layer.create_graph_state(inputs)`` outside
+  capture. Run ``layer.forward(inputs, graph_state=state)`` once eagerly,
+  then capture the same call. To keep graphs for multiple shapes alive,
+  use a separate layer per shape. See :meth:`MoEEpSplitLayer.create_graph_state`.
+* **Mega.** Call :meth:`MoEEpMegaLayer.warmup` with the inputs for each
+  shape. For offline tuning profiles, :meth:`MoEEpMegaLayer.live_token_buckets`
+  lists the available token buckets.
+* **Automatic selection.** Call :meth:`MoEEpAutoLayer.warmup` during
+  :ref:`autotuning <moe-ep-autotuning>`. For different values of
+  ``runtime_max_tokens_per_rank``, create one workspace per limit with
+  :meth:`MoEEpAutoLayer.create_workspace`. Pass the same ``workspace``
+  to ``warmup()`` and the ``forward()`` call you capture.
 
 .. _moe-ep-autotuning:
 
