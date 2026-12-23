@@ -222,11 +222,14 @@ class TestOverrideSetting:
             runner.device, runner._x_dtype = torch.device("cuda", 0), x_dtype
             runner._device_arch = arch
             runner._cache_key_extras = lambda: ()
-            assert runner.get_cache_key_extras([]) == ()
-            assert _GroupedGemmStageRunner(runner, 2).get_cache_key_extras([]) == (
-                "stage",
-                2,
-            )
+            try:
+                keys = (
+                    runner.get_cache_key_extras([]),
+                    _GroupedGemmStageRunner(runner, 2).get_cache_key_extras([]),
+                )
+            except Exception as err:  # e.g. NameError: no cuDNN frontend to ask
+                pytest.fail(f"{cls.__name__} on SM{arch}: the key needs cuDNN: {err!r}")
+            assert keys == ((), ("stage", 2))
 
 
 def test_tactics_number_only_the_executable_plans(monkeypatch):
