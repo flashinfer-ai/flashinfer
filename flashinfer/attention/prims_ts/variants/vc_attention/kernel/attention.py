@@ -32,8 +32,6 @@ from ...context.geometry import context_cutlass_dtype, make_context_value_fake
 from ...context.kernel.device.expcast import (
     E4M3_CODES_PER_OCTAVE,
     VC_EXPCAST_CODE_BIAS,
-    expcast_e4m3_quad_relu,
-    f16x2_to_f32x2,
     split_bf16_hi_lo_word,
 )
 from ...context.validation import fixed_kv_rows
@@ -53,10 +51,14 @@ from .helpers import (
     WGMMA_THREADS,
     SmemLayout,
     VcProblem,
+    atom_add_smem_lane0,
+    bar_arrive_64,
+    bar_sync_64,
     bf16x2_fma_clamp128,
     ceil_eighth,
     dual_bf16x2_group4_max_f32,
     dual_i32_group4_max,
+    e4m3x4_rowsum_f32,
     f32x2_to_bf16x2,
     ld_smem_f32x4,
     make_kv_tma_atoms,
@@ -64,9 +66,11 @@ from .helpers import (
     max_bf16x2,
     mbar_arrive,
     mbar_wait,
+    mma_mean_l1_branch,
     ptx_ldmatrix,
     ptx_mma_sync,
     ptx_wgmma_rs,
+    rescale_o_branch,
     st_smem_f32x4,
     store_epilogue_rows,
     transpose_v_tile_smem_128,
@@ -1627,7 +1631,7 @@ class VcWgmmaAttention:
 # SM120 Warp-MMA + TMA VC-Attention Kernel
 # ---------------------------------------------------------------------------
 class VcWarpMmaAttention:
-    """Warp mma.sync + TMA VC-Attention kernel for SM120."""
+    """Paired-warp ping-pong mma.sync + TMA VC-Attention kernel for SM120."""
 
     def __init__(
         self,
@@ -1657,22 +1661,20 @@ class VcWarpMmaAttention:
         )
         self.smem = SmemLayout.pack(
             [
-                ("k", self.k_stages * self.cfg.k_stage_bytes, 16),
-                ("v", self.v_stages * V_STAGE_BYTES, 16),
-                ("mu", MU_OPERAND_BYTES if demean else 0, 16),
-                ("k_bar", self.k_stages * 8, 8),
-                ("v_bar", self.v_stages * 8, 8),
+                ("kv", self.stages * self.stage_bytes, 1024),
+                ("fbar", self.stages * 8, 8),
+                ("cnt", self.stages * 4, 4),
             ],
             min_bytes=QT * EP_ROW_STRIDE_BYTES,
         )
 
     @property
-    def k_stages(self) -> int:
-        return 2
+    def stages(self) -> int:
+        return 3 if self.cfg.is_qk8 else 2
 
     @property
-    def v_stages(self) -> int:
-        return 2 if self.cfg.is_qk8 else 1
+    def stage_bytes(self) -> int:
+        return self.cfg.k_stage_bytes + V_STAGE_BYTES
 
     @cute.jit
     def __call__(
@@ -1733,6 +1735,483 @@ class VcWarpMmaAttention:
         )
 
     @cute.jit
+    def _issue_stage(
+        self,
+        stage: Int32,
+        phase: Int32,
+        lane: Int32,
+        fbar_base: Int32,
+        fbar_ptr,
+        tma_atom_k: cute.CopyAtom,
+        tKgK: cute.Tensor,
+        tKsK: cute.Tensor,
+        tma_atom_v: cute.CopyAtom,
+        tVgV: cute.Tensor,
+        tVsV: cute.Tensor,
+    ) -> None:
+        """Issue TMA loads for MMA phase ``phase`` into ring slot ``stage``."""
+        has_k = Int32(phase < Int32(self.cfg.num_total_tiles))
+        has_v = Int32(phase >= Int32(1))
+        if lane == Int32(0):
+            tx_bytes = has_k * Int32(self.cfg.k_stage_bytes) + has_v * Int32(
+                V_STAGE_BYTES
+            )
+            cute.arch.mbarrier_arrive_and_expect_tx(
+                cute.make_ptr(
+                    Int64, fbar_base + stage * Int32(8), cutlass.AddressSpace.smem
+                ),
+                tx_bytes,
+            )
+        if has_k != Int32(0):
+            cute.copy(
+                tma_atom_k,
+                tKgK[(None, phase)],
+                tKsK[(None, stage)],
+                tma_bar_ptr=fbar_ptr + stage,
+            )
+        if has_v != Int32(0):
+            cute.copy(
+                tma_atom_v,
+                tVgV[(None, phase - Int32(1))],
+                tVsV[(None, stage)],
+                tma_bar_ptr=fbar_ptr + stage,
+            )
+
+    @cute.jit
+    def _run_mean_l1(
+        self,
+        o_regs,
+        mu_head_base: Int64,
+        op_idx: Int32,
+        mu_g_off: Int64,
+        ms0_lo: Float32,
+        ms1_lo: Float32,
+        ms0_hi: Float32,
+        ms1_hi: Float32,
+        do_mean: Int32,
+    ) -> None:
+        """Accumulate one 8-tile BF16 mean MMA from L1-cached ``vc_mu`` behind a uniform branch."""
+        ma0 = split_bf16_hi_lo_word(ms0_lo)
+        ma1 = split_bf16_hi_lo_word(ms1_lo)
+        ma2 = split_bf16_hi_lo_word(ms0_hi)
+        ma3 = split_bf16_hi_lo_word(ms1_hi)
+        mu_op_base = mu_head_base + Int64(op_idx) * Int64(MU_OPERAND_BYTES) + mu_g_off
+        o_out = mma_mean_l1_branch(
+            [o_regs[i] for i in range(64)],
+            mu_op_base,
+            ma0,
+            ma1,
+            ma2,
+            ma3,
+            do_mean,
+        )
+        for i in cutlass.range_constexpr(64):
+            o_regs[i] = o_out[i]
+
+    @cute.jit
+    def _run_mma_phase(
+        self,
+        q_frags,
+        o_regs,
+        p_regs,
+        s_acc,
+        stage_base: Int32,
+        fbar_addr: Int32,
+        ph: Int32,
+        bid_wait: Int32,
+        bid_pass: Int32,
+        k_row_in_16: Int32,
+        k_col_sub: Int32,
+        r_k_swz: Int32,
+        v_row_in_32: Int32,
+        v_swz_bits: Int32,
+        *,
+        do_pv: cutlass.Constexpr[bool],
+        do_qk: cutlass.Constexpr[bool],
+        pass_on_turn: Int32,
+    ) -> None:
+        """Run pipelined [PV, QK] MMA phase with 2-step ldmatrix lookahead and early turn handoff."""
+        qk_k_steps = 8 if self.cfg.is_bf16_qk else 4
+        steps = (
+            [(0, vf, dp) for vf in range(4) for dp in range(8)] if do_pv else []
+        ) + (
+            [(1, ks, kp_i) for ks in range(qk_k_steps) for kp_i in range(8)]
+            if do_qk
+            else []
+        )
+
+        sK_stage = stage_base
+        sV_stage = stage_base + Int32(self.cfg.k_stage_bytes)
+        ld_dist = 2
+        early = 4
+
+        def load_step(step):
+            if cutlass.const_expr(step[0] == 0):
+                vf, dp = step[1], step[2]
+                return ptx_ldmatrix(
+                    sV_stage
+                    + (Int32(vf * 32) + v_row_in_32) * Int32(128)
+                    + (Int32(dp * 16) ^ v_swz_bits),
+                    True,
+                )
+            ks, kp_i = step[1], step[2]
+            col = (Int32((ks & 3) * 32) + k_col_sub) ^ r_k_swz
+            return ptx_ldmatrix(
+                sK_stage
+                + Int32((ks >> 2) * 16384)
+                + (Int32(kp_i * 16) + k_row_in_16) * Int32(128)
+                + col,
+                False,
+            )
+
+        if cutlass.const_expr(do_qk):
+            if cutlass.const_expr(self.cfg.is_int8_qk):
+                s_acc.fill(0)
+            else:
+                s_acc.fill(0.0)
+
+        mbar_wait(fbar_addr, ph)
+        frags = [None] * len(steps)
+        for idx in cutlass.range_constexpr(ld_dist):
+            frags[idx] = load_step(steps[idx])
+
+        bar_sync_64(bid_wait)
+        for idx in cutlass.range_constexpr(len(steps)):
+            if cutlass.const_expr(idx == len(steps) - early):
+                if pass_on_turn != Int32(0):
+                    bar_arrive_64(bid_pass)
+            if cutlass.const_expr(idx + ld_dist < len(steps)):
+                frags[idx + ld_dist] = load_step(steps[idx + ld_dist])
+            f0, f1, f2, f3 = frags[idx]
+            frags[idx] = None
+            step = steps[idx]
+            if cutlass.const_expr(step[0] == 0):
+                vf, d_pair = step[1], step[2]
+                p0 = p_regs[vf * 4 + 0]
+                p1 = p_regs[vf * 4 + 1]
+                p2 = p_regs[vf * 4 + 2]
+                p3 = p_regs[vf * 4 + 3]
+                o0 = d_pair * 8
+                r0, r1, r2, r3 = ptx_mma_sync(
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    f0,
+                    f2,
+                    o_regs[o0 + 0],
+                    o_regs[o0 + 1],
+                    o_regs[o0 + 2],
+                    o_regs[o0 + 3],
+                    "e4m3",
+                )
+                o_regs[o0 + 0] = r0
+                o_regs[o0 + 1] = r1
+                o_regs[o0 + 2] = r2
+                o_regs[o0 + 3] = r3
+                o1 = o0 + 4
+                r4, r5, r6, r7 = ptx_mma_sync(
+                    p0,
+                    p1,
+                    p2,
+                    p3,
+                    f1,
+                    f3,
+                    o_regs[o1 + 0],
+                    o_regs[o1 + 1],
+                    o_regs[o1 + 2],
+                    o_regs[o1 + 3],
+                    "e4m3",
+                )
+                o_regs[o1 + 0] = r4
+                o_regs[o1 + 1] = r5
+                o_regs[o1 + 2] = r6
+                o_regs[o1 + 3] = r7
+            else:
+                ks, k_pair = step[1], step[2]
+                a0 = q_frags[ks * 4 + 0]
+                a1 = q_frags[ks * 4 + 1]
+                a2 = q_frags[ks * 4 + 2]
+                a3 = q_frags[ks * 4 + 3]
+                n0 = k_pair * 8
+                d0, d1, d2, d3 = ptx_mma_sync(
+                    a0,
+                    a1,
+                    a2,
+                    a3,
+                    f0,
+                    f1,
+                    s_acc[n0 + 0],
+                    s_acc[n0 + 1],
+                    s_acc[n0 + 2],
+                    s_acc[n0 + 3],
+                    self.cfg.qk_kind,
+                )
+                s_acc[n0 + 0] = d0
+                s_acc[n0 + 1] = d1
+                s_acc[n0 + 2] = d2
+                s_acc[n0 + 3] = d3
+                n1 = n0 + 4
+                d4, d5, d6, d7 = ptx_mma_sync(
+                    a0,
+                    a1,
+                    a2,
+                    a3,
+                    f2,
+                    f3,
+                    s_acc[n1 + 0],
+                    s_acc[n1 + 1],
+                    s_acc[n1 + 2],
+                    s_acc[n1 + 3],
+                    self.cfg.qk_kind,
+                )
+                s_acc[n1 + 0] = d4
+                s_acc[n1 + 1] = d5
+                s_acc[n1 + 2] = d6
+                s_acc[n1 + 3] = d7
+
+    @cute.jit
+    def _run_softmax(
+        self,
+        s_acc,
+        o_regs,
+        p_regs,
+        tile_idx: Int32,
+        tile_scale: Float32,
+        qlane: Int32,
+        m0: Float32,
+        m1: Float32,
+        row_sum0: Float32,
+        row_sum1: Float32,
+        ms0_lo: Float32,
+        ms1_lo: Float32,
+        ms0_hi: Float32,
+        ms1_hi: Float32,
+        *,
+        is_first: cutlass.Constexpr[bool],
+        apply_tail: cutlass.Constexpr[bool],
+    ) -> tuple[
+        Float32,
+        Float32,
+        Float32,
+        Float32,
+        Float32,
+        Float32,
+        Float32,
+        Float32,
+    ]:
+        """Run online softmax, bf16x2 ExpCast, SIMT FP16x2 row sum, and guarded O rescale."""
+        if cutlass.const_expr(self.cfg.is_int8_qk):
+            if cutlass.const_expr(apply_tail):
+                for nt in cutlass.range_constexpr(16):
+                    k_even = Int32(nt * 8) + ((qlane << Int32(1)) ^ Int32((nt & 1) * 4))
+                    if k_even >= Int32(self.cfg.tail_len):
+                        s_acc[nt * 4 + 0] = Int32(-2147483648)
+                        s_acc[nt * 4 + 2] = Int32(-2147483648)
+                    if k_even + Int32(1) >= Int32(self.cfg.tail_len):
+                        s_acc[nt * 4 + 1] = Int32(-2147483648)
+                        s_acc[nt * 4 + 3] = Int32(-2147483648)
+            r0 = [
+                max(
+                    max(s_acc[b * 16 + 0], s_acc[b * 16 + 1]),
+                    max(s_acc[b * 16 + 4], s_acc[b * 16 + 5]),
+                )
+                for b in range(4)
+            ]
+            r0_b = [
+                max(
+                    max(s_acc[b * 16 + 8], s_acc[b * 16 + 9]),
+                    max(s_acc[b * 16 + 12], s_acc[b * 16 + 13]),
+                )
+                for b in range(4)
+            ]
+            lm0_i = max(
+                max(max(r0[0], r0_b[0]), max(r0[1], r0_b[1])),
+                max(max(r0[2], r0_b[2]), max(r0[3], r0_b[3])),
+            )
+            r1 = [
+                max(
+                    max(s_acc[b * 16 + 2], s_acc[b * 16 + 3]),
+                    max(s_acc[b * 16 + 6], s_acc[b * 16 + 7]),
+                )
+                for b in range(4)
+            ]
+            r1_b = [
+                max(
+                    max(s_acc[b * 16 + 10], s_acc[b * 16 + 11]),
+                    max(s_acc[b * 16 + 14], s_acc[b * 16 + 15]),
+                )
+                for b in range(4)
+            ]
+            lm1_i = max(
+                max(max(r1[0], r1_b[0]), max(r1[1], r1_b[1])),
+                max(max(r1[2], r1_b[2]), max(r1[3], r1_b[3])),
+            )
+            rm0_i, rm1_i = dual_i32_group4_max(lm0_i, lm1_i)
+            tm0 = ceil_eighth(Float32(rm0_i) * tile_scale)
+            tm1 = ceil_eighth(Float32(rm1_i) * tile_scale)
+        else:
+            if cutlass.const_expr(apply_tail):
+                for nt in cutlass.range_constexpr(16):
+                    k_even = Int32(nt * 8) + ((qlane << Int32(1)) ^ Int32((nt & 1) * 4))
+                    if k_even >= Int32(self.cfg.tail_len):
+                        s_acc[nt * 4 + 0] = Float32(-math.inf)
+                        s_acc[nt * 4 + 2] = Float32(-math.inf)
+                    if k_even + Int32(1) >= Int32(self.cfg.tail_len):
+                        s_acc[nt * 4 + 1] = Float32(-math.inf)
+                        s_acc[nt * 4 + 3] = Float32(-math.inf)
+            b0 = [
+                f32x2_to_bf16x2(s_acc[nt * 4 + 0], s_acc[nt * 4 + 1])
+                for nt in range(16)
+            ]
+            b1 = [
+                f32x2_to_bf16x2(s_acc[nt * 4 + 2], s_acc[nt * 4 + 3])
+                for nt in range(16)
+            ]
+            r0 = [
+                max_bf16x2(
+                    max_bf16x2(b0[b * 4 + 0], b0[b * 4 + 1]),
+                    max_bf16x2(b0[b * 4 + 2], b0[b * 4 + 3]),
+                )
+                for b in range(4)
+            ]
+            lm0 = max_bf16x2(max_bf16x2(r0[0], r0[1]), max_bf16x2(r0[2], r0[3]))
+            r1 = [
+                max_bf16x2(
+                    max_bf16x2(b1[b * 4 + 0], b1[b * 4 + 1]),
+                    max_bf16x2(b1[b * 4 + 2], b1[b * 4 + 3]),
+                )
+                for b in range(4)
+            ]
+            lm1 = max_bf16x2(max_bf16x2(r1[0], r1[1]), max_bf16x2(r1[2], r1[3]))
+            rm0, rm1 = dual_bf16x2_group4_max_f32(lm0, lm1)
+            tm0 = ceil_eighth(rm0 * tile_scale)
+            tm1 = ceil_eighth(rm1 * tile_scale)
+
+        if cutlass.const_expr(is_first):
+            new_m0 = tm0
+            new_m1 = tm1
+        else:
+            new_m0 = cute.arch.fmax(m0, tm0)
+            new_m1 = cute.arch.fmax(m1, tm1)
+            do_rescale = Int32(
+                cute.arch.vote_any_sync((new_m0 != m0) | (new_m1 != m1)) != Int32(0)
+            )
+            o_out, acc_scale0, acc_scale1 = rescale_o_branch(
+                [o_regs[i] for i in range(64)],
+                m0 - new_m0,
+                m1 - new_m1,
+                do_rescale,
+            )
+            for i in cutlass.range_constexpr(64):
+                o_regs[i] = o_out[i]
+            row_sum0 = row_sum0 * acc_scale0
+            row_sum1 = row_sum1 * acc_scale1
+            if cutlass.const_expr(self.cfg.demean):
+                ms0_lo = ms0_lo * acc_scale0
+                ms0_hi = ms0_hi * acc_scale0
+                ms1_lo = ms1_lo * acc_scale1
+                ms1_hi = ms1_hi * acc_scale1
+
+        code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
+        code_bias0 = (Float32(0.0) - new_m0) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
+            VC_EXPCAST_CODE_BIAS
+        )
+        code_bias1 = (Float32(0.0) - new_m1) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
+            VC_EXPCAST_CODE_BIAS
+        )
+        sc_b2 = f32x2_to_bf16x2(code_scale, code_scale)
+        bi0_b2 = f32x2_to_bf16x2(code_bias0, code_bias0)
+        bi1_b2 = f32x2_to_bf16x2(code_bias1, code_bias1)
+        if cutlass.const_expr(self.cfg.is_int8_qk):
+            y0 = [
+                bf16x2_fma_clamp128(
+                    f32x2_to_bf16x2(
+                        Float32(s_acc[nt * 4 + 0]), Float32(s_acc[nt * 4 + 1])
+                    ),
+                    sc_b2,
+                    bi0_b2,
+                )
+                for nt in range(16)
+            ]
+            y1 = [
+                bf16x2_fma_clamp128(
+                    f32x2_to_bf16x2(
+                        Float32(s_acc[nt * 4 + 2]), Float32(s_acc[nt * 4 + 3])
+                    ),
+                    sc_b2,
+                    bi1_b2,
+                )
+                for nt in range(16)
+            ]
+        else:
+            y0 = [bf16x2_fma_clamp128(b0[nt], sc_b2, bi0_b2) for nt in range(16)]
+            y1 = [bf16x2_fma_clamp128(b1[nt], sc_b2, bi1_b2) for nt in range(16)]
+
+        for vf in cutlass.range_constexpr(4):
+            for half in cutlass.range_constexpr(2):
+                nt0 = vf * 4 + half * 2
+                nt1 = nt0 + 1
+                p_regs[vf * 4 + half * 2 + 0] = cute.arch.prmt(
+                    y0[nt0], y0[nt1], Int32(0x6420)
+                )
+                p_regs[vf * 4 + half * 2 + 1] = cute.arch.prmt(
+                    y1[nt0], y1[nt1], Int32(0x6420)
+                )
+
+        tile_sum0 = e4m3x4_rowsum_f32(
+            p_regs[0],
+            p_regs[2],
+            p_regs[4],
+            p_regs[6],
+            p_regs[8],
+            p_regs[10],
+            p_regs[12],
+            p_regs[14],
+        )
+        tile_sum1 = e4m3x4_rowsum_f32(
+            p_regs[1],
+            p_regs[3],
+            p_regs[5],
+            p_regs[7],
+            p_regs[9],
+            p_regs[11],
+            p_regs[13],
+            p_regs[15],
+        )
+
+        if cutlass.const_expr(self.cfg.repair_tiles > 0):
+            is_repair = (tile_idx >= Int32(self.cfg.num_whole)) & (
+                tile_idx < Int32(self.cfg.num_whole + self.cfg.repair_tiles)
+            )
+            if not is_repair:
+                row_sum0 = row_sum0 + tile_sum0
+                row_sum1 = row_sum1 + tile_sum1
+        else:
+            row_sum0 = row_sum0 + tile_sum0
+            row_sum1 = row_sum1 + tile_sum1
+
+        if cutlass.const_expr(self.cfg.demean):
+            slot_in_8 = tile_idx & Int32(7)
+            if slot_in_8 == qlane:
+                ms0_lo = tile_sum0
+                ms1_lo = tile_sum1
+            if slot_in_8 == qlane + Int32(4):
+                ms0_hi = tile_sum0
+                ms1_hi = tile_sum1
+
+        return (
+            new_m0,
+            new_m1,
+            row_sum0,
+            row_sum1,
+            ms0_lo,
+            ms1_lo,
+            ms0_hi,
+            ms1_hi,
+        )
+
+    @cute.jit
     def _run_work_tile(
         self,
         cta_tile: Int32,
@@ -1762,24 +2241,26 @@ class VcWarpMmaAttention:
         hh = bh % num_heads
         bb = bh // num_heads
 
+        grp = warp >> Int32(2)
+        pair = warp & Int32(3)
+        bid_wait = Int32(1) + pair + (grp << Int32(2))
+        bid_pass = Int32(5) + pair - (grp << Int32(2))
         m_ld = lane >> Int32(3)
         r_ld = lane & Int32(7)
 
-        sK_base = smem_base + Int32(self.smem["k"])
-        sV_base = smem_base + Int32(self.smem["v"])
-        sMu_base = smem_base + Int32(self.smem["mu"])
-        k_bar_base = smem_base + Int32(self.smem["k_bar"])
-        v_bar_base = smem_base + Int32(self.smem["v_bar"])
+        kv_base = smem_base + Int32(self.smem["kv"])
+        fbar_base = smem_base + Int32(self.smem["fbar"])
+        cnt_base = smem_base + Int32(self.smem["cnt"])
 
         if cutlass.const_expr(self.cfg.is_bf16_qk):
             sK_view = cute.make_tensor(
-                sp + self.smem["k"],
+                sp + self.smem["kv"],
                 cute.make_composed_layout(
                     cute.make_swizzle(3, 4, 3),
                     0,
                     cute.make_layout(
-                        (128, KT, 2, self.k_stages),
-                        stride=(1, 128, 16384, self.cfg.k_stage_bytes),
+                        (128, KT, 2, self.stages),
+                        stride=(1, 128, 16384, self.stage_bytes),
                     ),
                 ),
             )
@@ -1795,13 +2276,13 @@ class VcWarpMmaAttention:
             )
         else:
             sK_view = cute.make_tensor(
-                sp + self.smem["k"],
+                sp + self.smem["kv"],
                 cute.make_composed_layout(
                     cute.make_swizzle(3, 4, 3),
                     0,
                     cute.make_layout(
-                        (128, KT, self.k_stages),
-                        stride=(1, 128, self.cfg.k_stage_bytes),
+                        (128, KT, self.stages),
+                        stride=(1, 128, self.stage_bytes),
                     ),
                 ),
             )
@@ -1815,13 +2296,13 @@ class VcWarpMmaAttention:
             )
 
         sV_view = cute.make_tensor(
-            sp + self.smem["v"],
+            sp + self.smem["kv"] + self.cfg.k_stage_bytes,
             cute.make_composed_layout(
                 cute.make_swizzle(3, 4, 3),
                 0,
                 cute.make_layout(
-                    (128, KT, self.v_stages),
-                    stride=(1, 128, V_STAGE_BYTES),
+                    (128, KT, self.stages),
+                    stride=(1, 128, self.stage_bytes),
                 ),
             ),
         )
@@ -1833,62 +2314,38 @@ class VcWarpMmaAttention:
             cute.group_modes(sV_view, 0, 2),
             cute.group_modes(gV_view, 0, 2),
         )
-
-        k_bar_ptr = cute.recast_ptr(sp + self.smem["k_bar"], dtype=Int64)
-        v_bar_ptr = cute.recast_ptr(sp + self.smem["v_bar"], dtype=Int64)
+        fbar_ptr = cute.recast_ptr(sp + self.smem["fbar"], dtype=Int64)
 
         if tidx == Int32(0):
-            for st in cutlass.range_constexpr(self.k_stages):
+            for st in cutlass.range_constexpr(self.stages):
                 cute.arch.mbarrier_init(
                     cute.make_ptr(
-                        Int64, k_bar_base + Int32(st * 8), cutlass.AddressSpace.smem
+                        Int64, fbar_base + Int32(st * 8), cutlass.AddressSpace.smem
                     ),
                     1,
                 )
-            for st in cutlass.range_constexpr(self.v_stages):
-                cute.arch.mbarrier_init(
-                    cute.make_ptr(
-                        Int64, v_bar_base + Int32(st * 8), cutlass.AddressSpace.smem
-                    ),
-                    1,
-                )
+                cutlass.inttoptr(
+                    cnt_base + Int32(st * 4), mem_space=3, dtype=Int32
+                ).store(Int32(0), alignment=4)
             cute.arch.mbarrier_init_fence()
         cute.arch.sync_threads()
 
-        if warp == Int32(0):
-            for st in cutlass.range_constexpr(self.k_stages):
-                if cutlass.const_expr(st < self.cfg.num_total_tiles):
-                    if lane == Int32(0):
-                        cute.arch.mbarrier_arrive_and_expect_tx(
-                            cute.make_ptr(
-                                Int64,
-                                k_bar_base + Int32(st * 8),
-                                cutlass.AddressSpace.smem,
-                            ),
-                            self.cfg.k_stage_bytes,
-                        )
-                    cute.copy(
+        # Issue initial ring stages on warp 4 while all warps load Q fragments.
+        if warp == Int32(4):
+            for st in cutlass.range_constexpr(self.stages):
+                if cutlass.const_expr(st <= self.cfg.num_total_tiles):
+                    self._issue_stage(
+                        Int32(st),
+                        Int32(st),
+                        lane,
+                        fbar_base,
+                        fbar_ptr,
                         tma_atom_k,
-                        tKgK[(None, Int32(st))],
-                        tKsK[(None, st)],
-                        tma_bar_ptr=k_bar_ptr + st,
-                    )
-            for st in cutlass.range_constexpr(self.v_stages):
-                if cutlass.const_expr(st < self.cfg.num_total_tiles):
-                    if lane == Int32(0):
-                        cute.arch.mbarrier_arrive_and_expect_tx(
-                            cute.make_ptr(
-                                Int64,
-                                v_bar_base + Int32(st * 8),
-                                cutlass.AddressSpace.smem,
-                            ),
-                            V_STAGE_BYTES,
-                        )
-                    cute.copy(
+                        tKgK,
+                        tKsK,
                         tma_atom_v,
-                        tVgV[(None, Int32(st))],
-                        tVsV[(None, st)],
-                        tma_bar_ptr=v_bar_ptr + st,
+                        tVgV,
+                        tVsV,
                     )
 
         qk_k_steps = 8 if self.cfg.is_bf16_qk else 4
@@ -1947,17 +2404,44 @@ class VcWarpMmaAttention:
             row_scale = row_scale * Float32(vc_q_scale[(hh, q_slot)])
 
         k_scale_base = bb * Int32(self.cfg.num_total_tiles)
+        k_scale_ptr = Int64(0)
+        if cutlass.const_expr(self.cfg.is_qk8):
+            k_scale_ptr = Int64(vc_k_scale.iterator.toint()) + Int64(
+                hh * vc_k_scale.shape[1] + k_scale_base
+            ) * Int64(4)
+
+        mu_head_base = Int64(0)
+        if cutlass.const_expr(self.cfg.demean):
+            mu_head_base = Int64(vc_mu.iterator.toint()) + (
+                (Int64(bb) * Int64(self.cfg.num_heads) + Int64(hh))
+                * Int64(self.cfg.num_mu_groups)
+            ) * Int64(2 * MU_OPERAND_BYTES)
+        mu_g_off = Int64((g << Int32(4)) + (qlane << Int32(2)))
+
+        # Apply k -> k ^ ((k & 8) >> 1) to both sK and sV for 0 SMEM bank conflicts.
+        r_k = r_ld ^ ((m_ld & Int32(2)) << Int32(1))
+        r_k_swz = r_k << Int32(4)
+        k_row_in_16 = ((m_ld >> Int32(1)) << Int32(3)) + r_k
+        k_col_sub = (m_ld & Int32(1)) << Int32(4)
+
         v_k16 = lane & Int32(15)
-        v_row_in_32 = (
+        v_row_log = (
             (lane & Int32(16))
             + ((v_k16 >> Int32(2)) << Int32(1))
             + (v_k16 & Int32(1))
             + (((v_k16 & Int32(3)) >> Int32(1)) << Int32(3))
         )
+        v_row_in_32 = v_row_log ^ ((v_row_log & Int32(8)) >> Int32(1))
         v_swz_bits = (v_row_in_32 & Int32(7)) << Int32(4)
 
         o_regs = cute.make_rmem_tensor(cute.make_layout(64), Float32)
         o_regs.fill(0.0)
+        p_regs = cute.make_rmem_tensor(cute.make_layout(16), Int32)
+        if cutlass.const_expr(self.cfg.is_int8_qk):
+            s_acc = cute.make_rmem_tensor(cute.make_layout(64), Int32)
+        else:
+            s_acc = cute.make_rmem_tensor(cute.make_layout(64), Float32)
+
         m0 = Float32(-math.inf)
         m1 = Float32(-math.inf)
         row_sum0 = Float32(0.0)
@@ -1967,378 +2451,287 @@ class VcWarpMmaAttention:
         ms0_hi = Float32(0.0)
         ms1_hi = Float32(0.0)
 
-        for tile_idx in cutlass.range(0, self.cfg.num_total_tiles, unroll=1):
-            ks_idx = tile_idx % Int32(self.k_stages)
-            kp = (tile_idx // Int32(self.k_stages)) & Int32(1)
-            vs_idx = tile_idx % Int32(self.v_stages)
-            vp = (tile_idx // Int32(self.v_stages)) & Int32(1)
+        # Grant initial MMA turn to warps 0..3.
+        if grp != Int32(0):
+            bar_arrive_64(bid_pass)
 
-            mbar_wait(k_bar_base + ks_idx * Int32(8), kp)
-            sK_stage = sK_base + ks_idx * Int32(self.cfg.k_stage_bytes)
-
-            s_f32 = cute.make_rmem_tensor(cute.make_layout(64), Float32)
-            if cutlass.const_expr(self.cfg.is_int8_qk):
-                s_acc = cute.make_rmem_tensor(cute.make_layout(64), Int32)
-                s_acc.fill(0)
-            else:
-                s_acc = s_f32
-                s_acc.fill(0.0)
-            for ks in cutlass.range_constexpr(qk_k_steps):
-                a0 = q_frags[ks * 4 + 0]
-                a1 = q_frags[ks * 4 + 1]
-                a2 = q_frags[ks * 4 + 2]
-                a3 = q_frags[ks * 4 + 3]
-                half_off = Int32((ks >> 2) * 16384)
-                col = (Int32((ks & 3) * 32) + ((m_ld & Int32(1)) << Int32(4))) ^ (
-                    r_ld << Int32(4)
-                )
-                for k_pair in cutlass.range_constexpr(8):
-                    row = Int32(k_pair * 16) + ((m_ld >> Int32(1)) << Int32(3)) + r_ld
-                    b0_lo, b0_hi, b1_lo, b1_hi = ptx_ldmatrix(
-                        sK_stage + half_off + row * Int32(128) + col, False
-                    )
-                    n0 = k_pair * 8
-                    d0, d1, d2, d3 = ptx_mma_sync(
-                        a0,
-                        a1,
-                        a2,
-                        a3,
-                        b0_lo,
-                        b0_hi,
-                        s_acc[n0 + 0],
-                        s_acc[n0 + 1],
-                        s_acc[n0 + 2],
-                        s_acc[n0 + 3],
-                        self.cfg.qk_kind,
-                    )
-                    s_acc[n0 + 0] = d0
-                    s_acc[n0 + 1] = d1
-                    s_acc[n0 + 2] = d2
-                    s_acc[n0 + 3] = d3
-                    n1 = n0 + 4
-                    d4, d5, d6, d7 = ptx_mma_sync(
-                        a0,
-                        a1,
-                        a2,
-                        a3,
-                        b1_lo,
-                        b1_hi,
-                        s_acc[n1 + 0],
-                        s_acc[n1 + 1],
-                        s_acc[n1 + 2],
-                        s_acc[n1 + 3],
-                        self.cfg.qk_kind,
-                    )
-                    s_acc[n1 + 0] = d4
-                    s_acc[n1 + 1] = d5
-                    s_acc[n1 + 2] = d6
-                    s_acc[n1 + 3] = d7
-            if cutlass.const_expr(self.cfg.is_int8_qk):
-                for idx in cutlass.range(64, unroll_full=True):
-                    s_f32[idx] = Float32(s_acc[idx])
-
-            cute.arch.sync_threads()
-            next_k = tile_idx + Int32(self.k_stages)
-            if next_k < Int32(self.cfg.num_total_tiles):
-                if warp == Int32(0):
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    if lane == Int32(0):
-                        cute.arch.mbarrier_arrive_and_expect_tx(
-                            cute.make_ptr(
-                                Int64,
-                                k_bar_base + ks_idx * Int32(8),
-                                cutlass.AddressSpace.smem,
-                            ),
-                            self.cfg.k_stage_bytes,
-                        )
-                    cute.copy(
-                        tma_atom_k,
-                        tKgK[(None, next_k)],
-                        tKsK[(None, ks_idx)],
-                        tma_bar_ptr=k_bar_ptr + ks_idx,
-                    )
-
-            if cutlass.const_expr(self.cfg.has_tail):
-                if tile_idx == Int32(self.cfg.num_total_tiles - 1):
-                    for nt in cutlass.range_constexpr(16):
-                        k_even = Int32(nt * 8) + (qlane << Int32(1))
-                        if k_even >= Int32(self.cfg.tail_len):
-                            s_f32[nt * 4 + 0] = Float32(-math.inf)
-                            s_f32[nt * 4 + 2] = Float32(-math.inf)
-                        if k_even + Int32(1) >= Int32(self.cfg.tail_len):
-                            s_f32[nt * 4 + 1] = Float32(-math.inf)
-                            s_f32[nt * 4 + 3] = Float32(-math.inf)
-
-            tile_scale = row_scale
-            if cutlass.const_expr(self.cfg.is_qk8):
-                tile_scale = row_scale * Float32(
-                    vc_k_scale[(hh, k_scale_base + tile_idx)]
+        # Phase 0: QK(0) + Softmax(0).
+        self._run_mma_phase(
+            q_frags,
+            o_regs,
+            p_regs,
+            s_acc,
+            kv_base,
+            fbar_base,
+            Int32(0),
+            bid_wait,
+            bid_pass,
+            k_row_in_16,
+            k_col_sub,
+            r_k_swz,
+            v_row_in_32,
+            v_swz_bits,
+            do_pv=False,
+            do_qk=True,
+            pass_on_turn=Int32(1),
+        )
+        old0 = atom_add_smem_lane0(cnt_base, lane)
+        ts0 = row_scale
+        if cutlass.const_expr(self.cfg.is_qk8):
+            ts0 = row_scale * cutlass.inttoptr(
+                k_scale_ptr, mem_space=1, dtype=Float32
+            ).load(alignment=4, is_invariant=True)
+        m0, m1, row_sum0, row_sum1, ms0_lo, ms1_lo, ms0_hi, ms1_hi = self._run_softmax(
+            s_acc,
+            o_regs,
+            p_regs,
+            Int32(0),
+            ts0,
+            qlane,
+            m0,
+            m1,
+            row_sum0,
+            row_sum1,
+            ms0_lo,
+            ms1_lo,
+            ms0_hi,
+            ms1_hi,
+            is_first=True,
+            apply_tail=self.cfg.has_tail and (self.cfg.num_total_tiles == 1),
+        )
+        if cutlass.const_expr(self.stages <= self.cfg.num_total_tiles):
+            if (old0 & Int32(7)) == Int32(7):
+                cute.arch.fence_proxy("async.shared", space="cta")
+                self._issue_stage(
+                    Int32(0),
+                    Int32(self.stages),
+                    lane,
+                    fbar_base,
+                    fbar_ptr,
+                    tma_atom_k,
+                    tKgK,
+                    tKsK,
+                    tma_atom_v,
+                    tVgV,
+                    tVsV,
                 )
 
-            lm0 = cute.arch.fmax(s_f32[0], s_f32[1])
-            lm1 = cute.arch.fmax(s_f32[2], s_f32[3])
-            for nt in cutlass.range_constexpr(1, 16):
-                lm0 = cute.arch.fmax(
-                    lm0, cute.arch.fmax(s_f32[nt * 4 + 0], s_f32[nt * 4 + 1])
-                )
-                lm1 = cute.arch.fmax(
-                    lm1, cute.arch.fmax(s_f32[nt * 4 + 2], s_f32[nt * 4 + 3])
-                )
-            tm0 = cute.arch.warp_reduction_max(lm0, threads_in_group=4) * tile_scale
-            tm1 = cute.arch.warp_reduction_max(lm1, threads_in_group=4) * tile_scale
+        # Phases 1 .. num_body_tiles - 1 (tail tile peeled when has_tail).
+        stage = Int32(1)
+        ph = Int32(0)
+        num_body_tiles = (
+            self.cfg.num_total_tiles - 1
+            if (self.cfg.has_tail and self.cfg.num_total_tiles > 1)
+            else self.cfg.num_total_tiles
+        )
+        n_stages = Int32(self.stages)
 
-            if tile_idx == Int32(0):
-                m0 = tm0
-                m1 = tm1
-            else:
-                new_m0 = cute.arch.fmax(m0, tm0)
-                new_m1 = cute.arch.fmax(m1, tm1)
-                acc_scale0 = cute.math.exp2(m0 - new_m0, fastmath=True)
-                acc_scale1 = cute.math.exp2(m1 - new_m1, fastmath=True)
-                for df in cutlass.range_constexpr(16):
-                    o_regs[df * 4 + 0] = o_regs[df * 4 + 0] * acc_scale0
-                    o_regs[df * 4 + 1] = o_regs[df * 4 + 1] * acc_scale0
-                    o_regs[df * 4 + 2] = o_regs[df * 4 + 2] * acc_scale1
-                    o_regs[df * 4 + 3] = o_regs[df * 4 + 3] * acc_scale1
-                row_sum0 = row_sum0 * acc_scale0
-                row_sum1 = row_sum1 * acc_scale1
-                if cutlass.const_expr(self.cfg.demean):
-                    ms0_lo = ms0_lo * acc_scale0
-                    ms0_hi = ms0_hi * acc_scale0
-                    ms1_lo = ms1_lo * acc_scale1
-                    ms1_hi = ms1_hi * acc_scale1
-                m0 = new_m0
-                m1 = new_m1
-
-            code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
-            code_bias0 = (Float32(0.0) - m0) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
-                VC_EXPCAST_CODE_BIAS
+        for k in cutlass.range(1, num_body_tiles, unroll=1):
+            self._run_mma_phase(
+                q_frags,
+                o_regs,
+                p_regs,
+                s_acc,
+                kv_base + stage * Int32(self.stage_bytes),
+                fbar_base + stage * Int32(8),
+                ph,
+                bid_wait,
+                bid_pass,
+                k_row_in_16,
+                k_col_sub,
+                r_k_swz,
+                v_row_in_32,
+                v_swz_bits,
+                do_pv=True,
+                do_qk=True,
+                pass_on_turn=Int32(1),
             )
-            code_bias1 = (Float32(0.0) - m1) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
-                VC_EXPCAST_CODE_BIAS
-            )
-
-            p_regs = cute.make_rmem_tensor(cute.make_layout(16), Int32)
-            s0_acc0 = Int32(0)
-            s0_acc1 = Int32(0)
-            s1_acc0 = Int32(0)
-            s1_acc1 = Int32(0)
-            for vf in cutlass.range_constexpr(4):
-                for half in cutlass.range_constexpr(2):
-                    nt0 = vf * 4 + half * 2
-                    nt1 = nt0 + 1
-                    is_init = (vf == 0) and (half == 0)
-                    c0, c1 = cute.arch.fma_packed_f32x2(
-                        (s_f32[nt0 * 4 + 0], s_f32[nt0 * 4 + 1]),
-                        (code_scale, code_scale),
-                        (code_bias0, code_bias0),
-                    )
-                    c2, c3 = cute.arch.fma_packed_f32x2(
-                        (s_f32[nt1 * 4 + 0], s_f32[nt1 * 4 + 1]),
-                        (code_scale, code_scale),
-                        (code_bias0, code_bias0),
-                    )
-                    w0, s0_acc0, s0_acc1 = expcast_e4m3_quad_relu(
-                        c0, c1, c2, c3, s0_acc0, s0_acc1, is_init
-                    )
-                    p_regs[vf * 4 + half * 2 + 0] = w0
-                    d0, d1 = cute.arch.fma_packed_f32x2(
-                        (s_f32[nt0 * 4 + 2], s_f32[nt0 * 4 + 3]),
-                        (code_scale, code_scale),
-                        (code_bias1, code_bias1),
-                    )
-                    d2, d3 = cute.arch.fma_packed_f32x2(
-                        (s_f32[nt1 * 4 + 2], s_f32[nt1 * 4 + 3]),
-                        (code_scale, code_scale),
-                        (code_bias1, code_bias1),
-                    )
-                    w1, s1_acc0, s1_acc1 = expcast_e4m3_quad_relu(
-                        d0, d1, d2, d3, s1_acc0, s1_acc1, is_init
-                    )
-                    p_regs[vf * 4 + half * 2 + 1] = w1
-
-            s0_a, s0_b = f16x2_to_f32x2(s0_acc0)
-            s0_c, s0_d = f16x2_to_f32x2(s0_acc1)
-            s1_a, s1_b = f16x2_to_f32x2(s1_acc0)
-            s1_c, s1_d = f16x2_to_f32x2(s1_acc1)
-            tile_sum0 = cute.arch.warp_reduction_sum(
-                (s0_a + s0_b) + (s0_c + s0_d), threads_in_group=4
-            )
-            tile_sum1 = cute.arch.warp_reduction_sum(
-                (s1_a + s1_b) + (s1_c + s1_d), threads_in_group=4
-            )
-
-            if cutlass.const_expr(self.cfg.repair_tiles > 0):
-                is_repair = (tile_idx >= Int32(self.cfg.num_whole)) & (
-                    tile_idx < Int32(self.cfg.num_whole + self.cfg.repair_tiles)
-                )
-                if not is_repair:
-                    row_sum0 = row_sum0 + tile_sum0
-                    row_sum1 = row_sum1 + tile_sum1
-            else:
-                row_sum0 = row_sum0 + tile_sum0
-                row_sum1 = row_sum1 + tile_sum1
-
+            old_c = atom_add_smem_lane0(cnt_base + stage * Int32(4), lane)
             if cutlass.const_expr(self.cfg.demean):
-                slot_in_8 = tile_idx & Int32(7)
-                if slot_in_8 == qlane:
-                    ms0_lo = tile_sum0
-                    ms1_lo = tile_sum1
-                if slot_in_8 == qlane + Int32(4):
-                    ms0_hi = tile_sum0
-                    ms1_hi = tile_sum1
-
-            mbar_wait(v_bar_base + vs_idx * Int32(8), vp)
-            sV_stage = sV_base + vs_idx * Int32(V_STAGE_BYTES)
-            for vf in cutlass.range_constexpr(4):
-                p0 = p_regs[vf * 4 + 0]
-                p1 = p_regs[vf * 4 + 1]
-                p2 = p_regs[vf * 4 + 2]
-                p3 = p_regs[vf * 4 + 3]
-                v_row_addr = sV_stage + (Int32(vf * 32) + v_row_in_32) * Int32(128)
-                for d_pair in cutlass.range_constexpr(8):
-                    v_col_swz = Int32(d_pair * 16) ^ v_swz_bits
-                    v0, v1, v2, v3 = ptx_ldmatrix(v_row_addr + v_col_swz, True)
-                    o0 = d_pair * 8
-                    r0, r1, r2, r3 = ptx_mma_sync(
-                        p0,
-                        p1,
-                        p2,
-                        p3,
-                        v0,
-                        v2,
-                        o_regs[o0 + 0],
-                        o_regs[o0 + 1],
-                        o_regs[o0 + 2],
-                        o_regs[o0 + 3],
-                        "e4m3",
-                    )
-                    o_regs[o0 + 0] = r0
-                    o_regs[o0 + 1] = r1
-                    o_regs[o0 + 2] = r2
-                    o_regs[o0 + 3] = r3
-                    o1 = o0 + 4
-                    r4, r5, r6, r7 = ptx_mma_sync(
-                        p0,
-                        p1,
-                        p2,
-                        p3,
-                        v1,
-                        v3,
-                        o_regs[o1 + 0],
-                        o_regs[o1 + 1],
-                        o_regs[o1 + 2],
-                        o_regs[o1 + 3],
-                        "e4m3",
-                    )
-                    o_regs[o1 + 0] = r4
-                    o_regs[o1 + 1] = r5
-                    o_regs[o1 + 2] = r6
-                    o_regs[o1 + 3] = r7
-
-            cute.arch.sync_threads()
-            next_v = tile_idx + Int32(self.v_stages)
-            if next_v < Int32(self.cfg.num_total_tiles):
-                if warp == Int32(0):
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    if lane == Int32(0):
-                        cute.arch.mbarrier_arrive_and_expect_tx(
-                            cute.make_ptr(
-                                Int64,
-                                v_bar_base + vs_idx * Int32(8),
-                                cutlass.AddressSpace.smem,
-                            ),
-                            V_STAGE_BYTES,
-                        )
-                    cute.copy(
-                        tma_atom_v,
-                        tVgV[(None, next_v)],
-                        tVsV[(None, vs_idx)],
-                        tma_bar_ptr=v_bar_ptr + vs_idx,
-                    )
-
-            if cutlass.const_expr(self.cfg.demean):
-                is_mean_step = ((tile_idx & Int32(7)) == Int32(7)) | (
-                    tile_idx == Int32(self.cfg.num_total_tiles - 1)
+                do_mean = Int32((k & Int32(7)) == Int32(0))
+                self._run_mean_l1(
+                    o_regs,
+                    mu_head_base,
+                    (k >> Int32(3)) - Int32(1),
+                    mu_g_off,
+                    ms0_lo,
+                    ms1_lo,
+                    ms0_hi,
+                    ms1_hi,
+                    do_mean,
                 )
-                if is_mean_step:
-                    op_idx = tile_idx >> Int32(3)
-                    mu_group = op_idx >> Int32(1)
-                    mu_op = op_idx & Int32(1)
-                    mu_base = (
-                        Int64(vc_mu.iterator.toint())
-                        + (
-                            (Int64(bb) * Int64(self.cfg.num_heads) + Int64(hh))
-                            * Int64(self.cfg.num_mu_groups)
-                            + Int64(mu_group)
-                        )
-                        * Int64(2 * MU_OPERAND_BYTES)
-                        + Int64(mu_op * MU_OPERAND_BYTES)
-                    )
-                    mu_vec = cutlass.inttoptr(
-                        mu_base + Int64(tidx * 16), mem_space=1, dtype=Int32
-                    ).load(count=4, alignment=16, is_invariant=True)
-                    cutlass.inttoptr(
-                        sMu_base + tidx * Int32(16), mem_space=3, dtype=Int32
-                    ).store(mu_vec, alignment=16)
-                    cute.arch.sync_threads()
-
-                    ma0 = split_bf16_hi_lo_word(ms0_lo)
-                    ma1 = split_bf16_hi_lo_word(ms1_lo)
-                    ma2 = split_bf16_hi_lo_word(ms0_hi)
-                    ma3 = split_bf16_hi_lo_word(ms1_hi)
-                    mu_lane_off = (
-                        ((m_ld >> Int32(1)) << Int32(8))
-                        + ((m_ld & Int32(1)) << Int32(7))
-                        + (r_ld << Int32(4))
-                    )
-                    for d_pair in cutlass.range_constexpr(8):
-                        b0_lo, b0_hi, b1_lo, b1_hi = ptx_ldmatrix(
-                            sMu_base + Int32(d_pair * 512) + mu_lane_off, False
-                        )
-                        o0 = d_pair * 8
-                        r0, r1, r2, r3 = ptx_mma_sync(
-                            ma0,
-                            ma1,
-                            ma2,
-                            ma3,
-                            b0_lo,
-                            b0_hi,
-                            o_regs[o0 + 0],
-                            o_regs[o0 + 1],
-                            o_regs[o0 + 2],
-                            o_regs[o0 + 3],
-                            "bf16",
-                        )
-                        o_regs[o0 + 0] = r0
-                        o_regs[o0 + 1] = r1
-                        o_regs[o0 + 2] = r2
-                        o_regs[o0 + 3] = r3
-                        o1 = o0 + 4
-                        r4, r5, r6, r7 = ptx_mma_sync(
-                            ma0,
-                            ma1,
-                            ma2,
-                            ma3,
-                            b1_lo,
-                            b1_hi,
-                            o_regs[o1 + 0],
-                            o_regs[o1 + 1],
-                            o_regs[o1 + 2],
-                            o_regs[o1 + 3],
-                            "bf16",
-                        )
-                        o_regs[o1 + 0] = r4
-                        o_regs[o1 + 1] = r5
-                        o_regs[o1 + 2] = r6
-                        o_regs[o1 + 3] = r7
-
+                if do_mean != Int32(0):
                     ms0_lo = Float32(0.0)
                     ms1_lo = Float32(0.0)
                     ms0_hi = Float32(0.0)
                     ms1_hi = Float32(0.0)
-                    if tile_idx + Int32(1) < Int32(self.cfg.num_total_tiles):
-                        cute.arch.sync_threads()
+            tile_scale = row_scale
+            if cutlass.const_expr(self.cfg.is_qk8):
+                tile_scale = row_scale * cutlass.inttoptr(
+                    k_scale_ptr + Int64(k) * Int64(4), mem_space=1, dtype=Float32
+                ).load(alignment=4, is_invariant=True)
+            m0, m1, row_sum0, row_sum1, ms0_lo, ms1_lo, ms0_hi, ms1_hi = (
+                self._run_softmax(
+                    s_acc,
+                    o_regs,
+                    p_regs,
+                    k,
+                    tile_scale,
+                    qlane,
+                    m0,
+                    m1,
+                    row_sum0,
+                    row_sum1,
+                    ms0_lo,
+                    ms1_lo,
+                    ms0_hi,
+                    ms1_hi,
+                    is_first=False,
+                    apply_tail=False,
+                )
+            )
+            if (old_c & Int32(7)) == Int32(7):
+                next_phase = k + n_stages
+                if next_phase <= Int32(self.cfg.num_total_tiles):
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    self._issue_stage(
+                        stage,
+                        next_phase,
+                        lane,
+                        fbar_base,
+                        fbar_ptr,
+                        tma_atom_k,
+                        tKgK,
+                        tKsK,
+                        tma_atom_v,
+                        tVgV,
+                        tVsV,
+                    )
+            stage = stage + Int32(1)
+            if stage == n_stages:
+                stage = Int32(0)
+                ph = ph ^ Int32(1)
+
+        # Peeled tail phase k = N - 1 when has_tail and N > 1.
+        if cutlass.const_expr(self.cfg.has_tail and self.cfg.num_total_tiles > 1):
+            k_tail = Int32(self.cfg.num_total_tiles - 1)
+            self._run_mma_phase(
+                q_frags,
+                o_regs,
+                p_regs,
+                s_acc,
+                kv_base + stage * Int32(self.stage_bytes),
+                fbar_base + stage * Int32(8),
+                ph,
+                bid_wait,
+                bid_pass,
+                k_row_in_16,
+                k_col_sub,
+                r_k_swz,
+                v_row_in_32,
+                v_swz_bits,
+                do_pv=True,
+                do_qk=True,
+                pass_on_turn=Int32(1),
+            )
+            old_t = atom_add_smem_lane0(cnt_base + stage * Int32(4), lane)
+            if cutlass.const_expr(
+                self.cfg.demean and ((self.cfg.num_total_tiles - 1) & 7) == 0
+            ):
+                self._run_mean_l1(
+                    o_regs,
+                    mu_head_base,
+                    Int32(((self.cfg.num_total_tiles - 1) >> 3) - 1),
+                    mu_g_off,
+                    ms0_lo,
+                    ms1_lo,
+                    ms0_hi,
+                    ms1_hi,
+                    Int32(1),
+                )
+                ms0_lo = Float32(0.0)
+                ms1_lo = Float32(0.0)
+                ms0_hi = Float32(0.0)
+                ms1_hi = Float32(0.0)
+            ts_tail = row_scale
+            if cutlass.const_expr(self.cfg.is_qk8):
+                ts_tail = row_scale * cutlass.inttoptr(
+                    k_scale_ptr + Int64(k_tail) * Int64(4), mem_space=1, dtype=Float32
+                ).load(alignment=4, is_invariant=True)
+            m0, m1, row_sum0, row_sum1, ms0_lo, ms1_lo, ms0_hi, ms1_hi = (
+                self._run_softmax(
+                    s_acc,
+                    o_regs,
+                    p_regs,
+                    k_tail,
+                    ts_tail,
+                    qlane,
+                    m0,
+                    m1,
+                    row_sum0,
+                    row_sum1,
+                    ms0_lo,
+                    ms1_lo,
+                    ms0_hi,
+                    ms1_hi,
+                    is_first=False,
+                    apply_tail=True,
+                )
+            )
+            if (old_t & Int32(7)) == Int32(7):
+                next_phase = k_tail + n_stages
+                if next_phase <= Int32(self.cfg.num_total_tiles):
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    self._issue_stage(
+                        stage,
+                        next_phase,
+                        lane,
+                        fbar_base,
+                        fbar_ptr,
+                        tma_atom_k,
+                        tKgK,
+                        tKsK,
+                        tma_atom_v,
+                        tVgV,
+                        tVsV,
+                    )
+            stage = stage + Int32(1)
+            if stage == n_stages:
+                stage = Int32(0)
+                ph = ph ^ Int32(1)
+
+        # Final phase k = N: PV(N - 1) and final mean step. Only grp 0 passes turn.
+        self._run_mma_phase(
+            q_frags,
+            o_regs,
+            p_regs,
+            s_acc,
+            kv_base + stage * Int32(self.stage_bytes),
+            fbar_base + stage * Int32(8),
+            ph,
+            bid_wait,
+            bid_pass,
+            k_row_in_16,
+            k_col_sub,
+            r_k_swz,
+            v_row_in_32,
+            v_swz_bits,
+            do_pv=True,
+            do_qk=False,
+            pass_on_turn=Int32(grp == Int32(0)),
+        )
+        if cutlass.const_expr(self.cfg.demean):
+            self._run_mean_l1(
+                o_regs,
+                mu_head_base,
+                Int32((self.cfg.num_total_tiles - 1) >> 3),
+                mu_g_off,
+                ms0_lo,
+                ms1_lo,
+                ms0_hi,
+                ms1_hi,
+                Int32(1),
+            )
 
         cute.arch.sync_threads()
         store_epilogue_rows(

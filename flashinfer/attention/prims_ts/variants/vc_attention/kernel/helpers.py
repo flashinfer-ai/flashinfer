@@ -640,10 +640,241 @@ def ld_smem_f32x4(addr: Int32) -> tuple[Float32, Float32, Float32, Float32]:
     )
 
 
+@dsl_user_op
+def mma_mean_l1_branch(
+    o_vals,
+    mu_op_base,
+    ma0,
+    ma1,
+    ma2,
+    ma3,
+    do_mean,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Run one 8-tile BF16 mean MMA from L1-cached ``vc_mu`` behind a uniform branch."""
+    elem_ty = T.f32()
+    ret = ir.Type.parse("!llvm.struct<(" + ",".join([str(elem_ty)] * 64) + ")>")
+    constraints = ",".join(
+        ["=&f"] * 64 + ["l", "r", "r", "r", "r", "r"] + [str(i) for i in range(64)]
+    )
+    operands = [
+        Int64(mu_op_base).ir_value(loc=loc, ip=ip),
+        Int32(ma0).ir_value(loc=loc, ip=ip),
+        Int32(ma1).ir_value(loc=loc, ip=ip),
+        Int32(ma2).ir_value(loc=loc, ip=ip),
+        Int32(ma3).ir_value(loc=loc, ip=ip),
+        Int32(do_mean).ir_value(loc=loc, ip=ip),
+    ] + [Float32(x).ir_value(loc=loc, ip=ip) for x in o_vals]
+    lines = [
+        "{",
+        ".reg .b32 b<32>;",
+        "MF_T: .branchtargets MF_SKIP, MF_DO;",
+        "brx.idx.uni $69, MF_T;",
+        "MF_DO:",
+    ]
+    for dp in range(8):
+        off = dp * 512
+        lines.append(f"ld.global.nc.b32 b{dp * 4 + 0}, [$64+{off + 0}];")
+        lines.append(f"ld.global.nc.b32 b{dp * 4 + 1}, [$64+{off + 128}];")
+        lines.append(f"ld.global.nc.b32 b{dp * 4 + 2}, [$64+{off + 256}];")
+        lines.append(f"ld.global.nc.b32 b{dp * 4 + 3}, [$64+{off + 384}];")
+    for dp in range(8):
+        o0 = dp * 8
+        o1 = o0 + 4
+        lines.append(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            f"{{${o0},${o0 + 1},${o0 + 2},${o0 + 3}}}, "
+            "{$65,$66,$67,$68}, "
+            f"{{b{dp * 4 + 0},b{dp * 4 + 1}}}, "
+            f"{{${o0},${o0 + 1},${o0 + 2},${o0 + 3}}};"
+        )
+        lines.append(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            f"{{${o1},${o1 + 1},${o1 + 2},${o1 + 3}}}, "
+            "{$65,$66,$67,$68}, "
+            f"{{b{dp * 4 + 2},b{dp * 4 + 3}}}, "
+            f"{{${o1},${o1 + 1},${o1 + 2},${o1 + 3}}};"
+        )
+    lines += ["MF_SKIP:", "}"]
+    struct_val = llvm.inline_asm(
+        ret,
+        operands,
+        "\n".join(lines),
+        constraints,
+        has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return [
+        Float32(llvm.extractvalue(elem_ty, struct_val, [i], loc=loc, ip=ip))
+        for i in range(64)
+    ]
+
+
+@dsl_user_op
+def rescale_o_branch(
+    o_vals,
+    d0,
+    d1,
+    do_rescale,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Rescale 64 O accumulators by ``2^d0`` / ``2^d1`` behind a uniform branch."""
+    elem_ty = T.f32()
+    ret = ir.Type.parse("!llvm.struct<(" + ",".join([str(elem_ty)] * 66) + ")>")
+    constraints = ",".join(["=&f"] * 66 + ["f", "f", "r"] + [str(i) for i in range(64)])
+    operands = [
+        Float32(d0).ir_value(loc=loc, ip=ip),
+        Float32(d1).ir_value(loc=loc, ip=ip),
+        Int32(do_rescale).ir_value(loc=loc, ip=ip),
+    ] + [Float32(x).ir_value(loc=loc, ip=ip) for x in o_vals]
+    lines = [
+        "{",
+        "mov.f32 $64, 0f3F800000;",
+        "mov.f32 $65, 0f3F800000;",
+        "RS_T: .branchtargets RS_SKIP, RS_DO;",
+        "brx.idx.uni $68, RS_T;",
+        "RS_DO:",
+        "ex2.approx.ftz.f32 $64, $66;",
+        "ex2.approx.ftz.f32 $65, $67;",
+    ]
+    for df in range(16):
+        b = df * 4
+        lines.append(f"mul.rn.f32 ${b + 0}, ${b + 0}, $64;")
+        lines.append(f"mul.rn.f32 ${b + 1}, ${b + 1}, $64;")
+        lines.append(f"mul.rn.f32 ${b + 2}, ${b + 2}, $65;")
+        lines.append(f"mul.rn.f32 ${b + 3}, ${b + 3}, $65;")
+    lines += ["RS_SKIP:", "}"]
+    struct_val = llvm.inline_asm(
+        ret,
+        operands,
+        "\n".join(lines),
+        constraints,
+        has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    o_out = [
+        Float32(llvm.extractvalue(elem_ty, struct_val, [i], loc=loc, ip=ip))
+        for i in range(64)
+    ]
+    s0 = Float32(llvm.extractvalue(elem_ty, struct_val, [64], loc=loc, ip=ip))
+    s1 = Float32(llvm.extractvalue(elem_ty, struct_val, [65], loc=loc, ip=ip))
+    return o_out, s0, s1
+
+
 @cute.jit
 def mbar_arrive(bar_addr: Int32) -> None:
     """Arrive on shared-memory mbarrier at byte address ``bar_addr``."""
     cute.arch.mbarrier_arrive(cute.make_ptr(Int64, bar_addr, cutlass.AddressSpace.smem))
+
+
+@cute.jit
+def bar_sync_64(bid: Int32) -> None:
+    """Synchronize a 64-thread warp pair on named barrier ``bid``."""
+    cute.arch.inline_ptx("bar.sync {$r0}, 64;", read_only_args=[bid])
+
+
+@cute.jit
+def bar_arrive_64(bid: Int32) -> None:
+    """Signal a 64-thread warp pair named barrier ``bid`` without blocking."""
+    cute.arch.inline_ptx("bar.arrive {$r0}, 64;", read_only_args=[bid])
+
+
+@cute.jit
+def atom_add_smem_lane0(addr: Int32, lane: Int32) -> Int32:
+    """Increment shared-memory uint32 at ``addr`` on lane 0 and broadcast old value."""
+    cute.arch.sync_warp()
+    return cute.arch.inline_ptx(
+        """
+        {
+            .reg .pred p;
+            .reg .u32 old;
+            mov.u32 old, 0;
+            setp.eq.u32 p, {$r1}, 0;
+            @p atom.shared.add.u32 old, [{$r0}], 1;
+            shfl.sync.idx.b32 {$w0}, old, 0, 0x1f, 0xffffffff;
+        }""",
+        write_only_types=[Int32],
+        read_only_args=[addr, lane],
+    )
+
+
+@cute.jit
+def e4m3x4_rowsum_f32(
+    w0: Int32,
+    w1: Int32,
+    w2: Int32,
+    w3: Int32,
+    w4: Int32,
+    w5: Int32,
+    w6: Int32,
+    w7: Int32,
+) -> Float32:
+    """Sum 32 E4M3 probabilities packed in 8 u32 words across a 4-lane quad."""
+    return cute.arch.inline_ptx(
+        """
+        {
+            .reg .b16 lo, hi;
+            .reg .b32 a0, a1, h0, h1;
+            .reg .f32 f0, f1, s, t;
+            mov.b32 {lo, hi}, {$r0};
+            cvt.rn.f16x2.e4m3x2 a0, lo;
+            cvt.rn.f16x2.e4m3x2 a1, hi;
+            mov.b32 {lo, hi}, {$r1};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            mov.b32 {lo, hi}, {$r2};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            mov.b32 {lo, hi}, {$r3};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            mov.b32 {lo, hi}, {$r4};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            mov.b32 {lo, hi}, {$r5};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            mov.b32 {lo, hi}, {$r6};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            mov.b32 {lo, hi}, {$r7};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            add.f16x2 a0, a0, a1;
+            mov.b32 {lo, hi}, a0;
+            cvt.f32.f16 f0, lo;
+            cvt.f32.f16 f1, hi;
+            add.f32 s, f0, f1;
+            shfl.sync.bfly.b32 t, s, 1, 0x1f, 0xffffffff;
+            add.f32 s, s, t;
+            shfl.sync.bfly.b32 t, s, 2, 0x1f, 0xffffffff;
+            add.f32 {$w0}, s, t;
+        }""",
+        write_only_types=[Float32],
+        read_only_args=[w0, w1, w2, w3, w4, w5, w6, w7],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -816,10 +1047,14 @@ __all__ = [
     "WGMMA_O_ACC_BYTES",
     "WGMMA_O_FLUSH_PERIOD",
     "WGMMA_THREADS",
+    "atom_add_smem_lane0",
+    "bar_arrive_64",
+    "bar_sync_64",
     "bf16x2_fma_clamp128",
     "ceil_eighth",
     "dual_bf16x2_group4_max_f32",
     "dual_i32_group4_max",
+    "e4m3x4_rowsum_f32",
     "f32x2_to_bf16x2",
     "ld_smem_f32x4",
     "make_kv_tma_atoms",
@@ -827,11 +1062,13 @@ __all__ = [
     "max_bf16x2",
     "mbar_arrive",
     "mbar_wait",
+    "mma_mean_l1_branch",
     "ptx_ldmatrix",
     "ptx_ldmatrix_x4_trans",
     "ptx_mma_sync",
     "ptx_stmatrix_x4",
     "ptx_wgmma_rs",
+    "rescale_o_branch",
     "st_smem_f32x4",
     "store_epilogue_rows",
     "transpose_v_tile_smem_128",
