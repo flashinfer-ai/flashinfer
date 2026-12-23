@@ -1453,6 +1453,127 @@ def test_gdn_decode_fi_trace():
     assert axes["batch_size"]["type"] == "var"
 
 
+@pytest.mark.parametrize("pretranspose", [False, True])
+@pytest.mark.parametrize("normalize,scale", [(True, None), (False, 0.25), (True, 0.0)])
+def test_gdn_decode_trace_replays_direct_state(pretranspose, normalize, scale):
+    from flashinfer.gdn_decode import (
+        gated_delta_rule_decode,
+        gated_delta_rule_decode_pretranspose,
+    )
+
+    # The two layouts have identical shapes. Use a nonsymmetric state and
+    # non-unit q and k so both the orientation and normalization are observable.
+    q = torch.zeros(1, 1, 1, 128, dtype=torch.bfloat16)
+    k, v = torch.zeros_like(q), torch.zeros_like(q)
+    q[..., 0], k[..., 1], v[..., 0] = 2, 3, 4
+    state = torch.zeros(1, 1, 128, 128)
+    state[..., 0, 1], state[..., 1, 0] = 6, 2
+    gate = torch.zeros(1, 1, 1, dtype=q.dtype)
+    args = dict(
+        q=q,
+        k=k,
+        v=v,
+        state=state,
+        A_log=torch.zeros(1),
+        a=gate,
+        dt_bias=torch.zeros(1),
+        b=gate,
+        scale=scale,
+    )
+    if not normalize:
+        args["use_qk_l2norm"] = False
+    if pretranspose:
+        args["state"] = state.transpose(-1, -2).contiguous()
+        api = gated_delta_rule_decode_pretranspose
+        ref_name = "_gdn_decode_pretranspose_reference"
+    else:
+        api = gated_delta_rule_decode
+        ref_name = "_gdn_decode_reference"
+    definition = api.fi_trace(**args)
+    namespace = {}
+    exec(definition["reference"], namespace)
+    output, updated = namespace[ref_name](**args)
+
+    # Both decay and beta are 1/2. Only row 1 receives the delta update.
+    q0, k1 = (1, 1) if normalize else (2, 3)
+    expected = state * 0.5
+    expected[..., 1, 0] += k1 * 0.5 * (4 - k1)
+    if pretranspose:
+        expected = expected.transpose(-1, -2)
+    torch.testing.assert_close(updated, expected)
+    result = torch.zeros_like(q)
+    result[..., 1] = 3 * q0 * (128**-0.5 if scale is None else scale)
+    torch.testing.assert_close(output, result)
+    assert "use_qk_l2norm" in definition["inputs"]
+    prefix = "gdn_decode_pretranspose" if pretranspose else "gdn_decode"
+    assert definition["name"].startswith(prefix + "_qk")
+
+
+@pytest.mark.parametrize("pretranspose", [False, True])
+def test_gdn_decode_trace_output_buffer_dtype(pretranspose):
+    from flashinfer.gdn_decode import (
+        gated_delta_rule_decode,
+        gated_delta_rule_decode_pretranspose,
+    )
+
+    decode = (
+        gated_delta_rule_decode_pretranspose
+        if pretranspose
+        else gated_delta_rule_decode
+    )
+    args = decode.fi_init(batch_size=2, device="cpu")
+    for name in ("q", "k", "v"):
+        args[name] = args[name].half()
+    output = torch.empty_like(args["v"])
+    assert (
+        decode.fi_trace(**args, output=output)["outputs"]["output"]["dtype"]
+        == "float16"
+    )
+    assert decode.fi_trace(**args, output=output.bfloat16()) == {}
+
+
+@pytest.mark.parametrize("pretranspose", [False, True])
+def test_gdn_decode_trace_skips_rectangular_state(pretranspose):
+    from flashinfer.gdn_decode import (
+        gated_delta_rule_decode,
+        gated_delta_rule_decode_pretranspose,
+    )
+
+    decode = (
+        gated_delta_rule_decode_pretranspose
+        if pretranspose
+        else gated_delta_rule_decode
+    )
+    args = decode.fi_init(batch_size=2, device="cpu")
+    assert decode.fi_trace(**args)
+    batch, _, heads, _ = args["v"].shape
+    key_size = args["q"].shape[-1]
+    value_size = 2 * key_size
+    args["v"] = args["v"].new_empty(batch, 1, heads, value_size)
+    dims = (value_size, key_size) if pretranspose else (key_size, value_size)
+    args["state"] = args["state"].new_empty(batch, heads, *dims)
+    assert decode.fi_trace(**args) == {}
+
+
+def test_gdn_pretranspose_skips_calls_without_a_direct_single_token_update():
+    from flashinfer.gdn_decode import gated_delta_rule_decode_pretranspose as decode
+
+    args = decode.fi_init(batch_size=2, device="cpu")
+    assert decode.fi_trace(**args, disable_state_update=True) == {}
+    pool = args.pop("state")
+    assert (
+        decode.fi_trace(
+            **args,
+            state=None,
+            initial_state=pool,
+            initial_state_indices=torch.arange(2, dtype=torch.int32),
+        )
+        == {}
+    )
+    args["q"] = args["q"].expand(-1, 2, -1, -1)
+    assert decode.fi_trace(**args, state=pool) == {}
+
+
 # ---------------------------------------------------------------------------
 # Named tensor layer: verify refine_names is applied
 # ---------------------------------------------------------------------------

@@ -55,6 +55,7 @@ except (ImportError, RuntimeError):
 try:
     from .api_logging import flashinfer_api
     from .trace.templates.gdn import (
+        gated_delta_rule_decode_pretranspose_trace,
         gated_delta_rule_decode_trace,
         gdn_mtp_trace,
         gdn_replayssm_commit_trace,
@@ -63,6 +64,7 @@ try:
     _FLASHINFER_AVAILABLE = True
 except ImportError:
     _FLASHINFER_AVAILABLE = False
+    gated_delta_rule_decode_pretranspose_trace = None  # type: ignore[assignment]
     gated_delta_rule_decode_trace = None  # type: ignore[assignment]
     gdn_mtp_trace = None  # type: ignore[assignment]
     gdn_replayssm_commit_trace = None  # type: ignore[assignment]
@@ -1031,7 +1033,7 @@ def _run_cake_gdn_decode_nontranspose(
 # ============================================================================
 
 
-@flashinfer_api(trace=gated_delta_rule_decode_trace)
+@flashinfer_api(trace=gated_delta_rule_decode_pretranspose_trace)
 def gated_delta_rule_decode_pretranspose(
     q: torch.Tensor,
     k: torch.Tensor,
