@@ -2377,6 +2377,13 @@ def _dit_ln_check_strided_tensor(
             f"Passing a contiguous tensor will cause incorrect results. "
             f"Use temb.chunk(6, dim=2)[i].squeeze(2) to get the correct stride."
         )
+    if tensor.ndim == 3 and tensor.shape[0] > 1:
+        expected_batch_stride = tensor.shape[1] * expected_row_stride
+        if tensor.stride(0) != expected_batch_stride:
+            raise ValueError(
+                f"{name} batch stride must be {expected_batch_stride} "
+                f"(seq_len * 6 * hidden_dim), got {tensor.stride(0)}."
+            )
 
 
 def _dit_ln_check_bias_tensor(
