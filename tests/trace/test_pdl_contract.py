@@ -26,6 +26,7 @@ import torch
 import flashinfer
 from flashinfer.trace.template import Tensor, TraceTemplate
 from flashinfer.trace.templates import gemm as gemm_templates
+from flashinfer.trace.templates import moe as moe_templates
 from flashinfer.trace.templates import norm as norm_templates
 from flashinfer.trace.templates import quantize as quantize_templates
 from flashinfer.trace.templates.page import tgv_gemm_sm100_trace
@@ -124,12 +125,25 @@ def _scale(inputs):
     return torch.rand(1, dtype=torch.float32, device="cuda") + 0.5
 
 
+def _moe_output(inputs):
+    seq_len = inputs["routing_logits"].shape[0]
+    hidden_size = inputs["gemm2_weights"].shape[1]
+    return torch.empty(seq_len, hidden_size, dtype=torch.bfloat16, device="cuda")
+
+
 def _row_scale(inputs):
     batch_size = inputs["logits"].shape[0]
     return torch.rand(batch_size, dtype=torch.float32, device="cuda") + 0.5
 
 
 _LOW_M = (dict(M=1), dict(M=8), dict(M=32))
+_MOE_SIZES = dict(hidden_size=2048, intermediate_size=1024)
+_FP8_MOE_AXES = tuple(dict(seq_len=n, **_MOE_SIZES) for n in (1, 33))
+# The FP4 template's init builds swizzled activation scales, whose rows are
+# padded to a multiple of 128.
+_FP4_MOE_AXES = (dict(seq_len=128, **_MOE_SIZES),)
+# The trtllm-gen fused MoE kernels exist for these GPUs only.
+_TRTLLM_MOE_CCS = (100, 103)
 # The FP4 quantizers raise RuntimeError below SM100, which is not a skip. The
 # mm_fp4 template's init quantizes its inputs with them.
 _FP4_QUANTIZE_CCS = (100, 103, 107, 110, 120, 121)
@@ -256,6 +270,24 @@ _PDL_APIS = [
         softmax_trace,
         axes=tuple(dict(batch_size=b, vocab_size=32000) for b in (1, 8)),
         extra_inputs={"temperature": _row_scale},
+    ),
+    PdlApi(
+        "trtllm_fp4_block_scale_moe",
+        flashinfer.fused_moe.trtllm_fp4_block_scale_moe,
+        moe_templates.trtllm_fp4_block_scale_moe_ds_routing_trace,
+        axes=_FP4_MOE_AXES,
+        extra_inputs={"output": _moe_output},
+        required=("output",),
+        compute_capabilities=_TRTLLM_MOE_CCS,
+    ),
+    PdlApi(
+        "trtllm_fp8_block_scale_moe",
+        flashinfer.fused_moe.trtllm_fp8_block_scale_moe,
+        moe_templates.trtllm_fp8_block_scale_moe_ds_routing_trace,
+        axes=_FP8_MOE_AXES,
+        extra_inputs={"output": _moe_output},
+        required=("output",),
+        compute_capabilities=_TRTLLM_MOE_CCS,
     ),
 ]
 
