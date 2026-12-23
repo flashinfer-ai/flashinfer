@@ -3,6 +3,7 @@ from .gemm_base import bmm_bf16 as bmm_bf16
 from .gemm_base import bmm_fp8 as bmm_fp8
 from .gemm_base import bmm_mxfp8 as bmm_mxfp8
 from .gemm_base import gemm_alpha_beta as gemm_alpha_beta
+from .gemm_base import is_mm_bf16_tactic_supported as is_mm_bf16_tactic_supported
 from .gemm_base import masked_bmm as masked_bmm
 from .gemm_base import masked_scaled_bmm as masked_scaled_bmm
 from .gemm_base import mm_bf16 as mm_bf16
@@ -124,6 +125,7 @@ _cute_dsl_kernels = []
 try:
     from flashinfer.cute_dsl.availability import (
         is_cute_dsl_available,
+        is_cute_dsl_experimental_available,
         is_rubin_cute_dsl_available,
     )
 
@@ -138,13 +140,27 @@ try:
         from .kernels.cute_dsl.low_latency_blockscaled_gemm import (
             LowLatencyBlockscaledGemmKernel as LowLatencyBlockscaledGemmKernel,
         )
+        from .kernels.dense_bf16_gemm_direct import (
+            DirectTactic as DirectTactic,
+        )
 
         _cute_dsl_kernels = [
             "grouped_gemm_nt_masked",
             "Sm100BlockScaledPersistentDenseGemmKernel",
             "create_scale_factor_tensor",
             "LowLatencyBlockscaledGemmKernel",
+            "DirectTactic",
         ]
+
+        if is_cute_dsl_experimental_available():
+            from .kernels.dense_bf16_gemm_sm100_splitk import (
+                SplitKTactic as SplitKTactic,
+            )
+            from .kernels.dense_bf16_gemm_warp_splitk import (
+                WarpSplitKTactic as WarpSplitKTactic,
+            )
+
+            _cute_dsl_kernels.extend(["SplitKTactic", "WarpSplitKTactic"])
 
         # The SM107 kernel imports cutlass.utils.rubin_helpers at module scope,
         # which only exists from CuTe DSL 4.8. Gate it separately and extend the
@@ -205,6 +221,7 @@ __all__ = (
         "bmm_bf16",
         "bmm_fp8",
         "bmm_mxfp8",
+        "is_mm_bf16_tactic_supported",
         "mm_bf16",
         "mm_fp4",
         "mm_fp8",

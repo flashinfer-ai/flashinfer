@@ -50,15 +50,19 @@ _CTA_K = 128
 #: Kernel-M tiles; 64 increases CTA count for low-M decode shapes.
 _SUPPORTED_MMA_M = (64, 128)
 
-#: Kernel-N carries public M; one token tile of up to 128.
-# With _MAX_M = 32, mma_n 40..128 is only reachable via explicit tactics here.
+#: Kernel-N carries public M; a larger M runs more token tiles.
 _SUPPORTED_MMA_N = tuple(range(8, 129, 8))
 
 #: Physical cluster-K sizes; split 1 compiles out the DSMEM path.
 _SUPPORTED_SPLIT_K = (1, 2, 3, 4, 8)
 
-#: Largest public M this low-M policy serves.
-_MAX_M = 32
+#: Largest public M this split-K kernel serves.
+_MAX_M = 256
+
+#: Largest public M profiled by the M <= 32 multi-stage sweep; larger M uses a
+#: tighter pruning rule in ``_prune_autotune_tactics`` (<= 4 token tiles, deepest
+#: SMEM stage per config).
+_LOW_M_SWEEP_MAX_M = 32
 
 #: Bytes per FP32 partial exchanged through DSMEM.
 _FP32_BYTES = 4
@@ -119,6 +123,7 @@ def _owner_chunks(tactic: SplitKTactic) -> tuple[tuple[int, int], ...]:
     return tuple((g * base + min(g, extra), base + (g < extra)) for g in range(owners))
 
 
+@functools.cache
 def _smem_bytes(
     tactic: SplitKTactic,
     ab_stages: int,
@@ -168,10 +173,16 @@ def _arch(device_index: int) -> str:
     return "sm_100"
 
 
+@functools.cache
+def _smem_capacity_bytes_for_arch(arch: str) -> int:
+    return utils.get_smem_capacity_in_bytes(arch)
+
+
 def _smem_capacity_bytes(device_index: int) -> int:
-    return utils.get_smem_capacity_in_bytes(_arch(device_index))
+    return _smem_capacity_bytes_for_arch(_arch(device_index))
 
 
+@functools.cache
 def _max_ab_stages_for(
     tactic: SplitKTactic,
     smem_capacity: int,
@@ -212,7 +223,7 @@ def validate_tactic(
             f"got {tactic.ab_stages}"
         )
     if not 1 <= m <= _MAX_M:
-        raise ValueError(f"this low-M policy requires 1 <= M <= {_MAX_M}, got {m}")
+        raise ValueError(f"requires 1 <= M <= {_MAX_M}, got {m}")
     if n <= 0:
         raise ValueError(f"N must be positive, got {n}")
     if k <= 0 or k % _CTA_K:
@@ -238,10 +249,12 @@ def autotune_tactics(
     *,
     smem_capacity: int | None = None,
 ) -> list[SplitKTactic]:
-    """Return valid tactics in the shape-specific stage window.
+    """Return valid tactics in the shape-specific stage window (M <= 256).
 
     ``smem_capacity`` defaults to the current device's per-CTA capacity.
     """
+    if not 1 <= m <= _MAX_M:
+        return []
     device = _torch.cuda.current_device()
     if smem_capacity is None:
         smem_capacity = _smem_capacity_bytes(device)
@@ -257,7 +270,7 @@ def autotune_tactics(
                     continue
                 max_stages = _max_ab_stages_for(base, smem_capacity)
                 # Short K favors shallow pipelines; for long K the in-flight
-                # floor in _keep_autotune_tactic prunes the shallow stages.
+                # floor in _prune_autotune_tactics prunes the shallow stages.
                 if k <= 4 * _CTA_K:
                     max_stages = min(max_stages, 6)
                 # Retain a non-wrapping power-of-two ring for cheap stage indexing.
@@ -273,12 +286,7 @@ def autotune_tactics(
         return tactics
     default = default_tactic(m, n, k)
     sm_count = _torch.cuda.get_device_properties(device).multi_processor_count
-    return [
-        t
-        for t in tactics
-        if t == default
-        or _keep_autotune_tactic(t, default, tactics, m, n, k, device, sm_count)
-    ]
+    return _prune_autotune_tactics(tactics, default, m, n, k, device, sm_count)
 
 
 @functools.cache
@@ -299,7 +307,15 @@ def _max_active_clusters(device_index: int, split_k: int) -> int:
 _WEIGHT_BYTES_IN_FLIGHT = 9 * 64 * _CTA_K * 2
 
 
-def _keep_autotune_tactic(t, default, tactics, m, n, k, device, sm_count) -> bool:
+def _prune_autotune_tactics(
+    tactics: list[SplitKTactic],
+    default: SplitKTactic,
+    m: int,
+    n: int,
+    k: int,
+    device: int,
+    sm_count: int,
+) -> list[SplitKTactic]:
     """Keep the tactics that can beat the default; see the rules below.
 
     The rules are the same on every GPU; SM count and cluster capacity are
@@ -311,71 +327,94 @@ def _keep_autotune_tactic(t, default, tactics, m, n, k, device, sm_count) -> boo
     target stage per config; the deeper stages only add tactics.
     """
 
-    def tiles(x):
-        return (m + x.mma_n - 1) // x.mma_n
+    def tiles(mma_n: int) -> int:
+        return (m + mma_n - 1) // mma_n
 
-    def grid(x):
-        return (n + x.mma_m - 1) // x.mma_m * tiles(x) * x.split_k
+    def grid(x: SplitKTactic) -> int:
+        return (n + x.mma_m - 1) // x.mma_m * tiles(x.mma_n) * x.split_k
 
-    def fits(x):
+    def fits(x: SplitKTactic) -> bool:
         capacity = (
             sm_count if x.split_k == 1 else _max_active_clusters(device, x.split_k)
         )
         return grid(x) // x.split_k <= capacity
 
-    def unpadded(x):
-        # A narrower mma_n covering M with as many token tiles is pure padding.
-        return not any(
-            w < x.mma_n and (m + w - 1) // w == tiles(x) for w in _SUPPORTED_MMA_N
-        )
+    # A narrower mma_n covering M with as many token tiles is pure padding.
+    # Above M=32, cap token_tiles at 4 to avoid excessive weight reloads and
+    # keep the autotune candidate set small (<= 8 tactics per shape).
+    kept_mma_n = {
+        mn
+        for mn in _SUPPORTED_MMA_N
+        if not any(w < mn and tiles(w) == tiles(mn) for w in _SUPPORTED_MMA_N)
+        and (m <= _LOW_M_SWEEP_MAX_M or tiles(mn) <= 4)
+    }
+    cands = [x for x in tactics if x.mma_n in kept_mma_n]
+    if not cands:
+        return [t for t in tactics if t == default]
 
-    if not unpadded(t):
-        return False
-    cands = [x for x in tactics if unpadded(x)]
-    # mma_m=128 halves the CTAs; it only won on long, wide shapes where the
-    # 64-row tile at the same (mma_n, split_k) cannot fit one wave.
-    if t.mma_m == 128 and (
-        n < 2048
-        or k < 2048
-        or any(
-            x.mma_m == 64 and (x.mma_n, x.split_k) == (t.mma_n, t.split_k) and fits(x)
-            for x in cands
-        )
-    ):
-        return False
+    min_mma_n = min(x.mma_n for x in cands)
+    fits_64 = {(x.mma_n, x.split_k) for x in cands if x.mma_m == 64 and fits(x)}
+    fullest: dict[int, int] = {}
+    same_n_map: dict[int, list[SplitKTactic]] = {}
+    for x in cands:
+        same_n_map.setdefault(x.mma_n, []).append(x)
+        if fits(x):
+            fullest[x.mma_n] = max(fullest.get(x.mma_n, 0), grid(x))
 
-    def fullest(mma_n):
-        return max((grid(x) for x in cands if x.mma_n == mma_n and fits(x)), default=0)
+    # Grid fill thresholds per mma_n.
+    min_grid_by_n: dict[int, int] = {}
+    best_fit_by_n: dict[int, tuple[int, float]] = {}
+    for mn, same_n in same_n_map.items():
+        fitting = [x for x in same_n if fits(x)]
+        if not fitting:
+            min_grid_by_n[mn] = min(grid(x) for x in same_n)
+        else:
+            best = max(grid(x) for x in fitting)
+            split = min(x.split_k for x in fitting if grid(x) == best)
+            alpha = 0.5 if k // _CTA_K // split <= 2 else 0.75
+            best_fit_by_n[mn] = (best, alpha)
 
-    # A coarser mma_n saves a weight pass but halves the CTAs; keep it only
-    # when its fullest one-wave grid still occupies >= 40% of the SMs.
-    if t.mma_n > min(x.mma_n for x in cands) and fullest(t.mma_n) < 0.4 * sm_count:
-        return False
-    # Grid fill per mma_n: one-wave grids within 0.75x of the fullest; split 1
-    # (no DSMEM reduction) down to 0.5x, and any split when the fullest grid
-    # leaves each CTA <= 2 K blocks.  Without a one-wave grid keep the smallest.
-    same_n = [x for x in cands if x.mma_n == t.mma_n]
-    fitting = [x for x in same_n if fits(x)]
-    if not fitting:
-        if grid(t) != min(grid(x) for x in same_n):
+    windows: dict[tuple[int, int, int], list[int]] = {}
+    for x in tactics:
+        windows.setdefault((x.mma_m, x.mma_n, x.split_k), []).append(x.ab_stages)
+    for w in windows.values():
+        w.sort()
+
+    def keep(t: SplitKTactic) -> bool:
+        if t.mma_n not in kept_mma_n:
             return False
-    else:
-        best = max(grid(x) for x in fitting)
-        split = min(x.split_k for x in fitting if grid(x) == best)
-        alpha = 0.5 if k // _CTA_K // split <= 2 else 0.75
-        if not fits(t) or not (
-            grid(t) >= alpha * best or (t.split_k == 1 and 2 * grid(t) >= best)
-        ):
+        # mma_m=128 halves the CTAs; it only won on long, wide shapes where the
+        # 64-row tile at the same (mma_n, split_k) cannot fit one wave.
+        if t.mma_m == 128 and (n < 2048 or k < 2048 or (t.mma_n, t.split_k) in fits_64):
             return False
-    # ab_stages: the shallowest window stage reaching the in-flight target and
-    # every deeper one, else the deepest stage the window allows.
-    window = sorted(
-        x.ab_stages
-        for x in tactics
-        if x.mma_m == t.mma_m and (x.mma_n, x.split_k) == (t.mma_n, t.split_k)
-    )
-    deep = [s for s in window if t.mma_m * _CTA_K * 2 * s >= _WEIGHT_BYTES_IN_FLIGHT]
-    return t.ab_stages >= (deep[0] if deep else window[-1])
+        # A coarser mma_n saves a weight pass but halves the CTAs; keep it only
+        # when its fullest one-wave grid still occupies >= 40% of the SMs.
+        if t.mma_n > min_mma_n and fullest.get(t.mma_n, 0) < 0.4 * sm_count:
+            return False
+        # Grid fill per mma_n: one-wave grids within 0.75x of the fullest; split 1
+        # (no DSMEM reduction) down to 0.5x, and any split when the fullest grid
+        # leaves each CTA <= 2 K blocks.  Without a one-wave grid keep the smallest.
+        if t.mma_n not in best_fit_by_n:
+            if grid(t) != min_grid_by_n[t.mma_n]:
+                return False
+        else:
+            best, alpha = best_fit_by_n[t.mma_n]
+            if not fits(t) or not (
+                grid(t) >= alpha * best or (t.split_k == 1 and 2 * grid(t) >= best)
+            ):
+                return False
+        # ab_stages: for M <= 32, keep the shallowest window stage reaching the
+        # in-flight target and every deeper one; for M > 32, keep only the deepest
+        # SMEM-fitting stage per (mma_m, mma_n, split_k) to bound autotune cost.
+        window = windows[(t.mma_m, t.mma_n, t.split_k)]
+        if m > _LOW_M_SWEEP_MAX_M:
+            return t.ab_stages == window[-1]
+        deep = [
+            s for s in window if t.mma_m * _CTA_K * 2 * s >= _WEIGHT_BYTES_IN_FLIGHT
+        ]
+        return t.ab_stages >= (deep[0] if deep else window[-1])
+
+    return [t for t in tactics if t == default or keep(t)]
 
 
 def default_tactic(m: int, n: int, k: int) -> SplitKTactic:
@@ -384,7 +423,7 @@ def default_tactic(m: int, n: int, k: int) -> SplitKTactic:
     One token tile (the narrowest ``mma_n`` covering M) and 64-row weight
     tiles, stepping up to 128-row tiles when 64-row tiles spill past one wave
     and 128-row tiles fit; split K as far as the clusters still fit one
-    co-resident wave (the rule ``_keep_autotune_tactic`` keeps), on the current
+    co-resident wave (the rule ``_prune_autotune_tactics`` keeps), on the current
     device.
     """
     mma_n = next((w for w in _SUPPORTED_MMA_N if w >= m), _SUPPORTED_MMA_N[-1])
@@ -1507,7 +1546,7 @@ def run_splitk_dense(
 ):
     """Run ``A[M,K] @ B[K,N]`` on dense row- or column-major BF16/FP16 tensors.
 
-    Row-major ``a`` supports any ``1 <= M <= 32`` and column-major ``b``
+    Row-major ``a`` supports any ``1 <= M <= 256`` and column-major ``b``
     supports any ``N >= 1``. Pure column-major ``a`` (``M > 1``) and pure
     row-major ``b`` (``N > 1``) require 16-byte-aligned TMA outer strides
     (``M % 8 == 0`` and ``N % 8 == 0`` respectively). ``out`` may be dense

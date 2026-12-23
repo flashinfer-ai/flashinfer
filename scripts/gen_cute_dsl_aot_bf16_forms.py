@@ -2,11 +2,12 @@
 
 Enumerates, without a GPU, the dense BF16 CuTe-DSL kernels that
 ``mm_bf16(backend="cute-dsl")`` compiles for the (N, K) shapes of the model
-table below: the default tactic of each runner for every M the backend serves
-(1.._CUTE_DSL_BF16_MAX_M), plus the autotune candidates at the tuning buckets,
-as the runners' ``_compile_requests`` name them. Direct and warp split-K take
-N at run time, so their forms are (K, tactic). Tactic pruning reads the SM
-count, so the lists are the union over the SM counts in ``SM_COUNTS``.
+table below: the default tactic of each runner for every M each family serves
+(1.._CUTE_DSL_BF16_MAX_M for direct and warp split-K, 1..ks._MAX_M for cluster
+split-K), plus the autotune candidates at the tuning buckets, as the runners'
+``_compile_requests`` name them. Direct and warp split-K take N at run time, so
+their forms are (K, tactic). Tactic pruning reads the SM count, so the lists are
+the union over the SM counts in ``SM_COUNTS``.
 
 usage: python scripts/gen_cute_dsl_aot_bf16_forms.py [--check]
 """
@@ -139,6 +140,7 @@ def _forms_for(cc, sm_count, shapes):
     # Row-major A and out, column-major B (mm_bf16(a, w.t())).
     leading_dims = (2, 1, 1)
     buckets = set(get_hybrid_num_tokens_buckets(_CUTE_DSL_BF16_MAX_M))
+    splitk_buckets = set(get_hybrid_num_tokens_buckets(ks._MAX_M))
     forms = {"direct": set(), "warp_splitk": set(), "splitk": set()}
     for n, k in shapes:
         for m in range(1, _CUTE_DSL_BF16_MAX_M + 1):
@@ -164,6 +166,8 @@ def _forms_for(cc, sm_count, shapes):
                 tactics = _deepest_stage_per_config(tactics, 3) if tune else []
                 for t in (*tactics, astuple(default)):
                     forms["warp_splitk"].add((k, t))
+        for m in range(1, ks._MAX_M + 1):
+            tune = m in splitk_buckets
             try:
                 default = ks.default_tactic(m, n, k)
             except ValueError:
