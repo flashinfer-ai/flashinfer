@@ -8,12 +8,14 @@ No GPU is required for these tests — they use mock data to populate
 the profiling cache and verify serialization behavior.
 """
 
+import contextlib
 import json
 import logging
 import os
 import sys
 import tempfile
 import types
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -1367,6 +1369,160 @@ class TestSaveKeepsAnotherWritersEntry:
         assert self._namespaces(path) == {"ns": {"k": 9}}
 
     @pytest.mark.cpu_only
+    def test_manual_save_in_nested_context_is_not_overwritten(
+        self, tmp_path, monkeypatch
+    ):
+        """load_configs(A), publish and save_configs(A) inside a context for B:
+        the suspended context for A must not write its older record back."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b = str(tmp_path / "a.json"), str(tmp_path / "b.json")
+        writer = self._process()
+        writer.publish_namespaced_records("ns", {"k": "disk"})
+        writer.save_configs(a)
+
+        tuner = self._process()
+        with autotune(True, cache=a):
+            tuner.publish_namespaced_records("ns", {"k": "old"})
+            tuner.publish_namespaced_records("pending", {"k": 1})
+            with autotune(False, cache=b):
+                assert tuner.load_configs(a)
+                tuner.publish_namespaced_records("ns", {"k": "new"})
+                tuner.save_configs(a)
+            assert tuner.get_namespaced_records("ns") == {"k": "new"}
+        # The outer context's other unsaved record is still saved.
+        assert self._namespaces(a) == {"ns": {"k": "new"}, "pending": {"k": 1}}
+
+        # An explicit load must not hide another writer's change from the
+        # suspended context, whose unsaved record predates it.
+        writer = self._process()
+        tuner = self._process()
+        with (
+            pytest.raises(RuntimeError, match="changed after it was loaded"),
+            autotune(True, cache=a),
+        ):
+            tuner.publish_namespaced_records("ns", {"k": "stale"})
+            assert writer.load_configs(a)
+            writer.publish_namespaced_records("ns", {"k": "external"})
+            writer.save_configs(a)
+            with autotune(False, cache=b):
+                assert tuner.load_configs(a)
+                tuner.publish_namespaced_records("other", {"k": 2})
+                tuner.save_configs(a)
+        assert self._namespaces(a)["ns"] == {"k": "external"}
+        assert self._namespaces(a)["other"] == {"k": 2}
+
+    @pytest.mark.cpu_only
+    def test_failed_nested_save_can_be_retried(self, tmp_path, monkeypatch):
+        """Records a nested context could not write are saved when its path is
+        entered again, and stay out of the enclosing context's file."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b = str(tmp_path / "a.json"), str(tmp_path / "b.json")
+        real_replace = os.replace
+
+        def failing_replace(src, dst):
+            if str(dst) == b:
+                raise OSError("disk full")
+            real_replace(src, dst)
+
+        tuner = self._process()
+        with autotune(True, cache=a):
+            tuner.publish_namespaced_records("ns", {"k": "a"})
+            with monkeypatch.context() as m:
+                m.setattr(os, "replace", failing_replace)
+                with (
+                    pytest.raises(OSError, match="disk full"),
+                    autotune(True, cache=b),
+                ):
+                    tuner.publish_namespaced_records("ns", {"k": "b"})
+            assert tuner.get_namespaced_records("ns") == {"k": "a"}
+            # A replay context sees the records but does not save them.
+            with autotune(False, cache=b):
+                assert tuner.get_namespaced_records("ns") == {"k": "b"}
+            assert not os.path.exists(b)
+            with autotune(True, cache=b):
+                pass
+            assert self._namespaces(b) == {"ns": {"k": "b"}}
+            # Once saved, nothing is carried over to later contexts.
+            with autotune(False, cache=b):
+                tuner.publish_namespaced_records("ns", {"k": "replay"})
+            with autotune(True, cache=b):
+                assert tuner.get_namespaced_records("ns") == {"k": "b"}
+        assert self._namespaces(a) == {"ns": {"k": "a"}}
+
+        # Saving the path directly retries it too, with its own records.
+        with autotune(True, cache=a):
+            tuner.publish_namespaced_records("ns", {"k": "a2"})
+            with monkeypatch.context() as m:
+                m.setattr(os, "replace", failing_replace)
+                with (
+                    pytest.raises(OSError, match="disk full"),
+                    autotune(True, cache=b),
+                ):
+                    tuner.publish_namespaced_records("ns", {"k": "b1"})
+            tuner.save_configs(b)
+            assert self._namespaces(b) == {"ns": {"k": "b1"}}
+        assert self._namespaces(a) == {"ns": {"k": "a2"}}
+
+        # Without a retry they are dropped with the outermost context.
+        with autotune(True, cache=a), monkeypatch.context() as m:
+            m.setattr(os, "replace", failing_replace)
+            with (
+                pytest.raises(OSError, match="disk full"),
+                autotune(True, cache=b),
+            ):
+                tuner.publish_namespaced_records("ns", {"k": "b2"})
+        with autotune(False, cache=b):
+            assert tuner.get_namespaced_records("ns") == {"k": "b1"}
+
+    @pytest.mark.cpu_only
+    def test_overlapping_contexts_exit_out_of_order(self, tmp_path, monkeypatch):
+        """A context that exits while one entered later on another thread is
+        still running must not replace the later context's records."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        paths = {name: str(tmp_path / f"{name}.json") for name in "abc"}
+        for name, path in paths.items():
+            writer = self._process()
+            writer.publish_namespaced_records("ns", {"k": name})
+            writer.save_configs(path)
+
+        tuner = self._process()
+        with contextlib.ExitStack() as stack:
+            threads = {
+                name: stack.enter_context(ThreadPoolExecutor(1)) for name in paths
+            }
+
+            def enter(name, tune):
+                context = autotune(tune, cache=paths[name])
+                threads[name].submit(context.__enter__).result()
+                return lambda: (
+                    threads[name].submit(context.__exit__, None, None, None).result()
+                )
+
+            exit_a = enter("a", False)
+            exit_b = enter("b", True)
+            tuner.publish_namespaced_records("ns", {"k": "b2"})
+            exit_c = enter("c", False)
+            exit_b()
+            assert tuner.get_namespaced_records("ns") == {"k": "c"}
+            assert self._namespaces(paths["b"]) == {"ns": {"k": "b2"}}
+            exit_c()
+            assert tuner.get_namespaced_records("ns") == {"k": "a"}
+
+            # The outermost context's records are not resumed after it exited.
+            exit_b = enter("b", False)
+            exit_a()
+            exit_b()
+            assert tuner.get_namespaced_records("ns") == {"k": "b2"}
+        assert self._namespaces(paths["a"]) == {"ns": {"k": "a"}}
+        assert self._namespaces(paths["c"]) == {"ns": {"k": "c"}}
+
+    @pytest.mark.cpu_only
     def test_clear_cache_in_nested_context_drops_enclosing_namespaces(
         self, tmp_path, monkeypatch
     ):
@@ -1396,6 +1552,14 @@ class TestSaveKeepsAnotherWritersEntry:
             with autotune(True, cache=b):
                 pass
         assert self._namespaces(b) == {"inner": {"k": 4}}
+
+        # The same when the replay context is the outermost one.
+        with autotune(False, cache=b):
+            tuner.clear_cache()
+            tuner.publish_namespaced_records("inner", {"k": 5})
+            with autotune(True, cache=b):
+                pass
+        assert self._namespaces(b) == {"inner": {"k": 5}}
 
     @pytest.mark.cpu_only
     def test_clear_cache_inside_context_allows_namespaced_save(
