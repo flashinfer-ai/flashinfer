@@ -134,8 +134,8 @@ struct BoolDiffOp {
 
 struct Float2SoftmaxReduceOp {
   __device__ __forceinline__ float2 operator()(const float2& a, const float2& b) const {
-    if (isinf(a.x)) return b;
-    if (isinf(b.x)) return a;
+    if (a.x == -cuda::std::numeric_limits<float>::infinity()) return b;
+    if (b.x == -cuda::std::numeric_limits<float>::infinity()) return a;
 
     float new_max = max(a.x, b.x);
     float new_denom = a.y * __expf(a.x - new_max) + b.y * __expf(b.x - new_max);
@@ -361,7 +361,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxFu
     __syncthreads();
     block_max = temp_storage.shared_state.max_val;
     // if block_max is -inf, then this block contains all -inf values, so we can skip updating
-    if (!isinf(block_max)) {
+    if (block_max != -cuda::std::numeric_limits<float>::infinity()) {
       float threadlocal_sum = 0.0f;
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
@@ -478,7 +478,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxMa
     block_max = temp_storage.shared_state.max_val;
 
     // if block_max is -inf, then this block contains all -inf values, so we can skip updating
-    if (!isinf(block_max)) {
+    if (block_max != -cuda::std::numeric_limits<float>::infinity()) {
       float threadlocal_sum = 0.0f;
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
