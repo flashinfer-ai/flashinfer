@@ -676,18 +676,20 @@ def check_graph_replay_after_mutation(fixture: Fixture, num_tokens: int) -> None
         # at BF16 output precision.
         replay_completion = torch.cuda.Event()
         with torch.cuda.stream(replay_stream):
+            # Initialize the event before starting the delayed replay.
+            replay_completion.record()
             mutated_ids = mutated_topk_ids(geometry, device)[:num_tokens]
             fixture.topk_ids[:num_tokens].copy_(mutated_ids)
             fixture.topk_weights[:num_tokens].zero_()
             fixture.topk_weights[:num_tokens, 0].fill_(1.0)
             for tensor, _saved in saved_experts:
                 tensor.zero_()
+            # Build the reference before starting the brief retirement window.
+            expected = reference(fixture, num_tokens).clone()
             output.fill_(float("nan"))
             torch.cuda._sleep(RETIREMENT_DELAY_CYCLES)
             graph.replay()
             replay_completion.record()
-            replayed = output.clone()
-            expected = reference(fixture, num_tokens).clone()
         # Release while the delayed replay is still in flight, without any
         # replay-stream synchronisation: the binding must wait for the
         # graph-owned completion event before the storage is overwritten below.
@@ -731,5 +733,5 @@ def check_graph_replay_after_mutation(fixture: Fixture, num_tokens: int) -> None
         replay_stream.synchronize()
 
     _assert_changed(expected, before, "the routing and expert mutation")
-    assert_close(replayed, expected)
+    assert_close(output, expected)
     assert_close(replacement, expected)
