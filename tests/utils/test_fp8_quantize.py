@@ -207,6 +207,30 @@ def test_mxfp8_quantize_empty(sf_layout):
     torch.cuda.synchronize()
 
 
+@pytest.mark.parametrize(
+    "shape,sf_layout",
+    [
+        ((0, 128), SfLayout.layout_128x4),
+        ((0, 96), SfLayout.layout_8x4),
+        ((2, 0, 96), SfLayout.layout_linear),
+    ],
+)
+def test_mxfp8_quantize_cute_dsl_empty(shape, sf_layout):
+    if not torch.cuda.is_available() or not _is_mxfp8_supported(torch.device("cuda")):
+        pytest.skip("MXFP8 quantization requires SM100 or newer")
+    if not is_cute_dsl_available():
+        pytest.skip("CuTe-DSL is not available")
+
+    x = torch.empty(shape, dtype=torch.bfloat16, device="cuda")
+    q, sf = mxfp8_quantize(
+        x, backend="cute-dsl", alignment=128, sf_swizzle_layout=sf_layout
+    )
+    assert q.shape == (0, 128) and q.dtype == torch.float8_e4m3fn
+    assert sf.shape == (0,) and sf.dtype == torch.uint8
+    assert q.device == sf.device == x.device
+    torch.cuda.synchronize()
+
+
 def _mxfp8_grouped_test_input(batch_shape, dtype, init_data):
     if init_data == "random":
         return (torch.randn(batch_shape, dtype=torch.float32, device="cuda") * 16).to(
