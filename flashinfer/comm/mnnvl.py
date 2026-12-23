@@ -204,6 +204,7 @@ class MnnvlMemory:  # type: ignore[no-redef]
 
     current_mem_offset: int = 0
     current_rank_stride: int = 0  # stride for ranks and also address space size.
+    current_comm_size: int = 0  # number of rank segments in the current reservation
     current_start_address: int = 0
 
     # allocation granularity
@@ -250,7 +251,7 @@ class MnnvlMemory:  # type: ignore[no-redef]
         return int(record.mem_handles[record.comm_rank])
 
     def as_torch_strided_tensor(self, dtype):
-        num_segments = MnnvlMemory.comm.Get_size()
+        num_segments = MnnvlMemory.allocated_map[self.ptr].comm_size
         return pack_strided_memory(
             self.ptr,
             self.segment_size,
@@ -395,6 +396,7 @@ class MnnvlMemory:  # type: ignore[no-redef]
         )
         MnnvlMemory.current_start_address = int(ptr)
         MnnvlMemory.current_rank_stride = current_rank_stride
+        MnnvlMemory.current_comm_size = comm_size
         MnnvlMemory.current_mem_offset = 0
 
     @staticmethod
@@ -417,8 +419,11 @@ class MnnvlMemory:  # type: ignore[no-redef]
         granularity = MnnvlMemory.get_allocation_granularity(dev_id)
         aligned_size = (size + granularity - 1) // granularity * granularity
 
+        # The reservation spans comm_size * rank_stride. A larger group would
+        # map past its end; a smaller one could free it with the wrong size.
         if (
-            MnnvlMemory.current_mem_offset + aligned_size
+            comm_size != MnnvlMemory.current_comm_size
+            or MnnvlMemory.current_mem_offset + aligned_size
             > MnnvlMemory.current_rank_stride
         ):
             MnnvlMemory.new_mnnvl_memory_address(mapping, aligned_size)
@@ -480,6 +485,7 @@ class MnnvlMemory:  # type: ignore[no-redef]
             if record.start_address == MnnvlMemory.current_start_address:
                 MnnvlMemory.current_start_address = 0
                 MnnvlMemory.current_rank_stride = 0
+                MnnvlMemory.current_comm_size = 0
                 MnnvlMemory.current_mem_offset = 0
 
     @staticmethod
