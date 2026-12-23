@@ -17,6 +17,7 @@ from .trace.templates.qsa import qsa_forward_trace, qsa_indexed_forward_trace
 __all__ = [
     "qsa_forward",
     "qsa_indexed_forward",
+    "qsa_paged_decode",
     "qsa_topk_indexer",
     "qsa_prefill_topk_indexer",
 ]
@@ -249,6 +250,63 @@ def qsa_indexed_forward(
         raise ValueError(f"Unsupported QSA backend: {backend!r}")
     result = _cudnn_ops().qsa_indexed_forward(q, k, v, indices, scale)
     return result["out"], result["lse"]
+
+
+@flashinfer_experimental_api(feature="CuTe paged QSA decode on B300")
+def qsa_paged_decode(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    request_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    selected_positions: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Attend to selected positions in a paged KV cache, one query per request.
+
+    This forward-only CuTe operation targets B300 SM103 with 148 SMs. It uses
+    a fixed score scale of 1/16. Supply the selected positions directly.
+    Warm up each shape and layout before CUDA graph capture. All tensors must
+    be 16-byte aligned on one CUDA device and contiguous except for the
+    supported interleaved cache views.
+
+    Parameters
+    ----------
+    q : torch.Tensor
+        BF16 queries of shape ``[B, 12, 256]``, with 1 to 64 requests.
+    k_cache, v_cache : torch.Tensor
+        BF16 tensors of shape ``[pages, 16, 1, 256]``. Use separate contiguous
+        caches or views from unbinding ``[pages, 2, 16, 1, 256]`` at axis 1.
+    block_table : torch.Tensor
+        Int32 physical page IDs of shape ``[B, P]``, with 1 to 16,384 pages
+        per request (up to 262,144 tokens). Use -1 for unmapped pages.
+    request_ids : torch.Tensor
+        Int32 permutation of shape ``[B]`` mapping query rows to block-table rows.
+    query_positions : torch.Tensor
+        Int64 zero-based request-local positions of shape ``[B]``.
+    selected_positions : torch.Tensor
+        Int32 request-local token IDs of shape ``[B, 2051]`` with -1 padding
+        and no count column. Supply unique IDs per row. Future positions
+        and invalid page mappings are masked. The caller is responsible
+        for uniqueness and request ordering.
+
+    Returns
+    -------
+    out, lse : tuple[torch.Tensor, torch.Tensor]
+        BF16 output ``[B, 12, 256]`` and FP32 natural-log LSE ``[12, B]``.
+        Empty selections produce zero output and negative-infinity LSE.
+    """
+    from .experimental.qsa_cute.sparse_backend import paged_decode
+
+    return paged_decode(
+        q,
+        k_cache,
+        v_cache,
+        block_table,
+        request_ids,
+        query_positions,
+        selected_positions,
+    )
 
 
 def _check_qsa_topk_indexer_inputs(

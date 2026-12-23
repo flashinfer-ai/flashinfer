@@ -93,3 +93,54 @@ def indexed(q, k, v, indices, scale):
     with torch.cuda.device(q.device):
         out, _, lse = run(q, k, v, indices, dummy, dummy, dummy, dummy, scale, True)
     return out, lse
+
+
+def paged_decode(
+    q, k, v, block_table, request_ids, query_positions, selected_positions
+):
+    if q.ndim != 3 or q.shape[1:] != (12, 256) or not 1 <= q.shape[0] <= 64:
+        raise ValueError(
+            "Expected one query per request, [B, 12, 256] with 1 <= B <= 64"
+        )
+    rows = q.shape[0]
+    if (
+        k.ndim != 4
+        or k.shape[1:] != (16, 1, 256)
+        or k.shape != v.shape
+        or k.stride() != v.stride()
+        or k.stride()[1:] != (256, 256, 1)
+        or k.stride(0) not in (4096, 8192)
+        or not 0 < k.shape[0] * (k.stride(0) // 256) < 2**31
+    ):
+        raise ValueError(
+            "Expected matching separate or interleaved KV pages of 16 tokens"
+        )
+    if (
+        not q.is_cuda
+        or not q.is_contiguous()
+        or any(
+            t.device != q.device
+            or t.dtype != torch.bfloat16
+            or t.data_ptr() % 16
+            or t.requires_grad
+            for t in (q, k, v)
+        )
+    ):
+        raise ValueError(
+            "Expected aligned BF16 Q/K/V on one CUDA device without gradients"
+        )
+    if block_table.ndim != 2 or not 1 <= block_table.shape[1] <= 16384:
+        raise ValueError("Expected a block table with 1 to 16384 pages per request")
+    metadata(block_table, (rows, block_table.shape[1]), torch.int32, q.device)
+    metadata(request_ids, (rows,), torch.int32, q.device)
+    metadata(query_positions, (rows,), torch.int64, q.device)
+    metadata(selected_positions, (rows, 2051), torch.int32, q.device)
+    props = torch.cuda.get_device_properties(q.device)
+    if (props.major, props.minor, props.multi_processor_count) != (10, 3, 148):
+        raise ValueError("Qualified only on B300 SM103 with 148 SMs")
+    from .decode import run
+
+    with torch.cuda.device(q.device):
+        return run(
+            q, k, v, selected_positions, block_table, request_ids, query_positions
+        )
