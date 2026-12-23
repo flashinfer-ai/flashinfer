@@ -47,7 +47,9 @@ class TestBadEngineTable:
         """The cudnn-frontend#2081 entry: compute capability 10.x, cuDNN >= _CUDNN_MOE_MIN_VERSION, MXFP8."""
         for cc in [(10, 0), (10, 3), (10, 7)]:
             first = core._CUDNN_MOE_MIN_VERSION
-            for version in [first, 92400, 92600, 92700, 92801, 92900, 100000]:
+            # the measured releases at or above the entry's floor, which main sets
+            measured = [92400, 92600, 92700, 92801, 92900]
+            for version in [first] + [v for v in measured if v >= first] + [100000]:
                 assert _bad(cc, version) == ("eng0",), (cc, version)
         assert _bad((10, 0), core._CUDNN_MOE_MIN_VERSION - 1) == ()
         for cc in [(9, 0), (11, 0), (12, 0), (12, 1)]:
@@ -164,7 +166,13 @@ class TestOverrideSetting:
         )
 
         monkeypatch.setattr(
-            core, "cudnn", SimpleNamespace(backend_version=lambda: 92801), raising=False
+            core,
+            "cudnn",
+            # a release the entry covers, whatever floor main sets
+            SimpleNamespace(
+                backend_version=lambda: max(core._CUDNN_MOE_MIN_VERSION, 92801)
+            ),
+            raising=False,
         )
         monkeypatch.setattr(core, "get_compute_capability", lambda device: (10, 0))
         device = torch.device("cuda", 0)
