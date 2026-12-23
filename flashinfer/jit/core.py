@@ -109,14 +109,72 @@ class FlashInferJITLogger(logging.Logger):
 logger = FlashInferJITLogger("flashinfer.jit")
 
 
+@dataclasses.dataclass(frozen=True)
+class JitBuildEvent:
+    """One JIT build, as passed to the build listeners."""
+
+    event: str  # "build", later "lock_wait", "aot_load", ...
+    toolchain: Optional[str]
+    name: str
+    seconds: float
+    end_time: float  # time.time()
+    pid: int
+
+
+_build_listeners: List[Callable[[JitBuildEvent], None]] = []
+
+
+def add_build_listener(fn: Callable[[JitBuildEvent], None]) -> None:
+    """Call ``fn`` with each JIT build that ``FLASHINFER_JIT_BUILD_LOG``
+    would record at run time in this process, on the thread that ran or
+    requested the build. The builds of the subprocesses FlashInfer starts to
+    precompile kernels reach ``fn`` too, but only those a subprocess could
+    pass on, and for ``mm_mxfp8`` only if a listener was already added when
+    the precompilation started. A subprocess that passes its builds on
+    replaces the listeners it starts with.
+
+    An exception from ``fn`` is logged, not raised. ``fn`` may run while
+    FlashInfer holds a build lock, so it must be quick, and must never wait
+    for another thread or process, or start a build.
+    """
+    _build_listeners.append(fn)
+
+
+def remove_build_listener(fn: Callable[[JitBuildEvent], None]) -> None:
+    """Undo one ``add_build_listener(fn)``."""
+    _build_listeners.remove(fn)
+
+
+def _has_build_listeners() -> bool:
+    """Whether any build listener is added."""
+    return bool(_build_listeners)
+
+
+def _set_build_listener(fn: Callable[[JitBuildEvent], None]) -> None:
+    """In a compile subprocess, pass every build to ``fn`` only; the parent
+    passes them on to its own listeners."""
+    _build_listeners[:] = [fn]
+
+
+def _notify_build_listeners(event: JitBuildEvent) -> None:
+    for fn in tuple(_build_listeners):
+        try:
+            fn(event)
+        except Exception:
+            logger.exception("JIT build listener failed")
+
+
 def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
-    """Append one build's wall time to ``FLASHINFER_JIT_BUILD_LOG`` as JSONL.
+    """Notify the build listeners, then append one build's wall time to
+    ``FLASHINFER_JIT_BUILD_LOG`` as JSONL.
 
     Lets CI attribute compile time to each toolchain. A single ``O_APPEND``
     write of one short line keeps concurrent test processes from
     interleaving records. Builds that find everything up to date (ninja
     no-ops) are recorded too; their near-zero times show up as such.
     """
+    event = JitBuildEvent("build", toolchain, name, seconds, time.time(), os.getpid())
+    _notify_build_listeners(event)
     log_path = os.environ.get("FLASHINFER_JIT_BUILD_LOG")
     if not log_path:
         return
@@ -126,7 +184,7 @@ def _record_jit_build(toolchain: str, name: str, seconds: float) -> None:
             "name": name,
             "seconds": round(seconds, 3),
             "pid": os.getpid(),
-            "time": round(time.time(), 3),
+            "time": round(event.end_time, 3),
         }
     )
     try:

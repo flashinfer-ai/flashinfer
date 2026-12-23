@@ -1,12 +1,17 @@
 """Precompile SM100-family MXFP8 tactics into the CuTe-DSL disk cache."""
 
+import contextlib
+import dataclasses
 import hashlib
+import json
 import logging
 import math
 import os
 import pickle
+import shutil
 import subprocess
 import sys
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
@@ -95,7 +100,16 @@ def _mm_mxfp8_precompile_worker(payload):
         return name, f"{type(exc).__name__}: {exc}"
 
 
-def _mm_mxfp8_precompile_main():
+def _mm_mxfp8_precompile_main(builds_dir=None):
+    from ..jit.core import _set_build_listener
+
+    def send(build):
+        path = os.path.join(builds_dir, f"{os.getpid()}.jsonl")
+        with open(path, "a") as f:
+            f.write(json.dumps(dataclasses.asdict(build)) + "\n")
+
+    if builds_dir:
+        _set_build_listener(send)
     for payload in pickle.load(sys.stdin.buffer):
         name, error = _mm_mxfp8_precompile_worker(payload)
         if error is not None:
@@ -115,7 +129,7 @@ def _get_mm_mxfp8_compile_timeout():
     return timeout or None
 
 
-def _run_mm_mxfp8_precompile_chunk(payloads):
+def _run_mm_mxfp8_precompile_chunk(payloads, builds_args):
     # A spawn Pool reexecutes the application's __main__ while the parent holds
     # the cache lock. An unguarded calling script then deadlocks on that lock.
     # Start a dedicated interpreter entry point and preserve the caller's import
@@ -123,10 +137,10 @@ def _run_mm_mxfp8_precompile_chunk(payloads):
     entry = (
         "import pickle, sys; sys.path = pickle.load(sys.stdin.buffer); "
         "from flashinfer.gemm.gemm_mm_mxfp8_precompile "
-        "import _mm_mxfp8_precompile_main; _mm_mxfp8_precompile_main()"
+        "import _mm_mxfp8_precompile_main; _mm_mxfp8_precompile_main(*sys.argv[1:])"
     )
     subprocess.run(
-        [sys.executable, "-c", entry],
+        [sys.executable, "-c", entry, *builds_args],
         input=pickle.dumps(sys.path) + pickle.dumps(payloads),
         check=True,
         timeout=_get_mm_mxfp8_compile_timeout(),
@@ -134,14 +148,44 @@ def _run_mm_mxfp8_precompile_chunk(payloads):
 
 
 def _run_mm_mxfp8_precompile_pool(payloads, workers):
+    from ..jit.core import (
+        JitBuildEvent,
+        _has_build_listeners,
+        _notify_build_listeners,
+        get_tmpdir,
+    )
+
     logger.info(
         "[mm_mxfp8 cute-dsl] precompiling %d tactics with %d workers",
         len(payloads),
         workers,
     )
     chunks = [payloads[i::workers] for i in range(min(workers, len(payloads)))]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(_run_mm_mxfp8_precompile_chunk, chunks))
+    builds_dir = None
+    if _has_build_listeners():
+        builds_dir = get_tmpdir() / f"mm_mxfp8.builds.{uuid.uuid4().hex}"
+        builds_dir.mkdir()
+    builds_args = [str(builds_dir)] if builds_dir else []
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(
+                pool.map(
+                    _run_mm_mxfp8_precompile_chunk, chunks, [builds_args] * len(chunks)
+                )
+            )
+    finally:
+        lines = []
+        if builds_dir:
+            for path in builds_dir.glob("*.jsonl"):
+                with contextlib.suppress(OSError):
+                    lines += path.read_bytes().splitlines()
+            shutil.rmtree(builds_dir, ignore_errors=True)
+        for line in lines:
+            try:
+                build = JitBuildEvent(**json.loads(line))
+            except (ValueError, TypeError):
+                continue  # a worker killed mid-write leaves a partial line
+            _notify_build_listeners(build)
 
 
 def precompile_mm_mxfp8_tactics(

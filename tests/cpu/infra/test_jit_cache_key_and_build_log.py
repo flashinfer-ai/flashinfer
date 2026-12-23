@@ -20,10 +20,12 @@ CPU-only tests for the strict CuTe-DSL cache key
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 import pytest
 
+from flashinfer.jit import add_build_listener, remove_build_listener
 from flashinfer.jit import core as jit_core
 from flashinfer.jit import cute_dsl_core
 from flashinfer.jit import _cute_dsl_source as source_analysis
@@ -300,6 +302,46 @@ def test_build_log_is_off_by_default(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     _FakeSpec(tmp_path).build_and_load()
     assert not list(tmp_path.glob("*.jsonl"))
+
+
+@pytest.mark.cpu_only
+def test_build_listeners_receive_builds_without_the_log(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    monkeypatch.setattr(jit_core, "_build_listeners", [])
+    events = []
+    add_build_listener(events.append)
+    _FakeSpec(tmp_path).build_and_load()
+    remove_build_listener(events.append)
+    _FakeSpec(tmp_path).build_and_load()  # nobody listens any more
+
+    (event,) = events
+    assert (event.event, event.toolchain, event.name, event.pid) == (
+        "build",
+        "fake",
+        "fake_module",
+        os.getpid(),
+    )
+    assert event.seconds >= 0
+
+
+@pytest.mark.cpu_only
+def test_failing_build_listener_is_logged(tmp_path, monkeypatch):
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    monkeypatch.setattr(jit_core, "_build_listeners", [])
+    logged, events = [], []
+    monkeypatch.setattr(jit_core.logger, "exception", logged.append)
+
+    def failing(event):
+        raise ValueError("listener bug")
+
+    add_build_listener(failing)
+    add_build_listener(events.append)
+    jit_core._record_jit_build("fake", "fake_module", 1.0)
+
+    assert len(events) == len(log.read_text().splitlines()) == 1
+    assert logged == ["JIT build listener failed"]
 
 
 @pytest.mark.cpu_only

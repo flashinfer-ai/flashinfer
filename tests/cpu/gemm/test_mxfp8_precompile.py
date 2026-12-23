@@ -2,6 +2,8 @@
 
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+import dataclasses
+import io
 import json
 import os
 from pathlib import Path
@@ -20,7 +22,7 @@ pytest.importorskip("cutlass")
 from flashinfer.gemm import gemm_mm_mxfp8_precompile as precompile
 from flashinfer.gemm.gemm_mm_fp4_cute_dsl import _mm_mxfp8_cache_key
 from flashinfer.gemm.kernels.utils import _rank_mm_mxfp8_autotune_tactics
-from flashinfer.jit import cute_dsl_core
+from flashinfer.jit import JitBuildEvent, add_build_listener, core, cute_dsl_core
 
 PERSISTENT = ((128, 128), (1, 1), False, False, 1)
 SPLITK = ((128, 8), (1, 1), True, False, 2)
@@ -300,6 +302,7 @@ def test_timed_out_workers_exit_and_release_cache_lock(cpu_cache, monkeypatch):
         return child
 
     def stalled_worker(command, **kwargs):
+        assert len(command) == 3  # no listener: the workers get no extra arguments
         # Keep the real process/timeout lifecycle, replacing only compiler work.
         return run([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
 
@@ -307,6 +310,7 @@ def test_timed_out_workers_exit_and_release_cache_lock(cpu_cache, monkeypatch):
         locks.append(path)
         return lock_type(path, **kwargs)
 
+    monkeypatch.setattr(core, "_build_listeners", [])
     monkeypatch.setenv("FLASHINFER_MM_MXFP8_CUTE_DSL_COMPILE_TIMEOUT", "0.2")
     monkeypatch.setattr(precompile.subprocess, "Popen", record_process)
     monkeypatch.setattr(precompile.subprocess, "run", stalled_worker)
@@ -318,6 +322,55 @@ def test_timed_out_workers_exit_and_release_cache_lock(cpu_cache, monkeypatch):
     assert len(locks) == 1
     with lock_type(locks[0], timeout=0):
         pass
+
+
+def test_builds_written_before_the_timeout_reach_the_listeners(cpu_cache, monkeypatch):
+    builds = [JitBuildEvent("build", "cute_dsl", name, 1.0, 2.0, 3) for name in "ab"]
+    unwritten = iter(builds)
+    run = subprocess.run
+
+    def stalled_worker(command, **kwargs):
+        # One build finished, then the timeout cut the next one's line short.
+        build = next(unwritten)
+        directory = command[-1]
+        os.makedirs(os.path.join(directory, "unreadable.jsonl"), exist_ok=True)
+        with open(os.path.join(directory, f"{build.name}.jsonl"), "ab") as f:
+            f.write(
+                json.dumps(dataclasses.asdict(build)).encode() + b'\n\xff{"event": '
+            )
+        return run([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+
+    monkeypatch.setattr(core, "_build_listeners", [])
+    events = []
+    add_build_listener(events.append)
+    monkeypatch.setenv("FLASHINFER_MM_MXFP8_CUTE_DSL_COMPILE_TIMEOUT", "0.2")
+    monkeypatch.setattr(precompile.subprocess, "run", stalled_worker)
+    with pytest.raises(subprocess.TimeoutExpired):
+        prepare([PERSISTENT, SPLITK])
+    assert sorted(events, key=lambda event: event.name) == builds
+    assert not list(core.get_tmpdir().glob("mm_mxfp8.builds.*"))
+
+
+def test_worker_writes_its_builds_for_the_parent_only(monkeypatch, tmp_path):
+    heard = []  # a listener added at the worker's start (a sitecustomize)
+    monkeypatch.setattr(core, "_build_listeners", [heard.append])
+    monkeypatch.delenv("FLASHINFER_JIT_BUILD_LOG", raising=False)
+
+    def compile_payload(payload):
+        core._record_jit_build("cute_dsl", payload["kernel_name"], 1.0)
+        return payload["kernel_name"], None
+
+    def run_here(command, input, **kwargs):  # the worker's command, in this process
+        monkeypatch.setattr(sys, "argv", command[2:])
+        monkeypatch.setattr(sys, "stdin", Mock(buffer=io.BytesIO(input)))
+        exec(command[2], {})
+
+    monkeypatch.setattr(precompile, "_mm_mxfp8_precompile_worker", compile_payload)
+    monkeypatch.setattr(precompile.subprocess, "run", run_here)
+    precompile._run_mm_mxfp8_precompile_chunk([{"kernel_name": "k0"}], [str(tmp_path)])
+    builds = tmp_path / f"{os.getpid()}.jsonl"  # one file per worker
+    records = [json.loads(line) for line in builds.read_text().splitlines()]
+    assert ([record["name"] for record in records], heard) == (["k0"], [])
 
 
 @pytest.mark.parametrize("sm_minor,low_m_only", [(0, False), (3, False), (7, True)])
