@@ -97,6 +97,8 @@ class TuningContext:
                 cold_l2=None if cold is None else cold == "True",
                 _timer=fields.get("measure_timer", "auto"),
                 graph_timing=fields.get("measure_graph_timing"),
+                rounds=int(fields.get("measure_rounds", "1")),
+                reducer=fields.get("measure_reducer", "median"),
             )
         return policy
 
