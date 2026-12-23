@@ -454,7 +454,9 @@ def prims_ts_bf16_moe_partitioned(
     tune_max_num_tokens : int
         Autotune token-bucket upper bound (default ``8192``).
     activation_type : int
-        Activation enum value (default Swiglu).
+        Activation enum value (default Swiglu). SiTU (``10``) uses the fused
+        Prims-TS epilogue with the same gated-input clamp and SiTU formula
+        as :func:`~flashinfer.fused_moe.trtllm_bf16_moe`.
     norm_topk_prob : bool
         Normalize top-k routing probabilities.
     routing_replay_out : Optional[torch.Tensor]
@@ -462,9 +464,11 @@ def prims_ts_bf16_moe_partitioned(
     output : Optional[torch.Tensor]
         Optional in-place ``[seq_len, hidden_size]`` output.
     gemm1_alpha : Optional[torch.Tensor]
-        Optional per-expert SwiGLU alpha.
+        Optional per-expert SwiGLU alpha or positive finite SiTU gate tanh
+        scale; the low-level SiTU default is ``1.0``.
     gemm1_beta : Optional[torch.Tensor]
-        Optional per-expert SwiGLU beta.
+        Optional per-expert SwiGLU beta or positive finite SiTU linear tanh
+        scale; the low-level SiTU default is ``1.0``.
     gemm1_clamp_limit : Optional[torch.Tensor]
         Optional per-expert clamp limit.
 
@@ -589,15 +593,19 @@ def prims_ts_bf16_moe(
     tune_max_num_tokens : int
         Autotune token-bucket upper bound (default ``8192``).
     activation_type : int
-        Activation enum value (default Swiglu).
+        Activation enum value (default Swiglu). SiTU (``10``) uses the fused
+        Prims-TS epilogue with the same gated-input clamp and SiTU formula
+        as :func:`~flashinfer.fused_moe.trtllm_bf16_moe`.
     norm_topk_prob : bool
         Normalize top-k routing probabilities.
     routing_replay_out : Optional[torch.Tensor]
         Optional buffer that captures selected expert IDs.
     gemm1_alpha : Optional[torch.Tensor]
-        Optional per-expert SwiGLU alpha.
+        Optional per-expert SwiGLU alpha or positive finite SiTU gate tanh
+        scale; the low-level SiTU default is ``1.0``.
     gemm1_beta : Optional[torch.Tensor]
-        Optional per-expert SwiGLU beta.
+        Optional per-expert SwiGLU beta or positive finite SiTU linear tanh
+        scale; the low-level SiTU default is ``1.0``.
     gemm1_clamp_limit : Optional[torch.Tensor]
         Optional per-expert clamp limit.
     output : Optional[torch.Tensor]
@@ -721,13 +729,17 @@ def prims_ts_bf16_routed_moe(
     tune_max_num_tokens : int
         Autotune token-bucket upper bound (default ``8192``).
     activation_type : int
-        Activation enum value (default Swiglu).
+        Activation enum value (default Swiglu). SiTU (``10``) uses the fused
+        Prims-TS epilogue with the same gated-input clamp and SiTU formula
+        as :func:`~flashinfer.fused_moe.trtllm_bf16_moe`.
     routing_replay_out : Optional[torch.Tensor]
         Optional buffer that captures selected expert IDs.
     gemm1_alpha : Optional[torch.Tensor]
-        Optional per-expert SwiGLU alpha.
+        Optional per-expert SwiGLU alpha or positive finite SiTU gate tanh
+        scale; the low-level SiTU default is ``1.0``.
     gemm1_beta : Optional[torch.Tensor]
-        Optional per-expert SwiGLU beta.
+        Optional per-expert SwiGLU beta or positive finite SiTU linear tanh
+        scale; the low-level SiTU default is ``1.0``.
     gemm1_clamp_limit : Optional[torch.Tensor]
         Optional per-expert clamp limit.
     output : Optional[torch.Tensor]

@@ -5701,10 +5701,13 @@ def _validate_fp8_block_scale_gemm1_activation_params(
             "for Fp8QuantizationType.MxFp8 and Fp8QuantizationType.DeepSeekFp8 in "
             f"FP8 block scale MoE, got {Fp8QuantizationType(fp8_quantization_type)}."
         )
-    if int(activation_type) != int(ActivationType.Swiglu):
+    if int(activation_type) not in (
+        int(ActivationType.Swiglu),
+        int(ActivationType.Situ),
+    ):
         raise ValueError(
             "gemm1_alpha, gemm1_beta, and gemm1_clamp_limit are only supported "
-            "for ActivationType.Swiglu."
+            "for ActivationType.Swiglu and ActivationType.Situ."
         )
 
 
@@ -5854,7 +5857,11 @@ def trtllm_bf16_moe(
         Maximum number of tokens for autotuning (default ``8192``).
     activation_type : int
         Activation type (default ``3`` — Swiglu).  ``3`` Swiglu;
-        ``6`` Relu2 (non-gated); ``7`` SwigluStep.
+        ``6`` Relu2 (non-gated); ``7`` SwigluStep; ``10`` SiTU.
+        SiTU uses unfused BF16 FC1 output and a separate activation kernel.
+        It computes ``(alpha*tanh(gate/alpha)*sigmoid(gate)) *
+        (beta*tanh(up/beta))``, after the optional gated-input clamp.
+        Missing low-level alpha/beta use ``1.0``; typed SiTU uses ``4.0/25.0``.
         ``12`` selects ClampedRelu2 and requires ``gemm1_clamp_limit``.
     norm_topk_prob : bool
         Whether to normalize the top-k probabilities (default ``True``).
@@ -5867,7 +5874,8 @@ def trtllm_bf16_moe(
         ``[0, num_tokens)`` are written.
     gemm1_alpha : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 CUDA per-expert SwiGLU OA
-        alpha parameter.  Supported with ``ActivationType.Swiglu``.  Any
+        alpha parameter. Supported with ``ActivationType.Swiglu`` or
+        ``ActivationType.Situ`` (positive finite gate tanh scale). Any
         subset of ``gemm1_alpha``, ``gemm1_beta``, ``gemm1_clamp_limit``
         can be provided independently.  When ``None`` (default),
         ``alpha=1.0`` is used.  Let GEMM1 output be split as ``X1``
@@ -5877,12 +5885,13 @@ def trtllm_bf16_moe(
         applied.
     gemm1_beta : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 CUDA per-expert SwiGLU OA
-        beta parameter.  Supported with ``ActivationType.Swiglu``.  When
-        ``None`` (default), ``beta=0.0`` is used.
+        beta parameter. Supported with SwiGLU or SiTU (positive finite
+        linear tanh scale). SiTU uses ``1.0`` when absent. When
+        ``None``, SwiGLU uses ``beta=0.0`` and SiTU uses ``beta=1.0``.
     gemm1_clamp_limit : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 CUDA per-expert clamp
-        limit.  With ``Swiglu``, clamps ``X1`` to ``[-limit, limit]`` and
-        ``X2`` from above before SiLU; ``None`` leaves both unclamped.
+        limit. With SwiGLU or SiTU, clamps ``X1`` to ``[-limit, limit]`` and
+        ``X2`` from above before activation; ``None`` leaves both unclamped.
         With ``SwigluStep``, clamps ``X1`` to ``[-limit, limit]`` and
         ``silu(X2)`` from above.  ``None`` uses a physical limit of ``7``.
         BF16 uses physical and raw accumulator units interchangeably.
@@ -6135,7 +6144,8 @@ def trtllm_bf16_routed_moe(
         ``[0, num_tokens)`` are written.
     gemm1_alpha : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 CUDA per-expert SwiGLU OA
-        alpha parameter.  Supported with ``ActivationType.Swiglu``.  Any
+        alpha parameter. Supported with ``ActivationType.Swiglu`` or
+        ``ActivationType.Situ`` (positive finite gate tanh scale). Any
         subset of ``gemm1_alpha``, ``gemm1_beta``, ``gemm1_clamp_limit``
         can be provided independently.  When ``None`` (default),
         ``alpha=1.0`` is used.  Let GEMM1 output be split as ``X1``
@@ -6145,12 +6155,13 @@ def trtllm_bf16_routed_moe(
         applied.
     gemm1_beta : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 CUDA per-expert SwiGLU OA
-        beta parameter.  Supported with ``ActivationType.Swiglu``.  When
-        ``None`` (default), ``beta=0.0`` is used.
+        beta parameter. Supported with SwiGLU or SiTU (positive finite
+        linear tanh scale). SiTU uses ``1.0`` when absent. When
+        ``None``, SwiGLU uses ``beta=0.0`` and SiTU uses ``beta=1.0``.
     gemm1_clamp_limit : Optional[torch.Tensor]
         Optional ``[local_num_experts]`` float32 CUDA per-expert clamp
-        limit. With ``ActivationType.Swiglu``, it clamps ``X1`` to
-        ``[-limit, limit]`` and ``X2`` from above before SiLU; ``None``
+        limit. With SwiGLU or SiTU, it clamps ``X1`` to
+        ``[-limit, limit]`` and ``X2`` from above before activation; ``None``
         disables that clamp. With ``ActivationType.SwigluStep``, it caps
         ``X1`` and ``silu(X2)`` at the physical limit; ``None`` uses ``7``.
         BF16 has no global FC1 dequant scale, so raw accumulator and
@@ -7029,8 +7040,10 @@ def trtllm_fp8_block_scale_moe(
         otherwise a ``ValueError`` is raised.
     activation_type : int
         Activation type (default ``3`` — Swiglu).  ``3`` Swiglu; ``4`` Geglu;
-        ``6`` Relu2; ``7`` SwigluStep (MxFp8 only); ``9`` Identity; ``12`` ClampedRelu2
+        ``6`` Relu2; ``7`` SwigluStep (MxFp8 only); ``9`` Identity; ``10`` SiTU; ``12`` ClampedRelu2
         (MXFP8 only; requires ``gemm1_clamp_limit``).
+        SiTU computes
+        ``beta*tanh(X1/beta) * alpha*tanh(X2/alpha)*sigmoid(X2)``.
     norm_topk_prob : bool
         Whether to normalize the top-k probabilities (default ``True``).
     routing_replay_out : Optional[torch.Tensor]
@@ -7043,21 +7056,23 @@ def trtllm_fp8_block_scale_moe(
         ``top_k``, not ``top_k + num_fused_shared_experts``, and shared slots
         are not recorded.
     gemm1_alpha : Optional[torch.Tensor]
-        Optional ``[local_num_experts]`` float32 per-expert SwiGLU OA alpha
-        parameter.  Supported for ``Fp8QuantizationType.MxFp8`` and
-        ``Fp8QuantizationType.DeepSeekFp8`` with ``ActivationType.Swiglu``.  Any
+        Optional ``[local_num_experts]`` float32 per-expert gated-activation
+        parameter. Supported for ``Fp8QuantizationType.MxFp8`` and
+        ``Fp8QuantizationType.DeepSeekFp8`` with ``ActivationType.Swiglu`` or
+        ``ActivationType.Situ``. Any
         subset of ``gemm1_alpha``, ``gemm1_beta``, ``gemm1_clamp_limit``
-        can be provided independently.  When ``None`` (default),
-        ``alpha=1.0`` is used.  Let GEMM1 output be split as ``X1``
-        (linear/up half) and ``X2`` (gate half).  The activation
-        output is ``X2 * sigmoid(alpha * X2) * (X1 + beta)``.  Pass raw
+        can be provided independently. When ``None`` (default), ``alpha=1.0``
+        is used. For SiTU, alpha is the positive finite gate tanh scale. Let
+        GEMM1 output be split as ``X1`` (linear/up half) and ``X2`` (gate
+        half). SwiGLU produces ``X2 * sigmoid(alpha * X2) * (X1 + beta)``;
+        SiTU uses the formula documented under ``activation_type``. Pass raw
         values; neither block-scale recipe carries a scalar dequant scale, so
         no host-side conversion is applied.
     gemm1_beta : Optional[torch.Tensor]
-        Optional ``[local_num_experts]`` float32 per-expert SwiGLU OA beta
-        parameter.  Supported for ``Fp8QuantizationType.MxFp8`` and
-        ``Fp8QuantizationType.DeepSeekFp8`` with ``ActivationType.Swiglu``.
-        When ``None`` (default), ``beta=0.0`` is used.
+        Optional ``[local_num_experts]`` float32 per-expert gated-activation
+        parameter. Supported for SwiGLU and SiTU. When ``None``, SwiGLU uses
+        ``beta=0.0`` and SiTU uses ``beta=1.0``. For SiTU, beta is the positive
+        finite linear-branch tanh scale.
     gemm1_clamp_limit : Optional[torch.Tensor]
         For ``ActivationType.ClampedRelu2`` (MXFP8 only), this is required:
         a contiguous CUDA float32 tensor containing a positive finite scale
@@ -7067,8 +7082,8 @@ def trtllm_fp8_block_scale_moe(
         caller contract and are not read back during CUDA graph capture.
 
         Optional ``[local_num_experts]`` float32 per-expert clamp limit.
-        With ``Swiglu``, supported for MxFp8 and DeepSeekFp8 and clamps
-        ``X1`` to ``[-limit, limit]`` and ``X2`` from above before SiLU.
+        With SwiGLU or SiTU, supported for MxFp8 and DeepSeekFp8 and clamps
+        ``X1`` to ``[-limit, limit]`` and ``X2`` from above before activation.
         With ``SwigluStep``, supported only for fused MxFp8 and clamps
         ``X1`` and ``silu(X2)`` at the physical limit.  ``None`` uses
         physical ``7`` for SwigluStep.  MXFP8 has no global FC1 dequant
@@ -7431,24 +7446,28 @@ def trtllm_fp8_block_scale_routed_moe(
         FP8 quantization scheme (default ``Fp8QuantizationType.DeepSeekFp8``).
     activation_type : int
         Activation type (default ``3`` — Swiglu).  ``3`` Swiglu; ``4`` Geglu;
-        ``6`` Relu2; ``7`` SwigluStep; ``9`` Identity; ``12`` ClampedRelu2
+        ``6`` Relu2; ``7`` SwigluStep; ``9`` Identity; ``10`` SiTU; ``12`` ClampedRelu2
         (MXFP8 only; requires ``gemm1_clamp_limit``).
+        SiTU computes
+        ``beta*tanh(X1/beta) * alpha*tanh(X2/alpha)*sigmoid(X2)``.
     gemm1_alpha : Optional[torch.Tensor]
-        Optional ``[local_num_experts]`` float32 per-expert SwiGLU OA alpha
-        parameter.  Supported for ``Fp8QuantizationType.MxFp8`` and
-        ``Fp8QuantizationType.DeepSeekFp8`` with ``ActivationType.Swiglu``.  Any
+        Optional ``[local_num_experts]`` float32 per-expert gated-activation
+        parameter. Supported for ``Fp8QuantizationType.MxFp8`` and
+        ``Fp8QuantizationType.DeepSeekFp8`` with ``ActivationType.Swiglu`` or
+        ``ActivationType.Situ``. Any
         subset of ``gemm1_alpha``, ``gemm1_beta``, ``gemm1_clamp_limit``
-        can be provided independently.  When ``None`` (default),
-        ``alpha=1.0`` is used.  Let GEMM1 output be split as ``X1``
-        (linear/up half) and ``X2`` (gate half).  The activation
-        output is ``X2 * sigmoid(alpha * X2) * (X1 + beta)``.  Pass raw
+        can be provided independently. When ``None`` (default), ``alpha=1.0``
+        is used. For SiTU, alpha is the positive finite gate tanh scale. Let
+        GEMM1 output be split as ``X1`` (linear/up half) and ``X2`` (gate
+        half). SwiGLU produces ``X2 * sigmoid(alpha * X2) * (X1 + beta)``;
+        SiTU uses the formula documented under ``activation_type``. Pass raw
         values; neither block-scale recipe carries a scalar dequant scale, so
         no host-side conversion is applied.
     gemm1_beta : Optional[torch.Tensor]
-        Optional ``[local_num_experts]`` float32 per-expert SwiGLU OA beta
-        parameter.  Supported for ``Fp8QuantizationType.MxFp8`` and
-        ``Fp8QuantizationType.DeepSeekFp8`` with ``ActivationType.Swiglu``.
-        When ``None`` (default), ``beta=0.0`` is used.
+        Optional ``[local_num_experts]`` float32 per-expert gated-activation
+        parameter. Supported for SwiGLU and SiTU. When ``None``, SwiGLU uses
+        ``beta=0.0`` and SiTU uses ``beta=1.0``. For SiTU, beta is the positive
+        finite linear-branch tanh scale.
     gemm1_clamp_limit : Optional[torch.Tensor]
         For ``ActivationType.ClampedRelu2`` (MXFP8 only), this is required:
         a contiguous CUDA float32 tensor containing a positive finite scale
@@ -7458,9 +7477,9 @@ def trtllm_fp8_block_scale_routed_moe(
         caller contract and are not read back during CUDA graph capture.
 
         Optional ``[local_num_experts]`` float32 per-expert clamp limit.
-        With ``ActivationType.Swiglu``, supported for MxFp8 and
+        With SwiGLU or SiTU, supported for MxFp8 and
         DeepSeekFp8; it clamps ``X1`` to ``[-limit, limit]`` and ``X2``
-        from above before SiLU. ``None`` disables that clamp. With
+        from above before activation. ``None`` disables that clamp. With
         ``ActivationType.SwigluStep``, supported only for fused MxFp8;
         it caps ``X1`` and ``silu(X2)`` at the physical limit, with a
         default of ``7`` when ``None``. MxFp8 has no global FC1 dequant
