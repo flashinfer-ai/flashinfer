@@ -304,6 +304,12 @@ def get_budgeted_max_active_clusters(cluster_size: int, budget: Optional[int]) -
     return min(clusters, budget // cluster_size)
 
 
+def _checked_address(address: int, alignment: int) -> int:
+    """Keep the CuTe pointer alignment contract on raw TVM-FFI launches."""
+    assert address % alignment == 0, f"pointer must be {alignment} bytes aligned"
+    return address
+
+
 # WAR for CuTeDSL make_ptr implementation for flashinfer
 class _Pointer(Pointer):
     """Runtime representation of a pointer that can inter-operate with
