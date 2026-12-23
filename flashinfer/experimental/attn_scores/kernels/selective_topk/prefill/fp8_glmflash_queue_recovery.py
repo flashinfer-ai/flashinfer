@@ -247,6 +247,10 @@ class FP8PrefillMQALogitsKernel:
         return tiled_mma
 
     @cute.jit
+    def runtime(self, operands, launch_ctas: cutlass.Int32, stream: cuda.CUstream):
+        self._launch(*operands, stream, launch_ctas)
+
+    @cute.jit
     def __call__(
         self,
         kv: cute.Tensor,  # [num_kv_tokens, head_dim] FP8, true extent (no host padding)
@@ -266,6 +270,49 @@ class FP8PrefillMQALogitsKernel:
         num_q_tokens: cutlass.Int32,
         num_kv_tokens: cutlass.Int32,
         stream: cuda.CUstream,
+    ):
+        self._launch(
+            kv,
+            kv_scales,
+            b,
+            weights,
+            logits,
+            cu_seq_len_k_start,
+            cu_seq_len_k_end,
+            thresholds,
+            counts,
+            candidates,
+            output,
+            recovery_counters,
+            recovery_queue,
+            recovery_sample_info,
+            num_q_tokens,
+            num_kv_tokens,
+            stream,
+            None,
+        )
+
+    @cute.jit
+    def _launch(
+        self,
+        kv: cute.Tensor,  # [num_kv_tokens, head_dim] FP8, true extent (no host padding)
+        kv_scales: cute.Tensor,  # [num_kv_tokens] float32, true extent
+        b: cute.Tensor,  # Q: [num_q_tokens * num_heads, head_dim] (uint8/FP8), true extent
+        weights: cute.Tensor,  # [num_q_tokens * num_heads] epi_dtype, true extent
+        logits: cute.Tensor,  # [num_q_tokens, logits_stride]
+        cu_seq_len_k_start: cute.Tensor,  # [num_q_tokens] int32
+        cu_seq_len_k_end: cute.Tensor,  # [num_q_tokens] int32
+        thresholds: cute.Tensor,
+        counts: cute.Tensor,
+        candidates: cute.Tensor,
+        output: cute.Tensor,
+        recovery_counters: cute.Tensor,
+        recovery_queue: cute.Tensor,
+        recovery_sample_info: cute.Tensor,
+        num_q_tokens: cutlass.Int32,
+        num_kv_tokens: cutlass.Int32,
+        stream: cuda.CUstream,
+        launch_ctas=None,
     ):
         # TMA descriptors use true operand extents. Hardware zero-fills ragged
         # tiles while completing the full transaction byte count.
@@ -345,11 +392,12 @@ class FP8PrefillMQALogitsKernel:
         self.num_q_tma_bytes = b_copy_size * atom_thr_size + w_copy_size
 
         num_q_blocks = (num_q_tokens + self.block_q - 1) // self.block_q
-        num_ctas = min(num_q_blocks, max(1, self.num_sms // self.splits)) * self.splits
+        launch_sms = self.num_sms if cutlass.const_expr(launch_ctas is None) else launch_ctas
+        num_ctas = min(num_q_blocks, max(1, launch_sms // self.splits)) * self.splits
         if cutlass.const_expr(
             self.mode == "filter" or (self.mode == "sample" and self.persistent_sample)
         ):
-            num_ctas = min(num_q_blocks, self.num_sms) * self.splits
+            num_ctas = min(num_q_blocks, launch_sms) * self.splits
 
         @cute.struct
         class SharedStorage:
@@ -1449,7 +1497,7 @@ class FP8PrefillMQALogitsKernel:
 
             # Keep the full row offset and flat extent Int64 because Q*K can exceed 2**31.
             # Only per-tile offsets use Int32.
-            logits_stride0 = mLogits.layout.stride[0]
+            logits_stride0 = cutlass.Int64(mLogits.layout.stride[0])
             logits_stride0_i32 = cutlass.Int32(logits_stride0)
             mLogits_flat = cute.make_tensor(
                 mLogits.iterator,

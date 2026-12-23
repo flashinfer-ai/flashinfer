@@ -28,7 +28,15 @@ class TopKCapacityRefreshKernel:
     supplied extents, prefixes and capacity, respectively.
     """
 
-    def __init__(self, max_context, max_rows, max_batch, ratio, *, max_query_rows=None):
+    def __init__(
+        self,
+        max_context,
+        max_rows,
+        max_batch,
+        ratio,
+        *,
+        max_query_rows=None,
+    ):
         self.max_context = max_context
         self.max_rows = max_rows
         self.max_query_rows = max_rows if max_query_rows is None else max_query_rows
@@ -56,20 +64,26 @@ class TopKCapacityRefreshKernel:
         return shared[0]
 
     @cute.jit
-    def _total_capacity_code(self, kv, batches, tidx, num_keys):
-        return cutlass.Int32(0)
-
-    @cute.jit
-    def _prefix_code(self, qo, kv, step, shared, tidx, next_n, num_keys):
+    def _prefix_code(
+        self, qo, kv, step, shared, tidx, next_n, limits=None, num_keys=None
+    ):
         """Extent bit 1, or the OR of prefix bit 2 and capacity bit 4."""
+        if cutlass.const_expr(limits is None):
+            max_context, max_rows, max_batch = (
+                self.max_context,
+                self.max_rows,
+                self.max_batch,
+            )
+        else:
+            max_context, max_rows, max_batch = limits
         supplied_rows = step[0]
         batches = step[1]
         code = cutlass.Int32(0)
         if (
             (supplied_rows < 0)
-            | (supplied_rows > self.max_rows)
+            | (supplied_rows > max_rows)
             | (batches < 0)
-            | (batches > self.max_batch)
+            | (batches > max_batch)
         ):
             code = cutlass.Int32(1)
         local = cutlass.Int32(0)
@@ -77,6 +91,19 @@ class TopKCapacityRefreshKernel:
             if tidx == 0:
                 if (qo[0] != 0) | (kv[0] != 0):
                     local = local | 2
+            if cutlass.const_expr(num_keys is not None):
+                if tidx == 0:
+                    total = cutlass.Int64(0)
+                    if cutlass.const_expr(self.ratio == 1 or self.max_batch == 1):
+                        total = cutlass.Int64(kv[batches]) // self.ratio
+                    else:
+                        for request in cutlass.range(batches):
+                            total += (
+                                cutlass.Int64(kv[request + 1])
+                                - cutlass.Int64(kv[request])
+                            ) // self.ratio
+                    if total > num_keys:
+                        local = local | 4
             request = tidx
             while request < batches:
                 qb, qe = (cutlass.Int64(qo[request]), cutlass.Int64(qo[request + 1]))
@@ -88,11 +115,10 @@ class TopKCapacityRefreshKernel:
                 if cutlass.const_expr(self.max_query_rows < self.max_rows):
                     if qe - qb > self.max_query_rows:
                         local = local | 4
-                if (qe > supplied_rows) | (ke - kb > self.max_context):
+                if (qe > supplied_rows) | (ke - kb > max_context):
                     local = local | 4
                 request = request + _REFRESH_THREADS
-            local = local | self._total_capacity_code(kv, batches, tidx, num_keys)
-        if cutlass.const_expr(self.max_batch <= 32):
+        if cutlass.const_expr(limits is None and self.max_batch <= 32):
             if tidx < 32:
                 value = cute.arch.warp_redux_sync(local, "or")
                 if tidx == 0:
@@ -139,10 +165,16 @@ class TopKCapacityRefreshKernel:
         error: cute.Tensor,
         repair_error: cute.Tensor,
         next_n: cutlass.Int32,
-        num_keys: cutlass.Int32,
         ranges,
         score_windows,
+        runtime_limits=None,
+        num_keys=None,
     ):
+        max_rows, max_batch = self.max_rows, self.max_batch
+        limits = None
+        if cutlass.const_expr(runtime_limits is not None):
+            max_rows, max_batch = row_ends.shape[0], qo.shape[0] - 1
+            limits = (runtime_limits[0], max_rows, max_batch)
         tidx, _, _ = cute.arch.thread_idx()
         cta, _, _ = cute.arch.block_idx()
         smem = SmemAllocator()
@@ -157,7 +189,9 @@ class TopKCapacityRefreshKernel:
             byte_alignment=16,
         )
         if cutlass.const_expr(ranges is None):
-            code = self._prefix_code(qo, kv, step, shared, tidx, next_n, num_keys)
+            code = self._prefix_code(
+                qo, kv, step, shared, tidx, next_n, limits, num_keys
+            )
         else:
             local = cutlass.Int32(0)
             if (qo[0] != 0) | (kv[0] != 0):
@@ -182,7 +216,8 @@ class TopKCapacityRefreshKernel:
                 safe_qo[0] = cutlass.Int32(0)
                 physical_kv[0] = cutlass.Int32(0)
             if cutlass.const_expr(
-                ranges is not None or self.ratio == 1 or self.max_batch == 1
+                runtime_limits is None
+                and (ranges is not None or self.ratio == 1 or self.max_batch == 1)
             ):
                 for request in cutlass.range(tidx, self.max_batch, _REFRESH_THREADS):
                     end_req = min(request + 1, active_batches)
@@ -198,29 +233,29 @@ class TopKCapacityRefreshKernel:
             else:
                 carry = cutlass.Int32(0)
                 base = cutlass.Int32(0)
-                while base < self.max_batch:
+                while base < max_batch:
                     request = base + tidx
                     physical = cutlass.Int32(0)
                     query_end = active_rows
                     if request < active_batches:
                         query_end = qo[request + 1]
-                        physical = cutlass.Int32(
-                            (
-                                cutlass.Int64(kv[request + 1])
-                                - cutlass.Int64(kv[request])
-                            )
-                            // self.ratio
+                        length = cutlass.Int64(kv[request + 1]) - cutlass.Int64(
+                            kv[request]
                         )
+                        if cutlass.const_expr(runtime_limits is None):
+                            physical = cutlass.Int32(length // self.ratio)
+                        else:
+                            physical = cutlass.Int32(length >> runtime_limits[1])
                     inclusive, total = self._block_inclusive_sum(
                         physical, warp_totals, tidx
                     )
-                    if request < self.max_batch:
+                    if request < max_batch:
                         safe_qo[request + 1] = query_end
                         physical_kv[request + 1] = carry + inclusive
                     carry = carry + total
                     base = base + _REFRESH_THREADS
         row = cta * _REFRESH_ROWS_PER_CTA + tidx
-        row_limit = min((cta + 1) * _REFRESH_ROWS_PER_CTA, self.max_rows)
+        row_limit = min((cta + 1) * _REFRESH_ROWS_PER_CTA, max_rows)
         while row < row_limit:
             row_end = cutlass.Int32(0)
             owner = cutlass.Int32(-1)
@@ -237,10 +272,11 @@ class TopKCapacityRefreshKernel:
                 if cutlass.const_expr(ranges is None):
                     q_length = qo[owner + 1] - qo[owner]
                     kv_length = kv[owner + 1] - kv[owner]
-                    row_end = cutlass.Int32(
-                        (cutlass.Int64(kv_length) - q_length + row - qo[owner] + 1)
-                        // self.ratio
-                    )
+                    visible = cutlass.Int64(kv_length) - q_length + row - qo[owner] + 1
+                    if cutlass.const_expr(runtime_limits is None):
+                        row_end = cutlass.Int32(visible // self.ratio)
+                    else:
+                        row_end = cutlass.Int32(visible >> runtime_limits[1])
                 else:
                     row_end = ranges[0][row] - kv[owner]
             row_ends[row] = row_end
@@ -249,7 +285,11 @@ class TopKCapacityRefreshKernel:
                 starts, ends, score_ends = score_windows
                 start, end = cutlass.Int32(0), row_end
                 if owner < 0 and active_rows > 0:
-                    if cutlass.const_expr(ranges is None):
+                    if cutlass.const_expr(
+                        ranges is None and runtime_limits is not None
+                    ):
+                        end = kv[1] >> runtime_limits[1]
+                    elif cutlass.const_expr(ranges is None):
                         end = kv[1] // self.ratio
                     else:
                         end = kv[1]

@@ -12,6 +12,9 @@
 
 from __future__ import annotations
 
+import math
+import warnings
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
@@ -19,22 +22,140 @@ import torch
 from ..api_logging import flashinfer_experimental_api
 
 
+@dataclass(frozen=True, kw_only=True)
+class ThrowawayTopKSpec:
+    """Optional controls for experimental PrimsTS FP8 TopK.
+
+    Each ``None`` retains the adaptive policy. K4 recomputes rows with too
+    few candidates or an overflow, so these controls do not relax exactness.
+
+    Parameters
+    ----------
+    max_samples : int, optional
+        Maximum K1 draws per query. Draws grow with visible keys up to
+        this cap, rounded down to a power of two. The usual prefill
+        ceiling is 1024, with model-specific exceptions. Paged decode
+        grows to 8192. Supported caps are 128 to 8192 for prefill and
+        512 to 8192 for decode. A higher cap can improve the threshold
+        estimate at the cost of sampling time and workspace.
+    sample_rank_sigma : float, optional
+        Positive safety margin for the proposal rank, typically 4.5 to
+        6.0. Explicit values below 4.5 are honored. With S draws over R
+        visible keys, K1 uses ``mu = top_k * S / max(1, R)`` and clamps
+        ``floor(mu + sigma * sqrt(mu)) + 1`` to [1, S]. Larger margins
+        generally admit more candidates, reducing underfill at the cost
+        of greater overflow risk.
+    max_candidates : int, optional
+        K2 records reserved per prefill query, excluding headers. With
+        four heads and ``top_k=512``, typical capacities range from 4096
+        to 16384 records. Long rows commonly use 9216 with static splits
+        or 16384 with balanced scheduling. The capacity must be a multiple
+        of 8, at least ``top_k`` and compatible with the selected layout.
+        Larger arenas cost more space and reduce overflow. A private
+        segment can still overflow while other segments have room.
+        Paged decode fixes its layout and rejects this override.
+    max_num_banks : int, optional
+        Positive limit on independent K2 candidate segments per query
+        row. Globally pooled decode uses one bank. With one bank per
+        writer warp, a single KV split uses four banks and two splits
+        use eight. For automatic prefill, the host counts four banks per
+        scheduled piece and checks the busiest query tile (up to 16
+        banks). A smaller cap excludes tactics. It does not shrink the
+        selected layout's reserved storage.
+    """
+
+    max_samples: int | None = None
+    sample_rank_sigma: float | None = None
+    max_candidates: int | None = None
+    max_num_banks: int | None = None
+
+    @property
+    def _sample_limit(self):
+        if self.max_samples is None:
+            return None
+        return 1 << (self.max_samples.bit_length() - 1)
+
+    @property
+    def _key(self):
+        return (
+            self.max_samples,
+            self.sample_rank_sigma,
+            self.max_candidates,
+            self.max_num_banks,
+        )
+
+
+def _validate_spec(spec, top_k, *, paged=False):
+    if spec is None:
+        return None
+    if not isinstance(spec, ThrowawayTopKSpec):
+        raise TypeError("spec must be a ThrowawayTopKSpec or None")
+    if spec == ThrowawayTopKSpec():
+        return None
+    samples, sigma, capacity, banks = spec._key
+    if banks is not None and (type(banks) is not int or banks < 1):
+        raise ValueError("max_num_banks must be a positive integer")
+    minimum = 512 if paged else 128
+    if samples is not None and (
+        type(samples) is not int or not minimum <= samples <= 8192
+    ):
+        raise ValueError(f"max_samples must be an integer in [{minimum}, 8192]")
+    # Even a one-key row must fit the signed conversion before rank clamping.
+    max_mu = 8192 * max(1, top_k)
+    if sigma is not None and not (
+        type(sigma) in (float, int)
+        and sigma >= 2**-126
+        and sigma < (2**31 - max_mu - 256) / math.sqrt(max_mu)
+    ):
+        raise ValueError(
+            "sample_rank_sigma must be positive and fit the FP32 rank calculation"
+        )
+    if capacity is not None:
+        if paged:
+            raise ValueError("max_candidates is unsupported for paged decode")
+        if type(capacity) is not int or capacity < top_k:
+            raise ValueError("max_candidates must be an integer at least top_k")
+        # Four banks at minimum, with pair-aligned records in each bank.
+        if capacity % 8:
+            raise ValueError(
+                "max_candidates must be a multiple of 8 for aligned segments"
+            )
+    return spec
+
+
 class FP8MQATopKWrapper:
     """Experimental selective TopK for packed prefill with continuous K storage.
 
     Pack Q and K by request. Plan once per step and reuse the wrapper across
     layers with the same configuration and request layout.
-    KV lengths count tokens before compression. By default, K storage holds
-    ``max_batch_size * (max_context_length // compression_ratio)`` physical
-    rows. Pad MXFP4 and MXFP8 storage to a multiple of 256 rows.
+    KV lengths count tokens before compression. K's row count is the storage
+    extent; plan's prefixes describe live tokens before compression. Use
+    capacity-sized K storage, ``max_batch_size * (max_context_length //
+    compression_ratio)`` physical rows: each distinct row count builds and
+    keeps an engine until ``clear_pools`` is called. Pad MXFP4 and MXFP8
+    storage to a multiple of 256 rows.
 
     ``max_chunk_size`` bounds total Q rows. Batched prefill schedules query
     tiles on the caller's stream.
 
+    The default backend is ``"cutedsl"``. ``backend="primsts"`` selects the
+    PrimsTS candidate scorer with the shared sampling, selection and recovery
+    stages. It supports FP8 prefill of one request or of packed requests with
+    FP32 scales, weights and logits, and head dimension 128, including
+    ``deterministic``, ``sort`` and ``return_topk_scores``. Candidate-block
+    publication and consumption use cutedsl.
+    An unsupported PrimsTS input contract uses cutedsl when supported there.
+    Construction raises if neither backend supports the contract.
+    ``resolved_backend`` reports the serving backend, including PrimsTS
+    input-contract fallback and lazy auto resolution.
+    Capture before eager tuning freezes the prepared legal fallback; tuning
+    later does not update that graph. Recapture to use the selected chain.
+
     Model selection uses head count, head dimension, TopK and compression ratio.
-    Kimi-K3.1-Pro and GLM-5.3 share a policy. Explicit Qwen selection requires
-    weights equal to ``1/sqrt(128)`` rounded to the planned dtype, and unit K
-    scales for FP8. Head arithmetic (``math_mode``) and logits precision are
+    Kimi-K3.1-Pro and GLM-5.3 share a policy. Explicit Qwen selection on
+    CuTeDSL requires weights equal to ``1/sqrt(128)`` rounded to the planned
+    dtype and unit K scales for FP8. PrimsTS uses a runtime scalar (default
+    ``1.0``) and retains K scales. Head arithmetic and logits precision are
     independent. ``logits_dtype`` defines score ordering, including ties.
 
     ``run`` returns shared int32 token indices local to each request, padded
@@ -48,19 +169,28 @@ class FP8MQATopKWrapper:
     max_context_length : int
         Maximum original KV tokens per request, including the current queries.
     max_chunk_size : int
-        Maximum total query rows per step.
+        Maximum total query rows per step. It must be a positive multiple of
+        the row alignment, ``max(256 // num_heads, 8 if num_heads == 32 else 1)``
+        rows; ``plan`` takes the live row count.
     max_batch_size : int
         Maximum number of requests in a step.
     device : torch.device or str
         CUDA device that owns the plan.
     num_heads : int
-        Number of indexer heads (4, 32 or 64).
+        Number of indexer heads (4, 32 or 64; ``"primsts"`` also accepts 8).
     strategy : str
         Scoring strategy, currently ``"selective"``.
-    backend : str
-        Kernel backend: ``"cutedsl"`` (default), ``"specialized"`` (SM103
-        full prefill; see ``mqa_topk_specialized``) or ``"auto"``, a router
-        over those two described in the notes.
+    backend : {"auto", "cutedsl", "primsts", "specialized"}, optional
+        Kernel backend, default ``"cutedsl"``. ``"specialized"`` serves SM103
+        full prefill. ``"auto"`` routes between cutedsl and specialized as
+        described below. Explicit ``"primsts"`` supports H4/H8/H32/H64,
+        contiguous FP8 keys with FP32 key scales, FP32 weights and logits,
+        TopK 512/1024/2048, and ``relu_fast`` or ``relu_strict`` arithmetic.
+        PrimsTS accepts up to 8,192 query rows and 1,048,576 compressed keys,
+        the same key limit as paged decode. Larger capacities raise.
+        Unsupported head, dtype or math contracts
+        fall back to cutedsl when supported there; construction raises if
+        neither backend supports the contract.
     head_dim : int
         Width of each head (128).
     top_k : int
@@ -76,17 +206,30 @@ class FP8MQATopKWrapper:
     compression_ratio : int
         Original tokens per physical key.
     num_keys : int, optional
-        Total capacity of the packed physical K pool.
+        Fixed row count of the packed physical K pool when supplied.
     qkv_dtype : str
         Q/K encoding: ``"fp8"``, ``"mxfp8"`` or ``"mxfp4"``.
     logits_dtype : torch.dtype
         Score ranking precision (FP32, FP16 or BF16).
+    uniform_query_weight : bool, optional
+        With the PrimsTS FP8 backend, apply one runtime scalar weight to every
+        head after ReLU instead of reading a per-head weight tensor. Pass a
+        Python float as ``weights`` in ``run`` or ``run_scaled``, or omit
+        ``weights`` to use ``1.0``. ``None`` (the default) enables this
+        automatically for ``model_config="Qwen3.8-Flash-Next"`` when resolved
+        to PrimsTS (keeping real key scales) and leaves other configs opt-in.
+        Passing ``False`` with ``model_config="Qwen3.8-Flash-Next"`` on PrimsTS
+        raises ``ValueError``.
     weights_dtype : torch.dtype
         Head-weight storage dtype (FP32 or BF16).
     model_config : str, optional
         Model policy matching the head geometry, TopK and compression ratio.
     publish_candidate_blocks : bool
         Publish up to 2048 block IDs per query.
+    spec : ThrowawayTopKSpec, optional
+        Sampling and candidate storage controls for ``backend="primsts"``
+        with continuous FP8 keys. For example, ``ThrowawayTopKSpec(
+        max_samples=1024, sample_rank_sigma=6.0, max_candidates=16384)``.
     candidate_capacity : int
         Set to 2048 to consume a candidate block table, or zero to disable it.
     deterministic : bool
@@ -96,13 +239,18 @@ class FP8MQATopKWrapper:
     return_topk_scores : bool
         Return a pair of indices and corresponding logits in ``logits_dtype``.
         The score buffer is reused on each run. Padding and NaNs have score negative infinity.
+        PrimsTS K3 returns K2 record scores for resolved rows, and SelectedScores
+        recomputes pending rows (short, underflow, overflow, or recovered by K4).
+        Scores within each row come from one path, and scores across paths can differ by about one ulp.
 
     Notes
     -----
-    Prepare each layer's K/scale pool before graph capture.
+    The first eager ``run`` of each layer's K/scale binding prepares it
+    (compiles and warms its engine); later runs and captures reuse it. Run each
+    K binding once eagerly before graph capture.
     Serialize calls on each wrapper and retain its inputs and wrapper for the
-    lifetime of the graph. Avoid ``plan``, ``prepare_pool`` and ``clear_pools``
-    while another thread performs global capture.
+    lifetime of the graph. Avoid ``plan``, ``clear_pools`` and a ``run`` that
+    binds new K storage while another thread performs global capture.
 
     ``backend="auto"`` routes between the named backends and preserves this
     common contract: the "specialized" backend's narrower numerical
@@ -138,7 +286,7 @@ class FP8MQATopKWrapper:
     tile by ``2**-9`` in shared memory (rounded to E4M3FN) and apply the 512
     factor to weights so partial sums stay within FP16; Q should fill the E4M3FN
     range because values with ``|q| < 8`` round to integers. Exception:
-    ``model_config="Qwen3.8-Flash-Next"`` uses unscaled unit-scale FP8 inputs
+    CuTeDSL with ``model_config="Qwen3.8-Flash-Next"`` uses unit-scale FP8 inputs
     (``k_scale=1``), skips the ``2**-9`` Q rescale, and therefore requires raw
     ``Q . K`` dot products and partial sums to stay within FP16 range
     (``<= 65504``).
@@ -148,6 +296,7 @@ class FP8MQATopKWrapper:
     """
 
     is_experimental = True
+    experimental_backends = frozenset({"primsts"})
 
     @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
     def __init__(
@@ -159,11 +308,12 @@ class FP8MQATopKWrapper:
         device: torch.device | str,
         num_heads: int,
         strategy: Literal["selective"] = "selective",
-        backend: Literal["auto", "cutedsl", "specialized"] = "cutedsl",
+        backend: Literal["auto", "cutedsl", "primsts", "specialized"] = "cutedsl",
         head_dim: int = 128,
         top_k: int = 512,
         math_mode: str | None = None,
         acc_dtype: torch.dtype = torch.float32,
+        uniform_query_weight: bool | None = None,
         compression_ratio: int = 1,
         num_keys: int | None = None,
         qkv_dtype: Literal["fp8", "mxfp8", "mxfp4"] = "fp8",
@@ -171,6 +321,7 @@ class FP8MQATopKWrapper:
         weights_dtype: torch.dtype = torch.float32,
         model_config: str | None = None,
         publish_candidate_blocks: bool = False,
+        spec: ThrowawayTopKSpec | None = None,
         candidate_capacity: int = 0,
         deterministic: bool = False,
         sort: bool = False,
@@ -179,12 +330,26 @@ class FP8MQATopKWrapper:
     ) -> None:
         if strategy != "selective":
             raise ValueError("continuous TopK supports selective only")
-        if backend not in ("auto", "cutedsl", "specialized"):
-            raise ValueError("backend must be 'auto', 'cutedsl' or 'specialized'")
-        if declare_specialized_contract and backend == "cutedsl":
+        if backend not in ("auto", "cutedsl", "primsts", "specialized"):
+            raise ValueError(
+                "backend must be 'auto', 'cutedsl', 'primsts' or 'specialized'"
+            )
+        if declare_specialized_contract and backend in ("cutedsl", "primsts"):
             raise ValueError(
                 "declare_specialized_contract applies to backend='auto' "
                 "(and is implicit for backend='specialized')"
+            )
+        if uniform_query_weight is not None and type(uniform_query_weight) is not bool:
+            raise TypeError("uniform_query_weight must be bool or None")
+        if uniform_query_weight and backend != "primsts":
+            raise ValueError("uniform_query_weight requires backend='primsts'")
+
+        spec = _validate_spec(spec, top_k)
+        if spec is not None and (
+            backend != "primsts" or candidate_capacity or publish_candidate_blocks
+        ):
+            raise ValueError(
+                "spec requires backend='primsts' with continuous token TopK"
             )
 
         options = dict(
@@ -236,7 +401,19 @@ class FP8MQATopKWrapper:
         else:
             from ..experimental.attn_scores import _continuous_plan_factory
 
-            self._capacity_plan = _continuous_plan_factory("cutedsl")(**options)
+            options["uniform_query_weight"] = uniform_query_weight
+            if spec is not None:
+                options["spec"] = spec
+            self._capacity_plan = _continuous_plan_factory(backend)(
+                **options, backend=backend
+            )
+            if backend == "primsts" and self._capacity_plan._backend == "primsts":
+                from ..api_logging import warn_experimental_backend_once
+
+                warn_experimental_backend_once("FP8MQATopKWrapper", backend)
+        self._uniform_query_weight = bool(
+            getattr(self._capacity_plan, "_uniform_query_weight", False)
+        )
         self._compression_ratio = compression_ratio
         self._qkv_dtype = qkv_dtype
         self._deterministic = deterministic
@@ -246,11 +423,13 @@ class FP8MQATopKWrapper:
         self._strategy = strategy
 
     @property
-    def resolved_backend(self):
-        """The named backend serving this wrapper ("auto" resolves lazily)."""
-        if self._backend != "auto":
-            return self._backend
-        return self._capacity_plan.resolved_backend
+    def resolved_backend(self) -> str:
+        """The serving backend, including explicit PrimsTS fallback and lazy auto."""
+        if self._backend == "auto":
+            return self._capacity_plan.resolved_backend
+        if self._backend == "primsts":
+            return self._capacity_plan._backend
+        return self._backend
 
     @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
     def plan(
@@ -262,7 +441,7 @@ class FP8MQATopKWrapper:
         next_n: int | None = None,
         host_length_hints: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
-        """Stage packed original-token prefixes int32[B+1].
+        """Read packed original-token prefixes int32[B+1] in place.
 
         Specialized (including auto resolved to specialized) takes a pair of
         CUDA int32 ``[B+1]`` prefixes for full prefill, with equal Q and KV
@@ -277,10 +456,17 @@ class FP8MQATopKWrapper:
 
         For query i, visible keys end at
         floor((KV - Q + i + 1) / compression_ratio).
-        Invalid prefixes set error bits 1, 2 or 4. Read ``error`` and
-        ``repair_error`` outside capture. Planning supports capture after
-        eager preparation. Keep both prefix tensors alive at their captured
-        addresses and update their values in place before replay.
+        Invalid prefixes set error bits 1, 2 or 4. Total-capacity bit 4 is
+        checked when a layer runs with its bound K and stays set for the step.
+        Read ``error`` and ``repair_error`` outside capture. Planning supports
+        capture after eager preparation. Keep prefixes alive and unchanged
+        until the step's last run. For graph replay, update their values in
+        place at the captured addresses.
+
+        The ``"cutedsl"`` backend stages prefixes shorter than
+        ``max_batch_size + 1`` entries. Both selective backends stage the pair
+        if either prefix is a lazy-negative view. Such a view must not alias
+        its own staging buffer from ``input_buffers()``.
 
         Parameters
         ----------
@@ -359,8 +545,8 @@ class FP8MQATopKWrapper:
     def run(
         self,
         q: torch.Tensor,
-        weights: torch.Tensor,
-        k: torch.Tensor,
+        weights: torch.Tensor | float | None = None,
+        k: torch.Tensor | None = None,
         *,
         k_scale: torch.Tensor,
         out: torch.Tensor | None = None,
@@ -380,9 +566,13 @@ class FP8MQATopKWrapper:
         q : torch.Tensor
             Contiguous CUDA queries. FP8 and MXFP8 use E4M3FN ``[Q, H, D]``;
             MXFP4 uses packed int8 or uint8 ``[Q, H, D/2]``.
-        weights : torch.Tensor
-            CUDA head weights ``[Q, H]`` with the configured FP32 or BF16 dtype.
-            FP32 weights are contiguous; BF16 rows may be padded.
+        weights : torch.Tensor, float, or None
+            CUDA head weights ``[Q, H]`` with the configured FP32 or BF16 dtype
+            when ``uniform_query_weight=False``. FP32 weights are contiguous;
+            BF16 rows may be padded. With ``uniform_query_weight=True``, pass a
+            finite Python float scalar applied to every head at runtime without
+            recompiling, or omit this operand to use ``1.0``. No head-dimension
+            normalization is applied. CUDA graphs retain the captured scalar.
         k : torch.Tensor
             Contiguous CUDA keys: E4M3FN ``[N, D]`` for FP8 and MXFP8, or
             packed int8 or uint8 ``[N, D/2]`` for MXFP4. Block-scaled storage has
@@ -390,10 +580,16 @@ class FP8MQATopKWrapper:
         k_scale : torch.Tensor
             Contiguous CUDA FP32 ``[N]`` scales for FP8, or UE8M0 uint8
             ``[N, 4]`` block scales for MXFP4 and MXFP8. K and its scales
-            must be 16-byte aligned and prepared before capture. Block scales
-            can also be packed into contiguous int32 ``[N]``.
+            must be 16-byte aligned. The first eager run of each K/scale
+            binding prepares it, and each distinct row count prepares its own
+            binding; run each binding once eagerly before capturing it. Block
+            scales can also be packed into contiguous int32 ``[N]``.
         out : torch.Tensor, optional
-            Contiguous CUDA int32 output buffer ``[Q, top_k]``.
+            Contiguous CUDA int32 output buffer ``[Q, top_k]``. When ``Q``
+            equals ``max_chunk_size`` and ``out`` is 16-byte aligned, a
+            single-request token TopK plan writes it directly, avoiding a
+            copy. Otherwise, including packed and candidate-block plans, the
+            shared result is copied into it.
         q_scale : torch.Tensor, optional
             Required for MXFP4 and MXFP8: contiguous CUDA int32 ``[Q, H]``
             or UE8M0 uint8 ``[Q, H, 4]`` block scales. Must be None for FP8.
@@ -421,9 +617,18 @@ class FP8MQATopKWrapper:
             ``logits_dtype``. Padding and NaNs have score negative infinity.
             Clone the scores to retain them across calls.
         """
+        return self._run(q, weights, k, k_scale, q_scale, out, candidate_blocks)
+
+    def _run(self, q, weights, k, k_scale, q_scale, out, candidate_blocks):
+        if not self._uniform_query_weight and isinstance(weights, (int, float)):
+            raise ValueError("scalar weights require uniform_query_weight=True")
         k, k_scale = self._unpack_kv(k, k_scale)
+        if not isinstance(q, torch.Tensor):
+            raise TypeError("Q must be a tensor")
+        if self._qkv_dtype == "mxfp4" and q.dtype == torch.int8:
+            q = q.view(torch.uint8)
         return self._capacity_plan.run(
-            self._unpack_q_data(q),
+            q,
             weights,
             k,
             k_scale=k_scale,
@@ -431,13 +636,6 @@ class FP8MQATopKWrapper:
             q_scale=q_scale,
             candidate_blocks=candidate_blocks,
         )
-
-    def _unpack_q_data(self, q):
-        if not isinstance(q, torch.Tensor):
-            raise TypeError("Q must be a tensor")
-        if self._qkv_dtype == "mxfp4" and q.dtype == torch.int8:
-            return q.view(torch.uint8)
-        return q
 
     def _unpack_kv(self, kv, k_scale=None):
         if isinstance(kv, tuple):
@@ -459,7 +657,7 @@ class FP8MQATopKWrapper:
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv: tuple[torch.Tensor, torch.Tensor],
-        weights: torch.Tensor,
+        weights: torch.Tensor | float | None = None,
         *,
         out: torch.Tensor | None = None,
         candidate_blocks: torch.Tensor | None = None,
@@ -472,11 +670,17 @@ class FP8MQATopKWrapper:
             FP8 query tensor with its scale folded into the weights, or an MX
             (query, block scale) pair with the layouts described in ``run``.
         kv : tuple of torch.Tensor
-            Continuous (key, key scale) pair, as accepted by ``prepare_pool``.
-        weights : torch.Tensor
-            Head weights [Q, H] in the configured dtype.
+            Continuous (key, key scale) pair; ``k`` and ``k_scale`` follow
+            ``run``, including eager preparation before capture.
+        weights : torch.Tensor, float, or None
+            Head weights [Q, H] in the configured dtype when
+            ``uniform_query_weight=False``. With ``uniform_query_weight=True``,
+            pass a finite Python float scalar applied to every head at runtime
+            without recompiling, or omit this operand to use ``1.0``. CUDA graphs
+            retain the captured scalar.
         out : torch.Tensor, optional
-            Contiguous CUDA int32 [Q, top_k] destination.
+            Contiguous CUDA int32 [Q, top_k] destination, written as in
+            ``run``.
         candidate_blocks : torch.Tensor, optional
             Request-local block table [Q, 2048] for a candidate consumer.
 
@@ -485,21 +689,12 @@ class FP8MQATopKWrapper:
         torch.Tensor or tuple of torch.Tensor
             As in ``run``, returns indices or the pair ``(indices, scores)``.
         """
-        k, k_scale = self._unpack_kv(kv)
         q_scale = None
         if isinstance(q, tuple):
             if len(q) != 2 or not isinstance(q[1], torch.Tensor):
                 raise ValueError("scaled Q must be a (q, q_scale) tensor pair")
             q, q_scale = q
-        return self._capacity_plan.run(
-            self._unpack_q_data(q),
-            weights,
-            k,
-            k_scale=k_scale,
-            q_scale=q_scale,
-            out=out,
-            candidate_blocks=candidate_blocks,
-        )
+        return self._run(q, weights, kv, None, q_scale, out, candidate_blocks)
 
     @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
     def prepare_pool(
@@ -508,12 +703,17 @@ class FP8MQATopKWrapper:
         *,
         k_scale: torch.Tensor | None = None,
     ) -> None:
-        """Warm a K/scale binding once per address pair before graph capture.
+        """Bind a K/scale pool before its first run.
+
+        For explicit cutedsl and PrimsTS, the first eager ``run`` also binds
+        the pool, and explicit preparation is deprecated. The specialized
+        and auto backends use this method to prepare the binding contract.
 
         Parameters
         ----------
         k : torch.Tensor or tuple of torch.Tensor
             Continuous keys or a (key, key scale) pair in the format of ``run``.
+            Each distinct row count prepares its own binding.
         k_scale : torch.Tensor, optional
             Required when passing the keys alone. MX scales accept uint8 [N, 4]
             or contiguous packed int32 [N].
@@ -521,10 +721,19 @@ class FP8MQATopKWrapper:
         Returns
         -------
         None
-            Retains the binding until the pools are cleared.
+            Retains the binding until the pools are cleared. A bound pool can
+            be captured without an eager run.
         """
-        k, scale = self._unpack_kv(k, k_scale)
-        return self._capacity_plan.prepare_pool(k, k_scale=scale)
+        if self._backend in ("cutedsl", "primsts"):
+            warnings.warn(
+                "FP8MQATopKWrapper.prepare_pool() is deprecated: the first eager "
+                "run of each K/scale binding binds it. Scheduled for removal in a "
+                "future release.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        k, k_scale = self._unpack_kv(k, k_scale)
+        self._capacity_plan.prepare_pool(k, k_scale=k_scale)
 
     @flashinfer_experimental_api(feature="FP8MQATopKWrapper")
     def clear_pools(self) -> None:
@@ -532,11 +741,15 @@ class FP8MQATopKWrapper:
         return self._capacity_plan.clear_pools()
 
     def input_buffers(self) -> dict[str, torch.Tensor]:
-        """Return stable Q, weight and prefix buffers plus optional scales and IDs.
+        """Return stable Q, weight, staged prefix and optional scale and ID buffers.
+
+        When ``plan`` reads the caller's prefixes in place, the staged prefix
+        buffers do not hold them.
 
         After the first eager ``plan_ranges`` call, fetch this dictionary again
         for the ``starts`` and ``ends`` staging buffers. Write directly to their
-        active slices for subsequent range plans.
+        active slices for subsequent range plans. The dictionary omits
+        ``"weights"`` when ``uniform_query_weight=True``.
         """
         return self._capacity_plan.input_buffers()
 
@@ -544,7 +757,7 @@ class FP8MQATopKWrapper:
     def candidate_blocks(self) -> torch.Tensor:
         """Published int32[Q,2048] block IDs, sorted with INT32_MAX padding.
 
-        Available after preparing a publisher pool. Blocks contain eight keys;
+        Available after a publisher run. Blocks contain eight keys;
         the latest visible block is always included. Storage is shared across
         layers and graph replays, like the token TopK output.
         """
@@ -573,6 +786,11 @@ class FP8MQATopKWrapper:
         return self._return_topk_scores
 
     @property
+    def uniform_query_weight(self) -> bool:
+        """Whether this wrapper uses uniform per-head runtime scalar weights."""
+        return self._uniform_query_weight
+
+    @property
     def strategy(self) -> str:
         return self._strategy
 
@@ -592,6 +810,10 @@ class FP8MQATopKWrapper:
 
     @property
     def error(self) -> torch.Tensor:
+        """Step error bits; total-capacity bit 4 is set by a layer's bound K.
+
+        Bit 4 remains set for the step, including later layers with adequate K.
+        """
         return self._capacity_plan.error
 
     @property

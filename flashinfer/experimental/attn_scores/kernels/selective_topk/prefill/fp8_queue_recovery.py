@@ -49,6 +49,8 @@ class FP8PrefillMQALogitsKernel:
 
     Two math warp groups share Q and process adjacent KV blocks."""
 
+    uniform_query_weight = False
+
     def __init__(
         self,
         block_kv: int = 128,
@@ -66,6 +68,7 @@ class FP8PrefillMQALogitsKernel:
         num_epi_subtiles: int = 1,
         epi_dtype=cutlass.Float32,
         weight_dtype=cutlass.Float32,
+        uniform_query_weight: bool = False,
         acc_dtype=cutlass.Float32,
         output_dtype=cutlass.Float32,
         use_relu_trick: bool = False,
@@ -135,7 +138,9 @@ class FP8PrefillMQALogitsKernel:
         self.mode, self.top_k, self.capacity = mode, top_k, capacity
         self.splits, self.packed = splits, packed
         self.persistent_sample = persistent_sample
-        self.weights_prepared = weights_prepared
+        # Uniform recovery stages unit weights. Correct fast ReLU in the
+        # per-key multiplier, just as K1 and K2 do at the admission cutoff.
+        self.weights_prepared = weights_prepared or uniform_query_weight
         self.sample_size = sample_size
         self.math_registers, self.store_registers = math_registers, store_registers
         self.block_kv = block_kv
@@ -157,6 +162,8 @@ class FP8PrefillMQALogitsKernel:
         self.num_epi_subtiles = num_epi_subtiles
         self.epi_dtype = epi_dtype
         self.weight_dtype = weight_dtype
+        if uniform_query_weight:
+            self.uniform_query_weight = True
         self.weight_bytes = 2 if weight_dtype == cutlass.BFloat16 else 4
         # The optional ReLU identity (x+abs(x))/2 can overflow for x >= 2**127.
         # Enable it only when input scales and weights keep the intermediate finite.
@@ -280,7 +287,7 @@ class FP8PrefillMQALogitsKernel:
         kv: cute.Tensor,  # [num_kv_tokens, head_dim] FP8, true extent (no host padding)
         kv_scales: cute.Tensor,  # [num_kv_tokens] float32, true extent
         b: cute.Tensor,  # Q: [num_q_tokens * num_heads, head_dim] (uint8/FP8), true extent
-        weights: cute.Tensor,  # [num_q_tokens * num_heads] epi_dtype, true extent
+        weights,  # [num_q_tokens * num_heads] epi_dtype, float scalar, or None
         logits: cute.Tensor,  # [num_q_tokens, logits_stride]
         cu_seq_len_k_start: cute.Tensor,  # [num_q_tokens] int32
         cu_seq_len_k_end: cute.Tensor,  # [num_q_tokens] int32
@@ -326,7 +333,7 @@ class FP8PrefillMQALogitsKernel:
         kv: cute.Tensor,  # [page_size, head_dim, num_pages] FP8.
         kv_scales: cute.Tensor,  # [page_size, num_pages] float32.
         b: cute.Tensor,  # Q: [num_q_tokens * num_heads, head_dim] (uint8/FP8), true extent
-        weights: cute.Tensor,  # [num_q_tokens * num_heads] epi_dtype, true extent
+        weights,  # [num_q_tokens * num_heads] epi_dtype, float scalar, or None
         logits: cute.Tensor,  # [num_q_tokens, logits_stride]
         cu_seq_len_k_start: cute.Tensor,  # [num_q_tokens] int32
         cu_seq_len_k_end: cute.Tensor,  # [num_q_tokens] int32
@@ -458,13 +465,18 @@ class FP8PrefillMQALogitsKernel:
             (self.N, self.num_q_stages),
             stride=(1, self.w_stage_stride),
         )
-        w_smem_per_stage = cute.select(self.w_smem_layout_staged, mode=[0])
-        tma_atom_w, tma_tensor_w = cpasync.make_tiled_tma_atom(
-            tma_load_op,
-            weights,
-            w_smem_per_stage,
-            self.w_smem_layout_staged.shape[:1],
-        )
+        if cutlass.const_expr(self.uniform_query_weight):
+            tma_atom_w, tma_tensor_w = None, None
+            w_copy_size = 0
+        else:
+            w_copy_size = self.N * self.weight_bytes
+            w_smem_per_stage = cute.select(self.w_smem_layout_staged, mode=[0])
+            tma_atom_w, tma_tensor_w = cpasync.make_tiled_tma_atom(
+                tma_load_op,
+                weights,
+                w_smem_per_stage,
+                self.w_smem_layout_staged.shape[:1],
+            )
 
         # ---- TMA for KV Scales: [num_kv_tokens] float32, box [block_kv] ----
         scales = kv_scales
@@ -488,7 +500,6 @@ class FP8PrefillMQALogitsKernel:
             )
 
         b_copy_size = cute.size_in_bytes(b_dtype, b_smem_layout)
-        w_copy_size = self.N * self.weight_bytes
         # Per KV block: block_kv * head_dim (KV) + block_kv * 4 (scales)
         self.num_kv_scale_tma_bytes = self.block_kv * self.head_dim + self.block_kv * 4
         self.num_q_tma_bytes = b_copy_size * atom_thr_size + w_copy_size
@@ -585,7 +596,7 @@ class FP8PrefillMQALogitsKernel:
         mB_nkl: cute.Tensor,  # Q TMA tensor: [num_q_tokens * num_heads, head_dim]
         tma_atom_w: cute.CopyAtom,
         mW_tma: cute.Tensor,  # Weights TMA tensor: [num_q_tokens * num_heads]
-        mW_raw: cute.Tensor,
+        mW_raw,
         tma_atom_s: cute.CopyAtom,
         mS_tma: cute.Tensor,  # Scales TMA tensor: [num_kv_tokens]
         mLogits: cute.Tensor,  # [num_q_tokens, logits_stride]
@@ -996,6 +1007,15 @@ class FP8PrefillMQALogitsKernel:
             cute.copy(atom_s, src_s, dest_s, tma_bar_ptr=barrier)
 
     @cute.jit
+    def _key_scale(self, scale, weights):
+        if cutlass.const_expr(self.uniform_query_weight):
+            weight = cutlass.Float32(1.0 if cutlass.const_expr(weights is None) else weights)
+            if cutlass.const_expr(self.use_relu_trick):
+                weight *= 0.5
+            return scale * weight
+        return scale
+
+    @cute.jit
     def _gemm_body(
         self,
         tiled_mma: cute.TiledMma,
@@ -1005,7 +1025,7 @@ class FP8PrefillMQALogitsKernel:
         mB_nkl: cute.Tensor,
         tma_atom_w: cute.CopyAtom,
         mW_tma: cute.Tensor,
-        mW_raw: cute.Tensor,
+        mW_raw,
         tma_atom_s: cute.CopyAtom,
         mS_tma: cute.Tensor,
         mLogits: cute.Tensor,
@@ -1039,7 +1059,8 @@ class FP8PrefillMQALogitsKernel:
         if cutlass.const_expr(self.paged_kv):
             query_base = task_row_base
             mB_nkl = cute.domain_offset((query_base * self.num_heads, 0), mB_nkl)
-            mW_tma = cute.domain_offset((query_base * self.num_heads,), mW_tma)
+            if cutlass.const_expr(not self.uniform_query_weight):
+                mW_tma = cute.domain_offset((query_base * self.num_heads,), mW_tma)
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
         use_2cta_instrs = cute.size(tiled_mma.thr_id.shape) == 2
@@ -1117,7 +1138,8 @@ class FP8PrefillMQALogitsKernel:
         if is_tma_warp:
             cpasync.prefetch_descriptor(tma_atom_a)
             cpasync.prefetch_descriptor(tma_atom_b)
-            cpasync.prefetch_descriptor(tma_atom_w)
+            if cutlass.const_expr(not self.uniform_query_weight):
+                cpasync.prefetch_descriptor(tma_atom_w)
             cpasync.prefetch_descriptor(tma_atom_s)
 
         storage = smem.allocate(SharedStorage)
@@ -1268,6 +1290,9 @@ class FP8PrefillMQALogitsKernel:
             layout=w_smem_layout_staged,
             byte_alignment=128,
         )
+        if cutlass.const_expr(self.uniform_query_weight):
+            for index in range(tidx, self.N * self.num_q_stages, self.threads_per_cta):
+                sW[index % self.N, index // self.N] = cutlass.Float32(1.0)
         sScales_0 = smem.allocate_tensor(
             element_type=cutlass.Float32,
             layout=s_smem_layout_staged,
@@ -1341,15 +1366,17 @@ class FP8PrefillMQALogitsKernel:
         tBgB = tBgB[(None, None, 0)]  # [tma, q_block_idx]
 
         # Partition Weights: [num_q_tokens * num_heads] tiled by (N,) -> (N, q_block_idx)
-        gW = cute.local_tile(mW_tma, (self.N,), coord=(None,))
-        w_cta_layout = cute.make_layout((1,))
-        tWsW, tWgW = cpasync.tma_partition(
-            tma_atom_w,
-            0,
-            w_cta_layout,
-            cute.group_modes(sW, 0, 1),
-            cute.group_modes(gW, 0, 1),
-        )
+        tWsW, tWgW = None, None
+        if cutlass.const_expr(not self.uniform_query_weight):
+            gW = cute.local_tile(mW_tma, (self.N,), coord=(None,))
+            w_cta_layout = cute.make_layout((1,))
+            tWsW, tWgW = cpasync.tma_partition(
+                tma_atom_w,
+                0,
+                w_cta_layout,
+                cute.group_modes(sW, 0, 1),
+                cute.group_modes(gW, 0, 1),
+            )
 
         # Partition Scales: [num_kv_tokens] tiled by (block_kv,) -> (block_kv, kv_block_idx)
         if cutlass.const_expr(not self.paged_kv):
@@ -1434,12 +1461,13 @@ class FP8PrefillMQALogitsKernel:
                     tma_bar_ptr=q_bar,
                     mcast_mask=b_mcast_mask,
                 )
-                cute.copy(
-                    tma_atom_w,
-                    tWgW[(None, next_q_block_idx)],
-                    tWsW[(None, q_prod_state.index)],
-                    tma_bar_ptr=q_bar,
-                )
+                if cutlass.const_expr(not self.uniform_query_weight):
+                    cute.copy(
+                        tma_atom_w,
+                        tWgW[(None, next_q_block_idx)],
+                        tWsW[(None, q_prod_state.index)],
+                        tma_bar_ptr=q_bar,
+                    )
                 q_prod_state.advance()
 
             while has_work:
@@ -1464,12 +1492,13 @@ class FP8PrefillMQALogitsKernel:
                             tma_bar_ptr=q_bar,
                             mcast_mask=b_mcast_mask,
                         )
-                        cute.copy(
-                            tma_atom_w,
-                            tWgW[(None, prefetch_next_q)],
-                            tWsW[(None, q_prod_state.index)],
-                            tma_bar_ptr=q_bar,
-                        )
+                        if cutlass.const_expr(not self.uniform_query_weight):
+                            cute.copy(
+                                tma_atom_w,
+                                tWgW[(None, prefetch_next_q)],
+                                tWsW[(None, q_prod_state.index)],
+                                tma_bar_ptr=q_bar,
+                            )
                         q_prod_state.advance()
 
                 # Load KV group 0: block at kv_idx (contiguous, no block_table)
@@ -2098,12 +2127,7 @@ class FP8PrefillMQALogitsKernel:
                             packed_zero = cute.full((4,), 0.0, dtype=cutlass.Float16)
 
                         sw_col = sW[(None, q_stage_local)]
-                        # When the relu trick is on, folds its missing /2 in
-                        # here; off by default, so this is just scale_val.
-                        if cutlass.const_expr(self.use_relu_trick):
-                            scale_half = scale_val
-                        else:
-                            scale_half = scale_val
+                        scale_half = self._key_scale(scale_val, mW_raw)
 
                         if cutlass.const_expr(False):
                             row_acc = cute.make_rmem_tensor(
@@ -2767,12 +2791,7 @@ class FP8PrefillMQALogitsKernel:
                             packed_zero = cute.full((4,), 0.0, dtype=cutlass.Float16)
 
                         sw_col = sW[(None, q_stage_local)]
-                        # When the relu trick is on, folds its missing /2 in
-                        # here; off by default, so this is just scale_val.
-                        if cutlass.const_expr(self.use_relu_trick):
-                            scale_half = scale_val
-                        else:
-                            scale_half = scale_val
+                        scale_half = self._key_scale(scale_val, mW_raw)
 
                         if cutlass.const_expr(False):
                             row_acc = cute.make_rmem_tensor(

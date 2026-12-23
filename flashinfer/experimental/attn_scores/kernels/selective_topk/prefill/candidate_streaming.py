@@ -14,7 +14,7 @@
 import cutlass
 import cutlass.cute as cute
 from .selection import score_key, candidate_score
-from .bank_local_index import bank_index
+from .bank_local_index import bank_index, bank_start
 
 
 @cute.jit
@@ -69,6 +69,7 @@ def select_stream(
     warp_uniform_counts: cutlass.Constexpr = False,
     pooled_cursors=None,
     scores=None,
+    offsets=None,
 ):
     if cutlass.const_expr(storage_banks == 0):
         storage_banks = banks
@@ -92,6 +93,7 @@ def select_stream(
     else:
         count = cutlass.Int32(source[row, bank])
     span = (source.shape[1] - header_slots) // storage_banks
+    raster_start = offsets[bank] if cutlass.const_expr(offsets is not None) else None
     loop_count = count
     if cutlass.const_expr(warp_uniform_counts):
         loop_count = cute.arch.warp_redux_sync(count, "max")
@@ -100,7 +102,7 @@ def select_stream(
     for base in cutlass.range(0, loop_count, bank_threads):
         offset = base + local
         if offset < count:
-            entry = source[row, header_slots + bank * span + offset]
+            entry = source[row, header_slots + bank_start(bank, span, raster_start) + offset]
             key = stream_key(entry, dtype, source.element_type == cutlass.Int32)
             minimum = min(minimum, key)
             maximum = max(maximum, key)
@@ -137,7 +139,7 @@ def select_stream(
             offset = base + local
             bucket = cutlass.Int32(threads)
             if offset < count:
-                entry = source[row, header_slots + bank * span + offset]
+                entry = source[row, header_slots + bank_start(bank, span, raster_start) + offset]
                 key = stream_key(entry, dtype, source.element_type == cutlass.Int32)
                 if (cutlass.Uint64(key) >> known_shift) == (
                     cutlass.Uint64(pivot) >> known_shift
@@ -201,7 +203,7 @@ def select_stream(
         entry = source.element_type(0)
         key = cutlass.Uint32(0xFFFFFFFF)
         if offset < count:
-            entry = source[row, header_slots + bank * span + offset]
+            entry = source[row, header_slots + bank_start(bank, span, raster_start) + offset]
             key = stream_key(entry, dtype, source.element_type == cutlass.Int32)
         strict = (offset < count) & (key < pivot)
         tie = (offset < count) & (key == pivot)

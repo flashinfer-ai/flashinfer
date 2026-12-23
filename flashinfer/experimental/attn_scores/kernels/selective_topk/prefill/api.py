@@ -9,17 +9,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Prepare four allocation-free CuTe DSL prefill stages.
+"""Prepare allocation-free CuTe DSL prefill stages.
 
 Stratified sampling proposes thresholds; exact recovery handles failed rows."""
 
 import torch
+import functools
 from cutlass import testing
-from ..api import DTYPES
+from ..api import DTYPES, _prefill_weights
+from .candidate_publication import candidate_records_per_row
 from ..mqa_logits_util import KernelLaunch
-from .upper_compile import compile_sampler
+from .upper_compile import compile_sampler, sampler_config
 from .safe_filter_compile import compile_filter
-from .crossing_precounted import compile_selector as compile_precounted_selector
+from .crossing_precounted import (
+    compile_selector as compile_precounted_selector,
+)
 from .queue_recovery_compile import _compile_gemm
 from .crossing_precounted_mxfp4 import compile_selector as compile_mxfp4_selector
 
@@ -93,6 +97,19 @@ class ThrowawayTopK:
 
     Every run requires 0 <= starts <= ends <= N and score ends in [0, N].
     Bounds are not read back or validated here; FP8 scales must cover N keys.
+
+    For FP8, Q is [M, H, 128], K is [N, 128], key scales are FP32 [N],
+    and weights are [M, H]. K1 owns the FP32 thresholds, retained samples,
+    row-count reset and recovery-queue reset. K2 publishes packed scores and
+    request-local indices into four banks per KV part of the int64 candidate
+    arena. Each row begins with eight header words (sixteen for the balanced
+    raster). K2 writes the headers for nonempty tiles, including skipped KV parts,
+    after K1 has finished using the overlaid candidate arena. Empty-row headers
+    may remain stale; selection and recovery ignore them.
+    K3 consumes those banks and row counts, and K4 uses the shared arena for
+    recovery before writing int32 [M, top_k] indices. The engine owns these
+    buffers and their stage ordering; callers keep bound inputs alive during
+    graph capture and replay.
     """
 
     def __init__(
@@ -114,6 +131,7 @@ class ThrowawayTopK:
         pdl=True,
         math_mode="relu_strict",
         acc_dtype=torch.float32,
+        uniform_query_weight=False,
         out=None,
         _score_ends=None,
         _token_score_buffers=None,
@@ -127,12 +145,19 @@ class ThrowawayTopK:
         _request_kv=None,
         deterministic=False,
         sort=False,
+        backend="cutedsl",
+        max_partitions=None,
+        spec=None,
+        _capacity_staged=False,
     ):
         self.deterministic = deterministic
         self.emits_scores = False
         self.scores_complete = False
         self.sort = sort
         self.pdl = bool(pdl)
+        self._capacity_staged = _capacity_staged
+        if backend not in ("cutedsl", "primsts"):
+            raise ValueError("unsupported prefill backend")
         if phase != "prefill":
             raise ValueError("this backend implements prefill")
         if top_k not in (512, 1024, 2048):
@@ -147,14 +172,8 @@ class ThrowawayTopK:
         width = 64 if self.qkv_dtype == "mxfp4" else 128
         if q.dtype not in (torch.float8_e4m3fn, torch.uint8, torch.int8):
             raise ValueError("Q must contain FP8 or packed MXFP4")
-        if (
-            q.ndim != 3
-            or q.shape[1] not in (4, 32, 64)
-            or q.shape[2] != width
-            or k.ndim != 2
-            or k.shape[1] != width
-        ):
-            raise ValueError("requires H4/H32/H64, D128 inputs")
+        if q.ndim != 3 or q.shape[2] != width or k.ndim != 2 or k.shape[1] != width:
+            raise ValueError("requires D128 inputs")
         if (self.qkv_dtype in ("fp8", "mxfp8") and k.dtype != q.dtype) or (
             self.qkv_dtype == "mxfp4" and k.dtype not in (torch.uint8, torch.int8)
         ):
@@ -179,10 +198,40 @@ class ThrowawayTopK:
         )
         native_bf16 = math_mode == "native_bf16"
         native_fp16 = math_mode == "native_fp16"
-        # Exhaustive selection stores every key. Native H32/K2048 block-scaled
-        # inputs use sampling to limit FP32 candidate reads.
+        max_keys = (
+            2**31 - 1 if (_filter_config or {}).get("packed_windows") else 1048576
+        )
+        if candidate_k_block_ids is not None:
+            max_keys += (_filter_config or {}).get("candidate_chunk_size", m)
+            if _request_kv is not None:
+                max_keys = 2**31 - 1
+        if m == 0 or not 0 < n <= max_keys:
+            raise ValueError(f"requires nonempty Q and 1..{max_keys} keys")
+        weights, weights_dtype = _prefill_weights(q, weights, uniform_query_weight, math_mode)
+        self._uniform_query_weight = weights if uniform_query_weight else None
+        from ...._selective_math_policy import resolve_prefill_backend
+
+        backend = resolve_prefill_backend(
+            backend,
+            num_heads=heads,
+            head_dim=128,
+            qkv_dtype=self.qkv_dtype,
+            weights_dtype=weights_dtype,
+            logits_dtype=logits_dtype,
+            math_mode=math_mode,
+        )
+        self.resolved_backend = backend
+        if uniform_query_weight and backend != "primsts":
+            raise ValueError("uniform_query_weight requires PrimsTS FP8 scoring")
+        use_banked = self._prims_banked_candidates = backend == "primsts"
+        if use_banked and (_filter_config or {}).get("publish_blocks"):
+            raise ValueError("PrimsTS does not support candidate block publication")
+        # The CuTe DSL backend stores every key for short domains. Native
+        # H32/K2048 block-scaled inputs use sampling to limit FP32 candidate
+        # reads. PrimsTS always samples.
         exhaustive = (
-            not (
+            backend != "primsts"
+            and not (
                 (native_bf16 or native_fp16)
                 and self.qkv_dtype in ("mxfp4", "mxfp8")
                 and heads == 32
@@ -194,20 +243,6 @@ class ThrowawayTopK:
                 or n <= min(4 * top_k, max(2 * top_k, 2048))
             )
         )
-        max_keys = (
-            2**31 - 1 if (_filter_config or {}).get("packed_windows") else 1048576
-        )
-        if candidate_k_block_ids is not None:
-            max_keys += (_filter_config or {}).get("candidate_chunk_size", m)
-            if _request_kv is not None:
-                max_keys = 2**31 - 1
-        if m == 0 or not 0 < n <= max_keys:
-            raise ValueError(f"requires nonempty Q and 1..{max_keys} keys")
-        if weights.shape != q.shape[:2] or weights.dtype not in (
-            torch.float32,
-            torch.bfloat16,
-        ):
-            raise ValueError("weights must be FP32 or BF16 [M,H]")
         if any(t.shape != (m,) or t.dtype != torch.int32 for t in (starts, ends)):
             raise ValueError("bounds must be INT32 [M]")
         if _score_ends is not None and (
@@ -224,11 +259,10 @@ class ThrowawayTopK:
             k_scale.shape != (k.shape[0],) or k_scale.dtype != torch.float32
         ):
             raise ValueError("FP8 key scales must be FP32 [N]")
-        tensors = (
-            [q, k, weights, starts, ends, k_scale]
-            + ([] if q_scale is None else [q_scale])
-            + ([] if _score_ends is None else [_score_ends])
-        )
+        tensors = [q, k, starts, ends, k_scale]
+        if not uniform_query_weight:
+            tensors.append(weights)
+        tensors.extend(t for t in (q_scale, _score_ends) if t is not None)
         if any(
             not t.is_cuda or t.device != q.device or not t.is_contiguous()
             for t in tensors
@@ -414,7 +448,7 @@ class ThrowawayTopK:
         prepare_kv_sf = glm_prepare_sf or dsv32_prepare_sf
         qsa_weights = policy.get("qsa_weights", 0)
         qsa_unit_scale = policy.get("qsa_unit_scale", False)
-        if qsa_weights and _validate_numerics:
+        if qsa_weights and _validate_numerics and not uniform_query_weight:
             if heads != 4:
                 raise ValueError("QSA specialization requires H4")
             if qsa_weights == 1:
@@ -433,7 +467,7 @@ class ThrowawayTopK:
         ):
             raise ValueError("QSA unit scale contract violated")
 
-        if weights.dtype == torch.bfloat16 and not (native_bf16 or native_fp16):
+        if weights_dtype == torch.bfloat16 and not (native_bf16 or native_fp16):
             # FP32 head math must read the BF16-rounded constant. Native modes
             # already round to 181/2048 (45.25 after the FP8/FP16 rebalance).
             qsa_weights = 0
@@ -448,15 +482,10 @@ class ThrowawayTopK:
 
         weight_offset = (m + 31) // 32 * 32
         filter_rows = (m + 7) // 8 * 8 if heads == 32 and self.qkv_dtype == "fp8" else m
-        metadata_words = (
-            weight_offset
-            + (
-                rows
-                if heads in (4, 32) and self.qkv_dtype in ("mxfp4", "mxfp8")
-                else filter_rows
-            )
-            * heads
-        )
+        padded_weights = heads in (4, 32) and self.qkv_dtype in ("mxfp4", "mxfp8")
+        metadata_words = weight_offset
+        if not uniform_query_weight:
+            metadata_words += (rows if padded_weights else filter_rows) * heads
         if (dsv4 or dsv32_prepare_sf) and self.qkv_dtype in ("mxfp4", "mxfp8"):
             metadata_words = max(metadata_words, weight_offset + cols)
         weights_end = metadata_words
@@ -465,9 +494,7 @@ class ThrowawayTopK:
         self._threshold_storage = empty((metadata_words,), torch.float32)
         self.thresholds = self._threshold_storage[:m]
         prepared_weights = self._threshold_storage[weight_offset:weights_end]
-        if (
-            heads in (4, 32) and self.qkv_dtype in ("mxfp4", "mxfp8")
-        ) or filter_rows > m:
+        if padded_weights or (not uniform_query_weight and filter_rows > m):
             prepared_weights.zero_()
         # K2 candidates die after K3. K4 reuses the same per-row arena,
         # with dense scores and recovery candidates disjoint during recovery.
@@ -482,17 +509,8 @@ class ThrowawayTopK:
             and self.qkv_dtype in ("mxfp4", "mxfp8")
             else 3 * cols // 16
         )
-        candidate_cols = min(
-            cols,
-            policy.get("candidate_max_factor", 18 if heads in (4, 32) else 16) * top_k,
-            max(
-                top_k,
-                min(
-                    (8 if heads in (4, 32) else 4) * top_k,
-                    ((cols // 2 + 255) // 256) * 256,
-                ),
-                ((candidate_budget + 255) // 256) * 256,
-            ),
+        candidate_cols = candidate_records_per_row(
+            cols, heads, top_k, candidate_budget, policy.get("candidate_max_factor")
         )
         if heads == 32 and top_k != 2048 and 32 * top_k <= cols <= 64 * top_k:
             candidate_cols = max(candidate_cols, min(cols, 10 * top_k))
@@ -591,9 +609,22 @@ class ThrowawayTopK:
         # A zero-based common domain would sample other requests in a packed pool.
         if policy.get("packed_windows"):
             sampling["pro_common_domain"] = False
+        sample_limit = spec._sample_limit if spec is not None else None
+        self._max_candidates = spec.max_candidates if spec is not None else None
+        max_num_banks = spec.max_num_banks if spec is not None else None
+        if sample_limit is not None:
+            # Preserve short-window reductions as ceilings. A replay may
+            # have fewer visible keys than the prepared window.
+            reduced = sampling["count_override"] or sampling["fixed_samples"]
+            if reduced:
+                sample_limit = min(sample_limit, reduced)
+            sampling["count_override"] = sampling["fixed_samples"] = 0
+        if spec is not None and spec.sample_rank_sigma is not None:
+            sampling["rank_sigma"] = float(spec.sample_rank_sigma)
         fixed_count = sampling["count_override"] or sampling["fixed_samples"]
         sample_domain = n if sampling["pro_common_domain"] else window_rows
-        sample_target = max(256, min(2048, (sample_domain * 4 + top_k - 1) // top_k))
+        target = (sample_domain * 4 + top_k - 1) // top_k
+        sample_target = max(256, min((sample_limit or 4096) // 2, target))
         if (
             m >= 8192
             and heads == 4
@@ -611,6 +642,10 @@ class ThrowawayTopK:
         ):
             candidate_cols = min(candidate_cols, 19 * top_k // 2)
         sample_extent = max(fixed_count, (1 << (sample_target - 1).bit_length()) * 2)
+        if sample_limit is not None:
+            sample_extent = min(sample_extent, sample_limit)
+        if self._max_candidates is not None:
+            candidate_cols = self._max_candidates
         # Public indices remain int32. Only compact K2/K3 payloads use index16.
         self.packed = (
             (
@@ -630,23 +665,90 @@ class ThrowawayTopK:
         )
         if heads == 4 and self.qkv_dtype == "fp8" and (native_bf16 or native_fp16):
             self.packed = False
-        candidate_words = rows * (candidate_cols + 8) // (2 if self.packed else 1)
+        raster_cfg = None
+        offered_raster = None
+        raster_words = 0
+        header_slots = 8
+        if use_banked:
+            from flashinfer.experimental.attn_scores.prims_ts import attn_score_prefill_binding as prefill_binding
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_config import (
+                TacticRejected,
+                attn_score_arch,
+            )
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+                active_tactic,
+                validate_max_partitions,
+            )
+
+            self.max_partitions = validate_max_partitions(max_partitions)
+            explicit_candidate_tactic = active_tactic()
+            candidate_arch = attn_score_arch(torch.cuda.get_device_capability(q.device))
+            supports_raster = (
+                not policy.get("packed_windows")
+                and self.qkv_dtype == "fp8"
+                and logits_dtype == torch.float32
+            )
+            if (
+                explicit_candidate_tactic is not None
+                and explicit_candidate_tactic.sched_mode == "balanced"
+            ):
+                if not supports_raster:
+                    raise TacticRejected(
+                        "banked raster requires single-request FP8 prefill with FP32 logits"
+                    )
+                raster_cfg = prefill_binding.banked_raster_config(
+                    candidate_arch, heads, math_mode, self.pdl, uniform_query_weight,
+                    tactic=explicit_candidate_tactic,
+                )
+                table = prefill_binding._banked_raster(
+                    raster_cfg, m, n, sms, compression_ratio,
+                    max_partitions=max_partitions, max_num_banks=max_num_banks,
+                )
+                self.max_partitions = max_partitions or raster_cfg.num_count_segments
+            elif explicit_candidate_tactic is None and supports_raster:
+                offered_raster, table = prefill_binding.raster_offer(
+                    candidate_arch, heads, m, n, top_k, math_mode, sms, compression_ratio,
+                    self.pdl, uniform_query_weight, max_partitions,
+                    max_num_banks=max_num_banks,
+                )
+                if (offered_raster is not None and self._max_candidates is not None
+                        and candidate_cols % offered_raster.capacity_multiple):
+                    offered_raster = None
+            if raster_cfg is not None or offered_raster is not None:
+                cfg = raster_cfg or offered_raster
+                # K2 writers and K3 must use the same row extent as the arena.
+                raster_cols = prefill_binding.raster_capacity(cfg, top_k, self._max_candidates)
+                if raster_cfg is not None:
+                    candidate_cols, header_slots = raster_cols, cfg.candidate_header_words
+                else:
+                    raster_words = rows * (raster_cols + cfg.candidate_header_words)
+                # Live bounds can change on replay without another table upload.
+                self._candidate_raster = starts.new_tensor(table)
+                self._candidate_offsets = starts.new_tensor(
+                    prefill_binding.raster_offsets(cfg, table, raster_cols)
+                )
+        candidate_width = candidate_cols + header_slots
+        candidate_words = rows * candidate_width // (2 if self.packed else 1)
         arena_words = max(
             candidate_words,
             qtile * words_per_recovery_row,
             rows * (sample_extent + 32) * score_bytes // 8,
         )
-        self._candidate_arena = empty((arena_words,), torch.int64)
+        # K2/K3 variants never run concurrently. Keep the incumbent row stride
+        # and K4 recovery geometry independent of the alternative arena view.
+        self._candidate_arena = empty((max(arena_words, raster_words),), torch.int64)
         self.candidates = (
             self._candidate_arena[:candidate_words]
             .view(torch.int32 if self.packed else torch.int64)
-            .view(rows, candidate_cols + 8)
+            .view(rows, candidate_width)
         )
+        if offered_raster is not None:
+            self._default_candidates = self.candidates
         if short_publisher:
             # Preserve arena capacity for K4; compact only the K2/K3 view.
             self.candidates = self._candidate_arena.view(torch.int32)[
-                : rows * (candidate_cols + 8)
-            ].view(rows, candidate_cols + 8)
+                : rows * candidate_width
+            ].view(rows, candidate_width)
         self.recovery_rows = min(
             rows, arena_words // words_per_recovery_row // qtile * qtile
         )
@@ -682,35 +784,24 @@ class ThrowawayTopK:
             sm100
             and self.qkv_dtype == "fp8"
             and math_mode == "relu_strict"
-            and weights.dtype == torch.bfloat16
+            and weights_dtype == torch.bfloat16
             and heads in (32, 64)
         )
         if self.qkv_dtype == "fp8":
-            gemm_inputs = (kb, k_scale, qb.reshape(-1, 128), weights.reshape(-1))
-            filter_q = gemm_inputs[2]
-            if heads == 32 and filter_rows > m:
-                filter_q = torch.cat(
-                    (
-                        filter_q,
-                        torch.zeros(
-                            ((filter_rows - m) * heads, 128),
-                            dtype=filter_q.dtype,
-                            device=q.device,
-                        ),
-                    )
+            flat_weights = weights if uniform_query_weight else weights.reshape(-1)
+            gemm_inputs = (kb, k_scale, qb.reshape(-1, 128), flat_weights)
+            filter_inputs = gemm_inputs
+            if not use_banked:
+                filter_q = gemm_inputs[2]
+                pad_rows = max(filter_rows - m, m % 2)
+                if pad_rows:
+                    filter_q = torch.cat((filter_q, filter_q.new_zeros((pad_rows * heads, 128))))
+                filter_inputs = (
+                    kb,
+                    k_scale,
+                    filter_q,
+                    prepared_weights if safe or prepare_filter_weights else flat_weights,
                 )
-            if m % 2 and heads != 32:
-                filter_q = torch.cat((filter_q, torch.zeros_like(filter_q[:heads])))
-            filter_inputs = (
-                kb,
-                k_scale,
-                filter_q,
-                prepared_weights
-                if safe or prepare_filter_weights
-                else weights.reshape(-1),
-            )
-            # K1 publishes retained samples directly through the unused candidate argument.
-            sample_candidates = self.upper_samples
         else:
             # The public adapter validates live fast-path scale bounds per replay.
             sfk = k_scale.view(torch.uint8).reshape(n, 4)
@@ -762,7 +853,7 @@ class ThrowawayTopK:
                 sfq.reshape(-1, 128).t(),
                 wp.reshape(-1, 128).t(),
             )
-            filter_inputs, sample_candidates = gemm_inputs, self.upper_samples
+            filter_inputs = gemm_inputs
             if dsv4 or dsv32_prepare_sf:
                 prepared_sf = self._threshold_storage[
                     weight_offset : weight_offset + cols
@@ -832,7 +923,8 @@ class ThrowawayTopK:
             *sample_inputs,
             sample_logits,
             *scoring_tail,
-            sample_candidates,
+            # K1 publishes retained samples directly through the unused candidate argument.
+            self.upper_samples,
             self.output,
             self.recovery_queue,
             m,
@@ -845,16 +937,6 @@ class ThrowawayTopK:
             empty((m, block_columns), logits_dtype)
             if policy.get("publish_blocks")
             else None
-        )
-        filter_storage = self.block_scores if self.block_scores is not None else dense
-        filter_args = (
-            *filter_inputs,
-            filter_storage,
-            *scoring_tail,
-            self.candidates,
-            self.output,
-            m,
-            kb.shape[0],
         )
         select_args = (
             self.candidates,
@@ -902,6 +984,9 @@ class ThrowawayTopK:
         def signature(args, dynamic):
             result = []
             for i, t in enumerate(args[:-2]):
+                if isinstance(t, float):
+                    result.append("f32")
+                    continue
                 shape = (-1, *t.shape[1:])
                 if self.qkv_dtype in ("mxfp4", "mxfp8") and i in (2, 3, 4):
                     shape = (*t.shape[:-1], -1)
@@ -922,7 +1007,120 @@ class ThrowawayTopK:
             and m >= 8192
             and window_rows >= 32768
         )
-        sampler = compile_sampler(
+        # Shape-only specialization: amortize the extra CTA and eight-bank
+        # selector for sufficiently long H32 domains. Fixed during graph capture.
+        q8192_glm_dual_kv = (
+            m >= 8192
+            and heads == 32
+            and top_k == 512
+            and self.qkv_dtype in ("mxfp4", "mxfp8")
+            and 32 * top_k <= n < 64 * top_k
+        )
+        glm_dual_kv = (
+            heads == 32 and top_k == 512 and n >= 64 * top_k
+        ) or q8192_glm_dual_kv
+        glm_dual_kv = policy.get("kv_pairing", glm_dual_kv or shared_native_h32)
+        glm_kv_parts = (
+            2 if heads == 32 and self.qkv_dtype == "fp8" and n >= 32 * top_k else 1
+        )
+        if max_partitions is not None and not use_banked:
+            raise ValueError("max_partitions requires backend='primsts'")
+        if use_banked:
+            from dataclasses import replace
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_shortlists import (
+                candidate_shortlist_key,
+            )
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+                AttnScoreTactic,
+            )
+
+            self._candidate_key = candidate_shortlist_key(
+                num_heads=heads,
+                head_dim=128,
+                math_mode=math_mode,
+                arch=candidate_arch.name,
+                top_k=top_k,
+            )
+            default_split = prefill_binding.default_split(
+                heads, m, sms, math_mode, candidate_arch.name
+            )
+            # The incumbent must itself bind before we can build the shortlist.
+            if self._max_candidates is not None and candidate_cols % (8 * default_split):
+                default_split = 1
+            self.max_partitions = self.max_partitions or 4 * default_split
+            offline_plan = None
+            if explicit_candidate_tactic is None:
+                offline_plan = prefill_binding.default_plan(
+                    default_split, self.max_partitions
+                )
+                if max_num_banks is not None and offline_plan.raw_segments > max_num_banks:
+                    # Use the smallest banked seed. Only a pooled offer may
+                    # fit a tighter cap, so check the fallback after filtering.
+                    offline_plan = prefill_binding.default_plan(1, self.max_partitions)
+                candidate_tactic = replace(
+                    offline_plan.tactic,
+                    epi_wg_kv=offline_plan.epi_wg_kv
+                    if offline_plan.epi_wg_kv > 1
+                    else None,
+                )
+            else:
+                candidate_tactic = explicit_candidate_tactic
+            pooled_override = (
+                candidate_tactic if candidate_tactic.store_warpgroup is True else None
+            )
+            if pooled_override is not None:
+                candidate_tactic = AttnScoreTactic()
+            candidate_tile = (
+                raster_cfg.tile_q
+                if raster_cfg is not None
+                else prefill_binding.candidate_tile(
+                    heads,
+                    m,
+                    sms,
+                    math_mode=math_mode,
+                    arch=candidate_arch.name,
+                    tactic=candidate_tactic,
+                )
+            )
+            if raster_cfg is not None:
+                glm_kv_parts = raster_cfg.selector_kv_parts
+            elif offline_plan is not None:
+                glm_kv_parts = offline_plan.split_kv
+            elif candidate_tactic.cluster_q not in (None, 1):
+                glm_kv_parts = 1
+            elif candidate_tactic.sched_mode == "clc":
+                if max_partitions is None:
+                    self.max_partitions = max(self.max_partitions, 8)
+                glm_kv_parts = 2
+            else:
+                glm_kv_parts = min(
+                    prefill_binding.kv_parts(m, candidate_tile, sms), self.max_partitions // 4
+                )
+            candidate_split_kv = (
+                raster_cfg.split_kv if raster_cfg is not None else glm_kv_parts
+            )
+            if candidate_tactic.epi_wg_kv not in (None, 1):
+                # Independent direct streams each own four selector banks.
+                if (
+                    candidate_tactic.epi_wg_kv != 2
+                    or candidate_tactic.store_warpgroup is not False
+                ):
+                    raise TacticRejected(
+                        "prefill KV stream tactics require two direct streams"
+                    )
+                candidate_split_kv = 1
+                glm_kv_parts = candidate_tactic.epi_wg_kv
+                if max_partitions is None and explicit_candidate_tactic is not None:
+                    self.max_partitions = max(self.max_partitions, 4 * glm_kv_parts)
+            if glm_kv_parts * 4 > self.max_partitions:
+                raise TacticRejected("forced tactic exceeds max_partitions")
+            self.candidate_split_kv = candidate_split_kv
+        self.glm_kv_parts = glm_kv_parts
+        self.sampler_tactic = None
+        prepared_sampler = None
+        self._sampler_args = sample_args
+        self._sampler_kind = "prefill_fp8"
+        self._sampler_build = functools.partial(compile_sampler,
             self.qkv_dtype,
             top_k,
             self.capacity,
@@ -958,24 +1156,26 @@ class ThrowawayTopK:
                 and m >= 8192
                 and ds41_sample_count >= 256
             ),
+            sampler_tactic=(),
         )
-        # Shape-only specialization: amortize the extra CTA and eight-bank
-        # selector for sufficiently long H32 domains. Fixed during graph capture.
-        q8192_glm_dual_kv = (
-            m >= 8192
-            and heads == 32
-            and top_k == 512
-            and self.qkv_dtype in ("mxfp4", "mxfp8")
-            and 32 * top_k <= n < 64 * top_k
-        )
-        glm_dual_kv = (
-            heads == 32 and top_k == 512 and n >= 64 * top_k
-        ) or q8192_glm_dual_kv
-        glm_dual_kv = policy.get("kv_pairing", glm_dual_kv or shared_native_h32)
-        glm_kv_parts = (
-            2 if heads == 32 and self.qkv_dtype == "fp8" and n >= 32 * top_k else 1
-        )
-        self.glm_kv_parts = glm_kv_parts
+        if use_banked:
+            from flashinfer.experimental.attn_scores.prims_ts.sample.attn_score_sample_kernel import prepare_prefill_sampler
+            prepared_sampler = prepare_prefill_sampler(
+                sample_args,
+                *self._sampler_build.args,
+                uniform_query_weight=uniform_query_weight,
+                uniform_weight=self._uniform_query_weight,
+                sample_limit=sample_limit,
+                **self._sampler_build.keywords,
+            )
+            self.sampler_tactic = prepared_sampler.tactic
+            self._sampler_build = prepared_sampler.build
+            self._sampler_args = sample_args = prepared_sampler.arguments
+            self.sampler_config = prepared_sampler.config
+            self._sampler_variant = prepared_sampler.variant_name
+        else:
+            self.sampler_config = sampler_config(*self._sampler_build.args, **self._sampler_build.keywords)
+        sampler = self._sampler_build()
         native_shared = (
             (native_bf16 or native_fp16) and self.qkv_dtype == "mxfp4" and n >= 65536
         )
@@ -985,7 +1185,7 @@ class ThrowawayTopK:
         native_block_fp8 = (
             shared_block_fp8
             and (native_bf16 or native_fp16)
-            and weights.dtype == torch.float32
+            and weights_dtype == torch.float32
             and m % 4 == 0
         )
         shared_kv_queries = shared_native_h32 or (
@@ -1057,7 +1257,7 @@ class ThrowawayTopK:
             self.qkv_dtype == "fp8"
             and math_mode == "relu_strict"
             and logits_dtype == torch.float32
-            and weights.dtype == torch.float32
+            and weights_dtype == torch.float32
         )
         h32_interleave = (
             strict_fp8_fp32
@@ -1066,172 +1266,185 @@ class ThrowawayTopK:
             and m % 8 == 0
             and 32 * top_k <= window_rows <= 128 * top_k
         )
-        filt = compile_filter(
-            self.qkv_dtype,
-            top_k,
-            self.capacity,
-            dtype,
-            sms,
-            signature(
-                filter_args,
-                (len(filter_args) - 9,)
-                if heads in (4, 32)
-                else (len(filter_args) - 9, len(filter_args) - 4),
-            ),
-            safe or prepare_filter_weights,
-            8,
-            q8192_glm_dual_kv=q8192_glm_dual_kv,
-            q8192_pair_queries=glm_pair,
-            pair_unaligned=glm_pair and n % 128 != 0,
-            q8192_flash_epi=(
-                m >= 8192
-                and heads == 32
-                and top_k == 512
-                and self.qkv_dtype == "fp8"
-                and logits_dtype == torch.float32
-                and n >= 64 * top_k
-            ),
-            glm_mx_tiny=(
-                heads == 32
-                and top_k == 2048
-                and self.qkv_dtype in ("mxfp4", "mxfp8")
-                and n <= 4 * top_k
-            ),
-            packed_store_enabled=dsv4 and n > 8 * top_k,
-            glm_prepare_sf=prepare_kv_sf,
-            full_q_blocks=(
-                (self.qkv_dtype == "fp8" or heads in (4, 32))
-                and m
-                % (
-                    256 // heads
-                    if heads == 64 or (heads == 32 and self.qkv_dtype == "fp8")
-                    else 128 // heads
-                )
-                == 0
-            ),
-            heads=heads,
-            monotone_starts=sm100 and bool(policy.get("monotone_starts")),
-            split_block_epilogue=sm100,
-            narrow_h4_tile=heads == 4
-            and not (sm100 and strict_fp8_fp32 and m >= 32 * sms and m % 32 == 0)
-            and (
-                n >= 128 * top_k
-                or (strict_fp8_fp32 and m <= 8 * sms)
-                or (strict_fp8_fp32 and n >= 32 * top_k and m <= 16 * sms)
-            ),
-            dense_candidates=(heads in (4, 32) and window_rows < 64 * top_k)
-            or h32_interleave,
-            qsa_weights=qsa_weights,
-            qsa_unit_scale=qsa_unit_scale,
-            offsets32=(heads in (4, 32) and self.candidates.numel() < 2**31),
-            glm_kv_parts=glm_kv_parts,
-            glm_dual_kv=glm_dual_kv,
-            glm_short_tile=(
-                heads == 32 and (n < 32 * top_k if top_k == 512 else n <= 16 * top_k)
-            ),
-            glm_mid_kv=(
-                heads == 32
-                and self.qkv_dtype in ("mxfp4", "mxfp8")
-                and 32 * top_k <= n < 256 * top_k
-                and not policy.get("ds41")
-            ),
-            dsv4=dsv4,
-            aligned_k=(
-                (fp16_acc and heads == 64 and n % 128 == 0)
-                or (
-                    dsv4
-                    or (
-                        heads == 32
-                        and top_k == 512
-                        and (n < 32 * top_k or n >= 64 * top_k)
+        if use_banked:
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_prefill import (
+                build_prefill_candidate,
+            )
+
+            filt, filter_args = build_prefill_candidate(
+                self,
+                q,
+                k,
+                weights,
+                starts,
+                ends,
+                k_scale,
+                _score_ends,
+                math_mode,
+                sms,
+                split_kv=candidate_split_kv,
+                tile_q=candidate_tile,
+                tactic=candidate_tactic,
+                resolved_config=raster_cfg,
+                packed_kv_origin=bool(policy.get("packed_windows")),
+                uniform_query_weight=uniform_query_weight,
+                use_family_defaults=(
+                    offline_plan is not None and offline_plan.publication == "banked"
+                ),
+            )
+        else:
+            filter_args = (
+                *filter_inputs,
+                self.block_scores if self.block_scores is not None else dense,
+                *scoring_tail,
+                self.candidates,
+                self.output,
+                m,
+                kb.shape[0],
+            )
+            filt = compile_filter(
+                self.qkv_dtype,
+                top_k,
+                self.capacity,
+                dtype,
+                sms,
+                signature(
+                    filter_args,
+                    (len(filter_args) - 9,)
+                    if heads in (4, 32)
+                    else (len(filter_args) - 9, len(filter_args) - 4),
+                ),
+                safe or prepare_filter_weights,
+                8,
+                q8192_glm_dual_kv=q8192_glm_dual_kv,
+                q8192_pair_queries=glm_pair,
+                pair_unaligned=glm_pair and n % 128 != 0,
+                q8192_flash_epi=(
+                    m >= 8192
+                    and heads == 32
+                    and top_k == 512
+                    and self.qkv_dtype == "fp8"
+                    and logits_dtype == torch.float32
+                    and n >= 64 * top_k
+                ),
+                glm_mx_tiny=(
+                    heads == 32
+                    and top_k == 2048
+                    and self.qkv_dtype in ("mxfp4", "mxfp8")
+                    and n <= 4 * top_k
+                ),
+                packed_store_enabled=dsv4 and n > 8 * top_k,
+                glm_prepare_sf=prepare_kv_sf,
+                full_q_blocks=(
+                    (self.qkv_dtype == "fp8" or heads in (4, 32))
+                    and m
+                    % (
+                        256 // heads
+                        if heads == 64 or (heads == 32 and self.qkv_dtype == "fp8")
+                        else 128 // heads
                     )
+                    == 0
+                ),
+                heads=heads,
+                monotone_starts=sm100 and bool(policy.get("monotone_starts")),
+                split_block_epilogue=sm100,
+                narrow_h4_tile=heads == 4
+                and not (sm100 and strict_fp8_fp32 and m >= 32 * sms and m % 32 == 0)
+                and (
+                    n >= 128 * top_k
+                    or (strict_fp8_fp32 and m <= 8 * sms)
+                    or (strict_fp8_fp32 and n >= 32 * top_k and m <= 16 * sms)
+                ),
+                dense_candidates=(heads in (4, 32) and window_rows < 64 * top_k)
+                or h32_interleave,
+                qsa_weights=qsa_weights,
+                qsa_unit_scale=qsa_unit_scale,
+                offsets32=(heads in (4, 32) and self.candidates.numel() < 2**31),
+                glm_kv_parts=glm_kv_parts,
+                glm_dual_kv=glm_dual_kv,
+                glm_short_tile=(
+                    heads == 32 and (n < 32 * top_k if top_k == 512 else n <= 16 * top_k)
+                ),
+                glm_mid_kv=(
+                    heads == 32
+                    and self.qkv_dtype in ("mxfp4", "mxfp8")
+                    and 32 * top_k <= n < 256 * top_k
+                    and not policy.get("ds41")
+                ),
+                dsv4=dsv4,
+                aligned_k=(
+                    (fp16_acc and heads == 64 and n % 128 == 0)
                     or (
-                        heads == 32
-                        and top_k == 2048
-                        and (
-                            (
-                                logits_dtype in (torch.float16, torch.bfloat16)
-                                and n >= 8 * top_k
-                            )
-                            or (
-                                logits_dtype == torch.float32
-                                and (n <= 16 * top_k or n >= 64 * top_k)
+                        dsv4
+                        or (
+                            heads == 32
+                            and top_k == 512
+                            and (n < 32 * top_k or n >= 64 * top_k)
+                        )
+                        or (
+                            heads == 32
+                            and top_k == 2048
+                            and (
+                                (
+                                    logits_dtype in (torch.float16, torch.bfloat16)
+                                    and n >= 8 * top_k
+                                )
+                                or (
+                                    logits_dtype == torch.float32
+                                    and (n <= 16 * top_k or n >= 64 * top_k)
+                                )
                             )
                         )
                     )
-                )
-                and n % 128 == 0
-            ),
-            glm_integer_period=32
-            if heads == 32
-            and top_k == 2048
-            and logits_dtype == torch.float32
-            and n >= 256 * top_k
-            and not glm_pair
-            and n % 128 != 0
-            else 0,
-            pdl=self.pdl,
-            native_bf16=native_bf16,
-            native_fp16=native_fp16,
-            fp16_acc=fp16_acc,
-            gpu_arch=self.filter_gpu_arch,
-            shared_kv_queries=shared_kv_queries,
-            shared_fp8_queries=shared_fp8_queries,
-            publish_blocks=policy.get("publish_blocks", False),
-            local_blocks=bool(
-                policy.get("packed_windows") and policy.get("publish_blocks")
-            ),
-            row_readiness=row_readiness,
-            bank_local_candidates=short_publisher,
-            enable_strict_interleave=bool(policy.get("strict_interleave"))
-            or h32_interleave,
-            persistent_grid_multiplier=1 if short_native_ordinary else 0,
-            native_broadcast_sum=(short_native_ordinary and shared_kv_queries),
-            native_loop_unroll=16
-            if (
-                policy.get("ds41")
-                and not policy.get("publish_blocks")
-                and shared_kv_queries
-                and native_bf16
-                and logits_dtype == torch.bfloat16
-                and self.qkv_dtype == "mxfp4"
-                and heads == 32
-                and top_k == 512
-                and compression_ratio == 2
-                and m >= 8192
+                    and n % 128 == 0
+                ),
+                glm_integer_period=32
+                if heads == 32
+                and top_k == 2048
+                and logits_dtype == torch.float32
                 and n >= 256 * top_k
+                and not glm_pair
+                and n % 128 != 0
+                else 0,
+                pdl=self.pdl,
+                native_bf16=native_bf16,
+                native_fp16=native_fp16,
+                fp16_acc=fp16_acc,
+                gpu_arch=self.filter_gpu_arch,
+                shared_kv_queries=shared_kv_queries,
+                shared_fp8_queries=shared_fp8_queries,
+                publish_blocks=policy.get("publish_blocks", False),
+                local_blocks=bool(
+                    policy.get("packed_windows") and policy.get("publish_blocks")
+                ),
+                row_readiness=row_readiness,
+                bank_local_candidates=short_publisher,
+                enable_strict_interleave=bool(policy.get("strict_interleave"))
+                or h32_interleave,
+                persistent_grid_multiplier=1 if short_native_ordinary else 0,
+                native_broadcast_sum=(short_native_ordinary and shared_kv_queries),
+                native_loop_unroll=16
+                if (
+                    policy.get("ds41")
+                    and not policy.get("publish_blocks")
+                    and shared_kv_queries
+                    and native_bf16
+                    and logits_dtype == torch.bfloat16
+                    and self.qkv_dtype == "mxfp4"
+                    and heads == 32
+                    and top_k == 512
+                    and compression_ratio == 2
+                    and m >= 8192
+                    and n >= 256 * top_k
+                )
+                else 8,
             )
-            else 8,
-        )
-        # Dtype-specific epilogues; every KV length uses the same device code.
-        compile_selection = (
-            compile_precounted_selector
-            if shared_kv_queries
-            or (self.qkv_dtype == "fp8" and glm_kv_parts == 1)
-            or (
-                heads == 32
-                and top_k != 2048
-                and self.qkv_dtype in ("mxfp4", "mxfp8")
-                and not glm_dual_kv
-            )
-            else compile_mxfp4_selector
-        )
-        if (
-            heads == 32
-            and top_k == 2048
-            and self.qkv_dtype in ("mxfp4", "mxfp8")
-            and n <= 4 * top_k
-        ):
-            from .crossing_glmfull_short import compile_selector as compile_selection
         glm_mid_window = (
             heads == 32
             and top_k == 512
             and self.qkv_dtype == "fp8"
             and 32 * top_k <= window_rows < 64 * top_k
         )
-        if glm_mid_window and n <= 1 << 20:
-            from .crossing_glmflash_mid import compile_selector as compile_selection
-        self.candidate_banks = 4 if compile_selection is compile_precounted_selector else 8
         # Fix the selector geometry from allocated capacity, never live candidate counts.
         publisher_narrow = bool(
             policy.get("ds41")
@@ -1246,151 +1459,207 @@ class ThrowawayTopK:
             and 65536 <= n <= 524288
         )
         blocks_first = publisher_narrow and n <= 262144 and self.pdl
-        capacity_policy = (
-            dict(candidate_cols=self.candidates.shape[1], compact_h4=sm100 and heads == 4)
-            if compile_selection is compile_precounted_selector
-            else {}
-        )
-        if (
-            compile_selection is compile_precounted_selector
-            and policy.get("ds41")
-            and not policy.get("publish_blocks")
-            and native_bf16
-            and logits_dtype == torch.bfloat16
-            and self.qkv_dtype == "mxfp4"
-            and heads == 32
-            and top_k == 512
-            and compression_ratio == 2
-            and m >= 8192
-            and 256 * top_k <= window_rows < 512 * top_k
-        ):
-            capacity_policy["narrow_cache"] = True
-        if n > 1 << 20:
-            capacity_policy["wide_indices"] = True
-        if row_readiness:
-            capacity_policy["row_readiness"] = True
-        wide_cache = (
-            (heads in (4, 32) or (dsv4 and top_k != 512)) and n >= 256 * top_k
-        ) or (
-            dsv4
-            and top_k == 1024
-            and self.qkv_dtype in ("mxfp4", "mxfp8")
-            and 32 * top_k <= n < 128 * top_k
-        )
-        if short_native_ordinary and self.packed and not wide_cache:
-            capacity_policy["copy_full_cache"] = True
-        if compile_selection is compile_mxfp4_selector:
-            capacity_policy["native_bf16"] = native_bf16
-            capacity_policy["bank_local"] = short_publisher
-            capacity_policy["narrow_cache"] = publisher_narrow
-        # Use the smaller K3 CTA for K512 because live rows may be much shorter than capacity.
-        det_cross = (
-            deterministic
-            and n <= 1048576
-            and heads == 32
-            and compile_selection
-            in (compile_precounted_selector, compile_mxfp4_selector)
-        )
-        self.emits_scores = (
-            _token_score_buffers is not None and not deterministic
-            and compile_selection in (compile_precounted_selector, compile_mxfp4_selector)
-        )
-        if self.emits_scores:
-            capacity_policy["score_dtype"] = _token_score_buffers[0].dtype
-        if deterministic and not det_cross:
-            from .deterministic import CandidateSelector
-            from .sparse.compile import compile_call
 
-            selector = compile_call(
-                CandidateSelector,
-                select_args,
-                top_k,
-                ((window_rows + 8191) // 8192) * 8192,
-                qtile,
-                self.candidate_banks,
-                dtype,
-                short_publisher,
-                self.pdl,
-                row_readiness,
-                sort=sort,
-                local_bitmap=bool(policy.get("packed_windows")),
-            )
-        else:
-            selector = compile_selection(
-                top_k,
-                dtype,
-                15,
-                tuple((t.dtype, t.ndim) for t in select_args),
-                qtile,
-                True,
-                **capacity_policy,
-                **({"det_capacity": ((n + 8191) // 8192) * 8192, "sort": sort} if det_cross else {}),
-                exhaustive=exhaustive,
-                pro_short=(dsv4 and top_k == 1024 and window_rows < 32 * top_k),
-                compact=(heads == 32 or dsv4),
-                glm_short=(
+        def make_selector(glm_kv_parts, candidate_split_kv, select_args, raster=None):
+            # Dtype-specific epilogues; every KV length uses the same device code.
+            compile_selection = (
+                compile_precounted_selector
+                if shared_kv_queries
+                or (self.qkv_dtype == "fp8" and glm_kv_parts == 1)
+                or (
                     heads == 32
-                    and top_k == 2048
-                    and self.qkv_dtype == "fp8"
-                    and logits_dtype in (torch.float16, torch.bfloat16)
-                    and n <= 64 * top_k
-                ),
-                exact_ties=(
-                    heads == 32
-                    and top_k == 2048
-                    and logits_dtype in (torch.float16, torch.bfloat16)
-                    and n <= 64 * top_k
-                ),
-                wide_cache=wide_cache,
-                **(
-                    dict(glm_mid_bins=16 * top_k <= window_rows < 32 * top_k)
-                    if heads == 32
-                    and top_k == 2048
-                    and self.qkv_dtype == "fp8"
-                    and glm_kv_parts == 1
-                    else {}
-                ),
-                **(
-                    dict(
-                        cache_twelve=logits_dtype in (torch.float16, torch.bfloat16)
-                        and 8 * top_k < n < 32 * top_k
-                    )
-                    if dsv4
-                    and top_k == 1024
+                    and top_k != 2048
                     and self.qkv_dtype in ("mxfp4", "mxfp8")
-                    and not shared_kv_queries
-                    else {}
-                ),
-                **(
-                    dict(boundary_extremes=window_rows >= 64 * top_k)
-                    if heads == 4 and self.qkv_dtype in ("mxfp4", "mxfp8")
-                    else {}
-                ),
-                **(
-                    dict(
-                        candidate_cols=self.candidates.shape[1],
-                        offsets32=self.candidates.numel() < 2**31,
-                    )
-                    if not shared_kv_queries
-                    and (
-                        (
-                            self.qkv_dtype in ("mxfp4", "mxfp8")
-                            and (
-                                heads == 4
-                                or (heads == 32 and (top_k == 2048 or glm_dual_kv))
-                            )
-                        )
-                        or glm_kv_parts == 2
-                    )
-                    else {}
-                ),
-                pdl=self.pdl,
+                    and not glm_dual_kv
+                )
+                else compile_mxfp4_selector
             )
+            if (
+                heads == 32
+                and top_k == 2048
+                and self.qkv_dtype in ("mxfp4", "mxfp8")
+                and n <= 4 * top_k
+            ):
+                from .crossing_glmfull_short import compile_selector as compile_selection
+            if glm_mid_window and n <= 1 << 20:
+                from .crossing_glmflash_mid import compile_selector as compile_selection
+            if use_banked:
+                layout = prefill_binding.selector(glm_kv_parts, candidate_split_kv)
+                if layout == "paired":
+                    compile_selection = compile_mxfp4_selector
+                elif layout == "single":
+                    compile_selection = compile_precounted_selector
+            self.candidate_banks = (
+                4 if compile_selection is compile_precounted_selector else 8
+            )
+            values = select_args[0]
+            capacity_policy = (
+                dict(candidate_cols=values.shape[1], compact_h4=sm100 and heads == 4)
+                if compile_selection is compile_precounted_selector
+                else {}
+            )
+            if use_banked:
+                capacity_policy["arena_cols"] = values.shape[1]
+                if raster is not None:
+                    self.candidate_banks = raster.num_count_segments
+                    capacity_policy["header_slots"] = raster.candidate_header_words
+            if (
+                compile_selection is compile_precounted_selector
+                and policy.get("ds41")
+                and not policy.get("publish_blocks")
+                and native_bf16
+                and logits_dtype == torch.bfloat16
+                and self.qkv_dtype == "mxfp4"
+                and heads == 32
+                and top_k == 512
+                and compression_ratio == 2
+                and m >= 8192
+                and 256 * top_k <= window_rows < 512 * top_k
+            ):
+                capacity_policy["narrow_cache"] = True
+            if n > 1 << 20:
+                capacity_policy["wide_indices"] = True
+            if row_readiness:
+                capacity_policy["row_readiness"] = True
+            wide_cache = (
+                (heads in (4, 32) or (dsv4 and top_k != 512)) and n >= 256 * top_k
+            ) or (
+                dsv4
+                and top_k == 1024
+                and self.qkv_dtype in ("mxfp4", "mxfp8")
+                and 32 * top_k <= n < 128 * top_k
+            )
+            if short_native_ordinary and self.packed and not wide_cache:
+                capacity_policy["copy_full_cache"] = True
+            if compile_selection is compile_mxfp4_selector:
+                capacity_policy["native_bf16"] = native_bf16
+                capacity_policy["bank_local"] = short_publisher
+                capacity_policy["narrow_cache"] = publisher_narrow
+            # Use the smaller K3 CTA for K512 because live rows may be much shorter than capacity.
+            det_cross = (
+                deterministic
+                and n <= 1048576
+                and heads == 32
+                and compile_selection
+                in (compile_precounted_selector, compile_mxfp4_selector)
+            )
+            self.emits_scores = (
+                _token_score_buffers is not None
+                and not deterministic
+                and compile_selection
+                in (compile_precounted_selector, compile_mxfp4_selector)
+            )
+            if self.emits_scores:
+                capacity_policy["score_dtype"] = _token_score_buffers[0].dtype
+            if deterministic and not det_cross:
+                from .deterministic import CandidateSelector
+                from .sparse.compile import compile_call
+
+                if raster is not None:
+                    # Deterministic selection does not use the sample plane.
+                    select_args = (*select_args[:6], self._candidate_offsets, *select_args[7:])
+                selector = compile_call(
+                    CandidateSelector,
+                    select_args,
+                    top_k,
+                    ((window_rows + 8191) // 8192) * 8192,
+                    qtile,
+                    self.candidate_banks,
+                    dtype,
+                    short_publisher,
+                    self.pdl,
+                    row_readiness,
+                    sort=sort,
+                    local_bitmap=bool(policy.get("packed_windows")),
+                    **(dict(raster_tile=raster.tile_q) if raster is not None else {}),
+                )
+            else:
+                if raster is not None:
+                    capacity_policy["raster_tile"] = raster.tile_q
+                selector = compile_selection(
+                    top_k,
+                    dtype,
+                    15,
+                    tuple((t.dtype, t.ndim) for t in select_args),
+                    qtile,
+                    True,
+                    **capacity_policy,
+                    **({"det_capacity": ((n + 8191) // 8192) * 8192, "sort": sort} if det_cross else {}),
+                    exhaustive=exhaustive,
+                    pro_short=(dsv4 and top_k == 1024 and window_rows < 32 * top_k),
+                    compact=(heads == 32 or dsv4),
+                    glm_short=(
+                        heads == 32
+                        and top_k == 2048
+                        and self.qkv_dtype == "fp8"
+                        and logits_dtype in (torch.float16, torch.bfloat16)
+                        and n <= 64 * top_k
+                    ),
+                    exact_ties=(
+                        heads == 32
+                        and top_k == 2048
+                        and logits_dtype in (torch.float16, torch.bfloat16)
+                        and n <= 64 * top_k
+                    ),
+                    wide_cache=wide_cache,
+                    **(
+                        dict(glm_mid_bins=16 * top_k <= window_rows < 32 * top_k)
+                        if heads == 32
+                        and top_k == 2048
+                        and self.qkv_dtype == "fp8"
+                        and glm_kv_parts == 1
+                        else {}
+                    ),
+                    **(
+                        dict(
+                            cache_twelve=logits_dtype in (torch.float16, torch.bfloat16)
+                            and 8 * top_k < n < 32 * top_k
+                        )
+                        if dsv4
+                        and top_k == 1024
+                        and self.qkv_dtype in ("mxfp4", "mxfp8")
+                        and not shared_kv_queries
+                        else {}
+                    ),
+                    **(
+                        dict(boundary_extremes=window_rows >= 64 * top_k)
+                        if heads == 4 and self.qkv_dtype in ("mxfp4", "mxfp8")
+                        else {}
+                    ),
+                    **(
+                        dict(
+                            candidate_cols=values.shape[1],
+                            offsets32=values.numel() < 2**31,
+                        )
+                        if not shared_kv_queries
+                        and (
+                            (
+                                self.qkv_dtype in ("mxfp4", "mxfp8")
+                                and (
+                                    heads == 4
+                                    or (heads == 32 and (top_k == 2048 or glm_dual_kv))
+                                )
+                            )
+                            or glm_kv_parts == 2
+                        )
+                        else {}
+                    ),
+                    pdl=self.pdl,
+                )
+                if raster is not None:
+                    values, counts, *rest = select_args
+                    select_args = (values, (counts, self._candidate_offsets), *rest)
+            return selector, select_args
+
+        selector, select_args = make_selector(
+            glm_kv_parts, candidate_split_kv if use_banked else 1, select_args, raster_cfg
+        )
         tuning = dict(
             max_w_in_reg=16, num_epi_subtiles=4, math_registers=208, store_registers=88
         )
         if heads in (4, 32):
             tuning.update(max_w_in_reg=heads, num_epi_subtiles=1)
+        tuning["num_epi_subtiles"] = min(tuning["num_epi_subtiles"], heads // 4)
         if self.qkv_dtype == "fp8":
             tuning["max_umma_pipeline"] = True
         recovery_splits = (
@@ -1399,6 +1668,20 @@ class ThrowawayTopK:
             or (self.single_row_recovery and window_rows >= 524288)
             else 8
         )
+        recovery_ctas = (
+            min(
+                (2 if glm_mid_window else sms // recovery_splits),
+                batch_tasks,
+            )
+            * recovery_splits
+        )
+        # Preserve the scratch addressing of the recovery scorer. Its TopK,
+        # output width and record capacity stay fixed by the instance.
+        recovery_signature = signature(
+            recovery_args, (len(recovery_args) - 12, len(recovery_args) - 7)
+        )
+        if use_banked:
+            recovery_args = (recovery_args, recovery_ctas)
         recovery = _compile_gemm(
             self.qkv_dtype,
             "recover",
@@ -1406,14 +1689,10 @@ class ThrowawayTopK:
             self.capacity,
             False,
             dtype,
-            min(
-                (2 if glm_mid_window else sms // recovery_splits),
-                batch_tasks,
-            )
-            * recovery_splits,
+            0 if use_banked else recovery_ctas,
             recovery_splits,
             512,
-            signature(recovery_args, (len(recovery_args) - 12, len(recovery_args) - 7)),
+            recovery_signature,
             safe,
             tuple(sorted(tuning.items())),
             heads=heads,
@@ -1430,20 +1709,22 @@ class ThrowawayTopK:
             single_row_tasks=self.single_row_recovery,
             deterministic=deterministic,
             sort=sort,
+            runtime_grid=use_banked,
+            uniform_query_weight=uniform_query_weight,
         )
-        if self.emits_scores:
-            select = selector
-
+        def bind_selector_scores(select, output_arg):
             # Keep indices as a stage argument so a shorter plan can rebind the output view.
-            def selector(candidates, counts, starts, ends, indices, *rest):
+            def launch(*args):
                 select(
-                    candidates,
-                    counts,
-                    starts,
-                    ends,
-                    (indices, *_token_score_buffers),
-                    *rest,
+                    *args[:output_arg],
+                    (args[output_arg], *_token_score_buffers),
+                    *args[output_arg + 1 :],
                 )
+
+            return launch
+
+        if self.emits_scores:
+            selector = bind_selector_scores(selector, 4)
 
         self.stages = [
             (name, KernelLaunch(fn, testing.JitArguments(*args), out))
@@ -1480,12 +1761,324 @@ class ThrowawayTopK:
         self.stages.append(
             ("K4", KernelLaunch(recovery, testing.JitArguments(*recovery_args), dense))
         )
-        self._owners = (tensors, gemm_inputs, filter_inputs, sample_candidates, dense)
+        self._candidate_choices = ()
+        if use_banked:
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+                prefill_mixed_incumbent,
+                table_prefill_choices,
+            )
 
-        if sort and not deterministic:
-            self._append_output_sort(n, _token_score_buffers)
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_prefill import (
+                select_prefill_candidate,
+            )
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+                active_sampler_tactic,
+            )
+
+            sampler_choices = {}
+
+            def sampler_identity(tactic):
+                if tactic is None:
+                    return None if prepared_sampler is None else prepared_sampler.variant_name
+                if (
+                    prepared_sampler is None
+                    or prepared_sampler.with_tactic is None
+                    or active_sampler_tactic() is not None
+                    or candidate_k_block_ids is not None
+                    or self.block_scores is not None
+                ):
+                    raise TacticRejected("the prefill sampler is fixed for this binding")
+                if tactic not in sampler_choices:
+                    sampler_choices[tactic] = prepared_sampler.with_tactic(tactic)
+                return sampler_choices[tactic].variant_name
+
+            cfg = self._candidate_config
+            cell_choices = {}
+            if (
+                explicit_candidate_tactic is None
+                and self.qkv_dtype == "fp8"
+                and logits_dtype == torch.float32
+            ):
+                cell_choices = table_prefill_choices(
+                    candidate_arch,
+                    heads=heads,
+                    rows=m,
+                    keys=n,
+                    top_k=top_k,
+                    math_mode=math_mode,
+                    capacity=candidate_cols,
+                    spec=spec,
+                    pdl=self.pdl,
+                    max_partitions=self.max_partitions,
+                    raster=offered_raster,
+                    num_sms=sms,
+                    incumbent=(
+                        cfg,
+                        replace(
+                            prefill_binding.resolved_drain(offline_plan, cfg),
+                            kv_per_work_item=filter_args[-1],
+                        ),
+                    ),
+                    allow_outside=True,
+                    sampler_identity=sampler_identity,
+                    uniform_query_weight=uniform_query_weight,
+                )
+            if deterministic:
+                # Deterministic tie rescue reads the banked arena layout.
+                cell_choices = {
+                    choice: value
+                    for choice, value in cell_choices.items()
+                    if choice.publication != "pooled"
+                }
+            if (not cell_choices and pooled_override is None
+                    and not prefill_binding.fits_bank_limit(cfg, max_num_banks)):
+                raise TacticRejected("no prefill candidate layout fits max_num_banks")
+            if cell_choices:
+                if offered_raster is not None and max_partitions is None:
+                    self.max_partitions = offered_raster.num_count_segments
+                self._candidate_choices = tuple(cell_choices)
+                self._table_candidate_indices = {
+                    choice: index for choice, (index, _) in cell_choices.items()
+                }
+            self._candidate_workload = (m, n, q.device)
+            if len(self._candidate_choices) > 1:
+                self._capacity_profile = functools.partial(
+                    prefill_binding.capacity_profile_engine,
+                    type(self), q, weights, starts, ends,
+                    k=k,
+                    k_scale=k_scale,
+                    compression_ratio=compression_ratio,
+                    score_bounds=_score_ends is not None,
+                    sampler_tactic=active_sampler_tactic(),
+                    _capacity_staged=self._capacity_staged,
+                    top_k=top_k,
+                    logits_dtype=logits_dtype,
+                    capacity=capacity,
+                    _filter_config=_filter_config,
+                    chunk_rows=chunk_rows,
+                    pdl=self.pdl,
+                    math_mode=math_mode,
+                    uniform_query_weight=uniform_query_weight,
+                    _validate_numerics=False,
+                    backend=backend,
+                    max_partitions=max_partitions,
+                    spec=spec,
+                    deterministic=deterministic,
+                    sort=sort,
+                    **(
+                        {"score_dtype": _token_score_buffers[0].dtype}
+                        if self.emits_scores
+                        else {}
+                    ),
+                )
+            self._candidate_context = (
+                top_k,
+                compression_ratio,
+                str(logits_dtype),
+                self.qkv_dtype,
+                sms,
+                candidate_cols,
+                self.pdl,
+                tuple(sorted(policy.items())),
+                tuple(sorted(cfg.cache_fields().items())),
+                *(("return-topk-scores", str(_token_score_buffers[0].dtype))
+                  if self.emits_scores else ()),
+                ("deterministic", deterministic, "sort", sort),
+                *((("spec", spec._key),) if spec is not None else ()),
+            )
+            # Every candidate chain ends with the output sort, bound to the full output.
+            sort_stages = (
+                [self._output_sort_stage(n, _token_score_buffers)]
+                if sort and not deterministic
+                else []
+            )
+            self.stages.extend(sort_stages)
+            self._candidate_chains = {}
+            self._candidate_configs = {}
+            offered_configs = {}
+            incumbent_work_item = filter_args[-1]
+            for choice, (_, offered_cfg) in cell_choices.items():
+                offered_configs[replace(choice, sampler=None)] = offered_cfg
+                if offered_cfg is cfg and choice.kv_per_work_item == incumbent_work_item:
+                    choice = replace(choice, sampler=None)
+                    self._candidate_chains[choice] = [
+                        stage for stage in self.stages if stage[0] != "K1"
+                    ]
+                    self._candidate_configs[choice] = cfg
+            # Sampler variants share the prepared sample plane and bounds.
+            sampler_stages = {None: self.stages[0]}
+
+            def build_sampler(tactic):
+                prepared = prepared_sampler if tactic is None else sampler_choices[tactic]
+                if tactic not in sampler_stages:
+                    sampler_stages[tactic] = (
+                        "K1",
+                        KernelLaunch(
+                            prepared.build(),
+                            testing.JitArguments(*prepared.arguments),
+                            sample_logits,
+                        ),
+                    )
+                return sampler_stages[tactic], prepared
+
+            self._candidate_sample = build_sampler
+            recovery_stage = next(stage for stage in self.stages if stage[0] == "K4")
+
+            def build_chain(choice):
+                candidate_weights = self._uniform_query_weight if uniform_query_weight else weights
+                if choice.publication == "pooled":
+                    from flashinfer.experimental.attn_scores.prims_ts.attn_score_prefill import (
+                        build_pooled_prefill_candidate,
+                    )
+                    from flashinfer.experimental.attn_scores.prims_ts.attn_score_plans import (
+                        pooled_prefill_config,
+                    )
+                    from .pooled_selection import compile_pooled_selector
+
+                    pooled_cfg = pooled_prefill_config(
+                        choice,
+                        heads,
+                        128,
+                        math_mode,
+                        self.pdl,
+                        uniform_query_weight=uniform_query_weight,
+                    )
+                    if not prefill_binding.fits_bank_limit(pooled_cfg, max_num_banks):
+                        raise TacticRejected("pooled candidate segments exceed max_num_banks")
+                    compiled, arguments, cursors = build_pooled_prefill_candidate(
+                        self,
+                        q,
+                        k,
+                        candidate_weights,
+                        starts,
+                        ends,
+                        k_scale,
+                        _score_ends,
+                        pooled_cfg,
+                        sms,
+                        kv_per_work_item=choice.kv_per_work_item,
+                        packed_kv_origin=bool(policy.get("packed_windows")),
+                    )
+                    self._candidate_configs[choice] = self._candidate_config
+                    selected = compile_pooled_selector(
+                        top_k,
+                        qtile,
+                        pooled_cfg.num_count_segments,
+                        pdl=self.pdl,
+                        offsets32=select_args[0].numel() < 2**31,
+                        arena_cols=select_args[0].shape[1],
+                        **(
+                            {"score_dtype": _token_score_buffers[0].dtype}
+                            if self.emits_scores
+                            else {}
+                        ),
+                    )
+                    if self.emits_scores:
+                        selected = bind_selector_scores(selected, 5)
+                    selection_args = (
+                        select_args[0],
+                        cursors,
+                        self.counts,
+                        starts,
+                        ends,
+                        self.output,
+                        self.thresholds,
+                        self.upper_samples,
+                        self.recovery_queue,
+                    )
+                else:
+                    offered_cfg = offered_configs.get(choice)
+                    raster = offered_cfg if choice.split_kv == "auto" else None
+                    resolved = raster or (
+                        prefill_mixed_incumbent(
+                            offered_cfg, cfg, choice.kv_per_work_item, incumbent_work_item
+                        )
+                        if offered_cfg is not None
+                        else None
+                    )
+                    tactic = choice.tactic
+                    if choice.epi_wg_kv > 1:
+                        tactic = replace(
+                            tactic, epi_wg_kv=choice.epi_wg_kv, store_warpgroup=False
+                        )
+                    compiled, arguments = build_prefill_candidate(
+                        self,
+                        q,
+                        k,
+                        candidate_weights,
+                        starts,
+                        ends,
+                        k_scale,
+                        _score_ends,
+                        math_mode,
+                        sms,
+                        split_kv=choice.split_kv,
+                        tactic=tactic,
+                        kv_per_work_item=choice.kv_per_work_item,
+                        packed_kv_origin=bool(policy.get("packed_windows")),
+                        resolved_config=resolved,
+                        expected_config=offered_cfg,
+                        uniform_query_weight=uniform_query_weight,
+                    )
+                    self._candidate_configs[choice] = self._candidate_config
+                    selection_args = (arguments[3], *select_args[1:])
+                    selected, selection_args = make_selector(
+                        choice.selector_kv_parts, choice.split_kv, selection_args, raster
+                    )
+                    if self.emits_scores:
+                        selected = bind_selector_scores(selected, 4)
+                return [
+                    (
+                        "K2",
+                        KernelLaunch(compiled, testing.JitArguments(*arguments), dense),
+                    ),
+                    (
+                        "K3",
+                        KernelLaunch(
+                            selected,
+                            testing.JitArguments(*selection_args),
+                            self.output,
+                        ),
+                    ),
+                    recovery_stage,
+                    *sort_stages,
+                ]
+
+            self._candidate_build = build_chain
+            if pooled_override is not None:
+                from flashinfer.experimental.attn_scores.prims_ts.attn_score_tactics import (
+                    CandidatePlan,
+                )
+
+                if deterministic:
+                    raise TacticRejected("deterministic selection needs banked candidates")
+                choice = CandidatePlan(
+                    epi_wg_kv=pooled_override.epi_wg_kv or 2,
+                    publication="pooled",
+                    query_columns=pooled_override.tile_q * heads
+                    if pooled_override.tile_q is not None
+                    else 64,
+                    split_kv=candidate_split_kv,
+                    tactic=replace(pooled_override, epi_wg_kv=None),
+                )
+                if choice.partitions > self.max_partitions:
+                    raise TacticRejected("forced tactic exceeds max_partitions")
+                sampler_stage = next(stage for stage in self.stages if stage[0] == "K1")
+                self.stages = [sampler_stage, *build_chain(choice)]
+                self._candidate_plan = choice
+                self.candidate_split_kv = choice.split_kv
+                self.glm_kv_parts = choice.selector_kv_parts
+            if cell_choices:
+                select_prefill_candidate(self, self._candidate_choices[0])
+        self._owners = (tensors, gemm_inputs, filter_inputs, self.upper_samples, dense)
+
+        if sort and not deterministic and not use_banked:
+            self.stages.append(self._output_sort_stage(n, _token_score_buffers))
 
     def _append_output_sort(self, capacity, score_buffers):
+        self.stages.append(self._output_sort_stage(capacity, score_buffers))
+
+    def _output_sort_stage(self, capacity, score_buffers):
         from .deterministic import compile_output_sort
 
         words = (capacity + 8191) // 8192 if capacity <= 65536 else 0
@@ -1497,9 +2090,8 @@ class ThrowawayTopK:
             words,
             DTYPES[args[1].dtype] if score_buffers is not None else None,
         )
-        self.stages.append(
-            ("sort", KernelLaunch(fn, testing.JitArguments(*args), self.output))
-        )
+        return ("sort", KernelLaunch(fn, testing.JitArguments(*args), self.output))
+
 
     def prepare_live_bounds(self, *args):
         if self.candidate_k_block_ids is not None:
@@ -1507,7 +2099,13 @@ class ThrowawayTopK:
 
             prepare_live_bounds(self, *args)
 
-    def run(self, candidate_k_block_ids=None):
+    def run(self, candidate_k_block_ids=None, *, _lookup_only=False):
+        if candidate_k_block_ids is not None and self.candidate_k_block_ids is None:
+            raise ValueError("candidate inputs must be supplied during preparation")
+        if self._prims_banked_candidates:
+            from flashinfer.experimental.attn_scores.prims_ts.attn_score_prefill import run_prefill_candidate
+
+            return run_prefill_candidate(self, lookup_only=_lookup_only)
         if candidate_k_block_ids is None:
             for _, stage in self.stages:
                 stage.run()
