@@ -9206,6 +9206,8 @@ class SM80Nvfp4Bf16Runner(MoERunner):
         from .w4a16_moe_sm80 import _w4a16_moe_sm80, _w4a16_moe_sm80_module
 
         _w4a16_moe_sm80_module()
+        if self.config.quant.weight is QuantFormat.MXFP4:
+            _w4a16_moe_sm80_module(compact=True)
         self._run: Callable[..., Any] = _w4a16_moe_sm80
         # The typed values TRT-LLM's parameter tensors cannot default to, as [1]
         act = self.config.activation
@@ -9277,10 +9279,21 @@ class SM80Nvfp4Bf16Runner(MoERunner):
         )
         bytes1 = _w4a16_sm80_geometry(inter * (1 + gated), hidden_size, gated, wide)[3]
         bytes2 = _w4a16_sm80_geometry(hidden_size, inter, False, wide)[3]
+        shapes1: tuple[tuple[int, int], ...] = ((rows, bytes1),)
+        shapes2: tuple[tuple[int, int], ...] = ((rows, bytes2),)
+        if mxfp4:
+            bytes1_c = _w4a16_sm80_geometry(
+                inter * (1 + gated), hidden_size, gated, wide, compact=True
+            )[3]
+            bytes2_c = _w4a16_sm80_geometry(
+                hidden_size, inter, False, wide, compact=True
+            )[3]
+            shapes1 = ((rows, bytes1), (rows, bytes1_c))
+            shapes2 = ((rows, bytes2), (rows, bytes2_c))
         expected = {
-            "w1": (((rows, bytes1),), torch.uint8),
+            "w1": (shapes1, torch.uint8),
             "w1_global_scale": (((rows,), (rows, 2))[: 1 + halves], torch.float32),
-            "w2": (((rows, bytes2),), torch.uint8),
+            "w2": (shapes2, torch.uint8),
             "w2_global_scale": (((rows,),), torch.float32),
         }
         for name, (shapes, dtype) in expected.items():
