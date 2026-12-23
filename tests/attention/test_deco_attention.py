@@ -144,6 +144,63 @@ def test_deco_attention_valid_seq_lens(pv_format):
 
 
 @requires_deco
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"rank": [16, 48]},
+        {"rank": (None, 16)},
+        {"rank": 0},
+        {"bases": "separate"},
+        {"rescale_threshold": 0.0},
+    ],
+    ids=["rank_list", "rank_default_q", "rank_0", "bases_separate", "rescale_0"],
+)
+def test_deco_attention_backend_options(options):
+    q, k, v = _inputs(1, 2048, 2, "outlier", seed=4)
+    out = flashinfer.deco_attention(q, k, v, backend_options=options)
+    assert torch.isfinite(out).all()
+    # rank 0 drops the compensation: NVFP4 QK alone.
+    bound = REL_L2_BOUND["fp8"]["outlier"] * (2 if options.get("rank") == 0 else 1)
+    assert _rel_l2(out, _reference(q, k, v)) < bound
+
+
+@requires_deco
+def test_deco_attention_basis_reuse_matches():
+    B, S, H = 1, 2048, 2
+    q, k, v = _inputs(B, S, H, "randn", seed=5)
+    size = flashinfer.deco_attention_workspace_size(B, S, H, q.device)
+    ws1, ws2 = (torch.empty(size, dtype=torch.uint8, device="cuda") for _ in range(2))
+    out1, out2 = torch.empty_like(q), torch.empty_like(q)
+    ops = flashinfer.deco_attention_prepare(q, k, v, ws1)
+    flashinfer.deco_attention_run(ops, out1)
+    basis = ops.operands.basis.clone()
+    reuse = flashinfer.deco_attention_prepare(
+        q, k, v, ws2, backend_options={"basis": basis}
+    )
+    flashinfer.deco_attention_run(reuse, out2)
+    assert torch.equal(out1, out2)
+
+
+@requires_deco
+def test_deco_attention_caller_rows_with_valid_seq_lens():
+    # TensorRT-LLM VisualGen's draw (1/64 of the tokens, at least 1024) within each valid prefix.
+    from flashinfer.cute_dsl.attention.deco_attention import sample_rows
+
+    B, S, H, n = 2, 4096, 2, 3000
+    q, k, v = _inputs(B, S, H, "randn", seed=6)
+    lens = torch.tensor([S, n], dtype=torch.int32, device="cuda")
+    tokens = torch.arange(S, device="cuda")[None] < lens[:, None]
+    rows = sample_rows(S, q.device, None, tokens, rate=1 / 64, min_rows=1024)
+    out = flashinfer.deco_attention(
+        q, k, v, valid_seq_lens=lens, backend_options={"rows": rows}
+    )
+    bound = REL_L2_BOUND["fp8"]["randn"]
+    assert torch.all(out[1, n:] == 0)
+    assert _rel_l2(out[1:, :n], _reference(q[1:], k[1:], v[1:], n)) < bound
+    assert _rel_l2(out[:1], _reference(q[:1], k[:1], v[:1])) < bound
+
+
+@requires_deco
 def test_deco_attention_single_token_strides():
     # Contiguous with S == 1 but stride(1) != H * D: is_contiguous() ignores the stride of a size-1 dimension.
     B, H = 3, 2
@@ -153,8 +210,11 @@ def test_deco_attention_single_token_strides():
         for x in (q, k, v)
     ]
     assert all(x.is_contiguous() and x.stride(1) != H * D for x in odd)
+    # SM120's FP8-PV kernel takes at least one key tile; its NVFP4-PV kernel takes one token.
+    pv = "nvfp4" if "nvfp4" in _offered() else "fp8"
     assert torch.equal(
-        flashinfer.deco_attention(*odd), flashinfer.deco_attention(q, k, v)
+        flashinfer.deco_attention(*odd, pv_format=pv),
+        flashinfer.deco_attention(q, k, v, pv_format=pv),
     )
 
 
