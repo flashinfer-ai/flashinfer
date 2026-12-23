@@ -2766,6 +2766,34 @@ def test_gvr2_wide_launch_mixed_row_lengths(batch, k, mode):
         check(lens)
 
 
+@pytest.mark.parametrize("n", [3000, 8192, 16384, 32768, 65536])
+@pytest.mark.parametrize("batch", [8, 24, 33, 37, 96])
+def test_gvr2_register_rows_top_scores_off_the_start(batch, n):
+    """Register-resident rows whose first columns hold none of the top k, whose
+    top scores all fall between the bracket's samples, or are all sampled: exact
+    whatever the hint-free bracket saw. Launched at the row length and in a
+    262144-column buffer (the register bodies inside the streaming kernels)."""
+    k, wide = 512, 262144
+    gen = torch.Generator(device="cuda").manual_seed(batch * n)
+    scores = torch.full((batch, wide), 1e30, device="cuda")  # past the row: never read
+    scores[:, :n] = torch.randn(batch, n, device="cuda", generator=gen)
+    scores[0::3, :1024] -= 8.0
+    step = max(n // 1024, 1)
+    col = torch.arange(n, device="cuda")
+    sampled = (col // 16) % step == 0
+    scores[1::3, :n] -= 8.0 * sampled if step > 1 else 0.0
+    scores[2::3, :n] += 8.0 * sampled
+    lens = torch.full((batch,), n, dtype=torch.int32, device="cuda")
+    want = scores[:, :n].topk(k).values
+    for width in (n, wide):
+        idx, _ = flashinfer.top_k_varlen(scores[:, :width], lens, k, backend="gvr_2")
+        idx = idx.long()
+        assert ((idx >= 0) & (idx < n)).all()
+        assert (idx.sort(1).values.diff(dim=1) > 0).all()
+        got = scores.gather(1, idx).sort(1, descending=True).values
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
 def test_gvr2_route_regclus_cluster_capacity():
     """With the device's co-resident cluster counts (B200: 74 / 33 / 15 for
     2 / 4 / 8 CTAs), the clustered register path never plans a second wave:

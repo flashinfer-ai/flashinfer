@@ -1444,6 +1444,17 @@ def _pt_xf(pre_idx, req, v, ps: int):
 
 
 @cute.jit
+def _spread(t, n, cnt: cutlass.Constexpr):
+    """Column of sample ``t`` of ``cnt`` in a row of ``n`` columns: runs of 16
+    adjacent columns at even distances over the row (the first ``n`` samples are
+    the row itself when it is shorter than ``cnt``)."""
+    step = n // cutlass.Int32(cnt)
+    if step < cutlass.Int32(1):
+        step = cutlass.Int32(1)
+    return (t & cutlass.Int32(-16)) * step + (t & cutlass.Int32(15))
+
+
+@cute.jit
 def _pt_prefetch(pre_idx, req, t, cols, ps: cutlass.Constexpr):
     """L2 hints for the page-table entries of the first ``cols`` columns of request
     ``req``: one 128-byte line per thread ``t``."""
@@ -4499,7 +4510,11 @@ class GvrTopkRegKernel:
                 for t in cutlass.range_constexpr(KPT):
                     pv = cutlass.Int32(-1)
                     j = tid + cutlass.Int32(t * self.blk)
-                    if j < k:
+                    if cutlass.const_expr(self.hint_free and not self.prefill):
+                        # FlashInfer-local: every thread samples, spread over the
+                        # row (see GvrRegClusKernel's P0)
+                        pv = _spread(j, n, KPT * self.blk)
+                    elif j < k:
                         if cutlass.const_expr(self.hint_free):
                             pv = j + lead  # identity hint: window positions 0..k-1
                         else:
@@ -7598,12 +7613,16 @@ class GvrRegClusKernel:
             # thread (the first min(k, BLK) hint / row positions; K = 2048 rows
             # sample the first BLK, a looser bracket with the same exact
             # result), NO cluster barrier — GMIN/GMAX identical everywhere by
-            # construction. hint-free: the first row positions stand in for the
-            # hint (identity sample), no pre_idx load (upstream PR
-            # NVIDIA/TensorRT-LLM#18410).
+            # construction. hint-free: BLK row positions stand in for the hint,
+            # no pre_idx load (upstream PR NVIDIA/TensorRT-LLM#18410).
+            # FlashInfer-local: every thread samples, and the samples are spread
+            # over the row; upstream takes the first k positions. A row whose
+            # sample holds none of its top k puts all winners in the open top bin
+            # and narrows a second time. Attention scores are not uniform along
+            # the row, so on captured DeepSeek-V4 rows cut to 16K-64K columns
+            # most launches did (17-33 rows: 9-14 us, 6.3-7.8 us spread out).
             if cutlass.const_expr(self.hint_free):
-                if tid < k:
-                    pv0 = tid
+                pv0 = _spread(tid, n, self.blk)
             else:
                 if tid < k:
                     pv0 = ld_g_i32(p_addr, tid)
