@@ -182,6 +182,90 @@ def create_finalize_fusion_tensors(
 _finalize_kernel_cache: Dict[Tuple, Any] = {}
 
 
+def _build_finalize_cache_key(
+    sf_vec_size,
+    tile_size,
+    topk,
+    mma_tiler_mn,
+    mma_tiler,
+    mma_inst_shape,
+    cluster_shape_mn,
+    raster_along_m,
+    a_dtype,
+    b_dtype,
+    sf_dtype,
+    out_dtype,
+    final_scale_dtype,
+    max_active_clusters,
+    enable_pdl,
+    use_a_per_token_scale,
+    use_fused_finalize,
+    num_c_stage,
+    num_store_warps,
+    swizzle_size,
+    use_l2_hints,
+    unit_token_scales,
+) -> Tuple:
+    """Build the compile-time finalize kernel cache key."""
+    is_rubin = mma_tiler is not None and mma_inst_shape is not None
+    return (
+        "sm107" if is_rubin else "sm100",
+        sf_vec_size,
+        tile_size,
+        topk,
+        mma_tiler if is_rubin else mma_tiler_mn,
+        mma_inst_shape if is_rubin else None,
+        cluster_shape_mn,
+        raster_along_m,
+        a_dtype,
+        b_dtype,
+        sf_dtype,
+        out_dtype,
+        final_scale_dtype,
+        # The persistent grid size is a compile-time constant.
+        max_active_clusters,
+        enable_pdl,
+        use_a_per_token_scale,
+        use_fused_finalize,
+        num_c_stage,
+        num_store_warps,
+        swizzle_size,
+        use_l2_hints,
+        # Constant router scale 1.0 (default False builds the unchanged kernel).
+        bool(unit_token_scales),
+    )
+
+
+def _validate_finalize_ptr_alignment(
+    a_addr,
+    b_addr,
+    a_sf_addr,
+    b_sf_addr,
+    c_data_ptr,
+    alpha_addr,
+    tile_idx_addr,
+    mn_limit_addr,
+    permuted_idx_addr,
+    num_tiles_addr,
+    token_scales_addr,
+    a_per_token_scale_addr,
+) -> None:
+    """Validate finalize kernel pointer alignment."""
+    if (a_addr | b_addr | c_data_ptr) & 31:
+        raise AssertionError("pointer must be 32 bytes aligned")
+    if (a_sf_addr | b_sf_addr | token_scales_addr) & 15:
+        raise AssertionError("pointer must be 16 bytes aligned")
+    if (
+        alpha_addr
+        | tile_idx_addr
+        | mn_limit_addr
+        | permuted_idx_addr
+        | num_tiles_addr
+        | (a_per_token_scale_addr or 0)
+    ) & 3:
+        raise AssertionError("pointer must be 4 bytes aligned")
+
+
 def _get_compiled_finalize_kernel(
     # Problem dimensions (runtime parameters - NOT in cache key)
     seq_len: int,
@@ -248,13 +332,13 @@ def _get_compiled_finalize_kernel(
     is_rubin = mma_tiler is not None and mma_inst_shape is not None
 
     # Cache key includes tactic and pointer dtype parameters, NOT problem dimensions.
-    cache_key = (
-        "sm107" if is_rubin else "sm100",
+    cache_key = _build_finalize_cache_key(
         sf_vec_size,
         tile_size,
         topk,
-        mma_tiler if is_rubin else mma_tiler_mn,
-        mma_inst_shape if is_rubin else None,
+        mma_tiler_mn,
+        mma_tiler,
+        mma_inst_shape,
         cluster_shape_mn,
         raster_along_m,
         a_dtype,
@@ -262,7 +346,6 @@ def _get_compiled_finalize_kernel(
         sf_dtype,
         out_dtype,
         final_scale_dtype,
-        # The persistent grid size is a compile-time constant.
         max_active_clusters,
         enable_pdl,
         use_a_per_token_scale,
@@ -271,8 +354,7 @@ def _get_compiled_finalize_kernel(
         num_store_warps,
         swizzle_size,
         use_l2_hints,
-        # Constant router scale 1.0 (default False builds the unchanged kernel).
-        bool(unit_token_scales),
+        unit_token_scales,
     )
 
     if cache_key not in _finalize_kernel_cache:
@@ -676,69 +758,131 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
     if sm_count < total_sm:
         max_active_clusters = max(1, max_active_clusters * sm_count // total_sm)
 
-    # Each domain writes its own columns with the full output row stride.
-    if localized_half_gemm:
-        c_stride_row_val = cutlass.Int64(n * 2)
-        c_data_ptr = out.data_ptr() + domain_id * n * out.element_size()
-    else:
-        c_stride_row_val = cutlass.Int64(0)
-        c_data_ptr = out.data_ptr()
-
     tile_size = mma_tiler[0] if is_rubin else mma_tiler_mn[0]
+    c_data_ptr = (
+        out.data_ptr() + domain_id * n * out.element_size()
+        if localized_half_gemm
+        else out.data_ptr()
+    )
+    torch_stream = (
+        _main_stream if _main_stream is not None else torch.cuda.current_stream()
+    )
+    a_addr = a.data_ptr()
+    b_addr = b.data_ptr()
+    a_sf_addr = a_scale.data_ptr()
+    b_sf_addr = b_scale.data_ptr()
+    alpha_addr = alpha.data_ptr()
+    tile_idx_addr = tile_idx_to_expert_idx.data_ptr()
+    mn_limit_addr = tile_idx_to_mn_limit.data_ptr()
+    num_tiles_addr = num_non_exiting_tiles.data_ptr()
+    permuted_idx_addr = permuted_idx_to_expanded_idx.data_ptr()
+    token_scales_addr = token_final_scales.data_ptr()
+    a_per_token_scale_addr = (
+        a_per_token_scale.data_ptr() if use_a_per_token_scale else None
+    )
+
+    if not is_rubin:
+        cache_key = _build_finalize_cache_key(
+            sf_vec_size,
+            tile_size,
+            topk,
+            mma_tiler_mn,
+            None,
+            None,
+            cluster_shape_mn,
+            raster_along_m,
+            a_dtype_cutlass,
+            b_dtype_cutlass,
+            sf_dtype_cutlass,
+            out_dtype_cutlass,
+            token_scales_dtype,
+            max_active_clusters,
+            enable_pdl,
+            use_a_per_token_scale,
+            use_fused_finalize,
+            num_c_stage,
+            num_store_warps,
+            swizzle_size,
+            use_l2_hints,
+            unit_token_scales,
+        )
+        compiled_gemm = _finalize_kernel_cache.get(cache_key)
+        if compiled_gemm is not None:
+            ptr_args = (
+                a_addr,
+                b_addr,
+                a_sf_addr,
+                b_sf_addr,
+                c_data_ptr,
+                alpha_addr,
+                tile_idx_addr,
+                mn_limit_addr,
+                permuted_idx_addr,
+                num_tiles_addr,
+                token_scales_addr,
+                a_per_token_scale_addr,
+            )
+            _validate_finalize_ptr_alignment(*ptr_args)
+            compiled_gemm(
+                *ptr_args,
+                permuted_m,
+                n,
+                k,
+                num_experts,
+                seq_len,
+                topk,
+                torch_stream.cuda_stream,
+            )
+            return out
+
+    # Each domain writes its own columns with the full output row stride.
+    if is_rubin:
+        c_stride_row_val = cutlass.Int64(n * 2 if localized_half_gemm else 0)
 
     # Create raw pointers (TRT-LLM style) - allows same compiled kernel for different sizes
     a_ptr = make_ptr(
-        a_dtype_cutlass, a.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
+        a_dtype_cutlass, a_addr, cutlass.AddressSpace.gmem, assumed_align=32
     )
     b_ptr = make_ptr(
-        b_dtype_cutlass, b.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
+        b_dtype_cutlass, b_addr, cutlass.AddressSpace.gmem, assumed_align=32
     )
     a_sf_ptr = make_ptr(
-        sf_dtype_cutlass, a_scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+        sf_dtype_cutlass, a_sf_addr, cutlass.AddressSpace.gmem, assumed_align=16
     )
     b_sf_ptr = make_ptr(
-        sf_dtype_cutlass, b_scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+        sf_dtype_cutlass, b_sf_addr, cutlass.AddressSpace.gmem, assumed_align=16
     )
     # c_data_ptr carries this die's column offset in locality-domain mode (== out.data_ptr()
     # otherwise).
     c_ptr = make_ptr(
-        out_dtype_cutlass, c_data_ptr, cute.AddressSpace.gmem, assumed_align=32
+        out_dtype_cutlass, c_data_ptr, cutlass.AddressSpace.gmem, assumed_align=32
     )
 
-    alpha_ptr = make_ptr(cutlass.Float32, alpha.data_ptr(), cute.AddressSpace.gmem)
-    tile_idx_ptr = make_ptr(
-        cutlass.Int32, tile_idx_to_expert_idx.data_ptr(), cute.AddressSpace.gmem
-    )
-    mn_limit_ptr = make_ptr(
-        cutlass.Int32, tile_idx_to_mn_limit.data_ptr(), cute.AddressSpace.gmem
-    )
-    num_tiles_ptr = make_ptr(
-        cutlass.Int32, num_non_exiting_tiles.data_ptr(), cute.AddressSpace.gmem
-    )
+    alpha_ptr = make_ptr(cutlass.Float32, alpha_addr, cutlass.AddressSpace.gmem)
+    tile_idx_ptr = make_ptr(cutlass.Int32, tile_idx_addr, cutlass.AddressSpace.gmem)
+    mn_limit_ptr = make_ptr(cutlass.Int32, mn_limit_addr, cutlass.AddressSpace.gmem)
+    num_tiles_ptr = make_ptr(cutlass.Int32, num_tiles_addr, cutlass.AddressSpace.gmem)
     permuted_idx_ptr = make_ptr(
-        cutlass.Int32, permuted_idx_to_expanded_idx.data_ptr(), cute.AddressSpace.gmem
+        cutlass.Int32, permuted_idx_addr, cutlass.AddressSpace.gmem
     )
 
     # Token final scales - create pointer
     token_scales_ptr = make_ptr(
         token_scales_dtype,
-        token_final_scales.data_ptr(),
-        cute.AddressSpace.gmem,
+        token_scales_addr,
+        cutlass.AddressSpace.gmem,
         assumed_align=16,
     )
     if use_a_per_token_scale:
         a_per_token_scale_ptr = make_ptr(
             cutlass.Float32,
-            a_per_token_scale.data_ptr(),
-            cute.AddressSpace.gmem,
+            a_per_token_scale_addr,
+            cutlass.AddressSpace.gmem,
         )
     else:
         a_per_token_scale_ptr = None
 
     # Get CUDA stream
-    torch_stream = (
-        _main_stream if _main_stream is not None else torch.cuda.current_stream()
-    )
     stream = cuda.CUstream(torch_stream.cuda_stream)
 
     compiled_gemm = _get_compiled_finalize_kernel(
@@ -818,20 +962,18 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         )
     else:
         compiled_gemm(
-            a_ptr.address,
-            b_ptr.address,
-            a_sf_ptr.address,
-            b_sf_ptr.address,
-            c_ptr.address,
-            alpha_ptr.address,
-            tile_idx_ptr.address,
-            mn_limit_ptr.address,
-            permuted_idx_ptr.address,
-            num_tiles_ptr.address,
-            token_scales_ptr.address,
-            a_per_token_scale_ptr.address
-            if a_per_token_scale_ptr is not None
-            else None,
+            a_addr,
+            b_addr,
+            a_sf_addr,
+            b_sf_addr,
+            c_data_ptr,
+            alpha_addr,
+            tile_idx_addr,
+            mn_limit_addr,
+            permuted_idx_addr,
+            num_tiles_addr,
+            token_scales_addr,
+            a_per_token_scale_addr,
             permuted_m,
             n,
             k,

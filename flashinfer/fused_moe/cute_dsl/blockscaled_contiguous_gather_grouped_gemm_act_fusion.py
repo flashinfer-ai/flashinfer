@@ -226,6 +226,107 @@ _gather_kernel_cache: Dict[Tuple, Any] = {}
 ZERO_OUTPUT_MAX_BYTES = 1 << 34
 
 
+def _build_gather_cache_key(
+    a_dtype,
+    b_dtype,
+    sf_dtype,
+    c_dtype,
+    quantize_output,
+    sf_vec_size,
+    tile_size,
+    topk,
+    mma_tiler_mn,
+    mma_tiler,
+    mma_inst_shape,
+    cluster_shape_mn,
+    vectorized_f32,
+    raster_along_m,
+    localized_half_gemm,
+    max_active_clusters,
+    enable_pdl,
+    activation_type,
+    swiglu_alpha,
+    swiglu_beta,
+    swiglu_limit,
+    situ_beta,
+    situ_linear_beta,
+    gated,
+    use_a_per_token_scale,
+    pre_fc2_routing,
+    zero_output,
+) -> Tuple:
+    """Build the compile-time gather kernel cache key."""
+    is_rubin = mma_tiler is not None and mma_inst_shape is not None
+    return (
+        "sm107" if is_rubin else "sm100",
+        a_dtype,
+        b_dtype,
+        sf_dtype,
+        c_dtype,
+        quantize_output,
+        sf_vec_size,
+        tile_size,
+        topk,
+        mma_tiler if is_rubin else mma_tiler_mn,
+        mma_inst_shape if is_rubin else None,
+        cluster_shape_mn,
+        vectorized_f32,
+        raster_along_m,
+        # locality-domain half-GEMM is a kernel constexpr: True/False are distinct binaries.
+        localized_half_gemm if is_rubin else False,
+        # The persistent grid size is a compile-time constant.
+        max_active_clusters,
+        enable_pdl,
+        activation_type,
+        swiglu_alpha,
+        swiglu_beta,
+        swiglu_limit,
+        situ_beta,
+        situ_linear_beta,
+        gated,
+        use_a_per_token_scale,
+        pre_fc2_routing,
+        # Output zeroing by the idle warp (zero_output=); off = unchanged kernel.
+        zero_output,
+    )
+
+
+def _validate_gather_ptr_alignment(
+    a_addr,
+    b_addr,
+    a_sf_addr,
+    b_sf_addr,
+    c_data_ptr,
+    c_sf_addr,
+    alpha_addr,
+    tile_idx_addr,
+    mn_limit_addr,
+    token_id_addr,
+    num_tiles_addr,
+    norm_const_addr,
+    a_per_token_scale_addr,
+    clamped_relu2_limit_addr,
+    routing_weights_addr,
+) -> None:
+    """Validate gather kernel pointer alignment."""
+    if (a_addr | b_addr | c_data_ptr) & 31:
+        raise AssertionError("pointer must be 32 bytes aligned")
+    if (a_sf_addr | b_sf_addr | (c_sf_addr or 0)) & 15:
+        raise AssertionError("pointer must be 16 bytes aligned")
+    if (
+        alpha_addr
+        | tile_idx_addr
+        | mn_limit_addr
+        | token_id_addr
+        | num_tiles_addr
+        | (norm_const_addr or 0)
+        | (a_per_token_scale_addr or 0)
+        | (clamped_relu2_limit_addr or 0)
+        | (routing_weights_addr or 0)
+    ) & 3:
+        raise AssertionError("pointer must be 4 bytes aligned")
+
+
 def _get_compiled_gather_kernel(
     # Problem dimensions (runtime parameters - NOT in cache key)
     orig_m: int,
@@ -308,8 +409,7 @@ def _get_compiled_gather_kernel(
 
     is_rubin = mma_tiler is not None and mma_inst_shape is not None
 
-    cache_key = (
-        "sm107" if is_rubin else "sm100",
+    cache_key = _build_gather_cache_key(
         a_dtype,
         b_dtype,
         sf_dtype,
@@ -318,14 +418,13 @@ def _get_compiled_gather_kernel(
         sf_vec_size,
         tile_size,
         topk,
-        mma_tiler if is_rubin else mma_tiler_mn,
-        mma_inst_shape if is_rubin else None,
+        mma_tiler_mn,
+        mma_tiler,
+        mma_inst_shape,
         cluster_shape_mn,
         vectorized_f32,
         raster_along_m,
-        # locality-domain half-GEMM is a kernel constexpr: True/False are distinct binaries.
-        (localized_half_gemm if is_rubin else False),
-        # The persistent grid size is a compile-time constant.
+        localized_half_gemm,
         max_active_clusters,
         enable_pdl,
         normalized_activation_type.value,
@@ -337,7 +436,6 @@ def _get_compiled_gather_kernel(
         gated,
         use_a_per_token_scale,
         pre_fc2_routing,
-        # Output zeroing by the idle warp (zero_output=); off = unchanged kernel.
         zero_out_ptr is not None,
     )
 
@@ -968,25 +1066,111 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
     if sm_count < total_sm:
         max_active_clusters = max(1, max_active_clusters * sm_count // total_sm)
 
-    # Use the full output row stride and this domain's column offset.
-    # Scale-factor offsets count 64-column tiles, not bytes.
-    if localized_half_gemm:
-        c_stride_m_val = cutlass.Int64(out.shape[1] * 2)
-        c_sf_n_tile_offset_val = cutlass.Int64(domain_id * intermediate_size // 64)
-        # fp4 packs 2 values per byte, hence // 2 for this partition's column start.
-        c_data_ptr = out.data_ptr() + domain_id * intermediate_size // 2
-    else:
-        c_stride_m_val = cutlass.Int64(0)
-        c_sf_n_tile_offset_val = cutlass.Int64(0)
-        c_data_ptr = out.data_ptr()
-
     tile_size = mma_tiler[0] if is_rubin else mma_tiler_mn[0]
+    # Use the full output row stride and this domain's column offset.
+    # fp4 packs 2 values per byte, hence // 2 for this partition's column start.
+    c_data_ptr = (
+        out.data_ptr() + domain_id * intermediate_size // 2
+        if localized_half_gemm
+        else out.data_ptr()
+    )
+    torch_stream = (
+        _main_stream if _main_stream is not None else torch.cuda.current_stream()
+    )
+    a_addr = a.data_ptr()
+    b_addr = b.data_ptr()
+    a_sf_addr = a_scale.data_ptr()
+    b_sf_addr = b_scale.data_ptr()
+    c_sf_addr = out_scale.data_ptr() if generate_sfc else None
+    norm_const_addr = (
+        global_scale.data_ptr() if generate_sfc and global_scale is not None else None
+    )
+    alpha_addr = alpha.data_ptr()
+    a_per_token_scale_addr = (
+        a_per_token_scale.data_ptr() if use_a_per_token_scale else None
+    )
+    clamped_relu2_limit_addr = (
+        clamped_relu2_limit.data_ptr() if clamped_relu2_limit is not None else None
+    )
+    routing_weights_addr = routing_weights.data_ptr() if pre_fc2_routing else None
+    tile_idx_addr = tile_idx_to_expert_idx.data_ptr()
+    mn_limit_addr = tile_idx_to_mn_limit.data_ptr()
+    token_id_addr = token_id_mapping.data_ptr()
+    num_tiles_addr = num_non_exiting_tiles.data_ptr()
+
+    if not is_rubin and zero_output is None:
+        cache_key = _build_gather_cache_key(
+            a_dtype,
+            b_dtype,
+            sf_dtype,
+            c_dtype,
+            quantize_output,
+            sf_vec_size,
+            tile_size,
+            topk,
+            mma_tiler_mn,
+            None,
+            None,
+            cluster_shape_mn,
+            vectorized_f32,
+            raster_along_m,
+            localized_half_gemm,
+            max_active_clusters,
+            enable_pdl,
+            normalized_activation_type.value,
+            swiglu_alpha,
+            swiglu_beta,
+            swiglu_limit,
+            situ_beta,
+            situ_linear_beta,
+            gated,
+            use_a_per_token_scale,
+            pre_fc2_routing,
+            False,
+        )
+        compiled_gemm = _gather_kernel_cache.get(cache_key)
+        if compiled_gemm is not None:
+            ptr_args = (
+                a_addr,
+                b_addr,
+                a_sf_addr,
+                b_sf_addr,
+                c_data_ptr,
+                c_sf_addr,
+                alpha_addr,
+                tile_idx_addr,
+                mn_limit_addr,
+                token_id_addr,
+                num_tiles_addr,
+                norm_const_addr,
+                a_per_token_scale_addr,
+                clamped_relu2_limit_addr,
+                routing_weights_addr,
+            )
+            _validate_gather_ptr_alignment(*ptr_args)
+            compiled_gemm(
+                *ptr_args,
+                seq_len,
+                permuted_m,
+                n,
+                k,
+                num_experts,
+                torch_stream.cuda_stream,
+            )
+            return out, out_scale if generate_sfc else None
+
+    if is_rubin:
+        c_stride_m_val = cutlass.Int64(out.shape[1] * 2 if localized_half_gemm else 0)
+        # Scale-factor offsets count 64-column tiles, not bytes.
+        c_sf_n_tile_offset_val = cutlass.Int64(
+            domain_id * intermediate_size // 64 if localized_half_gemm else 0
+        )
 
     zero_out_ptr = (
         make_ptr(
             cutlass.BFloat16,
             zero_output.data_ptr(),
-            cute.AddressSpace.gmem,
+            cutlass.AddressSpace.gmem,
             assumed_align=16,
         )
         if zero_output is not None
@@ -995,21 +1179,21 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
 
     # Create raw pointers (TRT-LLM style) - allows same compiled kernel for different sizes
     a_ptr = make_ptr(
-        a_dtype_cutlass, a.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
+        a_dtype_cutlass, a_addr, cutlass.AddressSpace.gmem, assumed_align=32
     )
     b_ptr = make_ptr(
-        b_dtype_cutlass, b.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
+        b_dtype_cutlass, b_addr, cutlass.AddressSpace.gmem, assumed_align=32
     )
     a_sf_ptr = make_ptr(
-        sf_dtype_cutlass, a_scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+        sf_dtype_cutlass, a_sf_addr, cutlass.AddressSpace.gmem, assumed_align=16
     )
     b_sf_ptr = make_ptr(
-        sf_dtype_cutlass, b_scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+        sf_dtype_cutlass, b_sf_addr, cutlass.AddressSpace.gmem, assumed_align=16
     )
     # c_data_ptr carries this partition's column offset in locality-domain mode (== out.data_ptr()
     # otherwise).
     c_ptr = make_ptr(
-        c_dtype_cutlass, c_data_ptr, cute.AddressSpace.gmem, assumed_align=32
+        c_dtype_cutlass, c_data_ptr, cutlass.AddressSpace.gmem, assumed_align=32
     )
 
     if generate_sfc:
@@ -1025,15 +1209,15 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         )
         c_sf_ptr = make_ptr(
             c_sf_storage_dtype,
-            out_scale.data_ptr(),
-            cute.AddressSpace.gmem,
+            c_sf_addr,
+            cutlass.AddressSpace.gmem,
             assumed_align=16,
         )
         norm_const_ptr = (
             make_ptr(
                 cutlass.Float32,
-                global_scale.data_ptr(),
-                cute.AddressSpace.gmem,
+                norm_const_addr,
+                cutlass.AddressSpace.gmem,
             )
             if global_scale is not None
             else None
@@ -1042,44 +1226,31 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         c_sf_ptr = None
         norm_const_ptr = None
 
-    alpha_ptr = make_ptr(cutlass.Float32, alpha.data_ptr(), cute.AddressSpace.gmem)
+    alpha_ptr = make_ptr(cutlass.Float32, alpha_addr, cutlass.AddressSpace.gmem)
     if use_a_per_token_scale:
         a_per_token_scale_ptr = make_ptr(
             cutlass.Float32,
-            a_per_token_scale.data_ptr(),
-            cute.AddressSpace.gmem,
+            a_per_token_scale_addr,
+            cutlass.AddressSpace.gmem,
         )
     else:
         a_per_token_scale_ptr = None
     clamped_relu2_limit_ptr = (
-        make_ptr(
-            cutlass.Float32, clamped_relu2_limit.data_ptr(), cute.AddressSpace.gmem
-        )
+        make_ptr(cutlass.Float32, clamped_relu2_limit_addr, cutlass.AddressSpace.gmem)
         if clamped_relu2_limit is not None
         else None
     )
     routing_weights_ptr = (
-        make_ptr(cutlass.Float32, routing_weights.data_ptr(), cute.AddressSpace.gmem)
+        make_ptr(cutlass.Float32, routing_weights_addr, cutlass.AddressSpace.gmem)
         if pre_fc2_routing
         else None
     )
-    tile_idx_ptr = make_ptr(
-        cutlass.Int32, tile_idx_to_expert_idx.data_ptr(), cute.AddressSpace.gmem
-    )
-    mn_limit_ptr = make_ptr(
-        cutlass.Int32, tile_idx_to_mn_limit.data_ptr(), cute.AddressSpace.gmem
-    )
-    token_id_ptr = make_ptr(
-        cutlass.Int32, token_id_mapping.data_ptr(), cute.AddressSpace.gmem
-    )
-    num_tiles_ptr = make_ptr(
-        cutlass.Int32, num_non_exiting_tiles.data_ptr(), cute.AddressSpace.gmem
-    )
+    tile_idx_ptr = make_ptr(cutlass.Int32, tile_idx_addr, cutlass.AddressSpace.gmem)
+    mn_limit_ptr = make_ptr(cutlass.Int32, mn_limit_addr, cutlass.AddressSpace.gmem)
+    token_id_ptr = make_ptr(cutlass.Int32, token_id_addr, cutlass.AddressSpace.gmem)
+    num_tiles_ptr = make_ptr(cutlass.Int32, num_tiles_addr, cutlass.AddressSpace.gmem)
 
     # Get CUDA stream
-    torch_stream = (
-        _main_stream if _main_stream is not None else torch.cuda.current_stream()
-    )
     stream = cuda.CUstream(torch_stream.cuda_stream)
 
     compiled_gemm = _get_compiled_gather_kernel(
@@ -1187,25 +1358,21 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         )
     else:
         compiled_gemm(
-            a_ptr.address,
-            b_ptr.address,
-            a_sf_ptr.address,
-            b_sf_ptr.address,
-            c_ptr.address,
-            c_sf_ptr.address if c_sf_ptr is not None else None,
-            alpha_ptr.address,
-            tile_idx_ptr.address,
-            mn_limit_ptr.address,
-            token_id_ptr.address,
-            num_tiles_ptr.address,
-            norm_const_ptr.address if norm_const_ptr is not None else None,
-            a_per_token_scale_ptr.address
-            if a_per_token_scale_ptr is not None
-            else None,
-            clamped_relu2_limit_ptr.address
-            if clamped_relu2_limit_ptr is not None
-            else None,
-            routing_weights_ptr.address if routing_weights_ptr is not None else None,
+            a_addr,
+            b_addr,
+            a_sf_addr,
+            b_sf_addr,
+            c_data_ptr,
+            c_sf_addr,
+            alpha_addr,
+            tile_idx_addr,
+            mn_limit_addr,
+            token_id_addr,
+            num_tiles_addr,
+            norm_const_addr,
+            a_per_token_scale_addr,
+            clamped_relu2_limit_addr,
+            routing_weights_addr,
             seq_len,
             permuted_m,
             n,
