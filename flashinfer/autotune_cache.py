@@ -714,7 +714,12 @@ class ManagedAutotuneCache:
 
 
 def _resolve_managed_store(
-    tuner, cache_root, manifest: Dict[str, str], *, attach_ambient: bool = True
+    tuner,
+    cache_root,
+    manifest: Dict[str, str],
+    *,
+    attach_ambient: bool = True,
+    allow_cache_replacement: bool = True,
 ):
     """Resolve and hydrate an identity, optionally attaching it for bare serving.
 
@@ -732,6 +737,20 @@ def _resolve_managed_store(
         # Reuse the store object (and its hit/miss memos) for a given
         # identity instead of rebuilding it on every switch.
         store = tuner._managed_stores.get(reg_key)
+        # The registry interns stores by root and environment. Check under
+        # the attachment lock, before registering or hydrating a new store.
+        current = tuner._managed_cache
+        if (
+            attach_ambient
+            and not allow_cache_replacement
+            and current is not None
+            and store is not current
+        ):
+            raise RuntimeError(
+                f"autotune_v2 refused to replace the process cache at {current.root} "
+                f"(env {current.env_hash}) with a different root or environment "
+                f"at {resolved}. Use cache_scope='context' for a temporary store."
+            )
         if store is None:
             store = ManagedAutotuneCache(manifest=manifest, root=resolved)
             tuner._managed_stores[reg_key] = store
@@ -918,6 +937,7 @@ def autotune_v2(
     measurement_policy: Optional[MeasurementPolicy] = None,
     *,
     cache_scope: str = "process",
+    allow_cache_replacement: bool = True,
     replay_report: Optional[ReplayCoverage] = None,
     strict_replay: bool = False,
     tuning_buckets: Optional[Tuple[int, ...]] = None,
@@ -988,6 +1008,12 @@ def autotune_v2(
             runs no Python lookup. Nested v2 contexts and scoped reload are
             unsupported. Concurrent tuning/serving and distributed scoped
             stores require separate qualification.
+        allow_cache_replacement: If ``False``, raise ``RuntimeError`` on entry
+            if this call would replace the process store with a different
+            root or environment (including the measurement policy). The
+            first attachment and reuse of the same store are allowed.
+            This applies only to this call. Context-scoped and nonpersistent
+            calls never replace the process store. Defaults to ``True``.
         replay_report: Optional bounded report for ``mode="replay"``. Records
             hits, fallback misses and explicit ``skip_ops`` exclusions, with
             selected runner/tactic and cache source. Backend-internal fallback
@@ -1054,6 +1080,8 @@ def autotune_v2(
         )
     if cache_scope not in ("process", "context"):
         raise ValueError("cache_scope must be 'process' or 'context'")
+    if not isinstance(allow_cache_replacement, bool):
+        raise TypeError("allow_cache_replacement must be a bool")
     if not isinstance(strict_replay, bool):
         raise TypeError("strict_replay must be a bool")
     if replay_report is not None and not isinstance(replay_report, ReplayCoverage):
@@ -1110,7 +1138,11 @@ def autotune_v2(
                 # The policy is part of the environment identity.
                 manifest.update(measurement_policy.manifest_fields())
             store = _resolve_managed_store(
-                tuner, cache_root, manifest, attach_ambient=cache_scope == "process"
+                tuner,
+                cache_root,
+                manifest,
+                attach_ambient=cache_scope == "process",
+                allow_cache_replacement=allow_cache_replacement,
             )
             if enable_tuning and not any(store.entries_dir.glob("*.json")):
                 from .autotuner.autotuner import _log_cold_cache_hint
