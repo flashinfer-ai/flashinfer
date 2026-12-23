@@ -3234,7 +3234,7 @@ def any_row_count(monkeypatch):
     )
 
 
-def _row_persistent_plan(rows, topk, threshold=4.0, **kwargs):
+def _row_persistent_plan(rows, topk, threshold=4.0, residual=False, **kwargs):
     """Plan ``rows`` packed query rows (one batch) for the row-persistent schedule."""
     w = BatchSparseMLADecodePagedTSWrapper()
     w.plan(
@@ -3245,7 +3245,10 @@ def _row_persistent_plan(rows, topk, threshold=4.0, **kwargs):
         max_q_len=rows,
         packed_query=True,
         q_dtype=torch.float8_e4m3fn,
-        tuning=MLAAttentionTuning(softmax_rescale_threshold_log2=threshold),
+        tuning=MLAAttentionTuning(
+            softmax_rescale_threshold_log2=threshold,
+            fp8_probability_residual=residual,
+        ),
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         **kwargs,
@@ -3253,14 +3256,18 @@ def _row_persistent_plan(rows, topk, threshold=4.0, **kwargs):
     return w
 
 
-def _check_row_persistent(q, pool, indices, lengths, out, threshold, **kwargs):
+def _check_row_persistent(
+    q, pool, indices, lengths, out, threshold, scaled_pv=False, **kwargs
+):
+    # The scaled-PV exact path's integer anchors put the row maximum P in (224, 448].
+    p_scale = 224.0 if scaled_pv else 448.0 * 2.0**-threshold
     ref, _, bound = _reference(
         q,
         pool.reshape(-1, 1, 576),
         None,
         indices,
         lengths=lengths,
-        p_scale=448.0 * 2.0**-threshold,
+        p_scale=p_scale,
         **kwargs,
     )
     assert torch.isfinite(out.float()).all()
@@ -3377,16 +3384,219 @@ def test_row_persistent_rescale_threshold(threshold, any_row_count):
 
 
 @_REQUIRES_ROW_PERSISTENT
-def test_row_persistent_short_rows(row_persistent_launches):
+@pytest.mark.parametrize("threshold", [4.0, 8.0])
+def test_row_persistent_fp8_probability_residual(
+    threshold, any_row_count, row_persistent_launches
+):
+    """Peaked rows put most E4M3 probabilities of the threshold-shifted window into
+    subnormals; the E5M2 residual restores them. Flat rows (no subnormal tile) keep the
+    E4M3-only result exactly, so the second PV group is skipped there."""
+    torch.manual_seed(3)
+    rows, topk = 40, 2048
+    q = (torch.randn(rows, 96, 576, device="cuda") * 6).to(torch.float8_e4m3fn)
+    pool = torch.randn(rows * topk, 576, device="cuda").to(torch.float8_e4m3fn)
+    indices = torch.stack(
+        [r * topk + torch.randperm(topk, device="cuda") for r in range(rows)]
+    ).to(torch.int32)
+    lengths = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    ref, _, bound = _reference(
+        q,
+        pool.reshape(-1, 1, 576),
+        None,
+        indices,
+        lengths=lengths,
+        softmax_scale=_D576_SCALE,
+        p_scale=448.0 * 2.0**-threshold,
+    )
+    err = {}
+    for residual in (False, True):
+        w = _row_persistent_plan(rows, topk, threshold, residual=residual)
+        assert w.state["row_persistent"].p_residual is residual
+        out = w.run(
+            q, pool, indices, lengths, qo_indptr=offsets, softmax_scale=_D576_SCALE
+        )
+        assert torch.isfinite(out.float()).all()
+        err[residual] = (out.double() - ref).abs()
+    assert row_persistent_launches == [rows, rows]
+    assert (err[True] <= bound).all()
+    assert err[True].max() <= 0.5 * err[False].max()
+
+    # Flat rows: no tile has subnormal E4M3 P, so the residual path is bit-identical.
+    flat = (torch.randn(rows, 96, 576, device="cuda") * 0.25).to(torch.float8_e4m3fn)
+    outs = []
+    for residual in (False, True):
+        w = _row_persistent_plan(rows, topk, threshold, residual=residual)
+        outs.append(
+            w.run(
+                flat,
+                pool,
+                indices,
+                lengths,
+                qo_indptr=offsets,
+                softmax_scale=_D576_SCALE,
+            )
+        )
+    assert torch.equal(outs[0], outs[1])
+
+
+@_REQUIRES_ROW_PERSISTENT
+def test_row_persistent_fp8_probability_residual_flushed(
+    any_row_count, row_persistent_launches
+):
+    """Score-ordered keys: each row's first key sits 12 binades above 2047 background keys
+    that carry a third of its mass. At T = 8 every background P (1.75 * 2**-12) rounds to
+    E4M3 zero, so their tiles have no subnormal byte; the residual must still cover them.
+    Output channel 1 holds only the background (V = 1 there, 0 for the first key); channel 0
+    (about 8) carries BF16 output rounding of up to 2**-5 on every path."""
+    torch.manual_seed(7)
+    rows, topk, threshold = 40, 2048, 8.0
+    q = torch.randn(rows, 96, 576, device="cuda") * 0.05
+    q[..., 0] = 1
+    q[..., 512:] = 0
+    pool = torch.randn(rows * topk, 576, device="cuda") * 0.05
+    pool[:, 0], pool[:, 1] = 0, 1
+    first = torch.arange(rows, device="cuda") * topk
+    pool[first, 0], pool[first, 1] = 12, 0
+    q, pool = q.to(torch.float8_e4m3fn), pool.to(torch.float8_e4m3fn)
+    indices = torch.arange(rows * topk, device="cuda", dtype=torch.int32).view(rows, -1)
+    lengths = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    log2_scale = 0.6931471805599453  # scores in binades
+    ref, _, bound = _reference(
+        q,
+        pool.reshape(-1, 1, 576),
+        None,
+        indices,
+        lengths=lengths,
+        softmax_scale=log2_scale,
+        p_scale=448.0 * 2.0**-threshold,
+    )
+    err = {}
+    for t, residual in ((threshold, False), (threshold, True), (0.0, False)):
+        w = _row_persistent_plan(rows, topk, t, residual=residual)
+        out = w.run(
+            q, pool, indices, lengths, qo_indptr=offsets, softmax_scale=log2_scale
+        )
+        assert torch.isfinite(out.float()).all()
+        err[t, residual] = (out.double() - ref).abs()
+    # T = 0 alone is the split-KV exact path.
+    assert row_persistent_launches == [rows, rows]
+    background = {key: e[..., 1].max().item() for key, e in err.items()}
+    assert background[threshold, False] > 0.25  # without the residual the mass is lost
+    assert background[0.0, False] < 0.01
+    assert (err[threshold, True] <= bound).all()  # loose: the E4M3 oracle bound
+    # The E5M2 residual keeps the background to a few percent (measured 0.016 vs 0.38; the
+    # exact path 0.0025: background keys only get E5M2's 2 mantissa bits).
+    assert background[threshold, True] <= 0.1 * background[threshold, False]
+
+
+@_REQUIRES_ROW_PERSISTENT
+def test_row_persistent_residual_fallback_runs_exact(row_persistent_launches):
+    """A residual plan below the row-persistent minimum runs split-KV exact (T = 0), since
+    split-KV has no residual, rather than at the plan's T without it."""
+    rows, topk = 8, 2048
+    q, kv, indices, lengths = _d576_inputs(rows, 96, topk, pool=4096, seed=4)
+    q = (q.float().view(rows, 96, 576) * 12).to(torch.float8_e4m3fn)
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    outs = {}
+    for t, residual in ((8.0, True), (0.0, False), (8.0, False)):
+        w = _row_persistent_plan(rows, topk, t, residual=residual)
+        assert w.state["row_persistent"] is None
+        outs[t, residual] = w.run(
+            q, kv, indices, lengths, qo_indptr=offsets, softmax_scale=_D576_SCALE
+        )
+    assert row_persistent_launches == []
+    assert torch.equal(outs[8.0, True], outs[0.0, False])
+    assert not torch.equal(outs[8.0, True], outs[8.0, False])
+
+
+@_REQUIRES_ROW_PERSISTENT
+def test_row_persistent_residual_lse_fallback_runs_exact(
+    any_row_count, row_persistent_launches
+):
+    """A residual plan that compiled the row-persistent schedule still runs split-KV
+    exact (T = 0) for launches it cannot serve, here one with a caller ``lse``."""
+    rows, topk = 8, 2048
+    q, kv, indices, lengths = _d576_inputs(rows, 96, topk, pool=4096, seed=4)
+    q = (q.float().view(rows, 96, 576) * 12).to(torch.float8_e4m3fn)
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    outs = {}
+    for t, residual in ((8.0, True), (0.0, False), (8.0, False)):
+        w = _row_persistent_plan(rows, topk, t, residual=residual)
+        assert (w.state["row_persistent"] is not None) is (t > 0)
+        lse = torch.empty(rows, 96, device="cuda")
+        out = w.run(
+            q,
+            kv,
+            indices,
+            lengths,
+            qo_indptr=offsets,
+            softmax_scale=_D576_SCALE,
+            lse=lse,
+        )
+        outs[t, residual] = (out, lse)
+    assert row_persistent_launches == []
+    assert torch.equal(outs[8.0, True][0], outs[0.0, False][0])
+    assert torch.equal(outs[8.0, True][1], outs[0.0, False][1])
+    assert not torch.equal(outs[8.0, True][0], outs[8.0, False][0])
+
+
+def test_residual_fallback_threshold_follows_eligibility():
+    """Residual plans build their split-KV kernel exact only when the SM107 H96
+    row-persistent schedule could serve them; every other plan keeps T (SM100 / SM103,
+    other head counts, a planned LSE). Nothing is compiled, so it also runs on the SM100 /
+    SM103 lanes that skip the row-persistent tests."""
+    sm107 = _row_persistent_target()
+
+    def split_kv_threshold(heads, residual, **kwargs):
+        w = BatchSparseMLADecodePagedTSWrapper()
+        w.plan(
+            torch.device("cuda"),
+            1,
+            heads,
+            max_topk=2048,
+            max_q_len=8,
+            packed_query=True,
+            q_dtype=torch.float8_e4m3fn,
+            tuning=MLAAttentionTuning(
+                softmax_rescale_threshold_log2=8.0,
+                fp8_probability_residual=residual,
+            ),
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            compile=False,
+            **kwargs,
+        )
+        return w.state["compile_spec"].kernel.softmax_rescale_threshold_log2
+
+    assert split_kv_threshold(96, False) == 8.0
+    assert split_kv_threshold(96, True) == (0.0 if sm107 else 8.0)
+    assert split_kv_threshold(96, True, return_lse=True) == 8.0
+    assert split_kv_threshold(32, True) == 8.0
+
+
+@_REQUIRES_ROW_PERSISTENT
+@pytest.mark.parametrize(
+    "threshold, residual", [(4.0, False), (8.0, True), (0.0, True)]
+)
+def test_row_persistent_short_rows(threshold, residual, row_persistent_launches):
     """Rows of 0-2 tiles let softmax finish a row before the epilogue reads the previous
     row's normalization; repeated launches stay exact and identical. About twelve rows
-    per CTA wrap the eight-entry row-id ring."""
+    per CTA wrap the eight-entry row-id ring. T = 0 with the residual is the scaled-PV
+    exact path; T = 8 with the residual uses peaked rows (Q x 6, about 3 binades of score
+    spread) so that short tiles carry flushed P and run the second PV group (a smoke test
+    of that group under the row-id ring: the bound tolerates a skipped residual; the
+    flushed-P test checks that it is applied)."""
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     rows, topk = 12 * sms + 5, 128
     q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.1, pool=4096)
     q = q.view(rows, 96, 576)
+    if residual and threshold > 0:
+        q = (q.float() * 6).to(torch.float8_e4m3fn)
     lengths = torch.randint(0, topk + 1, (rows,), device="cuda", dtype=torch.int32)
-    w = _row_persistent_plan(rows, topk)
+    w = _row_persistent_plan(rows, topk, threshold, residual=residual)
+    assert w.state["row_persistent"].scaled_pv is (threshold == 0.0)
     offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
     out = torch.empty(rows, 96, 512, device="cuda", dtype=torch.bfloat16)
     kwargs = dict(qo_indptr=offsets, softmax_scale=_D576_SCALE, out=out)
@@ -3403,16 +3613,68 @@ def test_row_persistent_short_rows(row_persistent_launches):
         indices[sample],
         lengths[sample],
         out[sample],
-        4.0,
+        threshold,
+        scaled_pv=residual and threshold == 0.0,
         softmax_scale=_D576_SCALE,
     )
 
 
 @_REQUIRES_ROW_PERSISTENT
-def test_row_persistent_takeover_graph(row_persistent_launches):
+@pytest.mark.parametrize("qmul", [6.0, 0.25])
+def test_row_persistent_exact_scaled_pv(qmul, any_row_count, row_persistent_launches):
+    """T = 0 with the residual: exact rescaling applied inside a block-scaled PV (no O^T
+    rescales). Its error stays within the E4M3 bound and about at or below the exact
+    path's (T = 0 alone, the other schedules; 10 % slack for the seed). Row 1 has a key
+    aligned with head 0's query whose score is about 80 (qmul 0.25) or 220 (qmul 6)
+    binades above its first tile's maximum,
+    beyond the 32-binade reference range, so that head's reference moves (an O^T rescale);
+    row 2 starts with two fully masked tiles."""
+    torch.manual_seed(5)
+    rows, topk = 40, 2048
+    q = (torch.randn(rows, 96, 576, device="cuda") * qmul).to(torch.float8_e4m3fn)
+    pool = torch.randn(rows * topk, 576, device="cuda").to(torch.float8_e4m3fn)
+    indices = torch.stack(
+        [r * topk + torch.randperm(topk, device="cuda") for r in range(rows)]
+    ).to(torch.int32)
+    spike = int(indices[1, 1000])
+    lift = 1.0 if qmul > 1 else 8.0
+    pool[spike, :512] = (torch.sign(q[1, 0, :512].float()) * lift).to(pool.dtype)
+    pool[spike, 512:] = 0
+    indices[2, :128] = -1
+    lengths = torch.full((rows,), topk, device="cuda", dtype=torch.int32)
+    offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+    ref, _, bound = _reference(
+        q,
+        pool.reshape(-1, 1, 576),
+        None,
+        indices,
+        lengths=lengths,
+        softmax_scale=_D576_SCALE,
+        p_scale=224.0,
+    )
+    w = _row_persistent_plan(rows, topk, 0.0, residual=True)
+    assert w.state["row_persistent"].scaled_pv
+    out = w.run(q, pool, indices, lengths, qo_indptr=offsets, softmax_scale=_D576_SCALE)
+    assert row_persistent_launches == [rows]
+    exact = _row_persistent_plan(rows, topk, 0.0)
+    assert exact.state["row_persistent"] is None
+    out_exact = exact.run(
+        q, pool, indices, lengths, qo_indptr=offsets, softmax_scale=_D576_SCALE
+    )
+    assert torch.isfinite(out.float()).all()
+    err = (out.double() - ref).abs()
+    assert (err <= bound).all()
+    assert err.max() <= 1.1 * (out_exact.double() - ref).abs().max()
+
+
+@_REQUIRES_ROW_PERSISTENT
+@pytest.mark.parametrize(
+    "threshold, residual", [(4.0, False), (8.0, True), (0.0, True)]
+)
+def test_row_persistent_takeover_graph(threshold, residual, row_persistent_launches):
     """About twelve rows per CTA through CLC take-over: multi-tile rows with corrections,
     tail tiles (top-k 513), holes and empty rows, eagerly and in graph replays with
-    changed routes."""
+    changed routes. T = 0 with the residual runs the anchor moves through the scaled PV."""
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     rows, topk = 12 * sms + 5, 513
     q, kv, indices, lengths = _d576_inputs(rows, 96, topk, 0.1, pool=8192, seed=3)
@@ -3431,7 +3693,7 @@ def test_row_persistent_takeover_graph(row_persistent_launches):
     lengths[1::50] = 0
     lengths[::3] = topk
     indices[::3, 64], indices[::3, 4 * 64] = 8190, 8191
-    w = _row_persistent_plan(rows, topk)
+    w = _row_persistent_plan(rows, topk, threshold, residual=residual)
     offsets = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
     out = torch.empty(rows, 96, 512, device="cuda", dtype=torch.bfloat16)
 
@@ -3456,7 +3718,8 @@ def test_row_persistent_takeover_graph(row_persistent_launches):
             indices[sample],
             lengths[sample],
             out[sample],
-            4.0,
+            threshold,
+            scaled_pv=residual and threshold == 0.0,
             softmax_scale=_D576_SCALE,
         )
 
