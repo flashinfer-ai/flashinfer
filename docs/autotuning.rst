@@ -290,7 +290,8 @@ volume, or baked into the container image):
   serving engine may choose this path itself; its documentation names it.
 * The FlashInfer cache directory, ``<base>/.cache/flashinfer`` where
   ``<base>`` is ``FLASHINFER_WORKSPACE_BASE`` or ``$HOME``. It holds JIT
-  builds, downloaded cubins, and compiled CuTe DSL kernels.
+  builds, downloaded cubins, and compiled CuTe DSL kernels, including the
+  b12x compile cache unless ``B12X_COMPILE_CACHE_DIR`` moves it.
 * Caches the serving engine and its other libraries keep (for example their
   own JIT kernel and DeepGEMM caches). See the engine's documentation.
 
