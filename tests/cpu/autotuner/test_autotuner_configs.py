@@ -1254,6 +1254,32 @@ class TestSaveKeepsAnotherWritersEntry:
             assert "ns" in tuner._dirty_namespaces
 
     @pytest.mark.cpu_only
+    def test_exited_replay_context_does_not_override_next_context(
+        self, tmp_path, monkeypatch
+    ):
+        """Records retained by an already-exited replay-only context must not
+        be treated as an active enclosing context by a later top-level load."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a = str(tmp_path / "a.json")
+        writer = self._process()
+        writer.publish_namespaced_records("ns", {"k": 0})
+        writer.save_configs(a)
+
+        tuner = self._process()
+        with autotune(False, cache=a):
+            tuner.publish_namespaced_records("ns", {"k": 1})
+
+        # Another writer updates the file after the replay context exited.
+        writer.publish_namespaced_records("ns", {"k": 2})
+        writer.save_configs(a)
+
+        with autotune(True, cache=a):
+            assert tuner.get_namespaced_records("ns") == {"k": 2}
+        assert self._namespaces(a) == {"ns": {"k": 2}}
+
+    @pytest.mark.cpu_only
     def test_nested_context_error_keeps_enclosing_namespaces(
         self, tmp_path, monkeypatch
     ):

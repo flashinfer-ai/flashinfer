@@ -1845,11 +1845,7 @@ def autotune(
     if cache is not None:
         cache_abs = os.path.abspath(cache)
         with tuner._lock:
-            if (
-                tuner._active_cache_tokens
-                or tuner._namespaced_records
-                or tuner._dirty_namespaces
-            ):
+            if tuner._active_cache_contexts:
                 suspended = tuner._suspend_namespaces()
                 if tuner._dirty:
                     for token, token_path in tuner._active_cache_tokens.items():
@@ -1955,8 +1951,12 @@ def autotune(
     # at least one autotune(True) context is active, even if an
     # autotune(False) context overlaps on another thread.
     cache_token: object | None = None
+    entered_cache_context = False
     try:
         with tuner._lock:
+            if cache is not None:
+                tuner._active_cache_contexts += 1
+                entered_cache_context = True
             if tune_mode:
                 tuner._active_tuning_contexts += 1
                 if cache is not None:
@@ -1968,10 +1968,13 @@ def autotune(
         if autotune_enabled:
             logger.info("[Autotuner]: Autotuning process starts ...")
     except BaseException:
-        if cache_token is not None:
+        if entered_cache_context or cache_token is not None:
             with tuner._lock:
-                tuner._active_cache_tokens.pop(cache_token, None)
-                tuner._dirty_cache_tokens.discard(cache_token)
+                if entered_cache_context:
+                    tuner._active_cache_contexts -= 1
+                if cache_token is not None:
+                    tuner._active_cache_tokens.pop(cache_token, None)
+                    tuner._dirty_cache_tokens.discard(cache_token)
         if suspended is not None:
             tuner._resume_namespaces(suspended)
         _tuning_scope.reset(scope_token)
@@ -1992,6 +1995,8 @@ def autotune(
         _tuning_scope.reset(scope_token)
         should_save = False
         with tuner._lock:
+            if entered_cache_context:
+                tuner._active_cache_contexts -= 1
             if tune_mode:
                 tuner._active_tuning_contexts -= 1
             tuner.is_tuning_mode = tuner._active_tuning_contexts > 0
@@ -3067,6 +3072,8 @@ class AutoTuner:
         # those that observed dirty state before another path's save cleared it.
         self._active_cache_tokens: dict[object, str] = {}
         self._dirty_cache_tokens: set[object] = set()
+        # Count of active autotune(..., cache=...) contexts, including replay-only.
+        self._active_cache_contexts = 0
 
         # Per-thread stack of (tuning_buckets, round_up,
         # cuda_graph_profile_replays) overrides set by
