@@ -284,6 +284,9 @@ def _build_fp4_routed_moe_inputs(
     output2_scale = torch.tensor(
         [global_sf_a * global_sf_w] * num_experts, device=device
     )
+    if quant_mode != "NvFP4xNvFP4":
+        # The MXFP4 GEMMs take no per-expert output scalars.
+        output1_scale = output2_scale = None
 
     # Routing: build packed (expert_id<<16 | bf16_weight) tensor expected by
     # the routed kernel. Reuse the existing python reference routing helpers.
@@ -638,7 +641,8 @@ def test_trtllm_fp4_routed_moe_all_tactics_correctness(
         "output1_scale_gate_scalar",
         "output2_scale_scalar",
     ):
-        inputs[key] = inputs[key][:local_num_experts]
+        if inputs[key] is not None:
+            inputs[key] = inputs[key][:local_num_experts]
     inputs["gemm1_lora_delta"] = (
         torch.randn(
             num_tokens,
