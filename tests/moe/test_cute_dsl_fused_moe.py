@@ -1168,6 +1168,115 @@ def test_finalize_rejects_invalid_output_before_launch(
         module.blockscaled_contiguous_grouped_gemm_finalize_fusion(**kwargs)
 
 
+def _non_contiguous_copy(tensor: torch.Tensor) -> torch.Tensor:
+    """The same values in a strided view: a per-expert vector becomes column 0
+    of an [E, 2] table, a weight a row window of a buffer with padded rows."""
+    if tensor.ndim == 1:
+        view = torch.zeros(
+            (tensor.shape[0], 2), dtype=tensor.dtype, device=tensor.device
+        )[:, 0]
+    else:
+        width = tensor.shape[-1]
+        view = torch.zeros(
+            (*tensor.shape[:-1], width + 64), dtype=tensor.dtype, device=tensor.device
+        )[..., :width]
+    view.copy_(tensor)
+    assert view.shape == tensor.shape and not view.is_contiguous()
+    return view
+
+
+@cute_dsl_available
+@sm100_required
+@_requires_dsl_arch
+@pytest.mark.parametrize(
+    ("swap_ab", "use_fused_finalize"),
+    [(False, True), (False, False), (True, True), (True, False)],
+)
+@pytest.mark.parametrize("name", ["w1_weight", "w1_alpha", "w2_weight", "w2_alpha"])
+def test_w4a4_rejects_strided_weights_and_alphas(name, swap_ab, use_fused_finalize):
+    """Both W4A4 grouped GEMMs read the expert weights and per-expert alphas
+    through their base pointers on the default and swap-AB paths, so a strided
+    view is refused instead of read as a compact tensor."""
+    from flashinfer import cute_dsl_fused_moe
+
+    num_tokens, hidden_size, intermediate_size, num_experts, top_k = 128, 256, 512, 8, 2
+    tensors = create_moe_tensors(
+        num_tokens=num_tokens,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+        num_local_experts=num_experts,
+        top_k=top_k,
+        swap_ab=swap_ab,
+    )
+    tensors[name] = _non_contiguous_copy(tensors[name])
+    operand = "alpha" if name.endswith("alpha") else "b"
+    with pytest.raises(ValueError, match=f"^{operand} must be contiguous$"):
+        cute_dsl_fused_moe(
+            tensors["x"],
+            tensors["x_sf"],
+            tensors["token_selected_experts"],
+            tensors["token_final_scales"],
+            tensors["w1_weight"],
+            tensors["w1_weight_sf"],
+            tensors["w1_alpha"],
+            tensors["fc2_input_scale"],
+            tensors["w2_weight"],
+            tensors["w2_weight_sf"],
+            tensors["w2_alpha"],
+            num_experts=num_experts,
+            top_k=top_k,
+            num_local_experts=num_experts,
+            use_fused_finalize=use_fused_finalize,
+            swap_ab=swap_ab,
+            quant_mode="w4a4",
+        )
+
+
+@cute_dsl_available
+@sm100_required
+@_requires_dsl_arch
+@pytest.mark.parametrize("swap_ab", [False, True])
+@pytest.mark.parametrize("name", ["w1_weight", "w1_alpha", "w2_weight", "w2_alpha"])
+def test_w4a16_rejects_strided_weights_and_alphas(name, swap_ab):
+    """The W4A16 grouped GEMMs read the expert weights and per-expert alphas
+    through their base pointers, so a strided view is refused instead of read
+    as a compact tensor."""
+    from flashinfer import cute_dsl_fused_moe
+
+    num_tokens, hidden_size, intermediate_size, num_experts, top_k = 128, 256, 512, 8, 2
+    tensors = create_moe_tensors(
+        num_tokens=num_tokens,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_experts=num_experts,
+        num_local_experts=num_experts,
+        top_k=top_k,
+        swap_ab=swap_ab,
+    )
+    tensors[name] = _non_contiguous_copy(tensors[name])
+    with pytest.raises(ValueError, match=f"^{name} must be contiguous$"):
+        cute_dsl_fused_moe(
+            tensors["x_bf16"],
+            None,
+            tensors["token_selected_experts"],
+            tensors["token_final_scales"],
+            tensors["w1_weight"],
+            tensors["w1_weight_sf"],
+            tensors["w1_alpha"],
+            None,
+            tensors["w2_weight"],
+            tensors["w2_weight_sf"],
+            tensors["w2_alpha"],
+            num_experts=num_experts,
+            top_k=top_k,
+            num_local_experts=num_experts,
+            use_fused_finalize=False,
+            swap_ab=swap_ab,
+            quant_mode="w4a16",
+        )
+
+
 @cute_dsl_available
 @sm100_required
 class TestKernelInputValidation:
