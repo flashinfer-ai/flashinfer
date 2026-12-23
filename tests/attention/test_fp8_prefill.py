@@ -18,7 +18,11 @@ import pytest
 import torch
 
 import flashinfer
-from flashinfer.utils import get_compute_capability, log2e
+from flashinfer.utils import (
+    get_compute_capability,
+    get_shared_bytes_per_block_optin,
+    log2e,
+)
 
 
 def head_dim_512_supported() -> bool:
@@ -490,6 +494,93 @@ def test_ragged_fp8_calibration_scales(q_dtype, kv_dtype, causal, k_scale, v_sca
     assert torch.isfinite(actual_lse).all()
     torch.testing.assert_close(actual.float(), expected, atol=3e-3, rtol=1e-2)
     torch.testing.assert_close(actual_lse, expected_lse, atol=1e-3, rtol=1e-3)
+
+
+# ---------------------------------------------------------------------------
+# Long paged FP8-KV prefill vs. the same KV values stored as 16-bit
+#
+# Converting FP8 to bf16/fp16 is exact, so the FP8-KV kernel must produce the
+# same output as the 16-bit-KV kernel fed with the dequantized cache. Long
+# queries select CTA_TILE_Q=64 for head_dim 256 and 128 for head_dim 128. The
+# launcher picks the kernel from shared-memory capacity: on ~100 KB-per-SM GPUs
+# (SM120/121, SM86/89) head_dim 256 takes the dequantize-on-load path, while
+# head_dim 128 and GPUs with more shared memory keep the repack path, so this
+# test only covers the new path on those small-smem GPUs. There the new path
+# runs the 16-bit-KV kernel's tiles, so the outputs must match bit for bit.
+# Lengths and page sizes are chosen so that tiles end mid-page and mid-tile.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "qo_lens,kv_lens,page_size",
+    [
+        ([777], [777], 1),
+        ([1333, 517], [3001, 1333], 16),
+        ([2000], [2000], 7),
+    ],
+)
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("kv_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.float16])
+def test_long_paged_prefill_fp8_kv_matches_16bit_kv(
+    qo_lens, kv_lens, page_size, head_dim, kv_dtype, q_dtype
+):
+    if (
+        q_dtype == torch.bfloat16
+        and get_compute_capability(torch.device("cuda:0"))[0] < 8
+    ):
+        pytest.skip("FA2 prefill with bf16 Q requires SM80 or newer")
+    torch.manual_seed(0)
+    num_qo_heads, num_kv_heads = 24, 4
+    device = torch.device("cuda:0")
+    num_pages = [(kv_len + page_size - 1) // page_size for kv_len in kv_lens]
+    total_pages = sum(num_pages)
+
+    q = torch.randn(sum(qo_lens), num_qo_heads, head_dim, dtype=q_dtype, device=device)
+    kv_fp8 = torch.randn(
+        total_pages,
+        2,
+        page_size,
+        num_kv_heads,
+        head_dim,
+        dtype=torch.float16,
+        device=device,
+    ).to(kv_dtype)
+    qo_indptr = torch.tensor([0, *qo_lens], device=device).cumsum(0).int()
+    kv_indptr = torch.tensor([0, *num_pages], device=device).cumsum(0).int()
+    kv_indices = torch.arange(total_pages, device=device, dtype=torch.int32)
+    kv_last_page_len = torch.tensor(
+        [(kv_len - 1) % page_size + 1 for kv_len in kv_lens],
+        device=device,
+        dtype=torch.int32,
+    )
+
+    def run(kv_cache: torch.Tensor) -> torch.Tensor:
+        workspace = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+        wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            workspace, "NHD", backend="fa2"
+        )
+        wrapper.plan(
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            kv_last_page_len,
+            num_qo_heads,
+            num_kv_heads,
+            head_dim,
+            page_size,
+            causal=True,
+            q_data_type=q_dtype,
+            kv_data_type=kv_cache.dtype,
+        )
+        return wrapper.run(q, kv_cache)
+
+    o_fp8 = run(kv_fp8)
+    o_16bit = run(kv_fp8.to(q_dtype))
+    smem = get_shared_bytes_per_block_optin(device)
+    dequant_on_load = head_dim == 256 and 96 * 1024 <= smem < 128 * 1024
+    tol = 0 if dequant_on_load else 2e-3
+    torch.testing.assert_close(o_fp8, o_16bit, atol=tol, rtol=tol)
 
 
 if __name__ == "__main__":
