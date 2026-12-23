@@ -5093,7 +5093,7 @@ class GvrTopkRegKernel:
                                 if vq > uq:
                                     tinc = cutlass.Int32(1)
                                 if vq == uq:
-                                    if j < i:
+                                    if ci[j] < ci[i]:
                                         tinc = cutlass.Int32(1)
                                 r = r + tinc
                                 j = j + cutlass.Int32(1)
@@ -7557,7 +7557,7 @@ class GvrRegClusKernel:
                     if degen == cutlass.Int32(0):
                         if mc <= cutlass.Int32(QUADC__regclus):
                             # (1) quad-96: all candidates LOCAL (96 < CMPC),
-                            # O(mc^2) slot-order tie-broken rank
+                            # O(mc^2) index-tie-broken rank
                             i = tid
                             while i < mc:
                                 uq = cutlass.Uint32(s_ck[i])
@@ -7569,7 +7569,7 @@ class GvrRegClusKernel:
                                     if vq > uq:
                                         tinc = cutlass.Int32(1)
                                     if vq == uq:
-                                        if j < i:
+                                        if s_ci[j] < s_ci[i]:
                                             tinc = cutlass.Int32(1)
                                     rnk = rnk + tinc
                                     j = j + cutlass.Int32(1)
