@@ -235,6 +235,146 @@ def test_torch_dist_backend_collectives(world_size: int) -> None:
         assert res["sub_allgather"] == tuple(peers)
 
 
+def _strict_subgroup_and_key_order_worker(
+    rank: int, store_path: str, q: Any, log_dir: str
+) -> None:
+    fd = os.open(
+        os.path.join(log_dir, f"rank{rank}.log"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    )
+    os.dup2(fd, 1)
+    os.dup2(fd, 2)
+    os.close(fd)
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=4,
+    )
+    try:
+        b = TorchDistBackend()
+        # 1) Full-WORLD split with descending keys (key=3-rank): logical order
+        #    within parity groups is (2, 0) and (3, 1), even though PyTorch's
+        #    new_group sorts ranks ascending.
+        world_sub = b.Split(rank % 2, key=3 - rank)
+        world_peers_by_key = [2, 0] if rank % 2 == 0 else [3, 1]
+        world_logical_rank = world_peers_by_key.index(rank)
+        world_bcast = world_sub.bcast(
+            f"world_root_{rank}" if world_logical_rank == 0 else None, root=0
+        )
+        world_ag = world_sub.allgather(rank)
+
+        # 2) Strict subgroups P={0,1} and Q={0,2}. Ranks {0,1} split P twice
+        #    while {2,3} stay out, skewing _world pg_names/group_count.
+        p_group = dist.new_group([0, 1])
+        q_group = dist.new_group([0, 2])
+        if rank in (0, 1):
+            p_backend = TorchDistBackend(p_group)
+            p_sub = p_backend.Split(0, key=1 - rank)
+            p_sub2 = p_sub.Split(0, key=rank)
+            assert p_sub2.allgather(rank) == (0, 1)
+
+        # 3) Now Q={0,2} splits with key order (2, 0) despite skewed history,
+        #    then nests another strict Split in reversed order (0, 2).
+        q_res: dict[str, Any] = {
+            "world_rank": world_sub.Get_rank(),
+            "world_bcast": world_bcast,
+            "world_ag": world_ag,
+        }
+        if rank in (0, 2):
+            q_backend = TorchDistBackend(q_group)
+            q_sub = q_backend.Split(0, key=2 - rank)
+            q_logical_rank = (2, 0).index(rank)
+            q_bcast = q_sub.bcast(
+                f"q_root_{rank}" if q_logical_rank == 0 else None, root=0
+            )
+            q_ag = q_sub.allgather(rank)
+            q_nested = q_sub.Split(0, key=rank)
+            q_nested_ag = q_nested.allgather(rank)
+            q_res.update(
+                {
+                    "q_rank": q_sub.Get_rank(),
+                    "q_size": q_sub.Get_size(),
+                    "q_bcast": q_bcast,
+                    "q_ag": q_ag,
+                    "q_nested_rank": q_nested.Get_rank(),
+                    "q_nested_ag": q_nested_ag,
+                }
+            )
+        q.put((rank, q_res))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(_gloo_unavailable, reason="torch.distributed gloo backend required")
+def test_torch_dist_backend_split_preserves_key_order_and_asymmetric_subgroups() -> (
+    None
+):
+    ctx = mp.get_context("spawn")
+    tmpdir = tempfile.mkdtemp(prefix="tdb_asym_")
+    store_path = os.path.join(tmpdir, "store")
+    q = ctx.Queue()
+    procs = [
+        ctx.Process(
+            target=_strict_subgroup_and_key_order_worker,
+            args=(r, store_path, q, tmpdir),
+        )
+        for r in range(4)
+    ]
+    try:
+        for p in procs:
+            p.start()
+        results: dict[int, dict[str, Any]] = {}
+        deadline = time.monotonic() + _TIMEOUT_S
+        while len(results) < 4:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                rank, res = q.get(timeout=min(remaining, 1.0))
+            except queue.Empty:
+                if all(p.exitcode is not None for p in procs):
+                    break
+                continue
+            results[rank] = res
+        for p in procs:
+            p.join(timeout=max(0.0, deadline - time.monotonic()))
+        codes = [p.exitcode for p in procs]
+        for p in procs:
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5)
+        bad = [r for r, c in enumerate(codes) if c != 0]
+        if bad or len(results) != 4:
+            report = _worker_report(procs, codes, tmpdir, results)
+            raise AssertionError(
+                f"asymmetric split failed (bad={bad}, got={sorted(results)}):\n{report}"
+            )
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    assert results[0]["world_rank"] == 1
+    assert results[2]["world_rank"] == 0
+    assert results[0]["world_bcast"] == "world_root_2"
+    assert results[2]["world_bcast"] == "world_root_2"
+    assert results[0]["world_ag"] == (2, 0)
+    assert results[2]["world_ag"] == (2, 0)
+    assert results[1]["world_ag"] == (3, 1)
+    assert results[3]["world_ag"] == (3, 1)
+
+    assert results[2]["q_rank"] == 0
+    assert results[0]["q_rank"] == 1
+    assert results[0]["q_size"] == 2
+    assert results[0]["q_bcast"] == "q_root_2"
+    assert results[2]["q_bcast"] == "q_root_2"
+    assert results[0]["q_ag"] == (2, 0)
+    assert results[2]["q_ag"] == (2, 0)
+    assert results[0]["q_nested_rank"] == 0
+    assert results[2]["q_nested_rank"] == 1
+    assert results[0]["q_nested_ag"] == (0, 2)
+    assert results[2]["q_nested_ag"] == (0, 2)
+
+
 class _FakeGroup:
     def __init__(self, ranks: tuple[int, ...]) -> None:
         self.ranks = ranks
@@ -244,14 +384,20 @@ class _FakeDist:
     """Single-process stand-in for torch.distributed, driving one logical rank."""
 
     def __init__(
-        self, rank: int, world_size: int, all_info: list[tuple[int, int, int]]
+        self,
+        rank: int,
+        world_size: int,
+        all_info: list[tuple[int, int, int]],
+        *,
+        sort_groups: bool = False,
     ) -> None:
         self._rank = rank
         self._world = world_size
         self._all_info = all_info
+        self._sort_groups = sort_groups
         self.created: list[tuple[int, ...]] = []  # sub-groups created, in order
         self.barriers: list[Any] = []  # groups barriered on, in order
-        self.local_sync_calls: list[tuple[tuple[int, ...], bool]] = []
+        self.broadcast_values: dict[tuple[int, int], Any] = {}
 
     def get_rank(self, group: Any = None) -> int:
         return self._rank if group is None else group.ranks.index(self._rank)
@@ -272,10 +418,23 @@ class _FakeDist:
         for i, r in enumerate(ranks):
             out_list[i] = self._all_info[r]
 
+    def broadcast_object_list(
+        self, object_list: list[Any], src: int = 0, group: Any = None
+    ) -> None:
+        group_key = None if group is None else tuple(group.ranks)
+        key = (group_key, src)
+        if self._rank == src:
+            self.broadcast_values[key] = object_list[0]
+        elif key in self.broadcast_values:
+            object_list[0] = self.broadcast_values[key]
+
     def new_subgroups_by_enumeration(
         self, ranks_per_subgroup_list: list[list[int]]
     ) -> tuple[Any, list[Any]]:
-        subs = [_FakeGroup(tuple(r)) for r in ranks_per_subgroup_list]
+        subs = [
+            _FakeGroup(tuple(sorted(r) if self._sort_groups else r))
+            for r in ranks_per_subgroup_list
+        ]
         self.created.extend(g.ranks for g in subs)
         cur = next((g for g in subs if self._rank in g.ranks), None)
         return cur, subs
@@ -286,16 +445,13 @@ class _FakeDist:
     def new_group(
         self, ranks: list[int], use_local_synchronization: bool = False
     ) -> Any:
-        # Record both the ranks and sync mode so strict-subgroup Split() calls
-        # are verified to stay local and avoid colliding with non-members.
-        g = _FakeGroup(tuple(ranks))
-        self.created.append(g.ranks)
-        self.local_sync_calls.append((g.ranks, use_local_synchronization))
-        return g
+        raise AssertionError("new_group must not be called by TorchDistBackend.Split")
 
 
 def _drive_split(
     colors_keys: list[tuple[int, int]],
+    *,
+    sort_groups: bool = False,
 ) -> list[tuple[_FakeDist, TorchDistBackend]]:
     """Run Split once per logical rank against a fake torch.distributed.
 
@@ -306,7 +462,7 @@ def _drive_split(
     all_info = [(c, k, r) for r, (c, k) in enumerate(colors_keys)]
     out: list[tuple[_FakeDist, TorchDistBackend]] = []
     for rank, (color, key) in enumerate(colors_keys):
-        fake = _FakeDist(rank, world_size, all_info)
+        fake = _FakeDist(rank, world_size, all_info, sort_groups=sort_groups)
         b = object.__new__(TorchDistBackend)
         b._group = None  # pyright: ignore[reportPrivateUsage]
         b._dist = fake  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
@@ -335,27 +491,102 @@ def test_torch_dist_backend_split_creates_every_subgroup_on_every_rank(
         assert fake.barriers == [None], f"rank {rank}: {fake.barriers}"
 
 
-def test_torch_dist_backend_split_on_strict_subgroup_uses_global_ranks_and_local_sync(
+def test_torch_dist_backend_split_preserves_key_order_when_new_group_sorts_ranks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # World size 8, only global ranks {4, 5, 6, 7} belong to the parent subgroup.
+    # Simulate PyTorch sorting ranks ascending inside new_subgroups_by_enumeration.
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    driven = _drive_split([(r % 2, 10 - r) for r in range(4)], sort_groups=True)
+
+    # Color 0 has key order (2, 0), color 1 has key order (3, 1),
+    # while the underlying sorted ProcessGroup has (0, 2) and (1, 3).
+    expected_key_order = {0: (2, 0), 1: (3, 1)}
+    shared_bcast: dict[tuple[Any, int], Any] = {}
+    for rank, (fake, sub) in sorted(
+        enumerate(driven), key=lambda item: item[1][1].Get_rank()
+    ):
+        fake.broadcast_values = shared_bcast
+        logical = expected_key_order[rank % 2]
+        assert sub.Get_rank() == logical.index(rank)
+        assert sub.allgather(fake._all_info[rank]) == tuple(
+            fake._all_info[r] for r in logical
+        )
+        root_global = logical[0]
+        assert (
+            sub.bcast(f"from_{rank}" if rank == root_global else None, root=0)
+            == f"from_{root_global}"
+        )
+
+
+def test_torch_dist_backend_split_on_strict_subgroup_uses_direct_gloo_and_avoids_new_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch.distributed.distributed_c10d as c10d
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    fake_store = object()
+    monkeypatch.setattr(c10d, "_get_default_store", lambda: fake_store)
+
+    class _FakeWork:
+        def wait(self) -> None:
+            return None
+
+    created_gloo: list[tuple[str, int, int]] = []
+
+    class _FakePrefixStore:
+        def __init__(self, prefix: str, store: Any) -> None:
+            assert store is fake_store
+            self.prefix = prefix
+
+    class _FakeGlooPG:
+        def __init__(
+            self, store: Any, local_rank: int, size: int, timeout: Any = None
+        ) -> None:
+            self.prefix = store.prefix
+            self.local_rank = local_rank
+            self._size = size
+            self.barrier_calls = 0
+            created_gloo.append((store.prefix, local_rank, size))
+
+        def size(self) -> int:
+            return self._size
+
+        def barrier(self) -> _FakeWork:
+            self.barrier_calls += 1
+            return _FakeWork()
+
+    monkeypatch.setattr(c10d, "PrefixStore", _FakePrefixStore)
+    monkeypatch.setattr(c10d, "ProcessGroupGloo", _FakeGlooPG)
+
+    # Parent subgroup has ranks {4, 5, 6, 7} in world 8. Ranks 6 and 4 get color 0
+    # with key(6)=0, key(4)=1 so logical rank order must be (6, 4).
     subgroup_ranks = (4, 5, 6, 7)
     parent = _FakeGroup(subgroup_ranks)
-    all_info = [(r % 2, r, r) for r in range(8)]
-    expected_by_color = {0: (4, 6), 1: (5, 7)}
+    all_info = [(r % 2, 10 - r, r) for r in range(8)]
+    shared_bcast: dict[tuple[int, int], Any] = {}
 
+    subs: dict[int, TorchDistBackend] = {}
+    barriers_by_rank: dict[int, list[Any]] = {}
     for rank in subgroup_ranks:
         fake = _FakeDist(rank, 8, all_info)
+        fake.broadcast_values = shared_bcast
         b = object.__new__(TorchDistBackend)
         b._group = parent  # pyright: ignore[reportPrivateUsage]
         b._dist = fake  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
-        sub = b.Split(rank % 2, rank)
-        expected = expected_by_color[rank % 2]
-        assert fake.created == [expected], f"rank {rank}: {fake.created}"
-        assert fake.local_sync_calls == [(expected, True)]
-        assert sub._group.ranks == expected  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
-        assert fake.barriers == [parent], f"rank {rank}: {fake.barriers}"
+        subs[rank] = b.Split(rank % 2, 10 - rank)
+        barriers_by_rank[rank] = fake.barriers
+
+    # Same color pairs share the same PrefixStore prefix (independent of pg_names),
+    # whereas distinct colors get distinct prefixes; key order sets local_rank.
+    assert subs[6].Get_rank() == 0
+    assert subs[4].Get_rank() == 1
+    assert subs[7].Get_rank() == 0
+    assert subs[5].Get_rank() == 1
+    assert subs[6]._gloo_pg.prefix == subs[4]._gloo_pg.prefix  # pyright: ignore[reportPrivateUsage]
+    assert subs[7]._gloo_pg.prefix == subs[5]._gloo_pg.prefix  # pyright: ignore[reportPrivateUsage]
+    assert subs[6]._gloo_pg.prefix != subs[7]._gloo_pg.prefix  # pyright: ignore[reportPrivateUsage]
+    assert all(subs[r]._gloo_pg.barrier_calls == 1 for r in subgroup_ranks)  # pyright: ignore[reportPrivateUsage]
+    assert all(barriers_by_rank[r] == [parent] for r in subgroup_ranks)
 
 
 def test_torch_dist_backend_split_on_full_world_group_uses_enumeration(
@@ -373,7 +604,6 @@ def test_torch_dist_backend_split_on_full_world_group_uses_enumeration(
         b._dist = fake  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
         sub = b.Split(rank % 2, rank)
         assert fake.created == expected
-        assert fake.local_sync_calls == []
         assert sub._group.ranks == expected[rank % 2]  # pyright: ignore[reportPrivateUsage, reportOptionalMemberAccess]
         assert fake.barriers == [parent]
 
