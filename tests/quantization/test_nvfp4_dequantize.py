@@ -64,6 +64,26 @@ def test_nvfp4_dequantize_fallback_finite_pairs(global_scale):
     )
 
 
+@pytest.mark.cpu_only
+def test_mxfp4_fallback_scale_blocks():
+    # Every byte occurs with each UE8M0 code. Adjacent blocks use different
+    # scales and the sliced input has a non-unit last stride.
+    packed = (torch.arange(512) // 2).byte().repeat(256, 1)[:, ::2]
+    scales = (torch.arange(256)[:, None] + torch.arange(16)).byte()
+    values = torch.tensor(
+        [0.0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6]
+    )
+    codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(1)
+    factors = (scales.int() << 23).view(torch.float32).repeat_interleave(32, dim=1)
+    expected = values[codes.long()] * factors * -2.0
+    actual = _e2m1_and_ufp8sf_scale_to_float_cpu(
+        packed, scales.flatten(), torch.tensor([-2.0]), 32, 0, False
+    )
+    torch.testing.assert_close(
+        actual.view(torch.int32), expected.view(torch.int32), rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize("layout", ["linear", "128x4", "8x4"])
 @pytest.mark.parametrize("global_scale", [1.0, -2.0])
 def test_nvfp4_dequantize_native_finite_pairs(layout, global_scale):
