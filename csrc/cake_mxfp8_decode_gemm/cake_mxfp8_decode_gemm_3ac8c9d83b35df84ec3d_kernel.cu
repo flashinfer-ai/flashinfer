@@ -294,7 +294,16 @@ kernel_cake_mxfp8_decode_gemm_3ac8c9d83b35df84ec3d(const __grid_constant__ CUten
     }
 
     __syncwarp();
+    // Paired allocation requires a live peer. Publish both allocations
+    // before any role can consume or deallocate the pair's TMEM.
     asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+    if (warp == 8) {
+        int _tmem_alloc_hold = smem + 248;
+        asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(_tmem_alloc_hold), "r"(512) : "memory");
+        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
+    }
+    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
 
     const unsigned int taddr = 0;
     const unsigned int accum = taddr;
@@ -1178,11 +1187,11 @@ kernel_cake_mxfp8_decode_gemm_3ac8c9d83b35df84ec3d(const __grid_constant__ CUten
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(tmem_dealloc_addr), "r"(cta_rank ^ 1) : "memory");
                 }
-                mbarrier_wait(tmem_dealloc_addr, 0);
+                mbarrier_wait_cluster_hint(tmem_dealloc_addr, 0, 10000000);
                 asm volatile("tcgen05.fence::after_thread_sync;");
                 asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, %1;" :: "r"(0), "r"(512));
             }
@@ -1195,9 +1204,6 @@ kernel_cake_mxfp8_decode_gemm_3ac8c9d83b35df84ec3d(const __grid_constant__ CUten
             int k_tiles = K / 128;
             int split_1 = cta_rank / 2;
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
-            int _tmem_alloc_hold = smem + 248;
-            asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(_tmem_alloc_hold), "r"(512) : "memory");
-            asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
             unsigned int _phase_full = 0;
             if ((cta_rank & 1) == 0) {
                 #pragma unroll 1

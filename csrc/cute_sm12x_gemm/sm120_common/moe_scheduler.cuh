@@ -155,6 +155,9 @@ struct MoeSchedProducer {
   __device__ __forceinline__ void publish(MoeWorkTile const& tile) {
     int sched_stage = sched_iter % Stages;
     storage.empty_mbar(sched_stage)->wait(((sched_iter / Stages) & 1) ^ 1);
+    // Consumers can release this stage as soon as the elected lane publishes.
+    // All scheduler lanes must have observed the empty phase by then.
+    __syncwarp();
     if (lane_predicate) {
       storage.work[sched_stage] = tile;
       storage.full_mbar(sched_stage)->arrive();

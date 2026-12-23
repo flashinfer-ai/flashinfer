@@ -324,6 +324,45 @@ def test_cute_dsl_mla_decode_fp16(
         torch.testing.assert_close(lse, ref_lse, atol=1e-2, rtol=1e-2)
 
 
+def test_mla_decode_peer_max_reuse(cute_dsl_impl):
+    """Adjacent tiles have different maxima but the same balanced value sum."""
+    skip_if_unsupported()
+    from flashinfer.cute_dsl.attention import cute_dsl_mla_decode
+
+    # Each 128-token tile has two equally weighted
+    # pages with opposite values. Using the next tile's maximum too early
+    # upsets the cancellation even when all page loads are correct.
+    # The modular scheduler selects the split count from the grid. Give it
+    # enough requests to keep multiple KV tiles in each work item.
+    batch = 128 if cute_dsl_impl == "modular" else 1
+    split_args = {} if cute_dsl_impl == "modular" else {"num_kv_splits": 2}
+    query = torch.zeros(batch, 1, 128, 576, dtype=torch.bfloat16, device="cuda")
+    query[..., 0] = 24
+    cache = torch.ones(8, 64, 576, dtype=query.dtype, device="cuda")
+    cache[1::2].neg_()
+    cache[..., 0] = torch.tensor([0, 0, 3, 3] * 2, device="cuda")[:, None]
+    out = cute_dsl_mla_decode(
+        query=query,
+        kv_cache=cache,
+        workspace_buffer=torch.empty(
+            256 * 1024 * 1024, dtype=torch.int8, device="cuda"
+        ),
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_tables=torch.arange(8, device="cuda", dtype=torch.int32).repeat(batch, 1),
+        seq_lens=torch.full((batch,), 512, device="cuda", dtype=torch.int32),
+        max_seq_len=512,
+        softmax_scale=1 / 24,
+        output_scale=1.0,
+        is_var_seq=False,
+        cute_dsl_impl=cute_dsl_impl,
+        **split_args,
+    )
+    scores = cache[:, 0, 0].float()
+    expected = scores.softmax(0) @ cache[:, 0, :512].float()
+    torch.testing.assert_close(out.float(), expected.expand_as(out), atol=0.02, rtol=0)
+
+
 def _run_padded_q_tile_case(
     batch_size,
     seq_len_k,
