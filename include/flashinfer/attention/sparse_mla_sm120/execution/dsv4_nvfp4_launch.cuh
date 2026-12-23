@@ -31,6 +31,16 @@ cudaError_t launch_decode(const Dsv4Nvfp4AttentionParams& params,
     if (use_grouped) {
       constexpr size_t DYN_SMEM_BYTES = StreamingNVFP4Smem::SIZE;
       auto kernel = sparse_mla_streaming_dsv4_nvfp4_kernel<NUM_HEADS, TOPK, PAGE_SIZE, DUAL_CACHE>;
+      if constexpr (NUM_HEADS == 64 && TOPK == 128 && PAGE_SIZE == execution::FixedPageSize &&
+                    DUAL_CACHE) {
+        // Overlap a second KV tile only when there is enough work per block.
+        // Keep the planner's split boundaries, including short final tiles.
+        if (extra_topk == 512 && extra_page_size == 64 && chunks_per_block >= 4 && !stage1_only &&
+            !write_direct && !mega.positions && !mega.output) {
+          kernel =
+              sparse_mla_streaming_dsv4_nvfp4_kernel<NUM_HEADS, TOPK, PAGE_SIZE, DUAL_CACHE, true>;
+        }
+      }
       auto status =
           cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, DYN_SMEM_BYTES);
       if (status != cudaSuccess) return status;
@@ -68,7 +78,36 @@ cudaError_t launch_decode(const Dsv4Nvfp4AttentionParams& params,
   constexpr int MERGE_THREADS = 64;
   constexpr int DIMS_PER_THREAD = 512 / MERGE_THREADS;
   auto kernel = sparse_mla_decode_dsv4_merge_kernel<NUM_HEADS, 512, MERGE_THREADS, DIMS_PER_THREAD>;
-  const size_t merge_smem = static_cast<size_t>(active_splits) * sizeof(float);
+  size_t merge_smem = static_cast<size_t>(active_splits) * sizeof(float);
+  if constexpr (NUM_HEADS == 64 && TOPK == 128 && DUAL_CACHE &&
+                PAGE_SIZE == execution::FixedPageSize) {
+    // The existing plan owns the reduction order and scratch stride. Specialize
+    // only its merge, keeping fused output and other layouts on the generic path.
+    if (!mega.output && !mega.positions && extra_topk == 512 && extra_page_size == 64) {
+      switch (active_splits) {
+        case 3:
+          kernel = sparse_mla_decode_dsv4_merge_kernel<NUM_HEADS, 512, MERGE_THREADS,
+                                                       DIMS_PER_THREAD, false, 3>;
+          merge_smem = 0;
+          break;
+        case 4:
+          kernel = sparse_mla_decode_dsv4_merge_kernel<NUM_HEADS, 512, MERGE_THREADS,
+                                                       DIMS_PER_THREAD, false, 4>;
+          merge_smem = 0;
+          break;
+        case 5:
+          kernel = sparse_mla_decode_dsv4_merge_kernel<NUM_HEADS, 512, MERGE_THREADS,
+                                                       DIMS_PER_THREAD, false, 5>;
+          merge_smem = 0;
+          break;
+        case 10:
+          kernel = sparse_mla_decode_dsv4_merge_kernel<NUM_HEADS, 512, MERGE_THREADS,
+                                                       DIMS_PER_THREAD, false, 10>;
+          merge_smem = 0;
+          break;
+      }
+    }
+  }
   kernel<<<dim3(num_tokens, NUM_HEADS), dim3(MERGE_THREADS), merge_smem, stream>>>(
       mid_out, mid_lse, output, out_lse, attn_sink, num_tokens, active_splits, NUM_HEADS, NUM_HEADS,
       NUM_HEADS, lse_scale, mega);

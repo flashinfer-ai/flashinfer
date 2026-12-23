@@ -29,7 +29,7 @@ __device__ void page_location(int index, bool extra, int page_size, int& page, i
   }
 }
 
-template <int PageSize, bool Dual, int Stride, int GatherThreads>
+template <int PageSize, bool Dual, int Stride, int GatherThreads, bool BulkScales = false>
 __device__ void gather_tile(const uint8_t* cache, const int32_t* indices, int chunk, int length,
                             bool extra, int page_size, size_t page_stride, int entry,
                             uint8_t* packed, bf16* rope, uint8_t* scales, uint64_t* ready,
@@ -52,6 +52,30 @@ __device__ void gather_tile(const uint8_t* cache, const int32_t* indices, int ch
   static_assert(Layout::DATA_BYTES_PER_TOKEN <= SPARSE_MLA_ZERO_ROW_BYTES);
   const int position = chunk * Candidates + entry;
   const int index = position < min((chunk + 1) * Candidates, length) ? indices[position] : -1;
+  if constexpr (BulkScales) {
+    // The scale footer and the two operand copies use the same ready phase.
+    // Masked rows read the zero row for all three transfers.
+    static_assert(Layout::SCALE_BYTES_PER_TOKEN <= SPARSE_MLA_ZERO_ROW_BYTES);
+    int page, local;
+    page_location<PageSize, Dual>(index >= 0 ? index : 0, extra, page_size, page, local);
+    const uint8_t* base = cache + size_t(page) * page_stride;
+    const uint8_t* src =
+        index < 0 ? sparse_mla_zero_row : base + Layout::data_offset(size_t(local));
+    const uint8_t* scale_src = index < 0
+                                   ? sparse_mla_zero_row
+                                   : base + Layout::scale_offset(size_t(page_size), size_t(local));
+    if (entry == 0) {
+      pipeline::BulkReady::expect(
+          ready, Candidates * (Layout::DATA_BYTES_PER_TOKEN + Layout::SCALE_BYTES_PER_TOKEN));
+    }
+    pipeline::RoleSync<Dsv4Nvfp4Sync::GATHER, GatherThreads>::wait();
+    cp_async_bulk_g2s(scales + size_t(entry) * Layout::SCALE_BYTES_PER_TOKEN, scale_src,
+                      Layout::SCALE_BYTES_PER_TOKEN, ready);
+    cp_async_bulk_g2s(packed + size_t(entry) * Stride, src, Layout::PACKED_NOPE_BYTES, ready);
+    cp_async_bulk_g2s(rope + size_t(entry) * Layout::D_ROPE, src + Layout::PACKED_NOPE_BYTES,
+                      Layout::ROPE_BYTES, ready);
+    return;
+  }
   uint4 s0 = make_uint4(0, 0, 0, 0), s1 = s0;
   if (index >= 0) {
     int page, local;
