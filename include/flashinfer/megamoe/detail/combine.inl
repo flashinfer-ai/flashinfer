@@ -11,28 +11,50 @@ auto combine_load_barriers = utils::PatternVisitor(
 
 uint32_t combine_phase = 0;
 uint32_t load_stage_idx = 0;
-for (uint32_t token_idx = sm_idx * kNumEpilogueWarps + epilogue_warp_idx; token_idx < num_tokens;
-     token_idx += kNumSMs * kNumEpilogueWarps) {
+#if defined(FI_MEGAMOE_COMBINE_CTA_PER_TOKEN)
+constexpr bool kCombineOneCtaPerToken = kCtaPerTokenCombine;
+#else
+constexpr bool kCombineOneCtaPerToken = kLocalCombineStripe8;
+#endif
+const uint32_t combine_first_token =
+    kCombineOneCtaPerToken ? sm_idx : sm_idx * kNumEpilogueWarps + epilogue_warp_idx;
+constexpr uint32_t combine_token_stride =
+    kCombineOneCtaPerToken ? kNumSMs : kNumSMs * kNumEpilogueWarps;
+for (uint32_t token_idx = combine_first_token; token_idx < num_tokens;
+     token_idx += combine_token_stride) {
   const int stored_topk_slot_idx =
       lane_idx < kNumTopk ? static_cast<int>(__ldg(input_topk_idx_buffer.get_base_ptr<int64_t>() +
                                                    token_idx * kNumTopk + lane_idx))
                           : -1;
+#if defined(FI_MEGAMOE_COMBINE_WITH_REMOTE_NODES)
+  // Slots whose experts live on other nodes were reduced there; their rows are
+  // added by `remote_add_returns` after this pass, so the return latency hides
+  // behind the node-local reduction.
+  const uint32_t total_mask = __ballot_sync(
+      0xffffffff, stored_topk_slot_idx >= 0 and
+                      (kNumRemoteNodes == 0 or
+                       node_of_expert(static_cast<uint32_t>(stored_topk_slot_idx)) == my_node));
+#else
   const uint32_t total_mask = __ballot_sync(0xffffffff, stored_topk_slot_idx >= 0);
+#endif
 
-  for (uint32_t chunk = 0; chunk < kNumChunks; ++chunk) {
+  for (uint32_t chunk = kCombineOneCtaPerToken ? epilogue_warp_idx : 0u; chunk < kNumChunks;
+       chunk += kCombineOneCtaPerToken ? kNumEpilogueWarps : 1u) {
     const uint32_t chunk_byte_offset = chunk * kNumChunkBytes;
 
     uint32_t mask = total_mask;
+    const uint8_t* stage_src_ptr[2] = {nullptr, nullptr};
     const auto move_mask_and_load = [&](const uint32_t& i) {
       if (mask) {
         const uint32_t slot_idx = __ffs(mask) - 1;
         mask ^= 1 << slot_idx;
+        const auto src_ptr =
+            math::advance_ptr<uint8_t>(combine_token_buffer.get_rank_buffer(slot_idx)
+                                           .get_data_buffer(token_idx)
+                                           .get_base_ptr(),
+                                       chunk_byte_offset);
+        stage_src_ptr[i] = src_ptr;
         if (cute::elect_one_sync()) {
-          const auto src_ptr =
-              math::advance_ptr<uint8_t>(combine_token_buffer.get_rank_buffer(slot_idx)
-                                             .get_data_buffer(token_idx)
-                                             .get_base_ptr(),
-                                         chunk_byte_offset);
           ptx::tma_load_1d(combine_load_buffer[i], src_ptr, combine_load_barriers[i],
                            kNumChunkBytes);
           ptx::mbarrier_arrive_and_set_tx(combine_load_barriers[i], kNumChunkBytes);
@@ -49,6 +71,14 @@ for (uint32_t token_idx = sm_idx * kNumEpilogueWarps + epilogue_warp_idx; token_
     while (do_reduce) {
       do_reduce = move_mask_and_load(load_stage_idx ^ 1);
       combine_load_barriers[load_stage_idx]->wait(combine_phase);
+      // `discard.global.L2 [ptr], 128` truncates `ptr` down to a 128-byte boundary;
+      // only discard when chunk size and row base (aligned in MegaMoEBuffers) are 128 B aligned.
+      if constexpr (kNumChunkBytes % 128u == 0u) {
+#pragma unroll
+        for (uint32_t off = lane_idx * 128u; off < kNumChunkBytes; off += 32u * 128u) {
+          ptx::discard_l2_128(stage_src_ptr[load_stage_idx] + off);
+        }
+      }
 #pragma unroll
       for (uint32_t j = 0; j < kNumUint4PerLane; ++j) {
         const auto uint4_values = combine_load_buffer[load_stage_idx][j * 32 + lane_idx];
