@@ -14,6 +14,7 @@ from flashinfer.gemm.kernels.cute_dsl.low_latency_blockscaled_gemm import (
 
 F4, E4, E8 = cutlass.Float4E2M1FN, cutlass.Float8E4M3FN, cutlass.Float8E8M0FNU
 ENV = "FLASHINFER_CUTEDSL_LOW_LATENCY_MAX_TACTICS"
+GLOBAL_ENV = "FLASHINFER_AUTOTUNE_MAX_CANDIDATES"
 
 
 @pytest.mark.parametrize(
@@ -64,6 +65,7 @@ def test_runner_profiles_the_budget_and_signs_it(monkeypatch):
     runner = gemm_base._cutedsl_low_latency_blockscaled_gemm_runner(100, True)
     inputs = _runner_inputs(4, 7168, 8192)
     monkeypatch.delenv(ENV, raising=False)
+    monkeypatch.delenv(GLOBAL_ENV, raising=False)
     short = runner.get_valid_tactics(inputs, None)
     assert len(short) == gemm_base._CUTEDSL_LOW_LATENCY_DEFAULT_MAX_TACTICS
     assert runner.get_tactic_cache_key(inputs) == (
@@ -76,6 +78,15 @@ def test_runner_profiles_the_budget_and_signs_it(monkeypatch):
     full = runner.get_valid_tactics(inputs, None)
     assert len(full) > len(short) and set(short) < set(full)
     assert runner.get_tactic_cache_key(inputs) == ("max_tactics", 0)
+    # The global full-search switch overrides the runner budget, so the
+    # profiled tactics and the cache key both see full search.
+    monkeypatch.delenv(ENV)
+    monkeypatch.setenv(GLOBAL_ENV, "0")
+    assert runner.get_valid_tactics(inputs, None) == full
+    assert runner.get_tactic_cache_key(inputs) == ("max_tactics", 0)
+    monkeypatch.setenv(ENV, "4")
+    assert gemm_base._cutedsl_low_latency_max_tactics() == 0
+    monkeypatch.delenv(GLOBAL_ENV)
     monkeypatch.setenv(ENV, "-1")
     with pytest.raises(ValueError, match="nonnegative"):
         runner.get_tactic_cache_key(inputs)
