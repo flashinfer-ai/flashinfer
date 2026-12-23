@@ -36,6 +36,11 @@ void single_prefill_with_kv_cache_sm90(ffi::TensorView q, ffi::TensorView k, ffi
                                        ffi::TensorView tmp, ffi::TensorView o,
                                        Optional<ffi::TensorView> maybe_lse, int64_t mask_mode_code,
                                        int64_t layout, int64_t window_left ADDITIONAL_FUNC_PARAMS) {
+  check_16b_aligned_rows(q, "q");
+  check_16b_aligned_rows(k, "k");
+  check_16b_aligned_rows(v, "v");
+  check_16b_aligned_rows(o, "o");
+
   unsigned int head_dim_qk = q.size(2);
   unsigned int head_dim_vo = v.size(2);
   unsigned int num_qo_heads = q.size(1);
