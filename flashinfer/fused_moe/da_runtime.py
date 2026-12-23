@@ -295,6 +295,11 @@ def run_dist_aware_tactic(
     finish_switch: Callable[[], _ResultT],
 ) -> _ResultT:
     """Run the shared automatic DA lifecycle around one exact ordinary ABI."""
+    if runner_kwargs.get("workspace_buffer") is not None:
+        # DA bodies allocate their own graph-stable storage. Honor caller scratch
+        # by keeping the launch on the ordinary path that binds it.
+        return run_fixed_tactic(baseline_tactic)
+
     # The adapter declares the only content-mutable inputs used by value-aware profiling and
     # later device-side distribution selection.
     routing_adapter = TrtllmDaRoutingAdapter(
