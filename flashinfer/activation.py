@@ -57,6 +57,8 @@ def get_act_and_mul_module(act_func_name: str):
     ) -> None:
         if enable_pdl is None:
             enable_pdl = device_support_pdl(input.device)
+        if _tensors_overlap(input, out):
+            input = input.clone(memory_format=torch.contiguous_format)
         fn(out, input, enable_pdl)
 
     @register_fake_op(f"flashinfer::{fname}")
@@ -69,22 +71,153 @@ def get_act_and_mul_module(act_func_name: str):
     return SimpleNamespace(**{fname: _act_and_mul})
 
 
+def _has_foldable_rows(tensor: torch.Tensor, min_row_stride: int = 0) -> bool:
+    """Return whether ``tensor`` can be addressed as ``(num_tokens, width)`` with a uniform row stride.
+
+    Mirrors ``resolve_row_stride`` in ``flashinfer/jit/activation.py``, which remains
+    the authoritative check for direct FFI callers.
+    """
+    if tensor.ndim == 0:
+        return False
+    if tensor.numel() == 0:
+        return True
+    if min_row_stride <= tensor.shape[-1] and tensor.is_contiguous():
+        return True
+    if tensor.shape[-1] > 1 and tensor.stride(-1) != 1:
+        return False
+    non_singleton = [i for i in range(tensor.ndim - 1) if tensor.shape[i] > 1]
+    if not non_singleton:
+        return True
+    inner_lead = non_singleton[-1]
+    row_stride = tensor.stride(inner_lead)
+    if row_stride < min_row_stride:
+        return False
+    expected = row_stride
+    prev_axis = inner_lead
+    for axis in reversed(non_singleton[:-1]):
+        expected *= tensor.shape[prev_axis]
+        if tensor.stride(axis) != expected:
+            return False
+        prev_axis = axis
+    return True
+
+
+def _fold_row_layout(tensor: torch.Tensor) -> tuple[int, int]:
+    """Return ``(num_tokens, row_stride)`` for a foldable non-empty tensor."""
+    num_tokens = 1
+    inner_lead = -1
+    for axis in range(tensor.ndim - 1):
+        size = tensor.shape[axis]
+        num_tokens *= size
+        if size > 1:
+            inner_lead = axis
+    if num_tokens <= 1:
+        return num_tokens, 0
+    return num_tokens, tensor.stride(inner_lead)
+
+
+def _tensors_overlap(input: torch.Tensor, out: torch.Tensor) -> bool:
+    """Return whether foldable ``input`` and ``out`` may overlap in memory.
+
+    Mirrors the byte-span overlap check in ``flashinfer/jit/activation.py`` so
+    ``_act_and_mul`` can snapshot overlapping inputs at runtime (including under
+    ``torch.compile`` without forcing a clone on disjoint ``out`` buffers).
+    """
+    if input.is_contiguous() and out.is_contiguous():
+        try:
+            in_start = input.data_ptr()
+            out_start = out.data_ptr()
+        except RuntimeError:
+            return True
+        if in_start == 0 or out_start == 0:
+            return input.numel() > 0 and out.numel() > 0
+        in_nbytes = input.numel() * input.element_size()
+        out_nbytes = out.numel() * out.element_size()
+        if in_start + in_nbytes <= out_start or out_start + out_nbytes <= in_start:
+            return False
+        return in_nbytes > 0 and out_nbytes > 0 and input.device == out.device
+
+    if input.numel() == 0 or out.numel() == 0 or input.device != out.device:
+        return False
+    if input.is_meta or out.is_meta:
+        return True
+    try:
+        in_start = input.data_ptr()
+        out_start = out.data_ptr()
+    except RuntimeError:
+        return True
+    if in_start == 0 or out_start == 0:
+        return True
+
+    in_elem_bytes = input.element_size()
+    out_elem_bytes = out.element_size()
+    in_tokens, in_row_stride = _fold_row_layout(input)
+    out_tokens, out_row_stride = _fold_row_layout(out)
+    in_width_bytes = input.shape[-1] * in_elem_bytes
+    out_width_bytes = out.shape[-1] * out_elem_bytes
+    in_end = in_start + (in_tokens - 1) * in_row_stride * in_elem_bytes + in_width_bytes
+    out_end = (
+        out_start + (out_tokens - 1) * out_row_stride * out_elem_bytes + out_width_bytes
+    )
+    if in_end <= out_start or out_end <= in_start:
+        return False
+    if (
+        in_tokens == out_tokens
+        and in_tokens > 1
+        and in_elem_bytes == out_elem_bytes
+        and in_row_stride == out_row_stride
+        and in_row_stride > 0
+    ):
+        period = in_row_stride * in_elem_bytes
+        if in_width_bytes + out_width_bytes <= period:
+            rem = (out_start - in_start) % period
+            if rem >= in_width_bytes and period - rem >= out_width_bytes:
+                return False
+    return True
+
+
 def _check_act_and_mul_input(input: torch.Tensor) -> None:
-    # The kernel picks a vector width that divides hidden_size, so any even
-    # last dimension (2 * hidden_size) is supported; it no longer has to be a
-    # multiple of 16 bytes.
-    if input.shape[-1] % 2 != 0:
+    # The kernel picks a vector width from d, pointer alignment, and row strides,
+    # so any rank >= 1 tensor with an even last dimension (2 * hidden_size) is valid.
+    if input.ndim == 0 or input.shape[-1] % 2 != 0:
         raise ValueError("The last dimension must be even (2 * hidden_size).")
 
 
+def _prepare_act_and_mul_input(input: torch.Tensor) -> torch.Tensor:
+    # Foldable unit-inner-stride views (1D/2D/foldable-ND row/column slices,
+    # broadcast views, and unaligned offset views) run zero-copy in the kernel.
+    # Materialize a contiguous copy only for inner-strided or non-foldable views;
+    # overlapping `input`/`out` snapshots happen inside `_act_and_mul` at runtime.
+    if (
+        not input.is_contiguous()
+        and input.numel() > 0
+        and not _has_foldable_rows(input, min_row_stride=0)
+    ):
+        return input.contiguous()
+    return input
+
+
 def _check_shape(input: torch.Tensor, output: torch.Tensor) -> None:
-    assert input.ndim == output.ndim, f"{input.ndim} != {output.ndim}"
-    assert input.shape[:-1] == output.shape[:-1], (
-        f"{input.shape[:-1]} != {output.shape[:-1]}"
-    )
-    assert input.shape[-1] == 2 * output.shape[-1], (
-        f"{input.shape[-1]} != {2 * output.shape[-1]}"
-    )
+    if input.ndim != output.ndim:
+        raise ValueError(
+            f"input and out must have matching rank, got {input.ndim} != {output.ndim}."
+        )
+    if input.shape[:-1] != output.shape[:-1]:
+        raise ValueError(
+            f"input and out leading shapes must match, got {input.shape[:-1]} != {output.shape[:-1]}."
+        )
+    if input.shape[-1] != 2 * output.shape[-1]:
+        raise ValueError(
+            f"input last dimension must equal 2 * out last dimension, got {input.shape[-1]} != {2 * output.shape[-1]}."
+        )
+    if (
+        not output.is_contiguous()
+        and output.numel() > 0
+        and not _has_foldable_rows(output, min_row_stride=output.shape[-1])
+    ):
+        raise ValueError(
+            "out must have unit innermost stride and foldable non-overlapping leading dimensions."
+        )
 
 
 @flashinfer_api(trace=silu_and_mul_trace)
@@ -111,13 +244,24 @@ def silu_and_mul(
     -------
     output: torch.Tensor
         Output tensor, shape (..., hidden_size).
+
+    Notes
+    -----
+    Foldable unit-inner-stride views run zero-copy; inner-strided or non-foldable
+    inputs fall back to a contiguous copy, and overlapping ``input``/``out`` views
+    snapshot ``input``. Vector load/store width is chosen from the joint alignment
+    of ``hidden_size``, effective base pointers, and active row strides, so
+    unaligned offsets or odd row strides degrade down to scalar (``vec_size = 1``)
+    accesses across the tensor; pass 16-byte-aligned views and row strides for
+    peak memory bandwidth.
     """
     if enable_pdl is None:
         enable_pdl = device_support_pdl(input.device)
     _check_act_and_mul_input(input)
     if out is not None:
         _check_shape(input, out)
-    else:
+    input = _prepare_act_and_mul_input(input)
+    if out is None:
         out = torch.empty(
             input.shape[:-1] + (input.shape[-1] // 2,),
             device=input.device,
@@ -155,13 +299,24 @@ def gelu_tanh_and_mul(
     -------
     output: torch.Tensor
         Output tensor, shape (..., hidden_size).
+
+    Notes
+    -----
+    Foldable unit-inner-stride views run zero-copy; inner-strided or non-foldable
+    inputs fall back to a contiguous copy, and overlapping ``input``/``out`` views
+    snapshot ``input``. Vector load/store width is chosen from the joint alignment
+    of ``hidden_size``, effective base pointers, and active row strides, so
+    unaligned offsets or odd row strides degrade down to scalar (``vec_size = 1``)
+    accesses across the tensor; pass 16-byte-aligned views and row strides for
+    peak memory bandwidth.
     """
     if enable_pdl is None:
         enable_pdl = device_support_pdl(input.device)
     _check_act_and_mul_input(input)
     if out is not None:
         _check_shape(input, out)
-    else:
+    input = _prepare_act_and_mul_input(input)
+    if out is None:
         out = torch.empty(
             input.shape[:-1] + (input.shape[-1] // 2,),
             device=input.device,
@@ -195,13 +350,24 @@ def gelu_and_mul(
     -------
     output: torch.Tensor
         Output tensor, shape (..., hidden_size).
+
+    Notes
+    -----
+    Foldable unit-inner-stride views run zero-copy; inner-strided or non-foldable
+    inputs fall back to a contiguous copy, and overlapping ``input``/``out`` views
+    snapshot ``input``. Vector load/store width is chosen from the joint alignment
+    of ``hidden_size``, effective base pointers, and active row strides, so
+    unaligned offsets or odd row strides degrade down to scalar (``vec_size = 1``)
+    accesses across the tensor; pass 16-byte-aligned views and row strides for
+    peak memory bandwidth.
     """
     if enable_pdl is None:
         enable_pdl = device_support_pdl(input.device)
     _check_act_and_mul_input(input)
     if out is not None:
         _check_shape(input, out)
-    else:
+    input = _prepare_act_and_mul_input(input)
+    if out is None:
         out = torch.empty(
             input.shape[:-1] + (input.shape[-1] // 2,),
             device=input.device,

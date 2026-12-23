@@ -26,6 +26,8 @@ activation_templ = r"""
 #include <flashinfer/activation.cuh>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <type_traits>
 #include "tvm_ffi_utils.h"
 
@@ -36,21 +38,158 @@ using namespace flashinfer;
 {{ act_func_def }}
 
 void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
-  int d = input.size(input.ndim() -1) / 2;
-  int64_t num_tokens = input.numel() / input.size(input.ndim() -1);
-  dim3 grid(num_tokens);
+  CHECK_CUDA(input);
+  CHECK_CUDA(out);
+  CHECK_DEVICE(out, input);
+  CHECK_SAME_DTYPE(out, input);
+  TVM_FFI_CHECK(input.ndim() >= 1 && out.ndim() == input.ndim(), ValueError)
+      << "input and out must have matching rank >= 1";
+  const int last_dim = input.ndim() - 1;
+  const int64_t last_dim_size = input.size(last_dim);
+  TVM_FFI_CHECK(last_dim_size >= 0 && last_dim_size % 2 == 0, ValueError)
+      << "The last dimension of input must be even (2 * hidden_size).";
+  TVM_FFI_CHECK(last_dim_size / 2 <= std::numeric_limits<int>::max(), ValueError)
+      << "hidden_size exceeds int32 limit";
+  const int d = static_cast<int>(last_dim_size / 2);
+  TVM_FFI_CHECK(out.size(last_dim) == d, ValueError)
+      << "out last dimension must equal input.size(-1) / 2";
 
-  cudaSetDevice(out.device().device_id);
-  int num_sms_attr = 0;
-  cudaError_t sm_count_err = cudaDeviceGetAttribute(&num_sms_attr, cudaDevAttrMultiProcessorCount,
-                                                    out.device().device_id);
-  TVM_FFI_ICHECK(sm_count_err == cudaSuccess)
-      << "Failed to query SM count: " << cudaGetErrorString(sm_count_err);
-  const uint32_t num_sms = num_sms_attr;
-  const cudaStream_t stream = get_stream(out.device());
+  bool has_zero_dim = (d == 0);
+  for (int i = 0; i < last_dim; ++i) {
+    TVM_FFI_CHECK(out.size(i) == input.size(i), ValueError)
+        << "out.size(" << i << ") and input.size(" << i << ") mismatch";
+    if (input.size(i) == 0) {
+      has_zero_dim = true;
+    }
+  }
+  int64_t num_tokens = 0;
+  if (!has_zero_dim) {
+    num_tokens = 1;
+    for (int i = 0; i < last_dim; ++i) {
+      TVM_FFI_CHECK(num_tokens <= std::numeric_limits<int32_t>::max() / input.size(i), ValueError)
+          << "num_tokens exceeds CUDA gridDim.x limit";
+      num_tokens *= input.size(i);
+    }
+  }
+
+  auto resolve_row_stride = [](const TensorView& t, int last_axis, int64_t rows,
+                               int64_t min_stride, const char* name) -> int64_t {
+    if (rows <= 1) {
+      return 0;
+    }
+    int inner_lead = -1;
+    for (int axis = last_axis - 1; axis >= 0; --axis) {
+      if (t.size(axis) > 1) {
+        inner_lead = axis;
+        break;
+      }
+    }
+    TVM_FFI_CHECK(inner_lead >= 0, ValueError) << name << " invalid leading dimensions";
+    const int64_t row_stride = t.stride(inner_lead);
+    TVM_FFI_CHECK(row_stride >= min_stride, ValueError)
+        << name << " row stride must be >= " << min_stride << ", got " << row_stride;
+    int64_t expected = row_stride;
+    int prev_axis = inner_lead;
+    for (int axis = inner_lead - 1; axis >= 0; --axis) {
+      if (t.size(axis) <= 1) {
+        continue;
+      }
+      if (expected > 0) {
+        TVM_FFI_CHECK(expected <= std::numeric_limits<int64_t>::max() / t.size(prev_axis),
+                      ValueError)
+            << name << " stride product overflows int64";
+      }
+      expected *= t.size(prev_axis);
+      TVM_FFI_CHECK(t.stride(axis) == expected, ValueError)
+          << name << " leading dims are not foldable into a uniform row stride: stride(" << axis
+          << ")=" << t.stride(axis) << ", expected " << expected;
+      prev_axis = axis;
+    }
+    return row_stride;
+  };
+
+  int64_t in_row_stride = 0;
+  int64_t out_row_stride = 0;
+  if (!has_zero_dim) {
+    TVM_FFI_CHECK(input.stride(last_dim) == 1, ValueError)
+        << "input must be contiguous along the last dimension";
+    TVM_FFI_CHECK(d == 1 || out.stride(last_dim) == 1, ValueError)
+        << "out must be contiguous along the last dimension";
+    in_row_stride = resolve_row_stride(input, last_dim, num_tokens, 0, "input");
+    out_row_stride = resolve_row_stride(out, last_dim, num_tokens, d, "out");
+  }
+
+  ffi::CUDADeviceGuard device_guard(out.device().device_id);
   DISPATCH_DLPACK_DTYPE_TO_CTYPE_FP16(input.dtype(), c_type, [&] {
+    if (has_zero_dim) {
+      return true;
+    }
+
+    const uintptr_t in_addr = reinterpret_cast<uintptr_t>(
+        static_cast<const char*>(input.data_ptr()) + input.byte_offset());
+    const uintptr_t out_addr = reinterpret_cast<uintptr_t>(
+        static_cast<char*>(out.data_ptr()) + out.byte_offset());
+    TVM_FFI_CHECK(in_addr % sizeof(c_type) == 0 && out_addr % sizeof(c_type) == 0, ValueError)
+        << "input and out pointers must be aligned to element size";
+    const c_type* in_ptr = reinterpret_cast<const c_type*>(in_addr);
+    c_type* out_ptr = reinterpret_cast<c_type*>(out_addr);
+
+    // Reject overlapping input/output byte spans to honor __restrict__ and prevent inter-CTA races.
+    const uint64_t max_span_elems = std::numeric_limits<uint64_t>::max() / sizeof(c_type);
+    const uint64_t in_width = static_cast<uint64_t>(2) * static_cast<uint64_t>(d);
+    const uint64_t out_width = static_cast<uint64_t>(d);
+    uint64_t in_span_elems = in_width;
+    uint64_t out_span_elems = out_width;
+    if (num_tokens > 1) {
+      const uint64_t row_steps = static_cast<uint64_t>(num_tokens - 1);
+      TVM_FFI_CHECK(static_cast<uint64_t>(in_row_stride) <= (max_span_elems - in_width) / row_steps,
+                    ValueError)
+          << "input byte span overflows address space";
+      TVM_FFI_CHECK(
+          static_cast<uint64_t>(out_row_stride) <= (max_span_elems - out_width) / row_steps,
+          ValueError)
+          << "out byte span overflows address space";
+      in_span_elems += row_steps * static_cast<uint64_t>(in_row_stride);
+      out_span_elems += row_steps * static_cast<uint64_t>(out_row_stride);
+    }
+    const uint64_t in_span_bytes = in_span_elems * sizeof(c_type);
+    const uint64_t out_span_bytes = out_span_elems * sizeof(c_type);
+    TVM_FFI_CHECK(in_addr <= std::numeric_limits<uintptr_t>::max() - in_span_bytes &&
+                      out_addr <= std::numeric_limits<uintptr_t>::max() - out_span_bytes,
+                  ValueError)
+        << "input or out byte range overflows address space";
+    const uintptr_t in_end = in_addr + static_cast<uintptr_t>(in_span_bytes);
+    const uintptr_t out_end = out_addr + static_cast<uintptr_t>(out_span_bytes);
+    bool disjoint = (in_end <= out_addr || out_end <= in_addr);
+    if (!disjoint && num_tokens > 1 && in_row_stride == out_row_stride && in_row_stride > 0) {
+      const uint64_t period = static_cast<uint64_t>(in_row_stride) * sizeof(c_type);
+      const uint64_t in_width_bytes = in_width * sizeof(c_type);
+      const uint64_t out_width_bytes = out_width * sizeof(c_type);
+      if (in_width_bytes + out_width_bytes <= period) {
+        uint64_t rem = 0;
+        if (out_addr >= in_addr) {
+          rem = static_cast<uint64_t>(out_addr - in_addr) % period;
+        } else {
+          const uint64_t back = static_cast<uint64_t>(in_addr - out_addr) % period;
+          rem = (back == 0) ? 0 : (period - back);
+        }
+        if (rem >= in_width_bytes && period - rem >= out_width_bytes) {
+          disjoint = true;
+        }
+      }
+    }
+    TVM_FFI_CHECK(disjoint, ValueError) << "input and out must not overlap in memory";
+
+    int num_sms_attr = 0;
+    cudaError_t sm_count_err = cudaDeviceGetAttribute(&num_sms_attr, cudaDevAttrMultiProcessorCount,
+                                                      out.device().device_id);
+    TVM_FFI_ICHECK(sm_count_err == cudaSuccess)
+        << "Failed to query SM count: " << cudaGetErrorString(sm_count_err);
+    const uint32_t num_sms = num_sms_attr;
+    const cudaStream_t stream = get_stream(out.device());
+
     cudaLaunchConfig_t config;
-    config.gridDim = num_tokens;
+    config.gridDim = static_cast<uint32_t>(num_tokens);
     config.dynamicSmemBytes = 0;
     config.stream = stream;
     cudaLaunchAttribute attrs[1];
@@ -71,9 +210,9 @@ void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
       // changing kernel semantics (measured ~15-20% lower latency and ~10pp
       // higher DRAM throughput at d=8192 on B200; the exact gain depends on the
       // compiler's register allocation for this kernel).
-      config.blockDim = std::min(d / vec_size, 256U);
+      config.blockDim = std::min(static_cast<uint32_t>(d) / vec_size, 256U);
       const uint32_t block_size = config.blockDim.x;
-      const uint32_t num_vecs = d / vec_size;
+      const uint32_t num_vecs = static_cast<uint32_t>(d) / vec_size;
       // With fewer rows than 2 blocks per SM, one block per row leaves most SMs idle. Split
       // each row across enough blocks for about 2 per SM, or more (up to 4 per SM) until each
       // thread has at most 2 vectors, which it then loads together. Never split finer than
@@ -92,30 +231,47 @@ void {{ func_name }}(TensorView out, TensorView input, bool enable_pdl) {
       if (split == 1 && !unroll) {
         auto kernel =
             flashinfer::activation::act_and_mul_kernel<c_type, {{ act_func_name }}, vec_size>;
-        cudaLaunchKernelEx(&config, kernel, static_cast<c_type*>(out.data_ptr()),
-                           static_cast<c_type*>(input.data_ptr()), d);
+        cudaLaunchKernelEx(&config, kernel, out_ptr, in_ptr, d, in_row_stride, out_row_stride);
         return;
       }
       config.gridDim = static_cast<uint32_t>(num_tokens * split);
-      auto kernel = unroll ? flashinfer::activation::act_and_mul_split_kernel<
-                                 c_type, {{ act_func_name }}, vec_size, 2>
-                           : flashinfer::activation::act_and_mul_split_kernel<
-                                 c_type, {{ act_func_name }}, vec_size, 1>;
-      cudaLaunchKernelEx(&config, kernel, static_cast<c_type*>(out.data_ptr()),
-                         static_cast<c_type*>(input.data_ptr()), d, split);
+      if (unroll) {
+        const bool is_contiguous =
+            (num_tokens <= 1) ||
+            (in_row_stride == static_cast<int64_t>(2) * d && out_row_stride == d);
+        auto kernel = is_contiguous
+                          ? flashinfer::activation::act_and_mul_split_kernel<
+                                c_type, {{ act_func_name }}, vec_size, 2, true>
+                          : flashinfer::activation::act_and_mul_split_kernel<
+                                c_type, {{ act_func_name }}, vec_size, 2, false>;
+        cudaLaunchKernelEx(&config, kernel, out_ptr, in_ptr, d, in_row_stride, out_row_stride,
+                           split);
+      } else {
+        auto kernel = flashinfer::activation::act_and_mul_split_kernel<
+            c_type, {{ act_func_name }}, vec_size, 1, false>;
+        cudaLaunchKernelEx(&config, kernel, out_ptr, in_ptr, d, in_row_stride, out_row_stride,
+                           split);
+      }
     };
 
-    // Use the widest vector that divides d. The y half of a row starts d
-    // elements in and the output row token_idx * d elements in, so a vector
-    // width that does not divide d puts those accesses off their natural
-    // alignment (d = 3420 in fp16: byte offset 6840, only 8-byte aligned)
-    // and the 16-byte loads fault. Power-of-two dims keep the full width.
+    // Pick the widest power-of-two vector width dividing d, the base pointers
+    // (in elements), and active row strides so unaligned offset views and
+    // strided layouts never issue misaligned vector loads or stores.
+    // Note: without prologue/epilogue peeling, odd element offsets or odd row
+    // strides drop the entire launch to vec_size = 1 (scalar loads/stores).
     constexpr uint32_t max_vec_size = 16 / sizeof(c_type);
-    if (d % max_vec_size == 0) {
+    uint64_t align_mask = static_cast<uint64_t>(d) |
+                          static_cast<uint64_t>(in_addr / sizeof(c_type)) |
+                          static_cast<uint64_t>(out_addr / sizeof(c_type));
+    if (num_tokens > 1) {
+      align_mask |= static_cast<uint64_t>(in_row_stride) |
+                    static_cast<uint64_t>(out_row_stride);
+    }
+    if (align_mask % max_vec_size == 0) {
       launch(std::integral_constant<uint32_t, max_vec_size>{});
-    } else if (d % 4 == 0) {
+    } else if (align_mask % 4 == 0) {
       launch(std::integral_constant<uint32_t, 4>{});
-    } else if (d % 2 == 0) {
+    } else if (align_mask % 2 == 0) {
       launch(std::integral_constant<uint32_t, 2>{});
     } else {
       launch(std::integral_constant<uint32_t, 1>{});
