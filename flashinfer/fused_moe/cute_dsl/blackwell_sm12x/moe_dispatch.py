@@ -4433,6 +4433,18 @@ def launch_sm120_moe(
             f"quant_mode='w4a16', got quant_mode={quant_mode!r}."
         )
 
+    for name, tensor in (
+        ("a", a),
+        ("topk_ids", topk_ids),
+        ("topk_weights", topk_weights),
+        ("scatter_output", scatter_output),
+    ):
+        if not tensor.is_contiguous():
+            raise ValueError(
+                f"{name} must be contiguous; got shape={tuple(tensor.shape)}, "
+                f"stride={tuple(tensor.stride())}."
+            )
+
     num_tokens = topk_ids.size(0)
     k = a.size(1)  # hidden_size
     is_gated = is_gated_activation(activation)
