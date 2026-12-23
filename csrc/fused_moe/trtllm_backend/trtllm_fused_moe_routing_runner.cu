@@ -24,6 +24,7 @@
 #include "flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export/trtllm/gen/DtypeDecl.h"
 #include "flashinfer/trtllm/common/config.h"
 #include "flashinfer/trtllm/fused_moe/RoutingKernel.h"
+#include "flashinfer/trtllm/fused_moe/RoutingMiniMax2SingleCta.h"
 #include "flashinfer/trtllm/fused_moe/runner.h"
 
 TRTLLM_NAMESPACE_BEGIN
@@ -159,6 +160,11 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
     routingData.mNumLocalExperts = localNumExperts;
     routingData.mPtrRoutingReplayOut = routing_replay_out;
 
+    // Use one CTA for the supported small MiniMax2 batches on SM100 / SM103.
+    if (moe::dev::routing::routingMiniMax2SingleCta::run(routingData, numFusedSharedExpert, nGroup,
+                                                         stream)) {
+      return;
+    }
     moe::dev::routing::routingCustom::run(routingData, stream);
   } else if (routingMethodType == RoutingMethodType::LogitBiasSigmoidRenorm ||
              routingMethodType == RoutingMethodType::LogitBiasSigmoid) {
