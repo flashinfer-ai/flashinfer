@@ -106,6 +106,7 @@ _qsa_sparse_paged_attention_nvfp4_trace = TraceTemplate(
         "v_sf": Tensor(
             ["num_blocks", "page_size", "num_kv_heads", "num_scales"], optional=True
         ),
+        "sm_scale": Scalar("float32", optional=True),
         "backend": Scalar("string", optional=True),
     },
     outputs={
@@ -114,7 +115,7 @@ _qsa_sparse_paged_attention_nvfp4_trace = TraceTemplate(
 )
 
 # One definition per cache format: the formats run different kernels and the FP8
-# and BF16 axes are otherwise identical.
+# and BF16 axes are otherwise identical, up to the optional inputs set below.
 _qsa_sparse_paged_attention_fp8_trace = deepcopy(
     _qsa_sparse_paged_attention_nvfp4_trace
 )
@@ -123,26 +124,67 @@ _qsa_sparse_paged_attention_fp8_trace.description = (
     "Gated sparse paged GQA attention over an FP8 (e4m3) KV cache with logical token "
     "selections (vLLM Qwen QSA contract)."
 )
+_qsa_sparse_paged_attention_fp8_trace.axes.pop("num_scales", None)
+_qsa_sparse_paged_attention_fp8_trace.inputs.pop("k_sf", None)
+_qsa_sparse_paged_attention_fp8_trace.inputs.pop("v_sf", None)
+
+_qsa_sparse_paged_attention_fp8_row_scaled_trace = deepcopy(
+    _qsa_sparse_paged_attention_fp8_trace
+)
+_qsa_sparse_paged_attention_fp8_row_scaled_trace.name_prefix = (
+    "qsa_sparse_paged_attention_fp8_row_scaled"
+)
+_qsa_sparse_paged_attention_fp8_row_scaled_trace.description = (
+    "Ungated sparse paged GQA attention over an FP8 (e4m3) KV cache with per-row FP32 "
+    "scales kv_row_scales (the fp8_ds_mla row) and logical token selections."
+)
+_qsa_sparse_paged_attention_fp8_row_scaled_trace.axes["num_row_scales"] = Const(
+    abbrev="",
+    extract=lambda kw: (
+        kw["kv_row_scales"].shape[-1] if kw.get("kv_row_scales") is not None else None
+    ),
+)
+_qsa_sparse_paged_attention_fp8_row_scaled_trace.inputs.pop("output_gate", None)
+_qsa_sparse_paged_attention_fp8_row_scaled_trace.inputs["kv_row_scales"] = Tensor(
+    ["num_blocks", "page_size", "num_kv_heads", "num_row_scales"], dtype="float32"
+)
+
 _qsa_sparse_paged_attention_bf16_trace = deepcopy(
     _qsa_sparse_paged_attention_nvfp4_trace
 )
 _qsa_sparse_paged_attention_bf16_trace.name_prefix = "qsa_sparse_paged_attention_bf16"
 _qsa_sparse_paged_attention_bf16_trace.description = (
-    "Gated sparse paged GQA attention over a BF16 KV cache with logical token "
-    "selections (vLLM Qwen QSA contract)."
+    "Sparse paged GQA attention over a BF16 KV cache with logical token "
+    "selections (vLLM Qwen QSA contract); the output gate is optional."
+)
+_qsa_sparse_paged_attention_bf16_trace.axes.pop("num_scales", None)
+_qsa_sparse_paged_attention_bf16_trace.inputs.pop("k_sf", None)
+_qsa_sparse_paged_attention_bf16_trace.inputs.pop("v_sf", None)
+# A BF16 cache may omit the output gate (an FP8 cache with kv_row_scales uses its own template).
+_qsa_sparse_paged_attention_bf16_trace.inputs["output_gate"] = Tensor(
+    ["num_rows", "num_qo_heads", "head_dim"], dtype="bfloat16", optional=True
 )
 _QSA_SPARSE_PAGED_ATTENTION_TRACES = {
     torch.uint8: _qsa_sparse_paged_attention_nvfp4_trace,
     torch.float8_e4m3fn: _qsa_sparse_paged_attention_fp8_trace,
     torch.bfloat16: _qsa_sparse_paged_attention_bf16_trace,
 }
+_QSA_SPARSE_PAGED_ATTENTION_ALL_TEMPLATES = (
+    _qsa_sparse_paged_attention_nvfp4_trace,
+    _qsa_sparse_paged_attention_fp8_trace,
+    _qsa_sparse_paged_attention_fp8_row_scaled_trace,
+    _qsa_sparse_paged_attention_bf16_trace,
+)
 
 
 def qsa_sparse_paged_attention_trace(**kwargs):
     k_cache = kwargs.get("k_cache")
-    return _QSA_SPARSE_PAGED_ATTENTION_TRACES.get(getattr(k_cache, "dtype", None))
+    dtype = getattr(k_cache, "dtype", None)
+    if dtype == torch.float8_e4m3fn and kwargs.get("kv_row_scales") is not None:
+        return _qsa_sparse_paged_attention_fp8_row_scaled_trace
+    return _QSA_SPARSE_PAGED_ATTENTION_TRACES.get(dtype)
 
 
-cast(Any, qsa_sparse_paged_attention_trace).templates = tuple(
-    _QSA_SPARSE_PAGED_ATTENTION_TRACES.values()
-)
+cast(
+    Any, qsa_sparse_paged_attention_trace
+).templates = _QSA_SPARSE_PAGED_ATTENTION_ALL_TEMPLATES
