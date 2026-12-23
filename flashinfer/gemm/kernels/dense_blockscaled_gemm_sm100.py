@@ -39,12 +39,26 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 from cutlass.utils.static_persistent_tile_scheduler import WorkTileInfo
 import cutlass.utils.blackwell_helpers as sm100_utils
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass._mlir.dialects import llvm, nvvm
+from cutlass.cutlass_dsl import Int32, dsl_user_op
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from .dense_blockscaled_gemm_sm100_common import _Sm100BlockScaledGemmCommon
+
+
+@dsl_user_op
+def _barrier_unaligned(*, barrier_id, number_of_threads, loc=None, ip=None):
+    """``barrier.cta.sync`` without ``.aligned``, for a barrier that warps reach at
+    different instructions. ``cute.arch.barrier`` always emits the aligned form.
+    """
+    nvvm.barrier_cta_sync(
+        Int32(barrier_id).ir_value(loc=loc, ip=ip),
+        thread_count=Int32(number_of_threads).ir_value(loc=loc, ip=ip),
+        aligned=False,
+        loc=loc,
+        ip=ip,
+    )
 
 
 def _per_token_fragment_plan(shape, stride, token_axis):
@@ -1256,7 +1270,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel(_Sm100BlockScaledGemmCommon):
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
             tmem_ptr_read_threads = 32 * len((self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
+            _barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )
@@ -1547,7 +1561,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel(_Sm100BlockScaledGemmCommon):
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
             tmem_ptr_read_threads = 32 * len((self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
+            _barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )
