@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import importlib.util
 from typing import Callable, Optional
 
 import pytest
@@ -202,7 +203,11 @@ def _sm12x_block_scale_unsupported() -> bool:
 def _cudnn_backend_is_supported(key: str) -> bool:
     if not (_cudnn_moe_available() and _device_arch() in _FAMILIES[key].archs):
         return False
-    return key not in _BLOCK_SCALE_KEYS or not _sm12x_block_scale_unsupported()
+    # The block-scale runners re-lay out the token scales with a Triton kernel.
+    return key not in _BLOCK_SCALE_KEYS or (
+        not _sm12x_block_scale_unsupported()
+        and importlib.util.find_spec("triton") is not None
+    )
 
 
 cudnn_bf16_required = pytest.mark.skipif(
