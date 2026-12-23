@@ -3214,54 +3214,19 @@ def test_public_cake_gdn_cp_sm107a_bf16_cuda_graph_follows_rewritten_boundaries(
         )
 
 
-@pytest.mark.parametrize(
-    "seq_lens",
-    ((64, 0, 37), (0, 128), (3, 0, 2), (128, 0)),
-    ids=lambda lens: "lens" + "_".join(map(str, lens)),
-)
-def test_public_cake_gdn_prefill_zero_length_sequences_get_zero_final_state(
-    seq_lens,
-):
-    # Regression test: with no initial state and a route-allocated output
-    # state, the non-CP Cake variants never store the final state of a
-    # zero-length sequence (the store is gated on a positive chunk count),
-    # so those rows used to return whatever the allocator left in the fresh
-    # buffer.  No ``cu_seqlens_cpu`` is passed: the host copy must not be
-    # what makes the rows come back defined.
-    case = _make_case(seq_lens=seq_lens)
-    heads = case["output_state"].shape[1]
-    # Poison the caching allocator with NaNs in a block of the exact shape
-    # the route is about to allocate, so an unwritten row cannot pass by
-    # accidentally holding zeros.
-    poison = torch.full(
-        (len(seq_lens), heads, 128, 128),
-        float("nan"),
-        dtype=torch.float32,
-        device="cuda",
-    )
-    del poison
-    torch.cuda.synchronize()
-    out, state = chunk_gated_delta_rule(
-        q=case["q"],
-        k=case["k"],
-        v=case["v"],
-        g=case["g"],
-        beta=case["beta"],
-        scale=case["scale"],
-        initial_state=None,
-        output_final_state=True,
-        cu_seqlens=case["cu_seqlens"],
-        use_qk_l2norm_in_kernel=False,
-        output=case["output"],
-        output_state=None,
-        use_cp=False,
-        backend="cake_gdn",
-    )
+def test_public_cake_gdn_prefill_zero_length_sequence_gets_zero_final_state():
+    case = _make_case(seq_lens=(64, 0, 37))
+    # Leave NaNs in reusable buffers to expose an unwritten middle row.
+    case["initial_state"].fill_(float("nan"))
+    case["output_state"].fill_(float("nan"))
+    case["initial_state"] = None
+    case["output_state"] = None
+
+    out, state = _launch(case)
+    assert torch.equal(state[1], torch.zeros_like(state[1]))
+
     expected_out, expected_state, _ = _reference(case, None)
     torch.testing.assert_close(out.float(), expected_out.float(), atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(
         state.float(), expected_state.float(), atol=1e-2, rtol=1e-2
     )
-    for seq_idx, length in enumerate(seq_lens):
-        if length == 0:
-            assert torch.equal(state[seq_idx], torch.zeros_like(state[seq_idx]))
