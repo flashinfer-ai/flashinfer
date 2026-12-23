@@ -120,6 +120,7 @@ _TRACE_REGISTRATION_MODULES = (
     "flashinfer.quantization.fp8_quantization",
     "flashinfer.rope",
     "flashinfer.sampling",
+    "flashinfer.sdsa.core_attention",
     "flashinfer.sdsa.indexer",
     "flashinfer.sdsa.token_sparse",
     "flashinfer.sparse",
