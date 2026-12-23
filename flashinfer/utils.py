@@ -428,10 +428,16 @@ def get_compute_capability(device: torch.device) -> Tuple[int, int]:
     return properties.major, properties.minor
 
 
-def _check_block_scale_quantization_support(device: torch.device, op_name: str) -> None:
+def _check_block_scale_quantization_support(
+    device: torch.device,
+    op_name: str,
+    capability: Optional[Tuple[int, int]] = None,
+) -> None:
     # The CUDA quantization kernels run on SM8x and SM100 or newer.
     if device.type == "cuda":
-        major, minor = get_compute_capability(device)
+        major, minor = (
+            capability if capability is not None else get_compute_capability(device)
+        )
         if major < 8 or major == 9:
             raise RuntimeError(
                 f"{op_name} requires SM8x or SM100 or newer; got SM{major}{minor}"
