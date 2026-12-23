@@ -34,7 +34,6 @@ from .shared_expert import (
     stage_shared_inputs,
 )
 
-from .common.activation_batch_invariant import batch_invariant_numerical_metadata
 
 if TYPE_CHECKING:
     from .....config import FleetParams
@@ -127,10 +126,6 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
     def __init__(self, config):
         """Validate selector constraints and initialize output capabilities."""
         super().__init__(config)
-        if getattr(config, "batch_invariant", False):
-            from .common.nvfp4_batch_invariant import nvfp4_batch_invariant_arch
-
-            self._arithmetic_arch = nvfp4_batch_invariant_arch()
         if config.kernel_variant not in ("inference", "genphase"):
             raise MoEEpConfigError(
                 f"unsupported kernel_variant {config.kernel_variant!r}"
@@ -212,9 +207,20 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         return FinalizeMode.DEFAULT
 
     def _cake_reducer_supported(self, fleet):
-        from .nvfp4_nvfp4_bf16_cutedsl.backend import _cake_reducer_supported
+        if self._kind() != "nvfp4":
+            return False
+        from flashinfer.jit.cake_megamoe_topk_reduce import supports_device
 
-        return self._kind() == "nvfp4" and _cake_reducer_supported(self._config, fleet)
+        config = self._config
+        return (
+            fleet.max_tokens_per_rank in (256, 4096)
+            and fleet.token_hidden_size == 4096
+            and config.top_k == 6
+            and not config.enable_in_kernel_fc2_reduce
+            and config.combine_dtype == "bf16"
+            and config.apply_routing_weights_before_fc2
+            and supports_device()
+        )
 
     def _kind(self):
         return self.quant_kind or self._config.kind
@@ -245,17 +251,6 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
 
     def _validate_init_local(self, bootstrap, fleet_params):
         validate_mega_arch()
-        if getattr(self._config, "batch_invariant", False):
-            from .common.block_scaled_batch_invariant import (
-                validate_block_scaled_batch_invariant,
-            )
-
-            from .common.nvfp4_batch_invariant import nvfp4_batch_invariant_arch
-
-            self._arithmetic_arch = nvfp4_batch_invariant_arch()
-            validate_block_scaled_batch_invariant(
-                self._config, arch=self._arithmetic_arch
-            )
         self._ensure_ep_bootstrap(bootstrap)
         if (
             self._config.shared_expert is not None
@@ -311,14 +306,6 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
 
     def _default_knobs(self, fleet):
         """Return the inherited block-scaled profile for this buffer capacity."""
-        if getattr(self._config, "batch_invariant", False):
-            from .common.block_scaled_batch_invariant import (
-                block_scaled_batch_invariant_default_knobs,
-            )
-
-            return block_scaled_batch_invariant_default_knobs(
-                self._config, "standard", arch=self._arithmetic_arch
-            )
         from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
             default_knobs,
         )
@@ -369,46 +356,6 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         )
 
         k = self._config
-        if getattr(k, "batch_invariant", False):
-            from .common.block_scaled_batch_invariant import (
-                block_scaled_batch_invariant_default_knobs,
-                block_scaled_batch_invariant_metadata,
-                validate_block_scaled_batch_invariant,
-            )
-
-            knobs = block_scaled_batch_invariant_default_knobs(
-                self._config, "standard", arch=self._arithmetic_arch
-            )
-            if isinstance(k.knobs, dict):
-                knobs.update(k.knobs)
-            validate_block_scaled_batch_invariant(
-                k, knobs, implementation="standard", arch=self._arithmetic_arch
-            )
-            return Sm100BlockScaledMoeConfig(
-                num_total_experts=fleet.num_experts,
-                max_tokens_per_rank=fleet.max_tokens_per_rank,
-                num_topk=k.top_k,
-                hidden=fleet.token_hidden_size,
-                intermediate=k.intermediate_size,
-                rank=self.ep_rank,
-                world_size=self.ep_world_size,
-                quant_kind=self._kind(),
-                provider=provider_from_kernel_name(k.kernel_name),
-                gate_up_clamp=k.gate_up_clamp
-                if k.gate_up_clamp is not None
-                else k.activation_clamp,
-                apply_routing_weights_before_fc2=k.apply_routing_weights_before_fc2,
-                use_persistent_finalize_kernel=self._finalize_mode(fleet)
-                is FinalizeMode.PERSISTENT,
-                use_custom_finalize=self._finalize_mode(fleet)
-                in (FinalizeMode.NONE, FinalizeMode.CAKE),
-                batch_invariant_cake_finalize=self._finalize_mode(fleet)
-                is FinalizeMode.CAKE,
-                combine_dtype=getattr(k, "combine_dtype", "bf16"),
-                **block_scaled_batch_invariant_metadata(k),
-                **batch_invariant_numerical_metadata(k),
-                **knobs,
-            )
         mode = self._finalize_mode(fleet)
         if mode is FinalizeMode.CAKE and not self._cake_reducer_supported(fleet):
             raise MoEEpConfigError(
@@ -650,7 +597,6 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             self.ep_rank,
             id(self._ep_comm_group),
             config,
-            self.batch_invariant_fingerprint(fleet_params, config=config),
             self._finalize_mode(fleet_params),
             (
                 epilogue_pool_key(self._config.num_valid_tokens_tensor)
@@ -661,20 +607,6 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
                 epilogue_pool_key(getattr(self._config, name, None))
                 for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const")
             ),
-        )
-
-    def batch_invariant_fingerprint(self, fleet_params, *, config=None):
-        if not getattr(self._config, "batch_invariant", False):
-            return None
-        from .common.block_scaled_batch_invariant import (
-            block_scaled_batch_invariant_fingerprint,
-        )
-
-        # Resolve and validate the actual pinned/cached plan before issuing a receipt.
-        if config is None:
-            config = self._workspace_config(fleet_params)
-        return block_scaled_batch_invariant_fingerprint(
-            config, arch=self._arithmetic_arch
         )
 
     def _staging(self):
@@ -744,12 +676,10 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         if (
             kind not in ("mxfp4_mxfp8", "mxfp8_e4m3", "mxfp8_e5m2", "nvfp4")
             or self._config.knobs == "auto"
-            or self._config.batch_invariant
             or not self._staging()._use_fused_stage()
         ):
             raise MoEEpConfigError(
-                "EPLB routing requires fixed Blackwell fused block-scaled "
-                "staging with batch invariance disabled"
+                "EPLB routing requires fixed Blackwell fused block-scaled staging"
             )
         if quantize_input and kind == "nvfp4":
             config = cast("Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig", self._config)
@@ -854,19 +784,9 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
             )
         if quantize_input:
             kwargs = (
-                dict(
-                    norm_const=self._config.input_norm_const,
-                    batch_invariant=self._config.batch_invariant,
-                )
+                {"norm_const": self._config.input_norm_const}
                 if self._kind() == "nvfp4"
-                else dict(
-                    kind=self._kind(),
-                    **(
-                        {"batch_invariant": True}
-                        if getattr(self._config, "batch_invariant", False)
-                        else {}
-                    ),
-                )
+                else {"kind": self._kind()}
             )
             if eplb_routing is not None:
                 kwargs["eplb_tables"] = eplb_routing._tensors()
@@ -1007,17 +927,7 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         reducer = get_cake_megamoe_topk_reduce_module(workspace.device)
         stream = torch.cuda.current_stream().cuda_stream
         thunk()
-        if getattr(workspace.config, "batch_invariant", False):
-            reducer.run_batch_invariant(
-                partials,
-                workspace.topk_idx,
-                workspace.output_activation,
-                n,
-                workspace.config.num_total_experts,
-                stream,
-            )
-        else:
-            reducer.run(partials, workspace.output_activation, n, stream)
+        reducer.run(partials, workspace.output_activation, n, stream)
         if output is None:
             return workspace.output_activation[:n]
         output[:n].copy_(workspace.output_activation[:n])
@@ -1042,16 +952,6 @@ class _StandardBlockScaledBackend(GenphaseConfigMixin, MegaKernelBackend):
         partials = workspace.custom_finalize_workspace()
         rows = partials[:n].view(n * workspace.config.num_topk, workspace.config.hidden)
         weights = workspace._unfinalized_weights[:n]
-        if workspace.config.batch_invariant:
-            if workspace.config.apply_routing_weights_before_fc2:
-                weights.fill_(1.0)
-            else:
-                weights.copy_(workspace.topk_weights[:n])
-            weights.masked_fill_(
-                (workspace.topk_idx[:n] < 0)
-                | (workspace.topk_idx[:n] >= workspace.config.num_total_experts),
-                0,
-            )
         route_map = workspace._unfinalized_route_map[:n]
         thunk = sm100_block_scaled_mega_launch_thunk(*transformed_weights, workspace)
         thunk()
@@ -1150,8 +1050,6 @@ class StandardMxfp8Mxfp4Backend(_StandardBlockScaledBackend):
 
     def _default_knobs(self, fleet):
         """Choose MXFP4 defaults by expert fill and FC1 work per cluster."""
-        if getattr(self._config, "batch_invariant", False):
-            return super()._default_knobs(fleet)
         # Deliberately retain the validated epi flag batches (2, 4) and
         # the token-back switch at capacity 2048 from the MXFP8 profile.
         knobs = super()._default_knobs(fleet)

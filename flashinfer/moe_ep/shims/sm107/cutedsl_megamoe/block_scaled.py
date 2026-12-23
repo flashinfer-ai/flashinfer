@@ -180,16 +180,10 @@ class Sm107BlockScaledMoeConfig:
     activation: Literal["swiglu", "situ", "clamped_relu2"] = "swiglu"
     situ_beta: Optional[float] = None
     situ_linear_beta: Optional[float] = None
-    swiglu_alpha: Optional[float] = dataclasses.field(default=None, kw_only=True)
-    swiglu_beta: Optional[float] = dataclasses.field(default=None, kw_only=True)
+    input_norm_const: float = dataclasses.field(default=1.0, kw_only=True)
 
     kernel_variant: Literal["inference", "genphase"] = "inference"
     combine_dtype: Literal["bf16", "nvfp4", "mxfp8"] = "bf16"
-    batch_invariant: bool = dataclasses.field(default=False, kw_only=True)
-    input_norm_const: float = dataclasses.field(default=1.0, kw_only=True)
-    has_fc1_alpha: bool = dataclasses.field(default=True, kw_only=True)
-    has_fc2_alpha: bool = dataclasses.field(default=True, kw_only=True)
-    has_fc1_norm_const: bool = dataclasses.field(default=True, kw_only=True)
 
     use_tanh_sigmoid: bool = False
     epilogue_warpgroups: int = 1
@@ -212,9 +206,9 @@ class Sm107BlockScaledMoeConfig:
     def __post_init__(self) -> None:
         validate_feature_config(self)
         if self.provider == "cutedsl_internal":
-            if self.batch_invariant or self.activation == "clamped_relu2":
+            if self.activation == "clamped_relu2":
                 raise ValueError(
-                    "The internal Rubin provider does not support batch invariance or clamped_relu2."
+                    "The internal Rubin provider does not support clamped_relu2."
                 )
             if (
                 self.kernel_variant == "inference"
@@ -317,12 +311,6 @@ class Sm107BlockScaledMoeConfig:
             raise ValueError(
                 "NVFP4 combine bulk stores require a token-back data path."
             )
-        if (
-            not self.batch_invariant
-            and type(self).__name__ != "Sm100BlockScaledMoeConfig"
-            and (self.swiglu_alpha is not None or self.swiglu_beta is not None)
-        ):
-            raise ValueError("custom activation constants require batch_invariant=True")
         if type(self.use_tanh_sigmoid) is not bool:
             raise ValueError("use_tanh_sigmoid must be a bool.")
         if type(
@@ -346,16 +334,14 @@ class Sm107BlockScaledMoeConfig:
             )
         if self.activation not in ("swiglu", "situ", "clamped_relu2"):
             raise ValueError("activation must be 'swiglu', 'situ', or 'clamped_relu2'.")
-        if self.activation == "situ" and not self.batch_invariant:
+        if self.activation == "situ":
             for name in ("situ_beta", "situ_linear_beta"):
                 value = getattr(self, name)
                 if value is None or not math.isfinite(value) or value <= 0:
                     raise ValueError(f"SiTU requires positive, finite {name}.")
             if self.gate_up_clamp is not None:
                 raise ValueError("SiTU does not support gate_up_clamp.")
-        elif self.activation != "situ" and (
-            self.situ_beta is not None or self.situ_linear_beta is not None
-        ):
+        elif self.situ_beta is not None or self.situ_linear_beta is not None:
             raise ValueError("SiTU beta parameters require activation='situ'.")
         for name in (
             "num_total_experts",
@@ -554,12 +540,8 @@ class Sm107BlockScaledMoeConfig:
             raise ValueError(
                 f"schedule_policy {mode!r} requires work_id_mode='atomic_counter'."
             )
-        if mode == "decode" and (
-            self.kernel_variant != "genphase" or self.batch_invariant
-        ):
-            raise ValueError(
-                "schedule_policy 'decode' requires GenPhase and batch_invariant=False."
-            )
+        if mode == "decode" and self.kernel_variant != "genphase":
+            raise ValueError("schedule_policy 'decode' requires GenPhase.")
         if len(self.epi_flag_batches) != 2:
             raise ValueError("epi_flag_batches requires (FC1, FC2) values.")
         if any(
@@ -576,10 +558,8 @@ class Sm107BlockScaledMoeConfig:
             type(self.max_sm_count) is not int or self.max_sm_count < cm
         ):
             raise ValueError("max_sm_count must accommodate at least one cluster.")
-        if (
-            not self.batch_invariant
-            and self.gate_up_clamp is not None
-            and (not math.isfinite(self.gate_up_clamp) or self.gate_up_clamp < 0)
+        if self.gate_up_clamp is not None and (
+            not math.isfinite(self.gate_up_clamp) or self.gate_up_clamp < 0
         ):
             raise ValueError("gate_up_clamp must be finite and nonnegative.")
         if self.fc2_tma_stages is not None and not (
@@ -671,22 +651,6 @@ class Sm107BlockScaledMoeConfig:
                 raise ValueError(
                     "GenPhase does not use token-back or token-in flag knobs."
                 )
-
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-            validate_block_scaled_batch_invariant,
-        )
-
-        if type(self.batch_invariant) is not bool:
-            raise ValueError("batch_invariant must be a bool.")
-        if self.batch_invariant:
-            # NVFP4 binds three expert scalars; MX modes have no such operands.
-            expected_scalars = self.quant_kind == "nvfp4"
-            for name in ("has_fc1_alpha", "has_fc2_alpha", "has_fc1_norm_const"):
-                if getattr(self, name) is not expected_scalars:
-                    raise ValueError(
-                        f"batch_invariant workspace requires {name}={expected_scalars}."
-                    )
-        validate_block_scaled_batch_invariant(self, arch="sm_107")
 
     @property
     def experts_per_rank(self) -> int:
@@ -839,14 +803,6 @@ class Sm107BlockScaledSymmBuffer:
                 if cfg.quant_kind == "nvfp4"
                 else None
             )
-            if (
-                name in _SCALAR_NAMES
-                and cfg.batch_invariant
-                and getattr(cfg, f"has_{name}") is not (prepared[name] is not None)
-            ):
-                raise ValueError(
-                    f"batch_invariant scale presence does not match {name}."
-                )
         if prepared["topk_idx"].data_ptr() % 16:
             raise RuntimeError("routing index tensor must be 16-byte aligned.")
         if cfg.die_aware != "off":
@@ -933,28 +889,6 @@ class Sm107BlockScaledSymmBuffer:
                 "die_aware needs the die of each SM: this CuTe DSL has no "
                 "locality_domain_id and the GPU no probed SM-to-die table."
             )
-
-    def _validate_batch_invariant_scalars(self) -> None:
-        if not self.config.batch_invariant:
-            return
-        for name in ("fc1_alpha", "fc2_alpha", "fc1_norm_const"):
-            if getattr(self.config, f"has_{name}") is not (
-                getattr(self, name) is not None
-            ):
-                raise ValueError(
-                    f"batch_invariant scale presence does not match {name}."
-                )
-
-    @property
-    def batch_invariant_fingerprint(self) -> Optional[str]:
-        if not self.config.batch_invariant:
-            return None
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-            block_scaled_batch_invariant_fingerprint,
-        )
-
-        self._validate_batch_invariant_scalars()
-        return block_scaled_batch_invariant_fingerprint(self.config, arch="sm_107")
 
     @staticmethod
     def _prepare_execution_local(cfg, kernel, scratch=None) -> dict:
@@ -1157,17 +1091,12 @@ class Sm107BlockScaledSymmBuffer:
         import cutlass
         from cutlass.cute.nvgpu import OperandMajorMode
 
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-            validate_block_scaled_batch_invariant,
-        )
-
         provider = load_cutedsl_provider(cfg.provider)
         if separate_tmp and cfg.provider == "cutedsl_internal":
             raise ValueError(
                 "The internal Rubin provider requires independent workspaces."
             )
 
-        validate_block_scaled_batch_invariant(cfg, arch="sm_107")
         tiler = cfg.resolved_mma_tiler_mnk
         cluster_size = cfg.cluster_shape_mn[0] * cfg.cluster_shape_mn[1]
         preferred_count: Optional[int] = None
@@ -1208,24 +1137,9 @@ class Sm107BlockScaledSymmBuffer:
             fallback_count = remaining // split_factor * split_factor
             launch_clusters = preferred_count + fallback_count // split_factor
 
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.activation_batch_invariant import (
-            batch_invariant_activation,
-        )
-
-        activation_variant = (
-            batch_invariant_activation(cfg, family="next107", nondefault_only=True)
-            if cfg.batch_invariant
-            else None
-        )
         problem_desc = provider.api.ProblemDesc(
             {
                 "expert_count": cfg.num_total_experts,
-                "batch_invariant": cfg.batch_invariant,
-                **(
-                    {"batch_invariant_activation": activation_variant}
-                    if activation_variant is not None
-                    else {}
-                ),
                 "intermediate_gateup_size": (
                     fc1_rows_per_intermediate(cfg.activation) * cfg.intermediate
                 ),
@@ -1240,13 +1154,9 @@ class Sm107BlockScaledSymmBuffer:
                         "mxfp8": "32e4m3xe8m0",
                     }[cfg.combine_dtype]
                 ),
-                "gate_up_clamp": None
-                if activation_variant is not None
-                else cfg.gate_up_clamp,
-                "situ_beta": None if activation_variant is not None else cfg.situ_beta,
-                "situ_linear_beta": None
-                if activation_variant is not None
-                else cfg.situ_linear_beta,
+                "gate_up_clamp": cfg.gate_up_clamp,
+                "situ_beta": cfg.situ_beta,
+                "situ_linear_beta": cfg.situ_linear_beta,
                 "use_tanh_sigmoid": cfg.use_tanh_sigmoid,
                 **(
                     {"gate_activation": "clamped_relu2"}
@@ -1544,9 +1454,7 @@ class Sm107BlockScaledSymmBuffer:
             raise RuntimeError(
                 "SM107 workspace must launch on the CUDA device that owns it."
             )
-        self._validate_batch_invariant_scalars()
         key = (
-            self.batch_invariant_fingerprint,
             tuple(t.data_ptr() for leg in self._shared_weights for t in leg)
             if self.config.shared_expert is not None
             and self._shared_weights is not None
@@ -1789,13 +1697,7 @@ def get_symm_buffer_for_sm107_block_scaled_mega_moe(
     activation: Literal["swiglu", "situ", "clamped_relu2"] = "swiglu",
     situ_beta: Optional[float] = None,
     situ_linear_beta: Optional[float] = None,
-    swiglu_alpha: Optional[float] = None,
-    swiglu_beta: Optional[float] = None,
-    batch_invariant: bool = False,
     input_norm_const: float = 1.0,
-    has_fc1_alpha: bool = True,
-    has_fc2_alpha: bool = True,
-    has_fc1_norm_const: bool = True,
     process_group=None,
     use_tanh_sigmoid: bool = False,
     epilogue_warpgroups: int = 1,
@@ -1820,11 +1722,7 @@ def get_symm_buffer_for_sm107_block_scaled_mega_moe(
         quant_kind=quant_kind,
         kernel_variant=kernel_variant,
         combine_dtype=combine_dtype,
-        batch_invariant=batch_invariant,
         input_norm_const=input_norm_const,
-        has_fc1_alpha=has_fc1_alpha,
-        has_fc2_alpha=has_fc2_alpha,
-        has_fc1_norm_const=has_fc1_norm_const,
         mma_tiler_mnk=mma_tiler_mnk,
         cluster_shape_mn=cluster_shape_mn,
         fallback_cluster_shape_mn=fallback_cluster_shape_mn,
@@ -1844,8 +1742,6 @@ def get_symm_buffer_for_sm107_block_scaled_mega_moe(
         activation=activation,
         situ_beta=situ_beta,
         situ_linear_beta=situ_linear_beta,
-        swiglu_alpha=swiglu_alpha,
-        swiglu_beta=swiglu_beta,
         use_tanh_sigmoid=use_tanh_sigmoid,
         epilogue_warpgroups=epilogue_warpgroups,
         shared_expert=shared_expert,

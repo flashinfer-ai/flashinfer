@@ -17,7 +17,7 @@ runner already exposes as a CLI argument (``group_hint``, ``epi_flag_batch``):
 
 The kernel modules read these objects and nothing else: no ``os.environ`` is
 consulted at import or construction time in ``pre_unification/comm/token_comm.py``,
-``pre_unification/moe_nvfp4_swapab/megamoe_kernel.py``, ``pre_unification/moe_nvfp4_swapab/kernel_fc12.py``,
+``pre_unification/moe_nvfp4_swapab/megamoe_kernel.py``,
 ``pre_unification/moe_nvfp4_swapab/topk_reduce.py`` or ``pre_unification/common/pipeline_timing.py``. The
 runner builds the config from its CLI arguments and reads the launch configuration
 through :meth:`MegaMoEDiagnostics.from_env`.

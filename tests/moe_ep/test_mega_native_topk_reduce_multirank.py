@@ -123,20 +123,12 @@ def _allocate_reference_workspace(
     *,
     apply_routing_weights_before_fc2: bool = True,
 ):
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        get_symm_buffer_for_mega_moe,
-    )
+    from .test_nvfp4_cutedsl_kernel_vs_reference import _nvfp4_workspace
 
-    return get_symm_buffer_for_mega_moe(
-        problem["num_experts"],
-        capacity,
-        problem["topk"],
-        problem["hidden"],
-        2 * problem["intermediate"],
-        rank,
-        world_size,
-        gate_up_clamp=problem["gate_up_clamp"],
-        use_custom_finalize=False,
+    return _nvfp4_workspace(
+        {**problem, "max_tokens": capacity},
+        rank=rank,
+        world_size=world_size,
         apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
         combine_dtype="bf16",
         fc1_alpha=problem["fc1_alpha"],
@@ -151,9 +143,7 @@ def _reference_forward(t, workspace, transformed_weights, problem: dict):
     from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl import (
         staging,
     )
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import (
-        nvfp4_mega_moe,
-    )
+    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources
 
     # Allocate the owned output before staging.  Nothing that can allocate or
     # synchronize is inserted between the staged collective round and compute.
@@ -167,17 +157,16 @@ def _reference_forward(t, workspace, transformed_weights, problem: dict):
         t.topk_weights,
         t.topk_ids,
         workspace.x,
-        workspace.x_sf,
+        workspace.x_sf[:, : problem["hidden"] // 16],
         workspace.topk_idx,
         workspace.topk_weights,
     )
-    nvfp4_mega_moe(
+    sources.sm100_block_scaled_mega_moe(
         output,
         transformed_weights[0],
         transformed_weights[1],
         workspace,
         num_tokens=t.num_tokens,
-        gate_up_clamp=problem["gate_up_clamp"],
         fast_math=problem["fast_math"],
     )
     return output
@@ -199,9 +188,6 @@ def _public_pointer_snapshot(workspace) -> tuple[int, ...]:
 def _custom_finalize_pointer_snapshot(
     workspace,
 ) -> tuple[int, int, tuple[int, ...]]:
-    if hasattr(workspace, "_frontend"):
-        partials, root, descriptor = workspace._frontend.custom_finalize_workspace()
-        return partials.data_ptr(), root.data_ptr(), tuple(descriptor["shape"])
     partials = workspace.custom_finalize_workspace()
     return (
         partials.data_ptr(),
@@ -280,15 +266,12 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
             fc2_alpha=alpha2,
             fc1_norm_const=norm,
         )
-        # The legacy tuner below and the winner-knob check read the legacy
-        # frontend; the unsuffixed name selects the sources-backed kernel.
         config = _megakernel_config(
             problem,
             epilogue_via_config=True,
             apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
             finalize_mode=FinalizeMode.NONE,
             knobs="cache",
-            kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
         )
     else:
         config_cls = (
@@ -326,7 +309,8 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
         # queue behind a peer launch that the failing rank never joined.
         failure_group = dist.new_group(backend="gloo")
         if backend == "nvfp4":
-            from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.tuner import (
+            from flashinfer import autotune_v2
+            from flashinfer.moe_ep.backends.mega.kernel.sm100.next_tuning import (
                 tune_one,
             )
             from flashinfer.moe_ep.tune import _parse_args
@@ -352,10 +336,6 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
                     "--apply-routing-weights-before-fc2"
                     if apply_routing_weights_before_fc2
                     else "--no-apply-routing-weights-before-fc2",
-                    "--sweep",
-                    "schedule",
-                    "--base-knobs",
-                    '{"flag_batch": 8}',
                     "--max-candidates",
                     "2",
                     "--warmup-iters",
@@ -364,7 +344,8 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
                     "1",
                 ]
             )
-            winner = tune_one(args, rank, world_size, capacity)
+            with autotune_v2(cache_root=str(tmp_path / "managed")):
+                winner = tune_one(args, rank, world_size, capacity)
             dist.barrier()
             reference_workspace = _allocate_reference_workspace(
                 problem,
@@ -373,7 +354,9 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
                 world_size,
                 apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
             )
-            workspace = None
+            # The layer may already have resolved the full-capacity profile.
+            # Request the live-token bucket populated by the offline sweep.
+            workspace = layer.create_workspace(capacity, live_tokens=9)
         else:
             reference_layer = MoEEpMegaLayer(
                 bootstrap=bootstrap,
@@ -477,7 +460,7 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
             dist.barrier()
             assert_close(actual, expected, t)
         if backend == "nvfp4":
-            config = layer._workspace._frontend.config
+            config = workspace._backend_workspace.config
             assert {name: getattr(config, name) for name in winner} == winner
         else:
             assert layer._workspace is None  # All calls used the explicit profile.
@@ -517,14 +500,7 @@ def test_external_weighted_reduction_live_rows_and_cuda_graph(
             dist.destroy_process_group(failure_group)
 
 
-@pytest.mark.parametrize(
-    "kernel_name",
-    [
-        "sm100_nvfp4_nvfp4_bf16_cutedsl",
-        "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
-    ],
-)
-def test_native_reducer_reusable_workspaces_four_rank_end_to_end(kernel_name):
+def test_native_reducer_reusable_workspaces_four_rank_end_to_end():
     """Exercise the complete native-workspace contract in one EP session."""
     _require_cuda()
     rank, world_size = _launcher_ranks()
@@ -563,7 +539,6 @@ def test_native_reducer_reusable_workspaces_four_rank_end_to_end(kernel_name):
     megakernel = _megakernel_config(
         problem,
         epilogue_via_config=True,
-        kernel_name=kernel_name,
     )
     runtime_kernel = create_mega_kernel(megakernel)
     runtime = bootstrap_moe_ep_runtime(
@@ -609,8 +584,8 @@ def test_native_reducer_reusable_workspaces_four_rank_end_to_end(kernel_name):
         assert large.max_tokens_per_rank == 4096
         assert layer._kernel._finalize_mode(small._fleet_params) is FinalizeMode.CAKE
         assert layer._kernel._finalize_mode(large._fleet_params) is FinalizeMode.CAKE
-        assert getattr(small_raw, "_frontend", small_raw).config.use_custom_finalize
-        assert getattr(large_raw, "_frontend", large_raw).config.use_custom_finalize
+        assert small_raw.config.use_custom_finalize
+        assert large_raw.config.use_custom_finalize
         assert pooled_workspace_refcount(small_raw) == 1
         assert pooled_workspace_refcount(large_raw) == 1
         assert layer._preprocessing_count == 1
@@ -689,11 +664,6 @@ def test_native_reducer_reusable_workspaces_four_rank_end_to_end(kernel_name):
         torch.cuda.synchronize()
         dist.barrier()
         _assert_close(after_zero, references[(8, 256)])
-        if hasattr(layer._kernel, "_thunk_states"):
-            assert side_stream.cuda_stream in {
-                key[3] for key in layer._kernel._thunk_states
-            }
-
         # Capture one graph per explicit capacity profile.  Prewarm the exact
         # capture streams so no stream-bound launch thunk is created inside
         # capture.  Barriers bracket capture, while every replay is

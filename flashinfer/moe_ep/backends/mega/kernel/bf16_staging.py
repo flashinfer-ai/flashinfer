@@ -24,18 +24,6 @@ from flashinfer.quantization._block_scaled import (
     nvfp4_scale,
     scale_values,
 )
-from flashinfer.moe_ep.batch_invariant.nvfp4_device import ScalarF32 as BiScalarF32
-from flashinfer.moe_ep.batch_invariant.nvfp4_spec import input_quantize_block_precast
-from flashinfer.moe_ep.batch_invariant.mxfp4_device import ScalarF32 as BiMxScalar
-from flashinfer.moe_ep.batch_invariant.mxfp4_spec import (
-    combine_half_amax,
-    input_half_amax,
-    quantize_amax_precast,
-)
-from flashinfer.moe_ep.batch_invariant.mxfp8_device import ScalarF32 as BiMx8Scalar
-from flashinfer.moe_ep.batch_invariant.mxfp8_spec import (
-    input_quantize_amax_precast as mxfp8_input_quantize_amax_precast,
-)
 from flashinfer.moe_ep.backends.mega.kernel.eplb_routing import _eplb_mapper
 
 _MAX_FUSED_TAIL_ELEMENTS_PER_THREAD = 16
@@ -263,34 +251,19 @@ class Bf16Stager:
                 vals = cute.make_rmem_tensor((sf_vec,), Float32)
                 vals.store(block_bf16.load().to(Float32))
 
-                if cutlass.const_expr(getattr(self, "batch_invariant", False)):
-                    scaled_values, sfc_e4m3 = input_quantize_block_precast(
-                        BiScalarF32, tuple(vals[i] for i in range(16)), norm=nc
-                    )
-                    scaled = cute.make_rmem_tensor((sf_vec,), Float32)
-                    for i in cutlass.range_constexpr(sf_vec):
-                        scaled[i] = scaled_values[i]
-                    fp4 = cute.make_rmem_tensor((sf_vec,), cutlass.Float4E2M1FN)
-                    fp4.store(scaled.load().to(cutlass.Float4E2M1FN))
-                    cute.copy(
-                        store_atom, fp4, self._mark_alignment(q_blk[(None,), (b,)], 8)
-                    )
-                    activation_sf[token_idx, (0, b)] = sfc_e4m3
+                sfc_e4m3, acc_scale = nvfp4_scale(
+                    block_absmax(vals), nc, scale_multiplier
+                )
+                scaled = scale_values(vals, acc_scale)
+                fp4 = cute.make_rmem_tensor((sf_vec,), cutlass.Float4E2M1FN)
+                fp4.store(scaled.load().to(cutlass.Float4E2M1FN))
 
-                else:
-                    sfc_e4m3, acc_scale = nvfp4_scale(
-                        block_absmax(vals), nc, scale_multiplier
-                    )
-                    scaled = scale_values(vals, acc_scale)
-                    fp4 = cute.make_rmem_tensor((sf_vec,), cutlass.Float4E2M1FN)
-                    fp4.store(scaled.load().to(cutlass.Float4E2M1FN))
-
-                    cute.copy(
-                        store_atom,
-                        fp4,
-                        self._mark_alignment(q_blk[(None,), (b,)], sf_vec // 2),
-                    )
-                    activation_sf[token_idx, (0, b)] = sfc_e4m3
+                cute.copy(
+                    store_atom,
+                    fp4,
+                    self._mark_alignment(q_blk[(None,), (b,)], sf_vec // 2),
+                )
+                activation_sf[token_idx, (0, b)] = sfc_e4m3
 
         self._repack_routing(
             token_idx,
@@ -699,59 +672,23 @@ def _int32_routing_stager_class(
                         quant_chunk_bf16,
                     )
                     values.store(quant_chunk_bf16.load().to(Float32))
-                    if cutlass.const_expr(getattr(self, "batch_invariant", False)):
-                        local_absmax = input_half_amax(
-                            BiMxScalar, tuple(values[i] for i in range(quant_vec))
-                        )
-                    else:
-                        local_absmax = block_absmax(values)
+                    local_absmax = block_absmax(values)
 
                 amax = local_absmax
                 if cutlass.const_expr(chunks_per_scale == 2):
                     paired_absmax = Float32(
                         cute.arch.shuffle_sync_bfly(local_absmax, offset=1)
                     )
-                    if cutlass.const_expr(getattr(self, "batch_invariant", False)):
-                        low_amax, high_amax = local_absmax, paired_absmax
-                        if quant_chunk_idx % Int32(2) != Int32(0):
-                            low_amax, high_amax = paired_absmax, local_absmax
-                        amax = combine_half_amax(BiMxScalar, low_amax, high_amax)
-                    else:
-                        amax = cute.arch.fmax(local_absmax, paired_absmax)
+                    amax = cute.arch.fmax(local_absmax, paired_absmax)
                 if quant_chunk_idx < Int32(num_quant_chunks):
                     # Per-32 E8M0 (power-of-2) scale, rounded up (cvt.rp) so the block
                     # fits the quantized range; rcp is exact for a power of two.
                     # The Rubin Torch quantizer clamps to normal FP32 scales.
                     scaled = cute.make_rmem_tensor((quant_vec,), Float32)
-                    if cutlass.const_expr(getattr(self, "batch_invariant", False)):
-                        if cutlass.const_expr(
-                            getattr(self, "batch_invariant_quant_kind", None)
-                            in ("mxfp8_e4m3", "mxfp8_e5m2")
-                        ):
-                            scaled_values, sf_e8m0 = mxfp8_input_quantize_amax_precast(
-                                BiMx8Scalar,
-                                tuple(values[i] for i in range(quant_vec)),
-                                amax,
-                                self.batch_invariant_quant_kind,
-                            )
-                        else:
-                            quant_kind = (
-                                "mxfp4" if self.quant_type == "mxfp4" else "mxfp4_mxfp8"
-                            )
-                            scaled_values, sf_e8m0 = quantize_amax_precast(
-                                BiMxScalar,
-                                tuple(values[i] for i in range(quant_vec)),
-                                amax,
-                                quant_kind,
-                                staging=True,
-                            )
-                        for i in cutlass.range_constexpr(quant_vec):
-                            scaled[i] = scaled_values[i]
-                    else:
-                        sf_e8m0, acc_scale = mxfp_scale(
-                            amax, data_rcp_limit, normal_scales=True
-                        )
-                        scaled = scale_values(values, acc_scale)
+                    sf_e8m0, acc_scale = mxfp_scale(
+                        amax, data_rcp_limit, normal_scales=True
+                    )
+                    scaled = scale_values(values, acc_scale)
                     data = cute.make_rmem_tensor((quant_vec,), self.quant_dtype)
                     data.store(scaled.load().to(self.quant_dtype))
 

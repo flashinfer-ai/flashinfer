@@ -39,29 +39,13 @@ Bitwise equality is the acceptance criterion of every test of the mode (`tests/g
 `tests/attention/test_batch_invariant_attention_token_head_sf.py`, `tests/norm/test_batch_invariant_rmsnorm.py`,
 `tests/batch_invariant/test_lean.py`).
 
-The SM100/SM103/SM107 BF16 MegaMoE class additionally has an ordered arithmetic spec at
-`moe_ep/batch_invariant/spec.py`, a shared pinned activation chain, the Lean
-model `lean/BIKernels/MegaMoE.lean` and independent device conformance. It
-reuses the existing MegaMoE kernel rather than the GEMM generation engine.
-Its receipt also fixes the compiler stack, EP topology and expert placement;
-its model does not prove CUDA synchronization or remote communication.
-
-BF16 MegaMoE admits `M=128/256`, `N=128/256` and `K=64/128/256` tiles.
-M128 uses a single CTA and cluster `(1,1,1)`; M256 uses paired CTAs and
-cluster `(2,1,1)`. A larger K tile is admitted only when both
-`round_up(hidden,64)` and `round_up(intermediate,64)` are divisible by K.
-This preserves every K16 MMA step, including padding and the initial
-non-accumulating instruction. Plans must also fit shared memory with at least
-one A/B pipeline stage. Online autotuning filters these constraints before
-profiling the geometry, scheduler and token-back combinations. The arithmetic
-specification and existing fingerprints stay unchanged across admitted tiles.
-SM107 uses the same BF16 backend with native `sm_107a` compilation and its
-334848-byte oversized shared-memory budget; SM100/SM103 use 232448 bytes. The
-SM107 CUDA/CuTe stack must support oversized shared-memory launches, distinct
-from the driver's standard opt-in limit. Architecture
-is part of the receipt, so these classes do not promise matching bits across
-architectures. A previously captured compatibility target is rejected on SM107
-before compiled-kernel workspace allocation.
+On SM100, SM103 and SM107, batch-invariant MegaMoE uses the rollout API of
+`cudnn.MoeEp` from `nvidia-cudnn-frontend>=1.36.0`. Keep the per-token inputs,
+routes, scores, weights and scales fixed when comparing batches. The guarantee
+also assumes the same architecture, compiler stack, EP topology and expert
+placement. The [qualification suite](../../docs/design_docs/moe_ep_architecture.md#strict-batch-invariant-qualification)
+compares FlashInfer and cuDNN rollout bit for bit. The independent Lean
+arithmetic models cover their own specifications.
 
 Multi-GPU SM107 NVLink execution also requires a Rubin-aware NCCL;
 [NCCL 2.32.3 introduced this support](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2323/release-notes/rel_2-32-3.html).
@@ -72,9 +56,7 @@ systems with 36 NVLink ports per GPU, before launching MegaMoE.
 
 | API | Selection | Classes and fingerprint | Supported inputs |
 |---|---|---|---|
-| `MoEEpMegaLayer` with `Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig` | `batch_invariant=True` on the kernel config | `fingerprint("megamoe_bf16", hidden=, intermediate=, top_k=, num_experts=, apply_routing_weights_before_fc2=True, gate_up_clamp=None, arch="sm_100")`; ordered padded K16 MMA folds, pinned approximate SwiGLU, BF16 handoff/wire and slot-order sum or FMA. Early/late weight placement are different classes; all admitted schedules of one class agree. `layer.batch_invariant_fingerprint` returns the receipt. | BF16, precomputed routing; SM100 / SM103 / SM107 (native `sm_107a`); fixed EP topology and expert placement. `hidden % 32 == 0`, `intermediate % 64 == 0`, `1 <= top_k <= 32`. Finalized output only. Router computation is outside this implementation. Outer `AutoConfig` complete-EP selection admits finalized Mega candidates with the same fingerprint. |
-| `MoEEpMegaLayer` with the SM100 or SM107 NVFP4 config | `batch_invariant=True` on the kernel config | `fingerprint("megamoe_nvfp4", hidden=, intermediate=, top_k=, num_experts=, arch=, implementation=, input_norm_const=, apply_routing_weights_before_fc2=, gate_up_clamp=)`; ordered native K64 (SM100/SM103) or K128 (SM107) folds, specified activation/block-16 quantization and ordered combine. Architecture, implementation (`legacy`, `standard`, `genphase`), routing-weight placement, activation/output recipe and clamp define separate classes. `layer.batch_invariant_fingerprint` returns the actual receipt. | NVFP4 packed inputs and weights, or aligned contiguous BF16 inputs through the pinned fused stager; SM100 / SM103 / SM107. Fixed geometry allowlist; custom SwiGLU/SiTU, quantized combine and deferred output have provider-specific limits. Fixed EP topology, weights/scales and expert placement. Public omitted per-expert scales resolve to ones. See the [NVFP4 mode contract](../../docs/design_docs/moe_ep_architecture.md#batch-invariant-nvfp4-megamoe). |
-| `MoEEpMegaLayer` with an MXFP4-weight config | `batch_invariant=True` on the kernel config | `fingerprint("megamoe_mxfp4", hidden=, intermediate=, top_k=, num_experts=, arch=, quant_kind=, implementation=, apply_routing_weights_before_fc2=, gate_up_clamp=)`; UE8M0/block32 quantization, specified activation, ordered native MMA and combine. Architecture, pure/mixed format, standard/GenPhase and early/late placement have separate receipts. | SM100/SM103: MXFP8 E4M3 activations with MXFP4 weights; SM107: also pure MXFP4. H/I multiples of 128, fixed geometry/flag allowlist. Custom SwiGLU/SiTU, quantized combine and deferred output have provider-specific limits. No global alpha/norm tensors. See the [MXFP4 mode contract](../../docs/design_docs/moe_ep_architecture.md#batch-invariant-mxfp4-megamoe). |
+| [`MoEEpMegaLayer`](../../docs/design_docs/moe_ep_architecture.md#batch-invariant-megamoe) | `batch_invariant=True` on the kernel config | `layer.batch_invariant_fingerprint` identifies the cuDNN rollout calculation. | BF16, NVFP4, MXFP4, MXFP8 E4M3/E5M2, MXFP4 weights with MXFP8 activations, W4A16 and W8A16. All use finalized BF16 output. Matching MXFP4 requires SM107. |
 | `mm_bf16` | `backend="auto", batch_invariant=True` | `gemm.bf16` with `fingerprint("mm_bf16", N=, K=, bias=, arch=)`. Set `bias=True` for a bf16 bias added in fp32 before the final conversion. | bf16 `a (M, K)` row-major and bf16 `b (K, N)` row-major or the transpose of a row-major `(N, K)` weight, `K` and `N` multiples of 8, any `M`; optional bf16 contiguous `bias (N,)`; bf16 output; `pdl` accepted (plain stream order). SM100 / SM103 / SM107 |
 | `mm_tf32` | `backend="auto", batch_invariant=True` | `gemm.tf32` with `fingerprint("mm_tf32", N=, K=, out_dtype=, arch=)`, for an fp32 lm_head or router weight. Both operands are read as TF32 and accumulated in fp32, then converted once: an fp32 output by default, bf16 through a bf16 `out`. | fp32 or bf16 `a (M, K)` row-major (a bf16 activation gives the bits of its fp32 copy) and the fp32 weight `b (K, N)` as the transpose of a contiguous row-major `(N, K)` tensor, `K` and `N` multiples of 8, any `M`; fp32 or bf16 output; `pdl` accepted (plain stream order), `tactic` refused. SM100 / SM103 / SM107 |
 | `bmm_fp8` | `backend="auto", batch_invariant=True` | `gemm.fp8` with `fingerprint("bmm_fp8", N=, K=, dtype=, out_dtype=, arch=)`. The fp32 product of the two per-tensor scales multiplies the accumulator before conversion. | `A (b, M, K)` and `B (b, K, N)` both e4m3 or both e5m2, `B` column-major (the transpose of a row-major `(b, N, K)` weight, the documented layout) or row-major, `K` a multiple of 16 and `N` of 8 (16 for row-major `B`), any `b` and `M`; the two per-tensor scales as 1-element fp32 tensors; bf16 or fp16 output. SM90 / SM100 / SM103 / SM107; on SM90 `B` must be column-major (wgmma reads 8-bit operands K-major) and the bits are SM90's own |

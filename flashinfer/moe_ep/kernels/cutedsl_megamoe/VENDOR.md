@@ -1,8 +1,8 @@
 # CuTe DSL MegaMoE sources
 
-The provider snapshot follows its source layout. Blackwell and Rubin inference
-use `sources/`; the retained Blackwell NVFP4 and BF16 implementations and Hopper
-use `pre_unification/`. FlashInfer adapters live under
+The provider snapshot follows its source layout. Blackwell and Rubin
+block-scaled inference use `sources/`. Blackwell BF16 activations with BF16 or
+MXFP8 weights and Hopper use `pre_unification/`. FlashInfer adapters live under
 `flashinfer/moe_ep/shims/<sm>/cutedsl_megamoe/`.
 
 ```text
@@ -38,16 +38,16 @@ additional devices an implementation admits.
 | Source component | Kernel paths | Adapter |
 | --- | --- | --- |
 | Blackwell standard and GenPhase | `sources/kernel_src/blackwell/inference/` | `shims/sm100/cutedsl_megamoe/sources/` |
-| Retained Blackwell NVFP4 and BF16 | `pre_unification/moe_{nvfp4_swapab,bf16_glu,mxfp8_bf16_glu}/` | `shims/sm100/cutedsl_megamoe/pre_unification/` |
+| Blackwell BF16/BF16 and BF16/MXFP8 | `pre_unification/moe_{bf16_glu,mxfp8_bf16_glu}/` | `shims/sm100/cutedsl_megamoe/pre_unification/` |
 | Rubin standard and GenPhase | `sources/kernel_src/rubin/inference/mega/` | `shims/sm107/cutedsl_megamoe/` |
 | Hopper BF16, FP8 and hybrid FP4 | `pre_unification/moe_hopper_{bf16,fp8}/` | `shims/sm90/cutedsl_megamoe/` |
 
 All four components currently use the source base above. Shared runtime files
 under `sources/helpers/`, `sources/communication/`, `pre_unification/common/`
 and `pre_unification/comm/` have one physical copy and one hash inventory.
-The legacy scheduler, epilogue and reducer modules also have consumers outside
-their containing kernel directory. A partial refresh must preserve the other
-components' pins and check every affected shared-runtime consumer.
+The scheduler, epilogue and reducer modules under `pre_unification/moe_nvfp4_swapab/`
+also have consumers outside their containing directory. A partial refresh must
+preserve the other components' pins and check every affected consumer.
 
 From the provider checkout containing the recorded source patches, export the
 selection in the manifest. Set `FI_EXPORT_MANIFEST` to this manifest and
@@ -194,9 +194,6 @@ until the source has the same corrections.
 - `TopkReduce._wait_ready` reads the counter of rank r at r strides of
   `ready_flags`. The source reads consecutive elements and can wait on an
   element outside a strided view.
-- The Blackwell GenPhase and Rubin FC12 epilogues refuse `batch_invariant`
-  with `swiglu_alpha` and `swiglu_beta` when `batch_invariant_activation` is
-  absent. The source then computes SwiGLU without the constants.
 - The Blackwell GenPhase FC12 epilogue passes the FC1 bias to
   `_whole_subtile` by keyword. The source passes it by position, where it
   takes the place of `preload_acc`.
@@ -248,6 +245,41 @@ changes on SM100, SM103 and SM107.
 default, the release threshold, the delayed combine warps with a ring, the
 column stride check and the 64-bit row offsets.
 
+FlashInfer routes batch-invariant MegaMoE through cuDNN's `MoeEp` API.
+When refreshing this export, omit the provider's separate arithmetic path
+from both `pre_unification/` and `sources/`. This includes its descriptor
+fields, activation and quantization helpers, fixed instruction shapes, top-k
+reducers, and compiled-name suffixes. Keep the ordinary kernels' dynamic
+instruction shapes, shared routing masks and reduction options. The manifest
+records the resulting files after this in-tree change. Refresh both reducer
+hashes in `benchmarks/bench_cake_megamoe_topk_reduce.py` when their files change.
+
+### Shared Blackwell and Hopper helpers
+
+Both provider snapshots omit the standalone Blackwell NVFP4 implementation.
+After applying the provider updates, remove `dynamic_mainloop.py`, `kernel_fc12.py`,
+`mega_runner.py`, `runner_fc12.py`, `runner_fc12_common.py` and
+`simulate_fc1_fc2_sched.py` from `pre_unification/moe_nvfp4_swapab/` if the
+exporter pulls them in transitively. The manifest explicitly selects the
+communication, reference and timing helpers formerly brought in by the runner.
+
+Preserve the following shared definitions in that directory on refresh.
+
+- `megamoe_kernel.py` contains workspace layout helpers and constants used by
+  Blackwell BF16, Hopper and the experimental Nemotron adapter.
+- `epilogue.py` supplies `_TmemTranspose16x32Core._tmem_layout` and
+  `_red_add_relaxed_sys_v2_bf16x2`. Keep the imports from this module in
+  `moe_bf16_glu/epilogue_base.py` limited to these two helpers.
+- `mega_reference.py` supplies `_to_cute_tensor` for the BF16 reference and
+  `combine_roundtrip_to_fp32` for the reference adapters.
+- Keep the transpose helpers, BF16/MXFP8 FC2 epilogue and combine quantizers
+  in `epilogue_refactor.py`. Omit the standalone NVFP4 FC1 epilogue, its
+  FP32 activation quantizer and the fused NVFP4 entry point. Hopper and
+  Blackwell also use the scheduling and top-k reduction helpers here.
+
+The experimental Nemotron MXFP8 kernel owns its MMA geometry, shared-memory
+budget and scale-factor copy helpers. It no longer inherits an NVFP4 kernel.
+
 Verify every Python file against the manifest and reject missing or extra
 files. The exporter, provider patches and release patch are maintained with
 the source export records and are not included in this package. Make kernel
@@ -263,19 +295,16 @@ the exported architectures can coexist without global `common` or `src` aliases.
 ## Retained integration changes
 
 Blackwell standard and GenPhase preserve FlashInfer's supported quantization
-formats, N64 GenPhase geometries, batch-invariant arithmetic and compiled
-identities. Routing guards, invalid-route reduction, per-token activation scales,
+formats, N64 GenPhase geometries and compiled identities.
+Routing guards, invalid-route reduction, per-token activation scales,
 deferred outputs and persistent finalization remain part of the export.
 FC1 writes padded scale columns before FC2 can read them from temporary storage.
 The temporary buffer remains caller-owned and is retained across graph replay.
-The retained NVFP4 adapter keeps the opt-in NVLS barrier from #9389, with
-peer-atomic fallback when multicast mapping is unavailable. Other adapters
-retain their existing barrier path.
 
 Rubin retains the integration changes from [FlashInfer #9426](https://github.com/flashinfer-ai/flashinfer/pull/9426):
 READY publication after bulk-store completion, scale-padding initialization,
 shared-expert fusion, deduplicated combine, GenPhase inbox lifetime and rollover
-handling, and batch-invariant arithmetic. Both variants keep their supported
+handling. Both variants keep their supported
 communication settings and separate compiled identities.
 
 Rubin inference can use ready-tagged route records for fused dispatch within
@@ -349,8 +378,7 @@ dispatch buffer). Drop once the MR merges and the tree re-syncs past it.
 
 SM100's unsuffixed `sm100_nvfp4_nvfp4_bf16_cutedsl` and
 `sm100_mxfp8_mxfp8_bf16_cutedsl` selectors use `sources/`. Set
-`kernel_variant="genphase"` for GenPhase. The retained NVFP4 implementation
-uses `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`. BF16/BF16 and BF16/MXFP8 remain
+`kernel_variant="genphase"` for GenPhase. BF16/BF16 and BF16/MXFP8 remain
 under `pre_unification/` with their existing selectors. The older MXFP8 runtime
 is replaced by the `sources/` implementation.
 The retired MXFP8 snapshot remains available at FlashInfer revision
@@ -361,7 +389,7 @@ It is not included in this export.
 The `_next` selectors and deprecated `nvfp4_cutedsl` / `mxfp8_cutedsl` shorthand
 names are removed. Compatible tuning records from the former `_next`
 implementation retain their namespace and identity through the rename. Tuning
-for the removed legacy MXFP8 implementation does not match the replacement.
+for the retired NVFP4 and MXFP8 implementations is incompatible with these kernels.
 Use the replacement's native controls; unsupported legacy scheduler controls
 are rejected rather than silently ignored.
 
@@ -385,7 +413,7 @@ refreshing these records.
 `activation='clamped_relu2'` selects `(16*tanh(relu(x)/16))**2` with hardware
 tanh and nongated FC1 weights. It supports MXFP8 E4M3 GenPhase with BF16 combine,
 one epilogue warpgroup, an intermediate width divisible by 128, and
-`die_aware="off"`. Shared experts, dedup, and batch invariance are not supported
+`die_aware="off"`. Shared experts and dedup are not supported
 for this activation.
 
 Canonical FC1 weights have shape `[E, I, H]`, without gate/up interleaving;

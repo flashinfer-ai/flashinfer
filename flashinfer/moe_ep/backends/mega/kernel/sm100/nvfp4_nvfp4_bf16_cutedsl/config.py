@@ -33,6 +33,9 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     ``(up + beta) * gate * sigmoid(alpha * gate)``, after ``gate_up_clamp``.
     These are scalar activation constants, distinct from ``fc1_alpha``.
 
+    Set ``batch_invariant=True`` to use cuDNN MoeEp.
+    The following provider and scheduling options apply to ordinary mode.
+
     ``kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl"`` selects the standard
     provider export. It accepts default or fixed ``knobs``, activation controls
     and the finalization modes below. With ``knobs="auto"``, warm up inside
@@ -43,11 +46,6 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
 
     Set ``kernel_variant="auto", knobs="auto"`` to compare standard and
     GenPhase complete forwards during warmup.
-
-    ``kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"`` retains the older
-    implementation and its tuning cache. Its knobs use the legacy scheduler
-    names; the sources-backed adapter translates equivalent controls and
-    rejects those without a native equivalent.
     """
 
     intermediate_size: int
@@ -95,7 +93,6 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     # a dictionary supplies explicit knobs.
     # "auto" replays compatible v2 results and searches inside autotune_v2().
     knobs: dict | str | None = None
-    # GenPhase is available through the unsuffixed selector.
     kernel_variant: Literal["inference", "genphase", "auto"] = field(
         default="inference", kw_only=True
     )
@@ -105,29 +102,18 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     # Uniform per-layer SwiGLU constants; None/None keeps standard SwiGLU.
     swiglu_alpha: float | None = None
     swiglu_beta: float | None = None
-    # NONE exposes per-route outputs through forward_unfinalized(). The legacy
-    # selector requires fixed/offline-tuned knobs for this mode.
+    # NONE exposes per-route outputs through forward_unfinalized().
     finalize_mode: FinalizeMode = FinalizeMode.AUTO
 
     shared_expert: Sm100SharedExpertConfig | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
-        validate_shared_config(self)
-        if type(self.batch_invariant) is not bool:
-            raise ValueError("batch_invariant must be a bool.")
-        if self.batch_invariant:
-            from ..common.nvfp4_batch_invariant import validate_nvfp4_batch_invariant
+        if self.batch_invariant is not False:
+            from ...cudnn_config import cudnn_contract
 
-            if self.kernel_name == "sm100_nvfp4_nvfp4_bf16_cutedsl_internal":
-                raise ValueError("cutedsl_internal does not support batch invariance.")
-            if self.kernel_name not in (
-                "sm100_nvfp4_nvfp4_bf16_cutedsl",
-                "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
-            ):
-                raise ValueError(
-                    "batch_invariant requires a specified NVFP4 CuTeDSL backend"
-                )
-            validate_nvfp4_batch_invariant(self, arch="sm_100")
+            cudnn_contract(self)
+            return
+        validate_shared_config(self)
         validate_finalize_mode(
             self.finalize_mode, tuple(FinalizeMode), self.num_valid_tokens_tensor
         )
@@ -136,14 +122,6 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
                 raise ValueError(
                     "finalize_mode=NONE requires enable_in_kernel_fc2_reduce=False "
                     "and combine_dtype='bf16'."
-                )
-            if (
-                self.knobs == "auto"
-                and self.kernel_name.removesuffix("_internal")
-                != "sm100_nvfp4_nvfp4_bf16_cutedsl"
-            ):
-                raise ValueError(
-                    "finalize_mode=NONE requires fixed/offline-tuned knobs."
                 )
         if (self.swiglu_alpha is None) != (self.swiglu_beta is None):
             raise ValueError("swiglu_alpha and swiglu_beta must be set together.")
@@ -164,9 +142,7 @@ class Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
                 raise ValueError(
                     "situ_linear_beta must be positive and finite when set."
                 )
-            if not self.batch_invariant and (
-                self.gate_up_clamp is not None or self.activation_clamp is not None
-            ):
+            if self.gate_up_clamp is not None or self.activation_clamp is not None:
                 raise ValueError("activation clamps are not supported with SiTU.")
         elif self.situ_beta is not None or self.situ_linear_beta is not None:
             raise ValueError("SiTU parameters require activation='situ'.")

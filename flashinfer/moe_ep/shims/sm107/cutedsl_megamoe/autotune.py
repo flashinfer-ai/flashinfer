@@ -107,12 +107,6 @@ def is_valid_sm107(knobs: Dict[str, Any], base_config: Any) -> bool:
     if unknown:
         raise ValueError(f"unknown SM107 knob keys: {sorted(unknown)}")
     try:
-        if getattr(base_config, "batch_invariant", False):
-            from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-                validate_block_scaled_batch_invariant,
-            )
-
-            validate_block_scaled_batch_invariant(base_config, knobs, arch="sm_107")
         dataclasses.replace(base_config, **knobs)
     except (ValueError, TypeError):
         return False
@@ -124,7 +118,6 @@ def sm107_candidates(
     *,
     allow_in_kernel_fc2_reduce: bool = False,
     kernel_variant: str = "inference",
-    batch_invariant: bool = False,
     combine_dedup: bool = False,
     token_back_mode: str = "reuse_dispatch_warps",
     provider: str = "cutedsl_megamoe",
@@ -163,10 +156,8 @@ def sm107_candidates(
         # 256-row cluster tiles fit dies' halves that are no whole number of
         # 512-row tiles (e.g. hidden 3584 under "on"); in-kernel FC2 reduction
         # only on opt-in, as for the die-blind GenPhase candidates.
-        if kernel_variant != "genphase" or batch_invariant or combine_dedup:
-            raise ValueError(
-                "die-aware candidates require GenPhase without batch invariance or dedup"
-            )
+        if kernel_variant != "genphase" or combine_dedup:
+            raise ValueError("die-aware candidates require GenPhase without dedup")
         decode_tile_k = 256 if quant_kind in ("nvfp4", "mxfp4") else 128
         return [
             {
@@ -189,47 +180,11 @@ def sm107_candidates(
         ]
     if combine_dedup and (
         kernel_variant != "inference"
-        or batch_invariant
         or token_back_mode not in ("reuse_dispatch_warps", "standalone_warps")
     ):
         raise ValueError(
             "dedup candidates require ordinary standard inference and a combine-warp return mode"
         )
-    if batch_invariant:
-        if (
-            quant_kind
-            not in ("nvfp4", "mxfp4", "mxfp4_mxfp8", "mxfp8_e4m3", "mxfp8_e5m2")
-            or allow_in_kernel_fc2_reduce
-        ):
-            raise ValueError(
-                "batch_invariant SM107 candidates require an admitted block-scaled kind without in-kernel reduction"
-            )
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-            block_scaled_batch_invariant_default_knobs,
-        )
-
-        from types import SimpleNamespace
-
-        base = block_scaled_batch_invariant_default_knobs(
-            SimpleNamespace(quant_kind=quant_kind),
-            "genphase" if kernel_variant == "genphase" else "standard",
-            arch="sm_107",
-        )
-        if kernel_variant == "genphase":
-            return [
-                dict(base, work_id_mode=work)
-                for work in ("grid_stride", "atomic_counter")
-            ]
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.quantized_batch_invariant_tiles import (
-            quantized_batch_invariant_tiles,
-        )
-
-        return [
-            dict(base, mma_tiler_mnk=tile, token_back_mode=carrier, work_id_mode=work)
-            for tile in quantized_batch_invariant_tiles(quant_kind, arch="sm_107")
-            for carrier in ("epi_warps", "standalone_warps", "reuse_dispatch_warps")
-            for work in ("grid_stride", "atomic_counter")
-        ]
     tile_k = 256 if quant_kind in ("nvfp4", "mxfp4") else 128
     launches = (
         # (cluster, fallback, schedule_policy, work_id_mode)
@@ -469,7 +424,6 @@ def _sweep_sm107_block_scaled_mega_moe(
         sm107_candidates(
             cfg.quant_kind,
             kernel_variant=cfg.kernel_variant,
-            batch_invariant=getattr(cfg, "batch_invariant", False),
             combine_dedup=getattr(cfg, "combine_dedup", False),
             token_back_mode=cfg.token_back_mode,
             die_aware=getattr(cfg, "die_aware", "off"),

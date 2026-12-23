@@ -29,6 +29,7 @@ from ..weights import MoEWeightPack
 from .config import MegaConfig
 
 if TYPE_CHECKING:
+    from ..backends.mega.kernel.cudnn import CudnnMegaKernel
     from ..core.kernel.base import MegaKernelBackend
     from ..tensors import EplbRouting, MoEEpTensors
 
@@ -232,7 +233,7 @@ class MoEEpMegaLayer(nn.Module):
         EP topology and expert placement. Batch and workspace capacity do not
         enter it. Routing IDs and weights are supplied by the caller.
         """
-        if not getattr(self._megakernel_config, "batch_invariant", False):
+        if not self._kernel.is_batch_invariant:
             return None
         return self._kernel.batch_invariant_fingerprint(self._fleet_params)
 
@@ -401,6 +402,10 @@ class MoEEpMegaLayer(nn.Module):
         """
         if self._destroyed:
             raise MoEEpConfigError("MegaMoE layer has been destroyed")
+        if self._kernel.is_batch_invariant:
+            raise MoEEpConfigError(
+                "This backend owns its scratch buffers. Use create_workspace() per capacity"
+            )
         requests = []
 
         def prepare_plans():
@@ -592,6 +597,18 @@ class MoEEpMegaLayer(nn.Module):
             )
         return workspace._fleet_params, workspace._backend_workspace, workspace._kernel
 
+    def _resolve_bi_workspace(
+        self, workspace: MoEEpMegaWorkspace | None
+    ) -> tuple[Any, CudnnMegaKernel]:
+        # cuDNN owns both output allocation and first-call preflight. Keep
+        # FlashInfer's native staging, tuning and output allocation out of BI.
+        from ..backends.mega.kernel.cudnn import CudnnMegaKernel
+
+        _, storage, kernel = self._resolve_workspace(workspace)
+        if not isinstance(kernel, CudnnMegaKernel):
+            raise MoEEpConfigError("Batch-invariant workspaces require cuDNN MoeEp")
+        return storage, kernel
+
     def _destroy_workspace_handle(self, workspace: MoEEpMegaWorkspace) -> None:
         if workspace._destroyed:
             return
@@ -674,9 +691,13 @@ class MoEEpMegaLayer(nn.Module):
         implementing expert migration must move every per-expert tensor and
         any separately supplied per-expert normalization state together.
 
-        In-place updates preserve CUDA graph bindings. Finish previous reads
-        and weight transfers before publishing routing for the new placement;
-        keep tensor addresses, physical slot capacity, and EP membership fixed.
+        With batch invariance enabled these are sources for cuDNN's cached
+        packs. After updating weights, warm up and capture new graphs. Keep
+        weights fixed while replaying an existing graph.
+
+        For native backends, in-place updates preserve CUDA graph bindings.
+        Finish previous reads and transfers before publishing new routing.
+        Keep tensor addresses, physical slot capacity and EP membership fixed.
         """
         if self._destroyed:
             raise MoEEpConfigError("MegaMoE layer has been destroyed")
@@ -755,7 +776,11 @@ class MoEEpMegaLayer(nn.Module):
                     device=device,
                 ),
             )
-        if self._kernel.supports_unfinalized_output and eplb_routing is None:
+        if self._kernel.is_batch_invariant and eplb_routing is None:
+            # Warmup also prepares an explicit compute_staged() invocation.
+            self.stage_inputs(t, workspace=workspace)
+            self.compute_staged(output=t.output)
+        elif self._kernel.supports_unfinalized_output and eplb_routing is None:
             self.forward_unfinalized(t, workspace=workspace)
         else:
             # Output-view-capable backends capture their internal graph against a
@@ -1080,6 +1105,18 @@ class MoEEpMegaLayer(nn.Module):
         use the same bucket for an invocation.
         """
 
+        if self._kernel.is_batch_invariant:
+            backend_workspace, bi_kernel = self._resolve_bi_workspace(workspace)
+            bi_kernel.stage_inputs(
+                t,
+                backend_workspace,
+                quantize_input=self._mega_config.quantize_input,
+                compile_tokens_per_rank=compile_tokens_per_rank,
+            )
+            self._staged_kernel = bi_kernel
+            self._staged_workspace = backend_workspace
+            self._staged_transformed = self.get_transformed_weights()
+            return
         (
             _,
             backend_workspace,
@@ -1154,6 +1191,23 @@ class MoEEpMegaLayer(nn.Module):
         ``before_reduce`` (with ``output_addend``) is called once between the
         fused kernel's launch and the first kernel that reads the addend.
         """
+        if self._kernel.is_batch_invariant:
+            backend_workspace, bi_kernel = self._resolve_bi_workspace(workspace)
+            if self._staged_workspace is backend_workspace:
+                self._staged_kernel = None
+                self._staged_workspace = None
+                self._staged_transformed = None
+            return bi_kernel.forward(
+                t,
+                backend_workspace,
+                self.get_transformed_weights(),
+                quantize_input=self._mega_config.quantize_input,
+                return_workspace_view=return_workspace_view,
+                direct_output=direct_output,
+                output_addend=output_addend,
+                before_reduce=before_reduce,
+                eplb_routing=eplb_routing,
+            )
         if (
             direct_output
             and workspace is not None

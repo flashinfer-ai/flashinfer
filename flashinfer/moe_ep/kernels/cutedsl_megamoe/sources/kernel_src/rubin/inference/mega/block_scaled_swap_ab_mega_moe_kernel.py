@@ -660,7 +660,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             self._topk_reduce = TopkReduce(
                 self.hidden_size, self.topk, self.combine_format,
                 num_experts=self.adaptive_route_experts or self.expert_count, shared_term=self.reduce_shared_output,
-                batch_invariant=bool(problem_desc.get("batch_invariant", False))
             )
 
     def _validate_cta_partition(self) -> None:
@@ -1305,14 +1304,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
             else "x".join(str(dimension) for dimension in self.fallback_cluster_shape_mn)
         )
         epi_flags = "x".join(str(batch) for batch in self.epi_flag_batches)
-        bi_enabled = bool(getattr(self.epilogue, "batch_invariant", False))
-        bi_variant = getattr(self.epilogue, "batch_invariant_activation", None)
-        bi_suffix = f"_bi{int(bi_enabled)}" if bi_enabled or bi_variant is not None else ""
-        if bi_variant is not None:
-            import hashlib
-            bi_suffix += "_act" + hashlib.sha256(
-                repr(bi_variant.signature).encode()
-            ).hexdigest()[:16]
         return (
             f"sm107_block_scaled_swap_ab_mega_moe_{self.quant_kind}_"
             f"{dtype_name(self.a_dtype)}_{dtype_name(self.b_dtype)}_{dtype_name(self.acc_dtype)}_"
@@ -1379,7 +1370,6 @@ class BlockScaledSwapAbMegaMoeKernel(SharedExpertKernelMixin, KernelClass):
                 ) else ""
             )
             + ("_dedupout128" if self.combine_dedup else "")
-            + bi_suffix
             + self._shared_name_suffix()
             # The LL route exchange changes the router protocol and the workspace layout (tail-reset LL regions).
             + ("_llroutes" if self.token_comm.ll_route_exchange else "")

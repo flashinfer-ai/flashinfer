@@ -9,6 +9,10 @@ from copy import deepcopy
 from typing import TYPE_CHECKING
 
 from flashinfer.autotuner import TuningContext, TuningResult
+from flashinfer.moe_ep.shims._cache_compat import (
+    is_native_record,
+    previous_variant_contract,
+)
 from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_measurement import (
     measurement_settings,
 )
@@ -210,7 +214,11 @@ class _VariantProtocol:
         owner.kernel, owner.workspace = kernel, workspace
 
     def _compatible(self, record, contract, measurement, context):
-        if not isinstance(record, dict) or record.get("contract") != contract:
+        if (
+            not isinstance(record, dict)
+            or not is_native_record(record)
+            or record.get("contract") != contract
+        ):
             return False
         if context.tuning_enabled and record.get("measurement") != measurement:
             return False
@@ -228,6 +236,7 @@ class _VariantProtocol:
             knob_record = record.get("knob_record")
             if knob_record is not None and (
                 not isinstance(knob_record, dict)
+                or not is_native_record(knob_record)
                 or _knobs_from_json(knob_record["knobs"]) != knobs
             ):
                 return False
@@ -246,6 +255,21 @@ class _VariantProtocol:
             # Cached resource checks do not allocate or launch collective kernels.
             logger.warning(f"[Autotuner]: Ignoring invalid MegaMoE variant: {exc}")
             return False
+
+    def _lookup(self, context, key, contract, measurement):
+        records = self.backend._gather(context.lookup(key))
+        valid = [
+            self._compatible(value, contract, measurement, context) for value in records
+        ]
+        validity = self.backend._gather(valid)
+        return next(
+            (
+                value
+                for i, value in enumerate(records)
+                if all(rank[i] for rank in validity)
+            ),
+            None,
+        )
 
     def run(self, context: TuningContext):
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.tuning_protocol import (
@@ -305,20 +329,10 @@ class _VariantProtocol:
         key = hashlib.sha256(_json(contract).encode()).hexdigest()
         record = None
         if not context.force_tune:
-            records = backend._gather(context.lookup(key))
-            valid = [
-                self._compatible(value, contract, measurement, context)
-                for value in records
-            ]
-            validity = backend._gather(valid)
-            record = next(
-                (
-                    value
-                    for i, value in enumerate(records)
-                    if all(rank[i] for rank in validity)
-                ),
-                None,
-            )
+            record = self._lookup(context, key, contract, measurement)
+            if record is None and (previous := previous_variant_contract(contract)):
+                old_key = hashlib.sha256(_json(previous).encode()).hexdigest()
+                record = self._lookup(context, old_key, previous, measurement)
         cache_hit = record is not None
         inner_records = []
         if record is None and not context.tuning_enabled:
@@ -464,6 +478,7 @@ class _VariantProtocol:
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import knob_cache
 
         record = deepcopy(record)
+        record["contract"] = contract
         record["knobs"] = knob_cache._knobs_from_json(record["knobs"])
         if cache_hit and owner.workspace is None:
             return TuningResult(record, cache_hit=True)

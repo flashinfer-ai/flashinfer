@@ -221,7 +221,6 @@ def test_group_release_forgets_each_members_backend_state():
     "config_name",
     [
         "Sm90_Fp8_Fp8_Bf16_PullCutedsl_MegaMoeConfig",
-        "Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig",
         "Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig",
         "Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig",
         "Sm100_Bf16_Mxfp8_Bf16_Cutedsl_MegaMoeConfig",
@@ -240,8 +239,6 @@ def test_live_tactics_change_pool_key_for_all_cached_backends(monkeypatch, confi
         "flashinfer.jit.cake_megamoe_topk_reduce.supports_device", lambda: False
     )
     options = {"knobs": "cache"} if config_name.startswith(("Sm100", "Sm107")) else {}
-    if config_name == "Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig":
-        options["kernel_name"] = "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"
     backend = create_mega_kernel(
         getattr(moe_ep, config_name)(intermediate_size=256, top_k=2, **options)
     )
@@ -317,10 +314,9 @@ def test_live_profile_pool_shares_only_equal_tactics(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "flashinfer.jit.cake_megamoe_topk_reduce.supports_device", lambda: False
     )
-    config = moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
+    config = moe_ep.Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig(
         intermediate_size=128,
         top_k=2,
-        kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
         finalize_mode=FinalizeMode.NONE,
         apply_routing_weights_before_fc2=False,
         knobs="cache",
@@ -333,10 +329,10 @@ def test_live_profile_pool_shares_only_equal_tactics(monkeypatch, tmp_path):
     for live, flag in ((8, 4), (16, 4), (32, 8)):
         record_knobs(
             {"flag_batch": flag},
-            dtype="nvfp4",
+            dtype="bf16",
             world_size=1,
             hidden=128,
-            intermediate=256,
+            intermediate=128,
             num_experts=2,
             topk=2,
             max_tokens=64,
@@ -595,15 +591,26 @@ def test_unfinalized_output_borrows_route_metadata_and_launches_empty_batches(
     options = {"apply_routing_weights_before_fc2": apply_routing_weights_before_fc2}
     allocate = mock.Mock(return_value=raw)
     if backend == "nvfp4":
+        from flashinfer.moe_ep import MoEEpTensors
+        from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import sources
+
         config_cls = Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
-        options["kernel_name"] = "sm100_nvfp4_nvfp4_bf16_cutedsl_legacy"
-        monkeypatch.setattr(cutedsl_megamoe, "get_symm_buffer_for_mega_moe", allocate)
-        raw._frontend.custom_finalize_workspace.return_value = (
-            partials,
-            partials,
-            None,
-        )
+        raw.device = raw.x.device
+        raw.x_sf = torch.empty(capacity, hidden // 16)
+        raw.topk_idx.zero_()
+        raw.custom_finalize_workspace = lambda: partials
+        raw.staged_tokens = mock.Mock(return_value=None)
+        raw.note_staged_tokens = lambda n: setattr(raw.staged_tokens, "return_value", n)
+
+        def allocate_standard(config, **kwargs):
+            raw.config = config
+            return raw
+
+        monkeypatch.setattr(sources, "Sm100BlockScaledSymmBuffer", allocate_standard)
         launch = mock.Mock()
+        monkeypatch.setattr(
+            sources, "sm100_block_scaled_mega_launch_thunk", lambda *_: launch
+        )
     elif backend == "bf16":
         config_cls = Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig
         monkeypatch.setattr(
@@ -638,7 +645,10 @@ def test_unfinalized_output_borrows_route_metadata_and_launches_empty_batches(
     )
     workspace = kernel._allocate_workspace(FleetParams(2, capacity, hidden))
     assert workspace is raw
-    if backend != "bf16":
+    if backend == "nvfp4":
+        assert raw.config.use_custom_finalize
+        monkeypatch.setattr(kernel._staging(), "stage_mega_moe_inputs", mock.Mock())
+    else:
         assert allocate.call_args.kwargs["use_custom_finalize"]
     assert kernel.supports_unfinalized_output
     with pytest.raises(ValueError, match="requires compute_unfinalized"):
@@ -648,10 +658,6 @@ def test_unfinalized_output_borrows_route_metadata_and_launches_empty_batches(
         kernel.compute_unfinalized(workspace, ())
     weights_storage = raw._unfinalized_weights.untyped_storage().data_ptr()
     map_storage = raw._unfinalized_route_map.untyped_storage().data_ptr()
-    if backend == "nvfp4":
-        monkeypatch.setattr(
-            kernel, "_prepared_thunk_state", lambda *args: ((), launch, None)
-        )
     monkeypatch.setattr(torch, "arange", mock.Mock(side_effect=AssertionError))
     monkeypatch.setattr(torch, "ones_like", mock.Mock(side_effect=AssertionError))
 
@@ -662,6 +668,12 @@ def test_unfinalized_output_borrows_route_metadata_and_launches_empty_batches(
             raw.topk_idx[:live_tokens],
             raw.topk_weights[:live_tokens],
         )
+        if backend == "nvfp4":
+            kernel.stage_inputs(
+                MoEEpTensors(*raw._staging_inputs),
+                workspace,
+                quantize_input=True,
+            )
         rows, weights, indices = kernel.compute_unfinalized(
             workspace, ((None,), (None,))
         )
@@ -696,20 +708,14 @@ def test_unfinalized_output_borrows_route_metadata_and_launches_empty_batches(
         {"use_persistent_finalize_kernel": True},
     ],
 )
-def test_nvfp4_knobs_reject_explicit_config_fields(monkeypatch, knobs):
+def test_nvfp4_knobs_reject_explicit_config_fields(knobs):
     from flashinfer import moe_ep
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
-    from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.pre_unification import nvfp4
 
-    allocate = mock.Mock(
-        side_effect=AssertionError("allocation before knob validation")
-    )
-    monkeypatch.setattr(nvfp4, "_sym_zeros_byte_view", allocate)
     kernel = create_mega_kernel(
         moe_ep.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
             intermediate_size=128,
             top_k=2,
-            kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
             finalize_mode=FinalizeMode.NONE,
             knobs=knobs,
         )
@@ -717,9 +723,10 @@ def test_nvfp4_knobs_reject_explicit_config_fields(monkeypatch, knobs):
     kernel.bind_ep_bootstrap(
         moe_ep.BootstrapConfig(world_size=1, rank=0, auto_bootstrap=False)
     )
-    with pytest.raises(ValueError, match="explicit config fields"):
-        kernel._allocate_workspace(moe_ep.FleetParams(2, 1, 128))
-    allocate.assert_not_called()
+    with pytest.raises(
+        moe_ep.MoEEpConfigError, match="Unsupported standard-kernel knobs"
+    ):
+        kernel._workspace_config(moe_ep.FleetParams(2, 1, 128))
 
 
 @pytest.mark.cpu_only
@@ -1192,59 +1199,3 @@ def test_default_replacement_keeps_implicit_workspace_until_layer_destroy(dummy_
         destroy.assert_not_called()
         layer.destroy()
         assert destroy.call_args_list == [mock.call(replacement), mock.call(original)]
-
-
-@pytest.mark.cpu_only
-def test_nvfp4_recompiled_workspace_releases_obsolete_launch_scratch(monkeypatch):
-    """Recompiling one profile releases its old scratch and preserves its peers."""
-    import weakref
-
-    import torch
-
-    from flashinfer.moe_ep import Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl.backend import (
-        Nvfp4CutedslMegaKernelBackend,
-    )
-
-    monkeypatch.setattr(
-        torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=1)
-    )
-    kernel = Nvfp4CutedslMegaKernelBackend(
-        Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(intermediate_size=128, top_k=2)
-    )
-    monkeypatch.setattr(kernel, "_mega_inputs", lambda workspace, weights: workspace)
-
-    def session(value):
-        return SimpleNamespace(compiled=object(), scratch=torch.full((1, 128), value))
-
-    def workspace(value):
-        frontend = SimpleNamespace(
-            _mega=session(value),
-            config=SimpleNamespace(use_custom_finalize=False),
-            set_swiglu_params=lambda *args: None,
-        )
-        raw = SimpleNamespace(_frontend=frontend, output_activation=torch.empty(1, 128))
-
-        def prepare(inputs):
-            mega = frontend._mega
-            return lambda: inputs.output_activation.copy_(mega.scratch)
-
-        frontend.make_launch_thunk = prepare
-        return raw
-
-    first, second = workspace(1.0), workspace(2.0)
-    output = torch.empty(1, 128)
-    kernel.compute(first, (), output=output)
-    old_scratch = weakref.ref(first._frontend._mega.scratch)
-    kernel.compute(second, (), output=output)
-
-    first._frontend._mega = session(3.0)
-    assert old_scratch() is not None  # The old launch still owns its scratch.
-    kernel.compute(first, (), output=output)
-    assert torch.equal(output, torch.full_like(output, 3.0))
-    assert old_scratch() is None
-
-    # The other profile's prepared launch remains valid and cached.
-    second._frontend.make_launch_thunk = mock.Mock(side_effect=AssertionError)
-    kernel.compute(second, (), output=output)
-    assert torch.equal(output, torch.full_like(output, 2.0))

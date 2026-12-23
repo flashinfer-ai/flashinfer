@@ -187,7 +187,8 @@ def test_qualification_worker_selects_the_requested_resource_mode(
 from tests.comm.test_helpers.distributed import gpu_cases
 @pytest.mark.megamoe_bi
 @pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4], launcher="torchrun"))
-def test_sized_ep(ep_world_size): pass
+@pytest.mark.parametrize("kind", ["bf16", "nvfp4"])
+def test_sized_ep(ep_world_size, kind): pass
 """
     )
     bootstrap = tmp_path / "qualify.py"
@@ -224,7 +225,7 @@ qualify.worker(SimpleNamespace(suite={mode!r}, output_dir={str(tmp_path / "quali
         for case in ET.parse(tmp_path / "qualified/rank-0.xml").iter("testcase")
         if case.attrib["name"].startswith("test_sized_ep")
     ]
-    assert ep_cases == (["test_sized_ep[4]"] if mode == "multi" else [])
+    assert ep_cases == (["test_sized_ep[bf16-4]"] if mode == "multi" else [])
 
 
 def test_native_collection_retains_unlaunched_rank_requirements(tmp_path):
@@ -302,7 +303,7 @@ def test_communication_cases_retain_two_and_four_rank_declarations(tmp_path):
         assert resources["launcher"] == "torchrun"
         assert resources["ranks"] == resources["count"]
         by_function.setdefault(node["base_function"], set()).add(resources["ranks"])
-    assert len(by_function) == 9
+    assert len(by_function) == 10
     assert all(ranks == {2, 4} for ranks in by_function.values())
 
 
@@ -409,15 +410,15 @@ def _bi_suite(tmp_path, *, capability=(10, 0), check_reports=False):
         .replace("(10, 0)", repr(capability))
         + "\ncuda.can_device_access_peer = lambda source, destination: True\n"
     )
-    source = tmp_path / "test_bf16_megamoe_batch_invariant.py"
+    source = tmp_path / "test_cudnn_megamoe_batch_invariant.py"
     world_sizes = (2,) if check_reports else (2, 4, 8)
-    providers = (
-        ("legacy", "standard", "passing") if check_reports else ("legacy", "standard")
-    )
+    kinds = ("bf16", "nvfp4", "mxfp4_mxfp8")
+    if not check_reports:
+        kinds += ("mxfp4", "w4a16", "w8a16_e4m3", "w8a16_e5m2")
     action = (
-        "if provider == 'legacy':\n"
+        "if kind == 'bf16':\n"
         "        pytest.skip('missing backend')\n"
-        "    if provider == 'standard':\n"
+        "    if kind == 'nvfp4':\n"
         "        pytest.xfail('known failure')"
         if check_reports
         else "pass"
@@ -428,8 +429,8 @@ import pytest
 from tests.comm.test_helpers.distributed import gpu_cases
 pytestmark = pytest.mark.megamoe_bi
 @pytest.mark.parametrize("ep_world_size", gpu_cases({world_sizes}, launcher="torchrun"))
-@pytest.mark.parametrize("provider", {providers})
-def test_bi(ep_world_size, provider):
+@pytest.mark.parametrize("kind", {kinds})
+def test_bi(ep_world_size, kind):
     {action}
 """
     )
@@ -437,37 +438,30 @@ def test_bi(ep_world_size, provider):
 
 
 @pytest.mark.parametrize(
-    "capability,cuda13,providers",
+    "capability,compiler,extra_kinds",
     [
-        ((10, 0), False, {"legacy", "standard"}),
-        ((10, 7), True, {"standard"}),
+        ((10, 0), (12, 9), set()),
+        ((10, 3), (13, 0), {"w8a16_e4m3", "w8a16_e5m2"}),
+        ((10, 7), (13, 2), {"mxfp4", "w4a16", "w8a16_e4m3", "w8a16_e5m2"}),
     ],
-    ids=["cuda12-blackwell", "cuda13-rubin"],
+    ids=["cu129-sm100", "cu130-sm103", "cu132-sm107"],
 )
 def test_native_bi_collection_preserves_supported_rank_coverage(
-    tmp_path, monkeypatch, capability, cuda13, providers
+    tmp_path, monkeypatch, capability, compiler, extra_kinds
 ):
     from scripts.infra.test_sharding.runner import _collect_nodes
 
     source = _bi_suite(tmp_path, capability=capability)
-    source.write_text(
-        source.read_text()
-        + """
-@pytest.mark.parametrize("ep_world_size", gpu_cases([2, 4, 8], launcher="torchrun"))
-@pytest.mark.parametrize("kind", ["w4a16", "w8a16", "w8a16_e4m3", "w8a16_e5m2"])
-def test_a16(ep_world_size, kind): pass
-"""
-    )
     conftest = tmp_path / "conftest.py"
     with conftest.open("a") as patch:
         patch.write(
-            '\nsys.modules["flashinfer.moe_ep.core.validation.common"] = '
-            f"SimpleNamespace(is_bf16_mxfp8_cutedsl_supported=lambda: {cuda13!r})\n"
+            '\nsys.modules["cutlass"] = SimpleNamespace(CUDA_VERSION='
+            f"SimpleNamespace(major={compiler[0]}, minor={compiler[1]}))\n"
         )
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("PYTEST_ADDOPTS", "")
     nodes = _collect_nodes(ROOT, source, 15, 1)
-    kinds = {"w4a16", "w8a16", "w8a16_e4m3", "w8a16_e5m2"} if cuda13 else {"w4a16"}
+    kinds = {"bf16", "nvfp4", "mxfp4_mxfp8"} | extra_kinds
     assert {
         (
             node["nodeid"].split("::")[1],
@@ -477,10 +471,9 @@ def test_a16(ep_world_size, kind): pass
         )
         for node in nodes
     } == {
-        (f"{case}[{value}-{count}]", count, count, "torchrun")
+        (f"test_bi[{kind}-{count}]", count, count, "torchrun")
         for count in (2, 4, 8)
-        for case, values in (("test_bi", providers), ("test_a16", kinds))
-        for value in values
+        for kind in kinds
     }
 
 
@@ -552,7 +545,7 @@ def test_native_bi_rejects_non_peer_accessible_group(tmp_path):
         )
     )
     (tmp_path / "selected.json").write_text(
-        json.dumps([f"{source.name}::test_bi[standard-2]"])
+        json.dumps([f"{source.name}::test_bi[bf16-2]"])
     )
     result = _run(
         tmp_path,

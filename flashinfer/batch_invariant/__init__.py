@@ -1332,42 +1332,10 @@ def fingerprint(op: str, **dims) -> str:
     fingerprint, the same inputs and the same environment are the same bits, whatever the batch, the configuration
     the dispatcher picked or the API path. A fingerprint change is a release-note item.
 
-    ``megamoe_bf16`` describes the SM100 / SM103 / SM107 BF16 MegaMoE chain with precomputed routing: two
-    padded K16 MMA folds, NaN-propagating clamps, the pinned approximate SwiGLU, the BF16 handoff and
-    combine wire, and the ordered slot fold. Its dimensions are ``hidden``, ``intermediate``, ``top_k``
-    and ``num_experts``; routing-weight placement, the FP32 clamp and ``arch`` are optional. The batch,
-    capacity, packing and scheduling are not dimensions. The environment scope additionally fixes EP
-    topology, expert placement and the compiler stack. SM107 requires native ``sm_107a`` compilation
-    and has its own architecture receipt. This is distinct from the regular MoE class.
-
-    ``megamoe_nvfp4`` takes the same four dimensions and isolates ``legacy``,
-    ``standard`` and ``genphase`` implementations and every architecture. Its
-    arithmetic uses E2M1 values/E4M3 block16 scales, K64 or K128 block-scaled
-    MMA, FP32 dequantization, SwiGLU, block16 intermediate requantization,
-    BF16 combine storage and ordered slot reduction. ``input_norm_const`` and
-    optional per-expert scale presence are additional dimensions. Public Mega
-    APIs materialize all three omitted scale tensors as ones, so their presence
-    defaults to True here. Scale values remain runtime inputs. The receipt's
-    main boundary is packed NVFP4 plus scales; separate components describe
-    the BF16 staging recipe. Prequantized calls supply that boundary directly.
-
-    ``megamoe_mxfp4`` uses UE8M0 block32 scales and takes ``quant_kind``
-    (``mxfp4_mxfp8`` for E2M1 weights/E4M3 activations, or Rubin-only ``mxfp4``
-    for E2M1 operands), ``implementation`` (``standard`` or ``genphase``),
-    routing-weight placement, clamp and architecture. Global scales are absent.
-    Input staging's normal-scale floor and FC1's paired amax/soft-mask recipe
-    remain separate components. UE8M0 conversion uses RP rounding and the
-    actual BF16 roundtrip; byte zero represents 2^-127. Packed/scaled operands
-    are the main boundary, as for the NVFP4 class.
-
-    ``megamoe_mxfp8`` describes E4M3 or E5M2 operands with UE8M0 block32
-    scales. ``quant_kind`` selects ``mxfp8_e4m3`` or ``mxfp8_e5m2``;
-    implementation and architecture remain separate classes. Legacy supports
-    early routing weights and preserves its sigmoid-first association,
-    NaN-propagating amax and explicit normalization-by-one operations. Next
-    implementations use paired amax and the soft-mask recipe. All BI input
-    staging uses the normal-scale floor. Packed/scaled operands are the main
-    boundary; input staging is a separate component.
+    The ``megamoe_*`` names preserve the independent arithmetic models used by
+    the Lean proofs. Their fingerprints describe the specified operations,
+    including historical implementation choices. Use
+    ``MoEEpMegaLayer.batch_invariant_fingerprint`` for a cuDNN rollout.
 
     The seven cuDNN GEMMs return ``gemm-cudnn-<tag>-sm<cc>-<digest>``. Their receipts cover the weight shape
     ``N, K``, the class and formats, the architecture, and the cuDNN Frontend and CuTe DSL versions. The batch size,

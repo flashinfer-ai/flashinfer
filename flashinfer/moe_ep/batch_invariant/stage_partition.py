@@ -54,8 +54,7 @@ def plan_component_terms(module, shape, stage_k, kwargs):
         candidate = module.mma_fold(
             fp, length, operand, **mma_args, blocked=True, stage_k=stage_k
         )
-        # FC2 may wrap the accumulator in alpha multiplication and BF16 CVT,
-        # or retain FP32 for legacy MXFP8's quantized return wire.
+        # Preserve any FC2 alpha multiplication and the BF16 conversion.
         pending, replaced = [(terms[name], False)], {}
         while pending:
             value, visited = pending.pop()

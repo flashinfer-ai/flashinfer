@@ -62,11 +62,12 @@ class Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig:
     batch_invariant: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
-        from ..common.a16_batch_invariant import validate_a16_batch_invariant
+        if self.batch_invariant is not False:
+            from ...cudnn_config import cudnn_contract
 
-        validate_a16_batch_invariant(
-            self, self.knobs if isinstance(self.knobs, dict) else None
-        )
+            cudnn_contract(self)
+            return
+
         validate_finalize_mode(
             self.finalize_mode,
             (FinalizeMode.AUTO, FinalizeMode.DEFAULT, FinalizeMode.NONE),

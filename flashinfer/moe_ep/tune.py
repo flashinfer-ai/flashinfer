@@ -11,8 +11,6 @@ Match the deployment's GPU, EP world size, geometry, and token capacity::
         --arch sm100 --dtype nvfp4 --hidden 7168 --intermediate 2048 \
         --num-experts 256 --topk 8 --max-tokens 8 512 2048
 
-Use ``--implementation legacy`` to tune the retained SM100 NVFP4 inference kernel.
-
 Hopper Humming MXFP4 fused (the scale ABI is selected automatically)::
 
     torchrun --nproc_per_node=4 -m flashinfer.moe_ep.tune \\
@@ -100,11 +98,10 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--implementation",
-        choices=("default", "legacy", "next", "internal"),
+        choices=("default", "next", "internal"),
         default="default",
         help="internal selects the alternate block-scaled CuTe DSL provider "
-        "on SM100 and SM107. legacy selects the retained SM100 NVFP4 inference "
-        "kernel. next is a deprecated alias for default on SM100.",
+        "on SM100 and SM107. next is a deprecated alias for default on SM100.",
     )
     parser.add_argument(
         "--shared-expert",
@@ -133,7 +130,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "--combine-dtype",
         choices=("bf16", "mxfp8", "nvfp4"),
         default="bf16",
-        help="cross-rank FC2 return format (SM100 NVFP4 or SM107)",
+        help="cross-rank FC2 return format (block-scaled SM100 or SM107)",
     )
     parser.add_argument(
         "--kernel-variant",
@@ -192,7 +189,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="finalize expert outputs; disable to leave finalization to the caller "
-        "after EP communication completes (SM100 NVFP4)",
+        "after EP communication completes (standard block-scaled SM100)",
     )
     parser.add_argument(
         "--apply-routing-weights-before-fc2",
@@ -419,16 +416,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if args.implementation == "legacy" and not (
-        family == "sm100"
-        and args.dtype == "nvfp4"
-        and args.kernel_variant == "inference"
-    ):
-        print(
-            "--implementation legacy requires SM100 NVFP4 with --kernel-variant inference",
-            file=sys.stderr,
-        )
-        return 2
     if args.implementation == "internal" and not (
         sm100_block_scaled
         or (
@@ -442,7 +429,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             file=sys.stderr,
         )
         return 2
-    use_sm100_native = sm100_block_scaled and args.implementation != "legacy"
 
     if family == "sm100" and args.kernel_variant == "auto":
         if not args.do_finalize:
@@ -460,13 +446,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         and args.kernel_variant != "genphase"
         and family != "sm107"
     ):
-        if family != "sm100" or not (
-            args.dtype == "nvfp4"
-            or (use_sm100_native and args.kernel_variant in ("inference", "auto"))
-        ):
+        if not sm100_block_scaled:
             print(
-                "caller finalization and routing-weight placement require SM100 "
-                "NVFP4 or the standard block-scaled implementation",
+                "caller finalization and routing-weight placement require "
+                "SM100 block-scaled quantization",
                 file=sys.stderr,
             )
             return 2
@@ -480,12 +463,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("--no-do-finalize requires --combine-dtype bf16", file=sys.stderr)
             return 2
 
-    if (
-        family != "sm107"
-        and args.combine_dtype != "bf16"
-        and args.dtype != "nvfp4"
-        and not use_sm100_native
-    ):
+    if family != "sm107" and args.combine_dtype != "bf16" and not sm100_block_scaled:
         print("--combine-dtype requires block-scaled SM100 or SM107", file=sys.stderr)
         return 2
     if args.kernel_variant == "genphase" and args.combine_dtype != "bf16":
@@ -517,7 +495,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     if (
         family != "sm107"
-        and not (use_sm100_native and args.kernel_variant in ("inference", "auto"))
+        and not (sm100_block_scaled and args.kernel_variant in ("inference", "auto"))
         and not (
             family == "sm100"
             and args.kernel_variant == "genphase"
@@ -539,7 +517,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     tuner = importlib.import_module(
         (
             ".backends.mega.kernel.sm100.next_tuning"
-            if use_sm100_native
+            if sm100_block_scaled
             else f".backends.mega.kernel.{family}.{backend}.tuner"
         ),
         __package__,

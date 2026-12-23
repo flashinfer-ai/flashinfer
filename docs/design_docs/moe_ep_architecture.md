@@ -38,7 +38,6 @@ owns dispatch, expert compute, and combine; output is always BF16
 |---|---|---|---|---|---|
 | `sm100_bf16_nvfp4_bf16_cutedsl` | BF16 | NVFP4 (block-16) | BF16 | SM100/SM103 | same `knobs` surface as the NVFP4 backend |
 | `sm100_nvfp4_nvfp4_bf16_cutedsl` | NVFP4 (block-16) | NVFP4 (block-16) | BF16 | SM100 family | `sources/` standard or GenPhase; `knobs=None` uses the default, a dictionary pins controls, and `knobs="auto"` tunes inside `autotune_v2()` before capture |
-| `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy` | NVFP4 (block-16) | NVFP4 (block-16) | BF16 | SM100 family | retained implementation; token-count heuristic, pinned knobs or collective tuning under `autotune_v2()`; managed results and MegaMoE file compatibility |
 | `sm100_mxfp8_mxfp8_bf16_cutedsl` | MXFP8 (block-32 UE8M0) | MXFP8 (block-32 UE8M0) | BF16 | SM100 family | same `knobs` surface as the NVFP4 backend |
 | `sm100_fp8_fp4_bf16_deepgemm` (`deep_gemm_mega`) | FP8 (E4M3, block-32 UE8M0) | FP4 (int8-packed, block-32) | BF16 | SM100 family | — (DeepGEMM selects its own JIT configs internally) |
 | `sm90_fp8_fp8_bf16_pull_cutedsl` (`sm90_pull_fp8`) | FP8 (E4M3/E5M2; per-tensor or DeepGEMM-style blockwise scales) | FP8 (same `fp8_scale_mode`) | BF16 | SM90 exactly | same `knobs` surface as the SM100 backends (heuristic table / knob cache / `knobs="auto"`) |
@@ -145,130 +144,38 @@ Two independent tuning systems, matching the two execution modes:
   and every measurement is a **collective** — the fused kernel spans all EP
   ranks, so candidates must compile and launch in lockstep on every rank.
 
-### Retained NVFP4 knob resolution
+For `batch_invariant=True`, see [Batch-invariant MegaMoE](#batch-invariant-megamoe).
+cuDNN selects the rollout plan for these layers.
 
-This section describes `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`. Retained BF16,
-BF16/MXFP8 and BF16/NVFP4 use the same v2 controls with their own native grids
-and measurement. For sources-backed standard and GenPhase, see
-[their tuning notes](../../flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/TUNING.md)
-and [the managed tuner](autotuner_v2.md).
+### Blackwell knob resolution
 
-The retained implementation's `knobs` accepts four values; resolution happens
-when the symmetric-memory session is created. Automatic selection runs during
-warmup or a Python forward under the active v2 context:
+For ordinary NVFP4 and MXFP8 inference, the default configuration selects the
+standard kernel. Set `kernel_variant="genphase"` for decoding or set both
+`kernel_variant="auto"` and `knobs="auto"` to compare variants during warmup.
 
-```mermaid
-flowchart TD
-    A["MegaConfig(megakernel=cfg)"] --> B{"cfg.knobs?"}
-    B -- "dict" --> C["validate via tuner.is_valid<br/>→ pin exactly these knobs"]
-    B -- "None (default)" --> N["use built-in defaults<br/>without cache lookup"]
-    B -- "cache" --> D{"knob cache hit?<br/>FLASHINFER_MOE_EP_KNOB_CACHE<br/>key: device, dtype, world_size,<br/>geometry, combine_dtype + max_tokens bucket"}
-    D -- "hit" --> E["use recorded winner<br/>(pure dict lookup — no compiles,<br/>no collectives)"]
-    D -- "miss" --> F["tuner.default_knobs(max_tokens)<br/>measured token-count profiles<br/>(NVFP4: 4 profiles, MXFP8: 2)"]
-    B -- "auto" --> G["collectively check compatible v2/file records"]
-    G -- "hit" --> K
-    G -- "miss, tuning enabled" --> H["COLLECTIVE candidate sweep<br/>(shim/autotune.py)"]
-    G -- "miss, replay" --> N
-    H --> I["per candidate, on every rank in lockstep:<br/>cute.compile → barrier →<br/>timed launches → barrier"]
-    I --> J["all-reduce per-candidate time with MAX<br/>(slowest rank = real collective latency)<br/>→ argmin winner identical on all ranks"]
-    J --> K["apply winner to the session"]
-    K --> L["publish selected record through v2<br/>and export the MegaMoE compatibility file"]
-    C --> M["cute.compile session<br/>(memoized per knobs+geometry)"]
-    E --> M
-    F --> M
-    N --> M
-```
+| `knobs` | How the layer selects a configuration |
+| --- | --- |
+| `None` | Use the configured fields and built-in defaults. |
+| `"cache"` | Read compatible offline results and use the capacity heuristic on a miss. |
+| Dictionary | Pin the supplied controls. |
+| `"auto"` | Replay compatible results. To search, warm up collectively inside `autotune_v2()` before graph capture. |
 
-The knobs split into two classes (`shims/sm100/cutedsl_megamoe/pre_unification/tuner.py`):
+BF16, BF16/MXFP8 and BF16/NVFP4 use the same controls with their own candidate
+sets. Selection belongs to the workspace. To change a captured workspace's
+configuration, create a new workspace and retain the old one for graph replay.
 
-- **correctness knobs** change a code path or the output and must be kept at
-the validated value: `mma_tiler_mnk`, `cluster_shape_mnk`,
-`token_back_mode`, `load_balance_mode`, `non_ubulk_fc2_store`, and
-`in_kernel_fc2_reduce` (ikr — makes the accumulation order
-nondeterministic); the knobs may select it, but only when the config sets
-`enable_in_kernel_fc2_reduce=True`, so leaving `enable_in_kernel_fc2_reduce`
-at `False` keeps the session bit-reproducible.
-- **perf knobs** are output-neutral and free to sweep: `group_hint`,
-  `flag_batch`, `epi_flag_batch`.
-
-A validity predicate (`tuner.is_valid`) mirrors the kernel team's
-`inference_solver.filter_invalid` rules, so sweeps only enumerate
-compilable combinations.
-
-### Detailed example: `sm100_nvfp4_nvfp4_bf16_cutedsl_legacy`
-
-**1. Default (**`knobs=None`**).** Use built-in defaults without reading tuning
-caches or running a search.
-
-**2. Cached (**`knobs="cache"`**).** The session resolves the knob cache first;
-on a miss it falls back to four measured token-count profiles keyed on the
-compile-time buffer capacity (`max_tokens_per_rank * world`):
-
-| bucket | profile |
-|---|---|
-| < 512 | small-batch latency: 128-wide N tile, `token_back_mode="epi_warps"` |
-| 512–1023 | mid: `reuse_dispatch_warps` |
-| 1024–2047 | mid-large: 256-wide N tile, `standalone_warps` |
-| ≥ 2048 | large throughput: `flag_batch=8`, `reuse_dispatch_warps` |
-
-`in_kernel_fc2_reduce` defaults to the value of `enable_in_kernel_fc2_reduce`
-
-**3. Pinned (**`knobs=dict`**).** E.g. a winner from the kernel team's tester
-sweep:
-
-```python
-Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-    intermediate_size=2048, top_k=8,
-    kernel_name="sm100_nvfp4_nvfp4_bf16_cutedsl_legacy",
-    knobs={"mma_tiler_mnk": (256, 128, 256), "cluster_shape_mnk": (2, 1, 1),
-           "token_back_mode": "reuse_dispatch_warps", "flag_batch": 8,
-           "group_hint": 512, "epi_flag_batch": (2, 4),
-           "load_balance_mode": "atomic_counter",
-           "in_kernel_fc2_reduce": False},
-)
-```
-
-**4. Automatic (`knobs="auto"`).** Warm up on every EP rank inside
-`autotune_v2()` to search. The retained NVFP4 grid has 12 deterministic choices,
-or 24 when in-kernel reduction is permitted. Compatible cached winners avoid a
-search. Replay misses use the existing capacity heuristic. Enabled tuning
-requires a matching capacity and live-token workload; replay retains compatible
-bucket fallback.
-
-Default timing is unchanged: retained NVFP4, BF16 and BF16/MXFP8 use three
-warmups and ten synchronized host-time samples; BF16/NVFP4 uses its existing
-private CUDA-graph event sampler. Each score is the maximum of rank-local
-medians. Explicit v2 measurement policies select the requested eager or graph
-timing instead. `graph_timing` overrides and v2 input bucketing are rejected.
-
-Selection belongs to the workspace. Later tuning replaces a captured default
-workspace while retaining its old storage for existing graphs. Explicit handles
-keep their storage; create another handle before changing a captured one.
-Steady prepared forwards do not repeat cache lookup or selector collectives.
-
-**5. Offline CLI (the intended production flow).** Run the same sweep outside
-the engine, with the production EP world size, GPU model, and geometry:
+For example, tune SM100 NVFP4 outside the engine using the deployment's EP
+world size and geometry.
 
 ```shell
 torchrun --nproc_per_node=4 -m flashinfer.moe_ep.tune \
-    --dtype nvfp4 --implementation legacy --kernel-variant inference \
+    --arch sm100 --dtype nvfp4 --kernel-variant inference \
     --hidden 7168 --intermediate 2048 \
     --num-experts 256 --topk 8 --max-tokens 8 512 2048
 ```
 
-Winners land in the JSON knob cache (default
-`~/.cache/flashinfer/moe_ep_knob_cache.json`; override or disable with
-`FLASHINFER_MOE_EP_KNOB_CACHE`), keyed by (device, dtype, world_size, hidden,
-intermediate, num_experts, topk, combine_dtype) plus a `max_tokens` bucket
-(exact bucket when present, else the smallest recorded bucket ≥ the request,
-else the largest below). The engine then constructs the layer with the
-explicit `knobs="cache"` and gets the tuned winner as a pure lookup — no
-compiles, no collectives, no timing on the hot path. Nondeterministic ikr
-candidates are excluded from the CLI sweep unless
-`--allow-nondeterministic` is passed.
-
-Measured results, methodology, and the full knob reference live in
-[shims/sm100/cutedsl_megamoe/TUNING.md](../../flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/TUNING.md).
+See the [Blackwell tuning notes](../../flashinfer/moe_ep/shims/sm100/cutedsl_megamoe/TUNING.md)
+and [managed tuner](autotuner_v2.md) for measurement and cache details.
 
 ## Layout
 
@@ -318,18 +225,11 @@ its `shim/` subpackage map to the same adapter package.
 | `kernel_src/blackwell_bf16_rank_major/` | `kernels/flashinfer/bf16_rank_major/` |
 | `cute_dsl/megamoe/bf16_nvfp4/` | `kernels/flashinfer/bf16_nvfp4/` |
 
-For example, `kernel_src.sm100.cutedsl_megamoe.shim.nvfp4` becomes
-`shims.sm100.cutedsl_megamoe.pre_unification.nvfp4`, with the common
-`flashinfer.moe_ep.` prefix. Raw source imports use the corresponding
-`kernels/` tree.
-
-Public `flashinfer.moe_ep` imports remain available. Unsuffixed SM100 NVFP4
-and MXFP8 selectors now select `sources/`; retained NVFP4 has the `_legacy`
-suffix. The `_next` selectors and deprecated `nvfp4_cutedsl` / `mxfp8_cutedsl`
-aliases are removed. Former `_next` tuning records retain their compatible
-identities through the rename. Records for the removed legacy MXFP8
-implementation do not apply to its replacement. Layout changes alone do
-not invalidate the unchanged implementations' tuning records.
+The SM100 NVFP4 and MXFP8 selectors use `sources/` in ordinary mode.
+Use the default `kernel_name` for each config. If migrating from an older
+implementation, prepare weights again from the original checkpoint and
+retune any pinned controls. The former `_next` implementations retain their
+compatible tuning records.
 
 Kernels register via `@register_split_kernel` / `@register_mega_kernel` when `backends` is imported; communication backends and comm fleets register when their `communication.py` / `fleet.py` is imported from `__init__.py`.
 
@@ -357,16 +257,20 @@ Kernels register via `@register_split_kernel` / `@register_mega_kernel` when `ba
 
 BF16, W4A4, W4A8, and W4A16 are supported through the unified compute path (`MoEConfig.quant` weight/activation `QuantFormat` pair); quantized activations are prepared in the bridge, and W4A8 optionally packs its MXFP8 payload before dispatch (see **Available backends**).
 
-### Batch-invariant BF16 MegaMoE
+### Batch-invariant MegaMoE
 
-Batch-invariant execution supports the SM100/SM103/SM107 BF16 CuTeDSL
-MegaMoE backend, selected explicitly through `MegaConfig`. SM107 requires native
-`sm_107a` compilation and a CUDA/CuTe launcher with oversized shared-memory
-support; multi-GPU NVLink execution also needs a Rubin-aware NCCL.
+Set `batch_invariant=True` on the existing CuTe DSL MegaMoE config. FlashInfer
+routes the layer's forward pass through `cudnn.MoeEp` rollout. This requires
+`nvidia-cudnn-frontend>=1.36.0`. For multi-GPU installation, see the
+[runbook](moe_ep_runbook.md#batch-invariant-megamoe).
+
+For example, given per-rank BF16 weights and a batch of `MoEEpTensors`, prepare
+the layer and its workspace on each EP rank before the first request.
 
 ```python
 from flashinfer.moe_ep import (
     MegaConfig,
+    MoEEpMegaLayer,
     Sm100_Bf16_Bf16_Bf16_Cutedsl_MegaMoeConfig,
 )
 
@@ -378,410 +282,113 @@ backend = MegaConfig(
         apply_routing_weights_before_fc2=True,
     ),
 )
+layer = MoEEpMegaLayer(bootstrap, fleet_params, weights, backend)
+try:
+    workspace = layer.create_workspace(fleet_params.max_tokens_per_rank)
+    layer.warmup(tensors, workspace=workspace)
+    output = layer.forward(tensors, workspace=workspace)
+finally:
+    layer.destroy()
 ```
 
-For fixed weights, per-token input values and precomputed routing IDs and
-weights, this mode preserves finalized output bits when the surrounding batch
-changes. The guarantee applies within the same GPU architecture, software and
-compiler versions, and EP topology and expert placement. Router computation is
-outside this API's guarantee. It does not promise bitwise agreement with regular
-MoE kernels, another backend, or another precision.
-Live routing IDs must name existing global experts or use `-1` for dropped
-slots. Dropped slots contribute zero, including when their unused routing
-weight is NaN; they do not read a prior invocation's combine cells.
+The native tuning cache never supplies a BI plan. If cuDNN is unavailable
+or a configuration is unsupported, the layer raises an error.
 
-Batch-invariant mode disables in-kernel FC2 atomic reduction and uses an ordered
-finalizer. `FinalizeMode.NONE` selects a separate deferred-output numerical class;
-its buffer and routing-weight contract is described below.
-Permitted tile geometries preserve the same ordered K16 accumulation,
-activation and routing-weight placement. In particular,
-`apply_routing_weights_before_fc2` selects a numerical calculation: keep its
-value fixed when comparing batches. Create a new layer to change numerical
-settings after construction; mutating a configuration does not update an
-existing layer's compiled plans or captured graphs. Autotune, cached knobs and
-heuristic fallbacks must all satisfy the batch-invariant configuration restrictions.
-Changing communication scheduling alone may remain eligible where it preserves
-that calculation.
+For a fixed token, changing the size, contents or order of the surrounding
+batch preserves the bits of its finalized output. Keep the token's inputs,
+ordered routes and scores, expert weights and scales, activation settings,
+GPU architecture, software stack, EP topology and expert placement fixed.
+Router computation is outside this guarantee. For comparison with training,
+use the same cuDNN format, quantization, clamp and routing-weight placement.
+cuDNN provides a matching training forward for BF16 and matching MXFP8
+operands. FlashInfer uses the rollout API for all formats.
 
-The tile family admits M128/M256, N128/N256 and K64/K128/K256. M128 uses one CTA
-with `cluster_shape_mnk=(1, 1, 1)`; M256 uses paired CTAs with
-`cluster_shape_mnk=(2, 1, 1)`. Tile K must divide both hidden and intermediate
-sizes after rounding each up to 64, preserving the original padded K16 trace.
-Every selected plan must fit at least one A/B pipeline stage in shared memory:
-232448 bytes per CTA on SM100/SM103 or 334848 bytes in SM107 oversized mode.
-`flag_batch=1`, `epi_flag_batch=(1, 1)` and `group_hint=None` remain fixed.
-Static and atomic-counter task assignment and the three token-back carriers
-remain eligible, giving up to 72 plans before shape and resource filtering.
-Integer task counters do not accumulate output values. An unrecognized knob or
-numerical implementation is rejected rather than silently admitted.
+#### Formats and routing
 
-An `AutoConfig` containing a batch-invariant candidate rejects ordinary or
-unsupported candidates and candidates with different numerical recipes, expert
-geometry or routing-weight placement, even with a pinned candidate index.
-Candidate selection cannot silently fall back to an ordinary calculation.
-A backend must also implement the complete-EP selection contract before it can
-participate in that outer selection.
+The size columns give required multiples of the hidden and post-SwiGLU
+intermediate widths. The supported GPUs are SM100, SM103 and SM107 unless
+indicated. Select the config for the target architecture with the matching
+activation, weight and output types. The `Sm100` BF16-activation configs
+also run on SM107.
 
-#### Arithmetic fingerprint and Lean model
-
-The arithmetic receipt is available as `layer.batch_invariant_fingerprint`
-(`None` in ordinary mode) and without constructing a layer:
-
-```python
-from flashinfer.batch_invariant import fingerprint
-
-receipt = fingerprint(
-    "megamoe_bf16",
-    hidden=hidden_size,
-    intermediate=intermediate_size,
-    top_k=top_k,
-    num_experts=num_experts,
-    apply_routing_weights_before_fc2=True,
-    gate_up_clamp=None,
-    arch="sm_100",  # sm_103 / sm_107 also supported; defaults to the active device
-)
-```
-
-`moe_ep/batch_invariant/spec.py` builds ordered terms for the actual computation:
-K64 stages containing four BF16 K16 MMA steps (including padded steps and a
-distinct first-step initializer), the FP32 activation and its NaN-propagating
-clamps, the BF16 handoff and FC2 wire, and the fixed slot-order FP32 sum or FMA.
-The BI activation runs this same chain through a device backend with pinned
-`ex2.approx.ftz.f32`, `rcp.approx.ftz.f32` and RN/no-FTZ ALU operations.
-As in ordinary MegaMoE, the effective clamp is `abs(gate_up_clamp)`, so opposite
-signs of the same clamp magnitude share a receipt. FP32 constants are identified
-by bits, including the negative-zero lower bound of a zero clamp.
-Early and late routing-weight placement have different fingerprints. All
-admitted tile/schedule/carrier plans of one calculation share one fingerprint. Batch,
-capacity, packing order and pointers are absent from the receipt; input and
-weight values and ordered routing slots remain runtime inputs.
-
-The digest binds component terms and their composition rather than expanding a
-full dense FFN expression. It is a specification identifier, not a source hash or
-a proof certificate. Admission-policy version 3 caches also match this arithmetic
-digest; older-policy entries and entries with a missing or mismatched digest
-are not reused. The arithmetic specification remains version 1.
-
-`batch_invariant/lean/BIKernels/MegaMoE.lean` proves the K64-to-K16 lowering,
-configuration agreement, token permutation/sub-batch invariance and logical
-placement preservation under an inverse address map, unique logical cells and
-correct publication of their values. Generated
-cases couple the Python and Lean S-expressions; the project axiom checker rejects
-`sorry` and any new axiom outside the existing policy. The model does not verify
-the internals of MMA or approximate instructions, compiler lowering, CUDA memory
-ordering, barriers or remote communication. Those remain hardware assumptions
-checked by independent device conformance and the cross-plan/batch GPU suite.
-NaN payloads are not interpreted by the exact CPU arithmetic model; device
-scalar/packed agreement checks their observed representations separately.
-
-From the repository root, regenerate and check the formal cases with:
-
-```bash
-python -m flashinfer.moe_ep.batch_invariant.lean_cases
-pytest tests/batch_invariant/test_megamoe_lean.py
-pytest tests/moe_ep/test_bf16_megamoe_spec.py
-pytest tests/moe_ep/test_bf16_megamoe_batch_invariant.py --full
-```
-
-The Lean build, conformance executable and axiom-policy checks run when the
-pinned Lean toolchain is installed; without it, the generated-file consistency
-test still runs. Keep a fingerprint with its FlashInfer/compiler versions,
-architecture, EP topology and expert placement when recording an output receipt.
-
-### Batch-invariant NVFP4 MegaMoE
-
-Set `batch_invariant=True` on
-`Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig` or
-`Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig`. The mode reuses the existing
-legacy, standard and GenPhase kernels with explicit arithmetic branches.
-SM100/SM103 and SM107 have separate receipts; cross-architecture output
-equality is outside the guarantee. The numerical implementation is also part
-of the receipt, so legacy, standard and GenPhase candidates are not mixed.
-
-The geometry allowlist is explicit; the alternative K stages below apply only
-to standard inference and compatible shapes:
-
-| Architecture | Implementation | Tile M/N/K | Cluster M/N | Instruction K |
+| Activations | Weights | Hidden | Intermediate | Additional requirements |
 | --- | --- | --- | --- | --- |
-| SM100/SM103 | legacy | 256/128/256 | 2/1 | 64 |
-| SM100/SM103 | standard | 256/128/128 or 256/128/256 | 2/1 | 64 |
-| SM100/SM103 | GenPhase | 256/128/256 | 4/1 | 64 |
-| SM107 | standard | 256/128/256 or 256/128/512 | 2/1 | 128 |
-| SM107 | GenPhase | 256/128/256 | 4/1 | 128 |
+| BF16 | BF16 | 32 | 64 | |
+| NVFP4 | NVFP4 | 64 | 64 | |
+| MXFP4 | MXFP4 | 128 | 128 | SM107 |
+| MXFP8 E4M3 | MXFP4 | 128 | 128 | |
+| MXFP8 E4M3 or E5M2 | Same as activations | 128 | 256 | Early routing |
+| BF16 | NVFP4 (W4A16) | 32 | 64 | CuTe DSL CUDA compiler 13.2+ |
+| BF16 | MXFP8 E4M3 or E5M2 (W8A16) | 32 | 64 | CuTe DSL CUDA compiler 13.0+, early routing |
 
-BI pins the MMA N descriptor and matching peer-CTA input mapping instead of
-changing instruction shape with the number of live tokens. Each accumulator
-uses one initialization instruction followed by ordered native K steps,
-including the selected stage's zero padding. Standard SwiGLU, the FP32 global
-scale multiplications, the per-16 E4M3 scale and E2M1 conversion, and the BF16
-FC2 wire follow the shared ordered specification. Separate finalization starts
-at +0 and visits every original route slot, using add for early routing weights
-or FMA for late weights. Invalid slots replace both operands with zero before
-the operation, without reading stale payloads.
+Set `kind="mxfp8_e4m3"` or `"mxfp8_e5m2"` for matching MXFP8 operands.
+W8A16 uses `"bf16_mxfp8_e4m3"` or `"bf16_mxfp8_e5m2"`.
+Early routing applies scores before FC2. Where configurable,
+`apply_routing_weights_before_fc2=False` applies them during combine.
 
-The core computation takes packed NVFP4 values and their block scales as inputs.
-The specification also describes the optional BF16 input staging to that
-boundary. BI staging always uses the fixed fused offline recipe; it does not
-fall back to a different Torch quantizer. It requires aligned contiguous CUDA
-BF16 activations and routing tensors. Prequantized callers provide the packed
-inputs and scales directly. Weight preprocessing stays outside the batch-varying
-execution; weights, scales, routing and global scale tensor values must remain
-the same when comparing batches.
+Use equal contiguous expert shards, `1 <= top_k <= min(32, num_experts)`
+and a per-rank capacity of 1 to 65536 tokens. Route IDs name global experts.
+FlashInfer translates a dropped slot (`-1`) to expert zero with score zero
+before calling cuDNN. W4A16 and W8A16 support at most 32 ranks in one NVLink
+domain and require `4 * max_tokens_per_rank * top_k * num_experts <= 2**31`.
 
-Both routing-weight placements and `gate_up_clamp` are supported as separate
-numerical classes. The three per-expert FP32 scale tensors remain runtime
-inputs; omitted public values become tensors of ones. The calibrated
-`input_norm_const` is part of the receipt. Custom SwiGLU and SiTU are distinct
-classes. Blackwell legacy and standard additionally admit per-token FC1 scales.
-Legacy and standard admit quantized combine wires; deferred output and CAKE have
-the narrower ABI restrictions in the numerical-variant table below. In-kernel
-atomic FC2 reduction remains rejected. Default and persistent ordered
-finalization are supported where the backend exposes them; GenPhase retains
-default finalization and its epilogue carrier. Integer task assignment and
-admitted carriers may vary without changing the receipt; flag batching remains
-fixed. Additional K stages must preserve both original padded extents.
-Autotune candidates, cached winners and pooled
-workspaces are checked against this same policy and arithmetic fingerprint.
+#### Weights, activation staging and lifetime
 
-`layer.batch_invariant_fingerprint` returns the actual receipt. A device-free
-query supplies the architecture and implementation explicitly:
-
-```python
-from flashinfer.batch_invariant import fingerprint
-
-receipt = fingerprint(
-    "megamoe_nvfp4", hidden=384, intermediate=192, top_k=3, num_experts=4,
-    arch="sm_100", implementation="legacy", input_norm_const=1.7,
-    apply_routing_weights_before_fc2=True, gate_up_clamp=2.5,
-)
-```
-
-`moe_ep/batch_invariant/nvfp4_spec.py` and the independent Lean model describe
-the compositional trace. Generated cases compare their ordered terms, including
-input/FC1 quantization, native K steps and masked finalization. As with BF16,
-opaque MMA and approximate-instruction semantics, generated CUDA and distributed
-publication require device validation. Tests compare output representations
-across batches, plans and graph replays within each class; numerical oracles
-check accuracy separately. Keep software/compiler versions and the fixed EP
-topology/expert placement with every receipt.
-
-### Batch-invariant MXFP4 MegaMoE
-
-Set `batch_invariant=True` on the existing MXFP4-weight configs. Blackwell
-SM100/SM103 supports MXFP8 E4M3 activations with MXFP4 weights
-(`quant_kind="mxfp4_mxfp8"`); Rubin SM107 additionally supports MXFP4 activations
-(`quant_kind="mxfp4"`). Both standard and GenPhase reuse their existing kernel
-folders. Blackwell mixed GenPhase uses
-`Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig(kind="mxfp4_mxfp8", kernel_variant="genphase", batch_invariant=True)`;
-the dedicated `Sm100_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig` selects standard.
-Rubin uses `Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig` or
-`Sm107_Mxfp4_Mxfp4_Bf16_Cutedsl_MegaMoeConfig`. Rubin GenPhase retains its
-explicit cluster `(4, 1)` and bulk FC2 requirements.
-
-The allowlist fixes M256/N128, one paired-CTA instruction group, and
-hidden/post-activation intermediate widths divisible by 128:
-
-| Architecture | Quantization kind | Instruction K | Stage K | Standard / GenPhase cluster |
-| --- | --- | --- | --- | --- |
-| SM100/SM103 | MXFP4 weights / MXFP8 E4M3 activations | 32 | 128 or 256 | `(2, 1)` / `(4, 1)` |
-| SM107 | MXFP4 weights / MXFP8 E4M3 activations | 64 | 128 or 256 | `(2, 1)` / `(4, 1)` |
-| SM107 | MXFP4 weights / MXFP4 activations | 128 | 256 or 512 | `(2, 1)` / `(4, 1)` |
-
-Each native MMA fold keeps its initialization instruction, K order and full
-stage padding. FC1 quantization uses UE8M0 scales per 32 values, with a fixed
-logical low-half/high-half amax order, explicit round-up scale conversion,
-BF16 scale round-trip, approximate reciprocal and soft mask. BF16 input
-staging has its own specified normal-scale floor and omits that soft mask.
-BI always uses the pinned fused stager for aligned contiguous inputs; a
-prequantized caller supplies the packed data and scales directly. Hardware
-E2M1 conversion preserves negative zero, including when a negative value rounds
-to zero; a Torch numerical quantizer may encode that zero with the other sign.
-
-Standard/custom SwiGLU, SiTU, optional SwiGLU clamp and early/late routing
-weights are separate numerical classes. MX classes do not accept NVFP4's
-global normalization or per-expert alpha/norm tensors. Standard inference admits
-quantized combine; Blackwell standard additionally admits BF16 deferred output.
-IKR, CAKE, N64/N256, mixed-CGA launches and non-default flag batching remain
-rejected. Integer task assignment and admitted carriers may change. The second
-K value in the table is a standard-only alternative with equal-padding and
-output-mode guards; GenPhase keeps its first K. Blackwell standard also admits
-its existing persistent live-count finalizer; Rubin retains its existing
-finalization interface.
-
-`layer.batch_invariant_fingerprint` returns the actual receipt. The public
-query uses `fingerprint("megamoe_mxfp4", hidden=, intermediate=, top_k=,
-num_experts=, arch=, quant_kind=, implementation=,
-apply_routing_weights_before_fc2=, gate_up_clamp=)`. Quantization kind,
-architecture, implementation and routing-weight placement define distinct
-classes. Batch size, capacity and eligible scheduling choices are excluded.
-Autotune, native/managed caches and pooled workspaces keep this numerical
-identity; existing NVFP4/BF16 receipts remain unchanged.
-
-`moe_ep/batch_invariant/mxfp4_spec.py` and its independent Lean model describe
-15 ordered components. Their equality does not prove generated CUDA or remote
-publication. Device tests separately check component semantics, bitwise batch/
-plan/graph consistency and whole-operator numerical accuracy. As for NVFP4,
-keep weights, scales, routing, compiler/software versions, EP topology and
-expert placement fixed when comparing the same token across batches.
-
-### Batch-invariant MXFP8 MegaMoE
-
-W8A8 supports both `kind="mxfp8_e4m3"` and `kind="mxfp8_e5m2"`, with
-block-32 UE8M0 scales and BF16 output. Set `batch_invariant=True` on
-`Sm100_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig` or
-`Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig`. Blackwell's unsuffixed selector
-uses standard inference; set `kernel_variant="genphase"` for GenPhase.
-The older MXFP8 implementation is no longer included. Rubin uses inference
-or GenPhase, with the existing explicit `(4, 1)` cluster and bulk FC2 settings
-for GenPhase.
-
-The allowlist requires hidden and post-activation intermediate widths
-divisible by 128 and top-k in `[1, 32]`. Standard/custom SwiGLU and SiTU have
-separate receipts. It pins the following MMA geometry:
-
-| Architecture / provider | M / N / stage K | Native instruction K | Cluster |
-| --- | --- | --- | --- |
-| SM100/SM103 standard / GenPhase | 256 / 128 / 128 (standard also 256) | 32 | `(2, 1)` / `(4, 1)` |
-| SM107 standard / GenPhase | 256 / 128 / 128 (standard also 256) | 64 | `(2, 1)` / `(4, 1)` |
-
-Standard and GenPhase admit early and late routing. Their paired-half recipe
-differs from the retired MXFP8 implementation, so its receipts cannot be reused.
-Each receipt fixes MMA initialization, K order,
-full stage padding, activation/scale conversion and ascending top-k reduction.
-BF16 input staging always uses the specified fused normal-scale-floor recipe,
-including on Blackwell where ordinary W8A8 can use the full UE8M0 range.
-Prequantized inputs bypass this stager and retain the supplied bytes/scales.
-
-Standard admits grouped grid-stride, grouped atomic and
-phase-interleaved atomic assignment with three carriers. GenPhase keeps its
-existing admitted scheduling interface. None of these changes the receipt.
-Standard inference additionally admits an equal-padding K256 stage and
-quantized combine, using a BF16-first encoder. BF16 deferred output is available
-on Blackwell standard. Other tile changes, mixed clusters, IKR, CAKE, global normalization/
-alpha tensors and non-default flag batching remain rejected. Blackwell
-standard retains its persistent live-count finalizer. Autotune, cache
-hits and heuristic fallbacks pass the same admission checks.
-
-Query `fingerprint("megamoe_mxfp8", hidden=, intermediate=, top_k=,
-num_experts=, arch=, quant_kind=, implementation=,
-apply_routing_weights_before_fc2=, gate_up_clamp=)` or read
-`layer.batch_invariant_fingerprint`. E4M3/E5M2, architecture, provider and
-routing placement define distinct numerical classes. Existing BF16, NVFP4 and
-MXFP4 receipts do not change.
-
-`mxfp8_spec.py` and its independent Lean model define ordered arithmetic
-components; their equality does not prove generated CUDA or communication.
-Native device tests separately check those components, whole-operator accuracy
-and bitwise batch/plan/graph consistency. Comparisons require fixed input,
-weights/scales, routing, software/compiler, EP topology and expert placement.
-
-### Numerical variants and output contracts
-
-The default SwiGLU/BF16-wire/finalized recipes retain their existing arithmetic
-fingerprints. The following options select additional ordered recipes:
-
-| Option | BI support | Numerical identity |
-| --- | --- | --- |
-| Custom SwiGLU | BF16, NVFP4, MXFP4, MXFP8 and A16 providers | Both `swiglu_alpha` and `swiglu_beta`; MiniMax uses 1.702 and 1.0 |
-| SiTU | The same families, with required `situ_beta` and optional `situ_linear_beta` | Bounded and unbounded up branches are distinct |
-| Per-token FC1 scale | NVFP4 Blackwell legacy/standard | Presence is static; FP32 values are runtime per-token inputs |
-| `combine_dtype="nvfp4"` or `"mxfp8"` | Standard block-scaled inference; Blackwell legacy NVFP4 | Each wire has its own encoder, scale, decode and slot-fold terms |
-| `FinalizeMode.NONE` | BF16, A16 and Blackwell legacy/standard block-scaled BF16 combine | Deferred numerical class; quantized-wire deferred output is rejected |
-| `FinalizeMode.CAKE` | Blackwell standard NVFP4, early routing, BF16 combine, H4096/top-k6, capacity 256/4096 | Same finalized arithmetic receipt as DEFAULT |
-
-Admission is provider-specific: GenPhase keeps BF16 combine and default
-finalization; Rubin block-scaled providers do not expose the Blackwell deferred
-ABI. In-kernel floating-point atomic reduction remains disabled in every BI
-class. New modes do not relax the existing dtype, geometry or transport ABI.
-
-A receipt records the FP32 coefficient bits actually emitted, including
-host-folded coefficients. The specification preserves separate rounding and
-operand association, so explicitly setting SwiGLU `(alpha=1, beta=0)` does not
-collapse into the default recipe. SiTU retains its expanded exp2/reciprocal
-chain. Per-token NVFP4 scaling first computes the RN product of token scale and
-expert alpha, then applies the specified FC1 activation chain. Keep numerical
-settings fixed for a layer; the tuner only varies admitted physical plans.
-
-Quantized return wires are distinct from the FC1 activation quantizer. NVFP4
-uses per-16 scale/data and MXFP8 return uses E4M3 data with per-32 UE8M0 scale,
-even when the input/weight format is E5M2. Native producers canonicalize logical
-hidden order before amax. Finalization seeds +0 and visits every original slot;
-it masks payload, scale and score before loading invalid cells. Provider-specific
-FP32-versus-BF16 producer boundaries remain explicit in the receipt.
-
-Deferred output returns per-route numerical partials and their routing weights.
-BI wrappers clear the physical BF16 partial buffer before every launch and
-return +0 weights for invalid routes, including masked NaN scores. Their row-map
-indices describe physical placement, so compare numerical partials at the same
-logical token/slot after applying that map. An external reducer is outside the
-deferred class's guarantee. Use DEFAULT/PERSISTENT or the admitted BI CAKE
-specialization for a complete finalized-output guarantee. CAKE's BI specialization
-uses the same +0 seed, ascending slot additions and lazy route mask as the
-specified early-routing finalizer; ordinary CAKE keeps its existing path.
-
-For an alternative standard K stage, both
-`ceil(hidden / newK) * newK == ceil(hidden / canonicalK) * canonicalK` and the
-same equality for post-activation intermediate size must hold. Native K,
-initialization, M256/N128 and paired-CTA ownership remain fixed; no zero MMA is
-removed as an assumed identity. This first extended K set requires BF16 combine
-without per-token FC1 scaling. New K stages do not expand the GenPhase or legacy
-geometry set. Policy/cache version changes permit a fresh candidate search while
-leaving existing default arithmetic receipts unchanged.
-
-### Batch-invariant W4A16 and W8A16 MegaMoE
-
-Set `batch_invariant=True` on
-`Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig` (W4A16), or
-`Sm100_Bf16_Mxfp8_Bf16_Cutedsl_MegaMoeConfig` with
-`kind="bf16_mxfp8_e4m3"` / `"bf16_mxfp8_e5m2"` (W8A16). These entrypoints
-compile natively on SM100, SM103 and SM107. Weights are decoded and multiplied
-by their block scale in BF16 before dense K16 MMA, rather than using native
-block-scaled MMA. These are three additional numerical families.
-
-| Family | Fixed tile M/N/K | Weight data / block scale | FC1 routing weights |
-| --- | --- | --- | --- |
-| W4A16 | 256/128/256 | E2M1 / per-16 E4M3 | Early or late |
-| W8A16 E4M3/E5M2 | 256/128/128 | E4M3 or E5M2 / per-32 UE8M0 | Early only |
-
-The actual instruction N and paired TMA split stay fixed at 128, including
-small batches. W4A16 BI requires the CUDA 13.2+ native BF16 decoder; older
-FP16-intermediate decoder implementations remain outside this class. W4A16
-always applies its expert FP32 FC1/FC2 alphas after each MMA and before the
-specified output conversion. Optional `fc1_norm_const` multiplies the completed
-activation after early routing weights and before the BF16 FC1 handoff, without
-implicitly compensating FC2 alpha. Normalization presence must be selected when
-constructing the BI layer; values remain runtime inputs.
-
-Both families admit custom SwiGLU/SiTU and BF16 deferred output. A16 schedules
-may use static or integer atomic-counter task assignment and `epi_warps` or
-`reuse_dispatch_warps` return. Their tile, cluster `(2,1,1)`, flag batching,
-group hint and pipeline setup remain pinned; overlapping accumulators, standalone
-return warps and floating-point atomic reduction are rejected.
-Shared W8A16 also supports `FinalizeMode.PERSISTENT` with a borrowed device
-live-count tensor on SM100, SM103 and SM107, using the same finalized arithmetic
-receipt as DEFAULT.
-
-Read `layer.batch_invariant_fingerprint`, or query
-`fingerprint("megamoe_w4a16", ...)`, `fingerprint("megamoe_w8a16_e4m3", ...)`
-or `fingerprint("megamoe_w8a16_e5m2", ...)`. Supply the geometry, expert count,
-architecture, numerical activation parameters and `output_mode`; W4A16 also
-has the static `handoff_norm` flag. A16 receipts, architectures and early/late
-classes are distinct from the existing BF16 and W4A4/W8A8 receipts.
-
-`a16_spec.py` and the independent A16 Lean model fix decoded-weight MMA operand
-roles (A=weight, B=activation), padded K16 initialization/accumulation, expert
-scales, activation, BF16 handoff and finalization. `NumericalVariants`,
-`CombineWire` and `QuantizedStagePartition` add coefficient-bit, return-wire and
-K-regrouping proofs. Generated pins and executable conformance compare the full
-ordered terms; opaque hardware operations and distributed publication still
-require native GPU and physical EP conformance.
+- Pass a canonical `MoEWeightPack`. Direct Mega layers use FC1 rows in
+  `[gate, up]` order. With `AutoConfig`, use the unified `[up, gate]`
+  order described in [Complete EP selection](#complete-ep-selection).
+  For prequantized weights provide both unswizzled scale planes. NVFP4 uses
+  one E4M3 scale per 16 values, including the full dequantization factor.
+  MX formats use one E8M0 scale per 32 values. Use the standard
+  `PrequantizedMoEWeights` returned by `MoEWeightPack`. Specialized packs
+  such as `Nvfp4MoEWeights` and `Nvfp4WeightPack` carry separate global
+  scales and are rejected. Folding an arbitrary FP32 multiplier into E4M3
+  can change the weights.
+- For quantized activations, pass BF16 `hidden_states` with the default
+  `MegaConfig.quantize_input=True`, or supply prequantized `hidden_states`
+  and `scales` with `quantize_input=False`.
+- Use standard SwiGLU, optional `gate_up_clamp`, BF16 combine and finalized
+  BF16 output. Leave `fc1_alpha`, `fc2_alpha` and `fc1_norm_const` unset for
+  unit global multipliers. Where available, use `FinalizeMode.AUTO` or
+  `FinalizeMode.DEFAULT`. The layer rejects shared experts, custom activation
+  coefficients, SiTU, per-token activation scales and deferred finalization.
+  The default result is owned. To copy it into an existing buffer, set
+  `MoEEpTensors.output`. Workspace output views, direct writes to caller
+  memory and shared scratch groups are unavailable. Use
+  `create_workspace()` for each capacity.
+- Rebuild transformed weights from the original pack when migrating. For
+  `preprocess_weights=False`, reuse `get_transformed_weights()` from a
+  matching cuDNN-backed layer. The old providers' layouts are incompatible.
+  Each workspace keeps a cuDNN operator and its packed weights in addition
+  to the source tensors. Inference tensors without version counters are
+  copied once at initialization. Keep weights fixed through graph replay.
+  Warm up and recapture after changing weights.
+- Set `batch_invariant` directly on the kernel config. cuDNN uses its
+  default plan for `knobs=None`, `{}`, `"auto"` or `"cache"`. Explicit
+  FlashInfer launch knobs, `kernel_variant="genphase"` and `NosyncOptions`
+  are unsupported. Read `layer.batch_invariant_fingerprint` for the current
+  arithmetic contract.
+- Warm up each workspace and input profile eagerly on every EP rank before
+  CUDA graph capture. Keep weights, the layer, workspaces and captured
+  buffers alive through the last replay. Call `layer.destroy()` on every
+  rank before tearing down the process group.
+- When capturing only `compute_staged()`, call `stage_inputs()` on the same
+  workspace with the captured token count before each replay. Order staging
+  and replay on the stream so the next batch cannot overwrite live inputs.
+  Staging reserves one set of activation, scale (if present) and routing
+  buffers sized to workspace capacity. Captured buffers remain allocated
+  until workspace destruction. Capturing a full `forward()` needs no
+  persistent staging buffers.
+- Use the same CUDA device and ordered EP membership throughout the process.
+  cuDNN keeps its process runtime alive across operator closes. Let cuDNN
+  initialize NVSHMEM for subgroups. If an external owner initialized
+  NVSHMEM for WORLD, keep it alive through the last use of cuDNN in the
+  process. Avoid finalizing and restarting that runtime between layers.
 
 ### Strict batch-invariant qualification
 
-The focused entrypoint combines Lean conformance and the axiom-policy check,
-public outer-selection contracts and a two-rank preparation-failure regression
-with native whole-operator accuracy, batch/plan/graph invariance, representative
-numerical variants, K stages and physical EP tests:
+Run the public API checks and compare FlashInfer rollout against cuDNN on
+one GPU and a physical EP group.
 
 ```bash
 python tests/moe_ep/qualify_batch_invariant.py \
@@ -789,17 +396,12 @@ python tests/moe_ep/qualify_batch_invariant.py \
     --output-dir ../tmp/megamoe-bi-qualification
 ```
 
-Use `sm_103` or `sm_107` for those native targets. `--suite host` runs without
-visible GPUs but requires the pinned Lean toolchain. It does not repeat the
-individual helper and arithmetic-component unit suites. `--suite single` requires
-one native GPU; `--suite multi` launches two, four or eight physical peer-access
-GPUs through `torchrun`. The runner records per-rank results and rejects skips,
-missing dependencies, empty runs and selected source files with no passing
-cases. Unsupported architecture/provider combinations are explicitly deselected
-before execution. A source-tree `.lake` directory is not needed: the host stage
-copies Lean sources into the chosen output directory before building.
-The normal e2e matrix uses representative numerical combinations; direct pytest
-invocations with `--full` can additionally expand scheduling and capacity checks.
+Use `sm_103` or `sm_107` for those native targets. `--suite host` exercises
+the adapter without visible GPUs. `--suite single` requires one native GPU.
+`--suite multi` launches two, four or eight peer-accessible GPUs through
+`torchrun`. The runner records per-rank results, deselects unsupported
+formats before execution and rejects skips, missing dependencies or empty
+runs. See [the test runner guide](../development/testing.md#megamoe-batch-invariant-qualification).
 
 ### Complete EP selection
 
@@ -813,8 +415,8 @@ Routing-weight placement, the NVFP4 activation recipe and the combine format
 must also agree. In particular, mixing a split candidate with Rubin Mega
 requires `apply_routing_weights_before_fc2=False` and `combine_dtype="bf16"`.
 Ordinary outer selection requires the default SwiGLU constants, matching the
-split-candidate contract. Direct Mega execution retains its custom constants;
-BI outer selection admits explicit activation recipes through their fingerprint.
+split-candidate contract. Batch-invariant Mega candidates also require
+standard SwiGLU.
 Candidate preparation converts native weight layouts before tuning. Mega
 candidates use the shared BF16/W4A16/W8A16 adapters and Blackwell/Rubin
 block-scaled adapters, including next standard/GenPhase quantized providers.
@@ -826,16 +428,11 @@ Raw allocator callbacks and CUDA stream handles carry process-local addresses
 and are not supported in automatic-selection cache contracts. The built-in
 `FleetAlgoKnobAllocator(torch_caching=True)` remains serializable.
 
-BI outer selection admits only BI candidates with the same arithmetic
-fingerprint. Canonical BF16 input/weight sources and finalized BF16 output are
-required. Candidates also share the same rank-local transformed-weight and
-configuration-tensor sources, including expert alpha/norm tensors; equal-valued
-clones are different sources. Scalar settings preserve their FP32 bit identity,
-including signed zero. Runtime tensor values are not included in the arithmetic
-fingerprint. Complete-forward timing records are isolated from kernel-only
-records, including native cache entries. Standard and GenPhase recipes have
-different fingerprints, so BI `kernel_variant="auto"` remains rejected; use
-explicit variants and numerically compatible candidates.
+An `AutoConfig` containing a batch-invariant candidate requires every candidate
+to use batch-invariant cuDNN rollout with the same arithmetic fingerprint.
+Use canonical BF16 inputs and weights and finalized BF16 output. Candidates
+must agree on `quantize_input` and `preprocess_weights` and share the same
+`transformed_weights` object if supplied.
 
 ```python
 from flashinfer import autotune_v2
@@ -1056,7 +653,8 @@ classDiagram
     SplitKernelBackend <|-- FusedMoeSplitKernelBackend
     SplitKernelBackend <|-- IdentitySplitKernelBackend
     MegaKernelBackend <|-- DeepGemmMegaKernelBackend
-    MegaKernelBackend <|-- Nvfp4CutedslMegaKernelBackend
+    MegaKernelBackend <|-- StandardNvfp4Backend
+    MegaKernelBackend <|-- CudnnMegaKernel
     MegaKernelBackend <|-- StandardMxfp8Backend
 ```
 
@@ -1159,12 +757,13 @@ See the [runbook's mega-kernel walkthrough](./moe_ep_runbook.md#adding-a-new-meg
 
 See the [runbook's build & test section](./moe_ep_runbook.md#build--test-environment) for the container setup and per-target requirements.
 
-`tests/moe_ep/run_tests.sh [unit|oracle|oracle_sm90|oracle_sm107|qualify_sm107|multirank|sm90_push|sm90_bf16_push_cake|split_path_correctness_{bf16,nvfp4,ht}|mega|mega_sm90|mega_sm107|mega_sm120_cake|smoke|ft|all]`:
+`tests/moe_ep/run_tests.sh [unit|oracle|oracle_sm90|oracle_sm107|qualify_sm107|qualify_bi|multirank|sm90_push|sm90_bf16_push_cake|split_path_correctness_{bf16,nvfp4,ht}|mega|mega_sm90|mega_sm107|mega_sm120_cake|smoke|ft|all]`:
 
 - **unit** — host-only pytest (mocks + single-GPU; no multirank)
 - **oracle** — single-GPU torch-oracle correctness for every SM100 compute path (see **Torch oracles** below)
 - **oracle_sm90** — single-GPU (Hopper) torch oracle for the sm90_fp8_fp8_bf16_pull_cutedsl (FP8) and sm90_bf16_bf16_bf16_pull_cutedsl (BF16) mega kernels
 - **oracle_sm107** — single-GPU (Rubin) torch oracle and boundary tests for NVFP4, MXFP8 E4M3, and MXFP8 E5M2
+- **qualify_bi** — [strict cuDNN MegaMoE qualification](#strict-batch-invariant-qualification) on the host, one GPU and a physical EP group
 - **qualify_sm107** — strict Rubin host, single-GPU, and multirank qualification, rejecting skipped/empty tests and OOMs; see the [qualification runbook](moe_ep_sm107_qualification.md)
 - **multirank** — 4-GPU split path: `test_moe_ep_layer_multirank.py` + `test_split_kernels.py` over NCCL-EP (and NIXL-EP when built)
 - **split_path_correctness_{bf16,nvfp4,ht}** — 4-GPU split-path numerics (LL EXPERT_MAJOR + RANK_MAJOR / NVFP4 / HT FLAT) vs a single-process `MoELayer` reference (Blackwell)

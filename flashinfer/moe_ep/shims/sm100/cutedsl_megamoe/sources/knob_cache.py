@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from flashinfer.moe_ep.core.tuning import select_token_entries, token_bucket_sort_key
+from flashinfer.moe_ep.shims._cache_compat import is_native_record, normalized_contract
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning import (
     knob_keys,
     is_valid_sm100_knobs,
@@ -78,25 +79,6 @@ def _key(config, device: str | None = None) -> dict:
         spec.pop("shared_expert", None)
     if spec.get("provider") == "cutedsl_megamoe":
         spec.pop("provider")
-    if getattr(config, "batch_invariant", False):
-        from flashinfer.moe_ep.backends.mega.kernel.sm100.common.block_scaled_batch_invariant import (
-            block_scaled_batch_invariant_version,
-            block_scaled_batch_invariant_fingerprint,
-        )
-
-        spec["batch_invariant_version"] = block_scaled_batch_invariant_version(config)
-        spec["batch_invariant_fingerprint"] = block_scaled_batch_invariant_fingerprint(
-            config
-        )
-    else:
-        for name in (
-            "batch_invariant",
-            "input_norm_const",
-            "has_fc1_alpha",
-            "has_fc2_alpha",
-            "has_fc1_norm_const",
-        ):
-            spec.pop(name, None)
     return dict(
         backend_revision=_REVISION
         if config.kernel_variant == "genphase"
@@ -145,8 +127,9 @@ def _without_capacity(key):
 
 
 def _matches(entry, key, *, allow_capacity_fallback=False):
-    if not isinstance(entry, dict):
+    if not isinstance(entry, dict) or not is_native_record(entry):
         return False
+    entry = normalized_contract(entry, key)
     if allow_capacity_fallback:
         entry, key = _without_capacity(entry), _without_capacity(key)
     return all(entry.get(name) == value for name, value in key.items())
@@ -364,8 +347,10 @@ def write_record(entry, *, overwrite=True):
             data = _read(path)
 
             def same_profile(saved):
+                saved = normalized_contract(saved, entry)
                 return (
                     isinstance(saved, dict)
+                    and is_native_record(saved)
                     and all(saved.get(k) == entry[k] for k in identity)
                     and allows_nondeterministic(saved) == allows_nondeterministic(entry)
                     and saved.get("timing_boundary", "kernel")

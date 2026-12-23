@@ -1,43 +1,24 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Autonomous epilogue for the fused fc1+fc2 swap-AB MegaMoE kernel.
-
-Per-thread RMEM tensors flow between the transpose / SwiGLU / quantize / fc2
-store steps as bare ``cute.Tensor`` fragments; their thread distribution is a
-fixed physical property of the surrounding atom sequence and is documented in
-local comments.  A ``Contract`` is only kept where it earns its keep: the fc2
-store-out mapping (``Fc2ProcessPipeline.store_out_mapping``) is evaluated at
-runtime to drive which token/hidden cell each issue targets and therefore how
-the per-token metadata is fetched.
-"""
+"""Shared transpose helpers and FC2 stores for the BF16/MXFP8 epilogue."""
 
 import dataclasses
-from typing import Any, Callable, ClassVar, List, Literal, Optional, Tuple, Type, Union
+from typing import Any, Callable, List, Literal, Optional, Tuple, Type, Union
 
 import cutlass
 import cutlass.cute as cute
 from cutlass.cutlass_dsl import Int64, T
 from ..comm.iket_compat import iket
-from cutlass.cute.nvgpu import cpasync, tcgen05
+from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.typing import AddressSpace
-import cutlass.utils as utils
 import cutlass.pipeline as pipeline
-import cutlass.utils.blackwell_helpers as sm100_utils
 
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, vector
 
 from .contract import Contract, FunctionMapping, Space, eval_function_mapping
-from .fc1_fc2_fuse_sched import BlockPhase
-from .moe_persistent_scheduler import MoESchedConsumer, MoESchedExtension, MoEWorkTileInfo
-from ..common.megamoe_constants import (
-    Nvfp4BlockSize,
-    Mxfp8BlockSize,
-    Nvfp4E2M1RcpLimit,
-    Fp8E4M3RcpLimit,
-    Fp8E5M2RcpLimit,
-    Fp32Max,
-)
+from .moe_persistent_scheduler import MoEWorkTileInfo
+from ..common.megamoe_constants import Nvfp4E2M1RcpLimit, Fp8E4M3RcpLimit, Fp8E5M2RcpLimit, Fp32Max
 from ..common.moe_utils import cvt_f32_to_f8_to_f32
 from ..comm.token_comm import CombineFormat, TokenCommArgs, TokenSrcMetadata
 from ..comm.ptx_helpers import (
@@ -45,65 +26,23 @@ from ..comm.ptx_helpers import (
     cp_reduce_async_bulk_add_noftz_bf16_s2g as _cp_reduce_async_bulk_add_noftz_bf16_s2g,
     red_add_relaxed_sys_v2_bf16x2 as _red_add_relaxed_sys_v2_bf16x2,
 )
-from ..comm.flag_batch import GpuReleaseFlagBatchTracker, SysReleaseFlagBatchTracker
-from ..common.pipeline_timing import FC_TILE_TIMELINE_MAX_TILES
-from ..comm.ptx_helpers import read_globaltimer as _fctl_read_globaltimer
 from ..comm.sym_buffer import SymBufferDeviceBase
-from flashinfer.moe_ep.batch_invariant.nvfp4_device import (
-    ScalarF32 as BiScalarF32, PackedF32 as BiPackedF32,
-)
-from flashinfer.moe_ep.batch_invariant.nvfp4_spec import (
-    fc1_activation as bi_fc1_activation, quantize_block_precast,
-)
-from flashinfer.moe_ep.batch_invariant.activation_variants import activation_accumulator
+
+
+_FC2_TOKEN_TILE_SIZE = 64
+
 
 @dataclasses.dataclass(frozen=True)
 class QuantImpl:
-    """Register-level block quantizer shared by the fc1 / fc2 epilogues.
+    """Quantize BF16 FC2 output for the selected combine format."""
 
-    Returns ``(data_regs, sf_regs)`` ONLY: the caller pre-multiplies the topk
-    weight / global scale into ``prequant_reg`` beforehand and owns the data /
-    sf plane stores afterwards. ``sf_vec_direction`` selects the per-block amax
-    reduction:
-
-      * ``regs_in_thread``            -- a block is ``sf_vec`` contiguous regs of
-        one thread; amax is thread-local (packed bf16x2 abs-max for combine,
-        fp32 ``fmax`` for orthodox).
-      * ``threads_with_the_same_reg`` -- a block is one reg across ``sf_vec`` warp
-        lanes; amax is a warp CREDUX (full warp for vec=32, lane-predicated
-        halves for vec=16) and is fp32-only, so bf16 is upconverted first.
-
-    ``prequant_reg`` must be 1D with size divisible by ``sf_vec``. Combine inputs
-    are bf16 (fc2's bf16 reorder regs); orthodox nvfp4 input is fp32 (swiglu).
-    """
-
-    quant_kind: Union[str, CombineFormat]
+    quant_kind: CombineFormat
     sf_vec_direction: Literal["regs_in_thread", "threads_with_the_same_reg"]
     lane_idx: Optional[Any] = None   # Int32; only the across-lane path needs it
-    batch_invariant: bool = False
-
-    _orthodox_kinds: ClassVar[Tuple[str, ...]] = ("nvfp4", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2")
-
-    # -- config / validation --------------------------------------------------
 
     def __post_init__(self):
-        if isinstance(self.quant_kind, CombineFormat):
-            if not self.quant_kind.is_quantized:
-                raise ValueError(
-                    f"QuantImpl combine path needs a quantized CombineFormat, "
-                    f"got {self.quant_kind}."
-                )
-        elif self.quant_kind in self._orthodox_kinds:
-            if self.quant_kind != "nvfp4":
-                raise NotImplementedError(
-                    f"orthodox {self.quant_kind} quant is reserved but not wired "
-                    f"(only orthodox 'nvfp4' is implemented)."
-                )
-        else:
-            raise ValueError(
-                f"quant_kind must be a CombineFormat or one of "
-                f"{self._orthodox_kinds}, got {self.quant_kind!r}."
-            )
+        if not isinstance(self.quant_kind, CombineFormat) or not self.quant_kind.is_quantized:
+            raise ValueError("QuantImpl requires a quantized CombineFormat.")
         if self.sf_vec_direction not in (
             "regs_in_thread", "threads_with_the_same_reg"
         ):
@@ -111,12 +50,6 @@ class QuantImpl:
                 f"sf_vec_direction must be 'regs_in_thread' or "
                 f"'threads_with_the_same_reg', got {self.sf_vec_direction!r}."
             )
-        # Orthodox nvfp4 only sees the transposed (regs-in-thread) layout fc1
-        # produces via its TMEM transpose.
-        if not isinstance(self.quant_kind, CombineFormat) and (
-            self.sf_vec_direction != "regs_in_thread"
-        ):
-            raise NotImplementedError("orthodox nvfp4 quant is regs_in_thread only.")
         if self.sf_vec_direction == "threads_with_the_same_reg" and (
             self.lane_idx is None
         ):
@@ -126,25 +59,15 @@ class QuantImpl:
 
     @property
     def data_dtype(self):
-        if isinstance(self.quant_kind, CombineFormat):
-            return self.quant_kind.act_dtype
-        return cutlass.Float4E2M1FN          # orthodox nvfp4
+        return self.quant_kind.act_dtype
 
     @property
     def scale_dtype(self):
-        if isinstance(self.quant_kind, CombineFormat):
-            return self.quant_kind.scale_dtype
-        return cutlass.Float8E4M3FN          # orthodox nvfp4 e4m3 sfc
+        return self.quant_kind.scale_dtype
 
     @property
     def sf_vec_size(self) -> int:
-        if isinstance(self.quant_kind, CombineFormat):
-            return self.quant_kind.scale_block
-        return Nvfp4BlockSize                # 16
-
-    @property
-    def _is_combine(self) -> bool:
-        return isinstance(self.quant_kind, CombineFormat)
+        return self.quant_kind.scale_block
 
     @property
     def _data_rcp_limit(self) -> float:
@@ -159,27 +82,11 @@ class QuantImpl:
     # -- dispatch -------------------------------------------------------------
 
     @cute.jit
-    def __call__(self, prequant_reg: cute.Tensor, *, norm_const=None):
+    def __call__(self, prequant_reg: cute.Tensor):
         if cutlass.const_expr(cute.size(prequant_reg) % self.sf_vec_size != 0):
             raise ValueError("prequant_reg size must be divisible by sf_vec.")
-        # Combine quantizes fc2's bf16 reorder regs; orthodox nvfp4 the fp32 swiglu.
-        expected_in = cutlass.BFloat16 if self._is_combine else cutlass.Float32
-        if cutlass.const_expr(prequant_reg.element_type is not expected_in):
-            raise TypeError(
-                f"QuantImpl({self.quant_kind}) expects {expected_in} prequant "
-                f"input, got {prequant_reg.element_type}."
-            )
-        if cutlass.const_expr(not self._is_combine):
-            return self.nvfp4_quant_impl(prequant_reg, norm_const=norm_const)
-        if cutlass.const_expr(self.batch_invariant):
-            from flashinfer.moe_ep.batch_invariant.quantized_combine_device import quantize_combine_wire
-
-            return quantize_combine_wire(
-                prequant_reg,
-                combine_dtype="nvfp4" if self.data_dtype is cutlass.Float4E2M1FN else "mxfp8",
-                across_lanes=self.sf_vec_direction == "threads_with_the_same_reg",
-                lane_idx=self.lane_idx,
-            )
+        if cutlass.const_expr(prequant_reg.element_type is not cutlass.BFloat16):
+            raise TypeError(f"Expected BF16 FC2 output, got {prequant_reg.element_type}.")
         if cutlass.const_expr(self.data_dtype is cutlass.Float4E2M1FN):
             if cutlass.const_expr(self.sf_vec_direction == "regs_in_thread"):
                 return self.nvfp4_combine_quant_regs_in_thread_impl(prequant_reg)
@@ -189,59 +96,6 @@ class QuantImpl:
         return self.mxfp8_combine_quant_threads_with_the_same_reg_impl(prequant_reg)
 
     # -- impls ----------------------------------------------------------------
-
-    # regs_in_thread only; fc1 promises the vec direction via its TMEM transpose.
-    @cute.jit
-    def nvfp4_quant_impl(
-        self,
-        prequant_reg: cute.Tensor,
-        *,
-        norm_const: Optional[cutlass.Float32] = None,
-    ) -> Tuple[cute.Tensor, cute.Tensor]:
-        # fp32 in -> e2m1 data + e4m3 sfc. Mirrors the prior nvfp4_quant scale
-        # math (sfc -> capped/masked acc_scale); topk pre-mult + sf store are the
-        # caller's job now.
-        vec = self.sf_vec_size
-        n_blocks = cute.size(prequant_reg) // vec
-        data = cute.make_rmem_tensor((cute.size(prequant_reg),), cutlass.Float4E2M1FN)
-        sf = cute.make_rmem_tensor((n_blocks,), cutlass.Float8E4M3FN)
-        in_blocks = cute.zipped_divide(prequant_reg, (vec,))   # ((vec,), (n_blocks,))
-        data_blocks = []
-        sf_values = []
-        rcp_limit = cutlass.Float32(self._data_rcp_limit)
-        for vec_block_idx in cutlass.range_constexpr(n_blocks):
-            block = in_blocks[None, vec_block_idx]
-            if cutlass.const_expr(self.batch_invariant):
-                scaled, sfc_e4m3 = quantize_block_precast(
-                    BiScalarF32,
-                    tuple(block[i] for i in range(Nvfp4BlockSize)),
-                    norm=norm_const,
-                )
-                scaled_regs = cute.make_rmem_tensor((vec,), cutlass.Float32)
-                for i in cutlass.range_constexpr(vec):
-                    scaled_regs[i] = scaled[i]
-                sf_values.append(sfc_e4m3)
-                data_blocks.append(scaled_regs.load().to(cutlass.Float4E2M1FN))
-            else:
-                amax = self._amax_thread_fp32(block)
-                if cutlass.const_expr(norm_const is not None):
-                    sfc_fp32 = amax * rcp_limit * norm_const
-                else:
-                    sfc_fp32 = amax * rcp_limit
-                sfc_e4m3 = sfc_fp32.to(cutlass.Float8E4M3FN)
-                sfc_rt = cutlass.Float32(sfc_e4m3)
-                if cutlass.const_expr(norm_const is not None):
-                    acc_scale = norm_const * cute.arch.rcp_approx(sfc_rt)
-                else:
-                    acc_scale = cute.arch.rcp_approx(sfc_rt)
-                acc_scale = cute.arch.fmin(acc_scale, Fp32Max)
-                mask = cute.arch.fmin(sfc_rt * cutlass.Float32(1e30), cutlass.Float32(1.0))
-                acc_scale = acc_scale * mask
-                sf_values.append(sfc_e4m3)
-                data_blocks.append(self._scale_to_e2m1_ssa(block, acc_scale))
-        self._store_packed_blocks(data, data_blocks)
-        sf.store(self._values_to_ssa(sf_values, cutlass.Float8E4M3FN))
-        return data, sf
 
     @cute.jit
     def nvfp4_combine_quant_regs_in_thread_impl(
@@ -439,29 +293,6 @@ class QuantImpl:
         packed_data.store(data_ssa.bitcast(cutlass.Int32))
 
     @cute.jit
-    def _amax_thread_fp32(self, block: cute.Tensor) -> cutlass.Float32:
-        # max.xorsign.abs reduces |.| in one op per element; the result sign is
-        # the xor of the inputs (junk for an amax), so clear it at the end.
-        def max_abs(lhs: cutlass.Float32, rhs: cutlass.Float32) -> cutlass.Float32:
-            return cutlass.Float32(llvm.inline_asm(
-                T.f32(),
-                [cutlass.Float32(lhs).ir_value(), cutlass.Float32(rhs).ir_value()],
-                "max.xorsign.abs.f32 $0, $1, $2;",
-                "=f,f,f",
-                has_side_effects=False,
-                is_align_stack=False,
-                asm_dialect=llvm.AsmDialect.AD_ATT,
-            ))
-
-        acc = block[0]
-        for elem_idx in cutlass.range_constexpr(1, cute.size(block)):
-            acc = max_abs(acc, block[elem_idx])
-        mag_bits = cutlass.Int32(
-            llvm.bitcast(T.i32(), cutlass.Float32(acc).ir_value())
-        ) & cutlass.Int32(0x7FFFFFFF)
-        return cutlass.Float32(llvm.bitcast(T.f32(), mag_bits.ir_value()))
-
-    @cute.jit
     def _amax_thread_bf16(self, block: cute.Tensor) -> cutlass.BFloat16:
         # Packed bf16x2 abs-max: tree-reduce the pairs, then fold the survivor's
         # two halves (high shifted into low). max.xorsign.abs leaves a junk sign,
@@ -599,8 +430,7 @@ class _TmemTranspose16x32Core:
 
         ``tmem_subtile_tensor`` is the (32 lanes, 64 cols) view onto a
         single epi subtile's acc TMEM region (already offset by
-        ``warp_lane_offset + acc_stage_col_offset + subtile_col_offset``;
-        see ``SwapABSwigluFp4Epilogue._subtile_local_tmem_tensor``).
+        ``warp_lane_offset + acc_stage_col_offset + subtile_col_offset``).
 
         Returns a 4-tuple of (16,) fp32 RMEM tensors, each carrying the
         (lane_idx, elem_idx) input distribution documented on
@@ -890,383 +720,12 @@ class TmemTranspose16x32(_TmemTranspose16x32Core):
     """
 
 
-# =============================================================================
-# TmemTranspose32x32Inplace
-# =============================================================================
-
-
-class TmemTranspose32x32Inplace:
-    """fc1 epi 32x32 in-place TMEM transpose: two ``TmemTranspose16x32``
-    sub-instances (``top`` = lanes 0..15, ``bot`` = lanes 16..31).
-
-    Optional ``reg_tensor_top`` / ``reg_tensor_bot`` enable skip-R1.Load mode
-    for both halves; they must be provided or omitted together.
-    """
-
-    def __init__(
-        self,
-        tmem_ptr,
-        reg_tensor_top: Optional[cute.Tensor] = None,
-        reg_tensor_bot: Optional[cute.Tensor] = None,
-    ) -> None:
-        if (reg_tensor_top is None) != (reg_tensor_bot is None):
-            raise ValueError(
-                "TmemTranspose32x32Inplace: reg_tensor_top and reg_tensor_bot "
-                "must be provided or omitted together (both halves either "
-                "skip-R1.Load or do R1.Load)."
-            )
-        self.top = TmemTranspose16x32(tmem_ptr, Region.Top, reg_tensor=reg_tensor_top)
-        self.bot = TmemTranspose16x32(tmem_ptr, Region.Bottom, reg_tensor=reg_tensor_bot)
-
-    def from_r1_perm_until_last_store(self) -> Tuple[cute.Tensor, cute.Tensor]:
-        self.bot.r1_perm();   self.top.r1_perm()
-        self.bot.r1_store();  self.top.r1_store()
-
-        self.bot.r2_load();   self.top.r2_load()
-        self.top.r2_store();  self.bot.r2_store()
-
-        self.top.r3_load_top()
-        self.top.r3_load_bot()
-        self.bot.r3_load_top()
-        self.bot.r3_load_bot()
-        self.top.r3_perm()
-        self.bot.r3_perm()
-        self.top.r3_store()
-        self.bot.r3_store()
-
-        self.top.r4_load_top()
-        self.top.r4_load_bot()
-        self.bot.r4_load_top()
-        self.bot.r4_load_bot()
-        self.top.r4_perm()
-        self.bot.r4_perm()
-        return self.top.output, self.bot.output
-
-
 @dataclasses.dataclass(frozen=True)
 class NvFp4OptinalEpiArgs:
-    # MoE domain (experts), nvfp4 only?
     fc1_alpha: Optional[cute.Tensor]
     fc2_alpha: Optional[cute.Tensor]
     fc1_norm_const: Optional[cute.Tensor]
-    # -----------------------------------
-    # MoE domain (token, topk), deepgemm graph only? for transformer graph, we want reduce kernel to perform the score mul.
     topk_scores: Optional[cute.Tensor]
-    # -----------------------------------
-    # MoE domain (token,), nvfp4 only: per-token fp32 activation scale in pool
-    # order, folded into the fc1 dequant (before clamp / gated activation).
-    fc1_activation_per_token_scale: Optional[cute.Tensor] = None
-
-
-# TODO: Need to remove `Swiglu` and `Fp4` out of name, later this should be extended to other activations and dtypes.
-class SwapABSwigluFp4Epilogue:
-    """Autonomous epilogue for the swap-AB SwiGLU NVFP4 kernel.
-
-    ``run()`` is the single entry point the kernel calls inside the epi
-    warp body.  The kernel's responsibility is reduced to:
-
-      - allocate / free TMEM and build ``acc_tensor``
-      - construct the AB / acc pipelines
-      - obtain the scheduler consumer
-
-    Everything else (acc consumer state, task-tile loop, overlap rotation,
-    early release, TMA store commit / drain, per-subtile dispatch) lives
-    inside this class.
-    """
-
-    _EpilogueSyncWaitBarId = 1      # Arrive and wait only
-    _EpilogueAsyncBarIdBase = 4     # Some arrive, the others arrive and wait
-    _EpilogueFc1GateUpInterleave = 16
-    _EpilogueTokenTileSize = 64                     # Fundamentally the epi_tile_n
-    _EpilogueFc1IntermediateGateUpTileSize = 128    # Fundamentally epi_tile_m
-    _EpilogueFc1IntermediateDownTileSize = 64       # Fundamentally epi_tile_m // 2
-    _EpilogueFc2HiddenTileSize = 128                # Fundamentally epi_tile_m
-    _EpilogueWarpCnt = 4
-    _TmemColsTotal = 512            # TODO: Remove this hardcode for future arch
-
-    def __init__(
-        self,
-        *,
-        mma_tiler_mnk: Tuple[int, int, int],
-        cluster_shape_mn: Tuple[int, int],
-        use_2cta_instrs: bool,
-        sf_vec_size: int,
-        fc1_output_dtype: Type[cutlass.Numeric],
-        combine_format: CombineFormat,          # fc2 combine wire: act_dtype (data) + scale_dtype (sf)
-        non_ubulk_fc2_store: bool,              # Whether epilogue warps use STG or UBLK in fc2
-        in_kernel_fc2_reduce: bool,             # Whether epilogue warps reduce fc2 output to peer
-        token_back_by_dispatch: bool = False,   # Whether epilogue warps store fc2 to local or peer
-        acc_dtype: Type[cutlass.Numeric] = cutlass.Float32,
-        fc1_output_sf_dtype: Type[cutlass.Numeric] = cutlass.Float8E4M3FN,
-        allow_overlap_acc: bool = True,
-        static_expert_shape: Optional[Tuple[int, int, int]] = None,         # [expert, intermediate, hidden]
-        swiglu_alpha: Optional[float] = None,
-        swiglu_beta: Optional[float] = None,
-        gate_up_clamp: Optional[float] = None,                              # Swiglu style only
-        # SiTU (Kimi K3). Both None -> SwiGLU. Both set -> SiTU, and
-        # ``gate_up_clamp`` must be None (SiTU has no clamp, matching
-        # DeepGEMM's ``DG_HOST_ASSERT(not use_situ or not
-        # activation_clamp_opt.has_value())``). Baked in as codegen-time
-        # constants exactly like ``gate_up_clamp``, so they must also be part
-        # of the compiled-kernel cache key.
-        situ_beta: Optional[float] = None,
-        situ_linear_beta: Optional[float] = None,
-        epi_flag_batch: Optional[Tuple[int, int]] = (1, 1),                 # (fc1, fc2) done-counter publish batch
-        fc_tile_timeline: bool = False,                                     # per-tile timeline rows (diagnostic)
-        batch_invariant_chain: bool = False,
-    ) -> None:
-        # Plain bool so cutlass.const_expr folds the timeline branches.
-        self.fc_tile_timeline_enabled = bool(fc_tile_timeline)
-        self.batch_invariant_chain = batch_invariant_chain
-        if fc1_output_dtype is not cutlass.Float4E2M1FN:
-            raise NotImplementedError(
-                "SwapABSwigluFp4Epilogue currently assumes fc1 output in "
-                f"sC is NVFP4 Float4E2M1FN; got {fc1_output_dtype}. "
-                "Changing this dtype requires redesigning the fixed 8KB "
-                "shared epilogue scratch layout."
-            )
-        if token_back_by_dispatch and not non_ubulk_fc2_store:
-            raise ValueError(
-                "token_back_by_dispatch=True requires non_ubulk_fc2_store=True; "
-                "bulk fc2 store is incompatible with dispatch-warp token back "
-                "(STG is strictly more efficient for that pipeline)."
-            )
-        if token_back_by_dispatch:
-            in_kernel_fc2_reduce = False
-        self.fc2_use_bulk = not non_ubulk_fc2_store
-        self.reduce_topk_in_kernel = in_kernel_fc2_reduce
-        self.token_back_by_dispatch = token_back_by_dispatch
-        self.combine_format = combine_format
-        self.fc1_output_dtype = fc1_output_dtype
-        self.acc_dtype = acc_dtype
-        self.fc1_output_sf_dtype = fc1_output_sf_dtype
-        self.sf_vec_size = sf_vec_size
-        if (swiglu_alpha is None) != (swiglu_beta is None):
-            raise ValueError("swiglu_alpha and swiglu_beta must be set together.")
-        self.swiglu_alpha = None if swiglu_alpha is None else float(swiglu_alpha)
-        self.swiglu_beta = None if swiglu_beta is None else float(swiglu_beta)
-        # Swiglu gate/up clamp limit; None disables clamping.
-        self.gate_up_clamp = gate_up_clamp
-        # SiTU activation constants; a missing linear beta leaves up unbounded.
-        if situ_beta is None and situ_linear_beta is not None:
-            raise ValueError("situ_linear_beta requires situ_beta.")
-        if situ_beta is not None:
-            if situ_beta <= 0 or (
-                situ_linear_beta is not None and situ_linear_beta <= 0
-            ):
-                raise ValueError(
-                    "SiTU beta parameters must be positive, got "
-                    f"{situ_beta} and {situ_linear_beta}."
-                )
-            if gate_up_clamp is not None:
-                raise ValueError(
-                    "SiTU does not support gate_up_clamp (matches DeepGEMM, "
-                    "which rejects activation_clamp together with SiTU)."
-                )
-        self.situ_beta = None if situ_beta is None else float(situ_beta)
-        self.situ_linear_beta = (
-            None if situ_linear_beta is None else float(situ_linear_beta)
-        )
-        # Done-counter publish batch granularity
-        _fc1_eb, _fc2_eb = (1, 1) if epi_flag_batch is None else epi_flag_batch
-        self.fc1_epi_flag_batch = max(1, min(32, int(_fc1_eb)))
-        self.fc2_epi_flag_batch = max(1, min(32, int(_fc2_eb)))
-        self.cluster_tile_intermediate_downproj = self._EpilogueFc1IntermediateDownTileSize * cluster_shape_mn[0]
-
-        atom_thr_size = 2 if use_2cta_instrs else 1
-        self.cta_tile_m = self._EpilogueFc2HiddenTileSize
-        self.cta_tile_n = mma_tiler_mnk[1]
-        self.cta_tile_k = mma_tiler_mnk[2]
-        assert(mma_tiler_mnk[0] // atom_thr_size == self.cta_tile_m)
-        assert(self.cta_tile_n % self._EpilogueTokenTileSize == 0)
-        self.static_expert_shape = static_expert_shape
-        self.acc_tmem_cols = self.cta_tile_n
-        self.acc_sf_cols = (max(self.cta_tile_n // 128, 1) * self.cta_tile_k + max(self.cta_tile_m // 128, 1) * self.cta_tile_k) // self.sf_vec_size
-
-        if static_expert_shape is not None and static_expert_shape[2] % (self.cta_tile_m * cluster_shape_mn[0]) == 0:
-            self.fc2_hidden_needs_predicate: bool = False
-        else:
-            self.fc2_hidden_needs_predicate: bool = True
-
-        if static_expert_shape is not None:
-            intermediate_downproj = static_expert_shape[1] // 2
-            self.intermediate_downproj: Optional[int] = intermediate_downproj
-        else:
-            self.intermediate_downproj: Optional[int] = None
-
-        self.subtile_cnt = self.cta_tile_n // self._EpilogueTokenTileSize
-        self.overlapping_accum = allow_overlap_acc and (self.acc_tmem_cols + self.acc_sf_cols > self._TmemColsTotal // 2)
-        self.num_acc_stage = 2
-        self.num_acc_pipeline_stages = 1 if self.overlapping_accum else self.num_acc_stage
-        self.overlapped_tmem_cols = self._EpilogueTokenTileSize if self.overlapping_accum else 0
-        assert(not self.overlapping_accum or self.overlapped_tmem_cols >= self.acc_sf_cols)
-        self.epi_smem_bytes = 8 * 1024
-        if self.fc1_output_dtype.width > 4:
-            raise NotImplementedError("Remember to adjust the smem size when switch to mxfp8 support")
-        self.tmem_acc_layout_py_obj = ((self.cta_tile_m, self.cta_tile_n, self.num_acc_stage), (_TmemTranspose16x32Core._TmemRowStride, 1, self.cta_tile_n - self.overlapped_tmem_cols))
-
-    def get_epi_storage_type(self) -> Type:
-        # This could be extended to take atoms space for the larger sf_vec_size quant.
-        @cute.struct
-        class EpilogueSharedStorage:
-            # 256 byte alignment is for the swizzle start address.
-            epi_smem: cute.struct.Align[cute.struct.MemRange[cutlass.Int8, self.epi_smem_bytes], 256]
-        return EpilogueSharedStorage
-
-    def fc1_staged_smem_layout(
-        self,
-        n_stages: int,
-        without_stage_mode: bool = False
-    ) -> Union[cute.Layout, cute.ComposedLayout]:
-        layout = sm100_utils.make_smem_layout_epi(
-            self.fc1_output_dtype,
-            utils.LayoutEnum.ROW_MAJOR,
-            (self._EpilogueTokenTileSize, self._EpilogueFc1IntermediateDownTileSize),
-            n_stages,
-        )
-        if without_stage_mode:
-            return cute.select(layout, mode=[0, 1])
-        return layout
-
-    @cute.jit
-    def run(
-        self,
-        epi_smem_storage,
-        tmem_ptr: cute.Pointer,
-        acc_pipeline,
-        # ── Sched ────────────────────────────────────────────────────────
-        sched_consumer: MoESchedConsumer,
-        sched_ext: MoESchedExtension,
-        # ── tensors ──────────────────────────────────
-        tma_atom_fc1_output: cute.CopyAtom,
-        fc1_output: cute.Tensor,            # Domain of fake (m, n, l)
-        fc1_output_sf: cute.Tensor,         # Domain of fake (m, n, l)
-        fc2_output: cute.Tensor,            # MoE domain (token, topk, hidden)
-        fc1_done_counter: cute.Tensor,      # 1D tensor
-        tidx: cutlass.Int32,
-        optional_epi_args: NvFp4OptinalEpiArgs = None,      # Epilogue optinal runtime arguments.
-        token_comm_args=None,                               # Only valid when enable token communication
-        fc_tile_cta_id=None,                                # Per-tile timeline CTA id (fc_tile_timeline diagnostic)
-    ):
-        if cutlass.const_expr(optional_epi_args is None):
-            optional_epi_args = NvFp4OptinalEpiArgs(
-                fc1_alpha=None,
-                fc2_alpha=None,
-                fc1_norm_const=None,
-                topk_scores=None,
-                fc1_activation_per_token_scale=None,
-            )
-        tmem_acc = cute.make_tensor(
-            cute.recast_ptr(tmem_ptr, dtype=cutlass.Float32),
-            cute.make_layout(
-                self.tmem_acc_layout_py_obj[0],
-                stride=self.tmem_acc_layout_py_obj[1],
-            ),
-        )
-
-        fc1_epi = SwapABFc1Epilogue(self, tidx, epi_smem_storage, sched_ext, tma_atom_fc1_output, fc1_output, fc1_output_sf, fc1_done_counter, optional_epi_args)
-        fc2_epi = SwapABFc2Epilogue(self, tidx, epi_smem_storage, fc2_output, token_comm_args, optional_epi_args)
-
-        acc_consumer_state = pipeline.make_pipeline_state(
-            pipeline.PipelineUserType.Consumer, self.num_acc_pipeline_stages
-        )
-        wait_only_named_barrier = pipeline.NamedBarrier(
-            barrier_id=self._EpilogueSyncWaitBarId,
-            num_threads=32 * self._EpilogueWarpCnt,
-        )
-        is_odd_turn = cutlass.Int32(1)
-        work_tile_info = sched_consumer.consume_work()
-
-        if cutlass.const_expr(
-            token_comm_args is not None
-            and token_comm_args.system_scope_done_flags
-        ):
-            # FC2 is ordinary STG on this path, so system-scope release is
-            # sufficient to publish it to an LSA peer; no async-proxy fence is
-            # needed.  Keep the common tail fire below: dropping a partial
-            # batch would leave Combine Stage 1 waiting forever.
-            flag_tracker = SysReleaseFlagBatchTracker(
-                flag_addr=Int64(0),
-                cumulated_flags=cutlass.Int32(0),
-                phase=cutlass.Int32(work_tile_info.phase),
-                tid=tidx % (self._EpilogueWarpCnt * 32),
-            )
-        else:
-            flag_tracker = GpuReleaseFlagBatchTracker(
-                flag_addr=Int64(0),
-                cumulated_flags=cutlass.Int32(0),
-                phase=cutlass.Int32(work_tile_info.phase),
-                tid=tidx % (self._EpilogueWarpCnt * 32),
-            )
-
-        if cutlass.const_expr(
-            self.fc_tile_timeline_enabled and fc_tile_cta_id is not None
-        ):
-            fctl_seq = cutlass.Int32(0)
-        while work_tile_info.is_valid_tile:
-            if cutlass.const_expr(self.overlapping_accum):
-                tmem_stage_idx = acc_consumer_state.phase
-            else:
-                tmem_stage_idx = acc_consumer_state.index
-            tmem_acc_current = tmem_acc[None, None, tmem_stage_idx]
-            if work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1):
-                # The __call__ args should only take the while loop args, leave all loop irrevalent args to the init.
-                fc1_epi(
-                    work_tile_info=work_tile_info,
-                    tmem_acc_tensor=tmem_acc_current,
-                    acc_pipeline=acc_pipeline,
-                    acc_consumer_state=acc_consumer_state,
-                    is_odd_turn=is_odd_turn,
-                )
-            else:
-                # The __call__ args should only take the while loop args, leave all loop irrevalent args to the init.
-                fc2_epi(
-                    work_tile_info=work_tile_info,
-                    tmem_acc_tensor=tmem_acc_current,
-                    acc_pipeline=acc_pipeline,
-                    acc_consumer_state=acc_consumer_state,
-                    is_odd_turn=is_odd_turn,
-                )
-            iket.range_pop()
-
-            prev_work_tile_info = work_tile_info
-            cur_was_linear1 = prev_work_tile_info.phase == cutlass.Int32(BlockPhase.Linear1)
-
-            acc_consumer_state.advance()
-            if cutlass.const_expr(self.overlapping_accum):
-                is_odd_turn = cutlass.Int32(1) - is_odd_turn
-
-            work_tile_info = sched_consumer.consume_work()
-
-            # Drain fc1 TMA stores and sf stores before publishing the fc1-done counter.
-            if cur_was_linear1:
-                cute.arch.cp_async_bulk_commit_group()
-                cute.arch.cp_async_bulk_wait_group(0, read=True)
-            # _fence_rel_gpu()
-            wait_only_named_barrier.arrive_and_wait()
-            if cutlass.const_expr(
-                self.fc_tile_timeline_enabled and fc_tile_cta_id is not None
-            ):
-                # Epilogue end of the tile snapshotted above: its stores are
-                # drained and all four epilogue warps passed the barrier.
-                if tidx == cutlass.Int32(0):
-                    if fctl_seq < cutlass.Int32(FC_TILE_TIMELINE_MAX_TILES):
-                        token_comm_args.fc_tile_timeline[
-                            fc_tile_cta_id, fctl_seq, 7
-                        ] = _fctl_read_globaltimer()
-                fctl_seq = fctl_seq + cutlass.Int32(1)
-
-            # Publish completion for the work tile snapshotted above.
-            if cur_was_linear1:
-                flag_tracker = fc1_epi.signal_fc1_done(
-                    prev_work_tile_info, work_tile_info, flag_tracker
-                )
-            else:
-                flag_tracker = fc2_epi.signal_fc2_done(
-                    prev_work_tile_info, work_tile_info, flag_tracker
-                )
-        # Tail flush
-        flag_tracker.fire()
 
 
 class _ImmutableAfterInit:
@@ -1282,762 +741,6 @@ class _ImmutableAfterInit:
 
     def _freeze(self) -> None:
         object.__setattr__(self, "_frozen_", True)
-
-
-# Device only object
-class SwapABFc1Epilogue(_ImmutableAfterInit):
-    def __init__(
-        self,
-        base: SwapABSwigluFp4Epilogue,
-        tidx: cutlass.Int32,
-        epi_smem_storage,
-        sched_ext: MoESchedExtension,
-        tma_atom_fc1_output: cute.CopyAtom,
-        fc1_output: cute.Tensor,            # fake (m,n,l) domain
-        fc1_output_sf: cute.Tensor,         # fake (m,n,l) domain
-        fc1_done_counter: cute.Tensor,      # 1D tensor
-        optional_epi_args: NvFp4OptinalEpiArgs,
-    ):
-        self.base = base
-        self.tidx = tidx % (base._EpilogueWarpCnt * 32)
-        self.warp_idx = self.tidx // 32
-        self.lane_idx = self.tidx % 32
-        if cutlass.const_expr(base.fc1_output_dtype.width != 4):
-            raise NotImplementedError("Remember to adjust the swizzle and smem size.")
-        # (token64, intermediate, stage)
-        self.smem_tensor = cute.make_tensor(
-            cute.recast_ptr(
-                epi_smem_storage.epi_smem.data_ptr(),
-                cute.make_swizzle(1, 4, 3),
-                dtype=base.fc1_output_dtype,
-            ),
-            base.fc1_staged_smem_layout(base.subtile_cnt).outer,
-        )
-        self.sched_ext = sched_ext
-        self.fc1_tma_atom = tma_atom_fc1_output
-        self.fc1_output = fc1_output
-        self.fc1_output_sf = fc1_output_sf
-        self.fc1_done_counter = fc1_done_counter
-        self.optional_epi_args = optional_epi_args
-        self._freeze()
-
-    def __getattr__(self, name):
-        return getattr(object.__getattribute__(self, "base"), name)
-
-    def __extract_mlir_values__(self) -> List[ir.Value]:
-        # This object is a loop-invariant Python context wrapper, not a
-        # dynamic value.  Keep it out of scf.while iter_args and reconstruct by
-        # identity across region boundaries.  Any field that becomes a
-        # loop-carried SSA value must be passed explicitly to __call__ instead
-        # of being stored here.
-        return []
-
-    def __new_from_mlir_values__(self, values: List[ir.Value]) -> "SwapABFc1Epilogue":
-        assert len(values) == 0
-        return self
-
-    @cute.jit
-    def signal_fc1_done(self, work_tile_info, next_work_tile_info, flag_tracker):
-        # Only in-bound intermediate_downproj tiles signal; OOB -> null slot.
-        if cutlass.const_expr(
-            self.static_expert_shape is None
-            or self.intermediate_downproj % self.cluster_tile_intermediate_downproj != 0
-        ):
-            in_bound = (
-                work_tile_info.tile_m_idx * self._EpilogueFc1IntermediateDownTileSize
-                < self.fc1_output.shape[1]
-            )
-        else:
-            in_bound = True
-        slot = (
-            work_tile_info.cumulative_token_block_count
-            + work_tile_info.tile_n_idx
-        )
-        flag_addr = Int64(0)
-        if in_bound:
-            flag_addr = (self.fc1_done_counter.iterator + slot).toint()
-        return flag_tracker.accumulate(
-            next_work_tile_info.phase, self.fc1_epi_flag_batch, flag_addr,
-        )
-
-    @cute.jit
-    def __call__(
-        self,
-        work_tile_info: MoEWorkTileInfo,
-        tmem_acc_tensor: cute.Tensor,       # (cta_tile_m, cta_tile_n)
-        acc_pipeline,
-        acc_consumer_state,
-        is_odd_turn: cutlass.Int32
-    ):
-        # (tokens_this_expert, intermediate_down, 1)
-        real_fc1_output, _ = self.sched_ext.get_gmem_tensor(
-            "c", self.fc1_output, work_tile_info,
-        )
-        # (tokens_this_expert, intermediate_down, 1)
-        real_fc1_output_sf, _ = self.sched_ext.get_gmem_tensor(
-            "sfc", self.fc1_output_sf, work_tile_info,
-        )
-        # subtile-irrevalent hoist out here.
-        if cutlass.const_expr(self.optional_epi_args.fc1_alpha is not None):
-            alpha_val = self.optional_epi_args.fc1_alpha[work_tile_info.expert_idx]
-        else:
-            alpha_val = None
-        if cutlass.const_expr(self.optional_epi_args.fc1_norm_const is not None):
-            norm_const = self.optional_epi_args.fc1_norm_const[work_tile_info.expert_idx]
-        else:
-            norm_const = None
-        # (cta_tile_m, cta_tile_n) -> (epi_tile_m, epi_tile_n, iters)
-        tmem_acc_tensor_tiled_by_epi_tile = cute.flat_divide(tmem_acc_tensor, (self._EpilogueFc1IntermediateGateUpTileSize, self._EpilogueTokenTileSize))[None, None, 0, None]
-
-        acc_pipeline.consumer_wait(acc_consumer_state)
-        iket.range_push("fc1_epi")
-        valid_tokens = work_tile_info.valid_tokens_in_cta_tile
-
-        # Overlap path preloads two subtiles before releasing acc TMEM.
-        unroll_tile_cnt = 2 if cutlass.const_expr(self.overlapping_accum) else 0
-        remain_subtile_cnt = self.subtile_cnt - unroll_tile_cnt
-
-        if cutlass.const_expr(unroll_tile_cnt > 0):
-            subtile_idx_first = (
-                cutlass.Int32(self.subtile_cnt) - is_odd_turn
-            ) % cutlass.Int32(self.subtile_cnt)
-            subtile_idx_second = (
-                cutlass.Int32(self.subtile_cnt + 1) - is_odd_turn
-            ) % cutlass.Int32(self.subtile_cnt)
-
-            # preload_subtile_first: subtile_idx_first's raw PRE-transpose acc, LDTM'd by
-            # all 128 epi threads into 4 reg tensors == the 4 quadrants of the subtile's
-            # (128 tmem_dp x 64 tmem_col) footprint. Only these raw-TMEM offsets are
-            # guaranteed:
-            #   reg[0]/reg[1], reg[2]/reg[3] : top vs bot      -> 16 apart in tmem_dp
-            #   reg[0]/reg[2], reg[1]/reg[3] : 1st vs 2nd half -> 32 apart in tmem_col
-            # (so reg[0..1] = the first 128x32, reg[2..3] = the second 128x32 of the 128x64.)
-            # The per-lane (lane_idx, elem_idx) -> (tmem_dp, tmem_col) layout INSIDE each
-            # reg tensor is opaque -- do not assume it; it only becomes well-defined once
-            # the tmem transpose consumes them.
-            preload_subtile_first : Tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor] = _TmemTranspose16x32Core.load_subtile_raw_acc(
-                tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx_first]
-            )
-
-            # Release acc to next MMA unconditionally.
-            cute.arch.fence_view_async_tmem_load()
-            acc_pipeline.consumer_release(acc_consumer_state)
-
-            # preload_subtile_second: same 128 tmem_dp x 64 tmem_col footprint, but for
-            # subtile_idx_second (the other token subtile, not the 2nd col-half). Same
-            # quadrant/offset invariants and opaque per-lane layout as above.
-            preload_subtile_second : Tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor] = _TmemTranspose16x32Core.load_subtile_raw_acc(
-                tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx_second]
-            )
-
-            # Both unrolled subtiles borrow tmem_subtile_second as workspace.
-            preload_pair = (preload_subtile_first, preload_subtile_second)
-            subtile_idx_pair = (subtile_idx_first, subtile_idx_second)
-            for i in cutlass.range_constexpr(unroll_tile_cnt):
-                if subtile_idx_pair[i] * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
-                    self.run_subtile(
-                        work_tile_info=work_tile_info,
-                        subtile_idx=subtile_idx_pair[i],
-                        tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx_second],
-                        preload_acc=preload_pair[i],
-                        fc1_output=real_fc1_output,
-                        fc1_output_sf=real_fc1_output_sf,
-                        alpha_val=alpha_val,
-                        norm_const=norm_const,
-                    )
-
-        for i in cutlass.range(remain_subtile_cnt, unroll=1):
-            real_i = i + unroll_tile_cnt
-            if cutlass.const_expr(self.overlapping_accum):
-                subtile_idx = (
-                    cutlass.Int32(real_i + self.subtile_cnt) - is_odd_turn
-                ) % cutlass.Int32(self.subtile_cnt)
-            else:
-                subtile_idx = cutlass.Int32(real_i)
-
-            if subtile_idx * cutlass.Int32(self._EpilogueTokenTileSize) < valid_tokens:
-                self.run_subtile(
-                    work_tile_info=work_tile_info,
-                    subtile_idx=subtile_idx,
-                    tmem_subtile_tensor=tmem_acc_tensor_tiled_by_epi_tile[None, None, subtile_idx],
-                    preload_acc=None,
-                    fc1_output=real_fc1_output,
-                    fc1_output_sf=real_fc1_output_sf,
-                    alpha_val=alpha_val,
-                    norm_const=norm_const,
-                )
-
-        # Non-overlap-path release: at the natural task-tile boundary.
-        if cutlass.const_expr(not self.overlapping_accum):
-            cute.arch.fence_view_async_tmem_load()
-            acc_pipeline.consumer_release(acc_consumer_state)
-
-    @cute.jit
-    def run_subtile(
-        self,
-        work_tile_info: MoEWorkTileInfo,
-        subtile_idx: cutlass.Int32,
-        # (intermedaite_gateup_tile, token_subtile), fundamentally (epi_tile_m, epi_tile_n)
-        tmem_subtile_tensor: cute.Tensor,
-        # Rmems preloaded from tmem, contract with downstream tmem trans. Do not assume mapping here.
-        preload_acc: Tuple[cute.Tensor, cute.Tensor, cute.Tensor, cute.Tensor],
-        # (tokens_this_expert, intermediate_down, 1)
-        fc1_output: cute.Tensor,
-        fc1_output_sf: cute.Tensor,
-        alpha_val: Optional[cutlass.Float32],
-        norm_const: Optional[cutlass.Float32],
-    ):
-        if cutlass.const_expr(self.optional_epi_args.topk_scores is not None):
-            # This means we need to perform DeepGEMM computation graph, topk_score at fc1 pre-quant
-            topk_score_tensor, _ = self.sched_ext.get_gmem_tensor(
-                "topk", self.optional_epi_args.topk_scores, work_tile_info,
-            )      # (tokens_this_expert)
-        else:
-            topk_score_tensor = None
-        if cutlass.const_expr(
-            self.optional_epi_args.fc1_activation_per_token_scale is not None
-        ):
-            # Per-token fp32 activation scale (pool order), same expert-local
-            # slicing as the topk scores above.
-            act_scale_tensor, _ = self.sched_ext.get_gmem_tensor(
-                "fc1_activation_per_token_scale",
-                self.optional_epi_args.fc1_activation_per_token_scale,
-                work_tile_info,
-            )  # (tokens_this_expert)
-        else:
-            act_scale_tensor = None
-
-        # Contract about the transposed acc (assume nvfp4 output):
-        # (epi_tid, val_id) -> (token_idx, intermediate_down_idx)
-        # token_idx = epi_tid % 32 + val_id // 16 * 32
-        # intermediate_down_idx = val_id % 16 + epi_tid // 32 * 16
-        # Each thread holds (intermediate_down_16, token_2):(1, 16)
-
-        # Step -1: preload topk scores.
-        current_two_token_idices = (
-            work_tile_info.tile_n_idx * self.cta_tile_n + subtile_idx * self._EpilogueTokenTileSize + self.lane_idx,
-            work_tile_info.tile_n_idx * self.cta_tile_n + subtile_idx * self._EpilogueTokenTileSize + self.lane_idx + 32
-        )
-        if cutlass.const_expr(topk_score_tensor is not None):
-            topk_scores = (topk_score_tensor[current_two_token_idices[0]], topk_score_tensor[current_two_token_idices[1]])
-        else:
-            topk_scores = None
-
-        # Per-token activation scale.  Tokens 0..31 are activated BEFORE the
-        # register transpose, so each lane's registers span 16 different
-        # tokens and the per-register scale is fetched via warp shuffle inside
-        # ``alpha_swiglu_clamp`` (scale_is_pretranspose=True).  Tokens 32..63
-        # are activated AFTER the transpose (one token per lane), so the scale
-        # this lane loaded applies to all of its registers directly.
-        if cutlass.const_expr(act_scale_tensor is not None):
-            act_scale_token_0_32 = act_scale_tensor[current_two_token_idices[0]]
-            act_scale_token_32_64 = act_scale_tensor[current_two_token_idices[1]]
-        else:
-            act_scale_token_0_32 = None
-            act_scale_token_32_64 = None
-
-        # Step 0: load tmem
-        if cutlass.const_expr(preload_acc is not None):
-            gate_token_0_32, up_token_0_32, gate_token_32_64, up_token_32_64 = preload_acc
-        else:
-            gate_token_0_32 = cute.make_rmem_tensor((16,), cutlass.Float32)
-            up_token_0_32 = cute.make_rmem_tensor((16,), cutlass.Float32)
-            gate_token_32_64 = cute.make_rmem_tensor((16,), cutlass.Float32)
-            up_token_32_64 = cute.make_rmem_tensor((16,), cutlass.Float32)
-            # Although hardcode is not right, but since the whole tmem transpose is too tricky, I have to hardcode...
-            # (epi_tile_m, epi_tile_n) -> (warp_local_epi_tile_m, epi_tile_n)
-            # tmem_subtile_tensor_per_warp = cute.logical_divide(tmem_subtile_tensor, (32, None))[(None, self.warp_idx), None]
-            tmem_subtile_tensor_per_warp = cute.logical_divide(tmem_subtile_tensor, (32, None))[(None, 0), None]
-            # (warp_local_epi_tile_m, epi_tile_n) -> (((16, 32), 1), (2, 2))
-            tmem_subtile_tensor_in_first_load_view = cute.logical_divide(cute.zipped_divide(tmem_subtile_tensor_per_warp, (16, 32)), ((16, 32), 1))
-            atom = cute.make_copy_atom(
-                tcgen05.Ld16x64bOp(tcgen05.Repetition.x16),
-                cutlass.Float32,
-            )
-            cute.copy(
-                atom,
-                wrap_into_copy_standard_layout(
-                    tmem_subtile_tensor_in_first_load_view[None, 0]
-                ),
-                wrap_into_copy_standard_layout(gate_token_0_32),
-            )
-            cute.copy(
-                atom,
-                wrap_into_copy_standard_layout(
-                    tmem_subtile_tensor_in_first_load_view[None, 1]
-                ),
-                wrap_into_copy_standard_layout(up_token_0_32),
-            )
-            cute.copy(
-                atom,
-                wrap_into_copy_standard_layout(
-                    tmem_subtile_tensor_in_first_load_view[None, 2]
-                ),
-                wrap_into_copy_standard_layout(gate_token_32_64),
-            )
-            cute.copy(
-                atom,
-                wrap_into_copy_standard_layout(
-                    tmem_subtile_tensor_in_first_load_view[None, 3]
-                ),
-                wrap_into_copy_standard_layout(up_token_32_64),
-            )
-
-        # Step 1: perform swiglu on the first part, interleave with the second's 32x32 tmem transpose.
-        token_0_32_pre_quant_pre_trans = self.alpha_swiglu_clamp(
-            gate_token_0_32,
-            up_token_0_32,
-            alpha_val,
-            act_scale_token_0_32,
-            scale_is_pretranspose=True,
-        )
-
-        # gate_token_32_64 / up_token_32_64 are already in the transpose input
-        # distribution (see TmemTranspose16x32 / load_subtile_raw_acc).
-        token_32_64_tmem_trans = TmemTranspose32x32Inplace(
-            tmem_subtile_tensor.iterator,
-            reg_tensor_top=gate_token_32_64,
-            reg_tensor_bot=up_token_32_64,
-        )
-
-        # Transpose output: each lane holds (token_1, intermediate_16); tmem_dp
-        # = lane_idx (token), tmem_col = elem_idx (intermediate output idx).
-        gate_token_32_64_trans_pre_act, up_token_32_64_trans_pre_act = token_32_64_tmem_trans.from_r1_perm_until_last_store()
-
-        token_32_64_pre_quant = self.alpha_swiglu_clamp(
-            gate_token_32_64_trans_pre_act,
-            up_token_32_64_trans_pre_act,
-            alpha_val,
-            act_scale_token_32_64,
-            scale_is_pretranspose=False,
-        )
-
-        token_0_32_tmem_trans = TmemTranspose16x32(
-            tmem_subtile_tensor.iterator,
-            Region.Top,
-            reg_tensor=token_0_32_pre_quant_pre_trans,
-        )
-        token_0_32_pre_quant = token_0_32_tmem_trans.from_r1_perm_until_last_store()
-
-        # Step 2: Quant
-        self.nvfp4_quant(
-            work_tile_info=work_tile_info,
-            two_token=(token_0_32_pre_quant, token_32_64_pre_quant),
-            topk_scores=topk_scores,
-            norm_const=norm_const,
-            intermediate_output_size=cute.size(fc1_output, 1),
-            fc1_output_sf=fc1_output_sf,
-            subtile_idx=subtile_idx
-        )
-
-        # Step 3: TMASTG
-        # (token_64, intermeidate_64)
-        fc1_smem = self.smem_tensor[None, None, subtile_idx]
-        # (token, intermediate_down, l=1) -> (cta_token, cta_intermediate_down)
-        fc1_gmem_cta_view = cute.flat_divide(
-            fc1_output,
-            (self.cta_tile_n, self.cta_tile_m // 2),
-        )[None, None, work_tile_info.tile_n_idx, work_tile_info.tile_m_idx, 0]
-        # (cta_token, cta_intermediate_down) -> (token_64, intermediate_64)
-        fc1_gmem_subtile_view = cute.flat_divide(fc1_gmem_cta_view, (self._EpilogueTokenTileSize, self._EpilogueFc1IntermediateDownTileSize))[None, None, subtile_idx, 0]
-        tma_smem_src, tma_gmem_dst = cpasync.tma_partition(
-            self.fc1_tma_atom,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(fc1_smem, 0, 2),
-            cute.group_modes(fc1_gmem_subtile_view, 0, 2),
-        )
-
-        subtile_bar_id = subtile_idx + cutlass.Int32(
-            SwapABSwigluFp4Epilogue._EpilogueAsyncBarIdBase
-        )
-        tma_ready_to_read_smem_named_barrier = pipeline.NamedBarrier(
-            barrier_id=subtile_bar_id,
-            num_threads=self._EpilogueWarpCnt * 32,
-        )
-        cute.arch.fence_proxy("async.shared", space="cta")
-        if self.warp_idx == subtile_idx:
-            tma_ready_to_read_smem_named_barrier.arrive_and_wait()
-            with cute.arch.elect_one():
-                # if work_tile_info.tile_m_idx * (self.cta_tile_m // 2) < cute.size(fc1_output, 1):
-                cute.copy(self.fc1_tma_atom, tma_smem_src, tma_gmem_dst)
-        else:
-            tma_ready_to_read_smem_named_barrier.arrive()
-
-
-    @cute.jit
-    def alpha_swiglu_clamp(
-        self,
-        gate_rmem: cute.Tensor,  # Raw fc1 acc (pre-dequant); even-size 1D fp32 rmem
-        up_rmem: cute.Tensor,  # Raw fc1 acc (pre-dequant); even-size 1D fp32 rmem
-        alpha_val: Optional[cutlass.Float32],
-        # Per-token fc1 activation scale loaded by this lane (None disables).
-        activation_scale: Optional[cutlass.Float32],
-        *,
-        # True: gate/up are in the pre-transpose register distribution, so each
-        # register pair fetches its own token scales via warp shuffle.
-        scale_is_pretranspose: cutlass.Constexpr[bool],
-    ) -> cute.Tensor:
-        # ── Input contract checks (compile-time): fp32, 1D, even-count, rmem ──
-        if cutlass.const_expr(self.batch_invariant_chain):
-            out = cute.make_rmem_tensor((cute.size(gate_rmem),), cutlass.Float32)
-            for i in cutlass.range_constexpr(0, cute.size(gate_rmem), 2):
-                alpha_pair = None
-                if cutlass.const_expr(activation_scale is not None):
-                    if cutlass.const_expr(scale_is_pretranspose):
-                        lane_parity = (self.lane_idx // cutlass.Int32(2)) % cutlass.Int32(2)
-                        scale0 = cute.arch.shuffle_sync(activation_scale, cutlass.Int32(i * 2) + lane_parity)
-                        scale1 = cute.arch.shuffle_sync(activation_scale, cutlass.Int32((i + 1) * 2) + lane_parity)
-                        alpha_pair = (scale0, scale1)
-                    else:
-                        alpha_pair = (activation_scale, activation_scale)
-                    if cutlass.const_expr(alpha_val is not None):
-                        alpha_pair = BiPackedF32.mul(alpha_pair, (alpha_val, alpha_val))
-                elif cutlass.const_expr(alpha_val is not None):
-                    alpha_pair = (alpha_val, alpha_val)
-                if cutlass.const_expr(getattr(self, "batch_invariant_activation", None) is not None):
-                    result = activation_accumulator(
-                        BiPackedF32,
-                        (gate_rmem[i], gate_rmem[i + 1]),
-                        (up_rmem[i], up_rmem[i + 1]),
-                        variant=self.batch_invariant_activation,
-                        alpha=alpha_pair,
-                    )
-                else:
-                    result = bi_fc1_activation(
-                        BiPackedF32,
-                        (gate_rmem[i], gate_rmem[i + 1]),
-                        (up_rmem[i], up_rmem[i + 1]),
-                        alpha=alpha_pair,
-                        clamp=self.gate_up_clamp,
-                    )
-                out[i], out[i + 1] = result
-            return out
-        # Wrapped in const_expr so the DSL evaluates them at trace time and the
-        # raise fires during compilation rather than emitting a runtime branch.
-        for _name, _t in (("gate_rmem", gate_rmem), ("up_rmem", up_rmem)):
-            if cutlass.const_expr(_t.element_type is not cutlass.Float32):
-                raise TypeError(
-                    f"alpha_swiglu_clamp: {_name} must be Float32, got {_t.element_type}"
-                )
-            if cutlass.const_expr(_t.memspace != AddressSpace.rmem):
-                raise ValueError(
-                    f"alpha_swiglu_clamp: {_name} must be a register (rmem) tensor, "
-                    f"got address space {_t.memspace}"
-                )
-            if cutlass.const_expr(cute.rank(_t) != 1):
-                raise ValueError(
-                    f"alpha_swiglu_clamp: {_name} must be 1D, got rank {cute.rank(_t)}"
-                )
-            if cutlass.const_expr(cute.size(_t) % 2 != 0):
-                raise ValueError(
-                    f"alpha_swiglu_clamp: {_name} element count must be even, got {cute.size(_t)}"
-                )
-        if cutlass.const_expr(cute.size(gate_rmem) != cute.size(up_rmem)):
-            raise ValueError(
-                "alpha_swiglu_clamp: gate_rmem and up_rmem must have equal size, got "
-                f"{cute.size(gate_rmem)} vs {cute.size(up_rmem)}"
-            )
-
-        # gate_rmem / up_rmem are the RAW fc1 fp32 accumulator (pre-dequant).
-        # Order follows the NVFP4 -> fp32 -> SwiGLU contract and MUST be:
-        #
-        #   1. dequant:  gate = alpha * s_t * gate_raw ; up = alpha * s_t * up_raw
-        #      (alpha = expert-wise global scale on the acc; None => alpha == 1;
-        #       s_t = optional per-token activation scale; None => s_t == 1.)
-        #   2. clamp the DEQUANTED (real) values, gpt-oss ``_apply_gate`` style:
-        #        gate = min(gate, +limit)           (upper bound only)
-        #        up   = clamp(up, -limit, +limit)   (symmetric)
-        #   3. gated activation, either SwiGLU or SiTU (mutually exclusive; SiTU has no clamp):
-        #        SwiGLU: out = (up + beta) * gate * sigmoid(alpha * gate)
-        #        SiTU:   out = beta*tanh(gate/beta)*sigmoid(gate) *
-        #                      linear_beta*tanh(up/linear_beta)
-        #                sigmoid(x) = rcp(1 + exp2(-x * log2e))
-        #
-        # The symmetric up-clamp is a single ``min.xorsign.abs.f32`` (magnitude
-        # min(|up|, limit), sign = sign(up)^sign(limit) = sign(up) since limit>=0);
-        # the gate-clamp is a plain ``min.f32``. ``.xorsign.abs`` has no f32x2 form,
-        # so dequant+clamp run scalar while the swiglu core stays packed f32x2.
-        n = cute.size(gate_rmem)
-        out = cute.make_rmem_tensor((n,), cutlass.Float32)
-        log2_e = 1.4426950408889634
-
-        neg_log2e_pair = (
-            cutlass.Float32(-log2_e),
-            cutlass.Float32(-log2_e),
-        )
-        if cutlass.const_expr(self.swiglu_alpha is not None):
-            activation_alpha_pair = (
-                cutlass.Float32(self.swiglu_alpha),
-                cutlass.Float32(self.swiglu_alpha),
-            )
-        if cutlass.const_expr(self.swiglu_beta is not None):
-            beta_pair = (
-                cutlass.Float32(self.swiglu_beta),
-                cutlass.Float32(self.swiglu_beta),
-            )
-        one_pair = (cutlass.Float32(1.0), cutlass.Float32(1.0))
-        if cutlass.const_expr(self.gate_up_clamp is not None):
-            limit = cutlass.Float32(self.gate_up_clamp)
-
-        for i in cutlass.range_constexpr(0, n, 2):
-            g0 = gate_rmem[i]
-            g1 = gate_rmem[i + 1]
-            u0 = up_rmem[i]
-            u1 = up_rmem[i + 1]
-
-            # 1) dequant raw acc to real values: gate/up *= alpha * s_t (skip
-            #    entirely when both alpha and the per-token scale are None).
-            if cutlass.const_expr(
-                alpha_val is not None or activation_scale is not None
-            ):
-                if cutlass.const_expr(activation_scale is not None):
-                    if cutlass.const_expr(scale_is_pretranspose):
-                        # Pre-transpose distribution (see TmemTranspose16x32):
-                        # register i of lane L holds token 2*i + (L//2)%2, and
-                        # lane T loaded the scale of token T, so pull each
-                        # register's scale from lane 2*i + parity.  16 SHFL per
-                        # lane per subtile; keeps the 3-transpose schedule.
-                        lane_parity = (
-                            self.lane_idx // cutlass.Int32(2)
-                        ) % cutlass.Int32(2)
-                        scale0 = cute.arch.shuffle_sync(
-                            activation_scale,
-                            cutlass.Int32(i * 2) + lane_parity,
-                        )
-                        scale1 = cute.arch.shuffle_sync(
-                            activation_scale,
-                            cutlass.Int32((i + 1) * 2) + lane_parity,
-                        )
-                        if cutlass.const_expr(alpha_val is not None):
-                            scale0 = scale0 * alpha_val
-                            scale1 = scale1 * alpha_val
-                        scale_pair = (scale0, scale1)
-                    else:
-                        # Post-transpose: this lane owns one token -> one scale.
-                        scale = activation_scale
-                        if cutlass.const_expr(alpha_val is not None):
-                            scale = scale * alpha_val
-                        scale_pair = (scale, scale)
-                else:
-                    scale_pair = (alpha_val, alpha_val)
-                g0, g1 = cute.arch.mul_packed_f32x2((g0, g1), scale_pair)
-                u0, u1 = cute.arch.mul_packed_f32x2((u0, u1), scale_pair)
-
-            # 2) clamp the real values (skip when no clamp configured).
-            if cutlass.const_expr(self.gate_up_clamp is not None):
-                # gate upper-clamp: min(gate, +limit)
-                g0 = cutlass.Float32(llvm.inline_asm(
-                    cutlass.Float32.mlir_type,
-                    [g0.ir_value(), limit.ir_value()],
-                    "min.f32 $0, $1, $2;", "=f,f,f",
-                    has_side_effects=True, is_align_stack=False,
-                    asm_dialect=llvm.AsmDialect.AD_ATT,
-                ))
-                g1 = cutlass.Float32(llvm.inline_asm(
-                    cutlass.Float32.mlir_type,
-                    [g1.ir_value(), limit.ir_value()],
-                    "min.f32 $0, $1, $2;", "=f,f,f",
-                    has_side_effects=True, is_align_stack=False,
-                    asm_dialect=llvm.AsmDialect.AD_ATT,
-                ))
-                # up symmetric-clamp: clamp(up, -limit, +limit) in one instruction
-                u0 = cutlass.Float32(llvm.inline_asm(
-                    cutlass.Float32.mlir_type,
-                    [u0.ir_value(), limit.ir_value()],
-                    "min.xorsign.abs.f32 $0, $1, $2;", "=f,f,f",
-                    has_side_effects=True, is_align_stack=False,
-                    asm_dialect=llvm.AsmDialect.AD_ATT,
-                ))
-                u1 = cutlass.Float32(llvm.inline_asm(
-                    cutlass.Float32.mlir_type,
-                    [u1.ir_value(), limit.ir_value()],
-                    "min.xorsign.abs.f32 $0, $1, $2;", "=f,f,f",
-                    has_side_effects=True, is_align_stack=False,
-                    asm_dialect=llvm.AsmDialect.AD_ATT,
-                ))
-
-            # 3) gated activation on the dequanted (and clamped) real values.
-            #    sigmoid(x) = rcp(1 + exp2(-x * log2e)) -- shared by both cores.
-            def _sigmoid(p0, p1):
-                neg = cute.arch.mul_packed_f32x2((p0, p1), neg_log2e_pair)
-                e = (
-                    cute.math.exp2(neg[0], fastmath=True),
-                    cute.math.exp2(neg[1], fastmath=True),
-                )
-                d = cute.arch.add_packed_f32x2(e, one_pair)
-                return (cute.arch.rcp_approx(d[0]), cute.arch.rcp_approx(d[1]))
-
-            if cutlass.const_expr(
-                self.situ_beta is None and self.swiglu_alpha is not None
-            ):
-                sigmoid_input = cute.arch.mul_packed_f32x2(
-                    (g0, g1), activation_alpha_pair
-                )
-            else:
-                sigmoid_input = (g0, g1)
-            sigmoid_pair = _sigmoid(*sigmoid_input)
-
-            if cutlass.const_expr(self.situ_beta is None):
-                # SwiGLU: out = (up + beta) * gate * sigmoid(alpha * gate).
-                if cutlass.const_expr(self.swiglu_beta is not None):
-                    u0, u1 = cute.arch.add_packed_f32x2((u0, u1), beta_pair)
-                ug = cute.arch.mul_packed_f32x2((u0, u1), (g0, g1))
-                out_pair = cute.arch.mul_packed_f32x2(ug, sigmoid_pair)
-            else:
-                # SiTU (Kimi K3), matching HF ``modeling_kimi.py``:
-                #     situ_gate = beta        * tanh(gate / beta) * sigmoid(gate)
-                #     situ_up   = linear_beta * tanh(up   / linear_beta)
-                #     out       = situ_gate * situ_up
-                #
-                # ``tanh(z) = 2 * sigmoid(2z) - 1`` keeps the whole core on the
-                # packed f32x2 path -- there is no packed tanh, so calling one
-                # would force this loop back to scalar.
-                #
-                # beta * tanh(x/beta) = beta * (2*sigmoid(2x/beta) - 1)
-                #                     = 2*beta*sigmoid(2x/beta) - beta
-                # so the reciprocals and the 2*beta factors fold at trace time.
-                inv_2beta = cutlass.Float32(2.0 / self.situ_beta)
-                two_beta = cutlass.Float32(2.0 * self.situ_beta)
-                neg_beta = cutlass.Float32(-self.situ_beta)
-
-                gs = _sigmoid(
-                    *cute.arch.mul_packed_f32x2((g0, g1), (inv_2beta, inv_2beta))
-                )
-                tanh_g = cute.arch.add_packed_f32x2(
-                    cute.arch.mul_packed_f32x2(gs, (two_beta, two_beta)),
-                    (neg_beta, neg_beta),
-                )
-
-                if cutlass.const_expr(self.situ_linear_beta is None):
-                    tanh_u = (u0, u1)
-                else:
-                    inv_2lbeta = cutlass.Float32(2.0 / self.situ_linear_beta)
-                    two_lbeta = cutlass.Float32(2.0 * self.situ_linear_beta)
-                    neg_lbeta = cutlass.Float32(-self.situ_linear_beta)
-                    us = _sigmoid(
-                        *cute.arch.mul_packed_f32x2(
-                            (u0, u1), (inv_2lbeta, inv_2lbeta)
-                        )
-                    )
-                    tanh_u = cute.arch.add_packed_f32x2(
-                        cute.arch.mul_packed_f32x2(
-                            us, (two_lbeta, two_lbeta)
-                        ),
-                        (neg_lbeta, neg_lbeta),
-                    )
-
-                situ_gate = cute.arch.mul_packed_f32x2(tanh_g, sigmoid_pair)
-                out_pair = cute.arch.mul_packed_f32x2(situ_gate, tanh_u)
-
-            out[i] = out_pair[0]
-            out[i + 1] = out_pair[1]
-
-        return out
-
-    @cute.jit
-    def nvfp4_quant(
-        self,
-        work_tile_info: MoEWorkTileInfo,
-        two_token: Tuple[cute.Tensor, cute.Tensor],     # two rmem tensor, each fp32 @ (token_1, intermediate_16)
-        topk_scores: Optional[Tuple[cutlass.Float32, cutlass.Float32]],
-        norm_const: Optional[cutlass.Float32],
-        intermediate_output_size: cutlass.Int32,
-        fc1_output_sf: cute.Tensor,                     # MoE domain (token_this_rank, intermediate_down, 1)
-        subtile_idx: cutlass.Int32
-    ):
-        # ``two_token`` are the two post-swiglu, transposed token rmem tensors;
-        # each lane holds one token's ``sf_vec_size`` (=16, one NVFP4 SF block)
-        # intermediate-output values.  half 0 -> token (lane), half 1 -> (lane+32).
-        #
-        # Per token (ported from PostSwigluHalf._gen_sfc_quantize + stg_sfc + r2s):
-        #   1. (Path A) pre-multiply topk weight into the values, if present.
-        #   2. absmax over the (weighted) block.
-        #   3. sfc = absmax * (1/6) * norm_const  -> E4M3 scale factor.
-        #   4. acc_scale = norm_const * rcp(sfc), capped at FP32_MAX, with a
-        #      sfc==0 guard mask; scale the values by acc_scale.
-        #   5. write the E4M3 sfc to fc1_output_sf[token, intermediate_idx, 0]
-        #      (plain scalar store; predicated unless statically in-bound).
-        #   6. cvt the scaled values to NVFP4 and STS.64 into this subtile's
-        #      shared output stage.
-        # norm_const is treated like alpha_val: None => behaves as 1.0 (factors
-        # const-elided, not multiplied by 1.0).
-        n = cute.size(two_token[0])
-        # The core block quant (amax + e4m3 sfc + capped/masked acc_scale + e2m1
-        # cvt) is QuantImpl's job; this method still owns the topk pre-multiply,
-        # the sfc store, and the STS.64 into the shared output stage.
-        quant = QuantImpl("nvfp4", "regs_in_thread", batch_invariant=self.batch_invariant_chain)
-
-        intermediate_idx = (
-            work_tile_info.tile_m_idx * (self.cta_tile_m // 2)
-            + self.warp_idx * Nvfp4BlockSize
-        )
-        subtile_token_start = (
-            work_tile_info.tile_n_idx * self.cta_tile_n
-            + subtile_idx * self._EpilogueTokenTileSize
-        )
-        token_idx_pair = (
-            subtile_token_start + self.lane_idx,
-            subtile_token_start + self.lane_idx + 32,
-        )
-
-        # This subtile's (token, intermediate) shared output stage, tiled into
-        # (1, 16) blocks so each thread's 16 NVFP4 cells slice out directly
-        # (zipped_divide + slice; avoids the ambiguous local_tile surface).
-        smem_stage = self.smem_tensor[None, None, subtile_idx]
-        # (token_64, intermediate_down_64) -> ((1, 16), (token_tile_size, warp_cnt))
-        smem_tiled = cute.zipped_divide(smem_stage, (1, Nvfp4BlockSize))
-
-        fp4_copy_atom = cute.make_copy_atom(
-            cute.nvgpu.CopyUniversalOp(),
-            cutlass.Float4E2M1FN,
-            num_bits_per_copy=64,
-        )
-
-        for half in cutlass.range_constexpr(2):
-            tok = two_token[half]
-
-            # 1) topk-weight pre-multiply (Path A) into a weighted scratch.
-            weighted = cute.make_rmem_tensor((n,), cutlass.Float32)
-            if cutlass.const_expr(topk_scores is not None):
-                topk_pair = (topk_scores[half], topk_scores[half])
-                for i in cutlass.range_constexpr(0, n, 2):
-                    if cutlass.const_expr(self.batch_invariant_chain):
-                        w0, w1 = BiPackedF32.mul((tok[i], tok[i + 1]), topk_pair)
-                    else:
-                        w0, w1 = cute.arch.mul_packed_f32x2(
-                            (tok[i], tok[i + 1]), topk_pair
-                        )
-                    weighted[i] = w0
-                    weighted[i + 1] = w1
-            else:
-                for i in cutlass.range_constexpr(0, n):
-                    weighted[i] = tok[i]
-
-            # 2) Core block quant: amax + e4m3 sfc + capped/masked acc_scale +
-            #    e2m1 cvt. One 16-wide block -> one e2m1 reg tensor + one sfc.
-            fp4_regs, sfc_regs = quant(weighted, norm_const=norm_const)
-            sfc_e4m3 = sfc_regs[0]
-
-            # 3) scale-factor store (predicate const-elided when statically
-            #    in-bound, mirroring signal_fc1_done's intermediate predicate).
-            if cutlass.const_expr(
-                self.static_expert_shape is None
-                or self.intermediate_downproj % self.cluster_tile_intermediate_downproj != 0
-            ):
-                if intermediate_idx < intermediate_output_size:
-                    fc1_output_sf[token_idx_pair[half], intermediate_idx, 0] = sfc_e4m3
-            else:
-                fc1_output_sf[token_idx_pair[half], intermediate_idx, 0] = sfc_e4m3
-
-            # 4) STS.64 the e2m1 into this subtile's shared output stage.
-            # ((1, 16), (token_tile_size, warp_cnt)) -> (16)
-            smem_thread_row = smem_tiled[(0, None), (self.lane_idx + 32 * half, self.warp_idx)]
-            cute.copy(
-                fp4_copy_atom,
-                cute.coalesce(fp4_regs),
-                cute.coalesce(smem_thread_row),
-            )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2060,7 +763,7 @@ class Fc2ProcessPipeline():
 class SwapABFc2Epilogue(_ImmutableAfterInit):
     def __init__(
         self,
-        base: SwapABSwigluFp4Epilogue,
+        base,
         tidx: cutlass.Int32,
         epi_smem_storage,
         fc2_output: cute.Tensor,        # MoE domain (token, topk, hidden)
@@ -2117,7 +820,7 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         return getattr(object.__getattribute__(self, "base"), name)
 
     def __extract_mlir_values__(self) -> List[ir.Value]:
-        # See SwapABFc1Epilogue.__extract_mlir_values__: this helper carries
+        # This helper carries
         # only loop-invariant Python context.  It intentionally serializes no
         # MLIR values, so changing it to store loop-carried state would be a
         # correctness bug.
@@ -2348,7 +1051,6 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
         casted = process_pipeline.f2fp(
             *loaded,
             alpha_val=alpha_val,
-            batch_invariant=getattr(self, "batch_invariant_chain", False),
         )
         # reorder returns a bare RMEM fragment in the store's expected pre-store
         # distribution; reorder + store are paired 1:1 inside the pipeline.
@@ -2693,7 +1395,7 @@ def make_fc2_ublk_store_out_contract(combine_format: CombineFormat, cta_token_ti
     if combine_format.is_quantized:
         sf_vec = combine_format.scale_block
         lanes_per_block = sf_vec
-        subtile_tokens = SwapABSwigluFp4Epilogue._EpilogueTokenTileSize
+        subtile_tokens = _FC2_TOKEN_TILE_SIZE
         iters_per_subtile = subtile_tokens // lanes_per_block
         n_subtiles = cta_token_tile_size // subtile_tokens
 
@@ -2728,7 +1430,6 @@ def wrap_into_copy_standard_layout(tensor: cute.Tensor):
 def fc2_f2fp(
     *tensors,
     alpha_val: Optional[cutlass.Float32] = None,
-    batch_invariant: cutlass.Constexpr[bool] = False,
     **_,
 ) -> cute.Tensor:
     reorder_dtype = cutlass.BFloat16
@@ -2751,10 +1452,7 @@ def fc2_f2fp(
             scaled = cute.make_rmem_tensor((current_tensor_size,), cutlass.Float32)
             for i in cutlass.range_constexpr(0, current_tensor_size, 2):
                 # scaled[i] = t[i] * alpha_val
-                if cutlass.const_expr(batch_invariant):
-                    s0, s1 = BiPackedF32.mul((t[i], t[i+1]), (alpha_val, alpha_val))
-                else:
-                    s0, s1 = cute.arch.mul_packed_f32x2((t[i], t[i+1]), (alpha_val, alpha_val))
+                s0, s1 = cute.arch.mul_packed_f32x2((t[i], t[i+1]), (alpha_val, alpha_val))
                 scaled[i] = s0
                 scaled[i + 1] = s1
             dst.store(scaled.load().to(reorder_dtype))
@@ -2888,7 +1586,7 @@ def fc2_stg_store_function(
     **_
 ):
     if cutlass.const_expr(epi.combine_format.is_quantized):
-        data_subtile, sf_regs = QuantImpl(epi.combine_format, "regs_in_thread", batch_invariant=getattr(epi, "batch_invariant_chain", False))(subtile)
+        data_subtile, sf_regs = QuantImpl(epi.combine_format, "regs_in_thread")(subtile)
     else:
         data_subtile = subtile
         sf_regs = None
@@ -2946,15 +1644,14 @@ def fc2_ublk_store_function_impl(
     if cutlass.const_expr(quantized):
         data_subtile, selected_sf = QuantImpl(
             epi.combine_format, "threads_with_the_same_reg", lane_idx=epi.lane_idx,
-            batch_invariant=getattr(epi, "batch_invariant_chain", False),
         )(subtile)
     else:
         data_subtile = subtile
         selected_sf = None
 
     smem_read_write_bar = pipeline.NamedBarrier(
-        barrier_id=SwapABSwigluFp4Epilogue._EpilogueSyncWaitBarId,
-        num_threads=SwapABSwigluFp4Epilogue._EpilogueWarpCnt * 32,
+        barrier_id=epi._EpilogueSyncWaitBarId,
+        num_threads=epi._EpilogueWarpCnt * 32,
     )
     warp_idx = epi.warp_idx
     lane_idx = epi.lane_idx

@@ -7,7 +7,7 @@ from __future__ import annotations
 import dataclasses
 
 
-def _legacy_knobs(config):
+def _frontend_knobs(config):
     names = (
         "mma_tiler_mnk",
         "cluster_shape_mnk",
@@ -58,34 +58,24 @@ class BlackwellEpTuningMixin:
         )
 
     def ep_tuning_contract(self, fleet_params):
-        from .common.activation_batch_invariant import batch_invariant_output_mode
+        from .....config import FinalizeMode
 
         self.validate_init(self._ep_bootstrap, fleet_params)
         cfg = self._config
-        if batch_invariant_output_mode(cfg) != "finalized":
+        if cfg.finalize_mode is FinalizeMode.NONE:
             raise NotImplementedError("EP selection requires finalized output")
-        if not getattr(cfg, "batch_invariant", False) and (
-            getattr(cfg, "swiglu_alpha", None) not in (None, 1.0)
-            or getattr(cfg, "swiglu_beta", None) not in (None, 0.0)
-        ):
-            raise NotImplementedError(
-                "EP selection requires standard SwiGLU constants unless "
-                "batch_invariant=True"
-            )
+        if getattr(cfg, "swiglu_alpha", None) not in (None, 1.0) or getattr(
+            cfg, "swiglu_beta", None
+        ) not in (None, 0.0):
+            raise NotImplementedError("EP selection requires standard SwiGLU constants")
         kind = (
             self._kind()
             if callable(getattr(self, "_kind", None))
             else getattr(cfg, "kind", None)
         )
         if kind is None:
-            kind = (
-                "bf16_nvfp4"
-                if "bf16_nvfp4" in cfg.kernel_name
-                else "nvfp4"
-                if "nvfp4" in cfg.kernel_name
-                else "bf16"
-            )
-        result = {
+            kind = "bf16_nvfp4" if "bf16_nvfp4" in cfg.kernel_name else "bf16"
+        return {
             "revision": "blackwell-complete-ep-v1",
             "quantization": kind,
             "intermediate": cfg.intermediate_size,
@@ -105,15 +95,10 @@ class BlackwellEpTuningMixin:
             ),
             "combine_dtype": getattr(cfg, "combine_dtype", "bf16"),
         }
-        if getattr(cfg, "batch_invariant", False):
-            result["batch_invariant_fingerprint"] = self.batch_invariant_fingerprint(
-                fleet_params
-            )
-        return result
 
     def ep_selected_config(self, workspace):
         if hasattr(workspace, "_frontend"):
-            knobs = _legacy_knobs(workspace._frontend.config)
+            knobs = _frontend_knobs(workspace._frontend.config)
         else:
             from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.tuning import (
                 knob_keys,
@@ -167,7 +152,6 @@ class BlackwellEpTuningMixin:
 
         launchers = {
             "MegaMoEBf16Config": api.bf16_mega_launch_thunk,
-            "MegaMoENvfp4Config": api.nvfp4_mega_launch_thunk,
             "MegaMoEBf16Mxfp8Config": api.bf16_mxfp8_mega_launch_thunk,
         }
         launchers[name](*weights, workspace)

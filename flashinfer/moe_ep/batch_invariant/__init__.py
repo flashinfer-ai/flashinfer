@@ -1,10 +1,9 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The numerical specification of batch-invariant MegaMoE.
+"""Device-free arithmetic models for the MegaMoE specifications and Lean proofs.
 
-The fingerprint identifies a compositional arithmetic specification. It is
-independent of batch shape and scheduling, and is not a hash of CUDA code or a
-certificate of memory-safety or hardware-instruction semantics.
+These models preserve historical fingerprints. The runtime uses cuDNN MoeEp
+and reports its own fingerprint via MoEEpMegaLayer.batch_invariant_fingerprint.
 """
 
 from .spec import (

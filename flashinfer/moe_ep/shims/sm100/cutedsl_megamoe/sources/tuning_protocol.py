@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from flashinfer.autotuner import TuningContext, TuningResult
 from flashinfer.jit.core import logger
 
+from flashinfer.moe_ep.shims._cache_compat import normalized_contract
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources import knob_cache
 from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe.sources.autotune import (
     NoPassingCandidate,
@@ -140,7 +141,7 @@ class BlackwellTuningProtocol:
         boundary = "complete_forward" if complete_forward else "kernel"
         if record.get("timing_boundary", "kernel") != boundary:
             return False
-        saved_contract = record.get("protocol_contract")
+        saved_contract = normalized_contract(record.get("protocol_contract"), contract)
         if allow_capacity_fallback:
             saved_contract = knob_cache._without_capacity(saved_contract)
             contract = knob_cache._without_capacity(contract)

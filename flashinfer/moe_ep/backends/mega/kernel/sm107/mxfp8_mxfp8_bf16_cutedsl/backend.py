@@ -87,7 +87,6 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
     ) -> None:
         super().__init__(config)
         self._kernel_config = config
-        self._arithmetic_arch = "sm_107"
 
     def ep_weight_pack(self, weights):
         from ..automatic import ep_weight_pack
@@ -150,12 +149,6 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         self, bootstrap: BootstrapConfig, fleet_params: FleetParams
     ) -> None:
         validate_mega_arch_sm107()
-        if getattr(self._kernel_config, "batch_invariant", False):
-            from ...sm100.common.block_scaled_batch_invariant import (
-                validate_block_scaled_batch_invariant,
-            )
-
-            validate_block_scaled_batch_invariant(self._kernel_config, arch="sm_107")
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import require_sm107_dsl
 
         self._ensure_ep_bootstrap(bootstrap)
@@ -222,10 +215,6 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
 
     def _tuning_key(self, fleet_params: FleetParams) -> dict:
         k = self._kernel_config
-        from ...sm100.common.block_scaled_batch_invariant import (
-            block_scaled_batch_invariant_version,
-        )
-
         return dict(
             provider=provider_from_kernel_name(k.kernel_name),
             dtype=k.kind,
@@ -242,28 +231,11 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
             combine_dtype=k.combine_dtype,
             situ_beta=k.situ_beta,
             situ_linear_beta=k.situ_linear_beta,
-            swiglu_alpha=getattr(k, "swiglu_alpha", None),
-            swiglu_beta=getattr(k, "swiglu_beta", None),
             use_tanh_sigmoid=k.use_tanh_sigmoid,
             epilogue_warpgroups=k.epilogue_warpgroups,
             shared_expert=k.shared_expert,
             combine_dedup=k.combine_dedup,
             gate_up_clamp=_resolve_gate_up_clamp(k),
-            batch_invariant=getattr(k, "batch_invariant", False),
-            batch_invariant_version=block_scaled_batch_invariant_version(k)
-            if getattr(k, "batch_invariant", False)
-            else None,
-        )
-
-    def batch_invariant_fingerprint(self, fleet_params):
-        if not getattr(self._kernel_config, "batch_invariant", False):
-            return None
-        from ...sm100.common.block_scaled_batch_invariant import (
-            block_scaled_batch_invariant_fingerprint,
-        )
-
-        return block_scaled_batch_invariant_fingerprint(
-            self._resolved_config(fleet_params), arch="sm_107"
         )
 
     def live_token_buckets(self, fleet_params: FleetParams) -> list[int]:
@@ -300,7 +272,6 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
             and k.kernel_variant == "inference"
             and self.ep_world_size > 1
             and k.activation == "swiglu"
-            and not k.batch_invariant
             and not k.combine_dedup
             and k.epilogue_warpgroups == 1
             and k.token_back_mode == "epi_warps"
@@ -330,31 +301,6 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe import KNOB_KEYS
 
         k = self._kernel_config
-        if getattr(k, "batch_invariant", False):
-            from ...sm100.common.block_scaled_batch_invariant import (
-                block_scaled_batch_invariant_default_knobs,
-                validate_block_scaled_batch_invariant,
-            )
-
-            selected = block_scaled_batch_invariant_default_knobs(
-                k,
-                "genphase" if k.kernel_variant == "genphase" else "standard",
-                arch="sm_107",
-            )
-            for name in selected:
-                configured = getattr(k, name, None)
-                if configured is not None:
-                    selected[name] = configured
-            if isinstance(k.knobs, dict):
-                selected.update(k.knobs)
-            elif k.knobs == "cache":
-                selected.update(self._workspace_knobs(fleet_params))
-            elif k.knobs not in (None, "auto"):
-                raise MoEEpConfigError(
-                    "knobs must be None, 'cache', 'auto', or a dictionary"
-                )
-            validate_block_scaled_batch_invariant(k, selected, arch="sm_107")
-            return selected
         if k.knobs is None:
             return {}
         if isinstance(k.knobs, dict):
@@ -469,7 +415,6 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
                 num_experts=workspace.config.num_total_experts,
                 workspace=workspace,
                 eplb_routing=eplb_routing,
-                batch_invariant=self._kernel_config.batch_invariant,
             )
             workspace.note_staged_tokens(staged)
             return
@@ -562,8 +507,6 @@ class Sm107Mxfp8BlockScaledMegaKernelBackend(MegaKernelBackend):
         fp = fleet_params
         return (
             self.kernel_name(),
-            getattr(k, "batch_invariant", False),
-            self.batch_invariant_fingerprint(fleet_params),
             torch.cuda.current_device(),
             self.ep_rank,
             self.ep_world_size,

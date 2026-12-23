@@ -18,8 +18,7 @@ def conformance_cases():
     providers = tuple(
         (arch, provider)
         for arch in ("sm_100", "sm_103", "sm_107")
-        for provider in ("legacy", "standard", "genphase")
-        if (arch, provider) != ("sm_107", "legacy")
+        for provider in ("standard", "genphase")
     )
     cases = []
     for index, (arch, provider) in enumerate(providers):
@@ -32,8 +31,7 @@ def conformance_cases():
                 arch=arch,
                 quant_kind=kind,
                 implementation=provider,
-                apply_routing_weights_before_fc2=provider == "legacy"
-                or bool(index % 2),
+                apply_routing_weights_before_fc2=bool(index % 2),
                 gate_up_clamp=(None, -0.0, -2.0, 2.0)[index % 4],
                 valid_routes=(True, False, True) if index % 3 == 0 else None,
             )

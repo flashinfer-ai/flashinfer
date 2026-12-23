@@ -11,7 +11,11 @@ from .core.kernel.registry import is_mega_kernel_config, is_split_kernel_config
 from .modes.config import AutoConfig, MegaConfig, SplitConfig
 from .modes.auto_layer import MoEEpAutoLayer
 from .modes.mega_layer import MoEEpMegaLayer, MoEEpMegaWorkspace
-from .modes.nosync_layer import MoEEpNosyncLayer, NosyncOptions
+from .modes.nosync_layer import (
+    MoEEpNosyncLayer,
+    NosyncOptions,
+    _validate_nosync_backend,
+)
 from .modes.split_layer import MoEEpSplitLayer
 from .weights import MoEWeightPack
 
@@ -50,9 +54,11 @@ def MoEEpLayer(
     most ``nosync.max_tokens_per_rank`` tokens per rank that averages at most
     ``nosync.max_tokens_per_expert`` tokens per expert on it, every other call on the layer
     ``backend`` configures (:class:`MoEEpNosyncLayer`). ``backend`` is configured as without
-    the option.
+    the option. Batch-invariant backends cannot use this option.
     """
     if nosync is not None:
+        # Reject incompatible combinations before allocating the base layer.
+        _validate_nosync_backend(backend)
         base = MoEEpLayer(bootstrap, fleet_params, weights, fleet_knobs, backend)
         return MoEEpNosyncLayer(base, bootstrap, fleet_params, weights, backend, nosync)
     if isinstance(backend, AutoConfig):

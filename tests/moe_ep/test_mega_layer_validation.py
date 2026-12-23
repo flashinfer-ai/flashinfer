@@ -810,24 +810,27 @@ def test_nvfp4_stage_epilogues_preserve_copy_semantics(
 
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("needs CUDA")
-    from flashinfer.moe_ep import MoEEpTensors
+    from flashinfer.moe_ep import (
+        MoEEpTensors,
+        Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
+    )
     from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl import (
-        backend as nvfp4_backend,
+        staging,
     )
+    from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
-    backend = nvfp4_backend.Nvfp4CutedslMegaKernelBackend(
-        nvfp4_backend.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-            intermediate_size=128, top_k=2
-        )
+    backend = create_mega_kernel(
+        Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(intermediate_size=128, top_k=2)
     )
-    monkeypatch.setattr(nvfp4_backend, "stage_mega_moe_inputs", lambda *a, **kw: None)
+    monkeypatch.setattr(staging, "stage_mega_moe_inputs", lambda *a, **kw: None)
     names = ("fc1_alpha", "fc2_alpha", "fc1_norm_const")
     workspace = SimpleNamespace(
+        config=SimpleNamespace(hidden=128, sf_vec_size=16, shared_expert=None),
+        note_staged_tokens=lambda _: None,
         x=None,
-        x_sf=None,
+        x_sf=torch.empty((0, 8)),
         topk_idx=None,
         topk_weights=None,
-        _epilogue_default_ones=torch.ones(16, device=device),
         **{name: torch.full((16,), -1.0, device=device) for name in names},
     )
     expected = {name: torch.ones_like(getattr(workspace, name)) for name in names}
@@ -878,27 +881,30 @@ def test_nvfp4_stage_epilogues_graph_shared_workspace(monkeypatch, layout):
 
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")
-    from flashinfer.moe_ep import MoEEpTensors
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl import (
-        backend as nvfp4_backend,
+    from flashinfer.moe_ep import (
+        MoEEpTensors,
+        Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
     )
+    from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl import (
+        staging,
+    )
+    from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
-    monkeypatch.setattr(nvfp4_backend, "stage_mega_moe_inputs", lambda *a, **kw: None)
+    monkeypatch.setattr(staging, "stage_mega_moe_inputs", lambda *a, **kw: None)
     names = ("fc1_alpha", "fc2_alpha", "fc1_norm_const")
     workspace = SimpleNamespace(
+        config=SimpleNamespace(hidden=128, sf_vec_size=16, shared_expert=None),
+        note_staged_tokens=lambda _: None,
         x=None,
-        x_sf=None,
+        x_sf=torch.empty((0, 8)),
         topk_idx=None,
         topk_weights=None,
-        _epilogue_default_ones=torch.ones(16, device="cuda"),
         **{name: torch.zeros(16, device="cuda") for name in names},
     )
     layers = []
     for layer in range(2):
-        backend = nvfp4_backend.Nvfp4CutedslMegaKernelBackend(
-            nvfp4_backend.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-                intermediate_size=128, top_k=2
-            )
+        backend = create_mega_kernel(
+            Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(intermediate_size=128, top_k=2)
         )
         sources = {}
         for i, name in enumerate(names):
@@ -950,26 +956,29 @@ def test_nvfp4_stage_epilogues_preserve_workspace_alias_order(monkeypatch, devic
 
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("needs CUDA")
-    from flashinfer.moe_ep import MoEEpTensors
+    from flashinfer.moe_ep import (
+        MoEEpTensors,
+        Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
+    )
     from flashinfer.moe_ep.backends.mega.kernel.sm100.nvfp4_nvfp4_bf16_cutedsl import (
-        backend as nvfp4_backend,
+        staging,
     )
+    from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
 
-    backend = nvfp4_backend.Nvfp4CutedslMegaKernelBackend(
-        nvfp4_backend.Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(
-            intermediate_size=128, top_k=2
-        )
+    backend = create_mega_kernel(
+        Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig(intermediate_size=128, top_k=2)
     )
-    monkeypatch.setattr(nvfp4_backend, "stage_mega_moe_inputs", lambda *a, **kw: None)
+    monkeypatch.setattr(staging, "stage_mega_moe_inputs", lambda *a, **kw: None)
     workspace = SimpleNamespace(
+        config=SimpleNamespace(hidden=128, sf_vec_size=16, shared_expert=None),
+        note_staged_tokens=lambda _: None,
         x=None,
-        x_sf=None,
+        x_sf=torch.empty((0, 8)),
         topk_idx=None,
         topk_weights=None,
         fc1_alpha=torch.ones(16, device=device),
         fc2_alpha=torch.full((16,), 2.0, device=device),
         fc1_norm_const=torch.ones(16, device=device),
-        _epilogue_default_ones=torch.ones(16, device=device),
     )
     t = MoEEpTensors(
         hidden_states=torch.empty(0, 128, device=device),

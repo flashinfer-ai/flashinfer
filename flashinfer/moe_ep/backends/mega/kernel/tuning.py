@@ -14,6 +14,18 @@ from __future__ import annotations
 from typing import Any, Callable, List
 
 
+def f32_bits(value: float) -> str:
+    """Encode a runtime scalar as IEEE binary32 in a forward tuning key."""
+    import math
+    import struct
+
+    value = float(value)
+    try:
+        return struct.pack(">f", value).hex()
+    except OverflowError:
+        return struct.pack(">f", math.copysign(math.inf, value)).hex()
+
+
 def restage_skewed_routing(
     symm_buffer,
     num_tokens: int,

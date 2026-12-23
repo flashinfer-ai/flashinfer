@@ -17,7 +17,7 @@ kernels/
 │       ├── comm/
 │       ├── moe_bf16_glu/
 │       ├── moe_mxfp8_bf16_glu/
-│       ├── moe_nvfp4_swapab/
+│       ├── moe_nvfp4_swapab/  # shared helpers for BF16 and Hopper
 │       ├── moe_hopper_bf16/
 │       └── moe_hopper_fp8/
 ├── kimi_k3/
@@ -48,12 +48,17 @@ in the last two columns are relative to `shims/sm100/` and `kernels/`.
 | Implementation | Adapter | Kernel source |
 |---|---|---|
 | Block-scaled standard and GenPhase | `cutedsl_megamoe/sources/` | `cutedsl_megamoe/sources/kernel_src/blackwell/` |
-| Retained NVFP4 implementation (`_legacy`) | `cutedsl_megamoe/pre_unification/` | `cutedsl_megamoe/pre_unification/moe_nvfp4_swapab/` |
 | BF16/BF16 and BF16/MXFP8 | `cutedsl_megamoe/pre_unification/` | `cutedsl_megamoe/pre_unification/moe_{bf16,mxfp8_bf16}_glu/` |
 | BF16/NVFP4 | Backend calls the implementation's frontend | `flashinfer/bf16_nvfp4/` |
 | BF16 rank-major CUDA | Backend calls the implementation's session | `flashinfer/bf16_rank_major/` |
 | Kimi K3 | `kimi_k3/` | `kimi_k3/` |
 | DeepGEMM | Backend calls the installed package | Installed `deep_gemm` package |
+
+On SM100, ordinary NVFP4 uses the block-scaled standard or GenPhase kernel.
+Batch-invariant MegaMoE uses cuDNN `MoeEp` for every supported format.
+The `pre_unification/moe_nvfp4_swapab/` directory supplies shared scheduling,
+workspace, epilogue, reduction and reference helpers. It has no standalone
+NVFP4 kernel or runner.
 
 Independent adapters are siblings under their SM directory. A backend that
 already calls its implementation directly does not need another wrapper layer.

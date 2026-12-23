@@ -29,18 +29,6 @@ from cutlass._mlir.dialects import llvm, vector
 from .....communication.nvlink_domain.symmetric_buffer import SymmetricBufferDevice
 from .....communication.token_protocol import TokenSrcMetadata
 from .....quant_def import CombineFormat, QuantKind
-from flashinfer.moe_ep.batch_invariant.nvfp4_device import PackedF32, ScalarF32
-from flashinfer.moe_ep.batch_invariant.activation_variants import activation_accumulator
-from flashinfer.moe_ep.batch_invariant.mxfp4_device import ScalarF32 as MxScalarF32
-from flashinfer.moe_ep.batch_invariant.mxfp4_spec import (
-    half_amax as mx_half_amax,
-    quantize_half_precast as mx_quantize_half_precast,
-)
-from flashinfer.moe_ep.batch_invariant.mxfp8_device import ScalarF32 as Mx8ScalarF32
-from flashinfer.moe_ep.batch_invariant.mxfp8_spec import quantize_half_precast as mx8_quantize_half_precast
-from flashinfer.moe_ep.batch_invariant.nvfp4_spec import (
-    fc1_activation, fc2_output, quantize_block_precast,
-)
 from .....api import ImplDesc, KernelComponent, OptionalRequirement, ProblemDesc, StaticOrRuntimeIntegerType
 from .....helpers.constants import Nvfp4E2M1RcpLimit, Fp8E4M3RcpLimit, Fp8E5M2RcpLimit, Fp32Max
 from .....helpers.cute_py_helpers import tcgen05_block_scaled_acc_dtype
@@ -94,7 +82,6 @@ class QuantImpl:
     lane_idx: Optional[Any] = None
     warp_idx: Optional[Any] = None
     pair_exchange_barrier: Optional[Any] = None
-    batch_invariant: bool = False
     packed_bf16_pairs: bool = False
 
     _directions: ClassVar[Tuple[str, ...]] = ("regs_in_thread", "threads_with_the_same_reg", "regs_in_pair_threads")
@@ -189,15 +176,6 @@ class QuantImpl:
             if cutlass.const_expr(self.sf_vec_size == 32):
                 return self.mx_quant_regs_in_thread_impl(prequant_reg)
             return self.nvfp4_quant_impl(prequant_reg, norm_const=norm_const)
-        if cutlass.const_expr(self.batch_invariant):
-            from flashinfer.moe_ep.batch_invariant.quantized_combine_device import quantize_combine_wire
-
-            return quantize_combine_wire(
-                prequant_reg,
-                combine_dtype="nvfp4" if self.data_dtype is cutlass.Float4E2M1FN else "mxfp8",
-                across_lanes=self.sf_vec_direction == "threads_with_the_same_reg",
-                lane_idx=self.lane_idx,
-            )
         if cutlass.const_expr(self.data_dtype is cutlass.Float4E2M1FN):
             if cutlass.const_expr(self.sf_vec_direction == "regs_in_thread"):
                 return self.nvfp4_combine_quant_regs_in_thread_impl(prequant_reg)
@@ -252,31 +230,22 @@ class QuantImpl:
         rcp_limit = cutlass.Float32(self._data_rcp_limit)
         for vec_block_idx in cutlass.range_constexpr(n_blocks):
             block = in_blocks[None, vec_block_idx]
-            if cutlass.const_expr(self.batch_invariant):
-                values = (block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7], block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15])
-                scaled_values, sfc_e4m3 = quantize_block_precast(ScalarF32, values, norm=norm_const)
-                scaled = cute.make_rmem_tensor((16,), cutlass.Float32)
-                for i in cutlass.range_constexpr(16):
-                    scaled[i] = scaled_values[i]
-                sf_values.append(sfc_e4m3)
-                data_blocks.append(scaled.load().to(cutlass.Float4E2M1FN))
+            amax = self._amax_thread_fp32(block)
+            if cutlass.const_expr(norm_const is not None):
+                sfc_fp32 = amax * rcp_limit * norm_const
             else:
-                amax = self._amax_thread_fp32(block)
-                if cutlass.const_expr(norm_const is not None):
-                    sfc_fp32 = amax * rcp_limit * norm_const
-                else:
-                    sfc_fp32 = amax * rcp_limit
-                sfc_e4m3 = sfc_fp32.to(cutlass.Float8E4M3FN)
-                sfc_rt = cutlass.Float32(sfc_e4m3)
-                if cutlass.const_expr(norm_const is not None):
-                    acc_scale = norm_const * cute.arch.rcp_approx(sfc_rt)
-                else:
-                    acc_scale = cute.arch.rcp_approx(sfc_rt)
-                acc_scale = cute.arch.fmin(acc_scale, Fp32Max)
-                mask = cute.arch.fmin(sfc_rt * cutlass.Float32(1e30), cutlass.Float32(1.0))
-                acc_scale = acc_scale * mask
-                sf_values.append(sfc_e4m3)
-                data_blocks.append(self._scale_to_data_ssa(block, acc_scale))
+                sfc_fp32 = amax * rcp_limit
+            sfc_e4m3 = sfc_fp32.to(cutlass.Float8E4M3FN)
+            sfc_rt = cutlass.Float32(sfc_e4m3)
+            if cutlass.const_expr(norm_const is not None):
+                acc_scale = norm_const * cute.arch.rcp_approx(sfc_rt)
+            else:
+                acc_scale = cute.arch.rcp_approx(sfc_rt)
+            acc_scale = cute.arch.fmin(acc_scale, Fp32Max)
+            mask = cute.arch.fmin(sfc_rt * cutlass.Float32(1e30), cutlass.Float32(1.0))
+            acc_scale = acc_scale * mask
+            sf_values.append(sfc_e4m3)
+            data_blocks.append(self._scale_to_data_ssa(block, acc_scale))
         self._store_packed_blocks(data, data_blocks)
         sf.store(self._values_to_ssa(sf_values, cutlass.Float8E4M3FN))
         return data, sf
@@ -313,11 +282,7 @@ class QuantImpl:
 
         half_amax = cute.make_rmem_tensor((n_blocks,), cutlass.Float32)
         for vec_block_idx in cutlass.range_constexpr(n_blocks):
-            if cutlass.const_expr(self.batch_invariant):
-                block = in_blocks[None, vec_block_idx]
-                half_amax[vec_block_idx] = mx_half_amax(MxScalarF32, (block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7], block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15]))
-            else:
-                half_amax[vec_block_idx] = self._amax_thread_fp32(in_blocks[None, vec_block_idx])
+            half_amax[vec_block_idx] = self._amax_thread_fp32(in_blocks[None, vec_block_idx])
         cute.copy(exchange_atom, cute.coalesce(half_amax), cute.coalesce(smem_intermediate[None, own_thread]))
 
         self.pair_exchange_barrier.arrive_and_wait()
@@ -328,33 +293,10 @@ class QuantImpl:
         data_blocks = []
         sf_values = []
         for vec_block_idx in cutlass.range_constexpr(n_blocks):
-            if cutlass.const_expr(self.batch_invariant):
-                # Adjacent warps own the logical low/high sixteen channels.
-                # Both must use that operand order, including NaN behavior.
-                low_amax = half_amax[vec_block_idx]
-                high_amax = partner_amax[vec_block_idx]
-                if self.warp_idx % cutlass.Int32(2) != cutlass.Int32(0):
-                    low_amax = partner_amax[vec_block_idx]
-                    high_amax = half_amax[vec_block_idx]
-                block = in_blocks[None, vec_block_idx]
-                if cutlass.const_expr(self.quant_kind in (QuantKind.mxfp8_e4m3, QuantKind.mxfp8_e5m2)):
-                    scaled_values, scale_e8m0 = mx8_quantize_half_precast(
-                        Mx8ScalarF32, (block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7], block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15]), low_amax, high_amax,
-                        quant_kind=self.quant_kind.value,
-                    )
-                else:
-                    scaled_values, scale_e8m0 = mx_quantize_half_precast(
-                        MxScalarF32, (block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7], block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15]), low_amax, high_amax,
-                        quant_kind=self.quant_kind.value,
-                    )
-                sf_values.append(scale_e8m0)
-                scaled = self._values_to_ssa(scaled_values, cutlass.Float32)
-                data_blocks.append(scaled.to(self.data_dtype))
-            else:
-                block_amax = cute.arch.fmax(half_amax[vec_block_idx], partner_amax[vec_block_idx])
-                scale_e8m0, scale_f32 = self._e8m0(block_amax)
-                sf_values.append(scale_e8m0)
-                data_blocks.append(self._scale_to_data_ssa(in_blocks[None, vec_block_idx], self._enc_mxfp8(scale_f32)))
+            block_amax = cute.arch.fmax(half_amax[vec_block_idx], partner_amax[vec_block_idx])
+            scale_e8m0, scale_f32 = self._e8m0(block_amax)
+            sf_values.append(scale_e8m0)
+            data_blocks.append(self._scale_to_data_ssa(in_blocks[None, vec_block_idx], self._enc_mxfp8(scale_f32)))
         self._store_packed_blocks(data, data_blocks)
         sf.store(self._values_to_ssa(sf_values, self.scale_dtype))
         return data, sf
@@ -1141,8 +1083,6 @@ class SwapABGatedActEpilogue(KernelComponent):
         self._validate_desc_inputs(problem_desc, impl_desc)
 
         self.quant_kind = QuantKind(problem_desc["quant_kind"])
-        self.batch_invariant = bool(problem_desc.get("batch_invariant", False))
-        self.batch_invariant_activation = problem_desc.get("batch_invariant_activation")
         self.acc_dtype = tcgen05_block_scaled_acc_dtype
         self.hidden_size = problem_desc["hidden_size"]
         self.intermediate_gateup_size = problem_desc["intermediate_gateup_size"]
@@ -1157,12 +1097,6 @@ class SwapABGatedActEpilogue(KernelComponent):
         # The tanh sigmoid evaluates sigmoid(gate) itself; the SwiGLU alpha scales its argument.
         if self.use_tanh_sigmoid and self.swiglu_alpha is not None:
             raise ValueError("use_tanh_sigmoid excludes the SwiGLU alpha/beta constants.")
-        # The batch-invariant fallback computes SwiGLU without the constants. Only an activation variant
-        # applies them.
-        if self.batch_invariant and self.batch_invariant_activation is None and self.swiglu_alpha is not None:
-            raise ValueError(
-                "batch_invariant with SwiGLU alpha/beta constants requires batch_invariant_activation."
-            )
         # The Blackwell epilogue accepts gate_activation="quick_geglu"; this one has not been
         # ported yet. Refuse rather than silently computing SwiGLU for a quick_geglu descriptor.
         self.nongated_relu2 = problem_desc.get("gate_activation") == "clamped_relu2"
@@ -1170,10 +1104,9 @@ class SwapABGatedActEpilogue(KernelComponent):
         if self.nongated_relu2:
             if (
                 self.quant_kind != QuantKind("mxfp8_e4m3")
-                or self.batch_invariant
                 or impl_desc.get("epilogue_warpgroups", 1) != 1
             ):
-                raise ValueError("clamped ReLU2 epilogue requires MXFP8 E4M3, one warpgroup, and no BI")
+                raise ValueError("clamped ReLU2 epilogue requires MXFP8 E4M3 and one warpgroup")
         self._EpilogueFc1IntermediateDownTileSize = (
             self._EpilogueFc1IntermediateGateUpTileSize // self.activation_divisor
         )
@@ -2419,7 +2352,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             )
         else:
             amax_exchange = None
-            quant = QuantImpl(self.quant_kind, "regs_in_thread", batch_invariant=self.batch_invariant)
+            quant = QuantImpl(self.quant_kind, "regs_in_thread")
 
         intermediate_idx = (
             work_tile_info.tile_m_idx * (self.cta_tile_m // self.activation_divisor)
@@ -2489,41 +2422,6 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
 
     @cute.jit
     def alpha_swiglu_clamp(
-        self,
-        gate_rmem: cute.Tensor,  # Raw fc1 acc (pre-dequant); even-size 1D fp32 rmem
-        up_rmem: cute.Tensor,  # Raw fc1 acc (pre-dequant); even-size 1D fp32 rmem
-        alpha_val: Optional[cutlass.Float32],
-    ) -> cute.Tensor:
-        # The BI branch executes the same ordered scalar chain for every tile.
-        if cutlass.const_expr(self.batch_invariant):
-            out = cute.make_rmem_tensor((cute.size(gate_rmem),), cutlass.Float32)
-            alpha_pair = None
-            if cutlass.const_expr(alpha_val is not None):
-                alpha_pair = (alpha_val, alpha_val)
-            for i in cutlass.range_constexpr(0, cute.size(gate_rmem), 2):
-                if cutlass.const_expr(self.batch_invariant_activation is not None):
-                    result = activation_accumulator(
-                        PackedF32,
-                        (gate_rmem[i], gate_rmem[i + 1]),
-                        (up_rmem[i], up_rmem[i + 1]),
-                        variant=self.batch_invariant_activation,
-                        alpha=alpha_pair,
-                    )
-                else:
-                    result = fc1_activation(
-                        PackedF32,
-                        (gate_rmem[i], gate_rmem[i + 1]),
-                        (up_rmem[i], up_rmem[i + 1]),
-                        alpha=alpha_pair,
-                        clamp=self.gate_up_clamp,
-                    )
-                out[i], out[i + 1] = result
-        else:
-            out = self._alpha_swiglu_clamp_regular(gate_rmem, up_rmem, alpha_val)
-        return out
-
-    @cute.jit
-    def _alpha_swiglu_clamp_regular(
         self,
         gate_rmem: cute.Tensor,  # Raw fc1 acc (pre-dequant); even-size 1D fp32 rmem
         up_rmem: cute.Tensor,  # Raw fc1 acc (pre-dequant); even-size 1D fp32 rmem
@@ -2725,11 +2623,10 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
                 lane_idx=self.lane_idx,
                 warp_idx=self.warp_idx,
                 pair_exchange_barrier=self._warpgroup_sync_barrier(self.warpgroup_idx),
-                batch_invariant=self.batch_invariant,
             )
         else:
             amax_exchange = None
-            quant = QuantImpl(self.quant_kind, "regs_in_thread", batch_invariant=self.batch_invariant)
+            quant = QuantImpl(self.quant_kind, "regs_in_thread")
 
         # Both warps of a pair derive the same scale, so only the even one stores it. The scale
         # plane folds any coordinate inside a block onto that block's slot, so the per-warp base
@@ -2765,10 +2662,7 @@ class SwapABFc1Epilogue(_ImmutableAfterInit):
             if cutlass.const_expr(topk_scores is not None):
                 topk_pair = (topk_scores[half], topk_scores[half])
                 for i in cutlass.range_constexpr(0, values_per_token, 2):
-                    if cutlass.const_expr(self.batch_invariant):
-                        w0, w1 = PackedF32.mul((tok[i], tok[i + 1]), topk_pair)
-                    else:
-                        w0, w1 = cute.arch.mul_packed_f32x2((tok[i], tok[i + 1]), topk_pair)
+                    w0, w1 = cute.arch.mul_packed_f32x2((tok[i], tok[i + 1]), topk_pair)
                     weighted[base + i] = w0
                     weighted[base + i + 1] = w1
             else:
@@ -3157,9 +3051,9 @@ class SwapABFc2Epilogue(_ImmutableAfterInit):
 
         iket.range_push("fc2.f2fp_reorder")
         if cutlass.const_expr(bias_val is not None):
-            casted = process_pipeline.f2fp(*loaded, alpha_val=alpha_val, batch_invariant=self.batch_invariant, bias_val=bias_val, bias_scores=bias_scores)
+            casted = process_pipeline.f2fp(*loaded, alpha_val=alpha_val, bias_val=bias_val, bias_scores=bias_scores)
         else:
-            casted = process_pipeline.f2fp(*loaded, alpha_val=alpha_val, batch_invariant=self.batch_invariant)
+            casted = process_pipeline.f2fp(*loaded, alpha_val=alpha_val)
         # reorder returns a bare RMEM fragment in the store's expected pre-store
         # distribution; reorder + store are paired 1:1 inside the pipeline.
         pre_store = process_pipeline.post_f2fp_reorder(casted=casted, tmem_subtile_view=tmem_subtile_tensor)
@@ -3537,7 +3431,7 @@ def _fc1_scaled_biased(acc_rmem: cute.Tensor, alpha_val: Optional[cutlass.Float3
 
 @cute.jit
 def fc2_f2fp(
-    *tensors, alpha_val: Optional[cutlass.Float32] = None, bias_val=None, bias_scores=None, batch_invariant: bool = False, **_
+    *tensors, alpha_val: Optional[cutlass.Float32] = None, bias_val=None, bias_scores=None, **_
 ) -> cute.Tensor:
     reorder_dtype = cutlass.BFloat16
     total_size = 0
@@ -3570,9 +3464,6 @@ def fc2_f2fp(
                 biased[i] = b0
                 biased[i + 1] = b1
             dst.store(biased.load().to(reorder_dtype))
-        elif cutlass.const_expr(batch_invariant):
-            for i in cutlass.range_constexpr(current_tensor_size):
-                dst[i] = fc2_output(ScalarF32, t[i], alpha=alpha_val)
         elif cutlass.const_expr(alpha_val is None):
             dst.store(t.load().to(reorder_dtype))
         else:
@@ -3695,7 +3586,7 @@ def fc2_stg_store_function(
     **_,
 ):
     if cutlass.const_expr(epi.combine_format.is_quantized):
-        data_subtile, sf_regs = QuantImpl(epi.combine_format, "regs_in_thread", batch_invariant=epi.batch_invariant)(subtile)
+        data_subtile, sf_regs = QuantImpl(epi.combine_format, "regs_in_thread")(subtile)
     else:
         data_subtile = subtile
         sf_regs = None
@@ -3751,7 +3642,6 @@ def fc2_tma_store_function(
         data_subtile, sf_regs = QuantImpl(
             epi.combine_format,
             "regs_in_thread",
-            batch_invariant=epi.batch_invariant,
             packed_bf16_pairs=getattr(epi, "sf_smem_tensor", None) is not None,
         )(subtile)
     else:
@@ -3856,7 +3746,7 @@ def fc2_ublk_store_function_impl(
         raise ValueError("fc2 UBLK store requires epi.smem_tensor.")
     quantized: cutlass.Constexpr[bool] = epi.combine_format.is_quantized
     if cutlass.const_expr(quantized):
-        data_subtile, sf_regs = QuantImpl(epi.combine_format, "regs_in_thread", batch_invariant=epi.batch_invariant)(subtile)
+        data_subtile, sf_regs = QuantImpl(epi.combine_format, "regs_in_thread")(subtile)
         sf_scales_per_stg: cutlass.Constexpr[int] = 32 // epi.combine_format.scale_block
         token_groups_per_subtile: cutlass.Constexpr[int] = epi._EpilogueTokenTileSize // 32
         for token_group in cutlass.range_constexpr(token_groups_per_subtile):

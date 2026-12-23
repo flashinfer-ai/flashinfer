@@ -15,6 +15,7 @@ from flashinfer.autotuner import AutoTuner, TuningContext, TuningResult
 from flashinfer.jit.core import logger
 from flashinfer.moe_ep.core.selection import plain
 from flashinfer.moe_ep.core.tuning_state import AutoTuningState
+from flashinfer.moe_ep.shims._cache_compat import normalized_contract
 from . import knob_cache
 
 NAMESPACE = "moe_ep.sm100.retained_cutedsl.native.v1"
@@ -54,9 +55,9 @@ def _json(value):
 
 
 def _current_knobs(cfg):
-    from flashinfer.moe_ep.backends.mega.kernel.sm100.ep_tuning import _legacy_knobs
+    from flashinfer.moe_ep.backends.mega.kernel.sm100.ep_tuning import _frontend_knobs
 
-    return _legacy_knobs(cfg)
+    return _frontend_knobs(cfg)
 
 
 class RetainedTuningProtocol:
@@ -115,6 +116,11 @@ class RetainedTuningProtocol:
             if f.name not in knobs | {"rank", "num_tokens_per_rank"}
         }
         fields.update(self.overrides or {})
+        if self.native_measure is not None:
+            # W4A16 can bind normalization from staged inputs at runtime.
+            fields["has_fc1_norm_const"] = bool(
+                getattr(self.workspace, "_use_fc1_norm_const", False)
+            )
         return plain(
             {
                 "version": IMPLEMENTATION_VERSION,
@@ -165,7 +171,8 @@ class RetainedTuningProtocol:
                     continue
                 knobs = knob_cache._knobs_from_json(entry["knobs"])
                 admitted = (
-                    entry.get("protocol_contract") in (None, contract)
+                    normalized_contract(entry.get("protocol_contract"), contract)
+                    in (None, contract)
                     and entry.get("measurement_policy", {}) == policy
                     and (self.valid_knobs is None or self.valid_knobs(self.cfg, knobs))
                 )

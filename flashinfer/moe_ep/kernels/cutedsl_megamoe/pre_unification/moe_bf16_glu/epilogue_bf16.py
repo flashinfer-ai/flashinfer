@@ -11,9 +11,6 @@ import cutlass.utils as utils
 from ..common.megamoe_constants import Log2E
 from cutlass.cute.typing import Float32
 from .epilogue_base import GluMxfp8Epilogue
-from flashinfer.moe_ep.batch_invariant.device import PackedF32
-from flashinfer.moe_ep.batch_invariant.spec import fc1_activation_accumulator
-from flashinfer.moe_ep.batch_invariant.activation_variants import activation_accumulator
 
 
 @cute.jit
@@ -116,7 +113,6 @@ class GluBf16Epilogue(GluMxfp8Epilogue):
         generate_c: bool = False,
         use_stg_fc1: bool = False,
     ) -> None:
-        self._batch_invariant_host_clamp = glu_clamp
         super().__init__(
             mma_tiler_mnk=mma_tiler_mnk,
             cluster_shape_mn=cluster_shape_mn,
@@ -164,16 +160,6 @@ class GluBf16Epilogue(GluMxfp8Epilogue):
         self._num_acc_pipeline_stages = self._num_acc_stage
         self._num_accumulator_tmem_cols = self._cta_tile_n * self._num_acc_stage
         self._iter_acc_early_release = 0
-        self._batch_invariant_chain = False
-        self._batch_invariant_clamp = None
-
-    def bind_batch_invariant_chain(self) -> None:
-        """Use the shared arithmetic spec, including its single clamp step."""
-        self._batch_invariant_chain = True
-        self._batch_invariant_clamp = self._batch_invariant_host_clamp
-        # The inherited FC1 subtile applies this clamp before calling our
-        # activation hook. The shared chain owns it in the invariant mode.
-        self.glu_clamp = None
 
     @cute.jit
     def _swiglu_act(
@@ -186,27 +172,4 @@ class GluBf16Epilogue(GluMxfp8Epilogue):
         """Bind the BF16-local SwiGLU: the ``(up x gate) x sigmoid``
         association order is part of the bit-exact contract with the host
         reference (``swiglu_fold_interleave``)."""
-        if cutlass.const_expr(self._batch_invariant_chain):
-            weight = None
-            if cutlass.const_expr(prob is not None):
-                weight = (prob, prob)
-            for i in cutlass.range_constexpr(0, cute.size(t_swiglu), 2):
-                if cutlass.const_expr(getattr(self, "batch_invariant_activation", None) is not None):
-                    result = activation_accumulator(
-                        PackedF32,
-                        (t_gate[i], t_gate[i + 1]),
-                        (t_up[i], t_up[i + 1]),
-                        variant=self.batch_invariant_activation,
-                        weight=weight,
-                    )
-                else:
-                    result = fc1_activation_accumulator(
-                        PackedF32,
-                        (t_gate[i], t_gate[i + 1]),
-                        (t_up[i], t_up[i + 1]),
-                        weight=weight,
-                        clamp=self._batch_invariant_clamp,
-                    )
-                t_swiglu[i], t_swiglu[i + 1] = result
-        else:
-            swiglu_act(t_swiglu, t_up, t_gate, prob)
+        swiglu_act(t_swiglu, t_up, t_gate, prob)
