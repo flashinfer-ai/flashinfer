@@ -17,12 +17,13 @@ limitations under the License.
 import pytest
 import torch
 from tests.jit.test_helpers.jit_utils import (
+    assert_unique_entry_kernels,
     gen_decode_attention_modules,
     gen_prefill_attention_modules,
 )
 
 import flashinfer
-from flashinfer.jit.attention import gen_pod_module
+from flashinfer.jit.attention import gen_batch_pod_module, gen_pod_module
 from flashinfer.utils import has_flashinfer_jit_cache
 from tests.infra.test_helpers.parametrize import (
     pairwise_product_cases,
@@ -230,6 +231,32 @@ def test_pod_with_paged_kv_cache(
     torch.testing.assert_close(
         o_d, o_ref_d, rtol=1e-3, atol=1e-3, msg="Decode mismatch"
     )
+
+
+@pytest.mark.parametrize(
+    "gen_fn",
+    [
+        pytest.param(gen_pod_module, id="pod"),
+        pytest.param(gen_batch_pod_module, id="batch_pod"),
+    ],
+)
+def test_pod_module_has_no_duplicate_entry_kernels(gen_fn):
+    """POD and batch-POD modules must emit each entry kernel once per arch."""
+    spec = gen_fn(
+        dtype_q=torch.float16,
+        dtype_kv=torch.float16,
+        dtype_o=torch.float16,
+        head_dim=128,
+        pos_encoding_mode_p=0,
+        use_sliding_window_p=False,
+        use_logits_soft_cap_p=False,
+        use_fp16_qk_reduction=False,
+        dtype_idx=torch.int32,
+        pos_encoding_mode_d=0,
+        use_sliding_window_d=False,
+        use_logits_soft_cap_d=False,
+    )
+    assert_unique_entry_kernels(spec)
 
 
 if __name__ == "__main__":
