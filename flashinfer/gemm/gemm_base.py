@@ -4668,6 +4668,40 @@ def fp8_gemm_sm100(
     runner(inputs=inputs, tactic=tactic)
 
 
+def _fp4_gemm_stream_k_flag_set() -> bool:
+    """Whether FLASHINFER_FP4_GEMM_DISABLE_STREAM_K is "1"; the value is not cached."""
+    return os.environ.get("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", "0") == "1"
+
+
+@functools.cache
+def _warn_fp4_flag_no_effect() -> None:
+    """Warn that FLASHINFER_FP4_GEMM_DISABLE_STREAM_K did not narrow auto.
+
+    functools.cache runs the body on the first call. Threads whose first
+    calls overlap can each run it, so the warning can then appear more than
+    once.
+    """
+    logger.warning(
+        "FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 does not narrow backend='auto' "
+        "to CUTLASS for an mm_fp4 call on SM12x that CUTLASS cannot run; auto "
+        "then chooses its backends as it does without the flag. Logged on the "
+        "first such call."
+    )
+
+
+def _log_fp4_flag_no_effect_once(candidates: List[str]) -> None:
+    """Log on the first such call that FLASHINFER_FP4_GEMM_DISABLE_STREAM_K did not narrow auto.
+
+    Called on SM12x with the flag set when auto is not narrowed to CUTLASS,
+    because CUTLASS cannot run the call. ``candidates`` is the list auto
+    returns, the same as without the flag. Nothing is logged when it is empty,
+    because auto then has no backend to run, so such a call does not use up the log.
+    """
+    if not candidates:
+        return
+    _warn_fp4_flag_no_effect()
+
+
 def _create_cutlass_fp4_gemm_module(
     module: Any,
     op_name: str,
@@ -4687,10 +4721,7 @@ def _create_cutlass_fp4_gemm_module(
         # can differ in the last bits from the data-parallel tactics. When the
         # autotuner picks by timing, the output then depends on which tactic won;
         # this option limits the choice to data-parallel tactics.
-        return (
-            is_stream_k_tactic is not None
-            and os.environ.get("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", "0") == "1"
-        )
+        return is_stream_k_tactic is not None and _fp4_gemm_stream_k_flag_set()
 
     def cutlass_fp4_gemm_runner():
         class CutlassFp4GemmRunner(TunableRunner):
@@ -4775,6 +4806,10 @@ def _create_cutlass_fp4_gemm_module(
                     a_descale = a_descale.view(torch.uint8)
                 if b.dtype == torch.uint8 and b_descale.dtype == torch.float8_e4m3fn:
                     b_descale = b_descale.view(torch.uint8)
+                # alpha is optional in mm_fp4, but the C++ op needs a float32
+                # tensor of shape [1] on a's device. A host or 0-dim alpha is
+                # moved and reshaped here, as the b12x runner does.
+                alpha = _prepare_alpha_for_launch(alpha, a.device)
                 module.fp4_gemm(
                     a, b.T, a_descale, b_descale.T, alpha, out, workspace_buffer, tactic
                 )
@@ -4816,6 +4851,8 @@ def get_gemm_sm120_module_cutlass_fp4():
         # A module built by an older FlashInfer lacks fp4_gemm_tactic_is_stream_k but
         # still runs every tactic. The runner calls _missing_stream_k_export only when
         # FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1, and that call raises a RuntimeError.
+        # When it is raised while revalidating a cached tactic, the autotuner
+        # treats it as a cache miss.
         def _missing_stream_k_export(tactic: int) -> bool:
             raise RuntimeError(
                 "FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 needs "
@@ -11576,6 +11613,49 @@ def _cutlass_gemm_fp4_requirement(
         raise ValueError("Only TRTLLM FP4 GEMM supports 8x4 scale factor layout.")
     if not use_nvfp4:
         raise ValueError("Only cudnn and auto FP4 GEMM supports mxfp4 quantization.")
+    # On SM12x, require N (b.shape[1]) to be a multiple of 8, K (2 * a.shape[1])
+    # a multiple of 32 and uint8-packed operands (not torch.float4_e2m1fn_x2).
+    # a, b, a_descale, b_descale and a given out must start at 16-byte aligned
+    # addresses. The layout of a and b is checked below, on every arch. On the
+    # RTX 5090, calls outside these limits failed at kernel launch. An a, b,
+    # a_descale or b_descale offset by 1 or 8
+    # bytes, or a bfloat16 out offset by 2, 4 or 8 bytes, raised an
+    # illegal-instruction CUDA error, which leaves the CUDA context unusable.
+    # Rejecting these calls here removes CUTLASS from auto's candidates for the
+    # call. An explicit backend="cutlass" call gets a ValueError instead.
+    # mm_fp4 returns an empty batch (no rows in a) before any launch, so these
+    # limits do not apply to it.
+    if get_compute_capability(a.device)[0] == 12 and a.shape[0] != 0:
+        # Reject the native FP4 dtype, which the binding does not take.
+        native_fp4 = getattr(torch, "float4_e2m1fn_x2", None)
+        if native_fp4 is not None and native_fp4 in (a.dtype, b.dtype):
+            raise ValueError(
+                "The SM12x CUTLASS FP4 GEMM backend requires uint8-packed FP4 "
+                f"operands, got {a.dtype} and {b.dtype}."
+            )
+        if b.shape[1] % 8 != 0:
+            raise ValueError(
+                "The SM12x CUTLASS FP4 GEMM backend requires N to be a multiple of 8."
+            )
+        if (a.shape[1] * 2) % 32 != 0:
+            raise ValueError(
+                "The SM12x CUTLASS FP4 GEMM backend requires K to be a multiple of 32."
+            )
+        if a.data_ptr() % 16 or b.data_ptr() % 16:
+            raise ValueError(
+                "The SM12x CUTLASS FP4 GEMM backend requires a and b to start at "
+                "16-byte aligned addresses."
+            )
+        if out is not None and out.data_ptr() % 16:
+            raise ValueError(
+                "The SM12x CUTLASS FP4 GEMM backend requires out to start at a "
+                "16-byte aligned address."
+            )
+        if a_descale.data_ptr() % 16 or b_descale.data_ptr() % 16:
+            raise ValueError(
+                "The SM12x CUTLASS FP4 GEMM backend requires a_descale and "
+                "b_descale to start at 16-byte aligned addresses."
+            )
     if out is not None and not out.is_contiguous():
         raise ValueError(
             "The CUTLASS FP4 GEMM backend requires a contiguous output tensor."
@@ -13113,7 +13193,13 @@ def _heuristic_func_mm_fp4(
     batch_invariant: bool = False,
 ):
     r"""
-    Heuristic function for mm_fp4 backend selection. Routes to either cudnn or cutlass.
+    Heuristic function for mm_fp4 backend selection. Returns the backends auto
+    may run, in order of preference, or ``["batch_invariant"]`` (see below); an
+    empty list means none of them can. A
+    per-token alpha keeps only the suitable backends that implement it:
+    ``["cute-dsl"]``, or ``["cute-dsl", "cake"]`` when the experimental ``cake``
+    backend may run too (its conditions are in the per-token paragraph below). ``batch_invariant=True`` gives
+    ``["batch_invariant"]``.
     Note: trtllm is not considered in the backend selection because it requires a specific
     input quantization (swizzling/shuffling) that differs from the preparation used
     for cudnn and cutlass backends.
@@ -13124,9 +13210,16 @@ def _heuristic_func_mm_fp4(
     - If cuda version is 13 and cudnn version is 9.15 or greater:
       - On SM103 (B300) - use cutlass (faster based on benchmarks).
       - On SM100 (B200) - use cudnn (faster based on benchmarks).
+    - On SM12x (SM120, SM121) with FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1, use
+      cutlass alone if "cutlass" is in suitable_backends. Otherwise the other
+      rules apply, and if a backend remains, a warning is logged on the
+      first such call.
+      batch_invariant=True and a per-token alpha (next paragraph) are checked
+      before this rule and still decide those calls.
 
-    A per-token alpha overrides all of the above: of the stable backends only the
-    CuTe-DSL SM100 kernel has a per-row alpha epilogue, and any other backend
+    A per-token alpha overrides all of the above, the flag rule included: of the
+    stable backends only the CuTe-DSL SM100 kernel has a per-row alpha epilogue,
+    and any other backend
     would apply alpha[0] to every row.  The experimental ``cake`` backend has one
     too.  It follows ``cute-dsl`` as the last candidate when ``cute-dsl`` is
     also suitable, the call passes its checker,
@@ -13167,8 +13260,26 @@ def _heuristic_func_mm_fp4(
         if use_nvfp4
         else cuda_version.major >= 13
     )
+    # FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1 keeps CUTLASS on data-parallel
+    # tactics (docs/development/environment_variables.md). The flag does not
+    # control the summation order of b12x or cuDNN, so on SM12x auto offers
+    # CUTLASS alone. When "cutlass" is not among the suitable
+    # backends (for example a call _cutlass_gemm_fp4_requirement rejects), auto
+    # chooses as it does without the flag. If that leaves any backend, it logs
+    # on the first such call that the flag did not narrow auto. Scale tensors that are a
+    # transposed copy of the quantizer output (and not square) fail
+    # _fp4_scale_byte_order_problem in _cutlass_gemm_fp4_requirement, so
+    # "cutlass" is then not suitable.
+    flag_without_cutlass = False
+    if major == 12 and _fp4_gemm_stream_k_flag_set():
+        if "cutlass" in suitable_backends:
+            return ["cutlass"]
+        flag_without_cutlass = True
     if is_sm120 and b12x_cuda_supported:
-        return [c for c in ("b12x", "cutlass", "cudnn") if c in suitable_backends]
+        candidates = [c for c in ("b12x", "cutlass", "cudnn") if c in suitable_backends]
+        if flag_without_cutlass:
+            _log_fp4_flag_no_effect_once(candidates)
+        return candidates
 
     candidate_backends: Tuple[str, ...]
     # If cuda version is 13 or greater and cudnn version is 9.15 or greater:
@@ -13193,7 +13304,10 @@ def _heuristic_func_mm_fp4(
     if CUTE_DSL_AVAILABLE and "cutedsl_low_latency" in suitable_backends:
         candidate_backends = (*candidate_backends, "cutedsl_low_latency")
     # Filter and return only supported backends
-    return [c for c in candidate_backends if c in suitable_backends]
+    candidates = [c for c in candidate_backends if c in suitable_backends]
+    if flag_without_cutlass:
+        _log_fp4_flag_no_effect_once(candidates)
+    return candidates
 
 
 def _pad_up(x, y):
@@ -13524,6 +13638,21 @@ def mm_fp4(
         backend (explicit opt-in, or a tuned ``"auto"`` candidate; see
         ``backend``).
 
+        With ``"cutlass"`` on GPUs other than SM8x, ``None`` means a scalar
+        1.0, also under CUDA graph capture. A call under capture uses the
+        cached 1.0 of ``_prepare_alpha_for_launch``, or, while none is cached
+        on that device, a new 1.0 created inside the graph. On SM8x every
+        backend runs the SM8x dense FP4 GEMM, where ``None`` also means 1.0,
+        but the first such call on a device must run outside capture.
+
+        Cost: with ``"cutlass"`` (and ``"auto"`` when it runs CUTLASS) on
+        GPUs other than SM8x, a call with ``alpha=None`` outside capture may
+        find no 1.0 cached for its device. It then fills one on a private
+        stream and synchronizes that stream before caching it. On the RTX 5090
+        there was one more wait. When this private stream was the first CUDA
+        stream the process created, creating it also waited for work queued
+        on the default stream.
+
     out_dtype: torch.dtype
         Output dtype, bf16 or fp16. When ``backend="trtllm"``, only ``bf16`` is supported.
 
@@ -13540,7 +13669,25 @@ def mm_fp4(
 
     backend: Literal["cudnn", "trtllm", "cutlass", "cute-dsl", "cutedsl_low_latency", "b12x", "cake", "auto"]
         Backend to use, defaults to ``"auto"``. On SM120, ``"auto"`` prefers
-        ``"b12x"`` (NVFP4 only), then ``"cutlass"``, then ``"cudnn"``. On other
+        ``"b12x"`` (NVFP4 from CUDA 12.9, MXFP4 from CUDA 13), then
+        ``"cutlass"``, then ``"cudnn"``. With
+        ``FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1`` on SM12x (SM120, SM121),
+        ``"auto"`` offers only ``"cutlass"`` when CUTLASS can run the call.
+        ``batch_invariant=True`` and a per-token ``alpha`` still decide their
+        calls first.
+        Otherwise it chooses as it does without the flag. When another
+        backend can run the call, it logs on the first such call that the flag
+        did not narrow it to CUTLASS. With the flag, an ``"auto"``
+        call narrowed to CUTLASS that finds no valid tuned tactic uses
+        CUTLASS's default tactic; under ``autotune_v2`` strict replay such a
+        miss raises instead. On SM12x,
+        ``"cutlass"`` requires N to be a multiple of 8, K a multiple of 32,
+        uint8-packed operands, a contiguous ``a``, and a ``b`` whose
+        transpose is contiguous, both starting at 16-byte aligned addresses.
+        ``a_descale``, ``b_descale`` and a given ``out`` must also start at
+        16-byte aligned addresses. The N, K, dtype and address limits do not
+        apply to an ``a`` with no rows.
+        On other
         architectures, ``"auto"`` selects between ``"cudnn"`` and ``"cutlass"``
         based on the current CUDA and cuDNN versions. The ``"trtllm"`` and
         ``"cute-dsl"`` backends are never auto-selected because they require
@@ -13633,6 +13780,22 @@ def mm_fp4(
     >>> out.shape
     torch.Size([48, 256])
     """
+    if (
+        isinstance(alpha, torch.Tensor)
+        and alpha.device != a.device
+        and (batch_invariant or a.shape[0] != 0)
+    ):
+        # Move an alpha on the host or on another GPU to a's device once,
+        # before dispatch and tuning. The b12x and CUTLASS backends copy a
+        # host alpha to the GPU at launch. Under autotune(True), however, the
+        # tuner profiles each tactic inside CUDA graph capture, where that
+        # copy is not allowed. The cuDNN backend passes alpha's address to its
+        # kernel unchanged, so with a host alpha the kernel would read host
+        # memory. The cake backend and the batch-invariant path require every
+        # operand on one CUDA device. Without batch_invariant, an empty batch
+        # returns below without reading alpha.
+        alpha = alpha.to(a.device)
+
     if batch_invariant:
         from .batch_invariant.tuning import mm_fp4_batch_invariant_auto
 
