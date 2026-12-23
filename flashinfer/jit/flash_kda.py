@@ -36,6 +36,7 @@ from .core import (
     sm100a_nvcc_flags,
     sm103a_nvcc_flags,
 )
+from .cpp_ext import is_windows
 from .flash_kda_nvrtc import prepare_generated_flash_kda_cubin
 from .utils import write_if_different
 
@@ -671,6 +672,11 @@ def gen_flash_kda_generated_module(variant_id: str) -> JitSpec:
                     "-std=c++20",
                     "-DFLASHKDA_GENERATED_DIRECT_SOURCE_ABI=1",
                     "-UPy_LIMITED_API",
+                    # The PyTorch headers and libraries on Windows expect the
+                    # dynamic C runtime, as torch.utils.cpp_extension selects
+                    # it. Without /MD the CUDA headers declare _wassert with no
+                    # dllimport, and the PyTorch redeclaration fails to compile.
+                    *(["-Xcompiler /MD"] if is_windows else []),
                 ]
                 if direct_serving
                 else []
