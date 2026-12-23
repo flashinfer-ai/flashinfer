@@ -100,6 +100,7 @@ from .cake_quant_lora_gemm import (
 # Dense PrimsTS FP8/NVFP4 GEMMs are imported lazily enough that installations
 # without the experimental CuTe DSL can still import flashinfer.gemm.  The DSL
 # is required only when one of these APIs is launched.
+from .gated_mlp import linear_swiglu as linear_swiglu
 from ..prims_ts.gemm import fp4_linear as fp4_linear
 from ..prims_ts.gemm import fp4_linear_swiglu as fp4_linear_swiglu
 from ..prims_ts.gemm import fp4_qkv_qknorm_rope as fp4_qkv_qknorm_rope
@@ -243,6 +244,7 @@ __all__ = (
         "prepare_bf16_fp4_weights",
         "gemv_bf16_fp4_gather",
         "mm_mxfp8_mxfp4",
+        "linear_swiglu",
         "fp8_linear",
         "fp8_linear_swiglu",
         "fp8_qkv_qknorm_rope",

@@ -57,6 +57,8 @@ def run_gemm_test(args):
         return testMmBf16(args)
     elif args.routine == "mm_tf32":
         return testMmTf32(args)
+    elif args.routine == "linear_swiglu":
+        return testLinearSwiglu(args)
     elif args.routine == "bmm_bf16":
         return testBmmBf16(args)
     elif args.routine == "tinygemm_bf16":
@@ -189,9 +191,11 @@ def parse_gemm_args(line, parser):
             "cutlass-sm120",
             "prims-ts",
             "batch_invariant",
+            "torch",
+            "unfused",
         ],
         help=(
-            "Kernel backends to test. Default: cudnn. `batch_invariant` runs the operator with "
+            "Kernel backends to test. Default: cudnn. `torch` and `unfused` are linear_swiglu only. `batch_invariant` runs the operator with "
             "batch_invariant=True and backend='auto' where applicable. With --refcheck its output is also "
             "checked bit for bit against the same rows computed alone, in a sub-batch and under a permutation."
         ),
@@ -2895,6 +2899,138 @@ def testMmBf16(args):
                 cur_res["enable_pdl"] = use_pdl
                 cur_res["case_tag"] = args.case_tag
                 res.append(cur_res)
+    return res
+
+
+def testLinearSwiglu(args):
+    """Benchmark flashinfer.gemm.linear_swiglu (dense BF16 FC1 + SwiGLU).
+
+    ``--m`` tokens, ``--k`` hidden size H, ``--n`` intermediate size I; the
+    weight is ``[2I, H]``, gate rows first. Backends: ``cudnn``, ``torch``,
+    ``auto``, and ``unfused``: ``mm_bf16(backend="auto")`` to a bf16
+    ``[M, 2I]`` tensor followed by ``silu_and_mul``, the unfused FlashInfer
+    pipeline the op replaces.
+    """
+    if args.verbose >= 1:
+        print("[INFO] Running testLinearSwiglu")
+        print(f"[INFO] FlashInfer version: {flashinfer.__version__}")
+
+    device = get_device(args)
+    if args.generate_repro_command:
+        print(
+            f"[INFO] To reproduce this test case, run the following command: {args.repro_command}"
+        )
+
+    m, i, h = args.m, args.n, args.k
+    use_bias = getattr(args, "bias", False)
+    is_cuda_graph_compatible = not args.no_cuda_graph
+    out_dtype = dtype_str_to_torch_dtype(args.out_dtype)
+    backends = filter_backends_by_compute_capability(
+        args.backends, args.routine, device
+    )
+    res = []
+
+    x = torch.randn([m, h], device=device, dtype=torch.bfloat16)
+    w = torch.randn([2 * i, h], device=device, dtype=torch.bfloat16) / h**0.5
+    bias = (
+        torch.randn([2 * i], device=device, dtype=torch.bfloat16) if use_bias else None
+    )
+
+    def run_backend(backend, x, w, bias):
+        if backend == "unfused":
+            y = flashinfer.mm_bf16(x, w.t(), bias=bias, backend="auto")
+            if out_dtype == torch.bfloat16:
+                return flashinfer.silu_and_mul(y)
+            return (F.silu(y[:, :i].float()) * y[:, i:].float()).to(out_dtype)
+        return flashinfer.gemm.linear_swiglu(
+            x, w, bias, out_dtype=out_dtype, backend=backend
+        )
+
+    for backend in list(backends):
+        try:
+            run_backend(backend, x, w, bias)
+        except Exception as e:
+            if _is_benchmark_bug(e):
+                raise
+            print(
+                f"[WARNING] {backend} backend does not support this configuration: {type(e).__name__}: {e}"
+            )
+            backends.remove(backend)
+    if not backends:
+        print("[ERROR] No backends passed validation. Exiting.")
+        return res
+
+    cache_path = getattr(args, "autotune_cache", None)
+    if getattr(args, "autotune", False):
+        warmup_iters = (
+            args.dry_run_iters if args.dry_run_iters and args.dry_run_iters > 0 else 10
+        )
+        with autotune(True, cache=cache_path):
+            for backend in backends:
+                for _ in range(warmup_iters):
+                    run_backend(backend, x, w, bias)
+    elif cache_path:
+        with autotune(False, cache=cache_path):
+            pass
+
+    reference = None
+    if args.refcheck:
+        y = x.float() @ w.float().t()
+        if bias is not None:
+            y = y + bias.float()
+        reference = F.silu(y[:, :i]) * y[:, i:]
+
+    for backend in backends:
+        if reference is not None:
+            out = run_backend(backend, x, w, bias).float()
+            cos_sim = F.cosine_similarity(reference.reshape(-1), out.reshape(-1), dim=0)
+            if cos_sim < 0.99:
+                print(
+                    f"[ERROR] Output tensor mismatch from backend {backend} with cos_sim={cos_sim}"
+                )
+                if not args.allow_output_mismatch:
+                    raise AssertionError(
+                        f"[ERROR] Backend {backend} output mismatch with cos_sim={cos_sim}"
+                    )
+        times = bench_gpu_time(
+            fn=run_backend,
+            dry_run_iters=args.dry_run_iters,
+            repeat_iters=args.num_iters,
+            sleep_after_run=True,
+            enable_cupti=args.use_cupti,
+            use_cuda_graph=is_cuda_graph_compatible,
+            cold_l2_cache=True,
+            input_args=(backend, x, w, bias),
+        )
+        backend_name = backend + (
+            "_autotune" if getattr(args, "autotune", False) else ""
+        )
+        median_time = np.median(times)
+        std_time = np.std(times)
+        problem_flops = 2 * m * (2 * i) * h
+        problem_bytes = (
+            m * h * torch.bfloat16.itemsize
+            + 2 * i * h * torch.bfloat16.itemsize
+            + m * i * out_dtype.itemsize
+        )
+        tflops = problem_flops / (10**9 * median_time)
+        tb_per_sec = problem_bytes / (10**9 * median_time)
+        print_perf_metrics(backend_name, median_time, std_time, tflops, tb_per_sec)
+        if args.output_path is not None:
+            cur_res = defaultdict(str)
+            cur_res["routine"] = args.routine
+            cur_res["median_time"] = median_time
+            cur_res["std_time"] = std_time
+            cur_res["tflops"] = tflops
+            cur_res["tb_per_sec"] = tb_per_sec
+            cur_res["m"] = m
+            cur_res["n"] = i
+            cur_res["k"] = h
+            cur_res["out_dtype"] = str(out_dtype)
+            cur_res["backend"] = backend_name
+            cur_res["bias"] = use_bias
+            cur_res["case_tag"] = args.case_tag
+            res.append(cur_res)
     return res
 
 
