@@ -18,9 +18,14 @@ CPU-only tests for the strict CuTe-DSL cache key
 (FLASHINFER_JIT_BUILD_LOG) that CI's persistent compile cache relies on.
 """
 
+import hashlib
 import importlib.util
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -288,9 +293,189 @@ def test_build_and_load_records_build_time(tmp_path, monkeypatch):
 
     records = [json.loads(line) for line in log.read_text().splitlines()]
     assert len(records) == 1
+    assert records[0]["event"] == "build"
     assert records[0]["toolchain"] == "fake"
     assert records[0]["name"] == "fake_module"
     assert records[0]["seconds"] >= 0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "wait, peer_built", [(0.01, True), (0.25, True), (0.25, False)]
+)
+def test_build_log_lock_wait(tmp_path, monkeypatch, wait, peer_built):
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    spec = _FakeSpec(tmp_path)
+    # Advance only the JIT module's clock. A peer can populate the cache
+    # while we wait, or we may still need a ninja freshness check.
+    clock = Mock(wraps=time)
+    clock.perf_counter.side_effect = [0.0, wait, wait, wait + 1]
+    monkeypatch.setattr(jit_core, "time", clock)
+    original_record = jit_core._record_jit_event
+
+    def record_after_release(*args, **kwargs):
+        if args[0] == "lock_wait":
+            # A new lock instance can acquire only after build_and_load released its lock.
+            with jit_core.FileLock(spec.lock_path, timeout=0, thread_local=False):
+                pass
+        original_record(*args, **kwargs)
+
+    monkeypatch.setattr(jit_core, "_record_jit_event", record_after_release)
+    monkeypatch.setattr(
+        spec, "try_load", Mock(side_effect=[None, "peer" if peer_built else None])
+    )
+    assert spec.build_and_load() == ("peer" if peer_built else "built")
+    jit_core._artifact_log_queue.join()
+    if wait < 0.05:
+        assert not log.exists()
+        return
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["event"] for r in records] == (
+        ["lock_wait"] if peer_built else ["build", "lock_wait"]
+    )
+    wait_record = records[-1]
+    assert wait_record["name"] == spec.name
+    assert wait_record["seconds"] == wait
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("event", ["cubin_load", "lock_wait"])
+def test_background_log_uses_submission_directory(tmp_path, monkeypatch, event):
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", "builds.jsonl")
+    entered, release = Event(), Event()
+    append = jit_core._append_jit_event
+
+    def blocked_append(path, line):
+        entered.set()
+        release.wait()
+        append(path, line)
+
+    monkeypatch.setattr(jit_core, "_append_jit_event", blocked_append)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            if event == "lock_wait":
+                result = pool.submit(jit_core._record_lock_wait, "kernel", 0.25)
+            else:
+                result = pool.submit(
+                    jit_core._record_jit_event, event, "kernel", 0.25, background=True
+                )
+            assert entered.wait(timeout=5)
+            result.result(timeout=5)
+            monkeypatch.chdir(other)
+        finally:
+            release.set()
+            jit_core._artifact_log_queue.join()
+    assert not (other / "builds.jsonl").exists()
+    assert json.loads((tmp_path / "builds.jsonl").read_text())["event"] == event
+
+
+@pytest.mark.cpu_only
+def test_build_log_aot_load(tmp_path, monkeypatch):
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    spec = jit_core.JitSpecNvcc(
+        name="attention",
+        sources=[],
+        extra_cflags=None,
+        extra_cuda_cflags=None,
+        extra_ldflags=None,
+        extra_include_dirs=None,
+    )
+    artifact = jit_core.jit_env.AOTArtifact("provider", tmp_path / "attention.so", None)
+    monkeypatch.setattr(jit_core.jit_env, "get_aot_artifacts", lambda name: (artifact,))
+    monkeypatch.setattr(spec, "load", lambda path: "prebuilt")
+    assert spec.build_and_load() == "prebuilt"
+    jit_core._artifact_log_queue.join()
+    record = json.loads(log.read_text())
+    assert record["event"] == "aot_load"
+    assert record["name"] == spec.name
+    assert record["seconds"] >= 0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("download", [False, True])
+def test_cubin_delivery_does_not_wait_for_timing_log(tmp_path, monkeypatch, download):
+    from flashinfer.jit import cubin_loader
+
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    monkeypatch.delenv("FLASHINFER_CUBIN_CHECKSUM_DISABLED", raising=False)
+    dest = tmp_path / "kernel.cubin"
+    content = b"compiled kernel"
+    digest = hashlib.sha256(content).hexdigest()
+    entered, release = Event(), Event()
+    open_file = jit_core.os.open
+
+    def blocked_open(path, *args, **kwargs):
+        if path == str(log):
+            entered.set()
+            release.wait()
+        return open_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(jit_core.os, "open", blocked_open)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            if download:
+                session = Mock()
+                session.get.return_value.content = content
+                result = pool.submit(
+                    cubin_loader.download_file,
+                    "https://example.org/kernel.cubin",
+                    str(dest),
+                    session=session,
+                    expected_sha256=digest,
+                )
+            else:
+                dest.write_bytes(content)
+                result = pool.submit(cubin_loader.load_cubin, str(dest), digest)
+            assert entered.wait(timeout=5)
+            assert not log.exists()
+            assert result.result(timeout=5) == (True if download else content)
+            assert dest.read_bytes() == content
+        finally:
+            release.set()
+            jit_core._artifact_log_queue.join()
+    assert json.loads(log.read_text())["event"] == (
+        "cubin_download" if download else "cubin_load"
+    )
+
+
+@pytest.mark.cpu_only
+def test_build_log_cubin_download_and_reuse(tmp_path, monkeypatch):
+    from flashinfer.jit import cubin_loader
+
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    dest = str(tmp_path / "kernel.cubin")
+    content = b"compiled kernel"
+    session = Mock()
+    session.get.return_value.content = content
+    original_record = cubin_loader._record_jit_event
+
+    def record_after_release(*args, **kwargs):
+        # Both the download and cached-reuse events must run after lock release.
+        with cubin_loader.filelock.FileLock(f"{dest}.lock", timeout=0):
+            original_record(*args, **kwargs)
+
+    monkeypatch.setattr(cubin_loader, "_record_jit_event", record_after_release)
+    for _ in range(2):
+        assert cubin_loader.download_file(
+            "https://example.org/kernel.cubin",
+            dest,
+            session=session,
+            expected_sha256=hashlib.sha256(content).hexdigest(),
+        )
+    session.get.assert_called_once()
+    jit_core._artifact_log_queue.join()
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["event"] for r in records] == ["cubin_download", "cubin_load"]
+    assert records[0]["bytes"] == len(content)
+    assert all(r["name"] == "kernel.cubin" and r["seconds"] >= 0 for r in records)
 
 
 @pytest.mark.cpu_only
@@ -319,11 +504,58 @@ def _load_summarizer():
 
 
 @pytest.mark.cpu_only
+def test_short_background_write_keeps_next_build_on_its_own_line(tmp_path, monkeypatch):
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    write = jit_core.os.write
+
+    def short_write(fd, data):
+        return write(fd, data[:8])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(jit_core.os, "write", short_write)
+        jit_core._record_jit_event("cubin_load", "cached", 0.1, background=True)
+        jit_core._artifact_log_queue.join()
+    jit_core._record_jit_build("nvcc", "next", 2.0)
+    prefix, build = log.read_bytes().splitlines()
+    assert len(prefix) == 8
+    assert json.loads(build)["name"] == "next"
+
+
+@pytest.mark.cpu_only
+def test_zero_byte_build_write_warns_without_retry(tmp_path, monkeypatch):
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    write = Mock(return_value=0)
+    warning = Mock()
+    monkeypatch.setattr(jit_core.os, "write", write)
+    monkeypatch.setattr(jit_core.logger, "warning_once", warning)
+    jit_core._record_jit_build("nvcc", "kernel", 2.0)
+    write.assert_called_once()
+    warning.assert_called_once()
+
+
+@pytest.mark.cpu_only
+def test_summary_recovers_build_after_short_event_write(tmp_path, monkeypatch):
+    log = tmp_path / "builds.jsonl"
+    monkeypatch.setenv("FLASHINFER_JIT_BUILD_LOG", str(log))
+    jit_core._record_jit_event("cubin_load", "cached", 0.1)
+    event = log.read_bytes()
+    log.unlink()
+    jit_core._record_jit_build("nvcc", "braces {in} name", 2.0)
+    build = log.read_bytes()
+    # A short append can stop at any byte, including just before the newline.
+    log.write_bytes(b"".join(event[:i] + build for i in range(len(event))))
+    assert _load_summarizer().load_records(log) == [json.loads(build)] * len(event)
+
+
+@pytest.mark.cpu_only
 def test_summary_totals_by_toolchain(tmp_path):
     log = tmp_path / "builds.jsonl"
     rows = [
         {"toolchain": "nvcc", "name": "a", "seconds": 0.05},
-        {"toolchain": "nvcc", "name": "b", "seconds": 120.0},
+        {"event": "build", "toolchain": "nvcc", "name": "b", "seconds": 120.0},
+        {"event": "lock_wait", "name": "b", "seconds": 115.0},
         {"toolchain": "cute_dsl", "name": "c", "seconds": 30.0},
         {"toolchain": "cute_dsl", "name": "d", "seconds": 30.0},
     ]
