@@ -8,6 +8,7 @@ from typing import Callable, Iterator, Optional
 
 import torch
 
+from ..utils import _supports_private_mem_pool
 from ._resources import get_tuning_resource
 
 _PROFILE_GRAPH_POOLS: dict[
@@ -23,7 +24,7 @@ def _new_profile_pool() -> tuple[Optional["torch.cuda.MemPool"], tuple[int, int]
     _RETAINED_PROFILE_POOLS[:] = [
         p for p in _RETAINED_PROFILE_POOLS if p.use_count() > 1
     ]
-    if torch.cuda.memory.get_allocator_backend() == "cudaMallocAsync":
+    if not _supports_private_mem_pool():
         # No private pools on this backend; it ignores the id.
         return None, torch.cuda.graph_pool_handle()
     pool = torch.cuda.MemPool()
