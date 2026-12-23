@@ -165,6 +165,12 @@ __global__ void __launch_bounds__(Ktraits::kNWarps* cutlass::NumThreadsPerWarp,
       for (auto work_tile_info = scheduler.get_initial_work();
            work_tile_info.is_valid(scheduler_params);
            work_tile_info = scheduler.get_next_work(scheduler_params, work_tile_info)) {
+        if constexpr (Is_causal) {
+          int const m_block = get<0>(work_tile_info.get_block_coord(scheduler_params));
+          if (collective_mainloop.get_n_block_max(mainloop_params, m_block) <= 0) {
+            continue;
+          }
+        }
         int tile_count_semaphore = 0;
 
         collective_mainloop.load(mainloop_params, scheduler_params, pipeline_q, pipeline_k,
@@ -183,6 +189,12 @@ __global__ void __launch_bounds__(Ktraits::kNWarps* cutlass::NumThreadsPerWarp,
       for (auto work_tile_info = scheduler.get_initial_work();
            work_tile_info.is_valid(scheduler_params);
            work_tile_info = scheduler.get_next_work(scheduler_params, work_tile_info)) {
+        if constexpr (Is_causal) {
+          int const m_block = get<0>(work_tile_info.get_block_coord(scheduler_params));
+          if (collective_mainloop.get_n_block_max(mainloop_params, m_block) <= 0) {
+            continue;
+          }
+        }
         barrier_o.wait();
 
         collective_epilogue.tma_store(shared_storage, epilogue_params, work_tile_info,

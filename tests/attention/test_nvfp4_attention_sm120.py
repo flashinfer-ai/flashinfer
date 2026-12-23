@@ -779,6 +779,104 @@ def test_nvfp4_attention_sm120_unpadded_k_len_masks_tail_garbage():
             )
 
 
+@pytest.mark.parametrize("return_lse", [True, False], ids=["with-lse", "without-lse"])
+@pytest.mark.parametrize(
+    ("batch", "num_qo_heads", "num_kv_heads", "seq_len_q", "seq_len_k"),
+    [
+        pytest.param(1, 4, 2, 256, 128, id="single-wave-empty-causal-tile"),
+        pytest.param(4, 16, 4, 512, 128, id="persistent-multi-wave-empty-causal-tiles"),
+    ],
+)
+@torch.inference_mode()
+def test_nvfp4_attention_sm120_causal_empty_q_blocks(
+    batch, num_qo_heads, num_kv_heads, seq_len_q, seq_len_k, return_lse
+):
+    """Causal attention with seq_len_q > seq_len_k produces empty Q tiles
+    (n_block_max <= 0). All producer warps must skip them in lockstep with
+    consumers so pipelines and epilogue barriers do not deadlock."""
+    _require_sm120()
+
+    torch.manual_seed(42)
+    head_dim = 128
+    q = torch.randn(
+        (batch, num_qo_heads, seq_len_q, head_dim),
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    k = torch.randn(
+        (batch, num_kv_heads, seq_len_k, head_dim),
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    v = torch.randn_like(k)
+
+    q_fp4, k_fp4, v_fp4_t, q_scale, k_scale, v_scale_t, qk_correction = (
+        flashinfer.nvfp4_attention_sm120_quantize_qkv(q, k, v, per_block_mean=True)
+    )
+
+    out_buf = torch.full(
+        (batch, num_qo_heads, seq_len_q, head_dim),
+        1.25,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    lse_buf = (
+        torch.full(
+            (batch, num_qo_heads, seq_len_q), float("nan"), device=q.device, dtype=torch.float32
+        )
+        if return_lse
+        else None
+    )
+    result = flashinfer.nvfp4_attention_sm120_fwd(
+        q_fp4,
+        k_fp4,
+        v_fp4_t,
+        q_scale,
+        k_scale,
+        v_scale_t,
+        qk_correction,
+        causal=True,
+        per_block_mean=True,
+        out=out_buf,
+        lse=lse_buf,
+        return_lse=return_lse,
+    )
+
+    square_result = flashinfer.nvfp4_attention_sm120_fwd(
+        q_fp4[:, :, -seq_len_k:].contiguous(),
+        k_fp4,
+        v_fp4_t,
+        q_scale[:, :, -seq_len_k:].contiguous(),
+        k_scale,
+        v_scale_t,
+        qk_correction[:, :, -(seq_len_k // 128) :].contiguous(),
+        causal=True,
+        per_block_mean=True,
+        return_lse=return_lse,
+    )
+    torch.cuda.synchronize()
+
+    if return_lse:
+        out, lse = result
+        square_out, square_lse = square_result
+    else:
+        assert isinstance(result, torch.Tensor)
+        out, square_out = result, square_result
+
+    empty_q = seq_len_q - seq_len_k
+    torch.testing.assert_close(
+        out[:, :, :empty_q],
+        torch.zeros_like(out[:, :, :empty_q]),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(out[:, :, empty_q:], square_out, rtol=0, atol=0)
+    if return_lse:
+        # Check that empty rows were written without choosing the sentinel sign.
+        assert torch.isinf(lse[:, :, :empty_q]).all()
+        torch.testing.assert_close(lse[:, :, empty_q:], square_lse, rtol=0, atol=0)
+
+
 def test_nvfp4_split_kv_gate_dtype_logic():
     """The split-KV gate's dtype classification must accept NVFP4 KV and only NVFP4 KV.
 
