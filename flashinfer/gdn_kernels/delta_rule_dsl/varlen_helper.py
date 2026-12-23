@@ -156,10 +156,10 @@ def is_gddr_device_host(device_name: str) -> bool:
     """Best-effort device-class check for host-side CP dispatch.
 
     Unknown datacenter names default to the HBM threshold. Consumer/workstation
-    names default to the GDDR threshold.
+    names, and GB10 (DGX Spark, LPDDR5X), default to the GDDR threshold.
     """
     lowered = device_name.lower()
-    gddr_markers = ("geforce", "rtx", "workstation")
+    gddr_markers = ("geforce", "rtx", "workstation", "gb10")
     return any(marker in lowered for marker in gddr_markers)
 
 
