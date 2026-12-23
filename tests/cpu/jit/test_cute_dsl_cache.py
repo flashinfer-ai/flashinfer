@@ -561,6 +561,8 @@ class _ExportedKernel:
 
 @pytest.fixture
 def cute_dsl_cache(monkeypatch, tmp_path):
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
+
     from flashinfer.jit import cute_dsl_core
 
     monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path)
@@ -570,7 +572,12 @@ def cute_dsl_cache(monkeypatch, tmp_path):
         "_load_from_disk",
         lambda spec: spec.object_path.read_bytes(),
     )
-    monkeypatch.setenv("CUTE_DSL_ARCH", "sm_80")
+    # Match the live environments in the parent to the inherited settings
+    # that the spawned workers see when they import CuTe DSL.
+    for dsl in (CuTeDSL, CuteExperimentalDSL):
+        environment = dsl._get_dsl().envar
+        monkeypatch.setenv(f"{environment.prefix}_ARCH", "sm_80")
+        monkeypatch.setattr(environment, "arch", "sm_80")
     monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
     monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
     return cute_dsl_core
@@ -614,6 +621,100 @@ def test_different_kernels_compile_concurrently(cute_dsl_cache, tmp_path):
             "shared", name, lambda: pytest.fail("cache miss"), "source"
         )
         assert spec.build_and_load() == b"kernel"
+
+
+@pytest.mark.cpu_only
+def test_device_free_worker_preserves_mixed_gpu_cache_key(cute_dsl_cache, monkeypatch):
+    import torch
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
+
+    from flashinfer.gemm.gemm_bf16_cute_dsl_precompile import _worker_env
+
+    cache = cute_dsl_cache
+    monkeypatch.setenv("CUTE_DSL_ARCH", "")
+    monkeypatch.setenv("FLASHINFER_CUDA_ARCH_LIST", "10.0a 10.3a")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 3))
+    # The module targets device 1 while the standard compiler follows device 0.
+    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "arch", "sm_100a")
+    monkeypatch.setattr(CuteExperimentalDSL._get_dsl().envar, "arch", "sm_103a")
+    caller = cache.JitSpecCuteDsl("shared", "k", lambda: None, "source")
+    env = _worker_env(1)
+
+    for dsl in (CuTeDSL, CuteExperimentalDSL):
+        environment = dsl._get_dsl().envar
+        monkeypatch.setattr(environment, "arch", env[f"{environment.prefix}_ARCH"])
+    monkeypatch.setenv(
+        cache._WORKER_TARGET_ARCH_ENV, env[cache._WORKER_TARGET_ARCH_ENV]
+    )
+    monkeypatch.setenv("CUTE_DSL_ARCH", env["CUTE_DSL_ARCH"])
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda: pytest.fail("GPU probe")
+    )
+    worker = cache.JitSpecCuteDsl("shared", "k", lambda: None, "source")
+    assert worker.expected_meta == caller.expected_meta
+    assert worker.module_dir == caller.module_dir
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("change_before_compile", [True, False])
+def test_changed_compiler_settings_cannot_publish_under_old_key(
+    cute_dsl_cache, monkeypatch, change_before_compile
+):
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    cache = cute_dsl_cache
+    environment = CuTeDSL._get_dsl().envar
+    monkeypatch.setattr(environment, "enable_assertions", False)
+    compiler_called = False
+
+    def compile_kernel():
+        nonlocal compiler_called
+        compiler_called = True
+        monkeypatch.setattr(environment, "enable_assertions", True)
+        return _ExportedKernel(b"wrong settings")
+
+    spec = cache.JitSpecCuteDsl("shared", "kernel", compile_kernel, "source")
+    if change_before_compile:
+        monkeypatch.setattr(environment, "enable_assertions", True)
+    with pytest.raises(RuntimeError, match="compiler settings changed"):
+        spec.compile_and_persist()
+    assert compiler_called is not change_before_compile
+    assert not spec.object_path.exists()
+
+
+@pytest.mark.cpu_only
+def test_warm_lookup_proceeds_during_unrelated_compile(cute_dsl_cache, monkeypatch):
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    cache = cute_dsl_cache
+    environment = CuTeDSL._get_dsl().envar
+    monkeypatch.setattr(environment, "enable_assertions", False)
+    entered, finish = Event(), Event()
+
+    def load_warm(compile_fn):
+        return cache.JitSpecCuteDsl(
+            "shared", "warm", compile_fn, "src"
+        ).build_and_load()
+
+    def compile_cold():
+        with monkeypatch.context() as compile_context:
+            compile_context.setattr(environment, "enable_assertions", True)
+            assert load_warm(lambda: _ExportedKernel(b"assertions")) == b"assertions"
+            entered.set()
+            assert finish.wait(10)
+        return _ExportedKernel(b"cold")
+
+    assert load_warm(lambda: _ExportedKernel(b"warm")) == b"warm"
+    cold = cache.JitSpecCuteDsl("shared", "cold", compile_cold, "src")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        compiling = pool.submit(cold.build_and_load)
+        try:
+            assert entered.wait(5)
+            warm = pool.submit(load_warm, lambda: pytest.fail("warm object missed"))
+            assert warm.result(timeout=5) == b"warm"
+        finally:
+            finish.set()
+        assert compiling.result(timeout=5) == b"cold"
 
 
 @pytest.mark.cpu_only

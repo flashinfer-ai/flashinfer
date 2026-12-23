@@ -155,5 +155,6 @@ def test_given_source_hash_is_used_without_hashing(jit_dir, monkeypatch):
         "mod", "k", c.engine, extra_key_files=["/nowhere.py"], source_sha256="given"
     )
     assert kernel == b"mod_k:engine"
-    meta = json.loads((jit_dir / "mod_sm100a_cute_dsl" / "meta.json").read_text())
+    (meta_path,) = jit_dir.glob("mod_*_sm100a_cute_dsl/meta.json")
+    meta = json.loads(meta_path.read_text())
     assert meta["source_sha256"] == "given"

@@ -24,7 +24,7 @@ import argparse
 import json
 from bisect import bisect_right
 import ctypes
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 import gc
 import math
@@ -32,11 +32,15 @@ import os
 import random
 
 from ..cutlass_dsl import task_scheduling_scope
-from ..utils import is_prims_ts_arch_available
-
-
-def _cute_compile_options() -> str:
-    return os.environ.get("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 2")
+from ..utils import (
+    is_prims_ts_arch_available,
+    prims_ts_compile_dump_requested,
+)
+from .compile_settings import (
+    gemm_compile_settings,
+    gemm_compile_settings_scope,
+    gemm_debug_checks_enabled,
+)
 
 
 def _env_flag_enabled(name: str, default: bool = False) -> bool:
@@ -73,10 +77,6 @@ def _routing_cli_arg(value: str) -> str:
     except ValueError as err:
         raise argparse.ArgumentTypeError(str(err)) from err
     return value
-
-
-def _generate_line_info_enabled() -> bool:
-    return _env_flag_enabled("FLASHINFER_PRIMS_TS_DEBUG_CHECKS")
 
 
 import torch
@@ -4739,13 +4739,8 @@ def _tma_descriptor_storage(io: dict):
     return None if io.get("_reencode_tma", False) else io.get("tma_desc_storage_dp")
 
 
-def _compile_arg_tuple(io: dict, stream) -> tuple:
-    """Positional args for ``cute.compile(gemm, ...)``.
-
-    ``cfg`` is a compile-time constexpr operand and is not repeated at launch.
-    ``launch_early_exit_max_token_ctas`` is a runtime launch argument because
-    it only controls the over-launched grid size for dynamic-batch reuse.
-    """
+def _gemm_runtime_args(io: dict) -> tuple:
+    """Buffer and scalar arguments shared by compilation, launch, and cache keys."""
     _validate_launch_expert_count(io)
     return (
         io["a_dp"],
@@ -4774,6 +4769,13 @@ def _compile_arg_tuple(io: dict, stream) -> tuple:
         io["launch_early_exit_max_token_ctas"],
         _c_row_stride(io),
         int(io.get("sf_c_m_offset", 0)),
+    )
+
+
+def _compile_arg_tuple(io: dict, stream) -> tuple:
+    """Add the constexpr config and compile-only flag to the launch ABI."""
+    return (
+        *_gemm_runtime_args(io),
         io["cfg"],
         stream,
         _tma_descriptor_storage(io),
@@ -4794,13 +4796,8 @@ def _c_row_stride(io: dict) -> int:
 
 
 def _launch_arg_tuple(io: dict, stream) -> tuple:
-    """Positional args for a runtime launch of the compiled kernel.
-
-    The single launch-argument order, shared by :func:`run` and the
-    ``JitArguments`` workspaces in :func:`benchmark`: same as
-    :func:`_compile_arg_tuple` minus the constexpr ``cfg`` operand.
-    """
-    _validate_launch_expert_count(io)
+    """Positional arguments for launching the compiled GEMM."""
+    args = _gemm_runtime_args(io)
     problem_m, problem_n = (int(value) for value in io["shape"][:2])
     validate_launch_grid(
         io["cfg"],
@@ -4808,36 +4805,7 @@ def _launch_arg_tuple(io: dict, stream) -> tuple:
         problem_n=problem_n,
         early_exit_max_token_ctas=int(io["launch_early_exit_max_token_ctas"]),
     )
-    return (
-        io["a_dp"],
-        io["b_dp"],
-        io["sfa_dp"],
-        io["sfb_dp"],
-        io["c0_dp"],
-        io["sf_c_dp"],
-        io["tile_idx_dp"],
-        io["route_map_dp"],
-        io["mn_limit_dp"],
-        io["num_non_exiting_ctas_dp"],
-        io.get("total_num_padded_tokens_dp", io["num_non_exiting_ctas_dp"]),
-        io["act_dp"],
-        io["per_token_sf_a_dp"],
-        io["per_token_sf_b_dp"],
-        io["bias_dp"],
-        io["scale_c_dp"],
-        io["scale_gate_dp"],
-        io["gemm1_alpha_dp"],
-        io["gemm1_beta_dp"],
-        io["gemm1_clamp_limit_dp"],
-        *_fused_finalize_args(io),
-        *_native_finalize_args(io),
-        io["shape"],
-        io["launch_early_exit_max_token_ctas"],
-        _c_row_stride(io),
-        int(io.get("sf_c_m_offset", 0)),
-        stream,
-        _tma_descriptor_storage(io),
-    )
+    return (*args, stream, _tma_descriptor_storage(io))
 
 
 def _reencode_tma_on_launch(cfg: BatchedGemmConfig) -> bool:
@@ -4845,7 +4813,23 @@ def _reencode_tma_on_launch(cfg: BatchedGemmConfig) -> bool:
     return not cfg.is_rubin or _env_flag_enabled("FLASHINFER_PRIMS_TS_REENCODE_TMA")
 
 
-def _prepare_tma_descriptors(io: dict, stream, *, prepare=None, reencode_tma=None):
+_STANDALONE_GEMM_CACHE_MODULE = "prims_ts_batched_gemm"
+
+
+def _standalone_gemm_config_key(cfg: BatchedGemmConfig) -> str:
+    # Diagnostics can read raw fields that the MoE tuning signature normalizes.
+    return json.dumps(asdict(cfg), sort_keys=True, default=str)
+
+
+def _prepare_tma_descriptors(
+    io: dict,
+    stream,
+    *,
+    prepare=None,
+    reencode_tma=None,
+    persist=False,
+    require_persistent=False,
+):
     """Bind descriptors in the supplied mode, or resolve it from the environment."""
     from cutlass.cutlass_dsl import BaseDSL
     from cutlass.cute.runtime import make_ptr
@@ -4873,16 +4857,45 @@ def _prepare_tma_descriptors(io: dict, stream, *, prepare=None, reencode_tma=Non
     if prepare is None:
         from flashinfer.jit.cute_dsl_core import _compile_in_process
 
+        settings = gemm_compile_settings()
+        options = settings.options
+        persist = persist and not prims_ts_compile_dump_requested(options)
+        if require_persistent and not persist:
+            raise RuntimeError("Compiler settings bypass the persistent GEMM cache")
+
         def compile_prepare():
+            if persist:
+                from cutlass.cutlass_dsl import CuTeDSL
+
+                from flashinfer.jit.cute_dsl_core import (
+                    _require_cute_dsl_compile_target,
+                )
+
+                _require_cute_dsl_compile_target(CuTeDSL._get_dsl().envar, options)
             with task_scheduling_scope(), BaseDSL.enable_pyir():
                 return cute.compile(
                     prepare_gemm_descriptors,
                     args,
                     io["cfg"],
-                    options=_cute_compile_options(),
+                    options=options,
                 )
 
-        prepare = _compile_in_process(compile_prepare)
+        if persist:
+            from .compile_cache import build_and_load_gemm
+
+            prepare = build_and_load_gemm(
+                _STANDALONE_GEMM_CACHE_MODULE,
+                "prepare_descriptors",
+                _standalone_gemm_config_key(io["cfg"]),
+                preparation_io,
+                compile_prepare,
+                settings=settings,
+                require_persistent=require_persistent,
+                allow_in_process_on_reload_error=True,
+            )
+        else:
+            with gemm_compile_settings_scope(settings):
+                prepare = _compile_in_process(compile_prepare)
     prepare(args)
     io.update(
         tma_desc_storage_dp=descriptor_ptr,
@@ -4893,17 +4906,50 @@ def _prepare_tma_descriptors(io: dict, stream, *, prepare=None, reencode_tma=Non
     return prepare
 
 
-def _compile_for_launch(io: dict, stream, *, reencode_tma=None) -> object:
-    """Compile ``gemm`` for one launch IO on ``stream``; returns the compiled fn.
+def _compile_for_launch(
+    io: dict, stream, *, reencode_tma=None, persist=True, require_persistent=False
+) -> object:
+    """Prepare launch IO and load or compile its GEMM specialization."""
+    from flashinfer.jit.cute_dsl_core import _compile_in_process
 
-    The single ``cute.compile`` entry point, shared by :func:`compile`,
-    :func:`benchmark`, and :func:`reference_check`.
-    """
-    from cutlass.cutlass_dsl import BaseDSL
+    from .compile_cache import build_and_load_gemm
 
-    _prepare_tma_descriptors(io, stream, reencode_tma=reencode_tma)
+    settings = gemm_compile_settings()
+    persist = persist and not prims_ts_compile_dump_requested(settings.options)
+    if require_persistent and not persist:
+        raise RuntimeError("Compiler settings bypass the persistent GEMM cache")
+    with gemm_compile_settings_scope(settings):
+        _prepare_tma_descriptors(
+            io,
+            stream,
+            reencode_tma=reencode_tma,
+            persist=persist,
+            require_persistent=require_persistent,
+        )
+        if not persist:
+            return _compile_in_process(lambda: _compile_gemm(io, stream))
+    return build_and_load_gemm(
+        _STANDALONE_GEMM_CACHE_MODULE,
+        "gemm",
+        _standalone_gemm_config_key(io["cfg"]),
+        io,
+        lambda: _compile_gemm(io, stream),
+        settings=settings,
+        require_persistent=require_persistent,
+        allow_in_process_on_reload_error=True,
+    )
+
+
+def _compile_gemm(io: dict, stream) -> object:
+    """Compile a GEMM for launch IO whose TMA mode has already been set."""
+    from cutlass.cutlass_dsl import BaseDSL, CuTeDSL
+
+    from flashinfer.jit.cute_dsl_core import _require_cute_dsl_compile_target
+
+    options = gemm_compile_settings().options
+    _require_cute_dsl_compile_target(CuTeDSL._get_dsl().envar, options)
     compile_entry = cute.compile
-    if _generate_line_info_enabled():
+    if gemm_debug_checks_enabled():
         compile_entry = cute.compile[cute.GenerateLineInfo(True)]
 
     # Resolve the cached warp layout as plain Python. Interpreting the packing
@@ -4916,7 +4962,7 @@ def _compile_for_launch(io: dict, stream, *, reencode_tma=None) -> object:
             # WAR for CUDA 13.1 compiler redundant ELECT/R2UR around TMA ops.
             # Matches the FMHA TS runner workaround and can be removed after
             # upgrading to a CUDA toolkit with the OCG/NVVM fixes.
-            options=_cute_compile_options(),
+            options=options,
         )
     return compiled
 
@@ -4962,7 +5008,12 @@ def run(executable: _BatchedGemmExecutable, tensors: dict, stream) -> None:
             f"prepared tensors shape {tensors['shape']} does not match the "
             f"compiled shape {executable.shape}"
         )
-    _prepare_tma_descriptors(tensors, stream, reencode_tma=executable.reencode_tma)
+    _prepare_tma_descriptors(
+        tensors,
+        stream,
+        reencode_tma=executable.reencode_tma,
+        persist=True,
+    )
     executable.compiled_fn(*_launch_arg_tuple(tensors, stream))
 
 
@@ -5232,7 +5283,7 @@ def benchmark(
         f"scheduler={'persistent' if cfg.is_persistent else 'static'}, "
         f"swap_ab={cfg.is_swap_ab}"
     )
-    prepare_descriptors = _prepare_tma_descriptors(io, stream)
+    prepare_descriptors = _prepare_tma_descriptors(io, stream, persist=True)
     compiled_fn = _compile_for_launch(io, stream, reencode_tma=io["_reencode_tma"])
     exec_time = benchmark_compiled(
         compiled_fn,

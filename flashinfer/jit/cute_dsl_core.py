@@ -22,8 +22,9 @@ import re
 import shutil
 import sys
 import sysconfig
+from copy import copy
 from pathlib import Path
-from threading import RLock
+from threading import get_ident, RLock
 from typing import Any, Callable, Optional, Sequence, TextIO
 
 from filelock import FileLock
@@ -37,24 +38,125 @@ from ._cute_dsl_source import (
 )
 
 _META_FILENAME = "meta.json"
+_WORKER_TARGET_ARCH_ENV = "_FLASHINFER_CUTE_DSL_WORKER_TARGET_ARCH"
+
+# Code generation fields on older CuTe DSL releases that predate cache_key_str.
+_LEGACY_COMPILE_ENVIRONMENT_FIELDS = (
+    "arch",
+    "compiler_opt",
+    "debug",
+    "dryrun",
+    "enable_assertions",
+    "enable_tvm_ffi",
+    "lineinfo",
+    "loc_tracebacks",
+    "shared_libs",
+    "warnings_as_errors",
+    # Present in CuTe DSL 4.7, but absent in older wheels.
+    "tolerate_m2m",
+)
 
 
 # CuTe DSL compiler options are process-global, even for distinct kernels.
 _compile_lock = RLock()
+_compile_environment_lock = RLock()
+_active_compile_environment: Optional[tuple[int, str]] = None
 
 
 def _reset_compile_lock() -> None:
-    global _compile_lock
+    global _compile_lock, _compile_environment_lock, _active_compile_environment
     _compile_lock = RLock()
+    _compile_environment_lock = RLock()
+    _active_compile_environment = None
 
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_compile_lock)
 
 
-def _compile_in_process(compile_fn: Callable[[], Any]) -> Any:
+def _compile_in_process(
+    compile_fn: Callable[[], Any], *, expected_environment: Optional[str] = None
+) -> Any:
+    global _active_compile_environment
     with _compile_lock:
-        return compile_fn()
+        with _compile_environment_lock:
+            previous = _active_compile_environment
+            if (
+                expected_environment is not None
+                or "cutlass.cutlass_dsl.cutlass" in sys.modules
+            ):
+                key = _read_cute_dsl_compile_environment_key()
+                _check_compile_environment(expected_environment, key)
+                _active_compile_environment = previous or (get_ident(), key)
+        try:
+            result = compile_fn()
+            if expected_environment is not None:
+                with _compile_environment_lock:
+                    _check_compile_environment(
+                        expected_environment, _read_cute_dsl_compile_environment_key()
+                    )
+            return result
+        finally:
+            with _compile_environment_lock:
+                _active_compile_environment = previous
+
+
+def _get_cute_dsl_compile_environment_key() -> str:
+    # Compiler contexts can temporarily modify the live DSL environments.
+    # A concurrent lookup can use the settings captured before compilation.
+    # A nested lookup on the compiler thread must see that thread's settings.
+    with _compile_environment_lock:
+        active = _active_compile_environment
+        if active is not None and active[0] != get_ident():
+            return active[1]
+        return _read_cute_dsl_compile_environment_key()
+
+
+def _check_compile_environment(expected: Optional[str], actual: str) -> None:
+    if expected is not None and expected != actual:
+        raise RuntimeError(
+            "CuTe-DSL compiler settings changed after the cache key was captured. "
+            "Create a new JitSpecCuteDsl for the current settings."
+        )
+
+
+def _read_cute_dsl_compile_environment_key() -> str:
+    import cutlass
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
+
+    wheel_root = Path(cutlass.__file__).parents[2]
+    # A compilation can trace helpers from either DSL.
+    environments = []
+    for dsl_class in (CuTeDSL, CuteExperimentalDSL):
+        dsl = dsl_class._get_dsl()
+        environment = dsl.envar
+        if environment.shared_libs and wheel_root.name == "nvidia_cutlass_dsl":
+            # A provider is portable across wheel install locations.
+            # Keep the CUDA variant and external library paths in the key.
+            environment = copy(environment)
+            libraries = (Path(lib) for lib in environment.shared_libs.split(os.pathsep))
+            environment.shared_libs = os.pathsep.join(
+                f"<cutlass-wheel>/{lib.relative_to(wheel_root).as_posix()}"
+                if lib.is_relative_to(wheel_root)
+                else str(lib)
+                for lib in libraries
+            )
+        cache_key = getattr(environment, "cache_key_str", None)
+        if cache_key is not None:
+            environments.append(cache_key())
+            continue
+        legacy_key = {
+            name: value
+            for name in _LEGACY_COMPILE_ENVIRONMENT_FIELDS
+            if (value := getattr(environment, name, None)) is not None
+        }
+        mode = getattr(dsl, "_preprocess_mode", None)
+        if mode is not None:
+            # CuTe DSL 4.7's mode key ends with a process-local epoch.
+            # Only the two frontend flags and preprocessor type affect codegen.
+            legacy_key["preprocess_mode"] = mode.current_mode_key()[:3]
+        environments.append(legacy_key)
+    return hashlib.sha256(json.dumps(environments).encode()).hexdigest()
 
 
 _cache_not_writable_logged = False
@@ -143,12 +245,10 @@ def _read_provider_meta(meta_path: Path) -> Any:
 def _get_compile_arch() -> str:
     """The CuTe-DSL compilation target, e.g. ``sm100a``.
 
-    Mirrors the nvidia-cutlass-dsl's own resolution for
-    ``CUTE_DSL_ARCH`` environment variable when set.
-
-    If not set, detect from the current CUDA device.
+    GPU-less workers inherit the caller's module target. Other processes use
+    ``CUTE_DSL_ARCH`` when set and the current CUDA device otherwise.
     """
-    arch = os.environ.get("CUTE_DSL_ARCH")
+    arch = os.environ.get(_WORKER_TARGET_ARCH_ENV) or os.environ.get("CUTE_DSL_ARCH")
     if not arch:
         import torch
 
@@ -156,6 +256,37 @@ def _get_compile_arch() -> str:
         suffix = "a" if major >= 9 else ""
         arch = f"sm_{major}{minor}{suffix}"
     return sanitize_symbol_name(arch.replace("_", ""))
+
+
+def _require_cute_dsl_compile_target(environment: Any, options: str = "") -> None:
+    """Reject a build whose GPU code cannot execute on the cache target."""
+    from cutlass.base_dsl import Arch
+
+    from cutlass.base_dsl.compiler import (
+        GPUArch,
+        _parse_compile_options_from_str,
+    )
+
+    target = _get_compile_arch().replace("sm", "sm_", 1)
+    compile_options = _parse_compile_options_from_str(options)
+    if environment.compiler_opt:
+        compile_options._apply_opt_string(environment.compiler_opt)
+    runtime_arch = environment.arch
+    compiled_arch = compile_options.options[GPUArch].value or runtime_arch
+
+    def can_run(device: str) -> bool:
+        if device == compiled_arch:
+            return True
+        compatible = getattr(Arch.from_string(device), "can_run_binary_built_for", None)
+        return compatible is not None and compatible(Arch.from_string(compiled_arch))
+
+    if not can_run(target) or not can_run(runtime_arch):
+        raise ValueError(
+            f"CuTe DSL compiler target {compiled_arch} cannot be used with the "
+            f"cache target {target} and DSL runtime target {runtime_arch}. "
+            "Restrict CUDA_VISIBLE_DEVICES to matching GPUs or configure both "
+            "CuTe DSL architecture variables before importing CuTe."
+        )
 
 
 def sanitize_symbol_name(name: str) -> str:
@@ -181,8 +312,14 @@ class JitSpecCuteDsl(JitSpec):
     disk-cache path exports the compiled object and reloads it, so the
     engine, its entry lookup and the TVM-FFI link of the in-process kernel
     are work it never uses; the exported object is the same. ``compile_fn``
-    still runs when the export fails (an engine-less kernel cannot run) and
-    when the cache is disabled.
+    still runs when the cache is disabled or when an export fails and an
+    in-process fallback is allowed.
+
+    ``require_persistent`` rejects in-process fallbacks for callers seeding
+    the disk cache. A successful load must come from a provider or on-disk
+    cache object.
+    ``allow_in_process_on_reload_error`` lets a caller reuse a runnable kernel
+    from the current build if the exported object cannot be loaded.
     """
 
     toolchain = "cute_dsl"
@@ -196,23 +333,33 @@ class JitSpecCuteDsl(JitSpec):
         *,
         enable_tvm_ffi: bool = True,
         export_compile_fn: Optional[Callable[[], Any]] = None,
+        require_persistent: bool = False,
+        allow_in_process_on_reload_error: bool = False,
     ):
         self.module_name = module_name
         self.kernel_name = sanitize_symbol_name(kernel_name)
         self.compile_fn = compile_fn
         self.export_compile_fn = export_compile_fn
         self.enable_tvm_ffi = enable_tvm_ffi
+        self._require_persistent = require_persistent
+        self._allow_in_process_on_reload_error = allow_in_process_on_reload_error
+        arch = _get_compile_arch()
+        compile_environment = _get_cute_dsl_compile_environment_key()
+        self._compile_environment = compile_environment
+        # Separate environments can coexist without invalidating each
+        # other's module-wide metadata and objects.
         self.module_dir_name = sanitize_symbol_name(
-            f"{module_name}_{_get_compile_arch()}_cute_dsl"
+            f"{module_name}_{compile_environment}_{arch}_cute_dsl"
         )
         self.name = f"{self.module_dir_name}/{self.kernel_name}"
         self.module_dir = jit_env.FLASHINFER_JIT_DIR / self.module_dir_name
         self.object_path = self.module_dir / f"{self.kernel_name}.o"
         self.symbol = f"{module_name}_{self.kernel_name}"
         self.expected_meta: dict[str, Any] = {
-            "arch": _get_compile_arch(),
+            "arch": arch,
             "cute_dsl_version": _get_cute_dsl_version(),
             "source_sha256": source_sha256,
+            "cute_dsl_compile_environment": compile_environment,
         }
         if not enable_tvm_ffi:
             # The two export formats must never share a module directory.
@@ -313,6 +460,7 @@ class JitSpecCuteDsl(JitSpec):
 
     @property
     def is_compiled(self) -> bool:
+        self._verify_compile_environment()
         return bool(self._provider_object_paths()) or (
             self._cached_entry(load=False) is True
         )
@@ -324,12 +472,30 @@ class JitSpecCuteDsl(JitSpec):
         return paths[0] if paths else self.object_path
 
     def _build_and_load_without_lock(self, error: OSError) -> Any:
+        if self._require_persistent:
+            raise self._persistent_load_error() from error
         _warn_cache_not_writable(error)
-        return _compile_in_process(self.compile_fn)
+        return self._compile(self.compile_fn)
+
+    def _persistent_load_error(self) -> RuntimeError:
+        return RuntimeError(
+            f"No loadable persistent CuTe-DSL object at {self.object_path}"
+        )
+
+    def _verify_compile_environment(self) -> None:
+        _check_compile_environment(
+            self._compile_environment, _get_cute_dsl_compile_environment_key()
+        )
+
+    def _compile(self, compile_fn: Callable[[], Any]) -> Any:
+        return _compile_in_process(
+            compile_fn, expected_environment=self._compile_environment
+        )
 
     def try_load(self) -> Optional[Any]:
         """A provider object, else the cached kernel iff its object and
         metadata belong to the same generation."""
+        self._verify_compile_environment()
         for path in self._provider_object_paths():
             try:
                 kernel = self._load_object(path)
@@ -352,16 +518,14 @@ class JitSpecCuteDsl(JitSpec):
 
         The caller holds the kernel lock. Compilation does not take the module
         lock; only invalidation and export serialize with sibling kernels.
-        Persistence failures degrade gracefully: the in-process kernel is
-        kept for load(); only the disk write is lost.
+        By default, a persistence failure keeps the in-process kernel for
+        load(). With require_persistent, an export failure raises.
         Stale modules (dsl version / source change) are wiped like a ninja rebuild.
         """
         logger.info(f"Compiling CuTe-DSL kernel {self.name}")
         self._exported_without_engine = False
         self._export_failed = False
-        self._compiled_kernel = _compile_in_process(
-            self.export_compile_fn or self.compile_fn
-        )
+        self._compiled_kernel = self._compile(self.export_compile_fn or self.compile_fn)
         exported = False
         try:
             module_lock = FileLock(self.module_lock_path, thread_local=False)
@@ -390,20 +554,20 @@ class JitSpecCuteDsl(JitSpec):
             finally:
                 module_lock.release()
         self._export_failed = not exported
+        if not exported and self._require_persistent:
+            raise self._persistent_load_error()
 
         if self.export_compile_fn is not None:
             self._exported_without_engine = exported
             # An engine-less kernel can only run after a successful export and reload.
-            self._compiled_kernel = (
-                None if exported else _compile_in_process(self.compile_fn)
-            )
+            self._compiled_kernel = None if exported else self._compile(self.compile_fn)
 
     def compile_and_persist(self, *, force: bool = True) -> None:
         """Build and publish the artifact. Meant for parallel precompilation workers.
 
         The default forces a rebuild. With force=False, workers filling a cache
         share a published specialization, including one built while waiting.
-        Persistence is best-effort; load() can return an in-process fallback.
+        Persistence is best-effort unless require_persistent is set.
         """
         if not force and self.is_compiled:
             return
@@ -428,25 +592,41 @@ class JitSpecCuteDsl(JitSpec):
         reloaded artifact, so every second run was exercising that form
         anyway.  Miss and hit now hand back the same thing.
 
-        Falls back to the in-process object when no valid artifact exists -- export
-        is best-effort (``build()`` logs and continues on failure) and the
-        on-disk cache can be disabled outright.  After a failed export the
-        in-process object is returned without consulting the disk: any object
-        there is not this build's and may be the unloadable one that caused
-        the rebuild, so retrying it would raise its loader error.
+        When persistence is optional, fall back to the in-process object if
+        no valid artifact exists. A caller can also opt in to using a runnable
+        in-process kernel after a reload error. After a failed export, skip the
+        disk lookup because any object there belongs to an earlier build.
         """
-        if self._export_failed and self._compiled_kernel is not None:
-            return self._compiled_kernel
-        kernel = self._cached_entry(load=True)
-        if kernel is not None:
-            return kernel
+        self._verify_compile_environment()
+        if not self._export_failed:
+            try:
+                kernel = self._cached_entry(load=True)
+            except Exception as error:
+                compiled = self._compiled_kernel
+                if (
+                    self._require_persistent
+                    or not self._allow_in_process_on_reload_error
+                    or not callable(compiled)
+                    or getattr(compiled, "capi_func", None) is None
+                ):
+                    raise
+                logger.warning(
+                    f"Failed to reload CuTe-DSL kernel {self.object_path}: {error}. "
+                    "Using the in-process kernel."
+                )
+                return compiled
+            else:
+                if kernel is not None:
+                    return kernel
+        if self._require_persistent:
+            raise self._persistent_load_error()
         if self._compiled_kernel is None and self._exported_without_engine:
             if os.environ.get("FLASHINFER_DISABLE_JIT"):
                 raise MissingJITCacheError(
                     f"JIT compilation is disabled and the export for {self.name} was invalidated",
                     spec=self,
                 )
-            self._compiled_kernel = _compile_in_process(self.compile_fn)
+            self._compiled_kernel = self._compile(self.compile_fn)
             self._exported_without_engine = False
         if self._compiled_kernel is not None:
             return self._compiled_kernel

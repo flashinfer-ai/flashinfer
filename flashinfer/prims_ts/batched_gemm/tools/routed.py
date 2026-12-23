@@ -282,7 +282,7 @@ def main():
             metadata["input_audit"] = audit
             torch_stream = torch.cuda.Stream()
             stream = cuda_drv.CUstream(torch_stream.cuda_stream)
-            compiled = runner._compile_for_launch(io, stream)
+            compiled = runner._compile_for_launch(io, stream, persist=False)
             # CuTe returns paths when CUTE_DSL_KEEP writes artifacts to disk,
             # and inline contents otherwise.
             ptx, cubin = compiled.__ptx__, compiled.__cubin__

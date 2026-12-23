@@ -63,7 +63,7 @@ def _get_bf16_cute_dsl_compile_workers() -> int:
 
 def cap_cute_dsl_compile_workers(workers: int, worker_gib: int = 1) -> int:
     """``workers`` capped by the usable CPUs and by host memory at ``worker_gib`` each."""
-    if workers <= 1:
+    if workers <= 0:
         return workers
     cpu_count = (
         len(os.sched_getaffinity(0))
@@ -363,20 +363,21 @@ class _CompileWorkers:
 
 def _worker_env(device_index: int) -> dict:
     """Environment of GPU-less workers that build what this process would."""
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
+
     from ..compilation_context import CompilationContext
+    from ..jit.cute_dsl_core import _WORKER_TARGET_ARCH_ENV
 
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
-    # The CuTe-DSL target and the FlashInfer cache directory otherwise follow
-    # the current device, which the workers do not have. Each CuTe DSL reads
-    # its own variable (these kernels use the experimental one); without a
-    # device, arch detection probes the driver for about 30 s per process
-    # before it falls back.
-    arch = env.get("CUTE_DSL_ARCH")
-    if arch is None:
+    # The module target follows the requested device. The effective DSL
+    # architectures can differ because CUTLASS defaults to visible device 0.
+    arch = env.get(_WORKER_TARGET_ARCH_ENV) or env.get("CUTE_DSL_ARCH")
+    if not arch:
         major, minor = torch.cuda.get_device_capability(device_index)
         arch = f"sm_{major}{minor}{'a' if major >= 9 else ''}"
-    env.setdefault("CUTE_DSL_ARCH", arch)
-    env.setdefault("CUTE_EXPERIMENTAL_DSL_ARCH", arch)
+    env[_WORKER_TARGET_ARCH_ENV] = arch
+    env["CUTE_DSL_ARCH"] = CuTeDSL._get_dsl().envar.arch
+    env["CUTE_EXPERIMENTAL_DSL_ARCH"] = CuteExperimentalDSL._get_dsl().envar.arch
     if "FLASHINFER_CUDA_ARCH_LIST" not in env:
         env["FLASHINFER_CUDA_ARCH_LIST"] = " ".join(
             f"{major}.{minor}"
