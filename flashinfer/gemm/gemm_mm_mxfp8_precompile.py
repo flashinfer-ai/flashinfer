@@ -1,5 +1,6 @@
 """Precompile SM100-family MXFP8 tactics into the CuTe-DSL disk cache."""
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -176,7 +177,8 @@ def _run_mm_mxfp8_precompile_pool(payloads, workers):
         lines = []
         if builds_dir:
             for path in builds_dir.glob("*.jsonl"):
-                lines += path.read_bytes().splitlines()
+                with contextlib.suppress(OSError):
+                    lines += path.read_bytes().splitlines()
             shutil.rmtree(builds_dir, ignore_errors=True)
         for line in lines:
             try:

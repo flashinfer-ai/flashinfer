@@ -333,6 +333,7 @@ def test_builds_written_before_the_timeout_reach_the_listeners(cpu_cache, monkey
         # One build finished, then the timeout cut the next one's line short.
         build = next(unwritten)
         directory = command[-1]
+        os.makedirs(os.path.join(directory, "unreadable.jsonl"), exist_ok=True)
         with open(os.path.join(directory, f"{build.name}.jsonl"), "ab") as f:
             f.write(
                 json.dumps(dataclasses.asdict(build)).encode() + b'\n\xff{"event": '
