@@ -985,8 +985,9 @@ def input_tma_group_control(cfg, split_operand: str = "") -> InputTmaGroupContro
     members = tuple(_independent_input_tma_control(cfg, op) for op in operands)
     # Remote recipients never enter this union. Shared groups explicitly arm
     # locally, so add the local armers once alongside member payload issuers.
+    # The DSL tracing rewriter crashes CPython 3.14 on star-unpacked generators.
     participants = union_cga_policies(
-        *(m.issuers for m in members),
+        *[m.issuers for m in members],
         CgaPolicy.ATOM_LEADER if single_full_arrival else (),
     )
     return InputTmaGroupControl(
@@ -1034,7 +1035,8 @@ def operand_cga_policy(cfg, operand: str):
 
 
 def operand_task_policy(cfg, *operands):
-    return union_cga_policies(*(operand_cga_policy(cfg, op) for op in operands))
+    # The DSL tracing rewriter crashes CPython 3.14 on star-unpacked generators.
+    return union_cga_policies(*[operand_cga_policy(cfg, op) for op in operands])
 
 
 def clc_task_participation(cfg) -> tuple[TaskParticipation, ...]:

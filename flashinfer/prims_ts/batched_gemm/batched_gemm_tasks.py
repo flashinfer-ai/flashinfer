@@ -44,7 +44,11 @@ from .batched_gemm_cga import (
     sfb_copy_uses_atom_leader,
 )
 from .mixed_cga_ts import _TS_LOWERS_STEPS, CgaTask, DenseTmaLoadTask, InputTmaTask
-from .smem_misc_resources import BatchedGemmWorkQueue, StaticBatchedGemmWorkQueue
+from .smem_misc_resources import (
+    BatchedGemmWorkQueue,
+    LocalityBatchedGemmWorkQueue,
+    StaticBatchedGemmWorkQueue,
+)
 
 Constexpr = cutlass.Constexpr
 
@@ -103,10 +107,14 @@ def _persistent_work_tile_loop(cfg, work_queue):
     if cutlass.const_expr(cfg.use_early_exit):
         # CUDA-graph early exit over-launches token CTAs.  Use skip_if to
         # skip inactive persistent work-tile iterations while preserving the
-        # WorkQueue tail that advances CLC to the next tile.
-        return work_tile_loop(
-            work_queue, skip_if=BatchedGemmWorkQueue.should_skip_work_tile
+        # WorkQueue tail that advances CLC to the next tile.  Schedule tracing
+        # passes a resource proxy, so select the queue class from cfg.
+        queue_cls = (
+            LocalityBatchedGemmWorkQueue
+            if cfg.uses_locality_split
+            else BatchedGemmWorkQueue
         )
+        return work_tile_loop(work_queue, skip_if=queue_cls.should_skip_work_tile)
     return work_tile_loop(work_queue)
 
 
@@ -169,8 +177,9 @@ def _make_task(
     input_resources = [r for r in dst_resources if getattr(r, "mixed_cga_kind", None)]
     task_cls = CgaTask
     if input_resources:
+        # The DSL tracing rewriter crashes CPython 3.14 on star-unpacked generators.
         cga_policy = union_cga_policies(
-            *(_resource_cga_policy(cfg, r) for r in input_resources)
+            *[_resource_cga_policy(cfg, r) for r in input_resources]
         )
         # A combined task needs member gates even when its union selects ALL.
         if any(_resource_cga_policy(cfg, r) != cga_policy for r in input_resources):
@@ -2103,13 +2112,16 @@ def create_epilogue_task(
     work_queue,
     num_k_tiles: int,
     pdl_wait_resource=None,
+    pdl_launch_resource=None,
 ) -> Task:
     """Epilogue: drain TmemC and store C.
 
     With ``pdl_wait_resource`` the epilogue waits before its first global
     read (routing metadata, per-token SFs, bias and scales).  The epilogue runs
     in every CTA, so ranks that run no loader holding the wait still execute
-    one before they exit.
+    one before they exit.  With ``pdl_launch_resource`` it releases dependent
+    grids immediately after its wait (or at task entry when the wait ran at
+    kernel entry).
     """
     if cfg.is_swap_ab:
         epi_warpgroup_count = max(1, cfg.warp_layout.num_epilogue_warps // 4)
@@ -2121,16 +2133,21 @@ def create_epilogue_task(
     if cfg.dense_rolled_epilogue or cfg.dense_preload_epilogue:
         tmem_c.dense_output_resource = gmem_c
     has_pdl_wait = pdl_wait_resource is not None
+    has_pdl_launch = pdl_launch_resource is not None
 
     @schedule
     def epilogue_schedule(tmem: MemoryResource, gmem: MemoryResource, *extra) -> None:
         idx = 0
         pdl_wait = extra[idx] if has_pdl_wait else None
         idx += 1 if has_pdl_wait else 0
+        pdl_launch = extra[idx] if has_pdl_launch else None
+        idx += 1 if has_pdl_launch else 0
         wq = extra[idx] if is_persistent else None
         _ = tmem.init_epilogue_state()
         if pdl_wait is not None:
             pdl_wait.wait_griddep()
+        if pdl_launch is not None:
+            pdl_launch.launch_griddep()
         gmem.init_store_state()
         with _work_tile_schedule_loop(cfg, wq):
             gmem.init_epilogue_tile_state()
@@ -2214,6 +2231,8 @@ def create_epilogue_task(
     extra_resources = []
     if pdl_wait_resource is not None:
         extra_resources.append(pdl_wait_resource)
+    if pdl_launch_resource is not None:
+        extra_resources.append(pdl_launch_resource)
     if is_persistent:
         extra_resources.append(work_queue)
     captured_schedule = epilogue_schedule(tmem_c, gmem_c, *extra_resources)
@@ -2223,7 +2242,7 @@ def create_epilogue_task(
             + _pdl_wait_resources(pdl_wait_resource)
             + ([work_queue] if cfg.is_persistent else [])
         ),
-        dst_resources=[gmem_c],
+        dst_resources=[gmem_c] + _pdl_launch_resources(pdl_launch_resource),
         warp_idx=cfg.warp_layout.epilogue_warp_idx,
         num_warps=cfg.warp_layout.num_epilogue_warps,
         schedule=captured_schedule,

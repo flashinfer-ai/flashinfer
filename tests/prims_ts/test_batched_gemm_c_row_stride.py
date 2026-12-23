@@ -171,7 +171,7 @@ def _fc1_mxfp8_out():
     )
 
 
-def _run(cfg, c_row_stride, offset=0, problem_n=None):
+def _run(cfg, c_row_stride, offset=0, problem_n=None, **kwargs):
     from flashinfer.prims_ts.batched_gemm.batched_gemm_run import reference_check
 
     return reference_check(
@@ -181,6 +181,7 @@ def _run(cfg, c_row_stride, offset=0, problem_n=None):
         c_row_stride=c_row_stride,
         c_partition_offset=offset,
         problem_n=problem_n,
+        **kwargs,
         **cfg,
     )
 
@@ -218,6 +219,17 @@ def test_stride_wider_buffer_fp8_output_gated(stride):
 def test_partition_offset_bf16(use_tma_store):
     """Partition at a non-zero offset, so sentinel sits on both sides of it."""
     assert _run(_fc2_bf16_out(use_tma_store=use_tma_store), 256, offset=128)
+
+
+@pytest.mark.parametrize("use_tma_store", (0, 1))
+def test_partition_offset_bf16_with_output_guard(use_tma_store):
+    """The guard follows the pitched extent, not the compact partition."""
+    assert _run(
+        _fc2_bf16_out(use_tma_store=use_tma_store),
+        256,
+        offset=128,
+        output_guard_elements=256,
+    )
 
 
 def test_partition_offset_fp8_gated():

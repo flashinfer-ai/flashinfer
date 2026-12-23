@@ -85,7 +85,9 @@ import cutlass.cute as cute
 
 from flashinfer.tllm_enums import WeightLayout
 
+
 from .batched_gemm_kernel import (
+    TMA_DESC_SLOTS_PER_SIDE,
     build_batched_gemm_task_manager,
     gemm,
     prepare_gemm_descriptors,
@@ -99,6 +101,7 @@ from .batched_gemm_config import (
     ActKind,
     DType,
     SfLayout,
+    compute_launch_grid,
     compute_warp_layout,
     resolve_problem_config,
     make_config,
@@ -107,6 +110,7 @@ from .batched_gemm_config import (
     validate_launch_grid,
     validate_config,
 )
+from .config_types import LocalitySideSource, LocalitySplit
 from .batched_gemm_quant import (
     kaiming_uniform_tensor as _kaiming_uniform_tensor,
     quantize_block_scaled as _quantize_block_scaled,
@@ -115,6 +119,25 @@ from .batched_gemm_quant import (
 )
 
 import cutlass.torch as _cutlass_torch
+
+
+@lru_cache(maxsize=None)
+def max_active_clusters(
+    device_index: int,
+    cluster_shape: tuple[int, int, int],
+) -> int:
+    """Return the cached active-cluster limit for one device and CGA shape."""
+    import cutlass.utils as cutlass_utils
+
+    cluster_size = math.prod(cluster_shape)
+    with torch.cuda.device(device_index):
+        result = int(cutlass_utils.HardwareInfo().get_max_active_clusters(cluster_size))
+    if result <= 0:
+        raise RuntimeError(
+            f"no active cluster supports cluster shape {cluster_shape} "
+            f"on CUDA device {device_index}"
+        )
+    return result
 
 
 def get_default_stream():
@@ -876,9 +899,18 @@ def _auto_scale_c_applies(cfg) -> bool:
 
 
 def _resolve_scale_c(
-    scale_c_value, *, cfg, in_hidden: int, scale_gate_value: float
+    scale_c_value,
+    *,
+    cfg,
+    in_hidden: int,
+    scale_gate_value: float,
+    peak_multiple: float = 1.0,
 ) -> float:
-    """Choose a power-of-two output scale that avoids NVFP4 saturation."""
+    """Choose a power-of-two output scale that avoids NVFP4 saturation.
+
+    ``peak_multiple`` scales the predicted peak for outputs that are a known
+    multiple of the generated data's output.
+    """
     if scale_c_value is not None:
         return float(scale_c_value)
     if not _auto_scale_c_applies(cfg):
@@ -895,6 +927,7 @@ def _resolve_scale_c(
         predicted_peak = 48.0 * scale_gate_value**2 * variance
     else:
         predicted_peak = 12.0 * abs(scale_gate_value) * variance
+    predicted_peak *= peak_multiple
     target = 0.75 * _NVFP4_OUTPUT_MAX
     if predicted_peak <= target:
         return 1.0
@@ -2004,6 +2037,23 @@ def _parse_overrides(args):
         "has_gemm1_alpha": args.has_gemm1_alpha,
         "has_gemm1_beta": args.has_gemm1_beta,
         "has_gemm1_clamp_limit": args.has_gemm1_clamp_limit,
+        "locality_split": int(
+            {
+                "off": LocalitySplit.OFF,
+                "weights_output": LocalitySplit.WEIGHTS_OUTPUT,
+                "weights_activations_output": (
+                    LocalitySplit.WEIGHTS_ACTIVATIONS_OUTPUT
+                ),
+            }[args.locality_split]
+        ),
+        "locality_side_source": int(
+            {
+                "domain": LocalitySideSource.DOMAIN,
+                "smid_parity": LocalitySideSource.SMID_PARITY,
+                "zero": LocalitySideSource.ZERO,
+                "one": LocalitySideSource.ONE,
+            }[args.locality_side_source]
+        ),
     }
     if args.sm_arch is not None:
         overrides["sm_arch"] = args.sm_arch
@@ -2200,6 +2250,7 @@ def reference_check(
     early_exit_max_token_ctas=0,
     token_capacity=None,
     input_device: str = "cuda",
+    num_persistent_clusters=None,
     **cfg_overrides,
 ):
     """Compile, launch the kernel, compare to a PyTorch reference.
@@ -2282,6 +2333,9 @@ def reference_check(
         cfg=cfg,
         in_hidden=in_hidden,
         scale_gate_value=scale_gate_value,
+        # Locality checks admit only linear and RELU2 outputs, and only RELU2
+        # is auto-scaled: side 1's doubled block scales give it 4x the output.
+        peak_multiple=4.0 if cfg.uses_locality_split else 1.0,
     )
 
     _validate_swap_ab_out_hidden(cfg, out_hidden)
@@ -2624,6 +2678,15 @@ def reference_check(
             sf_activations,
         )
 
+    if cfg.uses_locality_split and not cfg.uses_mx_scale_factors:
+        # Side 1 doubles the weight scales, and the activation scales when it
+        # loads its own activations. 0x76 (224) is the largest E4M3 value
+        # whose double (448) is still finite.
+        if cfg.has_scale_factor_a:
+            sf_weights = sf_weights.clamp(max=0x76)
+        if cfg.splits_activation_operands and cfg.has_scale_factor_b:
+            sf_activations = sf_activations.clamp(max=0x76)
+
     # Keep the reference math and kernel launch on CUDA while allowing the
     # expensive random input construction to run on the host.
     move_memo: dict[int, torch.Tensor] = {}
@@ -2743,6 +2806,9 @@ def reference_check(
     c_touched = None
     sf_c_touched = None
     sf_c_guard = None
+    # Whole C / SF-C allocations when the views below exclude their guards.
+    c_alloc = None
+    sf_c_alloc = None
     if cfg.has_output_block_scaling:
         c_numel = _quantized_c_numel(cfg, c_pitch, logical_output_n)
         c_guard_bytes = (
@@ -2774,6 +2840,7 @@ def reference_check(
             device=device,
         )
         output_guard_value = _C_STRIDE_SENTINEL_U8
+        c_alloc, sf_c_alloc = c_storage, sf_c_torch
         c_guard = c_storage[c_numel:]
         c_guard.fill_(output_guard_value)
         c_storage = c_storage[:c_numel]
@@ -2848,8 +2915,13 @@ def reference_check(
         output_guard_value = torch.tensor(
             123.0, dtype=plain_output_dtype, device=device
         )
+        # Only swapAB takes a row pitch; the guard follows the pitched extent.
+        # The stride sentinel equals the guard value, so one fill covers both.
+        c_extent = (
+            c_storage_elems if cfg.is_swap_ab else logical_output_m * logical_output_n
+        )
         c_storage = torch.full(
-            (logical_output_m * logical_output_n + output_guard_elements,),
+            (c_extent + output_guard_elements,),
             output_guard_value,
             dtype=plain_output_dtype,
             device=device,
@@ -2857,18 +2929,19 @@ def reference_check(
         if cfg.is_swap_ab:
             # Generated transOut kernels store C in M-major physical order.
             # Keep a logical [output_M, output_N] view while matching that layout.
-            c_torch = torch.as_strided(
-                c_storage[: logical_output_m * logical_output_n],
-                (logical_output_m, logical_output_n),
-                (1, logical_output_m),
+            c_torch = _partition_view(
+                c_storage[c_partition_offset:],
+                logical_output_m,
+                logical_output_n,
+                c_pitch,
             )
         else:
-            c_torch = c_storage[: logical_output_m * logical_output_n].view(
+            c_torch = c_storage[:c_extent].view(
                 logical_output_m,
                 logical_output_n,
             )
         c_torch.fill_(_C_UNWRITTEN_POISON_F)
-        c_guard = c_storage[logical_output_m * logical_output_n :]
+        c_guard = c_storage[c_extent:]
         sf_c_torch = torch.zeros((1,), dtype=torch.uint8, device=device)
     else:
         output_guard_value = None
@@ -2895,6 +2968,7 @@ def reference_check(
                 dtype=plain_output_dtype,
                 device=device,
             )
+            c_storage = c_torch
         sf_c_torch = torch.zeros((1,), dtype=torch.uint8, device=device)
     if cfg.has_bias_m:
         bias_logical_torch = (
@@ -3153,8 +3227,163 @@ def reference_check(
         "gemm1_clamp_limit_dp": gemm1_clamp_limit_dp,
         "shape": (M, N, K, L, total_tokens),
         "cfg": cfg,
+        "device": torch.cuda.current_device(),
         "launch_early_exit_max_token_ctas": launch_early_exit_max_token_ctas,
     }
+    locality_counters = None
+    side1_c_torch = None
+    side1_c_storage = None
+    side1_sf_c_torch = None
+    side1_c_guard = None
+    side1_sf_c_guard = None
+    side1_output_scale = None
+    if cfg.uses_locality_split:
+        # Side 1 gets its own output buffer and weights whose output is a known
+        # multiple of side 0. Linear outputs negate the weights: -2x with
+        # doubled block scales, -1x for BF16. RELU2 is degree-2 homogeneous
+        # for positive scales, so it keeps the weights and doubles the block
+        # scales for 4x; that is the only non-gated activation the quantized
+        # output epilogues accept besides SILU, which has no such identity.
+        if cfg.has_bias_m:
+            raise ValueError("locality reference checks require an unbiased output")
+        if cfg.act_kind == int(ActKind.NONE):
+            side1_output_scale = -2.0 if cfg.has_scale_factor_a else -1.0
+        elif cfg.act_kind == int(ActKind.RELU2) and cfg.has_scale_factor_a:
+            side1_output_scale = 4.0
+        else:
+            raise ValueError(
+                "locality reference checks require a linear output, or RELU2 "
+                "with block-scaled weights"
+            )
+
+        def negated(operand, dtype):
+            if dtype == int(DType.BF16):
+                return torch.neg(operand)
+            if _is_packed_e2m1_dtype(dtype):
+                return torch.bitwise_xor(operand, 0x88)
+            if dtype in (int(DType.MXE4M3), int(DType.E4M3)):
+                return torch.bitwise_xor(operand, 0x80)
+            raise ValueError(f"unsupported locality operand dtype {dtype}")
+
+        def doubled_sf(sf):
+            sf_dtype = _sf_torch_dtype(cfg)
+            return (sf.view(sf_dtype).float() * 2).to(sf_dtype).view(torch.uint8)
+
+        side1_kernel_a = (
+            kernel_a if side1_output_scale > 0 else negated(kernel_a, cfg.dtype_a)
+        )
+        side1_sf_a = doubled_sf(sf_a) if cfg.has_scale_factor_a else sf_a
+        side1_kernel_b = kernel_b
+        side1_sf_b = sf_b
+        if cfg.splits_activation_operands:
+            # Negated, doubled activations give each mix of side-0 and side-1
+            # A, B and SF-B a different multiple of side 0. The split requires
+            # a linear epilogue, so the expected multiple stays exact.
+            side1_output_scale *= -2.0
+            side1_kernel_b = negated(kernel_b, cfg.dtype_b)
+            if cfg.has_scale_factor_b:
+                side1_sf_b = doubled_sf(sf_b)
+            elif cfg.dtype_b == int(DType.BF16):
+                side1_kernel_b = side1_kernel_b * 2
+            else:
+                raise ValueError(
+                    "locality activation-split checks require BF16 or "
+                    "block-scaled activations"
+                )
+        # Clone whole allocations so side 1 keeps side 0's guards and stride
+        # sentinels. Each allocation starts at storage offset 0, so its views'
+        # offsets carry over to the clone.
+        side1_c_alloc = (c_storage if c_alloc is None else c_alloc).clone()
+        side1_sf_c_alloc = (sf_c_torch if sf_c_alloc is None else sf_c_alloc).clone()
+
+        def side1_view(view, alloc):
+            if view is None:
+                return None
+            return alloc.as_strided(view.size(), view.stride(), view.storage_offset())
+
+        side1_c_storage = side1_view(c_storage, side1_c_alloc)
+        side1_c_torch = side1_view(c_torch, side1_c_alloc)
+        side1_c_guard = side1_view(c_guard, side1_c_alloc)
+        side1_sf_c_torch = side1_view(sf_c_torch, side1_sf_c_alloc)
+        side1_sf_c_guard = side1_view(sf_c_guard, side1_sf_c_alloc)
+        locality_counters = torch.zeros(2, dtype=torch.int32, device=device)
+        if cfg.has_output_block_scaling or cfg.uses_fp8_output:
+            side1_c_dp = make_ptr(
+                c_dtype,
+                side1_c_storage[
+                    (
+                        c_partition_offset
+                        if cfg.uses_mxfp8_output_quant or cfg.uses_fp8_output
+                        else c_partition_offset // 2
+                    ) :
+                ].data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=16,
+            )
+        else:
+            side1_c_dp = make_ptr(
+                _plain_output_cutlass_dtype(cfg),
+                side1_c_torch.data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=16,
+            )
+        ref_io.update(
+            side1_a_dp=make_ptr(
+                a_dtype,
+                side1_kernel_a.data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            side1_b_dp=make_ptr(
+                b_dtype,
+                side1_kernel_b.data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            side1_sfa_dp=make_ptr(
+                sf_ab_dtype,
+                side1_sf_a.data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=32,
+            )
+            if cfg.has_scale_factor_a
+            else sfa_dp,
+            side1_sfb_dp=make_ptr(
+                sf_ab_dtype,
+                side1_sf_b.data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=32,
+            )
+            if side1_sf_b is not sf_b
+            else sfb_dp,
+            side1_c_dp=side1_c_dp,
+            side1_sf_c_dp=make_ptr(
+                sf_c_dtype,
+                side1_sf_c_torch.data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            side1_sf_c_m_offset=sf_c_m_offset,
+            locality_counter0_dp=make_ptr(
+                cutlass.Int32,
+                locality_counters[0:1].data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            locality_counter1_dp=make_ptr(
+                cutlass.Int32,
+                locality_counters[1:2].data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            num_persistent_clusters=(
+                max_active_clusters(
+                    torch.cuda.current_device(), cfg.preferred_cluster_shape
+                )
+                if num_persistent_clusters is None
+                else int(num_persistent_clusters)
+            ),
+        )
     print("Compiling kernel...")
     compiled_fn = _compile_for_launch(ref_io, stream)
     print("Launching kernel...")
@@ -3169,8 +3398,6 @@ def reference_check(
             output, active_route_mask, is_swap_ab=cfg.is_swap_ab
         )
 
-    first_output = None
-    first_scale = None
     outputs_deterministic = True
     scales_deterministic = True
     active_scale_offsets = None
@@ -3185,76 +3412,87 @@ def reference_check(
             block_size=cfg.output_sf_block_size_c,
             layout=cfg.sf_layout_c,
         )
+    # (storage, SF-C, plain C) per locality side; side 1 shares side 0's layout.
+    output_sides = [(c_storage, sf_c_torch, c_torch)]
+    if side1_c_storage is not None:
+        output_sides.append((side1_c_storage, side1_sf_c_torch, side1_c_torch))
+    first_outputs: list = [None] * len(output_sides)
+    first_scales: list = [None] * len(output_sides)
+
+    def _poison_side(storage, sf, plain, repeat):
+        if cfg.has_output_block_scaling:
+            _poison_checked_output(storage, repeat, c_touched)
+            _poison_checked_output(sf, repeat, sf_c_touched)
+        elif cfg.uses_fp8_output:
+            output_view = torch.as_strided(
+                storage[c_partition_offset:],
+                (logical_output_m, logical_output_n),
+                (1, c_pitch) if cfg.is_swap_ab else (logical_output_n, 1),
+            )
+            output_view.fill_(_C_UNWRITTEN_POISON_E4M3_U8)
+            if cfg.has_deepseek_fp8_c_scale:
+                _poison_checked_output(sf, repeat)
+        else:
+            _poison_checked_output(plain, repeat)
+
+    def _observed_side(storage, sf, plain):
+        scale_tensor = (
+            sf[active_scale_offsets] if active_scale_offsets is not None else sf
+        )
+        if cfg.has_output_block_scaling:
+            output_tensor = _active_quantized_output(
+                storage,
+                active_route_mask,
+                width=logical_output_m if cfg.is_swap_ab else logical_output_n,
+                pitch=c_pitch if cfg.is_swap_ab else logical_output_n,
+                offset=c_partition_offset if cfg.is_swap_ab else 0,
+                values_per_byte=1 if cfg.uses_mxfp8_output_quant else 2,
+            )
+        elif cfg.uses_fp8_output:
+            output_tensor = _active_routes(
+                torch.as_strided(
+                    storage[c_partition_offset:],
+                    (logical_output_m, logical_output_n),
+                    (1, c_pitch) if cfg.is_swap_ab else (logical_output_n, 1),
+                )
+            )
+        else:
+            # Routed loads may leave inactive SMEM rows unspecified, and
+            # an epilogue can store those rows as part of a full tile.
+            # Compare the same observable rows as the numerical reference;
+            # allocation/stride guards remain checked separately below.
+            output_tensor = _active_routes(plain)
+        return output_tensor, scale_tensor
+
     launch_stream = torch.cuda.ExternalStream(int(stream), device=device)
     for repeat in range(repeat_launches):
         launch_stream.wait_stream(torch.cuda.current_stream(device=device))
         with torch.cuda.stream(launch_stream):
             if repeat_launches > 1:
-                if cfg.has_output_block_scaling:
-                    _poison_checked_output(c_storage, repeat, c_touched)
-                    _poison_checked_output(sf_c_torch, repeat, sf_c_touched)
-                elif cfg.uses_fp8_output:
-                    output_view = torch.as_strided(
-                        c_storage[c_partition_offset:],
-                        (logical_output_m, logical_output_n),
-                        (1, c_pitch) if cfg.is_swap_ab else (logical_output_n, 1),
-                    )
-                    output_view.fill_(_C_UNWRITTEN_POISON_E4M3_U8)
-                    if cfg.has_deepseek_fp8_c_scale:
-                        _poison_checked_output(sf_c_torch, repeat)
-                else:
-                    _poison_checked_output(c_torch, repeat)
+                for storage, sf, plain in output_sides:
+                    _poison_side(storage, sf, plain, repeat)
             if require_mixed_cga_runtime:
                 # Count one physical grid, not the sum of repeated launches.
                 num_non_exiting_ctas[1:].zero_()
+            if locality_counters is not None:
+                locality_counters.zero_()
             compiled_fn(*_launch_arg_tuple(ref_io, stream))
         torch.cuda.synchronize()
         if repeat_launches > 1:
-            scale_tensor = (
-                sf_c_torch[active_scale_offsets]
-                if active_scale_offsets is not None
-                else sf_c_torch
-            )
-            output_tensor = (
-                c_storage
-                if (cfg.has_output_block_scaling or cfg.uses_fp8_output)
-                else c_torch
-            )
-            if cfg.has_output_block_scaling:
-                output_tensor = _active_quantized_output(
-                    c_storage,
-                    active_route_mask,
-                    width=logical_output_m if cfg.is_swap_ab else logical_output_n,
-                    pitch=c_pitch if cfg.is_swap_ab else logical_output_n,
-                    offset=c_partition_offset if cfg.is_swap_ab else 0,
-                    values_per_byte=1 if cfg.uses_mxfp8_output_quant else 2,
-                )
-            elif cfg.uses_fp8_output:
-                output_tensor = _active_routes(
-                    torch.as_strided(
-                        c_storage[c_partition_offset:],
-                        (logical_output_m, logical_output_n),
-                        (1, c_pitch) if cfg.is_swap_ab else (logical_output_n, 1),
+            for side, (storage, sf, plain) in enumerate(output_sides):
+                output_tensor, scale_tensor = _observed_side(storage, sf, plain)
+                if first_outputs[side] is None:
+                    first_outputs[side] = output_tensor.detach().clone()
+                    if cfg.has_output_block_scaling or cfg.has_deepseek_fp8_c_scale:
+                        first_scales[side] = scale_tensor.detach().clone()
+                else:
+                    outputs_deterministic &= _same_launch_output(
+                        first_outputs[side], output_tensor
                     )
-                )
-            elif not (cfg.has_output_block_scaling or cfg.uses_fp8_output):
-                # Routed loads may leave inactive SMEM rows unspecified, and
-                # an epilogue can store those rows as part of a full tile.
-                # Compare the same observable rows as the numerical reference;
-                # allocation/stride guards remain checked separately below.
-                output_tensor = _active_routes(output_tensor)
-            if first_output is None:
-                first_output = output_tensor.detach().clone()
-                if cfg.has_output_block_scaling or cfg.has_deepseek_fp8_c_scale:
-                    first_scale = scale_tensor.detach().clone()
-            else:
-                outputs_deterministic &= _same_launch_output(
-                    first_output, output_tensor
-                )
-                if first_scale is not None:
-                    scales_deterministic &= _same_launch_output(
-                        first_scale, scale_tensor
-                    )
+                    if first_scales[side] is not None:
+                        scales_deterministic &= _same_launch_output(
+                            first_scales[side], scale_tensor
+                        )
 
     runtime_cga_shapes_ok = True
     if require_mixed_cga_runtime:
@@ -3305,33 +3543,34 @@ def reference_check(
                 "for both physical CGA shapes"
             )
         runtime_cga_shapes_ok = observed_both_shapes and has_multiwave_work
+    locality_sides_ok = True
     # Unload the per-check CUDA library at a deterministic point after the
     # launch is synchronized. Letting Python GC do this later can overlap
     # library unload with the next clustered persistent compile/launch.
     del compiled_fn
     gc.collect()
 
-    if cfg.has_output_block_scaling:
-        c_storage_offset = (
-            c_partition_offset
-            if cfg.uses_mxfp8_output_quant
-            else c_partition_offset // 2
-        )
-        if cfg.uses_mxfp8_output_quant:
-            c_logical = _dequantize_mxfp8_output(
-                c_storage[c_storage_offset:],
-                sf_c_torch,
-                output_m=logical_output_m,
-                n=logical_output_n,
-                is_swap_ab=cfg.is_swap_ab,
-                sf_layout_c=cfg.sf_layout_c,
-                pitch=c_pitch,
-                sf_c_m_offset=sf_c_m_offset,
+    def decode_output(storage, sf, plain):
+        if cfg.has_output_block_scaling:
+            storage_offset = (
+                c_partition_offset
+                if cfg.uses_mxfp8_output_quant
+                else c_partition_offset // 2
             )
-        else:
-            c_logical = _dequantize_fp4_output(
-                c_storage[c_storage_offset:],
-                sf_c_torch,
+            if cfg.uses_mxfp8_output_quant:
+                return _dequantize_mxfp8_output(
+                    storage[storage_offset:],
+                    sf,
+                    output_m=logical_output_m,
+                    n=logical_output_n,
+                    is_swap_ab=cfg.is_swap_ab,
+                    sf_layout_c=cfg.sf_layout_c,
+                    pitch=c_pitch,
+                    sf_c_m_offset=sf_c_m_offset,
+                )
+            return _dequantize_fp4_output(
+                storage[storage_offset:],
+                sf,
                 output_m=logical_output_m,
                 n=logical_output_n,
                 is_swap_ab=cfg.is_swap_ab,
@@ -3340,26 +3579,49 @@ def reference_check(
                 pitch=c_pitch,
                 sf_c_m_offset=sf_c_m_offset,
             )
-    elif cfg.has_deepseek_fp8_c_scale:
-        c_logical = _dequantize_dsfp8_output(
-            c_storage,
-            sf_c_torch,
-            output_m=logical_output_m,
-            n=logical_output_n,
-            is_swap_ab=cfg.is_swap_ab,
-            scale_stride=total_padded_tokens if cfg.is_swap_ab else None,
-            block=cfg.deepseek_fp8_block_size,
+        if cfg.has_deepseek_fp8_c_scale:
+            return _dequantize_dsfp8_output(
+                storage,
+                sf,
+                output_m=logical_output_m,
+                n=logical_output_n,
+                is_swap_ab=cfg.is_swap_ab,
+                scale_stride=total_padded_tokens if cfg.is_swap_ab else None,
+                block=cfg.deepseek_fp8_block_size,
+            )
+        if cfg.uses_fp8_output:
+            return _decode_fp8_output(
+                storage[c_partition_offset:],
+                output_m=logical_output_m,
+                n=logical_output_n,
+                is_swap_ab=cfg.is_swap_ab,
+                pitch=c_pitch,
+            )
+        return plain
+
+    c_logical = decode_output(c_storage, sf_c_torch, c_torch)
+    if side1_c_storage is not None:
+        assert side1_sf_c_torch is not None
+        side1_logical = decode_output(side1_c_storage, side1_sf_c_torch, side1_c_torch)
+        assert side1_output_scale is not None
+        # Inactive rows are unspecified and may differ between the two sides.
+        side0_active = _active_routes(c_logical)
+        side1_active = _active_routes(side1_logical)
+        finite = torch.isfinite(side0_active) & torch.isfinite(side1_active)
+        same_mask = torch.equal(
+            torch.isfinite(side0_active), torch.isfinite(side1_active)
         )
-    elif cfg.uses_fp8_output:
-        c_logical = _decode_fp8_output(
-            c_storage[c_partition_offset:],
-            output_m=logical_output_m,
-            n=logical_output_n,
-            is_swap_ab=cfg.is_swap_ab,
-            pitch=c_pitch,
+        locality_sides_ok = same_mask and torch.allclose(
+            side1_active[finite],
+            side1_output_scale * side0_active[finite],
+            rtol=0.08 if (cfg.has_output_block_scaling or cfg.uses_fp8_output) else 0,
+            atol=0.25 if (cfg.has_output_block_scaling or cfg.uses_fp8_output) else 0,
         )
-    else:
-        c_logical = c_torch
+        if not locality_sides_ok:
+            print(
+                "FAIL: locality side-1 output does not match the expected "
+                f"{side1_output_scale:g}x side-0 output"
+            )
 
     print(f"Output shape: {c_logical.shape}")
     print(
@@ -3400,6 +3662,16 @@ def reference_check(
             return diagnostics, c_logical.detach().clone()
         return diagnostics
 
+    # (C, SF-C, C guard, SF-C guard) per side; side 1 shares side 0's layout.
+    guarded_sides = [(c_storage, sf_c_torch, c_guard, sf_c_guard)]
+    if side1_c_storage is not None:
+        guarded_sides.append(
+            (side1_c_storage, side1_sf_c_torch, side1_c_guard, side1_sf_c_guard)
+        )
+
+    def side_suffix(side):
+        return f" on locality side {side}" if len(guarded_sides) > 1 else ""
+
     if c_row_stride:
         if c_touched is None:
             c_touched = torch.zeros_like(c_storage, dtype=torch.bool)
@@ -3414,31 +3686,36 @@ def reference_check(
             if cfg.has_output_block_scaling or cfg.uses_fp8_output
             else _C_STRIDE_SENTINEL_F
         )
-        if (c_storage.reshape(-1)[~c_touched] != expect).any().item():
-            print("Strided output wrote outside its partition")
-            return _return_diagnostics(
-                False, reason="strided output wrote outside its partition"
-            )
-        if (
-            sf_c_touched is not None
-            and (sf_c_torch.reshape(-1)[~sf_c_touched] != _C_STRIDE_SENTINEL_U8)
-            .any()
-            .item()
-        ):
-            print("Strided SF output wrote outside its partition")
-            return _return_diagnostics(
-                False, reason="strided scale output wrote outside its partition"
-            )
+        for side, (storage, sf, _, _) in enumerate(guarded_sides):
+            where = side_suffix(side)
+            if (storage.reshape(-1)[~c_touched] != expect).any().item():
+                print(f"Strided output wrote outside its partition{where}")
+                return _return_diagnostics(
+                    False, reason=f"strided output wrote outside its partition{where}"
+                )
+            if (
+                sf_c_touched is not None
+                and (sf.reshape(-1)[~sf_c_touched] != _C_STRIDE_SENTINEL_U8)
+                .any()
+                .item()
+            ):
+                print(f"Strided SF output wrote outside its partition{where}")
+                return _return_diagnostics(
+                    False,
+                    reason=f"strided scale output wrote outside its partition{where}",
+                )
 
     if output_guard_elements > 0:
-        guard_changed = (c_guard != output_guard_value).any().item()
-        if sf_c_guard is not None:
-            guard_changed |= (sf_c_guard != output_guard_value).any().item()
-        print(f"Output guard changed: {guard_changed}")
-        if guard_changed:
-            return _return_diagnostics(
-                False, reason="output or scale guard was modified"
-            )
+        for side, (_, _, guard, sf_guard) in enumerate(guarded_sides):
+            where = side_suffix(side)
+            guard_changed = (guard != output_guard_value).any().item()
+            if sf_guard is not None:
+                guard_changed |= (sf_guard != output_guard_value).any().item()
+            print(f"Output guard changed{where}: {guard_changed}")
+            if guard_changed:
+                return _return_diagnostics(
+                    False, reason=f"output or scale guard was modified{where}"
+                )
 
     # Routed MoE kernels are only required to write rows/columns that map to
     # real tokens. Expert padding remains outside the observable output, so do
@@ -3473,7 +3750,9 @@ def reference_check(
             reason="runtime CGA shape validation failed",
         )
 
-    if has_nan or has_inf:
+    # A side mismatch is reported after the reference is built, so the failure
+    # can say which side each element was computed from and stored to.
+    if locality_sides_ok and (has_nan or has_inf):
         print(f"FAIL: output has NaN={has_nan}, Inf={has_inf}")
         bad_mask = torch.isnan(c_active) | torch.isinf(c_active)
         bad_count = bad_mask.sum().item()
@@ -3904,6 +4183,45 @@ def reference_check(
     else:
         threshold = 0.75 + 0.05 * ref_max
 
+    if not locality_sides_ok:
+        ref_f = ref_active.float()
+
+        def _side_summary(output):
+            out_f = _active_routes(output).float()
+            unwritten = torch.isnan(out_f)
+            neg = ~unwritten & ((out_f + ref_f).abs() <= threshold)
+            pos = ~unwritten & ((out_f - ref_f).abs() <= threshold)
+            return (
+                f"written={int((~unwritten).sum())}/{out_f.numel()} "
+                f"+ref={int(pos.sum())} -ref={int(neg.sum())}"
+            )
+
+        print(f"Locality side 0: {_side_summary(c_logical)}")
+        print(f"Locality side 1: {_side_summary(side1_logical)}")
+        print(f"Locality counters after launch: {locality_counters.tolist()}")
+        return _return_diagnostics(
+            False,
+            nan_count=nan_count,
+            inf_count=inf_count,
+            reason="locality side-1 output does not match its own operands",
+        )
+
+    if locality_counters is not None:
+        expected = _expected_locality_claims(
+            cfg,
+            M=M,
+            N=N,
+            early_exit_max_token_ctas=launch_early_exit_max_token_ctas,
+            num_persistent_clusters=ref_io["num_persistent_clusters"],
+            # The routing table has one entry per active token cluster.
+            token_clusters=len(token_layout.tile_idx),
+        )
+        counts = locality_counters.tolist()
+        if any(count != expected for count in counts):
+            reason = f"locality counters: expected each {expected}, got {counts}"
+            print(f"Reference check: FAILED ({reason})")
+            return _return_diagnostics(False, reason=reason)
+
     if out_max == 0.0 and ref_max > 1e-5:
         print(
             "Reference check: FAILED "
@@ -3948,6 +4266,103 @@ def reference_check(
     )
 
 
+def _expected_locality_claims(
+    cfg,
+    *,
+    M: int,
+    N: int,
+    early_exit_max_token_ctas: int,
+    num_persistent_clusters: int | None,
+    token_clusters: int,
+) -> int:
+    """Expected final value of each side's locality counter after one launch."""
+    cluster_m, _, grid_z = compute_launch_grid(
+        cfg,
+        problem_m=M,
+        problem_n=N,
+        early_exit_max_token_ctas=early_exit_max_token_ctas,
+        num_persistent_clusters=num_persistent_clusters,
+    )
+    weight_cluster_span = cfg.tile_m * cluster_m
+    weight_clusters = (M + weight_cluster_span - 1) // weight_cluster_span
+    # Each physical cluster fails exactly one claim on each counter: one
+    # on its home side, then one steal once both sides are exhausted.
+    return weight_clusters * token_clusters + grid_z
+
+
+def _copy_with_layout(tensor: torch.Tensor, alloc_bytes) -> torch.Tensor:
+    """Copy ``tensor``'s whole storage into ``alloc_bytes(nbytes)`` storage and
+    view it with the original offset, sizes and strides."""
+    raw = alloc_bytes(tensor.untyped_storage().nbytes())
+    raw.untyped_storage().copy_(tensor.untyped_storage())
+    return torch.empty(0, dtype=tensor.dtype, device=raw.device).set_(
+        raw.untyped_storage(), tensor.storage_offset(), tensor.size(), tensor.stride()
+    )
+
+
+def _locality_launch_tensors(
+    cfg,
+    *,
+    kernel_a,
+    sf_a,
+    kernel_b,
+    sf_b,
+    c_storage,
+    sf_c,
+    use_pools: bool,
+):
+    """Return per-side operands, zeroed counters, and byte allocators.
+
+    Side 1 copies side 0's values: a profile needs distinct buffers, not
+    distinct results. Activations are per side only when the config splits
+    them. Each counter has its own 128-byte line. The returned per-side
+    allocators place additional benchmark buffers in the same domains.
+    """
+    device = kernel_a.device
+    if use_pools:
+        from flashinfer.locality_domain import get_locality_domain_pools
+
+        pools = get_locality_domain_pools(device)
+
+        def allocator(domain):
+            return lambda nbytes: pools.empty(domain, (nbytes,), torch.uint8)
+
+    else:
+
+        def allocator(domain):
+            del domain
+            return lambda nbytes: torch.empty(nbytes, dtype=torch.uint8, device=device)
+
+    allocators = (allocator(0), allocator(1))
+    split_b = cfg.splits_activation_operands
+    # Zero the counters with an HtoD copy: a fill kernel would launch before
+    # the GEMM and shift profiler kernel indices under --host-input-gen.
+    zero_line = torch.zeros(32, dtype=torch.int32)
+    sides = []
+    counters = []
+    for domain, alloc_bytes in enumerate(allocators):
+        # Without pools, side 0 keeps the buffers it already has.
+        copy_side = use_pools or domain == 1
+
+        def place(tensor, per_side=True, alloc_bytes=alloc_bytes, copy=copy_side):
+            if tensor is None or not (copy and per_side):
+                return tensor
+            return _copy_with_layout(tensor, alloc_bytes)
+
+        sides.append(
+            {
+                "a": place(kernel_a),
+                "sfa": place(sf_a),
+                "b": place(kernel_b, split_b),
+                "sfb": place(sf_b, split_b),
+                "c": place(c_storage),
+                "sf_c": place(sf_c),
+            }
+        )
+        counters.append(alloc_bytes(128).view(torch.int32).copy_(zero_line))
+    return sides, tuple(counters), allocators
+
+
 def _build_launch_io(
     *,
     num_experts,
@@ -3967,6 +4382,8 @@ def _build_launch_io(
     early_exit_max_token_ctas=0,
     input_device: str = "cuda",
     weight_cache=None,
+    num_persistent_clusters=None,
+    locality_pools=False,
     **cfg_overrides,
 ):
     """Build all device tensors + pointers for a single kernel launch.
@@ -3977,6 +4394,13 @@ def _build_launch_io(
     resolved config, and a ``_keepalive`` list that pins the backing torch
     tensors alive for as long as the pointers are dereferenced.
 
+    Locality-split configs also get side-1 operands that duplicate side 0 and
+    freshly zeroed scheduler counters. A launch exhausts the counters: only
+    :func:`run` resets them before each launch.
+    ``locality_pools`` places each side's weights, outputs and counter in its
+    locality-domain memory pool, plus its activations when the config splits
+    them; shared activations keep the default allocation, as in the localized
+    MoE path. It requires a locality-split config.
     """
     cfg_overrides = _resolve_runtime_sm_arch(cfg_overrides)
     launch_early_exit_max_token_ctas = resolve_early_exit_max_token_ctas(
@@ -3994,6 +4418,8 @@ def _build_launch_io(
         )
     if cfg.dense_single_expert and (num_experts != 1 or top_k != 1):
         raise ValueError("dense_single_expert requires num_experts=top_k=1")
+    if locality_pools and not cfg.uses_locality_split:
+        raise ValueError("locality_pools requires a locality-split config")
 
     torch.manual_seed(seed)
     device = input_device
@@ -4476,6 +4902,34 @@ def _build_launch_io(
         while len(weight_cache) > 2:
             weight_cache.pop(next(iter(weight_cache)))
 
+    locality_sides = None
+    locality_counters = None
+    locality_allocators = None
+    if cfg.uses_locality_split:
+        assert c_storage is not None, "locality_split requires the swap-A/B path"
+        locality_sides, locality_counters, locality_allocators = (
+            _locality_launch_tensors(
+                cfg,
+                kernel_a=kernel_a,
+                sf_a=sf_a,
+                kernel_b=kernel_b,
+                sf_b=sf_b,
+                c_storage=c_storage,
+                sf_c=sf_c_torch,
+                use_pools=locality_pools,
+            )
+        )
+        side0 = locality_sides[0]
+        kernel_a, sf_a = side0["a"], side0["sfa"]
+        kernel_b, sf_b = side0["b"], side0["sfb"]
+        c_storage, sf_c_torch = side0["c"], side0["sf_c"]
+        if c_torch is not None:
+            c_torch = torch.as_strided(
+                c_storage,
+                (logical_output_m, logical_output_n),
+                (1, logical_output_m),
+            )
+
     a_dp = make_ptr(
         a_dtype, kernel_a.data_ptr(), cutlass.AddressSpace.gmem, assumed_align=16
     )
@@ -4508,8 +4962,9 @@ def _build_launch_io(
             assumed_align=16,
         )
     else:
+        c_dtype = _plain_output_cutlass_dtype(cfg)
         c0_dp = make_ptr(
-            _plain_output_cutlass_dtype(cfg),
+            c_dtype,
             c_torch.data_ptr(),
             cutlass.AddressSpace.gmem,
             assumed_align=16,
@@ -4520,6 +4975,75 @@ def _build_launch_io(
         cutlass.AddressSpace.gmem,
         assumed_align=16,
     )
+    locality_io = {}
+    if locality_sides is not None:
+        assert locality_counters is not None
+        side1 = locality_sides[1]
+        side1_a_dp = make_ptr(
+            a_dtype, side1["a"].data_ptr(), cutlass.AddressSpace.gmem, assumed_align=16
+        )
+        side1_b_dp = make_ptr(
+            b_dtype, side1["b"].data_ptr(), cutlass.AddressSpace.gmem, assumed_align=16
+        )
+        locality_io = {
+            "side1_a_dp": side1_a_dp,
+            "side1_b_dp": side1_b_dp,
+            "side1_sfa_dp": (
+                make_ptr(
+                    sf_ab_dtype,
+                    side1["sfa"].data_ptr(),
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=32,
+                )
+                if side1["sfa"] is not None
+                else side1_a_dp
+            ),
+            "side1_sfb_dp": (
+                make_ptr(
+                    sf_ab_dtype,
+                    side1["sfb"].data_ptr(),
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=32,
+                )
+                if side1["sfb"] is not None
+                else side1_b_dp
+            ),
+            # Swap-A/B plain outputs view C storage at offset 0, so the storage
+            # base is also the output pointer.
+            "side1_c_dp": make_ptr(
+                c_dtype,
+                side1["c"].data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            "side1_sf_c_dp": make_ptr(
+                _sf_c_cutlass_dtype(cfg),
+                side1["sf_c"].data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            "locality_counter0_dp": make_ptr(
+                cutlass.Int32,
+                locality_counters[0].data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            "locality_counter1_dp": make_ptr(
+                cutlass.Int32,
+                locality_counters[1].data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=4,
+            ),
+            "num_persistent_clusters": (
+                max_active_clusters(
+                    torch.cuda.current_device(), cfg.preferred_cluster_shape
+                )
+                if num_persistent_clusters is None
+                else int(num_persistent_clusters)
+            ),
+            "locality_counters": locality_counters,
+            "_locality_allocators": locality_allocators,
+        }
     tile_idx_dp = make_ptr(
         cutlass.Int32, tile_idx.data_ptr(), cutlass.AddressSpace.gmem, assumed_align=16
     )
@@ -4631,10 +5155,13 @@ def _build_launch_io(
             per_token_sf_b_torch,
             num_non_exiting_ctas,
             total_num_padded_tokens_torch,
+            *(locality_counters or ()),
+            *(tensor for side in (locality_sides or ()) for tensor in side.values()),
         )
         if tensor is not None
     ]
     return {
+        **locality_io,
         "cfg": cfg,
         "launch_early_exit_max_token_ctas": launch_early_exit_max_token_ctas,
         "M": M,
@@ -4774,6 +5301,16 @@ def _compile_arg_tuple(io: dict, stream) -> tuple:
         io["launch_early_exit_max_token_ctas"],
         _c_row_stride(io),
         int(io.get("sf_c_m_offset", 0)),
+        io.get("side1_a_dp"),
+        io.get("side1_b_dp"),
+        io.get("side1_sfa_dp"),
+        io.get("side1_sfb_dp"),
+        io.get("side1_c_dp"),
+        io.get("side1_sf_c_dp"),
+        int(io.get("side1_sf_c_m_offset", 0)),
+        io.get("locality_counter0_dp"),
+        io.get("locality_counter1_dp"),
+        int(io.get("num_persistent_clusters", 0)),
         io["cfg"],
         stream,
         _tma_descriptor_storage(io),
@@ -4807,6 +5344,7 @@ def _launch_arg_tuple(io: dict, stream) -> tuple:
         problem_m=problem_m,
         problem_n=problem_n,
         early_exit_max_token_ctas=int(io["launch_early_exit_max_token_ctas"]),
+        num_persistent_clusters=io.get("num_persistent_clusters"),
     )
     return (
         io["a_dp"],
@@ -4835,6 +5373,16 @@ def _launch_arg_tuple(io: dict, stream) -> tuple:
         io["launch_early_exit_max_token_ctas"],
         _c_row_stride(io),
         int(io.get("sf_c_m_offset", 0)),
+        io.get("side1_a_dp"),
+        io.get("side1_b_dp"),
+        io.get("side1_sfa_dp"),
+        io.get("side1_sfb_dp"),
+        io.get("side1_c_dp"),
+        io.get("side1_sf_c_dp"),
+        int(io.get("side1_sf_c_m_offset", 0)),
+        io.get("locality_counter0_dp"),
+        io.get("locality_counter1_dp"),
+        int(io.get("num_persistent_clusters", 0)),
         stream,
         _tma_descriptor_storage(io),
     )
@@ -4855,15 +5403,28 @@ def _prepare_tma_descriptors(io: dict, stream, *, prepare=None, reencode_tma=Non
     if reencode_tma:
         io["_reencode_tma"] = True
         return
-    key = tuple(
-        io[name]._pointer for name in ("a_dp", "b_dp", "c0_dp", "sfa_dp", "sfb_dp")
-    ) + (io["shape"], _c_row_stride(io), repr(io["cfg"]))
+    key = (
+        tuple(
+            io[name]._pointer for name in ("a_dp", "b_dp", "c0_dp", "sfa_dp", "sfb_dp")
+        )
+        + tuple(
+            getattr(io.get(name), "_pointer", None)
+            for name in (
+                "side1_a_dp",
+                "side1_b_dp",
+                "side1_c_dp",
+                "side1_sfa_dp",
+                "side1_sfb_dp",
+            )
+        )
+        + (io["shape"], _c_row_stride(io), repr(io["cfg"]))
+    )
     if io.get("_tma_descriptor_key") == key:
         io["_reencode_tma"] = False
         return prepare
     # CUtensorMap is 128 bytes and requires 64-byte alignment. Keep its owner
     # in the same IO object as the device allocations it describes.
-    storage = ctypes.create_string_buffer(7 * 128 + 63)
+    storage = ctypes.create_string_buffer(2 * TMA_DESC_SLOTS_PER_SIDE * 128 + 63)
     address = (ctypes.addressof(storage) + 63) & ~63
     descriptor_ptr = make_ptr(
         cutlass.Uint8, address, cutlass.AddressSpace.generic, assumed_align=64
@@ -4900,6 +5461,16 @@ def _compile_for_launch(io: dict, stream, *, reencode_tma=None) -> object:
     :func:`benchmark`, and :func:`reference_check`.
     """
     from cutlass.cutlass_dsl import BaseDSL
+
+    cfg = io["cfg"]
+    if cfg.uses_locality_split and cfg.locality_side_source == int(
+        LocalitySideSource.DOMAIN
+    ):
+        from flashinfer.locality_domain import locality_domain_id_unsupported_reason
+
+        reason = locality_domain_id_unsupported_reason(torch.cuda.current_device())
+        if reason is not None:
+            raise RuntimeError(reason)
 
     _prepare_tma_descriptors(io, stream, reencode_tma=reencode_tma)
     compile_entry = cute.compile
@@ -4963,6 +5534,19 @@ def run(executable: _BatchedGemmExecutable, tensors: dict, stream) -> None:
             f"compiled shape {executable.shape}"
         )
     _prepare_tma_descriptors(tensors, stream, reencode_tma=executable.reencode_tma)
+    counters = tensors.get("locality_counters")
+    if counters:
+        import cuda.bindings.driver as cuda_drv
+
+        # Each launch exhausts both claim counters. A memset, unlike a fill
+        # kernel, leaves profiler kernel indices unchanged.
+        memset_stream = cuda_drv.CUstream(0) if stream is None else stream
+        for counter in counters:
+            (err,) = cuda_drv.cuMemsetD32Async(
+                counter.data_ptr(), 0, counter.numel(), memset_stream
+            )
+            if err != cuda_drv.CUresult.CUDA_SUCCESS:
+                raise RuntimeError(f"locality counter reset failed: {err}")
     executable.compiled_fn(*_launch_arg_tuple(tensors, stream))
 
 
@@ -4985,18 +5569,21 @@ def FLOPS_FORMULA(
     problem_k=None,
     tile_n=None,
     tile_k=None,
+    locality_split=int(LocalitySplit.OFF),
     **_,
 ) -> float:
     """MoE batched-GEMM FLOPs: each of ``top_k`` routed token copies does an
     ``N x K`` matmul (2 FLOPs per MAC). ``N`` (out_hidden) already spans the
     gate+up halves for gated activations, so this counts the full MMA work.
+    Locality-split launches compute both sides, as in :func:`benchmark`.
     """
     n = problem_n if problem_n is not None else tile_n
     k = problem_k if problem_k is not None else tile_k
     if n is None or k is None:
         return float("nan")
     routed_tokens = num_tokens * top_k
-    return 2.0 * routed_tokens * n * k
+    sides = 1 if int(locality_split) == int(LocalitySplit.OFF) else 2
+    return sides * 2.0 * routed_tokens * n * k
 
 
 def benchmark_compiled(
@@ -5015,10 +5602,13 @@ def benchmark_compiled(
 ) -> float:
     """Time an already-compiled batched GEMM against one launch IO.
 
-    The generated workspace set rotates only C and SF-C output buffers. Inputs,
-    weights, scale factors, and routing data remain shared and can stay hot in
-    cache; the underlying helper flushes L2 once before its replay loop, not
-    before every iteration. Compilation is intentionally outside this helper
+    The generated workspace set rotates only C and SF-C output buffers (for
+    both sides on locality-split configs). Locality-split configs also receive
+    one pre-zeroed scheduler counter pair per warmup/timed launch, and a
+    post-timing check verifies every launch claimed the full tile range.
+    Inputs, weights, scale factors, and routing data remain shared and can stay
+    hot in cache; the underlying helper flushes L2 once before its replay loop,
+    not before every iteration. Compilation is intentionally outside this helper
     so sweep tools can compile once and measure many runtime shapes that share
     the same compile signature.
     """
@@ -5037,67 +5627,6 @@ def benchmark_compiled(
 
     # Pin the domain tensors alive for the whole benchmark (pointers alias them).
     _io_keepalive = io["_keepalive"]
-
-    def generate_tensors():
-        nonlocal prepare_descriptors
-        output_factory = torch.empty if host_input_gen else torch.zeros
-        if cfg.has_output_block_scaling or cfg.uses_fp8_output:
-            c_buf = output_factory(
-                (
-                    _quantized_c_numel(cfg, logical_output_m, logical_output_n)
-                    if cfg.has_output_block_scaling
-                    else logical_output_m * logical_output_n
-                ),
-                dtype=torch.uint8,
-                device="cuda",
-            )
-            c_dtype = (
-                cutlass.Float8E4M3FN
-                if cfg.uses_mxfp8_output_quant or cfg.uses_fp8_output
-                else cutlass.Float4E2M1FN
-            )
-            c_ptr = make_ptr(
-                c_dtype,
-                c_buf.data_ptr(),
-                cutlass.AddressSpace.gmem,
-                assumed_align=16,
-            )
-            if host_input_gen:
-                sf_c_buf = torch.empty_like(sf_c_torch)
-                sf_c_buf.copy_(sf_c_torch)
-            else:
-                sf_c_buf = torch.zeros_like(sf_c_torch)
-            sf_c_ptr = make_ptr(
-                _sf_c_cutlass_dtype(cfg),
-                sf_c_buf.data_ptr(),
-                cutlass.AddressSpace.gmem,
-                assumed_align=16,
-            )
-        else:
-            c_buf = output_factory(
-                logical_output_m,
-                logical_output_n,
-                dtype=plain_output_dtype,
-                device="cuda",
-            )
-            c_ptr = make_ptr(
-                _plain_output_cutlass_dtype(cfg),
-                c_buf.data_ptr(),
-                cutlass.AddressSpace.gmem,
-                assumed_align=16,
-            )
-            sf_c_buf = sf_c_torch
-            sf_c_ptr = sf_c_dp
-        workspace_io = dict(io, c0_dp=c_ptr, sf_c_dp=sf_c_ptr)
-        prepare_descriptors = _prepare_tma_descriptors(
-            workspace_io,
-            stream,
-            prepare=prepare_descriptors,
-            reencode_tma=io.get("_reencode_tma"),
-        )
-        args = testing.JitArguments(*_launch_arg_tuple(workspace_io, stream))
-        args.add_to_scope([c_buf, sf_c_buf, workspace_io])
-        return args
 
     if cfg.is_bf16_mma or cfg.has_cast_a:
         ab_elem_bytes = 2
@@ -5125,37 +5654,274 @@ def benchmark_compiled(
             else 0
         )
     )
-    workspace_count = testing.get_workspace_count(
+    output_rotation_count = testing.get_workspace_count(
         one_workspace_bytes,
         warmup_iters,
         bench_iters,
     )
     if num_rotated_buffers is not None:
-        workspace_count = (
-            1 if num_rotated_buffers <= 0 else min(workspace_count, num_rotated_buffers)
+        output_rotation_count = (
+            1
+            if num_rotated_buffers <= 0
+            else min(output_rotation_count, num_rotated_buffers)
         )
 
-    if cuda_profiler_range:
-        torch.cuda.synchronize()
-        torch.cuda.cudart().cudaProfilerStart()
-    try:
-        return float(
-            testing.benchmark(
-                compiled_fn,
-                workspace_generator=generate_tensors,
-                workspace_count=workspace_count,
-                stream=stream,
-                warmup_iterations=warmup_iters,
-                iterations=bench_iters,
-                use_cuda_graphs=use_cuda_graphs,
-                **({} if use_cupti is None else {"use_cupti": use_cupti}),
+    locality_counter_buffers = None
+    launches = warmup_iters + bench_iters
+    if cfg.uses_locality_split:
+        if launches <= 0:
+            raise ValueError(
+                f"locality_split benchmark requires warmup_iters + bench_iters >= 1, "
+                f"got {launches}"
             )
+        workspace_count = launches
+        locality_allocators = io.get("_locality_allocators")
+        if locality_allocators is None:
+            device = sf_c_torch.device
+            locality_allocators = (
+                lambda nbytes, d=device: torch.empty(
+                    nbytes, dtype=torch.uint8, device=d
+                ),
+                lambda nbytes, d=device: torch.empty(
+                    nbytes, dtype=torch.uint8, device=d
+                ),
+            )
+        # Allocate and zero one 128-byte counter line per launch on each side
+        # before cudaProfilerStart, using a single HtoD copy so no fill kernel
+        # runs inside a profiler range.
+        zero_counters = torch.zeros((launches, 32), dtype=torch.int32)
+        locality_counter_buffers = tuple(
+            alloc_bytes(launches * 128)
+            .view(torch.int32)
+            .view(launches, 32)
+            .copy_(zero_counters)
+            for alloc_bytes in locality_allocators
         )
-    finally:
+        locality_output_slots: list[tuple[dict, list] | None] = [
+            None
+        ] * output_rotation_count
+        locality_launch_index = 0
+
+        def _alloc_locality_output(alloc_bytes, shared_sf_c_dp, shared_sf_c_buf):
+            if cfg.has_output_block_scaling or cfg.uses_fp8_output:
+                c_buf = alloc_bytes(
+                    _quantized_c_numel(cfg, logical_output_m, logical_output_n)
+                    if cfg.has_output_block_scaling
+                    else logical_output_m * logical_output_n
+                )
+                c_dtype = (
+                    cutlass.Float8E4M3FN
+                    if cfg.uses_mxfp8_output_quant or cfg.uses_fp8_output
+                    else cutlass.Float4E2M1FN
+                )
+                c_ptr = make_ptr(
+                    c_dtype,
+                    c_buf.data_ptr(),
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                sf_c_buf = (
+                    alloc_bytes(sf_c_torch.numel() * sf_c_torch.element_size())
+                    .view(sf_c_torch.dtype)
+                    .view(sf_c_torch.shape)
+                )
+                sf_c_ptr = make_ptr(
+                    _sf_c_cutlass_dtype(cfg),
+                    sf_c_buf.data_ptr(),
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                return c_buf, sf_c_buf, c_ptr, sf_c_ptr
+            c_buf = (
+                alloc_bytes(
+                    logical_output_m * logical_output_n * (cfg.dtype_c_bits // 8)
+                )
+                .view(plain_output_dtype)
+                .view(logical_output_m, logical_output_n)
+            )
+            c_ptr = make_ptr(
+                _plain_output_cutlass_dtype(cfg),
+                c_buf.data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            return c_buf, shared_sf_c_buf, c_ptr, shared_sf_c_dp
+
+        def generate_tensors():
+            nonlocal locality_launch_index, prepare_descriptors
+            launch_idx = locality_launch_index
+            if launch_idx >= launches:
+                raise RuntimeError(
+                    f"benchmark requested workspace {launch_idx}, exceeding "
+                    f"allocated locality counter slots ({launches})"
+                )
+            locality_launch_index += 1
+            slot_idx = launch_idx % output_rotation_count
+            slot = locality_output_slots[slot_idx]
+            if slot is None:
+                c0_buf, sf_c0_buf, c0_ptr, sf_c0_ptr = _alloc_locality_output(
+                    locality_allocators[0], sf_c_dp, sf_c_torch
+                )
+                c1_buf, sf_c1_buf, c1_ptr, sf_c1_ptr = _alloc_locality_output(
+                    locality_allocators[1], io["side1_sf_c_dp"], None
+                )
+                slot_io = dict(
+                    io,
+                    c0_dp=c0_ptr,
+                    sf_c_dp=sf_c0_ptr,
+                    side1_c_dp=c1_ptr,
+                    side1_sf_c_dp=sf_c1_ptr,
+                )
+                prepare_descriptors = _prepare_tma_descriptors(
+                    slot_io,
+                    stream,
+                    prepare=prepare_descriptors,
+                    reencode_tma=io.get("_reencode_tma"),
+                )
+                slot_keepalive = [
+                    buf
+                    for buf in (c0_buf, sf_c0_buf, c1_buf, sf_c1_buf)
+                    if buf is not None
+                ]
+                slot = (slot_io, slot_keepalive)
+                locality_output_slots[slot_idx] = slot
+            slot_io, slot_keepalive = slot
+            counter0_ptr = make_ptr(
+                cutlass.Int32,
+                locality_counter_buffers[0][launch_idx].data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=4,
+            )
+            counter1_ptr = make_ptr(
+                cutlass.Int32,
+                locality_counter_buffers[1][launch_idx].data_ptr(),
+                cutlass.AddressSpace.gmem,
+                assumed_align=4,
+            )
+            workspace_io = dict(
+                slot_io,
+                locality_counter0_dp=counter0_ptr,
+                locality_counter1_dp=counter1_ptr,
+            )
+            args = testing.JitArguments(*_launch_arg_tuple(workspace_io, stream))
+            args.add_to_scope([*slot_keepalive, workspace_io])
+            return args
+
+    else:
+        workspace_count = output_rotation_count
+
+        def generate_tensors():
+            nonlocal prepare_descriptors
+            output_factory = torch.empty if host_input_gen else torch.zeros
+            if cfg.has_output_block_scaling or cfg.uses_fp8_output:
+                c_buf = output_factory(
+                    (
+                        _quantized_c_numel(cfg, logical_output_m, logical_output_n)
+                        if cfg.has_output_block_scaling
+                        else logical_output_m * logical_output_n
+                    ),
+                    dtype=torch.uint8,
+                    device="cuda",
+                )
+                c_dtype = (
+                    cutlass.Float8E4M3FN
+                    if cfg.uses_mxfp8_output_quant or cfg.uses_fp8_output
+                    else cutlass.Float4E2M1FN
+                )
+                c_ptr = make_ptr(
+                    c_dtype,
+                    c_buf.data_ptr(),
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                if host_input_gen:
+                    sf_c_buf = torch.empty_like(sf_c_torch)
+                    sf_c_buf.copy_(sf_c_torch)
+                else:
+                    sf_c_buf = torch.zeros_like(sf_c_torch)
+                sf_c_ptr = make_ptr(
+                    _sf_c_cutlass_dtype(cfg),
+                    sf_c_buf.data_ptr(),
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+            else:
+                c_buf = output_factory(
+                    logical_output_m,
+                    logical_output_n,
+                    dtype=plain_output_dtype,
+                    device="cuda",
+                )
+                c_ptr = make_ptr(
+                    _plain_output_cutlass_dtype(cfg),
+                    c_buf.data_ptr(),
+                    cutlass.AddressSpace.gmem,
+                    assumed_align=16,
+                )
+                sf_c_buf = sf_c_torch
+                sf_c_ptr = sf_c_dp
+            workspace_io = dict(io, c0_dp=c_ptr, sf_c_dp=sf_c_ptr)
+            prepare_descriptors = _prepare_tma_descriptors(
+                workspace_io,
+                stream,
+                prepare=prepare_descriptors,
+                reencode_tma=io.get("_reencode_tma"),
+            )
+            args = testing.JitArguments(*_launch_arg_tuple(workspace_io, stream))
+            args.add_to_scope([c_buf, sf_c_buf, workspace_io])
+            return args
+
+    try:
         if cuda_profiler_range:
             torch.cuda.synchronize()
-            torch.cuda.cudart().cudaProfilerStop()
-        # Keep aliases live through the final synchronization in the timer.
+            torch.cuda.cudart().cudaProfilerStart()
+        try:
+            exec_time = float(
+                testing.benchmark(
+                    compiled_fn,
+                    workspace_generator=generate_tensors,
+                    workspace_count=workspace_count,
+                    stream=stream,
+                    warmup_iterations=warmup_iters,
+                    iterations=bench_iters,
+                    use_cuda_graphs=use_cuda_graphs,
+                    **({} if use_cupti is None else {"use_cupti": use_cupti}),
+                )
+            )
+        finally:
+            if cuda_profiler_range:
+                torch.cuda.synchronize()
+                torch.cuda.cudart().cudaProfilerStop()
+
+        if locality_counter_buffers is not None:
+            torch.cuda.synchronize()
+            expected = _expected_locality_claims(
+                cfg,
+                M=io["M"],
+                N=io["N"],
+                early_exit_max_token_ctas=io["launch_early_exit_max_token_ctas"],
+                num_persistent_clusters=io["num_persistent_clusters"],
+                token_clusters=len(io["token_layout"].tile_idx),
+            )
+            for side, counter_buf in enumerate(locality_counter_buffers):
+                counts = counter_buf[:, 0].tolist()
+                bad = [
+                    (launch_idx, count)
+                    for launch_idx, count in enumerate(counts)
+                    if count != expected
+                ]
+                if bad:
+                    sample = ", ".join(
+                        f"launch {launch_idx}={count}" for launch_idx, count in bad[:8]
+                    )
+                    raise RuntimeError(
+                        f"locality benchmark side {side} counters: expected "
+                        f"{expected} claims on each of {launches} launches, "
+                        f"got {len(bad)} mismatch(es) ({sample})"
+                    )
+        return exec_time
+    finally:
+        # Keep aliases live through the final synchronization and counter read.
         del _io_keepalive
 
 
@@ -5182,6 +5948,8 @@ def benchmark(
     early_exit_max_token_ctas=0,
     use_cuda_graphs=True,
     input_device: str = "cuda",
+    num_persistent_clusters=None,
+    locality_pools: bool = False,
     **cfg_overrides,
 ):
     """Benchmark with CUDA graphs and report logical GEMM throughput.
@@ -5190,6 +5958,11 @@ def benchmark(
     receive at least one token, and output once, excluding padding, scale
     factors, and auxiliary tensors.
     """
+    locality_io_kwargs = {}
+    if num_persistent_clusters is not None:
+        locality_io_kwargs["num_persistent_clusters"] = num_persistent_clusters
+    if locality_pools:
+        locality_io_kwargs["locality_pools"] = locality_pools
     io = _build_launch_io(
         num_experts=num_experts,
         num_tokens=num_tokens,
@@ -5207,6 +5980,7 @@ def benchmark(
         gemm1_clamp_limit_value=gemm1_clamp_limit_value,
         early_exit_max_token_ctas=early_exit_max_token_ctas,
         input_device=input_device,
+        **locality_io_kwargs,
         **cfg_overrides,
     )
     cfg = io["cfg"]
@@ -5254,7 +6028,9 @@ def benchmark(
 
     print(f"  Average kernel time: {exec_time:.4f} µs ({exec_time / 1000:.4f} ms)")
     routed_tokens = sum(io["token_layout"].tokens_per_expert)
-    flops = 2.0 * routed_tokens * out_hidden * in_hidden
+    sides = 2 if cfg.uses_locality_split else 1
+    act_sides = 2 if cfg.splits_activation_operands else 1
+    flops = sides * 2.0 * routed_tokens * out_hidden * in_hidden
     # Only experts selected by this concrete routing layout read weights.
     active_experts = sum(
         token_count > 0 for token_count in io["token_layout"].tokens_per_expert
@@ -5265,9 +6041,9 @@ def benchmark(
     # Logical A/B reads plus C writes, independent of tile padding and routing
     # reuse. This is an effective rate, not measured device-memory traffic.
     io_bytes = (
-        routed_tokens * in_hidden * activation_bits
-        + active_experts * out_hidden * in_hidden * weight_bits
-        + routed_tokens * output_width * cfg.dtype_c_bits
+        act_sides * routed_tokens * in_hidden * activation_bits
+        + sides * active_experts * out_hidden * in_hidden * weight_bits
+        + sides * routed_tokens * output_width * cfg.dtype_c_bits
     ) / 8
     print(f"  GEMM throughput: {flops / (exec_time * 1e6):.2f} TFLOPS")
     print(
@@ -5315,6 +6091,14 @@ def profile(
         if cuda_profiler_range:
             torch.cuda.cudart().cudaProfilerStop()
     print("  Launched kernel once.")
+    if cfg.uses_locality_split:
+        # Each side's final count is its cluster-tile total plus its failed
+        # claims; larger values mean the profiler replayed without restoring.
+        counts = [int(counter[0].item()) for counter in io["locality_counters"]]
+        print(
+            f"  Locality counters after launch: {counts}, "
+            f"num_persistent_clusters={io['num_persistent_clusters']}"
+        )
     # Clustered persistent kernels are sensitive to compiled-library lifetime.
     del compiled_fn
     gc.collect()
@@ -5642,6 +6426,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--static-persistent-clusters", type=int, default=0)
     parser.add_argument("--use-early-exit", type=int, default=0)
     parser.add_argument("--use-clc-fast-drain", type=int, default=0)
+    parser.add_argument(
+        "--locality-split",
+        choices=("off", "weights_output", "weights_activations_output"),
+        default="off",
+        help=(
+            "Run both locality sides in one persistent launch with the atomic "
+            "home-first/steal scheduler. Shapes are per side. Supported by the "
+            "default correctness check, --benchmark (one counter pair per "
+            "launch), and --profile."
+        ),
+    )
+    parser.add_argument(
+        "--locality-side-source",
+        choices=("domain", "smid_parity", "zero", "one"),
+        default="domain",
+        help=(
+            "Home side of each cluster: %%locality_domain_id (production), "
+            "SM-ID parity, always side 0 (every side-1 tile is stolen), "
+            "or always side 1 (every side-0 tile is stolen)."
+        ),
+    )
+    parser.add_argument(
+        "--locality-pools",
+        action="store_true",
+        help=(
+            "Allocate each side's weights, outputs and counter in its "
+            "locality-domain memory pool. Activations also go to each side's "
+            "pool with --locality-split weights_activations_output; otherwise "
+            "they stay striped. Requires --locality-split."
+        ),
+    )
+    parser.add_argument(
+        "--num-persistent-clusters",
+        type=int,
+        default=None,
+        help="Locality grid size in clusters (default: max active clusters).",
+    )
     parser.add_argument("--use-work-throttle", type=int, default=1)
     parser.add_argument("--use-pdl", type=int, default=0)
     parser.add_argument("--skip-early-exit-pdl", type=int, choices=(0, 1), default=0)
@@ -5718,7 +6539,7 @@ def main(argv: list[str] | None = None) -> int:
 
     Modes:
       --validate-only : schedule validation only, no GPU.
-      (default)       : correctness check on GPU.
+      (default)       : correctness check on GPU; returns 1 when it fails.
       --benchmark     : timed benchmark (preceded by the correctness check
                         unless --skip-ref-check is given).
       --profile       : a single untimed launch, no correctness check.
@@ -5727,6 +6548,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.profile and (args.benchmark or args.validate_only):
         parser.error("--profile cannot be combined with --benchmark or --validate-only")
+    if args.locality_pools and not (args.profile or args.benchmark):
+        parser.error("--locality-pools requires --profile or --benchmark")
+    if args.locality_pools and args.locality_split == "off":
+        parser.error("--locality-pools requires --locality-split")
     overrides = _parse_overrides(args)
     input_device = "cpu" if args.host_input_gen else "cuda"
 
@@ -5759,13 +6584,15 @@ def main(argv: list[str] | None = None) -> int:
             cuda_profiler_range=args.cuda_profiler_range,
             early_exit_max_token_ctas=args.early_exit_max_token_ctas,
             input_device=input_device,
+            num_persistent_clusters=args.num_persistent_clusters,
+            locality_pools=args.locality_pools,
             **overrides,
         )
         return 0
 
     # GPU path: correctness runs by default; --benchmark adds timing.
     if not args.skip_ref_check:
-        reference_check(
+        passed = reference_check(
             num_experts=args.num_experts,
             num_tokens=args.num_tokens,
             top_k=args.top_k,
@@ -5782,8 +6609,11 @@ def main(argv: list[str] | None = None) -> int:
             gemm1_clamp_limit_value=args.gemm1_clamp_limit,
             early_exit_max_token_ctas=args.early_exit_max_token_ctas,
             input_device=input_device,
+            num_persistent_clusters=args.num_persistent_clusters,
             **overrides,
         )
+        if not passed:
+            return 1
 
     if args.benchmark:
         num_rotated_buffers = 0 if args.no_cold_l2 else args.num_rotated_buffers
@@ -5809,6 +6639,8 @@ def main(argv: list[str] | None = None) -> int:
             early_exit_max_token_ctas=args.early_exit_max_token_ctas,
             use_cuda_graphs=not args.no_cuda_graphs,
             input_device=input_device,
+            num_persistent_clusters=args.num_persistent_clusters,
+            locality_pools=args.locality_pools,
             **overrides,
         )
     return 0

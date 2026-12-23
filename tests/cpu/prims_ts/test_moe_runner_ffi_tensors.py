@@ -113,10 +113,14 @@ def test_staged_routing_ffi_signatures_take_optional_weights(name, expected_para
     signature = source[source.index("(", begin) + 1 : source.index(")", begin)]
     params = [param.strip() for param in signature.split(",")]
     names = [param.split()[-1] for param in params]
+    assert names[-2:] == [
+        "locality_counters_side0",
+        "locality_counters_side1",
+    ]
 
     start = names.index(expected_params[0])
     assert tuple(names[start : start + len(expected_params)]) == expected_params
-    assert names[-1] == "routing_replay_out"
+    assert names[-3] == "routing_replay_out"
     for param, param_name in zip(params, names, strict=True):
         if param_name in _STAGED_WEIGHT_PARAMS:
             assert param.startswith("Optional<TensorView> const&"), param
@@ -820,6 +824,46 @@ def test_tp_n_tp_k_materializes_local_compact_execution():
     assert execution.fc2_intermediate_size == 64
     assert execution.local_fc2_width == 128
     assert not execution.rejoin_after_fc1
+
+
+@pytest.mark.cpu_only
+def test_tp_n_tp_k_aligns_compact_sf_partitions():
+    from flashinfer.prims_ts.batched_gemm.batched_gemm_config import SfLayout
+
+    runner = PrimsTsPartitionedBf16MoERunner(
+        None,
+        top_k=2,
+        num_local_experts=8,
+        hidden_size=128,
+        intermediate_size=128,
+        num_experts=8,
+        **_partition_runner_kwargs("tp_n_tp_k"),
+    )
+    fc1_cfg = SimpleNamespace(
+        dtype_c_bits=8,
+        has_output_block_scaling=True,
+        output_sf_block_size_c=16,
+        sf_layout_c=int(SfLayout.R8c4),
+    )
+    fc2_cfg = SimpleNamespace(dtype_c_bits=16, has_output_block_scaling=False)
+    # Three rows give an exact 12-byte span per partition.
+    gemm1_output_scale = torch.empty(4096, dtype=torch.uint8)
+
+    execution = runner._materialize_partition_execution(
+        partition=_partition_call_kwargs()["partition_resources"],
+        fc1_cfg=fc1_cfg,
+        fc2_cfg=fc2_cfg,
+        gemm1_output=torch.empty((3, 128), dtype=torch.uint8),
+        gemm2_output=torch.empty((3, 128), dtype=torch.bfloat16),
+        gemm1_output_scale=gemm1_output_scale,
+        local_fc1_width=64,
+        full_fc1_pitch=128,
+    )
+
+    assert tuple(scale.numel() for scale in execution.fc1_scales) == (12, 12)
+    assert tuple(scale.storage_offset() for scale in execution.fc1_scales) == (0, 16)
+    assert all(scale.data_ptr() % 16 == 0 for scale in execution.fc1_scales)
+    assert execution.fc2_activation_scales == execution.fc1_scales
 
 
 @pytest.mark.cpu_only
@@ -1624,5 +1668,5 @@ def test_nvfp4_finalize_modes_only_affect_rubin_tuning_keys(monkeypatch, sm_arch
         keys.append(runner.get_cache_key_extras(inputs))
     assert len(set(keys)) == (len(keys) if sm_arch == 107 else 1)
     assert dict(keys[0])["prims_ts_moe_config_version"] == (
-        14 if sm_arch == 107 else 11
+        15 if sm_arch == 107 else 12
     )
