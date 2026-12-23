@@ -37,7 +37,7 @@ def test_jit_spec_object_paths_match_ninja(monkeypatch, tmp_path, source_names):
         extra_include_dirs=None,
     )
 
-    escape = cpp_ext._ninja_windows_path if cpp_ext.is_windows else str
+    escape = cpp_ext._ninja_path
     objects = [escape(obj.resolve()) for obj in spec.get_object_paths()]
     for source, obj in zip(spec.sources, objects, strict=True):
         rule = "cuda_compile" if source.suffix == ".cu" else "compile"
