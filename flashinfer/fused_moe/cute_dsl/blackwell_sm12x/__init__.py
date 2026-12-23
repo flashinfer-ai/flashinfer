@@ -4,6 +4,11 @@ from .moe_static_kernel import MoEStaticKernel
 from .moe_micro_kernel import MoEMicroKernel
 from .moe_direct_micro_kernel import MoEDirectMicroKernel
 from .moe_dynamic_kernel import MoEDynamicKernel
+from flashinfer.fused_moe.sm120_det_decode import (
+    SM120DetMoEWorkspace,
+    SM120DetNVFP4MoEDecoder,
+    launch_sm120_det_nvfp4_moe_decode,
+)
 from .moe_dispatch import (
     Sm120StaticMoEWorkspace,
     Sm120DynamicMoEWorkspace,
@@ -35,6 +40,9 @@ __all__ = [
     "MoEMicroKernel",
     "MoEDirectMicroKernel",
     "MoEDynamicKernel",
+    "SM120DetMoEWorkspace",
+    "SM120DetNVFP4MoEDecoder",
+    "launch_sm120_det_nvfp4_moe_decode",
     "Sm120StaticMoEWorkspace",
     "Sm120DynamicMoEWorkspace",
     "allocate_sm120_moe_workspace",

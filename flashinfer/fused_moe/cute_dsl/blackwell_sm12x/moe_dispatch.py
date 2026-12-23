@@ -27,6 +27,15 @@ from flashinfer.cute_dsl.utils import (
 from flashinfer.jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from flashinfer.utils import get_compute_capability
 from .moe_activation import SWIGLUOAI_UNINTERLEAVE, is_gated_activation
+from flashinfer.fused_moe.sm120_det_decode import (
+    SM120_DET_DECODE_MAX_TOKENS,
+    SM120_DET_DECODE_MAX_TOPK,
+    det_decode_workspace_sizes,
+    is_sm120_det_decode_supported,
+    is_sm120_det_moe_module_loaded,
+    launch_sm120_det_nvfp4_moe_decode,
+    sm120_direct_micro_cutover_pairs,
+)
 from .moe_direct_micro_kernel import (
     MoEDirectMicroKernel,
     build_direct_micro_kernel,
@@ -101,8 +110,13 @@ _DIRECT_MICRO_CUTOVER_PAIRS = 32
 # intermediate 512).
 _SM120_NVFP4_DIRECT_MICRO_CUTOVER_PAIRS = 65
 _DIRECT_MICRO_MAX_N = 512
-# Test/bench hook: force one backend ("direct_micro", "micro", "static",
-# "dynamic"). Deliberately module-level (a monkeypatch target), not an env var.
+# Generalized deterministic NVFP4 decode kernel (`det_decode`) removes the I <= 512 cap
+# and eliminates bf16x2 global-atomic non-determinism for T=1..8 on SM120 (#5561).
+_SM120_NVFP4_DET_DECODE_MAX_TOKENS = SM120_DET_DECODE_MAX_TOKENS
+_SM120_NVFP4_DET_DECODE_MAX_TOPK = SM120_DET_DECODE_MAX_TOPK
+_sm120_direct_micro_cutover_pairs = sm120_direct_micro_cutover_pairs
+# Test/bench hook: force one backend ("det_decode", "direct_micro", "micro",
+# "static", "dynamic"). Deliberately module-level (a monkeypatch target), not an env var.
 _FORCED_BACKEND: str | None = None
 # Production static band: pairs <= 640 (M <= 80 at topk=8). The kernel's
 # tile-M-row virtual-expert split keeps every scheduled tile inside the
@@ -609,12 +623,28 @@ class Sm120StaticMoEWorkspace:
     dm_barrier_epoch: torch.Tensor | None = None
     dm_intermediate: torch.Tensor | None = None
 
+    # Deterministic SM120 NVFP4 decode planes (allocated for non-EP NVFP4 shapes).
+    det_hq: torch.Tensor | None = None
+    det_hsf: torch.Tensor | None = None
+    det_part_out: torch.Tensor | None = None
+    det_done: torch.Tensor | None = None
+
 
 def _direct_micro_candidate(k: int, n: int, num_topk: int, weight_E: int) -> bool:
     """Whether any m in the tiny-decode band can run the direct micro kernel."""
     return any(
         MoEDirectMicroKernel.is_supported(m, k, n, num_topk, weight_E)
         for m in range(1, _MICRO_MAX_TOKENS + 1)
+    )
+
+
+def _det_decode_candidate(k: int, n: int, num_topk: int) -> bool:
+    """Whether the shape can use the deterministic SM120 NVFP4 decode kernel."""
+    return is_sm120_det_decode_supported(
+        num_tokens=1,
+        hidden_size=k,
+        intermediate_size=n,
+        top_k=num_topk,
     )
 
 
@@ -744,6 +774,26 @@ def allocate_sm120_static_workspace(
         workspace.dm_intermediate = torch.empty(
             dm_inter, dtype=torch.float32, device=device
         )
+
+    # Deterministic SM120 NVFP4 decode reads weights by global expert id and
+    # re-arms det_done to zero at the end of every launch (graph-replay safe).
+    if (
+        quant_mode == "nvfp4"
+        and state_E == weight_E
+        and _det_decode_candidate(k, n, num_topk)
+    ):
+        det_hq_n, det_hsf_n, det_part_n, det_done_n = det_decode_workspace_sizes(
+            hidden_size=k,
+            intermediate_size=n,
+            top_k=num_topk,
+            max_t=_SM120_NVFP4_DET_DECODE_MAX_TOKENS,
+        )
+        workspace.det_hq = torch.empty(det_hq_n, dtype=torch.int32, device=device)
+        workspace.det_hsf = torch.empty(det_hsf_n, dtype=torch.float32, device=device)
+        workspace.det_part_out = torch.empty(
+            det_part_n, dtype=torch.float32, device=device
+        )
+        workspace.det_done = torch.zeros(det_done_n, dtype=torch.int32, device=device)
     return workspace
 
 
@@ -2317,13 +2367,132 @@ def launch_sm120_static_moe(
     # Direct micro takes its band before the MMA micro decision. It reads
     # weights by global expert id, so EP shapes keep the compact path.
     sm120_nvfp4 = _is_sm120_nvfp4(a.device, quant_mode)
+    sm_count = get_num_sm(_canonical_cuda_device(a.device)) if sm120_nvfp4 else 0
     direct_micro_cutover_pairs = (
-        _SM120_NVFP4_DIRECT_MICRO_CUTOVER_PAIRS
+        _sm120_direct_micro_cutover_pairs(sm_count)
         if sm120_nvfp4
         else _DIRECT_MICRO_CUTOVER_PAIRS
     )
+
+    # Deterministic deduplicated-expert NVFP4 decode path for SM120 (T=1..8, I > 512).
+    # Reads weights & 128x4 MMA scales in place using raw global expert IDs, so guard
+    # non-EP / zero-offset (workspace.state_E == num_experts and local_expert_offset == 0)
+    # and restrict default routing to family_n > _DIRECT_MICRO_MAX_N (while allowing
+    # explicit _FORCED_BACKEND="det_decode" on any I % 64 == 0 shape).
+    local_expert_offset = 0
+    det_w1 = det_w2 = det_w1_sf = det_w2_sf = None
+    if direct_source_scales:
+        det_w1 = (
+            weights.static_w13_fp4.permute(2, 0, 1)
+            .reshape(num_experts, 2 * family_n, k // 2)
+            .view(torch.uint8)
+        )
+        det_w2 = weights.static_down_fp4.permute(2, 0, 1).view(torch.uint8)
+        det_w1_sf = weights._w13_sf_storage.view(torch.uint8)
+        det_w2_sf = weights._down_sf_storage.view(torch.uint8)
+    elif (
+        weights.static_family_w1_storage is not None
+        and weights.static_family_w2_storage is not None
+        and weights.static_w13_sf_storage is not None
+        and weights.static_down_sf_storage is not None
+    ):
+        det_w1 = weights.static_family_w1_storage.view(torch.uint8)
+        det_w2 = weights.static_family_w2_storage.view(torch.uint8)
+        det_w1_sf = weights.static_w13_sf_storage.view(torch.uint8)
+        det_w2_sf = weights.static_down_sf_storage.view(torch.uint8)
+    elif (
+        weights.w1_storage is not None
+        and weights.w2_storage is not None
+        and weights._w13_sf_storage is not None
+        and weights._down_sf_storage is not None
+        and weights.w1_storage.is_contiguous()
+        and weights.w2_storage.is_contiguous()
+        and tuple(weights.w1_storage.shape) == (num_experts, 2 * family_n, k // 2)
+        and tuple(weights.w2_storage.shape) == (num_experts, k, family_n // 2)
+    ):
+        det_w1 = weights.w1_storage.view(torch.uint8)
+        det_w2 = weights.w2_storage.view(torch.uint8)
+        det_w1_sf = weights._w13_sf_storage.view(torch.uint8)
+        det_w2_sf = weights._down_sf_storage.view(torch.uint8)
+
+    det_weights_ok = (
+        det_w1 is not None
+        and det_w2 is not None
+        and det_w1_sf is not None
+        and det_w2_sf is not None
+        and det_w1.is_contiguous()
+        and det_w2.is_contiguous()
+        and det_w1_sf.is_contiguous()
+        and det_w2_sf.is_contiguous()
+    )
+    det_decode_eligible = (
+        sm120_nvfp4
+        and is_sm120_det_decode_supported(
+            num_tokens=num_tokens,
+            hidden_size=k,
+            intermediate_size=family_n,
+            top_k=top_k,
+            activation=activation,
+            quant_mode=quant_mode,
+            state_E=workspace.state_E,
+            weight_E=num_experts,
+            local_expert_offset=local_expert_offset,
+        )
+        and workspace.det_hq is not None
+        and workspace.det_hsf is not None
+        and workspace.det_part_out is not None
+        and workspace.det_done is not None
+        and a.dtype == torch.bfloat16
+        and a.is_contiguous()
+        and scatter_output.dtype == torch.bfloat16
+        and scatter_output.is_contiguous()
+        and det_weights_ok
+    )
+    use_sm120_det_decode = det_decode_eligible and family_n > _DIRECT_MICRO_MAX_N
+    if _FORCED_BACKEND is not None:
+        if _FORCED_BACKEND == "det_decode":
+            if not det_decode_eligible:
+                raise ValueError(
+                    "forced det_decode backend cannot run this shape/layout "
+                    f"(m={num_tokens}, k={k}, n={family_n}, top_k={top_k}, "
+                    f"activation={activation!r}, quant_mode={quant_mode!r})"
+                )
+            use_sm120_det_decode = True
+        else:
+            use_sm120_det_decode = False
+
+    if use_sm120_det_decode:
+        if not is_sm120_det_moe_module_loaded():
+            _refuse_during_capture(
+                "the SM120 deterministic NVFP4 MoE decode kernel (compile / load)"
+            )
+        return launch_sm120_det_nvfp4_moe_decode(
+            x=a,
+            topk_ids=flat_ids.view(num_tokens, top_k).contiguous(),
+            topk_w=flat_weights.view(num_tokens, top_k).contiguous(),
+            w13=det_w1,
+            w13_sf=det_w1_sf,
+            g1_alpha=weights.w1_alpha,
+            a1_gs=input_gs,
+            w2=det_w2,
+            w2_sf=det_w2_sf,
+            g2_alpha=weights.w2_alpha,
+            a2_gs=down_input_scale,
+            hq=workspace.det_hq,
+            hsf=workspace.det_hsf,
+            part_out=workspace.det_part_out,
+            done=workspace.det_done,
+            out=scatter_output,
+            pdl=True,
+            g2_rows=64,
+            pipeline_w1=True,
+            gate_first=False,
+            input_scales_are_reciprocal=input_scales_are_reciprocal,
+        )
+
     use_direct_micro = (
-        quant_mode == "nvfp4"
+        not use_sm120_det_decode
+        and quant_mode == "nvfp4"
         and workspace.state_E == num_experts
         and workspace.dm_barrier_count is not None
         and workspace.dm_barrier_count.numel() >= routed_rows + num_tokens * 16
@@ -2649,8 +2818,8 @@ def select_sm120_moe_backend(
         return "w4a16"
     if _FORCED_BACKEND == "dynamic":
         return "dynamic"
-    if _FORCED_BACKEND in ("static", "micro", "direct_micro"):
-        # Both micro variants launch through the static workspace path.
+    if _FORCED_BACKEND in ("static", "micro", "direct_micro", "det_decode"):
+        # Decode micro / det_decode variants launch through the static workspace path.
         return "static"
     routed_rows = num_tokens * num_topk
     if routed_rows <= _get_static_compact_cutover_pairs(
@@ -4332,6 +4501,25 @@ def _validate_static_workspace_for_launch(
                 "dm_barrier_count": ((dm_slots,), torch.int32),
                 "dm_barrier_epoch": ((dm_slots,), torch.int32),
                 "dm_intermediate": ((dm_intermediate,), torch.float32),
+            }
+        )
+    if (
+        quant_mode == "nvfp4"
+        and state_E == weight_E
+        and _det_decode_candidate(k, n, num_topk)
+    ):
+        det_hq_n, det_hsf_n, det_part_n, det_done_n = det_decode_workspace_sizes(
+            hidden_size=k,
+            intermediate_size=n,
+            top_k=num_topk,
+            max_t=_SM120_NVFP4_DET_DECODE_MAX_TOKENS,
+        )
+        tensors.update(
+            {
+                "det_hq": ((det_hq_n,), torch.int32),
+                "det_hsf": ((det_hsf_n,), torch.float32),
+                "det_part_out": ((det_part_n,), torch.float32),
+                "det_done": ((det_done_n,), torch.int32),
             }
         )
     for name, (shape, dtype) in tensors.items():
