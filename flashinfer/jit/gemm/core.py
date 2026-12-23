@@ -16,6 +16,7 @@ limitations under the License.
 
 import os
 from itertools import product
+from pathlib import Path
 
 import jinja2
 import torch
@@ -31,15 +32,8 @@ from ..core import (
     sm107a_nvcc_flags,
     current_compilation_context,
 )
-from ..cubin_loader import (
-    get_artifact,
-    get_meta_hash,
-    ensure_symlink,
-    verify_symlinked_headers,
-)
-from ..cpp_ext import is_windows
+from ..cubin_loader import get_artifact, get_meta_hash, prepare_export_headers
 from ..utils import dtype_cutlass_map, filename_safe_dtype_map, write_if_different
-from ..windows_header_overlay import get_windows_header_overlay
 
 GEMM_EXPORT_HEADERS = [
     "Enums.h",
@@ -745,63 +739,41 @@ def _trtllm_gen_gemm_nvcc_flags(enable_rubin: bool) -> list[str]:
     )
 
 
+def _trtllm_gen_gemm_include_paths(
+    module_name: str, gemm_path: str
+) -> list[str | Path]:
+    """Prepare the shared GEMM package for the regular and low-latency runners."""
+    include_path = f"{gemm_path}/include"
+    checksum_path = f"{gemm_path}/checksums.txt"
+    checksum = get_artifact(checksum_path, CheckSumHash.TRTLLM_GEN_GEMM)
+    assert checksum, f"Failed to get checksums.txt from {checksum_path}"
+    metainfo = get_artifact(
+        f"{include_path}/flashinferMetaInfo.h", get_meta_hash(checksum)
+    )
+    assert metainfo, "flashinferMetaInfo.h not found"
+
+    gen_root = jit_env.FLASHINFER_GEN_SRC_DIR / "trtllm_export" / module_name
+    include_root = prepare_export_headers(
+        f"{include_path}/trtllmGen_gemm_export",
+        GEMM_EXPORT_HEADERS,
+        "flashinfer/trtllm/gemm/trtllmGen_gemm_export",
+        checksum=checksum,
+        module_name=module_name,
+        gen_root=gen_root,
+    )
+    return [
+        include_root,
+        gen_root,
+        jit_env.FLASHINFER_GEN_SRC_DIR,
+        jit_env.FLASHINFER_CUBIN_DIR,
+        jit_env.FLASHINFER_CUBIN_DIR / include_path,
+    ]
+
+
 def gen_trtllm_gen_gemm_module(enable_rubin: bool = False) -> JitSpec:
-    # Fetch "flashinferMetaInfo.h" from the online kernel cache. This file
-    # contains the `tllmGenGemmList` as the list of available kernels online.
-    # It is included when compiling `trtllm_gemm_runner.cu`.
-    # One GEMM package serves both Blackwell and Rubin; only the compile flags
-    # and the module name still differ between the two variants.
     gemm_path = ArtifactPath.TRTLLM_GEN_GEMM
-    gemm_checksum = CheckSumHash.TRTLLM_GEN_GEMM
     module_name = "trtllm_gemm_sm107" if enable_rubin else "trtllm_gemm"
     rubin_flags = ["-DTLLM_RUBIN_FEATURES"] if enable_rubin else []
-    include_path = f"{gemm_path}/include"
-    header_name = "flashinferMetaInfo"
-
-    # Check if checksums.txt exists in the cubin directory
-    checksum_path = f"{gemm_path}/checksums.txt"
-    checksum = get_artifact(checksum_path, gemm_checksum)
-    assert checksum, f"Failed to get checksums.txt from {checksum_path}"
-    meta_hash = get_meta_hash(checksum)
-
-    # use `get_artifact` to get "flashinferMetaInfo.h"
-    metainfo = get_artifact(
-        f"{include_path}/{header_name}.h",
-        meta_hash,
-    )
-    # make sure "flashinferMetaInfo.h" is downloaded or cached
-    assert metainfo, f"{header_name}.h not found"
-
-    # Fetch GEMM export headers via get_artifact() and symlink for C++ includes.
-    gemm_export_path = f"{include_path}/trtllmGen_gemm_export"
-    for header in GEMM_EXPORT_HEADERS:
-        h = get_artifact(
-            f"{gemm_export_path}/{header}", get_meta_hash(checksum, header)
-        )
-        assert h, f"{header} not found"
-    # Per-module export-header root: the Blackwell and Rubin variants must not
-    # share this symlink, or an AOT build (all modules generated, then compiled)
-    # lets the last gen_* call's target win and skews the other module's ABI.
-    gen_root = jit_env.FLASHINFER_GEN_SRC_DIR / "trtllm_export" / module_name
-    canonical_export_path = jit_env.FLASHINFER_CUBIN_DIR / gemm_export_path
-    if is_windows:
-        # On Windows the export headers come from a patched overlay instead of
-        # a symlink (see windows_header_overlay.py); it must come first on the
-        # include path.
-        verify_symlinked_headers(canonical_export_path, GEMM_EXPORT_HEADERS, checksum)
-        windows_header_overlay = get_windows_header_overlay(
-            canonical_export_path,
-            module_name,
-            GEMM_EXPORT_HEADERS,
-            ("flashinfer", "trtllm", "gemm", "trtllmGen_gemm_export"),
-        )
-    else:
-        symlink_path = (
-            gen_root / "flashinfer" / "trtllm" / "gemm" / "trtllmGen_gemm_export"
-        )
-        ensure_symlink(symlink_path, canonical_export_path)
-        verify_symlinked_headers(symlink_path, GEMM_EXPORT_HEADERS, checksum)
-        windows_header_overlay = None
 
     return gen_jit_spec(
         module_name,
@@ -816,13 +788,7 @@ def gen_trtllm_gen_gemm_module(enable_rubin: bool = False) -> JitSpec:
             f'-DTLLM_GEN_GEMM_CUBIN_PATH=\\"{gemm_path}\\"',
         ]
         + _trtllm_gen_gemm_nvcc_flags(enable_rubin),
-        extra_include_paths=[
-            *([windows_header_overlay] if windows_header_overlay is not None else []),
-            gen_root,
-            jit_env.FLASHINFER_GEN_SRC_DIR,
-            jit_env.FLASHINFER_CUBIN_DIR,
-            jit_env.FLASHINFER_CUBIN_DIR / include_path,
-        ],
+        extra_include_paths=_trtllm_gen_gemm_include_paths(module_name, gemm_path),
     )
 
 
@@ -945,61 +911,11 @@ def gen_gemm_sm90_module() -> JitSpec:
 
 
 def gen_trtllm_low_latency_gemm_module(enable_rubin: bool = False) -> JitSpec:
-    # One GEMM package serves both Blackwell and Rubin; only the compile flags
-    # and the module name still differ between the two variants.
     gemm_path = ArtifactPath.TRTLLM_GEN_GEMM
-    gemm_checksum = CheckSumHash.TRTLLM_GEN_GEMM
     module_name = (
         "trtllm_low_latency_gemm_sm107" if enable_rubin else "trtllm_low_latency_gemm"
     )
     rubin_flags = ["-DTLLM_RUBIN_FEATURES"] if enable_rubin else []
-    include_path = f"{gemm_path}/include"
-    header_name = "flashinferMetaInfo"
-
-    # Check if checksums.txt exists in the cubin directory
-    checksum_path = f"{gemm_path}/checksums.txt"
-    checksum = get_artifact(checksum_path, gemm_checksum)
-    assert checksum, f"Failed to get checksums.txt from {checksum_path}"
-    meta_hash = get_meta_hash(checksum)
-
-    # use `get_artifact` to get "flashinferMetaInfo.h"
-    metainfo = get_artifact(
-        f"{include_path}/{header_name}.h",
-        meta_hash,
-    )
-    # make sure "flashinferMetaInfo.h" is downloaded or cached
-    assert metainfo, f"{header_name}.h not found"
-
-    # Fetch GEMM export headers via get_artifact() and symlink for C++ includes.
-    gemm_export_path = f"{include_path}/trtllmGen_gemm_export"
-    for header in GEMM_EXPORT_HEADERS:
-        h = get_artifact(
-            f"{gemm_export_path}/{header}", get_meta_hash(checksum, header)
-        )
-        assert h, f"{header} not found"
-    # Per-module export-header root: the Blackwell and Rubin variants must not
-    # share this symlink, or an AOT build (all modules generated, then compiled)
-    # lets the last gen_* call's target win and skews the other module's ABI.
-    gen_root = jit_env.FLASHINFER_GEN_SRC_DIR / "trtllm_export" / module_name
-    canonical_export_path = jit_env.FLASHINFER_CUBIN_DIR / gemm_export_path
-    if is_windows:
-        # On Windows the export headers come from a patched overlay instead of
-        # a symlink (see windows_header_overlay.py); it must come first on the
-        # include path.
-        verify_symlinked_headers(canonical_export_path, GEMM_EXPORT_HEADERS, checksum)
-        windows_header_overlay = get_windows_header_overlay(
-            canonical_export_path,
-            module_name,
-            GEMM_EXPORT_HEADERS,
-            ("flashinfer", "trtllm", "gemm", "trtllmGen_gemm_export"),
-        )
-    else:
-        symlink_path = (
-            gen_root / "flashinfer" / "trtllm" / "gemm" / "trtllmGen_gemm_export"
-        )
-        ensure_symlink(symlink_path, canonical_export_path)
-        verify_symlinked_headers(symlink_path, GEMM_EXPORT_HEADERS, checksum)
-        windows_header_overlay = None
 
     return gen_jit_spec(
         module_name,
@@ -1014,12 +930,6 @@ def gen_trtllm_low_latency_gemm_module(enable_rubin: bool = False) -> JitSpec:
             f'-DTLLM_GEN_GEMM_CUBIN_PATH=\\"{gemm_path}\\"',
         ]
         + _trtllm_gen_gemm_nvcc_flags(enable_rubin),
-        extra_include_paths=[
-            *([windows_header_overlay] if windows_header_overlay is not None else []),
-            gen_root,
-            jit_env.FLASHINFER_GEN_SRC_DIR,
-            jit_env.FLASHINFER_CUBIN_DIR,
-            jit_env.FLASHINFER_CUBIN_DIR / include_path,
-        ],
+        extra_include_paths=_trtllm_gen_gemm_include_paths(module_name, gemm_path),
         extra_ldflags=["-lcuda"],
     )

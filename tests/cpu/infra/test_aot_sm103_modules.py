@@ -262,10 +262,7 @@ def test_trtllm_gen_gemm_runners_target_the_built_sm10x_arch(
 
     monkeypatch.setenv("FLASHINFER_CUDA_ARCH_LIST", arch_list)
     monkeypatch.setattr(gemm_core, "current_compilation_context", CompilationContext())
-    monkeypatch.setattr(gemm_core, "get_artifact", lambda *args: "artifact")
-    monkeypatch.setattr(gemm_core, "get_meta_hash", lambda *args: "hash")
-    monkeypatch.setattr(gemm_core, "ensure_symlink", lambda *args: None)
-    monkeypatch.setattr(gemm_core, "verify_symlinked_headers", lambda *args: None)
+    monkeypatch.setattr(gemm_core, "_trtllm_gen_gemm_include_paths", lambda *_: [])
 
     flags = getattr(gemm_core, generator)().extra_cuda_cflags
 
