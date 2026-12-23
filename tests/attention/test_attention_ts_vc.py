@@ -314,6 +314,18 @@ _CASES = (
     _VCCase(
         "qk8-long-kv", 1, 393216, 1, seq_len_q=256, qk_dtype=_FP8, k_tile_gain=0.25
     ),
+    pytest.param(
+        _VCCase(
+            "qk8-int8-long-kv",
+            1,
+            262273,
+            1,
+            seq_len_q=256,
+            qk_dtype=_INT8,
+            k_tile_gain=0.25,
+        ),
+        marks=_INT8_QK_GPU,
+    ),
     # INT8 Q/K, the paper's B200 recipe: INT32 scores on the float bias.
     pytest.param(
         _VCCase("qk8-int8-partial-tile", 1, 2000, 2, qk_dtype=_INT8),
@@ -1137,3 +1149,58 @@ def test_vc_non_tcgen05_dispatch_and_validation(monkeypatch, capability):
     finally:
         context_compile.get_compiled_context.cache_clear()
         context_compile.context_compile_spec.cache_clear()
+
+
+@_REQUIRES_CONTEXT_GPU
+def test_vc_long_kv_fp22_and_int64_prepare():
+    """Verify >262k KV accuracy under biased and correlated V and 64-bit prepare extents."""
+    import cutlass
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel import prepare
+
+    assert prepare.fake1d(cutlass.BFloat16).shape[0].width == 64
+
+    seq_kv, seq_q = 270000, 256
+    sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
+    q, k, v = _random_inputs(1, seq_kv, 1, seq_len_q=seq_q)
+    perm = torch.arange(seq_kv, device=k.device, dtype=torch.int32).view(1, 1, -1)
+
+    # Biased V with demean=False catches Hopper FP22 under-accumulation.
+    v_bias = (v.float() + 2.0).to(torch.bfloat16)
+    ops_plain = vc_quantize_fp8(q, k, v_bias, perm=perm, demean=False)
+    w_plain = BatchPrefillTSWrapper()
+    _plan(
+        w_plain,
+        batch_size=1,
+        seq_len=seq_kv,
+        num_heads=1,
+        sm_scale=sm_scale,
+        qk_dtype=_FP8,
+        seq_len_q=seq_q,
+        vc_config=VCAttentionConfig(demean=False),
+    )
+    out_plain = w_plain.run(ops_plain.q, ops_plain.k, ops_plain.v, vc=ops_plain.params)
+    ref_plain = vca.vc_reference(q, ops_plain, sm_scale=sm_scale)
+    assert torch.isfinite(out_plain).all()
+    assert _relative_error(out_plain.float(), ref_plain) < 3e-2
+
+    # Correlated Q/K/V with demean=True catches FP22 drift on non-zero-mean weighted residuals.
+    sign = (torch.arange(seq_kv, device=k.device) % 2 * 2 - 1).view(1, seq_kv, 1, 1)
+    q_corr = (q.float() + 0.5).to(torch.bfloat16)
+    k_corr = (k.float() + 0.5 * sign).to(torch.bfloat16)
+    v_corr = (v.float() * 0.2 + 2.0 * sign).to(torch.bfloat16)
+    ops_corr = vc_quantize_fp8(q_corr, k_corr, v_corr, perm=perm, demean=True)
+    w_corr = BatchPrefillTSWrapper()
+    _plan(
+        w_corr,
+        batch_size=1,
+        seq_len=seq_kv,
+        num_heads=1,
+        sm_scale=sm_scale,
+        qk_dtype=_FP8,
+        seq_len_q=seq_q,
+        vc_config=VCAttentionConfig(demean=True),
+    )
+    out_corr = w_corr.run(ops_corr.q, ops_corr.k, ops_corr.v, vc=ops_corr.params)
+    ref_corr = vca.vc_reference(q_corr, ops_corr, sm_scale=sm_scale)
+    assert torch.isfinite(out_corr).all()
+    assert _relative_error(out_corr.float(), ref_corr) < 3e-2

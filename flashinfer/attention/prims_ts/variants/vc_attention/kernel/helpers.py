@@ -42,7 +42,7 @@ V_STAGE_BYTES = KT * HEAD_DIM
 MU_OPERAND_BYTES = 4096
 EP_ROW_STRIDE_BYTES = 272
 WGMMA_O_ACC_BYTES = 256 * 64 * 4  # 64 KiB periodic FP32 promotion buffer for long KV
-WGMMA_O_FLUSH_PERIOD = 128
+WGMMA_O_FLUSH_PERIOD = 8
 
 _WGMMA_D_OPS = ",".join(f"${i}" for i in range(64))
 
@@ -620,6 +620,27 @@ def mbar_wait(bar_addr: Int32, parity: Int32) -> None:
 
 
 @cute.jit
+def st_smem_f32x4(
+    addr: Int32, v0: Float32, v1: Float32, v2: Float32, v3: Float32
+) -> None:
+    """Store 4 FP32 values to a 16-byte aligned shared-memory address."""
+    cute.arch.inline_ptx(
+        "st.shared.v4.f32 [{$r0}], {{$r1}, {$r2}, {$r3}, {$r4}};",
+        read_only_args=[addr, v0, v1, v2, v3],
+    )
+
+
+@cute.jit
+def ld_smem_f32x4(addr: Int32) -> tuple[Float32, Float32, Float32, Float32]:
+    """Load 4 FP32 values from a 16-byte aligned shared-memory address."""
+    return cute.arch.inline_ptx(
+        "ld.shared.v4.f32 {{$w0}, {$w1}, {$w2}, {$w3}}, [{$r0}];",
+        write_only_types=[Float32, Float32, Float32, Float32],
+        read_only_args=[addr],
+    )
+
+
+@cute.jit
 def mbar_arrive(bar_addr: Int32) -> None:
     """Arrive on shared-memory mbarrier at byte address ``bar_addr``."""
     cute.arch.mbarrier_arrive(cute.make_ptr(Int64, bar_addr, cutlass.AddressSpace.smem))
@@ -800,6 +821,7 @@ __all__ = [
     "dual_bf16x2_group4_max_f32",
     "dual_i32_group4_max",
     "f32x2_to_bf16x2",
+    "ld_smem_f32x4",
     "make_kv_tma_atoms",
     "make_wgmma_desc",
     "max_bf16x2",
@@ -810,6 +832,7 @@ __all__ = [
     "ptx_mma_sync",
     "ptx_stmatrix_x4",
     "ptx_wgmma_rs",
+    "st_smem_f32x4",
     "store_epilogue_rows",
     "transpose_v_tile_smem_128",
     "wgmma_rs_asm",

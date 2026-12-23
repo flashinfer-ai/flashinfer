@@ -1369,7 +1369,7 @@ class VcRepairRowsPass(Shape):
 
 def fake1d(dtype, align=32):
     return cute.runtime.make_fake_compact_tensor(
-        dtype, (cute.sym_int(),), assumed_align=align
+        dtype, (cute.sym_int64(),), assumed_align=align
     )
 
 

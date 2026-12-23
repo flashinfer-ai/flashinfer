@@ -58,6 +58,7 @@ from .helpers import (
     dual_bf16x2_group4_max_f32,
     dual_i32_group4_max,
     f32x2_to_bf16x2,
+    ld_smem_f32x4,
     make_kv_tma_atoms,
     make_wgmma_desc,
     max_bf16x2,
@@ -66,6 +67,7 @@ from .helpers import (
     ptx_ldmatrix,
     ptx_mma_sync,
     ptx_wgmma_rs,
+    st_smem_f32x4,
     store_epilogue_rows,
     transpose_v_tile_smem_128,
     wgmma_rs_pv_asm,
@@ -113,6 +115,7 @@ class VcWgmmaAttention:
                 ("vt", self.k_stages * V_STAGE_BYTES, 16),
                 ("mu", self.mu_stages * MU_OPERAND_BYTES, 16),
                 ("o_acc", WGMMA_O_ACC_BYTES if self.use_o_acc else 0, 16),
+                ("m_acc", 256 * 8 if self.use_o_acc else 0, 8),
                 ("q_bar", 8, 8),
                 ("q_empty", 8, 8),
                 ("k_full", self.k_stages * 8, 8),
@@ -129,7 +132,7 @@ class VcWgmmaAttention:
 
     @property
     def use_o_acc(self) -> bool:
-        return (not self.cfg.demean) and (self.cfg.num_total_tiles > 256)
+        return self.cfg.num_total_tiles > max(32, WGMMA_O_FLUSH_PERIOD + 1)
 
     @property
     def k_stages(self) -> int:
@@ -488,9 +491,7 @@ class VcWgmmaAttention:
     def _load_mu_tile(
         self,
         vc_mu: cute.Tensor,
-        sMu_base: Int32,
-        mu_full: Int32,
-        mu_empty: Int32,
+        smem_base: Int32,
         t: Int32,
         g_mu_base: Int32,
         bb: Int32,
@@ -505,7 +506,9 @@ class VcWgmmaAttention:
             ms = g_mu & Int32(1)
             mu_ep = ((g_mu >> Int32(1)) ^ Int32(1)) & Int32(1)
             if g_mu >= Int32(2):
-                mbar_wait(mu_empty + ms * Int32(8), mu_ep)
+                mbar_wait(
+                    smem_base + Int32(self.smem["mu_empty"]) + ms * Int32(8), mu_ep
+                )
             mu_group = op_idx >> Int32(1)
             mu_op = op_idx & Int32(1)
             mu_base = (
@@ -518,8 +521,8 @@ class VcWgmmaAttention:
                 * Int64(2 * MU_OPERAND_BYTES)
                 + Int64(mu_op * MU_OPERAND_BYTES)
             )
-            dst_mu = sMu_base + ms * Int32(MU_OPERAND_BYTES)
-            mbar_mu = mu_full + ms * Int32(8)
+            dst_mu = smem_base + Int32(self.smem["mu"]) + ms * Int32(MU_OPERAND_BYTES)
+            mbar_mu = smem_base + Int32(self.smem["mu_full"]) + ms * Int32(8)
             cute.arch.mbarrier_arrive_and_expect_tx(
                 cute.make_ptr(Int64, mbar_mu, cutlass.AddressSpace.smem),
                 MU_OPERAND_BYTES,
@@ -557,7 +560,6 @@ class VcWgmmaAttention:
 
         sV_base = smem_base + Int32(self.smem["v"])
         sVt_base = smem_base + Int32(self.smem["vt"])
-        sMu_base = smem_base + Int32(self.smem["mu"])
         q_bar = smem_base + Int32(self.smem["q_bar"])
         q_empty = smem_base + Int32(self.smem["q_empty"])
         k_full = smem_base + Int32(self.smem["k_full"])
@@ -565,8 +567,6 @@ class VcWgmmaAttention:
         v_full = smem_base + Int32(self.smem["v_full"])
         vt_full = smem_base + Int32(self.smem["vt_full"])
         vt_empty = smem_base + Int32(self.smem["vt_empty"])
-        mu_full = smem_base + Int32(self.smem["mu_full"])
-        mu_empty = smem_base + Int32(self.smem["mu_empty"])
 
         if tile_iter > Int32(0):
             mbar_wait(q_empty, (tile_iter - Int32(1)) & Int32(1))
@@ -799,9 +799,7 @@ class VcWgmmaAttention:
                     if cutlass.const_expr(self.cfg.demean):
                         self._load_mu_tile(
                             vc_mu,
-                            sMu_base,
-                            mu_full,
-                            mu_empty,
+                            smem_base,
                             t,
                             g_mu_base,
                             bb,
@@ -868,9 +866,7 @@ class VcWgmmaAttention:
                     if cutlass.const_expr(self.cfg.demean):
                         self._load_mu_tile(
                             vc_mu,
-                            sMu_base,
-                            mu_full,
-                            mu_empty,
+                            smem_base,
                             t,
                             g_mu_base,
                             bb,
@@ -896,23 +892,12 @@ class VcWgmmaAttention:
         desc_q0: Int64,
         desc_q1: Int64,
         desc_ones: Int64,
-        sK_base: Int32,
-        sVt_base: Int32,
-        sMu_base: Int32,
-        sO_acc_base: Int32,
-        k_full: Int32,
-        k_empty: Int32,
-        vt_full: Int32,
-        vt_empty: Int32,
-        mu_full: Int32,
-        mu_empty: Int32,
+        smem_base: Int32,
         tidx_c: Int32,
         lane_in_wg: Int32,
         qlane: Int32,
         m0: Float32,
         m1: Float32,
-        m0_acc: Float32,
-        m1_acc: Float32,
         row_sum0: Float32,
         row_sum1: Float32,
         ms0_lo: Float32,
@@ -929,8 +914,6 @@ class VcWgmmaAttention:
         Float32,
         Float32,
         Float32,
-        Float32,
-        Float32,
     ]:
         tm1 = t - Int32(1)
         tile_scale = row_scale
@@ -939,10 +922,10 @@ class VcWgmmaAttention:
                 k_scale_ptr + Int64(t) * Int64(4), mem_space=1, dtype=Float32
             ).load(alignment=4, is_invariant=True)
 
-        mbar_wait(k_full + ks * Int32(8), k_par)
-        mbar_wait(vt_full + vts * Int32(8), vt_par)
-        sK_cur = sK_base + ks * Int32(self.cfg.k_stage_bytes)
-        sVt_cur = sVt_base + vts * Int32(V_STAGE_BYTES)
+        mbar_wait(smem_base + Int32(self.smem["k_full"]) + ks * Int32(8), k_par)
+        mbar_wait(smem_base + Int32(self.smem["vt_full"]) + vts * Int32(8), vt_par)
+        sK_cur = smem_base + Int32(self.smem["k"]) + ks * Int32(self.cfg.k_stage_bytes)
+        sVt_cur = smem_base + Int32(self.smem["vt"]) + vts * Int32(V_STAGE_BYTES)
 
         # Commit 1: QK(t), Commit 2: PV(t-1) + RowSum(t-1) with precomputed descriptors.
         desc_vt = make_wgmma_desc(sVt_cur, 16, 1024, 1)
@@ -960,14 +943,14 @@ class VcWgmmaAttention:
 
         cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 1;")
         if lane_in_wg == Int32(0):
-            mbar_arrive(k_empty + ks * Int32(8))
+            mbar_arrive(smem_base + Int32(self.smem["k_empty"]) + ks * Int32(8))
 
         y0, y1, new_m0, new_m1 = self._softmax_stage1(
             s_acc, m0, m1, tile_scale, qlane, False, apply_tail
         )
         cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
         if lane_in_wg == Int32(0):
-            mbar_arrive(vt_empty + vts * Int32(8))
+            mbar_arrive(smem_base + Int32(self.smem["vt_empty"]) + vts * Int32(8))
         for vf in cutlass.range_constexpr(4):
             for half in cutlass.range_constexpr(2):
                 nt0 = vf * 4 + half * 2
@@ -984,18 +967,27 @@ class VcWgmmaAttention:
                 g_mu = g_mu_base + ((tm1 >> Int32(3)) - Int32(1))
                 mu_ms = g_mu & Int32(1)
                 mu_par = (g_mu >> Int32(1)) & Int32(1)
-                mbar_wait(mu_full + mu_ms * Int32(8), mu_par)
+                mbar_wait(
+                    smem_base + Int32(self.smem["mu_full"]) + mu_ms * Int32(8), mu_par
+                )
                 ma0 = split_bf16_hi_lo_word(ms0_lo)
                 ma1 = split_bf16_hi_lo_word(ms1_lo)
                 ma2 = split_bf16_hi_lo_word(ms0_hi)
                 ma3 = split_bf16_hi_lo_word(ms1_hi)
                 desc_mu = make_wgmma_desc(
-                    sMu_base + mu_ms * Int32(MU_OPERAND_BYTES), 128, 256, 0
+                    smem_base
+                    + Int32(self.smem["mu"])
+                    + mu_ms * Int32(MU_OPERAND_BYTES),
+                    128,
+                    256,
+                    0,
                 )
                 ptx_wgmma_rs(o_regs, ma0, ma1, ma2, ma3, desc_mu, "bf16", 1)
                 cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
                 if lane_in_wg == Int32(0):
-                    mbar_arrive(mu_empty + mu_ms * Int32(8))
+                    mbar_arrive(
+                        smem_base + Int32(self.smem["mu_empty"]) + mu_ms * Int32(8)
+                    )
                 ms0_lo = Float32(0.0)
                 ms1_lo = Float32(0.0)
                 ms0_hi = Float32(0.0)
@@ -1019,33 +1011,49 @@ class VcWgmmaAttention:
             row_sum0 = row_sum0 + rsum0
             row_sum1 = row_sum1 + rsum1
 
-        if cutlass.const_expr(self.use_o_acc and not apply_tail):
+        if cutlass.const_expr(self.use_o_acc):
             if (tm1 > Int32(0)) & ((tm1 & Int32(WGMMA_O_FLUSH_PERIOD - 1)) == Int32(0)):
+                o_acc_t = (
+                    smem_base
+                    + Int32(self.smem["o_acc"])
+                    + ((tidx_c >> Int32(5)) << Int32(13))
+                    + ((tidx_c & Int32(31)) << Int32(4))
+                )
+                m_acc_ptr = smem_base + Int32(self.smem["m_acc"]) + (tidx_c << Int32(3))
                 if tm1 == Int32(WGMMA_O_FLUSH_PERIOD):
-                    for idx in cutlass.range(64, unroll_full=True):
-                        cutlass.inttoptr(
-                            sO_acc_base + (Int32(idx) * Int32(256) + tidx_c) * Int32(4),
-                            mem_space=3,
-                            dtype=Float32,
-                        ).store(o_regs[idx], alignment=4)
+                    for df in cutlass.range_constexpr(16):
+                        st_smem_f32x4(
+                            o_acc_t + Int32(df * 512),
+                            o_regs[df * 4 + 0],
+                            o_regs[df * 4 + 1],
+                            o_regs[df * 4 + 2],
+                            o_regs[df * 4 + 3],
+                        )
                 else:
+                    m0_acc = cutlass.inttoptr(
+                        m_acc_ptr, mem_space=3, dtype=Float32
+                    ).load(alignment=4)
+                    m1_acc = cutlass.inttoptr(
+                        m_acc_ptr + Int32(4), mem_space=3, dtype=Float32
+                    ).load(alignment=4)
                     fs0 = cute.math.exp2(m0_acc - m0, fastmath=True)
                     fs1 = cute.math.exp2(m1_acc - m1, fastmath=True)
                     for df in cutlass.range_constexpr(16):
-                        for e in cutlass.range_constexpr(4):
-                            idx = df * 4 + e
-                            addr = sO_acc_base + (
-                                Int32(idx) * Int32(256) + tidx_c
-                            ) * Int32(4)
-                            prev = cutlass.inttoptr(
-                                addr, mem_space=3, dtype=Float32
-                            ).load(alignment=4)
-                            fs = fs0 if e < 2 else fs1
-                            cutlass.inttoptr(addr, mem_space=3, dtype=Float32).store(
-                                prev * fs + o_regs[idx], alignment=4
-                            )
-                m0_acc = m0
-                m1_acc = m1
+                        addr = o_acc_t + Int32(df * 512)
+                        p0, p1, p2, p3 = ld_smem_f32x4(addr)
+                        st_smem_f32x4(
+                            addr,
+                            p0 * fs0 + o_regs[df * 4 + 0],
+                            p1 * fs0 + o_regs[df * 4 + 1],
+                            p2 * fs1 + o_regs[df * 4 + 2],
+                            p3 * fs1 + o_regs[df * 4 + 3],
+                        )
+                cutlass.inttoptr(m_acc_ptr, mem_space=3, dtype=Float32).store(
+                    m0, alignment=4
+                )
+                cutlass.inttoptr(
+                    m_acc_ptr + Int32(4), mem_space=3, dtype=Float32
+                ).store(m1, alignment=4)
                 o_regs.fill(0.0)
 
         if cute.arch.vote_any_sync((new_m0 != m0) | (new_m1 != m1)):
@@ -1067,8 +1075,6 @@ class VcWgmmaAttention:
         return (
             new_m0,
             new_m1,
-            m0_acc,
-            m1_acc,
             row_sum0,
             row_sum1,
             ms0_lo,
@@ -1110,7 +1116,6 @@ class VcWgmmaAttention:
         sK_base = smem_base + Int32(self.smem["k"])
         sVt_base = smem_base + Int32(self.smem["vt"])
         sMu_base = smem_base + Int32(self.smem["mu"])
-        sO_acc_base = smem_base + Int32(self.smem["o_acc"])
         q_bar = smem_base + Int32(self.smem["q_bar"])
         q_empty = smem_base + Int32(self.smem["q_empty"])
         k_full = smem_base + Int32(self.smem["k_full"])
@@ -1146,8 +1151,6 @@ class VcWgmmaAttention:
 
         m0 = Float32(-math.inf)
         m1 = Float32(-math.inf)
-        m0_acc = Float32(-math.inf)
-        m1_acc = Float32(-math.inf)
         row_sum0 = Float32(0.0)
         row_sum1 = Float32(0.0)
         ms0_lo = Float32(0.0)
@@ -1205,8 +1208,6 @@ class VcWgmmaAttention:
             (
                 m0,
                 m1,
-                m0_acc,
-                m1_acc,
                 row_sum0,
                 row_sum1,
                 ms0_lo,
@@ -1230,23 +1231,12 @@ class VcWgmmaAttention:
                 desc_q0,
                 desc_q1,
                 desc_ones,
-                sK_base,
-                sVt_base,
-                sMu_base,
-                sO_acc_base,
-                k_full,
-                k_empty,
-                vt_full,
-                vt_empty,
-                mu_full,
-                mu_empty,
+                smem_base,
                 tidx_c,
                 lane_in_wg,
                 qlane,
                 m0,
                 m1,
-                m0_acc,
-                m1_acc,
                 row_sum0,
                 row_sum1,
                 ms0_lo,
@@ -1267,8 +1257,6 @@ class VcWgmmaAttention:
             (
                 m0,
                 m1,
-                m0_acc,
-                m1_acc,
                 row_sum0,
                 row_sum1,
                 ms0_lo,
@@ -1292,23 +1280,12 @@ class VcWgmmaAttention:
                 desc_q0,
                 desc_q1,
                 desc_ones,
-                sK_base,
-                sVt_base,
-                sMu_base,
-                sO_acc_base,
-                k_full,
-                k_empty,
-                vt_full,
-                vt_empty,
-                mu_full,
-                mu_empty,
+                smem_base,
                 tidx_c,
                 lane_in_wg,
                 qlane,
                 m0,
                 m1,
-                m0_acc,
-                m1_acc,
                 row_sum0,
                 row_sum1,
                 ms0_lo,
@@ -1397,17 +1374,27 @@ class VcWgmmaAttention:
                 mbar_arrive(mu_empty + ms_last * Int32(8))
 
         if cutlass.const_expr(self.use_o_acc):
+            o_acc_t = (
+                smem_base
+                + Int32(self.smem["o_acc"])
+                + ((tidx_c >> Int32(5)) << Int32(13))
+                + ((tidx_c & Int32(31)) << Int32(4))
+            )
+            m_acc_ptr = smem_base + Int32(self.smem["m_acc"]) + (tidx_c << Int32(3))
+            m0_acc = cutlass.inttoptr(m_acc_ptr, mem_space=3, dtype=Float32).load(
+                alignment=4
+            )
+            m1_acc = cutlass.inttoptr(
+                m_acc_ptr + Int32(4), mem_space=3, dtype=Float32
+            ).load(alignment=4)
             fs0 = cute.math.exp2(m0_acc - m0, fastmath=True)
             fs1 = cute.math.exp2(m1_acc - m1, fastmath=True)
             for df in cutlass.range_constexpr(16):
-                for e in cutlass.range_constexpr(4):
-                    idx = df * 4 + e
-                    addr = sO_acc_base + (Int32(idx) * Int32(256) + tidx_c) * Int32(4)
-                    prev = cutlass.inttoptr(addr, mem_space=3, dtype=Float32).load(
-                        alignment=4
-                    )
-                    fs = fs0 if e < 2 else fs1
-                    o_regs[idx] = prev * fs + o_regs[idx]
+                p0, p1, p2, p3 = ld_smem_f32x4(o_acc_t + Int32(df * 512))
+                o_regs[df * 4 + 0] = p0 * fs0 + o_regs[df * 4 + 0]
+                o_regs[df * 4 + 1] = p1 * fs0 + o_regs[df * 4 + 1]
+                o_regs[df * 4 + 2] = p2 * fs1 + o_regs[df * 4 + 2]
+                o_regs[df * 4 + 3] = p3 * fs1 + o_regs[df * 4 + 3]
 
         # Synchronize consumers around SMEM epilogue staging, then release q_empty.
         cute.arch.inline_ptx("bar.sync 2, 256;")
