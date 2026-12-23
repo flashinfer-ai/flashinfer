@@ -24,7 +24,9 @@ BACKENDS = ("auto", "cake", "cute")
 
 def _skip_unless_supported(backend):
     if not supports_rmsnorm_sigmoid_gate(torch.bfloat16, HEAD_DIM):
-        pytest.skip("RMSNorm sigmoid gate requires BF16 on SM100, SM103, or SM107")
+        pytest.skip(
+            "RMSNorm sigmoid gate requires BF16 on SM100, SM103, SM107, or SM120"
+        )
     if not supports_rmsnorm_sigmoid_gate(torch.bfloat16, HEAD_DIM, backend=backend):
         pytest.skip(f"backend {backend!r} is not available on this device")
 
@@ -211,7 +213,9 @@ def test_rmsnorm_sigmoid_gate_rejects_cpu_tensors():
 
 def test_rmsnorm_sigmoid_gate_rejects_misaligned_tensors():
     if not supports_rmsnorm_sigmoid_gate(torch.bfloat16, HEAD_DIM):
-        pytest.skip("RMSNorm sigmoid gate requires BF16 on SM100, SM103, or SM107")
+        pytest.skip(
+            "RMSNorm sigmoid gate requires BF16 on SM100, SM103, SM107, or SM120"
+        )
     numel = NUM_HEADS * HEAD_DIM
     x = torch.empty(numel + 1, dtype=torch.bfloat16, device="cuda")[1:].view(
         1, NUM_HEADS, HEAD_DIM
@@ -220,3 +224,32 @@ def test_rmsnorm_sigmoid_gate_rejects_misaligned_tensors():
     assert x.is_contiguous() and x.data_ptr() % 16 != 0
     with pytest.raises(ValueError, match="contract"):
         rmsnorm_sigmoid_gate(x, gate)
+
+
+@pytest.mark.parametrize("tokens", [1, 8])
+@pytest.mark.parametrize("cap", [8, 4, 2])
+def test_rmsnorm_sigmoid_gate_cluster_cap(monkeypatch, tokens, cap):
+    _skip_unless_supported("cute")
+    import importlib
+
+    sg = importlib.import_module("flashinfer.norm.kernels.rmsnorm_sigmoid_gate")
+    monkeypatch.setattr(sg, "max_cluster_n", lambda *_: cap)
+    real = sg._get_compiled
+    seen = []
+
+    def fake(*args):
+        seen.append(args[5])
+        return real(*args)
+
+    monkeypatch.setattr(sg, "_get_compiled", fake)
+    sg._device_limits.cache_clear()
+    x, gate, _ = _inputs(tokens, seed=1234 + tokens)
+    expected = _reference(x, gate, 1e-5)
+    try:
+        rmsnorm_sigmoid_gate(x, gate, 1e-5, backend="cute")
+        torch.cuda.synchronize()
+    finally:
+        sg._device_limits.cache_clear()
+
+    assert seen[-1] == cap
+    torch.testing.assert_close(x, expected, atol=ATOL, rtol=RTOL)

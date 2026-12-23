@@ -26,6 +26,7 @@ from cutlass import Float32, Int32, const_expr
 
 from ...cute_dsl.utils import mbarrier_wait_acquire_cluster
 from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+from ..utils import get_sm_version
 
 H = 8192
 CLUSTER_N = 8
@@ -37,6 +38,11 @@ INV_H = 1.0 / H
 
 assert NSLOT <= 32
 assert CLUSTER_N * THREADS * VEC == H
+
+
+@functools.cache
+def _sm_version(device_index: int) -> int:
+    return get_sm_version(device_index)
 
 
 @cute.jit
@@ -320,7 +326,10 @@ def _get_compiled(
     alpha_mode: int = 0,
     enable_pdl: bool = False,
     has_router: bool = False,
+    sm_version: int = 0,
 ):
+    # sm_version only keys the in-process cache per architecture; the on-disk
+    # cache is already scoped per architecture.
     sym_m = cute.sym_int()
     branch = cute.runtime.make_fake_compact_tensor(
         cutlass.BFloat16,
@@ -423,6 +432,26 @@ def run(
         raise ValueError("router_input must be aligned contiguous FP32 like branch")
     if branch.shape[0] == 0:
         return
+    idx = branch.get_device()
+    if idx != torch._C._cuda_getDevice():
+        with torch.cuda.device(idx):
+            return run(
+                branch=branch,
+                residual=residual,
+                alpha=alpha,
+                beta=beta,
+                next_weight=next_weight,
+                post_eps=post_eps,
+                next_eps=next_eps,
+                next_gain_center=next_gain_center,
+                residual_out=residual_out,
+                ffn_input=ffn_input,
+                post_weight=post_weight,
+                post_gain_center=post_gain_center,
+                alpha_scalar=alpha_scalar,
+                enable_pdl=enable_pdl,
+                router_input=router_input,
+            )
     fn = _get_compiled(
         float(post_eps),
         float(next_eps),
@@ -432,6 +461,7 @@ def run(
         0 if alpha_scalar is None else 1 if alpha_scalar == 1.0 else 2,
         enable_pdl,
         router_input is not None,
+        _sm_version(idx),
     )
     fn(
         branch,
