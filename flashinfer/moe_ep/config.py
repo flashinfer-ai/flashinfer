@@ -166,7 +166,8 @@ class BootstrapConfig:
 
     Set ``world_size`` to the number of ranks in the EP group and ``rank``
     to the rank within that group. Mega kernels use ``process_group``
-    for collectives.
+    for collectives. By default, NVLink backends use it to exchange
+    memory handles during setup.
 
     .. note::
 
