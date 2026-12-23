@@ -23,8 +23,10 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from flashinfer.comm import mnnvl
+from flashinfer.comm.mapping import Mapping
 
 FABRIC = mnnvl._FABRIC_HANDLE
 POSIX = mnnvl._POSIX_FD_HANDLE
@@ -442,3 +444,53 @@ def test_make_prop_failure_across_hosts_raises_on_every_rank(
         assert f"rank {failing_rank}: querying the allocation properties" in message
         assert "IMEX" in message
     assert calls[0] == calls[1]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("first, second", [(2, 4), (4, 2), (2, 2)])
+def test_workspace_reservation_tracks_group_size(monkeypatch, first, second):
+    """Switch groups with live workspaces and room left in the current VA."""
+    memory = mnnvl.MnnvlMemory
+    reserved, freed = {}, {}
+
+    def reserve(size, *args):
+        base = (1 + len(reserved)) * 16 * memory.fabric_page_size
+        reserved[base] = size
+        return base
+
+    monkeypatch.setattr(mnnvl, "checkCudaErrors", lambda x: x)
+    monkeypatch.setattr(
+        mnnvl,
+        "cuda",
+        SimpleNamespace(
+            cuCtxGetDevice=lambda: 0,
+            cuMemAddressReserve=reserve,
+            CUdeviceptr=int,
+            cuMemAddressFree=lambda ptr, size: freed.update({ptr: size}),
+        ),
+    )
+    monkeypatch.setattr(memory, "allocated_map", {})
+    monkeypatch.setattr(memory, "address_refcnt", {})
+    monkeypatch.setattr(memory, "dev_id", None)
+    monkeypatch.setattr(memory, "current_mem_offset", 0)
+    monkeypatch.setattr(memory, "current_rank_stride", 0)
+    monkeypatch.setattr(memory, "current_comm_size", 0, raising=False)
+    monkeypatch.setattr(memory, "current_start_address", 0)
+    monkeypatch.setattr(memory, "allocation_granularity", 4096)
+    monkeypatch.setattr(memory, "_create_and_map_handles", lambda *args: ([], FABRIC))
+    monkeypatch.setattr(memory, "_unmap_and_release_handles", lambda record: None)
+    monkeypatch.setattr(mnnvl, "pack_strided_memory", lambda *args, **kw: args[3])
+
+    def allocate(size):
+        monkeypatch.setattr(memory, "comm", _GroupComm(0, lambda x: [x] * size))
+        return memory(Mapping(world_size=size, tp_size=size), 4096)
+
+    a = allocate(first)
+    b = allocate(second)
+    try:
+        assert len(reserved) == (1 if first == second else 2)
+        assert a.as_torch_strided_tensor(torch.int64) == first
+        assert b.as_torch_strided_tensor(torch.int64) == second
+    finally:
+        del a, b
+    assert freed == reserved
