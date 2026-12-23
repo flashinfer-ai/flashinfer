@@ -1117,9 +1117,15 @@ def gen_all_modules(
             if get_cuda_version() >= Version("12.8"):
                 jit_specs.append(gen_fp8bs_gemm_decodem_sm90_module())
             jit_specs.append(gen_fp4_quantization_sm90_module())
-            # The generic module only: the device-specific prebuilt-D variants are
-            # selected at JIT time and must not follow the build host's GPU.
-            jit_specs.append(gen_cutlass_fused_moe_sm90_module(enable_prebuilt_d=False))
+            # Build both variants regardless of the builder's GPU. With JIT
+            # enabled, H20 selects prebuilt-D and H100 keeps the generic AOT
+            # module unless an H100-specific artifact is also installed.
+            for use_prebuilt_d_descriptor in (False, True):
+                jit_specs.append(
+                    gen_cutlass_fused_moe_sm90_module(
+                        use_prebuilt_d_descriptor=use_prebuilt_d_descriptor
+                    )
+                )
             # MonoMoe kernel: single-kernel block-FP8 top-K MoE, Hopper
             # (SM90a) only (uses wgmma.mma_async + TMA).  Hard-specialized to
             # the fixed E=256/N=512/K=2048 shape (BS8).
