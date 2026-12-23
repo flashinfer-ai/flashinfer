@@ -4,6 +4,7 @@ import torch
 import triton
 
 from .kernels.sm_constraint_gemm import (
+    _needs_wide_b_offsets,
     gemm_kernel,
     gemm_kernel_descriptor_persistent,
     gemm_kernel_persistent,
@@ -75,6 +76,7 @@ def gemm_persistent(a, b, c=None, alpha=1.0, beta=0.0, out_dtype=None, num_sms=N
         ),
     )
 
+    stride_bk, stride_bn = b.stride()
     gemm_kernel_persistent[grid](
         a,
         b,
@@ -84,12 +86,13 @@ def gemm_persistent(a, b, c=None, alpha=1.0, beta=0.0, out_dtype=None, num_sms=N
         K,
         a.stride(0),
         a.stride(1),
-        b.stride(0),
-        b.stride(1),
+        stride_bk,
+        stride_bn,
         c.stride(0),
         c.stride(1),
         alpha=alpha,
         beta=beta,
+        WIDE_B_OFFSETS=_needs_wide_b_offsets(K, N, stride_bk, stride_bn),
         NUM_SMS=num_sms,
     )
     return c
@@ -151,6 +154,7 @@ def gemm(a, b, c=None, alpha=1.0, beta=0.0, out_dtype=None):
         triton.cdiv(M, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
     )
 
+    stride_bk, stride_bn = b.stride()
     gemm_kernel[grid](
         a,
         b,
@@ -160,12 +164,13 @@ def gemm(a, b, c=None, alpha=1.0, beta=0.0, out_dtype=None):
         K,
         a.stride(0),
         a.stride(1),
-        b.stride(0),
-        b.stride(1),
+        stride_bk,
+        stride_bn,
         c.stride(0),
         c.stride(1),
         alpha=alpha,
         beta=beta,
+        WIDE_B_OFFSETS=_needs_wide_b_offsets(K, N, stride_bk, stride_bn),
     )
     return c
 
