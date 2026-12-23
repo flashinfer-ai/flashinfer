@@ -3216,6 +3216,7 @@ def test_public_cake_gdn_cp_sm107a_bf16_cuda_graph_follows_rewritten_boundaries(
 
 def test_public_cake_gdn_prefill_zero_length_sequence_gets_zero_final_state():
     case = _make_case(seq_lens=(64, 0, 37))
+    expected_out, expected_state, _ = _reference(case, None)
     # Leave NaNs in reusable buffers to expose an unwritten middle row.
     case["initial_state"].fill_(float("nan"))
     case["output_state"].fill_(float("nan"))
@@ -3225,7 +3226,6 @@ def test_public_cake_gdn_prefill_zero_length_sequence_gets_zero_final_state():
     out, state = _launch(case)
     assert torch.equal(state[1], torch.zeros_like(state[1]))
 
-    expected_out, expected_state, _ = _reference(case, None)
     torch.testing.assert_close(out.float(), expected_out.float(), atol=1e-2, rtol=1e-2)
     torch.testing.assert_close(
         state.float(), expected_state.float(), atol=1e-2, rtol=1e-2
