@@ -59,7 +59,12 @@ SM103_ONLY_MODULES = {
 
 
 def _registered_generators(
-    monkeypatch, sm_capabilities, overrides=None, add_moe=True, cuda="13.0"
+    monkeypatch,
+    sm_capabilities,
+    overrides=None,
+    add_moe=True,
+    cuda="13.0",
+    f16_dtype=None,
 ):
     """Run gen_all_modules with every module generator stubbed to its own name."""
     from flashinfer import aot
@@ -97,7 +102,7 @@ def _registered_generators(
         )
 
     specs = aot.gen_all_modules(
-        [],
+        f16_dtype or [],
         [],
         [],
         [],
@@ -658,3 +663,78 @@ def test_tinygemm2_sm100_aot_miss_with_cuda_12_8_does_not_compile(
     assert not any(flag.startswith("-gencode=") for flag in spec.extra_cuda_cflags)
     with pytest.raises(RuntimeError, match="cannot build it"):
         spec.build_and_load()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("sm_capabilities", "expected"),
+    [
+        ({"sm90": True, "sm90a_exact": True}, True),
+        # compute_90 without exact sm_90a must not register sm_90a-only Hopper MSA.
+        ({"sm90": True}, False),
+        ({"sm80": True}, False),
+        ({"sm100": True, "sm100a_exact": True, "sm100f": True}, False),
+        ({"sm103": True, "sm103a_exact": True}, False),
+        ({"sm120": True, "sm120f": True}, False),
+    ],
+    ids=["sm90a", "sm90-not-exact", "sm80", "sm100a", "sm103a", "sm120f"],
+)
+def test_cake_hopper_msa_is_prebuilt_only_for_sm90a_exact(
+    monkeypatch, sm_capabilities, expected
+):
+    from flashinfer.jit import cake_hopper_msa
+
+    for add_moe in (True, False) if expected else (True,):
+        calls = []
+        _registered_generators(
+            monkeypatch,
+            sm_capabilities,
+            overrides={
+                "gen_hopper_msa_module": lambda name, _calls=calls: (
+                    _calls.append(name) or SimpleNamespace(name=name)
+                )
+            },
+            add_moe=add_moe,
+        )
+        assert calls == (sorted(cake_hopper_msa.MODULES) if expected else [])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("arch", "expected_kpe0"),
+    [("sm80", False), ("sm90", True), ("sm100", False), ("sm120", False)],
+)
+def test_batch_mla_kpe0_is_prebuilt_only_for_sm90(monkeypatch, arch, expected_kpe0):
+    from flashinfer.jit.attention import get_batch_mla_uri
+
+    dtypes = [torch.float16, torch.bfloat16]
+    calls = []
+    _registered_generators(
+        monkeypatch,
+        {arch: True},
+        overrides={
+            "gen_batch_mla_module": lambda **kw: (
+                calls.append(uri := get_batch_mla_uri(**kw))
+                or SimpleNamespace(name=uri)
+            )
+        },
+        f16_dtype=dtypes,
+    )
+
+    assert len(calls) == len(set(calls))
+    expected = {
+        get_batch_mla_uri(
+            backend=backend,
+            dtype_q=dtype,
+            dtype_kv=dtype,
+            dtype_o=dtype,
+            dtype_idx=torch.int32,
+            head_dim_ckv=512,
+            head_dim_kpe=kpe,
+            use_profiler=False,
+        )
+        for backend in (("fa2", "fa3") if expected_kpe0 else ("fa2",))
+        for dtype in dtypes
+        for kpe in ((64, 0) if expected_kpe0 else (64,))
+    }
+    assert set(calls) == expected
