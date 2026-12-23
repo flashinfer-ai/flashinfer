@@ -168,11 +168,15 @@ class TestOverrideSetting:
         )
         monkeypatch.setattr(core, "get_compute_capability", lambda device: (10, 0))
         device = torch.device("cuda", 0)
-        mxfp8 = SimpleNamespace(device=device, _x_dtype=torch.float8_e4m3fn)
-        fp4 = SimpleNamespace(device=device, _x_dtype=torch.uint8)
+        on_cudnn = lambda: True  # noqa: E731
+        mxfp8 = SimpleNamespace(
+            device=device, _x_dtype=torch.float8_e4m3fn, _runs_cudnn=on_cudnn
+        )
+        fp4 = SimpleNamespace(device=device, _x_dtype=torch.uint8, _runs_cudnn=on_cudnn)
         # The two key sites: the runner's tactic key and its stage runners' key.
         runner = CudnnGroupedGemmMxfp8Runner.__new__(CudnnGroupedGemmMxfp8Runner)
         runner.device, runner._x_dtype = device, torch.float8_e4m3fn
+        runner._device_arch = 100
         runner._cache_key_extras = lambda: ()
         stage = _GroupedGemmStageRunner(runner, 1)
         keys, sites = {}, {}
@@ -192,6 +196,37 @@ class TestOverrideSetting:
         assert sites["0"] == ((), ("stage", 1))
         assert sites["1"] == ((("eng0",),), (("eng0",), "stage", 1))
         assert sites[None] == sites["1"]
+
+    @pytest.mark.parametrize("arch", [80, 89])
+    def test_sm8x_runner_key_needs_no_cudnn(self, monkeypatch, arch):
+        """SM8x runs the block-scale MoE GEMMs without cuDNN, so its tactic keys hold
+        no left-out engines and do not need the cuDNN frontend."""
+        import torch
+
+        from flashinfer.fused_moe.runners import (
+            CudnnGroupedGemmMxfp8Runner,
+            CudnnGroupedGemmNvfp4Runner,
+            _GroupedGemmStageRunner,
+        )
+
+        monkeypatch.delattr(core, "cudnn", raising=False)  # frontend not installed
+        monkeypatch.setattr(
+            core, "get_compute_capability", lambda device: divmod(arch, 10)
+        )
+        monkeypatch.setenv(core._CUDNN_BAD_ENGINES_ENV, "1")
+        for cls, x_dtype in (
+            (CudnnGroupedGemmMxfp8Runner, torch.float8_e4m3fn),
+            (CudnnGroupedGemmNvfp4Runner, torch.uint8),
+        ):
+            runner = cls.__new__(cls)
+            runner.device, runner._x_dtype = torch.device("cuda", 0), x_dtype
+            runner._device_arch = arch
+            runner._cache_key_extras = lambda: ()
+            assert runner.get_cache_key_extras([]) == ()
+            assert _GroupedGemmStageRunner(runner, 2).get_cache_key_extras([]) == (
+                "stage",
+                2,
+            )
 
 
 def test_tactics_number_only_the_executable_plans(monkeypatch):

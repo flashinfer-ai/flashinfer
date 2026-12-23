@@ -12834,6 +12834,8 @@ class _CudnnGroupedGemmBlockScaleRunnerBase(_CudnnGroupedGemmRunnerBase):
         # FLASHINFER_CUDNN_EXCLUDE_BAD_ENGINES that leave out the same engines share it.
         # With nothing left out the indices are the ones before the exclusion
         # existed, and so is the key: tactics saved then are still found.
+        if not self._runs_cudnn():  # SM8x builds no cuDNN plans to index
+            return ()
         from ..grouped_mm.cudnn.core import (
             _block_scale_excluded_engines,
             _token_is_fp4,
