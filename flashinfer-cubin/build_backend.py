@@ -30,7 +30,9 @@ def _download_cubins():
 
     try:
         print(f"Downloading cubins to {cubin_dir}...")
-        download_artifacts()
+        # The wheel is OS-independent; cute-dsl .so kernels are host-arch
+        # specific and are fetched on first use instead.
+        download_artifacts(include_shared_objects=False)
         print(f"Successfully downloaded cubins to {cubin_dir}")
 
         # Count the downloaded files
