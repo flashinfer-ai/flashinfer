@@ -201,17 +201,18 @@ def _big_regime(b: int, R: int, n4: int) -> bool:
     Upstream: ``b * R <= 148`` (the grid fits one wave) selects the "big"
     configuration: 1024-thread CTAs, one per SM, with the large sample caps
     (SCAP 16384, CMP 4096). FlashInfer-local: UNSPLIT rows (R == 1) in the
-    75-148 row band with rows of <= 64K columns take the b > 148 configuration
-    instead ((512, U 8, MINB 2): 512 threads, the smaller caps). Measured
-    same-node, K in {512, 1024, 2048}, N 32K-64K, 75-148 rows: 1.5-2.5x faster
-    on B200, B300 and B100, 1.5-2.6x on DRIVE P2021 (68 SMs), 1.2-2.1x on Rubin;
-    forcing the U=8 unroll on the 1024-thread kernel changes nothing and the
-    host sample constants do not matter, so it is the 512-thread CTA shape with
-    its BLK-derived caps. Outside that band it is not a win: 33-74 unsplit rows
-    (K = 2048 only reaches the slab there) lose at 64K (0.75x at 37 rows) and
-    rows above 64K are mixed to bad (0.5x at 75-148 rows x 256K), so both keep
-    upstream's regime, as do the split slab (R > 1) and b > 148."""
-    return b * R <= 148 and not (R == 1 and b >= 75 and n4 <= 16384)
+    75-148 row band with rows of <= 32K columns take the b > 148 configuration
+    instead ((512, U 8, MINB 2): 512 threads, the smaller caps): there it is
+    faster at K in {512, 1024, 2048} (up to 1.2-1.5x on B300). Above 32K the
+    1024-thread slab wins now that hint-free rows under SCAP take the pair
+    sample (_small_row_sample): 75-148 rows x 64K columns, B300, 0.80-0.88x
+    warm and 0.73-0.76x L2-cold at K 512-2048, and the 512-thread shape there
+    has a slow mode (13 vs 9 us at K=512 on some inputs). Rows far below a
+    64K envelope (8K) still run faster on the 512-thread shape warm (1.2-1.4x),
+    equal L2-cold. 33-74 unsplit rows (K = 2048 only reaches the slab there)
+    lose at 64K (0.75x at 37 rows) and rows above 64K are mixed to bad, so
+    they keep upstream's regime, as do the split slab (R > 1) and b > 148."""
+    return b * R <= 148 and not (R == 1 and b >= 75 and n4 <= 8192)
 
 
 def _small_row_sample(k: int, big: bool, R: int, aim: int, hint_free: bool) -> int:
