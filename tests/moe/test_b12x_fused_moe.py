@@ -337,6 +337,165 @@ def test_w4a16_quant_mode_selects_internal_workspace(monkeypatch):
 
 
 @cute_dsl_available
+def test_capacity_growth_never_frees_a_capture_pinned_workspace(monkeypatch):
+    """A workspace served during CUDA graph capture must survive FIFO eviction.
+
+    Replaying a captured CUDA graph touches the workspace buffers by raw
+    address. A capacity growth retires the cached workspace, and the FIFO
+    holds only _RETIRED_WORKSPACES_MAX of them, so capture-time cache hits
+    are pinned: eviction must never free one.
+    """
+    import weakref
+
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import moe_dispatch
+
+    class FakeWorkspace:
+        def __init__(self, routed_rows):
+            self.routed_rows_capacity = routed_rows
+            self.max_rows = routed_rows
+
+    cache_before = dict(moe_dispatch._WORKSPACE_CACHE)
+    retired_before = list(moe_dispatch._RETIRED_WORKSPACES)
+    pinned_before = list(moe_dispatch._GRAPH_PINNED_WORKSPACES)
+
+    def fake_allocate(**kwargs):
+        return FakeWorkspace(kwargs["routed_rows"])
+
+    monkeypatch.setattr(moe_dispatch, "allocate_sm120_moe_workspace", fake_allocate)
+    # The real refuse guard asks the CUDA runtime whether a capture is
+    # underway, which needs a driver; this test is CPU-only. Stand it down:
+    # with no capture active the guard is a pass-through anyway.
+    monkeypatch.setattr(moe_dispatch, "_refuse_during_capture", lambda _what: None)
+
+    def call(routed_rows):
+        return moe_dispatch._get_cached_workspace(
+            backend="w4a16",
+            state_E=4,
+            weight_E=4,
+            routed_rows=routed_rows,
+            k=256,
+            n=192,
+            num_topk=2,
+            device=torch.device("cpu"),
+            quant_mode="w4a16",
+        )
+
+    try:
+        # Warm up outside capture, then let capture pin the cached workspace.
+        warm = call(16)
+        monkeypatch.setattr(moe_dispatch, "_is_cuda_graph_capturing", lambda: True)
+        assert call(16) is warm
+
+        # Nine growth retirements on one cache key: the FIFO (max 8) evicts
+        # the oldest retired workspace -- the pinned one. It must stay alive.
+        monkeypatch.setattr(moe_dispatch, "_is_cuda_graph_capturing", lambda: False)
+        unpinned = None
+        for i, rows in enumerate((32, 64, 128, 256, 512, 1024, 2048, 4096, 8192)):
+            ws = call(rows)
+            if i == 0:
+                unpinned = ws
+
+        # Judge retention on stored weakrefs: the test's own strong
+        # references must be dropped first, or the pin check is vacuous
+        # and the eviction check can never observe the free.
+        warm_ref = weakref.ref(warm)
+        unpinned_ref = weakref.ref(unpinned)
+        del warm, unpinned
+        assert warm_ref() is not None
+
+        # One more retirement evicts the oldest unpinned workspace as before.
+        call(16384)
+        assert unpinned_ref() is None
+    finally:
+        moe_dispatch._WORKSPACE_CACHE.clear()
+        moe_dispatch._WORKSPACE_CACHE.update(cache_before)
+        moe_dispatch._RETIRED_WORKSPACES[:] = retired_before
+        moe_dispatch._GRAPH_PINNED_WORKSPACES[:] = pinned_before
+
+
+@cute_dsl_available
+def test_capture_pin_compares_real_workspaces_by_identity(monkeypatch):
+    """Re-warming with equal geometry must pin the fresh workspace without tensor equality.
+
+    Workspace dataclasses generate ``__eq__``, which compares tensor fields
+    (for W4A16, e.g. ``intermediate_cache13``). After
+    ``clear_sm120_moe_caches()``, a re-warmed workspace with the same scalar
+    geometry is a distinct object; list membership against an already-pinned
+    workspace would evaluate tensor truth values and raise
+    ``Boolean value of Tensor with more than one element is ambiguous`` during
+    graph capture. Pin membership must compare by identity.
+    """
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import moe_dispatch
+
+    cache_before = dict(moe_dispatch._WORKSPACE_CACHE)
+    retired_before = list(moe_dispatch._RETIRED_WORKSPACES)
+    pinned_before = list(moe_dispatch._GRAPH_PINNED_WORKSPACES)
+
+    # Real workspace allocation on CPU: only get_num_sm needs a GPU.
+    monkeypatch.setattr(moe_dispatch, "get_num_sm", lambda _device: 120)
+    monkeypatch.setattr(moe_dispatch, "_refuse_during_capture", lambda _what: None)
+
+    def allocate(**kwargs):
+        return moe_dispatch._allocate_sm120_w4a16_workspace(
+            state_E=kwargs["state_E"],
+            weight_E=kwargs["weight_E"],
+            routed_rows=kwargs["routed_rows"],
+            k=kwargs["k"],
+            n=kwargs["n"],
+            num_topk=kwargs["num_topk"],
+            device=kwargs["device"],
+            activation=kwargs.get("activation", "silu"),
+        )
+
+    monkeypatch.setattr(moe_dispatch, "allocate_sm120_moe_workspace", allocate)
+
+    def call():
+        return moe_dispatch._get_cached_workspace(
+            backend="w4a16",
+            state_E=4,
+            weight_E=4,
+            routed_rows=64,
+            k=256,
+            n=192,
+            num_topk=2,
+            device=torch.device("cpu"),
+            quant_mode="w4a16",
+        )
+
+    try:
+        first = call()
+        monkeypatch.setattr(moe_dispatch, "_is_cuda_graph_capturing", lambda: True)
+        assert call() is first
+
+        # clear_sm120_moe_caches() drops the cache but retains graph pins; the
+        # next warm allocates a distinct workspace with identical scalar fields
+        # and freshly allocated (distinct) tensor buffers.
+        moe_dispatch._WORKSPACE_CACHE.clear()
+        monkeypatch.setattr(moe_dispatch, "_is_cuda_graph_capturing", lambda: False)
+        second = call()
+        assert second is not first
+        assert type(second) is type(first)
+        assert (second.state_E, second.weight_E, second.max_rows) == (
+            first.state_E,
+            first.weight_E,
+            first.max_rows,
+        )
+        assert second.intermediate_cache13.data_ptr() != (
+            first.intermediate_cache13.data_ptr()
+        )
+
+        monkeypatch.setattr(moe_dispatch, "_is_cuda_graph_capturing", lambda: True)
+        assert call() is second
+        assert sum(p is first for p in moe_dispatch._GRAPH_PINNED_WORKSPACES) == 1
+        assert sum(p is second for p in moe_dispatch._GRAPH_PINNED_WORKSPACES) == 1
+    finally:
+        moe_dispatch._WORKSPACE_CACHE.clear()
+        moe_dispatch._WORKSPACE_CACHE.update(cache_before)
+        moe_dispatch._RETIRED_WORKSPACES[:] = retired_before
+        moe_dispatch._GRAPH_PINNED_WORKSPACES[:] = pinned_before
+
+
+@cute_dsl_available
 def test_sm120_backend_cutovers_are_precision_specific(monkeypatch):
     """W4A16 bypasses NVFP4 static/dynamic cutovers via quant_mode."""
     from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import moe_dispatch
