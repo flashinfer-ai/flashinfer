@@ -2112,7 +2112,11 @@ cudaError_t RadixTopKRaggedTransformMultiCTA(DType* input, IdType* output_indice
                                              cudaStream_t stream = 0) {
   using OrderedType = typename RadixTopKTraits<DType>::OrderedType;
   constexpr uint32_t BLOCK_THREADS = 1024;
-  const uint32_t vec_size = (row_starts != nullptr) ? 1 : std::gcd(16 / sizeof(DType), max_len);
+  // The input may be a contiguous view that starts at any element
+  const uint32_t vec_size =
+      (row_starts != nullptr)
+          ? 1
+          : ReduceVecSizeForPointerAlignment(input, std::gcd(16 / sizeof(DType), max_len));
 
   int device;
   FLASHINFER_CUDA_CALL(cudaGetDevice(&device));
@@ -2215,7 +2219,9 @@ cudaError_t RadixTopKMultiCTA(DType* input, IdType* output_indices, DType* outpu
                               bool deterministic, cudaStream_t stream = 0) {
   using OrderedType = typename RadixTopKTraits<DType>::OrderedType;
   constexpr uint32_t BLOCK_THREADS = 1024;
-  const uint32_t vec_size = std::gcd(16 / sizeof(DType), vocab_size);
+  // The input may be a contiguous view that starts at any element
+  const uint32_t vec_size =
+      ReduceVecSizeForPointerAlignment(input, std::gcd(16 / sizeof(DType), vocab_size));
 
   int device;
   FLASHINFER_CUDA_CALL(cudaGetDevice(&device));
@@ -3291,6 +3297,10 @@ cudaError_t LaunchFilteredTopKUnified(DType* input, IdType* output, DType* aux_o
                      ? 1
                      : ComputeFilteredTopKVecSize<DType>(row_stride, dsa_graph_safe);
   vec_size = page_table_policy.refine_vec_size(input, vec_size);
+  if constexpr (MODE != FilteredTopKMode::PageTable) {
+    // top_k and the ragged transform take contiguous views that may start at any element
+    vec_size = ReduceVecSizeForPointerAlignment(input, vec_size);
+  }
 
   auto launch_kernel = [&](auto kernel, auto... page_table_args) -> cudaError_t {
     FLASHINFER_CUDA_CALL(
