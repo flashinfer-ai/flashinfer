@@ -147,10 +147,14 @@ class WorkflowRecoveryTests(unittest.TestCase):
 
     def test_workflows_split_and_shared_queue(self) -> None:
         wf = SCRIPTS_DIR.parents[1] / ".github/workflows"
-        pr_wf = (wf / "pr-api-compatibility.yml").read_text()
+        pr_wf = (wf / "pr-api-compatibility-trigger.yml").read_text()
         rep_wf = (wf / "pr-api-compatibility-report.yml").read_text()
         cmd_wf = (wf / "ci-bot-commands.yml").read_text()
 
+        self.assertFalse((wf / "pr-api-compatibility.yml").exists())
+        self.assertIn("name: PR API Compatibility\n", pr_wf)
+        self.assertIn('workflows: ["PR API Compatibility"]', rep_wf)
+        self.assertIn("  pull_request:", pr_wf)
         self.assertIn("permissions: {}", pr_wf)
         for bad in (
             "pull_request_target:",
