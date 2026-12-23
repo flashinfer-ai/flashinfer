@@ -646,11 +646,15 @@ def _tma_operand(
     _check_tensor(tensor, name, shape=shape, device=device, dtypes=(dtype,))
     if tensor.dtype != _KERNEL_DTYPE:
         return tensor.to(_KERNEL_DTYPE).contiguous()
-    if tensor.numel() == 0 or tensor.is_contiguous():
-        return tensor
-    if tensor.stride(-1) == 1 and _aligned(tensor, _TMA_STRIDE_BYTES):
-        return tensor
-    return tensor.contiguous()
+    return tensor.contiguous() if _needs_tma_copy(tensor) else tensor
+
+
+def _needs_tma_copy(tensor: torch.Tensor) -> bool:
+    return not (
+        tensor.numel() == 0
+        or tensor.is_contiguous()
+        or (tensor.stride(-1) == 1 and _aligned(tensor, _TMA_STRIDE_BYTES))
+    )
 
 
 def _gate_input(
@@ -1614,6 +1618,18 @@ def cake_chunk_gated_delta_product(
     sm_count = _loader.sm_count(device_index)
     if blackwell:
         assert v6_state is not None
+        launch, offsets = _prefill_launch(
+            arch,
+            cu_seqlens_cpu,
+            T,
+            H,
+            n,
+            sm_count,
+            checkpoint_every_n_tokens,
+            checkpoint_after_block,
+            v6_state.dtype,
+            v6_state.pool,
+        )
         _run_blackwell_v6(
             arch,
             device,
@@ -1633,7 +1649,8 @@ def cake_chunk_gated_delta_product(
             T,
             H,
             n,
-            cu_seqlens_cpu,
+            launch,
+            offsets,
             checkpoints,
             checkpoint_every_n_tokens,
             checkpoint_after_block,
@@ -2693,6 +2710,104 @@ def _item_table(
 _PREFILL_ROWS_HYBRID = True
 
 
+def _prefill_launch(
+    arch, cu_cpu, T, H, n, sm_count, checkpoint_interval, checkpoint_after, dtype, pool
+):
+    """Only checkpoint kernels need host offsets after launch planning."""
+    if not T or cu_cpu.numel() == 1:
+        return None, None
+    if checkpoint_interval:
+        from . import cake_checkpoints
+
+        offsets = tuple(cu_cpu.tolist())
+        launch = cake_checkpoints.plan(
+            arch, offsets, T, H, n, sm_count, checkpoint_interval, checkpoint_after
+        )
+        return launch, offsets
+    launch = _loader.prefill_v6_launch(
+        cu_cpu,
+        num_heads=H,
+        num_householder=n,
+        sm_count=sm_count,
+        arch=arch,
+        total_tokens=T,
+        state_dtype=dtype,
+        pool=pool,
+        hybrid=_PREFILL_ROWS_HYBRID,
+    )
+    return launch, None
+
+
+def _plan_cake_gdp_prefill(q, k, v, g, beta, initial, cu, n, cu_cpu, interval):
+    """Bind only the host launch plan. Resolve stream workspaces and gates on replay."""
+    device = q.device
+    index = _device_index(device)
+    arch = _device_arch(device)
+    sm = _loader.sm_count(index)
+    T, H, K = q.shape
+    N = cu_cpu.numel() - 1
+    launch, offsets = _prefill_launch(
+        arch, cu_cpu, T, H, n, sm, interval, bool(interval), "f32", False
+    )
+
+    copy_q, copy_k, copy_v = map(_needs_tma_copy, (q, k, v))
+    pack_g = g.dtype != torch.float32 or not g.is_contiguous()
+    pack_beta = beta.dtype != torch.float32 or not beta.is_contiguous()
+    pack_cu = cu.dtype != torch.int32 or not cu.is_contiguous()
+    pack_state = not initial.is_contiguous()
+    scale = K**-0.5
+
+    def replay(q, k, v, g, beta, initial, cu, output, checkpoints):
+        if output is None:
+            output = torch.empty(
+                (T, H, HEAD_SIZE_V), device=device, dtype=_KERNEL_DTYPE
+            )
+        if N == 0:
+            # Padded storage can have tokens even when there are no sequences.
+            return output, torch.empty_like(initial)
+        out = output.contiguous()
+        if pack_state:
+            initial = initial.contiguous()
+        final = torch.empty_like(initial)
+        state = _V6State("f32", False, initial, final, None, None, None, 0)
+        _run_blackwell_v6(
+            arch,
+            device,
+            index,
+            sm,
+            q.contiguous() if copy_q else q,
+            k.contiguous() if copy_k else k,
+            v.contiguous() if copy_v else v,
+            out,
+            g.float().contiguous() if pack_g else g,
+            beta.float().contiguous() if pack_beta else beta,
+            cu.int().contiguous() if pack_cu else cu,
+            0,
+            state,
+            scale,
+            N,
+            T,
+            H,
+            n,
+            launch,
+            offsets,
+            checkpoints,
+            interval,
+            bool(interval),
+        )
+        if out is not output:
+            output.copy_(out)
+        return output, final
+
+    if interval:
+        return replay
+
+    def replay_without_checkpoints(q, k, v, g, beta, initial, cu, output):
+        return replay(q, k, v, g, beta, initial, cu, output, None)
+
+    return replay_without_checkpoints
+
+
 def _run_blackwell_v6(
     arch,
     device,
@@ -2712,13 +2827,14 @@ def _run_blackwell_v6(
     T,
     H,
     n,
-    cu_cpu,
-    checkpoints=None,
-    checkpoint_interval=0,
-    checkpoint_after=False,
+    launch,
+    offsets,
+    checkpoints,
+    checkpoint_interval,
+    checkpoint_after,
 ) -> None:
-    """One launch of the Blackwell prefill body over the item table of ``prefill_v6_launch`` (``cu_cpu``: the CPU
-    offsets tensor): the split build over per-CTA row lists, or the block build (see the BLACKWELL V6 LAUNCH PLAN,
+    """Execute the planned Blackwell prefill launch:
+    the split build over per-CTA row lists, or the block build (see the BLACKWELL V6 LAUNCH PLAN,
     its PLAN CHOOSER and the NATIVE PLAN CHOOSER in the registry), of the program of the call's state form
     (``state``: the dense FP32 programs, or the pool programs of its dtype with the slot tables, the pools' slot
     strides and the rounding).  A call whose options have a prefill-rows program may take the HYBRID ROWS launch
@@ -2740,32 +2856,6 @@ def _run_blackwell_v6(
         else:
             output_in.zero_()
         return
-    if checkpoints is not None:
-        from . import cake_checkpoints
-
-        checkpoint_cu = tuple(cu_cpu.tolist())
-        launch = cake_checkpoints.plan(
-            arch,
-            checkpoint_cu,
-            T,
-            H,
-            n,
-            sm_count,
-            checkpoint_interval,
-            checkpoint_after,
-        )
-    else:
-        launch = _loader.prefill_v6_launch(
-            cu_cpu,
-            num_heads=H,
-            num_householder=n,
-            sm_count=sm_count,
-            arch=arch,
-            total_tokens=T,
-            state_dtype=state.dtype,
-            pool=state.pool,
-            hybrid=_PREFILL_ROWS_HYBRID,
-        )
     name = launch.name
     if mask & _CU_SEQLENS_INT64:
         # the body reads int32 offsets: one small copy of the N + 1 entries
@@ -2900,7 +2990,9 @@ def _run_blackwell_v6(
         )
     if state.dtype != "f32":
         values.update(rand_seed=state.seed, philox_rounds=state.rounds)
-    if checkpoints is not None:
+    if checkpoint_interval:
+        from . import cake_checkpoints
+
         with torch.cuda.device(device):
             cake_checkpoints.run(
                 arch,
@@ -2912,7 +3004,7 @@ def _run_blackwell_v6(
                 device_index,
                 stream.cuda_stream,
                 sm_count,
-                checkpoint_cu,
+                offsets,
             )
         return
     if launch.num_rows:

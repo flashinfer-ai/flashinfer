@@ -19,7 +19,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from flashinfer import cake_gdp_backend
+from flashinfer import cake_gdp_backend, plan_gdp_prefill
 from flashinfer.gdp_prefill import chunk_gated_delta_product
 from flashinfer.utils import get_compute_capability
 from tests.gdn.test_helpers.cudnn_linear_attention import (
@@ -223,6 +223,8 @@ def test_reject_bad_interval(interval):
     inputs = bw._inputs([64], 4, [1])
     with pytest.raises(ValueError, match="checkpoint_every_n_tokens"):
         bw._call(inputs, "cake", checkpoint_every_n_tokens=interval)
+    with pytest.raises(ValueError, match="checkpoint_every_n_tokens"):
+        plan_gdp_prefill(**inputs, checkpoint_every_n_tokens=interval)
 
 
 def test_checkpoint_buffer_cannot_overwrite_input():
@@ -434,3 +436,127 @@ def test_probe_assigns_only_an_isolated_slow_head():
         elif expected == 1:
             want[12:16] = [0] * 4
         assert copy.tolist() == want
+
+
+@pytest.mark.parametrize("interval", [0, 192])
+@pytest.mark.parametrize("backend", ["auto", "cake"])
+def test_dense_replay_changes_gates_and_buffers(interval, backend):
+    if backend == "auto" and get_compute_capability(bw._device()) == (10, 7):
+        pytest.skip("SM107 requires explicit Cake selection")
+    plan = None
+    for seed in range(2):
+        inputs = bw._inputs([16384], 40, [1], seed=seed)
+        if seed:
+            inputs["g"][:, 0] = 0.9999
+        if plan is None:
+            plan = plan_gdp_prefill(
+                **inputs,
+                output=None,
+                checkpoint_every_n_tokens=interval,
+                backend=backend,
+            )
+            assert plan is not None
+        ref = chunk_gated_delta_product(
+            **inputs,
+            backend=backend,
+            output_final_state=True,
+            checkpoint_every_n_tokens=interval,
+            checkpoint_after_block=bool(interval),
+            checkpoint_dtype=torch.float32 if interval else None,
+        )
+        buffer = torch.empty_like(ref[2]) if interval else None
+        args = (
+            inputs["q"],
+            inputs["k"],
+            inputs["v"],
+            inputs["g"],
+            inputs["beta"],
+            inputs["initial_state"],
+            inputs["cu_seqlens"],
+            torch.empty_like(ref[0]),
+        )
+        if interval:
+            args += (buffer,)
+        out, last = plan(*args)
+        actual = (out, last, buffer) if interval else (out, last)
+        for result, expected in zip(actual, ref, strict=True):
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        if seed == 0:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = plan(*args)
+            static = args
+        for dst, src in zip(static[:7], args[:7], strict=True):
+            dst.copy_(src)
+        graph.replay()
+        actual = (*captured, static[-1]) if interval else captured
+        for result, expected in zip(actual, ref, strict=True):
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+def test_dense_replay_packs_strided_inputs():
+    """Plan conversion once, then rebind fresh data with the same layout."""
+    if get_compute_capability(bw._device()) == (10, 7):
+        pytest.skip("SM107 requires explicit Cake selection")
+    plan = None
+    for seed in (3, 7):
+        inputs = bw._inputs([65, 127], 4, [1, 1], seed=seed)
+        for name in ("q", "k", "v", "initial_state"):
+            x = inputs[name]
+            inputs[name] = x.transpose(-1, -2).contiguous().transpose(-1, -2)
+        inputs["g"] = inputs["g"].bfloat16()
+        inputs["beta"] = inputs["beta"].bfloat16()
+        inputs["cu_seqlens"] = inputs["cu_seqlens"].long()
+        if plan is None:
+            plan = plan_gdp_prefill(**inputs)
+            assert plan is not None
+        ref = chunk_gated_delta_product(**inputs, output_final_state=True)
+        got = plan(
+            inputs["q"],
+            inputs["k"],
+            inputs["v"],
+            inputs["g"],
+            inputs["beta"],
+            inputs["initial_state"],
+            inputs["cu_seqlens"],
+            None,
+        )
+        for result, expected in zip(got, ref, strict=True):
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("interval", [0, 192])
+@pytest.mark.parametrize("padded", [False, True])
+def test_dense_replay_empty_batch(interval, padded):
+    if get_compute_capability(bw._device()) == (10, 7):
+        pytest.skip("SM107 requires explicit Cake selection")
+    if padded:
+        inputs = bw._inputs([5], 2, [1])
+        for name in ("cu_seqlens", "cu_seqlens_cpu"):
+            inputs[name] = inputs[name][:1]
+        inputs["initial_state"] = inputs["initial_state"][:0]
+    else:
+        inputs = bw._inputs([0, 0], 2, [1, 1])
+    output = torch.ones_like(inputs["v"][: inputs["q"].shape[0]])
+    plan = plan_gdp_prefill(**inputs, output=output, checkpoint_every_n_tokens=interval)
+    assert plan is not None
+    args = (
+        inputs["q"],
+        inputs["k"],
+        inputs["v"],
+        inputs["g"],
+        inputs["beta"],
+        inputs["initial_state"],
+        inputs["cu_seqlens"],
+        output,
+    )
+    buffer = inputs["initial_state"].new_ones((1, 2, bw.V, bw.K))
+    with pytest.raises(TypeError):
+        plan(*(args if interval else (*args, buffer)))
+    if interval:
+        args += (buffer,)
+    out, final = plan(*args)
+    assert out is output
+    torch.testing.assert_close(final, inputs["initial_state"], rtol=0, atol=0)
+    assert torch.all(output == 1)
+    assert torch.all(buffer == 1)

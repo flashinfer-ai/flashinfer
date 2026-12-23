@@ -36,8 +36,7 @@ def check_disjoint(checkpoints, *tensors):
             )
 
 
-def prepare_checkpoints(q, v, cu_seqlens, n, interval, after, dtype, buffer):
-    """Use the cuDNN capacity bound so allocation needs no device-side lengths."""
+def validate_checkpoint_interval(interval):
     if (
         not isinstance(interval, int)
         or isinstance(interval, bool)
@@ -47,6 +46,11 @@ def prepare_checkpoints(q, v, cu_seqlens, n, interval, after, dtype, buffer):
         raise ValueError(
             "checkpoint_every_n_tokens must be zero or a positive int32 multiple of 64"
         )
+
+
+def prepare_checkpoints(q, v, cu_seqlens, n, interval, after, dtype, buffer):
+    """Use the cuDNN capacity bound so allocation needs no device-side lengths."""
+    validate_checkpoint_interval(interval)
     if not isinstance(after, bool):
         raise ValueError("checkpoint_after_block must be a bool")
     if interval == 0:
