@@ -2873,6 +2873,21 @@ def test_paged_decode_slots_rows():
     assert slots.output_state_indices.tolist() == [9, 5, 2, 4]
 
 
+def test_paged_decode_slots_empty_and_single_page_sequences():
+    # Empty sequences (including seq 0, regardless of last_page_len) must
+    # produce -1 padding rows without reading OOB or aliasing the previous
+    # sequence's last page; a single-page sequence with last_page_len == 1
+    # has no previous page so read_row is -1.
+    pages = [[], [3, 9], [], [11], [1, 4]]
+    slots = gdn_paged_decode_slots(
+        torch.tensor(sum(pages, []), dtype=torch.int32, device="cuda"),
+        _cu([len(p) for p in pages], "cuda"),
+        torch.tensor([1, 2, 0, 1, 1], dtype=torch.int32, device="cuda"),
+    )
+    assert slots.initial_state_indices.tolist() == [-1, 9, -1, -1, 1]
+    assert slots.output_state_indices.tolist() == [-1, 9, -1, 11, 4]
+
+
 def test_paged_prefill_slots_reused_across_layers():
     """Rows computed once serve every layer: each layer's call with the shared
     slots matches the call that derives them itself, bit for bit."""
