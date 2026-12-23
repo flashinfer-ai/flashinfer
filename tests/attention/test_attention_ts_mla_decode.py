@@ -787,6 +787,20 @@ _MLA_CASES = (
         False,
         id="bf16-page128-2cta-persistent-direct",
     ),
+    # Odd and even K tile counts change which softmax group starts the next request.
+    _param(
+        _case(128, 32, 384, torch.float8_e4m3fn, 32012, seq_len_q=3),
+        {
+            "kernel": "throughput_2cta",
+            "split_kv": 1,
+            "use_persistent_scheduler": True,
+            "use_clc_dynamic_persistent_scheduler": False,
+        },
+        None,
+        False,
+        exercise_all_paths=True,
+        id="fp8-2cta-persistent-verify",
+    ),
 )
 
 
