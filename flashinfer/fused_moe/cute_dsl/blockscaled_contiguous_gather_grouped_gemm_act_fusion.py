@@ -63,6 +63,7 @@ from flashinfer.tllm_enums import (
 from flashinfer.jit.cute_dsl_core import _compile_in_process
 from flashinfer.utils import get_compute_capability
 from flashinfer.cute_dsl.utils import (
+    _checked_address,
     get_cutlass_dtype,
     cutlass_to_torch_dtype,
     get_num_sm,
@@ -227,6 +228,7 @@ ZERO_OUTPUT_MAX_BYTES = 1 << 34
 
 
 def _get_compiled_gather_kernel(
+    cache_key: Tuple,
     # Problem dimensions (runtime parameters - NOT in cache key)
     orig_m: int,
     permuted_m: int,
@@ -307,39 +309,6 @@ def _get_compiled_gather_kernel(
     )
 
     is_rubin = mma_tiler is not None and mma_inst_shape is not None
-
-    cache_key = (
-        "sm107" if is_rubin else "sm100",
-        a_dtype,
-        b_dtype,
-        sf_dtype,
-        c_dtype,
-        quantize_output,
-        sf_vec_size,
-        tile_size,
-        topk,
-        mma_tiler if is_rubin else mma_tiler_mn,
-        mma_inst_shape if is_rubin else None,
-        cluster_shape_mn,
-        vectorized_f32,
-        raster_along_m,
-        # locality-domain half-GEMM is a kernel constexpr: True/False are distinct binaries.
-        (localized_half_gemm if is_rubin else False),
-        # The persistent grid size is a compile-time constant.
-        max_active_clusters,
-        enable_pdl,
-        normalized_activation_type.value,
-        swiglu_alpha,
-        swiglu_beta,
-        swiglu_limit,
-        situ_beta,
-        situ_linear_beta,
-        gated,
-        use_a_per_token_scale,
-        pre_fc2_routing,
-        # Output zeroing by the idle warp (zero_output=); off = unchanged kernel.
-        zero_out_ptr is not None,
-    )
 
     if cache_key not in _gather_kernel_cache:
         if is_rubin:
@@ -993,147 +962,203 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         else None
     )
 
-    # Create raw pointers (TRT-LLM style) - allows same compiled kernel for different sizes
-    a_ptr = make_ptr(
-        a_dtype_cutlass, a.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
-    )
-    b_ptr = make_ptr(
-        b_dtype_cutlass, b.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
-    )
-    a_sf_ptr = make_ptr(
-        sf_dtype_cutlass, a_scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-    )
-    b_sf_ptr = make_ptr(
-        sf_dtype_cutlass, b_scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-    )
-    # c_data_ptr carries this partition's column offset in locality-domain mode (== out.data_ptr()
-    # otherwise).
-    c_ptr = make_ptr(
-        c_dtype_cutlass, c_data_ptr, cute.AddressSpace.gmem, assumed_align=32
-    )
-
-    if generate_sfc:
-        # CuTeDSL supports FP32 -> E8M0 conversion, but the MXFP8 epilogue
-        # deliberately emits the exact UE8M0 codes used by mxfp8_quantize and
-        # scalar-stores them as bytes. This also avoids the unsupported
-        # vector<2xE8M0> conversion/store lowering; GEMM2 reinterprets the same
-        # bytes as Float8E8M0FNU scale factors.
-        c_sf_storage_dtype = (
-            cutlass.Uint8
-            if c_dtype == "float8_e4m3fn" and sf_dtype == "float8_e8m0fnu"
-            else sf_dtype_cutlass
-        )
-        c_sf_ptr = make_ptr(
-            c_sf_storage_dtype,
-            out_scale.data_ptr(),
-            cute.AddressSpace.gmem,
-            assumed_align=16,
-        )
-        norm_const_ptr = (
-            make_ptr(
-                cutlass.Float32,
-                global_scale.data_ptr(),
-                cute.AddressSpace.gmem,
-            )
-            if global_scale is not None
-            else None
-        )
-    else:
-        c_sf_ptr = None
-        norm_const_ptr = None
-
-    alpha_ptr = make_ptr(cutlass.Float32, alpha.data_ptr(), cute.AddressSpace.gmem)
-    if use_a_per_token_scale:
-        a_per_token_scale_ptr = make_ptr(
-            cutlass.Float32,
-            a_per_token_scale.data_ptr(),
-            cute.AddressSpace.gmem,
-        )
-    else:
-        a_per_token_scale_ptr = None
-    clamped_relu2_limit_ptr = (
-        make_ptr(
-            cutlass.Float32, clamped_relu2_limit.data_ptr(), cute.AddressSpace.gmem
-        )
-        if clamped_relu2_limit is not None
-        else None
-    )
-    routing_weights_ptr = (
-        make_ptr(cutlass.Float32, routing_weights.data_ptr(), cute.AddressSpace.gmem)
-        if pre_fc2_routing
-        else None
-    )
-    tile_idx_ptr = make_ptr(
-        cutlass.Int32, tile_idx_to_expert_idx.data_ptr(), cute.AddressSpace.gmem
-    )
-    mn_limit_ptr = make_ptr(
-        cutlass.Int32, tile_idx_to_mn_limit.data_ptr(), cute.AddressSpace.gmem
-    )
-    token_id_ptr = make_ptr(
-        cutlass.Int32, token_id_mapping.data_ptr(), cute.AddressSpace.gmem
-    )
-    num_tiles_ptr = make_ptr(
-        cutlass.Int32, num_non_exiting_tiles.data_ptr(), cute.AddressSpace.gmem
+    # Use the same specialization key for the hot lookup and compilation.
+    cache_key = (
+        "sm107" if is_rubin else "sm100",
+        a_dtype,
+        b_dtype,
+        sf_dtype,
+        c_dtype,
+        quantize_output,
+        sf_vec_size,
+        tile_size,
+        topk,
+        mma_tiler if is_rubin else mma_tiler_mn,
+        mma_inst_shape if is_rubin else None,
+        cluster_shape_mn,
+        vectorized_f32,
+        raster_along_m,
+        # locality-domain half-GEMM is a kernel constexpr: True/False are distinct binaries.
+        (localized_half_gemm if is_rubin else False),
+        # The persistent grid size is a compile-time constant.
+        max_active_clusters,
+        enable_pdl,
+        normalized_activation_type.value,
+        swiglu_alpha,
+        swiglu_beta,
+        swiglu_limit,
+        situ_beta,
+        situ_linear_beta,
+        gated,
+        use_a_per_token_scale,
+        pre_fc2_routing,
+        # Output zeroing by the idle warp (zero_output=); off = unchanged kernel.
+        zero_out_ptr is not None,
     )
 
+    compiled_gemm = _gather_kernel_cache.get(cache_key)
     # Get CUDA stream
     torch_stream = (
         _main_stream if _main_stream is not None else torch.cuda.current_stream()
     )
-    stream = cuda.CUstream(torch_stream.cuda_stream)
-
-    compiled_gemm = _get_compiled_gather_kernel(
-        orig_m=seq_len,
-        permuted_m=permuted_m,
-        n=n,
-        k=k,
-        num_experts=num_experts,
-        a_ptr=a_ptr,
-        b_ptr=b_ptr,
-        a_sf_ptr=a_sf_ptr,
-        b_sf_ptr=b_sf_ptr,
-        c_ptr=c_ptr,
-        c_sf_ptr=c_sf_ptr,
-        alpha_ptr=alpha_ptr,
-        tile_idx_ptr=tile_idx_ptr,
-        mn_limit_ptr=mn_limit_ptr,
-        token_id_ptr=token_id_ptr,
-        num_tiles_ptr=num_tiles_ptr,
-        norm_const_ptr=norm_const_ptr,
-        a_per_token_scale_ptr=a_per_token_scale_ptr,
-        clamped_relu2_limit_ptr=clamped_relu2_limit_ptr,
-        routing_weights_ptr=routing_weights_ptr,
-        max_active_clusters=max_active_clusters,
-        stream=stream,
-        # Dtype parameters (compile-time, in cache key)
-        a_dtype=a_dtype,
-        b_dtype=b_dtype,
-        sf_dtype=sf_dtype,
-        c_dtype=c_dtype,
-        quantize_output=quantize_output,
-        # Tactic parameters (compile-time, cached)
-        sf_vec_size=sf_vec_size,
-        tile_size=tile_size,
-        topk=topk,
-        cluster_shape_mn=cluster_shape_mn,
-        vectorized_f32=vectorized_f32,
-        raster_along_m=raster_along_m,
-        mma_tiler_mn=mma_tiler_mn if not is_rubin else None,
-        mma_tiler=mma_tiler if is_rubin else None,
-        mma_inst_shape=mma_inst_shape if is_rubin else None,
-        enable_pdl=enable_pdl,
-        activation_type=normalized_activation_type.value,
-        swiglu_alpha=swiglu_alpha,
-        swiglu_beta=swiglu_beta,
-        swiglu_limit=swiglu_limit,
-        situ_beta=situ_beta,
-        situ_linear_beta=situ_linear_beta,
-        gated=gated,
-        use_a_per_token_scale=use_a_per_token_scale,
-        localized_half_gemm=localized_half_gemm,
-        pre_fc2_routing=pre_fc2_routing,
-        zero_out_ptr=zero_out_ptr,
+    a_addr = _checked_address(a.data_ptr(), 32)
+    b_addr = _checked_address(b.data_ptr(), 32)
+    a_sf_addr = _checked_address(a_scale.data_ptr(), 16)
+    b_sf_addr = _checked_address(b_scale.data_ptr(), 16)
+    c_addr = _checked_address(c_data_ptr, 32)
+    alpha_addr = _checked_address(alpha.data_ptr(), 4)
+    tile_idx_addr = _checked_address(tile_idx_to_expert_idx.data_ptr(), 4)
+    mn_limit_addr = _checked_address(tile_idx_to_mn_limit.data_ptr(), 4)
+    num_tiles_addr = _checked_address(num_non_exiting_tiles.data_ptr(), 4)
+    a_per_token_scale_addr = (
+        _checked_address(a_per_token_scale.data_ptr(), 4)
+        if use_a_per_token_scale
+        else None
     )
+    token_id_addr = _checked_address(token_id_mapping.data_ptr(), 4)
+    c_sf_addr = _checked_address(out_scale.data_ptr(), 16) if generate_sfc else None
+    norm_const_addr = (
+        _checked_address(global_scale.data_ptr(), 4)
+        if generate_sfc and global_scale is not None
+        else None
+    )
+    clamped_relu2_limit_addr = (
+        _checked_address(clamped_relu2_limit.data_ptr(), 4)
+        if clamped_relu2_limit is not None
+        else None
+    )
+    routing_weights_addr = (
+        _checked_address(routing_weights.data_ptr(), 4) if pre_fc2_routing else None
+    )
+
+    # Only compilation and the native executor need typed CuTe pointers.
+    if compiled_gemm is None or is_rubin or zero_out_ptr is not None:
+        a_ptr = make_ptr(
+            a_dtype_cutlass, a_addr, cute.AddressSpace.gmem, assumed_align=32
+        )
+        b_ptr = make_ptr(
+            b_dtype_cutlass, b_addr, cute.AddressSpace.gmem, assumed_align=32
+        )
+        a_sf_ptr = make_ptr(
+            sf_dtype_cutlass, a_sf_addr, cute.AddressSpace.gmem, assumed_align=16
+        )
+        b_sf_ptr = make_ptr(
+            sf_dtype_cutlass, b_sf_addr, cute.AddressSpace.gmem, assumed_align=16
+        )
+        c_ptr = make_ptr(
+            c_dtype_cutlass, c_addr, cute.AddressSpace.gmem, assumed_align=32
+        )
+
+        if generate_sfc:
+            # CuTeDSL supports FP32 -> E8M0 conversion, but the MXFP8 epilogue
+            # deliberately emits the exact UE8M0 codes used by mxfp8_quantize and
+            # scalar-stores them as bytes. This also avoids the unsupported
+            # vector<2xE8M0> conversion/store lowering; GEMM2 reinterprets the same
+            # bytes as Float8E8M0FNU scale factors.
+            c_sf_storage_dtype = (
+                cutlass.Uint8
+                if c_dtype == "float8_e4m3fn" and sf_dtype == "float8_e8m0fnu"
+                else sf_dtype_cutlass
+            )
+            c_sf_ptr = make_ptr(
+                c_sf_storage_dtype,
+                c_sf_addr,
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            )
+            norm_const_ptr = (
+                make_ptr(
+                    cutlass.Float32,
+                    norm_const_addr,
+                    cute.AddressSpace.gmem,
+                )
+                if global_scale is not None
+                else None
+            )
+        else:
+            c_sf_ptr = None
+            norm_const_ptr = None
+
+        alpha_ptr = make_ptr(cutlass.Float32, alpha_addr, cute.AddressSpace.gmem)
+        if use_a_per_token_scale:
+            a_per_token_scale_ptr = make_ptr(
+                cutlass.Float32,
+                a_per_token_scale_addr,
+                cute.AddressSpace.gmem,
+            )
+        else:
+            a_per_token_scale_ptr = None
+        clamped_relu2_limit_ptr = (
+            make_ptr(cutlass.Float32, clamped_relu2_limit_addr, cute.AddressSpace.gmem)
+            if clamped_relu2_limit is not None
+            else None
+        )
+        routing_weights_ptr = (
+            make_ptr(cutlass.Float32, routing_weights_addr, cute.AddressSpace.gmem)
+            if pre_fc2_routing
+            else None
+        )
+        tile_idx_ptr = make_ptr(cutlass.Int32, tile_idx_addr, cute.AddressSpace.gmem)
+        mn_limit_ptr = make_ptr(cutlass.Int32, mn_limit_addr, cute.AddressSpace.gmem)
+        token_id_ptr = make_ptr(cutlass.Int32, token_id_addr, cute.AddressSpace.gmem)
+        num_tiles_ptr = make_ptr(cutlass.Int32, num_tiles_addr, cute.AddressSpace.gmem)
+
+        stream = cuda.CUstream(torch_stream.cuda_stream)
+
+        if compiled_gemm is None:
+            compiled_gemm = _get_compiled_gather_kernel(
+                cache_key=cache_key,
+                orig_m=seq_len,
+                permuted_m=permuted_m,
+                n=n,
+                k=k,
+                num_experts=num_experts,
+                a_ptr=a_ptr,
+                b_ptr=b_ptr,
+                a_sf_ptr=a_sf_ptr,
+                b_sf_ptr=b_sf_ptr,
+                c_ptr=c_ptr,
+                c_sf_ptr=c_sf_ptr,
+                alpha_ptr=alpha_ptr,
+                tile_idx_ptr=tile_idx_ptr,
+                mn_limit_ptr=mn_limit_ptr,
+                token_id_ptr=token_id_ptr,
+                num_tiles_ptr=num_tiles_ptr,
+                norm_const_ptr=norm_const_ptr,
+                a_per_token_scale_ptr=a_per_token_scale_ptr,
+                clamped_relu2_limit_ptr=clamped_relu2_limit_ptr,
+                routing_weights_ptr=routing_weights_ptr,
+                max_active_clusters=max_active_clusters,
+                stream=stream,
+                # Dtype parameters (compile-time, in cache key)
+                a_dtype=a_dtype,
+                b_dtype=b_dtype,
+                sf_dtype=sf_dtype,
+                c_dtype=c_dtype,
+                quantize_output=quantize_output,
+                # Tactic parameters (compile-time, cached)
+                sf_vec_size=sf_vec_size,
+                tile_size=tile_size,
+                topk=topk,
+                cluster_shape_mn=cluster_shape_mn,
+                vectorized_f32=vectorized_f32,
+                raster_along_m=raster_along_m,
+                mma_tiler_mn=mma_tiler_mn if not is_rubin else None,
+                mma_tiler=mma_tiler if is_rubin else None,
+                mma_inst_shape=mma_inst_shape if is_rubin else None,
+                enable_pdl=enable_pdl,
+                activation_type=normalized_activation_type.value,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+                swiglu_limit=swiglu_limit,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                gated=gated,
+                use_a_per_token_scale=use_a_per_token_scale,
+                localized_half_gemm=localized_half_gemm,
+                pre_fc2_routing=pre_fc2_routing,
+                zero_out_ptr=zero_out_ptr,
+            )
 
     # Execute kernel with runtime parameters.
     # Order must match the wrapper signature; the Rubin SM107 wrapper has none
@@ -1187,25 +1212,21 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         )
     else:
         compiled_gemm(
-            a_ptr.address,
-            b_ptr.address,
-            a_sf_ptr.address,
-            b_sf_ptr.address,
-            c_ptr.address,
-            c_sf_ptr.address if c_sf_ptr is not None else None,
-            alpha_ptr.address,
-            tile_idx_ptr.address,
-            mn_limit_ptr.address,
-            token_id_ptr.address,
-            num_tiles_ptr.address,
-            norm_const_ptr.address if norm_const_ptr is not None else None,
-            a_per_token_scale_ptr.address
-            if a_per_token_scale_ptr is not None
-            else None,
-            clamped_relu2_limit_ptr.address
-            if clamped_relu2_limit_ptr is not None
-            else None,
-            routing_weights_ptr.address if routing_weights_ptr is not None else None,
+            a_addr,
+            b_addr,
+            a_sf_addr,
+            b_sf_addr,
+            c_addr,
+            c_sf_addr,
+            alpha_addr,
+            tile_idx_addr,
+            mn_limit_addr,
+            token_id_addr,
+            num_tiles_addr,
+            norm_const_addr,
+            a_per_token_scale_addr,
+            clamped_relu2_limit_addr,
+            routing_weights_addr,
             seq_len,
             permuted_m,
             n,

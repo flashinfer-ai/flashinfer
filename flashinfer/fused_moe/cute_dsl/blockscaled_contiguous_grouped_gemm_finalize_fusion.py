@@ -53,6 +53,7 @@ import torch
 from flashinfer.jit.cute_dsl_core import _compile_in_process
 from flashinfer.utils import get_compute_capability
 from flashinfer.cute_dsl.utils import (
+    _checked_address,
     get_cutlass_dtype,
     cutlass_to_torch_dtype,
     get_num_sm,
@@ -183,6 +184,7 @@ _finalize_kernel_cache: Dict[Tuple, Any] = {}
 
 
 def _get_compiled_finalize_kernel(
+    cache_key: Tuple,
     # Problem dimensions (runtime parameters - NOT in cache key)
     seq_len: int,
     permuted_m: int,
@@ -246,34 +248,6 @@ def _get_compiled_finalize_kernel(
     global _finalize_kernel_cache
 
     is_rubin = mma_tiler is not None and mma_inst_shape is not None
-
-    # Cache key includes tactic and pointer dtype parameters, NOT problem dimensions.
-    cache_key = (
-        "sm107" if is_rubin else "sm100",
-        sf_vec_size,
-        tile_size,
-        topk,
-        mma_tiler if is_rubin else mma_tiler_mn,
-        mma_inst_shape if is_rubin else None,
-        cluster_shape_mn,
-        raster_along_m,
-        a_dtype,
-        b_dtype,
-        sf_dtype,
-        out_dtype,
-        final_scale_dtype,
-        # The persistent grid size is a compile-time constant.
-        max_active_clusters,
-        enable_pdl,
-        use_a_per_token_scale,
-        use_fused_finalize,
-        num_c_stage,
-        num_store_warps,
-        swizzle_size,
-        use_l2_hints,
-        # Constant router scale 1.0 (default False builds the unchanged kernel).
-        bool(unit_token_scales),
-    )
 
     if cache_key not in _finalize_kernel_cache:
         if is_rubin:
@@ -686,103 +660,144 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
 
     tile_size = mma_tiler[0] if is_rubin else mma_tiler_mn[0]
 
-    # Create raw pointers (TRT-LLM style) - allows same compiled kernel for different sizes
-    a_ptr = make_ptr(
-        a_dtype_cutlass, a.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
-    )
-    b_ptr = make_ptr(
-        b_dtype_cutlass, b.data_ptr(), cute.AddressSpace.gmem, assumed_align=32
-    )
-    a_sf_ptr = make_ptr(
-        sf_dtype_cutlass, a_scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-    )
-    b_sf_ptr = make_ptr(
-        sf_dtype_cutlass, b_scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-    )
-    # c_data_ptr carries this die's column offset in locality-domain mode (== out.data_ptr()
-    # otherwise).
-    c_ptr = make_ptr(
-        out_dtype_cutlass, c_data_ptr, cute.AddressSpace.gmem, assumed_align=32
-    )
-
-    alpha_ptr = make_ptr(cutlass.Float32, alpha.data_ptr(), cute.AddressSpace.gmem)
-    tile_idx_ptr = make_ptr(
-        cutlass.Int32, tile_idx_to_expert_idx.data_ptr(), cute.AddressSpace.gmem
-    )
-    mn_limit_ptr = make_ptr(
-        cutlass.Int32, tile_idx_to_mn_limit.data_ptr(), cute.AddressSpace.gmem
-    )
-    num_tiles_ptr = make_ptr(
-        cutlass.Int32, num_non_exiting_tiles.data_ptr(), cute.AddressSpace.gmem
-    )
-    permuted_idx_ptr = make_ptr(
-        cutlass.Int32, permuted_idx_to_expanded_idx.data_ptr(), cute.AddressSpace.gmem
-    )
-
-    # Token final scales - create pointer
-    token_scales_ptr = make_ptr(
+    # Use the same specialization key for the hot lookup and compilation.
+    cache_key = (
+        "sm107" if is_rubin else "sm100",
+        sf_vec_size,
+        tile_size,
+        topk,
+        mma_tiler if is_rubin else mma_tiler_mn,
+        mma_inst_shape if is_rubin else None,
+        cluster_shape_mn,
+        raster_along_m,
+        a_dtype_cutlass,
+        b_dtype_cutlass,
+        sf_dtype_cutlass,
+        out_dtype_cutlass,
         token_scales_dtype,
-        token_final_scales.data_ptr(),
-        cute.AddressSpace.gmem,
-        assumed_align=16,
+        # The persistent grid size is a compile-time constant.
+        max_active_clusters,
+        enable_pdl,
+        use_a_per_token_scale,
+        use_fused_finalize,
+        num_c_stage,
+        num_store_warps,
+        swizzle_size,
+        use_l2_hints,
+        # Constant router scale 1.0 (default False builds the unchanged kernel).
+        bool(unit_token_scales),
     )
-    if use_a_per_token_scale:
-        a_per_token_scale_ptr = make_ptr(
-            cutlass.Float32,
-            a_per_token_scale.data_ptr(),
-            cute.AddressSpace.gmem,
-        )
-    else:
-        a_per_token_scale_ptr = None
 
+    compiled_gemm = _finalize_kernel_cache.get(cache_key)
     # Get CUDA stream
     torch_stream = (
         _main_stream if _main_stream is not None else torch.cuda.current_stream()
     )
-    stream = cuda.CUstream(torch_stream.cuda_stream)
-
-    compiled_gemm = _get_compiled_finalize_kernel(
-        seq_len=seq_len,
-        permuted_m=permuted_m,
-        n=n,
-        k=k,
-        num_experts=num_experts,
-        topk=topk,
-        a_ptr=a_ptr,
-        b_ptr=b_ptr,
-        a_sf_ptr=a_sf_ptr,
-        b_sf_ptr=b_sf_ptr,
-        c_ptr=c_ptr,
-        alpha_ptr=alpha_ptr,
-        tile_idx_ptr=tile_idx_ptr,
-        mn_limit_ptr=mn_limit_ptr,
-        permuted_idx_ptr=permuted_idx_ptr,
-        num_tiles_ptr=num_tiles_ptr,
-        token_scales_ptr=token_scales_ptr,
-        a_per_token_scale_ptr=a_per_token_scale_ptr,
-        max_active_clusters=max_active_clusters,
-        stream=stream,
-        sf_vec_size=sf_vec_size,
-        tile_size=tile_size,
-        cluster_shape_mn=cluster_shape_mn,
-        raster_along_m=raster_along_m,
-        a_dtype=a_dtype_cutlass,
-        b_dtype=b_dtype_cutlass,
-        sf_dtype=sf_dtype_cutlass,
-        out_dtype=out_dtype_cutlass,
-        final_scale_dtype=token_scales_dtype,
-        mma_tiler_mn=mma_tiler_mn if not is_rubin else None,
-        mma_tiler=mma_tiler if is_rubin else None,
-        mma_inst_shape=mma_inst_shape if is_rubin else None,
-        enable_pdl=enable_pdl,
-        use_fused_finalize=use_fused_finalize,
-        use_a_per_token_scale=use_a_per_token_scale,
-        num_c_stage=num_c_stage,
-        num_store_warps=num_store_warps,
-        swizzle_size=swizzle_size,
-        use_l2_hints=use_l2_hints,
-        unit_token_scales=unit_token_scales,
+    a_addr = _checked_address(a.data_ptr(), 32)
+    b_addr = _checked_address(b.data_ptr(), 32)
+    a_sf_addr = _checked_address(a_scale.data_ptr(), 16)
+    b_sf_addr = _checked_address(b_scale.data_ptr(), 16)
+    c_addr = _checked_address(c_data_ptr, 32)
+    alpha_addr = _checked_address(alpha.data_ptr(), 4)
+    tile_idx_addr = _checked_address(tile_idx_to_expert_idx.data_ptr(), 4)
+    mn_limit_addr = _checked_address(tile_idx_to_mn_limit.data_ptr(), 4)
+    num_tiles_addr = _checked_address(num_non_exiting_tiles.data_ptr(), 4)
+    a_per_token_scale_addr = (
+        _checked_address(a_per_token_scale.data_ptr(), 4)
+        if use_a_per_token_scale
+        else None
     )
+    permuted_idx_addr = _checked_address(permuted_idx_to_expanded_idx.data_ptr(), 4)
+    token_scales_addr = _checked_address(token_final_scales.data_ptr(), 16)
+
+    # Only compilation and the native executor need typed CuTe pointers.
+    if compiled_gemm is None or is_rubin:
+        a_ptr = make_ptr(
+            a_dtype_cutlass, a_addr, cute.AddressSpace.gmem, assumed_align=32
+        )
+        b_ptr = make_ptr(
+            b_dtype_cutlass, b_addr, cute.AddressSpace.gmem, assumed_align=32
+        )
+        a_sf_ptr = make_ptr(
+            sf_dtype_cutlass, a_sf_addr, cute.AddressSpace.gmem, assumed_align=16
+        )
+        b_sf_ptr = make_ptr(
+            sf_dtype_cutlass, b_sf_addr, cute.AddressSpace.gmem, assumed_align=16
+        )
+        c_ptr = make_ptr(
+            out_dtype_cutlass, c_addr, cute.AddressSpace.gmem, assumed_align=32
+        )
+
+        alpha_ptr = make_ptr(cutlass.Float32, alpha_addr, cute.AddressSpace.gmem)
+        tile_idx_ptr = make_ptr(cutlass.Int32, tile_idx_addr, cute.AddressSpace.gmem)
+        mn_limit_ptr = make_ptr(cutlass.Int32, mn_limit_addr, cute.AddressSpace.gmem)
+        num_tiles_ptr = make_ptr(cutlass.Int32, num_tiles_addr, cute.AddressSpace.gmem)
+        permuted_idx_ptr = make_ptr(
+            cutlass.Int32, permuted_idx_addr, cute.AddressSpace.gmem
+        )
+
+        # Token final scales - create pointer
+        token_scales_ptr = make_ptr(
+            token_scales_dtype,
+            token_scales_addr,
+            cute.AddressSpace.gmem,
+            assumed_align=16,
+        )
+        if use_a_per_token_scale:
+            a_per_token_scale_ptr = make_ptr(
+                cutlass.Float32,
+                a_per_token_scale_addr,
+                cute.AddressSpace.gmem,
+            )
+        else:
+            a_per_token_scale_ptr = None
+
+        stream = cuda.CUstream(torch_stream.cuda_stream)
+
+        if compiled_gemm is None:
+            compiled_gemm = _get_compiled_finalize_kernel(
+                cache_key=cache_key,
+                seq_len=seq_len,
+                permuted_m=permuted_m,
+                n=n,
+                k=k,
+                num_experts=num_experts,
+                topk=topk,
+                a_ptr=a_ptr,
+                b_ptr=b_ptr,
+                a_sf_ptr=a_sf_ptr,
+                b_sf_ptr=b_sf_ptr,
+                c_ptr=c_ptr,
+                alpha_ptr=alpha_ptr,
+                tile_idx_ptr=tile_idx_ptr,
+                mn_limit_ptr=mn_limit_ptr,
+                permuted_idx_ptr=permuted_idx_ptr,
+                num_tiles_ptr=num_tiles_ptr,
+                token_scales_ptr=token_scales_ptr,
+                a_per_token_scale_ptr=a_per_token_scale_ptr,
+                max_active_clusters=max_active_clusters,
+                stream=stream,
+                sf_vec_size=sf_vec_size,
+                tile_size=tile_size,
+                cluster_shape_mn=cluster_shape_mn,
+                raster_along_m=raster_along_m,
+                a_dtype=a_dtype_cutlass,
+                b_dtype=b_dtype_cutlass,
+                sf_dtype=sf_dtype_cutlass,
+                out_dtype=out_dtype_cutlass,
+                final_scale_dtype=token_scales_dtype,
+                mma_tiler_mn=mma_tiler_mn if not is_rubin else None,
+                mma_tiler=mma_tiler if is_rubin else None,
+                mma_inst_shape=mma_inst_shape if is_rubin else None,
+                enable_pdl=enable_pdl,
+                use_fused_finalize=use_fused_finalize,
+                use_a_per_token_scale=use_a_per_token_scale,
+                num_c_stage=num_c_stage,
+                num_store_warps=num_store_warps,
+                swizzle_size=swizzle_size,
+                use_l2_hints=use_l2_hints,
+                unit_token_scales=unit_token_scales,
+            )
 
     # Execute kernel with runtime parameters.
     # Order must match the wrapper signature; the Rubin SM107 wrapper has no
@@ -818,20 +833,18 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
         )
     else:
         compiled_gemm(
-            a_ptr.address,
-            b_ptr.address,
-            a_sf_ptr.address,
-            b_sf_ptr.address,
-            c_ptr.address,
-            alpha_ptr.address,
-            tile_idx_ptr.address,
-            mn_limit_ptr.address,
-            permuted_idx_ptr.address,
-            num_tiles_ptr.address,
-            token_scales_ptr.address,
-            a_per_token_scale_ptr.address
-            if a_per_token_scale_ptr is not None
-            else None,
+            a_addr,
+            b_addr,
+            a_sf_addr,
+            b_sf_addr,
+            c_addr,
+            alpha_addr,
+            tile_idx_addr,
+            mn_limit_addr,
+            permuted_idx_addr,
+            num_tiles_addr,
+            token_scales_addr,
+            a_per_token_scale_addr,
             permuted_m,
             n,
             k,

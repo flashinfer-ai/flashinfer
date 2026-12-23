@@ -29,6 +29,7 @@ Tests include:
 """
 
 import gc
+import importlib
 import weakref
 
 import pytest
@@ -4011,6 +4012,49 @@ class TestCuteDslMoEWrapper:
     """Tests for the wrapper API: CuteDslMoEWrapper."""
 
     pytestmark = _requires_dsl_arch
+
+    @pytest.mark.skipif(is_sm107(), reason="Tests the Blackwell TVM-FFI launch")
+    def test_cached_gemms_use_current_inputs(self, monkeypatch):
+        """A warm launch must read both new alpha buffers on the caller's stream."""
+        from flashinfer import CuteDslMoEWrapper
+        from flashinfer.fused_moe.cute_dsl.tuner import DEFAULT_BLACKWELL_MOE_TACTIC
+
+        config = dict(num_experts=256, top_k=2, hidden_size=256, intermediate_size=512)
+        moe = CuteDslMoEWrapper(**config, quant_mode="w4a4")
+        tensors = create_moe_tensors(**config, num_tokens=16, num_local_experts=256)
+        inputs, _ = _prepare_moe_quant_mode_inputs(tensors, "w4a4")
+        for key in (
+            "token_selected_experts",
+            "token_final_scales",
+            "w1_weight",
+            "w1_weight_sf",
+            "w1_alpha",
+            "w2_weight",
+            "w2_weight_sf",
+            "w2_alpha",
+        ):
+            inputs[key] = tensors[key]
+        inputs["tactic"] = DEFAULT_BLACKWELL_MOE_TACTIC
+        baseline = moe.run(**inputs)
+        assert torch.count_nonzero(baseline).item() > 0
+
+        def unexpected_pointer(*args, **kwargs):
+            pytest.fail("A cached TVM-FFI launch constructed a typed pointer")
+
+        for name in (
+            "blockscaled_contiguous_gather_grouped_gemm_act_fusion",
+            "blockscaled_contiguous_grouped_gemm_finalize_fusion",
+        ):
+            module = importlib.import_module(f"flashinfer.fused_moe.cute_dsl.{name}")
+            monkeypatch.setattr(module, "make_ptr", unexpected_pointer)
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for key in ("w1_alpha", "w2_alpha"):
+                # Keep the original allocation live so the address must change.
+                result = moe.run(**{**inputs, key: torch.zeros_like(inputs[key])})
+                assert torch.count_nonzero(result).item() == 0
 
     def test_main_and_aux_streams(self, monkeypatch):
         """Resolve the main stream per call and zero on the auxiliary stream."""
