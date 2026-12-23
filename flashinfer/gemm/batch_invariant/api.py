@@ -28,6 +28,7 @@ from .spec import (
     FP8_BLOCKSCALE_FMTS,
     NVFP4_FMTS,
     SCALE_BLOCK_N,
+    SF_VEC,
     k_granule,
     sf_bytes,
 )
@@ -987,6 +988,8 @@ def prepare_fp4_operands(
     format, 16-byte rows) and N of 8, the two scale-factor buffers (e4m3 per 16 elements for NVFP4, UE8M0 per 32 for
     MXFP4, the 128x4 swizzled layout), ``alpha`` a 1-element fp32 tensor (None: 1.0; a per-token alpha is unsupported), the output's dtype / shape / layout (allocated when absent). Returns ``(a, b, sfa, sfb, alpha, out, M, N, K)``
     with the original packed operand and scale dtypes."""
+    from ..gemm_base import _fp4_scale_byte_order_problem
+
     cls = CLASS_FP4
     check_device(a.device, cls, MM_FP4_ARCHS)
     a = _packed_fp4(a, "A")
@@ -1025,6 +1028,9 @@ def prepare_fp4_operands(
     base = "nvfp4" if use_nvfp4 else "mxfp4"
     sfa = _swizzled_scale(a_descale, M, K, "a_descale", a.device, cls, base)
     sfb = _swizzled_scale(b_descale, N, K, "b_descale", a.device, cls, base)
+    problem = _fp4_scale_byte_order_problem(a, b, sfa, sfb, SF_VEC[base])
+    if problem is not None:
+        raise unsupported(cls, "a transposed copy of the block scales", problem)
     alpha = _alpha_tensor(alpha, a.device, cls)
     if out_dtype not in out_dtypes:
         raise unsupported(cls, f"out_dtype={out_dtype}", "bf16 or fp16 output")
@@ -1087,14 +1093,17 @@ def _scale_binding_layout(t):
 
 
 def _prepare_block_scaled_gemm(a, b, sa, sb, alpha, out, dtype, fmt):
+    # A transposed FP4 scale copy can be contiguous and have the same
+    # element count as a valid flat buffer. Keep its shape in the key.
+    scale_key = _binding_layout if fmt in ("nvfp4", "mxfp4") else _scale_binding_layout
     try:
         key = (
             fmt,
             dtype,
             _binding_layout(a),
             _binding_layout(b),
-            _scale_binding_layout(sa),
-            _scale_binding_layout(sb),
+            scale_key(sa),
+            scale_key(sb),
             None
             if alpha is None
             else (type(alpha), alpha.numel(), alpha.dtype, alpha.device),
