@@ -2850,10 +2850,12 @@ def top_p_renorm_probs(
     This combination of ``top_p_renorm_probs`` and ``sampling_from_probs`` should be equivalent to
     ``top_p_sampling_from_probs``.
 
-    On compute capability 10.3 (B300 / GB300), float32 ``probs`` with a per-row float32 ``top_p``
-    tensor and ``is_deterministic=False`` are served by a single-launch thread-block-cluster
-    kernel for the ``(batch_size, vocab_size)`` rows listed in
-    ``top_p_renorm_probs_specialized_workloads.json``. It applies the same rule with 64-bit
+    On compute capability 9.0 or 10.3, a single-launch thread-block-cluster kernel can
+    serve calls with ``is_deterministic=False``. The ``(batch_size, vocab_size)`` pair must
+    appear in the device's list in ``top_p_renorm_probs_specialized_workloads.json``
+    (``sm90_workloads`` for SM90, ``workloads`` for SM103). Both ``probs`` and the per-row
+    ``top_p`` tensor must be contiguous float32 tensors on the same device, with ``probs``
+    aligned to 16 bytes. The kernel applies the same rule with 64-bit
     fixed-point masses: each entry is a whole number of units of ``2**-q`` of the row's scale,
     exact for entries of at least ``2**-35`` of the row's mass and rounded to the nearest unit
     below that, so the masses lie within ``V / 2`` units of the exact ones (``V`` is
