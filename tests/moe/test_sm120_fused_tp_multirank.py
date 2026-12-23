@@ -88,6 +88,28 @@ def _dequant_mxfp4(packed: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor
     return (vals.reshape(*scale_u8.shape, 32) * exp.unsqueeze(-1)).reshape_as(vals)
 
 
+def _assert_parity(
+    out: torch.Tensor, ref: torch.Tensor, act_dtype: str, label: str
+) -> None:
+    out_f = out.float()
+    cos = float(
+        torch.nn.functional.cosine_similarity(
+            out_f.reshape(-1), ref.reshape(-1), dim=0
+        ).item()
+    )
+    ref_norm = ref.norm().clamp_min(1e-6)
+    norm_ratio = float((out_f.norm() / ref_norm).item())
+    rel_l2 = float(((out_f - ref).norm() / ref_norm).item())
+    if act_dtype == "mxfp8":
+        assert cos >= 0.99, f"{label} cos={cos}"
+        assert 0.85 <= norm_ratio <= 1.15, f"{label} norm_ratio={norm_ratio}"
+        assert rel_l2 < 0.16, f"{label} rel_l2={rel_l2}"
+    else:
+        assert cos >= 0.94, f"{label} cos={cos}"
+        assert 0.75 <= norm_ratio <= 1.25, f"{label} norm_ratio={norm_ratio}"
+        assert rel_l2 < 0.38, f"{label} rel_l2={rel_l2}"
+
+
 @pytest.mark.parametrize("act_dtype", ["mxfp8", "mxfp4"])
 @pytest.mark.parametrize("num_tokens", [1, 8, 16])
 def test_sm120_fused_tp_reference_parity_and_cudagraph(
@@ -184,12 +206,7 @@ def test_sm120_fused_tp_reference_parity_and_cudagraph(
                     g_up[:inter].clamp(max=swiglu_limit)
                 ) * g_up[inter:].clamp(-swiglu_limit, swiglu_limit)
                 ref_a[t_idx] += float(w_a[t_idx, k_idx].item()) * (mid @ w2_f[e_id].T)
-        cos_a = float(
-            torch.nn.functional.cosine_similarity(
-                out_a.float().reshape(-1), ref_a.reshape(-1), dim=0
-            ).item()
-        )
-        assert cos_a >= (0.99 if act_dtype == "mxfp8" else 0.94), f"tp cos_a={cos_a}"
+        _assert_parity(out_a, ref_a, act_dtype, "tp_a")
         _, ec, ecnt = layer.status()
         assert ec == 0 and ecnt == 0
 

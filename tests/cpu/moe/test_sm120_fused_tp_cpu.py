@@ -128,3 +128,76 @@ def test_select_tp_mode_heterogeneous_topologies() -> None:
         selected_mode="8g_hier_lsa_gin",
     )
     assert info.to_dict()["selected_mode"] == "8g_hier_lsa_gin"
+
+    with pytest.raises(RuntimeError, match="4g_lsa"):
+        select_tp_mode(
+            world=8,
+            lsa_mask=0xFF,
+            lsa_domain_size=8,
+            has_gin=True,
+            fast_8g_bar1=True,
+            mode_override="4g_lsa",
+        )
+
+
+def test_tp_destroy_state_machine_and_w4a8_fastpath_agreement() -> None:
+    layer: Any = Sm120FusedTpMoELayer.__new__(Sm120FusedTpMoELayer)
+    layer._closed = False
+    layer._closing = False
+    layer._hier_handle = None
+    layer._lsa_hdl = None
+    layer._lsa_buf = None
+    layer._w4a8_hdl = None
+    layer._w4a8_buf = object()
+    layer.prefer_w4a8_fastpath = True
+    layer.world = 8
+    layer.I_full = 2304
+    layer.I_real = 288
+    layer.I_pad = 320
+    layer.w = types.SimpleNamespace(w2_unpadded=object(), w2_scale_unpadded=object())
+    layer._w4a8_weights_ok = False
+    layer._any_rank_padded = True
+
+    assert layer._local_weights_support_w4a8_fastpath(None) is True
+    assert layer._local_weights_support_w4a8_fastpath(layer.w) is True
+    bad_w = types.SimpleNamespace(w2_unpadded=None, w2_scale_unpadded=None)
+    assert layer._local_weights_support_w4a8_fastpath(bad_w) is False
+    # Bound weights path respects collectively agreed _w4a8_weights_ok
+    assert layer._use_w4a8_fastpath(ActDtype.kFP8, 16) is False
+    layer._w4a8_weights_ok = True
+    assert layer._use_w4a8_fastpath(ActDtype.kFP8, 16) is True
+    # Per-call override with non-64*world-aligned I_full disables fastpath uniformly
+    override_w = types.SimpleNamespace(w2_unpadded=object(), w2_scale_unpadded=object())
+    assert layer._use_w4a8_fastpath(ActDtype.kFP8, 16, weights=override_w) is False
+
+    # Closing/closed guards on forward(), forward_bf16(), and reset()
+    layer._closing = True
+    with pytest.raises(RuntimeError, match="closed or closing"):
+        layer.forward(None, None, None, None)
+    with pytest.raises(RuntimeError, match="closed or closing"):
+        layer.forward_bf16(None, None, None)
+    with pytest.raises(RuntimeError, match="closed or closing"):
+        layer.reset()
+
+    # Successful destroy transitions _closing -> False and _closed -> True
+    layer._closing = False
+    layer.device = None
+    # Simulate a failed teardown: _closing stays True, _closed stays False so retry works
+    layer._hier_handle = 7
+    layer._hier_ext = types.SimpleNamespace(
+        disable_partner_p2p=lambda _h: (_ for _ in ()).throw(
+            RuntimeError("simulated ipc close failure")
+        )
+    )
+    with pytest.raises(RuntimeError, match="simulated ipc close failure"):
+        layer.destroy()
+    assert layer._closed is False and layer._closing is True
+    with pytest.raises(RuntimeError, match="closed or closing"):
+        layer.forward(None, None, None, None)
+
+    # Retry destroy after clearing failure completes cleanly
+    layer._hier_handle = None
+    layer.destroy()
+    assert layer._closed is True and layer._closing is False
+    with pytest.raises(RuntimeError, match="closed or closing"):
+        layer.forward(None, None, None, None)

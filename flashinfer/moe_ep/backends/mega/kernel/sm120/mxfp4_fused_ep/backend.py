@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from ......tensors import MoEEpTensors
 
 MAX_RANKS = 8
-MAX_TOP_K = 16
+MAX_TOP_K = 8
 MAX_HIDDEN = 8192
 MAX_TOKENS_PER_RANK = 8192
 
@@ -168,6 +168,16 @@ class Sm120Mxfp4FusedEpMegaKernelBackend(MegaKernelBackend):
         codec = _CODEC_BY_NAME[config.return_codec]
         cap = fleet_params.max_tokens_per_rank
         hidden = fleet_params.token_hidden_size
+        x_row = hidden if config.activation == "mxfp8" else (hidden // 2)
+        output = torch.empty((cap, hidden), dtype=torch.bfloat16, device=device)
+        x_buf = torch.empty((cap, x_row), dtype=torch.uint8, device=device)
+        x_sf_buf = torch.empty((cap, hidden // 32), dtype=torch.uint8, device=device)
+        topk_ids_buf = torch.empty(
+            (cap, config.top_k), dtype=torch.int64, device=device
+        )
+        topk_weights_buf = torch.empty(
+            (cap, config.top_k), dtype=torch.float32, device=device
+        )
         layer = UnifiedFusedEpLayer(
             group=self._ep_comm_group,
             num_experts=fleet_params.num_experts,
@@ -183,28 +193,17 @@ class Sm120Mxfp4FusedEpMegaKernelBackend(MegaKernelBackend):
             num_logical_experts=config.num_logical_experts,
             use_fast_math=config.fast_math,
         )
-        x_row = hidden if config.activation == "mxfp8" else (hidden // 2)
-        try:
-            return FusedEpWorkspace(
-                layer=layer,
-                output=torch.empty((cap, hidden), dtype=torch.bfloat16, device=device),
-                x_buf=torch.empty((cap, x_row), dtype=torch.uint8, device=device),
-                x_sf_buf=torch.empty(
-                    (cap, hidden // 32), dtype=torch.uint8, device=device
-                ),
-                topk_ids_buf=torch.empty(
-                    (cap, config.top_k), dtype=torch.int64, device=device
-                ),
-                topk_weights_buf=torch.empty(
-                    (cap, config.top_k), dtype=torch.float32, device=device
-                ),
-                capacity=cap,
-                hidden=hidden,
-                top_k=config.top_k,
-            )
-        except Exception:
-            layer.destroy()
-            raise
+        return FusedEpWorkspace(
+            layer=layer,
+            output=output,
+            x_buf=x_buf,
+            x_sf_buf=x_sf_buf,
+            topk_ids_buf=topk_ids_buf,
+            topk_weights_buf=topk_weights_buf,
+            capacity=cap,
+            hidden=hidden,
+            top_k=config.top_k,
+        )
 
     def _workspace_pool_key(self, fleet_params: FleetParams) -> Any:
         config = self._kernel_config

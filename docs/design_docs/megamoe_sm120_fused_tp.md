@@ -20,8 +20,9 @@ and minimizes synchronization latency.
   bandwidth through a temporary NCCL symmetric window without opening extra
   CUDA peer contexts.
 - **Default BF16/INT8 `ReturnCodec`**: supports `kLosslessBf16` (default) and
-  `kLosslessInt8`; lossy return codecs are rejected at both Python and C++
-  boundaries.
+  `kLosslessInt8` (where `kLosslessBf16` is exact BF16 and `kLosslessInt8` is
+  high-precision block-scaled INT8, near-lossless); FP6 and other lossy return
+  codecs are disabled by default and rejected at both Python and C++ boundaries.
 
 ## Source Layout
 

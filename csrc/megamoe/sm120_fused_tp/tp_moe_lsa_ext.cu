@@ -98,6 +98,7 @@ template <int kAct, int kTileN, int kNb2>
 static void launch(t::Args& a, int dev, cudaStream_t s, int grid) {
   void* params[] = {&a};
   const int g = grid > 0 ? grid : grid_size<kAct, kTileN, kNb2>(dev);
+  FUSED_TP_CHECK(g >= 2, "tp_moe_lsa requires grid >= 2 CTAs (got ", g, ")");
   const cudaError_t err = cudaLaunchCooperativeKernel(
       reinterpret_cast<const void*>(t::tp_moe_v4_kernel<kAct, kTileN, kNb2>), dim3(g),
       dim3(t::kThreads), params, 0, s);

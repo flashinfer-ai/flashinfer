@@ -411,7 +411,8 @@ __device__ __forceinline__ uint8_t quant32_mxfp8(const float (&v)[32], uint32_t 
   return uint8_t(e);
 }
 
-// Lossless INT8 return quantization: 32 floats -> 32 int8 [-127, 127] + 1 BF16 scale
+// High-precision block-scaled INT8 (near-lossless) return quantization: 32 floats -> 32 int8 [-127,
+// 127] + 1 BF16 scale
 __device__ __forceinline__ __nv_bfloat16 quant32_int8_bf16scale(const float (&v)[32],
                                                                 uint32_t (&q8)[8]) {
   float amax = 0.f;

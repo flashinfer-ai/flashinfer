@@ -162,6 +162,9 @@ def select_tp_mode(
             )
         return "4g_lsa"
 
+    if req == "4g_lsa":
+        raise RuntimeError(f"mode='4g_lsa' requires world <= 4; got world={world}")
+
     if world != 8:
         raise RuntimeError(
             f"SM120 Fused-TP supports world <= 4 or world == 8; got world={world}."
@@ -736,8 +739,11 @@ class TpMoELayer:
             )
         self.device = dev
         self.w: TpMoEWeights | None = None
+        self._w4a8_weights_ok = True
+        self._any_rank_padded = self.I_pad > self.I_real
         if weights is not None:
-            self.bind_weights(weights)
+            self.w = self._validate_weights(weights)
+        self._sync_w4a8_weights_ok(self.w, sync_padded=True)
         self.return_codec = parse_return_codec(return_codec)
         self.limit = float(swiglu_limit)
         self.pf = int(pf_bytes)
@@ -759,6 +765,7 @@ class TpMoELayer:
         self._empty_i64 = torch.empty(0, dtype=torch.int64, device=self.device)
         self._empty_f32 = torch.empty(0, dtype=torch.float32, device=self.device)
         self._closed = False
+        self._closing = False
 
         # Backend handles
         self._hier_handle: int | None = None
@@ -1063,10 +1070,42 @@ class TpMoELayer:
             )
         return weights
 
+    def _local_weights_support_w4a8_fastpath(self, w: TpMoEWeights | None) -> bool:
+        return w is None or not (
+            self.I_pad > self.I_real
+            and (w.w2_unpadded is None or w.w2_scale_unpadded is None)
+        )
+
+    def _sync_w4a8_weights_ok(
+        self, w: TpMoEWeights | None, *, sync_padded: bool = False
+    ) -> None:
+        local_ok = 1 if self._local_weights_support_w4a8_fastpath(w) else 0
+        local_no_pad = 0 if self.I_pad > self.I_real else 1
+        if self.world > 1 and dist.is_initialized():
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "TpMoELayer weight synchronization cannot run during CUDA graph capture."
+                )
+            if sync_padded:
+                flags = torch.tensor(
+                    [local_ok, local_no_pad], dtype=torch.int64, device=self.device
+                )
+                dist.all_reduce(flags, op=dist.ReduceOp.MIN, group=self.group)
+                local_ok = int(flags[0].item())
+                local_no_pad = int(flags[1].item())
+            else:
+                ok_t = torch.tensor([local_ok], dtype=torch.int64, device=self.device)
+                dist.all_reduce(ok_t, op=dist.ReduceOp.MIN, group=self.group)
+                local_ok = int(ok_t.item())
+        self._w4a8_weights_ok = bool(local_ok)
+        if sync_padded:
+            self._any_rank_padded = not bool(local_no_pad)
+
     def bind_weights(self, weights: TpMoEWeights) -> TpMoEWeights:
         """Bind default TP weights to this pooled TpMoELayer workspace."""
         validated = self._validate_weights(weights)
         self.w = validated
+        self._sync_w4a8_weights_ok(validated)
         return validated
 
     def _resolve_weights(self, weights: TpMoEWeights | None) -> TpMoEWeights:
@@ -1209,7 +1248,7 @@ class TpMoELayer:
         return T
 
     def _use_w4a8_fastpath(
-        self, ad: ActDtype, t_sel: int, weights: TpMoEWeights | None = None
+        self, ad: ActDtype, t_sel: int, *, weights: TpMoEWeights | None = None
     ) -> bool:
         if not (
             self._w4a8_buf is not None
@@ -1218,12 +1257,14 @@ class TpMoELayer:
             and t_sel <= 32
         ):
             return False
-        w = weights if weights is not None else self.w
-        if self.I_pad > self.I_real and (
-            w is None or w.w2_unpadded is None or w.w2_scale_unpadded is None
+        if weights is None or weights is self.w:
+            return bool(self._w4a8_weights_ok)
+        if self.world > 1 and (
+            getattr(self, "_any_rank_padded", False)
+            or (self.I_full % (self.world * 64) != 0)
         ):
             return False
-        return True
+        return self._local_weights_support_w4a8_fastpath(weights)
 
     def _launch_w4a8_lsa(
         self,
@@ -1320,6 +1361,8 @@ class TpMoELayer:
         grid: int = 0,
         weights: TpMoEWeights | None = None,
     ) -> torch.Tensor:
+        if self._closed or self._closing:
+            raise RuntimeError("TpMoELayer is closed or closing")
         w = self._resolve_weights(weights)
         T = int(topk_ids.shape[0])
         t_sel = self._resolve_t_sel(T, tokens_bound)
@@ -1362,7 +1405,7 @@ class TpMoELayer:
             )
             return out
 
-        if self._use_w4a8_fastpath(ad, t_sel, weights=w):
+        if self._use_w4a8_fastpath(ad, t_sel, weights=weights):
             if T > 0:
                 if x_act.numel() == 0 or x_sf.numel() == 0:
                     raise ValueError(
@@ -1441,6 +1484,8 @@ class TpMoELayer:
         weights: TpMoEWeights | None = None,
     ) -> torch.Tensor:
         """Single-launch fused BF16 -> MXFP4/MXFP8 input quantization + TP MoE."""
+        if self._closed or self._closing:
+            raise RuntimeError("TpMoELayer is closed or closing")
         w = self._resolve_weights(weights)
         T = int(x_bf16.shape[0])
         t_sel = self._resolve_t_sel(T, tokens_bound)
@@ -1483,7 +1528,7 @@ class TpMoELayer:
             )
             return out
 
-        if self._use_w4a8_fastpath(ad, t_sel, weights=w):
+        if self._use_w4a8_fastpath(ad, t_sel, weights=weights):
             x_c = x_bf16.contiguous() if T > 0 else self._empty_bf16
             return self._launch_w4a8_lsa(
                 out,
@@ -1571,9 +1616,33 @@ class TpMoELayer:
     def error(self) -> int:
         return self.status()[1]
 
+    def reset(self) -> None:
+        """Clear sticky LSA fault state and scratch accumulators on explicit recovery."""
+        if self._closed or self._closing:
+            raise RuntimeError("TpMoELayer is closed or closing")
+        if torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
+        for attr in ("_acc", "_tokcnt", "_f1cnt", "_gmap", "_w4a8_gmap"):
+            buf = getattr(self, attr, None)
+            if isinstance(buf, torch.Tensor):
+                buf.zero_()
+        if self._lsa_buf is not None:
+            off = self._lsa_offsets[7]
+            ctr = self._lsa_buf[off : off + 16 * 4].view(torch.int32)
+            ctr[2] = 0
+        if self._w4a8_buf is not None:
+            off = self._w4a8_offsets[13]
+            ctr = self._w4a8_buf[off : off + 16 * 4].view(torch.int32)
+            ctr[3] = 0
+        if torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
+        if self.world > 1 and dist.is_initialized():
+            dist.barrier(group=self.group)
+
     def destroy(self) -> None:
         if self._closed:
             return
+        self._closing = True
         if torch.cuda.is_available():
             torch.cuda.synchronize(self.device)
         if self._hier_handle is not None:
@@ -1621,6 +1690,8 @@ class TpMoELayer:
         ):
             if hasattr(self, attr):
                 setattr(self, attr, None)
+        self._closed = True
+        self._closing = False
 
 
 Sm120FusedTpMoELayer = TpMoELayer

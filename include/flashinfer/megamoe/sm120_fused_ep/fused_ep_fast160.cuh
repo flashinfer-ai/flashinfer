@@ -1510,7 +1510,10 @@ __global__ void __launch_bounds__(kFastThreads, 1)
         }
         int* const my_ef = reinterpret_cast<int*>(a.sym_local + a.off.lsa_exit_flag);
         for (int w = 0; w < W; ++w) {
-          if (w != a.rank) wait_ge_i32(my_ef + w, epoch, true);
+          if (w != a.rank && !wait_ge_i32(my_ef + w, epoch, true)) {
+            atomicCAS(&a.ctrl->err_code, 0, kErrExitWait);
+            atomicAdd(&a.ctrl->err_count, 1);
+          }
         }
       }
       __syncthreads();

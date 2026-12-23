@@ -28,6 +28,7 @@ from flashinfer.moe_ep.backends.mega.kernel.sm120.mxfp4_fused_ep import (
     KERNEL_NAME,
     ReturnCodec,
     Sm120Mxfp4FusedEpMegaKernelBackend,
+    UnifiedFusedEpLayer,
     gate_up_interleave_index,
     interleave_gate_up_inplace,
     interleave_gate_up_rows,
@@ -64,6 +65,17 @@ def test_registry_and_config_validation() -> None:
 
     with pytest.raises(ValueError, match="intermediate_size"):
         Sm120_Mxfp4_FusedEp_MegaMoeConfig(intermediate_size=100)
+    with pytest.raises(ValueError, match="top_k"):
+        Sm120_Mxfp4_FusedEp_MegaMoeConfig(top_k=9)
+    with pytest.raises(ValueError, match="Unknown transport"):
+        UnifiedFusedEpLayer(
+            group=None,
+            num_experts=8,
+            hidden=512,
+            intermediate=512,
+            top_k=2,
+            transport="bogus_transport",
+        )
     with pytest.raises(ValueError, match="activation"):
         Sm120_Mxfp4_FusedEp_MegaMoeConfig(activation="fp6")
     with pytest.raises(ValueError, match="transport"):

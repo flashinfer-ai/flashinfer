@@ -549,6 +549,18 @@ def format_unsupported_topology_error(
     )
 
 
+VALID_TRANSPORTS = (
+    "auto",
+    "all_gin",
+    "all_lsa",
+    "all_lsa_bar1",
+    "pxb_lsa_else_gin",
+    "lsa_where_reachable",
+    "socket_lsa_else_gin",
+    "hybrid_lsa_gin",
+)
+
+
 def resolve_gin_mask(
     mode: str,
     rank: int,
@@ -723,6 +735,13 @@ class UnifiedFusedEpLayer:
             raise ValueError(
                 f"Unknown zero_barrier={zero_barrier!r}; expected 'auto', True, or False"
             )
+        if transport not in VALID_TRANSPORTS:
+            raise ValueError(
+                f"Unknown transport={transport!r}; expected one of {VALID_TRANSPORTS}"
+            )
+        coerced_weights: EpWeights | None = (
+            EpWeights.coerce(weights) if weights is not None else None
+        )
 
         self.default_return_codec = parse_return_codec(
             return_codec, allow_lossy_return=allow_lossy_return
@@ -764,7 +783,8 @@ class UnifiedFusedEpLayer:
             int(num_logical_experts)
             if num_logical_experts is not None
             else (
-                int(getattr(weights, "num_logical_experts", 0) or 0) or int(num_experts)
+                int(getattr(coerced_weights, "num_logical_experts", 0) or 0)
+                or int(num_experts)
             )
         )
         if world > 1 and dist.is_initialized():
@@ -901,9 +921,7 @@ class UnifiedFusedEpLayer:
             has_gin=self.has_gin,
             selected_transport=self.selected_transport,
         )
-        self._bound_weights: EpWeights | None = (
-            EpWeights.coerce(weights) if weights is not None else None
-        )
+        self._bound_weights: EpWeights | None = coerced_weights
 
     @property
     def bound_weights(self) -> EpWeights | None:

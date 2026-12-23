@@ -32,6 +32,7 @@ import argparse
 import datetime
 import os
 import statistics
+from typing import Callable
 
 import torch
 import torch.distributed as dist
@@ -65,6 +66,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--routing", choices=("balanced", "skewed"), default="balanced")
     p.add_argument("--zipf-alpha", type=float, default=0.85)
     p.add_argument("--cold-l2", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--include-quant", action=argparse.BooleanOptionalAction, default=False
+    )
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--rounds", type=int, default=15)
     return p.parse_args()
@@ -109,6 +113,40 @@ def make_routes(
         torch.randn(m, topk, device="cuda", generator=gen), -1
     ).contiguous()
     return idx, w
+
+
+def _prequantize_bf16(
+    x: torch.Tensor, act_dtype: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, hidden = x.shape
+    xb = x.float().reshape(rows, hidden // 32, 32)
+    amax = xb.abs().amax(dim=-1).clamp_min(1e-12)
+    if act_dtype == "mxfp8":
+        exp = torch.ceil(torch.log2(amax / 448.0)).clamp(-127.0, 127.0)
+        x_sf = (exp.to(torch.int32) + 127).to(torch.uint8).contiguous()
+        x_act = (
+            (xb / torch.exp2(exp).unsqueeze(-1))
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+            .reshape(rows, hidden)
+            .contiguous()
+        )
+        return x_act, x_sf
+    exp = torch.ceil(torch.log2(amax / 6.0)).clamp(-127.0, 127.0)
+    x_sf = (exp.to(torch.int32) + 127).to(torch.uint8).contiguous()
+    scaled = xb / torch.exp2(exp).unsqueeze(-1)
+    mag_levels = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0],
+        device=x.device,
+        dtype=torch.float32,
+    )
+    sign = (scaled < 0).to(torch.uint8) << 3
+    mag_idx = (
+        (scaled.abs().unsqueeze(-1) - mag_levels).abs().argmin(dim=-1).to(torch.uint8)
+    )
+    nibbles = (sign | mag_idx).reshape(rows, hidden // 2, 2)
+    x_act = (nibbles[..., 0] | (nibbles[..., 1] << 4)).contiguous()
+    return x_act, x_sf
 
 
 def time_cudagraph(
@@ -171,12 +209,14 @@ def main() -> None:
     if rank == 0:
         print(
             f"SM120 {args.arm} Benchmark (world={world}, E={args.num_experts}, H={args.hidden}, "
-            f"I={args.intermediate}, K={args.top_k}, act={args.act_dtype}, routing={args.routing}, cold_l2={args.cold_l2})"
+            f"I={args.intermediate}, K={args.top_k}, act={args.act_dtype}, routing={args.routing}, "
+            f"cold_l2={args.cold_l2}, include_quant={args.include_quant})"
         )
         print(f"{'B/rank':>8} | {'max_rank_median_us':>18}")
         print("-" * 30)
 
     if args.arm == "fused_ep":
+        gen_w = torch.Generator(device=device).manual_seed(42 + rank)
         el = args.num_experts // world
         w13 = torch.randint(
             0,
@@ -184,7 +224,7 @@ def main() -> None:
             (el, 2 * args.intermediate, args.hidden // 2),
             dtype=torch.uint8,
             device=device,
-            generator=gen,
+            generator=gen_w,
         )
         w2 = torch.randint(
             0,
@@ -192,7 +232,7 @@ def main() -> None:
             (el, args.hidden, args.intermediate // 2),
             dtype=torch.uint8,
             device=device,
-            generator=gen,
+            generator=gen_w,
         )
         s13 = torch.randint(
             122,
@@ -200,7 +240,7 @@ def main() -> None:
             (el, 2 * args.intermediate, args.hidden // 32),
             dtype=torch.uint8,
             device=device,
-            generator=gen,
+            generator=gen_w,
         )
         s2 = torch.randint(
             122,
@@ -208,7 +248,7 @@ def main() -> None:
             (el, args.hidden, args.intermediate // 32),
             dtype=torch.uint8,
             device=device,
-            generator=gen,
+            generator=gen_w,
         )
         layer = MoEEpLayer(
             BootstrapConfig(
@@ -259,15 +299,32 @@ def main() -> None:
                     args.zipf_alpha,
                     gen,
                 )
-                layer.stage_inputs(
-                    MoEEpTensors(hidden_states=x, topk_ids=ids, topk_weights=w),
-                    compile_tokens_per_rank=b,
-                )
+                tensors = MoEEpTensors(hidden_states=x, topk_ids=ids, topk_weights=w)
                 out_buf = torch.empty(
                     (b, args.hidden), dtype=torch.bfloat16, device=device
                 )
+                if args.include_quant:
+
+                    def _run_ep(
+                        tensors_in: MoEEpTensors = tensors,
+                        batch_val: int = b,
+                        output_buf: torch.Tensor = out_buf,
+                    ) -> None:
+                        layer.stage_inputs(
+                            tensors_in, compile_tokens_per_rank=batch_val
+                        )
+                        layer.compute_staged(output=output_buf)
+
+                    run_ep: Callable[[], None] = _run_ep
+                else:
+                    layer.stage_inputs(tensors, compile_tokens_per_rank=b)
+
+                    def _run_ep_staged(output_buf: torch.Tensor = out_buf) -> None:
+                        layer.compute_staged(output=output_buf)
+
+                    run_ep = _run_ep_staged
                 med = time_cudagraph(
-                    lambda: layer.compute_staged(output=out_buf),
+                    run_ep,
                     flush,
                     args.warmup,
                     args.rounds,
@@ -277,14 +334,14 @@ def main() -> None:
         finally:
             layer.destroy()
     else:
-        gen_tp = torch.Generator(device=device).manual_seed(42)
+        gen_w = torch.Generator(device=device).manual_seed(42)
         w1f = torch.randint(
             0,
             256,
             (args.num_experts, 2 * args.intermediate, args.hidden // 2),
             dtype=torch.uint8,
             device=device,
-            generator=gen_tp,
+            generator=gen_w,
         )
         w2f = torch.randint(
             0,
@@ -292,7 +349,7 @@ def main() -> None:
             (args.num_experts, args.hidden, args.intermediate // 2),
             dtype=torch.uint8,
             device=device,
-            generator=gen_tp,
+            generator=gen_w,
         )
         s1f = torch.randint(
             122,
@@ -300,7 +357,7 @@ def main() -> None:
             (args.num_experts, 2 * args.intermediate, args.hidden // 32),
             dtype=torch.uint8,
             device=device,
-            generator=gen_tp,
+            generator=gen_w,
         )
         s2f = torch.randint(
             122,
@@ -308,7 +365,7 @@ def main() -> None:
             (args.num_experts, args.hidden, args.intermediate // 32),
             dtype=torch.uint8,
             device=device,
-            generator=gen_tp,
+            generator=gen_w,
         )
         tp_w = reslice_ep_to_tp(
             [(w1f, s1f, w2f, s2f)],
@@ -354,10 +411,49 @@ def main() -> None:
                 out_buf = torch.empty(
                     (b, args.hidden), dtype=torch.bfloat16, device=device
                 )
+                if args.include_quant:
+
+                    def _run_tp_bf16(
+                        x_in: torch.Tensor = x,
+                        ids_in: torch.Tensor = ids,
+                        w_in: torch.Tensor = w,
+                        output_buf: torch.Tensor = out_buf,
+                        batch_val: int = b,
+                    ) -> None:
+                        tp_layer.forward_bf16(
+                            x_in,
+                            ids_in,
+                            w_in,
+                            out=output_buf,
+                            act_dtype=args.act_dtype,
+                            tokens_bound=batch_val,
+                        )
+
+                    run_tp: Callable[[], None] = _run_tp_bf16
+                else:
+                    x_act, x_sf = _prequantize_bf16(x, args.act_dtype)
+
+                    def _run_tp_prequant(
+                        x_act_in: torch.Tensor = x_act,
+                        x_sf_in: torch.Tensor = x_sf,
+                        ids_in: torch.Tensor = ids,
+                        w_in: torch.Tensor = w,
+                        output_buf: torch.Tensor = out_buf,
+                        batch_val: int = b,
+                    ) -> None:
+                        tp_layer.forward(
+                            x_act_in,
+                            x_sf_in,
+                            ids_in,
+                            w_in,
+                            out=output_buf,
+                            act_dtype=args.act_dtype,
+                            tokens_bound=batch_val,
+                        )
+
+                    run_tp = _run_tp_prequant
                 med = time_cudagraph(
-                    lambda: tp_layer.forward_bf16(
-                        x, ids, w, out=out_buf, act_dtype=args.act_dtype, tokens_bound=b
-                    ),
+                    run_tp,
                     flush,
                     args.warmup,
                     args.rounds,

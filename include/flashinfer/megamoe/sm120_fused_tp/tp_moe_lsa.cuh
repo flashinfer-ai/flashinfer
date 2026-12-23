@@ -896,7 +896,8 @@ __global__ void __launch_bounds__(kThreads, TPMOE_V4_MIN_BLOCKS) tp_moe_v4_kerne
 
   if (a.stamps && threadIdx.x < 16) s_st[threadIdx.x] = (threadIdx.x == 0) ? gtime() : 0ull;
   if (threadIdx.x == 0) {
-    s_ok = 1;
+    const int sticky_err = ld_acq_gpu_i32(a.ctr + kCtrErr);
+    s_ok = (sticky_err == 0) ? 1 : 0;
     const int ep = static_cast<int>(*reinterpret_cast<volatile unsigned*>(a.ctr + kCtrEpoch) + 1u);
     s_epoch = ep;
     const unsigned long long ep_prev =
@@ -912,8 +913,8 @@ __global__ void __launch_bounds__(kThreads, TPMOE_V4_MIN_BLOCKS) tp_moe_v4_kerne
             pool_row_bytes(H, kAct),
             size_t(ep & 1) * W * TCAP * H};
   }
-  if (blockIdx.x == 0 && threadIdx.x == 0) a.ctr[kCtrErr] = 0;
   __syncthreads();
+  if (!s_ok) return;
 
   int* const ctr = a.ctr;
   Map* const gmap = a.gmap;

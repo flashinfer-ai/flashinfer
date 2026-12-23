@@ -68,8 +68,8 @@ class Sm120_Mxfp4_FusedEp_MegaMoeConfig:
             raise ValueError(
                 f"intermediate_size must be a positive multiple of 128, got {self.intermediate_size}"
             )
-        if not (1 <= self.top_k <= 16):
-            raise ValueError(f"top_k must be in [1, 16], got {self.top_k}")
+        if not (1 <= self.top_k <= 8):
+            raise ValueError(f"top_k must be in [1, 8], got {self.top_k}")
         if self.activation not in ACTIVATIONS:
             raise ValueError(
                 f"activation must be one of {ACTIVATIONS}, got {self.activation!r}"

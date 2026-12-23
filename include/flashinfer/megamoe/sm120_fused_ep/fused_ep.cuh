@@ -1153,9 +1153,11 @@ __device__ __forceinline__ int atomic_inc_smem_agg(int* base, int idx) {
 #endif
 #if !defined(FUSED_EP_ONLY_TMA128) && !defined(FUSED_EP_ONLY_TMA160) && \
     !defined(FUSED_EP_ONLY_TMA256)
-#include "fused_ep_mid128.cuh"
-#include "fused_ep_mid64.cuh"
+// clang-format off
 #include "fused_ep_small.cuh"
+#include "fused_ep_mid64.cuh"
+#include "fused_ep_mid128.cuh"
+// clang-format on
 #if !defined(FUSED_EP_SKIP_TMA128)
 #include "fused_ep_tma128.cuh"
 #endif
@@ -4735,7 +4737,10 @@ __global__ void __launch_bounds__(kThreads, 1)
           }
           int* const my_ef = reinterpret_cast<int*>(a.sym_local + a.off.lsa_exit_flag);
           for (int w = 0; w < W; ++w) {
-            if (w != a.rank) wait_ge_i32(my_ef + w, epoch, true);
+            if (w != a.rank && !wait_ge_i32(my_ef + w, epoch, true)) {
+              atomicCAS(&a.ctrl->err_code, 0, kErrExitWait);
+              atomicAdd(&a.ctrl->err_count, 1);
+            }
           }
         }
         __syncthreads();

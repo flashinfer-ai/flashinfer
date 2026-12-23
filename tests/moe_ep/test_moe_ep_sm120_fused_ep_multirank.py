@@ -127,6 +127,28 @@ def _reference_moe_fp32(
     return out
 
 
+def _assert_parity(
+    out: torch.Tensor, ref: torch.Tensor, activation: str, label: str
+) -> None:
+    out_f = out.float()
+    cos = float(
+        torch.nn.functional.cosine_similarity(
+            out_f.reshape(-1), ref.reshape(-1), dim=0
+        ).item()
+    )
+    ref_norm = ref.norm().clamp_min(1e-6)
+    norm_ratio = float((out_f.norm() / ref_norm).item())
+    rel_l2 = float(((out_f - ref).norm() / ref_norm).item())
+    if activation == "mxfp8":
+        assert cos >= 0.99, f"{label} cos={cos}"
+        assert 0.85 <= norm_ratio <= 1.15, f"{label} norm_ratio={norm_ratio}"
+        assert rel_l2 < 0.16, f"{label} rel_l2={rel_l2}"
+    else:
+        assert cos >= 0.94, f"{label} cos={cos}"
+        assert 0.75 <= norm_ratio <= 1.25, f"{label} norm_ratio={norm_ratio}"
+        assert rel_l2 < 0.38, f"{label} rel_l2={rel_l2}"
+
+
 @pytest.mark.parametrize("activation", ["mxfp8", "mxfp4"])
 @pytest.mark.parametrize("scale_layout", [1, 0])
 def test_sm120_fused_ep_reference_parity_and_changing_input_cudagraph(
@@ -233,12 +255,7 @@ def test_sm120_fused_ep_reference_parity_and_changing_input_cudagraph(
         ref_a = _reference_moe_fp32(
             x_a, ids_a, w_a, w13_f, w2_f, swiglu_limit=swiglu_limit
         )
-        cos_a = float(
-            torch.nn.functional.cosine_similarity(
-                out_a.float().reshape(-1), ref_a.reshape(-1), dim=0
-            ).item()
-        )
-        assert cos_a >= (0.99 if activation == "mxfp8" else 0.94), f"cos_a={cos_a}"
+        _assert_parity(out_a, ref_a, activation, "ep_a")
         assert layer._kernel.protocol_error(layer._workspace) == 0
 
         # Capture CUDA Graph on input A, then stage DIFFERENT input B (fresh tensor address!) and replay (P0-3)
@@ -280,14 +297,7 @@ def test_sm120_fused_ep_reference_parity_and_changing_input_cudagraph(
         ref_b = _reference_moe_fp32(
             x_b, ids_b, w_b, w13_f, w2_f, swiglu_limit=swiglu_limit
         )
-        cos_b = float(
-            torch.nn.functional.cosine_similarity(
-                out_g.float().reshape(-1), ref_b.reshape(-1), dim=0
-            ).item()
-        )
-        assert cos_b >= (0.99 if activation == "mxfp8" else 0.94), (
-            f"changing-input replay cos_b={cos_b}"
-        )
+        _assert_parity(out_g, ref_b, activation, "changing-input replay ep_b")
         assert not torch.allclose(out_g, out_a, rtol=1e-2, atol=1e-2)
         del graph
 
@@ -330,13 +340,6 @@ def test_sm120_fused_ep_reference_parity_and_changing_input_cudagraph(
             ref_u = _reference_moe_fp32(
                 x_u, ids_u, w_u, w13_f, w2_f, swiglu_limit=swiglu_limit
             )
-            cos_u = float(
-                torch.nn.functional.cosine_similarity(
-                    out_u.float().reshape(-1), ref_u.reshape(-1), dim=0
-                ).item()
-            )
-            assert cos_u >= (0.99 if activation == "mxfp8" else 0.94), (
-                f"unequal-rank cos_u={cos_u}"
-            )
+            _assert_parity(out_u, ref_u, activation, "unequal-rank ep_u")
     finally:
         layer.destroy()
