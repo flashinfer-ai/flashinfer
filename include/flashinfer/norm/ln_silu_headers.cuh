@@ -342,6 +342,7 @@ struct Vec {
   using Alias_type = union {
     Vec_type vec;
     Elt_type elt[NUM_ELT];
+    uint8_t bytes[BYTES];
   };
 
   Alias_type data;
@@ -368,6 +369,42 @@ struct Vec {
 
   inline __device__ void store_to(void* base_ptr, const size_t idx) {
     static_cast<Vec_type*>(base_ptr)[idx] = this->data.vec;
+  }
+
+  inline __device__ void load_from_unaligned(const void* base_ptr, const size_t idx) {
+    const char* byte_ptr = static_cast<const char*>(base_ptr) + idx * BYTES;
+    if ((reinterpret_cast<uintptr_t>(byte_ptr) & (alignof(Vec_type) - 1)) == 0) {
+      this->data.vec = *reinterpret_cast<const Vec_type*>(byte_ptr);
+    } else if ((reinterpret_cast<uintptr_t>(byte_ptr) & (alignof(Elt_type) - 1)) == 0) {
+      const Elt_type* elt_ptr = reinterpret_cast<const Elt_type*>(byte_ptr);
+#pragma unroll
+      for (int it = 0; it < NUM_ELT; it++) {
+        this->data.elt[it] = elt_ptr[it];
+      }
+    } else {
+#pragma unroll
+      for (int it = 0; it < BYTES; it++) {
+        this->data.bytes[it] = static_cast<uint8_t>(byte_ptr[it]);
+      }
+    }
+  }
+
+  inline __device__ void store_to_unaligned(void* base_ptr, const size_t idx) {
+    char* byte_ptr = static_cast<char*>(base_ptr) + idx * BYTES;
+    if ((reinterpret_cast<uintptr_t>(byte_ptr) & (alignof(Vec_type) - 1)) == 0) {
+      *reinterpret_cast<Vec_type*>(byte_ptr) = this->data.vec;
+    } else if ((reinterpret_cast<uintptr_t>(byte_ptr) & (alignof(Elt_type) - 1)) == 0) {
+      Elt_type* elt_ptr = reinterpret_cast<Elt_type*>(byte_ptr);
+#pragma unroll
+      for (int it = 0; it < NUM_ELT; it++) {
+        elt_ptr[it] = this->data.elt[it];
+      }
+    } else {
+#pragma unroll
+      for (int it = 0; it < BYTES; it++) {
+        byte_ptr[it] = static_cast<char>(this->data.bytes[it]);
+      }
+    }
   }
 
   inline __device__ void operator+=(const Vec<ELT_TYPE, NUM_ELT>& rhs) {
@@ -562,6 +599,7 @@ struct PersistentLnParamsBase {
   // Input is interpreted as matrix and we normalize across columns.
   int rows = 0;
   int cols = 0;
+  int64_t x_row_stride = 0;
   int batchSize = 1;  // For AdaLN
   int seqLen = 1;     // For AdaLN
 
@@ -587,6 +625,8 @@ struct PersistentLnParamsBase {
 struct PersistentLnFwdParams : public PersistentLnParamsBase {
   // Output of LN FWD.
   void* z = nullptr;
+  int64_t z_row_stride = 0;
+  int64_t scale_row_stride = 0;
 
   void* beta = nullptr;
   float epsilon = 0.f;
@@ -1588,7 +1628,7 @@ class BlockScaleRowHelper<Cvec, Ovec, 32> : private BlockScaleHelperBase<Cvec, O
  public:
   __device__ BlockScaleRowHelper() = default;
 
-  template <typename IOvec>
+  template <bool ALIGNED = true, typename IOvec>
   __device__ void blockQuantizeStore(const IOvec& z_math, void* sf_ptr, index_t sf_idx, void* z_ptr,
                                      index_t z_idx) {
     const index_t group_id = lane / GROUP_SIZE;
@@ -1642,12 +1682,20 @@ class BlockScaleRowHelper<Cvec, Ovec, 32> : private BlockScaleHelperBase<Cvec, O
       sf_out.data.elt[jt] = float_to_e8m0(__shfl_sync(0xffffffff, sf, jt * GROUP_SIZE));
     }
     if (lane == 0) {
-      sf_out.store_to(sf_ptr, sf_idx);
+      if constexpr (ALIGNED) {
+        sf_out.store_to(sf_ptr, sf_idx);
+      } else {
+        sf_out.store_to_unaligned(sf_ptr, sf_idx);
+      }
     }
     // No need to check for 0x00 - scale() now clamps to FLT_MIN which converts to 0x01
     float scale = e8m0_to_float(sf_out.data.elt[0]);
     Ovec z_row_scaled = Base::vecDivideAndCast(z_math, scale);
-    z_row_scaled.store_to(z_ptr, z_idx);
+    if constexpr (ALIGNED) {
+      z_row_scaled.store_to(z_ptr, z_idx);
+    } else {
+      z_row_scaled.store_to_unaligned(z_ptr, z_idx);
+    }
   }
 
  private:
@@ -1858,6 +1906,7 @@ class BlockScaleRowHelper<Cvec, Ovec, 16> : private BlockScaleHelperBase<Cvec, O
  public:
   __device__ BlockScaleRowHelper() = default;
 
+  template <bool ALIGNED = true>
   __device__ void blockQuantizeStore(const Cvec& z_math, void* sf_ptr, index_t sf_idx, void* z_ptr,
                                      index_t z_idx) {
     // 1. compute scaling factor
@@ -1891,7 +1940,11 @@ class BlockScaleRowHelper<Cvec, Ovec, 16> : private BlockScaleHelperBase<Cvec, O
       sf_out.data.elt[jt] = Base::fp32ToE4M3(__shfl_sync(0xffffffff, sf, jt * GROUP_SIZE));
     }
     if (lane == 0) {
-      sf_out.store_to(sf_ptr, sf_idx);
+      if constexpr (ALIGNED) {
+        sf_out.store_to(sf_ptr, sf_idx);
+      } else {
+        sf_out.store_to_unaligned(sf_ptr, sf_idx);
+      }
     }
 
     // TODO: can consider doing something like the following to remove the need for a shuffle loop
@@ -1918,7 +1971,11 @@ class BlockScaleRowHelper<Cvec, Ovec, 16> : private BlockScaleHelperBase<Cvec, O
       z_row_scaled.data.elt[0] |= adjacent_val << 4U;
     }
     if (lane % 2 == 0) {
-      z_row_scaled.store_to(z_ptr, z_idx / 2);
+      if constexpr (ALIGNED) {
+        z_row_scaled.store_to(z_ptr, z_idx / 2);
+      } else {
+        z_row_scaled.store_to_unaligned(z_ptr, z_idx / 2);
+      }
     }
   }
 
