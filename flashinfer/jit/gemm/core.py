@@ -32,16 +32,8 @@ from ..core import (
     sm107a_nvcc_flags,
     current_compilation_context,
 )
-from ..cubin_loader import (
-    get_artifact,
-    get_meta_hash,
-    ensure_symlink,
-    stage_export_headers,
-    verify_symlinked_headers,
-)
-from ..cpp_ext import is_windows
+from ..cubin_loader import get_artifact, get_meta_hash, prepare_export_headers
 from ..utils import dtype_cutlass_map, filename_safe_dtype_map, write_if_different
-from ..windows_header_overlay import get_windows_header_overlay
 
 GEMM_EXPORT_HEADERS = [
     "Enums.h",
@@ -760,35 +752,17 @@ def _trtllm_gen_gemm_include_paths(
     )
     assert metainfo, "flashinferMetaInfo.h not found"
 
-    gemm_export_path = f"{include_path}/trtllmGen_gemm_export"
-    for header in GEMM_EXPORT_HEADERS:
-        h = get_artifact(
-            f"{gemm_export_path}/{header}", get_meta_hash(checksum, header)
-        )
-        assert h, f"{header} not found"
-
-    source = jit_env.FLASHINFER_CUBIN_DIR / gemm_export_path
-    verify_symlinked_headers(source, GEMM_EXPORT_HEADERS, checksum)
-    prefix = "flashinfer/trtllm/gemm/trtllmGen_gemm_export"
     gen_root = jit_env.FLASHINFER_GEN_SRC_DIR / "trtllm_export" / module_name
-    if is_windows:
-        include_root = get_windows_header_overlay(
-            source, module_name, GEMM_EXPORT_HEADERS, Path(prefix).parts
-        )
-    else:
-        # A digest in the compiler command makes Ninja rebuild on A -> B -> A.
-        include_root = stage_export_headers(
-            source,
-            GEMM_EXPORT_HEADERS,
-            jit_env.FLASHINFER_GEN_SRC_DIR,
-            include_prefix=prefix,
-        )
-        verify_symlinked_headers(include_root / prefix, GEMM_EXPORT_HEADERS, checksum)
-        # Keep the per-module link for readers outside this build.
-        ensure_symlink(gen_root / prefix, include_root / prefix)
-
+    include_root = prepare_export_headers(
+        f"{include_path}/trtllmGen_gemm_export",
+        GEMM_EXPORT_HEADERS,
+        "flashinfer/trtllm/gemm/trtllmGen_gemm_export",
+        checksum=checksum,
+        module_name=module_name,
+        gen_root=gen_root,
+    )
     return [
-        *([include_root] if include_root is not None else []),
+        include_root,
         gen_root,
         jit_env.FLASHINFER_GEN_SRC_DIR,
         jit_env.FLASHINFER_CUBIN_DIR,

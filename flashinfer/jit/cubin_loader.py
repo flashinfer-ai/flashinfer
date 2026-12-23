@@ -31,8 +31,10 @@ import filelock
 if TYPE_CHECKING:
     import requests  # type: ignore[import-untyped]
 
+from . import env as jit_env
 from .core import logger
 from .env import FLASHINFER_CUBIN_DIR
+from .windows_header_overlay import get_windows_header_overlay
 
 # This is the storage path for the cubins, it can be replaced
 # with a local path for testing.
@@ -417,7 +419,7 @@ def stage_export_headers(
 
 def verify_symlinked_headers(
     symlink_path: Union[str, pathlib.Path],
-    headers: list,
+    headers: Sequence[str],
     checksums: bytes,
 ) -> None:
     """Verify that headers accessible through the symlink match expected checksums.
@@ -447,6 +449,37 @@ def verify_symlinked_headers(
                 f"This can happen after switching branches. "
                 f"Try clearing the cache: rm -rf {FLASHINFER_CUBIN_DIR}"
             )
+
+
+def prepare_export_headers(
+    export_path: str,
+    headers: Sequence[str],
+    include_prefix: str,
+    *,
+    checksum: bytes,
+    module_name: str,
+    gen_root: pathlib.Path,
+) -> pathlib.Path:
+    """Fetch and verify TRT-LLM export headers and return their compiler include root."""
+    for header in headers:
+        h = get_artifact(f"{export_path}/{header}", get_meta_hash(checksum, header))
+        assert h, f"{header} not found"
+    source = jit_env.FLASHINFER_CUBIN_DIR / export_path
+    verify_symlinked_headers(source, headers, checksum)
+    overlay = get_windows_header_overlay(
+        source, module_name, headers, pathlib.Path(include_prefix).parts
+    )
+    if overlay is not None:
+        return overlay
+
+    # Put the digest on the compiler command line so Ninja rebuilds on A -> B -> A.
+    include_root = stage_export_headers(
+        source, headers, jit_env.FLASHINFER_GEN_SRC_DIR, include_prefix=include_prefix
+    )
+    verify_symlinked_headers(include_root / include_prefix, headers, checksum)
+    # Keep the existing link for readers outside this build.
+    ensure_symlink(gen_root / include_prefix, include_root / include_prefix)
+    return include_root
 
 
 def convert_to_ctypes_char_p(data: bytes):

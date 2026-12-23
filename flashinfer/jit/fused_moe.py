@@ -35,22 +35,14 @@ from .cpp_ext import (
     get_cuda_path,
     host_compiler_is_gcc,
     is_cuda_version_at_least,
-    is_windows,
 )
-from .cubin_loader import (
-    get_artifact,
-    get_meta_hash,
-    ensure_symlink,
-    stage_export_headers,
-    verify_symlinked_headers,
-)
+from .cubin_loader import get_artifact, get_meta_hash, prepare_export_headers
 from .gemm.cutlass.generate_kernels import generate_gemm_operations
 from .trtllm_gen_metainfo import (
     BLACKWELL_CUBIN_ARCHS,
     RUBIN_CUBIN_ARCHS,
     write_filtered_metainfo,
 )
-from .windows_header_overlay import get_windows_header_overlay
 
 
 def _should_enable_sm90_moe_prebuilt_d_descriptor() -> bool:
@@ -136,32 +128,15 @@ BMM_EXPORT_HEADERS = [
 
 def get_bmm_export_include_dir(
     checksum: bytes, module_name: str, gen_root: Path
-) -> Optional[Path]:
-    """Prepare the BMM headers shared by moe_utils and fused MoE."""
-    bmm_export_path = f"{ArtifactPath.TRTLLM_GEN_BMM}/include/trtllmGen_bmm_export"
-    for header in BMM_EXPORT_HEADERS:
-        h = get_artifact(f"{bmm_export_path}/{header}", get_meta_hash(checksum, header))
-        assert h, f"{header} not found"
-    source = jit_env.FLASHINFER_CUBIN_DIR / bmm_export_path
-    verify_symlinked_headers(source, BMM_EXPORT_HEADERS, checksum)
-    prefix = "flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export"
-    if is_windows:
-        return get_windows_header_overlay(
-            source, module_name, BMM_EXPORT_HEADERS, Path(prefix).parts
-        )
-
-    # Put the digest on the compiler command line. Switching back to an older
-    # snapshot must invalidate Ninja objects even when its headers predate them.
-    include_root = stage_export_headers(
-        source,
+) -> Path:
+    return prepare_export_headers(
+        f"{ArtifactPath.TRTLLM_GEN_BMM}/include/trtllmGen_bmm_export",
         BMM_EXPORT_HEADERS,
-        jit_env.FLASHINFER_GEN_SRC_DIR,
-        include_prefix=prefix,
+        "flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export",
+        checksum=checksum,
+        module_name=module_name,
+        gen_root=gen_root,
     )
-    verify_symlinked_headers(include_root / prefix, BMM_EXPORT_HEADERS, checksum)
-    # Keep the existing link for readers outside this build.
-    ensure_symlink(gen_root / prefix, include_root / prefix)
-    return include_root
 
 
 def _alphamoe_nvfp4_sm100_nvcc_flags() -> List[str]:
@@ -596,7 +571,7 @@ def trtllm_gen_fused_moe_build_inputs(
         *nvcc_flags,
     ]
     include_paths: List[Union[str, Path]] = [
-        *([export_include] if export_include is not None else []),
+        export_include,
         # Keep the unfiltered artifact manifest off the search path.
         gen_root,
         jit_env.FLASHINFER_GEN_SRC_DIR,
@@ -632,19 +607,9 @@ def gen_trtllm_gen_routing_module() -> JitSpec:
         f"{ArtifactPath.TRTLLM_GEN_BMM}/checksums.txt", CheckSumHash.TRTLLM_GEN_BMM
     )
     assert checksum, "Failed to get checksums.txt"
-    bmm_export_path = f"{ArtifactPath.TRTLLM_GEN_BMM}/include/trtllmGen_bmm_export"
-    for header in BMM_EXPORT_HEADERS:
-        h = get_artifact(f"{bmm_export_path}/{header}", get_meta_hash(checksum, header))
-        assert h, f"{header} not found"
-    symlink_path = (
-        jit_env.FLASHINFER_CUBIN_DIR
-        / "flashinfer"
-        / "trtllm"
-        / "batched_gemm"
-        / "trtllmGen_bmm_export"
-    )
-    ensure_symlink(symlink_path, jit_env.FLASHINFER_CUBIN_DIR / bmm_export_path)
-    verify_symlinked_headers(symlink_path, BMM_EXPORT_HEADERS, checksum)
+    module_name = "trtllm_gen_routing"
+    gen_root = jit_env.FLASHINFER_GEN_SRC_DIR / "trtllm_export" / module_name
+    export_include = get_bmm_export_include_dir(checksum, module_name, gen_root)
 
     nvcc_flags = [
         "-DTLLM_GEN_EXPORT_INTERFACE",
@@ -657,7 +622,7 @@ def gen_trtllm_gen_routing_module() -> JitSpec:
     )
 
     return gen_jit_spec(
-        "trtllm_gen_routing",
+        module_name,
         [
             jit_env.FLASHINFER_CSRC_DIR / "trtllm_fused_moe_routing_binding.cu",
             jit_env.FLASHINFER_CSRC_DIR
@@ -679,6 +644,7 @@ def gen_trtllm_gen_routing_module() -> JitSpec:
         ],
         extra_cuda_cflags=nvcc_flags,
         extra_include_paths=[
+            export_include,
             jit_env.FLASHINFER_CSRC_DIR,
             jit_env.FLASHINFER_CSRC_DIR / "nv_internal",
             jit_env.FLASHINFER_CSRC_DIR / "nv_internal/include",

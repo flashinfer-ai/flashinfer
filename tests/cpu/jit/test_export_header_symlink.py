@@ -39,6 +39,7 @@ GEMM = (
 MODULES = {
     moe_utils.gen_moe_utils_module: BMM,
     fused_moe.gen_trtllm_gen_fused_moe_sm100_module: BMM,
+    fused_moe.gen_trtllm_gen_routing_module: BMM,
     gemm.gen_trtllm_gen_gemm_module: GEMM,
     gemm.gen_trtllm_low_latency_gemm_module: GEMM,
 }
