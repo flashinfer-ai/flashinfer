@@ -3387,6 +3387,10 @@ def get_gemm_sm100_module_cutlass_fp8():
 
     def cutlass_fp8_gemm_runner():
         class CutlassFp8GemmRunner(TunableRunner):
+            def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+                # inputs: a, b, scale_a, scale_b, out, workspace
+                return (inputs[4].dtype,)
+
             def get_valid_tactics(
                 self,
                 inputs: List[torch.Tensor],
@@ -3453,6 +3457,10 @@ def get_gemm_sm100_module_cutlass_bf16():
 
     def cutlass_bf16_gemm_runner():
         class CutlassBf16GemmRunner(TunableRunner):
+            def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+                # inputs: a, b, bias, pdl, out, workspace
+                return (inputs[4].dtype,)
+
             def get_valid_tactics(
                 self,
                 inputs: List[torch.Tensor],
