@@ -18,7 +18,11 @@ import pytest
 import torch
 
 import flashinfer
-from flashinfer.utils import get_compute_capability, log2e
+from flashinfer.utils import (
+    get_compute_capability,
+    get_shared_bytes_per_block_optin,
+    log2e,
+)
 
 
 def head_dim_512_supported() -> bool:
@@ -501,8 +505,9 @@ def test_ragged_fp8_calibration_scales(q_dtype, kv_dtype, causal, k_scale, v_sca
 # launcher picks the kernel from shared-memory capacity: on ~100 KB-per-SM GPUs
 # (SM120/121, SM86/89) head_dim 256 takes the dequantize-on-load path, while
 # head_dim 128 and GPUs with more shared memory keep the repack path, so this
-# test only covers the new path on those small-smem GPUs. Lengths and page
-# sizes are chosen so that tiles end mid-page and mid-tile.
+# test only covers the new path on those small-smem GPUs. There the new path
+# runs the 16-bit-KV kernel's tiles, so the outputs must match bit for bit.
+# Lengths and page sizes are chosen so that tiles end mid-page and mid-tile.
 # ---------------------------------------------------------------------------
 
 
@@ -572,7 +577,10 @@ def test_long_paged_prefill_fp8_kv_matches_16bit_kv(
 
     o_fp8 = run(kv_fp8)
     o_16bit = run(kv_fp8.to(q_dtype))
-    torch.testing.assert_close(o_fp8, o_16bit, atol=2e-3, rtol=2e-3)
+    smem = get_shared_bytes_per_block_optin(device)
+    dequant_on_load = head_dim == 256 and 96 * 1024 <= smem < 128 * 1024
+    tol = 0 if dequant_on_load else 2e-3
+    torch.testing.assert_close(o_fp8, o_16bit, atol=tol, rtol=tol)
 
 
 if __name__ == "__main__":
