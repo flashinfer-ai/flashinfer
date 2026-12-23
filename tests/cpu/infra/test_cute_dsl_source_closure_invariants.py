@@ -50,14 +50,25 @@ def test_hash_source_files_fast_path_and_invalidation(tmp_path, monkeypatch):
     monkeypatch.setenv("FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY", "1")
     sa._import_closure.cache_clear()
 
+    version_kernel = pkg / "version_kernel.py"
+    version_kernel.write_text("from flashinfer.version import __version__\n")
+
     k = str(kernel.resolve())
+    vk = str(version_kernel.resolve())
     h_single = sa._hash_source_files((k,))
     assert h_single == sa._hash_source_files((k, k))
-    assert sa._hash_source_files((str(link),)) != ""
+    h_link = sa._hash_source_files((str(link),))
+    assert h_link != ""
+    assert h_link == sa._hash_source_files((str(link), k))
     assert sa._hash_source_files((str((pkg / "version.py").resolve()),)) != h_single
+
+    h_version_kernel = sa._hash_source_files((vk,))
+    (pkg / "version.py").write_text("__version__ = '1'\n")
+    assert sa._hash_source_files((vk,)) == h_version_kernel
 
     (pkg / "helper.py").write_text("val = 2\n")
     h_helper = sa._hash_source_files((k,))
     assert h_helper != h_single
+    assert sa._hash_source_files((str(link),)) != h_link
     (pkg / "__init__.py").write_text("from .helper import val\nX = 1\n")
     assert sa._hash_source_files((k,)) != h_helper
