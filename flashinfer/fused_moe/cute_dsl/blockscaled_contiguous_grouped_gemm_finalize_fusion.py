@@ -285,13 +285,6 @@ def _get_compiled_finalize_kernel(
                     "are only supported by the Blackwell finalize grouped GEMM "
                     "kernel."
                 )
-            if use_a_per_token_scale:
-                raise NotImplementedError(
-                    "use_a_per_token_scale (per-token activation scale) is "
-                    "not supported by the Rubin (SM107) finalize grouped "
-                    "GEMM kernel yet: its wrapper has no "
-                    "a_per_token_scale_ptr parameter."
-                )
             if final_scale_dtype is not cutlass.Float32:
                 # The Rubin kernel hardcodes self.final_scale_dtype =
                 # cutlass.Float32; its can_implement never sees this dtype.
@@ -309,6 +302,7 @@ def _get_compiled_finalize_kernel(
                 topK=topk,
                 enable_pdl=enable_pdl,
                 use_fused_finalize=use_fused_finalize,
+                use_a_per_token_scale=use_a_per_token_scale,
             )
             wrapper_fn = gemm_rubin.wrapper  # type: ignore[attr-defined]
         else:
@@ -368,6 +362,11 @@ def _get_compiled_finalize_kernel(
             **({} if is_rubin else {"options": "--enable-tvm-ffi"}),
             # Rubin strides must be runtime Int64s, not Python constexprs.
             **({"c_stride_row": cutlass.Int64(0)} if is_rubin else {}),
+            **(
+                {"a_per_token_scale_ptr": a_per_token_scale_ptr}
+                if is_rubin and use_a_per_token_scale
+                else {}
+            ),
         )
 
         # CuTe compiler options are shared across kernels in this process.
@@ -815,6 +814,11 @@ def blockscaled_contiguous_grouped_gemm_finalize_fusion(
             stream=stream,
             # Match the runtime stride traced by the Rubin wrapper.
             **({"c_stride_row": c_stride_row_val} if is_rubin else {}),
+            **(
+                {"a_per_token_scale_ptr": a_per_token_scale_ptr}
+                if is_rubin and use_a_per_token_scale
+                else {}
+            ),
         )
     else:
         compiled_gemm(

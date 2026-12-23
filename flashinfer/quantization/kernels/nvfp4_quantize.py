@@ -41,6 +41,8 @@ import cutlass.pipeline as pipeline
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 import torch
 from cutlass import Float32, Int32, Int64, Uint8, Uint32
+from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass._mlir.dialects import llvm
 
 from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
 from ...cute_dsl.fp4_common import (
@@ -48,11 +50,17 @@ from ...cute_dsl.fp4_common import (
     fdiv_rn,
     fmax_f32,
     fmin_f32,
+    bfloat2_hmax2,
+    cvt_e2m1x8_f32,
     get_ptr_as_int64,
+    get_smem_ptr_as_int32,
     ld_global_v4_u32,
+    ld_shared_v4_u32,
     rcp_approx_ftz,
     st_global_u32,
     st_global_u64,
+    st_global_v4_u32,
+    st_shared_u8,
     warp_reduce,
 )
 from ...utils import get_device_sm_count
@@ -86,6 +94,7 @@ from ..quantization_cute_dsl_utils import (
     process_nvfp4_block_fp8,
     process_nvfp4_silu_block_half,
     process_nvfp4_silu_block_bfloat,
+    _nvfp4_standard_quant_from_amax,
 )
 
 SF_LAYOUT_128x4 = 0
@@ -951,6 +960,201 @@ def _subwarp_max_reduce(
     return val
 
 
+@dsl_user_op
+def _mbar_init(addr: Int32, cnt: Int32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int32(addr).ir_value(loc=loc, ip=ip), Int32(cnt).ir_value(loc=loc, ip=ip)],
+        "mbarrier.init.shared::cta.b64 [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _mbar_expect_tx(addr: Int32, nbytes: Int32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [Int32(addr).ir_value(loc=loc, ip=ip), Int32(nbytes).ir_value(loc=loc, ip=ip)],
+        "mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], $1;",
+        "r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _bulk_g2s(dst: Int32, src: Int64, nbytes: Int32, bar: Int32, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [
+            Int32(dst).ir_value(loc=loc, ip=ip),
+            Int64(src).ir_value(loc=loc, ip=ip),
+            Int32(nbytes).ir_value(loc=loc, ip=ip),
+            Int32(bar).ir_value(loc=loc, ip=ip),
+        ],
+        "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$0], [$1], $2, [$3];",
+        "r,l,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _bf16x8_scaled_f32x16(
+    h0: Uint32,
+    h1: Uint32,
+    h2: Uint32,
+    h3: Uint32,
+    h4: Uint32,
+    h5: Uint32,
+    h6: Uint32,
+    h7: Uint32,
+    scale: Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """16 bf16 -> 16 f32, each multiplied by scale (rn, bit-identical to bfloat2_to_float2_scaled): lo = shl 16, hi = and 0xFFFF0000, packed mul.rn.f32x2 (sm_100+)."""
+    ins = [
+        Uint32(h).ir_value(loc=loc, ip=ip) for h in (h0, h1, h2, h3, h4, h5, h6, h7)
+    ] + [Float32(scale).ir_value(loc=loc, ip=ip)]
+    body = []
+    body.append(".reg .b32 lo, hi; .reg .b64 a, sc, r;")
+    body.append("mov.b64 sc, {$24, $24};")
+    for i in range(8):
+        body.append(
+            f"shl.b32 lo, ${16 + i}, 16; and.b32 hi, ${16 + i}, 0xFFFF0000; mov.b64 a, {{lo, hi}}; mul.rn.f32x2 r, a, sc; mov.b64 {{${2 * i}, ${2 * i + 1}}}, r;"
+        )
+    asm = "{\n" + "\n".join(body) + "\n}"
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32()] * 16),
+        ins,
+        asm,
+        ",".join(["=f"] * 16 + ["r"] * 8 + ["f"]),
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(16)
+    )
+
+
+@cute.jit
+def _bf16x8_to_e2m1x16(
+    h0: Uint32,
+    h1: Uint32,
+    h2: Uint32,
+    h3: Uint32,
+    h4: Uint32,
+    h5: Uint32,
+    h6: Uint32,
+    h7: Uint32,
+    inv_scale: Float32,
+):
+    f = _bf16x8_scaled_f32x16(h0, h1, h2, h3, h4, h5, h6, h7, inv_scale)
+    lo = cvt_e2m1x8_f32(f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7])
+    hi = cvt_e2m1x8_f32(f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15])
+    return (cutlass.Uint64(hi) << cutlass.Uint64(32)) | cutlass.Uint64(lo)
+
+
+@dsl_user_op
+def _bf16x2_abs(x: Uint32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(x).ir_value(loc=loc, ip=ip)],
+            "abs.bf16x2 $0, $1;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@cute.jit
+def _amax8_bf16(
+    h0: Uint32,
+    h1: Uint32,
+    h2: Uint32,
+    h3: Uint32,
+    h4: Uint32,
+    h5: Uint32,
+    h6: Uint32,
+    h7: Uint32,
+):
+    """max |x| over 16 bf16 (abs.bf16x2 + max.bf16x2 tree), same value as bfloat2_max_abs_8 + bfloat2_hmax_reduce_to_f32."""
+    a0 = _bf16x2_abs(h0)
+    a1 = _bf16x2_abs(h1)
+    a2 = _bf16x2_abs(h2)
+    a3 = _bf16x2_abs(h3)
+    a4 = _bf16x2_abs(h4)
+    a5 = _bf16x2_abs(h5)
+    a6 = _bf16x2_abs(h6)
+    a7 = _bf16x2_abs(h7)
+    m = bfloat2_hmax2(
+        bfloat2_hmax2(bfloat2_hmax2(a0, a1), bfloat2_hmax2(a2, a3)),
+        bfloat2_hmax2(bfloat2_hmax2(a4, a5), bfloat2_hmax2(a6, a7)),
+    )
+    return bfloat2_hmax_reduce_to_f32(m)
+
+
+# Mid-activation quantizer, unit mode (sf_unit=2): TMA-bulk row staging in smem (2 rows in flight per warp) and SF bytes written as full 128-byte
+# chunks. A warp owns 8 consecutive rows of one 32-row group of a 128-row tile; the 4 warps of a CTA together fill the 28 chunks of 128 B that
+# the 128x4 swizzle puts at (tile, row%32 in [8m, 8m+8)), so L2 sees full sectors (partial-sector SF byte stores cost ~15 us at 16k rows).
+_SSTRIDE = 144  # smem bytes per 128-byte SF chunk (padded so the 28 chunks of a unit hit distinct banks)
+_UNIT_MODE_STAGES = 2
+
+
+def _unit_mode_smem_bytes(k: int, itemsize: int = 2) -> int:
+    """Upper bound of the unit-mode CTA's shared memory for row width ``k``: the 4-warp row
+    ring, its barriers, the 128x4 scale-factor staging, the reduction scalar and alignment."""
+    ncg = (((k // NVFP4_SF_VEC_SIZE) + 3) // 4 * 4) // 4
+    ring = 4 * _UNIT_MODE_STAGES * k * itemsize
+    return ring + 4 * _UNIT_MODE_STAGES * 8 + 2 * ncg * _SSTRIDE + 4 + 3 * 128
+
+
+# Widest row the unit-mode kernel is supported for. It was timed and tested up to K=2560
+# (K=2752 launches cleanly). On Rubin it faults (CUDA_ERROR_LAUNCH_FAILED) at K=2816 to
+# 5120, 5760, 6144 and 7168 although these widths fit in shared memory, and it is slower
+# than the default kernel from K=8192. Wider rows use the default kernel.
+_UNIT_MODE_MAX_K = 2752
+
+
+def _unit_mode_fits(k: int, device: torch.device) -> bool:
+    """Whether the unit-mode kernel supports row width ``k``: no wider than
+    ``_UNIT_MODE_MAX_K`` and the CTA fits in the device's opt-in per-block shared memory
+    (1 KiB is reserved by the driver)."""
+    if k > _UNIT_MODE_MAX_K:
+        return False
+    smem = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
+    return _unit_mode_smem_bytes(k) <= smem - 1024
+
+
+@dsl_user_op
+def _st_shared_v4_u32(
+    addr: Int32, v0: Uint32, v1: Uint32, v2: Uint32, v3: Uint32, *, loc=None, ip=None
+):
+    llvm.inline_asm(
+        None,
+        [Int32(addr).ir_value(loc=loc, ip=ip)]
+        + [Uint32(v).ir_value(loc=loc, ip=ip) for v in (v0, v1, v2, v3)],
+        "st.shared.v4.u32 [$0], {$1, $2, $3, $4};",
+        "r,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
 class NVFP4QuantizePerTokenKernel:
     """
     Each CTA quantizes one or more independent token rows (``rows_per_cta =
@@ -979,6 +1183,7 @@ class NVFP4QuantizePerTokenKernel:
         sf_rows_per_group: int = 0,
         threads_per_row: int | None = None,
         sf_zero_alignment: int = 0,
+        sf_unit: int = 0,
     ):
         self.dtype = dtype
         self.K = K
@@ -1048,6 +1253,30 @@ class NVFP4QuantizePerTokenKernel:
             self.num_sf_blocks_per_row, threads_per_row, nvfp4_4over6_config
         )
         self.min_blocks_per_mp = max(1, target_threads_per_sm // threads)
+        # sf_unit = stages of the per-warp TMA row ring (2). Needs 4 warps per CTA with one
+        # row per warp, bf16, 128x4 SF with 128-row groups, whole 16 B rows and the plain
+        # (non-4over6, fast-math, unfolded) quantization; otherwise it is ignored.
+        self.sf_unit = (
+            int(sf_unit)
+            if (
+                sf_unit
+                and threads == 4 * WARP_SIZE
+                and threads_per_row == WARP_SIZE
+                and self.is_bfloat16
+                and self.sf_is_128x4
+                and rows_per_group == 128
+                and sf_rows_per_group == 128
+                and self.padded_sf_cols % 4 == 0
+                and (K * 2) % 16 == 0
+                and nvfp4_4over6_config is None
+                and not disable_fp4_quant_fast_math
+                and not fold_out_scale
+            )
+            else 0
+        )
+        if self.sf_unit:
+            # CTA count is set by the host (4 per SM); smem ring + SF staging bound occupancy.
+            self.min_blocks_per_mp = 4
 
     @cute.jit
     def _compute_sf_offset(
@@ -1209,7 +1438,149 @@ class NVFP4QuantizePerTokenKernel:
         grid_stride, _, _ = cute.arch.grid_dim()
         start_row = bidx * Int32(self.rows_per_cta) + row_in_cta
         row_step = grid_stride * Int32(self.rows_per_cta)
-        for row_idx in cutlass.range(start_row, padded_M, row_step):
+        if cutlass.const_expr(self.sf_unit):
+            ST = self.sf_unit
+            RB = self.K * (mInput.element_type.width // 8)
+            NCG = self.padded_sf_cols // 4
+            wid = row_in_cta
+            tid_cta = lane_in_row + wid * Int32(WARP_SIZE)
+            sData = smem.allocate_tensor(
+                Uint8, cute.make_layout((4 * ST * RB,)), byte_alignment=128
+            )
+            sBar = smem.allocate_tensor(
+                cutlass.Int64, cute.make_layout((4 * ST,)), byte_alignment=8
+            )
+            sSF = smem.allocate_tensor(
+                Uint8, cute.make_layout((2 * NCG * _SSTRIDE,)), byte_alignment=128
+            )
+            if tid_cta == Int32(0):
+                for i in cutlass.range_constexpr(4 * ST):
+                    _mbar_init(get_smem_ptr_as_int32(sBar, Int32(i)), Int32(1))
+            zp = tid_cta
+            while zp < Int32(2 * NCG * _SSTRIDE // 16):
+                _st_shared_v4_u32(
+                    get_smem_ptr_as_int32(sSF, zp * Int32(16)),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                    Uint32(0),
+                )
+                zp = zp + Int32(4 * WARP_SIZE)
+            cute.arch.mbarrier_init_fence()
+            cute.arch.sync_threads()
+            gsi = Float32(mGlobalScaleInv[Int32(0)])
+            gdim = grid_stride
+            n_units = (padded_M // Int32(128)) * Int32(4)
+            my_n = Int32(0)
+            if bidx < n_units:
+                my_n = (n_units - bidx + gdim - Int32(1)) // gdim
+            total = my_n * Int32(8)
+            for st0 in cutlass.range_constexpr(ST):
+                r0 = self._unit_row(Int32(st0), bidx, gdim, wid)
+                lim0 = Int32(0)
+                if Int32(st0) < total:
+                    lim0 = mRowLimits[r0 // Int32(128)]
+                self._bulk_issue(
+                    mInput,
+                    sData,
+                    sBar,
+                    wid,
+                    Int32(st0),
+                    r0,
+                    M,
+                    lim0,
+                    lane_in_row,
+                    Int32(st0) < total,
+                )
+            for sq in cutlass.range(Int32(0), total, Int32(1)):
+                stg = sq % Int32(ST)
+                ph = (sq // Int32(ST)) & Int32(1)
+                row = self._unit_row(sq, bidx, gdim, wid)
+                sn = sq + Int32(ST)
+                rn = self._unit_row(sn, bidx, gdim, wid)
+                limn = Int32(0)
+                if sn < total:
+                    limn = mRowLimits[rn // Int32(128)]
+                cute.arch.mbarrier_wait(sBar.iterator + (wid * Int32(ST) + stg), ph)
+                v_i = (row < M) & (row < mRowLimits[row // Int32(128)])
+                data_base = get_smem_ptr_as_int32(
+                    sData, (wid * Int32(ST) + stg) * Int32(RB)
+                )
+                words = []
+                bmaxes = []
+                local_amax = Float32(0.0)
+                for j in cutlass.range_constexpr(self.blocks_per_thread):
+                    sf_col_idx = lane_in_row + Int32(j * WARP_SIZE)
+                    sf_col_ld = cutlass.min(
+                        sf_col_idx, Int32(self.num_sf_blocks_per_row) - Int32(1)
+                    )
+                    off = data_base + sf_col_ld * Int32(
+                        NVFP4_SF_VEC_SIZE * (mInput.element_type.width // 8)
+                    )
+                    h0, h1, h2, h3 = ld_shared_v4_u32(off)
+                    h4, h5, h6, h7 = ld_shared_v4_u32(off + Int32(16))
+                    words.append((h0, h1, h2, h3, h4, h5, h6, h7))
+                    if cutlass.const_expr(self.is_bfloat16):
+                        block_max = _amax8_bf16(h0, h1, h2, h3, h4, h5, h6, h7)
+                    else:
+                        block_max_h2 = half2_max_abs_8_fn(
+                            h0, h1, h2, h3, h4, h5, h6, h7
+                        )
+                        block_max = hmax_reduce_to_f32(block_max_h2)
+                    bmaxes.append(block_max)
+                    local_amax = fmax_f32(local_amax, block_max)
+                cute.arch.sync_warp()
+                self._bulk_issue(
+                    mInput, sData, sBar, wid, stg, rn, M, limn, lane_in_row, sn < total
+                )
+                i_in = sq % Int32(8)
+                unit_l = sq // Int32(8)
+                buf = unit_l % Int32(2)
+                if v_i:
+                    self._finish_sfu(
+                        words,
+                        local_amax,
+                        bmaxes,
+                        mOutput,
+                        mPerTokenScale,
+                        gsi,
+                        row,
+                        lane_in_row,
+                        sSF,
+                        buf,
+                        i_in,
+                        wid,
+                    )
+                if i_in == Int32(7):
+                    cute.arch.sync_threads()
+                    unit = bidx + unit_l * gdim
+                    t_tile = unit // Int32(4)
+                    m_sub = unit % Int32(4)
+                    fp = tid_cta
+                    while fp < Int32(NCG * 8):
+                        cg = fp // Int32(8)
+                        seg = fp % Int32(8)
+                        sa = get_smem_ptr_as_int32(
+                            sSF,
+                            (buf * Int32(NCG) + cg) * Int32(_SSTRIDE) + seg * Int32(16),
+                        )
+                        v0, v1, v2, v3 = ld_shared_v4_u32(sa)
+                        goff = self._compute_sf_offset(
+                            t_tile * Int32(128) + m_sub * Int32(8),
+                            cg * Int32(4),
+                            padded_sf_cols,
+                        ) + seg * Int32(16)
+                        st_global_v4_u32(
+                            get_ptr_as_int64(mScales, goff), v0, v1, v2, v3
+                        )
+                        _st_shared_v4_u32(
+                            sa, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
+                        fp = fp + Int32(4 * WARP_SIZE)
+        loop_end = padded_M
+        if cutlass.const_expr(self.sf_unit):
+            loop_end = start_row
+        for row_idx in cutlass.range(start_row, loop_end, row_step):
             row_is_valid = cutlass.Boolean(False)
             needs_sf_zero = cutlass.Boolean(True)
             if cutlass.const_expr(mRowLimits is not None):
@@ -1380,6 +1751,83 @@ class NVFP4QuantizePerTokenKernel:
                 # A subsequent active row reuses the CTA-wide reduction buffer.
                 if cutlass.const_expr(self.warps_per_row > 1):
                     cute.arch.barrier()
+
+    @cute.jit
+    def _bulk_issue(self, mInput, sData, sBar, wid, stg, row, M, lim, tidx, do_it):
+        if do_it:
+            if tidx == Int32(0):
+                RB = self.K * (mInput.element_type.width // 8)
+                # Padding rows (not live) are never read back: stage 16 bytes only, so they cost
+                # no L2/HBM bandwidth (small M has ~6 padding rows per live row).
+                src_row = Int32(0)
+                nbytes = Int32(16)
+                if (row < M) & (row < lim):
+                    src_row = row
+                    nbytes = Int32(RB)
+                addr = get_ptr_as_int64(mInput, Int32(0)) + Int64(src_row) * Int64(RB)
+                bar = get_smem_ptr_as_int32(sBar, wid * Int32(self.sf_unit) + stg)
+                dst = get_smem_ptr_as_int32(
+                    sData, (wid * Int32(self.sf_unit) + stg) * Int32(RB)
+                )
+                _mbar_expect_tx(bar, nbytes)
+                _bulk_g2s(dst, addr, nbytes, bar)
+
+    @cute.jit
+    def _unit_row(self, sq, bidx, gdim, wid):
+        unit_l = sq // Int32(8)
+        i_in = sq % Int32(8)
+        unit = bidx + unit_l * gdim
+        t_tile = unit // Int32(4)
+        m_sub = unit % Int32(4)
+        return t_tile * Int32(128) + wid * Int32(32) + m_sub * Int32(8) + i_in
+
+    @cute.jit
+    def _finish_sfu(
+        self,
+        words,
+        local_amax,
+        bmaxes,
+        mOutput,
+        mPerTokenScale,
+        gsi,
+        row_idx,
+        tidx,
+        sSF,
+        buf,
+        i_in,
+        wid,
+    ):
+        num_sf_blocks_per_row = Int32(self.num_sf_blocks_per_row)
+        output_row_addr = get_ptr_as_int64(mOutput, Int32(0)) + Int64(row_idx) * Int64(
+            self.K // 2
+        )
+        row_amax = warp_reduce(local_amax, fmax_f32)
+        global_encode_scale, per_token_scale = self._row_scales(row_amax, gsi)
+        if tidx == Int32(0):
+            mPerTokenScale[row_idx] = per_token_scale
+        for j in cutlass.range_constexpr(self.blocks_per_thread):
+            sf_col_idx = tidx + Int32(j * WARP_SIZE)
+            if sf_col_idx < num_sf_blocks_per_row:
+                h0, h1, h2, h3, h4, h5, h6, h7 = words[j]
+                scale_fp8, output_scale = _nvfp4_standard_quant_from_amax(
+                    bmaxes[j], global_encode_scale, False
+                )
+                packed64 = _bf16x8_to_e2m1x16(
+                    h0, h1, h2, h3, h4, h5, h6, h7, output_scale
+                )
+                cg = sf_col_idx // Int32(4)
+                sa = get_smem_ptr_as_int32(
+                    sSF,
+                    (buf * Int32(self.padded_sf_cols // 4) + cg) * Int32(_SSTRIDE)
+                    + i_in * Int32(16)
+                    + wid * Int32(4)
+                    + (sf_col_idx % Int32(4)),
+                )
+                st_shared_u8(sa, scale_fp8)
+                st_global_u64(
+                    output_row_addr + Int64(sf_col_idx * Int32(NVFP4_SF_VEC_SIZE // 2)),
+                    packed64,
+                )
 
     @cute.jit
     def _quantize_row_register_resident(
@@ -2101,6 +2549,7 @@ def _nvfp4_kernel_name(
     sf_rows_per_group: int = 0,
     threads_per_row: int | None = None,
     sf_zero_alignment: int = 0,
+    sf_unit: int = 0,
 ) -> str:
     """Specialization name within the nvfp4_quantize module, encoding every
     parameter that affects codegen.
@@ -2133,6 +2582,8 @@ def _nvfp4_kernel_name(
         name += f"_t{threads}"
     if threads_per_row is not None and threads_per_row != threads:
         name += f"_tpr{threads_per_row}"
+    if sf_unit:
+        name += f"_sfu{sf_unit}"
     return name
 
 
@@ -2572,6 +3023,7 @@ def _get_compiled_kernel_nvfp4_per_token(
     sf_rows_per_group: int = 0,
     threads_per_row: int | None = None,
     sf_zero_alignment: int = 0,
+    sf_unit: int = 0,
 ) -> Callable:
     _dtype_map = {
         "float16": cutlass.Float16,
@@ -2626,6 +3078,7 @@ def _get_compiled_kernel_nvfp4_per_token(
         rows_per_group=rows_per_group,
         sf_rows_per_group=sf_rows_per_group,
         sf_zero_alignment=sf_zero_alignment,
+        sf_unit=sf_unit,
     )
 
     return build_and_load_cute_dsl_kernel(
@@ -2646,6 +3099,7 @@ def _get_compiled_kernel_nvfp4_per_token(
             sf_rows_per_group=sf_rows_per_group,
             threads_per_row=kernel_obj.threads_per_row,
             sf_zero_alignment=kernel_obj.sf_zero_alignment,
+            sf_unit=kernel_obj.sf_unit,
         ),
         lambda: cute.compile(
             kernel_obj,
@@ -3546,8 +4000,16 @@ def _nvfp4_quantize_per_token_cute_dsl(
     sf_rows_per_group: int | None = None,
     expected_rows: int | None = None,
     sf_zero_alignment: int = 0,
+    sf_unit: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Internal implementation with opt-in ``sf_zero_alignment`` for MoE callers."""
+    """Internal implementation with opt-in ``sf_zero_alignment`` and ``sf_unit`` for MoE callers.
+
+    ``sf_unit`` (2) selects the unit-mode kernel for routed MoE activations: bf16 input,
+    128x4 scale factors with ``rows_per_group == sf_rows_per_group == 128`` and the plain
+    quantization recipe. Rows are staged with TMA bulk copies (not-live rows stage 16 bytes)
+    and the scale-factor bytes leave as whole 128-byte chunks. Output is bit-identical to the
+    default kernel. For any other call the argument is ignored.
+    """
     from ...utils import device_support_pdl
 
     _valid_sf_layouts = (SF_LAYOUT_128x4, SF_LAYOUT_8x4, SF_LAYOUT_LINEAR)
@@ -3687,10 +4149,28 @@ def _nvfp4_quantize_per_token_cute_dsl(
     threads, threads_per_row = _per_token_cta_config(
         k, rows_for_cta, strict_4over6=strict_4over6
     )
+    if sf_unit and not (
+        input.dtype == torch.bfloat16
+        and sf_layout == SF_LAYOUT_128x4
+        and group_rows == 128
+        and scale_group_rows == 128
+        and k % 8 == 0
+        and nvfp4_4over6_config is None
+        and not disable_fp4_quant_fast_math
+        and not fold_out_scale
+        and _unit_mode_fits(k, input.device)
+    ):
+        # Same conditions as the kernel's own gate, plus the shared-memory budget.
+        sf_unit = 0
+    if sf_unit:
+        # One row per warp, 4 warps per CTA, 4 CTAs per SM.
+        threads, threads_per_row = 4 * WARP_SIZE, WARP_SIZE
     rows_per_cta = threads // threads_per_row
     target_threads_per_sm = _per_token_target_threads_per_sm(
         num_sf_blocks_per_row, threads_per_row, nvfp4_4over6_config
     )
+    if sf_unit:
+        target_threads_per_sm = 4 * threads
     # Match the compiled minimum-occupancy budget instead of launching a CTA
     # for every row in the worst-case allocation.
     num_blocks = min(
@@ -3718,6 +4198,7 @@ def _nvfp4_quantize_per_token_cute_dsl(
             sf_rows_per_group=scale_group_rows,
             threads_per_row=threads_per_row,
             sf_zero_alignment=sf_zero_alignment,
+            sf_unit=sf_unit,
         )
         kernel_fn(
             input,
