@@ -33,25 +33,30 @@ class SparseSelectivePrefillMetadata(SelectivePrefillMetadata):
         score_ends: cute.Tensor,
         flags: cute.Tensor,
         error: cute.Tensor,
+        step_error: cute.Tensor,
         candidate_ends: cute.Tensor,
         candidate_lens: cute.Tensor,
+        key_extent: cutlass.Int32,
         enabled: cutlass.Int32,
         stream: cuda.CUstream,
     ):
         if cutlass.const_expr(self.check):
-            self.validate(weights, scales, q_scales, active, physical_kv, flags).launch(
+            self.validate(weights, scales, q_scales, active, physical_kv, flags, key_extent).launch(
                 grid=(self.check_ctas, 1, 1), block=(256, 1, 1), stream=stream
             )
         self.publish(
             active,
+            physical_kv,
             row_ends,
             starts,
             ends,
             score_ends,
             flags,
             error,
+            step_error,
             candidate_ends,
             candidate_lens,
+            key_extent,
             enabled,
         ).launch(
             grid=(cute.ceil_div(ends.shape[0], 32), 1, 1),
@@ -63,14 +68,17 @@ class SparseSelectivePrefillMetadata(SelectivePrefillMetadata):
     def publish(
         self,
         active: cute.Tensor,
+        physical_kv: cute.Tensor,
         row_ends: cute.Tensor,
         starts: cute.Tensor,
         ends: cute.Tensor,
         score_ends: cute.Tensor,
         flags: cute.Tensor,
         error: cute.Tensor,
+        step_error: cute.Tensor,
         candidate_ends: cute.Tensor,
         candidate_lens: cute.Tensor,
+        key_extent: cutlass.Int32,
         enabled: cutlass.Int32,
     ):
         lane, _, _ = cute.arch.thread_idx()
@@ -82,6 +90,9 @@ class SparseSelectivePrefillMetadata(SelectivePrefillMetadata):
                 if index < self.check_ctas:
                     bad = bad | flags[index]
             bad = cute.arch.warp_redux_sync(bad, "max")
+        capacity_bad = cutlass.Int32(physical_kv[active[1]] > key_extent)
+        numerical_bad = bad
+        bad = bad | capacity_bad
         row = block * 32 + lane
         if row < ends.shape[0]:
             live = active[0]
@@ -104,8 +115,10 @@ class SparseSelectivePrefillMetadata(SelectivePrefillMetadata):
                 else cutlass.Int32(0)
             )
 
-        if block == 0 and lane == 0 and bad != 0:
+        if block == 0 and lane == 0 and numerical_bad != 0:
             cute.arch.atomic_or(error.iterator.llvm_ptr, cutlass.Int32(16), sem="relaxed", scope="gpu")
+        if block == 0 and lane == 0 and capacity_bad != 0:
+            cute.arch.atomic_or(step_error.iterator.llvm_ptr, cutlass.Int32(4), sem="relaxed", scope="gpu")
 
 
 class CompleteCandidateBounds:

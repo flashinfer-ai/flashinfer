@@ -25,7 +25,6 @@ def main():
         device="cuda",
     )
     wrapper.plan(qo, kv, num_query_rows=rows)
-    wrapper.prepare_pool(k, k_scale=scale)
     indices = wrapper.run(q, weights, k, k_scale=scale)
     torch.cuda.synchronize()
     assert not wrapper.error.item() and not wrapper.repair_error.item()
