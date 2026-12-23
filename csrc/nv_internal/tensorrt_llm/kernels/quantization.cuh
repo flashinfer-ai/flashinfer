@@ -688,6 +688,13 @@ quantize_with_block_size_tma(
           tidx.advance_col();
           threadOutOffset = (rowOffset + tidx.colIdx) >> 4;
 
+          // All lanes waited on full_barriers[stage_idx] above, but only
+          // lane 0 releases the stage. Since Volta, lanes need not execute
+          // in lock-step: without this sync, lane 0 can arrive (and the
+          // producer can refill the stage and complete the full barrier
+          // again) before lanes 1-31 have tested the current phase,
+          // flipping the phase parity twice and hanging the CTA.
+          __syncwarp();
           if (laneIdx == 0) {
             empty_barriers[stage_idx]->arrive();
           }
