@@ -4843,6 +4843,81 @@ def test_sampling_large_row_offset():
         torch.cuda.empty_cache()
 
 
+def test_chain_speculative_sampling_large_row_offset():
+    # With d=262144 and num_speculative_tokens=1, target_probs[8192, 0] starts at element 2**32.
+    # Share one contiguous 16 GiB backing buffer so the test fits on a 23 GiB GPU while keeping
+    # target_probs[8192, :] disjoint from both target_probs[0, :] and draft_probs[8192, 0] (at 2**31).
+    d = 262144
+    n_spec = 1
+    batch_size = 8193
+    total_elems = batch_size * (n_spec + 1) * d
+    required = (total_elems * 4) + 1024**3
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < required:
+        pytest.skip("requires at least 17 GiB of free GPU memory")
+    backing = target_probs = draft_probs = None
+    try:
+        backing = torch.zeros(total_elems, device="cuda", dtype=torch.float32)
+        target_probs = backing.view(batch_size, n_spec + 1, d)
+        draft_probs = backing[: batch_size * n_spec * d].view(batch_size, n_spec, d)
+        target_probs[0, 0, 7] = 1.0
+        target_probs[0, 1, 13] = 1.0
+        target_probs[8192, 0, 42] = 1.0
+        target_probs[8192, 1, 55] = 1.0
+
+        # Accept + bonus token path at row 8192.
+        draft_probs[8192, 0, 42] = 1.0
+        draft_token_ids = torch.zeros(
+            (batch_size, n_spec), device="cuda", dtype=torch.int32
+        )
+        draft_token_ids[0, 0] = 7
+        draft_token_ids[8192, 0] = 42
+        accepted = torch.zeros(batch_size, device="cuda", dtype=torch.int32)
+        emitted = torch.zeros(batch_size, device="cuda", dtype=torch.int32)
+        out, accepted, emitted = flashinfer.sampling.chain_speculative_sampling(
+            draft_probs,
+            draft_token_ids,
+            target_probs,
+            accepted,
+            emitted,
+            deterministic=False,
+            seed=42,
+            offset=0,
+        )
+        assert out[0].tolist() == [7, 13]
+        assert accepted[0].item() == 1
+        assert emitted[0].item() == 1
+        assert out[8192].tolist() == [42, 55]
+        assert accepted[8192].item() == 1
+        assert emitted[8192].item() == 1
+
+        # Reject + residual resampling path at row 8192.
+        draft_probs[8192, 0, 42] = 0.0
+        draft_probs[8192, 0, 99] = 1.0
+        draft_token_ids[8192, 0] = 99
+        accepted.zero_()
+        emitted.zero_()
+        out, accepted, emitted = flashinfer.sampling.chain_speculative_sampling(
+            draft_probs,
+            draft_token_ids,
+            target_probs,
+            accepted,
+            emitted,
+            deterministic=False,
+            seed=42,
+            offset=0,
+        )
+        assert out[0].tolist() == [7, 13]
+        assert accepted[0].item() == 1
+        assert emitted[0].item() == 1
+        assert out[8192].tolist() == [42, -1]
+        assert accepted[8192].item() == 0
+        assert emitted[8192].item() == 0
+    finally:
+        del draft_probs, target_probs, backing
+        torch.cuda.empty_cache()
+
+
 @pytest.mark.parametrize("indices_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize(
     "kind", ["plain", "top_k", "top_p", "min_p", "joint", "logits"]

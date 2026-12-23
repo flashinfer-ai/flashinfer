@@ -335,7 +335,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxFu
   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      logits_vec.cast_load(logits + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      logits_vec.cast_load(logits + static_cast<size_t>(bx) * d +
+                           (i * BLOCK_THREADS + tx) * VEC_SIZE);
 
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
@@ -397,7 +398,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxFu
       }
     } else {
       if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-        logits_vec.cast_load(logits + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+        logits_vec.cast_load(logits + static_cast<size_t>(bx) * d +
+                             (i * BLOCK_THREADS + tx) * VEC_SIZE);
 
 #pragma unroll
         for (uint32_t j = 0; j < VEC_SIZE; ++j) {
@@ -415,7 +417,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxFu
     }
 
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      prob_vec.cast_store(output + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      prob_vec.cast_store(output + static_cast<size_t>(bx) * d +
+                          (i * BLOCK_THREADS + tx) * VEC_SIZE);
     }
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
@@ -458,7 +461,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxMa
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
 
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < slice_size) {
-      logits_vec.cast_load(logits + bx * d + slice_start + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      logits_vec.cast_load(logits + static_cast<size_t>(bx) * d + slice_start +
+                           (i * BLOCK_THREADS + tx) * VEC_SIZE);
     }
 
     float thread_max = -cuda::std::numeric_limits<float>::infinity();
@@ -503,7 +507,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxMa
   running_denominator = temp_storage.shared_state.denominator;
 
   if (tx == 0) {
-    auto partial_results = reinterpret_cast<PartialSoftmaxResult*>(partial_results_buffer + bx * d);
+    auto partial_results = reinterpret_cast<PartialSoftmaxResult*>(partial_results_buffer +
+                                                                   static_cast<size_t>(bx) * d);
     partial_results[by] = {running_max, running_denominator};
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
@@ -526,7 +531,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxRe
   const Float2SoftmaxReduceOp reduce_op;
 
   float2 thread_aggregate = make_float2(-cuda::std::numeric_limits<float>::infinity(), 0.0f);
-  auto partial_results = reinterpret_cast<PartialSoftmaxResult*>(partial_results_buffer + bx * d);
+  auto partial_results =
+      reinterpret_cast<PartialSoftmaxResult*>(partial_results_buffer + static_cast<size_t>(bx) * d);
 
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -563,7 +569,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxRe
     logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
 
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      logits_vec.cast_load(logits + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      logits_vec.cast_load(logits + static_cast<size_t>(bx) * d +
+                           (i * BLOCK_THREADS + tx) * VEC_SIZE);
     }
 
 #pragma unroll
@@ -576,7 +583,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void OnlineSoftmaxRe
     }
 
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      prob_vec.cast_store(output + bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE);
+      prob_vec.cast_store(output + static_cast<size_t>(bx) * d +
+                          (i * BLOCK_THREADS + tx) * VEC_SIZE);
     }
   }
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
@@ -2438,8 +2446,10 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   uint32_t pos = num_speculative_tokens;
   for (uint32_t i = 0; i < num_speculative_tokens; ++i) {
     IdType draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
-    float q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id],
-          p = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
+    float
+        q = target_probs[(static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + i) * d +
+                         draft_id],
+        p = draft_probs[(static_cast<size_t>(row_idx) * num_speculative_tokens + i) * d + draft_id];
     float u = curand_uniform(&curand_state);
     if (u * p < q) {
       // accept the draft models output
@@ -2454,8 +2464,10 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   uint32_t accepted_token_num = pos;
   for (uint32_t i = pos; i < num_speculative_tokens; ++i) {
     int draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
-    float q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id],
-          p = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
+    float
+        q = target_probs[(static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + i) * d +
+                         draft_id],
+        p = draft_probs[(static_cast<size_t>(row_idx) * num_speculative_tokens + i) * d + draft_id];
     float u = curand_uniform(&curand_state);
     // The first rejected position was already sampled by the prefix loop. Consume this
     // draw to preserve the correction-sampling RNG sequence, but do not count it twice.
@@ -2481,11 +2493,13 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     q_vec.fill(0);
     p_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      q_vec.cast_load(target_probs + (row_idx * (num_speculative_tokens + 1) + pos) * d +
+      q_vec.cast_load(target_probs +
+                      (static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + pos) * d +
                       i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       if (pos != num_speculative_tokens) {
         // there is no draft_probs for the bonus token
-        p_vec.cast_load(draft_probs + (row_idx * num_speculative_tokens + pos) * d +
+        p_vec.cast_load(draft_probs +
+                        (static_cast<size_t>(row_idx) * num_speculative_tokens + pos) * d +
                         i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
     }
@@ -2514,11 +2528,13 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     q_vec.fill(0);
     p_vec.fill(0);
     if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
-      q_vec.cast_load(target_probs + (row_idx * (num_speculative_tokens + 1) + pos) * d +
+      q_vec.cast_load(target_probs +
+                      (static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + pos) * d +
                       i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       if (pos != num_speculative_tokens) {
         // there is no draft_probs for the bonus token
-        p_vec.cast_load(draft_probs + (row_idx * num_speculative_tokens + pos) * d +
+        p_vec.cast_load(draft_probs +
+                        (static_cast<size_t>(row_idx) * num_speculative_tokens + pos) * d +
                         i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
       }
     }
