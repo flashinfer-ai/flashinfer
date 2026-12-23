@@ -1431,13 +1431,6 @@ def _red_shared_add1(addr, *, loc=None, ip=None):
     )
 
 
-@dsl_user_op
-def _exit_thread(*, loc=None, ip=None):
-    """PTX ``exit``: CUDA's ``if (...) return;``, which the DSL has no runtime
-    form of (FlashInfer-local, the main family's register path)."""
-    nvvm.exit(loc=loc, ip=ip)
-
-
 def _pt_xf(pre_idx, req, v, ps: int):
     """Paged output: physical KV slot of a VALID (>= 0) column index ``v`` of request
     ``req`` — the paged compiles carry the page table [batch, max_pages] in the pre_idx
@@ -1580,10 +1573,11 @@ class GvrMainKernel:
         # (short rows included) runs that family's body (GvrTopkRegKernel.row_topk)
         # on its own CTA instead of streaming: the narrowest of VPT 2 and VPT 4
         # that holds it (the rungs route() picks for this CTA shape, NBH 2 * BLK), as
-        # SGLang's topk_v2 picks Register2 / Register4 per row. The kernel takes
-        # that branch as soon as it knows the row's length and then exits, so the
-        # smem window can start at the smem base and the streaming body never sees
-        # such a row.
+        # SGLang's topk_v2 picks Register2 / Register4 per row. Such a row takes the
+        # short-row way around the streaming body (the prologue's `short` test,
+        # widened from k to reg_cap) and is ranked in the epilogue, so its smem
+        # window can start at the smem base. A test and exit of its own ahead of the
+        # prologue made rows above 64K columns 2-4% slower.
         self.reg_vpt = int(reg_vpt)
         self.regs = []  # (row capacity, embedded body, smem window bytes), narrowest first
         if self.reg_vpt:
@@ -1796,30 +1790,6 @@ class GvrMainKernel:
         if cutlass.const_expr(self.pdl):
             cute.arch.griddepcontrol_wait()
 
-        if cutlass.const_expr(self.reg_vpt > 0):
-            # In-kernel register path (see the ctor): a row of at most reg_cap
-            # columns, short rows included, is ranked by part 0 with the register
-            # body, and every CTA of the row leaves before any other work, so the
-            # code below never sees such a row. Row length as in the varlen
-            # prologue below.
-            bx0, row0, _ = cute.arch.block_idx()
-            rr0 = row0 % cutlass.Int32(self.next_n)
-            kv0 = kv_lens[row0 // cutlass.Int32(self.next_n)]
-            nv0 = (kv0 - cutlass.Int32(self.next_n) + rr0 + cutlass.Int32(1)) >> cutlass.Int32(
-                self.cr_shift
-            )
-            if nv0 < cutlass.Int32(0):
-                nv0 = cutlass.Int32(0)
-            if nv0 > n:
-                nv0 = n
-            if nv0 <= cutlass.Int32(self.reg_cap):
-                part0 = cutlass.Int32(0)
-                if cutlass.const_expr(self.split):
-                    part0 = bx0
-                sbase0 = cute.arch.get_dyn_smem(cutlass.Int32, alignment=16).toint()
-                self._reg_arm(logits, pre_idx, kv_lens, out, nv0, k, row0, part0, sbase0)
-                _exit_thread()
-
         tidx, _, _ = cute.arch.thread_idx()
         bx, by, _ = cute.arch.block_idx()  # 2-D grid (part, row)
         row = by
@@ -1893,7 +1863,12 @@ class GvrMainKernel:
                 if nv > n:
                     nv = n
             n_row = nv
-            if nv <= k:
+            # rows that skip the streaming body: n <= k, or with the in-kernel
+            # register path every row it holds (reg_cap > k)
+            n_skip = k
+            if cutlass.const_expr(self.reg_vpt > 0):
+                n_skip = cutlass.Int32(self.reg_cap)
+            if nv <= n_skip:
                 short = cutlass.Int32(1)
                 n = cutlass.Int32(0)
                 SMP = cutlass.Int32(0)
@@ -2136,6 +2111,15 @@ class GvrMainKernel:
                     if x6 - ri * ri > ri:
                         r6 = ri + cutlass.Int32(1)
                     aim = aim_base
+                    sf = sfac
+                    # aim_base / sfac are planned for the launch's envelope. The
+                    # 1024-thread slab at K < 1024 takes the values planned for a
+                    # 64K envelope (2k / 48) for each row of at most 64K columns.
+                    if cutlass.const_expr(self.blk == 1024 and (not self.split) and (not self.prefill)):
+                        if k < cutlass.Int32(1024):
+                            if n <= cutlass.Int32(65536):
+                                aim = k << cutlass.Int32(1)
+                                sf = cutlass.Int32(48)
                     if r6 > aim:
                         aim = r6
                     if cutlass.const_expr(self.r_const > 1):
@@ -2165,7 +2149,7 @@ class GvrMainKernel:
                         # sel = sfac*n // aim via rcp (sfac*n <= 2^24: f32-exact
                         # to the last unit; quotient error < 1 => +-1 drift)
                         sel = cutlass.Int32(
-                            cutlass.Float32(sfac * n) * cute.arch.rcp_approx(cutlass.Float32(aim))
+                            cutlass.Float32(sf * n) * cute.arch.rcp_approx(cutlass.Float32(aim))
                         )
                         if sel < cutlass.Int32(256):
                             sel = cutlass.Int32(256)
@@ -3542,23 +3526,30 @@ class GvrMainKernel:
         # and nothing was written; only part 0 of a SPLIT row emits.
         if cutlass.const_expr(self.varlen):
             if short != cutlass.Int32(0):
-                if part == cutlass.Int32(0):
-                    # identity window: + ks in the absolute frame (re-read from
-                    # the row_starts slot: short rows skip the body and its
-                    # barriers, so no smem publish / live register is needed)
-                    ofs_id = cutlass.Int32(0)
-                    if cutlass.const_expr(self.prefill_abs):
-                        ofs_id = pre_idx[row]
-                        if ofs_id < cutlass.Int32(0):
-                            ofs_id = cutlass.Int32(0)
-                    i = tidx
-                    while i < n_row:
-                        out_row[i] = self._ox_g(pre_idx, i + ofs_id)
-                        i = i + cutlass.Int32(BLK)
-                    j = n_row + tidx
-                    while j < k:
-                        out_row[j] = cutlass.Int32(-1)
-                        j = j + cutlass.Int32(BLK)
+                ranked = cutlass.Int32(0)
+                if cutlass.const_expr(self.reg_vpt > 0):
+                    if n_row > k:
+                        ranked = cutlass.Int32(1)
+                        sbase0 = cute.arch.get_dyn_smem(cutlass.Int32, alignment=16).toint()
+                        self._reg_arm(logits, pre_idx, kv_lens, out, n_row, k, row, part, sbase0)
+                if ranked == cutlass.Int32(0):
+                    if part == cutlass.Int32(0):
+                        # identity window: + ks in the absolute frame (re-read from
+                        # the row_starts slot: short rows skip the body and its
+                        # barriers, so no smem publish / live register is needed)
+                        ofs_id = cutlass.Int32(0)
+                        if cutlass.const_expr(self.prefill_abs):
+                            ofs_id = pre_idx[row]
+                            if ofs_id < cutlass.Int32(0):
+                                ofs_id = cutlass.Int32(0)
+                        i = tidx
+                        while i < n_row:
+                            out_row[i] = self._ox_g(pre_idx, i + ofs_id)
+                            i = i + cutlass.Int32(BLK)
+                        j = n_row + tidx
+                        while j < k:
+                            out_row[j] = cutlass.Int32(-1)
+                            j = j + cutlass.Int32(BLK)
 
     # ------------------------------------------------------------------
     # host launcher (grid dim3(R, b); MINB wall via min_blocks_per_mp)
@@ -5649,6 +5640,7 @@ class GvrClusKernel:
         page_shift: int = 0,
         pt_smem: int = 0,
         pdl: bool = False,
+        reg_rows: bool = False,
     ):
         assert blk == 1024, "gvr_clus is always BLK=1024"
         assert minb == 1, "gvr_clus is __launch_bounds__(BLK, 1)"
@@ -5697,6 +5689,50 @@ class GvrClusKernel:
         self.ck_off = self.cbuf_bytes  # inside the blob
         self.dyn_bytes = nbs * 4 + self.cbuf_bytes + cmp_ * 8 + nbs * 4
         # == host smc = SNB*8 + (SCAP+4)*8 + CMP*8
+        # In-kernel register paths (FlashInfer-local, decode): the counterpart of
+        # GvrMainKernel's reg_vpt. A row of at most 8 * BLK columns is ranked on
+        # rank 0 by the register body, one of at most 8 * BLK * CS by the
+        # clustered register body on all ranks; both hold two float4 per thread.
+        # The bodies that hold four are not embedded: they need a stack at 1024
+        # threads (64 registers each), and with one in the kernel the streaming
+        # scan spills its first batch too, ~1.5 us on every long row.
+        self.reg_rows = bool(reg_rows)
+        if self.reg_rows:
+            assert varlen and blk == 1024
+            self.reg_cap = blk * 2 * 4
+            self.regc_cap = self.reg_cap * cs
+            # page-table entries a register row can span (the reg family's rule)
+            reg_pt = 0
+            if self.paged:
+                pages = (self.reg_cap + (1 << self.page_shift) - 1) >> self.page_shift
+                if pages <= 1024:
+                    reg_pt = 1 << max(pages - 1, 0).bit_length()
+            shared = dict(
+                varlen=True,
+                next_n=self.next_n,
+                cr_shift=self.cr_shift,
+                hint_free=self.hint_free,
+                paged=self.paged,
+                page_shift=self.page_shift,
+                embedded=True,
+            )
+            self.reg = GvrTopkRegKernel(
+                blk,
+                2,
+                minb,
+                1,
+                cur=True,
+                deg=False,
+                img=False,
+                nbh=2 * blk,
+                pt_smem=reg_pt,
+                stage_out=True,
+                **shared,
+            )
+            self.regc = GvrRegClusKernel(blk, 2, cs, stage_out=self.paged, **shared)
+            self.reg_win = STATIC_BYTES + (2 * blk + 2 * REG_CMP) * 4 + 4 * reg_pt
+            # + k <= BLK staged outputs
+            assert max(self.reg_win, SMEM_BYTES) + 4 * blk <= self.dyn_bytes
 
     # ------------------------------------------------------------------
     # GVR_EMITK: classify+stage one survivor.
@@ -5876,6 +5912,48 @@ class GvrClusKernel:
                 v & cutlass.Int32((1 << ps) - 1)
             )
         return self._ox_g(pre_idx, v)
+
+    @cute.jit
+    def _short_row(self, logits, pre_idx, kv_lens, out, n_env):
+        """A row that skips the streaming body: identity + (-1) at n <= k, else
+        ranked by a register body (reg_rows). Reads everything it needs again, so
+        that nothing is held in registers across the streaming body."""
+        tidx, _, _ = cute.arch.thread_idx()
+        rank, row, _ = cute.arch.block_idx()
+        k = cutlass.Int32(out.shape[1])
+        nn = cutlass.Int32(self.next_n)
+        nv = (kv_lens[row // nn] - nn + row % nn + cutlass.Int32(1)) >> cutlass.Int32(self.cr_shift)
+        if nv < cutlass.Int32(0):
+            nv = cutlass.Int32(0)
+        if nv > n_env:
+            nv = n_env
+        if nv <= k:
+            if rank == cutlass.Int32(0):
+                if tidx < k:
+                    ov = cutlass.Int32(-1)
+                    if tidx < nv:
+                        ov = self._ox_g(pre_idx, tidx)
+                    out[row, tidx] = ov
+        else:
+            if cutlass.const_expr(self.reg_rows):
+                sbase = cute.arch.get_dyn_smem(cutlass.Int32, alignment=16).toint()
+                if nv <= cutlass.Int32(self.reg_cap):
+                    if rank == cutlass.Int32(0):
+                        self.reg.row_topk(
+                            logits,
+                            pre_idx,
+                            kv_lens,
+                            out,
+                            nv,
+                            cutlass.Int32(REG_CMP),
+                            cutlass.Int32(QUADC),
+                            cutlass.Int32(self.reg_win) + k * cutlass.Int32(4),
+                            row,
+                            sbase,
+                        )
+                else:
+                    self.regc.row_topk(logits, pre_idx, kv_lens, out, nv, sbase)
+
     @cute.kernel
     def kern(
         self,
@@ -5920,8 +5998,9 @@ class GvrClusKernel:
         # untested; sampling only steers the rung — exactness is
         # schedule-invariant). All values are pure functions of `row`, so the
         # whole-body guard and the cluster barriers stay cluster-uniform.
-        # Short rows (n <= k): rank 0 emits identity + (-1); body is SKIPped.
+        # Short rows (n <= k) skip the body; _short_row emits them.
         short = cutlass.Int32(0)
+        n_env = n
         prow = row
         if cutlass.const_expr(self.varlen):
             kq = cutlass.Int32(pre_idx.shape[1])
@@ -5938,9 +6017,18 @@ class GvrClusKernel:
                 nv = cutlass.Int32(0)
             if nv > n:
                 nv = n
-            if nv <= kq:
+            # rows that skip the streaming body: n <= k, or every row the register
+            # paths hold. The bound and the length are pinned: with n > constant
+            # known, the compiler restructures the scan and spills at the
+            # 64-register wall, ~1.5 us on every long row.
+            n_skip = kq
+            if cutlass.const_expr(self.reg_rows):
+                n_skip = cutlass.Int32(self.regc_cap)
+            n_skip = C._pin_i32(n_skip)
+            if nv <= n_skip:
                 short = cutlass.Int32(1)
             if short == cutlass.Int32(0):
+                nv = C._pin_i32(nv)
                 n = nv
                 # ---- aim ladder (cheap mirror, all-thread) ----
                 # Schedule quantities only (exactness is schedule-invariant,
@@ -6026,13 +6114,6 @@ class GvrClusKernel:
                     TGT2 = cutlass.Int32(1)
                 # NB: the Q launch slot is dead in this family (no in-kernel
                 # consumer); chunk ownership derives from n4/STEPC below.
-            if short != cutlass.Int32(0):
-                if rank == cutlass.Int32(0):
-                    if tidx < kq:
-                        ov = cutlass.Int32(-1)
-                        if tidx < nv:
-                            ov = self._ox_g(pre_idx, tidx)
-                        out[row, tidx] = ov
 
         # ---- shared memory (CUDA dynamic map order, then static allocs) ----
         smem = SmemAllocator()
@@ -6066,8 +6147,8 @@ class GvrClusKernel:
         s_scal = smem.allocate_tensor(
             cutlass.Int32, cute.make_ordered_layout((4,), order=(0,)), byte_alignment=16
         )
-        s_tsh = smem.allocate_tensor(
-            cutlass.Float32, cute.make_ordered_layout((1,), order=(0,)), byte_alignment=4
+        s_tsh = smem.allocate_tensor(  # [0]=ladder floor [1]=GMIN [2]=GMAX [3]=HIC
+            cutlass.Float32, cute.make_ordered_layout((4,), order=(0,)), byte_alignment=16
         )
         s_kmm = smem.allocate_tensor(  # [0]=kmin [1]=kmax
             cutlass.Uint32, cute.make_ordered_layout((2,), order=(0,)), byte_alignment=8
@@ -6103,8 +6184,8 @@ class GvrClusKernel:
 
         # ---- whole-body short-row guard (cluster-uniform: `short` is a pure
         # function of `row`, identical across all CS ranks and threads, so
-        # every cluster barrier below stays aligned; short rows already
-        # emitted identity + -1 tail in the prologue) ----
+        # every cluster barrier below stays aligned; short rows are
+        # handled in the else branch, _short_row) ----
         if short == cutlass.Int32(0):
             # ---- row bases (pre_idx is request-level under varlen) ----
             row64 = cutlass.Int64(row)
@@ -6336,6 +6417,10 @@ class GvrClusKernel:
                                 if T3 < T:
                                     t5 = T3
                 s_tsh[0] = t5
+                # the retry's bounds wait here too, not in registers across the scan
+                s_tsh[1] = GMIN
+                s_tsh[2] = GMAX
+                s_tsh[3] = HIC
 
             # ============ attempt loop — MUST NOT unroll ===========
             listN = cutlass.Int32(0)
@@ -6524,6 +6609,9 @@ class GvrClusKernel:
                         running = cutlass.Int32(0)
                     else:
                         # rung ladder — cluster-uniform on every arm
+                        GMIN = s_tsh[1]
+                        GMAX = s_tsh[2]
+                        HIC = s_tsh[3]
                         tshtaken = cutlass.Int32(0)
                         if att == cutlass.Int32(0):
                             T5 = s_tsh[0]
@@ -6547,6 +6635,9 @@ class GvrClusKernel:
                                     identity=self.hint_free,
                                     base=cutlass.Int32(0),
                                 )  # 2 barriers inside
+                                if tidx == cutlass.Int32(0):
+                                    s_tsh[1] = GMIN
+                                    s_tsh[2] = GMAX
                             floorhit = cutlass.Int32(1)
                             if T > GMIN:
                                 floorhit = cutlass.Int32(0)
@@ -6879,6 +6970,9 @@ class GvrClusKernel:
                             p1, p2, i, cutlass.Int32(0), nA, nA, nT, out_row, s_scal, lane, pre_idx, s_pt
                         )
                         it = it + cutlass.Int32(1)
+        else:
+            if cutlass.const_expr(self.varlen):
+                self._short_row(logits, pre_idx, kv_lens, out, n_env)
 
     # ------------------------------------------------------------------
     # host launcher: grid dim3(CS, b) + cluster (CS,1,1);
@@ -6941,6 +7035,7 @@ def get_compiled__clus(
     page_shift: int = 0,
     pt_smem: int = 0,
     pdl: bool = False,
+    reg_rows: bool = False,
 ):
     """Compile (or fetch) the gvr_clus variant for constexpr tuple
     tpl = (BLK, U, MINB, NBS, CS); scap/cmp are smem-extent keys (every
@@ -6958,6 +7053,7 @@ def get_compiled__clus(
         int(page_shift) if paged else 0,
         int(pt_smem) if paged else 0,
         bool(pdl),
+        bool(reg_rows),
         C._compile_arch_token(),
     )
     if paged and not (varlen and hint_free):
@@ -6982,6 +7078,7 @@ def get_compiled__clus(
         page_shift=int(page_shift) if paged else 0,
         pt_smem=int(pt_smem) if paged else 0,
         pdl=bool(pdl),
+        reg_rows=bool(reg_rows),
     )
     r0, c0 = cute.sym_int(), cute.sym_int()
     r1, c1 = cute.sym_int(), cute.sym_int()
@@ -7020,6 +7117,7 @@ def get_compiled__clus(
         + (f"_pg{int(page_shift)}" if paged else "")
         + (f"_pts{int(pt_smem)}" if (paged and pt_smem) else "")
         + ("_pdl1" if pdl else "")
+        + ("_rr" if reg_rows else "")
     )
     if options_extra:
         name += "_opt_" + options_extra
@@ -7218,6 +7316,7 @@ class GvrRegClusKernel:
         page_shift: int = 0,
         pt_smem: int = 0,
         stage_out: bool = False,
+        embedded: bool = False,
     ):
         assert blk == BLKC, "all instantiations BLK=BLKC=1024"
         assert vpt in (1, 2, 4) and cs in (2, 4, 8)
@@ -7225,6 +7324,7 @@ class GvrRegClusKernel:
         self.vpt = vpt
         self.cs = cs
         self.pdl = bool(pdl)
+        self.embedded = bool(embedded)  # row_topk runs inside GvrClusKernel
         # staged coalesced output: every rank writes its winners into rank 0's
         # k-word staging region (DSMEM stores, tail of the dynamic window after
         # the page-table row) and rank 0 writes the row in one coalesced pass
@@ -7304,6 +7404,12 @@ class GvrRegClusKernel:
         out: cute.Tensor,
         n: cutlass.Int32,
     ):
+        sbase = cute.arch.get_dyn_smem(cutlass.Int32, alignment=16).toint()  # Int32 shared addr
+        self.row_topk(logits, pre_idx, kv_lens, out, n, sbase)
+
+    @cute.jit
+    def row_topk(self, logits, pre_idx, kv_lens, out, n, sbase):
+        """The kernel body on the smem window at ``sbase``, for the block's row."""
         BLK = cutlass.const_expr(self.blk)
         VPT = cutlass.const_expr(self.vpt)
         CS = cutlass.const_expr(self.cs)
@@ -7429,8 +7535,6 @@ class GvrRegClusKernel:
             p_addr = pre_idx[prow, None].iterator.toint()  # request-level under varlen
 
             # ---- shared-memory window (map in module docstring) ----
-            sptr = cute.arch.get_dyn_smem(cutlass.Int32, alignment=16)
-            sbase = sptr.toint()  # Int32 shared addr
 
             s_res = _smem_view__regclus(cutlass.Int32, sbase, 0, 6)
             s_cnt = _smem_view__regclus(cutlass.Int32, sbase, 6, 2)  # [0]=s_o1 [1]=s_o2

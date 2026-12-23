@@ -1139,6 +1139,9 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
                 hint_free=hint_free,
                 pt_smem=pt_smem,
                 pdl=_DECODE_PDL,
+                # wider envelopes than the register families plan for: rows that
+                # fit the cluster's registers are ranked there, not streamed
+                reg_rows=k <= 1024 and n_kernel > 65536,
                 **pg,
             )
         )

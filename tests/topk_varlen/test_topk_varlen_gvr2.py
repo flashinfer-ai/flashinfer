@@ -2696,6 +2696,76 @@ def test_gvr2_route_reg_clus_k2048():
     )  # below the band: register rung as before
 
 
+@requires_gvr2
+@pytest.mark.parametrize("mode", ["hint_free", "hinted", "paged"])
+@pytest.mark.parametrize("k", [512, 1024])
+@pytest.mark.parametrize("batch", [8, 24, 48, 96, 160])
+def test_gvr2_wide_launch_mixed_row_lengths(batch, k, mode):
+    """One launch at a 262144-column capacity whose rows sit on both sides of
+    every length bound a wide plan looks at: k, the register capacities (8K, 16K
+    and 32K columns), 64K and the capacity itself. Each row then changes length,
+    and with it its path, between replays of one captured graph."""
+    wide, ps = 262144, 64
+    marks = (k, 8192, 16384, 32768, 65536)
+    bounds = [m + d for m in marks for d in (-1, 0, 1)] + [1, wide - 1, wide]
+    gen = torch.Generator(device=_DEV).manual_seed(batch + k)
+    noise = torch.randn(batch, wide, device=_DEV, generator=gen)
+    col = torch.arange(wide, device=_DEV)
+    scores = torch.empty_like(noise)
+    seq_lens = torch.empty(batch, dtype=torch.int32, device=_DEV)
+    out = torch.empty(batch, k, dtype=torch.int32, device=_DEV)
+    hint, kw = None, {}
+    if mode == "hinted":
+        hint = torch.empty(batch, k, dtype=torch.int32, device=_DEV)
+    if mode == "paged":
+        table = torch.stack(
+            [
+                torch.randperm(wide // ps, device=_DEV, generator=gen)
+                for _ in range(batch)
+            ]
+        ).int()
+        inv = torch.argsort(table.long(), dim=1)
+        kw = dict(page_table=table, page_size=ps)
+
+    def load(turn):
+        lens = [bounds[(i + 7 * turn) % len(bounds)] for i in range(batch)]
+        seq_lens.copy_(torch.tensor(lens, dtype=torch.int32))
+        # past the row: never read
+        scores.copy_(noise.roll(turn, 0).masked_fill_(col >= seq_lens[:, None], 1e30))
+        if hint is not None:  # stale hints: any valid column
+            hint.copy_((torch.rand(hint.shape, device=_DEV) * seq_lens[:, None]).int())
+        out.fill_(-7)
+        return lens
+
+    def check(lens):
+        idx = out
+        if mode == "paged":
+            slot = out.long().clamp(min=0)
+            idx = torch.gather(inv, 1, slot // ps) * ps + slot % ps
+            idx = torch.where(out < 0, out.long(), idx).int()
+        _check_varlen_rows(scores, idx, lens, k)
+
+    def run():
+        _run_gvr2(scores, seq_lens, k, hint, out_indices=out, **kw)
+
+    stream = torch.cuda.Stream()
+    lens = load(0)
+    torch.cuda.synchronize()
+    with torch.cuda.stream(stream):  # also binds the stream's default workspace
+        run()
+    torch.cuda.synchronize()
+    check(lens)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        run()
+    for turn in range(1, 4):
+        lens = load(turn)
+        torch.cuda.synchronize()
+        graph.replay()
+        torch.cuda.synchronize()
+        check(lens)
+
+
 def test_gvr2_route_regclus_cluster_capacity():
     """With the device's co-resident cluster counts (B200: 74 / 33 / 15 for
     2 / 4 / 8 CTAs), the clustered register path never plans a second wave:
