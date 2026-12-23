@@ -265,6 +265,35 @@ __global__ void MergeStatesKernel(DTypeIn* __restrict__ V, float* __restrict__ S
   }
 }
 
+// Up to four splits fit in one tile even at bdx=32. A single vector group
+// can merge these inputs directly in registers, without staging a tile,
+// normalizing partials, or reducing empty groups across the CTA.
+template <uint32_t vec_size, typename DTypeIn, typename DTypeO>
+__device__ __forceinline__ void merge_short_row(const DTypeIn* v, const float* s, DTypeO* out,
+                                                float* lse, uint32_t row, uint32_t first,
+                                                uint32_t count, uint32_t num_heads,
+                                                uint32_t head_dim) {
+  if (threadIdx.y != 0) return;
+  const uint32_t offset = threadIdx.x * vec_size;
+  // Both callers guarantee at least two splits. Load the first pair
+  // unconditionally so their memory accesses can overlap.
+  state_t<vec_size> st;
+  st.o.cast_load(v + first * head_dim + offset);
+  st.m = s[first];
+#pragma unroll
+  for (uint32_t i = 1; i < 4; ++i) {
+    if (i == 1 || i < count) {
+      const uint32_t idx = first + i * num_heads;
+      vec_t<float, vec_size> val;
+      val.cast_load(v + idx * head_dim + offset);
+      st.merge(val, s[idx], 1.f);
+    }
+  }
+  st.normalize();
+  st.o.cast_store(out + row * head_dim + offset);
+  if (threadIdx.x == 0 && lse != nullptr) lse[row] = st.get_lse();
+}
+
 /*!
  * \brief The CUDA kernel that merges self-attention states of a list of index sets,
  *   accelerated for larger number of index sets.
@@ -294,6 +323,13 @@ __global__ void MergeStatesLargeNumIndexSetsKernel(DTypeIn* __restrict__ V, floa
   state_t<vec_size> st;
   constexpr uint32_t vec_bits = sizeof(DTypeIn) * vec_size * 8;
   constexpr uint32_t head_dim = vec_size * bdx;
+
+  if (num_index_sets == 2) {
+    merge_short_row<vec_size>(V, S, v_merged, s_merged, pos * num_heads + head_idx,
+                              pos * num_index_sets * num_heads + head_idx, num_index_sets,
+                              num_heads, head_dim);
+    return;
+  }
 
   extern __shared__ uint8_t smem[];
   DTypeIn* v_smem = (DTypeIn*)smem;
@@ -421,6 +457,12 @@ __global__ void PersistentVariableLengthMergeStatesKernel(
       if (tx == 0 && ty == 0 && s_merged != nullptr) {
         s_merged[pos * num_heads + head_idx] = S[indptr[pos] * num_heads + head_idx];
       }
+      continue;
+    }
+
+    if (num_index_sets <= 4) {
+      merge_short_row<vec_size>(V, S, v_merged, s_merged, i, indptr[pos] * num_heads + head_idx,
+                                num_index_sets, num_heads, head_dim);
       continue;
     }
 
