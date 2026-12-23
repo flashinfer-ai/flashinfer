@@ -15065,6 +15065,34 @@ def gemm_fp8_nt_blockscaled(
     )
 
 
+def _check_group_gemm_fp8_nt_groupwise_m_indptr(
+    m_indptr: torch.Tensor, scale_granularity_m: int
+) -> None:
+    """Reject segment offsets that do not start a new block-scale row.
+
+    The block-scaled grouped kernels advance the per-group scale pointer by
+    ``m_indptr[i] // scale_granularity_m`` and index each group's rows from
+    there, so a segment that starts inside a scale block would apply its
+    predecessor's scale to its leading rows and return silently wrong values.
+    """
+    if scale_granularity_m <= 1:
+        return
+    if m_indptr.is_cuda and torch.cuda.is_current_stream_capturing():
+        # Offsets are static during capture, and a device-to-host read here
+        # would abort it. Validate the eager call that builds the graph instead.
+        return
+    misaligned = [
+        int(offset) for offset in m_indptr.tolist() if offset % scale_granularity_m
+    ]
+    if misaligned:
+        raise ValueError(
+            f"m_indptr offsets must be multiples of scale_granularity_mnk[0] "
+            f"({scale_granularity_m}) when it is greater than 1, but got "
+            f"{misaligned[:4]}; pad every segment to a multiple of "
+            f"{scale_granularity_m} rows, or use scale_granularity_mnk[0] == 1."
+        )
+
+
 @supported_compute_capability([80, 86, 87, 89, 100, 103, 107, 120, 121])
 def _check_group_gemm_fp8_nt_groupwise_problem_size(
     a: torch.Tensor,
@@ -15130,6 +15158,8 @@ def _check_group_gemm_fp8_nt_groupwise_problem_size(
 
     num_groups = m_indptr.shape[0] - 1
 
+    _check_group_gemm_fp8_nt_groupwise_m_indptr(m_indptr, scale_granularity_mnk[0])
+
     if is_sm12x_supported(a.device):
         if num_groups > 1:
             raise RuntimeError(
@@ -15182,7 +15212,9 @@ def group_gemm_fp8_nt_groupwise(
 
     m_indptr: torch.Tensor
         The indptr of the segment lengths, shape ``(batch_size + 1,)``, data type is ``torch.int32``.
-        Each element in ``m_indptr`` must be a multiple of 4.
+        Each element in ``m_indptr`` must be a multiple of 4. When
+        ``scale_granularity_mnk[0] > 1``, each element must also be a multiple of
+        ``scale_granularity_mnk[0]`` (see Notes).
 
     scale_granularity_mnk: Tuple[int, int, int]
         The granularity of the scale tensor, (m_granularity, n_granularity, k_granularity).
@@ -15226,6 +15258,15 @@ def group_gemm_fp8_nt_groupwise(
     -----
     Each value in ``m_indptr`` should be padded to a multiple of 4 before calling this function,
     to accommodate the kernel's requirement.
+
+    The scale tensor of a segment is applied from its first row as if that row opened a new
+    scale block, so with ``scale_granularity_mnk[0] > 1`` every value in ``m_indptr`` must
+    also be a multiple of that granularity; otherwise the leading rows of a segment reuse
+    the previous block's scales. Unaligned offsets raise ``ValueError``. Pad each segment to
+    a multiple of ``scale_granularity_mnk[0]`` rows, or use per-token scales
+    (``scale_granularity_mnk[0] == 1``). The check reads ``m_indptr`` on the host, so it is
+    skipped while a CUDA graph is being captured; pass ``skip_check=True`` to skip it
+    everywhere.
     """
     if out is None:
         if out_dtype is None:
