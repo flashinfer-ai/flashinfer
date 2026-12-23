@@ -1068,6 +1068,8 @@ def test_cudnn_layer_winner_follows_the_engine_exclusion(key, monkeypatch):
     family = _FAMILIES[key]
     torch.manual_seed(31)
     case = _make_case(family, 24, 8, 2, 256, 128)
+    if not _layer(case).runners[0]._runs_cudnn():
+        pytest.skip("this device runs the layer without cuDNN plans to leave out")
 
     def run(layer, may_skip):
         plans.clear()

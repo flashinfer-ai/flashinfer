@@ -20,7 +20,8 @@ from .conftest import (
     requires_grouped_mm_mxfp8_cc,
 )
 
-# SM8x runs the plan-less SM8x GEMM (#9959): no cuDNN plans to count, index or exclude.
+# SM8x runs the plan-less SM8x GEMM (#9959): no cuDNN plans to count, index or
+# exclude, and no re-layout to refuse scales.
 requires_cudnn_block_scale_plans = pytest.mark.skipif(
     not torch.cuda.is_available()
     or get_compute_capability(torch.device("cuda"))[0] == 8,
@@ -590,6 +591,7 @@ class TestGroupedMmMxfp8:
         assert cos_sim > self.MIN_SEGMENT_COS_SIM
 
     @requires_cudnn_moe_block_scale
+    @requires_cudnn_block_scale_plans
     def test_scales_of_the_wrong_size_are_refused(self):
         """a_descale that is not the padded 128x4 swizzle of cum_m rows is refused."""
         cum_m, k, n = 240, 256, 128
