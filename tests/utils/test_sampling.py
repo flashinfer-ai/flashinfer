@@ -193,6 +193,39 @@ def test_softmax_low_temperature_normalization(shape, per_row_temperature):
     torch.testing.assert_close(probs, expected, atol=1e-6, rtol=0)
 
 
+@pytest.mark.parametrize("vocab_size", [8192, 32768])
+@pytest.mark.parametrize(
+    "mode", ["pos_inf", "temp_overflow", "all_neg_inf", "mixed_neg_inf"]
+)
+def test_softmax_infinity_handling_matches_torch(vocab_size, mode):
+    logits = torch.full(
+        (2, vocab_size), -float("inf"), device="cuda:0", dtype=torch.float32
+    )
+    temperature = None
+    if mode == "pos_inf":
+        logits[:, 0] = float("inf")
+        logits[:, -2:] = 0.0
+        expected = torch.softmax(logits, dim=-1)
+    elif mode == "temp_overflow":
+        logits[:, 0] = 1e38
+        logits[:, -2:] = 0.0
+        temperature = 0.1
+        expected = torch.softmax(logits / temperature, dim=-1)
+    elif mode == "all_neg_inf":
+        expected = torch.softmax(logits, dim=-1)
+    else:
+        logits[:, -2] = 1.0
+        logits[:, -1] = 2.0
+        expected = torch.softmax(logits, dim=-1)
+
+    probs = flashinfer.sampling.softmax(logits, temperature=temperature)
+    if mode in ("pos_inf", "temp_overflow", "all_neg_inf"):
+        assert torch.isnan(expected).all()
+        assert torch.isnan(probs).all()
+    else:
+        torch.testing.assert_close(probs, expected, atol=1e-6, rtol=1e-5)
+
+
 def test_softmax_rejects_cpu_before_cuda_state(monkeypatch):
     def fail_if_called(*args, **kwargs):
         pytest.fail("CUDA workspace or capability state was accessed for CPU logits")
