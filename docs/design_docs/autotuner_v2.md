@@ -292,6 +292,8 @@ MeasurementPolicy(
     execution_mode="auto" | "cuda_graph" | "eager",
     cold_l2=None,
     graph_timing=None | "amortized" | "individual",
+    rounds=1,
+    reducer="median" | "min",
 )
 ```
 
@@ -332,6 +334,28 @@ contexts also preserve the attached store's graph-timing objective after warmup.
 Event timing initializes its delay-kernel module before candidate warmup. Lazy
 module loading between warmup and timing can bias the first candidate in a fresh
 process. Timing paths that do not use the delay kernel do not initialize it.
+
+`rounds` (default `1`) and `reducer` (`"median"` default, or `"min"`) add
+interleaved multi-round measurement and aggregation at the policy level. Sub-0.05 ms
+kernels can go bimodal under co-tenancy or drift thermally across a candidate sweep,
+causing single-shot medians to flip winners between runs. With `rounds=1`,
+candidates run in a single pass and the default manifest hash is unchanged;
+`reducer="min"` requires `rounds > 1`. With `rounds > 1`, `choose_one` and
+`rank_tactics` prepare all runners upfront and measure surviving candidates over
+`rounds` interleaved passes with a rotating start offset
+(`candidates[r % N:] + candidates[:r % N]`); any candidate that fails or produces a
+non-finite measurement is disqualified and skipped in subsequent rounds, while fatal
+sticky CUDA errors still propagate immediately. Per-round timings (and optional
+`tie_tolerance` confirmation re-timings) are aggregated with `"median"` or `"min"`
+(min-of-medians / min-of-rounds, rejecting transient co-tenancy latency spikes), and
+ties break in original enumeration order. Both `measure_rounds` and `measure_reducer`
+enter the store manifest when `rounds > 1`, isolating multi-round entries from
+single-round stores, and distributed tuning groups validate matching `(rounds,
+reducer)` before profiling. Under factorized MoE search, round 0 discovers the
+factorized candidate subset and rounds `1..rounds-1` interleave across those
+discovered candidates (pass `moe_search_strategy="exhaustive"` to interleave all legal
+pairs across all rounds). Custom MegaMoE tuning protocols currently reject
+`rounds > 1` with `NotImplementedError`.
 
 Each newly tuned entry also records an optional `profiling_policy` payload: the effective
 CUDA-graph replay count (or `null` without graphs), L2 policy (`hot`, `cold`, or
@@ -557,9 +581,6 @@ own region routing and must track warmup by identity/region, not one global
 - **cuDNN plan sidecar** (after #3707): serialize the winning plan next to the entry to skip
   plan-list enumeration on load.
 - **Per-runner `validate_tactic` adoption** — the hook exists; runners opt in separately.
-- **Policy-level aggregation knob** (rounds + reducer, interleaved min-of-medians): sub-0.05 ms
-  kernels go bimodal under co-tenancy and single-shot medians flip winners run to run, so stable
-  ordering on noisy hosts should be a production-tuning property, not just an offline-harness one.
 - **No GC, size limits, or pruning.** Old environment directories accumulate; `rm -rf` is the
   supported cleanup.
 - **Representative probe construction** for MoE (skewed routing / EP-deflated shapes) is a
