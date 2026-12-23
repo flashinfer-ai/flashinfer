@@ -31,8 +31,9 @@ import pytest
 pytestmark = pytest.mark.cpu_only
 
 _CASES = [
-    ("sm103", "sm_103a", ((128, 128), (1, 1), False)),
-    ("sm103", "sm_103a", ((256, 128), (2, 1), False)),
+    ("sm103", "sm_103a", ((128, 128), (1, 1), False, True)),
+    ("sm103", "sm_103a", ((256, 128), (2, 1), False, True)),
+    ("sm103", "sm_103a", ((128, 256), (1, 1), False, False)),
     ("sm100_splitk", "sm_100a", ((128, 16), 2, True)),
     ("bmm_fp8_sm100", "sm_100a", ((128, 128), (1, 1), False, True)),
     ("bmm_fp8_sm100", "sm_100a", ((128, 128), (1, 1), False, False)),
@@ -59,8 +60,10 @@ def _compile_ptx(kernel: str, arch: str, tactic: tuple, dump_dir) -> list[str]:
             Sm103BlockScaledPersistentDenseGemmKernel,
         )
 
-        tile, cluster, swap_ab = tactic
-        gemm = Sm103BlockScaledPersistentDenseGemmKernel(16, tile, cluster, True, False)
+        tile, cluster, swap_ab, use_tma_store = tactic
+        gemm = Sm103BlockScaledPersistentDenseGemmKernel(
+            16, tile, cluster, use_tma_store, False
+        )
         sym_m, sym_k, sym_n = (
             cute.sym_int(),
             cute.sym_int(divisibility=32),
@@ -329,7 +332,7 @@ def _successors(lines: list[str]) -> list[list[int]]:
     return succ
 
 
-def _predicate_edges(line, edges, facts):
+def _predicate_edges(line, edges, facts, guards):
     # SM103 guards the accumulator acquire with is_first_iteration. The bypass
     # edge is impossible on entry (mov.pred true, then not.pred). Keep both
     # edges for unknown predicates.
@@ -339,7 +342,7 @@ def _predicate_edges(line, edges, facts):
         taken = known[branch[2]] != bool(branch[1])
         return [edges[0 if taken else 1]], facts
     write = re.match(_PRED + r"(\S+)\s+(%p\d+),\s*([^,;\s]+)", line)
-    if write:
+    if write and write[3] in guards:
         pred, op, dst, src = write.groups()
         value = known.get(src)
         known.pop(dst, None)
@@ -350,57 +353,78 @@ def _predicate_edges(line, edges, facts):
     return edges, frozenset(known.items())
 
 
-def _paths_violating(
-    lines: list[str], starts: list[int], step, *, predicates=False
-) -> list[str]:
+def _paths_violating(lines: list[str], step) -> list[str]:
     succ = _successors(lines)
-    worklist = [(i, 0, frozenset()) for i in starts]
+    # Don't fork the traversal state for predicates used only as MMA operands.
+    guards = set(re.findall(r"@!?(%\w+)", "\n".join(lines)))
+    guards.update(re.findall(r"not\.pred\s+%\w+,\s*(%\w+)", "\n".join(lines)))
+    worklist = [(0, 0, frozenset())]
     seen, bad = set(worklist), set()
+
+    def enqueue(edges, state, facts):
+        for j in edges:
+            if (j, state, facts) not in seen:
+                seen.add((j, state, facts))
+                worklist.append((j, state, facts))
+
     while worklist:
         i, state, facts = worklist.pop()
-        state = step(lines[i], state)
+        # Branch predicates select edges. For predicated instructions a false
+        # guard skips the instruction itself, including its synchronization.
+        guard = re.match(r"@(!?)(%\w+)\b(?!\s+bra\b)", lines[i])
+        if guard:
+            value = dict(facts).get(guard[2])
+            if value is None or value == bool(guard[1]):
+                enqueue(succ[i], state, facts)
+                if value is not None:
+                    continue
+        edges, facts = _predicate_edges(lines[i], succ[i], facts, guards)
+        state = step(i, lines[i], state)
         if state == "bad":
             bad.add(lines[i])
             continue
         if state == "ok":
             continue
-        edges = succ[i]
-        if predicates:
-            edges, facts = _predicate_edges(lines[i], edges, facts)
-        for j in edges:
-            if (j, state, facts) not in seen:
-                seen.add((j, state, facts))
-                worklist.append((j, state, facts))
+        enqueue(edges, state, facts)
     return sorted(bad)
 
 
-def test_epilogue_tmem_loads_follow_a_fenced_wait(ptx):
-    def step(line, state):
-        if _is(_FENCE_AFTER, line):
-            return "ok"
-        if _is(_LD, line):
+def _unfenced_loads(ptx):
+    def step(_, line, state):
+        if _is(_WAIT, line):
+            return 1
+        if _is(_FENCE_AFTER, line) and state == 1:
+            return 2
+        if _is(_LD, line) and state != 2:
             return "bad"
         return state
 
+    return _paths_violating(ptx, step)
+
+
+def test_epilogue_tmem_loads_follow_a_fenced_wait(ptx):
     assert _find(ptx, _LD)
-    assert _paths_violating(ptx, _find(ptx, _WAIT), step) == []
+    assert _unfenced_loads(ptx) == []
+
+
+def _unfenced_releases(ptx):
+    def step(_, line, state):
+        if _is(_LD, line):
+            return 1
+        if state == 1 and _is(_WAIT_LD, line):
+            return 2
+        if state == 2 and _is(_FENCE_BEFORE, line):
+            return 0
+        if state and _is(_HAND_OFF, line):
+            return "bad"
+        return state
+
+    return _paths_violating(ptx, step)
 
 
 def test_epilogue_waits_and_fences_its_loads_before_the_hand_off(ptx):
-    def step(line, state):
-        if _is(_LD, line):
-            return 0
-        if _is(_WAIT_LD, line):
-            return 1
-        if state == 1 and _is(_FENCE_BEFORE, line):
-            return "ok"
-        if _is(_HAND_OFF, line):
-            return "bad"
-        return state
-
-    loads = _find(ptx, _LD)
-    assert loads
-    assert _paths_violating(ptx, loads, step) == []
+    assert _find(ptx, _LD)
+    assert _unfenced_releases(ptx) == []
 
 
 def _cta_parity_paths(ptx):
@@ -424,30 +448,73 @@ def _unfenced_first_mmas(ptx):
     # Stop at the first MMA on each path, including paths that skip the wait.
     reached_mma = False
 
-    def step(line, state):
+    def step(i, line, state):
         nonlocal reached_mma
         if _is(_MMA, line):
             reached_mma = True
             return "ok" if state == 2 else "bad"
-        if state == 2:
-            return state
-        # The A/B pipeline's nonblocking try_wait probe cannot stand in for
-        # the accumulator acquire. CuTe emits a retry loop for the latter.
-        if _is(_WAIT, line):
-            return 0 if ".acquire." in line else 1
+        if i == acc_wait:
+            return 1
         if _is(_FENCE_AFTER, line) and state == 1:
             return 2
         return state
 
     bad = []
     for path in _cta_parity_paths(ptx):
-        bad.extend(_paths_violating(path, [0], step, predicates=True))
+        # Identify the accumulator acquire independently of the fence. In
+        # SM103 it's the last blocking wait before MMA. BMM and split-K
+        # acquire it first after the operand probe, then wait for operands.
+        first = _find(path, _MMA)[0]
+        waits = _find(path, _WAIT, stop=first)
+        probe = max((i for i in waits if ".acquire." in path[i]), default=-1)
+        blocking = [i for i in waits if i > probe]
+        assert blocking, "no accumulator wait before MMA"
+        sm103 = any(line.startswith(".target sm_103") for line in path)
+        acc_wait = blocking[-1] if sm103 else blocking[0]
+        bad.extend(_paths_violating(path, step))
     assert reached_mma, "no reachable tcgen05.mma"
     return bad
 
 
 def test_mma_follows_a_fenced_accumulator_wait(ptx):
     assert _unfenced_first_mmas(ptx) == []
+
+
+def test_epilogue_wait_branch_bypass():
+    load = "tcgen05.ld.sync.aligned.32x32b.x1.b32;"
+    ptx = [
+        "@%p0 bra $L__load;",
+        "mbarrier.try_wait.parity.shared.b64 P1, [%r1], 0;",
+        "tcgen05.fence::after_thread_sync;",
+        "$L__load:",
+        load,
+    ]
+    assert _unfenced_loads(ptx) == [load]
+
+
+def test_accumulator_wait_order():
+    wait = "mbarrier.try_wait.parity.shared.b64 P1, [%r1], 0;"
+    mma = "tcgen05.mma.cta_group::1.kind::f16;"
+    seq = [wait, "tcgen05.fence::after_thread_sync;", wait.replace("%r1", "%r2"), mma]
+    assert _unfenced_first_mmas([".target sm_103a", *seq]) == [mma]
+    assert _unfenced_first_mmas([".target sm_100a", *seq]) == []
+
+
+@pytest.mark.parametrize("init", ["mov.pred %p0, 0;", "mov.pred %p0, -1;", ""])
+def test_predicated_sync(init):
+    # An unknown predicate must retain the path that skips the instruction.
+    enabled = "-1" in init
+    wait = "mbarrier.try_wait.parity.shared.b64 P1, [%r1], 0;"
+    fence = "@%p0 tcgen05.fence::after_thread_sync;"
+    mma = "tcgen05.mma.cta_group::1.kind::f16;"
+    load = "tcgen05.ld.sync.aligned.32x32b.x1.b32;"
+    release = "mbarrier.arrive.shared.b64 %rd1, [%r2], 1;"
+    assert bool(_unfenced_first_mmas([init, wait, fence, mma])) != enabled
+    assert bool(_unfenced_loads([init, wait, fence, load])) != enabled
+    for guarded in (0, 1):
+        sync = ["tcgen05.wait::ld.sync.aligned;", "tcgen05.fence::before_thread_sync;"]
+        sync[guarded] = "@%p0 " + sync[guarded]
+        assert bool(_unfenced_releases([init, load, *sync, release])) != enabled
 
 
 @pytest.mark.parametrize("bypass", ["wait", "fence", "both", "first_iteration", None])

@@ -1692,6 +1692,11 @@ class Sm103BlockScaledPersistentDenseGemmKernel:
                 # Wait for C store complete
                 c_pipeline.producer_tail()
             else:
+                if cutlass.const_expr(self.overlapping_accum):
+                    # Early release protects only the shared columns. Order the
+                    # remaining subtile loads before the warp that frees TMEM.
+                    cute.arch.fence_view_async_tmem_load()
+                    tcgen05_fence(before=True)
                 # Synchronize before TMEM dealloc (done by the caller)
                 tmem_dealloc_barrier.arrive_and_wait()
 
