@@ -159,7 +159,8 @@ __device__ __forceinline__ QSwapABRegs<MT> quantize_q_to_regs_swapab(const bf16*
 enum class QRotation { Optional, None, Required };
 
 // Decode selects None or Required to omit the null-table check.
-template <ModelType MT, int _MATH_THREADS, QRotation Rotation = QRotation::Optional>
+template <ModelType MT, int _MATH_THREADS, QRotation Rotation = QRotation::Optional,
+          bool SWIZZLE_Q_ROPE = false>
 __device__ __forceinline__ void quantize_q_to_smem(uint8_t* q_nope_fp8, float* q_nope_sc,
                                                    bf16* q_rope, const bf16* q_base,
                                                    int valid_hpb = HPB,
@@ -184,7 +185,11 @@ __device__ __forceinline__ void quantize_q_to_smem(uint8_t* q_nope_fp8, float* q
       if (h < valid_hpb) val = *reinterpret_cast<const uint4*>(q_base + h * DIM + D_NOPE + r * 8);
       if constexpr (Rotation != QRotation::None)
         val = mega_rotate8 < Rotation != QRotation::Required > (val, D_NOPE + r * 8, mega_cs);
-      *reinterpret_cast<uint4*>(q_rope + h * D_ROPE + r * 8) = val;
+      // A 64-element BF16 row spans all 32 banks. XOR the vector index with
+      // the low row bits so ldmatrix reads eight rows from distinct bank groups.
+      static_assert(!SWIZZLE_Q_ROPE || (MT == ModelType::DSV4 && D_ROPE == 64));
+      const int dst_vec = SWIZZLE_Q_ROPE ? (r ^ (h & 7)) : r;
+      *reinterpret_cast<uint4*>(q_rope + h * D_ROPE + dst_vec * 8) = val;
     }
   }
 
