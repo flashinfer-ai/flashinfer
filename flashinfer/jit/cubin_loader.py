@@ -467,7 +467,7 @@ def prepare_export_headers(
     source = jit_env.FLASHINFER_CUBIN_DIR / export_path
     verify_symlinked_headers(source, headers, checksum)
     overlay = get_windows_header_overlay(
-        source, module_name, headers, pathlib.Path(include_prefix).parts
+        source, module_name, headers, pathlib.Path(include_prefix).parts, checksum
     )
     if overlay is not None:
         return overlay
