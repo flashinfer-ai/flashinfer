@@ -534,7 +534,7 @@ def test_mm_fp4_auto_sm12x_flag_with_unaligned_shape(
     # The SM12x CUTLASS kernel cannot run an N that is not a multiple of 8 or a K
     # that is not a multiple of 32. So the explicit backend="cutlass" call raises
     # ValueError. With FLASHINFER_FP4_GEMM_DISABLE_STREAM_K=1, auto must not offer
-    # CUTLASS alone for such a shape: it must offer the runners it offers without
+    # CUTLASS alone for such a shape. It must offer the runners it offers without
     # the flag, and its output must equal the output without the flag.
     if not is_sm12x_supported(torch.device("cuda")):
         pytest.skip("The CUTLASS shape checks apply on SM12x only.")

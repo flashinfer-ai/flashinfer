@@ -13449,7 +13449,7 @@ def mm_fp4(
         ``backend``).
 
         With ``"cutlass"`` on GPUs other than SM8x, ``None`` means a scalar
-        1.0, also under CUDA graph capture: a call under capture uses the
+        1.0, also under CUDA graph capture. A call under capture uses the
         cached 1.0 of ``_prepare_alpha_for_launch``, or, while none is cached
         on that device, a new 1.0 created inside the graph. On SM8x every
         backend runs the SM8x dense FP4 GEMM, where ``None`` also means 1.0,
@@ -13485,8 +13485,8 @@ def mm_fp4(
         ``"auto"`` offers only ``"cutlass"`` when CUTLASS can run the call.
         ``batch_invariant=True`` and a per-token ``alpha`` still decide their
         calls first.
-        Otherwise it chooses as it does without the flag and, when another
-        backend can run the call, logs on the first such call that the flag
+        Otherwise it chooses as it does without the flag. When another
+        backend can run the call, it logs on the first such call that the flag
         did not narrow it to CUTLASS. With the flag, an ``"auto"``
         call narrowed to CUTLASS that finds no valid tuned tactic uses
         CUTLASS's default tactic; under ``autotune_v2`` strict replay such a
