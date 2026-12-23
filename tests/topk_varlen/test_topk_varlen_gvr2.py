@@ -3033,3 +3033,93 @@ def test_gvr2_first_call_gate_serializes_only_the_first_call():
     for t in ts:
         t.join(30)
     assert peak[0] > 1, "warm calls must not be serialized"
+
+
+# ---------------------------------------------------------------------------
+# SPLIT rows whose sampled rung overshoots (count(>= T) < k)
+# ---------------------------------------------------------------------------
+
+
+def _split_sample_blocks(n, top_k):
+    """First columns of the 8-column blocks the SPLIT sampler reads (the kernel's
+    ladder at R > 2, k <= 1024; +-1 drift there only shifts late blocks)."""
+    aim = min(max(2 * top_k, int((6 * n) ** 0.5 + 0.5), 7 * top_k // 2), 4096)
+    half = (n >> 2) >> 1
+    pairs = min(max(max(16 * n // aim, 256) >> 3, 1), half)
+    stride = max(half // pairs, 1)
+    return [j * stride * 8 for j in range(max(half // stride, 1))]
+
+
+@requires_gvr2
+@pytest.mark.parametrize("page_size", [None, 64], ids=["unpaged", "paged64"])
+@pytest.mark.parametrize("hot_blocks", [2, 3, 6], ids=lambda h: f"hot{h}")
+@pytest.mark.parametrize(
+    "rows,n_valid,top_k",
+    [
+        (1, 262144, 512),
+        (8, 246001, 512),
+        (13, 231046, 512),
+        (16, 200003, 512),
+        (13, 139264, 512),
+        (8, 231046, 1024),
+        (4, 1048576, 512),
+        (16, 100000, 512),
+    ],
+)
+def test_gvr2_split_rung_overshoot(rows, n_valid, top_k, hot_blocks, page_size):
+    """A few sampled 8-column blocks hold far larger scores than the rest of the
+    row, so the sample's rung keeps fewer than k columns. With two or three hot
+    blocks the last CTA's retry at the lower rung finds the top-K; with six, that
+    rung overshoots as well and the whole-row narrowing must. Every other row is
+    plain noise, and row lengths differ in n % 4 (the scalar tails)."""
+    gen = torch.Generator(device=_DEV).manual_seed(n_valid + hot_blocks)
+    width = _round64(n_valid)
+    logits = torch.randn(rows, width, generator=gen, device=_DEV)
+    n_r = [n_valid - r % 4 for r in range(rows)]
+    for r, n in enumerate(n_r):
+        if r % 2 == 0:
+            for c in _split_sample_blocks(n, top_k)[:hot_blocks]:
+                logits[r, c : c + 8] += 20.0
+        logits[r, n - 1] = 30.0  # the last column is always in the top-K
+        logits[r, n:] = 3e38
+    seq_lens = torch.tensor(n_r, dtype=torch.int32, device=_DEV)
+    kw = {}
+    if page_size is not None:
+        pages = width // page_size
+        table = torch.stack(
+            [torch.randperm(pages, generator=gen, device=_DEV) for _ in range(rows)]
+        ).int()
+        kw = dict(page_table=table, page_size=page_size)
+    out, _ = _run_gvr2(logits, seq_lens, top_k, None, **kw)
+    if page_size is not None:  # physical slots back to columns
+        assert int(out.min()) >= 0
+        inv = torch.argsort(table.long(), dim=1)
+        slot = out.long()
+        out = (
+            torch.gather(inv, 1, slot // page_size) * page_size + slot % page_size
+        ).int()
+    _check_varlen_rows(logits, out, n_r, top_k)
+
+
+@requires_gvr2
+@pytest.mark.parametrize("hot_blocks", [2, 3])
+@pytest.mark.parametrize(
+    "rows,n_valid,top_k",
+    [(1, 262144, 512), (13, 231046, 512), (8, 231046, 1024), (4, 1048576, 512)],
+)
+def test_gvr2_split_retry_overflows_on_ties(rows, n_valid, top_k, hot_blocks):
+    """The first rung overshoots as above, and the retry's rung lands on a value
+    that half of the row shares: far more columns than the last CTA can stage.
+    The retry must reject its truncated list, and the whole-row narrowing must
+    cut inside the tie."""
+    gen = torch.Generator(device=_DEV).manual_seed(n_valid + hot_blocks)
+    width = _round64(n_valid)
+    logits = (torch.rand(rows, width, generator=gen, device=_DEV) < 0.5).float()
+    n_r = [n_valid - r % 4 for r in range(rows)]
+    for r, n in enumerate(n_r):
+        for c in _split_sample_blocks(n, top_k)[:hot_blocks]:
+            logits[r, c : c + 8] += 20.0
+        logits[r, n:] = 3e38
+    seq_lens = torch.tensor(n_r, dtype=torch.int32, device=_DEV)
+    out, _ = _run_gvr2(logits, seq_lens, top_k, None)
+    _check_varlen_rows(logits, out, n_r, top_k)

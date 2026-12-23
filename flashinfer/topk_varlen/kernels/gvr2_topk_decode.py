@@ -2493,6 +2493,7 @@ class GvrMainKernel:
             valid = cutlass.Int32(0)
             fromg = cutlass.Int32(0)
             alive = cutlass.Int32(1)
+            missed = cutlass.Int32(0)  # SPLIT: count(>=T) < k, seen by the last CTA
 
             fr = [
                 cute.make_rmem_tensor((4,), cutlass.Float32) for _ in range(max(U - PFD, 1))
@@ -2680,7 +2681,7 @@ class GvrMainKernel:
                 myn = s_scal[0]
 
                 if cutlass.const_expr(self.split):
-                    # ---- SLAB HAND-OFF; exactly ONE attempt ----
+                    # ---- SLAB HAND-OFF; exactly ONE attempt (last-CTA retry below) ----
                     if tidx == cutlass.Int32(0):
                         pgo = cute.make_ptr(
                             cutlass.Int32,
@@ -2795,6 +2796,9 @@ class GvrMainKernel:
                                 m = s_res[C.RES_M]
                                 need = k - above
                                 B = s_res[C.RES_B]
+                        if cutlass.const_expr(self.tshg):
+                            if total < k:
+                                missed = cutlass.Int32(1)
                     running = cutlass.Int32(0)  # break (NATT==1)
                 else:
                     # ---- non-split verify + rung ladder ----
@@ -2865,6 +2869,90 @@ class GvrMainKernel:
                                     T = GMIN
                                     cute.arch.barrier()  # ---- barrier (floor retry) ----
                 att = att + cutlass.Int32(1)
+
+            if cutlass.const_expr(self.split and self.tshg):
+                # ============ SPLIT RETRY (last CTA only) ============
+                # The rung overshot: count(>=T) < k, as a sample whose hits sit in a
+                # few clumps gives. The other CTAs are gone, so this one stages the
+                # whole row at the rank-(2*TGT) floor: one pass instead of the up to
+                # nine of the whole-row narrowing. A miss here still falls to that.
+                if missed != cutlass.Int32(0):
+                    t5r = s_tsh[0]
+                    if t5r > cutlass.Float32(_NEG_INF):
+                        if t5r < TF:
+                            TF = t5r
+                            hi = C.fmax_f32(GMAX, TF)
+                            if HIC > TF:
+                                if HIC < hi:
+                                    hi = HIC
+                            WD = C.fmax_f32(
+                                (hi - TF) * cutlass.Float32(1.0 / 256.0), cutlass.Float32(1e-30)
+                            )
+                            SC = cute.arch.rcp_approx(WD)
+                            if tidx < cutlass.Int32(NBS):
+                                s_hist[tidx] = cutlass.Int32(0)
+                            if tidx == cutlass.Int32(0):
+                                s_scal[0] = cutlass.Int32(0)
+                            cute.arch.barrier()  # ---- barrier (split retry init) ----
+                            x4r = [cute.make_rmem_tensor((4,), cutlass.Float32) for _ in range(4)]
+                            i = tidx
+                            while i < n4:
+                                for uu in cutlass.range_constexpr(4):
+                                    ic = i + cutlass.Int32(uu * BLK)
+                                    if ic >= n4:
+                                        ic = n4 - cutlass.Int32(1)
+                                    C.ld_g_f32x4(atom128, x_addr, ic, x4r[uu])
+                                for uu in cutlass.range_constexpr(4):
+                                    i_ = i + cutlass.Int32(uu * BLK)
+                                    if i_ < n4:
+                                        for q in cutlass.range_constexpr(4):
+                                            xr = x4r[uu][q]
+                                            idr = (i_ << cutlass.Int32(2)) + cutlass.Int32(q)
+                                            if xr >= TF:
+                                                post = C.atomic_add_cta(s_scal.iterator + 0, cutlass.Int32(1))
+                                                post = self._emitc(
+                                                    xr, idr, post, TF, SC, hb_pin, cb2_pin, s_hist, s_cbuf, s_cbuf2
+                                                )
+                                                bq = C.f2s_rz((xr - TF) * SC)
+                                                if bq > cutlass.Int32(NBS - 1):
+                                                    bq = cutlass.Int32(NBS - 1)
+                                                _red_shared_add1(hb_pin + (bq << cutlass.Int32(2)))
+                                i = i + cutlass.Int32(4 * BLK)
+                            i = tail0 + tidx  # scalar tail (n % 4)
+                            while i < n:
+                                xr = C.ldg_f32(x_addr, i)
+                                if xr >= TF:
+                                    post = C.atomic_add_cta(s_scal.iterator + 0, cutlass.Int32(1))
+                                    post = self._emitc(
+                                        xr, i, post, TF, SC, hb_pin, cb2_pin, s_hist, s_cbuf, s_cbuf2
+                                    )
+                                    bq = C.f2s_rz((xr - TF) * SC)
+                                    if bq > cutlass.Int32(NBS - 1):
+                                        bq = cutlass.Int32(NBS - 1)
+                                    _red_shared_add1(hb_pin + (bq << cutlass.Int32(2)))
+                                i = i + cutlass.Int32(BLK)
+                            cute.arch.barrier()  # ---- barrier (split retry pass) ----
+                            C.scan_cross0(
+                                s_hist,
+                                k,
+                                tidx,
+                                s_res,
+                                cutlass.Int32(0),
+                                cutlass.Int32(0),
+                                s_hist,
+                                nb=NBS,
+                                zero=False,
+                            )
+                            cute.arch.barrier()  # ---- barrier (split retry scan) ----
+                            listN = s_scal[0]
+                            if listN <= cutlass.Int32(SCPB):  # all staged
+                                if s_res[C.RES_TOT] >= k:
+                                    valid = cutlass.Int32(1)
+                                    complete = cutlass.Int32(1)
+                                    above = s_res[C.RES_ABOVE]
+                                    m = s_res[C.RES_M]
+                                    need = k - above
+                                    B = s_res[C.RES_B]
 
             # ============ classification ============
             if alive != cutlass.Int32(0):
@@ -3316,6 +3404,7 @@ class GvrMainKernel:
                             lead_db = s_lead[0]
                             ofs_db = s_ofs[0]
                         m2 = n - lead_db
+                        x4b = cute.make_rmem_tensor((4,), cutlass.Float32)
                         ethr = cutlass.Int64(0)
                         tie_m = cutlass.Int32(1)
                         if tidx < cutlass.Int32(NBS):
@@ -3345,8 +3434,29 @@ class GvrMainKernel:
                                 if sh2 < cutlass.Int32(0):
                                     sh2 = cutlass.Int32(0)
                                 sh2u = cutlass.Uint32(sh2)
-                                i = tidx + lead_db  # prefill: skip lead lanes
-                                while i < n:  # whole row (window [lead, n))
+                                # whole row (window [lead, n)), one float4 per load: this CTA runs
+                                # alone, so the pass is bound by load latency, not bandwidth
+                                i = tidx
+                                while i < n4:
+                                    C.ld_g_f32x4(atom128, x_addr, i, x4b)
+                                    for q in cutlass.range_constexpr(4):
+                                        inw = cutlass.Int32(1)
+                                        if cutlass.const_expr(self.prefill):  # skip lead lanes
+                                            if (i << cutlass.Int32(2)) + cutlass.Int32(q) < lead_db:
+                                                inw = cutlass.Int32(0)
+                                        if inw != cutlass.Int32(0):
+                                            uq = C.fkey(x4b[q])
+                                            if uq >= cutlass.Uint32(rlo):
+                                                if uq <= cutlass.Uint32(rhi):
+                                                    du = (uq - cutlass.Uint32(rlo)) >> sh2u
+                                                    if du > cutlass.Uint32(NBS - 1):
+                                                        du = cutlass.Uint32(NBS - 1)
+                                                    C.atomic_add_cta(
+                                                        s_hist.iterator + cutlass.Int32(du), cutlass.Int32(1)
+                                                    )
+                                    i = i + cutlass.Int32(BLK)
+                                i = tail0 + tidx  # scalar tail (n % 4)
+                                while i < n:
                                     uq = C.fkey(C.ldg_f32(x_addr, i))
                                     if uq >= cutlass.Uint32(rlo):
                                         if uq <= cutlass.Uint32(rhi):
