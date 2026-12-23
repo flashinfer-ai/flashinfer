@@ -202,6 +202,9 @@ def epilogue_tma_store_scaled(
         # Wait for accumulator buffer full
         #
         acc_pipeline.consumer_wait(acc_consumer_state)
+        # The MMA warp's tcgen05.commit published the accumulator: order this
+        # thread's tcgen05.ld after the wait.
+        tcgen05_fence(before=False)
 
         tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
         bSG_gC = cute.group_modes(bSG_gC, 1, cute.rank(bSG_gC))
@@ -256,6 +259,11 @@ def epilogue_tma_store_scaled(
                 c_pipeline.producer_acquire()
             epilog_sync_barrier.arrive_and_wait()
 
+        # Every warp's tcgen05.ld of this stage must be complete and ordered
+        # before the barrier: the elected arrive hands the stage to the MMA
+        # warp, and the kernel's TMEM dealloc follows the last tile's barrier.
+        cute.arch.fence_view_async_tmem_load()
+        tcgen05_fence(before=True)
         epilog_sync_barrier.arrive_and_wait()
 
         #
@@ -442,6 +450,9 @@ def epilogue_scaled(
         # Wait for accumulator buffer full
         #
         acc_pipeline.consumer_wait(acc_consumer_state)
+        # The MMA warp's tcgen05.commit published the accumulator: order this
+        # thread's tcgen05.ld after the wait.
+        tcgen05_fence(before=False)
 
         tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
         tTR_gC = cute.group_modes(tTR_gC, 3, cute.rank(tTR_gC))
@@ -462,6 +473,10 @@ def epilogue_scaled(
             # Async arrive accumulator buffer empty
             # Release early for perf
             if subtile_idx == subtile_cnt - 1:
+                # Wait for and fence this warp's tcgen05.ld before the elected
+                # arrive hands the stage back to the MMA warp.
+                cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence(before=True)
                 with cute.arch.elect_one():
                     acc_pipeline.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()
@@ -692,6 +707,9 @@ def epilogue_with_alpha(
     tTR_tAcc = tTR_tAcc_base[(None, None, None, None, None, acc_stage_index)]
 
     acc_pipeline.consumer_wait(acc_consumer_state)
+    # The MMA warp's tcgen05.commit published the accumulator: order this
+    # thread's tcgen05.ld after the wait.
+    tcgen05_fence(before=False)
 
     tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
     tTR_gC = cute.group_modes(tTR_gC, 3, cute.rank(tTR_gC))
@@ -710,11 +728,14 @@ def epilogue_with_alpha(
         if const_expr(overlapping_accum):
             if subtile_idx == gemm_kernel.iter_acc_early_release_in_epilogue:
                 cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence(before=True)
                 with cute.arch.elect_one():
                     acc_pipeline.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()
         else:
             if subtile_idx == subtile_cnt - 1:
+                cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence(before=True)
                 with cute.arch.elect_one():
                     acc_pipeline.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()
