@@ -6,6 +6,7 @@ importing the module.
 Run with: pytest tests/cpu/comm/test_cuda_ipc_library_lookup.py -vv
 """
 
+import contextlib
 from unittest import mock
 
 import pytest
@@ -50,13 +51,22 @@ def _maps_line(path: str, address: str = "7f0000000000-7f0000001000") -> str:
     return f"{address} r-xp 00000000 08:01 1234567 {path}\n"
 
 
+@contextlib.contextmanager
 def _mock_maps(*paths: str):
-    """Patch open() so find_loaded_library reads a synthetic /proc/self/maps."""
+    """Patch open() so find_loaded_library reads a synthetic /proc/self/maps.
+
+    The platform is pinned to Linux as well: on Windows the lookup derives the runtime path from
+    the CUDA toolkit location and never opens the maps file.
+    """
     contents = "".join(
         _maps_line(path, f"7f{index}000000000-7f{index}000001000")
         for index, path in enumerate(paths)
     )
-    return mock.patch("builtins.open", mock.mock_open(read_data=contents))
+    with (
+        mock.patch("platform.system", return_value="Linux"),
+        mock.patch("builtins.open", mock.mock_open(read_data=contents)),
+    ):
+        yield
 
 
 @pytest.mark.cpu_only
