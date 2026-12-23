@@ -211,3 +211,22 @@ def test_pool_export_preserves_slots_and_runs_standalone(
     assert initialized["initial_state"].shape[0] == 6
     assert initialized["state_indices"].shape == (2,)
     assert "state_indices" not in factory().inputs
+
+
+@pytest.mark.cpu_only
+def test_batch_invariant_moe_reference_unbound_sfu_tables_without_cuda(monkeypatch):
+    """Requires only CPU; CUDA unavailability is simulated even on GPU hosts."""
+    from flashinfer.fused_moe.batch_invariant import mterm, reference
+
+    monkeypatch.setattr(mterm, "_SFU_TABLES", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    with pytest.raises(Exception, match="bind_sfu_tables") as expected_error:
+        mterm.sfu_tables()
+
+    with pytest.raises(type(expected_error.value)) as actual_error:
+        reference.sfu_tables()
+
+    assert str(actual_error.value) == str(expected_error.value)
+    assert mterm._SFU_TABLES is None
+
