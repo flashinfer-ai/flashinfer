@@ -26,6 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import os
 from typing import Optional, Tuple, Type, Union
 
 import cuda.bindings.driver as cuda
@@ -54,7 +55,7 @@ from cutlass.cutlass_dsl import (
     new_from_mlir_values,
 )
 from cutlass._mlir.dialects import llvm
-from flashinfer.utils import get_compute_capability
+from flashinfer.utils import device_support_pdl, get_compute_capability
 from flashinfer.tllm_enums import (
     ActivationType,
     DEFAULT_SWIGLU_ALPHA,
@@ -87,6 +88,36 @@ from typing import Callable, List
 
 
 sizeof_i32 = 4
+
+
+def _get_masked_gemm_pipeline_opt(m_cap: int = 0) -> bool:
+    raw = (
+        os.environ.get("FLASHINFER_CUTEDSL_MASKED_GEMM_PIPELINE_OPT", "1")
+        .strip()
+        .lower()
+    )
+    if raw in ("0", "false", "no", "off"):
+        return False
+    # For m_cap >= 256, (128, 16) BF16 epilogue subtiles unlock 6 AB stages and
+    # 4-slot TMEM SF staging; for m_cap < 256 (<=1 M-tile per expert), keep
+    # (128, 32) epilogue to avoid extra TMA C stores.
+    return m_cap >= 256
+
+
+@dsl_user_op
+def _cp_async_arrive(barrier: cute.Pointer, *, loc=None, ip=None):
+    # The full barrier reserves one arrival for every scale-loader lane.
+    llvm.inline_asm(
+        None,
+        [barrier.toint(loc=loc, ip=ip).ir_value()],
+        "cp.async.mbarrier.arrive.noinc.shared::cta.b64 [$0];",
+        "r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -664,6 +695,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         swiglu_beta: float = DEFAULT_SWIGLU_BETA,
         swiglu_limit: float = DEFAULT_SWIGLU_LIMIT,
         runtime_swiglu: bool = False,
+        linear_sfa: bool = False,
+        use_pdl: bool = False,
+        enable_pipeline_opt: bool = False,
     ):
         """Initializes the configuration for a Blackwell dense GEMM kernel.
 
@@ -730,6 +764,20 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         self.swiglu_beta = swiglu_beta
         self.swiglu_limit = swiglu_limit
         self.runtime_swiglu = runtime_swiglu
+        self.linear_sfa = linear_sfa
+        if self.linear_sfa:
+            if (
+                mma_tiler_mn[0] != 128
+                or cluster_shape_mn != (1, 1)
+                or is_combine_fusion
+                or is_swap_ab
+            ):
+                raise ValueError(
+                    "linear_sfa requires mma_tiler_mn[0]=128, cluster_shape_mn=(1, 1), "
+                    "and no combine fusion or swap_ab"
+                )
+        self.use_pdl = use_pdl and not is_combine_fusion
+        self.enable_pipeline_opt = enable_pipeline_opt
 
         self.cta_group = (
             tcgen05.CtaGroup.TWO if self.use_2cta_instrs else tcgen05.CtaGroup.ONE
@@ -745,9 +793,12 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         )
         self.mma_warp_id = 4
         self.tma_warp_id = 5
+        self.sfa_warp_id = 6
+        self.sfa_loader_warps = 4 if self.linear_sfa else 0
         self.threads_per_warp = 32
-        self.threads_per_cta = self.threads_per_warp * len(
-            (self.mma_warp_id, self.tma_warp_id, *self.epilog_warp_id)
+        self.threads_per_cta = self.threads_per_warp * (
+            len((self.mma_warp_id, self.tma_warp_id, *self.epilog_warp_id))
+            + self.sfa_loader_warps
         )
         # Set barrier id for cta sync, epilogue sync and tmem ptr sync
         self.cta_sync_bar_id = 0
@@ -861,6 +912,15 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             # relies on each thread owning 64 columns (four scale blocks) of
             # one row.
             self.epi_tile = (self.cta_tile_shape_mnk[0], 64)
+        elif (
+            self.enable_pipeline_opt
+            and not self.is_combine_fusion
+            and self.c_dtype == cutlass.BFloat16
+            and self.cta_tile_shape_mnk[:2] == (128, 128)
+        ):
+            # Smaller BF16 epilogue subtile keeps double-buffered C store (8 KiB)
+            # while freeing SMEM for 6 AB stages.
+            self.epi_tile = (128, 16)
         else:
             self.epi_tile = sm100_utils.compute_epilogue_tile_shape(
                 self.cta_tile_shape_mnk,
@@ -1040,9 +1100,25 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
 
         # Setup sfa/sfb tensor by filling A/B tensor to scale factor atom layout
         # ((Atom_M, Rest_M),(Atom_K, Rest_K),RestL)
-        sfa_layout = blockscaled_utils.tile_atom_to_shape_SF(
-            a_tensor.shape, self.sf_vec_size
-        )
+        if cutlass.const_expr(self.linear_sfa):
+            if cutlass.const_expr(
+                self.a_dtype != cutlass.Float4E2M1FN
+                or self.sf_dtype != cutlass.Float8E4M3FN
+                or self.sf_vec_size != 16
+            ):
+                raise ValueError(
+                    "linear_sfa requires Float4E2M1FN inputs with Float8E4M3FN sf_vec_size=16"
+                )
+            m, k, l = a_tensor.shape
+            ks = k // self.sf_vec_size
+            sfa_layout = cute.make_layout(
+                ((32, 4, (m + 127) // 128), (self.sf_vec_size, 4, k // 64), l),
+                stride=((ks, 32 * ks, 128 * ks), (0, 1, 4), m * ks),
+            )
+        else:
+            sfa_layout = blockscaled_utils.tile_atom_to_shape_SF(
+                a_tensor.shape, self.sf_vec_size
+            )
         sfa_tensor = cute.make_tensor(sfa_tensor.iterator, sfa_layout)
 
         # ((Atom_N, Rest_N),(Atom_K, Rest_K),RestL)
@@ -1107,15 +1183,17 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         sfa_smem_layout = cute.slice_(
             self.sfa_smem_layout_staged, (None, None, None, 0)
         )
-        tma_atom_sfa, tma_tensor_sfa = cute.nvgpu.make_tiled_tma_atom_A(
-            sfa_op,
-            sfa_tensor,
-            sfa_smem_layout,
-            self.mma_tiler,
-            tiled_mma,
-            self.cluster_layout_vmnk.shape,
-            internal_type=cutlass.Int16,
-        )
+        tma_atom_sfa, tma_tensor_sfa = None, sfa_tensor
+        if cutlass.const_expr(not self.linear_sfa):
+            tma_atom_sfa, tma_tensor_sfa = cute.nvgpu.make_tiled_tma_atom_A(
+                sfa_op,
+                sfa_tensor,
+                sfa_smem_layout,
+                self.mma_tiler,
+                tiled_mma,
+                self.cluster_layout_vmnk.shape,
+                internal_type=cutlass.Int16,
+            )
 
         # Setup TMA load for SFB
         sfb_op = sm100_utils.cluster_shape_to_tma_atom_SFB(
@@ -1136,7 +1214,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
 
         a_copy_size = cute.size_in_bytes(self.a_dtype, a_smem_layout)
         b_copy_size = cute.size_in_bytes(self.b_dtype, b_smem_layout)
-        sfa_copy_size = cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
+        sfa_copy_size = (
+            0 if self.linear_sfa else cute.size_in_bytes(self.sf_dtype, sfa_smem_layout)
+        )
         sfb_copy_size = cute.size_in_bytes(self.sf_dtype, sfb_smem_layout)
         self.num_tma_load_bytes = (
             a_copy_size + b_copy_size + sfa_copy_size + sfb_copy_size
@@ -1275,6 +1355,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             smem=self.shared_storage.size_in_bytes(),  # type: ignore[attr-defined]
             stream=stream,
             min_blocks_per_mp=1,
+            use_pdl=self.use_pdl and dst_signals is None,
         )
         return
 
@@ -1288,7 +1369,7 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         mA_mkl: cute.Tensor,
         tma_atom_b: cute.CopyAtom,
         mB_nkl: cute.Tensor,
-        tma_atom_sfa: cute.CopyAtom,
+        tma_atom_sfa: Optional[cute.CopyAtom],
         mSFA_mkl: cute.Tensor,
         tma_atom_sfb: cute.CopyAtom,
         mSFB_nkl: cute.Tensor,
@@ -1330,7 +1411,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         if warp_idx == self.tma_warp_id:
             cpasync.prefetch_descriptor(tma_atom_a)
             cpasync.prefetch_descriptor(tma_atom_b)
-            cpasync.prefetch_descriptor(tma_atom_sfa)
+            if cutlass.const_expr(not self.linear_sfa):
+                cpasync.prefetch_descriptor(tma_atom_sfa)
             cpasync.prefetch_descriptor(tma_atom_sfb)
             if cutlass.const_expr(tma_atom_c is not None):
                 cpasync.prefetch_descriptor(tma_atom_c)
@@ -1362,11 +1444,15 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         smem = utils.SmemAllocator()
         storage = smem.allocate(self.shared_storage)
 
+        ab_empty_mbar_ptr = storage.ab_empty_mbar_ptr.data_ptr()
         tmem_dealloc_mbar_ptr = storage.tmem_dealloc_mbar_ptr.ptr
         tmem_holding_buf = storage.tmem_holding_buf.ptr
 
         # Initialize mainloop ab_pipeline (barrier) and states
-        ab_pipeline_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread)
+        # MMA waits for the TMA arrival and every asynchronous scale-copy lane.
+        ab_pipeline_producer_group = pipeline.CooperativeGroup(
+            pipeline.Agent.Thread, 1 + self.threads_per_warp * self.sfa_loader_warps
+        )
         num_tma_producer = self.num_mcast_ctas_a + self.num_mcast_ctas_b - 1
         ab_pipeline_consumer_group = pipeline.CooperativeGroup(
             pipeline.Agent.Thread, num_tma_producer
@@ -1535,15 +1621,16 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
         sfa_cta_layout = a_cta_layout
         # ((atom_v, rest_v), STAGE)
         # ((atom_v, rest_v), RestM, RestK, RestL)
-        tAsSFA, tAgSFA = cute.nvgpu.cpasync.tma_partition(
-            tma_atom_sfa,
-            block_in_cluster_coord_vmnk[2],
-            sfa_cta_layout,
-            cute.group_modes(sSFA, 0, 3),
-            cute.group_modes(tCgSFA, 0, 3),
-        )
-        tAsSFA = cute.filter_zeros(tAsSFA)
-        tAgSFA = cute.filter_zeros(tAgSFA)
+        if cutlass.const_expr(not self.linear_sfa):
+            tAsSFA, tAgSFA = cute.nvgpu.cpasync.tma_partition(
+                tma_atom_sfa,
+                block_in_cluster_coord_vmnk[2],
+                sfa_cta_layout,
+                cute.group_modes(sSFA, 0, 3),
+                cute.group_modes(tCgSFA, 0, 3),
+            )
+            tAsSFA = cute.filter_zeros(tAsSFA)
+            tAgSFA = cute.filter_zeros(tAgSFA)
 
         # TMA load SFB partition_S/D
         sfb_cta_layout = cute.make_layout(
@@ -1585,10 +1672,13 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 barrier_id=self.cta_sync_bar_id, number_of_threads=self.threads_per_cta
             )
 
+        if cutlass.const_expr(self.use_pdl and tile_sched_params.dst_signals is None):
+            cute.arch.griddepcontrol_wait()
+
         #
-        # Specialized TMA load warp
+        # Specialized TMA and optional linear-scale load warps
         #
-        if warp_idx == self.tma_warp_id:
+        if warp_idx == self.tma_warp_id or warp_idx >= self.sfa_warp_id:
             #
             # Persistent tile scheduling loop
             #
@@ -1623,9 +1713,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 ]
 
                 # ((atom_v, rest_v), RestK)
-                tAgSFA_slice = tAgSFA[
-                    (None, mma_tile_coord_mnl[0], None, mma_tile_coord_mnl[2])
-                ]
+                if cutlass.const_expr(not self.linear_sfa):
+                    tAgSFA_slice = tAgSFA[
+                        (None, mma_tile_coord_mnl[0], None, mma_tile_coord_mnl[2])
+                    ]
                 # ((atom_v, rest_v), RestK)
                 tBgSFB_slice = tBgSFB[
                     (None, mma_tile_coord_mnl[1], None, mma_tile_coord_mnl[2])
@@ -1634,7 +1725,10 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 # Peek (try_wait) AB buffer empty for k_block = prefetch_k_block_cnt
                 ab_producer_state.reset_count()
                 peek_ab_empty_status = cutlass.Boolean(1)
-                if ab_producer_state.count < k_block_cnt:
+                if (
+                    warp_idx == self.tma_warp_id
+                    and ab_producer_state.count < k_block_cnt
+                ):
                     peek_ab_empty_status = ab_pipeline.producer_try_acquire(
                         ab_producer_state
                     )
@@ -1642,45 +1736,130 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 # Tma load loop
                 #
                 for k_block in cutlass.range(0, k_block_cnt, 1, unroll=1):  # noqa: B007
-                    # Conditionally wait for AB buffer empty
-                    ab_pipeline.producer_acquire(
-                        ab_producer_state, peek_ab_empty_status
-                    )
+                    if warp_idx == self.tma_warp_id:
+                        # Conditionally wait for AB buffer empty
+                        ab_pipeline.producer_acquire(
+                            ab_producer_state, peek_ab_empty_status
+                        )
+                    else:
+                        # Only the TMA warp registers the expected transfer bytes.
+                        cute.arch.mbarrier_wait(
+                            ab_empty_mbar_ptr + ab_producer_state.index,
+                            ab_producer_state.phase,
+                        )
 
-                    # TMA load A/B/SFA/SFB
-                    cute.copy(
-                        tma_atom_a,
-                        tAgA_slice[(None, ab_producer_state.count)],
-                        tAsA[(None, ab_producer_state.index)],
-                        tma_bar_ptr=ab_pipeline.producer_get_barrier(ab_producer_state),
-                        mcast_mask=a_full_mcast_mask,
-                    )
-                    cute.copy(
-                        tma_atom_b,
-                        tBgB_slice[(None, ab_producer_state.count)],
-                        tBsB[(None, ab_producer_state.index)],
-                        tma_bar_ptr=ab_pipeline.producer_get_barrier(ab_producer_state),
-                        mcast_mask=b_full_mcast_mask,
-                    )
-                    cute.copy(
-                        tma_atom_sfa,
-                        tAgSFA_slice[(None, ab_producer_state.count)],
-                        tAsSFA[(None, ab_producer_state.index)],
-                        tma_bar_ptr=ab_pipeline.producer_get_barrier(ab_producer_state),
-                        mcast_mask=sfa_full_mcast_mask,
-                    )
-                    cute.copy(
-                        tma_atom_sfb,
-                        tBgSFB_slice[(None, ab_producer_state.count)],
-                        tBsSFB[(None, ab_producer_state.index)],
-                        tma_bar_ptr=ab_pipeline.producer_get_barrier(ab_producer_state),
-                        mcast_mask=sfb_full_mcast_mask,
-                    )
+                    if cutlass.const_expr(self.linear_sfa):
+                        if warp_idx >= self.sfa_warp_id:
+                            # Copy scales independently of the A/B TMA producer.
+                            src = cute.recast_ptr(
+                                mSFA_mkl.iterator, dtype=cutlass.Uint32
+                            )
+                            dst = cute.recast_ptr(sSFA.iterator, dtype=cutlass.Uint32)
+                            ks = mA_mkl.shape[1] // 16
+                            stage_offset = ab_producer_state.index * (
+                                cute.cosize(sfa_smem_layout_staged)
+                                // self.num_ab_stage
+                                // 4
+                            )
+                            loader_tid = tidx - self.sfa_warp_id * 32
+                            valid_rows = cutlass.max(
+                                cutlass.min(
+                                    tile_sched_params.masked_m[mma_tile_coord_mnl[2]]
+                                    - mma_tile_coord_mnl[0] * 128,
+                                    128,
+                                ),
+                                0,
+                            )
+                            # Invalid rows do not contribute to any valid MMA output.
+                            for i in cutlass.range(
+                                cute.ceil_div(valid_rows, 32), unroll=1
+                            ):
+                                row = loader_tid // 4 + i * 32
+                                group = loader_tid % 4
+                                src_idx = (
+                                    (
+                                        mma_tile_coord_mnl[2] * mA_mkl.shape[0]
+                                        + mma_tile_coord_mnl[0] * 128
+                                        + row
+                                    )
+                                    * ks
+                                    // 4
+                                    + ab_producer_state.count * 4
+                                    + group
+                                )
+                                dst_idx = (
+                                    stage_offset
+                                    + group * 128
+                                    + (row % 32) * 4
+                                    + row // 32
+                                )
+                                valid = cute.make_rmem_tensor((1,), cutlass.Boolean)
+                                valid[0] = row < valid_rows
+                                cute.copy(
+                                    cute.make_copy_atom(
+                                        cpasync.CopyG2SOp(),
+                                        cutlass.Uint32,
+                                        num_bits_per_copy=32,
+                                    ),
+                                    cute.make_tensor(
+                                        src + src_idx, cute.make_layout((1,))
+                                    ),
+                                    cute.make_tensor(
+                                        dst + dst_idx, cute.make_layout((1,))
+                                    ),
+                                    pred=valid,
+                                )
+                            _cp_async_arrive(
+                                ab_pipeline.producer_get_barrier(ab_producer_state)
+                            )
+
+                    if warp_idx == self.tma_warp_id:
+                        # TMA load A/B/SFA/SFB
+                        cute.copy(
+                            tma_atom_a,
+                            tAgA_slice[(None, ab_producer_state.count)],
+                            tAsA[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state
+                            ),
+                            mcast_mask=a_full_mcast_mask,
+                        )
+                        cute.copy(
+                            tma_atom_b,
+                            tBgB_slice[(None, ab_producer_state.count)],
+                            tBsB[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state
+                            ),
+                            mcast_mask=b_full_mcast_mask,
+                        )
+                        if cutlass.const_expr(not self.linear_sfa):
+                            cute.copy(
+                                tma_atom_sfa,
+                                tAgSFA_slice[(None, ab_producer_state.count)],
+                                tAsSFA[(None, ab_producer_state.index)],
+                                tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                    ab_producer_state
+                                ),
+                                mcast_mask=sfa_full_mcast_mask,
+                            )
+                        cute.copy(
+                            tma_atom_sfb,
+                            tBgSFB_slice[(None, ab_producer_state.count)],
+                            tBsSFB[(None, ab_producer_state.index)],
+                            tma_bar_ptr=ab_pipeline.producer_get_barrier(
+                                ab_producer_state
+                            ),
+                            mcast_mask=sfb_full_mcast_mask,
+                        )
 
                     # Peek (try_wait) AB buffer empty for k_block = prefetch_k_block_cnt + k_block + 1
                     ab_producer_state.advance()
                     peek_ab_empty_status = cutlass.Boolean(1)
-                    if ab_producer_state.count < k_block_cnt:
+                    if (
+                        warp_idx == self.tma_warp_id
+                        and ab_producer_state.count < k_block_cnt
+                    ):
                         peek_ab_empty_status = ab_pipeline.producer_try_acquire(
                             ab_producer_state
                         )
@@ -1694,7 +1873,8 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             #
             # Wait A/B buffer empty
             #
-            ab_pipeline.producer_tail(ab_producer_state)
+            if warp_idx == self.tma_warp_id:
+                ab_pipeline.producer_tail(ab_producer_state)
 
         #
         # Specialized MMA warp
@@ -1724,8 +1904,9 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             tCtAcc_base = cute.make_tensor(acc_tmem_ptr, tCtAcc_fake.layout)
 
             # Make SFA tmem tensor
+            acc_cols = tcgen05.find_tmem_tensor_col_offset(tCtAcc_base)
             sfa_tmem_ptr = cute.recast_ptr(
-                acc_tmem_ptr + tcgen05.find_tmem_tensor_col_offset(tCtAcc_base),
+                acc_tmem_ptr + acc_cols,
                 dtype=self.sf_dtype,
             )
             # (MMA, MMA_M, MMA_K)
@@ -1736,12 +1917,11 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 cute.slice_(sfa_smem_layout_staged, (None, None, None, 0)),
             )
             tCtSFA = cute.make_tensor(sfa_tmem_ptr, tCtSFA_layout)
+            sfa_cols = tcgen05.find_tmem_tensor_col_offset(tCtSFA)
 
             # Make SFB tmem tensor
             sfb_tmem_ptr = cute.recast_ptr(
-                acc_tmem_ptr
-                + tcgen05.find_tmem_tensor_col_offset(tCtAcc_base)
-                + tcgen05.find_tmem_tensor_col_offset(tCtSFA),
+                acc_tmem_ptr + acc_cols + sfa_cols,
                 dtype=self.sf_dtype,
             )
             # (MMA, MMA_N, MMA_K)
@@ -1752,6 +1932,19 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 cute.slice_(sfb_smem_layout_staged, (None, None, None, 0)),
             )
             tCtSFB = cute.make_tensor(sfb_tmem_ptr, tCtSFB_layout)
+            sfb_cols = tcgen05.find_tmem_tensor_col_offset(tCtSFB)
+
+            # Multi-slot TMEM SF ring in free TMEM columns avoids S2T/UMMA WAW
+            # stalls across k_blocks.
+            sf_pair_cols = sfa_cols + sfb_cols
+            free_tmem_cols = self.num_tmem_alloc_cols - acc_cols
+            max_sf_slots = free_tmem_cols // sf_pair_cols if sf_pair_cols > 0 else 1
+            num_sf_tmem_stage = (
+                min(4, max_sf_slots)
+                if (self.enable_pipeline_opt and max_sf_slots >= 2)
+                else 1
+            )
+
             #
             # Partition for S2T copy of SFA/SFB
             #
@@ -1761,6 +1954,48 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
             tiled_copy_s2t_sfb, tCsSFB_compact_s2t, tCtSFB_compact_s2t = (
                 self.mainloop_s2t_copy_and_partition(sSFB, tCtSFB)
             )
+            thr_copy_s2t_sfa = tiled_copy_s2t_sfa.get_slice(0)
+            thr_copy_s2t_sfb = tiled_copy_s2t_sfb.get_slice(0)
+            sfa_tmem_ring = [
+                tCtSFA
+                if sf_slot == 0
+                else cute.make_tensor(
+                    cute.recast_ptr(
+                        acc_tmem_ptr + (acc_cols + sf_slot * sf_pair_cols),
+                        dtype=self.sf_dtype,
+                    ),
+                    tCtSFA_layout,
+                )
+                for sf_slot in range(num_sf_tmem_stage)
+            ]
+            sfb_tmem_ring = [
+                tCtSFB
+                if sf_slot == 0
+                else cute.make_tensor(
+                    cute.recast_ptr(
+                        acc_tmem_ptr + (acc_cols + sf_slot * sf_pair_cols + sfa_cols),
+                        dtype=self.sf_dtype,
+                    ),
+                    tCtSFB_layout,
+                )
+                for sf_slot in range(num_sf_tmem_stage)
+            ]
+            sfa_compact_s2t_ring = [
+                tCtSFA_compact_s2t
+                if sf_slot == 0
+                else thr_copy_s2t_sfa.partition_D(
+                    cute.filter_zeros(sfa_tmem_ring[sf_slot])
+                )
+                for sf_slot in range(num_sf_tmem_stage)
+            ]
+            sfb_compact_s2t_ring = [
+                tCtSFB_compact_s2t
+                if sf_slot == 0
+                else thr_copy_s2t_sfb.partition_D(
+                    cute.filter_zeros(sfb_tmem_ring[sf_slot])
+                )
+                for sf_slot in range(num_sf_tmem_stage)
+            ]
 
             #
             # Persistent tile scheduling loop
@@ -1827,17 +2062,18 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                             None,
                             ab_consumer_state.index,
                         )
+                        sf_slot = k_block % num_sf_tmem_stage
                         tCsSFA_compact_s2t_staged = tCsSFA_compact_s2t[s2t_stage_coord]
                         tCsSFB_compact_s2t_staged = tCsSFB_compact_s2t[s2t_stage_coord]
                         cute.copy(
                             tiled_copy_s2t_sfa,
                             tCsSFA_compact_s2t_staged,
-                            tCtSFA_compact_s2t,
+                            sfa_compact_s2t_ring[sf_slot],
                         )
                         cute.copy(
                             tiled_copy_s2t_sfb,
                             tCsSFB_compact_s2t_staged,
-                            tCtSFB_compact_s2t,
+                            sfb_compact_s2t_ring[sf_slot],
                         )
 
                         # tCtAcc += tCrA * tCrSFA * tCrB * tCrSFB
@@ -1854,11 +2090,11 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                             sf_kphase_coord = (None, None, kphase_idx)
                             tiled_mma.set(
                                 tcgen05.Field.SFA,
-                                tCtSFA[sf_kphase_coord].iterator,
+                                sfa_tmem_ring[sf_slot][sf_kphase_coord].iterator,
                             )
                             tiled_mma.set(
                                 tcgen05.Field.SFB,
-                                tCtSFB[sf_kphase_coord].iterator,
+                                sfb_tmem_ring[sf_slot][sf_kphase_coord].iterator,
                             )
 
                             cute.gemm(
@@ -2359,6 +2595,11 @@ class Sm100BlockScaledPersistentDenseGemmKernel:
                 barrier_id=self.epilog_sync_bar_id, number_of_threads=epilog_threads
             )
             if warp_idx == self.epilog_warp_id[0]:
+                if cutlass.const_expr(
+                    self.use_pdl and tile_sched_params.dst_signals is None
+                ):
+                    with cute.arch.elect_one():
+                        cute.arch.griddepcontrol_launch_dependents()
                 if use_2cta_instrs:
                     cute.arch.mbarrier_arrive(
                         tmem_dealloc_mbar_ptr, cta_rank_in_cluster ^ 1
@@ -3272,6 +3513,9 @@ class MaskedBatchedMatmulCuteDSL:
         swiglu_beta: float = DEFAULT_SWIGLU_BETA,
         swiglu_limit: float = DEFAULT_SWIGLU_LIMIT,
         runtime_swiglu: bool = False,
+        linear_sfa: bool = False,
+        enable_pdl: bool = False,
+        enable_pipeline_opt: bool = False,
     ):
         self._m = m
         self._n = n
@@ -3296,6 +3540,9 @@ class MaskedBatchedMatmulCuteDSL:
         self._swiglu_beta = swiglu_beta
         self._swiglu_limit = swiglu_limit
         self._runtime_swiglu = runtime_swiglu
+        self._linear_sfa = linear_sfa
+        self._enable_pdl = enable_pdl
+        self._enable_pipeline_opt = enable_pipeline_opt
         # A gated activation writes half as many output columns as B has rows.
         self._c_n = n // 2 if activation_type is not None else n
         if not Sm100BlockScaledPersistentDenseGemmKernel.can_implement(
@@ -3318,11 +3565,10 @@ class MaskedBatchedMatmulCuteDSL:
             )
 
         # Compute max active clusters on current device (cached to avoid expensive queries)
+        cluster_size = self._cluster_shape_mn[0] * self._cluster_shape_mn[1]
         self._max_active_clusters = min(
-            get_max_active_clusters(
-                self._cluster_shape_mn[0] * self._cluster_shape_mn[1]
-            ),
-            sm_count,
+            get_max_active_clusters(cluster_size),
+            max(1, sm_count // cluster_size),
         )
         self._sm_version = sm_version
 
@@ -3525,6 +3771,9 @@ class MaskedBatchedMatmulCuteDSL:
             swiglu_beta=self._swiglu_beta,
             swiglu_limit=self._swiglu_limit,
             runtime_swiglu=self._runtime_swiglu,
+            linear_sfa=self._linear_sfa,
+            use_pdl=self._enable_pdl,
+            enable_pipeline_opt=self._enable_pipeline_opt,
         )(
             a_tensor,
             b_tensor,
@@ -3581,11 +3830,21 @@ def get_cute_dsl_compiled_masked_gemm_kernel(
     runtime_swiglu: bool = False,
     enable_alpha_up: bool = False,
     enable_a_per_token_scale: bool = False,
+    linear_sfa: bool = False,
+    enable_pdl: bool = False,
+    enable_pipeline_opt: bool = False,
 ) -> Callable:
     """Compile the masked GEMM. With ``runtime_swiglu`` the returned callable
     takes ``swiglu_alpha/beta/limit`` per call; otherwise it bakes the defaults."""
     if sm_version in ("sm_80", "sm_86", "sm_87", "sm_89"):
+        if linear_sfa:
+            raise NotImplementedError(
+                f"linear_sfa is only supported on SM100/SM103, got {sm_version}"
+            )
         problem = dict(locals())
+        problem.pop("linear_sfa")
+        problem.pop("enable_pdl")
+        problem.pop("enable_pipeline_opt")
         from .grouped_gemm_masked_sm8x import (
             sm8x_get_cute_dsl_compiled_masked_gemm_kernel,
         )
@@ -3860,7 +4119,8 @@ def get_cute_dsl_compiled_masked_gemm_kernel(
                 cutlass.Float32,
                 alpha_up_data_ptr,
                 cute.AddressSpace.gmem,
-                assumed_align=16,
+                # Read one scalar per expert, so a slice of a larger table works.
+                assumed_align=4,
             )
             if alpha_up_data_ptr is not None
             else None
@@ -3918,6 +4178,7 @@ def get_cute_dsl_compiled_masked_gemm_kernel(
             out_global_scale_ptr,
         ]
 
+    compile_kwargs = {"options": "--opt-level 2"} if enable_pipeline_opt else {}
     kernel = cute.compile(
         MaskedBatchedMatmulCuteDSL(
             m=m,
@@ -3941,12 +4202,16 @@ def get_cute_dsl_compiled_masked_gemm_kernel(
             is_swap_ab=is_swap_ab,
             activation_type=activation_type,
             runtime_swiglu=runtime_swiglu,
+            linear_sfa=linear_sfa,
+            enable_pdl=enable_pdl,
+            enable_pipeline_opt=enable_pipeline_opt,
         ),
         *get_cute_pointers(None),
         cutlass.Float32(DEFAULT_SWIGLU_ALPHA),
         cutlass.Float32(DEFAULT_SWIGLU_BETA),
         cutlass.Float32(DEFAULT_SWIGLU_LIMIT),
         cutlass_torch.current_stream(),
+        **compile_kwargs,
     )
 
     def tensor_api(
@@ -4236,6 +4501,8 @@ def _grouped_gemm_nt_masked_sm100(
     out_scale: Optional[torch.Tensor] = None,
     out_global_scale: Optional[torch.Tensor] = None,
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
+    linear_sfa: bool = False,
+    enable_pdl: bool = False,
     **kwargs,
 ):
     """
@@ -4358,9 +4625,16 @@ def _grouped_gemm_nt_masked_sm100(
     """
 
     quantize_output = c_dtype == "float4_e2m1fn"
+    enable_pdl = (
+        bool(enable_pdl)
+        and device_support_pdl(lhs[0].device)
+        and not is_combine_fusion
+        and dst_signals is None
+    )
     for feature, enabled in (
         ("Fused gated activation", activation_type is not None),
         ("NVFP4 output", quantize_output),
+        ("linear_sfa", bool(linear_sfa)),
     ):
         if not enabled:
             continue
@@ -4491,6 +4765,38 @@ def _grouped_gemm_nt_masked_sm100(
             nvfp4_4over6=nvfp4_4over6,
         )
 
+    if linear_sfa:
+        if (major, minor) not in ((10, 0), (10, 3)):
+            raise NotImplementedError(
+                f"linear_sfa is only supported on SM100/SM103, got SM{major}{minor}"
+            )
+        if (ab_dtype, sf_dtype, sf_vec_size) != (
+            "float4_e2m1fn",
+            "float8_e4m3fn",
+            16,
+        ):
+            raise ValueError(
+                "linear_sfa requires ab_dtype='float4_e2m1fn', sf_dtype='float8_e4m3fn', sf_vec_size=16"
+            )
+        if (
+            k % 256 != 0
+            or tuple(mma_tiler_mn)[0] != 128
+            or tuple(cluster_shape_mn) != (1, 1)
+        ):
+            raise ValueError(
+                "linear_sfa requires k divisible by 256, mma_tiler_mn[0]=128, and cluster_shape_mn=(1, 1)"
+            )
+        if (
+            sfa_torch.dtype not in (torch.float8_e4m3fn, torch.uint8)
+            or tuple(sfa_torch.shape) != (l, m, k // 16)
+            or not sfa_torch.is_contiguous()
+            or sfa_torch.data_ptr() % 16 != 0
+            or sfa_torch.device != a_torch.device
+        ):
+            raise ValueError(
+                f"linear_sfa expects a contiguous, 16-byte aligned E4M3 SFA tensor of shape {(l, m, k // 16)} on {a_torch.device}"
+            )
+
     if is_combine_fusion:
         required = {
             "topk_weights": topk_weights,
@@ -4544,6 +4850,13 @@ def _grouped_gemm_nt_masked_sm100(
         != (DEFAULT_SWIGLU_ALPHA, DEFAULT_SWIGLU_BETA, DEFAULT_SWIGLU_LIMIT),
         enable_alpha_up=alpha_up is not None,
         enable_a_per_token_scale=a_per_token_scale is not None,
+        linear_sfa=bool(linear_sfa),
+        enable_pdl=enable_pdl,
+        enable_pipeline_opt=(
+            _get_masked_gemm_pipeline_opt(m)
+            if (major, minor) in ((10, 0), (10, 3))
+            else False
+        ),
     )(
         a_tensor_gpu=a_torch,
         b_tensor_gpu=b_torch,
