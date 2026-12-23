@@ -405,19 +405,13 @@ def _unswizzle_sf_128x4(sf_swizzled: torch.Tensor, n: int, k_sf: int) -> torch.T
     where ``sf_pad_blocks = ceil(k_sf, 4) // 4`` accounts for K_sf
     padding inside each 128-row N block.
     """
-    device = sf_swizzled.device
     sf_flat = sf_swizzled.contiguous().view(torch.uint8).view(-1)
-    sf_pad_blocks = (k_sf + 3) // 4  # ceil_div(k_sf, 4)
-    n_idx = torch.arange(n, device=device, dtype=torch.int64)
-    k_idx = torch.arange(k_sf, device=device, dtype=torch.int64)
-    n_grid, k_grid = torch.meshgrid(n_idx, k_idx, indexing="ij")
-    offsets = (
-        ((n_grid // 128) * sf_pad_blocks + (k_grid // 4)) * 512
-        + (n_grid % 32) * 16
-        + ((n_grid % 128) // 32) * 4
-        + (k_grid % 4)
-    )
-    return sf_flat[offsets]
+    n_tiles, k_tiles = (n + 127) // 128, (k_sf + 3) // 4
+    # Split each 128-row tile into four groups of 32 rows. Move the
+    # group before the row and put both K dimensions together.
+    tiles = sf_flat[: n_tiles * k_tiles * 512].view(n_tiles, k_tiles, 32, 4, 4)
+    linear = tiles.permute(0, 3, 2, 1, 4).reshape(n_tiles * 128, k_tiles * 4)
+    return linear[:n, :k_sf].contiguous()
 
 
 __all__ = [
