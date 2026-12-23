@@ -76,7 +76,8 @@ static bool try_wait_barrier(uint64_t& smem_barrier, uint32_t phase) {
       "selp.b32 %0, 1, 0, P1; \n\t"
       "}"
       : "=r"(waitComplete)
-      : "r"(smem_int_ptr), "r"(phase));
+      : "r"(smem_int_ptr), "r"(phase)
+      : "memory");
 
   return static_cast<bool>(waitComplete);
 }

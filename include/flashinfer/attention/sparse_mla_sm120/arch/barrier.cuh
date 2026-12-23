@@ -63,12 +63,12 @@ __device__ __forceinline__ void bar_sync_alt(int parity) {
 // mbarrier (SM90+) for async copy tracking
 __device__ __forceinline__ void mbarrier_init(uint64_t* mbar, uint32_t count) {
   uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(addr), "r"(count));
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(addr), "r"(count) : "memory");
 }
 
 __device__ __forceinline__ void mbarrier_inval(uint64_t* mbar) {
   uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
-  asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" ::"r"(addr));
+  asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" ::"r"(addr) : "memory");
 }
 
 __device__ __forceinline__ void mbarrier_arrive(uint64_t* mbar) {
@@ -76,7 +76,8 @@ __device__ __forceinline__ void mbarrier_arrive(uint64_t* mbar) {
   asm volatile(
       "{\n .reg .b64 state;\n"
       " mbarrier.arrive.shared::cta.b64 state, [%0];\n"
-      "}\n" ::"r"(addr));
+      "}\n" ::"r"(addr)
+      : "memory");
 }
 
 __device__ __forceinline__ void mbarrier_arrive_expect_tx(uint64_t* mbar, uint32_t tx_bytes) {
@@ -85,7 +86,8 @@ __device__ __forceinline__ void mbarrier_arrive_expect_tx(uint64_t* mbar, uint32
       "{\n .reg .b64 state;\n"
       " mbarrier.arrive.expect_tx.shared::cta.b64 state, [%0], %1;\n"
       "}\n" ::"r"(addr),
-      "r"(tx_bytes));
+      "r"(tx_bytes)
+      : "memory");
 }
 
 __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* mbar, uint32_t phase) {
@@ -98,6 +100,7 @@ __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* mbar, uint32_t ph
         " selp.u32 %0, 1, 0, p;\n"
         "}\n"
         : "=r"(done)
-        : "r"(addr), "r"(phase));
+        : "r"(addr), "r"(phase)
+        : "memory");
   }
 }

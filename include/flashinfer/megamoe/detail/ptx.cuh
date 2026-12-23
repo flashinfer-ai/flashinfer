@@ -17,11 +17,11 @@ CUTLASS_DEVICE uint32_t get_lane_idx() {
 }
 
 CUTLASS_DEVICE void sync_aligned(const uint32_t& num_threads, const uint32_t& barrier_idx) {
-  asm volatile("bar.sync %0, %1;" : : "r"(barrier_idx), "r"(num_threads));
+  asm volatile("bar.sync %0, %1;" : : "r"(barrier_idx), "r"(num_threads) : "memory");
 }
 
 CUTLASS_DEVICE void sync_unaligned(const uint32_t& num_threads, const uint32_t& barrier_idx) {
-  asm volatile("barrier.sync %0, %1;" : : "r"(barrier_idx), "r"(num_threads));
+  asm volatile("barrier.sync %0, %1;" : : "r"(barrier_idx), "r"(num_threads) : "memory");
 }
 
 template <typename dtype_t>
@@ -238,13 +238,13 @@ CUTLASS_DEVICE uint64_t ld_volatile(const uint64_t* ptr) {
 
 CUTLASS_DEVICE uint32_t ld_acq(const uint32_t* ptr) {
   uint32_t ret;
-  asm volatile("ld.acquire.gpu.global.b32 %0, [%1];" : "=r"(ret) : "l"(ptr));
+  asm volatile("ld.acquire.gpu.global.b32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
   return ret;
 }
 
 CUTLASS_DEVICE uint64_t ld_acq_sys(const uint64_t* ptr) {
   uint64_t ret;
-  asm volatile("ld.acquire.sys.global.b64 %0, [%1];" : "=l"(ret) : "l"(ptr));
+  asm volatile("ld.acquire.sys.global.b64 %0, [%1];" : "=l"(ret) : "l"(ptr) : "memory");
   return ret;
 }
 
@@ -269,7 +269,10 @@ CUTLASS_DEVICE uint64_t atomic_add_sys(const uint64_t* ptr, const uint64_t& valu
 
 CUTLASS_DEVICE uint32_t atomic_add_rel(const uint32_t* ptr, const uint32_t& value) {
   uint32_t ret;
-  asm volatile("atom.release.gpu.global.add.u32 %0, [%1], %2;" : "=r"(ret) : "l"(ptr), "r"(value));
+  asm volatile("atom.release.gpu.global.add.u32 %0, [%1], %2;"
+               : "=r"(ret)
+               : "l"(ptr), "r"(value)
+               : "memory");
   return ret;
 }
 
@@ -282,32 +285,32 @@ CUTLASS_DEVICE void red_add(const uint32_t* ptr, const uint32_t& value) {
 }
 
 CUTLASS_DEVICE void red_or_rel_gpu(uint64_t* ptr, const uint64_t& value) {
-  asm volatile("red.release.gpu.global.or.b64 [%0], %1;" ::"l"(ptr), "l"(value));
+  asm volatile("red.release.gpu.global.or.b64 [%0], %1;" ::"l"(ptr), "l"(value) : "memory");
 }
 
 CUTLASS_DEVICE void red_add_rel(const uint32_t* ptr, const uint32_t& value) {
-  asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(ptr), "r"(value));
+  asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(ptr), "r"(value) : "memory");
 }
 
 CUTLASS_DEVICE void red_add_rel_sys(const int* ptr, const int& value) {
-  asm volatile("red.release.sys.global.add.s32 [%0], %1;" ::"l"(ptr), "r"(value));
+  asm volatile("red.release.sys.global.add.s32 [%0], %1;" ::"l"(ptr), "r"(value) : "memory");
 }
 
 CUTLASS_DEVICE int ld_acq_sys(const int* ptr) {
   int ret;
-  asm volatile("ld.acquire.sys.global.s32 %0, [%1];" : "=r"(ret) : "l"(ptr));
+  asm volatile("ld.acquire.sys.global.s32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
   return ret;
 }
 
 CUTLASS_DEVICE uint32_t ld_acq_sys(const uint32_t* ptr) {
   uint32_t ret;
-  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr));
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
   return ret;
 }
 
 CUTLASS_DEVICE uint64_t ld_acq_gpu(const uint64_t* ptr) {
   uint64_t ret;
-  asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr));
+  asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr) : "memory");
   return ret;
 }
 
@@ -338,7 +341,8 @@ CUTLASS_DEVICE uint32_t atomic_add_acq_rel(const uint32_t* ptr, const uint32_t& 
 CUTLASS_DEVICE void mbarrier_arrive_and_set_tx(cutlass::arch::ClusterTransactionBarrier* ptr,
                                                const uint32_t& num_bytes) {
   asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%1], %0; \n\t" ::"r"(num_bytes),
-               "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))));
+               "r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr)))
+               : "memory");
 }
 
 CUTLASS_DEVICE void mbarrier_wait(cutlass::arch::ClusterTransactionBarrier* ptr,
@@ -352,7 +356,8 @@ CUTLASS_DEVICE void mbarrier_wait(cutlass::arch::ClusterTransactionBarrier* ptr,
       "bra     LAB_WAIT; \n\t"
       "DONE: \n\t"
       "}" ::"r"(static_cast<uint32_t>(__cvta_generic_to_shared(ptr))),
-      "r"(phase), "r"(0x989680));
+      "r"(phase), "r"(0x989680)
+      : "memory");
 }
 
 CUTLASS_DEVICE void mbarrier_wait_and_flip_phase(cutlass::arch::ClusterTransactionBarrier* ptr,
