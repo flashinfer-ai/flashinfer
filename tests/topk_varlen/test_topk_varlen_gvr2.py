@@ -2696,6 +2696,7 @@ def test_gvr2_route_reg_clus_k2048():
     )  # below the band: register rung as before
 
 
+@requires_gvr2
 @pytest.mark.parametrize("k", [512, 1024])
 @pytest.mark.parametrize("batch", [24, 48])
 def test_gvr2_clus_clumped_top_scores(batch, k):
@@ -2721,6 +2722,7 @@ def test_gvr2_clus_clumped_top_scores(batch, k):
     torch.testing.assert_close(got, scores.topk(k).values, rtol=0, atol=0)
 
 
+@requires_gvr2
 @pytest.mark.parametrize("batch,n", [(80, 65536), (96, 196608), (160, 131072)])
 def test_gvr2_slab_clumped_top_scores(batch, n):
     """Unsplit slab rows (one wave of 1024-thread CTAs, and above 148 rows) whose
@@ -2816,6 +2818,7 @@ def test_gvr2_wide_launch_mixed_row_lengths(batch, k, mode):
         check(lens)
 
 
+@requires_gvr2
 @pytest.mark.parametrize("n", [3000, 8192, 16384, 32768, 65536])
 @pytest.mark.parametrize("batch", [8, 24, 33, 37, 96])
 def test_gvr2_register_rows_top_scores_off_the_start(batch, n):
