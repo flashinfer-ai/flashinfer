@@ -744,3 +744,62 @@ def _run_independent_reference(
         )
     finally:
         symm_buffer.destroy()
+
+
+@pytest.mark.cpu_only
+def test_mxfp4_moe_cpu_quantize_exact_codes_and_padded_128x4_scales() -> None:
+    """Requires only a CPU, no GPU; exercise partial 128x4 scale tiles."""
+    import torch
+
+    from flashinfer.fused_moe.batch_invariant.reference_mxfp4 import mx_quantize_cpu
+
+    rows = 129
+    scale_groups = 5
+    exponents = (
+        torch.arange(rows, device="cpu")[:, None].remainder(5)
+        + torch.arange(scale_groups, device="cpu")[None, :]
+        - 4
+    )
+    scales = torch.exp2(exponents.to(torch.float32))
+    exact_values = torch.tensor(
+        [
+            -6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0,
+            0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0,
+        ],
+        dtype=torch.float32,
+        device="cpu",
+    ).repeat(2)
+    inputs = (scales.unsqueeze(-1) * exact_values).reshape(rows, -1).to(
+        torch.bfloat16
+    )
+
+    packed, swizzled_sf, logical_sf = mx_quantize_cpu(inputs)
+
+    expected_packed = torch.tensor(
+        [0xEF, 0xCD, 0xAB, 0x09, 0x21, 0x43, 0x65, 0x07],
+        dtype=torch.uint8,
+        device="cpu",
+    ).repeat(rows, 2 * scale_groups)
+    expected_sf = (exponents + 127).to(torch.uint8)
+    for output in (packed, swizzled_sf, logical_sf):
+        assert output.device.type == "cpu"
+        assert output.dtype == torch.uint8
+    torch.testing.assert_close(packed, expected_packed, rtol=0, atol=0)
+    torch.testing.assert_close(logical_sf, expected_sf, rtol=0, atol=0)
+
+    padded_rows = ((rows + 127) // 128) * 128
+    padded_groups = ((scale_groups + 3) // 4) * 4
+    assert swizzled_sf.numel() == padded_rows * padded_groups
+    row_indices = torch.arange(rows, device="cpu")[:, None]
+    group_indices = torch.arange(scale_groups, device="cpu")[None, :]
+    offsets = (
+        (row_indices // 128) * (128 * padded_groups)
+        + (group_indices // 4) * 512
+        + (row_indices % 32) * 16
+        + ((row_indices % 128) // 32) * 4
+        + group_indices % 4
+    )
+    torch.testing.assert_close(
+        swizzled_sf.reshape(-1)[offsets], expected_sf, rtol=0, atol=0
+    )
+
