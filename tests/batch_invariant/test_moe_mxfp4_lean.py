@@ -100,3 +100,28 @@ def test_axioms_policy():
     r = _lake("exe", "axioms", timeout=600)
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-3000:]
     assert "0 with sorry, 0 violations" in r.stdout, r.stdout
+
+
+def test_main_overwrites_output_and_reports_case_counts(tmp_path, capsys):
+    """Device-free; no GPU or Lean toolchain is required."""
+    cases = lean_cases_mxfp4.moe_mxfp4_cases()
+    theorem_count = sum(as_theorem for _, _, _, as_theorem in cases)
+    conformance_only_count = len(cases) - theorem_count
+    assert theorem_count > 0
+    assert conformance_only_count > 0
+    expected_summary = (
+        f"moe mxfp4 lean_cases coverage: cases={len(cases)} "
+        f"theorems={theorem_count} conformance-only={conformance_only_count}"
+    )
+    expected_content = lean_cases_mxfp4.render().encode("utf-8")
+    output_path = tmp_path / "MoEMxfp4Cases.lean"
+    output_path.write_bytes(expected_content + b"STALE TRAILER\n")
+
+    result = lean_cases_mxfp4.main(str(output_path))
+
+    assert output_path.read_bytes() == expected_content
+    assert result == expected_summary
+    captured = capsys.readouterr()
+    assert captured.out == expected_summary + "\n"
+    assert captured.err == ""
+
