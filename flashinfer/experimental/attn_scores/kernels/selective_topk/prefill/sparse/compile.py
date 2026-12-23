@@ -108,6 +108,7 @@ def _compile_score(
                 stage=stage,
                 math_mode=math_mode,
                 weight_bytes=weight_bytes,
+                row_bytes=args[0][1][-1],
             ),
             *(tensor(t, 16) for t in args),
             cute.runtime.make_fake_stream(),
