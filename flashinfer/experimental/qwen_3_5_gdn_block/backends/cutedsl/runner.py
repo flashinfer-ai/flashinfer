@@ -25,6 +25,7 @@ from .gdn import (
     CONV_WIDTH,
     BA_STEP_ELEMENTS,
     TICKETS,
+    CONV_STATE_LEN,
     CuteDslGdn,
     CuteDslGdnBaInput,
 )
@@ -107,6 +108,7 @@ def _check_mirrored() -> None:
         "HEAD_DIM": (HEAD_DIM, admission.FIXED_GEOMETRY["head_k_dim"]),
         "CONV_WIDTH": (CONV_WIDTH, admission.FIXED_GEOMETRY["conv_kernel"]),
         "BA_STEP_ELEMENTS": (BA_STEP_ELEMENTS, admission.D_MODEL_MULTIPLE),
+        "CONV_STATE_LEN": (CONV_STATE_LEN, admission.CONV_STATE_LEN),
     }
     for name, (kernel_value, admission_value) in mirrored.items():
         if kernel_value != admission_value:
