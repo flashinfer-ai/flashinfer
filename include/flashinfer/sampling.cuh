@@ -1153,6 +1153,9 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void MinPSamplingFro
                               SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>>(
       probs, row_idx, d, temp_storage);
   float pivot = max_val * p;
+  if (pivot <= 0.0f) {
+    pivot = cuda::std::numeric_limits<float>::min();
+  }
 
   vec_t<float, VEC_SIZE> probs_vec;
   float aggregate_gt_pivot = 0;
