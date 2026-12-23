@@ -4422,6 +4422,161 @@ def test_moe_graph_retains_evicted_plans_and_weight_scales(dtype, monkeypatch):
     assert all(reference() is None for reference in references)
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pytest.param("bf16", marks=[frost_gpu, graph_retention]),
+        *(
+            pytest.param(dtype, marks=[frost_gpu, graph_retention])
+            for dtype in ("mxfp8", "nvfp4", "mxfp8_mxfp4")
+        ),
+    ],
+)
+def test_moe_graph_releases_in_pool_transient_activations(dtype, monkeypatch):
+    """Capture omits graph-pool activations while still retaining state and weights."""
+    from flashinfer.fused_moe import (
+        CutlassMxfp8Config,
+        CutlassMxfp8Mxfp4Config,
+        CutlassNvfp4Config,
+        QuantFormat,
+    )
+
+    monkeypatch.setitem(sys.modules, "cudnn", None)
+    monkeypatch.setenv("FLASHINFER_NVFP4_4OVER6", "0")
+    torch.manual_seed(241)
+    t, h, i, e, k = 17, 256, 256, 4, 2
+    if dtype == "bf16":
+        h, e = 128, 8
+    activation = SwiGLU()
+    moe = importlib.import_module(
+        f"flashinfer.fused_moe.backends.cudnn_frost.{dtype}.moe"
+    )
+    config = bf16_config(topk=k, experts=e, intermediate=i)
+    if dtype == "bf16":
+        runner_type = moe.CudnnFrostBf16MoeRunner
+        act, weights = bf16_packs(tokens=t, topk=k, experts=e, hidden=h, intermediate=i)
+    else:
+        backend, weight_format, activation_format, runner_name = {
+            "mxfp8": (
+                CutlassMxfp8Config,
+                QuantFormat.MXFP8,
+                QuantFormat.MXFP8,
+                "CudnnFrostMxfp8MoeRunner",
+            ),
+            "nvfp4": (
+                CutlassNvfp4Config,
+                QuantFormat.NVFP4,
+                QuantFormat.NVFP4,
+                "CudnnFrostNvfp4MoeRunner",
+            ),
+            "mxfp8_mxfp4": (
+                CutlassMxfp8Mxfp4Config,
+                QuantFormat.MXFP4,
+                QuantFormat.MXFP8,
+                "CudnnFrostMxfp8Mxfp4MoeRunner",
+            ),
+        }[dtype]
+        runner_type = getattr(moe, runner_name)
+        config = replace(
+            config,
+            quant=QuantConfig(
+                weight_format, activation_format, swizzled_scale_factors=False
+            ),
+            backend=BackendOptions((backend(),)),
+        )
+        x = torch.randn(t, h, device="cuda", dtype=torch.bfloat16)
+        weight_std = 0.02 if dtype == "nvfp4" else 0.1
+        if dtype != "nvfp4":
+            x *= 0.1
+        w1 = torch.randn(e, 2 * i, h, device="cuda", dtype=torch.bfloat16) * weight_std
+        w2 = torch.randn(e, h, i, device="cuda", dtype=torch.bfloat16) * weight_std
+        xq, xsf = backend.prepare_activations(x, quant=config.quant)
+        view = backend.prepare_weights(
+            w1,
+            w2,
+            num_local_experts=e,
+            hidden_size=h,
+            intermediate_size=i,
+            activation=activation,
+        )
+        ids = torch.randint(0, e // 2, (t, k), device="cuda", dtype=torch.int32)
+        scores = torch.rand(t, k, device="cuda")
+        scores /= scores.sum(-1, keepdim=True)
+        act = MoEActivationPack(xq, xsf, ids, scores)
+        weights = MoEWeightPack({f"cutlass_{dtype}": view})
+        del view, x, w1, w2, xq, xsf, ids, scores
+
+    first, second = moe._kernels(t * k, h, i, e, act.hidden_states_q.device, activation)
+    selected = _pick_stage_pair(first), _pick_stage_pair(second)
+    capture_selection = moe._capture_selection
+    monkeypatch.setattr(
+        moe,
+        "_capture_selection",
+        lambda *args: capture_selection(*args)._replace(
+            select_kernels=lambda shape: selected
+        ),
+    )
+    runner = runner_type(config, "cuda")
+    runner.check_support()
+    runner.build()
+    inputs = runner.pack_inputs(act, weights)
+    state = inputs.launch_state
+    tactic = runner.get_valid_tactics(inputs, None)[0]
+    observed = torch.empty_like(runner.forward(inputs, tactic))
+    state_ref = weakref.ref(state)
+    w1_ref = weakref.ref(inputs[4])
+
+    torch.cuda.synchronize()
+    pool = torch.cuda.graph_pool_handle()
+    graph = torch.cuda.CUDAGraph()
+    transient_refs = []
+    with torch.cuda.graph(graph, pool=pool):
+        x_cap = act.hidden_states_q.clone()
+        xsf_cap = (
+            act.hidden_states_scale.clone()
+            if act.hidden_states_scale is not None
+            else None
+        )
+        ids_cap = act.topk_ids.clone()
+        scores_cap = act.topk_weights.clone()
+        cap_act = MoEActivationPack(x_cap, xsf_cap, ids_cap, scores_cap)
+        captured_inputs = runner.pack_inputs(cap_act, weights)
+        transient_refs.extend(
+            (
+                weakref.ref(captured_inputs[0]),
+                weakref.ref(x_cap),
+                weakref.ref(ids_cap),
+                weakref.ref(scores_cap),
+            )
+        )
+        if xsf_cap is not None:
+            transient_refs.append(weakref.ref(xsf_cap))
+        observed.copy_(runner.forward(captured_inputs, tactic))
+        del captured_inputs, cap_act, x_cap, xsf_cap, ids_cap, scores_cap
+
+    gc.collect()
+    assert all(ref() is None for ref in transient_refs)
+
+    act.topk_ids.fill_(e - 1)
+    act.topk_weights.mul_(0.5)
+    expected = runner.forward(runner.pack_inputs(act, weights), tactic).clone()
+
+    runner.refresh()
+    del inputs, state, weights
+    gc.collect()
+    assert state_ref() is not None
+    assert w1_ref() is not None
+
+    observed.fill_(float("nan"))
+    graph.replay()
+    torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+
+    graph.reset()
+    gc.collect()
+    assert state_ref() is None
+    assert w1_ref() is None
+
+
 def test_frost_tensor_cache_evicts_and_tracks_source_lifetime():
     from flashinfer.fused_moe.backends.cudnn_frost.cache import (
         TensorCache,
