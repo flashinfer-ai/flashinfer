@@ -2622,6 +2622,7 @@ def prepare_tail(c, kr_b, p16, p64, lane, p):
             frag[2],
             frag[3],
         )
+    cute.arch.fence_view_async_shared()
     warp_arrive(p64 + (BAR_AK + s), lane)
 
 
@@ -2912,6 +2913,7 @@ def qk_role(p16, p64, lane, num_chunks):
         ainvb_b = a_to_b(ldmatrix_x4(p_ainvb + pairwise_a_ptr(lane)))
         frag = pack_a_bf16(mma_16x16(qk_a, ainvb_b, zero8()))
         stmatrix_x4(p_aq + pairwise_store_ptr(lane), frag[0], frag[1], frag[2], frag[3])
+        cute.arch.fence_view_async_shared()
         warp_arrive(p64 + (BAR_AQ + s), lane)
 
 
@@ -2996,6 +2998,7 @@ def inverse_role(
             mul_bf16x2(ainv_a[2], beta_hi),
             mul_bf16x2(ainv_a[3], beta_hi),
         )
+        cute.arch.fence_view_async_shared()
         warp_arrive(p64 + (BAR_AINV + s), lane)
 
 
@@ -3055,7 +3058,7 @@ def io_role(
                             8,
                         ),
                     )
-            cute.arch.sync_warp()
+            cute.arch.fence_view_async_shared()
         warp_arrive(p64 + (BAR_OUTD + s), lane)
 
 
@@ -3119,6 +3122,7 @@ def h_branch(p_akt, smem_gt, h32, h16, res_a, lane, bar_ak, bar_state, parity):
             j0 = h16t_idx(kt, 0)
             h16[j0] = pack_bf16x2(acc[0], acc[1])
             h16[j0 + 1] = pack_bf16x2(acc[2], acc[3])
+    cute.arch.fence_view_async_shared()
     warp_arrive(bar_state, lane)
 
 
@@ -3145,6 +3149,7 @@ def o_branch(
             pack_bf16x2(acc[0], acc[1]),
             pack_bf16x2(acc[2], acc[3]),
         )
+    cute.arch.fence_view_async_shared()
     warp_arrive(bar_out, lane)
 
 
@@ -3223,6 +3228,7 @@ def recurrence_role(
                 cutlass.Int32(sub_bf16x2(v_hi, pack_bf16x2(x_acc[nb][2], x_acc[nb][3])))
                 & mask
             )
+        cute.arch.fence_view_async_shared()
         warp_arrive(p64 + (BAR_RFORM + s), lane)
 
         # --- first-ready branch selection -------------
@@ -3356,6 +3362,8 @@ def state_prologue_recurrence(
                 load_state_window(h32, h16, p32, lane, 0)
             if warp_id == RECURRENCE_WARP0 + 2 * w + 1:
                 load_state_window(h32, h16, p32, lane, WARP_VALUES)
+            # The next TMA window reuses this shared slot.
+            cute.arch.fence_view_async_shared()
             cute.arch.barrier()
     else:
         # One 32 KiB transaction over main slots 0 and 1; ``state_bf16_idx``
@@ -3373,6 +3381,8 @@ def state_prologue_recurrence(
             h32[i0 + 1] = f1
             h32[i0 + 2] = f2
             h32[i0 + 3] = f3
+        # TMA loads of Q/K reuse both slots after the prologue.
+        cute.arch.fence_view_async_shared()
     cute.arch.barrier()
 
 
@@ -3448,6 +3458,7 @@ def state_epilogue_recurrence(
                     store_state_window(h32, p32, lane, 0)
                 if warp_id == RECURRENCE_WARP0 + 2 * w + 1:
                     store_state_window(h32, p32, lane, WARP_VALUES)
+                cute.arch.fence_view_async_shared()
                 cute.arch.barrier()
                 cute.arch.barrier()
         else:
@@ -3458,6 +3469,7 @@ def state_epilogue_recurrence(
                     h16[j0],
                     h16[j0 + 1],
                 )
+            cute.arch.fence_view_async_shared()
             cute.arch.barrier()
 
 
@@ -3474,9 +3486,8 @@ def state_epilogue_service(
 ):
     """The service half of :func:`state_epilogue_recurrence`.
 
-    The CTA barrier before the fence is what orders the recurrence warps'
-    ordinary stores; the fence then publishes them to the async proxy for the
-    TMA engine, which reads through a different one.
+    The recurrence warps publish their stores to the async proxy before
+    reaching the CTA barrier that lets the IO warp issue the TMA store.
     """
     cute.arch.barrier()
     if cutlass.const_expr(HAS_STATE_OUT):
@@ -3484,8 +3495,6 @@ def state_epilogue_service(
             for w in cutlass.range_constexpr(STATE_F32_WINDOWS):
                 cute.arch.barrier()
                 if warp_id == IO_WARP:
-                    cute.arch.fence_view_async_shared()
-                    cute.arch.sync_warp()
                     if lane == 0:
                         tma_store_3d(desc_state_out, p32, 0, 128 * w, state_plane)
                         tma_store_commit_group()
@@ -3496,8 +3505,6 @@ def state_epilogue_service(
         else:
             cute.arch.barrier()
             if warp_id == IO_WARP:
-                cute.arch.fence_view_async_shared()
-                cute.arch.sync_warp()
                 if lane == 0:
                     for h in cutlass.range_constexpr(2):
                         tma_store_3d(

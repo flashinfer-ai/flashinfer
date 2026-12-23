@@ -1559,6 +1559,7 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
             self.o1_epi(tOrO, tOcO, sAlpha, alpha_stage, scale)
         # Reads of the q stage complete before its refill (see the k release).
         cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         q_pipeline.consumer_release(q_consumer_state)
         q_consumer_state.advance()
 
@@ -1596,6 +1597,7 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
         self._math_order_notify(wg_idx)
         # Reads of the v stage complete before its refill (see the k release).
         cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         v_pipeline.consumer_release(v_consumer_state)
         v_consumer_state.advance()
 
@@ -1639,8 +1641,10 @@ class _FullyFusedDeltaRuleSm120(KeyedCompileMixin):
         # e.g. by the other warp group's checkpoint stores, the refill can
         # land before a queued read, and the KV update then uses the K of
         # block + 2. The fence completes this thread's shared-memory reads
-        # before the release. It also covers the alpha reads released below.
+        # before the release. The warp sync joins all readers before lane 0
+        # signals the producer. This also covers the alpha reads below.
         cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         k_pipeline.consumer_release(k_consumer_state)
         k_consumer_state.advance()
         if cutlass.const_expr(self.needs_alpha):

@@ -2040,6 +2040,9 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
 
         sK = self.get_kv_stage_ptr(mma_params.sKV, k_stage)
         s_regs = self.mma_qk(basic_params, mma_params, q_regs, sK)
+        # Order every lane's shared reads before one lane releases the stage to TMA.
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         if prims.elect_sync():
             k_consumed = self.get_mbar_stage_ptr(basic_params.mbar_consumed, k_stage)
             prims.mbarrier_arrive(
@@ -2093,6 +2096,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             )
             self.wait_pipeline_barrier(v_arrived, v_phase)
             self.mma_pv(basic_params, mma_params, p_regs, sV)
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         if prims.elect_sync():
             v_consumed = self.get_mbar_stage_ptr(basic_params.mbar_consumed, v_stage)
             prims.mbarrier_arrive(
@@ -2153,6 +2158,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
             sK,
             tracks_tile_row_max,
         )
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         if prims.elect_sync():
             prims.mbarrier_arrive(
                 k_consumed,
@@ -2221,6 +2228,8 @@ class SM120FusedMultiHeadAttentionFP8ForwardTMA:
                 p_regs,
                 v_initial,
             )
+        cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         if prims.elect_sync():
             prims.mbarrier_arrive(
                 v_consumed,

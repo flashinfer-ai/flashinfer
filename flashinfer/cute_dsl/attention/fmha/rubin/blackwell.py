@@ -2314,6 +2314,9 @@ class BlackwellFusedMultiHeadAttentionForward:
                     tile_sched.advance_to_next_work()
                     work_tile = tile_sched.get_current_work()
                 # End of persistent scheduler loop
+            # Keep the Q and KV empty barriers live through the last MMA releases.
+            load_q_producer.tail()
+            load_kv_producer.tail()
         # ///////////////////////////////////////////////////////////////////////////////
         #  MMA
         # ///////////////////////////////////////////////////////////////////////////////

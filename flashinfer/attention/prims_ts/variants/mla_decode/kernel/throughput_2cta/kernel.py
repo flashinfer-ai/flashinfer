@@ -1878,10 +1878,12 @@ class MlaDecodeTs(Nvfp4KVConfig):
             task_manager.setup_resources_and_tasks()
             if cutlass.const_expr(cfg.has_nvfp4_kv):
                 if warp_idx == 0 and prims.elect_sync():
-                    for stage in cutlass.range_constexpr(cfg.load_v_stage):
-                        prims.mbarrier_init(
-                            raw_mbar_arr.data_ptr(cfg.load_num_warps + stage), 1
-                        )
+                    # Raw gathers and peer V transfers share this allocation.
+                    # Both sets of barriers live across persistent work tiles.
+                    for slot in cutlass.range_constexpr(
+                        cfg.load_num_warps + cfg.load_v_stage
+                    ):
+                        prims.mbarrier_init(raw_mbar_arr.data_ptr(slot), 1)
 
             # Fence mbarrier init then cluster sync so both CTAs see
             # initialized barriers before tcgen05_alloc.  The alloc with

@@ -503,8 +503,8 @@ __global__ __cluster_dims__(C::CLUSTERS, 1, 1)
         if (row_off + 16 >= C::LOCAL_M / 4)
           arrive_mma_leader<C::CTA_GROUP>(e_to_c_bar + epilogue_stage, cta_rank);
         if constexpr (!C::RED_STORE) {
-          __syncwarp();
           asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+          __syncwarp();
           const int store_col = compute_stage * C::BN2 + col_base;
           // C::BN2 == 128 because for other ones the condition is always true
           // and the compiler can skip the check

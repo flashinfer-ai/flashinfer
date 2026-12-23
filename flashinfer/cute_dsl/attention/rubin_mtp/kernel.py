@@ -168,15 +168,7 @@ def _store_empty_output(
 
 @cute.jit
 def _wait_cluster_mbarrier(mbar_ptr: cute.Pointer, phase: cutlass.Int32) -> None:
-    """Block on a local mbarrier (plain CTA-scope parity wait).
-
-    Feynman sm140_mla_decode pattern: the P data's visibility is already
-    established by the bulk copy's complete_tx on this mbarrier (async-proxy
-    mechanism, same as every PipelineTmaUmma consumer in this kernel), so the
-    pair-rendezvous vote only needs the barrier COUNT — no cluster-acquire
-    fence. The earlier CLUSTER/ACQUIRE variant emitted a MEMBAR.ALL.GPU per
-    wait (SASS has no cluster membar scope).
-    """
+    """Wait for the local mbarrier phase with CTA scope."""
     cute.arch.mbarrier_wait(mbar_ptr, phase)
 
 
@@ -186,11 +178,9 @@ def _wait_cluster_mbarrier_acquire(
 ) -> None:
     """Cluster-scope acquire wait on a local mbarrier, shared memory only.
 
-    Needed when the data read after the wait was written by a PEER CTA's
-    thread via ``st.async`` (its complete-tx releases at cluster scope). The
-    default ``.acquire.cta`` wait only synchronizes with releases by this
-    CTA's own threads (and its own async proxy), so the plain wait gives no
-    happens-before edge to the peer's store.
+    The correction payload arrives via a peer's ``st.async`` and the P
+    stage is released by a peer's ``tcgen05.commit`` multicast. The default
+    ``.acquire.cta`` wait does not cover either peer.
 
     A ``mbarrier.try_wait.parity.acquire.cluster`` would also do, but a
     cluster-scope acquire covers every state space, global included, so
@@ -201,7 +191,7 @@ def _wait_cluster_mbarrier_acquire(
     ``fence.acquire.sync_restrict::shared::cluster.cluster`` (the acquire
     pattern of ISA section 8.8), which emits no SASS instruction.
     ``cute.arch.mbarrier_wait`` has no scope or order argument, so this uses
-    the Primitives wrappers. Used only on the corr RAW site.
+    the Primitives wrappers.
     """
     while not prims.mbarrier_try_wait_parity(
         mbar_ptr,
@@ -215,13 +205,7 @@ def _wait_cluster_mbarrier_acquire(
 
 @cute.jit
 def _arrive_cluster_mbarrier(mbar_ptr: cute.Pointer, peer_rank: cutlass.Int32) -> None:
-    """Arrive a peer CTA's mbarrier (plain remote arrive, CTA scope).
-
-    Count-only notification per the Feynman DSMEM pattern; see
-    _wait_cluster_mbarrier for why no cluster-release fence is needed. The
-    DSL's remote-arrive default is deliberately CTA scope ("cluster scope is
-    measurably slower", cute/arch/mbar.py).
-    """
+    """Signal the peer mbarrier using the default CTA scope."""
     cute.arch.mbarrier_arrive(mbar_ptr, peer_cta_rank_in_cluster=peer_rank)
 
 
@@ -2623,6 +2607,15 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
                         work_tile = self.get_clc_work(clc_response_ptr)
                         clc_pipeline.consumer_release(clc_consumer_state)
                         clc_consumer_state.advance()
+                # Group 0 ends at the next serial P slot, even for odd K counts.
+                # Drain both groups' final PV multicasts before the QK CTA exits.
+                if warp_idx == self.compute_warp_ids[0]:
+                    for _ in cutlass.range_constexpr(self.p_stage):
+                        _wait_cluster_mbarrier_acquire(
+                            p_empty_mbar.get_barrier(p_producer_state.index),
+                            p_producer_state.phase,
+                        )
+                        p_producer_state.advance()
             else:
                 if cutlass.const_expr(self.force_branch == "auto"):
                     cute.arch.setmaxregister_increase(
@@ -3844,13 +3837,9 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
     ) -> None:
         """Wait for and rearm this PV CTA's local P receive slot.
 
-        p_full completes on (expected tx bytes) + (arrive count 1). On the
-        NON-LEADER the arrive is its own elect_one vote (arrive_self=True) and
-        a CTA-scope wait suffices. On the LEADER the single arrive comes
-        REMOTELY from the non-leader (release.cluster) after ITS half landed,
-        so the leader's one wait doubles as the pair rendezvous and — per the
-        memory-model guide §4/§8 (mbarrier pairs carry implicit async fencing
-        at CTA scope only) — uses acquire.cluster semantics.
+        Each p_full counts the expected bytes and one vote. The non-leader
+        votes locally, waits for its own copy, then votes on the leader's
+        barrier. The leader waits for that vote and its own copy.
         """
         # Each QK peer bulk-copies into this PV CTA's P SMEM and completes
         # this same CTA's p_full mbarrier (same-CTA data/mbar pairing is
@@ -3975,11 +3964,6 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
         # The leader's p_full expects exactly one arrive: this remote vote.
         # It can only fire after THIS CTA's P half has landed, so the
         # leader's single p_full wait covers both halves of the pair.
-        # Plain CTA-scope remote arrive (Feynman DSMEM pattern): the vote is a
-        # count-only notification — this CTA's P half's visibility to the
-        # 2-CTA UMMA is established by the bulk copy's complete_tx on OUR
-        # p_full, not by this arrive's ordering. The earlier CLUSTER/release
-        # variant cost a MEMBAR.ALL.CTA+MEMBAR.ALL.GPU pair per tile.
         with cute.arch.elect_one():
             _arrive_cluster_mbarrier(
                 pv_params.p_full_mbar.get_barrier(p_mma_consumer_state.index),
@@ -4882,8 +4866,9 @@ class RubinMultiHeadLatentAttentionForwardFP8TwoPlusTwo:
         # P acquire BEFORE touching the staging buffer: the previous bulk
         # copy of this group's stage has fully read the staging only once the
         # PV pair consumed it (p_empty released via tcgen05.commit multicast).
-        softmax_params.p_empty_mbar.wait(
-            p_mma_producer_state.index, p_mma_producer_state.phase
+        _wait_cluster_mbarrier_acquire(
+            softmax_params.p_empty_mbar.get_barrier(p_mma_producer_state.index),
+            p_mma_producer_state.phase,
         )
         # Guide-optimal STS -> bulk sequence (memory-model guide §5):
         # STS -> fence.proxy.async.shared::cta -> bar.sync -> elect issue.

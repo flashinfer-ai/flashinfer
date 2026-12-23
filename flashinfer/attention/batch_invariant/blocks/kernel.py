@@ -185,6 +185,10 @@ def load_units(
                 mDesc[(u, F_TILE_HI)],
                 part,
             )
+    # Q has one issuer. Each split KV issuer walks the whole KV ring.
+    if cutlass.const_expr(part == 0):
+        q_prod.tail()
+    kv_prod.tail()
 
 
 class AttentionKernel:
@@ -614,6 +618,7 @@ class AttentionKernel:
                         mDesc[(u, F_TILE_HI)],
                         tidx % 32,
                     )
+                q_prod.tail()
                 cute.arch.griddepcontrol_launch_dependents()
             if warp_idx >= R.convert_warps[0]:
                 cute.arch.setmaxregister_decrease(R.regs_convert)
@@ -642,6 +647,7 @@ class AttentionKernel:
                         seq,
                     )
                     seq = seq + mDesc[(u, F_TILE_HI)] - mDesc[(u, F_TILE_LO)]
+                kv_prod.tail()
                 cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(not st.lowbit):
             if warp_idx == R.load_warp:
@@ -874,6 +880,12 @@ class AttentionKernel:
                         seq,
                     )
                     seq = seq + mDesc[(u, F_TILE_HI)] - mDesc[(u, F_TILE_LO)]
+            # Paired groups skip one another's P stages. Each group only
+            # waits for the last release of its own stage.
+            if cutlass.const_expr(st.q2):
+                p_prod.acquire()
+            else:
+                p_prod.tail()
             cute.arch.griddepcontrol_launch_dependents()
         if warp_idx >= R.correction_warps[0] and warp_idx < R.mma_warp:
             if cutlass.const_expr(R.regs_correction > R.regs_launch):

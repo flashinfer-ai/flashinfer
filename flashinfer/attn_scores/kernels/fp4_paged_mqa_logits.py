@@ -77,6 +77,8 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import BaseDSL, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from flashinfer.cute_dsl.utils import _tcgen05_fence
+
 # CuTe DSL CUDA 13 validates rounding modes as string literals. The string
 # form is also accepted by older wrappers, so keep it version-independent.
 _RND_RN = "rn"
@@ -1008,6 +1010,7 @@ class FP4MQALogitsKernel:
             umma_mbar_1: cute.struct.MemRange[cutlass.Int64, self.num_umma_stages * 2]
             # SFB WAR-closure mbarrier pair (1 stage: full + unused empty).
             sfb_war_mbar: cute.struct.MemRange[cutlass.Int64, 2]
+            sfb_ready_mbar: cute.struct.MemRange[cutlass.Int64, 1]
             tmem_holding_buf: cutlass.Int32
 
         self.kernel(
@@ -1246,18 +1249,8 @@ class FP4MQALogitsKernel:
             defer_sync=True,
         )
 
-        # SFB WAR closure. At a q transition, warp 0's s2t tcgen05.cp
-        # overwrites the SFB TMEM region that BOTH UMMA warps' previous-q
-        # MMAs read.
-        # PTX ISA 9.7.17.6.2: mma -> cp is NOT a pipelined tcgen05 pair, and
-        # tcgen05.wait::st tracks only tcgen05.st, so MMA completion —
-        # cross-warp AND warp 0's own — is observable only via
-        # tcgen05.commit -> mbarrier. The named barrier below orders issue,
-        # not completion. Each UMMA warp commits its last old-q MMAs to this
-        # mbarrier at the transition; warp 0 waits the phase before issuing
-        # the SFB s2t copy. producer size 2 = one commit per UMMA warp; 1 stage,
-        # phase flips per transition. Unconditional on both arches: relying
-        # on issue-order completion is unspecified behavior everywhere.
+        # Both UMMA warps commit the last MMAs that read the previous Q scales.
+        # Warp 0 waits for both commits before overwriting SFB.
         sfb_war_pipeline = pipeline.PipelineUmmaAsync.create(
             barrier_storage=storage.sfb_war_mbar.data_ptr(),
             num_stages=1,
@@ -1272,6 +1265,12 @@ class FP4MQALogitsKernel:
         sfb_war_cons_state = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Consumer, 1
         )
+
+        # One elected lane commits all Q-scale copies. Both UMMA warps
+        # wait for completion before reading SFB in the new Q block.
+        sfb_ready = storage.sfb_ready_mbar.data_ptr()
+        if tidx == 0:
+            cute.arch.mbarrier_init(sfb_ready, 1)
 
         umma_prod_state_0 = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.num_umma_stages
@@ -1294,15 +1293,7 @@ class FP4MQALogitsKernel:
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=1, num_threads=tmem_alloc_num_threads
         )
-        # SFB (Q SF) cross-warp TMEM-write visibility:
-        # umma_warp_0 owns the SMEM transpose + s2t copy of SF Q into TMEM SFB
-        # on every q_idx transition; umma_warp_1's MMA reads the same SFB TMEM
-        # region. consumer_wait on the Q pipeline only orders TMA→SMEM, not the
-        # cross-warp TMEM write. Without this barrier, umma_warp_1 can fire its
-        # MMA before umma_warp_0's s2t lands, reading stale SFB from the prior
-        # batch — the source of B>1 numerical mismatches at large ctx + next_n.
-        # 64 threads = 32 (umma_warp_0) + 32 (umma_warp_1). DeepGEMM avoids this
-        # entirely by issuing both groups' UMMAs from a single UMMA warp.
+        # Keep the two UMMA warps in step at the end of each KV tile.
         sfb_sync_barrier = pipeline.NamedBarrier(barrier_id=2, num_threads=64)
         # All math warps (256 threads) rendezvous on this barrier before
         # math warp 0 deallocates TMEM, so no math warp can still have a
@@ -1890,6 +1881,7 @@ class FP4MQALogitsKernel:
             if is_leader_cta:
                 num_k_blocks = cute.size(tCrA_0.shape[2])
                 q_stage_0 = cutlass.Int32(0)
+                sfb_phase = cutlass.Int32(0)
 
                 while has_work:
                     # fetch_next_task: commit next → current
@@ -1901,10 +1893,8 @@ class FP4MQALogitsKernel:
                     # Wait for Q pipeline when batch changes
                     if q_idx != q_idx_old:
                         if q_idx_old < batch_size:
-                            # WAR closure: commit our own old-q MMAs. The
-                            # wait::st below covers only the s2t store;
-                            # mma -> cp is not a pipelined pair, so our MMAs
-                            # need commit -> mbarrier too (see pipeline def).
+                            # Commit our old-Q MMAs so the next scale copy
+                            # waits for both warps to finish reading SFB.
                             sfb_war_pipeline.producer_commit(sfb_war_prod_state)
                             q_cons_state_umma_0.advance()
                         q_pipeline.consumer_wait(q_cons_state_umma_0)
@@ -1920,7 +1910,9 @@ class FP4MQALogitsKernel:
                             utccp_required_smem_warp_transpose(
                                 sSF_Q.iterator + stage_offset + atom_offset
                             )
+                        # The elected copy lane needs every lane's transposed scales.
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                         # WAR closure: observe BOTH UMMA warps' commits — all
                         # old-q MMAs reading SFB have completed — before the
                         # s2t copy overwrites the region. Waiting after the
@@ -1950,11 +1942,11 @@ class FP4MQALogitsKernel:
                         )
                         tCtSFB_s2t = thr_copy_s2t_sfb.partition_D(tCtSFB_compact)
                         cute.copy(tiled_copy_s2t_sfb, tCsSFB_s2t, tCtSFB_s2t)
-                        # Make SFB TMEM write visible to umma_warp_1 before its
-                        # MMA reads the same SFB region. fence orders the async
-                        # s2t; barrier crosses the warp boundary.
-                        cute.arch.fence_view_async_tmem_store()
-                        sfb_sync_barrier.arrive_and_wait()
+                        with cute.arch.elect_one():
+                            tcgen05.commit(sfb_ready)
+                        cute.arch.mbarrier_wait(sfb_ready, sfb_phase)
+                        sfb_phase ^= 1
+                        _tcgen05_fence(before=False, memory_clobber=True)
 
                     # Process KV block for group 0 (kv_idx + 0)
                     # Unconditional UMMA: OOB iterations
@@ -1980,6 +1972,7 @@ class FP4MQALogitsKernel:
                                 sSF_KV_0.iterator + stage_offset + atom_offset
                             )
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                     # int32 SMEM → UE8M0 view for UTCCP atom + chunk layout.
                     sSF_KV_0_ue8m0 = cute.recast_tensor(sSF_KV_0, Float8E8M0FNU)
                     stage_off_kv0_ue8m0 = kv_stage * sSF_KV_0_ue8m0.layout.stride[1]
@@ -2120,6 +2113,7 @@ class FP4MQALogitsKernel:
             if is_leader_cta:
                 num_k_blocks_1 = cute.size(tCrA_1.shape[2])
                 q_stage_1 = cutlass.Int32(0)
+                sfb_phase = cutlass.Int32(0)
 
                 while has_work:
                     # fetch_next_task: commit next → current
@@ -2141,13 +2135,9 @@ class FP4MQALogitsKernel:
                             q_cons_state_umma_1.advance()
                         q_pipeline.consumer_wait(q_cons_state_umma_1)
                         q_stage_1 = q_cons_state_umma_1.index
-                        # Step 5.6: UMMA warp 1 does NOT re-issue UTCCP_SF_Q —
-                        # warp 0 owns it (same Q, same SFB TMEM region). But
-                        # consumer_wait only orders TMA→SMEM Q; warp 0's s2t to
-                        # TMEM SFB is a separate cross-warp dependency. Sync
-                        # with warp 0 so its SFB write is visible before our
-                        # MMA reads it.
-                        sfb_sync_barrier.arrive_and_wait()
+                        cute.arch.mbarrier_wait(sfb_ready, sfb_phase)
+                        sfb_phase ^= 1
+                        _tcgen05_fence(before=False, memory_clobber=True)
 
                     # Process KV block for group 1 (kv_idx + 1)
                     # Unconditional UMMA
@@ -2170,6 +2160,7 @@ class FP4MQALogitsKernel:
                                 sSF_KV_1.iterator + stage_offset + atom_offset
                             )
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                     sSF_KV_1_ue8m0 = cute.recast_tensor(sSF_KV_1, Float8E8M0FNU)
                     stage_off_kv1_ue8m0 = kv_stage_1 * sSF_KV_1_ue8m0.layout.stride[1]
                     sSF_KV_1_chunk = cute.make_tensor(

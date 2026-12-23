@@ -108,6 +108,7 @@ class LoadRole:
                         (z, z, z, z),
                     )
         cute.arch.fence_view_async_shared()
+        cute.arch.sync_warp()
         while work_tile.is_valid_tile:
             curr_block_coord = work_tile.tile_idx
             qk_load = self.qk.load_partitions(
@@ -211,6 +212,9 @@ class LoadRole:
             )
             tile_sched.advance_to_next_work()
             work_tile = tile_sched.get_current_work()
+        # As on ring reuse, wait for the last means MMA on each stage.
+        for stage in cutlass.range_constexpr(2):
+            cute.arch.mbarrier_wait(vm_empty + stage, (vm_par >> stage) & 1)
         if cutlass.const_expr(self.cluster_shape_mn[0] > 1):
             # observe both CTAs' final slot releases before either CTA can retire its SMEM
             load_kv_producer.tail()

@@ -29,6 +29,7 @@ from ......device.task import (
     task_context_kwargs,
 )
 from ...device.schedule import work_queue_tail
+from ..resources import SmemPResource
 from ..work_queue import MlaWorkQueue
 
 
@@ -131,8 +132,8 @@ class MlaTask(TaskCacheStageInfoMixin, Task):
                     # Interleaved producers own lane-specific pipeline states.
                     # The generic producer tail still drains at resource
                     # granularity, so calling it here can wait on a peer lane's
-                    # physical stages.  Consumer wait/release drains the live
-                    # lane for these score/P resources.
+                    # physical stages. MlaInterleavedTask drains its own P
+                    # slot after the other producer tails.
                     pass
                 else:
                     self._producer_tail(resource)
@@ -161,7 +162,26 @@ class MlaTask(TaskCacheStageInfoMixin, Task):
 class MlaInterleavedTask(MlaTask):
     """Persistent task that carries its interleave lane across work tiles."""
 
+    @cute.jit
+    def _drain_p_stage(self) -> None:
+        # Each softmax group owns one P slot. The PV warp releases it
+        # asynchronously after publishing O, including on the last tile.
+        for resource in self.dst_resources:
+            if cutlass.const_expr(isinstance(resource, SmemPResource)):
+                state = resource.producer_state
+                resource.pipeline.sync_object_empty.wait(state.index, state.phase)
+
+    @cute.jit
+    def drain_mla_work_tile_tails(self) -> None:
+        MlaTask.drain_mla_work_tile_tails(self)
+        self._drain_p_stage()
+
     if TS_TREE_WALKING_TASK:
+
+        @cute.jit
+        def _drain(self) -> None:
+            super()._drain()
+            self._drain_p_stage()
 
         def __init__(self, *args, **kwargs) -> None:
             """Create staged parity and index-remapping state for this task."""

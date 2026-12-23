@@ -47,6 +47,8 @@ from cutlass.cute.nvgpu.tcgen05 import CollectorOp
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 
+from flashinfer.cute_dsl.utils import _tcgen05_fence
+
 from .blockwise_gemm_blackwell import BlockwiseGemmKernel
 
 """
@@ -1416,6 +1418,7 @@ class SM107BlockwiseGemmKernel(BlockwiseGemmKernel):
                         acc_pipeline.producer_acquire(
                             acc_producer_state, peek_acc_empty_status
                         )
+                        _tcgen05_fence(before=False)
 
                     if is_leader_cta:
                         # Conditionally wait for AB buffer full
@@ -1692,6 +1695,7 @@ class SM107BlockwiseGemmKernel(BlockwiseGemmKernel):
                     #
 
                     acc_pipeline.consumer_wait(acc_consumer_state, peek_acc_full_status)
+                    _tcgen05_fence(before=False)
 
                     tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
 
@@ -1738,8 +1742,11 @@ class SM107BlockwiseGemmKernel(BlockwiseGemmKernel):
                             scale_consumer_state
                         )
                     #
-                    # Async arrive accumulator buffer empty
+                    # The elected lane releases the accumulator for the whole
+                    # warp. Order every lane's TMEM reads before that arrival.
                     #
+                    _tcgen05_fence(before=True)
+                    cute.arch.sync_warp()
                     with cute.arch.elect_one():
                         acc_pipeline.consumer_release(acc_consumer_state)
                     acc_consumer_state.advance()

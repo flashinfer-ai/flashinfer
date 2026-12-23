@@ -39,6 +39,7 @@ _SM107_UNSUPPORTED_KERNEL_TESTS = frozenset(
         "test_fp4_out_and_schedule_meta_paths",
         "test_fp4_paged_mqa_logits",
         "test_fp4_paged_mqa_logits_sf_interleaved",
+        "test_fp4_paged_mqa_logits_scale_reuse",
         "test_fp4_sf_vec_size_contract",
         "test_fp8_input_validation",
         "test_fp8_out_and_schedule_meta_paths",
@@ -1093,6 +1094,21 @@ def test_fp4_paged_mqa_logits(batch_size, next_n, avg_ctx, block_size, output_dt
 
     diff = _calc_cosine_diff(out_clean, ref_clean)
     assert diff < 0.02, f"cosine diff {diff:.3e} too large"
+
+
+def test_fp4_paged_mqa_logits_scale_reuse():
+    # More than two queries per persistent CTA forces the shared SFB
+    # completion barrier through both phases and back to the first.
+    sms = torch.cuda.get_device_properties(
+        torch.cuda.current_device()
+    ).multi_processor_count
+    test_fp4_paged_mqa_logits(
+        batch_size=3 * sms + 1,
+        next_n=2,
+        avg_ctx=256,
+        block_size=64,
+        output_dtype=torch.bfloat16,
+    )
 
 
 @pytest.mark.parametrize("batch_size", [1, 4])

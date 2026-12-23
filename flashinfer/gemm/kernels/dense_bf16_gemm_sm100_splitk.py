@@ -33,6 +33,7 @@ from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.runtime import from_dlpack, make_fake_stream, make_fake_tensor
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from flashinfer.cute_dsl.utils import _tcgen05_fence
 from flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk import (
     LamportPeerStoreConfig,
     bind_peer_store_args,
@@ -529,23 +530,6 @@ def _mbarrier_wait_acquire_cluster(
         "P1, [$0], $1, 10000000;\n\t"
         "@P1 bra DONE;\n\tbra LAB_WAIT;\n\tDONE:\n\t}",
         "r,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _tcgen05_fence(*, before: bool, loc=None, ip=None) -> None:
-    """``tcgen05.fence::{before,after}_thread_sync`` around an mbarrier hand-off of
-    tcgen05 work (PTX ISA canonical tcgen05 synchronization patterns)."""
-    llvm.inline_asm(
-        None,
-        [],
-        f"tcgen05.fence::{'before' if before else 'after'}_thread_sync;",
-        "",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,

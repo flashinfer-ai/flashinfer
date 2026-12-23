@@ -225,7 +225,7 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
             q_mbar: cute.struct.MemRange[cutlass.Int64, self.num_q_stages * 2]
             umma_mbar_0: cute.struct.MemRange[cutlass.Int64, self.num_umma_stages * 2]
             umma_mbar_1: cute.struct.MemRange[cutlass.Int64, self.num_umma_stages * 2]
-            # SFB WAR-closure mbarrier pair (1 stage: full + unused empty).
+            sfb_ready_mbar: cute.struct.MemRange[cutlass.Int64, 1]
             tmem_holding_buf: cutlass.Int32
 
         self.kernel(
@@ -655,6 +655,12 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
             defer_sync=True,
         )
 
+        # One elected lane commits all Q-scale copies. Both UMMA warps
+        # wait for completion before reading SFB in the new Q block.
+        sfb_ready = storage.sfb_ready_mbar.data_ptr()
+        if tidx == 0:
+            cute.arch.mbarrier_init(sfb_ready, 1)
+
         umma_prod_state_0 = pipeline.make_pipeline_state(
             pipeline.PipelineUserType.Producer, self.num_umma_stages
         )
@@ -674,12 +680,6 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
         )  # 10 warps: warp 0-7 (math) + warp 10-11 (umma)
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=1, num_threads=tmem_alloc_num_threads
-        )
-        # Warp 0 copies Q scales into shared SFB TMEM; warp 1 reads that region.
-        # Synchronize both UMMA warps after the copy: the Q pipeline orders TMA-to-SMEM,
-        # not cross-warp TMEM visibility.
-        _sfb_sync_barrier = pipeline.NamedBarrier(
-            barrier_id=2, num_threads=32 * self.num_groups
         )
         tmem = indexer_memory.TmemAllocator(
             storage.tmem_holding_buf.ptr,
@@ -1047,7 +1047,6 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                     # Wait for Q pipeline when the Q block changes
                     if q_block_idx != q_block_idx_old:
                         if q_block_idx_old < num_q_blocks:
-                            # Commit outstanding MMAs before overwriting their scales. The store wait covers only UTCCP.
                             q_cons_state_umma_0.advance()
                         q_pipeline.consumer_wait(q_cons_state_umma_0)
                         q_stage_0 = q_cons_state_umma_0.index
@@ -1074,8 +1073,9 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                                     utccp_required_smem_warp_transpose(
                                         sSF_Q.iterator + stage_offset + atom_offset
                                     )
+                            # The elected copy lane needs every lane's transposed scales.
                             cute.arch.fence_view_async_shared()
-                            # Wait for both UMMA commits before overwriting SFB.
+                            cute.arch.sync_warp()
                             # Recast packed int32 scales to UE8M0 for UTCCP;
                             # each int32 contains four scale cells.
                             sSF_Q_ue8m0 = cute.recast_tensor(sSF_Q, Float8E8M0FNU)
@@ -1096,18 +1096,10 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                             )
                             tCtSFB_s2t = thr_copy_s2t_sfb.partition_D(tCtSFB_compact)
                             cute.copy(tiled_copy_s2t_sfb, tCsSFB_s2t, tCtSFB_s2t)
-                            # Order the Q-scale copy before either UMMA warp reads SFB.
-                            # tcgen05.wait::st does not cover tcgen05.cp, so a cross-warp
-                            # handoff needs the tcgen05 thread-sync fence pair.
-                            if cutlass.const_expr(self.num_groups == 2):
-                                tmem_thread_fence(before=True)
-                            else:
-                                cute.arch.fence_view_async_tmem_store()
-                            subset_barrier(
-                                barrier_id=2, number_of_threads=32 * self.num_groups
-                            )
-                            if cutlass.const_expr(self.num_groups == 2):
-                                tmem_thread_fence(before=False)
+                            with cute.arch.elect_one():
+                                tcgen05.commit(sfb_ready)
+                            cute.arch.mbarrier_wait(sfb_ready, 0)
+                            tmem_thread_fence(before=False)
 
                     # Wait for KV, then TMEM capacity. Padded iterations compute unused results.
                     kv_pipeline_0.consumer_wait(kv_cons_state_umma_0)
@@ -1120,8 +1112,9 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                             sSF_KV_0[cute.arch.lane_idx() + sf_i * 32, 0] = (
                                 cutlass.Int32(0x7F7F7F7F)
                             )
-                        cute.arch.sync_warp()
+                        # Every lane must fence its KV scales before the elected lane copies them.
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                         # Transpose KV scales into UTCCP layout unless the host supplied that layout.
                         if cutlass.const_expr(not self.remove_online_sf_transpose):
                             sf_kv_atoms = self.block_kv // 128
@@ -1132,6 +1125,7 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                                     sSF_KV_0.iterator + stage_offset + atom_offset
                                 )
                             cute.arch.fence_view_async_shared()
+                            cute.arch.sync_warp()
                         # int32 SMEM → UE8M0 view for UTCCP atom + chunk layout.
                         sSF_KV_0_ue8m0 = cute.recast_tensor(sSF_KV_0, Float8E8M0FNU)
                         stage_off_kv0_ue8m0 = kv_stage * sSF_KV_0_ue8m0.layout.stride[1]
@@ -1265,11 +1259,8 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                             q_cons_state_umma_1.advance()
                         q_pipeline.consumer_wait(q_cons_state_umma_1)
                         q_stage_1 = q_cons_state_umma_1.index + self.num_q_stages
-                        # Pair with warp 0's copy before reading the shared SFB.
                         if q_block_idx == sm_idx:
-                            subset_barrier(
-                                barrier_id=2, number_of_threads=32 * self.num_groups
-                            )
+                            cute.arch.mbarrier_wait(sfb_ready, 0)
                             tmem_thread_fence(before=False)
 
                     # Process KV block for group 1 (kv_idx + 1)
@@ -1285,8 +1276,9 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                             sSF_KV_1[cute.arch.lane_idx() + sf_i * 32, 0] = (
                                 cutlass.Int32(0x7F7F7F7F)
                             )
-                        cute.arch.sync_warp()
+                        # Every lane must fence its KV scales before the elected lane copies them.
                         cute.arch.fence_view_async_shared()
+                        cute.arch.sync_warp()
                         # Transpose group 1 KV scales only when the input uses row-major layout.
                         if cutlass.const_expr(not self.remove_online_sf_transpose):
                             sf_kv_atoms_1 = self.block_kv // 128
@@ -1297,6 +1289,7 @@ class FP8PrefillMQALogitsKernel(_BaseKernel):
                                     sSF_KV_1.iterator + stage_offset + atom_offset
                                 )
                             cute.arch.fence_view_async_shared()
+                            cute.arch.sync_warp()
                         sSF_KV_1_ue8m0 = cute.recast_tensor(sSF_KV_1, Float8E8M0FNU)
                         stage_off_kv1_ue8m0 = (
                             kv_stage_1 * sSF_KV_1_ue8m0.layout.stride[1]

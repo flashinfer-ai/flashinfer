@@ -182,5 +182,6 @@ class GmemOResource(MemoryResource):
             # Q tile coordinates. Keep commit paired with an actual store.
             if should_store:
                 prims.cp_async_bulk_commit_group()
-                if cutlass.const_expr(self.cfg.gmem_o_store_wait_after_write):
-                    prims.cp_async_bulk_wait_group(0, read=True)
+                # The schedule releases this SMEM stage immediately on return.
+                # Only the source read needs to complete before reuse.
+                prims.cp_async_bulk_wait_group(0, read=True)

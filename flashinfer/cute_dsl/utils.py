@@ -25,6 +25,7 @@ import cutlass._mlir.dialects.cute as _cute_ir
 import cutlass.cute as cute
 import torch
 from cutlass._mlir import ir
+from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.cute.typing import AddressSpace, Numeric, Pointer, Type
 
@@ -55,6 +56,28 @@ def _primitives():
             "mbarrier_wait_acquire_cluster needs CuTe DSL 4.7 or newer"
         ) from e
     return prims
+
+
+@dsl_user_op
+def _tcgen05_fence(
+    *, before: bool, memory_clobber: bool = False, loc=None, ip=None
+) -> None:
+    """Order tcgen05 work around a thread synchronization.
+
+    Use a memory clobber when the compiler must also preserve memory accesses
+    across the fence, as in the paged FP4 scale handoff.
+    """
+    llvm.inline_asm(
+        None,
+        [],
+        f"tcgen05.fence::{'before' if before else 'after'}_thread_sync;",
+        "~{memory}" if memory_clobber else "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 def _try_wait_parity_relaxed_cluster(mbar_ptr, phase):

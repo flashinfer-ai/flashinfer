@@ -1935,6 +1935,7 @@ class GdnDecodeUCacheKernel:
         # sync_threads ensures ALL warps finished reading half-0; then warp 0
         # issues the second TMA and the mbarrier parity flips to 1.
         # ============================================================
+        cute.arch.fence_view_async_shared()
         sync_threads()
         if warp_id == 0:
             with cute.arch.elect_one():

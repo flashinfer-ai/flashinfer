@@ -303,6 +303,8 @@ class FusedForward128(KeyedCompileMixin):
                     residual[i] = (
                         cutlass.Float32(sv[row, col, buf]) - ge[row] * residual[i]
                     )
+                # The in-place matrix store writes elements read by peer lanes.
+                cute.arch.sync_warp()
                 _store(residual, sv[None, None, buf], 32, 128)
                 _sync(barrier_id=6, number_of_threads=128)
                 cute.arch.mbarrier_wait(bars + 6, chunk % 2)
@@ -359,6 +361,8 @@ class FusedForward128(KeyedCompileMixin):
                         )
                     ag[i] = cutlass.Float32(sa[row, col, buf]) * gate * sb[col, buf]
                     p[i] *= scale * gate
+                # The in-place matrix store writes elements read by peer lanes.
+                cute.arch.sync_warp()
                 _store(ag, sa[None, None, buf], 32, 32)
                 cute.arch.mbarrier_wait(bars + 5, chunk % 2)
                 out = _acc(self.dtype, 32, 128)

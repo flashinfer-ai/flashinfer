@@ -29,6 +29,7 @@
 #include "cutlass/gemm/gemm.h"
 #include "flashinfer/arch_condition.h"
 #include "flashinfer/cutlass_utils.cuh"
+#include "flashinfer/gemm/blockscaled_mma_sm120.h"
 
 #ifndef _WIN32
 #pragma GCC diagnostic pop
@@ -67,6 +68,21 @@ size_t genericMxfp8GemmKernelLauncherSm120(void* D, void const* A, void const* B
   }
 
 #else
+
+// Keep the CUTLASS builder's pipeline, layouts and producer. Use the same
+// fenced consumer as the SM120 SVDQuant residual mainloop.
+template <class Base>
+struct Sm120Mxfp8Mainloop : Base {
+  template <class FrgTensorC, class BlockCoord>
+  CUTLASS_DEVICE void mma(typename Base::MainloopPipeline pipeline,
+                          typename Base::PipelineState smem_pipe_read, FrgTensorC& accum,
+                          int k_tile_count, int thread_idx,
+                          typename Base::TensorStorage& shared_tensors,
+                          typename Base::Params const&, BlockCoord const& blk_coord) {
+    detail::blockscaled_mma_sm120(*this, pipeline, smem_pipe_read, accum, k_tile_count, thread_idx,
+                                  shared_tensors, blk_coord);
+  }
+};
 
 // SM120 block-scaled MXFP8 GEMM kernel instantiation macro.
 // Key differences from SM100:
@@ -112,7 +128,7 @@ size_t genericMxfp8GemmKernelLauncherSm120(void* D, void const* A, void const* B
         cutlass::epilogue::fusion::LinearCombination<OutElementType, float, void,                 \
                                                      float>>::CollectiveOp;                       \
                                                                                                   \
-    using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<             \
+    using BaseMainloop = typename cutlass::gemm::collective::CollectiveBuilder<                   \
         Arch, OperatorClass, cutlass::mx_float8_t<ElementA>, LayoutA, AlignmentA,                 \
         cutlass::mx_float8_t<ElementB>, LayoutB, AlignmentB, ElementAccumulator, CTAShape,        \
         ClusterShape,                                                                             \
@@ -120,6 +136,7 @@ size_t genericMxfp8GemmKernelLauncherSm120(void* D, void const* A, void const* B
             sizeof(typename CollectiveEpilogue::SharedStorage))>,                                 \
         MainloopSchedule>::CollectiveOp;                                                          \
                                                                                                   \
+    using CollectiveMainloop = Sm120Mxfp8Mainloop<BaseMainloop>;                                  \
     /* Guard: only run on SM12x devices */                                                        \
     template <typename Base>                                                                      \
     struct Sm12xOnly : Base {                                                                     \

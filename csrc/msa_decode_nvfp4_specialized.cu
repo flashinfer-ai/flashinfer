@@ -931,6 +931,8 @@ __global__ __launch_bounds__(kThreads, 2) void kernel_msa_decode_nvfp4_kv_paged(
     *reinterpret_cast<uint32_t*>(sQ + swz(qrow, qcol)) = packed;
   }
   // All warps publish Q/K, but only warp 0 consumes those tiles for QK.
+  // Publish K and Q before the MMA warp observes the barrier.
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   // Producers arrive and advance into V staging while warp 0 waits.
   if (warp == 0)
     asm volatile("bar.sync 1, 512;" ::: "memory");
@@ -1061,6 +1063,7 @@ __global__ __launch_bounds__(kThreads, 2) void kernel_msa_decode_nvfp4_kv_paged(
       }
       if (lane == 0) sAlpha[shead] = alpha_h;
     }
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     // Only warps 0..3 consume P/O. Other warps publish their probability rows
     // and immediately advance toward the next K stage. Every consumer warp
     // derives the same CTA-wide origin decision with one shared load per lane.
@@ -1109,6 +1112,7 @@ __global__ __launch_bounds__(kThreads, 2) void kernel_msa_decode_nvfp4_kv_paged(
     if (it + 1 < nbatch) {
       const int n0 = first + 2;
       store_batch(sK, tid, rawK, (n0 + 1) < npages ? 2 : 1);
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
       if (it + 2 < nbatch) {
         const int m0 = first + 4;
         const uint64_t p0 = sPageOff[m0];
