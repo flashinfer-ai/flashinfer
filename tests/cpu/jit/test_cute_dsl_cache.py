@@ -1590,3 +1590,74 @@ def test_get_max_active_clusters_caches_per_device(monkeypatch):
     finally:
         cute_dsl_utils._get_hardware_info_for_device.cache_clear()
         cute_dsl_utils._get_max_active_clusters_for_device.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_sdsa_index_qk_write_source_fingerprint_covers_fp4_common(monkeypatch):
+    """The NVFP4 write kernel traces fp4_common's FP4/FP8 conversions."""
+    from flashinfer.cute_dsl import fp4_common
+    from flashinfer.cute_dsl import launch as cute_dsl_launch
+    from flashinfer.cute_dsl.availability import is_cute_dsl_experimental_available
+    from flashinfer.sdsa import indexer
+
+    if not is_cute_dsl_experimental_available():
+        pytest.skip("the SDSA indexer kernels need CuTe DSL 4.7 or newer")
+    from flashinfer.sdsa import indexer_sm100 as k
+
+    launches = []
+
+    def fake_launch(kernel, grid, threads, args, constants, *, module, key_files=()):
+        launches.append((kernel.__name__, module, key_files))
+
+    monkeypatch.setattr(cute_dsl_launch, "launch", fake_launch)
+    monkeypatch.setattr(indexer, "get_compute_capability", lambda device: (10, 0))
+    rows = 2
+    indexer.quantize_write_index_qk_nvfp4(
+        torch.zeros(rows, k.DIM, dtype=torch.bfloat16),
+        torch.zeros(rows, dtype=torch.int64),
+        torch.zeros(rows, k.DIM, dtype=torch.bfloat16),
+        torch.zeros(rows, dtype=torch.int64),
+        key_cache=torch.zeros(1, k.PAGE, k.PACKED_DIM, dtype=torch.uint8),
+        key_scales=torch.zeros(1, k.PAGE, k.SCALES_PER_KEY, dtype=torch.float8_e4m3fn),
+        packed_query=torch.zeros(rows, k.PACKED_DIM, dtype=torch.uint8),
+        query_scales=torch.zeros(rows, k.SCALES_PER_KEY, dtype=torch.float8_e4m3fn),
+    )
+    [(kernel, _, key_files)] = launches
+    assert kernel == "index_qk_write_kernel"
+    assert fp4_common.__file__ in key_files
+
+
+@pytest.mark.cpu_only
+def test_sdsa_launches_sharing_a_module_share_its_key_files():
+    """A module's meta.json holds one source hash: sites keying it differently wipe each other's kernels."""
+    from flashinfer import sdsa
+    from flashinfer.cute_dsl import launch as cute_dsl_launch
+
+    keys: dict = {}
+    for path in Path(sdsa.__file__).parent.glob("*.py"):
+        for call in ast.walk(ast.parse(path.read_text())):
+            if not (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Name)
+                and call.func.id in ("launch", "compiled")
+            ):
+                continue
+            bound = inspect.signature(getattr(cute_dsl_launch, call.func.id)).bind(
+                *call.args, **{kw.arg: kw.value for kw in call.keywords}
+            )
+            module = ast.literal_eval(bound.arguments["module"])
+            key = bound.arguments.get("key_files")
+            keys.setdefault(module, set()).add(ast.dump(key) if key else "()")
+    assert "sdsa_indexer" in keys
+    assert all(len(key_files) == 1 for key_files in keys.values()), keys
+
+
+@pytest.mark.cpu_only
+def test_b12x_moe_source_fingerprint_covers_l2_policy_helper():
+    """The gated dynamic kernel traces create_l2_evict_first_policy from moe_w4a16_fp4_helpers."""
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x import moe_w4a16_fp4_helpers
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_dispatch import (
+        _kernel_source_files,
+    )
+
+    assert moe_w4a16_fp4_helpers.__file__ in _kernel_source_files()
