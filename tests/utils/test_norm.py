@@ -943,6 +943,83 @@ def test_gemma_fused_add_rmsnorm(
     torch.testing.assert_close(residual_fused, residual_native, rtol=1e-3, atol=1e-3)
 
 
+# The CUDA RMSNorm kernels keep a row in registers between their two passes when one round of the
+# block covers it (16-bit dtypes: d <= 8192 with 16-byte vectors), and otherwise read it again
+# (RMSNorm*) or cache it in shared memory (FusedAddRMSNorm*). 4100 and 8200 take two rounds.
+@pytest.mark.parametrize(
+    "op",
+    [
+        "rmsnorm",
+        "gemma_rmsnorm",
+        "rmsnorm_quant",
+        "fused_add_rmsnorm",
+        "gemma_fused_add_rmsnorm",
+        "fused_add_rmsnorm_quant",
+    ],
+)
+@pytest.mark.parametrize("hidden_size", [111, 2880, 4096, 4100, 8192, 8200])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_norm_cuda_row_forms(op, hidden_size, dtype, monkeypatch):
+    """Either row form matches the reference, and a row gives the same bits on its own as in a
+    batch."""
+    monkeypatch.setattr(flashinfer.norm, "_USE_CUDA_NORM", True)
+    torch.manual_seed(0)
+    batch_size, eps = 37, 1e-6
+    scale = torch.tensor(0.5, device="cuda")
+    x = torch.randn(batch_size, hidden_size, dtype=dtype, device="cuda")
+    residual = torch.randn_like(x)
+    weight = torch.randn(hidden_size, dtype=dtype, device="cuda")
+
+    def run(rows):
+        x_rows, residual_rows = x[rows].clone(), residual[rows].clone()
+        if op == "rmsnorm":
+            return (flashinfer.norm.rmsnorm(x_rows, weight, eps),)
+        if op == "gemma_rmsnorm":
+            return (flashinfer.norm.gemma_rmsnorm(x_rows, weight, eps),)
+        if op == "rmsnorm_quant":
+            out = torch.empty_like(x_rows, dtype=torch.float8_e4m3fn)
+            flashinfer.norm.rmsnorm_quant(out, x_rows, weight, scale, eps)
+            return (out,)
+        if op == "fused_add_rmsnorm":
+            flashinfer.norm.fused_add_rmsnorm(x_rows, residual_rows, weight, eps)
+            return (x_rows, residual_rows)
+        if op == "gemma_fused_add_rmsnorm":
+            flashinfer.norm.gemma_fused_add_rmsnorm(x_rows, residual_rows, weight, eps)
+            return (x_rows, residual_rows)
+        out = torch.empty_like(x_rows, dtype=torch.float8_e4m3fn)
+        flashinfer.norm.fused_add_rmsnorm_quant(
+            out, x_rows, residual_rows, weight, scale, eps
+        )
+        return (out, residual_rows)
+
+    batch = run(slice(None))
+    for row in (0, batch_size - 1):
+        for in_batch, alone in zip(batch, run(slice(row, row + 1)), strict=True):
+            assert torch.equal(
+                in_batch[row : row + 1].view(torch.uint8), alone.view(torch.uint8)
+            )
+
+    if op == "rmsnorm":
+        expected = (llama_rms_norm(x, weight, eps),)
+    elif op == "gemma_rmsnorm":
+        expected = (gemma_rms_norm(x, weight, eps),)
+    elif op == "rmsnorm_quant":
+        expected = (llama_rms_norm_quant(x, weight, 0.5, torch.float8_e4m3fn, eps),)
+    elif op == "fused_add_rmsnorm":
+        expected = fused_add_rms_norm(x, residual, weight, eps)
+    elif op == "gemma_fused_add_rmsnorm":
+        expected = gemma_fused_add_rms_norm(x, residual, weight, eps)
+    else:
+        expected = fused_add_rms_norm_quant(
+            x, residual, weight, 0.5, torch.float8_e4m3fn, eps
+        )
+    for got, want in zip(batch, expected, strict=True):
+        if got.dtype == torch.float8_e4m3fn:
+            torch.testing.assert_close(got.float(), want.float(), rtol=1, atol=1)
+        else:
+            torch.testing.assert_close(got, want, rtol=1e-2, atol=1e-2)
+
+
 @pytest.mark.parametrize("batch_size", [1, 2, 3, 128])
 @pytest.mark.parametrize("hidden_size", [128, 129, 1024, 16384])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
