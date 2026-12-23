@@ -922,15 +922,31 @@ def get_fp4_quantization_module(backend: str = "100"):
         Returns:
             torch.Tensor: Dequantized float tensor of shape [M, K] with dtype float32.
         """
+        global_scale_cpu = None
+        if ufp8_type == 1:
+            if global_scale_tensor is None:
+                global_scale_cpu = torch.ones(1, dtype=torch.float32)
+            else:
+                if global_scale_tensor.numel() != 1:
+                    raise RuntimeError(
+                        "global_scale_tensor must contain exactly 1 element, "
+                        f"got {global_scale_tensor.numel()}"
+                    )
+                global_scale_cpu = (
+                    global_scale_tensor.detach()
+                    .to(device="cpu", dtype=torch.float32)
+                    .reshape(1)
+                    .contiguous()
+                )
         out = torch.zeros(
             (e2m1_tensor.shape[0], e2m1_tensor.shape[1] * 2),
             dtype=torch.float32,
             device="cpu",
         )
         module.e2m1_and_ufp8sf_scale_to_float_sm100(
-            e2m1_tensor.cpu(),
-            ufp8_scale_tensor.cpu().reshape(-1),
-            global_scale_tensor.cpu(),
+            e2m1_tensor.cpu().contiguous(),
+            ufp8_scale_tensor.cpu().reshape(-1).contiguous(),
+            global_scale_cpu,
             out,
             sf_vec_size,
             ufp8_type,
@@ -1610,9 +1626,6 @@ def e2m1_and_ufp8sf_scale_to_float(
             ufp8_type,
             is_sf_swizzled_layout,
         )
-    if major == 8 and global_scale_tensor is None:
-        # As in the host fallback above: no global scale is 1.0.
-        global_scale_tensor = torch.ones(1, dtype=torch.float32)
     device_arch = f"{major * 10 + minor}"
     return get_fp4_quantization_module(
         device_arch
