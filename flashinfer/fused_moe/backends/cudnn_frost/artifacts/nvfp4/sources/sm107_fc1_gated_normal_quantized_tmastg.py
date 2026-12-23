@@ -2297,6 +2297,10 @@ def frost_template_kernel(
             nvvm.tcgen05_fence(nvvm.Tcgen05Fence.BEFORE_THREAD_SYNC)
             if elect_one:
                 nvvm.mbarrier_arrive(tmem_dealloc_mbar_ptr)
+        # Up to EPI_SMEM_STAGES - 1 store groups can still be reading smem_d here:
+        # wait for them before this warp returns and the CTA can exit.
+        if warp_idx == 0:
+            nvvm.cp_async_bulk_wait_group(0, read=True)
 
     if warp_idx == unused_warp_id:
         nvvm.setmaxregister(prod_reg_count, nvvm.SetMaxRegisterAction.DECREASE)
