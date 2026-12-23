@@ -962,8 +962,9 @@ def _chain_speculative_sampling_reference(
     **_unused,
 ):
     """Deterministic chain speculative sampling: accept draft[i] iff
-    target_prob[draft[i]] >= draft_prob[draft[i]]; emit argmax of the
-    first rejecting target distribution (or last step)."""
+    target_prob[draft[i]] >= draft_prob[draft[i]]. On rejection, take
+    the mode of the positive target-minus-draft residual. A fully
+    accepted chain uses the target distribution for its bonus token."""
     B, S = draft_token_ids.shape
     dp = draft_probs.to(torch.float32)
     tp = target_probs.to(torch.float32)
@@ -979,7 +980,8 @@ def _chain_speculative_sampling_reference(
             if tp[b, s, tok] >= dp[b, s, tok]:
                 out[b, s] = tok
             else:
-                out[b, s] = int(tp[b, s].argmax().item())
+                residual = (tp[b, s] - dp[b, s]).clamp_min(0)
+                out[b, s] = int(residual.argmax().item())
                 break
         else:
             out[b, S] = int(tp[b, S].argmax().item())

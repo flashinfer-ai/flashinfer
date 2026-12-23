@@ -2895,7 +2895,7 @@ for _sc_seed in (1234, torch.tensor([1234], dtype=torch.int64, device=device)):
 with contextlib.suppress(Exception):
     _csd_B, _csd_S, _csd_V = 4, 3, 32000
     _draft_p = torch.softmax(
-        torch.randn(_csd_B, _csd_S + 1, _csd_V, dtype=torch.float32, device=device),
+        torch.randn(_csd_B, _csd_S, _csd_V, dtype=torch.float32, device=device),
         dim=-1,
     )
     _target_p = torch.softmax(
