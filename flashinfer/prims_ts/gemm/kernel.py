@@ -1720,6 +1720,7 @@ class GmemDResource(MemoryResource):
     qk_norm_weight_smem: Any = field(init=False, default=None)
     norm_sum: Any = field(init=False, default=None)
     norm_factor: Any = field(init=False, default=None)
+    bias_rcp_scale: Any = field(init=False, default=None)
     vsize: cutlass.Constexpr[int] = field(init=False, default=None)
     _weight_scale_alloc: cutlass.Constexpr = field(init=False, default=None)
     _output_alloc: cutlass.Constexpr = field(init=False, default=None)
@@ -1980,12 +1981,21 @@ class GmemDResource(MemoryResource):
                 scaled.extend(scaled_pair)
             vec_f32 = cutlass.Vector.from_elements(tuple(scaled), cutlass.Float32)
         elif cutlass.const_expr(self.bias is not None):
+            # The bias is in output units; the accumulator is not dequantized
+            # until ``scale`` (or ``scale_gate``) is applied.
             bias_vec = (
                 (bias_ptr + cutlass.Int64(chunk_col))
                 .load(count=count, alignment=16)
                 .to(cutlass.Float32)
             )
-            vec_f32 = vec_f32 + bias_vec
+            if cutlass.const_expr(self._applies_scale()):
+                vec_f32 = vec_f32 * self.scale + bias_vec
+            elif cutlass.const_expr(self.scale_gate is not None):
+                vec_f32 = vec_f32 + bias_vec * cutlass.vector.full_like(
+                    bias_vec, self.bias_rcp_scale
+                )
+            else:
+                vec_f32 = vec_f32 + bias_vec
         if cutlass.const_expr(self.qkv_scale is not None):
             # Packed QKV is laid out as contiguous, equal-sized [Q | K | V]
             # channel ranges. Each entry is the complete factor for that
@@ -1996,13 +2006,7 @@ class GmemDResource(MemoryResource):
                 self.qkv_scale.iterator.raw_ptr() + cutlass.Int64(qkv_idx)
             ).load()
             vec_f32 = vec_f32 * qkv_scale_value
-        if cutlass.const_expr(
-            needs_epilogue_scale
-            and not use_per_token_channel_scale
-            and not _is_fp4(output_dtype)
-            and self.scale_gate is None
-            and self.qkv_scale is None
-        ):
+        if cutlass.const_expr(self._applies_scale() and self.bias is None):
             vec_f32 = vec_f32 * self.scale
         return vec_f32
 
@@ -2017,9 +2021,16 @@ class GmemDResource(MemoryResource):
                 * (self.weight_scale_smem.data_ptr() + cutlass.Int64(local_col)).load()
             )
         if cutlass.const_expr(self.bias is not None):
-            value = value + (bias_ptr + cutlass.Int64(col_idx)).load().to(
-                cutlass.Float32
-            )
+            # Mirrors the vector path: add the bias after dequantization.
+            bias_value = (bias_ptr + cutlass.Int64(col_idx)).load().to(cutlass.Float32)
+            if cutlass.const_expr(self._applies_scale()):
+                value = value * self.scale + bias_value
+            elif cutlass.const_expr(
+                self.scale_gate is not None and not use_per_token_channel_scale
+            ):
+                value = value + bias_value * self.bias_rcp_scale
+            else:
+                value = value + bias_value
         if cutlass.const_expr(self.qkv_scale is not None):
             # Scalar tail path mirrors the vector path above.
             qkv_hidden = self.mC_mn.shape[1] // 3
@@ -2028,15 +2039,19 @@ class GmemDResource(MemoryResource):
                 value
                 * (self.qkv_scale.iterator.raw_ptr() + cutlass.Int64(qkv_idx)).load()
             )
-        if cutlass.const_expr(
+        if cutlass.const_expr(self._applies_scale() and self.bias is None):
+            value = value * self.scale
+        return value
+
+    def _applies_scale(self) -> bool:
+        """Whether the linear epilogue multiplies by the per-tensor ``scale``."""
+        return (
             needs_epilogue_scale
             and not use_per_token_channel_scale
             and not _is_fp4(output_dtype)
             and self.scale_gate is None
             and self.qkv_scale is None
-        ):
-            value = value * self.scale
-        return value
+        )
 
     @cute.jit
     def _gated_pair_silu(self, vec_f32, count: cutlass.Constexpr[int]):
@@ -2349,6 +2364,12 @@ class GmemDResource(MemoryResource):
             scale_c_value = (
                 self.scale_c.iterator.raw_ptr() + cutlass.Int64(batch_idx)
             ).load()
+            if cutlass.const_expr(
+                self.bias is not None and not use_per_token_channel_scale
+            ):
+                # ``scale_gate`` dequantizes later (gated SiLU or ``scale_c``),
+                # so the bias enters in accumulator units.
+                self.bias_rcp_scale = cutlass.Float32(1.0) / scale_gate_value
         if cutlass.const_expr(use_gated_activation):
             gemm_n = num_cols * 2
             out_vsize = self.vsize // 2
