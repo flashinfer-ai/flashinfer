@@ -1330,6 +1330,279 @@ def test_xqa_batch_decode_mask_mode_deterministic(
     )
 
 
+@pytest.mark.skipif(
+    get_compute_capability(torch.device(device="cuda"))[0] not in [9, 10, 12],
+    reason="XQA is only supported on SM90, SM100, SM120/SM121 GPUs",
+)
+@pytest.mark.parametrize(
+    "bad_mask_kind",
+    ["shared", "expanded", "int32", "misaligned", "wrong_q_len_dim", "cpu_device"],
+)
+def test_xqa_batch_decode_rejects_invalid_spec_dec_mask(bad_mask_kind):
+    torch.manual_seed(0)
+    batch_size, q_len, page_size = 4, 4, 16
+    num_kv_heads, head_grp_size, head_dim = 2, 4, 128
+    num_qo_heads = num_kv_heads * head_grp_size
+    q_lens, _, seq_lens = generate_seq_lens_decode(batch_size, q_len, max_in_kv_len=32)
+    q, q_scale, _ = create_query_tensor(q_lens, num_qo_heads, head_dim, "bf16")
+    kv_cache, k_scale, v_scale, _, _, _ = create_kv_cache(
+        batch_size, seq_lens, page_size, num_kv_heads, head_dim, "bf16", "bf16", "NHD"
+    )
+    page_table, _, _ = create_page_table(batch_size, seq_lens, page_size)
+    workspace_buffer, _ = create_workspace_buffers(GPU_DEVICE)
+    out = torch.empty_like(q)
+    row_len = ((q_len + 31) // 32) * 2
+    sm_scale = float(1.0 / (head_dim**0.5))
+
+    if bad_mask_kind == "shared":
+        mask = generate_spec_dec_mask(1, q_len, GPU_DEVICE, "causal").squeeze(0)
+    elif bad_mask_kind == "expanded":
+        mask = generate_spec_dec_mask(1, q_len, GPU_DEVICE, "causal").expand(
+            batch_size, -1, -1
+        )
+    elif bad_mask_kind == "int32":
+        mask = torch.zeros(
+            (batch_size, q_len, row_len), dtype=torch.int32, device=GPU_DEVICE
+        )
+    elif bad_mask_kind == "misaligned":
+        backing = torch.zeros(
+            (batch_size * q_len * row_len + 1,), dtype=torch.uint16, device=GPU_DEVICE
+        )
+        mask = backing[1:].view(batch_size, q_len, row_len)
+    elif bad_mask_kind == "wrong_q_len_dim":
+        mask = torch.zeros(
+            (batch_size, q_len + 2, row_len), dtype=torch.uint16, device=GPU_DEVICE
+        )
+    elif bad_mask_kind == "cpu_device":
+        mask = generate_spec_dec_mask(batch_size, q_len, torch.device("cpu"), "causal")
+    else:
+        raise AssertionError(f"Unexpected bad_mask_kind: {bad_mask_kind}")
+
+    with pytest.raises(ValueError, match="mask"):
+        flashinfer.decode.xqa_batch_decode_with_kv_cache(
+            q,
+            kv_cache,
+            workspace_buffer,
+            page_table,
+            seq_lens.to(GPU_DEVICE),
+            int(seq_lens.max()),
+            q_scale * k_scale * sm_scale,
+            v_scale,
+            -1,
+            out=out,
+            kv_layout="NHD",
+            q_len_per_req=q_len,
+            o_scale=1.0,
+            mask=mask,
+        )
+
+
+@pytest.mark.skipif(
+    get_compute_capability(torch.device(device="cuda"))[0] not in [9, 10, 12],
+    reason="XQA is only supported on SM90, SM100, SM120/SM121 GPUs",
+)
+@pytest.mark.parametrize(
+    "bad_mask_kind",
+    ["undersized", "unpacked_3d", "expanded", "misaligned"],
+)
+def test_xqa_batch_decode_rejects_invalid_ragged_spec_dec_mask(bad_mask_kind):
+    torch.manual_seed(0)
+    q_lens = torch.tensor([1, 3, 2, 4], dtype=torch.int32)
+    in_kv_lens = torch.tensor([16, 20, 12, 24], dtype=torch.int32)
+    seq_lens = q_lens + in_kv_lens
+    batch_size = len(q_lens)
+    max_q_len = int(q_lens.max().item())
+    total_q_tokens = int(q_lens.sum().item())
+    page_size, num_kv_heads, head_grp_size, head_dim = 16, 2, 4, 128
+    num_qo_heads = num_kv_heads * head_grp_size
+    row_len = ((max_q_len + 31) // 32) * 2
+    sm_scale = float(1.0 / (head_dim**0.5))
+
+    q, q_scale, _ = create_query_tensor(q_lens, num_qo_heads, head_dim, "bf16")
+    q_cu_seq_lens = generate_cumsum_lens(q_lens)
+    kv_cache, k_scale, v_scale, _, _, _ = create_kv_cache(
+        batch_size, seq_lens, page_size, num_kv_heads, head_dim, "bf16", "bf16", "NHD"
+    )
+    page_table, _, _ = create_page_table(batch_size, seq_lens, page_size)
+    workspace_buffer, _ = create_workspace_buffers(GPU_DEVICE)
+    out = torch.empty_like(q)
+
+    if bad_mask_kind == "undersized":
+        mask = torch.zeros(
+            (total_q_tokens - 1, row_len), dtype=torch.uint16, device=GPU_DEVICE
+        )
+    elif bad_mask_kind == "unpacked_3d":
+        mask = generate_spec_dec_mask(batch_size, max_q_len, GPU_DEVICE, "causal")
+    elif bad_mask_kind == "expanded":
+        mask = torch.zeros((1, row_len), dtype=torch.uint16, device=GPU_DEVICE).expand(
+            total_q_tokens, -1
+        )
+    elif bad_mask_kind == "misaligned":
+        backing = torch.zeros(
+            (total_q_tokens * row_len + 1,), dtype=torch.uint16, device=GPU_DEVICE
+        )
+        mask = backing[1:].view(total_q_tokens, row_len)
+    else:
+        raise AssertionError(f"Unexpected bad_mask_kind: {bad_mask_kind}")
+
+    with pytest.raises(ValueError, match="mask"):
+        flashinfer.decode.xqa_batch_decode_with_kv_cache(
+            q,
+            kv_cache,
+            workspace_buffer,
+            page_table,
+            seq_lens.to(GPU_DEVICE),
+            int(seq_lens.max()),
+            q_scale * k_scale * sm_scale,
+            v_scale,
+            -1,
+            out=out,
+            kv_layout="NHD",
+            q_len_per_req=max_q_len,
+            o_scale=1.0,
+            mask=mask,
+            q_cu_seq_lens=q_cu_seq_lens,
+        )
+
+
+@pytest.mark.skipif(
+    get_compute_capability(torch.device(device="cuda"))[0] not in [9, 10, 12],
+    reason="XQA is only supported on SM90, SM100, SM120/SM121 GPUs",
+)
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8"])
+@pytest.mark.parametrize("head_grp_size", [4, 16])
+def test_xqa_batch_decode_accepts_mask_larger_than_the_batch(kv_dtype, head_grp_size):
+    torch.manual_seed(0)
+    batch_size, q_len, page_size = 4, 4, 16
+    num_kv_heads, head_dim = 2, 128
+    num_qo_heads = num_kv_heads * head_grp_size
+    q_lens, _, seq_lens = generate_seq_lens_decode(batch_size, q_len, max_in_kv_len=32)
+    q, q_scale, _ = create_query_tensor(q_lens, num_qo_heads, head_dim, "bf16")
+    kv_cache, k_scale, v_scale, _, _, _ = create_kv_cache(
+        batch_size, seq_lens, page_size, num_kv_heads, head_dim, kv_dtype, "bf16", "NHD"
+    )
+    page_table, _, _ = create_page_table(batch_size, seq_lens, page_size)
+    workspace_buffer, _ = create_workspace_buffers(GPU_DEVICE)
+    sm_scale = float(1.0 / (head_dim**0.5))
+
+    mask_exact = generate_spec_dec_mask(batch_size, q_len, GPU_DEVICE, "causal")
+    mask_larger = torch.full(
+        (batch_size + 2, q_len, mask_exact.shape[2]),
+        0xFFFF,
+        dtype=torch.uint16,
+        device=GPU_DEVICE,
+    )
+    mask_larger[:batch_size].copy_(mask_exact)
+
+    out_exact = torch.empty_like(q)
+    out_larger = torch.empty_like(q)
+    flashinfer.decode.xqa_batch_decode_with_kv_cache(
+        q,
+        kv_cache,
+        workspace_buffer,
+        page_table,
+        seq_lens.to(GPU_DEVICE),
+        int(seq_lens.max()),
+        q_scale * k_scale * sm_scale,
+        v_scale,
+        -1,
+        out=out_exact,
+        kv_layout="NHD",
+        q_len_per_req=q_len,
+        o_scale=1.0,
+        mask=mask_exact,
+    )
+    flashinfer.decode.xqa_batch_decode_with_kv_cache(
+        q,
+        kv_cache,
+        workspace_buffer,
+        page_table,
+        seq_lens.to(GPU_DEVICE),
+        int(seq_lens.max()),
+        q_scale * k_scale * sm_scale,
+        v_scale,
+        -1,
+        out=out_larger,
+        kv_layout="NHD",
+        q_len_per_req=q_len,
+        o_scale=1.0,
+        mask=mask_larger,
+    )
+    assert torch.equal(out_larger, out_exact)
+
+
+@pytest.mark.skipif(
+    get_compute_capability(torch.device(device="cuda"))[0] not in [9, 10, 12],
+    reason="XQA is only supported on SM90, SM100, SM120/SM121 GPUs",
+)
+def test_xqa_batch_decode_ragged_accepts_oversized_mask():
+    torch.manual_seed(0)
+    q_lens = torch.tensor([1, 3, 2, 4], dtype=torch.int32)
+    in_kv_lens = torch.tensor([16, 20, 12, 24], dtype=torch.int32)
+    seq_lens = q_lens + in_kv_lens
+    batch_size = len(q_lens)
+    max_q_len = int(q_lens.max().item())
+    total_q_tokens = int(q_lens.sum().item())
+    page_size, num_kv_heads, head_grp_size, head_dim = 16, 2, 4, 128
+    num_qo_heads = num_kv_heads * head_grp_size
+    sm_scale = float(1.0 / (head_dim**0.5))
+
+    q, q_scale, _ = create_query_tensor(q_lens, num_qo_heads, head_dim, "bf16")
+    q_cu_seq_lens = generate_cumsum_lens(q_lens)
+    kv_cache, k_scale, v_scale, _, _, _ = create_kv_cache(
+        batch_size, seq_lens, page_size, num_kv_heads, head_dim, "bf16", "bf16", "NHD"
+    )
+    page_table, _, _ = create_page_table(batch_size, seq_lens, page_size)
+    workspace_buffer, _ = create_workspace_buffers(GPU_DEVICE)
+
+    mask_exact = generate_ragged_spec_dec_mask(q_lens, max_q_len, GPU_DEVICE, "causal")
+    mask_larger = torch.full(
+        (total_q_tokens + 4, mask_exact.shape[1]),
+        0xFFFF,
+        dtype=torch.uint16,
+        device=GPU_DEVICE,
+    )
+    mask_larger[:total_q_tokens].copy_(mask_exact)
+
+    out_exact = torch.empty_like(q)
+    out_larger = torch.empty_like(q)
+    flashinfer.decode.xqa_batch_decode_with_kv_cache(
+        q,
+        kv_cache,
+        workspace_buffer,
+        page_table,
+        seq_lens.to(GPU_DEVICE),
+        int(seq_lens.max()),
+        q_scale * k_scale * sm_scale,
+        v_scale,
+        -1,
+        out=out_exact,
+        kv_layout="NHD",
+        q_len_per_req=max_q_len,
+        o_scale=1.0,
+        mask=mask_exact,
+        q_cu_seq_lens=q_cu_seq_lens,
+    )
+    flashinfer.decode.xqa_batch_decode_with_kv_cache(
+        q,
+        kv_cache,
+        workspace_buffer,
+        page_table,
+        seq_lens.to(GPU_DEVICE),
+        int(seq_lens.max()),
+        q_scale * k_scale * sm_scale,
+        v_scale,
+        -1,
+        out=out_larger,
+        kv_layout="NHD",
+        q_len_per_req=max_q_len,
+        o_scale=1.0,
+        mask=mask_larger,
+        q_cu_seq_lens=q_cu_seq_lens,
+    )
+    assert torch.equal(out_larger, out_exact)
+
+
 if __name__ == "__main__":
     # Run a simple test case
     test_xqa_batch_decode(

@@ -1572,7 +1572,8 @@ CUBIN_EXPORT __global__
         // NOTE: the input is actually Q buffer when integrated to TRT-LLM.
         IOHead const* __restrict__ const q,  // [nbReq][beamWidth][nbQHeads],
 #if SPEC_DEC
-        MaskType const* __restrict__ mask,  // [qSeqLen, divUp(qSeqLen, 32)].
+        MaskType const* __restrict__ mask,  // [nbReq][qSeqLen][divUp(qSeqLen, 32)] or
+                                            // [qCuSeqLens[nbReq]][divUp(qSeqLen, 32)]
 #endif
         float const* attentionSinks,  // [headGrpSize]
 #ifdef NDEBUG
@@ -2912,8 +2913,9 @@ CUBIN_EXPORT __global__ __launch_bounds__(256, nbCtaPerSM) void kernel_mha(
 #endif
     IOHead const* __restrict__ const q,  // [nbReq][beamWidth][nbQHeads],
 #if SPEC_DEC
-    MaskType const* __restrict__ mask,  // [qSeqLen, divUp(qSeqLen, 32))] uint2 (each bit represents
-                                        // mask for one col position).
+    MaskType const* __restrict__ mask,  // [nbReq][qSeqLen][divUp(qSeqLen, 32)] or
+                                        // [qCuSeqLens[nbReq]][divUp(qSeqLen, 32)] (each bit
+                                        // represents mask for one col position).
 #endif
     float const* attentionSinks,  // [headGrpSize]
     KVCacheList<usePagedKVCache> const cacheList,
