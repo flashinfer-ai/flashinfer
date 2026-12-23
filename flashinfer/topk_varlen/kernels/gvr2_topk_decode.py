@@ -1450,6 +1450,18 @@ def _pt_xf(pre_idx, req, v, ps: int):
     )
 
 
+@cute.jit
+def _pt_prefetch(pre_idx, req, t, cols, ps: cutlass.Constexpr):
+    """L2 hints for the page-table entries of the first ``cols`` columns of request
+    ``req``: one 128-byte line per thread ``t``."""
+    if (t << cutlass.Int32(ps + 5)) < cols:
+        _prefetch_l2(
+            pre_idx.iterator.toint()
+            + (cutlass.Int64(req) * cutlass.Int64(pre_idx.shape[1]) + cutlass.Int64(t) * cutlass.Int64(32))
+            * cutlass.Int64(4)
+        )
+
+
 class GvrMainKernel:
     """gvr_main<BLK, U, MINB, NBS, KPT, SPLIT> — streaming self-sampling GVR."""
 
@@ -2346,6 +2358,11 @@ class GvrMainKernel:
                                 ic = lim4
                             C._prefetch_l2(x_addr + cutlass.Int64(ic) * cutlass.Int64(16))
 
+            # The emit sites read a table row that is too wide to stage from global,
+            # at the very end: start its DRAM reads here, behind the row's own loads.
+            if cutlass.const_expr(self.paged and self.pt_smem == 0):
+                if part == cutlass.Int32(0):
+                    _pt_prefetch(pre_idx, self._pt_req(), tidx, n, self.page_shift)
             # cross-warp sample reduce
             av = cutlass.Uint32(0xFFFFFFFF)
             cv = cutlass.Uint32(0)
@@ -6096,6 +6113,14 @@ class GvrClusKernel:
                 k
             ) * cutlass.Int64(4)
             out_row = out[row, None]
+
+            # table row not staged: start its DRAM reads (see GvrMainKernel), the
+            # lines shared out over the cluster's threads. At the entry here: 1%
+            # faster than behind the sample at 34-74 rows
+            if cutlass.const_expr(self.paged and self.pt_smem == 0):
+                _pt_prefetch(
+                    pre_idx, self._pt_req(), tidx * cutlass.Int32(CS) + rank, n, self.page_shift
+                )
 
             # ---- interleaved chunk ownership ----
             n4 = n >> cutlass.Int32(2)
