@@ -34,16 +34,30 @@ namespace flashinfer {
 
 using namespace cute;
 
-template <int CTA_Q, int CTA_KV>
-CUTLASS_DEVICE int get_swa_begin_kv_tile_idx(int window_left, int q_tile_idx, const int qo_len,
-                                             const int kv_len) {
-  return std::max((q_tile_idx * CTA_Q + kv_len - qo_len - window_left) / CTA_KV - 1, 0);
+template <int CTA_Q, bool PACK_GQA>
+CUTLASS_DEVICE int get_q_pos_min(int q_tile_idx, int group_size) {
+  return PACK_GQA ? q_tile_idx * CTA_Q / group_size : q_tile_idx * CTA_Q;
 }
 
-template <int CTA_Q, int CTA_KV>
+template <int CTA_Q, bool PACK_GQA>
+CUTLASS_DEVICE int get_q_pos_max_p1(int q_tile_idx, int group_size) {
+  const int end = (q_tile_idx + 1) * CTA_Q;
+  // The last token can straddle two tiles when the group does not divide CTA_Q.
+  return PACK_GQA ? cute::ceil_div(end, group_size) : end;
+}
+
+template <int CTA_Q, int CTA_KV, bool PACK_GQA = false>
+CUTLASS_DEVICE int get_swa_begin_kv_tile_idx(int window_left, int q_tile_idx, const int qo_len,
+                                             const int kv_len, int group_size = 1) {
+  const int q_pos_min = get_q_pos_min<CTA_Q, PACK_GQA>(q_tile_idx, group_size);
+  return std::max((q_pos_min + kv_len - qo_len - window_left) / CTA_KV - 1, 0);
+}
+
+template <int CTA_Q, int CTA_KV, bool PACK_GQA = false>
 CUTLASS_DEVICE int get_swa_end_kv_tile_idx(int window_left, int q_tile_idx, const int qo_len,
-                                           const int kv_len) {
-  return std::max(((q_tile_idx + 1) * CTA_Q + kv_len - qo_len - window_left) / CTA_KV, -1);
+                                           const int kv_len, int group_size = 1) {
+  const int q_pos_max_p1 = get_q_pos_max_p1<CTA_Q, PACK_GQA>(q_tile_idx, group_size);
+  return std::max((q_pos_max_p1 + kv_len - qo_len - window_left) / CTA_KV, -1);
 }
 
 template <typename TensorT>

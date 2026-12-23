@@ -1825,6 +1825,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         # once, per-step run() rebinds only the tensors that change) and the planned
         # per-batch KV-length view it binds.
         self._cudnn_prepared: Optional[CudnnDecodeGraph] = None
+        self._cuda_graph_fa3_disable_split_kv: Optional[bool] = None
         self._cudnn_kv_lens_view: Optional[torch.Tensor] = None
         self._cudnn_q_lens_view: Optional[torch.Tensor] = None
         self._cudnn_q_lens_shape: Optional[tuple[int, int]] = None
@@ -2063,6 +2064,7 @@ class BatchDecodeWithPagedKVCacheWrapper:
         if self._batch_invariant is not None:
             self._batch_invariant.reset_workspace(float_workspace_buffer)
         self._cudnn_prepared = None
+        self._cuda_graph_fa3_disable_split_kv = None
         self._float_workspace_buffer = float_workspace_buffer
         self._int_workspace_buffer = int_workspace_buffer
         self._pin_memory_int_workspace_buffer = torch.empty(
@@ -2403,6 +2405,9 @@ class BatchDecodeWithPagedKVCacheWrapper:
             is_causal = q_len_per_req > 1
             if q_len_per_req > 1:
                 qo_indptr_host = qo_indptr_host * q_len_per_req
+            if backend == "fa3":
+                qo_indptr_host = qo_indptr_host.to(indptr_host.dtype)
+                kv_lens_arr_host = kv_lens_arr_host.to(indptr_host.dtype)
             args = [
                 self._float_workspace_buffer,
                 qo_indptr_host,
@@ -2425,6 +2430,8 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 args.append(0)  # num_colocated_ctas
                 args.append(q_len_per_req)  # uniform_q_len
                 args.append(True)  # fixed_uniform_q_len
+            elif backend == "fa3":
+                args.append(bool(disable_split_kv or fixed_split_size > 0))
         else:
             if self._jit_module is not None:
                 module = self._jit_module
@@ -2814,6 +2821,16 @@ class BatchDecodeWithPagedKVCacheWrapper:
             )
             return
         check_has_sinks_undeclared(has_sinks)
+        fa3_disable_split_kv = bool(
+            disable_split_kv or (fixed_split_size is not None and fixed_split_size > 0)
+        )
+        if self.is_cuda_graph_enabled:
+            prev_disable = getattr(self, "_cuda_graph_fa3_disable_split_kv", None)
+            if prev_disable is not None and prev_disable != fa3_disable_split_kv:
+                raise ValueError(
+                    "CUDA graph backend: cannot change disable_split_kv "
+                    "across FA3 replans"
+                )
 
         # Normalized: the planner and kernels read these as raw pointers (#5260).
         indptr = indptr.contiguous()
@@ -3411,13 +3428,23 @@ class BatchDecodeWithPagedKVCacheWrapper:
                     use_token_head_sf,
                 )
 
+            qo_indptr_plan = (
+                qo_indptr_host.to(indptr_host.dtype)
+                if self._backend == "fa3"
+                else qo_indptr_host
+            )
+            kv_lens_plan = (
+                kv_lens_arr_host.to(indptr_host.dtype)
+                if self._backend == "fa3"
+                else kv_lens_arr_host
+            )
             args = [
                 self._float_workspace_buffer,
                 self._int_workspace_buffer,
                 self._pin_memory_int_workspace_buffer,
-                qo_indptr_host,
+                qo_indptr_plan,
                 indptr_host,
-                kv_lens_arr_host,
+                kv_lens_plan,
                 batch_size * q_len_per_req,  # total_num_rows
                 batch_size,
                 num_qo_heads,
@@ -3435,9 +3462,13 @@ class BatchDecodeWithPagedKVCacheWrapper:
                 args.append(0)  # num_colocated_ctas
                 args.append(q_len_per_req)  # uniform_q_len
                 args.append(True)  # fixed_uniform_q_len
+            elif self._backend == "fa3":
+                args.append(fa3_disable_split_kv)
             self._plan_info = self._cached_module.plan(
                 *args,
             )
+            if self._backend == "fa3" and self.is_cuda_graph_enabled:
+                self._cuda_graph_fa3_disable_split_kv = fa3_disable_split_kv
         else:
             if self._jit_module is not None:
                 self._cached_module = self._jit_module
@@ -6532,7 +6563,15 @@ def fast_decode_plan(
             "The fa2 tensor-core decode takes an e4m3 query only for single-token "
             "requests with 1, 2, 4 or 8 query heads per KV head."
         )
+    fa3_disable_split_kv = bool(
+        disable_split_kv or (fixed_split_size is not None and fixed_split_size > 0)
+    )
     if self.is_cuda_graph_enabled:
+        prev_disable = getattr(self, "_cuda_graph_fa3_disable_split_kv", None)
+        if prev_disable is not None and prev_disable != fa3_disable_split_kv:
+            raise ValueError(
+                "CUDA graph backend: cannot change disable_split_kv across FA3 replans"
+            )
         frozen_q_len = getattr(self, "_q_len_per_req", None)
         if frozen_q_len is not None and frozen_q_len != q_len_per_req:
             raise ValueError(
@@ -6645,14 +6684,24 @@ def fast_decode_plan(
             kv_lens_arr_host = get_seq_lens(indptr_host, last_page_len_host, page_size)
 
             try:
-                # Make sure we pass exactly 19 arguments for fa2 backend and 16 arguments for fa3 backend
+                qo_indptr_plan = (
+                    qo_indptr_host.to(indptr_host.dtype)
+                    if self._backend == "fa3"
+                    else qo_indptr_host
+                )
+                kv_lens_plan = (
+                    kv_lens_arr_host.to(indptr_host.dtype)
+                    if self._backend == "fa3"
+                    else kv_lens_arr_host
+                )
+                # Make sure we pass exactly 21 arguments for fa2 backend and 17 arguments for fa3 backend
                 args = [
                     self._float_workspace_buffer,
                     self._int_workspace_buffer,
                     self._pin_memory_int_workspace_buffer,
-                    qo_indptr_host,
+                    qo_indptr_plan,
                     indptr_host,
-                    kv_lens_arr_host,
+                    kv_lens_plan,
                     batch_size * q_len_per_req,  # total_num_rows
                     batch_size,
                     num_qo_heads,
@@ -6670,9 +6719,13 @@ def fast_decode_plan(
                     args.append(0)  # num_colocated_ctas
                     args.append(q_len_per_req)  # uniform_q_len
                     args.append(True)  # fixed_uniform_q_len
+                elif self._backend == "fa3":
+                    args.append(fa3_disable_split_kv)
                 self._plan_info = self._cached_module.plan(
                     *args,
                 )
+                if self._backend == "fa3" and self.is_cuda_graph_enabled:
+                    self._cuda_graph_fa3_disable_split_kv = fa3_disable_split_kv
             except Exception as e:
                 raise RuntimeError(f"Error in standard plan: {e}") from e
         else:
