@@ -117,7 +117,8 @@ def test_generate_ninja_forwards_libpath_to_host_linker_on_windows(
     assert "-Xlinker" not in global_ldflags
     nvcc_link_edge = ninja.split(": nvcc_link ", 1)[1].split("\ndefault ", 1)[0]
     override = nvcc_link_edge.split("\n  ldflags = ", 1)[1]
-    assert '-Xlinker "/LIBPATH:$cuda_home\\lib\\arm64"' in override
+    # The escaped quotes reach link.exe, so a directory with spaces stays whole.
+    assert '-Xlinker "\\"/LIBPATH:$cuda_home\\lib\\arm64\\""' in override
     assert override.count("-Xlinker ") == 4
     assert "-Xlinker c10.lib" not in override
     assert " c10.lib " in override
