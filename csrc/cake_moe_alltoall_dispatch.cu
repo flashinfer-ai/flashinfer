@@ -10,6 +10,7 @@
 #include <mutex>
 
 #include "cake_moe_alltoall_dispatch.cuh"
+#include "flashinfer/comm/cake_moe_alltoall.cuh"
 #include "flashinfer/exception.h"
 #include "flashinfer/trtllm/common/config.h"
 #include "tensorrt_llm/common/dataType.h"
@@ -471,6 +472,19 @@ void moe_a2a_prepare_combine_launch(MoeA2ACombineParams const& params) {
       params.workspace_stride_bytes, byteOffset(params.flag_val, rank_workspace),
       byteOffset(params.recv_buffers[params.ep_rank], params.workspace), payload_bytes, true,
       params.ep_rank, params.enable_pdl);
+}
+
+void moe_a2a_publish_combine_launch(MoeA2ACombineParams const& params) {
+  auto const* rank_workspace =
+      localWorkspace(params.workspace, params.workspace_stride_bytes, params.ep_rank);
+  // A regular stream launch waits for the staging kernel to finish producing
+  // this generation and any staged payload before it makes the flag visible.
+  flashinfer::cake_moe_alltoall::
+      publishCombineWithoutWait<<<1, kPublicationThreads, 0, params.stream>>>(
+          params.workspace, params.workspace_stride_bytes,
+          byteOffset(params.flag_val, rank_workspace),
+          byteOffset(params.completion_flags[params.ep_rank], rank_workspace), params.ep_rank,
+          params.ep_size, params.enable_rank_mask ? params.active_rank_mask[0] : ~uint64_t{0});
 }
 
 void moe_a2a_combine_launch(MoeA2ACombineParams const& params) {
