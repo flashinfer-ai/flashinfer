@@ -5262,7 +5262,10 @@ cudaError_t BatchPrefillWithRaggedKVCacheDispatched(Params params, typename Para
                                                     typename KTraitsNoRepack::SharedStorage>;
           const size_t smem_size = disable_repack ? sizeof(SmemStorageOff) : sizeof(SmemStorageOn);
           auto kernel = BatchPrefillWithRaggedKVCacheKernel<KTraits, Params>;
-          if constexpr (kUseRepack && !USE_TOKEN_HEAD_SF) {
+          // Picked only when two CTAs do not fit with the repack buffer, so larger NUM_MMA_KV
+          // variants can never be selected and are not instantiated.
+          if constexpr (kUseRepack && !USE_TOKEN_HEAD_SF &&
+                        NUM_MMA_KV * kKVSmemPerMmaKVNoRepack < kMinValidMmaKV * kKVSmemPerMmaKV) {
             if (disable_repack_for_occupancy) {
               kernel = BatchPrefillWithRaggedKVCacheKernel<KTraitsNoRepack, Params>;
             }
@@ -5583,7 +5586,12 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
         KernelTraits<MASK_MODE, CTA_TILE_Q, NUM_MMA_Q, NUM_MMA_KV, NUM_MMA_D_QK, NUM_MMA_D_VO,
                      NUM_WARPS_Q, NUM_WARPS_KV, POS_ENCODING_MODE, DTypeQ, DTypeKVDequantSmem,
                      DTypeO, DTypeQKAccum, typename Params::IdType, AttentionVariant>;
-    if constexpr (kDequantCandidate && !KTraitsDequant::IsInvalid()) {
+    // Both the dequant and the no-repack kernels are only picked when two CTAs do not fit with
+    // the repack buffer, which caps their tile below kMinValidMmaKV repack tiles. Larger
+    // NUM_MMA_KV variants can never be selected, so they are not instantiated.
+    constexpr uint32_t kRepackTwoCtaTileSmem = kMinValidMmaKV * kKVSmemPerMmaKV;
+    if constexpr (kDequantCandidate && !KTraitsDequant::IsInvalid() &&
+                  NUM_MMA_KV * kKVSmemPerMmaKVDequant < kRepackTwoCtaTileSmem) {
       if (use_dequant_on_load) {
         return launch(BatchPrefillWithPagedKVCacheKernel<SAME_KV_STRIDES, KTraitsDequant, Params>,
                       sizeof(typename KTraitsDequant::SharedStoragePaged));
@@ -5614,7 +5622,8 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params params, typename Param
       // Only instantiate the no-repack kernel where the repack exists (one-byte KV); the
       // token-head-scale case keeps launching KTraits, whose device-side traits already
       // drop the repack when the scale buffer leaves no room for it.
-      if constexpr (kUseRepack && !USE_TOKEN_HEAD_SF) {
+      if constexpr (kUseRepack && !USE_TOKEN_HEAD_SF &&
+                    NUM_MMA_KV * kKVSmemPerMmaKVNoRepack < kRepackTwoCtaTileSmem) {
         if (disable_repack_for_occupancy) {
           kernel = BatchPrefillWithPagedKVCacheKernel<SAME_KV_STRIDES, KTraitsNoRepack, Params>;
         }
