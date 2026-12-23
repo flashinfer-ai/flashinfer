@@ -1,26 +1,24 @@
-"""Torch-facing entry points of the MX quantizer.
+# Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+"""Torch-facing entry points of the MX quantizer, delegating to ``cudnn.ops`` and ``cudnn.quantize.batch_invariant``.
 
 :func:`mxfp8_quantize_batch_invariant` is what :func:`flashinfer.mxfp8_quantize` runs under ``batch_invariant=True``
-(``backend="auto"``): the class ``mxfp8.quant`` with FlashInfer's output contract exactly (``x_q`` a ``float8_e4m3fn``
-tensor of shape ``(*input.shape[:-1], padded_K)``, ``sf`` the flat ``uint8`` UE8M0 scales of the chosen ``SfLayout``;
-``alignment`` pads K to a multiple of ``alignment`` with zero columns, as FlashInfer's own backends do). Every
-unsupported input raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back.
-
-:func:`mx_quantize` is the generic entry the tests drive (``config=`` to force a member
-of the enumerated space, ``sm_count=`` to ask the dispatcher for another SKU's pick, ``out=`` for preallocated outputs).
-Inputs bf16 / f16 / fp32 (one class per format: the 16-bit inputs are exact widenings).
+(``backend="auto"``): the class ``mxfp8.quant`` served by :func:`cudnn.ops.mxfp8_quantize_forward`.
+:func:`mxfp4_quantize_batch_invariant` is what :func:`flashinfer.mxfp4_quantize` runs under ``batch_invariant=True``:
+the class ``mxfp4.quant`` served by :func:`cudnn.ops.mxfp4_quantize_forward`. Every unsupported input raises
+:class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`; nothing falls back.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Tuple
+from typing import Optional, Tuple
 
 import torch
 
 from ..support import check_device, unsupported
-from .layout import layout_name, padded_sf_cols, padded_sf_rows, sf_numel
-from .mx_schedule import BLOCK, MXQuantConfig, default_config, num_blocks
-from .mx_spec import DEFAULT_RULE, FORMATS, MXFP4, MXFP8, MXFormat, ScaleRule
+from .layout import layout_name
+from .mx_schedule import BLOCK, MXQuantConfig
+from .mx_spec import DEFAULT_RULE, FORMATS, MXFormat, ScaleRule
 
 CLASS_MXFP8 = "mxfp8.quant"
 CLASS_MXFP4 = "mxfp4.quant"
@@ -73,35 +71,15 @@ def device_sm_count(device) -> int:
     return _sm_count_cache[key]
 
 
-_get_compiled_kernel: Optional[Callable[..., Any]] = None
-_device_support_pdl: Optional[Callable[[torch.device], bool]] = None
-
-
-def _compiled_kernel(*key, **kwargs):
-    """``mx_kernel.get_compiled_kernel`` imported on first use (the kernel module pulls in the CuTe DSL) and kept: an
-    import statement inside a function costs about half a microsecond per call. Keyword arguments are forwarded (the
-    masked variant is selected by ``masked=True``)."""
-    global _get_compiled_kernel
-    if _get_compiled_kernel is None:
-        from .mx_kernel import get_compiled_kernel
-
-        _get_compiled_kernel = get_compiled_kernel
-    return _get_compiled_kernel(*key, **kwargs)
-
-
 def _pdl_default(device) -> bool:
-    """``enable_pdl=None`` follows the device (``flashinfer.utils.device_support_pdl``, imported on first use)."""
-    global _device_support_pdl
-    if _device_support_pdl is None:
-        from ...utils import device_support_pdl
+    from ...utils import device_support_pdl
 
-        _device_support_pdl = device_support_pdl
-    return _device_support_pdl(device)
+    return device_support_pdl(device)
 
 
 def _rows(t: torch.Tensor, K: int, name: str) -> torch.Tensor:
     if t.dim() == 2 and t.stride(1) == 1 and t.shape[1] == K:
-        return t  # already the kernel's (rows, K) form: no view, no check to repeat
+        return t
     try:
         t2 = t.view(-1, K)
     except RuntimeError:
@@ -112,6 +90,61 @@ def _rows(t: torch.Tensor, K: int, name: str) -> torch.Tensor:
     if t2.stride(-1) != 1:
         raise ValueError(f"{name} must have a unit stride along the last dimension")
     return t2
+
+
+def _cudnn_mx_format(fmt: MXFormat):
+    from cudnn.quantize.batch_invariant import mx_spec as cudnn_mx_spec
+
+    return cudnn_mx_spec.FORMATS[fmt.name]
+
+
+def _cudnn_mx_rule(rule: ScaleRule):
+    from cudnn.quantize.batch_invariant import mx_spec as cudnn_mx_spec
+
+    if rule == DEFAULT_RULE:
+        return cudnn_mx_spec.DEFAULT_RULE
+    return cudnn_mx_spec.ScaleRule(
+        norm=rule.norm,
+        round=rule.round,
+        inv=rule.inv,
+        sat=rule.sat,
+        zero=rule.zero,
+    )
+
+
+def _cudnn_mx_config(config: Optional[MXQuantConfig]):
+    if config is None:
+        return None
+    from cudnn.quantize.batch_invariant.mx_schedule import (
+        MXQuantConfig as CudnnMXQuantConfig,
+    )
+
+    return CudnnMXQuantConfig(
+        threads_per_row=config.threads_per_row,
+        rows_per_cta=config.rows_per_cta,
+        elems_per_thread=config.elems_per_thread,
+        blk_order=config.blk_order,
+        mode=config.mode,
+        tile_warps=config.tile_warps,
+        tile_bpt=config.tile_bpt,
+    )
+
+
+def _cudnn_supports_param(fn, param: str) -> bool:
+    import inspect
+
+    params = inspect.signature(fn).parameters
+    return param in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _raise_provider_unsupported(cls: str, exc: Exception):
+    raise unsupported(
+        cls,
+        f"the installed nvidia-cudnn-frontend runtime ({exc})",
+        "nvidia-cudnn-frontend>=1.36.0 with batch-invariant quantizer support and a compatible CuTe DSL compiler",
+    ) from exc
 
 
 def mx_quantize(
@@ -126,79 +159,41 @@ def mx_quantize(
     sm_count: Optional[int] = None,
     valid: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Quantize ``x`` (bf16 / f16 / fp32, last dim ``K`` a multiple of 32) to the MX format ``fmt``. ``valid`` (int32
-    ``[M]``, negative = skip) restricts the pass to the rows marked live: the same bytes on those rows; a dead row's
-    codes are not written and its scale bytes are zero, as the padding rows' (the MoE classes' padded operands).
-
-    Returns ``(codes, sf)``: ``codes`` uint8 of shape ``(..., K)`` (e4m3 bytes); ``sf`` the flat uint8 UE8M0 scale bytes in the layout ``swizzled``
-    names: ``"128x4"`` (rows padded to 128, scale columns to 4, padding zero), ``"8x4"`` (rows padded to 8, columns to 4)
-    or ``"linear"`` (``M x K/32``). Bitwise identical for every ``config`` in :func:`mx_schedule.all_valid_configs`, for
-    every batch composition, every SM count and the three layouts."""
+    """Quantize ``x`` (bf16 / f16 / fp32, last dim ``K`` a multiple of 32) to the MX format ``fmt`` via cuDNN."""
     if x.dtype not in _DTYPE_STR:
         raise ValueError(f"input dtype {x.dtype} not supported (bf16 / f16 / fp32)")
     swizzled = layout_name(swizzled)
-    K = x.shape[-1]
-    nb = num_blocks(K)
-    x2 = _rows(x, K, "input")
-    M = x2.shape[0]
-    elem_bytes = x.element_size()
-    padded_M = padded_sf_rows(M, swizzled)
-    kbytes = K * fmt.elem_bits // 8
-    nsf = sf_numel(M, K, BLOCK, swizzled)
-    if out is None:
-        codes = torch.empty(M, kbytes, dtype=torch.uint8, device=x.device)
-        sf = torch.empty(nsf, dtype=torch.uint8, device=x.device)
-    else:
-        codes, sf = out
-        codes = _rows(codes.view(torch.uint8), kbytes, "codes out")
-        assert codes.shape == (M, kbytes), (codes.shape, M, kbytes)
-        sf = sf.view(torch.uint8).view(-1)
-        assert sf.is_contiguous() and sf.numel() >= nsf, (sf.numel(), nsf)
-        sf = sf[:nsf]
-    if M == 0 and valid is not None:
-        # no row: nothing to write, and no mark for the masked kernel's clamped row to read
-        return codes.view(*x.shape[:-1], kbytes), sf
-    if config is None:
-        config = default_config(
-            M, K, elem_bytes, sm_count or device_sm_count(x.device), swizzled
-        )
-    else:
-        config.validate(K, elem_bytes, swizzled)
-    if x2.data_ptr() % 16:
-        # an under-aligned storage offset: the 16-byte vector loads need the base aligned (a copy is a placement)
-        x2 = x2.clone(memory_format=torch.contiguous_format)
-    if codes.data_ptr() % 16 or sf.data_ptr() % 16:
-        raise ValueError("the codes and sf output buffers must be 16-byte aligned")
-    vec = 16 // elem_bytes
-    assert x2.stride(0) % vec == 0 or M == 1, (
-        "input row stride must be a multiple of 16 bytes"
+    cls = CLASS_MXFP8 if fmt.name == "mxfp8" else CLASS_MXFP4
+    try:
+        from cudnn.quantize.batch_invariant.api import mx_quantize as cudnn_mx_quantize
+    except (ImportError, NotImplementedError) as exc:
+        _raise_provider_unsupported(cls, exc)
+
+    kwargs = dict(
+        rule=_cudnn_mx_rule(rule),
+        out=out,
+        config=_cudnn_mx_config(config),
+        enable_pdl=enable_pdl,
+        sm_count=sm_count,
     )
-    assert codes.stride(0) % 16 == 0 or M == 1, (
-        "codes row stride must be a multiple of 16 bytes"
-    )
-    assert nb >= 1
-    if valid is None:
-        kernel = _compiled_kernel(
-            _DTYPE_STR[x.dtype], K, config, fmt, rule, swizzled, bool(enable_pdl)
-        )
-        kernel(x2, codes, sf, M, K, padded_M)
-    else:
-        assert (
-            valid.dtype == torch.int32 and valid.is_contiguous() and valid.numel() >= M
-        ), (valid.dtype, valid.shape, M)
-        kernel = _compiled_kernel(
-            _DTYPE_STR[x.dtype],
-            K,
-            config,
-            fmt,
-            rule,
+    if valid is not None:
+        if not _cudnn_supports_param(cudnn_mx_quantize, "valid"):
+            raise unsupported(
+                cls,
+                "masked MX quantization on the installed nvidia-cudnn-frontend build",
+                "nvidia-cudnn-frontend>=1.36.0 with native masked MX quantization (valid=...)",
+            )
+        kwargs["valid"] = valid
+
+    try:
+        codes, sf = cudnn_mx_quantize(
+            x,
+            _cudnn_mx_format(fmt),
             swizzled,
-            bool(enable_pdl),
-            masked=True,
+            **kwargs,
         )
-        kernel(x2, codes, sf, valid, M, K, padded_M)
-    if x.dim() != 2:
-        codes = codes.view(*x.shape[:-1], kbytes)
+    except (ImportError, NotImplementedError) as exc:
+        _raise_provider_unsupported(cls, exc)
     return codes, sf
 
 
@@ -212,20 +207,8 @@ def mxfp8_quantize_batch_invariant(
     sm_count: Optional[int] = None,
     valid: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``flashinfer.mxfp8_quantize(input, ..., backend="auto", batch_invariant=True)``: the class ``mxfp8.quant``.
-    ``valid`` (int32, one mark per row, negative = skip) restricts the pass to the rows marked live (the MoE classes'
-    padded operands); a dead row's codes are left as they are and its scale bytes are zero, as the padding rows'.
-
-    FlashInfer's contract is reproduced exactly: ``x_q`` is a ``float8_e4m3fn`` tensor of shape
-    ``(*input.shape[:-1], padded_K)`` with ``padded_K = ceil(K / alignment) * alignment`` (the padding columns are zero
-    e4m3 bytes under a zero scale byte, as FlashInfer's backends produce them), ``sf`` the flat ``uint8`` UE8M0 scales
-    of ``sf_swizzle_layout`` (``SfLayout.layout_128x4``: rows padded to 128 and scale columns to 4; ``layout_8x4``: rows
-    to 8, columns to 4; ``layout_linear``: ``M x padded_K / 32``). ``enable_pdl=None`` follows the device (PDL on
-    SM >= 9.0). ``config`` / ``sm_count`` force a configuration / another SKU's dispatcher pick (members of the enumerated
-    space: the bits never depend on them).
-
-    Raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` for any input outside the class (dtype,
-    K not a multiple of 32, layout, device, architecture); it never falls back."""
+    """``flashinfer.mxfp8_quantize(input, ..., backend="auto", batch_invariant=True)``: delegates to
+    :func:`cudnn.ops.mxfp8_quantize_forward`."""
     check_device(input.device, CLASS_MXFP8, MXFP8_QUANT_ARCHS)
     if input.dtype not in _DTYPE_STR:
         raise unsupported(
@@ -257,55 +240,37 @@ def mxfp8_quantize_batch_invariant(
             f"the scale-factor layout {sf_swizzle_layout!r}",
             "SfLayout.layout_128x4, SfLayout.layout_8x4 or SfLayout.layout_linear",
         ) from None
-    if padded_k == K:
-        try:
-            x2 = _rows(input, K, "input")
-        except ValueError:
-            x2 = input.reshape(
-                -1, K
-            )  # a copy: the input could not be viewed as rows (a placement, not numerics)
-    else:
-        # FlashInfer pads K to a multiple of `alignment` with zero columns; a zero block quantizes to zero codes
-        # under the zero scale byte in both the class and FlashInfer's backends.
-        rows = input.reshape(-1, K)
-        x2 = torch.zeros(
-            rows.shape[0], padded_k, dtype=input.dtype, device=input.device
-        )
-        x2[:, :K] = rows
-    required_align = 16
-    if x2.data_ptr() % required_align or (
-        x2.shape[0] > 1 and (x2.stride(0) * x2.element_size()) % required_align
-    ):
-        # an under-aligned storage offset or a row stride that is not a multiple of 16 bytes (a view into a wider
-        # tensor): the 16-byte vector loads need both; the copy is a placement, not numerics
-        x2 = x2.clone(memory_format=torch.contiguous_format)
-    if enable_pdl is None:
-        enable_pdl = _pdl_default(input.device)
-    if (
-        x2.shape[0] == 0
-    ):  # no rows: nothing to launch; the outputs keep their documented shapes
-        codes = torch.empty(
-            (*input.shape[:-1], padded_k),
-            dtype=torch.float8_e4m3fn,
-            device=input.device,
-        )
-        sf = torch.empty(
-            sf_numel(0, padded_k, BLOCK, layout), dtype=torch.uint8, device=input.device
-        )
-        return codes, sf
-    codes, sf = mx_quantize(
-        x2,
-        MXFP8,
-        layout,
-        config=config,
-        enable_pdl=bool(enable_pdl),
+    try:
+        import cudnn
+
+        fwd = cudnn.ops.mxfp8_quantize_forward
+    except (ImportError, NotImplementedError) as exc:
+        _raise_provider_unsupported(CLASS_MXFP8, exc)
+
+    kwargs = dict(
+        config=_cudnn_mx_config(config),
         sm_count=sm_count,
-        valid=valid,
     )
-    codes = codes.view(torch.float8_e4m3fn)
-    if input.dim() != 2:
-        codes = codes.view(*input.shape[:-1], padded_k)
-    return codes, sf
+    if valid is not None:
+        if not _cudnn_supports_param(fwd, "valid"):
+            raise unsupported(
+                CLASS_MXFP8,
+                "masked MXFP8 quantization on the installed nvidia-cudnn-frontend build",
+                "nvidia-cudnn-frontend>=1.36.0 with native masked MX quantization (valid=...)",
+            )
+        kwargs["valid"] = valid
+
+    try:
+        out = fwd(
+            input,
+            layout,
+            enable_pdl,
+            alignment,
+            **kwargs,
+        )
+    except (ImportError, NotImplementedError) as exc:
+        _raise_provider_unsupported(CLASS_MXFP8, exc)
+    return out["x_q"], out["sf"]
 
 
 def mxfp4_quantize_batch_invariant(
@@ -316,17 +281,8 @@ def mxfp4_quantize_batch_invariant(
     config: Optional[MXQuantConfig] = None,
     sm_count: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``flashinfer.mxfp4_quantize(a, ..., backend="auto", batch_invariant=True)``: the class ``mxfp4.quant``.
-
-    FlashInfer's contract is reproduced: ``a_fp4`` a ``uint8`` tensor of shape ``(*a.shape[:-1], K / 2)`` (two e2m1
-    codes per byte, element ``2j`` in the low nibble), ``a_sf`` the ``uint8`` UE8M0 scales of ``sfLayout`` as the operator's
-    ``(rows, columns)`` view (the padded columns of the swizzled layouts, ``K / 32`` for the linear one)
-    (``SfLayout.layout_128x4``: rows padded to 128 and scale columns to 4; ``layout_8x4``: rows to 8, columns to 4;
-    ``layout_linear``: ``M x K / 32``). ``enable_pdl=None`` follows the device. ``config`` / ``sm_count`` force a
-    configuration / another part's dispatcher pick (members of the enumerated space: the bits never depend on them).
-
-    Raises :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError` for any input outside the class (dtype,
-    K not a multiple of 32, a row beyond the enumerated space, layout, device, architecture); it never falls back."""
+    """``flashinfer.mxfp4_quantize(a, ..., backend="auto", batch_invariant=True)``: delegates to
+    :func:`cudnn.ops.mxfp4_quantize_forward`."""
     check_device(a.device, CLASS_MXFP4, MXFP8_QUANT_ARCHS)
     if a.dtype not in _DTYPE_STR:
         raise unsupported(
@@ -354,29 +310,18 @@ def mxfp4_quantize_batch_invariant(
             "SfLayout.layout_128x4, SfLayout.layout_8x4 or SfLayout.layout_linear",
         ) from None
     try:
-        x2 = _rows(a, K, "input")
-    except ValueError:
-        x2 = a.reshape(
-            -1, K
-        )  # a copy: the input could not be viewed as rows (a placement, not numerics)
-    if x2.data_ptr() % 16 or (
-        x2.shape[0] > 1 and (x2.stride(0) * x2.element_size()) % 16
-    ):
-        x2 = x2.clone(memory_format=torch.contiguous_format)
-    if enable_pdl is None:
-        enable_pdl = _pdl_default(a.device)
-    if x2.shape[0] == 0:
-        codes = torch.empty((*a.shape[:-1], K // 2), dtype=torch.uint8, device=a.device)
-        sf = torch.empty(
-            sf_numel(0, K, BLOCK, layout), dtype=torch.uint8, device=a.device
-        ).view(-1, padded_sf_cols(K, BLOCK, layout))
-        return codes, sf
-    codes, sf = mx_quantize(
-        x2, MXFP4, layout, config=config, enable_pdl=bool(enable_pdl), sm_count=sm_count
-    )
-    if a.dim() != 2:
-        codes = codes.view(*a.shape[:-1], K // 2)
-    return codes, sf.view(-1, padded_sf_cols(K, BLOCK, layout))
+        import cudnn
+
+        out = cudnn.ops.mxfp4_quantize_forward(
+            a,
+            layout,
+            enable_pdl,
+            config=_cudnn_mx_config(config),
+            sm_count=sm_count,
+        )
+    except (ImportError, NotImplementedError) as exc:
+        _raise_provider_unsupported(CLASS_MXFP4, exc)
+    return out["fp4"], out["sf"]
 
 
 def format_of(name: str) -> MXFormat:

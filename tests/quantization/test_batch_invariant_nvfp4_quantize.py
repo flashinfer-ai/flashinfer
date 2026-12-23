@@ -1105,8 +1105,10 @@ def test_4over6_dispatcher_covers_the_admitted_row_lengths_and_the_smem_bound():
                     )
                     assert cfg.elems_per_thread == BLOCK, (K, eb, pt, M, cfg.describe())
     pytest.importorskip("cutlass")
-    from flashinfer.batch_invariant.fp_interface.cute import get_cutlass_dtype
-    from flashinfer.batch_invariant.quantization.nvfp4_kernel import NvFP4QuantKernel
+    from cudnn.quantize.batch_invariant import nvfp4_schedule as cudnn_sched
+    from cudnn.quantize.batch_invariant import nvfp4_spec as cudnn_spec
+    from cudnn.quantize.batch_invariant.fp_interface.cute import get_cutlass_dtype
+    from cudnn.quantize.batch_invariant.nvfp4_kernel import NvFP4QuantKernel
 
     worst = 0
     for ds, eb in (("bf16", 2), ("f32", 4)):
@@ -1115,8 +1117,8 @@ def test_4over6_dispatcher_covers_the_admitted_row_lengths_and_the_smem_bound():
         while Kbp * BLOCK * eb <= 131072:
             K = Kbp * BLOCK
             for pt in (False, True):
-                v = S.Variant(pt, S.Recipe("mae", 256))
-                for cfg in C.valid_configs_4over6(K, eb, pt):
+                v = cudnn_spec.Variant(pt, cudnn_spec.Recipe("mae", 256))
+                for cfg in cudnn_sched.valid_configs_4over6(K, eb, pt):
                     k = NvFP4QuantKernel(dtype, cfg.bucket(K), cfg, v, "128x4")
                     assert k.lut_words == (
                         16 * k.num_threads if pt and cfg.mode != "tile" else 0
@@ -1389,3 +1391,288 @@ def test_4over6_table_reconstruction_identity():
                         )
                     checked += 1
     assert checked == 2 * len(sfds) * len(ramaxes) * 8
+
+
+@needs_device
+def test_public_entries_route_through_cudnn_ops(monkeypatch):
+    """``nvfp4_quantize`` and ``fp4_quantize(..., sf_vec_size=16, sf_use_ue8m0=False)`` under ``batch_invariant=True``
+    delegate to ``cudnn.ops.nvfp4_quantize_forward`` for plain, per-token, ``do_shuffle`` and ``4over6`` calls (no
+    in-tree NVFP4 quantizer kernel)."""
+    import importlib.util
+
+    import cudnn
+    from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
+
+    assert (
+        importlib.util.find_spec("flashinfer.batch_invariant.quantization.nvfp4_kernel")
+        is None
+    )
+    calls = []
+    orig_nvfp4 = cudnn.ops.nvfp4_quantize_forward
+
+    def spy_nvfp4(*args, **kwargs):
+        calls.append((args[2], kwargs.get("nvfp4_4over6"), kwargs.get("per_token")))
+        return orig_nvfp4(*args, **kwargs)
+
+    monkeypatch.setattr(cudnn.ops, "nvfp4_quantize_forward", spy_nvfp4)
+
+    x = adversarial_inputs(128, 256, torch.bfloat16, seed=21)
+    cfg46 = NVFP44Over6Config(e4m3_max=256, err_mode="MSE", err_use_fast_math=False)
+    o_plain = flashinfer.nvfp4_quantize(x, 0.37, batch_invariant=True)
+    o_pt46 = flashinfer.nvfp4_quantize(
+        x,
+        1.0 / (6.0 * 256),
+        per_token_activation=True,
+        nvfp4_4over6=cfg46,
+        batch_invariant=True,
+    )
+    o_shuf = flashinfer.nvfp4_quantize(
+        x,
+        0.37,
+        sfLayout=SfLayout.layout_128x4,
+        do_shuffle=True,
+        nvfp4_4over6=cfg46,
+        batch_invariant=True,
+    )
+    o_shuf_pt = flashinfer.nvfp4_quantize(
+        x,
+        1.0 / (6.0 * 256),
+        sfLayout=SfLayout.layout_128x4,
+        do_shuffle=True,
+        per_token_activation=True,
+        nvfp4_4over6=cfg46,
+        batch_invariant=True,
+    )
+    o_alias = flashinfer.fp4_quantize(
+        x,
+        torch.tensor([0.37], dtype=torch.float32, device="cuda"),
+        16,
+        sf_use_ue8m0=False,
+        batch_invariant=True,
+    )
+    assert len(calls) == 5
+    assert calls[0] == ("128x4", None, False)
+    assert calls[1][0] == "128x4" and calls[1][1] is not None and calls[1][2] is True
+    assert calls[2][0] == "linear" and calls[2][1] is not None and calls[2][2] is False
+    assert calls[3][0] == "linear" and calls[3][1] is not None and calls[3][2] is True
+    assert calls[4] == ("128x4", None, False)
+    assert torch.equal(o_plain[0], o_alias[0]) and torch.equal(o_plain[1], o_alias[1])
+    ref_pt46 = R.quantize_reference(
+        x, 1.0 / (6.0 * 256), per_token=True, recipe=S.Recipe("mse", 256)
+    )
+    assert torch.equal(o_pt46[0].cpu(), ref_pt46[0])
+    assert torch.equal(o_pt46[1].cpu(), ref_pt46[1])
+    assert torch.equal(o_pt46[2].cpu().view(torch.int32), ref_pt46[2].view(torch.int32))
+
+    # Byte-level verification of shuffled NVFP4 codes, 128x4 scales, and per-token scales against an independent
+    # closed-form 32-row permutation oracle (never calling shuffle_matrix_a / shuffle_matrix_sf_a / get_shuffle_matrix_a_row_indices).
+    M, K = x.shape
+    perm = torch.tensor(
+        [
+            (b * 32) + ((r % 8) * 4 + (r // 8))
+            for b in range(M // 32)
+            for r in range(32)
+        ],
+        dtype=torch.long,
+    )
+    assert not torch.equal(perm, torch.arange(M))
+
+    ref_128 = R.quantize_reference(
+        x, 0.37, per_token=False, recipe=S.Recipe("mse", 256)
+    )
+    ref_lin_sf = R.unswizzle_sf_128x4(ref_128[1], M, K)
+    exp_fp4 = ref_128[0][perm]
+    exp_sf = R.swizzle_sf_128x4(ref_lin_sf[perm], M, K)
+    assert torch.equal(o_shuf[0].cpu(), exp_fp4)
+    assert torch.equal(o_shuf[1].cpu(), exp_sf)
+
+    ref_128_pt = R.quantize_reference(
+        x,
+        1.0 / (6.0 * 256),
+        per_token=True,
+        recipe=S.Recipe("mse", 256),
+    )
+    ref_lin_sf_pt = R.unswizzle_sf_128x4(ref_128_pt[1], M, K)
+    exp_fp4_pt = ref_128_pt[0][perm]
+    exp_sf_pt = R.swizzle_sf_128x4(ref_lin_sf_pt[perm], M, K)
+    exp_pts_pt = ref_128_pt[2][perm]
+    assert torch.equal(o_shuf_pt[0].cpu(), exp_fp4_pt)
+    assert torch.equal(o_shuf_pt[1].cpu(), exp_sf_pt)
+    assert torch.equal(
+        o_shuf_pt[2].cpu().view(torch.int32), exp_pts_pt.view(torch.int32)
+    )
+
+
+@needs_device
+def test_nvfp4_provider_capability_and_legacy_signature_guards(monkeypatch):
+    """Provider capability ``ImportError`` / ``NotImplementedError`` refusals translate to ``BatchInvariantUnsupportedError``,
+    a pre-4over6 ``cudnn`` signature without ``nvfp4_4over6`` / ``recipe`` still serves plain NVFP4 and declines 4over6 with
+    ``BatchInvariantUnsupportedError``, and inconsistent host per-token 4over6 scales still raise ``ValueError``."""
+    import cudnn
+    from cudnn.quantize.batch_invariant import nvfp4_api as cudnn_nvfp4_api
+    from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
+
+    x = adversarial_inputs(32, 64, torch.bfloat16, seed=41)
+    cfg46 = NVFP44Over6Config(e4m3_max=448, err_mode="MAE", err_use_fast_math=False)
+
+    # Host per-token scale mismatch raises ValueError before touching provider.
+    with pytest.raises(ValueError, match="does not match"):
+        flashinfer.nvfp4_quantize(
+            x,
+            1.0 / (6.0 * 256),
+            per_token_activation=True,
+            nvfp4_4over6=cfg46,
+            batch_invariant=True,
+        )
+
+    # Legacy pre-4over6 signature simulation: plain NVFP4 works, 4over6 raises BatchInvariantUnsupportedError.
+    orig_fwd = cudnn.ops.nvfp4_quantize_forward
+    orig_rows = cudnn_nvfp4_api.nvfp4_quantize_rows
+    seen_fwd_kwargs = []
+    seen_rows_kwargs = []
+
+    def legacy_fwd(
+        a,
+        global_scale,
+        sf_layout="128x4",
+        enable_pdl=None,
+        per_token=False,
+        *,
+        config=None,
+        sm_count=None,
+    ):
+        seen_fwd_kwargs.append((sf_layout, per_token))
+        return orig_fwd(
+            a,
+            global_scale,
+            sf_layout,
+            enable_pdl=enable_pdl,
+            per_token=per_token,
+            config=config,
+            sm_count=sm_count,
+        )
+
+    def legacy_rows(
+        a,
+        a_global_sf,
+        layout="128x4",
+        *,
+        per_token=False,
+        out=None,
+        config=None,
+        enable_pdl=False,
+        sm_count=None,
+    ):
+        seen_rows_kwargs.append((layout, per_token))
+        return orig_rows(
+            a,
+            a_global_sf,
+            layout,
+            per_token=per_token,
+            out=out,
+            config=config,
+            enable_pdl=enable_pdl,
+            sm_count=sm_count,
+        )
+
+    monkeypatch.setattr(cudnn.ops, "nvfp4_quantize_forward", legacy_fwd)
+    out_plain = flashinfer.nvfp4_quantize(x, 0.5, batch_invariant=True)
+    assert seen_fwd_kwargs == [("128x4", False)]
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError, match="nvfp4.quant.4over6.mae"
+    ):
+        flashinfer.nvfp4_quantize(x, 0.5, nvfp4_4over6=cfg46, batch_invariant=True)
+
+    monkeypatch.setattr(cudnn.ops, "nvfp4_quantize_forward", orig_fwd)
+    monkeypatch.setattr(cudnn_nvfp4_api, "nvfp4_quantize_rows", legacy_rows)
+    out_rows = nvfp4_quantize_rows(x, 0.5, "128x4")
+    assert seen_rows_kwargs == [("128x4", False)]
+    assert torch.equal(out_plain[0], out_rows[0])
+    with pytest.raises(
+        bi.BatchInvariantUnsupportedError, match="nvfp4.quant.4over6.mae"
+    ):
+        nvfp4_quantize_rows(x, 0.5, "128x4", recipe=S.Recipe("mae", 448))
+    monkeypatch.setattr(cudnn_nvfp4_api, "nvfp4_quantize_rows", orig_rows)
+
+    # Provider ImportError translates to BatchInvariantUnsupportedError.
+    def boom_import(*args, **kwargs):
+        raise ImportError("CuTe DSL compiler floor unmet")
+
+    monkeypatch.setattr(cudnn.ops, "nvfp4_quantize_forward", boom_import)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="nvfp4.quant"):
+        flashinfer.nvfp4_quantize(x, 0.5, batch_invariant=True)
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="nvfp4.quant"):
+        flashinfer.fp4_quantize(
+            x,
+            torch.tensor([0.5], dtype=torch.float32, device="cuda"),
+            16,
+            sf_use_ue8m0=False,
+            batch_invariant=True,
+        )
+
+    # Missing cudnn.quantize.batch_invariant in MoE quant_nvfp4 also translates to BatchInvariantUnsupportedError.
+    import importlib
+    import sys
+
+    saved = {
+        k: sys.modules.pop(k)
+        for k in list(sys.modules)
+        if k == "flashinfer.fused_moe.batch_invariant.blocks.quant_nvfp4"
+        or k.startswith("cudnn.quantize.batch_invariant")
+    }
+    sys.modules["cudnn.quantize.batch_invariant.nvfp4_kernel"] = None
+    try:
+        with pytest.raises(bi.BatchInvariantUnsupportedError, match="moe.nvfp4"):
+            importlib.import_module(
+                "flashinfer.fused_moe.batch_invariant.blocks.quant_nvfp4"
+            )
+    finally:
+        sys.modules.pop("cudnn.quantize.batch_invariant.nvfp4_kernel", None)
+        sys.modules.update(saved)
+
+
+@needs_device
+def test_nvfp4_provider_dispatcher_and_const_cache_parity():
+    """cuDNN's ``nvfp4_schedule.default_config`` matches FlashInfer's schedule across plain and 4over6 classes (including
+    the ``grid.y <= 65535`` tile ceiling), and ``nvfp4_quantize`` populates ``cudnn.quantize.batch_invariant.const_tensor``."""
+    from cudnn.quantize.batch_invariant import const_tensor as cudnn_ct
+    from cudnn.quantize.batch_invariant import nvfp4_schedule as cudnn_sched
+    from cudnn.quantize.batch_invariant import nvfp4_spec as cudnn_spec
+
+    for K in (16, 48, 256, 4096):
+        for eb in (2, 4):
+            for pt in (False, True):
+                for layout in L.LAYOUTS:
+                    for sm in SM_COUNTS:
+                        for M in (1, 37, 128, 4096, 8_388_480, 8_388_481):
+                            fi_c = C.default_config(K, M, eb, pt, sm, layout)
+                            cu_c = cudnn_sched.default_config(K, M, eb, pt, sm, layout)
+                            assert fi_c.describe() == cu_c.describe(), (
+                                K,
+                                M,
+                                eb,
+                                pt,
+                                sm,
+                                layout,
+                            )
+                            fi_46 = C.default_config(
+                                K, M, eb, pt, sm, layout, recipe=S.Recipe("mse", 256)
+                            )
+                            cu_46 = cudnn_sched.default_config(
+                                K,
+                                M,
+                                eb,
+                                pt,
+                                sm,
+                                layout,
+                                recipe=cudnn_spec.Recipe("mse", 256),
+                            )
+                            assert fi_46.describe() == cu_46.describe()
+
+    x = torch.ones(4, 32, dtype=torch.bfloat16, device="cuda")
+    unique_scale = 0.314159265 + 2.0**-19
+    before = len(cudnn_ct._CACHE)
+    flashinfer.nvfp4_quantize(x, unique_scale, batch_invariant=True)
+    assert len(cudnn_ct._CACHE) >= before
+    key = ("nvfp4_global_scale", x.device, torch.float32, unique_scale, (1,))
+    assert key in cudnn_ct._CACHE

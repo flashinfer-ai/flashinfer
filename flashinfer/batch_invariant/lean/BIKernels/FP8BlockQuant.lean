@@ -2,7 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 import BIKernels.Canon
 import BIKernels.Semantics
-import BIKernels.Quant
+import BIKernels.Support
 /-!
 # The fp8 block quantizer on the engine: class `fp8bs.quant`
 
@@ -45,8 +45,8 @@ theorem blockAmax_some (row : Nat → Term) (b : Nat) : ∃ a, blockAmax row b =
   treeC_some .fmaxc 7 _ (fun _ => ⟨_, rfl⟩)
 
 theorem elem_lt_128 (bs : List Bool) : bitsToNat (takeN 7 bs) < 128 := by
-  have h1 := Quant.bitsToNat_lt (takeN 7 bs)
-  have h2 := Quant.takeN_length_le 7 bs
+  have h1 := bitsToNat_lt (takeN 7 bs)
+  have h2 := takeN_length_le 7 bs
   have h3 : 2 ^ (takeN 7 bs).length ≤ 2 ^ 7 := Nat.pow_le_pow_right (by decide) h2
   omega
 
@@ -200,8 +200,8 @@ theorem blockAmax32_some (row : Nat → Term) (b : Nat) : ∃ a, blockAmax32 row
   treeC_some .fmaxc 5 _ (fun _ => ⟨_, rfl⟩)
 
 theorem elem_lt_32 (bs : List Bool) : bitsToNat (takeN 5 bs) < 32 := by
-  have h1 := Quant.bitsToNat_lt (takeN 5 bs)
-  have h2 := Quant.takeN_length_le 5 bs
+  have h1 := bitsToNat_lt (takeN 5 bs)
+  have h2 := takeN_length_le 5 bs
   have h3 : 2 ^ (takeN 5 bs).length ≤ 2 ^ 5 := Nat.pow_le_pow_right (by decide) h2
   omega
 

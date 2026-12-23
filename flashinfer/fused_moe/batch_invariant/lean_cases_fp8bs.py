@@ -30,10 +30,9 @@ from typing import Dict, List, Tuple
 
 from ...batch_invariant import canon
 from ...batch_invariant.quantization import qterm
-from ...batch_invariant.quantization.lean_cases import _with_ref, lean_factor, lean_str
 from . import mterm
 from . import spec_fp8bs as B
-from .lean_cases import LEAN_DIR
+from .lean_cases import LEAN_DIR, lean_str
 
 CASES_PATH = os.path.join(LEAN_DIR, "BIKernels", "MoEFp8BsCases.lean")
 FP8BSQ_K = 256  # two blocks: the chains of block 0 and block 1, codes 0 and 255
@@ -54,6 +53,17 @@ FP8BSQ32_K = 64  # two blocks of 32: the chains of block 0 and block 1, codes 0 
 #: The 32-wide core's output cases ``(K, out_fmt)`` and the block counts of its per-step loop cases.
 KBLOCK32_OUT_CASES = ((32, "bf16"), (128, "bf16"), (256, "f32"))
 KBLOCK32_LOOP_CASES = (1, 4, 5)
+
+
+def lean_factor(radix: int, level: str) -> str:
+    bits = radix.bit_length() - 1
+    kind = {"reg": ".reg", "lane": ".lane", "warp": ".xchg", "cta": ".xchg"}[level]
+    return f"⟨{bits}, {kind}⟩"
+
+
+def _with_ref(sx: str, sub: str, ref: str) -> str:
+    """Use the shared amax definition when the whole string equals that term."""
+    return ref if sx == sub else lean_str(sx)
 
 
 def fp8bsq_cases() -> List[Dict]:

@@ -96,7 +96,11 @@ def _get_cute_dsl_version() -> str:
     stack = []
     for dist in importlib.metadata.distributions():
         name = (dist.metadata["Name"] or "").lower().replace("_", "-")
-        if name in {"torch", "apache-tvm-ffi"} or name.startswith("nvidia-cutlass-dsl"):
+        if name in {
+            "torch",
+            "apache-tvm-ffi",
+            "nvidia-cudnn-frontend",
+        } or name.startswith("nvidia-cutlass-dsl"):
             # RECORD distinguishes rebuilt wheels with the same version;
             # direct_url carries the commit of a VCS dependency override.
             provenance = json.dumps(
