@@ -3212,3 +3212,39 @@ def test_public_cake_gdn_cp_sm107a_bf16_cuda_graph_follows_rewritten_boundaries(
             atol=1e-2,
             rtol=1e-2,
         )
+
+
+def test_public_cake_gdn_prefill_zero_length_sequence_gets_zero_final_state(
+    monkeypatch,
+):
+    case = _make_case(seq_lens=(64, 0, 37))
+    expected_out, expected_state, _ = _reference(case, None)
+    expected_shape = tuple(case["output_state"].shape)
+    case["initial_state"] = None
+    case["output_state"] = None
+
+    # Poison the runner's own allocation so an unwritten middle row cannot pass.
+    original_empty = torch.empty
+    poisoned = 0
+
+    def empty_with_nan_state(*args, **kwargs):
+        nonlocal poisoned
+        tensor = original_empty(*args, **kwargs)
+        if (
+            not poisoned
+            and tensor.shape == expected_shape
+            and tensor.dtype == torch.float32
+        ):
+            tensor.fill_(float("nan"))
+            poisoned += 1
+        return tensor
+
+    monkeypatch.setattr(torch, "empty", empty_with_nan_state)
+    out, state = _launch(case)
+    assert poisoned == 1
+    assert torch.equal(state[1], torch.zeros_like(state[1]))
+
+    torch.testing.assert_close(out.float(), expected_out.float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(
+        state.float(), expected_state.float(), atol=1e-2, rtol=1e-2
+    )
