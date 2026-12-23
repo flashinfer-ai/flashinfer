@@ -131,6 +131,10 @@ class VcWgmmaAttention:
         )
 
     @property
+    def loop_unroll(self) -> int:
+        return 2 if self.cfg.num_total_tiles > 32 else 1
+
+    @property
     def use_o_acc(self) -> bool:
         return self.cfg.num_total_tiles > max(32, WGMMA_O_FLUSH_PERIOD + 1)
 
@@ -737,7 +741,9 @@ class VcWgmmaAttention:
                 ks_n = Int32(0)
                 kpar_n = kpar_n ^ Int32(1)
 
-            for t in cutlass.range(0, self.cfg.num_total_tiles, unroll=2):
+            for t in cutlass.range(
+                0, self.cfg.num_total_tiles, unroll=self.loop_unroll
+            ):
                 g_t = g_t_base + t
                 vs = g_t & Int32(1)
                 v_par = (g_t >> Int32(1)) & Int32(1)
@@ -1204,7 +1210,7 @@ class VcWgmmaAttention:
             else self.cfg.num_total_tiles
         )
 
-        for t in cutlass.range(1, num_body_tiles, unroll=2):
+        for t in cutlass.range(1, num_body_tiles, unroll=self.loop_unroll):
             (
                 m0,
                 m1,
