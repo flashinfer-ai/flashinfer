@@ -183,21 +183,42 @@ def get_num_sm(device: torch.device) -> int:
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
-def _current_cuda_stream_impl():
-    """Return the current Torch CUDA stream as a CUDA driver stream handle."""
-    import cuda.bindings.driver as cuda
-
-    return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+_current_cuda_stream_disabled = None
 
 
-def current_cuda_stream():  # noqa: F811
-    """Lazy wrapper that applies torch._dynamo.disable on first call to avoid
-    importing torch._dynamo at module load time (which fails in containers
-    running as unmapped UIDs without /etc/passwd entries)."""
-    global current_cuda_stream
+def current_cuda_stream():
+    """Return the current Torch CUDA stream as a CUDA driver stream handle.
+
+    Lazily applies ``torch._dynamo.disable`` on first call to avoid importing
+    ``torch._dynamo`` at module load time (which fails in containers running as
+    unmapped UIDs without ``/etc/passwd`` entries). The wrapped callable is
+    cached in a module global instead of rebinding ``current_cuda_stream``, so
+    callers that imported ``from flashinfer.cute_dsl.utils import
+    current_cuda_stream`` also hit the cached fast path.
+    """
+    global _current_cuda_stream_disabled
+    fn = _current_cuda_stream_disabled
+    if fn is not None:
+        return fn()
+
+    from cuda.bindings.driver import CUstream
+
     _ensure_user_env()
-    current_cuda_stream = torch._dynamo.disable(_current_cuda_stream_impl)
-    return current_cuda_stream()
+    get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+    get_device = getattr(torch._C, "_cuda_getDevice", None)
+
+    if get_raw_stream is not None and get_device is not None:
+
+        def _impl():
+            return CUstream(get_raw_stream(get_device()))
+    else:
+
+        def _impl():
+            return CUstream(torch.cuda.current_stream().cuda_stream)
+
+    fn = torch._dynamo.disable(_impl)
+    _current_cuda_stream_disabled = fn
+    return fn()
 
 
 def _ensure_user_env():
