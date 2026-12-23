@@ -92,10 +92,11 @@ class MPIBackend:
 def _split_partition(all_info: Sequence[tuple[int, int, int]]) -> list[list[int]]:
     """Full color partition for an MPI-style ``Split``.
 
-    ``all_info`` is the allgathered ``(color, key, global_rank)`` from every rank.
-    Returns one rank-list per color (colors sorted ascending); within each color,
-    ranks are ordered by ``(key, global_rank)`` -- lower key first, ties broken by
-    rank, matching ``MPI_Comm_split``. The result is independent of the calling
+    ``all_info`` is the allgathered ``(color, key, global_rank)`` ordered by the
+    calling communicator's logical rank. Returns one rank-list per color (colors
+    sorted ascending); within each color, ranks are ordered by
+    ``(key, parent_rank)`` -- lower key first, ties broken by parent rank,
+    matching ``MPI_Comm_split``. The result is independent of the calling
     rank: every rank must build the *same* partition, because
     ``torch.distributed.new_group`` names each sub-group by a global counter (not
     by its member ranks), so ranks that create only their own sub-group get
@@ -103,7 +104,14 @@ def _split_partition(all_info: Sequence[tuple[int, int, int]]) -> list[list[int]
     """
     colors = sorted({c for c, _, _ in all_info})
     return [
-        [r for _, r in sorted((k, r) for c, k, r in all_info if c == col)]
+        [
+            r
+            for _, _, r in sorted(
+                (k, parent_rank, r)
+                for parent_rank, (c, k, r) in enumerate(all_info)
+                if c == col
+            )
+        ]
         for col in colors
     ]
 

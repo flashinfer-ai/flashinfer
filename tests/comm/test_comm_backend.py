@@ -291,6 +291,11 @@ def _strict_subgroup_and_key_order_worker(
             q_ag = q_sub.allgather(rank)
             q_nested = q_sub.Split(0, key=rank)
             q_nested_ag = q_nested.allgather(rank)
+            q_tie = q_sub.Split(0, key=0)
+            q_tie_ag = q_tie.allgather(rank)
+            q_tie_bcast = q_tie.bcast(
+                f"q_tie_root_{rank}" if q_logical_rank == 0 else None, root=0
+            )
             q_res.update(
                 {
                     "q_rank": q_sub.Get_rank(),
@@ -299,6 +304,9 @@ def _strict_subgroup_and_key_order_worker(
                     "q_ag": q_ag,
                     "q_nested_rank": q_nested.Get_rank(),
                     "q_nested_ag": q_nested_ag,
+                    "q_tie_rank": q_tie.Get_rank(),
+                    "q_tie_ag": q_tie_ag,
+                    "q_tie_bcast": q_tie_bcast,
                 }
             )
         q.put((rank, q_res))
@@ -373,6 +381,12 @@ def test_torch_dist_backend_split_preserves_key_order_and_asymmetric_subgroups()
     assert results[2]["q_nested_rank"] == 1
     assert results[0]["q_nested_ag"] == (0, 2)
     assert results[2]["q_nested_ag"] == (0, 2)
+    assert results[2]["q_tie_rank"] == 0
+    assert results[0]["q_tie_rank"] == 1
+    assert results[0]["q_tie_ag"] == (2, 0)
+    assert results[2]["q_tie_ag"] == (2, 0)
+    assert results[0]["q_tie_bcast"] == "q_tie_root_2"
+    assert results[2]["q_tie_bcast"] == "q_tie_root_2"
 
 
 class _FakeGroup:
@@ -616,9 +630,11 @@ def test_split_partition_covers_all_colors_ordered_by_key() -> None:
     assert _split_partition(all_info) == [[0, 2], [1, 3]]
 
     # Single color, keys reverse the natural order: lower key -> lower rank,
-    # ties broken by global rank -- matching MPI_Comm_split.
+    # ties broken by parent logical rank -- matching MPI_Comm_split.
     reversed_keys = [(0, 10, 0), (0, 5, 1), (0, 20, 2), (0, 0, 3)]
     assert _split_partition(reversed_keys) == [[3, 1, 0, 2]]
+    reordered_parent_ties = [(0, 0, 2), (0, 0, 0), (0, 1, 3), (0, 1, 1)]
+    assert _split_partition(reordered_parent_ties) == [[2, 0, 3, 1]]
 
 
 class _FakeMpiComm:
