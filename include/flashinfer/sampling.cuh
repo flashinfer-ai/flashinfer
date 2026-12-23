@@ -2332,9 +2332,6 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   uint64_t philox_seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
   uint64_t philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
 
-  curandStatePhilox4_32_10_t curand_state;
-  curand_init(philox_seed, bx, philox_offset, &curand_state);
-
   extern __shared__ __align__(
       alignof(SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>))
       uint8_t smem_sampling[];
@@ -2342,39 +2339,56 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
       reinterpret_cast<SamplingTempStorage<BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM>&>(
           smem_sampling);
 
-  uint32_t pos = num_speculative_tokens;
-  for (uint32_t i = 0; i < num_speculative_tokens; ++i) {
-    IdType draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
-    float q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id],
-          p = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
-    float u = curand_uniform(&curand_state);
-    if (u * p < q) {
-      // accept the draft models output
-      output_token_ids[row_idx * (num_speculative_tokens + 1) + i] = draft_id;
-    } else {
-      pos = i;
-      break;
+  // Give each draft position a lane in the first warp. The original prefix loop
+  // drew once for each accepted token and twice for the first rejection (once
+  // more when counting the suffix). Keep both possible draws for each position
+  // so neither the accepted count nor the correction sample changes.
+  __shared__ uint32_t prefix_length;
+  __shared__ float correction_uniform;
+  if (tx < 32) {
+    curandStatePhilox4_32_10_t rng;
+    curand_init(philox_seed, bx, philox_offset, &rng);
+    skipahead(tx, &rng);
+    uint32_t prefix = num_speculative_tokens, accepted = 0;
+    // The extra position owns the bonus/correction draw, also for an empty chain.
+    for (uint32_t start = 0; start <= num_speculative_tokens; start += 32) {
+      const uint32_t i = start + tx;
+      IdType draft_id = -1;
+      float p = 0, q = 0;
+      if (i < num_speculative_tokens) {
+        draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
+        p = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
+        q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id];
+      }
+      const float u = curand_uniform(&rng);
+      const float shifted = curand_uniform(&rng);
+      const unsigned rejected =
+          __ballot_sync(0xffffffff, i < num_speculative_tokens && !(u * p < q));
+      if (rejected && prefix == num_speculative_tokens) {
+        prefix = start + __ffs(rejected) - 1;
+      }
+      const bool accepted_here =
+          i < prefix || (i > prefix && i < num_speculative_tokens && shifted * p < q);
+      accepted += __popc(__ballot_sync(0xffffffff, accepted_here));
+      if (i <= num_speculative_tokens) {
+        output_token_ids[row_idx * (num_speculative_tokens + 1) + i] = i < prefix ? draft_id : -1;
+      }
+      if (i == num_speculative_tokens) {
+        correction_uniform = prefix == num_speculative_tokens ? u : shifted;
+      }
+      // Advance to this lane's next position after consuming two draws.
+      if (start + 32 <= num_speculative_tokens) {
+        skipahead(30, &rng);
+      }
+    }
+    if (tx == 0) {
+      prefix_length = prefix;
+      output_accepted_token_num[row_idx] += accepted;
+      output_emitted_draft_token_num[row_idx] += prefix;
     }
   }
-
-  uint32_t emitted_token_num = pos;
-  uint32_t accepted_token_num = pos;
-  for (uint32_t i = pos; i < num_speculative_tokens; ++i) {
-    int draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
-    float q = target_probs[(row_idx * (num_speculative_tokens + 1) + i) * d + draft_id],
-          p = draft_probs[(row_idx * num_speculative_tokens + i) * d + draft_id];
-    float u = curand_uniform(&curand_state);
-    // The first rejected position was already sampled by the prefix loop. Consume this
-    // draw to preserve the correction-sampling RNG sequence, but do not count it twice.
-    if (i != pos && u * p < q) {
-      ++accepted_token_num;
-    }
-  }
-
-  if (tx == 0) {
-    output_accepted_token_num[row_idx] += accepted_token_num;
-    output_emitted_draft_token_num[row_idx] += emitted_token_num;
-  }
+  __syncthreads();
+  const uint32_t pos = prefix_length;
 
   // sample from relu(target_probs - draft_probs)
   float sum_relu_q_minus_p = 0;
@@ -2412,7 +2426,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   temp_storage.sampled_id = d;
   __syncthreads();
   sum_relu_q_minus_p = temp_storage.block_aggregate.value;
-  float u = curand_uniform(&curand_state) * sum_relu_q_minus_p;
+  float u = correction_uniform * sum_relu_q_minus_p;
 
   float aggregate_relu_q_minus_p(0);
   int last_valid_index = -1;
@@ -2452,14 +2466,8 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     // In this case, we use the last valid index as the sampled id
     sampled_id = temp_storage.last_valid_id;
   }
-  // set the first rejected token
-  output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = sampled_id;
-  // move to the next token
-  pos++;
-
-  // pad remaining tokens with -1
-  for (; pos < num_speculative_tokens + 1; ++pos) {
-    output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = -1;
+  if (tx == 0) {
+    output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = sampled_id;
   }
 }
 
