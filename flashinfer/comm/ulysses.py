@@ -432,6 +432,9 @@ class UlyssesCommunicator:
       ``FLASHINFER_ULYSSES_PCIE_ROUTE`` (``auto``/``p2p``/``rdma``/``hybrid``)
       forces all-P2P, all-RDMA at any multi-rank world size, or the
       eight-rank 4+4 NUMA hybrid (same-NUMA CUDA P2P plus cross-NUMA mlx5).
+      RDMA routes require a distinct NIC per rank by default. Setting
+      ``FLASHINFER_ULYSSES_PCIE_ALLOW_SHARED_NICS=1`` on every rank permits
+      shared NICs; bandwidth is shared and connectivity still needs validation.
       Multi-rank outputs are registered up front with :meth:`allocate_output`
       (there are no staging workspaces); ``"auto"`` reaches this backend only
       behind the opt-in above.
@@ -2913,8 +2916,8 @@ class UlyssesCommunicator:
         from .ulysses_head_chunk import (
             _launch_merge_rank_major,
             _launch_pack_output_sequence,
-            _positive_int,
             _nonnegative_int,
+            _positive_int,
             _validate_cuda_tensor,
         )
 
