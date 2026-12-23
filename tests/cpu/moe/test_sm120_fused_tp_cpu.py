@@ -1,0 +1,129 @@
+# Copyright (c) 2026 by FlashInfer team.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CPU-only unit tests for SM120 Fused-TP MoE."""
+
+from __future__ import annotations
+
+import types
+
+import pytest
+
+from flashinfer.megamoe.sm120_fused_tp import (
+    ActDtype,
+    ReturnCodec,
+    Sm120FusedTpMoELayer,
+    TopologyInfo,
+    buffer_layout_hier_8g,
+    parse_act_dtype,
+    parse_return_codec,
+    select_tp_mode,
+    tp_split,
+)
+
+pytestmark = pytest.mark.cpu_only
+
+
+def test_tp_split_32col_alignment() -> None:
+    for inter in (1536, 2048, 2304, 3072):
+        for world in (4, 8):
+            slices = tp_split(inter, world)
+            assert len(slices) == world
+            lengths = [end - start for start, end in slices]
+            assert slices[0][0] == 0 and slices[-1][1] == inter
+            assert sum(lengths) == inter
+            assert all(length % 32 == 0 and length > 0 for length in lengths)
+            if (inter // 32) % world == 0:
+                assert len(set(lengths)) == 1
+
+
+def test_parse_dtypes_and_return_codec() -> None:
+    assert parse_act_dtype("w4a4") == ActDtype.kMXFP4
+    assert parse_act_dtype("mxfp4") == ActDtype.kMXFP4
+    assert parse_act_dtype("w4a8") == ActDtype.kFP8
+    assert parse_act_dtype("mxfp8") == ActDtype.kFP8
+    with pytest.raises(ValueError):
+        parse_act_dtype("int4")
+
+    assert parse_return_codec("bf16") == ReturnCodec.kLosslessBf16
+    assert parse_return_codec("int8") == ReturnCodec.kLosslessInt8
+    with pytest.raises(ValueError):
+        parse_return_codec("fp6")
+
+
+def test_lsa_schedule_promotes_width_for_large_hidden_w4a8() -> None:
+    # Regression test for P0-1: H=8192, E=512, K=4, W=4, B=33 (MXFP8) requires
+    # 8192 + 256 = 8448 bytes > s_tile[8][256] (8192 bytes), so width must promote to >= 16.
+    dummy = types.SimpleNamespace(
+        world=4, K=4, E=512, H=8192, I_real=512, I_pad=512, grid_sms=156
+    )
+    width_fp8, *_ = Sm120FusedTpMoELayer._pick_lsa_schedule(dummy, 33, is_w4a8=True)
+    assert width_fp8 >= 16
+    assert width_fp8 * 256 * 4 >= 8192 + 8192 // 32
+
+    width_fp4, *_ = Sm120FusedTpMoELayer._pick_lsa_schedule(dummy, 33, is_w4a8=False)
+    assert width_fp4 == 8
+
+
+def test_hier_8g_buffer_layout_accounts_for_kmax_small_p2p_16() -> None:
+    layout = buffer_layout_hier_8g(world=8, hidden=5120, capacity=64)
+    # 2 double-buffers * kMaxSmallP2P(16) * (5120 * 2 bytes BF16) = 327,680 bytes minimum
+    assert layout["p2p_total_bytes"] >= 2 * 16 * 5120 * 2
+
+
+def test_select_tp_mode_heterogeneous_topologies() -> None:
+    assert (
+        select_tp_mode(
+            world=4, lsa_mask=0xF, lsa_domain_size=4, has_gin=False, fast_8g_bar1=False
+        )
+        == "4g_lsa"
+    )
+    assert (
+        select_tp_mode(
+            world=8,
+            lsa_mask=0xFF,
+            lsa_domain_size=8,
+            has_gin=False,
+            fast_8g_bar1=True,
+            bar1_min_gbps=33.5,
+        )
+        == "8g_direct_bar1"
+    )
+    assert (
+        select_tp_mode(
+            world=8,
+            lsa_mask=0x0F,
+            lsa_domain_size=4,
+            has_gin=True,
+            fast_8g_bar1=False,
+            partner_p2p_enabled=True,
+        )
+        == "8g_hier_lsa_gin"
+    )
+    assert (
+        select_tp_mode(
+            world=8, lsa_mask=0x03, lsa_domain_size=2, has_gin=True, fast_8g_bar1=False
+        )
+        == "8g_gin_direct"
+    )
+    info = TopologyInfo(
+        world=8,
+        rank=0,
+        lsa_mask=0x0F,
+        lsa_domain_size=4,
+        has_gin=True,
+        partner_p2p_enabled=True,
+        selected_mode="8g_hier_lsa_gin",
+    )
+    assert info.to_dict()["selected_mode"] == "8g_hier_lsa_gin"
