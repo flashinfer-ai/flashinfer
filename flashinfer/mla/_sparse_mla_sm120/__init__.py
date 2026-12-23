@@ -6,6 +6,7 @@
 from ._api import (  # noqa: F401
     _KV_CACHE_FORMATS,
     SparseMLASm120DecodeConfig,
+    SparseMLASm120WorkspaceRequirement,
     SparseMLASm120Wrapper,
     _bytes_per_token_for_model_type,
     _check_last_dim,
@@ -23,6 +24,8 @@ from ._api import (  # noqa: F401
     dsv41_fp8_quantize_append_sparse_mla_cache,
     dsv41_fp8_quantize_pack_sparse_mla_cache,
     get_sparse_mla_sm120_module,
+    get_sparse_mla_sm120_workspace_requirement,
+    get_sparse_mla_sm120_workspace_size_bytes,
     sparse_mla_sm120_decode_dsv3_2,
     sparse_mla_sm120_decode_dsv4,
     supported_sparse_mla_sm120_configs,
