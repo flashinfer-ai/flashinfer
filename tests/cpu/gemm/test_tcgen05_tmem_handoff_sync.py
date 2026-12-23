@@ -276,14 +276,24 @@ def ptx(request, tmp_path_factory) -> list[str]:
         pytest.skip("nvidia-cutlass-dsl is not available.")
     if kernel == "bmm_fp8_sm107" and not is_rubin_cute_dsl_available():
         pytest.skip("The SM107 kernel needs nvidia-cutlass-dsl >= 4.8.")
+    from cutlass.base_dsl.common import DSLRuntimeError
+
     dump_dir = tmp_path_factory.mktemp(f"{kernel}_{arch}")
-    return _compile_ptx(kernel, arch, tactic, dump_dir)
+    try:
+        return _compile_ptx(kernel, arch, tactic, dump_dir)
+    except DSLRuntimeError as exc:
+        # DSL 4.9 exposes rubin_helpers even when its bundled toolkit rejects SM107.
+        if arch == "sm_107a" and (
+            f"Unsupported GPU architecture '{arch}' with CUDA toolkit version"
+            in str(exc)
+        ):
+            pytest.skip("The installed CuTe DSL toolkit cannot target SM107.")
+        raise
 
 
 _PRED = r"(@!?%\w+\s+)?"
 _LD = r"tcgen05\.ld\."
 _MMA = r"tcgen05\.mma\."
-_TMA_LOAD = r"cp\.async\.bulk\.tensor\."
 _WAIT = r"mbarrier\.try_wait\."
 _HAND_OFF = r"(mbarrier\.arrive\.(?!expect_tx)|tcgen05\.dealloc\.)"
 _WAIT_LD = r"tcgen05\.wait::ld\b"
@@ -319,22 +329,48 @@ def _successors(lines: list[str]) -> list[list[int]]:
     return succ
 
 
-def _paths_violating(lines: list[str], starts: list[int], step) -> list[str]:
+def _predicate_edges(line, edges, facts):
+    # SM103 guards the accumulator acquire with is_first_iteration. The bypass
+    # edge is impossible on entry (mov.pred true, then not.pred). Keep both
+    # edges for unknown predicates.
+    known = dict(facts)
+    branch = re.match(r"@(!?)(%p\d+)\s+bra", line)
+    if branch and len(edges) == 2 and branch[2] in known:
+        taken = known[branch[2]] != bool(branch[1])
+        return [edges[0 if taken else 1]], facts
+    write = re.match(_PRED + r"(\S+)\s+(%p\d+),\s*([^,;\s]+)", line)
+    if write:
+        pred, op, dst, src = write.groups()
+        value = known.get(src)
+        known.pop(dst, None)
+        if not pred and op == "mov.pred" and src in ("-1", "1", "0"):
+            known[dst] = src != "0"
+        elif not pred and op == "not.pred" and value is not None:
+            known[dst] = not value
+    return edges, frozenset(known.items())
+
+
+def _paths_violating(
+    lines: list[str], starts: list[int], step, *, predicates=False
+) -> list[str]:
     succ = _successors(lines)
-    worklist = [(i, 0) for i in starts]
+    worklist = [(i, 0, frozenset()) for i in starts]
     seen, bad = set(worklist), set()
     while worklist:
-        i, state = worklist.pop()
+        i, state, facts = worklist.pop()
         state = step(lines[i], state)
         if state == "bad":
             bad.add(lines[i])
             continue
         if state == "ok":
             continue
-        for j in succ[i]:
-            if (j, state) not in seen:
-                seen.add((j, state))
-                worklist.append((j, state))
+        edges = succ[i]
+        if predicates:
+            edges, facts = _predicate_edges(lines[i], edges, facts)
+        for j in edges:
+            if (j, state, facts) not in seen:
+                seen.add((j, state, facts))
+                worklist.append((j, state, facts))
     return sorted(bad)
 
 
@@ -367,9 +403,73 @@ def test_epilogue_waits_and_fences_its_loads_before_the_hand_off(ptx):
     assert _paths_violating(ptx, loads, step) == []
 
 
+def _cta_parity_paths(ptx):
+    # In 2-CTA SM103 only the leader issues MMA. A CTA cannot skip the
+    # first iteration as a follower and become the leader on the next one.
+    parity = re.compile(
+        r"mov\.u32\s+(%r\d+),\s*%ctaid\.x;\n"
+        r"and\.b32\s+(%r\d+),\s*\1,\s*1;\n"
+        r"setp\.ne\.b32\s+(%p\d+),\s*\2,\s*0;"
+    )
+    code = "\n".join(ptx)
+    if not parity.search(code):
+        yield ptx
+        return
+    for bit in (0, 1):
+        yield parity.sub(rf"mov.pred \3, {bit};", code).splitlines()
+
+
+def _unfenced_first_mmas(ptx):
+    # Start at entry: the TMA producer and MMA warp can take different branches.
+    # Stop at the first MMA on each path, including paths that skip the wait.
+    reached_mma = False
+
+    def step(line, state):
+        nonlocal reached_mma
+        if _is(_MMA, line):
+            reached_mma = True
+            return "ok" if state == 2 else "bad"
+        if state == 2:
+            return state
+        # The A/B pipeline's nonblocking try_wait probe cannot stand in for
+        # the accumulator acquire. CuTe emits a retry loop for the latter.
+        if _is(_WAIT, line):
+            return 0 if ".acquire." in line else 1
+        if _is(_FENCE_AFTER, line) and state == 1:
+            return 2
+        return state
+
+    bad = []
+    for path in _cta_parity_paths(ptx):
+        bad.extend(_paths_violating(path, [0], step, predicates=True))
+    assert reached_mma, "no reachable tcgen05.mma"
+    return bad
+
+
 def test_mma_follows_a_fenced_accumulator_wait(ptx):
-    first = min(_find(ptx, _MMA))
-    start = max(_find(ptx, _TMA_LOAD, 0, first))
-    waits = _find(ptx, _WAIT, start, first)
-    assert waits, "no mbarrier wait before the first tcgen05.mma"
-    assert _find(ptx, _FENCE_AFTER, waits[0], first), ptx[first]
+    assert _unfenced_first_mmas(ptx) == []
+
+
+@pytest.mark.parametrize("bypass", ["wait", "fence", "both", "first_iteration", None])
+def test_mma_wait_branch_bypass(bypass):
+    mma = "tcgen05.mma.cta_group::1.kind::f16;"
+    ptx = [
+        "mbarrier.try_wait.parity.shared::cta.b64 %p1, [%r1], 0;",
+        "$L__fence:",
+        "tcgen05.fence::after_thread_sync;",
+        "$L__mma:",
+        mma,
+    ]
+    if bypass == "wait":
+        ptx[:0] = [
+            "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p2, [%r2], 0;",
+            "@%p0 bra $L__fence;",
+        ]
+    elif bypass == "fence":
+        ptx.insert(1, "@%p0 bra $L__mma;")
+    elif bypass == "both":
+        ptx.insert(0, "@%p0 bra $L__mma;")
+    elif bypass == "first_iteration":
+        ptx[:0] = ["mov.pred %p1, -1;", "not.pred %p0, %p1;", "@%p0 bra $L__mma;"]
+    expected = [mma] if bypass in ("wait", "fence", "both") else []
+    assert _unfenced_first_mmas(ptx) == expected
