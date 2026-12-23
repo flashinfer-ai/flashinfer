@@ -223,14 +223,10 @@ def _wgmma_ss_ksteps_asm(
     reg_cls = "f" if acc_dtype is Float32 else "r"
     elem_ty = T.f32() if acc_dtype is Float32 else T.i32()
     ret = ir.Type.parse("!llvm.struct<(" + ",".join([str(elem_ty)] * 64) + ")>")
-    constraints = ",".join(
-        [f"={reg_cls}"] * 64 + ["l"] * (2 * n_steps) + [str(i) for i in range(64)]
-    )
-    operands = (
-        [Int64(d).ir_value(loc=loc, ip=ip) for d in desc_a_list]
-        + [Int64(d).ir_value(loc=loc, ip=ip) for d in desc_b_list]
-        + [acc_dtype(x).ir_value(loc=loc, ip=ip) for x in acc_vals]
-    )
+    constraints = ",".join([f"={reg_cls}"] * 64 + ["l"] * (2 * n_steps))
+    operands = [Int64(d).ir_value(loc=loc, ip=ip) for d in desc_a_list] + [
+        Int64(d).ir_value(loc=loc, ip=ip) for d in desc_b_list
+    ]
     lines = ["wgmma.fence.sync.aligned;"]
     for ks in range(n_steps):
         da_idx = 64 + ks
@@ -269,142 +265,105 @@ def _wgmma_ss_ksteps_asm(
 
 
 @cute.jit
-def _expcast_e4m3_quad_nosum(
-    c0: Float32, c1: Float32, c2: Float32, c3: Float32
-) -> Int32:
-    """ExpCast four unclamped codes into one packed E4M3 word without software
-    row-sum (row-sum is computed on Tensor Cores via m64n8k32 WGMMA)."""
+def _ceil_eighth(x: Float32) -> Float32:
+    """Round x up to the next multiple of 1/8 so -8*x + 254 is exact in BF16."""
     return cute.arch.inline_ptx(
         """
         {
-            .reg .b32 h01, h23, y01, y23, one2, k1024;
-            mov.b32 one2, 0x3C003C00;
-            mov.b32 k1024, 0x64006400;
-            cvt.rn.relu.f16x2.f32 h01, {$r1}, {$r0};
-            cvt.rn.relu.f16x2.f32 h23, {$r3}, {$r2};
-            fma.rn.f16x2 y01, h01, one2, k1024;
-            fma.rn.f16x2 y23, h23, one2, k1024;
-            prmt.b32 {$w0}, y01, y23, 0x6420;
+            .reg .f32 t;
+            mul.f32 t, {$r0}, 0f41000000;
+            cvt.rpi.f32.f32 t, t;
+            mul.f32 {$w0}, t, 0f3E000000;
+        }""",
+        write_only_types=[Float32],
+        read_only_args=[x],
+    )
+
+
+@cute.jit
+def _f32x2_to_bf16x2(a: Float32, b: Float32) -> Int32:
+    return cute.arch.inline_ptx(
+        "cvt.rn.bf16x2.f32 {$w0}, {$r1}, {$r0};",
+        write_only_types=[Int32],
+        read_only_args=[a, b],
+    )
+
+
+@cute.jit
+def _max_bf16x2(a: Int32, b: Int32) -> Int32:
+    return cute.arch.inline_ptx(
+        "max.bf16x2 {$w0}, {$r0}, {$r1};",
+        write_only_types=[Int32],
+        read_only_args=[a, b],
+    )
+
+
+@cute.jit
+def _dual_bf16x2_group4_max_f32(lm0_b: Int32, lm1_b: Int32) -> tuple[Float32, Float32]:
+    """Interleaved 4-lane butterfly max on two bf16x2 values, unpacked to f32."""
+    return cute.arch.inline_ptx(
+        """
+        {
+            .reg .b32 a0, a1, t0, t1;
+            .reg .b16 l0, h0, l1, h1;
+            .reg .f32 f0, f1, g0, g1;
+            shfl.sync.bfly.b32 t0, {$r0}, 1, 0x1f, 0xffffffff;
+            shfl.sync.bfly.b32 t1, {$r1}, 1, 0x1f, 0xffffffff;
+            max.bf16x2 a0, {$r0}, t0;
+            max.bf16x2 a1, {$r1}, t1;
+            shfl.sync.bfly.b32 t0, a0, 2, 0x1f, 0xffffffff;
+            shfl.sync.bfly.b32 t1, a1, 2, 0x1f, 0xffffffff;
+            max.bf16x2 a0, a0, t0;
+            max.bf16x2 a1, a1, t1;
+            mov.b32 {l0, h0}, a0;
+            mov.b32 {l1, h1}, a1;
+            cvt.f32.bf16 f0, l0;
+            cvt.f32.bf16 f1, h0;
+            cvt.f32.bf16 g0, l1;
+            cvt.f32.bf16 g1, h1;
+            max.f32 {$w0}, f0, f1;
+            max.f32 {$w1}, g0, g1;
+        }""",
+        write_only_types=[Float32, Float32],
+        read_only_args=[lm0_b, lm1_b],
+    )
+
+
+@cute.jit
+def _dual_i32_group4_max(lm0: Int32, lm1: Int32) -> tuple[Int32, Int32]:
+    """Interleaved 4-lane butterfly max on two int32 accumulators."""
+    return cute.arch.inline_ptx(
+        """
+        {
+            .reg .s32 a0, a1, t0, t1;
+            shfl.sync.bfly.b32 t0, {$r0}, 1, 0x1f, 0xffffffff;
+            shfl.sync.bfly.b32 t1, {$r1}, 1, 0x1f, 0xffffffff;
+            max.s32 a0, {$r0}, t0;
+            max.s32 a1, {$r1}, t1;
+            shfl.sync.bfly.b32 t0, a0, 2, 0x1f, 0xffffffff;
+            shfl.sync.bfly.b32 t1, a1, 2, 0x1f, 0xffffffff;
+            max.s32 {$w0}, a0, t0;
+            max.s32 {$w1}, a1, t1;
+        }""",
+        write_only_types=[Int32, Int32],
+        read_only_args=[lm0, lm1],
+    )
+
+
+@cute.jit
+def _bf16x2_fma_clamp128(b01: Int32, scale_b2: Int32, bias128_b2: Int32) -> Int32:
+    """Affine-scale two BF16 scores and clamp at 128.0 for magic-128 rounding."""
+    return cute.arch.inline_ptx(
+        """
+        {
+            .reg .b32 y, k128;
+            mov.b32 k128, 0x43004300;
+            fma.rn.bf16x2 y, {$r0}, {$r1}, {$r2};
+            max.bf16x2 {$w0}, y, k128;
         }""",
         write_only_types=[Int32],
-        read_only_args=[c0, c1, c2, c3],
+        read_only_args=[b01, scale_b2, bias128_b2],
     )
-
-
-@dsl_user_op
-def _wgmma_qk_pv_asm(
-    s_vals,
-    o_vals,
-    desc_a_list,
-    desc_b_list,
-    p_vals,
-    desc_vt_list,
-    desc_ones,
-    *,
-    s_dtype,
-    qk_kind: str,
-    loc=None,
-    ip=None,
-):
-    """Emit QK (SS), PV (RS), and m64n8k32 row-sum (RS) WGMMAs back-to-back in
-    one asm block without exceeding WGMMA register pipeline limits."""
-    n_qk = len(desc_a_list)
-    s_cls = "f" if s_dtype is Float32 else "r"
-    s_ty = T.f32() if s_dtype is Float32 else T.i32()
-    o_ty = T.f32()
-    ret = ir.Type.parse(
-        "!llvm.struct<(" + ",".join([str(s_ty)] * 64 + [str(o_ty)] * 68) + ")>"
-    )
-    constraints = ",".join(
-        [f"={s_cls}"] * 64
-        + ["=f"] * 68
-        + ["l"] * (2 * n_qk)
-        + ["r"] * 16
-        + ["l"] * 5
-        + [str(i) for i in range(128)]
-    )
-    operands = (
-        [Int64(d).ir_value(loc=loc, ip=ip) for d in desc_a_list]
-        + [Int64(d).ir_value(loc=loc, ip=ip) for d in desc_b_list]
-        + [Int32(p).ir_value(loc=loc, ip=ip) for p in p_vals]
-        + [Int64(d).ir_value(loc=loc, ip=ip) for d in desc_vt_list]
-        + [Int64(desc_ones).ir_value(loc=loc, ip=ip)]
-        + [s_dtype(x).ir_value(loc=loc, ip=ip) for x in s_vals]
-        + [Float32(x).ir_value(loc=loc, ip=ip) for x in o_vals]
-    )
-    s_ops = ",".join(f"${i}" for i in range(64))
-    o_ops = ",".join(f"${i}" for i in range(64, 128))
-    r_ops = "$128,$129,$130,$131"
-    in_base = 132
-    p_base = in_base + 2 * n_qk
-    vt_base = p_base + 16
-    ones_op = vt_base + 4
-    lines = ["wgmma.fence.sync.aligned;"]
-    for ks in range(n_qk):
-        da = in_base + ks
-        db = in_base + n_qk + ks
-        sd = 0 if ks == 0 else 1
-        if qk_kind == "bf16":
-            lines.append(
-                f"wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 "
-                f"{{{s_ops}}}, ${da}, ${db}, {sd}, 1, 1, 0, 0;"
-            )
-        elif qk_kind == "e4m3":
-            lines.append(
-                f"wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
-                f"{{{s_ops}}}, ${da}, ${db}, {sd}, 1, 1;"
-            )
-        else:
-            lines.append(
-                f"wgmma.mma_async.sync.aligned.m64n128k32.s32.s8.s8 "
-                f"{{{s_ops}}}, ${da}, ${db}, {sd};"
-            )
-    for vf in range(4):
-        p0, p1, p2, p3 = (
-            p_base + vf * 4,
-            p_base + vf * 4 + 1,
-            p_base + vf * 4 + 2,
-            p_base + vf * 4 + 3,
-        )
-        db = vt_base + vf
-        lines.append(
-            f"wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
-            f"{{{o_ops}}}, {{${p0},${p1},${p2},${p3}}}, ${db}, 1, 1, 1;"
-        )
-    for vf in range(4):
-        p0, p1, p2, p3 = (
-            p_base + vf * 4,
-            p_base + vf * 4 + 1,
-            p_base + vf * 4 + 2,
-            p_base + vf * 4 + 3,
-        )
-        sd_r = 0 if vf == 0 else 1
-        lines.append(
-            f"wgmma.mma_async.sync.aligned.m64n8k32.f32.e4m3.e4m3 "
-            f"{{{r_ops}}}, {{${p0},${p1},${p2},${p3}}}, ${ones_op}, {sd_r}, 1, 1;"
-        )
-    lines.append("wgmma.commit_group.sync.aligned;")
-    struct_val = llvm.inline_asm(
-        ret,
-        operands,
-        "\n".join(lines),
-        constraints,
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    out_s = [
-        s_dtype(llvm.extractvalue(s_ty, struct_val, [i], loc=loc, ip=ip))
-        for i in range(64)
-    ]
-    out_o = [
-        Float32(llvm.extractvalue(o_ty, struct_val, [64 + i], loc=loc, ip=ip))
-        for i in range(64)
-    ]
-    rsum0 = Float32(llvm.extractvalue(o_ty, struct_val, [128], loc=loc, ip=ip))
-    rsum1 = Float32(llvm.extractvalue(o_ty, struct_val, [130], loc=loc, ip=ip))
-    return out_s, out_o, rsum0, rsum1
 
 
 @dsl_user_op
@@ -598,70 +557,89 @@ def transpose_4x4_bytes(
 
 
 @cute.jit
+def ptx_ldmatrix_x4_trans(smem_addr: Int32) -> tuple[Int32, Int32, Int32, Int32]:
+    return cute.arch.inline_ptx(
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {$0,$1,$2,$3}, [$4];",
+        write_only_types=[Int32, Int32, Int32, Int32],
+        read_only_args=[smem_addr],
+    )
+
+
+@cute.jit
+def ptx_stmatrix_x4(
+    smem_addr: Int32, r0: Int32, r1: Int32, r2: Int32, r3: Int32
+) -> None:
+    cute.arch.inline_ptx(
+        "stmatrix.sync.aligned.m8n8.x4.shared.b16 [$0], {$1,$2,$3,$4};",
+        read_only_args=[smem_addr, r0, r1, r2, r3],
+    )
+
+
+@cute.jit
 def transpose_v_tile_smem_128(
     sV_raw_stage: Int32, sV_t_stage: Int32, tidx: Int32
 ) -> None:
     """Transpose [128 keys, 128 ch] SW128 V into slot-permuted [128 ch, 128 slots] SW128
-    with zero load and zero store SMEM bank conflicts via diagonal half-warp mapping."""
-    hw = tidx >> Int32(4)
-    h = tidx & Int32(15)
-    u = h & Int32(7)
-    v = h >> Int32(3)
-    cb = (((hw + u) & Int32(7)) << Int32(1)) + v
-    ch_base = cb << Int32(3)
-    ch_16 = (cb >> Int32(1)) << Int32(4)
-    ch_sub8 = v << Int32(3)
-    slot_16 = u << Int32(4)
+    via 2x-pipelined ldmatrix.x4.trans + prmt + zero-bank-conflict stmatrix.x4."""
+    warp = tidx >> Int32(5)
+    lane = tidx & Int32(31)
+    sub = lane >> Int32(3)
+    r8 = lane & Int32(7)
+    sub_lo = sub & Int32(1)
+    sub_hi = sub >> Int32(1)
+    g_hi = (lane >> Int32(4)) & Int32(1)
+    r8_hi = r8 >> Int32(2)
+    # Swap even/odd channels for g=4..7 via thread-constant prmt masks so each
+    # 8-row stmatrix phase hits all 8 values of (ch & 7) -> 0 bank conflicts.
+    sel_e = Int32(0x7531) if g_hi != Int32(0) else Int32(0x6420)
+    sel_o = Int32(0x6420) if g_hi != Int32(0) else Int32(0x7531)
+    ch_base = (sub_hi << Int32(4)) + (r8 << Int32(1)) + (sub_lo ^ r8_hi)
+    src_col_base = (sub_hi << Int32(4)) ^ (r8 << Int32(4))
+    ch_xor = (ch_base & Int32(7)) << Int32(4)
 
-    for blk in cutlass.range_constexpr(2):
-        kb_lo = v ^ Int32(blk)
-        slot_sub8 = kb_lo << Int32(3)
-        k_group_base = (u << Int32(4)) + (kb_lo << Int32(2))
-
-        w_lo = cute.make_rmem_tensor(cute.make_layout(8), Int32)
-        w_hi = cute.make_rmem_tensor(cute.make_layout(8), Int32)
-        for i in cutlass.range_constexpr(8):
-            k_row = k_group_base + Int32(_SLOT_KEY_HALF0[i])
-            src_col = (ch_16 ^ ((k_row & Int32(7)) << Int32(4))) + ch_sub8
-            vec = cutlass.inttoptr(
-                sV_raw_stage + (k_row << Int32(7)) + src_col,
-                mem_space=3,
-                dtype=Int32,
-            ).load(count=2, alignment=8)
-            w_lo[i] = vec[0]
-            w_hi[i] = vec[1]
-
-        c0_lo, c1_lo, c2_lo, c3_lo = transpose_4x4_bytes(
-            w_lo[0], w_lo[1], w_lo[2], w_lo[3]
+    for k_it in cutlass.range_constexpr(2):
+        k0 = ((warp << Int32(1)) + Int32(k_it)) << Int32(4)
+        k_row = k0 + (sub_lo << Int32(3)) + r8
+        src_row_base = sV_raw_stage + (k_row << Int32(7))
+        dst_col = k0 ^ ch_xor
+        a0, a1, a2, a3 = ptx_ldmatrix_x4_trans(src_row_base + src_col_base)
+        b0, b1, b2, b3 = ptx_ldmatrix_x4_trans(
+            src_row_base + (src_col_base ^ Int32(32))
         )
-        c0_hi, c1_hi, c2_hi, c3_hi = transpose_4x4_bytes(
-            w_lo[4], w_lo[5], w_lo[6], w_lo[7]
+        c0, c1, c2, c3 = ptx_ldmatrix_x4_trans(
+            src_row_base + (src_col_base ^ Int32(64))
         )
-        cols0_lo = (c0_lo, c1_lo, c2_lo, c3_lo)
-        cols0_hi = (c0_hi, c1_hi, c2_hi, c3_hi)
-        for r in cutlass.range_constexpr(4):
-            ch = ch_base + Int32(r)
-            dst_col = (slot_16 ^ ((ch & Int32(7)) << Int32(4))) + slot_sub8
-            out_vec = cutlass.Vector.from_elements((cols0_lo[r], cols0_hi[r]), Int32)
-            cutlass.inttoptr(
-                sV_t_stage + (ch << Int32(7)) + dst_col, mem_space=3, dtype=Int32
-            ).store(out_vec, alignment=8)
-
-        d0_lo, d1_lo, d2_lo, d3_lo = transpose_4x4_bytes(
-            w_hi[0], w_hi[1], w_hi[2], w_hi[3]
+        d0, d1, d2, d3 = ptx_ldmatrix_x4_trans(
+            src_row_base + (src_col_base ^ Int32(96))
         )
-        d0_hi, d1_hi, d2_hi, d3_hi = transpose_4x4_bytes(
-            w_hi[4], w_hi[5], w_hi[6], w_hi[7]
+        ptx_stmatrix_x4(
+            sV_t_stage + (ch_base << Int32(7)) + dst_col,
+            cute.arch.prmt(a0, a1, sel_e),
+            cute.arch.prmt(a0, a1, sel_o),
+            cute.arch.prmt(a2, a3, sel_e),
+            cute.arch.prmt(a2, a3, sel_o),
         )
-        cols1_lo = (d0_lo, d1_lo, d2_lo, d3_lo)
-        cols1_hi = (d0_hi, d1_hi, d2_hi, d3_hi)
-        for r in cutlass.range_constexpr(4):
-            ch = ch_base + Int32(4 + r)
-            dst_col = (slot_16 ^ ((ch & Int32(7)) << Int32(4))) + slot_sub8
-            out_vec = cutlass.Vector.from_elements((cols1_lo[r], cols1_hi[r]), Int32)
-            cutlass.inttoptr(
-                sV_t_stage + (ch << Int32(7)) + dst_col, mem_space=3, dtype=Int32
-            ).store(out_vec, alignment=8)
+        ptx_stmatrix_x4(
+            sV_t_stage + ((ch_base + Int32(32)) << Int32(7)) + dst_col,
+            cute.arch.prmt(b0, b1, sel_e),
+            cute.arch.prmt(b0, b1, sel_o),
+            cute.arch.prmt(b2, b3, sel_e),
+            cute.arch.prmt(b2, b3, sel_o),
+        )
+        ptx_stmatrix_x4(
+            sV_t_stage + ((ch_base + Int32(64)) << Int32(7)) + dst_col,
+            cute.arch.prmt(c0, c1, sel_e),
+            cute.arch.prmt(c0, c1, sel_o),
+            cute.arch.prmt(c2, c3, sel_e),
+            cute.arch.prmt(c2, c3, sel_o),
+        )
+        ptx_stmatrix_x4(
+            sV_t_stage + ((ch_base + Int32(96)) << Int32(7)) + dst_col,
+            cute.arch.prmt(d0, d1, sel_e),
+            cute.arch.prmt(d0, d1, sel_o),
+            cute.arch.prmt(d2, d3, sel_e),
+            cute.arch.prmt(d2, d3, sel_o),
+        )
 
 
 @cute.jit
@@ -886,7 +864,7 @@ class Sm90VcAttentionKernel:
 
     @property
     def use_o_acc(self) -> bool:
-        return self.cfg.num_total_tiles > 256
+        return (not self.cfg.demean) and (self.cfg.num_total_tiles > 256)
 
     @property
     def k_stages(self) -> int:
@@ -1030,48 +1008,6 @@ class Sm90VcAttentionKernel:
             s_acc[i] = res[i]
 
     @cute.jit
-    def _issue_qk_and_pv(
-        self,
-        s_acc,
-        o_regs,
-        p_regs,
-        desc_q0: Int64,
-        desc_q1: Int64,
-        sK_stage: Int32,
-        sVt_stage: Int32,
-        desc_ones: Int64,
-    ) -> tuple[Float32, Float32]:
-        qk_k_steps = 8 if self.cfg.is_bf16_qk else 4
-        desc_k0 = make_wgmma_desc(sK_stage, 16, 1024, 1)
-        desc_k1 = make_wgmma_desc(sK_stage + Int32(16384), 16, 1024, 1)
-        desc_vt = make_wgmma_desc(sVt_stage, 16, 1024, 1)
-        da_list = [
-            desc_q0 + Int64(ks * 2) if ks < 4 else desc_q1 + Int64((ks - 4) * 2)
-            for ks in range(qk_k_steps)
-        ]
-        db_list = [
-            desc_k0 + Int64(ks * 2) if ks < 4 else desc_k1 + Int64((ks - 4) * 2)
-            for ks in range(qk_k_steps)
-        ]
-        vt_list = [desc_vt + Int64(vf * 2) for vf in range(4)]
-        s_dtype = Int32 if self.cfg.is_int8_qk else Float32
-        out_s, out_o, rsum0, rsum1 = _wgmma_qk_pv_asm(
-            [s_acc[i] for i in range(64)],
-            [o_regs[i] for i in range(64)],
-            da_list,
-            db_list,
-            [p_regs[i] for i in range(16)],
-            vt_list,
-            desc_ones,
-            s_dtype=s_dtype,
-            qk_kind=self.cfg.qk_kind,
-        )
-        for i in cutlass.range_constexpr(64):
-            s_acc[i] = out_s[i]
-            o_regs[i] = out_o[i]
-        return rsum0, rsum1
-
-    @cute.jit
     def _issue_pv(
         self,
         o_regs,
@@ -1094,17 +1030,17 @@ class Sm90VcAttentionKernel:
         return rsum0, rsum1
 
     @cute.jit
-    def _softmax_expcast(
+    def _softmax_stage1(
         self,
         s_acc,
-        p_out,
         m0: Float32,
         m1: Float32,
         tile_scale: Float32,
         qlane: Int32,
         is_first: cutlass.Constexpr[bool],
         apply_tail: cutlass.Constexpr[bool],
-    ) -> tuple[Float32, Float32]:
+    ):
+        """Compute row max and clamped bf16x2 codes y0[16], y1[16] without touching p_regs."""
         if cutlass.const_expr(self.cfg.is_int8_qk):
             if cutlass.const_expr(apply_tail):
                 for nt in cutlass.range_constexpr(16):
@@ -1116,19 +1052,83 @@ class Sm90VcAttentionKernel:
                         s_acc[nt * 4 + 1] = Int32(-2147483648)
                         s_acc[nt * 4 + 3] = Int32(-2147483648)
 
-            lm0_i = max(s_acc[0], s_acc[1])
-            lm1_i = max(s_acc[2], s_acc[3])
-            for nt in cutlass.range_constexpr(1, 16):
-                lm0_i = max(lm0_i, max(s_acc[nt * 4 + 0], s_acc[nt * 4 + 1]))
-                lm1_i = max(lm1_i, max(s_acc[nt * 4 + 2], s_acc[nt * 4 + 3]))
-            tm0 = (
-                Float32(cute.arch.warp_reduction_max(lm0_i, threads_in_group=4))
-                * tile_scale
+            r0 = [
+                max(
+                    max(s_acc[b * 16 + 0], s_acc[b * 16 + 1]),
+                    max(s_acc[b * 16 + 4], s_acc[b * 16 + 5]),
+                )
+                for b in range(4)
+            ]
+            r0_b = [
+                max(
+                    max(s_acc[b * 16 + 8], s_acc[b * 16 + 9]),
+                    max(s_acc[b * 16 + 12], s_acc[b * 16 + 13]),
+                )
+                for b in range(4)
+            ]
+            lm0_i = max(
+                max(max(r0[0], r0_b[0]), max(r0[1], r0_b[1])),
+                max(max(r0[2], r0_b[2]), max(r0[3], r0_b[3])),
             )
-            tm1 = (
-                Float32(cute.arch.warp_reduction_max(lm1_i, threads_in_group=4))
-                * tile_scale
+            r1 = [
+                max(
+                    max(s_acc[b * 16 + 2], s_acc[b * 16 + 3]),
+                    max(s_acc[b * 16 + 6], s_acc[b * 16 + 7]),
+                )
+                for b in range(4)
+            ]
+            r1_b = [
+                max(
+                    max(s_acc[b * 16 + 10], s_acc[b * 16 + 11]),
+                    max(s_acc[b * 16 + 14], s_acc[b * 16 + 15]),
+                )
+                for b in range(4)
+            ]
+            lm1_i = max(
+                max(max(r1[0], r1_b[0]), max(r1[1], r1_b[1])),
+                max(max(r1[2], r1_b[2]), max(r1[3], r1_b[3])),
             )
+            rm0_i, rm1_i = _dual_i32_group4_max(lm0_i, lm1_i)
+            tm0 = _ceil_eighth(Float32(rm0_i) * tile_scale)
+            tm1 = _ceil_eighth(Float32(rm1_i) * tile_scale)
+            if cutlass.const_expr(is_first):
+                new_m0 = tm0
+                new_m1 = tm1
+            else:
+                new_m0 = cute.arch.fmax(m0, tm0)
+                new_m1 = cute.arch.fmax(m1, tm1)
+
+            code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
+            code_bias0 = (Float32(0.0) - new_m0) * Float32(
+                E4M3_CODES_PER_OCTAVE
+            ) + Float32(VC_EXPCAST_CODE_BIAS + 128.0)
+            code_bias1 = (Float32(0.0) - new_m1) * Float32(
+                E4M3_CODES_PER_OCTAVE
+            ) + Float32(VC_EXPCAST_CODE_BIAS + 128.0)
+            sc_b2 = _f32x2_to_bf16x2(code_scale, code_scale)
+            bi0_b2 = _f32x2_to_bf16x2(code_bias0, code_bias0)
+            bi1_b2 = _f32x2_to_bf16x2(code_bias1, code_bias1)
+            y0 = [
+                _bf16x2_fma_clamp128(
+                    _f32x2_to_bf16x2(
+                        Float32(s_acc[nt * 4 + 0]), Float32(s_acc[nt * 4 + 1])
+                    ),
+                    sc_b2,
+                    bi0_b2,
+                )
+                for nt in range(16)
+            ]
+            y1 = [
+                _bf16x2_fma_clamp128(
+                    _f32x2_to_bf16x2(
+                        Float32(s_acc[nt * 4 + 2]), Float32(s_acc[nt * 4 + 3])
+                    ),
+                    sc_b2,
+                    bi1_b2,
+                )
+                for nt in range(16)
+            ]
+            return y0, y1, new_m0, new_m1
         else:
             if cutlass.const_expr(apply_tail):
                 for nt in cutlass.range_constexpr(16):
@@ -1140,48 +1140,83 @@ class Sm90VcAttentionKernel:
                         s_acc[nt * 4 + 1] = Float32(-math.inf)
                         s_acc[nt * 4 + 3] = Float32(-math.inf)
 
-            lm0 = cute.arch.fmax(s_acc[0], s_acc[1])
-            lm1 = cute.arch.fmax(s_acc[2], s_acc[3])
-            for nt in cutlass.range_constexpr(1, 16):
-                lm0 = cute.arch.fmax(
-                    lm0, cute.arch.fmax(s_acc[nt * 4 + 0], s_acc[nt * 4 + 1])
+            b0 = [
+                _f32x2_to_bf16x2(s_acc[nt * 4 + 0], s_acc[nt * 4 + 1])
+                for nt in range(16)
+            ]
+            b1 = [
+                _f32x2_to_bf16x2(s_acc[nt * 4 + 2], s_acc[nt * 4 + 3])
+                for nt in range(16)
+            ]
+            m0_4 = [
+                _max_bf16x2(
+                    _max_bf16x2(b0[g * 4 + 0], b0[g * 4 + 1]),
+                    _max_bf16x2(b0[g * 4 + 2], b0[g * 4 + 3]),
                 )
-                lm1 = cute.arch.fmax(
-                    lm1, cute.arch.fmax(s_acc[nt * 4 + 2], s_acc[nt * 4 + 3])
+                for g in range(4)
+            ]
+            lm0_b = _max_bf16x2(
+                _max_bf16x2(m0_4[0], m0_4[1]), _max_bf16x2(m0_4[2], m0_4[3])
+            )
+            m1_4 = [
+                _max_bf16x2(
+                    _max_bf16x2(b1[g * 4 + 0], b1[g * 4 + 1]),
+                    _max_bf16x2(b1[g * 4 + 2], b1[g * 4 + 3]),
                 )
-            tm0 = cute.arch.warp_reduction_max(lm0, threads_in_group=4) * tile_scale
-            tm1 = cute.arch.warp_reduction_max(lm1, threads_in_group=4) * tile_scale
+                for g in range(4)
+            ]
+            lm1_b = _max_bf16x2(
+                _max_bf16x2(m1_4[0], m1_4[1]), _max_bf16x2(m1_4[2], m1_4[3])
+            )
+            rm0, rm1 = _dual_bf16x2_group4_max_f32(lm0_b, lm1_b)
+            tm0 = _ceil_eighth(rm0 * tile_scale)
+            tm1 = _ceil_eighth(rm1 * tile_scale)
+            if cutlass.const_expr(is_first):
+                new_m0 = tm0
+                new_m1 = tm1
+            else:
+                new_m0 = cute.arch.fmax(m0, tm0)
+                new_m1 = cute.arch.fmax(m1, tm1)
 
-        if cutlass.const_expr(is_first):
-            new_m0 = tm0
-            new_m1 = tm1
-        else:
-            new_m0 = cute.arch.fmax(m0, tm0)
-            new_m1 = cute.arch.fmax(m1, tm1)
+            code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
+            code_bias0 = (Float32(0.0) - new_m0) * Float32(
+                E4M3_CODES_PER_OCTAVE
+            ) + Float32(VC_EXPCAST_CODE_BIAS + 128.0)
+            code_bias1 = (Float32(0.0) - new_m1) * Float32(
+                E4M3_CODES_PER_OCTAVE
+            ) + Float32(VC_EXPCAST_CODE_BIAS + 128.0)
+            sc_b2 = _f32x2_to_bf16x2(code_scale, code_scale)
+            bi0_b2 = _f32x2_to_bf16x2(code_bias0, code_bias0)
+            bi1_b2 = _f32x2_to_bf16x2(code_bias1, code_bias1)
+            y0 = [_bf16x2_fma_clamp128(b0[nt], sc_b2, bi0_b2) for nt in range(16)]
+            y1 = [_bf16x2_fma_clamp128(b1[nt], sc_b2, bi1_b2) for nt in range(16)]
+            return y0, y1, new_m0, new_m1
 
-        code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
-        code_bias0 = (Float32(0.0) - new_m0) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
-            VC_EXPCAST_CODE_BIAS
+    @cute.jit
+    def _softmax_expcast(
+        self,
+        s_acc,
+        p_out,
+        m0: Float32,
+        m1: Float32,
+        tile_scale: Float32,
+        qlane: Int32,
+        is_first: cutlass.Constexpr[bool],
+        apply_tail: cutlass.Constexpr[bool],
+    ) -> tuple[Float32, Float32]:
+        y0, y1, new_m0, new_m1 = self._softmax_stage1(
+            s_acc, m0, m1, tile_scale, qlane, is_first, apply_tail
         )
-        code_bias1 = (Float32(0.0) - new_m1) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
-            VC_EXPCAST_CODE_BIAS
-        )
-
         for vf in cutlass.range_constexpr(4):
             for half in cutlass.range_constexpr(2):
                 nt0 = vf * 4 + half * 2
                 nt1 = nt0 + 1
-                c0 = Float32(s_acc[nt0 * 4 + 0]) * code_scale + code_bias0
-                c1 = Float32(s_acc[nt0 * 4 + 1]) * code_scale + code_bias0
-                c2 = Float32(s_acc[nt1 * 4 + 0]) * code_scale + code_bias0
-                c3 = Float32(s_acc[nt1 * 4 + 1]) * code_scale + code_bias0
-                p_out[vf * 4 + half * 2 + 0] = _expcast_e4m3_quad_nosum(c0, c1, c2, c3)
-                d0 = Float32(s_acc[nt0 * 4 + 2]) * code_scale + code_bias1
-                d1 = Float32(s_acc[nt0 * 4 + 3]) * code_scale + code_bias1
-                d2 = Float32(s_acc[nt1 * 4 + 2]) * code_scale + code_bias1
-                d3 = Float32(s_acc[nt1 * 4 + 3]) * code_scale + code_bias1
-                p_out[vf * 4 + half * 2 + 1] = _expcast_e4m3_quad_nosum(d0, d1, d2, d3)
-
+                p_out[vf * 4 + half * 2 + 0] = cute.arch.prmt(
+                    y0[nt0], y0[nt1], Int32(0x6420)
+                )
+                p_out[vf * 4 + half * 2 + 1] = cute.arch.prmt(
+                    y1[nt0], y1[nt1], Int32(0x6420)
+                )
         return new_m0, new_m1
 
     @cute.jit
@@ -1220,18 +1255,15 @@ class Sm90VcAttentionKernel:
                 + Int64(mu_op * MU_OPERAND_BYTES)
             )
             dst_mu = sMu_base + ms * Int32(MU_OPERAND_BYTES)
-            for p in cutlass.range_constexpr(2):
-                off = (tidx * Int32(2) + Int32(p)) * Int32(16)
-                mv = cutlass.inttoptr(
-                    mu_base + Int64(off), mem_space=1, dtype=Int32
-                ).load(count=4, alignment=16, is_invariant=True)
-                cutlass.inttoptr(dst_mu + off, mem_space=3, dtype=Int32).store(
-                    mv, alignment=16
-                )
-            cute.arch.fence_proxy("async.shared", space="cta")
-            cute.arch.inline_ptx("bar.sync 1, 128;")
-            if tidx == Int32(0):
-                mbar_arrive(mu_full + ms * Int32(8))
+            mbar_mu = mu_full + ms * Int32(8)
+            cute.arch.mbarrier_arrive_and_expect_tx(
+                cute.make_ptr(Int64, mbar_mu, cutlass.AddressSpace.smem),
+                MU_OPERAND_BYTES,
+            )
+            cute.arch.inline_ptx(
+                "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [{$r0}], [{$r1}], 4096, [{$r2}];",
+                read_only_args=[dst_mu, mu_base, mbar_mu],
+            )
 
     @cute.jit
     def _run_producer_tile(
@@ -1496,11 +1528,18 @@ class Sm90VcAttentionKernel:
                 cute.arch.inline_ptx("bar.sync 1, 128;")
                 if tidx == Int32(0):
                     mbar_arrive(vt_full + vts * Int32(8))
-
-                if cutlass.const_expr(self.cfg.demean):
-                    self._load_mu_tile(
-                        vc_mu, sMu_base, mu_full, mu_empty, t, g_mu_base, bb, hh, tidx
-                    )
+                    if cutlass.const_expr(self.cfg.demean):
+                        self._load_mu_tile(
+                            vc_mu,
+                            sMu_base,
+                            mu_full,
+                            mu_empty,
+                            t,
+                            g_mu_base,
+                            bb,
+                            hh,
+                            tidx,
+                        )
 
                 vts = ks_n
                 vt_empty_par = kpar_n
@@ -1556,11 +1595,18 @@ class Sm90VcAttentionKernel:
                 cute.arch.inline_ptx("bar.sync 1, 128;")
                 if tidx == Int32(0):
                     mbar_arrive(vt_full + vts * Int32(8))
-
-                if cutlass.const_expr(self.cfg.demean):
-                    self._load_mu_tile(
-                        vc_mu, sMu_base, mu_full, mu_empty, t, g_mu_base, bb, hh, tidx
-                    )
+                    if cutlass.const_expr(self.cfg.demean):
+                        self._load_mu_tile(
+                            vc_mu,
+                            sMu_base,
+                            mu_full,
+                            mu_empty,
+                            t,
+                            g_mu_base,
+                            bb,
+                            hh,
+                            tidx,
+                        )
 
     @cute.jit
     def _step_consumer_tile(
@@ -1572,7 +1618,7 @@ class Sm90VcAttentionKernel:
         vt_par: Int32,
         g_mu_base: Int32,
         hh: Int32,
-        k_scale_base: Int32,
+        k_scale_ptr: Int64,
         row_scale: Float32,
         vc_k_scale: cute.Tensor | None,
         s_acc,
@@ -1620,21 +1666,49 @@ class Sm90VcAttentionKernel:
         tm1 = t - Int32(1)
         tile_scale = row_scale
         if cutlass.const_expr(self.cfg.is_qk8):
-            tile_scale = row_scale * Float32(vc_k_scale[(hh, k_scale_base + t)])
+            tile_scale = row_scale * cutlass.inttoptr(
+                k_scale_ptr + Int64(t) * Int64(4), mem_space=1, dtype=Float32
+            ).load(alignment=4, is_invariant=True)
 
         mbar_wait(k_full + ks * Int32(8), k_par)
         mbar_wait(vt_full + vts * Int32(8), vt_par)
         sK_cur = sK_base + ks * Int32(self.cfg.k_stage_bytes)
         sVt_cur = sVt_base + vts * Int32(V_STAGE_BYTES)
 
-        rsum0, rsum1 = self._issue_qk_and_pv(
-            s_acc, o_regs, p_regs, desc_q0, desc_q1, sK_cur, sVt_cur, desc_ones
+        # Commit 1: QK(t), Commit 2: PV(t-1) + RowSum(t-1) with precomputed descriptors.
+        desc_vt = make_wgmma_desc(sVt_cur, 16, 1024, 1)
+        db_vt = [desc_vt + Int64(vf * 2) for vf in range(4)]
+        self._issue_qk(s_acc, desc_q0, desc_q1, sK_cur)
+        o_vals, rsum0, rsum1 = _wgmma_rs_pv_asm(
+            [o_regs[i] for i in range(64)],
+            [p_regs[i] for i in range(16)],
+            db_vt,
+            desc_ones,
+            init_zero=False,
         )
+        for i in cutlass.range_constexpr(64):
+            o_regs[i] = o_vals[i]
 
-        cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+        cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 1;")
         if lane_in_wg == Int32(0):
             mbar_arrive(k_empty + ks * Int32(8))
+
+        y0, y1, new_m0, new_m1 = self._softmax_stage1(
+            s_acc, m0, m1, tile_scale, qlane, False, apply_tail
+        )
+        cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+        if lane_in_wg == Int32(0):
             mbar_arrive(vt_empty + vts * Int32(8))
+        for vf in cutlass.range_constexpr(4):
+            for half in cutlass.range_constexpr(2):
+                nt0 = vf * 4 + half * 2
+                nt1 = nt0 + 1
+                p_regs[vf * 4 + half * 2 + 0] = cute.arch.prmt(
+                    y0[nt0], y0[nt1], Int32(0x6420)
+                )
+                p_regs[vf * 4 + half * 2 + 1] = cute.arch.prmt(
+                    y1[nt0], y1[nt1], Int32(0x6420)
+                )
 
         if cutlass.const_expr(self.cfg.demean):
             if (tm1 >= Int32(8)) & ((tm1 & Int32(7)) == Int32(0)):
@@ -1704,10 +1778,6 @@ class Sm90VcAttentionKernel:
                 m0_acc = m0
                 m1_acc = m1
                 o_regs.fill(0.0)
-
-        new_m0, new_m1 = self._softmax_expcast(
-            s_acc, p_regs, m0, m1, tile_scale, qlane, False, apply_tail
-        )
 
         if cute.arch.vote_any_sync((new_m0 != m0) | (new_m1 != m1)):
             acc_scale0 = cute.math.exp2(m0 - new_m0, fastmath=True)
@@ -1786,6 +1856,11 @@ class Sm90VcAttentionKernel:
             q_slot = bb * num_q_tiles + qt
             row_scale = row_scale * Float32(vc_q_scale[(hh, q_slot)])
         k_scale_base = bb * Int32(self.cfg.num_total_tiles)
+        k_scale_ptr = Int64(0)
+        if cutlass.const_expr(self.cfg.is_qk8):
+            k_scale_ptr = Int64(vc_k_scale.iterator.toint()) + Int64(
+                hh * vc_k_scale.shape[1] + k_scale_base
+            ) * Int64(4)
 
         q_wg_off = wg_c * Int32(8192)
         desc_q0 = make_wgmma_desc(sQ_base + q_wg_off, 16, 1024, 1)
@@ -1877,7 +1952,7 @@ class Sm90VcAttentionKernel:
                 vt_par,
                 g_mu_base,
                 hh,
-                k_scale_base,
+                k_scale_ptr,
                 row_scale,
                 vc_k_scale,
                 s_acc,
@@ -1939,7 +2014,7 @@ class Sm90VcAttentionKernel:
                 vt_par,
                 g_mu_base,
                 hh,
-                k_scale_base,
+                k_scale_ptr,
                 row_scale,
                 vc_k_scale,
                 s_acc,
@@ -2206,10 +2281,7 @@ class Sm90VcAttentionKernel:
 
         # Disjoint producer/consumer branches so ptxas honors setmaxnreg.
         if wg_idx == Int32(0):
-            if cutlass.const_expr(self.cfg.demean):
-                cute.arch.inline_ptx("setmaxnreg.dec.sync.aligned.u32 64;")
-            else:
-                cute.arch.inline_ptx("setmaxnreg.dec.sync.aligned.u32 56;")
+            cute.arch.inline_ptx("setmaxnreg.dec.sync.aligned.u32 72;")
             if cutlass.const_expr(self.cfg.is_persistent):
                 grid_x, _, _ = cute.arch.grid_dim()
                 cta_tile = cta_idx
@@ -2247,10 +2319,7 @@ class Sm90VcAttentionKernel:
                     tma_v,
                 )
         else:
-            if cutlass.const_expr(self.cfg.demean):
-                cute.arch.inline_ptx("setmaxnreg.inc.sync.aligned.u32 216;")
-            else:
-                cute.arch.inline_ptx("setmaxnreg.inc.sync.aligned.u32 224;")
+            cute.arch.inline_ptx("setmaxnreg.inc.sync.aligned.u32 200;")
             if cutlass.const_expr(isinstance(softmax_scale, cute.Tensor)):
                 scale_log2 = Float32(softmax_scale[Int32(0)]) * Float32(LOG2E)
             else:
