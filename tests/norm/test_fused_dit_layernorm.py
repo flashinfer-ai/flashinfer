@@ -764,3 +764,75 @@ def test_error_pre_allocated_wrong_shape():
             epsilon=EPSILON,
             norm_out=wrong_norm_out,
         )
+
+
+# ---------------------------------------------------------------------------
+# Regression: 64-bit batch_offset arithmetic when batch_offset > INT32_MAX
+# ---------------------------------------------------------------------------
+
+
+def test_large_batch_offset_exceeds_int32():
+    """Verify batch_offset does not overflow int32 when (B - 1) * S * (H // 2) > INT32_MAX."""
+    device = torch.device("cuda")
+    batch_size, seq_len = 44, 32768
+    assert (batch_size - 1) * seq_len * (HIDDEN_DIM // 2) > (1 << 31) - 1
+
+    # input_tensor (reused as residual_out), norm_out, and temb (6x input size) in BF16
+    required_bytes = batch_size * seq_len * (6 + 2) * HIDDEN_DIM * 2 + (2 << 30)
+    torch.cuda.empty_cache()
+    free_bytes, _ = torch.cuda.mem_get_info(device)
+    if free_bytes < required_bytes:
+        pytest.skip(
+            f"Requires ~{required_bytes / (1 << 30):.1f} GiB free GPU memory to exceed "
+            f"int32 batch_offset, only {free_bytes / (1 << 30):.1f} GiB available"
+        )
+
+    input_tensor = None
+    temb = None
+    scale = None
+    shift = None
+    res_out = None
+    norm_out = None
+    try:
+        input_tensor = torch.zeros(
+            (batch_size, seq_len, HIDDEN_DIM), dtype=torch.bfloat16, device=device
+        )
+        half = HIDDEN_DIM // 2
+        input_tensor[-1, 0, :half] = 1.0
+        input_tensor[-1, 0, half:] = -1.0
+
+        temb = torch.zeros(
+            (batch_size, seq_len, 6, HIDDEN_DIM), dtype=torch.bfloat16, device=device
+        )
+        scale = temb.chunk(6, dim=2)[0].squeeze(2)
+        shift = temb.chunk(6, dim=2)[1].squeeze(2)
+        scale_bias = torch.zeros(HIDDEN_DIM, dtype=torch.float32, device=device)
+        shift_bias = torch.full((HIDDEN_DIM,), 0.5, dtype=torch.float32, device=device)
+        norm_out = torch.empty_like(input_tensor)
+
+        res_out, norm_out = fused_dit_residual_layernorm_scale_shift(
+            input_tensor,
+            scale,
+            shift,
+            scale_bias=scale_bias,
+            shift_bias=shift_bias,
+            epsilon=EPSILON,
+            residual_out=input_tensor,
+            norm_out=norm_out,
+        )
+        torch.cuda.synchronize()
+
+        expected_res = torch.empty(HIDDEN_DIM, dtype=torch.float32, device=device)
+        expected_res[:half] = 1.0
+        expected_res[half:] = -1.0
+        expected_norm = expected_res + 0.5
+
+        torch.testing.assert_close(
+            res_out[-1, 0].float(), expected_res, rtol=1.6e-2, atol=1e-5
+        )
+        torch.testing.assert_close(
+            norm_out[-1, 0].float(), expected_norm, rtol=1.6e-2, atol=1e-5
+        )
+    finally:
+        del input_tensor, temb, scale, shift, res_out, norm_out
+        torch.cuda.empty_cache()
