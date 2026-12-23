@@ -35,8 +35,11 @@ class _CudaMetadata(torch.Tensor):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("group", [1, 2, 4, 8, 16])
-@pytest.mark.parametrize("backend", [92400, 92700])
-def test_hopper_direct_half_batch_eligibility(monkeypatch, dtype, group, backend):
+@pytest.mark.parametrize("backend", [92400, 92500, 92700])
+@pytest.mark.parametrize("heads", [(64, 64), (128, 128), (192, 128), (256, 256)])
+def test_hopper_direct_half_batch_eligibility(
+    monkeypatch, dtype, group, backend, heads
+):
     monkeypatch.setattr(prefill, "CUDNN_AVAILABLE", True)
     monkeypatch.setattr(
         prefill,
@@ -50,8 +53,9 @@ def test_hopper_direct_half_batch_eligibility(monkeypatch, dtype, group, backend
         ptr = torch.tensor([0, 256, 512], dtype=torch.int32).as_subclass(_CudaMetadata)
         meta = prefill._PrefillMetadata(
             256, 4096, False, False, batch_offsets_q=ptr, batch_offsets_k=ptr
-        ).resolve_from_plan(dtype, 32, 32 // group, 256, 256)
-        assert meta._bounded_batch
+        ).resolve_from_plan(dtype, 32, 32 // group, *heads)
+        # Below D256, 9.24 keeps the single 4096-batch graph.
+        assert meta._bounded_batch == (heads == (256, 256) or backend >= 92500)
         assert meta._token_offsets
         assert not meta._bounded_ragged
         assert meta.cu_seq_lens_q is ptr
