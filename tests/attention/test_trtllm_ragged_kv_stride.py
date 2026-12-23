@@ -108,7 +108,7 @@ def _pack_rows(
     )
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_kv_large_stride_overflow():
     """Ragged KV with numel > int32 max should not poison the TMA batch stride."""
     device = torch.device("cuda")
@@ -157,7 +157,7 @@ def test_trtllm_ragged_kv_large_stride_overflow():
     assert output.shape == (total_q, num_heads, head_dim_vo)
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_kv_positive_stride_wrap_matches_cutlass():
     """A positive int32 wraparound must not become a fake ragged batch stride."""
     device = torch.device("cuda")
@@ -266,7 +266,7 @@ def _empty_kv_case(device: torch.device):
     return q, k, v, q_lens, kv_lens, q_indptr, kv_indptr
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_empty_kv_rows_are_neutral_and_match_compacted_call():
     """Rows with query tokens and no KV tokens must contribute out=0, lse=-inf."""
     device = torch.device("cuda")
@@ -340,7 +340,7 @@ def test_trtllm_ragged_empty_kv_rows_are_neutral_and_match_compacted_call():
         )
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_empty_kv_rows_explicit_check_matches_cpu_mirror_path():
     """Explicit device checks retain the CPU-mirror path's neutral semantics."""
     device = torch.device("cuda")
@@ -373,7 +373,7 @@ def test_trtllm_ragged_empty_kv_rows_explicit_check_matches_cpu_mirror_path():
 
 
 @pytest.mark.parametrize("skip_value", [None, True])
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_default_and_explicit_skip_match_checked_path(
     monkeypatch, skip_value
 ):
@@ -423,7 +423,7 @@ def test_trtllm_ragged_default_and_explicit_skip_match_checked_path(
 
 @pytest.mark.parametrize("backend", ["trtllm-gen", "cute-dsl"])
 @pytest.mark.parametrize("skip_value", [None, True, False])
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_cpu_mirrors_override_explicit_skip(backend, skip_value):
     device = torch.device("cuda")
     _require_trtllm_ragged(device)
@@ -463,7 +463,7 @@ def test_trtllm_ragged_cpu_mirrors_override_explicit_skip(backend, skip_value):
 
 
 @pytest.mark.parametrize("row_validation_mode", ["cpu_mirrors", "explicit_check"])
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_all_empty_kv_rows_with_queries_are_neutral(
     row_validation_mode,
 ):
@@ -520,7 +520,7 @@ def test_trtllm_ragged_all_empty_kv_rows_with_queries_are_neutral(
     assert torch.isneginf(lse_out).all()
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_explicit_check_capture_without_cpu_lens_raises(monkeypatch):
     """Capture without CPU seq-len mirrors must refuse to launch.
 
@@ -581,7 +581,7 @@ def test_trtllm_ragged_explicit_check_capture_without_cpu_lens_raises(monkeypatc
         )
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_capture_q_empty_row_explicit_check_needs_cpu_mirrors(
     monkeypatch,
 ):
@@ -646,7 +646,7 @@ def test_trtllm_ragged_capture_q_empty_row_explicit_check_needs_cpu_mirrors(
 @pytest.mark.parametrize(
     "row_activity_mode", ["default", "assumed_active", "cpu_mirrors"]
 )
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_all_active_cuda_graph_capture_replay(row_activity_mode):
     """Trusted row metadata lets an active batch capture and replay.
 
@@ -758,7 +758,7 @@ def _stub_cute_dsl_kernel(monkeypatch) -> list:
 
 
 @pytest.mark.parametrize("skip_value", [None, True, False])
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_cute_dsl_mirror_validation_shared(skip_value):
     """CPU-mirror validation must also fire on the cute-dsl backend.
 
@@ -803,7 +803,7 @@ def test_trtllm_ragged_cute_dsl_mirror_validation_shared(skip_value):
         )
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_cute_dsl_empty_kv_rows_neutralized_before_launch(monkeypatch):
     """cute-dsl neutral-fill touches only inactive rows and launches once.
 
@@ -863,7 +863,7 @@ def test_trtllm_ragged_cute_dsl_empty_kv_rows_neutralized_before_launch(monkeypa
             assert torch.isneginf(lse_out[q_start:q_end]).all()
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_cute_dsl_all_empty_rows_skip_launch(monkeypatch):
     """All-inactive cute-dsl batches are zero-filled without a launch."""
     device = torch.device("cuda")
@@ -913,7 +913,7 @@ def test_trtllm_ragged_cute_dsl_all_empty_rows_skip_launch(monkeypatch):
     assert torch.isneginf(lse_out).all()
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_cute_dsl_all_empty_rows_capture_records_launch(monkeypatch):
     """Under CUDA graph capture, the launch must still be recorded even when
     the plan-time mirrors report an all-inactive batch. Otherwise a later
@@ -975,7 +975,7 @@ def test_trtllm_ragged_cute_dsl_all_empty_rows_capture_records_launch(monkeypatc
     assert torch.isneginf(lse_out).all()
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_cute_dsl_empty_kv_rows_match_compacted_call():
     """Real-kernel companion: neutral rows plus parity with a compacted call."""
     device = torch.device("cuda")
@@ -1040,7 +1040,7 @@ def test_trtllm_ragged_cute_dsl_empty_kv_rows_match_compacted_call():
         )
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_cute_dsl_wrapper_graph_capture_with_empty_rows():
     """Wrapper cute-dsl route: plan-time mirrors, zero-length rows, CUDA graph.
 
@@ -1163,7 +1163,7 @@ def test_trtllm_ragged_cute_dsl_wrapper_graph_capture_with_empty_rows():
         pytest.param([2, 2, 2], [4, 2, 2], [2, 2, 2], [4, 4, 0], id="active-to-mixed"),
     ],
 )
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_trtllm_ragged_cute_dsl_wrapper_graph_replan(
     capture_q_lens, capture_kv_lens, replay_q_lens, replay_kv_lens
 ):
