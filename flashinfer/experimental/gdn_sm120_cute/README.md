@@ -45,9 +45,12 @@ is qualified. Captured plans are not evicted or cleared: a captured graph can
 still reference their device tensors. A future eviction policy must retain plans
 for every graph that still uses them; see tracking issue #7118.
 
-Linear/raw gates, absent gates, logits, checkpoints, state pools, non-FP32 state,
+Linear/raw gates, absent gates, logits, state pools, non-FP32 recurrent state,
 other GPU configurations and unsupported shapes fall back to the official
-FlashInfer implementation. Checkpoint capacity retains the official contract
+FlashInfer implementation. Internal prefill checkpoints (`state_checkpoints`,
+`checkpoint_cu_starts`, `checkpoint_every_n_tokens` as a positive multiple of
+64, in FP32/BF16/FP16) are emitted directly inside the V64/V128 consumer loop
+for both non-CP and CP paths, retaining the official capacity contract
 `sum(seq_len_i // interval)` and the `checkpoint_cu_starts` caller precondition;
 there is no aggregate ceil bound. In particular `[100]`, `[64,32]`, `[200,200]`
 at interval64 require 1, 1 and 6 checkpoints respectively.

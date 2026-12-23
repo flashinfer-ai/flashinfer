@@ -363,3 +363,134 @@ def test_full_chunks_cache_switch(backend, dtype, index_dtype, full_first):
         for x, y, ref in zip(actual, generic, expected, strict=False):
             _assert_relative(x, ref)
             torch.testing.assert_close(x, y, rtol=1e-3, atol=1e-4)
+
+
+def _reference_with_checkpoints(
+    q, k, v, alpha, beta, initial, lengths, scale, every: int
+):
+    """Independent FP64 token recurrence also returning checkpoints every `every` tokens."""
+    heads = v.shape[1]
+    q = q.double().repeat_interleave(heads // q.shape[1], dim=1)
+    k = k.double().repeat_interleave(heads // k.shape[1], dim=1)
+    v = v.double()
+    outputs, states, checkpoints = [], [], []
+    offset = 0
+    for seq, length in enumerate(lengths):
+        state = initial[seq].double().clone()
+        for step in range(length):
+            token = offset + step
+            state = state * alpha[token, :, None, None].double()
+            prediction = torch.einsum("hvk,hk->hv", state, k[token])
+            delta = beta[token, :, None].double() * (v[token] - prediction)
+            state = state + delta[:, :, None] * k[token, :, None, :]
+            outputs.append(scale * torch.einsum("hvk,hk->hv", state, q[token]))
+            if every > 0 and (step + 1) % every == 0:
+                checkpoints.append(state.clone())
+        states.append(state)
+        offset += length
+    output = torch.stack(outputs) if outputs else v.new_empty((0, heads, 128))
+    ckpts = (
+        torch.stack(checkpoints)
+        if checkpoints
+        else initial.new_empty((0, heads, 128, 128), dtype=torch.float64)
+    )
+    return output, torch.stack(states), ckpts
+
+
+@pytest.mark.parametrize(
+    "lengths,every",
+    [((100,), 64), ((64, 32), 64), ((200, 200), 64), ((32,), 64), ((65, 130), 32)],
+)
+@pytest.mark.parametrize("ckpt_dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("cp", [False, True])
+@pytest.mark.parametrize("consumer_v_tile", [64, 128])
+@torch.inference_mode()
+def test_qla_cute_checkpoints(lengths, every, ckpt_dtype, cp, consumer_v_tile):
+    """Internal prefill checkpoint emission in FusedForward32/128 (non-CP & CP)."""
+    if not torch.cuda.is_available() or get_compute_capability(
+        torch.device("cuda")
+    ) != (12, 0):
+        pytest.skip("CuTe FlashQLA forward requires SM120")
+    from flashinfer.experimental.gdn_sm120_cute._api import (
+        chunk_gated_delta_rule,
+        build_plan,
+    )
+
+    torch.manual_seed(7118)
+    total = sum(lengths)
+    hq, hv = 2, 6
+    q, k = [
+        torch.nn.functional.normalize(
+            torch.randn(1, total, hq, 128, device="cuda"), dim=-1
+        ).bfloat16()
+        for _ in range(2)
+    ]
+    v = torch.randn(1, total, hv, 128, device="cuda", dtype=torch.bfloat16)
+    g = torch.nn.functional.logsigmoid(torch.randn(1, total, hv, device="cuda")) / 16
+    beta = torch.rand_like(g)
+    initial = torch.randn(
+        len(lengths), hv, 128, 128, device="cuda", dtype=torch.float32
+    )
+    cu = torch.tensor(
+        [0, *torch.tensor(lengths).cumsum(0).tolist()], device="cuda", dtype=torch.int64
+    )
+    counts = [n // every for n in lengths]
+    starts = [0]
+    for c in counts:
+        starts.append(starts[-1] + c)
+    ckpt_cu_starts = torch.tensor(starts, device="cuda", dtype=torch.int64)
+    # NaN-fill ensures any skipped checkpoint write fails immediately.
+    ckpts = torch.full(
+        (sum(counts), hv, 128, 128), float("nan"), device="cuda", dtype=ckpt_dtype
+    )
+
+    plan = build_plan(lengths, hv, q.device, torch.int64, False)
+    if cp:
+        segments = []
+        ranges = []
+        offset = 0
+        for seq, length in enumerate(lengths):
+            first = len(segments)
+            end = offset + length
+            for token in range(offset, end, 32):
+                segments.append(
+                    (token, min(token + 32, end), seq, int(token + 32 >= end))
+                )
+            ranges.append((first, len(segments)))
+            offset = end
+        plan.segments = torch.tensor(segments, device=q.device, dtype=torch.int64)
+        plan.ranges = torch.tensor(ranges, device=q.device, dtype=torch.int64)
+        plan.use_cp = True
+
+    actual, final = chunk_gated_delta_rule(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial_state=initial,
+        output_final_state=True,
+        cu_seqlens=cu,
+        state_v_first=True,
+        plan=plan,
+        consumer_v_tile=consumer_v_tile,
+        state_checkpoints=ckpts,
+        checkpoint_cu_starts=ckpt_cu_starts,
+        checkpoint_every_n_tokens=every,
+    )
+    expected_o, expected_s, expected_ckpts = _reference_with_checkpoints(
+        q[0],
+        k[0],
+        v[0],
+        g[0].double().exp(),
+        beta[0],
+        initial,
+        lengths,
+        128**-0.5,
+        every,
+    )
+    _assert_relative(actual[0], expected_o)
+    _assert_relative(final, expected_s)
+    if sum(counts) > 0:
+        assert torch.isfinite(ckpts).all()
+        _assert_relative(ckpts, expected_ckpts)
