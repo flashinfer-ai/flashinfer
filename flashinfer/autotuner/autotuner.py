@@ -234,21 +234,35 @@ class _WinnerSourceDict(dict):
     file has not received yet. Reads are the plain ``dict`` methods.
     """
 
-    __slots__ = ("_file_key_generations", "_next_generation")
+    __slots__ = ("_file_key_generations", "_next_generation", "_by_key_fields")
 
     def __init__(self, file_key_generations: dict[str, int] | None = None):
         super().__init__()
         self._file_key_generations = file_key_generations
         self._next_generation = itertools.count(1)
+        self._by_key_fields: dict[Any, set[Any]] = {}
+
+    def keys_with_fields(self, key_fields: Any) -> list[Any]:
+        return list(self._by_key_fields.get(key_fields, ()))
 
     def _track_file_key(self, key, *, add: bool) -> None:
+        key_fields = getattr(key, "key_fields", None)
+        if key_fields is not None:
+            if add:
+                self._by_key_fields.setdefault(key_fields, set()).add(key)
+            else:
+                bucket = self._by_key_fields.get(key_fields)
+                if bucket is not None:
+                    bucket.discard(key)
+                    if not bucket:
+                        self._by_key_fields.pop(key_fields, None)
         if self._file_key_generations is None:
             return
         file_key = getattr(key, "file_key", None)
         if file_key is not None:
             if add:
                 self._file_key_generations[file_key] = next(self._next_generation)
-            else:
+            elif key_fields is None or key_fields not in self._by_key_fields:
                 self._file_key_generations.pop(file_key, None)
 
     def __setitem__(self, key, value):
@@ -270,6 +284,7 @@ class _WinnerSourceDict(dict):
 
     def clear(self):
         super().clear()
+        self._by_key_fields.clear()
         if self._file_key_generations is not None:
             self._file_key_generations.clear()
         _advance_winner_sources_generation()
@@ -1825,17 +1840,36 @@ def autotune(
     # overwritten on exit is decided by save_configs at save time (it
     # re-reads the file, so a heal or replacement by another process is
     # re-evaluated).
+    saved_namespaces: tuple[dict[str, dict[str, Any]], set[str]] | None = None
     if cache is not None:
+        cache_abs = os.path.abspath(cache)
         with tuner._lock:
+            if any(p != cache_abs for p in tuner._active_cache_tokens.values()):
+                saved_namespaces = (
+                    copy.deepcopy(tuner._namespaced_records),
+                    set(tuner._dirty_namespaces),
+                )
+                if tuner._dirty:
+                    for token, token_path in tuner._active_cache_tokens.items():
+                        if token_path != cache_abs:
+                            tuner._dirty_cache_tokens.add(token)
             tuner._namespaced_records.clear()
             tuner._dirty_namespaces.clear()
             tuner._logged_file_hits.clear()
-        if os.path.isfile(cache):
-            tuner.load_configs(cache)
-        else:
-            tuner._observe_cache_generation(cache, None)
-            if tune_mode:
-                _log_cold_cache_hint(os.path.abspath(cache))
+        try:
+            if os.path.isfile(cache):
+                tuner.load_configs(cache)
+            else:
+                tuner._observe_cache_generation(cache, None)
+                if tune_mode:
+                    _log_cold_cache_hint(cache_abs)
+        except BaseException:
+            if saved_namespaces is not None:
+                with tuner._lock:
+                    tuner._namespaced_records, tuner._dirty_namespaces = (
+                        saved_namespaces
+                    )
+            raise
 
     # Push skip_ops onto per-thread stack.  Each entry is the cumulative
     # union so that _effective_skip_ops is an O(1) read from the top.
@@ -1899,16 +1933,29 @@ def autotune(
     # Reference-counted tuning mode: is_tuning_mode stays True as long as
     # at least one autotune(True) context is active, even if an
     # autotune(False) context overlaps on another thread.
+    cache_token: object | None = None
     try:
         with tuner._lock:
             if tune_mode:
                 tuner._active_tuning_contexts += 1
+                if cache is not None:
+                    cache_token = object()
+                    tuner._active_cache_tokens[cache_token] = os.path.abspath(cache)
             old_mode = tuner.is_tuning_mode
             tuner.is_tuning_mode = tuner._active_tuning_contexts > 0
             autotune_enabled = tune_mode and not old_mode
         if autotune_enabled:
             logger.info("[Autotuner]: Autotuning process starts ...")
     except BaseException:
+        if cache_token is not None or saved_namespaces is not None:
+            with tuner._lock:
+                if cache_token is not None:
+                    tuner._active_cache_tokens.pop(cache_token, None)
+                    tuner._dirty_cache_tokens.discard(cache_token)
+                if saved_namespaces is not None:
+                    tuner._namespaced_records, tuner._dirty_namespaces = (
+                        saved_namespaces
+                    )
         _tuning_scope.reset(scope_token)
         if pushed_tactic_overrides:
             tactic_overrides_stack.pop()
@@ -1925,10 +1972,15 @@ def autotune(
             yield
     finally:
         _tuning_scope.reset(scope_token)
+        should_save = False
         with tuner._lock:
             if tune_mode:
                 tuner._active_tuning_contexts -= 1
             tuner.is_tuning_mode = tuner._active_tuning_contexts > 0
+            if cache_token is not None:
+                tuner._active_cache_tokens.pop(cache_token, None)
+                should_save = tuner._dirty or cache_token in tuner._dirty_cache_tokens
+                tuner._dirty_cache_tokens.discard(cache_token)
 
         # Pop the overrides we pushed (thread-local, no lock needed).
         if pushed_tactic_overrides:
@@ -1944,12 +1996,20 @@ def autotune(
             logger.info("[Autotuner]: Autotuning process ends")
 
         # Save configs on exit when tuning with a cache path, but only if
-        # new profiling results were added this session.  save_configs
-        # itself refuses to overwrite a file that belongs to a genuinely
-        # different environment, and replaces one whose recorded
-        # environment is indeterminate.
-        if cache is not None and tune_mode and tuner._dirty:
-            tuner.save_configs(cache)
+        # new profiling results were added this session (including before an
+        # inner cache context cleared _dirty).  save_configs itself refuses
+        # to overwrite a file that belongs to a genuinely different
+        # environment, and replaces one whose recorded environment is
+        # indeterminate.
+        try:
+            if cache is not None and tune_mode and should_save:
+                tuner.save_configs(cache)
+        finally:
+            if saved_namespaces is not None:
+                with tuner._lock:
+                    tuner._namespaced_records, tuner._dirty_namespaces = (
+                        saved_namespaces
+                    )
 
 
 # Thread-local "currently inside the per-tactic measurement window" flag.
@@ -2969,6 +3029,10 @@ class AutoTuner:
         self._dirty_namespaces: set[str] = set()
         # File generation observed at cache-context entry or explicit load.
         self._observed_cache_generations: dict[str, str | None] = {}
+        # Active autotune(True, cache=...) contexts (token -> abs path) and
+        # those that observed dirty state before another path's save cleared it.
+        self._active_cache_tokens: dict[object, str] = {}
+        self._dirty_cache_tokens: set[object] = set()
 
         # Per-thread stack of (tuning_buckets, round_up,
         # cuda_graph_profile_replays) overrides set by
@@ -5343,27 +5407,34 @@ class AutoTuner:
         identity = self._winner_cache_identity()
         store = self._active_managed_store
         keep = self._keep_listed_record(custom_op) if store is not None else None
-        rejected_file_keys: set[str] = set()
+        retired_key_fields: set[tuple[Any, ...]] = set()
         for runner in runners:
             # Older runners may include exact dimensions in their extras.
-            # Retire both the lookup key and the synthesized bucket's key.
-            keys = {
-                self._get_cache_key(
+            # Retire the lookup key, the synthesized bucket's key, and any
+            # read-only legacy alias keys so a restart cannot revive them.
+            keys = set()
+            legacy = getattr(runner, "legacy_cache_key_extras", None)
+            for tensors in (inputs, profile_inputs):
+                if tensors is None:
+                    continue
+                key = self._get_cache_key(
                     custom_op,
                     runner,
                     input_shapes,
                     tuning_config,
                     runner.get_cache_key_extras(tensors),
                 )
-                for tensors in (inputs, profile_inputs)
-                if tensors is not None
-            }
+                keys.add(key)
+                if legacy is not None:
+                    for extras in legacy(tensors):
+                        keys.add(replace(key, extras=extras))
             for key in keys:
                 winners.pop(key, None)
                 ranked.pop(key, None)
                 self._profiling_cache_policies.pop((identity, key), None)
                 self._profiling_cache_selections.pop((identity, key), None)
                 self._profiling_cache_candidates.pop((identity, key), None)
+                retired_key_fields.add(key.key_fields)
                 if identity is None:
                     self._file_configs.pop(key.file_key, None)
                     self._file_config_policies.pop(key.file_key, None)
@@ -5377,7 +5448,6 @@ class AutoTuner:
                     self._rejected_file_keys.setdefault(identity, set()).add(
                         key.file_key
                     )
-                    rejected_file_keys.add(key.file_key)
                 if store is not None:
                     self._managed_decoded.pop(
                         (str(store.root), store.env_hash, key.key_fields), None
@@ -5386,11 +5456,27 @@ class AutoTuner:
                     # readers until publish atomically overwrites the file.
                     if key.file_key != republish_key:
                         store.discard(key.file_key, keep=keep)
-        if rejected_file_keys:
-            # Retire other runner_hash instances of the same file_key in this identity.
-            for table in (winners, ranked):
-                for alias_key in [k for k in table if k.file_key in rejected_file_keys]:
-                    table.pop(alias_key, None)
+        if retired_key_fields:
+            # Retire other runner_hash instances of the same key_fields in this identity.
+            winner_aliases = (
+                [
+                    alias_key
+                    for kf in retired_key_fields
+                    for alias_key in winners.keys_with_fields(kf)
+                ]
+                if isinstance(winners, _WinnerSourceDict)
+                else [k for k in winners if k.key_fields in retired_key_fields]
+            )
+            for alias_key in winner_aliases:
+                winners.pop(alias_key, None)
+                self._profiling_cache_policies.pop((identity, alias_key), None)
+                self._profiling_cache_selections.pop((identity, alias_key), None)
+                self._profiling_cache_candidates.pop((identity, alias_key), None)
+            if ranked:
+                for alias_key in [
+                    k for k in ranked if k.key_fields in retired_key_fields
+                ]:
+                    ranked.pop(alias_key, None)
                     self._profiling_cache_policies.pop((identity, alias_key), None)
                     self._profiling_cache_selections.pop((identity, alias_key), None)
                     self._profiling_cache_candidates.pop((identity, alias_key), None)
@@ -6751,8 +6837,8 @@ class AutoTuner:
         saved to this file, which yields to a different loaded entry). This
         ensures the saved file is always a complete, self-contained config. A
         loaded entry does
-        not replace an entry another writer saved over it in this file since
-        this process loaded it from there. Entries include their
+        not replace or revive an entry another writer changed or removed in
+        this file since this process loaded or saved it there. Entries include their
         replay/L2 measurement policy when known, so tuning can reuse results
         measured under the same policy. Legacy entries without provenance are
         treated as hot-L2 measurements.
@@ -6791,6 +6877,9 @@ class AutoTuner:
                 model(inputs)
             AutoTuner.get().save_configs("/path/to/config.json")
         """
+        # A blocklist loaded after load_configs() must drop listed entries
+        # even if save_configs() runs before any search_cache() lookup.
+        self._drop_blocklisted_file_configs("previously loaded cache files")
         with self._lock:
             seq_at_snapshot = self._dirty_seq
             configs: dict[str, Any] = {}
@@ -6807,7 +6896,7 @@ class AutoTuner:
             }
             unsaved_tuned_file_keys = frozenset(unsaved_tuned_generations)
             loaded_here = dict(self._loaded_file_entries.get(abs_path, {}))
-            blocklisted_file_keys = frozenset(self._blocklisted_file_keys)
+            blocklisted_file_keys = set(self._blocklisted_file_keys)
 
             # Include previously loaded file configs as a base
             for file_key, (runner_name, tactic) in self._file_configs.items():
@@ -6844,6 +6933,7 @@ class AutoTuner:
                 ):
                     if is_unsaved:
                         blocked_unsaved.add(file_key)
+                    blocklisted_file_keys.add(file_key)
                     continue
 
                 # Store runner class name (not positional index) for robustness
@@ -6953,13 +7043,14 @@ class AutoTuner:
                     disk_configs.pop(file_key, None)
                 written_entries = {}
                 for file_key, value in configs.items():
-                    # Another writer saved this key here since this process
-                    # loaded or last saved it in this file: keep that entry.
+                    # Another writer changed or removed this key here since
+                    # this process loaded or last saved it in this file: keep
+                    # that change.
                     seen = loaded_here.get(file_key)
                     if (
                         file_key not in unsaved_tuned_file_keys
                         and seen is not None
-                        and disk_configs.get(file_key, seen) != seen
+                        and disk_configs.get(file_key) != seen
                     ):
                         continue
                     disk_configs[file_key] = value
@@ -7069,6 +7160,17 @@ class AutoTuner:
                         self._file_config_selections[file_key] = dict(selection)
             # Only clear dirty if no new results arrived during the save.
             if self._dirty_seq == seq_at_snapshot:
+                if self._dirty and (
+                    unsaved_tuned_file_keys
+                    or invalidated_file_keys
+                    or blocklisted_file_keys
+                ):
+                    # Enclosing autotune(True, cache=...) contexts for other
+                    # paths still need to save tactic/invalidation changes
+                    # after this save clears _dirty.
+                    for token, token_path in self._active_cache_tokens.items():
+                        if token_path != abs_path:
+                            self._dirty_cache_tokens.add(token)
                 self._dirty = False
                 self._dirty_namespaces.difference_update(dirty_namespaces)
             self._observed_cache_generations[abs_path] = new_generation
@@ -7442,7 +7544,16 @@ class AutoTuner:
             self._rejected_file_keys.clear()
             self._namespaced_records.clear()
             self._dirty_namespaces.clear()
-            self._observed_cache_generations.clear()
+            active_cache_paths = set(self._active_cache_tokens.values())
+            if active_cache_paths:
+                self._observed_cache_generations = {
+                    p: g
+                    for p, g in self._observed_cache_generations.items()
+                    if p in active_cache_paths
+                }
+            else:
+                self._observed_cache_generations.clear()
+            self._dirty_cache_tokens.clear()
             self._logged_file_hits.clear()
             self._logged_cache_miss_oor.clear()
             self._tune_data_memo.clear()

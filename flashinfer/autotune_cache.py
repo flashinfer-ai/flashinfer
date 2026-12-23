@@ -441,8 +441,8 @@ class ManagedAutotuneCache:
         self.env_dir = root / _SCHEMA / self.env_hash
         self.entries_dir = self.env_dir / "entries"
         # Positive/negative lookup memos: at most one filesystem probe per
-        # key per process.  A concurrent process's publish becomes visible
-        # on the next attach.
+        # key until refreshed.  A concurrent process's publish becomes visible
+        # after autotune_v2_reload() (or AutoTuner.clear_cache()).
         self._hits: Dict[str, _ManagedCacheRecord] = {}
         self._missing: Set[str] = set()
 
@@ -881,6 +881,7 @@ def autotune_v2_reload() -> None:
         raise RuntimeError("reload inside a context-scoped cache is not supported")
     with tuner._lock:
         tuner.profiling_cache.clear()
+        tuner._saved_tuned_generations.clear()
         tuner._ranked_tactics_cache.clear()
         tuner._ranked_tactics_partitions.clear()
         tuner._winner_partitions.clear()

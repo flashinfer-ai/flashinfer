@@ -889,6 +889,329 @@ class TestSaveKeepsAnotherWritersEntry:
         with open(other) as f:
             assert json.load(f)[key]["ns"] == {"k": 1}
 
+    @pytest.mark.cpu_only
+    def test_loaded_entry_does_not_revive_removed_key(self, tmp_path):
+        """A key removed from the same existing cache file by another writer is
+        not brought back by a stale loaded entry or already-saved winner."""
+        path = str(tmp_path / "cache.json")
+        runner = FakeRunnerA()
+        inputs = [torch.zeros(10, 20)]
+        writer = self._process()
+        self._save(writer, path, "op1", 1, runner)
+
+        loader = self._process()
+        assert loader.load_configs(path)
+
+        other = self._process()
+        assert other.load_configs(path)
+        other._discard_profile_cache(
+            "op1",
+            [runner],
+            self.PROFILE,
+            _TUNING_CONFIG,
+            inputs,
+            record_group_rejection=True,
+        )
+        other.save_configs(path)
+        assert self._saved(path) == {}
+
+        self._save(loader, path, "op2", 5, runner)
+        assert self._saved(path) == {self._key("op2", runner): 5}
+
+        self._save(writer, path, "op3", 7, runner)
+        assert self._saved(path) == {
+            self._key("op2", runner): 5,
+            self._key("op3", runner): 7,
+        }
+
+    @pytest.mark.cpu_only
+    def test_autotune_v2_reload_preserves_retuned_winner_and_pending_retirements(
+        self, tmp_path
+    ):
+        """autotune_v2_reload() keeps a re-tuned winner on disk (discarded from
+        _invalidated_file_keys by _cache_profile_result) without reviving an
+        unsaved retirement of a superseded runner."""
+        from flashinfer.autotune_cache import autotune_v2_reload
+
+        path = str(tmp_path / "cache.json")
+        runner_a = FakeRunnerA()
+        runner_b = FakeRunnerB()
+        inputs = [torch.zeros(10, 20)]
+        writer = self._process()
+        self._save(writer, path, "op1", 1, runner_a)
+        assert writer.load_configs(path)
+
+        key_a = AutoTuner._get_cache_key("op1", runner_a, self.PROFILE, _TUNING_CONFIG)
+        writer._discard_profile_cache(
+            "op1",
+            [runner_a],
+            self.PROFILE,
+            _TUNING_CONFIG,
+            inputs,
+            republish_key=key_a.file_key,
+        )
+        writer._cache_profile_result(key_a, None, _TUNING_CONFIG, 2, {})
+        writer.save_configs(path)
+        assert self._saved(path) == {self._key("op1", runner_a): 2}
+
+        autotune_v2_reload()
+        self._save(writer, path, "op2", 5, runner_a)
+        assert self._saved(path) == {
+            self._key("op1", runner_a): 2,
+            self._key("op2", runner_a): 5,
+        }
+
+        # An unsaved retirement (runner_b beats runner_a) must survive reload
+        # so the next save still removes runner_a's stale entry from disk.
+        key_b = AutoTuner._get_cache_key("op1", runner_b, self.PROFILE, _TUNING_CONFIG)
+        writer._discard_profile_cache(
+            "op1",
+            [runner_a, runner_b],
+            self.PROFILE,
+            _TUNING_CONFIG,
+            inputs,
+            republish_key=key_b.file_key,
+        )
+        writer._cache_profile_result(key_b, None, _TUNING_CONFIG, 3, {})
+        autotune_v2_reload()
+        writer.save_configs(path)
+        assert self._saved(path) == {self._key("op2", runner_a): 5}
+
+    @pytest.mark.cpu_only
+    def test_retirement_covers_legacy_alias_entry(self, tmp_path, monkeypatch):
+        """Retiring a key also removes its legacy-alias entry from v1 cache
+        files and v2 managed stores so a restart does not serve it again."""
+        from flashinfer.autotune_cache import autotune_v2
+
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+
+        class LegacyAliasRunner(FakeRunnerA):
+            def get_cache_key_extras(self, inputs):
+                return ("arch",)
+
+            def legacy_cache_key_extras(self, inputs):
+                return ((),)
+
+        runner = LegacyAliasRunner()
+        inputs = [torch.zeros(10, 20)]
+        legacy_key = AutoTuner._get_cache_key(
+            "op1", runner, self.PROFILE, _TUNING_CONFIG, ()
+        )
+        current_key = AutoTuner._get_cache_key(
+            "op1", runner, self.PROFILE, _TUNING_CONFIG, ("arch",)
+        )
+        assert legacy_key.file_key != current_key.file_key
+
+        # v1 cache file
+        path = str(tmp_path / "cache.json")
+        with open(path, "w") as f:
+            json.dump(
+                {
+                    autotuner_module._METADATA_KEY: {"gpu": "test-gpu"},
+                    legacy_key.file_key: ["LegacyAliasRunner", 1],
+                },
+                f,
+            )
+
+        tuner = self._process()
+        assert tuner.load_configs(path)
+        tuner._discard_profile_cache(
+            "op1",
+            [runner],
+            self.PROFILE,
+            _TUNING_CONFIG,
+            inputs,
+            record_group_rejection=True,
+        )
+        tuner.save_configs(path)
+        assert self._saved(path) == {}
+
+        restarted = self._process()
+        assert restarted.load_configs(path)
+        hit, _, _, _ = restarted.search_cache(
+            "op1", [runner], self.PROFILE, _TUNING_CONFIG, inputs=inputs
+        )
+        assert not hit
+
+        # v2 managed store
+        root = tmp_path / "v2_cache"
+        tuner = self._process()
+        with autotune_v2(mode="tune", cache_root=root):
+            store = tuner._active_managed_store
+            assert store is not None
+            store.publish(
+                legacy_key.file_key,
+                "LegacyAliasRunner",
+                1,
+                key_fields=legacy_key.key_fields,
+            )
+            tuner._discard_profile_cache(
+                "op1",
+                [runner],
+                self.PROFILE,
+                _TUNING_CONFIG,
+                inputs,
+                record_group_rejection=True,
+            )
+
+        restarted = self._process()
+        with autotune_v2(mode="replay", cache_root=root):
+            hit, _, _, _ = restarted.search_cache(
+                "op1", [runner], self.PROFILE, _TUNING_CONFIG, inputs=inputs
+            )
+        assert not hit
+
+    @pytest.mark.cpu_only
+    def test_retune_retires_other_runner_instance_same_file_key(self):
+        """A normal retune retires other runner_hash instances sharing the
+        same file_key so they stop serving the superseded tactic."""
+        first, second = FakeRunnerA(value=1), FakeRunnerA(value=2)
+        assert hash(first) != hash(second)
+        inputs = [torch.zeros(10, 20)]
+        tuner = self._process()
+        _populate_cache(tuner, first, "op1", self.PROFILE, 1)
+
+        key_second = AutoTuner._get_cache_key(
+            "op1", second, self.PROFILE, _TUNING_CONFIG
+        )
+        tuner._discard_profile_cache(
+            "op1",
+            [second],
+            self.PROFILE,
+            _TUNING_CONFIG,
+            inputs,
+            republish_key=key_second.file_key,
+        )
+        tuner._cache_profile_result(key_second, None, _TUNING_CONFIG, 2, {})
+
+        hit, _, tactic, _ = tuner.search_cache(
+            "op1", [first], self.PROFILE, _TUNING_CONFIG, inputs=inputs
+        )
+        assert not (hit and tactic == 1)
+
+    @pytest.mark.cpu_only
+    def test_nested_autotune_contexts_save_outer_cache(self, tmp_path, monkeypatch):
+        """An inner autotune(True, cache=f2) exit clears _dirty, but the outer
+        autotune(True, cache=f1) context must still save f1 on exit."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        f1 = str(tmp_path / "f1.json")
+        f2 = str(tmp_path / "f2.json")
+
+        tuner = self._process()
+        with autotune(True, cache=f1):
+            _populate_cache(tuner, FakeRunnerA(), "op1", self.PROFILE, 1)
+            with autotune(True, cache=f2):
+                _populate_cache(tuner, FakeRunnerA(), "op2", self.PROFILE, 2)
+        assert self._saved(f2) == {self._key("op1"): 1, self._key("op2"): 2}
+        assert self._saved(f1) == {self._key("op1"): 1, self._key("op2"): 2}
+
+        # clear_cache inside a cache context still suppresses an empty save.
+        f3 = str(tmp_path / "f3.json")
+        tuner = self._process()
+        with autotune(True, cache=f3):
+            _populate_cache(tuner, FakeRunnerA(), "op1", self.PROFILE, 1)
+            tuner.clear_cache()
+        assert not os.path.exists(f3)
+
+        # Nested contexts keep namespaced records isolated per cache path.
+        f4 = str(tmp_path / "f4.json")
+        f5 = str(tmp_path / "f5.json")
+        tuner = self._process()
+        with autotune(True, cache=f4):
+            tuner.publish_namespaced_records("outer_ns", {"k": "outer"})
+            with autotune(True, cache=f5):
+                tuner.publish_namespaced_records("inner_ns", {"k": "inner"})
+        ns_key = autotuner_module._NAMESPACED_RECORDS_KEY
+        with open(f5) as f:
+            assert json.load(f)[ns_key] == {"inner_ns": {"k": "inner"}}
+        with open(f4) as f:
+            assert json.load(f)[ns_key] == {"outer_ns": {"k": "outer"}}
+
+        # Inner namespace-only publish does not create an empty outer cache file.
+        f6 = str(tmp_path / "f6.json")
+        f7 = str(tmp_path / "f7.json")
+        tuner = self._process()
+        with autotune(True, cache=f6), autotune(True, cache=f7):
+            tuner.publish_namespaced_records("inner_only", {"k": 1})
+        assert not os.path.exists(f6)
+        with open(f7) as f:
+            assert json.load(f)[ns_key] == {"inner_only": {"k": 1}}
+
+    @pytest.mark.cpu_only
+    def test_clear_cache_inside_context_allows_namespaced_save(
+        self, tmp_path, monkeypatch
+    ):
+        """clear_cache() inside autotune(True, cache=path) must not discard the
+        active context's observed generation and break a namespaced save."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        path = str(tmp_path / "cache.json")
+        self._save(self._process(), path, "op1", 1)
+
+        tuner = self._process()
+        with autotune(True, cache=path):
+            tuner.clear_cache()
+            tuner.publish_namespaced_records("ns", {"k": 1})
+        with open(path) as f:
+            data = json.load(f)
+        assert data[autotuner_module._NAMESPACED_RECORDS_KEY]["ns"] == {"k": 1}
+
+        # A real external write between clear_cache() and exit is still caught.
+        tuner = self._process()
+        with (
+            pytest.raises(RuntimeError, match="changed after it was loaded"),
+            autotune(True, cache=path),
+        ):
+            tuner.clear_cache()
+            self._save(self._process(), path, "op2", 2)
+            tuner.publish_namespaced_records("ns", {"k": 2})
+
+    @pytest.mark.cpu_only
+    def test_blocklist_loaded_after_cache_applies_on_save_without_lookup(
+        self, tmp_path
+    ):
+        """A blocklist loaded after load_configs() must drop listed loaded
+        entries during save_configs() even before any lookup happens."""
+        path = str(tmp_path / "cache.json")
+        writer = self._process()
+        self._save(writer, path, "op1", 1)
+        self._save(writer, path, "op2", 5)
+
+        loader = self._process()
+        assert loader.load_configs(path)
+
+        listing = tmp_path / "blocklist.json"
+        listing.write_text(json.dumps({"invalid_tactics": {"op1::FakeRunnerA": [1]}}))
+        loader._blocklist.load(str(listing))
+
+        loader.save_configs(path)
+        assert self._saved(path) == {self._key("op2"): 5}
+
+        # If another writer re-tuned op1 to a permitted tactic, keep it.
+        other = self._process()
+        assert other.load_configs(path)
+        self._save(other, path, "op1", 2)
+        loader2 = self._process()
+        assert loader2.load_configs(path)
+        loader2._blocklist.load(str(listing))
+        loader2.save_configs(path)
+        assert self._saved(path) == {self._key("op1"): 2, self._key("op2"): 5}
+
+        # A saved-only winner (never loaded via load_configs) is also dropped
+        # once a late blocklist lists its tactic.
+        path2 = str(tmp_path / "saved_only.json")
+        saver = self._process()
+        self._save(saver, path2, "op1", 1)
+        self._save(saver, path2, "op2", 5)
+        saver._blocklist.load(str(listing))
+        saver.save_configs(path2)
+        assert self._saved(path2) == {self._key("op2"): 5}
+
 
 # ---------------------------------------------------------------------------
 # Tests: file cache key collision (reproduces GitHub issue #3363)
