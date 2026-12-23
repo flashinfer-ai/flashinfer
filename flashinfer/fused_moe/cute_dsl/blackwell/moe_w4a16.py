@@ -323,6 +323,24 @@ def _run_grouped_gemm(
     max_active_clusters: Optional[int] = None,
     gated_weight_group_size: Optional[int] = None,
 ) -> None:
+    """Launch one Blackwell W4A16 CuTe DSL grouped GEMM stage.
+
+    Output contract when ``use_fused_finalize`` is False:
+    - Only live routed rows ``[start, end)`` for ``0 <= t < num_non_exiting_tiles``
+      (where ``start = t * route_tile`` and
+      ``end = min(tile_idx_to_mn_limit[t], start + route_tile)``) are defined
+      outputs. Live outputs are isolated from padding rows in ``activations`` and
+      uninitialized padding entries in ``permuted_idx_to_expanded_idx``.
+    - Padding rows within live route tiles are unspecified: whole-subtile TMA
+      stores (used by gated-activation epilogues and by non-gated epilogues with
+      ``route_tile >= 64``) may overwrite them with zeros or stale TMEM values
+      from columns skipped by dynamic-N MMA. Callers must only read live rows.
+    - Rows past ``num_non_exiting_tiles * route_tile`` (unused tiles) are left
+      untouched.
+
+    When ``use_fused_finalize`` is True, only live routed rows are scatter-reduced
+    into ``output``.
+    """
     if gated_weight_group_size is None:
         gated_weight_group_size = _get_gated_weight_group_size(weight.device, swap_ab)
     m = int(weight.size(1))
@@ -529,7 +547,14 @@ def launch_w4a16_moe(
     tactic: Optional[W4A16MoeTactic] = None,
     swap_ab: bool = False,
 ) -> torch.Tensor:
-    """Run BF16 activations against online-decoded NVFP4 expert weights."""
+    """Run BF16 activations against online-decoded NVFP4 expert weights.
+
+    Internally runs two ``_run_grouped_gemm`` stages over routed tile buffers.
+    Padding rows within live route tiles of those intermediate buffers are
+    unspecified (whole-subtile TMA stores may overwrite them with zeros or stale
+    TMEM values); live outputs are isolated from padding rows and finalized into
+    ``moe_output``.
+    """
     top_k = int(token_selected_experts.size(1))
     intermediate_size = int(w2_weight.size(2)) * 2
     activation_type, gated = normalize_cute_dsl_moe_activation_type(
