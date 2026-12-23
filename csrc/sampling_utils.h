@@ -17,6 +17,8 @@
 #include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/error.h>
 
+#include "tvm_ffi_utils.h"
+
 using tvm::ffi::Optional;
 using tvm::ffi::TensorView;
 
@@ -37,5 +39,6 @@ inline void check_tensor_param(const Optional<TensorView>& maybe_param, const Te
                                 << " to match the reference tensor batch size, "
                                 << "but got length " << param.size(0) << ".";
     }
+    check_contiguous(param, "Sampling parameter tensor");
   }
 }
