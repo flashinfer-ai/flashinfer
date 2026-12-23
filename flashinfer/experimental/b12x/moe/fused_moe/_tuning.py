@@ -1030,15 +1030,24 @@ def _default_config(
     elif (
         query.source_format == "prq2"
         and query.quant_mode == "nvfp4"
-        and _prq_staged_only_format(query)
+        and (
+            _prq_staged_only_format(query)
+            or (
+                query.w4a16_scale_format == "prq2_r128"
+                and query.activation == "relu2"
+                and query.top_k == 22
+                and query.num_tokens >= 512
+                and query.controls.get("dynamic_tile_mn") is None
+            )
+        )
         and not prq2_a4_fused_selected(query, config)
         and query.deterministic_output is not None
         and query.controls.get("dynamic_nvfp4_materialized") is not False
         and not query.apply_router_weight_on_input
         and not query.collect_activation_amax
     ):
-        # Above the fused loop's token limit only the staged phases decode these
-        # formats: take staged M128 where it is eligible.
+        # G128 also supports the unstaged kernel, but staged M128 is faster
+        # for large top-22 ReLU2 prefill on GB10.
         staged = replace(
             config,
             backend="dynamic",

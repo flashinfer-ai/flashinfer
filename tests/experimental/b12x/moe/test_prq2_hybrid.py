@@ -1,5 +1,7 @@
 """PRQ2 hybrid: A4 prefill and A16 decode on one stored W2A4 weight set."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -16,12 +18,14 @@ def _plan(
     geometry=(2, 128, 256),
     nonlinearity="relu2",
     w13_layout="w13",
+    static=False,
 ):
     e, h, i = geometry
     return moe.plan_weights(
         source=moe.PackedSource(
             format="prq2",
             prq2_group_size=group,
+            prq_static_input=static,
             w13_layout=w13_layout,
         ),
         activation=moe.ActivationSpec(
@@ -97,13 +101,14 @@ def test_gelu_tanh_plans_keep_the_a16_route_on_one_layout():
 H, TOPK, E, I = 1024, 9, 240, 1536
 
 
-def _run(experts, x, ids, weights):
+def _run(experts, x, ids, weights, *, override=None):
     from b12x.preparation import PreparationSession, PreparedCall
 
     plan = moe.plan_execution(
         experts=experts,
         capacity=moe.ExecutionCapacity(max_tokens=x.shape[0], top_k=ids.shape[1]),
         invocation={"fast_math": False},
+        override=override,
         routing=moe.RoutingSpec(deterministic_output=True),
     )
     owned = {}
@@ -437,3 +442,98 @@ def test_gemma4_g64_a4_prefill_at_i_704(activation, tokens):
     torch.testing.assert_close(
         actual.float(), expected, rtol=0.03, atol=float(expected.abs().max()) * 0.02
     )
+
+
+def test_prq2_g128_staged_prefill_matches_dynamic():
+    from b12x.moe.fused_moe._tuning import _default_config
+    from b12x.testing.reference.helpers import require_b12x
+
+    device = require_b12x()
+    e, i, topk, tokens = 256, 2048, 22, 512
+    gen = torch.Generator().manual_seed(1234)
+    weights = replace(
+        _random_prq2(e, i, H, i, gen, device),
+        w13_input_scale=torch.tensor([11.3125 / 2688], device=device),
+        w2_input_scale=torch.tensor([38.25 / 2688], device=device),
+    )
+    experts = moe.prepare_weights(
+        plan=_plan(0, geometry=(e, H, i), static=True), weights=weights
+    )
+    x = torch.randn(tokens, H, generator=gen).bfloat16().to(device)
+    ids = torch.rand(tokens, e, generator=gen).topk(topk).indices.int().to(device)
+    probs = torch.randn(tokens, topk, generator=gen).softmax(-1).to(device)
+    plan, staged = _run(experts, x, ids, probs)
+    config = _default_config(plan.query, None)
+    assert config.nvfp4_materialize_intermediate
+    _, dynamic = _run(
+        experts,
+        x,
+        ids,
+        probs,
+        override=replace(config, nvfp4_materialize_intermediate=False),
+    )
+    # Staging rounds the intermediate to BF16 before G16 requantization.
+    assert (staged.float() - dynamic.float()).norm() / dynamic.float().norm() < 0.02
+
+
+def test_activation_override_graph_replay():
+    from b12x.testing.reference.helpers import require_b12x
+
+    device = require_b12x()
+    gen = torch.Generator().manual_seed(1234)
+    experts = moe.prepare_weights(
+        plan=_plan(0, geometry=(E, H, I)),
+        weights=_random_prq2(E, I, H, I, gen, device),
+    )._impl
+    tokens = 32
+    x = torch.randn(tokens, H, device=device, dtype=torch.bfloat16)
+    ids = torch.rand(tokens, E, device=device).topk(TOPK).indices.int()
+    probs = torch.randn(tokens, TOPK, device=device).softmax(-1)
+
+    def caps(mode):
+        return moe.Caps(
+            max_tokens=tokens,
+            num_topk=TOPK,
+            device=x.device,
+            weight_plan=experts.plan,
+            quant_mode=mode,
+            route_num_experts=0,
+            deterministic_output=True,
+        )
+
+    plan = moe.plan(caps("w4a16"), prepare_both_modes=True)
+    (spec,) = plan.scratch_specs()
+    scratch = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+
+    def run(p, mode="any"):
+        out = torch.empty_like(x)
+        binding = moe.bind(
+            p,
+            required_mode=mode,
+            scratch=scratch,
+            a=x,
+            experts=experts,
+            topk_ids=ids,
+            topk_weights=probs,
+            output=out,
+        )
+        moe.run(binding=binding)
+        return out
+
+    graphs = {}
+    fixed = {"a16": moe.plan(caps("w4a16")), "quantized": moe.plan(caps("nvfp4"))}
+    for mode in fixed:
+        run(plan, mode)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = run(plan, mode)
+        graphs[mode] = graph, output
+
+    for _ in range(2):
+        x.normal_()
+        for mode, reference in fixed.items():
+            expected = run(reference)
+            graph, output = graphs[mode]
+            graph.replay()
+            assert torch.equal(output, expected)
+        assert not torch.equal(graphs["a16"][1], graphs["quantized"][1])

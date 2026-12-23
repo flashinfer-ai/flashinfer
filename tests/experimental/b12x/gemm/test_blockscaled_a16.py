@@ -427,6 +427,11 @@ def test_quantized_nvfp4_activation_contract():
         sf_vec_size=16,
         alpha=weight.global_scale / ag,
     )[:, :, 0]
+    # At M=8 the implicit planner would otherwise select A16.
+    implicit = blockscaled.mm(
+        source, weight, activation_global_scale=ag, required_mode="quantized"
+    )
+    torch.testing.assert_close(implicit, expected, atol=0, rtol=0)
     config = BlockscaledConfig(mode="quantized")
     scratch = make_workspace(
         source,
