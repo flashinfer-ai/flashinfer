@@ -82,7 +82,12 @@ __device__ __forceinline__ float warpReduceMax(float val) {
   return val;
 }
 
-__forceinline__ __device__ float softplus(float x) { return __logf(1.f + __expf(x)); }
+__forceinline__ __device__ float softplus(float x) {
+  // For x < -10, 1.f + __expf(x) suffers severe cancellation (collapsing to 0
+  // for x <= -16.64), while log(1 + exp(x)) ~= exp(x) within ~2.3e-5 relative error.
+  float e = __expf(x);
+  return (x < -10.f) ? e : __logf(1.f + e);
+}
 
 __device__ __forceinline__ float thresholded_softplus(float dt_value) {
   constexpr float threshold = 20.f;
