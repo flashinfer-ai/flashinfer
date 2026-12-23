@@ -312,6 +312,81 @@ def test_merge_state_in_place_with_mask(seed, num_tries):
         )
 
 
+@pytest.mark.parametrize("s_dtype", [torch.float16, torch.bfloat16])
+def test_merge_state_in_place_rejects_non_float32_s(s_dtype):
+    seq_len, num_heads, head_dim = 4, 4, 128
+    v = torch.ones((seq_len, num_heads, head_dim), dtype=torch.float16, device="cuda:0")
+    s = torch.zeros((seq_len, num_heads), dtype=s_dtype, device="cuda:0")
+    v_other = torch.full(
+        (seq_len, num_heads, head_dim), 3.0, dtype=torch.float16, device="cuda:0"
+    )
+    s_other = torch.full(
+        (seq_len, num_heads), 2.0, dtype=torch.float32, device="cuda:0"
+    )
+    v_before = v.clone()
+    s_before = s.clone()
+
+    with pytest.raises(ValueError, match="s must be a float32 tensor"):
+        flashinfer.merge_state_in_place(v, s, v_other, s_other)
+
+    assert torch.equal(v, v_before)
+    assert torch.equal(s, s_before)
+
+    with pytest.raises(RuntimeError):
+        flashinfer.cascade.get_cascade_module().merge_state_in_place(
+            v, s, v_other, s_other, None
+        )
+
+
+def test_merge_state_in_place_mask_validation():
+    seq_len, num_heads, head_dim = 4, 4, 128
+    v = torch.zeros(
+        (seq_len, num_heads, head_dim), dtype=torch.float16, device="cuda:0"
+    )
+    s = torch.full((seq_len, num_heads), -10.0, dtype=torch.float32, device="cuda:0")
+    v_other = torch.ones(
+        (seq_len, num_heads, head_dim), dtype=torch.float16, device="cuda:0"
+    )
+    s_other = torch.zeros((seq_len, num_heads), dtype=torch.float32, device="cuda:0")
+
+    # Strided 1D bool mask view must be rejected at both Python and C++ boundaries.
+    mask_table = torch.tensor(
+        [[True, False], [True, False], [True, False], [True, False]],
+        dtype=torch.bool,
+        device="cuda:0",
+    )
+    strided_mask = mask_table[:, 0]
+    assert not strided_mask.is_contiguous()
+    with pytest.raises(ValueError, match="mask must be a contiguous tensor"):
+        flashinfer.merge_state_in_place(v, s, v_other, s_other, mask=strided_mask)
+    with pytest.raises(RuntimeError):
+        flashinfer.cascade.get_cascade_module().merge_state_in_place(
+            v, s, v_other, s_other, strided_mask
+        )
+
+    # Non-8-bit mask dtypes (e.g. int32, int64) must be rejected.
+    for bad_dtype in (torch.int32, torch.int64):
+        bad_mask = torch.ones(seq_len, dtype=bad_dtype, device="cuda:0")
+        with pytest.raises(ValueError, match="mask must have dtype"):
+            flashinfer.merge_state_in_place(v, s, v_other, s_other, mask=bad_mask)
+        with pytest.raises(RuntimeError):
+            flashinfer.cascade.get_cascade_module().merge_state_in_place(
+                v, s, v_other, s_other, bad_mask
+            )
+
+    # Contiguous uint8 mask should match bool mask.
+    bool_mask = torch.tensor(
+        [True, False, True, False], dtype=torch.bool, device="cuda:0"
+    )
+    uint8_mask = bool_mask.to(torch.uint8)
+    v_bool, s_bool = v.clone(), s.clone()
+    v_u8, s_u8 = v.clone(), s.clone()
+    flashinfer.merge_state_in_place(v_bool, s_bool, v_other, s_other, mask=bool_mask)
+    flashinfer.merge_state_in_place(v_u8, s_u8, v_other, s_other, mask=uint8_mask)
+    torch.testing.assert_close(v_u8, v_bool, rtol=0, atol=0)
+    torch.testing.assert_close(s_u8, s_bool, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     test_batch_attention_with_shared_prefix_paged_kv_cache(
         "decode", 12, 37, 128, 8, False, 128, 16
