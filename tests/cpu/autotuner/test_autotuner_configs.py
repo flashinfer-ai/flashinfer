@@ -1280,6 +1280,38 @@ class TestSaveKeepsAnotherWritersEntry:
         assert self._namespaces(a) == {"ns": {"k": 2}}
 
     @pytest.mark.cpu_only
+    def test_clear_cache_in_replay_context_preserves_generation(
+        self, tmp_path, monkeypatch
+    ):
+        """clear_cache() inside a replay-only context must keep its observed
+        generation so a nested save succeeds unless another writer changed it."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a = str(tmp_path / "a.json")
+        writer = self._process()
+        self._save(writer, a, "op1", 1)
+
+        tuner = self._process()
+        with autotune(False, cache=a):
+            tuner.clear_cache()
+            tuner.publish_namespaced_records("ns", {"k": 1})
+            with autotune(True, cache=a):
+                pass
+        assert self._namespaces(a) == {"ns": {"k": 1}}
+
+        tuner2 = self._process()
+        with (
+            pytest.raises(RuntimeError, match="changed after it was loaded"),
+            autotune(False, cache=a),
+        ):
+            tuner2.clear_cache()
+            self._save(writer, a, "op2", 2)
+            tuner2.publish_namespaced_records("ns", {"k": 2})
+            with autotune(True, cache=a):
+                pass
+
+    @pytest.mark.cpu_only
     def test_nested_context_error_keeps_enclosing_namespaces(
         self, tmp_path, monkeypatch
     ):

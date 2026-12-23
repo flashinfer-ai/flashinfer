@@ -7620,6 +7620,11 @@ class AutoTuner:
             self._namespaced_records.clear()
             self._dirty_namespaces.clear()
             active_cache_paths = set(self._active_cache_tokens.values())
+            if (
+                self._active_cache_contexts
+                and self._namespaced_records_path is not None
+            ):
+                active_cache_paths.add(self._namespaced_records_path)
             # Exiting a nested context must not bring cleared records back.
             # Records published after the clear may still be carried into and
             # saved by a nested context, which needs the observed generation.
