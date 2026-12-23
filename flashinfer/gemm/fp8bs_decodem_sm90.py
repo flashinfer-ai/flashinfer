@@ -42,6 +42,8 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
+from ..utils import get_device_sm_count
+
 logger = logging.getLogger(__name__)
 
 SPECIALIZED_KERNEL_DISABLE_ENV = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
@@ -138,14 +140,45 @@ def _dispatch_table() -> Optional[Dict[str, Any]]:
             )
         ):
             return None
-        if len(set(map(tuple, pairs))) != len(pairs):
+        pairs_set = set(map(tuple, pairs))
+        if len(pairs_set) != len(pairs):
             return None
+        low_sm_threshold = op["low_sm_threshold"]
+        if type(low_sm_threshold) is not int or low_sm_threshold <= 0:
+            return None
+        low_sm_allowlist = op["low_sm_allowlist"]
+        if not isinstance(low_sm_allowlist, list):
+            return None
+        seen_low_sm_nk = set()
+        for entry in low_sm_allowlist:
+            if not isinstance(entry, dict):
+                return None
+            nk = entry.get("nk")
+            m_values = entry.get("m_values")
+            if (
+                not _positive_pair(nk)
+                or tuple(nk) not in pairs_set
+                or tuple(nk) in seen_low_sm_nk
+            ):
+                return None
+            if (
+                not isinstance(m_values, list)
+                or not m_values
+                or not all(
+                    type(mv) is int and band[0] <= mv <= band[1] for mv in m_values
+                )
+                or len(set(m_values)) != len(m_values)
+            ):
+                return None
+            seen_low_sm_nk.add(tuple(nk))
         return table
     except Exception:
         return None
 
 
-def _auto_refusal(m: int, n: int, k: int) -> Optional[str]:
+def _auto_refusal(
+    m: int, n: int, k: int, sm_count: Optional[int] = None
+) -> Optional[str]:
     table = _dispatch_table()
     if table is None:
         return "no_dispatch_table"
@@ -158,6 +191,17 @@ def _auto_refusal(m: int, n: int, k: int) -> Optional[str]:
         return "shape_alignment"
     if [n, k] not in op["measured_nk_classes"]:
         return "unmeasured_nk"
+    # Full Hopper parts have >= 114 SMs (H100 PCIe 114, SXM 132); lower-SM parts
+    # (78-SM H20 or MIG slices) underfill Split-K clusters, so auto restricts
+    # them to the packaged low-SM allowlist (unlike C++ SwapAB which matches the
+    # existing 78-SM H20 threshold in grouped_gemm_dispatch).
+    if sm_count is not None and sm_count < op["low_sm_threshold"]:
+        allowed = any(
+            entry["nk"] == [n, k] and m in entry["m_values"]
+            for entry in op["low_sm_allowlist"]
+        )
+        if not allowed:
+            return "sm_count"
     return None
 
 
@@ -183,11 +227,10 @@ def _eligibility(
     M, K = input.shape
     N = weight.shape[0]
     if K == 0:
-        # the stock route owns the K==0 contract (it rejects null inputs)
+        # the stock route owns K==0 (zeros the output)
         return False, "k_zero"
     if N == 0:
-        # a zero-width grid is not launchable; the stock route owns the
-        # N==0 contract too (it rejects a null weight pointer)
+        # a zero-width grid is not launchable; the stock route owns N==0 (empty output)
         return False, "n_zero"
     if weight_scale is None or weight_scale.shape != (
         (N + 127) // 128,
@@ -272,7 +315,10 @@ def _fp8bs_decodem_try_dispatch(
     backend never falls back."""
     eligible, reason = _eligibility(input, weight, input_scale, weight_scale, out)
     if eligible and requested == "auto":
-        refusal = _auto_refusal(input.shape[0], weight.shape[0], input.shape[1])
+        sm_count = get_device_sm_count(input.device)
+        refusal = _auto_refusal(
+            input.shape[0], weight.shape[0], input.shape[1], sm_count
+        )
         if refusal is not None:
             eligible, reason = False, refusal
     if not eligible:
