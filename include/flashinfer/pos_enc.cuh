@@ -16,6 +16,7 @@
 #ifndef FLASHINFER_POS_ENC_CUH_
 #define FLASHINFER_POS_ENC_CUH_
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -292,6 +293,14 @@ __device__ __forceinline__ void scale_store_partial_chunk(const DType* in_ptr, Q
       }
     }
   }
+}
+
+// Vector width used by the standard RoPE launchers (0 for head_dims without a vectorized path).
+template <typename DType>
+constexpr uint32_t RopeVecSize(uint32_t head_dim) {
+  return (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512)
+             ? std::max<uint32_t>(static_cast<uint32_t>(16 / sizeof(DType)), head_dim / 32)
+             : 0;
 }
 
 // Limits of the vector path (rotary size, 16-byte alignment, in-place warp span); by_lane has none.
@@ -1694,9 +1703,8 @@ cudaError_t BatchQKApplyRotaryPosIdsCosSinCache(
 
   // We have better performance with this kernel with these head_dim instead of RopeQuantize. Its
   // vectors have the same limits on rotary_dim and on tensor alignment.
-  if ((head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512) &&
-      !RopeVectorPathIsWrong(interleave, rotary_dim,
-                             std::max<uint32_t>(16 / sizeof(DType), head_dim / 32)) &&
+  const uint32_t vec_width = RopeVecSize<DType>(head_dim);
+  if (vec_width != 0 && !RopeVectorPathIsWrong(interleave, rotary_dim, vec_width) &&
       RopeVectorsAligned(q, q_stride_n, q_stride_h) &&
       RopeVectorsAligned(k, k_stride_n, k_stride_h) &&
       RopeVectorsAligned(q_rope, q_rope_stride_n, q_rope_stride_h) &&
@@ -1708,7 +1716,7 @@ cudaError_t BatchQKApplyRotaryPosIdsCosSinCache(
     DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {
       DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
         // operate on 16 Bytes at a time
-        constexpr uint32_t vec_size = std::max(16 / sizeof(DType), HEAD_DIM / 32);
+        constexpr uint32_t vec_size = RopeVecSize<DType>(HEAD_DIM);
         // how many threads needed per head_dim
         constexpr uint32_t bdx = HEAD_DIM / vec_size;
         // how many threads needed per block
@@ -1815,7 +1823,7 @@ cudaError_t BatchQKApplyRotaryPosIds(
 
   DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {
     DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
-      constexpr uint32_t vec_size = std::max(16 / sizeof(DType), HEAD_DIM / 32);
+      constexpr uint32_t vec_size = RopeVecSize<DType>(HEAD_DIM);
       constexpr uint32_t bdx = HEAD_DIM / vec_size;
       uint32_t num_threads = std::max(128U, bdx);
       uint32_t bdy = num_threads / bdx;
@@ -1901,7 +1909,7 @@ cudaError_t BatchQKApplyRotary(DType* q, DType* k, DType* q_rope, DType* k_rope,
 
   DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {
     DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
-      constexpr uint32_t vec_size = std::max(16 / sizeof(DType), HEAD_DIM / 32);
+      constexpr uint32_t vec_size = RopeVecSize<DType>(HEAD_DIM);
       constexpr uint32_t bdx = HEAD_DIM / vec_size;
       uint32_t num_threads = std::max(128U, bdx);
       uint32_t bdy = num_threads / bdx;
@@ -1997,7 +2005,7 @@ cudaError_t BatchQKApplyLlama31Rotary(
 
   DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {
     DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
-      constexpr uint32_t vec_size = std::max(16 / sizeof(DType), HEAD_DIM / 32);
+      constexpr uint32_t vec_size = RopeVecSize<DType>(HEAD_DIM);
       constexpr uint32_t bdx = HEAD_DIM / vec_size;
       uint32_t num_threads = std::max(128U, bdx);
       uint32_t bdy = num_threads / bdx;
@@ -2067,7 +2075,7 @@ cudaError_t BatchQKApplyLlama31RotaryPosIds(
 
   DISPATCH_INTERLEAVE(interleave, INTERLEAVE, {
     DISPATCH_HEAD_DIM(head_dim, HEAD_DIM, {
-      constexpr uint32_t vec_size = std::max(16 / sizeof(DType), HEAD_DIM / 32);
+      constexpr uint32_t vec_size = RopeVecSize<DType>(HEAD_DIM);
       constexpr uint32_t bdx = HEAD_DIM / vec_size;
       uint32_t num_threads = std::max(128U, bdx);
       uint32_t bdy = num_threads / bdx;
