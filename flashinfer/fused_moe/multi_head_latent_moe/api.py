@@ -14,7 +14,15 @@ from ...api_logging import flashinfer_api
 from ...trace.templates.multi_head_latent_moe import multi_head_latent_moe_trace
 from . import _combine_cute, _route_cute
 
-BACKENDS = ("auto", "sm90", "sm100", "sm120")
+BACKENDS = (
+    "auto",
+    "sm90",
+    "sm100",
+    "sm120",
+    "sm120_bf16_l2",
+    "sm120_fp8",
+    "sm120_nvfp4",
+)
 _ARCH_BACKENDS = {
     9: "sm90",
     10: "sm100",
@@ -73,15 +81,32 @@ def _resolve_backend(backend: str, dim: int, inter: int, experts: int, device) -
     if backend not in BACKENDS:
         raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
     arch = _device_backend(device)
-    if backend not in ("auto", arch):
+    _sm120_variants = ("sm120_bf16_l2", "sm120_fp8", "sm120_nvfp4")
+    if backend == "auto":
+        if (
+            arch == "sm120"
+            and not _supports("sm120", dim, inter, experts, device)
+            and _supports("sm120_bf16_l2", dim, inter, experts, device)
+        ):
+            target = "sm120_bf16_l2"
+        else:
+            target = arch
+    else:
+        target = backend
+    if target in _sm120_variants:
+        if arch != "sm120":
+            raise ValueError(
+                f"backend {backend!r} requires SM120, got {device} ({arch!r})"
+            )
+    elif target != arch:
         raise ValueError(
             f"backend {backend!r} cannot run on {device} (its backend is {arch!r})"
         )
-    if not _supports(arch, dim, inter, experts, device):
+    if not _supports(target, dim, inter, experts, device):
         raise ValueError(
-            f"backend {arch!r} does not support D={dim}, I={inter}, E={experts} on {device}"
+            f"backend {target!r} does not support D={dim}, I={inter}, E={experts} on {device}"
         )
-    return arch
+    return target
 
 
 def prepare_weights(
@@ -134,25 +159,84 @@ def _check_weights(
         )
     experts = router3.shape[2]
     groups, inter = heads * experts, weights.inter
-    if weights.backend not in _ARCH_BACKENDS.values():
+    valid_backends = (
+        *_ARCH_BACKENDS.values(),
+        "sm120_bf16_l2",
+        "sm120_fp8",
+        "sm120_nvfp4",
+    )
+    if weights.backend not in valid_backends:
         raise ValueError(
-            f"weights.backend must be one of {tuple(_ARCH_BACKENDS.values())}, got {weights.backend!r}"
+            f"weights.backend must be one of {valid_backends}, got {weights.backend!r}"
         )
     arch = _device_backend(device)
-    if weights.backend != arch:
+    expected_arch = "sm120" if weights.backend.startswith("sm120_") else weights.backend
+    if expected_arch != arch:
         raise ValueError(
             f"weights were prepared for backend {weights.backend!r}, but {device} runs {arch!r}"
         )
-    shapes = {  # see prepare_sm90_weights / prepare_sm100_weights / prepare_sm120_weights
-        "sm90": ((groups, 2 * inter, dim), (groups, dim, inter)),
-        "sm100": ((groups, 2 * inter, dim), (groups, dim, inter)),
-        "sm120": ((groups, inter // 16, 12288),),
-    }[weights.backend]
-    got = tuple(tuple(w.shape) for w in weights.experts)
-    if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
-        raise ValueError(
-            f"expert weights must be bf16 {shapes} for backend {weights.backend!r}, got {got}"
+    shapes: tuple[tuple[int, ...], ...]
+    dtypes: tuple[torch.dtype, ...]
+    if weights.backend == "sm120_bf16_l2":
+        shapes = ((groups, 2 * inter, dim), (groups, dim, inter))
+        got = tuple(tuple(w.shape) for w in weights.experts)
+        if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
+            raise ValueError(
+                f"expert weights must be bf16 {shapes} for 'sm120_bf16_l2', got {got}"
+            )
+    elif weights.backend == "sm120_fp8":
+        shapes = (
+            (groups, 2 * inter, dim),
+            (groups,),
+            (groups, dim, inter),
+            (groups,),
         )
+        dtypes = (
+            torch.float8_e4m3fn,
+            torch.float32,
+            torch.float8_e4m3fn,
+            torch.float32,
+        )
+        got = tuple(tuple(w.shape) for w in weights.experts)
+        got_dt = tuple(w.dtype for w in weights.experts)
+        if got != shapes or got_dt != dtypes:
+            raise ValueError(
+                f"expert weights mismatch for 'sm120_fp8': got {got} / {got_dt}"
+            )
+    elif weights.backend == "sm120_nvfp4":
+        shapes = (
+            (groups, (2 * inter) // 128, dim // 128, 128, 64),
+            (groups, (2 * inter) // 128, dim // 128, 128, 8),
+            (groups,),
+            (groups, dim // 128, inter // 128, 128, 64),
+            (groups, dim // 128, inter // 128, 128, 8),
+            (groups,),
+        )
+        dtypes = (
+            torch.uint8,
+            torch.uint8,
+            torch.float32,
+            torch.uint8,
+            torch.uint8,
+            torch.float32,
+        )
+        got = tuple(tuple(w.shape) for w in weights.experts)
+        got_dt = tuple(w.dtype for w in weights.experts)
+        if got != shapes or got_dt != dtypes:
+            raise ValueError(
+                f"expert weights mismatch for backend 'sm120_nvfp4': got {got} / {got_dt}"
+            )
+    else:
+        shapes = {  # see prepare_sm90_weights / prepare_sm100_weights / prepare_sm120_weights
+            "sm90": ((groups, 2 * inter, dim), (groups, dim, inter)),
+            "sm100": ((groups, 2 * inter, dim), (groups, dim, inter)),
+            "sm120": ((groups, inter // 16, 12288),),
+        }[weights.backend]
+        got = tuple(tuple(w.shape) for w in weights.experts)
+        if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
+            raise ValueError(
+                f"expert weights must be bf16 {shapes} for backend {weights.backend!r}, got {got}"
+            )
     for name, t in (("router3", router3), *(("experts", w) for w in weights.experts)):
         if t.device != device or not t.is_contiguous():
             raise ValueError(f"{name} must be a contiguous tensor on {device}")
