@@ -103,7 +103,10 @@ class MNNVLAllReduceFusionWorkspace(AllReduceFusionWorkspace):
         comm_backend: Optional[CommBackend] = None,
     ):
         """
-        Initialize the MNNVL Allreduce Fusion Workspace. The workspace will be allocated and initialized based on the provided problem size. If the maximum problem size in bytes exceeds the one-shot threshold, the workspace will be created according to the max of required one-shot size at the threshold or the required two-shot size. Note that the workspace is not bound to the given problem size. It can be reused for different problem sizes without reinitialization given the allocated size is sufficient.
+        Initialize the MNNVL Allreduce Fusion Workspace. Large workspaces reserve a
+        separate region in the same allocation so small one-shot reductions do
+        not clear the previous two-shot payload. The workspace can be reused for
+        different problem sizes within its capacity.
 
         If the buffer_size_in_bytes is provided, the workspace will be created according to the provided size. The user is expected to use the utility function get_required_buffer_size_bytes to calculate the required size. The actual allocation size may be larger due to alignment requirements. This covers the advanced use case, for example, the user may want to enforce oneshot strategy and ignore the heuristics.
 
@@ -116,7 +119,8 @@ class MNNVLAllReduceFusionWorkspace(AllReduceFusionWorkspace):
             max_num_tokens: The maximum number of tokens in the input tensor.
             hidden_dim: The hidden dimension of the tensors to be reduced.
             dtype: The data type of the tensors to be reduced.
-            buffer_size_in_bytes: The requested size in bytes for each lamport buffer. The actual allocation size may be larger due to alignment requirements. The actual usable size will be NUM_LAMPORT_BUFFERS * actual_buffer_size_per_lamport_buffer.
+            buffer_size_in_bytes: Requested capacity of each main Lamport buffer.
+                Alignment and the separate one-shot region can increase the total allocation.
         """
         super().__init__(mapping.world_size, mapping.rank)
 
@@ -167,8 +171,10 @@ class MNNVLAllReduceFusionWorkspace(AllReduceFusionWorkspace):
                 f"The buffer size in bytes {buffer_size_in_bytes} is greater than the maximum supported size (UINT32_MAX)."
             )
 
-        # Calculate total requested workspace size
+        oneshot_buf_bytes = round_up(MNNVL_ONE_SHOT_THRESHOLD, buffer_alignment)
         requested_workspace_size = buffer_size_in_bytes * self.NUM_LAMPORT_BUFFERS
+        if buffer_size_in_bytes > MNNVL_ONE_SHOT_THRESHOLD:
+            requested_workspace_size += oneshot_buf_bytes * self.NUM_LAMPORT_BUFFERS
 
         self.rank = mapping.tp_rank
         self.tp_size = mapping.tp_size
@@ -191,36 +197,33 @@ class MNNVLAllReduceFusionWorkspace(AllReduceFusionWorkspace):
         self.ptrs = self.handle.mcast_device_memory.get_buffer_ptrs_host()
 
         allocated_size = self.handle.buf_size
-        self.buffer_size_bytes = (
+        capacity = (
             allocated_size
             // self.NUM_LAMPORT_BUFFERS
             // buffer_alignment
             * buffer_alignment
         )
-        # This workspace size is used for checking the buffer. We need to set it to the actual size in use. The buffer free logic does not rely on this size.
-        self.workspace_size_bytes = self.buffer_size_bytes * self.NUM_LAMPORT_BUFFERS
+        # Allocation granularity can leave room for both regions even for a small
+        # request. Keep the main stride representable in the uint32 protocol flags.
+        if capacity > 2 * oneshot_buf_bytes:
+            self.buffer_size_bytes = min(
+                capacity - oneshot_buf_bytes, 2**32 - buffer_alignment
+            )
+            self.oneshot_buffer_size_bytes = oneshot_buf_bytes
+            oneshot_base_offset = self.NUM_LAMPORT_BUFFERS * self.buffer_size_bytes
+        else:
+            self.buffer_size_bytes = min(capacity, 2**32 - buffer_alignment)
+            self.oneshot_buffer_size_bytes = self.buffer_size_bytes
+            oneshot_base_offset = 0
+        self.workspace_size_bytes = (
+            oneshot_base_offset
+            + self.NUM_LAMPORT_BUFFERS * self.oneshot_buffer_size_bytes
+        )
 
         logging.debug(
             f"[MNNVL Allreduce] Actual allocated size: {allocated_size} bytes, Actual buffer size per lamport buffer: {self.buffer_size_bytes} bytes, total workspace: {self.workspace_size_bytes} bytes."
         )
 
-        self.handle.lamport_initialize(self.rank, torch.float32)
-        torch.cuda.synchronize()
-        comm_backend.barrier()
-
-        # This is a buffer to maintain the state of this allreduce Op
-        # Should have the same lifetime with self._buffer
-        # The flag should be binded to each buffer allocation
-        # Layout: [cur idx, dirty idx, bytes per buffer, dirty num stages, numBytesToClear[4], access count ptr]
-        num_bytes_to_clear = [0] * 4
-        self.buffer_flags = torch.tensor(
-            [0, 2, self.buffer_size_bytes, 0, *num_bytes_to_clear, 0],
-            dtype=torch.uint32,
-            device=torch.device("cuda", torch.cuda.current_device()),
-        )
-
-        self.uc_ptrs_dev = self.handle.get_buffer_ptrs_dev()
-        self.uc_ptr_local = self.handle.get_unicast_ptr(self.rank)
         self.mc_ptr = self.handle.get_multicast_ptr()
         if not self.mc_ptr:
             self.destroy()
@@ -229,6 +232,60 @@ class MNNVLAllReduceFusionWorkspace(AllReduceFusionWorkspace):
                 "This requires NVLink multicast (SM90+ with NVLink, e.g. H100 SXM). "
                 "Use backend='trtllm' or backend='auto' on unsupported hardware."
             )
+
+        self.handle.lamport_initialize(self.rank, torch.float32)
+
+        self.buffer_flags = self._make_buffer_flags(self.buffer_size_bytes, device)
+        self.uc_ptrs_dev = self.handle.get_buffer_ptrs_dev()
+        self.uc_ptr_local = self.handle.get_unicast_ptr(self.rank)
+        self.oneshot_mc_ptr = self.mc_ptr + oneshot_base_offset
+        self.oneshot_uc_ptr_local = self.uc_ptr_local + oneshot_base_offset
+        if oneshot_base_offset:
+            # Captured launches retain the address of this device pointer array.
+            self._oneshot_uc_ptrs_tensor = torch.tensor(
+                [p + oneshot_base_offset for p in self.ptrs],
+                dtype=torch.int64,
+                device=device,
+            )
+            self.oneshot_uc_ptrs_dev = self._oneshot_uc_ptrs_tensor.data_ptr()
+            self.oneshot_buffer_flags = self._make_buffer_flags(
+                self.oneshot_buffer_size_bytes, device
+            )
+        else:
+            self._oneshot_uc_ptrs_tensor = None
+            self.oneshot_uc_ptrs_dev = self.uc_ptrs_dev
+            self.oneshot_buffer_flags = self.buffer_flags
+
+        torch.cuda.synchronize()
+        comm_backend.barrier()
+        self._protocol_ready = True
+
+    @staticmethod
+    def _make_buffer_flags(size_bytes: int, device: torch.device) -> torch.Tensor:
+        # Current index, dirty index, stride, dirty stages, bytes to clear[4], arrivals.
+        return torch.tensor(
+            [0, 2, size_bytes, 0, 0, 0, 0, 0, 0], dtype=torch.uint32, device=device
+        )
+
+    def _get_dispatch_buffers(
+        self, strategy: MNNVLAllreduceFusionStrategy, required_bytes: int
+    ) -> Tuple[int, int, int, torch.Tensor]:
+        if required_bytes > self.buffer_size_bytes:
+            raise ValueError(
+                f"The buffer size in the given workspace is insufficient for the given problem size. Buffer: {self.buffer_size_bytes} bytes, Required: {required_bytes} bytes."
+            )
+        if (
+            strategy == MNNVLAllreduceFusionStrategy.ONESHOT
+            and required_bytes <= self.oneshot_buffer_size_bytes
+        ):
+            return (
+                self.oneshot_mc_ptr,
+                self.oneshot_uc_ptrs_dev,
+                self.oneshot_uc_ptr_local,
+                self.oneshot_buffer_flags,
+            )
+        # Explicit one-shot launches above the threshold still use the main capacity.
+        return self.mc_ptr, self.uc_ptrs_dev, self.uc_ptr_local, self.buffer_flags
 
     @functools.cache
     def is_buffer_size_sufficient(
@@ -285,21 +342,24 @@ class MNNVLAllReduceFusionWorkspace(AllReduceFusionWorkspace):
 
     def _require_handles_attached(self) -> None:
         memory = getattr(self.handle, "mcast_device_memory", None)
-        if isinstance(memory, SymmDeviceMemory) and not memory.mapped:
+        if isinstance(memory, SymmDeviceMemory) and (
+            not memory.mapped or not getattr(self, "_protocol_ready", True)
+        ):
             raise RuntimeError("MNNVL handles are not attached")
 
     def _initialize_protocol(self) -> None:
         self.handle.lamport_initialize(self.rank, torch.float32)
-        num_bytes_to_clear = [0] * 4
         # The workspace may be created under inference mode and restored outside it.
         with torch.inference_mode():
+            device = self.buffer_flags.device
             self.buffer_flags.copy_(
-                torch.tensor(
-                    [0, 2, self.buffer_size_bytes, 0, *num_bytes_to_clear, 0],
-                    dtype=torch.uint32,
-                    device=self.buffer_flags.device,
-                )
+                self._make_buffer_flags(self.buffer_size_bytes, device)
             )
+            oneshot_flags = getattr(self, "oneshot_buffer_flags", self.buffer_flags)
+            if oneshot_flags is not self.buffer_flags:
+                oneshot_flags.copy_(
+                    self._make_buffer_flags(self.oneshot_buffer_size_bytes, device)
+                )
         torch.cuda.synchronize()
 
     @flashinfer_api
@@ -311,6 +371,7 @@ class MNNVLAllReduceFusionWorkspace(AllReduceFusionWorkspace):
                 "Stable-VA checkpointing is unavailable for workspaces backed "
                 "by torch symmetric memory"
             )
+        self._protocol_ready = False
         if not memory.mapped:
             return
         memory._unmap_and_release_handles()
@@ -334,23 +395,50 @@ class MNNVLAllReduceFusionWorkspace(AllReduceFusionWorkspace):
                 "Stable-VA checkpointing is unavailable for workspaces backed "
                 "by torch symmetric memory"
             )
-        if memory.mapped:
+        if memory.mapped and getattr(self, "_protocol_ready", True):
             return
-        memory._create_and_map_handles(comm_backend)
-        self._initialize_protocol()
-        comm_backend.barrier()
+        if not memory.mapped:
+            memory._create_and_map_handles(comm_backend, zero_signal_pad=False)
+        local_exc: Optional[Exception] = None
+        try:
+            if memory.signal_pads:
+                memory._zero_local_signal_pad()
+            self._initialize_protocol()
+        except Exception as exc:
+            local_exc = exc
+        # Gather outcomes across ranks so a single-rank reset failure never
+        # leaves healthy peers deadlocked waiting in a barrier.
+        errors = comm_backend.allgather(None if local_exc is None else repr(local_exc))
+        if any(err is not None for err in errors):
+            if local_exc is not None:
+                raise local_exc
+            details = ", ".join(
+                f"rank {r}: {err}" for r, err in enumerate(errors) if err is not None
+            )
+            raise RuntimeError(f"MNNVL checkpoint_restore failed on peer ({details})")
+        memory.comm_backend = comm_backend
+        self._protocol_ready = True
 
     def destroy(self) -> None:
         """Destroy workspace and free resources."""
         if getattr(self, "_destroyed", False):
             return  # Already destroyed, nothing to do
 
-        del self.buffer_flags
-        del self.uc_ptrs_dev
-        del self.uc_ptr_local
-        del self.mc_ptr
-        del self.handle
-        del self.ptrs
+        for attr in (
+            "oneshot_buffer_flags",
+            "oneshot_uc_ptrs_dev",
+            "_oneshot_uc_ptrs_tensor",
+            "oneshot_uc_ptr_local",
+            "oneshot_mc_ptr",
+            "buffer_flags",
+            "uc_ptrs_dev",
+            "uc_ptr_local",
+            "mc_ptr",
+            "handle",
+            "ptrs",
+        ):
+            if hasattr(self, attr):
+                delattr(self, attr)
         self._destroyed = True
 
 
@@ -532,19 +620,14 @@ def trtllm_mnnvl_allreduce(
             workspace.tp_size, input.shape[0], input.shape[1], input.dtype
         )
 
-    if not workspace.is_buffer_size_sufficient(
+    required_bytes = workspace.get_required_buffer_size_bytes(
         workspace.tp_size, input.shape[0], input.shape[1], input.dtype, strategy
-    ):
-        raise ValueError(
-            f"The buffer size in the given workspace is insufficient for the given problem size. Buffer: {workspace.buffer_size_bytes} bytes, Required: {workspace.get_required_buffer_size_bytes(workspace.tp_size, input.shape[0], input.shape[1], input.dtype, strategy)} bytes."
-        )
+    )
+    buffers = workspace._get_dispatch_buffers(strategy, required_bytes)
 
     module.trtllm_mnnvl_allreduce_fusion(
         input,
-        workspace.mc_ptr,
-        workspace.uc_ptrs_dev,
-        workspace.uc_ptr_local,
-        workspace.buffer_flags,
+        *buffers,
         workspace.tp_size,
         workspace.rank,
         False,  # No RMSNorm Fusion
@@ -634,19 +717,14 @@ def trtllm_mnnvl_fused_allreduce_add_rmsnorm(
         strategy = MNNVLAllreduceFusionStrategy.select_strategy(
             workspace.tp_size, input.shape[0], input.shape[1], input.dtype
         )
-    if not workspace.is_buffer_size_sufficient(
+    required_bytes = workspace.get_required_buffer_size_bytes(
         workspace.tp_size, input.shape[0], input.shape[1], input.dtype, strategy
-    ):
-        raise ValueError(
-            f"The buffer size in the given workspace is insufficient for the given problem size. Buffer: {workspace.buffer_size_bytes} bytes, Required: {workspace.get_required_buffer_size_bytes(workspace.tp_size, input.shape[0], input.shape[1], input.dtype, strategy)} bytes."
-        )
+    )
+    buffers = workspace._get_dispatch_buffers(strategy, required_bytes)
 
     module.trtllm_mnnvl_allreduce_fusion(
         input,
-        workspace.mc_ptr,
-        workspace.uc_ptrs_dev,
-        workspace.uc_ptr_local,
-        workspace.buffer_flags,
+        *buffers,
         workspace.tp_size,
         workspace.rank,
         True,  # RMSNorm Fusion
@@ -1014,12 +1092,10 @@ def trtllm_mnnvl_fused_allreduce_add_rmsnorm_quant(
         strategy = MNNVLAllreduceFusionStrategy.select_strategy(
             workspace.tp_size, token_num, hidden_dim, input.dtype
         )
-    if not workspace.is_buffer_size_sufficient(
+    required_bytes = workspace.get_required_buffer_size_bytes(
         workspace.tp_size, token_num, hidden_dim, input.dtype, strategy
-    ):
-        raise ValueError(
-            f"The buffer size in the given workspace is insufficient for the given problem size. Buffer: {workspace.buffer_size_bytes} bytes, Required: {workspace.get_required_buffer_size_bytes(workspace.tp_size, token_num, hidden_dim, input.dtype, strategy)} bytes."
-        )
+    )
+    buffers = workspace._get_dispatch_buffers(strategy, required_bytes)
 
     for tensor, name in (
         (residual_in, "residual_in"),
@@ -1035,10 +1111,7 @@ def trtllm_mnnvl_fused_allreduce_add_rmsnorm_quant(
     module = get_trtllm_mnnvl_comm_module()
     module.trtllm_mnnvl_allreduce_fusion(
         input,
-        workspace.mc_ptr,
-        workspace.uc_ptrs_dev,
-        workspace.uc_ptr_local,
-        workspace.buffer_flags,
+        *buffers,
         workspace.tp_size,
         workspace.rank,
         True,
@@ -1107,7 +1180,9 @@ def get_allreduce_mnnvl_workspace(
         comm_backend=comm_backend_for_handle_transfer,
     )
 
-    max_num_elements = workspace.buffer_size_bytes // stride
+    # workspace.buffer_size_bytes is the per-Lamport-slot capacity covering 2 stages
+    # (scatter + broadcast), so each stage holds buffer_size_bytes // (2 * itemsize) elements.
+    max_num_elements = workspace.buffer_size_bytes // (2 * dtype.itemsize)
 
     return (
         workspace,
@@ -1167,10 +1242,10 @@ def trtllm_mnnvl_all_reduce(
             f"The input tensor must be 2D, got {len(inp.shape)}D. The shape is {inp.shape}."
         )
 
-    # buffer_M is no longer used in this kernel but let's keep this check for consistency in behavior.
-    if inp.shape[0] > buffer_M:
+    required_rows = math.ceil(inp.shape[0] / nranks) * nranks
+    if required_rows > buffer_M:
         raise ValueError(
-            f"The number of tokens in the input tensor {inp.shape[0]} is greater than the buffer_M {buffer_M}. This is not supported. Please increase the workspace size, or decrease the amount of tokens to at most {buffer_M}."
+            f"The padded number of tokens ({required_rows} for {inp.shape[0]} tokens across {nranks} ranks) is greater than the buffer_M {buffer_M}. This is not supported. Please increase the workspace size, or decrease the amount of tokens."
         )
 
     # Even in legacy code, this should only be used when we implement the fused allreduce+rmsnorm.
@@ -1248,10 +1323,10 @@ def trtllm_mnnvl_fused_allreduce_rmsnorm(
             f"The input tensor must be 2D, got {len(shard_input.shape)}D. The shape is {shard_input.shape}."
         )
 
-    # buffer_M is no longer used in this kernel but let's keep this check for consistency in behavior.
-    if shard_input.shape[0] > buffer_M:
+    required_rows = math.ceil(shard_input.shape[0] / nranks) * nranks
+    if required_rows > buffer_M:
         raise ValueError(
-            f"The number of tokens in the input tensor {shard_input.shape[0]} is greater than the buffer_M {buffer_M}. This is not supported. Please increase the workspace size, or decrease the amount of tokens to at most {buffer_M}."
+            f"The padded number of tokens ({required_rows} for {shard_input.shape[0]} tokens across {nranks} ranks) is greater than the buffer_M {buffer_M}. This is not supported. Please increase the workspace size, or decrease the amount of tokens."
         )
 
     if len(residual.shape) != 2:

@@ -290,6 +290,19 @@ def run(
         # The kernel loads fn before griddepcontrol.wait, as a weight independent of the
         # preceding kernel. A copied fn is written by the kernel right before the launch, so
         # that launch goes without programmatic dependent launch.
+        required_bytes = (
+            num_tokens * hidden_size * workspace.tp_size * input.element_size()
+        )
+        if hasattr(workspace, "buffer_size_bytes") and hasattr(
+            workspace, "oneshot_buffer_flags"
+        ):
+            mc_ptr, _, uc_ptr_local, buffer_flags = workspace._get_dispatch_buffers(
+                MNNVLAllreduceFusionStrategy.ONESHOT, required_bytes
+            )
+        else:
+            mc_ptr = workspace.mc_ptr
+            uc_ptr_local = workspace.uc_ptr_local
+            buffer_flags = workspace.buffer_flags
         module.allreduce_mhc_post_prenorm(
             input.contiguous(),
             residual_in,
@@ -299,9 +312,9 @@ def run(
             yp_dense,
             rp_dense,
             residual_out_dense,
-            workspace.mc_ptr,
-            workspace.uc_ptr_local,
-            workspace.buffer_flags,
+            mc_ptr,
+            uc_ptr_local,
+            buffer_flags,
             workspace.tp_size,
             workspace.rank,
             launch_with_pdl and fn_in is fn,
