@@ -1567,6 +1567,11 @@ def test_get_max_active_clusters_caches_per_device(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: active_device[0])
     monkeypatch.setattr(torch.cuda, "device", fake_cuda_device)
+    monkeypatch.setattr(
+        torch.cuda,
+        "mem_get_info",
+        lambda dev=None: probes.append(("context", dev, active_device[0])),
+    )
     monkeypatch.setattr(cute_dsl_utils.cutlass.utils, "HardwareInfo", FakeHardwareInfo)
 
     cute_dsl_utils._get_hardware_info_for_device.cache_clear()
@@ -1580,13 +1585,55 @@ def test_get_max_active_clusters_caches_per_device(monkeypatch):
         active_device[0] = 1
         assert cute_dsl_utils.get_max_active_clusters(2) == 74
         # Each device's HardwareInfo and (device, cluster_size) query ran once
-        # with matching device context and device_id.
+        # with matching device context and device_id, after a call that makes the
+        # device's driver context current.
         assert probes == [
+            ("context", 0, 0),
             ("init", 0, 0),
             ("query", 0, 0, 2),
+            ("context", 1, 1),
             ("init", 1, 1),
             ("query", 1, 1, 2),
         ]
+    finally:
+        cute_dsl_utils._get_hardware_info_for_device.cache_clear()
+        cute_dsl_utils._get_max_active_clusters_for_device.cache_clear()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failing", ["context", "probe"])
+def test_get_max_active_clusters_falls_back_to_sm_count(monkeypatch, failing):
+    """When the driver context or the probe kernel fails, the capacity is the
+    device's SM count over the cluster size, with a warning."""
+    import contextlib
+    from flashinfer.cute_dsl import utils as cute_dsl_utils
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("no driver context")
+
+    class FakeHardwareInfo:
+        def __init__(self, device_id=0):
+            pass
+
+        get_max_active_clusters = fail
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: contextlib.nullcontext())
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", fail if failing == "context" else lambda dev: (1, 1)
+    )
+    monkeypatch.setattr(cute_dsl_utils.cutlass.utils, "HardwareInfo", FakeHardwareInfo)
+    monkeypatch.setattr(
+        cute_dsl_utils, "get_num_sm", lambda dev: {0: 148, 1: 160}[dev.index]
+    )
+
+    cute_dsl_utils._get_hardware_info_for_device.cache_clear()
+    cute_dsl_utils._get_max_active_clusters_for_device.cache_clear()
+    try:
+        with pytest.warns(RuntimeWarning, match="no driver context"):
+            assert cute_dsl_utils.get_max_active_clusters(4, 0) == 37
+        with pytest.warns(RuntimeWarning, match="no driver context"):
+            assert cute_dsl_utils.get_max_active_clusters(4, 1) == 40
     finally:
         cute_dsl_utils._get_hardware_info_for_device.cache_clear()
         cute_dsl_utils._get_max_active_clusters_for_device.cache_clear()

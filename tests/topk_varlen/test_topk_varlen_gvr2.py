@@ -552,6 +552,7 @@ def _launcher_key(
         page_shift,
         _host._arch_token(),
         _host._sm_count(),
+        _host._cluster_capacity(),
     )
 
 
@@ -2658,11 +2659,16 @@ def test_gvr2_route_reg_clus_k2048():
     above 32K only while the cluster grid fits one GPC wave (b * cs <= 7/8 of
     the SM count: 129 on B200, 182 on Rubin)."""
     r = _host.route
+    b200 = (74, 33, 15)  # co-resident 2/4/8-CTA clusters
     for n in (20480, 32768):
         assert r(1, n, _round64(n), 2048)["kernel"] == "reg_clus"
         assert (
-            r(37, n, _round64(n), 2048)["kernel"] == "reg_clus"
-        )  # 148 CTAs, still beats the slab here
+            r(37, n, _round64(n), 2048, clusters=b200)["kernel"] == "reg_clus"
+        )  # 2-CTA clusters: 37 x 4 do not fit one wave
+        assert r(37, n, _round64(n), 2048, clusters=b200)["tpl"] == (1024, 4, 2)
+        assert (
+            r(33, n, _round64(n), 2048, clusters=b200)["cluster"] == 4
+        )  # 132 CTAs fit
         assert r(64, n, _round64(n), 2048)["tpl"] == (1024, 4, 2)
         assert (
             r(75, n, _round64(n), 2048)["kernel"] == "main"
@@ -2685,11 +2691,70 @@ def test_gvr2_route_reg_clus_k2048():
         assert (
             r(52, n, _round64(n), 2048, sms=208)["kernel"] == "main"
         )  # Rubin: 208 CTAs do not
-    # K <= BLKC admission unchanged by the wave gate
-    assert r(37, 65536, 65536, 1024)["kernel"] == "reg_clus"
     assert (
         r(1, 16384, 16384, 2048)["kernel"] == "reg"
     )  # below the band: register rung as before
+
+
+def test_gvr2_route_regclus_cluster_capacity():
+    """With the device's co-resident cluster counts (B200: 74 / 33 / 15 for
+    2 / 4 / 8 CTAs), the clustered register path never plans a second wave:
+    34-37 rows take 2-CTA clusters up to 32K columns and a streaming family
+    above instead of 4-CTA clusters; up to 33 rows keep them (FlashInfer-local,
+    see route()). Without the counts the plan is unchanged."""
+    r = _host.route
+    b200 = (74, 33, 15)
+    for k in (512, 1024):
+        for n in (24576, 32768, 49152, 65536):
+            p = r(33, n, n, k, clusters=b200)
+            assert p["kernel"] == "reg_clus" and p["cluster"] == 4, (k, n, p["kernel"])
+            assert r(33, n, n, k) == p
+            for b in (34, 37):
+                p = r(b, n, n, k, clusters=b200)
+                assert r(b, n, n, k)["kernel"] == "reg_clus"
+                if n <= 32768:
+                    assert p["kernel"] == "reg_clus" and p["cluster"] == 2, (k, b, n)
+                else:
+                    assert p["kernel"] in ("main", "clus"), (k, b, n, p["kernel"])
+    # a part with more co-resident clusters keeps 4-CTA clusters further
+    assert r(36, 65536, 65536, 512, clusters=(80, 40, 18))["cluster"] == 4
+
+
+@requires_gvr2
+def test_gvr2_warmup_covers_cluster_capped_rows():
+    """warmup_varlen picks its band representatives with the same cluster cap
+    as the launches: 34-37 rows at 32K columns (B200: past the 33 co-resident
+    4-CTA clusters) get an eager first call before capture. next_n = 5 gives
+    this test compile keys no other test warms."""
+    top_k, msl, nn = 512, 32768, 5
+    rows = 35
+    _host.warmup_varlen(top_k, msl, next_n=nn, num_rows_list=(rows,))
+    torch.cuda.synchronize()
+    npad = _round64(msl)
+    hits = [
+        lc
+        for key, lc in _host._VARLEN_CACHE.items()
+        if key[:5] == (rows, npad, top_k, msl, nn)
+    ]
+    assert hits
+    for lc in hits:
+        assert _host._first_call_done(lc[1]), lc[0]
+    gen = torch.Generator(device=_DEV).manual_seed(37)
+    logits = torch.randn(rows, npad, generator=gen, device=_DEV)
+    seq_lens = torch.full((rows // nn,), msl, dtype=torch.int32, device=_DEV)
+    out = torch.empty(rows, top_k, dtype=torch.int32, device=_DEV)
+    s = torch.cuda.Stream()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
+        _run_gvr2(logits, seq_lens, top_k, None, out_indices=out, next_n=nn)
+    torch.cuda.current_stream().wait_stream(s)
+    g.replay()
+    torch.cuda.synchronize()
+    _check_varlen_rows(
+        logits, out, _row_valid_lens([msl] * (rows // nn), rows, nn, 1, msl), top_k
+    )
 
 
 def test_gvr2_route_unsplit_slab_regime():
@@ -2750,10 +2815,9 @@ def test_gvr2_route_reg_clus_sm_count_aware():
         # reg_clus instead of main at b 80-104
         assert r(96, n, _round64(n), 512)["kernel"] == "main"
         assert r(96, n, _round64(n), 512, sms=208)["kernel"] == "reg_clus"
-    # Rubin/B300: reg_clus instead of main/clus at 48K-64K, b 38-48
-    for sms in (158, 160, 208):
-        assert r(38, 49152, 49152, 512, sms=sms)["kernel"] == "reg_clus"
-        assert r(38, 65536, 65536, 1024, sms=sms)["kernel"] == "reg_clus"
+    # Rubin: reg_clus instead of main/clus at 48K-64K, b 38-48
+    assert r(38, 49152, 49152, 512, sms=208)["kernel"] == "reg_clus"
+    assert r(38, 65536, 65536, 1024, sms=208)["kernel"] == "reg_clus"
     assert r(38, 49152, 49152, 512)["kernel"] == "main"
     assert r(38, 65536, 65536, 1024)["kernel"] == "clus"
     # below 148 SMs the upstream admission is kept

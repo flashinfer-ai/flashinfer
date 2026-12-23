@@ -26,7 +26,9 @@ declares; ``run_varlen`` rejects overlapping row layouts; ``run``/``run_ws``/
 explicit ``--gpu-arch``; ``route()`` adds two register-kernel rungs in the
 4K < n <= 8K band (VPT=2 for b <= sms, BLK=512 for sms < b <= 2*sms) and sizes its
 register band by the device SM count ``sms`` instead of the hard-coded 148
-(see the inline note; DKG #61); ``run_varlen`` accepts ``pre_idx=None`` and runs
+(see the inline note; DKG #61) and caps its clustered register path at the
+device's co-resident cluster count (``clusters``, see ``_cluster_capacity``);
+``run_varlen`` accepts ``pre_idx=None`` and runs
 the hint-free compiled engines (TRT-LLM #18410: identity sample, no hint loads;
 ``_varlen_launcher(..., hint_free=True)``).
 FlashInfer's ``top_k_varlen(backend="gvr_2")``
@@ -91,6 +93,24 @@ def _device():
 _SM_COUNT = {}
 
 
+_CLUSTERS = {}
+
+
+def _cluster_capacity() -> tuple[int, int, int]:
+    """Co-resident 2/4/8-CTA clusters on the CURRENT device (per-device cache),
+    from the driver's occupancy query: the one-wave cap of route()'s clustered
+    register path (``clusters``). Best effort: if the probe fails the helper
+    falls back to SM count / cluster size, which overstates GPC packing and
+    leaves the cap as loose as before."""
+    d = torch.cuda.current_device()
+    v = _CLUSTERS.get(d)
+    if v is None:
+        from ...cute_dsl.utils import get_max_active_clusters
+
+        v = _CLUSTERS[d] = tuple(get_max_active_clusters(cs, d) for cs in (2, 4, 8))
+    return v
+
+
 def _sm_count() -> int:
     """SM count of the CURRENT device (per-device cache). FlashInfer-local
     knob of ``route()``'s register-resident band (``wide`` / one-wave tests);
@@ -139,7 +159,8 @@ def _on_other_device(logits: torch.Tensor) -> bool:
 """Pure-Python mirror of the GVR CUDA host dispatch (gvr_topk_launch).
 
 route(b, n, npad, k) is a PURE function of its four ints -- no env knobs, no
-GPU, stdlib only.  It returns the kernel family, its compile-time template
+GPU, stdlib only. (FlashInfer-local: the optional ``sms`` / ``clusters`` device
+facts are passed in by the callers, which read them once per device.)  It returns the kernel family, its compile-time template
 tuple, the runtime scalar pack `rt`, grid/cluster/block geometry, smem size,
 and whether the family needs the workspace.
 
@@ -217,7 +238,14 @@ def _small_row_sample(k: int, big: bool, R: int, aim: int, hint_free: bool) -> i
     return aim if R == 1 else 0
 
 
-def route(b: int, n: int, npad: int, k: int, sms: int = 148) -> dict[str, object]:
+def route(
+    b: int,
+    n: int,
+    npad: int,
+    k: int,
+    sms: int = 148,
+    clusters: tuple[int, int, int] | None = None,
+) -> dict[str, object]:
     """Mirror of the CUDA gvr_topk_launch dispatch. Pure. See module doc.
 
     FlashInfer-local deviations, marked inline: the register-resident band
@@ -338,6 +366,16 @@ def route(b: int, n: int, npad: int, k: int, sms: int = 148) -> dict[str, object
         amax = 1
         while (amax << 1) <= av and amax < 8:
             amax <<= 1
+        # FlashInfer-local: `clusters` (the device's co-resident 2/4/8-CTA
+        # clusters of 1024-thread CTAs, from the driver's occupancy query, see
+        # _cluster_capacity) caps the cluster size at one wave. A cluster's
+        # CTAs share a GPC, so SM count / b overstates it: B200 fits 33 4-CTA
+        # clusters, not 37, and 34-37 rows at 4 CTAs ran a second wave,
+        # 9.3-12.2 us at 24K-62K columns, K = 512 (33 rows: 5.7-6.9 us; at 2
+        # CTAs per row: 6.6-8.2 us).
+        if clusters is not None:
+            while amax >= 2 and b > clusters[amax.bit_length() - 2]:
+                amax >>= 1
         vsel = 0
         cs = 0
         if amax >= 2:
@@ -993,7 +1031,8 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         need_pages = (min(n_env, npad) + (1 << page_shift) - 1) >> page_shift
         if need_pages <= 1024:
             pt_smem = 1 << max(need_pages - 1, 0).bit_length()
-    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms)
+    clusters = _cluster_capacity()
+    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms, clusters)
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1014,7 +1053,7 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
     # admission window (n4 <= 32768) fits capture-frozen envelopes. The
     # choice is a pure function of this cache key, so CUDA-graph replay
     # safety is unchanged; per-row n / short-row handling lives in-kernel.
-    plan_free = route(num_rows, n_route, npad, k, sms=sms)
+    plan_free = route(num_rows, n_route, npad, k, sms=sms, clusters=clusters)
     if plan_free["kernel"] == "reg_clus":
         # Paged output: winners staged into rank 0's smem and mapped in one
         # coalesced epilogue, which reads the page table from global (L2-hot
@@ -2038,7 +2077,7 @@ _GVR_MAX_DEV = GVR_MAX_DEV
 # per-family launcher builders (cold path: once per distinct shape key)
 # ---------------------------------------------------------------------------
 def _build_launcher(b, n, npad, k):
-    rd = route(b, n, npad, k, sms=_sm_count())
+    rd = route(b, n, npad, k, sms=_sm_count(), clusters=_cluster_capacity())
     fam = rd["kernel"]
     tpl = tuple(rd["tpl"])
     rt = rd["rt"]
@@ -2219,7 +2258,7 @@ def _run_impl(logits, pre_idx, n_valid, indices, ws, values=None):
                 values[:, n:] = torch.finfo(_F32).min  # -FLT_MAX pad
         return
 
-    key = (b, n, npad, k, _arch_token(), _sm_count())
+    key = (b, n, npad, k, _arch_token(), _sm_count(), _cluster_capacity())
     lc = _LAUNCH_CACHE.get(key)
     if lc is None:
         lc = _build_launcher(b, n, npad, k)
@@ -2647,7 +2686,10 @@ def run_varlen(
                 vals.copy_(lg.gather(1, idx64.clamp_min(0).clamp_max(npad - 1)))
                 vals.masked_fill_(idx < 0, torch.finfo(_F32).min)
             return
-        key = (num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, _arch_token(), _sm_count())
+        key = (
+            num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, _arch_token(), _sm_count(),
+            _cluster_capacity(),
+        )
         lc = _VARLEN_CACHE.get(key)
         if lc is None:
             if _is_capturing():
@@ -2846,9 +2888,15 @@ def warmup_varlen(
     r = nn
     r_max = req_rows[-1]
     sms = _sm_count()
+    clusters = _cluster_capacity()
     while r <= r_max:
         plan_free = route(
-            r, max(min(n_env_c, npad_c), int(top_k) + 1), npad_c, int(top_k), sms=sms
+            r,
+            max(min(n_env_c, npad_c), int(top_k) + 1),
+            npad_c,
+            int(top_k),
+            sms=sms,
+            clusters=clusters,
         )
         if plan_free["kernel"] == "reg_clus":
             ekey = (
