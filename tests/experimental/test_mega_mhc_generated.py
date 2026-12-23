@@ -3025,6 +3025,76 @@ def test_h4096_launch_epochs_must_own_its_whole_storage():
     assert whole.cpu().tolist()[:grid] == [1] * grid
 
 
+def test_h4096_shared_split_barriers_require_shared_launch_epochs():
+    """Regression for #10436: plans sharing ``split_barriers`` (caller-owned or
+    another plan's own) must also share ``launch_epochs``; separate epoch
+    tensors are refused while the first plan is alive, sharing both succeeds,
+    and once no live plan holds the barriers they may be zeroed and reused with
+    new epochs."""
+    _skip_unless_exported(4096, "bf16")
+    from flashinfer.experimental.deepgemm_mega_mhc.mega_mhc import SPLIT_BARRIER_WORDS
+
+    first = prepare_mega_mhc(**inputs_h4096(320), sf_layout="bf16")
+    with pytest.raises(ValueError, match="must also share launch_epochs"):
+        prepare_mega_mhc(
+            **inputs_h4096(320),
+            sf_layout="bf16",
+            split_barriers=first.split_barriers,
+        )
+    other_epochs = torch.zeros_like(first.launch_epochs)
+    with pytest.raises(ValueError, match="must also share launch_epochs"):
+        prepare_mega_mhc(
+            **inputs_h4096(320),
+            sf_layout="bf16",
+            split_barriers=first.split_barriers,
+            launch_epochs=other_epochs,
+        )
+    shared = prepare_mega_mhc(
+        **inputs_h4096(320),
+        sf_layout="bf16",
+        split_barriers=first.split_barriers,
+        launch_epochs=first.launch_epochs,
+    )
+    assert (
+        shared.split_barriers is first.split_barriers
+        and shared.launch_epochs is first.launch_epochs
+    )
+    first.run()
+    shared.run()
+    torch.cuda.synchronize()
+    barriers = first.split_barriers
+    del first, shared
+    gc.collect()
+    # The old plans' epoch tags are still in the barrier lines: zero them before
+    # pairing the barriers with a fresh launch_epochs.
+    barriers.zero_()
+    reused = prepare_mega_mhc(
+        **inputs_h4096(320),
+        sf_layout="bf16",
+        split_barriers=barriers,
+    )
+    assert (
+        reused.split_barriers is barriers
+        and reused.split_barriers.numel() == SPLIT_BARRIER_WORDS
+    )
+
+
+def test_h4096_split_barriers_must_own_its_whole_storage():
+    """A caller-owned ``split_barriers`` that is a sliced or offset view of a
+    larger storage is refused; a tensor owning its whole storage is accepted."""
+    _skip_unless_exported(4096, "bf16")
+    from flashinfer.experimental.deepgemm_mega_mhc.mega_mhc import SPLIT_BARRIER_WORDS
+
+    storage = torch.zeros((SPLIT_BARRIER_WORDS + 8,), dtype=torch.uint64, device="cuda")
+    for view in (storage[8:], storage[:SPLIT_BARRIER_WORDS]):
+        assert view.shape == (SPLIT_BARRIER_WORDS,)
+        with pytest.raises(ValueError, match="must own its whole storage"):
+            prepare_mega_mhc(**inputs_h4096(320), sf_layout="bf16", split_barriers=view)
+    whole = torch.zeros((SPLIT_BARRIER_WORDS,), dtype=torch.uint64, device="cuda")
+    plan = prepare_mega_mhc(**inputs_h4096(320), sf_layout="bf16", split_barriers=whole)
+    assert plan.split_barriers is whole
+
+
 @pytest.mark.parametrize("fitted", (True, False))
 def test_h4096_nvfp4_constructed_blocks(fitted):
     """Blocks the RMSNorm weight drives to the op's edges under the fitted global
