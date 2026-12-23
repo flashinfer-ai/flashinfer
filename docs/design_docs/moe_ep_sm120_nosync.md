@@ -44,9 +44,13 @@ layer = MoEEpLayer(
   configured (`create_workspace`) after construction; call `warmup()` on every
   rank before capturing.
 - Every rank must take the same kernel for a call, so the switch uses a
-  rank-uniform bound: `compile_tokens_per_rank` of `stage_inputs` when given, the
-  captured token count during CUDA graph capture, otherwise the largest token
-  count of any rank (one all-reduce).
+  rank-uniform bound. Set `t.runtime_max_tokens_per_rank` on every rank before
+  `layer(t)` or `layer.stage_inputs(t)` to avoid the token-count all-reduce and
+  host read-back. Include rows on other ranks even when this rank is empty.
+  An explicit `workspace` with this field selects the configured base backend.
+  The legacy `stage_inputs` keyword `compile_tokens_per_rank` takes precedence
+  and warns on conflict. If neither is set, eager calls still reduce the
+  largest token count and capture assumes equally padded rows on every rank.
 - Where the kernel cannot run (compute capability other than 12.0, weights that
   are not pre-quantized MXFP4, cake with its in-kernel shared expert
   (`shared_expert="fp8_in_kernel"`; the nosync kernel computes the routed experts

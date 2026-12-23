@@ -187,8 +187,13 @@ def _moe_ep(args, h, ih, experts, topk, generator, raw):
     )
 
     def setup(m, x_bf16, idx, weights_):
-        t = MoEEpTensors(hidden_states=x_bf16, topk_ids=idx, topk_weights=weights_)
-        layer.stage_inputs(t, compile_tokens_per_rank=m)
+        t = MoEEpTensors(
+            hidden_states=x_bf16,
+            topk_ids=idx,
+            topk_weights=weights_,
+            runtime_max_tokens_per_rank=m,
+        )
+        layer.stage_inputs(t)
         return lambda: layer.compute_staged(output=layer.output_buffer)
 
     return setup, layer.destroy

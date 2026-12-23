@@ -121,10 +121,11 @@ class MoEEpNosyncLayer(nn.Module):
     """The configured layer (``base``) plus the nosync kernel for small calls.
 
     Every rank must take the same kernel for a call. The layer decides by the call's token
-    bound: ``compile_tokens_per_rank`` of :meth:`stage_inputs` when given, the call's own token
-    count during CUDA graph capture (a captured bucket holds the same padded count on every
-    rank), and otherwise the largest token count of any rank (one all-reduce and a host
-    synchronization). Attributes the layer does not define come from ``base``.
+    bound: the explicit ``compile_tokens_per_rank`` of :meth:`stage_inputs`, then
+    ``t.runtime_max_tokens_per_rank``. Without either, use the call's own token count during
+    CUDA graph capture (the same padded count on every rank), otherwise the largest token
+    count of any rank (one all-reduce and a host synchronization). Attributes the layer
+    does not define come from ``base``.
 
     When the nosync kernel follows the cake table, it is built (collectively) at :meth:`warmup`
     or the first call, after the default workspace is configured; call :meth:`warmup` on every
@@ -332,14 +333,26 @@ class MoEEpNosyncLayer(nn.Module):
         except AttributeError:
             return getattr(self._modules["base"], name)
 
-    def _uses_nosync(self, rows: int, bound: int | None) -> bool:
+    def _uses_nosync(
+        self, t: "MoEEpTensors", bound: int | None, workspace: Any
+    ) -> bool:
+        # A hinted call with a specific base workspace must honor that
+        # workspace's capacity and knobs, even below the switch threshold.
+        if workspace is not None and t.runtime_max_tokens_per_rank is not None:
+            return False
         self._ensure_nosync()
         if self.nosync is None:
             return False
         if bound is None:
-            bound = rows
+            bound = t.runtime_max_tokens_per_rank
+            if bound is not None and (
+                isinstance(bound, bool) or not isinstance(bound, int)
+            ):
+                raise MoEEpConfigError("runtime_max_tokens_per_rank must be an integer")
+        if bound is None:
+            bound = t.num_tokens
             if self._world > 1 and not torch.cuda.is_current_stream_capturing():
-                largest = torch.tensor([rows], dtype=torch.int32, device="cuda")
+                largest = torch.tensor([bound], dtype=torch.int32, device="cuda")
                 torch.distributed.all_reduce(
                     largest, op=torch.distributed.ReduceOp.MAX, group=self._group
                 )
@@ -349,7 +362,7 @@ class MoEEpNosyncLayer(nn.Module):
     def forward(self, t: "MoEEpTensors", **kwargs: Any) -> torch.Tensor:
         """``base.forward`` for large calls; the nosync kernel for small ones (``kwargs`` of
         ``base.forward`` that select its workspaces or graph state do not apply there)."""
-        self.last_call_nosync = self._uses_nosync(t.num_tokens, None)
+        self.last_call_nosync = self._uses_nosync(t, None, kwargs.get("workspace"))
         if self.last_call_nosync:
             view = bool(kwargs.get("return_workspace_view", False))
             return self.nosync.forward(t, return_workspace_view=view)
@@ -362,14 +375,16 @@ class MoEEpNosyncLayer(nn.Module):
         compile_tokens_per_rank: int | None = None,
         **kwargs: Any,
     ) -> None:
-        self.last_call_nosync = self._uses_nosync(t.num_tokens, compile_tokens_per_rank)
-        self._staged = self.nosync if self.last_call_nosync else self.base
+        self.last_call_nosync = self._uses_nosync(
+            t, compile_tokens_per_rank, kwargs.get("workspace")
+        )
         if self.last_call_nosync:
             self.nosync.stage_inputs(t, compile_tokens_per_rank=compile_tokens_per_rank)
         else:
             self.base.stage_inputs(
                 t, compile_tokens_per_rank=compile_tokens_per_rank, **kwargs
             )
+        self._staged = self.nosync if self.last_call_nosync else self.base
 
     def compute_staged(self, *, output: torch.Tensor | None) -> torch.Tensor:
         if self._staged is None:
