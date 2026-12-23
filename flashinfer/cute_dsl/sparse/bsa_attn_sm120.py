@@ -175,6 +175,11 @@ def bsa_attn_sm120_blk64_fwd(
         return_lse: Whether to return log-sum-exp.
         out: Pre-allocated output tensor (batch, seqlen_q, num_heads, head_dim).
         lse: Pre-allocated LSE tensor (batch, num_heads, seqlen_q).
+
+    Raises:
+        ValueError: If ``k``, ``v``, ``out`` or ``lse`` is not on the device of ``q``;
+            if ``k`` does not have the batch and head_dim of ``q``; or if ``k`` and
+            ``v`` differ in batch, KV length or KV head count.
     """
     from .sm120_blk64.flash_fwd_sm120 import (
         BlockSparseAttnForwardSm120Blk64,
@@ -204,6 +209,25 @@ def bsa_attn_sm120_blk64_fwd(
     assert head_dim_v == 128, f"sm120_blk64 requires head_dim_v=128, got {head_dim_v}"
     assert num_heads % num_kv_heads == 0, "num_heads must be divisible by num_kv_heads"
     assert q.stride(-1) == 1 and k.stride(-1) == 1 and v.stride(-1) == 1
+
+    # The launch takes the batch from q, the KV length and KV head count from k,
+    # and addresses every operand as memory of q's GPU. Nothing after this point
+    # refuses a k or v of another shape (the launch returns wrong values) or an
+    # out or lse on another device (the kernel writes through a pointer that is
+    # not valid on the GPU, and the CUDA context is lost).
+    for name, tensor in (("k", k), ("v", v), ("out", out), ("lse", lse)):
+        if tensor is not None and tensor.device != q.device:
+            raise ValueError(f"{name} must be on {q.device}, got {tensor.device}")
+    if k.shape[0] != batch or k.shape[3] != head_dim:
+        raise ValueError(
+            f"k must be (batch={batch}, seqlen_k, num_kv_heads, head_dim={head_dim}), "
+            f"got {tuple(k.shape)}"
+        )
+    if v.shape[:3] != k.shape[:3]:
+        raise ValueError(
+            "k and v must have the same batch, seqlen_k and num_kv_heads, got "
+            f"k {tuple(k.shape)} and v {tuple(v.shape)}"
+        )
 
     gqa_ratio = num_heads // num_kv_heads
     num_q_blocks = _ceil_div(seqlen_q, _BLOCK_SIZE)
