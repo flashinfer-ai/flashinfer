@@ -21,7 +21,6 @@ _PROMOTED_BF16_ROWS = [
     (8, 3, 16, 64, True, True, True, 3),
     (8, 4, 16, 64, True, True, True, 4),
     (8, 2, 16, 64, True, False, False, 0),
-    (8, 4, 16, 64, True, False, True, 5),
     (8, 4, 16, 32, True, True, True, 4),
     (4, 1, 4, 8, True, False, False, 0),
     (1, 4, 4, 8, True, True, True, 4),
@@ -73,6 +72,12 @@ def test_all_promoted_bf16_rows_resolve_on_every_architecture(
     )
     assert route.route_id.startswith("flashinfer.gdn_decode.")
     assert route.variant_name
+    # A record that specializes the pool update updates the pool unless
+    # disable_state_update=True, whether or not the row caches its states.
+    update = cake_gdn._kernel_record(route.variant_name)["specializations"].get(
+        "UPDATE_STATE"
+    )
+    assert update is None or update == int(not disable)
 
 
 def _inputs(*, state_dtype, seq_len=2):
@@ -246,19 +251,20 @@ def _moved(tensor, *, address=None, stride=None) -> torch.Tensor:
 
 
 # (state dtype, B, T, H, HV, checkpoint steps, fused QKV and packed gates): rows the
-# Cake kernels serve on sm_100a, sm_103a and sm_107a.  From B * HV = 512 (bf16_t1_wide)
+# Cake kernels serve on sm_100a, sm_103a and sm_107a (a BF16 row with checkpoints is a
+# verify call, see _run_pretranspose).  From B * HV = 512 (bf16_t1_wide)
 # a BF16 T=1 call they do not serve runs the Rubin kernel on sm_107a.
 _ALIGNMENT_ROWS = {
     "bf16_t1": (torch.bfloat16, 4, 1, 16, 32, 0, True),
     "bf16_t1_wide": (torch.bfloat16, 16, 1, 16, 32, 0, True),
-    "bf16_checkpoint_t4": (torch.bfloat16, 8, 4, 16, 64, 5, True),
+    "bf16_verify_t4": (torch.bfloat16, 8, 4, 16, 64, 4, True),
     "fp32_t1": (torch.float32, 32, 1, 16, 32, 0, False),
     "fp32_mtp_t4": (torch.float32, 4, 4, 16, 32, 4, True),
 }
 # The FlashInfer kernel backend="auto" falls back to on each row.
 _ROW_FALLBACKS = {
     "bf16_t1": "_gated_delta_rule_bf16_state",
-    "bf16_checkpoint_t4": "_gated_delta_rule_bf16_state_mtp",
+    "bf16_verify_t4": "_gated_delta_rule_bf16_state_mtp",
     "fp32_t1": "run_pretranspose_decode",
     "fp32_mtp_t4": "gated_delta_rule_mtp",
 }
@@ -400,7 +406,10 @@ def _run_pretranspose(tensors: dict, backend):
         initial_state_indices=tensors["initial_state_indices"],
         output_state_indices=tensors["output_state_indices"],
         intermediate_states_buffer=tensors["cache"],
-        disable_state_update=False,
+        # The Cake kernels serve a BF16 state with checkpoints only on verify calls.
+        disable_state_update=(
+            tensors["cache"] is not None and tensors["state"].dtype == torch.bfloat16
+        ),
     )
     if backend is None:
         return gdn._run_cake_gdn_decode_pretranspose(
@@ -486,7 +495,7 @@ _ALIGNMENT_BREAKING_STRIDES = [
     ("bf16_t1", "q", (16 * 132, 16 * 132, 132, 1)),
     ("bf16_t1", "k", (16 * 132, 16 * 132, 132, 1)),
     # v rows 130 elements (260 bytes) apart.
-    ("bf16_checkpoint_t4", "v", (4 * 64 * 130, 64 * 130, 130, 1)),
+    ("bf16_verify_t4", "v", (4 * 64 * 130, 64 * 130, 130, 1)),
     # Slots 4 elements (8 bytes) past a whole number of 16-byte vectors.
     ("bf16_t1", "state", (32 * 128 * 128 + 4, 128 * 128, 128, 1)),
     # q, k and v rows 130 elements (260 bytes) apart: not whole 8-byte vectors.
