@@ -2837,8 +2837,9 @@ def nvfp4_kv_quantize(
         must be divisible by 16. It must be contiguous with a 4-byte aligned
         data pointer; copy an offset view with ``input.clone()``.
     global_scale : torch.Tensor
-        Global scale factor of shape ``[1]`` with dtype ``float32``, on the
-        same CUDA device as ``input``.
+        Global scale divisor of shape ``[1]`` with dtype ``float32``, on the
+        same CUDA device as ``input``. The same value is a multiplier during
+        dequantization.
 
     Returns
     -------
