@@ -160,6 +160,7 @@ from .jit.gemm import (
     gen_gemm_sm120_module_cutlass_fp4,
     gen_gemm_sm100_module_cutlass_bf16,
     gen_mm_bf16_cublaslt_module,
+    gen_mm_fp4_dequant_cublas_sm8x_module,
     gen_mm_mxfp8_smallm_sm107_module,
     gen_gemm_sm120_module_cutlass_mxfp8,
     gen_tgv_gemm_sm10x_module,
@@ -1102,6 +1103,8 @@ def gen_all_modules(
             # SM86/SM89 mm_fp4's FP16-accumulate modules
             jit_specs.append(gen_w4a16_moe_sm80_module(f16="acc"))
             jit_specs.append(gen_w4a16_moe_sm80_module(f16="acc_bf16"))
+            # SM80 BF16 NVFP4 mm_fp4 dequant+cuBLAS autotuner candidate
+            jit_specs.append(gen_mm_fp4_dequant_cublas_sm8x_module())
         # SM80 W4A16 MoE (BF16, FP16) and FP4 routing; needs CUDA 12.8's E8M0
         if has_sm80 and get_cuda_version() >= Version("12.8"):
             jit_specs.append(gen_w4a16_moe_sm80_module())

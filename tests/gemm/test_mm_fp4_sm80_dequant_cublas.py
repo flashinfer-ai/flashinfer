@@ -1,0 +1,763 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for SM80 NVFP4 BF16 ``mm_fp4`` dequant + cuBLAS candidate."""
+
+import pytest
+import torch
+
+import flashinfer
+from flashinfer.autotuner import AutoTuner
+from flashinfer.gemm.fp4_dense_sm8x import (
+    Sm8xMmFp4DequantCublasRunner,
+    Sm8xMmFp4Runner,
+    _dequant_chunk_tactics,
+    _dequant_cublas_module,
+    _dequant_cublas_runner,
+    _runner,
+    _zeros,
+    sm8x_mm_fp4_runners,
+)
+from flashinfer.utils import get_compute_capability
+
+
+def _is_sm80() -> bool:
+    return torch.cuda.is_available() and get_compute_capability(
+        torch.device("cuda")
+    ) == (8, 0)
+
+
+pytestmark = pytest.mark.skipif(not _is_sm80(), reason="SM80-only test")
+
+
+def _make_nvfp4(rows: int, k: int, seed: int):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn((rows, k), device="cuda", dtype=torch.bfloat16, generator=g) * 0.05
+    gs = torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    x_fp4, x_sf = flashinfer.fp4_quantize(
+        x, gs, sf_vec_size=16, sf_use_ue8m0=False, is_sf_swizzled_layout=True
+    )
+    return x_fp4.contiguous(), x_sf.contiguous()
+
+
+def _run_pair(m: int, k: int, n: int, alpha_val, chunk_rows: int, seed: int = 42):
+    a_fp4, a_sf = _make_nvfp4(m, k, seed)
+    w_fp4, b_sf = _make_nvfp4(n, k, seed + 1)
+    b_fp4 = w_fp4.t()
+    alpha = (
+        None
+        if alpha_val is None
+        else torch.tensor([alpha_val], device="cuda", dtype=torch.float32)
+    )
+    ref = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    inputs_ref = [a_fp4, b_fp4, a_sf, b_sf, alpha, torch.bfloat16, ref, 16, True, None]
+    inputs_cand = [a_fp4, b_fp4, a_sf, b_sf, alpha, torch.bfloat16, out, 16, True, None]
+    _runner(False, False, False)(inputs=inputs_ref, tactic=64)
+    _dequant_cublas_runner(True)(inputs=inputs_cand, tactic=chunk_rows)
+    torch.cuda.synchronize()
+    return ref, out
+
+
+@pytest.mark.parametrize(
+    "m,k,n,chunk_rows",
+    [
+        (1, 4096, 1000, 1024),
+        (16, 4096, 4608, 1280),
+        (137, 4096, 1000, 1024),
+        (137, 6656, 4608, 1280),
+        (137, 19968, 6656, 1664),
+        (1024, 4096, 4608, 1280),
+        (2048, 6656, 4608, 2048),
+        (4096, 6656, 4608, 1280),
+        (4096, 19968, 6656, 1664),
+        (8192, 4096, 1000, 1024),
+    ],
+)
+@pytest.mark.parametrize("alpha_val", [None, 0.037125, 13.75, -0.75])
+def test_bit_exact_vs_sm8x_mm_fp4_runner(m, k, n, chunk_rows, alpha_val):
+    ref, out = _run_pair(m, k, n, alpha_val, chunk_rows, seed=100 + m + n)
+    if not torch.equal(ref, out):
+        diff = (ref.float() - out.float()).abs()
+        pytest.fail(
+            f"Not bit-exact for M={m} K={k} N={n} cr={chunk_rows} alpha={alpha_val}: "
+            f"mismatch={(ref != out).float().mean().item():.4%}, max_abs={diff.max().item():.6e}"
+        )
+
+
+def test_unaligned_and_noncontiguous_fallback():
+    m, k, n = 137, 4096, 1000
+    a_fp4, a_sf = _make_nvfp4(m, k, 201)
+    w_fp4, b_sf = _make_nvfp4(n, k, 202)
+    alpha = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+
+    # Shift pointers by 1..3 bytes to force the normalization fallback path
+    a_pad = torch.empty((a_fp4.numel() + 3,), device="cuda", dtype=torch.uint8)
+    a_pad[1 : 1 + a_fp4.numel()].copy_(a_fp4.reshape(-1))
+    a_unaligned = a_pad[1 : 1 + a_fp4.numel()].view(a_fp4.shape)
+
+    w_pad = torch.empty((w_fp4.numel() + 3,), device="cuda", dtype=torch.uint8)
+    w_pad[3 : 3 + w_fp4.numel()].copy_(w_fp4.reshape(-1))
+    b_unaligned = w_pad[3 : 3 + w_fp4.numel()].view(w_fp4.shape).t()
+
+    ref = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    _runner(False, False, False)(
+        inputs=[
+            a_fp4,
+            w_fp4.t(),
+            a_sf,
+            b_sf,
+            alpha,
+            torch.bfloat16,
+            ref,
+            16,
+            True,
+            None,
+        ],
+        tactic=64,
+    )
+    _dequant_cublas_runner(True)(
+        inputs=[
+            a_unaligned,
+            b_unaligned,
+            a_sf,
+            b_sf,
+            alpha,
+            torch.bfloat16,
+            out,
+            16,
+            True,
+            None,
+        ],
+        tactic=512,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(ref, out)
+
+
+@pytest.mark.parametrize(
+    "m,k,n,chunk_rows",
+    [
+        (4096, 6656, 4608, 1280),
+        (4096, 19968, 6656, 1664),
+    ],
+)
+def test_multichunk_cuda_graph_replay(m, k, n, chunk_rows):
+    a_fp4, a_sf = _make_nvfp4(m, k, 301)
+    w_fp4, b_sf = _make_nvfp4(n, k, 302)
+    b_fp4 = w_fp4.t()
+    alpha = torch.tensor([0.037125], device="cuda", dtype=torch.float32)
+    out_graph = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    out_eager = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    out_ref = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+
+    runner = _dequant_cublas_runner(True)
+    ref_runner = _runner(False, False, False)
+    _zeros(a_fp4.device)
+
+    inputs_g = [
+        a_fp4,
+        b_fp4,
+        a_sf,
+        b_sf,
+        alpha,
+        torch.bfloat16,
+        out_graph,
+        16,
+        True,
+        None,
+    ]
+    # Warmup outside capture
+    runner(inputs=inputs_g, tactic=chunk_rows)
+    torch.cuda.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        runner(inputs=inputs_g, tactic=chunk_rows)
+
+    # Mutate inputs and alpha in place before replay
+    a_fp4_2, a_sf_2 = _make_nvfp4(m, k, 401)
+    a_fp4.copy_(a_fp4_2)
+    a_sf.copy_(a_sf_2)
+    alpha.fill_(7.25)
+
+    g.replay()
+    runner(
+        inputs=[
+            a_fp4,
+            b_fp4,
+            a_sf,
+            b_sf,
+            alpha,
+            torch.bfloat16,
+            out_eager,
+            16,
+            True,
+            None,
+        ],
+        tactic=chunk_rows,
+    )
+    ref_runner(
+        inputs=[
+            a_fp4,
+            b_fp4,
+            a_sf,
+            b_sf,
+            alpha,
+            torch.bfloat16,
+            out_ref,
+            16,
+            True,
+            None,
+        ],
+        tactic=64,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_graph, out_eager), "CUDA graph replay != eager"
+    assert torch.equal(out_graph, out_ref), "CUDA graph replay != Sm8xMmFp4Runner"
+
+
+def test_runner_eligibility_and_default_order():
+    a, a_sf = _make_nvfp4(64, 4096, 501)
+    w, b_sf = _make_nvfp4(4096, 4096, 502)
+    b = w.t()
+    alpha = torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    out_bf16 = torch.empty((64, 4096), device="cuda", dtype=torch.bfloat16)
+
+    # Eligible: default runner stays first, dequant+cuBLAS second
+    runners = sm8x_mm_fp4_runners(
+        a, b, a_sf, b_sf, alpha, torch.bfloat16, out_bf16, False, False, True
+    )
+    assert len(runners) == 2
+    assert isinstance(runners[0], Sm8xMmFp4Runner)
+    assert isinstance(runners[1], Sm8xMmFp4DequantCublasRunner)
+
+    # Ineligible: fp16 out
+    out_fp16 = torch.empty((64, 4096), device="cuda", dtype=torch.float16)
+    r_fp16 = sm8x_mm_fp4_runners(
+        a, b, a_sf, b_sf, alpha, torch.float16, out_fp16, False, False, True
+    )
+    assert all(not isinstance(r, Sm8xMmFp4DequantCublasRunner) for r in r_fp16)
+
+    # Ineligible: MXFP4 (use_nvfp4=False)
+    r_mx = sm8x_mm_fp4_runners(
+        a, b, a_sf, b_sf, alpha, torch.bfloat16, out_bf16, False, False, False
+    )
+    assert all(not isinstance(r, Sm8xMmFp4DequantCublasRunner) for r in r_mx)
+
+    # Ineligible: 8x4 sf layout
+    r_8x4 = sm8x_mm_fp4_runners(
+        a, b, a_sf, b_sf, alpha, torch.bfloat16, out_bf16, True, False, True
+    )
+    assert all(not isinstance(r, Sm8xMmFp4DequantCublasRunner) for r in r_8x4)
+
+    # Ineligible: shuffled weight
+    r_shuf = sm8x_mm_fp4_runners(
+        a, b, a_sf, b_sf, alpha, torch.bfloat16, out_bf16, False, True, True
+    )
+    assert all(not isinstance(r, Sm8xMmFp4DequantCublasRunner) for r in r_shuf)
+
+    # Ineligible: per-token alpha
+    alpha_pt = torch.ones((64,), device="cuda", dtype=torch.float32)
+    r_pt = sm8x_mm_fp4_runners(
+        a, b, a_sf, b_sf, alpha_pt, torch.bfloat16, out_bf16, False, False, True
+    )
+    assert all(not isinstance(r, Sm8xMmFp4DequantCublasRunner) for r in r_pt)
+
+    # Ineligible: N % 8 != 0
+    w_odd, bsf_odd = _make_nvfp4(1004, 4096, 503)
+    out_odd = torch.empty((64, 1004), device="cuda", dtype=torch.bfloat16)
+    r_odd = sm8x_mm_fp4_runners(
+        a, w_odd.t(), a_sf, bsf_odd, alpha, torch.bfloat16, out_odd, False, False, True
+    )
+    assert all(not isinstance(r, Sm8xMmFp4DequantCublasRunner) for r in r_odd)
+
+
+def test_autotuner_selection_and_kernel_launch(tmp_path):
+    cache_file = str(tmp_path / "autotune_cache.json")
+    AutoTuner.get().clear_cache()
+
+    k, n = 6656, 39936
+    w_fp4, b_sf = _make_nvfp4(n, k, 601)
+    b_fp4 = w_fp4.t()
+    alpha = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+    w_sf_2d = b_sf.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
+
+    # Large M should select Sm8xMmFp4DequantCublasRunner and launch dequant kernel
+    a_lg, asf_lg = _make_nvfp4(4096, k, 602)
+    asf_lg_2d = asf_lg.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
+    with flashinfer.autotune(True, cache=cache_file):
+        out_lg = flashinfer.mm_fp4(
+            a_lg, b_fp4, asf_lg_2d, w_sf_2d, alpha, torch.bfloat16, backend="cute-dsl"
+        )
+    torch.cuda.synchronize()
+    assert out_lg.shape == (4096, n)
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        flashinfer.mm_fp4(
+            a_lg, b_fp4, asf_lg_2d, w_sf_2d, alpha, torch.bfloat16, backend="cute-dsl"
+        )
+        torch.cuda.synchronize()
+    names_lg = [e.key for e in prof.key_averages()]
+    assert any("dequant_nvfp4_128x4_bf16_kernel" in name for name in names_lg), (
+        f"Expected dequant kernel at M=4096, got {names_lg[:10]}"
+    )
+
+    # Small M should keep Sm8xMmFp4Runner (no dequant_nvfp4_128x4_bf16_kernel)
+    a_sm, asf_sm = _make_nvfp4(16, k, 603)
+    asf_sm_2d = asf_sm.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
+    with flashinfer.autotune(True, cache=cache_file):
+        out_sm = flashinfer.mm_fp4(
+            a_sm, b_fp4, asf_sm_2d, w_sf_2d, alpha, torch.bfloat16, backend="cute-dsl"
+        )
+    torch.cuda.synchronize()
+    assert out_sm.shape == (16, n)
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof_sm:
+        flashinfer.mm_fp4(
+            a_sm, b_fp4, asf_sm_2d, w_sf_2d, alpha, torch.bfloat16, backend="cute-dsl"
+        )
+        torch.cuda.synchronize()
+    names_sm = [e.key for e in prof_sm.key_averages()]
+    assert not any("dequant_nvfp4_128x4_bf16_kernel" in name for name in names_sm), (
+        f"Expected Sm8xMmFp4Runner at M=16, got {names_sm[:10]}"
+    )
+
+
+def test_chunk_tactics_helper():
+    assert _dequant_chunk_tactics(6656, 39936) == [9984]
+    assert _dequant_chunk_tactics(19968, 6656) == [3328]
+    assert _dequant_chunk_tactics(4096, 4096) == [4096]
+    # Module builds and loads cleanly
+    mod = _dequant_cublas_module()
+    assert hasattr(mod, "mm_fp4_dequant_cublas_sm8x")
+
+
+def test_aot_registers_dequant_cublas_sm8x():
+    from flashinfer import aot
+
+    specs = aot.gen_all_modules(
+        f16_dtype_=[],
+        f8_dtype_=[],
+        fa2_head_dim_=[],
+        fa3_head_dim_=[],
+        use_sliding_window_=[],
+        use_logits_soft_cap_=[],
+        sm_capabilities={"sm80": True},
+        add_comm=False,
+        add_gemma=False,
+        add_oai_oss=False,
+        add_moe=True,
+        add_act=False,
+        add_misc=False,
+        add_xqa=False,
+    )
+    names = {s.name for s in specs}
+    assert "mm_fp4_dequant_cublas_sm8x" in names
+
+
+def test_disable_jit_cached_replay(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    from flashinfer.jit.fused_moe import gen_w4a16_moe_sm80_module
+    from flashinfer.jit.gemm import gen_mm_fp4_dequant_cublas_sm8x_module
+
+    # Ensure both modules are built and place them in a temporary AOT dir
+    # to verify FLASHINFER_DISABLE_JIT=1 loads the packaged artifacts without JIT.
+    _dequant_cublas_module()
+    _runner(False, False, False)
+    _zeros(torch.device("cuda"))
+
+    aot_dir = tmp_path / "aot"
+    for spec in (gen_mm_fp4_dequant_cublas_sm8x_module(), gen_w4a16_moe_sm80_module()):
+        src_so = spec.get_library_path()
+        assert src_so.exists(), f"Missing built library: {src_so}"
+        dst_dir = aot_dir / spec.name
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        (dst_dir / src_so.name).symlink_to(src_so)
+
+    cache_file = str(tmp_path / "autotune_cache.json")
+    k, n, m = 4096, 4096, 4096
+    w_fp4, b_sf = _make_nvfp4(n, k, 801)
+    a_fp4, a_sf = _make_nvfp4(m, k, 802)
+    alpha = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+    w_sf_2d = b_sf.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
+    a_sf_2d = a_sf.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
+    AutoTuner.get().clear_cache()
+    with flashinfer.autotune(True, cache=cache_file):
+        ref_out = flashinfer.mm_fp4(
+            a_fp4,
+            w_fp4.t(),
+            a_sf_2d,
+            w_sf_2d,
+            alpha,
+            torch.bfloat16,
+            backend="cute-dsl",
+        )
+    torch.cuda.synchronize()
+    assert ref_out.shape == (m, n)
+
+    import json
+
+    with open(cache_file) as f:
+        cache_data = json.load(f)
+    configs = cache_data.get("configs", cache_data)
+    assert any(
+        isinstance(v, list) and v and v[0] == "Sm8xMmFp4DequantCublasRunner"
+        for v in configs.values()
+    ), f"Expected parent autotune winner Sm8xMmFp4DequantCublasRunner, got {configs}"
+
+    inputs_pt = str(tmp_path / "inputs.pt")
+    torch.save(
+        {
+            "a_fp4": a_fp4.cpu(),
+            "a_sf": a_sf.cpu(),
+            "a_sf_2d": a_sf_2d.cpu(),
+            "w_fp4": w_fp4.cpu(),
+            "b_sf": b_sf.cpu(),
+            "w_sf_2d": w_sf_2d.cpu(),
+            "alpha": alpha.cpu(),
+        },
+        inputs_pt,
+    )
+
+    script = f"""
+import io
+import logging
+import os
+from pathlib import Path
+import torch
+import flashinfer
+import flashinfer.jit.env as jit_env
+from flashinfer.gemm.fp4_dense_sm8x import _runner
+
+assert os.environ.get("FLASHINFER_DISABLE_JIT") == "1"
+aot_dir = Path({str(aot_dir)!r})
+orig_get_aot = jit_env.get_aot_artifacts
+def _test_get_aot(name):
+    cand = aot_dir / name / f"{{name}}.so"
+    if cand.exists():
+        return (jit_env.AOTArtifact(provider_id="test", path=cand, cuda_architectures=None),)
+    return orig_get_aot(name)
+jit_env.get_aot_artifacts = _test_get_aot
+
+log_buf = io.StringIO()
+handler = logging.StreamHandler(log_buf)
+fi_logger = logging.getLogger("flashinfer")
+fi_logger.addHandler(handler)
+prev_level = fi_logger.level
+fi_logger.setLevel(logging.INFO)
+
+d = torch.load({inputs_pt!r}, weights_only=True)
+a_fp4 = d["a_fp4"].cuda()
+a_sf = d["a_sf"].cuda()
+a_sf_2d = d["a_sf_2d"].cuda()
+w_fp4 = d["w_fp4"].cuda()
+b_sf = d["b_sf"].cuda()
+w_sf_2d = d["w_sf_2d"].cuda()
+alpha = d["alpha"].cuda()
+tuner = flashinfer.autotuner.AutoTuner.get()
+tuner.load_configs({cache_file!r})
+with torch.profiler.profile(
+    activities=[torch.profiler.ProfilerActivity.CUDA]
+) as prof:
+    out_cand = flashinfer.mm_fp4(
+        a_fp4, w_fp4.t(), a_sf_2d, w_sf_2d, alpha, torch.bfloat16, backend="cute-dsl"
+    )
+    torch.cuda.synchronize()
+fi_logger.removeHandler(handler)
+fi_logger.setLevel(prev_level)
+log_text = log_buf.getvalue()
+assert ("fp4_gemm", "Sm8xMmFp4DequantCublasRunner") in tuner._logged_file_hits, (
+    f"Expected config file hit for Sm8xMmFp4DequantCublasRunner, "
+    f"hits={{tuner._logged_file_hits}}, log={{log_text}}"
+)
+if log_text:
+    assert "source=config file" in log_text and "Sm8xMmFp4DequantCublasRunner" in log_text, (
+        f"Unexpected autotuner log: {{log_text}}"
+    )
+kern_names = [e.key for e in prof.key_averages()]
+assert any("dequant_nvfp4_128x4_bf16_kernel" in name for name in kern_names), (
+    f"Expected dequant_nvfp4_128x4_bf16_kernel during DISABLE_JIT replay, got {{kern_names[:10]}}"
+)
+out_ref = torch.empty(({m}, {n}), device="cuda", dtype=torch.bfloat16)
+_runner(False, False, False)(
+    inputs=[a_fp4, w_fp4.t(), a_sf, b_sf, alpha, torch.bfloat16, out_ref, 16, True, None],
+    tactic=64,
+)
+torch.cuda.synchronize()
+assert torch.equal(out_cand, out_ref), "FLASHINFER_DISABLE_JIT replay mismatch"
+print("DISABLE_JIT_REPLAY_OK")
+"""
+    env = os.environ.copy()
+    env["FLASHINFER_DISABLE_JIT"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"FLASHINFER_DISABLE_JIT=1 child failed rc={proc.returncode}\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert "DISABLE_JIT_REPLAY_OK" in proc.stdout
+
+
+@pytest.mark.parametrize("init_ptr_mode", [0, 1])  # 0=HOST, 1=DEVICE
+def test_cublas_handle_guards_restore_nondefault_state(init_ptr_mode):
+    import ctypes
+
+    lib = None
+    for name in ("libcublas.so.13", "libcublas.so.12", "libcublas.so"):
+        try:
+            cand = ctypes.CDLL(name)
+            if hasattr(cand, "cublasGetStream_v2"):
+                lib = cand
+                break
+        except OSError:
+            continue
+    assert lib is not None, "Could not load libcublas"
+
+    lib.cublasGetStream_v2.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.cublasSetStream_v2.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.cublasGetPointerMode_v2.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.cublasSetPointerMode_v2.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.cublasGetMathMode.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    lib.cublasSetMathMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+
+    # Non-default stream, pointer mode, and math mode (CUBLAS_TF32_TENSOR_OP_MATH = 3,
+    # with CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION bit cleared).
+    other_stream = torch.cuda.Stream()
+    m, k, n = 137, 4096, 1000
+    a_fp4, a_sf = _make_nvfp4(m, k, 901)
+    w_fp4, b_sf = _make_nvfp4(n, k, 902)
+    alpha = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+    out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    _zeros(a_fp4.device)
+
+    handle = ctypes.c_void_p(torch.cuda.current_blas_handle())
+    orig_stream = ctypes.c_void_p()
+    orig_pm = ctypes.c_int()
+    orig_mm = ctypes.c_int()
+    assert lib.cublasGetStream_v2(handle, ctypes.byref(orig_stream)) == 0
+    assert lib.cublasGetPointerMode_v2(handle, ctypes.byref(orig_pm)) == 0
+    assert lib.cublasGetMathMode(handle, ctypes.byref(orig_mm)) == 0
+
+    # Call the C++ entry directly with a non-default stream, pointer mode, and
+    # math mode on the handle (since torch.cuda.current_blas_handle() itself resets
+    # the handle's stream to PyTorch's current stream before returning it).
+    mod = _dequant_cublas_module()
+    beta_zero = _zeros(a_fp4.device)
+    nondefault_mm = 3  # CUBLAS_TF32_TENSOR_OP_MATH
+    try:
+        assert (
+            lib.cublasSetStream_v2(handle, ctypes.c_void_p(other_stream.cuda_stream))
+            == 0
+        )
+        assert lib.cublasSetPointerMode_v2(handle, ctypes.c_int(init_ptr_mode)) == 0
+        assert lib.cublasSetMathMode(handle, ctypes.c_int(nondefault_mm)) == 0
+
+        ok = mod.mm_fp4_dequant_cublas_sm8x(
+            a_fp4,
+            w_fp4.t(),
+            a_sf,
+            b_sf,
+            alpha,
+            beta_zero,
+            out,
+            int(handle.value),
+            1024,
+            True,
+            None,
+        )
+        assert ok is True
+        torch.cuda.synchronize()
+
+        after_stream = ctypes.c_void_p()
+        after_pm = ctypes.c_int()
+        after_mm = ctypes.c_int()
+        assert lib.cublasGetStream_v2(handle, ctypes.byref(after_stream)) == 0
+        assert lib.cublasGetPointerMode_v2(handle, ctypes.byref(after_pm)) == 0
+        assert lib.cublasGetMathMode(handle, ctypes.byref(after_mm)) == 0
+
+        assert (after_stream.value or 0) == (other_stream.cuda_stream or 0), (
+            f"Stream not restored: expected {other_stream.cuda_stream}, got {after_stream.value}"
+        )
+        assert after_pm.value == init_ptr_mode, (
+            f"PointerMode not restored: expected {init_ptr_mode}, got {after_pm.value}"
+        )
+        assert after_mm.value == nondefault_mm, (
+            f"MathMode not restored: expected {nondefault_mm}, got {after_mm.value}"
+        )
+    finally:
+        lib.cublasSetStream_v2(handle, orig_stream)
+        lib.cublasSetPointerMode_v2(handle, orig_pm)
+        lib.cublasSetMathMode(handle, orig_mm)
+
+
+@pytest.mark.parametrize(
+    "m,k,n,chunk_rows",
+    [
+        (4096, 6656, 39936, 9984),
+        (4096, 19968, 6656, 3328),
+    ],
+)
+def test_large_mlp_shapes_bit_exact(m, k, n, chunk_rows):
+    ref, out = _run_pair(m, k, n, 0.037125, chunk_rows, seed=700 + n)
+    assert torch.equal(ref, out)
+
+
+def test_sm80_tactics_occupancy_pruning():
+    from flashinfer.gemm.fp4_dense_sm8x import _tactics
+
+    dev = torch.device("cuda")
+    # Default _tactics keeps all row tiles unchanged for shared / non-eligible paths
+    t_default = _tactics(dev, 1024, 4096, 28672, True)
+    for r in (8, 16, 32, 64):
+        assert r in t_default
+
+    # Opt-in pruning at high occupancy (>= 2 resident R=64 waves) prunes (8, 16, 32)
+    t_hi = _tactics(dev, 1024, 4096, 28672, True, prune_high_occ_small_r=True)
+    assert 64 in t_hi
+    for r in (8, 16, 32):
+        assert r not in t_hi
+        assert all(not (isinstance(t, tuple) and t[0] == r) for t in t_hi)
+
+    # Low/moderate occupancy retains all row tiles even with opt-in enabled
+    for m, n in ((16, 4096), (64, 4096)):
+        t_lo = _tactics(dev, m, 4096, n, True, prune_high_occ_small_r=True)
+        for r in (8, 16, 32, 64):
+            assert r in t_lo
+
+    # Runner list enables pruning ONLY on eligible SM80 BF16 unshuffled 128x4 NVFP4 calls
+    k, n = 4096, 4096
+    a, a_sf = _make_nvfp4(16, k, 951)
+    w, b_sf = _make_nvfp4(n, k, 952)
+    alpha = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+    out = torch.empty((16, n), device="cuda", dtype=torch.bfloat16)
+
+    r_elig = sm8x_mm_fp4_runners(
+        a, w.t(), a_sf, b_sf, alpha, torch.bfloat16, out, False, False, True
+    )
+    assert len(r_elig) == 2 and r_elig[0].prune_high_occ_small_r is True
+
+    for kwargs in (
+        dict(use_8x4_sf_layout=True, use_shuffled_weight=False, use_nvfp4=True),
+        dict(use_8x4_sf_layout=False, use_shuffled_weight=True, use_nvfp4=True),
+        dict(use_8x4_sf_layout=False, use_shuffled_weight=False, use_nvfp4=False),
+    ):
+        r_non = sm8x_mm_fp4_runners(
+            a, w.t(), a_sf, b_sf, alpha, torch.bfloat16, out, **kwargs
+        )
+        assert len(r_non) == 1 and r_non[0].prune_high_occ_small_r is False
+
+    w_odd, bsf_odd = _make_nvfp4(4092, k, 953)
+    out_odd = torch.empty((16, 4092), device="cuda", dtype=torch.bfloat16)
+    r_odd = sm8x_mm_fp4_runners(
+        a, w_odd.t(), a_sf, bsf_odd, alpha, torch.bfloat16, out_odd, False, False, True
+    )
+    assert len(r_odd) == 1 and r_odd[0].prune_high_occ_small_r is False
+
+
+def test_unwarmed_zeros_capture_keeps_baseline_and_rejects_deq(tmp_path):
+    from flashinfer.gemm.fp4_dense_sm8x import _zeros_cache
+
+    m, k, n = 64, 4096, 4096
+    a_fp4, a_sf = _make_nvfp4(m, k, 961)
+    w_fp4, b_sf = _make_nvfp4(n, k, 962)
+    alpha = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+    a_sf_2d = a_sf.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
+    w_sf_2d = b_sf.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
+
+    # Warm baseline runner and capture untuned/cache-miss explicit-alpha mm_fp4
+    # with _zeros_cache cleared: must keep baseline and NOT fail before AutoTuner.
+    ref_out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    _runner(False, False, False)(
+        inputs=[
+            a_fp4,
+            w_fp4.t(),
+            a_sf,
+            b_sf,
+            alpha,
+            torch.bfloat16,
+            ref_out,
+            16,
+            True,
+            None,
+        ],
+        tactic=64,
+    )
+    torch.cuda.synchronize()
+    saved_zeros = dict(_zeros_cache)
+    try:
+        _zeros_cache.clear()
+        AutoTuner.get().clear_cache()
+        cap_out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+        g = torch.cuda.CUDAGraph()
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s), torch.cuda.graph(g):
+            flashinfer.mm_fp4(
+                a_fp4,
+                w_fp4.t(),
+                a_sf_2d,
+                w_sf_2d,
+                alpha,
+                torch.bfloat16,
+                out=cap_out,
+                backend="cute-dsl",
+            )
+        torch.cuda.current_stream().wait_stream(s)
+        g.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(cap_out, ref_out)
+
+        # If a tuned cache selects Sm8xMmFp4DequantCublasRunner while _zeros is uninitialized,
+        # capture must raise RuntimeError explicitly (no silent omission/fallback).
+        cache_file = str(tmp_path / "deq_capture_cache.json")
+        m_lg = 4096
+        a_lg, asf_lg = _make_nvfp4(m_lg, k, 963)
+        asf_lg_2d = asf_lg.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
+        AutoTuner.get().clear_cache()
+        with flashinfer.autotune(True, cache=cache_file, tuning_buckets=(m_lg,)):
+            flashinfer.mm_fp4(
+                a_lg,
+                w_fp4.t(),
+                asf_lg_2d,
+                w_sf_2d,
+                alpha,
+                torch.bfloat16,
+                backend="cute-dsl",
+            )
+        torch.cuda.synchronize()
+        _zeros_cache.clear()
+        cap_lg = torch.empty((m_lg, n), device="cuda", dtype=torch.bfloat16)
+        g2 = torch.cuda.CUDAGraph()
+        with pytest.raises(RuntimeError, match="zero constant"):
+            s2 = torch.cuda.Stream()
+            s2.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s2), torch.cuda.graph(g2):
+                flashinfer.mm_fp4(
+                    a_lg,
+                    w_fp4.t(),
+                    asf_lg_2d,
+                    w_sf_2d,
+                    alpha,
+                    torch.bfloat16,
+                    out=cap_lg,
+                    backend="cute-dsl",
+                )
+    finally:
+        _zeros_cache.clear()
+        _zeros_cache.update(saved_zeros)

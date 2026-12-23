@@ -42,6 +42,7 @@ from ..fused_moe.prepare import (
     _w4a16_sm80_geometry,
 )
 from ..jit.fused_moe import gen_w4a16_moe_sm80_module
+from ..jit.gemm import gen_mm_fp4_dequant_cublas_sm8x_module
 from ..quantization.nvfp4_quantization_utils import (
     _UNSET,
     NVFP44Over6Config,
@@ -58,6 +59,7 @@ _DEFAULT_TACTIC = (64, 0)
 _F16_ACC_CCS = ((8, 6), (8, 9))
 
 _ones_cache: dict = {}
+_zeros_cache: dict = {}
 
 
 def _ones(device: torch.device) -> torch.Tensor:
@@ -75,6 +77,23 @@ def _ones(device: torch.device) -> torch.Tensor:
             # published only once written, so another stream can read it without waiting
             torch.cuda.current_stream().synchronize()
         _ones_cache[key] = value
+    return value
+
+
+def _zeros(device: torch.device) -> torch.Tensor:
+    """The fp32 scalar 0 for cuBLAS beta (a constant, initialized outside graph capture)."""
+    key = (device.type, device.index)
+    value = _zeros_cache.get(key)
+    if value is None:
+        with torch.cuda.device(device):
+            if _is_current_stream_capturing():
+                raise RuntimeError(
+                    "SM8x dense FP4 dequant+cuBLAS needs a zero constant on the device; "
+                    "run one call before capturing it in a CUDA graph."
+                )
+            value = torch.zeros(1, dtype=torch.float32, device=device)
+            torch.cuda.current_stream().synchronize()
+        _zeros_cache[key] = value
     return value
 
 
@@ -608,22 +627,39 @@ def _grouped_split(device: torch.device, m: int, n: int, k: int, split: int) -> 
     return 2 if tiles <= resident // 2 else 1
 
 
-def _tactics(device: torch.device, m: int, k: int, n: int, splittable) -> List:
+def _tactics(
+    device: torch.device,
+    m: int,
+    k: int,
+    n: int,
+    splittable,
+    prune_high_occ_small_r: bool = False,
+) -> List:
     """The row tiles, then with ``splittable`` and K % 128 == 0 the (row tile, split) pairs
-    whose CTAs fit 8 per SM."""
-    tactics: List = [8, 16, 32, 64]
+    whose CTAs fit 8 per SM.
+
+    When ``prune_high_occ_small_r`` is enabled (opt-in for the SM80 BF16 unshuffled 128x4
+    NVFP4 dequant-eligible path), ``m >= 64`` with at least two full resident ``R=64``
+    waves prunes smaller row tiles (8, 16, 32), which lost 19/19 paired cold-L2 comparisons
+    against ``R=64`` (1.07x-1.82x slower). All other paths keep ``(8, 16, 32, 64)`` unchanged."""
+    resident = _r64_resident(device)
+    tiles = -(-m // 64) * -(-n // 128)
+    row_tiles = (
+        (64,)
+        if (prune_high_occ_small_r and m >= 64 and tiles >= 2 * resident)
+        else (8, 16, 32, 64)
+    )
+    tactics: List = list(row_tiles)
     if splittable and k % 128 == 0 and m != 0:
         sms = get_device_sm_count(device)
-        for r in (8, 16, 32, 64):
-            tiles = -(-m // r) * -(-n // 128)
+        for r in row_tiles:
+            r_tiles = -(-m // r) * -(-n // 128)
             tactics += [
-                (r, s) for s in _FP4_SPLITS if s <= k // 128 and tiles * s <= 8 * sms
+                (r, s) for s in _FP4_SPLITS if s <= k // 128 and r_tiles * s <= 8 * sms
             ]
         # the grouped splits of R 64 (split -2: groups of tiles of the last wave of all resident CTAs,
         # the whole waves before it a tile a CTA; -3: all tiles one group, up to twice all, a tile on
         # at most 2 CTAs): the (last wave's) tiles over half the resident CTAs
-        resident = _r64_resident(device)
-        tiles = -(-m // 64) * -(-n // 128)
         if k >= 256 and resident * tiles * (k // 128) + resident <= 2**31 - 1:
             last = _last_wave(tiles, resident)
             # -2 on 2 CTAs an SM (an A100) at K 5120, the one K measured: the last wave's idle
@@ -656,15 +692,25 @@ class Sm8xMmFp4Runner(TunableRunner):
         sf_8x4: bool,
         f16_acc: bool = False,
         f32_acc_rival: bool = False,
+        prune_high_occ_small_r: bool = False,
     ):
         self.shuffled = shuffled
         self.sf_8x4 = sf_8x4
         self.f16_acc = f16_acc
         self.f32_acc_rival = f32_acc_rival
+        self.prune_high_occ_small_r = prune_high_occ_small_r
 
     def __hash__(self) -> int:
         # the value ``TunableRunner.__hash__`` computes over ``__dict__``, without the walk
-        return hash((self.shuffled, self.sf_8x4, self.f16_acc, self.f32_acc_rival))
+        return hash(
+            (
+                self.shuffled,
+                self.sf_8x4,
+                self.f16_acc,
+                self.f32_acc_rival,
+                self.prune_high_occ_small_r,
+            )
+        )
 
     def _acc_tag(self) -> tuple:
         return ("f32_acc",) if self.f32_acc_rival else ()
@@ -683,6 +729,7 @@ class Sm8xMmFp4Runner(TunableRunner):
             2 * int(a.shape[1]),
             int(b.shape[1]),
             inputs[8] and not self.shuffled,
+            prune_high_occ_small_r=self.prune_high_occ_small_r,
         )
 
     def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
@@ -720,10 +767,129 @@ class Sm8xMmFp4Runner(TunableRunner):
 
 @functools.cache
 def _runner(
-    shuffled: bool, sf_8x4: bool, f16_acc: bool, f32_acc_rival: bool = False
+    shuffled: bool,
+    sf_8x4: bool,
+    f16_acc: bool,
+    f32_acc_rival: bool = False,
+    prune_high_occ_small_r: bool = False,
 ) -> Sm8xMmFp4Runner:
     """One runner per layout and accumulator: its attributes are read-only, so calls share it."""
-    return Sm8xMmFp4Runner(shuffled, sf_8x4, f16_acc, f32_acc_rival)
+    return Sm8xMmFp4Runner(
+        shuffled, sf_8x4, f16_acc, f32_acc_rival, prune_high_occ_small_r
+    )
+
+
+_DEQUANT_W_BUDGET_BYTES = 128 << 20
+
+
+@functools.cache
+def _dequant_cublas_module():
+    return gen_mm_fp4_dequant_cublas_sm8x_module().build_and_load()
+
+
+def _dequant_chunk_tactics(k: int, n: int) -> List[int]:
+    """Single N-chunk row count (multiple of 128) bounding the BF16 weight workspace.
+
+    A fixed 128 MiB budget bounds transient weight scratch above L2 while keeping large
+    cuBLAS N-tiles, avoiding sub-chunk heuristic non-monotonicity and extra tuning cost."""
+    n_aligned = round_up(n, 128)
+    rows = max(128, (_DEQUANT_W_BUDGET_BYTES // (2 * k)) // 128 * 128)
+    return [min(rows, n_aligned)]
+
+
+class Sm8xMmFp4DequantCublasRunner(TunableRunner):
+    """SM80 NVFP4 BF16 ``mm_fp4`` candidate: linear BF16 dequantization + cuBLAS BF16 GEMM
+    (FP32 compute, ``CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION``; matches
+    ``Sm8xMmFp4Runner`` within 1 BF16 ULP, and bit-exact on standard synthetic inputs).
+    Tactic: N-chunk row count (multiple of 128)."""
+
+    def __init__(self, disallow_rpr: bool = True):
+        self.disallow_rpr = disallow_rpr
+
+    def __hash__(self) -> int:
+        return hash((type(self).__name__, self.disallow_rpr))
+
+    def get_cache_key_extras(self, inputs) -> tuple:
+        return ("dequant_cublas", inputs[5], inputs[8], self.disallow_rpr)
+
+    def get_valid_tactics(self, inputs, profile: OptimizationProfile) -> List:
+        a, b = inputs[0], inputs[1]
+        return _dequant_chunk_tactics(2 * int(a.shape[1]), int(b.shape[1]))
+
+    def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+        a, b, a_descale, b_descale, alpha, _, out = inputs[:7]
+        m = int(a.shape[0])
+        if m == 0:
+            return out
+        k = 2 * int(a.shape[1])
+        n = int(b.shape[1])
+        if tactic is None or tactic == -1:
+            n_chunk_rows = _dequant_chunk_tactics(k, n)[0]
+        else:
+            n_chunk_rows = int(tactic)
+        if alpha is None:
+            alpha = _ones(a.device)
+        elif not alpha.is_contiguous():
+            alpha = alpha.contiguous()
+        beta_zero = _zeros(a.device)
+        workspace = inputs[9] if len(inputs) > 9 else None
+        module = _dequant_cublas_module()
+        with torch.cuda.device(a.device):
+            cublas_handle = torch.cuda.current_blas_handle()
+        if module.mm_fp4_dequant_cublas_sm8x(
+            a,
+            b,
+            a_descale,
+            b_descale,
+            alpha,
+            beta_zero,
+            out,
+            cublas_handle,
+            n_chunk_rows,
+            self.disallow_rpr,
+            workspace,
+        ):
+            return out
+        # Normalize unaligned / non-contiguous layout before launching.
+        a = _bytes(a)
+        if not a.is_contiguous() or a.data_ptr() % 16:
+            a = a.clone(memory_format=torch.contiguous_format)
+        w = _bytes(b).t()
+        if not w.is_contiguous() or w.data_ptr() % 16:
+            w = w.clone(memory_format=torch.contiguous_format)
+        asf = _flat_bytes(a_descale)
+        if asf.data_ptr() % 4:
+            asf = asf.clone()
+        sf = _flat_bytes(b_descale)
+        if sf.data_ptr() % 16:
+            sf = sf.clone()
+        target = _gemm_target(out, m, n)
+        if not module.mm_fp4_dequant_cublas_sm8x(
+            a,
+            w.t(),
+            asf,
+            sf,
+            alpha,
+            beta_zero,
+            target,
+            cublas_handle,
+            n_chunk_rows,
+            self.disallow_rpr,
+            workspace,
+        ):
+            raise RuntimeError(
+                "mm_fp4_dequant_cublas_sm8x: normalized operands were not taken"
+            )
+        if target is not out:
+            out.copy_(target[:, :n])
+        return out
+
+    __call__ = forward
+
+
+@functools.cache
+def _dequant_cublas_runner(disallow_rpr: bool = True) -> Sm8xMmFp4DequantCublasRunner:
+    return Sm8xMmFp4DequantCublasRunner(disallow_rpr)
 
 
 def sm8x_mm_fp4_runners(
@@ -737,11 +903,14 @@ def sm8x_mm_fp4_runners(
     use_8x4_sf_layout: bool,
     use_shuffled_weight: bool = False,
     use_nvfp4: bool = True,
-) -> List[Sm8xMmFp4Runner]:
+) -> List[TunableRunner]:
     """The ``mm_fp4`` runners of every backend on SM8x (after the backend's requirement
     check); ``use_shuffled_weight``: ``b`` and its scales in the trtllm backend's row shuffle.
     On SM86 and SM89 an FP16 output of NVFP4 operands with 128x4 scales, unshuffled, has the
-    FP32-accumulate runner first (the untuned default) and the FP16-accumulate one after it."""
+    FP32-accumulate runner first (the untuned default) and the FP16-accumulate one after it.
+    On SM80 a BF16 output of unshuffled NVFP4 operands with 128x4 scales, scalar alpha, and
+    N % 8 == 0 also offers ``Sm8xMmFp4DequantCublasRunner`` as an autotuner candidate after
+    the default ``Sm8xMmFp4Runner``."""
     m, k, n = int(a.shape[0]), 2 * int(a.shape[1]), int(b.shape[1])
     if k % 32:
         raise ValueError(f"mm_fp4 on SM8x requires K % 32 == 0, got K={k}")
@@ -757,14 +926,37 @@ def sm8x_mm_fp4_runners(
             )
     if alpha is None:
         _ones(device)  # outside a tuner's graph capture
+    cc = get_compute_capability(device)
     if (
         out_dtype == torch.float16
         and use_nvfp4
         and not (use_shuffled_weight or use_8x4_sf_layout)
-        and get_compute_capability(device) in _F16_ACC_CCS
+        and cc in _F16_ACC_CCS
     ):
         return [_runner(False, False, False, True), _runner(False, False, True)]
-    return [_runner(use_shuffled_weight, use_8x4_sf_layout, False)]
+    runners: List[TunableRunner] = [
+        _runner(use_shuffled_weight, use_8x4_sf_layout, False)
+    ]
+    if (
+        out_dtype == torch.bfloat16
+        and use_nvfp4
+        and not (use_shuffled_weight or use_8x4_sf_layout)
+        and (alpha is None or alpha.numel() == 1)
+        and n % 8 == 0
+        and cc == (8, 0)
+    ):
+        # Prepare beta=0 eagerly when outside graph capture so the runner list stays
+        # deterministic without failing untuned/cache-miss captures that select
+        # Sm8xMmFp4Runner. If Sm8xMmFp4DequantCublasRunner is actually invoked under
+        # capture before _zeros is prepared, its forward() raises explicitly via _zeros().
+        dev_key = (device.type, device.index)
+        if dev_key not in _zeros_cache and not _is_current_stream_capturing():
+            _zeros(device)
+        return [
+            _runner(False, False, False, False, True),
+            _dequant_cublas_runner(True),
+        ]
+    return runners
 
 
 def _row_tuning(*constraints: ConstraintSpec) -> TuningConfig:
