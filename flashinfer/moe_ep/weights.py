@@ -27,9 +27,30 @@ import torch
 
 
 class MoEWeightPack:
-    """Per-rank expert weights in canonical logical layout (factory base).
+    """Pack the local experts' weights for :func:`MoEEpLayer`.
 
-    Instantiating this class returns the matching variant:
+    For SwiGLU, concatenate the up and gate projections along dimension 1
+    of ``w13``. The order depends on the layer configuration. Swapping the
+    halves leaves the shape unchanged, so FlashInfer cannot detect the
+    mistake at runtime and may return incorrect results.
+
+    .. list-table::
+       :header-rows: 1
+       :widths: 70 30
+
+       * - Layer configuration
+         - ``w13`` order
+       * - :class:`SplitConfig` with the TensorRT-LLM BF16 kernel
+         - ``[up, gate]``
+       * - :class:`MegaConfig` with the SM100 BF16 CuTe DSL kernel
+         - ``[gate, up]``
+       * - :class:`AutoConfig`, including Mega candidates
+         - ``[up, gate]``
+
+    :class:`MoEEpAutoLayer` converts the weights for each candidate.
+    For other kernels selected directly, check the kernel's weight layout.
+
+    The two scale arguments determine the type of pack returned.
 
     * ``MoEWeightPack(w13, w2)`` -> :class:`UnquantizedMoEWeights` —
       ``w13`` ``[local_experts, 2*intermediate, hidden]`` and ``w2``
@@ -49,9 +70,7 @@ class MoEWeightPack:
     with a leading expert dimension of one. The SM100 and SM107 shared fusion
     backends prepare this pack separately.
 
-    Supplying exactly one scale raises: that state used to silently select
-    the re-quantize-from-bf16 path in every backend, ignoring the provided
-    scale.
+    Supplying only one of ``w13_scale`` and ``w2_scale`` raises ``ValueError``.
     """
 
     # Annotations only — NO class-level defaults here: a plain ``= None`` on

@@ -386,7 +386,7 @@ def _pair(
     fence = _instance(
         fmt, top_k, num_experts, hidden, max_tokens, sync_protocol="fence", **config
     )
-    assert sentinel.sentinel_enabled and not fence.sentinel_enabled
+    assert sentinel._sentinel_enabled and not fence._sentinel_enabled
     return sentinel, fence
 
 
@@ -919,7 +919,7 @@ def test_protocol_switching(group):
             sync_protocol="auto",
             auto_protocol_token_threshold=12,
         )
-        assert sentinel.sentinel_max_tokens == 12
+        assert sentinel._sentinel_max_tokens == 12
         for i, tokens in enumerate((12, 13, 1, 24, 12, 13, 12)):
             failures += _check_round(
                 sentinel,
@@ -943,12 +943,12 @@ def test_protocol_switching(group):
         sync_protocol="auto",
         eplb_stats_num_experts=num_experts,
     )
-    limit = sentinel.sentinel_max_tokens
+    limit = sentinel._sentinel_max_tokens
     if limit != 256:
         failures.append(f"default limit {limit} != 256")
     small = _instance("bf16", 8, num_experts, 2048, 24, sync_protocol="auto")
-    if small.sentinel_max_tokens != 24:
-        failures.append(f"default limit {small.sentinel_max_tokens} != capacity 24")
+    if small._sentinel_max_tokens != 24:
+        failures.append(f"default limit {small._sentinel_max_tokens} != capacity 24")
     failures += _check_round(sentinel, fence, "bf16", 500, limit, label=f"T{limit}")
     failures += _check_round(
         sentinel,
@@ -1486,7 +1486,7 @@ def test_mixed_configs(group, monkeypatch):
             for protocol in ("auto", "sentinel")
         }
     for protocol, comm in no_sentinel.items():
-        if comm.sentinel_enabled:
+        if comm._sentinel_enabled:
             failures.append(f"{protocol}: the instance did not take rank 0's vote")
         failures += _check_round(
             comm,

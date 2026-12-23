@@ -111,12 +111,12 @@ def prepare(
 
     Returns ``(recv_expert_ids, recv_scales, send_rank_cum_sum, send_indices,
     recv_rank_cum_sum, recv_indices, backward_recv_indices,
-    gathered_statistics)``. The received routing has ``ep_size *
-    max_token_count_per_rank`` rank-major rows; rows past a source rank's
-    token count carry ``slot_count`` as their expert id. The index tensors
-    drive :func:`alltoallv` forward (send / recv) and back (recv /
-    backward recv), and ``gathered_statistics`` is ``[ep_size,
-    expert_count]``.
+    gathered_statistics)``. The receive buffer holds up to
+    ``ep_size * max_token_count_per_rank`` tokens packed by source rank.
+    Slots after the last received token have all expert IDs set to
+    ``slot_count``. The index tensors drive :func:`alltoallv` forward
+    (send / recv) and back (recv / backward recv). The shape of
+    ``gathered_statistics`` is ``[ep_size, expert_count]``.
     """
     attrs = {"dtype": torch.int32, "device": expert_ids.device}
     recv_rows = max_token_count_per_rank * ep_size

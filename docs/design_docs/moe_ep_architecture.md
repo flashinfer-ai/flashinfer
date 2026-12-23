@@ -17,7 +17,7 @@ Expert-Parallel MoE with two execution modes:
 | Mode | Flow | When to use |
 |------|------|-------------|
 | **Split** | dispatch → inner kernel → combine | Pluggable comm + compute; NVLink one-/two-sided, NCCL-EP, NIXL-EP |
-| **Mega** | fused comm + MoE kernel | Single symmetric-memory kernel; no separate Fleet/Handle |
+| **Mega** | One operator handles dispatch, expert computation, and combine | The backend manages communication internally |
 
 Entry point: `MoEEpLayer(bootstrap, fleet_params, weights, fleet_knobs=(), backend=...)` → `MoEEpSplitLayer`, `MoEEpMegaLayer`, or `MoEEpAutoLayer`.
 
@@ -28,11 +28,13 @@ Backends resolve by name from the config object's `kernel_name` /
 `MoEEpCommunication` backends, and Fleet transports; deprecated aliases still
 resolve but warn).
 
-### Mega (fused comm + MoE kernel)
+<a id="mega-fused-comm--moe-kernel"></a>
 
-Selected via `MegaConfig(megakernel=<config>)`. One symmetric-memory kernel
-owns dispatch, expert compute, and combine; output is always BF16
-`[num_tokens, hidden]`.
+### Mega (integrated communication and expert computation)
+
+Use `MegaConfig(megakernel=<config>)` to select a Mega backend. The backend
+can launch one or more GPU kernels to execute the operator. It returns a
+BF16 tensor of shape `[num_tokens, hidden]`.
 
 | Backend | Activation | Weight | Output | Arch | Tuning |
 |---|---|---|---|---|---|
@@ -74,23 +76,25 @@ Inside the split layer each kind runs on its own path (the Fleet/Handle path
 and the MoEEpCommunication path); a backend must be registered as exactly one
 kind, and both paths hand the inner kernel the same `SplitKernelContext`:
 
-- **`MoEEpCommunication`** (`core/comm/communication.py`) is a self-contained
-  dispatch/combine object: long-lived instances of one EP group (e.g. one per
-  MoE layer) share a workspace per layout, and per-step routing state lives in
-  that workspace, so rounds on it must not interleave. The NVLink
-  backends implement it, with the workspace in
-  [symmetric memory](./symmetric_memory.md). `dispatch(hidden_states, topk_ids,
-  topk_weights, ...)` returns `ep_size * tokens_per_rank` receive rows with
-  their GLOBAL top-k routing (rows without a token carry
-  `MoEEpCommParams.invalid_expert_id`); the expert computation weights and
-  reduces over its local experts; `combine` sums each token's per-rank results
-  on its source rank. Create one with `create_communication(bootstrap,
-  MoEEpCommParams(...), backend=<config>)`, or let `MoEEpSplitLayer` create it
-  (requires `FleetParams(algorithm=LOW_LATENCY, layout=RANK_MAJOR)`).
-  `MoEEpCommParams.dispatch_format` names the `QuantFormat` the activations
-  are dispatched in (unquantized `dtype` rows when unset); backends that
-  reserve buffers per dispatched byte, such as `nvlink_one_sided`, size them
-  from it.
+- **`MoEEpCommunication`** provides `dispatch` and `combine` for the NVLink
+  backends. Call `create_communication(bootstrap, params, backend)` directly
+  to run your own expert kernel, or let `MoEEpSplitLayer` create the backend
+  with `FleetParams(algorithm=EpAlgorithm.LOW_LATENCY, layout=EpLayout.RANK_MAJOR, ...)`.
+
+  For `recv = comm.dispatch(...)`, `recv.tokens_per_rank` is the per-rank
+  input limit for this step. Dispatch reserves `ep_size * recv.tokens_per_rank`
+  slots in total. One-sided and Cake use a fixed block per source rank.
+  Two-sided packs tokens by source rank, with all unused slots at the end.
+  For each valid slot, the expert kernel writes the weighted sum of local
+  expert outputs to the same slot. Combine adds the partial sums on the
+  token's source rank.
+
+  Instances with the same layout in one EP group share a workspace in
+  [symmetric memory](./symmetric_memory.md). Each dispatch records routing
+  state for its matching combine. Finish the pair before using the same
+  workspace again. For quantized activations, set
+  `MoEEpCommParams.dispatch_format` so the backend reserves space for both
+  the activation data and the scale factors.
 - **`Fleet` / `Handle`** (`core/comm/fleet.py`, `handle.py`) is the native API
   of the NCCL-EP and NIXL-EP backends. It mirrors those libraries' group /
   per-step-handle model and exposes their full surface (EXPERT_MAJOR and HT
@@ -100,7 +104,7 @@ kind, and both paths hand the inner kernel the same `SplitKernelContext`:
 
 | Backend | Config | Interface | Transport |
 |---|---|---|---|
-| `nvlink_one_sided` | `NVLinkOneSidedConfig` | `MoEEpCommunication` | MNNVL symmetric memory; dispatch puts tokens into peers' receive buffers, combine gets results back; up to 256 ranks. `sync_protocol` picks how receivers learn of arrivals: `fence` (completion flags behind a system-scope fence), `sentinel` (they poll a sentinel word that every pushed vector replaces; SM100 / SM103 / SM107, up to 64 ranks; `include/flashinfer/comm/moe_alltoall_sentinel.cuh`) or `auto` (default: `sentinel` for steps of at most 256 tokens per rank that it can carry, else `fence`). Every rank passes the same `sync_protocol`; if any rank cannot run `sentinel`, all of them use `fence`. Kernels follow TensorRT-LLM's (`kernels/moe/communication/`) |
+| `nvlink_one_sided` | `NVLinkOneSidedConfig` | `MoEEpCommunication` | One-sided NVLink transfers for up to 256 ranks. See [synchronization protocols](#nvlink-one-sided-synchronization). |
 | `cake` | `CakeAlltoAllConfig` | `MoEEpCommunication` | One-sided put/get like `nvlink_one_sided`, running generated Cake kernels (`cake/kernels.py`, `csrc/cake_moe_alltoall*`); SM100/SM103 only |
 | `nvlink_two_sided` | `NVLinkTwoSidedConfig` | `MoEEpCommunication` | MNNVL FIFO channels, all-to-all-v (`nvlink_two_sided/kernels.py`, `csrc/nvlink_two_sided_*`); `num_experts % 4 == 0` |
 | `nccl_ep` | `NcclEpConfig` | Fleet/Handle | see below |
@@ -112,6 +116,35 @@ Fleet transports:
 |---|---|---|---|---|
 | `nccl_ep` | `NcclEpConfig` | NCCL (nccl-extensions wheel) | LL `EXPERT_MAJOR` / `RANK_MAJOR`, HT `FLAT` | Versioned LL hidden-size admission; see the [NCCL EP 0.3 guide](moe_ep_nccl_ep_03.md) |
 | `nixl_ep` | `NvepConfig` | NIXL over UCX device API (GPU-initiated RDMA) | LL `EXPERT_MAJOR` only | needs `BUILD_NIXL_EP=1` (UCX v1.21+ device headers) and `BootstrapConfig.tcp_store`; `max_tokens_per_rank ≤ 1024`; hidden ∈ {2048, 2560, 3072, 4096, 5120, 6144, 7168, 8192}; handles top-k > 8 |
+
+#### NVLink one-sided synchronization
+
+`MoEEpCommParams.max_tokens_per_rank` sets the workspace capacity per rank.
+For each dispatch, all ranks can pass a smaller `runtime_max_tokens_per_rank`
+that covers every rank's local token count, including padding. Omitting
+it uses the capacity. Dispatch returns this limit as `recv.tokens_per_rank`.
+It determines both the number of receive slots and the protocol
+selected by `NVLinkOneSidedConfig.sync_protocol`.
+
+- `auto` (default) uses sentinel for eligible steps up to
+  `auto_protocol_token_threshold` (256 by default) and fence otherwise.
+- `fence` publishes completion flags after a system-scope fence. The source
+  rank reads the expert outputs from its peers. Select this mode explicitly
+  to send `extra_payloads`.
+- `sentinel` uses the data itself to signal arrival. Each expert rank pushes
+  its contribution back to the source. This mode allows eligible steps up
+  to the full workspace capacity.
+
+Fence packs valid slots at the start of each source block in unspecified
+order. Sentinel places token `t` from rank `src` at slot
+`src * recv.tokens_per_rank + t` if routed here, so gaps can occur anywhere.
+Both protocols set every expert ID in unused slots to `invalid_expert_id`.
+
+All ranks must agree on the protocol and any explicit cutoff. Sentinel
+supports up to 64 ranks on SM100, SM103 and SM107. If any rank lacks
+support, all ranks use fence. See [the configuration reference](../../flashinfer/moe_ep/backends/split/comm/nvlink_one_sided/config.py)
+for format restrictions and [the sentinel kernels](../../include/flashinfer/comm/moe_alltoall_sentinel.cuh)
+for the synchronization details.
 
 #### Kernel backends (post-dispatch inner compute)
 
@@ -1188,14 +1221,12 @@ Every compute path is anchored to plain-torch ground truth, at two levels.
 **Why they exist.** The other correctness tests are *parity* tests: layer path
 vs direct-shim path, or EP vs non-EP. For the split paths that is a genuine
 cross-check (dispatch/combine and the compute kernel are separate stages, and
-the non-EP side exercises different communication code). For the **mega**
-paths it is not: communication and compute are fused into one kernel, so both
-sides of a parity test run the same CUDA kernel and a kernel that is *wrong
-but self-consistent* passes silently. Worse, bit-exact layer-vs-shim tests
-share the preprocessing on both sides, so wrong-preprocess bugs also pass
-silently (this class produced three real bugs on the day the single-GPU
-oracles landed: nvfp4 weight strides, nvfp4 norm_const, split-bf16 gated
-reorder). The oracles close both gaps.
+the non-EP side exercises different communication code). For **Mega**, both
+sides of a parity test run the same backend, so they can agree on an
+incorrect result. Layer-vs-shim tests also share the same preprocessing.
+Independent PyTorch oracles catch errors in both the backend and the
+preprocessing. For example, the single-GPU oracles exposed bugs in NVFP4
+weight strides, NVFP4 `norm_const`, and the Split BF16 gate reorder.
 
 **What an oracle does.**
 

@@ -136,9 +136,9 @@ def remap_mnnvl_memory(memory: "MnnvlMemory", comm_backend: "CommBackend") -> bo
     :func:`unmap_mnnvl_memory`, with new physical memory whose handles are
     exchanged over ``comm_backend``. The new memory is uninitialized.
 
-    Collective over ``comm_backend``, which must have the rank and size of the
-    original communicator; it replaces that communicator. Returns ``False``,
-    without communicating, when ``memory`` is mapped.
+    Collective over ``comm_backend``, a replacement communicator for the
+    original EP group. Each peer must keep its original EP rank. If
+    ``memory`` is already mapped, return ``False`` without communicating.
     """
     import torch
 

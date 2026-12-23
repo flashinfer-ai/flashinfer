@@ -167,10 +167,10 @@ destructors skip the cleanup and leave it to process exit.
 addresses, so CUDA graphs captured on them stay valid. Both steps are
 collective, and the restored memory is uninitialized.
 
-- `MnnvlMemory`: `unmap_mnnvl_memory` synchronizes the device, waits for every
-  rank, releases the memory and waits again; `remap_mnnvl_memory` allocates
-  over a new `CommBackend` with the same rank and size, which replaces the old
-  one. Both are in
+- For `MnnvlMemory`, `unmap_mnnvl_memory` synchronizes the device, waits for
+  every rank, releases the memory and waits again. `remap_mnnvl_memory`
+  allocates new memory using a fresh `CommBackend` for the original EP group.
+  Each peer must retain its original EP rank. Both functions are in
   [`nvlink_common.py`](../../flashinfer/moe_ep/backends/split/comm/nvlink_common.py).
 - `SymmDeviceMemory`: `_unmap_and_release_handles` synchronizes the device,
   waits for every rank, then unbinds and releases the multicast object and the

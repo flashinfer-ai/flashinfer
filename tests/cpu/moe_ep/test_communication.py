@@ -9,6 +9,7 @@ test_moe_ep_communication_multirank.py.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import warnings
 
 import pytest
@@ -766,6 +767,42 @@ def test_cft_probe_failure_is_a_reason(monkeypatch) -> None:
 
 
 @pytest.mark.cpu_only
+def test_nvlink_one_sided_config_constructor_warnings() -> None:
+    name = "nvlink_one_sided"
+    with pytest.warns(DeprecationWarning, match="positional") as caught:
+        config = NVLinkOneSidedConfig(name, 16, timeout_sec=5)
+    assert len(caught) == 1
+    assert caught[0].filename == __file__
+    assert "backend_name" in str(caught[0].message)
+    assert config == NVLinkOneSidedConfig(
+        extra_payload_bytes_per_token=16, timeout_sec=5
+    )
+
+    with pytest.warns(DeprecationWarning, match="backend_name") as caught:
+        config = NVLinkOneSidedConfig(backend_name=name)
+    assert len(caught) == 1
+    assert caught[0].filename == __file__
+    assert config == NVLinkOneSidedConfig()
+
+    with pytest.warns(DeprecationWarning, match="backend_name"):
+        assert NVLinkOneSidedConfig(**dataclasses.asdict(config)) == config
+
+
+@pytest.mark.cpu_only
+def test_nvlink_one_sided_config_constructor_signature() -> None:
+    params = inspect.signature(NVLinkOneSidedConfig).parameters
+    assert list(params) == [f.name for f in dataclasses.fields(NVLinkOneSidedConfig)]
+    assert params["backend_name"].default == "nvlink_one_sided"
+    assert params["backend_name"].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert params["sync_protocol"].kind == inspect.Parameter.KEYWORD_ONLY
+    assert (
+        params["auto_protocol_token_threshold"].kind == inspect.Parameter.KEYWORD_ONLY
+    )
+    with pytest.raises(TypeError, match="multiple values"):
+        NVLinkOneSidedConfig("nvlink_one_sided", backend_name="nvlink_one_sided")
+
+
+@pytest.mark.cpu_only
 def test_nvlink_one_sided_config_sync_protocol() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
@@ -872,8 +909,8 @@ def test_nvlink_one_sided_sentinel_selection(fake_one_sided, monkeypatch) -> Non
     def limit(capacity, **config):
         params = _params(num_experts=8, top_k=4, max_tokens_per_rank=capacity)
         comm = _one_sided(params, **config)
-        assert comm.sentinel_enabled == (comm.sentinel_max_tokens > 0)
-        return comm.sentinel_max_tokens
+        assert comm._sentinel_enabled == (comm._sentinel_max_tokens > 0)
+        return comm._sentinel_max_tokens
 
     assert limit(1000) == 256 and limit(3) == 3
     assert limit(1000, sync_protocol="sentinel") == 1000
@@ -922,7 +959,7 @@ def test_nvlink_one_sided_without_sentinel_support(
         caplog.clear()
         with caplog.at_level(logging.INFO, logger=one_sided.__name__):
             comm = _one_sided(sync_protocol=protocol)
-        assert comm.sentinel_max_tokens == 0 and not comm.sentinel_enabled
+        assert comm._sentinel_max_tokens == 0 and not comm._sentinel_enabled
         logged = [
             (r.levelno, "no sentinel kernels" in r.getMessage())
             for r in caplog.records
@@ -935,14 +972,25 @@ def test_nvlink_one_sided_without_sentinel_support(
 @pytest.mark.cpu_only
 def test_nvlink_one_sided_deprecated_properties(fake_one_sided, monkeypatch) -> None:
     _fake_sentinel(monkeypatch, fake_one_sided.module)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     for protocol, limit in (("sentinel", 3), ("fence", 0)):
-        comm = _one_sided(sync_protocol=protocol)
-        assert comm.sentinel_max_tokens == limit
-        assert comm.sentinel_enabled is (limit > 0)
-        with pytest.warns(DeprecationWarning, match="use sentinel_max_tokens"):
-            assert comm.lamport_max_tokens == limit
-        with pytest.warns(DeprecationWarning, match="use sentinel_enabled"):
-            assert comm.lamport_enabled is (limit > 0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            comm = _one_sided(sync_protocol=protocol)
+        for name, expected in (
+            ("sentinel_max_tokens", limit),
+            ("sentinel_enabled", limit > 0),
+            ("lamport_max_tokens", limit),
+            ("lamport_enabled", limit > 0),
+        ):
+            with pytest.warns(
+                DeprecationWarning, match=f"{name} is deprecated"
+            ) as caught:
+                assert getattr(comm, name) == expected
+            assert len(caught) == 1
+        comm.destroy()
+        with pytest.warns(DeprecationWarning, match="sentinel_enabled"):
+            assert comm.sentinel_enabled is False
 
 
 @pytest.mark.cpu_only
@@ -1090,7 +1138,7 @@ def test_nvlink_one_sided_mixed_configs(fake_one_sided, monkeypatch) -> None:
 
     def limits(results):
         assert all(isinstance(r, NVLinkOneSidedAlltoAll) for r in results), results
-        return [r.sentinel_max_tokens for r in results]
+        return [r._sentinel_max_tokens for r in results]
 
     def fail(results, name):
         for result in results:
