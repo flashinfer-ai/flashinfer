@@ -46,11 +46,11 @@ from .helpers import (
     LOG2E,
     MU_OPERAND_BYTES,
     QT,
-    SM90_O_ACC_BYTES,
-    SM90_O_FLUSH_PERIOD,
-    SM90_THREADS,
-    SM120_THREADS,
     V_STAGE_BYTES,
+    WARP_MMA_THREADS,
+    WGMMA_O_ACC_BYTES,
+    WGMMA_O_FLUSH_PERIOD,
+    WGMMA_THREADS,
     SmemLayout,
     VcProblem,
     bf16x2_fma_clamp128,
@@ -76,7 +76,7 @@ from .helpers import (
 # ---------------------------------------------------------------------------
 # SM90 Warp-Specialized WGMMA + TMA VC-Attention Kernel
 # ---------------------------------------------------------------------------
-class Sm90VcAttentionKernel:
+class VcWgmmaAttention:
     """Warp-specialized 3-WG WGMMA + TMA VC-Attention kernel for SM90."""
 
     def __init__(
@@ -112,7 +112,7 @@ class Sm90VcAttentionKernel:
                 ("v", self.v_stages * V_STAGE_BYTES, 16),
                 ("vt", self.k_stages * V_STAGE_BYTES, 16),
                 ("mu", self.mu_stages * MU_OPERAND_BYTES, 16),
-                ("o_acc", SM90_O_ACC_BYTES if self.use_o_acc else 0, 16),
+                ("o_acc", WGMMA_O_ACC_BYTES if self.use_o_acc else 0, 16),
                 ("q_bar", 8, 8),
                 ("q_empty", 8, 8),
                 ("k_full", self.k_stages * 8, 8),
@@ -242,7 +242,7 @@ class Sm90VcAttentionKernel:
             total_tiles,
         ).launch(
             grid=[grid_ctas, 1, 1],
-            block=[SM90_THREADS, 1, 1],
+            block=[WGMMA_THREADS, 1, 1],
             smem=self.smem.total_bytes,
             stream=stream,
             use_pdl=self.cfg.enable_pdl,
@@ -1020,8 +1020,8 @@ class Sm90VcAttentionKernel:
             row_sum1 = row_sum1 + rsum1
 
         if cutlass.const_expr(self.use_o_acc and not apply_tail):
-            if (tm1 > Int32(0)) & ((tm1 & Int32(SM90_O_FLUSH_PERIOD - 1)) == Int32(0)):
-                if tm1 == Int32(SM90_O_FLUSH_PERIOD):
+            if (tm1 > Int32(0)) & ((tm1 & Int32(WGMMA_O_FLUSH_PERIOD - 1)) == Int32(0)):
+                if tm1 == Int32(WGMMA_O_FLUSH_PERIOD):
                     for idx in cutlass.range(64, unroll_full=True):
                         cutlass.inttoptr(
                             sO_acc_base + (Int32(idx) * Int32(256) + tidx_c) * Int32(4),
@@ -1633,7 +1633,7 @@ class Sm90VcAttentionKernel:
 # ---------------------------------------------------------------------------
 # SM120 Warp-MMA + TMA VC-Attention Kernel
 # ---------------------------------------------------------------------------
-class Sm120VcAttentionKernel:
+class VcWarpMmaAttention:
     """Warp mma.sync + TMA VC-Attention kernel for SM120."""
 
     def __init__(
@@ -1733,7 +1733,7 @@ class Sm120VcAttentionKernel:
             total_tiles,
         ).launch(
             grid=[grid_ctas, 1, 1],
-            block=[SM120_THREADS, 1, 1],
+            block=[WARP_MMA_THREADS, 1, 1],
             smem=self.smem.total_bytes,
             stream=stream,
             use_pdl=self.cfg.enable_pdl,
@@ -2510,7 +2510,7 @@ def compile_vc_context(compile_spec: Any):
     v_cutlass_dtype = context_cutlass_dtype(compile_spec.v_dtype)
     out_cutlass_dtype = context_cutlass_dtype(compile_spec.out_dtype)
 
-    kernel_cls = Sm90VcAttentionKernel if is_sm90 else Sm120VcAttentionKernel
+    kernel_cls = VcWgmmaAttention if is_sm90 else VcWarpMmaAttention
     kernel = kernel_cls(
         qk_kind=qk_kind,
         out_is_bf16=compile_spec.out_dtype == torch.bfloat16,
@@ -2675,4 +2675,4 @@ def compile_vc_context(compile_spec: Any):
     return compiled, policy
 
 
-__all__ = ["Sm90VcAttentionKernel", "Sm120VcAttentionKernel", "compile_vc_context"]
+__all__ = ["VcWgmmaAttention", "VcWarpMmaAttention", "compile_vc_context"]

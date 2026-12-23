@@ -36,13 +36,13 @@ LOG2E = math.log2(math.e)
 QT = 128
 KT = VC_K_BLOCK_SIZE
 HEAD_DIM = VC_HEAD_DIM
-SM120_THREADS = 256
-SM90_THREADS = 384  # 1 producer WG (128) + 2 compute WGs (256)
+WARP_MMA_THREADS = 256
+WGMMA_THREADS = 384  # 1 producer WG (128) + 2 compute WGs (256)
 V_STAGE_BYTES = KT * HEAD_DIM
 MU_OPERAND_BYTES = 4096
 EP_ROW_STRIDE_BYTES = 272
-SM90_O_ACC_BYTES = 256 * 64 * 4  # 64 KiB periodic FP32 promotion buffer for long KV
-SM90_O_FLUSH_PERIOD = 128
+WGMMA_O_ACC_BYTES = 256 * 64 * 4  # 64 KiB periodic FP32 promotion buffer for long KV
+WGMMA_O_FLUSH_PERIOD = 128
 
 _WGMMA_D_OPS = ",".join(f"${i}" for i in range(64))
 
@@ -788,13 +788,13 @@ __all__ = [
     "LOG2E",
     "MU_OPERAND_BYTES",
     "QT",
-    "SM120_THREADS",
-    "SM90_O_ACC_BYTES",
-    "SM90_O_FLUSH_PERIOD",
-    "SM90_THREADS",
     "SmemLayout",
     "V_STAGE_BYTES",
     "VcProblem",
+    "WARP_MMA_THREADS",
+    "WGMMA_O_ACC_BYTES",
+    "WGMMA_O_FLUSH_PERIOD",
+    "WGMMA_THREADS",
     "bf16x2_fma_clamp128",
     "ceil_eighth",
     "dual_bf16x2_group4_max_f32",
