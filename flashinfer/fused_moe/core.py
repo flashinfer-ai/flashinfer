@@ -3977,6 +3977,7 @@ def _build_trtllm_moe_namespace(module):
         hidden_states_scale_layout: Optional[int],
         nvfp4_4over6_code: int,
         localized_sm_count: int,
+        gemm2_use_per_token_scaling: Optional[bool] = None,
     ) -> Tuple["TrtllmMoERunner", TuningConfig]:
         """The FP4 runner and tuning config: with the inputs, they key the call's tactic."""
         hidden_states = moe_inputs.hidden_states
@@ -4010,6 +4011,7 @@ def _build_trtllm_moe_namespace(module):
             weight_layout=WeightLayout.MajorK,
             use_shuffled_weight=True,
             use_per_token_scaling=moe_inputs.per_token_scale is not None,
+            gemm2_use_per_token_scaling=gemm2_use_per_token_scaling,
             num_experts=num_experts,
             num_fused_shared_experts=num_fused_shared_experts,
             nvfp4_4over6_code=nvfp4_4over6_code,
@@ -4046,6 +4048,7 @@ def _build_trtllm_moe_namespace(module):
         nvfp4_4over6_code: int,
         output: Optional[torch.Tensor],
         localized_sm_count: int = 0,
+        gemm2_use_per_token_scaling: Optional[bool] = None,
     ) -> Optional[int]:
         num_tokens = hidden_states.shape[0]
         hidden_size = hidden_states.shape[-1] * (
@@ -4090,6 +4093,7 @@ def _build_trtllm_moe_namespace(module):
             hidden_states_scale_layout=hidden_states_scale_layout,
             nvfp4_4over6_code=nvfp4_4over6_code,
             localized_sm_count=localized_sm_count,
+            gemm2_use_per_token_scaling=gemm2_use_per_token_scaling,
         )
         tuner = AutoTuner.get()
         # Outside tuning mode choose_one is the call's own cache lookup; it never profiles.
@@ -4119,6 +4123,7 @@ def _build_trtllm_moe_namespace(module):
                     num_local_experts,
                     activation_type,
                     moe_runner.use_per_token_scaling,
+                    moe_runner.gemm2_use_per_token_scaling,
                 )
             )
             if localized_sm_count > 0:
@@ -4167,6 +4172,7 @@ def _build_trtllm_moe_namespace(module):
         output1_scale_gate_scalar: Optional[torch.Tensor],
         output2_scale_scalar: Optional[torch.Tensor],
         per_token_scale: Optional[torch.Tensor],
+        gemm2_use_per_token_scaling: bool,
         num_experts: int,
         top_k: int,
         num_fused_shared_experts: Optional[int],
@@ -4316,6 +4322,7 @@ def _build_trtllm_moe_namespace(module):
             hidden_states_scale_layout=hidden_states_scale_layout,
             nvfp4_4over6_code=nvfp4_4over6_code,
             localized_sm_count=localized_sm_count if localized_weights else 0,
+            gemm2_use_per_token_scaling=gemm2_use_per_token_scaling,
         )
 
         runner_kwargs = {
@@ -4335,6 +4342,7 @@ def _build_trtllm_moe_namespace(module):
             "output1_scale_scalar": output1_scale_scalar,
             "output1_scale_gate_scalar": output1_scale_gate_scalar,
             "output2_scale_scalar": output2_scale_scalar,
+            "gemm2_use_per_token_scaling": gemm2_use_per_token_scaling,
             "n_group": n_group,
             "topk_group": topk_group,
             "local_expert_offset": local_expert_offset,
@@ -4400,6 +4408,7 @@ def _build_trtllm_moe_namespace(module):
                 output1_scale_gate_scalar,
                 output2_scale_scalar,
                 per_token_scale,
+                gemm2_use_per_token_scaling,
                 num_experts,
                 top_k,
                 num_fused_shared_experts,
@@ -4522,6 +4531,7 @@ def _build_trtllm_moe_namespace(module):
         output1_scale_gate_scalar: Optional[torch.Tensor],
         output2_scale_scalar: Optional[torch.Tensor],
         per_token_scale: Optional[torch.Tensor],
+        gemm2_use_per_token_scaling: bool,
         num_experts: int,
         top_k: int,
         num_fused_shared_experts: Optional[int],
@@ -4552,7 +4562,7 @@ def _build_trtllm_moe_namespace(module):
         fc2_input_out: Optional[List[torch.Tensor]] = None,
     ):
         # Acknowledge mutation-only and fallback-only controls without executing the native op.
-        _ = routing_replay_out, valid_intermediate_size
+        _ = routing_replay_out, valid_intermediate_size, gemm2_use_per_token_scaling
         _ = hidden_states_scale_layout, nvfp4_4over6_code
         _ = routing_metadata, routing_metadata_tile_n
         _ = localized_weights, localized_streams, localized_sm_count
@@ -5072,6 +5082,7 @@ def trtllm_fp4_block_scale_moe_routing_tile_n(
     nvfp4_4over6: Optional[NVFP44Over6Config] = _UNSET,
     output: Optional[torch.Tensor] = None,
     localized_sm_count: Optional[int] = None,
+    gemm2_use_per_token_scaling: Optional[bool] = None,
 ) -> Optional[int]:
     """The tile_N :func:`trtllm_fp4_block_scale_routed_moe` runs with the same arguments:
     the autotuned tile if the tactic cache has one, else the default tile after the call's
@@ -5084,6 +5095,9 @@ def trtllm_fp4_block_scale_moe_routing_tile_n(
     call's ``output`` when it is narrower than the default, since its width keys the cache.
     """
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
+    gemm2_use_per_token_scaling = _resolve_fp4_gemm2_per_token_scaling(
+        per_token_scale, gemm2_use_per_token_scaling
+    )
     return get_trtllm_moe_sm100_module().trtllm_fp4_block_scale_moe_routing_tile_n(
         int(routing_mode),
         topk_ids_tensor,
@@ -5105,6 +5119,7 @@ def trtllm_fp4_block_scale_moe_routing_tile_n(
         _trtllm_fp4_nvfp4_4over6_code(nvfp4_4over6, per_token_scale, hidden_states),
         output,
         localized_sm_count or 0,
+        gemm2_use_per_token_scaling,
     )
 
 
@@ -5533,6 +5548,18 @@ def _validate_routing_replay_out(
 
 # GEMM1 K alignment the NVFP4 kernels need; see pad_trtllm_moe_weights.
 _TRTLLM_FP4_NVFP4_HIDDEN_ALIGNMENT = 256
+
+
+def _resolve_fp4_gemm2_per_token_scaling(
+    per_token_scale: Optional[torch.Tensor],
+    gemm2_use_per_token_scaling: Optional[bool],
+) -> bool:
+    """Resolve the FC2 activation quantization mode while preserving legacy behavior."""
+    if gemm2_use_per_token_scaling is None:
+        return per_token_scale is not None
+    if gemm2_use_per_token_scaling and per_token_scale is None:
+        raise ValueError("gemm2_use_per_token_scaling=True requires per_token_scale.")
+    return gemm2_use_per_token_scaling
 
 
 def _validate_fp4_nvfp4_hidden_size(
@@ -7796,6 +7823,7 @@ def trtllm_fp4_block_scale_moe(
     localized_streams: Optional[List[Any]] = None,
     localized_sm_count: Optional[int] = None,
     fc2_input_out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    gemm2_use_per_token_scaling: Optional[bool] = None,
 ) -> List[torch.Tensor]:
     r"""FP4 block-scaled MoE operation.
 
@@ -7917,6 +7945,12 @@ def trtllm_fp4_block_scale_moe(
         ``beta*tanh(x0/beta) * alpha*tanh(x1/alpha)*sigmoid(x1)``.
     per_token_scale : Optional[torch.Tensor]
         ``[seq_len]`` per-token scaling factors, ``float32``.
+    gemm2_use_per_token_scaling : Optional[bool]
+        Whether FC2 dynamically quantizes its activation with per-token outer
+        scales. ``None`` preserves the legacy behavior, which enables it when
+        ``per_token_scale`` is provided. Set to ``False`` to keep FC1 input
+        per-token scaling while using ``output1_scale_scalar`` as FC2's static
+        activation scale.
     output : Optional[torch.Tensor]
         Optional in-place ``[seq_len, hidden_size]`` output tensor.
     tune_max_num_tokens : int
@@ -8104,6 +8138,9 @@ def trtllm_fp4_block_scale_moe(
         top_k,
         num_tokens=hidden_states.shape[0],
     )
+    gemm2_use_per_token_scaling = _resolve_fp4_gemm2_per_token_scaling(
+        per_token_scale, gemm2_use_per_token_scaling
+    )
     if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] == 8:
         from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_sm80
 
@@ -8133,6 +8170,7 @@ def trtllm_fp4_block_scale_moe(
         output1_scale_gate_scalar,
         output2_scale_scalar,
         per_token_scale,
+        gemm2_use_per_token_scaling,
         num_experts,
         top_k,
         _nfse,
@@ -8207,6 +8245,7 @@ def trtllm_fp4_block_scale_routed_moe(
     localized_streams: Optional[List[Any]] = None,
     localized_sm_count: Optional[int] = None,
     fc2_input_out: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+    gemm2_use_per_token_scaling: Optional[bool] = None,
 ) -> List[torch.Tensor]:
     """FP4 block scale MoE operation with pre-computed routing.
 
@@ -8482,6 +8521,9 @@ def trtllm_fp4_block_scale_routed_moe(
         routing_method_type,
     )
     topk_ids_tensor, topk_weights, routing_mode = _split_precomputed_routing(topk_ids)
+    gemm2_use_per_token_scaling = _resolve_fp4_gemm2_per_token_scaling(
+        per_token_scale, gemm2_use_per_token_scaling
+    )
     if hidden_states.is_cuda and get_compute_capability(hidden_states.device)[0] == 8:
         from .w4a16_moe_sm80 import _trtllm_fp4_block_scale_routed_sm80
 
@@ -8534,6 +8576,7 @@ def trtllm_fp4_block_scale_routed_moe(
         output1_scale_gate_scalar,
         output2_scale_scalar,
         per_token_scale,
+        gemm2_use_per_token_scaling,
         num_experts,
         top_k,
         _nfse,
@@ -9349,6 +9392,7 @@ def _trtllm_fused_moe_workspace_size_impl(
             w2_scale((E_local * H * I // sf_vec,), fp8),
             None, None, None, None,  # gemm2_bias, output1/output1_gate/output2 scales
             stub((T,), torch.float32) if use_per_token_scale else None,
+            use_per_token_scale and quant_mode == "nvfp4",
             num_experts, top_k, num_fused_shared_experts, *experts, method, *launch,
             activation_type, output, native_tactic, *ordinary, *valid,
         )  # fmt: skip

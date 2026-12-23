@@ -77,6 +77,7 @@ class MoERunner(TunableRunner):
         weight_layout: int = WeightLayout.MajorK,
         use_packed_weights: bool = False,
         use_per_token_scaling: bool = False,
+        gemm2_use_per_token_scaling: Optional[bool] = None,
         num_experts: Optional[int] = None,
         num_fused_shared_experts: int = 0,
         nvfp4_4over6_code: int = NVFP4_4OVER6_CODE_FROM_ENV,
@@ -102,6 +103,15 @@ class MoERunner(TunableRunner):
         self.weight_layout = WeightLayout(weight_layout)
         self.use_packed_weights = use_packed_weights
         self.use_per_token_scaling = use_per_token_scaling
+        self.gemm2_use_per_token_scaling = (
+            use_per_token_scaling and dtype_act == DtypeTrtllmGen.E2m1
+            if gemm2_use_per_token_scaling is None
+            else gemm2_use_per_token_scaling
+        )
+        if self.gemm2_use_per_token_scaling and not use_per_token_scaling:
+            raise ValueError(
+                "GEMM2 per-token scaling requires GEMM1 per-token scaling."
+            )
         # 4over6 recipe (nvfp4_4over6_code()) for the per-token GEMM2-input
         # requantization; the default reads FLASHINFER_NVFP4_4OVER6* per call.
         self.nvfp4_4over6_code = int(nvfp4_4over6_code)
@@ -139,6 +149,7 @@ class MoERunner(TunableRunner):
             int(self.weight_layout),
             bool(self.use_packed_weights),
             bool(self.use_per_token_scaling),
+            bool(self.gemm2_use_per_token_scaling),
             int(self.localized_sm_count),
         )
 
@@ -243,6 +254,7 @@ class MoERunner(TunableRunner):
             self.use_shuffled_weight,
             self.weight_layout,
             self.use_per_token_scaling,
+            self.gemm2_use_per_token_scaling,
             num_tokens,
             has_gemm1_lora_delta,
         )
@@ -303,6 +315,7 @@ class MoERunner(TunableRunner):
                 self.use_shuffled_weight,
                 self.weight_layout,
                 self.use_per_token_scaling,
+                self.gemm2_use_per_token_scaling,
                 moe_inputs.hidden_states.shape[0],
                 moe_inputs.gemm1_lora_delta is not None,
             )
@@ -666,6 +679,7 @@ class MoERunner(TunableRunner):
                 kwargs["output1_scale_gate_scalar"],
                 kwargs["output2_scale_scalar"],
                 moe_inputs.per_token_scale,
+                self.gemm2_use_per_token_scaling,
                 kwargs["num_experts"],
                 self.top_k,
                 kwargs.get("num_fused_shared_experts", self.num_fused_shared_experts),
