@@ -70,7 +70,7 @@ operands; `vc_config` without `vc` is rejected, and V repair operands need a wra
 | V dtype | `torch.float8_e4m3fn` residuals |
 | Output dtype | `torch.bfloat16` or `torch.float16` |
 | Geometry | `head_dim=128`, `num_qo_heads == num_kv_heads`, `packed_query=False`, `mask_type="dense"` |
-| Kernel form | SM100/SM103: QK16 runs two-CTA UMMA, QK8 follows the device default; SM90: warp-specialized ping-pong WGMMA + TMA; SM120: warp-MMA + TMA (static persistent when work exceeds one wave) |
+| Kernel form | SM100/SM103: QK16 runs two-CTA UMMA, QK8 follows the device default; SM90: warp-specialized WGMMA + TMA; SM120: warp-MMA + TMA (static persistent when work exceeds one wave) |
 | Recipes | Tile means (`demean=True`, default); plain E4M3 V (`demean=False`); V repair (`demean=False`, `repair_tiles > 0`) |
 | Preparation inputs | CUDA bf16/fp16 `[B, S, H, 128]` K/V (and Q under QK8); QK16 plans need bf16 Q/K |
 | LSE / attention sinks | Unsupported |
@@ -167,6 +167,7 @@ flowchart LR
 | [`quantization.py`](quantization.py) | `vc_token_permutation`, `vc_quantize*`, `VCAttentionOperands`, `VCAttentionPreprocessor` |
 | [`kernel/prepare.py`](kernel/prepare.py) | Preparation kernels `VcKvPass1`, `VcKvPass2`, `VcQKPass`, `VcSelectPass`, `VcRepairRowsPass` |
 | [`kernel/attention.py`](kernel/attention.py) | SM90 WGMMA and SM120 warp-MMA + TMA VC-Attention kernel (`BF16`, `E4M3`, `INT8` Q/K) |
+| [`kernel/helpers.py`](kernel/helpers.py) | Shared SM90/SM120 VC-Attention constants, SMEM layout packer, and PTX/TMA/epilogue helpers |
 | [`../context/kernel/resources/smem_mu.py`](../context/kernel/resources/smem_mu.py) | `SmemMuResource` tile-mean ring |
 | [`../context/kernel/device/vc_scales.py`](../context/kernel/device/vc_scales.py) | QK8 Q/K scale addressing, `VCKScaleTable` |
 
