@@ -38,7 +38,7 @@ from flashinfer.comm import (
     decode_cp_a2a_workspace_size,
 )
 from flashinfer.comm.mapping import Mapping
-from flashinfer.comm.mnnvl import MnnvlMemory, MpiComm
+from flashinfer.comm.mnnvl import MpiComm
 
 from .conftest import init_nvml, mnnvl_available
 
@@ -118,8 +118,8 @@ def mnnvl_workspace():
     # The bump allocator cannot free individual buffers, so share one per module.
     global _rank, _cp_size, _comm, _mnnvl_workspace
     _rank, _cp_size, _comm = _setup_rank()
-    MnnvlMemory.initialize()
-    MnnvlMemory.comm = _comm
+    # Exercise the default MPI split. Pre-setting the world communicator here
+    # masks a TP split into singleton groups when tp_size=1.
     mapping = Mapping(
         world_size=_cp_size,
         rank=_rank,
