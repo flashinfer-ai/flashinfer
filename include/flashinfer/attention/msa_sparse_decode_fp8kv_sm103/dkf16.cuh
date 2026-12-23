@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cstdint>
 
 namespace cg = cooperative_groups;
@@ -673,7 +674,7 @@ __global__ void __cluster_dims__(CLU, 1, 1) __launch_bounds__(256, OCC)
         den += mass * wv[c];
       }
       // empty selection -> zero output (see the single-CTA site)
-      float inv = den > 0.f ? 1.0f / den : 0.f;
+      float inv = den >= FLT_MIN ? 1.0f / den : 0.f;
       float a0 = 0.f, a1 = 0.f;
 #pragma unroll
       for (int c = 0; c < CLU; ++c) {
