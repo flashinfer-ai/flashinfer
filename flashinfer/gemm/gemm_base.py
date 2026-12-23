@@ -10397,11 +10397,6 @@ _mxfp8_auto_choice = ContextVar("mxfp8_auto_choice", default=None)
 def _scope_mxfp8_choice(fn):
     @functools.wraps(fn)
     def wrapped(*args, **kwargs):
-        requested = kwargs.get("backend", args[7] if len(args) > 7 else "auto")
-        if requested == "auto" and not kwargs.get("batch_invariant", False):
-            # Automatic dispatch needs candidates for this invocation, even
-            # when skip_check was requested. Explicit backends retain it.
-            kwargs["skip_check"] = False
         token = _mxfp8_auto_choice.set(None)
         try:
             return fn(*args, **kwargs)
@@ -14162,7 +14157,7 @@ def bmm_fp8(
 
     if backend == "auto":
         # With a bias only cublas qualifies, whatever list the decorator last
-        # stored on the function (skip_check=True can leave it stale).
+        # stored on the function (a concurrent call can replace it).
         backends = ["cublas"] if bias is not None else bmm_fp8.suitable_auto_backends
     elif backend == "cutlass":
         backends = _heuristic_func_bmm_fp8(
@@ -14469,10 +14464,6 @@ def _scope_groupwise_auto_choice(fn):
             return fn(*args, **kwargs)
         token = _groupwise_auto_choice.set(None)
         try:
-            # Even skip_check needs selection for auto. Use the bound-argument
-            # path so positional auto is selected too, and an empty list raises
-            # the decorator's normal error rather than reusing an old choice.
-            kwargs.pop("skip_check", None)
             return fn(*args, **kwargs)
         finally:
             _groupwise_auto_choice.reset(token)
