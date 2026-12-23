@@ -59,6 +59,9 @@ class KernelSpec:
     skip_reason: str
     # the module the kernel imports its programs from on first use, if lazy
     kernel_module_path: Optional[str] = None
+    # further default backends that read the sibling's view: the layer times them
+    # against the sibling, and either may win a call the kernel does not take
+    other_backends: Tuple[str, ...] = ()
     # host checks
     config_cases: Dict[str, Tuple[Dict[str, Any], Optional[str]]] = field(
         default_factory=dict
@@ -77,6 +80,11 @@ class KernelSpec:
     perf_cases: Tuple[Tuple[str, int], ...] = ()
     min_speedup: float = 1.2
     checks: Tuple[Check, ...] = ()
+
+    @property
+    def stock_backends(self) -> Tuple[str, ...]:
+        """The backends that may serve a call the kernel does not take."""
+        return (self.sibling, *self.other_backends)
 
     # -- hooks every spec implements -------------------------------------
     def available(self) -> bool:
