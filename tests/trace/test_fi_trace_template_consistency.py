@@ -1808,6 +1808,10 @@ _E2E_SKIP = {
     "ulysses_scatter_heads",
     "ulysses_gather_heads",
     "ulysses_exchange_chunks",
+    # Takes packed NVFP4 operands with 128x4-padded E4M3 scales, which the
+    # generic sampler does not build; tests/cpu/trace/test_mm_fp4_reference.py
+    # traces such inputs.
+    "gemm_fp4_v2",
 }
 
 _E2E_PAIRS = [(f, t, l) for f, t, l in _ALL_PAIRS if l not in _E2E_SKIP]

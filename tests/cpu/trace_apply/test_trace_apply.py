@@ -109,6 +109,48 @@ def _reset_trace_apply(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.cpu_only
+def test_apply_wrapper_reads_the_originals_attributes_live():
+    """An API body may read its own attribute through the module name, as
+    mm_fp4 reads mm_fp4.suitable_auto_backends. Under Apply that name is the
+    wrapper. So it returns the original's current value: for an attribute
+    that changes after Apply is enabled, and for one first set after it."""
+    original = fnorm.rmsnorm
+    original._apply_live_probe = object()
+    try:
+        assert ta.enable_apply({"rmsnorm_h16": lambda **kw: None}) >= 1
+        wrapped = fnorm.rmsnorm
+        assert wrapped is not original
+        changed = object()
+        original._apply_live_probe = changed
+        assert wrapped._apply_live_probe is changed
+        first_set = object()
+        original._apply_first_set_probe = first_set
+        assert wrapped._apply_first_set_probe is first_set
+    finally:
+        ta.disable_apply()
+        for name in ("_apply_live_probe", "_apply_first_set_probe"):
+            if hasattr(original, name):
+                delattr(original, name)
+
+
+@pytest.mark.cpu_only
+def test_apply_wrapper_pickles_by_name():
+    """A patched module function pickles by its module and name, as the
+    function it replaces does, so a spawn worker can receive it."""
+    import pickle
+
+    assert ta.enable_apply({"rmsnorm_h16": lambda **kw: None}) >= 1
+    wrapped = fnorm.rmsnorm
+    assert pickle.loads(pickle.dumps(wrapped)) is wrapped
+    # A wrapper no longer bound to its name is refused, as pickle refuses a
+    # function whose name now names another object.
+    assert ta.enable_apply({"rmsnorm_h16": lambda **kw: None}) >= 1
+    assert fnorm.rmsnorm is not wrapped
+    with pytest.raises(pickle.PicklingError):
+        pickle.dumps(wrapped)
+
+
+@pytest.mark.cpu_only
 def test_schema_roundtrip():
     defn = Definition.from_dict(_defn("rmsnorm_h7168", 7168))
     assert defn.fi_api() == FI_API
