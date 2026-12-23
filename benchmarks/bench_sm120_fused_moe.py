@@ -64,7 +64,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--transport", default="auto")
     p.add_argument("--routing", choices=("balanced", "skewed"), default="balanced")
     p.add_argument("--zipf-alpha", type=float, default=0.85)
-    p.add_argument("--cold-l2", action="store_true", default=True)
+    p.add_argument("--cold-l2", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--rounds", type=int, default=15)
     return p.parse_args()
@@ -94,16 +94,26 @@ def make_routes(
         turn = seen.gather(1, flat[:, None]).reshape(dest.shape) - 1
         idx = (dest * epr + turn % epr)[rank * m : (rank + 1) * m].contiguous()
     else:
-        probs = torch.arange(1, experts + 1, device="cuda", dtype=torch.float32).pow(-zipf_alpha)
+        probs = torch.arange(1, experts + 1, device="cuda", dtype=torch.float32).pow(
+            -zipf_alpha
+        )
         probs = probs / probs.sum()
-        idx = torch.multinomial(
-            probs.expand(m, -1), topk, replacement=False, generator=gen
-        ).to(torch.int64).contiguous()
-    w = torch.softmax(torch.randn(m, topk, device="cuda", generator=gen), -1).contiguous()
+        idx = (
+            torch.multinomial(
+                probs.expand(m, -1), topk, replacement=False, generator=gen
+            )
+            .to(torch.int64)
+            .contiguous()
+        )
+    w = torch.softmax(
+        torch.randn(m, topk, device="cuda", generator=gen), -1
+    ).contiguous()
     return idx, w
 
 
-def time_cudagraph(run_fn, flush: torch.Tensor | None, warmup: int, rounds: int) -> float:
+def time_cudagraph(
+    run_fn, flush: torch.Tensor | None, warmup: int, rounds: int
+) -> float:
     for _ in range(3):
         run_fn()
     torch.cuda.synchronize()
@@ -151,7 +161,11 @@ def main() -> None:
     device = torch.device("cuda", local)
     batches = [int(x) for x in args.batches.split(",") if x.strip()]
     cap = max(batches)
-    flush = torch.empty(512 << 20, dtype=torch.uint8, device=device) if args.cold_l2 else None
+    flush = (
+        torch.empty(512 << 20, dtype=torch.uint8, device=device)
+        if args.cold_l2
+        else None
+    )
     gen = torch.Generator(device=device).manual_seed(7919 + rank)
 
     if rank == 0:
@@ -164,13 +178,50 @@ def main() -> None:
 
     if args.arm == "fused_ep":
         el = args.num_experts // world
-        w13 = torch.randint(0, 256, (el, 2 * args.intermediate, args.hidden // 2), dtype=torch.uint8, device=device, generator=gen)
-        w2 = torch.randint(0, 256, (el, args.hidden, args.intermediate // 2), dtype=torch.uint8, device=device, generator=gen)
-        s13 = torch.randint(122, 125, (el, 2 * args.intermediate, args.hidden // 32), dtype=torch.uint8, device=device, generator=gen)
-        s2 = torch.randint(122, 125, (el, args.hidden, args.intermediate // 32), dtype=torch.uint8, device=device, generator=gen)
+        w13 = torch.randint(
+            0,
+            256,
+            (el, 2 * args.intermediate, args.hidden // 2),
+            dtype=torch.uint8,
+            device=device,
+            generator=gen,
+        )
+        w2 = torch.randint(
+            0,
+            256,
+            (el, args.hidden, args.intermediate // 2),
+            dtype=torch.uint8,
+            device=device,
+            generator=gen,
+        )
+        s13 = torch.randint(
+            122,
+            125,
+            (el, 2 * args.intermediate, args.hidden // 32),
+            dtype=torch.uint8,
+            device=device,
+            generator=gen,
+        )
+        s2 = torch.randint(
+            122,
+            125,
+            (el, args.hidden, args.intermediate // 32),
+            dtype=torch.uint8,
+            device=device,
+            generator=gen,
+        )
         layer = MoEEpLayer(
-            BootstrapConfig(rank=rank, world_size=world, device=local, process_group=dist.group.WORLD),
-            FleetParams(num_experts=args.num_experts, token_hidden_size=args.hidden, max_tokens_per_rank=cap),
+            BootstrapConfig(
+                rank=rank,
+                world_size=world,
+                device=local,
+                process_group=dist.group.WORLD,
+            ),
+            FleetParams(
+                num_experts=args.num_experts,
+                token_hidden_size=args.hidden,
+                max_tokens_per_rank=cap,
+            ),
             PrequantizedMoEWeights(
                 w13=w13.view(torch.float4_e2m1fn_x2),
                 w2=w2.view(torch.float4_e2m1fn_x2),
@@ -189,22 +240,82 @@ def main() -> None:
         )
         try:
             for b in batches:
-                x = torch.randn((b, args.hidden), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
-                ids, w = make_routes(args.routing, rank, world, b, args.num_experts, args.top_k, args.zipf_alpha, gen)
-                layer.stage_inputs(MoEEpTensors(hidden_states=x, topk_ids=ids, topk_weights=w), compile_tokens_per_rank=b)
-                out_buf = torch.empty((b, args.hidden), dtype=torch.bfloat16, device=device)
-                med = time_cudagraph(lambda: layer.compute_staged(output=out_buf), flush, args.warmup, args.rounds)
+                x = (
+                    torch.randn(
+                        (b, args.hidden),
+                        dtype=torch.bfloat16,
+                        device=device,
+                        generator=gen,
+                    )
+                    * 0.25
+                )
+                ids, w = make_routes(
+                    args.routing,
+                    rank,
+                    world,
+                    b,
+                    args.num_experts,
+                    args.top_k,
+                    args.zipf_alpha,
+                    gen,
+                )
+                layer.stage_inputs(
+                    MoEEpTensors(hidden_states=x, topk_ids=ids, topk_weights=w),
+                    compile_tokens_per_rank=b,
+                )
+                out_buf = torch.empty(
+                    (b, args.hidden), dtype=torch.bfloat16, device=device
+                )
+                med = time_cudagraph(
+                    lambda: layer.compute_staged(output=out_buf),
+                    flush,
+                    args.warmup,
+                    args.rounds,
+                )
                 if rank == 0:
                     print(f"{b:8d} | {med:18.1f}", flush=True)
         finally:
             layer.destroy()
     else:
         gen_tp = torch.Generator(device=device).manual_seed(42)
-        w1f = torch.randint(0, 256, (args.num_experts, 2 * args.intermediate, args.hidden // 2), dtype=torch.uint8, device=device, generator=gen_tp)
-        w2f = torch.randint(0, 256, (args.num_experts, args.hidden, args.intermediate // 2), dtype=torch.uint8, device=device, generator=gen_tp)
-        s1f = torch.randint(122, 125, (args.num_experts, 2 * args.intermediate, args.hidden // 32), dtype=torch.uint8, device=device, generator=gen_tp)
-        s2f = torch.randint(122, 125, (args.num_experts, args.hidden, args.intermediate // 32), dtype=torch.uint8, device=device, generator=gen_tp)
-        tp_w = reslice_ep_to_tp([(w1f, s1f, w2f, s2f)], rank=rank, world=world, intermediate=args.intermediate)
+        w1f = torch.randint(
+            0,
+            256,
+            (args.num_experts, 2 * args.intermediate, args.hidden // 2),
+            dtype=torch.uint8,
+            device=device,
+            generator=gen_tp,
+        )
+        w2f = torch.randint(
+            0,
+            256,
+            (args.num_experts, args.hidden, args.intermediate // 2),
+            dtype=torch.uint8,
+            device=device,
+            generator=gen_tp,
+        )
+        s1f = torch.randint(
+            122,
+            125,
+            (args.num_experts, 2 * args.intermediate, args.hidden // 32),
+            dtype=torch.uint8,
+            device=device,
+            generator=gen_tp,
+        )
+        s2f = torch.randint(
+            122,
+            125,
+            (args.num_experts, args.hidden, args.intermediate // 32),
+            dtype=torch.uint8,
+            device=device,
+            generator=gen_tp,
+        )
+        tp_w = reslice_ep_to_tp(
+            [(w1f, s1f, w2f, s2f)],
+            rank=rank,
+            world=world,
+            intermediate=args.intermediate,
+        )
         del w1f, w2f, s1f, s2f
         torch.cuda.empty_cache()
         tp_layer = Sm120FusedTpMoELayer(
@@ -221,11 +332,32 @@ def main() -> None:
         )
         try:
             for b in batches:
-                x = torch.randn((b, args.hidden), dtype=torch.bfloat16, device=device, generator=gen) * 0.25
-                ids, w = make_routes(args.routing, rank, world, b, args.num_experts, args.top_k, args.zipf_alpha, gen)
-                out_buf = torch.empty((b, args.hidden), dtype=torch.bfloat16, device=device)
+                x = (
+                    torch.randn(
+                        (b, args.hidden),
+                        dtype=torch.bfloat16,
+                        device=device,
+                        generator=gen,
+                    )
+                    * 0.25
+                )
+                ids, w = make_routes(
+                    args.routing,
+                    rank,
+                    world,
+                    b,
+                    args.num_experts,
+                    args.top_k,
+                    args.zipf_alpha,
+                    gen,
+                )
+                out_buf = torch.empty(
+                    (b, args.hidden), dtype=torch.bfloat16, device=device
+                )
                 med = time_cudagraph(
-                    lambda: tp_layer.forward_bf16(x, ids, w, out=out_buf, act_dtype=args.act_dtype, tokens_bound=b),
+                    lambda: tp_layer.forward_bf16(
+                        x, ids, w, out=out_buf, act_dtype=args.act_dtype, tokens_bound=b
+                    ),
                     flush,
                     args.warmup,
                     args.rounds,

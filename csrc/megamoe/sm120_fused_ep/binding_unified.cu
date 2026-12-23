@@ -34,8 +34,6 @@
 #include <tvm/ffi/optional.h>
 #include <tvm/ffi/string.h>
 
-#include "tvm_ffi_utils.h"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -46,6 +44,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "tvm_ffi_utils.h"
+
 #define FUSED_EP_SKIP_LARGE256
 #define FUSED_EP_SKIP_TMA128
 #define FUSED_EP_SKIP_TMA160
@@ -53,8 +53,8 @@
 
 namespace fused_ep_tma128 {
 cudaError_t configure_all_smem();
-cudaError_t launch(bool has_gin, int act_dtype, bool use_fp6, bool use_hw_unpack,
-                   int sm_count, void** params, cudaStream_t stream);
+cudaError_t launch(bool has_gin, int act_dtype, bool use_fp6, bool use_hw_unpack, int sm_count,
+                   void** params, cudaStream_t stream);
 }  // namespace fused_ep_tma128
 
 namespace fused_ep_large256 {
@@ -65,14 +65,14 @@ cudaError_t launch(bool has_gin, int act_dtype, bool use_prog, bool use_hw_unpac
 
 namespace fused_ep_tma160 {
 cudaError_t configure_all_smem();
-cudaError_t launch(bool has_gin, int act_dtype, bool use_fp6, bool use_hw_unpack,
-                   int sm_count, void** params, cudaStream_t stream);
+cudaError_t launch(bool has_gin, int act_dtype, bool use_fp6, bool use_hw_unpack, int sm_count,
+                   void** params, cudaStream_t stream);
 }  // namespace fused_ep_tma160
 
 namespace fused_ep_tma256 {
 cudaError_t configure_all_smem();
-cudaError_t launch(bool has_gin, int act_dtype, bool use_fp6, bool use_hw_unpack,
-                   int sm_count, void** params, cudaStream_t stream);
+cudaError_t launch(bool has_gin, int act_dtype, bool use_fp6, bool use_hw_unpack, int sm_count,
+                   void** params, cudaStream_t stream);
 }  // namespace fused_ep_tma256
 
 namespace {
@@ -87,24 +87,24 @@ inline std::string fused_ep_fmt_msg(Args&&... args) {
 
 inline std::string fused_ep_fmt_msg() { return {}; }
 
-#define FUSED_EP_CHECK(cond, ...)                                                           \
-  do {                                                                                      \
-    if (!(cond)) {                                                                          \
-      std::string _msg = fused_ep_fmt_msg(__VA_ARGS__);                                     \
-      if (_msg.empty()) {                                                                   \
-        TVM_FFI_THROW(RuntimeError) << "Check failed: " #cond;                              \
-      } else {                                                                              \
-        TVM_FFI_THROW(RuntimeError) << _msg;                                                \
-      }                                                                                     \
-    }                                                                                       \
+#define FUSED_EP_CHECK(cond, ...)                              \
+  do {                                                         \
+    if (!(cond)) {                                             \
+      std::string _msg = fused_ep_fmt_msg(__VA_ARGS__);        \
+      if (_msg.empty()) {                                      \
+        TVM_FFI_THROW(RuntimeError) << "Check failed: " #cond; \
+      } else {                                                 \
+        TVM_FFI_THROW(RuntimeError) << _msg;                   \
+      }                                                        \
+    }                                                          \
   } while (0)
 
-#define FUSED_EP_CUDA_CHECK(expr)                                                           \
-  do {                                                                                      \
-    cudaError_t _err = (expr);                                                              \
-    if (_err != cudaSuccess) {                                                              \
-      TVM_FFI_THROW(RuntimeError) << #expr " failed: " << cudaGetErrorString(_err);         \
-    }                                                                                       \
+#define FUSED_EP_CUDA_CHECK(expr)                                                   \
+  do {                                                                              \
+    cudaError_t _err = (expr);                                                      \
+    if (_err != cudaSuccess) {                                                      \
+      TVM_FFI_THROW(RuntimeError) << #expr " failed: " << cudaGetErrorString(_err); \
+    }                                                                               \
   } while (0)
 
 inline bool tv_is_cuda(const TensorView& t) { return t.device().device_type == kDLCUDA; }
@@ -127,23 +127,23 @@ inline bool tv_is_int64(const TensorView& t) {
   return encode_dlpack_dtype(t.dtype()) == int64_code;
 }
 
-#define CU_OK(expr)                                                                        \
-  do {                                                                                     \
-    CUresult _r = (expr);                                                                  \
-    if (_r != CUDA_SUCCESS) {                                                              \
-      const char* _n = nullptr;                                                            \
-      const char* _m = nullptr;                                                            \
-      cuGetErrorName(_r, &_n);                                                             \
-      cuGetErrorString(_r, &_m);                                                           \
-      FUSED_EP_CHECK(false, #expr " failed: ", (_n ? _n : ""), " ", (_m ? _m : ""), " (",     \
-                  int(_r), ")");                                                           \
-    }                                                                                      \
+#define CU_OK(expr)                                                                                \
+  do {                                                                                             \
+    CUresult _r = (expr);                                                                          \
+    if (_r != CUDA_SUCCESS) {                                                                      \
+      const char* _n = nullptr;                                                                    \
+      const char* _m = nullptr;                                                                    \
+      cuGetErrorName(_r, &_n);                                                                     \
+      cuGetErrorString(_r, &_m);                                                                   \
+      FUSED_EP_CHECK(false, #expr " failed: ", (_n ? _n : ""), " ", (_m ? _m : ""), " (", int(_r), \
+                     ")");                                                                         \
+    }                                                                                              \
   } while (0)
 
-#define NCCL_OK(expr)                                                                      \
-  do {                                                                                     \
-    ncclResult_t _r = (expr);                                                              \
-    FUSED_EP_CHECK(_r == ncclSuccess, #expr " failed: ", ncclGetErrorString(_r));             \
+#define NCCL_OK(expr)                                                             \
+  do {                                                                            \
+    ncclResult_t _r = (expr);                                                     \
+    FUSED_EP_CHECK(_r == ncclSuccess, #expr " failed: ", ncclGetErrorString(_r)); \
   } while (0)
 
 static PFN_cuTensorMapEncodeTiled_v12000 get_encode_tiled() {
@@ -151,7 +151,7 @@ static PFN_cuTensorMapEncodeTiled_v12000 get_encode_tiled() {
     void* p = nullptr;
     cudaDriverEntryPointQueryResult q;
     FUSED_EP_CUDA_CHECK(cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &p, 12000,
-                                                    cudaEnableDefault, &q));
+                                                         cudaEnableDefault, &q));
     FUSED_EP_CHECK(p != nullptr, "cuTensorMapEncodeTiled v12000 unavailable");
     return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(p);
   }();
@@ -195,12 +195,12 @@ static CUtensorMap get_weight_tmap(const void* ptr, uint64_t rows, uint64_t k_by
   cuuint32_t es[2] = {1u, 1u};
   const CUtensorMapDataType dtype =
       hw_fp4 ? CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B : CU_TENSOR_MAP_DATA_TYPE_UINT8;
-  const CUtensorMapSwizzle swz =
-      sw128 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B;
+  const CUtensorMapSwizzle swz = sw128 ? CU_TENSOR_MAP_SWIZZLE_128B : CU_TENSOR_MAP_SWIZZLE_64B;
   if (hw_fp4) {
     FUSED_EP_CHECK(reinterpret_cast<uintptr_t>(ptr) % 32 == 0,
-                "16U4_ALIGN16B weight pointer must be 32-byte aligned");
-    FUSED_EP_CHECK(k_bytes % 64 == 0, "16U4_ALIGN16B weight row stride must be a multiple of 64 bytes");
+                   "16U4_ALIGN16B weight pointer must be 32-byte aligned");
+    FUSED_EP_CHECK(k_bytes % 64 == 0,
+                   "16U4_ALIGN16B weight row stride must be a multiple of 64 bytes");
   }
   CU_OK(get_encode_tiled()(&m, dtype, 2, const_cast<void*>(ptr), dims, strides, box, es,
                            CU_TENSOR_MAP_INTERLEAVE_NONE, swz, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
@@ -338,20 +338,18 @@ static fe::SymOffsets compute_offsets(int W, int EL, int H, int TOPK, int TCAP, 
   return o;
 }
 
-
-
 template <fe::ActDtype kAct, bool kFold = true, bool kHwUnpack = false>
 static void configure_mid64_smem() {
   FUSED_EP_CUDA_CHECK(cudaFuncSetAttribute(fe::fused_ep_mid64_kernel<kAct, kFold, kHwUnpack>,
-                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      fe::FusedEpMid64Geo<kAct, kHwUnpack>::kSmemBytes));
+                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           fe::FusedEpMid64Geo<kAct, kHwUnpack>::kSmemBytes));
 }
 
 template <bool kFold = true>
 static void configure_mid128_smem() {
   FUSED_EP_CUDA_CHECK(cudaFuncSetAttribute(fe::fused_ep_mid128_kernel<kFold>,
-                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      fe::FusedEpMid128Geo::kSmemBytes));
+                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           fe::FusedEpMid128Geo::kSmemBytes));
 }
 
 // tma128 SMEM configured in fused_ep_tma128::configure_all_smem()
@@ -359,11 +357,9 @@ static void configure_mid128_smem() {
 template <fe::ActDtype kAct>
 static void configure_fast160_smem() {
   FUSED_EP_CUDA_CHECK(cudaFuncSetAttribute(fe::fused_ep_fast160_kernel<kAct>,
-                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      fe::FusedEpFast160Geo<kAct>::kSmemBytes));
+                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                           fe::FusedEpFast160Geo<kAct>::kSmemBytes));
 }
-
-
 
 static constexpr double kDefaultFastBar1ThresholdGbps = 15.0;
 
@@ -390,9 +386,9 @@ struct TopologyClassification {
   int default_p2p_gate = -1;
 };
 
-static TopologyClassification classify_topology_impl(
-    int world, int rank, int lsa_mask, int n_gin_ctx,
-    double cross_socket_bar1_gbps, double fast_bar1_thresh_gbps) {
+static TopologyClassification classify_topology_impl(int world, int rank, int lsa_mask,
+                                                     int n_gin_ctx, double cross_socket_bar1_gbps,
+                                                     double fast_bar1_thresh_gbps) {
   TopologyClassification topo{};
   topo.world = world;
   topo.rank = rank;
@@ -410,8 +406,8 @@ static TopologyClassification classify_topology_impl(
           : 0.0;
 
   const bool all_lsa = ((lsa_u & all_rem) == all_rem);
-  topo.fast_8g_bar1 = (world >= 8) && all_lsa &&
-                      (topo.cross_socket_bar1_gbps >= fast_bar1_thresh_gbps);
+  topo.fast_8g_bar1 =
+      (world >= 8) && all_lsa && (topo.cross_socket_bar1_gbps >= fast_bar1_thresh_gbps);
 
   if (world <= 1) {
     topo.selected_transport = "all_lsa_bar1";
@@ -449,21 +445,18 @@ static TopologyClassification classify_topology_impl(
   return topo;
 }
 
-static std::string build_unsupported_topology_message(
-    const TopologyClassification& topo, double fast_bar1_thresh_gbps) {
+static std::string build_unsupported_topology_message(const TopologyClassification& topo,
+                                                      double fast_bar1_thresh_gbps) {
   std::ostringstream oss;
-  oss << "Unsupported v10_ep topology on rank=" << topo.rank
-      << " (world=" << topo.world
-      << ", lsa_domain_size=" << topo.lsa_domain_size
-      << ", lsa_mask=0x" << std::hex << topo.lsa_mask << std::dec
-      << ", has_gin=" << (topo.has_gin ? "true" : "false")
-      << ", n_gin_ctx=" << topo.n_gin_ctx
-      << ", cross_socket_bar1_gbps=" << std::fixed << std::setprecision(2)
-      << topo.cross_socket_bar1_gbps
+  oss << "Unsupported v10_ep topology on rank=" << topo.rank << " (world=" << topo.world
+      << ", lsa_domain_size=" << topo.lsa_domain_size << ", lsa_mask=0x" << std::hex
+      << topo.lsa_mask << std::dec << ", has_gin=" << (topo.has_gin ? "true" : "false")
+      << ", n_gin_ctx=" << topo.n_gin_ctx << ", cross_socket_bar1_gbps=" << std::fixed
+      << std::setprecision(2) << topo.cross_socket_bar1_gbps
       << " GB/s, fast_8g_threshold=" << fast_bar1_thresh_gbps << " GB/s): ";
   if (topo.world > topo.lsa_domain_size) {
-    oss << "world (" << topo.world << ") exceeds LSA P2P domain size ("
-        << topo.lsa_domain_size << ") and GDAKI GIN is unavailable (NCCL_GIN_TYPE_NONE). ";
+    oss << "world (" << topo.world << ") exceeds LSA P2P domain size (" << topo.lsa_domain_size
+        << ") and GDAKI GIN is unavailable (NCCL_GIN_TYPE_NONE). ";
   } else {
     oss << "cross-socket BAR1 P2P bandwidth (" << std::fixed << std::setprecision(2)
         << topo.cross_socket_bar1_gbps << " GB/s) is below the fast 8G PEX threshold ("
@@ -476,28 +469,33 @@ static std::string build_unsupported_topology_message(
   return oss.str();
 }
 
-static fe::ReturnCodec resolve_return_codec_impl(
-    int64_t tile_mode, int64_t world, int64_t rank, uint32_t gmask,
-    int64_t return_codec, bool allow_lossy_return, bool* out_use_fp6) {
-  FUSED_EP_CHECK(return_codec >= int64_t(fe::ReturnCodec::kLosslessAuto) &&
-                  return_codec <= int64_t(fe::ReturnCodec::kLossyFp6E2M3),
-              "Invalid return_codec=", return_codec,
-              "; expected kLosslessAuto(-1), kLosslessBf16(0), kLosslessInt8(1), or kLossyFp6E2M3(2)");
+static fe::ReturnCodec resolve_return_codec_impl(int64_t tile_mode, int64_t world, int64_t rank,
+                                                 uint32_t gmask, int64_t return_codec,
+                                                 bool allow_lossy_return, bool* out_use_fp6) {
+  FUSED_EP_CHECK(
+      return_codec >= int64_t(fe::ReturnCodec::kLosslessAuto) &&
+          return_codec <= int64_t(fe::ReturnCodec::kLossyFp6E2M3),
+      "Invalid return_codec=", return_codec,
+      "; expected kLosslessAuto(-1), kLosslessBf16(0), kLosslessInt8(1), or kLossyFp6E2M3(2)");
   const fe::ReturnCodec req = static_cast<fe::ReturnCodec>(return_codec);
   const bool want_fp6 = (req == fe::ReturnCodec::kLossyFp6E2M3);
   if (want_fp6) {
     FUSED_EP_CHECK(allow_lossy_return,
-                "ReturnCodec::kLossyFp6E2M3 requires explicit allow_lossy_return=True opt-in");
+                   "ReturnCodec::kLossyFp6E2M3 requires explicit allow_lossy_return=True opt-in");
     const uint32_t all_rem = ((1u << world) - 1u) & ~(1u << rank);
     const bool is_all_gin = (gmask != 0u) && (gmask == all_rem);
     if (tile_mode == 9) {
-      FUSED_EP_CHECK(is_all_gin,
-                  "ReturnCodec::kLossyFp6E2M3 on tile_mode=tma160 (9) requires all_gin transport "
-                  "(got gin_mask=0x", std::hex, gmask, ", all_rem=0x", all_rem, std::dec, ")");
+      FUSED_EP_CHECK(
+          is_all_gin,
+          "ReturnCodec::kLossyFp6E2M3 on tile_mode=tma160 (9) requires all_gin transport "
+          "(got gin_mask=0x",
+          std::hex, gmask, ", all_rem=0x", all_rem, std::dec, ")");
     } else if (tile_mode != 5 && tile_mode != 10) {
-      FUSED_EP_CHECK(false,
-                  "ReturnCodec::kLossyFp6E2M3 is only supported on tma128(5), tma160(9, all_gin), "
-                  "and tma256(10); got tile_mode=", tile_mode);
+      FUSED_EP_CHECK(
+          false,
+          "ReturnCodec::kLossyFp6E2M3 is only supported on tma128(5), tma160(9, all_gin), "
+          "and tma256(10); got tile_mode=",
+          tile_mode);
     }
     if (out_use_fp6) *out_use_fp6 = true;
     return fe::ReturnCodec::kLossyFp6E2M3;
@@ -507,10 +505,10 @@ static fe::ReturnCodec resolve_return_codec_impl(
   const fe::ReturnCodec native_lossless =
       tile_uses_bf16 ? fe::ReturnCodec::kLosslessBf16 : fe::ReturnCodec::kLosslessInt8;
   if (req != fe::ReturnCodec::kLosslessAuto && req != native_lossless) {
-    FUSED_EP_CHECK(false,
-                "Explicit return_codec=", return_codec, " is unsupported on tile_mode=", tile_mode,
-                " (world=", world, "); native lossless codec is ", int(native_lossless),
-                " (pass ReturnCodec::kLosslessAuto(-1) for automatic lossless selection)");
+    FUSED_EP_CHECK(false, "Explicit return_codec=", return_codec,
+                   " is unsupported on tile_mode=", tile_mode, " (world=", world,
+                   "); native lossless codec is ", int(native_lossless),
+                   " (pass ReturnCodec::kLosslessAuto(-1) for automatic lossless selection)");
   }
   return native_lossless;
 }
@@ -576,9 +574,9 @@ static void release_session_comm_only(UnifiedSession* s) {
 }
 
 static ffi::Map<ffi::String, ffi::Any> topology_to_map(const TopologyClassification& t,
-                                   fe::ReturnCodec last_codec,
-                                   int last_tile_mode = -1,
-                                   bool last_fp8_hw_unpack = false) {
+                                                       fe::ReturnCodec last_codec,
+                                                       int last_tile_mode = -1,
+                                                       bool last_fp8_hw_unpack = false) {
   ffi::Map<ffi::String, ffi::Any> d;
   d.Set(ffi::String("world"), int64_t(t.world));
   d.Set(ffi::String("rank"), int64_t(t.rank));
@@ -602,7 +600,10 @@ void destroy_session(int64_t handle) {
   if (it == g_sessions.end()) return;
   UnifiedSession* s = it->second;
   g_sessions.erase(it);
-  if (s->closed) { delete s; return; }
+  if (s->closed) {
+    delete s;
+    return;
+  }
   ffi::CUDADeviceGuard guard(s->device);
   cudaDeviceSynchronize();
   cudaFree(s->x_stage);
@@ -639,26 +640,28 @@ void destroy_session(int64_t handle) {
   delete s;
 }
 
-void stage_bf16(int64_t handle, TensorView x_bf16, TensorView topk_ids,
-                TensorView topk_w, int64_t act_dtype) {
+void stage_bf16(int64_t handle, TensorView x_bf16, TensorView topk_ids, TensorView topk_w,
+                int64_t act_dtype) {
   auto it = g_sessions.find(handle);
   FUSED_EP_CHECK(it != g_sessions.end(), "invalid UnifiedSession handle");
   UnifiedSession* s = it->second;
   ffi::CUDADeviceGuard guard(s->device);
-  FUSED_EP_CHECK(tv_is_cuda(x_bf16) && tv_device_id(x_bf16) == s->device &&
-                  tv_is_contiguous(x_bf16) && tv_is_bf16(x_bf16) &&
-                  x_bf16.ndim() == 2 && x_bf16.size(1) == s->H,
-              "stage_bf16: x_bf16 must be contiguous CUDA bf16 [T, H] on session device ", s->device);
+  FUSED_EP_CHECK(
+      tv_is_cuda(x_bf16) && tv_device_id(x_bf16) == s->device && tv_is_contiguous(x_bf16) &&
+          tv_is_bf16(x_bf16) && x_bf16.ndim() == 2 && x_bf16.size(1) == s->H,
+      "stage_bf16: x_bf16 must be contiguous CUDA bf16 [T, H] on session device ", s->device);
   const int T = int(x_bf16.size(0));
   FUSED_EP_CHECK(T >= 0 && T <= s->TCAP, "T out of range");
   FUSED_EP_CHECK(tv_is_cuda(topk_ids) && tv_device_id(topk_ids) == s->device &&
-                  tv_is_contiguous(topk_ids) && tv_is_int64(topk_ids) &&
-                  topk_ids.ndim() == 2 && topk_ids.size(0) == T && topk_ids.size(1) == s->TOPK,
-              "stage_bf16: topk_ids must be contiguous CUDA int64 [T, TOPK] on session device ", s->device);
+                     tv_is_contiguous(topk_ids) && tv_is_int64(topk_ids) && topk_ids.ndim() == 2 &&
+                     topk_ids.size(0) == T && topk_ids.size(1) == s->TOPK,
+                 "stage_bf16: topk_ids must be contiguous CUDA int64 [T, TOPK] on session device ",
+                 s->device);
   FUSED_EP_CHECK(tv_is_cuda(topk_w) && tv_device_id(topk_w) == s->device &&
-                  tv_is_contiguous(topk_w) && tv_is_fp32(topk_w) &&
-                  topk_w.ndim() == 2 && topk_w.size(0) == T && topk_w.size(1) == s->TOPK,
-              "stage_bf16: topk_w must be contiguous CUDA float32 [T, TOPK] on session device ", s->device);
+                     tv_is_contiguous(topk_w) && tv_is_fp32(topk_w) && topk_w.ndim() == 2 &&
+                     topk_w.size(0) == T && topk_w.size(1) == s->TOPK,
+                 "stage_bf16: topk_w must be contiguous CUDA float32 [T, TOPK] on session device ",
+                 s->device);
   if (act_dtype == 1) FUSED_EP_CHECK(s->support_w4a8, "session created with support_w4a8=0");
   s->last_staged_T = T;
   s->last_staged_act_dtype = int(act_dtype);
@@ -673,29 +676,29 @@ void stage_bf16(int64_t handle, TensorView x_bf16, TensorView topk_ids,
   if (act_dtype == 1) {
     fe::quant_stage_kernel<fe::ActDtype::kFP8><<<blocks, threads, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr()), s->x_stage, s->x_sf_stage,
-        reinterpret_cast<const int64_t*>(topk_ids.data_ptr()), reinterpret_cast<const float*>(topk_w.data_ptr()), s->topk_ids_stage, s->topk_w_stage,
-        T, s->H, s->TOPK, 1);
+        reinterpret_cast<const int64_t*>(topk_ids.data_ptr()),
+        reinterpret_cast<const float*>(topk_w.data_ptr()), s->topk_ids_stage, s->topk_w_stage, T,
+        s->H, s->TOPK, 1);
   } else {
     fe::quant_stage_kernel<fe::ActDtype::kMXFP4><<<blocks, threads, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr()), s->x_stage, s->x_sf_stage,
-        reinterpret_cast<const int64_t*>(topk_ids.data_ptr()), reinterpret_cast<const float*>(topk_w.data_ptr()), s->topk_ids_stage, s->topk_w_stage,
-        T, s->H, s->TOPK, 1);
+        reinterpret_cast<const int64_t*>(topk_ids.data_ptr()),
+        reinterpret_cast<const float*>(topk_w.data_ptr()), s->topk_ids_stage, s->topk_w_stage, T,
+        s->H, s->TOPK, 1);
   }
   FUSED_EP_CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
-                     TensorView topk_ids, TensorView topk_w, TensorView out,
-                     TensorView w1_fp4, TensorView w2_fp4, TensorView w1_sfb,
-                     TensorView w2_sfb, int64_t act_dtype, int64_t scale_layout,
+void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf, TensorView topk_ids,
+                     TensorView topk_w, TensorView out, TensorView w1_fp4, TensorView w2_fp4,
+                     TensorView w1_sfb, TensorView w2_sfb, int64_t act_dtype, int64_t scale_layout,
                      int64_t gin_mask, int64_t k_sub, int64_t lag, int64_t skew_cpi,
-                     int64_t ret_batch, double swiglu_limit, double routed_scale,
-                     int64_t record_ts, int64_t use_staged, int64_t comm_per_gin,
-                     int64_t comm_per_lsa, int64_t tile_mode, int64_t n_comm_lsa,
-                     int64_t pf0_bytes, int64_t fused_bf16, int64_t zero_barrier,
-                     ffi::Optional<TensorView> expert_remap,
-                     int64_t p2p_gate, int64_t return_codec, bool allow_lossy_return,
-                     int64_t tokens_bound, int64_t fp8_unpack_mode) {
+                     int64_t ret_batch, double swiglu_limit, double routed_scale, int64_t record_ts,
+                     int64_t use_staged, int64_t comm_per_gin, int64_t comm_per_lsa,
+                     int64_t tile_mode, int64_t n_comm_lsa, int64_t pf0_bytes, int64_t fused_bf16,
+                     int64_t zero_barrier, ffi::Optional<TensorView> expert_remap, int64_t p2p_gate,
+                     int64_t return_codec, bool allow_lossy_return, int64_t tokens_bound,
+                     int64_t fp8_unpack_mode) {
   auto it = g_sessions.find(handle);
   FUSED_EP_CHECK(it != g_sessions.end(), "invalid UnifiedSession handle");
   UnifiedSession* s = it->second;
@@ -703,32 +706,34 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
 
   const int T = int(out.size(0));
   FUSED_EP_CHECK(T >= 0 && T <= s->TCAP, "T=", T, " out of [0, ", s->TCAP, "]");
-  FUSED_EP_CHECK(tv_is_cuda(out) && tv_device_id(out) == s->device &&
-                  tv_is_contiguous(out) && tv_is_bf16(out) && out.ndim() == 2 &&
-                  out.size(1) == s->H,
-              "out must be contiguous CUDA bf16 [T, H] on session device ", s->device);
+  FUSED_EP_CHECK(tv_is_cuda(out) && tv_device_id(out) == s->device && tv_is_contiguous(out) &&
+                     tv_is_bf16(out) && out.ndim() == 2 && out.size(1) == s->H,
+                 "out must be contiguous CUDA bf16 [T, H] on session device ", s->device);
   FUSED_EP_CHECK(act_dtype == 0 || act_dtype == 1, "act_dtype must be 0 (MXFP4) or 1 (FP8)");
   if (act_dtype == 1) FUSED_EP_CHECK(s->support_w4a8, "session created with support_w4a8=0");
-  FUSED_EP_CHECK(k_sub >= 1 && k_sub <= fe::kMaxSub && s->EL % k_sub == 0,
-              "k_sub=", k_sub, " invalid for EL=", s->EL);
+  FUSED_EP_CHECK(k_sub >= 1 && k_sub <= fe::kMaxSub && s->EL % k_sub == 0, "k_sub=", k_sub,
+                 " invalid for EL=", s->EL);
 
   const uint32_t gmask = uint32_t(gin_mask) & ((1u << s->world) - 1u) & ~(1u << s->rank);
   const bool has_gin = (gmask != 0u);
   if (has_gin) {
-    FUSED_EP_CHECK(s->n_gin_ctx >= 1, "GIN requested (gin_mask=", gin_mask, ") but GIN unavailable");
+    FUSED_EP_CHECK(s->n_gin_ctx >= 1, "GIN requested (gin_mask=", gin_mask,
+                   ") but GIN unavailable");
     if (s->gin_k_sub != 0) {
       FUSED_EP_CHECK(s->gin_k_sub == int(k_sub),
-                  "k_sub cannot change across GIN calls in the same session (was ", s->gin_k_sub,
-                  ", got ", k_sub, ")");
+                     "k_sub cannot change across GIN calls in the same session (was ", s->gin_k_sub,
+                     ", got ", k_sub, ")");
     }
   }
   FUSED_EP_CHECK(tile_mode >= 0 && tile_mode <= 10, "invalid tile_mode: ", tile_mode);
   if (tile_mode == 8) {
     FUSED_EP_CHECK(!has_gin, "TileMode::kFast160 requires pure LSA (gin_mask==0)");
-    FUSED_EP_CHECK(s->H % 256 == 0 && s->I % 128 == 0, "TileMode::kFast160 requires H%256==0, I%128==0");
+    FUSED_EP_CHECK(s->H % 256 == 0 && s->I % 128 == 0,
+                   "TileMode::kFast160 requires H%256==0, I%128==0");
   }
   if (tile_mode == 5 || tile_mode == 9 || tile_mode == 10) {
-    FUSED_EP_CHECK(s->H % 256 == 0 && s->I % 128 == 0, "TileMode::kTmaX128/kTma160/kTmaX256 requires H%256==0, I%128==0");
+    FUSED_EP_CHECK(s->H % 256 == 0 && s->I % 128 == 0,
+                   "TileMode::kTmaX128/kTma160/kTmaX256 requires H%256==0, I%128==0");
     if (s->x_pool == nullptr) {
       const size_t x_row_max = s->support_w4a8 ? size_t(s->H) : size_t(s->H / 2);
       const size_t xsf_w = size_t(fe::inter_s_words(s->H));
@@ -744,11 +749,13 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
   if (tile_mode == 1 || tile_mode == 2) {
     FUSED_EP_CHECK(!has_gin, "TileMode::kSmall128 requires pure LSA (gin_mask==0)");
     FUSED_EP_CHECK(T <= fe::kSmallMaxT, "TileMode::kSmall128 requires T <= ", fe::kSmallMaxT);
-    FUSED_EP_CHECK(s->H % 256 == 0 && s->I % 256 == 0, "TileMode::kSmall128 requires H,I % 256 == 0");
+    FUSED_EP_CHECK(s->H % 256 == 0 && s->I % 256 == 0,
+                   "TileMode::kSmall128 requires H,I % 256 == 0");
   }
   if (tile_mode == 3 || tile_mode == 4 || tile_mode == 6 || tile_mode == 7) {
     FUSED_EP_CHECK(!has_gin, "TileMode::kMid64/kMid128 requires pure LSA (gin_mask==0)");
-    FUSED_EP_CHECK(s->H % 256 == 0 && s->I % 256 == 0, "TileMode::kMid64/kMid128 requires H,I % 256 == 0");
+    FUSED_EP_CHECK(s->H % 256 == 0 && s->I % 256 == 0,
+                   "TileMode::kMid64/kMid128 requires H,I % 256 == 0");
     if (tile_mode == 6 || tile_mode == 7) {
       FUSED_EP_CHECK(act_dtype == 0, "TileMode::kMid128 currently supports act_dtype==0 (MXFP4)");
     }
@@ -757,64 +764,65 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
     if (d == s->rank) continue;
     if (((gmask >> d) & 1u) == 0u) {
       FUSED_EP_CHECK(s->peer_lsa[d] != nullptr, "peer ", d, " marked as LSA (gin_mask=", gin_mask,
-                  ") but is not LSA-reachable (lsa_mask=", s->lsa_mask, ")");
+                     ") but is not LSA-reachable (lsa_mask=", s->lsa_mask, ")");
     }
   }
   bool use_fp6_ret = false;
   const fe::ReturnCodec active_codec = resolve_return_codec_impl(
       tile_mode, s->world, s->rank, gmask, return_codec, allow_lossy_return, &use_fp6_ret);
-  FUSED_EP_CHECK(scale_layout == 0 || scale_layout == 1,
-              "scale_layout must be 0 or 1; got ", scale_layout);
-  FUSED_EP_CHECK(tv_is_cuda(w1_fp4) && tv_is_cuda(w2_fp4) && tv_is_cuda(w1_sfb) && tv_is_cuda(w2_sfb),
-              "weights and scales must be CUDA tensors");
+  FUSED_EP_CHECK(scale_layout == 0 || scale_layout == 1, "scale_layout must be 0 or 1; got ",
+                 scale_layout);
+  FUSED_EP_CHECK(
+      tv_is_cuda(w1_fp4) && tv_is_cuda(w2_fp4) && tv_is_cuda(w1_sfb) && tv_is_cuda(w2_sfb),
+      "weights and scales must be CUDA tensors");
   FUSED_EP_CHECK(tv_device_id(w1_fp4) == s->device && tv_device_id(w2_fp4) == s->device &&
-                  tv_device_id(w1_sfb) == s->device && tv_device_id(w2_sfb) == s->device &&
-                  tv_device_id(out) == s->device,
-              "all EP tensors must reside on session CUDA device ", s->device);
-  FUSED_EP_CHECK(tv_is_contiguous(w1_fp4) && tv_is_contiguous(w2_fp4) &&
-                  tv_is_contiguous(w1_sfb) && tv_is_contiguous(w2_sfb),
-              "weights and scales must be contiguous CUDA tensors");
+                     tv_device_id(w1_sfb) == s->device && tv_device_id(w2_sfb) == s->device &&
+                     tv_device_id(out) == s->device,
+                 "all EP tensors must reside on session CUDA device ", s->device);
+  FUSED_EP_CHECK(tv_is_contiguous(w1_fp4) && tv_is_contiguous(w2_fp4) && tv_is_contiguous(w1_sfb) &&
+                     tv_is_contiguous(w2_sfb),
+                 "weights and scales must be contiguous CUDA tensors");
   FUSED_EP_CHECK(int64_t(w1_fp4.numel()) * int64_t(tv_elem_bytes(w1_fp4)) >=
-                  int64_t(s->EL) * 2 * s->I * (s->H / 2),
-              "w1_fp4 byte storage too small for EL=", s->EL);
+                     int64_t(s->EL) * 2 * s->I * (s->H / 2),
+                 "w1_fp4 byte storage too small for EL=", s->EL);
   FUSED_EP_CHECK(int64_t(w2_fp4.numel()) * int64_t(tv_elem_bytes(w2_fp4)) >=
-                  int64_t(s->EL) * s->H * (s->I / 2),
-              "w2_fp4 byte storage too small for EL=", s->EL);
+                     int64_t(s->EL) * s->H * (s->I / 2),
+                 "w2_fp4 byte storage too small for EL=", s->EL);
   FUSED_EP_CHECK(s->world == 1 || tokens_bound >= 0,
-              "Multi-rank EP requires collective tokens_bound >= 0 (got ", tokens_bound, ")");
+                 "Multi-rank EP requires collective tokens_bound >= 0 (got ", tokens_bound, ")");
   if (tokens_bound >= 0) {
-    FUSED_EP_CHECK(T <= tokens_bound && tokens_bound <= s->TCAP,
-                "T=", T, " must be <= tokens_bound=", tokens_bound, " <= TCAP=", s->TCAP);
+    FUSED_EP_CHECK(T <= tokens_bound && tokens_bound <= s->TCAP, "T=", T,
+                   " must be <= tokens_bound=", tokens_bound, " <= TCAP=", s->TCAP);
   }
 
   fe::FusedEpArgs a{};
   if (fused_bf16) {
     FUSED_EP_CHECK(!has_gin, "fused_bf16 in-kernel quant requires pure LSA (gin_mask==0)");
     FUSED_EP_CHECK(tile_mode != 5 && tile_mode != 8 && tile_mode != 9 && tile_mode != 10,
-                "fused_bf16 not supported for fast160/tma128/tma160/tma256");
-    FUSED_EP_CHECK(tv_is_cuda(x_act) && tv_device_id(x_act) == s->device && tv_is_contiguous(x_act) &&
-                    tv_is_bf16(x_act) && x_act.ndim() == 2 &&
-                    x_act.size(0) == T && x_act.size(1) == s->H,
-                "fused_bf16 x_bf16 must be contiguous CUDA bf16 [T, H] on session device");
+                   "fused_bf16 not supported for fast160/tma128/tma160/tma256");
+    FUSED_EP_CHECK(tv_is_cuda(x_act) && tv_device_id(x_act) == s->device &&
+                       tv_is_contiguous(x_act) && tv_is_bf16(x_act) && x_act.ndim() == 2 &&
+                       x_act.size(0) == T && x_act.size(1) == s->H,
+                   "fused_bf16 x_bf16 must be contiguous CUDA bf16 [T, H] on session device");
     FUSED_EP_CHECK(tv_is_cuda(topk_ids) && tv_device_id(topk_ids) == s->device &&
-                    tv_is_contiguous(topk_ids) && tv_is_int64(topk_ids) &&
-                    topk_ids.ndim() == 2 && topk_ids.size(0) == T && topk_ids.size(1) == s->TOPK,
-                "topk_ids must be contiguous CUDA int64 [T, TOPK] on session device");
+                       tv_is_contiguous(topk_ids) && tv_is_int64(topk_ids) &&
+                       topk_ids.ndim() == 2 && topk_ids.size(0) == T && topk_ids.size(1) == s->TOPK,
+                   "topk_ids must be contiguous CUDA int64 [T, TOPK] on session device");
     FUSED_EP_CHECK(tv_is_cuda(topk_w) && tv_device_id(topk_w) == s->device &&
-                    tv_is_contiguous(topk_w) && tv_is_fp32(topk_w) &&
-                    topk_w.ndim() == 2 && topk_w.size(0) == T && topk_w.size(1) == s->TOPK,
-                "topk_w must be contiguous CUDA float32 [T, TOPK] on session device");
+                       tv_is_contiguous(topk_w) && tv_is_fp32(topk_w) && topk_w.ndim() == 2 &&
+                       topk_w.size(0) == T && topk_w.size(1) == s->TOPK,
+                   "topk_w must be contiguous CUDA float32 [T, TOPK] on session device");
     a.x_bf16 = reinterpret_cast<const __nv_bfloat16*>(x_act.data_ptr());
     a.x_act = nullptr;
     a.x_sf = nullptr;
     a.topk_ids = reinterpret_cast<const int64_t*>(topk_ids.data_ptr());
     a.topk_w = reinterpret_cast<const float*>(topk_w.data_ptr());
   } else if (use_staged) {
-    FUSED_EP_CHECK(T == s->last_staged_T,
-                "staged BF16 launch out.size(0)=", T, " != last_staged_T=", s->last_staged_T);
+    FUSED_EP_CHECK(T == s->last_staged_T, "staged BF16 launch out.size(0)=", T,
+                   " != last_staged_T=", s->last_staged_T);
     FUSED_EP_CHECK(s->last_staged_act_dtype == int(act_dtype),
-                "staged BF16 act_dtype mismatch: staged=", s->last_staged_act_dtype,
-                ", launch=", act_dtype);
+                   "staged BF16 act_dtype mismatch: staged=", s->last_staged_act_dtype,
+                   ", launch=", act_dtype);
     a.x_bf16 = nullptr;
     a.x_act = s->x_stage;
     a.x_sf = s->x_sf_stage;
@@ -822,20 +830,22 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
     a.topk_w = s->topk_w_stage;
   } else {
     const int64_t x_row = (act_dtype == 1) ? s->H : (s->H / 2);
-    FUSED_EP_CHECK(tv_is_cuda(x_act) && tv_device_id(x_act) == s->device && tv_is_contiguous(x_act) &&
-                    int64_t(x_act.numel()) * int64_t(tv_elem_bytes(x_act)) >= int64_t(T) * x_row,
-                "x_act must be contiguous CUDA tensor on session device with >= T*x_row bytes");
-    FUSED_EP_CHECK(tv_is_cuda(x_sf) && tv_device_id(x_sf) == s->device && tv_is_contiguous(x_sf) &&
-                    int64_t(x_sf.numel()) * int64_t(tv_elem_bytes(x_sf)) >= int64_t(T) * (s->H / 32),
-                "x_sf must be contiguous CUDA tensor on session device with >= T*(H/32) bytes");
+    FUSED_EP_CHECK(tv_is_cuda(x_act) && tv_device_id(x_act) == s->device &&
+                       tv_is_contiguous(x_act) &&
+                       int64_t(x_act.numel()) * int64_t(tv_elem_bytes(x_act)) >= int64_t(T) * x_row,
+                   "x_act must be contiguous CUDA tensor on session device with >= T*x_row bytes");
+    FUSED_EP_CHECK(
+        tv_is_cuda(x_sf) && tv_device_id(x_sf) == s->device && tv_is_contiguous(x_sf) &&
+            int64_t(x_sf.numel()) * int64_t(tv_elem_bytes(x_sf)) >= int64_t(T) * (s->H / 32),
+        "x_sf must be contiguous CUDA tensor on session device with >= T*(H/32) bytes");
     FUSED_EP_CHECK(tv_is_cuda(topk_ids) && tv_device_id(topk_ids) == s->device &&
-                    tv_is_contiguous(topk_ids) && tv_is_int64(topk_ids) &&
-                    topk_ids.ndim() == 2 && topk_ids.size(0) == T && topk_ids.size(1) == s->TOPK,
-                "topk_ids must be contiguous CUDA int64 [T, TOPK] on session device");
+                       tv_is_contiguous(topk_ids) && tv_is_int64(topk_ids) &&
+                       topk_ids.ndim() == 2 && topk_ids.size(0) == T && topk_ids.size(1) == s->TOPK,
+                   "topk_ids must be contiguous CUDA int64 [T, TOPK] on session device");
     FUSED_EP_CHECK(tv_is_cuda(topk_w) && tv_device_id(topk_w) == s->device &&
-                    tv_is_contiguous(topk_w) && tv_is_fp32(topk_w) &&
-                    topk_w.ndim() == 2 && topk_w.size(0) == T && topk_w.size(1) == s->TOPK,
-                "topk_w must be contiguous CUDA float32 [T, TOPK] on session device");
+                       tv_is_contiguous(topk_w) && tv_is_fp32(topk_w) && topk_w.ndim() == 2 &&
+                       topk_w.size(0) == T && topk_w.size(1) == s->TOPK,
+                   "topk_w must be contiguous CUDA float32 [T, TOPK] on session device");
     a.x_bf16 = nullptr;
     a.x_act = reinterpret_cast<const uint8_t*>(x_act.data_ptr());
     a.x_sf = reinterpret_cast<const uint8_t*>(x_sf.data_ptr());
@@ -844,19 +854,18 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
   }
   a.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
   if (expert_remap.has_value()) {
-    FUSED_EP_CHECK(expert_remap.value().numel() == s->logical_E,
-                "expert_remap length ", expert_remap.value().numel(),
-                " != session logical_E=", s->logical_E);
-    FUSED_EP_CHECK(tv_is_cuda(expert_remap.value()) && tv_device_id(expert_remap.value()) == s->device &&
-                    tv_is_contiguous(expert_remap.value()) &&
-                    tv_is_int32(expert_remap.value()),
-                "expert_remap must be contiguous CUDA int32 tensor on session device ", s->device);
+    FUSED_EP_CHECK(expert_remap.value().numel() == s->logical_E, "expert_remap length ",
+                   expert_remap.value().numel(), " != session logical_E=", s->logical_E);
+    FUSED_EP_CHECK(
+        tv_is_cuda(expert_remap.value()) && tv_device_id(expert_remap.value()) == s->device &&
+            tv_is_contiguous(expert_remap.value()) && tv_is_int32(expert_remap.value()),
+        "expert_remap must be contiguous CUDA int32 tensor on session device ", s->device);
     a.expert_remap = reinterpret_cast<const int32_t*>(expert_remap.value().data_ptr());
     a.remap_len = int(expert_remap.value().numel());
   } else {
-    FUSED_EP_CHECK(s->logical_E == s->E,
-                "Padded EP session (logical_E=", s->logical_E, " != physical E=", s->E,
-                ") requires an explicit int32[logical_E] expert_remap tensor");
+    FUSED_EP_CHECK(s->logical_E == s->E, "Padded EP session (logical_E=", s->logical_E,
+                   " != physical E=", s->E,
+                   ") requires an explicit int32[logical_E] expert_remap tensor");
     a.expert_remap = nullptr;
     a.remap_len = 0;
   }
@@ -873,11 +882,11 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
     a.w2s_stride_u32 = size_t(s->H) * (s->I / 32) / 4;
   }
   FUSED_EP_CHECK(size_t(w1_sfb.numel()) * size_t(tv_elem_bytes(w1_sfb)) >=
-                  size_t(s->EL) * a.w1s_stride_u32 * sizeof(uint32_t),
-              "w1_sfb byte storage too small for EL=", s->EL, ", scale_layout=", scale_layout);
+                     size_t(s->EL) * a.w1s_stride_u32 * sizeof(uint32_t),
+                 "w1_sfb byte storage too small for EL=", s->EL, ", scale_layout=", scale_layout);
   FUSED_EP_CHECK(size_t(w2_sfb.numel()) * size_t(tv_elem_bytes(w2_sfb)) >=
-                  size_t(s->EL) * a.w2s_stride_u32 * sizeof(uint32_t),
-              "w2_sfb byte storage too small for EL=", s->EL, ", scale_layout=", scale_layout);
+                     size_t(s->EL) * a.w2s_stride_u32 * sizeof(uint32_t),
+                 "w2_sfb byte storage too small for EL=", s->EL, ", scale_layout=", scale_layout);
 
   // Collective token bound (never diverge across ranks on heterogeneous local T!)
   const int64_t T_coll = (tokens_bound >= 0) ? tokens_bound : int64_t(T);
@@ -901,8 +910,10 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
   if (act_dtype == 1) {
     const char* env_p = nullptr;
     if (env_p && env_p[0]) {
-      if (env_p[0] == '0') use_prog_l256 = false;
-      else if (env_p[0] == '1') use_prog_l256 = true;
+      if (env_p[0] == '0')
+        use_prog_l256 = false;
+      else if (env_p[0] == '1')
+        use_prog_l256 = true;
     } else if (!has_gin) {
       use_prog_l256 = false;
     }
@@ -919,7 +930,8 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
     }
     return (s->sm_count <= 128 || s->I <= 1536 || (!has_gin && T_coll <= 512 && s->H <= 6144));
   }();
-  if (tile_mode == 0 || tile_mode == 3 || tile_mode == 4 || tile_mode == 5 || tile_mode == 6 || tile_mode == 7 || tile_mode == 8 || tile_mode == 9 || tile_mode == 10) {
+  if (tile_mode == 0 || tile_mode == 3 || tile_mode == 4 || tile_mode == 5 || tile_mode == 6 ||
+      tile_mode == 7 || tile_mode == 8 || tile_mode == 9 || tile_mode == 10) {
     const uint32_t tma_mode =
         (tile_mode == 6 || tile_mode == 7)
             ? 2u
@@ -927,13 +939,14 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
                    ? ((act_dtype == 1) ? (use_hw_unpack_fp8 ? 1u : 0u) : 2u)
                    : ((tile_mode == 5 || tile_mode == 9 || tile_mode == 10)
                           ? ((act_dtype == 1 && use_hw_unpack_fp8) ? 1u : 0u)
-                          : ((tile_mode == 0)
-                                 ? ((act_dtype == 1 && use_hw_unpack_l256) ? 1u : 0u)
-                                 : ((act_dtype == 1) ? 1u : 0u))));
-    const uint32_t box_m =
-        (tile_mode == 3 || tile_mode == 4)
-            ? 64u
-            : ((tile_mode == 5 || tile_mode == 6 || tile_mode == 7 || tile_mode == 8 || tile_mode == 9) ? 128u : 256u);
+                          : ((tile_mode == 0) ? ((act_dtype == 1 && use_hw_unpack_l256) ? 1u : 0u)
+                                              : ((act_dtype == 1) ? 1u : 0u))));
+    const uint32_t box_m = (tile_mode == 3 || tile_mode == 4)
+                               ? 64u
+                               : ((tile_mode == 5 || tile_mode == 6 || tile_mode == 7 ||
+                                   tile_mode == 8 || tile_mode == 9)
+                                      ? 128u
+                                      : 256u);
     a.w1_tmap = get_weight_tmap(w1_fp4.data_ptr(), uint64_t(s->EL) * 2 * s->I, uint64_t(s->H / 2),
                                 box_m, tma_mode);
     a.w2_tmap = get_weight_tmap(w2_fp4.data_ptr(), uint64_t(s->EL) * s->H, uint64_t(s->I / 2),
@@ -944,7 +957,8 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
       const uint64_t x_kbytes = (act_dtype == 1) ? uint64_t(s->H) : uint64_t(s->H / 2);
       const uint64_t i_kbytes = (act_dtype == 1) ? uint64_t(s->I) : uint64_t(s->I / 2);
       a.x_tmap = get_weight_tmap(s->x_pool, uint64_t(s->max_rows), x_kbytes, x_box_m, x_tma_mode);
-      a.inter_tmap = get_weight_tmap(s->inter, uint64_t(s->max_rows), i_kbytes, x_box_m, x_tma_mode);
+      a.inter_tmap =
+          get_weight_tmap(s->inter, uint64_t(s->max_rows), i_kbytes, x_box_m, x_tma_mode);
     }
   }
 
@@ -994,14 +1008,18 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
   a.gin_mask = gmask;
   a.comm_per_gin = int(comm_per_gin);
   a.comm_per_lsa = int(comm_per_lsa);
-  const int nc_cap = (tile_mode == 2) ? 4 : ((tile_mode == 1) ? fe::kSmallMaxComm : fe::kMaxCommLsa);
+  const int nc_cap =
+      (tile_mode == 2) ? 4 : ((tile_mode == 1) ? fe::kSmallMaxComm : fe::kMaxCommLsa);
   a.n_comm_lsa = std::max(1, std::min(nc_cap, int(n_comm_lsa)));
   a.pf0_bytes = int(pf0_bytes);
   a.ret_batch = int(ret_batch);
   a.swiglu_limit = float(swiglu_limit);
   a.routed_scale = float(routed_scale);
   a.record_ts = int(record_ts);
-  a.zero_barrier = (zero_barrier != 0 && (tile_mode == 0 || tile_mode == 5 || tile_mode == 9 || tile_mode == 10)) ? 1 : 0;
+  a.zero_barrier =
+      (zero_barrier != 0 && (tile_mode == 0 || tile_mode == 5 || tile_mode == 9 || tile_mode == 10))
+          ? 1
+          : 0;
   if (p2p_gate != -2) {
     a.p2p_gate = int(p2p_gate);
   } else {
@@ -1023,15 +1041,20 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
   if (act_dtype == 1) {
     const bool is_hw_only_fp8_tile = (tile_mode == 8);
     if (fp8_unpack_mode == 0 && is_hw_only_fp8_tile) {
-      FUSED_EP_CHECK(false,
-                  "Strict W4A8 SW unpack (fp8_unpack_mode=0) is unsupported on HW-only tile_mode=",
-                  tile_mode, "; use large256(0), small128(1/2), mid64(3/4), tma128(5), tma160(9), or tma256(10)");
+      FUSED_EP_CHECK(
+          false, "Strict W4A8 SW unpack (fp8_unpack_mode=0) is unsupported on HW-only tile_mode=",
+          tile_mode,
+          "; use large256(0), small128(1/2), mid64(3/4), tma128(5), tma160(9), or tma256(10)");
     }
-    if (tile_mode == 0) s->last_fp8_hw_unpack = use_hw_unpack_l256;
-    else if (tile_mode == 3 || tile_mode == 4 || tile_mode == 5 || tile_mode == 9 || tile_mode == 10)
+    if (tile_mode == 0)
+      s->last_fp8_hw_unpack = use_hw_unpack_l256;
+    else if (tile_mode == 3 || tile_mode == 4 || tile_mode == 5 || tile_mode == 9 ||
+             tile_mode == 10)
       s->last_fp8_hw_unpack = use_hw_unpack_fp8;
-    else if (is_hw_only_fp8_tile) s->last_fp8_hw_unpack = true;
-    else s->last_fp8_hw_unpack = false;
+    else if (is_hw_only_fp8_tile)
+      s->last_fp8_hw_unpack = true;
+    else
+      s->last_fp8_hw_unpack = false;
   } else {
     s->last_fp8_hw_unpack = false;
   }
@@ -1041,40 +1064,44 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
     if (act_dtype == 0) {
       const void* fn =
           nh2 ? reinterpret_cast<const void*>(fe::fused_ep_small128_kernel<fe::ActDtype::kMXFP4, 2>)
-              : reinterpret_cast<const void*>(fe::fused_ep_small128_kernel<fe::ActDtype::kMXFP4, 4>);
-      FUSED_EP_CUDA_CHECK(cudaLaunchCooperativeKernel(fn, dim3(s->sm_count), dim3(fe::kSmallThreads),
-                                                 params, 0, stream));
+              : reinterpret_cast<const void*>(
+                    fe::fused_ep_small128_kernel<fe::ActDtype::kMXFP4, 4>);
+      FUSED_EP_CUDA_CHECK(cudaLaunchCooperativeKernel(fn, dim3(s->sm_count),
+                                                      dim3(fe::kSmallThreads), params, 0, stream));
     } else {
       const void* fn =
           nh2 ? reinterpret_cast<const void*>(fe::fused_ep_small128_kernel<fe::ActDtype::kFP8, 2>)
               : reinterpret_cast<const void*>(fe::fused_ep_small128_kernel<fe::ActDtype::kFP8, 4>);
-      FUSED_EP_CUDA_CHECK(cudaLaunchCooperativeKernel(fn, dim3(s->sm_count), dim3(fe::kSmallThreads),
-                                                 params, 0, stream));
+      FUSED_EP_CUDA_CHECK(cudaLaunchCooperativeKernel(fn, dim3(s->sm_count),
+                                                      dim3(fe::kSmallThreads), params, 0, stream));
     }
     return;
   }
   if (tile_mode == 3 || tile_mode == 4) {
     const bool fold = (tile_mode == 3);
     if (act_dtype == 0) {
-      const void* fn =
-          fold ? reinterpret_cast<const void*>(fe::fused_ep_mid64_kernel<fe::ActDtype::kMXFP4, true, false>)
-               : reinterpret_cast<const void*>(fe::fused_ep_mid64_kernel<fe::ActDtype::kMXFP4, false, false>);
+      const void* fn = fold ? reinterpret_cast<const void*>(
+                                  fe::fused_ep_mid64_kernel<fe::ActDtype::kMXFP4, true, false>)
+                            : reinterpret_cast<const void*>(
+                                  fe::fused_ep_mid64_kernel<fe::ActDtype::kMXFP4, false, false>);
       const int occ = fold ? s->mid64_occ_fp4 : s->mid64_nf_occ_fp4;
       FUSED_EP_CUDA_CHECK(cudaLaunchCooperativeKernel(
           fn, dim3(occ * s->sm_count), dim3(fe::kMidThreads), params,
           fe::FusedEpMid64Geo<fe::ActDtype::kMXFP4, false>::kSmemBytes, stream));
     } else if (use_hw_unpack_fp8) {
-      const void* fn =
-          fold ? reinterpret_cast<const void*>(fe::fused_ep_mid64_kernel<fe::ActDtype::kFP8, true, true>)
-               : reinterpret_cast<const void*>(fe::fused_ep_mid64_kernel<fe::ActDtype::kFP8, false, true>);
+      const void* fn = fold ? reinterpret_cast<const void*>(
+                                  fe::fused_ep_mid64_kernel<fe::ActDtype::kFP8, true, true>)
+                            : reinterpret_cast<const void*>(
+                                  fe::fused_ep_mid64_kernel<fe::ActDtype::kFP8, false, true>);
       const int occ = fold ? s->mid64_occ_fp8_hw : s->mid64_nf_occ_fp8_hw;
       FUSED_EP_CUDA_CHECK(cudaLaunchCooperativeKernel(
           fn, dim3(occ * s->sm_count), dim3(fe::kMidThreads), params,
           fe::FusedEpMid64Geo<fe::ActDtype::kFP8, true>::kSmemBytes, stream));
     } else {
-      const void* fn =
-          fold ? reinterpret_cast<const void*>(fe::fused_ep_mid64_kernel<fe::ActDtype::kFP8, true, false>)
-               : reinterpret_cast<const void*>(fe::fused_ep_mid64_kernel<fe::ActDtype::kFP8, false, false>);
+      const void* fn = fold ? reinterpret_cast<const void*>(
+                                  fe::fused_ep_mid64_kernel<fe::ActDtype::kFP8, true, false>)
+                            : reinterpret_cast<const void*>(
+                                  fe::fused_ep_mid64_kernel<fe::ActDtype::kFP8, false, false>);
       const int occ = fold ? s->mid64_occ_fp8 : s->mid64_nf_occ_fp8;
       FUSED_EP_CUDA_CHECK(cudaLaunchCooperativeKernel(
           fn, dim3(occ * s->sm_count), dim3(fe::kMidThreads), params,
@@ -1087,9 +1114,9 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
     const void* fn = fold ? reinterpret_cast<const void*>(fe::fused_ep_mid128_kernel<true>)
                           : reinterpret_cast<const void*>(fe::fused_ep_mid128_kernel<false>);
     const int occ = fold ? s->mid128_occ_fp4 : s->mid128_nf_occ_fp4;
-    FUSED_EP_CUDA_CHECK(cudaLaunchCooperativeKernel(
-        fn, dim3(occ * s->sm_count), dim3(fe::kMidThreads), params,
-        fe::FusedEpMid128Geo::kSmemBytes, stream));
+    FUSED_EP_CUDA_CHECK(cudaLaunchCooperativeKernel(fn, dim3(occ * s->sm_count),
+                                                    dim3(fe::kMidThreads), params,
+                                                    fe::FusedEpMid128Geo::kSmemBytes, stream));
     return;
   }
   if (tile_mode == 8) {
@@ -1107,19 +1134,22 @@ void launch_fused_ep(int64_t handle, TensorView x_act, TensorView x_sf,
     return;
   }
   if (tile_mode == 5) {
-    FUSED_EP_CUDA_CHECK(fused_ep_tma128::launch(has_gin, act_dtype, use_fp6_ret, use_hw_unpack_fp8, s->sm_count, params, stream));
+    FUSED_EP_CUDA_CHECK(fused_ep_tma128::launch(has_gin, act_dtype, use_fp6_ret, use_hw_unpack_fp8,
+                                                s->sm_count, params, stream));
     return;
   }
   if (tile_mode == 9) {
-    FUSED_EP_CUDA_CHECK(fused_ep_tma160::launch(has_gin, act_dtype, use_fp6_ret, use_hw_unpack_fp8, s->sm_count, params, stream));
+    FUSED_EP_CUDA_CHECK(fused_ep_tma160::launch(has_gin, act_dtype, use_fp6_ret, use_hw_unpack_fp8,
+                                                s->sm_count, params, stream));
     return;
   }
   if (tile_mode == 10) {
-    FUSED_EP_CUDA_CHECK(fused_ep_tma256::launch(has_gin, act_dtype, use_fp6_ret, use_hw_unpack_fp8, s->sm_count, params, stream));
+    FUSED_EP_CUDA_CHECK(fused_ep_tma256::launch(has_gin, act_dtype, use_fp6_ret, use_hw_unpack_fp8,
+                                                s->sm_count, params, stream));
     return;
   }
-  FUSED_EP_CUDA_CHECK(fused_ep_large256::launch(has_gin, act_dtype, use_prog_l256, use_hw_unpack_l256,
-                                           s->sm_count, params, stream));
+  FUSED_EP_CUDA_CHECK(fused_ep_large256::launch(has_gin, act_dtype, use_prog_l256,
+                                                use_hw_unpack_l256, s->sm_count, params, stream));
 }
 
 void reset_session(int64_t handle) {
@@ -1128,18 +1158,23 @@ void reset_session(int64_t handle) {
   UnifiedSession* s = it->second;
   ffi::CUDADeviceGuard guard(s->device);
   FUSED_EP_CUDA_CHECK(cudaDeviceSynchronize());
-  FUSED_EP_CUDA_CHECK(cudaMemset(s->local_fold, 0, size_t(s->world) * s->TCAP * s->H * sizeof(__nv_bfloat16)));
-  FUSED_EP_CUDA_CHECK(cudaMemset(s->fcnt, 0, size_t(s->world) * s->TCAP * (s->H / 64) * sizeof(int)));
+  FUSED_EP_CUDA_CHECK(
+      cudaMemset(s->local_fold, 0, size_t(s->world) * s->TCAP * s->H * sizeof(__nv_bfloat16)));
+  FUSED_EP_CUDA_CHECK(
+      cudaMemset(s->fcnt, 0, size_t(s->world) * s->TCAP * (s->H / 64) * sizeof(int)));
   FUSED_EP_CUDA_CHECK(cudaMemset(s->fcnt_sc, 0, size_t(s->world) * s->TCAP * sizeof(int)));
   FUSED_EP_CUDA_CHECK(cudaMemset(s->g_ret_ring, 0, size_t(s->world) * s->TCAP * sizeof(uint64_t)));
   FUSED_EP_CUDA_CHECK(cudaMemset(s->grp_l1_done, 0, s->max_groups * sizeof(int)));
   FUSED_EP_CUDA_CHECK(cudaMemset(s->fc2_rdy_ring, 0, s->max_groups * sizeof(uint64_t)));
-  if (s->grp_x_done) FUSED_EP_CUDA_CHECK(cudaMemset(s->grp_x_done, 0, s->max_groups * sizeof(uint64_t)));
-  // Preserve gin_ep / gin_ep_r1 counters so NCCL GIN hardware signals remain synchronized; clear error & work state.
+  if (s->grp_x_done)
+    FUSED_EP_CUDA_CHECK(cudaMemset(s->grp_x_done, 0, s->max_groups * sizeof(uint64_t)));
+  // Preserve gin_ep / gin_ep_r1 counters so NCCL GIN hardware signals remain synchronized; clear
+  // error & work state.
   fe::GinCtrl h{};
   FUSED_EP_CUDA_CHECK(cudaMemcpy(&h, s->ctrl, sizeof(fe::GinCtrl), cudaMemcpyDeviceToHost));
   FUSED_EP_CHECK(!(s->gin_k_sub != 0 && (h.err_code != 0 || h.err_count != 0)),
-              "Cannot reset_session after a GIN fault (hardware GIN signals may be out of sync; destroy and recreate session)");
+                 "Cannot reset_session after a GIN fault (hardware GIN signals may be out of sync; "
+                 "destroy and recreate session)");
   fe::GinCtrl clean{};
   clean.epoch = h.epoch;
   for (int w = 0; w < fe::kMaxWorld; ++w) {
@@ -1171,8 +1206,9 @@ double probe_peer_bar1_bw_gbps(int64_t handle, int64_t peer, int64_t probe_bytes
   FUSED_EP_CHECK(it != g_sessions.end(), "invalid UnifiedSession handle");
   UnifiedSession* s = it->second;
   ffi::CUDADeviceGuard guard(s->device);
-  FUSED_EP_CHECK(!s->launched,
-                 "probe_peer_bar1_bw_gbps may only be called during session initialization before any launch");
+  FUSED_EP_CHECK(
+      !s->launched,
+      "probe_peer_bar1_bw_gbps may only be called during session initialization before any launch");
   FUSED_EP_CHECK(probe_bytes >= 4096, "probe_bytes must be >= 4096");
   return probe_peer_bar1_bw_gbps_impl(s, int(peer), size_t(probe_bytes));
 }
@@ -1209,22 +1245,25 @@ void set_resolved_topology(int64_t handle, double cross_socket_bar1_gbps, bool f
   s->default_p2p_gate = int(default_p2p_gate);
 }
 
-ffi::Map<ffi::String, ffi::Any> classify_topology_spec(int64_t world, int64_t rank, int64_t lsa_mask,
-                                int64_t n_gin_ctx, double cross_socket_bar1_gbps,
-                                double fast_bar1_thresh_gbps) {
-  const TopologyClassification topo = classify_topology_impl(
-      int(world), int(rank), int(lsa_mask), int(n_gin_ctx),
-      cross_socket_bar1_gbps, fast_bar1_thresh_gbps);
+ffi::Map<ffi::String, ffi::Any> classify_topology_spec(int64_t world, int64_t rank,
+                                                       int64_t lsa_mask, int64_t n_gin_ctx,
+                                                       double cross_socket_bar1_gbps,
+                                                       double fast_bar1_thresh_gbps) {
+  const TopologyClassification topo =
+      classify_topology_impl(int(world), int(rank), int(lsa_mask), int(n_gin_ctx),
+                             cross_socket_bar1_gbps, fast_bar1_thresh_gbps);
   ffi::Map<ffi::String, ffi::Any> d = topology_to_map(topo, fe::ReturnCodec::kLosslessInt8);
   if (topo.selected_transport == "unsupported") {
-    d.Set(ffi::String("error_message"), ffi::String(build_unsupported_topology_message(topo, fast_bar1_thresh_gbps)));
+    d.Set(ffi::String("error_message"),
+          ffi::String(build_unsupported_topology_message(topo, fast_bar1_thresh_gbps)));
   }
   return d;
 }
 
-ffi::Map<ffi::String, ffi::Any> validate_return_codec_spec(int64_t tile_mode, int64_t world, int64_t rank,
-                                    int64_t gin_mask, int64_t return_codec,
-                                    bool allow_lossy_return) {
+ffi::Map<ffi::String, ffi::Any> validate_return_codec_spec(int64_t tile_mode, int64_t world,
+                                                           int64_t rank, int64_t gin_mask,
+                                                           int64_t return_codec,
+                                                           bool allow_lossy_return) {
   const uint32_t gmask = uint32_t(gin_mask) & ((1u << world) - 1u) & ~(1u << rank);
   bool use_fp6 = false;
   const fe::ReturnCodec active = resolve_return_codec_impl(
@@ -1235,10 +1274,11 @@ ffi::Map<ffi::String, ffi::Any> validate_return_codec_spec(int64_t tile_mode, in
   return d;
 }
 
-// P0-6: Retained 2-phase session initialization (alloc -> collective MIN(ok) -> register) with ZERO TOCTOU.
-ffi::Array<int64_t> session_alloc(int64_t rank, int64_t world, int64_t dev,
-                                   int64_t E, int64_t H, int64_t I, int64_t TOPK, int64_t TCAP,
-                                   int64_t support_w4a8, int64_t logical_E) {
+// P0-6: Retained 2-phase session initialization (alloc -> collective MIN(ok) -> register) with ZERO
+// TOCTOU.
+ffi::Array<int64_t> session_alloc(int64_t rank, int64_t world, int64_t dev, int64_t E, int64_t H,
+                                  int64_t I, int64_t TOPK, int64_t TCAP, int64_t support_w4a8,
+                                  int64_t logical_E) {
   ffi::CUDADeviceGuard guard(dev);
   FUSED_EP_CHECK(world >= 1 && world <= fe::kMaxWorld, "world out of range");
   FUSED_EP_CHECK(rank >= 0 && rank < world, "rank out of range");
@@ -1249,7 +1289,7 @@ ffi::Array<int64_t> session_alloc(int64_t rank, int64_t world, int64_t dev,
   FUSED_EP_CHECK(TOPK >= 1 && TOPK <= fe::kMaxTopk, "TOPK out of range");
   FUSED_EP_CHECK(TCAP >= 1 && TCAP <= 8192, "TCAP must be in [1, 8192]");
   FUSED_EP_CHECK(H >= 512 && H <= 8192 && H % 512 == 0 && I >= 128 && I % 128 == 0,
-              "H in [512, 8192] with H%512==0 and I%128==0 required");
+                 "H in [512, 8192] with H%512==0 and I%128==0 required");
 
   auto* s = new UnifiedSession();
   s->device = int(dev);
@@ -1268,11 +1308,14 @@ ffi::Array<int64_t> session_alloc(int64_t rank, int64_t world, int64_t dev,
   bool ok = (cudaFree(nullptr) == cudaSuccess);
   if (!ok) cudaGetLastError();
   int coop = 0;
-  if (ok && (cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, s->device) != cudaSuccess || !coop)) {
+  if (ok &&
+      (cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, s->device) != cudaSuccess ||
+       !coop)) {
     cudaGetLastError();
     ok = false;
   }
-  if (ok && cudaDeviceGetAttribute(&s->sm_count, cudaDevAttrMultiProcessorCount, s->device) != cudaSuccess) {
+  if (ok && cudaDeviceGetAttribute(&s->sm_count, cudaDevAttrMultiProcessorCount, s->device) !=
+                cudaSuccess) {
     cudaGetLastError();
     ok = false;
   }
@@ -1287,8 +1330,8 @@ ffi::Array<int64_t> session_alloc(int64_t rank, int64_t world, int64_t dev,
       ok = false;
     }
   }
-  const size_t routes = std::min<size_t>(size_t(s->world) * s->TCAP * s->TOPK,
-                                         size_t(s->EL) * s->world * s->TCAP);
+  const size_t routes =
+      std::min<size_t>(size_t(s->world) * s->TCAP * s->TOPK, size_t(s->EL) * s->world * s->TCAP);
   const size_t max_rows = (routes + size_t(s->EL) * 64 + 256 + 15) & ~size_t(15);
   const size_t max_groups = (routes / 48) + size_t(s->EL) * 2 + 256;
   s->max_rows = max_rows;
@@ -1326,7 +1369,8 @@ ffi::Array<int64_t> session_alloc(int64_t rank, int64_t world, int64_t dev,
   try_alloc(&s->ulist, size_t(fe::kMaxCommLsa) * s->TCAP * (s->world + s->TOPK) * sizeof(int));
   try_alloc(&s->pos_table, size_t(s->TCAP) * s->TOPK * sizeof(int));
   try_alloc(&s->u_tok_map, size_t(s->world) * s->TCAP * sizeof(uint16_t));
-  try_alloc(&s->p1_scratch, size_t(3) * fe::kMaxWorld * fe::kP1MaxP * fe::kMaxEl * sizeof(int), true);
+  try_alloc(&s->p1_scratch, size_t(3) * fe::kMaxWorld * fe::kP1MaxP * fe::kMaxEl * sizeof(int),
+            true);
   try_alloc(&s->gmap, sizeof(fe::GinMap), true);
   try_alloc(&s->ctrl, sizeof(fe::GinCtrl), true);
   try_alloc(&s->device_dev_comm, sizeof(ncclDevComm));
@@ -1406,7 +1450,8 @@ ffi::Array<int64_t> session_register(int64_t handle, int64_t comm_ptr, bool vali
   NCCL_OK(ncclCommQueryProperties(s->comm, &props));
   FUSED_EP_CHECK(props.deviceApiSupport, "NCCL Device API is required for unified Fused-EP");
   const char* env_disable_gin = std::getenv("FLASHINFER_SM120_FUSED_EP_DISABLE_GIN");
-  const bool force_no_gin = (env_disable_gin && env_disable_gin[0] && std::atoi(env_disable_gin) != 0);
+  const bool force_no_gin =
+      (env_disable_gin && env_disable_gin[0] && std::atoi(env_disable_gin) != 0);
   const bool gin_avail = (!force_no_gin) && (props.ginType == NCCL_GIN_TYPE_GDAKI);
 
   // Register the ALREADY-ALLOCATED symmetric buffer (zero second ncclMemAlloc, zero TOCTOU!)
@@ -1426,14 +1471,17 @@ ffi::Array<int64_t> session_register(int64_t handle, int64_t comm_ptr, bool vali
   s->dev_comm_ok = true;
   s->n_gin_ctx = gin_avail ? int(s->host_dev_comm.ginContextCount) : 0;
   s->has_gin = (s->n_gin_ctx > 0);
-  FUSED_EP_CUDA_CHECK(
-      cudaMemcpy(s->device_dev_comm, &s->host_dev_comm, sizeof(ncclDevComm), cudaMemcpyHostToDevice));
+  FUSED_EP_CUDA_CHECK(cudaMemcpy(s->device_dev_comm, &s->host_dev_comm, sizeof(ncclDevComm),
+                                 cudaMemcpyHostToDevice));
 
-  fe::resolve_lsa_ptrs_kernel<<<1, 1>>>(s->device_dev_comm, s->win, s->world, s->probe_d_ptrs, s->probe_d_mask);
+  fe::resolve_lsa_ptrs_kernel<<<1, 1>>>(s->device_dev_comm, s->win, s->world, s->probe_d_ptrs,
+                                        s->probe_d_mask);
   FUSED_EP_CUDA_CHECK(cudaDeviceSynchronize());
   uint64_t h_ptrs[fe::kMaxWorld] = {};
-  FUSED_EP_CUDA_CHECK(cudaMemcpy(h_ptrs, s->probe_d_ptrs, sizeof(uint64_t) * fe::kMaxWorld, cudaMemcpyDeviceToHost));
-  FUSED_EP_CUDA_CHECK(cudaMemcpy(&s->lsa_mask, s->probe_d_mask, sizeof(int), cudaMemcpyDeviceToHost));
+  FUSED_EP_CUDA_CHECK(cudaMemcpy(h_ptrs, s->probe_d_ptrs, sizeof(uint64_t) * fe::kMaxWorld,
+                                 cudaMemcpyDeviceToHost));
+  FUSED_EP_CUDA_CHECK(
+      cudaMemcpy(&s->lsa_mask, s->probe_d_mask, sizeof(int), cudaMemcpyDeviceToHost));
   for (int d = 0; d < s->world; ++d) s->peer_lsa[d] = reinterpret_cast<uint8_t*>(h_ptrs[d]);
 
   double cross_bw_gbps = 0.0;
@@ -1472,8 +1520,8 @@ ffi::Array<int64_t> session_register(int64_t handle, int64_t comm_ptr, bool vali
     destroy_session(handle);
     FUSED_EP_CHECK(false, err_msg);
   }
-  return ffi::Array<int64_t>{handle, int64_t(s->sm_count), int64_t(s->n_gin_ctx), int64_t(s->lsa_mask),
-          int64_t(s->off.total_bytes)};
+  return ffi::Array<int64_t>{handle, int64_t(s->sm_count), int64_t(s->n_gin_ctx),
+                             int64_t(s->lsa_mask), int64_t(s->off.total_bytes)};
 }
 
 bool default_fp8_hw_unpack_enabled() {

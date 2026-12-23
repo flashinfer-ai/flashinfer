@@ -176,8 +176,8 @@ __device__ __forceinline__ void item_gemm_small128(float (&acc)[NH][4], const ui
         for (int u = 0; u < 4; ++u) {
           const uint16_t sel = uint16_t(u);
           const uint32_t wg = wv[p][u][0], wg8 = wv[p][u][1];
-          const uint32_t af[4] = {spread4(wg, 0x4140u), spread4(wg8, 0x4140u),
-                                  spread4(wg, 0x4342u), spread4(wg8, 0x4342u)};
+          const uint32_t af[4] = {spread4(wg, 0x4140u), spread4(wg8, 0x4140u), spread4(wg, 0x4342u),
+                                  spread4(wg8, 0x4342u)};
 #pragma unroll
           for (int h = 0; h < NH; ++h) {
             const uint2 b = __ldca(xp64[h] + (k128 * 4 + u) * 4);
@@ -249,8 +249,8 @@ __device__ __forceinline__ void chunk_small128(bool fc1, const FusedEpArgs& a,
     const uint32_t* ws1_el = a.w1_sfb + size_t(el) * a.w1s_stride_u32;
     item_gemm_small128<kAct, NH, kKeep>(acc, w1_el, ws1_el, nb0, 2 * I, H, a.scale_layout, xr, xs,
                                         lane);
-    constexpr int kItemInter = kSmallM / 2;  // 64
-    constexpr int kGroups = kItemInter / 32; // 2
+    constexpr int kItemInter = kSmallM / 2;   // 64
+    constexpr int kGroups = kItemInter / 32;  // 2
     const int col = warp * 8 + g;
 #pragma unroll
     for (int th = 0; th < NH; ++th)
@@ -259,9 +259,8 @@ __device__ __forceinline__ void chunk_small128(bool fc1, const FusedEpArgs& a,
         const float gate_raw = acc[th][h];
         const float up_raw = acc[th][2 + h];
         const float gate = (a.swiglu_limit > 0.f) ? fminf(gate_raw, a.swiglu_limit) : gate_raw;
-        const float up = (a.swiglu_limit > 0.f)
-                             ? fminf(fmaxf(up_raw, -a.swiglu_limit), a.swiglu_limit)
-                             : up_raw;
+        const float up =
+            (a.swiglu_limit > 0.f) ? fminf(fmaxf(up_raw, -a.swiglu_limit), a.swiglu_limit) : up_raw;
         s_tile[(th * 8 + 2 * c + h) * kItemInter + col] = gate / (1.f + __expf(-gate)) * up;
       }
     __syncthreads();
@@ -326,9 +325,8 @@ __device__ __forceinline__ void chunk_small128(bool fc1, const FusedEpArgs& a,
       uint32_t pk[4];
 #pragma unroll
       for (int pp = 0; pp < 4; ++pp) {
-        const __nv_bfloat162 b2 =
-            __floats2bfloat162_rn(s_tile[tk * kSmallM + q * 8 + 2 * pp],
-                                  s_tile[tk * kSmallM + q * 8 + 2 * pp + 1]);
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(s_tile[tk * kSmallM + q * 8 + 2 * pp],
+                                                        s_tile[tk * kSmallM + q * 8 + 2 * pp + 1]);
         pk[pp] = *reinterpret_cast<const uint32_t*>(&b2);
       }
       __nv_bfloat16* const dst =
@@ -351,12 +349,11 @@ __device__ __forceinline__ int small_items_before(const SmallMapSmem<kCommMax>& 
 
 template <ActDtype kAct, int kMaxNH = 4>
 __global__ void __launch_bounds__(kSmallThreads, 1)
-fused_ep_small128_kernel(const __grid_constant__ FusedEpArgs a) {
+    fused_ep_small128_kernel(const __grid_constant__ FusedEpArgs a) {
   constexpr bool kIsFp8 = (kAct == ActDtype::kFP8);
   constexpr int kCommMax = (kMaxNH == 2) ? 4 : kSmallMaxComm;
-  constexpr int kTileFloats = ((kMaxNH * 8 * kSmallM) > (kMaxWE * kCommMax))
-                                  ? (kMaxNH * 8 * kSmallM)
-                                  : (kMaxWE * kCommMax);
+  constexpr int kTileFloats =
+      ((kMaxNH * 8 * kSmallM) > (kMaxWE * kCommMax)) ? (kMaxNH * 8 * kSmallM) : (kMaxWE * kCommMax);
   __shared__ int s_item, s_ok, s_epoch, s_need_rdy;
   __shared__ unsigned s_rdy[kMaxEl / 32];
   __shared__ SmallMapSmem<kCommMax> sm;
@@ -512,7 +509,8 @@ fused_ep_small128_kernel(const __grid_constant__ FusedEpArgs a) {
     __syncthreads();
   }
 
-  // ---------------- Phase 2: 1-pass expert-sorted ulist dispatch + optional fused BF16 quant ----------------
+  // ---------------- Phase 2: 1-pass expert-sorted ulist dispatch + optional fused BF16 quant
+  // ----------------
   if (is_comm) {
     int* const hist = reinterpret_cast<int*>(s_tile);
     int* const sbase_s = hist + kMaxWE;
@@ -629,8 +627,7 @@ fused_ep_small128_kernel(const __grid_constant__ FusedEpArgs a) {
             make_uint2(meta, 0u);
       }
       if (d != a.rank) {
-        uint8_t* const dst_row =
-            a.peer_lsa[d] + a.off.disp_in + (size_t(a.rank) * TCAP + t) * RX;
+        uint8_t* const dst_row = a.peer_lsa[d] + a.off.disp_in + (size_t(a.rank) * TCAP + t) * RX;
         const uint8_t* const my_row =
             (a.x_bf16 != nullptr) ? (disp_in + (size_t(a.rank) * TCAP + t) * RX) : nullptr;
         const uint4* const src4 =
@@ -642,8 +639,7 @@ fused_ep_small128_kernel(const __grid_constant__ FusedEpArgs a) {
 #pragma unroll
           for (int jj = 0; jj < 4; ++jj)
             if (b + jj * 32 + lane < n4)
-              v[jj] = my_row ? __ldca(src4 + b + jj * 32 + lane)
-                             : __ldg(src4 + b + jj * 32 + lane);
+              v[jj] = my_row ? __ldca(src4 + b + jj * 32 + lane) : __ldg(src4 + b + jj * 32 + lane);
 #pragma unroll
           for (int jj = 0; jj < 4; ++jj)
             if (b + jj * 32 + lane < n4) dst4[b + jj * 32 + lane] = v[jj];
@@ -675,13 +671,11 @@ fused_ep_small128_kernel(const __grid_constant__ FusedEpArgs a) {
     for (int w = 0; w < W && ok; ++w) {
       if (!wait_ge_i32(lsa_meta_flag + w, epoch, true)) ok = false;
     }
-    const int* const rb_chk =
-        reinterpret_cast<const int*>(a.sym_local + a.off.meta_in) + rhalf;
+    const int* const rb_chk = reinterpret_cast<const int*>(a.sym_local + a.off.meta_in) + rhalf;
     if (ok) {
       for (int w = 0; w < W; ++w) {
         if (__ldcg(rb_chk + w * MS_LSA + 2) != 0x56390010 ||
-            __ldcg(rb_chk + w * MS_LSA + 1) != my_proto ||
-            __ldcg(rb_chk + w * MS_LSA + 3) != NC) {
+            __ldcg(rb_chk + w * MS_LSA + 1) != my_proto || __ldcg(rb_chk + w * MS_LSA + 3) != NC) {
           ok = false;
           atomicCAS(&a.ctrl->err_code, 0, kErrProto);
           if (bid == 0) atomicAdd(&a.ctrl->err_count, 1);
@@ -829,9 +823,8 @@ fused_ep_small128_kernel(const __grid_constant__ FusedEpArgs a) {
       }
       const int cur_step = lo;
       const int rem = item - small_items_before(sm, cur_step, EL, lag, nblk1, nblk2);
-      const int n1q = (cur_step < EL)
-                          ? ((sm.grp_prefix[cur_step + 1] - sm.grp_prefix[cur_step]) * nblk1)
-                          : 0;
+      const int n1q =
+          (cur_step < EL) ? ((sm.grp_prefix[cur_step + 1] - sm.grp_prefix[cur_step]) * nblk1) : 0;
       const bool l1_c = (rem < n1q);
       const int el = l1_c ? cur_step : (cur_step - lag);
       const int loc = l1_c ? rem : (rem - n1q);
@@ -859,8 +852,7 @@ fused_ep_small128_kernel(const __grid_constant__ FusedEpArgs a) {
           if (need_wait) {
             const int blk_bytes = (H >> 6) * 512;
             const char* pbase = reinterpret_cast<const char*>(
-                a.w1_ptr + size_t(el) * (size_t(2 * I) * (H >> 1)) +
-                size_t(nb0) * 16 * (H >> 1));
+                a.w1_ptr + size_t(el) * (size_t(2 * I) * (H >> 1)) + size_t(nb0) * 16 * (H >> 1));
             const int pf_lim = min(8192, blk_bytes);
             for (int o = lane * 128; o < pf_lim; o += 32 * 128)
               asm volatile("prefetch.global.L2 [%0];" ::"l"(pbase + o));

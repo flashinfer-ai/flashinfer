@@ -74,15 +74,13 @@ cudaError_t launch(bool has_gin, int act_dtype, bool use_prog, bool use_hw_unpac
   if (has_gin && act_dtype == 0 && use_prog)
     return launch_one<true, fe::ActDtype::kMXFP4, true, false>(sm_count, params, stream);
   if (!has_gin && act_dtype == 1 && !use_prog)
-    return hw_fp8
-               ? launch_one<false, fe::ActDtype::kFP8, false, true>(sm_count, params, stream)
-               : launch_one<false, fe::ActDtype::kFP8, false, false>(sm_count, params, stream);
+    return hw_fp8 ? launch_one<false, fe::ActDtype::kFP8, false, true>(sm_count, params, stream)
+                  : launch_one<false, fe::ActDtype::kFP8, false, false>(sm_count, params, stream);
   if (!has_gin && act_dtype == 1 && use_prog)
     return launch_one<false, fe::ActDtype::kFP8, true, false>(sm_count, params, stream);
   if (has_gin && act_dtype == 1 && !use_prog)
-    return hw_fp8
-               ? launch_one<true, fe::ActDtype::kFP8, false, true>(sm_count, params, stream)
-               : launch_one<true, fe::ActDtype::kFP8, false, false>(sm_count, params, stream);
+    return hw_fp8 ? launch_one<true, fe::ActDtype::kFP8, false, true>(sm_count, params, stream)
+                  : launch_one<true, fe::ActDtype::kFP8, false, false>(sm_count, params, stream);
   return launch_one<true, fe::ActDtype::kFP8, true, false>(sm_count, params, stream);
 }
 

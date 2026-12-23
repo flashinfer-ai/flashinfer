@@ -62,8 +62,8 @@ static cudaError_t launch_one(int sm_count, void** params, cudaStream_t stream) 
       fe::FusedEpTma160Geo<kAct, kHwUnpack>::kSmemBytes, stream);
 }
 
-cudaError_t launch(bool has_gin, int act_dtype, bool use_fp6, bool use_hw_unpack,
-                   int sm_count, void** params, cudaStream_t stream) {
+cudaError_t launch(bool has_gin, int act_dtype, bool use_fp6, bool use_hw_unpack, int sm_count,
+                   void** params, cudaStream_t stream) {
   const bool hw_fp8 = (act_dtype == 1 && use_hw_unpack);
   if (has_gin && use_fp6 && act_dtype == 0)
     return launch_one<true, fe::ActDtype::kMXFP4, true, false>(sm_count, params, stream);

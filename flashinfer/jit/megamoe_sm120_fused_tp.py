@@ -66,16 +66,14 @@ def _gen_tp_module(
     ]
     if min_blocks_macro is not None:
         extra_cuda_cflags.append(f"-D{min_blocks_macro}={int(min_blocks)}")
-    extra_include_paths: list[Path] = [include_root, csrc, csrc_root]
+    extra_include_paths: list[str | Path] = [include_root, csrc, csrc_root]
     extra_ldflags: list[str] = ["-lcuda"]
     if with_nccl:
         from .megamoe import _sm120_nccl
 
         nccl_include, nccl_library = _sm120_nccl()
         extra_include_paths.append(nccl_include)
-        extra_ldflags.extend(
-            [str(nccl_library), f"-Wl,-rpath,{nccl_library.parent}"]
-        )
+        extra_ldflags.extend([str(nccl_library), f"-Wl,-rpath,{nccl_library.parent}"])
 
     return gen_jit_spec(
         uri,

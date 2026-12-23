@@ -102,7 +102,12 @@ def test_gate_up_interleave_and_scale_layout_byte_parity() -> None:
     assert idx[:8].tolist() == list(range(8))
     assert idx[8:16].tolist() == list(range(inter, inter + 8))
 
-    s_probe = torch.arange(1 * 128 * 4, dtype=torch.int64).remainder(251).to(torch.uint8).reshape(1, 128, 4)
+    s_probe = (
+        torch.arange(1 * 128 * 4, dtype=torch.int64)
+        .remainder(251)
+        .to(torch.uint8)
+        .reshape(1, 128, 4)
+    )
     l0 = pack_scales_layout0(s_probe)
     l1 = pack_scales_cake_layout1(s_probe)
     assert l0.shape == (1, 128) and l0.dtype == torch.int32

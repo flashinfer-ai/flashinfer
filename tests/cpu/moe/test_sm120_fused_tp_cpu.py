@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import types
+from typing import Any
 
 import pytest
 
@@ -65,7 +66,7 @@ def test_parse_dtypes_and_return_codec() -> None:
 def test_lsa_schedule_promotes_width_for_large_hidden_w4a8() -> None:
     # Regression test for P0-1: H=8192, E=512, K=4, W=4, B=33 (MXFP8) requires
     # 8192 + 256 = 8448 bytes > s_tile[8][256] (8192 bytes), so width must promote to >= 16.
-    dummy = types.SimpleNamespace(
+    dummy: Any = types.SimpleNamespace(
         world=4, K=4, E=512, H=8192, I_real=512, I_pad=512, grid_sms=156
     )
     width_fp8, *_ = Sm120FusedTpMoELayer._pick_lsa_schedule(dummy, 33, is_w4a8=True)
@@ -79,7 +80,7 @@ def test_lsa_schedule_promotes_width_for_large_hidden_w4a8() -> None:
 def test_hier_8g_buffer_layout_accounts_for_kmax_small_p2p_16() -> None:
     layout = buffer_layout_hier_8g(world=8, hidden=5120, capacity=64)
     # 2 double-buffers * kMaxSmallP2P(16) * (5120 * 2 bytes BF16) = 327,680 bytes minimum
-    assert layout["p2p_total_bytes"] >= 2 * 16 * 5120 * 2
+    assert layout["p2p_total_bytes"] >= (1 << 20) + 2 * 16 * (5120 * 2)
 
 
 def test_select_tp_mode_heterogeneous_topologies() -> None:

@@ -27,21 +27,17 @@
 #include <cuda_runtime.h>
 #include <nccl.h>
 #include <nccl_device.h>
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/string.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <string>
-#include <unordered_map>
-#include <vector>
-
-
-#include <tvm/ffi/container/array.h>
-#include <tvm/ffi/string.h>
-
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "tvm_ffi_utils.h"
 
@@ -56,24 +52,24 @@ inline std::string fused_tp_fmt_msg(Args&&... args) {
 inline std::string fused_tp_fmt_msg() { return {}; }
 }  // namespace
 
-#define FUSED_TP_CHECK(cond, ...)                                                           \
-  do {                                                                                      \
-    if (!(cond)) {                                                                          \
-      std::string _msg = fused_tp_fmt_msg(__VA_ARGS__);                                     \
-      if (_msg.empty()) {                                                                   \
-        TVM_FFI_THROW(RuntimeError) << "Check failed: " #cond;                              \
-      } else {                                                                              \
-        TVM_FFI_THROW(RuntimeError) << _msg;                                                \
-      }                                                                                     \
-    }                                                                                       \
+#define FUSED_TP_CHECK(cond, ...)                              \
+  do {                                                         \
+    if (!(cond)) {                                             \
+      std::string _msg = fused_tp_fmt_msg(__VA_ARGS__);        \
+      if (_msg.empty()) {                                      \
+        TVM_FFI_THROW(RuntimeError) << "Check failed: " #cond; \
+      } else {                                                 \
+        TVM_FFI_THROW(RuntimeError) << _msg;                   \
+      }                                                        \
+    }                                                          \
   } while (0)
 
-#define FUSED_TP_CUDA_CHECK(expr)                                                           \
-  do {                                                                                      \
-    cudaError_t _err = (expr);                                                              \
-    if (_err != cudaSuccess) {                                                              \
-      TVM_FFI_THROW(RuntimeError) << #expr " failed: " << cudaGetErrorString(_err);         \
-    }                                                                                       \
+#define FUSED_TP_CUDA_CHECK(expr)                                                   \
+  do {                                                                              \
+    cudaError_t _err = (expr);                                                      \
+    if (_err != cudaSuccess) {                                                      \
+      TVM_FFI_THROW(RuntimeError) << #expr " failed: " << cudaGetErrorString(_err); \
+    }                                                                               \
   } while (0)
 
 namespace {
@@ -101,10 +97,10 @@ namespace t = tpmoe_v4_8g;
 
 constexpr size_t kProbeBytes = size_t(1) << 20;  // 1 MiB quick BAR1 P2P probe
 
-#define NCCL_OK(expr)                                                                      \
-  do {                                                                                     \
-    ncclResult_t _r = (expr);                                                              \
-    FUSED_TP_CHECK(_r == ncclSuccess, #expr " failed: ", ncclGetErrorString(_r));             \
+#define NCCL_OK(expr)                                                             \
+  do {                                                                            \
+    ncclResult_t _r = (expr);                                                     \
+    FUSED_TP_CHECK(_r == ncclSuccess, #expr " failed: ", ncclGetErrorString(_r)); \
   } while (0)
 
 static int popcount_u32(unsigned int x) { return __builtin_popcount(x); }
@@ -117,7 +113,8 @@ struct Tp8GSession {
   bool partner_p2p_enabled = false;
   double partner_p2p_bw_gbps = 0.0;
 
-  int mode = 0;  // 0 = 4+4 hierarchical LSA+GIN, 1 = direct 1-hop LSA+GIN (any lsa_domain_size 1..8)
+  int mode =
+      0;  // 0 = 4+4 hierarchical LSA+GIN, 1 = direct 1-hop LSA+GIN (any lsa_domain_size 1..8)
   int lsa_ranks[t::kSockSize] = {};
   int rem_ranks[t::kSockSize] = {};
   int rank_to_lj[t::kMaxWorld] = {};
@@ -215,7 +212,8 @@ static int grid_size(int dev) {
   int sms = 0, occ = 0;
   FUSED_TP_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess);
   FUSED_TP_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &occ, t::tp_moe_v4_8g_kernel<kAct, kTileN, kNb2>, t::kThreads, 0) == cudaSuccess);
+                     &occ, t::tp_moe_v4_8g_kernel<kAct, kTileN, kNb2>, t::kThreads, 0) ==
+                 cudaSuccess);
   FUSED_TP_CHECK(occ >= 1, "tp_moe_hier_8g_kernel does not fit on SM");
   return grids[dev] = occ * sms;
 }
@@ -238,7 +236,8 @@ static int grid_size_gin_direct(int dev) {
   int sms = 0, occ = 0;
   FUSED_TP_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess);
   FUSED_TP_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                  &occ, t::tp_moe_gin_8g_kernel<kAct, kTileN, kNb2>, t::kThreads, 0) == cudaSuccess);
+                     &occ, t::tp_moe_gin_8g_kernel<kAct, kTileN, kNb2>, t::kThreads, 0) ==
+                 cudaSuccess);
   FUSED_TP_CHECK(occ >= 1, "tp_moe_gin_8g_kernel does not fit on SM");
   return grids[dev] = occ * sms;
 }
@@ -257,11 +256,11 @@ static void launch_gin_direct(t::Args& a, int dev, cudaStream_t s, int grid) {
 static void populate_topology_partition(Tp8GSession* s, const uint64_t h_ptrs[t::kMaxWorld],
                                         bool force_direct_gin) {
   s->lsa_domain_size = popcount_u32(static_cast<unsigned int>(s->lsa_mask));
-  FUSED_TP_CHECK(((s->lsa_mask >> s->rank) & 1) != 0 && h_ptrs[s->rank] != 0,
-              "rank ", s->rank, " not present in its own lsa_mask=0x", std::hex, s->lsa_mask);
+  FUSED_TP_CHECK(((s->lsa_mask >> s->rank) & 1) != 0 && h_ptrs[s->rank] != 0, "rank ", s->rank,
+                 " not present in its own lsa_mask=0x", std::hex, s->lsa_mask);
   FUSED_TP_CHECK(s->lsa_domain_size >= 1 && s->lsa_domain_size <= t::kMaxWorld,
-              "tp_moe_hier_8g invalid lsa_domain_size=", s->lsa_domain_size,
-              " (lsa_mask=", s->lsa_mask, ") on rank ", s->rank);
+                 "tp_moe_hier_8g invalid lsa_domain_size=", s->lsa_domain_size,
+                 " (lsa_mask=", s->lsa_mask, ") on rank ", s->rank);
 
   s->n_lsa_peers = 0;
   s->n_gin_peers = 0;
@@ -303,33 +302,58 @@ static void populate_topology_partition(Tp8GSession* s, const uint64_t h_ptrs[t:
       }
     }
     FUSED_TP_CHECK(n_loc == t::kSockSize && n_rem == t::kSockSize,
-                "Expected balanced 4+4 hierarchical partition, got ", n_loc, "+", n_rem,
-                " from lsa_mask=", s->lsa_mask);
+                   "Expected balanced 4+4 hierarchical partition, got ", n_loc, "+", n_rem,
+                   " from lsa_mask=", s->lsa_mask);
     s->partner = s->rem_ranks[s->loc_r];
   } else {
     s->mode = 1;
     s->partner = -1;
     s->loc_r = 0;
     FUSED_TP_CHECK(s->rs_stage != nullptr,
-                "tp_moe_hier_8g rs_stage must be pre-allocated before session_register");
+                   "tp_moe_hier_8g rs_stage must be pre-allocated before session_register");
   }
 }
 
-#define TP8_SWITCH(act, width, nb2, F)                                         \
-  switch ((act) * 1000 + (width) * 10 + (nb2)) {                               \
-    case 81: F(0, 8, 1); break;                                                \
-    case 82: F(0, 8, 2); break;                                                \
-    case 161: F(0, 16, 1); break;                                              \
-    case 162: F(0, 16, 2); break;                                              \
-    case 321: F(0, 32, 1); break;                                              \
-    case 322: F(0, 32, 2); break;                                              \
-    case 1081: F(1, 8, 1); break;                                              \
-    case 1082: F(1, 8, 2); break;                                              \
-    case 1161: F(1, 16, 1); break;                                             \
-    case 1162: F(1, 16, 2); break;                                             \
-    case 1321: F(1, 32, 1); break;                                             \
-    case 1322: F(1, 32, 2); break;                                             \
-    default: FUSED_TP_CHECK(false, "invalid (act_dtype, width, nb2)");            \
+#define TP8_SWITCH(act, width, nb2, F)                          \
+  switch ((act) * 1000 + (width) * 10 + (nb2)) {                \
+    case 81:                                                    \
+      F(0, 8, 1);                                               \
+      break;                                                    \
+    case 82:                                                    \
+      F(0, 8, 2);                                               \
+      break;                                                    \
+    case 161:                                                   \
+      F(0, 16, 1);                                              \
+      break;                                                    \
+    case 162:                                                   \
+      F(0, 16, 2);                                              \
+      break;                                                    \
+    case 321:                                                   \
+      F(0, 32, 1);                                              \
+      break;                                                    \
+    case 322:                                                   \
+      F(0, 32, 2);                                              \
+      break;                                                    \
+    case 1081:                                                  \
+      F(1, 8, 1);                                               \
+      break;                                                    \
+    case 1082:                                                  \
+      F(1, 8, 2);                                               \
+      break;                                                    \
+    case 1161:                                                  \
+      F(1, 16, 1);                                              \
+      break;                                                    \
+    case 1162:                                                  \
+      F(1, 16, 2);                                              \
+      break;                                                    \
+    case 1321:                                                  \
+      F(1, 32, 1);                                              \
+      break;                                                    \
+    case 1322:                                                  \
+      F(1, 32, 2);                                              \
+      break;                                                    \
+    default:                                                    \
+      FUSED_TP_CHECK(false, "invalid (act_dtype, width, nb2)"); \
   }
 
 static double measure_d2d_gbps(void* dst, const void* src, size_t bytes, cudaStream_t stream) {
@@ -370,8 +394,8 @@ static double measure_d2d_gbps(void* dst, const void* src, size_t bytes, cudaStr
 
 // Phase 1 (rank-local, no collective NCCL calls): query NCCL properties and peer accessibility.
 // Returns: [has_device_api, has_gdaki_gin, raw_gin_type, can_access_all_peers]
-ffi::Array<int64_t> probe_query_props(int64_t comm_ptr, int64_t rank, int64_t world,
-                                       int64_t dev, ffi::Array<int64_t> peer_devs) {
+ffi::Array<int64_t> probe_query_props(int64_t comm_ptr, int64_t rank, int64_t world, int64_t dev,
+                                      ffi::Array<int64_t> peer_devs) {
   ffi::CUDADeviceGuard guard(dev);
   FUSED_TP_CUDA_CHECK(cudaFree(nullptr));
   FUSED_TP_CHECK(world >= 1 && world <= t::kMaxWorld, "world must be in [1, 8]");
@@ -421,10 +445,10 @@ struct ProbeWindowSession {
 static std::unordered_map<int64_t, ProbeWindowSession*> g_probe_sess;
 static int64_t g_next_probe_id = 1;
 
-// Phase 2a (rank-local, non-throwing preflight): allocate & zero symmetric scratch BEFORE collective registration.
-// Returns: [probe_handle, alloc_ok (1=ok, 0=failed)]
-ffi::Array<int64_t> probe_window_alloc(int64_t comm_ptr, int64_t rank, int64_t world,
-                                        int64_t dev, bool do_bw_probe) {
+// Phase 2a (rank-local, non-throwing preflight): allocate & zero symmetric scratch BEFORE
+// collective registration. Returns: [probe_handle, alloc_ok (1=ok, 0=failed)]
+ffi::Array<int64_t> probe_window_alloc(int64_t comm_ptr, int64_t rank, int64_t world, int64_t dev,
+                                       bool do_bw_probe) {
   ffi::CUDADeviceGuard guard(dev);
   FUSED_TP_CHECK(world >= 1 && world <= t::kMaxWorld, "world must be in [1, 8]");
   FUSED_TP_CHECK(rank >= 0 && rank < world, "rank out of range");
@@ -470,14 +494,16 @@ ffi::Array<int64_t> probe_window_alloc(int64_t comm_ptr, int64_t rank, int64_t w
 ffi::Array<int64_t> probe_window_register(int64_t probe_id) {
   ProbeWindowSession* ps = g_probe_sess.at(probe_id);
   ffi::CUDADeviceGuard guard(ps->device);
-  FUSED_TP_CHECK(ps->sym_ptr != nullptr, "probe_window_register called on failed/unallocated handle");
+  FUSED_TP_CHECK(ps->sym_ptr != nullptr,
+                 "probe_window_register called on failed/unallocated handle");
   const size_t probe_sz =
       (ps->do_bw_probe && ps->world > 1) ? (size_t(ps->world) * ps->chunk_bytes) : 4096;
 
-  NCCL_OK(ncclCommWindowRegister(ps->comm, ps->sym_ptr, probe_sz, &ps->win,
-                                 NCCL_WIN_COLL_SYMMETRIC));
+  NCCL_OK(
+      ncclCommWindowRegister(ps->comm, ps->sym_ptr, probe_sz, &ps->win, NCCL_WIN_COLL_SYMMETRIC));
 
-  // Resolve peer LSA pointers directly via host API (avoids ncclDevCommCreate / GDAKI GIN setup during probe!)
+  // Resolve peer LSA pointers directly via host API (avoids ncclDevCommCreate / GDAKI GIN setup
+  // during probe!)
   ps->lsa_mask = 0;
   for (int peer = 0; peer < ps->world; ++peer) {
     void* peer_ptr = nullptr;
@@ -494,8 +520,8 @@ ffi::Array<int64_t> probe_window_register(int64_t probe_id) {
   return ffi::Array<int64_t>{int64_t(ps->lsa_mask), int64_t(ps->lsa_domain_size)};
 }
 
-// Phase 3 (between two process-group barriers; non-throwing so every rank reaches the close barrier):
-// Returns: [measure_ok, all_lsa, min_gbps_x1000]
+// Phase 3 (between two process-group barriers; non-throwing so every rank reaches the close
+// barrier): Returns: [measure_ok, all_lsa, min_gbps_x1000]
 ffi::Array<int64_t> probe_window_measure(int64_t probe_id) {
   ProbeWindowSession* ps = g_probe_sess.at(probe_id);
   ffi::CUDADeviceGuard guard(ps->device);
@@ -543,7 +569,8 @@ ffi::Array<int64_t> probe_window_measure(int64_t probe_id) {
     }
   }
   if (!measure_ok || !all_lsa || !have_bw) min_gbps = 0.0;
-  return ffi::Array<int64_t>{int64_t(measure_ok ? 1 : 0), int64_t(all_lsa ? 1 : 0), int64_t(min_gbps * 1000.0)};
+  return ffi::Array<int64_t>{int64_t(measure_ok ? 1 : 0), int64_t(all_lsa ? 1 : 0),
+                             int64_t(min_gbps * 1000.0)};
 }
 
 // Phase 4 (called ONLY AFTER post-measure barrier confirms all peers finished Phase 3):
@@ -569,14 +596,13 @@ void probe_window_close(int64_t probe_id) {
   delete ps;
 }
 
-ffi::Array<int64_t> session_alloc(int64_t rank, int64_t world, int64_t dev,
-                                   int64_t E, int64_t H, int64_t I_real, int64_t I_pad,
-                                   int64_t TOPK, int64_t TCAP) {
+ffi::Array<int64_t> session_alloc(int64_t rank, int64_t world, int64_t dev, int64_t E, int64_t H,
+                                  int64_t I_real, int64_t I_pad, int64_t TOPK, int64_t TCAP) {
   ffi::CUDADeviceGuard guard(dev);
   FUSED_TP_CHECK(world == 8, "tp_moe_hier_8g requires world == 8");
-  FUSED_TP_CHECK(E > 0 && E <= t::kMaxE && TOPK > 0 && TOPK <= t::kMaxTopk &&
-              TCAP > 0 && TCAP <= t::kMaxTokens && H > 0 && H <= 31744 && H % 256 == 0 &&
-              I_real > 0 && I_real % 32 == 0 && I_pad % 64 == 0 && I_pad >= I_real);
+  FUSED_TP_CHECK(E > 0 && E <= t::kMaxE && TOPK > 0 && TOPK <= t::kMaxTopk && TCAP > 0 &&
+                 TCAP <= t::kMaxTokens && H > 0 && H <= 31744 && H % 256 == 0 && I_real > 0 &&
+                 I_real % 32 == 0 && I_pad % 64 == 0 && I_pad >= I_real);
 
   auto* s = new Tp8GSession();
   s->device = int(dev);
@@ -591,7 +617,8 @@ ffi::Array<int64_t> session_alloc(int64_t rank, int64_t world, int64_t dev,
   s->has_gin = true;
   bool ok = (cudaFree(nullptr) == cudaSuccess);
   if (!ok) cudaGetLastError();
-  if (ok && cudaDeviceGetAttribute(&s->sm_count, cudaDevAttrMultiProcessorCount, s->device) != cudaSuccess) {
+  if (ok && cudaDeviceGetAttribute(&s->sm_count, cudaDevAttrMultiProcessorCount, s->device) !=
+                cudaSuccess) {
     cudaGetLastError();
     ok = false;
   }
@@ -650,10 +677,11 @@ ffi::Array<int64_t> session_register(int64_t id, int64_t comm_ptr, bool force_di
   ncclComm_t comm = reinterpret_cast<ncclComm_t>(comm_ptr);
   ncclCommProperties_t props = NCCL_COMM_PROPERTIES_INITIALIZER;
   NCCL_OK(ncclCommQueryProperties(comm, &props));
-  FUSED_TP_CHECK(props.deviceApiSupport, "NCCL Device API is required for SM120 Fused-TP 8G GIN mode");
+  FUSED_TP_CHECK(props.deviceApiSupport,
+                 "NCCL Device API is required for SM120 Fused-TP 8G GIN mode");
   FUSED_TP_CHECK(props.ginType == NCCL_GIN_TYPE_GDAKI,
-              "SM120 Fused-TP 8G GIN session requires NCCL GDAKI GIN (got ginType=",
-              int(props.ginType), ")");
+                 "SM120 Fused-TP 8G GIN session requires NCCL GDAKI GIN (got ginType=",
+                 int(props.ginType), ")");
   s->comm = comm;
 
   NCCL_OK(ncclCommWindowRegister(s->comm, s->sym_ptr, s->off.total_bytes, &s->win,
@@ -669,17 +697,25 @@ ffi::Array<int64_t> session_register(int64_t id, int64_t comm_ptr, bool force_di
   FUSED_TP_CHECK(s->host_dev_comm.ginContextCount >= 2, "need >= 2 GIN contexts");
   s->dev_comm_ok = true;
   FUSED_TP_CUDA_CHECK(cudaMemcpy(s->device_dev_comm, &s->host_dev_comm, sizeof(ncclDevComm),
-                            cudaMemcpyHostToDevice));
+                                 cudaMemcpyHostToDevice));
 
-  t::resolve_lsa_ptrs_kernel<<<1, 1>>>(s->device_dev_comm, s->win, s->world, s->probe_d_ptrs, s->probe_d_mask);
+  t::resolve_lsa_ptrs_kernel<<<1, 1>>>(s->device_dev_comm, s->win, s->world, s->probe_d_ptrs,
+                                       s->probe_d_mask);
   FUSED_TP_CUDA_CHECK(cudaDeviceSynchronize());
   uint64_t h_ptrs[t::kMaxWorld] = {};
-  FUSED_TP_CUDA_CHECK(cudaMemcpy(h_ptrs, s->probe_d_ptrs, sizeof(uint64_t) * t::kMaxWorld, cudaMemcpyDeviceToHost));
-  FUSED_TP_CUDA_CHECK(cudaMemcpy(&s->lsa_mask, s->probe_d_mask, sizeof(int), cudaMemcpyDeviceToHost));
+  FUSED_TP_CUDA_CHECK(
+      cudaMemcpy(h_ptrs, s->probe_d_ptrs, sizeof(uint64_t) * t::kMaxWorld, cudaMemcpyDeviceToHost));
+  FUSED_TP_CUDA_CHECK(
+      cudaMemcpy(&s->lsa_mask, s->probe_d_mask, sizeof(int), cudaMemcpyDeviceToHost));
 
   populate_topology_partition(s, h_ptrs, force_direct_gin);
-  return ffi::Array<int64_t>{id, int64_t(s->sm_count), int64_t(s->lsa_mask), int64_t(s->off.total_bytes),
-          int64_t(s->partner), int64_t(s->lsa_domain_size), int64_t(s->mode)};
+  return ffi::Array<int64_t>{id,
+                             int64_t(s->sm_count),
+                             int64_t(s->lsa_mask),
+                             int64_t(s->off.total_bytes),
+                             int64_t(s->partner),
+                             int64_t(s->lsa_domain_size),
+                             int64_t(s->mode)};
 }
 
 ffi::Bytes get_p2p_handle(int64_t id) {
@@ -688,12 +724,14 @@ ffi::Bytes get_p2p_handle(int64_t id) {
 }
 
 // Safe cross-socket partner P2P attach:
-// 1. Checks cudaDeviceCanAccessPeer BEFORE calling cudaDeviceEnablePeerAccess / cudaIpcOpenMemHandle.
+// 1. Checks cudaDeviceCanAccessPeer BEFORE calling cudaDeviceEnablePeerAccess /
+// cudaIpcOpenMemHandle.
 // 2. Optionally probes BAR1 D2D bandwidth against min_bw_gbps (default 15.0 GB/s).
-// 3. On disabled/slow P2P, leaves p2p_partner = nullptr and returns {0, bw_x1000} cleanly (no crash!)
+// 3. On disabled/slow P2P, leaves p2p_partner = nullptr and returns {0, bw_x1000} cleanly (no
+// crash!)
 //    so the kernel automatically runs the pure-GIN cross-socket path.
-ffi::Array<int64_t> attach_partner_p2p(int64_t id, int64_t partner_dev,
-                                        ffi::Bytes handle_bytes, double min_bw_gbps) {
+ffi::Array<int64_t> attach_partner_p2p(int64_t id, int64_t partner_dev, ffi::Bytes handle_bytes,
+                                       double min_bw_gbps) {
   Tp8GSession* s = g_sess.at(id);
   ffi::CUDADeviceGuard guard(s->device);
   if (s->p2p_partner != nullptr) {
@@ -770,14 +808,10 @@ int64_t disable_partner_p2p(int64_t id) {
 ffi::Array<int64_t> session_topology(int64_t id) {
   Tp8GSession* s = g_sess.at(id);
   return ffi::Array<int64_t>{
-      int64_t(s->world),
-      int64_t(s->rank),
-      int64_t(s->lsa_mask),
-      int64_t(s->lsa_domain_size),
-      int64_t(s->has_gin ? 1 : 0),
-      int64_t(s->partner_p2p_enabled ? 1 : 0),
-      int64_t(s->partner),
-      int64_t(s->partner_p2p_bw_gbps * 1000.0),
+      int64_t(s->world),           int64_t(s->rank),
+      int64_t(s->lsa_mask),        int64_t(s->lsa_domain_size),
+      int64_t(s->has_gin ? 1 : 0), int64_t(s->partner_p2p_enabled ? 1 : 0),
+      int64_t(s->partner),         int64_t(s->partner_p2p_bw_gbps * 1000.0),
   };
 }
 
@@ -786,12 +820,21 @@ void destroy_session(int64_t id) {
   if (it == g_sess.end()) return;
   Tp8GSession* s = it->second;
   g_sess.erase(it);
-  if (s->closed) { delete s; return; }
+  if (s->closed) {
+    delete s;
+    return;
+  }
   s->closed = true;
   ffi::CUDADeviceGuard guard(s->device);
   cudaDeviceSynchronize();
-  cudaFree(s->inter); cudaFree(s->inter_s); cudaFree(s->tmeta); cudaFree(s->exp_tok);
-  cudaFree(s->acc); cudaFree(s->tokcnt); cudaFree(s->gmap); cudaFree(s->ctr);
+  cudaFree(s->inter);
+  cudaFree(s->inter_s);
+  cudaFree(s->tmeta);
+  cudaFree(s->exp_tok);
+  cudaFree(s->acc);
+  cudaFree(s->tokcnt);
+  cudaFree(s->gmap);
+  cudaFree(s->ctr);
   if (s->rs_stage) cudaFree(s->rs_stage);
   if (s->p2p_partner) cudaIpcCloseMemHandle(s->p2p_partner);
   if (s->p2p_local) cudaFree(s->p2p_local);
@@ -809,7 +852,8 @@ ffi::Array<int64_t> session_status(int64_t id) {
   ffi::CUDADeviceGuard guard(s->device);
   int h[8] = {};
   FUSED_TP_CUDA_CHECK(cudaMemcpy(h, s->ctr, sizeof(h), cudaMemcpyDeviceToHost));
-  return ffi::Array<int64_t>{int64_t(h[t::kCtrEpoch]), int64_t(h[t::kCtrErr]), int64_t(h[t::kCtrErrCount])};
+  return ffi::Array<int64_t>{int64_t(h[t::kCtrEpoch]), int64_t(h[t::kCtrErr]),
+                             int64_t(h[t::kCtrErrCount])};
 }
 
 void launch_forward(int64_t id, TensorView out, TensorView x_in, TensorView x_sf_in,
@@ -822,8 +866,8 @@ void launch_forward(int64_t id, TensorView out, TensorView x_in, TensorView x_sf
   ffi::CUDADeviceGuard guard(s->device);
   FUSED_TP_CHECK(act_dtype == t::kMXFP4 || act_dtype == t::kFP8, "invalid act_dtype");
   FUSED_TP_CHECK(return_codec == t::kLosslessBf16 || return_codec == t::kLosslessInt8,
-              "SM120 Fused-TP forbids lossy return codecs (got ", return_codec,
-              "; only kLosslessBf16=0 and kLosslessInt8=1 are permitted)");
+                 "SM120 Fused-TP forbids lossy return codecs (got ", return_codec,
+                 "; only kLosslessBf16=0 and kLosslessInt8=1 are permitted)");
 
   t::Args a{};
   a.dev_comm = s->device_dev_comm;
@@ -853,51 +897,59 @@ void launch_forward(int64_t id, TensorView out, TensorView x_in, TensorView x_sf
   a.p2p_partner = s->partner_p2p_enabled ? static_cast<uint8_t*>(s->p2p_partner) : nullptr;
 
   a.T = int(num_tokens);
-  a.H = s->H; a.I_real = s->I_real; a.I_pad = s->I_pad;
-  a.E = s->E; a.W = s->world; a.TOPK = s->TOPK; a.TCAP = s->TCAP; a.rank = s->rank;
+  a.H = s->H;
+  a.I_real = s->I_real;
+  a.I_pad = s->I_pad;
+  a.E = s->E;
+  a.W = s->world;
+  a.TOPK = s->TOPK;
+  a.TCAP = s->TCAP;
+  a.rank = s->rank;
   FUSED_TP_CHECK(a.T >= 0 && a.T <= a.TCAP);
   FUSED_TP_CHECK(width == 8 || width == 16 || width == 32,
-              "tp_moe_hier_8g width must be 8, 16, or 32; got ", width);
+                 "tp_moe_hier_8g width must be 8, 16, or 32; got ", width);
   FUSED_TP_CHECK(nb2 == 1 || nb2 == 2, "tp_moe_hier_8g nb2 must be 1 or 2; got ", nb2);
   const size_t tile_cols = size_t(std::max<int64_t>(256, int64_t(t::kWarps) * nb2 * 16));
   const size_t s_tile_bytes = size_t(width) * tile_cols * sizeof(float);
   const size_t req_tile_bytes =
       ((act_dtype == t::kFP8) ? size_t(a.H) : size_t(a.H / 2)) + size_t(a.H / 32);
-  FUSED_TP_CHECK(s_tile_bytes >= req_tile_bytes,
-              "tp_moe_hier_8g s_tile capacity (", s_tile_bytes, " B for width=", width,
-              ", nb2=", nb2, ") < required (", req_tile_bytes, " B for act_dtype=", act_dtype,
-              ", H=", a.H, "); promote width");
+  FUSED_TP_CHECK(s_tile_bytes >= req_tile_bytes, "tp_moe_hier_8g s_tile capacity (", s_tile_bytes,
+                 " B for width=", width, ", nb2=", nb2, ") < required (", req_tile_bytes,
+                 " B for act_dtype=", act_dtype, ", H=", a.H, "); promote width");
   FUSED_TP_CHECK(grid == 0 || grid >= 3, "tp_moe_hier_8g requires grid >= 3 CTAs (got ", grid, ")");
   FUSED_TP_CHECK(split1 == 1 || split1 == 2, "split1 must be 1 or 2; got ", split1);
   FUSED_TP_CHECK((2 * a.I_real) % (t::kRowsPerItem / split1) == 0,
-              "2*I_real must divide rows1=128/split1 (use split1=2 for I_real=288)");
+                 "2*I_real must divide rows1=128/split1 (use split1=2 for I_real=288)");
 
   FUSED_TP_CHECK(tv_is_cuda(out) && tv_device_id(out) == s->device && tv_is_contiguous(out) &&
-                  tv_is_bf16(out) && out.ndim() == 2 &&
-                  out.size(0) == a.T && out.size(1) == a.H,
-              "tp_moe_hier_8g out must be contiguous CUDA bf16 [T, H] on session device");
-  FUSED_TP_CHECK(tv_is_cuda(topk_ids_in) && tv_device_id(topk_ids_in) == s->device &&
-                  tv_is_contiguous(topk_ids_in) && tv_is_int64(topk_ids_in) &&
-                  topk_ids_in.ndim() == 2 && topk_ids_in.size(0) == a.T && topk_ids_in.size(1) == a.TOPK,
-              "tp_moe_hier_8g topk_ids must be contiguous CUDA int64 [T, TOPK] on session device");
-  FUSED_TP_CHECK(tv_is_cuda(topk_w_in) && tv_device_id(topk_w_in) == s->device &&
-                  tv_is_contiguous(topk_w_in) && tv_is_fp32(topk_w_in) &&
-                  topk_w_in.ndim() == 2 && topk_w_in.size(0) == a.T && topk_w_in.size(1) == a.TOPK,
-              "tp_moe_hier_8g topk_w must be contiguous CUDA float32 [T, TOPK] on session device");
+                     tv_is_bf16(out) && out.ndim() == 2 && out.size(0) == a.T && out.size(1) == a.H,
+                 "tp_moe_hier_8g out must be contiguous CUDA bf16 [T, H] on session device");
+  FUSED_TP_CHECK(
+      tv_is_cuda(topk_ids_in) && tv_device_id(topk_ids_in) == s->device &&
+          tv_is_contiguous(topk_ids_in) && tv_is_int64(topk_ids_in) && topk_ids_in.ndim() == 2 &&
+          topk_ids_in.size(0) == a.T && topk_ids_in.size(1) == a.TOPK,
+      "tp_moe_hier_8g topk_ids must be contiguous CUDA int64 [T, TOPK] on session device");
+  FUSED_TP_CHECK(
+      tv_is_cuda(topk_w_in) && tv_device_id(topk_w_in) == s->device &&
+          tv_is_contiguous(topk_w_in) && tv_is_fp32(topk_w_in) && topk_w_in.ndim() == 2 &&
+          topk_w_in.size(0) == a.T && topk_w_in.size(1) == a.TOPK,
+      "tp_moe_hier_8g topk_w must be contiguous CUDA float32 [T, TOPK] on session device");
   if (x_bf16_in.numel() > 0) {
     FUSED_TP_CHECK(tv_is_cuda(x_bf16_in) && tv_device_id(x_bf16_in) == s->device &&
-                    tv_is_contiguous(x_bf16_in) && tv_is_bf16(x_bf16_in) &&
-                    x_bf16_in.ndim() == 2 && x_bf16_in.size(0) == a.T && x_bf16_in.size(1) == a.H,
-                "tp_moe_hier_8g x_bf16 must be contiguous CUDA bf16 [T, H] on session device");
+                       tv_is_contiguous(x_bf16_in) && tv_is_bf16(x_bf16_in) &&
+                       x_bf16_in.ndim() == 2 && x_bf16_in.size(0) == a.T &&
+                       x_bf16_in.size(1) == a.H,
+                   "tp_moe_hier_8g x_bf16 must be contiguous CUDA bf16 [T, H] on session device");
     a.x_bf16 = reinterpret_cast<const __nv_bfloat16*>(x_bf16_in.data_ptr());
   } else if (a.T > 0) {
     const int64_t x_row = (act_dtype == t::kFP8) ? a.H : (a.H / 2);
     FUSED_TP_CHECK(tv_is_cuda(x_in) && tv_device_id(x_in) == s->device && tv_is_contiguous(x_in) &&
-                    int64_t(x_in.numel()) * int64_t(tv_elem_bytes(x_in)) >= int64_t(a.T) * x_row,
-                "tp_moe_hier_8g x_in must be contiguous CUDA tensor on session device");
-    FUSED_TP_CHECK(tv_is_cuda(x_sf_in) && tv_device_id(x_sf_in) == s->device && tv_is_contiguous(x_sf_in) &&
-                    int64_t(x_sf_in.numel()) * int64_t(tv_elem_bytes(x_sf_in)) >= int64_t(a.T) * (a.H / 32),
-                "tp_moe_hier_8g x_sf_in must be contiguous CUDA tensor on session device");
+                       int64_t(x_in.numel()) * int64_t(tv_elem_bytes(x_in)) >= int64_t(a.T) * x_row,
+                   "tp_moe_hier_8g x_in must be contiguous CUDA tensor on session device");
+    FUSED_TP_CHECK(
+        tv_is_cuda(x_sf_in) && tv_device_id(x_sf_in) == s->device && tv_is_contiguous(x_sf_in) &&
+            int64_t(x_sf_in.numel()) * int64_t(tv_elem_bytes(x_sf_in)) >= int64_t(a.T) * (a.H / 32),
+        "tp_moe_hier_8g x_sf_in must be contiguous CUDA tensor on session device");
     a.x = static_cast<const uint8_t*>(x_in.data_ptr());
     a.x_sf = static_cast<const uint8_t*>(x_sf_in.data_ptr());
   }
@@ -905,15 +957,17 @@ void launch_forward(int64_t id, TensorView out, TensorView x_in, TensorView x_sf
   a.l2_stride = size_t(a.H) * a.I_pad / 2;
   a.l1s_stride = a.l1_stride / 16;
   a.l2s_stride = size_t(a.H) * ((a.I_pad + 127) / 128) * 4;
-  FUSED_TP_CHECK(tv_is_cuda(l1) && tv_device_id(l1) == s->device && tv_is_contiguous(l1) &&
-                  size_t(l1.numel()) * size_t(tv_elem_bytes(l1)) >= size_t(a.E) * a.l1_stride &&
-                  tv_is_cuda(l2) && tv_device_id(l2) == s->device && tv_is_contiguous(l2) &&
-                  size_t(l2.numel()) * size_t(tv_elem_bytes(l2)) >= size_t(a.E) * a.l2_stride &&
-                  tv_is_cuda(l1s) && tv_device_id(l1s) == s->device && tv_is_contiguous(l1s) &&
-                  size_t(l1s.numel()) * size_t(tv_elem_bytes(l1s)) >= size_t(a.E) * a.l1s_stride &&
-                  tv_is_cuda(l2s) && tv_device_id(l2s) == s->device && tv_is_contiguous(l2s) &&
-                  size_t(l2s.numel()) * size_t(tv_elem_bytes(l2s)) >= size_t(a.E) * a.l2s_stride,
-              "tp_moe_hier_8g weights/scales must be contiguous CUDA tensors on session device with sufficient bytes");
+  FUSED_TP_CHECK(
+      tv_is_cuda(l1) && tv_device_id(l1) == s->device && tv_is_contiguous(l1) &&
+          size_t(l1.numel()) * size_t(tv_elem_bytes(l1)) >= size_t(a.E) * a.l1_stride &&
+          tv_is_cuda(l2) && tv_device_id(l2) == s->device && tv_is_contiguous(l2) &&
+          size_t(l2.numel()) * size_t(tv_elem_bytes(l2)) >= size_t(a.E) * a.l2_stride &&
+          tv_is_cuda(l1s) && tv_device_id(l1s) == s->device && tv_is_contiguous(l1s) &&
+          size_t(l1s.numel()) * size_t(tv_elem_bytes(l1s)) >= size_t(a.E) * a.l1s_stride &&
+          tv_is_cuda(l2s) && tv_device_id(l2s) == s->device && tv_is_contiguous(l2s) &&
+          size_t(l2s.numel()) * size_t(tv_elem_bytes(l2s)) >= size_t(a.E) * a.l2s_stride,
+      "tp_moe_hier_8g weights/scales must be contiguous CUDA tensors on session device with "
+      "sufficient bytes");
   a.topk_ids = reinterpret_cast<int64_t*>(topk_ids_in.data_ptr());
   a.topk_w = reinterpret_cast<float*>(topk_w_in.data_ptr());
   a.out = reinterpret_cast<__nv_bfloat16*>(out.data_ptr());
@@ -922,11 +976,19 @@ void launch_forward(int64_t id, TensorView out, TensorView x_in, TensorView x_sf
   a.l1s = static_cast<const uint8_t*>(l1s.data_ptr());
   a.l2s = static_cast<const uint8_t*>(l2s.data_ptr());
 
-  a.inter = s->inter; a.inter_s = s->inter_s; a.tmeta = s->tmeta; a.exp_tok = s->exp_tok;
-  a.acc = s->acc; a.tokcnt = s->tokcnt; a.gmap = s->gmap; a.ctr = s->ctr;
+  a.inter = s->inter;
+  a.inter_s = s->inter_s;
+  a.tmeta = s->tmeta;
+  a.exp_tok = s->exp_tok;
+  a.acc = s->acc;
+  a.tokcnt = s->tokcnt;
+  a.gmap = s->gmap;
+  a.ctr = s->ctr;
   a.stamps = reinterpret_cast<unsigned long long*>(stamps_ptr);
   a.pf_bytes = pf_bytes > 0 ? (pf_bytes & ~int64_t(4095)) : 0;
-  a.split1 = int(split1); a.rbmajor = int(rbmajor); a.swiglu_limit = float(swiglu_limit);
+  a.split1 = int(split1);
+  a.rbmajor = int(rbmajor);
+  a.swiglu_limit = float(swiglu_limit);
 
   cudaStream_t stream = get_stream(DLDevice{kDLCUDA, static_cast<int>(s->device)});
   if (s->mode == 1) {

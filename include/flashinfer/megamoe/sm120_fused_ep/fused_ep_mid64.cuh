@@ -16,10 +16,13 @@
 // fused_ep_mid64.cuh: TileMode::kMid64 (M=64, kR=48, 3 CTA/SM = 330/468 CTAs, 160 threads/CTA)
 //   Pure-LSA mid-B & skewed-routing high-MLP path for both:
 //     - W4A4 (kMXFP4): K=256 SW128 2D-TMA (8 KB/stage) + SW128 cp.async X (6 KB/stage), 2 stages
-//     - W4A8 (kFP8):   K=256 UINT8 SW128 TMA (8 KB/stage) decoupled from K=128 SW128 cp.async FP8 X (6 KB/stage), 2 stages
+//     - W4A8 (kFP8):   K=256 UINT8 SW128 TMA (8 KB/stage) decoupled from K=128 SW128 cp.async FP8 X
+//     (6 KB/stage), 2 stages
 //   Shared properties (both fit in 32,256 B <= 33,024 B -> 3 CTAs/SM on SM120!):
-//     - Reuses the EXACT SAME ncclWindow_t symmetric buffer, FusedEpArgs, GinMap, GinCtrl (0 cudaIpc!)
-//     - Full 3-way owner-side BF16 local_fold pre-reduction + s_ret 64B direct PCIe BAR1 bulk_s2g_1d
+//     - Reuses the EXACT SAME ncclWindow_t symmetric buffer, FusedEpArgs, GinMap, GinCtrl (0
+//     cudaIpc!)
+//     - Full 3-way owner-side BF16 local_fold pre-reduction + s_ret 64B direct PCIe BAR1
+//     bulk_s2g_1d
 //       + coalesced uint4 scale flush + progressive combine + zero cross-GPU exit barrier.
 #pragma once
 
@@ -45,32 +48,43 @@ struct FusedEpMid64Geo {
   static constexpr bool kHwUnpackFp8 = kIsFp8 && kHwUnpack;
   static constexpr int kM = 64;
   static constexpr int kTileNH = 6;
-  static constexpr int kR = 48;                             // 48 rows for BOTH FP4 and FP8!
+  static constexpr int kR = 48;  // 48 rows for BOTH FP4 and FP8!
   static constexpr int kStages = 2;
-  static constexpr int kWRowBytes = (!kIsFp8 || kHwUnpackFp8) ? 128 : 64;  // SW128 (FP4 / HW FP8) vs SW64 (SW FP8)
-  static constexpr int kWTxBytes = kIsFp8 ? (kM * 64) : (kM * 128);  // 4 KB (FP8 K=128) or 8 KB (FP4 K=256)
-  static constexpr int kXRowBytes = 128;                    // SW128: K=256 FP4 (128B) or K=128 FP8 (128B)
-  static constexpr int kWBytes = kM * kWRowBytes;           // 8192 B (FP4 / HW FP8) or 4096 B (SW FP8)
-  static constexpr int kXBytes = kR * kXRowBytes;           // 6144 B
-  static constexpr int kWRingBytes = kStages * kWBytes;     // 16384 B (FP4 / HW FP8) or 8192 B (SW FP8)
-  static constexpr int kStageBytes = kWBytes + kXBytes;     // 14336 B (FP4 / HW FP8) or 10240 B (SW FP8) (1024B-aligned!)
-  static constexpr int kRingsBytes = kStages * kStageBytes; // 28672 B (FP4 / HW FP8) or 20480 B (SW FP8)
-  static constexpr int kSfaOff = kRingsBytes;               // 28672 B (FP4 / HW FP8) or 20480 B (SW FP8)
-  static constexpr int kSfaBytes = kIsFp8 ? (kStages * 512) : 0;  // 1024 B (FP8 2x512B cp.async SMEM sfa!)
+  static constexpr int kWRowBytes =
+      (!kIsFp8 || kHwUnpackFp8) ? 128 : 64;  // SW128 (FP4 / HW FP8) vs SW64 (SW FP8)
+  static constexpr int kWTxBytes =
+      kIsFp8 ? (kM * 64) : (kM * 128);             // 4 KB (FP8 K=128) or 8 KB (FP4 K=256)
+  static constexpr int kXRowBytes = 128;           // SW128: K=256 FP4 (128B) or K=128 FP8 (128B)
+  static constexpr int kWBytes = kM * kWRowBytes;  // 8192 B (FP4 / HW FP8) or 4096 B (SW FP8)
+  static constexpr int kXBytes = kR * kXRowBytes;  // 6144 B
+  static constexpr int kWRingBytes =
+      kStages * kWBytes;  // 16384 B (FP4 / HW FP8) or 8192 B (SW FP8)
+  static constexpr int kStageBytes =
+      kWBytes + kXBytes;  // 14336 B (FP4 / HW FP8) or 10240 B (SW FP8) (1024B-aligned!)
+  static constexpr int kRingsBytes =
+      kStages * kStageBytes;                   // 28672 B (FP4 / HW FP8) or 20480 B (SW FP8)
+  static constexpr int kSfaOff = kRingsBytes;  // 28672 B (FP4 / HW FP8) or 20480 B (SW FP8)
+  static constexpr int kSfaBytes =
+      kIsFp8 ? (kStages * 512) : 0;  // 1024 B (FP8 2x512B cp.async SMEM sfa!)
 
-  static constexpr int kI8F32Bytes = kR * 64 * 4;           // 12288 B
-  static constexpr int kPreMetaOff = kI8F32Bytes;           // + 6 * 48 * 4 = 13440 B
-  static constexpr int kWorkBytes = ((kRingsBytes + kSfaBytes) + 255) & ~255;  // 29696 B (HW FP8) / 21504 B (SW FP8) / 28672 B (FP4)
+  static constexpr int kI8F32Bytes = kR * 64 * 4;  // 12288 B
+  static constexpr int kPreMetaOff = kI8F32Bytes;  // + 6 * 48 * 4 = 13440 B
+  static constexpr int kWorkBytes = ((kRingsBytes + kSfaBytes) + 255) &
+                                    ~255;  // 29696 B (HW FP8) / 21504 B (SW FP8) / 28672 B (FP4)
 
-  static constexpr int kBarOff = kWorkBytes;                // 32 B (unified wfull[2] + wempty[2])
-  static constexpr int kScalOff = kBarOff + 32;             // 112 B (28 ints)
-  static constexpr int kMetaOff = kScalOff + 112;           // compact uint16_t[48] = 96 B (total 240 B <= 256 B!)
+  static constexpr int kBarOff = kWorkBytes;     // 32 B (unified wfull[2] + wempty[2])
+  static constexpr int kScalOff = kBarOff + 32;  // 112 B (28 ints)
+  static constexpr int kMetaOff =
+      kScalOff + 112;  // compact uint16_t[48] = 96 B (total 240 B <= 256 B!)
   static constexpr int kTailAligned = ((32 + 112 + kR * 2) + 255) & ~255;  // 256 B
 
-  static constexpr int kRetOff = kWorkBytes + kTailAligned; // 29952 B (HW FP8) / 21760 B (SW FP8) / 28928 B (FP4)
-  static constexpr int kRetCap = kR;                        // 48
-  static constexpr int kRetBytes = kRetCap * kM;            // 3072 B
-  static constexpr int kSmemBytes = kRetOff + kRetBytes;    // 33024 B (HW FP8) / 24832 B (SW FP8) / 32000 B (FP4) <= 33024 B (3 CTA/SM!)
+  static constexpr int kRetOff =
+      kWorkBytes + kTailAligned;      // 29952 B (HW FP8) / 21760 B (SW FP8) / 28928 B (FP4)
+  static constexpr int kRetCap = kR;  // 48
+  static constexpr int kRetBytes = kRetCap * kM;  // 3072 B
+  static constexpr int kSmemBytes =
+      kRetOff +
+      kRetBytes;  // 33024 B (HW FP8) / 24832 B (SW FP8) / 32000 B (FP4) <= 33024 B (3 CTA/SM!)
   static_assert(kSmemBytes <= 33024, "FusedEpMid64Geo SMEM exceeds SM120 3-CTA/SM budget");
 };
 
@@ -113,7 +127,7 @@ __device__ __forceinline__ void unpack_fp4_quad_m64(uint32_t (&af)[4], const uin
 
 template <ActDtype kAct, bool kFold = true, bool kHwUnpack = false>
 __global__ void __launch_bounds__(kMidThreads, 3)
-fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
+    fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
   using G = FusedEpMid64Geo<kAct, kHwUnpack>;
   constexpr bool kIsFp8 = (kAct == ActDtype::kFP8);
   constexpr int kDispWarps = kMidTotalWarps;  // 5 warps/CTA in Phase 2 dispatch
@@ -207,8 +221,7 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
         const int64_t* const g_ids = a.topk_ids + size_t(tbase) * TOPK;
         for (int u = tid; u < ntot; u += kMidThreads) {
           const int64_t id = g_ids[u];
-          s_ids[u] =
-              static_cast<int16_t>(map_eid(a, id, we64));
+          s_ids[u] = static_cast<int16_t>(map_eid(a, id, we64));
         }
         __syncthreads();
         for (int lt = tid; lt < ntk; lt += kMidThreads) {
@@ -235,14 +248,22 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
             if constexpr (!kFold) {
               if (own < d) ++my_ob;
             }
-            if (own == 0) f0 = min(f0, loc);
-            else if (own == 1) f1 = min(f1, loc);
-            else if (own == 2) f2 = min(f2, loc);
-            else if (own == 3) f3 = min(f3, loc);
-            else if (own == 4) f4 = min(f4, loc);
-            else if (own == 5) f5 = min(f5, loc);
-            else if (own == 6) f6 = min(f6, loc);
-            else if (own == 7) f7 = min(f7, loc);
+            if (own == 0)
+              f0 = min(f0, loc);
+            else if (own == 1)
+              f1 = min(f1, loc);
+            else if (own == 2)
+              f2 = min(f2, loc);
+            else if (own == 3)
+              f3 = min(f3, loc);
+            else if (own == 4)
+              f4 = min(f4, loc);
+            else if (own == 5)
+              f5 = min(f5, loc);
+            else if (own == 6)
+              f6 = min(f6, loc);
+            else if (own == 7)
+              f7 = min(f7, loc);
           }
           const int t_mod = t % NC;
           auto add_diff = [&](int d2, int fv) {
@@ -251,8 +272,14 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
               if (el0 < EL) atomic_add_smem_agg(red, EL + el0 * NC + t_mod);
             }
           };
-          add_diff(0, f0); add_diff(1, f1); add_diff(2, f2); add_diff(3, f3);
-          add_diff(4, f4); add_diff(5, f5); add_diff(6, f6); add_diff(7, f7);
+          add_diff(0, f0);
+          add_diff(1, f1);
+          add_diff(2, f2);
+          add_diff(3, f3);
+          add_diff(4, f4);
+          add_diff(5, f5);
+          add_diff(6, f6);
+          add_diff(7, f7);
         }
         __syncthreads();
       }
@@ -279,7 +306,8 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
     }
   }
 
-  // ---------------- t=0 L2 prefetch of locally routed experts' FC1 weights (rows <= 16) ----------------
+  // ---------------- t=0 L2 prefetch of locally routed experts' FC1 weights (rows <= 16)
+  // ----------------
   if (bid > NC && bid < ncta - W && a.pf0_bytes > 0) {
     unsigned* known = s_rdy;
     __syncthreads();
@@ -350,8 +378,7 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
         const int blk = idx - ti * nblk;
         const int t = c + ti * NC;
         uint8_t* const row_dst = my_inbox + size_t(t) * RX;
-        const uint4* src =
-            reinterpret_cast<const uint4*>(a.x_bf16 + size_t(t) * H + blk * 32);
+        const uint4* src = reinterpret_cast<const uint4*>(a.x_bf16 + size_t(t) * H + blk * 32);
         if constexpr (!kIsFp8) {
           quant32_bf16_to_mxfp4(src, reinterpret_cast<uint4*>(row_dst + blk * 16),
                                 row_dst + act_stride + blk);
@@ -376,8 +403,7 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
         const int64_t* const g_ids = a.topk_ids + size_t(tbase) * TOPK;
         for (int u = tid; u < ntot; u += kMidThreads) {
           const int64_t id = g_ids[u];
-          s_ids[u] =
-              static_cast<int16_t>(map_eid(a, id, we64));
+          s_ids[u] = static_cast<int16_t>(map_eid(a, id, we64));
         }
         __syncthreads();
         const int off_c = (c - (tbase % NC) + NC) % NC;
@@ -418,14 +444,22 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
               if constexpr (!kFold) a.pos_table[size_t(t) * TOPK + k] = ecnt[e] + slot;
             }
             const int own = e / EL, loc = e - own * EL;
-            if (own == 0) f0 = min(f0, loc);
-            else if (own == 1) f1 = min(f1, loc);
-            else if (own == 2) f2 = min(f2, loc);
-            else if (own == 3) f3 = min(f3, loc);
-            else if (own == 4) f4 = min(f4, loc);
-            else if (own == 5) f5 = min(f5, loc);
-            else if (own == 6) f6 = min(f6, loc);
-            else if (own == 7) f7 = min(f7, loc);
+            if (own == 0)
+              f0 = min(f0, loc);
+            else if (own == 1)
+              f1 = min(f1, loc);
+            else if (own == 2)
+              f2 = min(f2, loc);
+            else if (own == 3)
+              f3 = min(f3, loc);
+            else if (own == 4)
+              f4 = min(f4, loc);
+            else if (own == 5)
+              f5 = min(f5, loc);
+            else if (own == 6)
+              f6 = min(f6, loc);
+            else if (own == 7)
+              f7 = min(f7, loc);
           }
           if (!mine) continue;
           auto emit_u = [&](int d, int fv) {
@@ -437,8 +471,14 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
                 ulist[atomic_inc_smem_agg(hist, key)] = (t << 3) | d;
             }
           };
-          emit_u(0, f0); emit_u(1, f1); emit_u(2, f2); emit_u(3, f3);
-          emit_u(4, f4); emit_u(5, f5); emit_u(6, f6); emit_u(7, f7);
+          emit_u(0, f0);
+          emit_u(1, f1);
+          emit_u(2, f2);
+          emit_u(3, f3);
+          emit_u(4, f4);
+          emit_u(5, f5);
+          emit_u(6, f6);
+          emit_u(7, f7);
         }
         __syncthreads();
       }
@@ -500,12 +540,11 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
       if (d != a.rank) {
         const uint8_t* const my_row =
             (a.x_bf16 != nullptr) ? (disp_in + (size_t(a.rank) * TCAP + t) * RX) : nullptr;
-        const uint4* const src4 = reinterpret_cast<const uint4*>(
-            my_row ? my_row : (a.x_act + size_t(t) * act_stride));
+        const uint4* const src4 =
+            reinterpret_cast<const uint4*>(my_row ? my_row : (a.x_act + size_t(t) * act_stride));
         const uint2* const sf_src = reinterpret_cast<const uint2*>(
             my_row ? (my_row + act_stride) : (a.x_sf + size_t(t) * (H >> 5)));
-        uint8_t* const dst_row =
-            a.peer_lsa[d] + a.off.disp_in + (size_t(a.rank) * TCAP + t) * RX;
+        uint8_t* const dst_row = a.peer_lsa[d] + a.off.disp_in + (size_t(a.rank) * TCAP + t) * RX;
         uint4* const dst4 = reinterpret_cast<uint4*>(dst_row);
 #pragma unroll 1
         for (int b = 0; b < n4_act; b += 4 * 32) {
@@ -513,8 +552,7 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
 #pragma unroll
           for (int jj = 0; jj < 4; ++jj)
             if (b + jj * 32 + lane < n4_act)
-              v[jj] = my_row ? __ldca(src4 + b + jj * 32 + lane)
-                             : __ldg(src4 + b + jj * 32 + lane);
+              v[jj] = my_row ? __ldca(src4 + b + jj * 32 + lane) : __ldg(src4 + b + jj * 32 + lane);
 #pragma unroll
           for (int jj = 0; jj < 4; ++jj)
             if (b + jj * 32 + lane < n4_act) dst4[b + jj * 32 + lane] = v[jj];
@@ -525,8 +563,7 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
       }
       ++done;
       const bool fire_prog =
-          (q + kDispWarps >= nunits) ||
-          ((done <= 8) ? ((done & 1) == 0) : (((done - 8) & 3) == 0));
+          (q + kDispWarps >= nunits) || ((done <= 8) ? ((done & 1) == 0) : (((done - 8) & 3) == 0));
       if (fire_prog) {
         fence_acq_rel_sys();
         __syncwarp();
@@ -596,8 +633,7 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
             const int y = __shfl_up_sync(0xffffffffu, incl, o);
             if (lane >= o) incl += y;
           }
-          if (el < EL)
-            gmap->need[w * EL + el][cc] = gmap->cnt[w][el] ? (run + incl) : 0;
+          if (el < EL) gmap->need[w * EL + el][cc] = gmap->cnt[w][el] ? (run + incl) : 0;
           run += __shfl_sync(0xffffffffu, incl, 31);
         }
       }
@@ -723,7 +759,8 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
             gmap->grp_prefix[pos + 1] = gp_end;
             gmap->row_prefix[pos + 1] = rsum + ir;
           }
-          const unsigned hit = __ballot_sync(0xffffffffu, (pos < act_el) && (gp_end * nblk1_m >= ncta));
+          const unsigned hit =
+              __ballot_sync(0xffffffffu, (pos < act_el) && (gp_end * nblk1_m >= ncta));
           if (wave1_lag == act_el && hit != 0u) wave1_lag = base + __ffs(hit);
           gsum += __shfl_sync(0xffffffffu, ig, 31);
           rsum += __shfl_sync(0xffffffffu, ir, 31);
@@ -769,7 +806,7 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
     if (tid == 0) {
       const int act_el_q = gmap->act_el;
       s_total_g = (act_el_q > 0) ? gmap->grp_prefix[act_el_q] : 0;
-      s_cur_step = 0;      // repurposed as s_gid (current global group id)
+      s_cur_step = 0;  // repurposed as s_gid (current global group id)
       s_cur_item_off = 0;
       s_local_fc2 = 0;
     }
@@ -786,12 +823,12 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
         (!kIsFp8 || G::kHwUnpackFp8)
             ? (uint32_t(a_row * 128) + uint32_t(((lane >> 4) << 4) ^ ((a_row & 7) << 4)))
             : (uint32_t(mrow * 64) + (uint32_t((mrow >> 1) & 3) << 4) + uint32_t(c_l * 2));
-    const uint32_t x_off0 =
-        uint32_t(b_row * 128) + uint32_t(((mi_l & 1) ^ (lane & 7)) << 4);
+    const uint32_t x_off0 = uint32_t(b_row * 128) + uint32_t(((mi_l & 1) ^ (lane & 7)) << 4);
     constexpr uint32_t kXPairStride = 16u * 128u;  // 2048 B
 
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-    uint32_t pstate = 0u;  // FP4: bit0=ws, bit2=wph, bit3=wwrap | FP8: bit0=ws,bit1=wph,bit2=ww,bit3=xs,bit4=xph,bit5=xw
+    uint32_t pstate = 0u;  // FP4: bit0=ws, bit2=wph, bit3=wwrap | FP8:
+                           // bit0=ws,bit1=wph,bit2=ww,bit3=xs,bit4=xph,bit5=xw
     int ret_fl = 0;
     int my_gid = 0;
 
@@ -926,9 +963,8 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
       const uint32_t s_meta_u32 = sbase + G::kMetaOff;
       const int y_row = s_yrow;
 
-      const uint32_t* const ws_el =
-          l1_c ? (a.w1_sfb + size_t(el) * a.w1s_stride_u32)
-               : (a.w2_sfb + size_t(el) * a.w2s_stride_u32);
+      const uint32_t* const ws_el = l1_c ? (a.w1_sfb + size_t(el) * a.w1s_stride_u32)
+                                         : (a.w2_sfb + size_t(el) * a.w2s_stride_u32);
       const int nb0 = rb * kMidMathWarps + warp;
       int sp_step = 16;
       const uint32_t* const sp0 =
@@ -979,7 +1015,8 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
           const uint64_t tma_hint = (ch + 1 < s_c1) ? kTmaEvictNormal : kTmaEvictFirst;
           const int nst_loop = kIsFp8 ? nst128 : nst256;
           const uint32_t* const sfa_base_p =
-              (kIsFp8 && a.scale_layout == 1) ? (ws_el + size_t(rb >> 1) * 128 + size_t(lane * 4)) : nullptr;
+              (kIsFp8 && a.scale_layout == 1) ? (ws_el + size_t(rb >> 1) * 128 + size_t(lane * 4))
+                                              : nullptr;
           for (int st = 0; st < nst_loop; ++st) {
             const uint32_t ws = pstate & 1u;
             const uint32_t wph = (pstate >> 2) & 1u;
@@ -1033,8 +1070,7 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
             }
           }
 #pragma unroll
-          for (int h = 0; h < G::kTileNH; ++h)
-            acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
+          for (int h = 0; h < G::kTileNH; ++h) acc[h][0] = acc[h][1] = acc[h][2] = acc[h][3] = 0.f;
 
           auto run_kloop = [&](auto act_pairs_tag) {
             constexpr int kActP = decltype(act_pairs_tag)::value;
@@ -1076,7 +1112,7 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
                         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                         if (lane == 0) mbar_arrive(wempty + ws * 8);
                       }
-                      mma_w4a4(acc[h],     af0, br[bp][0], br[bp][1], sfa0, sel, sfb[h],     sel);
+                      mma_w4a4(acc[h], af0, br[bp][0], br[bp][1], sfa0, sel, sfb[h], sel);
                       mma_w4a4(acc[h + 1], af0, br[bp][2], br[bp][3], sfa0, sel, sfb[h + 1], sel);
                     }
                   }
@@ -1116,7 +1152,10 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
                   const int an = au ^ 1;
                   if constexpr (G::kHwUnpackFp8) {
                     if (u + 1 < 4) ldsm_b4x16_p64(af[an], wb0 ^ uint32_t((u + 1) << 5));
-                    af[au][0] <<= 2; af[au][1] <<= 2; af[au][2] <<= 2; af[au][3] <<= 2;
+                    af[au][0] <<= 2;
+                    af[au][1] <<= 2;
+                    af[au][2] <<= 2;
+                    af[au][3] <<= 2;
                   } else {
                     if (u + 1 < 4) ld_fp4_quad_raw_s64(af[an], wb0 ^ uint32_t((u + 1) << 4));
                     unpack_fp4_quad_u8(af[au], af[au]);
@@ -1136,7 +1175,7 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
                       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                       if (lane == 0) mbar_arrive(wempty + ws * 8);
                     }
-                    mma_w4a8(acc[h],     af[au], br[bp][0], br[bp][1], sfa, sel, sfb[h],     sel);
+                    mma_w4a8(acc[h], af[au], br[bp][0], br[bp][1], sfa, sel, sfb[h], sel);
                     mma_w4a8(acc[h + 1], af[au], br[bp][2], br[bp][3], sfa, sel, sfb[h + 1], sel);
                   }
                 }
@@ -1169,10 +1208,9 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
                 const float up_raw = acc[th][2 + h];
                 const float gate =
                     (a.swiglu_limit > 0.f) ? fminf(gate_raw, a.swiglu_limit) : gate_raw;
-                const float up =
-                    (a.swiglu_limit > 0.f)
-                        ? fminf(fmaxf(up_raw, -a.swiglu_limit), a.swiglu_limit)
-                        : up_raw;
+                const float up = (a.swiglu_limit > 0.f)
+                                     ? fminf(fmaxf(up_raw, -a.swiglu_limit), a.swiglu_limit)
+                                     : up_raw;
                 const int tk = th * 8 + 2 * c_l + h;
                 st_shared_f32(sbase + uint32_t((tk * kEpiPitch + col) * 4),
                               gate / (1.f + __expf(-gate)) * up);
@@ -1251,11 +1289,11 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
           asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
           __syncthreads();
         } else {
-          // ---- FC2 Epilogue: 3-Way Owner-Side BF16 local_fold Pre-Reduction + s_ret 64B bulk_s2g ----
+          // ---- FC2 Epilogue: 3-Way Owner-Side BF16 local_fold Pre-Reduction + s_ret 64B bulk_s2g
+          // ----
           uint32_t* const s_row_wt = reinterpret_cast<uint32_t*>(dyn + G::kPreMetaOff);
           float* const s_row_wk = reinterpret_cast<float*>(dyn + G::kPreMetaOff + G::kR * 4);
-          uint32_t* const s_send_wt =
-              reinterpret_cast<uint32_t*>(dyn + G::kPreMetaOff + G::kR * 8);
+          uint32_t* const s_send_wt = reinterpret_cast<uint32_t*>(dyn + G::kPreMetaOff + G::kR * 8);
           uint32_t* const s_sc_flush =
               reinterpret_cast<uint32_t*>(dyn + G::kPreMetaOff + G::kR * 12);
           uint32_t* const s_last_list =
@@ -1312,8 +1350,12 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
             uint4 o2 = ld_shared_u32x4(blk_f + uint32_t((2 ^ rot_q) << 4));
             uint4 o3 = ld_shared_u32x4(blk_f + uint32_t((3 ^ rot_q) << 4));
             if (rot_q) {
-              uint4 t0 = o0; o0 = o1; o1 = t0;
-              uint4 t2 = o2; o2 = o3; o3 = t2;
+              uint4 t0 = o0;
+              o0 = o1;
+              o1 = t0;
+              uint4 t2 = o2;
+              o2 = o3;
+              o3 = t2;
             }
             const float4* const p0 = reinterpret_cast<const float4*>(&o0);
             const float4* const p1 = reinterpret_cast<const float4*>(&o1);
@@ -1329,10 +1371,9 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
             const __nv_bfloat162 p1 = __floats2bfloat162_rn(a0.z, a0.w);
             const __nv_bfloat162 p2 = __floats2bfloat162_rn(a1.x, a1.y);
             const __nv_bfloat162 p3 = __floats2bfloat162_rn(a1.z, a1.w);
-            return make_uint4(*reinterpret_cast<const uint32_t*>(&p0),
-                              *reinterpret_cast<const uint32_t*>(&p1),
-                              *reinterpret_cast<const uint32_t*>(&p2),
-                              *reinterpret_cast<const uint32_t*>(&p3));
+            return make_uint4(
+                *reinterpret_cast<const uint32_t*>(&p0), *reinterpret_cast<const uint32_t*>(&p1),
+                *reinterpret_cast<const uint32_t*>(&p2), *reinterpret_cast<const uint32_t*>(&p3));
           };
           auto unpack_bf16x8 = [](uint4 u, float4& a0, float4& a1) {
             const __nv_bfloat162* const b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
@@ -1379,9 +1420,8 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
                   }
                   const float sc_f = __bfloat162float(sc_b);
                   const float inv = (sc_f > 0.f) ? (1.f / sc_f) : 0.f;
-                  *reinterpret_cast<uint4*>(dyn + G::kRetOff + tk * 64 + q4 * 16) =
-                      make_uint4(pack_f4(v0, inv), pack_f4(v1, inv), pack_f4(v2, inv),
-                                 pack_f4(v3, inv));
+                  *reinterpret_cast<uint4*>(dyn + G::kRetOff + tk * 64 + q4 * 16) = make_uint4(
+                      pack_f4(v0, inv), pack_f4(v1, inv), pack_f4(v2, inv), pack_f4(v3, inv));
                   if (q4 == 0) {
                     reinterpret_cast<uint16_t*>(dyn + G::kPreMetaOff)[tk] =
                         __bfloat16_as_ushort(sc_b);
@@ -1396,16 +1436,14 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
                 int w, i;
                 token_src(gmap, el, r0_e + tk, W, w, i);
                 const int gpos = gmap->pos_base[w][el] + i;
-                uint16_t* const dst_sc =
-                    reinterpret_cast<uint16_t*>(a.peer_lsa[w] + a.off.ret_in +
-                                                size_t(H) * TCAP * TOPK) +
-                    size_t(rb) * (size_t(TCAP) * TOPK) + gpos;
+                uint16_t* const dst_sc = reinterpret_cast<uint16_t*>(a.peer_lsa[w] + a.off.ret_in +
+                                                                     size_t(H) * TCAP * TOPK) +
+                                         size_t(rb) * (size_t(TCAP) * TOPK) + gpos;
                 const uint16_t sc_u16 = reinterpret_cast<const uint16_t*>(dyn + G::kPreMetaOff)[tk];
                 if (w == a.rank) {
                   *dst_sc = sc_u16;
                 } else {
-                  asm volatile("st.global.cs.u16 [%0], %1;" ::"l"(dst_sc), "h"(sc_u16)
-                               : "memory");
+                  asm volatile("st.global.cs.u16 [%0], %1;" ::"l"(dst_sc), "h"(sc_u16) : "memory");
                 }
               }
               if (lane == 0) {
@@ -1435,180 +1473,184 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             __syncthreads();
           } else {
-          if (warp < kMidMathWarps) {
-            for (int base = 0; base < nrow_e; base += 32) {
-              const int tk = base + r_tid;
-              if (tk < nrow_e) {
-                const uint32_t wt = s_row_wt[tk];
-                const int w = int(wt & 7u);
-                const int hit_cnt = int((wt >> 3) & 15u);
-                const int t = int(wt >> 7);
-                if (w == a.rank || hit_cnt >= 2) {
-                  float4 v0, v1, v2, v3;
-                  load_s_f32_weighted(tk, s_row_wk[tk], v0, v1, v2, v3);
-                  const uint4 b0 = pack_bf16x8(v0, v1);
-                  const uint4 b1 = pack_bf16x8(v2, v3);
-                  if (w == a.rank) {
-                    uint4* const lf = reinterpret_cast<uint4*>(
-                        a.local_fold + (size_t(w) * TCAP + t) * H + rb * 64 + q4 * 16);
-                    if (hit_cnt == 1) {
-                      st_cg_u4(lf, b0);
-                      st_cg_u4(lf + 1, b1);
-                    } else {
-                      red_add_bf16x8(lf, b0);
-                      red_add_bf16x8(lf + 1, b1);
-                    }
-                  } else {
-                    uint4* const lf0 = reinterpret_cast<uint4*>(
-                        a.local_fold + (size_t(w) * TCAP + t) * H + rb * 64) + q4;
-                    red_add_bf16x8(lf0, b0);
-                    red_add_bf16x8(lf0 + 4, b1);
-                  }
-                }
-              }
-            }
-            fence_acq_rel_gpu();
-          } else if (lane == 0 && ret_fl > 0) {
-            asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-            ret_fl = 0;
-          }
-          __syncthreads();
-
-          if (tid < nrow_e) {
-            const int tk = tid;
-            const uint32_t wt = s_row_wt[tk];
-            const int w = int(wt & 7u);
-            const int hit_cnt = int((wt >> 3) & 15u);
-            const int t = int(wt >> 7);
-            if (w != a.rank) {
-              if (hit_cnt == 1) {
-                s_send_list[atomicAdd(&s_n_send, 1)] = uint32_t(tk);
-                s_send_wt[tk] = (uint32_t(t) << 3) | uint32_t(w);
-              } else {
-                int* const fptr = a.fcnt + (size_t(w) * TCAP + t) * nblk2 + rb;
-                if (atom_add_acq_rel_gpu(fptr, 1) == hit_cnt - 1) {
-                  st_cg_u32(reinterpret_cast<uint32_t*>(fptr), 0u);
-                  s_last_list[atomicAdd(&s_n_last, 1)] = uint32_t(tk);
-                  s_send_list[atomicAdd(&s_n_send, 1)] = 0x10000u | uint32_t(tk);
-                  s_send_wt[tk] = (uint32_t(t) << 3) | uint32_t(w);
-                } else {
-                  s_send_wt[tk] = 0xFFFFFFFFu;
-                }
-              }
-            } else {
-              s_send_wt[tk] = 0xFFFFFFFFu;
-            }
-          }
-          __syncthreads();
-
-          const int n_send = s_n_send;
-          if (n_send > 0) {
             if (warp < kMidMathWarps) {
-              for (int base = 0; base < n_send; base += 32) {
-                const int si_loc = base + r_tid;
-                if (si_loc < n_send) {
-                  const uint32_t ent = s_send_list[si_loc];
-                  const int tk = int(ent & 0xFFFFu);
-                  const uint32_t wt = s_send_wt[tk];
+              for (int base = 0; base < nrow_e; base += 32) {
+                const int tk = base + r_tid;
+                if (tk < nrow_e) {
+                  const uint32_t wt = s_row_wt[tk];
                   const int w = int(wt & 7u);
-                  const int t = int(wt >> 3);
-                  float4 v0, v1, v2, v3;
-                  if ((ent & 0x10000u) == 0u) {
+                  const int hit_cnt = int((wt >> 3) & 15u);
+                  const int t = int(wt >> 7);
+                  if (w == a.rank || hit_cnt >= 2) {
+                    float4 v0, v1, v2, v3;
                     load_s_f32_weighted(tk, s_row_wk[tk], v0, v1, v2, v3);
-                  } else {
-                    const uint4* const lf0 = reinterpret_cast<const uint4*>(
-                        a.local_fold + (size_t(w) * TCAP + t) * H + rb * 64) + q4;
-                    const uint4 r0 = __ldcg(lf0);
-                    const uint4 r1 = __ldcg(lf0 + 4);
-                    unpack_bf16x8(r0, v0, v1);
-                    unpack_bf16x8(r1, v2, v3);
-                  }
-                  float amax = 0.f;
-                  amax = f4_amax(v0, amax);
-                  amax = f4_amax(v1, amax);
-                  amax = f4_amax(v2, amax);
-                  amax = f4_amax(v3, amax);
-                  amax = fmaxf(amax, __shfl_xor_sync(half_mask, amax, 1));
-                  amax = fmaxf(amax, __shfl_xor_sync(half_mask, amax, 2));
-                  __nv_bfloat16 sc_b = __float2bfloat16_rn(amax * (1.f / 127.f));
-                  if (isfinite(amax) && __bfloat162float(sc_b) * 127.f < amax) {
-                    sc_b = __ushort_as_bfloat16(uint16_t(__bfloat16_as_ushort(sc_b) + 1u));
-                  }
-                  const float sc_f = __bfloat162float(sc_b);
-                  const float inv = (sc_f > 0.f) ? (1.f / sc_f) : 0.f;
-                  *reinterpret_cast<uint4*>(dyn + G::kRetOff + si_loc * 64 + q4 * 16) =
-                      make_uint4(pack_f4(v0, inv), pack_f4(v1, inv), pack_f4(v2, inv),
-                                 pack_f4(v3, inv));
-                  if (q4 == 0) {
-                    uint16_t* const lsc16 = reinterpret_cast<uint16_t*>(a.ret_stage);
-                    const size_t base_sc = (size_t(w) * TCAP + t) * (SC_BYTES >> 1) + rb;
-                    asm volatile("st.global.cg.u16 [%0], %1;" ::"l"(lsc16 + base_sc),
-                                 "h"(__bfloat16_as_ushort(sc_b))
-                                 : "memory");
-                    int* const fsc = a.fcnt_sc + size_t(w) * TCAP + t;
-                    if (atom_add_acq_rel_gpu(fsc, 1) == nblk2 - 1) {
-                      st_cg_u32(reinterpret_cast<uint32_t*>(fsc), 0u);
-                      s_sc_flush[atomicAdd(&s_n_sc_flush, 1)] = wt;
+                    const uint4 b0 = pack_bf16x8(v0, v1);
+                    const uint4 b1 = pack_bf16x8(v2, v3);
+                    if (w == a.rank) {
+                      uint4* const lf = reinterpret_cast<uint4*>(
+                          a.local_fold + (size_t(w) * TCAP + t) * H + rb * 64 + q4 * 16);
+                      if (hit_cnt == 1) {
+                        st_cg_u4(lf, b0);
+                        st_cg_u4(lf + 1, b1);
+                      } else {
+                        red_add_bf16x8(lf, b0);
+                        red_add_bf16x8(lf + 1, b1);
+                      }
+                    } else {
+                      uint4* const lf0 = reinterpret_cast<uint4*>(
+                                             a.local_fold + (size_t(w) * TCAP + t) * H + rb * 64) +
+                                         q4;
+                      red_add_bf16x8(lf0, b0);
+                      red_add_bf16x8(lf0 + 4, b1);
                     }
                   }
                 }
               }
+              fence_acq_rel_gpu();
+            } else if (lane == 0 && ret_fl > 0) {
+              asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
               asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+              ret_fl = 0;
             }
             __syncthreads();
 
-            if (warp == kMidProdWarp && lane == 0) {
-              for (int si_loc = 0; si_loc < n_send; ++si_loc) {
-                const int tk = int(s_send_list[si_loc] & 0xFFFFu);
-                const uint32_t wt = s_send_wt[tk];
-                const int dst_w = int(wt & 7u);
-                const int t = int(wt >> 3);
-                uint8_t* const dst_g = a.peer_lsa[dst_w] + a.off.ret_in +
-                                       (size_t(a.rank) * TCAP + t) * H + rb * 64;
-                bulk_s2g_1d(dst_g, sbase + uint32_t(G::kRetOff + si_loc * 64), 64u);
+            if (tid < nrow_e) {
+              const int tk = tid;
+              const uint32_t wt = s_row_wt[tk];
+              const int w = int(wt & 7u);
+              const int hit_cnt = int((wt >> 3) & 15u);
+              const int t = int(wt >> 7);
+              if (w != a.rank) {
+                if (hit_cnt == 1) {
+                  s_send_list[atomicAdd(&s_n_send, 1)] = uint32_t(tk);
+                  s_send_wt[tk] = (uint32_t(t) << 3) | uint32_t(w);
+                } else {
+                  int* const fptr = a.fcnt + (size_t(w) * TCAP + t) * nblk2 + rb;
+                  if (atom_add_acq_rel_gpu(fptr, 1) == hit_cnt - 1) {
+                    st_cg_u32(reinterpret_cast<uint32_t*>(fptr), 0u);
+                    s_last_list[atomicAdd(&s_n_last, 1)] = uint32_t(tk);
+                    s_send_list[atomicAdd(&s_n_send, 1)] = 0x10000u | uint32_t(tk);
+                    s_send_wt[tk] = (uint32_t(t) << 3) | uint32_t(w);
+                  } else {
+                    s_send_wt[tk] = 0xFFFFFFFFu;
+                  }
+                }
+              } else {
+                s_send_wt[tk] = 0xFFFFFFFFu;
               }
-              asm volatile("cp.async.bulk.commit_group;" ::: "memory");
-              ret_fl = 1;
-            } else if (warp < kMidMathWarps) {
-              const int n_last = s_n_last;
-              if (n_last > 0) {
-                const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-                for (int base = 0; base < n_last; base += 32) {
-                  const int li = base + r_tid;
-                  if (li < n_last) {
-                    const int tk = int(s_last_list[li]);
+            }
+            __syncthreads();
+
+            const int n_send = s_n_send;
+            if (n_send > 0) {
+              if (warp < kMidMathWarps) {
+                for (int base = 0; base < n_send; base += 32) {
+                  const int si_loc = base + r_tid;
+                  if (si_loc < n_send) {
+                    const uint32_t ent = s_send_list[si_loc];
+                    const int tk = int(ent & 0xFFFFu);
                     const uint32_t wt = s_send_wt[tk];
                     const int w = int(wt & 7u);
                     const int t = int(wt >> 3);
-                    uint4* const lf0 = reinterpret_cast<uint4*>(
-                        a.local_fold + (size_t(w) * TCAP + t) * H + rb * 64) + q4;
-                    st_cs_u4(lf0, z4);
-                    st_cs_u4(lf0 + 4, z4);
+                    float4 v0, v1, v2, v3;
+                    if ((ent & 0x10000u) == 0u) {
+                      load_s_f32_weighted(tk, s_row_wk[tk], v0, v1, v2, v3);
+                    } else {
+                      const uint4* const lf0 =
+                          reinterpret_cast<const uint4*>(a.local_fold + (size_t(w) * TCAP + t) * H +
+                                                         rb * 64) +
+                          q4;
+                      const uint4 r0 = __ldcg(lf0);
+                      const uint4 r1 = __ldcg(lf0 + 4);
+                      unpack_bf16x8(r0, v0, v1);
+                      unpack_bf16x8(r1, v2, v3);
+                    }
+                    float amax = 0.f;
+                    amax = f4_amax(v0, amax);
+                    amax = f4_amax(v1, amax);
+                    amax = f4_amax(v2, amax);
+                    amax = f4_amax(v3, amax);
+                    amax = fmaxf(amax, __shfl_xor_sync(half_mask, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(half_mask, amax, 2));
+                    __nv_bfloat16 sc_b = __float2bfloat16_rn(amax * (1.f / 127.f));
+                    if (isfinite(amax) && __bfloat162float(sc_b) * 127.f < amax) {
+                      sc_b = __ushort_as_bfloat16(uint16_t(__bfloat16_as_ushort(sc_b) + 1u));
+                    }
+                    const float sc_f = __bfloat162float(sc_b);
+                    const float inv = (sc_f > 0.f) ? (1.f / sc_f) : 0.f;
+                    *reinterpret_cast<uint4*>(dyn + G::kRetOff + si_loc * 64 + q4 * 16) =
+                        make_uint4(pack_f4(v0, inv), pack_f4(v1, inv), pack_f4(v2, inv),
+                                   pack_f4(v3, inv));
+                    if (q4 == 0) {
+                      uint16_t* const lsc16 = reinterpret_cast<uint16_t*>(a.ret_stage);
+                      const size_t base_sc = (size_t(w) * TCAP + t) * (SC_BYTES >> 1) + rb;
+                      asm volatile("st.global.cg.u16 [%0], %1;" ::"l"(lsc16 + base_sc),
+                                   "h"(__bfloat16_as_ushort(sc_b))
+                                   : "memory");
+                      int* const fsc = a.fcnt_sc + size_t(w) * TCAP + t;
+                      if (atom_add_acq_rel_gpu(fsc, 1) == nblk2 - 1) {
+                        st_cg_u32(reinterpret_cast<uint32_t*>(fsc), 0u);
+                        s_sc_flush[atomicAdd(&s_n_sc_flush, 1)] = wt;
+                      }
+                    }
                   }
                 }
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
               }
-              const int n_fl = s_n_sc_flush;
-              if (n_fl > 0) {
-                const int sc_u4 = int(SC_BYTES >> 4);
-                for (int fi = warp; fi < n_fl; fi += kMidMathWarps) {
-                  const uint32_t wt = s_sc_flush[fi];
-                  const int w = int(wt & 7u);
+              __syncthreads();
+
+              if (warp == kMidProdWarp && lane == 0) {
+                for (int si_loc = 0; si_loc < n_send; ++si_loc) {
+                  const int tk = int(s_send_list[si_loc] & 0xFFFFu);
+                  const uint32_t wt = s_send_wt[tk];
+                  const int dst_w = int(wt & 7u);
                   const int t = int(wt >> 3);
-                  if (lane < sc_u4) {
-                    const uint4* const src_sc = reinterpret_cast<const uint4*>(
-                        a.ret_stage + (size_t(w) * TCAP + t) * SC_BYTES);
-                    uint4* const dst_sc = reinterpret_cast<uint4*>(
-                        a.peer_lsa[w] + a.off.ret_in + size_t(W) * TCAP * H +
-                        (size_t(a.rank) * TCAP + t) * SC_BYTES);
-                    st_cs_u4(dst_sc + lane, __ldcg(src_sc + lane));
+                  uint8_t* const dst_g =
+                      a.peer_lsa[dst_w] + a.off.ret_in + (size_t(a.rank) * TCAP + t) * H + rb * 64;
+                  bulk_s2g_1d(dst_g, sbase + uint32_t(G::kRetOff + si_loc * 64), 64u);
+                }
+                asm volatile("cp.async.bulk.commit_group;" ::: "memory");
+                ret_fl = 1;
+              } else if (warp < kMidMathWarps) {
+                const int n_last = s_n_last;
+                if (n_last > 0) {
+                  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+                  for (int base = 0; base < n_last; base += 32) {
+                    const int li = base + r_tid;
+                    if (li < n_last) {
+                      const int tk = int(s_last_list[li]);
+                      const uint32_t wt = s_send_wt[tk];
+                      const int w = int(wt & 7u);
+                      const int t = int(wt >> 3);
+                      uint4* const lf0 = reinterpret_cast<uint4*>(
+                                             a.local_fold + (size_t(w) * TCAP + t) * H + rb * 64) +
+                                         q4;
+                      st_cs_u4(lf0, z4);
+                      st_cs_u4(lf0 + 4, z4);
+                    }
+                  }
+                }
+                const int n_fl = s_n_sc_flush;
+                if (n_fl > 0) {
+                  const int sc_u4 = int(SC_BYTES >> 4);
+                  for (int fi = warp; fi < n_fl; fi += kMidMathWarps) {
+                    const uint32_t wt = s_sc_flush[fi];
+                    const int w = int(wt & 7u);
+                    const int t = int(wt >> 3);
+                    if (lane < sc_u4) {
+                      const uint4* const src_sc = reinterpret_cast<const uint4*>(
+                          a.ret_stage + (size_t(w) * TCAP + t) * SC_BYTES);
+                      uint4* const dst_sc = reinterpret_cast<uint4*>(
+                          a.peer_lsa[w] + a.off.ret_in + size_t(W) * TCAP * H +
+                          (size_t(a.rank) * TCAP + t) * SC_BYTES);
+                      st_cs_u4(dst_sc + lane, __ldcg(src_sc + lane));
+                    }
                   }
                 }
               }
             }
-          }
-          asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-          __syncthreads();
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            __syncthreads();
           }  // if constexpr (!kFold)
         }
       }  // for ch
@@ -1640,8 +1682,8 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
         is_last_fc2 = (bid == NC);
       } else if (local_fc2_done > 0) {
         fence_acq_rel_sys();
-        is_last_fc2 =
-            (atom_add_acq_rel_gpu(&a.ctrl->l2_done, local_fc2_done) + local_fc2_done == n_fc2_total);
+        is_last_fc2 = (atom_add_acq_rel_gpu(&a.ctrl->l2_done, local_fc2_done) + local_fc2_done ==
+                       n_fc2_total);
       }
       if (is_last_fc2) {
         if (a.record_ts) a.ctrl->ts[5] = gtime();
@@ -1711,8 +1753,10 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
               }
             }
           }
-          s_op[j] = (e >= 0) ? (((e / EL) << 24) | (__ldcg(a.pos_table + size_t(t) * TOPK + k) & 0xFFFFFF))
-                             : -1;
+          s_op[j] =
+              (e >= 0)
+                  ? (((e / EL) << 24) | (__ldcg(a.pos_table + size_t(t) * TOPK + k) & 0xFFFFFF))
+                  : -1;
           s_wk[j] = (e >= 0) ? (a.topk_w[size_t(t) * TOPK + k] * a.routed_scale) : 0.f;
         }
         __syncthreads();
@@ -1771,8 +1815,8 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
                   const __nv_bfloat162 b2 = __floats2bfloat162_rn(a0, a1);
                   return *reinterpret_cast<const uint32_t*>(&b2);
                 };
-                out4 = make_uint4(pk2(s[0], s[1]), pk2(s[2], s[3]), pk2(s[4], s[5]),
-                                  pk2(s[6], s[7]));
+                out4 =
+                    make_uint4(pk2(s[0], s[1]), pk2(s[2], s[3]), pk2(s[4], s[5]), pk2(s[6], s[7]));
               }
               if (keep_out_l2)
                 *reinterpret_cast<uint4*>(out_p) = out4;
@@ -1817,8 +1861,7 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
           if (!(read_prev_out && active == 0u)) {
             const int h8 = hv << 3;
             __nv_bfloat16* const out_p = a.out + size_t(t) * H + h8;
-            const __nv_bfloat16* const lf_p =
-                a.local_fold + (size_t(a.rank) * TCAP + t) * H + h8;
+            const __nv_bfloat16* const lf_p = a.local_fold + (size_t(a.rank) * TCAP + t) * H + h8;
             const bool has_local = !read_prev_out && (((active >> a.rank) & 1u) != 0u);
             const unsigned rem_act = active & ~(1u << a.rank);
             uint4 out4;
@@ -1840,13 +1883,13 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
               const int sc_col = hv >> 3;
               for (int w = 0; w < W; ++w) {
                 if (!((rem_act >> w) & 1u)) continue;
-                const uint16_t sc_u16 = __ldcg(
-                    reinterpret_cast<const uint16_t*>(ret_in + size_t(W) * TCAP * H +
-                                                      (size_t(w) * TCAP + t) * SC_BYTES) +
-                    sc_col);
+                const uint16_t sc_u16 =
+                    __ldcg(reinterpret_cast<const uint16_t*>(ret_in + size_t(W) * TCAP * H +
+                                                             (size_t(w) * TCAP + t) * SC_BYTES) +
+                           sc_col);
                 const float sc_f = __bfloat162float(__ushort_as_bfloat16(sc_u16));
-                const uint2 q8 =
-                    __ldcg(reinterpret_cast<const uint2*>(ret_in + (size_t(w) * TCAP + t) * H + h8));
+                const uint2 q8 = __ldcg(
+                    reinterpret_cast<const uint2*>(ret_in + (size_t(w) * TCAP + t) * H + h8));
                 const int8_t* const qb = reinterpret_cast<const int8_t*>(&q8);
 #pragma unroll
                 for (int r = 0; r < 8; ++r) s[r] += sc_f * float(qb[r]);
@@ -1879,8 +1922,8 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
           int hv = vz - t * nvt;
           for (; vz < cv1; vz += kMidThreads) {
             if ((s_owners[t - tbase] >> a.rank) & 1u) {
-              st_cs_u4(reinterpret_cast<uint4*>(
-                           a.local_fold + (size_t(a.rank) * TCAP + t) * H + (hv << 3)),
+              st_cs_u4(reinterpret_cast<uint4*>(a.local_fold + (size_t(a.rank) * TCAP + t) * H +
+                                                (hv << 3)),
                        z4);
             }
             hv += kMidThreads;
@@ -1925,7 +1968,8 @@ fused_ep_mid64_kernel(const __grid_constant__ FusedEpArgs a) {
   }
   __syncthreads();
 
-  // ---------------- Phase 6: Local Reset (zero cross-GPU exit barrier for pure LSA) ----------------
+  // ---------------- Phase 6: Local Reset (zero cross-GPU exit barrier for pure LSA)
+  // ----------------
   if (tid == 0) {
     fence_acq_rel_gpu();
     s_ok = (atomicAdd(&a.ctrl->exit_bar, 1) == ncta - 1) ? 1 : 0;

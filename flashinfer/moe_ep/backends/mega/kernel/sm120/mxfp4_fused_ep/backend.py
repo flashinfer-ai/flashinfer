@@ -181,19 +181,30 @@ class Sm120Mxfp4FusedEpMegaKernelBackend(MegaKernelBackend):
             return_codec=codec,
             allow_lossy_return=False,
             num_logical_experts=config.num_logical_experts,
+            use_fast_math=config.fast_math,
         )
         x_row = hidden if config.activation == "mxfp8" else (hidden // 2)
-        return FusedEpWorkspace(
-            layer=layer,
-            output=torch.empty((cap, hidden), dtype=torch.bfloat16, device=device),
-            x_buf=torch.empty((cap, x_row), dtype=torch.uint8, device=device),
-            x_sf_buf=torch.empty((cap, hidden // 32), dtype=torch.uint8, device=device),
-            topk_ids_buf=torch.empty((cap, config.top_k), dtype=torch.int64, device=device),
-            topk_weights_buf=torch.empty((cap, config.top_k), dtype=torch.float32, device=device),
-            capacity=cap,
-            hidden=hidden,
-            top_k=config.top_k,
-        )
+        try:
+            return FusedEpWorkspace(
+                layer=layer,
+                output=torch.empty((cap, hidden), dtype=torch.bfloat16, device=device),
+                x_buf=torch.empty((cap, x_row), dtype=torch.uint8, device=device),
+                x_sf_buf=torch.empty(
+                    (cap, hidden // 32), dtype=torch.uint8, device=device
+                ),
+                topk_ids_buf=torch.empty(
+                    (cap, config.top_k), dtype=torch.int64, device=device
+                ),
+                topk_weights_buf=torch.empty(
+                    (cap, config.top_k), dtype=torch.float32, device=device
+                ),
+                capacity=cap,
+                hidden=hidden,
+                top_k=config.top_k,
+            )
+        except Exception:
+            layer.destroy()
+            raise
 
     def _workspace_pool_key(self, fleet_params: FleetParams) -> Any:
         config = self._kernel_config
@@ -211,6 +222,7 @@ class Sm120Mxfp4FusedEpMegaKernelBackend(MegaKernelBackend):
             config.intermediate_size,
             config.activation,
             config.return_codec,
+            config.fast_math,
         )
 
     def validate_forward(
@@ -227,7 +239,10 @@ class Sm120Mxfp4FusedEpMegaKernelBackend(MegaKernelBackend):
             )
         hidden = fleet_params.token_hidden_size
         if quantize_input:
-            if t.hidden_states.dtype != torch.bfloat16 or int(t.hidden_states.shape[1]) != hidden:
+            if (
+                t.hidden_states.dtype != torch.bfloat16
+                or int(t.hidden_states.shape[1]) != hidden
+            ):
                 raise MoEEpConfigError(
                     f"{KERNEL_NAME}: quantize_input=True expects bfloat16 [{rows}, {hidden}], "
                     f"got {t.hidden_states.dtype} {tuple(t.hidden_states.shape)}"
@@ -237,7 +252,9 @@ class Sm120Mxfp4FusedEpMegaKernelBackend(MegaKernelBackend):
                 raise MoEEpConfigError(
                     f"{KERNEL_NAME}: quantize_input=False requires block scales in MoEEpTensors.scales"
                 )
-            exp_x_cols = hidden if self._kernel_config.activation == "mxfp8" else (hidden // 2)
+            exp_x_cols = (
+                hidden if self._kernel_config.activation == "mxfp8" else (hidden // 2)
+            )
             if int(t.hidden_states.shape[1]) != exp_x_cols:
                 raise MoEEpConfigError(
                     f"{KERNEL_NAME}: pre-quantized hidden_states second dim {t.hidden_states.shape[1]} "
@@ -256,7 +273,9 @@ class Sm120Mxfp4FusedEpMegaKernelBackend(MegaKernelBackend):
                 f"{KERNEL_NAME}: topk_ids must have shape ({rows}, {self._kernel_config.top_k}), "
                 f"got {tuple(t.topk_ids.shape)}"
             )
-        if t.topk_weights.ndim != 2 or tuple(t.topk_weights.shape) != tuple(t.topk_ids.shape):
+        if t.topk_weights.ndim != 2 or tuple(t.topk_weights.shape) != tuple(
+            t.topk_ids.shape
+        ):
             raise MoEEpConfigError(
                 f"{KERNEL_NAME}: topk_weights shape {tuple(t.topk_weights.shape)} != topk_ids shape {tuple(t.topk_ids.shape)}"
             )
@@ -290,7 +309,9 @@ class Sm120Mxfp4FusedEpMegaKernelBackend(MegaKernelBackend):
         ws.staged_rows = rows
         ws.staged_quantized = not quantize_input
         if quantize_input:
-            act_dtype = ACT_FP8 if self._kernel_config.activation == "mxfp8" else ACT_MXFP4
+            act_dtype = (
+                ACT_FP8 if self._kernel_config.activation == "mxfp8" else ACT_MXFP4
+            )
             ws.layer.stage_bf16(
                 t.hidden_states,
                 t.topk_ids,

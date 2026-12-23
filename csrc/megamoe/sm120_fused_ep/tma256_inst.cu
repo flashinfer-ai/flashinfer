@@ -34,10 +34,9 @@ namespace fe = fused_ep;
 
 template <bool kHasGin, fe::ActDtype kAct, bool kRetFp6, bool kHwUnpack = false>
 static cudaError_t cfg_one() {
-  return cudaFuncSetAttribute(
-      fe::fused_ep_tma256_kernel<kHasGin, kAct, false, kRetFp6, kHwUnpack>,
-      cudaFuncAttributeMaxDynamicSharedMemorySize,
-      fe::FusedEpTma256Geo<kAct, kHwUnpack>::kSmemBytes);
+  return cudaFuncSetAttribute(fe::fused_ep_tma256_kernel<kHasGin, kAct, false, kRetFp6, kHwUnpack>,
+                              cudaFuncAttributeMaxDynamicSharedMemorySize,
+                              fe::FusedEpTma256Geo<kAct, kHwUnpack>::kSmemBytes);
 }
 
 cudaError_t configure_all_smem() {
@@ -66,8 +65,8 @@ static cudaError_t launch_one(int sm_count, void** params, cudaStream_t stream) 
       fe::FusedEpTma256Geo<kAct, kHwUnpack>::kSmemBytes, stream);
 }
 
-cudaError_t launch(bool has_gin, int act_dtype, bool use_fp6, bool use_hw_unpack,
-                   int sm_count, void** params, cudaStream_t stream) {
+cudaError_t launch(bool has_gin, int act_dtype, bool use_fp6, bool use_hw_unpack, int sm_count,
+                   void** params, cudaStream_t stream) {
   if (has_gin && use_fp6 && act_dtype == 0)
     return launch_one<true, fe::ActDtype::kMXFP4, true, false>(sm_count, params, stream);
   if (has_gin && use_fp6 && act_dtype == 1) {

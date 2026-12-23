@@ -13,10 +13,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// fused_ep_fast160.cuh: TileMode::kFast160 (9-Warp 288-Thread Zero-Scatter M=128, R=160 Pure-LSA EP)
-//   Combines kLarge256's zero-scatter direct-cp.async X + 224-reg/thr 9-warp inline-epilogue architecture
-//   with M=128, R=160 (100% 1-pass zero-spillover on qwen3 B=512, glm52 B=512, qwen3 B=256) and
-//   100%-coalesced 512B/stage Producer cp.async SMEM sfa.
+// fused_ep_fast160.cuh: TileMode::kFast160 (9-Warp 288-Thread Zero-Scatter M=128, R=160 Pure-LSA
+// EP)
+//   Combines kLarge256's zero-scatter direct-cp.async X + 224-reg/thr 9-warp inline-epilogue
+//   architecture with M=128, R=160 (100% 1-pass zero-spillover on qwen3 B=512, glm52 B=512, qwen3
+//   B=256) and 100%-coalesced 512B/stage Producer cp.async SMEM sfa.
 #pragma once
 
 #include <cuda.h>
@@ -42,7 +43,7 @@ struct FusedEpFast160Geo {
   static constexpr int kR = 160;
   static constexpr int kStages = kIsFp8 ? 2 : 3;
   static constexpr int kWRowBytes = kIsFp8 ? 128 : 64;
-  static constexpr int kWTxBytes = kM * 64;                  // 8192 B DRAM tx
+  static constexpr int kWTxBytes = kM * 64;  // 8192 B DRAM tx
   static constexpr int kXRowBytes = kIsFp8 ? 128 : 64;
   static constexpr int kWBytes = kM * kWRowBytes;            // 16384 (FP8) / 8192 (FP4)
   static constexpr int kXBytes = kR * kXRowBytes;            // 20480 (FP8) / 10240 (FP4)
@@ -50,30 +51,32 @@ struct FusedEpFast160Geo {
   static constexpr int kRingsBytes = kStages * kStageBytes;  // 73728 (FP8) / 55296 (FP4)
 
   static constexpr int kSfbOff = kRingsBytes;
-  static constexpr int kSfbBytes = 2 * kR * 16;              // 5120 B (2 x 4-stage slots x 160 rows x 16B)
+  static constexpr int kSfbBytes = 2 * kR * 16;  // 5120 B (2 x 4-stage slots x 160 rows x 16B)
   static constexpr int kMetaOff = kSfbOff + kSfbBytes;
-  static constexpr int kMetaBytes = kR * 16;                 // 2560 B (xptr[160] + xsptr[160])
+  static constexpr int kMetaBytes = kR * 16;  // 2560 B (xptr[160] + xsptr[160])
   static constexpr int kSfaOff = kMetaOff + kMetaBytes;
-  static constexpr int kSfaBytes = kStages * 512;            // 1024 (FP8) / 1536 (FP4)
-  static constexpr int kWorkBytes = ((kSfaOff + kSfaBytes) + 255) & ~255;  // 82432 (FP8) / 64512 (FP4)
+  static constexpr int kSfaBytes = kStages * 512;  // 1024 (FP8) / 1536 (FP4)
+  static constexpr int kWorkBytes =
+      ((kSfaOff + kSfaBytes) + 255) & ~255;  // 82432 (FP8) / 64512 (FP4)
 
   // Aliased Epilogue region inside [0, kWorkBytes):
   //   FC1: 160 x 64 F32 = 40960 B
   //   FC2: 160 x 128 BF16 = 40960 B + meta (640+640+320+320 = 1920 B) = 42880 B <= 64512 B
-  static constexpr int kEpiDBytes = kR * 256;                // 40960 B
-  static constexpr int kEpiMetaOff = kEpiDBytes;             // 40960 B
-  static constexpr int kEpiListOff = kEpiMetaOff + kR * 8;   // 42240 B
+  static constexpr int kEpiDBytes = kR * 256;               // 40960 B
+  static constexpr int kEpiMetaOff = kEpiDBytes;            // 40960 B
+  static constexpr int kEpiListOff = kEpiMetaOff + kR * 8;  // 42240 B
 
-  static constexpr int kBarOff = kWorkBytes;                 // 64 B (8 mbarriers)
-  static constexpr int kScalOff = kBarOff + 64;              // 192 B (48 ints)
-  static constexpr int kSmemBytes = kWorkBytes + 256;        // 82688 (FP8) / 64768 (FP4)
+  static constexpr int kBarOff = kWorkBytes;           // 64 B (8 mbarriers)
+  static constexpr int kScalOff = kBarOff + 64;        // 192 B (48 ints)
+  static constexpr int kSmemBytes = kWorkBytes + 256;  // 82688 (FP8) / 64768 (FP4)
   static_assert(kSmemBytes <= 101376, "FusedEpFast160Geo SMEM exceeds SM120 99KB opt-in budget");
-  static_assert(kEpiListOff + kR * 4 <= kWorkBytes, "FusedEpFast160Geo epilogue exceeds kWorkBytes");
+  static_assert(kEpiListOff + kR * 4 <= kWorkBytes,
+                "FusedEpFast160Geo epilogue exceeds kWorkBytes");
 };
 
 template <ActDtype kAct>
 __global__ void __launch_bounds__(kFastThreads, 1)
-fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
+    fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
   using G = FusedEpFast160Geo<kAct>;
   constexpr bool kIsFp8 = (kAct == ActDtype::kFP8);
   extern __shared__ __align__(1024) uint8_t dyn[];
@@ -189,10 +192,9 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
         }
         __syncthreads();
       }
-      int* const mo = (d == a.rank)
-                          ? (meta_in + gin_mhalf + size_t(a.rank) * MS)
-                          : (reinterpret_cast<int*>(a.peer_lsa[d] + a.off.meta_in) + gin_mhalf +
-                             size_t(a.rank) * MS);
+      int* const mo = (d == a.rank) ? (meta_in + gin_mhalf + size_t(a.rank) * MS)
+                                    : (reinterpret_cast<int*>(a.peer_lsa[d] + a.off.meta_in) +
+                                       gin_mhalf + size_t(a.rank) * MS);
       if (warp == 0) {
         int r_run = 0, u_run = 0;
         for (int base = 0; base < EL; base += 32) {
@@ -204,7 +206,10 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
           for (int o = 1; o < 32; o <<= 1) {
             const int yc = __shfl_up_sync(0xffffffffu, ic, o);
             const int yu = __shfl_up_sync(0xffffffffu, iu, o);
-            if (lane >= o) { ic += yc; iu += yu; }
+            if (lane >= o) {
+              ic += yc;
+              iu += yu;
+            }
           }
           if (el < EL) {
             mo[el] = c;
@@ -233,7 +238,8 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
         const int ntk = min(kTileT0, T - tbase);
         const int ntot = ntk * TOPK;
         const int64_t* const g_ids = a.topk_ids + size_t(tbase) * TOPK;
-        const uint32_t* const g_w = reinterpret_cast<const uint32_t*>(a.topk_w + size_t(tbase) * TOPK);
+        const uint32_t* const g_w =
+            reinterpret_cast<const uint32_t*>(a.topk_w + size_t(tbase) * TOPK);
         for (int u = tid; u < ntot; u += kFastThreads) {
           const int64_t id = g_ids[u];
           s_ids[u] = static_cast<int16_t>(map_eid(a, id, we64));
@@ -326,7 +332,8 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
         const int u1 = min(u_tot, u0 + u_blk);
         for (int u = u0 + warp; u < u1; u += kFastTotalWarps) {
           const int t = int(a.u_tok_map[size_t(d) * TCAP + u]);
-          const uint4* const src_a = reinterpret_cast<const uint4*>(a.x_act + size_t(t) * act_stride);
+          const uint4* const src_a =
+              reinterpret_cast<const uint4*>(a.x_act + size_t(t) * act_stride);
           const uint4* const src_s = reinterpret_cast<const uint4*>(a.x_sf + size_t(t) * (H >> 5));
           uint4* const dst_r = reinterpret_cast<uint4*>(dst_base + size_t(u) * RX);
           for (int q = lane; q < n_row_u4; q += 32) {
@@ -478,7 +485,8 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
               const int nch = (ne + G::kR - 1) / G::kR;
               int cpi_p = 1;
               if (nch > 1) {
-                cpi_p = (!is_skewed && act_el * nblk1_m >= 2 * ncta && nch <= 8) ? nch : min(nch, 4);
+                cpi_p =
+                    (!is_skewed && act_el * nblk1_m >= 2 * ncta && nch <= 8) ? nch : min(nch, 4);
               }
               ng = (nch + cpi_p - 1) / cpi_p;
               nr = (ne + 7) & ~7;
@@ -492,7 +500,10 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
           for (int o = 1; o < 32; o <<= 1) {
             const int v1 = __shfl_up_sync(0xffffffffu, ig, o);
             const int v2 = __shfl_up_sync(0xffffffffu, ir, o);
-            if (lane >= o) { ig += v1; ir += v2; }
+            if (lane >= o) {
+              ig += v1;
+              ir += v2;
+            }
           }
           if (pos < EL) {
             gmap->grp_prefix[pos + 1] = gsum + ig;
@@ -553,8 +564,9 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
         kIsFp8 ? (uint32_t(a_row * 128) + uint32_t(((lane >> 4) << 4) ^ ((a_row & 7) << 4)))
                : (uint32_t(a_row * 64) + uint32_t(((lane >> 4) << 4) ^ (((a_row >> 1) & 3) << 4)));
     const uint32_t x_off_base =
-        kIsFp8 ? (uint32_t(b_row_0 * 128) + uint32_t(((mi_l & 1) ^ (lane & 7)) << 4))
-               : (uint32_t(b_row_0 * 64) + uint32_t(((mi_l & 1) << 4) ^ (((b_row_0 >> 1) & 3) << 4)));
+        kIsFp8
+            ? (uint32_t(b_row_0 * 128) + uint32_t(((mi_l & 1) ^ (lane & 7)) << 4))
+            : (uint32_t(b_row_0 * 64) + uint32_t(((mi_l & 1) << 4) ^ (((b_row_0 >> 1) & 3) << 4)));
     constexpr uint32_t kWBlkStride = 16u * G::kWRowBytes;
     constexpr uint32_t kXPairStride = 16u * G::kXRowBytes;
     const int sub0_sf = (warp_m << 2) | (lane & 1);
@@ -570,10 +582,9 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
       const __nv_bfloat162 p1 = __floats2bfloat162_rn(a0.z, a0.w);
       const __nv_bfloat162 p2 = __floats2bfloat162_rn(a1.x, a1.y);
       const __nv_bfloat162 p3 = __floats2bfloat162_rn(a1.z, a1.w);
-      return make_uint4(*reinterpret_cast<const uint32_t*>(&p0),
-                        *reinterpret_cast<const uint32_t*>(&p1),
-                        *reinterpret_cast<const uint32_t*>(&p2),
-                        *reinterpret_cast<const uint32_t*>(&p3));
+      return make_uint4(
+          *reinterpret_cast<const uint32_t*>(&p0), *reinterpret_cast<const uint32_t*>(&p1),
+          *reinterpret_cast<const uint32_t*>(&p2), *reinterpret_cast<const uint32_t*>(&p3));
     };
     auto unpack_bf16x8_w = [](uint4 u, float wk, float4& a0, float4& a1) {
       const __nv_bfloat162* const b2 = reinterpret_cast<const __nv_bfloat162*>(&u);
@@ -627,8 +638,10 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
       int lo = 0, hi = EL - 1;
       while (lo < hi) {
         const int mid = (lo + hi + 1) >> 1;
-        if (gmap->grp_prefix[mid] <= g) lo = mid;
-        else hi = mid - 1;
+        if (gmap->grp_prefix[mid] <= g)
+          lo = mid;
+        else
+          hi = mid - 1;
       }
       const int pos = lo;
       const int el = int(gmap->ord[pos]);
@@ -683,7 +696,8 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
               if (tid < nrow) atomicMax(&s_need_u[w], u_idx + 1);
             }
             reinterpret_cast<uint64_t*>(dyn + G::kMetaOff)[tid] = reinterpret_cast<uint64_t>(xp);
-            reinterpret_cast<uint64_t*>(dyn + G::kMetaOff)[G::kR + tid] = reinterpret_cast<uint64_t>(xsp);
+            reinterpret_cast<uint64_t*>(dyn + G::kMetaOff)[G::kR + tid] =
+                reinterpret_cast<uint64_t>(xsp);
           }
           __syncthreads();
           if (tid == 0) {
@@ -691,7 +705,8 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
               if (w == a.rank) continue;
               const int need_u = s_need_u[w];
               if (need_u <= 0) continue;
-              if (!wait_prog_u64_scope(lsa_disp_prog + w, uint32_t(epoch), uint32_t(need_u), true)) {
+              if (!wait_prog_u64_scope(lsa_disp_prog + w, uint32_t(epoch), uint32_t(need_u),
+                                       true)) {
                 s_ok = 0;
                 atomicCAS(&a.ctrl->err_code, 0, kErrDispWait);
                 atomicAdd(&a.ctrl->err_count, 1);
@@ -712,15 +727,15 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
           __syncthreads();
         }
 
-        // ---------------- K=128 Pipeline: TMA W + cp.async SMEM sfa + cp.async X & sfb ----------------
+        // ---------------- K=128 Pipeline: TMA W + cp.async SMEM sfa + cp.async X & sfb
+        // ----------------
         float acc[2][10][4];
         if (warp == kFastProdWarp) {
           const CUtensorMap* const wmap = is_l1 ? &a.w1_tmap : &a.w2_tmap;
           const uint32_t* const ws_el_p = is_l1 ? (a.w1_sfb + size_t(el) * a.w1s_stride_u32)
                                                 : (a.w2_sfb + size_t(el) * a.w2s_stride_u32);
           const uint32_t* const sfa_base = ws_el_p + size_t(rb) * 128 + size_t(lane * 4);
-          const uint64_t tma_hint =
-              (!is_last_ch || c1 < nch_e) ? kTmaEvictNormal : kTmaEvictFirst;
+          const uint64_t tma_hint = (!is_last_ch || c1 < nch_e) ? kTmaEvictNormal : kTmaEvictFirst;
           constexpr int kRowsPerIter = kIsFp8 ? 4 : 8;
           constexpr int kXIterMax = G::kR / kRowsPerIter;  // 40 (FP8) or 20 (FP4)
           const int xch = kIsFp8 ? (lane & 7) : (lane & 3);
@@ -740,9 +755,9 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
             }
             if (a.scale_layout == 1) {
               const uint32_t sfa_s = sbase + uint32_t(G::kSfaOff + ws * 512);
-              asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(
-                               sfa_s + uint32_t(lane * 16)),
-                           "l"(sfa_base + size_t(st) * N_dim));
+              asm volatile(
+                  "cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(sfa_s + uint32_t(lane * 16)),
+                  "l"(sfa_base + size_t(st) * N_dim));
             }
             if ((st & 3) == 0) {
               const uint32_t sfb_slot =
@@ -753,9 +768,9 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
                 const int rr = sr * 32 + lane;
                 const uint8_t* const xsp = reinterpret_cast<const uint8_t*>(
                     ld_shared_u64(s_meta_u32 + uint32_t((G::kR + rr) * 8)));
-                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(
-                                 sfb_slot + uint32_t(rr * 16)),
-                             "l"(xsp + sfoff));
+                asm volatile(
+                    "cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(sfb_slot + uint32_t(rr * 16)),
+                    "l"(xsp + sfoff));
               }
             }
             const size_t koff = size_t(st) * G::kXRowBytes + size_t(xch_off);
@@ -763,11 +778,12 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
             for (int it = 0; it < active_xiters; ++it) {
               const int row = it * kRowsPerIter + r_in;
               if (row < nrow) {
-                const uint8_t* const xp = reinterpret_cast<const uint8_t*>(
-                    ld_shared_u64(s_meta_u32 + uint32_t(row * 8)));
+                const uint8_t* const xp =
+                    reinterpret_cast<const uint8_t*>(ld_shared_u64(s_meta_u32 + uint32_t(row * 8)));
                 const int sw = kIsFp8 ? (xch ^ (row & 7)) : (xch ^ ((row >> 1) & 3));
                 const uint32_t dst = xdst_base + uint32_t(row * G::kXRowBytes + sw * 16);
-                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(xp + koff));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(dst),
+                             "l"(xp + koff));
               }
             }
             cpasync_mbar_arrive_noinc(fb);
@@ -792,7 +808,9 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
             for (int h = 0; h < 10; ++h)
               acc[mb][h][0] = acc[mb][h][1] = acc[mb][h][2] = acc[mb][h][3] = 0.f;
 
-          const int row_split = (nrow <= 32) ? 16 : ((nrow <= 64) ? 32 : ((nrow <= 96) ? 48 : ((nrow <= 128) ? 64 : 80)));
+          const int row_split =
+              (nrow <= 32) ? 16
+                           : ((nrow <= 64) ? 32 : ((nrow <= 96) ? 48 : ((nrow <= 128) ? 64 : 80)));
           const int b_row_base = warp_n * row_split;
           const int wn_rows = max(0, min(row_split, nrow - b_row_base));
           const uint32_t x_off0 = x_off_base + uint32_t(b_row_base * G::kXRowBytes);
@@ -826,8 +844,7 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
                 ldsm_b16x4(br[0], xb0);
                 uint32_t sfb[kActH];
 #pragma unroll
-                for (int h = 0; h < kActH; ++h)
-                  sfb[h] = ld_shared_u32(sfb_b + uint32_t(h * 128));
+                for (int h = 0; h < kActH; ++h) sfb[h] = ld_shared_u32(sfb_b + uint32_t(h * 128));
                 if constexpr (!kIsFp8) {
                   ldsm_b16x4(af0, wb0);
 #pragma unroll
@@ -845,8 +862,9 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
                       } else if (u + 1 < 2) {
                         ldsm_b16x4(br[bn], xb0 ^ uint32_t((u + 1) << 5));
                       }
-                      mma_w4a4(acc[0][h],     af0, br[bp][0], br[bp][1], sfa0, sel, sfb[h],     sel);
-                      mma_w4a4(acc[0][h + 1], af0, br[bp][2], br[bp][3], sfa0, sel, sfb[h + 1], sel);
+                      mma_w4a4(acc[0][h], af0, br[bp][0], br[bp][1], sfa0, sel, sfb[h], sel);
+                      mma_w4a4(acc[0][h + 1], af0, br[bp][2], br[bp][3], sfa0, sel, sfb[h + 1],
+                               sel);
                       if (pp + 1 == kActP) {
                         if (u + 1 < 2) {
                           ldsm_b16x4(af0, wb0 ^ uint32_t((u + 1) << 5));
@@ -856,8 +874,9 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
                           if (lane == 0) mbar_arrive(wempty + ws * 8);
                         }
                       }
-                      mma_w4a4(acc[1][h],     af1, br[bp][0], br[bp][1], sfa1, sel, sfb[h],     sel);
-                      mma_w4a4(acc[1][h + 1], af1, br[bp][2], br[bp][3], sfa1, sel, sfb[h + 1], sel);
+                      mma_w4a4(acc[1][h], af1, br[bp][0], br[bp][1], sfa1, sel, sfb[h], sel);
+                      mma_w4a4(acc[1][h + 1], af1, br[bp][2], br[bp][3], sfa1, sel, sfb[h + 1],
+                               sel);
                     }
                   }
                 } else {
@@ -866,7 +885,10 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
                   for (int u = 0; u < 4; ++u) {
                     const uint16_t sel = uint16_t(u);
                     ldsm_b4x16_p64(af1, (wb0 + kWBlkStride) ^ uint32_t(u << 5));
-                    af0[0] <<= 2; af0[1] <<= 2; af0[2] <<= 2; af0[3] <<= 2;
+                    af0[0] <<= 2;
+                    af0[1] <<= 2;
+                    af0[2] <<= 2;
+                    af0[3] <<= 2;
                     const uint32_t xbu = xb0 ^ uint32_t(u << 5);
 #pragma unroll
                     for (int pp = 0; pp < kActP; ++pp) {
@@ -878,10 +900,14 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
                       } else if (u + 1 < 4) {
                         ldsm_b16x4(br[bn], xb0 ^ uint32_t((u + 1) << 5));
                       }
-                      mma_w4a8(acc[0][h],     af0, br[bp][0], br[bp][1], sfa0, sel, sfb[h],     sel);
-                      mma_w4a8(acc[0][h + 1], af0, br[bp][2], br[bp][3], sfa0, sel, sfb[h + 1], sel);
+                      mma_w4a8(acc[0][h], af0, br[bp][0], br[bp][1], sfa0, sel, sfb[h], sel);
+                      mma_w4a8(acc[0][h + 1], af0, br[bp][2], br[bp][3], sfa0, sel, sfb[h + 1],
+                               sel);
                       if (pp == 0) {
-                        af1[0] <<= 2; af1[1] <<= 2; af1[2] <<= 2; af1[3] <<= 2;
+                        af1[0] <<= 2;
+                        af1[1] <<= 2;
+                        af1[2] <<= 2;
+                        af1[3] <<= 2;
                       }
                       if (pp + 1 == kActP) {
                         if (u + 1 < 4) {
@@ -892,8 +918,9 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
                           if (lane == 0) mbar_arrive(wempty + ws * 8);
                         }
                       }
-                      mma_w4a8(acc[1][h],     af1, br[bp][0], br[bp][1], sfa1, sel, sfb[h],     sel);
-                      mma_w4a8(acc[1][h + 1], af1, br[bp][2], br[bp][3], sfa1, sel, sfb[h + 1], sel);
+                      mma_w4a8(acc[1][h], af1, br[bp][0], br[bp][1], sfa1, sel, sfb[h], sel);
+                      mma_w4a8(acc[1][h + 1], af1, br[bp][2], br[bp][3], sfa1, sel, sfb[h + 1],
+                               sel);
                     }
                   }
                 }
@@ -903,23 +930,33 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
                 if (lane == 0) mbar_arrive(wempty + ws * 8);
               }
               const uint32_t nws = ws + 1u;
-              pstate = (nws == uint32_t(G::kStages)) ? ((pstate & ~3u) ^ 4u)
-                                                     : ((pstate & ~3u) | nws);
+              pstate =
+                  (nws == uint32_t(G::kStages)) ? ((pstate & ~3u) ^ 4u) : ((pstate & ~3u) | nws);
             }
           };
-          if (wn_rows == 0)       run_kloop(std::integral_constant<int, 0>{});
-          else if (wn_rows <= 16) run_kloop(std::integral_constant<int, 1>{});
-          else if (wn_rows <= 32) run_kloop(std::integral_constant<int, 2>{});
-          else if (wn_rows <= 48) run_kloop(std::integral_constant<int, 3>{});
-          else if (wn_rows <= 64) run_kloop(std::integral_constant<int, 4>{});
-          else                    run_kloop(std::integral_constant<int, 5>{});
+          if (wn_rows == 0)
+            run_kloop(std::integral_constant<int, 0>{});
+          else if (wn_rows <= 16)
+            run_kloop(std::integral_constant<int, 1>{});
+          else if (wn_rows <= 32)
+            run_kloop(std::integral_constant<int, 2>{});
+          else if (wn_rows <= 48)
+            run_kloop(std::integral_constant<int, 3>{});
+          else if (wn_rows <= 64)
+            run_kloop(std::integral_constant<int, 4>{});
+          else
+            run_kloop(std::integral_constant<int, 5>{});
         }
         __syncthreads();
 
-        // ---------------- Inline Epilogue (ALL 288 threads, reusing SMEM [0, kWorkBytes)) ----------------
+        // ---------------- Inline Epilogue (ALL 288 threads, reusing SMEM [0, kWorkBytes))
+        // ----------------
         if (is_l1) {
           if (warp < kFastMathWarps) {
-            const int row_split = (nrow <= 32) ? 16 : ((nrow <= 64) ? 32 : ((nrow <= 96) ? 48 : ((nrow <= 128) ? 64 : 80)));
+            const int row_split =
+                (nrow <= 32)
+                    ? 16
+                    : ((nrow <= 64) ? 32 : ((nrow <= 96) ? 48 : ((nrow <= 128) ? 64 : 80)));
             const int b_row_base = warp_n * row_split;
             const int wn_rows = max(0, min(row_split, nrow - b_row_base));
 #pragma unroll
@@ -932,7 +969,8 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
                   for (int h = 0; h < 2; ++h) {
                     const float gate_raw = acc[mb][th][h];
                     const float up_raw = acc[mb][th][2 + h];
-                    const float gate = (a.swiglu_limit > 0.f) ? fminf(gate_raw, a.swiglu_limit) : gate_raw;
+                    const float gate =
+                        (a.swiglu_limit > 0.f) ? fminf(gate_raw, a.swiglu_limit) : gate_raw;
                     const float up = (a.swiglu_limit > 0.f)
                                          ? fminf(fmaxf(up_raw, -a.swiglu_limit), a.swiglu_limit)
                                          : up_raw;
@@ -966,7 +1004,8 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
             if constexpr (!kIsFp8) {
               constexpr float kRcp6 = 0.1666666716337204f;
               int e = 0;
-              if (has_nan) e = 254;
+              if (has_nan)
+                e = 254;
               else if (amax > 0.f) {
                 const int bits = __float_as_int(mul_rn_ieee(amax, kRcp6));
                 e = max(0, min(254, ((bits >> 23) & 255) + (((bits & 0x7FFFFF) != 0) ? 1 : 0)));
@@ -979,11 +1018,16 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
                   const int q0 = ww * 8 + p * 2;
-                  const float f0 = mul_rn_ieee(ld_shared_f32(row_base + uint32_t(((gi * 32 + q0) ^ sw) * 4)), inv);
-                  const float f1 = mul_rn_ieee(ld_shared_f32(row_base + uint32_t(((gi * 32 + q0 + 1) ^ sw) * 4)), inv);
+                  const float f0 = mul_rn_ieee(
+                      ld_shared_f32(row_base + uint32_t(((gi * 32 + q0) ^ sw) * 4)), inv);
+                  const float f1 = mul_rn_ieee(
+                      ld_shared_f32(row_base + uint32_t(((gi * 32 + q0 + 1) ^ sw) * 4)), inv);
                   uint32_t b8;
-                  asm volatile("{\n .reg .b8 t;\n cvt.rn.satfinite.e2m1x2.f32 t, %2, %1;\n mov.b32 %0, {t, 0, 0, 0};\n}\n"
-                               : "=r"(b8) : "f"(f0), "f"(f1));
+                  asm volatile(
+                      "{\n .reg .b8 t;\n cvt.rn.satfinite.e2m1x2.f32 t, %2, %1;\n mov.b32 %0, {t, "
+                      "0, 0, 0};\n}\n"
+                      : "=r"(b8)
+                      : "f"(f0), "f"(f1));
                   wv |= (b8 & 0xFFu) << (p * 8);
                 }
                 q4[ww] = wv;
@@ -994,7 +1038,8 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
             } else {
               constexpr float kRcp448 = 0.0022321429569274187f;
               int e = 0;
-              if (has_nan) e = 254;
+              if (has_nan)
+                e = 254;
               else if (amax > 0.f) {
                 const int bits = __float_as_int(mul_rn_ieee(amax, kRcp448));
                 e = max(0, min(254, ((bits >> 23) & 255) + (((bits & 0x7FFFFF) != 0) ? 1 : 0)));
@@ -1007,12 +1052,19 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
 #pragma unroll
                 for (int ww = 0; ww < 4; ++ww) {
                   const int q0 = (hh * 4 + ww) * 4;
-                  const float f0 = mul_rn_ieee(ld_shared_f32(row_base + uint32_t(((gi * 32 + q0 + 0) ^ sw) * 4)), inv);
-                  const float f1 = mul_rn_ieee(ld_shared_f32(row_base + uint32_t(((gi * 32 + q0 + 1) ^ sw) * 4)), inv);
-                  const float f2 = mul_rn_ieee(ld_shared_f32(row_base + uint32_t(((gi * 32 + q0 + 2) ^ sw) * 4)), inv);
-                  const float f3 = mul_rn_ieee(ld_shared_f32(row_base + uint32_t(((gi * 32 + q0 + 3) ^ sw) * 4)), inv);
-                  asm volatile("{\n .reg .b16 h0, h1;\n cvt.rn.satfinite.e4m3x2.f32 h0, %2, %1;\n cvt.rn.satfinite.e4m3x2.f32 h1, %4, %3;\n mov.b32 %0, {h0, h1};\n}\n"
-                               : "=r"(q4[ww]) : "f"(f0), "f"(f1), "f"(f2), "f"(f3));
+                  const float f0 = mul_rn_ieee(
+                      ld_shared_f32(row_base + uint32_t(((gi * 32 + q0 + 0) ^ sw) * 4)), inv);
+                  const float f1 = mul_rn_ieee(
+                      ld_shared_f32(row_base + uint32_t(((gi * 32 + q0 + 1) ^ sw) * 4)), inv);
+                  const float f2 = mul_rn_ieee(
+                      ld_shared_f32(row_base + uint32_t(((gi * 32 + q0 + 2) ^ sw) * 4)), inv);
+                  const float f3 = mul_rn_ieee(
+                      ld_shared_f32(row_base + uint32_t(((gi * 32 + q0 + 3) ^ sw) * 4)), inv);
+                  asm volatile(
+                      "{\n .reg .b16 h0, h1;\n cvt.rn.satfinite.e4m3x2.f32 h0, %2, %1;\n "
+                      "cvt.rn.satfinite.e4m3x2.f32 h1, %4, %3;\n mov.b32 %0, {h0, h1};\n}\n"
+                      : "=r"(q4[ww])
+                      : "f"(f0), "f"(f1), "f"(f2), "f"(f3));
                 }
                 dst_i[hh] = make_uint4(q4[0], q4[1], q4[2], q4[3]);
               }
@@ -1033,7 +1085,10 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
           uint16_t* const s_sc_flush = s_send_list + G::kR;
 
           if (warp < kFastMathWarps) {
-            const int row_split = (nrow <= 32) ? 16 : ((nrow <= 64) ? 32 : ((nrow <= 96) ? 48 : ((nrow <= 128) ? 64 : 80)));
+            const int row_split =
+                (nrow <= 32)
+                    ? 16
+                    : ((nrow <= 64) ? 32 : ((nrow <= 96) ? 48 : ((nrow <= 128) ? 64 : 80)));
             const int b_row_base = warp_n * row_split;
             const int wn_rows = max(0, min(row_split, nrow - b_row_base));
             const bool odd_g = (g_l & 1) != 0;
@@ -1050,26 +1105,34 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
                   {
                     const float a0 = acc[mb][th][0], a1 = acc[mb][th][1];
                     const float mate = __shfl_xor_sync(0xffffffffu, odd_g ? a0 : a1, 4);
-                    const __nv_bfloat162 b2 = __floats2bfloat162_rn(odd_g ? mate : a0, odd_g ? a1 : mate);
-                    st_shared_u32_tma(sbase + uint32_t(row * 256 + ((chunk_lo ^ sw) << 4) + (sub << 2)),
-                                      *reinterpret_cast<const uint32_t*>(&b2));
+                    const __nv_bfloat162 b2 =
+                        __floats2bfloat162_rn(odd_g ? mate : a0, odd_g ? a1 : mate);
+                    st_shared_u32_tma(
+                        sbase + uint32_t(row * 256 + ((chunk_lo ^ sw) << 4) + (sub << 2)),
+                        *reinterpret_cast<const uint32_t*>(&b2));
                   }
                   {
                     const float a0 = acc[mb][th][2], a1 = acc[mb][th][3];
                     const float mate = __shfl_xor_sync(0xffffffffu, odd_g ? a0 : a1, 4);
-                    const __nv_bfloat162 b2 = __floats2bfloat162_rn(odd_g ? mate : a0, odd_g ? a1 : mate);
-                    st_shared_u32_tma(sbase + uint32_t(row * 256 + ((chunk_hi ^ sw) << 4) + (sub << 2)),
-                                      *reinterpret_cast<const uint32_t*>(&b2));
+                    const __nv_bfloat162 b2 =
+                        __floats2bfloat162_rn(odd_g ? mate : a0, odd_g ? a1 : mate);
+                    st_shared_u32_tma(
+                        sbase + uint32_t(row * 256 + ((chunk_hi ^ sw) << 4) + (sub << 2)),
+                        *reinterpret_cast<const uint32_t*>(&b2));
                   }
                 }
               }
             }
           } else {
-            if (lane == 0) { s_n_send = 0; s_n_sc_flush = 0; }
+            if (lane == 0) {
+              s_n_send = 0;
+              s_n_sc_flush = 0;
+            }
             for (int tk = lane; tk < nrow; tk += 32) {
               int w, i;
               token_src(gmap, el, r0 + tk, W, w, i);
-              const uint2 st2 = __ldcg(stab2_in + size_t(w) * MAX_R_DST + gmap->el_r_base[w][el] + i);
+              const uint2 st2 =
+                  __ldcg(stab2_in + size_t(w) * MAX_R_DST + gmap->el_r_base[w][el] + i);
               s_row_wt[tk] = (((st2.x >> 19) & 0x1FFFu) << 7) | ((st2.x & 0xFu) << 3) | uint32_t(w);
               s_row_wk[tk] = __uint_as_float(st2.y) * a.routed_scale;
             }
@@ -1084,8 +1147,10 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
           auto quant_to_smem_and_sc = [&](int tk, int w, int t_orig, float4 v0, float4 v1,
                                           float4 v2, float4 v3) {
             float amax = 0.f;
-            amax = f4_amax(v0, amax); amax = f4_amax(v1, amax);
-            amax = f4_amax(v2, amax); amax = f4_amax(v3, amax);
+            amax = f4_amax(v0, amax);
+            amax = f4_amax(v1, amax);
+            amax = f4_amax(v2, amax);
+            amax = f4_amax(v3, amax);
             amax = fmaxf(amax, __shfl_xor_sync(half_mask, amax, 1));
             amax = fmaxf(amax, __shfl_xor_sync(half_mask, amax, 2));
             __nv_bfloat16 sc_b = __float2bfloat16_rn(amax * (1.f / 127.f));
@@ -1098,8 +1163,9 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
             const uint16_t sc_u16 = __bfloat16_as_ushort(sc_b);
             const uint16_t sc1 = uint16_t(__shfl_xor_sync(grp_mask, uint32_t(sc_u16), 4));
             if (q_row == 0) {
-              uint32_t* const rsc =
-                  reinterpret_cast<uint32_t*>(a.ret_stage + (size_t(w) * TCAP + t_orig) * SC_BYTES) + rb;
+              uint32_t* const rsc = reinterpret_cast<uint32_t*>(
+                                        a.ret_stage + (size_t(w) * TCAP + t_orig) * SC_BYTES) +
+                                    rb;
               st_cg_u32(rsc, uint32_t(sc_u16) | (uint32_t(sc1) << 16));
               int* const fsc = a.fcnt_sc + size_t(w) * TCAP + t_orig;
               if (atom_add_acq_rel_gpu(fsc, 1) == nblk2 - 1) {
@@ -1124,8 +1190,13 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
               const uint4 b0 = pack_bf16x8(v0, v1), b1 = pack_bf16x8(v2, v3);
               uint4* const lf = reinterpret_cast<uint4*>(
                   a.local_fold + (size_t(w) * TCAP + t_orig) * H + rb * G::kM + q_row * 16);
-              if (hit_cnt == 1) { st_cg_u4(lf, b0); st_cg_u4(lf + 1, b1); }
-              else { red_add_bf16x8(lf, b0); red_add_bf16x8(lf + 1, b1); }
+              if (hit_cnt == 1) {
+                st_cg_u4(lf, b0);
+                st_cg_u4(lf + 1, b1);
+              } else {
+                red_add_bf16x8(lf, b0);
+                red_add_bf16x8(lf + 1, b1);
+              }
             } else if (hit_cnt == 1) {
               quant_to_smem_and_sc(tk, w, t_orig, v0, v1, v2, v3);
               if (q_row == 0) s_send_list[atomicAdd(&s_n_send, 1)] = uint16_t(tk);
@@ -1198,9 +1269,9 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
               if (lane < sc_u4) {
                 const uint4* const src_sc = reinterpret_cast<const uint4*>(
                     a.ret_stage + (size_t(w) * TCAP + t_orig) * SC_BYTES);
-                uint4* const dst_sc = reinterpret_cast<uint4*>(
-                    a.peer_lsa[w] + a.off.ret_in + size_t(W) * TCAP * H +
-                    (size_t(a.rank) * TCAP + t_orig) * SC_BYTES);
+                uint4* const dst_sc =
+                    reinterpret_cast<uint4*>(a.peer_lsa[w] + a.off.ret_in + size_t(W) * TCAP * H +
+                                             (size_t(a.rank) * TCAP + t_orig) * SC_BYTES);
                 st_cs_u4(dst_sc + lane, __ldcg(src_sc + lane));
               }
             }
@@ -1223,11 +1294,11 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
     if (tid == 0) {
       fence_acq_rel_sys();
       const int n_fc2_total = s_total_g * nblk2;
-      bool is_last_fc2 = (n_fc2_total == 0)
-                             ? (bid == 0)
-                             : (s_local_fc2 > 0 &&
-                                atom_add_acq_rel_gpu(&a.ctrl->l2_done, s_local_fc2) + s_local_fc2 ==
-                                    n_fc2_total);
+      bool is_last_fc2 =
+          (n_fc2_total == 0)
+              ? (bid == 0)
+              : (s_local_fc2 > 0 &&
+                 atom_add_acq_rel_gpu(&a.ctrl->l2_done, s_local_fc2) + s_local_fc2 == n_fc2_total);
       if (is_last_fc2) {
         if (a.record_ts) a.ctrl->ts[5] = gtime();
         fence_acq_rel_sys();
@@ -1273,7 +1344,8 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
   const int v0 = bid * vpc;
   const int v1 = min(NV, v0 + vpc);
 
-  auto run_combine_pass = [&](unsigned peer_mask, bool read_prev_out, bool zero_local, bool keep_out_l2) {
+  auto run_combine_pass = [&](unsigned peer_mask, bool read_prev_out, bool zero_local,
+                              bool keep_out_l2) {
     const int tt0 = v0 / nvt;
     const int tt1 = (v1 - 1) / nvt + 1;
     constexpr int kCombMaxTok = 128;
@@ -1317,7 +1389,8 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                   const float2 f = __bfloat1622float2(b2[r]);
-                  s[2 * r] = f.x; s[2 * r + 1] = f.y;
+                  s[2 * r] = f.x;
+                  s[2 * r + 1] = f.y;
                 }
               }
               const int sc_col = hv >> 3;
@@ -1340,11 +1413,16 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
               }
               out4 = make_uint4(pk[0], pk[1], pk[2], pk[3]);
             }
-            if (keep_out_l2) *reinterpret_cast<uint4*>(out_p) = out4;
-            else st_cs_u4(reinterpret_cast<uint4*>(out_p), out4);
+            if (keep_out_l2)
+              *reinterpret_cast<uint4*>(out_p) = out4;
+            else
+              st_cs_u4(reinterpret_cast<uint4*>(out_p), out4);
           }
           hv += kFastThreads;
-          while (hv >= nvt) { hv -= nvt; ++t; }
+          while (hv >= nvt) {
+            hv -= nvt;
+            ++t;
+          }
         }
       }
       __syncthreads();
@@ -1354,9 +1432,14 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
           int t = vz / nvt, hv = vz - t * nvt;
           for (; vz < cv1; vz += kFastThreads) {
             if ((s_owners[t - tbase] >> a.rank) & 1u)
-              st_cs_u4(reinterpret_cast<uint4*>(a.local_fold + (size_t(a.rank) * TCAP + t) * H + (hv << 3)), z4);
+              st_cs_u4(reinterpret_cast<uint4*>(a.local_fold + (size_t(a.rank) * TCAP + t) * H +
+                                                (hv << 3)),
+                       z4);
             hv += kFastThreads;
-            while (hv >= nvt) { hv -= nvt; ++t; }
+            while (hv >= nvt) {
+              hv -= nvt;
+              ++t;
+            }
           }
         }
         __syncthreads();
@@ -1381,8 +1464,10 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
   }
   __syncthreads();
   if (all_ok && v0 < v1) {
-    if (did_early) run_combine_pass(full_mask & ~early_mask, true, false, false);
-    else run_combine_pass(full_mask, false, true, false);
+    if (did_early)
+      run_combine_pass(full_mask & ~early_mask, true, false, false);
+    else
+      run_combine_pass(full_mask, false, true, false);
   }
   __syncthreads();
 
@@ -1419,7 +1504,8 @@ fused_ep_fast160_kernel(const __grid_constant__ FusedEpArgs a) {
         fence_acq_rel_sys();
         for (int w = 0; w < W; ++w) {
           if (w != a.rank) {
-            st_rel_sys_i32(reinterpret_cast<int*>(a.peer_lsa[w] + a.off.lsa_exit_flag) + a.rank, epoch);
+            st_rel_sys_i32(reinterpret_cast<int*>(a.peer_lsa[w] + a.off.lsa_exit_flag) + a.rank,
+                           epoch);
           }
         }
         int* const my_ef = reinterpret_cast<int*>(a.sym_local + a.off.lsa_exit_flag);

@@ -23,8 +23,10 @@ topology-aware API:
 BF16/INT8 contract: only ``ReturnCodec.kLosslessBf16`` (default) and
 ``ReturnCodec.kLosslessInt8`` are permitted.
 """
+
 from __future__ import annotations
 
+import contextlib
 import functools
 from dataclasses import asdict, dataclass
 from enum import IntEnum
@@ -36,7 +38,13 @@ import torch.distributed as dist
 _PAD = 1 << 16
 DEFAULT_BAR1_MIN_GBPS = 15.0
 
-VALID_MODES = ("4g_lsa", "8g_direct_bar1", "8g_hier_lsa_gin", "8g_hier_gin_only", "8g_gin_direct")
+VALID_MODES = (
+    "4g_lsa",
+    "8g_direct_bar1",
+    "8g_hier_lsa_gin",
+    "8g_hier_gin_only",
+    "8g_gin_direct",
+)
 
 
 class ActDtype(IntEnum):
@@ -61,7 +69,9 @@ def parse_act_dtype(act_dtype: str | int | ActDtype) -> ActDtype:
     if isinstance(act_dtype, int):
         if act_dtype in (0, 1):
             return ActDtype(act_dtype)
-        raise ValueError(f"Unknown act_dtype={act_dtype!r}; expected 0 (mxfp4) or 1 (fp8)")
+        raise ValueError(
+            f"Unknown act_dtype={act_dtype!r}; expected 0 (mxfp4) or 1 (fp8)"
+        )
     norm = act_dtype.lower().strip()
     if norm in ("mxfp4", "w4a4", "fp4"):
         return ActDtype.kMXFP4
@@ -135,7 +145,9 @@ def select_tp_mode(
     """
     req = mode_override.lower().strip()
     if req != "auto" and req not in VALID_MODES:
-        raise ValueError(f"Unknown mode_override={mode_override!r}; expected 'auto' or one of {VALID_MODES}")
+        raise ValueError(
+            f"Unknown mode_override={mode_override!r}; expected 'auto' or one of {VALID_MODES}"
+        )
 
     if world <= 4:
         if lsa_domain_size < world:
@@ -145,7 +157,9 @@ def select_tp_mode(
                 "Verify PCIe P2P / ACS settings and NCCL symmetric memory support."
             )
         if req not in ("auto", "4g_lsa"):
-            raise RuntimeError(f"Requested mode={req!r} is incompatible with world={world}.")
+            raise RuntimeError(
+                f"Requested mode={req!r} is incompatible with world={world}."
+            )
         return "4g_lsa"
 
     if world != 8:
@@ -257,7 +271,9 @@ def inter_s_words(i_slice: int) -> int:
 def tp_split(intermediate: int, world: int) -> list[tuple[int, int]]:
     """32-col aligned even TP split (0% imbalance on common MoE intermediate sizes at W=4 and W=8)."""
     n_blocks = intermediate // 32
-    assert n_blocks * 32 == intermediate, f"intermediate={intermediate} must be a multiple of 32"
+    assert n_blocks * 32 == intermediate, (
+        f"intermediate={intermediate} must be a multiple of 32"
+    )
     base, extra = divmod(n_blocks, world)
     out, cur = [], 0
     for r in range(world):
@@ -279,7 +295,11 @@ def pack_scales(sf: torch.Tensor) -> torch.Tensor:
     ks_pad = (ks + 3) // 4 * 4
     if ks_pad != ks:
         sf = torch.nn.functional.pad(sf, (0, ks_pad - ks), value=127)
-    return sf.reshape(e_dim, n_dim // 16, 16, ks_pad // 4, 4).permute(0, 1, 3, 2, 4).reshape(e_dim, -1)
+    return (
+        sf.reshape(e_dim, n_dim // 16, 16, ks_pad // 4, 4)
+        .permute(0, 1, 3, 2, 4)
+        .reshape(e_dim, -1)
+    )
 
 
 def pad_weight_buffer(tensor: torch.Tensor) -> torch.Tensor:
@@ -306,7 +326,9 @@ class TpMoEWeights:
     w2_scale_unpadded: torch.Tensor | None = None
 
 
-def reslice_ep_to_tp(owner_packs, rank: int, world: int, intermediate: int) -> TpMoEWeights:
+def reslice_ep_to_tp(
+    owner_packs, rank: int, world: int, intermediate: int
+) -> TpMoEWeights:
     """Convert EP canonical owner packs into this rank's 32-col aligned TP slice [i0, i1)."""
     i0, i1 = tp_split(intermediate, world)[rank]
     i_real = i1 - i0
@@ -316,9 +338,9 @@ def reslice_ep_to_tp(owner_packs, rank: int, world: int, intermediate: int) -> T
     for w13, s13, w2, s2 in owner_packs:
         w13, s13 = w13.view(torch.uint8), s13.view(torch.uint8)
         w2, s2 = w2.view(torch.uint8), s2.view(torch.uint8)
-        rows = torch.cat([torch.arange(i0, i1), torch.arange(intermediate + i0, intermediate + i1)]).to(
-            w13.device
-        )
+        rows = torch.cat(
+            [torch.arange(i0, i1), torch.arange(intermediate + i0, intermediate + i1)]
+        ).to(w13.device)
         w13s.append(w13[:, rows])
         s13s.append(s13[:, rows])
         w2_sl = w2[:, :, i0 // 2 : i1 // 2]
@@ -326,8 +348,12 @@ def reslice_ep_to_tp(owner_packs, rank: int, world: int, intermediate: int) -> T
         w2s_raw.append(w2_sl)
         s2s_raw.append(s2_sl)
         if i_pad > i_real:
-            w2_sl_p = torch.nn.functional.pad(w2_sl, (0, (i_pad - i_real) // 2), value=0)
-            s2_sl_p = torch.nn.functional.pad(s2_sl, (0, (i_pad - i_real) // 32), value=127)
+            w2_sl_p = torch.nn.functional.pad(
+                w2_sl, (0, (i_pad - i_real) // 2), value=0
+            )
+            s2_sl_p = torch.nn.functional.pad(
+                s2_sl, (0, (i_pad - i_real) // 32), value=127
+            )
         else:
             w2_sl_p, s2_sl_p = w2_sl, s2_sl
         w2s_pad.append(w2_sl_p)
@@ -340,7 +366,11 @@ def reslice_ep_to_tp(owner_packs, rank: int, world: int, intermediate: int) -> T
     perm = gate_up_interleave_index(i_real).to(w13_cat.device)
 
     w2_raw_buf = pad_weight_buffer(torch.cat(w2s_raw)) if i_pad > i_real else None
-    s2_raw_buf = pad_weight_buffer(pack_scales(torch.cat(s2s_raw).contiguous())) if i_pad > i_real else None
+    s2_raw_buf = (
+        pad_weight_buffer(pack_scales(torch.cat(s2s_raw).contiguous()))
+        if i_pad > i_real
+        else None
+    )
 
     return TpMoEWeights(
         w13=pad_weight_buffer(w13_cat[:, perm]),
@@ -401,23 +431,26 @@ def buffer_layout_w4a8_lsa(
     ll_rs_cap = min(capacity, 16)
     ll_rs_words = max(hidden // 2, (hidden // 8) * 3)
     sizes = [
-        capacity * hidden,                               # kX
-        capacity * (hidden // 32),                       # kXSf
-        capacity * top_k * 8,                            # kTopkIdx
-        capacity * top_k * 4,                            # kTopkW
-        world * capacity * rx,                           # kPool
-        num_experts * world * capacity * 8,              # kList: [E, W, TCAP] int2 (8B)
-        world * capacity * 8,                            # kShFlag
-        2 * world * (1 + capacity * (2 * top_k + 1)) * 4,  # kRoute: valid_cnt + 2*K ints/tok
-        2 * world * ll_route_stride * 8,                 # kLlRoute
-        world * 4,                                       # kRouteFlag
-        2 * world * capacity * hidden * 2,               # kRs
-        world * 4,                                       # kRsFlag
-        ctr_ints * 4,                                    # kCtr
-        world * capacity * hidden * 2,                   # kAg
-        world * 4,                                       # kAgFlag
-        16,                                              # kLlX (disabled in p0424)
-        2 * world * ll_rs_cap * ll_rs_words * 8,         # kLlRs
+        capacity * hidden,  # kX
+        capacity * (hidden // 32),  # kXSf
+        capacity * top_k * 8,  # kTopkIdx
+        capacity * top_k * 4,  # kTopkW
+        world * capacity * rx,  # kPool
+        num_experts * world * capacity * 8,  # kList: [E, W, TCAP] int2 (8B)
+        world * capacity * 8,  # kShFlag
+        2
+        * world
+        * (1 + capacity * (2 * top_k + 1))
+        * 4,  # kRoute: valid_cnt + 2*K ints/tok
+        2 * world * ll_route_stride * 8,  # kLlRoute
+        world * 4,  # kRouteFlag
+        2 * world * capacity * hidden * 2,  # kRs
+        world * 4,  # kRsFlag
+        ctr_ints * 4,  # kCtr
+        world * capacity * hidden * 2,  # kAg
+        world * 4,  # kAgFlag
+        16,  # kLlX (disabled in p0424)
+        2 * world * ll_rs_cap * ll_rs_words * 8,  # kLlRs
     ]
     offs = [0]
     cur = 0
@@ -556,14 +589,18 @@ def probe_topology(
     measure_ok_loc = 1
     if all_dev_api:
         # Phase 2a: rank-local non-throwing allocation preflight + collective MIN(alloc_ok) agreement
-        alloc_res = probe_ext.probe_window_alloc(cptr, rank, world, dev_idx, eff_bw_probe)
+        alloc_res = probe_ext.probe_window_alloc(
+            cptr, rank, world, dev_idx, eff_bw_probe
+        )
         probe_handle = int(alloc_res[0])
         alloc_ok_t = torch.tensor([int(alloc_res[1])], dtype=torch.int64, device=dev_t)
         dist.all_reduce(alloc_ok_t, op=dist.ReduceOp.MIN, group=group)
         if int(alloc_ok_t.item()) == 0:
             probe_ext.probe_window_close(probe_handle)
             dist.barrier(group=group)
-            raise RuntimeError("Collective topology probe aborted: symmetric window allocation failed on >=1 rank.")
+            raise RuntimeError(
+                "Collective topology probe aborted: symmetric window allocation failed on >=1 rank."
+            )
         try:
             # Phase 2b: collective symmetric window registration (all ranks guaranteed allocated)
             dist.barrier(group=group)
@@ -680,7 +717,9 @@ class TpMoELayer:
             i0_def, i1_def = tp_split(self.I_full, self.world)[self.rank]
             def_i_real = i1_def - i0_def
             self.I_real = def_i_real if i_real is None else int(i_real)
-            self.I_pad = (((self.I_real + 63) // 64) * 64) if i_pad is None else int(i_pad)
+            self.I_pad = (
+                (((self.I_real + 63) // 64) * 64) if i_pad is None else int(i_pad)
+            )
             if device is None:
                 dev = torch.device("cuda", int(torch.cuda.current_device()))
             else:
@@ -688,7 +727,9 @@ class TpMoELayer:
         if dev.type == "cuda" and dev.index is None:
             dev = torch.device("cuda", int(torch.cuda.current_device()))
         if self.I_real <= 0 or self.I_real % 32 != 0:
-            raise ValueError(f"TpMoELayer requires i_real > 0 and i_real % 32 == 0; got i_real={self.I_real}")
+            raise ValueError(
+                f"TpMoELayer requires i_real > 0 and i_real % 32 == 0; got i_real={self.I_real}"
+            )
         if self.I_pad < self.I_real or self.I_pad % 64 != 0:
             raise ValueError(
                 f"TpMoELayer requires i_pad >= i_real ({self.I_real}) and i_pad % 64 == 0; got i_pad={self.I_pad}"
@@ -702,7 +743,9 @@ class TpMoELayer:
         self.pf = int(pf_bytes)
         self.min_blocks = int(min_blocks)
         self.prefer_w4a8_fastpath = bool(prefer_w4a8_fastpath)
-        local_sms = int(torch.cuda.get_device_properties(self.device).multi_processor_count)
+        local_sms = int(
+            torch.cuda.get_device_properties(self.device).multi_processor_count
+        )
         if self.world > 1 and dist.is_initialized():
             sms_t = torch.tensor([local_sms], dtype=torch.int64, device=self.device)
             dist.all_reduce(sms_t, op=dist.ReduceOp.MIN, group=self.group)
@@ -790,28 +833,46 @@ class TpMoELayer:
 
         enable_symm_mem_for_group(self.group.group_name)
         self._lsa_offsets = buffer_layout_lsa(self.world, self.H, self.cap)
-        self._lsa_buf = empty(self._lsa_offsets[0], dtype=torch.uint8, device=self.device)
+        self._lsa_buf = empty(
+            self._lsa_offsets[0], dtype=torch.uint8, device=self.device
+        )
         self._lsa_buf.zero_()
         self._lsa_hdl = rendezvous(self._lsa_buf, group=self.group)
         self._lsa_peer_ptrs = [int(p) for p in self._lsa_hdl.buffer_ptrs]
 
         max_rows = self.world * self.cap * self.K + self.E * 32
-        self._inter = torch.zeros(max_rows * self.I_pad + _PAD, dtype=torch.uint8, device=self.device)
+        self._inter = torch.zeros(
+            max_rows * self.I_pad + _PAD, dtype=torch.uint8, device=self.device
+        )
         self._inter_s = torch.zeros(
-            max_rows * inter_s_words(self.I_pad) + _PAD // 4, dtype=torch.int32, device=self.device
+            max_rows * inter_s_words(self.I_pad) + _PAD // 4,
+            dtype=torch.int32,
+            device=self.device,
         )
         self._tmeta = torch.zeros(max_rows * 4, dtype=torch.int32, device=self.device)
-        self._exp_tok = torch.zeros(self.world * self.cap * self.K, dtype=torch.int32, device=self.device)
-        self._acc = torch.zeros((self.world * self.cap, self.H), dtype=torch.float32, device=self.device)
+        self._exp_tok = torch.zeros(
+            self.world * self.cap * self.K, dtype=torch.int32, device=self.device
+        )
+        self._acc = torch.zeros(
+            (self.world * self.cap, self.H), dtype=torch.float32, device=self.device
+        )
         self._tokcnt = torch.zeros(
-            (self.world * self.cap, self.H // 128), dtype=torch.int32, device=self.device
+            (self.world * self.cap, self.H // 128),
+            dtype=torch.int32,
+            device=self.device,
         )
         mbytes = int(ext_lsa(self.min_blocks).map_bytes())
-        self._gmap = torch.zeros((mbytes + 3) // 4, dtype=torch.int32, device=self.device)
+        self._gmap = torch.zeros(
+            (mbytes + 3) // 4, dtype=torch.int32, device=self.device
+        )
         self._f1rows = min(max_rows, 512)
-        self._f1acc = torch.zeros(4 * self._f1rows * 2 * self.I_real, dtype=torch.float32, device=self.device)
+        self._f1acc = torch.zeros(
+            4 * self._f1rows * 2 * self.I_real, dtype=torch.float32, device=self.device
+        )
         self._f1cnt = torch.zeros(
-            (self._f1rows // 8) * (2 * self.I_real // 64), dtype=torch.int32, device=self.device
+            (self._f1rows // 8) * (2 * self.I_real // 64),
+            dtype=torch.int32,
+            device=self.device,
         )
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
@@ -826,17 +887,25 @@ class TpMoELayer:
         enable_symm_mem_for_group(self.group.group_name)
         mod = ext_w4a8_lsa(self.min_blocks)
         self._w4a8_offsets = buffer_layout_w4a8_lsa(
-            self.world, self.H, self.cap, self.K, num_experts=self.E, min_blocks=self.min_blocks
+            self.world,
+            self.H,
+            self.cap,
+            self.K,
+            num_experts=self.E,
+            min_blocks=self.min_blocks,
         )
-        self._w4a8_buf = empty(self._w4a8_offsets[0], dtype=torch.uint8, device=self.device)
+        self._w4a8_buf = empty(
+            self._w4a8_offsets[0], dtype=torch.uint8, device=self.device
+        )
         self._w4a8_buf.zero_()
         self._w4a8_hdl = rendezvous(self._w4a8_buf, group=self.group)
         self._w4a8_peer_ptrs = [int(p) for p in self._w4a8_hdl.buffer_ptrs]
 
-        max_rows = self.world * self.cap * self.K + self.E * 32
         self._w4a8_part = torch.empty(0, dtype=torch.float32, device=self.device)
         gmap_b = int(mod.gmap_bytes())
-        self._w4a8_gmap = torch.zeros((gmap_b + 3) // 4, dtype=torch.int32, device=self.device)
+        self._w4a8_gmap = torch.zeros(
+            (gmap_b + 3) // 4, dtype=torch.int32, device=self.device
+        )
         self._w4a8_rep_tok = torch.zeros(
             self.world * self.cap * self.K, dtype=torch.int32, device=self.device
         )
@@ -844,12 +913,14 @@ class TpMoELayer:
             self.world * self.cap, dtype=torch.int32, device=self.device
         )
         grid_keys = [(8, 1), (8, 2), (16, 1), (16, 2), (32, 1), (32, 2)]
-        local_grids = [int(mod.grid(w_k, nb_k, self.device.index)) for w_k, nb_k in grid_keys]
+        local_grids = [
+            int(mod.grid(w_k, nb_k, self.device.index)) for w_k, nb_k in grid_keys
+        ]
         if self.world > 1 and dist.is_initialized():
             grid_t = torch.tensor(local_grids, dtype=torch.int64, device=self.device)
             dist.all_reduce(grid_t, op=dist.ReduceOp.MIN, group=self.group)
             local_grids = [int(val) for val in grid_t.tolist()]
-        self._w4a8_grid = dict(zip(grid_keys, local_grids))
+        self._w4a8_grid = dict(zip(grid_keys, local_grids, strict=True))
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.group)
 
@@ -884,7 +955,9 @@ class TpMoELayer:
             if int(ok_t.item()) == 0:
                 self._hier_ext.destroy_session(prov_id)
                 dist.barrier(group=self.group)
-                raise RuntimeError("Collective TpMoELayer hier_8g creation aborted: retained sym alloc failed.")
+                raise RuntimeError(
+                    "Collective TpMoELayer hier_8g creation aborted: retained sym alloc failed."
+                )
         elif alloc_ok == 0:
             self._hier_ext.destroy_session(prov_id)
             raise RuntimeError("TpMoELayer hier_8g symmetric allocation failed.")
@@ -893,10 +966,8 @@ class TpMoELayer:
         try:
             res = self._hier_ext.session_register(prov_id, cptr, force_direct_gin)
         except Exception:
-            try:
+            with contextlib.suppress(Exception):
                 self._hier_ext.destroy_session(prov_id)
-            except Exception:
-                pass
             raise
         dist.barrier(group=self.group)
         self._hier_handle = int(res[0])
@@ -913,7 +984,10 @@ class TpMoELayer:
             selected = "8g_gin_direct"
         else:
             # Exchange IPC handle with dynamically resolved partner_rank (never blindly rank ^ 4)
-            my_ipc = (int(self.device.index), bytes(self._hier_ext.get_p2p_handle(self._hier_handle)))
+            my_ipc = (
+                int(self.device.index),
+                bytes(self._hier_ext.get_p2p_handle(self._hier_handle)),
+            )
             all_ipc: list[Any] = [None] * self.world
             dist.all_gather_object(all_ipc, my_ipc, group=self.group)
             p_dev, p_handle = all_ipc[partner_rank]
@@ -967,7 +1041,9 @@ class TpMoELayer:
             )
         for attr in ("w13", "w2", "w13_scale", "w2_scale", "i_real", "i_pad"):
             if not hasattr(weights, attr):
-                raise TypeError(f"Expected TpMoEWeights with attribute {attr!r}; got {type(weights).__name__}")
+                raise TypeError(
+                    f"Expected TpMoEWeights with attribute {attr!r}; got {type(weights).__name__}"
+                )
         w_i_real = int(weights.i_real)
         w_i_pad = int(weights.i_pad)
         if w_i_real != self.I_real or w_i_pad != self.I_pad:
@@ -976,7 +1052,11 @@ class TpMoELayer:
                 f"but TpMoELayer workspace expects (I_real={self.I_real}, I_pad={self.I_pad})."
             )
         layer_dev = getattr(self, "device", None)
-        if layer_dev is not None and hasattr(weights.w13, "device") and weights.w13.device != layer_dev:
+        if (
+            layer_dev is not None
+            and hasattr(weights.w13, "device")
+            and weights.w13.device != layer_dev
+        ):
             raise ValueError(
                 f"TpMoEWeights device mismatch: weights.w13 is on {weights.w13.device}, "
                 f"expected TpMoELayer device {layer_dev}."
@@ -1004,12 +1084,27 @@ class TpMoELayer:
         lsa_sym = _nbytes(getattr(self, "_lsa_buf", None))
         lsa_scratch = sum(
             _nbytes(getattr(self, name, None))
-            for name in ("_inter", "_inter_s", "_tmeta", "_exp_tok", "_acc", "_tokcnt", "_gmap", "_f1acc", "_f1cnt")
+            for name in (
+                "_inter",
+                "_inter_s",
+                "_tmeta",
+                "_exp_tok",
+                "_acc",
+                "_tokcnt",
+                "_gmap",
+                "_f1acc",
+                "_f1cnt",
+            )
         )
         w4a8_sym = _nbytes(getattr(self, "_w4a8_buf", None))
         w4a8_scratch = sum(
             _nbytes(getattr(self, name, None))
-            for name in ("_w4a8_part", "_w4a8_gmap", "_w4a8_rep_tok", "_w4a8_rep_nvalid")
+            for name in (
+                "_w4a8_part",
+                "_w4a8_gmap",
+                "_w4a8_rep_tok",
+                "_w4a8_rep_nvalid",
+            )
         )
         hier_sym = 0
         hier_p2p = 0
@@ -1052,9 +1147,26 @@ class TpMoELayer:
         union = self.E * (1.0 - (1.0 - self.K / self.E) ** max(1, n_total))
         items_sp1 = union * (2 * self.I_real // 128)
         odd_tiles = (2 * self.I_real) % 128 != 0 or (2 * self.I_real) % 256 != 0
-        sp1 = 2 if ((2 * self.I_real) % 128 != 0 or (odd_tiles and n_total <= 64) or items_sp1 < 3 * self.grid_sms) else 1
+        sp1 = (
+            2
+            if (
+                (2 * self.I_real) % 128 != 0
+                or (odd_tiles and n_total <= 64)
+                or items_sp1 < 3 * self.grid_sms
+            )
+            else 1
+        )
         nb2_base = 2 if self.I_pad <= 1024 else 1
-        nb2 = 1 if (n_total <= 16 and self.I_pad >= 512 and self.I_pad % 128 == 0 and sp1 == 1) else nb2_base
+        nb2 = (
+            1
+            if (
+                n_total <= 16
+                and self.I_pad >= 512
+                and self.I_pad % 128 == 0
+                and sp1 == 1
+            )
+            else nb2_base
+        )
         rbm = int(n_total >= 128)
         items = union * (2 * self.I_real // (128 // sp1))
         ksi = 1
@@ -1066,7 +1178,9 @@ class TpMoELayer:
             ksi //= 2
         return width, sp1, rbm, ksi, nb2
 
-    def _pick_hier_schedule(self, t_sel: int, *, is_w4a8: bool = False) -> tuple[int, int, int, int]:
+    def _pick_hier_schedule(
+        self, t_sel: int, *, is_w4a8: bool = False
+    ) -> tuple[int, int, int, int]:
         n_total = t_sel * self.world
         rows = n_total * self.K / self.E
         width = 8 if rows < 1.5 else (16 if rows < 16 else 32)
@@ -1129,7 +1243,9 @@ class TpMoELayer:
         width, sp1, rbm, ksi, nb2 = self._pick_lsa_schedule(t_sel, is_w4a8=True)
         if width == 8 and (self.H + self.H // 32) > 8192:
             width = 16
-        if self.I_pad > self.I_real and (w.w2_unpadded is None or w.w2_scale_unpadded is None):
+        if self.I_pad > self.I_real and (
+            w.w2_unpadded is None or w.w2_scale_unpadded is None
+        ):
             raise ValueError(
                 f"W4A8 LSA fastpath requires unpadded w2/w2_scale when I_pad={self.I_pad} > I_real={self.I_real}."
             )
@@ -1208,12 +1324,18 @@ class TpMoELayer:
         T = int(topk_ids.shape[0])
         t_sel = self._resolve_t_sel(T, tokens_bound)
         ad = parse_act_dtype(act_dtype)
-        codec = self.return_codec if return_codec is None else parse_return_codec(return_codec)
+        codec = (
+            self.return_codec
+            if return_codec is None
+            else parse_return_codec(return_codec)
+        )
         if out is None:
             out = torch.empty((T, self.H), dtype=torch.bfloat16, device=self.device)
 
         if self._hier_handle is not None:
-            width, nb2, sp1, rbm = self._pick_hier_schedule(t_sel, is_w4a8=(ad == ActDtype.kFP8))
+            width, nb2, sp1, rbm = self._pick_hier_schedule(
+                t_sel, is_w4a8=(ad == ActDtype.kFP8)
+            )
             self._hier_ext.launch_forward(
                 self._hier_handle,
                 out,
@@ -1243,18 +1365,26 @@ class TpMoELayer:
         if self._use_w4a8_fastpath(ad, t_sel, weights=w):
             if T > 0:
                 if x_act.numel() == 0 or x_sf.numel() == 0:
-                    raise ValueError(f"Non-empty x_act and x_sf required for T={T} > 0.")
+                    raise ValueError(
+                        f"Non-empty x_act and x_sf required for T={T} > 0."
+                    )
                 if x_act.dtype not in (torch.uint8, torch.float8_e4m3fn):
-                    raise TypeError(f"W4A8 TP expects uint8 or float8_e4m3fn x_act; got {x_act.dtype}")
+                    raise TypeError(
+                        f"W4A8 TP expects uint8 or float8_e4m3fn x_act; got {x_act.dtype}"
+                    )
                 if x_sf.dtype not in (torch.uint8, torch.float8_e8m0fnu):
-                    raise TypeError(f"W4A8 TP expects uint8 or float8_e8m0fnu x_sf; got {x_sf.dtype}")
+                    raise TypeError(
+                        f"W4A8 TP expects uint8 or float8_e8m0fnu x_sf; got {x_sf.dtype}"
+                    )
             x_u8 = x_act.view(torch.uint8).contiguous() if T > 0 else self._empty_u8
             xsf_u8 = x_sf.view(torch.uint8).contiguous() if T > 0 else self._empty_u8
             return self._launch_w4a8_lsa(
                 out, x_u8, xsf_u8, topk_ids, topk_w, T, t_sel, codec, grid, weights=w
             )
 
-        width, sp1, rbm, ksi, nb2 = self._pick_lsa_schedule(t_sel, is_w4a8=(ad == ActDtype.kFP8))
+        width, sp1, rbm, ksi, nb2 = self._pick_lsa_schedule(
+            t_sel, is_w4a8=(ad == ActDtype.kFP8)
+        )
         ext_lsa(self.min_blocks).forward(
             out,
             self._lsa_buf,
@@ -1315,12 +1445,18 @@ class TpMoELayer:
         T = int(x_bf16.shape[0])
         t_sel = self._resolve_t_sel(T, tokens_bound)
         ad = parse_act_dtype(act_dtype)
-        codec = self.return_codec if return_codec is None else parse_return_codec(return_codec)
+        codec = (
+            self.return_codec
+            if return_codec is None
+            else parse_return_codec(return_codec)
+        )
         if out is None:
             out = torch.empty((T, self.H), dtype=torch.bfloat16, device=self.device)
 
         if self._hier_handle is not None:
-            width, nb2, sp1, rbm = self._pick_hier_schedule(t_sel, is_w4a8=(ad == ActDtype.kFP8))
+            width, nb2, sp1, rbm = self._pick_hier_schedule(
+                t_sel, is_w4a8=(ad == ActDtype.kFP8)
+            )
             self._hier_ext.launch_forward(
                 self._hier_handle,
                 out,
@@ -1350,10 +1486,21 @@ class TpMoELayer:
         if self._use_w4a8_fastpath(ad, t_sel, weights=w):
             x_c = x_bf16.contiguous() if T > 0 else self._empty_bf16
             return self._launch_w4a8_lsa(
-                out, x_c, self._empty_u8, topk_ids, topk_w, T, t_sel, codec, grid, weights=w
+                out,
+                x_c,
+                self._empty_u8,
+                topk_ids,
+                topk_w,
+                T,
+                t_sel,
+                codec,
+                grid,
+                weights=w,
             )
 
-        width, sp1, rbm, ksi, nb2 = self._pick_lsa_schedule(t_sel, is_w4a8=(ad == ActDtype.kFP8))
+        width, sp1, rbm, ksi, nb2 = self._pick_lsa_schedule(
+            t_sel, is_w4a8=(ad == ActDtype.kFP8)
+        )
         ext_lsa(self.min_blocks).forward(
             out,
             self._lsa_buf,
@@ -1411,7 +1558,9 @@ class TpMoELayer:
                 err_code = int(ctr[2].item())
             err_count += int(ctr[3].item())
         if self._w4a8_buf is not None:
-            off = self._w4a8_offsets[13]  # kCtr in tp_moe_w4a8_lsa: kCtrErr=3, kCtrEpoch=5, kCtrErrCount=9
+            off = self._w4a8_offsets[
+                13
+            ]  # kCtr in tp_moe_w4a8_lsa: kCtrErr=3, kCtrEpoch=5, kCtrErrCount=9
             ctr = self._w4a8_buf[off : off + 16 * 4].view(torch.int32)
             epoch = max(epoch, int(ctr[5].item()))
             if int(ctr[3].item()) != 0:
@@ -1425,7 +1574,8 @@ class TpMoELayer:
     def destroy(self) -> None:
         if self._closed:
             return
-        self._closed = True
+        if torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
         if self._hier_handle is not None:
             torch.cuda.synchronize(self.device)
             if dist.is_initialized():
@@ -1437,14 +1587,18 @@ class TpMoELayer:
                 dist.all_reduce(ok_t, op=dist.ReduceOp.MIN, group=self.group)
                 dist.barrier(group=self.group)
                 if int(ok_t.item()) == 0:
-                    raise RuntimeError("Two-phase IPC teardown failed: cudaIpcCloseMemHandle failed on >=1 rank.")
+                    raise RuntimeError(
+                        "Two-phase IPC teardown failed: cudaIpcCloseMemHandle failed on >=1 rank."
+                    )
             # Phase 2: destroy sessions & free local allocations
             self._hier_ext.destroy_session(self._hier_handle)
             self._hier_handle = None
             self._hier_sym_bytes = 0
             if dist.is_initialized():
                 dist.barrier(group=self.group)
-        if (self._lsa_hdl is not None or self._w4a8_hdl is not None) and dist.is_initialized():
+        if (
+            self._lsa_hdl is not None or self._w4a8_hdl is not None
+        ) and dist.is_initialized():
             dist.barrier(group=self.group)
         self._lsa_hdl = None
         self._lsa_buf = None
@@ -1467,5 +1621,6 @@ class TpMoELayer:
         ):
             if hasattr(self, attr):
                 setattr(self, attr, None)
+
 
 Sm120FusedTpMoELayer = TpMoELayer

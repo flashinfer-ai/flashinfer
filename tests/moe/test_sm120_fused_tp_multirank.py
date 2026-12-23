@@ -29,7 +29,10 @@ from flashinfer.megamoe.sm120_fused_tp import (
 )
 
 
-pytestmark = [pytest.mark.arch_sm120, pytest.mark.gpu_resources(count=4)]
+pytestmark = [
+    pytest.mark.arch_sm120,
+    pytest.mark.gpu_resources(count=4, launcher="torchrun", ranks=4),
+]
 
 
 def _ensure_sm120_dist() -> tuple[int, int, torch.device]:
@@ -55,33 +58,87 @@ def _ensure_sm120_dist() -> tuple[int, int, torch.device]:
 
 def _dequant_mxfp4(packed: torch.Tensor, scale_u8: torch.Tensor) -> torch.Tensor:
     lut = torch.tensor(
-        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        [
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            6.0,
+            0.0,
+            -0.5,
+            -1.0,
+            -1.5,
+            -2.0,
+            -3.0,
+            -4.0,
+            -6.0,
+        ],
         device=packed.device,
         dtype=torch.float32,
     )
     lo = lut[(packed & 0x0F).to(torch.long)]
     hi = lut[((packed >> 4) & 0x0F).to(torch.long)]
-    vals = torch.stack((lo, hi), dim=-1).reshape(*packed.shape[:-1], packed.shape[-1] * 2)
+    vals = torch.stack((lo, hi), dim=-1).reshape(
+        *packed.shape[:-1], packed.shape[-1] * 2
+    )
     exp = torch.exp2((scale_u8.to(torch.int32) - 127).float())
     return (vals.reshape(*scale_u8.shape, 32) * exp.unsqueeze(-1)).reshape_as(vals)
 
 
 @pytest.mark.parametrize("act_dtype", ["mxfp8", "mxfp4"])
 @pytest.mark.parametrize("num_tokens", [1, 8, 16])
-def test_sm120_fused_tp_reference_parity_and_cudagraph(act_dtype: str, num_tokens: int) -> None:
+def test_sm120_fused_tp_reference_parity_and_cudagraph(
+    act_dtype: str, num_tokens: int
+) -> None:
     rank, world, device = _ensure_sm120_dist()
     num_experts, hidden, inter, top_k, capacity = 32, 1024, 512, 4, 64
     swiglu_limit = 10.0
 
     gen_w = torch.Generator(device=device).manual_seed(42)
-    w1_full = torch.randint(0, 256, (num_experts, 2 * inter, hidden // 2), dtype=torch.uint8, device=device, generator=gen_w)
-    w2_full = torch.randint(0, 256, (num_experts, hidden, inter // 2), dtype=torch.uint8, device=device, generator=gen_w)
-    s1_full = torch.randint(121, 125, (num_experts, 2 * inter, hidden // 32), dtype=torch.uint8, device=device, generator=gen_w)
-    s2_full = torch.randint(121, 125, (num_experts, hidden, inter // 32), dtype=torch.uint8, device=device, generator=gen_w)
+    w1_full = torch.randint(
+        0,
+        256,
+        (num_experts, 2 * inter, hidden // 2),
+        dtype=torch.uint8,
+        device=device,
+        generator=gen_w,
+    )
+    w2_full = torch.randint(
+        0,
+        256,
+        (num_experts, hidden, inter // 2),
+        dtype=torch.uint8,
+        device=device,
+        generator=gen_w,
+    )
+    s1_full = torch.randint(
+        121,
+        125,
+        (num_experts, 2 * inter, hidden // 32),
+        dtype=torch.uint8,
+        device=device,
+        generator=gen_w,
+    )
+    s2_full = torch.randint(
+        121,
+        125,
+        (num_experts, hidden, inter // 32),
+        dtype=torch.uint8,
+        device=device,
+        generator=gen_w,
+    )
     w1_f = _dequant_mxfp4(w1_full, s1_full)
     w2_f = _dequant_mxfp4(w2_full, s2_full)
 
-    tp_weights = reslice_ep_to_tp([(w1_full, s1_full, w2_full, s2_full)], rank=rank, world=world, intermediate=inter)
+    tp_weights = reslice_ep_to_tp(
+        [(w1_full, s1_full, w2_full, s2_full)],
+        rank=rank,
+        world=world,
+        intermediate=inter,
+    )
     layer = Sm120FusedTpMoELayer(
         dist.group.WORLD,
         num_experts=num_experts,
@@ -96,9 +153,26 @@ def test_sm120_fused_tp_reference_parity_and_cudagraph(act_dtype: str, num_token
     )
     try:
         gen_x = torch.Generator(device=device).manual_seed(300 + rank)
-        x_a = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device=device, generator=gen_x) * 0.05
-        ids_a = torch.randn((num_tokens, num_experts), device=device, generator=gen_x).topk(top_k, dim=-1).indices
-        w_a = torch.softmax(torch.randn((num_tokens, top_k), dtype=torch.float32, device=device, generator=gen_x), dim=-1)
+        x_a = (
+            torch.randn(
+                (num_tokens, hidden),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=gen_x,
+            )
+            * 0.05
+        )
+        ids_a = (
+            torch.randn((num_tokens, num_experts), device=device, generator=gen_x)
+            .topk(top_k, dim=-1)
+            .indices
+        )
+        w_a = torch.softmax(
+            torch.randn(
+                (num_tokens, top_k), dtype=torch.float32, device=device, generator=gen_x
+            ),
+            dim=-1,
+        )
 
         out_a = layer.forward_bf16(x_a, ids_a, w_a, act_dtype=act_dtype).clone()
         ref_a = torch.zeros((num_tokens, hidden), dtype=torch.float32, device=device)
@@ -106,22 +180,57 @@ def test_sm120_fused_tp_reference_parity_and_cudagraph(act_dtype: str, num_token
             for k_idx in range(top_k):
                 e_id = int(ids_a[t_idx, k_idx].item())
                 g_up = x_a[t_idx].float() @ w1_f[e_id].T
-                mid = torch.nn.functional.silu(g_up[:inter].clamp(max=swiglu_limit)) * g_up[inter:].clamp(-swiglu_limit, swiglu_limit)
+                mid = torch.nn.functional.silu(
+                    g_up[:inter].clamp(max=swiglu_limit)
+                ) * g_up[inter:].clamp(-swiglu_limit, swiglu_limit)
                 ref_a[t_idx] += float(w_a[t_idx, k_idx].item()) * (mid @ w2_f[e_id].T)
-        cos_a = float(torch.nn.functional.cosine_similarity(out_a.float().reshape(-1), ref_a.reshape(-1), dim=0).item())
+        cos_a = float(
+            torch.nn.functional.cosine_similarity(
+                out_a.float().reshape(-1), ref_a.reshape(-1), dim=0
+            ).item()
+        )
         assert cos_a >= (0.99 if act_dtype == "mxfp8" else 0.94), f"tp cos_a={cos_a}"
         _, ec, ecnt = layer.status()
         assert ec == 0 and ecnt == 0
 
         # Capture CUDA Graph, then mutate static input buffers with fresh values B and replay
-        x_buf, ids_buf, w_buf, out_buf = x_a.clone(), ids_a.clone(), w_a.clone(), torch.empty_like(out_a)
+        x_buf, ids_buf, w_buf, out_buf = (
+            x_a.clone(),
+            ids_a.clone(),
+            w_a.clone(),
+            torch.empty_like(out_a),
+        )
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            layer.forward_bf16(x_buf, ids_buf, w_buf, out=out_buf, act_dtype=act_dtype, tokens_bound=num_tokens)
+            layer.forward_bf16(
+                x_buf,
+                ids_buf,
+                w_buf,
+                out=out_buf,
+                act_dtype=act_dtype,
+                tokens_bound=num_tokens,
+            )
 
-        x_b = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device=device, generator=gen_x) * 0.05
-        ids_b = torch.randn((num_tokens, num_experts), device=device, generator=gen_x).topk(top_k, dim=-1).indices
-        w_b = torch.softmax(torch.randn((num_tokens, top_k), dtype=torch.float32, device=device, generator=gen_x), dim=-1)
+        x_b = (
+            torch.randn(
+                (num_tokens, hidden),
+                dtype=torch.bfloat16,
+                device=device,
+                generator=gen_x,
+            )
+            * 0.05
+        )
+        ids_b = (
+            torch.randn((num_tokens, num_experts), device=device, generator=gen_x)
+            .topk(top_k, dim=-1)
+            .indices
+        )
+        w_b = torch.softmax(
+            torch.randn(
+                (num_tokens, top_k), dtype=torch.float32, device=device, generator=gen_x
+            ),
+            dim=-1,
+        )
         x_buf.copy_(x_b)
         ids_buf.copy_(ids_b)
         w_buf.copy_(w_b)

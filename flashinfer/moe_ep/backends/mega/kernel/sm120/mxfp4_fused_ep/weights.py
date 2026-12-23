@@ -136,9 +136,7 @@ def pack_scales_layout0(sf_u8: torch.Tensor) -> torch.Tensor:
         )
     k_words = k_blocks // 4
     packed = (
-        src.reshape(el, n_dim // 16, 16, k_words, 4)
-        .permute(0, 1, 3, 2, 4)
-        .contiguous()
+        src.reshape(el, n_dim // 16, 16, k_words, 4).permute(0, 1, 3, 2, 4).contiguous()
     )
     return packed.view(torch.int32).reshape(el, k_words * n_dim)
 
@@ -176,12 +174,10 @@ def pack_scales_cake_layout1(sf_u8: torch.Tensor) -> torch.Tensor:
     subtile = torch.arange(SCALE_VECTOR_WORDS, device=packed.device).reshape(
         1, SCALE_VECTOR_WORDS
     )
-    swizzle_idx = (subtile ^ ((group >> 1) * 4)).reshape(
-        1, 1, 8, SCALE_VECTOR_WORDS
+    swizzle_idx = (subtile ^ ((group >> 1) * 4)).reshape(1, 1, 8, SCALE_VECTOR_WORDS)
+    tiles = packed.reshape(-1, n_dim // SCALE_TILE_N, SCALE_VECTOR_WORDS, 8).transpose(
+        -1, -2
     )
-    tiles = packed.reshape(
-        -1, n_dim // SCALE_TILE_N, SCALE_VECTOR_WORDS, 8
-    ).transpose(-1, -2)
     gathered = torch.gather(tiles, -1, swizzle_idx.expand(tiles.shape))
     return gathered.contiguous().reshape(el, k_words * n_dim)
 
@@ -203,7 +199,10 @@ def preprocess_mega_weights(
             "sm120_mxfp4_fused_ep requires PrequantizedMoEWeights (MXFP4 E2M1 + UE8M0 K32 scales), "
             f"got {type(weights).__name__}"
         )
-    if weights.w13.dtype not in FP4_PACKED_DTYPES or weights.w2.dtype not in FP4_PACKED_DTYPES:
+    if (
+        weights.w13.dtype not in FP4_PACKED_DTYPES
+        or weights.w2.dtype not in FP4_PACKED_DTYPES
+    ):
         raise MoEEpConfigError(
             f"sm120_mxfp4_fused_ep expects packed FP4 weights in {FP4_PACKED_DTYPES}, "
             f"got w13={weights.w13.dtype}, w2={weights.w2.dtype}"
@@ -232,9 +231,13 @@ def preprocess_mega_weights(
     expected_s13 = (el, 2 * intermediate_size, hidden_size // 32)
     expected_s2 = (el, hidden_size, intermediate_size // 32)
     if tuple(w13_u8.shape) != expected_w13:
-        raise MoEEpConfigError(f"w13 shape {tuple(w13_u8.shape)} != expected {expected_w13}")
+        raise MoEEpConfigError(
+            f"w13 shape {tuple(w13_u8.shape)} != expected {expected_w13}"
+        )
     if tuple(w2_u8.shape) != expected_w2:
-        raise MoEEpConfigError(f"w2 shape {tuple(w2_u8.shape)} != expected {expected_w2}")
+        raise MoEEpConfigError(
+            f"w2 shape {tuple(w2_u8.shape)} != expected {expected_w2}"
+        )
     if tuple(w13_sf.shape) != expected_s13:
         raise MoEEpConfigError(
             f"w13_scale shape {tuple(w13_sf.shape)} != expected {expected_s13}"
@@ -248,7 +251,9 @@ def preprocess_mega_weights(
     w1_sf_interleaved = interleave_gate_up_rows(w13_sf, axis=1)
     w2_contig = w2_u8.contiguous()
 
-    pack_fn = pack_scales_cake_layout1 if int(scale_layout) == 1 else pack_scales_layout0
+    pack_fn = (
+        pack_scales_cake_layout1 if int(scale_layout) == 1 else pack_scales_layout0
+    )
     return EpWeights(
         w1_fp4=w1_interleaved,
         w2_fp4=w2_contig,
@@ -268,9 +273,7 @@ def validate_transformed_mega_weights(
 ) -> None:
     """Validate pre-transformed :class:`EpWeights` against layer geometry."""
     if not isinstance(transformed, EpWeights):
-        raise MoEEpConfigError(
-            f"Expected EpWeights, got {type(transformed).__name__}"
-        )
+        raise MoEEpConfigError(f"Expected EpWeights, got {type(transformed).__name__}")
     expected_w1_shape = (local_experts, 2 * intermediate_size, hidden_size // 2)
     expected_w2_shape = (local_experts, hidden_size, intermediate_size // 2)
     min_s1 = local_experts * (2 * intermediate_size) * (hidden_size // 32)
@@ -286,8 +289,13 @@ def validate_transformed_mega_weights(
             raise MoEEpConfigError(f"EpWeights.{name} must be contiguous")
         devices.add(tensor.device)
     if len(devices) > 1:
-        raise MoEEpConfigError(f"EpWeights tensors must reside on one device; got {devices}")
-    if transformed.w1_fp4.dtype not in FP4_PACKED_DTYPES or transformed.w2_fp4.dtype not in FP4_PACKED_DTYPES:
+        raise MoEEpConfigError(
+            f"EpWeights tensors must reside on one device; got {devices}"
+        )
+    if (
+        transformed.w1_fp4.dtype not in FP4_PACKED_DTYPES
+        or transformed.w2_fp4.dtype not in FP4_PACKED_DTYPES
+    ):
         raise MoEEpConfigError(
             f"EpWeights FP4 tensors must have dtype in {FP4_PACKED_DTYPES}; "
             f"got w1_fp4={transformed.w1_fp4.dtype}, w2_fp4={transformed.w2_fp4.dtype}"

@@ -25,8 +25,10 @@ Safety contracts:
   - Peer-context-free symmetric-window BAR1 bandwidth probing with collective
     all-gather topology resolution across all EP ranks.
 """
+
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 from dataclasses import dataclass
@@ -65,16 +67,25 @@ class EpWeights:
     def __post_init__(self) -> None:
         self.scale_layout = int(self.scale_layout)
         if self.scale_layout not in (0, 1):
-            raise ValueError(f"Unsupported scale_layout={self.scale_layout}; expected 0 or 1")
+            raise ValueError(
+                f"Unsupported scale_layout={self.scale_layout}; expected 0 or 1"
+            )
         self.eplb_R = int(self.eplb_R)
         if self.eplb_R < 0:
             raise ValueError(f"eplb_R must be >= 0; got {self.eplb_R}")
         if self.expert_remap is not None:
             if not isinstance(self.expert_remap, torch.Tensor):
-                raise TypeError(f"expert_remap must be a torch.Tensor; got {type(self.expert_remap).__name__}")
+                raise TypeError(
+                    f"expert_remap must be a torch.Tensor; got {type(self.expert_remap).__name__}"
+                )
             if self.expert_remap.numel() == 0:
-                raise ValueError("Empty expert_remap tensor is disallowed (pass None for identity placement)")
-            if self.expert_remap.dtype != torch.int32 or not self.expert_remap.is_contiguous():
+                raise ValueError(
+                    "Empty expert_remap tensor is disallowed (pass None for identity placement)"
+                )
+            if (
+                self.expert_remap.dtype != torch.int32
+                or not self.expert_remap.is_contiguous()
+            ):
                 raise ValueError(
                     f"expert_remap must be contiguous int32; got dtype={self.expert_remap.dtype}, "
                     f"contiguous={self.expert_remap.is_contiguous()}"
@@ -83,7 +94,11 @@ class EpWeights:
             raise ValueError(
                 f"EpWeights with eplb_R={self.eplb_R} > 0 requires a matching int32 expert_remap tensor."
             )
-        if self.el_phys is None and hasattr(self.w1_fp4, "shape") and len(self.w1_fp4.shape) >= 1:
+        if (
+            self.el_phys is None
+            and hasattr(self.w1_fp4, "shape")
+            and len(self.w1_fp4.shape) >= 1
+        ):
             self.el_phys = int(self.w1_fp4.shape[0])
         elif self.el_phys is not None:
             self.el_phys = int(self.el_phys)
@@ -138,11 +153,15 @@ class EpWeights:
             else getattr(tw, "intermediate_size", int(w2.shape[-1]) * 2)
         )
 
-        def _normalize_cake_scales(s: torch.Tensor, words_per_expert: int, name: str) -> torch.Tensor:
+        def _normalize_cake_scales(
+            s: torch.Tensor, words_per_expert: int, name: str
+        ) -> torch.Tensor:
             if s.dtype not in (torch.uint32, torch.int32):
                 if s.ndim >= 2 and int(s.shape[0]) == E:
                     return s
-                raise TypeError(f"Expected Cake uint32/int32 scale tensor for {name}, got {s.dtype}")
+                raise TypeError(
+                    f"Expected Cake uint32/int32 scale tensor for {name}, got {s.dtype}"
+                )
             s_i32 = s.view(torch.int32)
             n_words = int(s_i32.numel())
             if n_words == (E + 1) * words_per_expert:
@@ -157,7 +176,11 @@ class EpWeights:
 
         w1s_words = (H // 128) * (2 * I)
         w2s_words = (I // 128) * H
-        if w1s_words > 0 and w2s_words > 0 and s1_raw.dtype in (torch.uint32, torch.int32):
+        if (
+            w1s_words > 0
+            and w2s_words > 0
+            and s1_raw.dtype in (torch.uint32, torch.int32)
+        ):
             s1 = _normalize_cake_scales(s1_raw, w1s_words, "w1_sfb")
             s2 = _normalize_cake_scales(s2_raw, w2s_words, "w2_sfb")
         else:
@@ -194,9 +217,12 @@ class EpWeights:
                 expert_remap=expert_remap,
                 eplb_R=0 if eplb_R is None else int(eplb_R),
             )
-        if all(hasattr(weights, attr) for attr in ("w1_fp4", "w2_fp4", "w1_sfb", "w2_sfb")):
+        if all(
+            hasattr(weights, attr) for attr in ("w1_fp4", "w2_fp4", "w1_sfb", "w2_sfb")
+        ):
             has_epw_meta = any(
-                hasattr(weights, attr) for attr in ("scale_layout", "expert_remap", "eplb_R", "el_phys")
+                hasattr(weights, attr)
+                for attr in ("scale_layout", "expert_remap", "eplb_R", "el_phys")
             )
             if isinstance(weights, cls) or has_epw_meta:
                 base_sl = int(getattr(weights, "scale_layout", 1))
@@ -217,11 +243,12 @@ class EpWeights:
                     raise ValueError(
                         f"Cannot override an existing EpWeights pack's eplb_R ({base_r} vs {int(eplb_R)})."
                     )
+                w_obj: Any = weights
                 return cls(
-                    w1_fp4=weights.w1_fp4,
-                    w2_fp4=weights.w2_fp4,
-                    w1_sfb=weights.w1_sfb,
-                    w2_sfb=weights.w2_sfb,
+                    w1_fp4=w_obj.w1_fp4,
+                    w2_fp4=w_obj.w2_fp4,
+                    w1_sfb=w_obj.w1_sfb,
+                    w2_sfb=w_obj.w2_sfb,
                     scale_layout=base_sl,
                     expert_remap=base_rm,
                     eplb_R=base_r,
@@ -367,7 +394,11 @@ def classify_topology(
     fast_bar1_thresh_gbps: float | None = None,
 ) -> dict[str, Any]:
     """Classify runtime GPU interconnect topology into canonical transport tiers."""
-    thresh = get_fast_bar1_threshold_gbps() if fast_bar1_thresh_gbps is None else float(fast_bar1_thresh_gbps)
+    thresh = (
+        get_fast_bar1_threshold_gbps()
+        if fast_bar1_thresh_gbps is None
+        else float(fast_bar1_thresh_gbps)
+    )
     valid_bits = (1 << world) - 1
     self_bit = 1 << rank
     lsa_u = (int(lsa_mask) & valid_bits) | self_bit
@@ -375,16 +406,16 @@ def classify_topology(
     lsa_domain_size = lsa_u.bit_count()
     n_gin = max(0, int(n_gin_ctx))
     has_gin = n_gin > 0
-    bw = float(cross_socket_bar1_gbps) if (cross_socket_bar1_gbps and cross_socket_bar1_gbps > 0.0) else 0.0
+    bw = (
+        float(cross_socket_bar1_gbps)
+        if (cross_socket_bar1_gbps and cross_socket_bar1_gbps > 0.0)
+        else 0.0
+    )
 
     all_lsa = (lsa_u & all_rem) == all_rem
     fast_8g_bar1 = (world >= 8) and all_lsa and (bw >= thresh)
 
-    if world <= 1:
-        selected = "all_lsa_bar1"
-        def_gmask = 0
-        def_pg = -1
-    elif world < 8 and all_lsa:
+    if world <= 1 or world < 8 and all_lsa:
         selected = "all_lsa_bar1"
         def_gmask = 0
         def_pg = -1
@@ -433,12 +464,18 @@ def resolve_collective_topology(
     fast_bar1_thresh_gbps: float | None = None,
 ) -> dict[str, Any]:
     """Derive a rank-consistent collective topology decision across all EP ranks."""
-    thresh = get_fast_bar1_threshold_gbps() if fast_bar1_thresh_gbps is None else float(fast_bar1_thresh_gbps)
+    thresh = (
+        get_fast_bar1_threshold_gbps()
+        if fast_bar1_thresh_gbps is None
+        else float(fast_bar1_thresh_gbps)
+    )
     local = rank_topos[rank]
     world = int(local["world"])
     all_ranks_full_lsa = all(int(t["lsa_domain_size"]) == world for t in rank_topos)
     all_ranks_has_gin = all(bool(t["has_gin"]) for t in rank_topos)
-    min_gin_ctx = min(int(t["n_gin_ctx"]) for t in rank_topos) if all_ranks_has_gin else 0
+    min_gin_ctx = (
+        min(int(t["n_gin_ctx"]) for t in rank_topos) if all_ranks_has_gin else 0
+    )
 
     bws = [max(0.0, float(t["cross_socket_bar1_gbps"])) for t in rank_topos]
     collective_bw = float(min(bws)) if (bws and all_ranks_full_lsa) else 0.0
@@ -460,7 +497,11 @@ def resolve_collective_topology(
     # Preserve the true local lsa_mask / lsa_domain_size in metadata while keeping collective decision
     resolved["lsa_mask"] = int(local["lsa_mask"])
     resolved["lsa_domain_size"] = int(local["lsa_domain_size"])
-    if not all_ranks_full_lsa and resolved["selected_transport"] == "all_lsa_bar1" and world > 1:
+    if (
+        not all_ranks_full_lsa
+        and resolved["selected_transport"] == "all_lsa_bar1"
+        and world > 1
+    ):
         if all_ranks_has_gin:
             eff_lsa = int(local["lsa_mask"])
             if world == 8 and int(local["lsa_domain_size"]) == world:
@@ -483,7 +524,9 @@ def resolve_collective_topology(
     return resolved
 
 
-def format_unsupported_topology_error(topo: dict[str, Any], fast_bar1_thresh_gbps: float) -> str:
+def format_unsupported_topology_error(
+    topo: dict[str, Any], fast_bar1_thresh_gbps: float
+) -> str:
     world = topo["world"]
     rank = topo["rank"]
     dom = topo["lsa_domain_size"]
@@ -539,7 +582,11 @@ def resolve_gin_mask(
         all_lsa = (lsa_mask & all_remote) == all_remote
         if world < 8 and all_lsa:
             return 0  # single-socket all-LSA (e.g. 2G/4G) -> kHasGin=false
-        if world >= 8 and all_lsa and (fast_8g_bar1 is True or (fast_8g_bar1 is None and not has_gin)):
+        if (
+            world >= 8
+            and all_lsa
+            and (fast_8g_bar1 is True or (fast_8g_bar1 is None and not has_gin))
+        ):
             return 0  # verified fast 8G Broadcom PEX direct BAR1 -> kHasGin=false
 
         if not has_gin:
@@ -662,13 +709,20 @@ class UnifiedFusedEpLayer:
         weights: EpWeights | tuple[Any, Any, Any, Any] | None = None,
         num_logical_experts: int | None = None,
         verbose_build: bool = False,
+        use_fast_math: bool = True,
     ) -> None:
         if fold_mode not in ("auto", "on", "off"):
-            raise ValueError(f"Unknown fold_mode={fold_mode!r}; expected 'auto', 'on', or 'off'")
+            raise ValueError(
+                f"Unknown fold_mode={fold_mode!r}; expected 'auto', 'on', or 'off'"
+            )
         if skew_mode not in ("auto", "balanced", "skewed"):
-            raise ValueError(f"Unknown skew_mode={skew_mode!r}; expected 'auto', 'balanced', or 'skewed'")
+            raise ValueError(
+                f"Unknown skew_mode={skew_mode!r}; expected 'auto', 'balanced', or 'skewed'"
+            )
         if zero_barrier not in ("auto", True, False):
-            raise ValueError(f"Unknown zero_barrier={zero_barrier!r}; expected 'auto', True, or False")
+            raise ValueError(
+                f"Unknown zero_barrier={zero_barrier!r}; expected 'auto', True, or False"
+            )
 
         self.default_return_codec = parse_return_codec(
             return_codec, allow_lossy_return=allow_lossy_return
@@ -710,8 +764,7 @@ class UnifiedFusedEpLayer:
             int(num_logical_experts)
             if num_logical_experts is not None
             else (
-                int(getattr(weights, "num_logical_experts", 0) or 0)
-                or int(num_experts)
+                int(getattr(weights, "num_logical_experts", 0) or 0) or int(num_experts)
             )
         )
         if world > 1 and dist.is_initialized():
@@ -730,15 +783,23 @@ class UnifiedFusedEpLayer:
             all_pre_cfgs: list[tuple | None] = [None] * world
             dist.all_gather_object(all_pre_cfgs, my_pre_cfg, group=group)
             if not all(c == my_pre_cfg for c in all_pre_cfgs):
-                raise RuntimeError(f"Mismatched UnifiedFusedEpLayer config/env across ranks: {all_pre_cfgs}")
+                raise RuntimeError(
+                    f"Mismatched UnifiedFusedEpLayer config/env across ranks: {all_pre_cfgs}"
+                )
 
-        self.ext = load_fused_ep_ext()
+        self.ext = load_fused_ep_ext(use_fast_math=use_fast_math)
         cptr = nccl_comm_ptr(group)
         # P0-6: 2-phase retained allocation -> collective MIN(ok) -> register (ZERO TOCTOU!)
         ok_t = torch.empty(1, dtype=torch.int64, device=self.device)
         alloc_res = self.ext.session_alloc(
-            rank, world, self.device.index,
-            num_experts, hidden, intermediate, top_k, capacity,
+            rank,
+            world,
+            self.device.index,
+            num_experts,
+            hidden,
+            intermediate,
+            top_k,
+            capacity,
             1 if support_w4a8 else 0,
             self.num_logical_experts,
         )
@@ -756,15 +817,15 @@ class UnifiedFusedEpLayer:
                 )
         elif alloc_ok == 0:
             self.ext.destroy_session(prov_handle)
-            raise RuntimeError("UnifiedFusedEpLayer symmetric/workspace allocation failed.")
+            raise RuntimeError(
+                "UnifiedFusedEpLayer symmetric/workspace allocation failed."
+            )
         dist.barrier(group=group)
         try:
             res = self.ext.session_register(prov_handle, cptr, False)
         except Exception:
-            try:
+            with contextlib.suppress(Exception):
                 self.ext.destroy_session(prov_handle)
-            except Exception:
-                pass
             raise
         dist.barrier(group=group)
         self.handle = int(res[0])
@@ -781,12 +842,22 @@ class UnifiedFusedEpLayer:
             all_sms: list[int | None] = [None] * world
             dist.all_gather_object(all_sms, int(self.sm_count), group=group)
             self.sm_count = min(int(x) for x in all_sms if x is not None)
-            my_cfg = (self.E, self.H, self.I, self.topk, self.cap, self.support_w4a8, self.sym_bytes)
+            my_cfg = (
+                self.E,
+                self.H,
+                self.I,
+                self.topk,
+                self.cap,
+                self.support_w4a8,
+                self.sym_bytes,
+            )
             all_cfgs: list[tuple | None] = [None] * world
             dist.all_gather_object(all_cfgs, my_cfg, group=group)
             if not all(c == my_cfg for c in all_cfgs):
                 self.destroy()
-                raise RuntimeError(f"Mismatched UnifiedFusedEpLayer sym_bytes across ranks: {all_cfgs}")
+                raise RuntimeError(
+                    f"Mismatched UnifiedFusedEpLayer sym_bytes across ranks: {all_cfgs}"
+                )
 
             all_topos: list[dict[str, Any] | None] = [None] * world
             dist.all_gather_object(all_topos, local_topo, group=group)
@@ -852,7 +923,9 @@ class UnifiedFusedEpLayer:
         """Bind default physical EP weights (and optional EPLB expert_remap) to this layer."""
         if w2_fp4 is not None or w1_sfb is not None or w2_sfb is not None:
             if w2_fp4 is None or w1_sfb is None or w2_sfb is None:
-                raise ValueError("bind_weights requires all 4 tensors (w1_fp4, w2_fp4, w1_sfb, w2_sfb).")
+                raise ValueError(
+                    "bind_weights requires all 4 tensors (w1_fp4, w2_fp4, w1_sfb, w2_sfb)."
+                )
             pack = EpWeights(
                 w1_fp4=w1_fp4_or_pack,
                 w2_fp4=w2_fp4,
@@ -880,10 +953,18 @@ class UnifiedFusedEpLayer:
         w2_sfb: torch.Tensor | None,
         scale_layout: int | None,
         expert_remap: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor | None]:
-        provided = [w1_fp4 is not None, w2_fp4 is not None, w1_sfb is not None, w2_sfb is not None]
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor | None
+    ]:
+        provided = [
+            w1_fp4 is not None,
+            w2_fp4 is not None,
+            w1_sfb is not None,
+            w2_sfb is not None,
+        ]
         needs_remap = (self.num_logical_experts != self.E) or (
-            self._bound_weights is not None and self._bound_weights.expert_remap is not None
+            self._bound_weights is not None
+            and self._bound_weights.expert_remap is not None
         )
         if all(provided):
             bw = self._bound_weights
@@ -905,15 +986,24 @@ class UnifiedFusedEpLayer:
             if sl not in (0, 1):
                 raise ValueError(f"Unsupported scale_layout={sl}; expected 0 or 1")
             eff_remap = expert_remap
-            if same_as_bound and eff_remap is not None and eff_remap is not bw.expert_remap:
-                raise ValueError("Cannot override bound physical weight tensors with an unrelated expert_remap.")
+            if (
+                same_as_bound
+                and eff_remap is not None
+                and eff_remap is not bw.expert_remap
+            ):
+                raise ValueError(
+                    "Cannot override bound physical weight tensors with an unrelated expert_remap."
+                )
             if eff_remap is None and needs_remap:
                 raise ValueError(
                     "Physical EP session uses padded/EPLB placement "
                     f"(logical_E={self.num_logical_experts}, physical_E={self.E}); "
                     "explicit raw weight tensors MUST be accompanied by their matching expert_remap."
                 )
-            if eff_remap is not None and int(eff_remap.numel()) != self.num_logical_experts:
+            if (
+                eff_remap is not None
+                and int(eff_remap.numel()) != self.num_logical_experts
+            ):
                 raise ValueError(
                     f"Invalid expert_remap length {int(eff_remap.numel())} != logical_E={self.num_logical_experts}."
                 )
@@ -955,10 +1045,14 @@ class UnifiedFusedEpLayer:
         """Ensure multi-rank native EP launches always use an agreed collective token bound (P0-4/P0-F)."""
         if collective_agreed:
             if tokens_bound is None:
-                raise ValueError("collective_agreed=True requires explicit tokens_bound.")
+                raise ValueError(
+                    "collective_agreed=True requires explicit tokens_bound."
+                )
             tb = int(tokens_bound)
             if local_T > tb:
-                raise ValueError(f"Local T={local_T} exceeds collective tokens_bound={tb}")
+                raise ValueError(
+                    f"Local T={local_T} exceeds collective tokens_bound={tb}"
+                )
             return tb
         if self.world > 1 and dist.is_initialized():
             if torch.cuda.is_current_stream_capturing():
@@ -967,11 +1061,17 @@ class UnifiedFusedEpLayer:
                 )
             has_tb = 1 if tokens_bound is not None else 0
             tb_v = int(tokens_bound) if tokens_bound is not None else 0
-            agg = torch.tensor([local_T, has_tb, -has_tb, tb_v, -tb_v], dtype=torch.int64, device=self.device)
+            agg = torch.tensor(
+                [local_T, has_tb, -has_tb, tb_v, -tb_v],
+                dtype=torch.int64,
+                device=self.device,
+            )
             dist.all_reduce(agg, op=dist.ReduceOp.MAX, group=self.group)
             max_t = int(agg[0].item())
             if int(agg[1].item()) != -int(agg[2].item()):
-                raise RuntimeError("Inconsistent tokens_bound presence across ranks (mixed explicit/None).")
+                raise RuntimeError(
+                    "Inconsistent tokens_bound presence across ranks (mixed explicit/None)."
+                )
             if int(agg[1].item()) == 1:
                 if int(agg[3].item()) != -int(agg[4].item()):
                     raise RuntimeError(
@@ -979,13 +1079,17 @@ class UnifiedFusedEpLayer:
                     )
                 agreed = int(agg[3].item())
                 if max_t > agreed:
-                    raise RuntimeError(f"Collective batch violation: max_T={max_t} > tokens_bound={agreed}")
+                    raise RuntimeError(
+                        f"Collective batch violation: max_T={max_t} > tokens_bound={agreed}"
+                    )
                 return agreed
             return max_t
         if tokens_bound is not None:
             tb = int(tokens_bound)
             if local_T > tb:
-                raise ValueError(f"Local T={local_T} exceeds collective tokens_bound={tb}")
+                raise ValueError(
+                    f"Local T={local_T} exceeds collective tokens_bound={tb}"
+                )
             return tb
         return int(local_T)
 
@@ -1005,9 +1109,13 @@ class UnifiedFusedEpLayer:
             "default_p2p_gate": self.default_p2p_gate,
         }
 
-    def probe_peer_bar1_bw_gbps(self, peer: int, probe_bytes: int = 2 * 1024 * 1024) -> float:
+    def probe_peer_bar1_bw_gbps(
+        self, peer: int, probe_bytes: int = 2 * 1024 * 1024
+    ) -> float:
         """Measure one-shot direct BAR1 P2P write bandwidth (GB/s) to a given peer rank."""
-        return float(self.ext.probe_peer_bar1_bw_gbps(self.handle, int(peer), int(probe_bytes)))
+        return float(
+            self.ext.probe_peer_bar1_bw_gbps(self.handle, int(peer), int(probe_bytes))
+        )
 
     @property
     def last_return_codec(self) -> ReturnCodec:
@@ -1016,7 +1124,7 @@ class UnifiedFusedEpLayer:
 
     def _effective_k_sub(self, gmask: int, k_sub: int | None) -> int:
         if k_sub is not None:
-            return k_sub if (self.EL >= k_sub and self.EL % k_sub == 0) else 1
+            return k_sub if (k_sub <= self.EL and self.EL % k_sub == 0) else 1
         if gmask == 0 and self.EL >= 16 and self.EL % 16 == 0:
             return 16
         return self.k_sub
@@ -1045,11 +1153,22 @@ class UnifiedFusedEpLayer:
         Always uses collective tokens_bound (never local T) so heterogeneous ranks stay in lockstep.
         """
         valid_tiles = (
-            "auto", "large256", "mid64", "mid64_nofold", "mid128", "mid128_nofold",
-            "small128", "tma128", "fast160", "tma160", "tma256",
+            "auto",
+            "large256",
+            "mid64",
+            "mid64_nofold",
+            "mid128",
+            "mid128_nofold",
+            "small128",
+            "tma128",
+            "fast160",
+            "tma160",
+            "tma256",
         )
         if tile_mode not in valid_tiles:
-            raise ValueError(f"Unknown tile_mode={tile_mode!r}; expected one of {valid_tiles}")
+            raise ValueError(
+                f"Unknown tile_mode={tile_mode!r}; expected one of {valid_tiles}"
+            )
         tid, nc, pf0 = self._resolve_tile_and_comm_raw(
             gmask, tile_mode, tokens_bound, act_dtype, fold_mode, skew_mode
         )
@@ -1057,8 +1176,21 @@ class UnifiedFusedEpLayer:
         if act_dtype == 1 and fp8_unpack_mode == 0 and tid == 8:
             if tile_mode == "auto":
                 if gmask != 0:
-                    return (10 if (tokens_bound is not None and tokens_bound >= 512) else 9), 8, 0
-                if tokens_bound is not None and tokens_bound >= 256 and (self.H % 256 == 0) and (self.I % 256 == 0):
+                    return (
+                        (
+                            10
+                            if (tokens_bound is not None and tokens_bound >= 512)
+                            else 9
+                        ),
+                        8,
+                        0,
+                    )
+                if (
+                    tokens_bound is not None
+                    and tokens_bound >= 256
+                    and (self.H % 256 == 0)
+                    and (self.I % 256 == 0)
+                ):
                     return 0, 3, 0
                 return 9, 8, 0
             raise ValueError(
@@ -1077,9 +1209,13 @@ class UnifiedFusedEpLayer:
         skew_mode: str = "auto",
     ) -> tuple[int, int, int]:
         if fold_mode not in ("auto", "on", "off"):
-            raise ValueError(f"Unknown fold_mode={fold_mode!r}; expected 'auto', 'on', or 'off'")
+            raise ValueError(
+                f"Unknown fold_mode={fold_mode!r}; expected 'auto', 'on', or 'off'"
+            )
         if skew_mode not in ("auto", "balanced", "skewed"):
-            raise ValueError(f"Unknown skew_mode={skew_mode!r}; expected 'auto', 'balanced', or 'skewed'")
+            raise ValueError(
+                f"Unknown skew_mode={skew_mode!r}; expected 'auto', 'balanced', or 'skewed'"
+            )
 
         if gmask != 0:
             if tile_mode == "tma128":
@@ -1109,17 +1245,16 @@ class UnifiedFusedEpLayer:
                 and (self.H % 256 == 0)
                 and (self.I % 256 == 0)
                 and (
-                    (
-                        is_all_gin
-                        and tokens_bound == 256
-                        and act_dtype == 1
-                    )
+                    (is_all_gin and tokens_bound == 256 and act_dtype == 1)
                     or (
                         not is_all_gin
                         and skew_mode != "skewed"
                         and self.H <= 4096
                         and self.EL <= 32
-                        and (tokens_bound == 128 or (tokens_bound == 64 and act_dtype == 1))
+                        and (
+                            tokens_bound == 128
+                            or (tokens_bound == 64 and act_dtype == 1)
+                        )
                     )
                 )
             ):
@@ -1136,12 +1271,12 @@ class UnifiedFusedEpLayer:
                     if tokens_bound <= 64:
                         return 10, 8, 0  # tma256 (coalesced scale_layout=1)
                     if tokens_bound <= 224:
-                        return 9, 8, 0   # tma160
+                        return 9, 8, 0  # tma160
                     if tokens_bound <= 512:
-                        return 5, 8, 0   # tma128
+                        return 5, 8, 0  # tma128
                     if tokens_bound <= 1024:
-                        return 9, 8, 0   # tma160
-                    return 10, 8, 0      # tma256
+                        return 9, 8, 0  # tma160
+                    return 10, 8, 0  # tma256
                 if (
                     64 <= tokens_bound <= 1024
                     and not (act_dtype == 1 and self.H >= 6144 and tokens_bound >= 512)
@@ -1161,12 +1296,49 @@ class UnifiedFusedEpLayer:
                 and tokens_bound is not None
                 and tokens_bound <= 4096
                 and (
-                    (self.sm_count <= 128 and act_dtype == 0 and is_all_gin and tokens_bound >= 64 and not (tokens_bound == 512 and self.H >= 6144 and skew_mode != "skewed"))
-                    or (self.sm_count <= 128 and act_dtype == 0 and not is_all_gin and 64 <= tokens_bound <= 512)
-                    or (self.sm_count <= 128 and act_dtype == 1 and is_all_gin and (tokens_bound >= 512 and self.EL <= 32))
-                    or (self.sm_count <= 128 and act_dtype == 1 and self.EL <= 16 and tokens_bound >= 64)
-                    or (self.sm_count <= 128 and act_dtype == 1 and not is_all_gin and tokens_bound <= 64 and self.H <= 4096)
-                    or (self.sm_count > 128 and act_dtype == 0 and is_all_gin and tokens_bound <= 128 and self.EL >= 32)
+                    (
+                        self.sm_count <= 128
+                        and act_dtype == 0
+                        and is_all_gin
+                        and tokens_bound >= 64
+                        and not (
+                            tokens_bound == 512
+                            and self.H >= 6144
+                            and skew_mode != "skewed"
+                        )
+                    )
+                    or (
+                        self.sm_count <= 128
+                        and act_dtype == 0
+                        and not is_all_gin
+                        and 64 <= tokens_bound <= 512
+                    )
+                    or (
+                        self.sm_count <= 128
+                        and act_dtype == 1
+                        and is_all_gin
+                        and (tokens_bound >= 512 and self.EL <= 32)
+                    )
+                    or (
+                        self.sm_count <= 128
+                        and act_dtype == 1
+                        and self.EL <= 16
+                        and tokens_bound >= 64
+                    )
+                    or (
+                        self.sm_count <= 128
+                        and act_dtype == 1
+                        and not is_all_gin
+                        and tokens_bound <= 64
+                        and self.H <= 4096
+                    )
+                    or (
+                        self.sm_count > 128
+                        and act_dtype == 0
+                        and is_all_gin
+                        and tokens_bound <= 128
+                        and self.EL >= 32
+                    )
                 )
                 and (self.H % 256 == 0)
                 and (self.I % 256 == 0)
@@ -1225,59 +1397,149 @@ class UnifiedFusedEpLayer:
             return 6
 
         if tile_mode in ("mid128", "mid128_nofold"):
-            rows = (tokens_bound * self.topk / self.EL) if tokens_bound is not None else 0.0
+            rows = (
+                (tokens_bound * self.topk / self.EL)
+                if tokens_bound is not None
+                else 0.0
+            )
             pf0 = (64 << 20) if (tokens_bound is not None and rows <= 16.0) else 0
             return _mid128_tid(rows), 8, pf0
         if tile_mode in ("mid64", "mid64_nofold"):
-            rows = (tokens_bound * self.topk / self.EL) if tokens_bound is not None else 0.0
+            rows = (
+                (tokens_bound * self.topk / self.EL)
+                if tokens_bound is not None
+                else 0.0
+            )
             pf0 = (64 << 20) if (tokens_bound is not None and rows <= 16.0) else 0
             return _mid64_tid(rows), 8, pf0
         if tile_mode == "small128":
-            nc = 1 if (tokens_bound is not None and tokens_bound <= 2) else (
-                2 if (tokens_bound is not None and tokens_bound <= 8) else (
-                    4 if (tokens_bound is not None and tokens_bound <= 32) else 8))
-            rows = (tokens_bound * self.topk / self.EL) if tokens_bound is not None else 0.0
+            nc = (
+                1
+                if (tokens_bound is not None and tokens_bound <= 2)
+                else (
+                    2
+                    if (tokens_bound is not None and tokens_bound <= 8)
+                    else (4 if (tokens_bound is not None and tokens_bound <= 32) else 8)
+                )
+            )
+            rows = (
+                (tokens_bound * self.topk / self.EL)
+                if tokens_bound is not None
+                else 0.0
+            )
             pf0 = (64 << 20) if (tokens_bound is not None and rows <= 16.0) else 0
-            tid = 2 if (tokens_bound is not None and tokens_bound <= 16 and rows <= 4.0) else 1
+            tid = (
+                2
+                if (tokens_bound is not None and tokens_bound <= 16 and rows <= 4.0)
+                else 1
+            )
             return tid, nc, pf0
 
-        if tile_mode == "auto" and tokens_bound is not None and (self.H % 256 == 0) and (self.I % 256 == 0):
+        if (
+            tile_mode == "auto"
+            and tokens_bound is not None
+            and (self.H % 256 == 0)
+            and (self.I % 256 == 0)
+        ):
             rows = tokens_bound * self.topk / self.EL
             if skew_mode == "skewed" and tokens_bound == 64 and rows <= 16.0:
                 pf0 = (64 << 20) if rows <= 16.0 else 0
                 return _mid64_tid(rows), 8, pf0
             if tokens_bound <= 64 and rows <= 16.0:
-                if self.sm_count <= 128 and act_dtype == 1 and tokens_bound == 64 and self.EL <= 32 and skew_mode != "skewed":
+                if (
+                    self.sm_count <= 128
+                    and act_dtype == 1
+                    and tokens_bound == 64
+                    and self.EL <= 32
+                    and skew_mode != "skewed"
+                ):
                     return _mid64_tid(rows), 8, (64 << 20)
-                if self.sm_count <= 128 and act_dtype == 0 and tokens_bound == 64 and self.EL <= 32 and skew_mode != "skewed":
+                if (
+                    self.sm_count <= 128
+                    and act_dtype == 0
+                    and tokens_bound == 64
+                    and self.EL <= 32
+                    and skew_mode != "skewed"
+                ):
                     return _mid128_tid(rows), 8, (64 << 20)
                 if act_dtype == 1 and tokens_bound >= 16 and skew_mode != "skewed":
                     nc = 2
                 else:
-                    nc = 1 if tokens_bound <= 2 else (2 if tokens_bound <= 8 else (4 if tokens_bound <= 32 else 8))
+                    nc = (
+                        1
+                        if tokens_bound <= 2
+                        else (
+                            2 if tokens_bound <= 8 else (4 if tokens_bound <= 32 else 8)
+                        )
+                    )
                 pf0 = (64 << 20) if rows <= 16.0 else 0
-                tid = 2 if (tokens_bound <= 16 and rows <= 4.0 and skew_mode != "skewed") else 1
+                tid = (
+                    2
+                    if (tokens_bound <= 16 and rows <= 4.0 and skew_mode != "skewed")
+                    else 1
+                )
                 return tid, nc, pf0
-            if tokens_bound == 128 and act_dtype == 1 and rows <= 16.0 and skew_mode != "skewed":
+            if (
+                tokens_bound == 128
+                and act_dtype == 1
+                and rows <= 16.0
+                and skew_mode != "skewed"
+            ):
                 return 1, 2, (64 << 20)
             if self.sm_count > 128 and skew_mode != "skewed":
                 if act_dtype == 0 and (
                     (self.EL <= 16 and tokens_bound >= 128)
                     or (self.EL <= 32 and self.world >= 8 and tokens_bound == 256)
-                    or (self.EL <= 32 and self.world >= 8 and self.H >= 6144 and tokens_bound >= 512)
+                    or (
+                        self.EL <= 32
+                        and self.world >= 8
+                        and self.H >= 6144
+                        and tokens_bound >= 512
+                    )
                     or (self.EL <= 32 and self.world == 4 and tokens_bound >= 512)
                 ):
                     return 9, 8, 0
-                if act_dtype == 1 and (self.EL <= 16 and self.world >= 8 and tokens_bound >= 256):
+                if act_dtype == 1 and (
+                    self.EL <= 16 and self.world >= 8 and tokens_bound >= 256
+                ):
                     return 9, 8, 0
-            if self.sm_count <= 128 and self.world == 4 and skew_mode != "skewed" and self.EL <= 32 and self.H <= 4096 and tokens_bound >= 512:
+            if (
+                self.sm_count <= 128
+                and self.world == 4
+                and skew_mode != "skewed"
+                and self.EL <= 32
+                and self.H <= 4096
+                and tokens_bound >= 512
+            ):
                 return 9, 8, 0
-            if self.sm_count <= 128 and tokens_bound >= 128 and act_dtype == 0 and self.H >= 6144 and 16.0 <= rows <= 36.0 and skew_mode != "skewed":
+            if (
+                self.sm_count <= 128
+                and tokens_bound >= 128
+                and act_dtype == 0
+                and self.H >= 6144
+                and 16.0 <= rows <= 36.0
+                and skew_mode != "skewed"
+            ):
                 return _mid128_tid(rows), 8, 0
-            if self.sm_count <= 128 and tokens_bound >= 128 and act_dtype == 0 and self.EL <= 32 and 24.0 <= rows <= 36.0 and skew_mode != "skewed":
+            if (
+                self.sm_count <= 128
+                and tokens_bound >= 128
+                and act_dtype == 0
+                and self.EL <= 32
+                and 24.0 <= rows <= 36.0
+                and skew_mode != "skewed"
+            ):
                 return _mid128_tid(rows), 8, 0
-            if tokens_bound >= 128 and (rows < 32.0 if (act_dtype == 1 and (self.sm_count <= 128 or self.H <= 4096)) else rows <= 36.0):
-                if skew_mode == "skewed" and tokens_bound >= 256 and (act_dtype == 1 or self.sm_count <= 128 or tokens_bound >= 512):
+            if tokens_bound >= 128 and (
+                rows < 32.0
+                if (act_dtype == 1 and (self.sm_count <= 128 or self.H <= 4096))
+                else rows <= 36.0
+            ):
+                if (
+                    skew_mode == "skewed"
+                    and tokens_bound >= 256
+                    and (act_dtype == 1 or self.sm_count <= 128 or tokens_bound >= 512)
+                ):
                     return 0, (3 if act_dtype == 1 else 8), 0
                 pf0 = (64 << 20) if rows <= 16.0 else 0
                 return _mid64_tid(rows), 8, pf0
@@ -1318,7 +1580,13 @@ class UnifiedFusedEpLayer:
         if self.sm_count <= 128 and tokens_bound is not None:
             if tokens_bound <= 128 and self.world >= 8:
                 return 1
-            if self.world >= 8 and has_lsa_peer and act_dtype == 1 and skew_mode == "skewed" and tokens_bound >= 256:
+            if (
+                self.world >= 8
+                and has_lsa_peer
+                and act_dtype == 1
+                and skew_mode == "skewed"
+                and tokens_bound >= 256
+            ):
                 return 1
             if not has_lsa_peer and tile_id in (5, 9) and tokens_bound >= 64:
                 return 1
@@ -1402,12 +1670,20 @@ class UnifiedFusedEpLayer:
         Lossless by default (`return_codec=ReturnCodec.LOSSLESS_AUTO`, `allow_lossy_return=False`).
         """
         T = int(x_act.shape[0])
-        tokens_bound = self._resolve_collective_tokens_bound(T, tokens_bound, collective_agreed=collective_agreed)
-        w1_fp4, w2_fp4, w1_sfb, w2_sfb, scale_layout, expert_remap = self._resolve_weights_and_remap(
-            w1_fp4, w2_fp4, w1_sfb, w2_sfb, scale_layout, expert_remap
+        tokens_bound = self._resolve_collective_tokens_bound(
+            T, tokens_bound, collective_agreed=collective_agreed
+        )
+        w1_fp4, w2_fp4, w1_sfb, w2_sfb, scale_layout, expert_remap = (
+            self._resolve_weights_and_remap(
+                w1_fp4, w2_fp4, w1_sfb, w2_sfb, scale_layout, expert_remap
+            )
         )
         ad = _parse_act_dtype(act_dtype)
-        eff_allow_lossy = self.default_allow_lossy_return if allow_lossy_return is None else bool(allow_lossy_return)
+        eff_allow_lossy = (
+            self.default_allow_lossy_return
+            if allow_lossy_return is None
+            else bool(allow_lossy_return)
+        )
         eff_codec = parse_return_codec(
             self.default_return_codec if return_codec is None else return_codec,
             allow_lossy_return=eff_allow_lossy,
@@ -1415,7 +1691,9 @@ class UnifiedFusedEpLayer:
         if out is None:
             out = torch.empty((T, self.H), dtype=torch.bfloat16, device=self.device)
         elif tuple(out.shape) != (T, self.H):
-            raise ValueError(f"out shape {tuple(out.shape)} != expected ({T}, {self.H})")
+            raise ValueError(
+                f"out shape {tuple(out.shape)} != expected ({T}, {self.H})"
+            )
         eff_tr = self.transport if transport is None else transport
         eff_fm = self.fold_mode if fold_mode is None else fold_mode
         eff_sm = self.skew_mode if skew_mode is None else skew_mode
@@ -1442,7 +1720,9 @@ class UnifiedFusedEpLayer:
             default_p2p_gate=self.default_p2p_gate,
         )
         ks = self._effective_k_sub(gmask, k_sub)
-        tid, n_comm_lsa, pf0_bytes = self._resolve_tile_and_comm(gmask, tile_mode, tokens_bound, ad, eff_fm, eff_sm, fp8_unpack_mode)
+        tid, n_comm_lsa, pf0_bytes = self._resolve_tile_and_comm(
+            gmask, tile_mode, tokens_bound, ad, eff_fm, eff_sm, fp8_unpack_mode
+        )
         if gmask != 0:
             self._gin_used = True
         eff_rb = int(self.ret_batch if ret_batch is None else ret_batch)
@@ -1468,13 +1748,17 @@ class UnifiedFusedEpLayer:
             float(self.routed_scale if routed_scale is None else routed_scale),
             1 if record_ts else 0,
             0,
-            self._resolve_comm_per_gin(gmask, tokens_bound, comm_per_gin, eff_sm, tid, ad),
+            self._resolve_comm_per_gin(
+                gmask, tokens_bound, comm_per_gin, eff_sm, tid, ad
+            ),
             int(self.comm_per_lsa if comm_per_lsa is None else comm_per_lsa),
             int(tid),
             int(n_comm_lsa),
             int(pf0_bytes),
             0,
-            self._resolve_zero_barrier(gmask, tokens_bound, ad, eff_sm, zero_barrier, tid),
+            self._resolve_zero_barrier(
+                gmask, tokens_bound, ad, eff_sm, zero_barrier, tid
+            ),
             expert_remap,
             int(eff_pg),
             int(eff_codec),
@@ -1524,12 +1808,20 @@ class UnifiedFusedEpLayer:
         Lossless by default (`return_codec=ReturnCodec.LOSSLESS_AUTO`, `allow_lossy_return=False`).
         """
         T = int(x_bf16.shape[0])
-        tokens_bound = self._resolve_collective_tokens_bound(T, tokens_bound, collective_agreed=collective_agreed)
-        w1_fp4, w2_fp4, w1_sfb, w2_sfb, scale_layout, expert_remap = self._resolve_weights_and_remap(
-            w1_fp4, w2_fp4, w1_sfb, w2_sfb, scale_layout, expert_remap
+        tokens_bound = self._resolve_collective_tokens_bound(
+            T, tokens_bound, collective_agreed=collective_agreed
+        )
+        w1_fp4, w2_fp4, w1_sfb, w2_sfb, scale_layout, expert_remap = (
+            self._resolve_weights_and_remap(
+                w1_fp4, w2_fp4, w1_sfb, w2_sfb, scale_layout, expert_remap
+            )
         )
         ad = _parse_act_dtype(act_dtype)
-        eff_allow_lossy = self.default_allow_lossy_return if allow_lossy_return is None else bool(allow_lossy_return)
+        eff_allow_lossy = (
+            self.default_allow_lossy_return
+            if allow_lossy_return is None
+            else bool(allow_lossy_return)
+        )
         eff_codec = parse_return_codec(
             self.default_return_codec if return_codec is None else return_codec,
             allow_lossy_return=eff_allow_lossy,
@@ -1537,7 +1829,9 @@ class UnifiedFusedEpLayer:
         if out is None:
             out = torch.empty((T, self.H), dtype=torch.bfloat16, device=self.device)
         elif tuple(out.shape) != (T, self.H):
-            raise ValueError(f"out shape {tuple(out.shape)} != expected ({T}, {self.H})")
+            raise ValueError(
+                f"out shape {tuple(out.shape)} != expected ({T}, {self.H})"
+            )
         eff_tr = self.transport if transport is None else transport
         eff_fm = self.fold_mode if fold_mode is None else fold_mode
         eff_sm = self.skew_mode if skew_mode is None else skew_mode
@@ -1564,11 +1858,15 @@ class UnifiedFusedEpLayer:
             default_p2p_gate=self.default_p2p_gate,
         )
         ks = self._effective_k_sub(gmask, k_sub)
-        tid, n_comm_lsa, pf0_bytes = self._resolve_tile_and_comm(gmask, tile_mode, tokens_bound, ad, eff_fm, eff_sm, fp8_unpack_mode)
+        tid, n_comm_lsa, pf0_bytes = self._resolve_tile_and_comm(
+            gmask, tile_mode, tokens_bound, ad, eff_fm, eff_sm, fp8_unpack_mode
+        )
         if gmask != 0:
             self._gin_used = True
         fused_large = self.fused_bf16_large if fused is None else bool(fused)
-        use_fused = gmask == 0 and tid not in (5, 8, 9, 10) and (tid != 0 or fused_large)
+        use_fused = (
+            gmask == 0 and tid not in (5, 8, 9, 10) and (tid != 0 or fused_large)
+        )
         if not use_fused:
             self.ext.stage_bf16(
                 self.handle,
@@ -1600,13 +1898,17 @@ class UnifiedFusedEpLayer:
             float(self.routed_scale if routed_scale is None else routed_scale),
             1 if record_ts else 0,
             0 if use_fused else 1,
-            self._resolve_comm_per_gin(gmask, tokens_bound, comm_per_gin, eff_sm, tid, ad),
+            self._resolve_comm_per_gin(
+                gmask, tokens_bound, comm_per_gin, eff_sm, tid, ad
+            ),
             int(self.comm_per_lsa if comm_per_lsa is None else comm_per_lsa),
             int(tid),
             int(n_comm_lsa),
             int(pf0_bytes),
             1 if use_fused else 0,
-            self._resolve_zero_barrier(gmask, tokens_bound, ad, eff_sm, zero_barrier, tid),
+            self._resolve_zero_barrier(
+                gmask, tokens_bound, ad, eff_sm, zero_barrier, tid
+            ),
             expert_remap,
             int(eff_pg),
             int(eff_codec),
@@ -1615,7 +1917,6 @@ class UnifiedFusedEpLayer:
             int(fp8_unpack_mode),
         )
         return out
-
 
     def stage_bf16(
         self,
@@ -1667,7 +1968,11 @@ class UnifiedFusedEpLayer:
             )
         )
         ad = _parse_act_dtype(act_dtype)
-        eff_allow_lossy = self.default_allow_lossy_return if allow_lossy_return is None else bool(allow_lossy_return)
+        eff_allow_lossy = (
+            self.default_allow_lossy_return
+            if allow_lossy_return is None
+            else bool(allow_lossy_return)
+        )
         eff_codec = parse_return_codec(
             self.default_return_codec if return_codec is None else return_codec,
             allow_lossy_return=eff_allow_lossy,
@@ -1763,7 +2068,9 @@ class UnifiedFusedEpLayer:
         gin = 1 if self._gin_used else 0
         ep_mismatch = 0
         if dist.is_initialized() and self.world > 1:
-            t = torch.tensor([fault, gin, ep, -ep], dtype=torch.int64, device=self.device)
+            t = torch.tensor(
+                [fault, gin, ep, -ep], dtype=torch.int64, device=self.device
+            )
             dist.all_reduce(t, op=dist.ReduceOp.MAX, group=self.group)
             fault, gin = int(t[0].item()), int(t[1].item())
             max_ep, min_ep = int(t[2].item()), -int(t[3].item())
