@@ -257,6 +257,53 @@ struct LamportBufferLayout {
 
 namespace cg = cooperative_groups;
 
+// FLASHINFER_MNNVL_SPIN_TIMEOUT_NS > 0 bounds every wait on a peer (Lamport
+// payload polls and the CTA arrival counter): past the deadline the kernel
+// reports which wait was stuck and traps, turning a silent hang into a CUDA
+// error a serving stack can restart from. 0 (the default) compiles the guard
+// out and keeps the unbounded wait.
+#ifndef FLASHINFER_MNNVL_SPIN_TIMEOUT_NS
+#define FLASHINFER_MNNVL_SPIN_TIMEOUT_NS 0ULL
+#endif
+
+#if FLASHINFER_MNNVL_SPIN_TIMEOUT_NS > 0
+static __device__ int lamportSpinTimeoutReported = 0;
+#endif
+
+struct LamportSpinGuard {
+#if FLASHINFER_MNNVL_SPIN_TIMEOUT_NS > 0
+  uint32_t mIters = 0;
+  unsigned long long mStart = 0;
+#endif
+  // Called once per failed poll. Reads the clock on the first failed poll (the
+  // deadline counts from there; globaltimer is never 0) and then every 4096
+  // polls, so a wrapping counter cannot restart the deadline. Time spent
+  // preempted by another CUDA context counts towards the deadline.
+  __device__ __forceinline__ void tick(const char* where) {
+#if FLASHINFER_MNNVL_SPIN_TIMEOUT_NS > 0
+    if (mStart == 0) {
+      asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(mStart));
+      return;
+    }
+    if ((++mIters & 0xFFFu) != 0) return;
+    unsigned long long now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    if (now - mStart > FLASHINFER_MNNVL_SPIN_TIMEOUT_NS) {
+      if (atomicExch(&lamportSpinTimeoutReported, 1) == 0) {
+        printf(
+            "flashinfer mnnvl: %s waited %llu ms for a peer (block (%d, %d) of grid (%d, %d), "
+            "thread %d); trapping\n",
+            where, (now - mStart) / 1000000ULL, blockIdx.x, blockIdx.y, gridDim.x, gridDim.y,
+            threadIdx.x);
+        __trap();
+      }
+    }
+#else
+    (void)where;
+#endif
+  }
+};
+
 // PackedType is the one used in kernel for Lamport buffer (LDG.128 or LDG.64)
 template <typename PackedType = float4, bool UseCGA = false>
 __device__ struct __attribute__((aligned(32))) LamportFlags {
@@ -339,7 +386,9 @@ __device__ struct __attribute__((aligned(32))) LamportFlags {
     }
     if (isLastCtaT0) {
       uint4* flagPtr = reinterpret_cast<uint4*>(mBufferFlagsPtr);
-      while (*reinterpret_cast<uint32_t volatile*>(mFlagAccessPtr) < targetCount) {
+      for (LamportSpinGuard spin;
+           *reinterpret_cast<uint32_t volatile*>(mFlagAccessPtr) < targetCount;
+           spin.tick("CTA arrival counter")) {
       }
       // 'Current' becomes 'Dirty'
       flagPtr[0] = {(mCurrentIndex + 1) % 3,          // Current index
@@ -540,7 +589,7 @@ inline __device__ void waitOneshotRemoteRanks(PackedVec<PackedType, T>* remoteVa
                                               T* stagePtrLocal, int token, int tokenDim,
                                               int packedIdx) {
   static_assert(LocalRank < WorldSize);
-  while (1) {
+  for (LamportSpinGuard spin;; spin.tick("one-shot payload poll")) {
     bool const valid =
         pollOneshotRemoteRanks<WorldSize, LocalRank, T, PackedType, kELTS_PER_THREAD>(
             remoteValues, stagePtrLocal, token, tokenDim, packedIdx,
@@ -589,7 +638,7 @@ inline __device__ PackedVec<PackedType, T> reduceLamportRanksChunked(T* buffer, 
 #pragma unroll 1
   for (int rankBase = 0; rankBase < WorldSize; rankBase += kRankChunk) {
     float chunkAccum[kELTS_PER_THREAD];
-    while (1) {
+    for (LamportSpinGuard spin;; spin.tick("payload reduction poll")) {
       bool valid = true;
 #pragma unroll
       for (int i = 0; i < kELTS_PER_THREAD; i++) {
@@ -1549,7 +1598,8 @@ __global__ __launch_bounds__(128) void twoshotAllreduceKernel(AllReduceKernelPar
 
     if (inBounds) {
       auto loaded = loadPackedVolatile<PackedType>(&broadcastBufR[threadOffset]);
-      while (isLamportDirty(loaded)) {
+      for (utils::LamportSpinGuard spin; isLamportDirty(loaded);
+           spin.tick("two-shot broadcast poll")) {
         loaded = loadPackedVolatile<PackedType>(&broadcastBufR[threadOffset]);
       }
       reinterpret_cast<PackedType*>(&params.outputPtr[threadOffset])[0] = loaded.packed;
@@ -1629,7 +1679,8 @@ __global__ __launch_bounds__(1024) void rmsNormLamport(AllReduceKernelParams<T> 
     uint32_t const tokenOffset = baseTokenOffset + chunkOffset;
     if (tokenOffset < params.tokenDim) {
       auto loaded = loadPackedVolatile<PackedType>(&input[token * params.tokenDim + tokenOffset]);
-      while (isLamportDirty(loaded)) {
+      for (utils::LamportSpinGuard spin; isLamportDirty(loaded);
+           spin.tick("RMSNorm broadcast poll")) {
         loaded = loadPackedVolatile<PackedType>(&input[token * params.tokenDim + tokenOffset]);
       }
       reinterpret_cast<PackedType*>(&smemInput[chunkOffset])[0] = loaded.packed;
