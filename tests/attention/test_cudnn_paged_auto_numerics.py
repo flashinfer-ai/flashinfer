@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
-"""Numerical qualification of the paged-auto cuDNN routes: run() output and base-2 LSE against an FP64 oracle."""
+"""Numerical qualification of the paged-auto routes: run() output and base-2 LSE against an FP64 oracle."""
 
 import math
 
@@ -22,6 +22,9 @@ _BLACKWELL = [
     ("d256_long", 256, [512], [8704], 16, 8, "HND", 64),
     ("d128_mixed", 128, [16, 700, 48], [9016, 30700, 2048], 32, 8, "HND", 16),
 ]
+
+# B200 and B300 select TRT-LLM Gen for these HND cases ahead of cuDNN.
+_SM10X_TRTLLM_GEN_CASES = {"d128_short_g8", "d128_short_q17", "d256_long", "d128_mixed"}
 
 # name, Q lengths, KV lengths, Hq/Hkv, layout, page, causal (D256 only).
 _HOPPER = [
@@ -97,10 +100,15 @@ def test_blackwell_paged_auto_numerics(case, dtype):
         (10, 0),
         (10, 3),
         (10, 7),
-    ) or not fp._cudnn_supports_paged_auto_head_dim(dim):
-        pytest.skip("requires B200 / B300 / Rubin and the cuDNN paged-auto runtime")
-    # Rubin keeps short-query batches on FA2.
-    expected = "fa2" if cc == (10, 7) and max(qs) <= 128 else "cudnn"
+    ):
+        pytest.skip("requires B200 / B300 / Rubin")
+    expected = "cudnn"
+    if cc == (10, 7) and max(qs) <= 128:
+        expected = "fa2"
+    elif cc in ((10, 0), (10, 3)) and name in _SM10X_TRTLLM_GEN_CASES:
+        expected = "trtllm-gen"
+    if expected == "cudnn" and not fp._cudnn_supports_paged_auto_head_dim(dim):
+        pytest.skip("requires the cuDNN paged-auto runtime")
     _run_and_check(dim, qs, ks, hq, hk, layout, page, True, dtype, expected)
 
 
