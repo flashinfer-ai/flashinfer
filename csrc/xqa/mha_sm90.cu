@@ -32,6 +32,9 @@
 
 #include "hostUtils.h"
 #include "tensorMap.h"
+#ifndef NDEBUG
+#include <cstdio>
+#endif
 #endif
 #include "gmma.cuh"
 #include "mha.h"
@@ -3054,22 +3057,70 @@ void launchHopperF8MHAFlashInfer(
 #if SPEC_DEC
     uint32_t qSeqLen, uint32_t const* qCuSeqLens, MaskType const* mask,
 #endif
-    uint32_t* semaphores, void* scratch, bool enable_pdl, uint64_t kv_stride_page,
-    uint64_t kv_stride_token, uint64_t kv_stride_head, cudaStream_t stream) {
-  uint32_t const nbSubSeqPerSeq = [&]() -> uint32_t {
-    float const factor = 0.25f;
-    return mha::min<uint32_t>(
-        mha::max<uint32_t>(
-            1U, (uint32_t)round(multiProcessorCount * 3 / (batchSize * nbKHeads) * factor)),
-        divUp(maxSeqLen, gemm0CtaTileNbTokens));
-  }();
+    uint32_t* semaphores, size_t semaphores_u32_count, void* scratch, size_t scratch_bytes,
+    bool enable_pdl, uint64_t kv_stride_page, uint64_t kv_stride_token, uint64_t kv_stride_head,
+    cudaStream_t stream) {
 #if SPEC_DEC
   auto specDecParams = SpecDecParams{qSeqLen, qCuSeqLens, mask};
   uint32_t const qLen = qSeqLen;
 #else
   uint32_t const qLen = 1;
 #endif
-  dim3 const dimGrid{divUp(qLen, inputTokensPerCta), nbSubSeqPerSeq, nbKHeads * batchSize};
+  uint32_t const nbInputSeqSplit = divUp(qLen, inputTokensPerCta);
+  uint64_t const nbSemaphores =
+      uint64_t(nbKHeads) * uint64_t(batchSize) * uint64_t(nbInputSeqSplit);
+  uint32_t nbSubSeqPerSeq = [&]() -> uint32_t {
+    float const factor = 0.25f;
+    return mha::min<uint32_t>(
+        mha::max<uint32_t>(
+            1U, (uint32_t)round(multiProcessorCount * 3 / (batchSize * nbKHeads) * factor)),
+        divUp(maxSeqLen, gemm0CtaTileNbTokens));
+  }();
+  if (nbSubSeqPerSeq > 1) {
+    uint32_t const origNbSubSeqPerSeq = nbSubSeqPerSeq;
+    using TokenVec = Vec<IOHead, ctaNbValidQHeads>;
+    constexpr uintptr_t kMinScratchAlign = std::max<uintptr_t>(
+        std::max<uintptr_t>(alignof(ScratchMem::ColWiseVec), alignof(TokenVec)), 128);
+    if (semaphores == nullptr || scratch == nullptr ||
+        (reinterpret_cast<uintptr_t>(semaphores) % alignof(uint32_t) != 0) ||
+        (reinterpret_cast<uintptr_t>(scratch) % kMinScratchAlign != 0) ||
+        static_cast<uint64_t>(semaphores_u32_count) < nbSemaphores) {
+      nbSubSeqPerSeq = 1;
+    } else {
+      constexpr uint32_t segAlignment = sizeof(TokenVec);
+      auto const requiredScratchBytes = [](uint32_t nbChunks) -> uint64_t {
+        Segmenter<uint64_t> seg{0};
+        seg.newSeg<ScratchMem::ColWiseVec>(nbChunks, segAlignment);
+        seg.newSeg<TokenVec>(nbChunks, segAlignment);
+        return seg.getEndOffset();
+      };
+      // ScratchMem uses 32-bit offsets inside the kernel.
+      uint64_t const maxScratchBytes = std::min<uint64_t>(
+          static_cast<uint64_t>(scratch_bytes), uint64_t(std::numeric_limits<uint32_t>::max()));
+      constexpr uint64_t bytesPerChunk = sizeof(ScratchMem::ColWiseVec) + sizeof(TokenVec);
+      while (nbSubSeqPerSeq > 1) {
+        uint64_t const nbChunks = uint64_t(nbSubSeqPerSeq) * nbSemaphores;
+        if (nbChunks <= uint64_t(std::numeric_limits<uint32_t>::max()) &&
+            requiredScratchBytes(static_cast<uint32_t>(nbChunks)) <= maxScratchBytes) {
+          break;
+        }
+        uint64_t const maxFitChunks = maxScratchBytes / bytesPerChunk;
+        uint64_t const maxFitPerSeq = nbSemaphores > 0 ? (maxFitChunks / nbSemaphores) : 1ULL;
+        uint32_t const nextCandidate =
+            static_cast<uint32_t>(std::min<uint64_t>(uint64_t(nbSubSeqPerSeq - 1), maxFitPerSeq));
+        nbSubSeqPerSeq = nextCandidate < 2 ? 1 : nextCandidate;
+      }
+    }
+#ifndef NDEBUG
+    if (nbSubSeqPerSeq < origNbSubSeqPerSeq) {
+      fprintf(stderr,
+              "[flashinfer xqa] clamping split-KV nbSubSeqPerSeq (%u -> %u) to fit provided "
+              "semaphores/scratch buffers\n",
+              origNbSubSeqPerSeq, nbSubSeqPerSeq);
+    }
+#endif
+  }
+  dim3 const dimGrid{nbInputSeqSplit, nbSubSeqPerSeq, nbKHeads * batchSize};
   dim3 const dimCta{warp_size * gmmaWarpsPerGrp, 1, 3};
   auto const launchCfg = makeLaunchConfig(dimGrid, dimCta, hostSmemSize, stream, enable_pdl);
   uint32_t const maxNbPagesPerSeq = exactDiv(maxSeqLen, tokensPerPage);

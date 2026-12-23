@@ -366,6 +366,13 @@ def xqa(
     use_sliding_window = sliding_win_size > 0
 
     assert k_cache.dtype == v_cache.dtype, "K and V cache must have the same dtype"
+    if (
+        k_cache.dtype not in (torch.float8_e4m3fn, torch.int8, torch.uint8)
+        and k_cache.dtype != q.dtype
+    ):
+        raise ValueError(
+            f"16-bit KV cache dtype ({k_cache.dtype}) must match query dtype ({q.dtype})"
+        )
 
     if output.dtype == torch.float8_e4m3fn:
         assert k_cache.dtype == torch.float8_e4m3fn, (
