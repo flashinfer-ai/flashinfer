@@ -45,7 +45,8 @@ MODE_DIRS: Tuple[Path, ...] = (
 #: Root files of every cache module, relative to the flashinfer package; the module's closure is the transitive
 #: relative-import closure of these files within the mode's directories.
 MODULE_ROOTS: Dict[str, Tuple[str, ...]] = {
-    # the block-scale fp8 GEMM kernels (the DeepSeek-style class behind gemm_fp8_nt_groupwise): their own module
+    # FlashInfer's dense block-scale fp8 GEMM kernel (the DeepSeek-style class; gemm_fp8_nt_groupwise runs cuDNN's plan of
+    # it): its own module
     "batch_invariant_gemm_fp8_blockscale": (
         "gemm/batch_invariant/blocks/compile_fp8bs.py",
     ),

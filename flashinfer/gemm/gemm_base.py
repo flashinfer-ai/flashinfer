@@ -1531,6 +1531,7 @@ def _cute_dsl_mm_tf32_requirement(
     out: Optional[torch.Tensor] = None,
     backend: Literal["cute-dsl", "cublas", "auto"] = "auto",
     tactic: Optional[Tuple[int, int, int, int, int]] = None,
+    batch_invariant: bool = False,
 ):
     if not is_sm100a_supported(a.device):
         raise ValueError("The CuTeDSL TF32 backend requires SM10x with CUDA 12.8+.")
@@ -1557,6 +1558,7 @@ def _cublas_mm_tf32_requirement(
     out: Optional[torch.Tensor] = None,
     backend: Literal["cute-dsl", "cublas", "auto"] = "auto",
     tactic: Optional[Tuple[int, int, int, int, int]] = None,
+    batch_invariant: bool = False,
 ):
     if pdl and backend == "cublas":
         raise ValueError("The cuBLAS TF32 backend has no PDL launch; pass pdl=False.")
@@ -1577,6 +1579,7 @@ def _check_mm_tf32_problem_size(
     out: Optional[torch.Tensor] = None,
     backend: Literal["cute-dsl", "cublas", "auto"] = "auto",
     tactic: Optional[Tuple[int, int, int, int, int]] = None,
+    batch_invariant: bool = False,
 ):
     from .kernels.utils import validate_tf32_gemm_inputs
 
@@ -1607,6 +1610,7 @@ def _heuristic_func_mm_tf32(
     out: Optional[torch.Tensor] = None,
     backend: Literal["cute-dsl", "cublas", "auto"] = "auto",
     tactic: Optional[Tuple[int, int, int, int, int]] = None,
+    batch_invariant: bool = False,
 ):
     # The cluster split-K kernel wins while its 64 x 64 output tiles fit in half
     # the SMs (its splits fill the rest); beyond that cuBLAS's large tiles win.
@@ -1724,6 +1728,7 @@ def _cublas_tf32_gemm_runner():
     },
     common_check=_check_mm_tf32_problem_size,
     heuristic_func=_heuristic_func_mm_tf32,
+    bypass=_batch_invariant_requested,
 )
 @flashinfer_api(trace=mm_tf32_trace)
 def mm_tf32(
@@ -1734,6 +1739,7 @@ def mm_tf32(
     backend: Literal["cute-dsl", "cublas", "auto"] = "auto",
     *,
     tactic: Optional[Tuple[int, int, int, int, int]] = None,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     r"""MM TF32: ``out = a @ b`` with FP32 inputs, TF32 MMAs and FP32 output.
 
@@ -1780,10 +1786,29 @@ def mm_tf32(
         beside a concurrent kernel on another stream, where a smaller grid
         that co-resides with it can finish first. Defaults to ``None``.
 
+    batch_invariant: bool
+        ``True`` runs cuDNN's batch-invariant fp32-weight GEMM class
+        (``gemm.tf32``, an lm_head or router weight) in place of the backends
+        (requires ``backend="auto"``; SM100 / SM103 / SM107; requires
+        ``nvidia-cudnn-frontend >= 1.36``): a row of the output is
+        bit-identical whatever the number of rows, the row's position in the
+        batch or the plan cuDNN chooses, and the result is deterministic. Both
+        operands are read as TF32 (each fp32 value rounded to nearest even) and
+        accumulated in fp32 in an order fixed by the weight shape. ``a`` may
+        also be bf16 (it gives the bits of its fp32 copy); ``b`` must be the
+        transpose of a contiguous row-major ``(n, k)`` weight; ``k`` and ``n``
+        must be multiples of 8. ``out`` may be fp32 or bf16 (the fp32 result
+        rounded to nearest even); fp32 when absent. ``pdl`` is ignored and
+        ``tactic`` must be ``None``. Unsupported inputs raise
+        :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
+        instead of falling back. See ``flashinfer/batch_invariant/README.md``.
+        Defaults to ``False``.
+
     Returns
     -------
     torch.Tensor
-        Out tensor, shape (m, n), fp32 in row-major layout.
+        Out tensor, shape (m, n), fp32 in row-major layout (bf16 when a bf16
+        ``out`` is given with ``batch_invariant=True``).
 
     Examples
     --------
@@ -1797,6 +1822,12 @@ def mm_tf32(
     >>> out.dtype
     torch.float32
     """
+    if batch_invariant:
+        if tactic is not None:
+            raise ValueError("tactic does not apply to batch_invariant=True.")
+        from .batch_invariant.tuning import mm_tf32_batch_invariant_auto
+
+        return mm_tf32_batch_invariant_auto(a, b, pdl, out, backend)
     pdl = bool(pdl)
     if out is None:
         out = torch.empty(
@@ -6037,6 +6068,8 @@ def clear_cudnn_graph_cache() -> None:
         build_cudnn_gemm_fp8_graph_override_shape,
         build_cudnn_gemm_bf16_graph,
         build_cudnn_gemm_bf16_graph_override_shape,
+        build_cudnn_gemm_fp8_groupwise_graph,
+        build_cudnn_gemm_tf32_graph,
     )
     for fn in cached_builders:
         if hasattr(fn, "cache_clear"):
@@ -7432,12 +7465,26 @@ def _batch_invariant_plan_error(cls, reason):
 
 
 def _require_cudnn_batch_invariant(cls):
+    """The gate of a batch-invariant call into cuDNN Frontend: the BATCH_INVARIANT numerical note and, for a class of
+    :data:`~flashinfer.batch_invariant.support.CUDNN_FRONTEND_MIN_VERSION_CLASSES` (``mm_tf32``, ``bmm_fp8``,
+    ``gemm_fp8_nt_groupwise``), ``nvidia-cudnn-frontend >= 1.36``. Raises :class:`BatchInvariantUnsupportedError`."""
+    from ..batch_invariant.support import (
+        CUDNN_FRONTEND_MIN_VERSION_CLASSES,
+        CUDNN_FRONTEND_REQUIREMENT,
+        require_cudnn_frontend,
+    )
+
+    versioned = cls in CUDNN_FRONTEND_MIN_VERSION_CLASSES
     if not CUDNN_AVAILABLE or not hasattr(
         getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT"
     ):
         raise _batch_invariant_plan_error(
-            cls, "the installed cuDNN Frontend lacks the BATCH_INVARIANT numerical note"
+            cls,
+            "the installed cuDNN Frontend lacks the BATCH_INVARIANT numerical note"
+            + (f" ({CUDNN_FRONTEND_REQUIREMENT} is required)" if versioned else ""),
         )
+    if versioned:
+        require_cudnn_frontend(cls, cudnn)
 
 
 def _batch_invariant_device(device):
@@ -7454,9 +7501,36 @@ def _used_workspace(workspace, graph):
     return workspace.reshape(-1)[:n]
 
 
+def _refuse_negative_views(cls, buffers, uids):
+    """Raise for a bound tensor with the negative bit set. Its layout and its storage are those of the tensor it negates,
+    and the plan reads the storage, so the call would compute with the wrong sign."""
+    from ..batch_invariant.support import unsupported
+
+    names = {
+        UIDs.A_UID.value: "A",
+        UIDs.B_UID.value: "B",
+        UIDs.A_SCALE_UID.value: "A's scale",
+        UIDs.B_SCALE_UID.value: "B's scale",
+        UIDs.BLOCK_DESCALE_A_UID.value: "A's scales",
+        UIDs.BLOCK_DESCALE_B_UID.value: "B's scales",
+        UIDs.ALPHA_UID.value: "alpha",
+        UIDs.BIAS_UID.value: "bias",
+        UIDs.O_UID.value: "the output",
+    }
+    negated = [names[uid] for uid, t in zip(uids, buffers, strict=True) if t.is_neg()]
+    raise unsupported(
+        cls,
+        f"{' and '.join(negated)} with the negative bit set (a lazy negative view)",
+        "tensors without the negative bit: call .resolve_neg() first",
+    )
+
+
 def _execute_cudnn_batch_invariant(
     graph, buffers, uids, out, workspace, cls, original_a=None, *, extra_reads=()
 ):
+    # On every call: the negative bit is not part of the layout a cached graph covers.
+    if any(t.is_neg() for t in buffers):
+        _refuse_negative_views(cls, buffers, uids)
     # Each capture owns its scratch, including when two captures later
     # replay concurrently. Ordinary allocations use the current stream.
     size = graph._fi_bi_workspace_size
@@ -7494,6 +7568,122 @@ def _execute_cudnn_batch_invariant(
     _retain_cudnn_graph_if_capturing(graph)
     graph.execute(buffers, workspace, tensor_uids=uids)
     return out
+
+
+@functools.lru_cache(maxsize=2048)
+def build_cudnn_gemm_fp8_groupwise_graph(
+    a_shape,
+    a_stride,
+    b_shape,
+    b_stride,
+    a_descale_shape,
+    a_descale_stride,
+    b_descale_shape,
+    b_descale_stride,
+    o_type,
+    device,
+):
+    """The batch-invariant e4m3 GEMM with FP32 block scales of 1 x 128 on A and 128 x 128 on B (the class of
+    ``gemm_fp8_nt_groupwise(..., batch_invariant=True)``): A (1, M, K) row-major, B (1, K, N) K-contiguous,
+    A's scales (1, M, K / 128) and B's scales (1, K / 128, ceil(N / 128)) with any nonnegative strides, a BF16 or
+    FP16 output (1, M, N). The plan scales each 128-element K block's product before adding it to the FP32 sum."""
+    _check_cudnn_availability()
+    with cudnn.graph(_cudnn_graph_handle(device, True)) as (graph, _):
+        a_cudnn_tensor = graph.tensor(
+            name="a",
+            dim=a_shape,
+            stride=a_stride,
+            data_type=cudnn.data_type.FP8_E4M3,
+        )
+        b_cudnn_tensor = graph.tensor(
+            name="b",
+            dim=b_shape,
+            stride=b_stride,
+            data_type=cudnn.data_type.FP8_E4M3,
+        )
+        block_descale_a_cudnn_tensor = graph.tensor(
+            name="block_descale_a",
+            dim=a_descale_shape,
+            stride=a_descale_stride,
+            data_type=cudnn.data_type.FLOAT,
+        )
+        block_descale_b_cudnn_tensor = graph.tensor(
+            name="block_descale_b",
+            dim=b_descale_shape,
+            stride=b_descale_stride,
+            data_type=cudnn.data_type.FLOAT,
+        )
+        dequant_a_tensor = graph.block_scale_dequantize(
+            a_cudnn_tensor,
+            block_descale_a_cudnn_tensor,
+            block_size=[1, 128],
+            name="dequant_a",
+        )
+        dequant_a_tensor.set_data_type(cudnn.data_type.FLOAT)
+        dequant_b_tensor = graph.block_scale_dequantize(
+            b_cudnn_tensor,
+            block_descale_b_cudnn_tensor,
+            block_size=[128, 128],
+            name="dequant_b",
+        )
+        dequant_b_tensor.set_data_type(cudnn.data_type.FLOAT)
+        c_cudnn_tensor = graph.matmul(
+            dequant_a_tensor,
+            dequant_b_tensor,
+            compute_data_type=cudnn.data_type.FLOAT,
+            name="gemm",
+        )
+        c_cudnn_tensor.set_output(True).set_data_type(o_type)
+
+        a_cudnn_tensor.set_uid(UIDs.A_UID.value)
+        b_cudnn_tensor.set_uid(UIDs.B_UID.value)
+        block_descale_a_cudnn_tensor.set_uid(UIDs.BLOCK_DESCALE_A_UID.value)
+        block_descale_b_cudnn_tensor.set_uid(UIDs.BLOCK_DESCALE_B_UID.value)
+        c_cudnn_tensor.set_uid(UIDs.O_UID.value)
+
+        _finalize_batch_invariant_graph(graph)
+        return graph
+
+
+@functools.lru_cache(maxsize=2048)
+def build_cudnn_gemm_tf32_graph(
+    a_shape,
+    a_stride,
+    a_type,
+    b_shape,
+    b_stride,
+    o_type,
+    device,
+):
+    """The batch-invariant GEMM of an FP32 weight (the class of ``mm_tf32(..., batch_invariant=True)``): A (1, M, K)
+    BF16 or FP32 row-major, B (1, K, N) FP32 as the transpose of a compact row-major (N, K) weight, FP32 compute, an
+    FP32 or BF16 output (1, M, N). The tensor cores read both operands as TF32 (each FP32 value rounded to nearest even);
+    a BF16 activation gives the bits of its FP32 copy."""
+    _check_cudnn_availability()
+    with cudnn.graph(_cudnn_graph_handle(device, True)) as (graph, _):
+        a_cudnn_tensor = graph.tensor(
+            name="a", dim=a_shape, stride=a_stride, data_type=a_type
+        )
+        b_cudnn_tensor = graph.tensor(
+            name="b",
+            dim=b_shape,
+            stride=b_stride,
+            data_type=cudnn.data_type.FLOAT,
+        )
+        c_cudnn_tensor = graph.matmul(
+            name="matmul",
+            A=a_cudnn_tensor,
+            B=b_cudnn_tensor,
+            compute_data_type=cudnn.data_type.FLOAT,
+        )
+        c_cudnn_tensor.set_name("c_final").set_output(True).set_data_type(o_type)
+
+        a_cudnn_tensor.set_uid(UIDs.A_UID.value)
+        b_cudnn_tensor.set_uid(UIDs.B_UID.value)
+        c_cudnn_tensor.set_uid(UIDs.O_UID.value)
+
+        _finalize_batch_invariant_graph(graph)
+        return graph
 
 
 def execute_cudnn_gemm_bf16_graph(graph, a, b, bias, c_final, workspace, tactic=-1):
@@ -13897,13 +14087,18 @@ def bmm_fp8(
         ``"cute-dsl"`` uses CuTe-DSL kernels optimized for SM100+ (Blackwell/Rubin) architectures.
 
     batch_invariant: bool
-        ``True`` runs the batch-invariant fp8 GEMM class in place of the
+        ``True`` runs cuDNN's batch-invariant fp8 GEMM class in place of the
         backends (requires ``backend="auto"``, A and B of one fp8 dtype, bf16
-        or fp16 output): a row's bits are identical whatever the number of
-        rows, the row's position, the batch size, the element's position in
-        the batch or the configuration chosen, and the result is deterministic.
-        ``A_scale * B_scale`` is formed once on the device and applied after
-        the fold. cuDNN selects the batch-invariant plan directly. Unsupported inputs raise
+        or fp16 output; SM90 / SM100 / SM103 / SM107; requires
+        ``nvidia-cudnn-frontend >= 1.36``): a row's bits are identical whatever
+        the number of rows, the row's position, the batch size, the element's
+        position in the batch or the plan chosen, and the result is
+        deterministic. ``A_scale * B_scale`` is formed once on the device and
+        applied after the fold. cuDNN selects the batch-invariant plan
+        directly. On SM90 ``B`` must be column-major (the transpose of a
+        row-major ``(b, n, k)`` weight: wgmma reads 8-bit operands K-major),
+        and the SM90 bits are not specified to equal those of SM100 / SM103 /
+        SM107. Unsupported inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back. See ``flashinfer/batch_invariant/README.md``.
         Defaults to ``False``.
@@ -14396,16 +14591,20 @@ def gemm_fp8_nt_groupwise(
         all FP8 backends).
 
     batch_invariant: bool
-        ``True`` runs the batch-invariant block-scale fp8 GEMM class in place of
-        the backends (requires ``backend="auto"``, ``scale_granularity_mnk =
-        (1, 128, 128)``, e4m3 operands, ``k`` a multiple of 128 and bf16 / fp16
-        output; both scale layouts are accepted): a row of the output is
-        bit-identical whatever the number of rows, the row's position in the
-        batch or the configuration chosen, and the result is deterministic.
-        Under autotuning the class's top configurations for the shape are
-        profiled; all of them compute the same bits. The specification is
+        ``True`` runs cuDNN's batch-invariant block-scale fp8 GEMM class
+        (``gemm.e4m3.kblock128``) in place of the backends (requires
+        ``backend="auto"``, ``scale_granularity_mnk = (1, 128, 128)``, e4m3
+        operands, ``k`` a multiple of 128, ``n`` a multiple of 8 and bf16 /
+        fp16 output; SM100 / SM103 / SM107; requires
+        ``nvidia-cudnn-frontend >= 1.36``; both scale layouts are accepted and
+        give the same bits): a row of the output is bit-identical whatever the
+        number of rows, the row's position in the batch or the plan chosen,
+        and the result is deterministic. The fp32 product of each 128-element
+        K block is multiplied by its ``a_scale * b_scale`` before it is added
+        to the fp32 sum, in block order. cuDNN selects the plan, also inside
+        ``flashinfer.autotune()``. The plan's receipt is
         ``flashinfer.batch_invariant.fingerprint("gemm_fp8_nt_groupwise", K=,
-        out_dtype=)``. Unsupported inputs raise
+        out_dtype=, arch=)``. Unsupported inputs raise
         :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
         instead of falling back; the operator's own problem-size check runs
         first on this path, as for every backend, and raises ``ValueError``

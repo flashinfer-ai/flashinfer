@@ -1,39 +1,30 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 """The batch-invariant block-scale fp8 GEMM: ``flashinfer.gemm_fp8_nt_groupwise(a, b, a_scale, b_scale, scale_major_mode,
-backend="auto", batch_invariant=True)``, the class ``gemm.e4m3.kblock128``.
+backend="auto", batch_invariant=True)``, the class ``gemm.e4m3.kblock128`` on cuDNN's batch-invariant plan.
 
-Per output element the class folds every 128-element K block with the 32-wide ``kind::f8f6f4`` step from +0 (the block
-partial ``P_kb``) and the block partials in block order from +0 with ``fma.rn(mul.rn(a_scale[m, kb], b_scale[n // 128, kb]),
-P_kb, acc)``, then converts once. The opaque part of the class is the block partial, which IS the class itself at
-K = 128 with unit scales and an fp32 output (``fma(1, P, +0) = P`` up to the sign of an exact zero, which no later fma
-can observe from a +0 start): ``block_partials`` computes it block by block on the device. Everything after it is correctly rounded fp32 arithmetic the CPU
-reproduces bit for bit (``exact_promotion``), so GPU == exact model is a bitwise assertion here; then the launch-model
-properties R1 / R2 (the scales travelling with their rows), bit agreement across the enumerated configuration space (the
-hardware hypothesis for the fp8 instruction variants and the promotion's independence of the tile), both scale layouts,
-dispatcher membership, the persistent grid, the autotuner, Trace Apply, FlashInfer's own groupwise backends as a tolerance
-yardstick (their association is not the class's) and the error contract. Device-free tests cover the fingerprint, the
-space, the dispatcher and the tuner's tactic encoding; the GPU tests need SM100 / SM103 / SM107.
+Per output element the class folds every 128-element K block from +0 (the block partial ``P_kb``) and the block partials in
+block order from +0 with ``fma.rn(mul.rn(a_scale[m, kb], b_scale[n // 128, kb]), P_kb, acc)``, then converts once. On
+small-integer operands every block partial is an exact integer whatever the instruction's order, and everything after it is
+correctly rounded fp32 arithmetic the CPU reproduces bit for bit (``exact_promotion``), so GPU == exact model is a bitwise
+assertion there. On adversarial operands: determinism and CUDA-graph replay, R2 (the scales travelling with their rows),
+both scale layouts, the autotuner, Trace Apply, a binary64 reference with FlashInfer's own groupwise backends as the
+tolerance yardstick (their association is not the class's), and the caller-buffer and error contracts. Device-free tests
+cover the specification's fold, the kernel space the MoE block-scale classes share, and the error before any kernel; the
+GPU tests need SM100 / SM103 / SM107 and ``nvidia-cudnn-frontend >= 1.36``.
 """
 
-import contextlib
-import dataclasses
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import flashinfer
 from flashinfer import batch_invariant as bi
-from flashinfer.autotuner import AutoTuner, autotune
+from flashinfer.autotuner import autotune
 from flashinfer.batch_invariant.fp_interface import exact
-from flashinfer.gemm.batch_invariant import api as bi_api
-from flashinfer.gemm.batch_invariant import tuning
-from flashinfer.gemm.batch_invariant.api import (
-    GEMM_FP8BS_ARCHS,
-    gemm_fp8_nt_groupwise_batch_invariant,
-    native_k_staging,
-)
-from flashinfer.gemm.batch_invariant.blocks.operands import can_implement
+from flashinfer.gemm import gemm_base
+from flashinfer.gemm.batch_invariant.api import gemm_fp8_nt_groupwise_batch_invariant
 from flashinfer.gemm.batch_invariant.generator import (
     Knobs,
     enumerate_space,
@@ -45,22 +36,11 @@ from flashinfer.gemm.batch_invariant.schedule import (
     default_config,
     rank_topk,
 )
-from flashinfer.gemm.batch_invariant.spec import (
-    BLOCK_K,
-    SCALE_BLOCK_N,
-    GemmSpec,
-    spec_fingerprint,
-)
+from flashinfer.gemm.batch_invariant.spec import BLOCK_K, SCALE_BLOCK_N
 
 E4, E5 = torch.float8_e4m3fn, torch.float8_e5m2
 FMT = "e4m3_bs"
-_supported = torch.cuda.is_available() and bi.is_supported_device(
-    torch.device("cuda"), GEMM_FP8BS_ARCHS
-)
-needs_device = pytest.mark.skipif(
-    not _supported,
-    reason="needs a CUDA device of SM100 / SM103 / SM107 with the CuTe DSL",
-)
+needs_device = pytest.mark.usefixtures("cudnn_batch_invariant_fe136_device")
 
 #: The DeepSeek-V3 dense weight shapes (N, K) and the row counts the dispatcher is checked at.
 DS_PAIRS = (
@@ -82,37 +62,6 @@ EXACT_SHAPES = [
     (16, 7168, 7168),
     (2049, 136, 256),
 ]
-#: K = 128: one block (the instruction variants and one promotion alone); then several blocks at odd shapes.
-FULL_SPACE_SHAPES = [
-    (64, 4096, 128),
-    (200, 8192, 256),
-    (37, 2048, 1024),
-    (16, 8192, 8192),
-]
-#: A few rows in the K layout (the K-native staging) with a short last ring stage: K of one, two and three blocks (the short
-#: stage alone; a stage holds four blocks) and of six and seven (a whole stage, then the short one); the exact-model shapes at
-#: these row counts are whole stages.
-NATIVE_TAIL_SHAPES = [
-    (64, 4096, 128),
-    (37, 2048, 256),
-    (16, 576, 384),
-    (16, 2048, 768),
-    (16, 576, 896),
-]
-#: Hand-picked records: every tile N, both CTA groups, clusters to 4, both rasters, swizzles to 8.
-RECORDS = [
-    Knobs((128, 16), (1, 1), False, True, "m", 1),
-    Knobs((128, 32), (1, 4), False, True, "m", 1),
-    Knobs((128, 64), (1, 2), False, True, "n", 2),
-    Knobs((128, 128), (4, 1), False, True, "m", 8),
-    Knobs((256, 32), (2, 2), True, True, "n", 4),
-    Knobs((256, 64), (2, 1), True, True, "m", 1),
-    Knobs((256, 128), (2, 1), True, True, "m", 1),
-    Knobs((256, 128), (4, 1), True, True, "n", 2),
-]
-#: The record the block partials run with (every record computes the same bits, R3), so the exact model does not depend on
-#: the dispatcher.
-PARTIAL_RECORD = Knobs((128, 64), (1, 1), False, True, "m", 1)
 
 
 def bits(t: torch.Tensor) -> torch.Tensor:
@@ -134,6 +83,13 @@ def adv_fp8(*shape, seed: int, cancel: bool = True) -> torch.Tensor:
     return x.to(E4).cuda()
 
 
+def int_fp8(*shape, seed: int) -> torch.Tensor:
+    """Small-integer e4m3 operand (-4 .. 4): a block's 128 products sum to an integer of magnitude at most 2^11, exact in
+    fp32 in any order."""
+    g = torch.Generator().manual_seed(seed)
+    return torch.randint(-4, 5, shape, generator=g).float().to(E4).cuda()
+
+
 def scales(rows: int, KB: int, seed: int, span: int = 6) -> torch.Tensor:
     """fp32 block scales: powers of two over 2^-span .. 2^span times a factor in [1, 1.4) (not powers of two: the fma's
     rounding is live)."""
@@ -144,16 +100,26 @@ def scales(rows: int, KB: int, seed: int, span: int = 6) -> torch.Tensor:
     return s.float().cuda()
 
 
-def operands(M: int, N: int, K: int, seed: int = 0):
-    """``a (M, K)``, the row-major weight ``w (N, K)``, ``sa (M, KB)`` and ``sb (ceil(N / 128), KB)`` in the K layout."""
-    a = adv_fp8(M, K, seed=seed + 1)
-    w = adv_fp8(N, K, seed=seed + 2, cancel=False)
+def operands(M: int, N: int, K: int, seed: int = 0, integer: bool = False):
+    """``a (M, K)``, the row-major weight ``w (N, K)``, ``sa (M, KB)`` and ``sb (ceil(N / 128), KB)`` in the K layout:
+    small-integer operands with ``integer``, adversarial ones otherwise."""
+    if integer:
+        a, w = int_fp8(M, K, seed=seed + 1), int_fp8(N, K, seed=seed + 2)
+    else:
+        a = adv_fp8(M, K, seed=seed + 1)
+        w = adv_fp8(N, K, seed=seed + 2, cancel=False)
     KB = K // BLOCK_K
     return a, w, scales(M, KB, seed + 3), scales(-(-N // SCALE_BLOCK_N), KB, seed + 4)
 
 
 def ours(a, w, sa, sb, **kw):
     return gemm_fp8_nt_groupwise_batch_invariant(a, w, sa, sb, "K", **kw)
+
+
+def ours_mn(a, w, sa, sb, **kw):
+    return gemm_fp8_nt_groupwise_batch_invariant(
+        a, w, sa.t().contiguous(), sb.t().contiguous(), "MN", **kw
+    )
 
 
 def api(a, w, sa, sb, mode: str = "K", **kw):
@@ -180,35 +146,29 @@ def api(a, w, sa, sb, mode: str = "K", **kw):
     )
 
 
-# ----------------------------------------------------------------------------------------------- the exact model
+# ----------------------------------------------------------------------------------------------- the references
 
 
 def block_partials(a: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    """``P[kb, m, n]`` (fp32, on the device): the fold of block ``kb`` from +0, through the class itself on the
-    (M, 128) x (N, 128) slices with unit scales and an fp32 output, at one pinned record."""
-    M, K = a.shape
-    N = w.shape[0]
-    one_a = torch.ones(M, 1, dtype=torch.float32, device=a.device)
-    one_b = torch.ones(-(-N // SCALE_BLOCK_N), 1, dtype=torch.float32, device=a.device)
-    P = torch.empty(K // BLOCK_K, M, N, dtype=torch.float32, device=a.device)
-    for kb in range(K // BLOCK_K):
-        gemm_fp8_nt_groupwise_batch_invariant(
-            a[:, kb * BLOCK_K : (kb + 1) * BLOCK_K].contiguous(),
-            w[:, kb * BLOCK_K : (kb + 1) * BLOCK_K].contiguous(),
-            one_a,
-            one_b,
-            "K",
-            P[kb],
-            out_dtype=torch.float32,
-            config=PARTIAL_RECORD,
+    """``P[kb, m, n]`` (fp32, on the CPU): block ``kb``'s dot products in binary64, exact for small-integer operands (an
+    integer of magnitude at most 2^11, which every fold order of the block reaches)."""
+    a64, w64 = a.float().double(), w.float().double()
+    KB = a.shape[1] // BLOCK_K
+    P = torch.empty(KB, a.shape[0], w.shape[0], dtype=torch.float32)
+    for kb in range(KB):
+        blk = slice(kb * BLOCK_K, (kb + 1) * BLOCK_K)
+        p = a64[:, blk] @ w64[:, blk].t()
+        assert torch.equal(p, p.round()) and p.abs().max() <= 2**11, (
+            "not an exact block"
         )
+        P[kb] = p.float().cpu()
     return P
 
 
 def exact_promotion(
     P: torch.Tensor, sa: torch.Tensor, sb: torch.Tensor
 ) -> torch.Tensor:
-    """The class's fp32 fold over the device block partials: ``acc_0 = +0``, ``acc_{kb+1} = fma.rn(mul.rn(sa[m, kb],
+    """The class's fp32 fold over the block partials: ``acc_0 = +0``, ``acc_{kb+1} = fma.rn(mul.rn(sa[m, kb],
     sb[n // 128, kb]), P_kb, acc_kb)``, every operation correctly rounded. The two fp32 factors of a product are exact in
     binary64, so ``mul.rn`` is one binary64 multiply followed by the cast; for the fma, ``round64(exact product + acc)``
     followed by the cast equals the single correctly rounded fp32 result whenever the binary64 sum is exact (TwoSum residue
@@ -241,37 +201,29 @@ def exact_promotion(
 
 def reference(a, w, sa, sb, out_dtype=torch.bfloat16, P=None):
     acc = exact_promotion(block_partials(a, w) if P is None else P, sa, sb)
-    return acc if out_dtype == torch.float32 else acc.to(out_dtype)
+    return acc.to(out_dtype)
+
+
+def ref64(a, w, sa, sb):
+    """The block-scaled product in binary64 (the e4m3 block products are exact there) and its magnitude, the sum of the
+    absolute terms, which scales a norm-relative error."""
+    a64, w64 = a.float().double(), w.float().double()
+    col = torch.arange(w.shape[0], device=a.device) // SCALE_BLOCK_N
+    ref = torch.zeros(a.shape[0], w.shape[0], dtype=torch.float64, device=a.device)
+    mag = torch.zeros_like(ref)
+    for kb in range(a.shape[1] // BLOCK_K):
+        blk = slice(kb * BLOCK_K, (kb + 1) * BLOCK_K)
+        s = sa[:, kb].double()[:, None] * sb[col, kb].double()[None, :]
+        ref += s * (a64[:, blk] @ w64[:, blk].t())
+        mag += s.abs() * (a64[:, blk].abs() @ w64[:, blk].abs().t())
+    return ref, mag
+
+
+def norm_rel_err(c, ref, mag) -> float:
+    return ((c.double() - ref).abs() / (mag + 1e-30)).max().item()
 
 
 # ----------------------------------------------------------------------------------------------- device-free
-
-
-def test_fingerprint_is_a_function_of_k_and_the_output_format():
-    f = bi.fingerprint("gemm_fp8_nt_groupwise", K=7168, out_dtype=torch.bfloat16)
-    assert f.startswith("gemm-e4m3-kblock128-") and f == bi.fingerprint(
-        "gemm_fp8_nt_groupwise", K=7168, out_dtype="bf16"
-    )
-    # K and the output dtype are dimensions of the specification; N, M, the scale layout and the scales are not
-    distinct = {
-        bi.fingerprint("gemm_fp8_nt_groupwise", K=K, out_dtype=od)
-        for K in (7168, 7168 + 128)
-        for od in (torch.bfloat16, torch.float16)
-    }
-    assert len(distinct) == 4
-    assert f != bi.fingerprint(
-        "bmm_fp8", N=7168, K=7168, dtype=E4, out_dtype=torch.bfloat16, arch="sm_100"
-    ), "the block fold is a different class from the per-tensor class"
-    assert spec_fingerprint(7168, "bf16", 1, FMT) == f
-    assert bi.class_name("gemm_fp8_nt_groupwise") == "gemm.e4m3.kblock128"
-    with pytest.raises(TypeError):
-        bi.fingerprint("gemm_fp8_nt_groupwise", K=7168)
-    with pytest.raises(TypeError):
-        bi.fingerprint("gemm_fp8_nt_groupwise", N=7168, K=7168, out_dtype="bf16")
-    with pytest.raises(ValueError):
-        bi.fingerprint("gemm_fp8_nt_groupwise", K=7168, out_dtype=torch.float32)
-    with pytest.raises(ValueError):
-        GemmSpec(256, "bf16", chunks=2, in_fmt=FMT)
 
 
 def test_space_is_the_block_scale_tiles_on_a_k_major_weight():
@@ -352,26 +304,6 @@ def test_dispatcher_picks_are_members_of_the_space(family, sm_count):
                 assert pick.tile_m in (128, 256) and pick.tile_n >= 128, where
 
 
-def test_tactic_encoding_round_trips():
-    for k in RECORDS:
-        assert tuning.knobs_from_tactic(tuning.knobs_to_tactic(k)) == k
-
-
-def test_saved_tactic_key_is_unchanged():
-    """A tactic saved before the other GEMM classes moved to cuDNN still matches: the runner's class name and extras."""
-    runner = tuning._runner(148, "sm100", "K")
-    assert type(runner).__name__ == "BatchInvariantGemmRunner"
-    assert runner.get_cache_key_extras([]) == (
-        "gemm_fp8_nt_groupwise",
-        "e4m3_bs",
-        "k",
-        1,
-        148,
-        "sm100",
-        "K",
-    )
-
-
 def test_flag_bypasses_the_operator_backend_selection():
     """Under ``batch_invariant=True`` the operator's auto-backend heuristic yields a non-empty list whatever the backends'
     availability: the flag path runs the class, so a missing backend never turns into a backend error."""
@@ -389,7 +321,7 @@ def test_unsupported_device_raises_before_any_kernel():
     a = torch.zeros(4, 256).to(E4)
     w = torch.zeros(128, 256).to(E4)
     sa, sb = torch.ones(4, 2), torch.ones(1, 2)
-    with pytest.raises(bi.BatchInvariantUnsupportedError):
+    with pytest.raises(bi.BatchInvariantUnsupportedError, match="gemm.e4m3.kblock128"):
         ours(a, w, sa, sb)
 
 
@@ -399,18 +331,38 @@ def test_unsupported_device_raises_before_any_kernel():
 @needs_device
 @pytest.mark.parametrize("M,N,K", EXACT_SHAPES)
 def test_gpu_equals_the_exact_model(M, N, K):
-    """The kernel's output is bit for bit the exact model's in every output format and both scale layouts (the dispatcher's
-    record for the shape)."""
-    a, w, sa, sb = operands(M, N, K, seed=11)
+    """The plan's output is bit for bit the exact model's in both output formats and both scale layouts."""
+    a, w, sa, sb = operands(M, N, K, seed=11, integer=True)
     P = block_partials(a, w)
-    for od in (torch.float32, torch.bfloat16, torch.float16):
+    for od in (torch.bfloat16, torch.float16):
         ref = bits(reference(a, w, sa, sb, od, P=P))
         got_k = ours(a, w, sa, sb, out_dtype=od)
-        got_mn = gemm_fp8_nt_groupwise_batch_invariant(
-            a, w, sa.t().contiguous(), sb.t().contiguous(), "MN", out_dtype=od
-        )
+        got_mn = ours_mn(a, w, sa, sb, out_dtype=od)
         assert torch.equal(bits(got_k).cpu(), ref), (M, N, K, od, "K layout")
         assert torch.equal(bits(got_mn).cpu(), ref), (M, N, K, od, "MN layout")
+
+
+@needs_device
+def test_exact_model_over_scale_corners():
+    """Scales of a wide exponent range, exact powers of two and ones, through the public API: bit for bit the exact model."""
+    M, N, K = 300, 576, 1024
+    a, w, _, _ = operands(M, N, K, seed=21, integer=True)
+    KB, NB = K // BLOCK_K, -(-N // SCALE_BLOCK_N)
+    P = block_partials(a, w)
+    g = torch.Generator().manual_seed(24)
+    corners = {
+        "wide": (scales(M, KB, 22, span=20), scales(NB, KB, 23, span=20)),
+        "pow2": (
+            torch.exp2(torch.randint(-30, 30, (M, KB), generator=g).float()).cuda(),
+            torch.exp2(torch.randint(-30, 30, (NB, KB), generator=g).float()).cuda(),
+        ),
+        "ones": (torch.ones(M, KB, device="cuda"), torch.ones(NB, KB, device="cuda")),
+    }
+    for name, (sa, sb) in corners.items():
+        ref = bits(reference(a, w, sa, sb, torch.bfloat16, P=P))
+        for mode in ("K", "MN"):
+            got = api(a, w, sa, sb, mode)
+            assert torch.equal(bits(got).cpu(), ref), (name, mode)
 
 
 @needs_device
@@ -430,29 +382,6 @@ def test_reciprocal_scales_do_not_overflow_before_the_block_product():
 
 
 @needs_device
-def test_exact_model_over_records_and_scale_corners():
-    """Hand-picked records of the space (every tile N, both CTA groups, clusters, rasters, swizzles) on scales of a wide
-    exponent range, exact powers of two and ones, bit for bit the exact model."""
-    M, N, K = 300, 576, 1024
-    a, w, _, _ = operands(M, N, K, seed=21)
-    KB, NB = K // BLOCK_K, -(-N // SCALE_BLOCK_N)
-    P = block_partials(a, w)
-    corners = {
-        "wide": (scales(M, KB, 22, span=20), scales(NB, KB, 23, span=20)),
-        "pow2": (
-            torch.exp2(torch.randint(-30, 30, (M, KB)).float()).cuda(),
-            torch.exp2(torch.randint(-30, 30, (NB, KB)).float()).cuda(),
-        ),
-        "ones": (torch.ones(M, KB, device="cuda"), torch.ones(NB, KB, device="cuda")),
-    }
-    for name, (sa, sb) in corners.items():
-        ref = bits(reference(a, w, sa, sb, torch.bfloat16, P=P))
-        for k in RECORDS:
-            got = ours(a, w, sa, sb, config=k)
-            assert torch.equal(bits(got).cpu(), ref), (name, k.describe())
-
-
-@needs_device
 def test_public_api_runs_the_class_and_both_layouts_agree():
     """``flashinfer.gemm_fp8_nt_groupwise(..., backend="auto", batch_invariant=True)`` is the class (the direct entry's bits),
     in the K and the MN scale layouts alike (R4), for both output dtypes."""
@@ -460,113 +389,26 @@ def test_public_api_runs_the_class_and_both_layouts_agree():
         a, w, sa, sb = operands(M, N, K, seed=31)
         for od in (torch.bfloat16, torch.float16):
             ref = bits(ours(a, w, sa, sb, out_dtype=od))
+            assert torch.equal(bits(ours_mn(a, w, sa, sb, out_dtype=od)), ref)
             assert torch.equal(bits(api(a, w, sa, sb, "K", out_dtype=od)), ref)
             assert torch.equal(bits(api(a, w, sa, sb, "MN", out_dtype=od)), ref)
             out = torch.empty(M, N, dtype=od, device="cuda")
-            assert api(a, w, sa, sb, "K", out=out) is out and torch.equal(
-                bits(out), ref
-            )
-
-
-@needs_device
-def test_k_native_scale_staging_is_a_placement():
-    """The ``K`` layout's two stagings -- the K-native ring (four blocks per stage, a row's four scales one 16-byte copy from
-    the caller's tensor) and the per-block ring over the MN-major copy -- and the ``MN`` layout compute the same bits at
-    every shape of the DeepSeek grid, forced either way; the API's own choice (``native_k_staging``: a few rows) and a
-    K-layout tensor whose base is not 16-byte aligned (handed over as its copy) likewise. The staging changes which bytes
-    a ring stage holds, never the fold."""
-    for N, K in DS_PAIRS:
-        for M in DS_MS:
-            a, w, sa, sb = operands(M, N, K, seed=81)
-            ref = bits(
-                gemm_fp8_nt_groupwise_batch_invariant(
-                    a, w, sa.t().contiguous(), sb.t().contiguous(), "MN"
-                )
-            )
-            assert torch.equal(bits(ours(a, w, sa, sb, native_k=True)), ref), (
-                "native",
-                M,
-                N,
-                K,
-            )
-            assert torch.equal(bits(ours(a, w, sa, sb, native_k=False)), ref), (
-                "copy",
-                M,
-                N,
-                K,
-            )
-            assert torch.equal(bits(ours(a, w, sa, sb)), ref), ("default", M, N, K)
-            del a, w, sa, sb, ref
-    assert native_k_staging(64) and not native_k_staging(65)
-    M, N, K = 64, 7168, 7168
-    a, w, sa, sb = operands(M, N, K, seed=83)
-    # a 4-byte-aligned base (a column view): not the 16-byte copies'; the API hands the copy over
-    sa_off = torch.empty(M, K // BLOCK_K + 1, device="cuda")[:, 1:]
-    sa_off.copy_(sa)
-    assert sa_off.data_ptr() % 16 != 0
-    ref = bits(ours(a, w, sa, sb, native_k=True))
-    assert torch.equal(bits(ours(a, w, sa_off, sb)), ref)
-    assert torch.equal(bits(api(a, w, sa, sb, "K")), ref)
-    ref32 = bits(reference(a, w, sa, sb, torch.float32))
-    assert torch.equal(
-        bits(ours(a, w, sa, sb, native_k=True, out_dtype=torch.float32)).cpu(), ref32
-    )
-    # the operator (its autotuner path) takes the staging the rule names: the K layout as it is at a few rows, the MN
-    # copy at more, the MN layout never native
-    from flashinfer.gemm.batch_invariant.blocks import compile_fp8bs
-
-    seen = []
-    real = compile_fp8bs.get_compiled_fp8bs
-
-    def recording(cfg, out_fmt="bf16", family="", native_k=False):
-        seen.append(native_k)
-        return real(cfg, out_fmt, family, native_k)
-
-    compile_fp8bs.get_compiled_fp8bs = recording
-    try:
-        for M, mode, want in ((16, "K", True), (128, "K", False), (16, "MN", False)):
-            a, w, sa, sb = operands(M, 2048, 1024, seed=85)
-            seen.clear()
-            bi_api.clear_kernel_cache()  # the launch asks the compile again (its handle cache is per record and staging)
-            api(a, w, sa, sb, mode)
-            assert seen and all(v == want for v in seen), (M, mode, seen)
-    finally:
-        compile_fp8bs.get_compiled_fp8bs = real
-
-
-@needs_device
-@pytest.mark.parametrize("M,N,K", NATIVE_TAIL_SHAPES)
-def test_k_native_staging_short_last_stage_equals_the_exact_model(M, N, K):
-    """At a few rows the ``K`` layout's scales are staged natively, four blocks per ring stage and the short last group block by
-    block: a K of one, two or three blocks is that short group alone, six or seven a whole stage and then it. The kernel's
-    output is bit for bit the exact model's in every output format, the staging forced and the API's own choice."""
-    from flashinfer.gemm.batch_invariant.blocks.blockscale_fp8 import (
-        SCALE_GROUP_NATIVE_K,
-    )
-
-    assert native_k_staging(M) and (K // BLOCK_K) % SCALE_GROUP_NATIVE_K
-    a, w, sa, sb = operands(M, N, K, seed=13)
-    P = block_partials(a, w)
-    for od in (torch.float32, torch.bfloat16, torch.float16):
-        ref = bits(reference(a, w, sa, sb, od, P=P))
-        got_forced = ours(a, w, sa, sb, native_k=True, out_dtype=od)
-        got_default = ours(a, w, sa, sb, out_dtype=od)
-        assert torch.equal(bits(got_forced).cpu(), ref), (M, N, K, od, "native")
-        assert torch.equal(bits(got_default).cpu(), ref), (M, N, K, od, "default")
+            assert api(a, w, sa, sb, "K", out=out, out_dtype=od) is out
+            assert torch.equal(bits(out), ref)
 
 
 @pytest.mark.gpu_resources(count=2)
 @needs_device
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs a second GPU")
 def test_entry_follows_the_operands_device():
-    """The compile and the launch run on A's device whatever the current one."""
+    """The plan builds and launches on A's device whatever the current one."""
     a, w, sa, sb = operands(37, 2048, 1024, seed=15)
     ref = bits(ours(a, w, sa, sb))
     with torch.cuda.device(1):
         assert torch.equal(bits(ours(a, w, sa, sb)), ref)
 
 
-# ----------------------------------------------------------------------------------------------- R1 / R2 / R3
+# ----------------------------------------------------------------------------------------------- R1 / R2
 
 
 @needs_device
@@ -579,8 +421,11 @@ def test_determinism_and_graph_replay(M, N, K):
         assert torch.equal(bits(api(a, w, sa, sb, "MN")), ref)
     s = torch.cuda.Stream()
     buf = torch.empty(M, N, dtype=torch.bfloat16, device="cuda")
+    s.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(s):
-        ours(a, w, sa, sb, out=buf)  # warm-up on the capture stream
+        ours(
+            a, w, sa, sb, out=buf
+        )  # warm-up on the capture stream: the plan is built outside the capture
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, stream=s):
             ours(a, w, sa, sb, out=buf)
@@ -619,105 +464,39 @@ def test_batch_permutation_subbatch_invariance():
 
 
 @needs_device
-@pytest.mark.parametrize("M,N,K", [(1000, 4096, 2048), (37, 2048, 1024)])
-def test_config_agreement(M, N, K):
-    """R3 (the hardware hypothesis): the dispatcher's candidates for every part and the hand-picked records compute the
-    exact model's bits."""
-    a, w, sa, sb = operands(M, N, K, seed=61)
-    ref = bits(reference(a, w, sa, sb))
-    seen = set()
-    for family, sm_count in PARTS:
-        seen.update(
-            rank_topk(M, N, K, 1, "k", sm_count, 10, family, in_fmt=FMT, nominal=True)
-        )
-    seen.update(k for k in RECORDS if can_implement(k, M, N, K, "k", 1, FMT))
-    for k in sorted(seen, key=lambda k: k.describe()):
-        assert torch.equal(bits(ours(a, w, sa, sb, config=k)).cpu(), ref), k.describe()
-    assert len(seen) >= 16
-
-
-@needs_device
-@pytest.mark.parametrize("M,N,K", FULL_SPACE_SHAPES)
-def test_whole_space_agreement(M, N, K, request):
-    """Every record of the enumerated space (336) computes the exact model's bits; the whole space under ``--full``, a
-    sample otherwise (the instruction variants are covered by `test_config_agreement` every run)."""
-    space = enumerate_space(M, N, K, b_major="k", in_fmt=FMT)
-    assert len(space) == 336
-    full = False
-    # registered by tests/conftest.py's parametrize plugin; absent when the file runs outside the repo's conftest
-    with contextlib.suppress(ValueError):
-        full = bool(request.config.getoption("--full"))
-    records = space if full else space[:: len(space) // 12]
-    a, w, sa, sb = operands(M, N, K, seed=71)
-    ref = bits(reference(a, w, sa, sb))
-    for k in records:
-        assert torch.equal(bits(ours(a, w, sa, sb, config=k)).cpu(), ref), k.describe()
-
-
-@needs_device
-def test_persistent_grid_size_does_not_change_bits():
-    """R2 for the SM count: a smaller persistent grid is what a smaller part, an SM carveout, MPS or a green context
-    produce; it only decides which CTA computes which tile."""
-    for M, N, K in [(1000, 4096, 2048), (64, 576, 7168)]:
-        a, w, sa, sb = operands(M, N, K, seed=91)
-        base = default_config(M, N, K, 1, "k", 204, "sm_107", FMT)
-        ref = bits(ours(a, w, sa, sb, config=base))
-        for g in (1, 3, 17, 74):
-            cfg = dataclasses.replace(base, grid_clusters=g)
-            assert torch.equal(bits(ours(a, w, sa, sb, config=cfg)), ref), f"grid={g}"
-
-
-@needs_device
 @pytest.mark.parametrize("N,K,mode", [(4096, 2048, "K"), (576, 7168, "MN")])
-def test_autotuning_profiles_every_candidate_and_keeps_the_bits(N, K, mode):
-    """Under ``autotune(True)`` the FlashInfer autotuner profiles the class's candidates (none may be dropped as
-    unsupported) and the tuned process computes the same bits as the untuned one, during and after tuning."""
+def test_public_rows_keep_their_bits_inside_autotune(N, K, mode):
+    """cuDNN selects the plan, so the class registers no FlashInfer tactic: the public entry computes the same bits before,
+    during and after ``autotune(True)``."""
     a, w, sa, sb = operands(300, N, K, seed=101)
 
     def run(M):
         return bits(api(a[:M].contiguous(), w, sa[:M].contiguous(), sb, mode))
 
     ref = [run(M) for M in (1, 16, 300)]
-    tuner = AutoTuner.get()
-    tuner.clear_cache()  # no earlier call answers the profiles from the cache: the candidates are profiled in this test
-
-    def failed():
-        return {
-            k: len(v)
-            for k, v in tuner.stats.failed_tactics.items()
-            if tuning.CUSTOM_OP_FP8BS in k
-        }
-
-    before = failed()
-    profiled = tuner.stats.tuned_op_successful_configs.get(tuning.CUSTOM_OP_FP8BS, 0)
     with autotune(True):
         tuned = [run(M) for M in (1, 16, 300)]
-    assert failed() == before, f"tactics failed while profiling: {failed()}"
-    assert (
-        tuner.stats.tuned_op_successful_configs.get(tuning.CUSTOM_OP_FP8BS, 0)
-        > profiled
-    )  # profiled here, not a cache hit
     post = [run(M) for M in (1, 16, 300)]
     for r, t, p in zip(ref, tuned, post, strict=True):
         assert torch.equal(r, t) and torch.equal(r, p)
     assert torch.equal(post[1], post[2][:16])
 
 
+# ----------------------------------------------------------------------------------------------- accuracy and the operator
+
+
 @needs_device
 @pytest.mark.parametrize(
     "M,N,K", [(1000, 4096, 2048), (37, 2048, 1024), (16, 7168, 7168)]
 )
-def test_flashinfer_backends_within_tolerance(M, N, K):
-    """FlashInfer's ``gemm_fp8_nt_groupwise`` backends (CUTLASS in both scale layouts; the cute-dsl SM107 kernel where it
-    runs the shape) compute the same mathematics with their own association: an observation within a tolerance, not a
-    member of the class. Their fp32 sum differs from the exact model's by at most a few ulps of the largest block term."""
+def test_matches_the_binary64_product_as_the_flashinfer_backends_do(M, N, K):
+    """Accuracy yardstick: against the binary64 product the class's norm-relative error is bounded by the bf16 output's
+    rounding. FlashInfer's ``gemm_fp8_nt_groupwise`` backends (CUTLASS in both scale layouts; the cute-dsl SM107 kernel
+    where it runs the shape) compute the same mathematics with their own association: an observation within the same
+    bound, not a member of the class."""
     a, w, sa, sb = operands(M, N, K, seed=111)
-    ref = exact_promotion(block_partials(a, w), sa, sb)
-    scale = (
-        (a.float().abs() @ w.float().abs().t()).cpu()
-        * float(sa.max())
-        * float(sb.max())
-    )
+    ref, mag = ref64(a, w, sa, sb)
+    assert norm_rel_err(api(a, w, sa, sb), ref, mag) <= 2.0**-8
     op = flashinfer.gemm.gemm_fp8_nt_groupwise
     major, minor = torch.cuda.get_device_capability(a.device)
     # the combinations a backend takes, settled before the call: CUTLASS in the K layout at any M and in the MN layout at M a
@@ -727,7 +506,6 @@ def test_flashinfer_backends_within_tolerance(M, N, K):
     combos = [("cutlass", "K")] + ([("cutlass", "MN")] if aligned else [])
     if op.is_backend_supported("cute-dsl", major * 10 + minor) and aligned:
         combos.append(("cute-dsl", "MN"))
-    ran = 0
     for be, mode in combos:
         if mode == "K":
             c = op(
@@ -743,14 +521,8 @@ def test_flashinfer_backends_within_tolerance(M, N, K):
                 out_dtype=torch.bfloat16,
                 backend=be,
             )
-        err = ((c.float().cpu() - ref).abs() / (scale + 1e-30)).max().item()
-        assert err <= 2.0**-7, (
-            be,
-            mode,
-            err,
-        )  # a bf16 output's own rounding bounds the norm-relative difference
-        ran += 1
-    assert ran == len(combos) >= 1
+        # a bf16 output's own rounding bounds the norm-relative difference
+        assert norm_rel_err(c, ref, mag) <= 2.0**-7, (be, mode)
 
 
 @needs_device
@@ -800,12 +572,14 @@ def test_trace_apply_does_not_replace_the_class():
         ta.disable_apply()
 
 
+# ----------------------------------------------------------------------------------------------- caller buffers and errors
+
+
 @needs_device
 @pytest.mark.parametrize("M,N,K", [(16, 4096, 4096), (300, 576, 1024)])
 def test_public_path_equals_the_class_entry_and_checks_caller_buffers(M, N, K):
-    """The public path validates once and launches on the prepared operands: its bits are the class entry's with its own
-    output, with a caller's output and under graph replay; a caller's output that aliases an operand is still refused
-    (only the entry's own fresh output skips the aliasing check)."""
+    """The public path's bits are the class entry's with its own output, with a caller's output and under graph replay;
+    a caller's output that aliases an operand is refused."""
     a, w, sa, sb = operands(M, N, K, seed=181)
     ref = bits(ours(a, w, sa, sb))
     for mode in ("K", "MN"):
@@ -837,7 +611,7 @@ def test_public_path_equals_the_class_entry_and_checks_caller_buffers(M, N, K):
 def test_output_cannot_overlap_caller_buffers_copied_for_launch():
     M, N, K = 128, 256, 512
     a, w, sa, sb = operands(M, N, K)
-    # A's row pitch forces a copy. At this M the K-layout A scales are copied too.
+    # A's row pitch forces a copy; the caller's A is still checked against the output.
     storage = torch.empty((M, K + 1), dtype=torch.uint8, device="cuda")
     pitched = storage[:, :K].view(E4)
     out = storage.flatten()[: 2 * M * N].view(torch.bfloat16).view(M, N)
@@ -851,6 +625,27 @@ def test_output_cannot_overlap_caller_buffers_copied_for_launch():
             bi.BatchInvariantUnsupportedError, match="a_scale overlapping the output"
         ):
             entry(a, w, alias_sa, sb, out=out)
+    # alone, the pitched A runs on its packed copy: the packed operand's bits
+    storage[:, :K].copy_(a.view(torch.uint8))
+    assert torch.equal(bits(ours(pitched, w, sa, sb)), bits(ours(a, w, sa, sb)))
+
+
+@needs_device
+def test_caller_workspace_keeps_the_bits():
+    """A caller's scratch serves the plan: the same bits, and nothing past the plan's workspace size is written."""
+    M, N, K = 64, 576, 1024
+    a, w, sa, sb = operands(M, N, K, seed=191)
+    ref = bits(ours(a, w, sa, sb))
+    storage = torch.full((1 << 20,), float("nan"), device="cuda")
+    with patch.object(
+        gemm_base,
+        "_execute_cudnn_batch_invariant",
+        wraps=gemm_base._execute_cudnn_batch_invariant,
+    ) as execute:
+        got = ours(a, w, sa, sb, workspace=storage)
+    used = execute.call_args.args[0].get_workspace_size() // storage.element_size()
+    assert torch.equal(bits(got), ref)
+    assert torch.isnan(storage[used:]).all()
 
 
 @needs_device
@@ -881,8 +676,10 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
         gemm_fp8_nt_groupwise_batch_invariant(a, w, sa, sb, "NK")
     with pytest.raises(E, match="multiple of 8"):
         ours(a, adv_fp8(260, K, seed=5, cancel=False), sa, scales(3, 4, 6))
-    with pytest.raises(E, match="enumerated space"):
-        ours(a, w, sa, sb, config=Knobs((128, 192), (1, 1), False, True, "m", 1))
+    with pytest.raises(E, match="bf16 or fp16"):
+        ours(a, w, sa, sb, out_dtype=torch.float32)
+    with pytest.raises(E, match="kernel config"):  # cuDNN selects the plan
+        ours(a, w, sa, sb, config=Knobs((128, 64), (1, 1), False, True, "m", 1))
     with pytest.raises(E, match="scale_granularity_mnk"):
         flashinfer.gemm.gemm_fp8_nt_groupwise(
             a,
@@ -922,6 +719,17 @@ def test_unsupported_inputs_raise_and_nothing_falls_back():
                 backend="auto",
                 batch_invariant=True,
             )
+    # A lazy negative view's storage holds the opposite sign: refused after a warm call of the layout too, on the
+    # public path and the class entry. ``x.conj().imag`` is one: here sa's values with the negative bit set.
+    out = ours(a, w, sa, sb)
+    sa_conj_imag = torch.complex(torch.zeros_like(sa), -sa).conj().imag
+    for name, run in (
+        ("A's scales", lambda: api(a, w, sa_conj_imag, sb)),
+        ("B's scales", lambda: ours(a, w, sa, torch._neg_view(sb))),
+        ("the output", lambda: ours(a, w, sa, sb, out=torch._neg_view(out))),
+    ):
+        with pytest.raises(E, match=f"{name} with the negative bit"):
+            run()
     out = ours(a[:0], w, sa[:0], sb)
     assert out.shape == (0, N) and out.dtype == torch.bfloat16
     out = torch.empty(M, N, dtype=torch.float16, device="cuda")

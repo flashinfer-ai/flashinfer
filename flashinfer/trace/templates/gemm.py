@@ -276,11 +276,29 @@ def _mm_tf32_init(
 cast(Any, _mm_tf32_init)._trace_init_const_axes = ("N", "K")
 
 
+def _mm_tf32_reference(A, B):
+    """C = A @ B in fp32 from TF32 operands: each operand is promoted to fp32 (a bf16 A is exact there) and rounded to
+    TF32 (10 mantissa bits, to nearest even), and the products are summed in binary64. An ``out`` of another dtype holds
+    this result rounded to that dtype."""
+
+    def to_tf32(x):
+        x = x.to(torch.float32)
+        bits = x.view(torch.int32)
+        rounded = ((bits + 0x0FFF + ((bits >> 13) & 1)) & ~0x1FFF).view(torch.float32)
+        # The integer rounding would turn a NaN payload in the dropped bits into an infinity or a zero.
+        return torch.where(torch.isfinite(x), rounded, x)
+
+    # B is physically [K, N] (column-major weight), so C = A @ B.
+    return torch.matmul(to_tf32(A).double(), to_tf32(B).double()).float()
+
+
 mm_tf32_trace = TraceTemplate(
     op_type="gemm_tf32",
     description=(
-        "General matrix multiply C = A @ B with fp32 inputs, TF32 MMAs and fp32 "
-        "output (B is column-major [K, N])."
+        "General matrix multiply C = A @ B with TF32 MMAs (B is column-major [K, N]): "
+        "A (fp32, or bf16 under batch_invariant=True) and the fp32 B are read as TF32 "
+        "and accumulated in fp32. C is fp32, or the dtype of a given out (bf16 under "
+        "batch_invariant=True)."
     ),
     axes={
         "M": Var(),
@@ -296,10 +314,10 @@ mm_tf32_trace = TraceTemplate(
         ),
     },
     outputs={
-        "C": Tensor(["M", "N"], dtype_from="a"),
+        "C": Tensor(["M", "N"], dtype_from="out", dtype="float32"),
     },
     tags=["status:verified"],
-    reference=_mm_reference,
+    reference=_mm_tf32_reference,
     check=_gemm_check,
     init=_mm_tf32_init,
 )
