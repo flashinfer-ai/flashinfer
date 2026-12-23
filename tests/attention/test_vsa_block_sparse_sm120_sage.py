@@ -942,3 +942,86 @@ def test_vsa_sm120_sage_inputs_not_on_current_device_guard():
             block_sparse_num=num_blocks,
             backend="cute_dsl",
         )
+
+
+# ---------------------------------------------------------------------------
+# Offsets past INT32_MAX
+# ---------------------------------------------------------------------------
+
+# 17 heads of 2^20 tokens: the last head starts at 16 * 2^27 = 2^31 elements,
+# so its offsets pass INT32_MAX and need int64 index math.
+_BIG_HEADS, _BIG_SEQ = 17, 1 << 20
+
+
+def _skip_without(gigabytes: float) -> None:
+    free, _ = torch.cuda.mem_get_info()
+    if free < gigabytes * 1e9:
+        pytest.skip(
+            f"needs {gigabytes:.0f} GB of free GPU memory, {free / 1e9:.1f} GB free"
+        )
+
+
+def test_quantize_sage_q_offsets_past_int32():
+    """The last head of a Q whose offsets pass INT32_MAX quantizes as that
+    head alone does."""
+    _skip_without(12)
+    torch.manual_seed(0)
+    q = torch.randn(
+        1, _BIG_HEADS, _BIG_SEQ, HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+    )
+    q8, qs = quantize_sage_q_sm120(q)
+    last8, last_s = quantize_sage_q_sm120(q[:, -1:].contiguous())
+    assert torch.equal(q8[:, -1:], last8)
+    assert torch.equal(qs[:, -1:], last_s)
+
+
+def test_quantize_sage_kv_offsets_past_int32():
+    """The last head of a K and V whose offsets pass INT32_MAX quantizes as
+    that head alone does."""
+    _skip_without(24)
+    torch.manual_seed(0)
+    shape = (1, _BIG_HEADS, _BIG_SEQ, HEAD_DIM)
+    k = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    whole = quantize_sage_kv_sm120(k, v)
+    alone = quantize_sage_kv_sm120(k[:, -1:].contiguous(), v[:, -1:].contiguous())
+    for got, expected in zip(whole, alone, strict=True):
+        assert torch.equal(got[:, -1:].view(torch.uint8), expected.view(torch.uint8))
+
+
+def _sage_v_columns(seqlen: int, device: str = "cuda") -> torch.Tensor:
+    """The column of V8 each token is stored at: the 16-token permutation
+    of _quantize_sage_kv_kernel within each 64-token block."""
+    token = torch.arange(seqlen, device=device)
+    local = token % 64
+    mod = local % 16
+    return (
+        token
+        - local
+        + (local // 16) * 16
+        + (mod // 8) * 2
+        + ((mod // 2) % 4) * 4
+        + mod % 2
+    )
+
+
+def test_quantize_sage_v_channel_offsets_past_int32():
+    """V8 is [B, H, D, S]: with 2^25 tokens, channel 64 starts at 2^31
+    elements. The last channels store v / v_scale at their permuted columns."""
+    _skip_without(40)
+    torch.manual_seed(0)
+    seqlen = 1 << 25
+    shape = (1, 1, seqlen, HEAD_DIM)
+    k = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn(shape, dtype=torch.bfloat16, device="cuda")
+    _, v8, _, v_scale = quantize_sage_kv_sm120(k, v)
+    del k
+    columns = _sage_v_columns(seqlen)
+    for channel in (HEAD_DIM // 2, HEAD_DIM - 1):
+        expected = (v[0, 0, :, channel].float() / v_scale[0, 0, channel]).to(v8.dtype)
+        got = v8[0, 0, channel, columns]
+        # Within one FP8 step: Triton's division may differ from torch's in
+        # the last bit of the fp32 quotient.
+        torch.testing.assert_close(
+            got.float(), expected.float(), rtol=0.125, atol=2**-9
+        )
