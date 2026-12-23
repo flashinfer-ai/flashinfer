@@ -83,6 +83,32 @@ def test_segment_packbits_input_dtype(dtype, bitorder):
     assert indptr.cpu().tolist() == expected_indptr
 
 
+@pytest.mark.parametrize("batch_size", [1, 127, 128, 129])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("bitorder", ["big", "little"])
+def test_segment_packbits_indptr_scan(batch_size, dtype, bitorder):
+    lengths = [(i * 11 + 13) % 257 for i in range(batch_size)]
+    if batch_size > 1:
+        lengths[0] = lengths[-1] = 0
+    offsets = numpy.cumsum([0, *lengths]).tolist()
+    x_cpu = torch.arange(offsets[-1]) % 5 != 0
+    segments = [
+        numpy_packbits_ref(x_cpu[start:end], bitorder)
+        for start, end in zip(offsets[:-1], offsets[1:], strict=True)
+    ]
+    expected_offsets = numpy.cumsum([0, *(part.numel() for part in segments)])
+
+    with torch.cuda.stream(torch.cuda.Stream()):
+        # Pass a contiguous view whose storage starts before the first offset.
+        indptr = torch.tensor([-1, *offsets], dtype=dtype, device="cuda")[1:]
+        packed, packed_indptr = flashinfer.segment_packbits(
+            x_cpu.to("cuda"), indptr, bitorder
+        )
+        assert torch.equal(packed.cpu(), torch.cat(segments))
+        assert packed_indptr.dtype == torch.int32
+        numpy.testing.assert_array_equal(packed_indptr.cpu().numpy(), expected_offsets)
+
+
 if __name__ == "__main__":
     test_packbits(999999, "big")
     test_segment_packbits(77, "little")
