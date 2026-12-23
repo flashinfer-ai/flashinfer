@@ -203,10 +203,13 @@ def _sm12x_block_scale_unsupported() -> bool:
 def _cudnn_backend_is_supported(key: str) -> bool:
     if not (_cudnn_moe_available() and _device_arch() in _FAMILIES[key].archs):
         return False
-    # The block-scale runners re-lay out the token scales with a Triton kernel.
+    # The block-scale runners re-lay out the token scales with a Triton kernel, except
+    # on SM8x, which runs them without cuDNN (#9959) and never reaches the re-layout.
     return key not in _BLOCK_SCALE_KEYS or (
         not _sm12x_block_scale_unsupported()
-        and importlib.util.find_spec("triton") is not None
+        and (
+            _device_arch() // 10 == 8 or importlib.util.find_spec("triton") is not None
+        )
     )
 
 

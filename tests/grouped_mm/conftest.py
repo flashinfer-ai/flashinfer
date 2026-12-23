@@ -32,12 +32,22 @@ except (ImportError, OSError):
     CUDNN_HAS_MOE_API = False
 
 
+# The block-scale path re-lays out the token scales with a Triton kernel, except on SM8x,
+# which runs the plan-less SM8x GEMM (#9959) and never reaches the re-layout.
+_BLOCK_SCALE_RELAYOUT_RUNS = (
+    torch.cuda.is_available() and get_compute_capability(torch.device("cuda"))[0] != 8
+)
+
+
 def _requires_cudnn_moe(
     feature: str, min_ver: int = _CUDNN_MOE_MIN_VERSION, needs_triton: bool = False
 ):
     ver = CUDNN_BACKEND_VERSION
-    # The block-scale path re-lays out the token scales with a Triton kernel.
-    no_triton = needs_triton and importlib.util.find_spec("triton") is None
+    no_triton = (
+        needs_triton
+        and _BLOCK_SCALE_RELAYOUT_RUNS
+        and importlib.util.find_spec("triton") is None
+    )
     return pytest.mark.skipif(
         not CUDNN_AVAILABLE or ver < min_ver or not CUDNN_HAS_MOE_API or no_triton,
         reason=(
