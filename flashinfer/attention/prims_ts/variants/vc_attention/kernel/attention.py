@@ -15,6 +15,7 @@
 """VC-Attention dense fixed-length context kernels for SM90 and SM120."""
 
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import cuda.bindings.driver as cuda_drv
@@ -60,6 +61,103 @@ SM90_O_FLUSH_PERIOD = 128
 # Key offsets within a 16-key group for SM90 slot-permuted V^T (add 4 for upper half).
 _SLOT_KEY_HALF0 = (0, 1, 8, 9, 2, 3, 10, 11)
 _WGMMA_D_OPS = ",".join(f"${i}" for i in range(64))
+
+
+@dataclass(frozen=True)
+class _VcProblem:
+    """Compile-time problem shape and recipe shared by SM90 and SM120 VC kernels."""
+
+    qk_kind: str
+    out_is_bf16: bool
+    demean: bool
+    repair_tiles: int
+    num_heads: int
+    seq_len_q: int
+    seq_len_kv: int
+    is_persistent: bool
+    max_active_clusters: int
+    enable_pdl: bool
+
+    @property
+    def is_bf16_qk(self) -> bool:
+        return self.qk_kind == "bf16"
+
+    @property
+    def is_int8_qk(self) -> bool:
+        return self.qk_kind == "int8"
+
+    @property
+    def is_qk8(self) -> bool:
+        return self.qk_kind in ("e4m3", "int8")
+
+    @property
+    def k_elem_bytes(self) -> int:
+        return 2 if self.is_bf16_qk else 1
+
+    @property
+    def k_stage_bytes(self) -> int:
+        return KT * HEAD_DIM * self.k_elem_bytes
+
+    @property
+    def kv_rows(self) -> int:
+        if self.repair_tiles > 0:
+            return ((self.seq_len_kv + KT - 1) // KT + self.repair_tiles) * KT
+        return self.seq_len_kv
+
+    @property
+    def num_whole(self) -> int:
+        return self.seq_len_kv // KT
+
+    @property
+    def tail_len(self) -> int:
+        return self.seq_len_kv % KT
+
+    @property
+    def has_tail(self) -> bool:
+        return self.tail_len > 0
+
+    @property
+    def num_total_tiles(self) -> int:
+        return self.num_whole + self.repair_tiles + (1 if self.has_tail else 0)
+
+    @property
+    def num_q_tiles(self) -> int:
+        return (self.seq_len_q + QT - 1) // QT
+
+    @property
+    def num_mu_ops(self) -> int:
+        return (self.num_total_tiles + 7) // 8 if self.demean else 0
+
+    @property
+    def num_mu_groups(self) -> int:
+        if not self.demean:
+            return 0
+        return (self.num_total_tiles + VC_MEAN_GROUP_TILES - 1) // VC_MEAN_GROUP_TILES
+
+
+@dataclass(frozen=True)
+class _SmemLayout:
+    """Packed dynamic SMEM byte offsets and total allocation size."""
+
+    offsets: dict[str, int]
+    total_bytes: int
+
+    def __getitem__(self, key: str) -> int:
+        return self.offsets[key]
+
+    @classmethod
+    def pack(
+        cls, regions: list[tuple[str, int, int]], *, min_bytes: int
+    ) -> "_SmemLayout":
+        offsets: dict[str, int] = {}
+        cursor = 0
+        for name, size, align in regions:
+            if align > 1:
+                cursor = (cursor + align - 1) // align * align
+            offsets[name] = cursor
+            cursor += size
+        total = max((cursor + 15) // 16 * 16, min_bytes)
+        return cls(offsets=offsets, total_bytes=total)
 
 
 # ---------------------------------------------------------------------------
@@ -170,6 +268,29 @@ def _wgmma_ss_ksteps_asm(
     ]
 
 
+@cute.jit
+def _expcast_e4m3_quad_nosum(
+    c0: Float32, c1: Float32, c2: Float32, c3: Float32
+) -> Int32:
+    """ExpCast four unclamped codes into one packed E4M3 word without software
+    row-sum (row-sum is computed on Tensor Cores via m64n8k32 WGMMA)."""
+    return cute.arch.inline_ptx(
+        """
+        {
+            .reg .b32 h01, h23, y01, y23, one2, k1024;
+            mov.b32 one2, 0x3C003C00;
+            mov.b32 k1024, 0x64006400;
+            cvt.rn.relu.f16x2.f32 h01, {$r1}, {$r0};
+            cvt.rn.relu.f16x2.f32 h23, {$r3}, {$r2};
+            fma.rn.f16x2 y01, h01, one2, k1024;
+            fma.rn.f16x2 y23, h23, one2, k1024;
+            prmt.b32 {$w0}, y01, y23, 0x6420;
+        }""",
+        write_only_types=[Int32],
+        read_only_args=[c0, c1, c2, c3],
+    )
+
+
 @dsl_user_op
 def _wgmma_qk_pv_asm(
     s_vals,
@@ -178,27 +299,28 @@ def _wgmma_qk_pv_asm(
     desc_b_list,
     p_vals,
     desc_vt_list,
+    desc_ones,
     *,
     s_dtype,
     qk_kind: str,
     loc=None,
     ip=None,
 ):
-    """Emit QK (SS) and PV (RS) WGMMAs back-to-back in one asm block with zero
-    intervening instructions so ptxas keeps the WGMMA pipeline fully overlapping."""
+    """Emit QK (SS), PV (RS), and m64n8k32 row-sum (RS) WGMMAs back-to-back in
+    one asm block without exceeding WGMMA register pipeline limits."""
     n_qk = len(desc_a_list)
     s_cls = "f" if s_dtype is Float32 else "r"
     s_ty = T.f32() if s_dtype is Float32 else T.i32()
     o_ty = T.f32()
     ret = ir.Type.parse(
-        "!llvm.struct<(" + ",".join([str(s_ty)] * 64 + [str(o_ty)] * 64) + ")>"
+        "!llvm.struct<(" + ",".join([str(s_ty)] * 64 + [str(o_ty)] * 68) + ")>"
     )
     constraints = ",".join(
         [f"={s_cls}"] * 64
-        + ["=f"] * 64
+        + ["=f"] * 68
         + ["l"] * (2 * n_qk)
         + ["r"] * 16
-        + ["l"] * 4
+        + ["l"] * 5
         + [str(i) for i in range(128)]
     )
     operands = (
@@ -206,17 +328,21 @@ def _wgmma_qk_pv_asm(
         + [Int64(d).ir_value(loc=loc, ip=ip) for d in desc_b_list]
         + [Int32(p).ir_value(loc=loc, ip=ip) for p in p_vals]
         + [Int64(d).ir_value(loc=loc, ip=ip) for d in desc_vt_list]
+        + [Int64(desc_ones).ir_value(loc=loc, ip=ip)]
         + [s_dtype(x).ir_value(loc=loc, ip=ip) for x in s_vals]
         + [Float32(x).ir_value(loc=loc, ip=ip) for x in o_vals]
     )
     s_ops = ",".join(f"${i}" for i in range(64))
     o_ops = ",".join(f"${i}" for i in range(64, 128))
-    p_base = 128 + 2 * n_qk
+    r_ops = "$128,$129,$130,$131"
+    in_base = 132
+    p_base = in_base + 2 * n_qk
     vt_base = p_base + 16
+    ones_op = vt_base + 4
     lines = ["wgmma.fence.sync.aligned;"]
     for ks in range(n_qk):
-        da = 128 + ks
-        db = 128 + n_qk + ks
+        da = in_base + ks
+        db = in_base + n_qk + ks
         sd = 0 if ks == 0 else 1
         if qk_kind == "bf16":
             lines.append(
@@ -233,7 +359,6 @@ def _wgmma_qk_pv_asm(
                 f"wgmma.mma_async.sync.aligned.m64n128k32.s32.s8.s8 "
                 f"{{{s_ops}}}, ${da}, ${db}, {sd};"
             )
-    lines.append("wgmma.commit_group.sync.aligned;")
     for vf in range(4):
         p0, p1, p2, p3 = (
             p_base + vf * 4,
@@ -245,6 +370,18 @@ def _wgmma_qk_pv_asm(
         lines.append(
             f"wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
             f"{{{o_ops}}}, {{${p0},${p1},${p2},${p3}}}, ${db}, 1, 1, 1;"
+        )
+    for vf in range(4):
+        p0, p1, p2, p3 = (
+            p_base + vf * 4,
+            p_base + vf * 4 + 1,
+            p_base + vf * 4 + 2,
+            p_base + vf * 4 + 3,
+        )
+        sd_r = 0 if vf == 0 else 1
+        lines.append(
+            f"wgmma.mma_async.sync.aligned.m64n8k32.f32.e4m3.e4m3 "
+            f"{{{r_ops}}}, {{${p0},${p1},${p2},${p3}}}, ${ones_op}, {sd_r}, 1, 1;"
         )
     lines.append("wgmma.commit_group.sync.aligned;")
     struct_val = llvm.inline_asm(
@@ -265,25 +402,9 @@ def _wgmma_qk_pv_asm(
         Float32(llvm.extractvalue(o_ty, struct_val, [64 + i], loc=loc, ip=ip))
         for i in range(64)
     ]
-    return out_s, out_o
-
-
-@dsl_user_op
-def _wgmma_wait_group_0_keep(p_vals, *, loc=None, ip=None):
-    """Emit wgmma.wait_group 0 while keeping RS operand A registers live across
-    overlapped softmax so LLVM cannot coalesce p_next onto in-flight p_regs."""
-    operands = [Int32(p).ir_value(loc=loc, ip=ip) for p in p_vals]
-    constraints = ",".join(["r"] * len(operands))
-    llvm.inline_asm(
-        ir.Type.parse("!llvm.void"),
-        operands,
-        "wgmma.wait_group.sync.aligned 0;",
-        constraints,
-        has_side_effects=True,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
+    rsum0 = Float32(llvm.extractvalue(o_ty, struct_val, [128], loc=loc, ip=ip))
+    rsum1 = Float32(llvm.extractvalue(o_ty, struct_val, [130], loc=loc, ip=ip))
+    return out_s, out_o, rsum0, rsum1
 
 
 @dsl_user_op
@@ -291,30 +412,53 @@ def _wgmma_rs_pv_asm(
     acc_vals,
     p_vals,
     desc_b_list,
+    desc_ones,
     *,
     init_zero: bool,
     loc=None,
     ip=None,
 ):
-    """Emit all 4 K-steps of E4M3 PV RS WGMMA back-to-back in one asm block."""
+    """Emit all 4 K-steps of E4M3 PV RS WGMMA and m64n8k32 row-sum back-to-back."""
     elem_ty = T.f32()
-    ret = ir.Type.parse("!llvm.struct<(" + ",".join([str(elem_ty)] * 64) + ")>")
+    ret = ir.Type.parse("!llvm.struct<(" + ",".join([str(elem_ty)] * 68) + ")>")
     constraints = ",".join(
-        ["=f"] * 64 + ["r"] * 16 + ["l"] * 4 + [str(i) for i in range(64)]
+        ["=f"] * 68 + ["r"] * 16 + ["l"] * 5 + [str(i) for i in range(64)]
     )
     operands = (
         [Int32(p).ir_value(loc=loc, ip=ip) for p in p_vals]
         + [Int64(d).ir_value(loc=loc, ip=ip) for d in desc_b_list]
+        + [Int64(desc_ones).ir_value(loc=loc, ip=ip)]
         + [Float32(x).ir_value(loc=loc, ip=ip) for x in acc_vals]
     )
+    r_ops = "$64,$65,$66,$67"
+    p_base = 68
+    b_base = 84
+    ones_op = 88
     lines = ["wgmma.fence.sync.aligned;"]
     for vf in range(4):
-        p0, p1, p2, p3 = 64 + vf * 4, 65 + vf * 4, 66 + vf * 4, 67 + vf * 4
-        db = 80 + vf
+        p0, p1, p2, p3 = (
+            p_base + vf * 4,
+            p_base + vf * 4 + 1,
+            p_base + vf * 4 + 2,
+            p_base + vf * 4 + 3,
+        )
+        db = b_base + vf
         scale_d = 0 if (init_zero and vf == 0) else 1
         lines.append(
             f"wgmma.mma_async.sync.aligned.m64n128k32.f32.e4m3.e4m3 "
             f"{{{_WGMMA_D_OPS}}}, {{${p0},${p1},${p2},${p3}}}, ${db}, {scale_d}, 1, 1;"
+        )
+    for vf in range(4):
+        p0, p1, p2, p3 = (
+            p_base + vf * 4,
+            p_base + vf * 4 + 1,
+            p_base + vf * 4 + 2,
+            p_base + vf * 4 + 3,
+        )
+        sd_r = 0 if vf == 0 else 1
+        lines.append(
+            f"wgmma.mma_async.sync.aligned.m64n8k32.f32.e4m3.e4m3 "
+            f"{{{r_ops}}}, {{${p0},${p1},${p2},${p3}}}, ${ones_op}, {sd_r}, 1, 1;"
         )
     lines.append("wgmma.commit_group.sync.aligned;")
     struct_val = llvm.inline_asm(
@@ -327,10 +471,13 @@ def _wgmma_rs_pv_asm(
         loc=loc,
         ip=ip,
     )
-    return [
+    out_o = [
         Float32(llvm.extractvalue(elem_ty, struct_val, [i], loc=loc, ip=ip))
         for i in range(64)
     ]
+    rsum0 = Float32(llvm.extractvalue(elem_ty, struct_val, [64], loc=loc, ip=ip))
+    rsum1 = Float32(llvm.extractvalue(elem_ty, struct_val, [66], loc=loc, ip=ip))
+    return out_o, rsum0, rsum1
 
 
 @cute.jit
@@ -687,7 +834,7 @@ def store_epilogue_rows(
 # SM90 Warp-Specialized Ping-Pong WGMMA + TMA VC-Attention Kernel
 # ---------------------------------------------------------------------------
 class Sm90VcAttentionKernel:
-    """Warp-specialized 3-WG ping-pong WGMMA + TMA VC-Attention kernel for SM90."""
+    """Warp-specialized 3-WG WGMMA + TMA VC-Attention kernel for SM90."""
 
     def __init__(
         self,
@@ -703,76 +850,59 @@ class Sm90VcAttentionKernel:
         max_active_clusters: int,
         enable_pdl: bool,
     ) -> None:
-        self.qk_kind = qk_kind
-        self.is_bf16_qk = qk_kind == "bf16"
-        self.is_int8_qk = qk_kind == "int8"
-        self.is_qk8 = qk_kind in ("e4m3", "int8")
-        self.out_is_bf16 = out_is_bf16
-        self.demean = demean
-        self.repair_tiles = repair_tiles
-        self.num_heads = num_heads
-        self.seq_len_q = seq_len_q
-        self.seq_len_kv = seq_len_kv
-        self.is_persistent = is_persistent
-        self.max_active_clusters = max_active_clusters
-        self.enable_pdl = enable_pdl
-
-        self.kv_rows = (
-            ((seq_len_kv + KT - 1) // KT + repair_tiles) * KT
-            if repair_tiles > 0
-            else seq_len_kv
+        self.cfg = _VcProblem(
+            qk_kind=qk_kind,
+            out_is_bf16=out_is_bf16,
+            demean=demean,
+            repair_tiles=repair_tiles,
+            num_heads=num_heads,
+            seq_len_q=seq_len_q,
+            seq_len_kv=seq_len_kv,
+            is_persistent=is_persistent,
+            max_active_clusters=max_active_clusters,
+            enable_pdl=enable_pdl,
         )
-        self.num_whole = seq_len_kv // KT
-        self.tail_len = seq_len_kv % KT
-        self.has_tail = self.tail_len > 0
-        self.num_total_tiles = (
-            self.num_whole + repair_tiles + (1 if self.has_tail else 0)
+        self.smem = _SmemLayout.pack(
+            [
+                ("q", self.cfg.k_stage_bytes, 16),
+                ("k", self.k_stages * self.cfg.k_stage_bytes, 16),
+                ("v", self.v_stages * V_STAGE_BYTES, 16),
+                ("vt", self.k_stages * V_STAGE_BYTES, 16),
+                ("mu", self.mu_stages * MU_OPERAND_BYTES, 16),
+                ("o_acc", SM90_O_ACC_BYTES if self.use_o_acc else 0, 16),
+                ("q_bar", 8, 8),
+                ("q_empty", 8, 8),
+                ("k_full", self.k_stages * 8, 8),
+                ("k_empty", self.k_stages * 8, 8),
+                ("v_full", self.v_stages * 8, 8),
+                ("vt_full", self.k_stages * 8, 8),
+                ("vt_empty", self.k_stages * 8, 8),
+                ("mu_full", self.mu_stages * 8, 8),
+                ("mu_empty", self.mu_stages * 8, 8),
+                ("ones", 256, 16),
+            ],
+            min_bytes=QT * EP_ROW_STRIDE_BYTES,
         )
-        self.num_q_tiles = (seq_len_q + QT - 1) // QT
-        self.num_mu_ops = (self.num_total_tiles + 7) // 8 if demean else 0
-        self.num_mu_groups = (
-            (self.num_total_tiles + VC_MEAN_GROUP_TILES - 1) // VC_MEAN_GROUP_TILES
-            if demean
-            else 0
-        )
-        self.use_o_acc = self.num_total_tiles > 256
 
-        self.k_elem_bytes = 2 if self.is_bf16_qk else 1
-        self.q_bytes = QT * HEAD_DIM * self.k_elem_bytes
-        self.k_stage_bytes = KT * HEAD_DIM * self.k_elem_bytes
-        if not self.is_bf16_qk and not self.use_o_acc:
-            self.k_stages = 4
-            self.v_stages = 2
-        elif self.is_bf16_qk and self.use_o_acc:
-            self.k_stages = 2
-            self.v_stages = 1
-        else:
-            self.k_stages = 3
-            self.v_stages = 2
-        self.vt_stages = self.k_stages
-        self.mu_stages = 2 if demean else 0
+    @property
+    def use_o_acc(self) -> bool:
+        return self.cfg.num_total_tiles > 256
 
-        self.q_off = 0
-        self.k_off = self.q_off + self.q_bytes
-        self.v_off = self.k_off + self.k_stages * self.k_stage_bytes
-        self.vt_off = self.v_off + self.v_stages * V_STAGE_BYTES
-        self.mu_off = self.vt_off + self.vt_stages * V_STAGE_BYTES
-        self.o_acc_off = self.mu_off + self.mu_stages * MU_OPERAND_BYTES
-        bar_start = self.o_acc_off + (SM90_O_ACC_BYTES if self.use_o_acc else 0)
+    @property
+    def k_stages(self) -> int:
+        if not self.cfg.is_bf16_qk and not self.use_o_acc:
+            return 4
+        if self.cfg.is_bf16_qk and self.use_o_acc:
+            return 2
+        return 3
 
-        self.q_bar_off = bar_start
-        self.q_empty_off = self.q_bar_off + 8
-        self.k_full_off = self.q_empty_off + 8
-        self.k_empty_off = self.k_full_off + self.k_stages * 8
-        self.v_full_off = self.k_empty_off + self.k_stages * 8
-        self.vt_full_off = self.v_full_off + self.v_stages * 8
-        self.vt_empty_off = self.vt_full_off + self.vt_stages * 8
-        self.mu_full_off = self.vt_empty_off + self.vt_stages * 8
-        self.mu_empty_off = self.mu_full_off + self.mu_stages * 8
-        self.smem_bytes = max(
-            (self.mu_empty_off + self.mu_stages * 8 + 15) // 16 * 16,
-            QT * EP_ROW_STRIDE_BYTES,
-        )
+    @property
+    def v_stages(self) -> int:
+        return 1 if (self.cfg.is_bf16_qk and self.use_o_acc) else 2
+
+    @property
+    def mu_stages(self) -> int:
+        return 2 if self.cfg.demean else 0
 
     @cute.jit
     def __call__(
@@ -789,14 +919,14 @@ class Sm90VcAttentionKernel:
         stream,
     ) -> None:
         batch_size = q.shape[0]
-        kv_rows = Int32(self.kv_rows)
-        q_rows = Int32(self.seq_len_q)
-        num_heads = Int32(self.num_heads)
+        kv_rows = Int32(self.cfg.kv_rows)
+        q_rows = Int32(self.cfg.seq_len_q)
+        num_heads = Int32(self.cfg.num_heads)
 
         q_byte_ptr = cute.recast_ptr(q.iterator, dtype=Uint8)
-        if cutlass.const_expr(self.is_bf16_qk):
-            q_row_stride = Int64(self.num_heads * HEAD_DIM * 2)
-            q_batch_stride = Int64(self.seq_len_q) * q_row_stride
+        if cutlass.const_expr(self.cfg.is_bf16_qk):
+            q_row_stride = Int64(self.cfg.num_heads * HEAD_DIM * 2)
+            q_batch_stride = Int64(self.cfg.seq_len_q) * q_row_stride
             lay_q = cute.make_layout(
                 (128, q_rows, 2, num_heads, batch_size),
                 stride=(1, q_row_stride, 128, HEAD_DIM * 2, q_batch_stride),
@@ -813,8 +943,8 @@ class Sm90VcAttentionKernel:
                 (128, QT, 2),
             )
         else:
-            q_row_stride = Int64(self.num_heads * HEAD_DIM)
-            q_batch_stride = Int64(self.seq_len_q) * q_row_stride
+            q_row_stride = Int64(self.cfg.num_heads * HEAD_DIM)
+            q_batch_stride = Int64(self.cfg.seq_len_q) * q_row_stride
             lay_q = cute.make_layout(
                 (128, q_rows, num_heads, batch_size),
                 stride=(1, q_row_stride, HEAD_DIM, q_batch_stride),
@@ -834,7 +964,7 @@ class Sm90VcAttentionKernel:
         tma_atom_k, tma_k, tma_atom_v, tma_v = make_kv_tma_atoms(
             k,
             v,
-            is_bf16_qk=self.is_bf16_qk,
+            is_bf16_qk=self.cfg.is_bf16_qk,
             kv_rows=kv_rows,
             num_heads=num_heads,
             batch_size=batch_size,
@@ -845,9 +975,11 @@ class Sm90VcAttentionKernel:
         else:
             scale_arg = Float32(softmax_scale) * Float32(LOG2E)
 
-        total_tiles = Int32(self.num_q_tiles * self.num_heads) * Int32(batch_size)
-        if cutlass.const_expr(self.is_persistent):
-            grid_ctas = cute.math.min(total_tiles, Int32(self.max_active_clusters))
+        total_tiles = Int32(self.cfg.num_q_tiles * self.cfg.num_heads) * Int32(
+            batch_size
+        )
+        if cutlass.const_expr(self.cfg.is_persistent):
+            grid_ctas = cute.math.min(total_tiles, Int32(self.cfg.max_active_clusters))
         else:
             grid_ctas = total_tiles
 
@@ -868,14 +1000,14 @@ class Sm90VcAttentionKernel:
         ).launch(
             grid=[grid_ctas, 1, 1],
             block=[SM90_THREADS, 1, 1],
-            smem=self.smem_bytes,
+            smem=self.smem.total_bytes,
             stream=stream,
-            use_pdl=self.enable_pdl,
+            use_pdl=self.cfg.enable_pdl,
         )
 
     @cute.jit
     def _issue_qk(self, s_acc, desc_q0: Int64, desc_q1: Int64, sK_stage: Int32) -> None:
-        qk_k_steps = 8 if self.is_bf16_qk else 4
+        qk_k_steps = 8 if self.cfg.is_bf16_qk else 4
         desc_k0 = make_wgmma_desc(sK_stage, 16, 1024, 1)
         desc_k1 = make_wgmma_desc(sK_stage + Int32(16384), 16, 1024, 1)
         da_list = [
@@ -886,13 +1018,13 @@ class Sm90VcAttentionKernel:
             desc_k0 + Int64(ks * 2) if ks < 4 else desc_k1 + Int64((ks - 4) * 2)
             for ks in range(qk_k_steps)
         ]
-        acc_dtype = Int32 if self.is_int8_qk else Float32
+        acc_dtype = Int32 if self.cfg.is_int8_qk else Float32
         res = _wgmma_ss_ksteps_asm(
             [s_acc[i] for i in range(64)],
             da_list,
             db_list,
             acc_dtype=acc_dtype,
-            kind=self.qk_kind,
+            kind=self.cfg.qk_kind,
         )
         for i in cutlass.range_constexpr(64):
             s_acc[i] = res[i]
@@ -907,8 +1039,9 @@ class Sm90VcAttentionKernel:
         desc_q1: Int64,
         sK_stage: Int32,
         sVt_stage: Int32,
-    ) -> None:
-        qk_k_steps = 8 if self.is_bf16_qk else 4
+        desc_ones: Int64,
+    ) -> tuple[Float32, Float32]:
+        qk_k_steps = 8 if self.cfg.is_bf16_qk else 4
         desc_k0 = make_wgmma_desc(sK_stage, 16, 1024, 1)
         desc_k1 = make_wgmma_desc(sK_stage + Int32(16384), 16, 1024, 1)
         desc_vt = make_wgmma_desc(sVt_stage, 16, 1024, 1)
@@ -921,81 +1054,110 @@ class Sm90VcAttentionKernel:
             for ks in range(qk_k_steps)
         ]
         vt_list = [desc_vt + Int64(vf * 2) for vf in range(4)]
-        s_dtype = Int32 if self.is_int8_qk else Float32
-        out_s, out_o = _wgmma_qk_pv_asm(
+        s_dtype = Int32 if self.cfg.is_int8_qk else Float32
+        out_s, out_o, rsum0, rsum1 = _wgmma_qk_pv_asm(
             [s_acc[i] for i in range(64)],
             [o_regs[i] for i in range(64)],
             da_list,
             db_list,
             [p_regs[i] for i in range(16)],
             vt_list,
+            desc_ones,
             s_dtype=s_dtype,
-            qk_kind=self.qk_kind,
+            qk_kind=self.cfg.qk_kind,
         )
         for i in cutlass.range_constexpr(64):
             s_acc[i] = out_s[i]
             o_regs[i] = out_o[i]
+        return rsum0, rsum1
 
     @cute.jit
     def _issue_pv(
-        self, o_regs, p_regs, sVt_stage: Int32, is_first_pv: cutlass.Constexpr[bool]
-    ) -> None:
+        self,
+        o_regs,
+        p_regs,
+        sVt_stage: Int32,
+        desc_ones: Int64,
+        is_first_pv: cutlass.Constexpr[bool],
+    ) -> tuple[Float32, Float32]:
         desc_vt = make_wgmma_desc(sVt_stage, 16, 1024, 1)
         db_list = [desc_vt + Int64(vf * 2) for vf in range(4)]
-        res = _wgmma_rs_pv_asm(
+        res, rsum0, rsum1 = _wgmma_rs_pv_asm(
             [o_regs[i] for i in range(64)],
             [p_regs[i] for i in range(16)],
             db_list,
+            desc_ones,
             init_zero=is_first_pv,
         )
         for i in cutlass.range_constexpr(64):
             o_regs[i] = res[i]
+        return rsum0, rsum1
 
     @cute.jit
     def _softmax_expcast(
         self,
-        s_f32,
+        s_acc,
         p_out,
         m0: Float32,
         m1: Float32,
         tile_scale: Float32,
-        tile_idx: Int32,
         qlane: Int32,
         is_first: cutlass.Constexpr[bool],
-    ) -> tuple[Float32, Float32, Float32, Float32, Float32, Float32]:
-        if cutlass.const_expr(self.has_tail):
-            if tile_idx == Int32(self.num_total_tiles - 1):
+        apply_tail: cutlass.Constexpr[bool],
+    ) -> tuple[Float32, Float32]:
+        if cutlass.const_expr(self.cfg.is_int8_qk):
+            if cutlass.const_expr(apply_tail):
                 for nt in cutlass.range_constexpr(16):
                     k_even = Int32(nt * 8) + (qlane << Int32(1))
-                    if k_even >= Int32(self.tail_len):
-                        s_f32[nt * 4 + 0] = Float32(-math.inf)
-                        s_f32[nt * 4 + 2] = Float32(-math.inf)
-                    if k_even + Int32(1) >= Int32(self.tail_len):
-                        s_f32[nt * 4 + 1] = Float32(-math.inf)
-                        s_f32[nt * 4 + 3] = Float32(-math.inf)
+                    if k_even >= Int32(self.cfg.tail_len):
+                        s_acc[nt * 4 + 0] = Int32(-2147483648)
+                        s_acc[nt * 4 + 2] = Int32(-2147483648)
+                    if k_even + Int32(1) >= Int32(self.cfg.tail_len):
+                        s_acc[nt * 4 + 1] = Int32(-2147483648)
+                        s_acc[nt * 4 + 3] = Int32(-2147483648)
 
-        lm0 = cute.arch.fmax(s_f32[0], s_f32[1])
-        lm1 = cute.arch.fmax(s_f32[2], s_f32[3])
-        for nt in cutlass.range_constexpr(1, 16):
-            lm0 = cute.arch.fmax(
-                lm0, cute.arch.fmax(s_f32[nt * 4 + 0], s_f32[nt * 4 + 1])
+            lm0_i = max(s_acc[0], s_acc[1])
+            lm1_i = max(s_acc[2], s_acc[3])
+            for nt in cutlass.range_constexpr(1, 16):
+                lm0_i = max(lm0_i, max(s_acc[nt * 4 + 0], s_acc[nt * 4 + 1]))
+                lm1_i = max(lm1_i, max(s_acc[nt * 4 + 2], s_acc[nt * 4 + 3]))
+            tm0 = (
+                Float32(cute.arch.warp_reduction_max(lm0_i, threads_in_group=4))
+                * tile_scale
             )
-            lm1 = cute.arch.fmax(
-                lm1, cute.arch.fmax(s_f32[nt * 4 + 2], s_f32[nt * 4 + 3])
+            tm1 = (
+                Float32(cute.arch.warp_reduction_max(lm1_i, threads_in_group=4))
+                * tile_scale
             )
-        tm0 = cute.arch.warp_reduction_max(lm0, threads_in_group=4) * tile_scale
-        tm1 = cute.arch.warp_reduction_max(lm1, threads_in_group=4) * tile_scale
+        else:
+            if cutlass.const_expr(apply_tail):
+                for nt in cutlass.range_constexpr(16):
+                    k_even = Int32(nt * 8) + (qlane << Int32(1))
+                    if k_even >= Int32(self.cfg.tail_len):
+                        s_acc[nt * 4 + 0] = Float32(-math.inf)
+                        s_acc[nt * 4 + 2] = Float32(-math.inf)
+                    if k_even + Int32(1) >= Int32(self.cfg.tail_len):
+                        s_acc[nt * 4 + 1] = Float32(-math.inf)
+                        s_acc[nt * 4 + 3] = Float32(-math.inf)
+
+            lm0 = cute.arch.fmax(s_acc[0], s_acc[1])
+            lm1 = cute.arch.fmax(s_acc[2], s_acc[3])
+            for nt in cutlass.range_constexpr(1, 16):
+                lm0 = cute.arch.fmax(
+                    lm0, cute.arch.fmax(s_acc[nt * 4 + 0], s_acc[nt * 4 + 1])
+                )
+                lm1 = cute.arch.fmax(
+                    lm1, cute.arch.fmax(s_acc[nt * 4 + 2], s_acc[nt * 4 + 3])
+                )
+            tm0 = cute.arch.warp_reduction_max(lm0, threads_in_group=4) * tile_scale
+            tm1 = cute.arch.warp_reduction_max(lm1, threads_in_group=4) * tile_scale
 
         if cutlass.const_expr(is_first):
             new_m0 = tm0
             new_m1 = tm1
-            acc_scale0 = Float32(1.0)
-            acc_scale1 = Float32(1.0)
         else:
             new_m0 = cute.arch.fmax(m0, tm0)
             new_m1 = cute.arch.fmax(m1, tm1)
-            acc_scale0 = cute.math.exp2(m0 - new_m0, fastmath=True)
-            acc_scale1 = cute.math.exp2(m1 - new_m1, fastmath=True)
 
         code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
         code_bias0 = (Float32(0.0) - new_m0) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
@@ -1005,43 +1167,22 @@ class Sm90VcAttentionKernel:
             VC_EXPCAST_CODE_BIAS
         )
 
-        s0_acc0 = Int32(0)
-        s0_acc1 = Int32(0)
-        s1_acc0 = Int32(0)
-        s1_acc1 = Int32(0)
         for vf in cutlass.range_constexpr(4):
             for half in cutlass.range_constexpr(2):
                 nt0 = vf * 4 + half * 2
                 nt1 = nt0 + 1
-                is_init = (vf == 0) and (half == 0)
-                c0 = s_f32[nt0 * 4 + 0] * code_scale + code_bias0
-                c1 = s_f32[nt0 * 4 + 1] * code_scale + code_bias0
-                c2 = s_f32[nt1 * 4 + 0] * code_scale + code_bias0
-                c3 = s_f32[nt1 * 4 + 1] * code_scale + code_bias0
-                w0, s0_acc0, s0_acc1 = expcast_e4m3_quad_relu(
-                    c0, c1, c2, c3, s0_acc0, s0_acc1, is_init
-                )
-                p_out[vf * 4 + half * 2 + 0] = w0
-                d0 = s_f32[nt0 * 4 + 2] * code_scale + code_bias1
-                d1 = s_f32[nt0 * 4 + 3] * code_scale + code_bias1
-                d2 = s_f32[nt1 * 4 + 2] * code_scale + code_bias1
-                d3 = s_f32[nt1 * 4 + 3] * code_scale + code_bias1
-                w1, s1_acc0, s1_acc1 = expcast_e4m3_quad_relu(
-                    d0, d1, d2, d3, s1_acc0, s1_acc1, is_init
-                )
-                p_out[vf * 4 + half * 2 + 1] = w1
+                c0 = Float32(s_acc[nt0 * 4 + 0]) * code_scale + code_bias0
+                c1 = Float32(s_acc[nt0 * 4 + 1]) * code_scale + code_bias0
+                c2 = Float32(s_acc[nt1 * 4 + 0]) * code_scale + code_bias0
+                c3 = Float32(s_acc[nt1 * 4 + 1]) * code_scale + code_bias0
+                p_out[vf * 4 + half * 2 + 0] = _expcast_e4m3_quad_nosum(c0, c1, c2, c3)
+                d0 = Float32(s_acc[nt0 * 4 + 2]) * code_scale + code_bias1
+                d1 = Float32(s_acc[nt0 * 4 + 3]) * code_scale + code_bias1
+                d2 = Float32(s_acc[nt1 * 4 + 2]) * code_scale + code_bias1
+                d3 = Float32(s_acc[nt1 * 4 + 3]) * code_scale + code_bias1
+                p_out[vf * 4 + half * 2 + 1] = _expcast_e4m3_quad_nosum(d0, d1, d2, d3)
 
-        s0_a, s0_b = f16x2_to_f32x2(s0_acc0)
-        s0_c, s0_d = f16x2_to_f32x2(s0_acc1)
-        s1_a, s1_b = f16x2_to_f32x2(s1_acc0)
-        s1_c, s1_d = f16x2_to_f32x2(s1_acc1)
-        tile_sum0 = cute.arch.warp_reduction_sum(
-            (s0_a + s0_b) + (s0_c + s0_d), threads_in_group=4
-        )
-        tile_sum1 = cute.arch.warp_reduction_sum(
-            (s1_a + s1_b) + (s1_c + s1_d), threads_in_group=4
-        )
-        return new_m0, new_m1, acc_scale0, acc_scale1, tile_sum0, tile_sum1
+        return new_m0, new_m1
 
     @cute.jit
     def _load_mu_tile(
@@ -1056,7 +1197,9 @@ class Sm90VcAttentionKernel:
         hh: Int32,
         tidx: Int32,
     ) -> None:
-        is_mean = ((t & Int32(7)) == Int32(7)) | (t == Int32(self.num_total_tiles - 1))
+        is_mean = ((t & Int32(7)) == Int32(7)) | (
+            t == Int32(self.cfg.num_total_tiles - 1)
+        )
         if is_mean:
             op_idx = t >> Int32(3)
             g_mu = g_mu_base + op_idx
@@ -1069,8 +1212,8 @@ class Sm90VcAttentionKernel:
             mu_base = (
                 Int64(vc_mu.iterator.toint())
                 + (
-                    (Int64(bb) * Int64(self.num_heads) + Int64(hh))
-                    * Int64(self.num_mu_groups)
+                    (Int64(bb) * Int64(self.cfg.num_heads) + Int64(hh))
+                    * Int64(self.cfg.num_mu_groups)
                     + Int64(mu_group)
                 )
                 * Int64(2 * MU_OPERAND_BYTES)
@@ -1106,8 +1249,8 @@ class Sm90VcAttentionKernel:
         tma_atom_v: cute.CopyAtom,
         tma_v: cute.Tensor,
     ) -> None:
-        num_q_tiles = Int32(self.num_q_tiles)
-        num_heads = Int32(self.num_heads)
+        num_q_tiles = Int32(self.cfg.num_q_tiles)
+        num_heads = Int32(self.cfg.num_heads)
         qt = cta_tile % num_q_tiles
         bh = cta_tile // num_q_tiles
         hh = bh % num_heads
@@ -1116,25 +1259,25 @@ class Sm90VcAttentionKernel:
         warp_p = tidx >> Int32(5)
         lane_p = tidx & Int32(31)
 
-        sV_base = smem_base + Int32(self.v_off)
-        sVt_base = smem_base + Int32(self.vt_off)
-        sMu_base = smem_base + Int32(self.mu_off)
-        q_bar = smem_base + Int32(self.q_bar_off)
-        q_empty = smem_base + Int32(self.q_empty_off)
-        k_full = smem_base + Int32(self.k_full_off)
-        k_empty = smem_base + Int32(self.k_empty_off)
-        v_full = smem_base + Int32(self.v_full_off)
-        vt_full = smem_base + Int32(self.vt_full_off)
-        vt_empty = smem_base + Int32(self.vt_empty_off)
-        mu_full = smem_base + Int32(self.mu_full_off)
-        mu_empty = smem_base + Int32(self.mu_empty_off)
+        sV_base = smem_base + Int32(self.smem["v"])
+        sVt_base = smem_base + Int32(self.smem["vt"])
+        sMu_base = smem_base + Int32(self.smem["mu"])
+        q_bar = smem_base + Int32(self.smem["q_bar"])
+        q_empty = smem_base + Int32(self.smem["q_empty"])
+        k_full = smem_base + Int32(self.smem["k_full"])
+        k_empty = smem_base + Int32(self.smem["k_empty"])
+        v_full = smem_base + Int32(self.smem["v_full"])
+        vt_full = smem_base + Int32(self.smem["vt_full"])
+        vt_empty = smem_base + Int32(self.smem["vt_empty"])
+        mu_full = smem_base + Int32(self.smem["mu_full"])
+        mu_empty = smem_base + Int32(self.smem["mu_empty"])
 
         if tile_iter > Int32(0):
             mbar_wait(q_empty, (tile_iter - Int32(1)) & Int32(1))
 
-        if cutlass.const_expr(self.is_bf16_qk):
+        if cutlass.const_expr(self.cfg.is_bf16_qk):
             sQ_view = cute.make_tensor(
-                sp + self.q_off,
+                sp + self.smem["q"],
                 cute.make_composed_layout(
                     cute.make_swizzle(3, 4, 3),
                     0,
@@ -1152,13 +1295,13 @@ class Sm90VcAttentionKernel:
                 cute.group_modes(gQ_view, 0, 3),
             )
             sK_view = cute.make_tensor(
-                sp + self.k_off,
+                sp + self.smem["k"],
                 cute.make_composed_layout(
                     cute.make_swizzle(3, 4, 3),
                     0,
                     cute.make_layout(
                         (128, KT, 2, self.k_stages),
-                        stride=(1, 128, 16384, self.k_stage_bytes),
+                        stride=(1, 128, 16384, self.cfg.k_stage_bytes),
                     ),
                 ),
             )
@@ -1174,7 +1317,7 @@ class Sm90VcAttentionKernel:
             )
         else:
             sQ_view = cute.make_tensor(
-                sp + self.q_off,
+                sp + self.smem["q"],
                 cute.make_composed_layout(
                     cute.make_swizzle(3, 4, 3),
                     0,
@@ -1190,13 +1333,13 @@ class Sm90VcAttentionKernel:
                 cute.group_modes(gQ_view, 0, 2),
             )
             sK_view = cute.make_tensor(
-                sp + self.k_off,
+                sp + self.smem["k"],
                 cute.make_composed_layout(
                     cute.make_swizzle(3, 4, 3),
                     0,
                     cute.make_layout(
                         (128, KT, self.k_stages),
-                        stride=(1, 128, self.k_stage_bytes),
+                        stride=(1, 128, self.cfg.k_stage_bytes),
                     ),
                 ),
             )
@@ -1210,7 +1353,7 @@ class Sm90VcAttentionKernel:
             )
 
         sV_view = cute.make_tensor(
-            sp + self.v_off,
+            sp + self.smem["v"],
             cute.make_composed_layout(
                 cute.make_swizzle(3, 4, 3),
                 0,
@@ -1229,20 +1372,20 @@ class Sm90VcAttentionKernel:
             cute.group_modes(gV_view, 0, 2),
         )
 
-        q_bar_ptr = cute.recast_ptr(sp + self.q_bar_off, dtype=Int64)
-        k_full_ptr = cute.recast_ptr(sp + self.k_full_off, dtype=Int64)
-        v_full_ptr = cute.recast_ptr(sp + self.v_full_off, dtype=Int64)
+        q_bar_ptr = cute.recast_ptr(sp + self.smem["q_bar"], dtype=Int64)
+        k_full_ptr = cute.recast_ptr(sp + self.smem["k_full"], dtype=Int64)
+        v_full_ptr = cute.recast_ptr(sp + self.smem["v_full"], dtype=Int64)
 
         if warp_p == Int32(0):
             if lane_p == Int32(0):
                 cute.arch.mbarrier_arrive_and_expect_tx(
                     cute.make_ptr(Int64, q_bar, cutlass.AddressSpace.smem),
-                    self.q_bytes,
+                    self.cfg.k_stage_bytes,
                 )
             cute.copy(tma_atom_q, tQgQ, tQsQ, tma_bar_ptr=q_bar_ptr)
 
-        g_t_base = tile_iter * Int32(self.num_total_tiles)
-        g_mu_base = tile_iter * Int32(self.num_mu_ops)
+        g_t_base = tile_iter * Int32(self.cfg.num_total_tiles)
+        g_mu_base = tile_iter * Int32(self.cfg.num_mu_ops)
         n_stages = Int32(self.k_stages)
 
         if cutlass.const_expr(self.v_stages == 2):
@@ -1262,7 +1405,7 @@ class Sm90VcAttentionKernel:
                             k_full + ks0 * Int32(8),
                             cutlass.AddressSpace.smem,
                         ),
-                        self.k_stage_bytes,
+                        self.cfg.k_stage_bytes,
                     )
                 cute.copy(
                     tma_atom_k,
@@ -1296,7 +1439,7 @@ class Sm90VcAttentionKernel:
                 ks_n = Int32(0)
                 kpar_n = kpar_n ^ Int32(1)
 
-            for t in cutlass.range(0, self.num_total_tiles, unroll=1):
+            for t in cutlass.range(0, self.cfg.num_total_tiles, unroll=1):
                 g_t = g_t_base + t
                 vs = g_t & Int32(1)
                 v_par = (g_t >> Int32(1)) & Int32(1)
@@ -1305,7 +1448,7 @@ class Sm90VcAttentionKernel:
                 # overlaps with transposing V(t) -> Vt(t).
                 t_next = t + Int32(1)
                 if warp_p == Int32(0):
-                    if t_next < Int32(self.num_total_tiles):
+                    if t_next < Int32(self.cfg.num_total_tiles):
                         g_n = g_t + Int32(1)
                         vs_n = g_n & Int32(1)
                         if g_n >= n_stages:
@@ -1317,7 +1460,7 @@ class Sm90VcAttentionKernel:
                                     k_full + ks_n * Int32(8),
                                     cutlass.AddressSpace.smem,
                                 ),
-                                self.k_stage_bytes,
+                                self.cfg.k_stage_bytes,
                             )
                         cute.copy(
                             tma_atom_k,
@@ -1354,7 +1497,7 @@ class Sm90VcAttentionKernel:
                 if tidx == Int32(0):
                     mbar_arrive(vt_full + vts * Int32(8))
 
-                if cutlass.const_expr(self.demean):
+                if cutlass.const_expr(self.cfg.demean):
                     self._load_mu_tile(
                         vc_mu, sMu_base, mu_full, mu_empty, t, g_mu_base, bb, hh, tidx
                     )
@@ -1368,7 +1511,7 @@ class Sm90VcAttentionKernel:
         else:
             # Single sV buffer (BF16 QK with sO_acc): finish sV transpose before
             # launching the next V TMA into sV[0].
-            for t in cutlass.range(0, self.num_total_tiles, unroll=1):
+            for t in cutlass.range(0, self.cfg.num_total_tiles, unroll=1):
                 g_t = g_t_base + t
                 ks = g_t & Int32(1)
                 v_par = g_t & Int32(1)
@@ -1384,7 +1527,7 @@ class Sm90VcAttentionKernel:
                                 k_full + ks * Int32(8),
                                 cutlass.AddressSpace.smem,
                             ),
-                            self.k_stage_bytes,
+                            self.cfg.k_stage_bytes,
                         )
                     cute.copy(
                         tma_atom_k,
@@ -1414,10 +1557,186 @@ class Sm90VcAttentionKernel:
                 if tidx == Int32(0):
                     mbar_arrive(vt_full + vts * Int32(8))
 
-                if cutlass.const_expr(self.demean):
+                if cutlass.const_expr(self.cfg.demean):
                     self._load_mu_tile(
                         vc_mu, sMu_base, mu_full, mu_empty, t, g_mu_base, bb, hh, tidx
                     )
+
+    @cute.jit
+    def _step_consumer_tile(
+        self,
+        t: Int32,
+        ks: Int32,
+        k_par: Int32,
+        vts: Int32,
+        vt_par: Int32,
+        g_mu_base: Int32,
+        hh: Int32,
+        k_scale_base: Int32,
+        row_scale: Float32,
+        vc_k_scale: cute.Tensor | None,
+        s_acc,
+        o_regs,
+        p_regs,
+        desc_q0: Int64,
+        desc_q1: Int64,
+        desc_ones: Int64,
+        sK_base: Int32,
+        sVt_base: Int32,
+        sMu_base: Int32,
+        sO_acc_base: Int32,
+        k_full: Int32,
+        k_empty: Int32,
+        vt_full: Int32,
+        vt_empty: Int32,
+        mu_full: Int32,
+        mu_empty: Int32,
+        tidx_c: Int32,
+        lane_in_wg: Int32,
+        qlane: Int32,
+        m0: Float32,
+        m1: Float32,
+        m0_acc: Float32,
+        m1_acc: Float32,
+        row_sum0: Float32,
+        row_sum1: Float32,
+        ms0_lo: Float32,
+        ms1_lo: Float32,
+        ms0_hi: Float32,
+        ms1_hi: Float32,
+        apply_tail: cutlass.Constexpr[bool],
+    ) -> tuple[
+        Float32,
+        Float32,
+        Float32,
+        Float32,
+        Float32,
+        Float32,
+        Float32,
+        Float32,
+        Float32,
+        Float32,
+    ]:
+        tm1 = t - Int32(1)
+        tile_scale = row_scale
+        if cutlass.const_expr(self.cfg.is_qk8):
+            tile_scale = row_scale * Float32(vc_k_scale[(hh, k_scale_base + t)])
+
+        mbar_wait(k_full + ks * Int32(8), k_par)
+        mbar_wait(vt_full + vts * Int32(8), vt_par)
+        sK_cur = sK_base + ks * Int32(self.cfg.k_stage_bytes)
+        sVt_cur = sVt_base + vts * Int32(V_STAGE_BYTES)
+
+        rsum0, rsum1 = self._issue_qk_and_pv(
+            s_acc, o_regs, p_regs, desc_q0, desc_q1, sK_cur, sVt_cur, desc_ones
+        )
+
+        cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+        if lane_in_wg == Int32(0):
+            mbar_arrive(k_empty + ks * Int32(8))
+            mbar_arrive(vt_empty + vts * Int32(8))
+
+        if cutlass.const_expr(self.cfg.demean):
+            if (tm1 >= Int32(8)) & ((tm1 & Int32(7)) == Int32(0)):
+                g_mu = g_mu_base + ((tm1 >> Int32(3)) - Int32(1))
+                mu_ms = g_mu & Int32(1)
+                mu_par = (g_mu >> Int32(1)) & Int32(1)
+                mbar_wait(mu_full + mu_ms * Int32(8), mu_par)
+                ma0 = split_bf16_hi_lo_word(ms0_lo)
+                ma1 = split_bf16_hi_lo_word(ms1_lo)
+                ma2 = split_bf16_hi_lo_word(ms0_hi)
+                ma3 = split_bf16_hi_lo_word(ms1_hi)
+                desc_mu = make_wgmma_desc(
+                    sMu_base + mu_ms * Int32(MU_OPERAND_BYTES), 128, 256, 0
+                )
+                ptx_wgmma_rs(o_regs, ma0, ma1, ma2, ma3, desc_mu, "bf16", 1)
+                cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+                if lane_in_wg == Int32(0):
+                    mbar_arrive(mu_empty + mu_ms * Int32(8))
+                ms0_lo = Float32(0.0)
+                ms1_lo = Float32(0.0)
+                ms0_hi = Float32(0.0)
+                ms1_hi = Float32(0.0)
+            slot_in_8 = tm1 & Int32(7)
+            if slot_in_8 == qlane:
+                ms0_lo = rsum0
+                ms1_lo = rsum1
+            if slot_in_8 == qlane + Int32(4):
+                ms0_hi = rsum0
+                ms1_hi = rsum1
+
+        if cutlass.const_expr(self.cfg.repair_tiles > 0):
+            is_repair = (tm1 >= Int32(self.cfg.num_whole)) & (
+                tm1 < Int32(self.cfg.num_whole + self.cfg.repair_tiles)
+            )
+            if not is_repair:
+                row_sum0 = row_sum0 + rsum0
+                row_sum1 = row_sum1 + rsum1
+        else:
+            row_sum0 = row_sum0 + rsum0
+            row_sum1 = row_sum1 + rsum1
+
+        if cutlass.const_expr(self.use_o_acc and not apply_tail):
+            if (tm1 > Int32(0)) & ((tm1 & Int32(SM90_O_FLUSH_PERIOD - 1)) == Int32(0)):
+                if tm1 == Int32(SM90_O_FLUSH_PERIOD):
+                    for idx in cutlass.range(64, unroll_full=True):
+                        cutlass.inttoptr(
+                            sO_acc_base + (Int32(idx) * Int32(256) + tidx_c) * Int32(4),
+                            mem_space=3,
+                            dtype=Float32,
+                        ).store(o_regs[idx], alignment=4)
+                else:
+                    fs0 = cute.math.exp2(m0_acc - m0, fastmath=True)
+                    fs1 = cute.math.exp2(m1_acc - m1, fastmath=True)
+                    for df in cutlass.range_constexpr(16):
+                        for e in cutlass.range_constexpr(4):
+                            idx = df * 4 + e
+                            addr = sO_acc_base + (
+                                Int32(idx) * Int32(256) + tidx_c
+                            ) * Int32(4)
+                            prev = cutlass.inttoptr(
+                                addr, mem_space=3, dtype=Float32
+                            ).load(alignment=4)
+                            fs = fs0 if e < 2 else fs1
+                            cutlass.inttoptr(addr, mem_space=3, dtype=Float32).store(
+                                prev * fs + o_regs[idx], alignment=4
+                            )
+                m0_acc = m0
+                m1_acc = m1
+                o_regs.fill(0.0)
+
+        new_m0, new_m1 = self._softmax_expcast(
+            s_acc, p_regs, m0, m1, tile_scale, qlane, False, apply_tail
+        )
+
+        if cute.arch.vote_any_sync((new_m0 != m0) | (new_m1 != m1)):
+            acc_scale0 = cute.math.exp2(m0 - new_m0, fastmath=True)
+            acc_scale1 = cute.math.exp2(m1 - new_m1, fastmath=True)
+            for df in cutlass.range_constexpr(16):
+                o_regs[df * 4 + 0] = o_regs[df * 4 + 0] * acc_scale0
+                o_regs[df * 4 + 1] = o_regs[df * 4 + 1] * acc_scale0
+                o_regs[df * 4 + 2] = o_regs[df * 4 + 2] * acc_scale1
+                o_regs[df * 4 + 3] = o_regs[df * 4 + 3] * acc_scale1
+            row_sum0 = row_sum0 * acc_scale0
+            row_sum1 = row_sum1 * acc_scale1
+            if cutlass.const_expr(self.cfg.demean):
+                ms0_lo = ms0_lo * acc_scale0
+                ms0_hi = ms0_hi * acc_scale0
+                ms1_lo = ms1_lo * acc_scale1
+                ms1_hi = ms1_hi * acc_scale1
+
+        return (
+            new_m0,
+            new_m1,
+            m0_acc,
+            m1_acc,
+            row_sum0,
+            row_sum1,
+            ms0_lo,
+            ms1_lo,
+            ms0_hi,
+            ms1_hi,
+        )
 
     @cute.jit
     def _run_consumer_tile(
@@ -1433,8 +1752,8 @@ class Sm90VcAttentionKernel:
         vc_q_scale: cute.Tensor | None,
         vc_k_scale: cute.Tensor | None,
     ) -> None:
-        num_q_tiles = Int32(self.num_q_tiles)
-        num_heads = Int32(self.num_heads)
+        num_q_tiles = Int32(self.cfg.num_q_tiles)
+        num_heads = Int32(self.cfg.num_heads)
         qt = cta_tile % num_q_tiles
         bh = cta_tile // num_q_tiles
         hh = bh % num_heads
@@ -1448,37 +1767,38 @@ class Sm90VcAttentionKernel:
         g = lane >> Int32(2)
         qlane = lane & Int32(3)
 
-        sQ_base = smem_base + Int32(self.q_off)
-        sK_base = smem_base + Int32(self.k_off)
-        sVt_base = smem_base + Int32(self.vt_off)
-        sMu_base = smem_base + Int32(self.mu_off)
-        sO_acc_base = smem_base + Int32(self.o_acc_off)
-        q_bar = smem_base + Int32(self.q_bar_off)
-        q_empty = smem_base + Int32(self.q_empty_off)
-        k_full = smem_base + Int32(self.k_full_off)
-        k_empty = smem_base + Int32(self.k_empty_off)
-        vt_full = smem_base + Int32(self.vt_full_off)
-        vt_empty = smem_base + Int32(self.vt_empty_off)
-        mu_full = smem_base + Int32(self.mu_full_off)
-        mu_empty = smem_base + Int32(self.mu_empty_off)
+        sQ_base = smem_base + Int32(self.smem["q"])
+        sK_base = smem_base + Int32(self.smem["k"])
+        sVt_base = smem_base + Int32(self.smem["vt"])
+        sMu_base = smem_base + Int32(self.smem["mu"])
+        sO_acc_base = smem_base + Int32(self.smem["o_acc"])
+        q_bar = smem_base + Int32(self.smem["q_bar"])
+        q_empty = smem_base + Int32(self.smem["q_empty"])
+        k_full = smem_base + Int32(self.smem["k_full"])
+        k_empty = smem_base + Int32(self.smem["k_empty"])
+        vt_full = smem_base + Int32(self.smem["vt_full"])
+        vt_empty = smem_base + Int32(self.smem["vt_empty"])
+        mu_full = smem_base + Int32(self.smem["mu_full"])
+        mu_empty = smem_base + Int32(self.smem["mu_empty"])
 
         row_scale = scale_log2
-        if cutlass.const_expr(self.is_qk8):
+        if cutlass.const_expr(self.cfg.is_qk8):
             q_slot = bb * num_q_tiles + qt
             row_scale = row_scale * Float32(vc_q_scale[(hh, q_slot)])
-        k_scale_base = bb * Int32(self.num_total_tiles)
+        k_scale_base = bb * Int32(self.cfg.num_total_tiles)
 
         q_wg_off = wg_c * Int32(8192)
         desc_q0 = make_wgmma_desc(sQ_base + q_wg_off, 16, 1024, 1)
         desc_q1 = make_wgmma_desc(sQ_base + Int32(16384) + q_wg_off, 16, 1024, 1)
+        desc_ones = make_wgmma_desc(smem_base + Int32(self.smem["ones"]), 16, 256, 0)
 
         o_regs = cute.make_rmem_tensor(cute.make_layout(64), Float32)
         o_regs.fill(0.0)
         p_regs = cute.make_rmem_tensor(cute.make_layout(16), Int32)
-        p_next = cute.make_rmem_tensor(cute.make_layout(16), Int32)
-        s_f32 = cute.make_rmem_tensor(cute.make_layout(64), Float32)
-        if cutlass.const_expr(self.is_int8_qk):
-            s_i32 = cute.make_rmem_tensor(cute.make_layout(64), Int32)
+        if cutlass.const_expr(self.cfg.is_int8_qk):
+            s_acc = cute.make_rmem_tensor(cute.make_layout(64), Int32)
+        else:
+            s_acc = cute.make_rmem_tensor(cute.make_layout(64), Float32)
 
         m0 = Float32(-math.inf)
         m1 = Float32(-math.inf)
@@ -1491,61 +1811,38 @@ class Sm90VcAttentionKernel:
         ms0_hi = Float32(0.0)
         ms1_hi = Float32(0.0)
 
-        g_t_base = tile_iter * Int32(self.num_total_tiles)
-        g_mu_base = tile_iter * Int32(self.num_mu_ops)
+        g_t_base = tile_iter * Int32(self.cfg.num_total_tiles)
+        g_mu_base = tile_iter * Int32(self.cfg.num_mu_ops)
         n_stages = Int32(self.k_stages)
 
-        # Prologue: QK(0) + Softmax(0).
+        # Prologue: QK(0) + ExpCast(0).
         mbar_wait(q_bar, tile_iter & Int32(1))
         ks0 = Int32(Uint32(g_t_base) % Uint32(self.k_stages))
         k_par0 = Int32(Uint32(g_t_base) // Uint32(self.k_stages)) & Int32(1)
         mbar_wait(k_full + ks0 * Int32(8), k_par0)
 
-        if wg_c == Int32(1):
-            cute.arch.inline_ptx("bar.sync 4, 256;")
-        if cutlass.const_expr(self.is_int8_qk):
-            self._issue_qk(
-                s_i32, desc_q0, desc_q1, sK_base + ks0 * Int32(self.k_stage_bytes)
-            )
-        else:
-            self._issue_qk(
-                s_f32, desc_q0, desc_q1, sK_base + ks0 * Int32(self.k_stage_bytes)
-            )
-        if wg_c == Int32(0):
-            cute.arch.inline_ptx("bar.arrive 4, 256;")
-        else:
-            cute.arch.inline_ptx("bar.arrive 3, 256;")
-
+        self._issue_qk(
+            s_acc, desc_q0, desc_q1, sK_base + ks0 * Int32(self.cfg.k_stage_bytes)
+        )
         cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
         if lane_in_wg == Int32(0):
             mbar_arrive(k_empty + ks0 * Int32(8))
 
-        if cutlass.const_expr(self.is_int8_qk):
-            for idx in cutlass.range(64, unroll_full=True):
-                s_f32[idx] = Float32(s_i32[idx])
-
         ts0 = row_scale
-        if cutlass.const_expr(self.is_qk8):
+        if cutlass.const_expr(self.cfg.is_qk8):
             ts0 = row_scale * Float32(vc_k_scale[(hh, k_scale_base)])
-        m0, m1, _, _, tsum0, tsum1 = self._softmax_expcast(
-            s_f32, p_regs, m0, m1, ts0, Int32(0), qlane, True
+        m0, m1 = self._softmax_expcast(
+            s_acc,
+            p_regs,
+            m0,
+            m1,
+            ts0,
+            qlane,
+            True,
+            self.cfg.has_tail and (self.cfg.num_total_tiles == 1),
         )
 
-        if cutlass.const_expr(self.repair_tiles > 0):
-            if Int32(self.num_whole) > Int32(0):
-                row_sum0 = tsum0
-                row_sum1 = tsum1
-        else:
-            row_sum0 = tsum0
-            row_sum1 = tsum1
-
-        if cutlass.const_expr(self.demean):
-            if qlane == Int32(0):
-                ms0_lo = tsum0
-                ms1_lo = tsum1
-
-        # Main ping-pong loop: wait K(t) and Vt(t-1) before taking the turn,
-        # then issue QK(t) and PV(t-1) back-to-back with zero intervening waits.
+        # Main loop (tail tile peeled out when has_tail so mainloop has no tail mask).
         vts = ks0
         vt_par = k_par0
         ks = ks0 + Int32(1)
@@ -1554,149 +1851,66 @@ class Sm90VcAttentionKernel:
             ks = Int32(0)
             k_par = k_par ^ Int32(1)
 
-        for t in cutlass.range(1, self.num_total_tiles, unroll=1):
-            tm1 = t - Int32(1)
+        num_body_tiles = (
+            self.cfg.num_total_tiles - 1
+            if (self.cfg.has_tail and self.cfg.num_total_tiles > 1)
+            else self.cfg.num_total_tiles
+        )
 
-            tile_scale = row_scale
-            if cutlass.const_expr(self.is_qk8):
-                tile_scale = row_scale * Float32(vc_k_scale[(hh, k_scale_base + t)])
-
-            mbar_wait(k_full + ks * Int32(8), k_par)
-            mbar_wait(vt_full + vts * Int32(8), vt_par)
-            sK_cur = sK_base + ks * Int32(self.k_stage_bytes)
-            sVt_cur = sVt_base + vts * Int32(V_STAGE_BYTES)
-
-            if wg_c == Int32(0):
-                cute.arch.inline_ptx("bar.sync 3, 256;")
-            else:
-                cute.arch.inline_ptx("bar.sync 4, 256;")
-
-            if cutlass.const_expr(self.is_int8_qk):
-                self._issue_qk_and_pv(
-                    s_i32, o_regs, p_regs, desc_q0, desc_q1, sK_cur, sVt_cur
-                )
-            else:
-                self._issue_qk_and_pv(
-                    s_f32, o_regs, p_regs, desc_q0, desc_q1, sK_cur, sVt_cur
-                )
-
-            if wg_c == Int32(0):
-                cute.arch.inline_ptx("bar.arrive 4, 256;")
-            else:
-                cute.arch.inline_ptx("bar.arrive 3, 256;")
-
-            # Wait for QK(t) only while PV(t-1) runs on Tensor Cores.
-            cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 1;")
-            if lane_in_wg == Int32(0):
-                mbar_arrive(k_empty + ks * Int32(8))
-
-            if cutlass.const_expr(self.is_int8_qk):
-                for idx in cutlass.range(64, unroll_full=True):
-                    s_f32[idx] = Float32(s_i32[idx])
-
-            new_m0, new_m1, acc_scale0, acc_scale1, tsum0, tsum1 = (
-                self._softmax_expcast(
-                    s_f32, p_next, m0, m1, tile_scale, t, qlane, False
-                )
+        for t in cutlass.range(1, num_body_tiles, unroll=1):
+            (
+                m0,
+                m1,
+                m0_acc,
+                m1_acc,
+                row_sum0,
+                row_sum1,
+                ms0_lo,
+                ms1_lo,
+                ms0_hi,
+                ms1_hi,
+            ) = self._step_consumer_tile(
+                t,
+                ks,
+                k_par,
+                vts,
+                vt_par,
+                g_mu_base,
+                hh,
+                k_scale_base,
+                row_scale,
+                vc_k_scale,
+                s_acc,
+                o_regs,
+                p_regs,
+                desc_q0,
+                desc_q1,
+                desc_ones,
+                sK_base,
+                sVt_base,
+                sMu_base,
+                sO_acc_base,
+                k_full,
+                k_empty,
+                vt_full,
+                vt_empty,
+                mu_full,
+                mu_empty,
+                tidx_c,
+                lane_in_wg,
+                qlane,
+                m0,
+                m1,
+                m0_acc,
+                m1_acc,
+                row_sum0,
+                row_sum1,
+                ms0_lo,
+                ms1_lo,
+                ms0_hi,
+                ms1_hi,
+                False,
             )
-
-            _wgmma_wait_group_0_keep([p_regs[i] for i in range(16)])
-            if lane_in_wg == Int32(0):
-                mbar_arrive(vt_empty + vts * Int32(8))
-
-            if cutlass.const_expr(self.demean):
-                if (tm1 & Int32(7)) == Int32(7):
-                    g_mu = g_mu_base + (tm1 >> Int32(3))
-                    ms = g_mu & Int32(1)
-                    mu_par = (g_mu >> Int32(1)) & Int32(1)
-                    mbar_wait(mu_full + ms * Int32(8), mu_par)
-                    ma0 = split_bf16_hi_lo_word(ms0_lo)
-                    ma1 = split_bf16_hi_lo_word(ms1_lo)
-                    ma2 = split_bf16_hi_lo_word(ms0_hi)
-                    ma3 = split_bf16_hi_lo_word(ms1_hi)
-                    desc_mu = make_wgmma_desc(
-                        sMu_base + ms * Int32(MU_OPERAND_BYTES), 128, 256, 0
-                    )
-                    ptx_wgmma_rs(o_regs, ma0, ma1, ma2, ma3, desc_mu, "bf16", 1)
-                    cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
-                    if lane_in_wg == Int32(0):
-                        mbar_arrive(mu_empty + ms * Int32(8))
-                    ms0_lo = Float32(0.0)
-                    ms1_lo = Float32(0.0)
-                    ms0_hi = Float32(0.0)
-                    ms1_hi = Float32(0.0)
-
-            if cutlass.const_expr(self.use_o_acc):
-                if (tm1 & Int32(SM90_O_FLUSH_PERIOD - 1)) == Int32(
-                    SM90_O_FLUSH_PERIOD - 1
-                ):
-                    if tm1 == Int32(SM90_O_FLUSH_PERIOD - 1):
-                        for idx in cutlass.range(64, unroll_full=True):
-                            cutlass.inttoptr(
-                                sO_acc_base
-                                + (Int32(idx) * Int32(256) + tidx_c) * Int32(4),
-                                mem_space=3,
-                                dtype=Float32,
-                            ).store(o_regs[idx], alignment=4)
-                    else:
-                        fs0 = cute.math.exp2(m0_acc - m0, fastmath=True)
-                        fs1 = cute.math.exp2(m1_acc - m1, fastmath=True)
-                        for df in cutlass.range_constexpr(16):
-                            for e in cutlass.range_constexpr(4):
-                                idx = df * 4 + e
-                                addr = sO_acc_base + (
-                                    Int32(idx) * Int32(256) + tidx_c
-                                ) * Int32(4)
-                                prev = cutlass.inttoptr(
-                                    addr, mem_space=3, dtype=Float32
-                                ).load(alignment=4)
-                                fs = fs0 if e < 2 else fs1
-                                cutlass.inttoptr(
-                                    addr, mem_space=3, dtype=Float32
-                                ).store(prev * fs + o_regs[idx], alignment=4)
-                    m0_acc = m0
-                    m1_acc = m1
-                    o_regs.fill(0.0)
-
-            if cute.arch.vote_any_sync((new_m0 != m0) | (new_m1 != m1)):
-                for df in cutlass.range_constexpr(16):
-                    o_regs[df * 4 + 0] = o_regs[df * 4 + 0] * acc_scale0
-                    o_regs[df * 4 + 1] = o_regs[df * 4 + 1] * acc_scale0
-                    o_regs[df * 4 + 2] = o_regs[df * 4 + 2] * acc_scale1
-                    o_regs[df * 4 + 3] = o_regs[df * 4 + 3] * acc_scale1
-                row_sum0 = row_sum0 * acc_scale0
-                row_sum1 = row_sum1 * acc_scale1
-                if cutlass.const_expr(self.demean):
-                    ms0_lo = ms0_lo * acc_scale0
-                    ms0_hi = ms0_hi * acc_scale0
-                    ms1_lo = ms1_lo * acc_scale1
-                    ms1_hi = ms1_hi * acc_scale1
-
-            if cutlass.const_expr(self.repair_tiles > 0):
-                is_repair = (t >= Int32(self.num_whole)) & (
-                    t < Int32(self.num_whole + self.repair_tiles)
-                )
-                if not is_repair:
-                    row_sum0 = row_sum0 + tsum0
-                    row_sum1 = row_sum1 + tsum1
-            else:
-                row_sum0 = row_sum0 + tsum0
-                row_sum1 = row_sum1 + tsum1
-
-            if cutlass.const_expr(self.demean):
-                slot_in_8 = t & Int32(7)
-                if slot_in_8 == qlane:
-                    ms0_lo = tsum0
-                    ms1_lo = tsum1
-                if slot_in_8 == qlane + Int32(4):
-                    ms0_hi = tsum0
-                    ms1_hi = tsum1
-
-            m0 = new_m0
-            m1 = new_m1
-            for idx in cutlass.range_constexpr(16):
-                p_regs[idx] = p_next[idx]
-
             vts = ks
             vt_par = k_par
             ks = ks + Int32(1)
@@ -1704,25 +1918,125 @@ class Sm90VcAttentionKernel:
                 ks = Int32(0)
                 k_par = k_par ^ Int32(1)
 
-        # Tail: PV(N - 1) and final tile-mean restoration.
+        # Peeled tail tile (t = N - 1) when seq_len_kv is not a multiple of 128.
+        if cutlass.const_expr(self.cfg.has_tail and self.cfg.num_total_tiles > 1):
+            (
+                m0,
+                m1,
+                m0_acc,
+                m1_acc,
+                row_sum0,
+                row_sum1,
+                ms0_lo,
+                ms1_lo,
+                ms0_hi,
+                ms1_hi,
+            ) = self._step_consumer_tile(
+                Int32(self.cfg.num_total_tiles - 1),
+                ks,
+                k_par,
+                vts,
+                vt_par,
+                g_mu_base,
+                hh,
+                k_scale_base,
+                row_scale,
+                vc_k_scale,
+                s_acc,
+                o_regs,
+                p_regs,
+                desc_q0,
+                desc_q1,
+                desc_ones,
+                sK_base,
+                sVt_base,
+                sMu_base,
+                sO_acc_base,
+                k_full,
+                k_empty,
+                vt_full,
+                vt_empty,
+                mu_full,
+                mu_empty,
+                tidx_c,
+                lane_in_wg,
+                qlane,
+                m0,
+                m1,
+                m0_acc,
+                m1_acc,
+                row_sum0,
+                row_sum1,
+                ms0_lo,
+                ms1_lo,
+                ms0_hi,
+                ms1_hi,
+                True,
+            )
+            vts = ks
+            vt_par = k_par
+
+        # Tail: PV(N - 1), final row-sum, and tile-mean restoration.
         vts_last = vts
         vt_par_last = vt_par
         mbar_wait(vt_full + vts_last * Int32(8), vt_par_last)
-        if wg_c == Int32(0):
-            cute.arch.inline_ptx("bar.sync 3, 256;")
-        else:
-            cute.arch.inline_ptx("bar.sync 4, 256;")
-        self._issue_pv(
-            o_regs, p_regs, sVt_base + vts_last * Int32(V_STAGE_BYTES), False
+        rsum0_last, rsum1_last = self._issue_pv(
+            o_regs,
+            p_regs,
+            sVt_base + vts_last * Int32(V_STAGE_BYTES),
+            desc_ones,
+            False,
         )
-        if wg_c == Int32(0):
-            cute.arch.inline_ptx("bar.arrive 4, 256;")
         cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
         if lane_in_wg == Int32(0):
             mbar_arrive(vt_empty + vts_last * Int32(8))
 
-        if cutlass.const_expr(self.demean):
-            g_mu_last = g_mu_base + Int32((self.num_total_tiles - 1) >> 3)
+        tm1_last = Int32(self.cfg.num_total_tiles - 1)
+        if cutlass.const_expr(self.cfg.repair_tiles > 0):
+            is_repair_last = (tm1_last >= Int32(self.cfg.num_whole)) & (
+                tm1_last < Int32(self.cfg.num_whole + self.cfg.repair_tiles)
+            )
+            if not is_repair_last:
+                row_sum0 = row_sum0 + rsum0_last
+                row_sum1 = row_sum1 + rsum1_last
+        else:
+            row_sum0 = row_sum0 + rsum0_last
+            row_sum1 = row_sum1 + rsum1_last
+
+        if cutlass.const_expr(self.cfg.demean):
+            if cutlass.const_expr(
+                self.cfg.num_total_tiles >= 9
+                and ((self.cfg.num_total_tiles - 1) & 7) == 0
+            ):
+                g_mu_prev = g_mu_base + Int32(((self.cfg.num_total_tiles - 1) >> 3) - 1)
+                ms_prev = g_mu_prev & Int32(1)
+                mu_par_prev = (g_mu_prev >> Int32(1)) & Int32(1)
+                mbar_wait(mu_full + ms_prev * Int32(8), mu_par_prev)
+                ma0 = split_bf16_hi_lo_word(ms0_lo)
+                ma1 = split_bf16_hi_lo_word(ms1_lo)
+                ma2 = split_bf16_hi_lo_word(ms0_hi)
+                ma3 = split_bf16_hi_lo_word(ms1_hi)
+                desc_mu = make_wgmma_desc(
+                    sMu_base + ms_prev * Int32(MU_OPERAND_BYTES), 128, 256, 0
+                )
+                ptx_wgmma_rs(o_regs, ma0, ma1, ma2, ma3, desc_mu, "bf16", 1)
+                cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
+                if lane_in_wg == Int32(0):
+                    mbar_arrive(mu_empty + ms_prev * Int32(8))
+                ms0_lo = Float32(0.0)
+                ms1_lo = Float32(0.0)
+                ms0_hi = Float32(0.0)
+                ms1_hi = Float32(0.0)
+
+            slot_last = tm1_last & Int32(7)
+            if slot_last == qlane:
+                ms0_lo = rsum0_last
+                ms1_lo = rsum1_last
+            if slot_last == qlane + Int32(4):
+                ms0_hi = rsum0_last
+                ms1_hi = rsum1_last
+
+            g_mu_last = g_mu_base + Int32((self.cfg.num_total_tiles - 1) >> 3)
             ms_last = g_mu_last & Int32(1)
             mu_par_last = (g_mu_last >> Int32(1)) & Int32(1)
             mbar_wait(mu_full + ms_last * Int32(8), mu_par_last)
@@ -1767,9 +2081,9 @@ class Sm90VcAttentionKernel:
             qt,
             hh,
             bb,
-            num_heads=self.num_heads,
-            seq_len_q=self.seq_len_q,
-            out_is_bf16=self.out_is_bf16,
+            num_heads=self.cfg.num_heads,
+            seq_len_q=self.cfg.seq_len_q,
+            out_is_bf16=self.cfg.out_is_bf16,
         )
         cute.arch.inline_ptx("bar.sync 2, 256;")
         if lane_in_wg == Int32(0):
@@ -1792,7 +2106,7 @@ class Sm90VcAttentionKernel:
         tma_v: cute.Tensor,
         total_tiles: Int32,
     ) -> None:
-        if cutlass.const_expr(self.enable_pdl):
+        if cutlass.const_expr(self.cfg.enable_pdl):
             prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
 
         tidx, _, _ = cute.arch.thread_idx()
@@ -1806,14 +2120,16 @@ class Sm90VcAttentionKernel:
         if tidx == Int32(0):
             cute.arch.mbarrier_init(
                 cute.make_ptr(
-                    Int64, smem_base + Int32(self.q_bar_off), cutlass.AddressSpace.smem
+                    Int64,
+                    smem_base + Int32(self.smem["q_bar"]),
+                    cutlass.AddressSpace.smem,
                 ),
                 1,
             )
             cute.arch.mbarrier_init(
                 cute.make_ptr(
                     Int64,
-                    smem_base + Int32(self.q_empty_off),
+                    smem_base + Int32(self.smem["q_empty"]),
                     cutlass.AddressSpace.smem,
                 ),
                 2,
@@ -1822,7 +2138,7 @@ class Sm90VcAttentionKernel:
                 cute.arch.mbarrier_init(
                     cute.make_ptr(
                         Int64,
-                        smem_base + Int32(self.k_full_off + st * 8),
+                        smem_base + Int32(self.smem["k_full"] + st * 8),
                         cutlass.AddressSpace.smem,
                     ),
                     1,
@@ -1830,7 +2146,7 @@ class Sm90VcAttentionKernel:
                 cute.arch.mbarrier_init(
                     cute.make_ptr(
                         Int64,
-                        smem_base + Int32(self.k_empty_off + st * 8),
+                        smem_base + Int32(self.smem["k_empty"] + st * 8),
                         cutlass.AddressSpace.smem,
                     ),
                     2,
@@ -1839,16 +2155,16 @@ class Sm90VcAttentionKernel:
                 cute.arch.mbarrier_init(
                     cute.make_ptr(
                         Int64,
-                        smem_base + Int32(self.v_full_off + st * 8),
+                        smem_base + Int32(self.smem["v_full"] + st * 8),
                         cutlass.AddressSpace.smem,
                     ),
                     1,
                 )
-            for st in cutlass.range_constexpr(self.vt_stages):
+            for st in cutlass.range_constexpr(self.k_stages):
                 cute.arch.mbarrier_init(
                     cute.make_ptr(
                         Int64,
-                        smem_base + Int32(self.vt_full_off + st * 8),
+                        smem_base + Int32(self.smem["vt_full"] + st * 8),
                         cutlass.AddressSpace.smem,
                     ),
                     1,
@@ -1856,7 +2172,7 @@ class Sm90VcAttentionKernel:
                 cute.arch.mbarrier_init(
                     cute.make_ptr(
                         Int64,
-                        smem_base + Int32(self.vt_empty_off + st * 8),
+                        smem_base + Int32(self.smem["vt_empty"] + st * 8),
                         cutlass.AddressSpace.smem,
                     ),
                     2,
@@ -1865,7 +2181,7 @@ class Sm90VcAttentionKernel:
                 cute.arch.mbarrier_init(
                     cute.make_ptr(
                         Int64,
-                        smem_base + Int32(self.mu_full_off + st * 8),
+                        smem_base + Int32(self.smem["mu_full"] + st * 8),
                         cutlass.AddressSpace.smem,
                     ),
                     1,
@@ -1873,18 +2189,28 @@ class Sm90VcAttentionKernel:
                 cute.arch.mbarrier_init(
                     cute.make_ptr(
                         Int64,
-                        smem_base + Int32(self.mu_empty_off + st * 8),
+                        smem_base + Int32(self.smem["mu_empty"] + st * 8),
                         cutlass.AddressSpace.smem,
                     ),
                     2,
                 )
             cute.arch.mbarrier_init_fence()
+        if tidx < Int32(64):
+            cutlass.inttoptr(
+                smem_base + Int32(self.smem["ones"]) + (tidx << Int32(2)),
+                mem_space=3,
+                dtype=Int32,
+            ).store(Int32(0x38383838), alignment=4)
+        cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.sync_threads()
 
         # Disjoint producer/consumer branches so ptxas honors setmaxnreg.
         if wg_idx == Int32(0):
-            cute.arch.inline_ptx("setmaxnreg.dec.sync.aligned.u32 64;")
-            if cutlass.const_expr(self.is_persistent):
+            if cutlass.const_expr(self.cfg.demean):
+                cute.arch.inline_ptx("setmaxnreg.dec.sync.aligned.u32 64;")
+            else:
+                cute.arch.inline_ptx("setmaxnreg.dec.sync.aligned.u32 56;")
+            if cutlass.const_expr(self.cfg.is_persistent):
                 grid_x, _, _ = cute.arch.grid_dim()
                 cta_tile = cta_idx
                 tile_iter = Int32(0)
@@ -1921,12 +2247,15 @@ class Sm90VcAttentionKernel:
                     tma_v,
                 )
         else:
-            cute.arch.inline_ptx("setmaxnreg.inc.sync.aligned.u32 216;")
+            if cutlass.const_expr(self.cfg.demean):
+                cute.arch.inline_ptx("setmaxnreg.inc.sync.aligned.u32 216;")
+            else:
+                cute.arch.inline_ptx("setmaxnreg.inc.sync.aligned.u32 224;")
             if cutlass.const_expr(isinstance(softmax_scale, cute.Tensor)):
                 scale_log2 = Float32(softmax_scale[Int32(0)]) * Float32(LOG2E)
             else:
                 scale_log2 = Float32(softmax_scale)
-            if cutlass.const_expr(self.is_persistent):
+            if cutlass.const_expr(self.cfg.is_persistent):
                 grid_x, _, _ = cute.arch.grid_dim()
                 cta_tile = cta_idx
                 tile_iter = Int32(0)
@@ -1959,7 +2288,7 @@ class Sm90VcAttentionKernel:
                     vc_k_scale,
                 )
 
-        if cutlass.const_expr(self.enable_pdl):
+        if cutlass.const_expr(self.cfg.enable_pdl):
             prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
 
@@ -1983,53 +2312,36 @@ class Sm120VcAttentionKernel:
         max_active_clusters: int,
         enable_pdl: bool,
     ) -> None:
-        self.qk_kind = qk_kind
-        self.is_bf16_qk = qk_kind == "bf16"
-        self.is_int8_qk = qk_kind == "int8"
-        self.is_qk8 = qk_kind in ("e4m3", "int8")
-        self.out_is_bf16 = out_is_bf16
-        self.demean = demean
-        self.repair_tiles = repair_tiles
-        self.num_heads = num_heads
-        self.seq_len_q = seq_len_q
-        self.seq_len_kv = seq_len_kv
-        self.is_persistent = is_persistent
-        self.max_active_clusters = max_active_clusters
-        self.enable_pdl = enable_pdl
-
-        self.kv_rows = (
-            ((seq_len_kv + KT - 1) // KT + repair_tiles) * KT
-            if repair_tiles > 0
-            else seq_len_kv
+        self.cfg = _VcProblem(
+            qk_kind=qk_kind,
+            out_is_bf16=out_is_bf16,
+            demean=demean,
+            repair_tiles=repair_tiles,
+            num_heads=num_heads,
+            seq_len_q=seq_len_q,
+            seq_len_kv=seq_len_kv,
+            is_persistent=is_persistent,
+            max_active_clusters=max_active_clusters,
+            enable_pdl=enable_pdl,
         )
-        self.num_whole = seq_len_kv // KT
-        self.tail_len = seq_len_kv % KT
-        self.has_tail = self.tail_len > 0
-        self.num_total_tiles = (
-            self.num_whole + repair_tiles + (1 if self.has_tail else 0)
-        )
-        self.num_q_tiles = (seq_len_q + QT - 1) // QT
-        self.num_mu_groups = (
-            (self.num_total_tiles + VC_MEAN_GROUP_TILES - 1) // VC_MEAN_GROUP_TILES
-            if demean
-            else 0
+        self.smem = _SmemLayout.pack(
+            [
+                ("k", self.k_stages * self.cfg.k_stage_bytes, 16),
+                ("v", self.v_stages * V_STAGE_BYTES, 16),
+                ("mu", MU_OPERAND_BYTES if demean else 0, 16),
+                ("k_bar", self.k_stages * 8, 8),
+                ("v_bar", self.v_stages * 8, 8),
+            ],
+            min_bytes=QT * EP_ROW_STRIDE_BYTES,
         )
 
-        self.k_elem_bytes = 2 if self.is_bf16_qk else 1
-        self.k_stage_bytes = KT * HEAD_DIM * self.k_elem_bytes
-        self.k_stages = 2
-        self.v_stages = 2 if self.is_qk8 else 1
-        self.mu_bytes = MU_OPERAND_BYTES if demean else 0
+    @property
+    def k_stages(self) -> int:
+        return 2
 
-        self.k_off = 0
-        self.v_off = self.k_stages * self.k_stage_bytes
-        self.mu_off = self.v_off + self.v_stages * V_STAGE_BYTES
-        self.k_bar_off = self.mu_off + self.mu_bytes
-        self.v_bar_off = self.k_bar_off + self.k_stages * 8
-        self.smem_bytes = max(
-            (self.v_bar_off + self.v_stages * 8 + 15) // 16 * 16,
-            QT * EP_ROW_STRIDE_BYTES,
-        )
+    @property
+    def v_stages(self) -> int:
+        return 2 if self.cfg.is_qk8 else 1
 
     @cute.jit
     def __call__(
@@ -2049,9 +2361,9 @@ class Sm120VcAttentionKernel:
         tma_atom_k, tma_k, tma_atom_v, tma_v = make_kv_tma_atoms(
             k,
             v,
-            is_bf16_qk=self.is_bf16_qk,
-            kv_rows=Int32(self.kv_rows),
-            num_heads=Int32(self.num_heads),
+            is_bf16_qk=self.cfg.is_bf16_qk,
+            kv_rows=Int32(self.cfg.kv_rows),
+            num_heads=Int32(self.cfg.num_heads),
             batch_size=batch_size,
         )
 
@@ -2060,9 +2372,11 @@ class Sm120VcAttentionKernel:
         else:
             scale_arg = Float32(softmax_scale) * Float32(LOG2E)
 
-        total_tiles = Int32(self.num_q_tiles * self.num_heads) * Int32(batch_size)
-        if cutlass.const_expr(self.is_persistent):
-            grid_ctas = cute.math.min(total_tiles, Int32(self.max_active_clusters))
+        total_tiles = Int32(self.cfg.num_q_tiles * self.cfg.num_heads) * Int32(
+            batch_size
+        )
+        if cutlass.const_expr(self.cfg.is_persistent):
+            grid_ctas = cute.math.min(total_tiles, Int32(self.cfg.max_active_clusters))
         else:
             grid_ctas = total_tiles
 
@@ -2082,9 +2396,9 @@ class Sm120VcAttentionKernel:
         ).launch(
             grid=[grid_ctas, 1, 1],
             block=[SM120_THREADS, 1, 1],
-            smem=self.smem_bytes,
+            smem=self.smem.total_bytes,
             stream=stream,
-            use_pdl=self.enable_pdl,
+            use_pdl=self.cfg.enable_pdl,
         )
 
     @cute.jit
@@ -2110,8 +2424,8 @@ class Sm120VcAttentionKernel:
         tma_atom_v: cute.CopyAtom,
         tma_v: cute.Tensor,
     ) -> None:
-        num_q_tiles = Int32(self.num_q_tiles)
-        num_heads = Int32(self.num_heads)
+        num_q_tiles = Int32(self.cfg.num_q_tiles)
+        num_heads = Int32(self.cfg.num_heads)
         qt = cta_tile % num_q_tiles
         bh = cta_tile // num_q_tiles
         hh = bh % num_heads
@@ -2120,21 +2434,21 @@ class Sm120VcAttentionKernel:
         m_ld = lane >> Int32(3)
         r_ld = lane & Int32(7)
 
-        sK_base = smem_base + Int32(self.k_off)
-        sV_base = smem_base + Int32(self.v_off)
-        sMu_base = smem_base + Int32(self.mu_off)
-        k_bar_base = smem_base + Int32(self.k_bar_off)
-        v_bar_base = smem_base + Int32(self.v_bar_off)
+        sK_base = smem_base + Int32(self.smem["k"])
+        sV_base = smem_base + Int32(self.smem["v"])
+        sMu_base = smem_base + Int32(self.smem["mu"])
+        k_bar_base = smem_base + Int32(self.smem["k_bar"])
+        v_bar_base = smem_base + Int32(self.smem["v_bar"])
 
-        if cutlass.const_expr(self.is_bf16_qk):
+        if cutlass.const_expr(self.cfg.is_bf16_qk):
             sK_view = cute.make_tensor(
-                sp + self.k_off,
+                sp + self.smem["k"],
                 cute.make_composed_layout(
                     cute.make_swizzle(3, 4, 3),
                     0,
                     cute.make_layout(
                         (128, KT, 2, self.k_stages),
-                        stride=(1, 128, 16384, self.k_stage_bytes),
+                        stride=(1, 128, 16384, self.cfg.k_stage_bytes),
                     ),
                 ),
             )
@@ -2150,13 +2464,13 @@ class Sm120VcAttentionKernel:
             )
         else:
             sK_view = cute.make_tensor(
-                sp + self.k_off,
+                sp + self.smem["k"],
                 cute.make_composed_layout(
                     cute.make_swizzle(3, 4, 3),
                     0,
                     cute.make_layout(
                         (128, KT, self.k_stages),
-                        stride=(1, 128, self.k_stage_bytes),
+                        stride=(1, 128, self.cfg.k_stage_bytes),
                     ),
                 ),
             )
@@ -2170,7 +2484,7 @@ class Sm120VcAttentionKernel:
             )
 
         sV_view = cute.make_tensor(
-            sp + self.v_off,
+            sp + self.smem["v"],
             cute.make_composed_layout(
                 cute.make_swizzle(3, 4, 3),
                 0,
@@ -2189,8 +2503,8 @@ class Sm120VcAttentionKernel:
             cute.group_modes(gV_view, 0, 2),
         )
 
-        k_bar_ptr = cute.recast_ptr(sp + self.k_bar_off, dtype=Int64)
-        v_bar_ptr = cute.recast_ptr(sp + self.v_bar_off, dtype=Int64)
+        k_bar_ptr = cute.recast_ptr(sp + self.smem["k_bar"], dtype=Int64)
+        v_bar_ptr = cute.recast_ptr(sp + self.smem["v_bar"], dtype=Int64)
 
         if tidx == Int32(0):
             for st in cutlass.range_constexpr(self.k_stages):
@@ -2212,7 +2526,7 @@ class Sm120VcAttentionKernel:
 
         if warp == Int32(0):
             for st in cutlass.range_constexpr(self.k_stages):
-                if cutlass.const_expr(st < self.num_total_tiles):
+                if cutlass.const_expr(st < self.cfg.num_total_tiles):
                     if lane == Int32(0):
                         cute.arch.mbarrier_arrive_and_expect_tx(
                             cute.make_ptr(
@@ -2220,7 +2534,7 @@ class Sm120VcAttentionKernel:
                                 k_bar_base + Int32(st * 8),
                                 cutlass.AddressSpace.smem,
                             ),
-                            self.k_stage_bytes,
+                            self.cfg.k_stage_bytes,
                         )
                     cute.copy(
                         tma_atom_k,
@@ -2229,7 +2543,7 @@ class Sm120VcAttentionKernel:
                         tma_bar_ptr=k_bar_ptr + st,
                     )
             for st in cutlass.range_constexpr(self.v_stages):
-                if cutlass.const_expr(st < self.num_total_tiles):
+                if cutlass.const_expr(st < self.cfg.num_total_tiles):
                     if lane == Int32(0):
                         cute.arch.mbarrier_arrive_and_expect_tx(
                             cute.make_ptr(
@@ -2246,16 +2560,18 @@ class Sm120VcAttentionKernel:
                         tma_bar_ptr=v_bar_ptr + st,
                     )
 
-        qk_k_steps = 8 if self.is_bf16_qk else 4
+        qk_k_steps = 8 if self.cfg.is_bf16_qk else 4
         q_frags = cute.make_rmem_tensor(cute.make_layout(qk_k_steps * 4), Int32)
         q_base_ptr = Int64(q.iterator.toint())
-        q_row_stride_bytes = Int64(self.num_heads * HEAD_DIM * self.k_elem_bytes)
-        q_batch_stride_bytes = Int64(self.seq_len_q) * q_row_stride_bytes
-        q_head_off_bytes = Int64(hh) * Int64(HEAD_DIM * self.k_elem_bytes)
+        q_row_stride_bytes = Int64(
+            self.cfg.num_heads * HEAD_DIM * self.cfg.k_elem_bytes
+        )
+        q_batch_stride_bytes = Int64(self.cfg.seq_len_q) * q_row_stride_bytes
+        q_head_off_bytes = Int64(hh) * Int64(HEAD_DIM * self.cfg.k_elem_bytes)
         q_row0 = qt * Int32(QT) + warp * Int32(16) + g
         q_row1 = q_row0 + Int32(8)
-        q_row0_valid = q_row0 < Int32(self.seq_len_q)
-        q_row1_valid = q_row1 < Int32(self.seq_len_q)
+        q_row0_valid = q_row0 < Int32(self.cfg.seq_len_q)
+        q_row1_valid = q_row1 < Int32(self.cfg.seq_len_q)
         q_addr0 = (
             q_base_ptr
             + Int64(bb) * q_batch_stride_bytes
@@ -2295,11 +2611,11 @@ class Sm120VcAttentionKernel:
             q_frags[ks * 4 + 3] = a3
 
         row_scale = scale_log2
-        if cutlass.const_expr(self.is_qk8):
+        if cutlass.const_expr(self.cfg.is_qk8):
             q_slot = bb * num_q_tiles + qt
             row_scale = row_scale * Float32(vc_q_scale[(hh, q_slot)])
 
-        k_scale_base = bb * Int32(self.num_total_tiles)
+        k_scale_base = bb * Int32(self.cfg.num_total_tiles)
         v_k16 = lane & Int32(15)
         v_row_in_32 = (
             (lane & Int32(16))
@@ -2320,17 +2636,17 @@ class Sm120VcAttentionKernel:
         ms0_hi = Float32(0.0)
         ms1_hi = Float32(0.0)
 
-        for tile_idx in cutlass.range(0, self.num_total_tiles, unroll=1):
+        for tile_idx in cutlass.range(0, self.cfg.num_total_tiles, unroll=1):
             ks_idx = tile_idx % Int32(self.k_stages)
             kp = (tile_idx // Int32(self.k_stages)) & Int32(1)
             vs_idx = tile_idx % Int32(self.v_stages)
             vp = (tile_idx // Int32(self.v_stages)) & Int32(1)
 
             mbar_wait(k_bar_base + ks_idx * Int32(8), kp)
-            sK_stage = sK_base + ks_idx * Int32(self.k_stage_bytes)
+            sK_stage = sK_base + ks_idx * Int32(self.cfg.k_stage_bytes)
 
             s_f32 = cute.make_rmem_tensor(cute.make_layout(64), Float32)
-            if cutlass.const_expr(self.is_int8_qk):
+            if cutlass.const_expr(self.cfg.is_int8_qk):
                 s_acc = cute.make_rmem_tensor(cute.make_layout(64), Int32)
                 s_acc.fill(0)
             else:
@@ -2362,7 +2678,7 @@ class Sm120VcAttentionKernel:
                         s_acc[n0 + 1],
                         s_acc[n0 + 2],
                         s_acc[n0 + 3],
-                        self.qk_kind,
+                        self.cfg.qk_kind,
                     )
                     s_acc[n0 + 0] = d0
                     s_acc[n0 + 1] = d1
@@ -2380,19 +2696,19 @@ class Sm120VcAttentionKernel:
                         s_acc[n1 + 1],
                         s_acc[n1 + 2],
                         s_acc[n1 + 3],
-                        self.qk_kind,
+                        self.cfg.qk_kind,
                     )
                     s_acc[n1 + 0] = d4
                     s_acc[n1 + 1] = d5
                     s_acc[n1 + 2] = d6
                     s_acc[n1 + 3] = d7
-            if cutlass.const_expr(self.is_int8_qk):
+            if cutlass.const_expr(self.cfg.is_int8_qk):
                 for idx in cutlass.range(64, unroll_full=True):
                     s_f32[idx] = Float32(s_acc[idx])
 
             cute.arch.sync_threads()
             next_k = tile_idx + Int32(self.k_stages)
-            if next_k < Int32(self.num_total_tiles):
+            if next_k < Int32(self.cfg.num_total_tiles):
                 if warp == Int32(0):
                     cute.arch.fence_proxy("async.shared", space="cta")
                     if lane == Int32(0):
@@ -2402,7 +2718,7 @@ class Sm120VcAttentionKernel:
                                 k_bar_base + ks_idx * Int32(8),
                                 cutlass.AddressSpace.smem,
                             ),
-                            self.k_stage_bytes,
+                            self.cfg.k_stage_bytes,
                         )
                     cute.copy(
                         tma_atom_k,
@@ -2411,19 +2727,19 @@ class Sm120VcAttentionKernel:
                         tma_bar_ptr=k_bar_ptr + ks_idx,
                     )
 
-            if cutlass.const_expr(self.has_tail):
-                if tile_idx == Int32(self.num_total_tiles - 1):
+            if cutlass.const_expr(self.cfg.has_tail):
+                if tile_idx == Int32(self.cfg.num_total_tiles - 1):
                     for nt in cutlass.range_constexpr(16):
                         k_even = Int32(nt * 8) + (qlane << Int32(1))
-                        if k_even >= Int32(self.tail_len):
+                        if k_even >= Int32(self.cfg.tail_len):
                             s_f32[nt * 4 + 0] = Float32(-math.inf)
                             s_f32[nt * 4 + 2] = Float32(-math.inf)
-                        if k_even + Int32(1) >= Int32(self.tail_len):
+                        if k_even + Int32(1) >= Int32(self.cfg.tail_len):
                             s_f32[nt * 4 + 1] = Float32(-math.inf)
                             s_f32[nt * 4 + 3] = Float32(-math.inf)
 
             tile_scale = row_scale
-            if cutlass.const_expr(self.is_qk8):
+            if cutlass.const_expr(self.cfg.is_qk8):
                 tile_scale = row_scale * Float32(
                     vc_k_scale[(hh, k_scale_base + tile_idx)]
                 )
@@ -2455,7 +2771,7 @@ class Sm120VcAttentionKernel:
                     o_regs[df * 4 + 3] = o_regs[df * 4 + 3] * acc_scale1
                 row_sum0 = row_sum0 * acc_scale0
                 row_sum1 = row_sum1 * acc_scale1
-                if cutlass.const_expr(self.demean):
+                if cutlass.const_expr(self.cfg.demean):
                     ms0_lo = ms0_lo * acc_scale0
                     ms0_hi = ms0_hi * acc_scale0
                     ms1_lo = ms1_lo * acc_scale1
@@ -2521,9 +2837,9 @@ class Sm120VcAttentionKernel:
                 (s1_a + s1_b) + (s1_c + s1_d), threads_in_group=4
             )
 
-            if cutlass.const_expr(self.repair_tiles > 0):
-                is_repair = (tile_idx >= Int32(self.num_whole)) & (
-                    tile_idx < Int32(self.num_whole + self.repair_tiles)
+            if cutlass.const_expr(self.cfg.repair_tiles > 0):
+                is_repair = (tile_idx >= Int32(self.cfg.num_whole)) & (
+                    tile_idx < Int32(self.cfg.num_whole + self.cfg.repair_tiles)
                 )
                 if not is_repair:
                     row_sum0 = row_sum0 + tile_sum0
@@ -2532,7 +2848,7 @@ class Sm120VcAttentionKernel:
                 row_sum0 = row_sum0 + tile_sum0
                 row_sum1 = row_sum1 + tile_sum1
 
-            if cutlass.const_expr(self.demean):
+            if cutlass.const_expr(self.cfg.demean):
                 slot_in_8 = tile_idx & Int32(7)
                 if slot_in_8 == qlane:
                     ms0_lo = tile_sum0
@@ -2591,7 +2907,7 @@ class Sm120VcAttentionKernel:
 
             cute.arch.sync_threads()
             next_v = tile_idx + Int32(self.v_stages)
-            if next_v < Int32(self.num_total_tiles):
+            if next_v < Int32(self.cfg.num_total_tiles):
                 if warp == Int32(0):
                     cute.arch.fence_proxy("async.shared", space="cta")
                     if lane == Int32(0):
@@ -2610,9 +2926,9 @@ class Sm120VcAttentionKernel:
                         tma_bar_ptr=v_bar_ptr + vs_idx,
                     )
 
-            if cutlass.const_expr(self.demean):
+            if cutlass.const_expr(self.cfg.demean):
                 is_mean_step = ((tile_idx & Int32(7)) == Int32(7)) | (
-                    tile_idx == Int32(self.num_total_tiles - 1)
+                    tile_idx == Int32(self.cfg.num_total_tiles - 1)
                 )
                 if is_mean_step:
                     op_idx = tile_idx >> Int32(3)
@@ -2621,8 +2937,8 @@ class Sm120VcAttentionKernel:
                     mu_base = (
                         Int64(vc_mu.iterator.toint())
                         + (
-                            (Int64(bb) * Int64(self.num_heads) + Int64(hh))
-                            * Int64(self.num_mu_groups)
+                            (Int64(bb) * Int64(self.cfg.num_heads) + Int64(hh))
+                            * Int64(self.cfg.num_mu_groups)
                             + Int64(mu_group)
                         )
                         * Int64(2 * MU_OPERAND_BYTES)
@@ -2690,7 +3006,7 @@ class Sm120VcAttentionKernel:
                     ms1_lo = Float32(0.0)
                     ms0_hi = Float32(0.0)
                     ms1_hi = Float32(0.0)
-                    if tile_idx + Int32(1) < Int32(self.num_total_tiles):
+                    if tile_idx + Int32(1) < Int32(self.cfg.num_total_tiles):
                         cute.arch.sync_threads()
 
         cute.arch.sync_threads()
@@ -2708,9 +3024,9 @@ class Sm120VcAttentionKernel:
             qt,
             hh,
             bb,
-            num_heads=self.num_heads,
-            seq_len_q=self.seq_len_q,
-            out_is_bf16=self.out_is_bf16,
+            num_heads=self.cfg.num_heads,
+            seq_len_q=self.cfg.seq_len_q,
+            out_is_bf16=self.cfg.out_is_bf16,
         )
 
     @cute.kernel
@@ -2729,7 +3045,7 @@ class Sm120VcAttentionKernel:
         tma_v: cute.Tensor,
         total_tiles: Int32,
     ) -> None:
-        if cutlass.const_expr(self.enable_pdl):
+        if cutlass.const_expr(self.cfg.enable_pdl):
             prims.griddepcontrol(kind=prims.GridDepAction.WAIT)
 
         tidx, _, _ = cute.arch.thread_idx()
@@ -2747,7 +3063,7 @@ class Sm120VcAttentionKernel:
         else:
             scale_log2 = Float32(softmax_scale)
 
-        if cutlass.const_expr(self.is_persistent):
+        if cutlass.const_expr(self.cfg.is_persistent):
             grid_x, _, _ = cute.arch.grid_dim()
             cta_tile = cta_idx
             while cta_tile < total_tiles:
@@ -2797,7 +3113,7 @@ class Sm120VcAttentionKernel:
                 tma_v,
             )
 
-        if cutlass.const_expr(self.enable_pdl):
+        if cutlass.const_expr(self.cfg.enable_pdl):
             prims.griddepcontrol(kind=prims.GridDepAction.LAUNCH_DEPENDENTS)
 
 
