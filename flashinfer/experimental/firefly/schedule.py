@@ -11,6 +11,9 @@ SORT_CHUNK = 8192  # routes from which routing counts and places chunks (no PDL)
 ROUTE_TOKENS = 16  # tokens per routing CTA / counting chunk on long batches
 # long batches up to this M: the chunks' offsets from atomics in SelectExperts, no ScanCounts (atomic_offsets)
 ATOMIC_OFFSETS_M = 4096
+# short batches of a gated activation at M <= 1024: routes per expert up to which the token tile is 32 rather than 64
+# (select_schedule's bm32_rpe; Rules.bm32_rpe)
+BM32_RPE = 26
 # routes per expert from which a long batch's unfused down GEMM is bound by its MMAs rather than by the weights' DRAM
 # traffic: from here it takes K 256 tiles with a K tail or as CTA pairs with a K loop of at least 8 stages of K 512
 # (I >= 4096), and runs as CTA pairs at H < 4096 or I < 2048 (two_cta_down; at H < 2048 from twice as many)
@@ -23,6 +26,12 @@ DOWN_PAIR_RPE = 80
 GU_PAIR_PAD = 1.12
 GU_PAIR_EXP_RPE = 192
 GU_PAIR_PAD_LOW = 1.28
+# the weight-major variable-N CTA pairs (w256): the gated gate/up's (Rules.gate_up_w256_pairs) from this K = H on, and
+# the unfused down GEMM's (Rules.down_w256) from this K = I on, wherever the expected rows padded to 256 are at most
+# W256_PAIR_PAD times those padded to 128 (from 128 routes per expert)
+GU_W256_PAIR_K = 5120
+DOWN_W256_K = 1024
+W256_PAIR_PAD = 1.35
 # the long down GEMM's token-major CTA pairs' padding limits (down_pairs): expected rows paired (each expert's 128-row
 # blocks two by two) over those padded to 128; fused at I > 1024 and at 768 <= I <= 1024, unfused at 1024 < I <= 4096
 # and at I > 4096
@@ -141,18 +150,33 @@ def padded_rows(m, topk, experts, tile):
     )
 
 
+def rotate_w256(m, topk, experts):
+    """The w256 GEMMs' static order: the pair rows (256 rows each) most experts have, when at least two and
+    more than two standard deviations from a pair boundary (same routing model as padded_rows); else 0,
+    keeping the order. Near a boundary different pair counts already break the period, and rotating
+    there measured slower."""
+    p = topk / experts
+    mean = m * p
+    tail = mean % 256
+    if mean > 256 and min(tail, 256 - tail) > 2 * math.sqrt(mean * (1 - p)):
+        return int(mean // 256) + 1
+    return 0
+
+
 def two_cta_gate_up(m, topk, k, experts):
-    """Long batches: whether the token-major gate/up runs as CTA pairs (``GroupedGemm(two_cta=)``, 5 stages; experts
-    padded to 256 rows, the down GEMM skipping the empty 128-row halves): K = H >= 4096 and padding to 256 rows adds
-    at most 15% to padding to 128 for the average routes per expert rpe = M * topk / E (ceil(rpe / 256) * 256 <=
-    1.15 * ceil(rpe / 128) * 128), and the expected rows padded to 256 at most GU_PAIR_PAD (from GU_PAIR_EXP_RPE routes
-    per expert) or GU_PAIR_PAD_LOW (below) times those padded to 128 (``padded_rows``, evenly spread routes). The
-    average misjudges an average just above or below a multiple of 256 or 128, where about half of the experts pad to
-    the next 256: at 256 routes per expert 20% more rows (the pairs 2-9% slower), at 384-390 11-13% (as fast or
-    slower), at 128-130 28-35% (1-7% slower). Below GU_PAIR_EXP_RPE the pairs gain more and stay faster to an expected
-    ratio of about 1.15-1.27 (130-138 routes per expert, the larger H the higher); at 512 (1.11) they are faster in
-    some modes and shapes, slower in others. Measured at 100-512 routes per expert on five shapes; skewed routing pads
-    more."""
+    """Long batches: whether the gate/up runs as CTA pairs (``GroupedGemm(two_cta=)``, 5 stages; experts padded to 256
+    rows, except the w256 gate/up over the pair table, ``Rules.gate_up_pair_table``: 128; the down GEMM skipping the
+    empty 128-row halves; token-major, or weight-major for a gated activation where
+    ``Rules.gate_up_w256``; the limits below were measured on the token-major pairs, which ``Rules.gate_up_w256_pairs``
+    widens for the weight-major ones): K = H >= 4096 and padding to 256 rows adds at most 15% to padding to 128 for the
+    average routes per expert rpe = M * topk / E (ceil(rpe / 256) * 256 <= 1.15 * ceil(rpe / 128) * 128), and the
+    expected rows padded to 256 at most GU_PAIR_PAD (from GU_PAIR_EXP_RPE routes per expert) or GU_PAIR_PAD_LOW (below)
+    times those padded to 128 (``padded_rows``, evenly spread routes). The average misjudges an average just above or
+    below a multiple of 256 or 128, where about half of the experts pad to the next 256: at 256 routes per expert 20%
+    more rows (the pairs 2-9% slower), at 384-390 11-13% (as fast or slower), at 128-130 28-35% (1-7% slower). Below
+    GU_PAIR_EXP_RPE the pairs gain more and stay faster to an expected ratio of about 1.15-1.27 (130-138 routes per
+    expert, the larger H the higher); at 512 (1.11) they are faster in some modes and shapes, slower in others. Measured
+    at 100-512 routes per expert on five shapes; skewed routing pads more."""
     rpe = m * topk / experts
     return (
         k >= 4096
@@ -229,20 +253,51 @@ class Schedule(NamedTuple):
     launch_pdl: bool
 
 
+# The direct GEMMs' shared memory per stage at BK 256 (regular, and compact activation scales) and per CTA; the slots
+# of a GPU: CTAs of that many stages resident at once
+DIRECT_STAGE_BYTES = 22528
+DIRECT_COMPACT_STAGE_BYTES = 21504
+DIRECT_CTA_BYTES = 2048
+
+
+def _direct_slots(sms, sm_smem, stages, stage_bytes=DIRECT_STAGE_BYTES):
+    return sms * (sm_smem // (stages * stage_bytes + DIRECT_CTA_BYTES))
+
+
 def direct_unit_stages(m, n, topk, k, sms, sm_smem):
     """Gate/up stages of the unit direct GEMMs at M <= 4 (shapes outside 512 <= I <= 768; n = 2 I, k = H), else 0
     (the grouped path).
 
-    The most stages (5, 4, 3; 22.5 KB each at BK 256, about 2 KB per CTA beyond them) at which the gate/up's
-    m x topk x n / 128 CTAs (one per (route, 128 rows), not persistent) are all resident at once: every CTA then issues
-    its weight loads before its PDL wait. The exception, M = 1 beyond one wave: 5 stages where the gate/up's CTAs fit
-    two waves and the down GEMM's (topk x H / 128 at 4 stages) one."""
-    slots = lambda st: sms * (sm_smem // (st * 22528 + 2048))  # noqa: E731
+    The most stages (5, 4, 3) at which the gate/up's m x topk x n / 128 CTAs (one per (route, 128 rows))
+    fit one wave. Use the same occupancy estimate for both input paths (22 KiB per stage at BK 256 plus
+    2 KiB per CTA). At M = 1 we also admit up to two waves at 5 stages if the down GEMM
+    (topk x H / 128 CTAs at 4 stages) fits one wave. In this case use 2 stages if that puts the gate/up back in
+    one wave. The 2-stage choice keeps the two-wave case's limits (M = 1, the down in one wave): with more routes
+    experts can be shared, and the grouped path loads their weights once."""
+    slots = lambda st: _direct_slots(sms, sm_smem, st)  # noqa: E731
     gu, dn = m * topk * (n // 128), m * topk * (k // 128)
     for st in (5, 4, 3):
         if gu <= slots(st):
             return st
-    return 5 if m == 1 and gu <= 2 * slots(5) and dn <= slots(4) else 0
+    if m == 1 and gu <= 2 * slots(5) and dn <= slots(4):
+        return 2 if gu <= slots(2) else 5
+    return 0
+
+
+def compact_direct_down(m, n, topk, k, sms, sm_smem):
+    """M = 1 at I >= 1024: pack activation scales to remove a short second wave from the down GEMM.
+
+    At two stages each CTA saves 2 KiB and five fit per SM instead of four.
+    Up to five per SM, one compact wave matches or beats a regular wave plus
+    a tail at every count measured from 4.6 to 5 per SM (up to 4.4% faster).
+    Only tuned for one token.
+    """
+    if m != 1 or n // 2 < 1024:
+        return False
+    ctas = topk * (k // 128)
+    regular = _direct_slots(sms, sm_smem, 2)
+    compact = _direct_slots(sms, sm_smem, 2, DIRECT_COMPACT_STAGE_BYTES)
+    return regular < ctas <= compact
 
 
 def direct_down_stages(m, n, topk, k, sms, sm_smem):
@@ -251,7 +306,7 @@ def direct_down_stages(m, n, topk, k, sms, sm_smem):
     first wave issue their weight loads only when an earlier CTA ends; one wave of 2-stage CTAs streams the weights
     better than more waves of 4-stage ones (448-480 CTAs at 2 stages: 1.3-1.8% faster), as do two waves of 3 stages
     against three of 4 (640 CTAs: 3.7% faster). One wave at 4 stages stays (fewer stages there are 2.5-17% slower)."""
-    slots = lambda st: sms * (sm_smem // (st * 22528 + 2048))  # noqa: E731
+    slots = lambda st: _direct_slots(sms, sm_smem, st)  # noqa: E731
     dn = m * topk * (k // 128)
     _waves, neg_st = min(
         (-(-dn // slots(st)), -st) for st in (4, 3, 2) if st <= n // 2 // 256
@@ -271,6 +326,8 @@ def select_schedule(
     sms,
     sm_smem,
     direct_ok=None,
+    compact_down=False,
+    bm32_rpe=BM32_RPE,
 ):
     """The schedule of a batch of ``m`` tokens (n = 2 I, k = H): the direct or grouped path, block_m and the gate/up's
     tiles. The grouped gate/up takes 4 stages at block_m <= 32 (M <= 256 at E <= 16 topk; one CTA per SM, 189-206 KB
@@ -280,12 +337,13 @@ def select_schedule(
 
     M <= 4 takes the per-token direct GEMMs if 512 <= I <= 768 (the direct down GEMM needs >= 2 K stages and stages
     the quantized row in 512 bytes; their stage counts capped at K / 256), else the unit direct GEMMs where
-    ``direct_unit_stages`` finds room (the gate/up in one wave, or M = 1 with the gate/up in two and the down in one;
-    the down GEMM's stages from ``direct_down_stages``);
+    ``direct_unit_stages`` finds room (the gate/up in one wave, or M = 1 with the down in one wave and the gate/up in
+    one at 2 stages or in two at 5; the down GEMM's stages from ``direct_down_stages``, 2 compact ones where
+    ``compact_down``);
     the gate/up K tile is 256 when 512 does not divide H.
 
     block_m is the smaller of M's step and, given ``experts``, the same step for the routes per expert
-    (M * topk / experts).
+    (M * topk / experts); gated, at M <= 1024, block_m 32 up to ``bm32_rpe`` routes per expert (``Rules.bm32_rpe``).
 
     Long batches (M * topk >= SORT_CHUNK, no PDL) take block_m 128 and the token-major gate/up (bn 256) unless the
     experts average fewer than ``long_rpe`` routes: then the short-batch path (PDL, weight-major, block_m <= 64; a
@@ -299,7 +357,8 @@ def select_schedule(
 
     ``sms``, ``sm_smem``: the GPU's SM count and shared memory per SM (the direct path's one-wave rule,
     ``direct_unit_stages``; B200: 148 SMs, 228 KB). ``direct_ok``: the architecture's own limit on the unit
-    direct GEMMs, a function of (m, n, topk, k, sms, sm_smem) (sm_107a: ``schedule_sm107.direct_unit``)."""
+    direct GEMMs, a function of (m, n, topk, k, sms, sm_smem) (sm_107a: ``schedule_sm107.direct_unit``).
+    ``compact_down``: use two compact stages on the unit direct path (see ``compact_direct_down``)."""
     if direct and m <= 4 and 512 <= n // 2 <= 768 and (n // 2) % 256 == 0 and k >= 512:
         stages = 4 if m <= 2 else 3
         # gate/up: the most stages (5 / 4 / 3) at which its CTAs are resident in one wave (direct_unit_stages, as the
@@ -317,7 +376,8 @@ def select_schedule(
         )
     # M <= 4, other shapes: the direct GEMMs with the intermediate quantized by the gate/up (block scales only, as the
     # grouped paths: fuse_quantization False; bit-identical to them) where direct_unit_stages finds room (the gate/up's
-    # CTAs resident in one wave, or M = 1 with the gate/up in two waves and the down GEMM in one); else the grouped path
+    # CTAs resident in one wave, or M = 1 with the down GEMM in one wave and the gate/up in one at 2 stages or in two at
+    # 5); else the grouped path
     if (
         direct
         and m <= 4
@@ -328,11 +388,12 @@ def select_schedule(
     ):  # down: >= 2 K stages
         gst = direct_unit_stages(m, n, topk, k, sms, sm_smem)
         if gst and (direct_ok is None or direct_ok(m, n, topk, k, sms, sm_smem)):
+            dst = 2 if compact_down else direct_down_stages(m, n, topk, k, sms, sm_smem)
             return Schedule(
                 True,
                 1,
                 Tiles(128, 256, min(gst, k // 256)),
-                Tiles(128, 256, direct_down_stages(m, n, topk, k, sms, sm_smem)),
+                Tiles(128, 256, dst),
                 False,
                 True,
             )
@@ -345,12 +406,10 @@ def select_schedule(
     else:
         if experts:
             rpe = m * topk / experts  # routes per expert
-            # token tile 16 up to 10 routes per expert, 32 up to 22 at M <= 1024 and 16 beyond (non-gated, ReLU2: 24):
-            # at 16-22 routes per expert block_m 32 is 2-6% faster than 64 where M <= 1024 (at 22 1-5%); at 24 still on
-            # four of the five gated shapes with M <= 1024 there but up to 2% slower on one (I = 4096), and from 26 64
-            # is faster at the power limit; beyond M = 1024 (topk 6, E = 384) the gate/up has no evict_first there and
-            # 32 is 1% slower
-            r32 = (22 if m <= 1024 else 16) if gated else 24
+            # token tile 16 up to 10 routes per expert, 32 up to bm32_rpe (Rules.bm32_rpe) at M <= 1024 and 16 beyond
+            # (non-gated, ReLU2: 24): at 16-22 routes per expert block_m 32 is 2-6% faster than 64 where M <= 1024;
+            # beyond M = 1024 (topk 6, E = 384) the gate/up has no evict_first there and 32 is 1% slower
+            r32 = (bm32_rpe if m <= 1024 else 16) if gated else 24
             bm = min(
                 bm, 16 if rpe <= 10 else 32 if rpe <= r32 else 64 if rpe <= 64 else 128
             )
@@ -392,6 +451,15 @@ class Rules:
         """``select_schedule(direct_ok=)``: no limit beyond ``direct_unit_stages``."""
         return None
 
+    def bm32_rpe(self, i):
+        """``select_schedule(bm32_rpe=)``: short batches of a gated activation at M <= 1024 take block_m 32 up to
+        BM32_RPE routes per expert, beyond them 64. Against 22 routes per expert, where 64 used to start: 0.96-0.99x
+        the time from just above 22 to 26 routes per expert, the most at about 24 (DeepSeek V3 at M = 768, 0.97x),
+        per-token and per-tensor input, both finalize settings, in short bursts and at the power limit (Muse-Spark,
+        I = 4096: up to 1.002x there). At 28 Muse-Spark is 2% slower at the power limit, at 30-32 every shape with 64
+        is faster."""
+        return BM32_RPE
+
     def two_cta_gate_up(self, m, topk, h, n1, total_experts, die):
         """Long batches: the token-major gate/up as CTA pairs (``two_cta_gate_up``)."""
         return two_cta_gate_up(m, topk, h, total_experts)
@@ -399,6 +467,102 @@ class Rules:
     def down_pairs(self, m, topk, h, i, total_experts, fused):
         """Long batches: the down GEMM as token-major CTA pairs (``down_pairs``)."""
         return down_pairs(m, topk, i, total_experts, fused)
+
+    def w256(
+        self,
+        m,
+        topk,
+        h,
+        i,
+        total_experts,
+        *,
+        two,
+        gated,
+        fused,
+        die_w1,
+        die_w2,
+        die_rules,
+    ):
+        """Which GEMMs use variable-N weight-major pairs (gate/up, down). On SM100 / SM103 the gate/up can
+        also pair beyond the token-major pairs' range (two), and the down decides independently; by die on SM103
+        neither below the token-major gate/up pairs (``DieRules.w256_low_band``)."""
+        gate_up = (
+            gated
+            and self.gate_up_w256()
+            and (not die_w1 or die_rules.gate_up_w256(m, topk, h, total_experts))
+            and (two or self.gate_up_w256_pairs(m, topk, h, total_experts))
+            and not (die_w1 and die_rules.w256_low_band(m, topk, total_experts))
+        )
+        down = self.down_w256(m, topk, i, total_experts, fused) and not (
+            die_w2 and die_rules.w256_low_band(m, topk, total_experts)
+        )
+        return gate_up, down
+
+    def gate_up_w256(self):
+        """Long batches, the gated gate/up's CTA pairs (``two_cta_gate_up``): weight-major over each pair's live rows
+        (``GroupedGemm`` w256: MMAs of 256 weight rows x the pair's live tokens rounded up to 16, the activation block
+        scales written in the MMA's layout by ``scatter.BlockScales``) instead of token-major (MMAs of 256 tokens x 256
+        weight rows over the padded rows): always. The same output bits, fewer MMA columns where a pair's rows are
+        not full."""
+        return True
+
+    def gate_up_w256_pairs(self, m, topk, h, total_experts):
+        """Long batches, the gated gate/up where ``gate_up_w256``: CTA pairs also where ``two_cta_gate_up`` does not
+        pair (its limits were measured on the token-major pairs, whose MMAs run over the padded rows) at K = H >=
+        GU_W256_PAIR_K and expected rows padded to 256 at most W256_PAIR_PAD times those padded to 128
+        (``padded_rows``; from 128 routes per expert, with no gaps at the multiples of 256 routes). Against the 1-CTA
+        token-major gate/up there (the pairs over their table where the down GEMM does not use it,
+        ``gate_up_pair_table``), at 128-864 routes per expert and H = 5120-8192 (per-token and per-tensor input, both
+        finalize settings): the whole call 0.93-1.00x the time in short bursts and 0.91-1.00x at the power limit, least
+        at about 256 routes per expert, where about half of the experts add a pair of a few rows and the static
+        assignment of the pairs' tiles varies most with the routing (DSV4.1 Flash at M = 16384, per-tensor unfused:
+        0.97-1.00x since the w256 gate/up reads unit row scales, 1.01-1.04x in short bursts before). Forced pairs were
+        2-6% slower at 64-120 routes per expert; at H = 4096 between 2% faster and 3% slower, at H = 2048 8-15%
+        slower."""
+        return h >= GU_W256_PAIR_K and padded_rows(
+            m, topk, total_experts, 256
+        ) <= W256_PAIR_PAD * padded_rows(m, topk, total_experts, 128)
+
+    def down_w256(self, m, topk, i, total_experts, fused):
+        """Long batches, the unfused down GEMM as weight-major variable-N CTA pairs (``GroupedGemm(w256=True)``: MMAs of
+        256 weight rows x the live rows of an expert's two 128-row blocks rounded up to 16, the intermediate's rows
+        read by row, scalar BF16 stores into the routed rows; the 256-row pairs directly where the gate/up ran as CTA
+        pairs, token-major or w256, and padded the rows to 256; over ScatterChunks' pair table where a 1-CTA gate/up
+        padded them to 128): at K = I >= DOWN_W256_K, a multiple of 256, and expected rows padded to 256 at most
+        W256_PAIR_PAD times those padded to 128 (from 128 routes per expert), also by die.
+
+        Whole calls in place of the 1-CTA, the weight-major and the token-major pair down GEMMs, the time ratio in
+        short bursts / at the power limit:
+        - acceptance, every cell the rule changes (six shapes): ordinary weights 0.96-1.01x / 0.94-1.02x with
+          per-token input (43 cells) and 0.96-1.00x / 0.96-0.99x with per-tensor input (13 cells); by die over the
+          split layout 0.96-1.01x / 0.94-1.00x (13 cells, per-token);
+        - retests: Nemotron 3 Ultra at M = 6144 (about 264 routes per expert, the last pair nearly empty) 1.01x at the
+          power limit on three GPUs, level in short bursts; Muse-Spark at M = 8192 (256 routes per expert) at the
+          power limit 0.99-1.02x over five runs on one GPU model, faster on two others with their own routing;
+        - prototype: DeepSeek V3 at M = 10240 by die over the split layout with per-tensor input 1.02x / 0.99x; below
+          128 routes per expert (one 128-row block per expert, so a pair rarely holds two) 0.97-1.02x / 0.98-1.02x,
+          the slowest at I >= 4096; at I = 512-768 (the K loop two or three stages long) up to 5% slower, the down
+          GEMM alone 7-16%.
+        With the fused finalize the weight-major tile's rows would each need a transpose through shared memory and
+        their own bulk reduction (prototype: 1.4-1.6x the time of the token-major down GEMM), so not then."""
+        return (
+            not fused
+            and i >= DOWN_W256_K
+            and i % 256 == 0
+            and padded_rows(m, topk, total_experts, 256)
+            <= W256_PAIR_PAD * padded_rows(m, topk, total_experts, 128)
+        )
+
+    def gate_up_pair_table(self):
+        """Where the down GEMM does not run over the pair table itself (``down_pairs`` false: the first routes per
+        expert of the gate/up pairs' range), the w256 gate/up over the pair table (``GroupedGemm(pair_table)``: each
+        expert's 128-row blocks two by two, the rows padded to 128 as without the pairs) instead of rows padded to 256:
+        yes. The down GEMM then keeps the plan it has without the gate/up pairs instead of skipping the empty halves of
+        the 256-row padding in a static order: the whole call 2-12% faster in short bursts there and up to 5% at the
+        power limit (level in a few cells; per-token and per-tensor, both finalize settings). Where the down runs over
+        the table the padding costs it nothing, and the table's lookups made the gate/up up to 3% slower at
+        H = 4096."""
+        return True
 
     def k128(self, long):
         """MMAs of K 128 (``GroupedGemm(k128)``): none."""

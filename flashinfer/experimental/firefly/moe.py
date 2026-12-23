@@ -4,9 +4,9 @@ The input arrives quantized (FlashInfer's per-token NVFP4 activation format: pac
 block scales [M, H / 16], row scales [M]; or, ``CuteMoE(per_token_scale=False)``, its per-tensor format: the same
 values and block scales with a unit global scale, no row scales). The kernel sequences:
 
-- direct (M <= 4 at 512 <= I <= 768; M <= 4 of other shapes where ``direct_unit_stages`` finds room): route + copy
-  the input rows (``RouteInput``) -> gate/up GEMM per route (``DirectGemm``, SwiGLU; reads the caller's ids to load
-  weights before its PDL wait) -> down GEMM per route (weights loaded before its wait) quantizing the BF16
+- direct (M <= 4 at 512 <= I <= 768; M <= 4 of other shapes where ``direct_unit_stages`` finds room): input copy
+  (``RouteInput``, only at H > 8192) -> gate/up GEMM per route (``DirectGemm``, SwiGLU; at H <= 8192 it reads the
+  caller's rows and routing weights itself) -> down GEMM per route (weights loaded before its wait) quantizing the BF16
   rows in shared memory (512 <= I <= 768), or loading the NVFP4 rows the gate/up quantized with block scales only ->
   ``ReduceRoutes``;
 - grouped, short batches (M * topk < 8192, and longer ones with fewer routes per expert than ``long_rpe``; PDL):
@@ -22,9 +22,12 @@ values and block scales with a unit global scale, no row scales). The kernel seq
   non-gated; no PDL): ``SelectExperts``
   with per-chunk counts -> ``ScanCounts`` (up to M = 4096 SelectExperts places the chunks with atomics instead,
   ``atomic_offsets``) -> ``ScatterChunks`` with in-kernel placement (row-major scales; experts
-  padded to 128 rows, 256 for CTA pairs) -> token-major gate/up ``GroupedGemm`` (block_m 128; its epilogue quantizes
-  the SwiGLU output to NVFP4 with block scales only; CTA pairs where ``two_cta_gate_up``) -> down (weight-major, or
-  token-major CTA pairs over ScatterChunks' pair tiles where ``down_pairs``) -> reduce.
+  padded to 128 rows, 256 for CTA pairs except the w256 gate/up over the pair table, ``Rules.gate_up_pair_table``) -> gate/up ``GroupedGemm`` gathering its rows by token (block_m 128; its
+  epilogue quantizes the activation's output to NVFP4 with block scales only): token-major, as CTA pairs where
+  ``two_cta_gate_up``, or weight-major pairs over the live rows of a gated activation (``Rules.w256``) after
+  ``BlockScales`` has written the activation block scales in the MMA's layout instead of ScatterChunks' copy -> down
+  (weight-major, or token-major CTA pairs over ScatterChunks' pair tiles where ``down_pairs``; unfused also
+  weight-major CTA pairs over each pair's live rows where ``Rules.w256``) -> reduce.
 
 The schedule rules are in ``schedule`` (tuned on SM100); on sm_107a (Rubin) ``schedule_sm107``'s apply on top of
 them (weight pairs in the short batches, MMAs of K 128 and other CTA-pair limits in the long batches, fewer direct-path
@@ -37,7 +40,7 @@ scales only (a unit second-level scale) everywhere else (``CuteMoE.mid_unit``).
 ``use_fused_finalize`` (FlashInfer's ``MoEFinalizeConfig`` option of that name): the down GEMM adds each route's output
 times its routing weight into the token's output row and there is no ``ReduceRoutes`` (``CuteMoE.fused_finalize``).
 On the direct path and the short batches with BF16 atomic adds (``DirectGemm(fused_out)``, weight-major
-``GroupedGemm(fused_out)``; the output zeroed by ``RouteInput`` / ``Scatter`` / the gate/up's gather warps); on the
+``GroupedGemm(fused_out)``; the output zeroed by ``RouteInput``, ``Scatter`` or gate/up); on the
 long batches the down GEMM is token-major and adds each tile row with one bulk reduce (``GroupedGemm(token_major,
 fused_out)``, as CTA pairs of 256 tokens x 256 weight rows where ``down_pairs``; the output zeroed by the gate/up's
 load warp, ``GroupedGemm(zero_rows)``). The sum is then rounded to BF16 after every add, in a varying
@@ -51,18 +54,18 @@ FP32, the weights (``weights.KernelWeights``) and the pre-routed ``topk_ids`` / 
 sequence of that M (its ``Plan``, built on the first call of the M) on the current stream and returns the BF16 output [m, H]. Kernels with the same static configuration are compiled once per process; the batch
 sizes of a power-of-two bucket (``token_bucket``) share them.
 
-The routing is the caller's (FlashInfer's precomputed routing): the routing kernel (``SelectExperts`` / ``RouteInput``)
-does no top-k and the kernels read the caller's ids (and our copy of its weights); the direct gate/up reads the ids
-before its PDL wait. Ids outside this rank's experts are skipped as FlashInfer's TRT-LLM routing
-skips them (no row, weight not read, a zero row in front of ``routed`` for ReduceRoutes); expert parallelism
-(``local_expert_offset`` / ``local_num_experts``) only moves that range.
+The routing is the caller's (FlashInfer's precomputed routing). The first kernel waits before reading the caller's
+ids and copying the routing weights. On the direct path subsequent GEMMs can read those ids before their PDL wait.
+Ids outside this rank's experts contribute zero. Expert parallelism (``local_expert_offset`` / ``local_num_experts``)
+only moves that range.
 
 Per-tensor input (``per_token_scale=False``, FlashInfer's ``QuantConfig(per_token_scale=False)``): the same kernels
 with ``unit_a_gs`` / ``row_scales=False``: no row scale is loaded, copied or multiplied, except by the short batches'
-gate/up without Scatter (block_m <= 32), which keeps the per-token kernel and reads unit row scales (without its
-row-scale loads that epilogue was 0.5-2% slower at H = 2048, M = 8-32). The outputs equal those of a per-token call
-whose row scales are all 1. A calibrated activation scale is the caller's to fold into the gate/up's
-per-expert ``w1_gs``, as FlashInfer's per-tensor backends fold it into their ``w1_alpha``.
+gate/up without Scatter (block_m <= 32) and the long batches' weight-major gate/up pairs (w256), which keep the
+per-token kernel and read unit row scales (without their row-scale loads those epilogues were slower: 0.5-2% at
+H = 2048, M = 8-32; the w256 gate/up about 5%). The outputs equal those of a per-token call whose row scales are
+all 1. A calibrated activation scale is the caller's to fold into the gate/up's per-expert ``w1_gs``, as
+FlashInfer's per-tensor backends fold it into their ``w1_alpha``.
 
 Options matching FlashInfer's CuTe-DSL backend: ``activation=SiTU(...)``, ``enable_pdl=False`` (the same kernels
 launched without PDL).
@@ -100,7 +103,7 @@ from .placement import ScanCounts
 from .quantize import RouteInput
 from .reduce import ReduceRoutes, reduce_shape
 from .router import SelectExperts
-from .scatter import Scatter, ScatterChunks
+from .scatter import BlockScales, Scatter, ScatterChunks
 from .schedule import (
     DOWN_MMA_RPE,
     ROUTE_TOKENS,
@@ -109,8 +112,10 @@ from .schedule import (
     atomic_offsets,
     cdiv,
     claim_tiles,
+    compact_direct_down,
     down_l2_tiles,
     gate_up_4th_stage,
+    rotate_w256,
     select_schedule,
     sf_gather_mode,
     two_cta_down,
@@ -400,6 +405,7 @@ class _GemmSpec(NamedTuple):
         False  # CTA pairs: token-major over the pair table, or weight-major (wm2)
     )
     wide: bool = False  # two N tiles per pair tile
+    w256: bool = False  # the weight-major variable-N pairs (Rules.w256)
     eroute: bool = False  # the fused down without Scatter: each row's token and weight through eroute
 
 
@@ -605,8 +611,8 @@ class CuteMoE:
         self.fused_finalize = use_fused_finalize
         self.enable_pdl = enable_pdl is not False
         # per-tensor input: the kernels take no row scales (GroupedGemm / DirectGemm unit_a_gs, Scatter /
-        # ScatterChunks / RouteInput row_scales=False). Except the gate/up without Scatter (block_m <= 32, route_rows): there the per-token kernel reads unit row
-        # scales from ``_ones`` (_queue_gate_up)
+        # ScatterChunks / RouteInput row_scales=False). Except the gate/up without Scatter (block_m <= 32, route_rows)
+        # and the w256 gate/up: there the per-token kernel reads unit row scales from ``_ones`` (_queue_gate_up)
         self.row_scales = bool(per_token_scale)
         dev = torch.device("cuda") if device is None else torch.device(device)
         # an index-less "cuda" is the current device, so the weights' devices compare equal
@@ -642,7 +648,11 @@ class CuteMoE:
         self.ld = self.sm107 or locality.supported(self.dev)
         self.rules = rubin.Rules() if self.sm107 else Rules()
         self.die_rules = (
-            schedule_die.DieRules(self.sm107, self.cta_smem) if self.ld else None
+            schedule_die.DieRules(
+                self.sm107, self.cta_smem, (props.major, props.minor) == (10, 3)
+            )
+            if self.ld
+            else None
         )
         # the tile counters (Rules / DieRules.claim_words; _claims) and the TMA descriptor copies (_tmaps; long_pdl:
         # the PDL down GEMM's copies in a second half)
@@ -674,11 +684,16 @@ class CuteMoE:
         self._mtab = torch.arange(
             max_tokens + 1, dtype=torch.int32, device=self.dev
         )  # M at index M (_tokens_arg)
-        # per-tensor input: unit row scales for the gate/up without Scatter (_queue_gate_up)
+        # per-tensor input: unit row scales for the gate/up without Scatter (a token's) and the w256 gate/up (a padded
+        # routed row's: at most M * topk + E * 256 rows) (_queue_gate_up)
         self._ones = (
             None
             if self.row_scales
-            else torch.ones(max_tokens, dtype=torch.float32, device=self.dev)
+            else torch.ones(
+                max_tokens * topk + self.E * 256 if self.gated else max_tokens,
+                dtype=torch.float32,
+                device=self.dev,
+            )
         )
         d = self._dummy
         self._dc = _Call(*(d,) * (len(_Call._fields) - 1), dummy=True)
@@ -691,8 +706,8 @@ class CuteMoE:
         """The schedule and the grouped paths' row geometry of a batch of ``m`` tokens, for weights of the split layout
         ``local`` (``WeightLayout``), with whether each GEMM's weights run by die where they are split on the dies'
         memory (``die_w1`` / ``die_w2``: ``DieRules.by_die``; the GEMMs also need the SM table, ``_die_table``). By die
-        the long batches' gate/up pairs follow ``schedule_sm107.two_cta_gate_up(die=)``; the workspace is sized by the
-        geometry without them, which pads no less."""
+        the long batches' gate/up pairs follow ``schedule_sm107.two_cta_gate_up(die=)`` and ``DieRules.gate_up_w256``;
+        ``_sizes`` covers both layouts' geometries."""
         E, N1, H, T, rules, dr = (
             self.E,
             self.N1,
@@ -706,6 +721,9 @@ class CuteMoE:
         # layout only remaps the tiles, under the ordinary limits
         if local.w1_split and dr is not None:
             direct_ok = dr.direct_ok(direct_ok)
+        compact_down = not self.sm107 and compact_direct_down(
+            m, N1, T, H, self.sms, self.sm_bytes
+        )
         # (routes per expert: of all experts)
         s = select_schedule(
             m,
@@ -718,9 +736,12 @@ class CuteMoE:
             sms=self.sms,
             sm_smem=self.sm_bytes,
             direct_ok=direct_ok,
+            compact_down=compact_down,
+            bm32_rpe=rules.bm32_rpe(self.I),
         )
         g = dict(s=s, routes=m * T)
         if s.direct:
+            g["compact_down"] = compact_down
             return g
         bm, long = s.block_m, not s.launch_pdl
         by_die = (m, T, E, self.E_total, N1, H, self.I, long, bm, self.fused_finalize)
@@ -733,29 +754,62 @@ class CuteMoE:
         die_w2 = (
             local.w2_die and dr is not None and dr.by_die(*by_die, split=local.w2_split)
         )
-        # long batches: the token-major gate/up as CTA pairs where two_cta_gate_up, the experts padded to 256 rows;
-        # non-gated with 256 not dividing I: 1-CTA (its last N tile's rows past I, GroupedGemm n_tail, 1-CTA only)
+        # Long batches: the gate/up as CTA pairs, except for a non-gated tail (GroupedGemm n_tail is 1-CTA only).
+        # Rules.w256 selects weight-major variable-N pairs for either GEMM. For the gated gate/up they can also
+        # extend the pair range and take their activation block scales from BlockScales.
         two = (
             long
-            and rules.two_cta_gate_up(m, T, H, N1, self.E_total, die_w1)
             and (self.gated or self.I % 256 == 0)
+            and rules.two_cta_gate_up(m, T, H, N1, self.E_total, die_w1)
         )
+        w256 = down_w256 = False
+        if long:
+            w256, down_w256 = rules.w256(
+                m,
+                T,
+                H,
+                self.I,
+                self.E_total,
+                two=two,
+                gated=self.gated,
+                fused=self.fused_finalize,
+                die_w1=die_w1,
+                die_w2=die_w2,
+                die_rules=dr,
+            )
+            two = two or w256
         # long batches: the down GEMM as token-major CTA pairs (Rules.down_pairs); by die after a 1-CTA gate/up not
         # where DieRules.long_down says so (then fused: 1-CTA token-major; unfused: weight-major, as CTA pairs where
         # two_cta_down)
         dpair = (
             long
+            and not down_w256
             and rules.down_pairs(m, T, H, self.I, self.E_total, self.fused_finalize)
             and not (die_w2 and not dr.long_down(H, two))
         )
-        pad = 2 * bm if two else bm
+        # w256 over the pair table (Rules.gate_up_pair_table): the rows padded to 128 as without the pairs (each pair
+        # an expert's 128-row blocks two by two, ScatterChunks(pairs)), so that a down GEMM not over the pair table
+        # itself keeps its plan (rows padded to 256 make it skip their empty halves in a static order); where the down
+        # runs over the table, or is the w256 down (which takes the 256-row pairs as they are), the rows padded to 256
+        # cost it nothing and the gate/up enumerates its pairs directly
+        tbl = w256 and not dpair and not down_w256 and rules.gate_up_pair_table()
+        pad = 2 * bm if two and not tbl else bm
         rows = cdiv(m * T + E * (pad - 1), pad) * pad
         mb = token_bucket(m, self.max_tokens)
         g.update(
             bm=bm,
             long=long,
             two=two,
+            w256=w256,
+            tbl=tbl,
+            # the rows padded to 256 (the gate/up pairs without their table): the down GEMM skips the empty halves
+            # (the w256 down: pairs them as they are)
+            two_rows=pad == 2 * bm,
             dpair=dpair,
+            down_w256=down_w256,
+            # the pair table (ScatterChunks(pairs)): the token-major down pairs', the gate/up's, the w256 down's over
+            # rows padded to 128
+            ptab=dpair or tbl or (down_w256 and pad == bm),
             die_w1=die_w1,
             die_w2=die_w2,
             pad=pad,
@@ -770,11 +824,25 @@ class CuteMoE:
 
     def _sizes(self, m):
         """Workspace bytes by buffer for a batch of ``m`` tokens (an upper bound of what ``_build`` views): for ordinary
-        weights, and where the die rules change the geometry (``DieRules.changes_geometry``) the split layout's too
-        (``_geometry(local)``: the grouped path where the direct one would read the split layout)."""
-        sz = self._sizes_of(m, ORDINARY)
-        if self.die_rules is not None and self.die_rules.changes_geometry:
-            for k, v in self._sizes_of(m, WeightLayout(True, True, True, True)).items():
+        weights and, where the GPU has die rules, every ``WeightLayout`` of the two layers (``localize_weights`` keeps
+        a layer ordinary where its split allocation falls back). ``_geometry(local)`` depends on the layout through the
+        split gate/up's direct limits and, in long batches only, through whether each GEMM runs by die
+        (``DieRules.by_die``, there whatever ``split``). So four layouts cover all sixteen: the ordinary and the split
+        weights (on sm_107a the grouped path where the direct one would read the split layout, the die schedule's pair
+        limits and long downs; on SM100 / SM103 the gate/up pairs by die, ``DieRules.gate_up_w256``, whose rows can pad
+        to 256 where the ordinary weights' pad to 128 over their table, or the other way round), and either GEMM alone
+        by die (a pair table where neither of those has one, or a larger one: the gate/up's pairs without the dies and
+        a down by die)."""
+        layouts = (ORDINARY,)
+        if self.die_rules is not None:
+            layouts += (
+                WeightLayout(True, True, True, True),
+                WeightLayout(True, False, True, False),
+                WeightLayout(False, True, False, True),
+            )
+        sz = {}
+        for local in layouts:
+            for k, v in self._sizes_of(m, local).items():
                 sz[k] = max(sz.get(k, 0), v)
         return sz
 
@@ -821,7 +889,7 @@ class CuteMoE:
             rtok=rows * 4 if fused else 0,
             rwt=rows * 4 if fused else 0,
             # the down GEMM's pair tiles (count, then each pair's first block; at most tiles of them)
-            pairs=(tiles + 1) * 4 if g["dpair"] else 0,
+            pairs=(tiles + 1) * 4 if g["ptab"] else 0,
         )
         return sz
 
@@ -920,7 +988,7 @@ class CuteMoE:
         return pl
 
     def _build_direct(self, pl, b):
-        """M <= 4 (``select_schedule``): RouteInput -> DirectGemm gate/up -> DirectGemm down [-> ReduceRoutes]."""
+        """M <= 4 (``select_schedule``): [RouteInput ->] DirectGemm gate/up -> DirectGemm down [-> ReduceRoutes]."""
         E, N1, H, T = self.E, self.N1, self.H, self.topk
         m, base, wdt, stream = b.m, b.base, b.wdt, b.stream
         act, fused, ws, dummy = (
@@ -950,35 +1018,40 @@ class CuteMoE:
         routed = (
             dummy if fused else ws.view("routed", (routes + 1, H), bf16)[1:]
         )  # row -1: zeros (skipped routes)
-        # copy the input rows (bound at call time) and the routing weights; every weight load before its GEMM's PDL
-        # wait: both GEMMs read the caller's ids before their wait (the gate/up triggers after its wait)
-        op = RouteInput(
-            H,
-            num_experts=E,
-            topk=T,
-            fused=fused,
-            base=base,
-            win_dtype=wdt,
-            row_scales=self.row_scales,
-        )
-        self._add(
-            pl,
-            op,
-            [
-                _arg("q", U8),
-                _arg("sf", U8, 4),
-                _arg("gs", F32, 4),
-                _ptr(q, U8),
-                _ptr(sf, U8),
-                _ptr(gs, F32),
-                _arg("ids", I32),
-                _arg("wts", F32),
-                _arg("out", BF16),
-                _arg("win", wdt),
-                I32(m),
-            ],
-            stream,
-        )
+        # H <= 8192: the gate/up reads the caller's row itself (at most two 16-byte FP4 loads and one 4-byte scale
+        # load per thread of its 128) and converts the routing weights, with either intermediate; RouteInput's copy
+        # and scale expansion are skipped.
+        inline = H <= 8192
+        if not inline:
+            # RouteInput waits before triggering gate/up, which can then
+            # prefetch weights using the caller's ids before its own wait.
+            op = RouteInput(
+                H,
+                num_experts=E,
+                topk=T,
+                fused=fused,
+                base=base,
+                win_dtype=wdt,
+                row_scales=self.row_scales,
+            )
+            self._add(
+                pl,
+                op,
+                [
+                    _arg("q", U8),
+                    _arg("sf", U8, 4),
+                    _arg("gs", F32, 4),
+                    _ptr(q, U8),
+                    _ptr(sf, U8),
+                    _ptr(gs, F32),
+                    _arg("ids", I32),
+                    _arg("wts", F32),
+                    _arg("out", BF16),
+                    _arg("win", wdt),
+                    I32(m),
+                ],
+                stream,
+            )
         # no L2 evict_first on the direct path (the grouped paths: weight_evict)
         gu = DirectGemm(
             N1,
@@ -988,6 +1061,8 @@ class CuteMoE:
             True,
             T,
             trigger_late=True,
+            input_weights_dtype=wdt if inline else None,
+            zero_output=inline and fused,
             unit_out=unit,
             unit_a_gs=not self.row_scales,
             activation=act,
@@ -995,19 +1070,29 @@ class CuteMoE:
             base=base,
             wsplit=b.local.w1_split,
         )
-        pl.desc_of["gu"] = (gu, q, sf, "w1", "w1_sf")
+        pl.desc_of["gu"] = (
+            gu,
+            None if inline else q,
+            None if inline else sf,
+            "w1",
+            "w1_sf",
+        )
         mid_t = U8 if unit else BF16
         self._add(
             pl,
             gu,
             [
-                _ptr(gs, F32),
+                _arg("gs", F32, 4) if inline else _ptr(gs, F32),
                 _arg("w1_gs", F32),
                 _arg("ids", I32),
                 _ptr(mid, mid_t),
                 _V(lambda c: pl.desc(c, "gu", dummy)),
                 _ptr(mid_sf, U8) if unit else _ptr(gs, BF16),
-                _ptr(dummy, F32),  # (rw_ptr: the down GEMM's)
+                _arg("wts", F32) if inline else _ptr(dummy, F32),
+                _arg("q", U8) if inline else None,
+                _arg("sf", U8, 4) if inline else None,
+                _arg("win", wdt) if inline else None,
+                _arg("out", BF16) if inline and fused else None,
                 I32(routes),
                 I32(E),
             ],
@@ -1023,6 +1108,7 @@ class CuteMoE:
             False,
             1,
             x_quant=not unit,
+            compact_sf=b.g["compact_down"],
             unit_a_gs=unit,
             fused_out=T if fused else 0,
             num_experts=E,
@@ -1047,6 +1133,10 @@ class CuteMoE:
                 _V(lambda c: pl.desc(c, "dn", dummy)),
                 _ptr(dummy, BF16) if unit else _ptr(mid, BF16),
                 _arg("wts", F32) if fused else _ptr(dummy, F32),
+                None,
+                None,
+                None,
+                None,  # gate/up only: q, sf, route weights, output to clear
                 I32(routes),
                 I32(E),
             ],
@@ -1171,8 +1261,8 @@ class CuteMoE:
                 place = 1 if bm <= 32 else 2
         ns = place == 1  # no Scatter
         # gate/up activation block scales (sf_gather_mode): the scatter's row-major copy for the long batches' token-
-        # major GEMM (its MMA's A scales, rearranged by the scale warps) and for mode 3, packed per tile for mode 0;
-        # mode 1: each row's token
+        # major GEMM (its MMA's A scales, rearranged by the scale warps; w256: BlockScales' 128x4 blocks of the same
+        # size) and for mode 3, packed per tile for mode 0; mode 1: each row's token
         sf_gather = 3 if long else 2 if ns else sf_gather_mode(m, bm, H)
         return _Choices(pdl, ranked, gu_claim, dn_claim, place, ns, sf_gather)
 
@@ -1198,7 +1288,7 @@ class CuteMoE:
             else dummy,
             eroute=ws.view("eroute", (E * g["mb"],), i32) if c.ns else dummy,
             tbase=ws.view("tbase", (tiles,), i32) if c.place else dummy,
-            pairs=ws.view("pairs", (tiles + 1,), i32) if g["dpair"] else dummy,
+            pairs=ws.view("pairs", (tiles + 1,), i32) if g["ptab"] else dummy,
             ecount=ws.view("ecount", (E,), i32) if c.ranked else dummy,
             # long batches: the gate/up gathers the input rows by token (GroupedGemm x_gather) and ScatterChunks writes
             # each row's token (Int32, in q) instead of copying the FP4 row
@@ -1295,8 +1385,9 @@ class CuteMoE:
                 fused=fused,
                 base=base,
                 row_scales=self.row_scales,
-                pairs=g["dpair"],
+                pairs=g["ptab"],
                 totals_first=atomic_offsets(m, long),
+                block_scales=g["w256"],
             )
         else:
             # about 128 CTAs (up to 8 tokens per CTA)
@@ -1341,6 +1432,21 @@ class CuteMoE:
                     [_ptr(v.pairs, I32, 4)] if long else []
                 )  # ScatterChunks: the pair tiles
                 + [I32(m)],
+                stream,
+            )
+        if long and g["w256"]:
+            # the activation block scales by row block in the 128x4 layout (one CTA per possible block)
+            self._add(
+                pl,
+                BlockScales(H),
+                [
+                    _arg("sf", U8, 16),
+                    _ptr(v.q, I32, 4),
+                    _ptr(v.count, I32),
+                    _ptr(v.sf, U8, 16),
+                    I32(m),
+                    I32(g["tiles"]),
+                ],
                 stream,
             )
 
@@ -1398,15 +1504,21 @@ class CuteMoE:
             gu = gu._replace(
                 stages=5
             )  # 2-CTA (half the weight rows per CTA): 5 stages fit
+        if g["w256"]:
+            # weight-major pairs: 128 weight rows per CTA at K 256, 5 stages
+            gu = Tiles(128, 256, 5)
         if gate_up_4th_stage(c.gu_claim, bm, gu.block_k, H):
             # a 4th stage (it fits since the SwiGLU epilogue needs no scratch) where the launch claims its tiles and
             # the K loop has at least 8 stages of K 512 (gate_up_4th_stage)
             gu = gu._replace(stages=4)
         gu_ev = weight_evict("GU", m, H // 512 if gu.block_k == 512 else 0, long, bm)
-        # per-tensor input: the gate/up loads no row scales (unit_a_gs), except without Scatter (route_rows): there the
-        # per-token kernel reads unit row scales (self._ones), the one compiled for per-token input. Its epilogue
-        # without the row-scale loads made cohere-nmc1.0 / qwen3.6-35b M=8-32 0.5-2% slower (the per-tensor A/B)
-        unit_gs = not self.row_scales and not ns
+        if g["tbl"]:
+            gu_ev = False  # (the pair table's tiles: no next-row-block expert at hand)
+        # per-tensor input: the gate/up loads no row scales (unit_a_gs), except without Scatter (route_rows) and as
+        # w256: there the per-token kernel reads unit row scales (self._ones), the one compiled for per-token input.
+        # Their epilogues without the row-scale loads were 0.5-2% slower (H = 2048, I = 512-768, M = 8-32), the w256
+        # gate/up about 5% (DeepSeek V4.1 Flash at M = 16384)
+        unit_gs = not self.row_scales and not ns and not g["w256"]
         # long batches with the fused finalize: the gate/up's load warp zeroes the output (ScatterChunks' serial pass
         # did before: dsv3 M=16384 54 instead of 17 us), not its epilogue (where H is small the epilogue limits)
         zero_rows = long and fused
@@ -1425,7 +1537,8 @@ class CuteMoE:
             zero_out=H if ns and fused else 0,
             zero_rows=H if zero_rows else 0,
             place_experts=E if place else 0,
-            token_major=long,
+            token_major=long and not g["w256"],
+            pair_table=g["tbl"],
             unit_a_gs=unit_gs,
             # SelectExperts' atomic totals, read by ScatterChunks: zero for the next call
             clear=E if atomic_offsets(m, long) else 0,
@@ -1482,7 +1595,7 @@ class CuteMoE:
         fused, ns, place, sf_gather = self.fused_finalize, c.ns, c.place, c.sf_gather
         gu = spec.tiles
         pl.sched = pl.sched._replace(gate_up=gu)
-        ones_gs = not self.row_scales and ns
+        ones_gs = not self.row_scales and (ns or g["w256"])
         zero_rows = long and fused
         self._grouped(
             pl,
@@ -1501,9 +1614,9 @@ class CuteMoE:
             _arg("q", FP4, 16) if long or ns else _ptr(v.q, FP4, 32),
             _arg("sf", FP8, 16) if sf_gather in (1, 2) else _ptr(v.sf, FP8, 16),
             spec.weights,
-            (_ptr(self._ones, F32) if ones_gs else _arg("gs", F32))
-            if ns
-            else _ptr(v.gs, F32),
+            _ptr(self._ones, F32)
+            if ones_gs
+            else (_arg("gs", F32) if ns else _ptr(v.gs, F32)),
             _ptr(v.q2, U8),
             self._claims(v, "gu", spec.die, two),
             tiles * cdiv(N1, gu.block_n),
@@ -1511,6 +1624,8 @@ class CuteMoE:
             tok=v.eroute if ns else v.q if long else v.sf if sf_gather == 1 else None,
             osf=v.sf2,
             tb=self._tokens_arg(m) if zero_rows else v.tbase if place else None,
+            # w256 over the pair table: the pairs' count, then the table
+            count=v.pairs if g["tbl"] else None,
             inv=(_arg("out", I32, 4) if fused else _ptr(v.inverse, I32, 4))
             if ns or zero_rows
             else None,
@@ -1518,16 +1633,17 @@ class CuteMoE:
         )
 
     def _down_spec(self, b, c):
-        """The down GEMM's launch decisions (``_GemmSpec``). Long batches, fused or as CTA pairs (``dpair``):
-        token-major (GroupedGemm.pick_tiles_token_major), by die (the geometry's ``die_w2``) 1-CTA at bn 256 with the
-        stages of ``DieRules.long_down_smem``, on sm_107a's rules the pairs over two N tiles (wide_down_pairs: K 256, the
-        most stages of sm_107a's shared memory). Else weight-major (GroupedGemm.pick_tiles; unfused long batches as CTA
+        """The down GEMM's launch decisions (``_GemmSpec``). Long batches where ``Rules.w256``: weight-major
+        variable-N CTA pairs (``GroupedGemm(w256=True)``), by die or ``wsplit``. Long batches, fused or as CTA pairs
+        (``dpair``): token-major (GroupedGemm.pick_tiles_token_major), by die (the geometry's ``die_w2``) 1-CTA at
+        bn 256 with the stages of ``DieRules.long_down_smem``, on sm_107a's rules the pairs over two N tiles
+        (wide_down_pairs: K 256, the most stages of sm_107a's shared memory). Else weight-major (GroupedGemm.pick_tiles; unfused long batches as CTA
         pairs where two_cta_down), by die or ``wsplit``; on sm_107a's rules weight pairs (weight_pair_down) and the
         shared memory of short_down_smem / ``DieRules.cta_smem`` / ``DieRules.long_down_smem``. Long batches' 1-CTA
         down GEMMs with PDL (``_long_down_pdl``)."""
         E, H, T, k2 = self.E, self.H, self.topk, self.I
         m, g, rules, dr = b.m, b.g, self.rules, self.die_rules
-        bm, long, two = g["bm"], g["long"], g["two"]
+        bm, long, two_rows = g["bm"], g["long"], g["two_rows"]
         fused, pdl, ns = self.fused_finalize, c.pdl, c.ns
         # non-gated shapes with 256 not dividing I (e.g. Nemotron 3 Super): the down GEMM's K tiles of 512 / 256, the
         # last one past I filled with zeros by the TMA (GroupedGemm k_tail)
@@ -1545,6 +1661,25 @@ class CuteMoE:
             and m * T >= DOWN_MMA_RPE * E
             and (bool(ktk) or (wm2 and k2 >= 4096 and k2 % 256 == 0))
         )
+        if g["down_w256"]:
+            # Long batches, unfused (Rules.w256): weight-major variable-N CTA pairs, K 256 x 5 stages and one
+            # accumulator (256 TMEM columns), over the pair table where the rows are padded to 128 (else the 256-row
+            # pairs as they are); by die over the split copy (static per-die pair lists), else wsplit where w2 itself
+            # is split
+            die = self._die_table(b, 1) is not None and g["die_w2"]
+            skw, wname = self._split_kw(b, 1, die)
+            kw = dict(
+                two_cta=True,
+                w256=True,
+                x_gather=True,
+                x_sf_gather=3,
+                pair_table=not two_rows,
+                unit_a_gs=True,
+                acc_stages=1,
+                k128=rules.k128(long),
+                **skw,
+            )
+            return _GemmSpec(Tiles(128, 256, 5), kw, die, wname, 1, w256=True)
         if long and (fused or g["dpair"]):
             # Long batches, fused: token-major (128 tokens x bn weight rows per tile, one CTA per SM, tiles from
             # GroupedGemm.pick_tiles_token_major), each tile row added into its token's output row with one bulk
@@ -1552,10 +1687,16 @@ class CuteMoE:
             # the gate/up pairs' padding). Unfused (down_pairs only): the same CTA pairs, each tile row stored into its
             # routed row with one bulk copy.
             dp = g["dpair"]
-            pk = dict(two_cta=True, pair_table=True) if dp else dict(skip_empty=two)
+            pk = (
+                dict(two_cta=True, pair_table=True) if dp else dict(skip_empty=two_rows)
+            )
             # by die over the split copy (not skip_empty); 1-CTA by die: bn DieRules.long_down_bn (sm_107a 256, else
             # the default) and the stages of DieRules.long_down_smem
-            die = (dp or not two) and self._die_table(b, 1) is not None and g["die_w2"]
+            die = (
+                (dp or not two_rows)
+                and self._die_table(b, 1) is not None
+                and g["die_w2"]
+            )
             die1 = bool(die) and not dp
             dbn, dk, dst, acc = GroupedGemm.pick_tiles_token_major(
                 H,
@@ -1611,11 +1752,11 @@ class CuteMoE:
         fkw = dict(fkw, k128=rules.k128(long))
         # the split copy on its dies' memory: by die (not skip_empty; claiming per die, except the CTA pairs: static
         # per-die lists)
-        die = not two and self._die_table(b, 1) is not None and g["die_w2"]
+        die = not two_rows and self._die_table(b, 1) is not None and g["die_w2"]
         skw, wname = self._split_kw(b, 1, die)
         fkw = dict(fkw, **skw)
         claim = c.dn_claim
-        if skw and not die and not wm2 and not two:
+        if skw and not die and not wm2 and not two_rows:
             # "split" without the die schedule: claiming from the first wave; not as CTA pairs, nor after the gate/up
             # pairs (skip_empty: the static order skips the padding's empty row blocks)
             claim = 1
@@ -1643,7 +1784,7 @@ class CuteMoE:
             sm_smem=self.sm_bytes,
             cta_smem=cap,
             claim_tiles=claim,
-            skip_empty=two,
+            skip_empty=two_rows,
             launch_pdl=pdl,
             k256=k256,
             **fkw,
@@ -1662,7 +1803,7 @@ class CuteMoE:
                 capacity=cap,
                 acc_stages=acc,
                 claim_tiles=claim,
-                skip_empty=two,
+                skip_empty=two_rows,
                 launch_pdl=pdl,
                 **fkw,
                 **ktk,
@@ -1674,7 +1815,7 @@ class CuteMoE:
             l2_tiles=down_l2_tiles(m, H, k2) if pdl and not wpair and not long else 0,
             evict_weights=weight_evict("DN", m),
             claim_tiles=claim,
-            skip_empty=two,
+            skip_empty=two_rows,
             acc_stages=acc,
             route_rows=T if eroute else 0,
             **fkw,
@@ -1706,7 +1847,22 @@ class CuteMoE:
         dn = spec.tiles
         pl.sched = pl.sched._replace(down=dn)
         op = GroupedGemm(H, k2, bm, dn.block_n, dn.block_k, dn.stages, False, **spec.kw)
-        if spec.token_major:
+        if spec.w256:
+            self._grouped(
+                pl,
+                op,
+                _ptr(v.q2, FP4, 32),
+                _ptr(v.sf2, FP8, 16),
+                spec.weights,
+                _ptr(self._dummy, F32),
+                _ptr(v.routed, BF16),
+                self._claims(v, "dn", spec.die, True),
+                tiles * cdiv(H, dn.block_n),
+                stream,
+                # the pair table where the rows are padded to 128 (else the GEMM counts the rows in use)
+                count=v.pairs if spec.kw["pair_table"] else None,
+            )
+        elif spec.token_major:
             dp = spec.pairs
             self._grouped(
                 pl,
@@ -1778,12 +1934,19 @@ class CuteMoE:
     def _long_down_pdl(self, b):
         """Long batches: whether the down GEMM launches with PDL after the gate/up, which then triggers its dependents
         at its start (``GroupedGemm(trigger_early)``; the long batches launch nothing else with PDL): where
-        ``rules.long_pdl`` and the down is 1-CTA, i.e. not as CTA pairs (``down_pairs``, unfused ``two_cta_down``) and
-        not after the gate/up's CTA pairs (it skips their padding's empty row blocks, ``skip_empty``). Before its wait
+        ``rules.long_pdl`` and the down GEMM is 1-CTA: not the token-major pairs (``dpair``), the w256 pairs
+        (``down_w256``, also over 128-row padding) or the unfused weight-major pairs (``two_cta_down``), and not
+        skipping 256-row padding (``two_rows``). Before its wait
         the down loads the weights of its first stages; its tiles come from ScatterChunks, which completed before the
         gate/up started. The gate/up's last tiles leave SMs idle, whose down CTAs then start."""
         g = b.g
-        if not g["long"] or g["two"] or g["dpair"] or not self.rules.long_pdl(self.H):
+        if (
+            not g["long"]
+            or g["two_rows"]
+            or g["dpair"]
+            or g["down_w256"]
+            or not self.rules.long_pdl(self.H)
+        ):
             return False
         return self.fused_finalize or not two_cta_down(
             b.m, self.topk, self.H, self.I, self.E
@@ -1855,11 +2018,21 @@ class CuteMoE:
             I32(self.E),
             I32(1),
         ]
-        op = self._add(pl, op, specs, stream)
+
         # the grid: CTAs resident at once, at most 2 per SM by shared memory (at least 1: sm_107a's CTAs by die can use
         # more than the device attributes report, DieRules.cta_smem)
-        per_sm = max(1, self.sm_bytes // op.storage.size_in_bytes())
-        grid = min(blocks, self.sms * min(per_sm, 2))
+        def grid_size(smem):
+            per_sm = max(1, self.sm_bytes // smem)
+            return min(blocks, self.sms * min(per_sm, 2))
+
+        # The rotation depends on the launch grid and belongs to the compile key.
+        rows = rotate_w256(pl.m, self.topk, self.E_total) if op.w256 else 0
+        w256_grid = grid_size(op.smem_bytes()) if rows else None
+        if w256_grid is not None:
+            op.set_w256_grid(w256_grid, rows)
+        op = self._add(pl, op, specs, stream)
+        grid = grid_size(op.storage.size_in_bytes())
+        assert w256_grid is None or grid == w256_grid, "w256: unexpected compiled grid"
         assert not op.two_cta or grid % 2 == 0, "two_cta: whole CTA pairs"
         # CTA pairs by die: each pair's rank slot within its claims block (claims[8 + pair])
         assert not (op.two_cta and getattr(op, "die", False)) or (
@@ -1938,7 +2111,7 @@ class CuteMoE:
           FP16 (FlashInfer's PackedPrecomputed pack fields; used as given, no normalization; BF16 / FP16 converted to
           FP32 exactly, a separate ``Plan``). A route whose id is outside
           [0, E) is skipped, as FlashInfer's TRT-LLM routing skips ids outside the rank's experts (e.g. -1 for CUDA
-          graph padding): it adds nothing and its weight is not read; a token without valid routes gets a zero row.
+          graph padding): its routing weight is ignored; a token without valid routes gets a zero row.
           A token's ids must name distinct experts, as a top-k selection does (not checked: repeated ids cause no
           out-of-bounds access, but their result is unspecified)."""
         m = q.shape[0]

@@ -19,6 +19,7 @@ adds varies):
   (``pair_claim_words``, ``DieRules.claim_words``).
 """
 
+from .schedule import GU_PAIR_EXP_RPE, GU_PAIR_PAD_LOW, padded_rows
 from .schedule_sm107 import SM107_CTA_SMEM
 
 # with split copies of the weights: the short batches' expected weight bytes per call from which their weight-major
@@ -50,6 +51,10 @@ SPLIT_DIRECT_CTAS = 1.25
 # SM100 / SM103: from this many routes per expert the long batches' gate/up of a non-gated activation reads the split
 # layout off-die instead of by die (die_gate_up)
 DIE_GU_NONGATED_RPE = 128
+# SM100 / SM103: below this H the gated gate/up's CTA pairs by die stay token-major where the pairs' expected fill
+# (routes per expert over the expected rows padded to 256) reaches DIE_W256_FILL (die_gate_up_w256)
+DIE_W256_H = 5120
+DIE_W256_FILL = 0.85
 
 
 def split_layout(w1_expert_bytes, w2_expert_bytes):
@@ -248,18 +253,32 @@ def die_gate_up(m, topk, total_experts, gated):
     return gated or m * topk < DIE_GU_NONGATED_RPE * total_experts
 
 
+def die_gate_up_w256(m, topk, h, total_experts):
+    """SM100 / SM103, by die (``long_by_die``, ``die_gate_up``): whether the gated gate/up's CTA pairs run weight-major
+    over each pair's live rows (``schedule.Rules.gate_up_w256``, with its pair table and ``gate_up_w256_pairs``) as
+    without the dies: at H of at least DIE_W256_H, and below it where the pairs' expected fill (routes per expert over
+    the expected rows padded to 256, ``padded_rows``) is under DIE_W256_FILL; else token-major. Against the
+    token-major pairs by die over the split layout (the whole call; per-token, both finalize settings): from the first
+    routes per expert of the pairs' range (over the pair table) 0.88-0.96x the time in short bursts and 0.85-0.91x at
+    the power limit, in the H >= 5120 gaps of ``two_cta_gate_up`` 0.95-1.005x and 0.92-0.97x, elsewhere 0.96-1.01x
+    and 0.96-1.00x. At H = 4096 with pairs about full the weight-major MMAs save little and the activation scales'
+    extra pass costs: GLM-5.3-Flash at M = 8192 (a fill of 0.87) 1.01x in both, at M = 16384 (0.89) 1.01x in short
+    bursts, Muse-Spark at M = 7168 (0.86) 1.005x at the power limit; at fills of 0.78-0.83 level in short bursts (up
+    to 1.01x per-tensor) and faster at the power limit (measured on these two shapes)."""
+    return h >= DIE_W256_H or m * topk / total_experts < DIE_W256_FILL * padded_rows(
+        m, topk, total_experts, 256
+    )
+
+
 class DieRules:
     """The die decisions ``CuteMoE`` takes where the GPU has two locality domains (``CuteMoE.die_rules``), each for its
-    architecture: sm_107a's (``sm107``) or SM100 / SM103's; ``device_smem`` the device's shared memory per CTA."""
+    architecture: sm_107a's (``sm107``) or SM100 / SM103's (``sm103``: SM103's exceptions); ``device_smem`` the device's
+    shared memory per CTA."""
 
-    def __init__(self, sm107, device_smem):
-        self.sm107, self.device_smem = sm107, device_smem
+    def __init__(self, sm107, device_smem, sm103=False):
+        self.sm107, self.device_smem, self.sm103 = sm107, device_smem, sm103
         # the long batches' 1-CTA token-major down by die (long_down_smem): sm_107a bn 256, else the default
         self.long_down_bn = 256 if sm107 else None
-        # whether a batch's geometry (direct or grouped, row padding, CTA pairs) over the split layout can differ from
-        # the ordinary weights': on sm_107a (split_direct, die_schedule's pair limits and long downs); SM100 / SM103
-        # run by die with the ordinary weights' tiles and CTA pairs
-        self.changes_geometry = sm107
 
     @staticmethod
     def claim_words(sms):
@@ -284,6 +303,26 @@ class DieRules:
     def gate_up(self, m, topk, total_experts, gated):
         """By die (``by_die``), whether the gate/up runs by die too: always on sm_107a, else ``die_gate_up``."""
         return self.sm107 or die_gate_up(m, topk, total_experts, gated)
+
+    def w256_low_band(self, m, topk, total_experts):
+        """SM103, by die: whether both w256 GEMMs keep the form they take without w256 where the w256 range reaches
+        below the token-major gate/up pairs (under GU_PAIR_EXP_RPE routes per expert, expected rows padded to 256 above
+        GU_PAIR_PAD_LOW times those padded to 128: 128-130 routes per expert), where about half of the experts' pairs
+        hold a single 128-row block. There the w256 GEMMs by die measured slower on SM103 (the whole call 1.02-1.04x
+        in short bursts and 1.01-1.03x at the power limit, the gate/up's share the larger; DeepSeek V3, DeepSeek-V4.1
+        Flash, Qwen3.8-2.4T, both input scales and finalize settings); from where the token-major pairs start, 0.89-0.98x
+        in both. SM100 keeps them (faster at the power limit)."""
+        return (
+            self.sm103
+            and m * topk < GU_PAIR_EXP_RPE * total_experts
+            and padded_rows(m, topk, total_experts, 256)
+            > GU_PAIR_PAD_LOW * padded_rows(m, topk, total_experts, 128)
+        )
+
+    def gate_up_w256(self, m, topk, h, total_experts):
+        """By die (``by_die`` and ``gate_up``), whether the gated gate/up's CTA pairs run weight-major as without the
+        dies on SM100 / SM103 (``schedule.Rules.w256``). On sm_107a ``schedule_sm107.Rules.w256`` decides both layers."""
+        return not self.sm107 and die_gate_up_w256(m, topk, h, total_experts)
 
     def cta_smem(self, h, cta_smem, down, fused):
         """The shared memory the short batches' weight-major GEMMs by die fit their stages to (``die_cta_smem``;

@@ -1,28 +1,20 @@
-"""SM100 NVFP4 direct GEMM (M <= 4) for the per-token MoE.
+"""NVFP4 direct GEMM for M <= 4.
 
-One CTA of 4 warps per (route, 128 weight rows), no warp specialization. The MMA is 128 weight rows
-x 16 activation rows (the TMA box starts at the route's input row, so only accumulator column 0 is used).
+One CTA per (route, 128 weight rows). Warp 1 streams the operands while warp 0
+issues the scale copies and MMAs. All four warps read the result from TMEM
+and run the epilogue. Only the first column of the 128 x 16 accumulator is used.
 
-Structure:
-- prologue: warp 0 prefetches the TMA descriptors (they are read from global memory) and allocates
-  64 TMEM columns; ``griddepcontrol.launch_dependents`` (PDL; after the wait with ``trigger_late``), the
-  expert and the weight loads before ``griddepcontrol.wait`` (see ``DirectGemm``), the row scale after it;
-  mbarrier init by warp 0 without ``fence.mbarrier_init``;
-- shared memory: W stages, W_SF stages, A stages, A_SF stages, ready[S], mma_done[2] in that
-  order (offsets 0 / 65536 / 73728 / 81920 / 90112 / 90144 for 4 stages of BK 256);
-  TMEM: accumulator 128x16 at column 0, weight scales at 16, activation scales at 32;
-- the software pipeline: all stages are filled up front; per K tile every thread waits
-  ``ready[slot]``, warp 0 copies the weight then (after ``bar.sync``) the activation scales to
-  TMEM and issues 4 MMAs + a commit to ``mma_done[ki % 2]``; from the second tile on, every
-  thread waits for the previous MMA and refills its slot. Each TMA is preceded by a CTA-wide
-  ``bar.sync`` and the expect_tx is issued by thread 0;
-- epilogue (SwiGLU): ``tcgen05.ld.32x32b.x16``, column 0 (+0.0), times a_gs * w_gs, the 128
-  values go through shared memory (the rows are interleaved per 8 and a plain ``st.shared`` /
-  ``ld.shared.v2`` pairs them) so that thread j < 64 holds gate j and up j, then one predicated
-  ``st.global.b16`` (``unit_out``: warps 0 and 1 quantize their 32 outputs each to NVFP4 with block scales only).
+When RouteInput runs first (H > 8192), and always in down, warp 1 issues
+the first S stages of weights before the PDL wait. Otherwise gate/up also
+handles routing: it waits before reading ids, then loads a single input row
+with all four warps while the weight transfers are in flight. Each ready
+barrier counts only bytes transferred through TMA. Down loads the gate/up's
+NVFP4 intermediate through TMA or, with ``x_quant``, quantizes the BF16 row
+per token into every stage.
 
-Inline PTX is used only for the predicated issue of the TMA loads, block-scale copies and MMAs
-(``[P1]``, ``[P2]``); see ``HANDWRITTEN_PTX.md``.
+Each stage has its own completion barrier. The load warp can reuse a stage
+as soon as its MMA completes, independently of the following stage. A separate
+commit after the K loop releases all four warps for the epilogue.
 """
 
 import cutlass
@@ -30,15 +22,14 @@ import cutlass.cute as cute
 import cutlass.memory
 from cutlass import Float32, Int32, Int64, Uint16, Uint32
 from cutlass._mlir import ir
-from cutlass.cute.nvgpu import warp as nvwarp
-from cutlass.cutlass_dsl import dsl_user_op
+from cutlass.cute.nvgpu import tcgen05, warp as nvwarp
+from cutlass.experimental import primitives as prims
 
 from .activation import as_activation
 from .gemm import (
     LOG2E,
     OPERAND_DESC,
     SCALE_DESC,
-    _asm,
     _encode,
     cvt_e2m1x2,
     cvt_e4m3x2,
@@ -51,143 +42,16 @@ from .gemm import (
     gmem_bf16,
     smem_ptr,
     st_global,
+    tcgen05_cp_32x128b_x4,
+    tcgen05_mma_nvf4,
     tmem_load,
     ld_shared_v2_f32,
     use_pdl,
 )
+from .router import load_route_weight
+from .scatter import ld_u32, ld_v4, zero_row
 
 
-# --------------------------------------------------------------------------------------------
-# Inline PTX (cases and evidence: HANDWRITTEN_PTX.md, ids in brackets)
-# --------------------------------------------------------------------------------------------
-# [P1] The refill predicate (k tile < K) is evaluated inside the asm (``setp`` + ``@p``):
-# an ``Int32(nk < K)`` computed in the DSL was folded to true by CuTeDSL's MLIR pipeline inside the
-# ``if ki > 0`` region, which issued out-of-range TMAs whose zero fill raced with the epilogue's
-# use of stage 0. [P2] The elected lane of warp 0 issues TMA, tcgen05.cp and MMA under a predicate;
-# ``cute.arch.elect_one()`` branches instead.
-@dsl_user_op
-def expect_tx_if_lt(bar, nbytes: int, kk, k: int, *, loc=None, ip=None):
-    """``@p mbarrier.arrive.expect_tx`` with p = kk < k [P1]."""
-    _asm(
-        None,
-        [Int32(bar).ir_value(loc=loc, ip=ip), Int32(kk).ir_value(loc=loc, ip=ip)],
-        f"{{ .reg .pred p; setp.lt.s32 p, $1, {k}; "
-        f"@p mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], {nbytes}; }}",
-        "r,r",
-        True,
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def tma_load_if_lt(dst, desc, bar, coords, tid, kk, k: int, *, loc=None, ip=None):
-    """``@p cp.async.bulk.tensor.{n}d`` global -> shared (mbarrier completion) by the elected lane of warp 0,
-    p = elect && tid < 32 && kk < k [P1, P2]. No L2 cache policy."""
-    n = len(coords)
-    cs = ", ".join(f"${3 + i}" for i in range(n))
-    ops = [
-        Int32(dst).ir_value(loc=loc, ip=ip),
-        Int64(desc).ir_value(loc=loc, ip=ip),
-        Int32(bar).ir_value(loc=loc, ip=ip),
-    ]
-    ops += [Int32(c).ir_value(loc=loc, ip=ip) for c in coords]
-    ops += [Int32(tid).ir_value(loc=loc, ip=ip), Int32(kk).ir_value(loc=loc, ip=ip)]
-    t, kv = 3 + n, 4 + n
-    _asm(
-        None,
-        ops,
-        f"{{ .reg .pred p, e, w; .reg .b32 r; elect.sync r|e, -1; setp.lt.u32 w, ${t}, 32; "
-        f"setp.lt.s32 p, ${kv}, {k}; and.pred p, p, e; and.pred p, p, w; "
-        f"@p cp.async.bulk.tensor.{n}d.shared::cta.global.mbarrier::complete_tx::bytes [$0], [$1, {{{cs}}}], "
-        f"[$2]; }}",
-        "r,l,r" + ",r" * n + ",r,r",
-        True,
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def tcgen05_cp_x4_elect(tid, taddrs, sdescs, *, loc=None, ip=None):
-    """Elected lane of warp 0 (predicated, no branch): ``tcgen05.cp.cta_group::1.warpx4.32x128b`` per pair [P2]."""
-    n = len(taddrs)
-    ops = [Int32(tid).ir_value(loc=loc, ip=ip)] + [
-        Int32(a).ir_value(loc=loc, ip=ip) for a in taddrs
-    ]
-    ops += [Int64(d).ir_value(loc=loc, ip=ip) for d in sdescs]
-    body = " ".join(
-        f"@p tcgen05.cp.cta_group::1.warpx4.32x128b [${1 + i}], ${1 + n + i};"
-        for i in range(n)
-    )
-    _asm(
-        None,
-        ops,
-        "{ .reg .pred p, w; .reg .b32 r; elect.sync r|p, -1; setp.lt.u32 w, $0, 32; and.pred p, p, w; "
-        + body
-        + " }",
-        "r" + ",r" * n + ",l" * n,
-        True,
-        loc,
-        ip,
-    )
-
-
-@dsl_user_op
-def tcgen05_mma_nvf4_elect(
-    d_taddr,
-    adescs,
-    bdescs,
-    idesc: int,
-    asf_taddrs,
-    bsf_taddrs,
-    first,
-    commit_bar,
-    *,
-    loc=None,
-    ip=None,
-):
-    """One elected lane (predicated): the K block's MMAs (the first accumulates iff ``first`` != 0),
-    then ``tcgen05.commit`` to ``commit_bar`` [P2]."""
-    n = len(adescs)
-    ops = [
-        Int32(d_taddr).ir_value(loc=loc, ip=ip),
-        Int32(first).ir_value(loc=loc, ip=ip),
-        Int32(commit_bar).ir_value(loc=loc, ip=ip),
-    ]
-    ops += [Int64(x).ir_value(loc=loc, ip=ip) for x in adescs] + [
-        Int64(x).ir_value(loc=loc, ip=ip) for x in bdescs
-    ]
-    ops += [Int32(x).ir_value(loc=loc, ip=ip) for x in asf_taddrs] + [
-        Int32(x).ir_value(loc=loc, ip=ip) for x in bsf_taddrs
-    ]
-    a0, b0, sa0, sb0 = 3, 3 + n, 3 + 2 * n, 3 + 3 * n
-    body = []
-    for i in range(n):
-        acc = "q" if i == 0 else "1"
-        body.append(
-            f"@e tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.scale_vec::4X [$0], ${a0 + i}, ${b0 + i}, "
-            f"{idesc}, [${sa0 + i}], [${sb0 + i}], {acc};"
-        )
-    body.append(
-        "@e tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [$2];"
-    )
-    _asm(
-        None,
-        ops,
-        "{ .reg .pred e, q; .reg .b32 r; elect.sync r|e, -1; setp.ne.s32 q, $1, 0; "
-        + " ".join(body)
-        + " }",
-        "r,r,r" + ",l" * (2 * n) + ",r" * (2 * n),
-        True,
-        loc,
-        ip,
-    )
-
-
-# --------------------------------------------------------------------------------------------
-# Conversions through CuTeDSL / NVVM ops
-# --------------------------------------------------------------------------------------------
 def max3_f32(a, b, c):
     """max(a, b, c): two ``max.f32``, which ptxas fuses into one FMNMX3."""
     return cute.arch.fmax(cute.arch.fmax(a, b), c)
@@ -225,7 +89,9 @@ GS_SCALE = 1.0 / 2688.0  # 0f39C30C31: global scale = amax / (448 * 6)
 def make_direct_descriptors(gemm: "DirectGemm", a_q, a_sf, w_q, w_sf):
     """[W, A, W_SF, A_SF] descriptors (128 B each): W boxes of 128 rows, A boxes of 16 rows starting at
     the route's input row, block scales as 5-D [256, 2, K/64, tiles, 1] boxes of one 128-row tile (A: one
-    tile per input row)."""
+    tile per input row). With compact_sf the A scale box fetches the first 128 bytes of each 512-byte
+    tile. The global strides are unchanged. A and A_SF have empty descriptor slots when the CTA
+    reads the input directly or quantizes it in shared memory."""
     import torch
 
     k, bk = gemm.k, gemm.bk
@@ -241,13 +107,13 @@ def make_direct_descriptors(gemm: "DirectGemm", a_q, a_sf, w_q, w_sf):
             True,
         )
 
-    def scales(x):
+    def scales(x, compact=False):
         tiles = x.numel() // row_bytes
         return _encode(
             x.data_ptr(),
             [256, 2, k // 64, tiles, 1],
             [256, 512, row_bytes, tiles * row_bytes],
-            [256, 2, bk // 64, 1, 1],
+            [128, 1, bk // 64, 1, 1] if compact else [256, 2, bk // 64, 1, 1],
             False,
         )
 
@@ -255,7 +121,7 @@ def make_direct_descriptors(gemm: "DirectGemm", a_q, a_sf, w_q, w_sf):
         operand(w_q, 128),
         operand(a_q, 16) if a_q is not None else [0] * 16,
         scales(w_sf),
-        scales(a_sf) if a_sf is not None else [0] * 16,
+        scales(a_sf, gemm.compact_sf) if a_sf is not None else [0] * 16,
     ]
     flat = [v - (1 << 64) if v >= (1 << 63) else v for d in descs for v in d]
     return torch.tensor(flat, dtype=torch.int64, device=w_q.device)
@@ -271,8 +137,11 @@ class DirectGemm:
         stages: Stages in flight.
         act: SwiGLU of the gate/up rows interleaved per 8 (output N / 2 columns), else BF16 [routes, N].
         routes_per_row: Routes sharing an input row (topk for gate/up, 1 for down).
-        trigger_late: PDL (always on; every weight load before the wait, see ``__init__``) with launch_dependents after
-            the wait instead of before. The weights are loaded without an L2 cache policy.
+        trigger_late: trigger PDL dependents after waiting for the previous kernel to finish.
+        compact_sf: pack the activation block scales in the two-stage down GEMM.
+        input_weights_dtype: if set, gate/up reads the caller's input directly
+            and converts route weights of this type to FP32 for down or reduction.
+        zero_output: gate/up also clears each output row for fused down.
     """
 
     def __init__(
@@ -293,6 +162,9 @@ class DirectGemm:
         num_experts=1,
         base=0,
         wsplit=False,
+        compact_sf=False,
+        input_weights_dtype=None,
+        zero_output=False,
     ):
         # wsplit (locality.localize_weights(localize="split")): the weights and their block scales in the split layout
         # [2, E, N / 2, ...]: the CTA's 128-row weight tile (expert x, N tile nb) is tile locality.split_tile(x NT + nb)
@@ -323,9 +195,8 @@ class DirectGemm:
         # CAS loop). Outputs: BF16 atomics in a varying order, not deterministic.
         assert not fused_out or not act
         self.fused_out = fused_out
-        # PDL: read the route's expert (the caller's id) and issue every stage's weight loads before the wait (the
-        # producer triggers after its wait, so the ids it read are final); trigger_late: launch_dependents after the
-        # wait instead of before.
+        # Gate/up triggers down after its wait so down can prefetch weights
+        # from the caller's ids before its own wait.
         self.trigger_late = trigger_late
         assert n % 128 == 0 and k % bk == 0 and bk == 256
         self.n, self.k, self.bk, self.stages, self.act = n, k, bk, stages, act
@@ -346,10 +217,24 @@ class DirectGemm:
         self.w_bytes = 128 * bk // 2
         self.a_bytes = 16 * bk // 2
         self.sf_bytes = bk // 64 * 512
+        # compact_sf (two-stage down): only accumulator column 0 is used, i.e. the first four bytes of each 512-byte
+        # scale tile. The box takes the first 128 bytes of each of a stage's four tiles into the first 512 bytes of a
+        # 1 KiB slot; each tcgen05.cp still reads 512 bytes (through byte 895), whose later rows feed unused columns.
+        # The FP4 tile keeps its full size.
+        assert not compact_sf or (not act and unit_a_gs and stages == 2)
+        self.compact_sf = compact_sf
+        self.a_sf_bytes = 1024 if compact_sf else self.sf_bytes
+        a_transfer = self.a_bytes + (512 if compact_sf else self.sf_bytes)
+        self.input_weights_dtype = input_weights_dtype
+        self.inline_input = input_weights_dtype is not None
+        self.zero_output = zero_output
+        if self.inline_input:
+            assert act and not x_quant and trigger_late and k <= 8192
+        assert not zero_output or self.inline_input
         self.stage_bytes = (
             self.w_bytes
             + self.sf_bytes
-            + (0 if x_quant else self.a_bytes + self.sf_bytes)
+            + (0 if x_quant or self.inline_input else a_transfer)
         )
         self.tmem_cols = 64
         self.threads = 128
@@ -364,11 +249,19 @@ class DirectGemm:
         desc_ptr: cute.Pointer,
         x_ptr: cute.Pointer,
         rw_ptr: cute.Pointer,
+        q_in,
+        sf_in,
+        win,
+        y_ptr,
         routes: Int32,
         num_experts: Int32,
         stream,
     ):
         S = self.stages
+        # A is a single row when read directly. Include the unused part of the
+        # last 16-row MMA and 512-byte scale copy in the allocation.
+        a_size = self.k // 2 + 2048 if self.inline_input else S * self.a_bytes
+        sf_size = self.k // 4 + 512 if self.inline_input else S * self.a_sf_bytes
 
         @cute.struct
         class Storage:
@@ -378,16 +271,12 @@ class DirectGemm:
             sWSF: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Uint8, S * self.sf_bytes], 1024
             ]
-            sA: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint8, S * self.a_bytes], 1024
-            ]
-            sASF: cute.struct.Align[
-                cute.struct.MemRange[cutlass.Uint8, S * self.sf_bytes], 1024
-            ]
+            sA: cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, a_size], 1024]
+            sASF: cute.struct.Align[cute.struct.MemRange[cutlass.Uint8, sf_size], 1024]
             ready: cute.struct.MemRange[cutlass.Int64, S]
-            mma_done: cute.struct.MemRange[cutlass.Int64, 2]
+            # One barrier per reusable slot, then one for the final accumulator.
+            mma_done: cute.struct.MemRange[cutlass.Int64, S + 1]
             tmem_holding: cute.struct.MemRange[cutlass.Int32, 1]
-            pad: cute.struct.MemRange[cutlass.Uint8, 512]  # unused (keeps the layout)
             # x_quant: the barriers are live while the row is quantized, so its scratch is separate
             qscr: cute.struct.Align[
                 cute.struct.MemRange[cutlass.Uint8, 512 if self.x_quant else 16],
@@ -407,7 +296,9 @@ class DirectGemm:
         x = cute.make_tensor(
             x_ptr, cute.make_layout((rows, self.k), stride=(self.k, 1))
         )
-        self.kernel(a_gs, w_gs, ids, out, descs, x, rw_ptr).launch(
+        self.kernel(
+            a_gs, w_gs, ids, out, descs, x, rw_ptr, q_in, sf_in, win, y_ptr
+        ).launch(
             grid=[routes, self.n // 128, 1],
             block=[self.threads, 1, 1],
             stream=stream,
@@ -425,55 +316,37 @@ class DirectGemm:
     def _load(
         self, st, desc, slot, kk, w_row, row, ready, part: cutlass.Constexpr = "all"
     ):
-        """One stage: thread 0 expects the bytes, then warp 0 issues W, W_SF, A, A_SF, each after a
-        CTA-wide bar.sync. Everything is predicated on kk < K inside the PTX.
-        part "w": expect + weights only; "a": the activation loads only."""
-        tidx, _, _ = cute.arch.thread_idx()
+        """Issue one stage from the load warp's elected lane. part "w": arm ready for the whole stage (A bytes
+        included) and load W / W_SF before the PDL wait; "a": A / A_SF after it; "all": both (refills). A is skipped
+        when read directly (inline_input) or quantized in shared memory (x_quant)."""
         bar = ready + slot
-        if cutlass.const_expr(part != "a"):
-            if tidx == 0:
-                expect_tx_if_lt(bar.toint(), self.stage_bytes, kk, self.k)
-        sW = st.sW.data_ptr().toint()
-        sWSF = st.sWSF.data_ptr().toint()
-        sA = st.sA.data_ptr().toint()
-        sASF = st.sASF.data_ptr().toint()
-        barv = bar.toint()
-        if cutlass.const_expr(part != "a"):
-            cute.arch.barrier()
-            tma_load_if_lt(
-                sW + slot * self.w_bytes, desc, barv, [kk // 2, w_row], tidx, kk, self.k
-            )
-            cute.arch.barrier()
-            tma_load_if_lt(
-                sWSF + slot * self.sf_bytes,
-                desc + 256,
-                barv,
-                [0, 0, kk // 64, w_row // 128, 0],
-                tidx,
-                kk,
-                self.k,
-            )
-        if cutlass.const_expr(not self.x_quant and part != "w"):
-            cute.arch.barrier()
-            tma_load_if_lt(
-                sA + slot * self.a_bytes,
-                desc + 128,
-                barv,
-                [kk // 2, row],
-                tidx,
-                kk,
-                self.k,
-            )
-            cute.arch.barrier()
-            tma_load_if_lt(
-                sASF + slot * self.sf_bytes,
-                desc + 384,
-                barv,
-                [0, 0, kk // 64, row, 0],
-                tidx,
-                kk,
-                self.k,
-            )
+        with cute.arch.elect_one():
+            if cutlass.const_expr(part != "a"):
+                cute.arch.mbarrier_arrive_and_expect_tx(bar, self.stage_bytes)
+                prims.cp_async_bulk_tensor_shared_cta_global(
+                    st.sW.data_ptr() + slot * self.w_bytes, desc, [kk // 2, w_row], bar
+                )
+                prims.cp_async_bulk_tensor_shared_cta_global(
+                    st.sWSF.data_ptr() + slot * self.sf_bytes,
+                    desc + 256,
+                    [0, 0, kk // 64, w_row // 128, 0],
+                    bar,
+                )
+            if cutlass.const_expr(
+                not self.x_quant and not self.inline_input and part != "w"
+            ):
+                prims.cp_async_bulk_tensor_shared_cta_global(
+                    st.sA.data_ptr() + slot * self.a_bytes,
+                    desc + 128,
+                    [kk // 2, row],
+                    bar,
+                )
+                prims.cp_async_bulk_tensor_shared_cta_global(
+                    st.sASF.data_ptr() + slot * self.a_sf_bytes,
+                    desc + 384,
+                    [0, 0, kk // 64, row, 0],
+                    bar,
+                )
 
     @cute.kernel
     def kernel(
@@ -485,6 +358,10 @@ class DirectGemm:
         descs: cute.Tensor,
         x: cute.Tensor,
         rw_ptr: cute.Pointer,
+        q_in,
+        sf_in,
+        win,
+        y_ptr,
     ):
         S, KT, BK = self.stages, self.kt, self.bk
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -494,14 +371,29 @@ class DirectGemm:
             nb = (nb % 2) * (self.n // 256) + nb // 2
         smem = cutlass.memory.SmemAllocator()
         st = smem.allocate(self.storage)
+        if cutlass.const_expr(self.compact_sf):
+            # The last three scale copies also read the padding past the box.
+            for s in cutlass.range_constexpr(S):
+                addr = st.sASF.data_ptr().toint() + s * self.a_sf_bytes + 512 + tidx * 4
+                cute.arch.store(smem_ptr(Uint32, addr, 4), Uint32(0))
+            cute.arch.fence_proxy("async.shared", space="cta")
         ready = st.ready.data_ptr()
         mma_done = st.mma_done.data_ptr()
         holding = st.tmem_holding.data_ptr()
-        desc = descs.iterator.toint()
+        # The NVVM tensor load takes a generic pointer to the descriptor.
+        desc = cute.make_ptr(
+            cutlass.Uint8,
+            descs.iterator.toint(),
+            cute.AddressSpace.generic,
+            assumed_align=64,
+        )
         if warp == 0:
             with cute.arch.elect_one():
-                for d in cutlass.range_constexpr(4):
-                    prefetch_tensormap(desc + 128 * d)
+                # W, A, W scales, A scales. Inline gate/up uses only W and its scales.
+                for d in cutlass.range_constexpr(2 if self.inline_input else 4):
+                    prefetch_tensormap(
+                        desc.toint() + (256 if self.inline_input else 128) * d
+                    )
         if warp == 0:
             cute.arch.alloc_tmem(self.tmem_cols, holding)
         cute.arch.barrier()
@@ -512,23 +404,29 @@ class DirectGemm:
         row = route // self.rpr
         if cutlass.const_expr(not self.trigger_late):
             cute.arch.griddepcontrol_launch_dependents()
-        expert = Int32(0)
+        if cutlass.const_expr(self.inline_input):
+            # First kernel of the chain. Wait for the caller's ids before using
+            # them, and before allowing down to read them ahead of its wait.
+            cute.arch.griddepcontrol_wait()
         expert = ids[route] - self.base  # the caller's id, skipped outside [0, E)
         expert = Int32(
             cutlass.select_((expert >= 0) & (expert < self.E), expert, Int32(0))
         )
         if warp == 0:
-            for s in cutlass.range_constexpr(S):
-                with cute.arch.elect_one():
+            with cute.arch.elect_one():
+                for s in cutlass.range_constexpr(S):
                     cute.arch.mbarrier_init(ready + s, 1)
-            for s in cutlass.range_constexpr(2):
-                with cute.arch.elect_one():
                     cute.arch.mbarrier_init(mma_done + s, 1)
-        for s in cutlass.range_constexpr(S):
-            self._load(
-                st, desc, s, s * BK, self._w_row(expert, nb), row, ready, part="w"
-            )
-        cute.arch.griddepcontrol_wait()
+                cute.arch.mbarrier_init(mma_done + S, 1)
+            cute.arch.mbarrier_init_fence()
+            cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.barrier()
+        w_row = self._w_row(expert, nb)
+        if warp == 1:
+            for s in cutlass.range_constexpr(S):
+                self._load(st, desc, s, s * BK, w_row, row, ready, part="w")
+        if cutlass.const_expr(not self.inline_input):
+            cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.trigger_late):
             cute.arch.griddepcontrol_launch_dependents()
         a_scale = Float32(0.0)
@@ -538,10 +436,34 @@ class DirectGemm:
             a_scale = Float32(1.0)
         else:
             a_scale = a_gs[row]
-        w_row = self._w_row(expert, nb)
+        if cutlass.const_expr(self.inline_input):
+            if cutlass.const_expr(self.zero_output):
+                if (nb == 0) & (route % self.rpr == 0):
+                    zero_row(y_ptr, row, tidx, self.k, 128)
+            # One CTA per route (nb 0) writes its FP32 weight, and the token's first route has cleared its output
+            # row (fused); down and ReduceRoutes read them only after their PDL wait.
+            if (tidx == 0) & (nb == 0):
+                weight = load_route_weight(win, Int64(route), self.input_weights_dtype)
+                idx = ids[route] - self.base
+                routes, _, _ = cute.arch.grid_dim()
+                w = cute.make_tensor(rw_ptr, cute.make_layout(routes))
+                w[route] = Float32(
+                    cutlass.select_((idx >= 0) & (idx < self.E), weight, Float32(0.0))
+                )
+            self._read_input(st, q_in, sf_in, row, tidx)
+            cute.arch.fence_proxy("async.shared", space="cta")
+            cute.arch.barrier()
         if cutlass.const_expr(not self.x_quant):
-            for s in cutlass.range_constexpr(S):
-                self._load(st, desc, s, s * BK, w_row, row, ready, part="a")
+            if warp == 1:
+                if cutlass.const_expr(not self.inline_input):
+                    for s in cutlass.range_constexpr(S):
+                        self._load(st, desc, s, s * BK, w_row, row, ready, part="a")
+                # Refill exactly KT - S slots. No predication at the tail, where
+                # an extra TMA could overwrite the epilogue's shared scratch.
+                for prev in cutlass.range(KT - S, unroll=1):
+                    slot = prev % S
+                    cute.arch.mbarrier_wait(mma_done + slot, (prev // S) % 2)
+                    self._load(st, desc, slot, (prev + S) * BK, w_row, row, ready)
 
         sW = st.sW.data_ptr().toint()
         sWSF = st.sWSF.data_ptr().toint()
@@ -551,53 +473,57 @@ class DirectGemm:
         asf_col = tmem_base + 32
         idesc = mma_idesc(128, 16)
         KC = BK // 64
-        for ki in cutlass.range(KT, unroll=1):
-            slot = ki % S
-            cute.arch.mbarrier_wait(ready + slot, (ki // S) % 2)
-            wsf_desc = Int64(((sWSF + slot * self.sf_bytes) >> 4) & 0x3FFF) | SCALE_DESC
-            asf_desc = Int64(((sASF + slot * self.sf_bytes) >> 4) & 0x3FFF) | SCALE_DESC
-            offs = [
-                (kc * 32) | ((4 * kc) & 7) << 49 for kc in range(KC)
-            ]  # 512 B per 64 K: (off >> 4) | (off >> 7 & 7) << 49
-            tcgen05_cp_x4_elect(
-                tidx,
-                [wsf_col + 4 * kc for kc in range(KC)],
-                [wsf_desc + o for o in offs],
-            )
-            cute.arch.barrier()
-            tcgen05_cp_x4_elect(
-                tidx,
-                [asf_col + 4 * kc for kc in range(KC)],
-                [asf_desc + o for o in offs],
-            )
-            if warp == 0:
+        if warp == 0:
+            for ki in cutlass.range(KT, unroll=1):
+                slot = ki % S
+                cute.arch.mbarrier_wait(ready + slot, (ki // S) % 2)
+                prims.tcgen05_fence("after_thread_sync")
+                wsf_desc = (
+                    Int64(((sWSF + slot * self.sf_bytes) >> 4) & 0x3FFF) | SCALE_DESC
+                )
+                # Inline gate/up keeps every K tile in shared memory, independent of the W ring.
+                sf_offset = ki * 64 if self.inline_input else slot * self.a_sf_bytes
+                a_offset = ki * 128 if self.inline_input else slot * self.a_bytes
+                asf_desc = Int64(((sASF + sf_offset) >> 4) & 0x3FFF) | SCALE_DESC
+                offs = [
+                    (kc * 32) | ((4 * kc) & 7) << 49 for kc in range(KC)
+                ]  # 512 B per 64 K: (off >> 4) | (off >> 7 & 7) << 49
                 w_desc = (
                     Int64(((sW + slot * self.w_bytes) >> 4) & 0x3FFF) | OPERAND_DESC
                 )
-                a_desc = (
-                    Int64(((sA + slot * self.a_bytes) >> 4) & 0x3FFF) | OPERAND_DESC
-                )
-                tcgen05_mma_nvf4_elect(
-                    tmem_base,
-                    [w_desc + 2 * kb for kb in range(KC)],
-                    [a_desc + 2 * kb for kb in range(KC)],
-                    idesc,
-                    [wsf_col + 4 * kb for kb in range(KC)],
-                    [asf_col + 4 * kb for kb in range(KC)],
-                    ki,
-                    (mma_done + ki % 2).toint(),
-                )
-            if ki > 0:
-                prev = ki - 1
-                cute.arch.mbarrier_wait(mma_done + prev % 2, (prev // 2) % 2)
-                nk = (prev + S) * BK
-                self._load(st, desc, prev % S, nk, w_row, row, ready)
-        last = KT - 1
-        cute.arch.mbarrier_wait(mma_done + last % 2, (last // 2) % 2)
-        cute.arch.barrier()
+                a_desc = Int64(((sA + a_offset) >> 4) & 0x3FFF) | OPERAND_DESC
+                with cute.arch.elect_one():
+                    for kc in cutlass.range_constexpr(KC):
+                        tcgen05_cp_32x128b_x4(wsf_col + 4 * kc, wsf_desc + offs[kc])
+                    for kc in cutlass.range_constexpr(KC):
+                        # Stride in 16-byte units: one for inline gate/up, eight for compact down.
+                        off = (
+                            kc
+                            if self.inline_input
+                            else (8 * kc if self.compact_sf else offs[kc])
+                        )
+                        tcgen05_cp_32x128b_x4(asf_col + 4 * kc, asf_desc + off)
+                    for kb in cutlass.range_constexpr(KC):
+                        accumulate = (ki > 0) if kb == 0 else True
+                        tcgen05_mma_nvf4(
+                            tmem_base,
+                            w_desc + 2 * kb,
+                            a_desc + 2 * kb,
+                            idesc,
+                            wsf_col + 4 * kb,
+                            asf_col + 4 * kb,
+                            accumulate,
+                        )
+                    tcgen05.commit(mma_done + slot)
+            # The epilogue warps can start waiting before the first stage. Waiting
+            # on a recycled slot could observe an earlier pass of the ring.
+            with cute.arch.elect_one():
+                tcgen05.commit(mma_done + S)
+        cute.arch.mbarrier_wait(mma_done + S, 0)
+        prims.tcgen05_fence("after_thread_sync")
 
         lane = tidx % 32
-        acc = tmem_load(tmem_base, 16, 1, 16, tidx)
+        acc = tmem_load(tmem_base, 1, 1, 1, tidx)
         v = (acc[0] + Float32(0.0)) * (a_scale * w_gs[expert])
         out_base = out.iterator.toint()
         if cutlass.const_expr(self.act):
@@ -689,7 +615,9 @@ class DirectGemm:
             n_cols = self.n  # (``self`` cannot be referenced inside a dynamic ``if``)
             if n_out < n_cols:
                 po[0] = vb
+        prims.tcgen05_fence("before_thread_sync")
         cute.arch.barrier()
+        prims.tcgen05_fence("after_thread_sync")
         if warp == 0:
             cute.arch.dealloc_tmem(
                 cute.make_ptr(
@@ -697,6 +625,37 @@ class DirectGemm:
                 ),
                 self.tmem_cols,
             )
+
+    @cute.jit
+    def _read_input(self, st, q_in, sf_in, row, tidx):
+        """Read one FP4 row and its linear block scales directly from the caller."""
+        k = self.k
+        a = st.sA.data_ptr().toint()
+        sf = st.sASF.data_ptr().toint()
+        # The MMA uses 16 rows and tcgen05.cp reads 512 bytes. Only the
+        # first row is consumed. Clear the padding beyond the last K tile.
+        for j in cutlass.range_constexpr(4):
+            cute.arch.store(
+                smem_ptr(Uint32, a + k // 2 + tidx * 4 + j * 512, 4), Uint32(0)
+            )
+        cute.arch.store(smem_ptr(Uint32, sf + k // 4 + tidx * 4, 4), Uint32(0))
+        for j in cutlass.range_constexpr((k // 32 + 127) // 128):
+            i = tidx + j * 128
+            if i < k // 32:
+                v = ld_v4(q_in.toint() + Int64(row) * (k // 2) + i * 16)
+                # K tile j (128 bytes) at j * 128 with its 16-byte chunks XORed by j % 8 (the 128-byte swizzle of
+                # row j % 8): the descriptor at ki * 128 reads tile ki as row 0; the later tiles in rows 1-15 feed
+                # only unused columns.
+                t = i ^ ((i >> 3) & 7)
+                cute.arch.store(smem_ptr(Uint32, a + t * 16, 16), v)
+        if tidx < k // 64:
+            # Group g (64 K, four E4M3 scales) at g * 16, the rest zero: the copy at (4 ki + kc) * 16 reads it as
+            # row 0.
+            val = ld_u32(sf_in.toint() + Int64(row) * (k // 16) + 4 * tidx)
+            r = cute.make_rmem_tensor((4,), Uint32)
+            r.fill(0)
+            r[0] = val
+            cute.arch.store(smem_ptr(Uint32, sf + tidx * 16, 16), r.load().ir_value())
 
     @cute.jit
     def _quantize_row(self, st, x, row, tidx):
@@ -795,7 +754,9 @@ class DirectGemm:
                 for i in range(4)
             ]
             stmatrix_x4(sA + s * self.a_bytes + a_addr, [v, v, v, v])
-            stmatrix_x4(sASF + s * self.sf_bytes + s_addr, w)
-        cute.arch.barrier()
+            stmatrix_x4(sASF + s * self.a_sf_bytes + s_addr, w)
+        # Each writer orders its stores before the async reads, then the
+        # barrier publishes them to the thread that issues the MMAs.
         cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.barrier()
         return gs
