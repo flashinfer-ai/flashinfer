@@ -200,15 +200,22 @@ def _sm12x_block_scale_unsupported() -> bool:
     return cudnn.backend_version() < _cudnn_moe_block_scale_min_version(_device_arch())
 
 
+def _runs_cudnn_here(key: str) -> bool:
+    """Whether the runner of ``key`` runs cuDNN on this device, as the runner decides."""
+    runner = _RUNNERS[key].__new__(_RUNNERS[key])
+    runner._device_arch = _device_arch()
+    return runner._runs_cudnn()
+
+
 def _cudnn_backend_is_supported(key: str) -> bool:
     if not (_cudnn_moe_available() and _device_arch() in _FAMILIES[key].archs):
         return False
-    # The block-scale runners re-lay out the token scales with a Triton kernel, except
-    # on SM8x, which runs them without cuDNN (#9959) and never reaches the re-layout.
+    # The block-scale runners re-lay out the token scales with a Triton kernel where
+    # they run cuDNN (not on SM8x, #9959).
     return key not in _BLOCK_SCALE_KEYS or (
         not _sm12x_block_scale_unsupported()
         and (
-            _device_arch() // 10 == 8 or importlib.util.find_spec("triton") is not None
+            not _runs_cudnn_here(key) or importlib.util.find_spec("triton") is not None
         )
     )
 
