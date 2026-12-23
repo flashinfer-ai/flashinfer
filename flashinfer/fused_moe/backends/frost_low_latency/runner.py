@@ -24,6 +24,15 @@ from ...runners import MoERunner, _validate_prerouted_inputs
 from .fma.activation_config import ACTIVATIONS, lower_activation
 
 
+def _overlaps(a, b):
+    """Whether contiguous tensors ``a`` and ``b`` share storage bytes."""
+    a_start, b_start = a.data_ptr(), b.data_ptr()
+    return (
+        a_start < b_start + b.numel() * b.element_size()
+        and b_start < a_start + a.numel() * a.element_size()
+    )
+
+
 class FrostLowLatencyRunner(MoERunner):
     backend_key = "frost_low_latency"
     supported_routing_modes = (
@@ -814,6 +823,33 @@ class FrostLowLatencyRunner(MoERunner):
         def empty(shape, element_type):
             return torch.empty(shape, device=x.device, dtype=element_type)
 
+        output = act.output if self.config.finalize.do_finalize else None
+        if output is None:
+            output = empty((t, h), output_dtype)
+        elif (
+            output.dtype != output_dtype
+            or tuple(output.shape) != (t, h)
+            or not output.is_contiguous()
+            or output.device != x.device
+            or output.data_ptr() % 16
+        ):
+            raise ValueError(
+                f"output must be a contiguous, 16-byte aligned {output_dtype} "
+                f"[{t}, {h}] tensor on {x.device}"
+            )
+        elif any(
+            _overlaps(output, value)
+            for value in (
+                x,
+                act.topk_ids,
+                act.topk_weights,
+                view["w1_weight"],
+                view["w2_weight"],
+            )
+        ):
+            raise ValueError(
+                "output must not overlap the activations, routing inputs or weights"
+            )
         return [
             x,
             ids,
@@ -822,7 +858,7 @@ class FrostLowLatencyRunner(MoERunner):
             view["w2_weight"],
             empty((t * k, p), dtype),
             empty((t * k, h), output_dtype),
-            empty((t, h), output_dtype),
+            output,
             narrow,
         ]
 
