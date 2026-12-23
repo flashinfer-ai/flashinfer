@@ -977,7 +977,12 @@ class MixedCommHandler:
             )
             if self.para_info.world_rank == 0:
                 self.mixed_comm_module.nvshmem_get_unique_id(uid)
-            torch.distributed.broadcast(uid, src=0)
+            # NCCL process groups reject CPU tensors, so stage the unique ID on
+            # the handler's device for the broadcast and copy it back to the
+            # host buffer that nvshmem_init expects.
+            uid_dev = uid.to(self.device)
+            torch.distributed.broadcast(uid_dev, src=0)
+            uid.copy_(uid_dev.cpu())
             init_status = self.mixed_comm_module.nvshmem_init(
                 uid,
                 self.para_info.world_rank,
