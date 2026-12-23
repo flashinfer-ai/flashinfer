@@ -65,11 +65,6 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
                  bool normTopkProb, int16_t* routing_replay_out, bool enable_pdl,
                  int32_t const* numActiveTokensPtr) {
   if (routingMethodType == RoutingMethodType::DeepSeekV3 && nGroup <= 1) {
-    // Only the grouped DeepSeek kernel below populates the fused shared-expert
-    // slots; routingCustom leaves them untouched, so reject rather than return
-    // uninitialized slots (same guard as the Llama4 and generic branches).
-    FLASHINFER_CHECK(numFusedSharedExpert == 0,
-                     "DeepSeek no-groups routing path does not support fusing shared expert");
     // DeepSeek no-groups case: use routingCustom with SigmoidBias preprocess
     // and ScaledSumNormalize postprocess. This is more efficient than the full DeepSeek
     // kernel because it uses the warp-level routingTopKExperts flow.
@@ -108,6 +103,7 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
     routingData.mPtrNumActiveTokens = numActiveTokensPtr;
     routingData.mNumExperts = numExperts;
     routingData.mTopK = topK;
+    routingData.mNumFusedSharedExperts = numFusedSharedExpert;
     routingData.mPaddingLog2 = computeLog2(mTileTokensDim);
     routingData.mTileTokensDim = mTileTokensDim;
     routingData.mLocalExpertsStartIdx = localExpertOffset;
@@ -117,8 +113,6 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
 
     moe::dev::routing::routingCustom::run(routingData, stream);
   } else if (routingMethodType == RoutingMethodType::MiniMax2) {
-    FLASHINFER_CHECK(numFusedSharedExpert == 0,
-                     "MiniMax2 routing method does not support fusing shared expert");
     // MiniMaxM2: sigmoid(logit) + bias → topK → renormalize un-biased sigmoid scores.
     // Similar to DeepSeek no-groups but with routeScale = 1.0 and epsilon = 1e-20
     // to match the Python reference: weight / (sum + 1e-20).
@@ -152,6 +146,7 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
     routingData.mPtrNumActiveTokens = numActiveTokensPtr;
     routingData.mNumExperts = numExperts;
     routingData.mTopK = topK;
+    routingData.mNumFusedSharedExperts = numFusedSharedExpert;
     routingData.mPaddingLog2 = computeLog2(mTileTokensDim);
     routingData.mTileTokensDim = mTileTokensDim;
     routingData.mLocalExpertsStartIdx = localExpertOffset;
@@ -319,8 +314,6 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
                     RoutingMethodType::SigmoidRenorm            /* Sigmoid -> TopK -> Renormalize */
              || routingMethodType == RoutingMethodType::Sigmoid /* Sigmoid -> TopK */
              || routingMethodType == RoutingMethodType::TopKSigmoid /* TopK -> Sigmoid */) {
-    FLASHINFER_CHECK(numFusedSharedExpert == 0,
-                     "routingCustom method does not support fusing shared expert");
     using namespace moe::dev::routing;
     routingCustom::Data routingData;
 
@@ -395,6 +388,7 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
     routingData.mPtrNumActiveTokens = numActiveTokensPtr;
     routingData.mNumExperts = numExperts;
     routingData.mTopK = topK;
+    routingData.mNumFusedSharedExperts = numFusedSharedExpert;
     routingData.mPaddingLog2 = computeLog2(mTileTokensDim);
     routingData.mTileTokensDim = mTileTokensDim;
     routingData.mLocalExpertsStartIdx = localExpertOffset;
