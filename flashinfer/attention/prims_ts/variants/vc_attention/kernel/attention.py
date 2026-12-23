@@ -315,14 +315,14 @@ def _dual_bf16x2_group4_max_f32(lm0_b: Int32, lm1_b: Int32) -> tuple[Float32, Fl
             shfl.sync.bfly.b32 t1, a1, 2, 0x1f, 0xffffffff;
             max.bf16x2 a0, a0, t0;
             max.bf16x2 a1, a1, t1;
+            shr.b32 t0, a0, 16;
+            shr.b32 t1, a1, 16;
+            max.bf16x2 a0, a0, t0;
+            max.bf16x2 a1, a1, t1;
             mov.b32 {l0, h0}, a0;
             mov.b32 {l1, h1}, a1;
-            cvt.f32.bf16 f0, l0;
-            cvt.f32.bf16 f1, h0;
-            cvt.f32.bf16 g0, l1;
-            cvt.f32.bf16 g1, h1;
-            max.f32 {$w0}, f0, f1;
-            max.f32 {$w1}, g0, g1;
+            cvt.f32.bf16 {$w0}, l0;
+            cvt.f32.bf16 {$w1}, l1;
         }""",
         write_only_types=[Float32, Float32],
         read_only_args=[lm0_b, lm1_b],
@@ -351,18 +351,18 @@ def _dual_i32_group4_max(lm0: Int32, lm1: Int32) -> tuple[Int32, Int32]:
 
 
 @cute.jit
-def _bf16x2_fma_clamp128(b01: Int32, scale_b2: Int32, bias128_b2: Int32) -> Int32:
-    """Affine-scale two BF16 scores and clamp at 128.0 for magic-128 rounding."""
+def _bf16x2_fma_clamp128(b01: Int32, scale_b2: Int32, bias_b2: Int32) -> Int32:
+    """Affine-scale, relu-clamp at 0, and magic-128 round on the FMA pipe."""
     return cute.arch.inline_ptx(
         """
         {
             .reg .b32 y, k128;
             mov.b32 k128, 0x43004300;
-            fma.rn.bf16x2 y, {$r0}, {$r1}, {$r2};
-            max.bf16x2 {$w0}, y, k128;
+            fma.rn.relu.bf16x2 y, {$r0}, {$r1}, {$r2};
+            add.rn.bf16x2 {$w0}, y, k128;
         }""",
         write_only_types=[Int32],
-        read_only_args=[b01, scale_b2, bias128_b2],
+        read_only_args=[b01, scale_b2, bias_b2],
     )
 
 
@@ -1101,10 +1101,10 @@ class Sm90VcAttentionKernel:
             code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
             code_bias0 = (Float32(0.0) - new_m0) * Float32(
                 E4M3_CODES_PER_OCTAVE
-            ) + Float32(VC_EXPCAST_CODE_BIAS + 128.0)
+            ) + Float32(VC_EXPCAST_CODE_BIAS)
             code_bias1 = (Float32(0.0) - new_m1) * Float32(
                 E4M3_CODES_PER_OCTAVE
-            ) + Float32(VC_EXPCAST_CODE_BIAS + 128.0)
+            ) + Float32(VC_EXPCAST_CODE_BIAS)
             sc_b2 = _f32x2_to_bf16x2(code_scale, code_scale)
             bi0_b2 = _f32x2_to_bf16x2(code_bias0, code_bias0)
             bi1_b2 = _f32x2_to_bf16x2(code_bias1, code_bias1)
@@ -1181,10 +1181,10 @@ class Sm90VcAttentionKernel:
             code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
             code_bias0 = (Float32(0.0) - new_m0) * Float32(
                 E4M3_CODES_PER_OCTAVE
-            ) + Float32(VC_EXPCAST_CODE_BIAS + 128.0)
+            ) + Float32(VC_EXPCAST_CODE_BIAS)
             code_bias1 = (Float32(0.0) - new_m1) * Float32(
                 E4M3_CODES_PER_OCTAVE
-            ) + Float32(VC_EXPCAST_CODE_BIAS + 128.0)
+            ) + Float32(VC_EXPCAST_CODE_BIAS)
             sc_b2 = _f32x2_to_bf16x2(code_scale, code_scale)
             bi0_b2 = _f32x2_to_bf16x2(code_bias0, code_bias0)
             bi1_b2 = _f32x2_to_bf16x2(code_bias1, code_bias1)
@@ -1465,13 +1465,15 @@ class Sm90VcAttentionKernel:
             vt_empty_par = Int32(
                 (Uint32(g_t_base) // Uint32(self.k_stages)) ^ Uint32(1)
             ) & Int32(1)
+            vts_prev = vts
+            vt_prev_par = vt_empty_par ^ Int32(1)
             ks_n = vts + Int32(1)
             kpar_n = vt_empty_par
             if ks_n == n_stages:
                 ks_n = Int32(0)
                 kpar_n = kpar_n ^ Int32(1)
 
-            for t in cutlass.range(0, self.cfg.num_total_tiles, unroll=1):
+            for t in cutlass.range(0, self.cfg.num_total_tiles, unroll=2):
                 g_t = g_t_base + t
                 vs = g_t & Int32(1)
                 v_par = (g_t >> Int32(1)) & Int32(1)
@@ -1500,6 +1502,8 @@ class Sm90VcAttentionKernel:
                             tKsK[(None, ks_n)],
                             tma_bar_ptr=k_full_ptr + ks_n,
                         )
+                        if t >= Int32(1):
+                            mbar_wait(vt_full + vts_prev * Int32(8), vt_prev_par)
                         if lane_p == Int32(0):
                             cute.arch.mbarrier_arrive_and_expect_tx(
                                 cute.make_ptr(
@@ -1525,9 +1529,9 @@ class Sm90VcAttentionKernel:
                     tidx,
                 )
                 cute.arch.fence_proxy("async.shared", space="cta")
-                cute.arch.inline_ptx("bar.sync 1, 128;")
-                if tidx == Int32(0):
+                if lane_p == Int32(0):
                     mbar_arrive(vt_full + vts * Int32(8))
+                if tidx == Int32(0):
                     if cutlass.const_expr(self.cfg.demean):
                         self._load_mu_tile(
                             vc_mu,
@@ -1541,12 +1545,15 @@ class Sm90VcAttentionKernel:
                             tidx,
                         )
 
+                vts_prev = vts
+                vt_prev_par = vt_empty_par ^ Int32(1)
                 vts = ks_n
                 vt_empty_par = kpar_n
                 ks_n = ks_n + Int32(1)
                 if ks_n == n_stages:
                     ks_n = Int32(0)
                     kpar_n = kpar_n ^ Int32(1)
+            cute.arch.inline_ptx("bar.sync 1, 128;")
         else:
             # Single sV buffer (BF16 QK with sO_acc): finish sV transpose before
             # launching the next V TMA into sV[0].
@@ -1932,7 +1939,7 @@ class Sm90VcAttentionKernel:
             else self.cfg.num_total_tiles
         )
 
-        for t in cutlass.range(1, num_body_tiles, unroll=1):
+        for t in cutlass.range(1, num_body_tiles, unroll=2):
             (
                 m0,
                 m1,
@@ -2242,7 +2249,7 @@ class Sm90VcAttentionKernel:
                         smem_base + Int32(self.smem["vt_full"] + st * 8),
                         cutlass.AddressSpace.smem,
                     ),
-                    1,
+                    4 if self.v_stages == 2 else 1,
                 )
                 cute.arch.mbarrier_init(
                     cute.make_ptr(
