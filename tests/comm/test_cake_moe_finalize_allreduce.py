@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import multiprocessing as mp
 import time
+import warnings
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,16 @@ import torch
 import torch.distributed as dist
 
 import flashinfer.comm as comm
-from flashinfer.jit.cake_moe_finalize_comm import SMALL_TOKEN_MAX
+from flashinfer.jit.cake_moe_finalize_comm import (
+    SMALL_TOKEN_MAX,
+    get_cake_moe_finalize_module,
+    target_arch,
+)
+from tests.cake.test_helpers.cake_profiler import (
+    LOST_RECORDS,
+    between_sentinels,
+    profile_cuda_window,
+)
 from tests.comm.test_helpers.distributed import gpu_cases
 from tests.comm.test_helpers.rmsnorm import rms_norm_reference
 
@@ -333,8 +343,8 @@ def _run_backend(
     output_profile: str,
     routed_scaling_factor: float | None,
     weight_bias: float,
-    kernel_names: list[str] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    trace_launch: bool,
+) -> tuple[tuple[torch.Tensor, ...], list[str] | None]:
     residual_out = torch.empty_like(residual_in)
     norm_out = torch.empty_like(residual_in)
     quant_out = None
@@ -375,39 +385,38 @@ def _run_backend(
         )
         torch.cuda.synchronize()
 
-    if kernel_names is None:
-        launch()
+    kernel_names = None
+    if trace_launch:
+        # Every rank must invoke the collective once, even if its trace is lost.
+        names = between_sentinels(profile_cuda_window(launch))
+        if names is None:
+            warnings.warn(
+                f"{LOST_RECORDS}: Cake MoE finalize launch trace lost its sentinels",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        else:
+            kernel_names = [
+                name
+                for name in names
+                if name.startswith("kernel_cake_trtllm_moe_finalize_")
+            ]
     else:
-        # Record the Cake kernels this call launches (the binding's program choice).
-        with torch.profiler.profile(
-            activities=[torch.profiler.ProfilerActivity.CUDA]
-        ) as profiler:
-            launch()
-        kernel_names.extend(
-            event.name
-            for event in profiler.events()
-            if event.name.startswith("kernel_cake_trtllm_moe_finalize_")
-        )
-    return residual_out, norm_out, quant_out, scale_out
+        launch()
+    outputs = tuple(
+        tensor
+        for tensor in (residual_out, norm_out, quant_out, scale_out)
+        if tensor is not None
+    )
+    return outputs, kernel_names
 
 
 def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) -> None:
     device = torch.device("cuda", rank)
     torch.cuda.set_device(device)
-    # CUDA activity may be unavailable in a worker even though kernels run.
-    # Probe it independently so a missing Cake launch still fails when tracing works.
-    can_trace_kernels = False
-    if torch.profiler.ProfilerActivity.CUDA in torch.profiler.supported_activities():
-        probe = torch.zeros(1, device=device)
-        with torch.profiler.profile(
-            activities=[torch.profiler.ProfilerActivity.CUDA]
-        ) as profiler:
-            probe.add_(1)
-            torch.cuda.synchronize()
-        can_trace_kernels = any(
-            event.device_type == torch.autograd.DeviceType.CUDA
-            for event in profiler.events()
-        )
+    can_trace_kernels = (
+        torch.profiler.ProfilerActivity.CUDA in torch.profiler.supported_activities()
+    )
     dist.init_process_group(
         backend="nccl",
         init_method=init_method,
@@ -427,6 +436,8 @@ def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) ->
     # the Cake programs (one-shot and two-shot) on the same workspace.
     workspaces: dict[str, tuple[list[list[int]], torch.Tensor]] = {}
     try:
+        # Keep first-use JIT outside the per-call profiler session.
+        get_cake_moe_finalize_module(target_arch(rank))
         for backend in BACKENDS:
             workspaces[backend] = _workspace(rank, world_size, group)
         for launch_with_pdl in (False, True):
@@ -496,11 +507,10 @@ def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) ->
                 )
 
                 outputs: dict[str, tuple[torch.Tensor, ...]] = {}
-                kernel_names: list[str] | None = None
                 expected_kernel = _expected_kernel(
                     world_size, tokens, top_k, use_shared, dtype, output_profile
                 )
-                if (
+                trace_cake_launch = (
                     can_trace_kernels
                     and not launch_with_pdl
                     and weight_bias == 0.0
@@ -509,10 +519,10 @@ def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) ->
                         or tokens <= SMALL_TOKEN_MAX
                         or not expected_kernel.endswith("_small")
                     )
-                ):
-                    kernel_names = []
+                )
+                label = f"pdl={launch_with_pdl} case={case}"
                 for backend in BACKENDS:
-                    result = _run_backend(
+                    result, kernel_names = _run_backend(
                         backend=backend,
                         workspace_ptrs=workspaces[backend][1],
                         allreduce_in=allreduce_in,
@@ -527,19 +537,16 @@ def _worker(world_size: int, rank: int, dtype: torch.dtype, init_method: str) ->
                         output_profile=output_profile,
                         routed_scaling_factor=routed_scaling_factor,
                         weight_bias=weight_bias,
-                        kernel_names=kernel_names if backend == "cake" else None,
+                        trace_launch=trace_cake_launch and backend == "cake",
                     )
-                    outputs[backend] = tuple(
-                        tensor.clone() for tensor in result if tensor is not None
-                    )
+                    outputs[backend] = tuple(tensor.clone() for tensor in result)
+                    if kernel_names is not None:
+                        assert kernel_names == [expected_kernel], (
+                            f"cake launched {kernel_names}, expected {expected_kernel} "
+                            f"({label})"
+                        )
 
                 trtllm_result = outputs["trtllm"]
-                label = f"pdl={launch_with_pdl} case={case}"
-                if kernel_names is not None:
-                    assert kernel_names == [expected_kernel], (
-                        f"cake launched {kernel_names}, expected {expected_kernel} "
-                        f"({label})"
-                    )
                 for backend, result in outputs.items():
                     torch.testing.assert_close(
                         result[0].float(),

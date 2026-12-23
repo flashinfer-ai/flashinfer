@@ -96,6 +96,23 @@ def skip_lost_records(attempts: int) -> None:
     )
 
 
+def profile_cuda_window(fn: Callable[[], object]) -> list[str]:
+    """Record a single invocation between sentinels without retrying the call."""
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA],
+        schedule=torch.profiler.schedule(wait=0, warmup=1, active=1, repeat=1),
+    ) as profile:
+        launch_sentinel()
+        torch.cuda.synchronize()
+        profile.step()
+        launch_sentinel()
+        launch_sentinel()
+        fn()
+        launch_sentinel()
+        torch.cuda.synchronize()
+    return cuda_event_names(profile)
+
+
 def cuda_kernel_names(
     fn: Callable[[], object],
     *,
@@ -113,19 +130,7 @@ def cuda_kernel_names(
     """
     exclude = tuple(exclude)
     for attempt in range(1, attempts + 1):
-        with torch.profiler.profile(
-            activities=[torch.profiler.ProfilerActivity.CUDA],
-            schedule=torch.profiler.schedule(wait=0, warmup=1, active=1, repeat=1),
-        ) as profile:
-            launch_sentinel()
-            torch.cuda.synchronize()
-            profile.step()
-            launch_sentinel()
-            launch_sentinel()
-            fn()
-            launch_sentinel()
-            torch.cuda.synchronize()
-        names = cuda_event_names(profile)
+        names = profile_cuda_window(fn)
         inner = between_sentinels(names)
         if inner is not None:
             return [name for name in inner if not name.startswith(exclude)]
