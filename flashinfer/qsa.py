@@ -1,3 +1,4 @@
+# Copyright 2026 Co-developed by KDA (Kernel Design Agents)
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
 
@@ -16,6 +17,7 @@ from .trace.templates.qsa import qsa_forward_trace, qsa_indexed_forward_trace
 __all__ = [
     "qsa_forward",
     "qsa_indexed_forward",
+    "qsa_paged_decode",
     "qsa_topk_indexer",
     "qsa_prefill_topk_indexer",
 ]
@@ -88,6 +90,8 @@ def qsa_forward(
     block_last: torch.Tensor,
     scale: float = 1 / 16,
     block_size: int = 4,
+    *,
+    backend: str = "cudnn",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute packed query sparse attention from a block-selection bitmap.
 
@@ -114,6 +118,11 @@ def qsa_forward(
     block_size : int
         Must be 4. Block numbering restarts at each packed sequence boundary.
 
+    backend : str
+        Backend to use: ``"cudnn"`` (default) or the explicitly selected
+        experimental ``"qsa_cute"`` backend, qualified only on B300 SM103
+        with 148 SMs. Other values raise ``ValueError``.
+
     Returns
     -------
     out : torch.Tensor
@@ -126,6 +135,9 @@ def qsa_forward(
     Metadata must describe one consistent packed partition. Values remain on
     device and are a caller contract. No causal tail is added implicitly.
     Empty rows return zero outputs and negative-infinity LSE.
+    The explicit qsa_cute backend is experimental and qualified only on
+    B300 SM103 with 148 SMs; its full contract is documented under
+    flashinfer/experimental/qsa_cute/README.md.
 
     This explicit forward call does not register autograd. cuDNN allocates
     outputs and scratch on the input device and uses its current CUDA stream.
@@ -133,6 +145,27 @@ def qsa_forward(
     ``[T, NB]`` indices; prefer :func:`qsa_indexed_forward` for long sequences
     when token indices are already available.
     """
+    if backend == "qsa_cute":
+        from .api_logging import warn_experimental_backend_once
+        from .experimental.qsa_cute.sparse_backend import bitmap
+
+        warn_experimental_backend_once("qsa_forward", "qsa_cute")
+        return bitmap(
+            q,
+            k,
+            v,
+            sel_blocks,
+            lo,
+            hi,
+            blk_base,
+            tok_base,
+            block_first,
+            block_last,
+            scale,
+            block_size,
+        )
+    if backend != "cudnn":
+        raise ValueError(f"Unsupported QSA backend: {backend!r}")
     result = _cudnn_ops().qsa_forward(
         q,
         k,
@@ -157,6 +190,8 @@ def qsa_indexed_forward(
     v: torch.Tensor,
     indices: torch.Tensor,
     scale: float = 1 / 16,
+    *,
+    backend: str = "cudnn",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute packed query sparse attention from selected token indices.
 
@@ -180,6 +215,11 @@ def qsa_indexed_forward(
     scale : float
         Finite attention score scale, default ``1 / sqrt(256)``.
 
+    backend : str
+        Backend to use: ``"cudnn"`` (default) or the explicitly selected
+        experimental ``"qsa_cute"`` backend, qualified only on B300 SM103
+        with 148 SMs. Other values raise ``ValueError``.
+
     Returns
     -------
     out, lse : tuple[torch.Tensor, torch.Tensor]
@@ -192,14 +232,81 @@ def qsa_indexed_forward(
     Consumes existing indices; no scoring or top-k selection is performed.
     Outputs and scratch are allocated by cuDNN on the input device's current
     CUDA stream. Warm up before capture; replay rereads the indices.
+    The explicit qsa_cute backend is experimental; see its package README
+    for the B300-only qualification and numerical limits.
     This explicit forward call does not register autograd.
 
     Results are not bitwise repeatable. cuDNN's parallel index compaction can
     change the accumulation order, including BF16 output values. Sorting
     caller indices does not remove this internal ordering variation.
     """
+    if backend == "qsa_cute":
+        from .api_logging import warn_experimental_backend_once
+        from .experimental.qsa_cute.sparse_backend import indexed
+
+        warn_experimental_backend_once("qsa_indexed_forward", "qsa_cute")
+        return indexed(q, k, v, indices, scale)
+    if backend != "cudnn":
+        raise ValueError(f"Unsupported QSA backend: {backend!r}")
     result = _cudnn_ops().qsa_indexed_forward(q, k, v, indices, scale)
     return result["out"], result["lse"]
+
+
+@flashinfer_experimental_api(feature="CuTe paged QSA decode on B300")
+def qsa_paged_decode(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    request_ids: torch.Tensor,
+    query_positions: torch.Tensor,
+    selected_positions: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Attend to selected positions in a paged KV cache, one query per request.
+
+    This forward-only CuTe operation targets B300 SM103 with 148 SMs. It uses
+    a fixed score scale of 1/16. Supply the selected positions directly.
+    Warm up each shape and layout before CUDA graph capture. All tensors must
+    be 16-byte aligned on one CUDA device and contiguous except for the
+    supported interleaved cache views.
+
+    Parameters
+    ----------
+    q : torch.Tensor
+        BF16 queries of shape ``[B, 12, 256]``, with 1 to 64 requests.
+    k_cache, v_cache : torch.Tensor
+        BF16 tensors of shape ``[pages, 16, 1, 256]``. Use separate contiguous
+        caches or views from unbinding ``[pages, 2, 16, 1, 256]`` at axis 1.
+    block_table : torch.Tensor
+        Int32 physical page IDs of shape ``[B, P]``, with 1 to 16,384 pages
+        per request (up to 262,144 tokens). Use -1 for unmapped pages.
+    request_ids : torch.Tensor
+        Int32 permutation of shape ``[B]`` mapping query rows to block-table rows.
+    query_positions : torch.Tensor
+        Int64 zero-based request-local positions of shape ``[B]``.
+    selected_positions : torch.Tensor
+        Int32 request-local token IDs of shape ``[B, 2051]`` with -1 padding
+        and no count column. Supply unique IDs per row. Future positions
+        and invalid page mappings are masked. The caller is responsible
+        for uniqueness and request ordering.
+
+    Returns
+    -------
+    out, lse : tuple[torch.Tensor, torch.Tensor]
+        BF16 output ``[B, 12, 256]`` and FP32 natural-log LSE ``[12, B]``.
+        Empty selections produce zero output and negative-infinity LSE.
+    """
+    from .experimental.qsa_cute.sparse_backend import paged_decode
+
+    return paged_decode(
+        q,
+        k_cache,
+        v_cache,
+        block_table,
+        request_ids,
+        query_positions,
+        selected_positions,
+    )
 
 
 def _check_qsa_topk_indexer_inputs(
