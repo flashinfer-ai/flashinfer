@@ -189,7 +189,7 @@ def _humming_mxfp4_w4a8_rewrite_lut_cpu() -> torch.Tensor:
         )
         return ((rounded_bits & 0x80000000) >> 28) | ((rounded_bits & 0x01C00000) >> 22)
 
-    lut = torch.empty((256, 16), dtype=torch.uint8)
+    lut = torch.empty((256, 16), dtype=torch.uint8, device="cpu")
     for delta in range(256):
         scale_factor = float_from_bits(0x3F800000 - (delta << 23))
         for code in range(16):
@@ -200,6 +200,29 @@ def _humming_mxfp4_w4a8_rewrite_lut_cpu() -> torch.Tensor:
                 )
             lut[delta, code] = normalized_code
     return lut
+
+
+@functools.cache
+def _humming_mxfp4_byte_lut(device: torch.device) -> torch.Tensor:
+    # One 64 KiB table per device. Compose both nibbles on the host before
+    # the blocking copy so another stream can immediately reuse the result.
+    codes = _humming_mxfp4_w4a8_rewrite_lut_cpu()
+    pairs = (codes[:, :, None] << 4) | codes[:, None, :]
+    return pairs.flatten().to(device)
+
+
+def _rewrite_humming_mxfp4_bytes(
+    weight: torch.Tensor, delta_scale_offsets: torch.Tensor
+) -> torch.Tensor:
+    # Each delta covers 32 FP4 values (16 bytes). Form one int32 key per
+    # packed byte, with the delta in the high byte and the payload in the low.
+    lut = _humming_mxfp4_byte_lut(weight.device)
+    keys = torch.add(
+        weight.reshape(*delta_scale_offsets.shape, 16),
+        delta_scale_offsets.int().unsqueeze(-1),
+        alpha=256,
+    )
+    return lut.index_select(0, keys.flatten()).view_as(weight)
 
 
 def _process_humming_mxfp4_w4a8_payload(
@@ -235,14 +258,7 @@ def _process_humming_mxfp4_w4a8_payload(
             f"delta_scale_offsets must be uint8; got {delta_scale_offsets.dtype}"
         )
 
-    lut = _humming_mxfp4_w4a8_rewrite_lut_cpu().to(weight.device)
-    lo = weight & 0x0F
-    hi = (weight >> 4) & 0x0F
-    fp4_codes = torch.stack([lo, hi], dim=-1).reshape(*weight.shape[:-1], -1)
-    delta = delta_scale_offsets.repeat_interleave(32, dim=-1).to(torch.long)
-    rewritten = lut[delta, fp4_codes.to(torch.long)]
-    processed = rewritten[..., 0::2] | (rewritten[..., 1::2] << 4)
-    return processed.contiguous()
+    return _rewrite_humming_mxfp4_bytes(weight, delta_scale_offsets)
 
 
 @flashinfer_api(trace=sm90_mixed_gemm_humming_weight_preprocess_trace_dispatch)
