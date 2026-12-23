@@ -241,6 +241,14 @@ __device__ __forceinline__ void RadixGroupResetStateLastCTA(
   if (tx == 0) {
     const int exit_target = (barrier_phase + 1) * static_cast<int>(ctas_per_group);
     s_is_last_cta = (atom_add_release(&state->arrival_counter, 1) + 1 == exit_target);
+    // Acquire: with the relaxed atom above, this fence forms an acquire pattern, so the last
+    // CTA's reset below is ordered after the other CTAs' final reads of the histograms and
+    // det_scratch (their exit marks are release patterns); __syncthreads() carries it to tx > 0.
+#if (__CUDA_ARCH__ >= 700)
+    asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+#else
+    __threadfence();
+#endif
   }
   __syncthreads();
   if (s_is_last_cta) {
