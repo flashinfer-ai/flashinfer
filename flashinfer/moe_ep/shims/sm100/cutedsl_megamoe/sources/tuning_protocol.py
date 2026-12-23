@@ -39,10 +39,17 @@ NAMESPACE = "moe_ep.sm100.next_cutedsl.native.v1"
 
 
 def validate_context(context: TuningContext) -> None:
-    if not context.skipped and (context.tuning_buckets is not None or context.round_up):
+    if context.skipped:
+        return
+    if context.tuning_buckets is not None or context.round_up:
         raise NotImplementedError(
             "Blackwell MegaMoE uses its workspace capacity and live-token cache lookup; "
             "tuning_buckets and round_up=True are not supported."
+        )
+    policy = context.measurement_policy
+    if policy is not None and policy.rounds > 1:
+        raise NotImplementedError(
+            "Blackwell MegaMoE does not support multi-round MeasurementPolicy."
         )
 
 

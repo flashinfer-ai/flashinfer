@@ -49,7 +49,7 @@ import pathlib
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, NamedTuple, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Literal, NamedTuple, Optional, Set, Tuple, Union
 
 from .jit.core import logger
 
@@ -212,6 +212,19 @@ class MeasurementPolicy:
             averages a repeated replay window; ``"individual"`` takes the
             median of instrumented per-call intervals. ``None`` inherits the
             op's setting. Cold-L2 profiling retains its own timing path.
+        rounds: Number of interleaved measurement passes over the candidate
+            set (default ``1``). When ``rounds == 1``, candidates are
+            profiled once in enumeration order (preserving the default store
+            manifest). When ``rounds > 1``, candidates are measured across
+            ``rounds`` interleaved passes with a rotating start offset so
+            thermal/clock drift affects candidates evenly, and both
+            ``measure_rounds`` and ``measure_reducer`` enter the store
+            manifest.
+        reducer: Aggregation across rounds: ``"median"`` (default) takes
+            the median of per-round timings; ``"min"`` takes the minimum
+            (min-of-medians / min-of-rounds), rejecting transient co-tenancy
+            latency spikes. Passing ``reducer="min"`` requires
+            ``rounds > 1``.
     """
 
     execution_mode: str = "auto"
@@ -223,6 +236,8 @@ class MeasurementPolicy:
     # diagnostic runs never overwrite default entries.
     _timer: str = "auto"
     graph_timing: Optional[str] = None
+    rounds: int = 1
+    reducer: Literal["median", "min"] = "median"
 
     def __post_init__(self):
         if self.graph_timing not in (None, "amortized", "individual"):
@@ -251,6 +266,24 @@ class MeasurementPolicy:
                 "MeasurementPolicy(execution_mode='eager') rejects "
                 "_timer='cupti': CUPTI spans exclude per-call host cost, "
                 "which eager serving pays"
+            )
+        if (
+            isinstance(self.rounds, bool)
+            or not isinstance(self.rounds, int)
+            or self.rounds < 1
+        ):
+            raise ValueError(
+                f"MeasurementPolicy.rounds must be a positive integer, "
+                f"got {self.rounds!r}"
+            )
+        if self.reducer not in ("median", "min"):
+            raise ValueError(
+                "MeasurementPolicy.reducer must be 'median' or 'min', "
+                f"got {self.reducer!r}"
+            )
+        if self.rounds == 1 and self.reducer != "median":
+            raise ValueError(
+                f"MeasurementPolicy.reducer={self.reducer!r} requires rounds > 1"
             )
 
     @property
@@ -285,6 +318,9 @@ class MeasurementPolicy:
             fields["measure_timer"] = self._timer
         if self.graph_timing is not None:
             fields["measure_graph_timing"] = self.graph_timing
+        if self.rounds > 1:
+            fields["measure_rounds"] = str(self.rounds)
+            fields["measure_reducer"] = self.reducer
         return fields
 
 

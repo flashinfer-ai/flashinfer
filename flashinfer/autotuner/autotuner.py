@@ -8,6 +8,7 @@ import inspect
 import logging
 import itertools
 import json
+import math
 import os
 import pkgutil
 import statistics
@@ -112,6 +113,15 @@ def _tactic_to_json_hashable(tactic):
     if isinstance(tactic, int):
         return int(tactic)
     return tactic
+
+
+def _reduce_round_times(times: Sequence[float], reducer: str) -> float:
+    """Aggregate finite per-round timings per ``MeasurementPolicy.reducer``."""
+    if reducer == "min":
+        return min(times)
+    if reducer == "median":
+        return float(statistics.median(times))
+    raise ValueError(f"Unsupported measurement reducer {reducer!r}")
 
 
 def round_to_nearest_bucket(
@@ -4488,6 +4498,11 @@ class AutoTuner:
                 tuning_config = self._apply_measure_policy(
                     tuning_config, measure_policy
                 )
+            measure_rounds, measure_reducer = (
+                (measure_policy.rounds, measure_policy.reducer)
+                if measure_policy is not None
+                else (1, "median")
+            )
 
             input_shapes = tuple(self._get_input_sizes(inputs))
 
@@ -4668,7 +4683,12 @@ class AutoTuner:
             # when any rank cannot reuse every profile from memory.
             batch_ready = _check_tuning_group_phase(
                 ("profiles", custom_op),
-                (len(profiles), self._profiling_policy(tuning_config), override_plan),
+                (
+                    len(profiles),
+                    self._profiling_policy(tuning_config),
+                    override_plan,
+                    (measure_rounds, measure_reducer),
+                ),
                 plan_error,
                 batch_ready=batch is not None,
             )
@@ -4909,7 +4929,8 @@ class AutoTuner:
                             1 for tacs, _ in enumerated_runners if tacs
                         )
 
-                        for r_id, r in enumerate(runners):
+                        def _prepare_runner(r_id: int, r: TunableRunner):
+                            nonlocal tensors, prepared_input_batches
                             valid_tactics, retry_tactics = enumerated_runners[r_id]
                             runner_preparation_oom = False
                             runner_error = None
@@ -4952,7 +4973,7 @@ class AutoTuner:
                                 logger.warning(
                                     "[Autotuner]: OOM detected, falling back to default tactic"
                                 )
-                                return runners[0], -1
+                                return None
 
                             try:
                                 if (
@@ -4993,96 +5014,100 @@ class AutoTuner:
                                 logger.warning(
                                     "[Autotuner]: OOM detected, falling back to default tactic"
                                 )
-                                return runners[0], -1
+                                return None
 
-                            runner_compared = not valid_tactics
+                            return valid_tactics, retry_tactics, raced_default
 
-                            def profile(tac):
-                                nonlocal skipped_count, profiled_best
-                                early_stop = {}
-                                # A rank-local stop against an all-reduced
-                                # threshold could let a candidate win without
-                                # full sampling, so tuning groups sample fully.
-                                if (
-                                    tuning_config.early_stop_ratio is not None
-                                    and _tune_process_group is None
-                                    and profiled_best < float("inf")
-                                ):
-                                    early_stop["stop_above"] = (
-                                        profiled_best * tuning_config.early_stop_ratio
-                                    )
-                                try:
-                                    time_measured = self._profile_single_kernel(
-                                        r,
-                                        tensors,
-                                        tac,
-                                        tuning_config,
-                                        input_tensor_batches=prepared_input_batches,
-                                        **early_stop,
-                                        **kwargs,
-                                    )
+                        def _profile_candidate(r: TunableRunner, tac: Any) -> float:
+                            nonlocal skipped_count, profiled_best
+                            early_stop = {}
+                            # A rank-local stop against an all-reduced
+                            # threshold could let a candidate win without
+                            # full sampling, so tuning groups sample fully.
+                            if (
+                                tuning_config.early_stop_ratio is not None
+                                and _tune_process_group is None
+                                and profiled_best < float("inf")
+                            ):
+                                early_stop["stop_above"] = (
+                                    profiled_best * tuning_config.early_stop_ratio
+                                )
+                            try:
+                                time_measured = self._profile_single_kernel(
+                                    r,
+                                    tensors,
+                                    tac,
+                                    tuning_config,
+                                    input_tensor_batches=prepared_input_batches,
+                                    **early_stop,
+                                    **kwargs,
+                                )
+                                if math.isfinite(time_measured):
                                     profiled_best = min(profiled_best, time_measured)
-                                except (torch.cuda.OutOfMemoryError, MemoryError):
-                                    # Distributed autotuning: the per-tactic
-                                    # all-reduce must run the same number of
-                                    # times on every rank. Bubbling OOM up to
-                                    # choose_one's outer handler early-returns
-                                    # runners[0], -1 on this rank while peers
-                                    # keep profiling -- the next tactic's
-                                    # all_reduce then deadlocks. When a tune
-                                    # group is set, treat OOM like any other
-                                    # failed tactic (free memory, disqualify
-                                    # with inf, keep looping in lockstep) so
-                                    # cardinality is preserved. Without a group
-                                    # the original early-return path is kept.
-                                    if _tune_process_group is None:
-                                        raise
-                                    with contextlib.suppress(Exception):
-                                        torch.cuda.empty_cache()
-                                    skipped_count += 1
-                                    time_measured = float("inf")
-                                except Exception as e:
-                                    skipped_count += 1
-                                    shapes = self._get_input_sizes(tensors)
-                                    logger.debug(
-                                        f"[Autotuner]: Skipping tactic {r} {tac}, due to failure while profiling: {e}"
-                                    )
-                                    logger.debug(
-                                        f"[Autotuner]: Failed when profiling {r} {tac}, shapes={shapes}. Error occurred: {e}"
-                                    )
+                            except (torch.cuda.OutOfMemoryError, MemoryError):
+                                # Distributed autotuning: the per-tactic
+                                # all-reduce must run the same number of
+                                # times on every rank. Bubbling OOM up to
+                                # choose_one's outer handler early-returns
+                                # runners[0], -1 on this rank while peers
+                                # keep profiling -- the next tactic's
+                                # all_reduce then deadlocks. When a tune
+                                # group is set, treat OOM like any other
+                                # failed tactic (free memory, disqualify
+                                # with inf, keep looping in lockstep) so
+                                # cardinality is preserved. Without a group
+                                # the original early-return path is kept.
+                                if _tune_process_group is None:
+                                    raise
+                                with contextlib.suppress(Exception):
+                                    torch.cuda.empty_cache()
+                                skipped_count += 1
+                                time_measured = float("inf")
+                            except Exception as e:
+                                skipped_count += 1
+                                shapes = self._get_input_sizes(tensors)
+                                logger.debug(
+                                    f"[Autotuner]: Skipping tactic {r} {tac}, due to failure while profiling: {e}"
+                                )
+                                logger.debug(
+                                    f"[Autotuner]: Failed when profiling {r} {tac}, shapes={shapes}. Error occurred: {e}"
+                                )
 
-                                    # Record the failed tactic value for the
-                                    # blocklist generator.
-                                    self.stats.failed_tactics.setdefault(
-                                        f"{custom_op}::{r.__class__.__name__}", set()
-                                    ).add(_tactic_to_json_hashable(tac))
+                                # Record the failed tactic value for the
+                                # blocklist generator.
+                                self.stats.failed_tactics.setdefault(
+                                    f"{custom_op}::{r.__class__.__name__}", set()
+                                ).add(_tactic_to_json_hashable(tac))
 
-                                    # Record the failed profiling combinations
-                                    if (
-                                        custom_op
-                                        not in self.stats.failed_profiling_count
-                                    ):
-                                        self.stats.failed_profiling_count[custom_op] = (
-                                            set()
-                                        )
-                                    self.stats.failed_profiling_count[custom_op].add(
-                                        AutoTuner._get_cache_key(
-                                            custom_op,
-                                            r,
-                                            p.get_opt_shapes(),
-                                            tuning_config,
-                                            r.get_cache_key_extras(tensors),
-                                        )
+                                # Record the failed profiling combinations
+                                if custom_op not in self.stats.failed_profiling_count:
+                                    self.stats.failed_profiling_count[custom_op] = set()
+                                self.stats.failed_profiling_count[custom_op].add(
+                                    AutoTuner._get_cache_key(
+                                        custom_op,
+                                        r,
+                                        p.get_opt_shapes(),
+                                        tuning_config,
+                                        r.get_cache_key_extras(tensors),
                                     )
-                                    self._stop_on_lost_cuda_context(
-                                        e, custom_op, r, tac, tensors
-                                    )
+                                )
+                                self._stop_on_lost_cuda_context(
+                                    e, custom_op, r, tac, tensors
+                                )
 
-                                    # Set time_measured to inf to notify the failure of the tactic. This can happen when `get_valid_tactics` mistakenly return wrong tactics
-                                    # or some runtime error occurs during profiling.
-                                    time_measured = float("inf")
-                                return time_measured
+                                # Set time_measured to inf to notify the failure of the tactic. This can happen when `get_valid_tactics` mistakenly return wrong tactics
+                                # or some runtime error occurs during profiling.
+                                time_measured = float("inf")
+                            return time_measured
 
+                        def _profile_runner_pass(
+                            r: TunableRunner,
+                            valid_tactics: list[Any],
+                            raced_default: bool,
+                        ):
+                            profile_for_runner = functools.partial(
+                                _profile_candidate, r
+                            )
                             # The capability check is rank-invariant, so non-MoE
                             # runners skip the admission all-gather on every rank.
                             if (
@@ -5103,25 +5128,107 @@ class AutoTuner:
                                     valid_tactics[1:]
                                     if raced_default
                                     else valid_tactics,
-                                    profile,
+                                    profile_for_runner,
                                     normalize=_tactic_to_json_hashable,
                                     process_group=_tune_process_group,
                                 )
                                 if raced_default:
                                     tactic_results = itertools.chain(
-                                        [(-1, profile(-1))], tactic_results
+                                        [(-1, profile_for_runner(-1))],
+                                        tactic_results,
                                     )
-                            else:
-                                tactic_results = (
-                                    (tac, profile(tac)) for tac in valid_tactics
+                                return tactic_results
+                            return (
+                                (tac, profile_for_runner(tac)) for tac in valid_tactics
+                            )
+
+                        if measure_rounds == 1:
+                            for r_id, r in enumerate(runners):
+                                prepared = _prepare_runner(r_id, r)
+                                if prepared is None:
+                                    return runners[0], -1
+                                valid_tactics, retry_tactics, raced_default = prepared
+                                runner_compared = not valid_tactics
+                                for tac, time_measured in _profile_runner_pass(
+                                    r, valid_tactics, raced_default
+                                ):
+                                    measured.append((time_measured, r_id, tac))
+                                    runner_compared |= time_measured < float("inf")
+                                    if time_measured < min_time:
+                                        min_time = time_measured
+                                        runner_id, tactic = r_id, tac
+                                comparison_complete &= (
+                                    runner_compared and not retry_tactics
                                 )
-                            for tac, time_measured in tactic_results:
-                                measured.append((time_measured, r_id, tac))
-                                runner_compared |= time_measured < float("inf")
-                                if time_measured < min_time:
-                                    min_time = time_measured
+                        else:
+                            prepared_runners: list[tuple[list[Any], bool, bool]] = []
+                            for r_id, r in enumerate(runners):
+                                prepared = _prepare_runner(r_id, r)
+                                if prepared is None:
+                                    return runners[0], -1
+                                prepared_runners.append(prepared)
+
+                            # Round 0 visits candidates in enumeration order
+                            # (offset 0), preserving factorized MoE discovery.
+                            candidates: list[tuple[int, TunableRunner, Any]] = []
+                            round_times: list[list[float]] = []
+                            failed: list[bool] = []
+                            for r_id, r in enumerate(runners):
+                                valid_tactics, _, raced_default = prepared_runners[r_id]
+                                for tac, time_measured in _profile_runner_pass(
+                                    r, valid_tactics, raced_default
+                                ):
+                                    candidates.append((r_id, r, tac))
+                                    if math.isfinite(time_measured):
+                                        round_times.append([time_measured])
+                                        failed.append(False)
+                                    else:
+                                        round_times.append([])
+                                        failed.append(True)
+
+                            # Rounds 1..rounds-1 interleave all surviving
+                            # candidates with a rotating start offset.
+                            num_candidates = len(candidates)
+                            if num_candidates > 0:
+                                for rnd in range(1, measure_rounds):
+                                    profiled_best = float("inf")
+                                    offset = rnd % num_candidates
+                                    for idx in itertools.chain(
+                                        range(offset, num_candidates), range(offset)
+                                    ):
+                                        if failed[idx]:
+                                            continue
+                                        _, r, tac = candidates[idx]
+                                        time_measured = _profile_candidate(r, tac)
+                                        if math.isfinite(time_measured):
+                                            round_times[idx].append(time_measured)
+                                        else:
+                                            failed[idx] = True
+                                            round_times[idx].clear()
+
+                            runner_compared_flags = [
+                                not valid_tactics
+                                for valid_tactics, _, _ in prepared_runners
+                            ]
+                            for idx, (r_id, _, tac) in enumerate(candidates):
+                                times = round_times[idx]
+                                agg_time = (
+                                    _reduce_round_times(times, measure_reducer)
+                                    if times
+                                    else float("inf")
+                                )
+                                measured.append((agg_time, r_id, tac))
+                                if agg_time < float("inf"):
+                                    runner_compared_flags[r_id] = True
+                                if agg_time < min_time:
+                                    min_time = agg_time
                                     runner_id, tactic = r_id, tac
-                            comparison_complete &= runner_compared and not retry_tactics
+                            for r_id, (_, retry_tactics, _) in enumerate(
+                                prepared_runners
+                            ):
+                                comparison_complete &= (
+                                    runner_compared_flags[r_id] and not retry_tactics
+                                )
 
                         if skipped_count > 0:
                             logger.info(
@@ -5142,6 +5249,7 @@ class AutoTuner:
                                     kwargs,
                                 ),
                                 self._tie_tolerance,
+                                reducer=measure_reducer if measure_rounds > 1 else None,
                             )
                             _, runner_id, tactic = measured[winner]
                             # Publish and look up coverage using the prepared runners'
@@ -5188,7 +5296,10 @@ class AutoTuner:
                                 tuning_config,
                                 tactic,
                                 self._selection_record(
-                                    [t for t, _, _ in measured], winner
+                                    [t for t, _, _ in measured],
+                                    winner,
+                                    rounds=measure_rounds,
+                                    reducer=measure_reducer,
                                 ),
                                 profiling_candidates=profiling_candidates,
                             )
@@ -5399,7 +5510,13 @@ class AutoTuner:
             self._dirty_seq += 1
 
     @staticmethod
-    def _selection_record(times: list[float], winner: int) -> dict[str, Any]:
+    def _selection_record(
+        times: list[float],
+        winner: int,
+        *,
+        rounds: int = 1,
+        reducer: str = "median",
+    ) -> dict[str, Any]:
         """How the tactic at ``times[winner]`` was chosen, saved with its entry.
 
         ``runner_up_ms`` is the fastest other candidate's time and ``margin``
@@ -5410,7 +5527,7 @@ class AutoTuner:
         others = [t for i, t in enumerate(times) if i != winner and t < float("inf")]
         time_ms = times[winner]
         runner_up_ms = min(others, default=None)
-        return {
+        record: dict[str, Any] = {
             "time_ms": round(time_ms, 6),
             "runner_up_ms": None if runner_up_ms is None else round(runner_up_ms, 6),
             "margin": (
@@ -5420,12 +5537,18 @@ class AutoTuner:
             ),
             "candidates": len(others) + 1,
         }
+        if rounds > 1:
+            record["rounds"] = rounds
+            record["reducer"] = reducer
+        return record
 
     def _settle_near_ties(
         self,
         measured: list[tuple[float, int, Any]],
         retime: Callable[[int, Any], float],
         tolerance: float,
+        *,
+        reducer: str | None = None,
     ) -> int:
         """Return the index in ``measured`` of the tactic to keep (#7884).
 
@@ -5433,9 +5556,11 @@ class AutoTuner:
         enumeration order. The candidates within ``tolerance`` of the fastest
         and enumerated before it (at most ``_TIE_MAX_CONTENDERS``) are re-timed
         against it in that order, alternating over ``_TIE_CONFIRM_ROUNDS``
-        rounds; the first whose mean stays within ``tolerance`` is kept, else
-        the fastest. Unlike measured order, enumeration order is the same in
-        every process, and all ranks see the same group-reduced times.
+        rounds; the first whose aggregated time (mean by default, or
+        ``reducer`` under multi-round ``MeasurementPolicy``) stays within
+        ``tolerance`` is kept, else the fastest. Unlike measured order,
+        enumeration order is the same in every process, and all ranks see the
+        same group-reduced times.
         """
         inf = float("inf")
         finite = [i for i, (t, _, _) in enumerate(measured) if t < inf]
@@ -5452,11 +5577,20 @@ class AutoTuner:
                 for j, out in pair if round_idx % 2 == 0 else pair[::-1]:
                     _, runner_id, tactic = measured[j]
                     out.append(retime(runner_id, tactic))
-            # A failed re-timing is inf, so that contender is not kept.
-            if max(own + ref) < inf and statistics.fmean(own) <= statistics.fmean(
-                ref
-            ) * (1.0 + tolerance):
-                return i
+            # A failed re-timing is non-finite, so that contender is not kept.
+            if all(math.isfinite(t) for t in (*own, *ref)):
+                own_time = (
+                    statistics.fmean(own)
+                    if reducer is None
+                    else _reduce_round_times(own, reducer)
+                )
+                ref_time = (
+                    statistics.fmean(ref)
+                    if reducer is None
+                    else _reduce_round_times(ref, reducer)
+                )
+                if own_time <= ref_time * (1.0 + tolerance):
+                    return i
         return fastest
 
     def _retime_candidate(
@@ -5592,10 +5726,16 @@ class AutoTuner:
         with self._lock:
             if self._tuning_overrides_active:
                 tuning_config = self._apply_tuning_overrides(tuning_config)
-            if self._effective_measure_policy is not None:
+            measure_policy = self._effective_measure_policy
+            if measure_policy is not None:
                 tuning_config = self._apply_measure_policy(
-                    tuning_config, self._effective_measure_policy
+                    tuning_config, measure_policy
                 )
+            measure_rounds, measure_reducer = (
+                (measure_policy.rounds, measure_policy.reducer)
+                if measure_policy is not None
+                else (1, "median")
+            )
 
             plan_error = None
             # Read before enumeration, as choose_one() does, so a pool that
@@ -5666,7 +5806,11 @@ class AutoTuner:
 
             _check_tuning_group_phase(
                 ("ranking_profile", custom_op),
-                (self._profiling_policy(tuning_config), override_plan),
+                (
+                    self._profiling_policy(tuning_config),
+                    override_plan,
+                    (measure_rounds, measure_reducer),
+                ),
                 plan_error,
             )
             assert cache_key is not None
@@ -5814,10 +5958,9 @@ class AutoTuner:
             if not valid_tactics:
                 return [-1]
 
-            scored: list[tuple[float, Any]] = []
-            for tac in valid_tactics:
+            def _profile_rank_candidate(tac: Any) -> float:
                 try:
-                    time_measured = self._profile_single_kernel(
+                    return self._profile_single_kernel(
                         runner, tensors, tac, tuning_config, **kwargs
                     )
                 except Exception as e:
@@ -5826,8 +5969,38 @@ class AutoTuner:
                         f"ranking {custom_op}: {e}"
                     )
                     self._stop_on_lost_cuda_context(e, custom_op, runner, tac, tensors)
-                    time_measured = float("inf")
-                scored.append((time_measured, tac))
+                    return float("inf")
+
+            if measure_rounds == 1:
+                scored: list[tuple[float, Any]] = [
+                    (_profile_rank_candidate(tac), tac) for tac in valid_tactics
+                ]
+            else:
+                num_tactics = len(valid_tactics)
+                round_times: list[list[float]] = [[] for _ in range(num_tactics)]
+                failed = [False] * num_tactics
+                for rnd in range(measure_rounds):
+                    offset = rnd % num_tactics
+                    for idx in itertools.chain(
+                        range(offset, num_tactics), range(offset)
+                    ):
+                        if failed[idx]:
+                            continue
+                        time_measured = _profile_rank_candidate(valid_tactics[idx])
+                        if math.isfinite(time_measured):
+                            round_times[idx].append(time_measured)
+                        else:
+                            failed[idx] = True
+                            round_times[idx].clear()
+                scored = [
+                    (
+                        _reduce_round_times(round_times[idx], measure_reducer)
+                        if round_times[idx]
+                        else float("inf"),
+                        tac,
+                    )
+                    for idx, tac in enumerate(valid_tactics)
+                ]
 
             scored.sort(key=lambda item: item[0])
             ranked = [
@@ -5869,7 +6042,12 @@ class AutoTuner:
                 profile,
                 tuning_config,
                 ranked[0],
-                self._selection_record([t for t, _ in scored], 0),
+                self._selection_record(
+                    [t for t, _ in scored],
+                    0,
+                    rounds=measure_rounds,
+                    reducer=measure_reducer,
+                ),
                 profiling_candidates=profiling_candidates,
             )
             ranked_cache[cache_key] = (shortlist_identity, tuple(ranked))

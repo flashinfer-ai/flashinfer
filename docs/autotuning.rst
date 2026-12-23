@@ -590,6 +590,24 @@ tactic (default 10; some operations set their own through
 noisy but does not make near-ties reproducible. It is not part of the cache
 identity either, so set it before tuning into a fresh file.
 
+Under :func:`flashinfer.autotune_v2`, ``MeasurementPolicy(rounds=..., reducer=...)``
+provides interleaved multi-round measurement to reduce thermal drift and bimodal
+co-tenancy jitter across candidates. With the default ``rounds=1``, candidates
+run in a single pass (preserving the default store manifest); setting
+``reducer="min"`` requires ``rounds > 1``. With ``rounds > 1``, ``choose_one``
+and ``rank_tactics`` prepare all runners and measure surviving candidates across
+``rounds`` passes with a rotating start offset, aggregating per-round timings
+(and optional ``tie_tolerance`` confirmation rounds) with ``reducer="median"``
+(default) or ``reducer="min"`` (min-of-medians / min-of-rounds, rejecting
+transient spikes). Failed candidates are dropped after their first failure rather
+than re-timed, ``measure_rounds`` and ``measure_reducer`` enter the managed store
+manifest when ``rounds > 1``, and distributed tuning groups require all ranks to
+use the same ``(rounds, reducer)`` setting. With factorized MoE search, round 0
+discovers the factorized candidate subset and subsequent rounds interleave across
+those discovered candidates (pass ``moe_search_strategy="exhaustive"`` to
+interleave all legal pairs). Custom MegaMoE tuning protocols currently reject
+``rounds > 1`` with ``NotImplementedError``.
+
 TensorRT-LLM-gen MoE operations spend most of their tuning time running the
 kernels being measured. They therefore use one untimed warmup per tactic
 (``TuningConfig.profile_warmup``) instead of three, and stop sampling early
