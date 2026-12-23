@@ -2282,8 +2282,9 @@ def test_domain_public_call_reuses_counters(cell):
     captured_pair = reserve.free[-1]
     graph_out = torch.empty_like(out)
     graph = torch.cuda.CUDAGraph()
-    before = stats()
     with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        # Torch may allocate when entering capture. Track only the API call.
+        before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
         batch_deepgemm_fp8_nt_groupwise(
             a,
             homed,
@@ -2294,7 +2295,8 @@ def test_domain_public_call_reuses_counters(cell):
             out=graph_out,
             backend="cake",
         )
-    assert stats() == before  # nothing allocated in the capture: no memset node
+        after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+    assert after == before  # the call made no CUDA allocator requests
     assert reserve.issued == issued + 1
     replay_stream = torch.cuda.Stream()
     for _ in range(4):
