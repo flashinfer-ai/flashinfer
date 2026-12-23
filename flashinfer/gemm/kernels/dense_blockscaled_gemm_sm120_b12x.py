@@ -259,6 +259,7 @@ class DenseGemmKernel:
         enable_iket: bool = False,
         use_tma_store: bool = True,
         raster_along_m: bool = True,
+        group_m: int = 1,
     ):
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = sf_vec_size
@@ -290,6 +291,7 @@ class DenseGemmKernel:
         self.swap_ab = swap_ab
         self.use_tma_store = use_tma_store
         self.raster_along_m = raster_along_m
+        self.group_m = group_m
         if not use_tma_store and split_k_slices != 1:
             raise ValueError("Non-TMA output stores require split_k_slices=1")
         # IKET is a compile-time diagnostic. Every marker is guarded with
@@ -620,6 +622,7 @@ class DenseGemmKernel:
             self.direct_one_m_tile_scheduler,
             self.split_k_slices,
             self.raster_along_m,
+            self.group_m,
         )
 
         @cute.struct
@@ -2819,13 +2822,17 @@ class DenseGemmKernel:
         direct_one_m_tile_scheduler: bool,
         split_k_slices: int,
         raster_along_m: bool = True,
+        group_m: int = 1,
     ) -> tuple:
         c_shape = cute.slice_(tile_shape_mnk, (None, None, 0))
         gc = cute.zipped_divide(c, tiler=c_shape)
         num_ctas_mnl = gc[(0, (None, None, None))].shape
         cluster_shape_mnl = (1, 1, 1)
         tile_sched_params = utils.PersistentTileSchedulerParams(
-            num_ctas_mnl, cluster_shape_mnl, raster_along_m=raster_along_m
+            num_ctas_mnl,
+            cluster_shape_mnl,
+            swizzle_size=group_m,
+            raster_along_m=raster_along_m,
         )
         if cutlass.const_expr(split_k_slices > 1):
             grid = (1, split_k_slices, num_ctas_mnl[1])

@@ -131,6 +131,7 @@ from .kernels.utils import (
 from ..utils import (
     device_support_pdl,
     get_device_index,
+    get_device_properties,
     get_device_sm_count,
     get_native_fp4_dtype,
     get_sm_budget,
@@ -12873,6 +12874,32 @@ def _cute_dsl_gemm_fp4_runner(
 _B12X_MM_FP4_KERNEL_CACHE: dict[tuple, tuple] = {}
 
 
+def _sm12x_nvfp4_group_m(m: int, n: int, k: int, tile_m: int, l2_bytes: int) -> int:
+    # NVFP4 uses 8 data bytes and one scale byte per 16 elements.
+    # Narrow outputs regressed with some 64-row prefetch tactics.
+    if n < 4096 or not 4096 <= k <= 28672:
+        return 1
+    # The crossover and panel budget were measured only at these L2 sizes.
+    if l2_bytes not in (24 * 1024**2, 128 * 1024**2):
+        return 1
+    row_bytes = k * 9 // 16
+    # The ordinary N walk can reuse a small B even for very tall inputs, so
+    # group only when neither operand fits comfortably in L2. Grouping pays
+    # from 3/4 of L2 on GB10 (24 MiB) and 7/8 on RTX PRO 6000 (128 MiB).
+    eighths = 6 if l2_bytes == 24 * 1024**2 else 7
+    if min(m, n) * row_bytes < l2_bytes * eighths // 8:
+        return 1
+
+    # Cap the panel at 15.75 MiB on a 24 MiB GB10. Rounding up to 16 MiB
+    # regressed K=7200 and K=14400. Scale the budget with the device's L2.
+    # Preserve the original order for tails to avoid padding the grid.
+    panel_bytes = l2_bytes * 21 // 32
+    for rows in (4096, 2048, 1024):
+        if rows * row_bytes <= panel_bytes:
+            return rows // tile_m if m % rows == 0 else 1
+    return 1
+
+
 def _b12x_gemm_fp4_runner(
     sm_major: int,
     sm_minor: int,
@@ -13021,7 +13048,18 @@ def _b12x_gemm_fp4_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
-            raster_along_m = _default_raster_along_m(m, n)
+            group_m = 1
+            if (
+                m >= 4096
+                and (sm_major, sm_minor) in ((12, 0), (12, 1))
+                and use_nvfp4
+                and out_dtype == torch.bfloat16
+                and mma_tiler_mn in ((128, 128), (64, 128), (128, 64), (64, 64))
+                and not swap_ab
+            ):
+                l2_bytes = getattr(get_device_properties(a.device), "L2_cache_size", 0)
+                group_m = _sm12x_nvfp4_group_m(m, n, real_k, mma_tiler_mn[0], l2_bytes)
+            raster_along_m = group_m == 1 and _default_raster_along_m(m, n)
 
             cache_key = (
                 sf_vec_size,
@@ -13033,6 +13071,7 @@ def _b12x_gemm_fp4_runner(
                 use_tma_store,
                 enable_pdl,
                 out_dtype,
+                group_m,
                 raster_along_m,
             )
 
@@ -13047,6 +13086,7 @@ def _b12x_gemm_fp4_runner(
                 swap_ab=swap_ab,
                 use_tma_store=use_tma_store,
                 raster_along_m=raster_along_m,
+                group_m=group_m,
             )
 
             # swap_ab is device-internal (applied in the kernel ctor); public C
@@ -13613,6 +13653,13 @@ def mm_fp4(
     SM89, for an FP16 output of unshuffled NVFP4 operands with 128x4 scales, the autotuner may
     instead pick the candidate that sums each k128 in FP16, which loses products below FP16's
     subnormal range; untuned calls keep FP32.
+
+    On SM120 and SM121 devices with 24 or 128 MiB of L2, b12x can group
+    output tiles for large NVFP4 prefills with BF16 output. Each worker
+    compiles and caches a kernel in memory on first use of each tactic and
+    group size. A short warmup can miss these variants and add compilation
+    latency to the first long request. To avoid this, warm each worker with
+    the tactics and long-prefill shapes expected in production.
 
     Returns
     -------
