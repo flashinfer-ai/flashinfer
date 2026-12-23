@@ -1,10 +1,15 @@
 """Host-only contracts for backend and capability decorators."""
 
 import asyncio
+import contextvars
+import copy
+import inspect
+import pickle
 import threading
 
 import pytest
 
+import flashinfer
 import flashinfer.api_logging as api_logging
 from flashinfer.utils import (
     BackendSupportedError,
@@ -286,7 +291,7 @@ def test_auto_backends_isolated_across_threads():
         if x > 0:
             paused.set()
             assert proceed.wait(timeout=5)
-        return (kernel.get_suitable_auto_backends(), kernel.suitable_auto_backends)
+        return kernel.get_suitable_auto_backends()
 
     kernel = _make_sign_dispatch_kernel(_body)
     results = {}
@@ -296,7 +301,6 @@ def test_auto_backends_isolated_across_threads():
         try:
             results["pos"] = kernel(1)
             results["pos_after_accessor"] = kernel.get_suitable_auto_backends()
-            results["pos_after_alias"] = kernel.suitable_auto_backends
         except BaseException as exc:
             errors.append(exc)
 
@@ -308,10 +312,7 @@ def test_auto_backends_isolated_across_threads():
     thread.join(timeout=5)
 
     assert not errors
-    assert results["pos"] == (["a"], ["a"])
-    assert results["neg"] == (["b"], ["b"])
-    assert results["pos_after_accessor"] == []
-    assert results["pos_after_alias"] == ["a"]
+    assert results == {"pos": ["a"], "neg": ["b"], "pos_after_accessor": []}
     assert kernel.get_suitable_auto_backends() == []
     assert kernel.suitable_auto_backends == ["b"]
 
@@ -327,11 +328,7 @@ def test_auto_backends_isolated_across_asyncio_tasks():
         seen_active = kernel(x)
         mine.set()
         await asyncio.wait_for(other.wait(), timeout=5)
-        return (
-            seen_active,
-            kernel.get_suitable_auto_backends(),
-            kernel.suitable_auto_backends,
-        )
+        return (seen_active, kernel.get_suitable_auto_backends())
 
     async def _main():
         return await asyncio.gather(
@@ -340,8 +337,9 @@ def test_auto_backends_isolated_across_asyncio_tasks():
         )
 
     res_a, res_b = asyncio.run(_main())
-    assert res_a == (["a"], [], ["a"])
-    assert res_b == (["b"], [], ["b"])
+    assert res_a == (["a"], [])
+    assert res_b == (["b"], [])
+    assert kernel.suitable_auto_backends == ["b"]
 
 
 @pytest.mark.cpu_only
@@ -352,42 +350,36 @@ def test_auto_backends_nested_call_restores_outer(inner_fails):
 
     def _body(kernel, x, backend):
         if x > 0:
-            seen["outer_before"] = (
-                kernel.get_suitable_auto_backends(),
-                kernel.suitable_auto_backends,
-            )
+            seen["outer_before"] = kernel.get_suitable_auto_backends()
             if inner_fails:
                 with pytest.raises(RuntimeError, match="inner boom"):
                     kernel(-1)
             else:
                 seen["inner"] = kernel(-1)
-            seen["outer_after"] = (
-                kernel.get_suitable_auto_backends(),
-                kernel.suitable_auto_backends,
-            )
+            seen["outer_after"] = kernel.get_suitable_auto_backends()
         else:
-            seen["inner_active"] = (
-                kernel.get_suitable_auto_backends(),
-                kernel.suitable_auto_backends,
-            )
+            seen["inner_active"] = kernel.get_suitable_auto_backends()
             if inner_fails:
                 raise RuntimeError("inner boom")
         return kernel.get_suitable_auto_backends()
 
     kernel = _make_sign_dispatch_kernel(_body)
     assert kernel(1) == ["a"]
-    assert seen["outer_before"] == (["a"], ["a"])
-    assert seen["inner_active"] == (["b"], ["b"])
-    assert seen["outer_after"] == (["a"], ["a"])
+    assert seen["outer_before"] == ["a"]
+    assert seen["inner_active"] == ["b"]
+    assert seen["outer_after"] == ["a"]
     assert kernel.get_suitable_auto_backends() == []
-    assert kernel.suitable_auto_backends == ["a"]
+    assert kernel.suitable_auto_backends == ["b"]
 
 
 @pytest.mark.cpu_only
-def test_auto_backends_exception_resets_and_alias_is_readonly():
-    """Exceptions must reset the active ContextVar and the alias must stay read-only."""
+def test_auto_backends_exception_resets_and_last_call_record():
+    """Exceptions reset the ContextVar and returned lists are fresh copies."""
 
     def _body(kernel, x, backend):
+        active = kernel.get_suitable_auto_backends()
+        assert active == ["a"]
+        active.append("tampered")
         assert kernel.get_suitable_auto_backends() == ["a"]
         raise RuntimeError("boom")
 
@@ -400,15 +392,7 @@ def test_auto_backends_exception_resets_and_alias_is_readonly():
     assert kernel.get_suitable_auto_backends() == []
     assert kernel.suitable_auto_backends == ["a"]
 
-    # Mutating returned copies must not corrupt decorator state.
-    alias = kernel.suitable_auto_backends
-    alias.append("tampered")
-    assert kernel.suitable_auto_backends == ["a"]
-
-    with pytest.raises(AttributeError):
-        kernel.suitable_auto_backends = ["tampered"]
-
-    # A failed selection must not clobber the previous completed alias value.
+    # A failed selection must not clobber the previous completed last-call value.
     with pytest.raises(BackendSupportedError, match="No suitable auto backends"):
         kernel(0)
     assert kernel.get_suitable_auto_backends() == []
@@ -465,7 +449,7 @@ def test_auto_backends_skip_check_selects_and_isolates(form):
 
 @pytest.mark.cpu_only
 def test_backend_requirement_binds_methods():
-    """The wrapper descriptor must bind cleanly when decorating a method."""
+    """The plain function wrapper must bind cleanly when decorating a method."""
 
     def _check_a(self, x, backend="auto"):
         return x > 0
@@ -485,18 +469,16 @@ def test_backend_requirement_binds_methods():
 
 
 @pytest.mark.cpu_only
-def test_auto_backends_child_task_after_parent_returns():
-    """Child asyncio tasks must not observe an exited parent call's frame."""
+def test_auto_backends_child_task_and_copied_context():
+    """Copied contexts and child tasks use their own selection on auto calls."""
     parent_done = None
     child_task = None
     observed = {}
 
     async def _child(kernel):
         await parent_done.wait()
-        observed["before_child_call_accessor"] = kernel.get_suitable_auto_backends()
         observed["child_call"] = kernel(-1, backend="auto")
-        observed["after_child_call_accessor"] = kernel.get_suitable_auto_backends()
-        observed["after_child_call_alias"] = kernel.suitable_auto_backends
+        observed["child_alias"] = kernel.suitable_auto_backends
 
     def _body(kernel, x, backend):
         nonlocal child_task
@@ -516,8 +498,147 @@ def test_auto_backends_child_task_after_parent_returns():
     asyncio.run(_run())
     assert observed == {
         "parent_call": ["a"],
-        "before_child_call_accessor": [],
         "child_call": ["b"],
-        "after_child_call_accessor": [],
-        "after_child_call_alias": ["b"],
+        "child_alias": ["b"],
     }
+
+    # A copied-context worker that outlives its parent still records its own
+    # selection as the plain last-call record instead of keeping the parent's.
+    captured_ctx = {}
+    ctx_ready = threading.Event()
+    worker_started = threading.Event()
+    parent_exited = threading.Event()
+    worker_out = {}
+    worker_errors = []
+
+    def _ctx_body(fn, x, backend):
+        if x > 0:
+            captured_ctx["ctx"] = contextvars.copy_context()
+            ctx_ready.set()
+            assert worker_started.wait(timeout=5)
+        else:
+            worker_started.set()
+            assert parent_exited.wait(timeout=5)
+        return fn.get_suitable_auto_backends()
+
+    ctx_kernel = _make_sign_dispatch_kernel(_ctx_body)
+
+    def _run_parent():
+        worker_out["parent"] = ctx_kernel(1, backend="auto")
+        parent_exited.set()
+
+    parent_thread = threading.Thread(target=_run_parent)
+    parent_thread.start()
+    assert ctx_ready.wait(timeout=5)
+
+    def _run_worker():
+        try:
+            worker_out["worker"] = captured_ctx["ctx"].run(
+                ctx_kernel, -1, backend="auto"
+            )
+        except BaseException as exc:
+            worker_errors.append(exc)
+
+    worker_thread = threading.Thread(target=_run_worker)
+    worker_thread.start()
+    parent_thread.join(timeout=5)
+    worker_thread.join(timeout=5)
+
+    assert not worker_errors
+    assert worker_out == {"parent": ["a"], "worker": ["b"]}
+    assert ctx_kernel.get_suitable_auto_backends() == []
+    assert ctx_kernel.suitable_auto_backends == ["b"]
+
+
+def _picklable_check_a(x, backend="auto"):
+    return True
+
+
+_picklable_check_a.is_compute_capability_supported = lambda cc: True
+
+
+def _picklable_heuristic(backends, x, backend="auto"):
+    return list(backends)
+
+
+@backend_requirement(
+    {"a": _picklable_check_a},
+    heuristic_func=_picklable_heuristic,
+)
+def _picklable_kernel(x, backend="auto"):
+    return _picklable_kernel.get_suitable_auto_backends()
+
+
+class _ApiHolder:
+    def __init__(self, fn):
+        self.fn = fn
+
+
+@pytest.mark.cpu_only
+def test_backend_requirement_pickle_and_deepcopy():
+    """@backend_requirement must keep decorated APIs as plain picklable functions."""
+    assert inspect.isfunction(_picklable_kernel)
+    assert pickle.loads(pickle.dumps(_picklable_kernel)) is _picklable_kernel
+    assert copy.deepcopy(_ApiHolder(_picklable_kernel)).fn is _picklable_kernel
+    assert _picklable_kernel(1) == ["a"]
+
+    assert inspect.isfunction(flashinfer.mm_fp4)
+    assert pickle.loads(pickle.dumps(flashinfer.mm_fp4)) is flashinfer.mm_fp4
+    assert copy.deepcopy(_ApiHolder(flashinfer.mm_fp4)).fn is flashinfer.mm_fp4
+
+
+@pytest.mark.cpu_only
+def test_auto_backends_dropped_experimental_hint_isolated_across_threads(monkeypatch):
+    """Concurrent failures must report only their own dropped experimental backends."""
+    monkeypatch.delenv("FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS", raising=False)
+    paused = threading.Event()
+    proceed = threading.Event()
+
+    def _common(x, backend="auto"):
+        return x != 0
+
+    @experimental_backend
+    def _check_risky(x, backend="auto"):
+        return x > 0
+
+    _check_risky.is_compute_capability_supported = lambda cc: True
+
+    def _heuristic(backends, x, backend="auto"):
+        if x > 0:
+            paused.set()
+            assert proceed.wait(timeout=5)
+        return list(backends)
+
+    @backend_requirement(
+        {"risky": _check_risky},
+        common_check=_common,
+        heuristic_func=_heuristic,
+    )
+    def kernel(x, backend="auto"):
+        return kernel.get_suitable_auto_backends()
+
+    errors = {}
+
+    def _run_experimental_only():
+        try:
+            kernel(1)
+        except BaseException as exc:
+            errors["experimental"] = exc
+
+    thread = threading.Thread(target=_run_experimental_only)
+    thread.start()
+    assert paused.wait(timeout=5)
+
+    try:
+        kernel(0)
+    except BaseException as exc:
+        errors["common_fail"] = exc
+    finally:
+        proceed.set()
+        thread.join(timeout=5)
+
+    exp_msg = str(errors["experimental"])
+    common_msg = str(errors["common_fail"])
+    assert "FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS" in exp_msg
+    assert "['risky']" in exp_msg
+    assert "FLASHINFER_ALLOW_EXPERIMENTAL_AUTO_BACKENDS" not in common_msg

@@ -170,7 +170,7 @@ from ..experimental.sm12x_gemm.support import check_sm12x_cute  # checker only
 @flashinfer_api
 def mm_bf16(a, b, out=None, backend="auto"):
     if backend == "auto":
-        backend = mm_bf16.suitable_auto_backends[0]
+        backend = mm_bf16.get_suitable_auto_backends()[0]
     if backend == "sm12x_cute":
         from ..experimental.sm12x_gemm import run  # deferred import
         return run(a, b, out)
@@ -184,7 +184,7 @@ Resulting behavior:
 | `mm_bf16(a, b)` | candidates: cutlass, cudnn | may include `sm12x_cute`; warns once if picked |
 | `mm_bf16(a, b, backend="sm12x_cute")` | runs; warns once for (mm_bf16, sm12x_cute) | same |
 
-Autotuned APIs tune over `mm_bf16.suitable_auto_backends`, so the same filter
+Autotuned APIs tune over `mm_bf16.get_suitable_auto_backends()`, so the same filter
 keeps experimental backends out of autotuning while the variable is unset.
 
 Stable APIs that route `"auto"` by hand (no `@backend_requirement`) apply the

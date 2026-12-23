@@ -8740,7 +8740,7 @@ def _check_cute_dsl_arch(device: torch.device) -> None:
 
     Delegates to :func:`require_cute_dsl_arch`, which owns the predicate and the
     message (including the exact ``CUTE_DSL_ARCH`` value to export). Only the
-    exception type is adapted: ``suitable_auto_backends`` treats ``ValueError``
+    exception type is adapted: ``get_suitable_auto_backends()`` treats ``ValueError``
     as "backend not suitable" and keeps searching, whereas the
     ``NotImplementedError`` it raises would propagate and fail the call.
     """
