@@ -4,12 +4,14 @@
 
 import gc
 import importlib.util
+from types import SimpleNamespace
 import weakref
 
 import pytest
 import torch
 
 from flashinfer.comm import dlpack_utils
+from flashinfer.comm.mnnvl import MnnvlMemory
 
 
 @pytest.fixture
@@ -23,6 +25,20 @@ def cpu_capsules(monkeypatch):
 
     monkeypatch.setattr(dlpack_utils, "create_dlpack_capsule", create_cpu)
     return create_cpu
+
+
+@pytest.mark.parametrize("allocated,current", [(2, 4), (4, 2), (2, 2)])
+def test_mnnvl_view_uses_allocation_size(cpu_capsules, monkeypatch, allocated, current):
+    # Back both possible shapes so even the buggy view stays within CPU storage.
+    backing = torch.arange(max(allocated, current) * 32, dtype=torch.uint8)
+    memory = SimpleNamespace(ptr=backing.data_ptr(), segment_size=16, rank_stride=32)
+    record = SimpleNamespace(comm_size=allocated)
+    monkeypatch.setattr(MnnvlMemory, "allocated_map", {memory.ptr: record})
+    monkeypatch.setattr(MnnvlMemory, "dev_id", 0)
+    monkeypatch.setattr(MnnvlMemory, "comm", SimpleNamespace(Get_size=lambda: current))
+
+    view = MnnvlMemory.as_torch_strided_tensor(memory, torch.uint8)
+    torch.testing.assert_close(view, backing.view(-1, 32)[:allocated, :16])
 
 
 @pytest.mark.parametrize("stride", [16, 32])
