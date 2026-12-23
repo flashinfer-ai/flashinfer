@@ -1358,26 +1358,28 @@ class TestHopperPushDispatchPolicy:
         )
         assert cfg_ep1.dispatch_mode == "pull"
 
-        # split_reduce_tail=True (output_addend path) is Pull-only: auto falls back
-        # to Pull and explicit dispatch_mode="push" raises ValueError.
+        # split_reduce_tail=True (output_addend path) is supported on both
+        # Pull and Push: auto honors select_hopper_fp4_push_policy and explicit
+        # dispatch_mode="push" succeeds.
         cfg_mx_split = _resolve_hopper_mxfp4_mega_moe_config(
             128, 8, 8, 3072, 1024, 0, 8, gate_up_clamp=10.0, split_reduce_tail=True
         )
-        assert cfg_mx_split.dispatch_mode == "pull"
+        assert cfg_mx_split.dispatch_mode == "push"
         assert cfg_mx_split.split_reduce_tail is True
-        with pytest.raises(ValueError, match="split_reduce_tail"):
-            _resolve_hopper_mxfp4_mega_moe_config(
-                128,
-                8,
-                8,
-                3072,
-                1024,
-                0,
-                8,
-                gate_up_clamp=10.0,
-                dispatch_mode="push",
-                split_reduce_tail=True,
-            )
+        cfg_mx_push_split = _resolve_hopper_mxfp4_mega_moe_config(
+            128,
+            8,
+            8,
+            3072,
+            1024,
+            0,
+            8,
+            gate_up_clamp=10.0,
+            dispatch_mode="push",
+            split_reduce_tail=True,
+        )
+        assert cfg_mx_push_split.dispatch_mode == "push"
+        assert cfg_mx_push_split.split_reduce_tail is True
 
     def test_stream_max_active_clusters(self, monkeypatch):
         from types import SimpleNamespace

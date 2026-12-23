@@ -720,7 +720,7 @@ class MegaMoEHopperMxfp4Frontend(MegaMoEHopperFp8Frontend):
         return rows.view(torch.bfloat16).view(shape)[:num_tokens]
 
     def _push_kernel_extra_kwargs(self) -> Dict[str, Any]:
-        return {}
+        return {"split_reduce_tail": self.config.split_reduce_tail}
 
     def _allocate_compiled_workspace(self, kernel) -> _CompiledMega:
         c = self.config
@@ -1550,7 +1550,6 @@ def _apply_fp4_push_policy(
         and knobs != "auto"
         and not config.in_kernel_fc2_reduce
         and not config.grouped_token_back
-        and not config.split_reduce_tail
         and config.combine_format == "bf16"
         and token_back_mode in (None, "epi_warps")
     )
@@ -1558,10 +1557,7 @@ def _apply_fp4_push_policy(
         validate_hopper_dispatch_mode(
             "push", generate_c=False, deterministic=config.deterministic
         )
-        if config.split_reduce_tail:
-            raise ValueError(
-                "dispatch_mode='push' does not support split_reduce_tail=True."
-            )
+        # Push forwards split_reduce_tail to Sm90MegaMoESwapABFp8PushKernel.
         use_push = True
     else:
         use_push = push_eligible and push_policy is not None
