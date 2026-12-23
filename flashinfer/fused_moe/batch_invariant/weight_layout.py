@@ -1789,10 +1789,13 @@ def prepare_w4a16_quantized_weights(
         raise ValueError(
             f"w2 {tuple(w2.shape)} does not match w1 {tuple(w1.shape)} (gated={gated})"
         )
-    if H % W4A16_K_ALIGN or I % W4A16_K_ALIGN:
+    if H <= 0 or I <= 0 or H % W4A16_K_ALIGN or I % W4A16_K_ALIGN:
         raise ValueError(
-            f"H ({H}) and I ({I}) must be multiples of {W4A16_K_ALIGN} (whole 128-element decode stages)"
+            f"H ({H}) and I ({I}) must be positive multiples of {W4A16_K_ALIGN} (whole 128-element decode stages)"
         )
+    s1_out, s2_out = _out_tensor(out, "s1t"), _out_tensor(out, "s2t")
+    if any(t is not None and t.is_neg() for t in (s1_out, s2_out)):
+        raise ValueError("W4A16 output scales must not be negative views")
     dev = w1.device if device is None else torch.device(device)
     align_cls = "MoEWeightsW4A16.from_quantized"
     if prepared:
@@ -1817,8 +1820,8 @@ def prepare_w4a16_quantized_weights(
                 f"{align_cls}: w2 must start at a {WEIGHT_BASE_ALIGN}-byte-aligned address"
             )
         scale_copies = [
-            (w1_block_scale, _out_tensor(out, "s1t"), "s1t", align_cls),
-            (w2_block_scale, _out_tensor(out, "s2t"), "s2t", align_cls),
+            (w1_block_scale, s1_out, "s1t", align_cls),
+            (w2_block_scale, s2_out, "s2t", align_cls),
         ]
         _validate_copies(scale_copies, check_host_align=True)
         s1t, s2t = _commit_copies(scale_copies)
@@ -1861,8 +1864,8 @@ def prepare_w4a16_quantized_weights(
         s1t_src = scales_ktile_major(s1_src.contiguous())
         s2t_src = scales_ktile_major(w2_block_scale.to(dev).contiguous())
         scale_copies = [
-            (s1t_src, _out_tensor(out, "s1t"), "s1t", align_cls),
-            (s2t_src, _out_tensor(out, "s2t"), "s2t", align_cls),
+            (s1t_src, s1_out, "s1t", align_cls),
+            (s2t_src, s2_out, "s2t", align_cls),
         ]
         _validate_copies(scale_copies, check_host_align=True)
         if not inplace:

@@ -1,29 +1,67 @@
 # Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""The W4A16 MoE classes (MXFP4 expert weights x bf16 activations, :mod:`flashinfer.fused_moe.batch_invariant.api_w4a16`):
-the class is the bf16 class on the exactly decoded weights, so every test here compares bits with the bf16 op on
-``MoEWeightsW4A16.dequantize()`` (never a tolerance), plus the decode itself against a float64 model."""
+"""Unified W4A16 MoE through cuDNN, checked against FlashInfer's BF16 backend on independently decoded weights."""
 
-import itertools
+import gc
+import inspect
+import io
+import weakref
+from functools import wraps
 
+import numpy as np
 import pytest
 import torch
 
+from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+from flashinfer.fused_moe import (
+    BackendOptions,
+    BatchInvariantBf16Config,
+    BatchInvariantW4A16Config,
+    ExecutionConfig,
+    ExpertConfig,
+    GELU,
+    GeGLU,
+    GeGLUTanh,
+    Identity,
+    MoEActivationPack,
+    MoEConfig,
+    MoEFinalizeConfig,
+    MoELayer,
+    MoEWeightPack,
+    PowLU,
+    QuantConfig,
+    ReLU,
+    ReLU2,
+    RoutingConfig,
+    RoutingInputMode,
+    SiLU,
+    SiTU,
+    SwiGLU,
+    SwiGLUStep,
+)
+from flashinfer.fused_moe.api import QuantFormat
+from flashinfer.fused_moe.batch_invariant.reference_w4a16 import (
+    decode_mxfp4,
+    scales_row_major,
+)
+from flashinfer.fused_moe.batch_invariant.runner_w4a16 import BatchInvariantW4A16Runner
+from flashinfer.fused_moe.layer import NoEligibleBackend
+from flashinfer.tllm_enums import RoutingMethodType
 from flashinfer.utils import get_compute_capability
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or get_compute_capability(torch.device("cuda"))[0] != 10,
+    or get_compute_capability(torch.device("cuda")) not in ((10, 0), (10, 3), (10, 7)),
     reason="the batch-invariant MoE classes run on SM100 / SM103 / SM107",
 )
 
 # Kimi-K3 routed experts: hidden 3584, intermediate 3072, top-16 of 896 (112 per rank at EP8), SiTU (4, 25)
 KIMI = dict(H=3584, I=3072, k=16, E=112)
-SITU_KIMI = ("situ", (4.0, 25.0, None))
+SITU_KIMI = SiTU(gate_scale=4.0, linear_scale=25.0)
 
 
 def bits(t: torch.Tensor) -> torch.Tensor:
-    return t.contiguous().view(torch.int16 if t.element_size() == 2 else torch.int32)
+    return t.contiguous().view(torch.uint8)
 
 
 def _mx(E, N, K, g, lo=118, hi=130):
@@ -32,319 +70,419 @@ def _mx(E, N, K, g, lo=118, hi=130):
     return w4.cuda(), sf.cuda()
 
 
-def _weights(H, I, E, g, act="silu", params=(), gated=True):
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import MoEWeightsW4A16
-
-    N1 = 2 * I if gated else I
-    w1, s1 = _mx(E, N1, H, g)
-    w2, s2 = _mx(E, H, I, g)
-    return MoEWeightsW4A16.from_quantized(
-        w1, s1, w2, s2, gated=gated, act=act, params=params
-    )
-
-
-def _routing(T, k, E, g, hot=None):
+def _routing(T, k, E, g):
     ids = torch.stack([torch.randperm(E, generator=g)[:k] for _ in range(T)]).to(
         torch.int32
     )
-    if hot is not None:
-        ids[:, : len(hot)] = torch.tensor(hot, dtype=torch.int32)
     w = torch.rand(T, k, generator=g)
     w = (w / w.sum(-1, keepdim=True)).float()
     return ids.cuda(), w.cuda()
 
 
-def test_decode_is_exact_for_every_code_and_scale():
-    """``deq(c, s) = e2m1(c) * 2^(s - 127)`` in bf16 is the float64 value rounded once, for all 16 codes x the 255 non-NaN
-    scales: exact for ``s <= 252`` (signed zeros included: the code 0x8 is -0), the largest codes at ``s`` 253 / 254 round to
-    +-inf. (The kernel's decode: ``test_in_kernel_decode_takes_the_whole_scale_range``.)"""
-    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
-
-    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float64)
-    codes = torch.arange(256, dtype=torch.uint8)  # every byte: both nibbles
-    w4 = codes.repeat(255, 1).view(255, 2, 128).contiguous()  # [255, 2, 128] -> K = 256
-    s = torch.arange(0, 255, dtype=torch.uint8)  # 0x00 .. 0xFE
-    sf = s.view(255, 1, 1).expand(255, 2, 8).contiguous()
-    got = decode_mxfp4(w4.cuda(), sf.cuda()).cpu()
-    nib = torch.stack([w4 & 0xF, w4 >> 4], dim=-1).reshape(255, 2, 256).long()
-    sign = torch.where(nib & 8 != 0, -1.0, 1.0).to(torch.float64)
-    v = (
-        sign
-        * e2m1[nib & 7]
-        * torch.pow(
-            torch.tensor(2.0, dtype=torch.float64), s.double().view(255, 1, 1) - 127
+def _layer(
+    E,
+    k,
+    I,
+    act,
+    offset=0,
+    e_local=None,
+    finalize=True,
+    tune_max=1024,
+    quant=None,
+    hidden_size=None,
+    *,
+    bf16=False,
+    routing=None,
+):
+    backend = BatchInvariantBf16Config() if bf16 else BatchInvariantW4A16Config()
+    if quant is None:
+        quant = QuantConfig() if bf16 else QuantConfig(weight=QuantFormat.MXFP4)
+    if routing is None:
+        routing = RoutingConfig(
+            num_experts=E, top_k=k, method=RoutingMethodType.Renormalize
         )
+    cfg = MoEConfig(
+        routing=routing,
+        quant=quant,
+        experts=ExpertConfig(
+            intermediate_size=I,
+            local_expert_offset=offset,
+            local_num_experts=E if e_local is None else e_local,
+            hidden_size=hidden_size,
+        ),
+        activation=act,
+        backend=BackendOptions((backend,)),
+        execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=tune_max),
+        finalize=MoEFinalizeConfig(do_finalize=finalize),
     )
-    ref = v.to(torch.bfloat16)
-    exact = s <= 252
-    assert torch.equal(
-        ref[exact].double(), v[exact]
-    )  # representable: the decode is exact
-    # 253 / 254: the codes whose product reaches 2^128 round to +-inf, as one mul.rn does
-    assert ref[~exact].isinf().any()
-    assert torch.equal(bits(got), bits(ref))
+    dev = torch.device("cuda")
+    layer = MoELayer(cfg, device=dev)
+    cc = torch.cuda.get_device_capability(dev)
+    assert backend.supported(cc[0] * 10 + cc[1], cfg)
+    return layer
 
 
-def test_from_quantized_takes_the_checkpoint_bytes_as_given():
-    """``from_quantized`` (the ``prepare_quantized_weights`` path) keeps the checkpoint's bytes: its decoded weights are the
-    bf16 class's ``MoEWeights.prepare`` of the decoded checkpoint (the gate / up interleave moves rows of the codes and their
-    scales together); refused shapes raise."""
-    from flashinfer.fused_moe.batch_invariant.api import MoEWeights
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import MoEWeightsW4A16
-    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
-
-    g = torch.Generator().manual_seed(1)
-    E, H, I = 3, 256, 384
-    w1, s1 = _mx(E, 2 * I, H, g)
-    w2, s2 = _mx(E, H, I, g)
-    w = MoEWeightsW4A16.from_quantized(w1, s1, w2, s2)
-    ref = MoEWeights.prepare(decode_mxfp4(w1, s1), decode_mxfp4(w2, s2))
-    d = w.dequantize()
-    assert torch.equal(bits(d.w1i), bits(ref.w1i)) and torch.equal(
-        bits(d.w2), bits(ref.w2)
+def _w4_pack(w1, s1, w2, s2, act):
+    p = MoEWeightPack({})
+    p.prepare_for(
+        BatchInvariantW4A16Runner.backend_key,
+        BatchInvariantW4A16Config.prepare_quantized_weights(
+            w1, s1, w2, s2, activation=act
+        ),
     )
-    with pytest.raises(ValueError):
-        MoEWeightsW4A16.from_quantized(
-            w1[:, :, :96], s1[:, :, :6], w2, s2
-        )  # H = 192: not a multiple of 128
-    with pytest.raises(ValueError):
-        MoEWeightsW4A16.from_quantized(w1, s1[:, :, :4], w2, s2)
-    with pytest.raises(TypeError):
-        MoEWeightsW4A16.from_quantized(w1.view(torch.int8), s1, w2, s2)
-    w2_odd = torch.empty(w2.numel() + 1, dtype=torch.uint8, device="cuda")[1:]
-    with pytest.raises(ValueError, match="w2 must start at a 16-byte-aligned"):
-        MoEWeightsW4A16.from_quantized(w1, s1, w2_odd.view(w2.shape).copy_(w2), s2)
+    return p
 
 
-def test_scales_at_an_odd_offset_give_the_bf16_bits():
-    """I = 128 is one k-tile of GEMM2, where the k-tile-major permutation keeps the layout: FC2 scales at an odd storage
-    offset are copied into the kernel's layout (never reinterpreted in place), and the op is the bf16 op bit for bit."""
-    from flashinfer.fused_moe.batch_invariant.api import fused_moe
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
-        MoEWeightsW4A16,
-        fused_moe_w4a16,
+def _bf16_pack(w1, s1, w2, s2, act):
+    # Start with the checkpoint bytes, before either backend permutes the FC1 rows.
+    pack = MoEWeightPack({})
+    pack.prepare_for(
+        BatchInvariantBf16Config.BACKEND_KEY,
+        BatchInvariantBf16Config.prepare_weights(
+            decode_mxfp4(w1, s1), decode_mxfp4(w2, s2), activation=act
+        ),
+    )
+    return pack
+
+
+def _prerouted(x, ids, weights, mode=RoutingInputMode.UnpackedPrecomputed):
+    return MoEActivationPack(
+        x, None, topk_ids=ids, topk_weights=weights, routing_input_mode=mode
     )
 
-    g = torch.Generator().manual_seed(3)
-    E, H, I, k, T = 4, 256, 128, 2, 24
-    w1, s1 = _mx(E, 2 * I, H, g)
-    w2, s2 = _mx(E, H, I, g)
-    s2_odd = torch.empty(s2.numel() + 1, dtype=torch.uint8, device="cuda")[1:]
-    s2_odd = s2_odd.view(s2.shape).copy_(s2)
-    assert s2_odd.is_contiguous() and s2_odd.storage_offset() == 1
-    w = MoEWeightsW4A16.from_quantized(w1, s1, w2, s2_odd)
-    assert w.s2t.data_ptr() % 16 == 0 and torch.equal(w.s2, s2)
-    ids, sc = _routing(T, k, E, g)
-    x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
-    got = fused_moe_w4a16(x, ids, sc, w)
-    assert torch.equal(bits(got), bits(fused_moe(x, ids, sc, w.dequantize())))
+
+def _spy_cudnn_op(monkeypatch, name):
+    """Observe calls while running the real cuDNN implementation."""
+    import cudnn
+
+    op = getattr(cudnn.ops, name)
+    signature = inspect.signature(op)
+    calls = []
+
+    @wraps(op)
+    def observed(*args, **kwargs):
+        calls.append(signature.bind(*args, **kwargs).arguments)
+        return op(*args, **kwargs)
+
+    monkeypatch.setattr(cudnn.ops, name, observed)
+    return calls
 
 
-def test_prepare_is_the_mxfp4_quant_class_then_from_quantized():
-    """``prepare`` from bf16 experts quantizes with the batch-invariant ``mxfp4.quant`` class (linear scales) and is
-    ``from_quantized`` of those bytes."""
+def test_prepare_from_bf16_matches_mxfp4_quant_then_prepare_quantized(monkeypatch):
+    """The two preparation paths delegate to cuDNN and produce identical checkpoint bytes."""
     from flashinfer.batch_invariant.quantization.mx_api import mx_quantize
     from flashinfer.batch_invariant.quantization.mx_spec import MXFP4
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import MoEWeightsW4A16
+    from flashinfer.fused_moe.batch_invariant.api import interleave_fc1
 
+    calls = _spy_cudnn_op(monkeypatch, "moe_prepare_weights")
     g = torch.Generator().manual_seed(2)
-    E, H, I = 2, 256, 256
+    E, H, I = 2, 256, 128
     fc1 = (torch.randn(E, 2 * I, H, generator=g) * 0.05).to(torch.bfloat16).cuda()
     fc2 = (torch.randn(E, H, I, generator=g) * 0.05).to(torch.bfloat16).cuda()
-    w = MoEWeightsW4A16.prepare(fc1, fc2)
+    prepared = BatchInvariantW4A16Config.prepare_weights(fc1, fc2)
+    cpu = BatchInvariantW4A16Config.prepare_weights(fc1.cpu(), fc2.cpu())
     c1, q1 = mx_quantize(fc1.reshape(-1, H), MXFP4, "linear")
     c2, q2 = mx_quantize(fc2.reshape(-1, I), MXFP4, "linear")
-    v = MoEWeightsW4A16.from_quantized(
-        c1.view(E, 2 * I, H // 2),
-        q1.view(E, 2 * I, H // 32),
-        c2.view(E, H, I // 2),
-        q2.view(E, H, I // 32),
+    s1, s2 = q1.view(E, 2 * I, H // 32), q2.view(E, H, I // 32)
+    checkpoint = BatchInvariantW4A16Config.prepare_quantized_weights(
+        c1.view(E, 2 * I, H // 2), s1, c2.view(E, H, I // 2), s2
     )
-    for a, b in ((w.w1i, v.w1i), (w.s1, v.s1), (w.w2, v.w2), (w.s2, v.s2)):
-        assert torch.equal(a, b)
-    # one scale layout held (the kernel's), the row-major bytes rebuilt from it exactly
-    assert set(w.view()) >= {"w1i", "s1t", "w2", "s2t"} and "s1" not in w.view()
-    # CPU-resident experts are quantized on the current CUDA device, one at a time: the same bytes; a CPU device is refused
-    wc = MoEWeightsW4A16.prepare(fc1.cpu(), fc2.cpu())
-    assert wc.w1i.is_cuda
-    for a, b in ((w.w1i, wc.w1i), (w.s1t, wc.s1t), (w.w2, wc.w2), (w.s2t, wc.s2t)):
-        assert torch.equal(a, b)
-    with pytest.raises(ValueError, match="CUDA device"):
-        MoEWeightsW4A16.prepare(fc1.cpu(), fc2.cpu(), device="cpu")
+    assert len(calls) == 3
+    for call in calls:
+        assert call["recipe"] == "mxfp4_bf16" and call["batch_invariant"] is True
+    assert calls[0].get("block_scales") is None and calls[1].get("block_scales") is None
+    scales = calls[2]["block_scales"]
+    assert torch.equal(scales[0], s1) and torch.equal(scales[1], s2)
+    assert torch.equal(checkpoint["w1i"], interleave_fc1(c1.view(E, 2 * I, H // 2)))
+    assert torch.equal(scales_row_major(checkpoint["s1t"]), interleave_fc1(s1))
+    assert torch.equal(checkpoint["w2"], c2.view(E, H, I // 2))
+    assert torch.equal(scales_row_major(checkpoint["s2t"]), s2)
+    for key in ("w1i", "s1t", "w2", "s2t"):
+        assert torch.equal(prepared[key], checkpoint[key]), key
+        assert cpu[key].is_cuda and torch.equal(cpu[key], checkpoint[key]), key
 
 
-def test_grouped_gemm_decodes_to_the_bf16_bits_at_every_record():
-    """The decoding swapped body at every token tile (8 .. 128), and at the W4A16 records the bf16 grouped records map to,
-    gives the bf16 grouped GEMM's bits on the decoded weights: fp32 / bf16 outputs, the gated and the ungated chain, groups
-    of 0 .. 300 rows (one to several token tiles), empty experts, K in {128, 384, 512}, the dense buffer with 32 pad rows
-    (a wide tile's last box reads the TMA's zero fill past it)."""
-    from flashinfer.fused_moe.batch_invariant.api import grouped_gemm
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import grouped_gemm_w4a16
-    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
-    from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import (
-        W4A16_TOKEN_TILES,
-        w4a16_knobs,
-    )
-    from flashinfer.gemm.batch_invariant.generator import Knobs
-
-    g = torch.Generator().manual_seed(3)
-    dense = Knobs((64, 64), (1, 1), False, True, "m", 1)
-    dense2 = Knobs((128, 128), (1, 1), False, True, "m", 1)
-    for counts, N, K in [
-        ([5, 0, 70, 1, 33, 64, 0, 3], 256, 512),
-        ([300, 0, 129, 256, 2], 384, 256),
-        ([1] * 16, 384, 384),
-        ([3, 7, 11, 13] * 8, 1024, 128),
-        ([0] * 60 + [40] + [0] * 3, 128, 256),
-    ]:
-        E, Tk = len(counts), sum(counts)
-        cnt = torch.tensor(counts, dtype=torch.int32, device="cuda")
-        w4, sf = _mx(E, N, K, g)
-        wb = decode_mxfp4(w4, sf)
-        a = (
-            ((torch.rand(Tk + 32, K, generator=g) * 2 - 1) * 2)
-            .to(torch.bfloat16)
-            .cuda()
-        )
-        for ch, dt in (
-            ("plain", torch.float32),
-            ("plain", torch.bfloat16),
-            ("swiglu", torch.bfloat16),
-            ("relu2", torch.bfloat16),
-        ):
-            ref = grouped_gemm(a, wb, cnt, dense, ch, dt, Tk=Tk)
-            for cfg in [w4a16_knobs(tn) for tn in W4A16_TOKEN_TILES] + [
-                dense,
-                dense2,
-            ]:
-                got = grouped_gemm_w4a16(a, w4, sf, cnt, cfg, ch, dt, Tk=Tk)
-                assert torch.equal(bits(got), bits(ref)), (
-                    cfg.describe(),
-                    ch,
-                    dt,
-                    counts[:4],
-                    N,
-                    K,
-                )
-
-
-def test_in_kernel_decode_takes_the_whole_scale_range():
-    """The decoding swapped body at the scale bytes' edges -- 0 (``2^-127``, a bf16 subnormal), 1, 2, 126 .. 128, 250 ..
-    252, and 253 / 254 (the largest codes round to +-inf) -- with every code byte in every row: the bf16 grouped GEMM's
-    bits on ``decode_mxfp4``'s weights at every token tile (the NaN outputs of the inf rows: NaN in both). 255 (NaN) is
-    outside the class's domain."""
-    from flashinfer.fused_moe.batch_invariant.api import grouped_gemm
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import grouped_gemm_w4a16
-    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
-    from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import (
-        W4A16_TOKEN_TILES,
-        w4a16_knobs,
-    )
-    from flashinfer.gemm.batch_invariant.generator import Knobs
-
-    g = torch.Generator().manual_seed(11)
-    E, N, K = 3, 256, 512
-    counts = [9, 0, 40]
-    finite = torch.tensor([0, 1, 2, 126, 127, 128, 250, 251, 252], dtype=torch.uint8)
-    # every byte once per row (K / 2 = 256 bytes), in a per-row order
-    w4 = torch.stack([torch.randperm(256, generator=g) for _ in range(E * N)]).to(
-        torch.uint8
-    )
-    w4 = w4.view(E, N, K // 2)
-    sf = finite[torch.randint(len(finite), (E, N, K // 32), generator=g)]
-    big = torch.arange(N) % 37 == 5  # a few rows carry the overflowing scales
-    sf[:, big, :] = torch.tensor([253, 254], dtype=torch.uint8)[
-        torch.randint(2, (E, int(big.sum()), K // 32), generator=g)
-    ]
-    w4, sf = w4.cuda(), sf.cuda()
-    cnt = torch.tensor(counts, dtype=torch.int32, device="cuda")
-    Tk = sum(counts)
-    a = (torch.rand(Tk + 32, K, generator=g) * 2 - 1).to(torch.bfloat16).cuda()
-    ref = grouped_gemm(
-        a,
-        decode_mxfp4(w4, sf),
-        cnt,
-        Knobs((64, 64), (1, 1), False, True, "m", 1),
-        "plain",
-        torch.float32,
-        Tk=Tk,
-    )
-    assert ref.isinf().any() and ref.isfinite().any()
-    nan = ref.isnan()
-    for tn in W4A16_TOKEN_TILES:
-        got = grouped_gemm_w4a16(
-            a,
-            w4,
-            sf,
-            cnt,
-            w4a16_knobs(tn),
-            "plain",
-            torch.float32,
-            Tk=Tk,
-        )
-        assert torch.equal(got.isnan(), nan), tn
-        assert torch.equal(bits(got)[~nan], bits(ref)[~nan]), tn
+def test_prepare_quantized_weights_from_mixed_devices():
+    """An explicit pack device allows checkpoint codes and scales to come from different devices."""
+    g = torch.Generator().manual_seed(7)
+    config = BatchInvariantW4A16Config
+    w1, s1 = _mx(2, 256, 128, g)
+    w2, s2 = _mx(2, 128, 128, g)
+    packed = config.prepare_quantized_weights(w1, s1, w2, s2)
+    mixed = config.prepare_quantized_weights(w1, s1.cpu(), w2, s2.cpu(), device="cuda")
+    assert mixed["w2"].data_ptr() == w2.data_ptr()
+    for key in ("w1i", "s1t", "w2", "s2t"):
+        assert torch.equal(mixed[key], packed[key]), key
 
 
 @pytest.mark.parametrize(
-    "act,params,gated",
+    "d1,d2,gate_first",
     [
-        ("silu", (), True),
-        (SITU_KIMI[0], SITU_KIMI[1], True),
-        ("gelu_tanh", (), True),
-        ("relu2", (), False),
+        ("cpu", "cuda", False),
+        ("cuda", "cpu", False),
+        ("cuda", "cuda", True),
+        ("cpu", "cuda", True),
     ],
-    ids=["swiglu", "situ_kimi", "geglu_tanh", "relu2"],
 )
-def test_op_is_the_bf16_class_on_the_decoded_weights(act, params, gated):
-    """``fused_moe_w4a16`` == the bf16 ``fused_moe`` on ``dequantize()`` bit for bit, at decode and prefill token counts
-    (the dispatcher's swapped and grouped records), every chain listed, with dropped slots (id -1 / >= E)."""
-    from flashinfer.fused_moe.batch_invariant.api import fused_moe
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import fused_moe_w4a16
+def test_floating_weight_staging_is_bounded(d1, d2, gate_first):
+    """Transfers and FC1 reordering must not stage a full floating tensor on CUDA."""
+    prepare = BatchInvariantW4A16Config.prepare_weights
+    E, H, I = 32, 512, 512
+    g = torch.Generator().manual_seed(7)
+    fc1 = torch.randn(E, 2 * I, H, generator=g, dtype=torch.bfloat16)
+    fc2 = torch.randn(E, H, I, generator=g, dtype=torch.bfloat16)
+    expected = prepare(fc1, fc2)  # Also warm up the cuDNN quantizer.
+    w1 = (fc1.roll(I, 1) if gate_first else fc1).to(d1)
+    w2 = fc2.to(d2)
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    actual = prepare(w1, w2, gate_first=gate_first)
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated() - base
+    keys = ("w1i", "s1t", "w2", "s2t")
+    packed = sum(actual[key].nbytes for key in keys)
+    # Allow several per-expert temporaries, but no second packed model or
+    # whole-device copy of either source tensor.
+    assert peak - packed < min(packed, fc1.nbytes, fc2.nbytes)
+    for key in keys:
+        assert torch.equal(actual[key], expected[key]), key
 
-    g = torch.Generator().manual_seed(4)
-    H, I, k, E = 512, 384, 8, 32
-    w = _weights(H, I, E, g, act, params, gated)
-    wb = w.dequantize()
-    for T in (1, 3, 17, 64, 300, 1100):
-        x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
-        ids, sc = _routing(T, k, E, g)
-        if T > 2:
-            ids[1, 0] = -1
-            ids[2, 3] = E + 5
-        got = fused_moe_w4a16(x, ids, sc, w)
-        ref = fused_moe(x, ids, sc, wb)
-        assert torch.equal(bits(got), bits(ref)), (act, T)
+
+@pytest.mark.parametrize("E", [1, 3])
+def test_gate_first_streams_cpu_rows(monkeypatch, E):
+    """CUDA peak statistics cannot detect a full copy of FC1 on the host."""
+    from flashinfer.fused_moe.batch_invariant import weight_layout
+
+    swap = weight_layout.swap_fc1_halves
+
+    def swap_one(rows):
+        assert rows.shape[0] == 1
+        return swap(rows)
+
+    monkeypatch.setattr(weight_layout, "swap_fc1_halves", swap_one)
+    prepare = BatchInvariantW4A16Config.prepare_weights
+    g = torch.Generator().manual_seed(15)
+    w1 = torch.randn(E, 256, 128, generator=g)
+    w2 = torch.randn(E, 128, 128, generator=g)
+    expected = prepare(w1, w2, activation=SITU_KIMI)
+    actual = prepare(w1.roll(128, 1), w2, gate_first=True, activation=SITU_KIMI)
+    for key in ("w1i", "s1t", "w2", "s2t"):
+        assert torch.equal(actual[key], expected[key]), key
+    for key in ("gated", "act", "params"):
+        assert actual[key] == expected[key]
 
 
-def test_records_and_placements_keep_the_bits():
-    """Every record pair gives the same bits (the W4A16 swapped records at 8 .. 128 tokens, bf16 swapped and grouped records
-    mapped to them), as for the bf16 class."""
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import fused_moe_w4a16
-    from flashinfer.fused_moe.batch_invariant.blocks.swap import swap_knobs
-    from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import w4a16_knobs
-    from flashinfer.gemm.batch_invariant.generator import Knobs
+@pytest.mark.parametrize("e1,e2", [(0, 0), (1, 2), (2, 1), (1025, 1025)])
+def test_gate_first_validates_expert_counts_before_slicing(e1, e2):
+    with pytest.raises(ValueError, match="experts"):
+        BatchInvariantW4A16Config.prepare_weights(
+            torch.empty(1, 256, 128).expand(e1, -1, -1),
+            torch.empty(1, 128, 128).expand(e2, -1, -1),
+            gate_first=True,
+        )
 
-    g = torch.Generator().manual_seed(5)
-    H, I, k, E = 512, 256, 8, 16
-    w = _weights(H, I, E, g, *SITU_KIMI)
-    T = 40
-    x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
-    ids, sc = _routing(T, k, E, g)
-    recs = (
-        [swap_knobs(tn, weight_tile=128) for tn in (8, 16, 32)]
-        + [w4a16_knobs(tn) for tn in (64, 128)]
-        + [
-            Knobs((128, 128), (1, 1), False, True, "m", 1),
-            Knobs((128, 64), (1, 1), False, True, "n", 1),
-        ]
+
+def test_gate_first_and_reusable_checkpoints_match_cudnn_packing():
+    """FlashInfer's mutable weight views are directly consumable by cuDNN."""
+    g = torch.Generator().manual_seed(47)
+    config = BatchInvariantW4A16Config
+    w1, s1 = _mx(2, 256, 128, g)
+    w2, s2 = _mx(2, 128, 128, g)
+    fc1, fc2 = decode_mxfp4(w1, s1), decode_mxfp4(w2, s2)
+    canonical = config.prepare_weights(fc1, fc2)
+    swapped = config.prepare_weights(fc1.roll(128, 1), fc2, gate_first=True)
+    packed = config.prepare_quantized_weights(w1, s1, w2, s2)
+    codes = w1.roll(128, 1)
+    mutable = config.prepare_quantized_weights(
+        codes, s1.roll(128, 1), w2, s2, gate_first=True, inplace=True
     )
-    outs = [
-        bits(fused_moe_w4a16(x, ids, sc, w, config1=c1, config2=c2))
-        for c1, c2 in itertools.product(recs, recs)
-    ]
-    for o in outs[1:]:
-        assert torch.equal(o, outs[0])
+    assert mutable["w1i"].data_ptr() == codes.data_ptr()
+    restored = config.prepare_quantized_weights(
+        codes, mutable["s1t"], w2, mutable["s2t"], prepared=True
+    )
+    for key in ("w1i", "s1t", "w2", "s2t"):
+        assert torch.equal(canonical[key], swapped[key]), key
+        assert torch.equal(packed[key], restored[key]), key
+        assert mutable[key].data_ptr() == restored[key].data_ptr()
+    layer = _layer(2, 1, 128, SwiGLU())
+    x = torch.randn(5, 128, generator=g).to(torch.bfloat16).cuda()
+    ap = _prerouted(x, *_routing(5, 1, 2, g))
+    results = []
+    for view in (packed, restored):
+        weights = MoEWeightPack({})
+        weights.prepare_for(config.BACKEND_KEY, view)
+        results.append(bits(layer(ap, weights)))
+    assert torch.equal(*results)
+
+    # Refresh the scale buffers of a cuDNN-prepared view through FlashInfer's
+    # lifecycle API. The next launch on the original pack must see the new bytes.
+    weights = MoEWeightPack({})
+    weights.prepare_for(config.BACKEND_KEY, packed)
+    updated = config.prepare_quantized_weights(w1, s1 + 1, w2, s2 + 1, out=packed)
+    for name in ("s1t", "s2t"):
+        assert updated[name].data_ptr() == packed[name].data_ptr()
+    fresh = _w4_pack(w1, s1 + 1, w2, s2 + 1, SwiGLU())
+    got = bits(layer(ap, weights))
+    assert torch.equal(got, bits(layer(ap, fresh)))
+    assert not torch.equal(got, results[0])
+
+
+@pytest.mark.parametrize(
+    "mode,weight_dtype",
+    [
+        (RoutingInputMode.FromLogits, torch.float32),
+        (RoutingInputMode.UnpackedPrecomputed, torch.float32),
+        (RoutingInputMode.UnpackedPrecomputed, torch.bfloat16),
+        (RoutingInputMode.PackedPrecomputed, torch.float32),
+        (RoutingInputMode.PackedPrecomputed, torch.bfloat16),
+    ],
+)
+def test_layer_routes_through_cudnn_and_matches_decoded_bf16(
+    monkeypatch, mode, weight_dtype
+):
+    """Check every routing mode, dropped slots, packed rounding, and the unfinalized result."""
+    from flashinfer.autotuner import autotune
+    from flashinfer.fused_moe.batch_invariant.api import combine_unfinalized
+
+    g = torch.Generator().manual_seed(9)
+    H, I, k, E, T = 512, 384, 8, 32, 700
+    act = SITU_KIMI
+    weights = (*_mx(E, 2 * I, H, g), *_mx(E, H, I, g))
+    pw = _w4_pack(*weights, act)
+    pb = _bf16_pack(*weights, act)
+    lw = _layer(E, k, I, act)
+    lb = _layer(E, k, I, act, bf16=True)
+    unfinalized = _layer(E, k, I, act, finalize=False)
+    x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
+    logits = torch.randn(T, E, generator=g).cuda()
+    ids, sc = _routing(T, k, E, g)
+    sc = sc.to(weight_dtype)
+    ids[1, 0] = -1
+    ids[2, 3] = E + 5
+
+    def inputs(n):
+        if mode is RoutingInputMode.FromLogits:
+            return MoEActivationPack(
+                x[:n], None, routing_input_mode=mode, routing_logits=logits[:n]
+            )
+        return _prerouted(x[:n], ids[:n], sc[:n], mode)
+
+    ref = bits(lb(inputs(T), pb))
+    calls = _spy_cudnn_op(monkeypatch, "moe_forward")
+    packed = mode is RoutingInputMode.PackedPrecomputed
+    for n in (0, 1, 5, 77, T):
+        ap = inputs(n)
+        out = lw(ap, pw)
+        assert out.dtype == torch.bfloat16 and out.shape == (n, H)
+        assert torch.equal(bits(out), ref[:n]), n
+        if not n:
+            continue
+        call = calls[-1]
+        assert call["batch_invariant"] is True
+        if mode is RoutingInputMode.FromLogits:
+            assert torch.equal(call["routing_logits"], ap.routing_logits)
+            assert call["top_k"] == k
+        else:
+            assert torch.equal(call["topk_ids"], ap.topk_ids)
+            assert torch.equal(call["topk_weights"], ap.topk_weights)
+            assert call.get("packed", False) is packed
+        triple = unfinalized(ap, pw)
+        assert calls[-1]["finalize"] is False
+        assert triple[1].dtype == (torch.bfloat16 if packed else weight_dtype)
+        assert torch.equal(bits(combine_unfinalized(*triple)), bits(out)), n
+
+    # The profiler can rebuild the tensor list without its Python attributes.
+    runner = lw.runners[0]
+    ap = inputs(5)
+    tensors = runner.pack_inputs(ap, pw)
+    replay = runner.forward(
+        list(tensors), tactic=0, **runner.launch_kwargs_for(tensors)
+    )
+    assert torch.equal(bits(replay), ref[:5])
+    lw.reset_winner()
+    with autotune(True):
+        assert torch.equal(bits(lw(ap, pw)), ref[:5])
+    assert torch.equal(bits(lw(ap, pw)), ref[:5])
+
+
+def test_deepseek_v3_grouped_routing_survives_plain_list_replay():
+    """Grouped selection uses biased scores, then scales the unbiased normalized weights."""
+    g = torch.Generator().manual_seed(71)
+    H, I, k, E, T = 256, 128, 4, 32, 17
+    act = SwiGLU()
+    routing = RoutingConfig(
+        num_experts=E,
+        top_k=k,
+        method=RoutingMethodType.DeepSeekV3,
+        n_group=4,
+        topk_group=1,
+        routed_scaling_factor=1.75,
+    )
+    weights = (*_mx(E, 2 * I, H, g), *_mx(E, H, I, g))
+    pw = _w4_pack(*weights, act)
+    pb = _bf16_pack(*weights, act)
+    lw = _layer(E, k, I, act, routing=routing)
+    lb = _layer(E, k, I, act, routing=routing, bf16=True)
+    x = torch.randn(T, H, generator=g).to(torch.bfloat16).cuda()
+    # Without grouping expert 0 wins. Without the bias, group 1 wins.
+    # With both, group 2 wins and experts 16..19 have equal unbiased weights.
+    logits = torch.full((T, E), -8.0, device="cuda")
+    logits[:, 0] = 4.0
+    logits[:, 8:12] = 1.25
+    logits[:, 16:20] = 0.0
+    bias = torch.zeros(E, device="cuda")
+    bias[16:20] = torch.tensor([0.45, 0.40, 0.35, 0.30], device="cuda")
+    ap = MoEActivationPack(
+        x,
+        None,
+        routing_input_mode=RoutingInputMode.FromLogits,
+        routing_logits=logits,
+        routing_bias=bias,
+    )
+    ids = torch.arange(16, 20, dtype=torch.int32, device="cuda").repeat(T, 1)
+    scores = torch.full((T, k), 1.75 / k, device="cuda")
+    ref = bits(lb(_prerouted(x, ids, scores), pb))
+    assert torch.equal(bits(lb(ap, pb)), ref)
+    assert torch.equal(bits(lw(ap, pw)), ref)
+
+    # Autotuning can rebuild the tensor list without its Python attributes.
+    runner = lw.runners[0]
+    packed = runner.pack_inputs(ap, pw)
+    assert runner.get_valid_tactics(packed, profile=None) == [0]
+    replay = runner.forward(list(packed), tactic=0, **runner.launch_kwargs_for(packed))
+    assert torch.equal(bits(replay), ref)
+
+
+@pytest.mark.parametrize(
+    "act",
+    [
+        SwiGLU(),
+        SwiGLU(alpha=1.702, beta=1.0, limit=7.0),
+        SwiGLUStep(limit=7.0),
+        GeGLU(),
+        GeGLUTanh(),
+        PowLU(m=2.5),
+        ReLU2(),
+        Identity(),
+        ReLU(),
+        SiLU(),
+        GELU(),
+    ],
+)
+def test_typed_activation_matches_decoded_bf16(act):
+    """Cover gated and ungated FC1 with the same typed activation on both backends."""
+    g = torch.Generator().manual_seed(31)
+    H, I, k, E = 512, 384, 8, 32
+    weights = (*_mx(E, 2 * I if act.is_gated else I, H, g), *_mx(E, H, I, g))
+    pw = _w4_pack(*weights, act)
+    pb = _bf16_pack(*weights, act)
+    lw = _layer(E, k, I, act)
+    lb = _layer(E, k, I, act, bf16=True)
+    for T in (3, 300):
+        x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
+        ap = _prerouted(x, *_routing(T, k, E, g))
+        assert torch.equal(bits(lw(ap, pw)), bits(lb(ap, pb))), T
 
 
 @pytest.mark.parametrize("E", [112, 56], ids=["ep8", "ep16"])
@@ -353,38 +491,35 @@ def test_batch_permutation_and_subbatch_invariance_kimi_shape(E):
     bits do not depend on the batch: prefixes of 1 .. 4096 tokens, a permutation, sub-batches, a token alone, and a probe
     token with 2048 others on its own experts (one hot group) or on unrelated experts; the batches span the dispatcher's
     token tiles 8 .. 128 (decode to prefill), the hot group (2049 rows) several 128-token tiles."""
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import fused_moe_w4a16
 
     g = torch.Generator().manual_seed(6 + E)
     H, I, k = KIMI["H"], KIMI["I"], KIMI["k"]
-    w = _weights(H, I, E, g, *SITU_KIMI)
     T = 4096
+    w = _w4_pack(*_mx(E, 2 * I, H, g), *_mx(E, H, I, g), SITU_KIMI)
+    layer = _layer(E, k, I, SITU_KIMI, tune_max=T)
+
+    def forward(x, ids, weights):
+        return layer(_prerouted(x, ids, weights), w)
+
     x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
     ids, sc = _routing(T, k, E, g)
-    full = bits(fused_moe_w4a16(x, ids, sc, w))
+    full = bits(forward(x, ids, sc))
     for n in (1, 2, 3, 7, 16, 33, 64, 128, 255, 512, 1000, 2048, 4095):
-        assert torch.equal(
-            bits(fused_moe_w4a16(x[:n], ids[:n], sc[:n], w)), full[:n]
-        ), n
+        assert torch.equal(bits(forward(x[:n], ids[:n], sc[:n])), full[:n]), n
     perm = torch.randperm(T, generator=torch.Generator().manual_seed(7)).cuda()
-    assert torch.equal(
-        bits(fused_moe_w4a16(x[perm], ids[perm], sc[perm], w)), full[perm]
-    )
+    assert torch.equal(bits(forward(x[perm], ids[perm], sc[perm])), full[perm])
     for n in (1, 5, 100, 777):
         idx = torch.randperm(T, generator=torch.Generator().manual_seed(n))[:n].cuda()
-        assert torch.equal(
-            bits(fused_moe_w4a16(x[idx], ids[idx], sc[idx], w)), full[idx]
-        ), n
+        assert torch.equal(bits(forward(x[idx], ids[idx], sc[idx])), full[idx]), n
     extra = 2048
     x_e = (torch.randn(extra, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
     w_e = torch.rand(extra, k, generator=g).cuda()
     for t in (0, T // 2, T - 1):
         hot = ids[t : t + 1].expand(extra, k).contiguous()
-        out = fused_moe_w4a16(
+        out = forward(
             torch.cat([x[t : t + 1], x_e]),
             torch.cat([ids[t : t + 1], hot]),
             torch.cat([sc[t : t + 1], w_e]),
-            w,
         )
         assert torch.equal(bits(out)[:1], full[t : t + 1]), ("hot group", t)
         mine = set(ids[t].tolist())
@@ -398,263 +533,44 @@ def test_batch_permutation_and_subbatch_invariance_kimi_shape(E):
             .expand(extra, k)
             .contiguous()
         )
-        out = fused_moe_w4a16(
+        out = forward(
             torch.cat([x[t : t + 1], x_e]),
             torch.cat([ids[t : t + 1], others]),
             torch.cat([sc[t : t + 1], w_e]),
-            w,
         )
         assert torch.equal(bits(out)[:1], full[t : t + 1]), ("unrelated hot experts", t)
 
 
 def test_accuracy_against_a_float32_reference_kimi_shape():
-    """Against a float32 evaluation of the same quantized model (decoded weights, fp32 GEMMs, fp32 SiTU, no bf16 intermediate, fp32 combine) the
-    class's error is the bf16 class's rounding: relative l2 below 1%, and equal to the bf16 class's on the decoded weights
-    (the same bits)."""
-    from flashinfer.fused_moe.batch_invariant.api import fused_moe
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import fused_moe_w4a16
-    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
-
+    """Compare with an independent PyTorch evaluation of SiTU on the decoded Kimi-K3 experts."""
     g = torch.Generator().manual_seed(8)
     H, I, k, E = KIMI["H"], KIMI["I"], KIMI["k"], KIMI["E"]
-    w = _weights(H, I, E, g, *SITU_KIMI)
+    codes1, s1 = _mx(E, 2 * I, H, g)
+    codes2, s2 = _mx(E, H, I, g)
+    weights = _w4_pack(codes1, s1, codes2, s2, SITU_KIMI)
     T = 64
     x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
     ids, sc = _routing(T, k, E, g)
-    got = fused_moe_w4a16(x, ids, sc, w).float()
-    # canonical (un-interleaved) fp32 weights: decode, then undo the interleave by recomputing it on a row index
-    from flashinfer.fused_moe.batch_invariant.api import interleave_fc1
-
-    idx = (
-        interleave_fc1(torch.arange(2 * I, device="cuda").view(1, 2 * I, 1).float())
-        .view(-1)
-        .long()
-    )
-    w1 = torch.empty(E, 2 * I, H, device="cuda")
-    w1[:, idx] = decode_mxfp4(w.w1i, w.s1).float()
-    w2 = decode_mxfp4(w.w2, w.s2).float()
-    ref = torch.zeros(T, H, device="cuda")
-    xf = x.float()
-    for t in range(T):
-        for r in range(k):
-            e = int(ids[t, r])
-            h = w1[e] @ xf[t]
-            up, gate = h[:I], h[I:]
-            act = (
-                4.0
-                * torch.tanh(gate / 4.0)
-                * torch.sigmoid(gate)
-                * (25.0 * torch.tanh(up / 25.0))
-            )
-            ref[t] += sc[t, r] * (w2[e] @ act)
+    got = _layer(E, k, I, SITU_KIMI)(_prerouted(x, ids, sc), weights).float()
+    # Decode one expert at a time to bound peak memory.
+    contributions = torch.zeros(T, k, H, device="cuda")
+    for e in range(E):
+        t, r = torch.where(ids == e)
+        if not t.numel():
+            continue
+        w1 = decode_mxfp4(codes1[e : e + 1], s1[e : e + 1])[0].float()
+        w2 = decode_mxfp4(codes2[e : e + 1], s2[e : e + 1])[0].float()
+        up, gate = (x[t].float() @ w1.T).chunk(2, dim=1)
+        act = (
+            4.0
+            * torch.tanh(gate / 4.0)
+            * torch.sigmoid(gate)
+            * (25.0 * torch.tanh(up / 25.0))
+        )
+        contributions[t, r] = sc[t, r, None] * (act @ w2.T)
+    ref = contributions.sum(dim=1)
     rel = ((got - ref).norm() / ref.norm()).item()
     assert rel < 1e-2, rel
-    assert torch.equal(
-        bits(fused_moe_w4a16(x, ids, sc, w)),
-        bits(fused_moe(x, ids, sc, w.dequantize())),
-    )
-    print(f"rel l2 vs fp32 reference: {rel:.4%}")
-
-
-def test_fingerprint_names_the_bf16_class_and_the_decode():
-    from flashinfer.fused_moe.batch_invariant.spec import spec_fingerprint
-    from flashinfer.fused_moe.batch_invariant.spec_w4a16 import spec_fingerprint_w4a16
-
-    a = spec_fingerprint_w4a16(
-        3584, 3072, 16, 112, act="situ", params=(4.0, 25.0, None)
-    )
-    b = spec_fingerprint_w4a16(3584, 3072, 16, 112)
-    assert a != b and a.startswith("moe-")
-    assert a != spec_fingerprint(
-        3584, 3072, 16, 112, act="situ", params=(4.0, 25.0, None)
-    )
-    assert a == spec_fingerprint_w4a16(
-        3584, 3072, 16, 112, act="situ", params=(4.0, 25.0, None)
-    )
-
-
-def test_layer_backend_is_the_bf16_backend_on_the_decoded_weights():
-    """``MoELayer`` with ``BatchInvariantW4A16Config`` (``QuantConfig(weight=MXFP4)``): the weight view from
-    ``prepare_quantized_weights`` (an MXFP4 checkpoint's bytes) and from ``prepare_weights`` (bf16 experts) give the bits of
-    the bf16 backend on the decoded weights, from logits and pre-routed, SiTU at the Kimi scales; the unfinalized triple
-    folds to the finalized output."""
-    from flashinfer.fused_moe import (
-        BackendOptions,
-        BatchInvariantBf16Config,
-        BatchInvariantW4A16Config,
-        ExecutionConfig,
-        ExpertConfig,
-        MoEActivationPack,
-        MoEConfig,
-        MoEFinalizeConfig,
-        MoELayer,
-        MoEWeightPack,
-        QuantConfig,
-        RoutingConfig,
-        RoutingInputMode,
-        SiTU,
-    )
-    from flashinfer.fused_moe.api import QuantFormat
-    from flashinfer.fused_moe.batch_invariant.api import combine_unfinalized
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import MoEWeightsW4A16
-    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
-    from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantBf16Runner
-    from flashinfer.fused_moe.batch_invariant.runner_w4a16 import (
-        BatchInvariantW4A16Runner,
-    )
-    from flashinfer.tllm_enums import RoutingMethodType
-
-    g = torch.Generator().manual_seed(9)
-    H, I, k, E = 512, 384, 8, 32
-    act = SiTU(gate_scale=4.0, linear_scale=25.0)
-    w1, s1 = _mx(E, 2 * I, H, g)
-    w2, s2 = _mx(E, H, I, g)
-
-    def layer(cfg, quant, finalize=True):
-        return MoELayer(
-            MoEConfig(
-                routing=RoutingConfig(
-                    num_experts=E, top_k=k, method=RoutingMethodType.Renormalize
-                ),
-                quant=quant,
-                experts=ExpertConfig(intermediate_size=I),
-                activation=act,
-                backend=BackendOptions((cfg,)),
-                execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=1024),
-                finalize=MoEFinalizeConfig(do_finalize=finalize),
-            ),
-            device=torch.device("cuda"),
-        )
-
-    pw = MoEWeightPack({})
-    pw.prepare_for(
-        BatchInvariantW4A16Runner.backend_key,
-        BatchInvariantW4A16Config.prepare_quantized_weights(
-            w1,
-            s1,
-            w2,
-            s2,
-            num_local_experts=E,
-            hidden_size=H,
-            intermediate_size=I,
-            activation=act,
-        ),
-    )
-    pb = MoEWeightPack({})
-    pb.prepare_for(
-        BatchInvariantBf16Runner.backend_key,
-        BatchInvariantBf16Config.prepare_weights(
-            decode_mxfp4(w1, s1),
-            decode_mxfp4(w2, s2),
-            num_local_experts=E,
-            hidden_size=H,
-            intermediate_size=I,
-            activation=act,
-        ),
-    )
-    lw = layer(BatchInvariantW4A16Config(), QuantConfig(weight=QuantFormat.MXFP4))
-    lb = layer(BatchInvariantBf16Config(), QuantConfig())
-    for T in (1, 5, 77, 700):
-        x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
-        logits = torch.randn(T, E, generator=g).cuda()
-        ap = MoEActivationPack(
-            x,
-            None,
-            routing_input_mode=RoutingInputMode.FromLogits,
-            routing_logits=logits,
-        )
-        assert torch.equal(bits(lw(ap, pw)), bits(lb(ap, pb))), ("logits", T)
-        ids, sc = _routing(T, k, E, g)
-        ap = MoEActivationPack(
-            x,
-            None,
-            topk_ids=ids,
-            topk_weights=sc,
-            routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
-        )
-        out = lw(ap, pw)
-        assert torch.equal(bits(out), bits(lb(ap, pb))), ("prerouted", T)
-        triple = layer(
-            BatchInvariantW4A16Config(),
-            QuantConfig(weight=QuantFormat.MXFP4),
-            finalize=False,
-        )(ap, pw)
-        assert torch.equal(bits(combine_unfinalized(*triple)), bits(out)), (
-            "unfinalized",
-            T,
-        )
-    # prepare_weights from bf16 experts == prepare_quantized_weights of the mxfp4.quant bytes
-    fc1 = (torch.randn(E, 2 * I, H, generator=g) * 0.05).to(torch.bfloat16).cuda()
-    fc2 = (torch.randn(E, H, I, generator=g) * 0.05).to(torch.bfloat16).cuda()
-    v = BatchInvariantW4A16Config.prepare_weights(fc1, fc2, activation=act)
-    ref = MoEWeightsW4A16.prepare(fc1, fc2, act="situ", params=(4.0, 25.0, None)).view()
-    for key in ("w1i", "s1t", "w2", "s2t"):
-        assert torch.equal(v[key], ref[key]), key
-
-
-def _w4_layer(
-    E,
-    k,
-    I,
-    act,
-    offset=0,
-    e_local=None,
-    finalize=True,
-    tune_max=1024,
-    quant=None,
-    hidden_size=None,
-):
-    from flashinfer.fused_moe import (
-        BackendOptions,
-        BatchInvariantW4A16Config,
-        ExecutionConfig,
-        ExpertConfig,
-        MoEConfig,
-        MoEFinalizeConfig,
-        MoELayer,
-        QuantConfig,
-        RoutingConfig,
-    )
-    from flashinfer.fused_moe.api import QuantFormat
-    from flashinfer.tllm_enums import RoutingMethodType
-
-    cfg = MoEConfig(
-        routing=RoutingConfig(
-            num_experts=E, top_k=k, method=RoutingMethodType.Renormalize
-        ),
-        quant=QuantConfig(weight=QuantFormat.MXFP4) if quant is None else quant,
-        experts=ExpertConfig(
-            intermediate_size=I,
-            local_expert_offset=offset,
-            local_num_experts=E if e_local is None else e_local,
-            hidden_size=hidden_size,
-        ),
-        activation=act,
-        backend=BackendOptions((BatchInvariantW4A16Config(),)),
-        execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=tune_max),
-        finalize=MoEFinalizeConfig(do_finalize=finalize),
-    )
-    dev = torch.device("cuda")
-    layer = MoELayer(cfg, device=dev)
-    cc = torch.cuda.get_device_capability(dev)
-    assert BatchInvariantW4A16Config.supported(cc[0] * 10 + cc[1], cfg)
-    return layer
-
-
-def _w4_pack(w1, s1, w2, s2, act):
-    from flashinfer.fused_moe import BatchInvariantW4A16Config, MoEWeightPack
-    from flashinfer.fused_moe.batch_invariant.runner_w4a16 import (
-        BatchInvariantW4A16Runner,
-    )
-
-    p = MoEWeightPack({})
-    p.prepare_for(
-        BatchInvariantW4A16Runner.backend_key,
-        BatchInvariantW4A16Config.prepare_quantized_weights(
-            w1, s1, w2, s2, activation=act
-        ),
-    )
-    return p
 
 
 @pytest.mark.parametrize("T", [1, 77, 700, 1100])
@@ -662,7 +578,6 @@ def test_layer_forward_replays_in_a_cuda_graph(T):
     """The layer's forward (from logits: the routing, the plan, both W4A16 GEMMs at the token tile T picks, the combine)
     captured in a CUDA graph: a replay over new inputs written into the captured buffers gives the eager bits on those
     inputs, and two replays agree."""
-    from flashinfer.fused_moe import MoEActivationPack, RoutingInputMode, SiTU
 
     g = torch.Generator().manual_seed(23 + T)
     H, I, k, E = 512, 384, 8, 32
@@ -670,18 +585,26 @@ def test_layer_forward_replays_in_a_cuda_graph(T):
     w1, s1 = _mx(E, 2 * I, H, g)
     w2, s2 = _mx(E, H, I, g)
     W = _w4_pack(w1, s1, w2, s2, act)
-    layer = _w4_layer(E, k, I, act, tune_max=max(T, 1024), hidden_size=H)
+    layer = _layer(E, k, I, act, tune_max=max(T, 1024), hidden_size=H)
     x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
     logits = torch.randn(T, E, generator=g).cuda()
+    output = torch.empty_like(x) if T == 77 else None
     pack = MoEActivationPack(
-        x, None, routing_input_mode=RoutingInputMode.FromLogits, routing_logits=logits
+        x,
+        None,
+        routing_input_mode=RoutingInputMode.FromLogits,
+        routing_logits=logits,
+        output=output,
     )
     stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
         layer(pack, W)  # the compile happens outside the capture
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             out_g = layer(pack, W)
+    if output is not None:
+        assert out_g is output
     torch.cuda.synchronize()
     for trial in range(2):
         x.copy_((torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16))
@@ -703,29 +626,11 @@ def test_layer_forward_replays_in_a_cuda_graph(T):
 
 
 @pytest.mark.parametrize("T", [3, 300])
-def test_expert_parallel_shard_is_the_bf16_shard_on_the_decoded_weights(T):
+@pytest.mark.parametrize("from_logits", [False, True], ids=["prerouted", "logits"])
+def test_expert_parallel_shard_is_the_bf16_shard_on_the_decoded_weights(T, from_logits):
     """An expert-parallel shard (``local_expert_offset`` / ``local_num_experts``, the shard's MXFP4 experts) gives the bits
     of the bf16 backend's shard on the decoded weights, finalized and unfinalized, and the shards' unfinalized rows folded
     in slot order are the full layer's output."""
-    from flashinfer.fused_moe import (
-        BackendOptions,
-        BatchInvariantBf16Config,
-        ExecutionConfig,
-        ExpertConfig,
-        MoEActivationPack,
-        MoEConfig,
-        MoEFinalizeConfig,
-        MoELayer,
-        MoEWeightPack,
-        QuantConfig,
-        RoutingConfig,
-        RoutingInputMode,
-        SwiGLU,
-    )
-    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
-    from flashinfer.fused_moe.batch_invariant.runner import BatchInvariantBf16Runner
-    from flashinfer.tllm_enums import RoutingMethodType
-
     g = torch.Generator().manual_seed(41 + T)
     H, I, k, E, R = 512, 256, 6, 48, 4
     e_local = E // R
@@ -733,57 +638,39 @@ def test_expert_parallel_shard_is_the_bf16_shard_on_the_decoded_weights(T):
     w1, s1 = _mx(E, 2 * I, H, g)
     w2, s2 = _mx(E, H, I, g)
     x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
-    ids, wts = _routing(T, k, E, g)
-    ap = MoEActivationPack(
-        x,
-        None,
-        topk_ids=ids,
-        topk_weights=wts,
-        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
-    )
+    if from_logits:
+        from flashinfer.fused_moe.batch_invariant.api import route
+
+        logits = torch.randn(T, E, generator=g).cuda()
+        ids, wts = route(logits, k)
+        ap = MoEActivationPack(
+            x,
+            None,
+            routing_input_mode=RoutingInputMode.FromLogits,
+            routing_logits=logits,
+        )
+    else:
+        ids, wts = _routing(T, k, E, g)
+        ap = _prerouted(x, ids, wts)
 
     def bf16_layer(offset, finalize):
-        return MoELayer(
-            MoEConfig(
-                routing=RoutingConfig(
-                    num_experts=E, top_k=k, method=RoutingMethodType.Renormalize
-                ),
-                quant=QuantConfig(),
-                experts=ExpertConfig(
-                    intermediate_size=I,
-                    local_expert_offset=offset,
-                    local_num_experts=e_local,
-                ),
-                activation=act,
-                backend=BackendOptions((BatchInvariantBf16Config(),)),
-                execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=1024),
-                finalize=MoEFinalizeConfig(do_finalize=finalize),
-            ),
-            device=torch.device("cuda"),
-        )
+        return _layer(E, k, I, act, offset, e_local, finalize=finalize, bf16=True)
 
-    full = _w4_layer(E, k, I, act)(ap, _w4_pack(w1, s1, w2, s2, act))
+    full = _layer(E, k, I, act)(ap, _w4_pack(w1, s1, w2, s2, act))
     rows = torch.zeros(T * k, H, dtype=torch.bfloat16, device="cuda")
     for r in range(R):
         sl = slice(r * e_local, (r + 1) * e_local)
         parts = [t[sl].contiguous() for t in (w1, s1, w2, s2)]
         Wr = _w4_pack(*parts, act)
-        Wb = MoEWeightPack({})
-        Wb.prepare_for(
-            BatchInvariantBf16Runner.backend_key,
-            BatchInvariantBf16Config.prepare_weights(
-                decode_mxfp4(parts[0], parts[1]),
-                decode_mxfp4(parts[2], parts[3]),
-                activation=act,
-            ),
-        )
+        Wb = _bf16_pack(*parts, act)
         off = r * e_local
-        out_w = _w4_layer(E, k, I, act, off, e_local)(ap, Wr)
+        out_w = _layer(E, k, I, act, off, e_local)(ap, Wr)
         assert torch.equal(bits(out_w), bits(bf16_layer(off, True)(ap, Wb))), r
-        y, w_r, dest = _w4_layer(E, k, I, act, off, e_local, finalize=False)(ap, Wr)
+        y, w_r, dest = _layer(E, k, I, act, off, e_local, finalize=False)(ap, Wr)
         yb, wb, destb = bf16_layer(off, False)(ap, Wb)
-        assert torch.equal(dest, destb) and torch.equal(bits(w_r), bits(wb)), r
-        live = dest >= 0
+        assert torch.equal(bits(w_r), bits(wb)), r
+        live = ((ids >= off) & (ids < off + e_local)).reshape(-1)
+        assert torch.equal(dest >= 0, live) and torch.equal(destb >= 0, live), r
         assert torch.equal(bits(y[dest[live].long()]), bits(yb[destb[live].long()])), r
         rows[live] = y[dest[live].long()]
     # the slot-order fold of the gathered rows (one dense map: slot i's row at position i) is the full layer's output
@@ -793,301 +680,147 @@ def test_expert_parallel_shard_is_the_bf16_shard_on_the_decoded_weights(T):
     assert torch.equal(bits(combine_unfinalized(rows, wts, ident)), bits(full))
 
 
-def test_in_kernel_decode_reads_every_scale_byte_exactly():
-    """Every UE8M0 byte 0 .. 254 in every weight row (a per-row permutation of the 256 blocks of K = 8192: 0 .. 254 and 252
-    once more) with every code byte, read element by element: the token rows are the identity, so output ``(t, n)`` is the
-    decoded weight element ``(n, t)`` itself (one product by 1, the other products +0). At 253 / 254 only the codes whose
-    product stays finite (|e2m1| <= 3 at 253, <= 1.5 at 254: ``test_in_kernel_decode_takes_the_whole_scale_range`` takes the
-    overflowing ones), so no row carries an infinity into its zero products. The outputs are the bf16 grouped GEMM's on
-    ``decode_mxfp4``'s weights bit for bit at every token tile, and equal the host decode element for element, the fp32
-    subnormal products of the smallest scales included."""
-    from flashinfer.fused_moe.batch_invariant.api import grouped_gemm
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import grouped_gemm_w4a16
-    from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import (
-        W4A16_TOKEN_TILES,
-        w4a16_knobs,
-    )
-    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
-    from flashinfer.gemm.batch_invariant.generator import Knobs
-
-    g = torch.Generator().manual_seed(17)
-    E, N, K = 2, 256, 8192
-    nblk = K // 32
-    order = torch.cat([torch.arange(255), torch.tensor([252])]).to(torch.uint8)
-    sf = torch.stack([order[torch.randperm(nblk, generator=g)] for _ in range(E * N)])
-    sf = sf.view(E, N, nblk)
-    # codes: every byte in every row, then clamp the magnitudes in the 253 / 254 blocks (3 bits of magnitude: 0..7 index
-    # 0, .5, 1, 1.5, 2, 3, 4, 6)
-    w4 = torch.stack(
-        [torch.randperm(256, generator=g).repeat(K // 512) for _ in range(E * N)]
-    ).to(torch.uint8)
-    w4 = w4.view(E, N, K // 2)
-    lo, hi = w4 & 0xF, w4 >> 4
-    s_el = sf.repeat_interleave(
-        16, dim=-1
-    )  # the block of each byte (16 bytes per 32-element block)
-    for s_val, max_mag in ((253, 5), (254, 3)):  # magnitude index 5 = 3.0, 3 = 1.5
-        m = s_el == s_val
-        lo = torch.where(m & ((lo & 7) > max_mag), (lo & 8) | max_mag, lo)
-        hi = torch.where(m & ((hi & 7) > max_mag), (hi & 8) | max_mag, hi)
-    w4 = (lo | (hi << 4)).to(torch.uint8)
-    w4, sf = w4.cuda(), sf.cuda()
-    deq = decode_mxfp4(w4, sf)  # [E, N, K] bf16
-    assert deq.isfinite().all()
-    counts = [K, 0]  # one expert reads every element; the other is empty
-    cnt = torch.tensor(counts, dtype=torch.int32, device="cuda")
-    a = torch.zeros(K + 32, K, dtype=torch.bfloat16, device="cuda")
-    a[:K] = torch.eye(K, dtype=torch.bfloat16, device="cuda")
-    ref = grouped_gemm(
-        a,
-        deq,
-        cnt,
-        Knobs((64, 64), (1, 1), False, True, "m", 1),
-        "plain",
-        torch.float32,
-        Tk=K,
-    )
-    host = deq[0].float().t()  # (t, n) = element (n, t) of expert 0
-    assert (
-        (host != 0) & (host.abs() < 2.0**-126)
-    ).any()  # subnormal products are among the elements
-    assert torch.equal(ref[:K], host)
-    for tn in W4A16_TOKEN_TILES:
-        got = grouped_gemm_w4a16(
-            a, w4, sf, cnt, w4a16_knobs(tn), "plain", torch.float32, Tk=K
-        )
-        assert torch.equal(bits(got), bits(ref)), tn
-
-
-@pytest.mark.parametrize(
-    "act,params,gated",
-    [
-        ("gelu", (), True),
-        ("swiglu_oai", (1.702, 1.0, 7.0), True),
-        ("swiglu_step", (7.0,), True),
-        ("powlu", (2.5, None), True),
-        ("identity", (), False),
-        ("relu", (), False),
-        ("silu", (), False),
-        ("gelu", (), False),
-    ],
-    ids=[
-        "geglu",
-        "swiglu_clamped",
-        "swiglu_step",
-        "powlu",
-        "identity",
-        "relu",
-        "silu",
-        "gelu",
-    ],
-)
-def test_every_other_typed_activation_is_the_bf16_class(act, params, gated):
-    """The remaining typed activations of the bf16 classes (``test_op_is_the_bf16_class_on_the_decoded_weights`` takes SwiGLU,
-    SiTU, GeGLU-tanh and ReLU2): the split-lane gated epilogue and the ungated one give the bf16 op's bits on
-    ``dequantize()`` at a decode and a prefill token count."""
-    from flashinfer.fused_moe.batch_invariant.api import fused_moe
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import fused_moe_w4a16
-
-    g = torch.Generator().manual_seed(31)
-    H, I, k, E = 512, 384, 8, 32
-    w = _weights(H, I, E, g, act, params, gated)
-    wb = w.dequantize()
-    for T in (3, 300):
-        x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
-        ids, sc = _routing(T, k, E, g)
-        assert torch.equal(
-            bits(fused_moe_w4a16(x, ids, sc, w)), bits(fused_moe(x, ids, sc, wb))
-        ), (act, gated, T)
-
-
-def test_both_decode_conversions_give_the_bits(monkeypatch):
-    """The kernel converts e2m1 with ``cvt.rn.bf16x2.e2m1x2`` on CUDA >= 13.2 and through e2m1 -> f16 -> f32 -> bf16
-    before: both exact, so both give the bf16 grouped GEMM's bits; the fallback is forced here (its own kernel name) so a
-    CUDA 13.2+ toolkit tests it too."""
-    from flashinfer.fused_moe.batch_invariant.api import (
-        clear_kernel_cache,
-        grouped_gemm,
-    )
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import grouped_gemm_w4a16
-    from flashinfer.fused_moe.batch_invariant.blocks import swap_w4a16 as sw
-    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import decode_mxfp4
-    from flashinfer.gemm.batch_invariant.generator import Knobs
-
-    g = torch.Generator().manual_seed(19)
-    E, N, K = 3, 256, 512
-    w4, sf = _mx(E, N, K, g, lo=0, hi=253)
-    counts = [17, 0, 70]
-    cnt = torch.tensor(counts, dtype=torch.int32, device="cuda")
-    Tk = sum(counts)
-    a = (torch.rand(Tk, K, generator=g) * 2 - 1).to(torch.bfloat16).cuda()
-    ref = grouped_gemm(
-        a,
-        decode_mxfp4(w4, sf),
-        cnt,
-        Knobs((64, 64), (1, 1), False, True, "m", 1),
-        "plain",
-        torch.float32,
-        Tk=Tk,
-    )
-    try:
-        for direct in sorted({sw._HAS_DIRECT_FP4_TO_BF16_CVT, False}):
-            monkeypatch.setattr(sw, "_HAS_DIRECT_FP4_TO_BF16_CVT", direct)
-            sw.get_compiled_swapped_w4a16.cache_clear()
-            clear_kernel_cache()  # the launch handles hold the compiled objects too
-            for tn in (16, 128):
-                got = grouped_gemm_w4a16(
-                    a, w4, sf, cnt, sw.w4a16_knobs(tn), "plain", torch.float32, Tk=Tk
-                )
-                assert torch.equal(bits(got), bits(ref)), (direct, tn)
-    finally:  # no fallback object stays cached under the default path's keys
-        monkeypatch.undo()
-        sw.get_compiled_swapped_w4a16.cache_clear()
-        clear_kernel_cache()
-
-
 def test_unsupported_shapes_and_flags_are_refused():
-    """The class's own rules beyond the bf16 backend's, refused when the layer is built (the layer names the runner's reason):
-    I a multiple of 128 (H is refused at prepare and at the call), no activation scale, the row-major weight scales; and the
-    op's operand rules (token tiles, N, scales)."""
-    from flashinfer.fused_moe import QuantConfig, SwiGLU
-    from flashinfer.fused_moe.layer import NoEligibleBackend
-    from flashinfer.fused_moe.api import QuantFormat
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
-        fused_moe_w4a16,
-        grouped_gemm_w4a16,
-    )
-    from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import w4a16_knobs
-    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import scales_ktile_major
-    from flashinfer.gemm.batch_invariant.generator import Knobs
-
-    errs = NoEligibleBackend
-    with pytest.raises(errs, match="multiple of 128"):
-        _w4_layer(32, 8, 192, SwiGLU())
-    with pytest.raises(errs, match="hidden_size 320"):
-        _w4_layer(32, 8, 256, SwiGLU(), hidden_size=320)
+    with pytest.raises(NoEligibleBackend, match="multiple of 128"):
+        _layer(32, 8, 192, SwiGLU())
+    with pytest.raises(NoEligibleBackend, match="hidden_size 320"):
+        _layer(32, 8, 256, SwiGLU(), hidden_size=320)
     for flags in (dict(per_token_scale=True), dict(swizzled_scale_factors=True)):
-        with pytest.raises(errs, match=next(iter(flags))):
-            _w4_layer(
+        with pytest.raises(NoEligibleBackend, match=next(iter(flags))):
+            _layer(
                 32,
                 8,
                 256,
                 SwiGLU(),
                 quant=QuantConfig(weight=QuantFormat.MXFP4, **flags),
             )
+
     g = torch.Generator().manual_seed(2)
-    w4, sf = _mx(2, 256, 256, g)
-    a = torch.zeros(8, 256, dtype=torch.bfloat16, device="cuda")
-    cnt = torch.tensor([8, 0], dtype=torch.int32, device="cuda")
-    with pytest.raises(ValueError, match="token tiles"):
-        grouped_gemm_w4a16(
-            a, w4, sf, cnt, Knobs((128, 192), (1, 1), False, True, "m", 1, swap_ab=True)
-        )
-    with pytest.raises(ValueError, match="token tiles"):
-        w4a16_knobs(256)
-    with pytest.raises(
-        ValueError, match="N of 128"
-    ):  # N not a whole number of 128-row weight tiles
-        grouped_gemm_w4a16(
-            a, w4[:, :200].contiguous(), sf[:, :200].contiguous(), cnt, w4a16_knobs(8)
-        )
-    with pytest.raises(ValueError, match="sf must be"):
-        grouped_gemm_w4a16(a, w4, sf[:, :, :4].contiguous(), cnt, w4a16_knobs(8))
-    with pytest.raises(TypeError):
-        grouped_gemm_w4a16(a, w4.view(torch.int8), sf, cnt, w4a16_knobs(8))
-    # operands one byte (codes) / one word (scale words) past a 16-byte boundary: refused before the kernel
-    w4_odd = torch.empty(w4.numel() + 1, dtype=torch.uint8, device="cuda")[1:]
-    with pytest.raises(ValueError, match="w4 must start at a 16-byte-aligned"):
-        grouped_gemm_w4a16(a, w4_odd.view(w4.shape).copy_(w4), sf, cnt, w4a16_knobs(8))
-    sft = scales_ktile_major(sf)
-    sft_odd = torch.empty(sft.numel() + 1, dtype=torch.int32, device="cuda")[1:]
-    with pytest.raises(ValueError, match="sft must start at a 16-byte-aligned"):
-        grouped_gemm_w4a16(
-            a, w4, None, cnt, w4a16_knobs(8), sft=sft_odd.view(sft.shape).copy_(sft)
-        )
-    # the fused entry's x one element past a 16-byte boundary (row-major, aligned rows): refused before the gather
-    w = _weights(256, 256, 2, g)
+    w1, s1 = _mx(2, 256, 256, g)
+    w2, s2 = _mx(2, 256, 128, g)
+    prepare = BatchInvariantW4A16Config.prepare_quantized_weights
+    with pytest.raises(ValueError, match="128"):
+        prepare(w1[:, :, :96], s1[:, :, :6], w2, s2)
+    with pytest.raises(ValueError, match="block_scales"):
+        prepare(w1, s1[:, :, :-1], w2, s2)
+    with pytest.raises(TypeError, match="uint8"):
+        prepare(w1, s1, w2, s2.float())
+    with pytest.raises(ValueError, match="16-byte"):
+        prepare(w1, s1, _unaligned(w2), s2)
+    # Interleaving FC1 and copying scales must work even for unaligned checkpoint views.
+    copied = prepare(_unaligned(w1), _unaligned(s1), w2, _unaligned(s2))
+    aligned = prepare(w1, s1, w2, s2)
+    for key in ("w1i", "s1t", "w2", "s2t"):
+        assert copied[key].data_ptr() % 16 == 0
+        assert torch.equal(copied[key], aligned[key])
+
+    layer, W, *_ = _w4_logits_case(1, 1, 256, 128, 2, seed=3)
     ids = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
     wts = torch.ones(1, 1, dtype=torch.float32, device="cuda")
     x_odd = torch.empty(257, dtype=torch.bfloat16, device="cuda")[1:].view(1, 256)
-    with pytest.raises(ValueError, match="x must start at a 16-byte-aligned"):
-        fused_moe_w4a16(x_odd, ids, wts, w)
-    # the same x through the layer: the pack refuses it before any kernel
-    from flashinfer.batch_invariant import BatchInvariantUnsupportedError
-    from flashinfer.fused_moe import MoEActivationPack, RoutingInputMode
-
-    layer, W, *_ = _w4_logits_case(1, 1, 256, 128, 2, seed=3)
-    pre = MoEActivationPack(
-        x_odd, None, topk_ids=ids, topk_weights=wts,
-        routing_input_mode=RoutingInputMode.UnpackedPrecomputed,
-    )  # fmt: skip
     with pytest.raises(BatchInvariantUnsupportedError, match="16 bytes"):
-        layer(pre, W)
+        layer(_prerouted(x_odd, ids, wts), W)
+
+
+def _unaligned(t):
+    storage = torch.empty(t.numel() + 1, dtype=t.dtype, device=t.device)
+    return storage[1:].view(t.shape).copy_(t)
 
 
 def _w4_logits_case(T, k, H, I, E, seed):
-    """A SwiGLU W4A16 layer from logits, its weight pack and activation pack, the routing of the logits, and a factory of
-    fresh weight packs of the same weights."""
-    from flashinfer.fused_moe import MoEActivationPack, RoutingInputMode, SwiGLU
-    from flashinfer.fused_moe.batch_invariant import api
-
     g = torch.Generator().manual_seed(seed)
     w1, s1 = _mx(E, 2 * I, H, g)
     w2, s2 = _mx(E, H, I, g)
     act = SwiGLU()
-    layer, W = _w4_layer(E, k, I, act), _w4_pack(w1, s1, w2, s2, act)
+    layer, W = _layer(E, k, I, act), _w4_pack(w1, s1, w2, s2, act)
     x = (torch.randn(T, H, generator=g) * 0.5).to(torch.bfloat16).cuda()
     logits = torch.randn(T, E, generator=g).cuda()
     pack = MoEActivationPack(
         x, None, routing_input_mode=RoutingInputMode.FromLogits, routing_logits=logits
     )
-    ids, wts = api.route(logits, k, layer.runners[0]._method)
-    return layer, W, pack, x, ids, wts, lambda: _w4_pack(w1, s1, w2, s2, act)
+    return layer, W, pack, lambda: _w4_pack(w1, s1, w2, s2, act)
 
 
-def test_a_weight_view_is_read_and_checked_once_until_it_changes(monkeypatch):
-    """The view ``prepare_quantized_weights`` hands out keeps the weights object the runner built and checked from it: it
-    is read and checked at the first call and not at the next ones; an item replaced or a tensor changed in place is
-    noticed (a malformed one is refused, the restored view gives its bits); a copy of the view is read at every call; a
-    well-formed weight and scale put in place, by replacement or by an in-place write, give the bits of the view as it is
-    now; a pack under inference mode is kept too; and what is kept lives in the view (a dropped pack is released)."""
-    import gc
-    import weakref
-
-    from flashinfer.fused_moe import MoEWeightPack
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import MoEWeightsW4A16
-
-    T, k, H, I, E = 5, 4, 256, 128, 16
-    layer, W, pack, *_, fresh = _w4_logits_case(T, k, H, I, E, seed=83)
+def test_caller_output_buffer():
+    layer, weights, pack, _ = _w4_logits_case(5, 2, 256, 128, 8, seed=79)
+    ref = layer(pack, weights)
+    pack.output = torch.empty_like(ref)
+    assert layer(pack, weights) is pack.output
+    assert torch.equal(bits(pack.output), bits(ref))
     runner = layer.runners[0]
+    tensors = runner.pack_inputs(pack, weights)
+    pack.output.zero_()
+    out = runner.forward(list(tensors), **runner.launch_kwargs_for(tensors))
+    assert out is pack.output and torch.equal(bits(out), bits(ref))
+    pack.output.fill_(7)
+    unfinalized = _layer(8, 2, 128, SwiGLU(), finalize=False)
+    assert len(unfinalized(pack, weights)) == 3
+    assert (pack.output == 7).all()
+    pack.output = pack.hidden_states_q
+    with pytest.raises(ValueError, match="must not overlap"):
+        layer(pack, weights)
+    pack.output = _unaligned(ref)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        layer(pack, weights)
+    empty = MoEActivationPack(
+        pack.hidden_states_q[:0],
+        None,
+        routing_input_mode=RoutingInputMode.FromLogits,
+        routing_logits=pack.routing_logits[:0],
+        output=ref[:0],
+    )
+    assert layer(empty, weights) is empty.output
+
+
+def test_inference_output_and_integral_routing_config():
+    layer, weights, pack, _ = _w4_logits_case(5, 2, 256, 128, 8, seed=113)
+    ref = layer(pack, weights)
+    routing = RoutingConfig(
+        num_experts=np.int64(8), top_k=np.int64(2), method=RoutingMethodType.Renormalize
+    )
+    numeric = _layer(8, 2, 128, SwiGLU(), routing=routing)
+    with torch.inference_mode():
+        buffer = torch.empty_like(ref)
+    for output in (buffer, torch.empty_like(ref, requires_grad=True)):
+        pack.output = output
+        got = numeric(pack, weights)
+        assert got is pack.output
+        assert torch.equal(bits(got), bits(ref))
+
+
+def test_prepared_weight_cache_tracks_changes_and_releases_storage(monkeypatch):
+    """An unchanged pack reuses its cuDNN weights. Both replacements and in-place mutations affect the next call."""
+    T, k, H, I, E = 5, 4, 256, 128, 16
+    layer, W, pack, fresh = _w4_logits_case(T, k, H, I, E, seed=83)
+    runner = layer.runners[0]
+    calls = _spy_cudnn_op(monkeypatch, "moe_forward")
     ref = bits(layer(pack, W))
     view = W.get_view(runner.backend_key)
-    reads = []
-    from_view = MoEWeightsW4A16.from_view
-    monkeypatch.setattr(
-        MoEWeightsW4A16,
-        "from_view",
-        staticmethod(lambda v: (reads.append(1), from_view(v))[1]),
-    )
-    kept = runner.pack_inputs(pack, W).weights
-    assert runner.pack_inputs(pack, W).weights is kept and not reads
-    assert torch.equal(bits(layer(pack, W)), ref) and not reads
+    kept = calls[-1]["weights"]
+    assert "_ops" not in vars(kept) and "_own" not in vars(kept)
+    assert torch.equal(bits(layer(pack, W)), ref)
+    assert calls[-1]["weights"] is kept
+    # Checkpoints contain the view alone. Rebuilding it must reuse the loaded tensors.
+    stream = io.BytesIO()
+    torch.save(view, stream)
+    stream.seek(0)
+    loaded = torch.load(stream, weights_only=True)
+    restored = MoEWeightPack({})
+    restored.prepare_for(runner.backend_key, loaded)
+    assert torch.equal(bits(layer(pack, restored)), ref)
+    for name in ("w1i", "s1t", "w2", "s2t"):
+        assert getattr(calls[-1]["weights"], name) is loaded[name]
     good = view["w2"]
-    view["w2"] = good.view(torch.int8)  # an item replaced: read and checked again
-    with pytest.raises(TypeError, match="weight view"):
+    view["w2"] = good.view(torch.int8)
+    with pytest.raises(TypeError, match="weight view|fc2"):
         layer(pack, W)
     view["w2"] = good
-    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 2
-    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 2
-    view["w2"].transpose_(1, 2)  # a tensor changed in place: read and checked again
-    with pytest.raises(ValueError, match="weight view"):
+    assert torch.equal(bits(layer(pack, W)), ref)
+    view["w2"].transpose_(1, 2)
+    with pytest.raises(ValueError, match="weight view|fc2"):
         layer(pack, W)
     view["w2"].transpose_(1, 2)
-    assert torch.equal(bits(layer(pack, W)), ref) and len(reads) == 4
-    Wc = MoEWeightPack({})  # a copy is a plain mapping: read at every call
-    Wc.prepare_for(runner.backend_key, dict(view))
-    assert torch.equal(bits(layer(pack, Wc)), ref)
-    assert torch.equal(bits(layer(pack, Wc)), ref) and len(reads) == 6
+    assert torch.equal(bits(layer(pack, W)), ref)
     # a well-formed weight and its scale words in their place, by replacement and by an in-place write: the launch reads
     # the view as it is now (the bits of a plain copy of it), nothing derived from what it held before
     names = ("w2", "s2t")
@@ -1119,96 +852,35 @@ def test_a_weight_view_is_read_and_checked_once_until_it_changes(monkeypatch):
     with torch.inference_mode():
         Wi = fresh()
         assert torch.equal(bits(layer(pack, Wi)), ref)
-        assert (
-            runner.pack_inputs(pack, Wi).weights is runner.pack_inputs(pack, Wi).weights
-        )
+        kept = calls[-1]["weights"]
         assert torch.equal(bits(layer(pack, Wi)), ref)
+        assert calls[-1]["weights"] is kept
     # the kept object lives in the view: a dropped pack is released
     W2 = fresh()
     assert torch.equal(bits(layer(pack, W2)), ref)
     alive = weakref.ref(W2.get_view(runner.backend_key)["w1i"])
+    calls.clear()
     del W2
     gc.collect()
     assert alive() is None
 
 
 def test_a_malformed_weight_view_is_refused_where_it_enters():
-    """The launch runs on operands the pack validated: a view whose scale words have another shape, whose codes have
-    another dtype or start past a 16-byte boundary is refused by the layer and by the public op with a host error naming
-    the view, and the well-formed view still gives its bits."""
-    from flashinfer.fused_moe import MoEWeightPack
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
-        MoEWeightsW4A16,
-        fused_moe_w4a16,
-    )
-
-    layer, W, pack, x, ids, wts, _ = _w4_logits_case(5, 4, 256, 128, 16, seed=79)
+    """A hand-built mapping receives the same validation as a prepared view."""
+    layer, W, pack, _ = _w4_logits_case(5, 4, 256, 128, 16, seed=79)
     key = layer.runners[0].backend_key
     ref = bits(layer(pack, W))
     view = W.get_view(key)
-    w1i = view["w1i"]
-    odd = torch.empty(w1i.numel() + 1, dtype=torch.uint8, device=w1i.device)[1:]
     for name, bad, err in (
         ("s1t", view["s1t"][:, :1].contiguous(), ValueError),
         ("w2", view["w2"].view(torch.int8), TypeError),
-        ("w1i", odd.view(w1i.shape).copy_(w1i), ValueError),
+        ("w1i", _unaligned(view["w1i"]), ValueError),
+        ("s2t", _unaligned(view["s2t"]), ValueError),
     ):
         malformed = dict(view)
         malformed[name] = bad
         Wb = MoEWeightPack({})
         Wb.prepare_for(key, malformed)
-        with pytest.raises(err, match="weight view"):
+        with pytest.raises(err, match="weight view|fc[12]"):
             layer(pack, Wb)
-        with pytest.raises(err, match="weight view"):
-            fused_moe_w4a16(x, ids, wts, MoEWeightsW4A16.from_view(malformed))
     assert torch.equal(bits(layer(pack, W)), ref)
-
-
-def test_the_public_op_checks_a_callers_plan_on_the_host(monkeypatch):
-    """A caller's plan is checked on the host by the public op before a launch reads it (another integer type, one entry
-    short, a strided view, the plan of no slot over one expert and a plan of another length are refused) and a well-formed
-    one gives the op's own plan's bits (a map given flat or by slots is the same entries); the layer's plan is the op's own
-    and is not checked again."""
-    from flashinfer.fused_moe.batch_invariant import api, api_w4a16
-
-    T, H, E = 6, 256, 8
-    layer, W, pack, x, ids, wts, _ = _w4_logits_case(T, 4, H, 128, E, seed=5)
-    ref_layer = bits(layer(pack, W))
-    w = api_w4a16.MoEWeightsW4A16.from_view(W.get_view(layer.runners[0].backend_key))
-    every = slice(None)
-    call = lambda plan, rows=every: api_w4a16.fused_moe_w4a16(  # noqa: E731
-        x[rows], ids[rows], wts[rows], w, plan=plan
-    )
-    plan, empty, none = (
-        api.permute_plan(*a) for a in ((ids, E), (ids[:0], E), (ids[:0], 1))
-    )
-    ref = bits(call(None))
-    assert torch.equal(bits(call(plan)), ref)
-    for at in range(1, len(plan)):
-        # a flat map given by slots, a slots' map given flat: the same entries, read in the launch's shape
-        t = plan[at]
-        shaped = t.reshape(-1) if t.dim() == 2 else t.reshape(2, -1)
-        assert torch.equal(bits(call(plan[:at] + (shaped,) + plan[at + 1 :])), ref), at
-        if t.dim() == 2:
-            # a slots' map with spare entries after the slots' (taken from a larger buffer): they are not read
-            spare = torch.cat((t.reshape(-1), t.reshape(-1)[:1]))
-            assert torch.equal(
-                bits(call(plan[:at] + (spare,) + plan[at + 1 :])), ref
-            ), at
-    for at, t in enumerate(plan):
-        flat = t.reshape(-1)
-        strided = torch.stack((flat, flat), 1).reshape(-1)[::2]
-        for bad in (t.long(), flat[:-1], strided):
-            with pytest.raises(ValueError, match="the plan's"):
-                call(plan[:at] + (bad,) + plan[at + 1 :])
-    with pytest.raises(ValueError, match="the plan's counts"):
-        call(none)
-    with pytest.raises(ValueError, match="plan"):
-        call(plan[:-1])
-    with pytest.raises(ValueError, match="the plan's counts"):
-        call(none, rows=slice(0))
-    assert call(empty, rows=slice(0)).shape == (0, H)
-    monkeypatch.setattr(
-        api_w4a16, "check_plan", lambda *a, **kw: pytest.fail("the layer's plan")
-    )
-    assert torch.equal(bits(layer(pack, W)), ref_layer)

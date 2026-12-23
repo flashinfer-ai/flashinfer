@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """The W4A16 MoE classes' device-free surfaces (:mod:`flashinfer.fused_moe.batch_invariant.spec_w4a16`): the reference
 weight decode against a float64 model for every e2m1 code and UE8M0 scale byte, the scale layout the kernel reads, and the
-receipt ``fingerprint("fused_moe_w4a16", ...)`` (the bf16 classes' dimensions, no architecture dimension)."""
+receipt ``fingerprint("fused_moe_w4a16", ...)`` (the bf16 classes' dimensions, no architecture dimension).
+"""
+
+import sys
+from types import ModuleType
 
 import pytest
 import torch
 
 import flashinfer.batch_invariant as bi
-from flashinfer.fused_moe import SiTU, SwiGLU
+from flashinfer.fused_moe import BatchInvariantW4A16Config, SiTU, SwiGLU
 
 pytestmark = pytest.mark.cpu_only
 
@@ -42,68 +46,61 @@ def test_reference_decode_is_exact_for_every_code_and_scale():
     assert (_bits(got[nib == 8]) == -32768).all()
 
 
-def test_scale_layout_is_a_copy():
-    """The kernel's k-tile-major scale words and the row-major bytes are one copy of each other (no arithmetic)."""
-    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import (
-        scales_ktile_major,
-        scales_row_major,
-    )
+@pytest.mark.parametrize("intermediate", [128, 512])
+def test_quantized_checkpoint_preserves_cpu_scale_bytes(intermediate):
+    """Scale words preserve row order even when a single tile starts at an odd byte offset."""
+    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import scales_row_major
 
-    g = torch.Generator().manual_seed(0)
-    sf = torch.randint(0, 256, (3, 40, 512 // 32), generator=g, dtype=torch.uint8)
-    st = scales_ktile_major(sf)
-    assert st.dtype == torch.int32 and tuple(st.shape) == (3, 512 // 128, 40)
-    assert torch.equal(scales_row_major(st), sf)
-    # word (e, t, n) holds row n's bytes of blocks 4t .. 4t + 3, little-endian
-    b = st.contiguous().view(torch.uint8).view(3, 4, 40, 4)
-    assert torch.equal(b[1, 2, 7], sf[1, 7, 8:12])
-
-
-def test_scale_layout_copies_an_odd_offset_view():
-    """At one k-tile (K = 128) the k-tile-major permutation keeps the layout, so a contiguous view at an odd storage
-    offset would reach the int32 view unchanged (and raise); the scales are copied instead, into a fresh aligned tensor."""
-    from flashinfer.fused_moe.batch_invariant.reference_w4a16 import (
-        scales_ktile_major,
-        scales_row_major,
-    )
-
-    sf = (torch.arange(513) % 256).to(torch.uint8)[1:].view(1, 128, 4)
-    assert sf.is_contiguous() and sf.storage_offset() == 1
-    st = scales_ktile_major(sf)
+    i = intermediate
+    w1 = torch.zeros(1, 2 * i, 64, dtype=torch.uint8)
+    s1 = torch.zeros(1, 2 * i, 4, dtype=torch.uint8)
+    w2 = torch.zeros(1, 128, i // 2, dtype=torch.uint8)
+    s2 = torch.arange(128 * (i // 32) + 1).byte()[1:].view(1, 128, i // 32)
+    view = BatchInvariantW4A16Config.prepare_quantized_weights(w1, s1, w2, s2)
+    st = view["s2t"]
+    assert st.device.type == "cpu" and st.dtype == torch.int32
+    assert st.shape == (1, i // 128, 128)
     assert st.storage_offset() == 0 and st.data_ptr() % 16 == 0
-    assert st.untyped_storage().data_ptr() != sf.untyped_storage().data_ptr()
-    back = scales_row_major(st)
-    assert torch.equal(back, sf)
-    # and back: a copy too, not a view of the k-tile-major words
-    assert back.untyped_storage().data_ptr() != st.untyped_storage().data_ptr()
+    assert st.untyped_storage().data_ptr() != s2.untyped_storage().data_ptr()
+    assert torch.equal(scales_row_major(st), s2)
+    words = st.view(torch.uint8).view(1, i // 128, 128, 4)
+    assert torch.equal(words[0, -1, 7], s2[0, 7, -4:])
 
 
-def test_from_quantized_refuses_a_weight_at_an_unaligned_base():
-    """The codes ``from_quantized`` holds as given (``w2``, and ``w1`` unless a gated ``w1`` is interleaved there) are TMA
-    operands of the kernel and must start 16-byte aligned: a contiguous view one byte into its storage passes the shape
-    and stride checks and is refused. An interleaved ``w1`` and the scales are fresh copies, so their offsets do not
-    matter."""
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import MoEWeightsW4A16
+@pytest.mark.parametrize("bad", ["w2", "s1", "out"])
+def test_negative_views_are_rejected_before_inplace_writes(bad):
+    w1 = torch.arange(256, dtype=torch.uint8).view(1, 256, 1).expand(1, 256, 64).clone()
+    w2 = torch.zeros(1, 128, 64, dtype=torch.uint8)
+    s1 = torch.full((1, 256, 4), 127, dtype=torch.uint8)
+    s2 = torch.full((1, 128, 4), 127, dtype=torch.uint8)
+    out = dict(
+        s1t=torch.zeros(1, 1, 256, dtype=torch.int32),
+        s2t=torch.zeros(1, 1, 128, dtype=torch.int32),
+    )
+    original = w1.clone()
+    if bad == "w2":
+        w2 = torch._neg_view(w2)
+    elif bad == "s1":
+        s1 = torch._neg_view(s1)
+    else:
+        out["s2t"] = torch._neg_view(out["s2t"])
+    with pytest.raises(ValueError, match="negative views"):
+        BatchInvariantW4A16Config.prepare_quantized_weights(
+            w1, s1, w2, s2, inplace=True, out=out
+        )
+    assert torch.equal(w1, original)
+    assert all(t.count_nonzero() == 0 for t in out.values())
 
-    def odd(t):  # the same bytes, one byte into a fresh storage
-        v = torch.empty(t.numel() + 1, dtype=t.dtype)[1:].view(t.shape)
-        return v.copy_(t)
 
-    E, H, I = 1, 128, 128
-    g = torch.Generator().manual_seed(0)
-    w1 = torch.randint(0, 256, (E, 2 * I, H // 2), generator=g, dtype=torch.uint8)
-    s1 = torch.randint(118, 130, (E, 2 * I, H // 32), generator=g, dtype=torch.uint8)
-    w2 = torch.randint(0, 256, (E, H, I // 2), generator=g, dtype=torch.uint8)
-    s2 = torch.randint(118, 130, (E, H, I // 32), generator=g, dtype=torch.uint8)
-    with pytest.raises(ValueError, match="w2 must start at a 16-byte-aligned"):
-        MoEWeightsW4A16.from_quantized(w1, s1, odd(w2), s2)
-    with pytest.raises(ValueError, match="w1 must start at a 16-byte-aligned"):
-        MoEWeightsW4A16.from_quantized(odd(w1), s1, w2, s2, interleaved=True)
-    w = MoEWeightsW4A16.from_quantized(odd(w1), odd(s1), w2, odd(s2))
-    ref = MoEWeightsW4A16.from_quantized(w1, s1, w2, s2)
-    for name in ("w1i", "s1t", "w2", "s2t"):
-        assert getattr(w, name).data_ptr() % 16 == 0, name
-        assert torch.equal(getattr(w, name), getattr(ref, name)), name
+@pytest.mark.parametrize("h,i", [(0, 128), (128, 0)])
+def test_checkpoint_requires_nonempty_widths(h, i):
+    with pytest.raises(ValueError, match="positive multiples of 128"):
+        BatchInvariantW4A16Config.prepare_quantized_weights(
+            torch.empty(1, 2 * i, h // 2, dtype=torch.uint8),
+            torch.empty(1, 2 * i, h // 32, dtype=torch.uint8),
+            torch.empty(1, h, i // 2, dtype=torch.uint8),
+            torch.empty(1, h, i // 32, dtype=torch.uint8),
+        )
 
 
 def test_receipt_names_the_bf16_class_and_the_decode():
@@ -134,74 +131,88 @@ def test_receipt_names_the_bf16_class_and_the_decode():
         bi.fingerprint("fused_moe_w4a16", **kimi, arch="sm_100")
 
 
-def test_record_space_is_the_shipped_token_tiles():
-    """The W4A16 records are the 128-row weight tile at 8 / 16 / 32 / 64 / 128 tokens and the dispatcher ranks only those:
-    the op's default record and the runner's tactics at every token count up to 2^17 (Kimi-K3: top-16 of 112 or 56 local
-    experts), so no other token tile (192 among them) is reachable; constructing one raises."""
-    from types import SimpleNamespace
+@pytest.fixture(params=["missing", "no_w4a16", "no_weight_view"])
+def unavailable_frontend(monkeypatch, request):
+    from flashinfer.batch_invariant.support import LazyNames
+    from flashinfer.fused_moe.batch_invariant import runner_w4a16
 
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import (
-        _swapped_default,
-        w4a16_record,
-    )
-    from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import (
-        W4A16_DEFAULT_TILES,
-        W4A16_TOKEN_TILES,
-        is_w4a16_record,
-        w4a16_knobs,
-    )
-    from flashinfer.fused_moe.batch_invariant.runner_w4a16 import (
-        BatchInvariantW4A16Runner,
-    )
-    from flashinfer.gemm.batch_invariant.generator import Knobs
-
-    assert W4A16_TOKEN_TILES == W4A16_DEFAULT_TILES == (8, 16, 32, 64, 128)
-    for E in (112, 56):
-        fake = SimpleNamespace(
-            config=SimpleNamespace(routing=SimpleNamespace(top_k=16, num_experts=E))
+    # Repeat first use even if a previous test already loaded the real frontend.
+    frontend = request.param
+    monkeypatch.setattr(runner_w4a16, "_cudnn", LazyNames(runner_w4a16._load_cudnn))
+    cudnn = ops = api = None
+    if frontend != "missing":
+        # Earlier frontends expose both operators without the W4A16 recipe.
+        cudnn = ModuleType("cudnn")
+        ops = ModuleType("cudnn.ops")
+        ops.moe_forward = ops.moe_prepare_weights = lambda *args, **kwargs: pytest.fail(
+            "incompatible cuDNN"
         )
-        seen = set()
-        for T in list(range(1, 4097)) + [2**p for p in range(12, 18)]:
-            r1, r2 = BatchInvariantW4A16Runner._ranked(fake, T)
-            seen |= {c.tile_n for c in r1 + r2}
-            assert all(is_w4a16_record(c) for c in r1 + r2), T
-            assert _swapped_default(T, 16, E).tile_n in W4A16_DEFAULT_TILES, T
-        assert seen == set(W4A16_DEFAULT_TILES), seen
-    for tn in (192, 256, 48):
-        k = Knobs((128, tn), (1, 1), False, True, "m", 1, swap_ab=True)
-        assert not is_w4a16_record(k)
-        with pytest.raises(ValueError, match="token tiles"):
-            w4a16_knobs(tn)
-        with pytest.raises(ValueError, match="token tiles"):
-            w4a16_record(k)
-    # a raster outside the record space ("m", "n") is no W4A16 record either
-    with pytest.raises(ValueError, match="rasters"):
-        w4a16_knobs(16, raster="x")
-    k = Knobs((128, 16), (1, 1), False, True, "x", 1, swap_ab=True)
-    assert not is_w4a16_record(k)
-    with pytest.raises(ValueError, match="rasters"):
-        w4a16_record(k)
+        cudnn.ops = ops
+    if frontend == "no_weight_view":
+        api = ModuleType("cudnn.moe.batch_invariant.api_w4a16")
+        api.MoEWeightsW4A16 = object
+    monkeypatch.setitem(sys.modules, "cudnn", cudnn)
+    monkeypatch.setitem(sys.modules, "cudnn.ops", ops)
+    monkeypatch.setitem(sys.modules, "cudnn.moe.batch_invariant.api_w4a16", api)
 
 
-def test_a_k_block_is_not_part_of_a_w4a16_record():
-    """The W4A16 stage is the body's (the ``k256`` flag the kernel name carries), so a W4A16-shaped record with a
-    ``k_block`` is not a W4A16 record: the op runs it as the record without one (a placement), and the compiled-kernel
-    lookup refuses it before the cache (whose kernel name omits ``k_block``)."""
-    import dataclasses
-
-    from flashinfer.fused_moe.batch_invariant.api_w4a16 import w4a16_record
-    from flashinfer.fused_moe.batch_invariant.blocks.swap_w4a16 import (
-        W4A16_TOKEN_TILES,
-        get_compiled_swapped_w4a16,
-        is_w4a16_record,
-        w4a16_knobs,
+def test_w4a16_requires_cudnn_moe_at_preparation(unavailable_frontend):
+    """A missing or incompatible cuDNN Frontend must not select a fallback."""
+    # Configuration and numerical receipts remain available without the runtime.
+    assert BatchInvariantW4A16Config.supported(100)
+    assert bi.fingerprint("fused_moe_w4a16", H=128, I=128, top_k=1, num_experts=1)
+    # Host checkpoint layout operations do not require a cuDNN runtime.
+    view = BatchInvariantW4A16Config.prepare_quantized_weights(
+        torch.zeros(1, 256, 64, dtype=torch.uint8),
+        torch.zeros(1, 256, 4, dtype=torch.uint8),
+        torch.zeros(1, 128, 64, dtype=torch.uint8),
+        torch.zeros(1, 128, 4, dtype=torch.uint8),
     )
+    assert view["s1t"].shape == (1, 1, 256)
+    with pytest.raises(ImportError, match=r"cuDNN Frontend >= 1\.36\.0"):
+        BatchInvariantW4A16Config.prepare_weights(
+            torch.zeros(1, 256, 128, dtype=torch.bfloat16),
+            torch.zeros(1, 128, 128, dtype=torch.bfloat16),
+        )
 
-    for tn in W4A16_TOKEN_TILES:
-        for raster in ("m", "n"):
-            rec = w4a16_knobs(tn, raster=raster)
-            kb = dataclasses.replace(rec, k_block=256)
-            assert is_w4a16_record(rec) and not is_w4a16_record(kb)
-            assert w4a16_record(kb) == rec
-            with pytest.raises(ValueError, match="not a W4A16 record"):
-                get_compiled_swapped_w4a16(kb, "plain")
+
+def test_layer_filters_unavailable_w4a16_before_packing(
+    monkeypatch, unavailable_frontend
+):
+    """A restored checkpoint can reach MoELayer without calling prepare_weights."""
+    from flashinfer import utils
+    from flashinfer.fused_moe import (
+        BackendOptions,
+        ExecutionConfig,
+        ExpertConfig,
+        MoEConfig,
+        MoELayer,
+        QuantConfig,
+        RoutingConfig,
+        TrtllmFp4Config,
+        layer,
+    )
+    from flashinfer.fused_moe.api import QuantFormat
+    from flashinfer.fused_moe.batch_invariant import runner
+    from flashinfer.fused_moe.runners import TrtllmFp4RoutedRunner
+
+    monkeypatch.setattr(layer, "get_compute_capability", lambda dev: (10, 0))
+    monkeypatch.setattr(utils, "get_compute_capability", lambda dev: (10, 0))
+    monkeypatch.setattr(runner, "check_device", lambda *args: None)
+    monkeypatch.setattr(TrtllmFp4RoutedRunner, "_build", lambda self: None)
+
+    def build(*candidates):
+        cfg = MoEConfig(
+            routing=RoutingConfig(num_experts=8, top_k=2),
+            experts=ExpertConfig(intermediate_size=128),
+            quant=QuantConfig(weight=QuantFormat.MXFP4),
+            backend=BackendOptions(candidates),
+            execution=ExecutionConfig(enable_pdl=False, tune_max_num_tokens=128),
+        )
+        return MoELayer(cfg, device=torch.device("cuda:0"))
+
+    with pytest.raises(layer.NoEligibleBackend, match="mxfp4_bf16"):
+        build(BatchInvariantW4A16Config())
+    mixed = build(BatchInvariantW4A16Config(), TrtllmFp4Config())
+    assert [type(r) for r in mixed.runners] == [TrtllmFp4RoutedRunner]
+    assert mixed._tuning_runner_ids == [1]
