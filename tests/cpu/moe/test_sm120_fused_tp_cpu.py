@@ -206,7 +206,7 @@ def test_tp_destroy_state_machine_and_w4a8_fastpath_agreement() -> None:
 def test_w4a8_fastpath_no_object_identity_divergence() -> None:
     import copy
 
-    w = types.SimpleNamespace(w2_unpadded=object(), w2_scale_unpadded=object())
+    w: Any = types.SimpleNamespace(w2_unpadded=object(), w2_scale_unpadded=object())
     dummy: Any = types.SimpleNamespace(
         world=4,
         w=w,
