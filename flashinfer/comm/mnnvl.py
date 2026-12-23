@@ -619,6 +619,33 @@ _IMEX_HINT = (
 # Warn about a FABRIC fallback once per process; later fallbacks log at debug level.
 _fabric_fallback_warned = False
 
+# The driver registers this character device when FABRIC handles need an IMEX
+# channel, and uses the lowest-numbered channel the process can access.
+_PROC_DEVICES = "/proc/devices"
+_IMEX_CHANNELS_DIR = "/dev/nvidia-caps-imex-channels"
+
+
+def _imex_channel_unavailable() -> bool:
+    """Return True if the driver needs an IMEX channel for FABRIC handles and
+    this process can access none."""
+    try:
+        with open(_PROC_DEVICES) as f:
+            registered = any(
+                line.split()[1:] == ["nvidia-caps-imex-channels"] for line in f
+            )
+    except OSError:
+        return False
+    if not registered:
+        return False
+    try:
+        channels = os.listdir(_IMEX_CHANNELS_DIR)
+    except OSError:
+        return True
+    return not any(
+        os.access(os.path.join(_IMEX_CHANNELS_DIR, channel), os.R_OK)
+        for channel in channels
+    )
+
 
 def _local_fabric_status(dev_id: int) -> Tuple[Optional[str], bytes]:
     """Return why this GPU cannot use FABRIC handles (``None`` if it can) and
@@ -634,6 +661,8 @@ def _local_fabric_status(dev_id: int) -> Tuple[Optional[str], bytes]:
         return f"querying the FABRIC handle attribute failed: {exc}", b""
     if not supported:
         return "the driver does not support FABRIC handles", b""
+    if _imex_channel_unavailable():
+        return f"no IMEX channel is accessible under {_IMEX_CHANNELS_DIR}", b""
     try:
         pynvml.nvmlInit()
         try:
