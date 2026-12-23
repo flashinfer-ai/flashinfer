@@ -151,6 +151,17 @@ or its family.
 ### Source-key coverage
 
 By default, SHA256 covers the caller's `extra_key_files`, often just `__file__`.
+Files inside `flashinfer` use package-relative identities, including strict-mode
+package initializers. An internal identity has a NUL prefix, which cannot occur
+in a filesystem path; an external caller-supplied path therefore cannot alias
+it. External key files retain their caller-supplied identities. Content changes
+still invalidate the covered sources.
+
+This key-format change causes a one-time miss for existing mutable-cache and
+provider objects with the old source key; it does not migrate artifacts.
+Mutable-cache reuse also depends on the dependency, Python ABI, architecture,
+and compilation-option keys. Provider matching uses the fields described above.
+
 `FLASHINFER_CUTE_DSL_STRICT_CACHE_KEY=1` extends coverage to the in-package
 source dependencies. Analysis/hashing lives in `flashinfer/jit/_cute_dsl_source.py`;
 `cute_dsl_core.py` manages compilation and artifacts. Strict analysis follows:
