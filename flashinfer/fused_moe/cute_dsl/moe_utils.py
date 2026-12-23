@@ -18,7 +18,7 @@ import ctypes
 import functools
 import math
 from enum import IntEnum
-from typing import Dict, Optional, Tuple, Union
+from typing import Collection, Dict, Optional, Tuple, Union
 
 import torch
 
@@ -649,7 +649,7 @@ def allocate_moe_sort_buffers(
     num_experts: int,
     top_k: int,
     num_local_experts: Optional[int] = None,
-    tile_tokens_dim: int = 128,
+    tile_tokens_dim: Union[int, Collection[int]] = 128,
     device: str = "cuda",
 ) -> Dict[str, torch.Tensor]:
     """
@@ -664,7 +664,8 @@ def allocate_moe_sort_buffers(
         num_experts: Total number of experts.
         top_k: Number of experts per token.
         num_local_experts: Number of local experts. Default: num_experts.
-        tile_tokens_dim: Tile size for scheduling. Default: 128.
+        tile_tokens_dim: Tile size or collection of tile sizes sharing the
+            buffers across sequential calls to moe_sort. Default: 128.
         device: Device to allocate on. Default: "cuda".
 
     Returns:
@@ -692,12 +693,15 @@ def allocate_moe_sort_buffers(
     if num_local_experts is None:
         num_local_experts = num_experts
 
-    max_num_tiles = get_max_num_tiles(
-        num_tokens, top_k, num_local_experts, tile_tokens_dim
-    )
-    max_num_permuted_tokens = get_max_num_permuted_tokens(
-        num_tokens, top_k, num_local_experts, tile_tokens_dim
-    )
+    if isinstance(tile_tokens_dim, int):
+        tile_tokens_dim = (tile_tokens_dim,)
+    # The most tiles and the most padded tokens can occur at different sizes.
+    tile_counts = {
+        size: get_max_num_tiles(num_tokens, top_k, num_local_experts, size)
+        for size in tile_tokens_dim
+    }
+    max_num_tiles = max(tile_counts.values())
+    max_num_permuted_tokens = max(size * n for size, n in tile_counts.items())
 
     return {
         "out_tile_idx_to_expert_idx": torch.empty(
