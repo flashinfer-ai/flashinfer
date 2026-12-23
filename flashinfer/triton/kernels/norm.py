@@ -34,6 +34,30 @@ def rms_norm_kernel(
     x_scale = tl.load(x_scale_ptr) if HAS_IN_SCALE else None
     o_scale = tl.load(o_scale_ptr) if HAS_OUT_SCALE else None
 
+    if n <= BLOCK_SIZE:
+        offsets = tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n
+
+        x = tl.load(x_row + offsets, mask=mask, other=0.0).to(tl.float32)
+        if HAS_IN_SCALE:
+            x *= x_scale
+
+        if HAS_RESIDUAL:
+            r = tl.load(r_row + offsets, mask=mask, other=0.0).to(tl.float32)
+            x += r
+            tl.store(r_row + offsets, x, mask=mask)
+
+        # Keep the FP32 residual sum in registers so FP16 overflow in r_row
+        # does not turn into inf/NaN when reloading for normalization.
+        rms = tl.rsqrt(tl.sum(x * x) / n + EPS)
+        w = tl.load(w_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        output_dtype = o_row.dtype.element_ty
+        result = w * (x * rms)
+        if HAS_OUT_SCALE:
+            result = scale_and_clamp(result, o_scale, output_dtype)
+        tl.store(o_row + offsets, result, mask=mask)
+        return
+
     # Find the root mean square for the given row.
     square_sum = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
     for off in range(0, n, BLOCK_SIZE):
