@@ -36,6 +36,46 @@ cuda_binary_target_compatibility_score = (
 provider_cute_dsl_targets = _cuda_architecture.provider_cute_dsl_targets
 
 
+_CUDA_VERSIONS_PATH = Path(__file__).resolve().parents[2] / "ci/cuda-versions.json"
+
+
+def provider_runtime_stack() -> dict[str, str]:
+    """The exact TVM-FFI / CuTe-DSL versions CuTe-DSL objects must be built with."""
+    config = json.loads(_CUDA_VERSIONS_PATH.read_text(encoding="utf-8"))
+    return dict(config["provider_runtime_stack"])
+
+
+def cute_dsl_stack_issues(recorded: str, expected: Mapping[str, str]) -> list[str]:
+    """Differences between a ``cute_dsl_provider_version`` and the expected stack.
+
+    The DSL ships as several ``nvidia-cutlass-dsl*`` distributions that must
+    all carry the DSL version.
+    """
+    versions: dict[str, str] = {}
+    for item in filter(None, recorded.split(";")):
+        name, sep, version = item.partition("==")
+        if not sep:
+            return [f"malformed entry {item!r}"]
+        versions[canonicalize_distribution(name)] = version
+    issues = []
+    for package, version in expected.items():
+        package = canonicalize_distribution(package)
+        family = [
+            name
+            for name in versions
+            if name == package
+            or (package == "nvidia-cutlass-dsl" and name.startswith(package + "-"))
+        ]
+        if package not in versions:
+            issues.append(f"{package} missing")
+        issues.extend(
+            f"{name}=={versions[name]} (expected {version})"
+            for name in sorted(family)
+            if versions[name] != version
+        )
+    return issues
+
+
 def canonicalize_distribution(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
@@ -155,8 +195,12 @@ def validate_provider(
     expected_version: str,
     expected_platform_tag: str | None = None,
     library_name: Callable[[str], str] = linux_library_name,
+    cute_dsl_stack: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    """Check one provider wheel; ``library_name`` maps a module to its file name."""
+    """Check one provider wheel; ``library_name`` maps a module to its file name.
+
+    ``cute_dsl_stack`` defaults to ``provider_runtime_stack()``.
+    """
     expected_distribution = f"flashinfer-jit-cache-{provider}"
     require(
         canonicalize_distribution(wheel.distribution) == expected_distribution,
@@ -226,6 +270,17 @@ def validate_provider(
                 and bool(meta.get("cute_dsl_provider_version"))
                 and bool(meta.get("source_sha256")),
                 f"Invalid CuTe-DSL provider metadata: {meta_path}",
+            )
+            if cute_dsl_stack is None:
+                cute_dsl_stack = provider_runtime_stack()
+            issues = cute_dsl_stack_issues(
+                meta["cute_dsl_provider_version"], cute_dsl_stack
+            )
+            require(
+                not issues,
+                f"{meta_path} was built on a stack the serving engines cannot "
+                f"load ({'; '.join(issues)}); see provider_runtime_stack in "
+                "ci/cuda-versions.json",
             )
     manifest_modules = set(manifest.get("modules", []))
     require(
