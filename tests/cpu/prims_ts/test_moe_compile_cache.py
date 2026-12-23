@@ -22,12 +22,15 @@ import pytest
 import torch
 
 from flashinfer.jit import cute_dsl_core
+from flashinfer.prims_ts.batched_gemm import compile_cache as gemm_cache
 from flashinfer.prims_ts.moe import compile_cache
 
 
 @pytest.mark.cpu_only
-def test_compiled_gemm_cache_is_partitioned_by_device_and_arch(monkeypatch, request):
+def test_compiled_gemm_cache_is_partitioned_by_target_and_checks(monkeypatch, request):
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_REENCODE_TMA", "0")
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "0")
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS", "0")
     compiled = []
     target = [(0, "sm100a")]
 
@@ -63,11 +66,21 @@ def test_compiled_gemm_cache_is_partitioned_by_device_and_arch(monkeypatch, requ
     io["cfg"] = SimpleNamespace(is_rubin=True)
     reencoded = compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream")
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_REENCODE_TMA", "0")
-    assert compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream") is not reencoded
+    bound = compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream")
+    assert bound is not reencoded
+
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "1")
+    structural_checks = compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream")
+    assert structural_checks is not bound
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS", "1")
+    assert (
+        compile_cache.get_compiled_gemm("cfg", "fc1", io, "stream")
+        is not structural_checks
+    )
 
     assert first is not second
     assert second is not third
-    assert len(compiled) == 5
+    assert len(compiled) == 7
 
 
 def _fake_launch_io(address: int = 1 << 20, *, align: int = 16, shape=None) -> dict:
@@ -128,9 +141,9 @@ def _sm103(monkeypatch):
 @pytest.mark.cpu_only
 @pytest.mark.usefixtures("_sm103")
 def test_disk_kernel_name_ignores_runtime_values():
-    name = compile_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io())
+    name = gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io())
     # Addresses and the problem shape are runtime arguments of the kernel.
-    assert name == compile_cache._disk_kernel_name(
+    assert name == gemm_cache._disk_kernel_name(
         "cfg", "fc1", _fake_launch_io(1 << 30, shape=(9216, 64, 5120, 48, 8))
     )
 
@@ -138,12 +151,14 @@ def test_disk_kernel_name_ignores_runtime_values():
 @pytest.mark.cpu_only
 @pytest.mark.usefixtures("_sm103")
 def test_disk_kernel_name_covers_compile_time_inputs(monkeypatch):
-    name = compile_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io())
+    monkeypatch.delenv("FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS", raising=False)
+    monkeypatch.delenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", raising=False)
+    name = gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io())
     others = [
-        compile_cache._disk_kernel_name("cfg2", "fc1", _fake_launch_io()),
-        compile_cache._disk_kernel_name("cfg", "fc2", _fake_launch_io()),
+        gemm_cache._disk_kernel_name("cfg2", "fc1", _fake_launch_io()),
+        gemm_cache._disk_kernel_name("cfg", "fc2", _fake_launch_io()),
         # A pointer's assumed alignment is part of the kernel's signature.
-        compile_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io(align=32)),
+        gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io(align=32)),
     ]
     io = _fake_launch_io()
     import cutlass
@@ -152,20 +167,48 @@ def test_disk_kernel_name_covers_compile_time_inputs(monkeypatch):
     io["c0_dp"] = make_ptr(
         cutlass.BFloat16, 1 << 20, cutlass.AddressSpace.gmem, assumed_align=16
     )
-    others.append(compile_cache._disk_kernel_name("cfg", "fc1", io))
+    others.append(gemm_cache._disk_kernel_name("cfg", "fc1", io))
     io = _fake_launch_io()
     io["tma_desc_storage_dp"] = None
-    others.append(compile_cache._disk_kernel_name("cfg", "fc1", io))
+    others.append(gemm_cache._disk_kernel_name("cfg", "fc1", io))
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 3")
-    others.append(compile_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io()))
+    others.append(gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io()))
     monkeypatch.delenv("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS")
     monkeypatch.setenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS", "1")
-    others.append(compile_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io()))
+    others.append(gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io()))
+    # Structural verification remains on while the exhaustive search is disabled.
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS", "0")
+    others.append(gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io()))
+    monkeypatch.delenv("FLASHINFER_PRIMS_TS_EXHAUSTIVE_CHECKS")
     monkeypatch.delenv("FLASHINFER_PRIMS_TS_DEBUG_CHECKS")
+    environment = gemm_cache._gemm_dsl_environment()
+    with monkeypatch.context() as compiler:
+        compiler.setattr(
+            environment, "enable_assertions", not environment.enable_assertions
+        )
+        others.append(gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io()))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (10, 0))
-    others.append(compile_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io()))
+    others.append(gemm_cache._disk_kernel_name("cfg", "fc1", _fake_launch_io()))
 
     assert len({name, *others}) == len(others) + 1
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("_sm103")
+def test_prefill_rejects_an_in_process_fallback(monkeypatch, tmp_path):
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm103a")
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT", raising=False)
+    monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path / "jit")
+    monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
+    monkeypatch.setattr(gemm_cache, "_kernel_source_sha256", lambda: "sources")
+
+    kernel = mock.Mock()
+    kernel.dump_to_object.side_effect = OSError("export failed")
+    args = ("test_gemm", "fc1", "cfg", _fake_launch_io(), lambda: kernel)
+    assert gemm_cache.build_and_load_gemm(*args) is kernel
+    with pytest.raises(RuntimeError, match="No loadable persistent GEMM object"):
+        gemm_cache.build_and_load_gemm(*args, require_persistent=True)
 
 
 @pytest.mark.cpu_only
@@ -196,7 +239,7 @@ def test_compiled_gemm_targets_the_launch_device(monkeypatch, request, tmp_path)
     monkeypatch.setattr(torch.cuda, "device", device)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
     monkeypatch.setattr(torch.cuda, "get_device_capability", get_device_capability)
-    monkeypatch.setattr(compile_cache, "_kernel_source_sha256", lambda: "sources")
+    monkeypatch.setattr(gemm_cache, "_kernel_source_sha256", lambda: "sources")
 
     specs = []
     monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
@@ -212,7 +255,7 @@ def test_compiled_gemm_targets_the_launch_device(monkeypatch, request, tmp_path)
         def load(self):
             return self
 
-    monkeypatch.setattr(cute_dsl_core, "JitSpecCuteDsl", MissingSpec)
+    monkeypatch.setattr(gemm_cache, "JitSpecCuteDsl", MissingSpec)
     compile_cache._COMPILED_GEMM_CACHE.clear()
     request.addfinalizer(compile_cache._COMPILED_GEMM_CACHE.clear)
 
@@ -231,14 +274,14 @@ def test_compiled_gemm_targets_the_launch_device(monkeypatch, request, tmp_path)
     assert spec.expected_meta["arch"] == "sm103a"
     assert spec.kernel_name.startswith("fc1_sm103_")
 
-    monkeypatch.setattr(compile_cache, "_kernel_source_sha256", lambda: None)
+    monkeypatch.setattr(gemm_cache, "_kernel_source_sha256", lambda: None)
     monkeypatch.setattr(
         batched_gemm_run,
-        "_compile_for_launch",
-        lambda io, stream, *, reencode_tma: current[0],
+        "_compile_gemm",
+        lambda io, stream: current[0],
     )
     with mock.patch.object(
-        cute_dsl_core, "_compile_in_process", wraps=cute_dsl_core._compile_in_process
+        gemm_cache, "_compile_in_process", wraps=gemm_cache._compile_in_process
     ) as guarded:
         assert compile_cache.get_compiled_gemm("uncacheable", "fc1", io, None) == 1
         guarded.assert_called_once()
@@ -342,15 +385,15 @@ def test_disk_cache_prepares_each_workspace_before_keying(monkeypatch, disk_hit)
             return kernel
 
     monkeypatch.setattr(torch.cuda, "device", device)
-    monkeypatch.setattr(compile_cache, "_kernel_source_sha256", lambda: "sources")
-    monkeypatch.setattr(compile_cache, "_disk_kernel_name", name)
-    monkeypatch.setattr(cute_dsl_core, "cute_dsl_cache_disabled", lambda: False)
-    monkeypatch.setattr(cute_dsl_core, "JitSpecCuteDsl", Spec)
+    monkeypatch.setattr(gemm_cache, "_kernel_source_sha256", lambda: "sources")
+    monkeypatch.setattr(gemm_cache, "_disk_kernel_name", name)
+    monkeypatch.setattr(gemm_cache, "cute_dsl_cache_disabled", lambda: False)
+    monkeypatch.setattr(gemm_cache, "JitSpecCuteDsl", Spec)
     monkeypatch.setattr(batched_gemm_run, "_prepare_tma_descriptors", prepare)
     monkeypatch.setattr(
         batched_gemm_run,
-        "_compile_for_launch",
-        lambda io, stream, *, reencode_tma: kernel,
+        "_compile_gemm",
+        lambda io, stream: kernel,
     )
 
     # Fresh IO objects simulate separate processes loading the same artifact.

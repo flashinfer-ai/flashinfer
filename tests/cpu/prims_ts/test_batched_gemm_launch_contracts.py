@@ -17,10 +17,15 @@ from dataclasses import replace
 import gc
 import weakref
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
+import torch
 
+from flashinfer.jit import cute_dsl_core
+from flashinfer.jit.core import MissingJITCacheError
 from flashinfer.prims_ts.batched_gemm import batched_gemm_run as runner
+from flashinfer.prims_ts.batched_gemm import compile_cache as gemm_cache
 from flashinfer.prims_ts.batched_gemm.batched_gemm_config import make_config
 from tests.cpu.prims_ts.test_moe_compile_cache import _fake_launch_io
 
@@ -31,6 +36,77 @@ def _io(**options):
     io = _fake_launch_io()
     io["cfg"] = make_config(sm_arch=107, **options)
     return io
+
+
+def test_standalone_gemm_respects_disabled_jit_on_cache_miss(monkeypatch, tmp_path):
+    monkeypatch.setenv("CUTE_DSL_ARCH", "sm107a")
+    monkeypatch.delenv("FLASHINFER_CUTE_DSL_DISABLE_CACHE", raising=False)
+    monkeypatch.setenv("FLASHINFER_PRIMS_TS_COMPILE_OPTIONS", "--opt-level 2")
+    for name in (
+        "CUTE_DSL_KEEP",
+        "CUTE_DSL_KEEP_IR",
+        "CUTE_DSL_KEEP_PTX",
+        "CUTE_DSL_KEEP_CUBIN",
+        "CUTE_DSL_KEEP_SASS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 7))
+    monkeypatch.setattr(cute_dsl_core.jit_env, "FLASHINFER_JIT_DIR", tmp_path / "jit")
+    monkeypatch.setattr(cute_dsl_core, "get_tmpdir", lambda: tmp_path)
+    monkeypatch.setattr(gemm_cache, "_kernel_source_sha256", lambda: "sources")
+    monkeypatch.setattr(
+        runner, "_prepare_tma_descriptors", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        cute_dsl_core.JitSpecCuteDsl,
+        "_load_object",
+        lambda self, path: path.read_bytes(),
+    )
+    object_bytes = b"standalone GEMM object"
+    compiler = mock.Mock(
+        return_value=SimpleNamespace(dump_to_object=lambda _: object_bytes)
+    )
+    monkeypatch.setattr(runner, "_compile_gemm", compiler)
+    io = _io()
+
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+    with pytest.raises(MissingJITCacheError) as miss:
+        runner._compile_for_launch(io, None)
+    assert miss.value.spec.module_name == "prims_ts_batched_gemm"
+    compiler.assert_not_called()
+
+    monkeypatch.delenv("FLASHINFER_DISABLE_JIT")
+    assert runner._compile_for_launch(io, None) == object_bytes
+    monkeypatch.setenv("FLASHINFER_DISABLE_JIT", "1")
+    assert runner._compile_for_launch(io, None) == object_bytes
+
+    # The standalone kernel may inspect raw fields that MoE normalizes.
+    raw_x = io["cfg"].preferred_cluster_shape[0]
+    explicit_cluster_io = _io(cluster_dim_x=raw_x)
+    assert (
+        explicit_cluster_io["cfg"].compile_signature() == io["cfg"].compile_signature()
+    )
+    with pytest.raises(MissingJITCacheError) as explicit_miss:
+        runner._compile_for_launch(explicit_cluster_io, None)
+    assert explicit_miss.value.spec.kernel_name != miss.value.spec.kernel_name
+    compiler.assert_called_once()
+
+
+def test_standalone_gemm_dump_request_bypasses_persistence(monkeypatch):
+    monkeypatch.setenv("CUTE_DSL_KEEP", "ptx")
+    monkeypatch.setattr(
+        runner, "_prepare_tma_descriptors", lambda *args, **kwargs: None
+    )
+    cache = mock.Mock(side_effect=AssertionError("dump request reached the disk cache"))
+    monkeypatch.setattr(gemm_cache, "build_and_load_gemm", cache)
+    kernel = object()
+    compiler = mock.Mock(return_value=kernel)
+    monkeypatch.setattr(runner, "_compile_gemm", compiler)
+
+    io = _io()
+    assert runner._compile_for_launch(io, None) is kernel
+    compiler.assert_called_once_with(io, None)
+    cache.assert_not_called()
 
 
 @pytest.mark.parametrize("sm_arch", [100, 103])
