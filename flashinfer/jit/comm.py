@@ -62,6 +62,20 @@ def gen_trtllm_mnnvl_comm_module() -> JitSpec:
     )
 
 
+def gen_mnnvl_multicast_collectives_module() -> JitSpec:
+    """NVSwitch multicast sentinel all-gather and FP32-accumulated BF16 reduce-scatter."""
+    nvcc_flags = current_compilation_context.get_nvcc_flags_list(
+        supported_major_versions=[9, 10]
+    )
+    return gen_jit_spec(
+        "mnnvl_multicast_collectives",
+        [
+            jit_env.FLASHINFER_CSRC_DIR / "mnnvl_multicast_collectives.cu",
+        ],
+        extra_cuda_cflags=nvcc_flags,
+    )
+
+
 def gen_mixed_comm_module() -> JitSpec:
     gen_directory = jit_env.FLASHINFER_GEN_SRC_DIR / "gen_mixed_comm"
     os.makedirs(gen_directory, exist_ok=True)
