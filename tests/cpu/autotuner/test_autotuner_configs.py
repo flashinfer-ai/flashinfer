@@ -1227,6 +1227,33 @@ class TestSaveKeepsAnotherWritersEntry:
         assert self._namespaces(a)["ns"] == {"k": "a5"}
 
     @pytest.mark.cpu_only
+    def test_replay_only_outer_context_keeps_namespaces_across_nested_cache(
+        self, tmp_path, monkeypatch
+    ):
+        """A replay-only enclosing context has no cache token, so nesting
+        another cache path must still suspend and restore its records."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a = str(tmp_path / "a.json")
+        b = str(tmp_path / "b.json")
+        missing = str(tmp_path / "missing.json")
+        writer = self._process()
+        writer.publish_namespaced_records("ns", {"k": "b"})
+        writer.save_configs(b)
+
+        tuner = self._process()
+        with autotune(False, cache=a):
+            tuner.publish_namespaced_records("ns", {"k": "a"})
+            with autotune(False, cache=b):
+                assert tuner.get_namespaced_records("ns") == {"k": "b"}
+            assert tuner.get_namespaced_records("ns") == {"k": "a"}
+            with autotune(True, cache=missing):
+                assert tuner.get_namespaced_records("ns") == {}
+            assert tuner.get_namespaced_records("ns") == {"k": "a"}
+            assert "ns" in tuner._dirty_namespaces
+
+    @pytest.mark.cpu_only
     def test_nested_context_error_keeps_enclosing_namespaces(
         self, tmp_path, monkeypatch
     ):

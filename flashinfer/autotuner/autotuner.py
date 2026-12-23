@@ -1845,7 +1845,11 @@ def autotune(
     if cache is not None:
         cache_abs = os.path.abspath(cache)
         with tuner._lock:
-            if tuner._active_cache_tokens:
+            if (
+                tuner._active_cache_tokens
+                or tuner._namespaced_records
+                or tuner._dirty_namespaces
+            ):
                 suspended = tuner._suspend_namespaces()
                 if tuner._dirty:
                     for token, token_path in tuner._active_cache_tokens.items():
