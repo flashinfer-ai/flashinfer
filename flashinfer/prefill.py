@@ -3709,15 +3709,48 @@ def _build_block_tables_from_paged_kv_indices(
     return out
 
 
-def _paged_kv_host_metadata(indptr, last_page_len, seq_lens, page_size):
+def _validate_host_metadata_tensor(name, tensor, expected_shape, expected_dtype):
+    if not isinstance(tensor, torch.Tensor):
+        raise ValueError(f"{name} must be a torch.Tensor")
+    if tensor.device.type != "cpu":
+        raise ValueError(f"{name} must be a CPU tensor, got device {tensor.device}")
+    if tensor.dim() != 1 or tuple(tensor.shape) != tuple(expected_shape):
+        raise ValueError(
+            f"{name} must have shape {tuple(expected_shape)}, got {tuple(tensor.shape)}"
+        )
+    if tensor.dtype not in (torch.int32, torch.int64):
+        raise ValueError(
+            f"{name} must have an int32 or int64 dtype, got {tensor.dtype}"
+        )
+    return tensor.to(dtype=expected_dtype).contiguous()
+
+
+def _paged_kv_host_metadata(
+    indptr,
+    last_page_len,
+    seq_lens,
+    page_size,
+    *,
+    indptr_host: Optional[torch.Tensor] = None,
+    last_page_len_host: Optional[torch.Tensor] = None,
+    kv_lens_host: Optional[torch.Tensor] = None,
+):
     # CPU inputs can retain strides across .to(); the planners read raw pointers.
-    indptr_host = indptr.to("cpu").contiguous()
-    last_host = last_page_len.to("cpu").contiguous()
-    lengths = (
-        get_seq_lens(indptr_host, last_host, page_size)
-        if seq_lens is None
-        else seq_lens.cpu().flatten().to(torch.int32).contiguous()
-    )
+    if indptr_host is None:
+        indptr_host = indptr.to("cpu").contiguous()
+    if kv_lens_host is not None:
+        last_host = last_page_len_host
+        lengths = kv_lens_host
+    elif seq_lens is not None:
+        last_host = last_page_len_host
+        lengths = seq_lens.cpu().flatten().to(torch.int32).contiguous()
+    else:
+        last_host = (
+            last_page_len_host
+            if last_page_len_host is not None
+            else last_page_len.to("cpu").contiguous()
+        )
+        lengths = get_seq_lens(indptr_host, last_host, page_size)
     return indptr_host, last_host, lengths
 
 
@@ -5526,6 +5559,10 @@ class BatchPrefillWithPagedKVCacheWrapper:
         *,
         v_sf_swizzled: bool = False,
         has_sinks: Optional[bool] = None,
+        qo_indptr_host: Optional[torch.Tensor] = None,
+        paged_kv_indptr_host: Optional[torch.Tensor] = None,
+        paged_kv_last_page_len_host: Optional[torch.Tensor] = None,
+        kv_lens_host: Optional[torch.Tensor] = None,
     ) -> None:
         r"""Plan batch prefill/append attention on Paged KV-Cache for given problem specification.
 
@@ -5724,6 +5761,23 @@ class BatchPrefillWithPagedKVCacheWrapper:
             sinks are given. The check is made in Python at :meth:`run`, so a captured CUDA
             graph is unaffected, and a new :meth:`plan` replaces the declaration. Without
             ``batch_invariant=True`` a value other than ``None`` raises ``ValueError``.
+        qo_indptr_host : Optional[torch.Tensor]
+            Keyword-only. Optional CPU mirror of ``qo_indptr``. When provided, ``plan()``
+            validates it and uses it instead of copying ``qo_indptr`` to the host, which lets
+            CUDA-graph replay skip the synchronous device-to-host copy.
+        paged_kv_indptr_host : Optional[torch.Tensor]
+            Keyword-only. Optional CPU mirror of ``paged_kv_indptr``. When provided,
+            ``plan()`` validates it and uses it instead of copying ``paged_kv_indptr`` to the
+            host.
+        paged_kv_last_page_len_host : Optional[torch.Tensor]
+            Keyword-only. Optional CPU mirror of ``paged_kv_last_page_len``. When provided,
+            ``plan()`` validates it and uses it instead of copying ``paged_kv_last_page_len``
+            to the host.
+        kv_lens_host : Optional[torch.Tensor]
+            Keyword-only. Optional CPU mirror of the per-request KV lengths. When provided,
+            ``plan()`` validates it and uses it instead of deriving KV lengths on the host,
+            and it also skips copying ``paged_kv_last_page_len`` to the host. This lets
+            CUDA-graph replay avoid synchronous device-to-host copies.
         Note
         ----
         The :meth:`plan` method should be called before any :meth:`run` or
@@ -5776,7 +5830,40 @@ class BatchPrefillWithPagedKVCacheWrapper:
         explicit_verify = self._requested_backend == "specialized"
         live_verify = getattr(self, "_gqa_dec_fp8q_sm90_capture_live", False)
         qo_indptr = qo_indptr.contiguous()
-        qo_indptr_host = qo_indptr.to("cpu")
+        _supplied_qo_indptr_host = None
+        if qo_indptr_host is not None:
+            _supplied_qo_indptr_host = _validate_host_metadata_tensor(
+                "qo_indptr_host", qo_indptr_host, qo_indptr.shape, qo_indptr.dtype
+            )
+        _supplied_kv_indptr_host = None
+        if paged_kv_indptr_host is not None:
+            _supplied_kv_indptr_host = _validate_host_metadata_tensor(
+                "paged_kv_indptr_host",
+                paged_kv_indptr_host,
+                paged_kv_indptr.shape,
+                paged_kv_indptr.dtype,
+            )
+        _supplied_last_page_len_host = None
+        if paged_kv_last_page_len_host is not None:
+            _supplied_last_page_len_host = _validate_host_metadata_tensor(
+                "paged_kv_last_page_len_host",
+                paged_kv_last_page_len_host,
+                paged_kv_last_page_len.shape,
+                paged_kv_last_page_len.dtype,
+            )
+        _supplied_kv_lens_host = None
+        if kv_lens_host is not None:
+            _supplied_kv_lens_host = _validate_host_metadata_tensor(
+                "kv_lens_host",
+                kv_lens_host,
+                (len(qo_indptr) - 1,),
+                paged_kv_indptr.dtype,
+            )
+        qo_indptr_host = (
+            _supplied_qo_indptr_host
+            if _supplied_qo_indptr_host is not None
+            else qo_indptr.to("cpu")
+        )
         _gqa_fp8q_kv_meta: Optional[tuple] = None
         _gqa_dec_fp8q_sm90_armed = False
         _gqa_fp8q_contract_ok = (
@@ -5829,7 +5916,13 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 if max_sequence_kv is not None:
                     return None
                 return _paged_kv_host_metadata(
-                    paged_kv_indptr, paged_kv_last_page_len, seq_lens, page_size
+                    paged_kv_indptr,
+                    paged_kv_last_page_len,
+                    seq_lens,
+                    page_size,
+                    indptr_host=_supplied_kv_indptr_host,
+                    last_page_len_host=_supplied_last_page_len_host,
+                    kv_lens_host=_supplied_kv_lens_host,
                 )
 
             _auto_routed, _auto_reason, _gqa_fp8q_kv_meta = (
@@ -5921,6 +6014,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 rope_theta=rope_theta,
                 has_sinks=has_sinks,
                 v_sf_swizzled=v_sf_swizzled,
+                kv_indptr_host=_supplied_kv_indptr_host,
             )
             self._qo_indptr_last = self._batch_invariant._total_q
             self._causal = causal
@@ -5989,6 +6083,8 @@ class BatchPrefillWithPagedKVCacheWrapper:
         else:
             max_q_len = (qo_indptr_host[1:] - qo_indptr_host[:-1]).max().item()
 
+        paged_kv_indptr_host = _supplied_kv_indptr_host
+        paged_kv_last_page_len_host = _supplied_last_page_len_host
         kv_lens_arr_host = None
         if max_sequence_kv is None:
             if _gqa_fp8q_kv_meta is not None:
@@ -5999,7 +6095,13 @@ class BatchPrefillWithPagedKVCacheWrapper:
             else:
                 paged_kv_indptr_host, paged_kv_last_page_len_host, kv_lens_arr_host = (
                     _paged_kv_host_metadata(
-                        paged_kv_indptr, paged_kv_last_page_len, seq_lens, page_size
+                        paged_kv_indptr,
+                        paged_kv_last_page_len,
+                        seq_lens,
+                        page_size,
+                        indptr_host=_supplied_kv_indptr_host,
+                        last_page_len_host=_supplied_last_page_len_host,
+                        kv_lens_host=_supplied_kv_lens_host,
                     )
                 )
             max_kv_len = kv_lens_arr_host.max().item()
@@ -6317,10 +6419,20 @@ class BatchPrefillWithPagedKVCacheWrapper:
         if kv_lens_arr_host is None and self._backend != "cudnn":
             paged_kv_indptr_host, paged_kv_last_page_len_host, kv_lens_arr_host = (
                 _paged_kv_host_metadata(
-                    paged_kv_indptr, paged_kv_last_page_len, seq_lens, page_size
+                    paged_kv_indptr,
+                    paged_kv_last_page_len,
+                    seq_lens,
+                    page_size,
+                    indptr_host=_supplied_kv_indptr_host,
+                    last_page_len_host=_supplied_last_page_len_host,
+                    kv_lens_host=_supplied_kv_lens_host,
                 )
             )
         if _gqa_dec_fp8q_sm90_armed:
+            if paged_kv_last_page_len_host is None:
+                paged_kv_last_page_len_host = paged_kv_last_page_len.to(
+                    "cpu"
+                ).contiguous()
             if (
                 len(kv_lens_arr_host) != batch_size
                 or len(paged_kv_indptr_host) != batch_size + 1
@@ -6423,6 +6535,14 @@ class BatchPrefillWithPagedKVCacheWrapper:
 
             def stage_copy(dst, src, asynchronous):
                 if accepted is None:
+                    if (
+                        dst.device == src.device
+                        and dst.data_ptr() == src.data_ptr()
+                        and dst.shape == src.shape
+                        and dst.stride() == src.stride()
+                        and dst.dtype == src.dtype
+                    ):
+                        return
                     dst.copy_(src, non_blocking=asynchronous)
                 else:
                     if dst.shape != src.shape:
@@ -6876,15 +6996,24 @@ class BatchPrefillWithPagedKVCacheWrapper:
             # the wrapper-owned buffers (stream-ordered, cast on copy); reading
             # them back to the host would block plan() on all queued GPU work.
             if max_sequence_kv is not None and kv_lens_arr_host is None:
-                kv_lengths = (
-                    seq_lens.flatten()
-                    if seq_lens is not None
-                    else get_seq_lens(
-                        paged_kv_indptr.to("cpu"),
-                        paged_kv_last_page_len.to("cpu"),
-                        page_size,
+                if seq_lens is not None:
+                    kv_lengths = seq_lens.flatten()
+                elif _supplied_kv_lens_host is not None:
+                    kv_lengths = _supplied_kv_lens_host
+                else:
+                    kv_indptr_host = (
+                        _supplied_kv_indptr_host
+                        if _supplied_kv_indptr_host is not None
+                        else paged_kv_indptr.to("cpu")
                     )
-                )
+                    kv_last_page_len_host = (
+                        _supplied_last_page_len_host
+                        if _supplied_last_page_len_host is not None
+                        else paged_kv_last_page_len.to("cpu")
+                    )
+                    kv_lengths = get_seq_lens(
+                        kv_indptr_host, kv_last_page_len_host, page_size
+                    )
                 if batch_size > self._kv_lens_buffer.shape[0]:
                     self._kv_lens_buffer = torch.empty(
                         batch_size, dtype=torch.int32, device=self.device
@@ -6956,7 +7085,11 @@ class BatchPrefillWithPagedKVCacheWrapper:
             if block_tables is None and (
                 self._backend == "cudnn" or self._cudnn_block_tables is not None
             ):
-                page_indptr_host = paged_kv_indptr.to("cpu")
+                page_indptr_host = (
+                    paged_kv_indptr_host
+                    if paged_kv_indptr_host is not None
+                    else paged_kv_indptr.to("cpu")
+                )
                 offsets = page_indptr_host.tolist()[: batch_size + 1]
                 max_pages = max(
                     end - start
