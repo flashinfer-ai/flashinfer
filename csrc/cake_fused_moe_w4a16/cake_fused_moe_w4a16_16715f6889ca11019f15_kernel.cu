@@ -1009,6 +1009,7 @@ kernel_cake_fused_moe_w4a16_16715f6889ca11019f15(const __grid_constant__ CUtenso
                     tmem_st_x8_u32(a_base + 56, (const uint32_t*)_fp4_dequant_block16_bf16_7);
                     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
                     asm volatile("tcgen05.fence::before_thread_sync;");
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     if (warp == 8) {
                         asm volatile("barrier.sync %0, 256;" :: "r"(3 + a_cur_1) : "memory");
                         asm volatile("tcgen05.fence::after_thread_sync;");

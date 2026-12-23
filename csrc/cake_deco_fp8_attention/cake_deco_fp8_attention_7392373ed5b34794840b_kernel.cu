@@ -99,6 +99,22 @@ __device__ __forceinline__ void mbarrier_wait_hint(
         :: "r"(mbar_addr), "r"(phase), "r"(suspend_time_hint) : "memory");
 }
 
+// Only the correction handshake stays within a CTA. Other barriers receive
+// peer arrivals or multicast completions, even when polled via a local address.
+__device__ __forceinline__ void mbarrier_wait_cluster(int mbar_addr, int phase) {
+    asm volatile(
+        "{\n\t"
+        ".reg .pred P1;\n\t"
+        "LAB_WAIT:\n\t"
+        "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64"
+        " P1, [%0], %1;\n\t"
+        "@P1 bra.uni DONE;\n\t"
+        "bra.uni LAB_WAIT;\n\t"
+        "DONE:\n\t"
+        "}\n"
+        :: "r"(mbar_addr), "r"(phase) : "memory");
+}
+
 __device__ __forceinline__ void mbarrier_wait_cluster_hint(
         int mbar_addr, int phase, uint32_t suspend_time_hint) {
     asm volatile(
@@ -532,7 +548,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                     int kbase = bh_kv * num_kv_blocks;
                     alignas(8) float sv[128];
                     float head_max = -CUDART_INF_F;
-                    mbarrier_wait(s_full_addr + (half) * 8, _phase_s_full);
+                    mbarrier_wait_cluster(s_full_addr + (half) * 8, _phase_s_full);
                     _phase_s_full ^= 1;
                     asm volatile("tcgen05.fence::after_thread_sync;");
                     #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
@@ -571,7 +587,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         tile_max = max_noftz(max_noftz(head_max, tm_1), tm_2);
                         asm volatile("tcgen05.fence::before_thread_sync;");
                         asm volatile(
-                            "mbarrier.arrive.release.cta.shared::cluster.b64 _, [%0];"
+                            "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                             :: "r"((s_empty_addr + (half) * 8) & 0xFEFFFFFF) : "memory");
                         float scaled_tile = tile_max * c_tile;
                         float chosen = row_max;
@@ -621,7 +637,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                             sh1 = s1_n;
                         }
                         if (n_iter + 1 < num_blocks) {
-                            mbarrier_wait(s_full_addr + (half) * 8, _phase_s_full);
+                            mbarrier_wait_cluster(s_full_addr + (half) * 8, _phase_s_full);
                             _phase_s_full ^= 1;
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
@@ -636,14 +652,14 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         }
                         if (n_iter > 0) {
                             int _parity_pv_done = (int)((unsigned int)blk % 2) ^ 1;
-                            mbarrier_wait(pv_done_addr + (half) * 8, _parity_pv_done);
+                            mbarrier_wait_cluster(pv_done_addr + (half) * 8, _parity_pv_done);
                             asm volatile("tcgen05.fence::after_thread_sync;");
                         }
                         tmem_st_x32(s_base, pw);
                         asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
                         asm volatile("tcgen05.fence::before_thread_sync;");
                         asm volatile(
-                            "mbarrier.arrive.release.cta.shared::cluster.b64 _, [%0];"
+                            "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                             :: "r"((p_full_addr + (half) * 8) & 0xFEFFFFFF) : "memory");
                         float2 block_sum = add_f32x2(__half22float2(__as_f16x2(sh0)), __half22float2(__as_f16x2(sh1)));
                         float tot_sum = block_sum.x + block_sum.y;
@@ -678,7 +694,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
                         asm volatile("tcgen05.fence::before_thread_sync;");
                         asm volatile(
-                            "mbarrier.arrive.release.cta.shared::cluster.b64 _, [%0];"
+                            "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                             :: "r"((s_empty_addr + (half) * 8) & 0xFEFFFFFF) : "memory");
                         int valid_count = row_limit - (n_iter_1 * 256 + half * 128);
                         if (valid_count < 0) {
@@ -921,7 +937,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                             sh1_1 = s1_n_1;
                         }
                         if (n_iter_1 + 1 < num_blocks) {
-                            mbarrier_wait(s_full_addr + (half) * 8, _phase_s_full);
+                            mbarrier_wait_cluster(s_full_addr + (half) * 8, _phase_s_full);
                             _phase_s_full ^= 1;
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1000)
@@ -936,14 +952,14 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         }
                         if (n_iter_1 > 0) {
                             int _parity_pv_done_1 = (int)((unsigned int)blk % 2) ^ 1;
-                            mbarrier_wait(pv_done_addr + (half) * 8, _parity_pv_done_1);
+                            mbarrier_wait_cluster(pv_done_addr + (half) * 8, _parity_pv_done_1);
                             asm volatile("tcgen05.fence::after_thread_sync;");
                         }
                         tmem_st_x32(s_base, pw_1);
                         asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
                         asm volatile("tcgen05.fence::before_thread_sync;");
                         asm volatile(
-                            "mbarrier.arrive.release.cta.shared::cluster.b64 _, [%0];"
+                            "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                             :: "r"((p_full_addr + (half) * 8) & 0xFEFFFFFF) : "memory");
                         float2 block_sum_1 = add_f32x2(__half22float2(__as_f16x2(sh0_1)), __half22float2(__as_f16x2(sh1_1)));
                         float tot_sum_1 = block_sum_1.x + block_sum_1.y;
@@ -955,9 +971,9 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         row_sum = row_sum;
                     }
                     int _parity_pv_done_2 = (int)((unsigned int)blk % 2) ^ 1;
-                    mbarrier_wait(pv_done_addr, _parity_pv_done_2);
+                    mbarrier_wait_cluster(pv_done_addr, _parity_pv_done_2);
                     int _parity_pv_done_3 = (int)((unsigned int)blk % 2) ^ 1;
-                    mbarrier_wait(pv_done_addr + 8, _parity_pv_done_3);
+                    mbarrier_wait_cluster(pv_done_addr + 8, _parity_pv_done_3);
                     sScale[half * 128 + row] = row_max;
                     sSum[half * 128 + row] = row_sum;
                     asm volatile("barrier.sync 2, 256;" ::: "memory");
@@ -1185,7 +1201,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         reinterpret_cast<int4*>(O_ptr + (o_elem_1 + 8))[0] = reinterpret_cast<int4*>(zpack)[0];
                     }
                 }
-                mbarrier_wait(work_full_addr + (work_stage) * 8, _phase_work_full);
+                mbarrier_wait_cluster(work_full_addr + (work_stage) * 8, _phase_work_full);
                 uint32_t clc_valid = 0;
                 asm volatile(
                     "{\n\t"
@@ -1215,7 +1231,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                     "{\n\t"
                     ".reg .b32 remAddr32;\n\t"
                     "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                    "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                    "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                     "}"
                     :: "r"(work_empty_addr + (work_stage) * 8), "r"(0) : "memory");
                 work_stage += 1;
@@ -1297,7 +1313,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         float prev_sum = 0.0f;
                         mbarrier_arrive(corr_done_addr);
                         if (n_iter_2 > 0) {
-                            mbarrier_wait_hint(pv_done_addr, _phase_pv_done_0, 1000000);
+                            mbarrier_wait_cluster_hint(pv_done_addr, _phase_pv_done_0, 1000000);
                             _phase_pv_done_0 ^= 1;
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             int _warp_vote_0 = __any_sync(0xFFFFFFFF, scale < 1.0f);
@@ -1326,7 +1342,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         }
                         asm volatile("tcgen05.fence::before_thread_sync;");
                         asm volatile(
-                            "mbarrier.arrive.release.cta.shared::cluster.b64 _, [%0];"
+                            "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                             :: "r"((p_full_addr) & 0xFEFFFFFF) : "memory");
                         mbarrier_wait_hint(corr_sig_addr + 8, _phase_corr_sig_1, 1000000);
                         _phase_corr_sig_1 ^= 1;
@@ -1334,7 +1350,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         float prev_sum_0 = 0.0f;
                         mbarrier_arrive(corr_done_addr + 8);
                         if (n_iter_2 > 0) {
-                            mbarrier_wait_hint(pv_done_addr + 8, _phase_pv_done_1, 1000000);
+                            mbarrier_wait_cluster_hint(pv_done_addr + 8, _phase_pv_done_1, 1000000);
                             _phase_pv_done_1 ^= 1;
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             int _warp_vote_2 = __any_sync(0xFFFFFFFF, scale_0 < 1.0f);
@@ -1363,16 +1379,16 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         }
                         asm volatile("tcgen05.fence::before_thread_sync;");
                         asm volatile(
-                            "mbarrier.arrive.release.cta.shared::cluster.b64 _, [%0];"
+                            "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%0];"
                             :: "r"((p_full_addr + 8) & 0xFEFFFFFF) : "memory");
                         blk_1 += 1;
                     }
-                    mbarrier_wait_hint(pv_done_addr, _phase_pv_done_0, 1000000);
+                    mbarrier_wait_cluster_hint(pv_done_addr, _phase_pv_done_0, 1000000);
                     _phase_pv_done_0 ^= 1;
-                    mbarrier_wait_hint(pv_done_addr + 8, _phase_pv_done_1, 1000000);
+                    mbarrier_wait_cluster_hint(pv_done_addr + 8, _phase_pv_done_1, 1000000);
                     _phase_pv_done_1 ^= 1;
                 }
-                mbarrier_wait(work_full_addr + (work_stage_1) * 8, _phase_work_full_1);
+                mbarrier_wait_cluster(work_full_addr + (work_stage_1) * 8, _phase_work_full_1);
                 uint32_t clc_valid_1 = 0;
                 asm volatile(
                     "{\n\t"
@@ -1402,7 +1418,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                     "{\n\t"
                     ".reg .b32 remAddr32;\n\t"
                     "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                    "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                    "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                     "}"
                     :: "r"(work_empty_addr + (work_stage_1) * 8), "r"(0) : "memory");
                 work_stage_1 += 1;
@@ -1476,8 +1492,8 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         int lead = ((num_blocks_2 > 1) ? 2 : 1);
                         #pragma unroll 1
                         for (int lead_iter = 0; lead_iter < lead; lead_iter++) {
-                            mbarrier_wait_hint(kv_full_addr + (k_stage) * 8, _phase_kv_full, 1000000);
-                            mbarrier_wait_hint(s_empty_addr, _phase_s_empty_0, 1000000);
+                            mbarrier_wait_cluster_hint(kv_full_addr + (k_stage) * 8, _phase_kv_full, 1000000);
+                            mbarrier_wait_cluster_hint(s_empty_addr, _phase_s_empty_0, 1000000);
                             _phase_s_empty_0 ^= 1;
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             int a_lo = make_warp_uniform((((smem_q_addr) >> 4) & 0x7FFF) + (q_stage) * 1536);
@@ -1535,8 +1551,8 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         }
                         #pragma unroll 1
                         for (int n_iter_3 = 0; n_iter_3 < num_blocks_2 - 2; n_iter_3++) {
-                            mbarrier_wait_hint(kv_full_addr + (k_stage) * 8, _phase_kv_full, 1000000);
-                            mbarrier_wait_hint(p_full_addr, _phase_p_full_0, 1000000);
+                            mbarrier_wait_cluster_hint(kv_full_addr + (k_stage) * 8, _phase_kv_full, 1000000);
+                            mbarrier_wait_cluster_hint(p_full_addr, _phase_p_full_0, 1000000);
                             _phase_p_full_0 ^= 1;
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             int b_lo_1 = ((((smem_v0_addr) >> 4) & 0x7FFF) | 0x2000000) + (k_stage) * 2560;
@@ -1562,7 +1578,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                     "}\n"
                     :: "r"(tmem_output_0), "r"(b_lo_1), "r"(tmem_probs_0), "r"(((n_iter_3 == 0) ? 0 : 1)) : "memory");
                             elect_commit_cg2_multicast(pv_done_addr, (uint16_t)(3));
-                            mbarrier_wait_hint(s_empty_addr, _phase_s_empty_0, 1000000);
+                            mbarrier_wait_cluster_hint(s_empty_addr, _phase_s_empty_0, 1000000);
                             _phase_s_empty_0 ^= 1;
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             int a_lo_1 = make_warp_uniform((((smem_q_addr) >> 4) & 0x7FFF) + (q_stage) * 1536);
@@ -1624,8 +1640,8 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         if (q_stage == 2) { q_stage = 0; _phase_q_full ^= 1; }
                         #pragma unroll 1
                         for (int tail_iter = 0; tail_iter < lead; tail_iter++) {
-                            mbarrier_wait_hint(kv_full_addr + (k_stage) * 8, _phase_kv_full, 1000000);
-                            mbarrier_wait_hint(p_full_addr, _phase_p_full_0, 1000000);
+                            mbarrier_wait_cluster_hint(kv_full_addr + (k_stage) * 8, _phase_kv_full, 1000000);
+                            mbarrier_wait_cluster_hint(p_full_addr, _phase_p_full_0, 1000000);
                             _phase_p_full_0 ^= 1;
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             int b_lo_2 = ((((smem_v0_addr) >> 4) & 0x7FFF) | 0x2000000) + (k_stage) * 2560;
@@ -1657,7 +1673,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                             if (k_stage == 3) { k_stage = 0; _phase_kv_full ^= 1; }
                         }
                     }
-                    mbarrier_wait(work_full_addr + (work_stage_2) * 8, _phase_work_full_2);
+                    mbarrier_wait_cluster(work_full_addr + (work_stage_2) * 8, _phase_work_full_2);
                     uint32_t clc_valid_2 = 0;
                     asm volatile(
                         "{\n\t"
@@ -1687,7 +1703,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(work_empty_addr + (work_stage_2) * 8), "r"(0) : "memory");
                     work_stage_2 += 1;
@@ -1755,10 +1771,11 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                     n_full_3 = num_blocks_3;
                 }
                 if (num_blocks_3 > 0) {
-                    mbarrier_wait(q_empty_addr + (q_stage_1) * 8, _phase_q_empty);
+                    mbarrier_wait_cluster(q_empty_addr + (q_stage_1) * 8, _phase_q_empty);
                     if (elect_sync()) {
+                        // TMA complete_tx publishes the payload. This arrival only counts bytes.
                         asm volatile(
-                            "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [%0], %1;"
+                            "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
                             :: "r"((q_full_addr + (q_stage_1) * 8) & 0xFEFFFFFF), "r"((uint32_t)(24576)) : "memory");
                         int q_row_cta = q0_3 + cta_rank * 128;
                         tma_3d_gmem2smem_cta2(smem_q_addr + q_stage_1 * 24576, (&Q8), 0, q_row_cta, bh_q_3, ((q_full_addr + (q_stage_1) * 8) & 0xFEFFFFFF));
@@ -1771,11 +1788,12 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                     int v_tx_bytes = 16384;
                     #pragma unroll 1
                     for (int s = 0; s < num_blocks_3 + lag; s++) {
-                        mbarrier_wait_hint(kv_empty_addr + (load_stage) * 8, _phase_kv_empty, 1000000);
+                        mbarrier_wait_cluster_hint(kv_empty_addr + (load_stage) * 8, _phase_kv_empty, 1000000);
                         if (elect_sync()) {
                             int nbytes = ((s < num_blocks_3) ? k_tx_bytes : 0) + ((s >= lag) ? v_tx_bytes : 0);
+                            // TMA complete_tx publishes the payload. This arrival only counts bytes.
                             asm volatile(
-                                "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [%0], %1;"
+                                "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
                                 :: "r"((kv_full_addr + (load_stage) * 8) & 0xFEFFFFFF), "r"((uint32_t)(nbytes)) : "memory");
                             if (s < num_blocks_3) {
                                 int k_row_cta_0 = s * 256 + cta_rank * 64;
@@ -1803,7 +1821,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                             "{\n\t"
                             ".reg .b32 remAddr32;\n\t"
                             "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                            "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [remAddr32], %2;\n\t"
+                            "mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [remAddr32], %2;\n\t"
                             "}"
                             :: "r"(work_full_addr + (work_stage_3) * 8), "r"(lane), "r"((uint32_t)(16)) : "memory");
                     }
@@ -1817,7 +1835,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                             : "memory");
                     }
                 }
-                mbarrier_wait(work_full_addr + (work_stage_3) * 8, _phase_work_full_3);
+                mbarrier_wait_cluster(work_full_addr + (work_stage_3) * 8, _phase_work_full_3);
                 uint32_t clc_valid_3 = 0;
                 asm volatile(
                     "{\n\t"
@@ -1847,7 +1865,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                     "{\n\t"
                     ".reg .b32 remAddr32;\n\t"
                     "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                    "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                    "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                     "}"
                     :: "r"(work_empty_addr + (work_stage_3) * 8), "r"(0) : "memory");
                 work_stage_3 += 1;
@@ -1856,6 +1874,17 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                     break;
                 }
                 bx_3 = clc_x_3;
+            }
+            // Each MMA warp multicasts an asynchronous release to both CTAs.
+            // Drain every local stage before the cluster exits. Slots before the
+            // next write cursor have already advanced to the opposite parity.
+            #pragma unroll 1
+            for (unsigned int s = 0; s < 2; ++s) {
+                mbarrier_wait_cluster_hint(q_empty_addr + s * 8, _phase_q_empty ^ (s < q_stage_1), 1000000);
+            }
+            #pragma unroll 1
+            for (unsigned int s = 0; s < 3; ++s) {
+                mbarrier_wait_cluster_hint(kv_empty_addr + s * 8, _phase_kv_empty ^ (s < load_stage), 1000000);
             }
         }
     }
@@ -1921,8 +1950,8 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         int lead_1 = ((num_blocks_4 > 1) ? 2 : 1);
                         #pragma unroll 1
                         for (int lead_iter_1 = 0; lead_iter_1 < lead_1; lead_iter_1++) {
-                            mbarrier_wait_hint(kv_full_addr + (k_stage_1) * 8, _phase_kv_full_1, 1000000);
-                            mbarrier_wait_hint(s_empty_addr + 8, _phase_s_empty_1, 1000000);
+                            mbarrier_wait_cluster_hint(kv_full_addr + (k_stage_1) * 8, _phase_kv_full_1, 1000000);
+                            mbarrier_wait_cluster_hint(s_empty_addr + 8, _phase_s_empty_1, 1000000);
                             _phase_s_empty_1 ^= 1;
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             int a_lo_2 = make_warp_uniform((((smem_q_addr) >> 4) & 0x7FFF) + (q_stage_2) * 1536);
@@ -1980,8 +2009,8 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         }
                         #pragma unroll 1
                         for (int n_iter_4 = 0; n_iter_4 < num_blocks_4 - 2; n_iter_4++) {
-                            mbarrier_wait_hint(kv_full_addr + (k_stage_1) * 8, _phase_kv_full_1, 1000000);
-                            mbarrier_wait_hint(p_full_addr + 8, _phase_p_full_1, 1000000);
+                            mbarrier_wait_cluster_hint(kv_full_addr + (k_stage_1) * 8, _phase_kv_full_1, 1000000);
+                            mbarrier_wait_cluster_hint(p_full_addr + 8, _phase_p_full_1, 1000000);
                             _phase_p_full_1 ^= 1;
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             int b_lo_4 = ((((smem_v1_addr) >> 4) & 0x7FFF) | 0x2000000) + (k_stage_1) * 2560;
@@ -2007,7 +2036,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                     "}\n"
                     :: "r"(tmem_output_1), "r"(b_lo_4), "r"(tmem_probs_1), "r"(((n_iter_4 == 0) ? 0 : 1)) : "memory");
                             elect_commit_cg2_multicast(pv_done_addr + 8, (uint16_t)(3));
-                            mbarrier_wait_hint(s_empty_addr + 8, _phase_s_empty_1, 1000000);
+                            mbarrier_wait_cluster_hint(s_empty_addr + 8, _phase_s_empty_1, 1000000);
                             _phase_s_empty_1 ^= 1;
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             int a_lo_3 = make_warp_uniform((((smem_q_addr) >> 4) & 0x7FFF) + (q_stage_2) * 1536);
@@ -2069,8 +2098,8 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         if (q_stage_2 == 2) { q_stage_2 = 0; _phase_q_full_1 ^= 1; }
                         #pragma unroll 1
                         for (int tail_iter_1 = 0; tail_iter_1 < lead_1; tail_iter_1++) {
-                            mbarrier_wait_hint(kv_full_addr + (k_stage_1) * 8, _phase_kv_full_1, 1000000);
-                            mbarrier_wait_hint(p_full_addr + 8, _phase_p_full_1, 1000000);
+                            mbarrier_wait_cluster_hint(kv_full_addr + (k_stage_1) * 8, _phase_kv_full_1, 1000000);
+                            mbarrier_wait_cluster_hint(p_full_addr + 8, _phase_p_full_1, 1000000);
                             _phase_p_full_1 ^= 1;
                             asm volatile("tcgen05.fence::after_thread_sync;");
                             int b_lo_5 = ((((smem_v1_addr) >> 4) & 0x7FFF) | 0x2000000) + (k_stage_1) * 2560;
@@ -2102,7 +2131,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                             if (k_stage_1 == 3) { k_stage_1 = 0; _phase_kv_full_1 ^= 1; }
                         }
                     }
-                    mbarrier_wait(work_full_addr + (work_stage_4) * 8, _phase_work_full_4);
+                    mbarrier_wait_cluster(work_full_addr + (work_stage_4) * 8, _phase_work_full_4);
                     uint32_t clc_valid_4 = 0;
                     asm volatile(
                         "{\n\t"
@@ -2132,7 +2161,7 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
                         "{\n\t"
                         ".reg .b32 remAddr32;\n\t"
                         "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                         "}"
                         :: "r"(work_empty_addr + (work_stage_4) * 8), "r"(0) : "memory");
                     work_stage_4 += 1;
@@ -2152,8 +2181,8 @@ kernel_cake_deco_fp8_attention_7392373ed5b34794840b(const __grid_constant__ CUte
 
     // Cleanup
     asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
-    asm volatile("barrier.cluster.arrive.release.aligned;");
-    asm volatile("barrier.cluster.wait.acquire.aligned;");
+    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 
     if (warp == 0) {
         asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, %1;" :: "r"(tmem_addr_storage[0]), "r"(512));

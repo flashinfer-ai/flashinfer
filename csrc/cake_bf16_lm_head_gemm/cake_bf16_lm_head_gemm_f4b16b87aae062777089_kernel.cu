@@ -69,15 +69,15 @@ __device__ __forceinline__ void mbarrier_init(int mbar_addr, int count) {
 
 
 
-// CTA-local pipelines have short, resident producer/consumer edges.  Omitting
-// suspendTimeHint keeps a miss on the lightweight TRYWAIT retry path; the
+// Peer arrivals require a cluster-scope acquire. Omitting suspendTimeHint
+// keeps a miss on the lightweight TRYWAIT retry path; the
 // explicit loop still makes this helper blocking until acquire succeeds.
 __device__ __forceinline__ void mbarrier_wait(int mbar_addr, int phase) {
     asm volatile(
         "{\n\t"
         ".reg .pred P1;\n\t"
         "LAB_WAIT:\n\t"
-        "mbarrier.try_wait.parity.acquire.cta.shared::cta.b64"
+        "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64"
         " P1, [%0], %1;\n\t"
         "@P1 bra.uni DONE;\n\t"
         "bra.uni LAB_WAIT;\n\t"
@@ -109,7 +109,7 @@ __device__ __forceinline__ void elect_commit_cg2_multicast(int mbar_addr, uint16
 
 __device__ __forceinline__ void mbarrier_arrive(int mbar_addr) {
     asm volatile(
-        "mbarrier.arrive.release.cta.shared::cta.b64 _, [%0];"
+        "mbarrier.arrive.release.cluster.shared::cta.b64 _, [%0];"
         :: "r"(mbar_addr) : "memory");
 }
 
@@ -171,7 +171,6 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
     #define empty_addr (mbar_base + 128)
     #define acc_full_addr (mbar_base + 256)
     #define acc_empty_addr (mbar_base + 272)
-    #define tmem_dealloc_addr (mbar_base + 288)
 
     const int bid = blockIdx.x;
     const int num_bids = gridDim.x;
@@ -203,6 +202,16 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
     const unsigned int taddr = 0;
     const unsigned int tmem_accum = taddr;
 
+    // Paired allocation requires a live peer. Publish both allocations
+    // before any role can consume or deallocate the pair's TMEM.
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+    if (warp == 6) {
+        int _tmem_alloc_hold = smem + 296;
+        asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(_tmem_alloc_hold), "r"(512) : "memory");
+        asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
+    }
+
     // ---- Role: epilogue ----
     if (warp <= 3) {
         { // epilogue_main
@@ -231,11 +240,8 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
             if (epi_tid < 2) {
                 mbarrier_init(acc_empty_addr + (epi_tid) * 8, 2);
             }
-            if (epi_tid == 0) {
-                mbarrier_init(tmem_dealloc_addr, 1);
-            }
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-            asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+            asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
             asm volatile("barrier.sync 1, 128;" ::: "memory");
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
             asm volatile("barrier.sync 2, %0;" :: "r"(32 * 5) : "memory");
@@ -366,7 +372,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                                     "{\n\t"
                                     ".reg .b32 remAddr32;\n\t"
                                     "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                                    "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
+                                    "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [remAddr32];\n\t"
                                     "}"
                                     :: "r"(acc_empty_addr + (acc_buf) * 8), "r"(cta_rank - 1) : "memory");
                             }
@@ -379,25 +385,13 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
             }
             if (epi_warp == 0) {
                 asm volatile("cp.async.bulk.wait_group.read 0;");
-                if (elect_sync()) {
-                    asm volatile(
-                        "{\n\t"
-                        ".reg .b32 remAddr32;\n\t"
-                        "mapa.shared::cluster.u32 remAddr32, %0, %1;\n\t"
-                        "mbarrier.arrive.release.cta.shared::cluster.b64 _, [remAddr32];\n\t"
-                        "}"
-                        :: "r"(tmem_dealloc_addr), "r"(cta_rank ^ 1) : "memory");
-                }
-                mbarrier_wait(tmem_dealloc_addr, 0);
-                asm volatile("tcgen05.fence::after_thread_sync;");
-                asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, %1;" :: "r"(tmem_addr_storage[0]), "r"(512));
             }
         }
     }
     // ---- Role: dma ----
     if (warp == 4) {
         { // dma_main
-            asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+            asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
             asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&A0))) : "memory");
             asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&B))) : "memory");
             asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&A1))) : "memory");
@@ -420,7 +414,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                 : "=r"(_cluster_mapa_0) : "r"(words_addr), "r"(0));
             asm volatile("ld.shared::cluster.v2.b32 {%0,%1}, [%2];"
                 : "=r"(*reinterpret_cast<uint32_t*>(&claim[0])), "=r"(*reinterpret_cast<uint32_t*>(&claim[(0) + 1]))
-                : "r"(_cluster_mapa_0));
+                : "r"(_cluster_mapa_0) : "memory");
             int item_die = make_warp_uniform(claim[0]);
             int item = make_warp_uniform(claim[1]);
             if (elect_sync()) {
@@ -462,8 +456,9 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                                    "r"(((full_addr + (ring) * 8) & 0xFEFFFFFF)), "h"((uint16_t)(10)) : "memory");
                         }
                         if (pair_rank_1 == 0) {
+                            // TMA complete_tx publishes the payload. This arrival only counts bytes.
                             asm volatile(
-                                "mbarrier.arrive.expect_tx.release.cta.shared::cluster.b64 _, [%0], %1;"
+                                "mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [%0], %1;"
                                 :: "r"((full_addr + (ring) * 8) & 0xFEFFFFFF), "r"((uint32_t)(34816)) : "memory");
                         }
                         ring += 1;
@@ -484,11 +479,8 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
             int k_tiles_2 = k_tiles_all_2;
             int pair_id_2 = cta_rank >> 1;
             int k_begin_2 = 0;
-            asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+            asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
             asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&C))) : "memory");
-            int _tmem_alloc_hold = smem + 296;
-            asm volatile("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0], %1;" :: "r"(_tmem_alloc_hold), "r"(512) : "memory");
-            asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;");
             asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
             unsigned int mma_ring = 0;
             unsigned int mma_buf = 0;
@@ -543,8 +535,11 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                     "@leader tcgen05.mma.cta_group::2.kind::f16 [%2], da, db, id, {m0, m1, m2, m3, m4, m5, m6, m7}, p1;\n\t"
                     "}\n"
                     :: "r"(_mma_a_lo_0), "r"(_mma_b_lo_0), "r"((tmem_accum + (mma_buf * 256))), "r"(((init_flag) ? 0 : 1)) : "memory");
-                        int release_mask = ((k_total > k_iter + 16) ? 15 : pair_mask);
-                        elect_commit_cg2_multicast(empty_addr + (mma_ring) * 8, (uint16_t)(release_mask));
+                        // Both pairs must release a slot before DMA reuses it.
+                        // No warp would wait for a multicast on its last use.
+                        if (k_total > k_iter + 16) {
+                            elect_commit_cg2_multicast(empty_addr + (mma_ring) * 8, (uint16_t)(15));
+                        }
                         k_iter = k_iter + 1;
                         mma_ring += 1;
                         if (mma_ring == 16) { mma_ring = 0; _phase_full ^= 1; }
@@ -603,7 +598,7 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                     }
                 }
             }
-            asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+            asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
             if (cta_rank == 0) {
                 if (warp == 5) {
                     if (lane == 0) {
@@ -618,10 +613,19 @@ kernel_cake_bf16_lm_head_gemm_f4b16b87aae062777089(const __grid_constant__ CUten
                     }
                 }
             }
+            asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
         }
     }
 
-    // Cleanup
+    // Both CTA pairs read rank zero's claim. Keep it live through all remote
+    // reads and finish the epilogue in both partners before TMEM deallocation.
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+    if (warp == 0) {
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+        asm volatile("tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0, %1;" :: "r"(tmem_addr_storage[0]), "r"(512));
+    }
 }
 
 } // extern "C"

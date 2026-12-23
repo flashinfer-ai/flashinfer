@@ -1954,6 +1954,13 @@ kernel_cake_gdp_670c41b3cce1445e0150(const __grid_constant__ CUtensorMap Q, cons
             }
             asm volatile("barrier.arrive 7, 256;" ::: "memory");
             asm volatile("barrier.arrive 6, 288;" ::: "memory");
+            // The issuer releases both producer rings asynchronously. Slots
+            // before the next write cursor use the opposite empty parity.
+            #pragma unroll 1
+            for (unsigned int s = 0; s < 3; ++s) {
+                mbarrier_wait(tinv_empty_addr + s * 8, _phase_tinv_empty ^ (s < tinv_cur0));
+                mbarrier_wait(a_empty_addr + s * 8, _phase_a_empty ^ (s < a_cur0));
+            }
         }
     }
     // ---- Role: cg1 ----
@@ -5449,6 +5456,17 @@ kernel_cake_gdp_670c41b3cce1445e0150(const __grid_constant__ CUtensorMap Q, cons
                         blk9c = blk9c + 1;
                     }
                 }
+            }
+            // Finish all asynchronous K/Q releases before retiring their barriers.
+            #pragma unroll 1
+            for (unsigned int s = 0; s < 4; ++s) {
+                mbarrier_wait(kq_empty_addr + s * 8, _phase_kq_empty ^ (s < kq_cur9));
+            }
+            // The workspace path advances its own T-inverse and A rings.
+            #pragma unroll 1
+            for (unsigned int s = 0; s < 3; ++s) {
+                mbarrier_wait(tinv_empty_w_addr + s * 8, _phase_tinv_empty_w ^ (s < tinv_cur9));
+                mbarrier_wait(a_empty_w_addr + s * 8, _phase_a_empty_w ^ (s < a_cur9));
             }
         }
     }
