@@ -255,6 +255,39 @@ def _ragged_one_wave_declaration(
     return (1 if max_seq_q == 1 else pow2(max_seq_q), pow2(max_seq_kv))
 
 
+# Long non-causal ragged prefill with a GQA group of 5 or 6 on cc 10.0 gets the
+# exact-shape graph instead of the override envelope: cuDNN-FE places that class
+# by its real sequence length (FROST leads it on the larger cc 10.0 part from
+# cuDNN 9.29), which a declared envelope hides. Such steps (encoder / diffusion
+# attention) repeat their shapes, so the per-shape plan is built once.
+_EXACT_LONG_MIN_SEQ_Q = 4096
+_EXACT_LONG_GROUPS = (5, 6)
+_EXACT_LONG_MIN_BACKEND = 92900
+
+
+def _cudnn_exact_long_ragged(
+    metadata, q_dtype, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo
+) -> bool:
+    return bool(
+        q_dtype == torch.bfloat16
+        and head_dim_qk == head_dim_vo == 128
+        and not metadata.causal
+        and metadata.window_left is None
+        and metadata.sinks is None
+        and metadata.block_tables is None
+        and num_kv_heads > 0
+        and num_qo_heads % num_kv_heads == 0
+        and num_qo_heads // num_kv_heads in _EXACT_LONG_GROUPS
+        and metadata.max_token_per_sequence is not None
+        and metadata.max_token_per_sequence >= _EXACT_LONG_MIN_SEQ_Q
+        and metadata.batch_offsets_q is not None
+        and metadata.batch_offsets_q.device.type == "cuda"
+        and get_compute_capability(metadata.batch_offsets_q.device) == (10, 0)
+        and cudnn is not None
+        and cudnn.backend_version() >= _EXACT_LONG_MIN_BACKEND
+    )
+
+
 def _cudnn_supports_shape_override() -> bool:
     if os.environ.get(_PREFILL_SHAPE_OVERRIDE_ENV, "1") == "0":
         return False
@@ -1298,6 +1331,7 @@ class _PrefillMetadata:
     _bounded_ragged: bool = False
     _bounded_paged: bool = False
     _bounded_batch: bool = False
+    _exact_long: bool = False
     _token_offsets: bool = False
 
     def resolve(self, q, k_cache, v_cache, *, batch_offsets_units="elements"):
@@ -1357,6 +1391,9 @@ class _PrefillMetadata:
             and self.batch_offsets_q.device.type == "cuda"
             and get_compute_capability(self.batch_offsets_q.device)
             in ((10, 0), (10, 7))
+        )
+        self._exact_long = _cudnn_exact_long_ragged(
+            self, q_dtype, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo
         )
         if batch_offsets_units != "tokens":
             self.max_total_num_rows = None
@@ -1548,6 +1585,7 @@ class _PrefillMetadata:
                 self.batch_offsets_stats is None
                 or self.batch_offsets_stats.is_contiguous()
             )
+            and not self._exact_long
             and _cudnn_supports_shape_override()
         ):
             return _override_cache_shape(
@@ -1684,6 +1722,7 @@ class _CudnnPrefillPlan:
             and previous.metadata._bounded_ragged == metadata._bounded_ragged
             and previous.metadata._bounded_paged == metadata._bounded_paged
             and previous.metadata._bounded_batch == metadata._bounded_batch
+            and previous.metadata._exact_long == metadata._exact_long
             and previous.metadata._token_offsets == metadata._token_offsets
             and previous.metadata.window_left == metadata.window_left
             and previous.exact_keys[True][0][0][1:]
@@ -1763,6 +1802,7 @@ class _CudnnPrefillPlan:
             and metadata._bounded_ragged == previous.metadata._bounded_ragged
             and metadata._bounded_paged == previous.metadata._bounded_paged
             and metadata._bounded_batch == previous.metadata._bounded_batch
+            and metadata._exact_long == previous.metadata._exact_long
         ):
             self.override = previous.override
             self.exact_keys = previous.exact_keys
