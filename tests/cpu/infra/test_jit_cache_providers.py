@@ -1674,3 +1674,49 @@ def test_family_provider_validation_rejects_other_cute_dsl_targets(
     )
     with pytest.raises(ValueError, match=match):
         validation.validate_provider(wheel, provider, "0.7.8+cu130")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("provider_version", ["0.7.8+cu130", "0.7.6+cu130"])
+def test_stale_shim_warning_names_matching_providers(
+    monkeypatch, caplog, provider_version
+):
+    import importlib.metadata
+
+    monkeypatch.delenv("FLASHINFER_DISABLE_VERSION_CHECK", raising=False)
+    monkeypatch.setattr(jit_env, "flashinfer_version", "0.7.8")
+    monkeypatch.setattr(jit_env, "has_flashinfer_jit_cache", lambda: True)
+
+    def get_jit_cache_providers():
+        pytest.fail("provider discovery queried a stale shim")
+
+    shim = SimpleNamespace(
+        __version__="0.7.6+cu130", get_jit_cache_providers=get_jit_cache_providers
+    )
+    monkeypatch.setitem(sys.modules, "flashinfer_jit_cache", shim)
+    entry_point = SimpleNamespace(
+        dist=SimpleNamespace(
+            name="flashinfer-jit-cache-sm90a", version=provider_version
+        )
+    )
+    monkeypatch.setattr(
+        importlib.metadata,
+        "entry_points",
+        lambda group: [entry_point]
+        if group == "flashinfer.jit_cache.providers"
+        else [],
+    )
+
+    assert jit_env._get_aot_providers() == ()
+    assert "Ignoring incompatible flashinfer-jit-cache package" in caplog.text
+    fix = (
+        "pip install 'flashinfer-jit-cache==0.7.8+cu130' "
+        "--index-url https://flashinfer.ai/whl/cu130"
+    )
+    if provider_version.startswith("0.7.8"):
+        assert "flashinfer-jit-cache-sm90a 0.7.8+cu130 match but are unused" in (
+            caplog.text
+        )
+        assert fix in caplog.text
+    else:
+        assert "match but are unused" not in caplog.text
