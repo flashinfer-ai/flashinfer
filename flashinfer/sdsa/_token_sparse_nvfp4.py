@@ -167,6 +167,12 @@ def compact_number_kernel(
     group = tl.program_id(0).to(tl.int64)
     bitmap = Bitmap + group * (WORDS + 1)
     end = tl.load(bitmap + WORDS)
+    # Every thread loads the key end and one thread zeroes it. Without a
+    # barrier between them, a warp whose load is served after that store reads
+    # end 0 and skips the numbering loop; the block-wide scan then sums its
+    # stale shared memory, so the prefixes are garbage and compact_remap_kernel
+    # writes outside the group's region.
+    tl.debug_barrier()
     tl.store(bitmap + WORDS, end * 0)
     tl.store(Ends + group, end)
     dense = False
