@@ -248,6 +248,9 @@ def _get_max_active_clusters_for_device(device_idx: int, cluster_size: int) -> i
         # in the current context, so both must target the same device.
         if torch.cuda.is_available():
             with torch.cuda.device(device_idx):
+                # A process that has made no CUDA call yet has no current driver
+                # context: the probe would fail and the fallback stay cached.
+                torch.cuda.mem_get_info(device_idx)
                 return get_hardware_info(device_idx).get_max_active_clusters(
                     cluster_size
                 )

@@ -26,7 +26,9 @@ declares; ``run_varlen`` rejects overlapping row layouts; ``run``/``run_ws``/
 explicit ``--gpu-arch``; ``route()`` adds two register-kernel rungs in the
 4K < n <= 8K band (VPT=2 for b <= sms, BLK=512 for sms < b <= 2*sms) and sizes its
 register band by the device SM count ``sms`` instead of the hard-coded 148
-(see the inline note; DKG #61); ``run_varlen`` accepts ``pre_idx=None`` and runs
+(see the inline note; DKG #61) and caps its clustered register path at the
+device's co-resident cluster count (``clusters``, see ``_cluster_capacity``);
+``run_varlen`` accepts ``pre_idx=None`` and runs
 the hint-free compiled engines (TRT-LLM #18410: identity sample, no hint loads;
 ``_varlen_launcher(..., hint_free=True)``).
 FlashInfer's ``top_k_varlen(backend="gvr_2")``
@@ -91,6 +93,24 @@ def _device():
 _SM_COUNT = {}
 
 
+_CLUSTERS = {}
+
+
+def _cluster_capacity() -> tuple[int, int, int]:
+    """Co-resident 2/4/8-CTA clusters on the CURRENT device (per-device cache),
+    from the driver's occupancy query: the one-wave cap of route()'s clustered
+    register path (``clusters``). Best effort: if the probe fails the helper
+    falls back to SM count / cluster size, which overstates GPC packing and
+    leaves the cap as loose as before."""
+    d = torch.cuda.current_device()
+    v = _CLUSTERS.get(d)
+    if v is None:
+        from ...cute_dsl.utils import get_max_active_clusters
+
+        v = _CLUSTERS[d] = tuple(get_max_active_clusters(cs, d) for cs in (2, 4, 8))
+    return v
+
+
 def _sm_count() -> int:
     """SM count of the CURRENT device (per-device cache). FlashInfer-local
     knob of ``route()``'s register-resident band (``wide`` / one-wave tests);
@@ -139,7 +159,8 @@ def _on_other_device(logits: torch.Tensor) -> bool:
 """Pure-Python mirror of the GVR CUDA host dispatch (gvr_topk_launch).
 
 route(b, n, npad, k) is a PURE function of its four ints -- no env knobs, no
-GPU, stdlib only.  It returns the kernel family, its compile-time template
+GPU, stdlib only. (FlashInfer-local: the optional ``sms`` / ``clusters`` device
+facts are passed in by the callers, which read them once per device.)  It returns the kernel family, its compile-time template
 tuple, the runtime scalar pack `rt`, grid/cluster/block geometry, smem size,
 and whether the family needs the workspace.
 
@@ -180,17 +201,18 @@ def _big_regime(b: int, R: int, n4: int) -> bool:
     Upstream: ``b * R <= 148`` (the grid fits one wave) selects the "big"
     configuration: 1024-thread CTAs, one per SM, with the large sample caps
     (SCAP 16384, CMP 4096). FlashInfer-local: UNSPLIT rows (R == 1) in the
-    75-148 row band with rows of <= 64K columns take the b > 148 configuration
-    instead ((512, U 8, MINB 2): 512 threads, the smaller caps). Measured
-    same-node, K in {512, 1024, 2048}, N 32K-64K, 75-148 rows: 1.5-2.5x faster
-    on B200, B300 and B100, 1.5-2.6x on DRIVE P2021 (68 SMs), 1.2-2.1x on Rubin;
-    forcing the U=8 unroll on the 1024-thread kernel changes nothing and the
-    host sample constants do not matter, so it is the 512-thread CTA shape with
-    its BLK-derived caps. Outside that band it is not a win: 33-74 unsplit rows
-    (K = 2048 only reaches the slab there) lose at 64K (0.75x at 37 rows) and
-    rows above 64K are mixed to bad (0.5x at 75-148 rows x 256K), so both keep
-    upstream's regime, as do the split slab (R > 1) and b > 148."""
-    return b * R <= 148 and not (R == 1 and b >= 75 and n4 <= 16384)
+    75-148 row band with rows of <= 32K columns take the b > 148 configuration
+    instead ((512, U 8, MINB 2): 512 threads, the smaller caps): there it is
+    faster at K in {512, 1024, 2048} (up to 1.2-1.5x on B300). Above 32K the
+    1024-thread slab wins now that hint-free rows under SCAP take the pair
+    sample (_small_row_sample): 75-148 rows x 64K columns, B300, 0.80-0.88x
+    warm and 0.73-0.76x L2-cold at K 512-2048, and the 512-thread shape there
+    has a slow mode (13 vs 9 us at K=512 on some inputs). Rows far below a
+    64K envelope (8K) still run faster on the 512-thread shape warm (1.2-1.4x),
+    equal L2-cold. 33-74 unsplit rows (K = 2048 only reaches the slab there)
+    lose at 64K (0.75x at 37 rows) and rows above 64K are mixed to bad, so
+    they keep upstream's regime, as do the split slab (R > 1) and b > 148."""
+    return b * R <= 148 and not (R == 1 and b >= 75 and n4 <= 8192)
 
 
 def _small_row_sample(k: int, big: bool, R: int, aim: int, hint_free: bool) -> int:
@@ -217,7 +239,14 @@ def _small_row_sample(k: int, big: bool, R: int, aim: int, hint_free: bool) -> i
     return aim if R == 1 else 0
 
 
-def route(b: int, n: int, npad: int, k: int, sms: int = 148) -> dict[str, object]:
+def route(
+    b: int,
+    n: int,
+    npad: int,
+    k: int,
+    sms: int = 148,
+    clusters: tuple[int, int, int] | None = None,
+) -> dict[str, object]:
     """Mirror of the CUDA gvr_topk_launch dispatch. Pure. See module doc.
 
     FlashInfer-local deviations, marked inline: the register-resident band
@@ -338,6 +367,16 @@ def route(b: int, n: int, npad: int, k: int, sms: int = 148) -> dict[str, object
         amax = 1
         while (amax << 1) <= av and amax < 8:
             amax <<= 1
+        # FlashInfer-local: `clusters` (the device's co-resident 2/4/8-CTA
+        # clusters of 1024-thread CTAs, from the driver's occupancy query, see
+        # _cluster_capacity) caps the cluster size at one wave. A cluster's
+        # CTAs share a GPC, so SM count / b overstates it: B200 fits 33 4-CTA
+        # clusters, not 37, and 34-37 rows at 4 CTAs ran a second wave,
+        # 9.3-12.2 us at 24K-62K columns, K = 512 (33 rows: 5.7-6.9 us; at 2
+        # CTAs per row: 6.6-8.2 us).
+        if clusters is not None:
+            while amax >= 2 and b > clusters[amax.bit_length() - 2]:
+                amax >>= 1
         vsel = 0
         cs = 0
         if amax >= 2:
@@ -993,7 +1032,8 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         need_pages = (min(n_env, npad) + (1 << page_shift) - 1) >> page_shift
         if need_pages <= 1024:
             pt_smem = 1 << max(need_pages - 1, 0).bit_length()
-    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms)
+    clusters = _cluster_capacity()
+    key = (num_rows, npad, k, n_env, next_n, cr, hint_free, page_shift, _arch_token(), sms, clusters)
     hit = _VARLEN_CACHE.get(key)
     if hit is not None:
         return hit
@@ -1014,7 +1054,7 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
     # admission window (n4 <= 32768) fits capture-frozen envelopes. The
     # choice is a pure function of this cache key, so CUDA-graph replay
     # safety is unchanged; per-row n / short-row handling lives in-kernel.
-    plan_free = route(num_rows, n_route, npad, k, sms=sms)
+    plan_free = route(num_rows, n_route, npad, k, sms=sms, clusters=clusters)
     if plan_free["kernel"] == "reg_clus":
         # Paged output: winners staged into rank 0's smem and mapped in one
         # coalesced epilogue, which reads the page table from global (L2-hot
@@ -1100,6 +1140,9 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
                 hint_free=hint_free,
                 pt_smem=pt_smem,
                 pdl=_DECODE_PDL,
+                # wider envelopes than the register families plan for: rows that
+                # fit the cluster's registers are ranked there, not streamed
+                reg_rows=k <= 1024 and n_kernel > 65536,
                 **pg,
             )
         )
@@ -1128,30 +1171,36 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         )
     )
     big = _big_regime(num_rows, r_const, n_route >> 2)
-    # FlashInfer-local: the one-CTA slabs (R == 1) aim at 7k/4, except the
-    # 1024-thread one-wave slab at K = 512, which keeps upstream's 2k (upstream:
-    # 11k/8 at K >= 1024 and 3k/2 below off the big regime, 4k at K >= 1024 on
-    # it). The first threshold is the sample's rank-TGT rung, which keeps about
-    # `aim` values; the sample reads runs of 8 adjacent values, so on real rows,
-    # whose top scores come in runs, its estimate is coarse, and at 1.375-1.5k
-    # the rung kept fewer than k values on 28 of 441 captured DSv4 / V3.2 decode
-    # rows of 8K-262K columns (up to 21% of one layer's rows). Such a row streams
-    # a second time and the one-wave batch waits for it. At 7k/4 none misses and
-    # the staged count stays under 0.6 SCAP. The one-wave slab is the plan of a
-    # launch at a wide capacity at 75-148 rows (33-148 at K = 2048), whatever
-    # its rows; at 4k it staged 2.2x the candidates for no fewer misses (B200,
-    # at 7k/4: 32K-column rows 0.81-0.89x the 4k time with the caches cold,
-    # rows of 16K-524K columns 0.76-0.99x warm). The sample, sfac n / aim
-    # values, grows 2.3x, which costs rows streamed from DRAM at 96-144 rows up
-    # to 1.5% cold and 2.7% behind a warm producer (GLM-5.2 rows of 0.87M-1M
-    # columns). At K = 512 the slab keeps 2k: 7k/4 was slower there on
-    # 131K-column and deep-layer 32K-column rows.
-    aim_base = 2 * k if big and (r_const > 1 or k < 1024) else (7 * k) // 4
-    sfac = (
-        (32 if r_const == 2 else (48 if k > 1024 else 16))
-        if r_const > 1
-        else (64 if k >= 1024 else 32)
-    )
+    # FlashInfer-local sample policy (upstream: aim 2k at K = 512, 11k/8 at
+    # K >= 1024 and 3k/2 below off the big regime, 4k at K >= 1024 on it; sfac 64
+    # at K >= 1024, else 32, for the one-CTA slabs, R == 1). The first threshold
+    # is the rank-TGT value of a sample of sfac * n / aim values, TGT ~ sfac, and
+    # keeps aim * Gamma(TGT) / TGT values, a relative spread of 1 / sqrt(TGT). The
+    # sample reads runs of adjacent values, and top scores of attention rows come
+    # in runs too, so on real rows the spread is wider. A row that keeps fewer than
+    # k streams a second time, and a one-wave launch waits for it. A larger aim
+    # costs less than a larger sfac: time follows the sample size.
+    aim_base = 2 * k if big else (7 * k) // 4
+    sfac = {1: 64, 2: 32}.get(r_const, 48 if k > 1024 else 16)
+    if r_const == 1 and k >= 1024:
+        # 7k/4: upstream's 11k/8 misses on captured rows, and 4k on the one-wave
+        # slab staged more than twice the candidates for no fewer misses. Above
+        # 256K columns in several waves a missed row at the end of the launch cost
+        # 1.5x (256 rows of 1M, K = 2048); 2k is as fast there, and 3% slower on
+        # narrower rows.
+        aim_base = 2 * k if not big and num_rows > 148 and n_kernel > 262144 else (7 * k) // 4
+    elif r_const == 1:
+        # Bands of row length (shared with the kernel, which applies the short ones
+        # to every such row of a wider launch). Up to 32K columns the kernel
+        # spreads the sample over the row, which allows the smaller aim. Longer
+        # rows take one value beyond 148 rows too: a missed row costs a launch of
+        # several waves up to 1.4x when it runs last. Random rows, which hardly
+        # miss, pay 1-2% for it there.
+        num, den, sfac = dev.SLAB_LONG
+        for cols, *band in reversed(dev.SLAB_BANDS):
+            if n_kernel <= cols:
+                num, den, sfac = band
+        aim_base = num * k // den
     amin = 3 * k if r_const == 2 else (7 * k) // 2
     sd_en = _small_row_sample(k, big, r_const, aim_base, hint_free)
     # TSH-floor staging: gate on SPLIT and K only. Gating additionally on
@@ -1472,6 +1521,14 @@ def _prefill_launcher(tier: int, k: int, n_bucket: int, abs_out: bool = False) -
         (4 * k if k >= 1024 else 2 * k) if big else ((11 * k) // 8 if k >= 1024 else (3 * k) // 2)
     )
     sfac = 64 if k >= 1024 else 32
+    # Tier 1 (<= 296 rows: one or two waves) at K < 1024 samples more than
+    # upstream (why: see _varlen_launcher): at 3k/2 and sfac 32 the first rung
+    # misses often enough, on random 8K-16K windows too, that most launches of
+    # 128 rows wait for a row that streams twice.
+    # Tier 2 (many waves) does not stall on a missed row and keeps 3k/2, 32.
+    if tier == 1 and k < 1024:
+        aim_base = (7 * k) // 4
+        sfac = 48
     amin = (7 * k) // 2
     sd_en = 1 if (k > 1024 and not big) else 0
     tail = (aim_base, sfac, amin, sd_en, 0)  # tsh_en=0 (split=False)
@@ -2038,7 +2095,7 @@ _GVR_MAX_DEV = GVR_MAX_DEV
 # per-family launcher builders (cold path: once per distinct shape key)
 # ---------------------------------------------------------------------------
 def _build_launcher(b, n, npad, k):
-    rd = route(b, n, npad, k, sms=_sm_count())
+    rd = route(b, n, npad, k, sms=_sm_count(), clusters=_cluster_capacity())
     fam = rd["kernel"]
     tpl = tuple(rd["tpl"])
     rt = rd["rt"]
@@ -2219,7 +2276,7 @@ def _run_impl(logits, pre_idx, n_valid, indices, ws, values=None):
                 values[:, n:] = torch.finfo(_F32).min  # -FLT_MAX pad
         return
 
-    key = (b, n, npad, k, _arch_token(), _sm_count())
+    key = (b, n, npad, k, _arch_token(), _sm_count(), _cluster_capacity())
     lc = _LAUNCH_CACHE.get(key)
     if lc is None:
         lc = _build_launcher(b, n, npad, k)
@@ -2647,7 +2704,10 @@ def run_varlen(
                 vals.copy_(lg.gather(1, idx64.clamp_min(0).clamp_max(npad - 1)))
                 vals.masked_fill_(idx < 0, torch.finfo(_F32).min)
             return
-        key = (num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, _arch_token(), _sm_count())
+        key = (
+            num_rows, npad, k, n_env, nn, cr, hint_free, page_shift, _arch_token(), _sm_count(),
+            _cluster_capacity(),
+        )
         lc = _VARLEN_CACHE.get(key)
         if lc is None:
             if _is_capturing():
@@ -2846,9 +2906,15 @@ def warmup_varlen(
     r = nn
     r_max = req_rows[-1]
     sms = _sm_count()
+    clusters = _cluster_capacity()
     while r <= r_max:
         plan_free = route(
-            r, max(min(n_env_c, npad_c), int(top_k) + 1), npad_c, int(top_k), sms=sms
+            r,
+            max(min(n_env_c, npad_c), int(top_k) + 1),
+            npad_c,
+            int(top_k),
+            sms=sms,
+            clusters=clusters,
         )
         if plan_free["kernel"] == "reg_clus":
             ekey = (
