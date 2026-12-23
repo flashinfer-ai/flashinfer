@@ -111,6 +111,15 @@
       ],
       "dtype": "bfloat16"
     },
+    "out_fp32": {
+      "shape": [
+        "num_tokens",
+        "num_q_heads",
+        "head_dim"
+      ],
+      "dtype": "float32",
+      "optional": true
+    },
     "lse": {
       "shape": [
         "num_q_heads",
