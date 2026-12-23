@@ -571,6 +571,8 @@ def trtllm_gen_fused_moe_build_inputs(
         jit_env.FLASHINFER_CSRC_DIR
         / "fused_moe/trtllm_backend/trtllm_fused_moe_routing_llama4.cu",
         jit_env.FLASHINFER_CSRC_DIR
+        / "fused_moe/trtllm_backend/trtllm_fused_moe_routing_minimax2_single_cta.cu",
+        jit_env.FLASHINFER_CSRC_DIR
         / "fused_moe/trtllm_backend/trtllm_fused_moe_routing_custom_block.cu",
         jit_env.FLASHINFER_CSRC_DIR
         / "fused_moe/trtllm_backend/trtllm_fused_moe_routing_custom_cluster.cu",
@@ -673,6 +675,8 @@ def gen_trtllm_gen_routing_module() -> JitSpec:
             / "fused_moe/trtllm_backend/trtllm_fused_moe_routing_deepseek.cu",
             jit_env.FLASHINFER_CSRC_DIR
             / "fused_moe/trtllm_backend/trtllm_fused_moe_routing_llama4.cu",
+            jit_env.FLASHINFER_CSRC_DIR
+            / "fused_moe/trtllm_backend/trtllm_fused_moe_routing_minimax2_single_cta.cu",
             jit_env.FLASHINFER_CSRC_DIR
             / "fused_moe/trtllm_backend/trtllm_fused_moe_routing_custom_block.cu",
             jit_env.FLASHINFER_CSRC_DIR
