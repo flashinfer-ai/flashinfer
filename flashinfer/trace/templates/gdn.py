@@ -250,89 +250,13 @@ gated_delta_rule_decode_trace = TraceTemplate(
 
 @torch.no_grad()
 def _gdn_prefill_reference(q, k, v, state, A_log, a, dt_bias, b, cu_seqlens, scale):
-    """
-    Gated Delta Net prefill reference implementation (k-last layout).
-
-    State layout: [H, V, K] (k-last, K dimension at the end)
-
-    Gate computation:
-    g = exp(-exp(A_log) * softplus(a + dt_bias))
-    beta = sigmoid(b)
-
-    Delta rule update:
-    state_new = g * state_old + k^T @ (beta * v + (1-beta) * k @ state_old) - k^T @ (k @ state_old)
-    output = scale * q @ state_new
-    """
-    total_seq_len, num_q_heads, head_size = q.shape
-    num_v_heads = v.shape[1]
-    num_k_heads = k.shape[1]
-    num_sab_heads = max(num_q_heads, num_v_heads)
-    num_seqs = cu_seqlens.size(0) - 1
-    device = q.device
-
-    if scale is None or scale == 0.0:
-        scale = 1.0 / math.sqrt(head_size)
-
-    x = a.float() + dt_bias.float()  # [total_seq_len, HV]
-    g = torch.exp(-torch.exp(A_log.float()) * F.softplus(x))  # [total_seq_len, HV]
-    beta = torch.sigmoid(b.float())  # [total_seq_len, HV]
-
-    q_exp = q.repeat_interleave(num_v_heads // num_q_heads, dim=1)
-    k_exp = k.repeat_interleave(num_v_heads // num_k_heads, dim=1)
-
-    output = torch.zeros(
-        (total_seq_len, num_sab_heads, head_size), dtype=torch.bfloat16, device=device
+    """Replay the default trace's precomputed linear gates and return both outputs."""
+    # The default trace always returns its final state in fp32.
+    if state is not None:
+        state = state.float()
+    return _gdn_prefill_gates_reference(
+        q, k, v, state, A_log, a, dt_bias, b, cu_seqlens, scale, output_final_state=True
     )
-    new_state = torch.zeros(
-        (num_seqs, num_sab_heads, head_size, head_size),
-        dtype=torch.float32,
-        device=device,
-    )
-
-    for seq_idx in range(num_seqs):
-        seq_start = int(cu_seqlens[seq_idx].item())
-        seq_end = int(cu_seqlens[seq_idx + 1].item())
-        seq_len = seq_end - seq_start
-        if seq_len <= 0:
-            continue
-
-        if state is not None:
-            state_HKV = (
-                state[seq_idx].clone().float().transpose(-1, -2)
-            )  # [H,V,K] -> [H,K,V]
-        else:
-            state_HKV = torch.zeros(
-                (num_sab_heads, head_size, head_size),
-                dtype=torch.float32,
-                device=device,
-            )
-
-        for i in range(seq_len):
-            t = seq_start + i
-            q_H1K = q_exp[t].unsqueeze(1).float()
-            k_H1K = k_exp[t].unsqueeze(1).float()
-            v_H1V = v[t].unsqueeze(1).float()
-            g_H11 = g[t].unsqueeze(1).unsqueeze(2)
-            beta_H11 = beta[t].unsqueeze(1).unsqueeze(2)
-
-            old_state_HKV = g_H11 * state_HKV
-            old_v_H1V = q_H1K.float() @ old_state_HKV  # reuse shape pattern
-            old_v_H1V = k_H1K @ old_state_HKV
-            new_v_H1V = beta_H11 * v_H1V + (1 - beta_H11) * old_v_H1V
-            state_remove = torch.einsum(
-                "hkl,hlv->hkv", k_H1K.transpose(-1, -2), old_v_H1V
-            )
-            state_update = torch.einsum(
-                "hkl,hlv->hkv", k_H1K.transpose(-1, -2), new_v_H1V
-            )
-            state_HKV = old_state_HKV - state_remove + state_update
-
-            o_H1V = scale * (q_H1K @ state_HKV)
-            output[t] = o_H1V.squeeze(1).to(torch.bfloat16)
-
-        new_state[seq_idx] = state_HKV.transpose(-1, -2)  # [H,K,V] -> [H,V,K]
-
-    return output, new_state
 
 
 def _gdn_prefill_init(
@@ -456,7 +380,8 @@ _gdn_prefill_default_trace = TraceTemplate(
         "a": Tensor(
             ["total_seq_len", "num_v_heads"],
             param="g",
-            description="Precomputed gate values (g = exp(-exp(A_log) * softplus(a + dt_bias))).",
+            optional=True,
+            description="Precomputed linear decay gate. Defaults to ones.",
         ),
         "dt_bias": Tensor(
             ["num_v_heads"],
@@ -466,7 +391,8 @@ _gdn_prefill_default_trace = TraceTemplate(
         "b": Tensor(
             ["total_seq_len", "num_v_heads"],
             param="beta",
-            description="Update gate values (beta = sigmoid(b)).",
+            optional=True,
+            description="Precomputed update gate. Defaults to ones.",
         ),
         "cu_seqlens": Tensor(
             ["len_cu_seqlens"],
@@ -481,7 +407,7 @@ _gdn_prefill_default_trace = TraceTemplate(
     outputs={
         "output": Tensor(
             ["total_seq_len", "num_v_heads", "head_size"],
-            dtype="bfloat16",
+            dtype_from="q",
             description="Attention output. Shape follows num_v_heads in GVA mode.",
         ),
         "new_state": Tensor(
@@ -583,6 +509,11 @@ def _gdn_prefill_gates_reference(
     return output, final if output_final_state else None
 
 
+_gdn_prefill_reference._trace_reference_dependencies = (  # type: ignore[attr-defined]
+    _gdn_prefill_gates_reference,
+)
+
+
 def _gdn_prefill_gates_init(
     *,
     total_seq_len: int,
@@ -647,6 +578,8 @@ _gdn_prefill_gates_trace.axes["num_o_heads"] = Const(
 cast(Const, _gdn_prefill_gates_trace.axes["num_q_heads"]).abbrev = "q"
 cast(Const, _gdn_prefill_gates_trace.axes["num_k_heads"]).abbrev = "k"
 for _name in ("a", "b"):
+    # The transformed template infers num_o_heads from its gate tensors.
+    cast(Tensor, _gdn_prefill_gates_trace.inputs[_name]).optional = False
     cast(Tensor, _gdn_prefill_gates_trace.inputs[_name]).dim_names = [
         "total_seq_len",
         "num_o_heads",
@@ -664,7 +597,6 @@ cast(Tensor, _gdn_prefill_gates_trace.outputs["output"]).dim_names = [
     "num_o_heads",
     "head_size",
 ]
-cast(Tensor, _gdn_prefill_gates_trace.outputs["output"]).dtype_from = "q"
 _gdn_prefill_gates_trace.outputs["new_state"] = Tensor(
     ["state_pool_rows", "num_o_heads", "head_size", "head_size"],
     optional=True,

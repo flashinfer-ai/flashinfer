@@ -91,6 +91,50 @@ def test_invalid_gate_metadata(problem):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("definition_source", ["generated", "checked_in"])
+@pytest.mark.parametrize("alpha,beta", [(0.5, 0.25), (None, 0.0), (None, None)])
+def test_default_trace_replays_precomputed_gates(definition_source, alpha, beta):
+    # Two sequences, the first empty. With q=k=1, a single update is
+    # (1 - beta) * alpha * previous + beta * value.
+    q = torch.ones(1, 1, 1, dtype=torch.bfloat16)
+    v = torch.full_like(q, 6)
+    state = torch.tensor([3.0, 8.0], dtype=torch.bfloat16).reshape(2, 1, 1, 1)
+    cu = torch.tensor([0, 0, 1], dtype=torch.int64)
+    g = None if alpha is None else torch.tensor([[alpha]])
+    b = None if beta is None else torch.tensor([[beta]])
+    if definition_source == "generated":
+        definition = chunk_gated_delta_rule.fi_trace(
+            q=q,
+            k=q,
+            v=v,
+            initial_state=state,
+            g=g,
+            beta=b,
+            cu_seqlens=cu,
+            output_final_state=True,
+        )
+    else:
+        path = (
+            Path(__file__).parents[2]
+            / "trace/fi_trace_out/gdn_prefill_qk4_v8_d128.json"
+        )
+        definition = json.loads(path.read_text())
+
+    namespace = {}
+    exec(definition["reference"], namespace)
+    output, final = namespace["_gdn_prefill_reference"](
+        q, q, v, state, None, g, None, b, cu, None
+    )
+    decay = 1.0 if alpha is None else alpha
+    update = 1.0 if beta is None else beta
+    expected = (1 - update) * decay * 8 + update * 6
+    torch.testing.assert_close(output, torch.full_like(q, expected))
+    torch.testing.assert_close(final.flatten(), torch.tensor([3.0, expected]))
+    assert definition["inputs"]["a"]["optional"]
+    assert definition["inputs"]["b"]["optional"]
+
+
+@pytest.mark.cpu_only
 def test_transformed_trace_preserves_default_definition_and_runs_standalone():
     default = gdn_prefill_trace()
     transformed = gdn_prefill_trace(use_gate_in_kernel=True)
