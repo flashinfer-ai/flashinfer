@@ -994,6 +994,9 @@ class TestSaveKeepsAnotherWritersEntry:
             def legacy_cache_key_extras(self, inputs):
                 return ((),)
 
+            def validate_cached_tactic(self, inputs, tactic):
+                return True
+
         runner = LegacyAliasRunner()
         inputs = [torch.zeros(10, 20)]
         legacy_key = AutoTuner._get_cache_key(
@@ -1037,6 +1040,15 @@ class TestSaveKeepsAnotherWritersEntry:
 
         # v2 managed store
         root = tmp_path / "v2_cache"
+
+        def replay_after_restart():
+            restarted = self._process()
+            with autotune_v2(mode="replay", cache_root=root):
+                hit, _, tactic, _ = restarted.search_cache(
+                    "op1", [runner], self.PROFILE, _TUNING_CONFIG, inputs=inputs
+                )
+            return hit, tactic
+
         tuner = self._process()
         with autotune_v2(mode="tune", cache_root=root):
             store = tuner._active_managed_store
@@ -1047,6 +1059,11 @@ class TestSaveKeepsAnotherWritersEntry:
                 1,
                 key_fields=legacy_key.key_fields,
             )
+        # The stored entry is served until it is retired.
+        assert replay_after_restart() == (True, 1)
+
+        tuner = self._process()
+        with autotune_v2(mode="tune", cache_root=root):
             tuner._discard_profile_cache(
                 "op1",
                 [runner],
@@ -1055,12 +1072,7 @@ class TestSaveKeepsAnotherWritersEntry:
                 inputs,
                 record_group_rejection=True,
             )
-
-        restarted = self._process()
-        with autotune_v2(mode="replay", cache_root=root):
-            hit, _, _, _ = restarted.search_cache(
-                "op1", [runner], self.PROFILE, _TUNING_CONFIG, inputs=inputs
-            )
+        hit, _ = replay_after_restart()
         assert not hit
 
     @pytest.mark.cpu_only
@@ -1141,6 +1153,165 @@ class TestSaveKeepsAnotherWritersEntry:
         with open(f7) as f:
             assert json.load(f)[ns_key] == {"inner_only": {"k": 1}}
 
+    @staticmethod
+    def _namespaces(path):
+        with open(path) as f:
+            return json.load(f)[autotuner_module._NAMESPACED_RECORDS_KEY]
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("inner_tune", [True, False])
+    def test_nested_context_for_same_path_keeps_pending_namespaces(
+        self, tmp_path, monkeypatch, inner_tune
+    ):
+        """Re-entering the same cache path keeps the outer context's unsaved
+        records, whether or not the inner context saves the file itself."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        path = str(tmp_path / "cache.json")
+        tuner = self._process()
+        with autotune(True, cache=path):
+            tuner.publish_namespaced_records("outer", {"k": 1})
+            tuner.publish_namespaced_records("both", {"k": 1})
+            with autotune(inner_tune, cache=path):
+                assert tuner.get_namespaced_records("outer") == {"k": 1}
+                tuner.publish_namespaced_records("both", {"k": 2})
+            assert tuner.get_namespaced_records("both") == {"k": 2}
+        assert self._namespaces(path) == {"outer": {"k": 1}, "both": {"k": 2}}
+
+    @pytest.mark.cpu_only
+    def test_alternating_nested_contexts_keep_newest_namespaces(
+        self, tmp_path, monkeypatch
+    ):
+        """In A -> B -> A -> B nesting, leaving a context must not write the
+        enclosing context's older records over a newer save of the same path."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b = str(tmp_path / "a.json"), str(tmp_path / "b.json")
+        tuner = self._process()
+        with autotune(True, cache=a):
+            tuner.publish_namespaced_records("ns", {"k": "a1"})
+            tuner.publish_namespaced_records("outer_a", {"k": 1})
+            with autotune(True, cache=b):
+                tuner.publish_namespaced_records("ns", {"k": "b1"})
+                with autotune(True, cache=a):
+                    assert tuner.get_namespaced_records("ns") == {"k": "a1"}
+                    tuner.publish_namespaced_records("ns", {"k": "a2"})
+                    with autotune(True, cache=b):
+                        assert tuner.get_namespaced_records("ns") == {"k": "b1"}
+                        tuner.publish_namespaced_records("ns", {"k": "b2"})
+                    assert self._namespaces(b) == {"ns": {"k": "b2"}}
+                    assert tuner.get_namespaced_records("ns") == {"k": "a2"}
+                assert self._namespaces(a) == {"ns": {"k": "a2"}, "outer_a": {"k": 1}}
+                assert tuner.get_namespaced_records("ns") == {"k": "b2"}
+            assert tuner.get_namespaced_records("ns") == {"k": "a2"}
+        assert self._namespaces(a) == {"ns": {"k": "a2"}, "outer_a": {"k": 1}}
+        assert self._namespaces(b) == {"ns": {"k": "b2"}}
+
+        # A publish after the nested contexts exit is the newest one.
+        with autotune(True, cache=a):
+            with autotune(True, cache=b), autotune(True, cache=a):
+                tuner.publish_namespaced_records("ns", {"k": "a3"})
+            tuner.publish_namespaced_records("ns", {"k": "a4"})
+        assert self._namespaces(a)["ns"] == {"k": "a4"}
+
+        # Records published in a nested replay context, which does not save,
+        # are saved by the enclosing tuning context for that path.
+        with (
+            autotune(True, cache=a),
+            autotune(True, cache=b),
+            autotune(False, cache=a),
+        ):
+            tuner.publish_namespaced_records("ns", {"k": "a5"})
+        assert self._namespaces(a)["ns"] == {"k": "a5"}
+
+    @pytest.mark.cpu_only
+    def test_nested_context_error_keeps_enclosing_namespaces(
+        self, tmp_path, monkeypatch
+    ):
+        """An error in the body of a nested context, or while it loads its
+        file, leaves the enclosing contexts' records intact."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b = str(tmp_path / "a.json"), str(tmp_path / "b.json")
+        tuner = self._process()
+        with autotune(True, cache=a):
+            tuner.publish_namespaced_records("ns", {"k": 1})
+            tuner.publish_namespaced_records("outer", {"k": 1})
+            with (
+                pytest.raises(ValueError, match="body"),
+                autotune(True, cache=b),
+                autotune(True, cache=a),
+            ):
+                tuner.publish_namespaced_records("ns", {"k": 2})
+                raise ValueError("body")
+            assert tuner.get_namespaced_records("ns") == {"k": 2}
+
+            with open(b, "w") as f:
+                f.write("not json")
+            with pytest.raises(json.JSONDecodeError), autotune(True, cache=b):
+                pass
+            assert tuner.get_namespaced_records("ns") == {"k": 2}
+            assert not tuner._suspended_namespaces
+        assert self._namespaces(a) == {"ns": {"k": 2}, "outer": {"k": 1}}
+
+    @pytest.mark.cpu_only
+    def test_nested_context_does_not_hide_another_writer(self, tmp_path, monkeypatch):
+        """Unsaved records carried into a nested context for the same path are
+        still checked against the file generation the outer context loaded."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        path = str(tmp_path / "cache.json")
+        writer = self._process()
+        writer.publish_namespaced_records("ns", {"k": 0})
+        writer.save_configs(path)
+
+        tuner = self._process()
+        with (
+            pytest.raises(RuntimeError, match="changed after it was loaded"),
+            autotune(True, cache=path),
+        ):
+            tuner.publish_namespaced_records("ns", {"k": 1})
+            writer.publish_namespaced_records("ns", {"k": 9})
+            writer.save_configs(path)
+            with autotune(True, cache=path):
+                pass
+        assert self._namespaces(path) == {"ns": {"k": 9}}
+
+    @pytest.mark.cpu_only
+    def test_clear_cache_in_nested_context_drops_enclosing_namespaces(
+        self, tmp_path, monkeypatch
+    ):
+        """Records cleared inside a nested context do not come back when it
+        exits; only what is published after the clear is saved."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b = str(tmp_path / "a.json"), str(tmp_path / "b.json")
+        tuner = self._process()
+        with autotune(True, cache=a):
+            tuner.publish_namespaced_records("cleared", {"k": 1})
+            with autotune(True, cache=b):
+                tuner.publish_namespaced_records("cleared", {"k": 1})
+                tuner.clear_cache()
+                tuner.publish_namespaced_records("inner", {"k": 2})
+            assert tuner.get_namespaced_records("cleared") == {}
+            tuner.publish_namespaced_records("outer", {"k": 3})
+        assert self._namespaces(a) == {"outer": {"k": 3}}
+        assert self._namespaces(b) == {"inner": {"k": 2}}
+
+        # Records published after a clear in a replay context can be saved by
+        # a nested tuning context for the same path.
+        with autotune(True, cache=a), autotune(False, cache=b):
+            tuner.clear_cache()
+            tuner.publish_namespaced_records("inner", {"k": 4})
+            with autotune(True, cache=b):
+                pass
+        assert self._namespaces(b) == {"inner": {"k": 4}}
+
     @pytest.mark.cpu_only
     def test_clear_cache_inside_context_allows_namespaced_save(
         self, tmp_path, monkeypatch
@@ -1211,6 +1382,32 @@ class TestSaveKeepsAnotherWritersEntry:
         saver._blocklist.load(str(listing))
         saver.save_configs(path2)
         assert self._saved(path2) == {self._key("op2"): 5}
+
+    @pytest.mark.cpu_only
+    def test_permitted_entry_replaces_blocklisted_one_on_save(self, tmp_path):
+        """A permitted entry loaded from another file replaces the one the
+        blocklist drops from this file, but a key another writer removed from
+        this file stays removed."""
+        path, other = str(tmp_path / "cache.json"), str(tmp_path / "other.json")
+        listing = tmp_path / "blocklist.json"
+        listing.write_text(json.dumps({"invalid_tactics": {"op1::FakeRunnerA": [1]}}))
+        self._save(self._process(), other, "op1", 2)
+
+        for removed_by_another_writer in (False, True):
+            tuner = self._process()
+            self._save(tuner, path, "op1", 1)
+            assert tuner.load_configs(path)
+            assert tuner.load_configs(other)
+            tuner._blocklist.load(str(listing))
+            if removed_by_another_writer:
+                with open(path) as f:
+                    data = json.load(f)
+                del data[self._key("op1")]
+                with open(path, "w") as f:
+                    json.dump(data, f)
+            tuner.save_configs(path)
+            expected = {} if removed_by_another_writer else {self._key("op1"): 2}
+            assert self._saved(path) == expected
 
 
 # ---------------------------------------------------------------------------
