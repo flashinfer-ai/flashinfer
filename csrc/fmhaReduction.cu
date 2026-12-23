@@ -302,9 +302,11 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2)
     }
 
     // Update the sums with the attention sink value.
+    bool sinkDominated{false};
+    float dominatingSinkVal{0.f};
     if (attentionSinksPtr != nullptr) {
-      float const sinkScaled =
-          static_cast<float>(attentionSinksPtr[localHeadIdxO] * flashinfer::math::log2e_d);
+      float const sinkVal = attentionSinksPtr[localHeadIdxO];
+      float const sinkScaled = static_cast<float>(sinkVal * flashinfer::math::log2e_d);
       float const maxValScaled = (sumVal > 0.f) ? (maxVal * softmaxScaleLog2) : -INFINITY;
       // Multiply the attention sink value by 448.f if the MMA data type is e4m3 as the sum value
       // has also included the 448.f quantization scale.
@@ -319,7 +321,8 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2)
             mul(f2, f2, rescale2);
           }
         }
-        maxVal = (softmaxScaleLog2 > 0.f) ? (sinkScaled / softmaxScaleLog2) : maxVal;
+        sinkDominated = true;
+        dominatingSinkVal = sinkVal;
         sumVal += sinkWeight;
       } else if (sinkScaled > -INFINITY) {
         float attentionSinkVal = exp2f(sinkScaled - maxValScaled);
@@ -334,8 +337,12 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2)
       float softmaxScale = (softmaxScaleLog2 * (1.f / flashinfer::math::log2e_d));
       // The sumScale to unscale the 448.f quantization scale from P.
       float sumScale = IsE4m3Bmm ? (1.f / 448.f) : 1.f;
+      // Store the dominating sink value directly without dividing/multiplying by softmaxScaleLog2
+      // so zero or subnormal scales neither drop the sink reference nor overflow to +inf.
+      float finalMax =
+          sinkDominated ? dominatingSinkVal : (sumVal > 0.f ? maxVal * softmaxScale : -FLT_MAX);
       // The final max and sum values.
-      float2 stats{maxVal * softmaxScale, sumVal * sumScale};
+      float2 stats{finalMax, sumVal * sumScale};
       // Store the final max and sum values to global memory.
       reinterpret_cast<float2*>(softmaxStatsPtr)[softmaxStatsRowIdx] = stats;
     }
