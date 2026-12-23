@@ -1257,7 +1257,7 @@ class TpMoELayer:
             and t_sel <= 32
         ):
             return False
-        if weights is None or weights is self.w:
+        if weights is None:
             return bool(self._w4a8_weights_ok)
         if self.world > 1 and (
             getattr(self, "_any_rank_padded", False)
@@ -1617,11 +1617,30 @@ class TpMoELayer:
         return self.status()[1]
 
     def reset(self) -> None:
-        """Clear sticky LSA fault state and scratch accumulators on explicit recovery."""
+        """Clear sticky LSA fault state and scratch accumulators after collective epoch check."""
         if self._closed or self._closing:
             raise RuntimeError("TpMoELayer is closed or closing")
         if torch.cuda.is_available():
             torch.cuda.synchronize(self.device)
+        lsa_ep = 0
+        w4a8_ep = 0
+        if self._lsa_buf is not None:
+            off = self._lsa_offsets[7]
+            ctr = self._lsa_buf[off : off + 16 * 4].view(torch.int32)
+            lsa_ep = int(ctr[5].item())
+        if self._w4a8_buf is not None:
+            off = self._w4a8_offsets[13]
+            ctr = self._w4a8_buf[off : off + 16 * 4].view(torch.int32)
+            w4a8_ep = int(ctr[5].item())
+        if self.world > 1 and dist.is_initialized():
+            my_eps = (lsa_ep, w4a8_ep)
+            all_eps: list[tuple[int, int] | None] = [None] * self.world
+            dist.all_gather_object(all_eps, my_eps, group=self.group)
+            if len({ep for ep in all_eps if ep is not None}) != 1:
+                raise RuntimeError(
+                    f"TpMoELayer cannot reset safely after epoch divergence across ranks "
+                    f"(epochs={all_eps}); call destroy() and recreate the layer."
+                )
         for attr in ("_acc", "_tokcnt", "_f1cnt", "_gmap", "_w4a8_gmap"):
             buf = getattr(self, attr, None)
             if isinstance(buf, torch.Tensor):
@@ -1630,10 +1649,12 @@ class TpMoELayer:
             off = self._lsa_offsets[7]
             ctr = self._lsa_buf[off : off + 16 * 4].view(torch.int32)
             ctr[2] = 0
+            ctr[3] = 0
         if self._w4a8_buf is not None:
             off = self._w4a8_offsets[13]
             ctr = self._w4a8_buf[off : off + 16 * 4].view(torch.int32)
             ctr[3] = 0
+            ctr[9] = 0
         if torch.cuda.is_available():
             torch.cuda.synchronize(self.device)
         if self.world > 1 and dist.is_initialized():

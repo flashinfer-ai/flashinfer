@@ -201,3 +201,34 @@ def test_tp_destroy_state_machine_and_w4a8_fastpath_agreement() -> None:
     assert layer._closed is True and layer._closing is False
     with pytest.raises(RuntimeError, match="closed or closing"):
         layer.forward(None, None, None, None)
+
+
+def test_w4a8_fastpath_no_object_identity_divergence() -> None:
+    import copy
+
+    w = types.SimpleNamespace(w2_unpadded=object(), w2_scale_unpadded=object())
+    dummy: Any = types.SimpleNamespace(
+        world=4,
+        w=w,
+        I_full=1152,
+        I_real=288,
+        I_pad=320,
+        _w4a8_buf=object(),
+        prefer_w4a8_fastpath=True,
+        _any_rank_padded=True,
+        _w4a8_weights_ok=True,
+        _local_weights_support_w4a8_fastpath=lambda _w: True,
+    )
+    # Default bound weights (weights=None) uses collectively agreed _w4a8_weights_ok.
+    assert (
+        Sm120FusedTpMoELayer._use_w4a8_fastpath(dummy, ActDtype.kFP8, 16, weights=None)
+        is True
+    )
+    # Explicit per-call weight overrides on padded splits must be identical regardless of object identity.
+    r_same = Sm120FusedTpMoELayer._use_w4a8_fastpath(
+        dummy, ActDtype.kFP8, 16, weights=w
+    )
+    r_copy = Sm120FusedTpMoELayer._use_w4a8_fastpath(
+        dummy, ActDtype.kFP8, 16, weights=copy.copy(w)
+    )
+    assert r_same is False and r_copy is False
