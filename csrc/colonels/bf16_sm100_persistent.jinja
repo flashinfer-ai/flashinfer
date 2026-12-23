@@ -3,7 +3,7 @@
 moe_sm100_persistent::dispatch_stages<
         {{ config.BM }},
         {{ config.BN }},
-        {{ config.WN }},
+        {{ config.CLUSTERS }},
         {{ config.RED_STORE }},
         moe_activation::Kind::{{ config.ACTIVATION }}
     >(
@@ -25,6 +25,7 @@ moe_sm100_persistent::dispatch_stages<
         block_m,
         scaling_factor,
         moe_activation::make_params<moe_activation::Kind::{{ config.ACTIVATION }}>(activation_params),
+        enable_pdl,
         stream
     );
 }

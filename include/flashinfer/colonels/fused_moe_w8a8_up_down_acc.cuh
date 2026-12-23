@@ -72,15 +72,14 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1, 1) void fused_moe_w8a8_wgmma_up
     const __grid_constant__ CUtensorMap tensor_map_w2, const float* __restrict__ w2_scale,
     __nv_bfloat16* __restrict__ out, const int* __restrict__ sorted_token_ids,
     const int* __restrict__ expert_ids, const int* __restrict__ num_tokens_post_padded,
-    const float* __restrict__ topk_weights, const int top_k, int M, int N, int K,
+    ColonelsRoutingWeights topk_weights, const int top_k, int M, int N, int K,
     float scaling_factor) {
   // Hopper kernels share a fatbin with Blackwell kernels.
 #if IS_SM90A
+  cudaTriggerProgrammaticLaunchCompletion();
   constexpr int CONSUMER_THREADS = WN * 32;
   constexpr int WARPGROUPS = WN / 4;
   const int32_t warpM = blockIdx.y + blockIdx.z * gridDim.y;
-  if (warpM >= num_tokens_post_padded[0] / BM) return;
-  const int exp_idx = expert_ids[warpM];
 
   // TODO should not be hardcoded
   constexpr int block_shape[2] = {128, 128};
@@ -151,6 +150,10 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1, 1) void fused_moe_w8a8_wgmma_up
     }
   }
   __syncthreads();
+
+  if (warpM >= wait_for_routing(num_tokens_post_padded) / BM) return;
+  const int exp_idx = expert_ids[warpM];
+
   auto consumer_sync = [&]() { asm volatile("bar.sync 0, %0;\n" ::"n"(CONSUMER_THREADS)); };
 
   const int n_stages_up = K / block_shape[0];
@@ -182,10 +185,10 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1, 1) void fused_moe_w8a8_wgmma_up
       if (i < XS) {
         int tdest = sorted_token_ids[warpM * BM + r * (PRODUCER_THREADS / 8) + producer_tid / 8];
         tsrc[r] = tdest / top_k;
-        if (producer_tid % 8 == 0 && tsrc[r] < M && i < XS) {
+        if (!topk_weights.narrow && producer_tid % 8 == 0 && tsrc[r] < M) {
           uint32_t smem =
               __cvta_generic_to_shared(&topk_scales[r * (PRODUCER_THREADS / 8) + producer_tid / 8]);
-          CP_ASYNC_CG4(smem, topk_weights + tdest, 4);
+          CP_ASYNC_CG4(smem, static_cast<const float*>(topk_weights.data) + tdest, 4);
         }
       }
       i += PRODUCER_THREADS * TO;
@@ -304,6 +307,16 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1, 1) void fused_moe_w8a8_wgmma_up
     for (int i = 0; i < STAGES; i++) arrive(&bar[STAGES + i]);
 
     int smem_stage = 0;
+    // Overlap direct BF16 loads with UP. Producers stage FP32 weights with cp.async.
+    float routing_weights[TPT];
+    if (topk_weights.narrow) {
+      for (int t = 0; t < TPT; ++t) {
+        int row = (t / 2) * 8 + (lane_id % 4) * 2 + t % 2;
+        int route = sorted_token_ids[warpM * BM + row];
+        routing_weights[t] = route >= 0 && route < M * top_k ? topk_weights[route] : 0.0f;
+      }
+    }
+
     for (int compute_stage = 0; compute_stage < n_stages_up; compute_stage += 1) {
       if (smem_stage == STAGES) {
         p ^= 1;
@@ -443,12 +456,18 @@ __launch_bounds__(WN * 32 + PRODUCER_THREADS, 1, 1) void fused_moe_w8a8_wgmma_up
       }
     }
 
+    if (!topk_weights.narrow) {
+      for (int t = 0; t < TPT; t += 2) {
+        int token_idx = (t / 2) * 8 + (lane_id % 4) * 2;
+        const float2 topk_w = *reinterpret_cast<const float2*>(&topk_scales[token_idx]);
+        routing_weights[t] = topk_w.x;
+        routing_weights[t + 1] = topk_w.y;
+      }
+    }
     for (int t = 0; t < TPT; t += 2) {
-      int token_idx = (t / 2) * 8 + (lane_id % 4) * 2;
-      const float2 topk_w = *reinterpret_cast<const float2*>(&topk_scales[token_idx]);
       for (int quant = 0; quant < QUANTS_TOTAL; quant++) {
-        token_scale[quant][t / 2][0] *= topk_w.x * scaling_factor;
-        token_scale[quant][t / 2][1] *= topk_w.y * scaling_factor;
+        token_scale[quant][t / 2][0] *= routing_weights[t] * scaling_factor;
+        token_scale[quant][t / 2][1] *= routing_weights[t + 1] * scaling_factor;
       }
     }
 
@@ -568,9 +587,9 @@ template <int BM, int BN, int WN, int STAGES, bool DB_STORE>
 bool launch_fused_moe_kernel_up_down_acc_impl(
     const fp8* x, const float* x_scale, fp8* w, const float* w_scale, fp8* w2,
     const float* w2_scale, __nv_bfloat16* out, const int* sorted_token_ids, const int* expert_ids,
-    const int* num_tokens_post_padded, const float* topk_weights, const int top_k, int M, int N,
-    int K, int num_experts, int sorted_num, int block_m, float scaling_factor,
-    cudaStream_t stream) {
+    const int* num_tokens_post_padded, ColonelsRoutingWeights topk_weights, const int top_k, int M,
+    int N, int K, int num_experts, int sorted_num, int block_m, float scaling_factor,
+    bool enable_pdl, cudaStream_t stream) {
   constexpr int BK = 128;
   constexpr int PRODUCER_THREADS = 128;
   if (K <= 0 || K % (2 * BK) || N <= 0 || N % 256 || N % (BN * WN)) return false;
@@ -604,9 +623,9 @@ bool launch_fused_moe_kernel_up_down_acc_impl(
     cudaDeviceGetAttribute(&max_smem_real, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
     assert(max_smem_real == SM90_MAX_SMEM);
 
-    gpuErrchk(cudaFuncSetAttribute(
-        fused_moe_w8a8_wgmma_up_down_acc_kernel<BM, BK, BN, WN, STAGES, PRODUCER_THREADS, DB_STORE>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, sMemSize));
+    auto kernel =
+        fused_moe_w8a8_wgmma_up_down_acc_kernel<BM, BK, BN, WN, STAGES, PRODUCER_THREADS, DB_STORE>;
+    gpuErrchk(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, sMemSize));
 
     constexpr int TILES_UP = BN * WN / 256;
     constexpr int TILES_DOWN = BN * WN / 256;
@@ -660,11 +679,12 @@ bool launch_fused_moe_kernel_up_down_acc_impl(
           CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     }
 
-    fused_moe_w8a8_wgmma_up_down_acc_kernel<BM, BK, BN, WN, STAGES, PRODUCER_THREADS, DB_STORE>
-        <<<dimGrid, dimBlock, sMemSize, stream>>>(
-            x, x_scale, tensor_map_w, w_scale, tensor_map_w2, w2_scale, out, sorted_token_ids,
-            expert_ids, num_tokens_post_padded, topk_weights, top_k, M, N, K, scaling_factor);
-    gpuErrchk(cudaGetLastError());
+    auto attr = colonels_pdl_attribute(enable_pdl);
+    cudaLaunchConfig_t config{dimGrid, dimBlock, sMemSize, stream, &attr, 1};
+    gpuErrchk(cudaLaunchKernelEx(&config, kernel, x, x_scale, tensor_map_w, w_scale, tensor_map_w2,
+                                 w2_scale, out, sorted_token_ids, expert_ids,
+                                 num_tokens_post_padded, topk_weights, top_k, M, N, K,
+                                 scaling_factor));
     return true;
   }
   return false;
@@ -675,16 +695,17 @@ bool launch_fused_moe_kernel_up_down_acc(const fp8* x, const float* x_scale, fp8
                                          const float* w_scale, fp8* w2, const float* w2_scale,
                                          __nv_bfloat16* out, const int* sorted_token_ids,
                                          const int* expert_ids, const int* num_tokens_post_padded,
-                                         const float* topk_weights, const int top_k, int M, int N,
-                                         int K, int num_experts, int sorted_num, int block_m,
-                                         float scaling_factor, cudaStream_t stream) {
+                                         ColonelsRoutingWeights topk_weights, const int top_k,
+                                         int M, int N, int K, int num_experts, int sorted_num,
+                                         int block_m, float scaling_factor, bool enable_pdl,
+                                         cudaStream_t stream) {
   if (K <= 0 || K % 256 || N <= 0 || N % 256 || N % (BN * WN)) return false;
   const smem_layout<STAGES, BM, 128, BN, WN, true> layout(K);
   auto launch = [&]<bool DB_STORE>() {
     return launch_fused_moe_kernel_up_down_acc_impl<BM, BN, WN, STAGES, DB_STORE>(
         x, x_scale, w, w_scale, w2, w2_scale, out, sorted_token_ids, expert_ids,
         num_tokens_post_padded, topk_weights, top_k, M, N, K, num_experts, sorted_num, block_m,
-        scaling_factor, stream);
+        scaling_factor, enable_pdl, stream);
   };
   if (layout.total <= SM90_MAX_SMEM) return launch.template operator()<true>();
   return launch.template operator()<false>();
