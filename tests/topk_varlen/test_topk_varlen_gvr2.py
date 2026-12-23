@@ -2696,6 +2696,56 @@ def test_gvr2_route_reg_clus_k2048():
     )  # below the band: register rung as before
 
 
+@pytest.mark.parametrize("k", [512, 1024])
+@pytest.mark.parametrize("batch", [24, 48])
+def test_gvr2_clus_clumped_top_scores(batch, k):
+    """Cluster-split rows whose top scores sit in a few runs of adjacent
+    columns, where the block sample estimates the first rung worst: exact
+    whether or not a row needs a second attempt."""
+    n = 196608
+    gen = torch.Generator(device="cuda").manual_seed(batch + k)
+    scores = torch.randn(batch, n, device="cuda", generator=gen)
+    for i, run in enumerate((16, 64, 256)):  # columns per run, 2k raised per row
+        rows = torch.arange(i, batch, 3, device="cuda")
+        starts = torch.randint(
+            0, n // run, (rows.numel(), 2 * k // run), device="cuda", generator=gen
+        )
+        cols = (starts[..., None] * run + torch.arange(run, device="cuda")).flatten(1)
+        scores[rows[:, None], cols] += 4.0
+    lens = torch.full((batch,), n, dtype=torch.int32, device="cuda")
+    assert _host.route(batch, n, _round64(n), k)["kernel"] == "clus"
+    idx, _ = flashinfer.top_k_varlen(scores, lens, k, backend="gvr_2")
+    idx = idx.long()
+    assert (idx.sort(1).values.diff(dim=1) > 0).all()
+    got = scores.gather(1, idx).sort(1, descending=True).values
+    torch.testing.assert_close(got, scores.topk(k).values, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("batch,n", [(80, 65536), (96, 196608), (160, 131072)])
+def test_gvr2_slab_clumped_top_scores(batch, n):
+    """Unsplit slab rows (one wave of 1024-thread CTAs, and above 148 rows) whose
+    top scores sit in a few runs of adjacent columns: exact whether or not a
+    row needs a second attempt."""
+    k = 512
+    gen = torch.Generator(device="cuda").manual_seed(batch)
+    scores = torch.randn(batch, n, device="cuda", generator=gen)
+    for i, run in enumerate((16, 64, 256)):  # columns per run, 2k raised per row
+        rows = torch.arange(i, batch, 3, device="cuda")
+        starts = torch.randint(
+            0, n // run, (rows.numel(), 2 * k // run), device="cuda", generator=gen
+        )
+        cols = (starts[..., None] * run + torch.arange(run, device="cuda")).flatten(1)
+        scores[rows[:, None], cols] += 4.0
+    lens = torch.full((batch,), n, dtype=torch.int32, device="cuda")
+    p = _host.route(batch, n, _round64(n), k)
+    assert p["kernel"] == "main" and p["rt"]["R"] == 1
+    idx, _ = flashinfer.top_k_varlen(scores, lens, k, backend="gvr_2")
+    idx = idx.long()
+    assert (idx.sort(1).values.diff(dim=1) > 0).all()
+    got = scores.gather(1, idx).sort(1, descending=True).values
+    torch.testing.assert_close(got, scores.topk(k).values, rtol=0, atol=0)
+
+
 @requires_gvr2
 @pytest.mark.parametrize("mode", ["hint_free", "hinted", "paged"])
 @pytest.mark.parametrize("k", [512, 1024])

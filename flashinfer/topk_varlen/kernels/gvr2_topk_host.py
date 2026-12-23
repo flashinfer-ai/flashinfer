@@ -1171,30 +1171,36 @@ def _varlen_launcher(num_rows, npad, k, n_env, next_n, cr, hint_free=False, page
         )
     )
     big = _big_regime(num_rows, r_const, n_route >> 2)
-    # FlashInfer-local: the one-CTA slabs (R == 1) aim at 7k/4, except the
-    # 1024-thread one-wave slab at K = 512, which keeps upstream's 2k (upstream:
-    # 11k/8 at K >= 1024 and 3k/2 below off the big regime, 4k at K >= 1024 on
-    # it). The first threshold is the sample's rank-TGT rung, which keeps about
-    # `aim` values; the sample reads runs of 8 adjacent values, so on real rows,
-    # whose top scores come in runs, its estimate is coarse, and at 1.375-1.5k
-    # the rung kept fewer than k values on 28 of 441 captured DSv4 / V3.2 decode
-    # rows of 8K-262K columns (up to 21% of one layer's rows). Such a row streams
-    # a second time and the one-wave batch waits for it. At 7k/4 none misses and
-    # the staged count stays under 0.6 SCAP. The one-wave slab is the plan of a
-    # launch at a wide capacity at 75-148 rows (33-148 at K = 2048), whatever
-    # its rows; at 4k it staged 2.2x the candidates for no fewer misses (B200,
-    # at 7k/4: 32K-column rows 0.81-0.89x the 4k time with the caches cold,
-    # rows of 16K-524K columns 0.76-0.99x warm). The sample, sfac n / aim
-    # values, grows 2.3x, which costs rows streamed from DRAM at 96-144 rows up
-    # to 1.5% cold and 2.7% behind a warm producer (GLM-5.2 rows of 0.87M-1M
-    # columns). At K = 512 the slab keeps 2k: 7k/4 was slower there on
-    # 131K-column and deep-layer 32K-column rows.
-    aim_base = 2 * k if big and (r_const > 1 or k < 1024) else (7 * k) // 4
-    sfac = (
-        (32 if r_const == 2 else (48 if k > 1024 else 16))
-        if r_const > 1
-        else (64 if k >= 1024 else 32)
-    )
+    # FlashInfer-local sample policy (upstream: aim 2k at K = 512, 11k/8 at
+    # K >= 1024 and 3k/2 below off the big regime, 4k at K >= 1024 on it; sfac 64
+    # at K >= 1024, else 32, for the one-CTA slabs, R == 1). The first threshold
+    # is the rank-TGT value of a sample of sfac * n / aim values, TGT ~ sfac, and
+    # keeps aim * Gamma(TGT) / TGT values, a relative spread of 1 / sqrt(TGT). The
+    # sample reads runs of adjacent values, and top scores of attention rows come
+    # in runs too, so on real rows the spread is wider. A row that keeps fewer than
+    # k streams a second time, and a one-wave launch waits for it. A larger aim
+    # costs less than a larger sfac: time follows the sample size.
+    aim_base = 2 * k if big else (7 * k) // 4
+    sfac = {1: 64, 2: 32}.get(r_const, 48 if k > 1024 else 16)
+    if r_const == 1 and k >= 1024:
+        # 7k/4: upstream's 11k/8 misses on captured rows, and 4k on the one-wave
+        # slab staged more than twice the candidates for no fewer misses. Above
+        # 256K columns in several waves a missed row at the end of the launch cost
+        # 1.5x (256 rows of 1M, K = 2048); 2k is as fast there, and 3% slower on
+        # narrower rows.
+        aim_base = 2 * k if not big and num_rows > 148 and n_kernel > 262144 else (7 * k) // 4
+    elif r_const == 1:
+        # Bands of row length (shared with the kernel, which applies the short ones
+        # to every such row of a wider launch). Up to 32K columns the kernel
+        # spreads the sample over the row, which allows the smaller aim. Longer
+        # rows take one value beyond 148 rows too: a missed row costs a launch of
+        # several waves up to 1.4x when it runs last. Random rows, which hardly
+        # miss, pay 1-2% for it there.
+        num, den, sfac = dev.SLAB_LONG
+        for cols, *band in reversed(dev.SLAB_BANDS):
+            if n_kernel <= cols:
+                num, den, sfac = band
+        aim_base = num * k // den
     amin = 3 * k if r_const == 2 else (7 * k) // 2
     sd_en = _small_row_sample(k, big, r_const, aim_base, hint_free)
     # TSH-floor staging: gate on SPLIT and K only. Gating additionally on
@@ -1515,6 +1521,14 @@ def _prefill_launcher(tier: int, k: int, n_bucket: int, abs_out: bool = False) -
         (4 * k if k >= 1024 else 2 * k) if big else ((11 * k) // 8 if k >= 1024 else (3 * k) // 2)
     )
     sfac = 64 if k >= 1024 else 32
+    # Tier 1 (<= 296 rows: one or two waves) at K < 1024 samples more than
+    # upstream (why: see _varlen_launcher): at 3k/2 and sfac 32 the first rung
+    # misses often enough, on random 8K-16K windows too, that most launches of
+    # 128 rows wait for a row that streams twice.
+    # Tier 2 (many waves) does not stall on a missed row and keeps 3k/2, 32.
+    if tier == 1 and k < 1024:
+        aim_base = (7 * k) // 4
+        sfac = 48
     amin = (7 * k) // 2
     sd_en = 1 if (k > 1024 and not big) else 0
     tail = (aim_base, sfac, amin, sd_en, 0)  # tsh_en=0 (split=False)

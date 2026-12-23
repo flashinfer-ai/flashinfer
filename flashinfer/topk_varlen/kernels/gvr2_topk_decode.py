@@ -160,6 +160,22 @@ IDXM = (1 << IDXB) - 1
 GVR_WS_OFF_OFF = MAXC * 8  # workspace g_off byte offset
 GVR_WS_BUF_OFF = 2048  # workspace g_buf byte offset
 
+# Decode sample policy, FlashInfer-local (reasons: gvr2_topk_host._varlen_launcher):
+# the first rung aims at num / den * K values and is read off a sample of factor sf.
+# The kernels apply the bands per row, the launcher per launch. Defined here
+# because the kernel cache key hashes this file.
+# One-CTA slabs at K < 1024: (columns, num, den, sf) up to 64K columns, then
+# (num, den, sf) of longer rows.
+SLAB_BANDS = ((32768, 11, 5, 48), (65536, 5, 2, 48))
+SLAB_LONG = (3, 1, 40)
+# Cluster kernel: (columns, num, den, sf), then longer rows.
+CLUS_BAND = (65536, 2, 1, 48)
+CLUS_LONG = (4, 1, 40)
+# Rows of at most this many columns read a sample location's float4 at even
+# distance over the row instead of side by side.
+SLAB_SPREAD_COLS = 32768
+CLUS_SPREAD_COLS = 65536
+
 # degenerate-hint sentinels (exact-equality flag values)
 SENT_LO = -3.0e38
 SENT_HI = 3.0e38
@@ -1822,6 +1838,7 @@ class GvrMainKernel:
         # value below is a pure function of `row`, so all R split CTAs of a
         # row (and all threads) compute identical scalars — grid-uniform per
         # row by construction.
+        SPO = cutlass.Int32(1)  # distance of the two float4 of a sample pair
         short = cutlass.Int32(0)
         n_row = cutlass.Int32(0)
         tsh_run = cutlass.Int32(1)
@@ -1956,10 +1973,10 @@ class GvrMainKernel:
             cutlass.Uint32, cute.make_ordered_layout((2,), order=(0,)), byte_alignment=8
         )
         if cutlass.const_expr(self.varlen):
-            # ladder broadcast slots: [0]=SMP [1]=SS2 [2]=TGT [3]=TGT2
+            # ladder broadcast slots: [0]=SMP [1]=SS2 [2]=TGT [3]=TGT2 [4]=SPO
             # (static like s_x4, so dyn_bytes keeps CUDA dispatch parity)
             s_lad = smem.allocate_tensor(
-                cutlass.Int32, cute.make_ordered_layout((4,), order=(0,)), byte_alignment=16
+                cutlass.Int32, cute.make_ordered_layout((5,), order=(0,)), byte_alignment=16
             )
         if cutlass.const_expr(self.prefill):
             # per-row lead (0..3) broadcast slot: warp0 publishes it under the
@@ -2123,14 +2140,19 @@ class GvrMainKernel:
                         r6 = ri + cutlass.Int32(1)
                     aim = aim_base
                     sf = sfac
-                    # aim_base / sfac are planned for the launch's envelope. The
-                    # 1024-thread slab at K < 1024 takes the values planned for a
-                    # 64K envelope (2k / 48) for each row of at most 64K columns.
-                    if cutlass.const_expr(self.blk == 1024 and (not self.split) and (not self.prefill)):
+                    # aim_base / sfac are planned for the launch's envelope. A row
+                    # of an unsplit slab at K < 1024 that falls in one of the short
+                    # bands takes that band's values in a wider launch too.
+                    if cutlass.const_expr((not self.split) and (not self.prefill)):
                         if k < cutlass.Int32(1024):
-                            if n <= cutlass.Int32(65536):
-                                aim = k << cutlass.Int32(1)
-                                sf = cutlass.Int32(48)
+                            if n <= cutlass.Int32(SLAB_BANDS[1][0]):
+                                aim = (cutlass.Int32(SLAB_BANDS[1][1]) * k) // cutlass.Int32(SLAB_BANDS[1][2])
+                                sf = cutlass.Int32(SLAB_BANDS[1][3])
+                                if n <= cutlass.Int32(SLAB_BANDS[0][0]):
+                                    aim = (cutlass.Int32(SLAB_BANDS[0][1]) * k) // cutlass.Int32(
+                                        SLAB_BANDS[0][2]
+                                    )
+                                    sf = cutlass.Int32(SLAB_BANDS[0][3])
                     if r6 > aim:
                         aim = r6
                     if cutlass.const_expr(self.r_const > 1):
@@ -2191,6 +2213,14 @@ class GvrMainKernel:
                             SMP = SMP - cutlass.Int32(1)
                         if SMP < cutlass.Int32(1):
                             SMP = cutlass.Int32(1)
+                        # Distance of the two float4 of a sample location. Side
+                        # by side they read runs of 8 values, and top scores of
+                        # attention rows come in runs too: at even distance, runs
+                        # of 4, the same sample estimates the rung better (see
+                        # _varlen_launcher). That touches twice the sectors, 2-4%
+                        # on longer rows streamed from DRAM, which keep the pair.
+                        if n <= cutlass.Int32(SLAB_SPREAD_COLS):
+                            SPO = SS2
                         # TGT/TGT2: i64 products // n -> f32 mul + one rcp(n).
                         # aim/SMP/k/n are all f32-exact here (<= 2^20); the
                         # quotients are <= 8*aim ~ 2^16, so the approx error
@@ -2208,6 +2238,7 @@ class GvrMainKernel:
                     s_lad[1] = SS2
                     s_lad[2] = TGT
                     s_lad[3] = TGT2
+                    s_lad[4] = SPO
                     if cutlass.const_expr(self.prefill):
                         s_lead[0] = lead
                         if cutlass.const_expr(self.prefill_abs):
@@ -2241,6 +2272,7 @@ class GvrMainKernel:
             SS2 = s_lad[1]
             TGT = s_lad[2]
             TGT2 = s_lad[3]
+            SPO = s_lad[4]
 
         # ---- body: skipped outright on varlen short rows (n <= k) ----
         # `short` is a pure function of `row` (block-uniform), so the barriers
@@ -2258,7 +2290,7 @@ class GvrMainKernel:
             if shas != cutlass.Int32(0):
                 p4 = tidx * SS2 * cutlass.Int32(2)
                 C.ld_g_f32x4(atom128, x_addr, p4, fsa)
-                C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fsb)
+                C.ld_g_f32x4(atom128, x_addr, p4 + SPO, fsb)
                 if cutlass.const_expr(self.prefill):
                     # only thread 0's float4 0 holds the <=3 lead lanes; substitute
                     # lane 3 (a -inf would drive f2s_rz to INT_MIN and index the
@@ -2285,7 +2317,7 @@ class GvrMainKernel:
             while j < SMP:
                 p4 = j * SS2 * cutlass.Int32(2)
                 C.ld_g_f32x4(atom128, x_addr, p4, fma_)
-                C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fmb_)
+                C.ld_g_f32x4(atom128, x_addr, p4 + SPO, fmb_)
                 for t in cutlass.range_constexpr(4):
                     smn = C.fmin_f32(smn, fma_[t])
                     smx = C.fmax_f32(smx, fma_[t])
@@ -2396,7 +2428,7 @@ class GvrMainKernel:
                 while j < SMP:
                     p4 = j * SS2 * cutlass.Int32(2)
                     C.ld_g_f32x4(atom128, x_addr, p4, fma_)
-                    C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fmb_)
+                    C.ld_g_f32x4(atom128, x_addr, p4 + SPO, fmb_)
                     for t in cutlass.range_constexpr(4):
                         bq = C.f2s_rz((fma_[t] - SMIN) * sc_s)
                         if bq > cutlass.Int32(NBS - 1):
@@ -5986,7 +6018,6 @@ class GvrClusKernel:
         Q: cutlass.Int32,
         SS2: cutlass.Int32,
         TGT2: cutlass.Int32,
-        bigf: cutlass.Int32,
     ):
         BLK = self.blk
         U = self.u
@@ -6014,6 +6045,7 @@ class GvrClusKernel:
         # schedule-invariant). All values are pure functions of `row`, so the
         # whole-body guard and the cluster barriers stay cluster-uniform.
         # Short rows (n <= k) skip the body; _short_row emits them.
+        SPO = cutlass.Int32(1)  # distance of the float4 of a sample location
         short = cutlass.Int32(0)
         n_env = n
         prow = row
@@ -6064,21 +6096,25 @@ class GvrClusKernel:
                 r6 = ri
                 if x6 - ri * ri > ri:
                     r6 = ri + cutlass.Int32(1)
-                # aim_base: R = CS > 1 always for this family; bigf is the
-                # launch-computed occupancy flag (num_rows * CS <= 148).
-                aim = k << cutlass.Int32(1)
-                if bigf == cutlass.Int32(0):
-                    if k >= cutlass.Int32(1024):
-                        aim = (cutlass.Int32(11) * k) >> cutlass.Int32(3)
-                    else:
-                        aim = (cutlass.Int32(3) * k) >> cutlass.Int32(1)
+                # FlashInfer-local sample policy, both cluster sizes (upstream and
+                # route_dynamic(): 3k / 32 for 2-CTA, 7k/2 / 16 for 4-CTA
+                # clusters). The first rung is the sample's rank-TGT value, TGT ~
+                # sf, and keeps about `aim` values. The sample reads runs of 16
+                # adjacent values; top scores of attention rows come in runs too,
+                # so its estimate is coarser than its size, and a row whose rung
+                # keeps fewer than k streams a second time while the one-wave
+                # launch waits.
+                aim = (cutlass.Int32(CLUS_LONG[0]) * k) // cutlass.Int32(CLUS_LONG[1])
+                sf = cutlass.Float32(float(CLUS_LONG[2]))
+                # Shorter rows place the four float4 of a sample location at even
+                # distance (SPO below: runs of 4 values), which lets them stage
+                # half as much. From DRAM the extra sectors cost 5%, so longer
+                # rows keep the 64B line.
+                if nv <= cutlass.Int32(CLUS_BAND[0]):
+                    aim = (cutlass.Int32(CLUS_BAND[1]) * k) // cutlass.Int32(CLUS_BAND[2])
+                    sf = cutlass.Float32(float(CLUS_BAND[3]))
                 if r6 > aim:
                     aim = r6
-                amin = cutlass.Int32(3) * k
-                if cutlass.const_expr(self.cs != 2):
-                    amin = (cutlass.Int32(7) * k) >> cutlass.Int32(1)
-                if aim < amin:
-                    aim = amin
                 if aim > (SCAP >> cutlass.Int32(1)):
                     aim = SCAP >> cutlass.Int32(1)
                 if aim < k:
@@ -6089,7 +6125,7 @@ class GvrClusKernel:
                 n4v = nv >> cutlass.Int32(2)
                 sel = cutlass.Int32(
                     cutlass.Float32(nv)
-                    * cutlass.Float32(32.0 if self.cs == 2 else 16.0)
+                    * sf
                     * cute.arch.rcp_approx(cutlass.Float32(aim))
                 )
                 if sel < cutlass.Int32(256):
@@ -6119,6 +6155,8 @@ class GvrClusKernel:
                     SMP = SMP - cutlass.Int32(1)
                 if SMP < cutlass.Int32(1):
                     SMP = cutlass.Int32(1)
+                if nv <= cutlass.Int32(CLUS_SPREAD_COLS):
+                    SPO = SS2
                 rn_ = cute.arch.rcp_approx(cutlass.Float32(nv))
                 smp16f = cutlass.Float32(SMP) * cutlass.Float32(16.0)
                 TGT = cutlass.Int32(cutlass.Float32(aim) * smp16f * rn_)
@@ -6247,9 +6285,9 @@ class GvrClusKernel:
             if shas != cutlass.Int32(0):
                 p4 = tidx * SS2 * cutlass.Int32(4)
                 if tidx >= SMP:
-                    p4 = (tidx - SMP) * SS2 * cutlass.Int32(4) + cutlass.Int32(2)
+                    p4 = (tidx - SMP) * SS2 * cutlass.Int32(4) + SPO * cutlass.Int32(2)
                 C.ld_g_f32x4(atom128, x_addr, p4, fsa)
-                C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fsb)
+                C.ld_g_f32x4(atom128, x_addr, p4 + SPO, fsb)
 
             # ============ P2: quantile rung, redundant per CTA ===================
             smn = cutlass.Float32(float("inf"))
@@ -6267,9 +6305,9 @@ class GvrClusKernel:
             while j < smp2:
                 p4 = j * SS2 * cutlass.Int32(4)
                 if j >= SMP:
-                    p4 = (j - SMP) * SS2 * cutlass.Int32(4) + cutlass.Int32(2)
+                    p4 = (j - SMP) * SS2 * cutlass.Int32(4) + SPO * cutlass.Int32(2)
                 C.ld_g_f32x4(atom128, x_addr, p4, fma_)
-                C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fmb_)
+                C.ld_g_f32x4(atom128, x_addr, p4 + SPO, fmb_)
                 for t in cutlass.range_constexpr(4):
                     smn = C.fmin_f32(smn, fma_[t])
                     smx = C.fmax_f32(smx, fma_[t])
@@ -6348,9 +6386,9 @@ class GvrClusKernel:
                 while j < smp2:
                     p4 = j * SS2 * cutlass.Int32(4)
                     if j >= SMP:
-                        p4 = (j - SMP) * SS2 * cutlass.Int32(4) + cutlass.Int32(2)
+                        p4 = (j - SMP) * SS2 * cutlass.Int32(4) + SPO * cutlass.Int32(2)
                     C.ld_g_f32x4(atom128, x_addr, p4, fma_)
-                    C.ld_g_f32x4(atom128, x_addr, p4 + cutlass.Int32(1), fmb_)
+                    C.ld_g_f32x4(atom128, x_addr, p4 + SPO, fmb_)
                     for t in cutlass.range_constexpr(4):
                         bq = C.f2s_rz((fma_[t] - SMIN) * sc_s)
                         if bq > cutlass.Int32(NBS - 1):
@@ -7013,14 +7051,10 @@ class GvrClusKernel:
         stream,
     ):
         # varlen grid rows = out.shape[0] (logits row count == out row count in
-        # both modes); bigf = the route() `big` occupancy flag, a pure function
-        # of (rows, CS) so it is launch-computed, not an ABI scalar.
+        # both modes).
         b = out.shape[0]
-        bigf = cutlass.Int32(0)
-        if b * cutlass.Int32(self.cs) <= cutlass.Int32(148):
-            bigf = cutlass.Int32(1)
         self.kern(
-            logits, pre_idx, kv_lens, out, n, npad, k, SCAP, CMP, SMP, TGT, Q, SS2, TGT2, bigf
+            logits, pre_idx, kv_lens, out, n, npad, k, SCAP, CMP, SMP, TGT, Q, SS2, TGT2
         ).launch(
             grid=(self.cs, b, 1),
             block=(self.blk, 1, 1),
