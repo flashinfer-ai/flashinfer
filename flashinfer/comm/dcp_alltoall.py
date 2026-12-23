@@ -54,6 +54,7 @@ from ..api_logging import flashinfer_api
 from ..jit.comm import gen_dcp_alltoall_module
 from ..trace.templates.comm import decode_cp_a2a_alltoall_trace
 from ..utils import device_support_pdl, register_custom_op
+from .comm_backend import MPIBackend
 from .mapping import Mapping
 from .mnnvl import MnnvlConfig, MnnvlMemory
 
@@ -185,7 +186,7 @@ def decode_cp_a2a_allocate_mnnvl_workspace(
         ``cp_rank``.  The communicator is split using ``mapping.pp_rank``,
         ``mapping.cp_rank``, and ``mapping.tp_rank``.
     mnnvl_config : MnnvlConfig, optional
-        Configuration for the MNNVL communication backend.  Required when
+        Configuration for the MNNVL communication backend (default: MPI). Required when
         using MNNVL with ``torch.distributed`` (pass
         ``MnnvlConfig(comm_backend=TorchDistBackend(group))``); the backend is
         split into context-parallel groups (same ``pp_rank`` / ``tp_rank``,
@@ -199,15 +200,15 @@ def decode_cp_a2a_allocate_mnnvl_workspace(
     ws_bytes = decode_cp_a2a_workspace_size(mapping.cp_size)
 
     MnnvlMemory.initialize()
-    if mnnvl_config:
-        # The DCP workspace spans the context-parallel group: one segment per
-        # CP rank, ordered by ``cp_rank``. ``MnnvlMemory.set_comm_from_config``
-        # builds tensor-parallel groups instead (ranks sharing a ``cp_rank``),
-        # which would leave every CP rank alone with a single-segment workspace.
-        MnnvlMemory.config = mnnvl_config
-        MnnvlMemory.comm = mnnvl_config.comm_backend.Split(
-            mapping.pp_rank * mapping.tp_size + mapping.tp_rank, mapping.cp_rank
-        )
+    # Split even for the default MPI backend: MnnvlMemory.get_comm otherwise
+    # reuses a previous communicator or builds a TP group, not a CP group.
+    backend = mnnvl_config.comm_backend if mnnvl_config is not None else None
+    if backend is None:
+        backend = MPIBackend()
+    MnnvlMemory.config = mnnvl_config
+    MnnvlMemory.comm = backend.Split(
+        mapping.pp_rank * mapping.tp_size + mapping.tp_rank, mapping.cp_rank
+    )
 
     mnnvl_mem = MnnvlMemory(mapping, ws_bytes)
     workspace = mnnvl_mem.as_torch_strided_tensor(torch.int64)
