@@ -2387,6 +2387,52 @@ def test_rope_rotary_dim_exceeds_smaller_qk_head_raises(function, uses_pos_ids):
         )
 
 
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"rope_scale": 0.0}, "rope_scale"),
+        ({"rope_scale": -2.0}, "rope_scale"),
+        ({"rope_theta": 0.0}, "rope_theta"),
+        ({"low_freq_factor": 0.0}, "low_freq_factor"),
+        ({"low_freq_factor": -1.0}, "low_freq_factor"),
+        ({"low_freq_factor": 4.0, "high_freq_factor": 4.0}, "high_freq_factor"),
+        ({"low_freq_factor": 4.0, "high_freq_factor": 1.0}, "high_freq_factor"),
+        ({"old_context_len": 0}, "old_context_length"),
+        ({"low_freq_factor": float("nan")}, "low_freq_factor"),
+        ({"rope_scale": 1e-40}, "rope_scale"),
+        ({"rope_theta": 1e-40}, "rope_theta"),
+        (
+            {
+                "low_freq_factor": 1.0,
+                "high_freq_factor": 1.0 + 1e-7,
+                "old_context_len": 1e35,
+            },
+            "smoothing",
+        ),
+    ],
+)
+@pytest.mark.parametrize("use_pos_ids", [False, True])
+def test_llama31_rope_invalid_factors_raise(kwargs, match, use_pos_ids):
+    q = torch.randn(4, 2, 64, device="cuda", dtype=torch.float16)
+    k = torch.randn(4, 2, 64, device="cuda", dtype=torch.float16)
+    params = dict(
+        rope_scale=8.0,
+        rope_theta=5e5,
+        low_freq_factor=1.0,
+        high_freq_factor=4.0,
+        old_context_len=8192,
+    )
+    params.update(kwargs)
+    with pytest.raises(RuntimeError, match=match):
+        if use_pos_ids:
+            pos_ids = torch.arange(4, device="cuda", dtype=torch.int32)
+            flashinfer.rope.apply_llama31_rope_pos_ids(q, k, pos_ids, **params)
+        else:
+            indptr = torch.tensor([0, 4], device="cuda", dtype=torch.int32)
+            offsets = torch.tensor([0], device="cuda", dtype=torch.int32)
+            flashinfer.rope.apply_llama31_rope(q, k, indptr, offsets, **params)
+
+
 if __name__ == "__main__":
     # test_rope(2, 1, 8, 8, 1, 128, "llama", 1.0, False)
     # test_rope_pos_ids(2, 1, 8, 8, 1, 128, "llama31", 1.0, False)
