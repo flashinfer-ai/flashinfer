@@ -266,8 +266,8 @@ def test_reject_short_checkpoint_buffer():
 @pytest.mark.parametrize("total", [8193, 16385])
 def test_checkpoint_prefix_graph_switch_and_stale_offsets(total):
     """An aligned prefix, partial last piece, changing gates and a cached plan."""
-    if get_compute_capability(bw._device()) not in ((10, 3), (10, 7)):
-        pytest.skip("parallel checkpoint prefixes target SM103 and SM107")
+    if get_compute_capability(bw._device()) not in ((10, 0), (10, 3), (10, 7)):
+        pytest.skip("parallel checkpoint prefixes target SM100, SM103 and SM107")
     inputs = bw._inputs([total], 40, [1], seed=37)
     states = inputs["initial_state"].new_empty((total // 64, 40, bw.V, bw.K))
     final = torch.empty_like(inputs["initial_state"])

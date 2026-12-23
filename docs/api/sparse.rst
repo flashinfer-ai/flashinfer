@@ -29,11 +29,14 @@ Kernels for block sparse flashattention.
 QSA Sparse Paged Attention
 --------------------------
 
-Gated sparse paged GQA attention of the Qwen QSA layer over an NVFP4, FP8 or
+Sparse paged GQA attention of the Qwen QSA layer over an NVFP4, FP8 or
 BF16 paged KV cache, with the argument order of vLLM's
-``qsa_sparse_paged_attention``. The default implementation runs on SM80
-through SM90 and SM12x. NVFP4 on compute capability 10.0, 10.3, 10.7 and 12.0 is
-also served by the experimental Cake backend (``backend="cake"``).
+``qsa_sparse_paged_attention``. The output is gated by ``output_gate``, which
+a BF16 cache on the default backend may omit. An FP8 cache with
+``kv_row_scales`` (the ``fp8_ds_mla`` row, FP32 scales per 128 values; SM80
+through SM89) takes no ``output_gate``. The default implementation runs on SM80 through SM90 and SM12x. NVFP4 on compute capability
+10.0, 10.3, 10.7 and 12.0 is also served by the experimental Cake backend
+(``backend="cake"``).
 
 .. autosummary::
     :toctree: ../generated

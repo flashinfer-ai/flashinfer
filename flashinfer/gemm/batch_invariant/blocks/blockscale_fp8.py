@@ -20,10 +20,10 @@ radix of 4 steps), so the kernel is the dense fp8 kernel with three changes, all
   caller's fp32 tensors are read with their own strides (the ``K`` and ``MN`` layouts are one kernel). Scales read by the promotion
   itself, one global load per block on the epilogue's critical path, bound the kernel by the load's latency (the smem carve-out
   leaves the L1 no room for the gathered lines): section 7 of the design note has the measurement;
-  The K-native staging (``native_k``: the API's choice at a few rows in the K layout, `api.native_k_staging`): a ring stage holds
+  The K-native staging (``native_k``, for a few rows in the K layout): a ring stage holds
   four consecutive blocks, a row's four scales one 16-byte ``cp.async`` from the caller's tensor as it is (four 4-byte copies
   where a row's address is not 16-byte aligned), the promotion reading each block's scale from the stage's vector in block
-  order -- which bytes a stage holds, never the fold; the per-block staging reads the MN-major rows (the API's copy of a
+  order -- which bytes a stage holds, never the fold; the per-block staging reads the MN-major rows (an MN-major copy of a
   K-layout tensor), one coalesced 4-byte copy per row and block.
 * **the promotion** (:func:`blockscale_epilogue_loop`): eight promotion warps in two warpgroups, each warpgroup owning one
   contiguous column half of the tile (both read the same TMEM lane quadrants at different columns; the group index is a runtime
