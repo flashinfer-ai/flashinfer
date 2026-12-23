@@ -123,19 +123,19 @@ The SM90 BF16 fused MoE GEMMs (`sm90_moe_gemm1`, `sm90_moe_gemm2`) take
 `top_k` and the cluster occupancy at launch, so their sm90a forms cover every
 tactic the autotuner can pick for the packaged activations, independent of
 model shape and SM count.
-The fp32-state GDN MTP verify (`gdn_kernels/gdn_decode_mtp_aot.py`) ships sm90a
+The fp32-state GDN MTP verify (`flashinfer/gdn_kernels/gdn_decode_mtp_aot.py`) ships sm90a
 only: the speculative-decoding verify forms for a contiguous state pool, per
 (H, HV, T) of the listed models and TP sizes, as the dispatcher picks them for
 B = 1..256. On that path the runtime compiles from fake tensors through
 `_mtp_kernel_spec_args`, the closure the export uses; the strided 4-D pool,
 per-token scatter and ReplaySSM paths keep compiling from the live tensors.
-The Blackwell chunked GDN prefill (`gdn_kernels/gdn_prefill_aot.py`) ships
+The Blackwell chunked GDN prefill (`flashinfer/gdn_kernels/gdn_prefill_aot.py`) ships
 sm100a, sm103a, sm107a and sm110a: vLLM's warmup and serving forms (indexed
 state pool with and without write rows and checkpoints, plus the packed fp32
 call) per (key heads, value heads) of the listed models and TP sizes. Its SM
 count is a launch argument, and every call compiles from fake tensors through
 `_prefill_spec_args`, the closure the export uses. The delta-rule GDN prefill
-kernels (`gdn_kernels/gdn_delta_rule_dsl_aot.py`: SM90 and SM12x prefill, and
+kernels (`flashinfer/gdn_kernels/gdn_delta_rule_dsl_aot.py`: SM90 and SM12x prefill, and
 the SM10x/SM11x context-parallel stages) are named by a hash of a key that
 several entry points derive from the call, so the export does not rebuild the
 key: it runs `chunk_gated_delta_rule` on CPU tensors against a simulated device
