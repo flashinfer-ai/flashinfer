@@ -411,7 +411,13 @@ class _FakeDist:
         self._sort_groups = sort_groups
         self.created: list[tuple[int, ...]] = []  # sub-groups created, in order
         self.barriers: list[Any] = []  # groups barriered on, in order
+        self.allgather_groups: list[Any] = []
         self.broadcast_values: dict[tuple[int, int], Any] = {}
+        self.shared_errors: dict[int, str | None] = {}
+        self._gloo_available = True
+
+    def is_gloo_available(self) -> bool:
+        return self._gloo_available
 
     def get_rank(self, group: Any = None) -> int:
         return self._rank if group is None else group.ranks.index(self._rank)
@@ -428,9 +434,15 @@ class _FakeDist:
         # Simulate the collective: every rank observes all ranks' contributions,
         # and its own slot must match what it put in.
         ranks = range(self._world) if group is None else group.ranks
-        assert data == self._all_info[self._rank]
+        self.allgather_groups.append(group)
+        if isinstance(data, tuple):
+            assert data == self._all_info[self._rank]
+            for i, r in enumerate(ranks):
+                out_list[i] = self._all_info[r]
+            return
+        self.shared_errors[self._rank] = data
         for i, r in enumerate(ranks):
-            out_list[i] = self._all_info[r]
+            out_list[i] = self.shared_errors.get(r)
 
     def broadcast_object_list(
         self, object_list: list[Any], src: int = 0, group: Any = None
@@ -578,17 +590,19 @@ def test_torch_dist_backend_split_on_strict_subgroup_uses_direct_gloo_and_avoids
     parent = _FakeGroup(subgroup_ranks)
     all_info = [(r % 2, 10 - r, r) for r in range(8)]
     shared_bcast: dict[tuple[int, int], Any] = {}
+    shared_errors: dict[int, str | None] = {}
 
     subs: dict[int, TorchDistBackend] = {}
-    barriers_by_rank: dict[int, list[Any]] = {}
+    allgathers_by_rank: dict[int, list[Any]] = {}
     for rank in subgroup_ranks:
         fake = _FakeDist(rank, 8, all_info)
         fake.broadcast_values = shared_bcast
+        fake.shared_errors = shared_errors
         b = object.__new__(TorchDistBackend)
         b._group = parent  # pyright: ignore[reportPrivateUsage]
         b._dist = fake  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
         subs[rank] = b.Split(rank % 2, 10 - rank)
-        barriers_by_rank[rank] = fake.barriers
+        allgathers_by_rank[rank] = fake.allgather_groups
 
     # Same color pairs share the same PrefixStore prefix (independent of pg_names),
     # whereas distinct colors get distinct prefixes; key order sets local_rank.
@@ -600,7 +614,65 @@ def test_torch_dist_backend_split_on_strict_subgroup_uses_direct_gloo_and_avoids
     assert subs[7]._gloo_pg.prefix == subs[5]._gloo_pg.prefix  # pyright: ignore[reportPrivateUsage]
     assert subs[6]._gloo_pg.prefix != subs[7]._gloo_pg.prefix  # pyright: ignore[reportPrivateUsage]
     assert all(subs[r]._gloo_pg.barrier_calls == 1 for r in subgroup_ranks)  # pyright: ignore[reportPrivateUsage]
-    assert all(barriers_by_rank[r] == [parent] for r in subgroup_ranks)
+    assert all(allgathers_by_rank[r] == [parent, parent] for r in subgroup_ranks)
+
+
+def test_torch_dist_backend_split_on_strict_subgroup_requires_gloo_and_propagates_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch.distributed.distributed_c10d as c10d
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    parent = _FakeGroup((4, 5, 6, 7))
+    all_info = [(r % 2, r, r) for r in range(8)]
+
+    fake_no_gloo = _FakeDist(4, 8, all_info)
+    fake_no_gloo._gloo_available = False  # pyright: ignore[reportPrivateUsage]
+    b_no_gloo = object.__new__(TorchDistBackend)
+    b_no_gloo._group = parent  # pyright: ignore[reportPrivateUsage]
+    b_no_gloo._dist = fake_no_gloo  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    with pytest.raises(RuntimeError, match="requires PyTorch's Gloo backend"):
+        b_no_gloo.Split(0, 4)
+
+    monkeypatch.setattr(c10d, "_get_default_store", lambda: object())
+
+    class _FakePrefixStore:
+        def __init__(self, prefix: str, store: Any) -> None:
+            self.prefix = prefix
+
+    class _FakeWork:
+        def __init__(self, fail: bool) -> None:
+            self._fail = fail
+
+        def wait(self) -> None:
+            if self._fail:
+                raise RuntimeError("gloo rendezvous failed")
+
+    class _FailingColorZeroGlooPG:
+        def __init__(
+            self, store: Any, local_rank: int, size: int, timeout: Any = None
+        ) -> None:
+            self._fail = "_0/" in store.prefix
+
+        def barrier(self) -> _FakeWork:
+            return _FakeWork(self._fail)
+
+    monkeypatch.setattr(c10d, "PrefixStore", _FakePrefixStore)
+    monkeypatch.setattr(c10d, "ProcessGroupGloo", _FailingColorZeroGlooPG)
+
+    shared_bcast: dict[tuple[Any, int], Any] = {}
+    shared_errors: dict[int, str | None] = {}
+    # Color 0 fails first and records its error; sibling color 1 observes the
+    # propagated error during the parent allgather instead of returning cleanly.
+    for rank in (4, 6, 5, 7):
+        fake = _FakeDist(rank, 8, all_info)
+        fake.broadcast_values = shared_bcast
+        fake.shared_errors = shared_errors
+        b = object.__new__(TorchDistBackend)
+        b._group = parent  # pyright: ignore[reportPrivateUsage]
+        b._dist = fake  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+        with pytest.raises(RuntimeError, match="gloo rendezvous failed"):
+            b.Split(rank % 2, rank)
 
 
 def test_torch_dist_backend_split_on_full_world_group_uses_enumeration(

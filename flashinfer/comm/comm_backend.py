@@ -273,6 +273,11 @@ class TorchDistBackend:
         All processes with the same color will be in the same new group.
         The key determines the rank ordering within the new group.
 
+        Strict subgroup splits (when ``self._group`` is a subset of ``WORLD``
+        or already a Gloo sub-group) require PyTorch's Gloo backend
+        (``torch.distributed.is_gloo_available()``) and establish a direct
+        ``ProcessGroupGloo`` rendezvous over the default store.
+
         Args:
             color: Processes with the same color are placed in the same group
             key: Determines rank ordering within the new group (lower key = lower rank)
@@ -321,29 +326,53 @@ class TorchDistBackend:
         #    prior Split() histories.
         # Instead, agree on a unique split token via the parent group and create
         # a direct Gloo subgroup keyed in exact logical key order.
+        import torch.distributed as dist
         import torch.distributed.distributed_c10d as c10d
+
+        is_gloo_avail = getattr(self._dist, "is_gloo_available", dist.is_gloo_available)
+        if not is_gloo_avail():
+            raise RuntimeError(
+                "TorchDistBackend.Split() on a strict subgroup requires "
+                "PyTorch's Gloo backend (torch.distributed.is_gloo_available() is False)."
+            )
 
         split_token = self.bcast(
             uuid.uuid4().hex if self.Get_rank() == 0 else "", root=0
         )
         color_idx = partition.index(my_ranks)
         local_rank = my_ranks.index(global_rank)
-        store = c10d.PrefixStore(
-            f"flashinfer_split_{split_token}_{color_idx}/",
-            _get_default_store(c10d),
-        )
-        timeout = (
-            c10d._get_default_timeout(c10d.Backend.GLOO)
-            if hasattr(c10d, "_get_default_timeout")
-            else timedelta(minutes=30)
-        )
-        gloo_pg = c10d.ProcessGroupGloo(
-            store, local_rank, len(my_ranks), timeout=timeout
-        )
-        gloo_pg.barrier().wait()
-        # Synchronize the parent group before returning (matching MPI_Comm_split)
-        # so peers cannot tear down before sibling colors finish rendezvous.
-        self.barrier()
+        setup_error: str | None = None
+        gloo_pg: Any = None
+        try:
+            store = c10d.PrefixStore(
+                f"flashinfer_split_{split_token}_{color_idx}/",
+                _get_default_store(c10d),
+            )
+            timeout = (
+                c10d._get_default_timeout(c10d.Backend.GLOO)
+                if hasattr(c10d, "_get_default_timeout")
+                else timedelta(minutes=30)
+            )
+            gloo_pg = c10d.ProcessGroupGloo(
+                store, local_rank, len(my_ranks), timeout=timeout
+            )
+            gloo_pg.barrier().wait()
+        except Exception as exc:
+            gloo_pg = None
+            setup_error = (
+                f"rank {global_rank} (color_idx={color_idx}): "
+                f"{type(exc).__name__}: {exc}"
+            )
+
+        # Synchronize the parent group and propagate any setup failure before
+        # returning (matching MPI_Comm_split) so peers cannot tear down while
+        # sibling colors finish rendezvous and failures are reported together.
+        setup_errors = self.allgather(setup_error)
+        if any(err is not None for err in setup_errors):
+            details = "; ".join(err for err in setup_errors if err is not None)
+            raise RuntimeError(
+                f"TorchDistBackend.Split() Gloo subgroup setup failed: {details}"
+            )
         return TorchDistBackend(
             group=None,
             _ordered_ranks=my_ranks,
