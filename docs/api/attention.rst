@@ -228,6 +228,38 @@ single kernel launch.
     .. automethod:: __init__
 
 
+FP8 Keys and NVFP4 Values
+-------------------------
+
+.. currentmodule:: flashinfer.attention.mixed_kv
+
+.. autosummary::
+    :toctree: ../generated
+
+    paged_fp8_k_nvfp4_v_fmha
+
+This explicitly selected operation supports causal prefill and decode on
+SM100a and SM103a. It consumes rank-local cache views: sharded KV heads and
+replicated KV heads use the same interface. The caller supplies the physical
+page IDs and the four-token-interleaved NVFP4 V scales; a linear scale array
+of the same shape is not interchangeable. FP8-only and NVFP4-only attention
+continue to use their existing APIs.
+
+The Triton kernels emit PTX 9.4. If Triton's bundled Blackwell assembler
+rejects it, select CUDA 13.4 or newer before starting the Python process.
+For example, to install only the assembler tooling in a separate directory
+on Linux (use a wheel matching the host CPU architecture):
+
+.. code-block:: bash
+
+    python -m pip install --only-binary=:all: --no-deps --target ./cuda-tools nvidia-cuda-nvcc==13.4.92
+    export TRITON_PTXAS_BLACKWELL_PATH="$(pwd)/cuda-tools/nvidia/cu13/bin/ptxas"
+    "$TRITON_PTXAS_BLACKWELL_PATH" --version
+
+An existing toolkit's absolute ``ptxas`` path works too. This setting selects
+the Triton assembler; it does not replace the CUDA runtime or driver.
+
+
 SM120 NVFP4 Attention
 ---------------------
 
