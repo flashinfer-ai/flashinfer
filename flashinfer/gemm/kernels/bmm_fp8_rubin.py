@@ -59,7 +59,11 @@ from .bmm_fp8_blackwell import (
 )
 
 # Custom epilogue utilities with optimized output scaling
-from .epilogue_utils import epilogue_tma_store_scaled, epilogue_scaled
+from .epilogue_utils import (
+    epilogue_scaled,
+    epilogue_tma_store_scaled,
+    tcgen05_fence,
+)
 
 
 class SM107PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
@@ -534,6 +538,9 @@ class SM107PersistentDenseGemmKernel(BlackwellPersistentDenseGemmKernel):
 
                 if is_leader_cta:
                     acc_pipeline.producer_acquire(acc_producer_state)
+                    # The epilogue released this stage after its tcgen05.ld:
+                    # order the next tcgen05.mma after the wait.
+                    tcgen05_fence(before=False)
 
                 for k_tile in range(k_tile_cnt):
                     if is_leader_cta:
