@@ -33,7 +33,7 @@ All functions are in `flashinfer.sdsa`.
 | --- | --- |
 | `indexer_scores(query, key_cache, block_table, context_lengths, *, requests, scores, query_scales=None, key_scales=None)` | Write the FP32 score of each query row with each key of its request. |
 | `indexer_threshold_select(query, key_cache, row_ends, tile_requests, block_table, *, thresholds, counters, candidates, max_context, top_k, query_scales=None, key_scales=None, arrivals=None, ranges=None)` | Keep the keys at or above the threshold of each query row, as (key, score) pairs. |
-| `top_k_from_candidates(candidates, ranges, *, top_keys)` | Write the Top-K keys of each query row from the pairs in its range. |
+| `top_k_from_candidates(candidates, ranges, *, top_keys, block_table=None, tile_requests=None)` | Write each query row's Top-K as key positions or cache slots. |
 | `gather_key_sample(key_cache, block_table, offsets, sample_ends, *, sample_keys, samples_per_run, pages_per_run, key_scales=None, sample_scales=None)` | Copy a strided random sample of the keys of each request into dense rows. |
 | `thresholds_from_sample(sample_scores, sample_top, *, thresholds, counters)` | Set the threshold of each query row from its sampled Top scores, and zero its counters. |
 | `quantize_write_index_qk_nvfp4(key, slots, query, query_rows, *, key_cache, key_scales, packed_query, query_scales)` | Quantize BF16 or FP16 keys and queries to NVFP4: the keys at their cache slots, the queries at their rows. |
@@ -119,6 +119,13 @@ top_keys:    [rows, top_k] int32     output: the Top-K keys of each row
 any of them. A row of at most `top_k` pairs gets all its keys, then -1. In the
 example, the row's 4 pairs give the keys 0, 2, 3 and 4.
 
+On SM90, when `arrivals` and `ranges` are supplied, threshold select returns
+`(-1, end)` for a row with at most `top_k` valid keys. The sweep skips the row
+and leaves its threshold and counters unchanged.
+`top_k_from_candidates` then writes keys 0 through `end - 1`, followed by -1
+padding. Pass both `block_table` and `tile_requests` to write each key as a
+physical slot in the paged cache. Padding stays -1.
+
 ### How it works
 
 #### Decode scores
@@ -140,8 +147,41 @@ needs them, so that the pages of each CTA run fit in its shared memory.
 FP8 keys and queries have no scales: a score is the dot product of the stored
 values, so keys compared within a query row must share one key scale.
 
-On other GPUs, such as Hopper, a Triton kernel scores BF16 keys. FP8 and NVFP4
-keys need SM10x.
+On SM90 (Hopper), CUDA kernels (`csrc/sdsa_indexer_sm90.cu`) score and select
+NVFP4 keys, and Triton kernels BF16 and FP8 keys. They keep the SM10x
+arithmetic: FP8 and NVFP4 values become FP16 exactly (an E2M1 value times its
+E4M3 scale has at most 6 significant bits), and the MMA adds exact products in
+FP32. An E2M1 code `s e1 e0 m` is the E4M3 code `s 0 0 e1 e0 m 0 0` times 2**6,
+so the FP8 to FP16 conversion decodes four bytes at a time. On other GPUs the
+Triton kernel scores BF16 keys only.
+
+- The NVFP4 CUDA kernels give the Triton kernels' scores bit for bit: their MMAs
+  add the same products in the same order.
+- NVFP4 scorer: a warp scores 16 keys at a time with `mma.sync m16n8k16`, the
+  group's query rows as A and the keys as B, both decoded in registers. It
+  takes Triton's K order for these operands (`kWidth` 8): byte `s` of a lane's
+  words `c`, `c + 4`, `c + 8` and `c + 12` feeds k-step `s`, so no shared
+  memory is needed.
+- NVFP4 select sweep: a warp-specialized wgmma kernel, one CTA per SM. A producer
+  warpgroup brings raw keys in by `cp.async` and decodes them to FP16 in shared
+  memory (128 keys a stage). Four consumer warpgroups take alternate stages,
+  64 query rows each, with `m64n128k16`. A thread keeps 32 scores of each of its
+  two rows as bit masks. A row's four threads add their counts in a quad scan
+  and reserve the row's slots with one atomic add per 128 keys.
+- The CUDA kernels need packed query rows, 16-byte aligned values and 8-byte
+  aligned scales. Other layouts run the Triton kernels.
+- NVFP4 repair: with `ranges`, the last sweep CTA of each query tile (counted in
+  `arrivals`) stores the range of each row that fits and flags the tile if a row
+  misses. Then one cooperative launch, one CTA per SM, repairs the flagged
+  tiles: it radix-selects each missed row's `min(end, top_k)`-th largest score,
+  8 bits per pass. Each pass runs the sweep pipeline over the flagged tiles, with
+  their steps split over all CTAs. It counts the keys in the range of each row's
+  digit prefix in 16-bit shared histograms, and adds these into a 256-bin
+  histogram in the row's own slots. A warp per row picks the next digit. When the
+  keys at or above that digit's range fit the candidate slots, the row's
+  threshold goes just below the range. After 4 passes the threshold is the exact
+  score. A last pass selects the missed rows again. If no row misses, the launch
+  reads the tile flags and ends.
 
 #### Selection
 
@@ -203,9 +243,17 @@ quantized the same way, so their scores stay comparable.
 - Decode takes 1 to 8 query rows for each request. Selection takes tiles of 128
   query rows.
 - The block table must cover `max_context`.
-- The CuTe-DSL kernels need CuTe DSL 4.7 or newer. The scorer and the select
-  need SM10x. Off SM10x, `indexer_scores` runs the Triton kernel,
-  which takes only BF16 queries and keys, with contiguous rows.
+- The CuTe-DSL kernels need CuTe DSL 4.7 or newer. On SM90, the NVFP4 scorer and
+  select sweep are CUDA kernels (JIT module `sdsa_indexer_sm90`) when query rows
+  are packed, values 16-byte aligned and scales 8-byte aligned. Triton kernels
+  run other NVFP4 layouts, the other formats, and
+  `quantize_write_index_qk_nvfp4`. With `ranges`, the select runs the repair
+  as a second launch and leaves `arrivals` zeroed. On other GPUs,
+  `indexer_scores` takes only BF16 queries and keys, and the other APIs
+  need SM10x or SM90.
+- The cooperative SM90 NVFP4 repair takes at most 1024 query tiles and at
+  least 130 slots per row. The launch stream must host the full grid.
+  If these conditions fail, the repair uses one Triton CTA per query tile.
 - `gather_key_sample` takes sample rows of whole 128-key tiles.
 - `top_k_from_candidates` takes `top_k` below 65536.
 
@@ -224,14 +272,14 @@ Each API records a trace template, with the op type `sdsa_<api>`.
 
 `tests/sdsa/test_indexer.py` covers:
 
-- decode scores: BF16, BF16 through the Triton kernel, FP8, NVFP4, and NVFP4
-  keys and scales in one cache; 1, 3 and 8 rows for each request; lengths that end on a
+- decode scores: BF16, FP8 and NVFP4, each also through the SM90 Triton kernel,
+  and NVFP4 keys and scales in one cache; 1, 3 and 8 rows for each request; lengths that end on a
   page, in a key tile, at 0, and in runs of several CTAs. The values are exact in
   FP32, so the scores must equal an FP64 reference bit for bit. The pages are
   shuffled, block-table entries past a length are invalid, and the scores past a
   length must stay as they are. A CUDA graph replay then uses new lengths.
-- selection: BF16, FP8 and NVFP4; `top_k` 64, 512 and 2048; with and without the
-  repair; query and key lengths that end on a page or in a key tile, and tiles
+- selection: BF16, FP8 and NVFP4, BF16 and NVFP4 also through the SM90 Triton
+  kernels; `top_k` 64, 512 and 2048; with and without the repair; query and key lengths that end on a page or in a key tile, and tiles
   with runs of several CTAs, some short and some empty; a CUDA graph replay.
   After the repair, `top_k_from_candidates` must give the Top-K keys of each
   row's scores.
@@ -247,6 +295,12 @@ Each API records a trace template, with the op type `sdsa_<api>`.
   shuffled slots and rows, with negative ones skipped.
 - the checks that reject bad shapes, bad layouts off SM10x, bad counters, and
   CuTe DSL older than 4.7.
+
+On SM90 the NVFP4 cases run the CUDA kernels and the `_triton` cases the Triton
+kernels. On SM10x the `_triton` cases run the Triton kernels too, by routing as
+SM90. On SM90, a test compares the CUDA and Triton scores and select scores bit
+for bit with E4M3 scales over their whole finite positive range, and with query
+scales one byte off their allocation (which run Triton).
 
 ## Token-sparse attention
 

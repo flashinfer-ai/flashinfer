@@ -2389,6 +2389,220 @@ def test_gvr2_k2048_register_rung_oracle(rows, n, hinted):
     _check_varlen_rows(logits, indices, n_r, top_k, values)
 
 
+def test_gvr2_hopper_split_budget():
+    splits = _host._hint_free_splits
+    assert splits(1, 2048, 1, 148, 132, "sm90") == 64
+    assert splits(8, 2048, 1, 18, 132, "sm_90a") == 8
+    assert splits(12, 2048, 1, 12, 132, "sm90") == 8
+    assert splits(24, 2048, 1, 6, 132, "sm90a") == 5
+    assert splits(28, 2048, 1, 5, 132, "sm90") == 4
+    assert splits(8, 2048, 1, 16, 132, "sm90") == 16  # already one wave
+    assert splits(8, 2048, 4, 18, 132, "sm90") == 18
+    assert splits(8, 1024, 1, 18, 132, "sm90") == 18
+    assert splits(8, 2048, 1, 18, 132, "sm100") == 18
+
+
+def test_gvr2_hopper_hint_free_main():
+    width, k = 1 << 20, 2048
+    for rows, parts, threads in (
+        (32, 4, 1024),
+        (33, 3, 1024),
+        (44, 3, 1024),
+        (45, 2, 1024),
+        (64, 2, 1024),
+        (65, 1, 1024),
+        (296, 1, 512),
+        (297, 1, 512),
+    ):
+        plan = _host.route_streaming(rows, width, width, k, force_main=True)
+        tpl, splits = plan["tpl"], plan["rt"]["R"]
+        chosen, actual = _host._hint_free_main(
+            rows, k, 1, width, tpl, splits, 132, "sm90"
+        )
+        assert actual == parts and chosen[:2] == (threads, 4)
+        assert chosen[4] * threads == k and chosen[5] == (parts > 1)
+        for arch, cr, top_k in (("sm100", 1, k), ("sm90", 4, k), ("sm90", 1, 1024)):
+            assert _host._hint_free_main(
+                rows, top_k, cr, width, tpl, splits, 132, arch
+            ) == (tpl, splits)
+    for rows, width, parts in ((57, 262143, 1), (57, 262144, 2), (58, 262144, 1)):
+        plan = _host.route_streaming(rows, width, width, k, force_main=True)
+        _, actual = _host._hint_free_main(
+            rows, k, 1, width, plan["tpl"], plan["rt"]["R"], 114, "sm90"
+        )
+        assert actual == parts
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() != (9, 0)
+    or not _cute_dsl_available(),
+    reason="requires 132-SM Hopper and CuTe DSL",
+)
+def test_gvr2_hopper_hint_free_warmup_bands():
+    """At 22 and 23 rows the original plan has six splits, but only 22 fit one wave."""
+    if _host._sm_count() != 132:
+        pytest.skip("the 22/23-row boundary requires 132 SMs")
+    k, width = 2048, 196608
+    _host.warmup_varlen(k, width, num_rows_list=[22, 23])
+    for rows, hint_free, expected in ((22, True, 6), (23, True, 5), (23, False, 6)):
+        key = (rows, width, k, width, 1, 1, hint_free, None, _host._arch_token(), 132)
+        family, launch, pre, _ = _host._VARLEN_CACHE[key]
+        assert family == "main" and pre[5] == expected
+        assert _host._first_call_done(launch)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() != (9, 0)
+    or not _cute_dsl_available(),
+    reason="requires Hopper and CuTe DSL",
+)
+@pytest.mark.parametrize("batch,next_n", [(2, 4), (7, 6), (8, 8)])
+def test_gvr2_hopper_hint_free_split_replay(batch, next_n):
+    """The SDSA indexer uses the host entry directly with a 1M score buffer."""
+    rows, k, width = batch * next_n, 2048, 1 << 20
+    logits = torch.randn(rows, width, device=_DEV)
+    lengths = torch.zeros(batch, dtype=torch.int32, device=_DEV)
+    indices = torch.empty(rows, k, device=_DEV, dtype=torch.int32)
+    workspace = torch.zeros(
+        _host.workspace_bytes() // 4, dtype=torch.int32, device=_DEV
+    )
+    _host.warmup_varlen(k, width, next_n=next_n, num_rows_list=[rows])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _host.run_varlen(
+            logits,
+            None,
+            lengths,
+            indices,
+            next_n=next_n,
+            top_k=k,
+            max_seq_len=width,
+            workspace=workspace,
+        )
+    # The 1024-thread split engine ranks up to 16384 scores in registers.
+    # Track slab writes as the arrival counters reset after a global handoff.
+    register_capacity = 16384
+    first = _host._GVR_WS_BUF_OFF // 4
+    slab = workspace[first:].view(_host._MAXC, 2 * _host._GCAP)[:rows]
+    for pair in (
+        [width, 0],
+        [k + 2, 215821],
+        [8192, 8193],
+        [8193, _host._GCAP + 1],
+        [8193, 2 * _host._GCAP + 3],
+        [0, width - 1],
+    ):
+        live = (pair * batch)[:batch]
+        valid = _row_valid_lens(live, rows, next_n, 1, width)
+        if 8193 in pair:
+            for row, n in enumerate(valid):
+                logits[row, :n].zero_()
+                if n > _host._GCAP + 1:
+                    # Force full-row narrowing with all four tail sizes. The last
+                    # winner is one ULP above a tie spanning the entire slab.
+                    logits[row, :n] = -1.0
+                    logits[row, n - 1] = -1.0 + 2**-24
+                elif row % 2 and n <= _host._GCAP:
+                    logits[row, :n:3] = 1.0
+                logits[row, n:] = 3e38
+        else:
+            logits.normal_()
+        lengths.copy_(torch.tensor(live, dtype=torch.int32))
+        slab.fill_(-1)
+        graph.replay()
+        _check_varlen_rows(logits, indices, valid, k)
+        assert not workspace[:first].any()
+        if 8193 in pair and 32 < rows <= _host._sm_count() // 2:
+            published = (slab != -1).any(dim=1)
+            # Once the slab overflows, publication depends on arrival order.
+            sizes = torch.tensor(valid, device=_DEV)
+            assert not published[sizes <= register_capacity].any()
+
+    if rows <= _host._sm_count() // 2:
+        # Every part alone overflows the global slab. No reservation can
+        # contribute, but the final CTA still has to find the unique winner.
+        lengths.zero_()
+        lengths[0] = width
+        logits[:next_n].zero_()
+        logits[next_n - 1, -1] = 1
+        slab.fill_(-1)
+        indices.fill_(-2)
+        graph.replay()
+        valid = _row_valid_lens([width] + [0] * (batch - 1), rows, next_n, 1, width)
+        _check_varlen_rows(logits, indices, valid, k)
+        assert not workspace[:first].any()
+        assert (slab == -1).all()
+
+        # A high plateau fixes the candidate count. Scatter mandatory winners
+        # through the input and exercise partial second and third merge tiles.
+        n = register_capacity + 1
+        lengths.zero_()
+        lengths[0] = n
+        valid = _row_valid_lens([n] + [0] * (batch - 1), rows, next_n, 1, width)
+        target = next_n - 1
+        for count in (6143, 6144, 6145, 8192, 8193, 12289):
+            logits[target, :count] = 2
+            logits[target, :count:31] = 3
+            logits[target, count - 1] = 4
+            logits[target, count:n] = -1
+            logits[target, n:] = 3e38
+            slab.fill_(-1)
+            indices.fill_(-2)
+            graph.replay()
+            assert (slab[target, 1::2] != -1).sum() == count
+            assert (slab[:target] == -1).all()
+            _check_varlen_rows(logits, indices, valid, k)
+            assert not workspace[:first].any()
+
+    if 32 < rows <= _host._sm_count() // 2:
+        # At this length the sampler takes eight scores every 680 columns.
+        # Force a first bracket of 64 scores and a lower bracket that can
+        # underfill, fit, or overflow. Include a winner in the scalar tail.
+        n, stride = 131075, 680
+        lengths.zero_()
+        lengths[0] = n
+        valid = _row_valid_lens([n] + [0] * (batch - 1), rows, next_n, 1, width)
+        target = next_n - 1
+        row = logits[target]
+        # The last sampled pair supplies eight of the 48 high scores. Check
+        # the histogram decision before exact fallback can hide a missing
+        # half-sector at the second stripe or strided-tail boundary.
+        for pairs in (511, 512, 513, 1023, 1024, 1025):
+            end = pairs * stride + 3
+            lengths[0] = end
+            row[:end].zero_()
+            row[end:] = 3e38
+            for pair in (0, 1, 2, 3, 4, pairs - 1):
+                row[pair * stride : pair * stride + 8] = 10
+            slab.fill_(-1)
+            indices.fill_(-2)
+            graph.replay()
+            assert (slab[target, 1::2] != -1).sum() == 48
+            _check_varlen_rows(
+                logits[target : target + 1], indices[target : target + 1], [end], k
+            )
+            assert not workspace[:first].any()
+        lengths[0] = n
+        sample = torch.arange(16, device=_DEV)[:, None] * stride + torch.arange(
+            8, device=_DEV
+        )
+        for extra in (0, 4096, 16000):
+            row[:n].zero_()
+            row[n:] = 3e38
+            row[sample[:8]] = 10
+            row[sample[8:]] = 2
+            gaps = torch.arange(extra, device=_DEV)
+            row[gaps // (stride - 8) * stride + 8 + gaps % (stride - 8)] = 5
+            row[n - 1] = 6
+            slab.fill_(-1)
+            graph.replay()
+            assert (slab[target, 1::2] != -1).sum() == 64
+            _check_varlen_rows(logits, indices, valid, k)
+            assert not workspace[:first].any()
+
+
 @requires_gvr2
 def test_gvr2_hint_free_cuda_graph_replay():
     """Hint-free calls replay under CUDA graphs: the hint-free engines are
