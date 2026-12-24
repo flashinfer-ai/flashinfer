@@ -38,7 +38,7 @@ from flashinfer.comm import (
     decode_cp_a2a_workspace_size,
 )
 from flashinfer.comm.mapping import Mapping
-from flashinfer.comm.mnnvl import MpiComm
+from flashinfer.comm.mnnvl import MnnvlConfig, MnnvlMemory, MpiComm
 
 from .conftest import init_nvml, mnnvl_available
 
@@ -118,7 +118,7 @@ def mnnvl_workspace():
     # The bump allocator cannot free individual buffers, so share one per module.
     global _rank, _cp_size, _comm, _mnnvl_workspace
     _rank, _cp_size, _comm = _setup_rank()
-    # Exercise the default MPI split. Pre-setting the world communicator here
+    # Exercise default MPI grouping. Pre-setting the world communicator here
     # masks a TP split into singleton groups when tp_size=1.
     mapping = Mapping(
         world_size=_cp_size,
@@ -127,7 +127,10 @@ def mnnvl_workspace():
         tp_size=1,
         pp_size=1,
     )
+    prev_comm, prev_config = MnnvlMemory.comm, MnnvlMemory.config
     _mnnvl_workspace = decode_cp_a2a_allocate_mnnvl_workspace(mapping)
+    assert MnnvlMemory.comm is prev_comm
+    assert MnnvlMemory.config is prev_config
 
 
 # ─── Tests ───────────────────────────────────────────────────────────────
@@ -140,6 +143,26 @@ class TestMnnvlDcpWorkspace:
     def setup(self):
         torch.manual_seed(0xA2A + _rank)
         yield
+
+    def test_cp_peers_and_restore_on_failure(self, monkeypatch):
+        if _cp_size != 4:
+            pytest.skip("Requires CP=2, TP=2")
+        mapping = Mapping(world_size=4, rank=_rank, cp_size=2, tp_size=2)
+        config = MnnvlConfig()
+        monkeypatch.setattr(MnnvlMemory, "comm", _comm)
+        monkeypatch.setattr(MnnvlMemory, "config", config)
+
+        def fail_open(mapping, size):
+            # TP and CP groups have the same size but different peers.
+            peers = MnnvlMemory.get_comm(mapping).allgather(mapping.rank)
+            assert list(peers) == mapping.cp_group
+            raise RuntimeError("injected allocation failure")
+
+        monkeypatch.setattr(MnnvlMemory, "open_mnnvl_memory", fail_open)
+        with pytest.raises(RuntimeError, match="injected allocation failure"):
+            decode_cp_a2a_allocate_mnnvl_workspace(mapping)
+        assert MnnvlMemory.comm is _comm
+        assert MnnvlMemory.config is config
 
     def test_workspace_shape(self):
         """MNNVL workspace must have shape [cp_size, ws_elems_per_rank]."""
