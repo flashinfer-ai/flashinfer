@@ -25,12 +25,12 @@ from flashinfer.gdn_decode import (
 
 _CAPABILITY = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
 _IS_SM100 = _CAPABILITY is not None and _CAPABILITY[0] == 10
-_IS_SM8X = _CAPABILITY in ((8, 0), (8, 9))
+_IS_SM8X = _CAPABILITY in ((8, 0), (8, 6), (8, 9))
 _IS_SM120 = _CAPABILITY == (12, 0)
 
 pytestmark = pytest.mark.skipif(
     not (_IS_SM8X or _IS_SM100 or _IS_SM120),
-    reason="ReplaySSM requires SM80, SM89, SM100/SM103 or SM120",
+    reason="ReplaySSM requires SM80, SM86, SM89, SM100/SM103 or SM120",
 )
 requires_sm100 = pytest.mark.skipif(not _IS_SM100, reason="tcgen05 requires SM100")
 requires_simt_only = pytest.mark.skipif(_IS_SM100, reason="SIMT-only commit targets")
@@ -905,7 +905,7 @@ def test_replayssm_commit_noop(batch, backend):
     torch.testing.assert_close(args["checkpoint_state"], before, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("major,minor", [(8, 6), (9, 0), (12, 1)])
+@pytest.mark.parametrize("major,minor", [(7, 5), (9, 0), (12, 1)])
 def test_replayssm_rejects_other_architectures(monkeypatch, major, minor):
     from flashinfer.gdn_kernels import device_target, gdn_replayssm_spec_fold
 

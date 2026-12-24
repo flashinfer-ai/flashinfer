@@ -1868,8 +1868,8 @@ def gated_delta_rule_mtp(
         slot).  Negative entries skip the writeback for that batch
         (the read still runs).
     cache_replayssm : bool
-        SM80, SM89, SM100/SM103 and SM120 only, FP32 checkpoint, K=V=128, T>=3.
-        SM80 and SM89 use the FP32 MTP verify kernel and SIMT commit.
+        SM80, SM86, SM89, SM100/SM103 and SM120 only, FP32 checkpoint, K=V=128, T>=3.
+        SM80, SM86 and SM89 use the FP32 MTP verify kernel and SIMT commit.
         Persist only the fold-every-commit ReplaySSM raw input window instead
         of full intermediate hidden-state snapshots. Requires frozen-state
         verify mode (``disable_state_update=True``), no
@@ -1914,7 +1914,7 @@ def gated_delta_rule_mtp(
 
     Notes
     -----
-    - Standard MTP requires SM90 or later. ReplaySSM supports SM80, SM89,
+    - Standard MTP requires SM90 or later. ReplaySSM supports SM80, SM86, SM89,
       SM100/SM103 and SM120.
     - Supports ``T > 1`` (multiple token processing).
     - State layout is K-last: ``[pool_size, HV, V, K]``.
@@ -2274,7 +2274,7 @@ def gated_delta_rule_replayssm_commit(
     ----------
     checkpoint_state : torch.Tensor
         Contiguous FP32 ``[layers, slots, HV, 128, 128]`` state, K-last.
-        Updated in place. All tensors must be on the same SM80, SM89,
+        Updated in place. All tensors must be on the same SM80, SM86, SM89,
         SM100/SM103 or SM120 device.
     rawv_cache : torch.Tensor
         Contiguous BF16 ``[layers, slots, HV, T, 128]`` raw V windows.
@@ -2318,7 +2318,7 @@ def gated_delta_rule_replayssm_commit(
         whenever ``track_state_indices`` is given, it uses FP32 SIMT. Shorter
         accepted prefixes may favor explicit ``simt``; auto does not read
         accepted lengths back to the host. Explicit ``tcgen05`` supports
-        normalized T=4..8 on SM100/SM103. SM80, SM89 and SM120 always use
+        normalized T=4..8 on SM100/SM103. SM80, SM86, SM89 and SM120 always use
         ``simt``. With tracking, ``tcgen05`` first writes tracked snapshots in a
         short FP32 SIMT pass from the untouched checkpoint. The snapshot is FP32 while
         the live slot is TF32 and the two can differ by about 1e-5. Use ``simt``

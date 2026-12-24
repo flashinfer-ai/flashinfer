@@ -31,10 +31,13 @@ class GdnDeviceTarget(NamedTuple):
         """Keep the verify and commit architecture gates in sync."""
         if self.major != 10 and (self.major, self.minor) not in (
             (8, 0),
+            (8, 6),
             (8, 9),
             (12, 0),
         ):
-            raise ValueError("ReplaySSM requires SM80, SM89, SM100/SM103 or SM120")
+            raise ValueError(
+                "ReplaySSM requires SM80, SM86, SM89, SM100/SM103 or SM120"
+            )
 
     @property
     def compile_key(self) -> tuple:

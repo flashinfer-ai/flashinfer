@@ -394,8 +394,8 @@ def commit_gdn_replayssm_fold_all_layers(
     Checkpoints have shape ``[layers, slots, HV, 128, 128]`` (FP32, K-last).
     Raw K/V windows have shape ``[layers, slots, H/HV, T, 128]`` (BF16);
     log-decay and beta have shape ``[layers, slots, HV, T]`` (FP32).
-    All tensors must be contiguous and on the same SM80, SM89, SM100/SM103
-    or SM120 CUDA device.
+    All tensors must be contiguous and on the same SM80, SM86, SM89,
+    SM100/SM103 or SM120 CUDA device.
 
     ``ssm_state_indices`` and ``accept_lens`` are int32 vectors of length B.
     Each live slot must be unique and in range; accepted lengths must lie in
