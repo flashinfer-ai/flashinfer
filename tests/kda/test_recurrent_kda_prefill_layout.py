@@ -432,6 +432,94 @@ def test_cute_prefill_qkv_token_pitch_above_int32_bytes(backend):
         torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
+def _beta_ending_at_unmapped_page(beta, mappings):
+    """Copy beta to a 16B-aligned address that ends just before an unmapped page."""
+    from cuda.bindings import driver
+
+    def check(result):
+        assert result[0] == driver.CUresult.CUDA_SUCCESS, result
+        return result[1] if len(result) > 1 else None
+
+    prop = driver.CUmemAllocationProp()
+    prop.type = driver.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = driver.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = beta.device.index
+    granularity = check(
+        driver.cuMemGetAllocationGranularity(
+            prop,
+            driver.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+        )
+    )
+    # Reserve two pages and map only the first.
+    address = int(check(driver.cuMemAddressReserve(2 * granularity, 0, 0, 0)))
+    handle = check(driver.cuMemCreate(granularity, prop, 0))
+    check(driver.cuMemMap(address, granularity, 0, handle, 0))
+    mappings.append((address, granularity, handle, check))
+    access = driver.CUmemAccessDesc()
+    access.location = prop.location
+    access.flags = driver.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    check(driver.cuMemSetAccess(address, granularity, [access], 1))
+    nbytes = beta.numel() * beta.element_size()
+
+    class Buffer:
+        __cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (address + (granularity - nbytes) // 16 * 16, False),
+            "version": 3,
+        }
+
+    placed = torch.as_tensor(Buffer(), device=beta.device).view(beta.dtype)
+    return placed.view(beta.shape).copy_(beta)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("seq_lens", [(16, 4, 5), (1, 1, 1)])
+@pytest.mark.parametrize("heads", [6, 9, 12])
+def test_cute_engine_reads_no_beta_past_its_end(heads, seq_lens):
+    """heads % 8 != 0 and T % g != 0: the packed beta TMA stays within beta."""
+    from cuda.bindings import driver
+
+    from flashinfer.kda_prefill_cute import force_route
+
+    device = torch.device("cuda")
+    if get_compute_capability(device) not in ((10, 0), (10, 3)):
+        pytest.skip("requires SM100/SM103 KDA prefill")
+    # g = 4, 8, 2 for heads 6, 9, 12. 25 tokens leave a partial packed row; 3 tokens are
+    # fewer than one packed row (T < g) for heads 6 and 9.
+    inputs = _make_inputs(
+        seq_lens=seq_lens,
+        num_heads=heads,
+        packed=True,
+        initial_state=True,
+        seed=1901,
+    )
+    mappings = []
+    try:
+        beta = _beta_ending_at_unmapped_page(inputs["beta"], mappings)
+        with force_route("engine"):
+            expected = kda.recurrent_kda(
+                **_strict_prefill_kwargs(
+                    dict(inputs, initial_state=inputs["initial_state"].clone())
+                ),
+                output_final_state=True,
+                backend="cute-dsl",
+            )
+            actual = kda.recurrent_kda(
+                **_strict_prefill_kwargs(dict(inputs, beta=beta)),
+                output_final_state=True,
+                backend="cute-dsl",
+            )
+    finally:
+        torch.cuda.synchronize()
+        for address, granularity, handle, check in mappings:
+            check(driver.cuMemUnmap(address, granularity))
+            check(driver.cuMemRelease(handle))
+            check(driver.cuMemAddressFree(address, 2 * granularity))
+    for result, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+
+
 def test_cute_beta_layout_helper_rejects_invalid_views():
     from flashinfer.kda_prefill import _supports_cute_beta_layout
 
