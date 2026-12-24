@@ -34,6 +34,7 @@ from typing import Optional, Tuple, Union
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+from ...cute_dsl.utils import barrier_unaligned
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
@@ -1111,7 +1112,7 @@ class Sm100BlockScaledSplitKGemmKernel(_Sm100BlockScaledGemmCommon):
             # Bar sync for retrieve tensor memory ptr from shared mem
             #
             tmem_ptr_read_threads = 32 * len((self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )
@@ -1381,7 +1382,7 @@ class Sm100BlockScaledSplitKGemmKernel(_Sm100BlockScaledGemmCommon):
             # Bar sync for retrieve tensor memory ptr from shared memory
             #
             tmem_ptr_read_threads = 32 * len((self.mma_warp_id, *self.epilog_warp_id))
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )
