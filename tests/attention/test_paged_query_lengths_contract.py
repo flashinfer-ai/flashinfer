@@ -108,7 +108,10 @@ def test_rejected_query_mask_preserves_accepted_plan(
         for key, value in state.items()
         if torch.is_tensor(value) and key != "_float_workspace_buffer"
     }
-    lengths = torch.tensor([1], dtype=torch.int32, device=metadata_device)
+    # On the auto lane the replan keeps the admitted query length, so only the
+    # soft cap makes cuDNN decline it before FA2 rejects the independent mask.
+    replan_q = valid_q if backend == "auto" else 1
+    lengths = torch.tensor([replan_q], dtype=torch.int32, device=metadata_device)
     torch.cuda.synchronize()
     prior_debug = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
