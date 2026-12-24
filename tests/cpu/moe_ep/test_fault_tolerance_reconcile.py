@@ -281,6 +281,34 @@ class TestSplitBrain:
 
 class TestEviction:
     @pytest.mark.cpu_only
+    def test_masked_coordinator_cannot_reinstate_itself(self):
+        """Rank 1 reports a timeout on rank 0, then pauses before publishing."""
+        from flashinfer.moe_ep.errors import MoEEpRankEvictedError
+
+        store = dist.HashStore()
+        store.set("ft/gen0/local/1", bytes([MASKED, ACTIVE]))
+        # Rank 0 reaches the election first. Even if its takeover budget
+        # expires, it cannot override rank 1's vote and declare itself alive.
+        results = _run_ranks(
+            store, 2, {0: [ACTIVE, ACTIVE]}, participants=[0], takeover_s=0
+        )
+        assert isinstance(results[0], MoEEpRankEvictedError)
+        assert not store.check(["ft/gen0/decision"])
+
+        # The actual survivor can still publish the decision for this epoch.
+        results = _run_ranks(store, 2, {1: [MASKED, ACTIVE]}, participants=[1])
+        assert results[1] == [MASKED, ACTIVE]
+
+    @pytest.mark.cpu_only
+    def test_masked_coordinator_adopts_a_published_decision(self):
+        """A completed decision still takes precedence over a late local vote."""
+        store = dist.HashStore()
+        store.set("ft/gen0/local/1", bytes([MASKED, ACTIVE]))
+        store.set("ft/gen0/decision", bytes([ACTIVE, ACTIVE]))
+        results = _run_ranks(store, 2, {0: [ACTIVE, ACTIVE]}, participants=[0])
+        assert results[0] == [ACTIVE, ACTIVE]
+
+    @pytest.mark.cpu_only
     def test_rank_masked_by_peers_raises(self):
         """A rank the survivors gave up on must not silently keep serving."""
         from flashinfer.moe_ep.errors import MoEEpRankEvictedError
@@ -319,6 +347,16 @@ class TestEviction:
 
 
 class TestValidation:
+    @pytest.mark.cpu_only
+    def test_wrong_size_decision_cannot_fall_back_to_local_mask(self):
+        """A stale decision must not let each rank return its own mask."""
+        store = dist.HashStore()
+        store.set("ft/gen0/decision", bytes([ACTIVE] * 3))
+        results = _run_ranks(store, 2, {0: [ACTIVE, MASKED], 1: [MASKED, ACTIVE]})
+        for rank in (0, 1):
+            assert isinstance(results[rank], RuntimeError)
+            assert "decision" in str(results[rank])
+
     @pytest.mark.cpu_only
     @pytest.mark.parametrize(
         "kwargs, match",
