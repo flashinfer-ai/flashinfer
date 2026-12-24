@@ -284,6 +284,7 @@ def _get_compiled_gather_kernel(
     localized_half_gemm: bool = False,
     pre_fc2_routing: bool = False,
     zero_out_ptr=None,
+    use_swap_ab_weights: bool = False,
 ):
     """Get or compile the gather grouped GEMM with FC1 activation fusion.
 
@@ -337,6 +338,7 @@ def _get_compiled_gather_kernel(
         gated,
         use_a_per_token_scale,
         pre_fc2_routing,
+        use_swap_ab_weights,
         # Output zeroing by the idle warp (zero_output=); off = unchanged kernel.
         zero_out_ptr is not None,
     )
@@ -426,6 +428,7 @@ def _get_compiled_gather_kernel(
                 gated=gated,
                 use_a_per_token_scale=use_a_per_token_scale,
                 pre_fc2_routing=pre_fc2_routing,
+                use_swap_ab_weights=use_swap_ab_weights,
             )
         wrapper_fn = gemm.wrapper
 
@@ -541,6 +544,7 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
     routing_weights: Optional[torch.Tensor] = None,
     zero_output: Optional[torch.Tensor] = None,
     _main_stream: Optional[torch.cuda.Stream] = None,
+    use_swap_ab_weights: bool = False,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Blockscaled contiguous gather grouped GEMM with fused FC1 activation.
 
@@ -621,6 +625,8 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
             ``relu(L * tanh(x / L)) ** 2`` on the alpha-scaled FC1 output
             ``x``. Required with ClampedRelu2 and rejected for every other
             activation. Not supported on SM107.
+        use_swap_ab_weights: Read up16/gate16 FC1 weights and scales in gated
+            NVFP4 W4A4 on SM100/SM103 instead of the default up64/gate64.
         routing_weights: Optional float32 weight per route, shape
             (seq_len * topk,), indexed like ``token_id_mapping``. When given,
             the epilogue rounds the FC1 output, the ClampedRelu2 result, its
@@ -812,6 +818,16 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
     # Check compute capability
     major, minor = get_compute_capability(a.device)
     is_rubin = mma_tiler is not None and mma_inst_shape is not None
+    if use_swap_ab_weights and (
+        (major, minor) not in ((10, 0), (10, 3))
+        or is_rubin
+        or not gated
+        or a_dtype != "float4_e2m1fn"
+        or b_dtype != "float4_e2m1fn"
+        or sf_dtype != "float8_e4m3fn"
+        or sf_vec_size != 16
+    ):
+        raise ValueError("use_swap_ab_weights requires gated NVFP4 W4A4 on SM100/SM103")
     if major != 10:
         raise ValueError(
             f"Blockscaled contiguous gather grouped GEMM requires SM10x family. "
@@ -1132,6 +1148,7 @@ def blockscaled_contiguous_gather_grouped_gemm_act_fusion(
         use_a_per_token_scale=use_a_per_token_scale,
         localized_half_gemm=localized_half_gemm,
         pre_fc2_routing=pre_fc2_routing,
+        use_swap_ab_weights=use_swap_ab_weights,
         zero_out_ptr=zero_out_ptr,
     )
 

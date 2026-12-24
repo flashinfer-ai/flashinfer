@@ -521,6 +521,8 @@ class CuteDslFusedMoERunner(TunableRunner):
         use_cuda_graph: Whether autotuning profiles CUDA Graph replay. When
             ``None`` (default), enables CUDA Graph replay for ``swap_ab=True``
             and keeps eager profiling otherwise.
+        default_tactic: Optional ordinary W4A4 fallback used for both profiling
+            and executing the default tactic on shared FC1 weights.
         localized_weights: Optional per-locality-domain weight shards.
         localized_streams: One green-context stream per localized shard.
         localized_sm_count: SM count assigned to each localized shard.
@@ -564,6 +566,8 @@ class CuteDslFusedMoERunner(TunableRunner):
         swap_ab: bool = False,
         routing_weights_before_fc2: bool = False,
         localized_options: Optional[dict] = None,
+        use_swap_ab_weights: bool = False,
+        default_tactic: Optional[Tuple] = None,
     ):
         activation_type, gated = normalize_cute_dsl_moe_activation_type(activation_type)
         validate_cute_dsl_moe_clamped_relu2_config(activation_type, clamped_relu2_limit)
@@ -578,6 +582,15 @@ class CuteDslFusedMoERunner(TunableRunner):
         if localized_weights is not None and quant_mode not in ("w4a4", "mxfp8"):
             raise ValueError(
                 "localized runner supports quant_mode='w4a4' and 'mxfp8' only"
+            )
+        if use_swap_ab_weights and (
+            swap_ab
+            or not gated
+            or quant_mode != "w4a4"
+            or localized_weights is not None
+        ):
+            raise ValueError(
+                "use_swap_ab_weights requires non-localized gated W4A4 with swap_ab=False"
             )
         validate_pre_fc2_routing(
             routing_weights_before_fc2,
@@ -608,6 +621,8 @@ class CuteDslFusedMoERunner(TunableRunner):
         self.use_per_token_activation = use_per_token_activation
         self.quant_mode = quant_mode
         self.swap_ab = swap_ab
+        self.use_swap_ab_weights = use_swap_ab_weights
+        self.default_tactic = default_tactic
         self.use_cuda_graph = (
             bool(swap_ab) if use_cuda_graph is None else bool(use_cuda_graph)
         )
@@ -786,6 +801,8 @@ class CuteDslFusedMoERunner(TunableRunner):
                 self._localization_signature(),
             )
             + (("swap_ab",) if self.swap_ab else ())
+            + (("use_swap_ab_weights",) if self.use_swap_ab_weights else ())
+            + ((self.default_tactic,) if self.default_tactic is not None else ())
             + (
                 ("routing_weights_before_fc2",)
                 if self.routing_weights_before_fc2
@@ -812,6 +829,10 @@ class CuteDslFusedMoERunner(TunableRunner):
             extras += ("routing_weights_before_fc2",)
         if self.swap_ab:
             extras += ("swap_ab",)
+        if self.use_swap_ab_weights:
+            extras += ("use_swap_ab_weights",)
+        if self.default_tactic is not None:
+            extras += (self.default_tactic,)
         if self.use_cuda_graph:
             extras += ("cuda_graph",)
         return extras + self._localization_signature()
@@ -1127,7 +1148,7 @@ class CuteDslFusedMoERunner(TunableRunner):
                 tactic = (
                     DEFAULT_BLACKWELL_MOE_TACTIC
                     if self.quant_mode in ("w4a8", "mxfp8")
-                    else _get_default_tactic()
+                    else self.default_tactic or _get_default_tactic()
                 )
             elif self.quant_mode in ("w4a8", "mxfp8"):
                 tactic = canonicalize_w4a8_tactic(tactic)
@@ -1178,6 +1199,8 @@ class CuteDslFusedMoERunner(TunableRunner):
 
         if self.routing_weights_before_fc2:
             kwargs["routing_weights_before_fc2"] = True
+        if self.use_swap_ab_weights:
+            kwargs["use_swap_ab_weights"] = True
 
         return self.forward_impl(
             x=x,

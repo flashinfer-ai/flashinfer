@@ -2542,8 +2542,9 @@ def interleave_cute_dsl_moe_weights(
 
     Inputs have shape ``[experts, 2 * intermediate_size, packed_k]`` and
     ``[experts, 2 * intermediate_size, scale_k]``, with contiguous ``[up, gate]``
-    halves. ``swap_ab`` must match the execution API: False uses 64-row groups;
-    True uses 16-row groups for SM100/SM103. CPU and CUDA tensors are supported.
+    halves. False uses 64-row groups. Use True for 16-row groups on SM100/SM103
+    with either ``swap_ab=True`` or ``CuteDslMoEWrapper(use_swap_ab_weights=True)``.
+    CPU and CUDA tensors are supported.
     Use this before scale swizzling and MMA-layout conversion, once per
     checkpoint load.
 
@@ -2599,7 +2600,8 @@ def prepare_cute_dsl_weights(
     The default preserves 64-row up/gate groups. ``swap_ab=True`` selects
     16-row groups on SM100/SM103 (and on SM107 for NVFP4×NVFP4 only; other
     pairs are rejected there before anything is quantized) and must match the
-    execution configuration.
+    execution configuration. Also prepare with ``swap_ab=True`` for the
+    SM100/SM103 NVFP4 wrapper's ``use_swap_ab_weights=True`` option.
     ``quant`` selects NVFP4×NVFP4, MXFP4×MXFP8, MXFP8×MXFP8, or NVFP4×BF16
     (CuTe-DSL W4A16). Starts from the same canonical bf16 expert weights as
     :func:`prepare_trtllm_fp4_weights`, so a single weight set can feed both

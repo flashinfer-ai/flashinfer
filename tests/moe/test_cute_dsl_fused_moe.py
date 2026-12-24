@@ -4012,6 +4012,160 @@ class TestCuteDslMoEWrapper:
 
     pytestmark = _requires_dsl_arch
 
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"swap_ab": True},
+            {"quant_mode": "w4a8"},
+            {"quant_mode": "w4a16"},
+            {"activation_type": ActivationType.Relu2},
+            {"sf_vec_size": 32},
+        ],
+    )
+    def test_use_swap_ab_weights_rejects_incompatible_options(self, options):
+        from flashinfer import CuteDslMoEWrapper
+
+        with pytest.raises(ValueError, match="use_swap_ab_weights"):
+            CuteDslMoEWrapper(
+                num_experts=256,
+                top_k=2,
+                hidden_size=256,
+                intermediate_size=512,
+                use_swap_ab_weights=True,
+                **options,
+            )
+
+    def test_use_swap_ab_weights_requires_bool(self):
+        from flashinfer import CuteDslMoEWrapper
+
+        with pytest.raises(TypeError, match="use_swap_ab_weights"):
+            CuteDslMoEWrapper(256, 2, 256, 512, use_swap_ab_weights="false")
+
+    @staticmethod
+    def _shared_fc1_inputs(config, num_tokens, swap_ab, per_token=False):
+        tensors = create_moe_tensors(
+            **config,
+            num_tokens=num_tokens,
+            num_local_experts=config["num_experts"],
+            seed=42,
+            vary_block_scales=True,
+            swap_ab=swap_ab,
+            use_per_token_activation=per_token,
+        )
+        kwargs, _ = _prepare_moe_quant_mode_inputs(tensors, "w4a4")
+        for key in (
+            "token_selected_experts",
+            "token_final_scales",
+            "w1_weight",
+            "w1_weight_sf",
+            "w1_alpha",
+            "w2_weight",
+            "w2_weight_sf",
+            "w2_alpha",
+        ):
+            kwargs[key] = tensors[key]
+        return kwargs
+
+    @pytest.mark.parametrize(
+        "per_token,m,n",
+        [(False, 128, 128), (True, 128, 128), (False, 128, 256), (False, 256, 256)],
+    )
+    def test_use_swap_ab_weights(self, per_token, m, n):
+        """Changing only the FC1 packing must not change the NVFP4 result."""
+        if is_sm107():
+            pytest.skip("Shared swap-AB weights require SM100 or SM103")
+        from flashinfer import CuteDslMoEWrapper
+
+        config = dict(num_experts=256, top_k=2, hidden_size=256, intermediate_size=512)
+
+        native = CuteDslMoEWrapper(**config, use_fused_finalize=False)
+        shared = CuteDslMoEWrapper(
+            **config, use_fused_finalize=False, use_swap_ab_weights=True
+        )
+        # Same seed and logical weights, independently interleaved before
+        # quantization to expose mismatched data or scale rows.
+        a = self._shared_fc1_inputs(config, 129, False, per_token)
+        b = self._shared_fc1_inputs(config, 129, True, per_token)
+        runner = "_per_token_runner" if per_token else "_runner"
+        left, right = getattr(native, runner), getattr(shared, runner)
+        assert hash(left) != hash(right)
+        assert left.get_cache_key_extras([]) != right.get_cache_key_extras([])
+
+        # Alternate layouts with the same tactic to exercise the compile cache.
+        gemm = ((m, n), (m // 128, 1), False)
+        tactic = (m, gemm, gemm)
+        expected = native.run(**a, tactic=tactic)
+        result = shared.run(**b, tactic=tactic)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        assert torch.count_nonzero(result)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replayed = shared.run(**b, tactic=tactic)
+        for args in (a, b):
+            args["w1_alpha"].mul_(0.5)
+        updated = native.run(**a, tactic=tactic)
+        graph.replay()
+        torch.testing.assert_close(replayed, updated, rtol=0, atol=0)
+        assert not torch.equal(updated, expected)
+
+    @pytest.mark.parametrize(
+        "num_tokens,fused,swap,tile",
+        [
+            (128, True, True, 128),
+            (129, True, False, 128),
+            (1024, False, True, 128),
+            (1025, False, False, 256),
+        ],
+    )
+    def test_use_swap_ab_weights_graph_dispatch(
+        self, monkeypatch, num_tokens, fused, swap, tile
+    ):
+        """Warmup and capture must dispatch identically across both cutoffs."""
+        if get_compute_capability(torch.device("cuda")) != (10, 3):
+            pytest.skip("Shared FC1 graph dispatch targets SM103")
+        from flashinfer import CuteDslMoEWrapper
+        from flashinfer.fused_moe.cute_dsl import fused_moe
+
+        config = dict(num_experts=64, top_k=8, hidden_size=256, intermediate_size=512)
+        kwargs = self._shared_fc1_inputs(config, num_tokens, True)
+        wrapper = CuteDslMoEWrapper(
+            **config,
+            use_swap_ab_weights=True,
+            use_cuda_graph=True,
+            use_fused_finalize=fused,
+        )
+        dense = wrapper._graph_dense_runner
+        ordinary = wrapper._runner
+        assert hash(dense) != hash(ordinary)
+        assert dense.get_cache_key_extras([]) != ordinary.get_cache_key_extras([])
+        calls = []
+        core = fused_moe._moe_core_impl
+
+        def record(*args, **kw):
+            calls.append((kw["swap_ab"], kw["use_swap_ab_weights"], kw["tile_size"]))
+            return core(*args, **kw)
+
+        monkeypatch.setattr(fused_moe, "_moe_core_impl", record)
+        original = wrapper.run(**kwargs).clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replayed = wrapper.run(**kwargs)
+        assert calls == [(swap, not swap, tile)] * 2
+        # An explicit ordinary tactic always pins the shared reader.
+        from flashinfer.fused_moe.cute_dsl.tuner import DEFAULT_BLACKWELL_MOE_TACTIC
+
+        wrapper.run(**kwargs, tactic=DEFAULT_BLACKWELL_MOE_TACTIC)
+        assert calls[-1] == (False, True, 128)
+        kwargs["w1_alpha"].mul_(0.5)
+        expected = wrapper.run(**kwargs)
+        graph.replay()
+        assert not torch.equal(original, expected)
+        if fused:
+            # Atomic BF16 reductions may round in a different order.
+            torch.testing.assert_close(replayed, expected, atol=0.05, rtol=0.05)
+        else:
+            torch.testing.assert_close(replayed, expected, atol=0, rtol=0)
+
     def test_main_and_aux_streams(self, monkeypatch):
         """Resolve the main stream per call and zero on the auxiliary stream."""
         from flashinfer import CuteDslMoEWrapper
