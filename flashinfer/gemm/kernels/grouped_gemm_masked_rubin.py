@@ -13,6 +13,7 @@ import torch
 
 import cutlass
 import cutlass.cute as cute
+from ...cute_dsl.utils import barrier_unaligned
 import cutlass.cute.testing as testing
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.nvgpu.tcgen05.mma import CollectorOp
@@ -1402,7 +1403,7 @@ class Sm107BlockScaledPersistentDenseGemmKernel(
             tmem_ptr_read_threads = self.threads_per_warp * len(
                 (self.mma_warp_id, *self.epilog_warp_id)
             )
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )
@@ -1653,7 +1654,7 @@ class Sm107BlockScaledPersistentDenseGemmKernel(
             tmem_ptr_read_threads = self.threads_per_warp * len(
                 (self.mma_warp_id, *self.epilog_warp_id)
             )
-            cute.arch.barrier(
+            barrier_unaligned(
                 barrier_id=self.tmem_ptr_sync_bar_id,
                 number_of_threads=tmem_ptr_read_threads,
             )
