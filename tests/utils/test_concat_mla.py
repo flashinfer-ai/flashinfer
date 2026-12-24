@@ -285,6 +285,60 @@ def test_concat_mla_k_strided_inputs(dtype):
         assert torch.equal(k, ref)
 
 
+def test_concat_mla_k_rejects_unaligned_head_stride():
+    num_tokens = 4
+    nope_container = torch.randn(
+        num_tokens,
+        NUM_LOCAL_HEADS,
+        QK_NOPE_HEAD_DIM + 2,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    k_nope = nope_container[:, :, :QK_NOPE_HEAD_DIM]
+    k_rope = torch.randn(
+        num_tokens, 1, QK_ROPE_HEAD_DIM, device="cuda", dtype=torch.bfloat16
+    )
+    k = torch.empty(
+        num_tokens, NUM_LOCAL_HEADS, K_HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+    )
+    with pytest.raises(RuntimeError, match="multiple of 4"):
+        concat_mla_k(k, k_nope, k_rope)
+
+
+def test_concat_mla_k_rejects_unaligned_data_pointer():
+    num_tokens = 4
+    nope_container = torch.randn(
+        num_tokens,
+        NUM_LOCAL_HEADS,
+        QK_NOPE_HEAD_DIM + 4,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    k_nope = nope_container[:, :, 2 : 2 + QK_NOPE_HEAD_DIM]
+    k_rope = torch.randn(
+        num_tokens, 1, QK_ROPE_HEAD_DIM, device="cuda", dtype=torch.bfloat16
+    )
+    k = torch.empty(
+        num_tokens, NUM_LOCAL_HEADS, K_HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+    )
+    with pytest.raises(RuntimeError, match="aligned to 4 elements"):
+        concat_mla_k(k, k_nope, k_rope)
+
+
+def test_concat_mla_k_zero_tokens_unaligned_head_stride():
+    nope_container = torch.randn(
+        0,
+        NUM_LOCAL_HEADS,
+        QK_NOPE_HEAD_DIM + 2,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    k_nope = nope_container[:, :, :QK_NOPE_HEAD_DIM]
+    k_rope = torch.randn(0, 1, QK_ROPE_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    k = torch.empty(0, NUM_LOCAL_HEADS, K_HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    concat_mla_k(k, k_nope, k_rope)
+
+
 # ────────────────────────── Cross-dtype guard ──────────────────────────
 
 

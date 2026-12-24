@@ -81,6 +81,29 @@ void concat_mla_k(TensorView k, TensorView k_nope, TensorView k_rope) {
   int k_nope_stride_1 = k_nope.stride(1);
   int64_t k_rope_stride_0 = k_rope.stride(0);
 
+  if (num_tokens > 0) {
+    const int64_t elem_size = get_element_size(k);
+    TVM_FFI_ICHECK(elem_size > 0) << "unsupported dtype for concat_mla_k: " << k.dtype();
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(k.data_ptr()) % (4 * elem_size), 0)
+        << "k data pointer must be aligned to 4 elements";
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(k_nope.data_ptr()) % (4 * elem_size), 0)
+        << "k_nope data pointer must be aligned to 4 elements";
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(k_rope.data_ptr()) % (2 * elem_size), 0)
+        << "k_rope data pointer must be aligned to 2 elements";
+    TVM_FFI_ICHECK_EQ(k_stride_1 % 4, 0)
+        << "k.stride(1) must be a multiple of 4, got " << k_stride_1;
+    TVM_FFI_ICHECK_EQ(k_nope_stride_1 % 4, 0)
+        << "k_nope.stride(1) must be a multiple of 4, got " << k_nope_stride_1;
+  }
+  if (num_tokens > 1) {
+    TVM_FFI_ICHECK_EQ(k_stride_0 % 4, 0)
+        << "k.stride(0) must be a multiple of 4, got " << k_stride_0;
+    TVM_FFI_ICHECK_EQ(k_nope_stride_0 % 4, 0)
+        << "k_nope.stride(0) must be a multiple of 4, got " << k_nope_stride_0;
+    TVM_FFI_ICHECK_EQ(k_rope_stride_0 % 2, 0)
+        << "k_rope.stride(0) must be a multiple of 2, got " << k_rope_stride_0;
+  }
+
   ffi::CUDADeviceGuard device_guard(k.device().device_id);
   const cudaStream_t stream = get_stream(k.device());
 
