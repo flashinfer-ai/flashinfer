@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Trace schemas for the native BF16 multi-head latent MoE weight layouts."""
 
+import torch
+
 from ..template import Const, Scalar, Tensor, TraceTemplate, Var
 
 
@@ -11,6 +13,23 @@ class _MultiHeadLatentMoETrace(TraceTemplate):
         weights = namespace["weights"]
         if isinstance(weights, tuple):
             return namespace
+        if (
+            not weights.experts
+            and getattr(weights, "localized_experts", None) is not None
+        ):
+            d0, d1 = weights.localized_experts
+            g = d0[0].shape[0] + d1[0].shape[0]
+            w13_meta = torch.empty(
+                (g, d0[0].shape[1], d0[0].shape[2]),
+                dtype=d0[0].dtype,
+                device="meta",
+            )
+            w2_meta = torch.empty(
+                (g, d0[1].shape[1], d0[1].shape[2]),
+                dtype=d0[1].dtype,
+                device="meta",
+            )
+            return {**namespace, "weights": (weights.router3, w13_meta, w2_meta)}
         return {**namespace, "weights": (weights.router3, *weights.experts)}
 
     def build_fi_trace_fn(self, fi_api):
