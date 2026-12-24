@@ -448,6 +448,27 @@ def f32x2_fma_clamp128(
     )
 
 
+@cute.jit
+def tail_pair_mask(k_even: Int32, tail_len: Int32) -> Int32:
+    """Bitmask keeping valid halves of a magic-128 bf16x2 pair before ``tail_len``."""
+    return cute.arch.inline_ptx(
+        """
+        {
+            .reg .pred p_lo, p_hi;
+            .reg .s32 k_odd;
+            .reg .u32 m_lo, m_hi;
+            add.s32 k_odd, {$r0}, 1;
+            setp.lt.s32 p_lo, {$r0}, {$r1};
+            setp.lt.s32 p_hi, k_odd, {$r1};
+            selp.u32 m_lo, 0x0000FFFF, 0, p_lo;
+            selp.u32 m_hi, 0xFFFF0000, 0, p_hi;
+            or.b32 {$w0}, m_lo, m_hi;
+        }""",
+        write_only_types=[Int32],
+        read_only_args=[k_even, tail_len],
+    )
+
+
 # ---------------------------------------------------------------------------
 # SM120 warp-MMA, ldmatrix, and SM90 V-transpose / mbarrier helpers
 # ---------------------------------------------------------------------------
@@ -1045,6 +1066,7 @@ __all__ = [
     "rescale_o_branch",
     "st_smem_f32x4",
     "store_epilogue_rows",
+    "tail_pair_mask",
     "transpose_v_tile_smem_128",
     "wgmma_rs_asm",
     "wgmma_rs_pv_asm",

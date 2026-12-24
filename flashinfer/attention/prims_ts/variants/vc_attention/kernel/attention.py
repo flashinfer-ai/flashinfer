@@ -71,6 +71,7 @@ from .helpers import (
     rescale_o_branch,
     st_smem_f32x4,
     store_epilogue_rows,
+    tail_pair_mask,
     transpose_v_tile_smem_128,
     wgmma_rs_pv_asm,
     wgmma_ss_ksteps_asm,
@@ -326,12 +327,8 @@ class VcWgmmaAttention:
                         s_acc[nt * 4 + 1] = Int32(-2147483648)
                         s_acc[nt * 4 + 3] = Int32(-2147483648)
 
-            row0 = [
-                s_acc[nt * 4 + c] for nt in range(16) for c in (0, 1)
-            ]
-            row1 = [
-                s_acc[nt * 4 + c] for nt in range(16) for c in (2, 3)
-            ]
+            row0 = [s_acc[nt * 4 + c] for nt in range(16) for c in (0, 1)]
+            row1 = [s_acc[nt * 4 + c] for nt in range(16) for c in (2, 3)]
             # 3-way max tree lets ptxas emit 3-input VIMNMX3 on SM90 (16 ops/row).
             t0 = [max(max(row0[i], row0[i + 1]), row0[i + 2]) for i in range(0, 30, 3)]
             t0 = t0 + [row0[30], row0[31]]
@@ -376,6 +373,15 @@ class VcWgmmaAttention:
                 )
                 for nt in range(16)
             ]
+            if cutlass.const_expr(apply_tail):
+                tm = [
+                    tail_pair_mask(
+                        Int32(nt * 8) + (qlane << Int32(1)), Int32(self.cfg.tail_len)
+                    )
+                    for nt in range(16)
+                ]
+                y0 = [y0[nt] & tm[nt] for nt in range(16)]
+                y1 = [y1[nt] & tm[nt] for nt in range(16)]
             return y0, y1, new_m0, new_m1
         else:
             if cutlass.const_expr(apply_tail):
@@ -461,6 +467,15 @@ class VcWgmmaAttention:
                 )
                 for nt in range(16)
             ]
+            if cutlass.const_expr(apply_tail):
+                tm = [
+                    tail_pair_mask(
+                        Int32(nt * 8) + (qlane << Int32(1)), Int32(self.cfg.tail_len)
+                    )
+                    for nt in range(16)
+                ]
+                y0 = [y0[nt] & tm[nt] for nt in range(16)]
+                y1 = [y1[nt] & tm[nt] for nt in range(16)]
             return y0, y1, new_m0, new_m1
 
     @cute.jit
@@ -2136,6 +2151,16 @@ class VcWarpMmaAttention:
             )
             for nt in range(16)
         ]
+        if cutlass.const_expr(apply_tail):
+            tm = [
+                tail_pair_mask(
+                    Int32(nt * 8) + ((qlane << Int32(1)) ^ Int32((nt & 1) * 4)),
+                    Int32(self.cfg.tail_len),
+                )
+                for nt in range(16)
+            ]
+            y0 = [y0[nt] & tm[nt] for nt in range(16)]
+            y1 = [y1[nt] & tm[nt] for nt in range(16)]
 
         for vf in cutlass.range_constexpr(4):
             for half in cutlass.range_constexpr(2):

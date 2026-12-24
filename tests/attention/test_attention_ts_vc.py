@@ -1242,16 +1242,21 @@ def test_vc_expcast_large_logits():
         out.float(), torch.ones_like(out, dtype=torch.float32), rtol=0, atol=2e-2
     )
 
-    # Default 1/sqrt(128) scale at logit ~116 (q=k=3.203125): BF16 affine rounding
-    # pushes y to 127.0, overflowing magic-128 (+128 -> 0x437f) into E4M3 NaN (0x7f).
+    # Default 1/sqrt(128) scale with differing logits near 116 (where BF16 affine rounding
+    # overflows magic-128 +128 -> 0x437f into E4M3 NaN) and varying V across keys so
+    # incorrect finite weights change the output.
     sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
     q_s = torch.full(
         (1, 16, 1, _HEAD_DIM), 3.203125, device=device, dtype=torch.bfloat16
     )
-    k_s = torch.full(
-        (1, 128, 1, _HEAD_DIM), 3.203125, device=device, dtype=torch.bfloat16
-    )
-    v_s = torch.ones((1, 128, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+    k_s = torch.empty((1, 128, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+    k_s[:, :16] = 3.203125
+    k_s[:, 16:48] = 3.171875
+    k_s[:, 48:] = 3.125
+    v_s = torch.empty((1, 128, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+    v_s[:, :16] = 1.0
+    v_s[:, 16:48] = -1.0
+    v_s[:, 48:] = 0.5
     ops_s = vc_quantize(k_s, v_s, perm=perm, demean=False)
     w_s = BatchPrefillTSWrapper()
     _plan(
@@ -1265,7 +1270,41 @@ def test_vc_expcast_large_logits():
         vc_config=VCAttentionConfig(demean=False),
     )
     out_s = w_s.run(q_s, ops_s.k, ops_s.v, vc=ops_s.params)
+    ref_s = vca.vc_reference(q_s, ops_s, sm_scale=sm_scale)
     assert torch.isfinite(out_s).all()
-    torch.testing.assert_close(
-        out_s.float(), torch.ones_like(out_s, dtype=torch.float32), rtol=0, atol=2e-2
-    )
+    assert _relative_error(out_s.float(), ref_s) < 6e-2
+
+    # Tiny-scale INT8 Q/K on a partial final tile: padded tail positions must emit
+    # exact zero probability even when INT32_MIN * tile_scale is close to zero.
+    if torch.cuda.get_device_capability() in ((9, 0), (10, 0), (12, 0)):
+        sk_tail = 130
+        perm_tail = torch.arange(sk_tail, device=device, dtype=torch.int32).view(
+            1, 1, -1
+        )
+        q_tiny = torch.full(
+            (1, 16, 1, _HEAD_DIM), 1e-6, device=device, dtype=torch.bfloat16
+        )
+        k_tiny = torch.full(
+            (1, sk_tail, 1, _HEAD_DIM), 1e-6, device=device, dtype=torch.bfloat16
+        )
+        v_tiny = torch.ones(
+            (1, sk_tail, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16
+        )
+        ops_tiny = vc_quantize_int8(
+            q_tiny, k_tiny, v_tiny, perm=perm_tail, demean=False
+        )
+        w_tiny = BatchPrefillTSWrapper()
+        _plan(
+            w_tiny,
+            batch_size=1,
+            seq_len=sk_tail,
+            num_heads=1,
+            sm_scale=sm_scale,
+            qk_dtype=_INT8,
+            seq_len_q=16,
+            vc_config=VCAttentionConfig(demean=False),
+        )
+        out_tiny = w_tiny.run(ops_tiny.q, ops_tiny.k, ops_tiny.v, vc=ops_tiny.params)
+        ref_tiny = vca.vc_reference(q_tiny, ops_tiny, sm_scale=sm_scale)
+        assert torch.isfinite(out_tiny).all()
+        assert _relative_error(out_tiny.float(), ref_tiny) < 3e-2
