@@ -393,6 +393,7 @@ class _Sm100LocalityRuntime:
         self.sm_counts = (int(resources[0].sm.smCount), int(resources[1].sm.smCount))
         self._ev_fork = torch.cuda.Event()
         self._ev_done = (torch.cuda.Event(), torch.cuda.Event())
+        self._ev_combine_done = torch.cuda.Event()
         self._ws: dict[Tuple[int, str, torch.dtype], torch.Tensor] = {}
 
     def empty(
@@ -527,6 +528,10 @@ def run_localized_2gemm_sm100(
     )
 
     # 2. Localized plan (scan + single-launch _LocalizedFill, cached MemPool scratch)
+    s_main = torch.cuda.current_stream(device)
+    capturing = torch.cuda.is_current_stream_capturing()
+    if not capturing:
+        s_main.wait_event(rt._ev_combine_done)
     offs = tuple(rt.scratch(d, "offs", (g_counts[d],), torch.int32) for d in (0, 1))
     ends = tuple(rt.scratch(d, "ends", (g_counts[d],), torch.int32) for d in (0, 1))
     nvb = tuple(rt.scratch(d, "nvb", (1,), torch.int32) for d in (0, 1))
@@ -609,4 +614,6 @@ def run_localized_2gemm_sm100(
 
     # 4. Branchless localized combine
     _compile_localized_combine(dim, top_k, dev_idx)(y_d[0], y_d[1], pos, probs, out)
+    if not capturing:
+        rt._ev_combine_done.record(s_main)
     return out.view(tokens, heads, dim), idx, probs
