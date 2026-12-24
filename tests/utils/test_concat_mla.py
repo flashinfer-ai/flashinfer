@@ -325,6 +325,20 @@ def test_concat_mla_k_rejects_unaligned_data_pointer():
         concat_mla_k(k, k_nope, k_rope)
 
 
+def test_concat_mla_k_zero_tokens_unaligned_head_stride():
+    nope_container = torch.randn(
+        0,
+        NUM_LOCAL_HEADS,
+        QK_NOPE_HEAD_DIM + 2,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    k_nope = nope_container[:, :, :QK_NOPE_HEAD_DIM]
+    k_rope = torch.randn(0, 1, QK_ROPE_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    k = torch.empty(0, NUM_LOCAL_HEADS, K_HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    concat_mla_k(k, k_nope, k_rope)
+
+
 # ────────────────────────── Cross-dtype guard ──────────────────────────
 
 
