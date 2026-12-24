@@ -484,7 +484,7 @@ def get_batch_prefill_attention_sink_uri(
     head_dim_vo: int,
     pos_encoding_mode: int,
     use_sliding_window: bool,
-    use_fp16_qk_reduction: bool,
+    use_fp16_qk_reduction: bool = False,
 ) -> str:
     return _uri(
         f"batch_prefill_with_attention_sink_kv_cache_dtype_q_{filename_safe_dtype_map[dtype_q]}_"
