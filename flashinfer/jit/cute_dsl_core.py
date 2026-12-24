@@ -169,12 +169,18 @@ def _autotune_wheel_provenance(dist, record, direct_url):
                         and lines[0].endswith(b' "$0" "$@"')
                         else None
                     )
+                    # Only plain path characters are normalized: shell operators
+                    # or substitutions would change behavior, not just the prefix.
                     wrapper = (
                         re.fullmatch(
-                            rb'"/(?:[^"\r\n/]+/)*(?P<qexe>python(?:3(?:\.\d+)*)?)"'
-                            rb"(?P<qargs>[ \t][^\r\n]*)?"
-                            rb"|/(?:[^\s\"/]+/)*(?P<exe>python(?:3(?:\.\d+)*)?)"
-                            rb"(?P<args>[ \t][^\r\n]*)?",
+                            rb'"/'
+                            rb'(?:[^"\r\n/\\$`;&|<>()]+/)*'
+                            rb'(?P<qexe>python(?:3(?:\.\d+)*)?)"'
+                            rb"(?P<qargs>[ \t][A-Za-z0-9_.,:=+/@%-]*)?"
+                            rb"|/"
+                            rb"(?:[^\s/\"'\\$`;&|<>()#*?~{}\[\]!]+/)*"
+                            rb"(?P<exe>python(?:3(?:\.\d+)*)?)"
+                            rb"(?P<args>[ \t][A-Za-z0-9_.,:=+/@%-]*)?",
                             exec_args,
                         )
                         if exec_args is not None

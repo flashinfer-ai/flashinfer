@@ -278,9 +278,20 @@ def test_compiler_fingerprint_relocated_wheel(
             "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3\" \"$0\" \"$@\"\n' '''",
             "#!/bin/bash\n'''exec' \"/{prefix}/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
             "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3\" \"$0\" \"$@\"\n' ''\nmain()\n",
+            # Shell operators and substitutions must stay in the raw record.
+            "#!/bin/sh\n'''exec' /{prefix}/bin/python3;#/bin/python3 \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' /{prefix}/bin/python3&x \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/$(printf marker >&2)/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/`id`/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3\" -u$(id) \"$0\" \"$@\"\n' '''\nmain()\n",
         ):
-            _, first = install("a", script=script.format(prefix="a"))
-            _, second = install("different", script=script.format(prefix="different"))
+            strict_a, first = install("a", script=script.format(prefix="a"))
+            strict_d, second = install(
+                "different", script=script.format(prefix="different")
+            )
+            if not local_wheel:
+                assert first == strict_a and second == strict_d
+                assert first != portable
             assert first != second
         for extra in ("malformed\n", "torch/missing.so,,\n"):
             strict, fallback = install("a", extra=extra)
