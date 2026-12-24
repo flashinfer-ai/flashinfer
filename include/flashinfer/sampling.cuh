@@ -1980,8 +1980,8 @@ cudaError_t SamplingFromLogits(T* logits, IdType* output, IdType* indices, uint3
            num_tiles >= kMinSplitTiles)
               ? std::min(std::min(num_tiles, kMaxSplits), ceil_div(kTargetTotalCtas, batch_size))
               : 1;
-      uint32_t tiles_per_split = ceil_div(num_tiles, target_splits);
-      uint32_t num_splits = ceil_div(num_tiles, tiles_per_split);
+      uint32_t tiles_per_split = target_splits > 1 ? ceil_div(num_tiles, target_splits) : 0;
+      uint32_t num_splits = target_splits > 1 ? ceil_div(num_tiles, tiles_per_split) : 1;
       const size_t required_bytes =
           static_cast<size_t>(batch_size) * num_splits * sizeof(Candidate);
 
