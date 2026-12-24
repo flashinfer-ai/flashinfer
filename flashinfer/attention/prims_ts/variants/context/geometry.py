@@ -25,6 +25,7 @@ from .validation import (
     CONTEXT_KV_TILE_N,
     CONTEXT_TILE_SIZE_Q,
     CUDA_GRID_YZ_MAX,
+    TCGEN05_COMPUTE_CAPABILITIES,
     kernel_out_scale_dtype,
     read_indptr,
     read_int32_values,
@@ -52,7 +53,10 @@ from .validation import (
 )
 from ..sage.config import SageAttentionConfig, validate_int8_qk_device
 from ..sage.layout import SageScaleLayout
-from ..vc_attention import VCAttentionConfig
+from ..vc_attention import (
+    VC_NON_TCGEN05_COMPUTE_CAPABILITIES,
+    VCAttentionConfig,
+)
 from typing import Literal, Optional
 
 
@@ -534,6 +538,24 @@ def make_context_scheduler_probe(
 ) -> ContextSchedulerProbe:
     """Build the common static probe and logical work count for policy."""
 
+    capability = torch.cuda.get_device_capability(geometry.device_index)
+    if capability not in TCGEN05_COMPUTE_CAPABILITIES:
+        if isinstance(geometry, PagedContextPlanGeometry):
+            raise NotImplementedError(
+                "attention-ts paged context requires an SM100a/B200, "
+                "SM103a/B300 or SM107a/Rubin GPU; "
+                f"device cuda:{geometry.device_index} has compute capability {capability}"
+            )
+        with torch.cuda.device(geometry.device_index):
+            max_active_clusters = get_max_active_clusters(1)
+        num_seq_tiles = math.ceil(geometry.max_q_len / CONTEXT_TILE_SIZE_Q)
+        logical_work_tiles = geometry.batch_size * num_seq_tiles * geometry.num_qo_heads
+        return ContextSchedulerProbe(
+            single_qkv_instance=True,
+            logical_work_tiles=int(logical_work_tiles),
+            max_active_clusters=max_active_clusters,
+        )
+
     probe = make_context_kernel(
         input_k_dtype=context_cutlass_dtype(geometry.k_dtype),
         device_index=geometry.device_index,
@@ -670,10 +692,15 @@ def resolve_context_plan_geometry(
     window_left: int,
     out_dtype: torch.dtype,
     sage: SageAttentionConfig | None = None,
+    vc: VCAttentionConfig | None = None,
     has_q_offset: bool = True,
 ) -> ContextPlanGeometry:
     """Validate explicit static bounds for a reusable contiguous plan."""
 
+    if vc is not None and not isinstance(vc, VCAttentionConfig):
+        raise TypeError("vc_config must be a VCAttentionConfig instance")
+    if vc is not None and sage is not None:
+        raise ValueError("vc_config cannot be combined with sage")
     dtypes = ContextPlanDtypes.from_inputs(
         qk_dtype,
         qk_dtype if k_dtype is None else k_dtype,
@@ -710,6 +737,11 @@ def resolve_context_plan_geometry(
         raise NotImplementedError(
             "MXFP8 Q/K requires fixed [B, S, H, D] tensors and no left window"
         )
+    if vc is not None and (packed_query or mask_type != "dense"):
+        raise ValueError(
+            "vc_config requires a dense contiguous fixed-length plan; VC-Attention "
+            "has no packed, causal or variable-window kernel"
+        )
 
     batch_size = validate_static_extent(batch_size, "batch_size")
     max_q_len = validate_static_extent(max_q_len, "max_q_len")
@@ -722,7 +754,19 @@ def resolve_context_plan_geometry(
         if head_dim_vo is None
         else validate_static_extent(head_dim_vo, "head_dim_vo")
     )
-    device, device_index = resolve_context_device(device)
+    if (
+        vc is not None
+        and vc.repair_tokens is not None
+        and vc.repair_tokens > max_kv_len
+    ):
+        raise ValueError(
+            f"repair_tokens ({vc.repair_tokens}) cannot exceed max_kv_len ({max_kv_len})"
+        )
+    device, device_index = (
+        resolve_context_device(device)
+        if vc is None
+        else resolve_context_device(device, vc=vc)
+    )
 
     validate_padded_data_extent(batch_size * max_q_len, "batch_size * max_q_len")
     validate_padded_data_extent(batch_size * max_kv_len, "batch_size * max_kv_len")
@@ -783,12 +827,19 @@ def resolve_context_plan_geometry(
             and qk_dtype != torch.float8_e8m0fnu
         ),
         packed_dense_k_mask=packed_query and mask_type == "dense",
+        vc=vc,
         sage=sage,
     )
     if sage is not None:
         validate_context_sage_config(geometry, sage)
     # The recipe is rejected before the device, as in block-sparse plans.
-    validate_int8_qk_device(qk_dtype, device_index)
+    # SM90 and SM120 support INT8 Q/K for VC-Attention.
+    if not (
+        vc is not None
+        and torch.cuda.get_device_capability(device_index)
+        in VC_NON_TCGEN05_COMPUTE_CAPABILITIES
+    ):
+        validate_int8_qk_device(qk_dtype, device_index)
     return geometry
 
 
@@ -860,6 +911,7 @@ def resolve_geometry(
     mask_type: str,
     window_left: int,
     out_dtype: torch.dtype,
+    vc: Optional[VCAttentionConfig] = None,
 ) -> ContextGeometry:
     """Validate one-shot inputs and derive their static wrapper bounds."""
 
@@ -867,7 +919,9 @@ def resolve_geometry(
     validate_output_dtype(out_dtype)
     validate_context_mask(mask_type)
     window_left = validate_context_window_left(window_left, mask_type)
-    device_index = validate_device(q.device)
+    device_index = (
+        validate_device(q.device) if vc is None else validate_device(q.device, vc=vc)
+    )
     device = torch.device("cuda", device_index)
     if (qo_indptr is None) != (kv_indptr is None):
         raise ValueError("qo_indptr and kv_indptr must be provided together")
@@ -1306,13 +1360,19 @@ def two_cta_umma_geometry_eligible(
 
     # Contiguous CTAs pair Q tiles of one head. The nonpersistent launch
     # places heads on grid Y and batch on grid Z, each limited to 65,535.
-    # VC-Attention-QK16 always runs two-CTA. With P in SMEM, the bf16 K ring,
-    # tile-mean ring and row-sum operands leave room for one K/V stage per CTA
-    # at one CTA and three in the halved form. The VC tail needs two.
+    # VC-Attention-QK16 always runs two-CTA on tcgen05 GPUs. With P in SMEM,
+    # the bf16 K ring, tile-mean ring and row-sum operands leave room for one
+    # K/V stage per CTA at one CTA and three in the halved form.
     # VC-Attention-QK8 keeps the E4M3 K ring and follows the device default.
-    vc_qk16 = geometry.vc is not None and geometry.qk_dtype not in (
-        torch.float8_e4m3fn,
-        torch.int8,
+    capability = torch.cuda.get_device_capability(geometry.device_index)
+    vc_qk16 = (
+        geometry.vc is not None
+        and capability in TCGEN05_COMPUTE_CAPABILITIES
+        and geometry.qk_dtype
+        not in (
+            torch.float8_e4m3fn,
+            torch.int8,
+        )
     )
     two_cta = default_two_cta_umma(
         geometry.device_index, geometry.qk_dtype.itemsize * 8

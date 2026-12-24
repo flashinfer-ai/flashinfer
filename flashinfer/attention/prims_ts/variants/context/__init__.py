@@ -410,19 +410,13 @@ class BatchPrefillTSWrapper:
             window_left=window_left,
             out_dtype=resolved_out_dtype,
             sage=sage,
+            vc=vc_config,
             has_q_offset=has_q_offset,
         )
         enable_pdl = resolve_enable_pdl(enable_pdl, geometry.device)
         if sage is not None and sage.v_mean and use_attention_sinks:
             raise NotImplementedError(
                 "Sage V-mean restoration does not support attention sinks"
-            )
-        if vc_config is not None and not isinstance(vc_config, VCAttentionConfig):
-            raise TypeError("vc_config must be a VCAttentionConfig instance")
-        if vc_config is not None and (packed_query or mask_type != "dense"):
-            raise ValueError(
-                "vc_config requires a dense contiguous fixed-length plan; VC-Attention "
-                "has no packed, causal or variable-window kernel"
             )
         if vc_config is not None and (lse_mode != "none" or use_attention_sinks):
             # VC uses quantized P sums; ordinary context LSE/sink math does not apply.
@@ -439,7 +433,7 @@ class BatchPrefillTSWrapper:
             raise ValueError(
                 "VC-Attention requires softmax_rescale_threshold_log2 == 0.0"
             )
-        geometry = replace(geometry, vc=vc_config, out_scale_dtype=out_scale_dtype)
+        geometry = replace(geometry, out_scale_dtype=out_scale_dtype)
         if softmax_scale is None:
             softmax_scale = geometry.head_dim**-0.5
         softmax_scale = normalize_scale(softmax_scale, "softmax_scale", geometry.device)
@@ -1377,6 +1371,7 @@ def batch_prefill(
         mask_type=mask_type,
         window_left=window_left,
         out_dtype=resolved_out_dtype,
+        vc=vc_config,
     )
     wrapper = BatchPrefillTSWrapper()
     wrapper.plan(
@@ -1687,16 +1682,9 @@ def get_prims_ts_batch_prefill_workspace_size(
         window_left=window_left,
         out_dtype=resolved_out_dtype,
         sage=sage,
+        vc=vc_config,
         has_q_offset=has_q_offset,
     )
-    if vc_config is not None and not isinstance(vc_config, VCAttentionConfig):
-        raise TypeError("vc_config must be a VCAttentionConfig instance")
-    if vc_config is not None and (packed_query or mask_type != "dense"):
-        raise ValueError(
-            "vc_config requires a dense contiguous fixed-length plan; VC-Attention "
-            "has no packed, causal or variable-window kernel"
-        )
-    geometry = replace(geometry, vc=vc_config)
     _, _, _, _, total_bytes = resolve_context_workspace_layout(geometry)
     return total_bytes
 

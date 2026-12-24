@@ -9,7 +9,7 @@ the planned Q/K dtype selects the Q/K side:
 
 - **VC-Attention-QK16** (`q_dtype`/`k_dtype` bf16): Q and K stay bf16.
 - **VC-Attention-QK8** (`q_dtype`/`k_dtype` = `vc_qk8_dtype(device)`: INT8 on
-  SM100/B200, E4M3 elsewhere): K is centred by its per-head channel mean, Q and K
+  SM90/SM100/SM120, E4M3 elsewhere): K is centred by its per-head channel mean, Q and K
   are rotated by the normalised 128-point Hadamard matrix and quantized with one
   scale per 128-token Q block and per 128-token K tile.
 
@@ -65,12 +65,12 @@ operands; `vc_config` without `vc` is rejected, and V repair operands need a wra
 
 | Input | Supported values |
 | --- | --- |
-| GPU | SM100a/B200, SM103a/B300; VC plans are rejected on SM107 |
-| Q/K dtype | bf16 (QK16); INT8 on SM100/B200 or E4M3 (QK8, `vc_qk8_dtype(device)`) |
+| GPU | SM90a, SM100a/B200, SM103a/B300, SM120a; VC plans are rejected on SM107 |
+| Q/K dtype | bf16 (QK16); INT8 on SM90/SM100/SM120 or E4M3 (QK8, `vc_qk8_dtype(device)`) |
 | V dtype | `torch.float8_e4m3fn` residuals |
 | Output dtype | `torch.bfloat16` or `torch.float16` |
 | Geometry | `head_dim=128`, `num_qo_heads == num_kv_heads`, `packed_query=False`, `mask_type="dense"` |
-| Kernel form | QK16 runs the two-CTA UMMA form; QK8 follows the device default |
+| Kernel form | SM100/SM103: QK16 runs two-CTA UMMA, QK8 follows the device default; SM90: warp-specialized WGMMA + TMA; SM120: warp-MMA + TMA (static persistent when work exceeds one wave) |
 | Recipes | Tile means (`demean=True`, default); plain E4M3 V (`demean=False`); V repair (`demean=False`, `repair_tiles > 0`) |
 | Preparation inputs | CUDA bf16/fp16 `[B, S, H, 128]` K/V (and Q under QK8); QK16 plans need bf16 Q/K |
 | LSE / attention sinks | Unsupported |
@@ -119,7 +119,8 @@ and return `VCAttentionOperands`, whose `.params` is the run-time object:
 codes), and `vc_quantize_repair` / `vc_quantize_repair_int8` (V repair operands of
 either recipe: the budget fraction of tokens with the largest residual energy gets
 a repair row). A repair plan sets `VCAttentionConfig(demean=False,
-repair_tiles=ops.repair_tiles)`. `vc_reference` is the fp32 torch reference.
+repair_tiles=ops.repair_tiles, repair_tokens=ops.repair_tokens)`. `vc_reference`
+is the fp32 torch reference.
 
 ## Dataflow
 
@@ -143,7 +144,7 @@ the largest residual energies) and `VcRepairRowsPass` (repair tiles and padding)
 
 ## Limitations
 
-- QK8 INT8 codes need SM100/B200 (hardware/ABI): only SM100 has the INT8 tensor core path.
+- QK8 INT8 codes need SM90, SM100, or SM120 (hardware/ABI): SM103 and SM107 lack INT8 tensor cores.
 - VC plans are rejected on SM107, where the dense FP8 kernel runs the softmax exp2 natively (not implemented).
 - Dense, fixed-length, `head_dim=128`, `Hq == Hkv` only; no packed, causal or
   variable-window kernel (not implemented).
@@ -166,6 +167,8 @@ flowchart LR
 | [`__init__.py`](__init__.py) | `VCAttentionConfig`, `VCAttentionParams`, `vc_scale_shapes`, `validate_vc_params`, `vc_qk8_dtype`, repair arithmetic, `vc_reference` |
 | [`quantization.py`](quantization.py) | `vc_token_permutation`, `vc_quantize*`, `VCAttentionOperands`, `VCAttentionPreprocessor` |
 | [`kernel/prepare.py`](kernel/prepare.py) | Preparation kernels `VcKvPass1`, `VcKvPass2`, `VcQKPass`, `VcSelectPass`, `VcRepairRowsPass` |
+| [`kernel/attention.py`](kernel/attention.py) | SM90 WGMMA and SM120 warp-MMA + TMA VC-Attention kernel (`BF16`, `E4M3`, `INT8` Q/K) |
+| [`ops.py`](ops.py) | Shared VC-Attention constants, SMEM layout packer, and device/TMA/epilogue primitives |
 | [`../context/kernel/resources/smem_mu.py`](../context/kernel/resources/smem_mu.py) | `SmemMuResource` tile-mean ring |
 | [`../context/kernel/device/vc_scales.py`](../context/kernel/device/vc_scales.py) | QK8 Q/K scale addressing, `VCKScaleTable` |
 

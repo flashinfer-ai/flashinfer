@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import math
 from dataclasses import dataclass, replace
@@ -31,6 +32,7 @@ pytest.importorskip(
 
 from flashinfer.attention.prims_ts import (
     BatchPrefillTSWrapper,
+    SageAttentionConfig,
     VCAttentionConfig,
     batch_prefill,
 )
@@ -48,12 +50,18 @@ from flashinfer.attention.prims_ts.variants.vc_attention.quantization import (
     vc_token_permutation,
 )
 
-from tests.attention.test_attention_ts_context import _REQUIRES_CONTEXT_GPU
+# VC-Attention runs on SM90, SM100, SM103, and SM120.
+_REQUIRES_CONTEXT_GPU = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() not in vca.VC_COMPUTE_CAPABILITIES,
+    reason="PrimTS VC-Attention requires SM90, SM100, SM103, or SM120",
+)
 
-# The SM107 plan rejects VC-Attention, so tests that need a VC plan skip there.
+# Plans reject VC-Attention on GPUs outside VC_COMPUTE_CAPABILITIES (e.g. SM107).
 _VC_PLAN_GPU = pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7),
-    reason="VC-Attention is off on SM107",
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability() not in vca.VC_COMPUTE_CAPABILITIES,
+    reason="VC-Attention is off on this GPU",
 )
 
 _FP8 = torch.float8_e4m3fn
@@ -63,12 +71,13 @@ _QK8_QUANTIZERS = {
     _FP8: (vc_quantize_fp8, vc_quantize_repair),
     _INT8: (vc_quantize_int8, vc_quantize_repair_int8),
 }
-# INT8 Q/K needs the INT8 tensor core of SM100 (B200).
+# INT8 Q/K needs INT8 tensor cores (SM90, SM100, or SM120).
 _INT8_QK_GPU = pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() != (10, 0),
-    reason="INT8 Q/K needs the INT8 tcgen05 MMA of SM100",
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability() not in vca.VC_INT8_QK_COMPUTE_CAPABILITIES,
+    reason="INT8 Q/K needs INT8 tensor cores (SM90, SM100, or SM120)",
 )
-# The code type VCAttentionPreprocessor picks on this GPU: INT8 on B200, E4M3 elsewhere.
+# The code type VCAttentionPreprocessor picks on this GPU: INT8 on SM90/SM100/SM120, E4M3 elsewhere.
 _QK8 = vca.vc_qk8_dtype("cuda") if torch.cuda.is_available() else _FP8
 _HEAD_DIM = 128
 
@@ -288,6 +297,8 @@ _CASES = (
     _VCCase("one-shot", 1, 2000, 2, one_shot=True),
     _VCCase("qk8", 2, 2048, 2, qk_dtype=_FP8),
     _VCCase("qk8-partial-tile", 1, 2000, 2, qk_dtype=_FP8),
+    # Exceeds one resident wave on SM90 and SM120 to exercise static_persistent.
+    _VCCase("persistent-multi-wave", 2, 4096, 8, qk_dtype=_FP8),
     # V repair. 2000 tokens place one repair tile before the masked partial tail,
     # 4096 two tiles with no tail, 35 a repair tile ahead of a tail whose zero
     # padding outnumbers the tokens.
@@ -304,6 +315,18 @@ _CASES = (
     # tile 2048. The tile gains make a stale table scale the keys wrongly.
     _VCCase(
         "qk8-long-kv", 1, 393216, 1, seq_len_q=256, qk_dtype=_FP8, k_tile_gain=0.25
+    ),
+    pytest.param(
+        _VCCase(
+            "qk8-int8-long-kv",
+            1,
+            262273,
+            1,
+            seq_len_q=256,
+            qk_dtype=_INT8,
+            k_tile_gain=0.25,
+        ),
+        marks=_INT8_QK_GPU,
     ),
     # INT8 Q/K, the paper's B200 recipe: INT32 scores on the float bias.
     pytest.param(
@@ -447,6 +470,7 @@ def _run_case(case: _VCCase):
             vc_config=VCAttentionConfig(
                 demean=ops.demean,
                 repair_tiles=ops.repair_tiles,
+                repair_tokens=ops.repair_tokens if ops.repair_tiles else None,
             ),
         )
     else:
@@ -462,6 +486,7 @@ def _run_case(case: _VCCase):
             vc_config=VCAttentionConfig(
                 demean=ops.demean,
                 repair_tiles=ops.repair_tiles,
+                repair_tokens=ops.repair_tokens if ops.repair_tiles else None,
             ),
         )
         out = wrapper.run(q_run, ops.k, ops.v, vc=ops.params)
@@ -506,7 +531,6 @@ def _relative_error(out: torch.Tensor, reference: torch.Tensor) -> float:
 
 
 @_REQUIRES_CONTEXT_GPU
-@pytest.mark.arch_blackwell
 @pytest.mark.parametrize("case", _CASES, ids=lambda case: case.name)
 def test_vc_attention_matches_dequantized_reference(case: _VCCase):
     out, reference, exact = _run_case(case)
@@ -520,7 +544,6 @@ def test_vc_attention_matches_dequantized_reference(case: _VCCase):
 
 
 @_REQUIRES_CONTEXT_GPU
-@pytest.mark.arch_blackwell
 def test_vc_mean_step():
     """A constant tile mean shifts every output by exactly that constant. A plan
     with demean off equals the means plan fed zero tile means and differs from a
@@ -592,6 +615,12 @@ def test_vc_mean_step():
             "VCAttentionConfig instance",
             id="dict-config",
         ),
+        pytest.param(
+            {"qk_dtype": _FP8, "v_dtype": _FP8, "sage": SageAttentionConfig},
+            ValueError,
+            "cannot be combined with sage",
+            id="sage-and-vc",
+        ),
     ),
 )
 def test_vc_plan_rejects_unsupported_recipes(overrides, error, match):
@@ -658,9 +687,13 @@ def test_vc_run_rejects_mismatched_operands():
     with pytest.raises(ValueError, match="required by a VC plan"):
         wrapper.run(q, ops.k, ops.v)
     plain = BatchPrefillTSWrapper()
-    _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
-    with pytest.raises(ValueError, match="rejected by a plan without"):
-        plain.run(q, ops.k, ops.v, vc=good)
+    if torch.cuda.get_device_capability() in vca.VC_NON_TCGEN05_COMPUTE_CAPABILITIES:
+        with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
+            _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
+    else:
+        _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
+        with pytest.raises(ValueError, match="rejected by a plan without"):
+            plain.run(q, ops.k, ops.v, vc=good)
     ops8 = vc_quantize_fp8(q, k, v)
     with pytest.raises(ValueError, match="belong to VC-Attention-QK8"):
         wrapper.run(q, ops.k, ops.v, vc=replace(good, k_scale=ops8.k_scale))
@@ -877,7 +910,6 @@ def test_vc_quantize_repair_matches_torch_selection(batch, seq_len, heads):
 
 
 @_REQUIRES_CONTEXT_GPU
-@pytest.mark.arch_blackwell
 def test_vc_preprocessor_step_schedule():
     """First 25% of steps: grouping + demeaning (refreshed every 4 steps); afterwards demeaning
     is off and the permutation the window left behind is kept (paper Section 3.4)."""
@@ -1002,6 +1034,7 @@ def test_vc_preprocessor_step_schedule():
         vc_config=VCAttentionConfig(
             demean=late.demean,
             repair_tiles=late.repair_tiles,
+            repair_tokens=late.repair_tokens if late.repair_tiles else None,
         ),
     )
     out_late = wrapper_late.run(q, late.k, late.v, vc=late.params)
@@ -1033,4 +1066,421 @@ def test_vc_preprocessor_step_schedule():
     assert torch.equal(
         ranged_prep.prepare(k, v, grouped_tokens=(200, 900), denoise_step=(1, 40)).perm,
         ranged,
+    )
+
+
+@pytest.mark.parametrize(
+    "capability", list(vca.VC_NON_TCGEN05_COMPUTE_CAPABILITIES), ids=["sm90", "sm120"]
+)
+def test_vc_non_tcgen05_dispatch_and_validation(monkeypatch, capability):
+    """SM90 and SM120 route VC plans for bf16, E4M3 and INT8 Q/K, select
+    persistent scheduling above one wave, and reject non-VC and Sage+VC plans
+    before workspace sizing or compilation."""
+    from flashinfer.attention.prims_ts.variants.context import (
+        BatchPrefillPagedTSWrapper,
+        compile as context_compile,
+        geometry as context_geometry,
+        get_prims_ts_batch_prefill_workspace_size,
+    )
+    from flashinfer.attention.prims_ts.variants.sage.config import SageAttentionConfig
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel import attention
+
+    monkeypatch.setattr(
+        torch.cuda, "get_device_capability", lambda *_a, **_k: capability
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "device", lambda *_a, **_k: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        context_geometry, "get_max_active_clusters", lambda *_a, **_k: 132
+    )
+    assert vca.vc_qk8_dtype("cuda") is _INT8
+
+    dispatched = []
+
+    def record(spec):
+        dispatched.append((spec.qk_dtype, spec.scheduler, spec.vc))
+        attention._validate_vc_spec(spec)
+        return (lambda *a, **kw: None, (("vc_attention", True),))
+
+    monkeypatch.setattr(attention, "compile_vc_context", record)
+    context_compile.get_compiled_context.cache_clear()
+    context_compile.context_compile_spec.cache_clear()
+
+    try:
+        for qk_dtype in (torch.bfloat16, _FP8, _INT8):
+            geom = context_geometry.resolve_context_plan_geometry(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                qk_dtype=qk_dtype,
+                pv_dtype=_FP8,
+                packed_query=False,
+                mask_type="dense",
+                window_left=-1,
+                out_dtype=torch.bfloat16,
+                vc=_MEAN_CONFIG,
+            )
+            spec = context_compile.context_compile_spec(geom)
+            context_compile.get_compiled_context(spec)
+        assert [dt for dt, _, _ in dispatched] == [torch.bfloat16, _FP8, _INT8]
+        assert all(sched == "nonpersistent" for _, sched, _ in dispatched)
+
+        # Oversized work exceeding one wave selects static_persistent.
+        large_geom = context_geometry.resolve_context_plan_geometry(
+            device="cuda",
+            batch_size=2,
+            max_q_len=4096,
+            max_kv_len=4096,
+            num_qo_heads=8,
+            num_kv_heads=8,
+            head_dim=_HEAD_DIM,
+            qk_dtype=torch.bfloat16,
+            pv_dtype=_FP8,
+            packed_query=False,
+            mask_type="dense",
+            window_left=-1,
+            out_dtype=torch.bfloat16,
+            vc=_MEAN_CONFIG,
+        )
+        large_spec = context_compile.context_compile_spec(large_geom)
+        assert large_spec.scheduler == "static_persistent"
+
+        # Workspace sizing succeeds for VC plans and rejects non-VC plans
+        # before sizing or allocation.
+        assert (
+            get_prims_ts_batch_prefill_workspace_size(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=_FP8,
+                out_dtype=torch.bfloat16,
+                vc_config=_MEAN_CONFIG,
+            )
+            > 0
+        )
+        with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
+            get_prims_ts_batch_prefill_workspace_size(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+            )
+        with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
+            BatchPrefillTSWrapper().plan(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+            )
+        with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
+            BatchPrefillPagedTSWrapper().plan(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                page_size=32,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+            )
+        # Combined Sage + VC recipe is rejected at workspace sizing and plan time.
+        with pytest.raises(ValueError, match="cannot be combined with sage"):
+            get_prims_ts_batch_prefill_workspace_size(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=_FP8,
+                k_dtype=_FP8,
+                v_dtype=_FP8,
+                out_dtype=torch.bfloat16,
+                sage=SageAttentionConfig(),
+                vc_config=_MEAN_CONFIG,
+            )
+        with pytest.raises(ValueError, match="cannot be combined with sage"):
+            BatchPrefillTSWrapper().plan(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=_FP8,
+                k_dtype=_FP8,
+                v_dtype=_FP8,
+                out_dtype=torch.bfloat16,
+                sage=SageAttentionConfig(),
+                vc_config=_MEAN_CONFIG,
+            )
+        # SM107 rejects VC plans before workspace sizing.
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda *_a, **_k: (10, 7)
+        )
+        with pytest.raises(ValueError, match="SM107"):
+            get_prims_ts_batch_prefill_workspace_size(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=_FP8,
+                out_dtype=torch.bfloat16,
+                vc_config=_MEAN_CONFIG,
+            )
+    finally:
+        context_compile.get_compiled_context.cache_clear()
+        context_compile.context_compile_spec.cache_clear()
+
+    # VCAttentionConfig validates repair_tokens bounds.
+    assert (
+        VCAttentionConfig(demean=False, repair_tiles=1, repair_tokens=3).repair_tail_len
+        == 3
+    )
+    assert (
+        VCAttentionConfig(
+            demean=False, repair_tiles=1, repair_tokens=128
+        ).repair_tail_len
+        == 0
+    )
+    assert (
+        VCAttentionConfig(
+            demean=False, repair_tiles=2, repair_tokens=200
+        ).repair_tail_len
+        == 72
+    )
+    with pytest.raises(ValueError, match="repair_tokens requires repair_tiles"):
+        VCAttentionConfig(demean=False, repair_tiles=0, repair_tokens=1)
+    with pytest.raises(ValueError, match="repair_tokens must be in"):
+        VCAttentionConfig(demean=False, repair_tiles=1, repair_tokens=0)
+    with pytest.raises(ValueError, match="repair_tokens must be in"):
+        VCAttentionConfig(demean=False, repair_tiles=2, repair_tokens=128)
+
+
+@_REQUIRES_CONTEXT_GPU
+def test_vc_long_kv_fp22_and_int64_prepare():
+    """Verify >262k KV accuracy under biased and correlated V and 64-bit prepare extents."""
+    import cutlass
+    from flashinfer.attention.prims_ts.variants.vc_attention.kernel import prepare
+
+    assert prepare.fake1d(cutlass.BFloat16).shape[0].width == 64
+
+    seq_kv, seq_q = 270000, 256
+    sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
+    q, k, v = _random_inputs(1, seq_kv, 1, seq_len_q=seq_q)
+    perm = torch.arange(seq_kv, device=k.device, dtype=torch.int32).view(1, 1, -1)
+
+    # Biased V with demean=False catches Hopper FP22 under-accumulation.
+    v_bias = (v.float() + 2.0).to(torch.bfloat16)
+    ops_plain = vc_quantize_fp8(q, k, v_bias, perm=perm, demean=False)
+    w_plain = BatchPrefillTSWrapper()
+    _plan(
+        w_plain,
+        batch_size=1,
+        seq_len=seq_kv,
+        num_heads=1,
+        sm_scale=sm_scale,
+        qk_dtype=_FP8,
+        seq_len_q=seq_q,
+        vc_config=VCAttentionConfig(demean=False),
+    )
+    out_plain = w_plain.run(ops_plain.q, ops_plain.k, ops_plain.v, vc=ops_plain.params)
+    ref_plain = vca.vc_reference(q, ops_plain, sm_scale=sm_scale)
+    assert torch.isfinite(out_plain).all()
+    assert _relative_error(out_plain.float(), ref_plain) < 3e-2
+
+    # Correlated Q/K/V with demean=True catches FP22 drift on non-zero-mean weighted residuals.
+    sign = (torch.arange(seq_kv, device=k.device) % 2 * 2 - 1).view(1, seq_kv, 1, 1)
+    q_corr = (q.float() + 0.5).to(torch.bfloat16)
+    k_corr = (k.float() + 0.5 * sign).to(torch.bfloat16)
+    v_corr = (v.float() * 0.2 + 2.0 * sign).to(torch.bfloat16)
+    ops_corr = vc_quantize_fp8(q_corr, k_corr, v_corr, perm=perm, demean=True)
+    w_corr = BatchPrefillTSWrapper()
+    _plan(
+        w_corr,
+        batch_size=1,
+        seq_len=seq_kv,
+        num_heads=1,
+        sm_scale=sm_scale,
+        qk_dtype=_FP8,
+        seq_len_q=seq_q,
+        vc_config=VCAttentionConfig(demean=True),
+    )
+    out_corr = w_corr.run(ops_corr.q, ops_corr.k, ops_corr.v, vc=ops_corr.params)
+    ref_corr = vca.vc_reference(q_corr, ops_corr, sm_scale=sm_scale)
+    assert torch.isfinite(out_corr).all()
+    assert _relative_error(out_corr.float(), ref_corr) < 3e-2
+
+
+@_REQUIRES_CONTEXT_GPU
+def test_vc_expcast_large_logits():
+    """FP32 ExpCast affine stays finite and accurate under large uniform and spike logits."""
+    device = torch.device("cuda")
+    # Uniform large logits (s = 32768, softmax_scale = 1.0): BF16 affine rounding would
+    # cancel every probability to 0 and divide 0 / 0 -> NaN.
+    q = torch.full((1, 1, 1, _HEAD_DIM), 16.0, device=device, dtype=torch.bfloat16)
+    k = torch.full((1, 128, 1, _HEAD_DIM), 16.0, device=device, dtype=torch.bfloat16)
+    v = torch.ones((1, 128, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+    perm = torch.arange(128, device=device, dtype=torch.int32).view(1, 1, -1)
+    ops = vc_quantize(k, v, perm=perm, demean=False)
+    w = BatchPrefillTSWrapper()
+    _plan(
+        w,
+        batch_size=1,
+        seq_len=128,
+        num_heads=1,
+        sm_scale=1.0,
+        qk_dtype=torch.bfloat16,
+        seq_len_q=1,
+        vc_config=VCAttentionConfig(demean=False),
+    )
+    out = w.run(q, ops.k, ops.v, vc=ops.params)
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(
+        out.float(), torch.ones_like(out, dtype=torch.float32), rtol=0, atol=2e-2
+    )
+
+    # Default 1/sqrt(128) scale with differing logits near 116 (where BF16 affine rounding
+    # overflows magic-128 +128 -> 0x437f into E4M3 NaN) and varying V across keys so
+    # incorrect finite weights change the output.
+    sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
+    q_s = torch.full(
+        (1, 16, 1, _HEAD_DIM), 3.203125, device=device, dtype=torch.bfloat16
+    )
+    k_s = torch.empty((1, 128, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+    k_s[:, :16] = 3.203125
+    k_s[:, 16:48] = 3.171875
+    k_s[:, 48:] = 3.125
+    v_s = torch.empty((1, 128, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+    v_s[:, :16] = 2.0
+    v_s[:, 16:48] = 0.5
+    v_s[:, 48:] = 0.125
+    ops_s = vc_quantize(k_s, v_s, perm=perm, demean=False)
+    w_s = BatchPrefillTSWrapper()
+    _plan(
+        w_s,
+        batch_size=1,
+        seq_len=128,
+        num_heads=1,
+        sm_scale=sm_scale,
+        qk_dtype=torch.bfloat16,
+        seq_len_q=16,
+        vc_config=VCAttentionConfig(demean=False),
+    )
+    out_s = w_s.run(q_s, ops_s.k, ops_s.v, vc=ops_s.params)
+    ref_s = vca.vc_reference(q_s, ops_s, sm_scale=sm_scale)
+    assert torch.isfinite(out_s).all()
+    assert _relative_error(out_s.float(), ref_s) < 6e-2
+
+    # Tiny-scale INT8 Q/K on partial final tiles (both even and odd tail lengths):
+    # padded tail positions must emit exact zero probability even when
+    # INT32_MIN * tile_scale is close to zero.
+    if torch.cuda.get_device_capability() in vca.VC_INT8_QK_COMPUTE_CAPABILITIES:
+        for sk_tail in (130, 131):
+            perm_tail = torch.arange(sk_tail, device=device, dtype=torch.int32).view(
+                1, 1, -1
+            )
+            q_tiny = torch.full(
+                (1, 16, 1, _HEAD_DIM), 1e-6, device=device, dtype=torch.bfloat16
+            )
+            k_tiny = torch.full(
+                (1, sk_tail, 1, _HEAD_DIM), 1e-6, device=device, dtype=torch.bfloat16
+            )
+            v_tiny = torch.ones(
+                (1, sk_tail, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16
+            )
+            ops_tiny = vc_quantize_int8(
+                q_tiny, k_tiny, v_tiny, perm=perm_tail, demean=False
+            )
+            w_tiny = BatchPrefillTSWrapper()
+            _plan(
+                w_tiny,
+                batch_size=1,
+                seq_len=sk_tail,
+                num_heads=1,
+                sm_scale=sm_scale,
+                qk_dtype=_INT8,
+                seq_len_q=16,
+                vc_config=VCAttentionConfig(demean=False),
+            )
+            out_tiny = w_tiny.run(
+                ops_tiny.q, ops_tiny.k, ops_tiny.v, vc=ops_tiny.params
+            )
+            ref_tiny = vca.vc_reference(q_tiny, ops_tiny, sm_scale=sm_scale)
+            assert torch.isfinite(out_tiny).all()
+            assert _relative_error(out_tiny.float(), ref_tiny) < 3e-2
+
+
+@_REQUIRES_CONTEXT_GPU
+@pytest.mark.parametrize("seq_kv", [64, 128, 200], ids=["short", "exact", "partial"])
+def test_vc_repair_unused_slots_masked(seq_kv):
+    """Unused zero-key repair slots must not raise the softmax max and underflow
+    the original-token denominator when all valid logits are strongly negative."""
+    device = torch.device("cuda")
+    sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
+    q = torch.full((1, 16, 1, _HEAD_DIM), 4.0, device=device, dtype=torch.bfloat16)
+    k = torch.full((1, seq_kv, 1, _HEAD_DIM), -4.0, device=device, dtype=torch.bfloat16)
+    v = torch.ones((1, seq_kv, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+
+    ops = vc_quantize_repair(k, v, budget=0.02)
+    assert 0 < ops.repair_tokens < ops.repair_tiles * vca.VC_K_BLOCK_SIZE
+    wrapper = BatchPrefillTSWrapper()
+    _plan(
+        wrapper,
+        batch_size=1,
+        seq_len=seq_kv,
+        num_heads=1,
+        sm_scale=sm_scale,
+        qk_dtype=torch.bfloat16,
+        seq_len_q=16,
+        vc_config=VCAttentionConfig(
+            demean=False,
+            repair_tiles=ops.repair_tiles,
+            repair_tokens=ops.repair_tokens,
+        ),
+    )
+    out = wrapper.run(q, ops.k, ops.v, vc=ops.params)
+    ref = vca.vc_reference(q, ops, sm_scale=sm_scale)
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(ref).all()
+    torch.testing.assert_close(out.float(), ref, rtol=0, atol=2e-2)
+    torch.testing.assert_close(
+        out.float(), torch.ones_like(out, dtype=torch.float32), rtol=0, atol=2e-2
     )

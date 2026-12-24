@@ -58,8 +58,11 @@ from .. import (
     vc_repair_kv_len,
 )
 from ....compile_cache import build_and_load_attention_kernel
-from ....device.packing import pack_float2_to_bf16
-from ....device.packing import pack_float4_to_fp8_e4m3
+from ....device.packing import (
+    pack_float2_to_bf16,
+    pack_float4_to_fp8_e4m3,
+    pack_float4_to_int8,
+)
 
 COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3"
 THREADS = 256
@@ -74,24 +77,38 @@ SELECT_BINS = 256
 assert THREADS == SELECT_BINS, "VcSelectPass owns one histogram bin per thread"
 
 
+def _has_packed_f32x2() -> bool:
+    from cutlass.base_dsl.arch import Arch
+    from cutlass.cutlass_dsl import BaseDSL
+
+    return BaseDSL._get_dsl().get_arch_enum() >= Arch.sm_100
+
+
 @cute.jit
 def hadamard128_row(vals, base: cutlass.Constexpr[int], cg: Int32):
     """Unnormalised 128-point Walsh-Hadamard transform of one row in place.
 
     This thread holds 8 columns and the 15 lanes of its column group hold the
     rest. The caller folds the normalisation into its scale. The butterflies run
-    as packed f32x2 pairs because the pass is issue-bound.
+    as packed f32x2 pairs on SM100+ and scalar fp32 on SM90.
     """
+    use_f32x2 = _has_packed_f32x2()
     for h in (1, 2, 4):
         lo = [i for i in range(COLS_PER_THREAD) if (i & h) == 0]
         for q in cutlass.range_constexpr(0, len(lo), 2):
             i0, i1 = lo[q], lo[q + 1]
             a = (vals[base + i0], vals[base + i1])
             b = (vals[base + (i0 ^ h)], vals[base + (i1 ^ h)])
-            vals[base + i0], vals[base + i1] = cute.arch.add_packed_f32x2(a, b)
-            vals[base + (i0 ^ h)], vals[base + (i1 ^ h)] = cute.arch.sub_packed_f32x2(
-                a, b
-            )
+            if cutlass.const_expr(use_f32x2):
+                vals[base + i0], vals[base + i1] = cute.arch.add_packed_f32x2(a, b)
+                vals[base + (i0 ^ h)], vals[base + (i1 ^ h)] = (
+                    cute.arch.sub_packed_f32x2(a, b)
+                )
+            else:
+                vals[base + i0] = a[0] + b[0]
+                vals[base + i1] = a[1] + b[1]
+                vals[base + (i0 ^ h)] = a[0] - b[0]
+                vals[base + (i1 ^ h)] = a[1] - b[1]
     for sbit in cutlass.range_constexpr(4):
         stride = 1 << sbit
         sign = Float32(1.0) - Float32(2.0) * Float32((cg >> sbit) & 1)
@@ -100,9 +117,13 @@ def hadamard128_row(vals, base: cutlass.Constexpr[int], cg: Int32):
             m1 = vals[base + j + 1]
             o0 = cute.arch.shuffle_sync_bfly(m0, stride)
             o1 = cute.arch.shuffle_sync_bfly(m1, stride)
-            vals[base + j], vals[base + j + 1] = cute.arch.fma_packed_f32x2(
-                (m0, m1), (sign, sign), (o0, o1)
-            )
+            if cutlass.const_expr(use_f32x2):
+                vals[base + j], vals[base + j + 1] = cute.arch.fma_packed_f32x2(
+                    (m0, m1), (sign, sign), (o0, o1)
+                )
+            else:
+                vals[base + j] = m0 * sign + o0
+                vals[base + j + 1] = m1 * sign + o1
 
 
 @cute.jit
@@ -163,30 +184,6 @@ def pack_row_fp8(vals, base: cutlass.Constexpr[int], scale_inv: Float32):
             vals[base + 4 * j + 3] * scale_inv,
         )
     return packed.data_ptr().load(count=COLS_PER_THREAD // 4, alignment=8)
-
-
-@cute.jit
-def pack_float4_to_int8(
-    v0: Float32, v1: Float32, v2: Float32, v3: Float32, *, loc=None, ip=None
-) -> Int32:
-    """Round four FP32 values to the nearest INT8, saturating, packed low to high."""
-    return cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .s32 i0, i1, i2, i3;\n"
-        "  .reg .b32 hi;\n"
-        "  cvt.rni.s32.f32 i0, {$r0};\n"
-        "  cvt.rni.s32.f32 i1, {$r1};\n"
-        "  cvt.rni.s32.f32 i2, {$r2};\n"
-        "  cvt.rni.s32.f32 i3, {$r3};\n"
-        "  mov.b32 hi, 0;\n"
-        "  cvt.pack.sat.s8.s32.b32 hi, i3, i2, hi;\n"
-        "  cvt.pack.sat.s8.s32.b32 {$w0}, i1, i0, hi;\n"
-        "}",
-        write_only_types=[Int32],
-        read_only_args=[v0, v1, v2, v3],
-        loc=loc,
-        ip=ip,
-    )
 
 
 @cute.jit
@@ -409,21 +406,23 @@ class VcKvPass1(Shape):
                 mKPerm.iterator.toint(), b, self.rows, h, col0, 2, self.row_bytes
             )
 
-        # Rows past the sequence read token 0 and skip the math, so every load
-        # of a thread is in flight together.
+        # Rows past the sequence clamp to the last token's slot and skip the
+        # math, so every load of a thread is in flight together without
+        # predicated row-offset code (which avoids a ptxas 13.0/13.4 sm_90a
+        # -O2/-O3 CS2R Rd, SRZ + predicated IMAD.WIDE hazard).
         toks = cutlass.Array(Int32, ROWS_PER_THREAD, space=cutlass.AddressSpace.rmem)
         for i in cutlass.range_constexpr(ROWS_PER_THREAD):
-            pos = t * VC_K_BLOCK_SIZE + rg + ROW_GROUPS * i
-            tok = Int32(0)
-            if pos < self.seq_len_kv:
-                tok = pos
-                if cutlass.const_expr(mPerm is not None):
-                    tok = cutlass.inttoptr(
-                        mPerm.iterator.toint()
-                        + (Int64(bh) * self.seq_len_kv + pos) * 4,
-                        mem_space=1,
-                        dtype=Int32,
-                    ).load()
+            pos = cute.math.min(
+                t * VC_K_BLOCK_SIZE + rg + ROW_GROUPS * i,
+                Int32(self.seq_len_kv - 1),
+            )
+            tok = pos
+            if cutlass.const_expr(mPerm is not None):
+                tok = cutlass.inttoptr(
+                    mPerm.iterator.toint() + (Int64(bh) * self.seq_len_kv + pos) * 4,
+                    mem_space=1,
+                    dtype=Int32,
+                ).load()
             toks[i] = tok
         raw = cutlass.Array(
             Int32, ROWS_PER_THREAD * WORDS, space=cutlass.AddressSpace.rmem
@@ -455,10 +454,10 @@ class VcKvPass1(Shape):
             for j in cutlass.range_constexpr(COLS_PER_THREAD):
                 ksum[j] = Float32(0.0)
             for i in cutlass.range_constexpr(ROWS_PER_THREAD):
-                pos = t * VC_K_BLOCK_SIZE + rg + ROW_GROUPS * i
-                kpos = Int32(0)
-                if pos < self.seq_len_kv:
-                    kpos = pos
+                kpos = cute.math.min(
+                    t * VC_K_BLOCK_SIZE + rg + ROW_GROUPS * i,
+                    Int32(self.seq_len_kv - 1),
+                )
                 load_raw(raw, i * WORDS, k_base + Int64(kpos) * self.row_bytes)
             for i in cutlass.range_constexpr(ROWS_PER_THREAD):
                 pos = t * VC_K_BLOCK_SIZE + rg + ROW_GROUPS * i
@@ -889,9 +888,7 @@ class VcQKPass(Shape):
             Int32, ROWS_PER_THREAD * WORDS, space=cutlass.AddressSpace.rmem
         )
         for i in cutlass.range_constexpr(ROWS_PER_THREAD):
-            tok = toks[i]
-            if tok < 0:
-                tok = Int32(0)
+            tok = cute.math.max(toks[i], Int32(0))
             load_raw(raw, i * WORDS, x_base + Int64(tok) * self.row_bytes)
         vals = cutlass.Array(
             Float32,
@@ -1351,7 +1348,7 @@ class VcRepairRowsPass(Shape):
 
 def fake1d(dtype, align=32):
     return cute.runtime.make_fake_compact_tensor(
-        dtype, (cute.sym_int(),), assumed_align=align
+        dtype, (cute.sym_int64(),), assumed_align=align
     )
 
 
@@ -1380,6 +1377,7 @@ def compiled(
     seq_len_q: int,
     repair_tokens: int,
     enable_pdl: bool,
+    compile_arch: tuple[int, int] | None = None,
 ):
     """The kernels of one geometry. ``seq_len_q`` is 0 under QK16 and ``repair_tokens`` is 0
     without repair. ``qk8_dtype`` is the Q/K code type the QK8 kernel writes. Absent
@@ -1568,7 +1566,7 @@ def vc_prepare_fp8(
 def vc_prepare_int8(
     q, k, v, perm, *, demean: bool = True, enable_pdl: Optional[bool] = None
 ):
-    """``prepare_qk8`` with INT8 Q/K codes, for the INT8 tensor core of SM100."""
+    """``prepare_qk8`` with INT8 Q/K codes, for GPUs with INT8 tensor cores."""
     return prepare_qk8(
         q, k, v, perm, qk8_dtype=torch.int8, demean=demean, enable_pdl=enable_pdl
     )
@@ -1638,7 +1636,7 @@ def vc_prepare_repair_int8(
     repair_tokens: int,
     enable_pdl: Optional[bool] = None,
 ):
-    """``prepare_repair`` with INT8 Q/K codes, for the INT8 tensor core of SM100."""
+    """``prepare_repair`` with INT8 Q/K codes, for GPUs with INT8 tensor cores."""
     return prepare_repair(
         q,
         k,
@@ -1694,6 +1692,7 @@ def prepare(
             s_q,
             repair_tokens,
             enable_pdl,
+            torch.cuda.get_device_capability(dev),
         )
     if not repair and (
         perm is None or tuple(perm.shape) != (b, h, s_k) or perm.device != dev

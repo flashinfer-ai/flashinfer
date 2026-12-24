@@ -26,8 +26,8 @@ E4M3 through the ExpCast path in both recipes of the Q/K side:
 * VC-Attention-QK8 (plan ``q_dtype`` E4M3 or INT8) centres K by its per-head
   channel mean, rotates Q and K by the normalised 128-point Hadamard matrix and
   quantizes them with one scale per 128-token Q block and per 128-token K tile.
-  INT8 Q/K is the paper's B200 configuration and needs the INT8 tensor core
-  of SM100; E4M3 Q/K is its B300 configuration.
+  INT8 Q/K uses INT8 tensor cores on SM90, SM100, and SM120; E4M3 Q/K runs on
+  SM103 and other supported architectures.
 
 This module holds what the kernel and the plan need: the tile constants, the
 mean operand shapes, ``VCAttentionConfig`` and ``VCAttentionParams`` with
@@ -49,12 +49,33 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from ...common.tensors import (
+    SUPPORTED_COMPUTE_CAPABILITIES as _TCGEN05_COMPUTE_CAPABILITIES,
+)
+from ..sage.config import (
+    INT8_QK_COMPUTE_CAPABILITIES as _TCGEN05_INT8_QK_CAPABILITIES,
+)
+
 if TYPE_CHECKING:
     from .quantization import VCAttentionOperands
 
 
 # The head dimension the preparation kernels and the attention plans support.
 VC_HEAD_DIM = 128
+# Compute capabilities served by VC-Attention (non-tcgen05 WGMMA/warp-MMA,
+# full VC support, and INT8 Q/K tensor-core support).
+VC_NON_TCGEN05_COMPUTE_CAPABILITIES = ((9, 0), (12, 0))
+VC_COMPUTE_CAPABILITIES = tuple(
+    sorted(
+        (
+            *VC_NON_TCGEN05_COMPUTE_CAPABILITIES,
+            *(c for c in _TCGEN05_COMPUTE_CAPABILITIES if c != (10, 7)),
+        )
+    )
+)
+VC_INT8_QK_COMPUTE_CAPABILITIES = tuple(
+    sorted((*VC_NON_TCGEN05_COMPUTE_CAPABILITIES, *_TCGEN05_INT8_QK_CAPABILITIES))
+)
 # The K/V tile whose value mean the kernel restores, its only supported size.
 VC_K_BLOCK_SIZE = 128
 # Q tokens per E4M3 Q scale of VC-Attention-QK8, powers of two up to the Q tile.
@@ -65,7 +86,7 @@ VC_MEAN_MMA_K = 16
 VC_MEAN_OPERANDS = 2
 VC_MEAN_GROUP_TILES = VC_MEAN_OPERANDS * VC_MEAN_MMA_K // 2
 E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
-# Largest magnitude of the symmetric INT8 Q/K code of VC-Attention-QK8 on B200.
+# Largest magnitude of the symmetric INT8 Q/K code of VC-Attention-QK8.
 INT8_QK_MAX = float(torch.iinfo(torch.int8).max)
 
 
@@ -93,7 +114,10 @@ class VCAttentionConfig:
     residuals after the sequence and the kernel adds them to the output. Each
     repair tile costs one extra K/V tile of attention work. Budgets of two to
     five percent of the sequence were used so far and the count cannot exceed
-    the number of sequence tiles.
+    the number of sequence tiles. When ``repair_tokens`` is given, slots past
+    ``repair_tokens`` in the final repair tile are masked before softmax max
+    reduction and probability packing so zero-filled unused repair keys cannot
+    affect the row maximum.
 
     Under VC-Attention-QK8, the plan with E4M3 Q and K, every 128-token Q
     block shares one E4M3 Q scale and every 128-token K/V tile one K scale.
@@ -101,12 +125,40 @@ class VCAttentionConfig:
 
     demean: bool = True
     repair_tiles: int = 0
+    repair_tokens: int | None = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.repair_tiles, bool) or not isinstance(
+            self.repair_tiles, int
+        ):
+            raise TypeError("repair_tiles must be an integer")
         if self.repair_tiles < 0:
             raise ValueError(f"repair_tiles must be >= 0, got {self.repair_tiles}")
         if self.repair_tiles and self.demean:
             raise ValueError("repair_tiles requires demean=False")
+        if self.repair_tokens is not None:
+            if isinstance(self.repair_tokens, bool) or not isinstance(
+                self.repair_tokens, int
+            ):
+                raise TypeError("repair_tokens must be an integer or None")
+            if self.repair_tiles == 0:
+                if self.repair_tokens != 0:
+                    raise ValueError("repair_tokens requires repair_tiles > 0")
+            else:
+                min_tokens = (self.repair_tiles - 1) * VC_K_BLOCK_SIZE
+                max_tokens = self.repair_tiles * VC_K_BLOCK_SIZE
+                if not (min_tokens < self.repair_tokens <= max_tokens):
+                    raise ValueError(
+                        f"repair_tokens must be in ({min_tokens}, {max_tokens}] "
+                        f"for repair_tiles={self.repair_tiles}, got {self.repair_tokens}"
+                    )
+
+    @property
+    def repair_tail_len(self) -> int:
+        """Valid rows in the last repair tile, or 0 when no repair tile is partial."""
+        if self.repair_tiles == 0 or self.repair_tokens is None:
+            return 0
+        return self.repair_tokens % VC_K_BLOCK_SIZE
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -187,11 +239,11 @@ def vc_mean_operand_shape(head_dim: int) -> tuple[int, int]:
 
 
 def vc_qk8_dtype(device: torch.device | int | str) -> torch.dtype:
-    """The Q/K code type of VC-Attention-QK8 on ``device``: INT8 on SM100 (B200),
-    whose tensor core multiplies INT8 codes, and E4M3 on every other Blackwell,
-    as the paper configures B200 and B300. VC plans reject SM107, so the E4M3
-    answer there only names the preparation's code type."""
-    if torch.cuda.get_device_capability(device) == (10, 0):
+    """The Q/K code type of VC-Attention-QK8 on ``device``: INT8 on SM90,
+    SM100, and SM120, whose tensor cores multiply INT8 codes, and E4M3 on
+    SM103 and SM107. VC plans reject SM107, so the E4M3 answer there only
+    names the preparation's code type."""
+    if torch.cuda.get_device_capability(device) in VC_INT8_QK_COMPUTE_CAPABILITIES:
         return torch.int8
     return torch.float8_e4m3fn
 
@@ -223,15 +275,21 @@ def vc_reference(
     v = ops.v.float() * ops.v_scale.unsqueeze(1)
     repairs_v = ops.repair_tiles > 0
     if repairs_v:
-        # Repair rows add to the numerator only, the zero padding of the partial
-        # last tile is masked, and the denominator runs over the original tokens.
+        # Repair rows add to the numerator only, unused repair slots and the
+        # zero padding of the partial last tile are masked, and the denominator
+        # runs over the original tokens.
         repair = ops.repair_tiles * VC_K_BLOCK_SIZE
         whole = ops.seq_len_kv // VC_K_BLOCK_SIZE * VC_K_BLOCK_SIZE
         end = ops.seq_len_kv + repair
         row = torch.arange(s_k, device=k.device)
         original = (row < whole) | ((row >= whole + repair) & (row < end))
+        invalid = row >= end
+        if ops.repair_tokens > 0:
+            invalid = invalid | (
+                (row >= whole + ops.repair_tokens) & (row < whole + repair)
+            )
         scores = torch.einsum("bqhd,bkhd->bhqk", q, k) * sm_scale
-        scores = scores.masked_fill(row >= end, -torch.inf)
+        scores = scores.masked_fill(invalid, -torch.inf)
         weights = torch.exp(scores - scores.amax(dim=-1, keepdim=True))
         out = torch.einsum("bhqk,bkhd->bqhd", weights, v)
         denom = weights[..., original].sum(dim=-1).permute(0, 2, 1)  # [B, Sq, H]
@@ -308,6 +366,9 @@ def vc_scale_shapes(
 __all__ = [
     "E4M3_MAX",
     "INT8_QK_MAX",
+    "VC_COMPUTE_CAPABILITIES",
+    "VC_INT8_QK_COMPUTE_CAPABILITIES",
+    "VC_NON_TCGEN05_COMPUTE_CAPABILITIES",
     "vc_qk8_dtype",
     "VC_HEAD_DIM",
     "VC_K_BLOCK_SIZE",
