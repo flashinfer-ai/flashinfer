@@ -171,3 +171,74 @@ def test_cuda_mixed_prefixes(dtype, index_dtype):
         s, log, actual, 4, 4, None, lengths, **mtp._OPTIONS
     )
     assert ".f64" not in kernel.asm["ptx"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_cuda_prefix_validation(index_dtype):
+    from flashinfer.gdn_kernels import gdn_decode_mtp_replay as mtp
+
+    valid = torch.empty((), device="cuda", dtype=torch.bool)
+    for values in ([0], [0, 3, 8], [1, -1, 3], [0, 8, 9], [0, 2**31 - 1]):
+        lengths = torch.tensor(values, device="cuda", dtype=index_dtype)
+        mtp._valid_prefixes[(1,)](lengths, valid, len(values), 8, 4, num_warps=1)
+        assert valid.item() == all(0 <= x <= 8 for x in values)
+    if index_dtype == torch.int64:
+        lengths = torch.tensor([2**32 + 1], device="cuda", dtype=index_dtype)
+        mtp._valid_prefixes[(1,)](lengths, valid, 1, 8, 1, num_warps=1)
+        assert not valid.item()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("b,m", [(1, 8), (4, 3), (16, 8)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_cuda_replay_graph(b, m, dtype):
+    from flashinfer.gdn_kernels import gdn_decode_mtp_replay as mtp
+
+    gen = torch.Generator(device="cuda").manual_seed(11258)
+
+    def rand(*shape):
+        return torch.randn(b, *shape, device="cuda", generator=gen)
+
+    q, k = [
+        torch.nn.functional.normalize(rand(m, 16, 128), dim=-1).to(dtype)
+        for _ in range(2)
+    ]
+    v, s = rand(m, 32, 128).to(dtype), rand(32, 128, 128)
+    g, beta = rand(m, 32).sigmoid(), rand(m, 32).sigmoid()
+    lengths = torch.zeros(b, 2, device="cuda", dtype=torch.int64)[:, 0]
+    saved = s.clone()
+
+    def run():
+        out, log = mtp.gdn_mtp_verify_log(q, k, v, s, g, beta)
+        return out, log, mtp.gdn_mtp_commit_prefix_replay(s, log, lengths)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, log, state = run()
+    for offset in (0, m, 1):
+        lengths.copy_((torch.arange(b, device="cuda") + offset) % (m + 1))
+        v.neg_()
+        graph.replay()
+        ref_out = torch.empty_like(out)
+        ref_log = torch.empty_like(log)
+        ref_state = torch.empty_like(state)
+        grid = (16, 32, b)
+        mtp._verify[grid](
+            s, q, k, v, g, beta, ref_out, ref_log, m, 32, 2, **mtp._OPTIONS
+        )
+        mtp._replay[grid](
+            s, ref_log, ref_state, m, 32, None, lengths.contiguous(), **mtp._OPTIONS
+        )
+        for actual, expected in (
+            (s, saved),
+            (out, ref_out),
+            (log, ref_log),
+            (state, ref_state),
+        ):
+            assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))

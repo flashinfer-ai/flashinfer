@@ -20,11 +20,13 @@ import triton.language as tl
 
 
 def recommend_mtp_commit_mode(m: int, device_bw_gb_s: float | None = None) -> str:
-    """Compare logical bytes per head, assuming scatter selects a slot for free.
+    """Return the lower logical traffic mode, assuming free scatter slot selection.
 
     Scatter costs (1+m)*65536, replay costs 3*65536+(m+r)*1028.
-    Even at r=m, replay wins for m >= 3. Common positive bandwidth cancels
-    from both times. Cache effects and launch overhead can shift measured latency.
+    Even at r=m, replay moves fewer logical bytes for m >= 3. A common
+    positive bandwidth cancels. This is not a latency predictor or dispatch
+    policy: batch size, cache residency and launch overhead can reverse the
+    ranking. Benchmark both modes on the intended workload.
     """
     if m < 1 or (device_bw_gb_s is not None and device_bw_gb_s <= 0):
         raise ValueError("m and bandwidth must be positive")
@@ -42,10 +44,21 @@ def _advance(state, gate, key, z):
 
 @triton.jit
 def _verify(
-    S, Q, K, V, G, Beta, O, Log, M: tl.constexpr, HV: tl.constexpr, GROUP: tl.constexpr
+    S,
+    Q,
+    K,
+    V,
+    G,
+    Beta,
+    O,
+    Log,
+    M: tl.constexpr,
+    HV: tl.constexpr,
+    GROUP: tl.constexpr,
+    BV: tl.constexpr = 8,
 ):
     b, h = tl.program_id(2).to(tl.int64), tl.program_id(1)
-    row = tl.program_id(0) * 8 + tl.arange(0, 8)
+    row = tl.program_id(0) * BV + tl.arange(0, BV)
     col = tl.arange(0, 128)
     state = tl.load(S + (b * HV + h) * 16384 + row[:, None] * 128 + col[None, :])
     for i in tl.static_range(M):
@@ -76,10 +89,17 @@ def _replay_step(state, base, row, col):
 
 @triton.jit
 def _replay(
-    S, Log, Result, M: tl.constexpr, HV: tl.constexpr, R: tl.constexpr, Lengths=None
+    S,
+    Log,
+    Result,
+    M: tl.constexpr,
+    HV: tl.constexpr,
+    R: tl.constexpr,
+    Lengths=None,
+    BV: tl.constexpr = 8,
 ):
     b, h = tl.program_id(2).to(tl.int64), tl.program_id(1)
-    row = tl.program_id(0) * 8 + tl.arange(0, 8)
+    row = tl.program_id(0) * BV + tl.arange(0, BV)
     col = tl.arange(0, 128)
     offset = (b * HV + h) * 16384 + row[:, None] * 128 + col[None, :]
     state = tl.load(S + offset)
@@ -92,6 +112,28 @@ def _replay(
         for i in range(length):
             state = _replay_step(state, first + i * HV * 257, row, col)
     tl.store(Result + offset, state)
+
+
+@triton.jit
+def _valid_prefixes(Lengths, Valid, B, M, BLOCK: tl.constexpr):
+    # Collapse two comparisons, their conjunction and the batch reduction into
+    # one launch. Keep int64 lengths wide until after both comparisons.
+    i = tl.arange(0, BLOCK)
+    r = tl.load(Lengths + i, mask=i < B, other=0)
+    tl.store(Valid, tl.min(((r >= 0) & (r <= M)).to(tl.int32), axis=0))
+
+
+def _check_prefixes(lengths, m):
+    b = lengths.numel()
+    if b <= 1024:
+        valid = lengths.new_empty((), dtype=torch.bool)
+        with torch.cuda.device(lengths.device):
+            _valid_prefixes[(1,)](
+                lengths, valid, b, m, triton.next_power_of_2(b), num_warps=1
+            )
+    else:
+        valid = ((lengths >= 0) & (lengths <= m)).all()
+    torch._assert_async(valid, "prefix lengths must be in [0, m]")
 
 
 def _check(state, m, *inputs):
@@ -110,6 +152,13 @@ def _check(state, m, *inputs):
 
 # Only the explicit state update may fuse. Verification and replay must round alike.
 _OPTIONS = dict(num_warps=2, enable_fp_fusion=False)
+
+
+def _launch_config(b, hv, m):
+    # Smaller row tiles expose more parallel work for a single sequence.
+    if hv == 32 and m in (3, 8):
+        return (4 if b == 1 and m == 8 else 8), 1
+    return 8, 2
 
 
 def gdn_mtp_verify_log(
@@ -148,9 +197,23 @@ def gdn_mtp_verify_log(
     )
     out = torch.empty_like(v)
     log = initial_state.new_empty((*gates, 257))
+    bv, warps = _launch_config(b, hv, m)
     with torch.cuda.device(v.device):
-        _verify[(16, hv, b)](
-            initial_state, q, k, v, g, beta, out, log, m, hv, hv // h, **_OPTIONS
+        _verify[(128 // bv, hv, b)](
+            initial_state,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            out,
+            log,
+            m,
+            hv,
+            hv // h,
+            bv,
+            num_warps=warps,
+            enable_fp_fusion=False,
         )
     return out, log
 
@@ -173,14 +236,31 @@ def gdn_mtp_commit_prefix_replay(
             or r.device != initial_state.device
         ):
             raise ValueError("expected int32/int64 [B] on the state device")
-        torch._assert_async(
-            ((r >= 0) & (r <= m)).all(), "prefix lengths must be in [0, m]"
-        )
         lengths = r.contiguous()
+        _check_prefixes(lengths, m)
         r = None
     elif type(r) is not int or not 0 <= r <= m:
         raise ValueError("expected an integer prefix length in [0, m]")
+    return _commit_prefix_replay_impl(initial_state, log, r, lengths)
+
+
+def _commit_prefix_replay_impl(initial_state, log, r, lengths):
+    """Internal launch for validated inputs. Never cache validation across calls."""
+    b, hv = initial_state.shape[:2]
+    m = log.size(1)
+    bv, warps = _launch_config(b, hv, m)
     result = torch.empty_like(initial_state)
     with torch.cuda.device(initial_state.device):
-        _replay[(16, hv, b)](initial_state, log, result, m, hv, r, lengths, **_OPTIONS)
+        _replay[(128 // bv, hv, b)](
+            initial_state,
+            log,
+            result,
+            m,
+            hv,
+            r,
+            lengths,
+            bv,
+            num_warps=warps,
+            enable_fp_fusion=False,
+        )
     return result
