@@ -360,8 +360,8 @@ def _validate_slot_args(
     ``output_state_indices``, ``checkpoint_state_indices`` and ``prefix_lens``
     let a caller keep its states in one pool addressed per sequence (a paged
     recurrent-state cache): read and write rows differ, checkpoints land in
-    pool rows, and checkpoint positions are absolute. Only the native non-CP
-    kernels implement them.
+    pool rows, and checkpoint positions are absolute. Triton dyadic supports
+    separate output slots only.
     """
 
     given = [
@@ -376,7 +376,9 @@ def _validate_slot_args(
     if not given:
         return False
     names = ", ".join(given)
-    if backend not in ("auto", "flashinfer"):
+    if backend not in ("auto", "flashinfer") and not (
+        backend == "triton_dyadic" and given == ["output_state_indices"]
+    ):
         raise ValueError(
             f"{names} require the native non-CP kernels "
             f'(backend="auto" or "flashinfer"), got backend={backend!r}'
@@ -1586,7 +1588,13 @@ def chunk_gated_delta_rule(
     state_indices: Optional[torch.Tensor] = None,
     _cp_chunk_len: Optional[int] = None,
     backend: Literal[
-        "auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute", "qla_cute"
+        "auto",
+        "flashinfer",
+        "cake_gdn",
+        "cudnn",
+        "sm120_cute",
+        "qla_cute",
+        "triton_dyadic",
     ] = "auto",
     max_seqlen: Optional[int] = None,
     *,
@@ -1739,7 +1747,7 @@ def chunk_gated_delta_rule(
         Internal context-parallel chunk-length override used for testing and
         tuning. ``None`` lets the CP backend select the length automatically;
         an explicit value must be a multiple of 64.
-    backend : {"auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute", "qla_cute"}
+    backend : {"auto", "flashinfer", "cake_gdn", "cudnn", "sm120_cute", "qla_cute", "triton_dyadic"}
         ``auto`` uses the native SM90/SM100/SM120 kernels and context-parallel
         routing, and may select cuDNN for measured SM100 raw-gate inference
         workloads. Automatic cuDNN selection requires both gate-fusion flags,
@@ -2031,6 +2039,10 @@ def chunk_gated_delta_rule(
 
     Notes
     -----
+    - ``backend="triton_dyadic"`` explicitly opts into experimental
+      single-sequence BF16 GVA prefill (128-wide heads, two V heads per Q/K
+      head, precomputed gates). Automatic routing is unchanged. See
+      ``flashinfer/experimental/gdn_dyadic_triton/README.md`` for details.
     - ``backend="sm120_cute"`` explicitly selects the experimental RTX 6000D
       SM120 D=128 CuTe implementation. Fast calls require native finite FP32
       log gates (``gate_domain="log"``), FP32 beta/state and matching immutable
@@ -2071,6 +2083,7 @@ def chunk_gated_delta_rule(
         "cudnn",
         "sm120_cute",
         "qla_cute",
+        "triton_dyadic",
     ):
         raise ValueError(f"unsupported GDN backend: {backend!r}")
     if backend == "qla_cute":
@@ -2329,6 +2342,41 @@ def chunk_gated_delta_rule(
     head_size = q.size(2)
     num_o_heads = max(num_q_heads, num_v_heads)
     num_sab_heads = num_o_heads
+
+    if backend == "triton_dyadic":
+        from .api_logging import warn_experimental_backend_once
+        from .experimental.gdn_dyadic_triton import try_prefill
+
+        if (
+            use_cp is not True
+            and not checkpoint_every_n_tokens
+            and prefix_lens is None
+            and not use_gate_in_kernel
+            and not beta_is_logit
+            and _cp_chunk_len is None
+        ):
+            result = try_prefill(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                cu_seqlens,
+                initial_state=initial_state,
+                output_state=output_state,
+                state_indices=state_indices,
+                output_state_indices=output_state_indices,
+                output=output,
+                scale=scale,
+                gate_domain=gate_domain,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            )
+            if result is not None:
+                warn_experimental_backend_once(
+                    "chunk_gated_delta_rule", "triton_dyadic"
+                )
+                return result if output_final_state else result[0]
+        raise ValueError("Unsupported triton_dyadic GDN prefill configuration")
 
     cudnn_auto = (
         backend == "auto"
