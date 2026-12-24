@@ -76,6 +76,26 @@ inline cudaError_t GetRadixTopKLaunchConfig(uint32_t num_elements, uint32_t vec_
   }
 }
 
+inline cudaError_t CheckRadixTopKMultiCTAConcurrency(const void* kernel, uint32_t block_threads,
+                                                     uint32_t smem_size, int num_sms,
+                                                     uint32_t ctas_per_group) {
+  if (ctas_per_group <= 1) {
+    return cudaSuccess;
+  }
+  int max_blocks_per_sm = 0;
+  FLASHINFER_CUDA_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+      &max_blocks_per_sm, kernel, static_cast<int>(block_threads), smem_size));
+  const uint64_t max_concurrent_ctas = static_cast<uint64_t>(std::max(max_blocks_per_sm, 0)) *
+                                       static_cast<uint64_t>(std::max(num_sms, 0));
+  // Multi-CTA radix kernels synchronize across all CTAs in a group using a
+  // device-side software barrier; if one group needs more CTAs than the GPU
+  // can keep resident concurrently, the launch would deadlock permanently.
+  if (ctas_per_group > max_concurrent_ctas) {
+    return cudaErrorNotSupported;
+  }
+  return cudaSuccess;
+}
+
 // ==================== Multi-CTA Top-K Implementation ====================
 
 // Acquire/Release primitives for inter-CTA synchronization
@@ -1579,13 +1599,16 @@ cudaError_t RadixTopKMaskLogitsMultiCTA(DType* logits, DType* masked_logits, IdT
     return cudaErrorNotSupported;
   }
 
+  FLASHINFER_CUDA_CALL(
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+  FLASHINFER_CUDA_CALL(
+      CheckRadixTopKMultiCTAConcurrency(kernel, BLOCK_THREADS, smem_size, num_sms, ctas_per_group));
+
   // Calculate number of groups (how many rows to process concurrently)
   uint32_t num_groups = std::min(static_cast<uint32_t>(num_sms) / ctas_per_group, batch_size);
   if (num_groups == 0) num_groups = 1;
   uint32_t total_ctas = num_groups * ctas_per_group;
 
-  FLASHINFER_CUDA_CALL(
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
   dim3 nblks(total_ctas);
   dim3 nthrs(BLOCK_THREADS);
   void* args[] = {&logits,     &masked_logits,     &top_k_arr,  &top_k_val,     &vocab_size,
@@ -1925,13 +1948,16 @@ cudaError_t RadixTopKRenormProbMultiCTA(DType* probs, DType* renormed_prob, IdTy
       chunk_size, smem_size, kernel));
   const bool single_cta = (ctas_per_group == 1);
 
+  FLASHINFER_CUDA_CALL(
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+  FLASHINFER_CUDA_CALL(
+      CheckRadixTopKMultiCTAConcurrency(kernel, BLOCK_THREADS, smem_size, num_sms, ctas_per_group));
+
   // Calculate number of groups (how many rows to process concurrently)
   uint32_t num_groups = std::min(static_cast<uint32_t>(num_sms) / ctas_per_group, batch_size);
   if (num_groups == 0) num_groups = 1;
   uint32_t total_ctas = num_groups * ctas_per_group;
 
-  FLASHINFER_CUDA_CALL(
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
   dim3 nblks(total_ctas);
   dim3 nthrs(BLOCK_THREADS);
   void* args[] = {&probs,      &renormed_prob,     &top_k_arr,  &top_k_val,     &vocab_size,
@@ -2044,6 +2070,11 @@ cudaError_t RadixTopKPageTableTransformMultiCTA(
   }
   const bool single_cta = (ctas_per_group == 1);
 
+  FLASHINFER_CUDA_CALL(
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+  FLASHINFER_CUDA_CALL(
+      CheckRadixTopKMultiCTAConcurrency(kernel, BLOCK_THREADS, smem_size, num_sms, ctas_per_group));
+
   uint32_t num_groups = std::min(static_cast<uint32_t>(num_sms) / ctas_per_group, num_rows);
   if (num_groups == 0) num_groups = 1;
   uint32_t total_ctas = num_groups * ctas_per_group;
@@ -2056,8 +2087,6 @@ cudaError_t RadixTopKPageTableTransformMultiCTA(
   dim3 nblks(total_ctas);
   dim3 nthrs(BLOCK_THREADS);
   auto launch_kernel = [&](auto kernel, auto... page_table_args) -> cudaError_t {
-    FLASHINFER_CUDA_CALL(
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
     void* args[] = {&input,
                     &output_page_table,
                     &output_values,
@@ -2157,6 +2186,11 @@ cudaError_t RadixTopKRaggedTransformMultiCTA(DType* input, IdType* output_indice
   }
   const bool single_cta = (ctas_per_group == 1);
 
+  FLASHINFER_CUDA_CALL(
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+  FLASHINFER_CUDA_CALL(
+      CheckRadixTopKMultiCTAConcurrency(kernel, BLOCK_THREADS, smem_size, num_sms, ctas_per_group));
+
   uint32_t num_groups = std::min(static_cast<uint32_t>(num_sms) / ctas_per_group, num_rows);
   if (num_groups == 0) num_groups = 1;
   uint32_t total_ctas = num_groups * ctas_per_group;
@@ -2188,8 +2222,6 @@ cudaError_t RadixTopKRaggedTransformMultiCTA(DType* input, IdType* output_indice
                   &chunk_size,
                   &ctas_per_group};
 
-  FLASHINFER_CUDA_CALL(
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
   FLASHINFER_CUDA_CALL(cudaLaunchKernel(kernel, nblks, nthrs, args, smem_size, stream));
 
   return cudaSuccess;
@@ -2258,6 +2290,11 @@ cudaError_t RadixTopKMultiCTA(DType* input, IdType* output_indices, DType* outpu
   }
   const bool single_cta = (ctas_per_group == 1);
 
+  FLASHINFER_CUDA_CALL(
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+  FLASHINFER_CUDA_CALL(
+      CheckRadixTopKMultiCTAConcurrency(kernel, BLOCK_THREADS, smem_size, num_sms, ctas_per_group));
+
   // Calculate number of groups (how many rows to process concurrently)
   uint32_t num_groups = std::min(static_cast<uint32_t>(num_sms) / ctas_per_group, batch_size);
   if (num_groups == 0) num_groups = 1;
@@ -2280,8 +2317,6 @@ cudaError_t RadixTopKMultiCTA(DType* input, IdType* output_indices, DType* outpu
       &vocab_size,    &batch_size,     &row_states_buffer, &det_scratch_buffer, &chunk_size,
       &ctas_per_group};
 
-  FLASHINFER_CUDA_CALL(
-      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
   FLASHINFER_CUDA_CALL(cudaLaunchKernel(kernel, nblks, nthrs, args, smem_size, stream));
 
   return cudaSuccess;

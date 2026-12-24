@@ -160,3 +160,61 @@ def test_radix_top_k_transform_shared_memory(
                 )
         else:
             torch.testing.assert_close(actual.sort(-1).values, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "op,deterministic",
+    [
+        ("renorm", False),
+        ("renorm", True),
+        ("mask", False),
+        ("basic", False),
+        ("basic", True),
+        ("page_table", False),
+        ("ragged", False),
+    ],
+)
+def test_radix_top_k_rejects_oversubscribed_multi_cta(monkeypatch, op, deterministic):
+    """Multi-CTA radix kernels must return an error instead of deadlocking when
+    a single row requires more CTAs than the GPU can keep resident concurrently."""
+    if op in ("basic", "page_table", "ragged"):
+        monkeypatch.setenv("FLASHINFER_TOPK_ALGO", "multi_cta")
+    device = torch.device("cuda:0")
+    properties = torch.cuda.get_device_properties(device)
+    # Each CTA holds at most (optin_smem - fixed_smem) / 4 fp32 elements and uses
+    # 1024 threads + near-max dynamic shared memory.
+    max_elems_per_cta = (properties.shared_memory_per_block_optin - 2080) // 4
+    max_ctas_per_sm = max(
+        1,
+        properties.shared_memory_per_multiprocessor
+        // max(1, properties.shared_memory_per_block_optin - 4096),
+    )
+    vocab_size = (
+        properties.multi_processor_count * max_ctas_per_sm + 2
+    ) * max_elems_per_cta
+    x = torch.ones((1, vocab_size), device=device, dtype=torch.float32)
+
+    with pytest.raises(RuntimeError, match="multi-CTA|not supported"):
+        if op == "renorm":
+            flashinfer.sampling.top_k_renorm_probs(
+                x, 20, is_deterministic=deterministic
+            )
+        elif op == "mask":
+            flashinfer.sampling.top_k_mask_logits(x, 20)
+        elif op == "basic":
+            flashinfer.top_k(x, 20, deterministic=deterministic)
+        elif op == "page_table":
+            lengths = torch.full((1,), vocab_size, device=device, dtype=torch.int32)
+            page_table = torch.arange(
+                vocab_size, device=device, dtype=torch.int32
+            ).unsqueeze(0)
+            flashinfer.top_k_page_table_transform(
+                x, page_table, lengths, 20, deterministic=deterministic
+            )
+        else:
+            lengths = torch.full((1,), vocab_size, device=device, dtype=torch.int32)
+            offsets = torch.zeros((1,), device=device, dtype=torch.int32)
+            flashinfer.top_k_ragged_transform(
+                x, offsets, lengths, 20, deterministic=deterministic
+            )
+        torch.cuda.synchronize(device)
