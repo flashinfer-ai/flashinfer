@@ -370,17 +370,37 @@ class MnnvlMemory:  # type: ignore[no-redef]
             ),
         )
 
-        madesc = cuda.CUmemAccessDesc()
-        madesc.location = MnnvlMemory.get_allocation_prop(dev_id, handle_type).location
-        madesc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
-        for i, mem_handle in enumerate(mem_handles):
-            rank_ptr = start_address + rank_stride * i + address_offset
-            checkCudaErrors(cuda.cuMemMap(rank_ptr, aligned_size, 0, mem_handle, 0))
-            checkCudaErrors(cuda.cuMemSetAccess(rank_ptr, aligned_size, [madesc], 1))
+        mapped = []
+        error = None
+        try:
+            madesc = cuda.CUmemAccessDesc()
+            prop = MnnvlMemory.get_allocation_prop(dev_id, handle_type)
+            madesc.location = prop.location
+            madesc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+            for i, handle in enumerate(mem_handles):
+                ptr = start_address + rank_stride * i + address_offset
+                checkCudaErrors(cuda.cuMemMap(ptr, aligned_size, 0, handle, 0))
+                mapped.append(ptr)
+                checkCudaErrors(cuda.cuMemSetAccess(ptr, aligned_size, [madesc], 1))
+        except Exception as exc:
+            error = repr(exc)
+
+        try:
+            errors = comm.allgather(error)
+            if any(errors):
+                raise RuntimeError(
+                    "MNNVL mapping failed:\n" + _format_rank_errors(errors)
+                )
+        except Exception:
+            for ptr in mapped:
+                checkCudaErrors(cuda.cuMemUnmap(ptr, aligned_size))
+            for handle in mem_handles:
+                checkCudaErrors(cuda.cuMemRelease(handle))
+            raise
         return mem_handles, handle_type
 
     @staticmethod
-    def new_mnnvl_memory_address(mapping: Mapping, size: int):
+    def _reserve_address(comm_size: int, size: int) -> Tuple[int, int]:
         page_count = (
             size + MnnvlMemory.fabric_page_size - 1
         ) // MnnvlMemory.fabric_page_size
@@ -388,14 +408,18 @@ class MnnvlMemory:  # type: ignore[no-redef]
         logging.info(
             f"[MnnvlMemory] creating address with stride={current_rank_stride}"
         )
-        comm = MnnvlMemory.get_comm(mapping)
-        comm_size = comm.Get_size()
         address_size = current_rank_stride * comm_size
         ptr = checkCudaErrors(
             cuda.cuMemAddressReserve(address_size, MnnvlMemory.fabric_page_size, 0, 0)
         )
-        MnnvlMemory.current_start_address = int(ptr)
-        MnnvlMemory.current_rank_stride = current_rank_stride
+        return int(ptr), current_rank_stride
+
+    @staticmethod
+    def new_mnnvl_memory_address(mapping: Mapping, size: int):
+        comm_size = MnnvlMemory.get_comm(mapping).Get_size()
+        start, stride = MnnvlMemory._reserve_address(comm_size, size)
+        MnnvlMemory.current_start_address = start
+        MnnvlMemory.current_rank_stride = stride
         MnnvlMemory.current_comm_size = comm_size
         MnnvlMemory.current_mem_offset = 0
 
@@ -411,53 +435,59 @@ class MnnvlMemory:  # type: ignore[no-redef]
         comm = MnnvlMemory.get_comm(mapping)
         comm_rank = comm.Get_rank()
         comm_size = comm.Get_size()
-        all_rank_allocate_sizes = comm.allgather(size)
-        assert len(all_rank_allocate_sizes) == comm_size
-        assert all(x == size for x in all_rank_allocate_sizes), (
-            "Not all rank allocating same size."
-        )
         granularity = MnnvlMemory.get_allocation_granularity(dev_id)
         aligned_size = (size + granularity - 1) // granularity * granularity
 
-        # The reservation spans comm_size * rank_stride. A larger group would
-        # map past its end; a smaller one could free it with the wrong size.
-        if (
-            comm_size != MnnvlMemory.current_comm_size
-            or MnnvlMemory.current_mem_offset + aligned_size
-            > MnnvlMemory.current_rank_stride
-        ):
-            MnnvlMemory.new_mnnvl_memory_address(mapping, aligned_size)
-
-        assert (
-            MnnvlMemory.current_mem_offset + aligned_size
-            <= MnnvlMemory.current_rank_stride
-        )
-
-        mem_handles, handle_type = MnnvlMemory._create_and_map_handles(
-            comm,
-            aligned_size,
-            MnnvlMemory.current_start_address,
-            MnnvlMemory.current_rank_stride,
-            MnnvlMemory.current_mem_offset,
-        )
-        ptr = MnnvlMemory.current_start_address + MnnvlMemory.current_mem_offset
+        # Keep the current arena intact until every rank has mapped its segments.
+        start = MnnvlMemory.current_start_address
         stride = MnnvlMemory.current_rank_stride
+        offset = MnnvlMemory.current_mem_offset
+        reserved = False
+        error = None
+        if comm_size != MnnvlMemory.current_comm_size or offset + aligned_size > stride:
+            try:
+                start, stride = MnnvlMemory._reserve_address(comm_size, aligned_size)
+                offset = 0
+                reserved = True
+            except Exception as exc:
+                error = repr(exc)
+
+        try:
+            # Reusing ranks must join this check too, before handle exchange.
+            sizes, errors = zip(*comm.allgather((size, error)), strict=True)
+            if any(errors):
+                raise RuntimeError(
+                    "MNNVL reservation failed:\n" + _format_rank_errors(errors)
+                )
+            if len(sizes) != comm_size or any(s != size for s in sizes):
+                raise ValueError("MNNVL allocation sizes must match across ranks.")
+            mem_handles, handle_type = MnnvlMemory._create_and_map_handles(
+                comm, aligned_size, start, stride, offset
+            )
+        except Exception:
+            if reserved:
+                checkCudaErrors(
+                    cuda.cuMemAddressFree(cuda.CUdeviceptr(start), comm_size * stride)
+                )
+            raise
+
+        ptr = start + offset
         MnnvlMemory.allocated_map[ptr] = _MnnvlAllocationRecord(
             comm=comm,
             comm_size=comm_size,
             comm_rank=comm_rank,
             aligned_size=aligned_size,
             mem_handles=mem_handles,
-            start_address=MnnvlMemory.current_start_address,
-            rank_stride=MnnvlMemory.current_rank_stride,
-            address_offset=MnnvlMemory.current_mem_offset,
+            start_address=start,
+            rank_stride=stride,
+            address_offset=offset,
             handle_type=handle_type,
         )
-        MnnvlMemory.address_refcnt[MnnvlMemory.current_start_address] = (
-            MnnvlMemory.address_refcnt.get(MnnvlMemory.current_start_address, 0) + 1
-        )
-
-        MnnvlMemory.current_mem_offset += aligned_size
+        MnnvlMemory.address_refcnt[start] = MnnvlMemory.address_refcnt.get(start, 0) + 1
+        MnnvlMemory.current_start_address = start
+        MnnvlMemory.current_rank_stride = stride
+        MnnvlMemory.current_comm_size = comm_size
+        MnnvlMemory.current_mem_offset = offset + aligned_size
         return ptr, stride
 
     @staticmethod
