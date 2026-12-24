@@ -76,6 +76,47 @@ def test_fp8_linear_qkv_scale_matches_three_scaled_output_groups(
     )
 
 
+# Ranks whose LoadA / LoadB warp neither issues the TMA nor arms the full
+# barrier, and so take no part in that operand's empty barrier. K = 2560 wraps
+# the stage ring several times.
+@pytest.mark.parametrize(
+    ("cluster_shape", "non_writers_a", "non_writers_b"),
+    [
+        ((2, 2, 1), {3}, set()),
+        ((4, 4, 1), {3, 5, 7, 11, 13, 15}, {9, 11, 13, 15}),
+    ],
+)
+def test_fp8_linear_cluster_with_non_writer_load_ctas(
+    cluster_shape, non_writers_a, non_writers_b
+):
+    _require_gemm_gpu()
+    m, n, k = 1024, 2048, 2560
+    a, w, a_scale, w_scale = _fp8_problem(m, n, k)
+    major, minor = get_compute_capability(torch.device("cuda"))
+    config = PrimsTsGemmConfig(
+        arch=major * 10 + minor,
+        operand_format="fp8_e4m3",
+        output_format="bf16",
+        epilogue="linear",
+        has_bias=False,
+        head_dim=None,
+        is_neox=None,
+        tile_m=256,
+        tile_n=256,
+        tile_k=128,
+        cluster_shape=cluster_shape,
+        scheduler="clc_dynamic",
+    )
+    kernel = _load_kernel(config)
+    layout = (2, cluster_shape[0] // 2, cluster_shape[1], 1)
+    for operand, expected_ranks in (("a", non_writers_a), ("b", non_writers_b)):
+        mask = kernel._non_writer_mask(layout, operand)
+        assert {r for r in range(32) if mask >> r & 1} == expected_ranks
+    actual = fp8_linear(a, w, a_scale, w_scale, config=config)
+    expected = F.linear(a.float(), w.float()) * a_scale[:, None] * w_scale[None, :]
+    torch.testing.assert_close(actual.float(), expected, atol=0.2, rtol=2e-2)
+
+
 @pytest.mark.parametrize("enable_pdl", [False, True])
 def test_fp8_swiglu_interleaved_gate_activation(enable_pdl):
     _require_gemm_gpu()
