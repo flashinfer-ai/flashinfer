@@ -225,9 +225,14 @@ def adapt_and_call(
       for; the solution writes them; return them.
     - ``positional``: C++/CUDA (TVM-FFI) solutions take positional args; Python
       take keyword.
-    - A template whose API returns a fixed tuple names it in ``return_outputs``:
-      returned values bind to those outputs by name, not by output position,
-      and DPS returns those destination buffers (``None`` for one not passed).
+    - A template whose API returns a fixed subset/tuple of outputs names it in
+      ``return_outputs``: DPS returns those destination buffers (``None`` for
+      one not passed). For value-returning solutions, if the solution returns
+      all declared tensor outputs in ``outputs`` order (e.g. a pure-value
+      solution for an API that writes an extra output buffer like ``out_scale``
+      in place), each value is copied into its declared destination buffer and
+      only ``return_outputs`` are returned; otherwise returned values bind to
+      ``return_outputs`` by position.
     Returns ``None`` for in-place APIs, else the (single or tuple) output value.
     """
     out_keys = _tensor_output_keys(template)
@@ -266,16 +271,25 @@ def adapt_and_call(
         else:
             ret = fn(**build_candidate_kwargs(template, namespace))
         values = list(ret) if isinstance(ret, (tuple, list)) else [ret]
+        bind_all = bool(
+            return_outputs
+            and len(values) == len(out_keys)
+            and len(values) != len(ret_keys)
+        )
+        bind_keys = out_keys if bind_all else ret_keys
         # Copy each returned value into its destination buffer (if any); keep the
-        # solution's own arity as the returned arity.
+        # solution's own arity unless binding all declared outputs for return_outputs.
         produced = []
         for i, val in enumerate(values):
-            if i < len(ret_keys) and isinstance(val, torch.Tensor):
-                buf = dest_buf(ret_keys[i])
+            if i < len(bind_keys) and isinstance(val, torch.Tensor):
+                buf = dest_buf(bind_keys[i])
                 if buf is not None and val.data_ptr() != buf.data_ptr():
                     buf.copy_(val)
                     val = buf
             produced.append(val)
+        if bind_all:
+            by_key = dict(zip(out_keys, produced, strict=True))
+            produced = [by_key[k] for k in ret_keys]
 
     if is_inplace:
         return None

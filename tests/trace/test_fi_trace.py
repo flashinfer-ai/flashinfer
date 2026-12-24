@@ -27,7 +27,12 @@ import pytest
 import torch
 
 from flashinfer.fi_trace import fi_trace
-from flashinfer.trace.templates.gemm import bmm_mxfp8_trace, mm_mxfp8_trace
+from flashinfer.trace.templates.gemm import (
+    bmm_mxfp8_mxfp8_out_trace,
+    bmm_mxfp8_trace,
+    bmm_mxfp8_trace_dispatch,
+    mm_mxfp8_trace,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -1092,6 +1097,82 @@ def test_bmm_mxfp8_trace_init_quantizes_each_batch(
     assert cast(torch.Tensor, inputs["B_scale"]).shape == (1024,)
     assert cast(torch.Tensor, inputs["B"]).stride(-2) == 1
     assert inputs["dtype"] is torch.bfloat16
+
+
+def test_bmm_mxfp8_mxfp8_out_trace():
+    from tests.utils_fp8 import mxfp8_quantize_reference
+
+    b, m, n, k = 2, 384, 384, 512
+    init = cast(Callable[..., dict[str, object]], bmm_mxfp8_mxfp8_out_trace.init)
+    inputs = init(
+        batch_size=b,
+        M=m,
+        N=n,
+        K=k,
+        A_scale_size=0,
+        B_scale_size=0,
+        out_scale_size=0,
+        device="cpu",
+        seed=7,
+    )
+    out_scale = cast(torch.Tensor, inputs["out_scale"])
+    interleaved_out = torch.empty((m, b, n), dtype=torch.float8_e4m3fn).transpose(0, 1)
+
+    assert bmm_mxfp8_mxfp8_out_trace in bmm_mxfp8_trace_dispatch.templates
+    assert bmm_mxfp8_trace_dispatch(out_scale=None) is bmm_mxfp8_trace
+    assert bmm_mxfp8_trace_dispatch(out_scale=out_scale) is bmm_mxfp8_mxfp8_out_trace
+    assert bmm_mxfp8_trace_dispatch(out=interleaved_out, out_scale=out_scale) is None
+
+    defn = flashinfer.gemm.bmm_mxfp8.fi_trace(**inputs)
+    _check_defn(defn, "bmm_mxfp8", "bmm_mxfp8")
+    assert defn["name"] == "bmm_mxfp8_mxfp8_out_N384_K512"
+    assert defn["axes"]["N"] == {"type": "const", "value": n}
+    assert defn["axes"]["K"] == {"type": "const", "value": k}
+    assert defn["outputs"]["out"] == {
+        "shape": ["batch_size", "M", "N"],
+        "dtype": "float8_e4m3fn",
+        "param": "out",
+        "description": "MXFP8 E4M3 output tensor.",
+    }
+    assert defn["outputs"]["out_scale"]["dtype"] == "uint8"
+    assert defn["outputs"]["out_scale"]["param"] == "out_scale"
+
+    # Standalone exec matches bf16 bmm_mxfp8 reference + mxfp8_quantize_reference bit for bit.
+    ref_ns: dict[str, object] = {}
+    exec(defn["reference"], ref_ns)  # noqa: S102
+    ref_fn = cast(
+        Callable[..., tuple[torch.Tensor, torch.Tensor]],
+        ref_ns["_bmm_mxfp8_mxfp8_out_reference"],
+    )
+    bf16_ref = cast(Callable[..., torch.Tensor], ref_ns["_bmm_mxfp8_reference"])(
+        inputs["A"], inputs["B"], inputs["A_scale"], inputs["B_scale"], torch.bfloat16
+    )
+    out_q, out_sf = ref_fn(**inputs)
+    exp_q, exp_sf = mxfp8_quantize_reference(
+        bf16_ref.reshape(b * m, n), is_sf_swizzled_layout=True
+    )
+    assert torch.equal(
+        out_q.view(torch.uint8), exp_q.reshape(b, m, n).view(torch.uint8)
+    )
+    assert torch.equal(out_sf, exp_sf)
+
+    # Boundary check: fp32 448.5 rounds to bf16 448.0 before quantizing (scale stays 127).
+    a_edge = torch.zeros((1, 128, 128), dtype=torch.float8_e4m3fn)
+    w_edge = torch.zeros((1, 128, 128), dtype=torch.float8_e4m3fn)
+    a_edge[0, 0, :2] = torch.tensor([448.0, 0.5], dtype=torch.float8_e4m3fn)
+    w_edge[0, 0, :2] = 1.0
+    sf_ones = torch.full((_mxfp8_scale_buffer_size(128, 128),), 127, dtype=torch.uint8)
+    edge_q, edge_sf = ref_fn(
+        a_edge, w_edge.transpose(-2, -1), sf_ones, sf_ones, torch.float8_e4m3fn
+    )
+    assert (
+        int(edge_sf[0].item()) == 127 and float(edge_q[0, 0, 0].float().item()) == 448.0
+    )
+
+    assert bmm_mxfp8_mxfp8_out_trace.check((out_q, out_sf), (out_q, out_sf))
+    assert not bmm_mxfp8_mxfp8_out_trace.check(
+        (out_q, out_sf), (out_q, torch.zeros_like(out_sf))
+    )
 
 
 # ---------------------------------------------------------------------------

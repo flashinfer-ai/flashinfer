@@ -192,3 +192,27 @@ def test_paged_mqa_logits_json_init_and_reference_standalone(json_path, prefix):
     # artifact's output schema advertises.
     assert str(out.dtype).rsplit(".", 1)[-1] == doc["outputs"]["logits"]["dtype"]
     assert torch.isfinite(out.float()[out.float() > float("-inf")]).all()
+
+
+@pytest.mark.cpu_only
+def test_bmm_mxfp8_mxfp8_out_json_init_and_reference_standalone():
+    """The committed MXFP8-output bmm_mxfp8 JSON must exec and run without flashinfer."""
+    doc = json.loads((FI_TRACE_OUT / "bmm_mxfp8_mxfp8_out_N384_K512.json").read_text())
+
+    init_ns = _exec_in_fresh_namespace(doc["init"])
+    init_fn = init_ns["_bmm_mxfp8_mxfp8_out_init"]
+    inputs = init_fn(batch_size=2, M=128, device="cpu", seed=0)
+    assert inputs["A"].shape == (2, 128, 512)
+    assert inputs["B"].shape == (2, 512, 384)
+    assert inputs["dtype"] is torch.float8_e4m3fn
+    out_scale_before = inputs["out_scale"].clone()
+
+    ref_ns = _exec_in_fresh_namespace(doc["reference"])
+    ref_fn = ref_ns["_bmm_mxfp8_mxfp8_out_reference"]
+    out_q, out_sf = ref_fn(**inputs)
+    assert out_q.shape == (2, 128, 384)
+    assert out_q.dtype is torch.float8_e4m3fn
+    assert out_sf.shape == inputs["out_scale"].shape
+    assert out_sf.dtype is torch.uint8
+    assert torch.isfinite(out_q.float()).all()
+    assert torch.equal(inputs["out_scale"], out_scale_before)

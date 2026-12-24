@@ -36,6 +36,7 @@ deco_attention_h16_d128.json
 alphamoe_fused_router_e512_k8_bm16_shared0.json
 alphamoe_nvfp4_aligned_moe_topk2_e4_h256_n256_bm8.json
 bmm_mxfp8_N128_K128.json
+bmm_mxfp8_mxfp8_out_N384_K512.json
 cute_dsl_fused_moe_bf16_h2048_e128_topk8.json
 cute_dsl_fused_moe_topk2_e3_h768.json
 decode_cp_a2a_lse_reduce_tokens_d512.json
@@ -952,6 +953,31 @@ try:
     )
 except Exception:
     pass  # Requires Blackwell (SM100+)
+
+# ── BMM mxfp8 with MXFP8 output (SM107 cute-dsl: 2×384×384×512, block=32) ────
+try:
+    batch_size, M, N, K = 2, 384, 384, 512
+    scale_cols = (K // 32 + 3) // 4 * 4
+    a_scale_size = batch_size * ((M + 127) // 128 * 128) * scale_cols
+    b_scale_size = batch_size * ((N + 127) // 128 * 128) * scale_cols
+    out_scale_size = ((batch_size * M + 127) // 128 * 128) * ((N // 32 + 3) // 4 * 4)
+    a_mxfp8 = torch.zeros(batch_size, M, K, dtype=torch.float8_e4m3fn, device=device)
+    weight_mxfp8 = torch.zeros(
+        batch_size, N, K, dtype=torch.float8_e4m3fn, device=device
+    )
+    a_ds = torch.full((a_scale_size,), 127, dtype=torch.uint8, device=device)
+    b_ds = torch.full((b_scale_size,), 127, dtype=torch.uint8, device=device)
+    out_ds = torch.empty((out_scale_size,), dtype=torch.uint8, device=device)
+    flashinfer.gemm.bmm_mxfp8(
+        a_mxfp8,
+        weight_mxfp8.transpose(-2, -1),
+        a_ds,
+        b_ds,
+        torch.float8_e4m3fn,
+        out_scale=out_ds,
+    )
+except Exception:
+    pass  # Requires SM107 (cute-dsl MXFP8 output)
 
 # ── GEMM fp4 (Blackwell SM100+: M×7168@2048×7168, block=16) ─────────────────
 try:
