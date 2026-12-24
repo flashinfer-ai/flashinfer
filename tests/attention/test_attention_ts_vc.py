@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import math
 from dataclasses import dataclass, replace
@@ -1070,6 +1071,13 @@ def test_vc_non_tcgen05_dispatch_and_validation(monkeypatch, capability):
 
     monkeypatch.setattr(
         torch.cuda, "get_device_capability", lambda *_a, **_k: capability
+    )
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "device", lambda *_a, **_k: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        context_geometry, "get_max_active_clusters", lambda *_a, **_k: 132
     )
     assert vca.vc_qk8_dtype("cuda") is _INT8
 
