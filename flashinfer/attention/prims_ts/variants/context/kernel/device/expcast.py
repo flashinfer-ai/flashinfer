@@ -157,3 +157,132 @@ def split_bf16_hi_lo_word(value: Float32) -> Int32:
     lo_bits = cutlass.Vector.from_elements((value - hi,), Float32).bitcast(Uint32)[0]
     word = hi_bits | (lo_bits & Uint32(0xFFFF0000))
     return cutlass.Vector.from_elements((word,), Uint32).bitcast(Int32)[0]
+
+
+@cute.jit
+def ceil_eighth(x: Float32) -> Float32:
+    """Round ``x`` up to the next multiple of 1/8 so ``8 * x`` is an exact integer."""
+    return cute.arch.inline_ptx(
+        """
+        {
+            .reg .f32 t;
+            mul.f32 t, {$r0}, 0f41000000;
+            cvt.rpi.f32.f32 t, t;
+            mul.f32 {$w0}, t, 0f3E000000;
+        }""",
+        write_only_types=[Float32],
+        read_only_args=[x],
+    )
+
+
+@cute.jit
+def f32x2_fma_clamp128(
+    s0: Float32, s1: Float32, scale: Float32, bias: Float32
+) -> Int32:
+    """FP32 affine scale-and-shift, relu-clamp at 0, and bf16x2 magic-128 round."""
+    return cute.arch.inline_ptx(
+        """
+        {
+            .reg .f32 c0, c1;
+            .reg .b32 y, k128;
+            mov.b32 k128, 0x43004300;
+            fma.rn.f32 c0, {$r0}, {$r2}, {$r3};
+            fma.rn.f32 c1, {$r1}, {$r2}, {$r3};
+            cvt.rn.relu.bf16x2.f32 y, c1, c0;
+            add.rn.bf16x2 {$w0}, y, k128;
+        }""",
+        write_only_types=[Int32],
+        read_only_args=[s0, s1, scale, bias],
+    )
+
+
+@cute.jit
+def tail_pair_mask(k_even: Int32, tail_len: Int32) -> Int32:
+    """Bitmask keeping valid halves of a magic-128 bf16x2 pair before ``tail_len``."""
+    return cute.arch.inline_ptx(
+        """
+        {
+            .reg .pred p_lo, p_hi;
+            .reg .s32 k_odd;
+            .reg .u32 m_lo, m_hi;
+            add.s32 k_odd, {$r0}, 1;
+            setp.lt.s32 p_lo, {$r0}, {$r1};
+            setp.lt.s32 p_hi, k_odd, {$r1};
+            selp.u32 m_lo, 0x0000FFFF, 0, p_lo;
+            selp.u32 m_hi, 0xFFFF0000, 0, p_hi;
+            or.b32 {$w0}, m_lo, m_hi;
+        }""",
+        write_only_types=[Int32],
+        read_only_args=[k_even, tail_len],
+    )
+
+
+@cute.jit
+def e4m3x4_rowsum_f32(
+    w0: Int32,
+    w1: Int32,
+    w2: Int32,
+    w3: Int32,
+    w4: Int32,
+    w5: Int32,
+    w6: Int32,
+    w7: Int32,
+) -> Float32:
+    """Sum 32 E4M3 probabilities packed in 8 u32 words across a 4-lane quad."""
+    return cute.arch.inline_ptx(
+        """
+        {
+            .reg .b16 lo, hi;
+            .reg .b32 a0, a1, h0, h1;
+            .reg .f32 f0, f1, s, t;
+            mov.b32 {lo, hi}, {$r0};
+            cvt.rn.f16x2.e4m3x2 a0, lo;
+            cvt.rn.f16x2.e4m3x2 a1, hi;
+            mov.b32 {lo, hi}, {$r1};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            mov.b32 {lo, hi}, {$r2};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            mov.b32 {lo, hi}, {$r3};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            mov.b32 {lo, hi}, {$r4};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            mov.b32 {lo, hi}, {$r5};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            mov.b32 {lo, hi}, {$r6};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            mov.b32 {lo, hi}, {$r7};
+            cvt.rn.f16x2.e4m3x2 h0, lo;
+            cvt.rn.f16x2.e4m3x2 h1, hi;
+            add.f16x2 a0, a0, h0;
+            add.f16x2 a1, a1, h1;
+            add.f16x2 a0, a0, a1;
+            mov.b32 {lo, hi}, a0;
+            cvt.f32.f16 f0, lo;
+            cvt.f32.f16 f1, hi;
+            add.f32 s, f0, f1;
+            shfl.sync.bfly.b32 t, s, 1, 0x1f, 0xffffffff;
+            add.f32 s, s, t;
+            shfl.sync.bfly.b32 t, s, 2, 0x1f, 0xffffffff;
+            add.f32 {$w0}, s, t;
+        }""",
+        write_only_types=[Float32],
+        read_only_args=[w0, w1, w2, w3, w4, w5, w6, w7],
+    )

@@ -32,7 +32,11 @@ from ...context.geometry import context_cutlass_dtype, make_context_value_fake
 from ...context.kernel.device.expcast import (
     E4M3_CODES_PER_OCTAVE,
     VC_EXPCAST_CODE_BIAS,
+    ceil_eighth,
+    e4m3x4_rowsum_f32,
+    f32x2_fma_clamp128,
     split_bf16_hi_lo_word,
+    tail_pair_mask,
 )
 from ...context.validation import fixed_kv_rows
 from .. import vc_scale_shapes
@@ -54,11 +58,8 @@ from .helpers import (
     atom_add_smem_lane0,
     bar_arrive_64,
     bar_sync_64,
-    ceil_eighth,
     dual_f32_group4_max,
     dual_i32_group4_max,
-    e4m3x4_rowsum_f32,
-    f32x2_fma_clamp128,
     ld_smem_f32x4,
     make_kv_tma_atoms,
     make_wgmma_desc,
@@ -71,7 +72,6 @@ from .helpers import (
     rescale_o_branch,
     st_smem_f32x4,
     store_epilogue_rows,
-    tail_pair_mask,
     transpose_v_tile_smem_128,
     wgmma_rs_pv_asm,
     wgmma_ss_ksteps_asm,
