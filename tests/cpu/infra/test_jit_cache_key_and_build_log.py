@@ -260,6 +260,19 @@ def test_compiler_fingerprint_relocated_wheel(
         for prefix in (long_prefix, "prefix with space"):
             relocated_strict, relocated = install(prefix, wrapper=True, args=" -u")
             assert relocated == launcher and relocated_strict != relocated
+        # Inside the double quotes the shell treats these as literal path
+        # characters, so the launcher still normalizes across prefixes.
+        quoted_launcher = (
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/"
+            + interpreter
+            + '" "$0" "$@"\n\' \'\'\'\nmain()\n'
+        )
+        quoted_base = install("a", script=quoted_launcher.format(prefix="a"))[1]
+        for prefix in ("a (x)", "a;b", "a&b", "a|b", "a<b>c"):
+            relocated_strict, relocated = install(
+                prefix, script=quoted_launcher.format(prefix=prefix)
+            )
+            assert relocated == quoted_base and relocated_strict != relocated
         # An overlong plain shebang normalizes to the same fingerprint.
         assert install(long_prefix)[1] == portable
         # distlib quotes the executable only when its path contains spaces.
@@ -284,6 +297,9 @@ def test_compiler_fingerprint_relocated_wheel(
             "#!/bin/sh\n'''exec' \"/{prefix}/$(printf marker >&2)/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
             "#!/bin/sh\n'''exec' \"/{prefix}/`id`/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
             "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3\" -u$(id) \"$0\" \"$@\"\n' '''\nmain()\n",
+            # Inside double quotes '"' and '\' still end or escape the path.
+            "#!/bin/sh\n'''exec' \"/{prefix}/a\\b/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/a\"b/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
         ):
             strict_a, first = install("a", script=script.format(prefix="a"))
             strict_d, second = install(

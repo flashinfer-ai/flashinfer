@@ -169,12 +169,15 @@ def _autotune_wheel_provenance(dist, record, direct_url):
                         and lines[0].endswith(b' "$0" "$@"')
                         else None
                     )
-                    # Only plain path characters are normalized: shell operators
-                    # or substitutions would change behavior, not just the prefix.
+                    # In the quoted branch, characters that are literal inside
+                    # double quotes (including shell operators and parentheses)
+                    # are part of a plain path; keep the ones the shell still
+                    # interprets (" \ $ ` newline) and the unquoted branch's
+                    # metacharacters out so those forms stay in the raw record.
                     wrapper = (
                         re.fullmatch(
                             rb'"/'
-                            rb'(?:[^"\r\n/\\$`;&|<>()]+/)*'
+                            rb'(?:[^"\r\n/\\$`]+/)*'
                             rb'(?P<qexe>python(?:3(?:\.\d+)*)?)"'
                             rb"(?P<qargs>[ \t][A-Za-z0-9_.,:=+/@%-]*)?"
                             rb"|/"
