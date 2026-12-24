@@ -1808,6 +1808,224 @@ class TestSaveKeepsAnotherWritersEntry:
         assert not os.path.exists(b)
 
     @pytest.mark.cpu_only
+    def test_failed_save_can_be_retried_after_enclosing_context_exits(
+        self, tmp_path, monkeypatch
+    ):
+        """The retry writes the records of the failed save, not the pending
+        ones of an enclosing context for another file."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b = str(tmp_path / "a.json"), str(tmp_path / "b.json")
+        writer = self._process()
+        writer.publish_namespaced_records("ns", {"k": "committed"})
+        writer.save_configs(b)
+
+        def failing_replace(src, dst):
+            raise OSError("disk full")
+
+        tuner = self._process()
+        with autotune(False, cache=a):
+            tuner.publish_namespaced_records("ns", {"k": "a"})
+            with monkeypatch.context() as m:
+                m.setattr(os, "replace", failing_replace)
+                with (
+                    pytest.raises(OSError, match="disk full"),
+                    autotune(True, cache=b),
+                ):
+                    tuner.publish_namespaced_records("other", {"k": "b"})
+        tuner.save_configs(b)
+        assert self._namespaces(b) == {"ns": {"k": "committed"}, "other": {"k": "b"}}
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("after_context", [False, True])
+    @pytest.mark.parametrize("nested_tunes", [False, True])
+    def test_export_keeps_newer_records_of_nested_context(
+        self, tmp_path, monkeypatch, nested_tunes, after_context
+    ):
+        """Older records of the enclosing context must not replace those of an
+        exited nested one, saved or not."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b = str(tmp_path / "a.json"), str(tmp_path / "b.json")
+        tuner = self._process()
+        with autotune(True, cache=a):
+            tuner.publish_namespaced_records("ns", {"k": "older"})
+            with autotune(nested_tunes, cache=b):
+                tuner.publish_namespaced_records("ns", {"k": "newer"})
+            if not after_context:
+                tuner.save_configs(b)
+        if after_context:
+            tuner.save_configs(b)
+        assert self._namespaces(a) == {"ns": {"k": "older"}}
+        assert self._namespaces(b) == {"ns": {"k": "newer"}}
+
+    @pytest.mark.cpu_only
+    def test_kept_records_are_not_replaced_by_older_ones(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b = str(tmp_path / "a.json"), str(tmp_path / "b.json")
+        tuner = self._process()
+        with autotune(False, cache=b), autotune(False, cache=a):
+            with autotune(False, cache=b):
+                tuner.publish_namespaced_records("ns", {"k": "b, older"})
+            tuner.publish_namespaced_records("ns", {"k": "a"})
+        tuner.save_configs(a)
+        assert self._namespaces(a) == {"ns": {"k": "a"}}
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("retry_first", [False, True])
+    def test_records_published_after_failed_nested_save_are_saved(
+        self, tmp_path, monkeypatch, retry_first
+    ):
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b, c = (str(tmp_path / f"{name}.json") for name in "abc")
+
+        def failing_replace(src, dst):
+            raise OSError("disk full")
+
+        tuner = self._process()
+        with autotune(False, cache=a), monkeypatch.context() as m:
+            m.setattr(os, "replace", failing_replace)
+            with pytest.raises(OSError, match="disk full"), autotune(True, cache=b):
+                tuner.publish_namespaced_records("ns", {"k": "old"})
+                tuner.publish_namespaced_records("other", {"k": 1})
+        if retry_first:
+            tuner.save_configs(b)
+        tuner.publish_namespaced_records("ns", {"k": "new"})
+        tuner.save_configs(b)
+        assert self._namespaces(b) == {"ns": {"k": "new"}, "other": {"k": 1}}
+        # The file is still this process's own for a later context.
+        with autotune(True, cache=c):
+            tuner.publish_namespaced_records("later", {"k": 2})
+            tuner.save_configs(b)
+        assert self._namespaces(b)["later"] == {"k": 2}
+
+    @pytest.mark.cpu_only
+    def test_exit_out_of_order_keeps_latest_generation(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b, c = (str(tmp_path / f"{name}.json") for name in "abc")
+        tuner = self._process()
+        outer, inner = autotune(True, cache=a), autotune(True, cache=b)
+        with ThreadPoolExecutor(1) as thread:
+            outer.__enter__()
+            tuner.publish_namespaced_records("outer", {"k": 0})
+            tuner.save_configs(c)
+            thread.submit(inner.__enter__).result(30)
+            tuner.publish_namespaced_records("ns", {"k": 1})
+            tuner.save_configs(c)
+            outer.__exit__(None, None, None)
+            tuner.publish_namespaced_records("ns", {"k": 2})
+            tuner.save_configs(c)
+            thread.submit(inner.__exit__, None, None, None).result(30)
+        assert self._namespaces(c) == {"outer": {"k": 0}, "ns": {"k": 2}}
+
+    @pytest.mark.cpu_only
+    def test_outer_save_reaches_nested_context_that_loaded_its_file(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b = str(tmp_path / "a.json"), str(tmp_path / "b.json")
+        tuner = self._process()
+        outer, inner = autotune(True, cache=b), autotune(True, cache=a)
+        with ThreadPoolExecutor(1) as thread:
+            outer.__enter__()
+            tuner.publish_namespaced_records("x", {"k": 0})
+            tuner.save_configs(b)
+            tuner.publish_namespaced_records("y", {"k": 0})
+            thread.submit(inner.__enter__).result(30)
+            assert tuner.load_configs(b)
+            tuner.publish_namespaced_records("ns", {"k": 1})
+            outer.__exit__(None, None, None)
+            tuner.save_configs(b)
+            thread.submit(inner.__exit__, None, None, None).result(30)
+        assert self._namespaces(b) == {"x": {"k": 0}, "y": {"k": 0}, "ns": {"k": 1}}
+
+    @pytest.mark.cpu_only
+    def test_outer_save_keeps_newer_records_of_nested_context(
+        self, tmp_path, monkeypatch
+    ):
+        """A context that exits before the one nested in it saves its older
+        records, which must not count as the newer ones."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        path = str(tmp_path / "cache.json")
+        tuner = self._process()
+        outer, inner = autotune(True, cache=path), autotune(True, cache=path)
+        with ThreadPoolExecutor(1) as thread:
+            outer.__enter__()
+            tuner.publish_namespaced_records("ns", {"k": 1})
+            thread.submit(inner.__enter__).result(30)
+            tuner.publish_namespaced_records("ns", {"k": 2})
+            outer.__exit__(None, None, None)
+            assert tuner.get_namespaced_records("ns") == {"k": 2}
+            thread.submit(inner.__exit__, None, None, None).result(30)
+        assert self._namespaces(path) == {"ns": {"k": 2}}
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("change", [None, "publish", "clear"])
+    def test_same_path_context_entered_during_save(self, tmp_path, monkeypatch, change):
+        """Records that a context inherits while they are being saved count as
+        saved there too, unless it changed them."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        path = str(tmp_path / "cache.json")
+        tuner = self._process()
+        inner = autotune(True, cache=path)
+        real_replace = os.replace
+        with ThreadPoolExecutor(1) as thread:
+
+            def replace_after_entry(src, dst):
+                monkeypatch.setattr(os, "replace", real_replace)
+                thread.submit(inner.__enter__).result(30)
+                if change == "publish":
+                    tuner.publish_namespaced_records("ns", {"k": 2})
+                elif change == "clear":
+                    tuner.clear_cache()
+                real_replace(src, dst)
+
+            with autotune(True, cache=path):
+                tuner.publish_namespaced_records("ns", {"k": 1})
+                monkeypatch.setattr(os, "replace", replace_after_entry)
+                tuner.save_configs(path)
+                expected = {None: {"k": 1}, "publish": {"k": 2}, "clear": {}}[change]
+                assert tuner.get_namespaced_records("ns") == expected
+                thread.submit(inner.__exit__, None, None, None).result(30)
+        assert self._namespaces(path) == {"ns": expected or {"k": 1}}
+
+    @pytest.mark.cpu_only
+    def test_clear_cache_during_save_keeps_new_winners_dirty(
+        self, tmp_path, monkeypatch
+    ):
+        """As many winners after the clear as before the save must not make
+        the save take them for written."""
+        tuner = self._process()
+        real_replace = os.replace
+        tuner._dirty = True
+        tuner._dirty_seq = 1
+
+        def replace_after_clear(src, dst):
+            monkeypatch.setattr(os, "replace", real_replace)
+            tuner.clear_cache()
+            tuner._dirty = True
+            tuner._dirty_seq += 1
+            real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", replace_after_clear)
+        tuner.save_configs(str(tmp_path / "cache.json"))
+        assert tuner._dirty
+
+    @pytest.mark.cpu_only
     def test_other_file_loaded_in_nested_context_stays_there(
         self, tmp_path, monkeypatch
     ):
