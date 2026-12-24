@@ -51,33 +51,15 @@ from src.ptx_helpers import (
 from src.sf_swizzle import sf_atom_int32_offset
 from src.token_comm import CombineFormat, TokenInPullTokenBackPush, TokenSrcMetadata
 
-# Diagnostics only: per-call pseudo-random delays (0..N us) in K1, CTA 0 before
-# the reset barrier (late producer) and every dispatch warp before its pull
-# (late consumer), to exercise cross-rank buffer reuse.
-_DIAG_JITTER_US = int(os.environ.get("MEGA_SPLIT_DIAG_JITTER_US", "0"))
-# Default on (MEGA_SPLIT_ELIDE_RESET_BARRIER=0 keeps the barrier): drop K1's
-# replay-entry (reset) peer barrier where the K2 finalizer's end-of-call
-# barrier already gives every guarantee it provides (``reset_barrier_elided``).
-_ELIDE_RESET_BARRIER = os.environ.get("MEGA_SPLIT_ELIDE_RESET_BARRIER", "1") == "1"
-# Default on (MEGA_SPLIT_FENCED_PUBLISH=0 restores a release per store):
-# publish a K1 ready tile with one fence and relaxed stores (per-row publish
-# 20 -> 14 us under load). Alone -0.2 to -0.8 %; part of the decode front-path
-# set with the fused reset and the t=0 FC1 weight prefetch.
-_FENCED_PUBLISH = os.environ.get("MEGA_SPLIT_FENCED_PUBLISH", "1") == "1"
-_PUBLISH_SEM = "relaxed" if _FENCED_PUBLISH else "release"
-_XNUMA_DEDICATED_XWAIT_CTA = os.environ.get("MEGAMOE_XNUMA_DEDICATED_XWAIT_CTA", "1") != "0"
-# Diagnostic (MEGA_SPLIT_K1_STATIC_ORDER=1): static K1 ready-queue positions
-# without the t=0 weight prefetch (see ``k1_static_order``).
-_K1_STATIC_ORDER_ENV = os.environ.get("MEGA_SPLIT_K1_STATIC_ORDER", "0") == "1"
-# mainloop_opt bit 64 publishes the K1 tiles of an expert's token tiles in
-# aligned groups of this many, the trailing partial group merged into the
-# previous one (an expert with many token tiles - a hot expert under skewed
-# routing - is released group by group instead of all at once).
-K1_EXPERT_GROUP_TILES = int(os.environ.get("MEGA_SPLIT_K1_EXPERT_GROUP", "4"))
-# Diagnostic (MEGA_SPLIT_K1_EXPERT_NMAJOR=1): with mainloop_opt bit 64, order a
-# group's tiles token-tile major (all M tiles of its first token tile first)
-# instead of M-tile major. Neither env var is part of the JIT cache key.
-_K1_EXPERT_NMAJOR_ENV = os.environ.get("MEGA_SPLIT_K1_EXPERT_NMAJOR", "0") == "1"
+# Frozen SM120 split-MegaMoE defaults (proven winners).
+_DIAG_JITTER_US = 0
+_ELIDE_RESET_BARRIER = True
+_FENCED_PUBLISH = True
+_PUBLISH_SEM = "relaxed"
+_XNUMA_DEDICATED_XWAIT_CTA = True
+_K1_STATIC_ORDER_ENV = False
+K1_EXPERT_GROUP_TILES = 4
+_K1_EXPERT_NMAJOR_ENV = False
 
 
 @dataclass(frozen=True)
@@ -137,10 +119,7 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
         excluded below. Writes after the dispatch barrier (token-back rows,
         combine flags) are ordered after every owner's reset by that barrier.
         p2p_split/xnuma and the network backends keep the barrier."""
-        _allow_xnuma_elide = (
-            os.environ.get("MEGAMOE_XNUMA_ELIDE_RESET_BARRIER", "1") != "0"
-            and self.xnuma is not None
-        )
+        _allow_xnuma_elide = self.xnuma is not None
         return (
             _ELIDE_RESET_BARRIER
             and self.call_end_barrier
@@ -3916,25 +3895,3 @@ class Sm120SysmemTokenInPullTokenBackPush(TokenInPullTokenBackPush):
                 signal_slot_base=32,
                 counter_index=1,
             )
-
-    @cute.jit
-    def kernel_tail_ibgda(
-        self,
-        token_comm_args,
-        *,
-        warp_idx,
-        lane_idx,
-        tidx,
-    ):
-        """Rendezvous K1 threads for the externally staged transport path.
-
-        Cross-rank dispatch/combine completion is enforced by stream-ordered
-        NVSHMEM barriers in the host launcher.  Persistent K1 therefore only
-        needs its ordinary CTA-local tail rendezvous; replay counters are
-        reset by the launcher before the next invocation.
-        """
-        nb_kernel_tail = pipeline.NamedBarrier(
-            barrier_id=self.kernel_tail_named_barrier_id,
-            num_threads=self.kernel_tail_threads,
-        )
-        nb_kernel_tail.arrive_and_wait()

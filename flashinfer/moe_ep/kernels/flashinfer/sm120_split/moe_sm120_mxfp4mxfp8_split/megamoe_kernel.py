@@ -363,7 +363,7 @@ class Sm120MegaMoEMxfp8SwapABKernel(Sm120SwapABSwigluMxfp8Fc12Kernel):
         self.streaming_k3 = (
             split_role == "k2"
             and k2_n16_dual_group
-            and os.environ.get("MEGAMOE_DUAL_N8_STREAMING_K3", "0") == "1"
+            and False
         )
         self.k2_ready_queue = (
             split_role in ("k1", "k2", "fused")

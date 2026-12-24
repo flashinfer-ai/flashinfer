@@ -97,17 +97,11 @@ class Sm120JitConfig:
         return cls(
             dispatch_warp_count=dispatch_warp_count,
             fc12_stream_tiles=stream_tiles,
-            k1_ready_major=_read_bool("MEGA_K1_READY_MAJOR", True),
-            k2_token_stripe=int(os.environ.get("MEGA_K2_TOKEN_STRIPE", "2")),
-            fc2_ready_bundle_k_tiles=int(
-                os.environ.get("MEGA_FC2_READY_BUNDLE_K_TILES", "12")
-            ),
-            fc2_packed_store=(
-                _read_bool("MEGA_FC2_PACKED_STORE", True)
-                if "MEGA_FC2_PACKED_STORE" in os.environ
-                else None
-            ),
-            num_ab_stages_override=_read_optional_int("MEGA_NUM_AB_STAGES"),
+            k1_ready_major=True,
+            k2_token_stripe=2,
+            fc2_ready_bundle_k_tiles=12,
+            fc2_packed_store=None,
+            num_ab_stages_override=None,
             enable_globaltimer=(
                 _read_bool("MEGA_SPLIT_GLOBALTIMER", False)
                 or enable_k2_tile_trace

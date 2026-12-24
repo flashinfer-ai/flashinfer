@@ -8,6 +8,21 @@ contract is MXFP4 E2M1 x MXFP8 E4M3 with E8M0 K32 scales.
 The FI adapter is `flashinfer/moe_ep/shims/sm120/split_cutedsl/`.
 Backends use its package exports rather than raw modules.
 
+## 2026-12-24 Sync — Cleanup & Weight-Scale Eviction (`9b7a58b7` W4A8 / `088ebc02` W8A8)
+
+- Synced standalone `hanyueh/sm120-mxfp4mxfp8-split` through `9b7a58b7` (`ABI 60`) and
+  `hanyueh/sm120-mxfp8-split` through `088ebc02`:
+  - W4A8 `fd2aa596` (`ABI 60`): apply `weight_cache_policy` to weight-scale TMA loads on decode shapes.
+  - Retired dead inline-FC12 / NVSHMEM / unused persistent & gated `topk_reduce` kernels
+    (`kernel_fc12.py`, `kernel_combine_reduce.py`, W8A8 unreachable `forwarder_rlc_packed_kernel`
+    in `transport/xnuma.py`).
+  - Hardened proven SM120 runtime defaults across `token_comm.py`, `jit_config.py`,
+    `kernel_k2_finalizer.py`, `runtime/fused_fill.py`, `runtime/green_context.py`,
+    `transport/xnuma.py`, `transport/xnuma_bridge.py`, and `tuned_table.py`.
+  - Preserved all FlashInfer-specific adaptations (shared `XnumaTransport` region/epoch,
+    multi-bucket `XnumaBridgeTransport`, child-node CUDA Graph capture in `green_context.py`,
+    and custom NCCL discovery).
+
 ## 2026-12-18 Sync — Single-Session Auto Bridge P2P (`383068fc` W4A8 / `83926b71` W8A8)
 
 - Synced `transport/xnuma_bridge.py`, `transport/nccl/session.py`, `kernel_fc2_combine.py`,

@@ -10,7 +10,7 @@ import torch
 
 # p2p_split: join the cross-NUMA forwarder after the K2 finalizer instead of
 # before it (MEGA_SPLIT_LATE_FORWARDER_JOIN=0 restores the old order).
-_LATE_FORWARDER_JOIN = os.environ.get("MEGA_SPLIT_LATE_FORWARDER_JOIN", "1") != "0"
+_LATE_FORWARDER_JOIN = True
 
 
 def _check_cuda(result: tuple[Any, ...], operation: str) -> tuple[Any, ...]:
@@ -722,7 +722,7 @@ class NativeGreenContextGraph:
                 pdl_api
                 and k1_comp is not None
                 and k2_drain_comp is not None
-                and pdl_toggle("MEGAMOE_PDL_K1_DRAIN", default=True)
+                and True
             )
             _xnuma_tokens = (
                 int(xnuma.layout.tokens_per_rank)
@@ -857,14 +857,6 @@ class NativeGreenContextGraph:
                         "k1->fwd",
                         upgraded_pairs,
                     )
-                if os.environ.get("MEGAMOE_PDL_VERBOSE", "0") == "1":
-                    import torch.distributed as _dist
-
-                    if (not _dist.is_initialized()) or _dist.get_rank() == 0:
-                        print(
-                            f"[PDL green_context] upgraded edges: {pdl_counts}",
-                            flush=True,
-                        )
 
             instantiate_params = cuda.CUDA_GRAPH_INSTANTIATE_PARAMS()
             (graph_exec,) = _check_cuda(

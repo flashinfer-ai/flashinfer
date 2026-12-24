@@ -312,12 +312,7 @@ class XnumaBridgeTransport:
 
     def k2_head_pf_config(self, fc2_addr: int, fc2_bytes: int):
         L = self.layout
-        mb_env = os.environ.get("MEGAMOE_K2_HEAD_PF_MB")
-        if mb_env is not None:
-            mb = float(mb_env)
-            default_us = "12"
-            default_ctas = "16"
-        elif (
+        if (
             L.world >= 8
             and 1 <= L.tokens_per_rank <= 64
             and getattr(
@@ -340,13 +335,9 @@ class XnumaBridgeTransport:
         if fc2_per <= 0:
             return None
         max_bytes = (int(mb * 1024 * 1024) // 128) * 128
-        budget_ns = int(
-            float(os.environ.get("MEGAMOE_K2_HEAD_PF_US", default_us)) * 1000.0
-        )
-        max_ctas = max(
-            0, int(os.environ.get("MEGAMOE_K2_HEAD_PF_CTAS", default_ctas))
-        )
-        poll = max(1, int(os.environ.get("MEGAMOE_K2_HEAD_PF_POLL", "8")))
+        budget_ns = int(float(default_us) * 1000.0)
+        max_ctas = max(0, int(default_ctas))
+        poll = 8
         return XnumaK2HeadPfConfig(
             epoch_addr=int(self.addr["epoch"]),
             k2meta_addr=int(self.addr["k2meta"]),
@@ -396,8 +387,7 @@ class XnumaBridgeTransport:
         VEC_PER_TOK = H // 8
         TOTAL_VECS = T_TOK * VEC_PER_TOK
         ROW_BYTES = H * 2
-        _fp32_env = os.environ.get("MEGAMOE_XNUMA_BRIDGE_FP32_RX", "").strip()
-        FP32_RX = (_fp32_env == "1") if _fp32_env in ("0", "1") else (T_TOK <= 8)
+        FP32_RX = T_TOK <= 8
         RX_ROW_BYTES = H * 4 if FP32_RX else H * 2
         REC_S = L.record_stride
         REC_I32 = L.record_i32
@@ -444,10 +434,7 @@ class XnumaBridgeTransport:
         SCR_STRIDE = 129 if USE_SMEM_SCR else 128
 
         # Co-schedule t=0 FC1 weight L2 prefetch alongside bridge_sender (matches XnumaTransport).
-        _t0_pf_env = os.environ.get("MEGAMOE_XNUMA_T0_PF_MB")
-        if _t0_pf_env is not None:
-            _t0_pf_mb = float(_t0_pf_env)
-        elif 1 <= T_TOK <= 64:
+        if 1 <= T_TOK <= 64:
             _l2_mb = (
                 float(
                     torch.cuda.get_device_properties(
@@ -470,24 +457,17 @@ class XnumaBridgeTransport:
         else:
             _t0_pf_mb = 0.0
         T0_PF_BYTES = (int(_t0_pf_mb * 1024 * 1024) // 128) * 128
-        T0_PF_CTAS = max(1, int(os.environ.get("MEGAMOE_XNUMA_T0_PF_CTAS", "48")))
+        T0_PF_CTAS = 48
         T0_PF_INFO = int(self.t0_pf_info.data_ptr())
-        _t0_pf_default = "active" if T_TOK <= 8 else ("active_fill" if T_TOK <= 16 else "linear")
-        _t0_pf_mode = (
-            os.environ.get("MEGAMOE_XNUMA_T0_PF_MODE", _t0_pf_default).strip().lower()
-        )
+        _t0_pf_mode = "active" if T_TOK <= 8 else ("active_fill" if T_TOK <= 16 else "linear")
         T0_PF_ACTIVE = bool(T0_PF_BYTES > 0 and E <= 64 and _t0_pf_mode != "linear")
         T0_PF_FILL = bool(_t0_pf_mode == "active_fill")
         SENDER_GRID = N + (T0_PF_CTAS if T0_PF_BYTES > 0 else 0)
         from ..sm120_ptx_helpers import prefetch_global_l2 as _pf_l2
 
         N_RET = min(max(T_TOK * 4, 8), 64)
-        _push_env = os.environ.get("MEGAMOE_XNUMA_BRIDGE_PUSH_CTAS", "").strip()
-        if _push_env:
-            N_PUSH = max(1, min(int(_push_env), N_RET))
-        else:
-            # 4-8 CTAs give maximal PCIe Gen5 / UPI write-combining (28.9 GB/s/GPU).
-            N_PUSH = min(4 if T_TOK <= 2 else 8, N_RET)
+        # 4-8 CTAs give maximal PCIe Gen5 / UPI write-combining (28.9 GB/s/GPU).
+        N_PUSH = min(4 if T_TOK <= 2 else 8, N_RET)
         N_K3 = min(max(T_TOK * 4, 8), 64)
         N_FWD = max(self._forwarder_ctas, 1)
         MAX_TOK_PER_CTA = (T_TOK + N_FWD - 1) // N_FWD

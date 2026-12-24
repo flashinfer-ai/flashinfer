@@ -73,7 +73,8 @@ from .jit_config import Sm120JitConfig
 # ABI56: fused single-kernel decode (B3, split_role="fused") for p2p_split T<=16
 # and pure-ratio L2 prefetch scaling.
 # ABI59: EP8/EP4 large-T prefill optimizations + VRAM P0/P1 & opt-in direct RDMA return.
-KERNEL_CACHE_ABI = 59
+# ABI60: weight_cache_policy on weight-scale TMA loads.
+KERNEL_CACHE_ABI = 60
 
 
 @dataclass(frozen=True)

@@ -125,7 +125,6 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
         lane_idx = cute.arch.lane_idx()
         warp_idx = cute.arch.warp_idx()
         warp_idx = cute.arch.make_warp_uniform(warp_idx)
-        use_2cta_instrs = False
         bidx, bidy, bidz = cute.arch.block_idx()
         gdimx, gdimy, gdimz = cute.arch.grid_dim()
         cta_linear_id = bidx + gdimx * (bidy + gdimy * bidz)
@@ -380,7 +379,7 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
                 cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
             a_full_mcast_mask = None
             sfa_full_mcast_mask = None
-            if cutlass.const_expr(self.is_a_mcast or use_2cta_instrs):
+            if cutlass.const_expr(self.is_a_mcast):
                 a_full_mcast_mask = cpasync.create_tma_multicast_mask(cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2)
                 sfa_full_mcast_mask = cpasync.create_tma_multicast_mask(cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=2)
             a_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, 0, None, 0)).shape)
@@ -460,7 +459,7 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
                 cute.arch.warpgroup_reg_dealloc(self.task_reg_cnt)
             b_full_mcast_mask = None
             sfb_full_mcast_mask = None
-            if cutlass.const_expr(self.is_b_mcast or use_2cta_instrs):
+            if cutlass.const_expr(self.is_b_mcast):
                 b_full_mcast_mask = cpasync.create_tma_multicast_mask(cluster_layout_vmnk, block_in_cluster_coord_vmnk, mcast_mode=1)
                 sfb_full_mcast_mask = cpasync.create_tma_multicast_mask(cluster_layout_sfb_vmnk, block_in_cluster_coord_sfb_vmnk, mcast_mode=1)
             b_cta_layout = cute.make_layout(cute.slice_(cluster_layout_vmnk, (0, None, 0, 0)).shape)
@@ -970,15 +969,6 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
                                 tile_peer_store_start = read_globaltimer()
                     if valid_token0 < store_valid_tokens:
                         fc2_store_token0 = pool_token0
-                        if cutlass.const_expr(self.ibgda_k2_direct_staging):
-                            fc2_store_token0 = cutlass.Int32(
-                                token_comm_args.combine_sf[
-                                    cutlass.Int32(
-                                        self.ibgda_direct_stage_map_offset_i32
-                                    )
-                                    + pool_token0
-                                ]
-                            )
                         # Widen after the optional pool-to-stage mapping: a
                         # destination-rank segment can exceed 2**31 BF16
                         # elements even when this rank receives few routes.
@@ -1025,15 +1015,6 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
                         ).to(self.fc2_output_dtype)
                     if valid_token1 < store_valid_tokens:
                         fc2_store_token1 = pool_token1
-                        if cutlass.const_expr(self.ibgda_k2_direct_staging):
-                            fc2_store_token1 = cutlass.Int32(
-                                token_comm_args.combine_sf[
-                                    cutlass.Int32(
-                                        self.ibgda_direct_stage_map_offset_i32
-                                    )
-                                    + pool_token1
-                                ]
-                            )
                         # Widen after the optional pool-to-stage mapping: a
                         # destination-rank segment can exceed 2**31 BF16
                         # elements even when this rank receives few routes.
@@ -1219,8 +1200,6 @@ class Sm120Fc2CombineN16DualGroupKernel(Sm120MegaMoEMxfp8SwapABKernel):
                     if compute_warp == cutlass.Int32(0):
                         if lane_idx == cutlass.Int32(0):
                             counter_slot = work_tile_info.expert_idx
-                            if cutlass.const_expr(self.streaming_fc12):
-                                counter_slot = work_tile_info.cumulative_data_physical_row // cutlass.Int32(self.mma_tiler[1]) + work_tile_info.tile_n_idx
                             cute.arch.atomic_add(token_comm_args.fc2_done_counter.iterator + counter_slot, cutlass.Int32(1), sem='release', scope='sys')
                 if cutlass.const_expr(
                     self.k2_tile_trace_enabled and green_trace is not None

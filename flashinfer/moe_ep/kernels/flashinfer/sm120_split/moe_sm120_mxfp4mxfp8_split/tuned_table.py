@@ -171,12 +171,8 @@ HYBRID_MAX_EP = 8
 
 
 def hybrid_available(shape) -> bool:
-    """Whether the GIN-ring hybrid can run for this world on this driver."""
-    if shape.expert_parallel_size > HYBRID_MAX_EP:
-        return False
-    from .runtime.driver_caps import hybrid_sm_split_available
-
-    return hybrid_sm_split_available()
+    """The legacy GIN-ring hybrid has been retired; p2p_split serves all cross-NUMA worlds."""
+    return False
 
 
 def rule_backend(shape) -> Optional[str]:

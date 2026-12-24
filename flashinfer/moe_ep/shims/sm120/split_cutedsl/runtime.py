@@ -1393,7 +1393,6 @@ class MegaMoESm120W4A8Frontend:
             xnuma is not None
             and xnuma.layout.chunks > 0
             and not is_fused
-            and os.environ.get("MEGAMOE_XNUMA_OVERLAP_SENDER", "1") != "0"
         )
         overlap_sender_kernel = (
             xnuma.compiled_sender
@@ -1908,12 +1907,9 @@ def allocate_workspace(
                     if workspace._xnuma_bridge_offsets:
                         reserved_bytes = bridge_cursor
                         bridge_probe = True
-            # When MEGAMOE_XNUMA_FUSE_BUMP is enabled (default), before_compute
-            # skips the standalone bump kernel and scatter increments epoch at
-            # call end, so the shared epoch starts at 1 instead of 0.
-            init_epoch = (
-                1 if os.environ.get("MEGAMOE_XNUMA_FUSE_BUMP", "1") != "0" else 0
-            )
+            # before_compute skips the standalone bump kernel and scatter
+            # increments epoch at call end, so the shared epoch starts at 1.
+            init_epoch = 1
             workspace._xnuma_epoch = torch.full(
                 (1,), init_epoch, dtype=torch.int64, device="cuda"
             )
