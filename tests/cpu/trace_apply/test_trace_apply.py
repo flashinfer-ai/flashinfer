@@ -1743,3 +1743,158 @@ def test_trtllm_moe_apply_keeps_original_for_num_active_tokens(monkeypatch):
     getattr(core, attr)(**call_kwargs, num_active_tokens=count)
     assert calls == ["solution", "original"]
     assert ta.stats().get(MOE_FP8_API, {}).get("fallback_num_active_tokens", 0) == 1
+
+
+@pytest.mark.cpu_only
+def test_alloc_like_resolves_output_shape_and_contiguity_with_dtype_from():
+    """DPS allocation for outputs declaring dtype_from must use desc.dim_names
+    rather than cloning the dtype source tensor's shape or strides."""
+    from flashinfer.trace.templates.activation import silu_and_mul_trace
+    from flashinfer.trace.templates.cascade import merge_states_trace
+    from flashinfer.trace.templates.gemm import mm_bf16_trace
+    from flashinfer.trace_apply import adapt
+
+    # 1) mm_bf16: a=(4, 16) non-contiguous view, b=(16, 32) -> C must be contiguous (4, 32).
+    a = torch.randn(4, 32, dtype=torch.bfloat16)[:, ::2]
+    b = torch.randn(16, 32, dtype=torch.bfloat16)
+    assert not a.is_contiguous()
+    seen_mm: list[tuple[tuple[int, ...], torch.dtype, bool]] = []
+
+    def _mm_dps(A, B, C):
+        seen_mm.append((tuple(C.shape), C.dtype, C.is_contiguous()))
+        C.fill_(1.0)
+
+    out_c = adapt.adapt_and_call(
+        template=mm_bf16_trace,
+        fn=_mm_dps,
+        namespace={"a": a, "b": b},
+        dps=True,
+        is_inplace=False,
+        dests={},
+    )
+    assert seen_mm == [((4, 32), torch.bfloat16, True)]
+    assert tuple(out_c.shape) == (4, 32) and out_c.dtype == torch.bfloat16
+
+    # 2) merge_states: v=(2, 4, 8, 16), s=(2, 4, 8) -> v_merged=(2, 8, 16), s_merged=(2, 8).
+    v = torch.randn(2, 4, 8, 16, dtype=torch.float16)
+    s = torch.randn(2, 4, 8, dtype=torch.float32)
+    seen_ms: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def _ms_dps(v, s, v_merged, s_merged):
+        seen_ms.append((tuple(v_merged.shape), tuple(s_merged.shape)))
+
+    v_out, s_out = adapt.adapt_and_call(
+        template=merge_states_trace,
+        fn=_ms_dps,
+        namespace={"v": v, "s": s},
+        dps=True,
+        is_inplace=False,
+        dests={},
+    )
+    assert seen_ms == [((2, 8, 16), (2, 8))]
+    assert v_out.dtype == torch.float16 and s_out.dtype == torch.float32
+
+    # 3) silu_and_mul: hidden_div_2 is an output-only Var axis — without axes it
+    # must fail loudly instead of silently allocating input's (3, 16) shape; with
+    # axes supplied it allocates the declared (3, 8) shape.
+    x = torch.randn(3, 16, dtype=torch.float16)
+    with pytest.raises(RuntimeError, match="cannot resolve shape"):
+        adapt._alloc_like(silu_and_mul_trace, "output", {"input": x}, None)
+    out_act = adapt._alloc_like(
+        silu_and_mul_trace,
+        "output",
+        {"input": x},
+        {"num_tokens": 3, "hidden_div_2": 8},
+    )
+    assert tuple(out_act.shape) == (3, 8)
+    assert out_act.dtype == torch.float16 and out_act.is_contiguous()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("dtype_from", [None, "out"])
+@pytest.mark.parametrize("out_dtype", [torch.float16, "float16", "torch.float16"])
+def test_alloc_like_resolves_dtype_from_scalar(dtype_from, out_dtype):
+    """dtype_from_scalar must work both when dtype_from is None and when
+    dtype_from names an absent optional buffer."""
+    from flashinfer.trace.template import Const, Scalar, Tensor, TraceTemplate, Var
+    from flashinfer.trace_apply import adapt
+
+    tpl = TraceTemplate(
+        op_type="test",
+        axes={"m": Var(), "n": Const()},
+        inputs={"x": Tensor(["m", "n"]), "out_dtype": Scalar("dtype")},
+        outputs={
+            "y": Tensor(
+                ["m", "n"], dtype_from=dtype_from, dtype_from_scalar="out_dtype"
+            )
+        },
+    )
+    out = adapt._alloc_like(
+        tpl,
+        "y",
+        {"x": torch.randn(2, 4, dtype=torch.float32), "out_dtype": out_dtype},
+        {"m": 2, "n": 4},
+    )
+    assert tuple(out.shape) == (2, 4)
+    assert out.dtype == torch.float16
+
+
+@pytest.mark.cpu_only
+def test_derive_output_dests_avoids_aliasing_multiple_outputs_to_out():
+    """_derive_output_dests must not map multiple unbound outputs onto out=."""
+    from flashinfer.trace.template import Const, Tensor, TraceTemplate, Var
+    from flashinfer.trace.templates.norm import fused_add_rmsnorm_quant_trace
+    from flashinfer.trace_apply import apply
+
+    # Live multi-output API with out= and residual: only "out" binds to "out".
+    dests = apply._derive_output_dests(
+        fused_add_rmsnorm_quant_trace, fnorm.fused_add_rmsnorm_quant
+    )
+    assert dests == {"out": "out"}
+
+    # Multi-output template without an "out" output key must not bind every output to "out".
+    multi_tpl = TraceTemplate(
+        op_type="test",
+        axes={"m": Var(), "n": Const()},
+        inputs={"x": Tensor(["m", "n"])},
+        outputs={
+            "first": Tensor(["m", "n"], dtype_from="x"),
+            "second": Tensor(["m", "n"], dtype_from="x"),
+        },
+    )
+
+    def _api_with_out(x, out=None):
+        return x, x
+
+    assert apply._derive_output_dests(multi_tpl, _api_with_out) == {}
+
+    # Single unbound non-lse output + lse still binds both conventionally.
+    attn_tpl = TraceTemplate(
+        op_type="test",
+        axes={"m": Var(), "n": Const()},
+        inputs={"x": Tensor(["m", "n"])},
+        outputs={
+            "output": Tensor(["m", "n"], dtype_from="x"),
+            "lse": Tensor(["m"], dtype="float32"),
+        },
+    )
+
+    def _api_with_out_and_lse(x, out=None, lse=None):
+        return x, x
+
+    assert apply._derive_output_dests(attn_tpl, _api_with_out_and_lse) == {
+        "output": "out",
+        "lse": "lse",
+    }
+
+    # Explicit param="out" on one output prevents binding a second output to "out".
+    explicit_tpl = TraceTemplate(
+        op_type="test",
+        axes={"m": Var(), "n": Const()},
+        inputs={"x": Tensor(["m", "n"])},
+        outputs={
+            "primary": Tensor(["m", "n"], param="out", dtype_from="x"),
+            "aux": Tensor(["m", "n"], dtype_from="x"),
+        },
+    )
+    assert apply._derive_output_dests(explicit_tpl, _api_with_out) == {"primary": "out"}

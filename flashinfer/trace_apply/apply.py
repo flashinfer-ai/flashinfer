@@ -549,12 +549,22 @@ def _derive_output_dests(template: Any, original: Callable) -> dict[str, str]:
     if sig is None:
         return dests
     params = sig.parameters
-    for json_key in adapt._tensor_output_keys(template):
-        if json_key in dests:
-            continue
-        buf = "lse" if json_key == "lse" else "out"
-        if buf in params:
-            dests[json_key] = buf
+    used_dests = set(dests.values())
+    out_keys = adapt._tensor_output_keys(template)
+    if (
+        "lse" in out_keys
+        and "lse" not in dests
+        and "lse" in params
+        and "lse" not in used_dests
+    ):
+        dests["lse"] = "lse"
+        used_dests.add("lse")
+    unbound_non_lse = [k for k in out_keys if k not in dests and k != "lse"]
+    if "out" in params and "out" not in used_dests:
+        if len(unbound_non_lse) == 1:
+            dests[unbound_non_lse[0]] = "out"
+        elif "out" in unbound_non_lse:
+            dests["out"] = "out"
     return dests
 
 

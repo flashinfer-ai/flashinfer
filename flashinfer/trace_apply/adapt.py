@@ -163,39 +163,49 @@ def _alloc_like(
     from flashinfer.trace.template import Tensor, _get_tensor
 
     desc = template.outputs[json_key]
-    src = namespace.get(desc.dtype_from)
-    if isinstance(src, torch.Tensor):
-        return torch.empty_like(src)
-
-    dtype = namespace.get(desc.dtype_from_scalar) if desc.dtype_from else None
+    src = (
+        _get_tensor(namespace, desc.dtype_from) if desc.dtype_from is not None else None
+    )
+    dtype: Any = src.dtype if src is not None else None
+    if dtype is None and desc.dtype_from_scalar is not None:
+        raw_dtype = namespace.get(desc.dtype_from_scalar)
+        if isinstance(raw_dtype, torch.dtype):
+            dtype = raw_dtype
+        elif isinstance(raw_dtype, str):
+            dtype = getattr(torch, raw_dtype.removeprefix("torch."), None)
     if dtype is None and desc.dtype is not None:
         dtype = getattr(torch, desc.dtype, None)
     if not isinstance(dtype, torch.dtype):
         raise RuntimeError(f"Trace Apply: cannot resolve dtype for output {json_key!r}")
 
-    # Explicit dtypes carry no device. Only infer one when tensor inputs agree.
-    devices = {
-        tensor.device
-        for key, inp in template.inputs.items()
-        if isinstance(inp, Tensor)
-        and (tensor := _get_tensor(namespace, inp.param or key, inp.tuple_idx))
-        is not None
-    }
-    if len(devices) != 1:
-        raise RuntimeError(
-            f"Trace Apply: cannot resolve device for output {json_key!r}"
-        )
-    if axes is None:
-        extractors = template._build_axis_extractors()
-        axes = {
-            dim: size
-            for dim in desc.dim_names
-            if dim in extractors and (size := extractors[dim](namespace)) is not None
+    device: torch.device | None = src.device if src is not None else None
+    if device is None:
+        # Explicit dtypes carry no device. Only infer one when tensor inputs agree.
+        devices = {
+            tensor.device
+            for key, inp in template.inputs.items()
+            if isinstance(inp, Tensor)
+            and (tensor := _get_tensor(namespace, inp.param or key, inp.tuple_idx))
+            is not None
         }
-    if any(dim not in axes for dim in desc.dim_names):
+        if len(devices) != 1:
+            raise RuntimeError(
+                f"Trace Apply: cannot resolve device for output {json_key!r}"
+            )
+        device = devices.pop()
+
+    resolved_axes = dict(axes) if axes is not None else {}
+    if any(dim not in resolved_axes for dim in desc.dim_names):
+        extractors = template._build_axis_extractors()
+        for dim in desc.dim_names:
+            if dim not in resolved_axes and dim in extractors:
+                size = extractors[dim](namespace)
+                if size is not None:
+                    resolved_axes[dim] = size
+    if any(dim not in resolved_axes for dim in desc.dim_names):
         raise RuntimeError(f"Trace Apply: cannot resolve shape for output {json_key!r}")
     return torch.empty(
-        tuple(axes[dim] for dim in desc.dim_names), dtype=dtype, device=devices.pop()
+        tuple(resolved_axes[dim] for dim in desc.dim_names), dtype=dtype, device=device
     )
 
 
