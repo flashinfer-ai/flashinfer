@@ -184,22 +184,32 @@ def test_tp_destroy_state_machine_and_w4a8_fastpath_agreement() -> None:
     layer._closing = False
     layer.device = None
     # Simulate a failed teardown: _closing stays True, _closed stays False so retry works
+    destroyed_handles: list[int] = []
+    should_fail = True
+
+    def _disable_p2p(h: int) -> int:
+        if should_fail:
+            raise RuntimeError("simulated ipc close failure")
+        return 1
+
     layer._hier_handle = 7
     layer._hier_ext = types.SimpleNamespace(
-        disable_partner_p2p=lambda _h: (_ for _ in ()).throw(
-            RuntimeError("simulated ipc close failure")
-        )
+        disable_partner_p2p=_disable_p2p,
+        destroy_session=lambda h: destroyed_handles.append(h),
     )
     with mock.patch("torch.cuda.synchronize", lambda _dev=None: None):
         with pytest.raises(RuntimeError, match="simulated ipc close failure"):
             layer.destroy()
         assert layer._closed is False and layer._closing is True
+        assert destroyed_handles == []
         with pytest.raises(RuntimeError, match="closed or closing"):
             layer.forward(None, None, None, None)
 
-        # Retry destroy after clearing failure completes cleanly
-        layer._hier_handle = None
+        # Retry destroy with the same live handle completes native teardown cleanly
+        should_fail = False
         layer.destroy()
+    assert destroyed_handles == [7]
+    assert layer._hier_handle is None
     assert layer._closed is True and layer._closing is False
     with pytest.raises(RuntimeError, match="closed or closing"):
         layer.forward(None, None, None, None)
