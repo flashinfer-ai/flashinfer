@@ -54,6 +54,7 @@ from .validation import (
     TCGEN05_COMPUTE_CAPABILITIES,
     fixed_kv_rows,
     kernel_out_scale_dtype,
+    validate_context_device_capability,
     validate_query_work_tile_span,
     variable_window_q_tile_size,
 )
@@ -66,7 +67,6 @@ from ..sage.layout import (
 )
 from ..sage.plan import SagePreparedScales, build_sage_prepared_scales
 from ..vc_attention import (
-    VC_COMPUTE_CAPABILITIES,
     VCAttentionConfig,
     vc_scale_shapes,
 )
@@ -302,15 +302,9 @@ def get_compiled_context(
     sage_scale_layout = compile_spec.sage_scale_layout
     vc_qk8 = vc_attention and compile_spec.qk_dtype in (torch.float8_e4m3fn, torch.int8)
 
+    validate_context_device_capability(device_index, vc=compile_spec.vc)
     capability = torch.cuda.get_device_capability(device_index)
     if capability not in TCGEN05_COMPUTE_CAPABILITIES:
-        if not vc_attention:
-            raise NotImplementedError(
-                "attention-ts context requires an SM100a/B200, SM103a/B300 or "
-                "SM107a/Rubin GPU (SM90 and SM120 require a VC-Attention recipe "
-                "vc_config=VCAttentionConfig(...)); "
-                f"device cuda:{device_index} has compute capability {capability}"
-            )
         from ..vc_attention.kernel.attention import compile_vc_context
 
         return compile_vc_context(compile_spec)
@@ -392,11 +386,6 @@ def get_compiled_context(
         enable_pdl=compile_spec.enable_pdl,
         softmax_rescale_threshold_log2=compile_spec.softmax_rescale_threshold_log2,
     )
-    if vc_attention and capability not in VC_COMPUTE_CAPABILITIES:
-        raise ValueError(
-            "vc_config is not supported on SM107, where the dense fp8 kernel runs "
-            "the softmax exp2 natively"
-        )
     fmha.cfg.lse_mode = compile_spec.lse_mode
     fmha.cfg.use_attention_sinks = compile_spec.use_attention_sinks
     fmha.cfg.has_varlen = packed_query
@@ -458,6 +447,7 @@ def get_compiled_context(
         max_q_len: cutlass.Int32,
         runtime_max_seq_len_k: cutlass.Int32,
         static_vc_repair_tiles: cutlass.Constexpr[int],
+        static_vc_repair_tail_rows: cutlass.Constexpr[int],
     ) -> None:
         """Adapt torch TVM-FFI tensors to the FmhaTs host entry point."""
 
@@ -482,6 +472,7 @@ def get_compiled_context(
                 vc_q_scale=vc_q_scale,
                 vc_k_scale=vc_k_scale,
                 vc_repair_tiles=static_vc_repair_tiles,
+                vc_repair_tail_rows=static_vc_repair_tail_rows,
                 lse_output=lse,
                 attention_sinks=attention_sinks,
                 o_sf=out_scale,
@@ -506,6 +497,7 @@ def get_compiled_context(
                 vc_q_scale=vc_q_scale,
                 vc_k_scale=vc_k_scale,
                 vc_repair_tiles=static_vc_repair_tiles,
+                vc_repair_tail_rows=static_vc_repair_tail_rows,
                 lse_output=lse,
                 attention_sinks=attention_sinks,
                 sage_scales=sage_scales,
@@ -702,6 +694,7 @@ def get_compiled_context(
                 cutlass.Int32(0),
                 cutlass.Int32(0),
                 compile_spec.vc.repair_tiles if vc_attention else 0,
+                compile_spec.vc.repair_tail_len if vc_attention else 0,
                 options=COMPILE_OPTIONS,
             ),
             extra=(max_active_clusters,),

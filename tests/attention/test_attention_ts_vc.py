@@ -32,6 +32,7 @@ pytest.importorskip(
 
 from flashinfer.attention.prims_ts import (
     BatchPrefillTSWrapper,
+    SageAttentionConfig,
     VCAttentionConfig,
     batch_prefill,
 )
@@ -469,6 +470,7 @@ def _run_case(case: _VCCase):
             vc_config=VCAttentionConfig(
                 demean=ops.demean,
                 repair_tiles=ops.repair_tiles,
+                repair_tokens=ops.repair_tokens if ops.repair_tiles else None,
             ),
         )
     else:
@@ -484,6 +486,7 @@ def _run_case(case: _VCCase):
             vc_config=VCAttentionConfig(
                 demean=ops.demean,
                 repair_tiles=ops.repair_tiles,
+                repair_tokens=ops.repair_tokens if ops.repair_tiles else None,
             ),
         )
         out = wrapper.run(q_run, ops.k, ops.v, vc=ops.params)
@@ -611,6 +614,12 @@ def test_vc_mean_step():
             TypeError,
             "VCAttentionConfig instance",
             id="dict-config",
+        ),
+        pytest.param(
+            {"qk_dtype": _FP8, "v_dtype": _FP8, "sage": SageAttentionConfig},
+            ValueError,
+            "cannot be combined with sage",
+            id="sage-and-vc",
         ),
     ),
 )
@@ -1025,6 +1034,7 @@ def test_vc_preprocessor_step_schedule():
         vc_config=VCAttentionConfig(
             demean=late.demean,
             repair_tiles=late.repair_tiles,
+            repair_tokens=late.repair_tokens if late.repair_tiles else None,
         ),
     )
     out_late = wrapper_late.run(q, late.k, late.v, vc=late.params)
@@ -1064,11 +1074,15 @@ def test_vc_preprocessor_step_schedule():
 )
 def test_vc_non_tcgen05_dispatch_and_validation(monkeypatch, capability):
     """SM90 and SM120 route VC plans for bf16, E4M3 and INT8 Q/K, select
-    persistent scheduling above one wave, and reject non-VC plans."""
+    persistent scheduling above one wave, and reject non-VC and Sage+VC plans
+    before workspace sizing or compilation."""
     from flashinfer.attention.prims_ts.variants.context import (
+        BatchPrefillPagedTSWrapper,
         compile as context_compile,
         geometry as context_geometry,
+        get_prims_ts_batch_prefill_workspace_size,
     )
+    from flashinfer.attention.prims_ts.variants.sage.config import SageAttentionConfig
     from flashinfer.attention.prims_ts.variants.vc_attention.kernel import attention
 
     monkeypatch.setattr(
@@ -1110,8 +1124,9 @@ def test_vc_non_tcgen05_dispatch_and_validation(monkeypatch, capability):
                 mask_type="dense",
                 window_left=-1,
                 out_dtype=torch.bfloat16,
+                vc=_MEAN_CONFIG,
             )
-            spec = context_compile.context_compile_spec(replace(geom, vc=_MEAN_CONFIG))
+            spec = context_compile.context_compile_spec(geom)
             context_compile.get_compiled_context(spec)
         assert [dt for dt, _, _ in dispatched] == [torch.bfloat16, _FP8, _INT8]
         assert all(sched == "nonpersistent" for _, sched, _ in dispatched)
@@ -1131,34 +1146,152 @@ def test_vc_non_tcgen05_dispatch_and_validation(monkeypatch, capability):
             mask_type="dense",
             window_left=-1,
             out_dtype=torch.bfloat16,
+            vc=_MEAN_CONFIG,
         )
-        large_spec = context_compile.context_compile_spec(
-            replace(large_geom, vc=_MEAN_CONFIG)
-        )
+        large_spec = context_compile.context_compile_spec(large_geom)
         assert large_spec.scheduler == "static_persistent"
 
-        plain_geom = context_geometry.resolve_context_plan_geometry(
-            device="cuda",
-            batch_size=1,
-            max_q_len=256,
-            max_kv_len=256,
-            num_qo_heads=2,
-            num_kv_heads=2,
-            head_dim=_HEAD_DIM,
-            qk_dtype=torch.bfloat16,
-            pv_dtype=torch.bfloat16,
-            packed_query=False,
-            mask_type="dense",
-            window_left=-1,
-            out_dtype=torch.bfloat16,
+        # Workspace sizing succeeds for VC plans and rejects non-VC plans
+        # before sizing or allocation.
+        assert (
+            get_prims_ts_batch_prefill_workspace_size(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=_FP8,
+                out_dtype=torch.bfloat16,
+                vc_config=_MEAN_CONFIG,
+            )
+            > 0
         )
         with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
-            context_compile.get_compiled_context(
-                context_compile.context_compile_spec(plain_geom)
+            get_prims_ts_batch_prefill_workspace_size(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+            )
+        with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
+            BatchPrefillTSWrapper().plan(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+            )
+        with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
+            BatchPrefillPagedTSWrapper().plan(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                page_size=32,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+            )
+        # Combined Sage + VC recipe is rejected at workspace sizing and plan time.
+        with pytest.raises(ValueError, match="cannot be combined with sage"):
+            get_prims_ts_batch_prefill_workspace_size(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=_FP8,
+                k_dtype=_FP8,
+                v_dtype=_FP8,
+                out_dtype=torch.bfloat16,
+                sage=SageAttentionConfig(),
+                vc_config=_MEAN_CONFIG,
+            )
+        with pytest.raises(ValueError, match="cannot be combined with sage"):
+            BatchPrefillTSWrapper().plan(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=_FP8,
+                k_dtype=_FP8,
+                v_dtype=_FP8,
+                out_dtype=torch.bfloat16,
+                sage=SageAttentionConfig(),
+                vc_config=_MEAN_CONFIG,
+            )
+        # SM107 rejects VC plans before workspace sizing.
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda *_a, **_k: (10, 7)
+        )
+        with pytest.raises(ValueError, match="SM107"):
+            get_prims_ts_batch_prefill_workspace_size(
+                device="cuda",
+                batch_size=1,
+                max_q_len=256,
+                max_kv_len=256,
+                num_qo_heads=2,
+                num_kv_heads=2,
+                head_dim=_HEAD_DIM,
+                q_dtype=torch.bfloat16,
+                k_dtype=torch.bfloat16,
+                v_dtype=_FP8,
+                out_dtype=torch.bfloat16,
+                vc_config=_MEAN_CONFIG,
             )
     finally:
         context_compile.get_compiled_context.cache_clear()
         context_compile.context_compile_spec.cache_clear()
+
+    # VCAttentionConfig validates repair_tokens bounds.
+    assert (
+        VCAttentionConfig(demean=False, repair_tiles=1, repair_tokens=3).repair_tail_len
+        == 3
+    )
+    assert (
+        VCAttentionConfig(
+            demean=False, repair_tiles=1, repair_tokens=128
+        ).repair_tail_len
+        == 0
+    )
+    assert (
+        VCAttentionConfig(
+            demean=False, repair_tiles=2, repair_tokens=200
+        ).repair_tail_len
+        == 72
+    )
+    with pytest.raises(ValueError, match="repair_tokens requires repair_tiles"):
+        VCAttentionConfig(demean=False, repair_tiles=0, repair_tokens=1)
+    with pytest.raises(ValueError, match="repair_tokens must be in"):
+        VCAttentionConfig(demean=False, repair_tiles=1, repair_tokens=0)
+    with pytest.raises(ValueError, match="repair_tokens must be in"):
+        VCAttentionConfig(demean=False, repair_tiles=2, repair_tokens=128)
 
 
 @_REQUIRES_CONTEXT_GPU
@@ -1276,37 +1409,78 @@ def test_vc_expcast_large_logits():
     assert torch.isfinite(out_s).all()
     assert _relative_error(out_s.float(), ref_s) < 6e-2
 
-    # Tiny-scale INT8 Q/K on a partial final tile: padded tail positions must emit
-    # exact zero probability even when INT32_MIN * tile_scale is close to zero.
+    # Tiny-scale INT8 Q/K on partial final tiles (both even and odd tail lengths):
+    # padded tail positions must emit exact zero probability even when
+    # INT32_MIN * tile_scale is close to zero.
     if torch.cuda.get_device_capability() in vca.VC_INT8_QK_COMPUTE_CAPABILITIES:
-        sk_tail = 130
-        perm_tail = torch.arange(sk_tail, device=device, dtype=torch.int32).view(
-            1, 1, -1
-        )
-        q_tiny = torch.full(
-            (1, 16, 1, _HEAD_DIM), 1e-6, device=device, dtype=torch.bfloat16
-        )
-        k_tiny = torch.full(
-            (1, sk_tail, 1, _HEAD_DIM), 1e-6, device=device, dtype=torch.bfloat16
-        )
-        v_tiny = torch.ones(
-            (1, sk_tail, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16
-        )
-        ops_tiny = vc_quantize_int8(
-            q_tiny, k_tiny, v_tiny, perm=perm_tail, demean=False
-        )
-        w_tiny = BatchPrefillTSWrapper()
-        _plan(
-            w_tiny,
-            batch_size=1,
-            seq_len=sk_tail,
-            num_heads=1,
-            sm_scale=sm_scale,
-            qk_dtype=_INT8,
-            seq_len_q=16,
-            vc_config=VCAttentionConfig(demean=False),
-        )
-        out_tiny = w_tiny.run(ops_tiny.q, ops_tiny.k, ops_tiny.v, vc=ops_tiny.params)
-        ref_tiny = vca.vc_reference(q_tiny, ops_tiny, sm_scale=sm_scale)
-        assert torch.isfinite(out_tiny).all()
-        assert _relative_error(out_tiny.float(), ref_tiny) < 3e-2
+        for sk_tail in (130, 131):
+            perm_tail = torch.arange(sk_tail, device=device, dtype=torch.int32).view(
+                1, 1, -1
+            )
+            q_tiny = torch.full(
+                (1, 16, 1, _HEAD_DIM), 1e-6, device=device, dtype=torch.bfloat16
+            )
+            k_tiny = torch.full(
+                (1, sk_tail, 1, _HEAD_DIM), 1e-6, device=device, dtype=torch.bfloat16
+            )
+            v_tiny = torch.ones(
+                (1, sk_tail, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16
+            )
+            ops_tiny = vc_quantize_int8(
+                q_tiny, k_tiny, v_tiny, perm=perm_tail, demean=False
+            )
+            w_tiny = BatchPrefillTSWrapper()
+            _plan(
+                w_tiny,
+                batch_size=1,
+                seq_len=sk_tail,
+                num_heads=1,
+                sm_scale=sm_scale,
+                qk_dtype=_INT8,
+                seq_len_q=16,
+                vc_config=VCAttentionConfig(demean=False),
+            )
+            out_tiny = w_tiny.run(
+                ops_tiny.q, ops_tiny.k, ops_tiny.v, vc=ops_tiny.params
+            )
+            ref_tiny = vca.vc_reference(q_tiny, ops_tiny, sm_scale=sm_scale)
+            assert torch.isfinite(out_tiny).all()
+            assert _relative_error(out_tiny.float(), ref_tiny) < 3e-2
+
+
+@_REQUIRES_CONTEXT_GPU
+@pytest.mark.parametrize("seq_kv", [64, 128, 200], ids=["short", "exact", "partial"])
+def test_vc_repair_unused_slots_masked(seq_kv):
+    """Unused zero-key repair slots must not raise the softmax max and underflow
+    the original-token denominator when all valid logits are strongly negative."""
+    device = torch.device("cuda")
+    sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
+    q = torch.full((1, 16, 1, _HEAD_DIM), 4.0, device=device, dtype=torch.bfloat16)
+    k = torch.full((1, seq_kv, 1, _HEAD_DIM), -4.0, device=device, dtype=torch.bfloat16)
+    v = torch.ones((1, seq_kv, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
+
+    ops = vc_quantize_repair(k, v, budget=0.02)
+    assert 0 < ops.repair_tokens < ops.repair_tiles * vca.VC_K_BLOCK_SIZE
+    wrapper = BatchPrefillTSWrapper()
+    _plan(
+        wrapper,
+        batch_size=1,
+        seq_len=seq_kv,
+        num_heads=1,
+        sm_scale=sm_scale,
+        qk_dtype=torch.bfloat16,
+        seq_len_q=16,
+        vc_config=VCAttentionConfig(
+            demean=False,
+            repair_tiles=ops.repair_tiles,
+            repair_tokens=ops.repair_tokens,
+        ),
+    )
+    out = wrapper.run(q, ops.k, ops.v, vc=ops.params)
+    ref = vca.vc_reference(q, ops, sm_scale=sm_scale)
+    assert torch.isfinite(out).all()
+    assert torch.isfinite(ref).all()
+    torch.testing.assert_close(out.float(), ref, rtol=0, atol=2e-2)
+    torch.testing.assert_close(
+        out.float(), torch.ones_like(out, dtype=torch.float32), rtol=0, atol=2e-2
+    )

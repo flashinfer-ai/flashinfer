@@ -692,10 +692,15 @@ def resolve_context_plan_geometry(
     window_left: int,
     out_dtype: torch.dtype,
     sage: SageAttentionConfig | None = None,
+    vc: VCAttentionConfig | None = None,
     has_q_offset: bool = True,
 ) -> ContextPlanGeometry:
     """Validate explicit static bounds for a reusable contiguous plan."""
 
+    if vc is not None and not isinstance(vc, VCAttentionConfig):
+        raise TypeError("vc_config must be a VCAttentionConfig instance")
+    if vc is not None and sage is not None:
+        raise ValueError("vc_config cannot be combined with sage")
     dtypes = ContextPlanDtypes.from_inputs(
         qk_dtype,
         qk_dtype if k_dtype is None else k_dtype,
@@ -732,6 +737,11 @@ def resolve_context_plan_geometry(
         raise NotImplementedError(
             "MXFP8 Q/K requires fixed [B, S, H, D] tensors and no left window"
         )
+    if vc is not None and (packed_query or mask_type != "dense"):
+        raise ValueError(
+            "vc_config requires a dense contiguous fixed-length plan; VC-Attention "
+            "has no packed, causal or variable-window kernel"
+        )
 
     batch_size = validate_static_extent(batch_size, "batch_size")
     max_q_len = validate_static_extent(max_q_len, "max_q_len")
@@ -744,7 +754,19 @@ def resolve_context_plan_geometry(
         if head_dim_vo is None
         else validate_static_extent(head_dim_vo, "head_dim_vo")
     )
-    device, device_index = resolve_context_device(device)
+    if (
+        vc is not None
+        and vc.repair_tokens is not None
+        and vc.repair_tokens > max_kv_len
+    ):
+        raise ValueError(
+            f"repair_tokens ({vc.repair_tokens}) cannot exceed max_kv_len ({max_kv_len})"
+        )
+    device, device_index = (
+        resolve_context_device(device)
+        if vc is None
+        else resolve_context_device(device, vc=vc)
+    )
 
     validate_padded_data_extent(batch_size * max_q_len, "batch_size * max_q_len")
     validate_padded_data_extent(batch_size * max_kv_len, "batch_size * max_kv_len")
@@ -805,6 +827,7 @@ def resolve_context_plan_geometry(
             and qk_dtype != torch.float8_e8m0fnu
         ),
         packed_dense_k_mask=packed_query and mask_type == "dense",
+        vc=vc,
         sage=sage,
     )
     if sage is not None:
@@ -812,7 +835,7 @@ def resolve_context_plan_geometry(
     # The recipe is rejected before the device, as in block-sparse plans.
     # SM90 and SM120 support INT8 Q/K for VC-Attention.
     if not (
-        sage is None
+        vc is not None
         and torch.cuda.get_device_capability(device_index)
         in VC_NON_TCGEN05_COMPUTE_CAPABILITIES
     ):
@@ -888,6 +911,7 @@ def resolve_geometry(
     mask_type: str,
     window_left: int,
     out_dtype: torch.dtype,
+    vc: Optional[VCAttentionConfig] = None,
 ) -> ContextGeometry:
     """Validate one-shot inputs and derive their static wrapper bounds."""
 
@@ -895,7 +919,9 @@ def resolve_geometry(
     validate_output_dtype(out_dtype)
     validate_context_mask(mask_type)
     window_left = validate_context_window_left(window_left, mask_type)
-    device_index = validate_device(q.device)
+    device_index = (
+        validate_device(q.device) if vc is None else validate_device(q.device, vc=vc)
+    )
     device = torch.device("cuda", device_index)
     if (qo_indptr is None) != (kv_indptr is None):
         raise ValueError("qo_indptr and kv_indptr must be provided together")

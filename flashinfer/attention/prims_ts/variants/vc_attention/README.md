@@ -119,7 +119,8 @@ and return `VCAttentionOperands`, whose `.params` is the run-time object:
 codes), and `vc_quantize_repair` / `vc_quantize_repair_int8` (V repair operands of
 either recipe: the budget fraction of tokens with the largest residual energy gets
 a repair row). A repair plan sets `VCAttentionConfig(demean=False,
-repair_tiles=ops.repair_tiles)`. `vc_reference` is the fp32 torch reference.
+repair_tiles=ops.repair_tiles, repair_tokens=ops.repair_tokens)`. `vc_reference`
+is the fp32 torch reference.
 
 ## Dataflow
 

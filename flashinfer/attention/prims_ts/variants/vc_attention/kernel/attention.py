@@ -97,6 +97,7 @@ class VcWgmmaAttention:
         is_persistent: bool,
         max_active_clusters: int,
         enable_pdl: bool,
+        repair_tail_len: int = 0,
     ) -> None:
         self.cfg = VcProblem(
             qk_kind=qk_kind,
@@ -109,6 +110,7 @@ class VcWgmmaAttention:
             is_persistent=is_persistent,
             max_active_clusters=max_active_clusters,
             enable_pdl=enable_pdl,
+            repair_tail_len=repair_tail_len,
         )
         self.smem = SmemLayout.pack(
             [
@@ -313,17 +315,17 @@ class VcWgmmaAttention:
         tile_scale: Float32,
         qlane: Int32,
         is_first: cutlass.Constexpr[bool],
-        apply_tail: cutlass.Constexpr[bool],
+        mask_len: cutlass.Constexpr[int],
     ):
         """Compute row max and clamped bf16x2 codes y0[16], y1[16] without touching p_regs."""
         if cutlass.const_expr(self.cfg.is_int8_qk):
-            if cutlass.const_expr(apply_tail):
+            if cutlass.const_expr(mask_len > 0):
                 for nt in cutlass.range_constexpr(16):
                     k_even = Int32(nt * 8) + (qlane << Int32(1))
-                    if k_even >= Int32(self.cfg.tail_len):
+                    if k_even >= Int32(mask_len):
                         s_acc[nt * 4 + 0] = Int32(-2147483648)
                         s_acc[nt * 4 + 2] = Int32(-2147483648)
-                    if k_even + Int32(1) >= Int32(self.cfg.tail_len):
+                    if k_even + Int32(1) >= Int32(mask_len):
                         s_acc[nt * 4 + 1] = Int32(-2147483648)
                         s_acc[nt * 4 + 3] = Int32(-2147483648)
 
@@ -373,24 +375,22 @@ class VcWgmmaAttention:
                 )
                 for nt in range(16)
             ]
-            if cutlass.const_expr(apply_tail):
+            if cutlass.const_expr(mask_len > 0):
                 tm = [
-                    tail_pair_mask(
-                        Int32(nt * 8) + (qlane << Int32(1)), Int32(self.cfg.tail_len)
-                    )
+                    tail_pair_mask(Int32(nt * 8) + (qlane << Int32(1)), Int32(mask_len))
                     for nt in range(16)
                 ]
                 y0 = [y0[nt] & tm[nt] for nt in range(16)]
                 y1 = [y1[nt] & tm[nt] for nt in range(16)]
             return y0, y1, new_m0, new_m1
         else:
-            if cutlass.const_expr(apply_tail):
+            if cutlass.const_expr(mask_len > 0):
                 for nt in cutlass.range_constexpr(16):
                     k_even = Int32(nt * 8) + (qlane << Int32(1))
-                    if k_even >= Int32(self.cfg.tail_len):
+                    if k_even >= Int32(mask_len):
                         s_acc[nt * 4 + 0] = Float32(-math.inf)
                         s_acc[nt * 4 + 2] = Float32(-math.inf)
-                    if k_even + Int32(1) >= Int32(self.cfg.tail_len):
+                    if k_even + Int32(1) >= Int32(mask_len):
                         s_acc[nt * 4 + 1] = Float32(-math.inf)
                         s_acc[nt * 4 + 3] = Float32(-math.inf)
 
@@ -467,11 +467,9 @@ class VcWgmmaAttention:
                 )
                 for nt in range(16)
             ]
-            if cutlass.const_expr(apply_tail):
+            if cutlass.const_expr(mask_len > 0):
                 tm = [
-                    tail_pair_mask(
-                        Int32(nt * 8) + (qlane << Int32(1)), Int32(self.cfg.tail_len)
-                    )
+                    tail_pair_mask(Int32(nt * 8) + (qlane << Int32(1)), Int32(mask_len))
                     for nt in range(16)
                 ]
                 y0 = [y0[nt] & tm[nt] for nt in range(16)]
@@ -488,10 +486,10 @@ class VcWgmmaAttention:
         tile_scale: Float32,
         qlane: Int32,
         is_first: cutlass.Constexpr[bool],
-        apply_tail: cutlass.Constexpr[bool],
+        mask_len: cutlass.Constexpr[int],
     ) -> tuple[Float32, Float32]:
         y0, y1, new_m0, new_m1 = self._softmax_stage1(
-            s_acc, m0, m1, tile_scale, qlane, is_first, apply_tail
+            s_acc, m0, m1, tile_scale, qlane, is_first, mask_len
         )
         for vf in cutlass.range_constexpr(4):
             for half in cutlass.range_constexpr(2):
@@ -924,7 +922,7 @@ class VcWgmmaAttention:
         ms1_lo: Float32,
         ms0_hi: Float32,
         ms1_hi: Float32,
-        apply_tail: cutlass.Constexpr[bool],
+        mask_len: cutlass.Constexpr[int],
     ) -> tuple[
         Float32,
         Float32,
@@ -966,7 +964,7 @@ class VcWgmmaAttention:
             mbar_arrive(smem_base + Int32(self.smem["k_empty"]) + ks * Int32(8))
 
         y0, y1, new_m0, new_m1 = self._softmax_stage1(
-            s_acc, m0, m1, tile_scale, qlane, False, apply_tail
+            s_acc, m0, m1, tile_scale, qlane, False, mask_len
         )
         cute.arch.inline_ptx("wgmma.wait_group.sync.aligned 0;")
         if lane_in_wg == Int32(0):
@@ -1198,6 +1196,15 @@ class VcWgmmaAttention:
         ts0 = row_scale
         if cutlass.const_expr(self.cfg.is_qk8):
             ts0 = row_scale * Float32(vc_k_scale[(hh, k_scale_base)])
+        tile0_mask_len = (
+            self.cfg.repair_tail_len
+            if (self.cfg.has_repair_tail and self.cfg.repair_tail_tile == 0)
+            else (
+                self.cfg.tail_len
+                if (self.cfg.has_tail and self.cfg.num_total_tiles == 1)
+                else 0
+            )
+        )
         m0, m1 = self._softmax_expcast(
             s_acc,
             p_regs,
@@ -1206,10 +1213,10 @@ class VcWgmmaAttention:
             ts0,
             qlane,
             True,
-            self.cfg.has_tail and (self.cfg.num_total_tiles == 1),
+            tile0_mask_len,
         )
 
-        # Main loop (tail tile peeled out when has_tail so mainloop has no tail mask).
+        # Main loop (partial repair / KV tail tiles peeled out so mainloop has no mask).
         vts = ks0
         vt_par = k_par0
         ks = ks0 + Int32(1)
@@ -1218,10 +1225,21 @@ class VcWgmmaAttention:
             ks = Int32(0)
             k_par = k_par ^ Int32(1)
 
+        peel_repair_tail = (
+            self.cfg.has_repair_tail
+            and self.cfg.has_tail
+            and self.cfg.repair_tail_tile > 0
+        )
+        peel_last = (
+            self.cfg.has_tail or self.cfg.has_repair_tail
+        ) and self.cfg.num_total_tiles > 1
+        last_mask_len = (
+            self.cfg.tail_len if self.cfg.has_tail else self.cfg.repair_tail_len
+        )
         num_body_tiles = (
-            self.cfg.num_total_tiles - 1
-            if (self.cfg.has_tail and self.cfg.num_total_tiles > 1)
-            else self.cfg.num_total_tiles
+            self.cfg.num_total_tiles
+            - (1 if peel_last else 0)
+            - (1 if peel_repair_tail else 0)
         )
 
         for t in cutlass.range(1, num_body_tiles, unroll=self.loop_unroll):
@@ -1263,7 +1281,7 @@ class VcWgmmaAttention:
                 ms1_lo,
                 ms0_hi,
                 ms1_hi,
-                False,
+                0,
             )
             vts = ks
             vt_par = k_par
@@ -1272,8 +1290,57 @@ class VcWgmmaAttention:
                 ks = Int32(0)
                 k_par = k_par ^ Int32(1)
 
-        # Peeled tail tile (t = N - 1) when seq_len_kv is not a multiple of 128.
-        if cutlass.const_expr(self.cfg.has_tail and self.cfg.num_total_tiles > 1):
+        # Peeled partial repair tile (t = N - 2) when both repair tail and KV tail exist.
+        if cutlass.const_expr(peel_repair_tail):
+            (
+                m0,
+                m1,
+                row_sum0,
+                row_sum1,
+                ms0_lo,
+                ms1_lo,
+                ms0_hi,
+                ms1_hi,
+            ) = self._step_consumer_tile(
+                Int32(self.cfg.num_total_tiles - 2),
+                ks,
+                k_par,
+                vts,
+                vt_par,
+                g_mu_base,
+                hh,
+                k_scale_ptr,
+                row_scale,
+                vc_k_scale,
+                s_acc,
+                o_regs,
+                p_regs,
+                desc_q0,
+                desc_q1,
+                desc_ones,
+                smem_base,
+                tidx_c,
+                lane_in_wg,
+                qlane,
+                m0,
+                m1,
+                row_sum0,
+                row_sum1,
+                ms0_lo,
+                ms1_lo,
+                ms0_hi,
+                ms1_hi,
+                self.cfg.repair_tail_len,
+            )
+            vts = ks
+            vt_par = k_par
+            ks = ks + Int32(1)
+            if ks == n_stages:
+                ks = Int32(0)
+                k_par = k_par ^ Int32(1)
+
+        # Peeled final tile (t = N - 1) for partial KV tail or partial repair tail.
+        if cutlass.const_expr(peel_last):
             (
                 m0,
                 m1,
@@ -1312,7 +1379,7 @@ class VcWgmmaAttention:
                 ms1_lo,
                 ms0_hi,
                 ms1_hi,
-                True,
+                last_mask_len,
             )
             vts = ks
             vt_par = k_par
@@ -1656,6 +1723,7 @@ class VcWarpMmaAttention:
         is_persistent: bool,
         max_active_clusters: int,
         enable_pdl: bool,
+        repair_tail_len: int = 0,
     ) -> None:
         self.cfg = VcProblem(
             qk_kind=qk_kind,
@@ -1668,6 +1736,7 @@ class VcWarpMmaAttention:
             is_persistent=is_persistent,
             max_active_clusters=max_active_clusters,
             enable_pdl=enable_pdl,
+            repair_tail_len=repair_tail_len,
         )
         self.smem = SmemLayout.pack(
             [
@@ -1999,7 +2068,7 @@ class VcWarpMmaAttention:
         ms1_hi: Float32,
         *,
         is_first: cutlass.Constexpr[bool],
-        apply_tail: cutlass.Constexpr[bool],
+        mask_len: cutlass.Constexpr[int],
     ) -> tuple[
         Float32,
         Float32,
@@ -2012,13 +2081,13 @@ class VcWarpMmaAttention:
     ]:
         """Run online softmax, FP32 ExpCast, SIMT FP16x2 row sum, and guarded O rescale."""
         if cutlass.const_expr(self.cfg.is_int8_qk):
-            if cutlass.const_expr(apply_tail):
+            if cutlass.const_expr(mask_len > 0):
                 for nt in cutlass.range_constexpr(16):
                     k_even = Int32(nt * 8) + ((qlane << Int32(1)) ^ Int32((nt & 1) * 4))
-                    if k_even >= Int32(self.cfg.tail_len):
+                    if k_even >= Int32(mask_len):
                         s_acc[nt * 4 + 0] = Int32(-2147483648)
                         s_acc[nt * 4 + 2] = Int32(-2147483648)
-                    if k_even + Int32(1) >= Int32(self.cfg.tail_len):
+                    if k_even + Int32(1) >= Int32(mask_len):
                         s_acc[nt * 4 + 1] = Int32(-2147483648)
                         s_acc[nt * 4 + 3] = Int32(-2147483648)
             r0 = [
@@ -2061,13 +2130,13 @@ class VcWarpMmaAttention:
             tm0 = ceil_eighth(Float32(rm0_i) * tile_scale)
             tm1 = ceil_eighth(Float32(rm1_i) * tile_scale)
         else:
-            if cutlass.const_expr(apply_tail):
+            if cutlass.const_expr(mask_len > 0):
                 for nt in cutlass.range_constexpr(16):
                     k_even = Int32(nt * 8) + ((qlane << Int32(1)) ^ Int32((nt & 1) * 4))
-                    if k_even >= Int32(self.cfg.tail_len):
+                    if k_even >= Int32(mask_len):
                         s_acc[nt * 4 + 0] = Float32(-math.inf)
                         s_acc[nt * 4 + 2] = Float32(-math.inf)
-                    if k_even + Int32(1) >= Int32(self.cfg.tail_len):
+                    if k_even + Int32(1) >= Int32(mask_len):
                         s_acc[nt * 4 + 1] = Float32(-math.inf)
                         s_acc[nt * 4 + 3] = Float32(-math.inf)
             r0 = [
@@ -2151,11 +2220,11 @@ class VcWarpMmaAttention:
             )
             for nt in range(16)
         ]
-        if cutlass.const_expr(apply_tail):
+        if cutlass.const_expr(mask_len > 0):
             tm = [
                 tail_pair_mask(
                     Int32(nt * 8) + ((qlane << Int32(1)) ^ Int32((nt & 1) * 4)),
-                    Int32(self.cfg.tail_len),
+                    Int32(mask_len),
                 )
                 for nt in range(16)
             ]
@@ -2515,6 +2584,15 @@ class VcWarpMmaAttention:
             ts0 = row_scale * cutlass.inttoptr(
                 k_scale_ptr, mem_space=1, dtype=Float32
             ).load(alignment=4, is_invariant=True)
+        tile0_mask_len = (
+            self.cfg.repair_tail_len
+            if (self.cfg.has_repair_tail and self.cfg.repair_tail_tile == 0)
+            else (
+                self.cfg.tail_len
+                if (self.cfg.has_tail and self.cfg.num_total_tiles == 1)
+                else 0
+            )
+        )
         m0, m1, row_sum0, row_sum1, ms0_lo, ms1_lo, ms0_hi, ms1_hi = self._run_softmax(
             s_acc,
             o_regs,
@@ -2531,7 +2609,7 @@ class VcWarpMmaAttention:
             ms0_hi,
             ms1_hi,
             is_first=True,
-            apply_tail=self.cfg.has_tail and (self.cfg.num_total_tiles == 1),
+            mask_len=tile0_mask_len,
         )
         if cutlass.const_expr(self.stages <= self.cfg.num_total_tiles):
             if (old0 & Int32(7)) == Int32(7):
@@ -2550,13 +2628,24 @@ class VcWarpMmaAttention:
                     tVsV,
                 )
 
-        # Phases 1 .. num_body_tiles - 1 (tail tile peeled when has_tail).
+        # Phases 1 .. num_body_tiles - 1 (partial repair / KV tail tiles peeled out).
         stage = Int32(1)
         ph = Int32(0)
+        peel_repair_tail = (
+            self.cfg.has_repair_tail
+            and self.cfg.has_tail
+            and self.cfg.repair_tail_tile > 0
+        )
+        peel_last = (
+            self.cfg.has_tail or self.cfg.has_repair_tail
+        ) and self.cfg.num_total_tiles > 1
+        last_mask_len = (
+            self.cfg.tail_len if self.cfg.has_tail else self.cfg.repair_tail_len
+        )
         num_body_tiles = (
-            self.cfg.num_total_tiles - 1
-            if (self.cfg.has_tail and self.cfg.num_total_tiles > 1)
-            else self.cfg.num_total_tiles
+            self.cfg.num_total_tiles
+            - (1 if peel_last else 0)
+            - (1 if peel_repair_tail else 0)
         )
         n_stages = Int32(self.stages)
 
@@ -2621,7 +2710,7 @@ class VcWarpMmaAttention:
                     ms0_hi,
                     ms1_hi,
                     is_first=False,
-                    apply_tail=False,
+                    mask_len=0,
                 )
             )
             if (old_c & Int32(7)) == Int32(7):
@@ -2646,8 +2735,78 @@ class VcWarpMmaAttention:
                 stage = Int32(0)
                 ph = ph ^ Int32(1)
 
-        # Peeled tail phase k = N - 1 when has_tail and N > 1.
-        if cutlass.const_expr(self.cfg.has_tail and self.cfg.num_total_tiles > 1):
+        # Peeled partial repair phase k = N - 2 when both repair tail and KV tail exist.
+        if cutlass.const_expr(peel_repair_tail):
+            k_rep = Int32(self.cfg.num_total_tiles - 2)
+            self._run_mma_phase(
+                q_frags,
+                o_regs,
+                p_regs,
+                s_acc,
+                kv_base + stage * Int32(self.stage_bytes),
+                fbar_base + stage * Int32(8),
+                ph,
+                bid_wait,
+                bid_pass,
+                k_row_in_16,
+                k_col_sub,
+                r_k_swz,
+                v_row_in_32,
+                v_swz_bits,
+                do_pv=True,
+                do_qk=True,
+                pass_on_turn=Int32(1),
+            )
+            old_r = atom_add_smem_lane0(cnt_base + stage * Int32(4), lane)
+            ts_rep = row_scale
+            if cutlass.const_expr(self.cfg.is_qk8):
+                ts_rep = row_scale * cutlass.inttoptr(
+                    k_scale_ptr + Int64(k_rep) * Int64(4), mem_space=1, dtype=Float32
+                ).load(alignment=4, is_invariant=True)
+            m0, m1, row_sum0, row_sum1, ms0_lo, ms1_lo, ms0_hi, ms1_hi = (
+                self._run_softmax(
+                    s_acc,
+                    o_regs,
+                    p_regs,
+                    k_rep,
+                    ts_rep,
+                    qlane,
+                    m0,
+                    m1,
+                    row_sum0,
+                    row_sum1,
+                    ms0_lo,
+                    ms1_lo,
+                    ms0_hi,
+                    ms1_hi,
+                    is_first=False,
+                    mask_len=self.cfg.repair_tail_len,
+                )
+            )
+            if (old_r & Int32(7)) == Int32(7):
+                next_phase = k_rep + n_stages
+                if next_phase <= Int32(self.cfg.num_total_tiles):
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    self._issue_stage(
+                        stage,
+                        next_phase,
+                        lane,
+                        fbar_base,
+                        fbar_ptr,
+                        tma_atom_k,
+                        tKgK,
+                        tKsK,
+                        tma_atom_v,
+                        tVgV,
+                        tVsV,
+                    )
+            stage = stage + Int32(1)
+            if stage == n_stages:
+                stage = Int32(0)
+                ph = ph ^ Int32(1)
+
+        # Peeled final phase k = N - 1 for partial KV tail or partial repair tail.
+        if cutlass.const_expr(peel_last):
             k_tail = Int32(self.cfg.num_total_tiles - 1)
             self._run_mma_phase(
                 q_frags,
@@ -2709,7 +2868,7 @@ class VcWarpMmaAttention:
                     ms0_hi,
                     ms1_hi,
                     is_first=False,
-                    apply_tail=True,
+                    mask_len=last_mask_len,
                 )
             )
             if (old_t & Int32(7)) == Int32(7):
@@ -2882,6 +3041,8 @@ def _validate_vc_spec(compile_spec: Any) -> str:
     """Validate a VC-Attention context compile spec and return qk_kind."""
     if compile_spec.vc is None:
         raise ValueError("VC context compiler requires vc_config")
+    if compile_spec.sage_scale_layout is not None:
+        raise ValueError("vc_config cannot be combined with sage")
     if (
         compile_spec.mask_type != "dense"
         or compile_spec.packed_query
@@ -2936,6 +3097,7 @@ def compile_vc_context(compile_spec: Any):
         out_is_bf16=compile_spec.out_dtype == torch.bfloat16,
         demean=vc_cfg.demean,
         repair_tiles=vc_cfg.repair_tiles,
+        repair_tail_len=vc_cfg.repair_tail_len,
         num_heads=num_heads,
         seq_len_q=max_q_len,
         seq_len_kv=max_seq_len_k,

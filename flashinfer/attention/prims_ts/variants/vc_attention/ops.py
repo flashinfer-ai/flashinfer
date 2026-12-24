@@ -61,6 +61,7 @@ class VcProblem:
     is_persistent: bool
     max_active_clusters: int
     enable_pdl: bool
+    repair_tail_len: int = 0
 
     @property
     def is_bf16_qk(self) -> bool:
@@ -99,6 +100,14 @@ class VcProblem:
     @property
     def has_tail(self) -> bool:
         return self.tail_len > 0
+
+    @property
+    def has_repair_tail(self) -> bool:
+        return self.repair_tiles > 0 and self.repair_tail_len > 0
+
+    @property
+    def repair_tail_tile(self) -> int:
+        return self.num_whole + self.repair_tiles - 1
 
     @property
     def num_total_tiles(self) -> int:

@@ -104,6 +104,7 @@ class VCAttentionOperands:
     perm: torch.Tensor | None  # [B, H, S_k] int32/int64 token permutation
     demean: bool = True  # whether the means were subtracted (else zero)
     repair_tiles: int = 0
+    repair_tokens: int = 0
     seq_len_kv: int | None = None  # K/V tokens before the repair tiles and padding
     q: torch.Tensor | None = None  # [B, S_q, H, D] E4M3 rotated Q (QK8)
     q_scale: torch.Tensor | None = None  # [H, B, ceil(S_q / 128)] fp32
@@ -430,6 +431,7 @@ def quantize_repair(
         perm=None,
         demean=False,
         repair_tiles=repair_tiles,
+        repair_tokens=repair_tokens,
         seq_len_kv=s_k,
         q=q8,
         q_scale=q_scale,

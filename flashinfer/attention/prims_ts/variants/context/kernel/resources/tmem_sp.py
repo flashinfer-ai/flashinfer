@@ -288,6 +288,7 @@ class TmemSPResource(MemoryResource):
         vc_q_scale: cute.Tensor | None = None,
         vc_k_scale: cute.Tensor | None = None,
         vc_repair_tiles: int = 0,
+        vc_repair_tail_rows: int = 0,
         sage_scales: cute.Pointer | None = None,
         num_kv_heads: int | Int32 = 0,
         score_seed_owner: Optional["TmemSPResource"] = None,
@@ -306,6 +307,7 @@ class TmemSPResource(MemoryResource):
         super().__init__(pipeline_config=pipeline_config, **kwargs)
         self.cfg = cfg
         self.vc_repair_tiles = vc_repair_tiles
+        self.vc_repair_tail_rows = vc_repair_tail_rows
         self.score_seed_owner = score_seed_owner
         if smem_k is not None:
             self.smem_k_alloc = smem_k.alloc
@@ -3556,7 +3558,32 @@ class TmemSPResource(MemoryResource):
                 stage_info, Int32(stage_info.loop_offset), num_tiles
             )
             tile_scale = vc_row_scale * vc_k_scale_next
-        if cutlass.const_expr(self.cfg.uses_ldtm_stat):
+        if cutlass.const_expr(self.vc_repair_tail_rows > 0):
+            s_data = self.load_s_chunks(stage_info)
+            is_last_repair = Int32(stage_info.loop_offset) == (
+                Int32(stage_info.loop_end) - Int32(1)
+            )
+            tmem_x = self.cfg.tmem_x_load_s
+            num_chunks = self.cfg.qk_mma_tiler[1] // tmem_x
+            neg_inf = cutlass.vector.full(
+                [tmem_x],
+                self.cfg.qk_acc_dtype(-Float32.inf),
+                dtype=self.cfg.qk_acc_dtype,
+            )
+            for chunk_idx in cutlass.range_constexpr(num_chunks):
+                valid = min(
+                    max(self.vc_repair_tail_rows - chunk_idx * tmem_x, 0), tmem_x
+                )
+                if cutlass.const_expr(valid < tmem_x):
+                    eff_valid = Int32(
+                        cutlass.select_(is_last_repair, Int32(valid), Int32(tmem_x))
+                    )
+                    mask = cutlass.vector.create_mask([tmem_x], [eff_valid])
+                    s_data[chunk_idx] = cutlass.vector.where(
+                        mask, s_data[chunk_idx], neg_inf
+                    )
+            old_row_max, new_row_max = self.reduce_row_max(s_data, row_max, tile_scale)
+        elif cutlass.const_expr(self.cfg.uses_ldtm_stat):
             old_row_max, new_row_max = self.load_s_chunks_and_reduce_row_max(
                 stage_info, row_max, tile_scale=tile_scale
             )

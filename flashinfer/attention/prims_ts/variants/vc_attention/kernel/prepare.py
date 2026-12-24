@@ -1377,6 +1377,7 @@ def compiled(
     seq_len_q: int,
     repair_tokens: int,
     enable_pdl: bool,
+    compile_arch: tuple[int, int] | None = None,
 ):
     """The kernels of one geometry. ``seq_len_q`` is 0 under QK16 and ``repair_tokens`` is 0
     without repair. ``qk8_dtype`` is the Q/K code type the QK8 kernel writes. Absent
@@ -1691,6 +1692,7 @@ def prepare(
             s_q,
             repair_tokens,
             enable_pdl,
+            torch.cuda.get_device_capability(dev),
         )
     if not repair and (
         perm is None or tuple(perm.shape) != (b, h, s_k) or perm.device != dev

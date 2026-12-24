@@ -114,7 +114,10 @@ class VCAttentionConfig:
     residuals after the sequence and the kernel adds them to the output. Each
     repair tile costs one extra K/V tile of attention work. Budgets of two to
     five percent of the sequence were used so far and the count cannot exceed
-    the number of sequence tiles.
+    the number of sequence tiles. When ``repair_tokens`` is given, slots past
+    ``repair_tokens`` in the final repair tile are masked before softmax max
+    reduction and probability packing so zero-filled unused repair keys cannot
+    affect the row maximum.
 
     Under VC-Attention-QK8, the plan with E4M3 Q and K, every 128-token Q
     block shares one E4M3 Q scale and every 128-token K/V tile one K scale.
@@ -122,12 +125,40 @@ class VCAttentionConfig:
 
     demean: bool = True
     repair_tiles: int = 0
+    repair_tokens: int | None = None
 
     def __post_init__(self) -> None:
+        if isinstance(self.repair_tiles, bool) or not isinstance(
+            self.repair_tiles, int
+        ):
+            raise TypeError("repair_tiles must be an integer")
         if self.repair_tiles < 0:
             raise ValueError(f"repair_tiles must be >= 0, got {self.repair_tiles}")
         if self.repair_tiles and self.demean:
             raise ValueError("repair_tiles requires demean=False")
+        if self.repair_tokens is not None:
+            if isinstance(self.repair_tokens, bool) or not isinstance(
+                self.repair_tokens, int
+            ):
+                raise TypeError("repair_tokens must be an integer or None")
+            if self.repair_tiles == 0:
+                if self.repair_tokens != 0:
+                    raise ValueError("repair_tokens requires repair_tiles > 0")
+            else:
+                min_tokens = (self.repair_tiles - 1) * VC_K_BLOCK_SIZE
+                max_tokens = self.repair_tiles * VC_K_BLOCK_SIZE
+                if not (min_tokens < self.repair_tokens <= max_tokens):
+                    raise ValueError(
+                        f"repair_tokens must be in ({min_tokens}, {max_tokens}] "
+                        f"for repair_tiles={self.repair_tiles}, got {self.repair_tokens}"
+                    )
+
+    @property
+    def repair_tail_len(self) -> int:
+        """Valid rows in the last repair tile, or 0 when no repair tile is partial."""
+        if self.repair_tiles == 0 or self.repair_tokens is None:
+            return 0
+        return self.repair_tokens % VC_K_BLOCK_SIZE
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -244,15 +275,21 @@ def vc_reference(
     v = ops.v.float() * ops.v_scale.unsqueeze(1)
     repairs_v = ops.repair_tiles > 0
     if repairs_v:
-        # Repair rows add to the numerator only, the zero padding of the partial
-        # last tile is masked, and the denominator runs over the original tokens.
+        # Repair rows add to the numerator only, unused repair slots and the
+        # zero padding of the partial last tile are masked, and the denominator
+        # runs over the original tokens.
         repair = ops.repair_tiles * VC_K_BLOCK_SIZE
         whole = ops.seq_len_kv // VC_K_BLOCK_SIZE * VC_K_BLOCK_SIZE
         end = ops.seq_len_kv + repair
         row = torch.arange(s_k, device=k.device)
         original = (row < whole) | ((row >= whole + repair) & (row < end))
+        invalid = row >= end
+        if ops.repair_tokens > 0:
+            invalid = invalid | (
+                (row >= whole + ops.repair_tokens) & (row < whole + repair)
+            )
         scores = torch.einsum("bqhd,bkhd->bhqk", q, k) * sm_scale
-        scores = scores.masked_fill(row >= end, -torch.inf)
+        scores = scores.masked_fill(invalid, -torch.inf)
         weights = torch.exp(scores - scores.amax(dim=-1, keepdim=True))
         out = torch.einsum("bhqk,bkhd->bqhd", weights, v)
         denom = weights[..., original].sum(dim=-1).permute(0, 2, 1)  # [B, Sq, H]
