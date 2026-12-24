@@ -385,6 +385,12 @@ class Sample(LogitsProcessor):
         Indices for batched sampling when probability tensors are shared.
     generator : torch.Generator, optional, Runtime
         Random number generator for reproducible sampling.
+    seed, offset : int or torch.Tensor, optional, Runtime
+        Pass both to the pipeline to sample without advancing the generator.
+        Use two integers or two 1-D int64/uint64 tensors on the input device.
+        Each tensor has one value or one per output row, even with repeated
+        indices. For CUDA graph replay, update the tensors in place between
+        replays. If either argument is missing, the sampler uses the generator.
 
     Examples
     --------
