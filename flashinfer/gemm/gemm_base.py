@@ -8083,8 +8083,8 @@ def _cudnn_gemm_bf16_runner(
             self._is_b_k_major = True if is_b_k_major is None else is_b_k_major
             self._use_override_shape = _is_cudnn_override_shape_available()
 
-        def _get_override_graph(self, a, b, bias, out, tactic=-1):
-            kwargs = self._override_graph_kwargs(a, b, bias, out)
+        def _get_override_graph(self, a, b, bias, out, tactic=-1, shared=False):
+            kwargs = self._override_graph_kwargs(a, b, bias, out, shared=shared)
             use_worker_plan = True
             if _cudnn_override_prebuilt and _is_cudnn_engine_knob_tactic(tactic):
                 use_worker_plan = _bf16_worker_plan_geometry_ok(
@@ -8098,6 +8098,18 @@ def _cudnn_gemm_bf16_runner(
                     is_a_k_major=self._is_a_k_major,
                     is_b_k_major=self._is_b_k_major,
                 )
+            if shared:
+                prebuilt = (
+                    _cudnn_override_prebuilt.get(
+                        _cudnn_override_key(
+                            build_cudnn_gemm_bf16_graph_override_shape, kwargs
+                        )
+                    )
+                    if use_worker_plan
+                    else None
+                )
+                if prebuilt is None or tactic not in prebuilt:
+                    tactic = 0
             return _get_cudnn_override_graph(
                 build_cudnn_gemm_bf16_graph_override_shape,
                 tactic,
@@ -8105,7 +8117,7 @@ def _cudnn_gemm_bf16_runner(
                 **kwargs,
             )
 
-        def _override_graph_kwargs(self, a, b, bias, out) -> dict:
+        def _override_graph_kwargs(self, a, b, bias, out, shared=False) -> dict:
             a_shape, _ = _get_bf16_3d_shape_stride(a)
             b_shape, _ = _get_bf16_3d_shape_stride(b)
 
@@ -8122,8 +8134,6 @@ def _cudnn_gemm_bf16_runner(
             # real layout, so reading its stride would build a different
             # graph than the runtime call.
             cache_m = _cudnn_override_cache_m(self._tuning_config, actual_m, shared)
-            if shared:
-                tactic = 0
 
             return dict(
                 batch=batch,
@@ -8142,7 +8152,7 @@ def _cudnn_gemm_bf16_runner(
             pool = _cudnn_plan_pool.get_cudnn_plan_build_pool()
             if pool is None or torch.cuda.is_current_stream_capturing():
                 return None
-            kwargs = self._override_graph_kwargs(a, b, bias, out)
+            kwargs = self._override_graph_kwargs(a, b, bias, out, shared=True)
             # Worker plans run only at their built geometry. When this call's
             # layout could never pass that check (bias, batched, or a layout
             # the profiler does not reproduce), the workers' plans would go
@@ -8205,7 +8215,7 @@ def _cudnn_gemm_bf16_runner(
                 tactics = self._pool_built_tactics(a, b, bias, out)
                 if tactics is not None:
                     return tactics
-                graph = self._get_override_graph(a, b, bias, out, tactic=0)
+                graph = self._get_override_graph(a, b, bias, out, shared=True)
             else:
                 a_shape, a_stride = _get_bf16_3d_shape_stride(a)
                 b_shape, b_stride = _get_bf16_3d_shape_stride(b)
