@@ -1513,30 +1513,52 @@ def _nvfp4_4over6_dequant_abs_values(
     denom: Float32,
     global_decode_scale: Float32,
 ) -> tuple:
-    return (
-        Float32(0.0),
-        _nvfp4_4over6_dequant_abs_value(
-            Float32(0.5), scale, row_amax, denom, global_decode_scale
-        ),
-        _nvfp4_4over6_dequant_abs_value(
+    # In the normal FP32 range, E2M1 magnitudes {0.5, 1, 2, 4} and {1.5, 3, 6}
+    # are exact power-of-two multiples of D(1) and D(1.5) (2 fdiv_rn instead of 7).
+    v1 = Float32(0.0)
+    v2 = Float32(0.0)
+    v3 = Float32(0.0)
+    v4 = Float32(0.0)
+    v5 = Float32(0.0)
+    v6 = Float32(0.0)
+    v7 = Float32(0.0)
+    if row_amax >= Float32(2.0**-104) and row_amax <= Float32(2.0**116):
+        u = _nvfp4_4over6_dequant_abs_value(
             Float32(1.0), scale, row_amax, denom, global_decode_scale
-        ),
-        _nvfp4_4over6_dequant_abs_value(
+        )
+        w = _nvfp4_4over6_dequant_abs_value(
             Float32(1.5), scale, row_amax, denom, global_decode_scale
-        ),
-        _nvfp4_4over6_dequant_abs_value(
+        )
+        v1 = u * Float32(0.5)
+        v2 = u
+        v3 = w
+        v4 = u * Float32(2.0)
+        v5 = w * Float32(2.0)
+        v6 = u * Float32(4.0)
+        v7 = w * Float32(4.0)
+    else:
+        v1 = _nvfp4_4over6_dequant_abs_value(
+            Float32(0.5), scale, row_amax, denom, global_decode_scale
+        )
+        v2 = _nvfp4_4over6_dequant_abs_value(
+            Float32(1.0), scale, row_amax, denom, global_decode_scale
+        )
+        v3 = _nvfp4_4over6_dequant_abs_value(
+            Float32(1.5), scale, row_amax, denom, global_decode_scale
+        )
+        v4 = _nvfp4_4over6_dequant_abs_value(
             Float32(2.0), scale, row_amax, denom, global_decode_scale
-        ),
-        _nvfp4_4over6_dequant_abs_value(
+        )
+        v5 = _nvfp4_4over6_dequant_abs_value(
             Float32(3.0), scale, row_amax, denom, global_decode_scale
-        ),
-        _nvfp4_4over6_dequant_abs_value(
+        )
+        v6 = _nvfp4_4over6_dequant_abs_value(
             Float32(4.0), scale, row_amax, denom, global_decode_scale
-        ),
-        _nvfp4_4over6_dequant_abs_value(
+        )
+        v7 = _nvfp4_4over6_dequant_abs_value(
             Float32(6.0), scale, row_amax, denom, global_decode_scale
-        ),
-    )
+        )
+    return (Float32(0.0), v1, v2, v3, v4, v5, v6, v7)
 
 
 @cute.jit
