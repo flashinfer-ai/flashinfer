@@ -54,16 +54,14 @@ from .helpers import (
     atom_add_smem_lane0,
     bar_arrive_64,
     bar_sync_64,
-    bf16x2_fma_clamp128,
     ceil_eighth,
-    dual_bf16x2_group4_max_f32,
+    dual_f32_group4_max,
     dual_i32_group4_max,
     e4m3x4_rowsum_f32,
-    f32x2_to_bf16x2,
+    f32x2_fma_clamp128,
     ld_smem_f32x4,
     make_kv_tma_atoms,
     make_wgmma_desc,
-    max_bf16x2,
     mbar_arrive,
     mbar_wait,
     mma_mean_l1_branch,
@@ -328,42 +326,21 @@ class VcWgmmaAttention:
                         s_acc[nt * 4 + 1] = Int32(-2147483648)
                         s_acc[nt * 4 + 3] = Int32(-2147483648)
 
-            r0 = [
-                max(
-                    max(s_acc[b * 16 + 0], s_acc[b * 16 + 1]),
-                    max(s_acc[b * 16 + 4], s_acc[b * 16 + 5]),
-                )
-                for b in range(4)
+            row0 = [
+                s_acc[nt * 4 + c] for nt in range(16) for c in (0, 1)
             ]
-            r0_b = [
-                max(
-                    max(s_acc[b * 16 + 8], s_acc[b * 16 + 9]),
-                    max(s_acc[b * 16 + 12], s_acc[b * 16 + 13]),
-                )
-                for b in range(4)
+            row1 = [
+                s_acc[nt * 4 + c] for nt in range(16) for c in (2, 3)
             ]
-            lm0_i = max(
-                max(max(r0[0], r0_b[0]), max(r0[1], r0_b[1])),
-                max(max(r0[2], r0_b[2]), max(r0[3], r0_b[3])),
-            )
-            r1 = [
-                max(
-                    max(s_acc[b * 16 + 2], s_acc[b * 16 + 3]),
-                    max(s_acc[b * 16 + 6], s_acc[b * 16 + 7]),
-                )
-                for b in range(4)
-            ]
-            r1_b = [
-                max(
-                    max(s_acc[b * 16 + 10], s_acc[b * 16 + 11]),
-                    max(s_acc[b * 16 + 14], s_acc[b * 16 + 15]),
-                )
-                for b in range(4)
-            ]
-            lm1_i = max(
-                max(max(r1[0], r1_b[0]), max(r1[1], r1_b[1])),
-                max(max(r1[2], r1_b[2]), max(r1[3], r1_b[3])),
-            )
+            # 3-way max tree lets ptxas emit 3-input VIMNMX3 on SM90 (16 ops/row).
+            t0 = [max(max(row0[i], row0[i + 1]), row0[i + 2]) for i in range(0, 30, 3)]
+            t0 = t0 + [row0[30], row0[31]]
+            u0 = [max(max(t0[i], t0[i + 1]), t0[i + 2]) for i in range(0, 12, 3)]
+            lm0_i = max(max(max(u0[0], u0[1]), u0[2]), u0[3])
+            t1 = [max(max(row1[i], row1[i + 1]), row1[i + 2]) for i in range(0, 30, 3)]
+            t1 = t1 + [row1[30], row1[31]]
+            u1 = [max(max(t1[i], t1[i + 1]), t1[i + 2]) for i in range(0, 12, 3)]
+            lm1_i = max(max(max(u1[0], u1[1]), u1[2]), u1[3])
             rm0_i, rm1_i = dual_i32_group4_max(lm0_i, lm1_i)
             tm0 = ceil_eighth(Float32(rm0_i) * tile_scale)
             tm1 = ceil_eighth(Float32(rm1_i) * tile_scale)
@@ -381,26 +358,21 @@ class VcWgmmaAttention:
             code_bias1 = (Float32(0.0) - new_m1) * Float32(
                 E4M3_CODES_PER_OCTAVE
             ) + Float32(VC_EXPCAST_CODE_BIAS)
-            sc_b2 = f32x2_to_bf16x2(code_scale, code_scale)
-            bi0_b2 = f32x2_to_bf16x2(code_bias0, code_bias0)
-            bi1_b2 = f32x2_to_bf16x2(code_bias1, code_bias1)
             y0 = [
-                bf16x2_fma_clamp128(
-                    f32x2_to_bf16x2(
-                        Float32(s_acc[nt * 4 + 0]), Float32(s_acc[nt * 4 + 1])
-                    ),
-                    sc_b2,
-                    bi0_b2,
+                f32x2_fma_clamp128(
+                    Float32(s_acc[nt * 4 + 0]),
+                    Float32(s_acc[nt * 4 + 1]),
+                    code_scale,
+                    code_bias0,
                 )
                 for nt in range(16)
             ]
             y1 = [
-                bf16x2_fma_clamp128(
-                    f32x2_to_bf16x2(
-                        Float32(s_acc[nt * 4 + 2]), Float32(s_acc[nt * 4 + 3])
-                    ),
-                    sc_b2,
-                    bi1_b2,
+                f32x2_fma_clamp128(
+                    Float32(s_acc[nt * 4 + 2]),
+                    Float32(s_acc[nt * 4 + 3]),
+                    code_scale,
+                    code_bias1,
                 )
                 for nt in range(16)
             ]
@@ -416,35 +388,51 @@ class VcWgmmaAttention:
                         s_acc[nt * 4 + 1] = Float32(-math.inf)
                         s_acc[nt * 4 + 3] = Float32(-math.inf)
 
-            b0 = [
-                f32x2_to_bf16x2(s_acc[nt * 4 + 0], s_acc[nt * 4 + 1])
-                for nt in range(16)
-            ]
-            b1 = [
-                f32x2_to_bf16x2(s_acc[nt * 4 + 2], s_acc[nt * 4 + 3])
-                for nt in range(16)
-            ]
-            m0_4 = [
-                max_bf16x2(
-                    max_bf16x2(b0[g * 4 + 0], b0[g * 4 + 1]),
-                    max_bf16x2(b0[g * 4 + 2], b0[g * 4 + 3]),
+            r0 = [
+                cute.arch.fmax(
+                    cute.arch.fmax(s_acc[b * 16 + 0], s_acc[b * 16 + 1]),
+                    cute.arch.fmax(s_acc[b * 16 + 4], s_acc[b * 16 + 5]),
                 )
-                for g in range(4)
+                for b in range(4)
             ]
-            lm0_b = max_bf16x2(
-                max_bf16x2(m0_4[0], m0_4[1]), max_bf16x2(m0_4[2], m0_4[3])
-            )
-            m1_4 = [
-                max_bf16x2(
-                    max_bf16x2(b1[g * 4 + 0], b1[g * 4 + 1]),
-                    max_bf16x2(b1[g * 4 + 2], b1[g * 4 + 3]),
+            r0_b = [
+                cute.arch.fmax(
+                    cute.arch.fmax(s_acc[b * 16 + 8], s_acc[b * 16 + 9]),
+                    cute.arch.fmax(s_acc[b * 16 + 12], s_acc[b * 16 + 13]),
                 )
-                for g in range(4)
+                for b in range(4)
             ]
-            lm1_b = max_bf16x2(
-                max_bf16x2(m1_4[0], m1_4[1]), max_bf16x2(m1_4[2], m1_4[3])
+            lm0 = cute.arch.fmax(
+                cute.arch.fmax(
+                    cute.arch.fmax(r0[0], r0_b[0]), cute.arch.fmax(r0[1], r0_b[1])
+                ),
+                cute.arch.fmax(
+                    cute.arch.fmax(r0[2], r0_b[2]), cute.arch.fmax(r0[3], r0_b[3])
+                ),
             )
-            rm0, rm1 = dual_bf16x2_group4_max_f32(lm0_b, lm1_b)
+            r1 = [
+                cute.arch.fmax(
+                    cute.arch.fmax(s_acc[b * 16 + 2], s_acc[b * 16 + 3]),
+                    cute.arch.fmax(s_acc[b * 16 + 6], s_acc[b * 16 + 7]),
+                )
+                for b in range(4)
+            ]
+            r1_b = [
+                cute.arch.fmax(
+                    cute.arch.fmax(s_acc[b * 16 + 10], s_acc[b * 16 + 11]),
+                    cute.arch.fmax(s_acc[b * 16 + 14], s_acc[b * 16 + 15]),
+                )
+                for b in range(4)
+            ]
+            lm1 = cute.arch.fmax(
+                cute.arch.fmax(
+                    cute.arch.fmax(r1[0], r1_b[0]), cute.arch.fmax(r1[1], r1_b[1])
+                ),
+                cute.arch.fmax(
+                    cute.arch.fmax(r1[2], r1_b[2]), cute.arch.fmax(r1[3], r1_b[3])
+                ),
+            )
+            rm0, rm1 = dual_f32_group4_max(lm0, lm1)
             tm0 = ceil_eighth(rm0 * tile_scale)
             tm1 = ceil_eighth(rm1 * tile_scale)
             if cutlass.const_expr(is_first):
@@ -461,11 +449,18 @@ class VcWgmmaAttention:
             code_bias1 = (Float32(0.0) - new_m1) * Float32(
                 E4M3_CODES_PER_OCTAVE
             ) + Float32(VC_EXPCAST_CODE_BIAS)
-            sc_b2 = f32x2_to_bf16x2(code_scale, code_scale)
-            bi0_b2 = f32x2_to_bf16x2(code_bias0, code_bias0)
-            bi1_b2 = f32x2_to_bf16x2(code_bias1, code_bias1)
-            y0 = [bf16x2_fma_clamp128(b0[nt], sc_b2, bi0_b2) for nt in range(16)]
-            y1 = [bf16x2_fma_clamp128(b1[nt], sc_b2, bi1_b2) for nt in range(16)]
+            y0 = [
+                f32x2_fma_clamp128(
+                    s_acc[nt * 4 + 0], s_acc[nt * 4 + 1], code_scale, code_bias0
+                )
+                for nt in range(16)
+            ]
+            y1 = [
+                f32x2_fma_clamp128(
+                    s_acc[nt * 4 + 2], s_acc[nt * 4 + 3], code_scale, code_bias1
+                )
+                for nt in range(16)
+            ]
             return y0, y1, new_m0, new_m1
 
     @cute.jit
@@ -2000,7 +1995,7 @@ class VcWarpMmaAttention:
         Float32,
         Float32,
     ]:
-        """Run online softmax, bf16x2 ExpCast, SIMT FP16x2 row sum, and guarded O rescale."""
+        """Run online softmax, FP32 ExpCast, SIMT FP16x2 row sum, and guarded O rescale."""
         if cutlass.const_expr(self.cfg.is_int8_qk):
             if cutlass.const_expr(apply_tail):
                 for nt in cutlass.range_constexpr(16):
@@ -2060,31 +2055,51 @@ class VcWarpMmaAttention:
                     if k_even + Int32(1) >= Int32(self.cfg.tail_len):
                         s_acc[nt * 4 + 1] = Float32(-math.inf)
                         s_acc[nt * 4 + 3] = Float32(-math.inf)
-            b0 = [
-                f32x2_to_bf16x2(s_acc[nt * 4 + 0], s_acc[nt * 4 + 1])
-                for nt in range(16)
-            ]
-            b1 = [
-                f32x2_to_bf16x2(s_acc[nt * 4 + 2], s_acc[nt * 4 + 3])
-                for nt in range(16)
-            ]
             r0 = [
-                max_bf16x2(
-                    max_bf16x2(b0[b * 4 + 0], b0[b * 4 + 1]),
-                    max_bf16x2(b0[b * 4 + 2], b0[b * 4 + 3]),
+                cute.arch.fmax(
+                    cute.arch.fmax(s_acc[b * 16 + 0], s_acc[b * 16 + 1]),
+                    cute.arch.fmax(s_acc[b * 16 + 4], s_acc[b * 16 + 5]),
                 )
                 for b in range(4)
             ]
-            lm0 = max_bf16x2(max_bf16x2(r0[0], r0[1]), max_bf16x2(r0[2], r0[3]))
+            r0_b = [
+                cute.arch.fmax(
+                    cute.arch.fmax(s_acc[b * 16 + 8], s_acc[b * 16 + 9]),
+                    cute.arch.fmax(s_acc[b * 16 + 12], s_acc[b * 16 + 13]),
+                )
+                for b in range(4)
+            ]
+            lm0 = cute.arch.fmax(
+                cute.arch.fmax(
+                    cute.arch.fmax(r0[0], r0_b[0]), cute.arch.fmax(r0[1], r0_b[1])
+                ),
+                cute.arch.fmax(
+                    cute.arch.fmax(r0[2], r0_b[2]), cute.arch.fmax(r0[3], r0_b[3])
+                ),
+            )
             r1 = [
-                max_bf16x2(
-                    max_bf16x2(b1[b * 4 + 0], b1[b * 4 + 1]),
-                    max_bf16x2(b1[b * 4 + 2], b1[b * 4 + 3]),
+                cute.arch.fmax(
+                    cute.arch.fmax(s_acc[b * 16 + 2], s_acc[b * 16 + 3]),
+                    cute.arch.fmax(s_acc[b * 16 + 6], s_acc[b * 16 + 7]),
                 )
                 for b in range(4)
             ]
-            lm1 = max_bf16x2(max_bf16x2(r1[0], r1[1]), max_bf16x2(r1[2], r1[3]))
-            rm0, rm1 = dual_bf16x2_group4_max_f32(lm0, lm1)
+            r1_b = [
+                cute.arch.fmax(
+                    cute.arch.fmax(s_acc[b * 16 + 10], s_acc[b * 16 + 11]),
+                    cute.arch.fmax(s_acc[b * 16 + 14], s_acc[b * 16 + 15]),
+                )
+                for b in range(4)
+            ]
+            lm1 = cute.arch.fmax(
+                cute.arch.fmax(
+                    cute.arch.fmax(r1[0], r1_b[0]), cute.arch.fmax(r1[1], r1_b[1])
+                ),
+                cute.arch.fmax(
+                    cute.arch.fmax(r1[2], r1_b[2]), cute.arch.fmax(r1[3], r1_b[3])
+                ),
+            )
+            rm0, rm1 = dual_f32_group4_max(lm0, lm1)
             tm0 = ceil_eighth(rm0 * tile_scale)
             tm1 = ceil_eighth(rm1 * tile_scale)
 
@@ -2094,6 +2109,46 @@ class VcWarpMmaAttention:
         else:
             new_m0 = cute.arch.fmax(m0, tm0)
             new_m1 = cute.arch.fmax(m1, tm1)
+
+        # Pack FP32 ExpCast into p_regs before rescaling O so s_acc dies first.
+        code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
+        code_bias0 = (Float32(0.0) - new_m0) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
+            VC_EXPCAST_CODE_BIAS
+        )
+        code_bias1 = (Float32(0.0) - new_m1) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
+            VC_EXPCAST_CODE_BIAS
+        )
+        y0 = [
+            f32x2_fma_clamp128(
+                Float32(s_acc[nt * 4 + 0]),
+                Float32(s_acc[nt * 4 + 1]),
+                code_scale,
+                code_bias0,
+            )
+            for nt in range(16)
+        ]
+        y1 = [
+            f32x2_fma_clamp128(
+                Float32(s_acc[nt * 4 + 2]),
+                Float32(s_acc[nt * 4 + 3]),
+                code_scale,
+                code_bias1,
+            )
+            for nt in range(16)
+        ]
+
+        for vf in cutlass.range_constexpr(4):
+            for half in cutlass.range_constexpr(2):
+                nt0 = vf * 4 + half * 2
+                nt1 = nt0 + 1
+                p_regs[vf * 4 + half * 2 + 0] = cute.arch.prmt(
+                    y0[nt0], y0[nt1], Int32(0x6420)
+                )
+                p_regs[vf * 4 + half * 2 + 1] = cute.arch.prmt(
+                    y1[nt0], y1[nt1], Int32(0x6420)
+                )
+
+        if cutlass.const_expr(not is_first):
             do_rescale = Int32(
                 cute.arch.vote_any_sync((new_m0 != m0) | (new_m1 != m1)) != Int32(0)
             )
@@ -2112,52 +2167,6 @@ class VcWarpMmaAttention:
                 ms0_hi = ms0_hi * acc_scale0
                 ms1_lo = ms1_lo * acc_scale1
                 ms1_hi = ms1_hi * acc_scale1
-
-        code_scale = tile_scale * Float32(E4M3_CODES_PER_OCTAVE)
-        code_bias0 = (Float32(0.0) - new_m0) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
-            VC_EXPCAST_CODE_BIAS
-        )
-        code_bias1 = (Float32(0.0) - new_m1) * Float32(E4M3_CODES_PER_OCTAVE) + Float32(
-            VC_EXPCAST_CODE_BIAS
-        )
-        sc_b2 = f32x2_to_bf16x2(code_scale, code_scale)
-        bi0_b2 = f32x2_to_bf16x2(code_bias0, code_bias0)
-        bi1_b2 = f32x2_to_bf16x2(code_bias1, code_bias1)
-        if cutlass.const_expr(self.cfg.is_int8_qk):
-            y0 = [
-                bf16x2_fma_clamp128(
-                    f32x2_to_bf16x2(
-                        Float32(s_acc[nt * 4 + 0]), Float32(s_acc[nt * 4 + 1])
-                    ),
-                    sc_b2,
-                    bi0_b2,
-                )
-                for nt in range(16)
-            ]
-            y1 = [
-                bf16x2_fma_clamp128(
-                    f32x2_to_bf16x2(
-                        Float32(s_acc[nt * 4 + 2]), Float32(s_acc[nt * 4 + 3])
-                    ),
-                    sc_b2,
-                    bi1_b2,
-                )
-                for nt in range(16)
-            ]
-        else:
-            y0 = [bf16x2_fma_clamp128(b0[nt], sc_b2, bi0_b2) for nt in range(16)]
-            y1 = [bf16x2_fma_clamp128(b1[nt], sc_b2, bi1_b2) for nt in range(16)]
-
-        for vf in cutlass.range_constexpr(4):
-            for half in cutlass.range_constexpr(2):
-                nt0 = vf * 4 + half * 2
-                nt1 = nt0 + 1
-                p_regs[vf * 4 + half * 2 + 0] = cute.arch.prmt(
-                    y0[nt0], y0[nt1], Int32(0x6420)
-                )
-                p_regs[vf * 4 + half * 2 + 1] = cute.arch.prmt(
-                    y1[nt0], y1[nt1], Int32(0x6420)
-                )
 
         tile_sum0 = e4m3x4_rowsum_f32(
             p_regs[0],

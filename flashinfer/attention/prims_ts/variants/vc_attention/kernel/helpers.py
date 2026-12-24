@@ -143,7 +143,7 @@ class SmemLayout:
 
 
 # ---------------------------------------------------------------------------
-# SM90 WGMMA and bf16x2 softmax PTX helpers
+# SM90 WGMMA and FP32 ExpCast softmax PTX helpers
 # ---------------------------------------------------------------------------
 @dsl_user_op
 def wgmma_rs_asm(
@@ -371,7 +371,7 @@ def ptx_wgmma_rs(
 
 @cute.jit
 def ceil_eighth(x: Float32) -> Float32:
-    """Round ``x`` up to the next multiple of 1/8 so ``-8*x + bias`` is exact in BF16."""
+    """Round ``x`` up to the next multiple of 1/8 so ``8 * x`` is an exact integer."""
     return cute.arch.inline_ptx(
         """
         {
@@ -386,52 +386,23 @@ def ceil_eighth(x: Float32) -> Float32:
 
 
 @cute.jit
-def f32x2_to_bf16x2(a: Float32, b: Float32) -> Int32:
-    """Pack two fp32 values into one bf16x2 word, ``a`` in the low half."""
-    return cute.arch.inline_ptx(
-        "cvt.rn.bf16x2.f32 {$w0}, {$r1}, {$r0};",
-        write_only_types=[Int32],
-        read_only_args=[a, b],
-    )
-
-
-@cute.jit
-def max_bf16x2(a: Int32, b: Int32) -> Int32:
-    """Elementwise max of two packed bf16x2 words."""
-    return cute.arch.inline_ptx(
-        "max.bf16x2 {$w0}, {$r0}, {$r1};",
-        write_only_types=[Int32],
-        read_only_args=[a, b],
-    )
-
-
-@cute.jit
-def dual_bf16x2_group4_max_f32(lm0_b: Int32, lm1_b: Int32) -> tuple[Float32, Float32]:
-    """Interleaved 4-lane butterfly max on two bf16x2 words, unpacked to fp32."""
+def dual_f32_group4_max(lm0: Float32, lm1: Float32) -> tuple[Float32, Float32]:
+    """Interleaved 4-lane butterfly max on two fp32 accumulators."""
     return cute.arch.inline_ptx(
         """
         {
-            .reg .b32 a0, a1, t0, t1;
-            .reg .b16 l0, h0, l1, h1;
+            .reg .f32 a0, a1, t0, t1;
             shfl.sync.bfly.b32 t0, {$r0}, 1, 0x1f, 0xffffffff;
             shfl.sync.bfly.b32 t1, {$r1}, 1, 0x1f, 0xffffffff;
-            max.bf16x2 a0, {$r0}, t0;
-            max.bf16x2 a1, {$r1}, t1;
+            max.f32 a0, {$r0}, t0;
+            max.f32 a1, {$r1}, t1;
             shfl.sync.bfly.b32 t0, a0, 2, 0x1f, 0xffffffff;
             shfl.sync.bfly.b32 t1, a1, 2, 0x1f, 0xffffffff;
-            max.bf16x2 a0, a0, t0;
-            max.bf16x2 a1, a1, t1;
-            shr.b32 t0, a0, 16;
-            shr.b32 t1, a1, 16;
-            max.bf16x2 a0, a0, t0;
-            max.bf16x2 a1, a1, t1;
-            mov.b32 {l0, h0}, a0;
-            mov.b32 {l1, h1}, a1;
-            cvt.f32.bf16 {$w0}, l0;
-            cvt.f32.bf16 {$w1}, l1;
+            max.f32 {$w0}, a0, t0;
+            max.f32 {$w1}, a1, t1;
         }""",
         write_only_types=[Float32, Float32],
-        read_only_args=[lm0_b, lm1_b],
+        read_only_args=[lm0, lm1],
     )
 
 
@@ -457,18 +428,23 @@ def dual_i32_group4_max(lm0: Int32, lm1: Int32) -> tuple[Int32, Int32]:
 
 
 @cute.jit
-def bf16x2_fma_clamp128(b01: Int32, scale_b2: Int32, bias_b2: Int32) -> Int32:
-    """Affine-scale, relu-clamp at 0, and magic-128 round on the FMA pipe."""
+def f32x2_fma_clamp128(
+    s0: Float32, s1: Float32, scale: Float32, bias: Float32
+) -> Int32:
+    """FP32 affine scale-and-shift, relu-clamp at 0, and bf16x2 magic-128 round."""
     return cute.arch.inline_ptx(
         """
         {
+            .reg .f32 c0, c1;
             .reg .b32 y, k128;
             mov.b32 k128, 0x43004300;
-            fma.rn.relu.bf16x2 y, {$r0}, {$r1}, {$r2};
+            fma.rn.f32 c0, {$r0}, {$r2}, {$r3};
+            fma.rn.f32 c1, {$r1}, {$r2}, {$r3};
+            cvt.rn.relu.bf16x2.f32 y, c1, c0;
             add.rn.bf16x2 {$w0}, y, k128;
         }""",
         write_only_types=[Int32],
-        read_only_args=[b01, scale_b2, bias_b2],
+        read_only_args=[s0, s1, scale, bias],
     )
 
 
@@ -1050,16 +1026,14 @@ __all__ = [
     "atom_add_smem_lane0",
     "bar_arrive_64",
     "bar_sync_64",
-    "bf16x2_fma_clamp128",
     "ceil_eighth",
-    "dual_bf16x2_group4_max_f32",
+    "dual_f32_group4_max",
     "dual_i32_group4_max",
     "e4m3x4_rowsum_f32",
-    "f32x2_to_bf16x2",
+    "f32x2_fma_clamp128",
     "ld_smem_f32x4",
     "make_kv_tma_atoms",
     "make_wgmma_desc",
-    "max_bf16x2",
     "mbar_arrive",
     "mbar_wait",
     "mma_mean_l1_branch",
