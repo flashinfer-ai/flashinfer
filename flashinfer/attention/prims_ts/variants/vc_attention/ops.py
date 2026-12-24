@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared constants, layout packers, and PTX/TMA/epilogue helpers for SM90 and SM120 VC-Attention."""
+"""Shared constants, layout packers, and device/TMA/epilogue primitives for VC-Attention."""
 
 from __future__ import annotations
 
@@ -27,8 +27,8 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from ....device.packing import pack_float2_to_bf16, pack_float2_to_fp16
-from .. import VC_HEAD_DIM, VC_K_BLOCK_SIZE, VC_MEAN_GROUP_TILES
+from ...device.packing import pack_float2_to_bf16, pack_float2_to_fp16
+from . import VC_HEAD_DIM, VC_K_BLOCK_SIZE, VC_MEAN_GROUP_TILES
 
 COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3"
 LOG2E = math.log2(math.e)
@@ -49,7 +49,7 @@ _WGMMA_D_OPS = ",".join(f"${i}" for i in range(64))
 
 @dataclass(frozen=True)
 class VcProblem:
-    """Compile-time problem shape and recipe shared by SM90 and SM120 VC kernels."""
+    """Compile-time problem shape and recipe for VC-Attention kernels."""
 
     qk_kind: str
     out_is_bf16: bool
@@ -143,7 +143,7 @@ class SmemLayout:
 
 
 # ---------------------------------------------------------------------------
-# SM90 WGMMA and 4-lane quad reduction PTX helpers
+# WGMMA and 4-lane quad reduction PTX primitives
 # ---------------------------------------------------------------------------
 @dsl_user_op
 def wgmma_rs_asm(
@@ -412,7 +412,7 @@ def dual_i32_group4_max(lm0: Int32, lm1: Int32) -> tuple[Int32, Int32]:
 
 
 # ---------------------------------------------------------------------------
-# SM120 warp-MMA, ldmatrix, and SM90 V-transpose / mbarrier helpers
+# Warp-MMA, ldmatrix, V-transpose, and mbarrier primitives
 # ---------------------------------------------------------------------------
 @cute.jit
 def ptx_mma_sync(
@@ -746,7 +746,7 @@ def atom_add_smem_lane0(addr: Int32, lane: Int32) -> Int32:
 
 
 # ---------------------------------------------------------------------------
-# Shared TMA layout construction and epilogue helpers
+# TMA layout construction and epilogue primitives
 # ---------------------------------------------------------------------------
 @cute.jit
 def make_kv_tma_atoms(

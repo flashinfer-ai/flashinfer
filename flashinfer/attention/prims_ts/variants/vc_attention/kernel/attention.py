@@ -40,7 +40,7 @@ from ...context.kernel.device.expcast import (
 )
 from ...context.validation import fixed_kv_rows
 from .. import vc_scale_shapes
-from .helpers import (
+from ..ops import (
     COMPILE_OPTIONS,
     EP_ROW_STRIDE_BYTES,
     HEAD_DIM,
