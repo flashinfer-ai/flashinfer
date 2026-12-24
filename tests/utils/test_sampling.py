@@ -4818,3 +4818,186 @@ def test_per_request_param_indexed_by_row(api, vocab_size, remap, expanded):
         else:
             # rows 0 and 2 keep their argmax alone, and row i's argmax is class i.
             assert counts[row_idx].item() == lanes, (remap, lane, counts)
+
+
+def test_sampling_large_row_offset():
+    # The element offset of row 16384 is exactly 2**32.
+    d = 262144
+    required = (16385 * d * 4) + 1024**3
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < required:
+        pytest.skip("requires at least 17 GiB of free GPU memory")
+    probs = None
+    try:
+        probs = torch.zeros((16385, d), device="cuda", dtype=torch.float32)
+        probs[0, 7] = 1
+        probs[16384, 42] = 1
+        indices = torch.tensor([0, 16384], device="cuda", dtype=torch.int32)
+        samples, valid = flashinfer.sampling.sampling_from_probs(
+            probs, indices=indices, seed=42, offset=0, return_valid=True
+        )
+        assert samples.tolist() == [7, 42]
+        assert valid.tolist() == [True, True]
+    finally:
+        del probs
+        torch.cuda.empty_cache()
+
+
+def test_chain_speculative_sampling_large_row_offset():
+    # With d=262144 and num_speculative_tokens=1, target_probs[8192, 0] starts at element 2**32.
+    # Share one contiguous 16 GiB backing buffer so the test fits on a 23 GiB GPU while keeping
+    # target_probs[8192, :] disjoint from both target_probs[0, :] and draft_probs[8192, 0] (at 2**31).
+    d = 262144
+    n_spec = 1
+    batch_size = 8193
+    total_elems = batch_size * (n_spec + 1) * d
+    required = (total_elems * 4) + 1024**3
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < required:
+        pytest.skip("requires at least 17 GiB of free GPU memory")
+    backing = target_probs = draft_probs = None
+    try:
+        backing = torch.zeros(total_elems, device="cuda", dtype=torch.float32)
+        target_probs = backing.view(batch_size, n_spec + 1, d)
+        draft_probs = backing[: batch_size * n_spec * d].view(batch_size, n_spec, d)
+        target_probs[0, 0, 7] = 1.0
+        target_probs[0, 1, 13] = 1.0
+        target_probs[8192, 0, 42] = 1.0
+        target_probs[8192, 1, 55] = 1.0
+
+        # Accept + bonus token path at row 8192.
+        draft_probs[8192, 0, 42] = 1.0
+        draft_token_ids = torch.zeros(
+            (batch_size, n_spec), device="cuda", dtype=torch.int32
+        )
+        draft_token_ids[0, 0] = 7
+        draft_token_ids[8192, 0] = 42
+        accepted = torch.zeros(batch_size, device="cuda", dtype=torch.int32)
+        emitted = torch.zeros(batch_size, device="cuda", dtype=torch.int32)
+        out, accepted, emitted = flashinfer.sampling.chain_speculative_sampling(
+            draft_probs,
+            draft_token_ids,
+            target_probs,
+            accepted,
+            emitted,
+            deterministic=False,
+            seed=42,
+            offset=0,
+        )
+        assert out[0].tolist() == [7, 13]
+        assert accepted[0].item() == 1
+        assert emitted[0].item() == 1
+        assert out[8192].tolist() == [42, 55]
+        assert accepted[8192].item() == 1
+        assert emitted[8192].item() == 1
+
+        # Reject + residual resampling path at row 8192.
+        draft_probs[8192, 0, 42] = 0.0
+        draft_probs[8192, 0, 99] = 1.0
+        draft_token_ids[8192, 0] = 99
+        accepted.zero_()
+        emitted.zero_()
+        out, accepted, emitted = flashinfer.sampling.chain_speculative_sampling(
+            draft_probs,
+            draft_token_ids,
+            target_probs,
+            accepted,
+            emitted,
+            deterministic=False,
+            seed=42,
+            offset=0,
+        )
+        assert out[0].tolist() == [7, 13]
+        assert accepted[0].item() == 1
+        assert emitted[0].item() == 1
+        assert out[8192].tolist() == [42, -1]
+        assert accepted[8192].item() == 0
+        assert emitted[8192].item() == 0
+    finally:
+        del draft_probs, target_probs, backing
+        torch.cuda.empty_cache()
+
+
+@pytest.mark.parametrize("indices_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize(
+    "kind", ["plain", "top_k", "top_p", "min_p", "joint", "logits"]
+)
+def test_sampling_negative_indices(indices_dtype, kind):
+    probs = torch.zeros((2, 64), device="cuda")
+    probs[0, 7] = 1
+    probs[1, 42] = 1
+    indices = torch.tensor([-1, 1, 0], device="cuda", dtype=indices_dtype)
+    kwargs = dict(indices=indices, seed=42, offset=0)
+    top_k = torch.ones(2, device="cuda", dtype=indices_dtype)
+    threshold = torch.full((2,), 0.5, device="cuda")
+    if kind == "logits":
+        logits = torch.full_like(probs, float("-inf"))
+        logits[0, 7] = logits[1, 42] = 0
+        samples = flashinfer.sampling.sampling_from_logits(logits, **kwargs)
+        assert samples.tolist() == [0, 42, 7]
+        return
+    if kind == "plain":
+        samples, valid = flashinfer.sampling.sampling_from_probs(
+            probs, return_valid=True, **kwargs
+        )
+    elif kind == "top_k":
+        samples, valid = flashinfer.sampling.top_k_sampling_from_probs(
+            probs, top_k, return_valid=True, **kwargs
+        )
+    elif kind == "top_p":
+        samples, valid = flashinfer.sampling.top_p_sampling_from_probs(
+            probs, threshold, return_valid=True, **kwargs
+        )
+    elif kind == "min_p":
+        samples, valid = flashinfer.sampling.min_p_sampling_from_probs(
+            probs, threshold, return_valid=True, **kwargs
+        )
+    else:
+        samples, valid = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            probs,
+            top_k,
+            threshold,
+            filter_apply_order="joint",
+            return_valid=True,
+            **kwargs,
+        )
+    assert samples.tolist() == [0, 42, 7]
+    assert valid.tolist() == [False, True, True]
+
+
+@pytest.mark.parametrize("indices_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("from_logits", [False, True])
+def test_top_k_first_fast_path_negative_indices(indices_dtype, from_logits):
+    x = torch.zeros((2, 65536), device="cuda")
+    x[0, 7] = 1
+    x[1, 42] = 1
+    indices = torch.tensor([-1, 1, 0, -3], dtype=indices_dtype, device="cuda")
+    if from_logits:
+        result = flashinfer.sampling.top_k_top_p_sampling_from_logits(
+            x, 1, 0.5, indices=indices, seed=42, offset=0
+        )
+    else:
+        result, valid = flashinfer.sampling.top_k_top_p_sampling_from_probs(
+            x, 1, 0.5, indices=indices, seed=42, offset=0, return_valid=True
+        )
+        assert valid.tolist() == [False, True, True, False]
+    assert result.tolist() == [0, 42, 7, 0]
+
+
+def test_sampling_from_logits_large_batch_gumbel_subsequence():
+    # At d=131072, bx=32768 yields bx * d == 2**32.
+    logits = torch.zeros((1, 131072), device="cuda", dtype=torch.float32)
+    indices = torch.zeros(32769, device="cuda", dtype=torch.int32)
+    samples_ref = flashinfer.sampling.sampling_from_logits(
+        logits, indices=indices[:8], seed=42, offset=0
+    )
+    distinct = False
+    for seed in (42, 43, 44):
+        samples = flashinfer.sampling.sampling_from_logits(
+            logits, indices=indices, seed=seed, offset=0
+        )
+        if seed == 42:
+            assert samples[:8].tolist() == samples_ref.tolist()
+        if samples[32768].item() != samples[0].item():
+            distinct = True
+    assert distinct
