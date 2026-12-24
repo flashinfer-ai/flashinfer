@@ -306,7 +306,9 @@ def choose_cp_chunk_len_host(
 
     MN precompute launches one CTA per sequence chunk and state head. Pick the
     smallest granularity-aligned chunk length whose safely bounded CTA count is
-    at most one wave.
+    at most one wave. For one sequence on SM12x, shorten that one-wave length
+    to `wave_tail_chunk_len_host` when that is shorter. Short workloads that
+    take the balanced length below return before this step.
     """
     assert chunk_len_granularity % 64 == 0
     if total_seqlen is None:
@@ -352,7 +354,41 @@ def choose_cp_chunk_len_host(
             hi = mid
         else:
             lo = mid + 1
-    return lo * chunk_len_granularity
+    chunk_len = lo * chunk_len_granularity
+    if (
+        device_capability is not None
+        and device_capability[0] == 12
+        and num_seqs == 1
+        and total_seqlen == max_seqlen
+    ):
+        tail_chunk_len = wave_tail_chunk_len_host(max_seqlen, num_heads, num_sms)
+        if tail_chunk_len is not None:
+            chunk_len = min(chunk_len, tail_chunk_len)
+    return chunk_len
+
+
+def wave_tail_chunk_len_host(seqlen: int, num_heads: int, num_sms: int) -> int | None:
+    """Chunk length that fills the SMs one wave of whole chunks leaves idle.
+
+    For one sequence, CTAs launch chunk-major (`bx % num_heads` is the head), so
+    the `num_sms // num_heads` whole chunks leave `num_sms % num_heads` SMs idle
+    for the whole MN and prefill kernels. Adding a tail chunk of at most half a
+    chunk puts its first CTAs on those idle SMs. The rest of the tail CTAs start
+    when the first ones finish, at half a chunk, and are done by one chunk. The
+    makespan drops from seqlen / P to seqlen / (P + 1/2), where P is the number
+    of whole chunks.
+
+    Returns None when no SM is idle, or when the tail CTAs that do not fit
+    would need a third round.
+    """
+    whole_chunks = num_sms // num_heads
+    idle_sms = num_sms - whole_chunks * num_heads
+    waiting_tail_ctas = num_heads - idle_sms
+    if whole_chunks == 0 or idle_sms == 0 or waiting_tail_ctas > idle_sms:
+        return None
+    # P chunks of length L plus a tail of at most L / 2: L = 2 * seqlen / (2P + 1).
+    # Rounding L up keeps the tail at most L / 2.
+    return max(BLK, _round_up(_ceil_div(2 * seqlen, 2 * whole_chunks + 1), BLK))
 
 
 @cute.jit
