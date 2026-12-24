@@ -7506,7 +7506,10 @@ class AutoTuner:
                     other.dirty = dict(view.dirty)
                     other.generations[view.path] = view.generations.get(view.path)
                 else:
-                    # One of them shows another file: hand over what is unsaved.
+                    # One of them shows another file: hand over what is unsaved,
+                    # with its generation unless older records depend on theirs.
+                    if view.dirty and other.dirty.keys() <= view.dirty.keys():
+                        other.generations[view.path] = view.generations.get(view.path)
                     for ns in view.dirty:
                         other.records[ns] = view.records[ns]
                     other.dirty.update(view.dirty)

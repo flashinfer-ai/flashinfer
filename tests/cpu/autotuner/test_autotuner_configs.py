@@ -1862,6 +1862,38 @@ class TestSaveKeepsAnotherWritersEntry:
         assert self._namespaces(b) == {"ns": {"k": "newer"}}
 
     @pytest.mark.cpu_only
+    @pytest.mark.parametrize("retry", ["exit", "direct"])
+    def test_failed_nested_save_hands_over_its_generation(
+        self, tmp_path, monkeypatch, retry
+    ):
+        """A context that shows another file can still save the records of a
+        nested one that has read a newer version of its own file."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        p, q = str(tmp_path / "p.json"), str(tmp_path / "q.json")
+        for path in (p, q):
+            self._process().save_configs(path)
+
+        def failing_replace(src, dst):
+            raise OSError("disk full")
+
+        tuner = self._process()
+        with autotune(True, cache=p):
+            assert tuner.load_configs(q)
+            writer = AutoTuner()
+            assert writer.load_configs(p)
+            self._save(writer, p, "op", 1)
+            with monkeypatch.context() as m:
+                m.setattr(os, "replace", failing_replace)
+                with pytest.raises(OSError, match="disk full"), autotune(True, cache=p):
+                    tuner.publish_namespaced_records("ns", {"k": 1})
+            if retry == "direct":
+                tuner.save_configs(p)
+                assert self._namespaces(p) == {"ns": {"k": 1}}
+        assert self._namespaces(p) == {"ns": {"k": 1}}
+
+    @pytest.mark.cpu_only
     def test_kept_records_are_not_replaced_by_older_ones(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
             autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
@@ -2009,21 +2041,29 @@ class TestSaveKeepsAnotherWritersEntry:
     ):
         """As many winners after the clear as before the save must not make
         the save take them for written."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
         tuner = self._process()
+        before, after = (
+            AutoTuner._get_cache_key(op, FakeRunnerA(), self.PROFILE, _TUNING_CONFIG)
+            for op in ("before", "after")
+        )
+        path = str(tmp_path / "cache.json")
         real_replace = os.replace
-        tuner._dirty = True
-        tuner._dirty_seq = 1
 
         def replace_after_clear(src, dst):
             monkeypatch.setattr(os, "replace", real_replace)
             tuner.clear_cache()
-            tuner._dirty = True
-            tuner._dirty_seq += 1
+            tuner._cache_profile_result(after, None, _TUNING_CONFIG, 2, {})
             real_replace(src, dst)
 
-        monkeypatch.setattr(os, "replace", replace_after_clear)
-        tuner.save_configs(str(tmp_path / "cache.json"))
-        assert tuner._dirty
+        with autotune(True, cache=path):
+            tuner._cache_profile_result(before, None, _TUNING_CONFIG, 1, {})
+            monkeypatch.setattr(os, "replace", replace_after_clear)
+            tuner.save_configs(path)
+        # The exit saves only if the winner still counts as unsaved.
+        assert self._saved(path) == {self._key("before"): 1, self._key("after"): 2}
 
     @pytest.mark.cpu_only
     def test_other_file_loaded_in_nested_context_stays_there(
