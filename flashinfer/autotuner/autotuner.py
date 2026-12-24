@@ -7462,7 +7462,6 @@ class AutoTuner:
                     or (other.dirty and (other.tuning or other.path != path))
                 ]
             self._namespaced_views = [*enclosing, view]
-            self._namespace_file_seq[path] = self._namespace_seq
             self._logged_file_hits.clear()
             same_path = [other for other in enclosing if other.path == path]
             return view, same_path[-1] if same_path else None
@@ -7470,8 +7469,10 @@ class AutoTuner:
     def _carry_unsaved_namespaces(
         self, source: _NamespacedView | None, view: _NamespacedView
     ) -> None:
-        """Show the unsaved records of an enclosing context in a nested one."""
+        """Show the unsaved records of an enclosing context in a nested one,
+        once that has loaded its file."""
         with self._lock:
+            self._namespace_file_seq[view.path] = self._namespace_seq
             if source is None or source not in self._namespaced_views:
                 return
             if source.dirty:
@@ -7595,7 +7596,11 @@ class AutoTuner:
     def publish_namespaced_records(
         self, namespace: str, records: dict[str, Any]
     ) -> None:
-        """Replace one product namespace and mark the shared cache dirty."""
+        """Replace one product namespace and mark it for the next save.
+
+        The records belong to the cache path of the current ``autotune``
+        context, even if ``load_configs()`` has loaded another file in it.
+        """
         if not namespace or namespace.startswith("_"):
             raise ValueError("namespace must be a nonempty public identifier")
         if not isinstance(records, dict):

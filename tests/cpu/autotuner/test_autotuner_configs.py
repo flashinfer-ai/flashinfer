@@ -1894,6 +1894,35 @@ class TestSaveKeepsAnotherWritersEntry:
         assert self._namespaces(p) == {"ns": {"k": 1}}
 
     @pytest.mark.cpu_only
+    def test_failed_nested_load_keeps_records_to_save(self, tmp_path, monkeypatch):
+        """A context that could not load its file does not make the records
+        published before it older than those of the file."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b = str(tmp_path / "a.json"), str(tmp_path / "b.json")
+        writer = self._process()
+        writer.publish_namespaced_records("ns", {"k": 0})
+        writer.save_configs(b)
+
+        def failing_load(f):
+            raise PermissionError("locked")
+
+        tuner = self._process()
+        with autotune(False, cache=a):
+            assert tuner.load_configs(b)
+            tuner.publish_namespaced_records("ns", {"k": 1})
+            with monkeypatch.context() as m:
+                m.setattr(json, "load", failing_load)
+                with (
+                    pytest.raises(PermissionError, match="locked"),
+                    autotune(True, cache=b),
+                ):
+                    pass
+            tuner.save_configs(b)
+        assert self._namespaces(b) == {"ns": {"k": 1}}
+
+    @pytest.mark.cpu_only
     def test_failed_nested_save_does_not_hide_another_writer(
         self, tmp_path, monkeypatch
     ):
