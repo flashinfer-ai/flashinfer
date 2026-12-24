@@ -195,34 +195,40 @@ def reconcile_masks_via_store(
         ]
     for r in pending:  # believed alive, never reported -> gone
         agreed[r] = MASKED
-    agreed[rank] = ACTIVE
+    # Only the local vote forces our own bit active. A peer may have
+    # timed out on us; in that case we must not elect ourselves, even
+    # during takeover, or we could publish our own re-admission.
 
     # 4. single-source the decision through the lowest-numbered survivor
     decision = _decision_key(epoch)
-    for _ in range(world_size + 1):
-        coord = min(r for r in range(world_size) if agreed[r] == ACTIVE)
+    for coord in range(world_size):
+        if agreed[coord] != ACTIVE:
+            continue
         if coord == rank:
             # compare_set is set-if-absent: if a takeover peer already
             # published, we adopt theirs instead of overwriting it.
             winner = store.compare_set(decision, b"", bytes(agreed))
-            return _adopt(winner, world_size, agreed, rank, epoch)
+            return _adopt(winner, world_size, rank, epoch)
         published = _wait_for_key(store, decision, clock() + takeover_s, clock)
         if published is not None:
-            return _adopt(published, world_size, agreed, rank, epoch)
+            return _adopt(published, world_size, rank, epoch)
         # The coordinator never published: presume it died mid-round, drop it
         # and re-elect. Bounded by world_size iterations.
         agreed[coord] = MASKED
 
-    raise RuntimeError(
-        f"active-mask reconciliation for epoch {epoch} exhausted "
-        f"{world_size + 1} coordinator elections without a decision; the "
-        "rendezvous store may be unreachable."
+    # Only a rank masked by a peer can exhaust the candidates. Another rank
+    # may already have decided on a different set of reports.
+    if store.check([decision]):
+        return _adopt(store.get(decision), world_size, rank, epoch)
+    from ...errors import MoEEpRankEvictedError
+
+    raise MoEEpRankEvictedError(
+        f"rank {rank} was masked out by a peer and no coordinator "
+        f"published a decision for epoch {epoch}"
     )
 
 
-def _adopt(
-    raw, world_size: int, fallback: list[int], rank: int, epoch: int
-) -> list[int]:
+def _adopt(raw, world_size: int, rank: int, epoch: int) -> list[int]:
     """Decode a published decision, refusing one that masks us.
 
     A decision that masks the local rank means the survivors gave up on us
@@ -233,7 +239,11 @@ def _adopt(
     """
     out = [int(v) for v in bytes(raw)]
     if len(out) != world_size:
-        return fallback
+        # Local proposals can disagree or even mask the caller.
+        raise RuntimeError(
+            f"active-mask decision for epoch {epoch} has {len(out)} entries, "
+            f"expected {world_size}"
+        )
     decided = [ACTIVE if v == ACTIVE else MASKED for v in out]
     if decided[rank] != ACTIVE:
         from ...errors import MoEEpRankEvictedError
