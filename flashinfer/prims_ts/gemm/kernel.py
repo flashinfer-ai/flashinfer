@@ -78,7 +78,7 @@ first global access, and LoadATask signals PdlLaunch after the loop.
 """
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, Optional, Tuple, Type
 
 import cutlass
@@ -607,6 +607,111 @@ class GmemAbResource(MemoryResource):
         return coord_k, coord_m, coord_n
 
 
+def _non_writer_mask(layout, operand: str) -> int:
+    """Cluster ranks whose load warp neither issues ``operand``'s TMA nor arms its full barrier.
+
+    Mirrors ``is_leader`` in SmemAbResource / SmemSfResource._init_smem_state,
+    the SFB box split in SmemSfResource.tma_load, and the V == 0 full-barrier
+    arm in PipelineTmaUmma.producer_acquire.
+    """
+    v_size, pair_rows, pair_cols, cluster_k = tuple(layout)
+    assert v_size == num_mma_ctas and cluster_k == 1, layout
+    mask = 0
+    for rank in range(v_size * pair_rows * pair_cols):
+        pair_id, v = divmod(rank, num_mma_ctas)
+        pair_row, pair_col = divmod(pair_id, pair_cols)
+        if operand in ("a", "sfa"):
+            issues = pair_col == 0
+        elif operand == "b":
+            issues = pair_row == 0
+        else:
+            issues = pair_row == 0 and v < (mma_tiler_mnk[1] + 127) // 128
+        if v != 0 and not issues:
+            mask |= 1 << rank
+    return mask
+
+
+@dataclass(frozen=True)
+class _WriterOnlyTmaUmma(pipeline.PipelineTmaUmma):
+    """PipelineTmaUmma whose empty barrier is used only by CTAs that write the stage.
+
+    The load task runs in every CTA, and TmaUmma acquires and tails the empty
+    barrier in each of them. No MMA waits on a non-writer, so its load warp can
+    fall a full ring behind and then wait on a phase two behind the barrier,
+    outside what mbarrier.try_wait.parity supports, so the wait may never
+    return. Non-writers therefore never probe, wait on or drain the empty
+    barrier, and consumer_mask leaves them out of the release multicast, so no
+    release targets a CTA that skipped its tail.
+    """
+
+    skips_empty: Any
+
+    def producer_try_acquire(self, state, *, loc=None, ip=None):
+        return cutlass.if_generate(
+            self.skips_empty,
+            lambda: cutlass.Int32(1),
+            lambda: cutlass.Int32(
+                self.sync_object_empty.try_wait(
+                    state.index, state.phase, loc=loc, ip=ip
+                )
+            ),
+            None,
+            [cutlass.Int32],
+            loc=loc,
+            ip=ip,
+        )
+
+    def producer_acquire(
+        self, state, try_acquire_token=None, *, expected_tx=None, loc=None, ip=None
+    ):
+        token = cutlass.Int32(self.skips_empty)
+        if try_acquire_token is not None:
+            token = token | cutlass.Int32(try_acquire_token)
+        pipeline.PipelineTmaUmma.producer_acquire(
+            self, state, token, expected_tx=expected_tx, loc=loc, ip=ip
+        )
+
+    def producer_tail(self, state, *, loc=None, ip=None):
+        cutlass.if_generate(
+            self.skips_empty,
+            lambda: None,
+            lambda: pipeline.PipelineTmaUmma.producer_tail(
+                self, state.clone(), loc=loc, ip=ip
+            ),
+            loc=loc,
+            ip=ip,
+        )
+
+
+def _cluster_tma_umma_pipeline(pipe, layout, operand: str):
+    """Release every TMA -> UMMA empty barrier to all writers of the cluster.
+
+    PipelineTmaUmma.create() sets consumer_mask = producer_mask (the TMA
+    multicast pattern), which only covers CTAs sharing A or B data. For the
+    empty barrier, tcgen05_commit must reach every writer in the cluster so
+    that every pair leader's arrival is counted. Without this, diagonal pairs
+    (e.g. CTA 0 and CTA 6 in a 4x2 cluster) would miss each other's commits
+    and deadlock. Non-writers (see _non_writer_mask) leave the empty-barrier
+    protocol (see _WriterOnlyTmaUmma).
+    """
+    if cutlass.const_expr(layout is None):
+        return pipe
+    cluster_total = 1
+    for d in layout:
+        cluster_total *= d
+    if cutlass.const_expr(cluster_total > 2):
+        object.__setattr__(pipe, "consumer_mask", (1 << cluster_total) - 1)
+    non_writers = _non_writer_mask(layout, operand)
+    if cutlass.const_expr(non_writers == 0):
+        return pipe
+    rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+    bit = (cutlass.Int32(non_writers) >> rank) & cutlass.Int32(1)
+    skips_empty = bit == cutlass.Int32(1)
+    state = {f.name: getattr(pipe, f.name) for f in fields(pipe)}
+    state["consumer_mask"] = ((1 << cluster_total) - 1) & ~non_writers
+    return _WriterOnlyTmaUmma(**state, skips_empty=skips_empty)
+
+
 @dataclass
 class SmemAbResource(MemoryResource):
     """Shared-memory A or B buffer filled by an asynchronous TMA load.
@@ -764,24 +869,11 @@ class SmemAbResource(MemoryResource):
         return [self._alloc]
 
     def create_pipeline(self, pipeline_config: PipelineConfig) -> object:
-        """Override to set a cluster-wide consumer_mask on the empty barrier.
-
-        PipelineTmaUmma.create() sets consumer_mask = producer_mask (the
-        TMA multicast pattern), which only covers CTAs sharing A or B data.
-        For the empty barrier, tcgen05_commit must reach ALL CTAs in the
-        cluster so that every pair leader's arrival is counted.  Without
-        this, diagonal pairs (e.g. CTA 0 and CTA 6 in a 4x2 cluster)
-        would miss each other's commits and deadlock.
-        """
+        """Set the cluster-wide release set; see _cluster_tma_umma_pipeline."""
         pipe = super().create_pipeline(pipeline_config)
-        layout = pipeline_config.cta_layout_vmnk
-        if cutlass.const_expr(layout is not None):
-            cluster_total = 1
-            for d in layout:
-                cluster_total *= d
-            if cutlass.const_expr(cluster_total > 2):
-                object.__setattr__(pipe, "consumer_mask", (1 << cluster_total) - 1)
-        return pipe
+        return _cluster_tma_umma_pipeline(
+            pipe, pipeline_config.cta_layout_vmnk, self.operand
+        )
 
     @consumer_work(returns=desc_a_base)
     @cute.jit
@@ -1025,16 +1117,11 @@ class SmemSfResource(MemoryResource):
         return [self._alloc]
 
     def create_pipeline(self, pipeline_config: PipelineConfig) -> object:
-        """Same empty-barrier consumer mask as the A/B TMA pipelines."""
+        """Same empty-barrier release set as the A/B TMA pipelines."""
         pipe = super().create_pipeline(pipeline_config)
-        layout = pipeline_config.cta_layout_vmnk
-        if cutlass.const_expr(layout is not None):
-            cluster_total = 1
-            for d in layout:
-                cluster_total *= d
-            if cutlass.const_expr(cluster_total > 2):
-                object.__setattr__(pipe, "consumer_mask", (1 << cluster_total) - 1)
-        return pipe
+        return _cluster_tma_umma_pipeline(
+            pipe, pipeline_config.cta_layout_vmnk, "sfa" if self.is_a else "sfb"
+        )
 
     @cute.jit
     def _init_smem_state(self, stage_info: StageInfo) -> None:
