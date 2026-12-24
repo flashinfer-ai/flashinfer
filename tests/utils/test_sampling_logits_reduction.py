@@ -122,3 +122,25 @@ def test_logits_sampling_graph_replay_updates_input(deterministic):
         torch.testing.assert_close(
             output, torch.full_like(output, token), rtol=0, atol=0
         )
+
+
+@pytest.mark.parametrize("vocab_size", [16384, 151936])
+@pytest.mark.parametrize("batch_size", [1, 4, 16, 64])
+def test_logits_sampling_split_vocab_matches_single_cta(batch_size, vocab_size):
+    from flashinfer.sampling import gen_sampling_module
+
+    module = gen_sampling_module().build_and_load()
+    torch.manual_seed(42 + batch_size + vocab_size)
+    logits = torch.randn(batch_size, vocab_size, dtype=torch.float32, device="cuda")
+    ref = torch.empty(batch_size, dtype=torch.int32, device="cuda")
+    opt = torch.empty(batch_size, dtype=torch.int32, device="cuda")
+    workspace = torch.empty(
+        batch_size * min(32, (128 + batch_size - 1) // batch_size) * 8,
+        dtype=torch.uint8,
+        device="cuda",
+    )
+    module.sampling_from_logits(logits, ref, None, True, None, 12345, None, 17, None)
+    module.sampling_from_logits(
+        logits, opt, None, True, None, 12345, None, 17, workspace
+    )
+    assert torch.equal(opt, ref)

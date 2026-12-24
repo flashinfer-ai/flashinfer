@@ -791,6 +791,72 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLog
   }
 }
 
+template <uint32_t BLOCK_THREADS, BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE,
+          typename DType, typename IdType>
+__global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void SamplingFromLogitsSplitKernel(
+    DType* logits, DataAndIndex<DType, uint32_t>* partials, IdType* indices, uint32_t d,
+    uint32_t num_tiles, uint32_t tiles_per_split, uint32_t num_splits, uint64_t* seed_arr,
+    uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val, uint32_t seed_stride,
+    uint32_t offset_stride) {
+  const uint32_t bx = blockIdx.x, split_idx = blockIdx.y, tx = threadIdx.x;
+  const uint32_t tile_start = split_idx * tiles_per_split;
+  const uint32_t tile_end = min(tile_start + tiles_per_split, num_tiles);
+
+  uint64_t philox_seed = seed_arr ? seed_arr[bx * seed_stride] : seed_val;
+  uint64_t philox_offset = offset_arr ? offset_arr[bx * offset_stride] : offset_val;
+
+  const uint64_t row_idx = static_cast<uint64_t>(indices == nullptr ? bx : indices[bx]);
+  using Candidate = DataAndIndex<DType, uint32_t>;
+  using SharedMem = typename BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>::TempStorage;
+  extern __shared__ __align__(alignof(SharedMem)) uint8_t smem_sampling_logit[];
+  auto& temp_storage = reinterpret_cast<SharedMem&>(smem_sampling_logit);
+
+  vec_t<DType, VEC_SIZE> logits_vec;
+  Candidate max_data = {-cuda::std::numeric_limits<DType>::infinity(), 0};
+  for (uint32_t i = tile_start; i < tile_end; ++i) {
+    logits_vec.fill(-cuda::std::numeric_limits<DType>::infinity());
+    if ((i * BLOCK_THREADS + tx) * VEC_SIZE < d) {
+      logits_vec.cast_load(logits + row_idx * d + i * BLOCK_THREADS * VEC_SIZE + tx * VEC_SIZE);
+    }
+
+    vec_t<DType, VEC_SIZE> gumbel_noise = GenerateGumbelNoise<DType, VEC_SIZE>(
+        philox_seed, philox_offset,
+        static_cast<uint64_t>(bx * d + (i * BLOCK_THREADS + tx) * VEC_SIZE));
+#pragma unroll
+    for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+      const uint32_t token_idx = (i * BLOCK_THREADS + tx) * VEC_SIZE + j;
+      const DType value = token_idx < d ? logits_vec[j] + gumbel_noise[j]
+                                        : -cuda::std::numeric_limits<DType>::infinity();
+      max_data = LogitsArgMaxOp()(max_data, Candidate{value, token_idx});
+    }
+  }
+  max_data = BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGORITHM>(temp_storage)
+                 .Reduce(max_data, LogitsArgMaxOp());
+  if (tx == 0) {
+    partials[bx * num_splits + split_idx] = max_data;
+  }
+}
+
+template <typename DType, typename IdType>
+__global__ void SamplingFromLogitsReduceKernel(const DataAndIndex<DType, uint32_t>* partials,
+                                               IdType* output, uint32_t d, uint32_t num_splits) {
+  const uint32_t bx = blockIdx.x, tx = threadIdx.x;
+  using Candidate = DataAndIndex<DType, uint32_t>;
+  Candidate max_data = tx < num_splits
+                           ? partials[bx * num_splits + tx]
+                           : Candidate{-cuda::std::numeric_limits<DType>::infinity(), 0};
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    Candidate other;
+    other.data = __shfl_xor_sync(0xffffffffu, max_data.data, offset);
+    other.index = __shfl_xor_sync(0xffffffffu, max_data.index, offset);
+    max_data = LogitsArgMaxOp()(max_data, other);
+  }
+  if (tx == 0) {
+    output[bx] = max_data.index < d ? max_data.index : 0;
+  }
+}
+
 template <uint32_t BLOCK_THREADS, BlockScanAlgorithm SCAN_ALGORITHM,
           BlockReduceAlgorithm REDUCE_ALGORITHM, uint32_t VEC_SIZE, bool DETERMINISTIC,
           typename DType, typename IdType>
@@ -1894,24 +1960,64 @@ cudaError_t SamplingFromLogits(T* logits, IdType* output, IdType* indices, uint3
                                uint32_t d, bool deterministic, uint64_t* seed_arr,
                                uint64_t seed_val, uint64_t* offset_arr, uint64_t offset_val,
                                cudaStream_t stream = 0, uint32_t seed_stride = 0,
-                               uint32_t offset_stride = 0) {
+                               uint32_t offset_stride = 0, void* workspace_buffer = nullptr,
+                               size_t workspace_size_bytes = 0) {
   const uint32_t vec_size = std::gcd(16 / sizeof(T), d);
 
   auto compute_capacity = GetCudaComputeCapability();
   DISPATCH_COMPUTE_CAP_NUM_THREADS(compute_capacity, BLOCK_THREADS, {
-    dim3 nblks(batch_size);
-    dim3 nthrs(BLOCK_THREADS);
-    void* args[] = {&logits,   &output,     &indices,    &d,           &seed_arr,
-                    &seed_val, &offset_arr, &offset_val, &seed_stride, &offset_stride};
-    const uint32_t smem_size = sizeof(
-        typename BlockReduce<DataAndIndex<T, uint32_t>, BLOCK_THREADS, REDUCE_ALGO>::TempStorage);
+    using Candidate = DataAndIndex<T, uint32_t>;
+    const uint32_t smem_size =
+        sizeof(typename BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGO>::TempStorage);
 
     DISPATCH_ALIGNED_VEC_SIZE(
         vec_size, VEC_SIZE, {DISPATCH_DETERMINISTIC(deterministic, DETERMINISTIC, {
-          auto kernel = SamplingFromLogitsKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE,
-                                                 DETERMINISTIC, T, IdType>;
-          FLASHINFER_CUDA_CALL(
-              cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
+          constexpr uint32_t kMaxSplitBatch = 64;
+          constexpr uint32_t kMinSplitTiles = 4;
+          constexpr uint32_t kMaxSplits = 32;
+          constexpr uint32_t kTargetTotalCtas = 128;
+          uint32_t num_tiles = ceil_div(d, BLOCK_THREADS * VEC_SIZE);
+          const uint32_t target_splits =
+              (workspace_buffer != nullptr && batch_size > 0 && batch_size <= kMaxSplitBatch &&
+               num_tiles >= kMinSplitTiles)
+                  ? std::min(std::min(num_tiles, kMaxSplits),
+                             ceil_div(kTargetTotalCtas, batch_size))
+                  : 1;
+          uint32_t tiles_per_split = ceil_div(num_tiles, target_splits);
+          uint32_t num_splits = ceil_div(num_tiles, tiles_per_split);
+          const size_t required_bytes =
+              static_cast<size_t>(batch_size) * num_splits * sizeof(Candidate);
+
+          if (num_splits > 1 && workspace_size_bytes >= required_bytes) {
+            auto* partials = static_cast<Candidate*>(workspace_buffer);
+            dim3 split_nblks(batch_size, num_splits);
+            dim3 split_nthrs(BLOCK_THREADS);
+            void* split_args[] = {&logits,     &partials,        &indices,     &d,
+                                  &num_tiles,  &tiles_per_split, &num_splits,  &seed_arr,
+                                  &seed_val,   &offset_arr,      &offset_val,  &seed_stride,
+                                  &offset_stride};
+            auto split_kernel =
+                SamplingFromLogitsSplitKernel<BLOCK_THREADS, REDUCE_ALGO, VEC_SIZE, T, IdType>;
+            FLASHINFER_CUDA_CALL(cudaLaunchKernel((void*)split_kernel, split_nblks, split_nthrs,
+                                                  split_args, smem_size, stream));
+
+            dim3 reduce_nblks(batch_size);
+            dim3 reduce_nthrs(32);
+            const Candidate* const_partials = partials;
+            void* reduce_args[] = {&const_partials, &output, &d, &num_splits};
+            auto reduce_kernel = SamplingFromLogitsReduceKernel<T, IdType>;
+            FLASHINFER_CUDA_CALL(cudaLaunchKernel((void*)reduce_kernel, reduce_nblks, reduce_nthrs,
+                                                  reduce_args, 0, stream));
+          } else {
+            dim3 nblks(batch_size);
+            dim3 nthrs(BLOCK_THREADS);
+            void* args[] = {&logits,   &output,     &indices,    &d,           &seed_arr,
+                            &seed_val, &offset_arr, &offset_val, &seed_stride, &offset_stride};
+            auto kernel = SamplingFromLogitsKernel<BLOCK_THREADS, SCAN_ALGO, REDUCE_ALGO, VEC_SIZE,
+                                                   DETERMINISTIC, T, IdType>;
+            FLASHINFER_CUDA_CALL(
+                cudaLaunchKernel((void*)kernel, nblks, nthrs, args, smem_size, stream));
+          }
         })});
     return cudaSuccess;
   });

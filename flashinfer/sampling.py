@@ -307,6 +307,16 @@ def get_sampling_module():
         maybe_seed_arr, seed_val, maybe_offset_arr, offset_val = (
             _validate_and_convert_seed_offset(seed, offset, device, batch_size)
         )
+        # Scratch for split-vocab Gumbel-Max reduction on small batches (<= 1 KiB).
+        workspace = (
+            torch.empty(
+                batch_size * min(32, (128 + batch_size - 1) // batch_size) * 8,
+                dtype=torch.uint8,
+                device=device,
+            )
+            if 0 < batch_size <= 64 and logits.size(1) >= 8192
+            else None
+        )
 
         module.sampling_from_logits(
             logits,
@@ -317,6 +327,7 @@ def get_sampling_module():
             seed_val,
             maybe_offset_arr,
             offset_val,
+            workspace,
         )
         return samples
 
