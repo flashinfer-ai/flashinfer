@@ -117,6 +117,69 @@ def _bmm_mxfp8_check(
     )
 
 
+def _bmm_mxfp8_mxfp8_out_check(
+    reference_outputs,
+    actual_outputs,
+    *,
+    rtol=None,
+    atol=None,
+    max_mismatch_pct=100.0,
+    min_cos_sim=0.99,
+):
+    """Dequantize ``(out, out_scale)`` pairs from 128x4-swizzled UE8M0 scales
+    before running ``default_check``."""
+    from flashinfer.trace import default_check
+
+    def _unpack(outputs):
+        if isinstance(outputs, dict) and set(outputs) == {"out", "out_scale"}:
+            return outputs["out"], outputs["out_scale"]
+        if isinstance(outputs, (list, tuple)) and len(outputs) == 2:
+            return outputs[0], outputs[1]
+        return None
+
+    ref, act = _unpack(reference_outputs), _unpack(actual_outputs)
+    if ref is None or act is None:
+        return False
+    ref_out, ref_sf = ref
+    act_out, act_sf = act
+    if (
+        not all(isinstance(t, torch.Tensor) for t in (*ref, *act))
+        or ref_out.shape != act_out.shape
+        or ref_sf.shape != act_sf.shape
+        or ref_out.dtype != act_out.dtype
+        or ref_sf.dtype != act_sf.dtype
+        or ref_out.ndim != 3
+        or ref_sf.ndim != 1
+    ):
+        return False
+
+    batch, m, n = ref_out.shape
+    rows, cols = batch * m, n // 32
+    pr, pc = (rows + 127) // 128 * 128, (cols + 3) // 4 * 4
+    if n % 32 != 0 or ref_sf.numel() != pr * pc:
+        return False
+
+    def _dequant(out_t: torch.Tensor, sf_t: torch.Tensor) -> torch.Tensor:
+        sf = (
+            sf_t.reshape(pr // 128, pc // 4, 32, 4, 4)
+            .permute(0, 3, 2, 1, 4)
+            .reshape(pr, pc)[:rows, :cols]
+        )
+        scale = torch.pow(2.0, sf.to(torch.float32) - 127.0)
+        return out_t.reshape(rows, n).to(torch.float32) * scale.repeat_interleave(
+            32, dim=1
+        )
+
+    return default_check(
+        [_dequant(ref_out, ref_sf)],
+        [_dequant(act_out, act_sf)],
+        rtol=rtol,
+        atol=atol,
+        max_mismatch_pct=max_mismatch_pct,
+        min_cos_sim=min_cos_sim,
+    )
+
+
 def _mm_reference(A, B):
     # B is physically [K, N] (column-major weight), so C = A @ B.
     return torch.matmul(A, B)
@@ -161,6 +224,53 @@ def _unswizzle_batched_sf_128x4(
 def _unswizzle_sf_128x4(sf: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
     """Recover the linear [rows, cols] grid from a 1D 128x4-swizzled buffer."""
     return _unswizzle_batched_sf_128x4(sf, 1, rows, cols)[0]
+
+
+def _swizzle_sf_128x4(scales: torch.Tensor) -> torch.Tensor:
+    """Pack a 2D [rows, cols] uint8 scale grid into 1D 128x4-swizzled layout."""
+    rows, cols = scales.shape
+    padded_rows = (rows + 127) // 128 * 128
+    padded_cols = (cols + 3) // 4 * 4
+    padded = torch.zeros(
+        (padded_rows, padded_cols), dtype=torch.uint8, device=scales.device
+    )
+    padded[:rows, :cols] = scales
+    return (
+        padded.reshape(padded_rows // 128, 4, 32, padded_cols // 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .reshape(-1)
+    )
+
+
+def _quantize_mxfp8_swizzled(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize a 2D+ tensor to MXFP8 (float8_e4m3fn + 1D 128x4-swizzled UE8M0 scales).
+
+    Mirrors ``flashinfer.mxfp8_quantize(..., is_sf_swizzled_layout=True)`` bit for bit
+    on finite inputs (block size 32 along the last dimension, round-up UE8M0 scale of
+    ``absmax / 448.0``, round-to-nearest saturating e4m3 conversion).
+    """
+    block = 32
+    orig_shape = x.shape
+    x_2d = x.reshape(-1, orig_shape[-1]).to(torch.float32)
+    rows, cols = x_2d.shape
+    blocks = x_2d.reshape(rows, cols // block, block)
+    block_scale = blocks.abs().amax(dim=-1) / 448.0
+
+    scale_bits = block_scale.contiguous().view(torch.int32)
+    exp = (scale_bits >> 23) & 0xFF
+    mantissa = scale_bits & 0x7FFFFF
+    round_up = (mantissa != 0) & ((exp != 0) | (mantissa > 0x400000))
+    exp = (exp + round_up.to(exp.dtype)).clamp(max=254)
+    scales = torch.where(block_scale > 0, exp, 0).to(torch.uint8)
+
+    inv_scale = torch.ldexp(
+        torch.ones_like(block_scale),
+        127 - scales.to(torch.int32),
+    )
+    inv_scale.masked_fill_(scales == 0, 0.0)
+    quantized = (blocks * inv_scale.unsqueeze(-1)).to(torch.float8_e4m3fn)
+    return quantized.reshape(orig_shape), _swizzle_sf_128x4(scales)
 
 
 def _mm_mxfp8_reference(A, B, a_descale, b_descale):
@@ -1384,6 +1494,37 @@ cast(Any, _bmm_mxfp8_reference)._trace_reference_dependencies = (
 )
 
 
+def _bmm_mxfp8_mxfp8_out_reference(
+    A,
+    B,
+    A_scale,
+    B_scale,
+    dtype=torch.float8_e4m3fn,
+    out_scale=None,
+    out=None,
+):
+    """Reference MXFP8-output BMM: fp32 matmul, round to bf16, then swizzled MXFP8 quantize.
+
+    Rounding to bf16 before quantization mirrors ``epilogue_tma_store_mxfp8`` so finite
+    outputs match bit for bit near block-max boundaries (infinite accumulators differ:
+    the kernel emits NaN while quantization saturates).
+    """
+    del dtype, out_scale, out
+    out_bf16 = _bmm_mxfp8_reference(A, B, A_scale, B_scale, torch.bfloat16)
+    batch, m, n = out_bf16.shape
+    out_q, out_sf = _quantize_mxfp8_swizzled(out_bf16.reshape(batch * m, n))
+    return out_q.reshape(batch, m, n), out_sf
+
+
+cast(Any, _bmm_mxfp8_mxfp8_out_reference)._trace_reference_dependencies = (
+    _e8m0_to_float,
+    _unswizzle_batched_sf_128x4,
+    _bmm_mxfp8_reference,
+    _swizzle_sf_128x4,
+    _quantize_mxfp8_swizzled,
+)
+
+
 def _bmm_bf16_init(
     *,
     batch_size: int,
@@ -1603,16 +1744,123 @@ bmm_mxfp8_trace = TraceTemplate(
 )
 
 
+class _BmmMxfp8OutTraceTemplate(TraceTemplate):
+    """MXFP8-output ``bmm_mxfp8`` writes ``out_scale`` in place and returns ``out`` only."""
+
+    return_outputs = ("out",)
+
+
+def _bmm_mxfp8_mxfp8_out_init(
+    *,
+    batch_size: int,
+    M: int = 384,
+    N: int = 384,
+    K: int = 512,
+    A_scale_size: int = 0,  # derived
+    B_scale_size: int = 0,  # derived
+    out_scale_size: int = 0,  # derived
+    device: str = "cuda",
+    seed: int = 0,
+):
+    """Build inputs for MXFP8-output ``bmm_mxfp8`` (block size 32, swizzled UE8M0 scales).
+
+    Mirrors ``tests/gemm/test_bmm_mxfp8.py``: ``A`` and ``B`` are quantized per batch
+    with 128x4-swizzled scales, and ``out_scale`` is pre-allocated for the 2-D
+    ``[batch_size * M, N]`` contiguous output layout.
+    """
+    del A_scale_size, B_scale_size, out_scale_size
+    torch.manual_seed(seed)
+    a_bf16 = torch.randn(batch_size, M, K, dtype=torch.bfloat16, device=device)
+    b_bf16 = torch.randn(batch_size, N, K, dtype=torch.bfloat16, device=device) * 0.05
+    a_quantized = tuple(
+        _quantize_mxfp8_swizzled(batch_tensor) for batch_tensor in a_bf16.unbind()
+    )
+    b_quantized = tuple(
+        _quantize_mxfp8_swizzled(batch_tensor) for batch_tensor in b_bf16.unbind()
+    )
+    A = torch.stack(tuple(value for value, _ in a_quantized))
+    A_scale = torch.cat(tuple(scale for _, scale in a_quantized))
+    B = torch.stack(tuple(value for value, _ in b_quantized))
+    B_scale = torch.cat(tuple(scale for _, scale in b_quantized))
+    out_rows_padded = (batch_size * M + 127) // 128 * 128
+    out_cols_padded = ((N + 31) // 32 + 3) // 4 * 4
+    out_scale = torch.empty(
+        out_rows_padded * out_cols_padded, dtype=torch.uint8, device=device
+    )
+    return {
+        "A": A,
+        "B": B.transpose(-2, -1),
+        "A_scale": A_scale,
+        "B_scale": B_scale,
+        "dtype": torch.float8_e4m3fn,
+        "out_scale": out_scale,
+    }
+
+
+cast(Any, _bmm_mxfp8_mxfp8_out_init)._trace_init_const_axes = ("N", "K")
+cast(Any, _bmm_mxfp8_mxfp8_out_init)._trace_init_dependencies = (
+    _swizzle_sf_128x4,
+    _quantize_mxfp8_swizzled,
+)
+
+
+bmm_mxfp8_mxfp8_out_trace = _BmmMxfp8OutTraceTemplate(
+    op_type="bmm_mxfp8",
+    name_prefix="bmm_mxfp8_mxfp8_out",
+    description=(
+        bmm_mxfp8_trace.description
+        + " Fused MXFP8 output: writes float8_e4m3fn out and 128x4-swizzled UE8M0 "
+        "out_scale (block size 32 along N, over contiguous [batch_size * M, N])."
+    ),
+    axes={
+        **bmm_mxfp8_trace.axes,
+        "out_scale_size": Var(
+            description="Padded 128x4 scale-buffer length for contiguous [batch_size * M, N] out."
+        ),
+    },
+    inputs=dict(bmm_mxfp8_trace.inputs),
+    outputs={
+        "out": Tensor(
+            ["batch_size", "M", "N"],
+            dtype="float8_e4m3fn",
+            param="out",
+            description="MXFP8 E4M3 output tensor.",
+        ),
+        "out_scale": Tensor(
+            ["out_scale_size"],
+            dtype="uint8",
+            param="out_scale",
+            description="1D 128x4-swizzled UE8M0 block scales for out (block size 32 along N).",
+        ),
+    },
+    tags=list(bmm_mxfp8_trace.tags),
+    reference=_bmm_mxfp8_mxfp8_out_reference,
+    check=_bmm_mxfp8_mxfp8_out_check,
+    init=_bmm_mxfp8_mxfp8_out_init,
+)
+
+
 def bmm_mxfp8_trace_dispatch(**kwargs):
-    """Return the TraceTemplate for a ``bmm_mxfp8`` call. MXFP8 output (``out_scale``) has
-    no template yet, so it resolves to None: tracing records nothing and Trace Apply keeps
-    the original call, since a registered solution cannot fill ``out_scale``."""
+    """Return the TraceTemplate for a ``bmm_mxfp8`` call.
+
+    Selects ``bmm_mxfp8_mxfp8_out_trace`` when ``out_scale`` is given for a
+    contiguous output (or ``out=None``). Non-contiguous ``out`` views (such as
+    ``[M, batch_size, N].transpose(0, 1)``) encode ``out_scale`` over a
+    different 2-D row pitch, so they resolve to ``None`` (skipped by tracing
+    and bypassed by Trace Apply).
+    """
     if kwargs.get("out_scale") is not None:
-        return None
+        out = kwargs.get("out")
+        if isinstance(out, torch.Tensor) and not out.is_contiguous():
+            return None
+        return bmm_mxfp8_mxfp8_out_trace
     return bmm_mxfp8_trace
 
 
-bmm_mxfp8_trace_dispatch.templates = [bmm_mxfp8_trace]  # type: ignore[attr-defined]
+bmm_mxfp8_trace_dispatch.templates = [  # type: ignore[attr-defined]
+    bmm_mxfp8_trace,
+    bmm_mxfp8_mxfp8_out_trace,
+]
 
 
 # ── tinygemm_bf16 (small bf16 GEMM with bias) ────────────────────────────────
