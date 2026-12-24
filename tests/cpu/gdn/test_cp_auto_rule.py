@@ -166,3 +166,16 @@ def test_choose_cp_chunk_len_wave_tail_scope(
         device_name=device_name,
     )
     assert chunk_len == expected
+
+
+@pytest.mark.cpu_only
+def test_choose_cp_chunk_len_short_workload_skips_wave_tail() -> None:
+    # The short-workload balanced length (192) wins; the wave tail would give 128.
+    chunk_len = choose_cp_chunk_len_host(
+        1024,
+        16,
+        188,
+        device_capability=(12, 0),
+        device_name=_RTX_PRO_6000,
+    )
+    assert chunk_len == 192
