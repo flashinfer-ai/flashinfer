@@ -25,12 +25,15 @@ from flashinfer.gdn_decode import (
 
 _CAPABILITY = torch.cuda.get_device_capability() if torch.cuda.is_available() else None
 _IS_SM100 = _CAPABILITY is not None and _CAPABILITY[0] == 10
+_IS_SM8X = _CAPABILITY in ((8, 0), (8, 9))
 _IS_SM120 = _CAPABILITY == (12, 0)
 
 pytestmark = pytest.mark.skipif(
-    not (_IS_SM100 or _IS_SM120), reason="ReplaySSM requires SM100/SM103 or SM120"
+    not (_IS_SM8X or _IS_SM100 or _IS_SM120),
+    reason="ReplaySSM requires SM80, SM89, SM100/SM103 or SM120",
 )
 requires_sm100 = pytest.mark.skipif(not _IS_SM100, reason="tcgen05 requires SM100")
+requires_simt_only = pytest.mark.skipif(_IS_SM100, reason="SIMT-only commit targets")
 requires_sm120 = pytest.mark.skipif(not _IS_SM120, reason="requires SM120")
 
 
@@ -902,18 +905,21 @@ def test_replayssm_commit_noop(batch, backend):
     torch.testing.assert_close(args["checkpoint_state"], before, atol=0, rtol=0)
 
 
-def test_replayssm_rejects_other_architectures(monkeypatch):
-    from flashinfer.gdn_kernels import device_target
+@pytest.mark.parametrize("major,minor", [(8, 6), (9, 0), (12, 1)])
+def test_replayssm_rejects_other_architectures(monkeypatch, major, minor):
+    from flashinfer.gdn_kernels import device_target, gdn_replayssm_spec_fold
 
     args, cache = _inputs()
-    target = device_target.gdn_device_target(args["q"].device)
-    monkeypatch.setattr(
-        device_target,
-        "gdn_device_target",
-        lambda device: target._replace(major=12, minor=1),
+    target = device_target.gdn_device_target(args["q"].device)._replace(
+        major=major, minor=minor
     )
-    with pytest.raises(ValueError, match="SM100/SM103 or SM120"):
+    for module in (device_target, gdn_replayssm_spec_fold):
+        monkeypatch.setattr(module, "gdn_device_target", lambda device: target)
+    with pytest.raises(ValueError, match="ReplaySSM requires"):
         gated_delta_rule_mtp(**args, cache_replayssm=True, **cache)
+    accepts = torch.ones_like(args["initial_state_indices"])
+    with pytest.raises(ValueError, match="ReplaySSM requires"):
+        _commit_single(args, cache, accepts, "auto")
 
 
 @pytest.mark.parametrize(
@@ -974,9 +980,9 @@ def test_replayssm_commit_dispatch(
     assert selected == expected
 
 
-@requires_sm120
+@requires_simt_only
 @pytest.mark.parametrize("backend", ["auto", "simt"])
-def test_replayssm_commit_dispatch_sm120(backend, monkeypatch):
+def test_replayssm_commit_dispatch_simt_only(backend, monkeypatch):
     from flashinfer.gdn_kernels import gdn_replayssm_spec_fold as simt
     from flashinfer.trace.templates.gdn import gdn_replayssm_commit_trace
 
@@ -995,8 +1001,8 @@ def test_replayssm_commit_dispatch_sm120(backend, monkeypatch):
     assert selected == ["simt"]
 
 
-@requires_sm120
-def test_replayssm_commit_rejects_tcgen05_on_sm120():
+@requires_simt_only
+def test_replayssm_commit_rejects_tcgen05_on_simt_only():
     from flashinfer.trace.templates.gdn import gdn_replayssm_commit_trace
 
     args = gdn_replayssm_commit_trace.init(seq_len=8)
