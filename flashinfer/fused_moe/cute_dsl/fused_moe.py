@@ -52,6 +52,7 @@ Example (Wrapper API with CUDA Graph):
 
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
+from functools import partial
 import warnings
 import weakref
 
@@ -1671,7 +1672,11 @@ class CuteDslMoEWrapper:
             For gated W4A4 on SM100/SM103, read up16/gate16 FC1 weights
             and matching scales with the ordinary ``swap_ab=False`` kernel.
             This lets prefill and ``swap_ab=True`` decode share one packed
-            weight tensor. FC2 is unchanged. No repacking is performed.
+            weight tensor without repacking. On SM103 with CUDA graphs
+            enabled, aligned BF16 SwiGLU calls can also use the swap-AB
+            runner for sparse batches. This applies to every call on the
+            graph-enabled wrapper, including eager warmup and capture.
+            Passing an explicit ordinary tactic pins that kernel.
         clamped_relu2_limit : Optional[torch.Tensor]
             Model-wide positive clamp scale ``L`` for
             ``ActivationType.ClampedRelu2``, provided as a one-element float32
@@ -1789,6 +1794,8 @@ class CuteDslMoEWrapper:
 
         self._runner: Optional[CuteDslFusedMoERunner] = None
         self._per_token_runner: Optional[CuteDslFusedMoERunner] = None
+        self._graph_swap_runner: Optional[CuteDslFusedMoERunner] = None
+        self._graph_dense_runner: Optional[CuteDslFusedMoERunner] = None
         self._w4a16_runner: Optional[CuteDslFusedMoEW4A16Runner] = None
         if quant_mode in ("w4a4", "w4a8", "mxfp8"):
             wrapper_ref = weakref.ref(self)
@@ -1804,7 +1811,8 @@ class CuteDslMoEWrapper:
             # Create auto-tuner runner. Use a weak trampoline instead of a bound
             # method so the runner cannot keep CUDA graph resources alive after the
             # wrapper drops out of scope.
-            self._runner = CuteDslFusedMoERunner(
+            make_runner = partial(
+                CuteDslFusedMoERunner,
                 forward_impl=_forward_with_tactic_weak,
                 num_experts=num_experts,
                 top_k=top_k,
@@ -1820,33 +1828,37 @@ class CuteDslMoEWrapper:
                 situ_beta=situ_beta,
                 situ_linear_beta=situ_linear_beta,
                 clamped_relu2_limit=clamped_relu2_limit,
-                use_per_token_activation=False,
                 routing_weights_before_fc2=routing_weights_before_fc2,
                 quant_mode=quant_mode,
+            )
+            self._runner = make_runner(
                 swap_ab=swap_ab,
                 use_swap_ab_weights=use_swap_ab_weights,
+                use_cuda_graph=use_cuda_graph if use_swap_ab_weights else None,
             )
             if quant_mode == "w4a4" and not routing_weights_before_fc2:
-                self._per_token_runner = CuteDslFusedMoERunner(
-                    forward_impl=_forward_with_tactic_weak,
-                    num_experts=num_experts,
-                    top_k=top_k,
-                    num_local_experts=self.num_local_experts,
-                    local_expert_offset=local_expert_offset,
-                    use_fused_finalize=use_fused_finalize,
-                    output_dtype=output_dtype,
-                    enable_pdl=enable_pdl,
-                    activation_type=activation.value,
-                    swiglu_alpha=swiglu_alpha,
-                    swiglu_beta=swiglu_beta,
-                    swiglu_limit=swiglu_limit,
-                    situ_beta=situ_beta,
-                    situ_linear_beta=situ_linear_beta,
-                    clamped_relu2_limit=clamped_relu2_limit,
+                self._per_token_runner = make_runner(
                     use_per_token_activation=True,
-                    quant_mode=quant_mode,
                     swap_ab=swap_ab,
                     use_swap_ab_weights=use_swap_ab_weights,
+                )
+            if (
+                use_swap_ab_weights
+                and use_cuda_graph
+                and get_compute_capability(torch.device(device)) == (10, 3)
+                and activation == ActivationType.Swiglu
+                and situ_beta is None
+                and output_dtype == torch.bfloat16
+                and hidden_size % 256 == 0
+                and intermediate_size % 256 == 0
+            ):
+                self._graph_swap_runner = make_runner(swap_ab=True)
+                # Profile the same default that an untuned graph will capture.
+                gemm = ((256, 256), (2, 1), False)
+                self._graph_dense_runner = make_runner(
+                    use_swap_ab_weights=True,
+                    use_cuda_graph=True,
+                    default_tactic=(256, gemm, gemm),
                 )
 
             if use_cuda_graph and not routing_weights_before_fc2:
@@ -1915,6 +1927,7 @@ class CuteDslMoEWrapper:
         gemm2_use_dynamic_scheduler: bool = True,
         gemm2_raster_along_m: bool = False,
         gemm2_epilogue: Optional[Tuple[int, ...]] = None,
+        swap_ab: bool = False,
         use_swap_ab_weights: bool = False,
         **kwargs,
     ) -> torch.Tensor:
@@ -1969,7 +1982,7 @@ class CuteDslMoEWrapper:
             gemm2_k_steps=gemm2_k_steps,
             gemm1_use_dynamic_scheduler=gemm1_use_dynamic_scheduler,
             gemm2_use_dynamic_scheduler=gemm2_use_dynamic_scheduler,
-            swap_ab=self.swap_ab,
+            swap_ab=swap_ab,
             use_swap_ab_weights=use_swap_ab_weights,
             gemm2_raster_along_m=gemm2_raster_along_m,
             gemm2_epilogue=gemm2_epilogue,
@@ -2149,10 +2162,35 @@ class CuteDslMoEWrapper:
         else:
             raise RuntimeError(f"Unexpected quant_mode {self.quant_mode!r}")
 
-        if self.swap_ab:
-            op_name += "::SwapAB"
+        # Choose before tuning and warmup. Switching on stream capture alone
+        # would miss the warmed kernel and its cached tactic during capture.
+        if (
+            self._graph_swap_runner is not None
+            and runner is self._runner
+            and tactic is None
+            and num_tokens > 0
+            and x_sf is not None
+            and x_sf.device == x.device
+            and x_sf.element_size() == 1
+            and x_sf.numel() == x.shape[0] * (x.shape[1] // 8)
+            and x.is_contiguous()
+            and x_sf.is_contiguous()
+            and x.data_ptr() % 32 == 0
+            and x_sf.data_ptr() % 4 == 0
+        ):
+            # Estimate routed rows per expert without reading device counters.
+            # On SM103 swap-AB wins with sparse tiles. Fusing the reduction
+            # favors the ordinary kernel much earlier than separate finalize.
+            routes = num_tokens * self.top_k
+            if routes <= (16 if self.use_fused_finalize else 128) * self.num_experts:
+                runner = self._graph_swap_runner
+            elif routes > 128 * self.num_experts:
+                runner = self._graph_dense_runner
+
         if runner is None:
             raise RuntimeError(f"{self.quant_mode} runner was not initialized")
+        if self.swap_ab or runner is self._graph_swap_runner:
+            op_name += "::SwapAB"
         recipe_kwargs = _cute_dsl_recipe_kwargs(
             nvfp4_4over6, self.quant_mode, per_token_scale
         )
