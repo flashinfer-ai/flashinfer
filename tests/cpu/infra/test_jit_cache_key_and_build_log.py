@@ -178,7 +178,10 @@ def test_compiler_fingerprint_tracks_resolved_dependencies(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("local_wheel", [False, True])
-def test_compiler_fingerprint_relocated_wheel(tmp_path, monkeypatch, local_wheel):
+@pytest.mark.parametrize("interpreter", ["python", "python3", "python3.11"])
+def test_compiler_fingerprint_relocated_wheel(
+    tmp_path, monkeypatch, local_wheel, interpreter
+):
     from importlib import metadata
 
     from flashinfer.autotuner import _collect_metadata
@@ -189,10 +192,20 @@ def test_compiler_fingerprint_relocated_wheel(tmp_path, monkeypatch, local_wheel
     monkeypatch.setattr(metadata, "distributions", lambda: [dist])
     fingerprint = cute_dsl_core._get_cute_dsl_version
 
-    def install(prefix, *, payload="binary", command="main()", source=None, extra=""):
+    def install(
+        prefix,
+        *,
+        payload="binary",
+        command="main()",
+        source=None,
+        extra="",
+        shebang=None,
+    ):
         files = {
             "torch/lib.so": payload,
-            "../../../bin/torchrun": f"#!/{prefix}/bin/python\n{command}\n",
+            "../../../bin/torchrun": (
+                f"#!/{prefix}/bin/{shebang or interpreter}\n{command}\n"
+            ),
             f"{info}/METADATA": "Name: torch\nVersion: 1.0\n",
             f"{info}/WHEEL": "Wheel-Version: 1.0\n",
             f"{info}/entry_points.txt": "[console_scripts]\ntorchrun = torch:main\n",
@@ -225,6 +238,9 @@ def test_compiler_fingerprint_relocated_wheel(tmp_path, monkeypatch, local_wheel
         assert _collect_metadata()["cutlass_dsl_version"] == portable
         assert install("a", payload="rebuilt")[1] != portable
         assert install("a", command="other()")[1] != portable
+        if interpreter == "python3":
+            assert install("a", shebang="python")[1] != portable
+            assert install("a", shebang="python3 -u")[1] != portable
         for extra in ("malformed\n", "torch/missing.so,,\n"):
             strict, fallback = install("a", extra=extra)
             assert strict == fallback

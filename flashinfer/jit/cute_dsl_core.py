@@ -133,10 +133,29 @@ def _autotune_wheel_provenance(dist, record, direct_url):
             if not path.startswith((info, "../", "/")):
                 has_payload = True
             if path in scripts:
-                # Generated console scripts embed the venv in their shebang.
+                # Generated console scripts embed the install prefix in their shebang.
                 head, sep, body = dist.locate_file(path).read_bytes().partition(b"\n")
-                if sep and head.startswith(b"#!/") and head.endswith(b"/python"):
-                    row[1:] = [hashlib.sha256(body).hexdigest(), str(len(body))]
+                interp = (
+                    re.fullmatch(
+                        rb"/(?:[^\s/]+/)*(?P<exe>python(?:3(?:\.\d+)*)?)"
+                        rb"(?P<args>[ \t]+.*)?",
+                        head[2:],
+                    )
+                    if sep and head.startswith(b"#!/")
+                    else None
+                )
+                if interp:
+                    normalized = (
+                        b"#!"
+                        + interp.group("exe")
+                        + (interp.group("args") or b"")
+                        + b"\n"
+                        + body
+                    )
+                    row[1:] = [
+                        hashlib.sha256(normalized).hexdigest(),
+                        str(len(normalized)),
+                    ]
                     changed = True
             elif direct_url is not None and path == info + "direct_url.json":
                 row[1:] = ["", ""]  # The normalized URL is hashed separately.
