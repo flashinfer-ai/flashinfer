@@ -72,6 +72,15 @@ def _run_pair(m: int, k: int, n: int, alpha_val, chunk_rows: int, seed: int = 42
     return ref, out
 
 
+def _bf16_ulp_diff(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Elementwise BF16 ULP distance between finite tensors (treats +0.0 == -0.0)."""
+    au = a.view(torch.int16).to(torch.int32) & 0xFFFF
+    bu = b.view(torch.int16).to(torch.int32) & 0xFFFF
+    ao = torch.where((au & 0x8000) != 0, 0x10000 - au, au + 0x8000)
+    bo = torch.where((bu & 0x8000) != 0, 0x10000 - bu, bu + 0x8000)
+    return (ao - bo).abs()
+
+
 @pytest.mark.parametrize(
     "m,k,n,chunk_rows",
     [
@@ -101,12 +110,26 @@ def test_bit_exact_vs_sm8x_mm_fp4_runner(m, k, n, chunk_rows, alpha_val):
         assert torch.isfinite(ref).all() and torch.isfinite(out).all(), (
             f"Non-finite output for M={m} K={k} N={n} cr={chunk_rows} alpha={alpha_val}"
         )
-        mismatch = (ref != out).float().mean().item()
-        assert mismatch < 1e-3, (
-            f"Mismatch fraction {mismatch:.4%} >= 0.1% for "
-            f"M={m} K={k} N={n} cr={chunk_rows} alpha={alpha_val}"
-        )
-        torch.testing.assert_close(out.float(), ref.float(), rtol=1.6e-2, atol=1e-3)
+        neq = ref != out
+        cnt = int(neq.sum().item())
+        if cnt:
+            frac = cnt / ref.numel()
+            ulp = _bf16_ulp_diff(ref, out)
+            abs_diff = (ref.float() - out.float()).abs()
+            cancel_tol = 1e-6 * max(abs(alpha_val), 1.0)
+            bad = neq & (ulp > 1) & (abs_diff > cancel_tol)
+            if bad.any() or frac >= 1e-3:
+                pytest.fail(
+                    f"Non-unit alpha check failed for M={m} K={k} N={n} cr={chunk_rows} "
+                    f"alpha={alpha_val}: mismatch={cnt}/{ref.numel()} ({frac:.4%}), "
+                    f"bad={int(bad.sum().item())}, max_ulp={int(ulp.max().item())}, "
+                    f"max_abs={abs_diff.max().item():.6e}, cancel_tol={cancel_tol:.6e}"
+                )
+            print(
+                f"non-unit alpha diff M={m} K={k} N={n} cr={chunk_rows} alpha={alpha_val}: "
+                f"mismatch={cnt}/{ref.numel()} ({frac:.4%}), max_ulp={int(ulp.max().item())}, "
+                f"max_abs={abs_diff.max().item():.6e}"
+            )
 
 
 def test_unaligned_and_noncontiguous_fallback():
@@ -437,6 +460,7 @@ def test_capture_check_uses_input_device(monkeypatch):
         lambda: events.append(("capture", None)) or True,
     )
 
+    # Single-GPU hosts can only verify the enter -> capture -> exit call order here.
     saved_zeros = dict(_zeros_cache)
     try:
         _zeros_cache.clear()
@@ -446,6 +470,7 @@ def test_capture_check_uses_input_device(monkeypatch):
         assert len(runners) == 2
         assert events == [("enter", a.device), ("capture", None), ("exit", a.device)]
     finally:
+        AutoTuner.get().clear_cache()
         _zeros_cache.clear()
         _zeros_cache.update(saved_zeros)
 
@@ -455,80 +480,107 @@ def test_autotuner_selection_and_kernel_launch(tmp_path, monkeypatch):
     cache_file_sm = str(tmp_path / "autotune_cache_sm.json")
     AutoTuner.get().clear_cache()
 
-    k, n = 6656, 39936
-    w_fp4, b_sf = _make_nvfp4(n, k, 601)
-    b_fp4 = w_fp4.t()
-    alpha = torch.tensor([0.5], device="cuda", dtype=torch.float32)
-    w_sf_2d = b_sf.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
+    try:
+        k, n = 6656, 39936
+        w_fp4, b_sf = _make_nvfp4(n, k, 601)
+        b_fp4 = w_fp4.t()
+        alpha = torch.tensor([0.5], device="cuda", dtype=torch.float32)
+        w_sf_2d = b_sf.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
 
-    # Deterministic selection: Sm8xMmFp4DequantCublasRunner wins at M=4096
-    timed_lg = _force_winner_timing(monkeypatch, "Sm8xMmFp4DequantCublasRunner")
-    a_lg, asf_lg = _make_nvfp4(4096, k, 602)
-    asf_lg_2d = asf_lg.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
-    with flashinfer.autotune(True, cache=cache_file_lg, tuning_buckets=(4096,)):
-        out_lg = flashinfer.mm_fp4(
-            a_lg, b_fp4, asf_lg_2d, w_sf_2d, alpha, torch.bfloat16, backend="cute-dsl"
+        # Deterministic selection: Sm8xMmFp4DequantCublasRunner wins at M=4096
+        timed_lg = _force_winner_timing(monkeypatch, "Sm8xMmFp4DequantCublasRunner")
+        a_lg, asf_lg = _make_nvfp4(4096, k, 602)
+        asf_lg_2d = asf_lg.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
+        with flashinfer.autotune(True, cache=cache_file_lg, tuning_buckets=(4096,)):
+            out_lg = flashinfer.mm_fp4(
+                a_lg,
+                b_fp4,
+                asf_lg_2d,
+                w_sf_2d,
+                alpha,
+                torch.bfloat16,
+                backend="cute-dsl",
+            )
+        torch.cuda.synchronize()
+        assert out_lg.shape == (4096, n)
+        assert "Sm8xMmFp4Runner" in timed_lg
+        assert "Sm8xMmFp4DequantCublasRunner" in timed_lg
+
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            out_lg_replay = flashinfer.mm_fp4(
+                a_lg,
+                b_fp4,
+                asf_lg_2d,
+                w_sf_2d,
+                alpha,
+                torch.bfloat16,
+                backend="cute-dsl",
+            )
+            torch.cuda.synchronize()
+        names_lg = [e.key for e in prof.key_averages()]
+        assert any("dequant_nvfp4_128x4_bf16_kernel" in name for name in names_lg), (
+            f"Expected dequant kernel at M=4096, got {names_lg[:10]}"
         )
-    torch.cuda.synchronize()
-    assert out_lg.shape == (4096, n)
-    assert "Sm8xMmFp4Runner" in timed_lg
-    assert "Sm8xMmFp4DequantCublasRunner" in timed_lg
-
-    with torch.profiler.profile(
-        activities=[torch.profiler.ProfilerActivity.CUDA]
-    ) as prof:
-        out_lg_replay = flashinfer.mm_fp4(
-            a_lg, b_fp4, asf_lg_2d, w_sf_2d, alpha, torch.bfloat16, backend="cute-dsl"
+        ref_lg = torch.empty((4096, n), device="cuda", dtype=torch.bfloat16)
+        _runner(False, False, False)(
+            inputs=[
+                a_lg,
+                b_fp4,
+                asf_lg,
+                b_sf,
+                alpha,
+                torch.bfloat16,
+                ref_lg,
+                16,
+                True,
+                None,
+            ],
+            tactic=64,
         )
         torch.cuda.synchronize()
-    names_lg = [e.key for e in prof.key_averages()]
-    assert any("dequant_nvfp4_128x4_bf16_kernel" in name for name in names_lg), (
-        f"Expected dequant kernel at M=4096, got {names_lg[:10]}"
-    )
-    ref_lg = torch.empty((4096, n), device="cuda", dtype=torch.bfloat16)
-    _runner(False, False, False)(
-        inputs=[
-            a_lg,
-            b_fp4,
-            asf_lg,
-            b_sf,
-            alpha,
-            torch.bfloat16,
-            ref_lg,
-            16,
-            True,
-            None,
-        ],
-        tactic=64,
-    )
-    torch.cuda.synchronize()
-    assert torch.equal(out_lg_replay, ref_lg)
+        assert torch.equal(out_lg_replay, ref_lg)
 
-    # Deterministic selection: Sm8xMmFp4Runner wins at M=16 (no dequant kernel)
-    AutoTuner.get().clear_cache()
-    timed_sm = _force_winner_timing(monkeypatch, "Sm8xMmFp4Runner")
-    a_sm, asf_sm = _make_nvfp4(16, k, 603)
-    asf_sm_2d = asf_sm.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
-    with flashinfer.autotune(True, cache=cache_file_sm, tuning_buckets=(16,)):
-        out_sm = flashinfer.mm_fp4(
-            a_sm, b_fp4, asf_sm_2d, w_sf_2d, alpha, torch.bfloat16, backend="cute-dsl"
-        )
-    torch.cuda.synchronize()
-    assert out_sm.shape == (16, n)
-    assert "Sm8xMmFp4Runner" in timed_sm
-    assert "Sm8xMmFp4DequantCublasRunner" in timed_sm
-
-    with torch.profiler.profile(
-        activities=[torch.profiler.ProfilerActivity.CUDA]
-    ) as prof_sm:
-        flashinfer.mm_fp4(
-            a_sm, b_fp4, asf_sm_2d, w_sf_2d, alpha, torch.bfloat16, backend="cute-dsl"
-        )
+        # Deterministic selection: Sm8xMmFp4Runner wins at M=16 (no dequant kernel)
+        AutoTuner.get().clear_cache()
+        timed_sm = _force_winner_timing(monkeypatch, "Sm8xMmFp4Runner")
+        a_sm, asf_sm = _make_nvfp4(16, k, 603)
+        asf_sm_2d = asf_sm.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
+        with flashinfer.autotune(True, cache=cache_file_sm, tuning_buckets=(16,)):
+            out_sm = flashinfer.mm_fp4(
+                a_sm,
+                b_fp4,
+                asf_sm_2d,
+                w_sf_2d,
+                alpha,
+                torch.bfloat16,
+                backend="cute-dsl",
+            )
         torch.cuda.synchronize()
-    names_sm = [e.key for e in prof_sm.key_averages()]
-    assert not any("dequant_nvfp4_128x4_bf16_kernel" in name for name in names_sm), (
-        f"Expected Sm8xMmFp4Runner at M=16, got {names_sm[:10]}"
-    )
+        assert out_sm.shape == (16, n)
+        assert "Sm8xMmFp4Runner" in timed_sm
+        assert "Sm8xMmFp4DequantCublasRunner" in timed_sm
+
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof_sm:
+            flashinfer.mm_fp4(
+                a_sm,
+                b_fp4,
+                asf_sm_2d,
+                w_sf_2d,
+                alpha,
+                torch.bfloat16,
+                backend="cute-dsl",
+            )
+            torch.cuda.synchronize()
+        names_sm = [e.key for e in prof_sm.key_averages()]
+        assert not any(
+            "dequant_nvfp4_128x4_bf16_kernel" in name for name in names_sm
+        ), f"Expected Sm8xMmFp4Runner at M=16, got {names_sm[:10]}"
+    finally:
+        AutoTuner.get().clear_cache()
 
 
 def test_chunk_tactics_helper():
@@ -912,6 +964,7 @@ def test_unwarmed_zeros_capture_keeps_baseline_and_rejects_deq(tmp_path, monkeyp
         tactic=64,
     )
     torch.cuda.synchronize()
+    # Single-GPU hosts can only verify the enter -> capture -> exit call order here.
     saved_zeros = dict(_zeros_cache)
     try:
         _zeros_cache.clear()
@@ -973,5 +1026,6 @@ def test_unwarmed_zeros_capture_keeps_baseline_and_rejects_deq(tmp_path, monkeyp
                     backend="cute-dsl",
                 )
     finally:
+        AutoTuner.get().clear_cache()
         _zeros_cache.clear()
         _zeros_cache.update(saved_zeros)

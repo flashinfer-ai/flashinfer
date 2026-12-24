@@ -46,10 +46,11 @@ __device__ __forceinline__ void restore_nvfp4x8_bf16(uint32_t codes, __nv_bfloat
 // Restores NVFP4 [rows, K/2] with 128x4-swizzled E4M3 block scales (1 scale per 16 values)
 // into contiguous BF16 [rows, K] in standard linear K order.
 // Callers must pass row-aligned slices (row_offset % 128 == 0) so x_sf starts on a 128-row tile.
-__global__ void dequant_nvfp4_128x4_bf16_kernel(const uint8_t* __restrict__ x_fp4,
-                                                const uint8_t* __restrict__ x_sf,
-                                                __nv_bfloat16* __restrict__ out, int64_t rows,
-                                                int64_t kb, int64_t nka) {
+// Internal linkage avoids duplicate-symbol errors if more than one TU includes this header.
+static __global__ void dequant_nvfp4_128x4_bf16_kernel(const uint8_t* __restrict__ x_fp4,
+                                                       const uint8_t* __restrict__ x_sf,
+                                                       __nv_bfloat16* __restrict__ out,
+                                                       int64_t rows, int64_t kb, int64_t nka) {
   const int64_t g = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (g >= kb) return;
   const int64_t g_hi = g >> 2;

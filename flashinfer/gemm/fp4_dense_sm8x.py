@@ -804,7 +804,8 @@ def _dequant_chunk_tactics(k: int, n: int) -> List[int]:
 class Sm8xMmFp4DequantCublasRunner(TunableRunner):
     """SM8x NVFP4 BF16 ``mm_fp4`` candidate: linear BF16 dequantization + cuBLAS BF16 GEMM
     (FP32 compute, ``CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION``; bit-exact vs
-    ``Sm8xMmFp4Runner`` for unit alpha, and within BF16 rounding tolerance for non-unit alpha).
+    ``Sm8xMmFp4Runner`` for unit alpha, and within 1 BF16 ULP for non-unit alpha except
+    near-zero FP32 cancellation bounded by ``1e-6 * max(|alpha|, 1)``).
     Tactic: N-chunk row count (multiple of 128)."""
 
     def __init__(self, disallow_rpr: bool = True):
