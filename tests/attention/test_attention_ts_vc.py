@@ -1256,9 +1256,9 @@ def test_vc_expcast_large_logits():
     k_s[:, 16:48] = 3.171875
     k_s[:, 48:] = 3.125
     v_s = torch.empty((1, 128, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
-    v_s[:, :16] = 1.0
-    v_s[:, 16:48] = -1.0
-    v_s[:, 48:] = 0.5
+    v_s[:, :16] = 2.0
+    v_s[:, 16:48] = 0.5
+    v_s[:, 48:] = 0.125
     ops_s = vc_quantize(k_s, v_s, perm=perm, demean=False)
     w_s = BatchPrefillTSWrapper()
     _plan(

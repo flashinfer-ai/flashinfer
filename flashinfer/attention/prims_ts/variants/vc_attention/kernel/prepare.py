@@ -406,21 +406,23 @@ class VcKvPass1(Shape):
                 mKPerm.iterator.toint(), b, self.rows, h, col0, 2, self.row_bytes
             )
 
-        # Rows past the sequence read token 0 and skip the math, so every load
-        # of a thread is in flight together.
+        # Rows past the sequence clamp to the last token's slot and skip the
+        # math, so every load of a thread is in flight together without
+        # predicated row-offset code (which avoids a ptxas 13.0/13.4 sm_90a
+        # -O2/-O3 CS2R Rd, SRZ + predicated IMAD.WIDE hazard).
         toks = cutlass.Array(Int32, ROWS_PER_THREAD, space=cutlass.AddressSpace.rmem)
         for i in cutlass.range_constexpr(ROWS_PER_THREAD):
-            pos = t * VC_K_BLOCK_SIZE + rg + ROW_GROUPS * i
-            tok = Int32(0)
-            if pos < self.seq_len_kv:
-                tok = pos
-                if cutlass.const_expr(mPerm is not None):
-                    tok = cutlass.inttoptr(
-                        mPerm.iterator.toint()
-                        + (Int64(bh) * self.seq_len_kv + pos) * 4,
-                        mem_space=1,
-                        dtype=Int32,
-                    ).load()
+            pos = cute.math.min(
+                t * VC_K_BLOCK_SIZE + rg + ROW_GROUPS * i,
+                Int32(self.seq_len_kv - 1),
+            )
+            tok = pos
+            if cutlass.const_expr(mPerm is not None):
+                tok = cutlass.inttoptr(
+                    mPerm.iterator.toint() + (Int64(bh) * self.seq_len_kv + pos) * 4,
+                    mem_space=1,
+                    dtype=Int32,
+                ).load()
             toks[i] = tok
         raw = cutlass.Array(
             Int32, ROWS_PER_THREAD * WORDS, space=cutlass.AddressSpace.rmem
@@ -452,10 +454,10 @@ class VcKvPass1(Shape):
             for j in cutlass.range_constexpr(COLS_PER_THREAD):
                 ksum[j] = Float32(0.0)
             for i in cutlass.range_constexpr(ROWS_PER_THREAD):
-                pos = t * VC_K_BLOCK_SIZE + rg + ROW_GROUPS * i
-                kpos = Int32(0)
-                if pos < self.seq_len_kv:
-                    kpos = pos
+                kpos = cute.math.min(
+                    t * VC_K_BLOCK_SIZE + rg + ROW_GROUPS * i,
+                    Int32(self.seq_len_kv - 1),
+                )
                 load_raw(raw, i * WORDS, k_base + Int64(kpos) * self.row_bytes)
             for i in cutlass.range_constexpr(ROWS_PER_THREAD):
                 pos = t * VC_K_BLOCK_SIZE + rg + ROW_GROUPS * i
@@ -886,9 +888,7 @@ class VcQKPass(Shape):
             Int32, ROWS_PER_THREAD * WORDS, space=cutlass.AddressSpace.rmem
         )
         for i in cutlass.range_constexpr(ROWS_PER_THREAD):
-            tok = toks[i]
-            if tok < 0:
-                tok = Int32(0)
+            tok = cute.math.max(toks[i], Int32(0))
             load_raw(raw, i * WORDS, x_base + Int64(tok) * self.row_bytes)
         vals = cutlass.Array(
             Float32,
