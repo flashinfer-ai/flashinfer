@@ -15550,6 +15550,8 @@ def batch_deepgemm_fp8_nt_groupwise(
     masked_m : torch.Tensor
         Masking tensor of shape ``(batch_size,)`` with ``torch.int32`` dtype. Each element
         specifies the effective rows to be multiplied in each group, in ``[0, m]``.
+        Values outside ``[0, m]`` are undefined: the kernel reads the counts on the
+        device (including CUDA graph replays), so the host does not validate them.
         For example, if ``masked_m[i] = j``, then first ``j`` rows in `a[i]` will be multiplied with
         group ``i`` in `b`.
 
