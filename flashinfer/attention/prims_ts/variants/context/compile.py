@@ -65,7 +65,11 @@ from ..sage.layout import (
     SageVSection,
 )
 from ..sage.plan import SagePreparedScales, build_sage_prepared_scales
-from ..vc_attention import VCAttentionConfig, vc_scale_shapes
+from ..vc_attention import (
+    VC_COMPUTE_CAPABILITIES,
+    VCAttentionConfig,
+    vc_scale_shapes,
+)
 from typing import Optional
 
 
@@ -388,7 +392,7 @@ def get_compiled_context(
         enable_pdl=compile_spec.enable_pdl,
         softmax_rescale_threshold_log2=compile_spec.softmax_rescale_threshold_log2,
     )
-    if vc_attention and torch.cuda.get_device_capability(device_index) == (10, 7):
+    if vc_attention and capability not in VC_COMPUTE_CAPABILITIES:
         raise ValueError(
             "vc_config is not supported on SM107, where the dense fp8 kernel runs "
             "the softmax exp2 natively"

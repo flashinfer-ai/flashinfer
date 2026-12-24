@@ -50,17 +50,17 @@ from flashinfer.attention.prims_ts.variants.vc_attention.quantization import (
 )
 
 # VC-Attention runs on SM90, SM100, SM103, and SM120.
-_VC_CAPABILITIES = ((9, 0), (10, 0), (10, 3), (12, 0))
 _REQUIRES_CONTEXT_GPU = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.get_device_capability() not in _VC_CAPABILITIES,
+    or torch.cuda.get_device_capability() not in vca.VC_COMPUTE_CAPABILITIES,
     reason="PrimTS VC-Attention requires SM90, SM100, SM103, or SM120",
 )
 
-# The SM107 plan rejects VC-Attention, so tests that need a VC plan skip there.
+# Plans reject VC-Attention on GPUs outside VC_COMPUTE_CAPABILITIES (e.g. SM107).
 _VC_PLAN_GPU = pytest.mark.skipif(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 7),
-    reason="VC-Attention is off on SM107",
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability() not in vca.VC_COMPUTE_CAPABILITIES,
+    reason="VC-Attention is off on this GPU",
 )
 
 _FP8 = torch.float8_e4m3fn
@@ -73,7 +73,7 @@ _QK8_QUANTIZERS = {
 # INT8 Q/K needs INT8 tensor cores (SM90, SM100, or SM120).
 _INT8_QK_GPU = pytest.mark.skipif(
     torch.cuda.is_available()
-    and torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (12, 0)),
+    and torch.cuda.get_device_capability() not in vca.VC_INT8_QK_COMPUTE_CAPABILITIES,
     reason="INT8 Q/K needs INT8 tensor cores (SM90, SM100, or SM120)",
 )
 # The code type VCAttentionPreprocessor picks on this GPU: INT8 on SM90/SM100/SM120, E4M3 elsewhere.
@@ -678,7 +678,7 @@ def test_vc_run_rejects_mismatched_operands():
     with pytest.raises(ValueError, match="required by a VC plan"):
         wrapper.run(q, ops.k, ops.v)
     plain = BatchPrefillTSWrapper()
-    if torch.cuda.get_device_capability() in ((9, 0), (12, 0)):
+    if torch.cuda.get_device_capability() in vca.VC_NON_TCGEN05_COMPUTE_CAPABILITIES:
         with pytest.raises(NotImplementedError, match="VC-Attention recipe"):
             _plan(plain, batch_size=1, seq_len=1024, num_heads=2, vc_config=None)
     else:
@@ -1059,7 +1059,9 @@ def test_vc_preprocessor_step_schedule():
     )
 
 
-@pytest.mark.parametrize("capability", [(9, 0), (12, 0)], ids=["sm90", "sm120"])
+@pytest.mark.parametrize(
+    "capability", list(vca.VC_NON_TCGEN05_COMPUTE_CAPABILITIES), ids=["sm90", "sm120"]
+)
 def test_vc_non_tcgen05_dispatch_and_validation(monkeypatch, capability):
     """SM90 and SM120 route VC plans for bf16, E4M3 and INT8 Q/K, select
     persistent scheduling above one wave, and reject non-VC plans."""
@@ -1276,7 +1278,7 @@ def test_vc_expcast_large_logits():
 
     # Tiny-scale INT8 Q/K on a partial final tile: padded tail positions must emit
     # exact zero probability even when INT32_MIN * tile_scale is close to zero.
-    if torch.cuda.get_device_capability() in ((9, 0), (10, 0), (12, 0)):
+    if torch.cuda.get_device_capability() in vca.VC_INT8_QK_COMPUTE_CAPABILITIES:
         sk_tail = 130
         perm_tail = torch.arange(sk_tail, device=device, dtype=torch.int32).view(
             1, 1, -1

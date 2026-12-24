@@ -49,12 +49,33 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from ...common.tensors import (
+    SUPPORTED_COMPUTE_CAPABILITIES as _TCGEN05_COMPUTE_CAPABILITIES,
+)
+from ..sage.config import (
+    INT8_QK_COMPUTE_CAPABILITIES as _TCGEN05_INT8_QK_CAPABILITIES,
+)
+
 if TYPE_CHECKING:
     from .quantization import VCAttentionOperands
 
 
 # The head dimension the preparation kernels and the attention plans support.
 VC_HEAD_DIM = 128
+# Compute capabilities served by VC-Attention (non-tcgen05 WGMMA/warp-MMA,
+# full VC support, and INT8 Q/K tensor-core support).
+VC_NON_TCGEN05_COMPUTE_CAPABILITIES = ((9, 0), (12, 0))
+VC_COMPUTE_CAPABILITIES = tuple(
+    sorted(
+        (
+            *VC_NON_TCGEN05_COMPUTE_CAPABILITIES,
+            *(c for c in _TCGEN05_COMPUTE_CAPABILITIES if c != (10, 7)),
+        )
+    )
+)
+VC_INT8_QK_COMPUTE_CAPABILITIES = tuple(
+    sorted((*VC_NON_TCGEN05_COMPUTE_CAPABILITIES, *_TCGEN05_INT8_QK_CAPABILITIES))
+)
 # The K/V tile whose value mean the kernel restores, its only supported size.
 VC_K_BLOCK_SIZE = 128
 # Q tokens per E4M3 Q scale of VC-Attention-QK8, powers of two up to the Q tile.
@@ -191,7 +212,7 @@ def vc_qk8_dtype(device: torch.device | int | str) -> torch.dtype:
     SM100, and SM120, whose tensor cores multiply INT8 codes, and E4M3 on
     SM103 and SM107. VC plans reject SM107, so the E4M3 answer there only
     names the preparation's code type."""
-    if torch.cuda.get_device_capability(device) in ((9, 0), (10, 0), (12, 0)):
+    if torch.cuda.get_device_capability(device) in VC_INT8_QK_COMPUTE_CAPABILITIES:
         return torch.int8
     return torch.float8_e4m3fn
 
@@ -308,6 +329,9 @@ def vc_scale_shapes(
 __all__ = [
     "E4M3_MAX",
     "INT8_QK_MAX",
+    "VC_COMPUTE_CAPABILITIES",
+    "VC_INT8_QK_COMPUTE_CAPABILITIES",
+    "VC_NON_TCGEN05_COMPUTE_CAPABILITIES",
     "vc_qk8_dtype",
     "VC_HEAD_DIM",
     "VC_K_BLOCK_SIZE",

@@ -58,8 +58,11 @@ from .. import (
     vc_repair_kv_len,
 )
 from ....compile_cache import build_and_load_attention_kernel
-from ....device.packing import pack_float2_to_bf16
-from ....device.packing import pack_float4_to_fp8_e4m3
+from ....device.packing import (
+    pack_float2_to_bf16,
+    pack_float4_to_fp8_e4m3,
+    pack_float4_to_int8,
+)
 
 COMPILE_OPTIONS = "--enable-tvm-ffi --opt-level 3"
 THREADS = 256
@@ -181,30 +184,6 @@ def pack_row_fp8(vals, base: cutlass.Constexpr[int], scale_inv: Float32):
             vals[base + 4 * j + 3] * scale_inv,
         )
     return packed.data_ptr().load(count=COLS_PER_THREAD // 4, alignment=8)
-
-
-@cute.jit
-def pack_float4_to_int8(
-    v0: Float32, v1: Float32, v2: Float32, v3: Float32, *, loc=None, ip=None
-) -> Int32:
-    """Round four FP32 values to the nearest INT8, saturating, packed low to high."""
-    return cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .s32 i0, i1, i2, i3;\n"
-        "  .reg .b32 hi;\n"
-        "  cvt.rni.s32.f32 i0, {$r0};\n"
-        "  cvt.rni.s32.f32 i1, {$r1};\n"
-        "  cvt.rni.s32.f32 i2, {$r2};\n"
-        "  cvt.rni.s32.f32 i3, {$r3};\n"
-        "  mov.b32 hi, 0;\n"
-        "  cvt.pack.sat.s8.s32.b32 hi, i3, i2, hi;\n"
-        "  cvt.pack.sat.s8.s32.b32 {$w0}, i1, i0, hi;\n"
-        "}",
-        write_only_types=[Int32],
-        read_only_args=[v0, v1, v2, v3],
-        loc=loc,
-        ip=ip,
-    )
 
 
 @cute.jit

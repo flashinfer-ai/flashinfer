@@ -23,9 +23,17 @@ import torch
 from ...common.paged_kv import validate_native_hnd_tma_strides
 from ...common.quant_output import quant_output_format
 from ...common.scales import GlobalScale
-from ...common.tensors import compact_strides, cuda_device_index
+from ...common.tensors import (
+    SUPPORTED_COMPUTE_CAPABILITIES as TCGEN05_COMPUTE_CAPABILITIES,
+    compact_strides,
+    cuda_device_index,
+)
 from ..sage.config import SageAttentionConfig, validate_sage_recipe
-from ..vc_attention import VCAttentionConfig, vc_repair_kv_len
+from ..vc_attention import (
+    VC_NON_TCGEN05_COMPUTE_CAPABILITIES,
+    VCAttentionConfig,
+    vc_repair_kv_len,
+)
 from typing import Optional
 from typing import TYPE_CHECKING
 
@@ -49,8 +57,9 @@ SUPPORTED_DTYPES = (
     torch.bfloat16,
     torch.float8_e4m3fn,
 )
-TCGEN05_COMPUTE_CAPABILITIES = ((10, 0), (10, 3), (10, 7))
-SUPPORTED_COMPUTE_CAPABILITIES = ((9, 0), *TCGEN05_COMPUTE_CAPABILITIES, (12, 0))
+SUPPORTED_COMPUTE_CAPABILITIES = tuple(
+    sorted((*TCGEN05_COMPUTE_CAPABILITIES, *VC_NON_TCGEN05_COMPUTE_CAPABILITIES))
+)
 INT32_MAX = 2**31 - 1
 CUDA_GRID_YZ_MAX = 65_535
 CONTEXT_KV_TILE_N = 128

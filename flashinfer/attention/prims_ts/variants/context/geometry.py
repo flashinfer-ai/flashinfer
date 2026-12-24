@@ -53,7 +53,10 @@ from .validation import (
 )
 from ..sage.config import SageAttentionConfig, validate_int8_qk_device
 from ..sage.layout import SageScaleLayout
-from ..vc_attention import VCAttentionConfig
+from ..vc_attention import (
+    VC_NON_TCGEN05_COMPUTE_CAPABILITIES,
+    VCAttentionConfig,
+)
 from typing import Literal, Optional
 
 
@@ -810,7 +813,8 @@ def resolve_context_plan_geometry(
     # SM90 and SM120 support INT8 Q/K for VC-Attention.
     if not (
         sage is None
-        and torch.cuda.get_device_capability(device_index) in ((9, 0), (12, 0))
+        and torch.cuda.get_device_capability(device_index)
+        in VC_NON_TCGEN05_COMPUTE_CAPABILITIES
     ):
         validate_int8_qk_device(qk_dtype, device_index)
     return geometry
