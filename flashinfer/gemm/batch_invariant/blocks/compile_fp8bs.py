@@ -3,7 +3,7 @@
 """Compile wrapper for FlashInfer's dense block-scale fp8 GEMM kernel (the class ``gemm.e4m3.kblock128``): one TVM-FFI
 object per (compile-time knobs, output format) with dynamic M, N, K, the persistent grid, swizzle size and raster order
 Int32 arguments of the call (``blocks/scheduler.py``); cache module ``batch_invariant_gemm_fp8_blockscale`` in
-FlashInfer's CuTe-DSL disk cache. :func:`flashinfer.gemm_fp8_nt_groupwise` with ``batch_invariant=True`` runs cuDNN's
+FlashInfer's CuTe-DSL disk cache. :func:`flashinfer.gemm.gemm_fp8_nt_groupwise` with ``batch_invariant=True`` runs cuDNN's
 batch-invariant plan of the class and does not call this wrapper. Operand conventions:
 A (M, K) and B (N, K) e4m3 with K contiguous (the NT operator's row-major weight), SFA (M, K / 128) and SFB
 (ceil(N / 128), K / 128) fp32 with any strides (the ``K`` and ``MN`` scale layouts are one kernel), C (M, N) N-major in
