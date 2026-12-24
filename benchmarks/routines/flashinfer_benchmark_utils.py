@@ -1325,7 +1325,7 @@ routine_cc_to_supported_backends = {
         "12.0": ["cutlass"],
         "12.1": ["cutlass"],
     },
-    # deepgemm = batch_deepgemm_fp8_nt_groupwise flashinfer/gemm/gemm_base.py; cute-dsl =
+    # deepgemm / cute = batch_deepgemm_fp8_nt_groupwise flashinfer/gemm/gemm_base.py; cute-dsl =
     # grouped_gemm_nt_masked (gemm/kernels/grouped_gemm_masked_wrapper.py:
     # SM100/103 and SM107 kernels, SM110 rejected); cutile = masked_bmm
     # flashinfer/gemm/gemm_base.py (bf16) / masked_scaled_bmm (block-scaled, no SM90).
@@ -1339,7 +1339,7 @@ routine_cc_to_supported_backends = {
         "10.3": ["deepgemm", "cute-dsl", "cutile"],
         "10.7": ["deepgemm", "cute-dsl"],
         "11.0": ["cutile"],
-        "12.0": ["cutile"],
+        "12.0": ["cute", "cutile"],
         "12.1": ["cutile"],
     },
     # cudnn = grouped_mm_{bf16,fp8,mxfp8,fp4} flashinfer/grouped_mm/core.py,174,308,452

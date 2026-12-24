@@ -13,8 +13,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Tests for the cute SM120 FP8 float-scale zero-padding MoE GEMM entry
-(:func:`flashinfer.grouped_mm.moe_gemm_fp8_nt_groupwise`).
+Tests for the CuTe SM120 FP8 float-scale packed and masked MoE GEMMs.
 """
 
 import math
@@ -24,6 +23,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from flashinfer.gemm import batch_deepgemm_fp8_nt_groupwise
 from flashinfer.grouped_mm import moe_gemm_fp8_nt_groupwise
 from flashinfer.grouped_mm.cute_sm120_fp8_groupwise.core import (
     _CuteSm120Fp8MoeRunner,
@@ -32,6 +32,7 @@ from flashinfer.grouped_mm.cute_sm120_fp8_groupwise.core import (
 )
 from flashinfer.testing.utils import per_block_cast_to_fp8, per_token_cast_to_fp8
 from flashinfer.utils import is_sm120a_supported
+from tests.utils.test_helpers.pdl import late_store
 
 CALC_DIFF_THRESHOLD = 1e-3
 # Gated (fused SwiGLU) uses a looser tolerance: the fp8 GEMM output is 2N (gate+up),
@@ -43,6 +44,76 @@ GATED_CALC_DIFF_THRESHOLD = 2e-3
 def skip_if_not_sm120():
     if not (torch.cuda.is_available() and is_sm120a_supported(torch.device("cuda"))):
         pytest.skip("cute SM120 FP8 groupwise GEMM requires SM120a")
+
+
+@pytest.mark.parametrize("expected_m", [4, 128])
+def test_masked_fp8_replay_uses_live_rows(expected_m):
+    skip_if_not_sm120()
+    torch.manual_seed(1762)
+    g, m, n, k = 4, 132, 256, 384
+    fp8 = torch.float8_e4m3fn
+    a = torch.randint(-2, 3, (g, m, k), device="cuda").to(fp8)
+    b = torch.randint(-2, 3, (g, n, k), device="cuda").to(fp8)
+    # Exact products with non-power-of-two scales and distinct N/K block counts.
+    sa = torch.randint(1, 5, (g, m, k // 128), device="cuda").float() / 4
+    sb = torch.randint(1, 5, (g, n // 128, k // 128), device="cuda").float() / 4
+    a_ref = a.float() * sa.repeat_interleave(128, dim=2)
+    b_ref = b.float() * sb.repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
+    ref = (a_ref @ b_ref.mT).bfloat16()
+    out = torch.empty_like(ref)
+    rows = torch.zeros(g, dtype=torch.int32, device="cuda")
+
+    def run():
+        return batch_deepgemm_fp8_nt_groupwise(
+            a, b, sa, sb, rows, expected_m, out=out, backend="cute"
+        )
+
+    assert run() is out
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    # Changing the mask must work without recapture, even above expected_m.
+    for counts in ([0, 1, 9, m], [129, 33, 0, 2]):
+        rows.copy_(torch.tensor(counts, device="cuda", dtype=torch.int32))
+        out.fill_(float("nan"))
+        graph.replay()
+        for i, count in enumerate(counts):
+            torch.testing.assert_close(out[i, :count], ref[i, :count], rtol=0, atol=0)
+
+    # Native strides avoid an intervening scale copy that would hide an early
+    # read of the count after the producer releases dependent launches.
+    sa, sb = sa.mT.contiguous().mT, sb.mT.contiguous().mT
+    rows.zero_()
+    out.fill_(float("nan"))
+    late_store(rows[:1], 37)
+    run()
+    torch.testing.assert_close(out[0, :37], ref[0, :37], rtol=0, atol=0)
+
+
+def test_masked_fp8_trace_preserves_cute_backend():
+    op = batch_deepgemm_fp8_nt_groupwise
+    inputs = op.fi_init(
+        batch_size=2, M_max=4, N=256, K=384, backend="cute", device="cpu"
+    )
+    assert inputs["backend"] == "cute"
+    definition = op.fi_trace(**inputs)
+    assert "backend:cute" in definition["tags"]
+    assert (
+        definition["name"] != op.fi_trace(**{**inputs, "backend": "deepgemm"})["name"]
+    )
+
+    # Replay the exported check with an empty expert and a partial tile.
+    namespace = {}
+    exec(definition["check"], namespace)
+    check = namespace["_batch_cute_fp8_nt_groupwise_check"]
+    counts = torch.tensor([0, 2], dtype=torch.int32)
+    ref = torch.zeros(2, 4, 256, dtype=torch.bfloat16)
+    out = torch.full_like(ref, float("nan"))
+    out[1, :2] = 0
+    assert check([ref], [out], masked_m=counts)
+    assert not check(ref, out)
+    out[1, 1, 0] = float("nan")
+    assert not check(ref, out, masked_m=counts)
 
 
 def calc_diff(x: torch.Tensor, y: torch.Tensor) -> float:
