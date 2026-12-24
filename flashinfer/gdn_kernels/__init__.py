@@ -148,7 +148,19 @@ except (ImportError, RuntimeError):
     cp_delta_rule_dsl_sm90 = None  # type: ignore
     cp_delta_rule_dsl_sm120 = None  # type: ignore
 
+try:
+    from .gdn_decode_mtp_replay import (
+        gdn_mtp_verify_log,
+        gdn_mtp_commit_prefix_replay,
+        recommend_mtp_commit_mode,
+    )
+except ImportError:
+    gdn_mtp_verify_log = gdn_mtp_commit_prefix_replay = recommend_mtp_commit_mode = None
+
 __all__ = [
+    "gdn_mtp_verify_log",
+    "gdn_mtp_commit_prefix_replay",
+    "recommend_mtp_commit_mode",
     "gated_delta_rule",
     "gated_delta_rule_mtp",
     "gated_delta_rule_mtp_ucache",
