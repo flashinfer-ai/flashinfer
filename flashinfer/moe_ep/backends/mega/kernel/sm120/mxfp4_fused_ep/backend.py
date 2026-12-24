@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
+import torch.distributed as dist
 
 from ......config import BootstrapConfig, FleetParams
 from ......core.kernel.base import MegaKernelBackend
@@ -169,15 +170,37 @@ class Sm120Mxfp4FusedEpMegaKernelBackend(MegaKernelBackend):
         cap = fleet_params.max_tokens_per_rank
         hidden = fleet_params.token_hidden_size
         x_row = hidden if config.activation == "mxfp8" else (hidden // 2)
-        output = torch.empty((cap, hidden), dtype=torch.bfloat16, device=device)
-        x_buf = torch.empty((cap, x_row), dtype=torch.uint8, device=device)
-        x_sf_buf = torch.empty((cap, hidden // 32), dtype=torch.uint8, device=device)
-        topk_ids_buf = torch.empty(
-            (cap, config.top_k), dtype=torch.int64, device=device
-        )
-        topk_weights_buf = torch.empty(
-            (cap, config.top_k), dtype=torch.float32, device=device
-        )
+        agree = torch.ones(1, dtype=torch.int64, device=device)
+        output: Optional[torch.Tensor] = None
+        x_buf: Optional[torch.Tensor] = None
+        x_sf_buf: Optional[torch.Tensor] = None
+        topk_ids_buf: Optional[torch.Tensor] = None
+        topk_weights_buf: Optional[torch.Tensor] = None
+        try:
+            output = torch.empty((cap, hidden), dtype=torch.bfloat16, device=device)
+            x_buf = torch.empty((cap, x_row), dtype=torch.uint8, device=device)
+            x_sf_buf = torch.empty(
+                (cap, hidden // 32), dtype=torch.uint8, device=device
+            )
+            topk_ids_buf = torch.empty(
+                (cap, config.top_k), dtype=torch.int64, device=device
+            )
+            topk_weights_buf = torch.empty(
+                (cap, config.top_k), dtype=torch.float32, device=device
+            )
+        except Exception:
+            agree.zero_()
+        if self.ep_world_size > 1 and dist.is_initialized():
+            dist.all_reduce(agree, op=dist.ReduceOp.MIN, group=self._ep_comm_group)
+        if int(agree.item()) == 0:
+            raise RuntimeError(
+                f"{KERNEL_NAME}: workspace buffer allocation failed on >=1 EP rank"
+            )
+        assert output is not None
+        assert x_buf is not None
+        assert x_sf_buf is not None
+        assert topk_ids_buf is not None
+        assert topk_weights_buf is not None
         layer = UnifiedFusedEpLayer(
             group=self._ep_comm_group,
             num_experts=fleet_params.num_experts,

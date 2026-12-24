@@ -1667,7 +1667,6 @@ class TpMoELayer:
         if torch.cuda.is_available():
             torch.cuda.synchronize(self.device)
         if self._hier_handle is not None:
-            torch.cuda.synchronize(self.device)
             if dist.is_initialized():
                 dist.barrier(group=self.group)
             # Phase 1: close all imported peer IPC handles & collectively check status BEFORE freeing p2p_local

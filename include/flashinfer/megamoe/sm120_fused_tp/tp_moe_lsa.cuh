@@ -914,7 +914,17 @@ __global__ void __launch_bounds__(kThreads, TPMOE_V4_MIN_BLOCKS) tp_moe_v4_kerne
             size_t(ep & 1) * W * TCAP * H};
   }
   __syncthreads();
-  if (!s_ok) return;
+  if (!s_ok) {
+    if (a.out != nullptr && a.T > 0) {
+      const size_t total = size_t(a.T) * size_t(H);
+      const __nv_bfloat16 qnan = __ushort_as_bfloat16(0x7FC0u);
+      for (size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+           idx += size_t(gridDim.x) * blockDim.x) {
+        a.out[idx] = qnan;
+      }
+    }
+    return;
+  }
 
   int* const ctr = a.ctr;
   Map* const gmap = a.gmap;
