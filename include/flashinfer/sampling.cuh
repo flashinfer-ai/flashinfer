@@ -2445,7 +2445,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
 
   uint32_t pos = num_speculative_tokens;
   for (uint32_t i = 0; i < num_speculative_tokens; ++i) {
-    IdType draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
+    IdType draft_id = draft_token_ids[static_cast<size_t>(row_idx) * num_speculative_tokens + i];
     float
         q = target_probs[(static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + i) * d +
                          draft_id],
@@ -2453,7 +2453,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     float u = curand_uniform(&curand_state);
     if (u * p < q) {
       // accept the draft models output
-      output_token_ids[row_idx * (num_speculative_tokens + 1) + i] = draft_id;
+      output_token_ids[static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + i] = draft_id;
     } else {
       pos = i;
       break;
@@ -2463,7 +2463,7 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
   uint32_t emitted_token_num = pos;
   uint32_t accepted_token_num = pos;
   for (uint32_t i = pos; i < num_speculative_tokens; ++i) {
-    int draft_id = draft_token_ids[row_idx * num_speculative_tokens + i];
+    int draft_id = draft_token_ids[static_cast<size_t>(row_idx) * num_speculative_tokens + i];
     float
         q = target_probs[(static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + i) * d +
                          draft_id],
@@ -2562,13 +2562,13 @@ __global__ FLASHINFER_SAMPLING_LAUNCH_BOUNDS(BLOCK_THREADS) void ChainSpeculativ
     sampled_id = temp_storage.last_valid_id;
   }
   // set the first rejected token
-  output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = sampled_id;
+  output_token_ids[static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + pos] = sampled_id;
   // move to the next token
   pos++;
 
   // pad remaining tokens with -1
   for (; pos < num_speculative_tokens + 1; ++pos) {
-    output_token_ids[row_idx * (num_speculative_tokens + 1) + pos] = -1;
+    output_token_ids[static_cast<size_t>(row_idx) * (num_speculative_tokens + 1) + pos] = -1;
   }
 }
 
