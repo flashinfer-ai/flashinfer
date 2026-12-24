@@ -200,12 +200,24 @@ def test_compiler_fingerprint_relocated_wheel(
         source=None,
         extra="",
         shebang=None,
+        args="",
+        wrapper=False,
+        script=None,
     ):
+        exe = f"/{prefix}/bin/{shebang or interpreter}"
+        if script is None:
+            if wrapper:
+                # distlib's shell launcher for spaced or overlong interpreter paths.
+                if " " in exe:
+                    exe = f'"{exe}"'
+                script = (
+                    f"#!/bin/sh\n'''exec' {exe}{args} \"$0\" \"$@\"\n' '''\n{command}\n"
+                )
+            else:
+                script = f"#!{exe}{args}\n{command}\n"
         files = {
             "torch/lib.so": payload,
-            "../../../bin/torchrun": (
-                f"#!/{prefix}/bin/{shebang or interpreter}\n{command}\n"
-            ),
+            "../../../bin/torchrun": script,
             f"{info}/METADATA": "Name: torch\nVersion: 1.0\n",
             f"{info}/WHEEL": "Wheel-Version: 1.0\n",
             f"{info}/entry_points.txt": "[console_scripts]\ntorchrun = torch:main\n",
@@ -241,6 +253,35 @@ def test_compiler_fingerprint_relocated_wheel(
         if interpreter == "python3":
             assert install("a", shebang="python")[1] != portable
             assert install("a", shebang="python3 -u")[1] != portable
+        # distlib's /bin/sh launcher for spaced and overlong interpreter paths.
+        long_prefix = "p" * 200
+        strict, launcher = install("a", wrapper=True, args=" -u")
+        assert launcher == install("a", args=" -u")[1]
+        for prefix in (long_prefix, "prefix with space"):
+            relocated_strict, relocated = install(prefix, wrapper=True, args=" -u")
+            assert relocated == launcher and relocated_strict != relocated
+        # An overlong plain shebang normalizes to the same fingerprint.
+        assert install(long_prefix)[1] == portable
+        # distlib quotes the executable only when its path contains spaces.
+        assert install("a", wrapper=True)[1] != launcher
+        if interpreter == "python3":
+            assert (
+                install("a", wrapper=True, args=" -u", shebang="python")[1] != launcher
+            )
+        for script in (
+            "#!/bin/sh\necho {prefix}\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/pypy3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"{prefix}/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3\" \"$0\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3 -u\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}\"b/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3\" \"$0\" \"$@\"\n' '''",
+            "#!/bin/bash\n'''exec' \"/{prefix}/bin/python3\" \"$0\" \"$@\"\n' '''\nmain()\n",
+            "#!/bin/sh\n'''exec' \"/{prefix}/bin/python3\" \"$0\" \"$@\"\n' ''\nmain()\n",
+        ):
+            _, first = install("a", script=script.format(prefix="a"))
+            _, second = install("different", script=script.format(prefix="different"))
+            assert first != second
         for extra in ("malformed\n", "torch/missing.so,,\n"):
             strict, fallback = install("a", extra=extra)
             assert strict == fallback

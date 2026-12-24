@@ -144,6 +144,7 @@ def _autotune_wheel_provenance(dist, record, direct_url):
                     if sep and head.startswith(b"#!/")
                     else None
                 )
+                normalized = None
                 if interp:
                     normalized = (
                         b"#!"
@@ -152,6 +153,42 @@ def _autotune_wheel_provenance(dist, record, direct_url):
                         + b"\n"
                         + body
                     )
+                elif sep and head == b"#!/bin/sh":
+                    # distlib writes a shell launcher when the interpreter path
+                    # has spaces or exceeds the shebang length limit:
+                    #   #!/bin/sh
+                    #   '''exec' "<prefix>/bin/python3.11" <args> "$0" "$@"
+                    #   ' '''
+                    # Normalize it like the plain form above; keep unknown forms.
+                    lines = body.split(b"\n", 2)
+                    exec_args = (
+                        lines[0][len(b"'''exec' ") : -len(b' "$0" "$@"')]
+                        if len(lines) == 3
+                        and lines[1] == b"' '''"
+                        and lines[0].startswith(b"'''exec' ")
+                        and lines[0].endswith(b' "$0" "$@"')
+                        else None
+                    )
+                    wrapper = (
+                        re.fullmatch(
+                            rb'"/(?:[^"\r\n/]+/)*(?P<qexe>python(?:3(?:\.\d+)*)?)"'
+                            rb"(?P<qargs>[ \t][^\r\n]*)?"
+                            rb"|/(?:[^\s\"/]+/)*(?P<exe>python(?:3(?:\.\d+)*)?)"
+                            rb"(?P<args>[ \t][^\r\n]*)?",
+                            exec_args,
+                        )
+                        if exec_args is not None
+                        else None
+                    )
+                    if wrapper:
+                        normalized = (
+                            b"#!"
+                            + (wrapper.group("qexe") or wrapper.group("exe"))
+                            + (wrapper.group("qargs") or wrapper.group("args") or b"")
+                            + b"\n"
+                            + lines[2]
+                        )
+                if normalized is not None:
                     row[1:] = [
                         hashlib.sha256(normalized).hexdigest(),
                         str(len(normalized)),
