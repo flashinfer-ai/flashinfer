@@ -6,7 +6,7 @@ import re
 import pytest
 import torch
 
-from flashinfer import BatchAttentionWithAttentionSinkWrapper, prefill
+from flashinfer import BatchAttentionWithAttentionSinkWrapper, aot, prefill
 from flashinfer.jit import core
 from flashinfer.jit import env as jit_env
 from flashinfer.jit.attention import modules as attention_modules
@@ -285,20 +285,24 @@ def test_attention_sink_wrapper_uri_names_every_codegen_parameter():
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("backend", ["fa2", "fa3"])
+@pytest.mark.parametrize(
+    "backend,kv_dtype",
+    [("fa2", None), ("fa2", torch.float8_e4m3fn), ("fa3", None)],
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("pos_encoding_mode", ["NONE", "ROPE_LLAMA", "ALIBI"])
 @pytest.mark.parametrize("window_left", [-1, 128])
 def test_attention_sink_wrapper_requests_aot_module(
-    monkeypatch, backend, dtype, pos_encoding_mode, window_left
+    monkeypatch, backend, kv_dtype, dtype, pos_encoding_mode, window_left
 ):
+    kv_dtype = kv_dtype or dtype
     # aot.py prebuilds the sink modules with gen_batch_prefill_attention_sink_module;
     # the wrapper only loads them if it requests the same module under the same name.
     _, jit_args, jit_kwargs = BatchAttentionWithAttentionSinkWrapper._sink_jit_args(
         torch.device("cpu"),
         backend,
         dtype,
-        dtype,
+        kv_dtype,
         64,
         64,
         window_left,
@@ -312,7 +316,7 @@ def test_attention_sink_wrapper_requests_aot_module(
     generator_request = attention_modules.gen_batch_prefill_attention_sink_module(
         backend,
         dtype,
-        dtype,
+        kv_dtype,
         dtype,
         torch.int32,
         64,
@@ -323,6 +327,42 @@ def test_attention_sink_wrapper_requests_aot_module(
     wrapper_request.apply_defaults()
     generator_request.apply_defaults()
     assert wrapper_request.arguments == generator_request.arguments
+
+
+@pytest.mark.cpu_only
+def test_attention_sink_aot_list_covers_wrapper_requests(generated_sources):
+    f16_dtypes = [torch.float16, torch.bfloat16]
+    prebuilt = {
+        spec.name
+        for spec in aot.gen_attention(
+            f16_dtypes,
+            [torch.float8_e4m3fn],
+            fa2_head_dim_=[],
+            fa3_head_dim_=[],
+            use_sliding_window_=[False, True],
+            use_logits_soft_cap_=[False],
+            has_sm90=True,
+            has_sm100=False,
+            has_sm103=False,
+            has_sm107=False,
+            has_sm110=False,
+            add_gemma=False,
+            add_oai_oss=True,
+        )
+    }
+    requested = {
+        BatchAttentionWithAttentionSinkWrapper._sink_jit_args(
+            torch.device("cpu"), backend, dtype, kv_dtype, 64, 64, window_left
+        )[1][0]
+        for dtype in f16_dtypes
+        for backend, kv_dtype in [
+            ("fa2", dtype),
+            ("fa2", torch.float8_e4m3fn),
+            ("fa3", dtype),
+        ]
+        for window_left in [-1, 128]
+    }
+    assert requested <= prebuilt
 
 
 @pytest.mark.cpu_only
