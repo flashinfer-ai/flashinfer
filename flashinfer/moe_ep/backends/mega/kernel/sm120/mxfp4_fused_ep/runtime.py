@@ -2109,13 +2109,11 @@ class UnifiedFusedEpLayer:
     def destroy(self) -> None:
         if self._closed:
             return
-        try:
-            if torch.cuda.is_available():
-                torch.cuda.synchronize(self.device)
-            if dist.is_initialized():
-                dist.barrier(group=self.group)
-            self.ext.destroy_session(self.handle)
-            if dist.is_initialized():
-                dist.barrier(group=self.group)
-        finally:
-            self._closed = True
+        if torch.cuda.is_available():
+            torch.cuda.synchronize(self.device)
+        if dist.is_initialized():
+            dist.barrier(group=self.group)
+        self.ext.destroy_session(self.handle)
+        self._closed = True
+        if dist.is_initialized():
+            dist.barrier(group=self.group)

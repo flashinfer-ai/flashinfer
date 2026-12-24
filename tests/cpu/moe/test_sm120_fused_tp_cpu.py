@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import types
+from unittest import mock
 from typing import Any
 
 import pytest
@@ -189,15 +190,16 @@ def test_tp_destroy_state_machine_and_w4a8_fastpath_agreement() -> None:
             RuntimeError("simulated ipc close failure")
         )
     )
-    with pytest.raises(RuntimeError, match="simulated ipc close failure"):
-        layer.destroy()
-    assert layer._closed is False and layer._closing is True
-    with pytest.raises(RuntimeError, match="closed or closing"):
-        layer.forward(None, None, None, None)
+    with mock.patch("torch.cuda.synchronize", lambda _dev=None: None):
+        with pytest.raises(RuntimeError, match="simulated ipc close failure"):
+            layer.destroy()
+        assert layer._closed is False and layer._closing is True
+        with pytest.raises(RuntimeError, match="closed or closing"):
+            layer.forward(None, None, None, None)
 
-    # Retry destroy after clearing failure completes cleanly
-    layer._hier_handle = None
-    layer.destroy()
+        # Retry destroy after clearing failure completes cleanly
+        layer._hier_handle = None
+        layer.destroy()
     assert layer._closed is True and layer._closing is False
     with pytest.raises(RuntimeError, match="closed or closing"):
         layer.forward(None, None, None, None)
