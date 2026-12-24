@@ -85,7 +85,7 @@ void softmax(TensorView workspace_buffer, TensorView logits, TensorView output,
 void sampling_from_logits(TensorView logits, TensorView output, Optional<TensorView> maybe_indices,
                           bool deterministic, Optional<TensorView> maybe_seed_arr,
                           uint64_t seed_val, Optional<TensorView> maybe_offset_arr,
-                          uint64_t offset_val) {
+                          uint64_t offset_val, Optional<TensorView> maybe_workspace) {
   CHECK_INPUT(logits);
   CHECK_DIM(2, logits);  // logits: (batch_size, vocab_size)
   CHECK_MAYBE_INPUT_TYPES(maybe_indices, dl_int32, dl_int64);
@@ -95,6 +95,17 @@ void sampling_from_logits(TensorView logits, TensorView output, Optional<TensorV
 
   unsigned int batch_size = output.size(0);
   unsigned int vocab_size = logits.size(1);
+
+  void* workspace_ptr = nullptr;
+  size_t workspace_bytes = 0;
+  if (maybe_workspace.has_value()) {
+    const auto& workspace = maybe_workspace.value();
+    CHECK_INPUT(workspace);
+    CHECK_DIM(1, workspace);
+    CHECK_DEVICE(workspace, logits);
+    workspace_ptr = workspace.data_ptr();
+    workspace_bytes = get_element_size(workspace) * workspace.size(0);
+  }
 
   ffi::CUDADeviceGuard device_guard(logits.device().device_id);
   auto stream = get_stream(logits.device());
@@ -110,7 +121,7 @@ void sampling_from_logits(TensorView logits, TensorView output, Optional<TensorV
         seed_val,
         maybe_offset_arr.has_value() ? static_cast<uint64_t*>(maybe_offset_arr.value().data_ptr())
                                      : nullptr,
-        offset_val, stream, rng_strides.seed, rng_strides.offset);
+        offset_val, stream, rng_strides.seed, rng_strides.offset, workspace_ptr, workspace_bytes);
     TVM_FFI_ICHECK(status == cudaSuccess)
         << "SamplingFromLogits failed with error code " << cudaGetErrorString(status);
     return true;
