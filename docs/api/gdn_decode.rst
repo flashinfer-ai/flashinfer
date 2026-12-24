@@ -121,8 +121,8 @@ capture, and keep the state alive as long as a graph that reads it.
 
     localize_gdn_decode_state
 
-ReplaySSM speculative verification (SM100/SM103, SM120)
--------------------------------------------------------
+ReplaySSM speculative verification
+----------------------------------
 
 Use ``gated_delta_rule_mtp(cache_replayssm=True, disable_state_update=True)``
 with FP32 128x128 checkpoints. For each layer, pass contiguous views into
@@ -138,8 +138,12 @@ The next verify overwrites the raw windows; no circular cache or deferred
 state update is retained between rounds. Use identical Q/K normalization
 settings for verify and commit.
 
-Verify has a TF32 tensor-core specialization on each architecture. Both
-require T=4..8, B=1..256, BF16 output, int32 indices, contiguous FP32
+SM80, SM86 and SM89 use the FP32 MTP verify kernel and SIMT commit. This
+support is limited to ReplaySSM and does not extend standard MTP or tree
+verification.
+
+SM100/SM103 and SM120 have TF32 verify specializations. Both require
+T=4..8, B=1..256, BF16 output, int32 indices, contiguous FP32
 checkpoints and normalized Q/K; other supported inputs use the FP32 MTP
 fallback. TF32 contraction changes numerical reduction precision, so outputs
 need not be bitwise equal to the fallback. See the API docstrings for shape,
@@ -159,6 +163,6 @@ SIMT. Explicit ``backend="tcgen05"`` supports T=4..8 and, with tracking, writes
 the FP32 snapshots in a SIMT pass before the TF32 fold. The heuristic uses
 tensor metadata, not device-resident accepted lengths; short accepted prefixes
 may favor ``backend="simt"``. SIMT also retains FP32 contractions when
-checkpoint accuracy is preferred over tensor-core throughput. On SM120, commit
-always uses the FP32 SIMT kernel: ``auto`` resolves to ``simt`` and explicit
-``backend="tcgen05"`` is rejected.
+checkpoint accuracy is preferred over tensor-core throughput. On SM80, SM86,
+SM89 and SM120, commit always uses the FP32 SIMT kernel. Here ``auto`` resolves
+to ``simt`` and explicit ``backend="tcgen05"`` is rejected.
