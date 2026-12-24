@@ -48,6 +48,20 @@ class TensorType(Enum):
         return f"TensorType.{self.name}"
 
 
+def _unwrap_tagged(obj: Any) -> Any:
+    if isinstance(obj, TaggedTensor):
+        return obj.data
+    if isinstance(obj, tuple):
+        if hasattr(obj, "_fields"):
+            return type(obj)(*(_unwrap_tagged(x) for x in obj))
+        return tuple(_unwrap_tagged(x) for x in obj)
+    if isinstance(obj, list):
+        return [_unwrap_tagged(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _unwrap_tagged(v) for k, v in obj.items()}
+    return obj
+
+
 @dataclass(slots=True, frozen=True)
 class TaggedTensor:
     """
@@ -91,22 +105,17 @@ class TaggedTensor:
         """
         return TaggedTensor(t, TensorType.INDICES)
 
+    @classmethod
     def __torch_function__(
-        self,
+        cls,
         func: Any,
         types: Tuple[Type, ...],
         args: Tuple[Any, ...] = (),
         kwargs: Optional[Dict[str, Any]] = None,
-    ) -> torch.Tensor:
-        kwargs = kwargs or {}
-
-        unwrapped_args = tuple(
-            arg.data if isinstance(arg, TaggedTensor) else arg for arg in args
-        )
-
-        result = func(*unwrapped_args, **kwargs)
-
-        return result
+    ) -> Any:
+        unwrapped_args = _unwrap_tagged(args)
+        unwrapped_kwargs = _unwrap_tagged(kwargs) if kwargs else {}
+        return func(*unwrapped_args, **unwrapped_kwargs)
 
     @property
     def shape(self) -> torch.Size:

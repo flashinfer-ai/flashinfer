@@ -75,6 +75,8 @@ class Compiler:
             check(ops)
 
     def _fuse_all(self, ops: List[Op]) -> List[Op]:
+        max_span = max((len(rule.pattern) for rule in self.fusion_rules), default=1)
+        rewind = max(max_span - 1, 1)
         i = 0
         while i < len(ops):
             fusion_applied = False
@@ -82,7 +84,7 @@ class Compiler:
             for rule in self.fusion_rules:
                 span = len(rule.pattern)
 
-                if i + span > len(ops):
+                if span == 0 or i + span > len(ops):
                     continue
 
                 window = ops[i : i + span]
@@ -91,7 +93,7 @@ class Compiler:
                     fused_op = rule.build(window)
                     ops[i : i + span] = [fused_op]
 
-                    i = max(i - 1, 0)
+                    i = max(i - rewind, 0)
                     fusion_applied = True
                     break
 
