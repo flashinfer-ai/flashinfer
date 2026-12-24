@@ -1220,3 +1220,106 @@ def test_sm80_auto_cp_without_host_copy(
         assert torch.equal(without_copy_state, with_copy_state)
     torch.testing.assert_close(without_copy_o, fused_o, atol=4e-2, rtol=4e-2)
     torch.testing.assert_close(without_copy_state, fused_state, atol=4e-2, rtol=4e-2)
+
+
+@pytest.mark.parametrize("has_initial", [False, True])
+@pytest.mark.parametrize(
+    "cu, heads",
+    [
+        ([0, 4096], 1),
+        ([0, 8192], 9),
+        ([0, 12288], 17),
+        ([0, 16384], 1),
+        ([0, 2048, 6144, 14336], 1),
+    ],
+)
+@torch.inference_mode()
+def test_cp_skip_last_summary(monkeypatch, qkv_factory, cu, heads, has_initial):
+    """Verify skipping last-partition M/N summaries is bitwise identical on SM8x/SM90/SM12x."""
+    from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import chunk_bound_host
+    from flashinfer.utils import (
+        get_compute_capability,
+        is_sm90a_supported,
+        is_sm12x_supported,
+    )
+
+    device = torch.device("cuda")
+    if get_compute_capability(device)[0] == 8:
+        from flashinfer.gdn_kernels.delta_rule_dsl import delta_rule_cp_sm80 as native
+    elif is_sm90a_supported(device):
+        from flashinfer.gdn_kernels.delta_rule_dsl import delta_rule_cp_sm90 as native
+    elif is_sm12x_supported(device):
+        from flashinfer.gdn_kernels.delta_rule_dsl import delta_rule_cp_sm120 as native
+    else:
+        pytest.skip("requires SM8x, SM90, or SM12x CP")
+
+    chunk = 4096
+    lengths = [end - start for start, end in zip(cu[:-1], cu[1:], strict=True)]
+    with torch.device(device):
+        q, k, v = qkv_factory(lengths, heads, heads, heads, 128, dtype=torch.bfloat16)
+        k = torch.nn.functional.normalize(k.float(), dim=-1).to(q.dtype)
+        alpha = torch.full((cu[-1], heads), 0.9999, dtype=torch.float32)
+        beta = torch.full_like(alpha, 0.5)
+        initial = torch.randn(len(lengths), heads, 128, 128) if has_initial else None
+        offsets = torch.tensor(cu, dtype=torch.int64)
+
+    workspaces = {}
+
+    def wrap_workspace(fn):
+        def poisoned(name, *args, **kwargs):
+            buf = fn(name, *args, **kwargs)
+            if name.endswith(("_local_transfer", "_local_state", "_fixed_state")):
+                workspaces[name] = buf.fill_(float("nan"))
+            return buf
+
+        return poisoned
+
+    for attr in ("_get_cp_workspace", "_cp_workspace"):
+        if hasattr(native, attr):
+            monkeypatch.setattr(native, attr, wrap_workspace(getattr(native, attr)))
+    last_rows = [
+        chunk_bound_host(seq, start, chunk)
+        + max((end - start + chunk - 1) // chunk - 1, 0)
+        for seq, (start, end) in enumerate(zip(cu[:-1], cu[1:], strict=True))
+    ]
+
+    def run(skip_last: bool):
+        workspaces.clear()
+        with monkeypatch.context() as mp:
+            if not skip_last:
+                mn_fn = native._get_mn_precompute_kernel
+                fx_fn = native._get_fixup_kernel
+                mp.setattr(
+                    native,
+                    "_get_mn_precompute_kernel",
+                    lambda *a, **kw: mn_fn(*a, **{**kw, "skip_last": False}),
+                )
+                mp.setattr(
+                    native,
+                    "_get_fixup_kernel",
+                    lambda *a, **kw: fx_fn(*a, **{**kw, "skip_last": False}),
+                )
+            result = chunk_gated_delta_rule(
+                q,
+                k,
+                v,
+                alpha,
+                beta,
+                initial_state=initial,
+                output_final_state=True,
+                cu_seqlens=offsets,
+                use_cp=True,
+                backend="flashinfer",
+                _cp_chunk_len=chunk,
+                max_seqlen=max(lengths),
+            )
+        assert len(workspaces) == 3
+        for buf in workspaces.values():
+            rows = buf[last_rows]
+            assert torch.isnan(rows).all() if skip_last else torch.isfinite(rows).all()
+        return result
+
+    baseline = run(False)
+    for actual, expected in zip(run(True), baseline, strict=True):
+        assert torch.isfinite(expected).all()
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))

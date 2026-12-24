@@ -575,10 +575,12 @@ class CPDeltaRuleMNPrecomputeSm80(KeyedCompileMixin):
         dtype: type[cutlass.Numeric] = cutlass.Float16,
         acc_dtype: type[cutlass.Numeric] = cutlass.Float32,
         cu_seqlens_dtype: type[cutlass.Numeric] = cutlass.Int64,
+        skip_last: bool = False,
     ):
         self.dtype = dtype
         self.acc_dtype = acc_dtype
         self.cu_seqlens_dtype = cu_seqlens_dtype
+        self.skip_last = skip_last
         self.BLK = 64
         self.D = 128
         # Two stages, but `cp_async_wait_group(0)` drains each block's loads
@@ -592,6 +594,7 @@ class CPDeltaRuleMNPrecomputeSm80(KeyedCompileMixin):
             "dtype",
             "acc_dtype",
             "cu_seqlens_dtype",
+            "skip_last",
             "BLK",
             "D",
             "k_stage",
@@ -1049,6 +1052,8 @@ class CPDeltaRuleMNPrecomputeSm80(KeyedCompileMixin):
         seq_start = cu_seqlens[seq_idx]
         seq_len = cutlass.Int32(cu_seqlens[seq_idx + 1] - seq_start)
         num_cp_chunks = chunks_for_len(seq_len, chunk_len)
+        if cutlass.const_expr(self.skip_last):
+            num_cp_chunks -= 1
 
         if chunk_idx_in_seq < num_cp_chunks:
             tok_offset = seq_start + chunk_idx_in_seq * chunk_len
@@ -1485,9 +1490,11 @@ class CPDeltaRuleMNPrecomputePtrSm80(CPDeltaRuleMNPrecomputeSm80):
 
 
 @functools.cache
-def _get_mn_precompute_kernel(kernel_dtype, cu_seqlens_dtype):
+def _get_mn_precompute_kernel(kernel_dtype, cu_seqlens_dtype, skip_last=False):
     return CPDeltaRuleMNPrecomputePtrSm80(
-        kernel_dtype, cu_seqlens_dtype=integer_dtype_to_cutlass(cu_seqlens_dtype)
+        kernel_dtype,
+        cu_seqlens_dtype=integer_dtype_to_cutlass(cu_seqlens_dtype),
+        skip_last=skip_last,
     )
 
 
@@ -1504,6 +1511,7 @@ def cp_delta_rule_mn_precompute_dsl_sm80(
     # Shared per-call state from `cp_delta_rule_dsl_sm80`; None when standalone.
     _ctx: "_CPInvocation | None" = None,
     _skip_check: bool = False,
+    _skip_last: bool = False,
     _device=None,
     _stream=None,
 ):
@@ -1614,7 +1622,9 @@ def cp_delta_rule_mn_precompute_dsl_sm80(
             ("cu_seqlens", cu_seqlens, 8),
         ),
     )
-    kernel = _get_mn_precompute_kernel(kernel_dtype, cu_seqlens.dtype)
+    kernel = _get_mn_precompute_kernel(
+        kernel_dtype, cu_seqlens.dtype, skip_last=_skip_last
+    )
     args = (
         mk(kernel_dtype, k, 16, "k"),
         mk(kernel_dtype, v, 16, "v"),
@@ -1726,6 +1736,7 @@ def _get_fixup_kernel(
     cu_seqlens_dtype,
     state_indices_dtype,
     initial_state_inner_strides,
+    skip_last=False,
 ):
     """Only the SIMT kernels: the HMMA fixup needs `setmaxnreg`, which sm8x lacks."""
     if kernel_kind not in ("simt_row4", "simt_row8"):
@@ -1744,6 +1755,7 @@ def _get_fixup_kernel(
             else None
         ),
         initial_state_inner_strides=initial_state_inner_strides,
+        skip_last=skip_last,
     )
 
 
@@ -1759,6 +1771,7 @@ def cp_delta_rule_fixup_dsl_sm80(
     # Shared per-call state from `cp_delta_rule_dsl_sm80`; None when standalone.
     _ctx: "_CPInvocation | None" = None,
     _skip_check: bool = False,
+    _skip_last: bool = False,
     _kernel_kind: str | None = None,
     _device=None,
     _stream=None,
@@ -1896,7 +1909,7 @@ def cp_delta_rule_fixup_dsl_sm80(
             ),
         ),
     )
-    kernel = _get_fixup_kernel(*spec)
+    kernel = _get_fixup_kernel(*spec, skip_last=_skip_last)
     state_cutlass = state_dtype_to_cutlass(
         initial_state.dtype if needs_initial_state else torch.float32
     )
@@ -3917,6 +3930,7 @@ def cp_delta_rule_dsl_sm80(
         _stream=stream,
         _ctx=ctx,
     )
+    skip_last = not needs_checkpointing
     local_transfer, local_state = cp_delta_rule_mn_precompute_dsl_sm80(
         k,
         v,
@@ -3927,6 +3941,7 @@ def cp_delta_rule_dsl_sm80(
         cp_chunk_len=cp_chunk_len,
         max_seqlen=max_seqlen,
         _skip_check=True,
+        _skip_last=skip_last,
         _device=device,
         _stream=stream,
         _ctx=ctx,
@@ -3940,6 +3955,7 @@ def cp_delta_rule_dsl_sm80(
         initial_state=initial_state,
         state_indices=state_indices,
         _skip_check=True,
+        _skip_last=skip_last,
         _device=device,
         _stream=stream,
         _ctx=ctx,
