@@ -87,6 +87,7 @@ from .mla import (
 )
 from .page import get_seq_lens
 from .quantization import packbits, segment_packbits
+from .trtllm_fmha import is_trtllm_fmha_supported as is_trtllm_fmha_supported
 from .trace.templates.attention import (
     gqa_paged_prefill_trace,
     gqa_ragged_prefill_trace,
@@ -12120,7 +12121,20 @@ def trtllm_batch_context_with_kv_cache(
     Parameters
     ----------
     query : torch.Tensor
-        query tensor with shape [num_tokens, num_heads, head_dim]
+        query tensor with shape [num_tokens, num_heads, head_dim].
+
+        **Supported head dimensions (``trtllm-gen`` backend on SM100/SM103/SM107):**
+
+        - Standard paged context ships kernels for ``head_dim`` in
+          ``{64, 128, 256, 512}`` for BF16/FP16/FP8 (``{64, 128, 256}`` for
+          NVFP4 KV cache), plus ``head_dim = 80`` for BF16/FP16 paged context
+          with ``page_size`` in ``{16, 32, 64}``.
+        - Non-shipped head dimensions such as ``32`` or ``96`` do not have
+          ``trtllm-gen`` paged context cubins.
+        - Call :func:`flashinfer.is_trtllm_fmha_supported` before selecting the
+          ``trtllm-gen`` backend or capturing CUDA graphs to verify exact
+          kernel availability for a given ``(dtypes, head_dim, page_size, ...)``
+          combination without launching a kernel or downloading cubins.
     kv_cache : Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
         If kv_cache is a single tensor, it should be a tensor with shape [num_pages, 1 or 2, num_kv_heads, page_size, head_dim] if :attr:`kv_layout` is "HND",
         or [num_pages, 1 or 2, page_size, num_kv_heads, head_dim] if :attr:`kv_layout` is "NHD".

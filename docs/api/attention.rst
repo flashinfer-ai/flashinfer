@@ -75,6 +75,7 @@ Batch Decoding
     :toctree: ../generated
 
     cudnn_batch_decode_with_kv_cache
+    is_trtllm_fmha_supported
     trtllm_batch_decode_with_kv_cache
     xqa_batch_decode_with_kv_cache
 

@@ -382,13 +382,68 @@ class TllmGenFmhaKernel {
   }
 
   std::pair<bool, std::string> checkIfKernelExist(RunnerParams const& params) const {
+    if (params.mHeadDimQk < 32 || params.mHeadDimQk > 1024 || (params.mHeadDimQk % 8) != 0 ||
+        params.mHeadDimV < 32 || params.mHeadDimV > 1024 || (params.mHeadDimV % 8) != 0) {
+      return std::make_pair(
+          false, "Unsupported head dimensions (must be multiples of 8 in [32, 1024]): headDimQk=" +
+                     std::to_string(params.mHeadDimQk) +
+                     ", headDimV=" + std::to_string(params.mHeadDimV));
+    }
+    if (params.mNumHeadsQ <= 0 || params.mNumHeadsKv <= 0 ||
+        (params.mNumHeadsQ % params.mNumHeadsKv) != 0) {
+      return std::make_pair(false,
+                            "numHeadsQ must be a positive multiple of numHeadsKv: numHeadsQ=" +
+                                std::to_string(params.mNumHeadsQ) +
+                                ", numHeadsKv=" + std::to_string(params.mNumHeadsKv));
+    }
+    if (isPagedKv(params.mQkvLayout) && !isSparseMla(params.mSparseMlaType)) {
+      if (params.mNumTokensPerPage <= 0 ||
+          (params.mNumTokensPerPage & (params.mNumTokensPerPage - 1)) != 0 ||
+          (!useDynamicNumTokensPerPage(params) && params.mNumTokensPerPage >= (1 << 16))) {
+        return std::make_pair(false, "Paged KV requires a power-of-2 numTokensPerPage, got " +
+                                         std::to_string(params.mNumTokensPerPage));
+      }
+    }
+    if (isGenerationKernel(params.mKernelType) && isMlaGenKernel(params)) {
+      int const hqPerKv = params.mNumHeadsQPerKv;
+      if (hqPerKv > 64 && hqPerKv < 128 && (hqPerKv & (hqPerKv - 1)) != 0) {
+        return std::make_pair(false, "Non-power-of-two MLA numHeadsQPerKv must be <= 64, got " +
+                                         std::to_string(hqPerKv));
+      }
+      if (!isSparseMla(params.mSparseMlaType) &&
+          !((params.mLeftSlidingWindow == -1 ||
+             params.mMaxSeqLenKv <= params.mLeftSlidingWindow + 1) &&
+            params.mRightSlidingWindow <= 0 && params.mChunkedAttentionSize == 0)) {
+        return std::make_pair(
+            false,
+            "TRTLLM-GEN MLA generation requires a window that covers the whole KV sequence.");
+      }
+    }
     // The selectKernelParams that might be updated.
     SelectKernelParams selectKernelParams{params};
     // Select the kernel.
     selectKernel(params, selectKernelParams);
     // Hash the runner params.
     auto [hashId, info] = hashFromRunnerParams(params, selectKernelParams);
-    return std::make_pair(mKernelMetaMap.find(hashId) != mKernelMetaMap.end(), info);
+    auto const findMetaIter = mKernelMetaMap.find(hashId);
+    if (findMetaIter == mKernelMetaMap.end()) {
+      return std::make_pair(false, info);
+    }
+    auto const& kernelMeta = mKernelMeta[findMetaIter->second];
+    int const numHeadsPerCta =
+        kernelMeta.mGroupsHeadsQ ? std::min(params.mNumHeadsQPerKv, kernelMeta.mStepQ) : 1;
+    if ((params.mNumHeadsQ % numHeadsPerCta) != 0) {
+      return std::make_pair(false, "numHeadsQ (" + std::to_string(params.mNumHeadsQ) +
+                                       ") is not divisible by numHeadsPerCta (" +
+                                       std::to_string(numHeadsPerCta) + "): " + info);
+    }
+    if ((kernelMeta.mHeadDimV % selectKernelParams.mHeadDimPerCtaV) != 0) {
+      return std::make_pair(false, "headDimV (" + std::to_string(kernelMeta.mHeadDimV) +
+                                       ") is not divisible by headDimPerCtaV (" +
+                                       std::to_string(selectKernelParams.mHeadDimPerCtaV) +
+                                       "): " + info);
+    }
+    return std::make_pair(true, info);
   }
 
   // Planning-only query for dense MLA. This is the first kernel selected by run(), whose
@@ -1307,10 +1362,19 @@ class TllmGenFmhaKernel {
     // The copy of the selectKernelParams, which makes sure it won't modify the original
     // selectKernelParams when computing the number of CTAs.
     SelectKernelParams selectKernelParamsCopy = selectKernelParams;
-    // Load the kernel.
-    auto [func, kernelMeta] = loadKernel(params, selectKernelParamsCopy);
+    // Look up metadata without loading cubins so availability queries stay metadata-only and
+    // unused candidate cubins are never loaded during heuristic probing.
+    auto canComputeCtaConfig = [&](KernelMeta const& meta, SelectKernelParams const& sel) {
+      int const headsPerCta =
+          meta.mGroupsHeadsQ ? std::min(params.mNumHeadsQPerKv, meta.mStepQ) : 1;
+      return (params.mNumHeadsQ % headsPerCta) == 0 && (meta.mHeadDimV % sel.mHeadDimPerCtaV) == 0;
+    };
+    KernelMeta const* kernelMetaPtr = findKernelMeta(params, selectKernelParamsCopy);
+    if (kernelMetaPtr == nullptr || !canComputeCtaConfig(*kernelMetaPtr, selectKernelParamsCopy)) {
+      return;
+    }
     // Compute numCtasX, numCtasY and numCtasZ.
-    computeCtaAndClusterConfig(ctaLaunchParams, params, kernelMeta, selectKernelParamsCopy);
+    computeCtaAndClusterConfig(ctaLaunchParams, params, *kernelMetaPtr, selectKernelParamsCopy);
 
     // If there are no free SMs or tileSizeQ is already the smallest one, skip the heuristic
     // selection.
@@ -1346,11 +1410,15 @@ class TllmGenFmhaKernel {
         selectKernelParamsCopy.mKernelType = FmhaKernelType::SwapsMmaAbForGeneration;
       }
       // Keep headDimPerCtaV and multiCtasKvMode in sync with the candidate kernelType so
-      // loadKernel hashes a registered kernel.
+      // findKernelMeta hashes a registered kernel.
       syncGqaGenerationTraitsForKernelHash(params, selectKernelParamsCopy);
 
-      // Load the kernel.
-      std::tie(func, kernelMeta) = loadKernel(params, selectKernelParamsCopy);
+      kernelMetaPtr = findKernelMeta(params, selectKernelParamsCopy);
+      if (kernelMetaPtr == nullptr ||
+          !canComputeCtaConfig(*kernelMetaPtr, selectKernelParamsCopy)) {
+        continue;
+      }
+      auto const& kernelMeta = *kernelMetaPtr;
 
       // Compute the number of CTAs.
       computeCtaAndClusterConfig(ctaLaunchParams, params, kernelMeta, selectKernelParamsCopy);
@@ -1546,6 +1614,17 @@ class TllmGenFmhaKernel {
                selectKernelParams.mUsesSpcompress, selectKernelParams.mFusesDsv4InvRopeFp8Quant,
                /*usesDsv4Ue8m0ScaleO=*/selectKernelParams.mFusesDsv4InvRopeFp8Quant),
         info);
+  }
+
+  // Metadata-only kernel lookup (never downloads or loads a cubin).
+  KernelMeta const* findKernelMeta(RunnerParams const& params,
+                                   SelectKernelParams& selectKernelParams) const {
+    auto [hashId, info] = hashFromRunnerParams(params, selectKernelParams);
+    auto const findMetaIter = mKernelMetaMap.find(hashId);
+    if (findMetaIter == mKernelMetaMap.end()) {
+      return nullptr;
+    }
+    return &mKernelMeta[findMetaIter->second];
   }
 
   // Load a single kernel (called by `run()` when needed).

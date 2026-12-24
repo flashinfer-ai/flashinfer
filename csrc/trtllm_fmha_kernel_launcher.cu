@@ -17,7 +17,9 @@
 #include <flashinfer/trtllm/common.h>
 #include <flashinfer/trtllm/fmha/decoder_impl_common.h>
 #include <flashinfer/trtllm/fmha/fmhaRunnerParams.h>
+#include <tvm/ffi/container/array.h>
 #include <tvm/ffi/container/variant.h>
+#include <tvm/ffi/string.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -511,6 +513,187 @@ inline Data_type dl_dtype_to_tllm_data_type(const DLDataType dtype) {
 }
 
 inline bool is_4bit(Data_type data_type) { return data_type == Data_type::DATA_TYPE_E2M1; }
+
+inline Data_type parse_tllm_data_type(std::string const& dtype_str) {
+  if (dtype_str == "fp32") {
+    return Data_type::DATA_TYPE_FP32;
+  } else if (dtype_str == "fp16") {
+    return Data_type::DATA_TYPE_FP16;
+  } else if (dtype_str == "bf16") {
+    return Data_type::DATA_TYPE_BF16;
+  } else if (dtype_str == "e4m3") {
+    return Data_type::DATA_TYPE_E4M3;
+  } else if (dtype_str == "e5m2") {
+    return Data_type::DATA_TYPE_E5M2;
+  } else if (dtype_str == "int8") {
+    return Data_type::DATA_TYPE_INT8;
+  } else if (dtype_str == "e2m1") {
+    return Data_type::DATA_TYPE_E2M1;
+  }
+  return Data_type::DATA_TYPE_UNKNOWN;
+}
+
+// Metadata-only availability probe mirroring trtllm_paged_attention_launcher and
+// trtllm_ragged_attention_launcher. Never allocates GPU tensors, downloads cubins, or launches
+// kernels; returns [supported (bool), info (str)].
+ffi::Array<ffi::Any> trtllm_fmha_is_supported(
+    int64_t device_id, int64_t phase, ffi::String q_dtype_str, ffi::String k_dtype_str,
+    ffi::String v_dtype_str, ffi::String o_dtype_str, int64_t head_dim_qk, int64_t head_dim_v,
+    int64_t qkv_layout, int64_t page_size, int64_t num_qo_heads, int64_t num_kv_heads,
+    int64_t mask_type, int64_t max_q_len, int64_t max_kv_len, int64_t batch_size, int64_t sm_count,
+    int64_t sparse_mla_type, int64_t sparse_mla_top_k, bool skips_softmax,
+    int64_t bf16q_fp8kv_transform_mode, bool use_fp16_softmax, bool uses_spcompress,
+    bool uses_shared_paged_kv_idx, int64_t window_left, int64_t window_right) {
+  auto unsupported = [](std::string const& reason) {
+    return ffi::Array<ffi::Any>{false, ffi::String(reason)};
+  };
+
+  if (device_id < 0 || device_id > INT_MAX) {
+    return unsupported("device_id must be a non-negative int32 value");
+  }
+  if (phase != 0 && phase != 1) {
+    return unsupported("phase must be 0 (context) or 1 (decode)");
+  }
+  if (qkv_layout != static_cast<int64_t>(QkvLayout::SeparateQkv) &&
+      qkv_layout != static_cast<int64_t>(QkvLayout::PagedKv)) {
+    return unsupported("qkv_layout must be SeparateQkv (0) or PagedKv (2)");
+  }
+  if (phase == 1 && qkv_layout != static_cast<int64_t>(QkvLayout::PagedKv)) {
+    return unsupported("trtllm-gen decode requires PagedKv layout");
+  }
+  if (mask_type != static_cast<int64_t>(TrtllmGenAttentionMaskType::Dense) &&
+      mask_type != static_cast<int64_t>(TrtllmGenAttentionMaskType::Causal) &&
+      mask_type != static_cast<int64_t>(TrtllmGenAttentionMaskType::SlidingOrChunkedCausal) &&
+      mask_type != static_cast<int64_t>(TrtllmGenAttentionMaskType::VariableWindow)) {
+    return unsupported("Unsupported attention mask type");
+  }
+  if (mask_type == static_cast<int64_t>(TrtllmGenAttentionMaskType::SlidingOrChunkedCausal) &&
+      (window_left < 0 || window_right < 0)) {
+    return unsupported(
+        "SlidingOrChunkedCausal mask requires non-negative window_left and window_right");
+  }
+  if (page_size < 0 || page_size > INT_MAX || sparse_mla_top_k < 0 || sparse_mla_top_k > INT_MAX ||
+      window_left < -1 || window_left > INT_MAX || window_right < -1 || window_right > INT_MAX) {
+    return unsupported("Query parameters out of int32 range");
+  }
+  if (bf16q_fp8kv_transform_mode < 0 || bf16q_fp8kv_transform_mode > 2) {
+    return unsupported("bf16q_fp8kv_transform_mode must be 0, 1, or 2");
+  }
+  if (sparse_mla_type < 0 || sparse_mla_type > 2) {
+    return unsupported("sparse_mla_type must be 0, 1, or 2");
+  }
+  for (auto value : {head_dim_qk, head_dim_v, num_qo_heads, num_kv_heads, max_q_len, max_kv_len,
+                     batch_size, sm_count}) {
+    if (value <= 0 || value > INT_MAX) {
+      return unsupported("Attention dimensions and sizes must be positive int32 values");
+    }
+  }
+  if (num_qo_heads % num_kv_heads != 0) {
+    return unsupported("num_qo_heads must be a multiple of num_kv_heads");
+  }
+
+  Data_type const q_data_type = parse_tllm_data_type(std::string(q_dtype_str));
+  Data_type const k_data_type = parse_tllm_data_type(std::string(k_dtype_str));
+  Data_type const v_data_type = parse_tllm_data_type(std::string(v_dtype_str));
+  Data_type const o_data_type = parse_tllm_data_type(std::string(o_dtype_str));
+
+  if (q_data_type != Data_type::DATA_TYPE_E4M3 && q_data_type != Data_type::DATA_TYPE_FP16 &&
+      q_data_type != Data_type::DATA_TYPE_BF16 && q_data_type != Data_type::DATA_TYPE_INT8) {
+    return unsupported("Unsupported Q data type: " + std::string(q_dtype_str));
+  }
+  if (k_data_type != Data_type::DATA_TYPE_E4M3 && k_data_type != Data_type::DATA_TYPE_E2M1 &&
+      k_data_type != Data_type::DATA_TYPE_FP16 && k_data_type != Data_type::DATA_TYPE_BF16 &&
+      k_data_type != Data_type::DATA_TYPE_INT8) {
+    return unsupported("Unsupported K data type: " + std::string(k_dtype_str));
+  }
+  if (v_data_type != Data_type::DATA_TYPE_E4M3 && v_data_type != Data_type::DATA_TYPE_E2M1 &&
+      v_data_type != Data_type::DATA_TYPE_FP16 && v_data_type != Data_type::DATA_TYPE_BF16) {
+    return unsupported("Unsupported V data type: " + std::string(v_dtype_str));
+  }
+  if (o_data_type != Data_type::DATA_TYPE_E4M3 && o_data_type != Data_type::DATA_TYPE_FP16 &&
+      o_data_type != Data_type::DATA_TYPE_BF16 && o_data_type != Data_type::DATA_TYPE_E2M1) {
+    return unsupported("Unsupported Output data type: " + std::string(o_dtype_str));
+  }
+  if (qkv_layout == static_cast<int64_t>(QkvLayout::PagedKv) && k_data_type != v_data_type) {
+    return unsupported("Paged KV attention requires matching K and V data types");
+  }
+
+  auto const transform_mode = static_cast<Bf16QFp8KvTransformMode>(bf16q_fp8kv_transform_mode);
+  if (transform_mode != Bf16QFp8KvTransformMode::Full) {
+    if (!(phase == 1 && q_data_type == Data_type::DATA_TYPE_BF16 &&
+          k_data_type == Data_type::DATA_TYPE_E4M3 && v_data_type == Data_type::DATA_TYPE_E4M3 &&
+          o_data_type == Data_type::DATA_TYPE_BF16)) {
+      return unsupported(
+          "bf16q_fp8kv_transform_mode is only supported for BF16 query, FP8 E4M3 KV, "
+          "BF16 output decode");
+    }
+  }
+
+  ffi::CUDADeviceGuard device_guard(static_cast<int>(device_id));
+  int const sm = getSMVersion();
+  if (sm != kSM_100 && sm != kSM_103 && sm != kSM_107) {
+    return unsupported("trtllm-gen FMHA requires SM100, SM103, or SM107");
+  }
+  if ((use_fp16_softmax || uses_spcompress) && sm != kSM_107) {
+    return unsupported("use_fp16_softmax and uses_spcompress are only supported on SM107");
+  }
+
+  auto fmha_runner =
+      TllmGenFmhaRunnerCache::get(q_data_type, k_data_type, v_data_type, o_data_type);
+
+  TllmGenFmhaRunnerParams runner_params{};
+  runner_params.mHeadDimQk = static_cast<int>(head_dim_qk);
+  runner_params.mHeadDimV = static_cast<int>(head_dim_v);
+  runner_params.mNumHeadsQ = static_cast<int>(num_qo_heads);
+  runner_params.mNumHeadsKv = static_cast<int>(num_kv_heads);
+  runner_params.mNumHeadsQPerKv = static_cast<int>(num_qo_heads / num_kv_heads);
+  runner_params.mBatchSize = static_cast<int>(batch_size);
+  runner_params.mMaxSeqLenQ = static_cast<int>(max_q_len);
+  runner_params.mMaxSeqLenKv = static_cast<int>(max_kv_len);
+  runner_params.mQkvLayout = static_cast<QkvLayout>(qkv_layout);
+  runner_params.mNumTokensPerPage =
+      qkv_layout == static_cast<int64_t>(QkvLayout::PagedKv) ? static_cast<int>(page_size) : 0;
+  runner_params.mMultiProcessorCount = static_cast<int>(sm_count);
+  runner_params.mChunkedAttentionSize = 0;
+  runner_params.mLeftSlidingWindow = static_cast<int>(window_left);
+  runner_params.mRightSlidingWindow = static_cast<int>(window_right);
+  runner_params.mUsesSharedPagedKvIdx = uses_shared_paged_kv_idx;
+  runner_params.mSparseMlaType = static_cast<TrtllmGenSparseMlaType>(sparse_mla_type);
+  runner_params.mSparseMlaTopK = static_cast<int>(sparse_mla_top_k);
+  runner_params.mSkipsSoftmaxWhenPossible = skips_softmax;
+  runner_params.mBf16QFp8KvTransformMode = transform_mode;
+  runner_params.mUseFp16Softmax = use_fp16_softmax;
+  runner_params.mUsesSpcompress = uses_spcompress;
+
+  bool const is_mla = runner_params.isMla();
+  bool const is_sparse_mqa =
+      runner_params.isSparseMqa() &&
+      runner_params.mSparseMlaType == TrtllmGenSparseMlaType::StaticTokenSparse && page_size == 1 &&
+      num_kv_heads == 1 && num_qo_heads <= 128;
+  if (sparse_mla_top_k > 0 && !is_mla && !is_sparse_mqa) {
+    return unsupported(
+        "Token-sparse attention supports MLA decode, or MQA decode with one KV head, "
+        "page size 1, and at most 128 query heads");
+  }
+
+  if (phase == 0) {
+    runner_params.mKernelType = FmhaKernelType::Context;
+    runner_params.mTileScheduler =
+        fmha_runner->smVersion() == kSM_103 ? TileScheduler::Static : TileScheduler::Persistent;
+    runner_params.mMultiCtasKvMode = false;
+    runner_params.mMaskType = static_cast<TrtllmGenAttentionMaskType>(mask_type);
+  } else {
+    runner_params.mKernelType = FmhaKernelType::Generation;
+    runner_params.mTileScheduler = TileScheduler::Static;
+    runner_params.mMultiCtasKvMode = true;
+    runner_params.mMaskType = (is_mla || is_sparse_mqa)
+                                  ? TrtllmGenAttentionMaskType::Dense
+                                  : static_cast<TrtllmGenAttentionMaskType>(mask_type);
+  }
+
+  auto [foundKernels, kinfo] = fmha_runner->isSupportedWithInfo(runner_params);
+  return ffi::Array<ffi::Any>{foundKernels, ffi::String(kinfo)};
+}
 
 // Private planned-MLA query. These are the selection inputs of the dense MLA decode launcher;
 // no tensor data, workspace allocation, cubin loading, or kernel launch is needed.
@@ -1496,5 +1679,6 @@ TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_paged_attention_context, trtllm_paged_atten
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_paged_attention_decode_sparse_mla_dsv4,
                               trtllm_paged_attention_decode_sparse_mla_dsv4);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_ragged_attention, trtllm_ragged_attention);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_fmha_is_supported, trtllm_fmha_is_supported);
 
 }  // namespace flashinfer
