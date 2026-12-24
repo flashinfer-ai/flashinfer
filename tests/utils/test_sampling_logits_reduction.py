@@ -124,7 +124,7 @@ def test_logits_sampling_graph_replay_updates_input(deterministic):
         )
 
 
-@pytest.mark.parametrize("vocab_size", [16384, 151936])
+@pytest.mark.parametrize("vocab_size", [65536, 151936])
 @pytest.mark.parametrize("batch_size", [1, 4, 16, 64])
 @pytest.mark.parametrize("use_indices", [False, True])
 def test_logits_sampling_split_vocab_matches_single_cta(

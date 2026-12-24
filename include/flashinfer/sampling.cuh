@@ -1967,7 +1967,7 @@ cudaError_t SamplingFromLogits(T* logits, IdType* output, IdType* indices, uint3
 
     DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
       constexpr uint32_t kMaxSplitBatch = 64;
-      constexpr uint32_t kMinSplitTiles = 4;
+      constexpr uint32_t kMinSplitTiles = 16;
       constexpr uint32_t kMaxSplits = 32;
       constexpr uint32_t kTargetTotalCtas = 128;
       static_assert(kMaxSplits <= 32, "SamplingFromLogitsReduceKernel reduces a single warp");
