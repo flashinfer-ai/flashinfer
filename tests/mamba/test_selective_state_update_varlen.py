@@ -13,6 +13,7 @@ import pytest
 import torch
 
 import flashinfer
+from flashinfer.utils import get_compute_capability, is_sm100a_supported
 
 from .triton_reference.selective_state_update_varlen import (
     selective_state_update_varlen_triton,
@@ -549,3 +550,129 @@ class TestSelectiveStateUpdateNumAcceptedTokens:
                     self.ATOL,
                     self.RTOL,
                 )
+
+
+class TestSelectiveStateUpdateFixedLengthIndices:
+    """Test state index options with fixed-length (4D) inputs and no cu_seqlens.
+
+    On SM100+, "auto" picks the horizontal kernel from batch 32 on.
+    """
+
+    NHEADS = 64
+    DIM = 64
+    DSTATE = 128
+    NGROUPS = 8
+    NTOKENS = 4
+
+    def _run(self, batch, algorithm, use_dst=False, use_num_accepted=False):
+        """Return (reference, test) pairs of (output, full state cache)."""
+        ntokens = self.NTOKENS
+        total_tokens = batch * ntokens
+        cache_size = 2 * total_tokens
+        torch.manual_seed(42)
+        tensors = _make_base_tensors(
+            total_tokens,
+            self.NHEADS,
+            self.DIM,
+            self.DSTATE,
+            self.NGROUPS,
+            cache_size,
+        )
+        slots = torch.randperm(cache_size, device="cuda").to(torch.int32)
+        src = slots[:total_tokens].reshape(batch, ntokens)
+        dst = slots[total_tokens:].reshape(batch, ntokens) if use_dst else None
+        num_accepted = (
+            torch.arange(batch, device="cuda") % ntokens + 1
+            if use_num_accepted
+            else None
+        )
+
+        # The reference only writes to destination slots. Without them the kernel writes the
+        # last state back to the slot it was read from.
+        ref_dst = dst
+        if not use_dst:
+            ref_dst = torch.full_like(src, PAD_SLOT_ID)
+            if not use_num_accepted:
+                ref_dst[:, -1] = src[:, 0]
+
+        state_ref = tensors["state"].clone()
+        out_ref = torch.empty_like(tensors["x"])
+        selective_state_update_varlen_triton(
+            state_ref,
+            *(tensors[k] for k in ("x", "dt", "A", "B", "C")),
+            D=tensors["D"],
+            dt_bias=tensors["dt_bias"],
+            dt_softplus=True,
+            state_batch_indices=src,
+            dst_state_batch_indices=ref_dst,
+            pad_slot_id=PAD_SLOT_ID,
+            out=out_ref,
+            # The reference writes per-token destination slots only when this is given. One
+            # accepted token means the first slot, the same as leaving it out.
+            num_accepted_tokens=(
+                num_accepted
+                if use_num_accepted
+                else torch.ones(batch, device="cuda", dtype=torch.int64)
+            ),
+            cu_seqlens=torch.arange(
+                0, total_tokens + 1, ntokens, device="cuda", dtype=torch.int32
+            ),
+        )
+
+        state_test = tensors["state"].clone()
+        x, dt, B, C = (
+            tensors[k].unflatten(0, (batch, ntokens)) for k in ("x", "dt", "B", "C")
+        )
+        out_test = flashinfer.mamba.selective_state_update(
+            state_test,
+            x,
+            dt,
+            tensors["A"],
+            B,
+            C,
+            D=tensors["D"],
+            dt_bias=tensors["dt_bias"],
+            dt_softplus=True,
+            state_batch_indices=src,
+            dst_state_batch_indices=dst,
+            pad_slot_id=PAD_SLOT_ID,
+            num_accepted_tokens=num_accepted,
+            disable_state_update=use_num_accepted and not use_dst,
+            algorithm=algorithm,
+        )
+        return (out_ref, state_ref), (out_test.flatten(0, 1), state_test)
+
+    @pytest.mark.parametrize("batch", [31, 32])
+    @pytest.mark.parametrize(
+        "use_dst,use_num_accepted",
+        [(False, False), (True, False), (False, True), (True, True)],
+    )
+    def test_auto(self, batch, use_dst, use_num_accepted):
+        ref, test = self._run(batch, "auto", use_dst, use_num_accepted)
+        _assert_match(ref[0], test[0], "output")
+        _assert_match(ref[1], test[1], "state")
+
+    @pytest.mark.parametrize("algorithm", ["vertical", "horizontal"])
+    def test_2d_state_indices(self, algorithm):
+        if get_compute_capability(torch.device("cuda"))[0] < 10:
+            pytest.skip("Vertical/horizontal MTP kernel requires SM100+ (Blackwell)")
+        if algorithm == "vertical" and not is_sm100a_supported(torch.device("cuda")):
+            pytest.skip("Vertical MTP kernel is only tested on SM100")
+        ref, test = self._run(4, algorithm)
+        _assert_match(ref[0], test[0], "output")
+        _assert_match(ref[1], test[1], "state")
+
+    @pytest.mark.parametrize("algorithm", ["vertical", "horizontal"])
+    @pytest.mark.parametrize(
+        "option", ["dst_state_batch_indices", "num_accepted_tokens"]
+    )
+    def test_unsupported_option_raises(self, algorithm, option):
+        if get_compute_capability(torch.device("cuda"))[0] < 10:
+            pytest.skip("Vertical/horizontal MTP kernel requires SM100+ (Blackwell)")
+        with pytest.raises(RuntimeError, match=f"does not support {option}"):
+            self._run(
+                4,
+                algorithm,
+                use_dst=option == "dst_state_batch_indices",
+                use_num_accepted=option == "num_accepted_tokens",
+            )

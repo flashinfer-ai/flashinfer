@@ -77,9 +77,11 @@ void invokeSelectiveStateUpdateMTP(SelectiveStateMTPParams& params, SSUAlgorithm
   // ── Auto algorithm selection ──────────────────────────────────────────────
   if (algorithm == SSUAlgorithm::kAuto) {
 #ifdef FLASHINFER_MAMBA_ENABLE_SM100
-    // Horizontal/vertical kernels don't support scaleState or varlen, horizontal needs
-    // DIM divisible by TMA_STATE_ROWS, and both need DIM <= kMaxTmaBoxDim
-    if (scaleState || params.cu_seqlens || DIM % TMA_STATE_ROWS != 0 || DIM > kMaxTmaBoxDim)
+    // Horizontal/vertical kernels don't support scaleState, varlen, separate destination slots or
+    // num_accepted_tokens, horizontal needs DIM divisible by TMA_STATE_ROWS, and both need
+    // DIM <= kMaxTmaBoxDim
+    if (scaleState || params.cu_seqlens || params.dst_state_batch_indices ||
+        params.num_accepted_tokens || DIM % TMA_STATE_ROWS != 0 || DIM > kMaxTmaBoxDim)
       algorithm = SSUAlgorithm::kSimple;
     else
       algorithm = (params.batch >= 32) ? SSUAlgorithm::kHorizontal : SSUAlgorithm::kSimple;
@@ -125,6 +127,10 @@ void invokeSelectiveStateUpdateMTP(SelectiveStateMTPParams& params, SSUAlgorithm
     FLASHINFER_CHECK(!scaleState, "vertical algorithm does not support scaled (quantized) state");
     FLASHINFER_CHECK(params.cu_seqlens == nullptr,
                      "vertical algorithm does not support varlen (cu_seqlens)");
+    FLASHINFER_CHECK(params.dst_state_batch_indices == nullptr,
+                     "vertical algorithm does not support dst_state_batch_indices");
+    FLASHINFER_CHECK(params.num_accepted_tokens == nullptr,
+                     "vertical algorithm does not support num_accepted_tokens");
 
     constexpr int NUM_IN_STAGES = 1;
 
@@ -202,6 +208,10 @@ void invokeSelectiveStateUpdateMTP(SelectiveStateMTPParams& params, SSUAlgorithm
     FLASHINFER_CHECK(!scaleState, "horizontal algorithm does not support scaled (quantized) state");
     FLASHINFER_CHECK(params.cu_seqlens == nullptr,
                      "horizontal algorithm does not support varlen (cu_seqlens)");
+    FLASHINFER_CHECK(params.dst_state_batch_indices == nullptr,
+                     "horizontal algorithm does not support dst_state_batch_indices");
+    FLASHINFER_CHECK(params.num_accepted_tokens == nullptr,
+                     "horizontal algorithm does not support num_accepted_tokens");
 
     // The kernel static_asserts DIM % TMA_STATE_ROWS == 0, so only instantiate it then.
     if constexpr (DIM % TMA_STATE_ROWS == 0 && DIM <= kMaxTmaBoxDim) {
