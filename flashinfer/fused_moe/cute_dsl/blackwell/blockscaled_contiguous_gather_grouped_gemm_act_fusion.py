@@ -80,7 +80,7 @@ This kernel performs FC1 layer computation with activation fusion:
 
 - Matrix A is MxKx1, A can be row-major("K"), ValidM is composed of valid m in different groups
 - Matrix B is NxKxL, B can be column-major("K"), L is grouped dimension (number of experts)
-  - B weights are interleaved: [up_0:64, gate_64:128, up_128:192, gate_192:256, ...]
+  - B weights alternate up and gate every 64 rows (16 with use_swap_ab_weights).
 - Matrix C is Mx(N/2)x1 for gated activations and MxNx1 otherwise
 - Matrix SFA layout is filled internally according to A shape and BlockScaledBasicChunk,
   which has M×ceil_div(K, sf_vec_size)×1 elements
@@ -667,6 +667,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         gated: bool = True,
         use_a_per_token_scale: bool = False,
         pre_fc2_routing: bool = False,
+        use_swap_ab_weights: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled dense GEMM kernel with
         gather operation and FC1 activation fusion.
@@ -734,6 +735,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             Padding rows of tiles with at most PRE_FC2_COMPACT_ROWS valid rows
             are not written.
         :type pre_fc2_routing: bool
+        :param use_swap_ab_weights: Pair 16-row up/gate runs in the epilogue.
         """
 
         self.sf_vec_size = sf_vec_size
@@ -741,6 +743,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         self.use_a_per_token_scale = use_a_per_token_scale
         self.topk = topk
         self.gated = gated
+        self.use_swap_ab_weights = use_swap_ab_weights
         self.out_n_factor = 2 if gated else 1
         self.acc_dtype = cutlass.Float32
         self.use_2cta_instrs = mma_tiler_mn[0] == 256
@@ -1085,13 +1088,13 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
 
         This method performs FC1 layer computation:
         1. GEMM: acc = alpha * (SFA * A[token_ids]) * (SFB * B)
-        2. SwiGLU: C = up * silu(gate), where up/gate are extracted from interleaved acc (granularity=64)
+        2. SwiGLU: C = up * silu(gate), where up/gate are extracted from interleaved acc
         3. Optional Quant: Generates SFC and quantizes output to NVFP4 or MXFP8
 
         Data loading:
         - A and SFA are loaded using LDGSTS instructions with token-based gather
         - B and SFB are loaded using TMA instructions with multicast
-        - B weights are interleaved: [up_0:64, gate_64:128, up_128:192, gate_192:256, ...]
+        - B weights alternate up and gate every 64 rows (16 with use_swap_ab_weights).
 
         Execution steps:
         1. Setup static attributes before smem/grid computation
@@ -3348,8 +3351,27 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                                 v = cute.arch.fmax(v, cutlass.Float32(0.0))
                                 tCompute[i] = v * v
                     else:
-                        acc_vec_up = tTR_rAcc_up.load()
-                        acc_vec_gate = tTR_rAcc_gate.load()
+                        if cutlass.const_expr(self.use_swap_ab_weights):
+                            # The two 64-column TMEM reads contain U0 G0 U1 G1
+                            # and U2 G2 U3 G3, each run 16 columns. Pair the
+                            # runs in registers before the existing activation.
+                            tUp = cute.make_rmem_tensor(
+                                tTR_rAcc_up.shape, self.acc_dtype
+                            )
+                            tGate = cute.make_rmem_tensor(
+                                tTR_rAcc_gate.shape, self.acc_dtype
+                            )
+                            for j in cutlass.range_constexpr(32):
+                                offset = (j // 16) * 32 + j % 16
+                                tUp[j] = tTR_rAcc_up[offset]
+                                tGate[j] = tTR_rAcc_up[offset + 16]
+                                tUp[j + 32] = tTR_rAcc_gate[offset]
+                                tGate[j + 32] = tTR_rAcc_gate[offset + 16]
+                            acc_vec_up = tUp.load()
+                            acc_vec_gate = tGate.load()
+                        else:
+                            acc_vec_up = tTR_rAcc_up.load()
+                            acc_vec_gate = tTR_rAcc_gate.load()
 
                         #
                         # Gated activation. SiTU optionally applies smooth tanh

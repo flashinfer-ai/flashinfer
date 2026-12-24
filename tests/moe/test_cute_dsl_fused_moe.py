@@ -4012,6 +4012,97 @@ class TestCuteDslMoEWrapper:
 
     pytestmark = _requires_dsl_arch
 
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"swap_ab": True},
+            {"quant_mode": "w4a8"},
+            {"quant_mode": "w4a16"},
+            {"activation_type": ActivationType.Relu2},
+            {"sf_vec_size": 32},
+        ],
+    )
+    def test_use_swap_ab_weights_rejects_incompatible_options(self, options):
+        from flashinfer import CuteDslMoEWrapper
+
+        with pytest.raises(ValueError, match="use_swap_ab_weights"):
+            CuteDslMoEWrapper(
+                num_experts=256,
+                top_k=2,
+                hidden_size=256,
+                intermediate_size=512,
+                use_swap_ab_weights=True,
+                **options,
+            )
+
+    def test_use_swap_ab_weights_requires_bool(self):
+        from flashinfer import CuteDslMoEWrapper
+
+        with pytest.raises(TypeError, match="use_swap_ab_weights"):
+            CuteDslMoEWrapper(256, 2, 256, 512, use_swap_ab_weights="false")
+
+    @pytest.mark.parametrize("per_token", [False, True])
+    def test_use_swap_ab_weights(self, per_token):
+        """Changing only the FC1 packing must not change the NVFP4 result."""
+        if is_sm107():
+            pytest.skip("Shared swap-AB weights require SM100 or SM103")
+        from flashinfer import CuteDslMoEWrapper
+        from flashinfer.fused_moe.cute_dsl.tuner import DEFAULT_BLACKWELL_MOE_TACTIC
+
+        config = dict(num_experts=256, top_k=2, hidden_size=256, intermediate_size=512)
+
+        def inputs(swap_ab):
+            # Same seed and logical weights. Independently interleave FC1
+            # before quantization so a scale or data row mismatch is visible.
+            tensors = create_moe_tensors(
+                **config,
+                num_tokens=129,
+                num_local_experts=256,
+                seed=42,
+                vary_block_scales=True,
+                swap_ab=swap_ab,
+                use_per_token_activation=per_token,
+            )
+            kwargs, _ = _prepare_moe_quant_mode_inputs(tensors, "w4a4")
+            for key in (
+                "token_selected_experts",
+                "token_final_scales",
+                "w1_weight",
+                "w1_weight_sf",
+                "w1_alpha",
+                "w2_weight",
+                "w2_weight_sf",
+                "w2_alpha",
+            ):
+                kwargs[key] = tensors[key]
+            return kwargs
+
+        native = CuteDslMoEWrapper(**config, use_fused_finalize=False)
+        shared = CuteDslMoEWrapper(
+            **config, use_fused_finalize=False, use_swap_ab_weights=True
+        )
+        a, b = inputs(False), inputs(True)
+        runner = "_per_token_runner" if per_token else "_runner"
+        left, right = getattr(native, runner), getattr(shared, runner)
+        assert hash(left) != hash(right)
+        assert left.get_cache_key_extras([]) != right.get_cache_key_extras([])
+
+        # Alternate layouts with the same tactic to exercise the compile cache.
+        tactic = DEFAULT_BLACKWELL_MOE_TACTIC
+        expected = native.run(**a, tactic=tactic)
+        result = shared.run(**b, tactic=tactic)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        assert torch.count_nonzero(result)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replayed = shared.run(**b, tactic=tactic)
+        for args in (a, b):
+            args["w1_alpha"].mul_(0.5)
+        updated = native.run(**a, tactic=tactic)
+        graph.replay()
+        torch.testing.assert_close(replayed, updated, rtol=0, atol=0)
+        assert not torch.equal(updated, expected)
+
     def test_main_and_aux_streams(self, monkeypatch):
         """Resolve the main stream per call and zero on the auxiliary stream."""
         from flashinfer import CuteDslMoEWrapper

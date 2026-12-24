@@ -86,7 +86,7 @@ from ...quantization.nvfp4_quantization_utils import (
     nvfp4_e4m3_max,
     resolve_nvfp4_4over6,
 )
-from ...utils import supported_compute_capability
+from ...utils import get_compute_capability, supported_compute_capability
 from .moe_utils import (
     _moe_output_memset_on_stream,
     moe_output_memset_inplace,
@@ -690,6 +690,7 @@ def _moe_core_impl(
     gemm1_use_dynamic_scheduler: bool = True,
     gemm2_use_dynamic_scheduler: bool = True,
     swap_ab: bool = False,
+    use_swap_ab_weights: bool = False,
 ) -> torch.Tensor:
     """Core MoE implementation shared by functional and wrapper APIs.
 
@@ -1030,6 +1031,8 @@ def _moe_core_impl(
             "mma_tiler": gemm1_mma_tiler,
             "mma_inst_shape": gemm1_mma_inst_shape,
         }
+        if use_swap_ab_weights:
+            gemm1_options["use_swap_ab_weights"] = True
         gemm2_options = {
             "mma_tiler": gemm2_mma_tiler,
             "mma_inst_shape": gemm2_mma_inst_shape,
@@ -1594,6 +1597,7 @@ class CuteDslMoEWrapper:
         swap_ab: bool = False,
         *,
         routing_weights_before_fc2: bool = False,
+        use_swap_ab_weights: bool = False,
     ):
         r"""Configure the CuTe-DSL block-scaled fused-MoE wrapper.
 
@@ -1659,9 +1663,15 @@ class CuteDslMoEWrapper:
         swap_ab : bool
             Select the optimized SM100/SM103 implementation. Gated FC1 weights
             and scales must use up16/gate16 rows when True, or the existing
-            up64/gate64 rows when False (default). W4A16 always uses weights
+            up64/gate64 rows when False (default), unless overridden by
+            ``use_swap_ab_weights``. W4A16 always uses weights
             on A and activations on B; False handles the original 64-row
             layout with an in-kernel transpose.
+        use_swap_ab_weights : bool
+            For gated W4A4 on SM100/SM103, read up16/gate16 FC1 weights
+            and matching scales with the ordinary ``swap_ab=False`` kernel.
+            This lets prefill and ``swap_ab=True`` decode share one packed
+            weight tensor. FC2 is unchanged. No repacking is performed.
         clamped_relu2_limit : Optional[torch.Tensor]
             Model-wide positive clamp scale ``L`` for
             ``ActivationType.ClampedRelu2``, provided as a one-element float32
@@ -1718,6 +1728,21 @@ class CuteDslMoEWrapper:
         self.use_fused_finalize = use_fused_finalize
         self.quant_mode = quant_mode
         self.swap_ab = swap_ab
+        if not isinstance(use_swap_ab_weights, bool):
+            raise TypeError("use_swap_ab_weights must be a bool")
+        self.use_swap_ab_weights = use_swap_ab_weights
+        if use_swap_ab_weights:
+            if (
+                swap_ab
+                or quant_mode != "w4a4"
+                or not gated
+                or sf_vec_size != NVFP4_BLOCK_SIZE
+                or get_compute_capability(torch.device(device))
+                not in ((10, 0), (10, 3))
+            ):
+                raise ValueError(
+                    "use_swap_ab_weights requires gated NVFP4 W4A4 with swap_ab=False on SM100/SM103"
+                )
         if swap_ab:
             from ..prepare import _cute_dsl_gated_weight_group_size
 
@@ -1799,6 +1824,7 @@ class CuteDslMoEWrapper:
                 routing_weights_before_fc2=routing_weights_before_fc2,
                 quant_mode=quant_mode,
                 swap_ab=swap_ab,
+                use_swap_ab_weights=use_swap_ab_weights,
             )
             if quant_mode == "w4a4" and not routing_weights_before_fc2:
                 self._per_token_runner = CuteDslFusedMoERunner(
@@ -1820,6 +1846,7 @@ class CuteDslMoEWrapper:
                     use_per_token_activation=True,
                     quant_mode=quant_mode,
                     swap_ab=swap_ab,
+                    use_swap_ab_weights=use_swap_ab_weights,
                 )
 
             if use_cuda_graph and not routing_weights_before_fc2:
@@ -1888,6 +1915,7 @@ class CuteDslMoEWrapper:
         gemm2_use_dynamic_scheduler: bool = True,
         gemm2_raster_along_m: bool = False,
         gemm2_epilogue: Optional[Tuple[int, ...]] = None,
+        use_swap_ab_weights: bool = False,
         **kwargs,
     ) -> torch.Tensor:
         """Forward implementation called by auto-tuner."""
@@ -1942,6 +1970,7 @@ class CuteDslMoEWrapper:
             gemm1_use_dynamic_scheduler=gemm1_use_dynamic_scheduler,
             gemm2_use_dynamic_scheduler=gemm2_use_dynamic_scheduler,
             swap_ab=self.swap_ab,
+            use_swap_ab_weights=use_swap_ab_weights,
             gemm2_raster_along_m=gemm2_raster_along_m,
             gemm2_epilogue=gemm2_epilogue,
         )
@@ -2017,6 +2046,8 @@ class CuteDslMoEWrapper:
             Output tensor of shape ``[num_tokens, hidden_size]``.
         """
         if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 8:
+            if self.use_swap_ab_weights:
+                raise ValueError("use_swap_ab_weights requires SM100/SM103")
             # SM8x: the functional API's SM80 path under this configuration.
             if w2_weight.shape[1] != self.hidden_size:
                 raise ValueError(
@@ -2257,6 +2288,7 @@ def _cute_dsl_fused_moe_impl(
     localized_options: Optional[dict] = None,
     gemm2_raster_along_m: bool = False,
     gemm2_epilogue: Optional[Tuple[int, ...]] = None,
+    use_swap_ab_weights: bool = False,
 ) -> torch.Tensor:
     """Internal implementation called by auto-tuner for functional API."""
     return _moe_core_impl(
@@ -2309,6 +2341,7 @@ def _cute_dsl_fused_moe_impl(
         gemm1_use_dynamic_scheduler=gemm1_use_dynamic_scheduler,
         gemm2_use_dynamic_scheduler=gemm2_use_dynamic_scheduler,
         swap_ab=swap_ab,
+        use_swap_ab_weights=use_swap_ab_weights,
         localized_options=localized_options,
         gemm2_raster_along_m=gemm2_raster_along_m,
         gemm2_epilogue=gemm2_epilogue,
