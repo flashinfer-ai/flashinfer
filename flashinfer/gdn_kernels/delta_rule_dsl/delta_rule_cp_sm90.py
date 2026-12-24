@@ -639,7 +639,9 @@ class CPDeltaRuleMNPrecomputeSm90(KeyedCompileMixin):
         dtype: type[cutlass.Numeric] = cutlass.Float16,
         acc_dtype: type[cutlass.Numeric] = cutlass.Float32,
         cu_seqlens_dtype: torch.dtype = torch.int64,
+        skip_last: bool = False,
     ):
+        self.skip_last = skip_last
         self.dtype = dtype
         self.acc_dtype = acc_dtype
         self.cu_seqlens_dtype = cu_seqlens_dtype
@@ -650,6 +652,7 @@ class CPDeltaRuleMNPrecomputeSm90(KeyedCompileMixin):
         self.t_stage = 2
         self.alpha_stage = 4
         self.manual_cache_key(
+            "skip_last",
             "dtype",
             "acc_dtype",
             "cu_seqlens_dtype",
@@ -1379,6 +1382,9 @@ class CPDeltaRuleMNPrecomputeSm90(KeyedCompileMixin):
         seq_start = g_cu_seqlens[seq_idx]
         seq_len = cutlass.Int32(g_cu_seqlens[seq_idx + 1] - seq_start)
         num_cp_chunks = chunks_for_len(seq_len, chunk_len)
+        if cutlass.const_expr(self.skip_last):
+            num_cp_chunks -= 1
+        # CTA-uniform: all loaders and both math groups share this predicate.
         is_valid_chunk = chunk_idx_in_seq < num_cp_chunks
 
         tok_offset = seq_start + chunk_idx_in_seq * chunk_len
@@ -1632,8 +1638,12 @@ class CPDeltaRuleMNPrecomputeSm90(KeyedCompileMixin):
 
 
 @functools.cache
-def _get_mn_precompute_kernel(kernel_dtype, cu_seqlens_dtype):
-    return CPDeltaRuleMNPrecomputeSm90(kernel_dtype, cu_seqlens_dtype=cu_seqlens_dtype)
+def _get_mn_precompute_kernel(kernel_dtype, cu_seqlens_dtype, skip_last: bool = False):
+    return CPDeltaRuleMNPrecomputeSm90(
+        kernel_dtype,
+        cu_seqlens_dtype=cu_seqlens_dtype,
+        skip_last=skip_last,
+    )
 
 
 def cp_delta_rule_mn_precompute_dsl_sm90(
@@ -1645,6 +1655,8 @@ def cp_delta_rule_mn_precompute_dsl_sm90(
     total_seqlen: int,
     cp_chunk_len: int = 4096,
     max_seqlen: int | None = None,
+    *,
+    _skip_last: bool = False,
 ):
     """Run the SM90 CP preprocess kernel and return its native output layout.
 
@@ -1654,6 +1666,9 @@ def cp_delta_rule_mn_precompute_dsl_sm90(
 
     Inputs must already be contiguous. This wrapper validates that contract but
     does not materialize contiguous copies.
+
+    With `_skip_last=True`, each sequence's last row is left unwritten.
+    Use the same setting for fixup.
     """
 
     if k.ndim != 3:
@@ -1729,13 +1744,25 @@ def cp_delta_rule_mn_precompute_dsl_sm90(
         max_seqlen,
         k.device,
         stream,
+        skip_last=_skip_last,
     )
     launch(k, v, alpha, cu_seqlens, stream)
     return transfer_t, state_t
 
 
 def _prepare_mn_precompute(
-    k, v, t, alpha, cu_seqlens, total_seqlen, cp_chunk_len, max_seqlen, device, stream
+    k,
+    v,
+    t,
+    alpha,
+    cu_seqlens,
+    total_seqlen,
+    cp_chunk_len,
+    max_seqlen,
+    device,
+    stream,
+    *,
+    skip_last: bool = False,
 ):
     """Return the local workspaces and a launcher taking the per-call tensors."""
     num_seqs = cu_seqlens.shape[0] - 1
@@ -1773,7 +1800,9 @@ def _prepare_mn_precompute(
         torch.bfloat16: cutlass.BFloat16,
     }[k.dtype]
 
-    kernel = _get_mn_precompute_kernel(kernel_dtype, cu_seqlens.dtype)
+    kernel = _get_mn_precompute_kernel(
+        kernel_dtype, cu_seqlens.dtype, skip_last=skip_last
+    )
     compiled = get_cached_compile(kernel, _SM90_COMPILE_OPTIONS)
     if compiled is None:
         from_dlpack = lambda *args, **kwargs: cute.runtime.from_dlpack(
@@ -1858,7 +1887,9 @@ class CPDeltaRuleFixupHmmaSm90(KeyedCompileMixin):
         cu_seqlens_dtype: torch.dtype = torch.int64,
         state_indices_dtype: torch.dtype | None = None,
         initial_state_inner_strides: tuple[int, ...] | None = None,
+        skip_last: bool = False,
     ):
+        self.skip_last = skip_last
         self.needs_initial_state = needs_initial_state
         self.initial_state_dtype = initial_state_dtype
         self.use_state_indices = use_state_indices
@@ -1883,6 +1914,7 @@ class CPDeltaRuleFixupHmmaSm90(KeyedCompileMixin):
         )
         self.use_3xtf32 = False
         self.manual_cache_key(
+            "skip_last",
             "needs_initial_state",
             "initial_state_dtype",
             "use_state_indices",
@@ -2210,6 +2242,8 @@ class CPDeltaRuleFixupHmmaSm90(KeyedCompileMixin):
         seq_start = g_cu_seqlens[seq_idx]
         seq_len = cutlass.Int32(g_cu_seqlens[seq_idx + 1] - seq_start)
         num_chunks = chunks_for_len(seq_len, chunk_len)
+        if cutlass.const_expr(self.skip_last):
+            num_chunks -= 1
         chunk_start = varlen_chunk_idx(seq_idx, seq_start, 0, chunk_len)
 
         smem_layout_atom = warpgroup.make_smem_layout_atom(
@@ -2384,7 +2418,9 @@ class CPDeltaRuleFixupSimtSm90(KeyedCompileMixin):
         cu_seqlens_dtype: torch.dtype = torch.int64,
         state_indices_dtype: torch.dtype | None = None,
         initial_state_inner_strides: tuple[int, ...] | None = None,
+        skip_last: bool = False,
     ):
+        self.skip_last = skip_last
         self.needs_initial_state = needs_initial_state
         self.initial_state_dtype = initial_state_dtype
         self.use_state_indices = use_state_indices
@@ -2399,6 +2435,7 @@ class CPDeltaRuleFixupSimtSm90(KeyedCompileMixin):
         self.min_blocks_per_mp = 2
         self.registers_per_thread = 256
         self.manual_cache_key(
+            "skip_last",
             "needs_initial_state",
             "initial_state_dtype",
             "use_state_indices",
@@ -2614,9 +2651,12 @@ class CPDeltaRuleFixupSimtSm90(KeyedCompileMixin):
         seq_start = g_cu_seqlens[seq_idx]
         seq_end = g_cu_seqlens[seq_idx + 1]
         seq_len = cutlass.Int32(seq_end - seq_start)
-        num_chunks = chunks_for_len(seq_len, chunk_len)
+        physical_chunks = chunks_for_len(seq_len, chunk_len)
+        num_chunks = physical_chunks
+        if cutlass.const_expr(self.skip_last):
+            num_chunks -= 1
         chunk_start = varlen_chunk_idx(seq_idx, seq_start, 0, chunk_len)
-        gap_start = chunk_start + num_chunks
+        gap_start = chunk_start + physical_chunks
         gap_end = total_cp_chunks
         if seq_idx + cutlass.Int32(1) < num_seqs:
             gap_end = varlen_chunk_idx(
@@ -2727,9 +2767,11 @@ def _get_fixup_kernel(
     cu_seqlens_dtype,
     state_indices_dtype,
     initial_state_inner_strides,
+    skip_last: bool = False,
 ):
     if kernel_kind == "simt_row4":
         return CPDeltaRuleFixupSimtSm90(
+            skip_last=skip_last,
             needs_initial_state=needs_initial_state,
             initial_state_dtype=state_dtype_to_cutlass(initial_state_dtype),
             rows_per_cta=4,
@@ -2740,6 +2782,7 @@ def _get_fixup_kernel(
         )
     if kernel_kind == "simt_row8":
         return CPDeltaRuleFixupSimtSm90(
+            skip_last=skip_last,
             needs_initial_state=needs_initial_state,
             initial_state_dtype=state_dtype_to_cutlass(initial_state_dtype),
             rows_per_cta=8,
@@ -2750,6 +2793,7 @@ def _get_fixup_kernel(
         )
     if kernel_kind == "hmma":
         return CPDeltaRuleFixupHmmaSm90(
+            skip_last=skip_last,
             needs_initial_state=needs_initial_state,
             initial_state_dtype=state_dtype_to_cutlass(initial_state_dtype),
             use_state_indices=use_state_indices,
@@ -2769,6 +2813,7 @@ def cp_delta_rule_fixup_dsl_sm90(
     initial_state: torch.Tensor | None = None,
     state_indices: torch.Tensor | None = None,
     *,
+    _skip_last: bool = False,
     _kernel_kind: str | None = None,
 ):
     """Fix CP precompute chunk artifacts into global chunk-boundary states.
@@ -2776,6 +2821,8 @@ def cp_delta_rule_fixup_dsl_sm90(
     Flat varlen workspaces use the native
     `(total_cp_chunks, num_heads, DimV, DimK)` layout produced by
     `cp_delta_rule_mn_precompute_dsl_sm90`.
+
+    With `_skip_last=True`, fixup skips each sequence's last input and output row.
     """
 
     if local_transfer.ndim != 4:
@@ -2857,6 +2904,7 @@ def cp_delta_rule_fixup_dsl_sm90(
         _kernel_kind,
         device,
         stream,
+        skip_last=_skip_last,
     )
     launch(initial_state, state_indices, cu_seqlens, stream)
     return fixed_state
@@ -2872,6 +2920,8 @@ def _prepare_fixup(
     kernel_kind,
     device,
     stream,
+    *,
+    skip_last: bool = False,
 ):
     """Return the fixed-state workspace and a launcher taking the per-call tensors."""
     total_cp_chunks, num_heads, _, d = local_transfer.shape
@@ -2914,6 +2964,7 @@ def _prepare_fixup(
             if use_state_indices and needs_initial_state
             else None
         ),
+        skip_last=skip_last,
     )
     compiled = get_cached_compile(kernel, _SM90_COMPILE_OPTIONS)
     if compiled is None:
@@ -4815,6 +4866,8 @@ def _prepare_cp_delta_rule(
     t, launch_t = _prepare_t_precompute(
         k, beta, cu_seqlens, total_seqlen, max_seqlen, device, stream
     )
+    # Prefill reads only the preceding fixed row and writes checkpoints and
+    # final state from its own running state, so neither stage needs the last row.
     local_transfer, local_state, launch_mn = _prepare_mn_precompute(
         k,
         v,
@@ -4826,6 +4879,7 @@ def _prepare_cp_delta_rule(
         max_seqlen,
         device,
         stream,
+        skip_last=True,
     )
     fixed_state, launch_fixup = _prepare_fixup(
         local_transfer,
@@ -4837,6 +4891,7 @@ def _prepare_cp_delta_rule(
         None,
         device,
         stream,
+        skip_last=True,
     )
     launch_prefill = _prepare_prefill(
         o,
