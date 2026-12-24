@@ -791,16 +791,20 @@ def _dequant_chunk_tactics(k: int, n: int) -> List[int]:
     """Single N-chunk row count (multiple of 128) bounding the BF16 weight workspace.
 
     A fixed 128 MiB budget bounds transient weight scratch above L2 while keeping large
-    cuBLAS N-tiles, avoiding sub-chunk heuristic non-monotonicity and extra tuning cost."""
-    n_aligned = round_up(n, 128)
-    rows = max(128, (_DEQUANT_W_BUDGET_BYTES // (2 * k)) // 128 * 128)
-    return [min(rows, n_aligned)]
+    cuBLAS N-tiles, avoiding sub-chunk heuristic non-monotonicity and extra tuning cost.
+    Returns an empty list when even a single 128-row tile exceeds the budget."""
+    if k <= 0 or n <= 0:
+        return []
+    rows = (_DEQUANT_W_BUDGET_BYTES // (2 * k)) // 128 * 128
+    if rows < 128:
+        return []
+    return [min(rows, round_up(n, 128))]
 
 
 class Sm8xMmFp4DequantCublasRunner(TunableRunner):
-    """SM80 NVFP4 BF16 ``mm_fp4`` candidate: linear BF16 dequantization + cuBLAS BF16 GEMM
-    (FP32 compute, ``CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION``; matches
-    ``Sm8xMmFp4Runner`` within 1 BF16 ULP, and bit-exact on standard synthetic inputs).
+    """SM8x NVFP4 BF16 ``mm_fp4`` candidate: linear BF16 dequantization + cuBLAS BF16 GEMM
+    (FP32 compute, ``CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION``; bit-exact vs
+    ``Sm8xMmFp4Runner`` for unit alpha, and within BF16 rounding tolerance for non-unit alpha).
     Tactic: N-chunk row count (multiple of 128)."""
 
     def __init__(self, disallow_rpr: bool = True):
@@ -824,7 +828,13 @@ class Sm8xMmFp4DequantCublasRunner(TunableRunner):
         k = 2 * int(a.shape[1])
         n = int(b.shape[1])
         if tactic is None or tactic == -1:
-            n_chunk_rows = _dequant_chunk_tactics(k, n)[0]
+            tactics = _dequant_chunk_tactics(k, n)
+            if not tactics:
+                raise ValueError(
+                    f"Sm8xMmFp4DequantCublasRunner: K={k} exceeds the "
+                    f"{_DEQUANT_W_BUDGET_BYTES // (1 << 20)} MiB weight chunk budget"
+                )
+            n_chunk_rows = tactics[0]
         else:
             n_chunk_rows = int(tactic)
         if alpha is None:
@@ -908,9 +918,10 @@ def sm8x_mm_fp4_runners(
     check); ``use_shuffled_weight``: ``b`` and its scales in the trtllm backend's row shuffle.
     On SM86 and SM89 an FP16 output of NVFP4 operands with 128x4 scales, unshuffled, has the
     FP32-accumulate runner first (the untuned default) and the FP16-accumulate one after it.
-    On SM80 a BF16 output of unshuffled NVFP4 operands with 128x4 scales, scalar alpha, and
+    On SM8x a BF16 output of unshuffled NVFP4 operands with 128x4 scales, scalar alpha, and
     N % 8 == 0 also offers ``Sm8xMmFp4DequantCublasRunner`` as an autotuner candidate after
-    the default ``Sm8xMmFp4Runner``."""
+    the default ``Sm8xMmFp4Runner``; high-occupancy small-R pruning stays SM80-only because
+    R=16/R=32 outperform R=64 on SM86/SM89."""
     m, k, n = int(a.shape[0]), 2 * int(a.shape[1]), int(b.shape[1])
     if k % 32:
         raise ValueError(f"mm_fp4 on SM8x requires K % 32 == 0, got K={k}")
@@ -943,17 +954,21 @@ def sm8x_mm_fp4_runners(
         and not (use_shuffled_weight or use_8x4_sf_layout)
         and (alpha is None or alpha.numel() == 1)
         and n % 8 == 0
-        and cc == (8, 0)
+        and cc[0] == 8
+        and bool(_dequant_chunk_tactics(k, n))
     ):
         # Prepare beta=0 eagerly when outside graph capture so the runner list stays
         # deterministic without failing untuned/cache-miss captures that select
         # Sm8xMmFp4Runner. If Sm8xMmFp4DequantCublasRunner is actually invoked under
         # capture before _zeros is prepared, its forward() raises explicitly via _zeros().
         dev_key = (device.type, device.index)
-        if dev_key not in _zeros_cache and not _is_current_stream_capturing():
-            _zeros(device)
+        if dev_key not in _zeros_cache:
+            with torch.cuda.device(device):
+                capturing = _is_current_stream_capturing()
+            if not capturing:
+                _zeros(device)
         return [
-            _runner(False, False, False, False, True),
+            _runner(False, False, False, False, cc == (8, 0)),
             _dequant_cublas_runner(True),
         ]
     return runners

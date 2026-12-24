@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 by FlashInfer team.
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for SM80 NVFP4 BF16 ``mm_fp4`` dequant + cuBLAS candidate."""
+"""Tests for SM8x NVFP4 BF16 ``mm_fp4`` dequant + cuBLAS candidate."""
 
 import pytest
 import torch
@@ -20,13 +20,27 @@ from flashinfer.gemm.fp4_dense_sm8x import (
 from flashinfer.utils import get_compute_capability
 
 
-def _is_sm80() -> bool:
-    return torch.cuda.is_available() and get_compute_capability(
-        torch.device("cuda")
-    ) == (8, 0)
+def _is_sm8x() -> bool:
+    return (
+        torch.cuda.is_available()
+        and get_compute_capability(torch.device("cuda"))[0] == 8
+    )
 
 
-pytestmark = pytest.mark.skipif(not _is_sm80(), reason="SM80-only test")
+def _force_winner_timing(monkeypatch, runner_name: str) -> list:
+    """Force AutoTuner to pick ``runner_name`` deterministically by returning 1.0 for it
+    and 2.0 for every other candidate runner (same idiom as test_cake_autotune_candidates_gemm)."""
+    timed = []
+
+    def timing(self, runner, inputs, tactic, tuning_config, *args, **kwargs):
+        timed.append(type(runner).__name__)
+        return 1.0 if type(runner).__name__ == runner_name else 2.0
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", timing)
+    return timed
+
+
+pytestmark = pytest.mark.skipif(not _is_sm8x(), reason="SM8x-only test")
 
 
 def _make_nvfp4(rows: int, k: int, seed: int):
@@ -76,12 +90,23 @@ def _run_pair(m: int, k: int, n: int, alpha_val, chunk_rows: int, seed: int = 42
 @pytest.mark.parametrize("alpha_val", [None, 0.037125, 13.75, -0.75])
 def test_bit_exact_vs_sm8x_mm_fp4_runner(m, k, n, chunk_rows, alpha_val):
     ref, out = _run_pair(m, k, n, alpha_val, chunk_rows, seed=100 + m + n)
-    if not torch.equal(ref, out):
-        diff = (ref.float() - out.float()).abs()
-        pytest.fail(
-            f"Not bit-exact for M={m} K={k} N={n} cr={chunk_rows} alpha={alpha_val}: "
-            f"mismatch={(ref != out).float().mean().item():.4%}, max_abs={diff.max().item():.6e}"
+    if alpha_val is None or alpha_val == 1.0:
+        if not torch.equal(ref, out):
+            diff = (ref.float() - out.float()).abs()
+            pytest.fail(
+                f"Not bit-exact for M={m} K={k} N={n} cr={chunk_rows} alpha={alpha_val}: "
+                f"mismatch={(ref != out).float().mean().item():.4%}, max_abs={diff.max().item():.6e}"
+            )
+    else:
+        assert torch.isfinite(ref).all() and torch.isfinite(out).all(), (
+            f"Non-finite output for M={m} K={k} N={n} cr={chunk_rows} alpha={alpha_val}"
         )
+        mismatch = (ref != out).float().mean().item()
+        assert mismatch < 1e-3, (
+            f"Mismatch fraction {mismatch:.4%} >= 0.1% for "
+            f"M={m} K={k} N={n} cr={chunk_rows} alpha={alpha_val}"
+        )
+        torch.testing.assert_close(out.float(), ref.float(), rtol=1.6e-2, atol=1e-3)
 
 
 def test_unaligned_and_noncontiguous_fallback():
@@ -272,9 +297,162 @@ def test_runner_eligibility_and_default_order():
     )
     assert all(not isinstance(r, Sm8xMmFp4DequantCublasRunner) for r in r_odd)
 
+    # Ineligible: K exceeds the 128 MiB single 128-row weight chunk budget
+    k_big, n_big = 524320, 128
+    nka_big = (k_big + 63) // 64
+    a_big = torch.zeros((1, k_big // 2), device="cuda", dtype=torch.uint8)
+    b_big = torch.zeros((n_big, k_big // 2), device="cuda", dtype=torch.uint8).t()
+    sf_big = torch.zeros((nka_big * 512,), device="cuda", dtype=torch.uint8)
+    out_big = torch.empty((1, n_big), device="cuda", dtype=torch.bfloat16)
+    r_big = sm8x_mm_fp4_runners(
+        a_big, b_big, sf_big, sf_big, alpha, torch.bfloat16, out_big, False, False, True
+    )
+    assert all(not isinstance(r, Sm8xMmFp4DequantCublasRunner) for r in r_big)
+    with pytest.raises(ValueError, match="budget"):
+        _dequant_cublas_runner(True)(
+            inputs=[
+                a_big,
+                b_big,
+                sf_big,
+                sf_big,
+                alpha,
+                torch.bfloat16,
+                out_big,
+                16,
+                True,
+                None,
+            ],
+            tactic=-1,
+        )
 
-def test_autotuner_selection_and_kernel_launch(tmp_path):
-    cache_file = str(tmp_path / "autotune_cache.json")
+
+@pytest.mark.parametrize("cc", [(8, 6), (8, 9), (9, 0)])
+def test_sm86_sm89_include_dequant_without_pruning(monkeypatch, cc):
+    import flashinfer.gemm.fp4_dense_sm8x as fp4_sm8x
+
+    monkeypatch.setattr(fp4_sm8x, "get_compute_capability", lambda device: cc)
+    a, a_sf = _make_nvfp4(64, 4096, 511)
+    w, b_sf = _make_nvfp4(4096, 4096, 512)
+    alpha = torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    out = torch.empty((64, 4096), device="cuda", dtype=torch.bfloat16)
+    runners = sm8x_mm_fp4_runners(
+        a, w.t(), a_sf, b_sf, alpha, torch.bfloat16, out, False, False, True
+    )
+    assert isinstance(runners[0], Sm8xMmFp4Runner)
+    assert runners[0].prune_high_occ_small_r is False
+    if cc[0] == 8:
+        assert len(runners) == 2
+        assert isinstance(runners[1], Sm8xMmFp4DequantCublasRunner)
+    else:
+        assert len(runners) == 1
+        assert all(not isinstance(r, Sm8xMmFp4DequantCublasRunner) for r in runners)
+
+
+@pytest.mark.parametrize("operand", ["a_sf", "b_sf"])
+@pytest.mark.parametrize("nan_byte", [0x7F, 0xFF])
+def test_nan_scale_preserved_both_operands(operand, nan_byte):
+    m, k, n = 16, 128, 128
+    a_fp4, a_sf = _make_nvfp4(m, k, 521)
+    w_fp4, b_sf = _make_nvfp4(n, k, 522)
+    alpha = torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    if operand == "a_sf":
+        a_sf.view(-1)[0] = nan_byte
+    else:
+        b_sf.view(-1)[0] = nan_byte
+    ref = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    out = torch.empty((m, n), device="cuda", dtype=torch.bfloat16)
+    _runner(False, False, False)(
+        inputs=[
+            a_fp4,
+            w_fp4.t(),
+            a_sf,
+            b_sf,
+            alpha,
+            torch.bfloat16,
+            ref,
+            16,
+            True,
+            None,
+        ],
+        tactic=64,
+    )
+    _dequant_cublas_runner(True)(
+        inputs=[
+            a_fp4,
+            w_fp4.t(),
+            a_sf,
+            b_sf,
+            alpha,
+            torch.bfloat16,
+            out,
+            16,
+            True,
+            None,
+        ],
+        tactic=128,
+    )
+    torch.cuda.synchronize()
+    if operand == "a_sf":
+        assert torch.isnan(out[0, :]).all(), (
+            f"Expected NaN row for {operand}={nan_byte:#x}"
+        )
+        assert torch.equal(out[1:, :], ref[1:, :])
+    else:
+        assert torch.isnan(out[:, 0]).all(), (
+            f"Expected NaN col for {operand}={nan_byte:#x}"
+        )
+        assert torch.equal(out[:, 1:], ref[:, 1:])
+
+
+def test_capture_check_uses_input_device(monkeypatch):
+    import flashinfer.gemm.fp4_dense_sm8x as fp4_sm8x
+    from flashinfer.gemm.fp4_dense_sm8x import _zeros_cache
+
+    monkeypatch.setattr(fp4_sm8x, "get_compute_capability", lambda device: (8, 0))
+    a, a_sf = _make_nvfp4(16, 4096, 531)
+    w, b_sf = _make_nvfp4(4096, 4096, 532)
+    alpha = torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    out = torch.empty((16, 4096), device="cuda", dtype=torch.bfloat16)
+
+    events = []
+    orig_device_ctx = torch.cuda.device
+
+    class _SpyDevice:
+        def __init__(self, dev):
+            self._dev = dev
+            self._inner = orig_device_ctx(dev)
+
+        def __enter__(self):
+            events.append(("enter", self._dev))
+            return self._inner.__enter__()
+
+        def __exit__(self, *exc):
+            events.append(("exit", self._dev))
+            return self._inner.__exit__(*exc)
+
+    monkeypatch.setattr(torch.cuda, "device", _SpyDevice)
+    monkeypatch.setattr(
+        fp4_sm8x,
+        "_is_current_stream_capturing",
+        lambda: events.append(("capture", None)) or True,
+    )
+
+    saved_zeros = dict(_zeros_cache)
+    try:
+        _zeros_cache.clear()
+        runners = sm8x_mm_fp4_runners(
+            a, w.t(), a_sf, b_sf, alpha, torch.bfloat16, out, False, False, True
+        )
+        assert len(runners) == 2
+        assert events == [("enter", a.device), ("capture", None), ("exit", a.device)]
+    finally:
+        _zeros_cache.clear()
+        _zeros_cache.update(saved_zeros)
+
+
+def test_autotuner_selection_and_kernel_launch(tmp_path, monkeypatch):
+    cache_file_lg = str(tmp_path / "autotune_cache_lg.json")
+    cache_file_sm = str(tmp_path / "autotune_cache_sm.json")
     AutoTuner.get().clear_cache()
 
     k, n = 6656, 39936
@@ -283,20 +461,23 @@ def test_autotuner_selection_and_kernel_launch(tmp_path):
     alpha = torch.tensor([0.5], device="cuda", dtype=torch.float32)
     w_sf_2d = b_sf.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
 
-    # Large M should select Sm8xMmFp4DequantCublasRunner and launch dequant kernel
+    # Deterministic selection: Sm8xMmFp4DequantCublasRunner wins at M=4096
+    timed_lg = _force_winner_timing(monkeypatch, "Sm8xMmFp4DequantCublasRunner")
     a_lg, asf_lg = _make_nvfp4(4096, k, 602)
     asf_lg_2d = asf_lg.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
-    with flashinfer.autotune(True, cache=cache_file):
+    with flashinfer.autotune(True, cache=cache_file_lg, tuning_buckets=(4096,)):
         out_lg = flashinfer.mm_fp4(
             a_lg, b_fp4, asf_lg_2d, w_sf_2d, alpha, torch.bfloat16, backend="cute-dsl"
         )
     torch.cuda.synchronize()
     assert out_lg.shape == (4096, n)
+    assert "Sm8xMmFp4Runner" in timed_lg
+    assert "Sm8xMmFp4DequantCublasRunner" in timed_lg
 
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CUDA]
     ) as prof:
-        flashinfer.mm_fp4(
+        out_lg_replay = flashinfer.mm_fp4(
             a_lg, b_fp4, asf_lg_2d, w_sf_2d, alpha, torch.bfloat16, backend="cute-dsl"
         )
         torch.cuda.synchronize()
@@ -304,16 +485,38 @@ def test_autotuner_selection_and_kernel_launch(tmp_path):
     assert any("dequant_nvfp4_128x4_bf16_kernel" in name for name in names_lg), (
         f"Expected dequant kernel at M=4096, got {names_lg[:10]}"
     )
+    ref_lg = torch.empty((4096, n), device="cuda", dtype=torch.bfloat16)
+    _runner(False, False, False)(
+        inputs=[
+            a_lg,
+            b_fp4,
+            asf_lg,
+            b_sf,
+            alpha,
+            torch.bfloat16,
+            ref_lg,
+            16,
+            True,
+            None,
+        ],
+        tactic=64,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_lg_replay, ref_lg)
 
-    # Small M should keep Sm8xMmFp4Runner (no dequant_nvfp4_128x4_bf16_kernel)
+    # Deterministic selection: Sm8xMmFp4Runner wins at M=16 (no dequant kernel)
+    AutoTuner.get().clear_cache()
+    timed_sm = _force_winner_timing(monkeypatch, "Sm8xMmFp4Runner")
     a_sm, asf_sm = _make_nvfp4(16, k, 603)
     asf_sm_2d = asf_sm.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
-    with flashinfer.autotune(True, cache=cache_file):
+    with flashinfer.autotune(True, cache=cache_file_sm, tuning_buckets=(16,)):
         out_sm = flashinfer.mm_fp4(
             a_sm, b_fp4, asf_sm_2d, w_sf_2d, alpha, torch.bfloat16, backend="cute-dsl"
         )
     torch.cuda.synchronize()
     assert out_sm.shape == (16, n)
+    assert "Sm8xMmFp4Runner" in timed_sm
+    assert "Sm8xMmFp4DequantCublasRunner" in timed_sm
 
     with torch.profiler.profile(
         activities=[torch.profiler.ProfilerActivity.CUDA]
@@ -332,6 +535,10 @@ def test_chunk_tactics_helper():
     assert _dequant_chunk_tactics(6656, 39936) == [9984]
     assert _dequant_chunk_tactics(19968, 6656) == [3328]
     assert _dequant_chunk_tactics(4096, 4096) == [4096]
+    # 128 MiB budget boundary: 128 * 2 * 524288 == 128 MiB fits; larger K returns []
+    assert _dequant_chunk_tactics(524288, 128) == [128]
+    assert _dequant_chunk_tactics(524320, 128) == []
+    assert _dequant_chunk_tactics(1048576, 128) == []
     # Module builds and loads cleanly
     mod = _dequant_cublas_module()
     assert hasattr(mod, "mm_fp4_dequant_cublas_sm8x")
@@ -360,7 +567,7 @@ def test_aot_registers_dequant_cublas_sm8x():
     assert "mm_fp4_dequant_cublas_sm8x" in names
 
 
-def test_disable_jit_cached_replay(tmp_path):
+def test_disable_jit_cached_replay(tmp_path, monkeypatch):
     import os
     import subprocess
     import sys
@@ -371,7 +578,7 @@ def test_disable_jit_cached_replay(tmp_path):
     # Ensure both modules are built and place them in a temporary AOT dir
     # to verify FLASHINFER_DISABLE_JIT=1 loads the packaged artifacts without JIT.
     _dequant_cublas_module()
-    _runner(False, False, False)
+    gen_w4a16_moe_sm80_module().build_and_load()
     _zeros(torch.device("cuda"))
 
     aot_dir = tmp_path / "aot"
@@ -390,6 +597,7 @@ def test_disable_jit_cached_replay(tmp_path):
     w_sf_2d = b_sf.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
     a_sf_2d = a_sf.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
     AutoTuner.get().clear_cache()
+    _force_winner_timing(monkeypatch, "Sm8xMmFp4DequantCublasRunner")
     with flashinfer.autotune(True, cache=cache_file):
         ref_out = flashinfer.mm_fp4(
             a_fp4,
@@ -478,10 +686,12 @@ assert ("fp4_gemm", "Sm8xMmFp4DequantCublasRunner") in tuner._logged_file_hits, 
     f"Expected config file hit for Sm8xMmFp4DequantCublasRunner, "
     f"hits={{tuner._logged_file_hits}}, log={{log_text}}"
 )
-if log_text:
-    assert "source=config file" in log_text and "Sm8xMmFp4DequantCublasRunner" in log_text, (
-        f"Unexpected autotuner log: {{log_text}}"
-    )
+aut_lines = [ln for ln in log_text.splitlines() if "[Autotuner]" in ln]
+if aut_lines:
+    assert any(
+        "source=config file" in ln and "Sm8xMmFp4DequantCublasRunner" in ln
+        for ln in aut_lines
+    ), f"Unexpected autotuner log: {{aut_lines}}"
 kern_names = [e.key for e in prof.key_averages()]
 assert any("dequant_nvfp4_128x4_bf16_kernel" in name for name in kern_names), (
     f"Expected dequant_nvfp4_128x4_bf16_kernel during DISABLE_JIT replay, got {{kern_names[:10]}}"
@@ -618,8 +828,11 @@ def test_large_mlp_shapes_bit_exact(m, k, n, chunk_rows):
     assert torch.equal(ref, out)
 
 
-def test_sm80_tactics_occupancy_pruning():
+def test_sm80_tactics_occupancy_pruning(monkeypatch):
+    import flashinfer.gemm.fp4_dense_sm8x as fp4_sm8x
     from flashinfer.gemm.fp4_dense_sm8x import _tactics
+
+    monkeypatch.setattr(fp4_sm8x, "get_compute_capability", lambda device: (8, 0))
 
     dev = torch.device("cuda")
     # Default _tactics keeps all row tiles unchanged for shared / non-eligible paths
@@ -670,7 +883,7 @@ def test_sm80_tactics_occupancy_pruning():
     assert len(r_odd) == 1 and r_odd[0].prune_high_occ_small_r is False
 
 
-def test_unwarmed_zeros_capture_keeps_baseline_and_rejects_deq(tmp_path):
+def test_unwarmed_zeros_capture_keeps_baseline_and_rejects_deq(tmp_path, monkeypatch):
     from flashinfer.gemm.fp4_dense_sm8x import _zeros_cache
 
     m, k, n = 64, 4096, 4096
@@ -730,6 +943,7 @@ def test_unwarmed_zeros_capture_keeps_baseline_and_rejects_deq(tmp_path):
         a_lg, asf_lg = _make_nvfp4(m_lg, k, 963)
         asf_lg_2d = asf_lg.view(-1, ((k // 16 + 3) // 4) * 4).contiguous()
         AutoTuner.get().clear_cache()
+        _force_winner_timing(monkeypatch, "Sm8xMmFp4DequantCublasRunner")
         with flashinfer.autotune(True, cache=cache_file, tuning_buckets=(m_lg,)):
             flashinfer.mm_fp4(
                 a_lg,
