@@ -688,6 +688,7 @@ fused_add_rmsnorm_quant_trace = TraceTemplate(
         ),
         "residual": Tensor(
             ["batch_size", "hidden_size"],
+            param="residual",
             dtype_from="input",
             description="Updated residual (in-place: residual += input).",
         ),

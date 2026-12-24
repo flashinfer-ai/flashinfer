@@ -195,6 +195,18 @@ def _alloc_like(
         device = devices.pop()
 
     resolved_axes = dict(axes) if axes is not None else {}
+    if src is not None:
+        src_desc = next(
+            (
+                inp
+                for key, inp in template.inputs.items()
+                if isinstance(inp, Tensor) and (inp.param or key) == desc.dtype_from
+            ),
+            None,
+        )
+        if src_desc is not None and tuple(src_desc.dim_names) == tuple(desc.dim_names):
+            return torch.empty(src.shape, dtype=dtype, device=device)
+
     if any(dim not in resolved_axes for dim in desc.dim_names):
         extractors = template._build_axis_extractors()
         for dim in desc.dim_names:

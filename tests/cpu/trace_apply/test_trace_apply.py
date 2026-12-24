@@ -1809,6 +1809,30 @@ def test_alloc_like_resolves_output_shape_and_contiguity_with_dtype_from():
     assert tuple(out_act.shape) == (3, 8)
     assert out_act.dtype == torch.float16 and out_act.is_contiguous()
 
+    # 4) rmsnorm with a 3-D input: output shares dim_names with dtype_from="input",
+    # so the allocated DPS buffer preserves the 3-D shape (2, 4, 8) and is contiguous.
+    from flashinfer.trace.templates.norm import rmsnorm_trace
+
+    x3d = torch.randn(2, 4, 16, dtype=torch.bfloat16)[..., ::2]
+    assert not x3d.is_contiguous()
+    w = torch.randn(8, dtype=torch.bfloat16)
+    seen_rms: list[tuple[tuple[int, ...], torch.dtype, bool]] = []
+
+    def _rms_dps(hidden_states, weight, output):
+        seen_rms.append((tuple(output.shape), output.dtype, output.is_contiguous()))
+        output.copy_(hidden_states)
+
+    out_rms = adapt.adapt_and_call(
+        template=rmsnorm_trace,
+        fn=_rms_dps,
+        namespace={"input": x3d, "weight": w},
+        dps=True,
+        is_inplace=False,
+        dests={},
+    )
+    assert seen_rms == [((2, 4, 8), torch.bfloat16, True)]
+    assert tuple(out_rms.shape) == (2, 4, 8) and out_rms.is_contiguous()
+
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("dtype_from", [None, "out"])
@@ -1846,11 +1870,39 @@ def test_derive_output_dests_avoids_aliasing_multiple_outputs_to_out():
     from flashinfer.trace.templates.norm import fused_add_rmsnorm_quant_trace
     from flashinfer.trace_apply import apply
 
-    # Live multi-output API with out= and residual: only "out" binds to "out".
+    # Live multi-output API with out= and in-place residual: out -> out, residual -> residual.
     dests = apply._derive_output_dests(
         fused_add_rmsnorm_quant_trace, fnorm.fused_add_rmsnorm_quant
     )
-    assert dests == {"out": "out"}
+    assert dests == {"out": "out", "residual": "residual"}
+
+    # Value-returning solution copies both quantized output into out= and updated residual into residual.
+    from flashinfer.trace_apply import adapt
+
+    x = torch.randn(4, 8, dtype=torch.bfloat16)
+    residual = torch.zeros_like(x)
+    weight = torch.ones(8, dtype=torch.bfloat16)
+    out_buf = torch.zeros(4, 8, dtype=torch.float32)
+    expected_out = torch.full_like(out_buf, 2.0)
+    expected_res = torch.full_like(residual, 3.0)
+
+    ret = adapt.adapt_and_call(
+        template=fused_add_rmsnorm_quant_trace,
+        fn=lambda **inputs: (expected_out, expected_res),
+        namespace={
+            "out": out_buf,
+            "input": x,
+            "residual": residual,
+            "weight": weight,
+            "scale": 1.0,
+        },
+        dps=False,
+        is_inplace=True,
+        dests=dests,
+    )
+    assert ret is None
+    assert torch.equal(out_buf, expected_out)
+    assert torch.equal(residual, expected_res)
 
     # Multi-output template without an "out" output key must not bind every output to "out".
     multi_tpl = TraceTemplate(
