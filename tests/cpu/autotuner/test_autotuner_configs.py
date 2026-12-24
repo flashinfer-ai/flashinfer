@@ -1894,6 +1894,86 @@ class TestSaveKeepsAnotherWritersEntry:
         assert self._namespaces(p) == {"ns": {"k": 1}}
 
     @pytest.mark.cpu_only
+    def test_failed_nested_save_does_not_hide_another_writer(
+        self, tmp_path, monkeypatch
+    ):
+        """The enclosing context must not write back a record that it loaded
+        and another writer has removed since."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, q = str(tmp_path / "a.json"), str(tmp_path / "q.json")
+        writer = self._process()
+        writer.save_configs(q)
+        writer.publish_namespaced_records("ns", {"k": 1})
+        writer.save_configs(a)
+
+        def failing_replace(src, dst):
+            raise OSError("disk full")
+
+        tuner = self._process()
+        with (
+            pytest.raises(RuntimeError, match="one writer per cache path"),
+            autotune(True, cache=a),
+        ):
+            with open(a) as f:
+                configs = json.load(f)
+            configs[autotuner_module._NAMESPACED_RECORDS_KEY] = {}
+            configs[autotuner_module._CACHE_GENERATION_KEY] = "another writer"
+            with open(a, "w") as f:
+                json.dump(configs, f)
+            with monkeypatch.context() as m:
+                m.setattr(os, "replace", failing_replace)
+                with pytest.raises(OSError, match="disk full"), autotune(True, cache=a):
+                    assert tuner.load_configs(q)
+                    tuner.publish_namespaced_records("ns2", {"k": 2})
+        assert self._namespaces(a) == {}
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("fail", [False, True])
+    @pytest.mark.parametrize("older", [None, "ns", "extra"])
+    @pytest.mark.parametrize("after_context", [False, True])
+    def test_enclosing_context_that_loaded_the_nested_file(
+        self, tmp_path, monkeypatch, fail, older, after_context
+    ):
+        """A direct save writes what the nested context saved or could not
+        save, not older records of the context that had loaded the file."""
+        monkeypatch.setattr(
+            autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}
+        )
+        a, b = str(tmp_path / "a.json"), str(tmp_path / "b.json")
+        writer = self._process()
+        writer.publish_namespaced_records("ns", {"k": "committed"})
+        writer.save_configs(b)
+
+        def failing_replace(src, dst):
+            raise OSError("disk full")
+
+        tuner = self._process()
+        with autotune(False, cache=a):
+            assert tuner.load_configs(b)
+            if older:
+                tuner.publish_namespaced_records(older, {"k": "older"})
+            with monkeypatch.context() as m:
+                if fail:
+                    m.setattr(os, "replace", failing_replace)
+                with (
+                    pytest.raises(OSError, match="disk full")
+                    if fail
+                    else contextlib.nullcontext(),
+                    autotune(True, cache=b),
+                ):
+                    tuner.publish_namespaced_records("other", {"k": "nested"})
+            if not after_context:
+                tuner.save_configs(b)
+        if after_context:
+            tuner.save_configs(b)
+        expected = {"ns": {"k": "committed"}, "other": {"k": "nested"}}
+        if older == "extra":
+            expected["extra"] = {"k": "older"}
+        assert self._namespaces(b) == expected
+
+    @pytest.mark.cpu_only
     def test_kept_records_are_not_replaced_by_older_ones(self, tmp_path, monkeypatch):
         monkeypatch.setattr(
             autotuner_module, "_collect_metadata", lambda: {"gpu": "test-gpu"}

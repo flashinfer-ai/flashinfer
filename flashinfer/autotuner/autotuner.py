@@ -6885,11 +6885,14 @@ class AutoTuner:
         abs_path = os.path.abspath(path)
         with self._lock:
             view = self._namespaced_views[-1]
-            if abs_path not in (view.path, view.source):
-                # Write the records of an enclosing context for this file, or
-                # those that an exited one could not save.
+            if abs_path != view.path:
+                # Write the records of an enclosing context for this file, unless
+                # the current one loaded it, or those that an exited one could
+                # not save.
                 for other in reversed(self._namespaced_views):
-                    if other.path == abs_path:
+                    if other.path == abs_path and (
+                        view.source != abs_path or not other.active
+                    ):
                         view = other
                         break
                 if not view.active:
@@ -6897,7 +6900,9 @@ class AutoTuner:
                     current = self._namespaced_views[-1]
                     file_seq = self._namespace_file_seq.get(abs_path, 0)
                     for ns, seq in current.dirty.items():
-                        if seq > max(file_seq, view.dirty.get(ns, 0)):
+                        if seq > max(file_seq, view.dirty.get(ns, 0)) or (
+                            current.source == abs_path and ns not in view.records
+                        ):
                             view.records[ns] = current.records[ns]
                             view.dirty[ns] = seq
         self._save_configs(path, view)
@@ -6917,7 +6922,7 @@ class AutoTuner:
             dirty_namespaces = {
                 ns: seq
                 for ns, seq in view.dirty.items()
-                if abs_path in (view.path, view.source) or seq > file_seq
+                if abs_path == view.path or seq > file_seq
             }
             observed = view.generations.get(abs_path)
             # This view and the others for this file, with their records now.
@@ -7508,7 +7513,8 @@ class AutoTuner:
                 else:
                     # One of them shows another file: hand over what is unsaved,
                     # with its generation unless older records depend on theirs.
-                    if view.dirty and other.dirty.keys() <= view.dirty.keys():
+                    older = other.dirty if other.source != view.path else other.records
+                    if view.dirty and older.keys() <= view.dirty.keys():
                         other.generations[view.path] = view.generations.get(view.path)
                     for ns in view.dirty:
                         other.records[ns] = view.records[ns]
