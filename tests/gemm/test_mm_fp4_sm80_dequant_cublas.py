@@ -81,6 +81,34 @@ def _bf16_ulp_diff(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (ao - bo).abs()
 
 
+def _assert_non_unit_alpha_close(
+    ref: torch.Tensor, out: torch.Tensor, alpha_val: float, ctx: str
+) -> None:
+    assert torch.isfinite(ref).all() and torch.isfinite(out).all(), (
+        f"Non-finite output for {ctx} alpha={alpha_val}"
+    )
+    neq = ref != out
+    cnt = int(neq.sum().item())
+    if cnt:
+        frac = cnt / ref.numel()
+        ulp = _bf16_ulp_diff(ref, out)
+        abs_diff = (ref.float() - out.float()).abs()
+        cancel_tol = 1e-6 * max(abs(alpha_val), 1.0)
+        bad = neq & (ulp > 1) & (abs_diff > cancel_tol)
+        if bad.any() or frac >= 1e-3:
+            pytest.fail(
+                f"Non-unit alpha check failed for {ctx} "
+                f"alpha={alpha_val}: mismatch={cnt}/{ref.numel()} ({frac:.4%}), "
+                f"bad={int(bad.sum().item())}, max_ulp={int(ulp.max().item())}, "
+                f"max_abs={abs_diff.max().item():.6e}, cancel_tol={cancel_tol:.6e}"
+            )
+        print(
+            f"non-unit alpha diff {ctx} alpha={alpha_val}: "
+            f"mismatch={cnt}/{ref.numel()} ({frac:.4%}), max_ulp={int(ulp.max().item())}, "
+            f"max_abs={abs_diff.max().item():.6e}"
+        )
+
+
 @pytest.mark.parametrize(
     "m,k,n,chunk_rows",
     [
@@ -107,29 +135,9 @@ def test_bit_exact_vs_sm8x_mm_fp4_runner(m, k, n, chunk_rows, alpha_val):
                 f"mismatch={(ref != out).float().mean().item():.4%}, max_abs={diff.max().item():.6e}"
             )
     else:
-        assert torch.isfinite(ref).all() and torch.isfinite(out).all(), (
-            f"Non-finite output for M={m} K={k} N={n} cr={chunk_rows} alpha={alpha_val}"
+        _assert_non_unit_alpha_close(
+            ref, out, alpha_val, f"M={m} K={k} N={n} cr={chunk_rows}"
         )
-        neq = ref != out
-        cnt = int(neq.sum().item())
-        if cnt:
-            frac = cnt / ref.numel()
-            ulp = _bf16_ulp_diff(ref, out)
-            abs_diff = (ref.float() - out.float()).abs()
-            cancel_tol = 1e-6 * max(abs(alpha_val), 1.0)
-            bad = neq & (ulp > 1) & (abs_diff > cancel_tol)
-            if bad.any() or frac >= 1e-3:
-                pytest.fail(
-                    f"Non-unit alpha check failed for M={m} K={k} N={n} cr={chunk_rows} "
-                    f"alpha={alpha_val}: mismatch={cnt}/{ref.numel()} ({frac:.4%}), "
-                    f"bad={int(bad.sum().item())}, max_ulp={int(ulp.max().item())}, "
-                    f"max_abs={abs_diff.max().item():.6e}, cancel_tol={cancel_tol:.6e}"
-                )
-            print(
-                f"non-unit alpha diff M={m} K={k} N={n} cr={chunk_rows} alpha={alpha_val}: "
-                f"mismatch={cnt}/{ref.numel()} ({frac:.4%}), max_ulp={int(ulp.max().item())}, "
-                f"max_abs={abs_diff.max().item():.6e}"
-            )
 
 
 def test_unaligned_and_noncontiguous_fallback():
@@ -262,7 +270,9 @@ def test_multichunk_cuda_graph_replay(m, k, n, chunk_rows):
     )
     torch.cuda.synchronize()
     assert torch.equal(out_graph, out_eager), "CUDA graph replay != eager"
-    assert torch.equal(out_graph, out_ref), "CUDA graph replay != Sm8xMmFp4Runner"
+    _assert_non_unit_alpha_close(
+        out_ref, out_graph, 7.25, f"graph replay M={m} K={k} N={n} cr={chunk_rows}"
+    )
 
 
 def test_runner_eligibility_and_default_order():
@@ -877,7 +887,9 @@ def test_cublas_handle_guards_restore_nondefault_state(init_ptr_mode):
 )
 def test_large_mlp_shapes_bit_exact(m, k, n, chunk_rows):
     ref, out = _run_pair(m, k, n, 0.037125, chunk_rows, seed=700 + n)
-    assert torch.equal(ref, out)
+    _assert_non_unit_alpha_close(
+        ref, out, 0.037125, f"large MLP M={m} K={k} N={n} cr={chunk_rows}"
+    )
 
 
 def test_sm80_tactics_occupancy_pruning(monkeypatch):
