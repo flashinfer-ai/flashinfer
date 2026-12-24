@@ -13,8 +13,8 @@
 # limitations under the License.
 
 """``use_cp="auto"`` boundaries of ``should_use_cp_host``,
-``should_use_cp_sm80_host`` and ``should_use_cp_sm110_host``, and the SM110 F/P
-ratio.
+``should_use_cp_sm80_host`` and ``should_use_cp_sm110_host``, the SM110 F/P
+ratio, and the SM12x wave-tail CP chunk length.
 
 No CI lane runs SM80 or SM110, so this pins their thresholds without hardware,
 and pins the SM100/SM107/SM120 thresholds of ``should_use_cp_host``.
@@ -23,10 +23,12 @@ and pins the SM100/SM107/SM120 thresholds of ``should_use_cp_host``.
 import pytest
 
 from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
+    choose_cp_chunk_len_host,
     cp_short_workload_ratio_host,
     should_use_cp_host,
     should_use_cp_sm80_host,
     should_use_cp_sm110_host,
+    wave_tail_chunk_len_host,
 )
 
 
@@ -99,3 +101,68 @@ def test_should_use_cp_sm110_host(cc, work, max_seq_len, expected) -> None:
 @pytest.mark.cpu_only
 def test_cp_short_workload_ratio_sm110() -> None:
     assert cp_short_workload_ratio_host((11, 0)) == (4, 5)
+
+
+_RTX_PRO_6000 = "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "seqlen, num_heads, num_sms, expected",
+    [
+        # 3 whole chunks fill 144 of 188 SMs; the tail is at most half a chunk.
+        (14976, 48, 188, 4288),
+        (20000, 48, 188, 5760),
+        (65536, 48, 188, 18752),
+        (14976, 48, 170, 4288),
+        # No idle SM, or the waiting tail CTAs would need a third round.
+        (14976, 48, 192, None),
+        (14976, 48, 150, None),
+        # Fewer SMs than heads.
+        (14976, 200, 188, None),
+    ],
+)
+def test_wave_tail_chunk_len(seqlen, num_heads, num_sms, expected) -> None:
+    assert wave_tail_chunk_len_host(seqlen, num_heads, num_sms) == expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("num_heads", [8, 16, 32, 48])
+@pytest.mark.parametrize("num_sms", [84, 170, 188])
+def test_wave_tail_chunk_len_keeps_tail_within_half_chunk(num_heads, num_sms) -> None:
+    whole_chunks = num_sms // num_heads
+    for seqlen in range(64, 70000, 97):
+        chunk_len = wave_tail_chunk_len_host(seqlen, num_heads, num_sms)
+        if chunk_len is None:
+            continue
+        assert chunk_len % 64 == 0
+        num_chunks = -(-seqlen // chunk_len)
+        assert num_chunks <= whole_chunks + 1
+        if num_chunks == whole_chunks + 1:
+            assert seqlen - whole_chunks * chunk_len <= chunk_len // 2
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "cc, device_name, num_seqs, expected",
+    [
+        # One sequence on SM12x takes the wave-tail length.
+        ((12, 0), _RTX_PRO_6000, 1, 4288),
+        # Several sequences, or another architecture, keep the one-wave length.
+        ((12, 0), _RTX_PRO_6000, 2, 15360),
+        ((10, 0), "NVIDIA B200", 1, 5120),
+    ],
+)
+def test_choose_cp_chunk_len_wave_tail_scope(
+    cc, device_name, num_seqs, expected
+) -> None:
+    chunk_len = choose_cp_chunk_len_host(
+        14976,
+        48,
+        188,
+        device_capability=cc,
+        total_seqlen=14976 * num_seqs,
+        num_seqs=num_seqs,
+        device_name=device_name,
+    )
+    assert chunk_len == expected
