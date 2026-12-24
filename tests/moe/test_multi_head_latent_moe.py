@@ -122,6 +122,9 @@ def _check(
         pytest.param((256, 128, 65, 6), 3, 129, (9, 10, 12), id="odd-experts"),
         pytest.param((128, 256, 8, 2), 1, 1, (9, 10), id="narrow-head"),
         pytest.param((512, 3072, 128, 8), 1, 65, (9, 10), id="large-head"),
+        pytest.param((256, 16, 32, 4), 2, 65, (12,), id="sm120-inter-16"),
+        pytest.param((256, 48, 32, 4), 2, 65, (12,), id="sm120-inter-48"),
+        pytest.param((256, 64, 32, 4), 2, 65, (12,), id="sm120-inter-64"),
         pytest.param((256, 80, 32, 4), 2, 65, (12,), id="sm120-intermediate"),
     ],
 )
