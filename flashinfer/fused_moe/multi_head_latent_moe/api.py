@@ -6,7 +6,7 @@ import functools
 import importlib
 import math
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -30,6 +30,9 @@ class MultiHeadLatentMoEWeights:
     router3: torch.Tensor
     experts: Tuple[torch.Tensor, ...]
     inter: int
+    localized_experts: Optional[
+        Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]
+    ] = None
 
 
 @functools.cache
@@ -90,6 +93,7 @@ def prepare_weights(
     w_down: torch.Tensor,
     router_weight: torch.Tensor,
     backend: str = "auto",
+    localize_experts: Optional[bool] = None,
 ) -> MultiHeadLatentMoEWeights:
     """Checkpoint layout -> kernel layout, once at load time.
 
@@ -97,16 +101,36 @@ def prepare_weights(
     ``backend``: ``"auto"`` (the CuTe DSL backend of this GPU) or its name (``"sm90"``, ``"sm100"``, ``"sm120"``); another
     architecture's backend or an unsupported shape (SM120: D = 256; SM100: D % 128 == 0, I % 128 == 0; SM90: see
     ``_sm90.supports_sm90``) raises ``ValueError``, an unsupported GPU ``NotImplementedError``.
+    ``localize_experts``: on SM100, pin expert halves to locality domain 0 / 1 for the 2-GEMM path (``None`` enables
+    automatically for non-fused SM100 shapes when CUDA 13.4 locality domains are available; ``False`` disables).
     """
     _, experts, dim = router_weight.shape
     inter = w_gate.shape[-1]
     backend = _resolve_backend(backend, dim, inter, experts, w_gate.device)
-    prepared = getattr(_load(backend), f"prepare_{backend}_weights")(
-        w_gate, w_up, w_down
-    )
+    backend_mod = _load(backend)
+    prepared = getattr(backend_mod, f"prepare_{backend}_weights")(w_gate, w_up, w_down)
     expert_weights = prepared if isinstance(prepared, tuple) else (prepared,)
+    localized_experts = None
+    if backend == "sm100" and localize_experts is not False:
+        want_localized = (
+            localize_experts is True or not backend_mod.supports_fused_sm100(dim, inter)
+        )
+        if want_localized:
+            from . import _sm100_locality
+
+            localized_experts = _sm100_locality.prepare_localized_sm100_weights(
+                expert_weights[0], expert_weights[1], strict=(localize_experts is True)
+            )
+            if localized_experts is not None and not backend_mod.supports_fused_sm100(
+                dim, inter
+            ):
+                expert_weights = ()
     return MultiHeadLatentMoEWeights(
-        backend, _route_cute.split_router_weight(router_weight), expert_weights, inter
+        backend,
+        _route_cute.split_router_weight(router_weight),
+        expert_weights,
+        inter,
+        localized_experts,
     )
 
 
@@ -143,19 +167,53 @@ def _check_weights(
         raise ValueError(
             f"weights were prepared for backend {weights.backend!r}, but {device} runs {arch!r}"
         )
-    shapes = {  # see prepare_sm90_weights / prepare_sm100_weights / prepare_sm120_weights
-        "sm90": ((groups, 2 * inter, dim), (groups, dim, inter)),
-        "sm100": ((groups, 2 * inter, dim), (groups, dim, inter)),
-        "sm120": ((groups, inter // 16, 12288),),
-    }[weights.backend]
-    got = tuple(tuple(w.shape) for w in weights.experts)
-    if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
-        raise ValueError(
-            f"expert weights must be bf16 {shapes} for backend {weights.backend!r}, got {got}"
-        )
-    for name, t in (("router3", router3), *(("experts", w) for w in weights.experts)):
-        if t.device != device or not t.is_contiguous():
-            raise ValueError(f"{name} must be a contiguous tensor on {device}")
+    if weights.localized_experts is not None:
+        if weights.backend != "sm100" or len(weights.localized_experts) != 2:
+            raise ValueError(
+                "localized_experts is only valid for SM100 with 2 locality-domain shards"
+            )
+        g0 = weights.localized_experts[0][0].shape[0]
+        g1 = weights.localized_experts[1][0].shape[0]
+        if g0 + g1 != groups or g0 < 1 or g1 < 1:
+            raise ValueError(
+                f"localized_experts group counts ({g0}, {g1}) must sum to {groups}"
+            )
+        for d, (w13_d, w2_d) in enumerate(weights.localized_experts):
+            gd = g0 if d == 0 else g1
+            expected = ((gd, 2 * inter, dim), (gd, dim, inter))
+            got_d = (tuple(w13_d.shape), tuple(w2_d.shape))
+            if (
+                got_d != expected
+                or w13_d.dtype != torch.bfloat16
+                or w2_d.dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    f"localized_experts[{d}] must be bf16 {expected}, got {got_d}"
+                )
+            for t in (w13_d, w2_d):
+                if t.device != device or not t.is_contiguous():
+                    raise ValueError(
+                        f"localized_experts[{d}] must be contiguous on {device}"
+                    )
+    if weights.experts or weights.localized_experts is None:
+        shapes = {  # see prepare_sm90_weights / prepare_sm100_weights / prepare_sm120_weights
+            "sm90": ((groups, 2 * inter, dim), (groups, dim, inter)),
+            "sm100": ((groups, 2 * inter, dim), (groups, dim, inter)),
+            "sm120": ((groups, inter // 16, 12288),),
+        }[weights.backend]
+        got = tuple(tuple(w.shape) for w in weights.experts)
+        if got != shapes or any(w.dtype != torch.bfloat16 for w in weights.experts):
+            raise ValueError(
+                f"expert weights must be bf16 {shapes} for backend {weights.backend!r}, got {got}"
+            )
+        for name, t in (
+            ("router3", router3),
+            *(("experts", w) for w in weights.experts),
+        ):
+            if t.device != device or not t.is_contiguous():
+                raise ValueError(f"{name} must be a contiguous tensor on {device}")
+    elif router3.device != device or not router3.is_contiguous():
+        raise ValueError(f"router3 must be a contiguous tensor on {device}")
     object.__setattr__(weights, "_checked", key)
 
 
@@ -245,12 +303,33 @@ def multi_head_latent_moe(
     if not (math.isfinite(norm_eps) and norm_eps > 0):
         raise ValueError(f"norm_eps must be finite and > 0, got {norm_eps}")
     backend = _load(weights.backend)
-    units = getattr(backend, "needs_units", None)
-    units = units is not None and units(dim, weights.inter)
     # Both routing and expert gathers use 16-byte vector copies.
     x = x.contiguous()
     if x.data_ptr() % 16:
         x = x.clone()
+    if (
+        weights.backend == "sm100"
+        and weights.localized_experts is not None
+        and not (backend.USE_FUSED and backend.supports_fused_sm100(dim, weights.inter))
+    ):
+        from . import _sm100_locality
+
+        out, idx, probs = _sm100_locality.run_localized_2gemm_sm100(
+            x,
+            weights.router3,
+            expert_bias,
+            weights.localized_experts,
+            top_k=top_k,
+            route_scale=route_scale,
+            norm_eps=norm_eps,
+            alpha=swiglu_alpha,
+            limit=swiglu_limit,
+        )
+        if return_routing:
+            return out, idx.view(tokens, heads, top_k), probs.view(tokens, heads, top_k)
+        return out
+    units = getattr(backend, "needs_units", None)
+    units = units is not None and units(dim, weights.inter)
     idx, probs, pos, blk_e, m_max, nvb, src, *pair = _route_cute.route_plan(
         x,
         weights.router3,
