@@ -108,6 +108,18 @@ def _create_workspace(layer, capacity: int, raw_workspace=None):
 
 
 @pytest.mark.cpu_only
+def test_workspace_variant_override_requires_backend_support():
+    layer, _, _ = _make_layer()
+    try:
+        with mock.patch.object(layer._kernel, "prepare_workspace") as allocate:
+            with pytest.raises(ValueError, match="does not support kernel_variant"):
+                layer.create_workspace(128, kernel_variant="inference")
+            allocate.assert_not_called()
+    finally:
+        layer.destroy()
+
+
+@pytest.mark.cpu_only
 def test_create_workspace_derives_only_capacity_from_layer_fleet_params():
     layer, _, _ = _make_layer()
     handle, raw_workspace, validate_init, prepare_workspace = _create_workspace(
@@ -158,6 +170,50 @@ def test_live_profiles_preserve_capacity_and_handle_lifetime():
         assert layer._resolve_workspace(large)[1] is large._backend_workspace
         layer.destroy()
     assert large.is_destroyed
+
+
+@pytest.mark.cpu_only
+def test_group_release_forgets_each_members_backend_state():
+    from flashinfer.moe_ep.core.kernel.workspace_pool import acquire_workspace_group
+    from flashinfer.moe_ep.modes.mega_layer import _WorkspaceScratchGroup
+
+    layer, _, _ = _make_layer()
+    events = []
+    kernels = (mock.Mock(), mock.Mock())
+    members = tuple(mock.Mock() for _ in kernels)
+    for kernel, member in zip(kernels, members, strict=True):
+        kernel._forget_workspace_state.side_effect = (
+            lambda workspace, owner=kernel: events.append((owner, workspace))
+        )
+        member.destroy.side_effect = lambda workspace=member: events.append(workspace)
+    workspaces = acquire_workspace_group(
+        ("test_shared_scratch", id(layer)),
+        lambda: members,
+        signature=(),
+        world_size=1,
+        process_group=None,
+    )
+    group = _WorkspaceScratchGroup(workspaces, kernels)
+    first, last = (
+        layer._register_workspace(
+            layer._fleet_params, kernel, member, False, scratch_group=group
+        )
+        for kernel, member in zip(kernels, members, strict=True)
+    )
+    try:
+        first.destroy()
+        assert not events
+        last.destroy()
+        assert events == [
+            (kernels[1], members[1]),
+            members[1],
+            (kernels[0], members[0]),
+            members[0],
+        ]
+        for kernel, member in zip(kernels, members, strict=True):
+            kernel._forget_local_workspace_state.assert_called_once_with(member)
+    finally:
+        layer.destroy()
 
 
 @pytest.mark.cpu_only
@@ -512,6 +568,7 @@ def test_unfinalized_output_borrows_route_metadata_and_launches_empty_batches(
         Sm100_Bf16_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
         Sm100_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig,
     )
+    from flashinfer.moe_ep.backends.mega.kernel import quant_stage
     from flashinfer.moe_ep.core.kernel.registry import create_mega_kernel
     from flashinfer.moe_ep.kernels.flashinfer import bf16_nvfp4 as bf16_nvfp4
     from flashinfer.moe_ep.shims.sm100.cutedsl_megamoe import (
@@ -586,7 +643,7 @@ def test_unfinalized_output_borrows_route_metadata_and_launches_empty_batches(
     assert kernel.supports_unfinalized_output
     with pytest.raises(ValueError, match="requires compute_unfinalized"):
         kernel.compute(workspace, (), output=None)
-    monkeypatch.setattr(cutedsl_megamoe, "staged_tokens", lambda _: None)
+    monkeypatch.setattr(quant_stage, "staged_tokens", lambda _: None)
     with pytest.raises(ValueError, match="requires stage_inputs"):
         kernel.compute_unfinalized(workspace, ())
     weights_storage = raw._unfinalized_weights.untyped_storage().data_ptr()
@@ -599,7 +656,7 @@ def test_unfinalized_output_borrows_route_metadata_and_launches_empty_batches(
     monkeypatch.setattr(torch, "ones_like", mock.Mock(side_effect=AssertionError))
 
     for live_tokens in (3, 0, 5):
-        monkeypatch.setattr(cutedsl_megamoe, "staged_tokens", lambda _: live_tokens)
+        monkeypatch.setattr(quant_stage, "staged_tokens", lambda _: live_tokens)
         raw._staging_inputs = (
             raw.x[:live_tokens],
             raw.topk_idx[:live_tokens],

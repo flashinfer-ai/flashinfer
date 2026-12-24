@@ -8,6 +8,7 @@ import os
 import torch
 
 from .....core.validation.common import MoEEpConfigError
+from .....shims.cutedsl_provider import provider_from_kernel_name
 
 
 def make_workspace_config(
@@ -21,6 +22,43 @@ def make_workspace_config(
     tuning = {name: getattr(k, name) for name in KNOB_KEYS if hasattr(k, name)}
     tuning["reduce_topk_in_kernel"] = k.in_kernel_fc2_reduce
     tuning.update(overrides)
+    provider = provider_from_kernel_name(k.kernel_name)
+    if provider == "cutedsl_internal":
+        tuning = {name: value for name, value in tuning.items() if value is not None}
+        if k.kernel_variant == "genphase":
+            from flashinfer.moe_ep.shims.sm107.cutedsl_megamoe.knob_cache import (
+                default_knobs,
+            )
+
+            tuning = (
+                default_knobs(
+                    fleet_params.max_tokens_per_rank,
+                    quant_kind=quant_kind,
+                    kernel_variant=k.kernel_variant,
+                    combine_dtype=k.combine_dtype,
+                    provider=provider,
+                )
+                | tuning
+            )
+    die_aware = getattr(k, "die_aware", "off")  # an NVFP4 option
+    if die_aware != "off":
+        # The die-aware forms run on GenPhase's decode scheduler only.
+        policy = tuning.get("schedule_policy")
+        if not policy or policy[0] != "decode":
+            tuning["schedule_policy"] = ("decode", None)
+        tuning["work_id_mode"] = "atomic_counter"
+        # "on" halves every expert's weight rows, each die's half a whole number
+        # of cluster tiles: where (4, 1)'s 512-row tiles do not fit, (2, 1)'s
+        # 256-row tiles may (e.g. hidden 3584).
+        if (
+            die_aware == "on"
+            and tuning.get("cluster_shape_mn") == (4, 1)
+            and (
+                (2 * k.intermediate_size) % 1024
+                or fleet_params.token_hidden_size % 1024
+            )
+        ):
+            tuning["cluster_shape_mn"] = (2, 1)
     if k.max_sm_count is not None:
         # An SM budget (e.g. to leave SMs to a concurrent shared-expert MLP on a
         # side stream) needs a uniform cluster launch: the mixed-CGA fallback
@@ -49,6 +87,7 @@ def make_workspace_config(
             rank=rank,
             world_size=world_size,
             quant_kind=quant_kind,
+            provider=provider,
             kernel_variant=k.kernel_variant,
             combine_dtype=k.combine_dtype,
             gate_up_clamp=gate_up_clamp,
@@ -64,6 +103,7 @@ def make_workspace_config(
             epilogue_warpgroups=k.epilogue_warpgroups,
             shared_expert=k.shared_expert,
             combine_dedup=k.combine_dedup,
+            die_aware=die_aware,
             apply_routing_weights_before_fc2=k.apply_routing_weights_before_fc2,
             max_sm_count=k.max_sm_count,
             **block_scaled_batch_invariant_metadata(k),

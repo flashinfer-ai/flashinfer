@@ -35,7 +35,8 @@ from cutlass.experimental.task_scheduling.resources import (
     TaskLocalVariable,
     WorkQueue,
     WorkTileInfo,
-    consumer_work,
+    consumer_work as consumer_work_decorator,
+    producer_work,
 )
 from cutlass.utils.dynamic_persistent_tile_scheduler import (
     ClcDynamicPersistentTileScheduler,
@@ -426,7 +427,7 @@ class BatchedGemmWorkQueue(WorkQueue):
             parity = cutlass.Int32(1) - parity
 
     @cute.jit
-    def _maybe_fast_drain_skipped_tile(self) -> None:
+    def _maybe_fast_drain_skipped_tile(self, work_tile) -> None:
         # Fast-drain cancels every cluster that has not launched yet. Early-exit
         # padding sits on the token axis only, so that is a suffix of the CLC
         # order solely when the token axis is the slow raster axis. Along-N on
@@ -435,8 +436,10 @@ class BatchedGemmWorkQueue(WorkQueue):
         if cutlass.const_expr(
             self._uses_fast_drain() and self.cfg.clc_fast_drain_skip_is_suffix
         ):
-            skip_work_tile = self._get_consumer_var_from_ts("skip_work_tile")
-            if skip_work_tile:
+            # Work methods do not see the work-tile loop's per-tile skip flag,
+            # so re-evaluate its skip_if predicate. fetch_work_tile precedes
+            # get_and_advance_work_tile, so this is the tile the loop tested.
+            if self.should_skip_work_tile(work_tile):
                 self._clc_fast_drain_all()
 
     @cute.jit
@@ -450,7 +453,7 @@ class BatchedGemmWorkQueue(WorkQueue):
                 cute.arch.block_idx_in_cluster()
             )
             if cta_rank_in_cluster == 0:
-                self._maybe_fast_drain_skipped_tile()
+                self._maybe_fast_drain_skipped_tile(stage_info.work_tile)
                 mbarrier_addr = self.pipeline.producer_get_barrier(self.producer_state)
                 stage_response_ptr = self._get_stage_response_ptr(stage_info.stage_idx)
                 with cute.arch.elect_one():
@@ -491,8 +494,9 @@ class ProxyClusterBarrierResource(MemoryResource):
             docs="Pipeline stage consumed by the cross-CTA proxy.",
         )
 
+    @producer_work
     @cute.jit
-    def producer_work(self, stage_info: StageInfo) -> None:
+    def publish_smem_writes(self, stage_info: StageInfo) -> None:
         """Publish SMEM writes before the cross-CTA proxy arrive.
 
         SyncTask reaches this point only after waiting on the gather/TMA
@@ -508,7 +512,7 @@ class ProxyClusterBarrierResource(MemoryResource):
         ):
             prims.fence_proxy_async_release_sync_restrict()
 
-    @consumer_work(returns=consumer_stage_idx)
+    @consumer_work_decorator(returns=consumer_stage_idx)
     @cute.jit
     def consumer_work(self, stage_info: StageInfo) -> cutlass.Int32:
         """Make cross-CTA SMEM writes visible and publish the ready stage."""
@@ -518,8 +522,9 @@ class ProxyClusterBarrierResource(MemoryResource):
             prims.fence_proxy_async_acquire_sync_restrict()
         return stage_info.stage_idx
 
+    @consumer_work_decorator(work_attrs=WorkAttr.AUXILIARY)
     @cute.jit
-    def consumer_aux_work(self, stage_info: StageInfo) -> None:
+    def acquire_sf_copy_visibility(self, stage_info: StageInfo) -> None:
         """Acquire visibility for SF copy tasks; MMA owns the proxy release."""
         if cutlass.const_expr(
             not (self.cfg.routed_native_sfa and self.cfg.fuse_operand_sf_loads)
@@ -602,12 +607,16 @@ class StaticBatchedGemmWorkQueue(BatchedGemmWorkQueue):
         cute.arch.fence_proxy("async.shared", space="cta")
         prims.barrier_cta_sync(barrier_id=4, thread_count=32)
 
-    @consumer_work(returns=("work_tile",), work_attrs=WorkAttr.AUXILIARY)
     @cute.jit
-    def advance_static_tile(self, stage_info):
+    def _advance_static_tile_impl(self):
         self.tile_scheduler.advance_to_next_work()
         tile = self.tile_scheduler.get_current_work()
         return WorkTileInfo(tile.tile_idx, tile.is_valid_tile)
+
+    @consumer_work_decorator(returns=("work_tile",), work_attrs=WorkAttr.AUXILIARY)
+    @cute.jit
+    def advance_static_tile(self, stage_info):
+        return self._advance_static_tile_impl()
 
     @cute.jit
     def producer_tail(self):

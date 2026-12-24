@@ -36,6 +36,7 @@ def test_flag_unset_keeps_every_tactic(monkeypatch, with_export):
     monkeypatch.delenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", raising=False)
     calls = []
     runner = _runner(monkeypatch, with_export, calls)
+    assert runner.can_batch_cache_lookups()
     assert runner.get_valid_tactics([], None) == list(range(8))
     assert runner.validate_tactic([], 2)
     # With the flag unset, fp4_gemm_tactic_is_stream_k is never called.
@@ -46,6 +47,7 @@ def test_flag_unset_keeps_every_tactic(monkeypatch, with_export):
 def test_flag_set_uses_the_exported_classifier(monkeypatch):
     monkeypatch.setenv("FLASHINFER_FP4_GEMM_DISABLE_STREAM_K", "1")
     runner = _runner(monkeypatch, with_export=True)
+    assert not runner.can_batch_cache_lookups()
     runner_hash = hash(runner)
     assert runner.get_valid_tactics([], None) == [0, 1, 3, 4, 6, 7]
     # Building the stream-K set must not change hash(runner), which keys the
@@ -120,7 +122,9 @@ def test_stream_k_pool_expansion_retunes_a_valid_cached_winner(
         return 1.0 if tactic == 2 else 3.0 + tactic
 
     monkeypatch.setattr(AutoTuner, "_profile_single_kernel", profile)
-    inputs, config = [torch.zeros(4, 8)], TuningConfig()
+    out = torch.zeros(4, 8)
+    inputs = [out, None, None, None, None, out.dtype, out, 16, True, None]
+    config = TuningConfig()
     with autotune():
         assert tuner.choose_one("stream-k", [runner], config, inputs)[1] == 0
         assert set(calls) == {0, 1, 3, 4, 6, 7}

@@ -44,10 +44,14 @@ from ...sage.layout import (
     SageVSection,
 )
 from ...sage.modes import SageScoreScaling
+from ....common.tuning import (
+    DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2,
+    canonicalize_softmax_rescale_threshold_log2,
+)
+from ....device.quant_output import QuantOutputFormat, quant_output_format
 from ....device.tcgen05 import ldtm_stat_supported
 from .device.constants import (
     E4M3_MAX,
-    SOFTMAX_RESCALE_THRESHOLD_LOG2,
     KV_TILE_256_MAX_EX2_EMULATED_PAIRS,
     BITS_PER_BYTE,
     BYTES_PER_KIB,
@@ -165,6 +169,34 @@ def nvfp4_keeps_kv_profile(*, tile_size_q: int, q_dtype_bytes: int) -> dict[str,
         head_dim_per_stage_kv=256,
         transformed_kv_stages=transformed_kv_stages,
         kv_stages=kv_stages,
+        q_stages=1,
+        # Warp group 2 hosts the raw-ring loader instead of its padding task.
+        load_warp_idx=8,
+        clc_load_warp_idx=8,
+        load_num_warps=4,
+        wg2_padding_num_warps=0,
+        **NVFP4_TRANSFORM_WARPS,
+    )
+
+
+def fp8_keeps_kv_profile(*, tile_size_q: int) -> dict[str, int]:
+    """Config overrides of the Keeps QToken recipe fed by the E4M3 transform.
+
+    TransformKvTask fills BF16 SMEM K/V rings from a raw E4M3 ring staged as
+    128-channel bands: one band is 128 token rows of 128 bytes, the SW128
+    layout the paged loader produces for every 1-byte cache (16 KB per KV128
+    band). ``head_dim_per_stage_kv=128`` makes one BF16 ring stage (32 KB)
+    per band, so a tile is two raw stages and two ring stages per operand.
+    ``transformed_kv_stages=2`` holds one tile per operand; three raw stages
+    keep 1.5 tiles in flight: 32 KB Q64 BF16 Q + 2 x 64 KB rings + 48 KB raw
+    = 208 KB. Only the Q64 tile is qualified (the resolver refuses wider
+    groups); Q128's 64 KB Q stage would leave room for one raw stage.
+    """
+    assert tile_size_q == 64, tile_size_q
+    return dict(
+        head_dim_per_stage_kv=128,
+        transformed_kv_stages=2,
+        kv_stages=3,
         q_stages=1,
         # Warp group 2 hosts the raw-ring loader instead of its padding task.
         load_warp_idx=8,
@@ -609,9 +641,10 @@ class FmhaDecodeConfig:
     q_token_membership_planes: int = 1
     # None preserves each sparse family's default in raw/static configs too.
     share_pattern_across_kv_heads: bool | None = None
-    # Allow the attention grid to acquire a programmatic launch dependency.
-    # Callers must opt in only when a producer was launched immediately before
-    # attention on the same stream and will release that dependency.
+    # Launch attention and its standalone reducer with programmatic dependent
+    # launch: each grid waits for the preceding grid before it reads any input
+    # and releases the following grid at its tail. ``make_decode_config``
+    # resolves the effective value (see ``supports_pdl``).
     use_pdl: bool = False
     heads_q_per_kv: int = 0
     groups_tokens_heads_q: bool = False
@@ -656,6 +689,14 @@ class FmhaDecodeConfig:
     v_dtype: type = Float16
     # Output O element type. One of Float16 / BFloat16 / Float8E4M3FN.
     out_dtype: type = Float16
+    # Quantized (block-scaled) output: the stored O dtype and its canonical
+    # block-scale dtype (``device/quant_output.py``), or None. The final
+    # stores then write that data with one scale per ``sf_vec_size``
+    # channels, and ``out_dtype`` is the 16-bit carrier that every other
+    # stage uses exactly as for that 16-bit output: profile selection, O
+    # staging, and split-KV partials.
+    out_data_dtype: type | None = None
+    out_sf_dtype: type | None = None
     # Accumulator type (BMM accumulators and softmax stats), always Float32
     # in the currently supported recipes.
     acc_dtype: type = Float32
@@ -827,8 +868,8 @@ class FmhaDecodeConfig:
     # Enable persistent scheduling: one physical worker may consume multiple
     # logical work tiles. Mutually exclusive with split-KV mode.
     use_persistent_scheduler: bool = False
-    # Balanced persistent scheduling: CLC hands out work tiles longest first
-    # (QToken routes: the metadata kernel writes their order after seq_lens).
+    # CLC hands out work longest first. Dense causal context reverses the Q
+    # tiles; QToken routes read a length-sorted order from prepared metadata.
     # Resolved by the plan; part of the compile signature.
     balanced_scheduler: bool = False
     # Split-KV: split the K-sequence across several CTAs that produce partial
@@ -904,10 +945,9 @@ class FmhaDecodeConfig:
     sage_k_block_size: int = 0
     sage_k_summary_block_size: int = 0
     sage_v_mean: bool = False
-    # Binades a deferred exponent anchor may lag the row maximum, at most
-    # ``SOFTMAX_RESCALE_THRESHOLD_LOG2``; 0 keeps exact anchors and None the
-    # P dtype's default. See ``softmax_anchor_headroom_log2``.
-    softmax_rescale_threshold_log2: float | None = None
+    # Binades a deferred exponent anchor may lag the row maximum (0.0 keeps
+    # exact online-softmax anchors; bounds depend on effective ``pv_dtype``).
+    softmax_rescale_threshold_log2: float = DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
     # Nonzero means each K/V stage covers only this many head-dim columns.
     # H256 SwapsMmaAb uses 128-column stages to keep TMA and TMEM layouts valid.
     head_dim_per_stage_kv: int = 0
@@ -932,6 +972,8 @@ class FmhaDecodeConfig:
     # Compile-time attention-mask selection. Public APIs normalize the string
     # names in MASK_TYPES to the integer constants used by CuTe DSL branches.
     mask_type: int = DENSE
+    # Keep normalized split outputs in FP32 until the standalone reduction.
+    fp32_partial_o: bool = False
 
     @property
     def acc_dtype_bytes(self) -> int:
@@ -1043,17 +1085,38 @@ class FmhaDecodeConfig:
         return KV_TILE_256_CORRECTION_TASK_REGISTERS if self.tile_size_kv == 256 else 88
 
     @property
+    def supports_deferred_softmax_anchor(self) -> bool:
+        """Whether this schedule safely supports deferred online-softmax anchors.
+
+        FMHA Swaps-MMA-AB does not implement deferred anchors. Fused GMEM
+        split-KV profiles with FP16 partial O also normalize to exact rescaling
+        (``0.0``) because unnormalized split numerators amplified by ``2**T``
+        could overflow FP16 before reduction.
+        """
+        if not self.use_keeps_mma_ab:
+            return False
+        if (
+            self.use_split_kv
+            and not self.use_separate_reduction_kernel
+            and not self.use_bf16_output
+        ):
+            return False
+        return True
+
+    @property
     def defers_softmax_anchor_updates(self) -> bool:
         """Whether small row-max increases keep the previous exponent anchor.
 
         Keeps correction skips the in-place O rescale whenever the anchor is
         unchanged, so keeping the prior anchor within
         ``softmax_anchor_headroom_log2`` binades trades a bounded P range for
-        fewer TMEM rescales. A row maximum moves often but rarely by much, so
-        every Keeps profile takes the trade. A zero headroom anchors on the
-        exact row maximum.
+        fewer TMEM rescales. Default zero headroom anchors on the exact row
+        maximum; positive headroom opts in on eligible Keeps profiles.
         """
-        return self.use_keeps_mma_ab and self.softmax_anchor_headroom_log2 > 0
+        return (
+            self.supports_deferred_softmax_anchor
+            and self.softmax_anchor_headroom_log2 > 0
+        )
 
     # The full TileQ128 Keeps graph has the largest live softmax/correction
     # fragments and needs registers moved from its descriptor-only task group.
@@ -1505,12 +1568,12 @@ class FmhaDecodeConfig:
     def num_raw_kv_head_dim_stages(self) -> int:
         """Raw K/V loads per tile.
 
-        Interleaved NVFP4 stages whole rows once, and so does a Keeps
+        Interleaved NVFP4 stages whole rows once, and so does the NVFP4 Keeps
         transform target (see ``raw_kv_head_dim_stage``).
         """
         if (
             self.use_nvfp4_interleaved_kv
-            or self.uses_keeps_transformed_kv
+            or (self.uses_keeps_transformed_kv and self.use_nvfp4_kv)
             or self.use_whole_tile_nvfp4_raw_stage
         ):
             return 1
@@ -1873,12 +1936,16 @@ class FmhaDecodeConfig:
     def raw_kv_head_dim_stage(self) -> int:
         """Head-dim channels of one raw K/V stage.
 
-        A Keeps transform target loads the whole D256 row once per tile
-        (with separate scale tensors: 128 payload bytes plus the 16-byte
-        scale row), like its one D256 transformed stage. Other profiles load
-        one ``head_dim_kv_stage`` slice per stage; interleaved rows ignore it.
+        The NVFP4 Keeps transform target loads the whole D256 row once per
+        tile (with separate scale tensors: 128 payload bytes plus the 16-byte
+        scale row), like its one D256 transformed stage. Other profiles,
+        including the E4M3 Keeps transform target (128-channel SW128 bands),
+        load one ``head_dim_kv_stage`` slice per stage; interleaved rows
+        ignore it.
         """
-        if self.uses_keeps_transformed_kv or self.use_whole_tile_nvfp4_raw_stage:
+        if (
+            self.uses_keeps_transformed_kv and self.use_nvfp4_kv
+        ) or self.use_whole_tile_nvfp4_raw_stage:
             return self.headdim
         return self.head_dim_kv_stage
 
@@ -2137,14 +2204,20 @@ class FmhaDecodeConfig:
         """Binades a deferred exponent anchor may lag the row maximum.
 
         A probability is ``2**(s - anchor)`` times its scale with ``s - anchor``
-        at most this headroom. ``softmax_rescale_threshold_log2`` sets it.
-        Otherwise 16-bit P allows ``SOFTMAX_RESCALE_THRESHOLD_LOG2``, far
-        inside its range, and FP8 P keeps exact anchors: FP8 headroom lowers
-        the E4M3 scale by the same number of binades (``fp8_p_quant_scale``).
+        at most this headroom. Defaults to ``0.0`` (exact anchors). For FP8 P,
+        positive headroom lowers the E4M3 scale by the same number of binades
+        (``fp8_p_quant_scale``). Schedules without safe deferred-anchor support
+        normalize to ``0.0``.
         """
-        if self.softmax_rescale_threshold_log2 is not None:
-            return self.softmax_rescale_threshold_log2
-        return 0.0 if self.use_fp8_pv else SOFTMAX_RESCALE_THRESHOLD_LOG2
+        canonical = canonicalize_softmax_rescale_threshold_log2(
+            self.softmax_rescale_threshold_log2,
+            p_dtype=self.pv_dtype,
+        )
+        return (
+            canonical
+            if self.supports_deferred_softmax_anchor
+            else DEFAULT_SOFTMAX_RESCALE_THRESHOLD_LOG2
+        )
 
     @property
     def softmax_fragments_per_route_atom(self) -> int:
@@ -2404,6 +2477,37 @@ class FmhaDecodeConfig:
     def supports_cluster_smem_reduction(self) -> bool:
         """Whether cluster reduction is both selected and eligible."""
         return self.use_cluster_smem_reduction and self.can_use_cluster_smem_reduction
+
+    @property
+    def supports_fp32_partial_o(self) -> bool:
+        """Whether both ends of the split workspace support FP32 output rows.
+
+        The single-CTA reducer merges in registers. Cluster reducers publish
+        another 16-bit intermediate through shared memory.
+        """
+        return (
+            self.uses_keeps_transformed_kv
+            and self.uses_q_token_kv_block_sparse_page_route
+            and self.uses_nvfp4_scale_tensors
+            and self.use_bf16_q
+            and self.use_bf16_output
+            and self.quant_output is None
+            and self.headdim == 256
+            and self.heads_q_per_kv == 8
+            and self.max_seq_len_q == 1
+            and self.shares_sparse_pattern
+            and self.num_tokens_per_page == 4
+            and self.effective_storage_tokens_per_page == 64
+            and self.tile_size_q == 64
+            and self.tile_size_kv == 128
+            and self.num_insts_kv == 1
+            and self.has_valid_split_kv_fanout
+            and self.max_splits_kv <= 16
+            and self.use_separate_reduction_kernel
+            and not self.runtime_split_kv
+            and not self.use_cluster_smem_reduction
+            and self.parallel_reduction_cluster_size == 1
+        )
 
     @property
     def supports_grouped_keeps(self) -> bool:
@@ -2780,7 +2884,9 @@ class FmhaDecodeConfig:
             # per word). BF16 register capture also holds 18 words per thread
             # (two units of eight payload words and one scale word) until the
             # last destination commit. 48 keeps the 24-warp budget with the
-            # Keeps recipe's Softmax grant.
+            # Keeps recipe's Softmax grant. The E4M3 band transform converts
+            # one 16-byte chunk at a time (four raw words, eight BF16x2 words)
+            # and measured the same at 48, 64 and 80.
             return 48
         if not self.use_transform_kv:
             return None
@@ -2847,13 +2953,48 @@ class FmhaDecodeConfig:
         return self.q_dtype == self.k_dtype == self.v_dtype == BFloat16
 
     @property
+    def final_o_dtype_bytes(self) -> int:
+        """Byte width of one element of the public O tensor.
+
+        Equals ``o_dtype_bytes`` except under a quantized output, whose data
+        dtype is stored while ``out_dtype`` names the 16-bit staging carrier.
+        """
+        quant = self.quant_output
+        return self.o_dtype_bytes if quant is None else quant.data_dtype.itemsize
+
+    @property
+    def quant_output(self) -> QuantOutputFormat | None:
+        """The quantized output format, or None for a plain output."""
+        return quant_output_format(self.out_data_dtype, self.out_sf_dtype)
+
+    @property
     def use_bf16_separate_partial_o(self) -> bool:
         """Whether normalized separate-GMEM partial O uses BF16 storage.
 
-        FP16 output keeps FP16 partials to preserve its mantissa/error
-        envelope. BF16 and FP8 output use BF16 partials for the wider range.
+        Unless FP32 partials are requested, FP16 output keeps FP16 partials
+        and BF16 and FP8 output use BF16 partials for the wider range,
+        as does a quantized output: its partials carry ``output_scale``, which
+        must not overflow an FP16 carrier before the block scale is chosen.
         """
-        return self.use_bf16_output or self.use_fp8_output
+        return not self.fp32_partial_o and (
+            self.use_bf16_output or self.use_fp8_output or self.quant_output is not None
+        )
+
+    @property
+    def use_bf16_stage_output(self) -> bool:
+        """Whether O staged in SMEM for a direct final store is BF16.
+
+        A quantized output stages BF16 even for an FP16 carrier: its FP32
+        exponent range holds O on either side of ``output_scale``. FP16 spans
+        only 2^-24..65504, so folding the scale first overflows a large O *
+        scale, and folding it after flushes an O below 2^-25 to zero, both of
+        which MXFP8 represents. BF16 keeps 8 significant bits ahead of E4M3's
+        4, as the BF16 carrier already does. Split-KV partials keep their
+        carrier format.
+        """
+        return self.use_bf16_output or (
+            self.quant_output is not None and not self.use_split_kv
+        )
 
     @property
     def use_compact_parallel_reduction(self) -> bool:
@@ -2898,9 +3039,22 @@ class FmhaDecodeConfig:
         return self.use_separate_reduction_kernel
 
     @property
-    def use_parallel_separate_reduction_pdl(self) -> bool:
-        """Order every production standalone reducer through PDL."""
-        return self.use_separate_reduction_kernel
+    def supports_pdl(self) -> bool:
+        """Whether a requested PDL launch keeps PDL.
+
+        Split launches keep PDL only with nonpersistent attention and a
+        standalone GMEM reducer; split launches with a fused GMEM reduction,
+        a cluster reduction, or a persistent scheduler launch with plain
+        stream ordering.
+        """
+        return not (
+            self.use_split_kv
+            and (
+                not self.use_separate_reduction_kernel
+                or self.use_cluster_smem_reduction
+                or self.use_persistent_scheduler
+            )
+        )
 
     @property
     def use_sage_attention(self) -> bool:
@@ -3133,6 +3287,7 @@ class FmhaDecodeConfig:
             and self.groups_tokens_heads_q
             and (
                 not self.use_variable_seqlens_q
+                or self.uses_descending_causal_q_tiles
                 or (self.uniform_query_offsets and not self.use_sage_attention)
             )
             and not self.use_block_sparse
@@ -3190,6 +3345,18 @@ class FmhaDecodeConfig:
         )
 
     @property
+    def uses_descending_causal_q_tiles(self) -> bool:
+        """Dense causal work gets longer with Q position, so reverse the CLC grid."""
+        return (
+            self.balanced_scheduler
+            and self.use_persistent_scheduler
+            and self.mask_type == CAUSAL
+            and not self.use_split_kv
+            and not self.use_block_sparse
+            and not self.use_q_token_kv_block_sparse_route
+        )
+
+    @property
     def uses_longest_first_route_order(self) -> bool:
         """Persistent grouped QToken routes take CLC work longest first.
 
@@ -3201,7 +3368,7 @@ class FmhaDecodeConfig:
         return (
             self.balanced_scheduler
             and self.use_q_token_kv_block_sparse_route
-            and self.use_persistent_scheduler
+            and (self.use_persistent_scheduler or self.use_split_kv)
             and self.shares_sparse_pattern
             and not self.fixed_seqlen
         )
@@ -3253,6 +3420,7 @@ class FmhaDecodeConfig:
         # with capture.
         return (
             self.uses_keeps_transformed_kv
+            and self.use_nvfp4_kv
             and self.q_dtype_bytes == 2
             and (
                 self.kv_stages == 1
@@ -3692,6 +3860,14 @@ class FmhaDecodeConfig:
             config_field.name: getattr(self, config_field.name)
             for config_field in fields(self)
         }
+        if not self.fp32_partial_o:
+            # Preserve existing specializations for the default partial dtype.
+            del items["fp32_partial_o"]
+        elif not self.supports_fp32_partial_o:
+            raise ValueError(
+                "FP32 partial outputs require a supported split-KV profile"
+            )
+        items["softmax_rescale_threshold_log2"] = self.softmax_anchor_headroom_log2
         if not self.fixed_seqlen:
             policy = replace(self, fixed_seqlen=True)
             for name in LENGTH_DERIVED_FIELDS:
@@ -4127,6 +4303,17 @@ class FmhaDecodeConfig:
         ):
             if dtype not in supported:
                 raise ValueError(f"Unsupported {name}: {dtype}")
+        if self.out_sf_dtype is not None and (
+            self.quant_output is None
+            or self.out_dtype not in (Float16, BFloat16)
+            or self.use_sage_attention
+            or self.use_block_sparse
+            or self.use_q_token_kv_block_sparse_route
+        ):
+            raise ValueError(
+                "a quantized output requires a registered format, a Float16 or "
+                "BFloat16 carrier out_dtype and dense attention"
+            )
         if self.use_sage_attention:
             if (self.q_dtype, self.k_dtype, self.out_dtype) not in SAGE_DTYPE_RECIPES:
                 raise ValueError(
@@ -4871,6 +5058,28 @@ def validate_kv256_static_config(cfg: FmhaDecodeConfig) -> None:
         )
 
 
+def resolve_effective_pdl(cfg: FmhaDecodeConfig, requested_pdl: bool) -> None:
+    """Set ``cfg.use_pdl`` once the launch mode is final.
+
+    This is the single rule for the effective PDL flag, applied by both the
+    static and the shape-driven paths of ``make_decode_config``: a requested
+    PDL launch keeps PDL only when ``cfg.supports_pdl``; otherwise it launches
+    with plain stream ordering. It never turns PDL on.
+    """
+    cfg.use_pdl = requested_pdl and cfg.supports_pdl
+    if requested_pdl and not cfg.use_pdl:
+        from flashinfer.jit.core import logger
+
+        logger.debug(
+            "decode launches without PDL: the selected split-KV launch "
+            f"(splits_kv={cfg.splits_kv}, separate reducer="
+            f"{cfg.use_separate_reduction_kernel}, cluster reduction="
+            f"{cfg.use_cluster_smem_reduction}, persistent="
+            f"{cfg.use_persistent_scheduler}) supports PDL only with "
+            "nonpersistent attention and a standalone GMEM reducer"
+        )
+
+
 def make_static_decode_config(
     headdim: int = 128,
     args: object | None = None,
@@ -4884,6 +5093,7 @@ def make_static_decode_config(
     config object, or a tuple/list of those sources. Only ``FmhaDecodeConfig``
     fields are read from it. ``None`` values mean "keep the default"; mappings
     are the appropriate source when omitted fields should remain implicit.
+    A requested ``use_pdl`` is resolved by ``resolve_effective_pdl``.
     """
     cfg = FmhaDecodeConfig(headdim=headdim)
     explicit_fields = apply_config_source(cfg, args)
@@ -4902,6 +5112,7 @@ def make_static_decode_config(
     validate_mixed_kv_dtype_profile(cfg)
     validate_kv256_static_config(cfg)
     finalize_warp_roles(cfg)
+    resolve_effective_pdl(cfg, cfg.use_pdl)
     cfg.fixed_seqlen = fixed_seqlen
     return cfg
 
@@ -5132,13 +5343,30 @@ def apply_dtype_config(
     k_dtype: type,
     v_dtype: type,
     o_dtype: type,
+    out_sf_dtype: type | None = None,
 ) -> None:
     """Apply independent Q/K/V storage dtypes before selecting MMA geometry."""
+    if quant_output_format(o_dtype, out_sf_dtype) is None:
+        output_fields = (
+            ("out_dtype", o_dtype),
+            ("out_data_dtype", None),
+        )
+    else:
+        # A quantized output (``o_dtype`` data with ``out_sf_dtype`` block scales)
+        # runs the 16-bit plan of its inputs -- FP16 for FP16 Q, BF16 otherwise --
+        # and quantizes only at the final stores. ``out_dtype`` names that
+        # carrier, so profile selection, O staging and split-KV partials stay
+        # those of the 16-bit output.
+        output_fields = (
+            ("out_dtype", Float16 if q_dtype == Float16 else BFloat16),
+            ("out_data_dtype", o_dtype),
+        )
     for name, dtype in (
         ("q_dtype", q_dtype),
         ("k_dtype", k_dtype),
         ("v_dtype", v_dtype),
-        ("out_dtype", o_dtype),
+        ("out_sf_dtype", out_sf_dtype),
+        *output_fields,
     ):
         set_if_implicit(cfg, name, dtype, explicit_fields)
 
@@ -5304,12 +5532,9 @@ def validate_profile_support(
             "heads_q_per_kv metadata must equal num_heads_q / num_heads_kv"
         )
     cfg.validate_sage_profile()
-    threshold = cfg.softmax_rescale_threshold_log2
-    if threshold is not None and not 0.0 <= threshold <= SOFTMAX_RESCALE_THRESHOLD_LOG2:
-        raise ValueError(
-            "softmax_rescale_threshold_log2 must lie in "
-            f"[0, {SOFTMAX_RESCALE_THRESHOLD_LOG2:g}], got {threshold}"
-        )
+    canonicalize_softmax_rescale_threshold_log2(
+        cfg.softmax_rescale_threshold_log2, p_dtype=cfg.pv_dtype
+    )
     cfg.validate_block_sparse_profile(heads_q_per_kv=heads_q_per_kv)
     if use_groups_tokens_heads_q:
         make_q_tile_geometry(
@@ -5393,15 +5618,7 @@ def validate_profile_support(
         and use_groups_tokens_heads_q
         and cfg.uses_q_token_kv_block_sparse_page_route
     )
-    if (
-        cfg.use_pdl
-        and cfg.use_split_kv
-        and (
-            not cfg.use_separate_reduction_kernel
-            or cfg.use_cluster_smem_reduction
-            or cfg.use_persistent_scheduler
-        )
-    ):
+    if cfg.use_pdl and not cfg.supports_pdl:
         raise ValueError(
             "split PDL requires nonpersistent attention with a standalone GMEM reducer"
         )
@@ -5427,11 +5644,20 @@ def validate_profile_support(
         # by every recipe; the QToken NVFP4 transforms (Swaps or Keeps) only
         # rewrite K/V.
         if cfg.use_transform_kv and not (
-            cfg.use_nvfp4_kv and cfg.use_q_token_kv_block_sparse_route
+            cfg.use_nvfp4_kv
+            and (
+                cfg.use_q_token_kv_block_sparse_route
+                or (
+                    cfg.store_transformed_kv_in_tmem
+                    and cfg.headdim in (128, 256)
+                    and cfg.use_paged_kv
+                    and not cfg.use_split_kv
+                )
+            )
         ):
             raise ValueError(
                 "packed variable-Q supports transformed K/V only for NVFP4 K/V "
-                "on the QToken sparse route"
+                "on the QToken sparse or direct D128/D256 paged TMEM route"
             )
         # Packed Q supports the broad grouped Swaps matrix plus the narrow
         # grouped Keeps direct profile validated above.
@@ -5552,16 +5778,30 @@ def validate_profile_support(
                 and cfg.headdim == 256
                 and cfg.head_dim_kv_stage == 256
             )
+            or (
+                cfg.uses_keeps_transformed_kv
+                and cfg.use_fp8_kv
+                and cfg.q_dtype == BFloat16
+                and cfg.num_insts_kv == 1
+                and cfg.tile_size_kv == 128
+                and cfg.headdim == 256
+                and cfg.head_dim_kv_stage == 128
+                and cfg.transformed_kv_stages > 0
+            )
         ):
             # Dense decode converts into FP8 rings at grouped Q64 (only the
             # grouped token/head layout has been validated). The QToken sparse
-            # route's transform writes one D256 FP8 or BF16 stage per KV128
-            # tile of the one-instance recipe from one raw D256 row.
+            # route's NVFP4 transform writes one D256 FP8 or BF16 stage per
+            # KV128 tile of the one-instance recipe from one raw D256 row; its
+            # E4M3 transform writes one BF16 D128-band stage per raw 128-channel
+            # band for BF16 Q.
             raise ValueError(
                 "KeepsMmaAb transform-KV supports FP8 Q with NVFP4 K/V at grouped "
                 "Q64 with four-warp D128 per-instance or D256 K/V SMEM converters, "
                 "or NVFP4 K/V on the QToken sparse route with one KV instance, "
-                "KV128 tiles and head_dim=256 in one D256 stage"
+                "KV128 tiles and head_dim=256 in one D256 stage, "
+                "or BF16 Q with FP8 E4M3 K/V on the QToken sparse route with one "
+                "KV instance, KV128 tiles and head_dim=256 in D128-band stages"
             )
         if headdim not in (64, 128, 192, 256, 512):
             raise ValueError(
@@ -5789,12 +6029,25 @@ def validate_profile_support(
             "SwapsMmaAb tile_size_q >= 48 O stages cannot wrap TMEM rows; "
             "headDim=512 requires tile_size_q <= 64"
         )
+    packed_context_q64 = (
+        cfg.uses_descending_causal_q_tiles
+        and cfg.use_variable_seqlens_q
+        and cfg.store_transformed_kv_in_tmem
+        and cfg.headdim == 128
+        and tile_size_q == 64
+        and num_heads_q == 8
+        and num_heads_kv == 1
+        and cfg.num_tokens_per_page == 32
+        and cfg.out_dtype == BFloat16
+    )
     if tile_size_q >= 48 and not (
         cfg.headdim in (128, 256, 512)
         and cfg.groups_tokens_heads_q
         and cfg.use_paged_kv
-        and not cfg.use_variable_seqlens_q
-        and not cfg.use_persistent_scheduler
+        and (
+            packed_context_q64
+            or (not cfg.use_variable_seqlens_q and not cfg.use_persistent_scheduler)
+        )
         and not cfg.use_block_sparse
         and not cfg.use_q_token_kv_block_sparse_route
         and not cfg.use_cluster_smem_reduction
@@ -5806,8 +6059,9 @@ def validate_profile_support(
         and cfg.tmem_total_cols <= TMEM_MAX_ALLOCATION_COLUMNS
     ):
         raise ValueError(
-            "SwapsMmaAb tile_size_q >= 48 requires fixed grouped dense paged Q, one KV "
-            "instance, static launch, 16-bit output, D128/D256/D512, and sufficient TMEM; "
+            "SwapsMmaAb tile_size_q >= 48 requires static fixed grouped Q or the "
+            "D128/Q64 packed causal NVFP4 context profile, one paged KV instance, "
+            "16-bit output, D128/D256/D512, and sufficient TMEM; "
             "sparse routes, windows, sinks, "
             "and cluster reduction are not supported"
         )

@@ -100,10 +100,11 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--implementation",
-        choices=("default", "legacy", "next"),
+        choices=("default", "legacy", "next", "internal"),
         default="default",
-        help="legacy selects the retained SM100 NVFP4 inference kernel. "
-        "next is a deprecated alias for default on SM100 block-scaled kernels.",
+        help="internal selects the alternate block-scaled CuTe DSL provider "
+        "on SM100 and SM107. legacy selects the retained SM100 NVFP4 inference "
+        "kernel. next is a deprecated alias for default on SM100.",
     )
     parser.add_argument(
         "--shared-expert",
@@ -425,6 +426,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     ):
         print(
             "--implementation legacy requires SM100 NVFP4 with --kernel-variant inference",
+            file=sys.stderr,
+        )
+        return 2
+    if args.implementation == "internal" and not (
+        sm100_block_scaled
+        or (
+            family == "sm107"
+            and args.dtype
+            in ("nvfp4", "mxfp4", "mxfp8_e4m3", "mxfp8_e5m2", "mxfp4_mxfp8")
+        )
+    ):
+        print(
+            "--implementation internal requires SM100 or SM107 block-scaled quantization",
             file=sys.stderr,
         )
         return 2

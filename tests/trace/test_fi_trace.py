@@ -952,6 +952,30 @@ def test_mm_bf16_fi_trace():
     assert defn["outputs"]["C"]["shape"] == ["M", "N"]
 
 
+def test_mm_tf32_fi_trace_output_dtype_and_reference():
+    """C's dtype is the given ``out``'s, and fp32 without one whatever A's dtype. The reference takes a bf16 A (the result
+    of its fp32 copy) and reads both operands as TF32, rounding ties to even."""
+    from flashinfer.trace.templates.gemm import mm_tf32_trace
+
+    a, b = torch.randn(16, 256), torch.randn(64, 256).T
+    out16 = torch.empty(16, 64, dtype=torch.bfloat16)
+    for kwargs, dtype in (
+        (dict(a=a, b=b), "float32"),
+        (dict(a=a.bfloat16(), b=b, batch_invariant=True), "float32"),
+        (dict(a=a, b=b, out=out16, batch_invariant=True), "bfloat16"),
+    ):
+        defn = flashinfer.mm_tf32.fi_trace(**kwargs)
+        _check_defn(defn, "gemm_tf32", "mm_tf32")
+        assert defn["outputs"]["C"]["dtype"] == dtype
+    ref = mm_tf32_trace.reference(a.bfloat16(), b)
+    assert ref.dtype == torch.float32
+    assert torch.equal(ref, mm_tf32_trace.reference(a.bfloat16().float(), b))
+    u = 2.0**-11  # half a TF32 ulp at 1
+    ties = torch.tensor([[1 + u], [1 + 3 * u], [-(1 + 3 * u)]])
+    even = torch.tensor([[1.0], [1 + 4 * u], [-(1 + 4 * u)]])
+    assert torch.equal(mm_tf32_trace.reference(ties, torch.ones(1, 1)), even)
+
+
 def test_mxfp8_trace_uses_physical_scale_buffer_shapes():
     batch_size, m, n, k = 2, 3, 5, 32
     a_scale_size = _mxfp8_scale_buffer_size(m, k)
@@ -2086,6 +2110,29 @@ def test_cutlass_fused_moe_fi_trace_nvfp4_4over6_axis():
     pinned = trace(**kwargs, nvfp4_4over6=recipe)
     assert pinned["axes"]["nvfp4_4over6"]["value"] == nvfp4_4over6_code(recipe)
     assert pinned["name"].endswith(f"_r4o6{nvfp4_4over6_code(recipe)}")
+
+
+def test_cutlass_fused_moe_fi_trace_output_dtype():
+    """The output is described by ``output_dtype`` and by a caller's buffer."""
+    e, h, i, k, s = 4, 256, 512, 2, 16
+
+    def meta(*shape, dtype=torch.bfloat16):
+        return torch.empty(*shape, dtype=dtype, device="meta")
+
+    kwargs = dict(
+        input=meta(s, h),
+        token_selected_experts=meta(s, k, dtype=torch.int32),
+        token_final_scales=meta(s, k, dtype=torch.float32),
+        fc1_expert_weights=meta(e, 2 * i, h),
+        fc2_expert_weights=meta(e, h, i),
+        quant_scales=[],
+    )
+    trace = flashinfer.fused_moe.cutlass_fused_moe.fi_trace
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        name = str(dtype).removeprefix("torch.")
+        for buffer in (None, meta(s, h, dtype=dtype)):
+            defn = trace(**kwargs, output_dtype=dtype, output=buffer)
+            assert defn["outputs"]["output"]["dtype"] == name
 
 
 def test_fi_trace_filename_matches_definition_name(tmp_path):

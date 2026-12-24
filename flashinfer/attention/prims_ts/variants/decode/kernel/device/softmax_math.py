@@ -276,12 +276,15 @@ def compute_p_values_and_local_sums(
 def ex2_emulation_packed_f32x2(x: Float32, y: Float32) -> tuple[Float32, Float32]:
     """Evaluate ``2**x`` and ``2**y`` on the FMA pipe instead of MUFU.
 
-    Inputs are non-positive scaled scores minus the row maximum. The integer
-    part is split off with a magic-constant rounding add, the fraction in
-    [0, 1) goes through a degree-3 minimax polynomial, and the two parts are
-    recombined through the exponent bits. The relative error stays below the
-    BF16 rounding of the P operand, matching the emulation used by the dense
-    Blackwell FMHA kernels.
+    Inputs are scaled scores minus the running exponent anchor (plus any FP8 P
+    log2 amplification), so values may be positive under deferred anchors or
+    FP8 P scaling as well as non-positive. The integer part is split off with a
+    magic-constant rounding add, the fraction in [0, 1) goes through a degree-3
+    minimax polynomial, and the two parts are recombined through the exponent
+    bits. For normal FP32 results in the supported exponent range, the relative
+    error stays below the BF16 rounding of the P operand, matching the
+    emulation used by the dense Blackwell FMHA kernels; deep negative inputs
+    may underflow or have larger relative error in the subnormal range.
     """
     fp32_round_int = float(2**23 + 2**22)
     xy_clamped = (cute.arch.fmax(x, -127.0), cute.arch.fmax(y, -127.0))

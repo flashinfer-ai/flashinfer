@@ -22,6 +22,7 @@ def tune_one(args, rank: int, world_size: int, max_tokens: int) -> dict:
         autotune_bf16_mxfp8_mega_moe,
         bf16_mxfp8_candidates,
         create_dummy_bf16_mxfp8_inputs,
+        fit_bf16_mxfp8_stages,
         resolve_knobs,
     )
 
@@ -44,9 +45,14 @@ def tune_one(args, rank: int, world_size: int, max_tokens: int) -> dict:
             enable_in_kernel_fc2_reduce=args.allow_nondeterministic,
             seed=args.seed,
         )
-        candidates = bf16_mxfp8_candidates(
-            enable_in_kernel_fc2_reduce=args.allow_nondeterministic,
-        )
+        candidates = [
+            fit_bf16_mxfp8_stages(
+                k, hidden=args.hidden, num_total_experts=args.num_experts
+            )
+            for k in bf16_mxfp8_candidates(
+                enable_in_kernel_fc2_reduce=args.allow_nondeterministic
+            )
+        ]
 
         if args.sweep == "schedule":
             import json

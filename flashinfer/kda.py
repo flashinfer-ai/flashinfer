@@ -26,7 +26,7 @@ decode and speculative decode retain the backend exposed by
 
 import functools
 import math
-from typing import Literal, Optional
+from typing import Literal, Optional, Sequence, Union
 
 import torch
 
@@ -36,6 +36,7 @@ from . import kda_prefill_cute as _kda_prefill_cute
 from . import kda_prefill_cute_small_bh as _kda_prefill_cute_small_bh
 from .api_logging import flashinfer_api, flashinfer_experimental_api
 from .cute_dsl.availability import is_cute_dsl_available
+from .kda_host_offsets import accepts_cu_seqlens_host
 from .trace.templates.kda import recurrent_kda_trace
 from .utils import get_compute_capability
 
@@ -163,6 +164,7 @@ def _try_cudnn_kda_prefill(
 
 
 @flashinfer_api(trace=recurrent_kda_trace)
+@accepts_cu_seqlens_host
 def recurrent_kda(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -195,6 +197,8 @@ def recurrent_kda(
     disable_state_update: bool = False,
     correction_cache: Optional[torch.Tensor] = None,
     kg_cache: Optional[torch.Tensor] = None,
+    cu_seqlens_host: Optional[Union[torch.Tensor, Sequence[int]]] = None,
+    verify_parents: Optional[torch.Tensor] = None,
     backend: Literal[
         "auto",
         "cute-dsl",
@@ -206,6 +210,7 @@ def recurrent_kda(
         "cudnn",
     ] = "auto",
     batch_invariant: bool = False,
+    ssm_state_indices_host: Optional[Union[Sequence[int], torch.Tensor]] = None,
 ) -> (
     tuple[torch.Tensor, Optional[torch.Tensor]]
     | tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]
@@ -222,7 +227,8 @@ def recurrent_kda(
     kernel. The Cake backend includes a generated two-stage BT=16
     prepare/chain portfolio with device- and shape-specific S7/S8/S9 pipeline
     selection. ``backend="auto"`` selects between CuTe DSL and cuDNN for supported
-    plain prefill contracts and keeps Cake as the feature-complete fallback; use
+    plain prefill contracts, keeps Cake as the feature-complete fallback, and
+    raises ``ValueError`` for a plain prefill that no backend supports; use
     ``backend="cake"`` to select and benchmark the generated portfolio
     explicitly, and ``backend="cudnn"`` to run cuDNN's fused SM100 engine.
     Automatic cuDNN selection preserves the native route's Q/K normalization
@@ -269,6 +275,9 @@ def recurrent_kda(
             Pre-sigmoided unless ``beta_is_logit=True``. Eligible frozen
             prefill accepts non-overlapping token-row-strided storage with a
             unit head stride, including a view into a fused projection.
+            On SM100/SM103, CuTe DSL also accepts this layout when batches
+            flatten without a copy. Contiguous beta retains 16-byte base
+            alignment; persistent CuTe requires 16-byte base and row alignment.
         A_log (Optional[torch.Tensor]):
             Log decay parameter of shape ``[H]``. Must be float32.
             Required when ``use_gate_in_kernel=True``.
@@ -349,6 +358,16 @@ def recurrent_kda(
             with ``initial_state_source``.
         beta_is_logit (bool):
             If ``True``, apply sigmoid to ``beta`` inside the recurrent kernel.
+        verify_parents (Optional[torch.Tensor]):
+            State-updating spec decode only: int32 ``[N, 1+S]`` parent index of
+            each draft token for tree-structured drafts: token ``i`` continues
+            from the state token ``verify_parents[n, i]`` left in its slot of
+            ``ssm_state_indices``. Requires ``0 <= parent[i] < i`` for
+            ``i >= 1`` (``-1`` is valid only at index 0, unlike GDN) and distinct
+            slots within a row. With a bf16 state pool the state is rounded at
+            fork edges only, so one path can differ by about one bf16 ulp
+            between tree shapes. Pass ``None`` for a chain. See
+            :func:`flashinfer.kda_kernels.recurrent_kda.run_recurrent_kda`.
         disable_state_update (bool):
             Frozen / speculative-verify mode: compute outputs for up to 16
             tokens per sequence from the committed state and never write any
@@ -362,6 +381,20 @@ def recurrent_kda(
         kg_cache (Optional[torch.Tensor]):
             Frozen-verify only: slot-indexed bf16 (raw key | raw gate)
             cache ``[num_slots, HV, T_max, 2*K]``.
+        cu_seqlens_host (Optional[Union[torch.Tensor, Sequence[int]]]):
+            Host copy of ``cu_seqlens`` (a 1-D CPU tensor or a sequence of
+            ints, same values and length). Packed prefill routes that need the
+            sequence lengths on the host (small-BH, CuTe DSL decomp, Cake) use
+            it instead of reading ``cu_seqlens`` back from the device, which
+            costs a stream synchronization per call and is not cached for
+            inference tensors, except that the CuTe DSL routes memoize an
+            int64 inference tensor per object and miss in-place refills.
+            Serving frameworks that already hold the batch
+            offsets on the host should pass them. The values are trusted, not
+            checked against the device tensor. With ``batch_invariant=True``
+            they are checked instead, and ignored where the call reads the
+            device tensor; see ``ssm_state_indices_host``.
+            Keyword-only. Default: ``None``.
         seq_order (Optional[torch.Tensor]):
             Optional packed-prefill sequence order, as a contiguous CUDA int32
             permutation of shape ``[N]``. CuTe DSL packed engine calls generate
@@ -414,7 +447,7 @@ def recurrent_kda(
         backend (Literal["auto", "cute-dsl", "cute-dsl-persistent", "tirx", "ptx", "cake", "small-bh", "cudnn"]):
             Implementation backend. ``"cute-dsl-persistent"`` explicitly selects
             the SM100/SM103 persistent prefill kernel with token-strided BF16
-            Q/K/V and contiguous G/beta, D128, heads divisible by eight,
+            Q/K/V/beta and contiguous G, D128, heads divisible by eight,
             FP32 state, fused Q/K normalization and beta sigmoid, and a gate
             bound in [-5, 0).
             Packed sequences must be nonempty. Graph capture requires an
@@ -440,7 +473,9 @@ def recurrent_kda(
             selects other architecture-appropriate CuTe DSL kernels for
             supported ordinary multi-token prefill, including the SM120
             backend and SM100-family state checkpoints, and otherwise falls
-            back to an exported frozen Cake specialization.
+            back to an exported frozen Cake specialization. A multi-token
+            prefill that none of these backends supports raises
+            ``ValueError``; it does not reach the one-token decode kernels.
             ``"cake"``, ``"small-bh"``, and ``"cute-dsl"`` select those backends
             strictly. The Cake prefill path chooses among direct, persistent,
             small-BH, and two-stage BT16 schedules from the input shape and
@@ -453,7 +488,9 @@ def recurrent_kda(
             ``"cudnn"`` runs cuDNN's fused SM100 linear-attention engine
             through :func:`flashinfer.cudnn.cudnn_recurrent_kda`, and raises
             ``NotImplementedError`` carrying the reason when that engine cannot
-            serve the call. It covers
+            serve the call. Its in-kernel gate has the bounded sigmoid form
+            only, so ``use_gate_in_kernel=True`` with ``lower_bound=None``
+            raises ``ValueError``. It covers
             ordinary multi-token prefill only: no speculative decode, no
             ``initial_state_source``, no state checkpoints. With a cuDNN frontend
             supporting state pools, ``ssm_state_indices`` reads and updates the
@@ -523,6 +560,18 @@ def recurrent_kda(
             :class:`flashinfer.batch_invariant.BatchInvariantUnsupportedError`
             instead of falling back. ``fingerprint("recurrent_kda")`` names the
             class; see ``flashinfer/batch_invariant/README.md``.
+        ssm_state_indices_host (Optional[Sequence[int] | torch.Tensor]):
+            ``batch_invariant=True`` only, on a state pool: the caller's host
+            copy of the slots, one per sequence (a 1-D int32 / int64 CPU
+            tensor, or a list or tuple of Python ints). The call checks it on
+            the host and runs from it; ``ssm_state_indices`` is then not
+            read. With ``batch_invariant=True`` ``cu_seqlens_host`` is taken
+            the same way (same types, checked, the call runs from it and
+            ``cu_seqlens`` may be omitted) instead of being trusted. A verify,
+            a call without ``initial_state`` and a call inside a CUDA graph
+            capture read the device tensors: ``cu_seqlens_host`` next to
+            ``cu_seqlens`` is ignored there, and ``ssm_state_indices_host``,
+            or ``cu_seqlens_host`` alone, is refused.
 
     Returns:
         Tuple of ``(output, final_state)`` where ``final_state`` is ``None``
@@ -576,6 +625,8 @@ def recurrent_kda(
             state_checkpoints=state_checkpoints,
             checkpoint_cu_starts=checkpoint_cu_starts,
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            cu_seqlens_host=cu_seqlens_host,
+            ssm_state_indices_host=ssm_state_indices_host,
             refused=dict(
                 initial_state_source=initial_state_source,
                 initial_state_indices=initial_state_indices,
@@ -585,8 +636,11 @@ def recurrent_kda(
                 disable_state_update=disable_state_update,
                 correction_cache=correction_cache,
                 kg_cache=kg_cache,
+                verify_parents=verify_parents,
             ),
         )
+    if ssm_state_indices_host is not None:
+        raise ValueError("ssm_state_indices_host requires batch_invariant=True")
     if backend == "cute-dsl-persistent":
         from .kda_prefill_persistent import _run_persistent_kda
 
@@ -606,6 +660,7 @@ def recurrent_kda(
                 ("disable_state_update", disable_state_update),
                 ("correction_cache", correction_cache is not None),
                 ("kg_cache", kg_cache is not None),
+                ("verify_parents", verify_parents is not None),
             )
             if requested
         ]
@@ -652,6 +707,7 @@ def recurrent_kda(
                 ("disable_state_update", disable_state_update),
                 ("correction_cache", correction_cache is not None),
                 ("kg_cache", kg_cache is not None),
+                ("verify_parents", verify_parents is not None),
             )
             if requested
         ]
@@ -697,6 +753,7 @@ def recurrent_kda(
                 ("disable_state_update", disable_state_update),
                 ("correction_cache", correction_cache is not None),
                 ("kg_cache", kg_cache is not None),
+                ("verify_parents", verify_parents is not None),
             )
             if requested
         ]
@@ -742,6 +799,7 @@ def recurrent_kda(
                 ("disable_state_update", disable_state_update),
                 ("correction_cache", correction_cache is not None),
                 ("kg_cache", kg_cache is not None),
+                ("verify_parents", verify_parents is not None),
             )
             if requested
         ]
@@ -780,6 +838,16 @@ def recurrent_kda(
         )
     if checkpoint_state_indices is not None and backend == "cake":
         raise ValueError("checkpoint_state_indices is supported only by CuTe DSL")
+    if verify_parents is not None and (
+        num_spec_tokens is None
+        or disable_state_update
+        or backend not in ("auto", "cute-dsl")
+    ):
+        raise ValueError(
+            "verify_parents requires state-updating spec decode "
+            "(num_spec_tokens set, disable_state_update=False) "
+            "on backend 'auto' or 'cute-dsl'"
+        )
 
     if (correction_cache is not None or kg_cache is not None) and (
         not disable_state_update
@@ -834,6 +902,7 @@ def recurrent_kda(
             disable_state_update=disable_state_update,
             correction_cache=correction_cache,
             kg_cache=kg_cache,
+            verify_parents=verify_parents,
             backend=backend,
         )
 
@@ -870,6 +939,10 @@ def recurrent_kda(
     )
     cudnn_auto = (
         auto_prefill
+        # The substitution runs cuDNN's in-kernel bounded gate only
+        # (lower_bound * sigmoid(...)); it has no unbounded softplus form.
+        and use_gate_in_kernel
+        and lower_bound is not None
         and _prefer_cudnn_kda_prefill(q, initial_state, cu_seqlens)
         and _cudnn_kda_prefill_available()
     )
@@ -1054,6 +1127,30 @@ def recurrent_kda(
                 **sm120_prefill_kwargs
             )
 
+    flash_kda_eligibility_kwargs = dict(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        initial_state=initial_state,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        use_gate_in_kernel=use_gate_in_kernel,
+        lower_bound=lower_bound,
+        cu_seqlens=cu_seqlens,
+        ssm_state_indices=ssm_state_indices,
+        num_spec_tokens=num_spec_tokens,
+        num_accepted_tokens=num_accepted_tokens,
+        output=output,
+        initial_state_source=initial_state_source,
+        initial_state_indices=initial_state_indices,
+        beta_is_logit=beta_is_logit,
+        state_checkpoints=state_checkpoints,
+        checkpoint_cu_starts=checkpoint_cu_starts,
+        checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+    )
     try_cute_dsl_prefill = backend in ("auto", "cute-dsl")
     if try_cute_dsl_prefill and is_plain_prefill:
         cute_dsl_eligible = _kda_prefill_cute._is_cute_dsl_kda_prefill_eligible(
@@ -1081,6 +1178,7 @@ def recurrent_kda(
             checkpoint_cu_starts=checkpoint_cu_starts,
             checkpoint_state_indices=checkpoint_state_indices,
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+            allow_strided_beta=(backend == "cute-dsl"),
         )
         if backend == "cute-dsl" and not cute_dsl_eligible:
             if _kda_prefill_cute._is_cute_dsl_kda_prefill_dsl_too_old(q):
@@ -1129,6 +1227,14 @@ def recurrent_kda(
                 and kg_cache is None
                 else None
             )
+            if native_backend == "cake" and not (
+                _kda_prefill._flash_kda_prefill_is_eligible(
+                    **flash_kda_eligibility_kwargs
+                )
+            ):
+                # Cake does not read every layout CuTe DSL does (for example a
+                # token-strided V), so keep the eligible CuTe DSL launch.
+                native_backend = None
             if (
                 native_backend == "cute-dsl-persistent"
                 and -5.0 <= float(lower_bound) < 0.0
@@ -1138,6 +1244,7 @@ def recurrent_kda(
                     tensor.data_ptr() % 16 == 0
                     for tensor in (q, k, v, g, beta, A_log, dt_bias)
                 )
+                and (beta.shape[1] == 1 or beta.stride(1) % 8 == 0)
                 and initial_state.data_ptr() % 32 == 0
                 and (output is None or output.data_ptr() % 16 == 0)
             ):
@@ -1199,30 +1306,7 @@ def recurrent_kda(
         )
         and backend != "cute-dsl"
         and checkpoint_state_indices is None
-        and _kda_prefill._flash_kda_prefill_is_eligible(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            A_log=A_log,
-            dt_bias=dt_bias,
-            initial_state=initial_state,
-            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            use_gate_in_kernel=use_gate_in_kernel,
-            lower_bound=lower_bound,
-            cu_seqlens=cu_seqlens,
-            ssm_state_indices=ssm_state_indices,
-            num_spec_tokens=num_spec_tokens,
-            num_accepted_tokens=num_accepted_tokens,
-            output=output,
-            initial_state_source=initial_state_source,
-            initial_state_indices=initial_state_indices,
-            beta_is_logit=beta_is_logit,
-            state_checkpoints=state_checkpoints,
-            checkpoint_cu_starts=checkpoint_cu_starts,
-            checkpoint_every_n_tokens=checkpoint_every_n_tokens,
-        )
+        and _kda_prefill._flash_kda_prefill_is_eligible(**flash_kda_eligibility_kwargs)
     )
     if (
         backend in ("auto", "cake")
@@ -1289,6 +1373,18 @@ def recurrent_kda(
         )
     # An explicit small-BH request either returned or raised in prefill dispatch.
     assert backend != "small-bh"
+    if is_plain_prefill:
+        # The decode kernels advance one token per sequence, so a packed
+        # multi-token call would return wrong outputs instead of failing.
+        raise ValueError(
+            f"backend={backend!r} found no prefill backend for this "
+            "recurrent_kda multi-token prefill contract "
+            f"(initial_state dtype {getattr(initial_state, 'dtype', None)}, "
+            f"lower_bound={lower_bound!r}, "
+            f"use_gate_in_kernel={use_gate_in_kernel}, "
+            f"beta_is_logit={beta_is_logit}, "
+            f"use_qk_l2norm_in_kernel={use_qk_l2norm_in_kernel})"
+        )
     return _kda_decode._dispatch_recurrent_kda_decode(
         q=original_q,
         k=original_k,
@@ -1314,6 +1410,7 @@ def recurrent_kda(
         disable_state_update=disable_state_update,
         correction_cache=correction_cache,
         kg_cache=kg_cache,
+        verify_parents=verify_parents,
         backend=backend,
     )
 

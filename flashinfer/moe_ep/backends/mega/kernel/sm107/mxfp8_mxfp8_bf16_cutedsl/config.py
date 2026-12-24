@@ -11,6 +11,13 @@ from ..shared_expert import Sm107SharedExpertConfig, validate_feature_config
 
 Sm107Mxfp8Kind = Literal["mxfp8_e4m3", "mxfp8_e5m2"]
 
+_MANUAL_LAUNCH_DEFAULTS = {
+    "schedule_policy": ("grouped", None),
+    "work_id_mode": "grid_stride",
+    "fc2_use_bulk": False,
+    "epi_flag_batches": (4, 2),
+}
+
 
 @deprecated_aliases(apply_topk_in_fc1="apply_routing_weights_before_fc2")
 @dataclass
@@ -23,6 +30,12 @@ class Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
     nongated: ``(16*tanh(relu(x)/16))**2`` using hardware tanh. It requires
     MXFP8 E4M3 GenPhase and FC1 weights [E, I, H], with no gate/up interleave.
     Inputs must be finite; hardware fmax maps NaN FC1 values to zero.
+
+    Distributed SwiGLU inference with BF16 or quantized combine uses a
+    capacity-based schedule when launch controls are omitted, with separate
+    or in-kernel top-k reduction as configured. An explicit schedule, work
+    assignment, bulk FC2 setting, epilogue flags, or fixed knob dictionary
+    keeps the manual defaults for the remaining controls.
     """
 
     intermediate_size: int  # FC1 N is I for clamped_relu2, otherwise 2*I
@@ -38,18 +51,18 @@ class Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
         "epi_warps", "standalone_warps", "reuse_dispatch_warps"
     ] = "epi_warps"
     apply_routing_weights_before_fc2: bool = True
-    schedule_policy: Tuple[str, Optional[int]] = ("grouped", None)
-    work_id_mode: Literal["grid_stride", "atomic_counter"] = "grid_stride"
-    fc2_use_bulk: bool = False
+    schedule_policy: Optional[Tuple[str, Optional[int]]] = None
+    work_id_mode: Optional[Literal["grid_stride", "atomic_counter"]] = None
+    fc2_use_bulk: Optional[bool] = None
     fc2_tma_stages: Optional[int] = None
-    epi_flag_batches: Tuple[int, int] = (4, 2)
+    epi_flag_batches: Optional[Tuple[int, int]] = None
     token_in_flag_batch: int = 1
     mma_tiler_mnk: Optional[Tuple[int, int, int]] = None  # None -> (256, 128, 128)
     cluster_shape_mn: Optional[Tuple[int, int]] = None  # None -> (2, 1)
     # Mixed-CGA launch: fill leftover SMs with smaller fallback clusters
-    # (e.g. preferred (4, 1) + fallback (2, 1)). None -> uniform launch.
+    # (e.g. preferred (4, 1) + fallback (2, 1)). None keeps manual launches uniform.
     fallback_cluster_shape_mn: Optional[Tuple[int, int]] = None
-    # None preserves the fields above; a dict overrides KNOB_KEYS.
+    # None uses the configured fields and their defaults; a dict overrides KNOB_KEYS.
     # "cache" uses an offline winner or heuristic; "auto" also permits a
     # search during an enabled FlashInfer autotune warmup, before capture.
     knobs: dict | str | None = None
@@ -71,6 +84,10 @@ class Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig:
 
     def __post_init__(self):
         validate_feature_config(self)
+        if self.batch_invariant:
+            for name, value in _MANUAL_LAUNCH_DEFAULTS.items():
+                if getattr(self, name) is None:
+                    setattr(self, name, value)
         if not self.batch_invariant and (
             self.swiglu_alpha is not None or self.swiglu_beta is not None
         ):

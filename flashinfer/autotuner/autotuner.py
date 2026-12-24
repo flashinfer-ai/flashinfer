@@ -30,6 +30,7 @@ from typing import (
 )
 
 import torch
+from packaging.version import InvalidVersion, Version
 
 from flashinfer.api_logging import cake_auto_candidates_enabled
 from flashinfer.autotune_cache import _ManagedCacheRecord
@@ -87,11 +88,11 @@ def _tactic_to_json(tactic: Any) -> Any:
 def _json_to_tactic(val: Any) -> Any:
     """Convert a JSON-deserialized tactic value back to its original format.
 
-    Lists are recursively converted to tuples so that compound tactics
-    (e.g. CuteDSL's (tile_size, gemm1_tactic, gemm2_tactic)) are restored
-    to their expected tuple form.
+    Lists (and tuples containing lists) are recursively converted to tuples so
+    that compound tactics (e.g. CuteDSL's (tile_size, gemm1_tactic, gemm2_tactic)
+    or cuDNN's (engine_id, knob_items)) are restored to their expected tuple form.
     """
-    if isinstance(val, list):
+    if isinstance(val, (list, tuple)):
         return tuple(_json_to_tactic(v) for v in val)
     return val
 
@@ -227,45 +228,79 @@ class _WinnerSourceDict(dict):
 
     Every mutating method advances ``_winner_sources_generation`` after the
     change, so a scan memoized at a generation reflects all entries until the
-    generation moves. Reads are the plain ``dict`` methods.
+    generation moves. When ``file_key_generations`` is given, every write also
+    stamps the entry's ``file_key`` with a new, increasing tuning generation
+    (and a removal drops it), so a save can tell which winners each cache
+    file has not received yet. Reads are the plain ``dict`` methods.
     """
 
-    __slots__ = ()
+    __slots__ = ("_file_key_generations", "_next_generation")
+
+    def __init__(self, file_key_generations: dict[str, int] | None = None):
+        super().__init__()
+        self._file_key_generations = file_key_generations
+        self._next_generation = itertools.count(1)
+
+    def _track_file_key(self, key, *, add: bool) -> None:
+        if self._file_key_generations is None:
+            return
+        file_key = getattr(key, "file_key", None)
+        if file_key is not None:
+            if add:
+                self._file_key_generations[file_key] = next(self._next_generation)
+            else:
+                self._file_key_generations.pop(file_key, None)
 
     def __setitem__(self, key, value):
         super().__setitem__(key, value)
+        self._track_file_key(key, add=True)
         _advance_winner_sources_generation()
 
     def __delitem__(self, key):
         super().__delitem__(key)
+        self._track_file_key(key, add=False)
         _advance_winner_sources_generation()
 
     def __ior__(self, other):  # type: ignore[misc]
         result = super().__ior__(other)
+        for key in other:
+            self._track_file_key(key, add=True)
         _advance_winner_sources_generation()
         return result
 
     def clear(self):
         super().clear()
+        if self._file_key_generations is not None:
+            self._file_key_generations.clear()
         _advance_winner_sources_generation()
 
     def pop(self, *args):
+        existed = bool(args) and args[0] in self
         result = super().pop(*args)
+        if existed:
+            self._track_file_key(args[0], add=False)
         _advance_winner_sources_generation()
         return result
 
     def popitem(self):
         result = super().popitem()
+        self._track_file_key(result[0], add=False)
         _advance_winner_sources_generation()
         return result
 
     def setdefault(self, key, default=None):
+        existed = key in self
         result = super().setdefault(key, default)
+        if not existed:
+            self._track_file_key(key, add=True)
         _advance_winner_sources_generation()
         return result
 
     def update(self, *args, **kwargs):
-        super().update(*args, **kwargs)
+        items = dict(*args, **kwargs)
+        super().update(items)
+        for key in items:
+            self._track_file_key(key, add=True)
         _advance_winner_sources_generation()
 
 
@@ -472,6 +507,42 @@ def _classify_metadata_mismatches(
     return hard, soft
 
 
+_SOFTWARE_META_KEYS = frozenset(
+    {
+        "flashinfer_version",
+        "cuda_version",
+        "cublas_version",
+        "cudnn_version",
+        "cudnn_frontend_version",
+        "cutlass_dsl_version",
+    }
+)
+
+
+def _is_software_upgrade(hard: dict[str, tuple[Any, str]]) -> bool:
+    """Whether a hard mismatch is the same deployment after an upgrade.
+
+    True when only software versions differ (same GPU), at least one of them
+    is newer now and none is older. Such a file can never be served again,
+    so a save replaces it instead of leaving it to force a re-tune on every
+    boot. A downgrade or a GPU change keeps the file (it may belong to a
+    different environment sharing the path). Values that are not PEP 440
+    versions (the CuTe-DSL fingerprint) do not decide the direction.
+    """
+    if not hard or not hard.keys() <= _SOFTWARE_META_KEYS:
+        return False
+    newer = False
+    for saved, current in hard.values():
+        try:
+            saved_v, current_v = Version(str(saved)), Version(str(current))
+        except InvalidVersion:
+            continue
+        if saved_v > current_v:
+            return False
+        newer = newer or saved_v < current_v
+    return newer
+
+
 def _format_meta_mismatches(mismatches: dict[str, tuple[Any, str]]) -> str:
     return ", ".join(
         f"{k}: saved={old} vs current={new}" for k, (old, new) in mismatches.items()
@@ -610,6 +681,15 @@ class TuningConfig:
             Cold-L2 profiling uses a separate measurement path. This
             choice is recorded as tuning provenance because it can change the
             winner; ordinary lookup can still consume that winner.
+        profile_warmup: Untimed eager calls per candidate before measurement.
+            ``None`` uses the autotuner default.
+        early_stop_ratio: Cold-L2 graph profiling only. After
+            ``early_stop_samples`` samples, a candidate whose median exceeds
+            this multiple of the fastest time measured so far in the same
+            profile bucket returns that median instead of taking the remaining
+            samples. Candidates near the leader are always fully sampled.
+            ``None`` disables it.
+        early_stop_samples: Samples taken before the early-stop check.
     """
 
     dynamic_tensor_specs: tuple[DynamicTensorSpec, ...] = ()
@@ -631,6 +711,22 @@ class TuningConfig:
     # (e.g. token_selected_experts in MoE workloads).
     inputs_pre_hook: Callable | None = None
     use_cuda_graph_individual_timing: bool = False
+    profile_warmup: int | None = None
+    early_stop_ratio: float | None = None
+    early_stop_samples: int = 3
+
+    def __post_init__(self) -> None:
+        if self.early_stop_ratio is not None:
+            # A ratio below 1 could stop the leader; zero samples has no median.
+            if not self.early_stop_ratio >= 1.0:
+                raise ValueError("early_stop_ratio must be at least 1")
+            if (
+                not isinstance(self.early_stop_samples, int)
+                or self.early_stop_samples < 1
+            ):
+                raise ValueError("early_stop_samples must be a positive integer")
+        if self.profile_warmup is not None and self.profile_warmup < 0:
+            raise ValueError("profile_warmup must be non-negative")
 
     @property
     def uses_cold_chain(self) -> bool:
@@ -869,6 +965,334 @@ class OptimizationProfile:
         return tuple(tuple(_get_opt(d) for d in t) for t in self.shapes)
 
 
+_DEFAULT_MAX_CANDIDATES = 16
+_TACTIC_OVERRIDES_KEY = "overrides"
+_TACTIC_OVERRIDE_ENTRY_KEYS = frozenset({"op", "runner", "tactic", "profile", "extras"})
+_SAVED_CONFIG_RESERVED_KEYS = frozenset(
+    {_METADATA_KEY, _CACHE_GENERATION_KEY, _NAMESPACED_RECORDS_KEY}
+)
+
+
+def _is_legacy_cudnn_int_tactic(runner_name: str, tactic: Any) -> bool:
+    return (
+        runner_name.startswith("Cudnn")
+        and isinstance(tactic, int)
+        and not isinstance(tactic, bool)
+        and tactic >= 0
+    )
+
+
+def _parse_saved_config_entries(
+    configs: Mapping[str, Any],
+    *,
+    strict: bool = False,
+) -> tuple[dict[str, tuple[str, Any, Any]], int]:
+    """Parse ``save_configs()``-format ``file_key -> [runner, tactic, ...]`` entries.
+
+    Shared by :meth:`AutoTuner.load_configs` and declarative tactic overrides so
+    the serialized cache-file entry format is defined in one place. Returns
+    ``(entries, skipped_legacy_cudnn_count)`` where each entry value is
+    ``(runner_name, tactic, raw_value)``.
+    """
+    entries: dict[str, tuple[str, Any, Any]] = {}
+    skipped_legacy = 0
+    for key, value in configs.items():
+        if key in _SAVED_CONFIG_RESERVED_KEYS:
+            continue
+        if strict and (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(value, (list, tuple))
+            or len(value) < 2
+            or not isinstance(value[0], str)
+            or not value[0]
+            or value[1] is None
+        ):
+            raise ValueError(
+                f"invalid tactic override entry for key {key!r}: expected "
+                "[runner_name, tactic, ...]"
+            )
+        runner_name = value[0]
+        tactic = _json_to_tactic(value[1])
+        if _is_legacy_cudnn_int_tactic(runner_name, tactic):
+            skipped_legacy += 1
+            continue
+        entries[key] = (runner_name, tactic, value)
+    return entries, skipped_legacy
+
+
+@dataclass(frozen=True)
+class _TacticOverrideTable:
+    """Immutable, validated table of declarative tactic overrides.
+
+    Within a single table, lookup proceeds in descending specificity:
+      1. ``exact_file_keys``: ``file_key -> (runner_name, tactic)``
+         (exact ``save_configs()`` cache-file keys)
+      2. ``exact_rules``: ``(op, runner, profile, extras_str) -> tactic``
+      3. ``profile_rules``: ``(op, runner, profile) -> tactic``
+      4. ``op_runner_rules``: ``(op, runner) -> tactic``
+
+    Across multiple active tables, tables are searched innermost-first
+    (``autotune(tactic_overrides=...)`` before ``FLASHINFER_TACTIC_OVERRIDES``)
+    before ordering by specificity within each table.
+    """
+
+    exact_file_keys: Mapping[str, tuple[str, Any]]
+    exact_rules: Mapping[tuple[str, str, tuple[tuple[int, ...], ...], str], Any]
+    profile_rules: Mapping[tuple[str, str, tuple[tuple[int, ...], ...]], Any]
+    op_runner_rules: Mapping[tuple[str, str], Any]
+    runner_names: frozenset[str]
+    source: str
+
+    def __len__(self) -> int:
+        return (
+            len(self.exact_file_keys)
+            + len(self.exact_rules)
+            + len(self.profile_rules)
+            + len(self.op_runner_rules)
+        )
+
+
+def _normalize_override_profile(
+    raw_profile: Any, entry_idx: int
+) -> tuple[tuple[int, ...], ...] | None:
+    """Validate and normalize a declarative override's ``profile`` field."""
+    if raw_profile is None or raw_profile == "*":
+        return None
+    if not isinstance(raw_profile, (list, tuple)) or not raw_profile:
+        raise ValueError(
+            f"tactic override entry {entry_idx}: 'profile' must be a non-empty "
+            "list of integer shape lists, null, or '*'"
+        )
+    normalized: list[tuple[int, ...]] = []
+    for shape in raw_profile:
+        if not isinstance(shape, (list, tuple)) or any(
+            isinstance(d, bool) or not isinstance(d, int) for d in shape
+        ):
+            raise ValueError(
+                f"tactic override entry {entry_idx}: each shape in 'profile' "
+                "must be a list of integers"
+            )
+        normalized.append(tuple(shape))
+    return tuple(normalized)
+
+
+def _parse_tactic_overrides(
+    source: str | os.PathLike[str] | Mapping[str, Any],
+) -> _TacticOverrideTable | None:
+    """Parse and validate declarative tactic overrides from a path or mapping.
+
+    Reuses :func:`_parse_saved_config_entries` for exact ``save_configs()`` keys
+    and parses an optional ``"overrides"`` list of broad or profile-scoped rules.
+    Returns ``None`` if ``_metadata`` is present and explicitly mismatches the
+    current environment (after logging a warning).
+    """
+    if isinstance(source, (str, os.PathLike)):
+        path = os.fspath(source)
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        source_label = path
+    elif isinstance(source, Mapping):
+        data = dict(source)
+        source_label = "<mapping>"
+    else:
+        raise TypeError(
+            "tactic_overrides must be a file path or mapping, "
+            f"got {type(source).__name__}"
+        )
+
+    if not isinstance(data, dict):
+        raise ValueError("tactic overrides payload must be a JSON object")
+
+    if _METADATA_KEY in data:
+        saved_meta = data[_METADATA_KEY]
+        if not isinstance(saved_meta, Mapping):
+            raise ValueError("tactic overrides '_metadata' must be a JSON object")
+        current_meta = _collect_metadata()
+        mismatches = {
+            key: (saved, current_meta[key])
+            for key, saved in saved_meta.items()
+            if key in current_meta and saved not in (current_meta[key], "*")
+        }
+        if mismatches:
+            logger.warning(
+                f"[Autotuner]: Tactic overrides from {source_label} were "
+                f"created for a different environment "
+                f"({_format_meta_mismatches(mismatches)}). Ignoring overrides."
+            )
+            return None
+
+    exact_rules: dict[tuple[str, str, tuple[tuple[int, ...], ...], str], Any] = {}
+    profile_rules: dict[tuple[str, str, tuple[tuple[int, ...], ...]], Any] = {}
+    op_runner_rules: dict[tuple[str, str], Any] = {}
+    runner_names: set[str] = set()
+    skipped_legacy_cudnn_tactics = 0
+
+    raw_overrides = data.pop(_TACTIC_OVERRIDES_KEY, None)
+    if raw_overrides is not None:
+        if not isinstance(raw_overrides, (list, tuple)):
+            raise ValueError("tactic overrides 'overrides' must be a list of objects")
+        for idx, entry in enumerate(raw_overrides):
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"tactic override entry {idx} must be a JSON object")
+            unknown_keys = set(entry.keys()) - _TACTIC_OVERRIDE_ENTRY_KEYS
+            if unknown_keys:
+                raise ValueError(
+                    f"tactic override entry {idx} has unknown key(s): "
+                    f"{sorted(unknown_keys)}"
+                )
+            op = entry.get("op")
+            runner = entry.get("runner")
+            if not isinstance(op, str) or not op:
+                raise ValueError(
+                    f"tactic override entry {idx}: 'op' must be a non-empty string"
+                )
+            if not isinstance(runner, str) or not runner:
+                raise ValueError(
+                    f"tactic override entry {idx}: 'runner' must be a non-empty string"
+                )
+            if "tactic" not in entry or entry["tactic"] is None:
+                raise ValueError(
+                    f"tactic override entry {idx}: 'tactic' is required and cannot be null"
+                )
+            tactic = _json_to_tactic(entry["tactic"])
+            profile = _normalize_override_profile(entry.get("profile"), idx)
+            raw_extras = entry.get("extras")
+            if raw_extras is None or raw_extras == "*":
+                extras: str | None = None
+            elif isinstance(raw_extras, str):
+                extras = raw_extras
+            else:
+                raise ValueError(
+                    f"tactic override entry {idx}: 'extras' must be a string, "
+                    "null, or '*'"
+                )
+            if profile is None and extras is not None:
+                raise ValueError(
+                    f"tactic override entry {idx}: 'extras' requires 'profile'"
+                )
+            if _is_legacy_cudnn_int_tactic(runner, tactic):
+                skipped_legacy_cudnn_tactics += 1
+                continue
+
+            runner_names.add(runner)
+            if profile is not None and extras is not None:
+                exact_rules[(op, runner, profile, extras)] = tactic
+            elif profile is not None:
+                profile_rules[(op, runner, profile)] = tactic
+            else:
+                op_runner_rules[(op, runner)] = tactic
+
+    parsed_exact, skipped_exact = _parse_saved_config_entries(data, strict=True)
+    skipped_legacy_cudnn_tactics += skipped_exact
+    exact_file_keys = {
+        key: (runner_name, tactic)
+        for key, (runner_name, tactic, _) in parsed_exact.items()
+    }
+    runner_names.update(runner_name for runner_name, _ in exact_file_keys.values())
+
+    if skipped_legacy_cudnn_tactics:
+        logger.warning(
+            f"[Autotuner]: Skipped {skipped_legacy_cudnn_tactics} legacy "
+            f"cuDNN tactic override(s) using integer plan-index tactics "
+            f"from {source_label}."
+        )
+
+    return _TacticOverrideTable(
+        exact_file_keys=exact_file_keys,
+        exact_rules=exact_rules,
+        profile_rules=profile_rules,
+        op_runner_rules=op_runner_rules,
+        runner_names=frozenset(runner_names),
+        source=source_label,
+    )
+
+
+def _iter_tactic_override_candidates(
+    table: _TacticOverrideTable,
+    runner_keys: list[tuple[int, "ProfilingCacheKey"]],
+    legacy_runner_keys: Sequence[tuple[int, "ProfilingCacheKey"]] = (),
+) -> Iterable[tuple[int, "ProfilingCacheKey", Any, bool]]:
+    """Yield ``(r_id, cache_key, tactic, is_legacy)`` matches in descending specificity."""
+    if table.exact_file_keys:
+        for is_legacy, keys in ((False, runner_keys), (True, legacy_runner_keys)):
+            for r_id, cache_key in keys:
+                entry = table.exact_file_keys.get(cache_key.file_key)
+                if entry is not None and entry[0] == cache_key.runner_class_name:
+                    yield r_id, cache_key, entry[1], is_legacy
+    if table.exact_rules:
+        for is_legacy, keys in ((False, runner_keys), (True, legacy_runner_keys)):
+            for r_id, cache_key in keys:
+                key4 = (
+                    cache_key.custom_op,
+                    cache_key.runner_class_name,
+                    cache_key.nearest_profile,
+                    str(cache_key.extras),
+                )
+                if key4 in table.exact_rules:
+                    yield r_id, cache_key, table.exact_rules[key4], is_legacy
+    if table.profile_rules:
+        for r_id, cache_key in runner_keys:
+            key3 = (
+                cache_key.custom_op,
+                cache_key.runner_class_name,
+                cache_key.nearest_profile,
+            )
+            if key3 in table.profile_rules:
+                yield r_id, cache_key, table.profile_rules[key3], False
+    if table.op_runner_rules:
+        for r_id, cache_key in runner_keys:
+            key2 = (cache_key.custom_op, cache_key.runner_class_name)
+            if key2 in table.op_runner_rules:
+                yield r_id, cache_key, table.op_runner_rules[key2], False
+
+
+def autotune_max_candidates() -> int | None:
+    """Candidates profiled per (shape, bucket), summed over one call's runners.
+
+    Checks any active ``autotune(max_candidates=...)`` context on the current
+    thread first, then falls back to ``FLASHINFER_AUTOTUNE_MAX_CANDIDATES``
+    (default 16). ``0`` requests full search and returns ``None``. Only runners
+    that implement ``TunableRunner.rank_tactics_heuristic`` are truncated;
+    backends with their own budget should also honor ``None``.
+    """
+    tuner = AutoTuner._instance
+    if tuner is not None:
+        stack = getattr(tuner._override_local, "max_candidates_stack", None)
+        if stack and stack[-1] is not None:
+            return stack[-1] or None
+    budget = int(
+        os.environ.get(
+            "FLASHINFER_AUTOTUNE_MAX_CANDIDATES", str(_DEFAULT_MAX_CANDIDATES)
+        )
+    )
+    if budget < 0:
+        raise ValueError("FLASHINFER_AUTOTUNE_MAX_CANDIDATES must be nonnegative")
+    return budget or None
+
+
+def _apply_candidate_budget(
+    runner: "TunableRunner",
+    inputs: list[torch.Tensor],
+    profile: "OptimizationProfile",
+    tactics: list[Any],
+    num_runners: int,
+) -> list[Any]:
+    budget = autotune_max_candidates()
+    if budget is None or not tactics:
+        return tactics
+    share = -(-budget // max(num_runners, 1))
+    if len(tactics) <= share:
+        return tactics
+    ranked = runner.rank_tactics_heuristic(inputs, profile, list(tactics))
+    if ranked is None:
+        return tactics
+    kept = list(ranked[:share])
+    if -1 in tactics and -1 not in kept:
+        kept.append(-1)
+    return kept
+
+
 class TunableRunner(ABC):
     # Some runners signal retryable discovery failures with an empty list.
     _retry_empty_tactics = False
@@ -894,6 +1318,22 @@ class TunableRunner(ABC):
         """
         return [-1]
 
+    def rank_tactics_heuristic(
+        self,
+        inputs: list[torch.Tensor],
+        profile: OptimizationProfile,
+        tactics: list[Any],
+    ) -> list[Any] | None:
+        """Optionally order ``tactics`` best-first by a heuristic, without timing.
+
+        ``None`` (the default) profiles every tactic. A list opts the runner
+        into the candidate budget (``autotune_max_candidates``): the autotuner
+        profiles only its first ``ceil(budget / number of runners)`` entries,
+        plus ``-1`` when it is among ``tactics``. Entries must come from
+        ``tactics``, and the order must be deterministic across tuning ranks.
+        """
+        return None
+
     def get_cache_key_extras(self, inputs: list[torch.Tensor]) -> tuple[Any, ...]:
         """Return extra values to include in the autotune cache key.
 
@@ -912,6 +1352,63 @@ class TunableRunner(ABC):
         cache must distinguish.
         """
         return ()
+
+    def get_tactic_identity(self, inputs: list[torch.Tensor], tactic: Any) -> Any:
+        """Return a cross-rank algorithm identity, excluding local execution state."""
+        return tactic
+
+    def can_batch_cache_lookups(self) -> bool:
+        """Whether grouped tuning may probe several in-memory hits ahead.
+
+        Opt in only when the cache key, validation, resolution and identity
+        hooks are repeatable, side-effect free and cannot enter nested tuning
+        or collectives. A peer's miss can cause every lookup to run again.
+        """
+        return False
+
+    def can_resolve_tactic(self, inputs, tactic) -> bool:
+        """Whether this runner can remap a cached tactic to a local descriptor.
+
+        The default preserves the legacy identity implementation, whose
+        persisted tactics are already local execution tactics.
+        """
+        return False
+
+    def get_tactic_selection_identity(self, inputs, selection, selection_kind):
+        """Return identities using the shape declared by the selection producer.
+
+        A tactic is opaque: in particular, a tuple or list can itself be a
+        composite/grouped tactic, so its value cannot determine its container role.
+        """
+        if selection_kind == "winner":
+            runner_id, runner_name, tactic = selection
+            return runner_id, runner_name, self.get_tactic_identity(inputs, tactic)
+        if selection_kind == "candidates":
+            tactics, retry = selection
+            return [self.get_tactic_identity(inputs, t) for t in tactics], retry
+        if selection_kind == "ranking":
+            runner_name, k, tactics = selection
+            return (
+                runner_name,
+                k,
+                [self.get_tactic_identity(inputs, t) for t in tactics],
+            )
+        if selection_kind == "tactic":
+            return self.get_tactic_identity(inputs, selection)
+        raise ValueError(f"Unknown autotuner selection kind: {selection_kind!r}")
+
+    def resolve_tactic(self, inputs, tactic):
+        """Resolve an agreed algorithm identity to a local execution tactic."""
+        return tactic
+
+    def resolve_tactic_for_profile(self, inputs, tactic, profile):
+        """Resolve a cached tactic using the profile that produced its key.
+
+        Most runners can use the caller's inputs directly.  Runners whose
+        descriptor pool depends on a bucketed shape override this hook so a
+        lookup for a nearby profile does not resolve against the runtime shape.
+        """
+        return self.resolve_tactic(inputs, tactic)
 
     def get_tactic_cache_key(
         self, inputs: list[torch.Tensor]
@@ -1016,6 +1513,35 @@ class TunableRunner(ABC):
         return hash(tuple(hashable_vals))
 
 
+_MOE_SEARCH_STRATEGIES = ("exhaustive", "factorized")
+
+
+def _default_moe_search_strategy() -> str:
+    """Strategy outside any ``autotune(moe_search_strategy=...)`` context."""
+    value = os.getenv("FLASHINFER_MOE_SEARCH_STRATEGY", "factorized").strip().lower()
+    if value not in _MOE_SEARCH_STRATEGIES:
+        raise ValueError(
+            "FLASHINFER_MOE_SEARCH_STRATEGY must be 'exhaustive' or 'factorized', "
+            f"got {value!r}"
+        )
+    return value
+
+
+def _log_cold_cache_hint(location: str) -> None:
+    """Say once per location that tuning starts empty and what to persist."""
+    from flashinfer.jit import env as jit_env
+
+    logger.info_once(
+        "[Autotuner]: No tuned configs at %s; autotuning starts from scratch. "
+        "To skip this on the next fresh machine or container, persist that "
+        "location and the FlashInfer cache directory %s (moved by "
+        "FLASHINFER_WORKSPACE_BASE). Serving engines keep further compile "
+        "caches; see their docs.",
+        location,
+        str(jit_env.FLASHINFER_CACHE_DIR),
+    )
+
+
 @contextlib.contextmanager
 def autotune(
     tune_mode: bool = True,
@@ -1025,6 +1551,10 @@ def autotune(
     skip_ops: str | set[str] | None = None,
     cuda_graph_profile_replays: int | None = None,
     tie_tolerance: float | None = None,
+    *,
+    moe_search_strategy: str | None = None,
+    max_candidates: int | None = None,
+    tactic_overrides: str | os.PathLike[str] | Mapping[str, Any] | None = None,
 ):
     """Context manager for autotuning with optional file-based caching.
 
@@ -1040,7 +1570,9 @@ def autotune(
         The ``cache`` parameter is **experimental**. Concurrent readers are
         supported. Namespaced product records use single-writer semantics and
         reject a changed on-disk generation instead of losing either writer's
-        update; ordinary tactic records retain their historical merge behavior.
+        update. Ordinary tactic records keep their historical merge
+        behavior, except that an entry loaded from the file does not
+        overwrite one another writer saved there since.
 
     Args:
         tune_mode: If ``True``, profile uncovered shapes during execution.
@@ -1057,12 +1589,13 @@ def autotune(
         tuning_buckets: Optional sequence of integer measurement points.
             When provided, replaces the default power-of-2 buckets for all
             operations within this context.  For example,
-            ``tuning_buckets=(64, 128, 256, 512, 1024)`` profiles those batch
-            sizes.  Listed sizes that an op maps to the same bucket share one
-            tuned entry, profiled at the size equal to that bucket, or else at
-            the largest of them.  Duplicates are removed and values are sorted
+            ``tuning_buckets=(64, 128, 256, 512, 1024)`` profiles exactly
+            those batch sizes.  Duplicates are removed and values are sorted
             automatically.  Must contain **at least one** value when provided;
             pass ``None`` (or omit) to inherit the current buckets.
+
+            The override applies only while this context is active, at
+            tuning time and at lookup time alike; see *Bucket scope* below.
 
             **Selecting buckets** -- more buckets give finer-grained profiling
             (better peak performance) at the cost of longer tuning time; fewer
@@ -1074,8 +1607,6 @@ def autotune(
             for throughput-oriented serving, cover the larger range.
 
         round_up: Controls how runtime sizes map to profiled buckets.
-            Ignored when ``tuning_buckets`` is given (each op's own mapper
-            is used then).
 
             * ``None`` (default) -- inherit from enclosing ``autotune()``
               context, or ``False`` if there is none.
@@ -1089,6 +1620,8 @@ def autotune(
             selects 256.  Rounding up can improve performance when the best
             kernel for a larger bucket also performs well at nearby smaller
             sizes (see the PR discussion for benchmark data on cuDNN plans).
+            Like ``tuning_buckets``, the setting applies only while this
+            context is active.
 
         skip_ops: Optional set of ``custom_op`` names to exclude from
             autotuning.  Operations whose ``custom_op`` string matches an
@@ -1119,11 +1652,38 @@ def autotune(
             separate processes pick the same tactic more often; the kept
             tactic can measure up to ``tie_tolerance`` slower. ``None``
             inherits the enclosing context. Not part of the cache identity.
+        moe_search_strategy: Strategy for uncached ordinary MoE searches only.
+            ``None`` inherits an enclosing context, defaulting to
+            ``FLASHINFER_MOE_SEARCH_STRATEGY`` (``"factorized"`` unless set).
+            ``"factorized"`` runs a bounded FC1/FC2 coordinate search;
+            ``"exhaustive"`` profiles every legal pair. Runners without
+            factorization metadata always search exhaustively. Existing cached tactic entries remain valid under either
+            strategy. All distributed tuning participants must set the same
+            strategy.
+        max_candidates: Optional candidate budget per ``(shape, bucket)``,
+            summed over the runners of one call. Overrides
+            ``FLASHINFER_AUTOTUNE_MAX_CANDIDATES`` within this context.
+            ``None`` inherits an enclosing context or the environment variable
+            (default ``16``); ``0`` removes the candidate cap and records
+            ``("candidate_search", "full")`` provenance so shortlisted entries
+            are retuned. Exhaustive MoE search also requires
+            ``moe_search_strategy="exhaustive"``. Only runners implementing
+            :meth:`TunableRunner.rank_tactics_heuristic` are truncated.
+        tactic_overrides: Optional path to a JSON override file or an
+            in-memory mapping pinning specific ``(op, runner[, profile])``
+            tactics within this context. Accepts both ``save_configs()``-style
+            exact cache keys and a declarative ``"overrides"`` list. Pinned
+            tactics take precedence over caches and skip profiling during
+            ``tune_mode=True``, while still respecting the tactics blocklist
+            and runner revalidation. Overrides are never written to ``cache``.
 
     Raises:
         ValueError: If ``tuning_buckets`` is provided but empty.
         ValueError: If ``cuda_graph_profile_replays`` is less than one.
         ValueError: If ``tie_tolerance`` is negative or at least one.
+        ValueError: If ``moe_search_strategy`` is not a supported strategy.
+        ValueError: If ``max_candidates`` is negative or not an integer.
+        ValueError: If ``tactic_overrides`` fails schema validation.
 
     .. rubric:: Edge-case behaviour
 
@@ -1139,19 +1699,36 @@ def autotune(
     ``map_to_tuning_buckets`` maps the runtime size to the nearest profiled
     bucket, so an unsupported raw size never reaches the kernel directly.
 
-    **Round-up beyond the largest bucket** -- When ``round_up=True`` is used
-    without ``tuning_buckets`` and the runtime size exceeds every bucket, the
-    value is clamped to the largest bucket (see
-    :func:`~flashinfer.fused_moe.utils.round_to_nearest_bucket`).
+    **Round-up beyond the largest bucket** -- When ``round_up=True`` and the
+    runtime size exceeds every bucket, the value is clamped to the largest
+    bucket (see :func:`~flashinfer.fused_moe.utils.round_to_nearest_bucket`).
 
     **Nested / sequential contexts** -- Overrides are managed on a per-thread
     stack.  A nested ``autotune()`` pushes its overrides; on exit the outer
-    context's values are restored.  Sequential contexts are fully independent.
+    context's values are restored.  Sequential contexts do not inherit each
+    other's ``tuning_buckets`` or ``round_up``, but they share one cache.
+    A cache entry is keyed by the bucket that the runtime size maps to, not
+    by the bucket list, so two lists containing the same size (for example
+    ``(8, 16)`` and ``(16, 32)``) use the same entry for that size.
 
-    **Using both parameters together** -- ``round_up`` has no effect.  Each
-    op's own mapper decides which bucket a runtime size uses, and a size whose
-    op bucket no listed size maps to finds no tuned entry inside the context
-    and uses the default tactic.
+    **Using both parameters together** is fully supported:
+    ``autotune(tuning_buckets=(100, 300, 600), round_up=True)`` profiles
+    at 100, 300, and 600 and, while the context is active, rounds runtime
+    sizes *up* to the nearest of those buckets.
+
+    **Bucket scope** -- ``tuning_buckets`` and ``round_up`` apply only
+    inside the ``autotune()`` context that sets them.  After it exits, each
+    operation maps runtime sizes with its own bucket mapper again.  A tactic
+    tuned for a bucket that is not on the operation's own grid (for example
+    24 when the operation uses powers of two) is stored under that bucket,
+    and outside the context a runtime size maps to a different bucket, so
+    that tactic is not found: the lookup uses the entry of the other bucket
+    if there is one, otherwise the fallback tactic.  To use such results,
+    run inference inside
+    ``autotune(False, tuning_buckets=..., round_up=...)`` with the same
+    values that were used for tuning.  A cache file does not store these
+    settings, and loading it with ``cache=`` does not restore them: pass
+    them again together with ``cache=``.
 
     Examples::
 
@@ -1167,9 +1744,24 @@ def autotune(
         with autotune(False, cache="my_configs.json", round_up=True):
             model(inputs)
 
-        # round_up has no effect together with tuning_buckets
+        # Combine custom buckets with round-up
         with autotune(True, tuning_buckets=(100, 300, 600), round_up=True):
             model(inputs)  # profiles at 100, 300, 600
+
+        # Off-grid buckets: use the same settings at tuning and at inference
+        buckets = (8, 16, 24)
+        with autotune(True, cache="my_configs.json",
+                      tuning_buckets=buckets, round_up=True):
+            model(inputs)  # profiles at 8, 16, 24
+        with autotune(False, tuning_buckets=buckets, round_up=True):
+            model(inputs)  # a batch of 20 uses the tactic tuned for 24
+        model(inputs)  # outside: the op's own mapper; 20 may not reach 24
+
+        # Later process: the cache file does not carry the settings,
+        # pass them again when loading it
+        with autotune(False, cache="my_configs.json",
+                      tuning_buckets=buckets, round_up=True):
+            model(inputs)
 
         # Nested contexts: inner overrides, outer restored on exit
         with autotune(True, tuning_buckets=(128, 256)):
@@ -1190,7 +1782,18 @@ def autotune(
         with autotune(True, cache="my_configs.json", tie_tolerance=0.005):
             model(inputs)
     """
+    if moe_search_strategy not in (None, "exhaustive", "factorized"):
+        raise ValueError(
+            "moe_search_strategy must be None, 'exhaustive', or 'factorized'"
+        )
     tuner = AutoTuner.get()
+    # Resolve before any context state is pushed: an invalid environment value
+    # must not leave skip-ops, bucket overrides or the tuning scope installed.
+    effective_moe_search_strategy = (
+        moe_search_strategy
+        if moe_search_strategy is not None
+        else tuner._effective_moe_search_strategy
+    )
 
     if tuning_buckets is not None and len(tuning_buckets) == 0:
         raise ValueError(
@@ -1201,6 +1804,15 @@ def autotune(
         raise ValueError("cuda_graph_profile_replays must be at least one")
     if tie_tolerance is not None and not 0 <= tie_tolerance < 1:
         raise ValueError("tie_tolerance must be at least 0 and less than 1")
+    if max_candidates is not None and (
+        isinstance(max_candidates, bool)
+        or not isinstance(max_candidates, int)
+        or max_candidates < 0
+    ):
+        raise ValueError("max_candidates must be a nonnegative integer")
+    parsed_tactic_overrides: _TacticOverrideTable | None = None
+    if tactic_overrides is not None:
+        parsed_tactic_overrides = _parse_tactic_overrides(tactic_overrides)
 
     # Load configs from cache file on entry (if it exists).  The file's
     # entries are added to any configs loaded earlier in this process (for
@@ -1222,6 +1834,8 @@ def autotune(
             tuner.load_configs(cache)
         else:
             tuner._observe_cache_generation(cache, None)
+            if tune_mode:
+                _log_cold_cache_hint(os.path.abspath(cache))
 
     # Push skip_ops onto per-thread stack.  Each entry is the cumulative
     # union so that _effective_skip_ops is an O(1) read from the top.
@@ -1265,6 +1879,23 @@ def autotune(
 
     scope_token = _tuning_scope.set(object())
 
+    moe_search_stack = tuner._get_moe_search_stack()
+    moe_search_stack.append(effective_moe_search_strategy)
+
+    max_candidates_stack = tuner._get_max_candidates_stack()
+    effective_max_candidates = (
+        max_candidates
+        if max_candidates is not None
+        else (max_candidates_stack[-1] if max_candidates_stack else None)
+    )
+    max_candidates_stack.append(effective_max_candidates)
+
+    tactic_overrides_stack = tuner._get_tactic_overrides_stack()
+    pushed_tactic_overrides = bool(parsed_tactic_overrides)
+    if pushed_tactic_overrides:
+        assert parsed_tactic_overrides is not None
+        tactic_overrides_stack.append(parsed_tactic_overrides)
+
     # Reference-counted tuning mode: is_tuning_mode stays True as long as
     # at least one autotune(True) context is active, even if an
     # autotune(False) context overlaps on another thread.
@@ -1279,6 +1910,10 @@ def autotune(
             logger.info("[Autotuner]: Autotuning process starts ...")
     except BaseException:
         _tuning_scope.reset(scope_token)
+        if pushed_tactic_overrides:
+            tactic_overrides_stack.pop()
+        max_candidates_stack.pop()
+        moe_search_stack.pop()
         if pushed:
             override_stack.pop()
         if skip_ops is not None:
@@ -1296,6 +1931,10 @@ def autotune(
             tuner.is_tuning_mode = tuner._active_tuning_contexts > 0
 
         # Pop the overrides we pushed (thread-local, no lock needed).
+        if pushed_tactic_overrides:
+            tactic_overrides_stack.pop()
+        max_candidates_stack.pop()
+        moe_search_stack.pop()
         if pushed:
             override_stack.pop()
         if skip_ops is not None:
@@ -1450,7 +2089,16 @@ class _StickyCudaError(RuntimeError):
     """The CUDA context is unusable after a failed tactic; stop tuning."""
 
 
-def _tuning_group_agreement(phase, selection, status=0, error=None):
+def _tactic_identity(
+    runner: TunableRunner, inputs, selection: Any, selection_kind
+) -> Any:
+    """Canonicalize a declared selection shape for group agreement, not execution."""
+    return runner.get_tactic_selection_identity(inputs, selection, selection_kind)
+
+
+def _tuning_group_agreement(
+    phase, selection, status=0, error=None, identity_runner=None, selection_kind=None
+):
     """Exchange a fixed-size phase/selection fingerprint and failure status.
 
     All startup gates use this envelope so a nested operation meeting its
@@ -1475,6 +2123,14 @@ def _tuning_group_agreement(phase, selection, status=0, error=None):
         return hashlib.sha256(encoded).digest()
 
     phase_digest = digest(phase)
+    if identity_runner is not None:
+        try:
+            runner, inputs = identity_runner
+            selection = _tactic_identity(runner, inputs, selection, selection_kind)
+        except Exception as exc:
+            status = 2
+            error = f"Cannot identify algorithm for distributed tuning: {exc}"
+            selection = None
     try:
         selection_digest = digest(selection)
     except Exception as exc:
@@ -1503,24 +2159,54 @@ def _tuning_group_agreement(phase, selection, status=0, error=None):
     return group_status, torch.equal(agreement[65:97], -agreement[97:129])
 
 
-def _check_tuning_group_phase(phase, selection=(), error=None):
+def _check_tuning_group_phase(
+    phase,
+    selection=(),
+    error=None,
+    identity_runner=None,
+    selection_kind=None,
+    *,
+    batch_ready=False,
+) -> bool:
+    """Check the plan even when a rank opts out of an optional next step."""
     if _tune_process_group is None:
-        return
-    _, agreed = _tuning_group_agreement(phase, selection, 2 if error else 0, error)
+        return False
+    # MAX yields -1 only if every rank explicitly opts in. Older ranks
+    # send 0 for success and continue with per-profile cache agreement.
+    status, agreed = _tuning_group_agreement(
+        phase,
+        selection,
+        2 if error else -int(batch_ready),
+        error,
+        identity_runner,
+        selection_kind,
+    )
     if not agreed:
         raise _TuningGroupError(
             f"Autotune group plan mismatch at {phase!r}: local selection={repr(selection)[:512]}"
         )
+    return status == -1
 
 
 def _sync_oom_across_tune_group(
-    local_oom: bool, *, phase="preparation", selection=(), error=None
+    local_oom: bool,
+    *,
+    phase="preparation",
+    selection=(),
+    error=None,
+    identity_runner=None,
+    selection_kind=None,
 ) -> bool:
     """Coordinate preparation errors and its plan before profiling starts."""
     if _tune_process_group is None:
         return local_oom
     status, agreed = _tuning_group_agreement(
-        phase, selection, 2 if error else int(local_oom), error
+        phase,
+        selection,
+        2 if error else int(local_oom),
+        error,
+        identity_runner,
+        selection_kind,
     )
     if status:
         return True
@@ -1531,8 +2217,22 @@ def _sync_oom_across_tune_group(
     return False
 
 
+def _cache_hit_identity(selection, identity_runner, selection_kind):
+    # Check the persisted form even if the identity hook would mask it.
+    json.dumps(_tactic_to_json(selection), allow_nan=False)
+    if identity_runner is None:
+        return selection
+    runner, inputs = identity_runner
+    return _tactic_identity(runner, inputs, selection, selection_kind)
+
+
 def _all_ranks_hit_cache(
-    local_hit: bool, selection: Any = None, *, phase="cache"
+    local_hit: bool,
+    selection: Any = None,
+    *,
+    phase="cache",
+    identity_runner=None,
+    selection_kind=None,
 ) -> bool:
     """Require the same usable selection on every rank."""
     if _tune_process_group is None:
@@ -1540,7 +2240,7 @@ def _all_ranks_hit_cache(
     if local_hit:
         try:
             # Invalid persisted selections remain cache misses, not fatal plans.
-            json.dumps(_tactic_to_json(selection), allow_nan=False)
+            selection = _cache_hit_identity(selection, identity_runner, selection_kind)
         except Exception:
             local_hit = False
     status, agreed = _tuning_group_agreement(
@@ -2022,9 +2722,15 @@ Override: TypeAlias = tuple[tuple[int, ...] | None, bool, int | None, float | No
 # the currently active override; inner autotune() contexts push, outer ones pop.
 OverrideStack: TypeAlias = list[Override]
 
+_NO_SKIP_OPS: frozenset[str] = frozenset()
+
 
 class _OverrideLocal(threading.local):
     stack: OverrideStack
+    moe_search_stack: list[str]
+    max_candidates_stack: list[int | None]
+    tactic_overrides_stack: list[_TacticOverrideTable]
+    active_tuning_op_stack: list[str]
 
 
 class _SkipOpsLocal(threading.local):
@@ -2084,9 +2790,14 @@ class AutoTuner:
         self.repeat = repeat
         self.warmup = warmup
         self.stream_delay_micro_secs = stream_delay_micro_secs
+        # Tuning generation of each file_key in profiling_cache, and the
+        # generation each cache file (by absolute path) last received, so a
+        # save to one file does not mark a winner as saved to another.
+        self._tuned_file_key_generations: dict[str, int] = {}
+        self._saved_tuned_generations: dict[str, dict[str, int]] = {}
         self.profiling_cache: dict[
             ProfilingCacheKey, tuple[Any, OptimizationProfile | None]
-        ] = _WinnerSourceDict()
+        ] = _WinnerSourceDict(self._tuned_file_key_generations)
         # Ranked shortlists are process-local. Persisted configs retain the
         # selected winner; a later tuning session rebuilds the shortlist when
         # compound refinement needs more than one candidate. Each shortlist is
@@ -2135,6 +2846,33 @@ class AutoTuner:
                     f"[Autotuner]: Tactics blocklist file not found at {_bl_path}"
                 )
 
+        # Declarative tactic overrides loaded once from FLASHINFER_TACTIC_OVERRIDES
+        # (context-scoped overrides are pushed via autotune(tactic_overrides=...)).
+        self._env_tactic_overrides: _TacticOverrideTable | None = None
+        self._logged_override_hits: set[tuple[str, str, str]] = set()
+        self._warned_nested_stage_overrides: set[tuple[str, str]] = set()
+        _override_path = os.environ.get("FLASHINFER_TACTIC_OVERRIDES")
+        if _override_path:
+            if os.path.isfile(_override_path):
+                try:
+                    table = _parse_tactic_overrides(_override_path)
+                    if table:
+                        self._env_tactic_overrides = table
+                        _advance_winner_sources_generation()
+                        logger.info(
+                            f"[Autotuner]: Loaded {len(table)} tactic override(s) "
+                            f"from {table.source}"
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        f"[Autotuner]: Failed to load tactic overrides from "
+                        f"{_override_path}: {exc}"
+                    )
+            else:
+                logger.warning(
+                    f"[Autotuner]: Tactic overrides file not found at {_override_path}"
+                )
+
         # User-loaded configs from JSON files (populated by load_configs or autotune(cache=))
         self._file_configs: dict[str, tuple[str, Any]] = _WinnerSourceDict()
         self._file_config_policies: dict[str, tuple[Any, ...]] = {}
@@ -2142,6 +2880,10 @@ class AutoTuner:
         # Keep disk merges from reviving superseded runners, including when
         # exporting the same cache to more than one path. Reset by clear_cache.
         self._invalidated_file_keys: set[str] = set()
+        # The entries load_configs read from each cache file, by absolute
+        # path, so that a save to that file can tell an entry another writer
+        # saved there since from the one this process loaded.
+        self._loaded_file_entries: dict[str, dict[str, Any]] = {}
         # Cache-file keys dropped because their tactic is blocklisted, so a
         # lookup for one reports "blocklisted_tactic" rather than "not_found"
         # whichever of the blocklist and the cache file was loaded first.
@@ -2287,6 +3029,186 @@ class AutoTuner:
             local.stack = OverrideStack()
         return local.stack
 
+    def _get_moe_search_stack(self) -> list[str]:
+        """Return this thread's MoE search strategies, separate from overrides."""
+        local = self._override_local
+        if not hasattr(local, "moe_search_stack"):
+            local.moe_search_stack = []
+        return local.moe_search_stack
+
+    def _get_max_candidates_stack(self) -> list[int | None]:
+        """Return this thread's candidate-budget stack."""
+        local = self._override_local
+        if not hasattr(local, "max_candidates_stack"):
+            local.max_candidates_stack = []
+        return local.max_candidates_stack
+
+    def _get_tactic_overrides_stack(self) -> list[_TacticOverrideTable]:
+        """Return this thread's context-scoped tactic-override stack."""
+        local = self._override_local
+        if not hasattr(local, "tactic_overrides_stack"):
+            local.tactic_overrides_stack = []
+        return local.tactic_overrides_stack
+
+    def _get_active_tuning_op_stack(self) -> list[str]:
+        """Return active outer tuning ops discovering candidates on this thread."""
+        local = self._override_local
+        if not hasattr(local, "active_tuning_op_stack"):
+            local.active_tuning_op_stack = []
+        return local.active_tuning_op_stack
+
+    def _outer_tuning_op_name(self) -> str | None:
+        stack = getattr(self._override_local, "active_tuning_op_stack", None)
+        return stack[-1] if stack else None
+
+    @contextlib.contextmanager
+    def _active_tuning_op_scope(self, custom_op: str):
+        """Track an outer op while its runner enumerates/ranks child stage candidates."""
+        stack = self._get_active_tuning_op_stack()
+        stack.append(custom_op)
+        try:
+            yield
+        finally:
+            stack.pop()
+
+    def _has_active_tactic_overrides(self) -> bool:
+        """Fast check for whether any env or context-scoped overrides exist."""
+        if self._env_tactic_overrides is not None:
+            return True
+        return bool(getattr(self._override_local, "tactic_overrides_stack", None))
+
+    def _active_tactic_override_tables(self) -> tuple[_TacticOverrideTable, ...]:
+        """Active override tables: innermost ``autotune(tactic_overrides=...)`` first, then ``FLASHINFER_TACTIC_OVERRIDES``."""
+        stack = getattr(self._override_local, "tactic_overrides_stack", None)
+        env_table = self._env_tactic_overrides
+        if not stack:
+            return (env_table,) if env_table is not None else ()
+        if env_table is None:
+            return tuple(reversed(stack))
+        return (*reversed(stack), env_table)
+
+    def _tactic_override_selects_runner(self, runner_class_name: str) -> bool:
+        return any(
+            runner_class_name in table.runner_names
+            for table in self._active_tactic_override_tables()
+        )
+
+    @staticmethod
+    def _legacy_override_keys(
+        runners: list[TunableRunner],
+        runner_keys: list[tuple[int, ProfilingCacheKey]],
+        inputs: list[torch.Tensor] | None,
+    ) -> list[tuple[int, ProfilingCacheKey]]:
+        if inputs is None:
+            return []
+        legacy_keys: list[tuple[int, ProfilingCacheKey]] = []
+        for r_id, cache_key in runner_keys:
+            legacy = getattr(runners[r_id], "legacy_cache_key_extras", None)
+            if legacy is None:
+                continue
+            for extras in legacy(inputs):
+                if extras != cache_key.extras:
+                    legacy_keys.append((r_id, replace(cache_key, extras=extras)))
+        return legacy_keys
+
+    def _lookup_tactic_override(
+        self,
+        custom_op: str,
+        runners: list[TunableRunner],
+        runner_keys: list[tuple[int, ProfilingCacheKey]],
+        inputs: list[torch.Tensor] | None,
+        *,
+        blocked: Callable[[str, Any], bool],
+        rejections: list[str] | None,
+        validation_profile: OptimizationProfile | None = None,
+    ) -> tuple[int, str, Any, str] | None:
+        """Return ``(r_id, runner_name, tactic, source)`` for the highest-priority valid override.
+
+        Active override tables are searched innermost-first
+        (``autotune(tactic_overrides=...)`` before ``FLASHINFER_TACTIC_OVERRIDES``),
+        and within each table by descending specificity; an inner table's broad
+        ``(op, runner)`` pin therefore overrides an outer table's exact-profile pin.
+        While discovering candidates for an enclosing compound op, stage-level
+        overrides are skipped with a one-time warning instead of raising.
+        """
+        outer_op = self._outer_tuning_op_name()
+        if outer_op is not None:
+            warn_key = (outer_op, custom_op)
+            if warn_key not in self._warned_nested_stage_overrides:
+                legacy_keys: list[tuple[int, ProfilingCacheKey]] | None = None
+                for table in self._active_tactic_override_tables():
+                    if legacy_keys is None and (
+                        table.exact_file_keys or table.exact_rules
+                    ):
+                        legacy_keys = self._legacy_override_keys(
+                            runners, runner_keys, inputs
+                        )
+                    for _, cache_key, _, _ in _iter_tactic_override_candidates(
+                        table, runner_keys, legacy_keys or ()
+                    ):
+                        self._warned_nested_stage_overrides.add(warn_key)
+                        logger.warning(
+                            f"[Autotuner]: Ignoring tactic override for nested "
+                            f"stage op '{custom_op}' "
+                            f"(runner={cache_key.runner_class_name}, "
+                            f"source={table.source}) while tuning '{outer_op}'. "
+                            f"Pin the outer op '{outer_op}' instead."
+                        )
+                        return None
+            return None
+
+        legacy_runner_keys: list[tuple[int, ProfilingCacheKey]] | None = None
+        for table in self._active_tactic_override_tables():
+            if legacy_runner_keys is None and (
+                table.exact_file_keys or table.exact_rules
+            ):
+                legacy_runner_keys = self._legacy_override_keys(
+                    runners, runner_keys, inputs
+                )
+            for (
+                r_id,
+                cache_key,
+                stored_tactic,
+                is_legacy,
+            ) in _iter_tactic_override_candidates(
+                table, runner_keys, legacy_runner_keys or ()
+            ):
+                runner_name = cache_key.runner_class_name
+                if blocked(runner_name, stored_tactic):
+                    continue
+                if not self._tactic_still_valid(
+                    runners[r_id],
+                    inputs,
+                    stored_tactic,
+                    custom_op,
+                    "tactic override",
+                    legacy_key=is_legacy,
+                    validation_profile=validation_profile,
+                ):
+                    if rejections is not None and "invalid_tactic" not in rejections:
+                        rejections.append("invalid_tactic")
+                    continue
+                tactic = stored_tactic
+                if inputs is not None and runners[r_id].can_resolve_tactic(
+                    inputs, stored_tactic
+                ):
+                    try:
+                        tactic = runners[r_id].resolve_tactic_for_profile(
+                            inputs, stored_tactic, validation_profile
+                        )
+                    except Exception:
+                        continue
+                    if blocked(runner_name, tactic):
+                        continue
+                return r_id, runner_name, tactic, table.source
+        return None
+
+    @property
+    def _effective_moe_search_strategy(self) -> str:
+        """Inherit the enclosing strategy, using exhaustive outside contexts."""
+        stack = self._get_moe_search_stack()
+        return stack[-1] if stack else _default_moe_search_strategy()
+
     @property
     def _effective_measure_policy(self):
         """Active autotune_v2 measurement policy for this thread, or ``None``."""
@@ -2345,7 +3267,7 @@ class AutoTuner:
         inputs,
         tactic: Any,
         custom_op: str,
-        source: str,
+        source: str | None,
         *,
         legacy_key: bool = False,
         validation_profile: OptimizationProfile | None = None,
@@ -2385,7 +3307,7 @@ class AutoTuner:
             )
         except Exception:
             ok = False
-        if not ok:
+        if not ok and source is not None:
             key = (custom_op, runner.__class__.__name__, source)
             if key not in self._logged_invalid_tactic:
                 self._logged_invalid_tactic.add(key)
@@ -2507,6 +3429,7 @@ class AutoTuner:
             or local.strict_replay
             or self._active_managed_store is not None
             or self._file_configs
+            or self._has_active_tactic_overrides()
             or os.environ.get("FLASHINFER_AUTOTUNER_LOAD_FROM_FILE", "0") == "1"
         ):
             return True
@@ -2559,7 +3482,10 @@ class AutoTuner:
         in legacy memory — and switching ``cache_root`` repopulates instead
         of silently reusing the old root's winners.
         """
-        key = self._winner_cache_identity()
+        return self._winner_partition(self._winner_cache_identity())
+
+    def _winner_partition(self, key: tuple | None) -> dict:
+        """The :meth:`_winner_cache` partition for an already-resolved identity."""
         if key is None:
             return self.profiling_cache
         part = self._winner_partitions.get(key)
@@ -2593,7 +3519,16 @@ class AutoTuner:
     def _effective_skip_ops(self) -> frozenset[str]:
         """Cumulative union of all skip_ops from the current thread's stack."""
         stack = self._get_skip_ops_stack()
-        return stack[-1] if stack else frozenset[str]()
+        return stack[-1] if stack else _NO_SKIP_OPS
+
+    @property
+    def _tuning_overrides_active(self) -> bool:
+        """Whether an active override changes the ``TuningConfig``."""
+        stack = self._get_override_stack()
+        if not stack:
+            return False
+        buckets, round_up, profile_replays, _ = stack[-1]
+        return buckets is not None or round_up or profile_replays is not None
 
     @property
     def _override_tuning_buckets(self) -> tuple[int, ...] | None:
@@ -2689,6 +3624,8 @@ class AutoTuner:
         """
         if self.is_tuning_mode or self._active_managed_store is not None:
             return True
+        if self._tactic_override_selects_runner(runner_class_name):
+            return True
         generation, names = self._runner_class_names_memo
         if generation != _winner_sources_generation:
             with self._lock:
@@ -2729,8 +3666,11 @@ class AutoTuner:
         """Search for cached profiling results matching the current configuration.
 
         Searches the following sources in priority order:
+            0. Declarative tactic overrides (via autotune(tactic_overrides=...)
+               or FLASHINFER_TACTIC_OVERRIDES)
             1. In-memory profiling_cache (from live autotuning in the current process)
             2. User-loaded configs (via load_configs() or autotune(cache=...))
+            2.5. Managed v2 store (via autotune_v2())
             3. Bundled package configs (legacy .py files)
             4. Fallback tactic (-1)
 
@@ -2786,8 +3726,9 @@ class AutoTuner:
         profiling_candidates: _ProfilingCandidates | None = None,
         nearest_profile: tuple[tuple[int, ...], ...] | None = None,
         validation_profile: OptimizationProfile | None = None,
+        memory_only: bool = False,
     ) -> tuple[bool, int, Any, OptimizationProfile | None]:
-        """Search sources 1-4 of :meth:`search_cache` for one profile.
+        """Search sources 0-4 of :meth:`search_cache` for one profile.
 
         ``nearest_profile``, when given, is used as the cache-key profile
         instead of the bucket-mapped ``input_shapes``. A multi-runner tuning
@@ -2799,8 +3740,6 @@ class AutoTuner:
             report = self._v2_local.replay_report
             require_profiling_policy |= self._v2_local.strict_replay
             rejections: list[str] | None = [] if report is not None else None
-            requested_policy = self._profiling_policy(tuning_config)
-            default_policy = self._default_profiling_policy(tuning_config)
 
             def blocked(runner_name, tactic):
                 if not self._blocklist.is_blocked(custom_op, runner_name, tactic):
@@ -2809,29 +3748,92 @@ class AutoTuner:
                     rejections.append("blocklisted_tactic")
                 return True
 
-            # 1. In-memory winners and provenance share the same partition.
-            winners = self._winner_cache()
+            # 0. Declarative tactic overrides (highest precedence: explicit
+            #    operator pins take priority over memory/file/managed caches
+            #    and live profiling, while honoring blocklist and validation).
             winner_identity = self._winner_cache_identity()
+            winners = self._winner_partition(winner_identity)
             excluded_file_keys = self._excluded_file_keys.get(winner_identity, ())
             check_memory_policy = require_profiling_policy or (
                 self.is_tuning_mode and self._active_managed_store is None
             )
+            # A plain memory or override hit never reads the policies; the
+            # later sources and the replay report do.
+            policies_first = check_memory_policy or report is not None
+            if policies_first:
+                requested_policy = self._profiling_policy(tuning_config)
+                default_policy = self._default_profiling_policy(tuning_config)
             runner_keys: list[tuple[int, ProfilingCacheKey]] = []
-            for r_id, r in enumerate(runners):
-                cache_key = AutoTuner._get_cache_key(
-                    custom_op,
-                    r,
-                    input_shapes,
-                    tuning_config,
-                    r.get_cache_key_extras(inputs) if inputs is not None else (),
-                    nearest_profile=nearest_profile,
-                )
-                runner_keys.append((r_id, cache_key))
-                if cache_key in winners:
-                    cached_policy = self._profiling_cache_policies.get(
-                        (winner_identity, cache_key),
-                        default_policy if winner_identity is None else None,
+            if self._has_active_tactic_overrides():
+                runner_keys = [
+                    (
+                        r_id,
+                        AutoTuner._get_cache_key(
+                            custom_op,
+                            r,
+                            input_shapes,
+                            tuning_config,
+                            r.get_cache_key_extras(inputs)
+                            if inputs is not None
+                            else (),
+                            nearest_profile=nearest_profile,
+                        ),
                     )
+                    for r_id, r in enumerate(runners)
+                ]
+                override_hit = self._lookup_tactic_override(
+                    custom_op,
+                    runners,
+                    runner_keys,
+                    inputs,
+                    blocked=blocked,
+                    rejections=rejections,
+                    validation_profile=validation_profile,
+                )
+                if override_hit is not None:
+                    r_id, runner_name, tactic, source = override_hit
+                    override_log_key = (custom_op, runner_name, source)
+                    if override_log_key not in self._logged_override_hits:
+                        self._logged_override_hits.add(override_log_key)
+                        logger.info(
+                            f"[Autotuner]: Using tactic override for {custom_op} "
+                            f"(runner={runner_name}, source={source})"
+                        )
+                    if report is not None:
+                        report._record(
+                            custom_op,
+                            input_shapes,
+                            winner_identity,
+                            status="hit",
+                            source="override",
+                            requested_policy=requested_policy,
+                            runner=runner_name,
+                            tactic=tactic,
+                        )
+                    return True, r_id, tactic, None
+
+            # 1. In-memory winners and provenance share the same partition.
+            prebuilt_keys = bool(runner_keys)
+            for r_id, r in enumerate(runners):
+                if prebuilt_keys:
+                    cache_key = runner_keys[r_id][1]
+                else:
+                    cache_key = AutoTuner._get_cache_key(
+                        custom_op,
+                        r,
+                        input_shapes,
+                        tuning_config,
+                        r.get_cache_key_extras(inputs) if inputs is not None else (),
+                        nearest_profile=nearest_profile,
+                    )
+                    runner_keys.append((r_id, cache_key))
+                entry = winners.get(cache_key)
+                if entry is not None:
+                    if policies_first:
+                        cached_policy = self._profiling_cache_policies.get(
+                            (winner_identity, cache_key),
+                            default_policy if winner_identity is None else None,
+                        )
                     if check_memory_policy and cached_policy != requested_policy:
                         if profiling_candidates is not None:
                             return False, 0, -1, None
@@ -2841,15 +3843,15 @@ class AutoTuner:
                         ):
                             rejections.append("policy_mismatch")
                         continue
-                    tactic, stored_profile = winners[cache_key]
-                    if blocked(type(r).__name__, tactic):
+                    stored_tactic, stored_profile = entry
+                    if blocked(type(r).__name__, stored_tactic):
                         continue
                     if not self._tactic_still_valid(
                         r,
                         inputs,
-                        tactic,
+                        stored_tactic,
                         custom_op,
-                        "memory",
+                        None if memory_only else "memory",
                         validation_profile=validation_profile,
                     ):
                         if (
@@ -2860,6 +3862,16 @@ class AutoTuner:
                         # Fall through: another runner, a disk source, or
                         # (in tuning mode) a re-profile may still serve.
                         continue
+                    tactic = stored_tactic
+                    if r.can_resolve_tactic(inputs, stored_tactic):
+                        try:
+                            tactic = r.resolve_tactic_for_profile(
+                                inputs, stored_tactic, validation_profile
+                            )
+                        except Exception:
+                            continue
+                        if blocked(type(r).__name__, tactic):
+                            continue
                     if profiling_candidates is not None:
                         covered = self._profiling_cache_candidates.get(
                             (winner_identity, cache_key)
@@ -2879,6 +3891,14 @@ class AutoTuner:
                             tactic=tactic,
                         )
                     return True, r_id, tactic, stored_profile
+
+            if memory_only:
+                # A speculative lookup must not load, promote or retire entries.
+                return False, 0, -1, None
+
+            if not policies_first:
+                requested_policy = self._profiling_policy(tuning_config)
+                default_policy = self._default_profiling_policy(tuning_config)
 
             def persisted_keys():
                 for r_id, key in runner_keys:
@@ -2906,9 +3926,16 @@ class AutoTuner:
             if (
                 self._file_configs or self._blocklisted_file_keys
             ) and not self._isolate_legacy_configs:
+                rejected_file_keys = self._rejected_file_keys.get(winner_identity)
                 for r_id, cache_key, stored_key in persisted_keys():
                     file_key = stored_key.file_key
-                    if file_key in excluded_file_keys:
+                    if file_key in excluded_file_keys or (
+                        rejected_file_keys
+                        and (
+                            file_key in rejected_file_keys
+                            or cache_key.file_key in rejected_file_keys
+                        )
+                    ):
                         continue
                     if file_key in self._file_configs:
                         if (
@@ -2965,6 +3992,17 @@ class AutoTuner:
                                 f"[Autotuner]: Config cache hit for {custom_op} "
                                 f"(runner={runner_name}, source=config file)"
                             )
+                        if runners[r_id].can_resolve_tactic(inputs, tactic):
+                            try:
+                                tactic = runners[r_id].resolve_tactic_for_profile(
+                                    inputs, tactic, validation_profile
+                                )
+                            except Exception:
+                                continue
+                            if blocked(runner_name, tactic):
+                                continue
+                            # Keep the persisted descriptor as the legacy
+                            # source; only this lookup uses its local form.
                         if report is not None:
                             report._record(
                                 custom_op,
@@ -3067,6 +4105,15 @@ class AutoTuner:
                             f"[Autotuner]: Config cache hit for {custom_op} "
                             f"(runner={runner_name}, source=managed cache)"
                         )
+                    if runners[r_id].can_resolve_tactic(inputs, tactic):
+                        try:
+                            tactic = runners[r_id].resolve_tactic_for_profile(
+                                inputs, tactic, validation_profile
+                            )
+                        except Exception:
+                            continue
+                    if blocked(runner_name, tactic):
+                        continue
                     # Promote winner and provenance together within this store's
                     # partition; replay may promote entries of unknown policy.
                     winners[cache_key] = (tactic, None)
@@ -3180,22 +4227,8 @@ class AutoTuner:
             new_gen: tuple[int, ...] | Callable[[int], Iterable[int]]
             new_map: Callable[[int], int]
             if buckets is not None:
-                # Keep the op's own mapper so tuning and inference build the
-                # same cache key even if the largest bucket is off the op's grid
-                # (e.g. 21504 vs. 32768).
-                new_map = spec.map_to_tuning_buckets
-                # Profile one listed size per key: the size equal to the key,
-                # else the largest.  The smallest would store e.g. the tactic
-                # measured at M=1 under key 1024.
-                sizes_by_key: dict[int, list[int]] = {}
-                for size in sorted(set(buckets)):
-                    sizes_by_key.setdefault(new_map(size), []).append(size)
-                new_gen = tuple(
-                    sorted(
-                        key if key in sizes else sizes[-1]
-                        for key, sizes in sizes_by_key.items()
-                    )
-                )
+                new_gen = tuple(sorted(set(buckets)))
+                new_map = make_bucket_mapper(new_gen, round_map=round_up_flag)
             elif round_up_flag:
                 if isinstance(spec.gen_tuning_buckets, (list, tuple)):
                     sorted_gen = tuple(sorted(set(spec.gen_tuning_buckets)))
@@ -3325,6 +4358,47 @@ class AutoTuner:
                 self.stats.cache_misses += 1
             return result.value
 
+    def _batch_cache_hits(
+        self, custom_op, runners, inputs, config, profiles, candidates
+    ):
+        """Return ordered algorithm identities and the last local winner, or a miss."""
+        if (
+            len(profiles) < 2
+            # Use the tuner's own bucket mapper, never speculate through a
+            # caller's custom mapping function.
+            or self._override_tuning_buckets is None
+            or not self._winner_partitions.get(self._winner_cache_identity())
+            or not all(r.can_batch_cache_lookups() for r in runners)
+        ):
+            return None
+        identities = []
+        for profile in profiles:
+            hit, runner_id, tactic, _ = self._search_cache_impl(
+                custom_op,
+                runners,
+                profile.get_opt_shapes(),
+                config,
+                inputs,
+                require_profiling_policy=True,
+                profiling_candidates=candidates,
+                validation_profile=profile,
+                memory_only=True,
+            )
+            if not hit:
+                return None
+            runner = runners[runner_id]
+            try:
+                identities.append(
+                    _cache_hit_identity(
+                        (runner_id, type(runner).__name__, tactic),
+                        (runner, inputs),
+                        "winner",
+                    )
+                )
+            except Exception:
+                return None
+        return identities, runner_id, tactic
+
     def choose_one(
         self,
         custom_op: str,
@@ -3402,11 +4476,7 @@ class AutoTuner:
             # Apply tuning bucket / rounding overrides from autotune() context.
             if self._v2_local.replay_report is not None and self.is_tuning_mode:
                 raise RuntimeError("replay diagnostics forbid tuning")
-            if (
-                self._override_tuning_buckets is not None
-                or self._override_round_up
-                or self._override_cuda_graph_profile_replays is not None
-            ):
+            if self._tuning_overrides_active:
                 tuning_config = self._apply_tuning_overrides(tuning_config)
             # Apply the autotune_v2 measurement policy (how tactics are
             # timed during profiling); inert when no policy is active.
@@ -3519,25 +4589,88 @@ class AutoTuner:
             plan_error = None
             profiles = []
             profiling_candidates = None
+            batch = None
             # Signatures read before enumeration; coverage keeps them even if
             # preparation changes a runner's pool (see get_tactic_cache_key).
             tactic_keys = None
+            override_plan: tuple[Any, ...] | None = None
             try:
                 profiles = self._generate_optimization_profiles(tuning_config, inputs)
                 tactic_keys = _ProfilingCandidates.tactic_keys(runners, inputs)
                 profiling_candidates = _ProfilingCandidates.from_runners(
                     runners, inputs, tactic_keys, race_default=race_default
                 )
+                if (
+                    _tune_process_group is not None
+                    and self._has_active_tactic_overrides()
+                    and self._outer_tuning_op_name() is None
+                ):
+                    # Verify override agreement before cache checks so rank-local
+                    # override mismatches fail cleanly without retiring a valid
+                    # shared cache entry.
+                    def override_blocked(rn: str, tac: Any) -> bool:
+                        return self._blocklist.is_blocked(custom_op, rn, tac)
+
+                    profile_overrides: list[Any] = []
+                    for p_cand in (*profiles, None):
+                        shapes = (
+                            input_shapes if p_cand is None else p_cand.get_opt_shapes()
+                        )
+                        keys = [
+                            (
+                                r_id,
+                                AutoTuner._get_cache_key(
+                                    custom_op,
+                                    r,
+                                    shapes,
+                                    tuning_config,
+                                    r.get_cache_key_extras(inputs),
+                                ),
+                            )
+                            for r_id, r in enumerate(runners)
+                        ]
+                        hit = self._lookup_tactic_override(
+                            custom_op,
+                            runners,
+                            keys,
+                            inputs,
+                            blocked=override_blocked,
+                            rejections=None,
+                            validation_profile=p_cand,
+                        )
+                        profile_overrides.append(
+                            (
+                                hit[0],
+                                hit[1],
+                                runners[hit[0]].get_tactic_identity(inputs, hit[2]),
+                            )
+                            if hit is not None
+                            else None
+                        )
+                    if any(item is not None for item in profile_overrides):
+                        override_plan = tuple(profile_overrides)
+                if _tune_process_group is not None and self._in_v2_context:
+                    batch = self._batch_cache_hits(
+                        custom_op,
+                        runners,
+                        inputs,
+                        tuning_config,
+                        profiles,
+                        profiling_candidates,
+                    )
             except (_TuningGroupError, _StickyCudaError):
                 raise
             except Exception as exc:
                 if _tune_process_group is None:
                     raise
                 plan_error = f"{type(exc).__name__}: {exc}"
-            _check_tuning_group_phase(
+            # Use the existing plan reduction to avoid an extra collective
+            # when any rank cannot reuse every profile from memory.
+            batch_ready = _check_tuning_group_phase(
                 ("profiles", custom_op),
-                (len(profiles), self._profiling_policy(tuning_config)),
+                (len(profiles), self._profiling_policy(tuning_config), override_plan),
                 plan_error,
+                batch_ready=batch is not None,
             )
             # Record the total configs to try
             self.stats.tuned_op_total_configs[custom_op] = len(profiles)
@@ -3549,6 +4682,21 @@ class AutoTuner:
 
             incomplete_winner: tuple[int, Any] | None = None
             pbar = None
+            runner_id = None
+            tactic = None
+            if batch_ready:
+                assert batch is not None
+                identities, last_runner, last_tactic = batch
+                # Each persisted tactic was already checked. Encode its
+                # identity only once, as it can itself be an iterator.
+                _, agreed = _tuning_group_agreement(
+                    ("cache_batch", custom_op), identities
+                )
+                if agreed:
+                    # Keep the last measurement gate and runtime selection.
+                    # A disagreement takes the original per-profile path.
+                    runner_id, tactic = last_runner, last_tactic
+                    profiles = []
             for _step, p in enumerate(profiles):
                 tensors = None
                 prepared_input_batches = None
@@ -3581,12 +4729,23 @@ class AutoTuner:
                         profiling_candidates=profiling_candidates,
                         validation_profile=p,
                     )
+                    # search_cache already resolved the tactic against the
+                    # winner's profile and checked the local form against the
+                    # blocklist. Resolving again with the runtime shape can
+                    # select a different descriptor pool and lose the hit.
                     selection = (
                         (runner_id, type(runners[runner_id]).__name__, tactic)
                         if is_cache_hit
                         else None
                     )
-                    if not _all_ranks_hit_cache(is_cache_hit, selection):
+                    if not _all_ranks_hit_cache(
+                        is_cache_hit,
+                        selection,
+                        identity_runner=(runners[runner_id], inputs)
+                        if is_cache_hit
+                        else None,
+                        selection_kind="winner",
+                    ):
                         if _tune_process_group is not None:
                             self._discard_profile_cache(
                                 custom_op,
@@ -3683,6 +4842,10 @@ class AutoTuner:
                                 leave=True,
                             )
                         min_time = float("inf")
+                        # Fastest time profiled in this bucket so far. Factorized
+                        # search profiles before choose_one sees any result, so
+                        # min_time cannot serve as the early-stop reference.
+                        profiled_best = float("inf")
                         # (time, runner_id, tactic) per candidate in enumeration
                         # order, for near-tie settling and the selection record.
                         measured: list[tuple[float, int, Any]] = []
@@ -3690,13 +4853,20 @@ class AutoTuner:
                         runner_id, tactic = None, None
                         skipped_count = 0
                         comparison_complete = True
+                        # Pass 1: enumerate and blocklist-filter all runners so
+                        # the candidate budget divides only across runners that
+                        # actually have valid tactics for this bucket (empty
+                        # runners, e.g. low-M kernels at large M, do not steal
+                        # candidate shares from active runners).
+                        enumerated_runners: list[tuple[list[Any], bool]] = []
                         for r_id, r in enumerate(runners):
                             runner_preparation_oom = False
                             runner_error = None
                             valid_tactics = []
                             retry_tactics = False
                             try:
-                                valid_tactics = r.get_valid_tactics(tensors, p)
+                                with self._active_tuning_op_scope(custom_op):
+                                    valid_tactics = r.get_valid_tactics(tensors, p)
                                 retry_tactics = (
                                     profiling_candidates is not None
                                     and r._retry_empty_tactics
@@ -3705,12 +4875,6 @@ class AutoTuner:
                                 valid_tactics = self._blocklist.filter(
                                     custom_op, r, valid_tactics
                                 )
-                                if (
-                                    r_id == 0
-                                    and race_default
-                                    and -1 not in valid_tactics
-                                ):
-                                    valid_tactics = [-1, *valid_tactics]
                             except (torch.cuda.OutOfMemoryError, MemoryError):
                                 runner_preparation_oom = True
                                 tensors = None
@@ -3729,6 +4893,58 @@ class AutoTuner:
                                 phase=("candidates", custom_op, _step, r_id),
                                 selection=(valid_tactics, retry_tactics),
                                 error=runner_error,
+                                identity_runner=(r, tensors),
+                                selection_kind="candidates",
+                            ):
+                                tensors = None
+                                prepared_input_batches = None
+                                torch.cuda.empty_cache()
+                                logger.warning(
+                                    "[Autotuner]: OOM detected, falling back to default tactic"
+                                )
+                                return runners[0], -1
+                            enumerated_runners.append((valid_tactics, retry_tactics))
+
+                        active_runners = sum(
+                            1 for tacs, _ in enumerated_runners if tacs
+                        )
+
+                        for r_id, r in enumerate(runners):
+                            valid_tactics, retry_tactics = enumerated_runners[r_id]
+                            runner_preparation_oom = False
+                            runner_error = None
+                            raced_default = False
+                            try:
+                                valid_tactics = _apply_candidate_budget(
+                                    r, tensors, p, valid_tactics, active_runners
+                                )
+                                if (
+                                    r_id == 0
+                                    and race_default
+                                    and -1 not in valid_tactics
+                                ):
+                                    valid_tactics = [-1, *valid_tactics]
+                                    raced_default = True
+                            except (torch.cuda.OutOfMemoryError, MemoryError):
+                                runner_preparation_oom = True
+                                tensors = None
+                                prepared_input_batches = None
+                            except (_TuningGroupError, _StickyCudaError):
+                                raise
+                            except Exception as exc:
+                                if _tune_process_group is None:
+                                    raise
+                                runner_error = f"{type(exc).__name__}: {exc}"
+                                tensors = None
+                                prepared_input_batches = None
+
+                            if _sync_oom_across_tune_group(
+                                runner_preparation_oom,
+                                phase=("budget", custom_op, _step, r_id),
+                                selection=(valid_tactics, retry_tactics),
+                                error=runner_error,
+                                identity_runner=(r, tensors),
+                                selection_kind="candidates",
                             ):
                                 tensors = None
                                 prepared_input_batches = None
@@ -3780,7 +4996,21 @@ class AutoTuner:
                                 return runners[0], -1
 
                             runner_compared = not valid_tactics
-                            for tac in valid_tactics:
+
+                            def profile(tac):
+                                nonlocal skipped_count, profiled_best
+                                early_stop = {}
+                                # A rank-local stop against an all-reduced
+                                # threshold could let a candidate win without
+                                # full sampling, so tuning groups sample fully.
+                                if (
+                                    tuning_config.early_stop_ratio is not None
+                                    and _tune_process_group is None
+                                    and profiled_best < float("inf")
+                                ):
+                                    early_stop["stop_above"] = (
+                                        profiled_best * tuning_config.early_stop_ratio
+                                    )
                                 try:
                                     time_measured = self._profile_single_kernel(
                                         r,
@@ -3788,8 +5018,10 @@ class AutoTuner:
                                         tac,
                                         tuning_config,
                                         input_tensor_batches=prepared_input_batches,
+                                        **early_stop,
                                         **kwargs,
                                     )
+                                    profiled_best = min(profiled_best, time_measured)
                                 except (torch.cuda.OutOfMemoryError, MemoryError):
                                     # Distributed autotuning: the per-tactic
                                     # all-reduce must run the same number of
@@ -3849,6 +5081,41 @@ class AutoTuner:
                                     # Set time_measured to inf to notify the failure of the tactic. This can happen when `get_valid_tactics` mistakenly return wrong tactics
                                     # or some runtime error occurs during profiling.
                                     time_measured = float("inf")
+                                return time_measured
+
+                            # The capability check is rank-invariant, so non-MoE
+                            # runners skip the admission all-gather on every rank.
+                            if (
+                                self._effective_moe_search_strategy == "factorized"
+                                and callable(
+                                    getattr(r, "get_factorized_tactic_space", None)
+                                )
+                            ):
+                                from flashinfer.autotuner.moe_search import (
+                                    iter_moe_tactic_results,
+                                )
+
+                                # v2's raced default is not a factorized tactic:
+                                # profile it on its own, then search the rest.
+                                tactic_results = iter_moe_tactic_results(
+                                    r,
+                                    tensors,
+                                    valid_tactics[1:]
+                                    if raced_default
+                                    else valid_tactics,
+                                    profile,
+                                    normalize=_tactic_to_json_hashable,
+                                    process_group=_tune_process_group,
+                                )
+                                if raced_default:
+                                    tactic_results = itertools.chain(
+                                        [(-1, profile(-1))], tactic_results
+                                    )
+                            else:
+                                tactic_results = (
+                                    (tac, profile(tac)) for tac in valid_tactics
+                                )
+                            for tac, time_measured in tactic_results:
                                 measured.append((time_measured, r_id, tac))
                                 runner_compared |= time_measured < float("inf")
                                 if time_measured < min_time:
@@ -3951,6 +5218,18 @@ class AutoTuner:
                 if pbar is not None:
                     pbar.update(1)
 
+            if (
+                _tune_process_group is not None
+                and runner_id is not None
+                and tactic is not None
+            ):
+                _check_tuning_group_phase(
+                    ("measured_selection", custom_op),
+                    tactic,
+                    identity_runner=(runners[runner_id], inputs),
+                    selection_kind="tactic",
+                )
+
             if pbar is not None:
                 pbar.close()
 
@@ -3981,7 +5260,11 @@ class AutoTuner:
                 # Rank-local inputs can reject a winner after profile agreement.
                 selection = (runner_id, type(runners[runner_id]).__name__, tactic)
                 if not _all_ranks_hit_cache(
-                    has_selection, selection, phase=("final_selection", custom_op)
+                    has_selection,
+                    selection,
+                    phase=("final_selection", custom_op),
+                    identity_runner=(runners[runner_id], inputs),
+                    selection_kind="winner",
                 ):
                     # Serving does not consult the tuning group.
                     self._discard_profile_cache(
@@ -4020,6 +5303,18 @@ class AutoTuner:
                 ).file_key
             )
 
+    def _keep_listed_record(self, custom_op: str):
+        """Managed-record predicate for this process's tactics blocklist.
+
+        None when no blocklist is loaded, so retirement removes every record.
+        """
+        if not self._blocklist.is_loaded:
+            return None
+        blocklist = self._blocklist
+        return lambda record: blocklist.is_blocked(
+            custom_op, record.runner, record.tactic
+        )
+
     def _discard_profile_cache(
         self,
         custom_op,
@@ -4036,11 +5331,18 @@ class AutoTuner:
 
         Distributed rejection runs before profiling so failure cannot revive
         divergent winners. Single-process retuning commits only on success.
+        A managed record whose tactic this process's tactics blocklist lists
+        stays on disk: no lookup here serves it, and the store is shared with
+        processes that may run without the blocklist. The store decides on
+        the record on disk, not on this process's lookup memos, since another
+        process may have published since. A successful retune overwrites it
+        through publish.
         """
         winners = self._winner_cache()
         ranked = self._ranked_cache()
         identity = self._winner_cache_identity()
         store = self._active_managed_store
+        keep = self._keep_listed_record(custom_op) if store is not None else None
         rejected_file_keys: set[str] = set()
         for runner in runners:
             # Older runners may include exact dimensions in their extras.
@@ -4083,7 +5385,7 @@ class AutoTuner:
                     # Keep a successful same-key replacement visible to other
                     # readers until publish atomically overwrites the file.
                     if key.file_key != republish_key:
-                        store.discard(key.file_key)
+                        store.discard(key.file_key, keep=keep)
         if rejected_file_keys:
             # Retire other runner_hash instances of the same file_key in this identity.
             for table in (winners, ranked):
@@ -4206,6 +5508,8 @@ class AutoTuner:
         rejected = self._rejected_file_keys.get(identity)
         if rejected is not None:
             rejected.discard(key.file_key)
+        if identity is None:
+            self._invalidated_file_keys.discard(key.file_key)
         candidate_keys = None
         if profiling_candidates is not None:
             self._profiling_cache_candidates[(identity, key)] = profiling_candidates
@@ -4286,11 +5590,7 @@ class AutoTuner:
             return [-1]
 
         with self._lock:
-            if (
-                self._override_tuning_buckets is not None
-                or self._override_round_up
-                or self._override_cuda_graph_profile_replays is not None
-            ):
+            if self._tuning_overrides_active:
                 tuning_config = self._apply_tuning_overrides(tuning_config)
             if self._effective_measure_policy is not None:
                 tuning_config = self._apply_measure_policy(
@@ -4301,6 +5601,9 @@ class AutoTuner:
             # Read before enumeration, as choose_one() does, so a pool that
             # changes during preparation is ranked again on the next pass.
             tactic_key = None
+            cache_key: ProfilingCacheKey | None = None
+            override_hit: tuple[int, str, Any, str] | None = None
+            override_plan: tuple[str, Any] | None = None
             try:
                 input_shapes = tuple(self._get_input_sizes(inputs))
                 profiles = self._generate_optimization_profiles(tuning_config, inputs)
@@ -4329,6 +5632,31 @@ class AutoTuner:
                         f"while ranking '{custom_op}'"
                     ) from e
 
+                cache_key = AutoTuner._get_cache_key(
+                    custom_op,
+                    runner,
+                    profile.get_opt_shapes(),
+                    tuning_config,
+                    runner.get_cache_key_extras(inputs),
+                )
+                if self._has_active_tactic_overrides():
+                    override_hit = self._lookup_tactic_override(
+                        custom_op,
+                        runners,
+                        [(0, cache_key)],
+                        inputs,
+                        blocked=lambda rn, tac: self._blocklist.is_blocked(
+                            custom_op, rn, tac
+                        ),
+                        rejections=None,
+                        validation_profile=profile,
+                    )
+                    if override_hit is not None and _tune_process_group is not None:
+                        override_plan = (
+                            override_hit[1],
+                            runner.get_tactic_identity(inputs, override_hit[2]),
+                        )
+
             except (_TuningGroupError, _StickyCudaError):
                 raise
             except Exception as exc:
@@ -4338,27 +5666,38 @@ class AutoTuner:
 
             _check_tuning_group_phase(
                 ("ranking_profile", custom_op),
-                self._profiling_policy(tuning_config),
+                (self._profiling_policy(tuning_config), override_plan),
                 plan_error,
             )
-            cache_key = AutoTuner._get_cache_key(
-                custom_op,
-                runner,
-                profile.get_opt_shapes(),
-                tuning_config,
-                runner.get_cache_key_extras(inputs),
-            )
+            assert cache_key is not None
             # A shortlist is reused only for the same measurement policy and
             # the same declared tactic pool (see get_tactic_cache_key).
             shortlist_identity = (self._profiling_policy(tuning_config), tactic_key)
             ranked_cache = self._ranked_cache()
-            cached = ranked_cache.get(cache_key)
+            if override_hit is not None:
+                local_hit = True
+                hit_shortlist: tuple[Any, ...] = (override_hit[2],)
+            else:
+                cached = ranked_cache.get(cache_key)
+                local_hit = cached is not None and cached[0] == shortlist_identity
+                hit_shortlist = (
+                    cached[1][:k] if local_hit and cached is not None else ()
+                )
             if _all_ranks_hit_cache(
-                cached is not None and cached[0] == shortlist_identity,
-                (type(runner).__name__, k, cached[1][:k]) if cached else None,
+                local_hit,
+                (type(runner).__name__, k, hit_shortlist) if local_hit else None,
+                identity_runner=(runner, inputs) if local_hit else None,
+                selection_kind="ranking",
             ):
-                assert cached is not None
-                return list(cached[1][:k])
+                if override_hit is not None:
+                    log_key = (custom_op, override_hit[1], override_hit[3])
+                    if log_key not in self._logged_override_hits:
+                        self._logged_override_hits.add(log_key)
+                        logger.info(
+                            f"[Autotuner]: Using tactic override for {custom_op} "
+                            f"(runner={override_hit[1]}, source={override_hit[3]})"
+                        )
+                return list(hit_shortlist)
             ranked_cache.pop(cache_key, None)
             if _tune_process_group is not None:
                 self._discard_profile_cache(
@@ -4418,8 +5757,12 @@ class AutoTuner:
             runner_error = None
             valid_tactics = []
             try:
-                valid_tactics = runner.get_valid_tactics(tensors, profile)
+                with self._active_tuning_op_scope(custom_op):
+                    valid_tactics = runner.get_valid_tactics(tensors, profile)
                 valid_tactics = self._blocklist.filter(custom_op, runner, valid_tactics)
+                valid_tactics = _apply_candidate_budget(
+                    runner, tensors, profile, valid_tactics, 1
+                )
             except (torch.cuda.OutOfMemoryError, MemoryError):
                 if _tune_process_group is None:
                     raise
@@ -4436,8 +5779,10 @@ class AutoTuner:
             if _sync_oom_across_tune_group(
                 runner_preparation_oom,
                 phase=("ranking_candidates", custom_op),
-                selection=valid_tactics,
+                selection=(valid_tactics, False),
                 error=runner_error,
+                identity_runner=(runner, tensors),
+                selection_kind="candidates",
             ):
                 tensors = None
                 raise MemoryError("OOM during tactic-ranking candidate preparation")
@@ -4508,15 +5853,33 @@ class AutoTuner:
                     profile_inputs=tensors,
                     republish_key=cache_key.file_key,
                 )
+            # Publish coverage using the prepared runner's hash, the
+            # tactic-pool signature read before enumeration (matching
+            # choose_one), and whether default tactic -1 participated so
+            # v1->v1 warm reuse stays intact while autotune_v2() consumers
+            # still compare -1 when it was not ranked.
+            profiling_candidates = _ProfilingCandidates.from_runners(
+                runners,
+                inputs,
+                [tactic_key],
+                race_default=-1 in valid_tactics,
+            )
             self._cache_profile_result(
                 cache_key,
                 profile,
                 tuning_config,
                 ranked[0],
                 self._selection_record([t for t, _ in scored], 0),
+                profiling_candidates=profiling_candidates,
             )
             ranked_cache[cache_key] = (shortlist_identity, tuple(ranked))
 
+            _check_tuning_group_phase(
+                ("ranking_selection", custom_op),
+                (type(runner).__name__, k, ranked[:k]),
+                identity_runner=(runner, inputs) if _tune_process_group else None,
+                selection_kind="ranking",
+            )
             return ranked[:k]
 
     def _stop_on_lost_cuda_context(
@@ -4560,6 +5923,8 @@ class AutoTuner:
         tactic: Any,
         tuning_config: TuningConfig,
         input_tensor_batches: list[list[Any]] | None = None,
+        *,
+        stop_above: float = float("inf"),
         **kwargs,
     ) -> float:
         """Profile a single kernel implementation for performance measurement.
@@ -4569,6 +5934,8 @@ class AutoTuner:
             inputs (List[torch.Tensor]): Input tensors for the kernel
             tactic (int): Tactic ID to use for this profiling run
             tuning_config (TuningConfig): Tuning configuration
+            stop_above (float): Early-stop threshold in ms, see
+                ``TuningConfig.early_stop_ratio``.
 
         Returns:
             Execution time in milliseconds. Cold-L2 profiling returns the
@@ -4690,28 +6057,46 @@ class AutoTuner:
                     if graph is not None
                     else self.stream_delay_micro_secs
                 )
-                if delay_kernel_time_usec > 0:
-                    delay_kernel(delay_kernel_time_usec)
 
-                for sample_idx in range(num_samples):
-                    l2_flush()
-                    starts[sample_idx].record(stream)
-                    if graph is not None:
-                        graph.replay()
-                    else:
-                        _run_once(
-                            input_tensor_batches[sample_idx % len(input_tensor_batches)]
-                        )
-                    ends[sample_idx].record(stream)
+                def run_samples(begin: int, end: int) -> None:
+                    # The delay kernel keeps host launch overhead out of the
+                    # per-invocation measurements; one sync per batch.
+                    if delay_kernel_time_usec > 0:
+                        delay_kernel(delay_kernel_time_usec)
+                    for sample_idx in range(begin, end):
+                        l2_flush()
+                        starts[sample_idx].record(stream)
+                        if graph is not None:
+                            graph.replay()
+                        else:
+                            _run_once(
+                                input_tensor_batches[
+                                    sample_idx % len(input_tensor_batches)
+                                ]
+                            )
+                        ends[sample_idx].record(stream)
+                    stream.synchronize()
 
-                # One synchronization after all samples keeps host overhead
-                # out of the per-invocation measurements.
-                stream.synchronize()
+                def median_of(count: int) -> float:
+                    samples = [starts[i].elapsed_time(ends[i]) for i in range(count)]
+                    return statistics.median(samples) / len(captured_batches)
 
-            samples = [
-                start.elapsed_time(end) for start, end in zip(starts, ends, strict=True)
-            ]
-            return statistics.median(samples) / len(captured_batches)
+                first = num_samples
+                if (
+                    graph is not None
+                    and not chain
+                    and tuning_config.early_stop_ratio is not None
+                    and stop_above < float("inf")
+                ):
+                    first = min(num_samples, tuning_config.early_stop_samples)
+                run_samples(0, first)
+                if first < num_samples:
+                    partial = median_of(first)
+                    if partial > stop_above:
+                        return partial
+                    run_samples(first, num_samples)
+
+            return median_of(num_samples)
 
         def pure_profile(stream: torch.cuda.Stream, repeat: int) -> float:
             graph = torch.cuda.CUDAGraph()
@@ -4897,9 +6282,14 @@ class AutoTuner:
                         if uses_profile_arena or not tuning_config.use_cold_l2_cache
                         else [inputs]
                     )
+                warmup = (
+                    self.warmup
+                    if tuning_config.profile_warmup is None
+                    else tuning_config.profile_warmup
+                )
                 with _profile_measurement_scope():
                     # warm up, no timing
-                    for _ in range(self.warmup):
+                    for _ in range(warmup):
                         runner(input_tensor_batches[-1], tactic=tactic, **kwargs)
 
                     if tuning_config.use_cold_l2_cache:
@@ -4950,7 +6340,13 @@ class AutoTuner:
             # Re-raise even if the collective itself failed, so the original
             # profiling error is never masked by a secondary reduce error.
             if profile_exc is not None:
-                raise profile_exc
+                try:
+                    raise profile_exc
+                finally:
+                    # Break the frame -> exception -> traceback cycle, so the
+                    # failed tactic's graph and its pool reference are freed
+                    # when the caller handles the error, not at the next GC.
+                    del profile_exc
 
         shapes = self._get_input_sizes(inputs)
         logger.debug(
@@ -4966,11 +6362,7 @@ class AutoTuner:
     ) -> tuple[TuningConfig, list[list[Any]]]:
         """Prepare one reusable input schedule shared by explicitly profiled tactics."""
         with self._lock:
-            if (
-                self._override_tuning_buckets is not None
-                or self._override_round_up
-                or self._override_cuda_graph_profile_replays is not None
-            ):
+            if self._tuning_overrides_active:
                 tuning_config = self._apply_tuning_overrides(tuning_config)
             measure_policy = self._effective_measure_policy
             if measure_policy is not None:
@@ -5284,6 +6676,8 @@ class AutoTuner:
             and not tuning_config.use_cold_l2_cache
         ):
             policy += ("cuda_graph_timing_mode", "individual")
+        if autotune_max_candidates() is None:
+            policy += ("candidate_search", "full")
         return policy
 
     @staticmethod
@@ -5353,8 +6747,12 @@ class AutoTuner:
 
         When configs were previously loaded via ``load_configs()``, those
         entries are included in the output as well (with in-memory profiling
-        results taking priority for overlapping keys). This ensures the saved
-        file is always a complete, self-contained config. Entries include their
+        results taking priority for overlapping keys, except a winner already
+        saved to this file, which yields to a different loaded entry). This
+        ensures the saved file is always a complete, self-contained config. A
+        loaded entry does
+        not replace an entry another writer saved over it in this file since
+        this process loaded it from there. Entries include their
         replay/L2 measurement policy when known, so tuning can reuse results
         measured under the same policy. Legacy entries without provenance are
         treated as hot-L2 measurements.
@@ -5399,6 +6797,16 @@ class AutoTuner:
             namespaced_records = copy.deepcopy(self._namespaced_records)
             dirty_namespaces = frozenset(self._dirty_namespaces)
             invalidated_file_keys = frozenset(self._invalidated_file_keys)
+            abs_path = os.path.abspath(path)
+            # Winners tuned since this process last saved them to this file.
+            saved_generations = self._saved_tuned_generations.get(abs_path, {})
+            unsaved_tuned_generations = {
+                file_key: generation
+                for file_key, generation in self._tuned_file_key_generations.items()
+                if generation > saved_generations.get(file_key, 0)
+            }
+            unsaved_tuned_file_keys = frozenset(unsaved_tuned_generations)
+            loaded_here = dict(self._loaded_file_entries.get(abs_path, {}))
             blocklisted_file_keys = frozenset(self._blocklisted_file_keys)
 
             # Include previously loaded file configs as a base
@@ -5410,38 +6818,80 @@ class AutoTuner:
                         configs[file_key].append(self._file_config_selections[file_key])
 
             num_previous = len(configs)
+            # Keys that were loaded before the overlay below; aliases inserted
+            # by earlier iterations of the loop must not count as loaded.
+            loaded_file_keys = frozenset(configs)
+            # Tuned winners that replace a loaded entry in this save, as
+            # (runner, tactic, policy, selection) for _file_configs below.
+            retuned_loaded: dict[str, tuple[str, Any, Any, Any]] = {}
+            # Unsaved winners the overlay skipped as blocklisted, and those it
+            # wrote: a skipped winner stays unsaved for this file.
+            blocked_unsaved: set[str] = set()
+            written_unsaved: set[str] = set()
 
-            # Overlay in-memory profiling results (take priority over loaded configs)
+            # Overlay in-memory profiling results: unsaved results take priority
+            # over loaded configs; already-saved results fill missing keys without
+            # clobbering fresher loaded entries or re-writing blocklisted tactics.
             for cache_key, cache_value in self.profiling_cache.items():
                 tactic, _ = cache_value
 
                 # Use hash-free key including extras so runner specific parameters
                 # are preserved across save or load.
                 file_key = cache_key.file_key
+                is_unsaved = file_key in unsaved_tuned_file_keys
+                if self._blocklist.is_blocked(
+                    cache_key.custom_op, cache_key.runner_class_name, tactic
+                ):
+                    if is_unsaved:
+                        blocked_unsaved.add(file_key)
+                    continue
 
                 # Store runner class name (not positional index) for robustness
                 tactic_json = _tactic_to_json(tactic)
-                configs[file_key] = [cache_key.runner_class_name, tactic_json]
+                entry = [cache_key.runner_class_name, tactic_json]
                 policy = self._profiling_cache_policies.get((None, cache_key))
+                selection = None
                 if policy is not None:
-                    configs[file_key].append(policy)
+                    entry.append(policy)
                     # How the winner was chosen follows its policy, so that
                     # loaders reading only [runner, tactic, policy] still work.
                     selection = self._profiling_cache_selections.get((None, cache_key))
                     if selection is not None:
-                        configs[file_key].append(selection)
+                        entry.append(selection)
+                # An already-saved winner yields to a loaded entry unless this
+                # file last held that very winner (what it received from this
+                # process's own save): an entry loaded from another file must
+                # not replace it.
+                if (
+                    not is_unsaved
+                    and file_key in loaded_file_keys
+                    and json.loads(json.dumps(entry)) != loaded_here.get(file_key)
+                ):
+                    continue
+                configs[file_key] = entry
+                if is_unsaved:
+                    written_unsaved.add(file_key)
+                if is_unsaved and file_key in loaded_file_keys:
+                    retuned_loaded[file_key] = (
+                        cache_key.runner_class_name,
+                        tactic,
+                        policy,
+                        selection,
+                    )
 
         current_meta = _collect_metadata()
 
         # Re-read the file from disk and merge to reduce lost updates when
         # multiple processes save to the same path.  Entries from this
-        # process take priority over on-disk entries.  The decision is made
+        # process take priority over on-disk entries, except an entry it
+        # loaded from this file that another writer has since replaced
+        # there.  The decision is made
         # here, at save time, so that a file healed or replaced by another
         # process since our load_configs() call is re-evaluated against its
         # current on-disk metadata.
-        abs_path = os.path.abspath(path)
         original_metadata = None
         disk_generation: str | None = None
+        written_entries: dict[str, Any] = dict(configs)
         try:
             with open(abs_path, "r") as f:
                 disk_configs = json.load(f)
@@ -5463,7 +6913,11 @@ class AutoTuner:
                 if disk_meta is not None
                 else ({}, {})
             )
-            if hard:
+            if hard and _is_software_upgrade(hard):
+                # Written by this deployment before an upgrade: replace it
+                # like an indeterminate file below.
+                soft = hard
+            elif hard:
                 # Genuine environment conflict: leave the other
                 # environment's file untouched (mirrors load_configs).
                 message = (
@@ -5497,11 +6951,30 @@ class AutoTuner:
                         stale[file_key] = (value[0], _json_to_tactic(value[1]))
                 for file_key in self._blocklisted_keys_in(stale, stale):
                     disk_configs.pop(file_key, None)
-                disk_configs.update(configs)
+                written_entries = {}
+                for file_key, value in configs.items():
+                    # Another writer saved this key here since this process
+                    # loaded or last saved it in this file: keep that entry.
+                    seen = loaded_here.get(file_key)
+                    if (
+                        file_key not in unsaved_tuned_file_keys
+                        and seen is not None
+                        and disk_configs.get(file_key, seen) != seen
+                    ):
+                        continue
+                    disk_configs[file_key] = value
+                    written_entries[file_key] = value
                 configs = disk_configs
                 original_metadata = disk_meta
                 if isinstance(disk_namespaced_records, dict):
-                    disk_namespaced_records.update(namespaced_records)
+                    # Changed namespaces replace the file's; the others only
+                    # fill a namespace the file lacks, so another writer's
+                    # update is kept.
+                    for ns, records in namespaced_records.items():
+                        if ns in dirty_namespaces:
+                            disk_namespaced_records[ns] = records
+                        else:
+                            disk_namespaced_records.setdefault(ns, records)
                     namespaced_records = disk_namespaced_records
             # else: the on-disk entries were tuned in an environment the
             # writer could not identify ("unknown") — drop them and replace
@@ -5561,7 +7034,39 @@ class AutoTuner:
                 os.unlink(tmp_path)
             raise
 
+        normalized_written = json.loads(json.dumps(written_entries))
         with self._lock:
+            saved_here = self._loaded_file_entries.setdefault(abs_path, {})
+            saved_here.update(normalized_written)
+            # This file now holds these winners; other files still need them.
+            # A winner skipped as blocklisted was not written: it stays unsaved.
+            self._saved_tuned_generations.setdefault(abs_path, {}).update(
+                {
+                    file_key: generation
+                    for file_key, generation in unsaved_tuned_generations.items()
+                    if file_key not in blocked_unsaved - written_unsaved
+                }
+            )
+            # A loaded entry that this save replaced with a tuned winner is
+            # superseded: later saves (to any file) must not write it back.
+            for file_key, (
+                runner_name,
+                tactic,
+                policy,
+                selection,
+            ) in retuned_loaded.items():
+                if (
+                    file_key not in written_entries
+                    or file_key not in self._file_configs
+                ):
+                    continue
+                self._file_configs[file_key] = (runner_name, tactic)
+                self._file_config_policies.pop(file_key, None)
+                self._file_config_selections.pop(file_key, None)
+                if policy is not None:
+                    self._file_config_policies[file_key] = tuple(policy)
+                    if selection is not None:
+                        self._file_config_selections[file_key] = dict(selection)
             # Only clear dirty if no new results arrived during the save.
             if self._dirty_seq == seq_at_snapshot:
                 self._dirty = False
@@ -5595,8 +7100,11 @@ class AutoTuner:
         A skipped cache is handled in one of two ways by the next
         :meth:`save_configs` on the same path:
 
-            * the saved metadata records a **definite** conflicting value —
-              a genuine environment conflict; the file is never
+            * the saved metadata records only **older** software versions
+              on the same GPU (an upgrade) — the file is replaced with
+              freshly tuned configs, as for an indeterminate file below;
+            * the saved metadata records any other **definite** conflicting
+              value — a genuine environment conflict; the file is never
               overwritten.  Use a different cache path, or delete the file
               to re-prime it for this environment.
             * the saved metadata is **indeterminate** — ``"unknown"``
@@ -5649,13 +7157,21 @@ class AutoTuner:
             current_meta = _collect_metadata()
             hard, soft = _classify_metadata_mismatches(saved_meta, current_meta)
             if hard or soft:
-                if hard:
+                if hard and _is_software_upgrade(hard):
+                    severity = "upgrade"
+                    consequence = (
+                        "Tactics are not portable across these versions; "
+                        "operations are tuned again and the next save "
+                        "replaces the file for the current environment."
+                    )
+                elif hard:
                     severity = "hard"
                     consequence = (
                         "Results will not be saved to this file to avoid "
-                        "overwriting configs from a different environment. "
-                        "Use a different cache path for the current "
-                        "environment, or delete the file to re-prime it."
+                        "overwriting configs from a different environment, "
+                        "so every run tunes these operations again. Use a "
+                        "different cache path for the current environment, "
+                        "or delete the file to re-prime it."
                     )
                 else:
                     severity = "soft"
@@ -5668,7 +7184,7 @@ class AutoTuner:
                     f"[Autotuner]: Cache file {path} was created in a "
                     f"different environment "
                     f"({_format_meta_mismatches({**hard, **soft})}). "
-                    f"Ignoring cached configs. {consequence}"
+                    f"Ignoring all {len(configs)} cached configs. {consequence}"
                 )
                 with self._lock:
                     self._namespaced_records.clear()
@@ -5680,24 +7196,24 @@ class AutoTuner:
                         logger.warning(message)
                 return False
 
-        skipped_legacy_cudnn_tactics = 0
+        parsed_entries, skipped_legacy_cudnn_tactics = _parse_saved_config_entries(
+            configs
+        )
         loaded_keys: list[str] = []
         with self._lock:
+            loaded_here = self._loaded_file_entries.setdefault(
+                os.path.abspath(path), {}
+            )
             if not isinstance(namespaced_records, dict):
                 raise ValueError("Autotuner namespaced records must be a JSON object")
             self._namespaced_records = copy.deepcopy(namespaced_records)
             self._dirty_namespaces.clear()
-            for key, value in configs.items():
-                runner_name = value[0]
-                tactic = _json_to_tactic(value[1])
-                if (
-                    runner_name.startswith("Cudnn")
-                    and isinstance(tactic, int)
-                    and tactic >= 0
-                ):
-                    skipped_legacy_cudnn_tactics += 1
+            rejected_file_keys = self._rejected_file_keys.get(None, ())
+            for key, (runner_name, tactic, value) in parsed_entries.items():
+                if key in self._invalidated_file_keys or key in rejected_file_keys:
                     continue
                 self._file_configs[key] = (runner_name, tactic)
+                loaded_here[key] = value
                 loaded_keys.append(key)
                 # A reloaded entry is checked against the blocklist afresh
                 # below; it must not keep an earlier drop's miss reason.
@@ -5728,7 +7244,7 @@ class AutoTuner:
 
         logger.info(
             f"[Autotuner]: Loaded "
-            f"{len(configs) - skipped_legacy_cudnn_tactics - dropped_blocklisted} "
+            f"{len(loaded_keys) - dropped_blocklisted} "
             f"configs from {path}"
         )
         return True
@@ -5915,6 +7431,9 @@ class AutoTuner:
             self._profiling_cache_selections.clear()
             self._profiling_cache_candidates.clear()
             self._file_configs.clear()
+            self._loaded_file_entries.clear()
+            self._tuned_file_key_generations.clear()
+            self._saved_tuned_generations.clear()
             self._file_config_policies.clear()
             self._file_config_selections.clear()
             self._invalidated_file_keys.clear()
