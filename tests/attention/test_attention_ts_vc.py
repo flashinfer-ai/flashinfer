@@ -1242,11 +1242,15 @@ def test_vc_expcast_large_logits():
         out.float(), torch.ones_like(out, dtype=torch.float32), rtol=0, atol=2e-2
     )
 
-    # Spike logit (~410 at default 1/sqrt(128) scale, matching Cosmos3-Super late layers):
-    # BF16 affine rounding would overflow magic-128 (+128 -> 0x437f/0x4386) into NaN/negative E4M3.
+    # Default 1/sqrt(128) scale at logit ~116 (q=k=3.203125): BF16 affine rounding
+    # pushes y to 127.0, overflowing magic-128 (+128 -> 0x437f) into E4M3 NaN (0x7f).
     sm_scale = 1.0 / math.sqrt(_HEAD_DIM)
-    q_s = torch.full((1, 16, 1, _HEAD_DIM), 6.0, device=device, dtype=torch.bfloat16)
-    k_s = torch.full((1, 128, 1, _HEAD_DIM), 6.0, device=device, dtype=torch.bfloat16)
+    q_s = torch.full(
+        (1, 16, 1, _HEAD_DIM), 3.203125, device=device, dtype=torch.bfloat16
+    )
+    k_s = torch.full(
+        (1, 128, 1, _HEAD_DIM), 3.203125, device=device, dtype=torch.bfloat16
+    )
     v_s = torch.ones((1, 128, 1, _HEAD_DIM), device=device, dtype=torch.bfloat16)
     ops_s = vc_quantize(k_s, v_s, perm=perm, demean=False)
     w_s = BatchPrefillTSWrapper()
