@@ -96,12 +96,16 @@ void sampling_from_logits(TensorView logits, TensorView output, Optional<TensorV
   unsigned int batch_size = output.size(0);
   unsigned int vocab_size = logits.size(1);
 
-  void* workspace_ptr =
-      maybe_workspace.has_value() ? maybe_workspace.value().data_ptr() : nullptr;
-  size_t workspace_bytes =
-      maybe_workspace.has_value()
-          ? get_element_size(maybe_workspace.value()) * maybe_workspace.value().size(0)
-          : 0;
+  void* workspace_ptr = nullptr;
+  size_t workspace_bytes = 0;
+  if (maybe_workspace.has_value()) {
+    const auto& workspace = maybe_workspace.value();
+    CHECK_INPUT(workspace);
+    CHECK_DIM(1, workspace);
+    CHECK_DEVICE(workspace, logits);
+    workspace_ptr = workspace.data_ptr();
+    workspace_bytes = get_element_size(workspace) * workspace.size(0);
+  }
 
   ffi::CUDADeviceGuard device_guard(logits.device().device_id);
   auto stream = get_stream(logits.device());

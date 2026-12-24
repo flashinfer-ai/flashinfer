@@ -126,21 +126,32 @@ def test_logits_sampling_graph_replay_updates_input(deterministic):
 
 @pytest.mark.parametrize("vocab_size", [16384, 151936])
 @pytest.mark.parametrize("batch_size", [1, 4, 16, 64])
-def test_logits_sampling_split_vocab_matches_single_cta(batch_size, vocab_size):
-    from flashinfer.sampling import gen_sampling_module
+@pytest.mark.parametrize("use_indices", [False, True])
+def test_logits_sampling_split_vocab_matches_single_cta(
+    batch_size, vocab_size, use_indices
+):
+    from flashinfer.sampling import _split_vocab_workspace_bytes, gen_sampling_module
 
     module = gen_sampling_module().build_and_load()
     torch.manual_seed(42 + batch_size + vocab_size)
-    logits = torch.randn(batch_size, vocab_size, dtype=torch.float32, device="cuda")
+    num_rows = max(2, batch_size // 2) if use_indices else batch_size
+    logits = torch.randn(num_rows, vocab_size, dtype=torch.float32, device="cuda")
+    if num_rows >= 2:
+        logits[-1].fill_(float("-inf"))
+    indices = (
+        torch.randint(0, num_rows, (batch_size,), dtype=torch.int32, device="cuda")
+        if use_indices
+        else None
+    )
     ref = torch.empty(batch_size, dtype=torch.int32, device="cuda")
     opt = torch.empty(batch_size, dtype=torch.int32, device="cuda")
     workspace = torch.empty(
-        batch_size * min(32, (128 + batch_size - 1) // batch_size) * 8,
+        _split_vocab_workspace_bytes(batch_size, vocab_size),
         dtype=torch.uint8,
         device="cuda",
     )
-    module.sampling_from_logits(logits, ref, None, True, None, 12345, None, 17, None)
+    module.sampling_from_logits(logits, ref, indices, True, None, 12345, None, 17, None)
     module.sampling_from_logits(
-        logits, opt, None, True, None, 12345, None, 17, workspace
+        logits, opt, indices, True, None, 12345, None, 17, workspace
     )
     assert torch.equal(opt, ref)
