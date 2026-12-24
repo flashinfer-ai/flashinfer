@@ -31,7 +31,7 @@ for each real token ``t`` and its sub-steps ``j = 0 .. n - 1``::
     out_t = scale * S l2norm(q_t)
 
 ``num_householder == 1`` is the gated delta rule of
-:func:`flashinfer.gated_delta_rule_mtp` at ``K = 128``, ``V = 64``.  The
+:func:`flashinfer.gdn_decode.gated_delta_rule_mtp` at ``K = 128``, ``V = 64``.  The
 state pool uses FlashInfer's K-last layout ``[pool_size, HV, V, K]``; batch
 rows read the slot ``initial_state_indices[b]`` and write the slot
 ``output_state_indices[b]`` (the read slot by default) after their last
@@ -102,7 +102,7 @@ def cake_gated_delta_product_mtp(
     fused: ``alpha_t = exp(max(-exp(A_log) * softplus(a_t + dt_bias), lower_bound))``
     per token (softplus threshold 20; no bound by default) and
     ``beta_tj = sigmoid(b_tj)`` per sub-step.  The
-    parameters are those of :func:`flashinfer.gated_delta_rule_mtp`, with
+    parameters are those of :func:`flashinfer.gdn_decode.gated_delta_rule_mtp`, with
     ``k``, ``v`` and ``b`` carrying the Householder axis.
 
     Parameters
@@ -165,7 +165,7 @@ def cake_gated_delta_product_mtp(
         after every real token (its ``num_householder`` sub-steps completed)
         is written to ``initial_state[ssm_state_indices[b, t]]`` (a negative
         entry skips that write) and the end-of-sequence writeback to the
-        write slot is skipped, as in :func:`flashinfer.gated_delta_rule_mtp`.
+        write slot is skipped, as in :func:`flashinfer.gdn_decode.gated_delta_rule_mtp`.
         Requires ``disable_state_update=False``; ``T == 1`` is accepted.
     disable_state_update : bool, optional
         ``True`` leaves the pool unchanged (verification without commit).
