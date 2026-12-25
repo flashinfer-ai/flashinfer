@@ -61,6 +61,17 @@ def _assert_all_agree(results, expected):
         assert got == expected, f"rank {rank} got {got}, expected {expected}"
 
 
+def _assert_aborted(store, world, results):
+    from flashinfer.moe_ep.errors import MoEEpRankEvictedError
+
+    assert store.check(["ft/gen0/decision"])
+    assert store.get("ft/gen0/decision") == bytes(world)
+    for error in results.values():
+        assert isinstance(error, RuntimeError)
+        assert not isinstance(error, MoEEpRankEvictedError)
+        assert "no coordinator" in str(error)
+
+
 class TestHappyPath:
     @pytest.mark.cpu_only
     def test_all_alive(self):
@@ -282,22 +293,66 @@ class TestSplitBrain:
 class TestEviction:
     @pytest.mark.cpu_only
     def test_masked_coordinator_cannot_reinstate_itself(self):
-        """Rank 1 reports a timeout on rank 0, then pauses before publishing."""
+        """Rank 0 times out before rank 1 can publish its vote as a decision."""
+        store = dist.HashStore()
+        masks = {0: [ACTIVE, ACTIVE], 1: [MASKED, ACTIVE]}
+        store.set("ft/gen0/local/1", bytes(masks[1]))
+        first = _run_ranks(store, 2, masks, [0], takeover_s=0)
+        _assert_aborted(store, 2, first)
+        late = _run_ranks(store, 2, masks, [1], takeover_s=0)
+        _assert_aborted(store, 2, late)
+
+    @pytest.mark.cpu_only
+    def test_eligible_peer_can_still_take_over(self):
+        """Rank 0 published a vote but stalled before deciding."""
         from flashinfer.moe_ep.errors import MoEEpRankEvictedError
 
         store = dist.HashStore()
-        store.set("ft/gen0/local/1", bytes([MASKED, ACTIVE]))
-        # Rank 0 reaches the election first. Even if its takeover budget
-        # expires, it cannot override rank 1's vote and declare itself alive.
-        results = _run_ranks(
-            store, 2, {0: [ACTIVE, ACTIVE]}, participants=[0], takeover_s=0
-        )
-        assert isinstance(results[0], MoEEpRankEvictedError)
-        assert not store.check(["ft/gen0/decision"])
+        masks = {0: [ACTIVE, ACTIVE], 1: [ACTIVE, ACTIVE]}
+        store.set("ft/gen0/local/0", bytes(masks[0]))
+        survivor = _run_ranks(store, 2, masks, [1], takeover_s=0)
+        assert survivor[1] == [MASKED, ACTIVE]
+        late = _run_ranks(store, 2, masks, [0], takeover_s=0)
+        assert isinstance(late[0], MoEEpRankEvictedError)
 
-        # The actual survivor can still publish the decision for this epoch.
-        results = _run_ranks(store, 2, {1: [MASKED, ACTIVE]}, participants=[1])
-        assert results[1] == [MASKED, ACTIVE]
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("first", [0, 2])
+    def test_exhaustion_races_publication(self, first):
+        """Rank 0 wants to keep rank 2, but rank 2 has run out of candidates."""
+        from unittest.mock import Mock
+
+        store = dist.HashStore()
+        masks = {0: [1, 0, 1], 1: [1, 1, 0], 2: [1, 1, 1]}
+        for rank, mask in masks.items():
+            store.set(f"ft/gen0/local/{rank}", bytes(mask))
+
+        # Pause the losing rank immediately before its CAS. Let the other
+        # rank finish on the same store, without relying on thread timing.
+        other = 2 - first
+        results = {}
+        paused = Mock(wraps=store)
+
+        def interleave(key, expected, desired):
+            results.update(_run_ranks(store, 3, masks, [first], takeover_s=0))
+            return store.compare_set(key, expected, desired)
+
+        paused.compare_set.side_effect = interleave
+        results.update(_run_ranks(paused, 3, masks, [other], takeover_s=0))
+        assert results.keys() == {0, 2}
+        if first == 0:
+            _assert_all_agree(results, [ACTIVE, MASKED, ACTIVE])
+        else:
+            _assert_aborted(store, 3, results)
+
+    @pytest.mark.cpu_only
+    def test_cyclic_votes_abort_the_epoch(self):
+        """Each rank trusts a peer that masks it; no rank can publish."""
+        store = dist.HashStore()
+        masks = {0: [1, 1, 0], 1: [0, 1, 1], 2: [1, 0, 1]}
+        for rank, mask in masks.items():
+            store.set(f"ft/gen0/local/{rank}", bytes(mask))
+        results = _run_ranks(store, 3, masks, takeover_s=0)
+        _assert_aborted(store, 3, results)
 
     @pytest.mark.cpu_only
     def test_masked_coordinator_adopts_a_published_decision(self):
