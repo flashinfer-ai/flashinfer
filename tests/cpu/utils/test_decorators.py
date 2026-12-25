@@ -1,6 +1,5 @@
 """Host-only contracts for backend and capability decorators."""
 
-import contextlib
 import gc
 import weakref
 
@@ -462,7 +461,7 @@ def test_auto_backend_rejected_value_error_does_not_retain_inputs(monkeypatch):
     def _invoke_failure():
         t = torch.empty(16, dtype=torch.float32)
         ref = weakref.ref(t)
-        with contextlib.suppress(BackendSupportedError):
+        with pytest.raises(BackendSupportedError):
             op(t)
         return ref
 
