@@ -42,7 +42,8 @@ from typing import Any, Callable
 
 import torch
 
-from flashinfer.trace.solution import Solution
+from flashinfer.trace.solution import Solution, SupportedLanguages
+from flashinfer.trace.template import Scalar
 from flashinfer.trace_apply import adapt, plan_capture
 from flashinfer.trace_apply.config import ENABLE_ENV, PATH_ENV
 from flashinfer.trace_apply.loaders import load as load_solution
@@ -285,6 +286,54 @@ def reset_loaded() -> None:
         _loaded.clear()
 
 
+_HOST_LANGUAGES = frozenset({SupportedLanguages.PYTHON, SupportedLanguages.CPP})
+
+
+def _is_gpu_kernel(value: Any) -> bool:
+    """True for a registered Solution in a GPU kernel language: every language
+    but Python and C++ (``cpp``), which can run on the host. Today these are
+    CUDA, CUTLASS, Triton, CuTe DSL, cuTile and TileLang."""
+    return isinstance(value, Solution) and value.spec.language not in _HOST_LANGUAGES
+
+
+def _has_non_cuda_operand(
+    template: Any,
+    namespace: dict[str, Any],
+    dests: dict[str, str],
+    plan_params: frozenset[str] = frozenset(),
+) -> bool:
+    """True if a checked tensor input or destination buffer of the call is not
+    on CUDA. A tensor directly inside a tuple or list input counts too, such as a
+    (k_cache, v_cache) paged KV cache. The whole value passed for each input
+    is checked. So a single tensor passed where the template splits a tuple
+    (``tuple_idx``) is checked too.
+
+    Some inputs are not checked. ``plan_params`` holds the names filled from
+    ``plan()`` of a stateful attention wrapper object, and inputs read under
+    those names are skipped. ``plan()`` takes its index metadata on the host,
+    so such calls keep running the solution, which gets device copies of it
+    (``plan_capture.device_plan_inputs``). An input left as ``None`` is not
+    checked. In MLA's ``query=``/``kv_cache=`` form, Apply does not split
+    those tensors into ``q_nope`` and ``ckv_cache``, so they are not checked
+    either. Nor is an input the template declares as a scalar, such as a
+    scale. The API accepts it as a one-element host tensor, so such calls
+    keep running the solution. Any other value never counts, and its
+    attributes are not read, such as the ``act_pack``/``weight_pack`` objects
+    of ``MoELayer``."""
+    values = [
+        namespace.get(param)
+        for key, desc in template.inputs.items()
+        if not isinstance(desc, Scalar)
+        and (param := getattr(desc, "param", None) or key) not in plan_params
+    ]
+    values += [namespace.get(param) for param in dests.values()]
+    return any(
+        isinstance(tensor, torch.Tensor) and tensor.device.type != "cuda"
+        for value in values
+        for tensor in (value if isinstance(value, (tuple, list)) else (value,))
+    )
+
+
 # A resolved dispatch entry: (callable, dps, positional).
 _Entry = tuple
 
@@ -338,6 +387,11 @@ def _make_wrapper(
     cache before capture)."""
     cache_lock = Lock()
     by_name: dict[str, _Entry | None] = {}
+    # Names whose registered Solution is in a GPU kernel language. Kept with
+    # the per-name cache: disable_apply() empties solutions_by_name, but a
+    # wrapper a caller kept still serves the entries it cached, and its calls
+    # still need the device check.
+    gpu_kernel_names: set[str] = set()
     template_indices = {id(template): idx for idx, template in enumerate(templates)}
 
     @functools.wraps(original)
@@ -378,10 +432,14 @@ def _make_wrapper(
             canonical_inputs = getattr(template, "canonical_inputs", None)
             if canonical_inputs is not None:
                 namespace = canonical_inputs(namespace)
+            plan_params: frozenset[str] = frozenset()
             if stateful_adapter is not None:
                 self_obj = args[0] if args else None
                 namespace = plan_capture.augment_namespace(
                     stateful_adapter, template, namespace, self_obj
+                )
+                plan_params = frozenset(
+                    plan_capture.plan_namespace_keys(stateful_adapter, template)
                 )
             dests = dests_by_template[template_idx]
             if is_inplace and not dests:
@@ -389,6 +447,39 @@ def _make_wrapper(
             axes = extract_axes([extractor_map], namespace)
             name = template.definition_name(axes)
         except Exception:  # noqa: BLE001 — never let extraction break the engine
+            return original(*args, **kwargs)
+
+        if _is_gpu_kernel(solutions_by_name.get(name)):
+            gpu_kernel_names.add(name)
+        off_gpu = name in gpu_kernel_names and _has_non_cuda_operand(
+            template, namespace, dests, plan_params
+        )
+        if name in gpu_kernel_names and not off_gpu and stateful_adapter is not None:
+            # A GPU kernel gets the device copies plan() made of the index
+            # metadata it took on the host. If the wrapper holds none, the call
+            # keeps the original API, in eager mode and in CUDA-graph capture
+            # alike. A solution in a host language keeps the tensors passed to
+            # plan().
+            try:
+                off_gpu = not plan_capture.device_plan_inputs(
+                    stateful_adapter, template, namespace, args[0] if args else None
+                )
+            except Exception:  # noqa: BLE001 — never let extraction break the engine
+                return original(*args, **kwargs)
+        if off_gpu:
+            # A solution in a GPU kernel language cannot read host memory.
+            # So a call with an operand off the GPU keeps the original API,
+            # which reports the device itself. This is decided before the
+            # solution is loaded, so such a call never builds it. While the
+            # current mapping holds the name, the name is marked fired, so
+            # disable_apply() does not report the solution as never matched.
+            # A wrapper kept past disable_apply() serves no mapping, so it
+            # marks nothing for a later enable_apply(). The one exception is
+            # an enable_apply() that runs between this check and the mark,
+            # the same window _resolve_name has.
+            if solutions_by_name.get(name) is not None:
+                _mark_fired(name)
+            bump_stat(fi_api, "fallback_non_cuda_operands")
             return original(*args, **kwargs)
 
         with cache_lock:
